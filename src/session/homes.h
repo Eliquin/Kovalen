@@ -5,10 +5,15 @@
  * settings are kept. Only its owner and root can see it: for anyone
  * else it is not there at all - not in the listing of /home, and not when
  * asked for by name. The KERNEL enforces that, in the file system itself
- * (fs/fat.c, fs/ramfs.c), so no program, path trick or spelling can get
- * around it while Kovalen is running.
+ * (fs/fat.c, fs/ramfs.c; on ext4 the VFS, fs->private_dir), so no
+ * program, path trick or spelling can get around it while Kovalen is
+ * running.
  *
  * WHERE /home IS
+ *   encrypted homes     /home shows /vault/Kovalen/Home: ext4 inside the
+ *                       encrypted volume `homes setup` made (vault.h),
+ *                       once a login opened it. Until then /home is in
+ *                       RAM, and no FAT32 disk is used for homes.
  *   with a FAT32 disk   /home shows /disk/Kovalen/Home (a bind mount).
  *                       The disk is a SYSTEM disk from then on: the FAT
  *                       driver gives every file an owner by where it is
@@ -78,5 +83,12 @@ bool homes_where(char *out, size_t size);
 /* Delete a folder and everything in it (as the caller). 0 or the first
  * error. */
 int  homes_delete_tree(const char *path);
+
+/* `homes setup` is done: /home and /config move onto the encrypted homes
+ * (session/vault.h) now, even during a session. 0, or -EBUSY when files
+ * are open where /home is (it moves at the next login then). */
+int  homes_use_vault_now(void);
+/* For tests: /home leaves the encrypted homes again. */
+void homes_leave_vault(void);
 
 #endif

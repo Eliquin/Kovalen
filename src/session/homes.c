@@ -16,6 +16,7 @@
 #include "security/security.h"
 #include "session/homes.h"
 #include "session/session.h"
+#include "session/vault.h"
 #include "boot/boot_info.h"
 #include "proc/accounts.h"
 #include "fs/vfs.h"
@@ -36,6 +37,10 @@ static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
 static bool config_bound;
+static bool owned;                      /* `disk` keeps owners (ext4: the
+                                         * encrypted homes): homes are
+                                         * given to their accounts     */
+static char session_name[64];           /* who is logged in            */
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -84,6 +89,14 @@ static struct filesystem *find_disk(char *path_out)
 {
     char path[FILE_PATH_MAX], home[FILE_PATH_MAX];
     struct filesystem *fs;
+    /* Encrypted homes (session/vault.h): those, once open, and nothing
+     * else - never a FAT32 disk set up anew beside them. */
+    if (vault_scan()) {
+        fs = vault_ready_open() ? vfs_mounted_at(VAULT_PATH) : NULL;
+        if (fs != NULL)
+            strlcpy(path_out, VAULT_PATH, FILE_PATH_MAX);
+        return fs;
+    }
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
         if (disk_path && rescue()) {
@@ -91,7 +104,8 @@ static struct filesystem *find_disk(char *path_out)
             if (!exists(home))
                 continue;
         }
-        if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0) {
+        if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0 &&
+            vault_fat_usable(path)) {
             strlcpy(path_out, path, FILE_PATH_MAX);
             return fs;
         }
@@ -151,9 +165,25 @@ int homes_delete_tree(const char *path)
  * the place decides). */
 static void give(const char *path, uint32_t uid)
 {
-    if (ram != NULL) {
+    if (ram != NULL || owned) {
         vfs_chown(path, uid, uid);
         vfs_chmod(path, 0700);
+    }
+}
+
+/* homes_lock held: NAME's home and Settings on the current place. */
+static void homes_create_locked_name(const char *name)
+{
+    char path[FILE_PATH_MAX], settings[FILE_PATH_MAX];
+    struct account_entry who;
+    if (!account_by_name(name, &who) ||
+        (size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path ||
+        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, path) >=
+            sizeof settings)
+        return;
+    if (ensure_dir(path) == 0 && ensure_dir(settings) == 0) {
+        give(path, who.uid);
+        give(settings, who.uid);
     }
 }
 
@@ -263,6 +293,18 @@ static int set_up_disk(const char *mount)
         klog_fail("Homes: can't set up %s (%s)", mount, error_name(err));
         return err;
     }
+    if (owned) {
+        /* Real owners: the layout's, as FAT32 shows them by place. */
+        vfs_chown(kovalen, UID_ROOT, GID_ROOT);
+        vfs_chmod(kovalen, 0711);
+        vfs_chown(home, UID_ROOT, GID_ROOT);
+        vfs_chmod(home, 0755);
+        vfs_chown(system, SECURITY_SERVICE_UID, SECURITY_SERVICE_UID);
+        vfs_chmod(system, 0700);
+        vfs_chown(root_home, UID_ROOT, GID_ROOT);
+        vfs_chmod(root_home, 0700);
+        first_time = false;
+    }
     if (first_time) {
         klog_info("Homes: setting up %s for accounts (first time)", mount);
         move_loose_files(mount, root_home);
@@ -279,6 +321,7 @@ static int set_up_disk(const char *mount)
  * `mount`). */
 static int use_disk(struct filesystem *fs, const char *mount)
 {
+    owned = strcmp(fs->type, "ext4") == 0;
     int err = set_up_disk(mount);
     char folder[FILE_PATH_MAX], system[FILE_PATH_MAX];
     ksnprintf(folder, sizeof folder, "%s/" HOMES_DISK_FOLDER, mount);
@@ -307,6 +350,8 @@ static int use_disk(struct filesystem *fs, const char *mount)
     if (err < 0)
         klog_warn("Homes: the accounts can't be kept on the disk (%s); "
                   "only in memory until shutdown", error_name(err));
+    if (owned)
+        vault_homes_switched();         /* the old FAT32 folders go */
     return 0;
 }
 
@@ -331,19 +376,39 @@ static int use_ram(void)
         return err;
     }
     ram = fs;
+    owned = false;
     ensure_dir(HOME_PATH "/root");
     give(HOME_PATH "/root", UID_ROOT);
     security_store_detach();
     accounts_set_store(NULL);
-    klog_info("Homes: no FAT32 disk to keep them on: /home and the accounts are in "
-              "memory until shutdown (see `format`, `mount`)");
+    if (vault_present())
+        klog_info("Homes: the homes are encrypted: they open when someone logs in (until "
+                  "then /home is in memory)");
+    else
+        klog_info("Homes: no FAT32 disk to keep them on: /home and the accounts are in "
+                  "memory until shutdown (see `format`, `mount`, `homes`)");
     return 0;
 }
 
-/* homes_lock held: a disk if there is one now (and nobody is logged in). */
+/* homes_lock held: a disk if there is one now (and nobody is logged in).
+ * Encrypted homes that opened replace a FAT32 disk or RAM. */
+static int leave_locked(void);
+
 static void choose_locked(void)
 {
-    if (!ready || in_session || disk != NULL)
+    if (!ready)
+        return;
+    if (in_session)
+        return;                         /* (vault.c moves it at once when it opens) */
+    if (disk != NULL && !owned && vault_ready_open()) {
+        int err = leave_locked();
+        if (err < 0) {
+            klog_warn("Homes: /home can't leave %s for the encrypted homes yet (%s)",
+                      disk_mount, error_name(err));
+            return;
+        }
+    }
+    if (disk != NULL)
         return;
     char mount[FILE_PATH_MAX];
     struct filesystem *fs = find_disk(mount);
@@ -352,7 +417,90 @@ static void choose_locked(void)
     use_ram();
 }
 
+/* homes_lock held: /home leaves where it is (the disk's binds, or the RAM
+ * file system: -EBUSY while files are open there). /config too. */
+static int leave_locked(void)
+{
+    if (config_bound) {
+        int err = vfs_unmount(CONFIG_PATH);
+        if (err < 0)
+            return err;
+        config_bound = false;
+    }
+    if (disk != NULL) {
+        logkeep_detach();
+        security_store_detach();
+        int err = vfs_unmount(HOME_PATH);
+        if (err < 0) {
+            security_store_attach(disk, disk_mount, SYSTEM_DISK_FOLDER);
+            logkeep_attach(disk_mount);
+            return err;
+        }
+        disk = NULL;
+        disk_mount[0] = '\0';
+        owned = false;
+    } else if (ram != NULL) {
+        int err = vfs_unmount(HOME_PATH);
+        if (err < 0)
+            return err;
+        ram = NULL;
+    }
+    return 0;
+}
+
+/* homes_lock held, after a forced move: /config shows the logged-in
+ * person's Settings again. */
+static void rebind_config_locked(void)
+{
+    if (!in_session || config_bound || session_name[0] == '\0')
+        return;
+    char settings[FILE_PATH_MAX];
+    ksnprintf(settings, sizeof settings, HOME_PATH "/%s/" HOME_SETTINGS, session_name);
+    if (ensure_dir(CONFIG_PATH) == 0 && vfs_bind(CONFIG_PATH, settings) == 0)
+        config_bound = true;
+}
+
 /* -------------------------------------------------------------- API -- */
+
+int homes_use_vault_now(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    struct filesystem *fs = vault_ready_open() ? vfs_mounted_at(VAULT_PATH) : NULL;
+    int err = fs == NULL ? -ENOENT : 0;
+    if (err == 0 && disk != fs) {
+        err = leave_locked();
+        if (err == 0)
+            err = use_disk(fs, VAULT_PATH);
+        if (err < 0 && disk == NULL && ram == NULL)
+            use_ram();
+        if (session_name[0] != '\0')
+            homes_create_locked_name(session_name);
+        rebind_config_locked();
+    }
+    mutex_unlock(&homes_lock);
+    if (err == 0)
+        accounts_reload();
+    restore(switched, old);
+    return err;
+}
+
+void homes_leave_vault(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    if (disk != NULL && owned && leave_locked() == 0) {
+        bool was = in_session;
+        in_session = false;
+        choose_locked();
+        in_session = was;
+        rebind_config_locked();
+    }
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+}
 
 void homes_init(void)
 {
@@ -400,6 +548,7 @@ int homes_detach(struct filesystem *fs)
             if (err == 0) {
                 disk = NULL;
                 disk_mount[0] = '\0';
+                owned = false;
                 klog_info("Homes: the disk is leaving; /home is in memory now");
                 use_ram();
             } else {
@@ -474,6 +623,7 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
 
 int homes_session_begin(const char *name, uint32_t uid, char *home_out)
 {
+    strlcpy(session_name, name, sizeof session_name);
     char settings[FILE_PATH_MAX];
     if ((size_t)ksnprintf(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) >= FILE_PATH_MAX ||
         (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) >= sizeof settings)
@@ -517,6 +667,7 @@ void homes_session_end(void)
             klog_warn("Homes: /config is still in use (%s)", error_name(err));
     }
     in_session = false;
+    session_name[0] = '\0';
     mutex_unlock(&homes_lock);
     restore(switched, old);
 }

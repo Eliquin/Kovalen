@@ -35,6 +35,7 @@
 #include "mm/kheap.h"
 #include "lib/format.h"
 #include "session/homes.h"
+#include "session/vault.h"
 #include "shell/common.h"
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
@@ -419,7 +420,10 @@ static bool login_console(void)
 {
     char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n");
-    if (account_must_change_password("root"))
+    if (vault_present() && !vault_is_open())
+        kprintf("(the homes are encrypted: the first login opens them; if every password "
+                "is forgotten, log in as root with the recovery key)\n");
+    else if (account_must_change_password("root"))
         kprintf("(root's password is still the built-in one: logging in as root asks for "
                 "a new one)\n");
     for (;;) {

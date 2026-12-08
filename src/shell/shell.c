@@ -42,6 +42,7 @@
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
+#include "shell/homes_cmds.h"
 #include "shell/time_cmds.h"
 #include "shell/hw_cmds.h"
 #include "shell/complete.h"
@@ -529,6 +530,8 @@ static const struct command commands[] = {
       "log out: everything you started ends, the login screen comes back", NULL },
     { "users",    cmd_users,    CAT_ACCOUNTS, ROOT,
       "accounts: 'users', 'users create alice', 'users delete alice'", NULL },
+    { "homes",    cmd_homes,    CAT_ACCOUNTS, ROOT,
+      "where the homes are kept; 'homes setup sata1p2' encrypts them there", NULL },
     /* CAT_SYSTEM */
     { "info",     cmd_info,     CAT_SYSTEM,   0,
       "show system information", NULL },

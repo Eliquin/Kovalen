@@ -1,0 +1,261 @@
+/*
+ * homes_cmds.c - `homes`: where the homes are, and encrypting them
+ * (session/vault.h). Root only.
+ *
+ *   homes                     where the homes, the accounts and the
+ *                             settings are kept; with encrypted homes,
+ *                             the volume and who has a key to it
+ *   homes setup PARTITION     make PARTITION an encrypted volume with
+ *                             ext4 inside and move everything there
+ *   homes recovery-key        a new recovery key (the old one stops
+ *                             working)
+ */
+#include "shell/homes_cmds.h"
+#include "shell/common.h"
+#include "shell/users.h"
+#include "session/homes.h"
+#include "session/vault.h"
+#include "block/crypt.h"
+#include "block/block.h"
+#include "proc/accounts.h"
+#include "proc/cred.h"
+#include "lib/sha256.h"                 /* secure_zero */
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+
+#define MAX_WORDS 4
+
+static void size_text(uint64_t bytes, char *out, size_t size)
+{
+    shell_size_text(bytes, out, size);
+}
+
+static void status(void)
+{
+    struct vault_status v;
+    vault_get_status(&v);
+    char where[FILE_PATH_MAX];
+    bool kept = homes_where(where, sizeof where);
+    if (v.present && v.open) {
+        char size[16];
+        size_text(v.data_bytes, size, sizeof size);
+        kprintf("The homes, the accounts and the settings are ENCRYPTED, on %s (%s):\n"
+                "  /home is %s; the volume is open (mounted at " VAULT_PATH ").\n",
+                v.device, size, kept ? where : "(not yet: at the next login)");
+        kprintf("  AES-256-XTS%s; passwords through %u rounds of PBKDF2-SHA-256.\n",
+                v.hardware ? " (with the processor's AES-NI)" : " (in software)",
+                v.iterations);
+        kprintf("  Key slots: %u of %d used%s.\n", v.slots_used, CRYPT_SLOTS,
+                v.recovery ? ", one of them the recovery key" : "; NO recovery key");
+        kprintf("  Who opens it with their password:");
+        struct account_entry a;
+        bool any_missing = false;
+        for (size_t i = 0; account_at(i, &a); i++) {
+            if (a.uid != UID_ROOT && (a.uid < ACCOUNT_FIRST_UID || a.uid == UID_NOBODY))
+                continue;
+            bool has = vault_has_slot(a.name);
+            any_missing |= !has;
+            kprintf(" %s%s", a.name, has ? "" : " (not yet)");
+        }
+        kprintf("\n");
+        if (any_missing)
+            kprintf("  (\"not yet\": their key is made the next time they log in.)\n");
+        return;
+    }
+    if (v.present) {
+        kprintf("The homes are ENCRYPTED, on %s, and not open: the next login opens "
+                "them.\n", v.device);
+        return;
+    }
+    if (kept)
+        kprintf("The homes are on a FAT32 disk, NOT encrypted: /home is %s.\n"
+                "Anyone with the disk in another computer can read them. 'homes setup "
+                "PARTITION'\nencrypts them ('homes help' says more).\n", where);
+    else
+        kprintf("The homes and the accounts are in memory only: they are lost at "
+                "shutdown.\n'homes setup PARTITION' keeps them on a disk, encrypted "
+                "('homes help').\n");
+}
+
+static void help(void)
+{
+    kprintf("homes                    where the homes, accounts and settings are kept\n"
+            "homes setup PARTITION    encrypt them: PARTITION becomes an encrypted volume\n"
+            "                         (AES-256-XTS) with ext4 inside, and the homes, the\n"
+            "                         accounts, the settings and the logs move into it\n"
+            "homes recovery-key       make a new recovery key (the old one stops working)\n"
+            "\n"
+            "Once encrypted, a login opens the homes: every account's password is a key\n"
+            "(root's first; the others' the first time they log in afterwards). Someone\n"
+            "with the disk in another computer sees random bytes. If every password is\n"
+            "forgotten, only the recovery key opens it: log in as root with it as the\n"
+            "password. Without either, the files are lost for good.\n");
+}
+
+static void progress(const char *line, void *arg)
+{
+    (void)arg;
+    kprintf("%s\n", line);
+}
+
+static void show_recovery_key(const char *key)
+{
+    kprintf("\nThe RECOVERY KEY - write it down and keep it somewhere safe, away from "
+            "this computer:\n\n    ");
+    shell_color(SHELL_WHITE);
+    kprintf("%s", key);
+    shell_color(SHELL_GRAY);
+    kprintf("\n\nIt opens the encrypted homes if every password is forgotten (log in as "
+            "root\nwith it as the password). It is shown only now.\n");
+}
+
+static bool read_root_password(char *out, size_t size)
+{
+    kprintf("root's password: ");
+    if (!shell_read_secret(out, size) || out[0] == '\0') {
+        kprintf("Cancelled; nothing was changed.\n");
+        return false;
+    }
+    return true;
+}
+
+static void setup(const char *device)
+{
+    char name[BLOCK_NAME_MAX];
+    strlcpy(name, device, sizeof name);
+    struct block_device *dev = block_get(name);
+    if (dev == NULL) {
+        kprintf("homes: there is no disk or partition '%s' ('disks' lists them)\n", name);
+        return;
+    }
+    char size[16];
+    size_text(dev->sectors * SECTOR_SIZE, size, sizeof size);
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    bool partition = dev->parent != NULL;
+    bool nvme = disk->bus == BLOCK_BUS_NVME;
+    bool read_only = dev->read_only || disk->read_only;
+    char reason[48];
+    strlcpy(reason, dev->read_only_reason[0] ? dev->read_only_reason : disk->read_only_reason,
+            sizeof reason);
+    block_put(dev);
+    if (nvme) {
+        kprintf("homes: %s is on the computer's own SSD (NVMe), which Kovalen never "
+                "changes.\nChoose a partition on a USB stick or another disk.\n", name);
+        return;
+    }
+    if (!partition) {
+        kprintf("homes: %s is a whole disk; choose one of its partitions ('disk show %s';\n"
+                "'disk create %s SIZE' makes one).\n", name, name, name);
+        return;
+    }
+    if (read_only) {
+        kprintf("homes: %s can't be written (%s).\n", name, reason[0] ? reason : "read-only");
+        return;
+    }
+    char where[FILE_PATH_MAX];
+    bool on_fat = homes_where(where, sizeof where);
+    kprintf("This ERASES EVERYTHING on %s (%s) and makes it an encrypted volume.\n", name,
+            size);
+    kprintf("Then the homes, the accounts, the settings and the logs move into it (from %s),\n"
+            "and the old copies are overwritten and deleted. From then on a login opens "
+            "it.\n", on_fat ? where : "memory");
+    kprintf("Type the partition's name (%s) to continue, anything else to cancel: ", name);
+    char answer[SHELL_LINE_MAX];
+    shell_read_line(answer, sizeof answer);
+    if (strcmp(answer, name) != 0) {
+        kprintf("Cancelled; nothing was changed.\n");
+        return;
+    }
+    char password[ACCOUNT_PASSWORD_MAX + 1];
+    if (!read_root_password(password, sizeof password))
+        return;
+    char key[CRYPT_RECOVERY_TEXT];
+    int err = vault_setup(name, password, false, 0, key, progress, NULL);
+    secure_zero(password, sizeof password);
+    if (err == 0) {
+        show_recovery_key(key);
+        secure_zero(key, sizeof key);
+        return;
+    }
+    switch (err) {
+    case -EEXIST:
+        kprintf("homes: the homes are encrypted already ('homes' shows where).\n");
+        break;
+    case -EACCES:
+        kprintf("homes: that is not root's password; nothing was changed.\n");
+        break;
+    case -EPERM:
+        kprintf("homes: %s holds the boot files Kovalen starts from; choose another "
+                "partition.\n", name);
+        break;
+    case -EBUSY:
+        kprintf("homes: %s is in use (mounted?): 'umount' it first, or choose another.\n",
+                name);
+        break;
+    case -ENOSPC:
+        kprintf("homes: %s is too small for what there is to move (and the file system's "
+                "journal).\n", name);
+        break;
+    default: {
+        char why[120];
+        shell_explain(name, err, why, sizeof why);
+        kprintf("homes: can't set up %s: %s\n", name, why);
+    }
+    }
+}
+
+static void new_recovery_key(void)
+{
+    if (!vault_is_open()) {
+        kprintf("homes: there are no open encrypted homes to make a recovery key for.\n");
+        return;
+    }
+    kprintf("A new recovery key replaces the old one, which stops working.\n");
+    char password[ACCOUNT_PASSWORD_MAX + 1];
+    if (!read_root_password(password, sizeof password))
+        return;
+    int err = account_check_password("root", password, NULL);
+    secure_zero(password, sizeof password);
+    if (err != 0) {
+        kprintf("homes: that is not root's password; nothing was changed.\n");
+        return;
+    }
+    char key[CRYPT_RECOVERY_TEXT];
+    err = vault_new_recovery_key(key);
+    if (err < 0) {
+        kprintf("homes: can't make a new recovery key (%s); the old one still works.\n",
+                error_name(err));
+        return;
+    }
+    show_recovery_key(key);
+    secure_zero(key, sizeof key);
+}
+
+void cmd_homes(const char *args)
+{
+    if (!shell_is_root()) {
+        kprintf("homes: only root can see and change where the homes are kept (try 'sudo "
+                "homes')\n");
+        return;
+    }
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    strlcpy(line, args, sizeof line);
+    int count = shell_split(line, words, MAX_WORDS);
+    if (count < 0) {
+        kprintf("homes: too many words, or a missing \"\n");
+        return;
+    }
+    if (count == 0)
+        status();
+    else if (strcmp(words[0], "help") == 0)
+        help();
+    else if (strcmp(words[0], "setup") == 0 && count == 2)
+        setup(words[1]);
+    else if (strcmp(words[0], "recovery-key") == 0 && count == 1)
+        new_recovery_key();
+    else
+        kprintf("Usage: homes | homes setup PARTITION | homes recovery-key | homes help\n");
+}

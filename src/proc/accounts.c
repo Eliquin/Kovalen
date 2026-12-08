@@ -33,6 +33,7 @@
  * with its own lock held: the directory lock is the last of any).
  */
 #include "proc/accounts.h"
+#include "session/vault.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "sched/thread.h"
@@ -526,6 +527,11 @@ static int64_t ask_simple(uint32_t kind, const char *name, const char *secret,
 
 int account_check_password(const char *name, const char *password, struct cred *out)
 {
+    /* Encrypted homes not open yet: this password opens them first (the
+     * accounts are inside; session/vault.h). */
+    int locked = vault_before_password_check(name, password);
+    if (locked < 0)
+        return locked == -EAGAIN ? -EAGAIN : -EACCES;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_CHECK, name, password, NULL, &a);
     if (result == -ENAMETOOLONG || result == -EINVAL)
@@ -547,15 +553,18 @@ int account_check_password(const char *name, const char *password, struct cred *
     }
     if (out != NULL)
         *out = (struct cred){ e.uid, e.gid };
+    vault_password_known(name, password);   /* its key slot, the first time */
     return 0;
 }
 
 uint64_t account_wait_ms(const char *name)
 {
+    uint64_t locked = vault_wait_ms();
     struct account_svc_answer a;
     if (ask_simple(ACCOUNT_REQ_WAIT_MS, name, NULL, NULL, &a) < 0)
-        return 0;
-    return a.wait_ms > 60000 ? 60000 : a.wait_ms;   /* (a broken answer can't hang us) */
+        return locked;
+    uint64_t wait = a.wait_ms > 60000 ? 60000 : a.wait_ms;  /* (a broken answer can't hang us) */
+    return wait > locked ? wait : locked;
 }
 
 int account_change_password(const char *name, const char *old_password,
@@ -563,10 +572,15 @@ int account_change_password(const char *name, const char *old_password,
 {
     if (!account_new_password_acceptable(new_password))
         return -EINVAL;
+    int locked = vault_before_password_check(name, old_password);
+    if (locked < 0)
+        return locked == -EAGAIN ? -EAGAIN : -EACCES;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_CHANGE, name, old_password, new_password, &a);
     if (result == -ENAMETOOLONG)
         return -EACCES;
+    if (result == 0)
+        vault_password_changed(name, new_password);
     return (int)result;
 }
 
@@ -591,6 +605,8 @@ int account_create(const char *name, const char *password, uint32_t *uid_out)
         struct account_svc_entry e;
         *uid_out = directory_get(name, &e) ? e.uid : a.uid;
     }
+    if (result == 0)
+        vault_password_changed(name, password);  /* its key to the encrypted homes */
     return (int)result;
 }
 
@@ -602,6 +618,8 @@ int account_delete(const char *name)
         return -EPERM;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_DELETE, name, NULL, NULL, &a);
+    if (result == 0)
+        vault_account_deleted(name);
     return result == -ENAMETOOLONG ? -ENOENT : (int)result;
 }
 
@@ -617,6 +635,8 @@ int account_set_password(const char *name, const char *password)
     }
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_SET, name, password, NULL, &a);
+    if (result == 0)
+        vault_password_changed(name, password);
     return result == -ENAMETOOLONG ? -ENOENT : (int)result;
 }
 
@@ -657,6 +677,11 @@ bool accounts_persistent(void)
 void accounts_test_mode(bool on)
 {
     __atomic_store_n(&test_mode, on, __ATOMIC_RELEASE);
+}
+
+bool accounts_in_test_mode(void)
+{
+    return __atomic_load_n(&test_mode, __ATOMIC_ACQUIRE);
 }
 
 /* ------------------------------------------------------ the operations -- */

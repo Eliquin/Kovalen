@@ -11,6 +11,8 @@
 #include "fs/ext4.h"
 #include "fs/diskservice.h"
 #include "session/homes.h"
+#include "session/vault.h"
+#include "block/crypt.h"
 #include "block/block.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -106,7 +108,7 @@ static bool made_by_us(const char *path)
 /* Folders a disk service's place may never be: the system's own. */
 static const char *const system_folders[] = {
     "bin", "boot", "config", "dev", "etc", "home", "lib", "media", "mnt", "proc",
-    "res", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+    "res", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var", "vault",
 };
 
 /* A place the disk service may name (abi/volume.h, DISK_SVC_MOUNT): one
@@ -297,6 +299,10 @@ static int mount_at(struct block_device *dev, const char *path, bool system_plac
     err = mount_any(dev, &fs);
     if (err < 0)
         return err;
+    /* The encrypted homes: each home seen by its owner only, from the
+     * moment it is visible (fs/vfs.h, private_dir). */
+    if (strcmp(dev->name, VAULT_DEVICE) == 0)
+        fs->private_dir = HOMES_DISK_FOLDER;
     bool made = false;
     struct file_info info;
     if (vfs_stat(chosen, &info) == -ENOENT) {
@@ -741,5 +747,6 @@ int storage_shutdown(void)
     vfs_sync_all();
     int failures = vfs_unmount_all();
     block_sync(NULL);
+    vault_shutdown();                   /* the encrypted volumes' keys: wiped */
     return failures;
 }
