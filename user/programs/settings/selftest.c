@@ -701,7 +701,7 @@ static void test_anchors(void)
         &page_wifi, &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_security,
         &page_power,
         &page_datetime,
-        &page_storage, &page_about,
+        &page_storage, &page_apps, &page_about,
     };
     struct gfx_surface surface;
     if (gfx_surface_alloc(&surface, 720, 2400) < 0) {
@@ -782,6 +782,104 @@ static void test_real_shell_prompt(void)
     CHECK_EQ(p, PROMPT_SHELL);
 }
 
+/* The Apps page: the command it types into the hidden shell, and how it
+ * reads what Kondensar and sudo answer (transcripts as they print them,
+ * prompts and the echoed command line included). */
+static void test_apps(void)
+{
+    char command[96];
+    CHECK(uninstall_command("hello-window", false, true, command, sizeof command));
+    CHECK_STR(command, "uninstall hello-window --yes");
+    CHECK(uninstall_command("hello-window", true, false, command, sizeof command));
+    CHECK_STR(command, "sudo uninstall hello-window --yes --delete-data");
+    /* Nothing but an app's name ever reaches the shell. */
+    CHECK(!uninstall_command("hello; format sata1", false, true, command, sizeof command));
+    CHECK_STR(command, "");
+    CHECK(!uninstall_command("", false, true, command, sizeof command));
+    CHECK(!uninstall_command("../etc", false, true, command, sizeof command));
+    CHECK(!uninstall_command("Hello", false, true, command, sizeof command));
+    CHECK(!uninstall_command("hello-window", true, false, command, 20));    /* doesn't fit */
+    CHECK(!uninstall_command(NULL, false, true, command, sizeof command));
+
+#define VERDICT(t, name, d) uninstall_verdict((t), strlen(t), (name), (d))
+    int deleted = -1;
+    const char *done =
+        "root@kovalen:/# uninstall hello-window --yes\n"
+        "Uninstall hello-window 1.0. People's data (~/AppData/hello-window) is kept "
+        "(--delete-data deletes it).\n"
+        "hello-window uninstalled.\n"
+        "root@kovalen:/# ";
+    CHECK_EQ(VERDICT(done, "hello-window", &deleted), UNINSTALL_DONE);
+    CHECK_EQ(deleted, 0);
+    /* Another app's name in the line is not this one. */
+    CHECK_EQ(VERDICT(done, "hello", NULL), UNINSTALL_FAILED);
+    const char *with_data =
+        "alice@kovalen:/home/alice> sudo uninstall hello-window --yes --delete-data\n"
+        "root's password: \n"
+        "Uninstall hello-window 2.0. Everyone's data of it (~/AppData/\n"
+        "hello-window) is deleted too.\n"
+        "hello-window uninstalled.\n"
+        "Deleted /home/alice/AppData/hello-window\n"
+        "Deleted /home/bob/AppData/hello-window\n"
+        "alice@kovalen:/home/alice> ";
+    CHECK_EQ(VERDICT(with_data, "hello-window", &deleted), UNINSTALL_DONE);
+    CHECK_EQ(deleted, 2);
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo uninstall x --yes\nroot's password: \n"
+                     "Wrong password.\nalice@kovalen:/> ", "x", &deleted),
+             UNINSTALL_WRONG_PASSWORD);
+    CHECK_EQ(deleted, 0);
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo uninstall x --yes\nroot's password: \n"
+                     "Wrong password. The next try is possible in 4 s.\nalice@kovalen:/> ",
+                     "x", NULL), UNINSTALL_WRONG_PASSWORD);
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo uninstall x --yes\n"
+                     "Too many wrong passwords. Try again in 30 s.\nalice@kovalen:/> ", "x",
+                     NULL), UNINSTALL_TOO_MANY_TRIES);
+    CHECK_EQ(VERDICT("root@kovalen:/# uninstall gone --yes\nUninstall gone. People's data "
+                     "(~/AppData/\ngone) is kept (--delete-data deletes it).\n"
+                     "uninstall: no app of that name is installed\nroot@kovalen:/# ", "gone",
+                     NULL), UNINSTALL_NO_APP);
+    CHECK_EQ(VERDICT("root@kovalen:/# uninstall x --yes\n"
+                     "uninstall: no apps here (files not kept on the stick)\nroot@kovalen:/# ",
+                     "x", NULL), UNINSTALL_NO_PLACE);
+    /* The shell's root check, and Kondensar's. */
+    CHECK_EQ(VERDICT("bob@kovalen:/> uninstall x --yes\nuninstall: only root may do this. "
+                     "Try 'sudo uninstall x --yes'.\nbob@kovalen:/> ", "x", NULL),
+             UNINSTALL_NOT_ROOT);
+    CHECK_EQ(VERDICT("uninstall: only root removes apps (try: sudo uninstall x)\n", "x", NULL),
+             UNINSTALL_NOT_ROOT);
+    CHECK_EQ(VERDICT("root@kovalen:/# uninstall x --yes\nuninstall: I/O error\n"
+                     "root@kovalen:/# ", "x", NULL), UNINSTALL_FAILED);
+    CHECK_EQ(VERDICT("", "x", NULL), UNINSTALL_FAILED);
+    /* "x uninstalled." echoed as part of a command line is not the answer. */
+    CHECK_EQ(VERDICT("root@kovalen:/# echo x uninstalled.\nroot@kovalen:/# ", "x", NULL),
+             UNINSTALL_FAILED);
+#undef VERDICT
+    for (int r = UNINSTALL_DONE; r <= UNINSTALL_FAILED; r++)
+        CHECK(uninstall_result_text((enum uninstall_result)r)[0] != '\0');
+    CHECK(text_contains(uninstall_result_text(UNINSTALL_WRONG_PASSWORD), "root's password"));
+    CHECK(text_contains(uninstall_result_text(UNINSTALL_NO_PLACE), "stick"));
+
+    static struct app_row rows[4];
+    memset(rows, 0, sizeof rows);
+    strlcpy(rows[0].title, "zebra", sizeof rows[0].title);
+    strlcpy(rows[0].name, "zebra", sizeof rows[0].name);
+    strlcpy(rows[1].title, "Hello Window", sizeof rows[1].title);
+    strlcpy(rows[1].name, "hello-window", sizeof rows[1].name);
+    strlcpy(rows[2].title, "apple", sizeof rows[2].title);
+    strlcpy(rows[2].name, "b-apple", sizeof rows[2].name);
+    strlcpy(rows[3].title, "Apple", sizeof rows[3].title);
+    strlcpy(rows[3].name, "a-apple", sizeof rows[3].name);
+    app_rows_sort(rows, 4);
+    CHECK_STR(rows[0].name, "a-apple");
+    CHECK_STR(rows[1].name, "b-apple");
+    CHECK_STR(rows[2].name, "hello-window");
+    CHECK_STR(rows[3].name, "zebra");
+    app_rows_sort(rows, 0);
+
+    CHECK_STR(program_base("hello-window"), "hello-window");
+    CHECK_STR(program_base("bin/tool"), "tool");
+}
+
 int selftest_run(void)
 {
     test_search();
@@ -799,6 +897,7 @@ int selftest_run(void)
     test_shell_text();
     test_real_shell_prompt();
     test_info();
+    test_apps();
     test_anchors();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;

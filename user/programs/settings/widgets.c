@@ -470,6 +470,7 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
         [ICON_LOCK]       = 0xFF4A6FA5, [ICON_SECURITY]  = 0xFF2E8B57,
         [ICON_WIFI]       = 0xFF1F7AE0, [ICON_POWER]     = 0xFF3FA34D,
+        [ICON_APPS]       = 0xFF3B6FD8,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -628,6 +629,15 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
                                        (int32_t)U(2.6)), white);
         gfx_fill_rect(s, gfx_rect_make((int32_t)PX(5.3), (int32_t)PY(8.3), (int32_t)U(5.6),
                                        (int32_t)U(3.4)), white);
+        break;
+    case ICON_APPS:
+        /* Four rounded tiles: the apps. */
+        for (int row = 0; row < 2; row++)
+            for (int col = 0; col < 2; col++)
+                gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(4.5 + col * 6),
+                                                     (int32_t)PY(4.5 + row * 6), (int32_t)U(5),
+                                                     (int32_t)U(5)),
+                                    (int32_t)U(1.2), white);
         break;
     }
 }

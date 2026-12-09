@@ -1135,6 +1135,8 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
       start of its program ("install it again" when changed),
       `uninstall`, `apps`, the Start menu, *Install* in Files; installed
       and run on the Legion (Helium-513)
+- [x] Settings > Apps: the installed apps, and *Uninstall* (root's
+      password through sudo, data kept unless asked)
 
 **Apps** ✅
 - [x] Kondensar: zip, tar and gzip archives - a library, `/bin/kondensar`

@@ -1377,6 +1377,13 @@ app is the first one installed this way.
   desktop reads the list and each `app.conf`, its icon from the app),
   and *Install* on a `.kapp` in Files (a Terminal running `sudo install
   "FILE"`: the package and root's password in the open).
+- *Removed* from Settings > Apps (December 2026): the installed apps
+  (title, name, version, size, folder) with *Uninstall...* on each; its
+  sheet runs `uninstall NAME --yes [--delete-data]` in Settings' hidden
+  shell, `sudo ` and root's password (asked by the shell) when not root,
+  as Users does for accounts - no new kernel path, still root only. It
+  says when the app is open (it keeps running; it can't be started
+  again). KTEST `apps_uninstall_as_settings_apps_page_does`.
 - *Sample and tests*: `apps/hello-window` (a window; `~/AppData`
   counter; `--selftest`), hostile fixtures from `tests/make-kapps.py`;
   KTESTs `apps_` (parser, hash rule, install/update/uninstall, power

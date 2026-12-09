@@ -29,7 +29,7 @@
  *                  `settings --selftest` (selftest.c) can check it
  *   shell.c        a shell of our own, out of sight, for what only the
  *                  shell can do: passwords, accounts, the keyboard layout,
- *                  the kernel's version
+ *                  the kernel's version, uninstalling apps
  *   page_*.c       one file per category
  *
  * THE CONTROL LIST (immediate mode)
@@ -67,6 +67,7 @@
 #include "wm/wm.h"
 #include "lib/time.h"
 #include "look/look.h"
+#include "appconf.h"
 
 #define APP_TITLE        "Settings"
 #define OS_NAME          "Kovalen"
@@ -259,6 +260,57 @@ bool transcript_field(const char *text, size_t length, const char *label, char *
 /* The kernel's version from `info`'s first line ("Kovalen 0.1-dev (stage
  * 8) - a small ...": "0.1-dev (stage 8)"). False if there is none. */
 bool info_version(const char *text, size_t length, char *out, size_t size);
+
+/* ---- installed apps (page_apps.c) ---- */
+
+/* One installed app as the Apps page shows it: the kernel's list
+ * (SECURITY_APP_LIST: name, folder, program) and its app.conf (title,
+ * version), the folder's size added up in the background. */
+struct app_row {
+    char     name[APPCONF_NAME_MAX + 1];
+    char     title[APPCONF_TITLE_MAX + 1];      /* the name if unreadable  */
+    char     version[APPCONF_VERSION_MAX + 1];  /* "" if unreadable        */
+    char     program[APPCONF_PROGRAM_MAX + 1];
+    char     path[FILE_PATH_MAX];               /* "/InstalledApps/NAME"   */
+    uint64_t size;                              /* bytes, when size_known  */
+    bool     size_known;
+    bool     running;                           /* a program of it is open */
+};
+/* By title, ignoring case (then by name). */
+void app_rows_sort(struct app_row *rows, int count);
+/* "hello-window" of "bin/hello-window": what the running program is
+ * called in the process list. */
+const char *program_base(const char *program);
+
+/* The shell command that removes app `name`: "uninstall NAME --yes",
+ * " --delete-data" added if asked, "sudo " in front when not root.
+ * False (and "") if `name` is not an app's name (appconf_name_ok) - so
+ * nothing else can ever be typed into the shell - or it doesn't fit. */
+bool uninstall_command(const char *name, bool delete_data, bool root, char *out, size_t size);
+/* How it went, from everything the shell printed for it. */
+enum uninstall_result {
+    UNINSTALL_DONE,             /* "NAME uninstalled."                    */
+    UNINSTALL_WRONG_PASSWORD,   /* sudo: "Wrong password."                */
+    UNINSTALL_TOO_MANY_TRIES,   /* sudo: "Too many wrong passwords. ..."  */
+    UNINSTALL_NO_APP,           /* "no app of that name is installed"     */
+    UNINSTALL_NO_PLACE,         /* "no apps here (files not kept ...)"    */
+    UNINSTALL_NOT_ROOT,         /* "only root ..."                        */
+    UNINSTALL_FAILED,           /* anything else                          */
+};
+/* `*data_deleted` (may be NULL): how many homes' AppData/NAME went
+ * ("Deleted /home/..." lines), when it was done. */
+enum uninstall_result uninstall_verdict(const char *text, size_t length, const char *name,
+                                        int *data_deleted);
+/* The result in words, for the sheet. */
+const char *uninstall_result_text(enum uninstall_result r);
+
+/* `settings --uninstall-app NAME [--delete-data]` (page_apps.c): what
+ * the Apps page's Uninstall does - the same command, the same hidden
+ * shell, the same reading of its answer - without a window, for the
+ * kernel tests (src/proc/kapp_test.c). Root only: it never asks for a
+ * password. Prints the page's message; exit 0 removed, 1 not, 2 usage,
+ * 3 not root, 4 no apps here, 7 no such app. */
+int apps_uninstall_cli(int argc, char **argv);
 
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
@@ -457,7 +509,7 @@ void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color);
 enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
-    ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER,
+    ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -513,7 +565,7 @@ struct page {
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
                          page_network, page_wifi, page_sound, page_keyboard, page_mouse, page_users,
                          page_lock, page_security, page_power, page_datetime, page_storage,
-                         page_about;
+                         page_apps, page_about;
 
 /* The app's shared state (main.c). */
 struct app_state {

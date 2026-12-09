@@ -5,10 +5,13 @@
  *   settings PAGE         open it on a page: appearance, wallpaper,
  *                         display, notifications, network, sound,
  *                         keyboard, mouse, users, lock, power, datetime,
- *                         storage, about
+ *                         storage, apps, about
  *   settings --selftest   check its calculations without a window; exit
  *                         code = number of failed checks (the kernel
  *                         tests run it)
+ *   settings --uninstall-app NAME [--delete-data]
+ *                         the Apps page's Uninstall without a window, as
+ *                         root (the kernel tests; page_apps.c)
  *
  * THE WINDOW
  *   +-------------+--------------------------------------+
@@ -61,7 +64,7 @@ static const struct page *const pages[] = {
     &page_appearance, &page_wallpaper, &page_display, &page_notifications,
     &page_network, &page_wifi, &page_sound, &page_keyboard, &page_mouse,
     &page_users, &page_lock, &page_security, &page_power,
-    &page_datetime, &page_storage, &page_about,
+    &page_datetime, &page_storage, &page_apps, &page_about,
 };
 #define PAGE_COUNT ((int)(sizeof pages / sizeof pages[0]))
 
@@ -1196,6 +1199,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest_run();
+    if (argc >= 2 && strcmp(argv[1], "--uninstall-app") == 0)
+        return apps_uninstall_cli(argc, argv);
     int wanted = -1;
     if (argc == 2) {
         for (int i = 0; i < PAGE_COUNT; i++)

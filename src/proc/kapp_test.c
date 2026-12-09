@@ -239,3 +239,112 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
 }
+
+/*
+ * Settings > Apps (user/programs/settings/page_apps.c) uninstalls the way
+ * its Uninstall button does: `settings --uninstall-app NAME` builds the
+ * page's command, types it into a hidden shell of its own (a terminal,
+ * SYS_TERMINAL_OPEN, as the page does) and reads the answer with the
+ * page's own code, printing the message the page would show. Without a
+ * window there is nobody to ask root's password, so it runs as root (the
+ * page's sudo and password path is the Users page's, and reading its
+ * answers is checked by `settings --selftest`). Also: an app removed
+ * while its program is open - the open image keeps working, the app
+ * can't be started again, and the leftovers go at the next start.
+ */
+KTEST(apps_uninstall_as_settings_apps_page_does)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/names.txt", &info) < 0) {
+        kprintf("(no packages on a host-made disk: nothing to test)\n");
+        return;
+    }
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+
+    /* No place for apps: said in words. */
+    apps_detach();
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app", "hello-window"), 4);
+    KCHECK(said("No apps here"));
+
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_USER, "hello-window", "--selftest"), 0);
+    static char data[FILE_PATH_MAX], starts[FILE_PATH_MAX];
+    data_folder(data);
+    ksnprintf(starts, sizeof starts, "%s/starts.txt", data);
+    KCHECK_EQ(vfs_stat(starts, &info), 0);
+
+    /* Not root, and no window to ask root's password in: refused. */
+    KCHECK_RUN(RUN(CRED_USER, "settings", "--uninstall-app", "hello-window"), 3);
+    KCHECK_EQ(entries(), 1);
+    /* Only an app's name is ever typed into the shell. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app", "x;reboot"), 1);
+    KCHECK(said("not an app's name"));
+    KCHECK_EQ(entries(), 1);
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app"), 2);
+
+    /* The app is "running": its program held open as the loader holds
+     * it (exec_policy_open_image: checked, and nobody may write it). */
+    struct vfs_file *image = NULL;
+    uint64_t image_size = 0;
+    KCHECK_EQ(exec_policy_open_image(APPS "/hello-window/hello-window", 64u << 20, &image,
+                                     &image_size), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app", "hello-window"), 0);
+    KCHECK(said("Hello Window was uninstalled") && said("~/AppData/hello-window"));
+    struct security_app *list = kmalloc(sizeof *list * 4);
+    KCHECK(list != NULL);
+    if (list != NULL)
+        KCHECK_EQ(apps_list(list, 4), 0);
+    kfree(list);
+    KCHECK_EQ(vfs_stat(APPS "/hello-window", &info), -ENOENT);
+    if (image != NULL) {
+        /* The running program's bytes are still there for it. */
+        char head[4] = { 0 };
+        KCHECK_EQ(vfs_read(image, head, 4), 4);
+        KCHECK(head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F');
+        exec_policy_close_image(image);
+    }
+    /* It can't be started again; the data stays (not asked). */
+    KCHECK_EQ(RUN(CRED_USER, "hello-window", "--selftest"), -ENOENT);
+    KCHECK_EQ(vfs_stat(starts, &info), 0);
+    /* What couldn't be deleted while open goes at the next start. */
+    security_store_attach(fs, TOP, "Kovalen/System");
+    KCHECK_EQ(entries(), 0);
+
+    /* Gone already: said so. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app", "hello-window"), 7);
+    KCHECK(said("No app of that name"));
+
+    /* With everyone's data. */
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--uninstall-app", "hello-window", "--delete-data"),
+               0);
+    KCHECK(said("Hello Window was uninstalled, and its data in ") && said("deleted"));
+    KCHECK_EQ(vfs_stat(data, &info), -ENOENT);
+    KCHECK_EQ(entries(), 0);
+
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}

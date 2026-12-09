@@ -891,3 +891,135 @@ bool info_version(const char *text, size_t length, char *out, size_t size)
     out[0] = '\0';
     return false;
 }
+
+/* ------------------------------------------------------- installed apps -- */
+
+/*
+ * The Apps page (page_apps.c) removes an app the way a person would in
+ * the Terminal: `uninstall NAME --yes` (Kondensar's program, as root;
+ * `sudo` in front for anyone else, which asks root's password). What
+ * Kondensar and the shell print is read here, line by line - the echoed
+ * command line left out, since it holds the app's name too.
+ */
+
+bool uninstall_command(const char *name, bool delete_data, bool root, char *out, size_t size)
+{
+    if (size > 0)
+        out[0] = '\0';
+    if (name == NULL || !appconf_name_ok(name))
+        return false;
+    int n = snprintf(out, size, "%suninstall %s --yes%s", root ? "" : "sudo ", name,
+                     delete_data ? " --delete-data" : "");
+    if (n < 0 || (size_t)n >= size) {
+        if (size > 0)
+            out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* Does line[0..n) start with `prefix`? */
+static bool line_starts(const char *line, size_t n, const char *prefix)
+{
+    size_t k = strlen(prefix);
+    return n >= k && memcmp(line, prefix, k) == 0;
+}
+
+/* Does line[0..n) contain `part`? */
+static bool line_has(const char *line, size_t n, const char *part)
+{
+    size_t k = strlen(part);
+    for (size_t i = 0; k <= n && i + k <= n; i++)
+        if (memcmp(line + i, part, k) == 0)
+            return true;
+    return false;
+}
+
+enum uninstall_result uninstall_verdict(const char *text, size_t length, const char *name,
+                                        int *data_deleted)
+{
+    enum uninstall_result result = UNINSTALL_FAILED;
+    bool done = false;
+    int deleted = 0;
+    char done_line[APPCONF_NAME_MAX + 16];
+    snprintf(done_line, sizeof done_line, "%s uninstalled.", name != NULL ? name : "");
+    size_t done_n = strlen(done_line);
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n')
+            end++;
+        const char *line = text + start;
+        size_t n = end - start;
+        start = end + 1;
+        if (n == 0 || is_command_line(line, n))
+            continue;
+        if (n == done_n && memcmp(line, done_line, n) == 0) {
+            done = true;
+        } else if (line_starts(line, n, "Deleted /home/")) {
+            deleted++;
+        } else if (line_starts(line, n, "Wrong password")) {
+            result = UNINSTALL_WRONG_PASSWORD;
+        } else if (line_starts(line, n, "Too many wrong passwords")) {
+            result = UNINSTALL_TOO_MANY_TRIES;
+        } else if (line_has(line, n, "no app of that name")) {
+            result = UNINSTALL_NO_APP;
+        } else if (line_has(line, n, "no apps here")) {
+            result = UNINSTALL_NO_PLACE;
+        } else if (line_has(line, n, "only root")) {
+            result = UNINSTALL_NOT_ROOT;
+        }
+    }
+    if (data_deleted != NULL)
+        *data_deleted = done ? deleted : 0;
+    return done ? UNINSTALL_DONE : result;
+}
+
+const char *uninstall_result_text(enum uninstall_result r)
+{
+    switch (r) {
+    case UNINSTALL_DONE:           return "It was uninstalled.";
+    case UNINSTALL_WRONG_PASSWORD: return "That is not root's password; nothing was removed.";
+    case UNINSTALL_TOO_MANY_TRIES: return "Too many wrong passwords: wait a little, then try "
+                                          "again.";
+    case UNINSTALL_NO_APP:         return "No app of that name is installed: it may have been "
+                                          "uninstalled already.";
+    case UNINSTALL_NO_PLACE:       return "No apps here: your files are not kept on this "
+                                          "stick.";
+    case UNINSTALL_NOT_ROOT:       return "Only root may remove apps.";
+    case UNINSTALL_FAILED:         break;
+    }
+    return "It was not uninstalled.";
+}
+
+static int compare_apps(const struct app_row *a, const struct app_row *b)
+{
+    for (size_t i = 0;; i++) {
+        char x = lower(a->title[i]), y = lower(b->title[i]);
+        if (x != y)
+            return (unsigned char)x < (unsigned char)y ? -1 : 1;
+        if (x == '\0')
+            break;
+    }
+    return strcmp(a->name, b->name);
+}
+
+void app_rows_sort(struct app_row *rows, int count)
+{
+    /* Insertion sort: a few dozen apps at most. */
+    for (int i = 1; i < count; i++) {
+        struct app_row row = rows[i];
+        int j = i;
+        while (j > 0 && compare_apps(&rows[j - 1], &row) > 0) {
+            rows[j] = rows[j - 1];
+            j--;
+        }
+        rows[j] = row;
+    }
+}
+
+const char *program_base(const char *program)
+{
+    const char *slash = strrchr(program, '/');
+    return slash != NULL ? slash + 1 : program;
+}
