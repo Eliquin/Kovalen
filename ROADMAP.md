@@ -1163,8 +1163,11 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 
 ## Next: the platform (order agreed with the owner, December 2026)
 
-1. [ ] **Fonts as files**: the pre-rendered fonts leave the programs and
-       become checked files in `/res/fonts` (in progress)
+1. [x] **Fonts as files**: the 14 pre-rendered fonts left the programs
+       for one checked file, `/res/fonts/fonts.kfp`, mapped from the page
+       cache and shared by every program; text pixel-identical; 4.5 MB
+       less in the programs, the ISO 3.8 MB smaller; two small fonts stay
+       built in for the login and secure screens (debt K216-K219)
 2. [ ] **musl**: a full C library with musl's interface kept exactly;
        its Linux system calls become Kovalen's inside the library, never
        in the kernel. Threads, clocks, `mmap`, files and sockets real
