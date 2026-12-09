@@ -222,6 +222,10 @@ KTEST(boot_policy_knows_the_critical_files)
     KCHECK_EQ(boot_policy_class("/boot/bin/initk2"), BOOT_FILE_OPTIONAL);
     KCHECK_EQ(boot_policy_class("/boot/bin/hello"), BOOT_FILE_OPTIONAL);
     KCHECK_EQ(boot_policy_class("/boot/res/wallpaper.png"), BOOT_FILE_OPTIONAL);
+    /* The font file is listed and checked, but optional: left out, every
+     * program draws with its built-in fonts (user/gfx/fonts.c), the login
+     * and secure screens included. */
+    KCHECK_EQ(boot_policy_class("/boot/res/fonts/fonts.kfp"), BOOT_FILE_OPTIONAL);
     KCHECK_EQ(boot_policy_class("/boot/firmware/iwlwifi.ucode"), BOOT_FILE_OPTIONAL);
     /* Where the kernel finds a program too (src/proc/programs.c). */
     KCHECK_EQ(boot_policy_class("/boot/desktop"), BOOT_FILE_CRITICAL);

@@ -13,6 +13,8 @@
 #
 #   release-clean      nothing changed                   policy met, login screen
 #   release-optional   /boot/bin/hello changed           met without it, login screen
+#   release-font       the font file changed             met without it, login screen
+#                                                        with the built-in fonts
 #   release-kernel     /boot/kernel.elf changed          rescue console
 #   release-critical   /boot/bin/desktop changed         rescue console
 #   release-service    a service file changed            rescue console
@@ -72,6 +74,7 @@ NOT_STARTED="Init: not started - the release boot policy was not met"
 CASES=(
 "release-clean    |release|boot:Boot policy: release - met: every boot file matched"
 "release-optional |release|boot:Boot policy: release - met without 1 optional file"
+"release-font     |release|boot:Boot policy: release - met without 1 optional file|fonts: /res/fonts/fonts.kfp: can't open it"
 "release-kernel   |release|rescue:release boot policy: the kernel (/boot/kernel.elf) does not match its hash|$NOT_STARTED"
 "release-critical |release|rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|$NOT_STARTED"
 "release-service  |release|rescue:release boot policy: the critical file /boot/res/services/sessionk.conf does not match|$NOT_STARTED"
@@ -94,6 +97,7 @@ prepare() {
     case "$name" in
     release-clean)    ;;
     release-optional) change "$s" /boot/bin/hello ;;
+    release-font)     change "$s" /boot/res/fonts/fonts.kfp ;;
     release-kernel)   change "$s" /boot/kernel.elf ;;
     release-critical) change "$s" /boot/bin/desktop ;;
     release-service)  change "$s" /boot/res/services/sessionk.conf ;;

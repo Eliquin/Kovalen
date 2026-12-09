@@ -2,7 +2,11 @@
  * font.h - smooth proportional text.
  *
  * The fonts are pictures made ahead of time (tools/make_font.py draws
- * them with FreeType when you add a size) and compiled in. Each character
+ * them with FreeType) and kept in one font file on the boot image,
+ * /res/fonts/fonts.kfp, which the library maps the first time a program
+ * asks for a font and shares between programs (gfx/fontpack.h: the
+ * format and its checks; gfx/fonts.c: loading, and the two small fonts
+ * compiled in for when the file can't be used). Each character
  * ("glyph") is a small COVERAGE MASK - how much of each pixel the letter
  * covers, 16 levels - drawn in any colour, so letters have soft,
  * anti-aliased edges. Each glyph has its own width ("advance"), so an
@@ -13,6 +17,7 @@
  *   GFX_FONT_SANS       Inter Regular,      11 13 16 20 28 pixels
  *   GFX_FONT_SANS_BOLD  Inter SemiBold,        13 16 20 28 pixels
  *   GFX_FONT_MONO       JetBrains Mono,     14 16 pixels (with box drawing)
+ *                       and, with gfx_font_exact only, 12 20 24 (Notepad's zoom)
  * Both are free fonts: Inter under the SIL Open Font License 1.1, JetBrains
  * Mono under the Apache License 2.0 (see fonts/LICENSE-*.txt).
  *
@@ -26,9 +31,7 @@
  * pixels down from the top. So text drawn at y and the next line at
  * y + line_height never touch.
  *
- * All the fonts together are about 250 KB. Only programs that draw text
- * carry them: the user library is an archive, and the linker takes from
- * it only the parts a program actually calls.
+ * A font pointer stays good for the whole life of the program.
  */
 #ifndef GFX_FONT_H
 #define GFX_FONT_H
@@ -38,7 +41,7 @@
 #include <stdbool.h>
 #include "gfx/gfx.h"
 
-/* Marks "no glyph" in a font's latin1 table (used by the generated files). */
+/* Marks "no glyph" in a font's latin1 table. */
 #define NONE 0xFFFF
 
 struct gfx_glyph {
@@ -71,8 +74,14 @@ enum gfx_font_style {
     GFX_FONT_MONO,
 };
 
-/* The font of that style closest to `size` pixels (never NULL). */
+/* The font of that style closest to `size` pixels (never NULL). The
+ * first call loads the font file (gfx/fonts.c); if it can't be used,
+ * every size is a built-in font. */
 const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size);
+
+/* That exact size if the font file has it (Mono 12, 20, 24 are only
+ * reached this way), else what gfx_font_get gives (never NULL). */
+const struct gfx_font *gfx_font_exact(enum gfx_font_style style, int32_t size);
 
 /* The glyph for a character, or the font's '?' if it has none. */
 const struct gfx_glyph *gfx_font_glyph(const struct gfx_font *font, uint32_t codepoint);

@@ -413,6 +413,8 @@ Graphics:
   <sub>✅</sub>
 - Graphics abstraction.
   <sub>✅ `user/gfx` (surfaces, blending, anti-aliased lines and fonts, images).</sub>
+- Fonts and text rendering *(added)*.
+  <sub>✅ Inter and JetBrains Mono, pre-drawn with FreeType at build time into one versioned font file (`/res/fonts/fonts.kfp`), mapped from the page cache and shared by every program, checked strictly before use (fuzzed), hash checked at boot; two small built-in fonts when it can't be used. 🟡 No run-time rasteriser: new sizes are drawn on the build machine; no kerning, Latin-1 and symbols only.</sub>
 - 2D drawing.
   <sub>✅</sub>
 - Window management.

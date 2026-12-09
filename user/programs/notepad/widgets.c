@@ -17,12 +17,14 @@ struct fonts fonts;
 /* ------------------------------------------------------------- the zoom -- */
 
 /*
- * The document font comes in these sizes: the library's Mono 14 and 16,
- * and Notepad's own 12, 20 and 24 (font_mono_*.c, made by
- * tools/make_font.py from the same JetBrains Mono). Real sizes, not
- * scaled pictures: the letters stay sharp at every zoom step.
+ * The document font comes in these sizes, all JetBrains Mono from the
+ * font file (/res/fonts/fonts.kfp): 14 and 16 are the sizes every program
+ * gets from gfx_font_get, 12, 20 and 24 are there for Notepad's zoom
+ * (gfx_font_exact). Real sizes, not scaled pictures: the letters stay
+ * sharp at every zoom step. Without the font file every step is the
+ * built-in Mono 14 (the zoom then changes nothing, but text stays
+ * readable).
  */
-extern const struct gfx_font notepad_font_mono_12, notepad_font_mono_20, notepad_font_mono_24;
 const int32_t zoom_sizes[ZOOM_STEPS] = { 12, 14, 16, 20, 24 };
 
 int32_t fonts_set_text_size(int32_t size)
@@ -34,14 +36,7 @@ int32_t fonts_set_text_size(int32_t size)
             best = i;
     }
     size = zoom_sizes[best];
-    if (size == 12)
-        fonts.text = &notepad_font_mono_12;
-    else if (size == 20)
-        fonts.text = &notepad_font_mono_20;
-    else if (size == 24)
-        fonts.text = &notepad_font_mono_24;
-    else
-        fonts.text = gfx_font_get(GFX_FONT_MONO, size);
+    fonts.text = gfx_font_exact(GFX_FONT_MONO, size);
     /* One cell = the advance of a space (fonts measure in 1/16 pixels),
      * rounded up so neighbouring letters never touch. */
     fonts.cell = (gfx_font_glyph(fonts.text, ' ')->advance + 15) / 16;

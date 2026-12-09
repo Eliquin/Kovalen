@@ -133,7 +133,8 @@ USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
 
 # The user library is an ARCHIVE (libkovalen.a): a bundle of object files
 # from which the linker takes only those a program needs. A program that
-# never draws doesn't carry the graphics code and its ~250 KB of fonts.
+# never draws doesn't carry the graphics code (nor its two built-in fonts,
+# ~40 KB: the others are in the font file, res/fonts/, read at run time).
 # crt0 (the program's entry point) is linked separately: every program
 # needs it, and nothing in a program calls it by name.
 USER_CRT0        := build/user/lib/crt0.asm.o
@@ -159,6 +160,12 @@ FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
 RESOURCES    := $(sort $(wildcard res/*.bmp res/*.png))
 # Default settings, shown as /res/defaults (see user/include/settings.h).
 DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
+# The font file, shown as /res/fonts: every font and size the programs
+# draw text with, mapped by the user library at run time (user/gfx/
+# fontpack.h). Made by tools/make_font.py; committed. Hash checked like
+# every boot file: a font file changed on the stick is left out, and the
+# programs fall back to their built-in fonts (user/gfx/fonts.c).
+FONTS        := $(sort $(wildcard res/fonts/*.kfp))
 # Service files, shown as /res/services: what initk (process 1) starts
 # (docs/SERVICES.md section 4). They come from the boot image, so they are
 # hash checked like every boot file: a service file changed on the stick
@@ -369,6 +376,9 @@ define make_conf
 	@for defaults in $(notdir $(DEFAULTS)); do \
 	    echo "    module_path: boot():/boot/res/defaults/$$defaults" >> $(2).modules; \
 	done
+	@for font in $(notdir $(FONTS)); do \
+	    echo "    module_path: boot():/boot/res/fonts/$$font" >> $(2).modules; \
+	done
 	@for service in $(notdir $(SERVICES)); do \
 	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
 	done
@@ -421,6 +431,8 @@ define make_files_list
 	       printf '%s  /boot/res/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(DEFAULTS); do \
 	       printf '%s  /boot/res/defaults/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(FONTS); do \
+	       printf '%s  /boot/res/fonts/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(SERVICES); do \
 	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FIRMWARE); do \
@@ -431,7 +443,7 @@ define make_hashes
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
 	@mv -f $@.new $@
 endef
-HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(FIRMWARE) \
                 build/firmware.list GNUmakefile
 
 build/files.b2: $(HASHED_FILES)
@@ -523,6 +535,8 @@ define make_iso
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
+	$(if $(FONTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/fonts && \
+	    cp $(FONTS) $(call iso_root_of,$(2))/boot/res/fonts/)
 	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
 	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
@@ -538,7 +552,7 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 
@@ -748,6 +762,23 @@ kondensar-host-test: build/host/kondensar_test build/kondensar-archives/.made
 	@tests/host/kondensar-check.sh build/host/kondensar-work build/kondensar-archives/src
 	@rm -f build/host/kondensar-work/big.zip build/host/kondensar-work/big.tar
 host-tests: kondensar-host-test
+
+# The font file and its reader (tests/host/font_test.c): every font the
+# same, pixel for pixel, as when the fonts were compiled into the
+# programs; each kind of damage refused; random damage never read past.
+FONT_HOST_SOURCES := tests/host/font_test.c user/gfx/fontpack.c user/gfx/font.c \
+                     user/gfx/surface.c user/gfx/fonts/sans_13.c user/gfx/fonts/mono_14.c
+build/host/font_test: $(FONT_HOST_SOURCES) user/gfx/fontpack.h user/gfx/font.h user/gfx/gfx.h \
+                      user/programs/gfxtest_fonts.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=undefined -Isrc -Iuser/include -Iuser $(FONT_HOST_SOURCES) -o $@
+.PHONY: font-host-test
+font-host-test: build/host/font_test $(FONTS)
+	@echo '==> host check (fonts):'
+	@build/host/font_test res/fonts/fonts.kfp
+host-tests: font-host-test
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).
 test-plain test-iommu test-one: build/kondensar-archives/.made
@@ -806,7 +837,7 @@ test-stress:
 	$(MAKE) test-one KTEST=foundation_stress STRESS_DISK_MB=1200 TEST_TIMEOUT=3600
 .PHONY: test-stress
 
-# One kernel test (or every test whose name contains KTEST), REPEAT times
+# One kernel test (or every test whose name contains KTEST; KTEST=a,b: a or b), REPEAT times
 # over, to chase a failure that comes once in many runs:
 #   make test-one KTEST=futex_in_shared_memory REPEAT=50
 # KTEST_CMDLINE adds boot options, e.g. KTEST=tickless KTEST_CMDLINE=nohz=off.

@@ -1262,6 +1262,37 @@ Later, not now: moving `recover` and `image` out of the kernel into
 programs (the kernel keeping device access and policy), so a bug in them
 can't take the system down.
 
+**Fonts out of the programs (December 2026).** The fonts were C arrays
+(`tools/make_font.py` output, about 22,000 lines) compiled into every
+program that drew text: 225-370 KB per graphical program, 4.4 MB over
+the 19 of them. Now they are one versioned binary file,
+`/res/fonts/fonts.kfp` (417 KB: Sans 11-28, Sans Bold 13-28, Mono 12-24;
+format and rules in `user/gfx/fontpack.h`), made by `make_font.py pack`
+and committed like the other pictures in `res/`. The library maps it
+read-only at a program's first text (page-cache frames, shared by every
+program), checks every offset, length, count and table first and
+refuses a bad file with the reason (`gfx_font_pack_parse`, host fuzz
+target `fonts` in `make fuzz-net-quick`), and falls back to two built-in
+fonts (Sans 13 and Mono 14, ~40 KB, in `user/gfx/fonts/`) when the file
+is missing, left out by the boot check or refused - so the login and
+secure screens always draw text - logging why once per program. The
+file is in the boot's list of hashes as an optional file (a changed
+copy is left out; `make test-boot-policy` case `release-font`).
+Rendering is unchanged pixel for pixel: the file was converted byte for
+byte from the old arrays, and `make host-tests` and `gfxtest` compare
+every font with hashes of its content and of what the drawing code drew
+from the old compiled-in font (`user/programs/gfxtest_fonts.h`);
+`tests/font-shots.sh` takes before/after pictures (login, desktop,
+secure screen, Notepad at all five zooms, terminal, Settings: 0 pixels
+differ). Measured in QEMU: the ISO 26.9 -> 23.1 MB, RAM the boot modules
+hold 20 -> 16 MiB; programs' own memory unchanged (23.9 MB for 13
+programs); opening, mapping and checking the file costs 0.35 ms per
+program (`gfxtest`); app start to a still window (screen polled: notepad,
+calc, settings, sysmon, files, 3 times each) the same within the
+measurement's noise (0.1-0.6 s either way). Notepad's own Mono
+12/20/24 are in the file too (`gfx_font_exact`); `gfx_font_get` still
+chooses among the same sizes as before. Debt K216-K219.
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and
@@ -1464,6 +1495,10 @@ confirming.
 | K213 | Tickless idle not yet checked on the Legion: expect the boot line "Timer: tickless idle ...", `power` showing a handful of timer interrupts a second on idle processors and sleeps of tens of milliseconds, deeper C-states' share up; then the discharge rate at idle against the entry "Kovalen (power management off)" (now also `nohz=off`) | Tickless | Legion confirmation pending |
 | K214 | The profiler samples busy processors only; its idle share is the scheduler's measured idle time in 1 ms units (not samples), so `profile` can't say what an idle processor was doing when it woke (always the idle loop) | Tickless | accepted |
 | K215 | No AVX in user programs: the kernel saves only the SSE state (`fxsave`) and never sets XCR0, so a program that uses AVX/AVX2 gets an invalid-opcode fault; video decoders and Rust SIMD need it (see "Groundwork for video playback") | Platform | open |
+| K216 | The test stick's Limine entry holds 127 of the 128 modules the kernel takes (`BOOT_MAX_MODULES`, with the four Wi-Fi firmware files; the font file took one of the last two): the next boot file needs the limit raised (`boot_info.h`, `verified_boot.c`'s tables, the check in `make_conf`) or files bundled as the fonts were | Fonts | raise to 256 with the next boot file |
+| K217 | Inter is not on this build machine: `res/fonts/fonts.kfp` was converted from the old generated C arrays, and `make_font.py pack` was checked to give the same bytes only for JetBrains Mono (all five sizes). Drawing Inter again needs the same Inter release and FreeType, else every Sans glyph may change: then check by eye (`tests/font-shots.sh`) and make the golden numbers again (`build/host/font_test FILE --print`) | Fonts | when a size or font is added |
+| K218 | Without the font file every size of a style is the one built-in font (Sans 13 or Mono 14): headings shrink and Notepad's zoom does nothing; every graphical program logs the same warning once (a dozen lines in a boot) | Fonts | accepted (rescue only) |
+| K219 | The built-in fonts (~40 KB) are still in each of the 19 graphical programs' files; the font file is mapped whole and checked whole at each program's first text (the glyph and Latin-1 tables, ~75 KB of its 417 KB, are read) | Fonts | accepted; measured in `gfxtest` |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

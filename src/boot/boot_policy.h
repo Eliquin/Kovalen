@@ -28,9 +28,11 @@
  * typed); and every service file (/boot/res/services/: what process 1
  * starts, as whom). Each must be in the list of hashes, be loaded, and
  * match. Everything else is optional: a picture, a game, a default
- * setting, firmware. Leaving an optional file out is always safe - a file
- * that is left out is never read or run - so the difference between the
- * classes is only whether the boot goes on.
+ * setting, firmware, the font file (/boot/res/fonts/: left out, every
+ * program draws with the two fonts built into the library, the login
+ * and secure screens included). Leaving an optional file out is always
+ * safe - a file that is left out is never read or run - so the
+ * difference between the classes is only whether the boot goes on.
  *
  * THE LIST (/boot/limine/hashes.b2, b2sum's format) is read strictly,
  * once: every line "<128 lowercase hex digits>  <path>" (or " *" before
