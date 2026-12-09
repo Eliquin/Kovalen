@@ -27,8 +27,8 @@
  *   ui.c         drawing pieces: icons, status dots, sparklines, graphs.
  *   main.c       the window, the navigation rail, the top bar, settings,
  *                and the event loop of the UI THREAD, which only draws.
- *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events, Drivers,
- *                Services.
+ *   view_*.c     the pages: Summary, Sensors, Thermal, Power, Devices, Firmware,
+ *                Diagnostics, Events, Drivers, Services.
  *
  * VALUES
  * Every value is an int64_t in thousandths of its unit ("milli"): 54.5
@@ -38,10 +38,15 @@
  * WHAT IS NOT HERE, AND WHY
  * The battery and the AC adapter come from the kernel's power service
  * (HWINFO_POWER), which reads the firmware's _BST, _BIX/_BIF and _PSR
- * through the AML interpreter; without it (acpi=noaml) they show as
- * unavailable. Fan speeds are not read yet: never guessed (debt K105).
- * The chipset's (PCH) temperature has no register that is reliable
- * without ACPI either (K106).
+ * through the AML interpreter; the firmware's own temperature sensors
+ * (ACPI thermal zones, Intel INT3403) from its thermal reader
+ * (HWINFO_THERMAL); the AML interpreter's counts, its device list, its
+ * events and the backlight's levels from HWINFO_FIRMWARE. Without the
+ * interpreter (acpi=noaml) they show as unavailable. Fan speeds are not
+ * read: laptops like the Legion 5 leave the fans to the embedded
+ * controller and show no fan in ACPI - never guessed (K105). The
+ * chipset's (PCH) temperature has no register that is reliable without
+ * ACPI either (K106).
  */
 #ifndef SYSMON_H
 #define SYSMON_H
@@ -205,6 +210,25 @@ bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size);
  * zero). answer_ok is this with newest = 1. */
 bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char *why,
                        size_t why_size);
+/* ---- the firmware: sensors, power, events (all pure) ---- */
+
+/* ACPI's tenths of a kelvin as milli-degrees Celsius: 3132 -> 40000. */
+int64_t decikelvin_milli(uint32_t dk);
+/* Why a firmware sensor has no reading now ("not read: ..."); "" if it has. */
+const char *thermal_reason(const struct hwinfo_thermal_sensor *t);
+/* What a Notify value means (0x80 "status changed"), as the kernel's aml.c. */
+const char *notify_meaning(uint32_t value);
+const char *fw_event_kind_name(uint32_t kind);      /* "Notify", "EC query", ... */
+/* One firmware event: "Notify 0x80 (status changed)", "EC query _Q37". */
+void fw_event_text(const struct hwinfo_fw_event *e, char *out, size_t size);
+/* Minutes the remaining energy lasts at an average draw (mWh, mW);
+ * -1 when no honest answer (under 0.1 W, or unknown). */
+int64_t minutes_at_rate(uint32_t remaining_mwh, int64_t avg_mw);
+/* The average, lowest and highest valid value of a history; false if none. */
+bool history_stats(const int64_t *v, uint32_t n, int64_t *avg, int64_t *lo, int64_t *hi);
+/* "discharging", "charging", "full", "plugged in, not charging". */
+const char *power_state_text(uint32_t state);
+
 /* Make sure a fixed-size string field ends inside itself. */
 void terminate(char *field, size_t size);
 #define TERMINATE(f) terminate((f), sizeof (f))
@@ -371,7 +395,35 @@ struct snapshot {
      * kernel. */
     bool     cpu_power_valid;
     struct hwinfo_cpu_power cpu_power;
+    /* The firmware's temperature sensors (HWINFO_THERMAL): thermal_valid
+     * false on a kernel without the op or without the AML interpreter.
+     * Their sensors are "acpi.temp.N" (N = the index here). */
+    bool     thermal_valid;
+    struct hwinfo_thermal thermal;
+    /* The firmware view (HWINFO_FIRMWARE): false on a kernel without it. */
+    bool     firmware_valid;
+    struct hwinfo_firmware firmware;
 };
+
+/* The fans, in words: a short value ("controlled by the firmware") and
+ * why (no fan device in ACPI, or which one there is). */
+void fans_text(const struct snapshot *s, char *value, size_t value_size, char *detail,
+               size_t detail_size);
+/* The kernel's record of the firmware sensor behind "acpi.temp.N"; NULL. */
+const struct hwinfo_thermal_sensor *thermal_sensor_of(const struct snapshot *snap,
+                                                      const char *key);
+
+/* The Power and Firmware pages' rows (view_power.c, view_firmware.c),
+ * apart from their drawing so the self-test can read them. */
+struct info_row {
+    char     label[32];
+    char     value[160];
+    uint32_t color;
+};
+size_t power_battery_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_policy_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t firmware_summary_rows(const struct snapshot *snap, char rows[][2][120], size_t max);
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */
 #define NVME_MAX 8
@@ -553,7 +605,11 @@ enum {
     REPORT_BOOT       = 1u << 9,    /* boot check, policy, options, steps    */
     REPORT_DEVICES    = 1u << 10,   /* PCI, USB, NVMe, ... and ACPI tables   */
     REPORT_DISKS      = 1u << 11,   /* each NVMe disk's health (SMART)       */
-    REPORT_ALL        = (1u << 12) - 1,
+    REPORT_THERMAL    = 1u << 12,   /* every temperature, the fans           */
+    REPORT_POWER      = 1u << 13,   /* battery, power drawn, charger, lid,
+                                       backlight                             */
+    REPORT_FIRMWARE   = 1u << 14,   /* AML, the ACPI devices, recent events  */
+    REPORT_ALL        = (1u << 15) - 1,
 };
 /* Those parts as text; returns its length (cut to size - 1). */
 size_t report_build_parts(const struct snapshot *snap, const struct inventory *inv,
@@ -594,8 +650,9 @@ int selftest_run(void);
 
 /* ---------------------------------------------------------------- ui ---- */
 
-enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_DEVICES, PAGE_DIAGNOSTICS, PAGE_EVENTS,
-            PAGE_DRIVERS, PAGE_SERVICES, PAGE_COUNT };
+enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_THERMAL, PAGE_POWER, PAGE_DEVICES,
+            PAGE_FIRMWARE, PAGE_DIAGNOSTICS, PAGE_EVENTS, PAGE_DRIVERS, PAGE_SERVICES,
+            PAGE_COUNT };
 
 struct fonts {
     const struct gfx_font *small, *normal, *bold, *medium, *title, *mono;
@@ -676,6 +733,8 @@ struct app {
     int64_t  diag_scroll, events_scroll, summary_scroll;
     /* Drivers page. */
     int64_t  drivers_scroll;
+    /* Thermal, Power and Firmware pages. */
+    int64_t  thermal_scroll, power_scroll, firmware_scroll;
     /* Services page. */
     int64_t  services_scroll;
     char     service_selected[INIT_SERVICE_NAME_SIZE];  /* "" none            */
@@ -704,6 +763,12 @@ bool drivers_pointer(const struct layout *l, const struct input_event *e);
 void services_draw(struct gfx_surface *s, const struct layout *l);
 bool services_pointer(const struct layout *l, const struct input_event *e);
 bool services_key(const struct layout *l, const struct input_event *e);
+void thermal_draw(struct gfx_surface *s, const struct layout *l);
+bool thermal_pointer(const struct layout *l, const struct input_event *e);
+void power_draw(struct gfx_surface *s, const struct layout *l);
+bool power_pointer(const struct layout *l, const struct input_event *e);
+void firmware_draw(struct gfx_surface *s, const struct layout *l);
+bool firmware_pointer(const struct layout *l, const struct input_event *e);
 /* Scroll helper the list pages share: wheel and keys on a pixel offset. */
 bool scroll_by(int64_t *scroll, int64_t delta, int64_t total, int64_t visible);
 /* The height a wrapped paragraph needs at this width. */

@@ -1200,8 +1200,10 @@ static void build_power(struct snapshot *s)
                          : (pw.flags & HWINFO_POWER_AC_ONLINE) ? "charger plugged in"
                                                                : "charger not plugged in";
     int g = group_add(s, "Cooling and power", detail);
-    sensor_na(sensor_add(s, g, "acpi.fan", "Fan speed", UNIT_NONE),
-              "not read yet: the fans' ACPI methods (K105)");
+    char fan_value[96], fan_detail[240], fan_reason[80];
+    fans_text(s, fan_value, sizeof fan_value, fan_detail, sizeof fan_detail);
+    snprintf(fan_reason, sizeof fan_reason, "%s; Kovalen never drives them (K105)", fan_value);
+    sensor_na(sensor_add(s, g, "acpi.fan", "Fan speed", UNIT_NONE), fan_reason);
     struct sensor *sen = sensor_add(s, g, "acpi.battery", "Battery charge", UNIT_PERCENT);
     if (!s->power_valid) {
         sensor_na(sen, "the firmware's power methods can't be read (no AML interpreter)");
@@ -1247,8 +1249,85 @@ static void build_power(struct snapshot *s)
                   "the firmware's power methods can't be read (no AML interpreter)");
 }
 
+/* The firmware's own temperature sensors (HWINFO_THERMAL: ACPI thermal
+ * zones and Intel INT3403 sensors the kernel reads every 2 s) and the
+ * firmware view (HWINFO_FIRMWARE: the AML counts, the device list, the
+ * events, the backlight) - both kept answers, a copy each. */
+static void build_thermal(struct snapshot *s)
+{
+    static struct hwinfo_thermal th;
+    static struct hwinfo_firmware fw;
+    char why[96];
+    long rc = hwinfo(HWINFO_FIRMWARE, &fw, sizeof fw, 0);
+    s->firmware_valid = answer_ok(rc, &fw, sizeof fw, why, sizeof why);
+    if (s->firmware_valid) {
+        TERMINATE(fw.why);
+        TERMINATE(fw.ec);
+        TERMINATE(fw.backlight_path);
+        if (fw.device_count > HWINFO_FW_DEVICES_MAX)
+            fw.device_count = HWINFO_FW_DEVICES_MAX;
+        if (fw.event_count > HWINFO_FW_EVENTS_MAX)
+            fw.event_count = HWINFO_FW_EVENTS_MAX;
+        for (uint32_t i = 0; i < HWINFO_FW_DEVICES_MAX; i++) {
+            TERMINATE(fw.devices[i].kind);
+            TERMINATE(fw.devices[i].path);
+        }
+        for (uint32_t i = 0; i < HWINFO_FW_EVENTS_MAX; i++)
+            TERMINATE(fw.events[i].path);
+        s->firmware = fw;
+    }
+    rc = hwinfo(HWINFO_THERMAL, &th, sizeof th, 0);
+    s->thermal_valid = answer_ok(rc, &th, sizeof th, why, sizeof why) &&
+                       (th.flags & HWINFO_THERMAL_SERVICE);
+    if (s->thermal_valid) {
+        if (th.count > HWINFO_THERMAL_MAX)
+            th.count = HWINFO_THERMAL_MAX;
+        for (uint32_t i = 0; i < HWINFO_THERMAL_MAX; i++) {
+            TERMINATE(th.sensors[i].path);
+            TERMINATE(th.sensors[i].name);
+        }
+        s->thermal = th;
+    } else {
+        memset(&s->thermal, 0, sizeof s->thermal);
+    }
+    char detail[80];
+    if (!s->thermal_valid)
+        snprintf(detail, sizeof detail, "none read (the AML interpreter is off)");
+    else
+        snprintf(detail, sizeof detail, "%u from ACPI, read by the kernel every %u s",
+                 s->thermal.count, s->thermal.poll_ms / 1000);
+    int g = group_add(s, "Firmware sensors", detail);
+    if (!s->thermal_valid || s->thermal.count == 0) {
+        sensor_na(sensor_add(s, g, "acpi.temp", "Firmware temperatures", UNIT_CELSIUS),
+                  !s->thermal_valid ? "the firmware's sensors need the AML interpreter"
+                                    : "none: no ACPI thermal zone, no INT3403 sensor");
+        return;
+    }
+    for (uint32_t i = 0; i < s->thermal.count; i++) {
+        const struct hwinfo_thermal_sensor *t = &s->thermal.sensors[i];
+        char key[32];
+        snprintf(key, sizeof key, "acpi.temp.%u", i);
+        struct sensor *sen = sensor_add(s, g, key, t->name[0] ? t->name : "Sensor",
+                                        UNIT_CELSIUS);
+        if (t->flags & HWINFO_THERMAL_HAS_CRT) {
+            range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0,
+                      decikelvin_milli(t->critical_dk), "the firmware's critical level (_CRT)");
+        } else {
+            /* No limit from the firmware: Kovalen's for a sensor inside a
+             * laptop (skin, charger, memory, VR: they run 30-60 C). */
+            range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 90000,
+                      "no _CRT: Kovalen's limit for a board sensor");
+        }
+        if (t->flags & HWINFO_THERMAL_VALID)
+            sensor_set(sen, decikelvin_milli(t->current_dk));
+        else
+            sensor_na(sen, thermal_reason(t));
+    }
+}
+
 static void build_unreadable(struct snapshot *s)
 {
+    build_thermal(s);
     build_power(s);
     int g = group_add(s, "Chipset", "the platform controller hub (PCH)");
     sensor_na(sensor_add(s, g, "pch.temp", "PCH temperature", UNIT_CELSIUS),

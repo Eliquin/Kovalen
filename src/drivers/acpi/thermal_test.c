@@ -1,0 +1,276 @@
+/*
+ * thermal_test.c - the firmware's temperatures, the device list and the
+ * backlight (thermal.h), with the test SSDT (tests/acpi/ktest-ssdt.asl):
+ * \_SB.KTS1, an INT3403 sensor whose _TMP the tests set and can make
+ * fail; \_SB.KTS2, one without a _TMP; \_TZ.KTZ0, a thermal zone with a
+ * _CRT; \_SB.KGFX.KLCD, a display with _BCL and _BQC.
+ *
+ * The reader's thread is held while a test changes the sensor, and each
+ * test reads in its own thread (thermal_test_refresh), so nothing races.
+ * With acpi=noaml (make test-noaml) there is no reader: every answer is
+ * empty, and the system call still checks its arguments.
+ */
+#include "test/ktest.h"
+#include "drivers/acpi/thermal.h"
+#include "drivers/acpi/aml.h"
+#include "proc/syscall_hwinfo.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define KTS1 "\\_SB.KTS1"
+#define KTS2 "\\_SB.KTS2"
+#define KTZ0 "\\_TZ.KTZ0"
+
+/* KTS1's _TMP answers `decikelvin`, or fails. */
+static bool set_sensor(uint64_t decikelvin, bool fail)
+{
+    uint64_t args[2] = { decikelvin, fail ? 1 : 0 };
+    struct aml_result r;
+    return acpi_aml_evaluate("\\_SB.KTST.STMP", args, 2, &r) == 0;
+}
+
+static struct hwinfo_thermal_sensor read_kts1(uint64_t decikelvin, bool fail)
+{
+    struct hwinfo_thermal_sensor s;
+    memset(&s, 0, sizeof s);
+    set_sensor(decikelvin, fail);
+    thermal_test_refresh();
+    thermal_test_sensor(KTS1, &s);
+    return s;
+}
+
+KTEST(thermal_checks_values_and_names_without_the_firmware)
+{
+    /* The bounds: -50.0 C to 125.0 C, in tenths of a kelvin. */
+    KCHECK(!thermal_value_ok(0));
+    KCHECK(!thermal_value_ok(1999));
+    KCHECK(!thermal_value_ok(HWINFO_THERMAL_MIN_DK - 1));
+    KCHECK(thermal_value_ok(HWINFO_THERMAL_MIN_DK));
+    KCHECK(thermal_value_ok(3132));                     /* the Legion's SEN1: 40.0 C */
+    KCHECK(thermal_value_ok(HWINFO_THERMAL_MAX_DK));
+    KCHECK(!thermal_value_ok(HWINFO_THERMAL_MAX_DK + 1));
+    KCHECK(!thermal_value_ok(0xFFFFFFFFull));
+    KCHECK(!thermal_value_ok(0x100000C3Cull));          /* 64-bit garbage */
+    /* _STR: UTF-16LE (ACPI's Unicode()), or a plain string. */
+    char name[32];
+    static const uint8_t utf16[] = { 'C', 0, 'P', 0, 'U', 0, ' ', 0, 0xE9, 0, ' ', 0, 0, 0,
+                                     'x', 0 };
+    KCHECK(thermal_name_from_str(utf16, sizeof utf16, false, name, sizeof name));
+    KCHECK_STR_EQ(name, "CPU ?");
+    static const uint8_t spaces[] = { ' ', 0, ' ', 0, 'A', 0, ' ', 0 };
+    KCHECK(thermal_name_from_str(spaces, sizeof spaces, false, name, sizeof name));
+    KCHECK_STR_EQ(name, "A");
+    static const uint8_t empty[] = { 0, 0, 'A', 0 };
+    KCHECK(!thermal_name_from_str(empty, sizeof empty, false, name, sizeof name));
+    KCHECK_STR_EQ(name, "");
+    static const uint8_t odd[] = { 'A', 0, 'B' };       /* a half character: dropped */
+    KCHECK(thermal_name_from_str(odd, sizeof odd, false, name, sizeof name));
+    KCHECK_STR_EQ(name, "A");
+    KCHECK(thermal_name_from_str((const uint8_t *)"Charger", 8, true, name, sizeof name));
+    KCHECK_STR_EQ(name, "Charger");
+    char tiny[4];
+    KCHECK(thermal_name_from_str((const uint8_t *)"Charger", 8, true, tiny, sizeof tiny));
+    KCHECK_STR_EQ(tiny, "Cha");
+}
+
+KTEST(thermal_reads_the_test_sensors_and_zone)
+{
+    struct hwinfo_thermal_sensor s;
+    if (!thermal_running()) {
+        /* acpi=noaml: no reader, nothing found. */
+        KCHECK(!acpi_aml_running());
+        KCHECK(!thermal_test_sensor(KTS1, &s));
+        return;
+    }
+    thermal_test_hold(true);
+    s = read_kts1(3132, false);
+    KCHECK_EQ(s.kind, HWINFO_THERMAL_INT3403);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK(!(s.flags & (HWINFO_THERMAL_FAILED | HWINFO_THERMAL_BAD_VALUE |
+                        HWINFO_THERMAL_NO_TMP)));
+    KCHECK_EQ(s.current_dk, 3132);
+    KCHECK_EQ(s.raw, 3132);
+    KCHECK(s.reads >= 1);
+    KCHECK(s.updated_ms > 0);
+    /* Its name is the firmware's _STR (a Unicode buffer). */
+    KCHECK(s.flags & HWINFO_THERMAL_NAMED);
+    KCHECK_STR_EQ(s.name, "Test CPU sensor");
+    KCHECK(!(s.flags & HWINFO_THERMAL_HAS_CRT));
+    /* The second INT3403 has no _TMP: listed, never read, named by number. */
+    KCHECK(thermal_test_sensor(KTS2, &s));
+    KCHECK(s.flags & HWINFO_THERMAL_NO_TMP);
+    KCHECK(!(s.flags & HWINFO_THERMAL_VALID));
+    KCHECK(!(s.flags & HWINFO_THERMAL_NAMED));
+    KCHECK_STR_EQ(s.name, "Sensor 2");
+    KCHECK_EQ(s.current_dk, 0);
+    KCHECK_EQ(s.reads, 0);
+    /* The thermal zone: 45.0 C, critical at 100.0 C. */
+    KCHECK(thermal_test_sensor(KTZ0, &s));
+    KCHECK_EQ(s.kind, HWINFO_THERMAL_ZONE);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK_EQ(s.current_dk, 3182);
+    KCHECK(s.flags & HWINFO_THERMAL_HAS_CRT);
+    KCHECK_EQ(s.critical_dk, 3732);
+    KCHECK_STR_EQ(s.name, "Zone KTZ0");
+    /* A change shows on the next reading, with min and max since boot. */
+    s = read_kts1(3300, false);
+    KCHECK_EQ(s.current_dk, 3300);
+    KCHECK(s.max_dk >= 3300);
+    KCHECK(s.min_dk <= 3132);
+    set_sensor(3132, false);
+    thermal_test_refresh();
+    thermal_test_hold(false);
+}
+
+KTEST(thermal_refuses_impossible_values)
+{
+    if (!thermal_running())
+        return;
+    thermal_test_hold(true);
+    struct hwinfo_thermal_sensor s = read_kts1(3132, false);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    uint32_t min = s.min_dk, max = s.max_dk;
+    /* 0 (an EC not up yet), below -50 C, above 125 C, all ones: no
+     * reading - the last good value stays, min and max don't move. (QEMU's
+     * DSDT is revision 1: AML integers are 32 bits here.) */
+    static const uint64_t bad[] = { 0, 1, HWINFO_THERMAL_MIN_DK - 1, HWINFO_THERMAL_MAX_DK + 1,
+                                    0xFFFFFFFF };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        s = read_kts1(bad[i], false);
+        KCHECK(!(s.flags & HWINFO_THERMAL_VALID));
+        KCHECK(s.flags & HWINFO_THERMAL_BAD_VALUE);
+        KCHECK(!(s.flags & HWINFO_THERMAL_FAILED));
+        KCHECK_EQ(s.current_dk, 3132);
+        KCHECK_EQ(s.raw, (uint32_t)bad[i]);
+        KCHECK_EQ(s.min_dk, min);
+        KCHECK_EQ(s.max_dk, max);
+    }
+    /* The bounds themselves are temperatures. */
+    s = read_kts1(HWINFO_THERMAL_MIN_DK, false);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK_EQ(s.min_dk, HWINFO_THERMAL_MIN_DK);
+    s = read_kts1(HWINFO_THERMAL_MAX_DK, false);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK_EQ(s.max_dk, HWINFO_THERMAL_MAX_DK);
+    s = read_kts1(3132, false);
+    KCHECK(!(s.flags & HWINFO_THERMAL_BAD_VALUE));
+    thermal_test_hold(false);
+}
+
+KTEST(thermal_failing_tmp_is_counted_not_fatal)
+{
+    if (!thermal_running())
+        return;
+    thermal_test_hold(true);
+    struct hwinfo_thermal_sensor s = read_kts1(3132, false);
+    uint32_t failures = s.failures;
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+    /* The AML divides by zero: an error, counted; the kernel goes on. */
+    s = read_kts1(3132, true);
+    KCHECK(s.flags & HWINFO_THERMAL_FAILED);
+    KCHECK(!(s.flags & HWINFO_THERMAL_VALID));
+    KCHECK_EQ(s.failures, failures + 1);
+    KCHECK_EQ(s.current_dk, 3132);                     /* the last good one, kept */
+    s = read_kts1(3132, true);
+    KCHECK_EQ(s.failures, failures + 2);
+    acpi_aml_summary(&after);
+    KCHECK(after.errors >= before.errors + 2);
+    /* The others are read as before. */
+    struct hwinfo_thermal_sensor zone;
+    KCHECK(thermal_test_sensor(KTZ0, &zone));
+    KCHECK(zone.flags & HWINFO_THERMAL_VALID);
+    /* Mended: valid again at once (a forced read ignores the delay). */
+    s = read_kts1(3150, false);
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK(!(s.flags & HWINFO_THERMAL_FAILED));
+    KCHECK_EQ(s.current_dk, 3150);
+    set_sensor(3132, false);
+    thermal_test_refresh();
+    thermal_test_hold(false);
+}
+
+static const struct hwinfo_fw_device *find_device(const struct hwinfo_firmware *f,
+                                                  const char *kind, const char *path)
+{
+    for (uint32_t i = 0; i < f->device_count && i < HWINFO_FW_DEVICES_MAX; i++)
+        if (strcmp(f->devices[i].kind, kind) == 0 && strcmp(f->devices[i].path, path) == 0)
+            return &f->devices[i];
+    return NULL;
+}
+
+KTEST(thermal_hwinfo_answers_for_everyone)
+{
+    struct hwinfo_thermal *t = kzalloc(sizeof *t);
+    struct hwinfo_firmware *f = kzalloc(sizeof *f);
+    KCHECK(t != NULL && f != NULL);
+    if (t == NULL || f == NULL) {
+        kfree(t);
+        kfree(f);
+        return;
+    }
+    /* Not root: the same answers (nothing in them is root's). */
+    KCHECK_EQ(hwinfo_fill(HWINFO_THERMAL, 0, false, t), 0);
+    KCHECK_EQ(t->h.size, sizeof *t);
+    KCHECK_EQ(t->h.version, 1);
+    KCHECK_EQ(t->h.flags, 0);
+    KCHECK_EQ(hwinfo_fill(HWINFO_FIRMWARE, 0, false, f), 0);
+    KCHECK_EQ(f->h.size, sizeof *f);
+    KCHECK_EQ(f->h.version, 1);
+    KCHECK(f->event_count <= HWINFO_FW_EVENTS_MAX);
+    if (!thermal_running()) {
+        KCHECK(!(t->flags & HWINFO_THERMAL_SERVICE));
+        KCHECK_EQ(t->count, 0);
+        KCHECK_EQ(f->aml_state, HWINFO_AML_OFF);
+        KCHECK_EQ(f->device_count, 0);
+        KCHECK_EQ(f->backlight_flags, 0);
+    } else {
+        KCHECK(t->flags & HWINFO_THERMAL_SERVICE);
+        KCHECK_EQ(t->count, 3);                         /* KTZ0, KTS1, KTS2 */
+        KCHECK_EQ(t->poll_ms, HWINFO_THERMAL_POLL_MS);
+        KCHECK(t->passes >= 1);
+        KCHECK_EQ(f->aml_state, HWINFO_AML_RUNNING);
+        KCHECK_EQ(f->aml_version, 0x20260930);
+        KCHECK(f->objects > 50 && f->methods > 5);
+        KCHECK_EQ(f->sci_irq, 9);
+        /* The device list, as `acpi devices`. */
+        KCHECK(f->flags & HWINFO_FW_DEVICES_READ);
+        KCHECK(find_device(f, "battery", "\\_SB.KBAT") != NULL);
+        KCHECK(find_device(f, "Intel thermal sensor", KTS1) != NULL);
+        KCHECK(find_device(f, "Intel thermal sensor", KTS2) != NULL);
+        KCHECK(find_device(f, "thermal zone", KTZ0) != NULL);
+        KCHECK(find_device(f, "display backlight", "\\_SB.KGFX.KLCD") != NULL);
+        /* The backlight: read, never set. */
+        KCHECK_EQ(f->backlight_flags, HWINFO_BACKLIGHT_PRESENT | HWINFO_BACKLIGHT_LEVELS |
+                                      HWINFO_BACKLIGHT_CURRENT);
+        KCHECK_STR_EQ(f->backlight_path, "\\_SB.KGFX.KLCD");
+        KCHECK_EQ(f->backlight_count, 11);
+        KCHECK_EQ(f->backlight_ac, 80);
+        KCHECK_EQ(f->backlight_battery, 50);
+        KCHECK_EQ(f->backlight_min, 0);
+        KCHECK_EQ(f->backlight_max, 100);
+        KCHECK_EQ(f->backlight_current, 70);
+        KCHECK_EQ(f->backlight_levels[0], 0);
+        KCHECK_EQ(f->backlight_levels[10], 100);
+        KCHECK_EQ(f->backlight_levels[11], 0);
+        /* Events: oldest first, numbered. */
+        for (uint32_t i = 1; i < f->event_count; i++)
+            KCHECK(f->events[i].sequence > f->events[i - 1].sequence);
+        if (f->event_count > 0)
+            KCHECK_EQ(f->events[f->event_count - 1].sequence, f->event_sequence);
+    }
+    kfree(t);
+    kfree(f);
+    /* The system call checks its arguments: only user memory, no index,
+     * nothing past the fifth, a size that holds the header. */
+    struct hwinfo_header h;
+    KCHECK_EQ(sys_hwinfo(HWINFO_THERMAL, (uint64_t)(uintptr_t)&h, sizeof h, 0, 0),
+              (uint64_t)-EFAULT);
+    KCHECK_EQ(sys_hwinfo(HWINFO_FIRMWARE, (uint64_t)(uintptr_t)&h, sizeof h, 0, 0),
+              (uint64_t)-EFAULT);
+    KCHECK_EQ(sys_hwinfo(HWINFO_THERMAL, 0x1000, sizeof h, 1, 0), (uint64_t)-EINVAL);
+    KCHECK_EQ(sys_hwinfo(HWINFO_FIRMWARE, 0x1000, sizeof h, 0, 1), (uint64_t)-EINVAL);
+    KCHECK_EQ(sys_hwinfo(HWINFO_FIRMWARE, 0x1000, sizeof h - 1, 0, 0), (uint64_t)-EINVAL);
+    KCHECK_EQ(sys_hwinfo(HWINFO_OP_COUNT, 0x1000, sizeof h, 0, 0), (uint64_t)-EINVAL);
+}

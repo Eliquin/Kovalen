@@ -211,7 +211,12 @@ understand all of it.
   that range comes from, coloured green, amber or red, with a sparkline and
   a 10-minute graph; a Summary with a verdict and the boot options in
   words (safe mode, writing to USB disks, ...), a searchable inventory,
-  diagnostics, an event log, a Drivers page - every driver built into the
+  diagnostics, an event log, a Thermal page (every temperature as a card
+  coloured by level, the firmware's own ACPI sensors among them, with
+  their history), a Power page (the battery in detail, a graph of the
+  power drawn and the time left at that rate, the charger, the lid, the
+  backlight's levels), a read-only Firmware page (ACPI's interpreter, its
+  devices, the firmware's recent events), a Drivers page - every driver built into the
   kernel, what it is for, the devices it runs or why it could not start
   one, as the drivers reported it themselves - the services, and a text
   report with all of it to save or copy; only reads the hardware, never
@@ -501,9 +506,14 @@ understand all of it.
     set the clock and the time zone; `lock` locks the screen as the
     desktop's Lock does
   - `hw` shows the hardware as the System Monitor sees it (`hw drivers`,
-    `hw usb`, `hw sensors`, `hw watchdog`, `hw interrupts`, `hw all`) and
+    `hw usb`, `hw sensors`, `hw watchdog`, `hw interrupts`, `hw thermal`,
+    `hw power`, `hw firmware`, `hw all`) and
     `boot` the boot check, Secure Boot, the policy, the boot options and
     each boot step's time; both print `sysmon --print PART`
+  - `sensors` prints every temperature: the firmware's own sensors
+    (ACPI thermal zones, Intel INT3403) with their since-boot range and
+    critical level, the processor's package and cores, and the fans
+    ("controlled by the firmware")
   - `kill` now stops a program politely (SIGTERM, then a kill after
     the grace period; `kill -9` at once); `nice PID low` changes its
     priority (above normal: root), `suspend` and `resume` pause it - for
@@ -862,6 +872,7 @@ Read the files in the order the computer runs them:
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
+| 175d | `src/drivers/acpi/thermal.h`, `thermal.c`, `thermal_test.c`, `user/programs/sysmon/view_thermal.c`, `view_power.c`, `view_firmware.c` | **Reading the firmware's thermometers:** ACPI thermal zones and Intel's INT3403 sensors, tenths of a kelvin, refusing a value that is no temperature, backing off a method that fails, and answering programs from a kept copy so no system call ever runs the firmware's code |
 
 ## Run it in VMware Workstation (Windows)
 

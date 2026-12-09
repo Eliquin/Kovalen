@@ -8,6 +8,7 @@
 #include "boot/boot_info.h"
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/cstate.h"
+#include "drivers/acpi/thermal.h"
 #include "abi/syscall.h"
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
@@ -310,6 +311,8 @@ void acpi_aml_init(void)
     battery_start();
     /* The processors' idle states (_OSC/_PDC, then _CST). */
     acpi_cstates_init();
+    /* The temperatures, the device list, the backlight (read only). */
+    thermal_start();
 }
 
 void acpi_aml_summary(struct aml_summary *out)
@@ -363,7 +366,7 @@ void acpi_aml_power_off(void)
 
 static const char *const safe_methods[] = {
     "_STA", "_BST", "_BIF", "_BIX", "_PSR", "_LID", "_BCL", "_BQC", "_TMP", "_HID", "_UID",
-    "_ADR", "_CRS",
+    "_ADR", "_CRS", "_STR", "_CRT",
 };
 
 bool acpi_aml_eval_allowed(const char *path)
@@ -485,6 +488,57 @@ int acpi_aml_eval_safe(const char *path, struct aml_result *out)
     return acpi_aml_evaluate(path, NULL, 0, out);
 }
 
+int acpi_aml_eval_safe_integers(const char *path, uint64_t *out, size_t max, uint32_t *count)
+{
+    *count = 0;
+    if (!acpi_aml_eval_allowed(path))
+        return -EPERM;
+    if (state != AML_RUNNING)
+        return -ENODEV;
+    ACPI_HANDLE handle;
+    ACPI_STATUS status = AcpiGetHandle(NULL, (char *)path, &handle);
+    if (status == AE_NOT_FOUND)
+        return -ENOENT;
+    if (ACPI_FAILURE(status))
+        return -EINVAL;
+    ACPI_NAMESPACE_NODE *node = AcpiNsValidateHandle(handle);
+    if (node != NULL && node->Type == ACPI_TYPE_METHOD && node->Object != NULL &&
+        node->Object->Method.ParamCount > 0)
+        return -EPERM;
+    ACPI_BUFFER result = { ACPI_ALLOCATE_BUFFER, NULL };
+    status = AcpiEvaluateObject(handle, NULL, NULL, &result);
+    if (ACPI_FAILURE(status)) {
+        aml_count_error();
+        klog_warn("ACPI: %s failed (%s)", path, AcpiFormatException(status));
+        return -EIO;
+    }
+    int rc = 0;
+    const ACPI_OBJECT *o = result.Pointer;
+    if (o == NULL || result.Length == 0) {
+        rc = -EINVAL;
+    } else if (o->Type == ACPI_TYPE_INTEGER) {
+        if (max > 0)
+            out[0] = o->Integer.Value;
+        *count = 1;
+    } else if (o->Type == ACPI_TYPE_PACKAGE) {
+        for (UINT32 i = 0; i < o->Package.Count; i++) {
+            if (o->Package.Elements[i].Type != ACPI_TYPE_INTEGER) {
+                rc = -EINVAL;
+                break;
+            }
+            if (i < max)
+                out[i] = o->Package.Elements[i].Integer.Value;
+        }
+        if (rc == 0)
+            *count = o->Package.Count;
+    } else {
+        rc = -EINVAL;
+    }
+    if (result.Pointer != NULL)
+        ACPI_FREE(result.Pointer);
+    return rc;
+}
+
 static size_t element_text(const struct aml_element *e, char *out, size_t size)
 {
     switch (e->type) {
@@ -585,13 +639,23 @@ static const struct {
     { "PNP0C0B",  "fan" },
     { "INT3400",  "Intel thermal framework" },
     { "INT3403",  "Intel thermal sensor" },
+    { "INTC1043", "Intel thermal sensor" },     /* the same, Tiger Lake on (thermal.c) */
+    { "INTC1046", "Intel thermal sensor" },
+    { "INTC1062", "Intel thermal sensor" },
+    { "INTC10A1", "Intel thermal sensor" },
     { "PNP0C14",  "WMI (vendor extras)" },
     { "PNP0C02",  NULL },               /* motherboard resources: too many */
 };
 
+struct each_walk {
+    void (*found)(const char *what, const char *path, void *context);
+    void *context;
+    long count;
+};
+
 struct device_walk {
     const char *what;
-    struct tree_walk *w;
+    struct each_walk *w;
 };
 
 static ACPI_STATUS device_found(ACPI_HANDLE handle, UINT32 level, void *context, void **ret)
@@ -599,10 +663,9 @@ static ACPI_STATUS device_found(ACPI_HANDLE handle, UINT32 level, void *context,
     (void)level;
     (void)ret;
     struct device_walk *d = context;
-    char path[160], text[220];
+    char path[160];
     aml_node_path(handle, path, sizeof path);
-    ksnprintf(text, sizeof text, "%-22s %s", d->what, path);
-    d->w->line(text, d->w->context);
+    d->w->found(d->what, path, d->w->context);
     d->w->count++;
     return AE_OK;
 }
@@ -628,11 +691,12 @@ static ACPI_STATUS backlight_found(ACPI_HANDLE handle, UINT32 level, void *conte
     return device_found(parent, 0, &d, NULL);
 }
 
-long acpi_aml_devices(void (*line)(const char *text, void *context), void *context)
+long acpi_aml_devices_each(void (*found)(const char *what, const char *path, void *context),
+                           void *context)
 {
     if (state != AML_RUNNING)
         return -ENODEV;
-    struct tree_walk w = { line, context, 0 };
+    struct each_walk w = { found, context, 0 };
     for (size_t i = 0; i < sizeof device_kinds / sizeof device_kinds[0]; i++) {
         if (device_kinds[i].what == NULL)
             continue;
@@ -645,4 +709,20 @@ long acpi_aml_devices(void (*line)(const char *text, void *context), void *conte
     AcpiWalkNamespace(ACPI_TYPE_METHOD, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX, backlight_found,
                       NULL, &w, NULL);
     return w.count;
+}
+
+static void device_line(const char *what, const char *path, void *context)
+{
+    struct tree_walk *w = context;
+    char text[220];
+    ksnprintf(text, sizeof text, "%-22s %s", what, path);
+    w->line(text, w->context);
+    w->count++;
+}
+
+long acpi_aml_devices(void (*line)(const char *text, void *context), void *context)
+{
+    struct tree_walk w = { line, context, 0 };
+    long n = acpi_aml_devices_each(device_line, &w);
+    return n < 0 ? n : w.count;
 }

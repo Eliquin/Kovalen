@@ -475,9 +475,9 @@ Desktop:
 - CPU idle states.
   <sub>🟡 `hlt` only.</sub>
 - Thermal monitoring.
-  <sub>✅ CPU package and per-core temperatures, throttle flags, NVMe temperatures (System Monitor).</sub>
+  <sub>✅ CPU package and per-core temperatures (read-only MSRs), throttle flags, NVMe temperatures; the firmware's own sensors - ACPI thermal zones and Intel's INT3403 sensors (the Legion has seven) - read by the kernel every 2 s through `_TMP` (HWINFO_THERMAL: named from `_STR`, since-boot range, impossible values refused). The System Monitor's Thermal page, the `sensors` command, `hw thermal`.</sub>
 - Fan management where supported.
-  <sub>⬜ Fans stay under the firmware's control (the safe choice); reading their speed needs the EC fields (AML runs; not done).</sub>
+  <sub>➖ Not done, by decision: the fans stay under the firmware's control and are never driven. On the Legion the EC runs them alone - no PNP0C0B fan device, no `_FST` - so there is no speed to read without guessing EC registers; Kovalen says "controlled by the firmware" (PLAN.md K105).</sub>
 - Sleep/suspend.
   <sub>➖ Not planned (owner's decision, December 2026): a sleeping machine keeps the encryption key in memory; closing the lid shuts down instead.</sub>
 - Resume.
@@ -487,7 +487,7 @@ Desktop:
 - Power profiles.
   <sub>⬜</sub>
 - Screen brightness *(added)*.
-  <sub>🟡 A software brightness slider; the real backlight needs ACPI or a GPU driver.</sub>
+  <sub>🟡 A software brightness slider. The real backlight's levels (`_BCL`) and current level (`_BQC`) are read and shown (System Monitor > Power, `hw power`); nothing sets it yet.</sub>
 - The lid *(added)*.
   <sub>✅ in QEMU: closing it shuts Kovalen down cleanly when it is still closed 2 s after the Notify, by the same path as `shutdown`; Settings > Power can choose "Do nothing" for the person logged in. It never sleeps. The Legion is not checked yet.</sub>
 

@@ -595,10 +595,12 @@ static void part_devices(struct writer *w, const struct snapshot *snap,
                 (p->flags & HWINFO_POWER_AC_ONLINE) ? "plugged in" : "not plugged in");
         if (p->flags & HWINFO_POWER_LID_PRESENT)
             put(w, "Lid:          %s\n", (p->flags & HWINFO_POWER_LID_OPEN) ? "open" : "closed");
-        put(w, "\nNot readable yet: fan speeds (K105); chipset temperature.\n");
+        put(w, "\nFans: controlled by the firmware (K105). Not readable yet: chipset "
+                "temperature.\n");
     } else {
-        put(w, "\nNot readable yet: fan speeds, battery charge, AC adapter (the AML "
-                "interpreter is off); chipset temperature.\n");
+        put(w, "\nNot readable yet: battery charge, AC adapter, the firmware's "
+                "temperatures (the AML interpreter is off); chipset temperature. Fans: "
+                "controlled by the firmware (K105).\n");
     }
 }
 
@@ -683,6 +685,150 @@ static void part_disks(struct writer *w, const struct snapshot *snap,
     }
 }
 
+/* Every temperature: the processor's (its MSRs), the firmware's own
+ * sensors (ACPI thermal zones and INT3403 sensors, read by the kernel
+ * every 2 s), and the fans. */
+static void part_thermal(struct writer *w, const struct snapshot *snap,
+                         const struct inventory *inv)
+{
+    char a[40], b[40], c[40];
+    (void)inv;
+    heading(w, "Temperatures");
+    put(w, "Processor:\n");
+    unsigned cpu = 0;
+    for (uint32_t i = 0; i < snap->sensor_count; i++) {
+        const struct sensor *sen = &snap->sensors[i];
+        if (sen->unit != UNIT_CELSIUS || strncmp(sen->key, "cpu.", 4) != 0)
+            continue;
+        cpu++;
+        if (!sen->valid) {
+            put(w, "  %-30s n/a (%s)\n", sen->name, sen->reason);
+            continue;
+        }
+        format_value(UNIT_CELSIUS, sen->value, a, sizeof a);
+        put(w, "  %-30s %10s  %s\n", sen->name, a, status_name((enum status)sen->status));
+    }
+    if (cpu == 0)
+        put(w, "  None read.\n");
+    put(w, "Firmware sensors (ACPI):\n");
+    if (!snap->thermal_valid) {
+        put(w, "  Not read: the kernel's thermal reader needs the AML interpreter.\n");
+    } else if (snap->thermal.count == 0) {
+        put(w, "  None: no ACPI thermal zone, no INT3403 sensor.\n");
+    } else {
+        put(w, "  (read every %u s by the kernel; %lu passes)\n", snap->thermal.poll_ms / 1000,
+            (unsigned long)snap->thermal.passes);
+        for (uint32_t i = 0; i < snap->thermal.count && i < HWINFO_THERMAL_MAX; i++) {
+            const struct hwinfo_thermal_sensor *t = &snap->thermal.sensors[i];
+            put(w, "  %-30s ", t->name);
+            if (t->flags & HWINFO_THERMAL_VALID) {
+                format_value(UNIT_CELSIUS, decikelvin_milli(t->current_dk), a, sizeof a);
+                format_value(UNIT_CELSIUS, decikelvin_milli(t->min_dk), b, sizeof b);
+                format_value(UNIT_CELSIUS, decikelvin_milli(t->max_dk), c, sizeof c);
+                put(w, "%10s  since boot %s - %s", a, b, c);
+            } else {
+                put(w, "%10s  %s", "n/a", thermal_reason(t));
+            }
+            if (t->flags & HWINFO_THERMAL_HAS_CRT) {
+                format_value(UNIT_CELSIUS, decikelvin_milli(t->critical_dk), a, sizeof a);
+                put(w, ", critical %s", a);
+            }
+            if (t->failures > 0)
+                put(w, ", %u failed read%s", t->failures, t->failures == 1 ? "" : "s");
+            put(w, "\n  %-30s %s (%s)\n", "", t->path,
+                t->kind == HWINFO_THERMAL_ZONE ? "thermal zone" : "INT3403 sensor");
+        }
+        if (snap->thermal.flags & HWINFO_THERMAL_TRUNCATED)
+            put(w, "  (more sensors than fit: the first %u)\n", HWINFO_THERMAL_MAX);
+    }
+    char fan_value[96], fan_detail[240];
+    fans_text(snap, fan_value, sizeof fan_value, fan_detail, sizeof fan_detail);
+    put(w, "Fans: %s.\n  %s\n", fan_value, fan_detail);
+}
+
+static void put_rows(struct writer *w, const struct info_row *rows, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        put(w, "  %-18s %s\n", rows[i].label, rows[i].value);
+}
+
+/* The battery in detail, the power drawn lately, the charger, the lid,
+ * the low-battery levels, the display backlight (read only). */
+static void part_power(struct writer *w, const struct snapshot *snap,
+                       const struct inventory *inv)
+{
+    (void)inv;
+    struct info_row rows[16];
+    heading(w, "Power");
+    put(w, "Battery:\n");
+    put_rows(w, rows, power_battery_rows(snap, rows, 16));
+    static int64_t history[RING_LENGTH];
+    uint32_t count = sensor_history("acpi.battery.rate", history, RING_LENGTH);
+    int64_t avg, lo, hi;
+    if (history_stats(history, count, &avg, &lo, &hi)) {
+        char a[32], l[32], h[32];
+        format_value(UNIT_WATT, avg, a, sizeof a);
+        format_value(UNIT_WATT, lo, l, sizeof l);
+        format_value(UNIT_WATT, hi, h, sizeof h);
+        put(w, "  %-18s average %s (%s - %s) over %u samples\n", "Power drawn", a, l, h, count);
+        const struct hwinfo_battery *b = NULL;
+        for (uint32_t i = 0; snap->power_valid && i < snap->power.battery_count &&
+                             i < HWINFO_BATTERIES_MAX; i++)
+            if (snap->power.batteries[i].flags & HWINFO_BAT_PRESENT) {
+                b = &snap->power.batteries[i];
+                break;
+            }
+        int64_t left = b != NULL && snap->power.state == HWINFO_POWER_STATE_DISCHARGING
+                           ? minutes_at_rate(b->remaining_mwh, avg) : -1;
+        if (left >= 0)
+            put(w, "  %-18s %ld h %02ld min at that average\n", "Estimated left",
+                (long)(left / 60), (long)(left % 60));
+    }
+    put(w, "Charger, lid and levels:\n");
+    put_rows(w, rows, power_policy_rows(snap, rows, 16));
+    put(w, "Display backlight (read only):\n");
+    put_rows(w, rows, power_backlight_rows(snap, rows, 16));
+}
+
+/* What the firmware's ACPI code describes and says (read only). */
+static void part_firmware(struct writer *w, const struct snapshot *snap,
+                          const struct inventory *inv)
+{
+    (void)inv;
+    static char rows[12][2][120];
+    heading(w, "Firmware (ACPI)");
+    size_t n = firmware_summary_rows(snap, rows, 12);
+    for (size_t i = 0; i < n; i++)
+        put(w, "%-21s %s\n", rows[i][0], rows[i][1]);
+    if (!snap->firmware_valid)
+        return;
+    const struct hwinfo_firmware *f = &snap->firmware;
+    uint32_t devices = f->device_count < HWINFO_FW_DEVICES_MAX ? f->device_count
+                                                               : HWINFO_FW_DEVICES_MAX;
+    put(w, "Devices (%u present%s):\n", devices,
+        (f->flags & HWINFO_FW_DEVICES_TRUNCATED) ? ", more than fit" : "");
+    for (uint32_t i = 0; i < devices; i++)
+        put(w, "  %-24s %s\n", f->devices[i].kind, f->devices[i].path);
+    if (devices == 0)
+        put(w, "  %s\n", (f->flags & HWINFO_FW_DEVICES_READ) ? "None worth listing."
+                                                              : "Not listed.");
+    uint32_t events = f->event_count < HWINFO_FW_EVENTS_MAX ? f->event_count
+                                                            : HWINFO_FW_EVENTS_MAX;
+    put(w, "Recent events (the last %u of %lu, newest first):\n", events,
+        (unsigned long)f->event_sequence);
+    for (uint32_t k = 0; k < events; k++) {
+        const struct hwinfo_fw_event *e = &f->events[events - 1 - k];
+        char what[120], when[48];
+        uint64_t ago = snap->uptime_system_ms > e->uptime_ms ? snap->uptime_system_ms - e->uptime_ms
+                                                             : 0;
+        format_duration(ago, when, sizeof when);
+        fw_event_text(e, what, sizeof what);
+        put(w, "  %10s ago  %-28s %s\n", when, e->path, what);
+    }
+    if (events == 0)
+        put(w, "  None since boot.\n");
+}
+
 size_t report_build_parts(const struct snapshot *snap, const struct inventory *inv,
                           const char *program_version, unsigned parts, char *out, size_t size)
 {
@@ -701,6 +847,7 @@ size_t report_build_parts(const struct snapshot *snap, const struct inventory *i
                                const struct inventory *) = {
         part_verdict, part_sensors, part_events, part_watchdog, part_interrupts,
         part_drivers, part_services, part_board, part_boot, part_devices, part_disks,
+        part_thermal, part_power, part_firmware,
     };
     for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++)
         if (parts & (REPORT_VERDICT << i))

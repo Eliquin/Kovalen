@@ -586,8 +586,9 @@ void diagnose(const struct diag_input *in, struct snapshot *s)
     check_drivers(s);
     check_power(s);
     /* What Kovalen cannot see yet. */
-    add(s, SEV_UNCHECKED, "Cooling", "Fans", "Fan speeds are read through the fans' ACPI "
-        "methods, which Kovalen does not call yet (K105).");
+    char fan_value[96], fan_detail[240];
+    fans_text(s, fan_value, sizeof fan_value, fan_detail, sizeof fan_detail);
+    add(s, SEV_UNCHECKED, "Cooling", "Fans", "%s", fan_detail);
     add(s, SEV_UNCHECKED, "Chipset", "Chipset temperature", "The PCH thermal sensor has no "
         "register that is reliable without ACPI; not read.");
     if (in->log == NULL)
