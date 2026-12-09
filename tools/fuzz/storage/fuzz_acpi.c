@@ -80,6 +80,18 @@ void vmm_unmap_physical(void *address, size_t size)
     abort();
 }
 
+/* The AML interpreter (src/drivers/acpi/): not built into this fuzzer,
+ * which reads the tables only; acpi.c falls back to its own \_S5_. */
+bool acpi_aml_s5(uint16_t *type_a, uint16_t *type_b)
+{
+    (void)type_a; (void)type_b;
+    return false;
+}
+
+void acpi_aml_power_off(void)
+{
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 4)
