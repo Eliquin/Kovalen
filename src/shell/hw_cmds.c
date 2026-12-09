@@ -9,7 +9,8 @@
 #include "lib/string.h"
 
 static const char *const parts[] = {
-    "board", "drivers", "usb", "devices", "disks", "sensors", "watchdog", "interrupts", "all",
+    "board", "drivers", "usb", "devices", "disks", "sensors", "watchdog", "interrupts",
+    "thermal", "power", "firmware", "all",
 };
 
 bool shell_hw_part_known(const char *part)
@@ -48,6 +49,9 @@ void cmd_hw(const char *args)
                 "  sensors     temperatures, clock speeds, power (takes a second)\n"
                 "  watchdog    throttling, machine checks, lockups, hung threads\n"
                 "  interrupts  interrupts by source, per second\n"
+                "  thermal     every temperature (processor, the firmware's sensors), the fans\n"
+                "  power       battery, power drawn, charger, lid, backlight levels\n"
+                "  firmware    ACPI: the interpreter, its devices, recent firmware events\n"
                 "  all         the System Monitor's whole report\n");
         return;
     }

@@ -26,6 +26,11 @@
  *   services    the words for initk's answers (init_client.h): states,
  *               notes, "since", the last exit, which names are names;
  *               the state colours and the Services page's summary line
+ *   firmware    the firmware's sensors, power and events: kelvin to
+ *               Celsius, the words for a missing reading and for each
+ *               event, time left at an average draw, the fans, the
+ *               Power and Firmware pages' rows and the report's
+ *               Temperatures, Power and Firmware parts
  */
 #include "sysmon.h"
 
@@ -353,7 +358,8 @@ static void make_snapshot(struct snapshot *s)
     strlcpy(f->name, "Fan speeds", sizeof f->name);
     f->group = 1;
     f->unit = UNIT_COUNT;
-    strlcpy(f->reason, "not read yet: the fans' ACPI methods (K105)", sizeof f->reason);
+    strlcpy(f->reason, "controlled by the firmware; Kovalen never drives them (K105)",
+            sizeof f->reason);
     strlcpy(s->cpu_brand, "Test CPU", sizeof s->cpu_brand);
     s->cpus = 4;
 }
@@ -379,8 +385,8 @@ static void test_report(void)
           strstr(text, "71.3 \xC2\xB0""C") != NULL, "temperature row");
     CHECK(strstr(text, "TjMax 100 C (MSR 0x1A2)") != NULL, "range source in the report");
     CHECK(strstr(text, "0.500 - 1.520 V") != NULL, "voltage range");
-    CHECK(strstr(text, "unavailable (not read yet: the fans' ACPI methods (K105))") != NULL,
-          "fan row");
+    CHECK(strstr(text, "unavailable (controlled by the firmware; Kovalen never drives them "
+                       "(K105))") != NULL, "fan row");
     CHECK(strstr(text, "Healthy") != NULL, "verdict in the report");
     CHECK(strstr(text, "Not read.") != NULL, "no inventory said");
     CHECK(strstr(text, "serial numbers left out") != NULL, "masking said");
@@ -1013,6 +1019,209 @@ static void test_power(void)
           "no battery: said");
 }
 
+/* The firmware's sensors, power and events: the pure helpers, the Power
+ * and Firmware pages' rows and the report's three new parts, from a
+ * snapshot made by hand with the Legion 5's own numbers. */
+static void test_firmware(void)
+{
+    char text[200];
+    CHECK(decikelvin_milli(3132) == 40000, "0xC3C is 40.0 C");
+    CHECK(decikelvin_milli(2732) == 0 && decikelvin_milli(2632) == -10000, "0 and -10 C");
+    struct hwinfo_thermal_sensor t;
+    memset(&t, 0, sizeof t);
+    t.flags = HWINFO_THERMAL_VALID;
+    EXPECT_TEXT(thermal_reason(&t), "");
+    t.flags = HWINFO_THERMAL_NO_TMP;
+    CHECK(strstr(thermal_reason(&t), "_TMP") != NULL, "no _TMP said");
+    t.flags = HWINFO_THERMAL_FAILED;
+    CHECK(strstr(thermal_reason(&t), "failed") != NULL, "a failed _TMP said");
+    t.flags = HWINFO_THERMAL_BAD_VALUE;
+    CHECK(strstr(thermal_reason(&t), "no temperature") != NULL, "a bad value said");
+    t.flags = 0;
+    EXPECT_TEXT(thermal_reason(&t), "not read yet");
+    EXPECT_TEXT(notify_meaning(0x80), "status changed");
+    EXPECT_TEXT(notify_meaning(0x81), "information changed");
+    EXPECT_TEXT(notify_meaning(0xE5), "device-specific");
+    EXPECT_TEXT(notify_meaning(0x40), "reserved");
+    struct hwinfo_fw_event e = { .kind = HWINFO_FW_EVENT_NOTIFY, .value = 0x80 };
+    fw_event_text(&e, text, sizeof text);
+    EXPECT_TEXT(text, "Notify 0x80 (status changed)");
+    e.kind = HWINFO_FW_EVENT_EC_QUERY;
+    e.value = 0x37;
+    fw_event_text(&e, text, sizeof text);
+    EXPECT_TEXT(text, "EC query _Q37");
+    e.kind = 99;
+    fw_event_text(&e, text, sizeof text);
+    CHECK(strstr(text, "event 99") != NULL, "an unknown kind: %s", text);
+    EXPECT_TEXT(fw_event_kind_name(HWINFO_FW_EVENT_BUTTON), "Power button");
+    /* 49.0 Wh at 27.058 W: 1 h 49 min; nothing under 0.1 W. */
+    CHECK(minutes_at_rate(49000, 27058) == 109, "49 Wh at 27 W: %ld",
+          (long)minutes_at_rate(49000, 27058));
+    CHECK(minutes_at_rate(49000, 99) == -1 && minutes_at_rate(49000, 0) == -1 &&
+          minutes_at_rate(49000, -5000) == -1, "no estimate below 0.1 W");
+    CHECK(minutes_at_rate(HWINFO_POWER_UNKNOWN, 20000) == -1, "unknown energy");
+    int64_t hist[5] = { VALUE_INVALID, 20000, 30000, VALUE_INVALID, 10000 };
+    int64_t avg = 0, lo = 0, hi = 0;
+    CHECK(history_stats(hist, 5, &avg, &lo, &hi) && avg == 20000 && lo == 10000 && hi == 30000,
+          "history stats skip gaps: %ld %ld %ld", (long)avg, (long)lo, (long)hi);
+    int64_t none[2] = { VALUE_INVALID, VALUE_INVALID };
+    CHECK(!history_stats(none, 2, &avg, &lo, &hi) && !history_stats(none, 0, &avg, &lo, &hi),
+          "an empty history");
+    EXPECT_TEXT(power_state_text(HWINFO_POWER_STATE_DISCHARGING), "discharging");
+
+    /* The fans, from the firmware's device list. */
+    make_snapshot(&hand);
+    char value[96], detail[240];
+    fans_text(&hand, value, sizeof value, detail, sizeof detail);
+    EXPECT_TEXT(value, "controlled by the firmware");
+    CHECK(strstr(detail, "AML interpreter") != NULL, "no list: %s", detail);
+    hand.firmware_valid = true;
+    memset(&hand.firmware, 0, sizeof hand.firmware);
+    struct hwinfo_firmware *fw = &hand.firmware;
+    fw->aml_state = HWINFO_AML_RUNNING;
+    fw->aml_version = 0x20240827;
+    fw->objects = 4012;
+    fw->methods = 1501;
+    fw->sci_irq = 9;
+    fw->flags = HWINFO_FW_DEVICES_READ;
+    strlcpy(fw->ec, "\\_SB.PCI0.LPCB.EC0", sizeof fw->ec);
+    fw->device_count = 2;
+    strlcpy(fw->devices[0].kind, "battery", sizeof fw->devices[0].kind);
+    strlcpy(fw->devices[0].path, "\\_SB.PCI0.LPCB.EC0.BAT0", sizeof fw->devices[0].path);
+    strlcpy(fw->devices[1].kind, "Intel thermal sensor", sizeof fw->devices[1].kind);
+    strlcpy(fw->devices[1].path, "\\_SB.IETM.SEN1", sizeof fw->devices[1].path);
+    fans_text(&hand, value, sizeof value, detail, sizeof detail);
+    CHECK(strstr(detail, "no fan device") != NULL, "the Legion's case: %s", detail);
+    fw->device_count = 3;
+    strlcpy(fw->devices[2].kind, "fan", sizeof fw->devices[2].kind);
+    strlcpy(fw->devices[2].path, "\\_SB.FAN0", sizeof fw->devices[2].path);
+    fans_text(&hand, value, sizeof value, detail, sizeof detail);
+    CHECK(strstr(detail, "\\_SB.FAN0") != NULL, "a fan device named: %s", detail);
+    fw->device_count = 2;
+    fw->event_count = 2;
+    fw->event_sequence = 7;
+    hand.uptime_system_ms = 60000;
+    fw->events[0] = (struct hwinfo_fw_event){ 6, 30000, HWINFO_FW_EVENT_EC_QUERY, 0x37, "" };
+    strlcpy(fw->events[0].path, "\\_SB.PCI0.LPCB.EC0", sizeof fw->events[0].path);
+    fw->events[1] = (struct hwinfo_fw_event){ 7, 59000, HWINFO_FW_EVENT_NOTIFY, 0x80, "" };
+    strlcpy(fw->events[1].path, "\\_SB.ADP0", sizeof fw->events[1].path);
+    fw->backlight_flags = HWINFO_BACKLIGHT_PRESENT | HWINFO_BACKLIGHT_LEVELS |
+                          HWINFO_BACKLIGHT_CURRENT;
+    fw->backlight_count = 101;
+    fw->backlight_ac = 80;
+    fw->backlight_battery = 50;
+    fw->backlight_min = 0;
+    fw->backlight_max = 100;
+    fw->backlight_current = 70;
+    strlcpy(fw->backlight_path, "\\_SB.PCI0.GFX0.DD1F", sizeof fw->backlight_path);
+
+    /* The battery: the Legion's 27 W idle. */
+    hand.power_valid = true;
+    memset(&hand.power, 0, sizeof hand.power);
+    hand.power.flags = HWINFO_POWER_SERVICE | HWINFO_POWER_AC_PRESENT | HWINFO_POWER_LID_PRESENT |
+                       HWINFO_POWER_LID_OPEN;
+    hand.power.state = HWINFO_POWER_STATE_DISCHARGING;
+    hand.power.percent = 940;
+    hand.power.minutes = 108;
+    hand.power.battery_count = 1;
+    struct hwinfo_battery *b = &hand.power.batteries[0];
+    b->flags = HWINFO_BAT_PRESENT | HWINFO_BAT_BIX;
+    b->rate_mw = 27058;
+    b->voltage_mv = 16270;
+    b->design_voltage_mv = HWINFO_POWER_UNKNOWN;
+    b->remaining_mwh = 49000;
+    b->full_mwh = 52100;
+    b->design_mwh = 60000;
+    b->wear = 132;
+    b->cycles = 619;
+    b->warning_mwh = 5213;
+    b->low_mwh = 0;
+    strlcpy(b->path, "\\_SB.PCI0.LPCB.EC0.BAT0", sizeof b->path);
+    struct info_row rows[16];
+    size_t n = power_battery_rows(&hand, rows, 16);
+    bool rate = false, energy = false, cycles = false, levels = false;
+    for (size_t i = 0; i < n; i++) {
+        rate |= strcmp(rows[i].label, "Rate") == 0 && strstr(rows[i].value, "27.058 W") != NULL;
+        energy |= strstr(rows[i].value, "49.0 Wh left") != NULL &&
+                  strstr(rows[i].value, "design 60.0 Wh") != NULL;
+        cycles |= strcmp(rows[i].label, "Cycles") == 0 && strcmp(rows[i].value, "619") == 0;
+        levels |= strstr(rows[i].value, "warning at 5.2 Wh, low at 0.0 Wh") != NULL;
+    }
+    CHECK(rate && energy && cycles && levels, "battery rows: rate %d energy %d cycles %d "
+          "levels %d", rate, energy, cycles, levels);
+    CHECK(power_battery_rows(&hand, rows, 2) == 2, "rows stop at the limit");
+    n = power_policy_rows(&hand, rows, 16);
+    CHECK(n >= 4 && strcmp(rows[0].label, "Charger") == 0 &&
+          strcmp(rows[0].value, "not plugged in") == 0, "charger row: %s",
+          n > 0 ? rows[0].value : "");
+    n = power_backlight_rows(&hand, rows, 16);
+    bool bcl = false, bqc = false;
+    for (size_t i = 0; i < n; i++) {
+        bcl |= strstr(rows[i].value, "101, from 0 to 100") != NULL;
+        bqc |= strcmp(rows[i].label, "Now (_BQC)") == 0 && strcmp(rows[i].value, "70") == 0;
+    }
+    CHECK(bcl && bqc, "backlight rows: _BCL %d _BQC %d", bcl, bqc);
+    static char lines[12][2][120];
+    n = firmware_summary_rows(&hand, lines, 12);
+    CHECK(n >= 4 && strstr(lines[0][1], "running") != NULL &&
+          strstr(lines[1][1], "4012 objects") != NULL, "summary: %s / %s",
+          n > 0 ? lines[0][1] : "", n > 1 ? lines[1][1] : "");
+
+    /* The firmware sensors: one read, one without _TMP. */
+    hand.thermal_valid = true;
+    memset(&hand.thermal, 0, sizeof hand.thermal);
+    hand.thermal.flags = HWINFO_THERMAL_SERVICE;
+    hand.thermal.count = 2;
+    hand.thermal.poll_ms = HWINFO_THERMAL_POLL_MS;
+    struct hwinfo_thermal_sensor *s0 = &hand.thermal.sensors[0];
+    s0->flags = HWINFO_THERMAL_VALID | HWINFO_THERMAL_NAMED;
+    s0->kind = HWINFO_THERMAL_INT3403;
+    s0->current_dk = 3132;
+    s0->min_dk = 3112;
+    s0->max_dk = 3202;
+    strlcpy(s0->name, "CPU sensor", sizeof s0->name);
+    strlcpy(s0->path, "\\_SB.IETM.SEN1", sizeof s0->path);
+    struct hwinfo_thermal_sensor *s1 = &hand.thermal.sensors[1];
+    s1->flags = HWINFO_THERMAL_NO_TMP;
+    s1->kind = HWINFO_THERMAL_INT3403;
+    strlcpy(s1->name, "Sensor 2", sizeof s1->name);
+    strlcpy(s1->path, "\\_SB.IETM.SEN2", sizeof s1->path);
+    static char report[32 * 1024];
+    report_build_parts(&hand, NULL, "test", REPORT_THERMAL | REPORT_POWER | REPORT_FIRMWARE,
+                       report, sizeof report);
+    CHECK(strstr(report, "\nTemperatures\n") != NULL && strstr(report, "\nPower\n") != NULL &&
+          strstr(report, "\nFirmware (ACPI)\n") != NULL, "the three headings");
+    CHECK(strstr(report, "Package temperature") != NULL, "the processor's temperature");
+    CHECK(strstr(report, "CPU sensor") != NULL && strstr(report, "40.0 \xC2\xB0""C") != NULL &&
+          strstr(report, "since boot 38.0 \xC2\xB0""C - 47.0 \xC2\xB0""C") != NULL,
+          "a firmware sensor");
+    CHECK(strstr(report, "Sensor 2") != NULL && strstr(report, "temperature method (_TMP)"),
+          "a sensor without _TMP");
+    CHECK(strstr(report, "Fans: controlled by the firmware.") != NULL, "fans in the report");
+    CHECK(strstr(report, "Cycles             619") != NULL, "battery in the report");
+    CHECK(strstr(report, "Now (_BQC)         70") != NULL, "backlight in the report");
+    CHECK(strstr(report, "Intel thermal sensor") != NULL &&
+          strstr(report, "\\_SB.IETM.SEN1") != NULL, "devices in the report");
+    /* Newest first: the charger's Notify (1 s ago) before the EC query. */
+    const char *notify = strstr(report, "Notify 0x80 (status changed)");
+    const char *query = strstr(report, "EC query _Q37");
+    CHECK(notify != NULL && query != NULL && notify < query, "events newest first");
+    CHECK(strstr(report, "Verdict") == NULL && strstr(report, "\nSensors\n") == NULL,
+          "only the parts asked for");
+    /* An answer without the firmware view or the sensors. */
+    hand.thermal_valid = hand.firmware_valid = hand.power_valid = false;
+    report_build_parts(&hand, NULL, "test", REPORT_THERMAL | REPORT_POWER | REPORT_FIRMWARE,
+                       report, sizeof report);
+    CHECK(strstr(report, "needs the AML interpreter") != NULL &&
+          strstr(report, "not reported by this kernel") != NULL, "nothing to read, said");
+    /* thermal_sensor_of: "acpi.temp.N" only, inside the count. */
+    hand.thermal_valid = true;
+    CHECK(thermal_sensor_of(&hand, "acpi.temp.1") == s1, "acpi.temp.1");
+    CHECK(thermal_sensor_of(&hand, "acpi.temp.2") == NULL &&
+          thermal_sensor_of(&hand, "acpi.temp.x") == NULL &&
+          thermal_sensor_of(&hand, "cpu.pkg.temp") == NULL, "anything else: none");
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1021,6 +1230,7 @@ int selftest_run(void)
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
+        { "firmware", test_firmware },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

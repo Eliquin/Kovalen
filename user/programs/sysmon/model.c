@@ -960,3 +960,127 @@ void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size)
         used += (size_t)n;
     }
 }
+
+/* ---------------------------------- the firmware: sensors, power, events -- */
+
+int64_t decikelvin_milli(uint32_t dk)
+{
+    return ((int64_t)dk - 2732) * 100;
+}
+
+const char *thermal_reason(const struct hwinfo_thermal_sensor *t)
+{
+    if (t->flags & HWINFO_THERMAL_VALID)
+        return "";
+    if (t->flags & HWINFO_THERMAL_NO_TMP)
+        return "not read: the firmware gives it no temperature method (_TMP)";
+    if (t->flags & HWINFO_THERMAL_FAILED)
+        return "not read: its _TMP failed (an error in the firmware's code)";
+    if (t->flags & HWINFO_THERMAL_BAD_VALUE)
+        return "not read: _TMP answered a value that is no temperature";
+    return "not read yet";
+}
+
+const char *notify_meaning(uint32_t value)
+{
+    switch (value) {
+    case 0x00: return "bus check";
+    case 0x01: return "device check";
+    case 0x02: return "device wake";
+    case 0x03: return "eject request";
+    case 0x80: return "status changed";
+    case 0x81: return "information changed";
+    default:   return value >= 0x80 ? "device-specific" : "reserved";
+    }
+}
+
+const char *fw_event_kind_name(uint32_t kind)
+{
+    switch (kind) {
+    case HWINFO_FW_EVENT_NOTIFY:   return "Notify";
+    case HWINFO_FW_EVENT_BUTTON:   return "Power button";
+    case HWINFO_FW_EVENT_GPE_OFF:  return "GPE switched off";
+    case HWINFO_FW_EVENT_EC_QUERY: return "EC query";
+    default:                       return "?";
+    }
+}
+
+void fw_event_text(const struct hwinfo_fw_event *e, char *out, size_t size)
+{
+    switch (e->kind) {
+    case HWINFO_FW_EVENT_NOTIFY:
+        snprintf(out, size, "Notify 0x%02X (%s)", e->value, notify_meaning(e->value));
+        break;
+    case HWINFO_FW_EVENT_EC_QUERY:
+        snprintf(out, size, "EC query _Q%02X", e->value & 0xFF);
+        break;
+    case HWINFO_FW_EVENT_GPE_OFF:
+        snprintf(out, size, "GPE 0x%02X switched off (it fired too often)", e->value);
+        break;
+    case HWINFO_FW_EVENT_BUTTON:
+        snprintf(out, size, "Power button pressed");
+        break;
+    default:
+        snprintf(out, size, "event %u, value 0x%X", e->kind, e->value);
+        break;
+    }
+}
+
+int64_t minutes_at_rate(uint32_t remaining_mwh, int64_t avg_mw)
+{
+    if (avg_mw < 100 || remaining_mwh == HWINFO_POWER_UNKNOWN)
+        return -1;                      /* under 0.1 W: no honest estimate */
+    return ((int64_t)remaining_mwh * 60 + avg_mw / 2) / avg_mw;
+}
+
+bool history_stats(const int64_t *v, uint32_t n, int64_t *avg, int64_t *lo, int64_t *hi)
+{
+    int64_t sum = 0;
+    int64_t count = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (v[i] == VALUE_INVALID)
+            continue;
+        if (count == 0 || v[i] < *lo)
+            *lo = v[i];
+        if (count == 0 || v[i] > *hi)
+            *hi = v[i];
+        sum += v[i];
+        count++;
+    }
+    if (count == 0)
+        return false;
+    *avg = sum >= 0 ? (sum + count / 2) / count : -((-sum + count / 2) / count);
+    return true;
+}
+
+const char *power_state_text(uint32_t state)
+{
+    switch (state) {
+    case HWINFO_POWER_STATE_DISCHARGING: return "discharging";
+    case HWINFO_POWER_STATE_CHARGING:    return "charging";
+    case HWINFO_POWER_STATE_FULL:        return "full";
+    case HWINFO_POWER_STATE_IDLE:        return "plugged in, not charging";
+    default:                             return "no battery";
+    }
+}
+
+void fans_text(const struct snapshot *s, char *value, size_t value_size, char *detail,
+               size_t detail_size)
+{
+    const char *fan = NULL;
+    bool listed = s->firmware_valid && (s->firmware.flags & HWINFO_FW_DEVICES_READ);
+    for (uint32_t i = 0; listed && i < s->firmware.device_count && i < HWINFO_FW_DEVICES_MAX; i++)
+        if (strcmp(s->firmware.devices[i].kind, "fan") == 0)
+            fan = s->firmware.devices[i].path;
+    snprintf(value, value_size, "controlled by the firmware");
+    if (fan != NULL)
+        snprintf(detail, detail_size, "The firmware has a fan device (%s); its speed is not read "
+                 "yet. Kovalen never drives the fans (K105).", fan);
+    else if (listed)
+        snprintf(detail, detail_size, "The embedded controller runs them by itself: the "
+                 "firmware's ACPI shows no fan device (no PNP0C0B, no _FST), so there is no "
+                 "speed to read. Kovalen never drives the fans (K105).");
+    else
+        snprintf(detail, detail_size, "Not known: the firmware's device list needs the AML "
+                 "interpreter. Kovalen never drives the fans (K105).");
+}

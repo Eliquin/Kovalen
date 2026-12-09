@@ -249,6 +249,36 @@ void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t
         LINE(12.95f, 3.05f, 11.25f, 4.75f, 1.8f);
         LINE(4.75f, 11.25f, 3.05f, 12.95f, 1.8f);
         break;
+    case PAGE_THERMAL:                  /* a flame */
+        LINE(8, 1.5f, 12, 7.5f, 1.3f);
+        LINE(12, 7.5f, 12.5f, 10.5f, 1.3f);
+        LINE(12.5f, 10.5f, 8, 14.5f, 1.3f);
+        LINE(8, 14.5f, 3.5f, 10.5f, 1.3f);
+        LINE(3.5f, 10.5f, 4.5f, 6.5f, 1.3f);
+        LINE(4.5f, 6.5f, 6.5f, 8.5f, 1.3f);
+        LINE(6.5f, 8.5f, 8, 1.5f, 1.3f);
+        gfx_fill_circle(s, SX(8), SY(11), 1.6f * k, color);
+        break;
+    case PAGE_POWER:                    /* a battery with a bolt */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)SX(1.5f), (int32_t)SY(4.5f),
+                                             (int32_t)(11.5f * k), (int32_t)(7.5f * k)), 2, 1,
+                            color);
+        LINE(14.2f, 6.8f, 14.2f, 9.6f, 1.6f);
+        LINE(8.2f, 5.6f, 5.8f, 8.4f, 1.3f);
+        LINE(5.8f, 8.4f, 8.2f, 8.4f, 1.3f);
+        LINE(8.2f, 8.4f, 5.8f, 11.0f, 1.3f);
+        break;
+    case PAGE_FIRMWARE:                 /* a document with code brackets */
+        LINE(3, 1.5f, 10, 1.5f, 1.2f);
+        LINE(10, 1.5f, 13, 4.5f, 1.2f);
+        LINE(13, 4.5f, 13, 14.5f, 1.2f);
+        LINE(13, 14.5f, 3, 14.5f, 1.2f);
+        LINE(3, 14.5f, 3, 1.5f, 1.2f);
+        LINE(7, 7, 5.2f, 9, 1.2f);
+        LINE(5.2f, 9, 7, 11, 1.2f);
+        LINE(9, 7, 10.8f, 9, 1.2f);
+        LINE(10.8f, 9, 9, 11, 1.2f);
+        break;
     case PAGE_COUNT:
         break;
     }

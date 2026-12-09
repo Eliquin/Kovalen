@@ -9,7 +9,8 @@
  * PATH` takes two real samples through SYS_HWINFO and writes the whole
  * report, which is then read back here: it must name the kernel, the
  * verdict, the processor, the test SSDT's battery and the honest "not
- * read yet" for the fans.
+ * read yet" for the chipset, the fans "controlled by the firmware", and
+ * the test SSDT's thermal sensors and backlight.
  */
 #include <stdint.h>
 #include "proc/process.h"
@@ -80,7 +81,16 @@ KTEST(the_sysmon_app_writes_a_report)
     KCHECK(strstr(text, "  ahci ") != NULL);
     KCHECK(strstr(text, "\nServices") != NULL);
     KCHECK(strstr(text, "Processor") != NULL);
-    KCHECK(strstr(text, "the fans' ACPI methods (K105)") != NULL);
+    KCHECK(strstr(text, "controlled by the firmware") != NULL);
+    /* The firmware's sensors (HWINFO_THERMAL): the test SSDT's INT3403
+     * sensor by its _STR, and its thermal zone; the firmware view
+     * (HWINFO_FIRMWARE): the interpreter, the backlight's _BCL. */
+    KCHECK(strstr(text, "\nTemperatures\n") != NULL);
+    KCHECK(strstr(text, "Test CPU sensor") != NULL);
+    KCHECK(strstr(text, "\\_TZ.KTZ0") != NULL);
+    KCHECK(strstr(text, "\nFirmware (ACPI)\n") != NULL);
+    KCHECK(strstr(text, "Interpreter           running") != NULL);
+    KCHECK(strstr(text, "\\_SB.KGFX.KLCD") != NULL);
     /* The test SSDT's battery, through the kernel's power service. */
     KCHECK(strstr(text, "Battery 1:") != NULL && strstr(text, "KTEST-BAT") != NULL);
     KCHECK(strstr(text, "Devices") != NULL);
@@ -101,6 +111,7 @@ KTEST(the_sysmon_app_prints_single_parts)
     KCHECK_EQ(RUN("sysmon", "--print", "board,drivers,usb"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "watchdog,interrupts,devices"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "disks"), 0);
+    KCHECK_EQ(RUN("sysmon", "--print", "thermal,power,firmware"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "nonsense"), 2);
     KCHECK_EQ(RUN("sysmon", "--print", "boot,"), 0);
 }

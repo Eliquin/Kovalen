@@ -9,14 +9,23 @@
  *   sysmon --selftest      check its arithmetic without a window; exit
  *                          code = number of failed checks
  *
- * PAGES (the rail on the left; Ctrl+1 ... Ctrl+6, Tab / Shift+Tab)
+ * PAGES (the rail on the left; Ctrl+1 ... Ctrl+9 and Ctrl+0, Tab / Shift+Tab)
  *   Summary      what the machine is, and the verdict with its reasons
  *   Sensors      every sensor by device: current, min, max, average,
  *                expected range and status, with a sparkline; click one
  *                for its 10-minute graph and where its range comes from
+ *   Thermal      every temperature as a card coloured by level: the
+ *                processor's, the firmware's own sensors (ACPI thermal
+ *                zones, INT3403) with their since-boot range; the fans
+ *   Power        the battery in detail, the power drawn over ten minutes
+ *                and the time left at that average, charger, lid,
+ *                low-battery levels, the backlight's levels (read only)
  *   Devices      the inventory, searchable (type to search)
+ *   Firmware     ACPI, read only: the interpreter, its devices, the
+ *                firmware's recent events
  *   Diagnostics  every check, its result, and what cannot be checked yet
  *   Events       sensors that left (or came back into) their range
+ *   Drivers      every driver built into the kernel and its devices
  *   Services     the system services initk (process 1) runs: state,
  *                restarts, notes; click one (or Up/Down) for its details
  * The top bar: the refresh rate (250 ms to 5 s), Reset (min/max/average
@@ -46,10 +55,12 @@ struct app app;
 #define WINDOW_H_DEFAULT 700
 
 static const char *const page_names[PAGE_COUNT] = {
-    "Summary", "Sensors", "Devices", "Diagnostics", "Events", "Drivers", "Services",
+    "Summary", "Sensors", "Thermal", "Power", "Devices", "Firmware", "Diagnostics", "Events",
+    "Drivers", "Services",
 };
 static const char *const page_keys[PAGE_COUNT] = {
-    "summary", "sensors", "devices", "diagnostics", "events", "drivers", "services",
+    "summary", "sensors", "thermal", "power", "devices", "firmware", "diagnostics", "events",
+    "drivers", "services",
 };
 
 enum { BUTTON_NONE = -1, BUTTON_RESET, BUTTON_COPY, BUTTON_SAVE, BUTTON_CLOSE };
@@ -282,6 +293,9 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
     switch (app.page) {
     case PAGE_SUMMARY:     summary_draw(s, l); break;
     case PAGE_SENSORS:     sensors_draw(s, l); break;
+    case PAGE_THERMAL:     thermal_draw(s, l); break;
+    case PAGE_POWER:       power_draw(s, l); break;
+    case PAGE_FIRMWARE:    firmware_draw(s, l); break;
     case PAGE_DEVICES:     devices_draw(s, l); break;
     case PAGE_DIAGNOSTICS: diagnostics_draw(s, l); break;
     case PAGE_EVENTS:      events_draw(s, l); break;
@@ -341,7 +355,7 @@ static void on_key(const struct input_event *e)
         app.quit = true;
         return;
     }
-    if (ctrl && e->key >= KEY_1 && e->key <= KEY_6) {
+    if (ctrl && e->key >= KEY_1 && e->key <= KEY_0) {   /* Ctrl+1 ... Ctrl+9, Ctrl+0 */
         set_page((enum page)(e->key - KEY_1));
         return;
     }
@@ -370,7 +384,10 @@ static void on_key(const struct input_event *e)
     default: {
         int64_t *scroll = app.page == PAGE_SUMMARY ? &app.summary_scroll
                         : app.page == PAGE_DIAGNOSTICS ? &app.diag_scroll
-                        : app.page == PAGE_DRIVERS ? &app.drivers_scroll : &app.events_scroll;
+                        : app.page == PAGE_DRIVERS ? &app.drivers_scroll
+                        : app.page == PAGE_THERMAL ? &app.thermal_scroll
+                        : app.page == PAGE_POWER ? &app.power_scroll
+                        : app.page == PAGE_FIRMWARE ? &app.firmware_scroll : &app.events_scroll;
         int64_t step = e->key == KEY_DOWN ? 40 : e->key == KEY_UP ? -40
                      : e->key == KEY_PAGE_DOWN ? l.body.h - 40 : e->key == KEY_PAGE_UP ? 40 - l.body.h
                      : e->key == KEY_HOME ? -((int64_t)1 << 40) : e->key == KEY_END ? (int64_t)1 << 40 : 0;
@@ -442,6 +459,9 @@ static void on_pointer(const struct input_event *e)
     switch (app.page) {
     case PAGE_SUMMARY:     changed = summary_pointer(&l, e); break;
     case PAGE_SENSORS:     changed = sensors_pointer(&l, e); break;
+    case PAGE_THERMAL:     changed = thermal_pointer(&l, e); break;
+    case PAGE_POWER:       changed = power_pointer(&l, e); break;
+    case PAGE_FIRMWARE:    changed = firmware_pointer(&l, e); break;
     case PAGE_DEVICES:     changed = devices_pointer(&l, e); break;
     case PAGE_DIAGNOSTICS: changed = diagnostics_pointer(&l, e); break;
     case PAGE_EVENTS:      changed = events_pointer(&l, e); break;
@@ -457,8 +477,8 @@ static void on_pointer(const struct input_event *e)
 
 /*
  * The System Monitor's settings (settings.h), as it was left:
- *   view.page        summary | sensors | devices | diagnostics | events |
- *                    services
+ *   view.page        summary | sensors | thermal | power | devices | firmware |
+ *                    diagnostics | events | drivers | services
  *   sample.rate      the refresh in ms: 250, 500, 1000, 2000 or 5000
  *   sample.margin    amber within this many per cent of a limit (1-50)
  *   window.width/height
@@ -539,6 +559,9 @@ static const struct { const char *name; unsigned parts; const char *devices; } p
     { "devices",    REPORT_DEVICES, NULL },
     { "usb",        REPORT_DEVICES, "USB" },
     { "disks",      REPORT_DISKS, NULL },
+    { "thermal",    REPORT_THERMAL, NULL },
+    { "power",      REPORT_POWER, NULL },
+    { "firmware",   REPORT_FIRMWARE, NULL },
     { "all",        REPORT_ALL, NULL },
 };
 
@@ -574,7 +597,7 @@ static int print_mode(const char *list)
         return 2;
     sampler_set_interval(1000);
     sampler_run_once();
-    if (parts & (REPORT_SENSORS | REPORT_INTERRUPTS | REPORT_VERDICT)) {
+    if (parts & (REPORT_SENSORS | REPORT_INTERRUPTS | REPORT_VERDICT | REPORT_POWER)) {
         sleep_ms(1000);
         sampler_run_once();             /* rates need two samples */
     }

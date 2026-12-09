@@ -452,7 +452,7 @@ static void add_power(struct builder *b, const struct inventory *inv)
         extra(r, "Why", "they are read through the firmware's ACPI methods; the interpreter "
                         "is off (acpi=noaml) or failed to start");
         r = row_add(b, "Power", "Fans");
-        detail(r, "not read yet (K105)");
+        detail(r, "controlled by the firmware; not read (K105)");
         return;
     }
     const struct hwinfo_power *p = &inv->power;
@@ -519,7 +519,7 @@ static void add_power(struct builder *b, const struct inventory *inv)
         detail(r, "none (a desktop, or a virtual machine)");
     }
     r = row_add(b, "Power", "Fans");
-    detail(r, "not read yet (K105)");
+    detail(r, "controlled by the firmware (the EC); no speed to read (K105)");
 }
 
 size_t devices_build(const struct inventory *inv, struct device_row *rows, size_t max)

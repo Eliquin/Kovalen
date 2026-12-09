@@ -95,12 +95,12 @@ key meta_l-r
 sleep 2
 type sysmon
 sleep 8
-key ctrl-3
+key ctrl-5
 sleep 2
 type battery
 sleep 3
 screendump $W/sysmon-devices.ppm
-key ctrl-4
+key ctrl-7
 sleep 3
 key end
 sleep 2
