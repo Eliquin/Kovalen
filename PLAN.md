@@ -604,7 +604,8 @@ above, in this order:
 
 **Groundwork for video playback, laid during the musl port** (owner's
 question, December 2026). Nothing here plays a video yet; it makes sure
-nothing has to be redone when a player comes:
+nothing has to be redone when a player comes. Target set by the owner:
+playback of 1080p video, decoded on the processor; 4K is not a goal yet.
 - **AVX in user programs (kernel).** The kernel saves only the SSE state
   (`fxsave`) and never sets XCR0, so AVX/AVX2 can't be used by any program.
   Turn on XSAVE, save and restore the full state per thread, with save
