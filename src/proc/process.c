@@ -120,6 +120,7 @@ static void free_process(struct process *p)
         terminal_put(p->terminal);
     security_unprotect(p);      /* S4: no stale "protected" pointer */
     signal_process_free(p);     /* K98: signals still queued for it */
+    env_free(&p->environment);
     p->magic = 0;
     kfree(p);
 }
@@ -209,8 +210,9 @@ static void process_discard(struct process *p)
 
 /*
  * The new program's stack, laid out as the System V ABI says (abi/
- * program.h has the picture): argc, argv[] and NULL, an empty environment
- * (NULL), the auxiliary vector, and above them the bytes they point at.
+ * program.h has the picture): argc, argv[] and NULL, envp[] (p's
+ * environment) and NULL, the auxiliary vector, and above them the bytes
+ * they point at.
  * Everything is built in a kernel buffer and written with one copy.
  * rdi = argc, rsi = argv as well (the user library's crt0 reads those).
  */
@@ -231,11 +233,13 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
     /* The program headers, copied when no loaded segment holds them. At
      * most 64 entries of 56 bytes (elf.c). */
     size_t phdr_size = elf->phdr_address == 0 ? (size_t)elf->phdr_count * 56 : 0;
+    const struct spawn_env *env = &p->environment;
 
-    /* The data area, from the top down: strings, path, platform, random
-     * bytes, program headers (8-byte aligned). */
-    size_t data_size = ALIGN_UP(strings_size + path_size + sizeof platform, 8) + 16 + phdr_size;
-    size_t vector_words = 1 + (argc + 1) + 1 + 2 * START_AUX_MAX;
+    /* The data area, from the top down: environment, strings, path,
+     * platform, random bytes, program headers (8-byte aligned). */
+    size_t data_size = ALIGN_UP(strings_size + env->size + path_size + sizeof platform, 8) +
+                       16 + phdr_size;
+    size_t vector_words = 1 + (argc + 1) + (env->count + 1) + 2 * START_AUX_MAX;
     size_t total = ALIGN_UP(data_size + vector_words * 8, 16) + 16;
     uint64_t rsp = ALIGN_DOWN(p->stack_top - total, 16);
     uint64_t data = p->stack_top - data_size;        /* 8-byte aligned */
@@ -269,7 +273,12 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
         string_at += length;
     }
     words[w++] = 0;                     /* end of argv            */
-    words[w++] = 0;                     /* the environment: empty */
+    memcpy(AT(string_at), env->block, env->size);
+    for (size_t at = 0; at < env->size;) {
+        words[w++] = string_at + at;
+        at += strlen(env->block + at) + 1;
+    }
+    words[w++] = 0;                     /* end of envp            */
     uint32_t eax, ebx, ecx, edx;
     cpuid(1, &eax, &ebx, &ecx, &edx);
     const uint64_t aux[][2] = {
@@ -425,6 +434,15 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
                        const struct cred *cred_in, const struct spawn_std *std,
                        struct process **out)
 {
+    return process_spawn_env(program, argv, argc, parent, cwd, flags_in, cred_in, std,
+                             NULL, out);
+}
+
+int process_spawn_env(const char *program, const char *const *argv, size_t argc,
+                      struct process *parent, const char *cwd, unsigned flags_in,
+                      const struct cred *cred_in, const struct spawn_std *std,
+                      const struct spawn_env *env, struct process **out)
+{
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
@@ -480,6 +498,19 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->command_line_cut = !join_command_line(argv, argc, p->command_line,
                                              sizeof p->command_line);
     p->cred = cred;
+    /* Its environment (proc/environment.h): given, its parent's, or its
+     * account's default one. */
+    if (env != NULL)
+        err = env_valid(env->block, env->size, env->count) ? env_copy(env, &p->environment)
+                                                           : -EINVAL;
+    else if (parent != NULL && parent->cred.uid == cred.uid && parent->cred.gid == cred.gid)
+        err = env_copy(&parent->environment, &p->environment);
+    else
+        err = env_default(&cred, &p->environment);
+    if (err < 0) {
+        process_discard(p);             /* closes the image too */
+        return err;
+    }
     /* Its console: its parent's, or the starting kernel thread's (a
      * terminal window's shell). Only the parent itself spawns its
      * children, so parent->terminal can't change under us. */

@@ -138,7 +138,8 @@ __attribute__((noreturn)) static void early_fatal(const char *message)
 static void pmm_setup(void)
 {
     const struct boot_info *boot = boot_info();
-    struct pmm_region regions[BOOT_MAX_MEMORY_REGIONS] = { 0 };
+    /* static: 512 regions are 12 KiB, too much for the boot stack. */
+    static struct pmm_region regions[BOOT_MAX_MEMORY_REGIONS];
     size_t count = 0;
 
     for (size_t i = 0; i < boot->memory_count; i++) {

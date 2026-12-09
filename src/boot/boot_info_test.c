@@ -9,6 +9,8 @@
 #include "test/ktest.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "lib/format.h"
+#include "mm/kheap.h"
 #include "boot/build_info.h"
 #include "boot/boot_screen.h"
 #include "boot/boot_timing.h"
@@ -113,4 +115,58 @@ KTEST(boot_steps_keep_the_first_time_only)
     KCHECK_EQ(now[BOOT_STEP_LOGIN_SHOWN], first);
 
     boot_steps_set(saved);
+}
+
+/*
+ * The boot module limit (BOOT_MAX_MODULES, raised to 256 for the musl
+ * programs): the test ISO's own files all arrived, BOOT_MAX_MODULES files
+ * fit, and one more is dropped and counted - not written past the list -
+ * as is a name too long to keep whole.
+ */
+KTEST(boot_modules_fit_up_to_the_limit_and_more_are_dropped_and_counted)
+{
+    KCHECK(BOOT_MAX_MODULES >= 256);
+    KCHECK(BOOT_MAX_MEMORY_REGIONS >= 2 * BOOT_MAX_MODULES);
+    KCHECK_EQ(boot_info()->modules_dropped, 0);
+    KCHECK(boot_info()->module_count > 0 && boot_info()->module_count <= BOOT_MAX_MODULES);
+
+    /* One more entry than the limit, as a guard: it must stay untouched. */
+    struct boot_module *list = kzalloc((BOOT_MAX_MODULES + 1) * sizeof *list);
+    KCHECK(list != NULL);
+    if (list == NULL)
+        return;
+    memset(&list[BOOT_MAX_MODULES], 0x5a, sizeof list[0]);
+    size_t count = 0;
+    uint64_t dropped = 0;
+    char path[64];
+    for (size_t i = 0; i < BOOT_MAX_MODULES; i++) {
+        ksnprintf(path, sizeof path, "/boot/bin/p%lu", (uint64_t)i);
+        KCHECK(boot_module_add(list, &count, &dropped, path, 0x1000 * i, i + 1));
+    }
+    KCHECK_EQ(count, BOOT_MAX_MODULES);
+    KCHECK_EQ(dropped, 0);
+    KCHECK_STR_EQ(list[BOOT_MAX_MODULES - 1].folder, "bin");
+    KCHECK_EQ(list[BOOT_MAX_MODULES - 1].size, BOOT_MAX_MODULES);
+    /* Past the limit: refused and counted, twice. */
+    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/bin/onemore", 0, 1));
+    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/res/another.bmp", 0, 1));
+    KCHECK_EQ(count, BOOT_MAX_MODULES);
+    KCHECK_EQ(dropped, 2);
+    const uint8_t *guard = (const uint8_t *)&list[BOOT_MAX_MODULES];
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof list[0]; i++)
+        untouched &= guard[i] == 0x5a;
+    KCHECK(untouched);
+
+    /* A name too long is dropped, not cut short; a NULL path too. */
+    count = 0;
+    dropped = 0;
+    char longname[BOOT_MODULE_NAME_MAX + 16];
+    memset(longname, 'a', sizeof longname - 1);
+    longname[sizeof longname - 1] = '\0';
+    KCHECK(!boot_module_add(list, &count, &dropped, longname, 0, 1));
+    KCHECK(!boot_module_add(list, &count, &dropped, NULL, 0, 1));
+    KCHECK_EQ(count, 0);
+    KCHECK_EQ(dropped, 2);
+    kfree(list);
 }

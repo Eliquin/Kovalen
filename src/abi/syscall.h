@@ -494,6 +494,8 @@ _Static_assert(sizeof(struct cpu_stats) == 40, "struct cpu_stats is ABI");
 /* Limits. */
 #define SPAWN_MAX_ARGS        32
 #define SPAWN_MAX_ARG_BYTES   4096  /* all argument strings together          */
+#define SPAWN_MAX_ENV         256   /* environment strings (abi/process.h)     */
+#define SPAWN_MAX_ENV_BYTES   16384 /* all environment strings together        */
 #define PROGRAM_NAME_MAX      64
 _Static_assert(sizeof(((struct process_entry *)0)->name) == PROGRAM_NAME_MAX,
                "process_entry.name holds a whole program name");

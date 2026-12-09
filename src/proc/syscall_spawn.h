@@ -21,11 +21,15 @@ int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
  * string; NULL = the caller's), `cred` (NULL = the caller's), SPAWN_*
  * `flags` (process.h; already checked by the caller) and, with
  * SPAWN_HOLD, the child in *child (a reference to process_put). */
+/* `env`: the child's environment (proc/environment.h), or NULL for the
+ * usual one (the caller's, or the account's default). */
 struct cred;
 struct process;
+struct spawn_env;
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd,
-                             const struct cred *cred, unsigned flags, struct process **child);
+                             const struct cred *cred, unsigned flags,
+                             const struct spawn_env *env, struct process **child);
 
 int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc, uint64_t a4, uint64_t a5);
 

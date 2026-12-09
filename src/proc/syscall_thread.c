@@ -34,6 +34,8 @@
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "abi/thread.h"
+#include "abi/clock.h"
+#include "sched/clock.h"
 #include "security/security.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -141,6 +143,52 @@ static int64_t thread_create_op(struct process *p, uint64_t entry, uint64_t argu
     return handle;
 }
 
+/* THREAD_CREATE_EX (abi/thread.h): a thread without a handle. */
+static int64_t thread_create_ex_op(struct process *p, uint64_t request_user)
+{
+    struct thread_create r;
+    if (copy_from_user(&r, (const void *)request_user, sizeof r) != 0)
+        return -EFAULT;
+    if (r.flags != 0 || r.reserved != 0 || (r.set_id & 3) != 0 || (r.clear_id & 3) != 0 ||
+        !user_address_ok(r.clear_id))
+        return -EINVAL;
+    if (r.entry == 0 || !user_address_ok(r.entry) || !user_address_ok(r.tls) ||
+        r.stack_top < PAGE_SIZE || !user_address_ok(r.stack_top) || (r.stack_top & 15) != 0)
+        return -EINVAL;
+    uint64_t zero = 0;
+    if (copy_to_user((void *)(r.stack_top - 8), &zero, sizeof zero) != 0)
+        return -EFAULT;
+    struct thread *t;
+    int err = process_thread_add(p, r.entry, r.argument, r.stack_top - 8, r.tls, &t);
+    if (err < 0)
+        return err;
+    t->user_clear_id = r.clear_id;
+    uint32_t id = (uint32_t)thread_prepared_id(t);
+    if (r.set_id != 0 && copy_to_user((void *)r.set_id, &id, sizeof id) != 0) {
+        process_thread_abandon(p, t);   /* never ran */
+        return -EFAULT;
+    }
+    int64_t result = (int64_t)t->id;
+    process_thread_start(t);
+    thread_detach(t);                   /* no handle holds it: nobody joins */
+    return result;
+}
+
+/* A thread ending by THREAD_EXIT(_RANGE): its clear_id word, if any, is
+ * zeroed and one sleeper on it woken (abi/thread.h). Its stack is no
+ * longer used by then: only the kernel stack runs from here. */
+static void clear_id_at_exit(struct process *p)
+{
+    struct thread *t = thread_current();
+    uint64_t address = t->user_clear_id;
+    if (address == 0)
+        return;
+    t->user_clear_id = 0;
+    uint32_t zero = 0;
+    if (copy_to_user((void *)address, &zero, sizeof zero) == 0)
+        futex_wake(process_address_space(p), (uintptr_t)address, 1);
+}
+
 static int64_t thread_join_op(struct process *p, uint64_t handle, uint64_t code_out,
                               uint64_t timeout_ms)
 {
@@ -181,7 +229,24 @@ int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             if (err < 0)
                 return err;
         }
+        clear_id_at_exit(p);
         process_thread_exit((int)a);
+    case THREAD_EXIT_RANGE: {
+        if (c != 0) {
+            int err = process_unmap_range(p, (uintptr_t)b, (size_t)c);
+            if (err < 0)
+                return err;
+        }
+        clear_id_at_exit(p);
+        process_thread_exit((int)a);
+    }
+    case THREAD_CREATE_EX:
+        return thread_create_ex_op(p, a);
+    case THREAD_SET_CLEAR_ID:
+        if ((a & 3) != 0 || !user_address_ok(a))
+            return -EINVAL;
+        thread_current()->user_clear_id = a;
+        return (int64_t)thread_current()->id;
     case THREAD_JOIN:
         return thread_join_op(p, a, b, c);
     case THREAD_DETACH: {
@@ -214,7 +279,6 @@ int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 
 int64_t sys_futex(uint64_t op, uint64_t address, uint64_t a, uint64_t b, uint64_t a5)
 {
-    (void)a5;
     struct process *p = process_current();
     struct address_space *space = process_address_space(p);
     switch (op) {
@@ -233,6 +297,37 @@ int64_t sys_futex(uint64_t op, uint64_t address, uint64_t a, uint64_t b, uint64_
     }
     case FUTEX_WAKE:
         return futex_wake(space, (uintptr_t)address, a > UINT32_MAX ? UINT32_MAX : (uint32_t)a);
+    case FUTEX_WAIT_NS: {
+        if (a > UINT32_MAX)
+            return -EINVAL;
+        uint32_t mask = (uint32_t)a5 ? (uint32_t)a5 : FUTEX_BITSET_ALL;
+        uint32_t flags = (uint32_t)(a5 >> 32);
+        if (flags & ~(FUTEX_NS_ABSOLUTE | FUTEX_NS_REALTIME))
+            return -EINVAL;
+        uint64_t deadline;
+        if (b == TIMEOUT_FOREVER) {
+            deadline = WAIT_FOREVER;
+        } else if (!(flags & FUTEX_NS_ABSOLUTE)) {
+            deadline = timer_deadline_ns(b);
+        } else if (!(flags & FUTEX_NS_REALTIME)) {
+            deadline = b >= WAIT_FOREVER - 1 ? WAIT_FOREVER - 1 : b;
+        } else {
+            uint64_t real_now;
+            if (!clock_realtime_ns(&real_now))
+                return -EIO;
+            deadline = b <= real_now ? timer_uptime_ns() : timer_deadline_ns(b - real_now);
+        }
+        return futex_wait_ns(space, (uintptr_t)address, (uint32_t)a, mask, deadline);
+    }
+    case FUTEX_WAKE_MASK:
+        return futex_wake_mask(space, (uintptr_t)address,
+                               a > UINT32_MAX ? UINT32_MAX : (uint32_t)a,
+                               (uint32_t)b ? (uint32_t)b : FUTEX_BITSET_ALL);
+    case FUTEX_REQUEUE:
+        if ((a5 >> 32) > 1)
+            return -EINVAL;
+        return futex_requeue(space, (uintptr_t)address, (uint32_t)a, (uint32_t)(a >> 32),
+                             (uintptr_t)b, (a5 & FUTEX_REQUEUE_COMPARE) != 0, (uint32_t)a5);
     default:
         return -EINVAL;
     }

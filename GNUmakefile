@@ -394,8 +394,9 @@ define make_conf
 	@for firmware in $(notdir $(FIRMWARE)); do \
 	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
 	done
-	@test $$(wc -l < $(2).modules) -le 128 || \
-	    { echo "error: $(2): more than 128 modules (BOOT_MAX_MODULES)"; exit 1; }
+	@max=$$(sed -n 's/^#define BOOT_MAX_MODULES *\([0-9]*\).*/\1/p' src/boot/boot_info.h); \
+	    test $$(wc -l < $(2).modules) -le $$max || \
+	    { echo "error: $(2): more than $$max modules (BOOT_MAX_MODULES)"; exit 1; }
 	@awk -v modules=$(2).modules \
 	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
 	       { while ((getline line < modules) > 0) print line; close(modules) }' \

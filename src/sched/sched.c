@@ -1393,13 +1393,27 @@ static struct thread *prepare_thread(const char *name, thread_entry_t entry,
     return t;
 }
 
+uint64_t thread_prepared_id(struct thread *t)
+{
+    check_thread(t);
+    uint64_t flags = irq_save();
+    raw_spin_lock(&threads_lock);
+    if (t->id == 0)
+        t->id = next_thread_id++;
+    uint64_t id = t->id;
+    raw_spin_unlock(&threads_lock);
+    irq_restore(flags);
+    return id;
+}
+
 void thread_start_prepared(struct thread *t)
 {
     check_thread(t);
     KASSERT(t->state == THREAD_READY && !list_node_linked(&t->all_node));
     uint64_t flags = irq_save();
     raw_spin_lock(&threads_lock);
-    t->id = next_thread_id++;
+    if (t->id == 0)                     /* (thread_prepared_id may have) */
+        t->id = next_thread_id++;
     list_push_back(&all_threads, &t->all_node);
     thread_count++;
     raw_spin_unlock(&threads_lock);

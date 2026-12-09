@@ -16,7 +16,9 @@
  *   PROCESS_SPAWN (const struct process_spawn *request,
  *                  struct process_spawned *out) -> child pid
  *       PIPE_SPAWN plus the working folder, the account to run as and
- *       the flags below. The child is the caller's child (SYS_WAIT
+ *       the flags below; with PROCESS_SPAWN_ENVIRONMENT, its environment
+ *       (struct process_spawn_env; else the caller's own, or the account's
+ *       default one - proc/environment.h). The child is the caller's child (SYS_WAIT
  *       collects it) and out->handle is a process handle to it, made
  *       before the call returns: there is no moment where it runs but
  *       can't be watched. If the handle can't be made (-EMFILE: the
@@ -75,7 +77,10 @@
                                                   * (abi/accountservice.h)        */
 #define PROCESS_SPAWN_DISK_SERVICE    (1u << 6)  /* process 1, /bin/diskk only
                                                     * (abi/volume.h's DISK_SVC_*) */
-#define PROCESS_SPAWN_FLAGS           0x7fu
+/* The request is a struct process_spawn_env: the child gets that
+ * environment instead of the caller's (proc/environment.h). Anyone. */
+#define PROCESS_SPAWN_ENVIRONMENT     (1u << 7)
+#define PROCESS_SPAWN_FLAGS           0xffu
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */
@@ -92,6 +97,17 @@ struct process_spawn {
     uint32_t gid;
 };
 _Static_assert(sizeof(struct process_spawn) == 56, "struct process_spawn is ABI");
+
+/* PROCESS_SPAWN with PROCESS_SPAWN_ENVIRONMENT: the environment too,
+ * `envc` strings "NAME=value" (at most SPAWN_MAX_ENV, SPAWN_MAX_ENV_BYTES
+ * in all; -E2BIG past them, -EINVAL for a string without '=' or starting
+ * with it). envc 0: an empty environment. */
+struct process_spawn_env {
+    struct process_spawn spawn;
+    uint64_t envp;          /* const char *const *                             */
+    uint64_t envc;
+};
+_Static_assert(sizeof(struct process_spawn_env) == 72, "struct process_spawn_env is ABI");
 
 struct process_spawned {
     int64_t  pid;
