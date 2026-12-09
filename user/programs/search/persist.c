@@ -144,9 +144,11 @@ int persist_save(const struct index *ix, uint32_t options_hash)
         file_delete(fresh);
         return err;
     }
+    /* The new name on the disk before the old file's space is given back
+     * (FAT frees clusters in a sector written before the directory's). */
+    fs_sync_path(path);
     if (had)
         file_delete(old);
-    fs_sync_path(path);
     return 0;
 }
 

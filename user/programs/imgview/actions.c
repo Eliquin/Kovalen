@@ -427,6 +427,8 @@ bool action_delete(const char *path, char *message, size_t size)
 
 /* ----------------------------------------------------- save rotation -- */
 
+int photos_save_fail_step;
+
 bool action_save_turn(const char *path, const struct picture *p, struct turn t, char *saved_as,
                       size_t saved_size, char *message, size_t size)
 {
@@ -457,20 +459,41 @@ bool action_save_turn(const char *path, const struct picture *p, struct turn t, 
         return false;
     }
     /* Into a temporary file first: a failed save leaves the old one. */
-    char temp[FILE_PATH_MAX + 16];
+    char temp[FILE_PATH_MAX + 16], aside[FILE_PATH_MAX + 16];
     snprintf(temp, sizeof temp, "%s.photos~", target);
     int err = gfx_image_save(temp, &turned, gfx_surface_rect(&turned), p->has_alpha);
     gfx_surface_free(&turned);
-    if (err == 0 && bmp) {
-        err = file_delete(target);
-        if (err == 0)
-            err = file_rename(temp, target);
-    } else if (err == 0) {
-        err = file_rename(temp, target);
+    /* On the disk before any name changes: otherwise a rename can reach
+     * the disk first (the cache writes back later) and a power cut leaves
+     * the picture's name over a short or empty file. */
+    if (err == 0)
+        err = photos_save_fail_step == 1 ? -EIO : fs_sync_path(temp);
+    /* The old picture aside (FAT and exFAT can't rename over a file),
+     * under a name nobody has, so that it can be put back - not deleted
+     * before the new one has its name, as it was. */
+    bool moved = false;
+    struct file_info info;
+    if (err == 0 && bmp && file_stat(target, &info) == 0) {
+        err = -EEXIST;
+        for (int n = 0; n < 100 && err == -EEXIST; n++) {
+            snprintf(aside, sizeof aside, "%s.photos-old%d", target, n);
+            if (file_stat(aside, &info) != -ENOENT)
+                continue;
+            err = file_rename(target, aside);
+        }
+        moved = err == 0;
+    }
+    if (err == 0) {
+        err = photos_save_fail_step == 2 ? -EIO : file_rename(temp, target);
+        if (err < 0 && moved && file_rename(aside, target) == 0)
+            moved = false;
     }
     if (err < 0) {
         file_delete(temp);
-        if (err == -EROFS)
+        if (moved)
+            snprintf(message, size, "The turned picture couldn't be saved: %s. The old picture "
+                     "is safe in %s.", error_name(err), path_name(aside));
+        else if (err == -EROFS)
             snprintf(message, size, "The turned picture can't be saved: the drive can't be "
                      "changed.");
         else if (err == -EACCES || err == -EPERM)
@@ -480,7 +503,18 @@ bool action_save_turn(const char *path, const struct picture *p, struct turn t, 
                      error_name(err));
         return false;
     }
+    /* The new name on the disk before the old picture's space is given
+     * back (FAT frees clusters in an earlier sector than the name it
+     * removes): a power cut then leaves the old picture or the new one. */
     strlcpy(saved_as, target, saved_size);
+    err = fs_sync_path(target);
+    if (err < 0) {
+        snprintf(message, size, "The turned picture was saved, but the disk reported an error "
+                 "while storing it: %s.", error_name(err));
+        return false;
+    }
+    if (moved)
+        file_delete(aside);
     if (bmp)
         snprintf(message, size, "Saved the turned picture in %s.", name);
     else

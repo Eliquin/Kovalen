@@ -525,9 +525,6 @@ int doc_save(struct document *doc, const char *path, char *detail, size_t detail
                          np_error_text(err), backup);
             return err;
         }
-        /* 4. ...and the old one gone. If it can't be deleted, the save
-         * still succeeded; a leftover backup is untidy, not harmful. */
-        file_delete(backup);
     } else {
         err = np_save_fail_step == 3 ? -EIO : file_rename(temp, path);
         if (err < 0) {
@@ -537,13 +534,21 @@ int doc_save(struct document *doc, const char *path, char *detail, size_t detail
         }
     }
 
-    /* Push it all to the disk now: "Saved" should mean saved. */
+    /* Push it all to the disk now: "Saved" should mean saved - and before
+     * the old file's space is given back (FAT frees a deleted file's
+     * clusters in a sector written before the directory's: deleted in the
+     * same write-back as the renames, a power cut could leave the name
+     * over freed clusters). */
     err = fs_sync_path(path);
     if (err < 0) {
         snprintf(detail, detail_size, "%s was written, but the disk reported an error while "
                  "storing it. %s", name, np_error_text(err));
         return err;
     }
+    /* 4. ...and the old one gone. If it can't be deleted, the save still
+     * succeeded; a leftover backup is untidy, not harmful. */
+    if (replacing)
+        file_delete(backup);
     if (path != doc->path)
         strlcpy(doc->path, path, sizeof doc->path);
     doc_mark_saved(doc);

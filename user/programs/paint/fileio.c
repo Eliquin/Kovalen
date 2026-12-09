@@ -338,6 +338,11 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
     int close_err = handle_close(handle);
     if (err == 0 && close_err < 0)
         err = close_err;
+    /* 1b. ...on the disk before any name changes: otherwise a rename can
+     * reach the disk first (the cache writes back later) and a power cut
+     * leaves the picture's name over a short or empty file. */
+    if (err == 0)
+        err = paint_save_fail_step == 4 ? -EIO : fs_sync_path(temp);
     if (err < 0) {
         file_delete(temp);
         snprintf(detail, detail_size, "Paint can't save %s. %s %s", name,
@@ -371,9 +376,6 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
                          paint_error_text(err), backup);
             return err;
         }
-        /* 4. ...and the old one gone. A leftover backup (if it can't be
-         * deleted) is untidy, not harmful: the save succeeded. */
-        file_delete(backup);
     } else {
         err = paint_save_fail_step == 3 ? -EIO : file_rename(temp, path);
         if (err < 0) {
@@ -384,13 +386,21 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
         }
     }
 
-    /* "Saved" should mean on the disk. */
+    /* "Saved" should mean on the disk: the new name too - and before the
+     * old file's space is given back (FAT frees a deleted file's clusters
+     * in a sector written before the directory's: deleted in the same
+     * write-back as the renames, a power cut could leave the name over
+     * freed clusters). */
     err = fs_sync_path(path);
     if (err < 0) {
         snprintf(detail, detail_size, "%s was written, but the disk reported an error while "
                  "storing it. %s", name, paint_error_text(err));
         return err;
     }
+    /* 4. ...and the old one gone. A leftover backup (if it can't be
+     * deleted) is untidy, not harmful: the save succeeded. */
+    if (replacing)
+        file_delete(backup);
     return 0;
 }
 

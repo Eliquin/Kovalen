@@ -53,6 +53,9 @@
  *   - Each file is written under a temporary name and renamed into place
  *     only when complete and its checksum agrees; on cancel or error the
  *     partial file is deleted.
+ *   - At the end the target's volume is synced once (not per file): when
+ *     kz_extract says done, every file is on the disk. A sync that fails
+ *     is an error (the files may not all be on the disk).
  *   - Files belong to whoever extracts; their mode is 0644 and folders'
  *     0755, whatever the archive says: never set-id, never executable.
  *
@@ -340,15 +343,18 @@ void kz_create_options_default(struct kz_create_options *options);
  * under its own name ("/home/ana/Trip" -> "Trip/...", relative names
  * only); links inside are skipped with a warning; the archive itself is
  * never taken in. Written to "path.kz-part-PID-N" and renamed into place when
- * complete (and verified); on cancel or error nothing is left. A gzip
- * file holds exactly one file. */
+ * complete (and verified) and synced to the disk - so a power cut leaves
+ * the old archive or the new one under the name, never a short one; a
+ * sync that fails is an error (the old archive stays). On cancel or error
+ * nothing is left. A gzip file holds exactly one file. */
 int kz_create(const char *path, const char *const *sources, size_t count,
               const struct kz_create_options *options, struct kz_result *result);
 
 /* Add files and folders to an existing zip, tar or tar.gz (a .gz holds
  * one file: KZ_ERR_UNSUPPORTED). An entry of the same name is replaced.
- * The archive is rewritten under a temporary name and put in place
- * whole; options->format and replace are not used. */
+ * The archive is rewritten under a temporary name, synced to the disk and
+ * put in place whole, as by kz_create; options->format and replace are
+ * not used. */
 int kz_add(const char *path, const char *const *sources, size_t count,
            const struct kz_create_options *options, struct kz_result *result);
 

@@ -1056,6 +1056,8 @@ int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--worker") == 0)
         return worker_main(argv[2]);
+    if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
+        return photos_save_only(argv[3], argv[4]);
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
         return photos_selftest(argc == 3 && strcmp(argv[2], "big") == 0);
     if (argc == 2 && strcmp(argv[1], "--bench") == 0)

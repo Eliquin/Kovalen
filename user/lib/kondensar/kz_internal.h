@@ -123,9 +123,22 @@ int     kzp_unlink(const char *path);
  * aside to a name of its own ("TO.kz-old-PID-N"; an existing file is never
  * deleted to make room). If the new file then can't take its place and the
  * old one can't be put back, the error comes back with the old file's
- * current name in `stranded` (otherwise stranded is ""; it may be NULL). */
-int     kzp_rename(const char *from, const char *to, char *stranded, size_t size);
+ * current name in `stranded` (otherwise stranded is ""; it may be NULL).
+ * On success the old file moved aside is deleted - unless `kept` is given:
+ * then its name is put there ("" if nothing was moved aside) and the
+ * caller deletes it, after a kzp_sync: FAT frees a deleted file's
+ * clusters in a sector written before the directory's, so deleting it in
+ * the same write-back as the renames could leave the name, after a power
+ * cut, over clusters already given back. */
+int     kzp_rename(const char *from, const char *to, char *stranded, size_t size, char *kept,
+                   size_t kept_size);
 int     kzp_chmod(const char *path, uint32_t mode);
+/* Make sure what was written to the file system `path` is on (a file or a
+ * folder there) has reached the disk: 0, or an error when it did not all
+ * arrive. Kovalen syncs the whole volume (fs_sync_path); called before a
+ * new archive takes its name and once at the end of an extraction - not
+ * per file. */
+int     kzp_sync(const char *path);
 int     kzp_fs_info(const char *path, struct kzp_fs *out);
 /* Folder listing: open, next (1 and a name and type, 0 at the end), close. */
 int     kzp_dir_open(const char *path, int *handle);

@@ -700,9 +700,13 @@ static int store_save(void)
         if (err == 0)
             err = vfs_rename(fresh, conf);
         if (err == 0) {
-            vfs_unlink(old);
+            /* The new name on the disk before the old file's space is
+             * given back (FAT frees clusters in a sector written before
+             * the directory's: in one write-back, a power cut could leave
+             * the name over freed clusters). */
             vfs_chmod(conf, FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
             vfs_sync_all();
+            vfs_unlink(old);
         } else {
             store_recover();                    /* back to the old file */
         }

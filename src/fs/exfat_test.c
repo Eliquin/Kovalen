@@ -1,10 +1,10 @@
 /*
  * exfat_test.c - tests for writing exFAT volumes.
  *
- * Kovalen doesn't format exFAT, so the tests make their volumes here, by
- * hand, on RAM disks: a boot region with its checksum, a FAT, the
- * allocation bitmap, an upcase table and a root directory - what
- * mkfs.exfat writes, small. Then they use the volume through the VFS, as
+ * Kovalen doesn't format exFAT, so the tests make their volumes by hand,
+ * on RAM disks (ktest_make_exfat, test/ktest_disk.c): a boot region with
+ * its checksum, a FAT, the allocation bitmap, an upcase table and a root
+ * directory - what mkfs.exfat writes, small. Then they use the volume through the VFS, as
  * programs do, and after every step exfat_check (exfat.h) must find it
  * consistent: every entry set's checksum and name hash, every chain, and
  * the bitmap agreeing with what the files own. A few tests look at the
@@ -16,6 +16,7 @@
  * foreign_fs_test.c writes to it, and fsck.exfat must find it clean.
  */
 #include "test/ktest.h"
+#include "test/ktest_disk.h"
 #include "fs/vfs.h"
 #include "fs/exfat.h"
 #include "fs/storage.h"
@@ -32,160 +33,10 @@
 
 static void le16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void le32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static void le64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
-/* ------------------------------------------------------ making a volume -- */
-
-struct layout {
-    uint32_t cluster_shift;             /* bytes */
-    uint32_t fat_sector, fat_length, heap_sector, cluster_count;
-    uint32_t bitmap_cluster, upcase_cluster, root_cluster;
-};
-
-/* An upcase table: ASCII and Latin-1 letters (enough for the tests),
- * compressed (0xFFFF N: the next N characters are their own upper case),
- * padded with identity entries to the 256 bytes the driver wants. */
-static size_t make_upcase(uint16_t *t)
-{
-    size_t n = 0;
-    t[n++] = 0xFFFF;
-    t[n++] = 0x61;                          /* 0x00-0x60 */
-    for (uint16_t c = 'a'; c <= 'z'; c++)
-        t[n++] = (uint16_t)(c - 32);
-    t[n++] = 0xFFFF;
-    t[n++] = 0xE0 - 0x7B;                   /* 0x7B-0xDF */
-    for (uint16_t c = 0xE0; c <= 0xFE; c++)
-        t[n++] = c == 0xF7 ? c : (uint16_t)(c - 32);
-    t[n++] = 0x178;                         /* y with diaeresis */
-    for (uint16_t c = 0x100; n < 128; c++)
-        t[n++] = c;
-    return n;
-}
-
-static uint32_t table_checksum(const uint8_t *data, size_t size)
-{
-    uint32_t sum = 0;
-    for (size_t i = 0; i < size; i++)
-        sum = ((sum & 1) ? 0x80000000u : 0) + (sum >> 1) + data[i];
-    return sum;
-}
-
-static void boot_checksum(uint8_t *region)
-{
-    uint32_t sum = 0;
-    for (size_t i = 0; i < 11 * 512; i++) {
-        if (i == 0x6A || i == 0x6B || i == 0x70)
-            continue;
-        sum = ((sum & 1) ? 0x80000000u : 0) + (sum >> 1) + region[i];
-    }
-    for (size_t i = 0; i < 512; i += 4)
-        le32(region + 11 * 512 + i, sum);
-}
-
-static uint64_t cluster_lba(const struct layout *l, uint32_t cluster)
-{
-    return l->heap_sector + ((uint64_t)(cluster - 2) << (l->cluster_shift - 9));
-}
-
-/* Format `dev` (not registered yet: written through its driver) as exFAT
- * with clusters of 1 << cluster_shift bytes. */
-static int make_exfat(struct block_device *dev, uint32_t cluster_shift, const char *label,
-                      struct layout *l)
-{
-    uint32_t cluster_size = 1u << cluster_shift, spc = cluster_size / 512;
-    l->cluster_shift = cluster_shift;
-    l->fat_sector = 128;
-    uint64_t guess = (dev->sectors - 128) / spc;
-    l->fat_length = (uint32_t)(((guess + 2) * 4 + 511) / 512);
-    l->heap_sector = (l->fat_sector + l->fat_length + spc - 1) / spc * spc;
-    l->cluster_count = (uint32_t)((dev->sectors - l->heap_sector) / spc);
-    uint64_t bitmap_bytes = (l->cluster_count + 7) / 8;
-    uint32_t bitmap_clusters = (uint32_t)((bitmap_bytes + cluster_size - 1) / cluster_size);
-    uint16_t upcase[128];
-    size_t upcase_bytes = make_upcase(upcase) * 2;
-    l->bitmap_cluster = 2;
-    l->upcase_cluster = 2 + bitmap_clusters;
-    l->root_cluster = l->upcase_cluster + 1;
-    uint32_t used_end = l->root_cluster + 1;            /* first free cluster */
-
-    uint8_t *buf = kzalloc(24 * 512);
-    if (buf == NULL)
-        return -ENOMEM;
-    /* The boot region, and its backup. */
-    buf[0] = 0xEB; buf[1] = 0x76; buf[2] = 0x90;
-    memcpy(buf + 3, "EXFAT   ", 8);
-    le64(buf + 0x48, dev->sectors);
-    le32(buf + 0x50, l->fat_sector);
-    le32(buf + 0x54, l->fat_length);
-    le32(buf + 0x58, l->heap_sector);
-    le32(buf + 0x5C, l->cluster_count);
-    le32(buf + 0x60, l->root_cluster);
-    le32(buf + 0x64, 0x4B4F5645);                       /* serial */
-    le16(buf + 0x68, 0x0100);                           /* version 1.0 */
-    buf[0x6C] = 9;
-    buf[0x6D] = (uint8_t)(cluster_shift - 9);
-    buf[0x6E] = 1;                                      /* one FAT */
-    buf[0x6F] = 0x80;
-    buf[510] = 0x55;
-    buf[511] = 0xAA;
-    for (int s = 1; s <= 8; s++)                        /* extended boot sectors */
-        le32(buf + s * 512 + 508, 0xAA550000u);
-    boot_checksum(buf);
-    memcpy(buf + 12 * 512, buf, 12 * 512);
-    int err = dev->ops->write(dev, 0, 24, buf);
-
-    /* The FAT: media, reserved, then the chains of the bitmap, the upcase
-     * table and the root. */
-    uint32_t fat_sectors = (used_end * 4 + 511) / 512;
-    uint8_t *fat = kzalloc((size_t)fat_sectors * 512);
-    if (fat == NULL) {
-        kfree(buf);
-        return -ENOMEM;
-    }
-    le32(fat, 0xFFFFFFF8);
-    le32(fat + 4, 0xFFFFFFFF);
-    for (uint32_t c = 2; c < used_end; c++) {
-        bool last = c == l->upcase_cluster - 1 || c == l->upcase_cluster || c == l->root_cluster;
-        le32(fat + c * 4, last ? 0xFFFFFFFF : c + 1);
-    }
-    if (err == 0)
-        err = dev->ops->write(dev, l->fat_sector, fat_sectors, fat);
-    kfree(fat);
-
-    /* The bitmap: those clusters used. */
-    memset(buf, 0, 512);
-    for (uint32_t c = 2; c < used_end; c++)
-        buf[(c - 2) / 8] |= (uint8_t)(1u << ((c - 2) % 8));
-    if (err == 0)
-        err = dev->ops->write(dev, cluster_lba(l, l->bitmap_cluster), 1, buf);
-    /* The upcase table. */
-    memset(buf, 0, 512);
-    memcpy(buf, upcase, upcase_bytes);
-    if (err == 0)
-        err = dev->ops->write(dev, cluster_lba(l, l->upcase_cluster), 1, buf);
-    uint32_t upcase_sum = table_checksum(buf, upcase_bytes);
-    /* The root: label, bitmap, upcase table; the rest of it zeros. */
-    memset(buf, 0, 512);
-    buf[0] = 0x83;
-    buf[1] = (uint8_t)strlen(label);
-    for (size_t i = 0; label[i] != '\0' && i < 11; i++)
-        le16(buf + 2 + i * 2, (uint8_t)label[i]);
-    buf[32] = 0x81;
-    le32(buf + 32 + 20, l->bitmap_cluster);
-    le64(buf + 32 + 24, bitmap_bytes);
-    buf[64] = 0x82;
-    le32(buf + 64 + 4, upcase_sum);
-    le32(buf + 64 + 20, l->upcase_cluster);
-    le64(buf + 64 + 24, upcase_bytes);
-    if (err == 0)
-        err = dev->ops->write(dev, cluster_lba(l, l->root_cluster), 1, buf);
-    kfree(buf);
-    return err;
-}
-
 static struct block_device *disk;
-static struct layout geometry;
+static struct ktest_exfat_layout geometry;
 
 /* A fresh RAM disk of `sectors` with an exFAT volume, mounted at MOUNT. */
 static int setup(uint64_t sectors, uint32_t cluster_shift)
@@ -193,7 +44,7 @@ static int setup(uint64_t sectors, uint32_t cluster_shift)
     disk = ramdisk_create("ktexfatw", sectors);
     if (disk == NULL)
         return -ENOMEM;
-    int err = make_exfat(disk, cluster_shift, "KTEXFAT", &geometry);
+    int err = ktest_make_exfat(disk, cluster_shift, "KTEXFAT", &geometry);
     /* "Ejected": a USB stick plugged in meanwhile makes the kernel mount
      * every volume it finds; this one only by hand, here. */
     disk->ejected = true;
@@ -276,7 +127,7 @@ static int raw_stream_flags(const char *name)
     if (root == NULL)
         return -1;
     int flags = -1;
-    if (block_read(disk, cluster_lba(&geometry, geometry.root_cluster), size / 512, root) == 0) {
+    if (block_read(disk, ktest_exfat_cluster_lba(&geometry, geometry.root_cluster), size / 512, root) == 0) {
         for (uint32_t at = 0; at + 96 <= size && root[at] != 0; at += 32) {
             if (root[at] != 0x85 || root[at + 64] != 0xC1 || root[at + 32 + 3] != strlen(name))
                 continue;
@@ -683,7 +534,7 @@ KTEST(exfat_refuses_to_write_volumes_it_does_not_understand)
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         disk = ramdisk_create("ktexfatw", 8 * 2048);
         KCHECK(disk != NULL);
-        KCHECK_EQ(make_exfat(disk, 12, "KTEXFAT", &geometry), 0);
+        KCHECK_EQ(ktest_make_exfat(disk, 12, "KTEXFAT", &geometry), 0);
         uint8_t *region = kmalloc(12 * 512);
         KCHECK(region != NULL);
         KCHECK_EQ(disk->ops->read(disk, 0, 12, region), 0);
@@ -717,9 +568,9 @@ KTEST(exfat_refuses_to_write_volumes_it_does_not_understand)
     /* And a damaged upcase table (its checksum in the root is wrong). */
     disk = ramdisk_create("ktexfatw", 8 * 2048);
     KCHECK(disk != NULL);
-    KCHECK_EQ(make_exfat(disk, 12, "KTEXFAT", &geometry), 0);
+    KCHECK_EQ(ktest_make_exfat(disk, 12, "KTEXFAT", &geometry), 0);
     uint8_t sector[512];
-    uint64_t root = cluster_lba(&geometry, geometry.root_cluster);
+    uint64_t root = ktest_exfat_cluster_lba(&geometry, geometry.root_cluster);
     KCHECK_EQ(disk->ops->read(disk, root, 1, sector), 0);
     KCHECK_EQ(sector[64], 0x82);
     le32(sector + 64 + 4, rd32(sector + 64 + 4) ^ 1);
@@ -764,7 +615,7 @@ static bool raw_find(const char *name, struct raw_set *out)
     uint8_t *root = kmalloc(size);
     bool found = false;
     if (root != NULL &&
-        block_read(disk, cluster_lba(&geometry, geometry.root_cluster), size / 512, root) == 0) {
+        block_read(disk, ktest_exfat_cluster_lba(&geometry, geometry.root_cluster), size / 512, root) == 0) {
         for (uint32_t at = 0; at + 96 <= size && root[at] != 0 && !found; at += 32) {
             if (root[at] != 0x85 || root[at + 32 + 3] != strlen(name))
                 continue;
@@ -789,7 +640,7 @@ static void raw_store(struct raw_set *s, bool checksum)
     if (checksum)
         le16(s->set + 2, set_sum(s->set, s->entries));
     uint32_t size = 1u << geometry.cluster_shift;
-    uint64_t lba = cluster_lba(&geometry, geometry.root_cluster);
+    uint64_t lba = ktest_exfat_cluster_lba(&geometry, geometry.root_cluster);
     uint8_t *root = kmalloc(size);
     if (root != NULL && block_read(disk, lba, size / 512, root) == 0) {
         memcpy(root + s->offset, s->set, s->entries * 32u);
@@ -815,7 +666,7 @@ static void raw_leak(uint32_t first, uint32_t count)
 {
     uint8_t sector[512];
     for (uint32_t c = first; c < first + count; c++) {
-        uint64_t lba = cluster_lba(&geometry, geometry.bitmap_cluster) + (c - 2) / 8 / 512;
+        uint64_t lba = ktest_exfat_cluster_lba(&geometry, geometry.bitmap_cluster) + (c - 2) / 8 / 512;
         if (block_read(disk, lba, 1, sector) == 0) {
             sector[((c - 2) / 8) % 512] |= (uint8_t)(1u << ((c - 2) % 8));
             block_write(disk, lba, 1, sector);
@@ -913,7 +764,7 @@ static void swap_stick(const char *name)
     block_unregister(disk);
     ramdisk_destroy(disk);
     disk = ramdisk_create("ktexfatw", sectors);
-    if (disk == NULL || make_exfat(disk, 12, "OTHER", &geometry) < 0)
+    if (disk == NULL || ktest_make_exfat(disk, 12, "OTHER", &geometry) < 0)
         return;
     disk->ejected = true;
     if (block_register(disk) == 0)

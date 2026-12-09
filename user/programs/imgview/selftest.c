@@ -1185,6 +1185,100 @@ static bool test_speed_big(void)
 
 /* ---------------------------------------------------------------- run -- */
 
+/* ------------------------------------------------------ saving a turn -- */
+
+/* A random picture made from `number`, turned a quarter and saved to
+ * `path` as a BMP by action_save_turn. */
+static bool save_turned(const char *path, uint32_t number, char *message, size_t size)
+{
+    seed = 20261205u + number * 7919u;
+    struct gfx_surface src;
+    if (gfx_surface_alloc(&src, 150 + (int32_t)(number % 50), 100) < 0)
+        return false;
+    fill_random(&src);
+    const uint32_t **rows = malloc((size_t)src.height * sizeof *rows);
+    bool ok = rows != NULL;
+    if (ok) {
+        struct picture p;
+        picture_from_surface(&p, &src, rows);
+        p.info.format = GFX_FORMAT_BMP;
+        struct turn t = { 1, false };
+        char saved[FILE_PATH_MAX];
+        ok = action_save_turn(path, &p, t, saved, sizeof saved, message, size);
+    }
+    free(rows);
+    gfx_surface_free(&src);
+    return ok;
+}
+
+static long file_bytes(const char *path, uint8_t *out, size_t size)
+{
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return h;
+    long n = file_read(h, out, size);
+    handle_close(h);
+    return n;
+}
+
+static int entries_in(const char *dir)
+{
+    int h = file_open(dir, FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return h;
+    struct file_entry e;
+    int n = 0;
+    while (dir_read(h, &e) > 0)
+        if (strcmp(e.name, ".") != 0 && strcmp(e.name, "..") != 0)
+            n++;
+    handle_close(h);
+    return n;
+}
+
+/* A turn saved over a BMP: replaced whole; failing at the sync of the new
+ * file or at its rename, the old picture is left as it was and nothing
+ * else (no temporary file, no old copy). */
+static bool test_save_turn(void)
+{
+    static uint8_t first[64 * 1024], now[64 * 1024];
+    char message[300];
+    const char *path = TEST_DIR "/s/turn.bmp";
+    dir_create(TEST_DIR "/s");
+    CHECK(save_turned(path, 1, message, sizeof message));
+    long size = file_bytes(path, first, sizeof first);
+    CHECK(size > 1000 && size < (long)sizeof first);
+    for (int step = 1; step <= 2; step++) {
+        photos_save_fail_step = step;
+        CHECK(!save_turned(path, 2, message, sizeof message));
+        photos_save_fail_step = 0;
+        CHECK(message[0] != '\0');
+        CHECK(file_bytes(path, now, sizeof now) == size && memcmp(now, first, size) == 0);
+        CHECK(entries_in(TEST_DIR "/s") == 1);
+    }
+    CHECK(save_turned(path, 2, message, sizeof message));
+    long other = file_bytes(path, now, sizeof now);
+    CHECK(other > 1000 && (other != size || memcmp(now, first, size) != 0));
+    CHECK(entries_in(TEST_DIR "/s") == 1);
+    file_delete(path);
+    dir_delete(TEST_DIR "/s");
+    return true;
+}
+
+/* `imgview --selftest save PATH N`: save_turned to PATH and exit 0 or 1.
+ * The kernel's power-cut test (src/proc/safe_save_test.c) runs it with
+ * the disk's writes cut at many places. */
+int photos_save_only(const char *path, const char *number)
+{
+    char message[300];
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    if (save_turned(path, n, message, sizeof message))
+        return 0;
+    printf("imgview: %s\n", message);
+    return 1;
+}
+
 int photos_selftest(bool big)
 {
     dir_create(TEST_DIR);
@@ -1206,6 +1300,7 @@ int photos_selftest(bool big)
         { "memory layout", test_layout },
         { "helpers", test_helpers },
         { "words", test_words },
+        { "saving a turn", test_save_turn },
         { "speed", test_speed },
     };
     int failed = 0;

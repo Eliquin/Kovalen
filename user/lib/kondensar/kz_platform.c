@@ -101,11 +101,16 @@ int kzp_unlink(const char *path)
 /* Rename, replacing a file (or link) of the new name - which some file
  * systems refuse (FAT: -EEXIST). Then the old one is moved aside first,
  * and put back if the rename still fails, so `to` is never lost; it is
- * deleted only once `from` has its name. A folder is never replaced. */
-int kzp_rename(const char *from, const char *to, char *stranded, size_t size)
+ * deleted only once `from` has its name - or left to the caller (`kept`),
+ * who deletes it once the new name is on the disk. A folder is never
+ * replaced. */
+int kzp_rename(const char *from, const char *to, char *stranded, size_t size, char *kept,
+               size_t kept_size)
 {
     if (stranded != NULL && size > 0)
         stranded[0] = '\0';
+    if (kept != NULL && kept_size > 0)
+        kept[0] = '\0';
     int err = file_rename(from, to);
     if (err != -EEXIST)
         return err;
@@ -137,8 +142,19 @@ int kzp_rename(const char *from, const char *to, char *stranded, size_t size)
             snprintf(stranded, size, "%s", aside);   /* the caller says where it is */
         return err;
     }
-    file_delete(aside);
+    if (kept != NULL && kept_size > 0)
+        snprintf(kept, kept_size, "%s", aside);
+    else
+        file_delete(aside);
     return 0;
+}
+
+/* The volume's cached data written: -EIO if it didn't all reach the disk.
+ * A whole-volume sync (Kovalen has no per-file one yet), so Kondensar
+ * calls it once per archive written and once per extraction. */
+int kzp_sync(const char *path)
+{
+    return fs_sync_path(path);
 }
 
 int kzp_chmod(const char *path, uint32_t mode)

@@ -10,6 +10,7 @@
  * against e2fsck, with hundreds of power cuts.
  */
 #include "test/ktest.h"
+#include "test/ktest_disk.h"
 #include "fs/vfs.h"
 #include "fs/ext4.h"
 #include "fs/ext4_internal.h"
@@ -44,17 +45,12 @@ static int make_disk(uint64_t bytes, const uint8_t *image)
     return err;
 }
 
-static const struct block_ops *saved_ops;
-
 static void drop_disk(void)
 {
     if (disk == NULL)
         return;
     block_unregister(disk);
-    if (saved_ops != NULL) {
-        disk->ops = saved_ops;          /* the RAM disk's own, for its destroy */
-        saved_ops = NULL;
-    }
+    powercut_detach(disk);              /* the RAM disk's own ops, for its destroy */
     ramdisk_destroy(disk);
     disk = NULL;
 }
@@ -588,8 +584,7 @@ static uint8_t *snapshot(uint64_t bytes)
     if (image == NULL)
         return NULL;
     block_sync(disk);
-    const struct block_ops *ops = saved_ops != NULL ? saved_ops : disk->ops;
-    if (ops->read(disk, 0, bytes / SECTOR_SIZE, image) < 0) {
+    if (disk->ops->read(disk, 0, bytes / SECTOR_SIZE, image) < 0) {
         kfree(image);
         return NULL;
     }
@@ -693,27 +688,11 @@ KTEST(ext4_replays_its_journal_and_refuses_a_damaged_one)
 /* --------------------------------------------------------- power cuts -- */
 
 /* The RAM disk's writes stop (silently: the driver can't tell) after a
- * budget of sectors - the power going at that moment. */
-static uint64_t budget, written;
-static int cut_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
-{
-    if (written + count > budget) {
-        written = budget;
-        return 0;
-    }
-    written += count;
-    return saved_ops->write(dev, lba, count, buffer);
-}
-static struct block_ops cut_ops;
-
+ * budget of sectors - the power going at that moment (test/ktest_disk.h). */
 static void wrap_disk(uint64_t limit)
 {
-    saved_ops = disk->ops;
-    cut_ops = *saved_ops;
-    cut_ops.write = cut_write;
-    disk->ops = &cut_ops;
-    budget = limit;
-    written = 0;
+    if (powercut_attach(disk) == 0)     /* (out of memory: no cut) */
+        powercut_arm(limit);
 }
 
 /* Some of everything, synced now and then as the flusher would. */
@@ -806,7 +785,7 @@ KTEST(ext4_survives_power_cuts)
         }
     }
     drop_disk();
-    uint64_t total = written;
+    uint64_t total = powercut_written();
     KCHECK_EQ(err, 0);
     KCHECK(base != NULL && total > 0);
     const int cuts = 24;

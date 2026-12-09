@@ -103,11 +103,36 @@ int kzp_unlink(const char *path)
     return unlink(path) < 0 ? -errno : 0;
 }
 
-int kzp_rename(const char *from, const char *to, char *stranded, size_t size)
+int kzp_rename(const char *from, const char *to, char *stranded, size_t size, char *kept,
+               size_t kept_size)
 {
     if (stranded != NULL && size > 0)
         stranded[0] = '\0';               /* POSIX rename replaces in one step */
+    if (kept != NULL && kept_size > 0)
+        kept[0] = '\0';                   /* so nothing is moved aside */
     return rename(from, to) < 0 ? -errno : 0;
+}
+
+/* On the build machine a sync is a no-op by default: the host tests and
+ * fuzzers never need their files to survive a power cut, and syncing the
+ * build machine's disk for every fuzz run would slow it to a crawl.
+ * KZ_HOST_SYNC=1 makes it a real syncfs of the file system `path` is on;
+ * KZ_HOST_SYNC_FAIL=1 makes it fail with EIO (a disk that lost writes),
+ * which the host tests use to check what create, add and extract do then. */
+int kzp_sync(const char *path)
+{
+    const char *fail = getenv("KZ_HOST_SYNC_FAIL");
+    if (fail != NULL && fail[0] == '1')
+        return -EIO;
+    const char *real = getenv("KZ_HOST_SYNC");
+    if (real == NULL || real[0] != '1')
+        return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    int err = syncfs(fd) < 0 ? -errno : 0;
+    close(fd);
+    return err;
 }
 
 int kzp_chmod(const char *path, uint32_t mode)

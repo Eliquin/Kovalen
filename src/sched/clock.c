@@ -269,8 +269,15 @@ static int zone_save(const struct clock_zone *z)
         vfs_close(file);
         err = w == (long)n ? 0 : (w < 0 ? (int)w : -EIO);
     }
+    /* On the disk before the name changes: a power cut must not leave
+     * the zone's name over an empty file. */
+    if (err == 0)
+        err = vfs_sync_path(ZONE_PATH ".new");
     if (err == 0) {
-        vfs_unlink(ZONE_PATH);
+        /* (The deletion on the disk before the rename: FAT frees the
+         * clusters in a sector written before the directory's.) */
+        if (vfs_unlink(ZONE_PATH) == 0)
+            vfs_sync_path(ZONE_PATH ".new");
         err = vfs_rename(ZONE_PATH ".new", ZONE_PATH);
     }
     cred_end_system_work(saved);

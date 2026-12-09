@@ -680,7 +680,7 @@ static bool test_files(void)
      * temporary or backup file is left. */
     struct gfx_surface other;
     CHECK(image_new(&other, 10, 10, RED) == 0);
-    for (int step = 1; step <= 3; step++) {
+    for (int step = 1; step <= 4; step++) {
         paint_save_fail_step = step;
         CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, detail, sizeof detail) < 0);
         CHECK(detail[0] != '\0');
@@ -859,8 +859,32 @@ static bool test_speed(int32_t width, int32_t height)
 
 /* ------------------------------------------------------------------ run -- */
 
+/* `paint --selftest save PATH N`: save a random picture made from N (the
+ * same N, the same file) to PATH with the real safe save, and exit 0 or
+ * 1. The kernel's power-cut test (src/proc/safe_save_test.c) runs it with
+ * the disk's writes cut at many places. */
+static int save_only(const char *path, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    seed = 12345u + n * 7919u;
+    struct gfx_surface img;
+    if (image_new(&img, 160 + (int32_t)(seed % 64), 120, WHITE) < 0)
+        return 1;
+    random_picture(&img);
+    char detail[300];
+    int err = picture_save(&img, path, 24, detail, sizeof detail);
+    if (err < 0)
+        printf("paint: %s\n", detail);
+    gfx_surface_free(&img);
+    return err < 0 ? 1 : 0;
+}
+
 int paint_selftest(int argc, char **argv)
 {
+    if (argc == 5 && strcmp(argv[2], "save") == 0)
+        return save_only(argv[3], argv[4]);
     bool big = argc >= 3 && strcmp(argv[2], "big") == 0;
     dir_create(TEST_DIR);
     struct {

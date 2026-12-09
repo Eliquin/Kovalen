@@ -411,14 +411,16 @@ int  picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t
                   char *detail, size_t detail_size);
 /*
  * Save a picture as a BMP (24-bit, or 32-bit if bits == 32) SAFELY: into
- * a temporary file next to it, then the old file aside, the new one in
- * its place, the old one deleted - if anything fails, what was done is
+ * a temporary file next to it, synced to the disk, then the old file
+ * aside, the new one in its place, the old one deleted, and a sync again
+ * (so "saved" means on the disk) - if anything fails, what was done is
  * undone and the old file is never lost or half-written.
  */
 int  picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,
                   size_t detail_size);
 /* For the self-test: make save step N fail (1 = writing, 2 = moving the
- * old file aside, 3 = the final rename; 0 = none). */
+ * old file aside, 3 = the final rename, 4 = the sync of the new file
+ * before any rename; 0 = none). */
 extern int paint_save_fail_step;
 /* The format of the picture picture_load opened last (BMP, PNG, ...). */
 extern enum gfx_image_format paint_last_format;

@@ -860,9 +860,11 @@ static int replace_locked(const struct settings *s, const char *text, size_t siz
         file_delete(new_path);
         return err;
     }
+    /* The new name on the disk before the old file's space is given back
+     * (FAT frees clusters in a sector written before the directory's). */
+    fs_sync();
     if (had_file)
         delete_patiently(old_path);
-    fs_sync();
     return 0;
 }
 

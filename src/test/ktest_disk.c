@@ -1,0 +1,299 @@
+/*
+ * ktest_disk.c - disks for the kernel tests: exFAT volumes made by hand,
+ * and power cuts. See ktest_disk.h.
+ */
+#include "test/ktest_disk.h"
+#include "block/block.h"
+#include "sync/mutex.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+static void le16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void le32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void le64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+/* ------------------------------------------------------------- exFAT -- */
+
+/* An upcase table: ASCII and Latin-1 letters (enough for the tests),
+ * compressed (0xFFFF N: the next N characters are their own upper case),
+ * padded with identity entries to the 256 bytes the driver wants. */
+static size_t make_upcase(uint16_t *t)
+{
+    size_t n = 0;
+    t[n++] = 0xFFFF;
+    t[n++] = 0x61;                          /* 0x00-0x60 */
+    for (uint16_t c = 'a'; c <= 'z'; c++)
+        t[n++] = (uint16_t)(c - 32);
+    t[n++] = 0xFFFF;
+    t[n++] = 0xE0 - 0x7B;                   /* 0x7B-0xDF */
+    for (uint16_t c = 0xE0; c <= 0xFE; c++)
+        t[n++] = c == 0xF7 ? c : (uint16_t)(c - 32);
+    t[n++] = 0x178;                         /* y with diaeresis */
+    for (uint16_t c = 0x100; n < 128; c++)
+        t[n++] = c;
+    return n;
+}
+
+static uint32_t table_checksum(const uint8_t *data, size_t size)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < size; i++)
+        sum = ((sum & 1) ? 0x80000000u : 0) + (sum >> 1) + data[i];
+    return sum;
+}
+
+static void boot_checksum(uint8_t *region)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 11 * 512; i++) {
+        if (i == 0x6A || i == 0x6B || i == 0x70)
+            continue;
+        sum = ((sum & 1) ? 0x80000000u : 0) + (sum >> 1) + region[i];
+    }
+    for (size_t i = 0; i < 512; i += 4)
+        le32(region + 11 * 512 + i, sum);
+}
+
+uint64_t ktest_exfat_cluster_lba(const struct ktest_exfat_layout *l, uint32_t cluster)
+{
+    return l->heap_sector + ((uint64_t)(cluster - 2) << (l->cluster_shift - 9));
+}
+
+int ktest_make_exfat(struct block_device *dev, uint32_t cluster_shift, const char *label,
+                     struct ktest_exfat_layout *l)
+{
+    uint32_t cluster_size = 1u << cluster_shift, spc = cluster_size / 512;
+    l->cluster_shift = cluster_shift;
+    l->fat_sector = 128;
+    uint64_t guess = (dev->sectors - 128) / spc;
+    l->fat_length = (uint32_t)(((guess + 2) * 4 + 511) / 512);
+    l->heap_sector = (l->fat_sector + l->fat_length + spc - 1) / spc * spc;
+    l->cluster_count = (uint32_t)((dev->sectors - l->heap_sector) / spc);
+    uint64_t bitmap_bytes = (l->cluster_count + 7) / 8;
+    uint32_t bitmap_clusters = (uint32_t)((bitmap_bytes + cluster_size - 1) / cluster_size);
+    uint16_t upcase[128];
+    size_t upcase_bytes = make_upcase(upcase) * 2;
+    l->bitmap_cluster = 2;
+    l->upcase_cluster = 2 + bitmap_clusters;
+    l->root_cluster = l->upcase_cluster + 1;
+    uint32_t used_end = l->root_cluster + 1;            /* first free cluster */
+
+    uint8_t *buf = kzalloc(24 * 512);
+    if (buf == NULL)
+        return -ENOMEM;
+    /* The boot region, and its backup. */
+    buf[0] = 0xEB; buf[1] = 0x76; buf[2] = 0x90;
+    memcpy(buf + 3, "EXFAT   ", 8);
+    le64(buf + 0x48, dev->sectors);
+    le32(buf + 0x50, l->fat_sector);
+    le32(buf + 0x54, l->fat_length);
+    le32(buf + 0x58, l->heap_sector);
+    le32(buf + 0x5C, l->cluster_count);
+    le32(buf + 0x60, l->root_cluster);
+    le32(buf + 0x64, 0x4B4F5645);                       /* serial */
+    le16(buf + 0x68, 0x0100);                           /* version 1.0 */
+    buf[0x6C] = 9;
+    buf[0x6D] = (uint8_t)(cluster_shift - 9);
+    buf[0x6E] = 1;                                      /* one FAT */
+    buf[0x6F] = 0x80;
+    buf[510] = 0x55;
+    buf[511] = 0xAA;
+    for (int s = 1; s <= 8; s++)                        /* extended boot sectors */
+        le32(buf + s * 512 + 508, 0xAA550000u);
+    boot_checksum(buf);
+    memcpy(buf + 12 * 512, buf, 12 * 512);
+    int err = dev->ops->write(dev, 0, 24, buf);
+
+    /* The FAT: media, reserved, then the chains of the bitmap, the upcase
+     * table and the root. */
+    uint32_t fat_sectors = (used_end * 4 + 511) / 512;
+    uint8_t *fat = kzalloc((size_t)fat_sectors * 512);
+    if (fat == NULL) {
+        kfree(buf);
+        return -ENOMEM;
+    }
+    le32(fat, 0xFFFFFFF8);
+    le32(fat + 4, 0xFFFFFFFF);
+    for (uint32_t c = 2; c < used_end; c++) {
+        bool last = c == l->upcase_cluster - 1 || c == l->upcase_cluster || c == l->root_cluster;
+        le32(fat + c * 4, last ? 0xFFFFFFFF : c + 1);
+    }
+    if (err == 0)
+        err = dev->ops->write(dev, l->fat_sector, fat_sectors, fat);
+    kfree(fat);
+
+    /* The bitmap: those clusters used. */
+    memset(buf, 0, 512);
+    for (uint32_t c = 2; c < used_end; c++)
+        buf[(c - 2) / 8] |= (uint8_t)(1u << ((c - 2) % 8));
+    if (err == 0)
+        err = dev->ops->write(dev, ktest_exfat_cluster_lba(l, l->bitmap_cluster), 1, buf);
+    /* The upcase table. */
+    memset(buf, 0, 512);
+    memcpy(buf, upcase, upcase_bytes);
+    if (err == 0)
+        err = dev->ops->write(dev, ktest_exfat_cluster_lba(l, l->upcase_cluster), 1, buf);
+    uint32_t upcase_sum = table_checksum(buf, upcase_bytes);
+    /* The root: label, bitmap, upcase table; the rest of it zeros. */
+    memset(buf, 0, 512);
+    buf[0] = 0x83;
+    buf[1] = (uint8_t)strlen(label);
+    for (size_t i = 0; label[i] != '\0' && i < 11; i++)
+        le16(buf + 2 + i * 2, (uint8_t)label[i]);
+    buf[32] = 0x81;
+    le32(buf + 32 + 20, l->bitmap_cluster);
+    le64(buf + 32 + 24, bitmap_bytes);
+    buf[64] = 0x82;
+    le32(buf + 64 + 4, upcase_sum);
+    le32(buf + 64 + 20, l->upcase_cluster);
+    le64(buf + 64 + 24, upcase_bytes);
+    if (err == 0)
+        err = dev->ops->write(dev, ktest_exfat_cluster_lba(l, l->root_cluster), 1, buf);
+    kfree(buf);
+    return err;
+}
+
+/* -------------------------------------------------------- power cuts -- */
+
+/* What sectors held before their first write after the mark, in chunks
+ * (a long save costs no copying of what came before). */
+#define SAVED_PER_CHUNK 64
+struct saved_chunk {
+    struct saved_chunk *next;
+    uint32_t count;
+    uint64_t lba[SAVED_PER_CHUNK];
+    uint8_t  data[SAVED_PER_CHUNK][SECTOR_SIZE];
+};
+
+static struct {
+    struct mutex lock;                  /* the flusher writes too */
+    struct block_device *disk;
+    const struct block_ops *driver;     /* the disk's own                  */
+    struct block_ops ops;               /* the driver's, write wrapped     */
+    uint64_t budget, written;
+    bool dropped, marked;
+    uint8_t *seen;                      /* a bit per sector: saved already */
+    struct saved_chunk *saved;
+} cut;
+
+static void forget_saved(void)
+{
+    while (cut.saved != NULL) {
+        struct saved_chunk *c = cut.saved;
+        cut.saved = c->next;
+        kfree(c);
+    }
+    if (cut.seen != NULL)
+        memset(cut.seen, 0, (cut.disk->sectors + 7) / 8);
+}
+
+/* Remember what `lba` holds now, the first time it is written. */
+static int save_sector(struct block_device *dev, uint64_t lba)
+{
+    if (cut.seen[lba / 8] & (1u << (lba % 8)))
+        return 0;
+    if (cut.saved == NULL || cut.saved->count == SAVED_PER_CHUNK) {
+        struct saved_chunk *c = kmalloc(sizeof *c);
+        if (c == NULL)
+            return -ENOMEM;
+        c->count = 0;
+        c->next = cut.saved;
+        cut.saved = c;
+    }
+    struct saved_chunk *c = cut.saved;
+    int err = cut.driver->read(dev, lba, 1, c->data[c->count]);
+    if (err < 0)
+        return err;
+    c->lba[c->count++] = lba;
+    cut.seen[lba / 8] |= (uint8_t)(1u << (lba % 8));
+    return 0;
+}
+
+static int cut_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
+{
+    mutex_lock(&cut.lock);
+    int err = 0;
+    if (cut.written + count > cut.budget) {
+        cut.written = cut.budget;           /* the power is gone: nothing more */
+        cut.dropped = true;
+    } else {
+        cut.written += count;
+        for (size_t i = 0; cut.marked && i < count && err == 0; i++)
+            err = save_sector(dev, lba + i);
+        if (err == 0)
+            err = cut.driver->write(dev, lba, count, buffer);
+    }
+    mutex_unlock(&cut.lock);
+    return err;
+}
+
+int powercut_attach(struct block_device *disk)
+{
+    mutex_init(&cut.lock, "powercut");
+    cut.seen = kzalloc((disk->sectors + 7) / 8);
+    if (cut.seen == NULL)
+        return -ENOMEM;
+    cut.disk = disk;
+    cut.driver = disk->ops;
+    cut.ops = *disk->ops;
+    cut.ops.write = cut_write;
+    cut.budget = UINT64_MAX;
+    cut.written = 0;
+    cut.dropped = false;
+    cut.marked = false;
+    cut.saved = NULL;
+    disk->ops = &cut.ops;
+    return 0;
+}
+
+void powercut_detach(struct block_device *disk)
+{
+    if (disk == NULL || cut.disk != disk)
+        return;
+    disk->ops = cut.driver;
+    forget_saved();
+    kfree(cut.seen);
+    cut.seen = NULL;
+    cut.disk = NULL;
+}
+
+void powercut_arm(uint64_t budget)
+{
+    mutex_lock(&cut.lock);
+    cut.budget = budget;
+    cut.written = 0;
+    cut.dropped = false;
+    mutex_unlock(&cut.lock);
+}
+
+uint64_t powercut_written(void)
+{
+    return cut.written;
+}
+
+bool powercut_dropped(void)
+{
+    return cut.dropped;
+}
+
+void powercut_mark(void)
+{
+    mutex_lock(&cut.lock);
+    forget_saved();
+    cut.marked = true;
+    mutex_unlock(&cut.lock);
+}
+
+int powercut_rewind(void)
+{
+    mutex_lock(&cut.lock);
+    int err = 0;
+    for (struct saved_chunk *c = cut.saved; c != NULL && err == 0; c = c->next)
+        for (uint32_t i = 0; i < c->count && err == 0; i++)
+            err = cut.driver->write(cut.disk, c->lba[i], 1, c->data[i]);
+    if (err == 0)
+        forget_saved();
+    mutex_unlock(&cut.lock);
+    return err;
+}

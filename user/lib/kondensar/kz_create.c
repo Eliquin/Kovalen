@@ -13,8 +13,13 @@
  *      be opened, check that it lists exactly the entries written, with
  *      their sizes (and the zip CRC-32s computed while reading the
  *      files), and test every entry's data.
- *   4. RENAME it to ARCHIVE - only now does the old one (with `replace`)
- *      go.
+ *   4. SYNC: the volume's cached data written to the disk (kzp_sync), so
+ *      the archive's bytes are there before its name is; a sync that
+ *      fails is an error, and the old archive stays.
+ *   5. RENAME it to ARCHIVE - only now does the old one (with `replace`)
+ *      go: where the file system can't replace in one step it was moved
+ *      aside, and is deleted after a second sync, once the new name is on
+ *      the disk.
  *
  * kz_add rewrites the archive the same way: the old entries first (a zip's
  * copied as they are, compressed data and all; a tar's read and written
@@ -618,11 +623,21 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
         if (st != KZ_OK)
             return st;
     }
+    /* On the disk before it takes the name: otherwise the rename can reach
+     * the disk first (the cache writes back later, in disk order), and a
+     * power cut then leaves the name over a short or empty archive. A
+     * sync that fails is an error: the caller deletes the temporary file
+     * and the old archive stays as it was. */
+    int err = kzp_sync(temp);
+    if (err < 0)
+        return kz_fail(r, kz_status_from_os(err), err,
+                       "%s: the new archive didn't reach the disk: %s; the old one is kept",
+                       path, kz_os_error_name(err));
     struct kzp_stat st;
     if (!replace && kzp_lstat(path, &st) == 0)
         return kz_fail(r, KZ_ERR_EXISTS, 0, "%s appeared meanwhile: kept", path);
-    char stranded[KZ_PATH_MAX];
-    int err = kzp_rename(temp, path, stranded, sizeof stranded);
+    char stranded[KZ_PATH_MAX], aside[KZ_PATH_MAX];
+    err = kzp_rename(temp, path, stranded, sizeof stranded, aside, sizeof aside);
     if (err < 0 && stranded[0] != '\0')
         return kz_fail(r, kz_status_from_os(err), err,
                        "%s: can't put it in place: %s; the old archive is now %s", path,
@@ -630,6 +645,19 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
     if (err < 0)
         return kz_fail(r, kz_status_from_os(err), err, "%s: can't put it in place: %s", path,
                        kz_os_error_name(err));
+    /* The old archive, moved aside, deleted only once the new name is on
+     * the disk: FAT frees a deleted file's clusters in a sector it writes
+     * before the directory's, so a power cut in the write-back of renames
+     * and deletion together could leave ARCHIVE over freed clusters. */
+    if (aside[0] != '\0') {
+        err = kzp_sync(path);
+        if (err < 0)
+            return kz_fail(r, kz_status_from_os(err), err,
+                           "%s: the new archive is in place, but the disk reported an error "
+                           "while storing it (%s); the old one is kept as %s", path,
+                           kz_os_error_name(err), aside);
+        kzp_unlink(aside);
+    }
     return KZ_OK;
 }
 

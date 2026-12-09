@@ -1202,8 +1202,11 @@ details in PLAN.md "Safe saving"):
 - [ ] Replace a file in one step in the kernel (`file_replace`): FAT and
       exFAT switch the name to the new data in one sector write; crash
       tests; then every saver uses it
-- [ ] Data on the disk before the name changes: Kondensar and the other
-      savers call `fs_sync_path` before renaming; power-cut KTESTs
+- [x] Data on the disk before the name changes: Kondensar, Paint, Photos,
+      securityk and the time zone sync the new file before renaming, and
+      every saver syncs the new name before deleting the old file (FAT
+      frees clusters before the directory changes); power-cut KTESTs on
+      FAT32 and exFAT (`safe_save_*`, src/proc/safe_save_test.c)
 - [ ] Simulated out-of-memory in the host tests: every allocation made to
       fail in turn, each must end in a clean error with nothing leaked
 - [ ] Files shows leftovers of interrupted writes with a *Delete* button;

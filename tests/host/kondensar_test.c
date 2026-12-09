@@ -913,6 +913,54 @@ static void many_names(void)
     CHECK(!exists(path_of(work, "twice.zip")), "nothing made");
 }
 
+/* The sync before an archive takes its name (and at the end of an
+ * extraction) failing - a disk that lost writes: create and add are
+ * errors that leave the old archive exactly as it was and no temporary
+ * file; extraction is an error that says the files may not all be on the
+ * disk. Then the same with a real syncfs (KZ_HOST_SYNC=1): all done. */
+static void a_failed_sync_is_an_error(void)
+{
+    struct kz_result r;
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    const char *sources[] = { archive("src/.") };
+    const char *dir = fresh("sync");
+    char made[1024], copy[1024];
+    snprintf(made, sizeof made, "%s/synced.zip", dir);
+    snprintf(copy, sizeof copy, "%s/synced-before.zip", dir);
+    CHECK_STATUS(kz_create(made, sources, 1, &co, &r), KZ_OK, r);
+    co.replace = true;
+    CHECK_STATUS(kz_create(copy, sources, 1, &co, &r), KZ_OK, r);
+
+    setenv("KZ_HOST_SYNC_FAIL", "1", 1);
+    const char *other[] = { archive("src/hello.txt") };
+    CHECK_STATUS(kz_create(made, other, 1, &co, &r), KZ_ERR_IO, r);
+    CHECK(strstr(r.message, "didn't reach the disk") != NULL &&
+          strstr(r.message, "old one is kept") != NULL, "create says so: %s", r.message);
+    CHECK(same_file(made, copy), "create: the old archive untouched");
+    CHECK_STATUS(kz_add(made, other, 1, &co, &r), KZ_ERR_IO, r);
+    CHECK(same_file(made, copy), "add: the old archive untouched");
+    CHECK(!has_leftovers(dir), "no temporary archive");
+    kz_archive *a;
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    struct kz_extract_options o = extract_options();
+    const char *target = fresh("sync-failed");
+    CHECK_STATUS(kz_extract(a, target, NULL, 0, &o, &r), KZ_ERR_IO, r);
+    CHECK(strstr(r.message, "may not all be on the disk") != NULL, "extract says so: %s",
+          r.message);
+    CHECK(!has_leftovers(target), "no temporary files");
+    kz_close(a);
+    unsetenv("KZ_HOST_SYNC_FAIL");
+
+    setenv("KZ_HOST_SYNC", "1", 1);
+    CHECK_STATUS(kz_add(made, other, 1, &co, &r), KZ_OK, r);
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    CHECK_STATUS(kz_extract(a, fresh("synced"), NULL, 0, &o, &r), KZ_OK, r);
+    kz_close(a);
+    CHECK(tree_matches(archive("src"), path_of(work, "synced"), true, true), "synced round trip");
+    unsetenv("KZ_HOST_SYNC");
+}
+
 static int remove_one(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st; (void)flag; (void)ftw;
@@ -951,6 +999,7 @@ int main(int argc, char **argv)
     names_fit_or_fail();
     sizes_format_without_overflow();
     many_names();
+    a_failed_sync_is_an_error();
 
     printf("kondensar host test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

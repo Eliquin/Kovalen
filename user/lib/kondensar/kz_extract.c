@@ -24,6 +24,16 @@
  * (skip, rename). On cancel or any error the partial file is deleted;
  * the files finished before stay.
  *
+ * THE SYNC: once the last file is in place, the volume's cached data is
+ * written to the disk (kzp_sync) - once per extraction, not per file, so
+ * a 10 000-file extraction doesn't crawl. Only then is it done; a sync
+ * that fails is an error saying the files may not all be on the disk.
+ * A power cut before that can leave some of the files just extracted
+ * short or empty under their names (their data still in the cache when
+ * the names reached the disk), and a file overwritten unreadable (its old
+ * clusters freed before its entry changed); a per-file sync (fsync) would
+ * close that, at that price (PLAN.md K250).
+ *
  * What a path-based system can't promise: another program of the same
  * account swapping a folder for a link between our check and our create.
  * Kovalen has no openat(); the window is one system call wide, and the
@@ -487,7 +497,7 @@ static int write_file(struct extractor *x, size_t i, struct kz_stream *data)
     /* Never executable, never set-id: whatever the archive said. */
     kzp_chmod(x->temp, 0644);
     char stranded[KZ_PATH_MAX];
-    err = kzp_rename(x->temp, final, stranded, sizeof stranded);
+    err = kzp_rename(x->temp, final, stranded, sizeof stranded, NULL, 0);
     if (err < 0) {
         drop_temp(x);
         if (stranded[0] != '\0')
@@ -580,6 +590,17 @@ int kz_extract(kz_archive *a, const char *target, const size_t *indices, size_t 
         uint64_t total = 0;
         st = kz_walk(a, x.go, &options->limits, &total, visit, &x, r);
         drop_temp(&x);
+        /* One sync at the end, not one per file (a whole-volume sync per
+         * file would make a 10 000-file extraction crawl): "done" means
+         * every file is on the disk. */
+        if (st == KZ_OK) {
+            int err2 = kzp_sync(target);
+            if (err2 < 0)
+                st = kz_fail(r, kz_status_from_os(err2), err2,
+                             "%s: the files were written, but the disk reported an error while "
+                             "storing them (%s): they may not all be on the disk",
+                             target, kz_os_error_name(err2));
+        }
         if (st == KZ_OK)
             kz_tick(&options->callbacks, KZ_PHASE_EXTRACT, NULL, x.done_bytes, x.total_bytes,
                     x.done_entries, x.total_entries);

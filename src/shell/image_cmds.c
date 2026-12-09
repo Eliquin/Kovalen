@@ -532,8 +532,10 @@ static int save_replacing(const char *path, const char *new_path, const char *te
     }
     if (err == 0) {
         struct file_info info;
-        if (vfs_stat(path, &info) == 0)
-            err = vfs_unlink(path);
+        /* (The deletion on the disk before the rename: FAT frees the
+         * clusters in a sector written before the directory's.) */
+        if (vfs_stat(path, &info) == 0 && (err = vfs_unlink(path)) == 0)
+            vfs_sync_path(new_path);
         if (err == 0)
             err = vfs_rename(new_path, path);
     }

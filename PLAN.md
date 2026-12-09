@@ -660,19 +660,48 @@ program that saves files, not just Kondensar.
      only for file systems without it), the settings library (the
      `.old`/`.new` recovery stays to read what older builds left), Notepad,
      Paint, Files, Search, Music, Calendar, securityk.
-2. **Data on the disk before the name changes.** A rename can reach the
-   disk before the file's data does (the cache writes back later), so a
-   power cut can leave a complete-looking name over an empty or short
-   file. `fs_sync_path` exists (the volume's cached data written, -EIO if
-   it didn't all arrive); Kondensar doesn't call it yet. Plan: Kondensar
-   syncs before the rename of a created or added archive, and once at the
-   end of an extraction (one sync per file would make a 10 000-file
-   extraction crawl; the files are whole or absent, and the last ones are
-   on the disk when it says "done"). Check every other saver for the same
-   gap (Notepad, Paint, settings, Calendar, securityk) with a KTEST each:
-   save, cut power, boot, the file is the old or the new one, whole. If
-   whole-volume syncs prove slow, a per-file `SYS_FILE_SYNC` (fsync) is
-   the next kernel item.
+2. ✅ **Data on the disk before the name changes** (December 2026). A
+   rename can reach the disk before the file's data does (the cache
+   writes back later, in disk order), so a power cut could leave a
+   complete-looking name over an empty or short file. Done:
+   - Kondensar: `kzp_sync(path)` in the platform layer (Kovalen:
+     `fs_sync_path`; the host: a no-op unless `KZ_HOST_SYNC=1`, failing
+     with `KZ_HOST_SYNC_FAIL=1`). `kz_create`/`kz_add` sync the
+     temporary archive before the rename (a failed sync is an error: the
+     temporary file goes, the old archive stays); extraction syncs once
+     at the end, not per file ("done" means on the disk; a failed sync is
+     an error saying the files may not all be there).
+   - Paint and Photos (the turned picture) sync the new file before any
+     rename; Photos no longer deletes the old picture before the new one
+     has its name (moved aside, put back on failure); fault steps for
+     the sync (Paint step 4, Photos steps 1-2, in their self-tests).
+   - securityk synced nothing before replacing a store file: it now syncs
+     NAME.new first (so did the kernel's time-zone file, clock.c).
+   - A second gap the power-cut tests found: FAT frees a deleted file's
+     clusters in a sector written *before* the directory's, so deleting
+     the moved-aside old file in the same write-back as the renames could
+     leave the name, after a cut, over freed clusters ("can't be read").
+     Every saver that moves the old file aside now syncs after the
+     renames and deletes it after (Kondensar's `kzp_rename` hands the
+     aside name back to `kz_create`/`kz_add`; Paint, Notepad, Music,
+     Search, settings, calendar, the firewall's store, `recover`); those
+     that delete first sync between the deletion and the rename
+     (securityk, Notepad's recovery file, clock.c, `image`).
+   - Tests: `src/proc/safe_save_test.c` -
+     `safe_save_kondensar_create_survives_power_cuts`,
+     `safe_save_kondensar_add_survives_power_cuts`,
+     `safe_save_paint_survives_power_cuts`,
+     `safe_save_photos_survives_power_cuts`: the real programs save over
+     an old file on a FAT32 and an exFAT RAM disk with the writes cut at
+     32 places across the save and the unmount after it; each time the
+     name holds the whole old file or the whole new one, byte for byte
+     (archives also pass `kondensar test`). Without the syncs they fail.
+     `safe_save_kondensar_sync_cost` times a 1000-file archive made and
+     extracted on the host-made FAT32 disk. The power-cut wrapper is
+     shared with the ext4 tests (`src/test/ktest_disk.c`, with the exFAT
+     volume maker from exfat_test.c). Debt K250-K252.
+   If whole-volume syncs prove slow, a per-file `SYS_FILE_SYNC` (fsync)
+   is the next kernel item (K250).
 3. **Simulated out-of-memory in the host tests.** The host builds of
    Kondensar (and later the settings, fonts and app-list libraries) link
    malloc, calloc, realloc and strdup through a counter
@@ -1690,6 +1719,9 @@ confirming.
 | K226 | A refused app says "install it again" and which part changed only for the first difference found; there is no tool that lists every changed file | items 2-6 | open |
 | K227 | Data files an app reads at run time (its own pictures, `message.txt`) are covered only at the program's start: a file changed after the app started is read changed (it is root's and read-only, so only root or an offline edit can) | items 2-6 | accepted |
 | K228 | Files' *Install* opens a Terminal running `sudo install "FILE"` rather than a window of its own; a path with a double quote or a control character can't be installed this way (Terminal refuses it; `install` at the console still works) | items 2-6 | open |
+| K250 | Kondensar syncs once at the end of an extraction, not per file (a whole-volume sync per file would make a 10 000-file extraction crawl): a power cut during one can leave files just extracted short or empty under their names, and an overwritten file unreadable. A per-file `SYS_FILE_SYNC` (fsync) would let each file be whole or absent at the price of one sync each | Safe saving, step 2 | open |
+| K251 | The power-cut KTESTs cover Kondensar, Paint and Photos; Notepad, Music, Search, settings, calendar, securityk, the firewall's and the time zone's files got the same fixes by reading, checked by their own tests but not under power cuts. Their save code is not reachable from a KTEST without a mode like `--selftest save` | Safe saving, step 2 | open |
+| K252 | Savers on FAT and exFAT still rename twice (the old file aside, the new one in its place): a cut between the two writes of the directory can leave the name missing with the old file under its aside name, which only some savers' loaders recover (settings, calendar, Music, Search, securityk via the kernel). The power-cut tests found no such cut (their small folders keep both entries in one sector); step 1's `file_replace` closes it | Safe saving, step 2 | open (step 1) |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

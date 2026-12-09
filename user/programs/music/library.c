@@ -872,9 +872,11 @@ int library_save(struct library *lib, const char *path)
         file_delete(new_path);
         return err;
     }
+    /* The new name on the disk before the old file's space is given back
+     * (FAT frees clusters in a sector written before the directory's). */
+    fs_sync();
     if (had)
         file_delete(old_path);
-    fs_sync();
     lib->dirty = false;
     return 0;
 }

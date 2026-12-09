@@ -12,10 +12,11 @@
  *
  * Its job is small on purpose - a service that is hard to get wrong:
  * it asks the kernel for work (SECURITY_SERVICE_WAIT) and does it.
- *   REPLACE  write a whole file atomically: NAME.new, then rename over
- *            NAME, so a crash leaves the old file or the new one, never
- *            half of one. (FAT can't rename over a file: NAME goes first;
- *            a crash right then leaves NAME.new, which the kernel reads.)
+ *   REPLACE  write a whole file atomically: NAME.new, synced to the disk,
+ *            then renamed over NAME, so a crash leaves the old file or
+ *            the new one, never half of one. (FAT can't rename over a
+ *            file: NAME goes first; a crash right then leaves NAME.new,
+ *            which the kernel reads.)
  *   APPEND   add lines to the security log; at SECURITY_LOG_ROTATE
  *            bytes the log becomes security.log.old first.
  * Every request is answered (SECURITY_SERVICE_DONE) with 0 or the error.
@@ -65,10 +66,22 @@ static int replace(const char *path, const void *data, size_t size)
         return h;
     int err = write_all(h, data, size);
     handle_close(h);
+    /* NAME.new on the disk before NAME changes: otherwise the rename (or
+     * the deletion that leaves the kernel reading NAME.new) can reach the
+     * disk before the data, and a power cut leaves a short file. */
+    if (err == 0)
+        err = fs_sync_path(temporary);
     if (err == 0) {
         int gone = file_delete(path);
         if (gone < 0 && gone != -ENOENT)
             err = gone;
+        /* NAME gone on the disk before NAME.new takes its name: FAT frees
+         * the clusters in a sector written before the directory's, so in
+         * one write-back with the rename a power cut could leave NAME over
+         * freed clusters - read as damaged, where a missing NAME sends the
+         * kernel to NAME.new. (Its error shows in the last sync.) */
+        else if (gone == 0)
+            fs_sync_path(temporary);
     }
     if (err == 0)
         err = file_rename(temporary, path);

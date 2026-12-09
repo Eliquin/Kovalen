@@ -368,7 +368,10 @@ static int put_in_place(const char *part, const char *to, uint32_t kind)
         err = vfs_rename(to, aside);
     if (err == 0) {
         err = faults.replace_error != 0 ? faults.replace_error : vfs_rename(part, to);
-        if (err == 0)
+        /* The new name on the disk before the older copy's space is given
+         * back (FAT frees clusters in a sector written before the
+         * directory's); only when a copy is replaced, so rarely. */
+        if (err == 0 && vfs_sync_path(to) == 0)
             vfs_unlink(aside);
         else
             vfs_rename(aside, to);          /* the older copy back */

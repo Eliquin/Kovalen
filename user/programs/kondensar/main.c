@@ -98,7 +98,8 @@ static const char *const help_create =
     "  --no-verify    don't test the new archive before putting it in place\n"
     "  -q             no progress lines\n"
     "  The archive is written under a temporary name and renamed into place\n"
-    "  once whole (and tested). add: entries of the same name are replaced.\n";
+    "  once whole, tested and on the disk. add: entries of the same name are\n"
+    "  replaced.\n";
 
 static int help(const char *topic)
 {

@@ -398,6 +398,9 @@ bool action_set_background(const struct picture *p, struct turn t, char *message
 bool action_delete(const char *path, char *message, size_t size);
 bool action_save_turn(const char *path, const struct picture *p, struct turn t, char *saved_as,
                       size_t saved_size, char *message, size_t size);
+/* For the self-test: make step N of action_save_turn fail (1 = the sync of
+ * the new file, 2 = its rename into place; 0 = none). */
+extern int photos_save_fail_step;
 bool action_spawn(const char *program, const char *option, const char *argument, char *message,
                   size_t size);
 void action_reap_children(void);
@@ -411,6 +414,7 @@ void format_bytes(uint64_t bytes, char *out, size_t size);
 /* ========================================================= selftest.c == */
 
 int photos_selftest(bool big);
+int photos_save_only(const char *path, const char *number);
 int photos_bench(void);
 
 /* ============================================================== app == */
