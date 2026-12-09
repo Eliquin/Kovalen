@@ -493,8 +493,8 @@ Desktop:
 
 > This is the next big area after the Foundation stage: a laptop OS that
 > only works while plugged in isn't finished. Order (PLAN.md, "Next
-> steps"): installing apps first, then ACPICA (AML), the battery, AC,
-> lid and backlight, then idle states, frequency and power profiles.
+> steps"): ACPICA (AML), the battery, AC, lid and backlight, then idle
+> states, frequency and power profiles; installing apps after that.
 
 ## L. System diagnostics and reliability
 
