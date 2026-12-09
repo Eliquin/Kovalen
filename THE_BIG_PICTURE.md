@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: December 2026. Foundation 2 is done (services out of the kernel, checked on the Legion); Stage F (storage) is done: ext4 read and written through its journal, folder indexes kept, volumes grown, and the homes on ext4 inside the S8 encryption (checked in QEMU; the Legion check is next). Next: a persistent partition on the boot stick and installing apps (PLAN.md, "After Stage F").</sub>
+<sub>Last updated: 9 December 2026. Done: Foundation 2 (services out of the kernel), Stage F (ext4, encrypted homes - both checked on the Legion), keeping files on the boot stick (K171), and power step K: ACPICA, the battery, AC, lid and power button (checked on the Legion), idle states, Speed Shift and power profiles, tickless idle (in QEMU, the Legion pending). Next, in the order agreed with the owner (PLAN.md, "The order agreed with the owner"): fonts as files, musl, Rust programs cross-compiled, `wordcraft-cli`, the shared toolkit, WordCraft's desktop app; groundwork for 1080p video playback during the musl port.</sub>
 
 ---
 
@@ -29,12 +29,12 @@ CPU · RAM · PCIe · USB · Storage · GPU · ACPI · Network devices
 **Layer 1: Kernel**
 Processes · Memory · Scheduler · IPC · Security · VFS · Drivers
 
-<sub>🟡 All seven exist. The v0.3 Foundation stage is hardening them for heavy programs (media player, browser).</sub>
+<sub>🟡 All seven exist, hardened by the v0.3 Foundation stage for heavy programs (its exit check is complete). Programs can't use AVX yet (K215: the kernel saves only the SSE state), which the video and Rust work need.</sub>
 
 **Layer 2: System libraries and APIs**
 C library · File API · Process API · Graphics API · Networking API
 
-<sub>🟡 The SDK (`user/lib`, `user/gfx`, `user/wm`, `user/look`) covers files, processes, threads, graphics, windows, sockets, settings and sound. It is Kovalen's own small C library, not a full standard one; musl is planned after the Foundation stage.</sub>
+<sub>🟡 The SDK (`user/lib`, `user/gfx`, `user/wm`, `user/look`) covers files, processes, threads, graphics, windows, sockets, settings and sound. It is Kovalen's own small C library, not a full standard one; musl is the next big step (after fonts as files), with its Linux system calls turned into Kovalen's inside the library.</sub>
 
 **Layer 3: System services and user applications**
 Login · Service manager · Network manager · Audio · Printing
@@ -197,9 +197,9 @@ IPC mechanisms:
 | Storage | SATA, NVMe, USB storage | ✅ AHCI, NVMe (read-only unless `nvme=rw`), USB mass storage (read-only unless `usbdisk=rw`) |
 | Input | USB keyboard, mouse, touchpad | 🟡 PS/2 and USB keyboard and mouse; ⬜ the Legion's touchpad (I2C-HID) |
 | Graphics | Framebuffer, GPU | 🟡 Framebuffer only; no GPU driver |
-| Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) in progress |
+| Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) works on the Legion, with drops under heavy load (K170) |
 | Audio | HDA, USB audio | 🟡 HD Audio with a mixer; ⬜ USB audio |
-| System | ACPI, thermal sensors, battery | 🟡 CPU temperature, power, clocks, SMBIOS, NVMe health; 🟡 battery and AC readable through AML (`acpi eval`), the service is step B; ⬜ fans |
+| System | ACPI, thermal sensors, battery | ✅ ACPI with AML (ACPICA), battery, AC, lid, power button, the firmware's thermal sensors, CPU temperature, power, clocks, SMBIOS, NVMe health; ➖ fans (the firmware's) |
 | Buses | PCIe, USB, I²C, SPI | 🟡 PCIe and USB (no hubs); ⬜ I²C, SPI |
 | Other | Bluetooth, cameras, printers | ⬜ none |
 
@@ -330,7 +330,7 @@ Kernel hardening and platform security *(added)*:
 - Execution control (only approved programs run).
   <sub>🟡 Exists; boot option `execpolicy=off` turns it off.</sub>
 - Verified boot (Secure Boot with the owner's own key, hash-checked boot files).
-  <sub>✅ S9 (v0.3): Microsoft-signed shim → Limine signed with the owner's key → every file checked by its BLAKE2B hash, and again by the kernel; tested in QEMU with tampering cases. 🟡 Not yet tried on the Legion; debt K130-K134.</sub>
+  <sub>✅ S9 (v0.3): Microsoft-signed shim → Limine signed with the owner's key → every file checked by its BLAKE2B hash, and again by the kernel; tested in QEMU with tampering cases; boots on the Legion with Secure Boot on (Helium-441). 🟡 Debt K130, K132-K134.</sub>
 - Encryption of homes and settings on the stick.
   <sub>✅ S8 in QEMU: `homes setup PARTITION` - AES-256-XTS (AES-NI or software), ext4 inside, a random volume key wrapped by each account's password (PBKDF2-SHA-256, 600 000 rounds) and a recovery key, opened by the login, wiped at shutdown. 🟡 Not yet on the Legion; no TPM sealing (K133); debt K157-K162.</sub>
 - Never run foreign (Windows, Linux) programs as they are.
@@ -369,7 +369,7 @@ Kernel hardening and platform security *(added)*:
 Eventually:
 
 - Wi-Fi.
-  <sub>🟡 The Intel AX201 driver and WPA2 (CCMP, 4-way handshake) are written and tested in the emulator; not yet confirmed on the Legion's card.</sub>
+  <sub>🟡 The Intel AX201 driver and WPA2 (CCMP, 4-way handshake): connects on the Legion and served a phone over Wi-Fi; under heavy load the firmware can lose the access point's beacons and the station leaves (K170). The driver still polls (K111).</sub>
 - Network configuration.
   <sub>✅ `ifconfig`, Settings.</sub>
 - Routing.
@@ -390,9 +390,9 @@ Eventually:
 | Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
 | Network manager | Configures connections | ✅ The network service `netk`: DHCP, the WPA handshake, saved networks |
 | Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
-| Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
+| Logging service | Collects system logs | ✅ Kernel log kept on the system disk across boots (`log previous`), a tagged line per program (`SYS_LOG`), each service's last lines in `initk`, security events |
 | Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); `initk` supervises every service (crashes, restarts, start deadlines) and `sessionk` the desktop; no health checks of a running service yet |
-| Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart through `initk` (services stopped in order); ⬜ sleep and policy |
+| Power manager | Sleep, shutdown, power policy | ✅ The kernel's power service: battery warnings and the shutdown at 2 %, the lid and power button, power profiles; shutdown and restart through `initk`. ➖ No sleep, by the owner's decision |
 | Filesystem manager | Mounts and monitors file systems | ✅ The disk service `diskk` decides what is mounted where; the kernel's disk manager does the work |
 
 > A kernel watchdog and a user-space watchdog service are not the same
@@ -467,9 +467,9 @@ Desktop:
 - ACPI support.
   <sub>✅ Tables yes, AML yes: ACPICA 20260930 (vendored unchanged), with Kovalen's OS layer, SCI/GPE and Notify handling, an embedded-controller driver (ECDT or PNP0C09, polled, no burst mode), `_OSI` answered as Linux does, power-off through `\_S5_`. Hard limits on loops and waits; AML errors are logged, never a panic; `acpi=noaml` turns it off. Root's `acpi` command shows the namespace, evaluates a short read-only list of methods and the recent events. No sleep methods are ever run.</sub>
 - Battery monitoring.
-  <sub>✅ in QEMU (the KTEST SSDT's battery behind a simulated EC); the Legion is not checked yet. The kernel's power service ("acpi power") reads `_BST` and `_BIX` (or `_BIF`) of every PNP0C0A battery: charge, charging or not, time left, design and full capacity, wear, cycles; mW and mA units, unknown values, a rate of 0. Read again on Notify 0x80/0x81, EC queries and a poll (30 s on battery, 2 min otherwise). Warnings at 10 % and 5 %, a clean shutdown at 2 % (or the firmware's critical level), decided in the kernel, so killing the desktop stops none of it. A tray icon and flyout, the System Monitor's values and Diagnostics row, Settings > Power, the `battery` command.</sub>
+  <sub>✅ in QEMU and on the Legion (Helium-479: the tray icon, the flyout and `battery` show its Celxpert battery, 52.1 of 60 Wh, 619 cycles; the low-battery warnings not seen there yet). The kernel's power service ("acpi power") reads `_BST` and `_BIX` (or `_BIF`) of every PNP0C0A battery: charge, charging or not, time left, design and full capacity, wear, cycles; mW and mA units, unknown values, a rate of 0. Read again on Notify 0x80/0x81, EC queries and a poll (30 s on battery, 2 min otherwise). Warnings at 10 % and 5 %, a clean shutdown at 2 % (or the firmware's critical level), decided in the kernel, so killing the desktop stops none of it. A tray icon and flyout, the System Monitor's values and Diagnostics row, Settings > Power, the `battery` command.</sub>
 - AC adapter detection.
-  <sub>✅ in QEMU: `_PSR` of every ACPI0003, read again on its Notify; plugging in cancels the low-battery warnings. The Legion is not checked yet.</sub>
+  <sub>✅ in QEMU: `_PSR` of every ACPI0003, read again on its Notify; plugging in cancels the low-battery warnings. On the Legion the charger's events arrive (EC queries _Q37/_Q38, then Notify).</sub>
 - CPU frequency scaling.
   <sub>✅ in QEMU, the Legion pending: Intel's Speed Shift (HWP) switched on on every processor (or used as the firmware left it) and its request built from the processor's capabilities and the power profile, plus the energy-performance hint. Exactly three registers may be written (IA32_PM_ENABLE, IA32_HWP_REQUEST, IA32_ENERGY_PERF_BIAS: the owner's approval, December 2026), all through one checked, #GP-safe function; no power limits, voltages, turbo ratios or legacy P-states. The `power` command shows each processor's effective clock; `nohwp` writes nothing.</sub>
 - CPU idle states.
@@ -489,14 +489,14 @@ Desktop:
 - Screen brightness *(added)*.
   <sub>🟡 A software brightness slider. The real backlight's levels (`_BCL`) and current level (`_BQC`) are read and shown (System Monitor > Power, `hw power`); nothing sets it yet.</sub>
 - The lid *(added)*.
-  <sub>✅ in QEMU: closing it shuts Kovalen down cleanly when it is still closed 2 s after the Notify, by the same path as `shutdown`; Settings > Power can choose "Do nothing" for the person logged in. It never sleeps. The Legion is not checked yet.</sub>
+  <sub>✅ in QEMU: closing it shuts Kovalen down cleanly when it is still closed 2 s after the Notify, by the same path as `shutdown`; Settings > Power can choose "Do nothing" for the person logged in. It never sleeps. Both checked on the Legion (Helium-479), and the power button's dialog.</sub>
 
-> This is the next big area after the Foundation stage: a laptop OS that
-> only works while plugged in isn't finished. Order (PLAN.md, "Next
-> steps"): ACPICA (AML, step A: done), the battery, AC and lid (step
-> B: done in QEMU, the Legion pending), idle states, frequency and power
-> profiles (step C: done in QEMU, the Legion pending), the backlight;
-> installing apps after that.
+> A laptop OS that only works while plugged in isn't finished, so this
+> came right after the Foundation stage: ACPICA (step A), the battery, AC
+> and lid (step B, checked on the Legion), idle states, Speed Shift,
+> power profiles and tickless idle (step C, in QEMU; the Legion's numbers
+> pending). The backlight is read, not set; fans, thermal and backlight
+> writes are forbidden, and so are sleep and resume.
 
 ## L. System diagnostics and reliability
 
@@ -507,7 +507,7 @@ Desktop:
 - Persistent logging.
   <sub>✅ The log is kept on the system disk (inside the encrypted volume with `homes setup`); `log previous` shows the last boot's.</sub>
 - System event logs.
-  <sub>✅ Security events (`securityk`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
+  <sub>✅ Security events (`securityk`), the watchdog's events, ACPI events (`acpi events`) and `log problems`; the kernel log is kept across reboots.</sub>
 - Hardware health reporting.
   <sub>✅ The System Monitor, with a Healthy / Attention / Problem verdict.</sub>
 - Memory diagnostics.
@@ -521,30 +521,30 @@ Desktop:
 - Resource usage reporting.
   <sub>✅ Task Manager and System Monitor; saved text reports.</sub>
 - Service supervision.
-  <sub>⬜ With the service manager.</sub>
+  <sub>✅ `initk` supervises every service: crashes, restarts within limits, start deadlines, critical services to the rescue console; `service log` shows a service's last lines.</sub>
 - Recovery mode.
-  <sub>🟡 Recovery boot options (`reset-root-password`, `execpolicy=off`, and others) typed at the boot menu; no separate recovery system.</sub>
+  <sub>✅ The rescue entry of every stick opens the rescue console (root's password always): `recover` copies files off a computer that won't start (progress, cancel, verify, resume), `image` copies a dying disk, `fsck`, `crashes`, `config check/reset`, `memtest`, `selftest`, `help recovery`. Development sticks also take recovery boot options.</sub>
 - Safe boot mode.
   <sub>🟡 Boot options switch off newer features one by one (`msi=off`, `intremap=off`, `timer=periodic`, `clock=...`).</sub>
 - Filesystem checking.
-  <sub>✅ `fsck` for FAT.</sub>
+  <sub>✅ `fsck` checks and repairs FAT and exFAT; checks ext4 (repairs are Linux's `e2fsck`).</sub>
 - Kernel and service watchdogs.
-  <sub>🟡 Kernel watchdog ✅ (v0.3): throttling, corrected machine checks, soft lockups, hung threads, interrupt storms, SSD warnings; read-only, log only (debt K125-K129). ⬜ No hard-lockup (NMI) detection, no service watchdog.</sub>
+  <sub>🟡 Kernel watchdog ✅ (v0.3): throttling, corrected machine checks, soft lockups, hung threads, interrupt storms, SSD warnings, hard lockups (a CPU with interrupts off for 10 s, seen by the others); read-only, log only. `initk` watches services. ⬜ No health checks of a running service.</sub>
 
 ## M. Testing and quality *(added)*
 
 - Automated kernel tests on every change.
-  <sub>✅ About 490 KTESTs run in QEMU, plain and with the IOMMU, twice in a row before a merge.</sub>
+  <sub>✅ 834 KTESTs in QEMU (351 of them again behind the IOMMU), then the stick, Secure Boot, boot policy, recovery, hardware-fault and battery tests: the full `make test` before every push.</sub>
 - Fuzzing.
-  <sub>✅ A system-call fuzzer, host fuzzers for the parsers (FAT, NTFS, exFAT, SMBIOS, USB, ...).</sub>
+  <sub>✅ A system-call fuzzer, host fuzzers for the parsers (FAT, NTFS, exFAT, ext4, archives, ACPI tables, SMBIOS, USB, the network, Search's index, ...).</sub>
 - A hardware matrix.
   <sub>✅ `tests/hw-matrix.sh`: BIOS/UEFI, 1-4 CPUs, missing devices, IOMMU setups.</sub>
 - Exact leak checks.
   <sub>✅ Heap objects, pages and threads compared after each round.</sub>
 - Tests on the real laptop.
-  <sub>🟡 By hand, with boot-log lines to check after each stage and System Monitor reports.</sub>
+  <sub>🟡 By hand on the Legion after each release (photos of `log problems`, `acpi devices`, `battery`, System Monitor reports); `bench`, `memtest`, `selftest` and `stress` pass there.</sub>
 - A stress test for the whole Foundation.
-  <sub>⬜ The v0.3 exit check.</sub>
+  <sub>✅ `stress` (the v0.3 exit check): passed on the Legion (Helium-358).</sub>
 
 ## N. Developer and application environment
 
@@ -553,7 +553,7 @@ Desktop:
 - User-space runtime.
   <sub>✅ `crt0`, threads, signals, `malloc`.</sub>
 - Standard library.
-  <sub>🟡 Kovalen's own small one; ⬜ musl (a full C library) planned after the Foundation stage.</sub>
+  <sub>🟡 Kovalen's own small one; ⬜ musl is next (step 2 of the agreed order), keeping musl's interface exactly, with threads, clocks, `mmap`, files and sockets real, not stubs.</sub>
 - Executable loader.
   <sub>✅ ELF64, static.</sub>
 - Dynamic linker.
@@ -561,13 +561,13 @@ Desktop:
 - Development headers.
   <sub>✅ The SDK headers (`user/include`, `user/gfx`, `user/wm`, `user/look`).</sub>
 - Compiler/toolchain.
-  <sub>🟡 Programs are built on Linux with GCC; ⬜ no compiler running on Kovalen itself.</sub>
+  <sub>🟡 Programs are built on Linux with GCC. ⬜ Rust programs cross-compiled on a PC against Kovalen's musl (step 3), first `wordcraft-cli`; no compiler running on Kovalen itself yet.</sub>
 - Debugging tools.
   <sub>🟡 Crash reports with names, the serial log; ⬜ no debugger.</sub>
 - Basic command-line utilities.
   <sub>✅ The shell with `ls`, `cp`, `mv`, `rm`, `chmod`, `chown`, `mount`, `fsck`, `ping`, `ifconfig`, ...</sub>
 - Application packaging format.
-  <sub>⬜ Planned (app packages with the widget toolkit).</sub>
+  <sub>⬜ Planned: one self-contained folder per app, installed by root, every file hashed and checked before it runs (PLAN.md).</sub>
 
 > Kovalen's API is POSIX-inspired but not POSIX. musl will translate
 > POSIX calls into Kovalen's own inside each rebuilt program, never in
@@ -576,24 +576,24 @@ Desktop:
 ## O. Applications *(added)*
 
 - Everyday apps.
-  <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks.</sub>
+  <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks, Search, Kondensar (zip, tar, gzip archives).</sub>
 - Desktop search *(added)*.
   <sub>✅ Search: names as you type over a saved index in the person's private home (`~/.search`), refreshed in the background on a schedule, Ctrl+Space from anywhere, a tray icon. Names only, no file contents; no change notifications, so new files show after the next refresh.</sub>
 - Media player (video).
-  <sub>⬜ After the Foundation stage; the reason for v0.3's threading, mixer and frame-pacing work.</sub>
+  <sub>⬜ Target: 1080p playback decoded on the processor. v0.3 gave it threads, the mixer's clock and frame pacing; the musl port adds the rest of the groundwork (AVX in programs, a video frame path, YUV conversion, an audio clock), then dav1d and FFmpeg's decoders (PLAN.md, "Groundwork for video playback").</sub>
 - Web browser.
   <sub>⬜ Needs musl, TLS and the Foundation.</sub>
 - A widget toolkit shared by every app.
-  <sub>🟡 `user/look` exists; a full toolkit is planned.</sub>
+  <sub>🟡 `user/look` holds the look; the toolkit (step 5 of the agreed order) brings System Monitor's, Search's and Task Manager's widgets to every app.</sub>
 
 ## P. Installation and updates *(added)*
 
 - Runs from a USB stick without touching the internal disk.
   <sub>✅ The Windows NVMe is read-only unless `nvme=rw` is given.</sub>
 - Installing to a disk.
-  <sub>⬜ Needs ext4.</sub>
+  <sub>⬜ Not planned yet. ext4, which it needs, is done; the Windows NVMe stays read-only.</sub>
 - Installing apps.
-  <sub>⬜ Planned after Stage F (PLAN.md): one self-contained folder per app in `/InstalledApps`, installed by root only, every file hashed and checked before it runs; a persistent ext4 partition on the boot stick.</sub>
+  <sub>⬜ Planned (PLAN.md): one self-contained folder per app in `/InstalledApps`, installed by root only, every file hashed and checked before it runs. Its place is ready: the boot stick's own partition keeps files across boots (K171, checked on the Legion).</sub>
 - Updating the system.
   <sub>⬜ Today: write a new ISO to the stick.</sub>
 - Signed updates.

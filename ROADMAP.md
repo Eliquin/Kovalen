@@ -1,6 +1,14 @@
 # Kovalen Roadmap
 
-> **Status (December 2026): v0.1 alpha reached, development continues.**
+> **Status (9 December 2026): v0.1 alpha, v0.2 and the v0.3 Foundation
+> are done; so are Foundation 2 (services out of the kernel), boot
+> hardening, Stage F (ext4, encrypted homes), keeping files on the boot
+> stick, and the laptop's power (battery, lid, idle states, power
+> profiles, tickless idle). Next is the platform, in the order agreed
+> with the owner: fonts as files, musl, Rust programs, `wordcraft-cli`,
+> the shared toolkit, WordCraft's desktop app - with groundwork for
+> 1080p video playback during the musl port (see "Next: the platform"
+> at the end).**
 > How the work is ordered from here - the layers (kernel, drivers, system
 > services, system apps, user apps), the system call reservations, the
 > stages v0.2-v0.5, the kernel debt register and the security plan - is
@@ -584,27 +592,37 @@ time, each finished, tested and documented before the next.
 
 1. [x] **Right-click menus and Properties with permissions** (above)
 2. [ ] **The touchpad** (I2C-HID): today the laptop needs a USB mouse
+       (v0.4)
 3. [ ] **USB hubs**: keyboards, mice and disks behind a hub or a dock
 4. [x] **A terminal window** on the desktop: the shell (chmod, mount,
        fsck...) without leaving the desktop (above)
 5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
-       fields, lists): every app has its own copy today
+       fields, lists): every app has its own copy today. Step 5 of the
+       platform order, with the look of System Monitor, Search and Task
+       Manager
 6. [x] **A Settings app**: wallpaper, mouse speed, date and time,
        accounts and passwords - what `config` and `users` do, with a window
        (above; open: key repeat rate, default apps)
-7. [ ] **Laptop power**: battery level, the lid, sleep (ACPI's AML
-       interpreter - a big one)
-8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,
+7. [x] **Laptop power**: ACPICA runs the firmware's AML; battery level
+       and warnings, the charger, the lid and the power button (checked on
+       the Legion); idle states, Speed Shift, power profiles and tickless
+       idle (in QEMU, the Legion's numbers pending). No sleep, by the
+       owner's decision: closing the lid shuts down
+8. [x] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,
        a small HTTP client (Wi-Fi is much harder). Partly done: the drivers
        (RTL8168 written for the laptop, tested in QEMU only on the Intel
        cards), link status, DHCP, ping, TCP, UDP, DNS and plain HTTP
        (`fetch`); Wi-Fi for the laptop's AX201 (see "Wi-Fi" below: written
        and tested in QEMU as far as QEMU allows, not yet run on the card);
-       open: trying both on the laptop itself, and TLS for https
-9. [ ] **Sound**: Intel HD Audio
-10. [ ] **Writing to USB disks formatted by Windows**: exFAT. NTFS stays
+       Wi-Fi now connects on the Legion and served a phone (drops under
+       heavy load: K170); open: TLS for https (after musl)
+9. [x] **Sound**: Intel HD Audio, and a mixer for several programs (v0.3)
+10. [x] **Writing to USB disks formatted by Windows**: exFAT (with
+       `fsck` repair and files of 4 GiB or more). NTFS stays
        read-only (owner's decision, December 2026; PLAN.md "File systems")
-10a. [ ] **ext4** for homes and settings, inside the S8 encryption
+10a. [x] **ext4** for homes and settings, inside the S8 encryption
+       (read and written through its journal, indexes kept, volumes
+       grown; checked on the Legion)
 11. [ ] The rest of the hardware list below: UAS-only disks, 4 KiB
        sectors, CompactOS files, 16/24-bit screens
 
@@ -839,7 +857,7 @@ Open (PLAN debt K30-K38): ARP and DHCP can't be authenticated on a LAN,
 no protected management frames (deauthentication attacks), no SYN
 cookies, the Wi-Fi state machine isn't host-fuzzed yet.
 
-## v0.3 - Foundation (in progress, December 2026; order in PLAN.md)
+## v0.3 - Foundation ✅ (December 2026; order and exit check in PLAN.md)
 
 **Pipes, signals and thread-safe printf (K2, K3, K43)**
 - [x] Pipes (`SYS_PIPE`): two handles, a 64 KiB buffer, atomic writes up
@@ -909,9 +927,10 @@ cache figures in the Task Manager.
       boots verified; a changed kernel, program or config and an unsigned
       Limine are refused
 - [x] Owner's guide for Windows and the Legion: `docs/SECURE_BOOT.md`
-- [ ] Checked on the Legion; Limine's editor for entries this big
-      (K132); revocation story, measured boot, signed programs (K130,
-      K133, K134)
+- [x] Checked on the Legion: the GPT stick boots with Secure Boot on
+      (Helium-441)
+- [ ] Limine's editor for entries this big (K132); revocation story,
+      measured boot, signed programs (K130, K133, K134)
 
 **System Monitor (owner's request; `sysmon`, SYS_HWINFO 81)**
 - [x] `SYS_HWINFO`: read-only sensors and inventory. Processor registers
@@ -938,8 +957,10 @@ cache figures in the Task Manager.
       model), the fault path, damaged SMBIOS tables and the masking
 - [ ] On the Legion: temperatures against TjMax 100 °C, PL1 45 W / PL2 from
       the firmware, the NVMe's SMART, the AX201 in Devices
-- [ ] Fans, battery and the AC adapter after the AML interpreter (v0.4,
-      K105); chipset temperature (K106); AMD sensors (K107)
+- [x] Battery, AC adapter, the firmware's thermal sensors (Thermal,
+      Power and Firmware pages) after ACPICA; fans stay the firmware's
+      and are not read (K105)
+- [ ] Chipset temperature (K106); AMD sensors (K107)
 - [x] The kernel watchdog (`src/drivers/sensors/watchdog.c`), read-only
       and log-only, one table of thresholds, one round a second on its own
       thread: throttle flag edges (IA32_THERM_STATUS / PACKAGE_THERM_STATUS
@@ -1057,6 +1078,115 @@ IOMMU fault interrupt (K65)**
 Open (PLAN debt K110-K114): old-format interrupts pass on machines
 whose PIC is not on LINT0, Wi-Fi (iwl) still polls, one vector per queue,
 the sound stream position is polled, e1000e on MSI not MSI-X.
+
+## After the Foundation (December 2026; details in PLAN.md)
+
+**Boot hardening** ✅
+- [x] A boot policy compiled into the kernel: `make release` builds a
+      stick whose kernel, critical files and service files are checked
+      against its hash list, and stops at the rescue console when one is
+      changed or missing; development sticks only warn
+- [x] Boot stages as named, timed log lines; boot time to the desktop
+      measured; pauses only when a boot has problems
+- [x] The rescue console: the kernel's console with root's password,
+      offered when a critical service can't start
+- [x] Ctrl+Alt+Del caught by the kernel; the lock screen and login on a
+      secure surface no program can draw on
+- [x] Fault-injection runs for the services and the boot
+
+**Foundation 2: services out of the kernel** ✅
+- [x] `initk` as process 1: service files, dependency order, restart
+      limits, start deadlines, ordered shutdown, the `service` command
+- [x] `netk` (DHCP, the WPA handshake), `accountk` (the account store),
+      `diskk` (which volume is mounted where), `securityk`, `sessionk`,
+      each a service under its own service account
+- [x] Kernel hardening: a second audit of `src/`, CPU topology, program
+      images mapped from the page cache, benchmarks, a sampling profiler,
+      the kernel log kept across boots; exit check passed on the Legion
+      (`bench`, `stress`, `memtest`, `selftest`)
+
+**Recovery from the console** ✅
+- [x] `recover` copies files off a computer that won't start (progress,
+      cancel, free space, skip bad files, verify, resume); `image` copies
+      a dying disk; `du`, `search`, `crashes`, `service log`, `config
+      check/reset`, `memtest`, `selftest`, SMART in `hw disks`,
+      BitLocker detected and named
+- [x] Shell commands for the rest: `disk` (partitions), `date`, `lock`,
+      `eject`, `hw`, `boot`, `nice`, `suspend`, `resume`, polite `kill`,
+      `firewall`, `security`, `volume`, `startup`; help by category
+
+**Stage F: storage** ✅
+- [x] Symbolic and hard links (`SYS_LINK` 85), advisory file locks
+      (`SYS_LOCK` 86)
+- [x] ext4 read (also ext3, ext2) and written through its jbd2 journal,
+      folder indexes kept, volumes grown and merged in Disks, `format
+      --ext4`, `fsck` checks it
+- [x] exFAT written, checked and repaired; FAT12 and FAT16 read and
+      written
+- [x] Encrypted homes (S8): AES-256-XTS (AES-NI when present) under a
+      header with password key slots and a recovery key; ext4 inside;
+      opened by the login, locked at logout; checked on the Legion
+      (about 1.5 s to unlock)
+- [x] The boot stick keeps its boot partitions read-only and offers the
+      rest of its space to keep root's files across boots (K171, checked
+      on the Legion)
+
+**Apps** ✅
+- [x] Kondensar: zip, tar and gzip archives - a library, `/bin/kondensar`
+      and a window app, with Extract and Compress in Files
+- [x] Search, grown up: a saved index in the person's home, refreshed
+      in the background (every 6 hours by default), settings, Ctrl+Space
+      from anywhere, a tray icon with a menu, resizable columns
+- [x] Notepad matured; the Task Manager shows kernel threads and startup
+      impact; shutdown and restart say so on screen
+
+**The laptop's power (step K)** ✅
+- [x] ACPICA 20260930 runs the firmware's AML (vendored unchanged); an
+      embedded-controller driver; `acpi` (tree, read-only `eval`,
+      `events`, `devices`, output into a file); `acpi=noaml`
+- [x] The kernel's power service: battery charge, time left, wear and
+      cycles; warnings at 10 % and 5 %, a clean shutdown at 2 %; the
+      charger; the lid (shuts down, or "Do nothing"); the power button's
+      dialog. A tray icon and flyout, Settings > Power, `battery`.
+      Checked on the Legion (Helium-479)
+- [x] The firmware's thermal sensors (`sensors`, System Monitor's
+      Thermal, Power and Firmware pages); the backlight's levels read,
+      not set
+- [x] MWAIT idle states from `_CST`, Speed Shift (HWP) and the
+      energy-performance hint - only the three registers the owner
+      approved are ever written - power profiles (Power saver, Balanced,
+      Performance; Power saver on battery), `power`
+- [x] Tickless idle: idle processors stop their 1 ms tick (in QEMU from
+      about 1000 timer interrupts a second to 5-140); `nohz=off`
+- [ ] On the Legion: the idle numbers (`power`, the battery's rate),
+      the low-battery warnings
+
+## Next: the platform (order agreed with the owner, December 2026)
+
+1. [ ] **Fonts as files**: the pre-rendered fonts leave the programs and
+       become checked files in `/res/fonts` (in progress)
+2. [ ] **musl**: a full C library with musl's interface kept exactly;
+       its Linux system calls become Kovalen's inside the library, never
+       in the kernel. Threads, clocks, `mmap`, files and sockets real
+3. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
+       standard library linked against Kovalen's musl
+4. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
+       PNG and text)
+5. [ ] **The shared toolkit**: System Monitor's, Search's and Task
+       Manager's look for every app, the apps moved over one by one
+6. [ ] **WordCraft's desktop app**: a Kovalen back end for winit, egui
+       drawn on the processor
+7. [ ] The shell as a user program: later
+
+**Groundwork for video playback** (target: 1080p, decoded on the
+processor), laid during the musl port:
+- [ ] AVX/AVX2 in programs: the kernel saves the full XSAVE state (K215;
+      in progress)
+- [ ] Threads and clocks in musl; a shared-memory frame path in the
+      window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
+      for picture and sound to follow
+- [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and
+      a media player. Hardware decoding needs a GPU driver: far off
 
 ## Interrupts by message on the laptop: what to check
 

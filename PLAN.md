@@ -762,8 +762,10 @@ uses Kovalen daily and the Legion ran out of battery with no warning.
    charging, wear; a tray icon; warnings at 10 % and 5 %, a clean
    shutdown at 2 %), the AC adapter, the lid; then the real backlight
    and the brightness keys.
-   **Step B done in QEMU (December 2026; the Legion is not checked
-   yet):** the kernel's power service (src/drivers/acpi/battery.c, the
+   **Step B done in QEMU and checked on the Legion (December 2026,
+   Helium-479: the battery icon, flyout and `battery`, the lid's "Do
+   nothing" and "Shut down", the power button's dialog; the low-battery
+   warnings not seen there yet):** the kernel's power service (src/drivers/acpi/battery.c, the
    arithmetic and the policy apart in battery_model.c) reads `_BST` and
    `_BIX`/`_BIF` of every present PNP0C0A, `_PSR` of every ACPI0003 and
    `_LID` of PNP0C0D, again on their Notify, on EC queries and on a poll
@@ -921,7 +923,9 @@ uses Kovalen daily and the Legion ran out of battery with no warning.
    encrypted homes locked and their key wiped), for security: a sleeping
    machine keeps the key in memory. Sleep/suspend and resume are not
    planned.
-5. *Finish persistence: installing apps* ("After Stage F", items 2-4):
+5. *Finish persistence: installing apps* ("After Stage F", items 2-4;
+   the owner moved the platform work - fonts, musl, Rust, the toolkit -
+   ahead of it, December 2026):
    `NAME.kapp` packages (Kondensar's library packs and checks them),
    `install` by root only, installed in one step, every file hashed and
    checked before it runs; the Applications menu; removing an app.
@@ -947,9 +951,17 @@ Later, each its own stage: app sandboxing using the manifests' rights
 (K5), finer scheduler locking (K4), encryption and verified boot (S8,
 S9) moved into the v0.3 Foundation.)
 
-**Rust apps (owner's decision, December 2026).** Kovalen will run Rust
-programs built for it from source, through **its own Rust target**, not
-through Linux compatibility. Most new desktop software is written in
+**Rust apps (owner's decision, December 2026; the road changed the same
+month - see "The order agreed with the owner" above).** Kovalen will run
+existing Rust programs, rebuilt from source; Kovalen itself stays in C.
+**The road now:** once musl is ported, Rust's stock
+`x86_64-unknown-linux-musl` standard library is linked on a PC against
+Kovalen's musl (musl's Linux calls become Kovalen's inside the C
+library, never in the kernel), and the result is marked as a Kovalen
+program. That reuses the musl work instead of writing a Rust target
+first. The steps below were the first plan and stay as the reference: an
+own target (`x86_64-unknown-kovalen`) may still come later, and the
+Redox survey is still worth doing. Most new desktop software is written in
 Rust, and the first goal is WordCraft (github.com/storytold/wordcraft,
 MIT/Apache-2.0): a word processor that reads and writes .docx, built in
 layers whose user interface (egui) can be swapped and whose page
