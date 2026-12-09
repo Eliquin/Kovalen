@@ -1199,9 +1199,12 @@ processor), laid during the musl port:
 
 **Later: apps from strangers** (after TLS, the toolkit and per-app
 rights; PLAN.md "Apps from strangers"):
-- [ ] Signed apps: the owner's offline Kovalen root key signs developer
-      certificates, developers sign their `.kapp`, the system checks both
-      and a revocation list before installing
+- [ ] Signed apps: the owner's offline Kovalen root key (on a hardware
+      key) signs an intermediate key, which signs short-lived developer
+      certificates; developers sign their `.kapp`, the store
+      counter-signs and time-stamps it; the system checks the chain, the
+      time and an expiring revocation list before installing; updates
+      follow The Update Framework (no rollback, no frozen catalogue)
 - [ ] Per-app rights (network, sound, files outside the app's data)
 - [ ] The App Store: Library grid, app pages, Downloads with progress
       and a queue, updates; the owner's web page for developer sign-up,

@@ -1339,6 +1339,33 @@ trusted because the person installing it trusts whoever gave it to them
 6. *The server side* (the owner's web page): developer registration,
    certificate signing (offline, by the owner), app submission and
    review, the catalogue and the revocation list over HTTPS.
+7. *Refinements (owner's decision, December 2026), so the scheme holds
+   up in practice:*
+   - **The root key is used rarely.** It lives on a hardware key
+     (YubiKey or Nitrokey), with a second hardware key and a paper
+     backup kept apart. It signs only an **intermediate key** (valid
+     about two years), which signs developer certificates; a leaked
+     intermediate is revoked and replaced without touching the root
+     built into every release. Both are offline: the store server never
+     holds either.
+   - **Short-lived developer certificates** (one year, renewed), so a
+     forgotten leaked key expires on its own.
+   - **Signatures carry their time**, stamped by the store at
+     submission; the check is "was the certificate valid when it
+     signed", so apps don't stop installing when a certificate expires.
+   - **The revocation list has an expiry date**: each release ships the
+     latest, the store refreshes it before every install, and an old
+     list (a machine long offline) means a warning before installing.
+   - **Updates follow The Update Framework (TUF)** rather than our own
+     invention: versions only go up (no rollback to an older, vulnerable
+     version), the catalogue is signed with its own expiry date (a
+     server can't freeze a machine on old versions), keys have separate
+     roles (root, catalogue, timestamp, store) and limits.
+   - **Two signatures for the store**: the developer's and the store's
+     counter-signature; a stolen key of either alone publishes nothing.
+   - **The owner's side**: reviews take time per app; developers'
+     personal data on the web page falls under the GDPR; liability and
+     payments need deciding before the store opens to the public.
 Needs first: TLS (v0.5), the toolkit, per-app rights. A design review
 of the key handling before any key is made.
 **Recovery hardened after an outside review (December 2026).** An
