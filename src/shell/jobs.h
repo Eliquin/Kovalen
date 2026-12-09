@@ -13,6 +13,10 @@ void cmd_security(const char *args);
 void cmd_volume(const char *args);
 void cmd_startup(const char *args);
 void cmd_kondensar(const char *args);
+/* Installed apps: Kondensar's program does the work (security/apps.h). */
+void cmd_install(const char *args);
+void cmd_uninstall(const char *args);
+void cmd_apps(const char *args);
 void cmd_search(const char *args);
 void cmd_desktop(const char *args);
 void cmd_config(const char *args);

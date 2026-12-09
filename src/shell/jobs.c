@@ -33,6 +33,7 @@
 #include "session/session.h"
 #include "proc/terminal.h"
 #include "security/security.h"
+#include "security/apps.h"
 #include "proc/signal.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
@@ -179,6 +180,11 @@ void cmd_run(const char *args)
         kprintf("run: there is no program '%s' ('programs' lists them)\n", words[0]);
         return;
     }
+    char why[160];
+    if (err == -EUNTRUSTED && apps_refusal(words[0], why, sizeof why)) {
+        kprintf("run: can't start '%s': %s\n", words[0], why);
+        return;
+    }
     if (err < 0) {
         kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
         return;
@@ -258,6 +264,24 @@ void cmd_security(const char *args) { run_named("security", args); }
 void cmd_volume(const char *args)   { run_named("volume", args); }
 void cmd_startup(const char *args)  { run_named("startup", args); }
 void cmd_kondensar(const char *args) { run_named("kondensar", args); }
+
+/* `install FILE.kapp`, `uninstall NAME`, `apps`: Kondensar's program,
+ * which reads the package with its library (user/programs/kondensar/
+ * install.c); the kernel decides (root only; security/apps.c). */
+static void run_kapp(const char *command, const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    if ((size_t)ksnprintf(line, sizeof line, "%s %s", command, args != NULL ? args : "") >=
+        sizeof line) {
+        kprintf("%s: the line is too long\n", command);
+        return;
+    }
+    run_named("kondensar", line);
+}
+
+void cmd_install(const char *args)   { run_kapp("install", args); }
+void cmd_uninstall(const char *args) { run_kapp("uninstall", args); }
+void cmd_apps(const char *args)      { (void)args; run_kapp("apps", ""); }
 
 /* `search WORDS`: the Search app's own index and rules, printed. */
 void cmd_search(const char *args)

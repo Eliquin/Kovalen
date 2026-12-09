@@ -788,6 +788,33 @@ host-tests: font-host-test
 # (tests/run-tests.sh; src/proc/kondensar_test.c).
 test-plain test-iommu test-one: build/kondensar-archives/.made
 
+# --- sample apps ---------------------------------------------------------------
+# Apps are not system programs: they are never boot modules (the boot
+# entry is full, K216) and never in /bin. The sample app (apps/hello-
+# window) is built like a program and packed with hostile packages into
+# build/kapps (tests/make-kapps.py); the QEMU runs put them on their
+# host-made disk (Kovalen/kapp), where `install` is tested
+# (src/proc/kondensar_test.c, tests/gpt-stick-test.sh).
+SAMPLE_APPS := hello-window
+build/apps/%.o: apps/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (app)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+build/apps/hello-window/hello-window: $(patsubst apps/%.c,build/apps/%.o,$(wildcard apps/hello-window/*.c)) \
+                                      $(USER_CRT0) $(USER_LIB) user/user.ld
+	@echo "  LD   $@ (app)"
+	@ld $(USER_LDFLAGS) $(USER_CRT0) $(filter build/apps/%.o,$^) $(USER_LIB) -o $@.full
+	@strip --strip-debug -o $@ $@.full
+build/kapps/.made: tests/make-kapps.py build/apps/hello-window/hello-window \
+                   $(wildcard apps/hello-window/*) res/shapes.bmp
+	@echo "  KAPP build/kapps"
+	@python3 tests/make-kapps.py build/kapps build/apps/hello-window/hello-window \
+	    apps/hello-window res/shapes.bmp
+	@touch $@
+.PHONY: kapps
+kapps: build/kapps/.made
+test-plain test-iommu test-one: build/kapps/.made
+
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
 # with the sanitizers. make test runs each target for a few seconds;
