@@ -1382,6 +1382,9 @@ app is the first one installed this way.
   KTESTs `apps_` (parser, hash rule, install/update/uninstall, power
   cuts, the end-to-end run with refusals); `make test-gpt-stick` installs
   an app on a stick, restarts, changes it, restarts. Debt K223-K228.
+- *On the Legion* (Helium-513, December 2026, the owner): `hello-window.kapp`
+  installed and run, its window shown. Still to see there: the Start
+  menu entry, the update with `hello-window-2.kapp`, `uninstall`.
 
 **Apps from strangers: signed apps and an app store (owner's decision,
 December 2026; a later stage, after TLS in v0.5).** Today a `.kapp` is

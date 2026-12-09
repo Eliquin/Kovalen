@@ -1133,7 +1133,8 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 - [x] Installing apps (K13): `install NAME.kapp` by root into the kept
       files, each app's folder hashed and checked by the kernel at every
       start of its program ("install it again" when changed),
-      `uninstall`, `apps`, the Start menu, *Install* in Files
+      `uninstall`, `apps`, the Start menu, *Install* in Files; installed
+      and run on the Legion (Helium-513)
 
 **Apps** ✅
 - [x] Kondensar: zip, tar and gzip archives - a library, `/bin/kondensar`
