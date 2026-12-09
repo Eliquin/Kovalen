@@ -129,6 +129,13 @@ struct block_device {
                                          * the boot partitions (bootdisk.c) */
     bool     claimed;                   /* whole disks: being changed by the
                                          * disk manager (block_claim)       */
+    bool     stacked;                   /* whole disks: its driver writes to
+                                         * another device THROUGH this cache
+                                         * (an encrypted volume). Its dirty
+                                         * blocks are never written back to
+                                         * make room for a plain disk's: that
+                                         * write would come back into the
+                                         * cache from inside the driver     */
 };
 
 /* Set up the cache and start the flusher thread. Needs the scheduler. */

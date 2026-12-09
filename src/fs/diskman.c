@@ -378,13 +378,24 @@ static void describe_locked(struct block_device *disk, struct disk_layout *l,
     }
     info->partition_count = (uint32_t)n;
 
+    /* The free spaces, MiB-aligned. On the stick Kovalen started from,
+     * only what lies after its boot partitions (the image's tail ends
+     * mid-MiB, so the gap after the last one starts among them): the
+     * jobs refuse anything else (touches_boot), so it isn't offered. */
     struct pt_gap gaps[DISK_GAP_MAX];
-    size_t g = ptable_gaps(t, gaps, DISK_GAP_MAX);
+    size_t g = ptable_gaps(t, gaps, DISK_GAP_MAX), kept = 0;
+    uint64_t from = (disk->boot_end + PT_ALIGN - 1) / PT_ALIGN * PT_ALIGN;
     for (size_t i = 0; i < g; i++) {
-        l->gaps[i].start = gaps[i].start;
-        l->gaps[i].sectors = gaps[i].sectors;
+        uint64_t start = gaps[i].start, end = gaps[i].start + gaps[i].sectors;
+        if (start < from)
+            start = from;
+        if (end <= start || end - start < PT_ALIGN)
+            continue;
+        l->gaps[kept].start = start;
+        l->gaps[kept].sectors = end - start;
+        kept++;
     }
-    info->gap_count = (uint32_t)g;
+    info->gap_count = (uint32_t)kept;
     ptable_free(t);
 }
 

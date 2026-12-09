@@ -1010,8 +1010,10 @@ int main(int argc, char **argv)
         if (!told_ready && frames_shown) {
             /* The first desktop of this login (not one started again
              * after a crash) starts the person's startup apps. */
-            if (login_ready() == LOGIN_READY_FIRST)
+            if (login_ready() == LOGIN_READY_FIRST) {
                 startup_apps_run(true, STARTUP_IMPACT_WINDOW_MS);
+                keep_files_offer();
+            }
             told_ready = true;
             boot_warning_once();
         }

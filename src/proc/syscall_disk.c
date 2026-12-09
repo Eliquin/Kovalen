@@ -9,11 +9,15 @@
  * labels). Changing (START, CANCEL) is for root alone, checked by
  * diskman_start / diskman_cancel with the caller's credentials - so the
  * rule holds for any way into the disk manager, not only this one.
+ * The DISK_KEEP_* calls (session/keepfiles.h) likewise: KEEP_INFO for
+ * anyone, the rest root's, checked there.
  */
 #include "proc/syscall_disk.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "fs/diskman.h"
+#include "session/keepfiles.h"
+#include "lib/sha256.h"            /* secure_zero */
 #include "block/block.h"
 #include "abi/disk.h"
 #include "lib/errno.h"
@@ -115,6 +119,35 @@ static int64_t disk_start(uint64_t a, const struct cred *who)
     return result;
 }
 
+static int64_t keep_start(uint64_t a, const struct cred *who)
+{
+    if (!user_range_ok(a, sizeof(struct disk_keep_request)))
+        return -EFAULT;
+    struct disk_keep_request *req = kmalloc(sizeof *req);
+    if (req == NULL)
+        return -ENOMEM;
+    int err = copy_from_user(req, (const void *)a, sizeof *req) < 0 ? -EFAULT
+            : keepfiles_start(req, who);
+    secure_zero(req, sizeof *req);
+    kfree(req);
+    return err;
+}
+
+static int64_t keep_status(uint64_t a, const struct cred *who)
+{
+    if (!user_range_ok(a, sizeof(struct disk_keep_status)))
+        return -EFAULT;
+    struct disk_keep_status *out = kmalloc(sizeof *out);
+    if (out == NULL)
+        return -ENOMEM;
+    int err = keepfiles_status(out, who);
+    if (err == 0 && copy_to_user((void *)a, out, sizeof *out) < 0)
+        err = -EFAULT;
+    secure_zero(out, sizeof *out);
+    kfree(out);
+    return err;
+}
+
 int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
     if (a4 != 0 || a5 != 0)
@@ -156,6 +189,29 @@ int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
             return -EINVAL;
         diskman_refresh();
         return 0;
+    case DISK_KEEP_INFO: {
+        if (b > 1 || !user_range_ok(a, sizeof(struct disk_keep_info)))
+            return b > 1 ? -EINVAL : -EFAULT;
+        struct disk_keep_info *info = kmalloc(sizeof *info);
+        if (info == NULL)
+            return -ENOMEM;
+        keepfiles_info(info, &me, b == 1);
+        int err = copy_to_user((void *)a, info, sizeof *info) < 0 ? -EFAULT : 0;
+        kfree(info);
+        return err;
+    }
+    case DISK_KEEP_CHOOSE:
+        if (b != 0)
+            return -EINVAL;
+        return keepfiles_choose((uint32_t)a, &me);
+    case DISK_KEEP_START:
+        if (b != 0)
+            return -EINVAL;
+        return keep_start(a, &me);
+    case DISK_KEEP_STATUS:
+        if (b != 0)
+            return -EINVAL;
+        return keep_status(a, &me);
     default:
         return -EINVAL;
     }

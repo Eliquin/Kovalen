@@ -407,6 +407,15 @@ static inline int disk_refresh(void)
  * Returns how many disks there are. */
 static inline long disk_io(struct disk_io *out, size_t max)
 { return syscall3(SYS_DISK, DISK_IO, out, max); }
+/* Keeping files on the boot stick (abi/disk.h, DISK_KEEP_*). */
+static inline int disk_keep_info(struct disk_keep_info *out, bool at_login)
+{ return (int)syscall3(SYS_DISK, DISK_KEEP_INFO, out, at_login ? 1 : 0); }
+static inline int disk_keep_choose(uint32_t choice)
+{ return (int)syscall3(SYS_DISK, DISK_KEEP_CHOOSE, choice, 0); }
+static inline int disk_keep_start(struct disk_keep_request *req)
+{ return (int)syscall3(SYS_DISK, DISK_KEEP_START, req, 0); }
+static inline int disk_keep_status(struct disk_keep_status *out)
+{ return (int)syscall3(SYS_DISK, DISK_KEEP_STATUS, out, 0); }
 
 /* ---------------------------------------------------------------------------
  * Statistics for a task manager (abi/stats.h): where the memory is, the

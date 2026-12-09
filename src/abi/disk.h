@@ -12,6 +12,10 @@
  *   DISK_CANCEL   uint64_t job id              0                      0
  *   DISK_REFRESH  0                            0                      0
  *   DISK_IO       struct disk_io *out          max entries            how many disks
+ *   DISK_KEEP_INFO   struct disk_keep_info *out  1: asked at root's login 0
+ *   DISK_KEEP_CHOOSE DISK_KEEP_NOT_NOW / _NEVER / _ASK_AGAIN  0       0
+ *   DISK_KEEP_START  struct disk_keep_request *req  0                0
+ *   DISK_KEEP_STATUS struct disk_keep_status *out   0                0
  *
  * LOOKING (anyone)
  * The kernel keeps a DESCRIPTION of every disk: its partition table, the
@@ -45,6 +49,17 @@
  * worker before it writes a single sector, against the disk as it is at
  * that moment - a refusal is then the job's result, with the reason in
  * its `message`. When DISK_START itself refuses, req->reply says why.
+ *
+ * KEEPING FILES ON THE BOOT STICK (session/keepfiles.h)
+ * The four DISK_KEEP_* calls are the "Keep your files on this stick?"
+ * offer: an encrypted space (`homes setup`) in a new partition after the
+ * boot partitions of the stick Kovalen started from - that stick only,
+ * which the KERNEL picks (block/bootdisk.c); no call names a disk.
+ * KEEP_INFO (anyone) says whether it can be offered and why not. The
+ * rest is root's (-EPERM): CHOOSE records "not now" (this boot) or "don't
+ * ask again" (on the stick itself), START begins the setup in the
+ * background with root's password (checked first: -EACCES), STATUS
+ * follows it and hands over the recovery key ONCE, at its end.
  *
  * SAFETY RULES (fs/diskman.c enforces them; the app only mirrors them)
  *  - A read-only disk (nvme=rw / usbdisk=rw missing, write-protected) is
@@ -86,6 +101,10 @@
 #define DISK_CANCEL   5u
 #define DISK_REFRESH  6u
 #define DISK_IO       7u
+#define DISK_KEEP_INFO   8u
+#define DISK_KEEP_CHOOSE 9u
+#define DISK_KEEP_START  10u
+#define DISK_KEEP_STATUS 11u
 
 #define DISK_NAME_MAX   16
 #define DISK_PART_MAX   32          /* partitions described per disk         */
@@ -303,5 +322,74 @@ struct disk_job {
 #define DISK_MBR_NTFS_EXFAT 0x07u
 #define DISK_MBR_LINUX      0x83u
 #define DISK_MBR_EFI        0xEFu
+
+
+/* ------------------------------------------- keeping files on the stick -- */
+
+/* disk_keep_info.state */
+#define DISK_KEEP_NONE      0u      /* not possible here: `why` says why     */
+#define DISK_KEEP_FREE      1u      /* free space after the boot partitions  */
+#define DISK_KEEP_EXISTING  2u      /* a partition is there, not set up: it
+                                     * can be used (it is erased)            */
+#define DISK_KEEP_DONE      3u      /* the encrypted homes exist already     */
+
+/* disk_keep_info.flags */
+#define DISK_KEEP_ASK         (1u << 0) /* offer it now: root's login, and
+                                         * neither "not now" this boot nor
+                                         * "don't ask again"                */
+#define DISK_KEEP_DECLINED    (1u << 1) /* "don't ask again" is on the stick */
+#define DISK_KEEP_READ_ONLY   (1u << 2) /* the stick can't be written now:
+                                         * `why` says what to do            */
+#define DISK_KEEP_UNFINISHED  (1u << 3) /* EXISTING: Kovalen made it, and the
+                                         * setup was cut (a power cut)       */
+#define DISK_KEEP_RUNNING     (1u << 4) /* a setup is running                */
+#define DISK_KEEP_IN_USE      (1u << 5) /* EXISTING: mounted or in use       */
+
+struct disk_keep_info {
+    uint32_t state;                 /* DISK_KEEP_NONE ...                     */
+    uint32_t flags;                 /* DISK_KEEP_ASK ...                      */
+    char     disk[DISK_NAME_MAX];   /* the boot stick ("usb0"), or ""        */
+    char     device[DISK_NAME_MAX]; /* EXISTING: the partition; DONE: where  */
+    uint64_t disk_sectors;
+    uint64_t free_start;            /* FREE: the space after the boot        */
+    uint64_t free_sectors;          /*   partitions (whole MiB)              */
+    uint64_t min_sectors;           /* the smallest size offered             */
+    uint64_t existing_sectors;      /* EXISTING                              */
+    char     existing_what[48];     /* EXISTING: "FAT32 \"DATA\"", ...       */
+    char     why[160];              /* NONE: why not; READ_ONLY: what to do  */
+};
+
+/* DISK_KEEP_CHOOSE */
+#define DISK_KEEP_NOT_NOW    1u     /* not at this boot's logins again       */
+#define DISK_KEEP_NEVER      2u     /* "don't ask again": kept on the stick  */
+#define DISK_KEEP_ASK_AGAIN  3u     /* forget "don't ask again"              */
+
+struct disk_keep_request {
+    uint64_t sectors;               /* FREE: the size (whole MiB), 0 = all   */
+    uint32_t use_existing;          /* 1: the EXISTING partition instead     */
+    uint32_t reserved;
+    char     password[132];         /* root's password (wiped by the kernel's
+                                     * copy at once; wipe yours)            */
+};
+
+/* disk_keep_status.state */
+#define DISK_KEEP_IDLE      0u
+#define DISK_KEEP_WORKING   1u
+#define DISK_KEEP_FINISHED  2u      /* result 0: recovery_key holds the key
+                                     * (this one time)                     */
+#define DISK_KEEP_FAILED    3u      /* result < 0, message says what        */
+
+struct disk_keep_status {
+    uint32_t state;
+    int32_t  result;
+    uint32_t step;                  /* 1 the partition, 2 the encrypted
+                                     * volume, 3 done                       */
+    uint32_t moved;                 /* 1: /home is on the new volume now;
+                                     * 0: it moves there at the next login  */
+    char     device[DISK_NAME_MAX]; /* the partition                        */
+    char     phase[128];            /* what it is doing now                 */
+    char     message[256];          /* at the end: the outcome in words      */
+    char     recovery_key[48];      /* FINISHED, read once; then ""          */
+};
 
 #endif

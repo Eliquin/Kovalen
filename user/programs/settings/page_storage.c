@@ -22,6 +22,14 @@
  * first scan shows a spinner; after that the numbers are refreshed every
  * REFRESH_MS while the page is shown, without one.
  *
+ * KEEPING FILES ON THIS STICK
+ * First on the page: whether the USB stick Kovalen started from can keep
+ * the files, settings and accounts across restarts (an encrypted space
+ * in a partition after its boot partitions: abi/disk.h, DISK_KEEP_*). The
+ * button starts `keepfiles`, the same window root's login offers; "Ask at
+ * login again" takes back "Don't ask again". Asked when the page opens and
+ * whenever the volumes are looked at again (a cheap call).
+ *
  * DISKS
  * Volumes are what is ON the disks. The disks themselves - partitions,
  * formatting, checking - are the Disks app's: "Open Disks" starts it.
@@ -31,7 +39,7 @@
 #define MAX_VOLUMES 12
 #define REFRESH_MS  3000
 
-enum { ID_DISKS = 1 };
+enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN };
 
 struct volume {
     char           path[FILE_PATH_MAX];
@@ -47,6 +55,8 @@ static int scan_dir = -1;           /* "/" being read, or -1               */
 static bool scan_root_done;         /* "/" itself asked                    */
 static bool scan_running;
 static uint64_t next_scan;          /* when to refresh                     */
+static struct disk_keep_info keep;  /* the boot stick (DISK_KEEP_INFO)     */
+static bool keep_known, keep_root;
 
 static bool same_volume(const struct fs_info *a, const struct fs_info *b)
 {
@@ -84,10 +94,23 @@ static void add(const char *path)
     v->info = info;
 }
 
+static void keep_look(void)
+{
+    struct disk_keep_info now;
+    memset(&now, 0, sizeof now);
+    bool known = disk_keep_info(&now, false) == 0;
+    if (known != keep_known || memcmp(&now, &keep, sizeof now) != 0) {
+        keep = now;
+        keep_known = known;
+        app_redraw();
+    }
+}
+
 static void scan_start(void)
 {
     if (scan_running)
         return;
+    keep_look();
     scan_running = true;
     scan_count = 0;
     scan_root_done = false;
@@ -147,6 +170,8 @@ static uint64_t work(uint64_t now)
 
 static void enter(void)
 {
+    struct account_entry me;
+    keep_root = identity(&me) == 0 && me.uid == 0;
     scan_start();
 }
 
@@ -179,10 +204,80 @@ static const char *describe(const struct volume *v)
     return "A volume";
 }
 
+/* The section about keeping files on the boot stick; returns the y below. */
+static int32_t draw_keep(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+{
+    if (!keep_known)
+        return y;
+    y = draw_heading(s, x, y, w, "Keep files on this stick");
+    char line[200], detail[200], size_text[32];
+    const char *button = NULL;
+    switch (keep.state) {
+    case DISK_KEEP_FREE:
+        format_size(keep.free_sectors * 512, size_text, sizeof size_text);
+        snprintf(line, sizeof line, "Not kept: everything is gone when Kovalen restarts");
+        snprintf(detail, sizeof detail, "%s free on %s after Kovalen's own partitions, for "
+                 "an encrypted space", size_text, keep.disk);
+        button = "Set up...";
+        break;
+    case DISK_KEEP_EXISTING:
+        format_size(keep.existing_sectors * 512, size_text, sizeof size_text);
+        snprintf(line, sizeof line, "%s", (keep.flags & DISK_KEEP_UNFINISHED)
+                 ? "A setup was cut short" : "Not kept: everything is gone when Kovalen restarts");
+        snprintf(detail, sizeof detail, "Use the existing partition: %s (%s, %s)", keep.device,
+                 size_text, keep.existing_what);
+        button = (keep.flags & DISK_KEEP_UNFINISHED) ? "Finish..." : "Use it...";
+        break;
+    case DISK_KEEP_DONE:
+        snprintf(line, sizeof line, "Kept: files, settings and accounts stay on this stick");
+        snprintf(detail, sizeof detail, "%s", keep.why);
+        break;
+    default:
+        snprintf(line, sizeof line, "Files can't be kept on a stick here");
+        snprintf(detail, sizeof detail, "%s", keep.why);
+        break;
+    }
+    if ((keep.flags & DISK_KEEP_READ_ONLY) && button != NULL) {
+        snprintf(detail, sizeof detail, "%s", keep.why);
+        button = NULL;
+    }
+    if (keep.flags & DISK_KEEP_RUNNING)
+        button = "Show...";
+    bool ask_again = button != NULL && (keep.flags & DISK_KEEP_DECLINED);
+    int32_t bw = button != NULL ? button_width(button) : 0;
+    int32_t text_w = w - 2 * CARD_PAD - (bw > 0 ? bw + CARD_PAD : 0);
+    int32_t detail_h = gfx_text_wrapped_height(fonts.small, detail, text_w);
+    int32_t h = 34 + detail_h + 14 + (ask_again ? 40 : 0);
+    if (h < 60)
+        h = 60;
+    struct gfx_rect card = gfx_rect_make(x, y, w, h);
+    draw_card(s, card);
+    gfx_draw_text_fit(s, fonts.normal, x + CARD_PAD, y + 12, line, text_w, COLOR_TEXT);
+    gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + CARD_PAD, y + 31, text_w, detail_h),
+                          detail, GFX_ALIGN_LEFT, COLOR_TEXT_3);
+    if (button != NULL)
+        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H), ID_KEEP,
+                  0, button, BUTTON_NORMAL, keep_root && !wm_standalone());
+    if (ask_again) {
+        int32_t aw = button_width("Ask at login again");
+        gfx_draw_text_fit(s, fonts.small, x + CARD_PAD, y + h - 32,
+                          "Root's login doesn't offer it (\"Don't ask again\")",
+                          w - 3 * CARD_PAD - aw, COLOR_TEXT_3);
+        ui_button(s, gfx_rect_make(x + w - CARD_PAD - aw, y + h - 40, aw, LOOK_BUTTON_H),
+                  ID_KEEP_ASK_AGAIN, 0, "Ask at login again", BUTTON_NORMAL, keep_root);
+    }
+    anchor_add("Keep files on this stick", card);
+    y += card.h + GAP_AFTER_CARD;
+    if (!keep_root && button != NULL)
+        y = draw_note(s, x, y, w, "Only root can set this up.");
+    return y + GAP_SECTION;
+}
+
 static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 {
     int32_t x = area.x, w = area.w, y = area.y;
 
+    y = draw_keep(s, x, y, w);
     y = draw_heading(s, x, y, w, "Volumes");
     if (!scanned) {
         /* The first scan: a spinner until every folder has answered. */
@@ -273,13 +368,25 @@ static void activate(int id, int value)
     (void)value;
     if (id == ID_DISKS && app_launch("disks"))
         app_toast(false, "Disks is starting in a window of its own.");
+    if (id == ID_KEEP && app_launch("keepfiles"))
+        app_toast(false, "Keep your files: a window of its own is opening.");
+    if (id == ID_KEEP_ASK_AGAIN) {
+        int err = disk_keep_choose(DISK_KEEP_ASK_AGAIN);
+        if (err < 0)
+            app_toast(true, "Can't note that on the stick: %s.", error_name(err));
+        else
+            app_toast(false, "Root's next login offers it again.");
+        keep_look();
+    }
     app_redraw();
 }
 
 const struct page page_storage = {
     .name = "Storage",
     .key = "storage",
-    .keywords = "Volumes|Free space=Volumes|FAT32=Volumes|df=Volumes|"
+    .keywords = "Keep files on this stick|Persistence=Keep files on this stick|"
+                "Encrypted homes=Keep files on this stick|Keep files=Keep files on this stick|"
+                "Volumes|Free space=Volumes|FAT32=Volumes|df=Volumes|"
                 "Memory disk=Volumes|tmp=Volumes|Open Disks|Partitions=Open Disks|"
                 "Format=Open Disks|Disks=Open Disks",
     .icon = ICON_STORAGE,

@@ -624,7 +624,10 @@ test: test-boot-menu
 
 # A stick written from the ISO (dd) gets a partition after its boot
 # partitions, which stay untouched, and still starts by UEFI and by a BIOS
-# (tests/gpt-stick-test.sh; PLAN.md "After Stage F", item 1).
+# (tests/gpt-stick-test.sh; PLAN.md "After Stage F", item 1). Then root's
+# first login offers to keep the files there: Not now, Don't ask again,
+# Set up, and a file kept across restarts (step 2). PARTS=step1 or
+# PARTS=keep runs one half.
 test-gpt-stick: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-boot-menu)
 	tests/gpt-stick-test.sh
 test: test-gpt-stick

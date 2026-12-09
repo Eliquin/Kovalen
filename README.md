@@ -1338,7 +1338,7 @@ with three partitions, and room for 49 more:
   196-8387       usb0p2 "EFI boot partition"  FAT, 4 MiB: shim, Limine, MokManager
   8388-...       usb0p3 "Gap1"                ISO 9660 (the rest: kernel, programs)
   ... image end  the GPT's backup (at the end of the IMAGE, not of the stick)
-  after it       free: about 28 MiB in, to the stick's end
+  after it       free: from the next whole MiB (about 30 MiB in) to the stick's end
 ```
 
 So `disk create usb0 1G raw` (with `usbdisk=rw`) makes a partition in the
@@ -1348,6 +1348,27 @@ moves the GPT's backup to the stick's real end, as `sgdisk -e` would
 partitions, the boot code and Limine's stages stay as they were). As a
 CD/DVD image (VMware, a burned disc) the same file boots through El Torito
 as before.
+
+**Keeping your files on the stick.** At root's first login on a stick
+written from the ISO, right after the new password, a window offers:
+*Keep your files on this stick?* It shows the free space after the boot
+partitions and a size (all of it by default, at least 256 MiB). *Set up*
+asks for root's password once more, makes partition 4 ("Kovalen homes")
+in that space with the disk manager and runs the same setup as `homes
+setup` on it, then shows the recovery key once - write it down. *Not now*
+asks again at the next start; *Don't ask again* is kept on the stick
+itself (one sector near its end, outside every partition; flashing the
+ISO again forgets it). Settings > Storage > *Keep files on this stick*
+starts the same setup later, finishes one a power cut stopped, uses an
+existing partition after the boot partitions, or turns the question
+back on. At the console: `homes stick`, `homes stick setup all`, `homes
+stick existing`, `homes stick ask-again`. It is never offered on a CD,
+an old MBR stick, in the rescue console, when the homes are encrypted
+already, when the free space is too small, or when the stick can't be
+written (start *Kovalen (allow writing to USB disks)* for it). Only the
+stick Kovalen started from is ever touched, never another USB disk or
+the NVMe SSD. Use the same menu entry afterwards: started without it,
+the stick is read-only and so are the kept files.
 
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue

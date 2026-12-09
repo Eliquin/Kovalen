@@ -238,9 +238,13 @@ static struct cache_block *get_block(struct block_device *disk, uint64_t index,
         if (block_count < max_blocks)
             victim = new_block();
         if (victim == NULL) {
+            /* Not a dirty block of an encrypted volume for a plain disk's
+             * room: that disk may be the one under the volume, asked from
+             * inside the volume's own write (crypt_write -> block_write ->
+             * here), and writing it back would enter that write again. */
             for (struct list_node *n = lru.prev; n != &lru; n = n->prev) {
                 struct cache_block *c = list_entry(n, struct cache_block, lru_node);
-                if (c->users == 0) {
+                if (c->users == 0 && !(c->dirty && c->disk->stacked && !disk->stacked)) {
                     victim = c;
                     break;
                 }

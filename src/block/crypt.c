@@ -374,6 +374,7 @@ static int open_with(struct block_device *under, const struct header *h, int cur
     v->dev.ops = &crypt_ops;
     v->dev.driver_data = v;
     v->dev.ejected = true;              /* mounted by whoever opened it */
+    v->dev.stacked = true;              /* writes go through the cache to `under` */
     /* Our own reference, by name (the caller's may be gone first). */
     struct block_device *held = block_get(under->name);
     if (held != under) {

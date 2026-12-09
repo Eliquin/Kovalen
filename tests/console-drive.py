@@ -10,6 +10,9 @@ the serial log. SCRIPT has one step per line:
     expect TEXT     wait until TEXT appears in the log after the point the
                     last `expect` matched (so a prompt seen twice is waited
                     for twice), then continue after it
+    menu            wait until Limine's boot menu counts down (its screen
+                    is drawn with escape codes, so `expect` can't see it
+                    under UEFI); the keys after it choose an entry
     type TEXT       type TEXT and Enter (TEXT may be empty)
     key NAME        press one key or chord (a QEMU sendkey name, such as
                     esc or ctrl-alt-delete)
@@ -22,6 +25,7 @@ the serial log. SCRIPT has one step per line:
 Exit status 0 when every step is done; 1 and the step that timed out
 otherwise (TIMEOUT seconds per `expect`, default 120).
 """
+import re
 import socket
 import sys
 import time
@@ -99,6 +103,13 @@ def main():
                     print('console-drive: step %d: no "%s" within %ds' % (number, text, timeout))
                     return 1
                 time.sleep(0.5)
+        elif word == 'menu':
+            end = time.time() + timeout
+            while 'Booting automatically' not in re.sub(r'\x1b\[[0-9;=?]*[a-zA-Z]', '', log_text()):
+                if time.time() > end:
+                    print('console-drive: step %d: no boot menu within %ds' % (number, timeout))
+                    return 1
+                time.sleep(0.05)
         elif word == 'type':
             for c in text:
                 monitor.sendall(('sendkey %s\n' % key_of(c)).encode())

@@ -642,8 +642,10 @@ static int console_login(void)
     session_user(name, sizeof name, NULL);
     kprintf("Welcome, %s. Type 'help' to see what you can do; 'logout' when you are done.\n\n",
             name);
-    if (strcmp(name, "root") == 0)
+    if (strcmp(name, "root") == 0) {
         shell_recovery_key_reminder();
+        shell_keepfiles_hint();
+    }
     return console_shell();
 }
 

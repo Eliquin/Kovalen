@@ -13,6 +13,10 @@
  *
  * Also once per login: root's password is still the recovery key of the
  * encrypted homes (session/vault.h) - change it.
+ *
+ * And at root's first desktop of a login: "Keep your files on this
+ * stick?" (keep_files_offer): `keepfiles --login` asks the kernel whether
+ * to offer it (abi/disk.h, DISK_KEEP_ASK) and opens its window only then.
  */
 #include "desktop.h"
 
@@ -61,4 +65,14 @@ void boot_warning_once(void)
         identity(&me) == 0 && me.uid == 0)
         notify("Change root's password", "It is still the recovery key. Settings > Users > "
                "Change Password, or passwd.", "info");
+}
+
+void keep_files_offer(void)
+{
+    struct account_entry me;
+    if (identity(&me) < 0 || me.uid != 0)
+        return;
+    /* It asks the kernel, which logs the answer, and opens its window
+     * only when there is something to offer; otherwise it just ends. */
+    program_launch("keepfiles --login");
 }
