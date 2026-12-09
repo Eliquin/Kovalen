@@ -22,21 +22,28 @@
 # Last, the changed stick is started again by UEFI and by a BIOS, on `pc`
 # and on `q35`: each must reach the console and see partition 4.
 #
-# KEEPING FILES (step 2, session/keepfiles.h): a second stick, its first
-# entry "usbdisk=rw" (the desktop), its second "console usbdisk=rw", next
-# to a blank USB disk and a blank NVMe SSD:
+# KEEPING FILES (step 2, session/keepfiles.h; K171): a second stick with
+# the development stick's own, NORMAL entries - no usbdisk=rw anywhere:
+# the first is the desktop, the second "console" - next to a blank USB disk
+# and a blank NVMe SSD (both stay read-only). Only the stick's own space
+# after its boot partitions may be written (block.h, "THE BOOT STICK'S OWN
+# SPACE"):
 #   - root's first login (the forced password change) offers to keep the
 #     files; "Not now" writes nothing, and the next start offers it again;
 #   - "Don't ask again" writes one sector at the stick's end and nothing
 #     else, and the next start doesn't offer it;
 #   - on a fresh copy: "Set up" with root's password makes partition 4
 #     after the boot partitions and the encrypted homes in it, shows the
-#     recovery key and the end; the boot partitions, the other USB disk and
-#     the NVMe SSD are untouched;
+#     recovery key and the end; of the stick's start only its main GPT
+#     (sectors 1-14) changed - not sector 0, not the boot partitions or
+#     Limine's stages; the other USB disk and the NVMe SSD are untouched;
 #   - started again (UEFI q35, console): root's password is the one chosen
 #     (no forced change: the accounts were kept), a file is written; again
-#     (BIOS pc, console): the file is there; again (BIOS q35, desktop): it
-#     starts, and nothing is offered.
+#     (BIOS pc, console): the file is there, and a second one is written;
+#     again (BIOS q35, desktop): it starts, nothing is offered; again (UEFI
+#     pc, console): the second file is there;
+#   - after all those starts, the boot area and the other disks are still
+#     byte for byte as they were.
 # Screens are saved as build/gpt-stick-test/keep-*.ppm (and .png with
 # python3-PIL or ImageMagick).
 # Options: TIMEOUT=s (seconds per expected line, default 180);
@@ -211,9 +218,9 @@ fi
 # --- 4. keeping files (persistence step 2) ---------------------------------------
 if want keep; then
 echo "==> The same stick offers to keep root's files, and keeps them"
-# The first entry (the desktop) and the console entry may write to USB disks.
-pack keep '{ if ($0 == "    cmdline: console") print "    cmdline: console usbdisk=rw"; else print }
-           !done && /^    protocol: limine$/ { print "    cmdline: usbdisk=rw"; done = 1 }'
+# The stick's own entries, as they are: the first two don't allow writing
+# to USB disks (each start's log is checked for it: normal_start below).
+pack keep '{ print }'
 truncate -s 512M "$W/keep.img"
 dd if="$W/keep.iso" of="$W/keep.img" conv=notrunc bs=1M status=none
 cp "$W/keep.img" "$W/pristine.img"
@@ -227,6 +234,8 @@ EXTRA=(-drive "file=$W/other-usb.img,format=raw,if=none,id=other"
 MEM=2G
 SECTORS=$(( $(stat -c %s "$W/keep.img") / 512 ))
 MARK=$((SECTORS - 34))
+# Where the stick's own space starts: the first whole MiB after the image.
+OWN=$(( ($(stat -c %s "$W/keep.iso") + 1048575) / 1048576 * 1048576 ))
 
 # sectors A B: the 512-byte sectors in which images A and B differ.
 sectors() { cmp -l "$1" "$2" | awk '{ print int(($1 - 1) / 512) }' | sort -un | tr '\n' ' '; }
@@ -234,6 +243,23 @@ sectors() { cmp -l "$1" "$2" | awk '{ print int(($1 - 1) / 512) }' | sort -un | 
 crashed() { text "$1" | grep -m1 "KERNEL CRASH\|RESCUE CONSOLE TAKES OVER"; }
 # blank IMG: nothing written to it.
 blank() { cmp -s -n "$(stat -c %s "$1")" "$1" /dev/zero; }
+# gated LOG: what is wrong with a start that should have been a NORMAL one
+# (both USB disks and the NVMe SSD read-only by their boot gates, the
+# stick's own space the one exception); nothing when it was.
+gated() {
+    local t
+    t=$(text "$1")
+    if [ "$(grep -c "read-only (boot option usbdisk=rw to write)" <<<"$t")" -lt 2 ]; then
+        echo "the USB disks were not read-only (was usbdisk=rw given?)"
+    elif ! grep -q "read-only (boot option nvme=rw to write)" <<<"$t"; then
+        echo "the NVMe SSD was not read-only"
+    elif ! grep -q "usb0: its own space, from [0-9]* MiB to its end, may be written" <<<"$t"; then
+        echo "the stick's own space was not allowed - $(grep -m1 "usb0: another disk looks" <<<"$t")"
+    fi
+}
+# start_changed A B: the sectors of the first 15 (sector 0, the main GPT)
+# in which images A and B differ.
+start_changed() { cmp -l -n 7680 "$1" "$2" | awk '{ print int(($1 - 1) / 512) }' | sort -un | tr '\n' ' '; }
 # shot NAME: the PPM screen as PNG too, when the host can convert it.
 shot() {
     [ -f "$W/$1.ppm" ] || return 0
@@ -271,6 +297,7 @@ shot keep-offer
 v=PASS
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep1.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep1.log") && [ -n "$g" ]; then v="FAIL: $g"
 elif ! cmp -s "$W/pristine.img" "$W/decline.img"; then
     v="FAIL: \"Not now\" changed sectors $(sectors "$W/pristine.img" "$W/decline.img")"
 fi
@@ -293,6 +320,7 @@ IMG="$W/decline.img" why=$(boot keep2 uefi pc "$W/keep2.steps")
 v=PASS
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep2.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep2.log") && [ -n "$g" ]; then v="FAIL: $g"
 elif [ "$(sectors "$W/pristine.img" "$W/decline.img")" != "$MARK " ]; then
     v="FAIL: sectors written: $(sectors "$W/pristine.img" "$W/decline.img")(expected $MARK only)"
 fi
@@ -308,6 +336,7 @@ IMG="$W/decline.img" why=$(boot keep3 bios pc "$W/keep3.steps")
 v=PASS
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep3.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep3.log") && [ -n "$g" ]; then v="FAIL: $g"
 elif grep -q "Keep files: the window asks" <<<"$(text "$W/keep3.log")"; then
     v="FAIL: the window asked all the same"
 fi
@@ -340,10 +369,13 @@ v=PASS
 size=$(stat -c %s "$W/keep.iso")
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep4.log"); then v="FAIL: $c"
-elif ! cmp -s -n 446 "$W/pristine.img" "$W/keep.img"; then
-    v="FAIL: the boot code changed"
-elif ! cmp -s -i 7680 -n $((size - 7680)) "$W/pristine.img" "$W/keep.img"; then
-    v="FAIL: the boot partitions or Limine's stages changed"
+elif g=$(gated "$W/keep4.log") && [ -n "$g" ]; then v="FAIL: $g"
+elif ! cmp -s -n 512 "$W/pristine.img" "$W/keep.img"; then
+    v="FAIL: sector 0 (the boot code, the protective MBR) changed"
+elif [ "$(start_changed "$W/pristine.img" "$W/keep.img")" != "1 2 " ]; then
+    v="FAIL: sectors written at the start: $(start_changed "$W/pristine.img" "$W/keep.img")(expected 1 2: the main GPT)"
+elif ! cmp -s -i 7680 -n $((OWN - 7680)) "$W/pristine.img" "$W/keep.img"; then
+    v="FAIL: the boot partitions, Limine's stages or the gap before the own space changed"
 elif ! blank "$W/other-usb.img"; then
     v="FAIL: the other USB disk was written to"
 elif ! blank "$W/nvme.img"; then
@@ -381,11 +413,12 @@ v=PASS
 t=$(text "$W/keep5.log")
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep5.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep5.log") && [ -n "$g" ]; then v="FAIL: $g"
 elif grep -q "New password:" <<<"$t"; then v="FAIL: root had to choose a password again"
 fi
 verdict keep-write "$v"
 
-# K6: again (BIOS, pc, console): the file is there.
+# K6: again (BIOS, pc, console): the file is there; a second one written.
 cat > "$W/keep6.steps" <<'EOF'
 menu
 key down
@@ -399,12 +432,17 @@ expect @kovalen:
 sleep 2
 type cat /home/root/kept.txt
 expect kept-across-restarts
-sleep 2
+type echo written-again > /home/root/again.txt
+expect @kovalen:
+type sync
+expect @kovalen:
+sleep 3
 EOF
 IMG="$W/keep.img" why=$(boot keep6 bios pc "$W/keep6.steps")
 v=PASS
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep6.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep6.log") && [ -n "$g" ]; then v="FAIL: $g"
 fi
 verdict keep-read "$v"
 
@@ -422,10 +460,51 @@ IMG="$W/keep.img" why=$(boot keep7 bios q35 "$W/keep7.steps")
 v=PASS
 if [ -n "$why" ]; then v="FAIL: $why"
 elif c=$(crashed "$W/keep7.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep7.log") && [ -n "$g" ]; then v="FAIL: $g"
 elif grep -q "Keep files: the window asks" <<<"$(text "$W/keep7.log")"; then
     v="FAIL: the window asked all the same"
 fi
 verdict keep-desktop "$v"
+
+# K8: again (UEFI, pc, console): the file written at the last normal
+# console start is there too.
+cat > "$W/keep8.steps" <<'EOF'
+menu
+key down
+key ret
+expect Kovalen login:
+sleep 2
+type root
+expect Password:
+type secret12
+expect @kovalen:
+sleep 2
+type cat /home/root/again.txt
+expect written-again
+sleep 2
+EOF
+IMG="$W/keep.img" why=$(boot keep8 uefi pc "$W/keep8.steps")
+v=PASS
+if [ -n "$why" ]; then v="FAIL: $why"
+elif c=$(crashed "$W/keep8.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep8.log") && [ -n "$g" ]; then v="FAIL: $g"
+fi
+verdict keep-read-2 "$v"
+
+# After every start: the boot area and the other disks as they were.
+v=PASS
+if ! cmp -s -n 512 "$W/pristine.img" "$W/keep.img"; then
+    v="FAIL: sector 0 changed"
+elif [ "$(start_changed "$W/pristine.img" "$W/keep.img")" != "1 2 " ]; then
+    v="FAIL: sectors changed at the start: $(start_changed "$W/pristine.img" "$W/keep.img")"
+elif ! cmp -s -i 7680 -n $((OWN - 7680)) "$W/pristine.img" "$W/keep.img"; then
+    v="FAIL: the boot partitions, Limine's stages or the gap before the own space changed"
+elif ! blank "$W/other-usb.img"; then
+    v="FAIL: the other USB disk was written to"
+elif ! blank "$W/nvme.img"; then
+    v="FAIL: the NVMe SSD was written to"
+fi
+verdict keep-untouched "$v"
 EXTRA=()
 MEM=1G
 rm -f "$W/pristine.img" "$W/decline.img" "$W/other-usb.img" "$W/nvme.img"

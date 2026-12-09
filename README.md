@@ -1306,7 +1306,9 @@ on a development stick doesn't start at all; a release stick started
 without Secure Boot says so on the desktop after login.
 
 **Writing to USB disks.** Every USB disk is read-only unless Kovalen was
-started with `usbdisk=rw`. Since that can't be typed, the menu has an entry
+started with `usbdisk=rw` (one exception: the space after the boot
+partitions of the stick Kovalen started from, where it keeps your files -
+below). Since that can't be typed, the menu has an entry
 *Kovalen (allow writing to USB disks)*: FAT32 volumes on USB disks become
 writable (homes and settings kept across restarts, saved reports), so
 do exFAT volumes on them (files over 4 GB too), NTFS stays read-only,
@@ -1345,7 +1347,10 @@ So `disk create usb0 1G raw` (with `usbdisk=rw`) makes a partition in the
 free space after the boot partitions; the first change to the table also
 moves the GPT's backup to the stick's real end, as `sgdisk -e` would
 (only sectors 0-14 and the stick's last sectors are written; the boot
-partitions, the boot code and Limine's stages stay as they were). As a
+partitions, the boot code and Limine's stages stay as they were). Without
+`usbdisk=rw` only the one partition Kovalen keeps files in can be made
+there (below), and then only sectors 1-14 and the stick's end are
+written - sector 0 never. As a
 CD/DVD image (VMware, a burned disc) the same file boots through El Torito
 as before.
 
@@ -1364,11 +1369,23 @@ existing partition after the boot partitions, or turns the question
 back on. At the console: `homes stick`, `homes stick setup all`, `homes
 stick existing`, `homes stick ask-again`. It is never offered on a CD,
 an old MBR stick, in the rescue console, when the homes are encrypted
-already, when the free space is too small, or when the stick can't be
-written (start *Kovalen (allow writing to USB disks)* for it). Only the
+already, when the free space is too small, or when another disk looks
+just like the stick (two sticks written from the same ISO). Only the
 stick Kovalen started from is ever touched, never another USB disk or
-the NVMe SSD. Use the same menu entry afterwards: started without it,
-the stick is read-only and so are the kept files.
+the NVMe SSD.
+
+All of it works with the normal menu entries. Without `usbdisk=rw` the
+stick Kovalen started from is read-only except for **its own space**:
+from the first whole MiB after its boot partitions to its end. That is
+where the partition, the "don't ask again" sector and the encrypted
+homes are, so the kept files are writable at every normal start. The
+kernel decides it for every write, at the block layer (`block/block.h`,
+"THE BOOT STICK'S OWN SPACE"): only on the disk the boot loader named by
+its GPT disk GUID, only while no other disk looks like it, never sector 0
+or the boot partitions; the one table change allowed is adding that
+partition (the main GPT, sectors 1-14, and the backup at the stick's
+end). Every other USB disk stays read-only without `usbdisk=rw`, the
+NVMe SSD without `nvme=rw`, in release builds too.
 
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue

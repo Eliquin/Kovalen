@@ -320,8 +320,8 @@ static void draw_done(struct gfx_surface *s)
     y = paragraph(s, y, "From now on, each start asks for a password at the login, which "
                   "opens the encrypted space: root's, or that of anyone who has logged in "
                   "since. Without it, nobody can read the stick.", LOOK_TEXT_2);
-    paragraph(s, y, "To keep what you change, start Kovalen with \"Kovalen (allow writing to "
-              "USB disks)\" in the boot menu: the other entries keep the stick read-only. "
+    paragraph(s, y, "Start Kovalen as usual: what you change is kept on this space at every "
+              "start. The rest of the stick and every other disk stay read-only. "
               "Settings > Storage shows the space.", LOOK_TEXT_3);
     static const enum target ts[] = { T_CLOSE };
     static const enum look_button_style st[] = { LOOK_BUTTON_PRIMARY };

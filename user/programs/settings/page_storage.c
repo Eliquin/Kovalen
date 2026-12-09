@@ -28,7 +28,11 @@
  * in a partition after its boot partitions: abi/disk.h, DISK_KEEP_*). The
  * button starts `keepfiles`, the same window root's login offers; "Ask at
  * login again" takes back "Don't ask again". Asked when the page opens and
- * whenever the volumes are looked at again (a cheap call).
+ * whenever the volumes are looked at again (a cheap call). It works with
+ * the normal boot entries: the kernel lets the stick's own space after its
+ * boot partitions be written without usbdisk=rw (block.h, K171), so the
+ * page never sends anyone to another boot entry; when the stick can't be
+ * written after all, the kernel's reason is shown.
  *
  * DISKS
  * Volumes are what is ON the disks. The disks themselves - partitions,
