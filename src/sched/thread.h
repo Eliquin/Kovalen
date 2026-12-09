@@ -183,6 +183,9 @@ struct thread {
     uint64_t           user_entry;
     uint64_t           user_stack;
     uint64_t           user_argument;
+    /* THREAD_CREATE_EX / THREAD_SET_CLEAR_ID: a 32-bit word of the program
+     * the kernel zeroes and futex-wakes when the thread ends (0: none). */
+    uint64_t           user_clear_id;
 };
 
 /*
@@ -219,6 +222,10 @@ struct thread *thread_prepare_for_process(const char *name, thread_entry_t entry
                                           void *argument, struct process *process,
                                           uint8_t priority);
 void thread_start_prepared(struct thread *t);
+/* A prepared thread's id, given now if it has none yet (it keeps it when
+ * it starts): for a caller that must tell the id before the thread runs
+ * (THREAD_CREATE_EX's set_id). */
+uint64_t thread_prepared_id(struct thread *t);
 void thread_discard_prepared(struct thread *t);
 
 /* Change a thread's priority (SCHED_PRIORITY_*). Takes effect at once: a

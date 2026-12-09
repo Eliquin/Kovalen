@@ -1,0 +1,479 @@
+/*
+ * muslevents.c - Phase 3's calls on Kovalen's musl (docs/MUSL.md section
+ * 5.6): eventfd, timerfd, signalfd, epoll (alone and over all of them, a
+ * pipe and a socket), memfd_create, /dev/null and /dev/zero, and
+ * shm_open/shm_unlink shared between two programs (the parent and itself
+ * started again as "shm-child"). Exits 0 only if everything holds.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+static int failures;
+
+#define CHECK(condition)                                                      \
+	do {                                                                  \
+		if (!(condition)) {                                           \
+			fprintf(stderr, "muslevents: FAILED %s (line %d, errno %d)\n", \
+			        #condition, __LINE__, errno);                 \
+			failures++;                                           \
+		}                                                             \
+	} while (0)
+
+static long long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+/* ----------------------------------------------------------- eventfd -- */
+
+static void *add_later(void *arg)
+{
+	struct timespec ts = { 0, 30 * 1000000L };
+	nanosleep(&ts, 0);
+	uint64_t one = 5;
+	write(*(int *)arg, &one, 8);
+	return 0;
+}
+
+static void check_eventfd(void)
+{
+	int fd = eventfd(3, EFD_NONBLOCK | EFD_CLOEXEC);
+	CHECK(fd >= 0);
+	uint64_t v = 0;
+	CHECK(read(fd, &v, 8) == 8 && v == 3);
+	CHECK(read(fd, &v, 8) == -1 && errno == EAGAIN);
+	CHECK(read(fd, &v, 4) == -1 && errno == EINVAL);
+	v = 2;
+	CHECK(write(fd, &v, 8) == 8);
+	CHECK(write(fd, &v, 8) == 8);
+	struct pollfd p = { fd, POLLIN | POLLOUT, 0 };
+	CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN) && (p.revents & POLLOUT));
+	CHECK(eventfd_read(fd, &v) == 0 && v == 4);
+	p.revents = 0;
+	CHECK(poll(&p, 1, 0) == 1 && !(p.revents & POLLIN));
+	v = UINT64_MAX;
+	CHECK(write(fd, &v, 8) == -1 && errno == EINVAL);
+	int flags = fcntl(fd, F_GETFD);
+	CHECK(flags >= 0 && (flags & FD_CLOEXEC));
+	close(fd);
+
+	/* Semaphore mode, blocking: a thread adds while we wait. */
+	fd = eventfd(0, EFD_SEMAPHORE);
+	CHECK(fd >= 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, add_later, &fd) == 0);
+	long long start = now_ms();
+	CHECK(read(fd, &v, 8) == 8 && v == 1);
+	CHECK(now_ms() - start >= 20);
+	pthread_join(t, 0);
+	CHECK(read(fd, &v, 8) == 8 && v == 1);
+	int copy = dup(fd);             /* a dup names the same counter */
+	CHECK(copy >= 0 && read(copy, &v, 8) == 8 && v == 1);
+	close(fd);
+	CHECK(read(copy, &v, 8) == 8 && v == 1);
+	close(copy);
+}
+
+/* ----------------------------------------------------------- timerfd -- */
+
+static void check_timerfd(void)
+{
+	int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+	CHECK(fd >= 0);
+	struct itimerspec spec = { { 0, 10 * 1000000L }, { 0, 20 * 1000000L } };
+	long long start = now_ms();
+	CHECK(timerfd_settime(fd, 0, &spec, 0) == 0);
+	uint64_t n = 0;
+	CHECK(read(fd, &n, 8) == 8 && n >= 1);
+	CHECK(now_ms() - start >= 15);
+	struct timespec pause = { 0, 55 * 1000000L };
+	nanosleep(&pause, 0);
+	CHECK(read(fd, &n, 8) == 8 && n >= 4);      /* periods counted */
+	struct itimerspec cur;
+	CHECK(timerfd_gettime(fd, &cur) == 0 && cur.it_interval.tv_nsec == 10 * 1000000L);
+	/* Disarmed: nothing more; non-blocking read says so. */
+	struct itimerspec off = { { 0, 0 }, { 0, 0 } };
+	CHECK(timerfd_settime(fd, 0, &off, 0) == 0);
+	CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+	CHECK(read(fd, &n, 8) == -1 && errno == EAGAIN);
+	/* Absolute, on the real-time clock. */
+	close(fd);
+	fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+	CHECK(fd >= 0);
+	struct timespec real;
+	clock_gettime(CLOCK_REALTIME, &real);
+	real.tv_nsec += 30 * 1000000L;
+	if (real.tv_nsec >= 1000000000L) {
+		real.tv_sec++;
+		real.tv_nsec -= 1000000000L;
+	}
+	struct itimerspec at = { { 0, 0 }, real };
+	CHECK(timerfd_settime(fd, TFD_TIMER_ABSTIME, &at, 0) == 0);
+	struct pollfd p = { fd, POLLIN, 0 };
+	CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLIN));
+	CHECK(read(fd, &n, 8) == 8 && n == 1);
+	close(fd);
+	CHECK(timerfd_create(12345, 0) == -1 && errno == EINVAL);
+}
+
+/* ---------------------------------------------------------- signalfd -- */
+
+static void check_signalfd(void)
+{
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigaddset(&set, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &set, 0) == 0);
+	int fd = signalfd(-1, &set, SFD_NONBLOCK);
+	CHECK(fd >= 0);
+	struct signalfd_siginfo info[2];
+	CHECK(read(fd, info, sizeof info) == -1 && errno == EAGAIN);
+	struct pollfd p = { fd, POLLIN, 0 };
+	CHECK(poll(&p, 1, 0) == 0);
+	raise(SIGUSR1);
+	CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLIN));
+	CHECK(read(fd, info, sizeof info) == (ssize_t)sizeof info[0]);
+	CHECK(info[0].ssi_signo == SIGUSR1 && info[0].ssi_pid == (uint32_t)getpid());
+	raise(SIGUSR1);
+	raise(SIGUSR2);
+	CHECK(read(fd, info, sizeof info) == (ssize_t)sizeof info);
+	CHECK(info[0].ssi_signo == SIGUSR1 && info[1].ssi_signo == SIGUSR2);
+	/* Changing the set of an existing signalfd. */
+	sigset_t only2;
+	sigemptyset(&only2);
+	sigaddset(&only2, SIGUSR2);
+	CHECK(signalfd(fd, &only2, 0) == fd);
+	raise(SIGUSR1);
+	CHECK(read(fd, info, sizeof info) == -1 && errno == EAGAIN);
+	sigset_t pending;
+	CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1));
+	int sig = 0;
+	CHECK(sigwait(&set, &sig) == 0 && sig == SIGUSR1);
+	close(fd);
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, 0) == 0);
+}
+
+/* ------------------------------------------------------------- epoll -- */
+
+static void check_epoll(void)
+{
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	CHECK(ep >= 0);
+	int pipefd[2];
+	CHECK(pipe(pipefd) == 0);
+	int ev = eventfd(0, EFD_NONBLOCK);
+	int tf = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+	int sv[2] = { -1, -1 };
+	int lst = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(ev >= 0 && tf >= 0 && lst >= 0);
+
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 1 };
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[0], &e) == 0);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[0], &e) == -1 && errno == EEXIST);
+	e.data.u64 = 2;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, ev, &e) == 0);
+	e.data.u64 = 3;
+	e.events = EPOLLIN | EPOLLONESHOT;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, tf, &e) == 0);
+	e.data.u64 = 4;
+	e.events = EPOLLOUT;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[1], &e) == 0);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, 999, 0) == -1 && errno == EBADF);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, lst, &e) == -1 && errno == ENOENT);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, ep, &e) == -1 && errno == EINVAL);
+	int file = open("/tmp/muslevents.txt", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, file, &e) == -1 && errno == EPERM);
+	close(file);
+	unlink("/tmp/muslevents.txt");
+	(void)sv;
+
+	struct epoll_event out[8];
+	/* Only the pipe's write end is ready. */
+	int n = epoll_wait(ep, out, 8, 0);
+	CHECK(n == 1 && out[0].data.u64 == 4 && (out[0].events & EPOLLOUT));
+	e.events = EPOLLOUT;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, pipefd[1], 0) == 0);
+	CHECK(epoll_wait(ep, out, 8, 0) == 0);
+
+	/* A timeout is kept. */
+	long long start = now_ms();
+	CHECK(epoll_wait(ep, out, 8, 40) == 0);
+	CHECK(now_ms() - start >= 35);
+
+	/* The timer fires while we wait: one-shot, so reported once. */
+	struct itimerspec spec = { { 0, 5 * 1000000L }, { 0, 20 * 1000000L } };
+	CHECK(timerfd_settime(tf, 0, &spec, 0) == 0);
+	n = epoll_wait(ep, out, 8, 1000);
+	CHECK(n == 1 && out[0].data.u64 == 3 && (out[0].events & EPOLLIN));
+	struct timespec pause = { 0, 20 * 1000000L };
+	nanosleep(&pause, 0);
+	CHECK(epoll_wait(ep, out, 8, 0) == 0);     /* disarmed until MOD */
+	e.events = EPOLLIN;
+	e.data.u64 = 3;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, tf, &e) == 0);
+	CHECK(epoll_wait(ep, out, 8, 0) == 1 && out[0].data.u64 == 3);
+	uint64_t count;
+	CHECK(read(tf, &count, 8) == 8 && count >= 1);
+	struct itimerspec off = { { 0, 0 }, { 0, 0 } };
+	timerfd_settime(tf, 0, &off, 0);
+	read(tf, &count, 8);
+
+	/* Two at once: the pipe and the eventfd. */
+	CHECK(write(pipefd[1], "x", 1) == 1);
+	CHECK(eventfd_write(ev, 7) == 0);
+	n = epoll_wait(ep, out, 8, 1000);
+	int seen = 0;
+	for (int i = 0; i < n; i++)
+		seen |= 1 << out[i].data.u64;
+	CHECK(n == 2 && seen == ((1 << 1) | (1 << 2)));
+	/* maxevents 1: one at a time, both in turn. */
+	CHECK(epoll_wait(ep, out, 1, 0) == 1);
+	int first = (int)out[0].data.u64;
+	CHECK(epoll_wait(ep, out, 1, 0) == 1);
+	CHECK((int)out[0].data.u64 != first);
+
+	/* An epoll inside poll. */
+	struct pollfd p = { ep, POLLIN, 0 };
+	CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+
+	/* A closed descriptor leaves the list. */
+	close(pipefd[0]);
+	eventfd_t got;
+	CHECK(eventfd_read(ev, &got) == 0 && got == 7);
+	CHECK(epoll_wait(ep, out, 8, 0) == 0);
+	CHECK(poll(&p, 1, 0) == 0);
+
+	/* The hang-up of a pipe whose writer went: EPOLLHUP. */
+	int other[2];
+	CHECK(pipe(other) == 0);
+	e.events = EPOLLIN | EPOLLRDHUP;
+	e.data.u64 = 9;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, other[0], &e) == 0);
+	close(other[1]);
+	n = epoll_wait(ep, out, 8, 1000);
+	CHECK(n == 1 && out[0].data.u64 == 9 && (out[0].events & EPOLLHUP));
+	close(other[0]);
+
+	close(pipefd[1]);
+	close(ev);
+	close(tf);
+	close(lst);
+	close(ep);
+}
+
+/* ------------------------------------------------------------ memfd -- */
+
+static void check_memfd(void)
+{
+	int fd = memfd_create("frames", MFD_CLOEXEC);
+	CHECK(fd >= 0);
+	CHECK(ftruncate(fd, 65536) == 0);
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0 && st.st_size == 65536 && S_ISREG(st.st_mode));
+	char *m = mmap(0, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(m != MAP_FAILED);
+	if (m != MAP_FAILED) {
+		strcpy(m + 4096, "through the mapping");
+		char back[32] = { 0 };
+		CHECK(pread(fd, back, 19, 4096) == 19 && strcmp(back, "through the mapping") == 0);
+		CHECK(pwrite(fd, "by write", 8, 100) == 8);
+		CHECK(memcmp(m + 100, "by write", 8) == 0);
+		munmap(m, 65536);
+	}
+	CHECK(memfd_create("x", 0x40) == -1 && errno == EINVAL);
+	close(fd);
+}
+
+/* ------------------------------------------------ /dev/null and zero -- */
+
+static void check_devices(const char *self)
+{
+	struct stat st;
+	CHECK(stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode));
+	int fd = open("/dev/null", O_RDWR);
+	CHECK(fd >= 0);
+	char buffer[64];
+	CHECK(write(fd, "gone", 4) == 4);
+	CHECK(read(fd, buffer, sizeof buffer) == 0);
+	struct pollfd p = { fd, POLLIN | POLLOUT, 0 };
+	CHECK(poll(&p, 1, 0) == 1);
+	close(fd);
+	fd = open("/dev/zero", O_RDONLY);
+	CHECK(fd >= 0);
+	memset(buffer, 7, sizeof buffer);
+	CHECK(read(fd, buffer, sizeof buffer) == (ssize_t)sizeof buffer);
+	int zero = 1;
+	for (size_t i = 0; i < sizeof buffer; i++)
+		zero &= buffer[i] == 0;
+	CHECK(zero);
+	close(fd);
+	CHECK(open("/dev/made", O_RDWR | O_CREAT, 0600) == -1 && (errno == EACCES || errno == EPERM));
+
+	/* A child with its output thrown away (Rust's Stdio::null). */
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+	pid_t pid;
+	char *argv[] = { (char *)self, "noisy", 0 };
+	CHECK(posix_spawn(&pid, self, &fa, 0, argv, environ) == 0);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	posix_spawn_file_actions_destroy(&fa);
+}
+
+/* ---------------------------------------------- shm_open, two programs -- */
+
+#define SHM_NAME "/muslevents-shm"
+
+static int shm_child(void)
+{
+	int fd = shm_open(SHM_NAME, O_RDWR, 0);
+	if (fd < 0)
+		return 2;
+	char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED)
+		return 3;
+	if (strcmp(m, "from the parent") != 0)
+		return 4;
+	strcpy(m + 4096, "from the child");
+	munmap(m, 8192);
+	close(fd);
+	return 0;
+}
+
+static void check_shm(const char *self)
+{
+	shm_unlink(SHM_NAME);
+	int fd = shm_open(SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+	CHECK(fd >= 0);
+	CHECK(ftruncate(fd, 8192) == 0);
+	char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(m != MAP_FAILED);
+	if (m == MAP_FAILED)
+		return;
+	strcpy(m, "from the parent");
+	CHECK(shm_open(SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST);
+	pid_t pid;
+	char *argv[] = { (char *)self, "shm-child", 0 };
+	CHECK(posix_spawn(&pid, self, 0, 0, argv, environ) == 0);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+	CHECK(strcmp(m + 4096, "from the child") == 0);
+	/* The name goes while it is open and mapped; the memory stays. */
+	CHECK(shm_unlink(SHM_NAME) == 0);
+	CHECK(shm_open(SHM_NAME, O_RDWR, 0) == -1 && errno == ENOENT);
+	CHECK(strcmp(m, "from the parent") == 0);
+	munmap(m, 8192);
+	close(fd);
+}
+
+/* The small-mapping arena (src/kovalen/arena.c): far more small mappings
+ * than Kovalen's 1024 regions a program, unmapped and mapped again
+ * zeroed, a MAP_FIXED mapping laid over some, and malloc holding 40 MB in
+ * small pieces. */
+static void check_small_mappings(void)
+{
+	enum { COUNT = 3000 };
+	static unsigned char *map[COUNT];
+	int ok = 1;
+	for (int i = 0; i < COUNT && ok; i++) {
+		size_t len = 4096 * (1 + i % 3);
+		map[i] = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (map[i] == MAP_FAILED) {
+			ok = 0;
+			break;
+		}
+		map[i][0] = (unsigned char)(i + 1);
+		map[i][len - 1] = (unsigned char)(i + 2);
+	}
+	CHECK(ok);
+	for (int i = 0; ok && i < COUNT; i++)
+		if (map[i][0] != (unsigned char)(i + 1) ||
+		    map[i][4096 * (1 + i % 3) - 1] != (unsigned char)(i + 2))
+			ok = 0;
+	CHECK(ok);              /* no two overlap */
+	for (int i = 0; ok && i < COUNT; i += 2)
+		if (munmap(map[i], 4096 * (1 + i % 3)) != 0)
+			ok = 0;
+	CHECK(ok);
+	/* Mapped again: zeroes, never an old page's bytes. */
+	for (int i = 0; ok && i < COUNT; i += 2) {
+		map[i] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (map[i] == MAP_FAILED || map[i][0] != 0 || map[i][4095] != 0)
+			ok = 0;
+		else
+			map[i][0] = 0x5a;
+	}
+	CHECK(ok);
+	/* A file mapped with MAP_FIXED over an arena page, then unmapped. */
+	int fd = memfd_create("over", 0);
+	CHECK(fd >= 0 && write(fd, "fixed", 5) == 5);
+	unsigned char *at = map[1];
+	CHECK(mmap(at, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == at);
+	CHECK(memcmp(at, "fixed", 5) == 0);
+	CHECK(munmap(at, 4096 * 2) == 0);
+	close(fd);
+	for (int i = 2; i < COUNT; i++)
+		munmap(map[i], i % 2 ? 4096 * (1 + i % 3) : 4096);
+	munmap(map[0], 4096);
+	/* malloc: 40 MB in 64-byte pieces (about 2700 chunks' worth of
+	 * mallocng groups were separate mappings before the arena). */
+	enum { PIECES = 40 * 1024 * 1024 / 64 };
+	void **piece = malloc(PIECES * sizeof *piece);
+	CHECK(piece != 0);
+	int got = 0;
+	for (int i = 0; piece && i < PIECES; i++, got++)
+		if ((piece[i] = malloc(48)) == 0)
+			break;
+		else
+			memset(piece[i], i & 0xff, 48);
+	CHECK(got == PIECES);
+	for (int i = 0; piece && i < got; i++)
+		free(piece[i]);
+	free(piece);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1 && strcmp(argv[1], "shm-child") == 0)
+		return shm_child();
+	if (argc > 1 && strcmp(argv[1], "noisy") == 0) {
+		printf("this goes to /dev/null\n");
+		return fflush(stdout) == 0 ? 0 : 1;
+	}
+	check_eventfd();
+	check_timerfd();
+	check_signalfd();
+	check_epoll();
+	check_memfd();
+	check_devices(argv[0]);
+	check_shm(argv[0]);
+	check_small_mappings();
+	if (failures == 0)
+		printf("muslevents: all checks passed\n");
+	return failures == 0 ? 0 : 1;
+}

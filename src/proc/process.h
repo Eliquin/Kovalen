@@ -66,6 +66,7 @@
 #include "proc/cred.h"
 #include "proc/signal_state.h"
 #include "proc/program_log.h"
+#include "proc/environment.h"
 
 struct interrupt_frame;
 struct thread;
@@ -195,6 +196,9 @@ struct process {
     char               path[FILE_PATH_MAX];
     char               command_line[PROCESS_DETAIL_TEXT_MAX];
     bool               command_line_cut;
+    /* Its environment as given at its start (proc/environment.h). Set at
+     * spawn, never changed; its children inherit it. */
+    struct spawn_env   environment;
 
     struct address_space *space;    /* NULL once the process has exited     */
     /* The program file its image is mapped from, open with writing denied
@@ -384,6 +388,13 @@ int  process_spawn_with(const char *program, const char *const *argv, size_t arg
                         struct process *parent, const char *cwd, unsigned flags,
                         const struct cred *cred, const struct spawn_std *std,
                         struct process **out);
+/* The same with an environment (proc/environment.h; borrowed, copied):
+ * NULL = the parent's (if the child runs as the parent's account) or the
+ * account's default one. */
+int  process_spawn_env(const char *program, const char *const *argv, size_t argc,
+                       struct process *parent, const char *cwd, unsigned flags,
+                       const struct cred *cred, const struct spawn_std *std,
+                       const struct spawn_env *env, struct process **out);
 /* Who `p` runs as. */
 struct cred process_cred(const struct process *p);
 /* A consistent copy of p's working directory, and changing it (see

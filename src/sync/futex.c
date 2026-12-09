@@ -39,6 +39,22 @@
  * present yet instead of sleeping. Then the lock is dropped, the word is
  * read with an ordinary copy_from_user - which faults the page in, or
  * tells us the address is really bad - and the check starts again.
+ *
+ * REQUEUE AND THE WAITER'S BUCKET
+ * futex_requeue moves sleepers from one futex to another without waking
+ * them (a condition variable's broadcast: one waiter is woken, the rest
+ * go to sleep on the mutex). A moved waiter may land in another bucket,
+ * so it keeps a pointer to its CURRENT bucket, changed only by a requeue
+ * holding both buckets' locks. A waiter always checks `woken` and goes
+ * to sleep holding its current bucket's lock; after any return from the
+ * sleep it takes that lock again (bucket_relock), so a wake-up can't be
+ * lost, whichever bucket the waker found it in.
+ *
+ * BITSETS
+ * Each sleeper has a 32-bit mask (all ones for FUTEX_WAIT); a wake with a
+ * mask wakes only sleepers whose mask shares a bit with it (Linux's
+ * FUTEX_WAIT_BITSET / FUTEX_WAKE_BITSET, which Rust's standard library
+ * uses for its deadlines).
  */
 #include "sync/futex.h"
 #include "sync/spinlock.h"
@@ -63,16 +79,25 @@ struct futex_key {
     uint64_t    offset;     /* the address, or the offset in the object */
 };
 
-struct futex_waiter {
-    struct list_node      node;         /* in its bucket                  */
-    struct futex_key      key;
-    struct wait_queue     queue;        /* only this waiter sleeps on it  */
-    bool                  woken;        /* set by futex_wake (bucket lock) */
+/* The key of (space, address), and what must be released afterwards. */
+struct key_holder {
+    struct futex_key    key;
+    enum futex_key_kind kind;
+    void               *object;
 };
 
 struct futex_bucket {
     struct spinlock  lock;
     struct list_node waiters;
+};
+
+struct futex_waiter {
+    struct list_node      node;         /* in its bucket                  */
+    struct futex_key      key;
+    struct wait_queue     queue;        /* only this waiter sleeps on it  */
+    bool                  woken;        /* set by futex_wake (bucket lock) */
+    uint32_t              mask;         /* FUTEX_WAIT_NS's bitset         */
+    struct futex_bucket  *bucket;       /* its bucket now (see the top)   */
 };
 
 static struct futex_bucket buckets[FUTEX_BUCKETS];
@@ -104,12 +129,6 @@ static bool address_ok(uintptr_t address)
     return (address & 3) == 0 && user_range_ok(address, sizeof(uint32_t));
 }
 
-/* The key of (space, address), and what must be released afterwards. */
-struct key_holder {
-    struct futex_key    key;
-    enum futex_key_kind kind;
-    void               *object;
-};
 
 static void key_find(struct address_space *space, uintptr_t address, struct key_holder *h)
 {
@@ -140,15 +159,31 @@ static bool same_key(const struct futex_key *a, const struct futex_key *b)
     return a->object == b->object && a->offset == b->offset;
 }
 
-int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected,
-               uint64_t deadline)
+/* Take the lock of w's current bucket (w->bucket may change while we
+ * hold none, by futex_requeue), having held b's: returns the bucket whose
+ * lock is now held, in *flags. */
+static struct futex_bucket *bucket_relock(struct futex_waiter *w, struct futex_bucket *b,
+                                          uint64_t *flags)
 {
-    if (!address_ok(address))
+    for (;;) {
+        struct futex_bucket *now = __atomic_load_n(&w->bucket, __ATOMIC_ACQUIRE);
+        if (now == b)
+            return b;
+        spin_unlock_irqrestore(&b->lock, *flags);
+        b = now;
+        *flags = spin_lock_irqsave(&b->lock);
+    }
+}
+
+int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expected,
+                  uint32_t mask, uint64_t deadline_ns)
+{
+    if (!address_ok(address) || mask == 0)
         return -EINVAL;
     struct key_holder holder;
     key_find(space, address, &holder);
     struct futex_bucket *b = bucket_for(&holder.key);
-    struct futex_waiter w = { .key = holder.key, .woken = false };
+    struct futex_waiter w = { .key = holder.key, .woken = false, .mask = mask, .bucket = b };
     list_node_init(&w.node);
     wait_queue_init(&w.queue, "futex");
 
@@ -179,11 +214,12 @@ int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected
     __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED);
     result = 0;
     while (!w.woken) {
-        if (deadline != WAIT_FOREVER && timer_ticks() >= deadline) {
+        if (deadline_ns != WAIT_FOREVER && timer_uptime_ns() >= deadline_ns) {
             result = -ETIMEDOUT;
             break;
         }
-        int r = wait_queue_wait_interruptible(&w.queue, &b->lock, deadline);
+        int r = wait_queue_wait_interruptible_ns(&w.queue, &b->lock, deadline_ns);
+        b = bucket_relock(&w, b, &flags);
         if (r == -EINTR && !w.woken) {
             result = -EINTR;
             break;
@@ -199,20 +235,24 @@ int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected
     return w.woken ? 0 : result;
 }
 
-int futex_wake(struct address_space *space, uintptr_t address, uint32_t count)
+int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected,
+               uint64_t deadline)
 {
-    if (!address_ok(address))
-        return -EINVAL;
-    struct key_holder holder;
-    key_find(space, address, &holder);
-    struct futex_bucket *b = bucket_for(&holder.key);
+    return futex_wait_ns(space, address, expected, FUTEX_BITSET_ALL,
+                         timer_tick_deadline_to_ns(deadline));
+}
+
+/* Wake up to `count` waiters with `key` (and a mask sharing a bit with
+ * `mask`) in b, whose lock is held. */
+static int wake_locked(struct futex_bucket *b, const struct futex_key *key, uint32_t count,
+                       uint32_t mask)
+{
     int woken = 0;
-    uint64_t flags = spin_lock_irqsave(&b->lock);
     struct list_node *node = b->waiters.next;
     while (node != &b->waiters && (uint32_t)woken < count) {
         struct list_node *next = node->next;
         struct futex_waiter *w = list_entry(node, struct futex_waiter, node);
-        if (same_key(&w->key, &holder.key)) {
+        if (same_key(&w->key, key) && (w->mask & mask) != 0) {
             list_remove(&w->node);
             w->woken = true;
             wait_queue_wake_all(&w->queue);
@@ -220,9 +260,94 @@ int futex_wake(struct address_space *space, uintptr_t address, uint32_t count)
         }
         node = next;
     }
+    return woken;
+}
+
+int futex_wake_mask(struct address_space *space, uintptr_t address, uint32_t count,
+                    uint32_t mask)
+{
+    if (!address_ok(address) || mask == 0)
+        return -EINVAL;
+    struct key_holder holder;
+    key_find(space, address, &holder);
+    struct futex_bucket *b = bucket_for(&holder.key);
+    uint64_t flags = spin_lock_irqsave(&b->lock);
+    int woken = wake_locked(b, &holder.key, count, mask);
     spin_unlock_irqrestore(&b->lock, flags);
     key_release(&holder);
     return woken;
+}
+
+int futex_wake(struct address_space *space, uintptr_t address, uint32_t count)
+{
+    return futex_wake_mask(space, address, count, FUTEX_BITSET_ALL);
+}
+
+int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
+                  uint32_t requeue, uintptr_t to, bool compare, uint32_t expected)
+{
+    if (!address_ok(from) || !address_ok(to))
+        return -EINVAL;
+    struct key_holder a, z;
+    key_find(space, from, &a);
+    key_find(space, to, &z);
+    struct futex_bucket *ba = bucket_for(&a.key), *bz = bucket_for(&z.key);
+    /* Both locks, in address order (or one). */
+    struct futex_bucket *first = ba < bz ? ba : bz, *second = ba < bz ? bz : ba;
+    int result;
+    uint64_t flags;
+    uint32_t value = expected;
+    for (int tries = 0;; tries++) {
+        flags = spin_lock_irqsave(&first->lock);
+        if (second != first)
+            spin_lock(&second->lock);
+        if (!compare || copy_from_user_atomic(&value, (const void *)from, sizeof value) == 0)
+            break;                      /* (read under the locks) */
+        if (second != first)
+            spin_unlock(&second->lock);
+        spin_unlock_irqrestore(&first->lock, flags);
+        if (copy_from_user(&value, (const void *)from, sizeof value) < 0 ||
+            tries + 1 >= FUTEX_READ_TRIES) {
+            key_release(&a);
+            key_release(&z);
+            return tries + 1 >= FUTEX_READ_TRIES ? -EAGAIN : -EFAULT;
+        }
+    }
+    if (compare && value != expected) {
+        result = -EAGAIN;
+    } else if (z.kind != FUTEX_KEY_PRIVATE || a.kind != FUTEX_KEY_PRIVATE) {
+        /* A futex in shared memory holds a reference to its object for as
+         * long as a sleeper is known by it, which a move (under these
+         * spinlocks) could not take. So for shared memory a requeue is a
+         * wake of them all: correct - each woken thread looks at its word
+         * again - only less efficient. */
+        uint64_t all = (uint64_t)wake + requeue;
+        result = wake_locked(ba, &a.key, all > UINT32_MAX ? UINT32_MAX : (uint32_t)all,
+                             FUTEX_BITSET_ALL);
+    } else {
+        result = wake_locked(ba, &a.key, wake, FUTEX_BITSET_ALL);
+        uint32_t moved = 0;
+        struct list_node *node = ba->waiters.next;
+        while (node != &ba->waiters && moved < requeue) {
+            struct list_node *next = node->next;
+            struct futex_waiter *w = list_entry(node, struct futex_waiter, node);
+            if (same_key(&w->key, &a.key)) {
+                list_remove(&w->node);
+                w->key = z.key;
+                list_push_back(&bz->waiters, &w->node);
+                __atomic_store_n(&w->bucket, bz, __ATOMIC_RELEASE);
+                moved++;
+            }
+            node = next;
+        }
+        result += (int)moved;
+    }
+    if (second != first)
+        spin_unlock(&second->lock);
+    spin_unlock_irqrestore(&first->lock, flags);
+    key_release(&a);
+    key_release(&z);
+    return result;
 }
 
 uint32_t futex_waiters(void)

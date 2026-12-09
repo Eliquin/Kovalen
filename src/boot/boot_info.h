@@ -47,10 +47,14 @@ struct boot_memory_region {
 
 /* Limine gives every file it loads (each program in /bin, each picture in
  * /res) a memory map entry of its own, so this grows with the programs:
- * 128 overflowed at about 55 files. */
-#define BOOT_MAX_MEMORY_REGIONS 256
+ * 128 overflowed at about 55 files; it is twice BOOT_MAX_MODULES. */
+#define BOOT_MAX_MEMORY_REGIONS 512
 #define BOOT_CMDLINE_MAX        256
-#define BOOT_MAX_MODULES        128
+/* Files the bootloader may load (the GNUmakefile's make_conf refuses a
+ * limine.conf with more). Past it a file is dropped, counted in
+ * modules_dropped and reported in the boot log; the boot goes on. 128 was
+ * nearly reached by the test ISO with the musl programs (docs/MUSL.md). */
+#define BOOT_MAX_MODULES        256
 #define BOOT_MODULE_NAME_MAX    64
 
 /*
@@ -77,6 +81,16 @@ struct boot_module {
  * the firmware whether Secure Boot is on.
  */
 #define BOOT_MAX_EFI_RUNTIME    64
+
+/*
+ * Add the bootloader's file `path` ("/boot/bin/hello"), at `physical`,
+ * `size` bytes, to modules[*count] (BOOT_MAX_MODULES entries). Returns
+ * false, and counts it in *dropped, if the list is full or the name or
+ * folder would not fit (a name is never cut short). boot_info.c's use;
+ * public for the tests.
+ */
+bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropped,
+                     const char *path, uint64_t physical, uint64_t size);
 
 struct boot_efi_region {
     uint64_t physical;

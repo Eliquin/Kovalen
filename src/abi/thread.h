@@ -41,6 +41,36 @@
  *       Set the calling thread's FS base: `%fs:0` then reads `address`.
  *       The user library points it at the thread's TLS block (variables
  *       declared `__thread`). -EINVAL: not a user address.
+ *   THREAD_CREATE_EX (const struct thread_create *request) -> the new
+ *       thread's id
+ *       THREAD_CREATE without a handle - nobody joins it through the
+ *       kernel; a C library waits for it on a futex instead - plus:
+ *         set_id:   if not 0, the new thread's id is written to this
+ *                   32-bit word before the call returns (and before the
+ *                   thread runs);
+ *         clear_id: if not 0, when the thread ends (THREAD_EXIT,
+ *                   THREAD_EXIT_RANGE) the kernel writes 0 to this 32-bit
+ *                   word and wakes one futex sleeper on it - after the
+ *                   thread has stopped using its stack, so a waiter may
+ *                   free the stack once the word is 0. (Not when the
+ *                   whole program ends: nobody is left to wait.)
+ *       This is what musl's pthread_create needs (Linux's clone with
+ *       CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID). The same errors as
+ *       THREAD_CREATE, -EFAULT for an unwritable set_id, -EINVAL for a
+ *       misaligned set_id or clear_id or flags not 0.
+ *   THREAD_SET_CLEAR_ID (address) -> the calling thread's id
+ *       Set (or, with 0, remove) the calling thread's clear_id (above).
+ *       Linux's set_tid_address. -EINVAL: misaligned or not a user address.
+ *   THREAD_EXIT_RANGE (code, address, length) -> does not return
+ *       THREAD_EXIT, first unmapping [address, address + length) as
+ *       MEMORY_UNMAP would (abi/memory.h) - all the mappings there, so a
+ *       stack whose guard page was protected separately goes as a whole.
+ *       An error from the unmap is returned and the thread goes on.
+ *
+ * THREAD IDS
+ * THREAD_SELF's ids are unique system-wide and never reused; C libraries
+ * keep them in 32-bit words (THREAD_CREATE_EX's set_id). They stay below
+ * 2^30 for the first 2^30 threads made since boot (debt K234).
  *
  * Ending a program ends all its threads: exit() from any thread, a crash
  * in any thread (the crash report names the thread), or SYS_KILL. The
@@ -64,6 +94,29 @@
  *   FUTEX_WAKE (address, count) -> how many sleepers were woken
  *       Wake up to `count` threads sleeping on `address`. -EINVAL as
  *       above (the address is not read).
+ *   FUTEX_WAIT_NS (address, expected, timeout, mask | flags << 32) -> 0
+ *       FUTEX_WAIT with a nanosecond timeout and a BITSET: `timeout` is
+ *       nanoseconds from now, or with FUTEX_NS_ABSOLUTE the moment on the
+ *       monotonic clock (FUTEX_NS_REALTIME: the real-time clock, turned
+ *       into a monotonic deadline when the call starts), TIMEOUT_FOREVER
+ *       for none. Only a wake whose mask shares a bit with `mask` wakes
+ *       the sleeper (mask 0 means all bits, as FUTEX_WAIT has). Not
+ *       restarted after a SIGNAL_RESTART handler: -EINTR (the C library
+ *       looks at its word again and waits again until its deadline).
+ *       Linux's FUTEX_WAIT_BITSET; musl's timed waits and Rust's std.
+ *   FUTEX_WAKE_MASK (address, count, mask) -> how many were woken
+ *       FUTEX_WAKE for the sleepers whose mask shares a bit with `mask`
+ *       (0: all).
+ *   FUTEX_REQUEUE (address, wake | requeue << 32, address2, compare) -> n
+ *       Wake up to `wake` sleepers on `address`, then move up to `requeue`
+ *       more to `address2` without waking them: they sleep on address2
+ *       from then on (a condition variable's broadcast: one thread is
+ *       woken, the rest wait for the mutex instead of all rushing at it).
+ *       `compare`: 0, or FUTEX_REQUEUE_COMPARE | expected - then nothing
+ *       is done (-EAGAIN) unless the word at `address` is `expected`.
+ *       Returns how many were woken plus moved. A futex in shared memory
+ *       has the ones to move woken instead (correct, only less
+ *       efficient). Linux's FUTEX_REQUEUE and FUTEX_CMP_REQUEUE.
  *
  * A futex address is private to its program: the same shared memory
  * mapped by two programs gives two different futexes.
@@ -96,10 +149,35 @@
 #define THREAD_DETACH   3u
 #define THREAD_SELF     4u
 #define THREAD_SET_TLS  5u
+#define THREAD_CREATE_EX    6u
+#define THREAD_SET_CLEAR_ID 7u
+#define THREAD_EXIT_RANGE   8u
+
+#include <stdint.h>
+struct thread_create {
+    uint64_t entry;         /* entry(argument), as THREAD_CREATE            */
+    uint64_t argument;
+    uint64_t stack_top;     /* 16-byte aligned                              */
+    uint64_t tls;           /* its FS base (0: none)                        */
+    uint64_t set_id;        /* uint32_t *: its id is written here (0: no)   */
+    uint64_t clear_id;      /* uint32_t *: zeroed and woken at its end      */
+    uint32_t flags;         /* 0                                            */
+    uint32_t reserved;      /* 0                                            */
+};
+_Static_assert(sizeof(struct thread_create) == 56, "struct thread_create is ABI");
 
 /* SYS_FUTEX operations. */
 #define FUTEX_WAIT      0u
 #define FUTEX_WAKE      1u
+#define FUTEX_WAIT_NS   2u
+#define FUTEX_WAKE_MASK 3u
+#define FUTEX_REQUEUE   4u
+
+/* FUTEX_WAIT_NS flags (bits 32.. of its last argument). */
+#define FUTEX_NS_ABSOLUTE   1u
+#define FUTEX_NS_REALTIME   2u
+/* FUTEX_REQUEUE's `compare`: check the word first. */
+#define FUTEX_REQUEUE_COMPARE (1ull << 32)
 
 /* SYS_SCHED operations. */
 #define SCHED_GET_PRIORITY  0u

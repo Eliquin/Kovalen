@@ -841,15 +841,21 @@ def elf_seeds(out):
                              2, 62, 1, entry, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
         table, data = b"", b""
         offset = 64 + 56 * phnum
-        for flags, address, body, memsz in segments:
-            table += struct.pack("<IIQQQQQQ", 1, flags, offset + len(data), address, address,
-                                 len(body), memsz, 0x1000)
+        for kind, flags, address, body, memsz in segments:
+            table += struct.pack("<IIQQQQQQ", kind, flags, offset + len(data), address, address,
+                                 len(body), memsz, 0x1000 if kind == 1 else 4)
             data += body
         return header + table + data
     code = b"\x90" * 16 + b"\xeb\xfe"
-    write(out, "seed-two", elf([(5, 0x400000, code, len(code)),
-                                (6, 0x401000, b"data" * 8, 0x3000)], 0x400000))
-    write(out, "seed-one", elf([(5, 0x400000, code, 0x2000)], 0x400010))
+    # The Kovalen mark (src/abi/program.h): a PT_NOTE every program needs.
+    mark = struct.pack("<III8sI", 8, 4, 1, b"Kovalen\0", 1)
+    gnu = struct.pack("<III4sI", 4, 4, 3, b"GNU\0", 0)
+    write(out, "seed-two", elf([(1, 5, 0x400000, code, len(code)),
+                                (1, 6, 0x401000, b"data" * 8, 0x3000),
+                                (4, 4, 0, mark, 0)], 0x400000))
+    write(out, "seed-one", elf([(1, 5, 0x400000, code, 0x2000),
+                                (4, 4, 0, gnu + mark, 0)], 0x400010))
+    write(out, "seed-unmarked", elf([(1, 5, 0x400000, code, 0x2000)], 0x400010))
 
 
 # ---------------------------------------------------------------- ACPI --

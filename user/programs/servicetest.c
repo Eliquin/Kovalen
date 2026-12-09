@@ -160,7 +160,7 @@ static void test_spawn_rules(void)
     struct process_spawned out;
     struct process_spawn r;
 
-    r = request_for(argv, 3, 0x80);
+    r = request_for(argv, 3, PROCESS_SPAWN_FLAGS + 1u);   /* the first bit no flag has */
     CHECK(process_spawn(&r, &out) == -EINVAL, "unknown flag");
     r = request_for(argv, 3, PROCESS_SPAWN_PROTECTED);
     CHECK(process_spawn(&r, &out) == -EPERM, "PROTECTED from an ordinary program");

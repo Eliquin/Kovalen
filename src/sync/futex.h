@@ -14,6 +14,10 @@
 #define SYNC_FUTEX_H
 
 #include <stdint.h>
+#include <stdbool.h>
+
+/* A sleeper's (or a wake's) bitset meaning "any" (FUTEX_WAIT, FUTEX_WAKE). */
+#define FUTEX_BITSET_ALL 0xffffffffu
 
 struct address_space;
 
@@ -23,6 +27,24 @@ struct address_space;
  * 0, -EAGAIN (the word differed), -ETIMEDOUT, -EINTR, -EFAULT, -EINVAL. */
 int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected,
                uint64_t deadline);
+
+/* The same with a deadline in nanoseconds of timer_uptime_ns
+ * (WAIT_FOREVER: none) and a bitset `mask` (not 0: -EINVAL): only a wake
+ * whose mask shares a bit with it wakes this sleeper. */
+int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expected,
+                  uint32_t mask, uint64_t deadline_ns);
+
+/* Wake up to `count` sleepers whose bitset shares a bit with `mask`. */
+int futex_wake_mask(struct address_space *space, uintptr_t address, uint32_t count,
+                    uint32_t mask);
+
+/* Wake up to `wake` sleepers on `from`, then move up to `requeue` more to
+ * `to` without waking them (they wake from a futex_wake on `to`). With
+ * `compare`, first check that the word at `from` is `expected`
+ * (-EAGAIN otherwise; nothing done). Returns woken + moved. For futexes
+ * in shared memory the moved ones are woken instead (futex.c). */
+int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
+                  uint32_t requeue, uintptr_t to, bool compare, uint32_t expected);
 
 /* Wake up to `count` threads sleeping on that futex. Returns how
  * many were woken, or -EINVAL (misaligned or not a user address). */

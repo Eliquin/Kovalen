@@ -6,6 +6,10 @@
  *
  *   threadtest           all the checks below, then "threadtest: ok"
  *   threadtest many N    create and join N threads, 32 at a time
+ *   threadtest pthreadcalls   only the checks of the calls below
+ *
+ * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
+ * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
  *
  * Helper modes, started by the checks themselves as child programs:
  *   blocked    threads blocked in every kind of wait; the parent kills it
@@ -706,6 +710,273 @@ static int mode_spin(void)
         sleep_ms(1000);
 }
 
+/* ------------------- THREAD_CREATE_EX, clear ids, FUTEX_WAIT_NS ... -- */
+/*
+ * The calls a C library like musl builds pthreads on (abi/thread.h). The
+ * raw threads below have no TLS of their own (tls 0), so they use only
+ * system calls and atomics - no printf, no errno.
+ */
+
+#define RAW_STACK (64 * 1024)
+
+struct raw_start {
+    volatile uint32_t id_seen;      /* what the thread's THREAD_SELF says */
+    volatile uint32_t set_id;       /* THREAD_CREATE_EX writes it          */
+    volatile uint32_t clear_id;     /* zeroed and woken at its end         */
+    volatile uint32_t go;
+    int               exit_code;
+    int               set_own_clear;/* THREAD_SET_CLEAR_ID itself          */
+    void             *unmap_base;   /* THREAD_EXIT_RANGE                   */
+    size_t            unmap_length;
+};
+
+__attribute__((noreturn)) static void raw_entry(void *argument)
+{
+    struct raw_start *s = argument;
+    s->id_seen = (uint32_t)syscall1(SYS_THREAD, THREAD_SELF);
+    if (s->set_own_clear)
+        syscall2(SYS_THREAD, THREAD_SET_CLEAR_ID, &s->clear_id);
+    while (__atomic_load_n(&s->go, __ATOMIC_ACQUIRE) == 0)
+        syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&s->go, 0, TIMEOUT_FOREVER, 0);
+    if (s->unmap_base != NULL)
+        syscall4(SYS_THREAD, THREAD_EXIT_RANGE, s->exit_code, s->unmap_base, s->unmap_length);
+    syscall3(SYS_THREAD, THREAD_EXIT, s->exit_code, 0);
+    __builtin_unreachable();
+}
+
+static int64_t raw_create(struct raw_start *s, void *stack, size_t size, bool with_set,
+                          bool with_clear)
+{
+    struct thread_create r = {
+        .entry = (uint64_t)(uintptr_t)raw_entry, .argument = (uint64_t)(uintptr_t)s,
+        .stack_top = ((uint64_t)(uintptr_t)stack + size) & ~15ull,
+        .set_id = with_set ? (uint64_t)(uintptr_t)&s->set_id : 0,
+        .clear_id = with_clear ? (uint64_t)(uintptr_t)&s->clear_id : 0,
+    };
+    return syscall2(SYS_THREAD, THREAD_CREATE_EX, &r);
+}
+
+static void raw_release(struct raw_start *s)
+{
+    __atomic_store_n(&s->go, 1, __ATOMIC_RELEASE);
+    syscall3(SYS_FUTEX, FUTEX_WAKE, &s->go, 1);
+}
+
+/* Wait (at most 5 s) until the thread's clear_id word is 0. */
+static bool raw_wait_cleared(struct raw_start *s)
+{
+    uint64_t end = uptime_ns() + 5000000000ull;
+    for (;;) {
+        uint32_t v = __atomic_load_n(&s->clear_id, __ATOMIC_ACQUIRE);
+        if (v == 0)
+            return true;
+        if (uptime_ns() > end)
+            return false;
+        syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&s->clear_id, v, 100000000ull, 0);
+    }
+}
+
+static void check_thread_create_ex(void)
+{
+    /* set_id before the call returns, clear_id at the end. */
+    static struct raw_start s;
+    void *stack = malloc(RAW_STACK);
+    CHECK(stack != NULL);
+    s.clear_id = 0xffffffffu;
+    s.exit_code = 3;
+    int64_t id = raw_create(&s, stack, RAW_STACK, true, true);
+    CHECK(id > 0);
+    CHECK(s.set_id == (uint32_t)id);    /* written before it returned */
+    CHECK(id < (1 << 30));              /* K234: ids fit C libraries' words */
+    raw_release(&s);
+    CHECK(raw_wait_cleared(&s));
+    CHECK(s.id_seen == (uint32_t)id);
+    free(stack);                        /* safe: the word was cleared */
+
+    /* THREAD_SET_CLEAR_ID from the thread itself. */
+    static struct raw_start t;
+    stack = malloc(RAW_STACK);
+    t.clear_id = 0xffffffffu;
+    t.set_own_clear = 1;
+    id = raw_create(&t, stack, RAW_STACK, false, false);
+    CHECK(id > 0);
+    raw_release(&t);
+    CHECK(raw_wait_cleared(&t));
+    CHECK(t.id_seen == (uint32_t)id);
+    free(stack);
+
+    /* Bad requests. */
+    struct thread_create bad = { .entry = (uint64_t)(uintptr_t)raw_entry,
+                                 .stack_top = ((uint64_t)(uintptr_t)&bad) & ~15ull, .flags = 1 };
+    CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, &bad) == -EINVAL);
+    bad.flags = 0;
+    bad.clear_id = 2;                   /* misaligned */
+    CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, &bad) == -EINVAL);
+    bad.clear_id = 0;
+    bad.set_id = 0x1000;                /* not writable */
+    CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, &bad) == -EFAULT);
+    CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, (void *)0x1000) == -EFAULT);
+    CHECK(syscall2(SYS_THREAD, THREAD_SET_CLEAR_ID, 6) == -EINVAL);
+    /* The main thread may set and clear its own. */
+    CHECK(syscall2(SYS_THREAD, THREAD_SET_CLEAR_ID, &s.clear_id) ==
+          syscall1(SYS_THREAD, THREAD_SELF));
+    CHECK(syscall2(SYS_THREAD, THREAD_SET_CLEAR_ID, 0) > 0);
+}
+
+static void check_thread_exit_range(void)
+{
+    /* A stack of two mappings (a protected guard page below it, as
+     * musl makes them): THREAD_EXIT_RANGE frees both. */
+    int error = 0;
+    size_t size = RAW_STACK + 4096;
+    uint8_t *base = memory_map_ex(NULL, size, MEMORY_READ | MEMORY_WRITE,
+                                  MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
+    CHECK(base != NULL);
+    if (base == NULL)
+        return;
+    CHECK(memory_protect(base, 4096, 0) == 0);
+    /* The start block lives outside the stack (it is read after). */
+    static struct raw_start s;
+    s.clear_id = 0xffffffffu;
+    s.unmap_base = base;
+    s.unmap_length = size;
+    int64_t id = raw_create(&s, base + 4096, RAW_STACK, false, true);
+    CHECK(id > 0);
+    raw_release(&s);
+    CHECK(raw_wait_cleared(&s));
+    /* Gone: the kernel can't read a word there any more. */
+    CHECK(futex_wait((volatile uint32_t *)(base + 8192), 0, 0) == -EFAULT);
+    CHECK(futex_wait((volatile uint32_t *)(base + size - 64), 0, 0) == -EFAULT);
+}
+
+static volatile uint32_t ns_word, mask_woken;
+
+static int mask_sleeper(void *argument)
+{
+    uint64_t mask = (uint64_t)(uintptr_t)argument;
+    int r = (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, 3000000000ull, mask);
+    if (r == 0)
+        __atomic_add_fetch(&mask_woken, 1, __ATOMIC_RELEASE);
+    return r == 0 ? 0 : 1;
+}
+
+/* Give the threads just started time to fall asleep in their futex. */
+static void let_them_sleep(void)
+{
+    sleep_ms(100);
+}
+
+static void check_futex_ns_and_bitset(void)
+{
+    /* Relative nanosecond timeouts: not shorter than asked, not much
+     * longer. */
+    ns_word = 0;
+    uint64_t t0 = uptime_ns();
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, 3000000ull, 0) == -ETIMEDOUT);
+    uint64_t took = uptime_ns() - t0;
+    CHECK(took >= 3000000ull && took < 500000000ull);
+    /* Absolute, monotonic: in the past is at once; 5 ms ahead waits. */
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, 1,
+                   (uint64_t)FUTEX_NS_ABSOLUTE << 32) == -ETIMEDOUT);
+    t0 = uptime_ns();
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, t0 + 5000000ull,
+                   (uint64_t)FUTEX_NS_ABSOLUTE << 32) == -ETIMEDOUT);
+    CHECK(uptime_ns() - t0 >= 5000000ull);
+    /* Absolute, real time: 2 ms from the real-time clock's now. */
+    uint64_t real = 0;
+    CHECK(clock_get_ns(CLOCK_ID_REALTIME, &real) == 0);
+    t0 = uptime_ns();
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, real + 2000000ull,
+                   (uint64_t)(FUTEX_NS_ABSOLUTE | FUTEX_NS_REALTIME) << 32) == -ETIMEDOUT);
+    CHECK(uptime_ns() - t0 >= 1000000ull);
+    /* The word differs: -EAGAIN. Bad flags: -EINVAL. */
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 1, 1000000ull, 0) == -EAGAIN);
+    CHECK(syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&ns_word, 0, 1000000ull,
+                   8ull << 32) == -EINVAL);
+
+    /* Bitsets: sleepers with masks 1 and 2; a wake with mask 2 wakes
+     * only the second; a wake with mask 0 (all) the first. */
+    thread_t a, b;
+    mask_woken = 0;
+    CHECK(thread_create(&a, mask_sleeper, (void *)1) == 0);
+    CHECK(thread_create(&b, mask_sleeper, (void *)2) == 0);
+    let_them_sleep();
+    CHECK(syscall4(SYS_FUTEX, FUTEX_WAKE_MASK, (uint64_t)&ns_word, 10, 4) == 0);
+    CHECK(syscall4(SYS_FUTEX, FUTEX_WAKE_MASK, (uint64_t)&ns_word, 10, 2) == 1);
+    int code = -1;
+    CHECK(thread_join(b, &code) == 0 && code == 0);
+    CHECK(syscall4(SYS_FUTEX, FUTEX_WAKE_MASK, (uint64_t)&ns_word, 10, 0) == 1);
+    CHECK(thread_join(a, &code) == 0 && code == 0);
+    CHECK(mask_woken == 2);
+}
+
+static volatile uint32_t rq_from, rq_to, rq_woken;
+
+static int rq_sleeper(void *argument)
+{
+    (void)argument;
+    int r = (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&rq_from, 0, 5000000000ull, 0);
+    if (r == 0)
+        __atomic_add_fetch(&rq_woken, 1, __ATOMIC_RELEASE);
+    return r == 0 ? 0 : 1;
+}
+
+static void check_futex_requeue(void)
+{
+    rq_from = 0;
+    rq_to = 0;
+    rq_woken = 0;
+    thread_t t[4];
+    for (int i = 0; i < 4; i++)
+        CHECK(thread_create(&t[i], rq_sleeper, NULL) == 0);
+    let_them_sleep();
+    /* A compare that fails does nothing. */
+    CHECK(syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from, 1 | (3ull << 32),
+                   (uint64_t)&rq_to, FUTEX_REQUEUE_COMPARE | 7) == -EAGAIN);
+    /* Wake one, move three: they no longer answer on rq_from. */
+    CHECK(syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from, 1 | (3ull << 32),
+                   (uint64_t)&rq_to, FUTEX_REQUEUE_COMPARE | 0) == 4);
+    sleep_ms(20);
+    CHECK(rq_woken == 1);
+    CHECK(futex_wake(&rq_from, 10) == 0);
+    CHECK(futex_wake(&rq_to, 2) == 2);
+    CHECK(futex_wake(&rq_to, 10) == 1);
+    for (int i = 0; i < 4; i++) {
+        int code = -1;
+        CHECK(thread_join(t[i], &code) == 0 && code == 0);
+    }
+    CHECK(rq_woken == 4);
+    /* Misaligned: -EINVAL. Bad compare flags: -EINVAL. */
+    CHECK(syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from + 1, 1, (uint64_t)&rq_to, 0) ==
+          -EINVAL);
+    CHECK(syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from, 1, (uint64_t)&rq_to,
+                   4ull << 32) == -EINVAL);
+}
+
+/* A requeued sleeper that times out leaves the futex it was moved to
+ * cleanly (the waiter's bucket changed under it). */
+static int rq_timeout_sleeper(void *argument)
+{
+    (void)argument;
+    return (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&rq_from, 0, 150000000ull, 0);
+}
+
+static void check_futex_requeue_timeout(void)
+{
+    rq_from = 0;
+    thread_t t[8];
+    for (int i = 0; i < 8; i++)
+        CHECK(thread_create(&t[i], rq_timeout_sleeper, NULL) == 0);
+    let_them_sleep();
+    CHECK(syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rq_from, 0 | (8ull << 32),
+                   (uint64_t)&rq_to, 0) == 8);
+    for (int i = 0; i < 8; i++) {
+        int code = 0;
+        CHECK(thread_join(t[i], &code) == 0 && code == -ETIMEDOUT);
+    }
+    CHECK(futex_wake(&rq_to, 100) == 0);   /* nobody left behind */
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "all";
@@ -722,7 +993,7 @@ int main(int argc, char **argv)
     if (strcmp(mode, "spin") == 0)
         return mode_spin();
     if (strcmp(mode, "nap") == 0) {
-        sleep_ms(50);
+        sleep_ms((uint64_t)parse_or(argc > 2 ? argv[2] : NULL, 50));
         return 7;
     }
     if (strcmp(mode, "suspendparent") == 0) {
@@ -731,11 +1002,25 @@ int main(int argc, char **argv)
             return 2;
         return process_suspend(e.parent_pid) == -EPERM ? 0 : 1;
     }
+    if (strcmp(mode, "pthreadcalls") == 0) {
+        check_thread_create_ex();
+        check_thread_exit_range();
+        check_futex_ns_and_bitset();
+        check_futex_requeue();
+        check_futex_requeue_timeout();
+        printf("threadtest pthreadcalls: %d failure(s)\n", failures);
+        return failures != 0;
+    }
     if (strcmp(mode, "many") == 0)
         return many_threads((int)parse_or(argc > 2 ? argv[2] : NULL, 100), 32) ? 0 : 1;
 
     check_basics_and_tls();
     check_futex_calls();
+    check_thread_create_ex();
+    check_thread_exit_range();
+    check_futex_ns_and_bitset();
+    check_futex_requeue();
+    check_futex_requeue_timeout();
     check_mutex();
     check_condvar();
     check_once();

@@ -53,6 +53,7 @@
 #include "sched/clock.h"               /* SYS_CLOCK */
 #include "drivers/timer.h"
 #include "input/tty.h"
+#include "drivers/screen.h"         /* SYS_CONSOLE_INFO */
 #include "lib/time.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -112,6 +113,40 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
             return -EINTR;
     }
     return (int64_t)done;
+}
+
+/* SYS_CONSOLE_INFO (abi/syscall.h): what the caller's console is. */
+void console_info_fill(struct console_info *out)
+{
+    struct process *p = self();
+    out->columns = CONSOLE_DEFAULT_COLUMNS;
+    out->rows = CONSOLE_DEFAULT_ROWS;
+    out->flags = 0;
+    out->modes = CONSOLE_LINE_MODE | CONSOLE_ECHO;
+    if (p != NULL && p->terminal != NULL) {
+        out->flags |= CONSOLE_INFO_WINDOW | CONSOLE_INFO_SIZE_GUESSED;
+    } else {
+        uint64_t columns = screen_window_columns(), rows = screen_window_rows();
+        if (columns > 0 && rows > 0 && columns <= 0xffff && rows <= 0xffff) {
+            out->columns = (uint32_t)columns;
+            out->rows = (uint32_t)rows;
+        } else {
+            out->flags |= CONSOLE_INFO_SIZE_GUESSED;   /* no screen (serial only) */
+        }
+    }
+    if (p != NULL && (p->std_redirected & (1u << STD_INPUT)))
+        out->flags |= CONSOLE_INFO_INPUT_REDIRECTED;
+    if (p != NULL && (p->std_redirected & (1u << STD_OUTPUT)))
+        out->flags |= CONSOLE_INFO_OUTPUT_REDIRECTED;
+}
+
+static int64_t sys_console_info(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4,
+                                uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct console_info info;
+    console_info_fill(&info);
+    return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
 }
 
 static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t flags_,
@@ -826,6 +861,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_LINK]            = sys_link,            /* proc/syscall_file.c */
     [SYS_LOG]             = sys_log,             /* proc/program_log.c */
     [SYS_POWER_POLICY]    = sys_power_policy,    /* proc/syscall_hwinfo.c */
+    [SYS_CONSOLE_INFO]    = sys_console_info,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

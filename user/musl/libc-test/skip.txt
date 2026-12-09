@@ -1,0 +1,23 @@
+# libc-test's tests that Kovalen's build leaves out (tools/build_libc_test.sh),
+# one per line with the reason. Everything else in src/functional and
+# src/regression is built into libctest and run; what fails there is in
+# expected-failures.txt.
+
+# Dynamic linking: Kovalen's musl is static only.
+functional/dlopen                 dlopen of a shared object
+functional/dlopen_dso             a shared object of dlopen
+functional/tls_align              its TLS lives in a companion shared object
+functional/tls_align_dlopen       dlopen
+functional/tls_align_dso          a shared object
+functional/tls_init_dlopen        dlopen
+functional/tls_init_dso           a shared object
+regression/tls_get_new-dtv        dlopen
+regression/tls_get_new-dtv_dso    a shared object
+
+# They fill memory until allocation fails, trusting RLIMIT_AS/RLIMIT_DATA
+# to stop them early. Kovalen keeps no such limits (setrlimit is accepted,
+# not enforced: docs/MUSL.md), so they would take all of the machine's RAM.
+regression/malloc-brk-fail        fills memory (t_vmfill)
+regression/malloc-oom             RLIMIT_AS
+regression/pthread_create-oom     fills memory (t_vmfill)
+regression/setenv-oom             RLIMIT_DATA

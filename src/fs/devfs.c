@@ -1,0 +1,217 @@
+/*
+ * devfs.c - /dev: device files every program can count on.
+ *
+ *     /dev/null   reads say "end of file"; writes take everything and
+ *                 keep nothing
+ *     /dev/zero   reads give zero bytes, as many as asked; writes as null
+ *     /dev/shm    a folder: the RAM file system mounted there (vfs_init,
+ *                 mode 1777 like /tmp) holds shared memory by name -
+ *                 musl's shm_open is open("/dev/shm/NAME"), and its files
+ *                 are mapped MEMORY_SHARED through the page cache like any
+ *                 file's (abi/memory.h). Unlike elsewhere, a name there
+ *                 can go while the file is open or mapped (Unix's rule,
+ *                 ramfs_unlink_open): shm_unlink right after shm_open,
+ *                 and memfd_create, depend on it
+ *
+ * Why a file system and not a special case in the system calls: a device
+ * file is then a real open file (a vfs_file, a handle) everywhere a file
+ * is - SYS_FILE_OPEN, a spawned program's standard handles (posix_spawn
+ * with an "open /dev/null" action, Rust's Stdio::null), the shell's
+ * redirections, stat - and permissions are the VFS's, as for any file.
+ *
+ * The devices are FILE_TYPE_DEVICE (abi/file.h): never in a page cache,
+ * never mapped, never executed, size 0. Nothing in /dev can be created,
+ * removed or renamed (-EPERM); the devices are rw for everybody (0666),
+ * owned by root, and the folders r-x (0755).
+ *
+ * A device file's `node` is its number (DEV_NULL, DEV_ZERO); a folder's
+ * is NODE_ROOT or NODE_SHM.
+ */
+#include "fs/vfs.h"
+#include "proc/cred.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "mm/kheap.h"
+
+enum { NODE_ROOT = 1, NODE_SHM, DEV_NULL, DEV_ZERO };
+
+static const struct {
+    const char *name;
+    uintptr_t   node;
+} entries[] = {
+    { "null", DEV_NULL },
+    { "zero", DEV_ZERO },
+    { "shm",  NODE_SHM },
+};
+#define ENTRY_COUNT (sizeof entries / sizeof entries[0])
+
+/* One read or write moves at most this much (the return is a long). */
+#define DEV_IO_MAX ((size_t)1 << 40)
+
+#define MODE_DEVICE 0666u
+#define MODE_DIR    0755u
+
+static uintptr_t find(const char *path)
+{
+    if (path[0] == '\0')
+        return NODE_ROOT;
+    for (size_t i = 0; i < ENTRY_COUNT; i++)
+        if (strcmp(path, entries[i].name) == 0)
+            return entries[i].node;
+    return 0;
+}
+
+static bool is_dir_node(uintptr_t node)
+{
+    return node == NODE_ROOT || node == NODE_SHM;
+}
+
+static void info_of(uintptr_t node, struct file_info *out)
+{
+    bool dir = is_dir_node(node);
+    *out = (struct file_info){ .type = dir ? FILE_TYPE_DIR : FILE_TYPE_DEVICE,
+                               .mode = dir ? MODE_DIR : MODE_DEVICE,
+                               .uid = UID_ROOT, .gid = GID_ROOT, .links = 1 };
+}
+
+static uintptr_t node_of(const struct vfs_file *file)
+{
+    return (uintptr_t)file->node;
+}
+
+static int devfs_open(struct filesystem *fs, const char *path, unsigned flags,
+                      struct vfs_file *file)
+{
+    (void)fs;
+    uintptr_t node = find(path);
+    if (node == 0)
+        return (flags & FILE_CREATE) ? -EPERM : -ENOENT;
+    if ((flags & FILE_EXCLUSIVE) && (flags & FILE_CREATE))
+        return -EEXIST;
+    if (is_dir_node(node) && (flags & (FILE_WRITE | FILE_TRUNCATE | FILE_APPEND)))
+        return -EISDIR;
+    file->node = (void *)node;
+    file->type = is_dir_node(node) ? FILE_TYPE_DIR : FILE_TYPE_DEVICE;
+    return 0;
+}
+
+static void devfs_close(struct vfs_file *file)
+{
+    file->node = NULL;
+}
+
+static long devfs_read(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
+{
+    (void)offset;
+    switch (node_of(file)) {
+    case DEV_NULL:
+        return 0;
+    case DEV_ZERO:
+        if (size > DEV_IO_MAX)
+            size = DEV_IO_MAX;
+        memset(buffer, 0, size);
+        return (long)size;
+    default:
+        return -EISDIR;
+    }
+}
+
+static long devfs_write(struct vfs_file *file, uint64_t offset, const void *buffer,
+                        size_t size)
+{
+    (void)offset; (void)buffer;
+    if (is_dir_node(node_of(file)))
+        return -EISDIR;
+    if (size > DEV_IO_MAX)
+        size = DEV_IO_MAX;
+    return (long)size;
+}
+
+static int devfs_truncate(struct vfs_file *file, uint64_t size)
+{
+    (void)size;
+    return is_dir_node(node_of(file)) ? -EISDIR : 0;   /* O_TRUNC of /dev/null */
+}
+
+static int devfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
+{
+    if (node_of(file) == NODE_SHM)
+        return 0;                       /* (what is mounted there shows instead) */
+    if (node_of(file) != NODE_ROOT)
+        return -ENOTDIR;
+    if (*cookie >= ENTRY_COUNT)
+        return 0;
+    struct file_info info;
+    info_of(entries[*cookie].node, &info);
+    memset(out, 0, sizeof *out);
+    strlcpy(out->name, entries[*cookie].name, sizeof out->name);
+    out->type = info.type;
+    out->mode = info.mode;
+    (*cookie)++;
+    return 1;
+}
+
+static int devfs_fstat(struct vfs_file *file, struct file_info *out)
+{
+    info_of(node_of(file), out);
+    return 0;
+}
+
+static int devfs_stat(struct filesystem *fs, const char *path, struct file_info *out)
+{
+    (void)fs;
+    uintptr_t node = find(path);
+    if (node == 0)
+        return -ENOENT;
+    info_of(node, out);
+    return 0;
+}
+
+static int devfs_name_op(struct filesystem *fs, const char *path)
+{
+    (void)fs; (void)path;
+    return -EPERM;
+}
+
+static int devfs_rename(struct filesystem *fs, const char *from, const char *to)
+{
+    (void)fs; (void)from; (void)to;
+    return -EPERM;
+}
+
+static int devfs_sync(struct filesystem *fs)
+{
+    (void)fs;
+    return 0;
+}
+
+static int devfs_statfs(struct filesystem *fs, struct fs_info *out)
+{
+    (void)fs;
+    memset(out, 0, sizeof *out);
+    strlcpy(out->type, "devfs", sizeof out->type);
+    out->block_size = 1;
+    return 0;
+}
+
+static void devfs_unmount(struct filesystem *fs)
+{
+    (void)fs;
+}
+
+static const struct fs_ops devfs_ops = {
+    .open = devfs_open, .close = devfs_close, .read = devfs_read,
+    .write = devfs_write, .truncate = devfs_truncate, .readdir = devfs_readdir,
+    .fstat = devfs_fstat, .stat = devfs_stat, .mkdir = devfs_name_op,
+    .unlink = devfs_name_op, .rmdir = devfs_name_op, .rename = devfs_rename,
+    .sync = devfs_sync, .statfs = devfs_statfs, .unmount = devfs_unmount,
+};
+
+struct filesystem *devfs_create(void)
+{
+    struct filesystem *fs = kzalloc(sizeof *fs);
+    if (fs == NULL)
+        return NULL;
+    vfs_filesystem_init(fs, &devfs_ops, "devfs", NULL);
+    return fs;
+}

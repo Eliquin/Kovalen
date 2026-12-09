@@ -216,6 +216,10 @@ enum syscall_number {
      * lid's setting, the power button's question (POWER_POLICY_* below;
      * the state is read with SYS_HWINFO's HWINFO_POWER). */
     SYS_POWER_POLICY    = 88, /* (uint32_t op = POWER_POLICY_*, a)       -> 0 */
+    /* What the program's console is: its size in characters and how it
+     * reads (struct console_info below) - a C library's isatty, TIOCGWINSZ
+     * and termios. */
+    SYS_CONSOLE_INFO    = 89, /* (struct console_info *out)               -> 0 */
     SYS_COUNT
 };
 
@@ -286,6 +290,29 @@ struct login_info {
  * argument's milliseconds (0: just look), then return 0. A program that
  * also watches a socket (nc) reads the keyboard this way. */
 #define CONSOLE_READ_TIMEOUT    (1u << 0)
+
+/* SYS_CONSOLE_INFO. The console is the screen's text window, or a
+ * terminal window's (proc/terminal.h). It always reads in LINES (keys are
+ * echoed as typed, Backspace edits, Enter hands the line over) - there is
+ * no raw mode (debt K235) - so CONSOLE_LINE_MODE and CONSOLE_ECHO are
+ * always set. A terminal window does not tell the kernel its size yet:
+ * its columns and rows are CONSOLE_DEFAULT_COLUMNS x _ROWS and
+ * CONSOLE_INFO_SIZE_GUESSED says so. */
+#define CONSOLE_INFO_WINDOW         (1u << 0)   /* a terminal window's      */
+#define CONSOLE_INFO_SIZE_GUESSED   (1u << 1)   /* columns/rows: the default */
+#define CONSOLE_INFO_INPUT_REDIRECTED  (1u << 2) /* handle 0 is a pipe or file */
+#define CONSOLE_INFO_OUTPUT_REDIRECTED (1u << 3) /* handle 1 is a pipe or file */
+#define CONSOLE_LINE_MODE           (1u << 0)
+#define CONSOLE_ECHO                (1u << 1)
+#define CONSOLE_DEFAULT_COLUMNS     80u
+#define CONSOLE_DEFAULT_ROWS        25u
+struct console_info {
+    uint32_t columns;       /* characters per line (> 0)                    */
+    uint32_t rows;          /* lines (> 0)                                  */
+    uint32_t flags;         /* CONSOLE_INFO_*                               */
+    uint32_t modes;         /* CONSOLE_LINE_MODE | CONSOLE_ECHO              */
+};
+_Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
 
 /* SYS_TERMINAL_WRITE kinds. */
 #define TERMINAL_INPUT_KEYS   1     /* data: struct input_event[], size in bytes */
@@ -494,6 +521,8 @@ _Static_assert(sizeof(struct cpu_stats) == 40, "struct cpu_stats is ABI");
 /* Limits. */
 #define SPAWN_MAX_ARGS        32
 #define SPAWN_MAX_ARG_BYTES   4096  /* all argument strings together          */
+#define SPAWN_MAX_ENV         256   /* environment strings (abi/process.h)     */
+#define SPAWN_MAX_ENV_BYTES   16384 /* all environment strings together        */
 #define PROGRAM_NAME_MAX      64
 _Static_assert(sizeof(((struct process_entry *)0)->name) == PROGRAM_NAME_MAX,
                "process_entry.name holds a whole program name");

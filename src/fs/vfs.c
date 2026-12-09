@@ -1910,10 +1910,16 @@ void vfs_init(void)
     struct filesystem *tmp = ramfs_create(UID_ROOT, GID_ROOT, 01777);
     struct filesystem *bin = bootfs_create(BOOT_FOLDER_PROGRAMS);
     struct filesystem *res = bootfs_create(BOOT_FOLDER_RESOURCES);
-    if (root == NULL || tmp == NULL || bin == NULL || res == NULL)
+    /* /dev (devfs.c) and, in it, /dev/shm: shared memory by name, for
+     * everybody and sticky like /tmp. */
+    struct filesystem *dev = devfs_create();
+    struct filesystem *shm = ramfs_create(UID_ROOT, GID_ROOT, 01777);
+    if (root == NULL || tmp == NULL || bin == NULL || res == NULL || dev == NULL || shm == NULL)
         panic("vfs_init: out of memory");
+    ramfs_unlink_open(shm);
     if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/res") < 0 ||
         vfs_mkdir("/tmp") < 0 || vfs_mount("/bin", bin) < 0 || vfs_mount("/res", res) < 0 ||
-        vfs_mount("/tmp", tmp) < 0)
+        vfs_mount("/tmp", tmp) < 0 || vfs_mkdir("/dev") < 0 || vfs_mount("/dev", dev) < 0 ||
+        vfs_mount("/dev/shm", shm) < 0)
         panic("vfs_init: can't set up the root directory");
 }

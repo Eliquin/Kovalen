@@ -1,0 +1,372 @@
+/*
+ * musl_test.c - programs built with Kovalen's musl (docs/MUSL.md) run.
+ *
+ * The checks themselves run inside the programs (user/musl/tests/): musl
+ * is the C library of ported programs, and its translation layer turns
+ * Linux system calls into Kovalen's in user space, so the place to see it
+ * work is a real program. The kernel's part, checked here: such a program
+ * - marked as Kovalen's by musl's crt1.o (abi/program.h) - loads, gets
+ * the System V start (arguments and the auxiliary vector), and exits 0,
+ * both on the console and with its standard output redirected to a file.
+ *
+ * Phase 2's programs check the rest of the translation layer the same way:
+ * muslthreads (pthreads on THREAD_CREATE_EX and the futex calls, with a
+ * stress round), muslsignals (handlers, masks, waits, timers) and
+ * muslfiles (files and folders, pipes, poll and select, TCP and UDP over
+ * loopback, posix_spawn with an environment, the console's size).
+ * And libctest: musl's own test suite, libc-test (tools/fetch_libc_test.sh,
+ * tools/build_libc_test.sh), each test in a process of its own, against
+ * the list of failures Kovalen expects (user/musl/libc-test/).
+ */
+#include "test/ktest.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "fs/vfs.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "lib/kprintf.h"
+#include "lib/format.h"
+#include "proc/terminal.h"
+#include "drivers/screen.h"
+#include "abi/syscall.h"
+#include "boot/boot_info.h"
+
+#define OUT "/tmp/musl-test.out"
+
+/* Run argv as `who` (standard output to OUT if to_file), for at most
+ * `seconds`; its exit code. */
+static int run_for(const char *const *argv, size_t argc, struct cred who,
+                   bool to_file, uint32_t seconds)
+{
+    struct vfs_file *log = NULL;
+    struct spawn_std std = { 0 };
+    if (to_file) {
+        int err = vfs_open(OUT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &log);
+        if (err < 0)
+            return err;
+        std.object[1] = &log->object;
+        std.object[2] = &log->object;
+        std.rights[1] = RIGHT_WRITE;
+        std.rights[2] = RIGHT_WRITE;
+    }
+    struct process *p;
+    int err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &who,
+                                 to_file ? &std : NULL, &p);
+    if (log != NULL)
+        vfs_close(log);
+    if (err < 0)
+        return err;
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms((uint64_t)seconds * 1000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    return code;
+}
+
+static int run(const char *const *argv, size_t argc, struct cred who, bool to_file)
+{
+    return run_for(argv, argc, who, to_file, 60);
+}
+
+KTEST(a_program_built_with_musl_runs_on_the_console)
+{
+    const char *argv[] = { "muslhello" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(argv, 1, user, false), 0);
+}
+
+KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
+{
+    const char *argv[] = { "muslhello", "file" };
+    struct cred user = CRED_USER;
+    int code = run(argv, 2, user, true);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
+    char text[512] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    if (code != 0)
+        kprintf("muslhello said:\n%s\n", text);
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, "Hello from musl on Kovalen!\n") == text);
+    KCHECK(strstr(text, "muslhello: all checks passed\n") != NULL);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+/* Run a Phase 2 test program with its output in OUT; it must exit 0 and
+ * say "<name>: all checks passed". */
+static void run_checks(struct ktest_context *ktest_ctx, const char *name,
+                       const char *const *argv, size_t argc)
+{
+    struct cred user = CRED_USER;
+    int code = run(argv, argc, user, true);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
+    char text[2048] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    char passed[64];
+    ksnprintf(passed, sizeof passed, "%s: all checks passed\n", name);
+    if (code != 0 || strstr(text, passed) == NULL)
+        kprintf("%s (exit %d) said:\n%s\n", name, code, text);
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, passed) != NULL);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+KTEST(musl_threads_mutexes_conditions_and_cancellation_work)
+{
+    const char *argv[] = { "muslthreads" };
+    run_checks(ktest_ctx, "muslthreads", argv, 1);
+}
+
+KTEST(musl_signals_handlers_waits_and_timers_work)
+{
+    const char *argv[] = { "muslsignals" };
+    run_checks(ktest_ctx, "muslsignals", argv, 1);
+}
+
+KTEST(musl_files_pipes_sockets_and_spawn_work)
+{
+    const char *argv[] = { "muslfiles" };
+    run_checks(ktest_ctx, "muslfiles", argv, 1);
+    /* Once more on the console: isatty, the console's size and modes. */
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(argv, 1, user, false), 0);
+}
+
+/* SYS_CONSOLE_INFO: a program on the screen's console gets the text
+ * window's real size (TIOCGWINSZ), and the console always reads lines
+ * with echo (TCGETS). */
+KTEST(the_console_tells_its_size_and_modes)
+{
+    struct console_info info;
+    memset(&info, 0xff, sizeof info);
+    console_info_fill(&info);
+    KCHECK(info.columns > 0 && info.rows > 0);
+    KCHECK_EQ(info.modes, CONSOLE_LINE_MODE | CONSOLE_ECHO);
+    KCHECK_EQ(info.flags & CONSOLE_INFO_WINDOW, 0u);
+    if (screen_window_columns() > 0 && screen_window_rows() > 0) {
+        KCHECK_EQ(info.columns, (uint32_t)screen_window_columns());
+        KCHECK_EQ(info.rows, (uint32_t)screen_window_rows());
+        KCHECK_EQ(info.flags & CONSOLE_INFO_SIZE_GUESSED, 0u);
+    } else {
+        KCHECK_EQ(info.columns, CONSOLE_DEFAULT_COLUMNS);
+        KCHECK_EQ(info.rows, CONSOLE_DEFAULT_ROWS);
+        KCHECK(info.flags & CONSOLE_INFO_SIZE_GUESSED);
+    }
+}
+
+/* Find `needle` in text[0..size). */
+static const char *find_in(const char *text, size_t size, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= size; i++)
+        if (memcmp(text + i, needle, n) == 0)
+            return text + i;
+    return NULL;
+}
+
+/* libc-test: every test that is not on the expected-failures list
+ * passes, and every one on it still fails (else the list is stale). */
+KTEST(musl_libc_test_has_no_unexpected_failures)
+{
+    const char *argv[] = { "libctest" };
+    struct cred user = CRED_USER;
+    int code = run_for(argv, 1, user, true, 400);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 20, &data, &size), 0);
+    const char *text = data != NULL ? data : "";
+    bool clean = code == 0 &&
+                 find_in(text, size, "libctest: no unexpected failures\n") != NULL;
+    if (!clean) {
+        kprintf("libctest (exit %d) said:\n", code);
+        char chunk[257];
+        for (size_t at = 0; at < size; at += 256) {
+            size_t n = size - at < 256 ? size - at : 256;
+            memcpy(chunk, text + at, n);
+            chunk[n] = 0;
+            kprintf("%s", chunk);
+        }
+    } else {
+        /* The summary line, for the log. */
+        const char *line = find_in(text, size, "libctest: ");
+        char summary[160] = { 0 };
+        if (line != NULL) {
+            size_t n = 0;
+            while (n < sizeof summary - 1 && line + n < text + size && line[n] != '\n')
+                n++;
+            memcpy(summary, line, n);
+            kprintf("%s\n", summary);
+        }
+    }
+    KCHECK(clean);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+/* Phase 3's calls (docs/MUSL.md section 5.6): eventfd, timerfd, signalfd,
+ * epoll, memfd_create, /dev/null and /dev/zero, and shm_open between two
+ * programs. */
+KTEST(musl_eventfd_timerfd_signalfd_epoll_memfd_and_shm_work)
+{
+    const char *argv[] = { "muslevents" };
+    run_checks(ktest_ctx, "muslevents", argv, 1);
+}
+
+/* A musl program that faults (a NULL pointer, its main or a thread's
+ * stack overflowing, abort, a handler that returns) ends alone, with the
+ * signal waitpid reports; its parent and the kernel go on. */
+KTEST(a_musl_program_that_crashes_takes_down_only_itself)
+{
+    const char *argv[] = { "muslcrash" };
+    run_checks(ktest_ctx, "muslcrash", argv, 1);
+    /* And another program runs fine afterwards. */
+    const char *hello[] = { "muslhello" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(hello, 1, user, false), 0);
+}
+
+/* The C libraries compared (docs/MUSL.md section 8.2): muslbench and
+ * libbench make the same measurements (user/musl/bench/libc_bench.h),
+ * a tenth of them here; with "bench=full" on the kernel's command line
+ * (make test-one KTEST=libc_benchmarks KTEST_CMDLINE=bench=full) all of
+ * them - the numbers in docs/MUSL.md. The numbers go to the log; the
+ * test only wants both to finish. */
+static void run_bench(struct ktest_context *ktest_ctx, const char *name)
+{
+    bool full = boot_cmdline_has("bench=full");
+    const char *argv[] = { name, "--quick" };
+    struct cred user = CRED_USER;
+    int code = run_for(argv, full ? 1 : 2, user, true, 300);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
+    char text[4096] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    kprintf("%s", text);
+    char done[64];
+    ksnprintf(done, sizeof done, "%s: done\n", name);
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, done) != NULL);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+KTEST(libc_benchmarks_run_with_musl_and_with_user_lib)
+{
+    run_bench(ktest_ctx, "muslbench");
+    run_bench(ktest_ctx, "libbench");
+}
+
+/* A real program, unchanged (docs/MUSL.md section 8.3): Lua 5.4.7 from its
+ * release tarball, built by its own Makefile with the musl wrapper. It
+ * runs this script - numbers through printf and strtod, patterns, sort,
+ * coroutines, errors through setjmp/longjmp, its stack overflowing
+ * safely, 200 000 allocations collected, files in /tmp, time and dates,
+ * the compiler at run time. */
+static const char lua_script[] =
+    "local n = 0\n"
+    "local function check(ok, what)\n"
+    "  n = n + 1\n"
+    "  if not ok then print(\"lua: FAILED \" .. what); os.exit(1) end\n"
+    "end\n"
+    "check(arg[1] == \"kovalen\" and #arg == 1, \"arguments\")\n"
+    "check(_VERSION == \"Lua 5.4\", \"version\")\n"
+    "-- numbers: printf and strtod underneath\n"
+    "check(tostring(1/3) == \"0.33333333333333\", \"tostring float\")\n"
+    "check(string.format(\"%5.2f|%g|%x|%q\", 3.14159, 1e20, 255, \"a\\nb\") == \" 3.14|1e+20|ff|\\\"a\\\\\\nb\\\"\", \"format\")\n"
+    "check(tonumber(\"0x1p4\") == 16.0 and tonumber(\"  12.5e1 \") == 125.0 and tonumber(\"z\") == nil, \"tonumber\")\n"
+    "check(math.maxinteger + 1 == math.mininteger and 7 // 2 == 3 and 7.0 // 2 == 3.0, \"integers\")\n"
+    "check(math.abs(math.sin(math.pi / 6) - 0.5) < 1e-12 and math.sqrt(2) ^ 2 - 2 < 1e-12, \"math\")\n"
+    "check(math.floor(-3.5) == -4 and math.fmod(7, 3) == 1 and math.huge > 1e308, \"math 2\")\n"
+    "-- strings and patterns\n"
+    "local s = \"The quick brown fox\"\n"
+    "check(s:upper() == \"THE QUICK BROWN FOX\" and s:rep(2, \"-\"):len() == 39, \"string\")\n"
+    "local words = {}\n"
+    "for w in s:gmatch(\"%a+\") do words[#words + 1] = w end\n"
+    "check(#words == 4 and words[4] == \"fox\", \"gmatch\")\n"
+    "check((\"hello world\"):gsub(\"o\", \"0\") == \"hell0 w0rld\", \"gsub\")\n"
+    "check(string.pack(\"<i4\", 0x01020304) == \"\\4\\3\\2\\1\", \"pack\")\n"
+    "check(utf8.len(\"na\\u{EF}ve\") == 5 and utf8.char(0x263A) == \"\\u{263A}\", \"utf8\")\n"
+    "-- tables, sort, closures\n"
+    "local t = {}\n"
+    "for i = 1, 1000 do t[i] = (i * 7919) % 1000 end\n"
+    "table.sort(t)\n"
+    "local sorted = true\n"
+    "for i = 2, #t do if t[i - 1] > t[i] then sorted = false end end\n"
+    "check(sorted and t[1] == 0 and t[1000] == 999, \"sort\")\n"
+    "check(table.concat({1, 2, 3}, \",\") == \"1,2,3\", \"concat\")\n"
+    "local function counter() local c = 0; return function() c = c + 1; return c end end\n"
+    "local c1 = counter(); c1(); c1()\n"
+    "check(c1() == 3, \"closure\")\n"
+    "-- coroutines\n"
+    "local co = coroutine.wrap(function(a) local b = coroutine.yield(a + 1); return b * 2 end)\n"
+    "check(co(1) == 2 and co(10) == 20, \"coroutine\")\n"
+    "-- errors (setjmp/longjmp underneath), and the stack overflowing safely\n"
+    "local ok, err = pcall(error, {code = 42})\n"
+    "check(not ok and err.code == 42, \"pcall\")\n"
+    "local function deep(k) return 1 + deep(k + 1) end\n"
+    "ok, err = pcall(deep, 1)\n"
+    "check(not ok and tostring(err):find(\"stack overflow\") ~= nil, \"stack overflow caught\")\n"
+    "-- memory: allocate and collect a lot\n"
+    "local big = {}\n"
+    "for i = 1, 200000 do big[i] = { i, tostring(i) } end\n"
+    "check(#big == 200000 and big[123456][2] == \"123456\", \"allocate\")\n"
+    "big = nil\n"
+    "collectgarbage()\n"
+    "check(collectgarbage(\"count\") < 10000, \"collect\")\n"
+    "-- files: io on /tmp (open, write, seek, lines, rename, remove, tmpname)\n"
+    "local path = \"/tmp/lua-check.txt\"\n"
+    "local f = assert(io.open(path, \"w\"))\n"
+    "for i = 1, 100 do f:write(\"line \", i, \"\\n\") end\n"
+    "f:close()\n"
+    "f = assert(io.open(path, \"r\"))\n"
+    "local count = 0\n"
+    "for line in f:lines() do count = count + 1 end\n"
+    "check(count == 100, \"lines\")\n"
+    "check(f:seek(\"set\", 5) == 5 and f:read(\"l\") == \"1\", \"seek\")\n"
+    "check(f:seek(\"end\") == 792, \"size\")\n"
+    "f:close()\n"
+    "check(os.rename(path, path .. \".2\") and io.open(path) == nil, \"rename\")\n"
+    "check(os.remove(path .. \".2\") and not os.remove(path .. \".2\"), \"remove\")\n"
+    "local tmp = os.tmpname()\n"
+    "check(tmp:sub(1, 5) == \"/tmp/\" and os.remove(tmp), \"tmpname\")\n"
+    "local nf, msg = io.open(\"/no/such/file\")\n"
+    "check(nf == nil and msg:find(\"No such file\") ~= nil, \"strerror\")\n"
+    "-- time and environment\n"
+    "check(os.time() > 1700000000 and os.clock() >= 0, \"time\")\n"
+    "check(os.date(\"!%Y-%m-%d %H:%M:%S\", 86400 * 365) == \"1971-01-01 00:00:00\", \"date\")\n"
+    "check(os.time({year = 2000, month = 1, day = 1, hour = 12}) > 0, \"mktime\")\n"
+    "check(os.getenv(\"NO_SUCH_VARIABLE\") == nil, \"getenv\")\n"
+    "-- load and string.dump: the compiler at run time\n"
+    "local fn = load(\"return function(x) return x * x end\")()\n"
+    "check(fn(12) == 144, \"load\")\n"
+    "check(load(string.dump(fn))(9) == 81, \"dump\")\n"
+    "print(string.format(\"lua: %d checks\", n))\n"
+    "print(\"lua: all checks passed\")\n";
+
+KTEST(lua_built_unchanged_with_musl_runs_a_script)
+{
+    const char *path = "/tmp/lua-check.lua";
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file), 0);
+    if (file == NULL)
+        return;
+    KCHECK_EQ(vfs_write(file, lua_script, sizeof lua_script - 1), (long)(sizeof lua_script - 1));
+    vfs_close(file);
+    const char *argv[] = { "lua", path, "kovalen" };
+    run_checks(ktest_ctx, "lua", argv, 3);
+    vfs_unlink(path);
+}

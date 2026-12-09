@@ -22,10 +22,15 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 struct process;
 
 #define ELF_MAX_SEGMENTS 16
+/* PT_NOTE segments looked at for the Kovalen mark (abi/program.h): the
+ * first few, of at most ELF_NOTE_MAX bytes each; others are ignored. */
+#define ELF_MAX_NOTES    4
+#define ELF_NOTE_MAX     512
 
 struct elf_segment {
     uint64_t address;       /* where in the process's memory     */
@@ -35,13 +40,31 @@ struct elf_segment {
     unsigned vmm_flags;     /* VMM_WRITE / VMM_EXEC              */
 };
 
+struct elf_note {
+    uint64_t file_offset;   /* inside the file, checked              */
+    uint64_t file_size;     /* 1..ELF_NOTE_MAX                       */
+};
+
 struct elf_info {
     uint64_t           entry;
     size_t             segment_count;
     struct elf_segment segments[ELF_MAX_SEGMENTS];
+    /* The program header table: where it is in the file, how many
+     * entries, and its address in the program's memory if a loaded
+     * segment holds it (0: it isn't loaded; the start code gets a copy,
+     * abi/program.h's AT_PHDR). */
+    uint64_t           phdr_offset;
+    uint64_t           phdr_count;
+    uint64_t           phdr_address;
+    /* The candidate notes for the Kovalen mark (at least one, or the
+     * file is refused). Their CONTENTS are checked by elf_marked. */
+    size_t             note_count;
+    struct elf_note    notes[ELF_MAX_NOTES];
 };
 
-/* Validate a program file. 0, or -ENOEXEC (with no side effects). */
+/* Validate a program file's structure: header, segments, at least one
+ * PT_NOTE inside the file. 0, or -ENOEXEC (with no side effects). Whether
+ * it is a Kovalen program is elf_marked's question (the loaders ask it). */
 int elf_check(const void *image, size_t size, struct elf_info *info);
 
 /* The same check from the parts a loader reads first, for a file of
@@ -54,7 +77,17 @@ int elf_header_table(const void *header, size_t header_size, uint64_t file_size,
 int elf_check_parts(const void *header, size_t header_size, const void *table,
                     size_t table_size, uint64_t file_size, struct elf_info *info);
 
-/* Check, then create the segments in `p` and copy the program in.
+/* Do these note bytes (one PT_NOTE segment's contents) hold the Kovalen
+ * mark - "Kovalen", KOVALEN_NOTE_PROGRAM, an ABI number from 1 to
+ * KOVALEN_NOTE_ABI (abi/program.h)? Every note's sizes are checked; a
+ * malformed one ends the search (false). */
+bool elf_note_is_kovalen(const void *notes, size_t size);
+
+/* Is the checked file `image` (info from elf_check) a Kovalen program? */
+bool elf_marked(const void *image, size_t size, const struct elf_info *info);
+
+/* Check (structure and mark), then create the segments in `p` and copy
+ * the program in.
  * Returns 0 with *entry_out set, -ENOEXEC or -ENOMEM. */
 int elf_load(struct process *p, const void *image, size_t size, uint64_t *entry_out);
 
@@ -68,10 +101,11 @@ int elf_load(struct process *p, const void *image, size_t size, uint64_t *entry_
  * last, partial page of its file bytes and the zeroes after them (.bss)
  * get the program's own pages, so the file's bytes after the segment
  * never show. Other segments are copied, as elf_load does.
- * Returns 0 with *entry_out set, -ENOEXEC, -ENOMEM or a read error.
+ * The file must carry the Kovalen mark (elf_note_is_kovalen). Returns 0
+ * with *info_out filled in, -ENOEXEC, -ENOMEM or a read error.
  */
 struct vfs_file;
 int elf_load_file(struct process *p, struct vfs_file *file, uint64_t size,
-                  uint64_t *entry_out);
+                  struct elf_info *info_out);
 
 #endif

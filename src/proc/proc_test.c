@@ -12,6 +12,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "proc/elf.h"
+#include "abi/program.h"
 #include "proc/port.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -633,5 +634,62 @@ KTEST(the_elf_loader_rejects_damaged_program_files)
     DAMAGED("huge segment",            put64(phdr(2) + P_MEMSZ, 1ull << 46));
     DAMAGED("cut off",                 elf_size = 40);
 #undef DAMAGED
+    kfree(elf_copy);
+}
+
+/* The Kovalen mark (abi/program.h): a file without it is not a Kovalen
+ * program and is refused, whatever else is right about it. */
+KTEST(programs_without_the_kovalen_mark_are_refused)
+{
+    const void *image;
+    KCHECK(program_find("hello", &image, &elf_size));
+    elf_copy = kmalloc(elf_size);
+    KCHECK(elf_copy != NULL);
+    memcpy(elf_copy, image, elf_size);
+    struct elf_info info;
+    KCHECK_EQ(elf_check(elf_copy, elf_size, &info), 0);
+    KCHECK(info.note_count >= 1);
+    KCHECK(elf_marked(elf_copy, elf_size, &info));
+    size_t note = (size_t)info.notes[0].file_offset;
+
+    /* Each change to the note makes the file unmarked. */
+    static const struct { size_t offset; uint32_t value; } changes[] = {
+        { 0, 7 },           /* namesz      */
+        { 4, 8 },           /* descsz      */
+        { 8, 2 },           /* type        */
+        { 12, 0x4c564f4b }, /* the name    */
+        { 20, 0 },          /* ABI 0       */
+        { 20, KOVALEN_NOTE_ABI + 1 },   /* an ABI from the future */
+        { 4, 0xfffffff0 },  /* sizes past the segment's end */
+    };
+    for (size_t i = 0; i < sizeof changes / sizeof changes[0]; i++) {
+        memcpy(elf_copy, image, elf_size);
+        put32(note + changes[i].offset, changes[i].value);
+        KCHECK(!elf_marked(elf_copy, elf_size, &info));
+        uint64_t entry;
+        KCHECK_EQ(elf_load(NULL, elf_copy, elf_size, &entry), -ENOEXEC);
+    }
+    /* No PT_NOTE at all: refused by the structural check already. */
+    memcpy(elf_copy, image, elf_size);
+    uint16_t phnum;
+    memcpy(&phnum, elf_copy + E_PHNUM, 2);
+    for (int i = 0; i < phnum; i++)
+        if (elf_copy[phdr(i)] == 4)             /* PT_NOTE */
+            put32(phdr(i), 0x6474e550);         /* PT_GNU_EH_FRAME: not a note */
+    KCHECK_EQ(elf_check(elf_copy, elf_size, &info), -ENOEXEC);
+
+    /* The note parser on its own: a well-formed note after another. */
+    uint8_t two[48] = { 0 };
+    uint32_t first[3] = { 4, 4, 3 };            /* "GNU\0", a 4-byte desc */
+    memcpy(two, first, 12);
+    memcpy(two + 12, "GNU", 4);
+    uint32_t second[3] = { 8, 4, KOVALEN_NOTE_PROGRAM };
+    memcpy(two + 20, second, 12);
+    memcpy(two + 32, "Kovalen", 8);
+    uint32_t abi = 1;
+    memcpy(two + 40, &abi, 4);
+    KCHECK(elf_note_is_kovalen(two, 44));
+    KCHECK(!elf_note_is_kovalen(two, 43));      /* cut off */
+    KCHECK(!elf_note_is_kovalen(two, 20));      /* only the first */
     kfree(elf_copy);
 }

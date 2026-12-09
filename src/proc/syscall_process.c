@@ -145,8 +145,12 @@ static int64_t status_op(uint64_t handle, uint64_t out)
 
 static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
 {
+    struct process_spawn_env request_env;
     struct process_spawn request;
     if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
+        return -EFAULT;
+    if ((request.flags & PROCESS_SPAWN_ENVIRONMENT) &&
+        copy_from_user(&request_env, (const void *)request_user, sizeof request_env) < 0)
         return -EFAULT;
     /* The answer's place is written now, while a bad one can still be
      * refused without a child: once the child runs, the caller must be
@@ -248,9 +252,17 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
         kfree(o);
         return result;
     }
+    /* Its environment, copied in now (proc/environment.h). */
+    struct spawn_env env = { 0 };
+    if (request.flags & PROCESS_SPAWN_ENVIRONMENT)
+        result = env_copy_from_user(request_env.envp, request_env.envc, &env);
     struct process *child = NULL;
-    result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
-                                  &cred, flags, &child);
+    if (result >= 0)
+        result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
+                                      &cred, flags,
+                                      (request.flags & PROCESS_SPAWN_ENVIRONMENT) ? &env : NULL,
+                                      &child);
+    env_free(&env);
     pipe_spawn_std_put(&std);
     if (result < 0) {
         kfree(o);

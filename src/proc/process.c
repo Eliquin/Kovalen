@@ -33,6 +33,7 @@
 #include "lib/panic.h"
 #include "lib/kprintf.h"
 #include "lib/random.h"
+#include "abi/program.h"
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
 #include "security/apps.h"         /* installed apps by name */
 #include "sched/poll.h"
@@ -119,6 +120,7 @@ static void free_process(struct process *p)
         terminal_put(p->terminal);
     security_unprotect(p);      /* S4: no stale "protected" pointer */
     signal_process_free(p);     /* K98: signals still queued for it */
+    env_free(&p->environment);
     p->magic = 0;
     kfree(p);
 }
@@ -207,17 +209,17 @@ static void process_discard(struct process *p)
 }
 
 /*
- * Put the arguments on the new program's stack:
- *
- *   p->stack_top    -> +---------------------------+
- *                      | "hello\0" "world\0" ...   |  the strings
- *                      +---------------------------+
- *                      | argv[0] argv[1] ... NULL  |  pointers to them
- *   initial rsp     -> +---------------------------+  (16-byte aligned)
- *
- * main() receives argc and argv in registers (rdi, rsi).
+ * The new program's stack, laid out as the System V ABI says (abi/
+ * program.h has the picture): argc, argv[] and NULL, envp[] (p's
+ * environment) and NULL, the auxiliary vector, and above them the bytes
+ * they point at.
+ * Everything is built in a kernel buffer and written with one copy.
+ * rdi = argc, rsi = argv as well (the user library's crt0 reads those).
  */
-static int push_arguments(struct process *p, const char *const *argv, size_t argc)
+#define START_AUX_MAX 22                /* (type, value) pairs, AT_NULL included */
+
+static int push_arguments(struct process *p, const char *const *argv, size_t argc,
+                          const struct elf_info *elf, struct vfs_file *image)
 {
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
@@ -226,31 +228,84 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
         strings_size += strlen(argv[i]) + 1;
     if (strings_size > SPAWN_MAX_ARG_BYTES)
         return -E2BIG;
+    static const char platform[] = "x86_64";
+    size_t path_size = strlen(p->path) + 1;
+    /* The program headers, copied when no loaded segment holds them. At
+     * most 64 entries of 56 bytes (elf.c). */
+    size_t phdr_size = elf->phdr_address == 0 ? (size_t)elf->phdr_count * 56 : 0;
+    const struct spawn_env *env = &p->environment;
 
-    uint64_t strings = ALIGN_DOWN(p->stack_top - strings_size, 8);
-    uint64_t pointers = strings - (argc + 1) * sizeof(uint64_t);
-    uint64_t rsp = ALIGN_DOWN(pointers, 16);
-    if (pointers - rsp < 8)
-        rsp -= 16;          /* keep a gap: nothing below argv is live data */
+    /* The data area, from the top down: environment, strings, path,
+     * platform, random bytes, program headers (8-byte aligned). */
+    size_t data_size = ALIGN_UP(strings_size + env->size + path_size + sizeof platform, 8) +
+                       16 + phdr_size;
+    size_t vector_words = 1 + (argc + 1) + (env->count + 1) + 2 * START_AUX_MAX;
+    size_t total = ALIGN_UP(data_size + vector_words * 8, 16) + 16;
+    uint64_t rsp = ALIGN_DOWN(p->stack_top - total, 16);
+    uint64_t data = p->stack_top - data_size;        /* 8-byte aligned */
+    uint8_t *buffer = kzalloc(p->stack_top - rsp);
+    if (buffer == NULL)
+        return -ENOMEM;
+#define AT(address) (buffer + ((address) - rsp))
 
-    uint64_t string_address = strings;
+    uint64_t phdr_copy = data;
+    uint64_t random_at = phdr_copy + phdr_size;
+    uint64_t platform_at = random_at + 16;
+    uint64_t path_at = platform_at + sizeof platform;
+    uint64_t string_at = path_at + path_size;
+    int err = 0;
+    if (phdr_size > 0) {
+        long n = vfs_pread(image, elf->phdr_offset, AT(phdr_copy), phdr_size);
+        err = n < 0 ? (int)n : (size_t)n != phdr_size ? -ENOEXEC : 0;
+    }
+    random_bytes(AT(random_at), 16);
+    memcpy(AT(platform_at), platform, sizeof platform);
+    memcpy(AT(path_at), p->path, path_size);
+
+    uint64_t *words = (uint64_t *)AT(rsp);
+    size_t w = 0;
+    words[w++] = argc;
+    uint64_t argv_at = rsp + 8;
     for (size_t i = 0; i < argc; i++) {
         size_t length = strlen(argv[i]) + 1;
-        int err = process_write_memory(p, string_address, argv[i], length);
-        if (err == 0)
-            err = process_write_memory(p, pointers + i * 8, &string_address, 8);
-        if (err < 0)
-            return err;
-        string_address += length;
+        memcpy(AT(string_at), argv[i], length);
+        words[w++] = string_at;
+        string_at += length;
     }
-    uint64_t null_pointer = 0;
-    int err = process_write_memory(p, pointers + argc * 8, &null_pointer, 8);
+    words[w++] = 0;                     /* end of argv            */
+    memcpy(AT(string_at), env->block, env->size);
+    for (size_t at = 0; at < env->size;) {
+        words[w++] = string_at + at;
+        at += strlen(env->block + at) + 1;
+    }
+    words[w++] = 0;                     /* end of envp            */
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    const uint64_t aux[][2] = {
+        { AT_PHDR, elf->phdr_address != 0 ? elf->phdr_address : phdr_copy },
+        { AT_PHENT, 56 }, { AT_PHNUM, elf->phdr_count }, { AT_PAGESZ, PAGE_SIZE },
+        { AT_BASE, 0 }, { AT_FLAGS, 0 }, { AT_ENTRY, elf->entry },
+        { AT_UID, p->cred.uid }, { AT_EUID, p->cred.uid },
+        { AT_GID, p->cred.gid }, { AT_EGID, p->cred.gid }, { AT_SECURE, 0 },
+        { AT_RANDOM, random_at }, { AT_HWCAP, edx }, { AT_HWCAP2, 0 }, { AT_CLKTCK, 100 },
+        { AT_PLATFORM, platform_at }, { AT_EXECFN, path_at }, { AT_NULL, 0 },
+    };
+    STATIC_ASSERT(sizeof aux / sizeof aux[0] <= START_AUX_MAX, "START_AUX_MAX");
+    for (size_t i = 0; i < sizeof aux / sizeof aux[0]; i++) {
+        words[w++] = aux[i][0];
+        words[w++] = aux[i][1];
+    }
+#undef AT
+    KASSERT(rsp + w * 8 <= data);
+    if (err == 0)
+        err = process_write_memory(p, rsp, buffer, p->stack_top - rsp);
+    kfree(buffer);
     if (err < 0)
         return err;
 
     p->start_stack = rsp;
     p->start_argc = argc;
-    p->start_argv = pointers;
+    p->start_argv = argv_at;
     return 0;
 }
 
@@ -379,6 +434,15 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
                        const struct cred *cred_in, const struct spawn_std *std,
                        struct process **out)
 {
+    return process_spawn_env(program, argv, argc, parent, cwd, flags_in, cred_in, std,
+                             NULL, out);
+}
+
+int process_spawn_env(const char *program, const char *const *argv, size_t argc,
+                      struct process *parent, const char *cwd, unsigned flags_in,
+                      const struct cred *cred_in, const struct spawn_std *std,
+                      const struct spawn_env *env, struct process **out)
+{
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
@@ -434,6 +498,19 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->command_line_cut = !join_command_line(argv, argc, p->command_line,
                                              sizeof p->command_line);
     p->cred = cred;
+    /* Its environment (proc/environment.h): given, its parent's, or its
+     * account's default one. */
+    if (env != NULL)
+        err = env_valid(env->block, env->size, env->count) ? env_copy(env, &p->environment)
+                                                           : -EINVAL;
+    else if (parent != NULL && parent->cred.uid == cred.uid && parent->cred.gid == cred.gid)
+        err = env_copy(&parent->environment, &p->environment);
+    else
+        err = env_default(&cred, &p->environment);
+    if (err < 0) {
+        process_discard(p);             /* closes the image too */
+        return err;
+    }
     /* Its console: its parent's, or the starting kernel thread's (a
      * terminal window's shell). Only the parent itself spawns its
      * children, so parent->terminal can't change under us. */
@@ -447,12 +524,16 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     random_bytes(random, sizeof random);
     p->stack_top = USER_STACK_TOP - (random[0] % ASLR_STACK_PAGES) * PAGE_SIZE;
     p->map_base = USER_MAP_START + (random[1] % ASLR_MAP_PAGES) * PAGE_SIZE;
-    err = elf_load_file(p, image, image_size, &p->start_entry);
-    if (err == 0)
+    struct elf_info *elf = kmalloc(sizeof *elf);
+    err = elf != NULL ? elf_load_file(p, image, image_size, elf) : -ENOMEM;
+    if (err == 0) {
+        p->start_entry = elf->entry;
         err = process_map_fixed(p, p->stack_top - USER_STACK_PAGES * PAGE_SIZE,
                                 USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
+    }
     if (err == 0)
-        err = push_arguments(p, argv, argc);
+        err = push_arguments(p, argv, argc, elf, image);
+    kfree(elf);
     if (err == 0 && (flags_in & SPAWN_PROTECTED))
         err = security_protect(p);      /* S4: before its first instruction */
     /* The account service: only the boot image's accountk, by its name. */

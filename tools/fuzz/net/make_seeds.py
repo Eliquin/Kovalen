@@ -206,6 +206,23 @@ def appconf_seeds():
             "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n"}
 
 
+def musl_seeds():
+    # Byte 0 picks the conversion (fuzz_musl.c); a few of each.
+    def s(kind, rest):
+        return bytes([kind]) + rest
+    path = b"/tmp/../usr/./lib//x"
+    return {"path": s(0, b"\x05/home" + b"\x00" + bytes([len(path) >> 8, len(path)]) + path),
+            "path-dirfd": s(0, b"\x04/tmp\x01\x00\x05../ab"),
+            "stat": s(1, b"\x00\x03/a\x00\x00\x00\x04hello\x00" + bytes(64)),
+            "fstat-pipe": s(1, b"\x07"),
+            "dirent": s(2, b"\x01/\x10\x00\x05\x01" + b"\x00\x03abc\x01" * 5),
+            "bind": s(3, b"\x10\x02\x00\x00\x50\x0a\x00\x02\x0f" + bytes(8) + b"\x00"),
+            "recvfrom": s(4, b"\x10\x02\x01\x00\x01\x00\x00\x10\x00\x0a\x00\x02\x02\x00\x35"),
+            "signal": s(5, b"\x0a\x00\x00\x00\x00\x00" + bytes(200)),
+            "wait": s(6, b"\x01\x00\x00\x00\x01\x00\x05"),
+            "statfs": s(7, b"\x00\x01\x01\x00\x02/a\x00" + b"fat32" + bytes(100))}
+
+
 def accounts_seeds():
     # Byte 0 even: an accounts file as accountk writes it; odd: a request.
     salt, digest = "00" * 16, "ab" * 32
@@ -304,7 +321,7 @@ def main():
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
                "searchidx": searchidx_seeds(), "fonts": font_seeds(),
-               "applist": applist_seeds(), "appconf": appconf_seeds()}
+               "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

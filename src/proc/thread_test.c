@@ -60,6 +60,19 @@ KTEST(threadtest_passes_as_an_ordinary_user_and_as_root)
     KCHECK_EQ(futex_waiters(), 0);      /* nobody left asleep */
 }
 
+/* The calls C libraries build pthreads on (abi/thread.h; musl Phase 2):
+ * THREAD_CREATE_EX with set and clear ids, THREAD_SET_CLEAR_ID,
+ * THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets and deadlines,
+ * FUTEX_WAKE_MASK, FUTEX_REQUEUE (with a compare, and with sleepers that
+ * time out after being moved). The checks run in threadtest. */
+KTEST(the_kernel_calls_pthreads_are_built_on_work)
+{
+    const char *argv[] = { "threadtest", "pthreadcalls" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+}
+
 /*
  * K44: a crash in a thread made by SYS_THREAD lists the thread's callers
  * up to its start function, and the list ends there cleanly (the start

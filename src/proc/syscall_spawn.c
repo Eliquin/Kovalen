@@ -18,12 +18,13 @@
 int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
                         const struct spawn_std *std)
 {
-    return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL);
+    return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL, NULL);
 }
 
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd_in,
-                             const struct cred *cred, unsigned flags, struct process **held)
+                             const struct cred *cred, unsigned flags,
+                             const struct spawn_env *env, struct process **held)
 {
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
@@ -70,7 +71,8 @@ int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
             strlcpy(cwd, cwd_in, sizeof cwd);
         else
             process_get_cwd(me, cwd);
-        result = process_spawn_with(name, pointers, argc, me, cwd, flags, cred, std, &child);
+        result = process_spawn_env(name, pointers, argc, me, cwd, flags, cred, std, env,
+                                   &child);
         if (result == 0) {
             result = child->pid;     /* the reference lives in our child list */
             if (held != NULL)

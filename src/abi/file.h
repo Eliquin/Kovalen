@@ -25,6 +25,8 @@
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2
 #define FILE_TYPE_LINK  3           /* a symbolic link (see LINKS below)     */
+#define FILE_TYPE_DEVICE 4          /* /dev/null, /dev/zero (fs/devfs.c): read
+                                     * and written, never mapped, size 0     */
 
 #define FILE_ATTR_READ_ONLY (1u << 0)
 #define FILE_ATTR_HIDDEN    (1u << 1)

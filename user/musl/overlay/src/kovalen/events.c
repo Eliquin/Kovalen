@@ -1,0 +1,794 @@
+/*
+ * events.c - eventfd, timerfd, signalfd, epoll and memfd_create on
+ * Kovalen's own mechanisms (docs/MUSL.md section 5.6).
+ *
+ * The first four are LAYER OBJECTS: a descriptor of kind KV_FD_OBJ names
+ * an entry of objs[] below, counted by the descriptors that name it
+ * (dup), freed with the last. Kovalen's SYS_HANDLE_WAIT watches pipes, so
+ * an object that becomes "readable" without anyone reading it carries a
+ * pipe of its own (its two handles, never descriptors) holding ONE byte
+ * exactly while it is readable:
+ *
+ *   eventfd    a 64-bit counter: write adds, read takes it (or 1 in
+ *              EFD_SEMAPHORE mode); readable while it is not 0
+ *   timerfd    a timer slot of timer.c whose helper thread counts
+ *              expirations here instead of sending a signal; read takes
+ *              the count; readable while it is not 0
+ *   signalfd   a signal set; read takes pending signals of the set
+ *              (sigtimedwait, signal.c) as signalfd_siginfo records.
+ *              Nothing tells a waiter that a blocked signal came, so a
+ *              poll or epoll that watches one looks again every few
+ *              milliseconds (debt K245)
+ *   epoll      an interest list (descriptor, events, data, the
+ *              descriptor's table entry when added); epoll_wait is a
+ *              poll of the list. Edge-triggered entries are reported as
+ *              level-triggered (correct for programs that read until
+ *              EAGAIN, as EPOLLET requires; more wake-ups). An entry
+ *              whose descriptor was closed (or now names something
+ *              else) is dropped - Linux keeps watching the open file
+ *              while any duplicate of it lives (K245)
+ *
+ * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c),
+ * created under a unique name and unlinked at once - which /dev/shm
+ * allows - so it is an ordinary descriptor (read, write, ftruncate,
+ * mmap MAP_SHARED, fstat) whose memory goes with its last open or
+ * mapping, as on Linux.
+ *
+ * Locking: each object has a spin lock, taken with every signal blocked
+ * (a handler may write to an eventfd); timer.c's helper thread takes it
+ * too and has no TLS, so nothing here that it calls may use TLS.
+ */
+#include "kovalen_impl.h"
+
+#define OBJ_MAX 64
+
+enum { OBJ_FREE, OBJ_EVENT, OBJ_TIMER, OBJ_SIGNAL, OBJ_EPOLL };
+
+/* Linux's flags and numbers. */
+#define L_O_NONBLOCK        04000
+#define L_O_CLOEXEC         02000000
+#define L_EFD_SEMAPHORE     1
+#define L_TFD_TIMER_ABSTIME 1
+#define L_TFD_CANCEL_ON_SET 2
+#define L_EPOLL_CTL_ADD     1
+#define L_EPOLL_CTL_DEL     2
+#define L_EPOLL_CTL_MOD     3
+#define L_EPOLLIN      0x001
+#define L_EPOLLPRI     0x002
+#define L_EPOLLOUT     0x004
+#define L_EPOLLERR     0x008
+#define L_EPOLLHUP     0x010
+#define L_EPOLLNVAL    0x020
+#define L_EPOLLRDNORM  0x040
+#define L_EPOLLRDBAND  0x080
+#define L_EPOLLWRNORM  0x100
+#define L_EPOLLWRBAND  0x200
+#define L_EPOLLRDHUP   0x2000
+#define L_EPOLLEXCLUSIVE (1u << 28)
+#define L_EPOLLWAKEUP  (1u << 29)
+#define L_EPOLLONESHOT (1u << 30)
+#define L_EPOLLET      (1u << 31)
+#define POLL_BITS (L_EPOLLIN | L_EPOLLPRI | L_EPOLLOUT | L_EPOLLRDNORM | L_EPOLLRDBAND | \
+                   L_EPOLLWRNORM | L_EPOLLWRBAND)
+#define L_MFD_CLOEXEC       1u
+#define L_MFD_ALLOW_SEALING 2u
+#define L_MFD_HUGETLB       4u
+#define COUNTER_MAX 0xfffffffffffffffeull
+#define SLICE_MS 20
+
+struct interest {
+	int fd;
+	unsigned events;
+	unsigned long long data;
+	unsigned long long entry;   /* the descriptor's table entry when added */
+	int disabled;               /* EPOLLONESHOT, reported */
+	int pad;
+};
+#define INTEREST_MAX KV_FD_MAX
+#define INTEREST_BYTES (INTEREST_MAX * sizeof(struct interest))
+
+struct obj {
+	int type;
+	int refs;
+	int lock;
+	int rd, wr;                     /* the readiness pipe, or -1 */
+	unsigned long long count;       /* eventfd: the counter; timerfd: expirations */
+	int semaphore;                  /* EFD_SEMAPHORE */
+	int timer;                      /* timerfd: timer.c's slot */
+	uint64_t mask;                  /* signalfd: its signals */
+	struct interest *list;          /* epoll: SYS_MEMORY_MAP'd, or 0 */
+	int n;
+	int rotate;                     /* where the next report starts */
+};
+
+static struct obj objs[OBJ_MAX];
+static int table_lock;
+
+static void lock_obj(struct obj *o, uint64_t *saved)
+{
+	uint64_t all = ~0ull;
+	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, &all, saved);
+	while (__atomic_exchange_n(&o->lock, 1, __ATOMIC_ACQUIRE))
+		KV0(SYS_YIELD);
+}
+
+static void unlock_obj(struct obj *o, const uint64_t *saved)
+{
+	__atomic_store_n(&o->lock, 0, __ATOMIC_RELEASE);
+	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, saved, 0);
+}
+
+/* A new object of `type` (refs 0: the descriptor installed counts). */
+static int obj_new(int type, int with_pipe)
+{
+	int ends[2] = { -1, -1 };
+	if (with_pipe) {
+		__kv_std_resolve();
+		long r = KV3(SYS_PIPE, PIPE_CREATE, ends, PIPE_NONBLOCK);
+		if (r < 0)
+			return (int)__kv_err(r);
+	}
+	while (__atomic_exchange_n(&table_lock, 1, __ATOMIC_ACQUIRE))
+		KV0(SYS_YIELD);
+	int found = -KE_MFILE;
+	for (int i = 0; i < OBJ_MAX; i++) {
+		if (objs[i].type == OBJ_FREE) {
+			__builtin_memset(&objs[i], 0, sizeof objs[i]);
+			objs[i].type = type;
+			objs[i].rd = ends[0];
+			objs[i].wr = ends[1];
+			objs[i].timer = -1;
+			found = i;
+			break;
+		}
+	}
+	__atomic_store_n(&table_lock, 0, __ATOMIC_RELEASE);
+	if (found < 0 && with_pipe) {
+		KV1(SYS_HANDLE_CLOSE, ends[0]);
+		KV1(SYS_HANDLE_CLOSE, ends[1]);
+	}
+	return found;
+}
+
+static void obj_free(int i)
+{
+	struct obj *o = &objs[i];
+	if (o->timer >= 0)
+		__kv_timer_fd_delete(o->timer);
+	if (o->rd >= 0)
+		KV1(SYS_HANDLE_CLOSE, o->rd);
+	if (o->wr >= 0)
+		KV1(SYS_HANDLE_CLOSE, o->wr);
+	if (o->list)
+		KV3(SYS_MEMORY, MEMORY_UNMAP, (long)o->list, INTEREST_BYTES);
+	__atomic_store_n(&o->type, OBJ_FREE, __ATOMIC_RELEASE);
+}
+
+hidden void __kv_obj_ref(int i)
+{
+	if ((unsigned)i < OBJ_MAX)
+		__atomic_add_fetch(&objs[i].refs, 1, __ATOMIC_RELAXED);
+}
+
+hidden void __kv_obj_unref(int i)
+{
+	if ((unsigned)i < OBJ_MAX && __atomic_sub_fetch(&objs[i].refs, 1, __ATOMIC_ACQ_REL) == 0)
+		obj_free(i);
+}
+
+/* Install object i as a descriptor (freeing it if that fails). */
+static long install(int i, long flags)
+{
+	unsigned f = ((flags & L_O_CLOEXEC) ? KV_FDF_CLOEXEC : 0) |
+	             ((flags & L_O_NONBLOCK) ? KV_FDF_NONBLOCK : 0);
+	int fd = __kv_fd_install(kv_fd_entry(i, KV_FD_OBJ, f), 0);
+	if (fd < 0)
+		obj_free(i);
+	return fd;
+}
+
+/* The object descriptor fd names, of `type` (0: any); -1 if none. */
+static int obj_of(long fd, int type)
+{
+	unsigned long long e = __kv_fd_get(fd);
+	if (e == 0 || KV_FD_KIND(e) != KV_FD_OBJ)
+		return -1;
+	int i = KV_FD_HANDLE(e);
+	if ((unsigned)i >= OBJ_MAX || (type && objs[i].type != type))
+		return -1;
+	return i;
+}
+
+/* The readiness byte (object locked): put while readable, taken when
+ * not. The pipe never holds more than one. */
+static void set_readable(struct obj *o, int on, int was)
+{
+	char byte = 1;
+	if (on && !was)
+		KV3(SYS_FILE_WRITE, o->wr, &byte, 1);
+	else if (!on && was)
+		KV3(SYS_FILE_READ, o->rd, &byte, 1);
+}
+
+/* Wait until o's pipe is readable (blocking, cancellable): 0 or -EINTR. */
+static long wait_readable(struct obj *o)
+{
+	struct handle_wait w = { o->rd, HANDLE_READABLE, 0, 0 };
+	long r = KVB3(SYS_HANDLE_WAIT, &w, 1, (long)TIMEOUT_FOREVER);
+	return r < 0 ? __kv_err(r) : 0;
+}
+
+/* --------------------------------------------------------- eventfd -- */
+
+hidden long __kv_eventfd2(unsigned long initial, long flags)
+{
+	if (flags & ~(long)(L_EFD_SEMAPHORE | L_O_CLOEXEC | L_O_NONBLOCK))
+		return -KE_INVAL;
+	int i = obj_new(OBJ_EVENT, 1);
+	if (i < 0)
+		return i;
+	struct obj *o = &objs[i];
+	o->semaphore = (flags & L_EFD_SEMAPHORE) != 0;
+	o->count = (unsigned)initial;
+	if (o->count)
+		set_readable(o, 1, 0);
+	return install(i, flags);
+}
+
+static long eventfd_read(struct obj *o, void *buffer, unsigned long size, unsigned fdf)
+{
+	if (size < 8)
+		return -KE_INVAL;
+	for (;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		unsigned long long c = o->count;
+		if (c) {
+			unsigned long long take = o->semaphore ? 1 : c;
+			o->count = c - take;
+			set_readable(o, o->count != 0, 1);
+			unlock_obj(o, &saved);
+			__builtin_memcpy(buffer, &take, 8);
+			return 8;
+		}
+		unlock_obj(o, &saved);
+		if (fdf & KV_FDF_NONBLOCK)
+			return -KE_AGAIN;
+		long r = wait_readable(o);
+		if (r < 0)
+			return r;
+	}
+}
+
+static long eventfd_write(struct obj *o, const void *data, unsigned long size, unsigned fdf)
+{
+	if (size < 8)
+		return -KE_INVAL;
+	unsigned long long add;
+	__builtin_memcpy(&add, data, 8);
+	if (add == ~0ull)
+		return -KE_INVAL;
+	for (;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		if (add <= COUNTER_MAX - o->count) {
+			int was = o->count != 0;
+			o->count += add;
+			set_readable(o, o->count != 0, was);
+			unlock_obj(o, &saved);
+			return 8;
+		}
+		unlock_obj(o, &saved);
+		if (fdf & KV_FDF_NONBLOCK)
+			return -KE_AGAIN;
+		/* Full (a reader will make room): rare; look again soon. */
+		long r = KVB2(SYS_SLEEP, 1, 0);
+		if (r == -KE_INTR)
+			return -KE_INTR;
+	}
+}
+
+/* --------------------------------------------------------- timerfd -- */
+
+hidden long __kv_timerfd_create(long clock, long flags)
+{
+	if (clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9)
+		return -KE_INVAL;       /* REALTIME, MONOTONIC, BOOTTIME (+ _ALARM) */
+	if (flags & ~(long)(L_O_CLOEXEC | L_O_NONBLOCK))
+		return -KE_INVAL;
+	int i = obj_new(OBJ_TIMER, 1);
+	if (i < 0)
+		return i;
+	long slot = __kv_timer_fd_create(clock == 0 || clock == 8 ? 0 : 1, i);
+	if (slot < 0) {
+		obj_free(i);
+		return slot;
+	}
+	objs[i].timer = (int)slot;
+	return install(i, flags);
+}
+
+/* timer.c's helper thread: `periods` more expirations. No TLS here. */
+hidden void __kv_timerfd_fired(int i, unsigned long long periods)
+{
+	struct obj *o = &objs[i];
+	uint64_t saved;
+	lock_obj(o, &saved);
+	if (o->type == OBJ_TIMER) {
+		int was = o->count != 0;
+		o->count += periods;
+		set_readable(o, 1, was);
+	}
+	unlock_obj(o, &saved);
+}
+
+hidden long __kv_timerfd_settime(long fd, long flags, const void *value, void *old)
+{
+	int i = obj_of(fd, 0);
+	if (i < 0)
+		return __kv_fd_get(fd) ? -KE_INVAL : -KE_BADF;
+	if (objs[i].type != OBJ_TIMER)
+		return -KE_INVAL;
+	if (flags & ~(long)(L_TFD_TIMER_ABSTIME | L_TFD_CANCEL_ON_SET))
+		return -KE_INVAL;
+	struct obj *o = &objs[i];
+	/* Setting it starts the count afresh. */
+	uint64_t saved;
+	lock_obj(o, &saved);
+	set_readable(o, 0, o->count != 0);
+	o->count = 0;
+	unlock_obj(o, &saved);
+	return __kv_timer_fd_arm(o->timer, flags & L_TFD_TIMER_ABSTIME, value, old);
+}
+
+hidden long __kv_timerfd_gettime(long fd, void *value)
+{
+	int i = obj_of(fd, 0);
+	if (i < 0)
+		return __kv_fd_get(fd) ? -KE_INVAL : -KE_BADF;
+	if (objs[i].type != OBJ_TIMER)
+		return -KE_INVAL;
+	return __kv_timer_fd_get(objs[i].timer, value);
+}
+
+static long timerfd_read(struct obj *o, void *buffer, unsigned long size, unsigned fdf)
+{
+	if (size < 8)
+		return -KE_INVAL;
+	for (;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		unsigned long long c = o->count;
+		if (c) {
+			o->count = 0;
+			set_readable(o, 0, 1);
+			unlock_obj(o, &saved);
+			__builtin_memcpy(buffer, &c, 8);
+			return 8;
+		}
+		unlock_obj(o, &saved);
+		if (fdf & KV_FDF_NONBLOCK)
+			return -KE_AGAIN;
+		long r = wait_readable(o);
+		if (r < 0)
+			return r;
+	}
+}
+
+/* -------------------------------------------------------- signalfd -- */
+
+#define UNCATCHABLE (SIGNAL_BIT(SIGKILL) | SIGNAL_BIT(19) /* SIGSTOP */)
+
+hidden long __kv_signalfd4(long fd, const void *mask, long size, long flags)
+{
+	if (size != 8 || (flags & ~(long)(L_O_CLOEXEC | L_O_NONBLOCK)))
+		return -KE_INVAL;
+	uint64_t set = *(const uint64_t *)mask & ~UNCATCHABLE;
+	if (fd != -1) {
+		int i = obj_of(fd, OBJ_SIGNAL);
+		if (i < 0)
+			return __kv_fd_get(fd) ? -KE_INVAL : -KE_BADF;
+		__atomic_store_n(&objs[i].mask, set, __ATOMIC_RELEASE);
+		return fd;
+	}
+	int i = obj_new(OBJ_SIGNAL, 0);
+	if (i < 0)
+		return i;
+	objs[i].mask = set;
+	return install(i, flags);
+}
+
+/* Linux's struct signalfd_siginfo (128 bytes). */
+struct kv_sfd_info {
+	uint32_t signo;
+	int32_t  error;
+	int32_t  code;
+	uint32_t pid, uid;
+	int32_t  fd;
+	uint32_t tid, band, overrun, trapno;
+	int32_t  status, int_value;
+	uint64_t ptr, utime, stime, addr;
+	uint16_t addr_lsb;
+	uint8_t  pad[46];
+};
+_Static_assert(sizeof(struct kv_sfd_info) == 128, "struct signalfd_siginfo");
+
+/* From the Linux siginfo_t that sigtimedwait fills (signal.c). */
+static void to_sfd(const unsigned char *si, struct kv_sfd_info *out)
+{
+	__builtin_memset(out, 0, sizeof *out);
+	int32_t w[8];
+	__builtin_memcpy(w, si, sizeof w);
+	out->signo = (uint32_t)w[0];
+	out->error = w[1];
+	out->code = w[2];
+	if (out->code == -2) {                  /* SI_TIMER */
+		out->tid = (uint32_t)w[4];
+		out->overrun = (uint32_t)w[5];
+	} else {
+		out->pid = (uint32_t)w[4];
+		out->uid = (uint32_t)w[5];
+	}
+	if (out->signo == SIGCHLD) {
+		out->status = w[6];
+	} else {
+		__builtin_memcpy(&out->ptr, si + 24, 8);
+		out->int_value = w[6];
+	}
+}
+
+static long signalfd_read(struct obj *o, void *buffer, unsigned long size, unsigned fdf)
+{
+	if (size < sizeof(struct kv_sfd_info))
+		return -KE_INVAL;
+	uint64_t set = __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE);
+	const long zero[2] = { 0, 0 };
+	unsigned long done = 0;
+	while (done + sizeof(struct kv_sfd_info) <= size) {
+		unsigned char si[128];
+		/* The first may wait; the rest only take what is there. */
+		int wait = done == 0 && !(fdf & KV_FDF_NONBLOCK);
+		long sig = __kv_sigtimedwait(&set, si, wait ? 0 : zero, 8);
+		if (sig < 0) {
+			if (done)
+				break;
+			return sig;
+		}
+		to_sfd(si, (struct kv_sfd_info *)((char *)buffer + done));
+		done += sizeof(struct kv_sfd_info);
+	}
+	return (long)done;
+}
+
+/* ----------------------------------------------------------- epoll -- */
+
+hidden long __kv_epoll_create1(long flags)
+{
+	if (flags & ~(long)L_O_CLOEXEC)
+		return -KE_INVAL;
+	int i = obj_new(OBJ_EPOLL, 0);
+	if (i < 0)
+		return i;
+	return install(i, flags);
+}
+
+static int find_interest(struct obj *o, long fd)
+{
+	for (int k = 0; k < o->n; k++)
+		if (o->list[k].fd == fd)
+			return k;
+	return -1;
+}
+
+struct kv_epoll_event {
+	uint32_t events;
+	uint64_t data;
+} __attribute__((__packed__));
+
+hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event_in)
+{
+	int i = obj_of(epfd, 0);
+	if (i < 0)
+		return __kv_fd_get(epfd) ? -KE_INVAL : -KE_BADF;
+	if (objs[i].type != OBJ_EPOLL || fd == epfd)
+		return -KE_INVAL;
+	unsigned long long e = __kv_fd_get(fd);
+	if (e == 0)
+		return -KE_BADF;
+	unsigned kind = KV_FD_KIND(e);
+	if (kind == KV_FD_FILE || kind == KV_FD_DIR)
+		return -KE_PERM;        /* as Linux: files are always ready */
+	struct kv_epoll_event ev = { 0, 0 };
+	if (op != L_EPOLL_CTL_DEL) {
+		if (!event_in)
+			return -KE_FAULT;
+		__builtin_memcpy(&ev, event_in, sizeof ev);
+	}
+	struct obj *o = &objs[i];
+	if (!o->list) {
+		struct memory_map_request req = {
+			.length = INTEREST_BYTES, .protection = MEMORY_READ | MEMORY_WRITE,
+			.flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS,
+		};
+		long a = KV2(SYS_MEMORY, MEMORY_MAP, &req);
+		if (a < 0)
+			return -KE_NOMEM;
+		uint64_t saved;
+		lock_obj(o, &saved);
+		if (!o->list)
+			o->list = (struct interest *)a;
+		else
+			a = -1;
+		unlock_obj(o, &saved);
+		if (a != -1 && (struct interest *)a != o->list)
+			KV3(SYS_MEMORY, MEMORY_UNMAP, a, INTEREST_BYTES);
+	}
+	uint64_t saved;
+	lock_obj(o, &saved);
+	int k = find_interest(o, fd);
+	long r = 0;
+	switch (op) {
+	case L_EPOLL_CTL_ADD:
+		if (k >= 0)
+			r = -KE_EXIST;
+		else if (o->n == INTEREST_MAX)
+			r = -KE_NOSPC;
+		else
+			o->list[o->n++] = (struct interest){ (int)fd, ev.events, ev.data, e, 0, 0 };
+		break;
+	case L_EPOLL_CTL_MOD:
+		if (k < 0) {
+			r = -KE_NOENT;
+		} else {
+			o->list[k].events = ev.events;
+			o->list[k].data = ev.data;
+			o->list[k].disabled = 0;
+		}
+		break;
+	case L_EPOLL_CTL_DEL:
+		if (k < 0)
+			r = -KE_NOENT;
+		else
+			o->list[k] = o->list[--o->n];
+		break;
+	default:
+		r = -KE_INVAL;
+	}
+	unlock_obj(o, &saved);
+	return r;
+}
+
+struct kv_pollfd {
+	int fd;
+	short events, revents;
+};
+
+/* The interest list as a poll array (object locked): entries whose
+ * descriptor is gone are dropped. Returns how many. */
+static int snapshot(struct obj *o, struct kv_pollfd *pfd, int *index)
+{
+	int n = 0;
+	for (int k = 0; k < o->n; ) {
+		struct interest *t = &o->list[k];
+		if (__kv_fd_get(t->fd) != t->entry) {
+			*t = o->list[--o->n];       /* closed or reused: dropped */
+			continue;
+		}
+		if (!t->disabled) {
+			pfd[n].fd = t->fd;
+			pfd[n].events = (short)(t->events & POLL_BITS);
+			pfd[n].revents = 0;
+			index[n++] = k;
+		}
+		k++;
+	}
+	return n;
+}
+
+static __thread int epoll_depth;    /* an epoll watched by an epoll ... */
+
+/* Wait on epoll object o; `peek`: only say whether something is ready
+ * (for poll on an epoll descriptor - one-shot entries stay armed). */
+static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, long timeout,
+                           int peek)
+{
+	unsigned long long deadline = 0;
+	if (timeout > 0)
+		deadline = __kv_monotonic_ns() + (unsigned long long)timeout * 1000000ull;
+	struct kv_pollfd pfd[INTEREST_MAX];
+	int index[INTEREST_MAX];
+	long got = 0;
+	for (;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		int n = o->list ? snapshot(o, pfd, index) : 0;
+		unlock_obj(o, &saved);
+		epoll_depth++;
+		long r = __kv_poll(pfd, n, timeout);
+		epoll_depth--;
+		if (r < 0) {
+			got = r;
+			break;
+		}
+		if (r > 0) {
+			lock_obj(o, &saved);
+			int start = n ? o->rotate % n : 0;
+			for (int j = 0; j < n && got < max; j++) {
+				int p = (start + j) % n;
+				if (!pfd[p].revents || (pfd[p].revents & L_EPOLLNVAL))
+					continue;
+				int k = index[p];
+				struct interest *t = &o->list[k];
+				if (k >= o->n || t->fd != pfd[p].fd || t->disabled)
+					continue;   /* changed meanwhile */
+				unsigned rev = (unsigned)(unsigned short)pfd[p].revents &
+				               (t->events | L_EPOLLERR | L_EPOLLHUP);
+				if ((rev & L_EPOLLHUP) && (t->events & L_EPOLLRDHUP))
+					rev |= L_EPOLLRDHUP;
+				if (!rev)
+					continue;
+				if (peek) {
+					got = 1;
+					break;
+				}
+				out[got].events = rev;
+				out[got].data = t->data;
+				got++;
+				if (t->events & L_EPOLLONESHOT)
+					t->disabled = 1;
+			}
+			if (!peek)
+				o->rotate = start + 1;
+			unlock_obj(o, &saved);
+		}
+		if (got || timeout == 0)
+			break;
+		if (timeout > 0) {
+			unsigned long long now = __kv_monotonic_ns();
+			if (now >= deadline)
+				break;
+			timeout = (long)((deadline - now + 999999) / 1000000);
+		}
+	}
+	return got;
+}
+
+hidden long __kv_epoll_pwait(long epfd, void *events_out, long max, long timeout,
+                             const void *mask, long mask_size)
+{
+	int i = obj_of(epfd, 0);
+	if (i < 0)
+		return __kv_fd_get(epfd) ? -KE_INVAL : -KE_BADF;
+	if (objs[i].type != OBJ_EPOLL || max <= 0 || max > INTEREST_MAX)
+		return -KE_INVAL;
+	if (epoll_depth > 4)
+		return -KE_INVAL;
+	uint64_t old_mask = 0;
+	if (mask) {
+		if (mask_size != 8)
+			return -KE_INVAL;
+		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, mask, &old_mask);
+	}
+	long got = epoll_wait_obj(&objs[i], events_out, max, timeout, 0);
+	if (mask)
+		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old_mask, 0);
+	return got;
+}
+
+/* ---------------------------------------------------- reads, writes -- */
+
+hidden long __kv_obj_read(int i, void *buffer, unsigned long size, unsigned fdf)
+{
+	if ((unsigned)i >= OBJ_MAX)
+		return -KE_BADF;
+	struct obj *o = &objs[i];
+	switch (o->type) {
+	case OBJ_EVENT:  return eventfd_read(o, buffer, size, fdf);
+	case OBJ_TIMER:  return timerfd_read(o, buffer, size, fdf);
+	case OBJ_SIGNAL: return signalfd_read(o, buffer, size, fdf);
+	default:         return -KE_INVAL;
+	}
+}
+
+hidden long __kv_obj_write(int i, const void *data, unsigned long size, unsigned fdf)
+{
+	if ((unsigned)i >= OBJ_MAX)
+		return -KE_BADF;
+	struct obj *o = &objs[i];
+	if (o->type == OBJ_EVENT)
+		return eventfd_write(o, data, size, fdf);
+	return -KE_INVAL;
+}
+
+/* ------------------------------------------------------------ poll -- */
+
+#define IN_BITS  (L_EPOLLIN | L_EPOLLRDNORM)
+#define OUT_BITS (L_EPOLLOUT | L_EPOLLWRNORM)
+
+hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, int *slices)
+{
+	*handle = -1;
+	*wanted = 0;
+	*slices = 0;
+	if ((unsigned)i >= OBJ_MAX)
+		return L_EPOLLNVAL;
+	struct obj *o = &objs[i];
+	short now = 0;
+	switch (o->type) {
+	case OBJ_EVENT:
+	case OBJ_TIMER:
+		if (__atomic_load_n(&o->count, __ATOMIC_ACQUIRE))
+			now |= events & IN_BITS;
+		if (o->type == OBJ_EVENT && __atomic_load_n(&o->count, __ATOMIC_ACQUIRE) < COUNTER_MAX)
+			now |= events & OUT_BITS;
+		if (!now && (events & IN_BITS)) {
+			*handle = o->rd;
+			*wanted = HANDLE_READABLE;
+		}
+		return now;
+	case OBJ_SIGNAL: {
+		uint64_t pending = 0;
+		KV2(SYS_SIGNAL, SIGNAL_PENDING, &pending);
+		if (pending & __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE))
+			now |= events & IN_BITS;
+		*slices = (events & IN_BITS) != 0;
+		return now;
+	}
+	case OBJ_EPOLL: {
+		/* Ready if anything it watches is (looked at, not waited on). */
+		if (!(events & IN_BITS) || epoll_depth > 4)
+			return 0;
+		*slices = 1;
+		return epoll_wait_obj(o, 0, 1, 0, 1) > 0 ? (events & IN_BITS) : 0;
+	}
+	default:
+		return L_EPOLLNVAL;
+	}
+}
+
+/* ---------------------------------------------------- memfd_create -- */
+
+static char *put_number(char *p, unsigned long v)
+{
+	char digits[24];
+	int n = 0;
+	do {
+		digits[n++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (n)
+		*p++ = digits[--n];
+	return p;
+}
+
+hidden long __kv_memfd_create(const char *name, long flags)
+{
+	/* (Seals are accepted and not kept; no huge pages.) */
+	if ((unsigned long)flags & ~(unsigned long)(L_MFD_CLOEXEC | L_MFD_ALLOW_SEALING))
+		return -KE_INVAL;
+	unsigned long length = 0;
+	while (name[length])
+		if (++length > 249)
+			return -KE_INVAL;
+	static unsigned sequence;
+	long pid = KV0(SYS_GETPID);
+	for (int attempt = 0; attempt < 100; attempt++) {
+		char path[64] = "/dev/shm/.memfd-";
+		char *p = path + 16;
+		p = put_number(p, (unsigned long)pid);
+		*p++ = '-';
+		p = put_number(p, __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED));
+		*p = 0;
+		long fd = __kv_openat(-100, path, 02 /* O_RDWR */ | 0100 /* O_CREAT */ |
+		                      0200 /* O_EXCL */ | 0400000 /* O_NOFOLLOW */ |
+		                      ((flags & L_MFD_CLOEXEC) ? L_O_CLOEXEC : 0), 0600);
+		if (fd == -KE_EXIST)
+			continue;
+		if (fd < 0)
+			return fd == -KE_NOENT ? -KE_NOSYS : fd;   /* no /dev/shm */
+		/* Nameless from now on: it goes with its last open or mapping. */
+		__kv_unlinkat(-100, path, 0);
+		return fd;
+	}
+	return -KE_EXIST;
+}
