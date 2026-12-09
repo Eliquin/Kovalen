@@ -201,6 +201,89 @@ $(MUSL_DIR)/bin/sqlite3: $(SQLITE_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MU
 	@mkdir -p $(dir $@)
 	@$(MUSL_CC) $(SQLITE_FLAGS) -o $@ $(SQLITE_DIR)/shell.c $(SQLITE_DIR)/sqlite3.c -lm
 
+# tcc, TinyCC: the C compiler Kovalen runs itself (docs/MUSL.md section 8).
+# One fixed commit (tools/fetch_tcc.sh: commit id and SHA-256 checked),
+# unpacked twice and built by TinyCC's own configure and Makefile, no file
+# changed:
+#   build/musl/tcc-host  for THIS machine, aimed at Kovalen's musl: it
+#                        compiles TinyCC's runtime, libtcc1.a, which can't
+#                        be made by the Kovalen tcc on this machine
+#   build/musl/tcc       the Kovalen program, with the musl wrapper as CC,
+#                        its paths where the app is installed
+#                        (/InstalledApps/tcc). Its build runs one helper,
+#                        c2str.exe, which must run HERE: it is compiled
+#                        with this machine's gcc first, as a native build
+#                        would. TinyCC's main() is renamed tcc_main in
+#                        its object (objcopy), and user/musl/tcc/
+#                        kovalen_tcc_start.c's main() calls it with
+#                        -static first: Kovalen runs static programs only.
+# Not a boot module but an app, tcc.kapp (apps/tcc/app.conf): the compiler
+# needs musl's 218 headers and libc.a beside it, and an installed app's
+# files are hash-checked as one (security/apps.c). The KTEST installs it,
+# compiles, and runs what it compiled from an allowed place.
+TCC_COMMIT   := 79ba990875c3c316f8cd06672896063e38f40887
+TCC_TARBALL  := external/tinycc-$(TCC_COMMIT).tar
+TCC_DIR      := $(MUSL_DIR)/tcc
+TCC_HOST_DIR := $(MUSL_DIR)/tcc-host
+TCC_APP      := /InstalledApps/tcc
+TCC_KAPP_DIR := $(MUSL_DIR)/tcc-app
+$(TCC_TARBALL): tools/fetch_tcc.sh
+	tools/fetch_tcc.sh
+	@touch $@
+$(TCC_DIR)/.unpacked $(TCC_HOST_DIR)/.unpacked: $(TCC_TARBALL)
+	@echo "  TCC  unpack $(TCC_COMMIT) in $(dir $@)"
+	@mkdir -p $(dir $@)
+	@tar -xf $(TCC_TARBALL) -C $(dir $@) --strip-components=1
+	@touch $@
+$(TCC_HOST_DIR)/libtcc1.a: $(TCC_HOST_DIR)/.unpacked $(MUSL_LIBC)
+	@echo "  TCC  libtcc1.a (a tcc for this machine, aimed at musl)"
+	@sysroot=$(abspath $(MUSL_SYSROOT)); cd $(TCC_HOST_DIR) && \
+	    ./configure --config-musl --enable-static --sysincludepaths=$$sysroot/include:{B}/include \
+	        --libpaths=$$sysroot/lib:{B} --crtprefix=$$sysroot/lib > build.log 2>&1 && \
+	    $(MAKE) -s tcc libtcc1.a >> build.log 2>&1 || { tail -30 build.log; exit 1; }
+$(MUSL_DIR)/bin/tcc: $(TCC_DIR)/.unpacked user/musl/tcc/kovalen_tcc_start.c $(MUSL_LIBC) \
+                     $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (TinyCC, its own configure and Makefile)"
+	@mkdir -p $(dir $@)
+	@cd $(TCC_DIR) && ./configure --cc="$(abspath $(MUSL_CC))" --config-musl --enable-static \
+	        --prefix=$(TCC_APP) --tccdir=$(TCC_APP)/lib/tcc \
+	        --sysincludepaths=$(TCC_APP)/include:{B}/include --libpaths=$(TCC_APP)/lib:{B} \
+	        --crtprefix=$(TCC_APP)/lib --extra-cflags=-O2 > build.log 2>&1 && \
+	    gcc -DC2STR conftest.c -o c2str.exe && \
+	    $(MAKE) -s tcc.o libtcc.a GITHASH=no >> build.log 2>&1 || { tail -30 build.log; exit 1; }
+	@objcopy --redefine-sym main=tcc_main $(TCC_DIR)/tcc.o $(TCC_DIR)/tcc-main.o
+	@$(MUSL_CC) -O2 -Wall -Wextra -Werror -c user/musl/tcc/kovalen_tcc_start.c \
+	    -o $(TCC_DIR)/kovalen_tcc_start.o
+	@$(MUSL_CC) -o $@ $(TCC_DIR)/kovalen_tcc_start.o $(TCC_DIR)/tcc-main.o $(TCC_DIR)/libtcc.a -lm
+# The app's folder, laid out as configured above, then packed.
+TCC_EMPTY_LIBS := libm.a libpthread.a librt.a libdl.a libutil.a libxnet.a libresolv.a libcrypt.a
+build/kapps/tcc.kapp: $(MUSL_DIR)/bin/tcc $(TCC_HOST_DIR)/libtcc1.a $(MUSL_LIBC) apps/tcc/app.conf \
+                      tools/make_kapp.py
+	@echo "  KAPP $@"
+	@[ ! -d $(TCC_KAPP_DIR) ] || find $(TCC_KAPP_DIR) -delete
+	@mkdir -p $(TCC_KAPP_DIR)/lib/tcc/include $(dir $@)
+	@cp apps/tcc/app.conf $(TCC_KAPP_DIR)/
+	@strip --strip-debug -o $(TCC_KAPP_DIR)/tcc $(MUSL_DIR)/bin/tcc
+	@cp -R $(MUSL_SYSROOT)/include $(TCC_KAPP_DIR)/include
+	@# libc.a and the start files without debug data, and without gcc's
+	@# .note.gnu.property (CET hints): tcc does not merge those notes but
+	@# strings every object's together, a 2 KB note block in which the
+	@# loader (proc/elf.c, ELF_NOTE_MAX) no longer looks for the Kovalen
+	@# mark that crt1.o's .note.kovalen puts first.
+	@strip --strip-debug --remove-section=.note.gnu.property \
+	    -o $(TCC_KAPP_DIR)/lib/libc.a $(MUSL_SYSROOT)/lib/libc.a
+	@for o in crt1.o crti.o crtn.o; do \
+	    objcopy --remove-section=.note.gnu.property $(MUSL_SYSROOT)/lib/$$o \
+	        $(TCC_KAPP_DIR)/lib/$$o || exit 1; done
+	@cp $(addprefix $(MUSL_SYSROOT)/lib/,$(TCC_EMPTY_LIBS)) $(TCC_KAPP_DIR)/lib/
+	@cp $(TCC_DIR)/include/*.h $(TCC_KAPP_DIR)/lib/tcc/include/
+	@cp $(TCC_HOST_DIR)/libtcc1.a $(TCC_KAPP_DIR)/lib/tcc/
+	@chmod -R u+rwX,go+rX,go-w $(TCC_KAPP_DIR)
+	@python3 tools/make_kapp.py $(TCC_KAPP_DIR) $@
+.PHONY: tcc-kapp
+tcc-kapp: build/kapps/tcc.kapp
+test-plain test-iommu test-one: build/kapps/tcc.kapp
+
 # On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench, minigzip and
 # sqlite3 on kovalen.iso too, the rest test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules

@@ -139,6 +139,21 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   SHA-256 `1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8`);
   `musl.mk` compiles `shell.c` and `sqlite3.c` with FTS5, the math
   functions and no extension loading.
+* `tools/fetch_tcc.sh` fetches TinyCC (the `mob` branch at commit
+  `79ba990875c3c316f8cd06672896063e38f40887`, 0.9.28rc) as a `git archive`
+  tar whose SHA-256 the script checks
+  (`3635b594bfe0c4b44bb2a036dbcc91a9f0402c370bfea5d958a180ac6959ae7d`).
+  `musl.mk` builds it twice: once for the build machine (only to make
+  TinyCC's own runtime `libtcc1.a` and its `c2str` helper) and once with
+  `tools/kovalen-musl-gcc`, configured for `/InstalledApps/tcc`. TinyCC's
+  source is unchanged; its `main` is renamed with `objcopy` and a
+  ten-line start (`user/musl/tcc/kovalen_tcc_start.c`) adds `-static`,
+  because Kovalen's loader refuses dynamic programs and TinyCC has no
+  setting to make static its default. The result is not a boot module
+  but an app, `build/kapps/tcc.kapp` (about 1.1 MB, packed by
+  `tools/make_kapp.py`): the compiler, musl's headers, `libc.a`, the
+  `crt` files (without `.note.gnu.property`, which TinyCC would join
+  into a note too long for the loader) and TinyCC's own headers.
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`, `muslbench` - go
@@ -720,6 +735,11 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   (section 8). Lua, `minigzip`, `sqlite3` and `muslbench` are on the
   user's stick too (`MUSL_SHIPPED`), the rest of the musl programs only
   on the test ISO.
+* TinyCC as an installable app, `tcc.kapp` (section 3 and 8): a C
+  compiler on Kovalen. Anyone may compile; what it makes runs only where
+  the execution policy allows programs - root compiles into a folder
+  root allowed with `security allow` - and `tcc -run` cannot work, by
+  design, since it needs memory both writable and executable.
 * Benchmarks of musl against `user/lib` (section 8.2).
 * A host fuzzer of the layer's conversions (section 8).
 * Crash resilience: a musl program that faults takes down only itself
@@ -827,6 +847,13 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     switches to WAL (a `MAP_SHARED` mapping of the `-shm` file, `fcntl`
     locks) and updates in it; the third sees the update, checks integrity
     again and checkpoints.
+  - `tcc` (`tcc_installed_as_an_app_compiles_c_on_kovalen`, in
+    `src/proc/kapp_test.c`): root installs `tcc.kapp`; a user compiles
+    two files and the program is refused in `/tmp` (not a trusted
+    place); root compiles them into a folder it then allows, and the
+    user runs it (qsort, malloc, `snprintf`, `sqrt`, a function from the
+    second file); `tcc -run` fails; a file with a syntax error gives
+    TinyCC's error, exit 1 and no output; root uninstalls it.
   - `muslbench` and `libbench` (`libc_benchmarks_run_with_musl_and_with_user_lib`):
     section 8.2.
 * **The host fuzzer** (`make fuzz-net-quick` runs it with the others, a

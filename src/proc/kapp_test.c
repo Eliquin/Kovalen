@@ -348,3 +348,142 @@ KTEST(apps_uninstall_as_settings_apps_page_does)
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
 }
+
+/*
+ * TinyCC on Kovalen (docs/MUSL.md section 8): tcc.kapp - the compiler,
+ * musl's headers and libc.a, TinyCC's runtime - installs as an app, and
+ * then Kovalen compiles C itself. What it makes is an ordinary program
+ * file, so execution control decides where it may run, as for any other:
+ *   - anyone may compile (two files, libm, malloc, qsort, printf);
+ *   - a program a user compiled into /tmp is THEIRS and is refused;
+ *   - root compiles into a place root allowed, and there it runs;
+ *   - `tcc -run` (compile into memory and jump there) can't work: no
+ *     memory is ever writable and executable (W^X), so it fails cleanly;
+ *   - a syntax error is an error message and exit 1, not a crash.
+ */
+static const char tcc_main_c[] =
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "int answer(void);\n"
+    "static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }\n"
+    "int main(int argc, char **argv)\n"
+    "{\n"
+    "    int v[] = { 5, 3, 9, 1, 7 };\n"
+    "    qsort(v, 5, sizeof v[0], cmp);\n"
+    "    char *s = malloc(64);\n"
+    "    if (s == NULL) return 2;\n"
+    "    snprintf(s, 64, \"%d%d%d%d%d\", v[0], v[1], v[2], v[3], v[4]);\n"
+    "    if (strcmp(s, \"13579\") != 0) return 3;\n"
+    "    if (answer() != 42) return 4;\n"
+    "    if (fabs(sqrt(2.0) - 1.41421356) > 1e-6) return 5;\n"
+    "    printf(\"tcc on Kovalen: %s %d %.3f argc=%d\\n\", s, answer(), sqrt(2.0), argc);\n"
+    "    free(s);\n"
+    "    return 0;\n"
+    "}\n";
+static const char tcc_util_c[] =
+    "int answer(void) { long long x = 6; return (int)(x * 7); }\n";
+static const char tcc_bad_c[] =
+    "int main(void) { return 0 }\n";
+
+static bool put_file(const char *path, const char *text, size_t size)
+{
+    struct vfs_file *f = NULL;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return false;
+    bool ok = vfs_write(f, text, size) == (long)size;
+    vfs_close(f);
+    return ok;
+}
+
+KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/tcc.kapp", &info) < 0) {
+        kprintf("(no tcc.kapp on a host-made disk: nothing to test)\n");
+        return;
+    }
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+    vfs_mkdir(TOP "/bin");
+    /* As on a real stick (session/homes.c): the apps' folder seen at
+     * /InstalledApps, where tcc was built to find its files. */
+    bool made_mount = vfs_stat(APPS_PATH, &info) < 0;
+    if (made_mount)
+        vfs_mkdir(APPS_PATH);
+    KCHECK_EQ(vfs_bind(APPS_PATH, APPS), 0);
+    apps_attach(fs, APPS_PATH);
+    security_store_attach(fs, TOP, "Kovalen/System");
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/tcc.kapp", "--yes"), 0);
+    KCHECK(said("installed"));
+    KCHECK_EQ(vfs_stat(APPS "/tcc/include/stdio.h", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/tcc/lib/libc.a", &info), 0);
+
+    KCHECK(put_file("/tmp/kttcc-main.c", tcc_main_c, sizeof tcc_main_c - 1));
+    KCHECK(put_file("/tmp/kttcc-util.c", tcc_util_c, sizeof tcc_util_c - 1));
+    KCHECK(put_file("/tmp/kttcc-bad.c", tcc_bad_c, sizeof tcc_bad_c - 1));
+
+    /* Anyone compiles; what a user made in /tmp is theirs: refused. */
+    KCHECK_RUN(RUN(CRED_USER, "tcc", "-o", "/tmp/kttcc-mine", "/tmp/kttcc-main.c",
+                   "/tmp/kttcc-util.c", "-lm"), 0);
+    KCHECK_EQ(vfs_stat("/tmp/kttcc-mine", &info), 0);
+    KCHECK(info.uid == UID_USER && info.size > 4096);
+    KCHECK_EQ(RUN(CRED_USER, "/tmp/kttcc-mine"), -EUNTRUSTED);
+
+    /* Root compiles into a place root allowed: it runs, for anyone. */
+    KCHECK_RUN(RUN(CRED_ROOT, "tcc", "-o", TOP "/bin/kttcc-hello", "/tmp/kttcc-main.c",
+                   "/tmp/kttcc-util.c", "-lm"), 0);
+    KCHECK_EQ(vfs_stat(TOP "/bin/kttcc-hello", &info), 0);
+    KCHECK(info.uid == UID_ROOT && (info.mode & 022) == 0);
+    KCHECK_EQ(exec_policy_allow(TOP "/bin", 0), 0);
+    KCHECK_RUN(RUN(CRED_USER, TOP "/bin/kttcc-hello", "x"), 0);
+    KCHECK(said("tcc on Kovalen: 13579 42 1.414 argc=2"));
+
+    /* Compiling into memory and running it there: refused by W^X. */
+    int code = RUN(CRED_USER, "tcc", "-run", "/tmp/kttcc-util.c");
+    if (code == 0)
+        kprintf("tcc -run said:\n%s\n", output ? output : "(nothing)");
+    KCHECK(code != 0);
+
+    /* A mistake in the program: tcc's message and exit 1. */
+    KCHECK_RUN(RUN(CRED_USER, "tcc", "-o", "/tmp/kttcc-bad", "/tmp/kttcc-bad.c"), 1);
+    KCHECK(said("error"));
+    KCHECK_EQ(vfs_stat("/tmp/kttcc-bad", &info), -ENOENT);
+
+    exec_policy_disallow(TOP "/bin");
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "tcc", "--yes"), 0);
+    KCHECK_EQ(RUN(CRED_USER, "tcc", "-v"), -ENOENT);
+    vfs_unlink("/tmp/kttcc-main.c");
+    vfs_unlink("/tmp/kttcc-util.c");
+    vfs_unlink("/tmp/kttcc-bad.c");
+    vfs_unlink("/tmp/kttcc-mine");
+    vfs_unlink(TOP "/bin/kttcc-hello");
+
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    vfs_unmount(APPS_PATH);
+    if (made_mount)
+        vfs_rmdir(APPS_PATH);
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}

@@ -2045,6 +2045,10 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   contributors (public domain): its own `sqlite3` shell, built unchanged
   with musl; fetched with its checksum by `tools/fetch_sqlite.sh`, never
   committed.
+- [TinyCC](https://bellard.org/tcc/) 0.9.28rc by Fabrice Bellard and
+  contributors (LGPL 2.1): the `tcc.kapp` app, the compiler unchanged
+  and built with musl; fetched with its SHA-256 by `tools/fetch_tcc.sh`,
+  never committed.
 - The AML interpreter: [ACPICA](https://github.com/acpica/acpica) release
   20260930 by Intel Corporation (dual-licensed; used under its BSD-3-Clause
   terms), its core in `src/drivers/acpica/` unchanged, with
@@ -2056,6 +2060,6 @@ Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
 fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT), ACPICA
 (BSD-3-Clause, chosen from its BSD/GPL dual licence). musl, libc-test and
-Lua (all MIT), zlib (zlib license) and SQLite (public domain) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
+Lua (all MIT), zlib (zlib license), SQLite (public domain) and TinyCC (LGPL 2.1) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with
 Intel's own redistribution licence, when you build.
