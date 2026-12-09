@@ -72,9 +72,11 @@ KTEST(the_sysmon_app_writes_a_report)
     KCHECK(strstr(text, "Kernel:       Helium-") != NULL);
     KCHECK(strstr(text, "Verdict") != NULL);
     /* The boot options (version 3): the test ISO starts with "selftest
-     * usbdisk=rw", each said in words. */
+     * usbdisk=rw", each said in words (`make test-one` adds "ktest=..."
+     * between them, so the two ends are checked). */
     KCHECK(strstr(text, "Boot options: writing to USB disks; the kernel's self-tests "
-                        "(selftest usbdisk=rw)") != NULL);
+                        "(selftest ") != NULL);
+    KCHECK(strstr(text, " usbdisk=rw)\n") != NULL);
     /* The drivers, as they reported themselves (HWINFO_DRIVERS). */
     KCHECK(strstr(text, "\nDrivers") != NULL);
     KCHECK(strstr(text, " drivers: ") != NULL);
