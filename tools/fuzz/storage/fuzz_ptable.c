@@ -49,6 +49,27 @@ int block_remove_partitions(struct block_device *disk)
     return 0;
 }
 
+/* The boot stick's own space (block.c): no fuzzed disk is the boot
+ * stick, so the exception never holds here. */
+bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count)
+{
+    (void)disk; (void)sector; (void)count;
+    return false;
+}
+
+bool block_own_space_active(struct block_device *disk)
+{
+    (void)disk;
+    return false;
+}
+
+int block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
+                          const void *buffer)
+{
+    (void)disk; (void)lba; (void)count; (void)buffer;
+    return -30;                         /* -EROFS */
+}
+
 static void check_partitions(struct block_device *disk)
 {
     uint8_t sector[SECTOR_SIZE];

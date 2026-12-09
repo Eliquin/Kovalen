@@ -84,6 +84,13 @@ bool block_exists(const char *name) { (void)name; return false; }
 int block_register(struct block_device *dev) { (void)dev; return 0; }
 int block_scan_partitions(struct block_device *disk) { (void)disk; return 0; }
 void block_log_partitions(struct block_device *disk) { (void)disk; }
+/* The driver's write check (block.c): fuzzed sticks are never the boot
+ * stick, so only a writable disk may be written. */
+bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_t count)
+{
+    (void)lba; (void)count;
+    return !disk->read_only;
+}
 size_t ksnprintf(char *out, size_t size, const char *format, ...);
 
 #include "drivers/usb/xhci.c"
