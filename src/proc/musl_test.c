@@ -222,3 +222,16 @@ KTEST(musl_eventfd_timerfd_signalfd_epoll_memfd_and_shm_work)
     const char *argv[] = { "muslevents" };
     run_checks(ktest_ctx, "muslevents", argv, 1);
 }
+
+/* A musl program that faults (a NULL pointer, its main or a thread's
+ * stack overflowing, abort, a handler that returns) ends alone, with the
+ * signal waitpid reports; its parent and the kernel go on. */
+KTEST(a_musl_program_that_crashes_takes_down_only_itself)
+{
+    const char *argv[] = { "muslcrash" };
+    run_checks(ktest_ctx, "muslcrash", argv, 1);
+    /* And another program runs fine afterwards. */
+    const char *hello[] = { "muslhello" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(hello, 1, user, false), 0);
+}
