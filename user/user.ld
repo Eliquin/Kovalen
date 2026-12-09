@@ -8,6 +8,7 @@
  *
  *   0x400000  .text            code               read + execute
  *   next page .rodata          constants          read only
+ *             .note.kovalen    the Kovalen mark (PT_NOTE; abi/program.h)
  *   next page .data + .bss     variables          read + write
  *
  * Thread-local storage (`__thread` variables) sits at the start of the
@@ -25,6 +26,7 @@ PHDRS
     rodata PT_LOAD FLAGS(4);    /* R-- */
     data   PT_LOAD FLAGS(6);    /* RW- */
     tls    PT_TLS;              /* the TLS template (inside data)  */
+    note   PT_NOTE;             /* the Kovalen mark (inside rodata) */
 }
 
 SECTIONS
@@ -39,6 +41,11 @@ SECTIONS
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
+    /* The Kovalen mark (src/abi/program.h, from crt0): the loader runs
+     * only files that carry it. */
+    .note.kovalen : {
+        KEEP(*(.note.kovalen))
+    } :rodata :note
 
     . = ALIGN(4096);
     .tdata : {

@@ -7,6 +7,7 @@
  * elf_load write outside the program's own part of user memory, read
  * outside the file, or map a page writable and executable. The loader is
  * run against a fake process that checks exactly that for every segment.
+ * The Kovalen mark's note parser (elf_note_is_kovalen) is fuzzed too.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (whole_err != parts_err ||
         (whole_err == 0 && memcmp(&whole, &parts, sizeof whole) != 0))
         panic("the two ways of checking an ELF file disagree");
+    /* The Kovalen mark's note parser (abi/program.h), on the whole input
+     * and on the notes the check found. */
+    (void)elf_note_is_kovalen(copy, size);
+    if (whole_err == 0)
+        (void)elf_marked(copy, size, &whole);
     uint64_t entry;
     if (elf_load(NULL, copy, size, &entry) == 0) {
         bool ok = false;

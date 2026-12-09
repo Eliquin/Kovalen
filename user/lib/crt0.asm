@@ -3,7 +3,8 @@
 ;
 ; The kernel enters a new program here, in ring 3, with:
 ;   rdi = argc, rsi = argv     (the arguments, already on the stack)
-;   rsp = 16-byte aligned      (as the System V ABI requires before a call)
+;   rsp = 16-byte aligned      (pointing at argc: the System V layout,
+;                               src/abi/program.h)
 ;   every other register zero
 ;
 ; We call main(argc, argv) and hand its return value to exit(). main() never
@@ -29,6 +30,16 @@ _start:
     mov edi, eax            ; main's return value is the exit code
     call exit
     ud2                     ; exit() never returns; crash loudly if it did
+
+; The Kovalen mark (src/abi/program.h): the note that makes this file a
+; Kovalen program. The loader refuses a program without it. user/user.ld
+; puts it in a PT_NOTE segment (inside the read-only data).
+section .note.kovalen note alloc noexec nowrite align=4
+    dd 8                    ; namesz: "Kovalen" and its '\0'
+    dd 4                    ; descsz
+    dd 1                    ; type: KOVALEN_NOTE_PROGRAM
+    db "Kovalen", 0
+    dd 1                    ; the ABI: KOVALEN_NOTE_ABI
 
 ; Tell the linker this code doesn't need an executable stack (it never
 ; gets one anyway: the kernel maps stacks no-execute).

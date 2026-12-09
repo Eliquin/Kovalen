@@ -92,7 +92,28 @@ static int load_segment(struct process *p, struct vfs_file *file, const struct e
     return 0;
 }
 
-int elf_load_file(struct process *p, struct vfs_file *file, uint64_t size, uint64_t *entry_out)
+/* Does one of the candidate notes hold the Kovalen mark? 0, -ENOEXEC
+ * (none does) or a read error. */
+static int check_mark(struct vfs_file *file, const struct elf_info *info)
+{
+    uint8_t *buffer = kmalloc(ELF_NOTE_MAX);
+    if (buffer == NULL)
+        return -ENOMEM;
+    int err = -ENOEXEC;
+    for (size_t i = 0; err == -ENOEXEC && i < info->note_count; i++) {
+        const struct elf_note *n = &info->notes[i];
+        int r = read_exact(file, n->file_offset, buffer, (size_t)n->file_size);
+        if (r < 0)
+            err = r;
+        else if (elf_note_is_kovalen(buffer, (size_t)n->file_size))
+            err = 0;
+    }
+    kfree(buffer);
+    return err;
+}
+
+int elf_load_file(struct process *p, struct vfs_file *file, uint64_t size,
+                  struct elf_info *info_out)
 {
     uint8_t header[ELF_HEADER_SIZE];
     if (size < sizeof header)
@@ -116,12 +137,14 @@ int elf_load_file(struct process *p, struct vfs_file *file, uint64_t size, uint6
     if (err == 0)
         err = elf_check_parts(header, sizeof header, table, (size_t)table_size, size, info);
     kfree(table);
+    if (err == 0)
+        err = check_mark(file, info);   /* not a Kovalen program: refused */
     for (size_t i = 0; err == 0 && i < info->segment_count; i++)
         err = load_segment(p, file, &info->segments[i]);
     /* (On failure the caller destroys the half-built process, which
      * frees whatever was already mapped.) */
     if (err == 0)
-        *entry_out = info->entry;
+        *info_out = *info;
     kfree(info);
     if (err == -EEXIST || err == -EINVAL)
         err = -ENOEXEC;

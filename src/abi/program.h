@@ -1,0 +1,89 @@
+/*
+ * abi/program.h - what makes a file a Kovalen program, and what a program
+ * finds on its stack when it starts. Shared by the kernel's loader
+ * (proc/elf.c, proc/process.c), the user library's crt0 and linker
+ * script (user/lib/crt0.asm, user/user.ld) and the musl port's start
+ * files (user/musl/, docs/MUSL.md).
+ *
+ * THE KOVALEN MARK (PLAN.md section 5, "No foreign programs as they are")
+ * Kovalen runs only programs built for Kovalen. Every program carries an
+ * ELF note - a PT_NOTE segment holding the note
+ *
+ *     namesz = 8, descsz = 4, type = KOVALEN_NOTE_PROGRAM
+ *     name   = "Kovalen\0"
+ *     desc   = KOVALEN_NOTE_ABI (a 32-bit little-endian number)
+ *
+ * put there by Kovalen's start files (crt0 for the user library's
+ * programs, crt1 of Kovalen's musl for ported ones). The loader refuses
+ * every file without it (-ENOEXEC), so a program built for Linux, even a
+ * static one that happens to fit Kovalen's memory layout, does not start:
+ * the code that turns Linux system calls into Kovalen's lives in the C
+ * library linked into a program, never in the kernel, and a file that was
+ * not linked against it would hand Linux system call numbers to the
+ * kernel. A program with a newer ABI number than the kernel knows is
+ * refused too. The mark is a promise by the build, not a signature: what
+ * may RUN is still decided by execution control (S3) and verified boot.
+ *
+ * THE INITIAL STACK (the System V ABI's, as on every Unix)
+ *
+ *   rsp ->  argc                                 (16-byte aligned)
+ *           argv[0] ... argv[argc - 1], NULL
+ *           NULL                                 (the environment: empty)
+ *           auxv: (type, value) pairs ..., (AT_NULL, 0)
+ *           ... the bytes the pointers above point at: the argument
+ *           strings, AT_RANDOM's 16 bytes, the platform name, the
+ *           program's path, and - when the program headers are not in
+ *           any loaded segment - a copy of the program header table
+ *
+ * rdi = argc and rsi = argv as well, for the user library's crt0. The
+ * auxiliary vector gives what a C library's start code needs; the types
+ * are the System V ABI's numbers (the same as Linux's, which musl reads):
+ *
+ *   AT_PHDR, AT_PHENT, AT_PHNUM   the program headers in memory (where the
+ *                                 TLS template, PT_TLS, is found)
+ *   AT_PAGESZ                     4096
+ *   AT_ENTRY                      the program's entry point
+ *   AT_UID, AT_EUID, AT_GID, AT_EGID  who it runs as (always equal pairs:
+ *                                 Kovalen has no set-user-id programs)
+ *   AT_SECURE                     0
+ *   AT_RANDOM                     16 unpredictable bytes (stack canaries,
+ *                                 pointer guards, malloc's secrets)
+ *   AT_HWCAP                      CPUID leaf 1's EDX (as Linux on x86-64)
+ *   AT_HWCAP2                     0
+ *   AT_CLKTCK                     100
+ *   AT_PLATFORM                   "x86_64"
+ *   AT_EXECFN                     the program's path
+ *   AT_BASE, AT_FLAGS             0 (no dynamic linker)
+ */
+#ifndef ABI_PROGRAM_H
+#define ABI_PROGRAM_H
+
+#define KOVALEN_NOTE_NAME       "Kovalen"   /* namesz 8, with its '\0'       */
+#define KOVALEN_NOTE_NAME_SIZE  8u
+#define KOVALEN_NOTE_PROGRAM    1u          /* the note's type               */
+#define KOVALEN_NOTE_ABI        1u          /* the newest ABI this kernel runs */
+#define KOVALEN_NOTE_SIZE       24u         /* header 12 + name 8 + desc 4   */
+
+/* Auxiliary vector types (System V ABI / Linux numbering). */
+#define AT_NULL         0
+#define AT_IGNORE       1
+#define AT_PHDR         3
+#define AT_PHENT        4
+#define AT_PHNUM        5
+#define AT_PAGESZ       6
+#define AT_BASE         7
+#define AT_FLAGS        8
+#define AT_ENTRY        9
+#define AT_UID          11
+#define AT_EUID         12
+#define AT_GID          13
+#define AT_EGID         14
+#define AT_PLATFORM     15
+#define AT_HWCAP        16
+#define AT_CLKTCK       17
+#define AT_SECURE       23
+#define AT_RANDOM       25
+#define AT_HWCAP2       26
+#define AT_EXECFN       31
+
+#endif

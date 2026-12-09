@@ -8,6 +8,7 @@
 #include "mm/memory.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "abi/program.h"
 
 /* The file header. */
 struct elf64_header {
@@ -46,6 +47,7 @@ struct elf64_program_header {
 #define PT_LOAD      1
 #define PT_DYNAMIC   2
 #define PT_INTERP    3
+#define PT_NOTE      4
 #define PF_X         1
 #define PF_W         2
 
@@ -92,6 +94,10 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
     memcpy(&h, header, sizeof h);
     info->entry = h.e_entry;
     info->segment_count = 0;
+    info->phdr_offset = h.e_phoff;
+    info->phdr_count = h.e_phnum;
+    info->phdr_address = 0;
+    info->note_count = 0;
     bool entry_ok = false;
 
     for (uint16_t i = 0; i < h.e_phnum; i++) {
@@ -102,6 +108,16 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
          * not supported: all our programs are linked statically. */
         if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC)
             return -ENOEXEC;
+        /* A note that may hold the Kovalen mark (abi/program.h): inside
+         * the file and small. Others (and those past the first few) are
+         * just not looked at. */
+        if (ph.p_type == PT_NOTE && ph.p_filesz >= KOVALEN_NOTE_SIZE &&
+            ph.p_filesz <= ELF_NOTE_MAX && ph.p_offset <= size &&
+            ph.p_filesz <= size - ph.p_offset && info->note_count < ELF_MAX_NOTES) {
+            info->notes[info->note_count].file_offset = ph.p_offset;
+            info->notes[info->note_count].file_size = ph.p_filesz;
+            info->note_count++;
+        }
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
             continue;               /* notes etc.: nothing to load */
 
@@ -145,10 +161,60 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
         info->segment_count++;
     }
 
-    /* The program must start inside its own executable code. */
-    if (info->segment_count == 0 || !entry_ok)
+    /* The program must start inside its own executable code, and carry
+     * a note that may be the Kovalen mark (elf_marked reads it). */
+    if (info->segment_count == 0 || !entry_ok || info->note_count == 0)
         return -ENOEXEC;
+
+    /* The program headers' address, if a loaded segment holds their
+     * bytes (they are then in the program's memory as they are in the
+     * file). Nothing is trusted here: it is only told to the program. */
+    uint64_t table_end = h.e_phoff + (uint64_t)h.e_phnum * sizeof(struct elf64_program_header);
+    for (size_t i = 0; i < info->segment_count; i++) {
+        const struct elf_segment *s = &info->segments[i];
+        if (h.e_phoff >= s->file_offset && table_end <= s->file_offset + s->file_size) {
+            info->phdr_address = s->address + (h.e_phoff - s->file_offset);
+            break;
+        }
+    }
     return 0;
+}
+
+bool elf_note_is_kovalen(const void *notes, size_t size)
+{
+    const uint8_t *p = notes;
+    size_t at = 0;
+    while (size - at >= 12) {
+        uint32_t header[3];                 /* namesz, descsz, type */
+        memcpy(header, p + at, sizeof header);
+        at += 12;
+        uint64_t name_room = ((uint64_t)header[0] + 3) & ~3ull;
+        uint64_t desc_room = ((uint64_t)header[1] + 3) & ~3ull;
+        if (name_room > size - at || desc_room > size - at - name_room)
+            return false;                   /* runs past the segment */
+        const uint8_t *name = p + at, *desc = p + at + name_room;
+        if (header[0] == KOVALEN_NOTE_NAME_SIZE && header[1] == 4 &&
+            header[2] == KOVALEN_NOTE_PROGRAM &&
+            memcmp(name, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
+            uint32_t abi;
+            memcpy(&abi, desc, sizeof abi);
+            return abi >= 1 && abi <= KOVALEN_NOTE_ABI;
+        }
+        at += (size_t)(name_room + desc_room);
+    }
+    return false;
+}
+
+bool elf_marked(const void *image, size_t size, const struct elf_info *info)
+{
+    for (size_t i = 0; i < info->note_count; i++) {
+        const struct elf_note *n = &info->notes[i];
+        if (n->file_offset > size || n->file_size > size - n->file_offset)
+            continue;                       /* (elf_check made sure) */
+        if (elf_note_is_kovalen((const uint8_t *)image + n->file_offset, (size_t)n->file_size))
+            return true;
+    }
+    return false;
 }
 
 int elf_check(const void *image, size_t size, struct elf_info *info)
@@ -178,6 +244,8 @@ int elf_load(struct process *p, const void *image, size_t size, uint64_t *entry_
     int err = elf_check(image, size, &info);
     if (err < 0)
         return err;
+    if (!elf_marked(image, size, &info))
+        return -ENOEXEC;                /* not a Kovalen program */
 
     for (size_t i = 0; i < info.segment_count; i++) {
         const struct elf_segment *s = &info.segments[i];
