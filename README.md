@@ -1466,6 +1466,39 @@ partition (the main GPT, sectors 1-14, and the backup at the stick's
 end). Every other USB disk stays read-only without `usbdisk=rw`, the
 NVMe SSD without `nvme=rw`, in release builds too.
 
+**Installing apps.** Once your files are kept on the stick, root can
+install apps there. An app is one folder - `app.conf` (its name,
+version, program, title, icon, description), its program and its files -
+packed as one file, `NAME.kapp` (a zip: `kondensar pack FOLDER` makes
+one, or `cd FOLDER && zip -r ../NAME.kapp .` on another machine).
+
+```
+install /disk/hello-window.kapp           shows the app, asks, installs
+install hello-window-2.kapp --yes         the same name again: an update
+apps                                      what is installed (anyone)
+run hello-window                          start it (or from the Start menu)
+uninstall hello-window                    the app goes; ~/AppData stays
+uninstall hello-window --delete-data      ... and everyone's AppData too
+```
+
+In Files, right-click a `.kapp`: *Install* opens a Terminal that runs
+`sudo install "FILE"`, so you see what the package holds and type root's
+password there. The package is judged whole before anything is unpacked
+(names, links, sizes, a zip bomb, `app.conf`); it is unpacked into a
+hidden folder in `/InstalledApps`, its files become root's and read-only,
+**a hash of the whole folder** goes into the list of installed apps (in
+the security store, next to the execution policy), and the folder is
+renamed into place - a power cut leaves the old app or the new one,
+never half of one. From then on the app's program runs **only while its
+folder still hashes to what the list says**: the kernel hashes it at
+every start, through the very file it then runs. A changed or added file
+- also one changed with the stick in another computer - and it is
+refused: "install it again". Programs still never run from homes or USB
+sticks. Apps keep their data in `~/AppData/NAME`. Without the kept-files
+partition, `install` says so and points to *Keep your files on this
+stick*. `apps/hello-window` is a sample app (`make kapps` packs it into
+`build/kapps/`).
+
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue
 console (root's password, no services), with FAT32 and exFAT on USB
@@ -1675,6 +1708,19 @@ line, the tree, the dry run's summary, and its jobs on the worker
 thread in /tmp) and the `kondensar` shell command. `make
 fuzz-archive-quick` (in `make test`) and `make fuzz-archive` fuzz the zip,
 tar, gzip and inflate readers.
+
+**Installed apps** are tested at three levels. KTESTs `apps_` check the
+list's strict parser, the hash rule (a changed, added or removed file,
+another program in the folder, a damaged list: all refused), install,
+update and uninstall with power cuts at each step (recovery at the next
+attach), and, end to end, `install`/`uninstall` on the sample app and on
+hostile packages (zip slip, absolute and backslash names, links, a bomb,
+bad CRCs, a bad or missing `app.conf`, a system program's name) made by
+`tests/make-kapps.py`, with the refusals without the partition and for
+non-root. `make fuzz-net-quick` fuzzes the list (`applist`) and
+`app.conf` (`appconf`). `make test-gpt-stick` installs an app on a stick
+with kept files, restarts (it still runs), changes it, restarts (it is
+refused).
 
 **The fonts** are tested three ways. `make host-tests` reads the
 committed font file on the build machine under the sanitizers

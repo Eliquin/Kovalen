@@ -1130,6 +1130,10 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 - [x] The boot stick keeps its boot partitions read-only and offers the
       rest of its space to keep root's files across boots (K171, checked
       on the Legion)
+- [x] Installing apps (K13): `install NAME.kapp` by root into the kept
+      files, each app's folder hashed and checked by the kernel at every
+      start of its program ("install it again" when changed),
+      `uninstall`, `apps`, the Start menu, *Install* in Files
 
 **Apps** ✅
 - [x] Kondensar: zip, tar and gzip archives - a library, `/bin/kondensar`
