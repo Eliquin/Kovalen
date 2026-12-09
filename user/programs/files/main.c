@@ -1269,6 +1269,18 @@ static void kondensar_extract(bool here)
                     path_name(path));
 }
 
+/* "Install" on a NAME.kapp: a Terminal window that runs `sudo install
+ * "PATH"` - the shell shows the package, asks to go on and asks root's
+ * password itself, in the open (Files never sees the password). */
+static void install_app(void)
+{
+    char path[FILE_PATH_MAX];
+    if (!primary_path(path))
+        return;
+    if (launch_with("terminal", "--install", path, "Terminal") && !wm_standalone())
+        set_status("Installing in a Terminal window: it asks root's password.", false);
+}
+
 /* "Compress...": the Kondensar window, its Create page filled in with
  * the selection. More than fits on a command line goes in a list file
  * (`--compress-list FILE`, which the window reads and deletes). */
@@ -2322,6 +2334,7 @@ bool command_enabled(enum command c)
     case CMD_EXTRACT_HERE:  return extract_here_possible();
     case CMD_EXTRACT_TO:    return (selection_archive_actions() & ARCHIVE_EXTRACT) != 0;
     case CMD_COMPRESS:      return (selection_archive_actions() & ARCHIVE_COMPRESS) != 0;
+    case CMD_INSTALL_APP:   return (selection_archive_actions() & ARCHIVE_INSTALL) != 0;
     case CMD_REFRESH:       return true;
     case CMD_PROPERTIES:    return ui.selected > 0 || folder_view;
     case CMD_TERMINAL:      terminal_folder(path); return terminal_possible(path);
@@ -2411,6 +2424,7 @@ bool command_run(enum command c)
     case CMD_EXTRACT_HERE:  kondensar_extract(true); break;
     case CMD_EXTRACT_TO:    kondensar_extract(false); break;
     case CMD_COMPRESS:      kondensar_compress(); break;
+    case CMD_INSTALL_APP:   install_app(); break;
     case CMD_COUNT:         return false;
     }
     return true;
@@ -2739,6 +2753,8 @@ static void open_context_menu(int32_t x, int32_t y)
             items[n++] = command_item(CMD_EXTRACT_HERE, NULL);
             items[n++] = command_item(CMD_EXTRACT_TO, NULL);
         }
+        if (archive & ARCHIVE_INSTALL)
+            items[n++] = command_item(CMD_INSTALL_APP, NULL);
         if (archive & ARCHIVE_COMPRESS)
             items[n++] = command_item(CMD_COMPRESS, NULL);
         items[n++] = separator;

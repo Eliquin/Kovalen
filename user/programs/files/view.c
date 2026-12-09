@@ -73,6 +73,7 @@ const char *command_label(enum command c)
         [CMD_SORT_DESCENDING] = "Reversed order",
         [CMD_INVERT_SELECTION] = "Invert selection",
         [CMD_EXTRACT_HERE] = "Extract here", [CMD_EXTRACT_TO] = "Extract to...",
+        [CMD_INSTALL_APP] = "Install",
         [CMD_COMPRESS] = "Compress...",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";

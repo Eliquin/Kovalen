@@ -161,10 +161,15 @@ bool name_is_archive(const char *name);
  * "Extract to..." for one archive file, "Compress..." for any files and
  * folders; nothing in the Trash. The menu starts the Kondensar window
  * (`kondensar-app --extract-here PATH`, `--extract-to PATH`,
- * `--compress PATH...`) to do it. */
+ * `--compress PATH...`) to do it. One app package (NAME.kapp) also gets
+ * "Install": a Terminal runs `sudo install "PATH"`, which shows what the
+ * package holds, asks to go on and asks root's password (`terminal
+ * --install PATH`). */
 #define KONDENSAR_APP     "kondensar-app"
 #define ARCHIVE_EXTRACT   1u
 #define ARCHIVE_COMPRESS  2u
+#define ARCHIVE_INSTALL   4u
+bool name_is_app_package(const char *name);
 unsigned archive_actions(const char *const *names, const bool *folders, size_t count,
                          bool in_trash);
 
@@ -776,6 +781,7 @@ enum command {
     CMD_SORT_NAME, CMD_SORT_DATE, CMD_SORT_TYPE, CMD_SORT_SIZE, CMD_SORT_DESCENDING,
     CMD_INVERT_SELECTION,
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
+    CMD_INSTALL_APP,                                    /* a NAME.kapp  */
     CMD_COUNT
 };
 

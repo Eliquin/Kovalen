@@ -19,8 +19,10 @@
 #include "desktop.h"
 #include "abi/exceptions.h"
 #include "startup.h"
+#include "security.h"
+#include "appconf.h"
 
-const struct app apps[] = {
+static const struct app builtin_apps[] = {
     { "files", "Files", "Browse, copy, move, rename and delete files and folders",
       "folder", NULL, true, NULL },
     { "notepad", "Notepad", "Write and edit plain text files",
@@ -55,7 +57,108 @@ const struct app apps[] = {
     { "kondensar-app", "Kondensar", "Open, extract, test and create zip, tar, tar.gz and gz "
       "archives", "archive", NULL, false, NULL },
 };
-const int app_count = (int)(sizeof apps / sizeof apps[0]);
+#define BUILTIN_COUNT ((int)(sizeof builtin_apps / sizeof builtin_apps[0]))
+
+struct app apps[APPS_CATALOG_MAX];
+int app_count;
+
+/* ----------------------------------------------------- installed apps -- */
+
+/*
+ * The installed apps (security/apps.h): the kernel's list says which
+ * there are; each one's app.conf (checked as strictly as at install,
+ * appconf.h) gives its title, description and icon. An app whose
+ * app.conf can't be read is left out. Looked at again every few seconds
+ * (apps_reap): an app installed or removed meanwhile appears or goes.
+ */
+#define INSTALLED_MAX (APPS_CATALOG_MAX - BUILTIN_COUNT)
+static struct installed {
+    char name[40];
+    char gen[24];
+    char title[APPCONF_TITLE_MAX + 1];
+    char description[APPCONF_DESC_MAX + 1];
+    char icon_key[WM_ICON_MAX];         /* "@NAME", or "app"               */
+    char icon_path[FILE_PATH_MAX];      /* its picture, or ""              */
+} installed[INSTALLED_MAX];
+static int installed_count;
+
+static bool read_conf(const char *folder, struct appconf *conf)
+{
+    static char text[APPCONF_MAX + 1];
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/app.conf", folder);
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    long n = file_read(h, text, sizeof text);
+    handle_close(h);
+    return n >= 0 && (size_t)n <= APPCONF_MAX && appconf_parse(text, (size_t)n, conf, NULL, 0) == 0;
+}
+
+bool apps_refresh_installed(void)
+{
+    static struct security_app list[INSTALLED_MAX];
+    long n = security_apps(list, INSTALLED_MAX);
+    if (n < 0)
+        n = 0;
+    if (n > INSTALLED_MAX)
+        n = INSTALLED_MAX;
+    /* The same apps, the same installs: nothing to do. */
+    bool same = n == installed_count;
+    for (long i = 0; same && i < n; i++)
+        same = strcmp(list[i].name, installed[i].name) == 0 &&
+               strcmp(list[i].gen, installed[i].gen) == 0;
+    if (same && app_count > 0)
+        return false;
+    int count = 0;
+    for (long i = 0; i < n; i++) {
+        struct appconf conf;
+        if (!read_conf(list[i].path, &conf) || strcmp(conf.name, list[i].name) != 0)
+            continue;
+        struct installed *a = &installed[count++];
+        snprintf(a->name, sizeof a->name, "%s", list[i].name);
+        snprintf(a->gen, sizeof a->gen, "%s", list[i].gen);
+        snprintf(a->title, sizeof a->title, "%s", conf.title);
+        snprintf(a->description, sizeof a->description, "%s",
+                 conf.description[0] ? conf.description : "An installed app");
+        if (conf.icon[0] != '\0') {
+            snprintf(a->icon_key, sizeof a->icon_key, "@%s", a->name);
+            snprintf(a->icon_path, sizeof a->icon_path, "%s/%s", list[i].path, conf.icon);
+        } else {
+            snprintf(a->icon_key, sizeof a->icon_key, "app");
+            a->icon_path[0] = '\0';
+        }
+    }
+    /* (An app left out because of its app.conf is looked at again at the
+     * next change of the list.) */
+    installed_count = (int)n == count ? count : count;
+    for (int i = 0; i < BUILTIN_COUNT; i++)
+        apps[i] = builtin_apps[i];
+    for (int i = 0; i < count; i++)
+        apps[BUILTIN_COUNT + i] = (struct app){ installed[i].name, installed[i].title,
+                                                installed[i].description, installed[i].icon_key,
+                                                NULL, false, NULL };
+    app_count = BUILTIN_COUNT + count;
+    return true;
+}
+
+void apps_catalog_init(void)
+{
+    for (int i = 0; i < BUILTIN_COUNT; i++)
+        apps[i] = builtin_apps[i];
+    app_count = BUILTIN_COUNT;
+    installed_count = -1;               /* (looked at now) */
+    apps_refresh_installed();
+}
+
+/* The picture of the installed app `key` ("@NAME"), or NULL. */
+static const char *installed_icon(const char *key)
+{
+    for (int i = 0; i < installed_count; i++)
+        if (strcmp(installed[i].icon_key, key) == 0 && installed[i].icon_path[0])
+            return installed[i].icon_path;
+    return NULL;
+}
 
 /* ------------------------------------------------------------- icons -- */
 
@@ -105,11 +208,19 @@ static bool valid_icon_name(const char *name)
     return n > 0 && n < 32;
 }
 
-/* Load /res/NAME.bmp into the three sizes. */
+/* Load /res/NAME.bmp (or an installed app's picture, "@NAME") into the
+ * three sizes. */
 static bool load_icon(struct icon *icon, const char *name)
 {
-    char path[64];
-    snprintf(path, sizeof path, "/res/%s.bmp", name);
+    char path[FILE_PATH_MAX];
+    if (name[0] == '@') {
+        const char *own = installed_icon(name);
+        if (own == NULL)
+            return false;
+        snprintf(path, sizeof path, "%s", own);
+    } else {
+        snprintf(path, sizeof path, "/res/%s.bmp", name);
+    }
     struct gfx_surface image;
     if (gfx_image_load(path, &image, NULL) < 0)
         return false;
@@ -154,7 +265,7 @@ static const struct icon *fallback_icon(void)
 
 const struct icon *icon_get(const char *name)
 {
-    if (name == NULL || !valid_icon_name(name))
+    if (name == NULL || (!valid_icon_name(name) && !(name[0] == '@' && valid_icon_name(name + 1))))
         name = "app";
     for (int i = 0; i < icon_count; i++)
         if (strcmp(icons[i].name, name) == 0)
@@ -320,6 +431,9 @@ static bool has_window(int64_t pid)
 
 void apps_reap(void)
 {
+    static unsigned ticks;
+    if (++ticks % 5 == 0)
+        apps_refresh_installed();       /* installed or removed meanwhile */
     for (int i = 0; i < MAX_CHILDREN; i++) {
         struct child *c = &children[i];
         if (!c->used)

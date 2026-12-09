@@ -185,6 +185,13 @@ static void test_paths(void)
     CHECK(archive_actions(text, file, 1, false) == ARCHIVE_COMPRESS, "a text file: compress");
     const char *dir[1] = { "Trip" };
     CHECK(archive_actions(dir, folder, 1, false) == ARCHIVE_COMPRESS, "a folder: compress");
+    /* An app package: Install (and Compress); not "NAME.KAPP" or a folder. */
+    const char *kapp[1] = { "hello-window.kapp" }, *upper[1] = { "HELLO.KAPP" };
+    CHECK(archive_actions(kapp, file, 1, false) == (ARCHIVE_INSTALL | ARCHIVE_COMPRESS),
+          "an app package: install");
+    CHECK(archive_actions(kapp, folder, 1, false) == ARCHIVE_COMPRESS, "a folder named .kapp");
+    CHECK(archive_actions(upper, file, 1, false) == ARCHIVE_COMPRESS, "NAME.KAPP: no install");
+    CHECK(!name_is_app_package(".kapp") && name_is_app_package("a.kapp"), "a.kapp, not .kapp");
     /* In the Trash, or nothing selected: none of them. */
     CHECK(archive_actions(one, file, 1, true) == 0, "nothing in the Trash");
     CHECK(archive_actions(one, file, 0, false) == 0, "nothing for no selection");
