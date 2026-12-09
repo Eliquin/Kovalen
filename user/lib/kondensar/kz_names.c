@@ -226,16 +226,19 @@ static size_t utf8_cut(const char *s, size_t length, size_t max)
     return n;
 }
 
-bool kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size_t size,
-                 const char **why)
+int kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size_t size,
+                bool *changed, const char **why)
 {
     bool windows = fs != NULL && fs->windows_names;
-    char *work = kz_strdup(component);
     const char *reason = NULL;
-    if (work == NULL) {
-        kz_strlcpy(out, component, size);
-        return false;
-    }
+    if (size > 0)
+        out[0] = '\0';
+    *changed = false;
+    if (why != NULL)
+        *why = NULL;
+    char *work = kz_strdup(component);
+    if (work == NULL)
+        return KZ_ERR_NO_MEMORY;
     size_t n = strlen(work);
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)work[i];
@@ -258,12 +261,8 @@ bool kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size
             work = kz_strdup("_");
             n = 1;
             reason = "a name of only dots and spaces made '_'";
-            if (work == NULL) {
-                kz_strlcpy(out, "_", size);
-                if (why != NULL)
-                    *why = reason;
-                return true;
-            }
+            if (work == NULL)
+                return KZ_ERR_NO_MEMORY;
         }
         if (windows_reserved(work)) {
             /* "CON.txt" -> "CON_.txt" */
@@ -271,15 +270,17 @@ bool kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size
             while (work[base] != '\0' && work[base] != '.')
                 base++;
             char *longer = malloc(n + 2);
-            if (longer != NULL) {
-                memcpy(longer, work, base);
-                longer[base] = '_';
-                memcpy(longer + base + 1, work + base, n - base + 1);
+            if (longer == NULL) {
                 free(work);
-                work = longer;
-                n++;
-                reason = "a name Windows reserves (CON, NUL, COM1, ...) got a '_'";
+                return KZ_ERR_NO_MEMORY;
             }
+            memcpy(longer, work, base);
+            longer[base] = '_';
+            memcpy(longer + base + 1, work + base, n - base + 1);
+            free(work);
+            work = longer;
+            n++;
+            reason = "a name Windows reserves (CON, NUL, COM1, ...) got a '_'";
         }
     }
     if (n > KZ_COMPONENT_MAX) {
@@ -292,9 +293,14 @@ bool kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size
         n = keep + 1 + ext;
         reason = "the name was too long: shortened";
     }
-    kz_strlcpy(out, work, size);
+    if (n >= size) {                    /* never cut silently: that would skip the rules */
+        free(work);
+        return KZ_ERR_NAME_TOO_LONG;
+    }
+    memcpy(out, work, n + 1);
     free(work);
+    *changed = reason != NULL;
     if (why != NULL)
         *why = reason;
-    return reason != NULL;
+    return KZ_OK;
 }

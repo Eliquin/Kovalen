@@ -6,7 +6,8 @@
  *      the archive - the source's own name and what is under it, so
  *      "/home/ana/Trip" becomes "Trip/", "Trip/day1.jpg", ... ("." gives
  *      the folder's contents). The archive being made is never taken in.
- *   2. WRITE everything to "ARCHIVE.kz-part" (zip, tar, tar.gz or gzip),
+ *   2. WRITE everything to "ARCHIVE.kz-part-PID-N", a name of its own
+ *      (zip, tar, tar.gz or gzip),
  *      with progress; cancel or an error deletes it.
  *   3. VERIFY (on by default): open what was written as any archive would
  *      be opened, check that it lists exactly the entries written, with
@@ -39,7 +40,8 @@ struct creator {
     size_t count, capacity;
     uint64_t total_bytes, done_bytes, last_tick;
     char out_abs[KZ_PATH_MAX];      /* the archive and its temporary file:  */
-    char temp_abs[KZ_PATH_MAX];     /* never taken in                       */
+    char temp_abs[KZ_PATH_MAX];     /* "ARCHIVE.kz-part": files starting so  */
+                                    /* are never taken in                    */
     bool skipped;
 };
 
@@ -120,6 +122,73 @@ static int add_item(struct creator *c, const char *path, const char *name, bool 
     return KZ_OK;
 }
 
+/* "ARCHIVE.kz-part" or "ARCHIVE.kz-part-...": this archive's temporary file
+ * (ours, or one left by an interrupted write). */
+static bool is_own_temp(const struct creator *c, const char *abs)
+{
+    size_t n = strlen(c->temp_abs);
+    return n > 0 && strncmp(abs, c->temp_abs, n) == 0 && (abs[n] == '\0' || abs[n] == '-');
+}
+
+/* The items sorted by name, for the duplicate check and kz_add's lookups:
+ * O(n log n) instead of comparing every pair. c->items keeps its order
+ * (the order the archive is written in); this is a separate index. A
+ * merge sort (the C library here has no qsort): stable, so of two items
+ * with one name the earlier source comes first. */
+static void sort_items(struct item **list, struct item **spare, size_t count)
+{
+    for (size_t width = 1; width < count; width *= 2) {
+        for (size_t low = 0; low < count; low += 2 * width) {
+            size_t middle = low + width < count ? low + width : count;
+            size_t high = middle + width < count ? middle + width : count;
+            size_t i = low, j = middle, k = low;
+            while (i < middle && j < high)
+                spare[k++] = strcmp(list[j]->name, list[i]->name) < 0 ? list[j++] : list[i++];
+            while (i < middle)
+                spare[k++] = list[i++];
+            while (j < high)
+                spare[k++] = list[j++];
+        }
+        memcpy(list, spare, count * sizeof *list);
+    }
+}
+
+static int items_by_name(struct creator *c, struct item ***out)
+{
+    *out = NULL;
+    if (c->count == 0)
+        return KZ_OK;
+    struct item **sorted = calloc(c->count, sizeof *sorted);   /* calloc checks overflow */
+    struct item **spare = calloc(c->count, sizeof *spare);
+    if (sorted == NULL || spare == NULL) {
+        free(sorted);
+        free(spare);
+        return kz_fail(c->r, KZ_ERR_NO_MEMORY, 0, "out of memory");
+    }
+    for (size_t i = 0; i < c->count; i++)
+        sorted[i] = &c->items[i];
+    sort_items(sorted, spare, c->count);
+    free(spare);
+    *out = sorted;
+    return KZ_OK;
+}
+
+static bool item_named(struct item *const *sorted, size_t count, const char *name)
+{
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        int order = strcmp(sorted[middle]->name, name);
+        if (order == 0)
+            return true;
+        if (order < 0)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return false;
+}
+
 static void skip_note(struct creator *c, const char *path, int status, const char *why)
 {
     kz_report(&c->o->callbacks, KZ_WARNING, path, status, "%s", why);
@@ -132,8 +201,8 @@ static int gather(struct creator *c, const char *path, const char *name, int dep
 {
     char abs[KZ_PATH_MAX];
     if (absolute(path, abs, sizeof abs) &&
-        (strcmp(abs, c->out_abs) == 0 || strcmp(abs, c->temp_abs) == 0))
-        return KZ_OK;                       /* the archive itself */
+        (strcmp(abs, c->out_abs) == 0 || is_own_temp(c, abs)))
+        return KZ_OK;                       /* the archive itself, or its temporary */
     struct kzp_stat st;
     int err = kzp_lstat(path, &st);
     if (err < 0)
@@ -225,13 +294,16 @@ static int gather_all(struct creator *c, const char *const *sources, size_t coun
             return st;
     }
     /* Two sources of the same name would make two entries of that name. */
-    for (size_t i = 0; i < c->count; i++)
-        for (size_t j = i + 1; j < c->count; j++)
-            if (strcmp(c->items[i].name, c->items[j].name) == 0)
-                return kz_fail(c->r, KZ_ERR_EXISTS, 0,
-                               "\"%s\" would be in the archive twice (%s and %s)",
-                               c->items[i].name, c->items[i].path, c->items[j].path);
-    return KZ_OK;
+    struct item **sorted;
+    int st = items_by_name(c, &sorted);
+    if (st != KZ_OK)
+        return st;
+    for (size_t i = 1; i < c->count && st == KZ_OK; i++)
+        if (strcmp(sorted[i - 1]->name, sorted[i]->name) == 0)
+            st = kz_fail(c->r, KZ_ERR_EXISTS, 0, "\"%s\" would be in the archive twice (%s and %s)",
+                         sorted[i]->name, sorted[i - 1]->path, sorted[i]->path);
+    free(sorted);
+    return st;
 }
 
 static void free_items(struct creator *c)
@@ -441,10 +513,11 @@ static int verify(struct creator *c, const char *temp, enum kz_format format, si
         return kz_fail(r, st, vr.os_error, "the new archive doesn't read back: %s", vr.message);
     size_t expected = old + c->count;
     if (a->format != format || a->count != expected) {
+        unsigned long found = (unsigned long)a->count;   /* read before a is freed */
         kz_close(a);
         return kz_fail(r, KZ_ERR_CORRUPT, 0,
                        "the new archive doesn't read back right (%lu entries, %lu written)",
-                       (unsigned long)a->count, (unsigned long)expected);
+                       found, (unsigned long)expected);
     }
     for (size_t i = 0; i < c->count; i++) {
         const struct kz_entry *e = &a->entries[old + i].pub;
@@ -471,22 +544,64 @@ static int verify(struct creator *c, const char *temp, enum kz_format format, si
 
 /* ------------------------------------------------------------- the frame -- */
 
-/* The temporary file: "path.kz-part", a stale one from a crash replaced. */
-static int open_temp(const char *path, char *temp, size_t size, int *handle, struct kz_result *r)
+/* Leftovers next to the archive from an interrupted write (a crash or power
+ * cut between writing and renaming): said, never deleted - only the user
+ * knows that no other program is writing this archive just now. */
+static void note_leftovers(const char *path, const struct kz_callbacks *callbacks)
 {
-    if ((size_t)snprintf(temp, size, "%s.kz-part", path) >= size)
-        return kz_fail(r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the name is too long", path);
-    struct kzp_stat st;
-    if (kzp_lstat(temp, &st) == 0) {
-        if (st.type != KZP_FILE)
-            return kz_fail(r, KZ_ERR_EXISTS, 0, "%s is in the way", temp);
-        kzp_unlink(temp);
+    char folder[KZ_PATH_MAX];
+    kz_strlcpy(folder, path, sizeof folder);
+    char *slash = strrchr(folder, '/');
+    const char *base = path;
+    if (slash != NULL) {
+        base = path + (slash - folder) + 1;
+        if (slash == folder)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    } else {
+        kz_strlcpy(folder, ".", sizeof folder);
     }
-    int err = kzp_create(temp, handle);
-    if (err < 0)
-        return kz_fail(r, kz_status_from_os(err), err, "%s: can't write it: %s", temp,
-                       kz_os_error_name(err));
-    return KZ_OK;
+    size_t n = strlen(base);
+    int dir;
+    if (n == 0 || kzp_dir_open(folder, &dir) < 0)
+        return;
+    char name[KZ_PATH_MAX];
+    int type, reported = 0;
+    while (kzp_dir_next(dir, name, sizeof name, &type) == 1 && reported < 8) {
+        if (strncmp(name, base, n) != 0)
+            continue;
+        if (strncmp(name + n, ".kz-part-", 9) == 0 || strcmp(name + n, ".kz-part") == 0 ||
+            strncmp(name + n, ".kz-old-", 8) == 0) {
+            kz_report(callbacks, KZ_NOTE, name, KZ_ERR_EXISTS,
+                      "left by an interrupted write; it can be deleted when nothing is "
+                      "writing %s", base);
+            reported++;
+        }
+    }
+    kzp_dir_close(dir);
+}
+
+/* The temporary file: "path.kz-part-PID-N", created only if nobody has
+ * that name - so two writers never share one, and nothing is deleted to
+ * make room (an older "path.kz-part" or another writer's file stays). */
+static int open_temp(const char *path, char *temp, size_t size, int *handle,
+                     const struct kz_callbacks *callbacks, struct kz_result *r)
+{
+    note_leftovers(path, callbacks);
+    int err = 0;
+    for (unsigned attempt = 0; attempt < 100; attempt++) {
+        int n = snprintf(temp, size, "%s.kz-part-%lu-%u", path, (unsigned long)kzp_pid(), attempt);
+        if (n < 0 || (size_t)n >= size)
+            return kz_fail(r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the name is too long", path);
+        err = kzp_create(temp, handle);
+        if (err == 0)
+            return KZ_OK;
+        if (!kzp_is_exists(err))
+            break;
+    }
+    return kz_fail(r, kz_status_from_os(err), err, "%s: can't write it: %s", temp,
+                   kz_os_error_name(err));
 }
 
 /* Write the archive (old entries from `from`, then the items). */
@@ -506,7 +621,12 @@ static int finish(struct creator *c, const char *path, const char *temp, enum kz
     struct kzp_stat st;
     if (!replace && kzp_lstat(path, &st) == 0)
         return kz_fail(r, KZ_ERR_EXISTS, 0, "%s appeared meanwhile: kept", path);
-    int err = kzp_rename(temp, path);
+    char stranded[KZ_PATH_MAX];
+    int err = kzp_rename(temp, path, stranded, sizeof stranded);
+    if (err < 0 && stranded[0] != '\0')
+        return kz_fail(r, kz_status_from_os(err), err,
+                       "%s: can't put it in place: %s; the old archive is now %s", path,
+                       kz_os_error_name(err), stranded);
     if (err < 0)
         return kz_fail(r, kz_status_from_os(err), err, "%s: can't put it in place: %s", path,
                        kz_os_error_name(err));
@@ -517,6 +637,8 @@ static int prepare(struct creator *c, const char *path, struct kz_result *r)
 {
     char temp[KZ_PATH_MAX];
     if (!absolute(path, c->out_abs, sizeof c->out_abs) ||
+        (size_t)snprintf(temp, sizeof temp, "%s.kz-part-18446744073709551615-99",
+                         c->out_abs) >= sizeof temp ||
         (size_t)snprintf(temp, sizeof temp, "%s.kz-part", c->out_abs) >= sizeof temp)
         return kz_fail(r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the name is too long", path);
     kz_strlcpy(c->temp_abs, temp, sizeof c->temp_abs);
@@ -563,7 +685,7 @@ int kz_create(const char *path, const char *const *sources, size_t count,
     char temp[KZ_PATH_MAX];
     int handle = -1;
     if (st == KZ_OK)
-        st = open_temp(path, temp, sizeof temp, &handle, r);
+        st = open_temp(path, temp, sizeof temp, &handle, &options->callbacks, r);
     if (st == KZ_OK) {
         const char *gzip_name = NULL;
         if (format == KZ_FORMAT_GZIP) {
@@ -717,6 +839,9 @@ int kz_add(const char *path, const char *const *sources, size_t count,
     st = prepare(&c, path, r);
     if (st == KZ_OK)
         st = gather_all(&c, sources, count);
+    struct item **sorted = NULL;
+    if (st == KZ_OK)
+        st = items_by_name(&c, &sorted);
     bool *keep = calloc(a->count ? a->count : 1, sizeof *keep);
     if (st == KZ_OK && keep == NULL)
         st = kz_fail(r, KZ_ERR_NO_MEMORY, 0, "out of memory");
@@ -724,12 +849,11 @@ int kz_add(const char *path, const char *const *sources, size_t count,
     for (size_t i = 0; st == KZ_OK && i < a->count; i++) {
         keep[i] = true;
         const struct kz_entry *e = &a->entries[i].pub;
-        for (size_t j = 0; j < c.count; j++)
-            if (strcmp(e->name, c.items[j].name) == 0) {
-                keep[i] = false;            /* replaced by the new one */
-                kz_report(&options->callbacks, KZ_NOTE, e->name, KZ_ERR_EXISTS,
-                          "replaced by the new file");
-            }
+        if (item_named(sorted, c.count, e->name)) {
+            keep[i] = false;                /* replaced by the new one */
+            kz_report(&options->callbacks, KZ_NOTE, e->name, KZ_ERR_EXISTS,
+                      "replaced by the new file");
+        }
         if (keep[i] && a->format != KZ_FORMAT_ZIP && e->type != KZ_ENTRY_FILE &&
             e->type != KZ_ENTRY_FOLDER)
             keep[i] = false;                /* links etc.: dropped, said in the copy */
@@ -739,7 +863,7 @@ int kz_add(const char *path, const char *const *sources, size_t count,
     char temp[KZ_PATH_MAX];
     int handle = -1;
     if (st == KZ_OK)
-        st = open_temp(path, temp, sizeof temp, &handle, r);
+        st = open_temp(path, temp, sizeof temp, &handle, &options->callbacks, r);
     if (st == KZ_OK) {
         enum kz_format format = a->format;
         st = write_archive(&c, handle, temp, format, a, keep, NULL, 0);
@@ -753,6 +877,7 @@ int kz_add(const char *path, const char *const *sources, size_t count,
         if (st != KZ_OK)
             kzp_unlink(temp);
     }
+    free(sorted);
     free(keep);
     kz_close(a);
     free_items(&c);

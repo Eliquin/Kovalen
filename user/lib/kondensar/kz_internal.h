@@ -118,8 +118,13 @@ void    kzp_close(int handle);
 int     kzp_lstat(const char *path, struct kzp_stat *out);
 int     kzp_mkdir(const char *path);
 int     kzp_unlink(const char *path);
-/* Rename; a file (or link) called `to` is replaced, never a folder. */
-int     kzp_rename(const char *from, const char *to);
+/* Rename; a file (or link) called `to` is replaced, never a folder. Where
+ * the file system can't replace in one step, the old `to` is first moved
+ * aside to a name of its own ("TO.kz-old-PID-N"; an existing file is never
+ * deleted to make room). If the new file then can't take its place and the
+ * old one can't be put back, the error comes back with the old file's
+ * current name in `stranded` (otherwise stranded is ""; it may be NULL). */
+int     kzp_rename(const char *from, const char *to, char *stranded, size_t size);
 int     kzp_chmod(const char *path, uint32_t mode);
 int     kzp_fs_info(const char *path, struct kzp_fs *out);
 /* Folder listing: open, next (1 and a name and type, 0 at the end), close. */
@@ -280,9 +285,11 @@ int   kz_name_check(const char *name, bool *top, char *why, size_t size);
 char *kz_name_clean(const char *name);
 /* Make one name fit a file system (fs NULL: Kovalen's own rules: no
  * control characters, at most KZ_COMPONENT_MAX bytes). Writes the
- * result to out; returns true if it had to change it, with the reason. */
-bool  kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size_t size,
-                  const char **why);
+ * result to out and sets *changed (with the reason in *why) if it had to
+ * change it. KZ_OK, or KZ_ERR_NO_MEMORY / KZ_ERR_NAME_TOO_LONG (out too
+ * small) - never a name that skipped the rules: out is "" then. */
+int   kz_name_fit(const char *component, const struct kzp_fs *fs, char *out, size_t size,
+                  bool *changed, const char **why);
 
 /* ------------------------------------------------------------ archives -- */
 

@@ -89,13 +89,18 @@ static bool join(const struct extractor *x, const char *rel, char *out, size_t s
 
 /* ----------------------------------------------------------------- plan -- */
 
-/* rel with each part fitted to the file system; NULL: refused (reported). */
-static char *fit_path(struct extractor *x, const struct kz_entry *e, const char *clean)
+/* rel with each part fitted to the file system, in *rel. KZ_OK; KZ_SKIPPED:
+ * refused and reported (*rel NULL); or an error (from kz_fail): no name is
+ * ever used that didn't go through kz_name_fit. */
+static int fit_path(struct extractor *x, const struct kz_entry *e, const char *clean, char **rel)
 {
+    *rel = NULL;
     size_t n = strlen(clean);
-    char *out = malloc(n * 2 + 8);
+    /* Each part grows by at most one byte ("CON" -> "CON_") or shrinks. */
+    size_t room = n * 2 + 8;
+    char *out = malloc(room);
     if (out == NULL)
-        return NULL;
+        return kz_fail(x->r, KZ_ERR_NO_MEMORY, 0, "out of memory");
     size_t used = 0;
     const char *p = clean;
     bool changed = false;
@@ -106,19 +111,26 @@ static char *fit_path(struct extractor *x, const struct kz_entry *e, const char 
         char *part = kz_strndup(p, len);
         char fitted[KZ_COMPONENT_MAX + 1];
         const char *reason = NULL;
+        bool fit_changed = false;
         if (part == NULL) {
             free(out);
-            return NULL;
+            return kz_fail(x->r, KZ_ERR_NO_MEMORY, 0, "out of memory");
         }
-        if (kz_name_fit(part, &x->fs, fitted, sizeof fitted, &reason)) {
+        int st = kz_name_fit(part, &x->fs, fitted, sizeof fitted, &fit_changed, &reason);
+        free(part);
+        if (st != KZ_OK) {
+            free(out);
+            return kz_fail(x->r, st, 0, "%s: %s", e->name,
+                           st == KZ_ERR_NO_MEMORY ? "out of memory" : "a fitted name is too long");
+        }
+        if (fit_changed) {
             changed = true;
             why = reason;
         }
-        free(part);
         size_t f = strlen(fitted);
-        if (used + f + 2 > n * 2 + 8) {
+        if (used + f + 2 > room) {          /* can't happen (see room); refuse, don't skip */
             free(out);
-            return NULL;
+            return kz_fail(x->r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the name is too long", e->name);
         }
         if (used > 0)
             out[used++] = '/';
@@ -133,14 +145,15 @@ static char *fit_path(struct extractor *x, const struct kz_entry *e, const char 
         if (x->o->names == KZ_NAME_REFUSE) {
             problem(x, e->name, KZ_ERR_BAD_NAME, "a name this disk can't hold (%s)", why);
             free(out);
-            return NULL;
+            return KZ_SKIPPED;
         }
         kz_report(&x->o->callbacks, KZ_NOTE, e->name, KZ_ERR_BAD_NAME,
                   "extracted as \"%s\": %s", out, why);
         if (x->r != NULL)
             x->r->renamed++;
     }
-    return out;
+    *rel = out;
+    return KZ_OK;
 }
 
 /* Folders on the way to rel (not rel itself) that are links or files. */
@@ -235,10 +248,13 @@ static int plan(struct extractor *x, const bool *selected)
                     return kz_fail(r, KZ_ERR_NO_MEMORY, 0, "out of memory");
             }
         }
-        char *rel = fit_path(x, e, clean);
+        char *rel;
+        int fit = fit_path(x, e, clean, &rel);
         free(clean);
-        if (rel == NULL)
-            continue;
+        if (fit == KZ_SKIPPED)
+            continue;                       /* refused and reported */
+        if (fit != KZ_OK)
+            return fit;
         char full[KZ_PATH_MAX];
         size_t room = strlen(x->target) + 1 + strlen(rel);
         const char *last = strrchr(rel, '/');
@@ -470,9 +486,14 @@ static int write_file(struct extractor *x, size_t i, struct kz_stream *data)
     x->temp_handle = -1;
     /* Never executable, never set-id: whatever the archive said. */
     kzp_chmod(x->temp, 0644);
-    err = kzp_rename(x->temp, final);
+    char stranded[KZ_PATH_MAX];
+    err = kzp_rename(x->temp, final, stranded, sizeof stranded);
     if (err < 0) {
         drop_temp(x);
+        if (stranded[0] != '\0')
+            return kz_fail(r, kz_status_from_os(err), err,
+                           "%s: can't put it in place: %s; the old file is now %s", final,
+                           kz_os_error_name(err), stranded);
         return kz_fail(r, kz_status_from_os(err), err, "%s: can't put it in place: %s", final,
                        kz_os_error_name(err));
     }

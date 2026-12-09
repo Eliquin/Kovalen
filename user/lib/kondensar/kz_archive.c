@@ -25,6 +25,8 @@
 int kz_archive_add_entry(struct kz_archive *a, struct kz_entry_x **out, struct kz_result *r)
 {
     if (a->count == a->capacity) {
+        if (a->capacity > SIZE_MAX / 2 / sizeof *a->entries)
+            return kz_fail(r, KZ_ERR_LIMIT, 0, "too many archive entries");
         size_t capacity = a->capacity ? a->capacity * 2 : 64;
         struct kz_entry_x *more = realloc(a->entries, capacity * sizeof *more);
         if (more == NULL)
@@ -537,6 +539,8 @@ int kz_check_limits(struct kz_archive *a, const bool *selected, const struct kz_
         entries++;
         if (e->type != KZ_ENTRY_FILE)
             continue;
+        if (e->size > UINT64_MAX - total)   /* sizes come from the archive */
+            return kz_fail(r, KZ_ERR_LIMIT, 0, "%s: the total size is too large", a->name);
         total += e->size;
         if (a->format == KZ_FORMAT_ZIP && lim->max_ratio != 0 && e->size > lim->ratio_from_bytes &&
             e->size / (e->compressed > 0 ? e->compressed : 1) > lim->max_ratio)

@@ -735,6 +735,184 @@ static void zip64_when_needed(bool big)
     unlink(huge);
 }
 
+/* ------------------------------------------------- hardening (Dec 2026) -- */
+
+struct notes {
+    int leftovers;
+    char last[512];
+};
+
+static void count_notes(enum kz_severity severity, const char *name, int status,
+                        const char *message, void *user)
+{
+    struct notes *n = user;
+    (void)severity;
+    (void)status;
+    if (strstr(message, "interrupted write") != NULL)
+        n->leftovers++;
+    snprintf(n->last, sizeof n->last, "%s: %s", name, message);
+}
+
+static void write_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "can't write %s", path);
+    if (f != NULL) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+/* A temporary file left by an interrupted write is never deleted or used:
+ * the new archive gets a name of its own, the leftovers are reported, and
+ * an archive made of a folder never takes in its own temporary files. */
+static void temporary_files_are_never_deleted(void)
+{
+    struct kz_result r;
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    struct notes n = { 0, "" };
+    co.callbacks.report = count_notes;
+    co.callbacks.user = &n;
+    char *dir = fresh("leftovers");
+    write_text(path_of(dir, "keep.zip.kz-part"), "user data must survive\n");
+    write_text(path_of(dir, "keep.zip.kz-part-1-0"), "another writer's\n");
+    write_text(path_of(dir, "keep.zip.kz-old-1-0"), "an old archive\n");
+    const char *sources[] = { archive("src/.") };
+    CHECK_STATUS(kz_create(path_of(dir, "keep.zip"), sources, 1, &co, &r), KZ_OK, r);
+    CHECK(file_says(path_of(dir, "keep.zip.kz-part"), "user data must survive\n"),
+          "an old .kz-part is kept");
+    CHECK(file_says(path_of(dir, "keep.zip.kz-part-1-0"), "another writer's\n"),
+          "another .kz-part-* is kept");
+    CHECK(file_says(path_of(dir, "keep.zip.kz-old-1-0"), "an old archive\n"), "a .kz-old-* is kept");
+    CHECK(n.leftovers == 3, "3 leftovers reported, not %d (%s)", n.leftovers, n.last);
+    /* kz_add too: the leftovers stay, the archive is rewritten. */
+    const char *more[] = { archive("src/hello.txt") };
+    n.leftovers = 0;
+    CHECK_STATUS(kz_add(path_of(dir, "keep.zip"), more, 1, &co, &r), KZ_OK, r);
+    CHECK(n.leftovers == 3, "kz_add reports them too (%d)", n.leftovers);
+    CHECK(file_says(path_of(dir, "keep.zip.kz-part"), "user data must survive\n"),
+          "kz_add keeps the old .kz-part");
+
+    /* The folder itself into self.zip: its own leftovers stay out. */
+    write_text(path_of(dir, "self.zip.kz-part-7-0"), "own leftover\n");
+    const char *self[] = { path_of(dir, ".") };
+    CHECK_STATUS(kz_create(path_of(dir, "self.zip"), self, 1, &co, &r), KZ_OK, r);
+    kz_archive *a;
+    CHECK_STATUS(kz_open(path_of(dir, "self.zip"), NULL, &a, &r), KZ_OK, r);
+    if (a != NULL) {
+        CHECK(kz_find(a, "self.zip.kz-part-7-0") < 0, "its own leftover is not taken in");
+        CHECK(kz_find(a, "self.zip") < 0, "nor itself");
+        CHECK(kz_find(a, "keep.zip") >= 0 && kz_find(a, "keep.zip.kz-part") >= 0,
+              "other files are");
+        kz_close(a);
+    }
+}
+
+/* kz_name_fit: the rules are never skipped. */
+static void names_fit_or_fail(void)
+{
+    struct kzp_fs windows;
+    memset(&windows, 0, sizeof windows);
+    windows.windows_names = true;
+    char out[KZ_COMPONENT_MAX + 1];
+    bool changed;
+    const char *why;
+    CHECK(kz_name_fit("plain.txt", &windows, out, sizeof out, &changed, &why) == KZ_OK &&
+          !changed && strcmp(out, "plain.txt") == 0 && why == NULL, "unchanged: %s", out);
+    CHECK(kz_name_fit("CON.txt", &windows, out, sizeof out, &changed, &why) == KZ_OK &&
+          changed && strcmp(out, "CON_.txt") == 0, "CON.txt -> %s", out);
+    CHECK(kz_name_fit("a. ", &windows, out, sizeof out, &changed, &why) == KZ_OK &&
+          changed && strcmp(out, "a") == 0, "trailing dot and space -> %s", out);
+    CHECK(kz_name_fit("...", &windows, out, sizeof out, &changed, &why) == KZ_OK &&
+          changed && strcmp(out, "_") == 0, "only dots -> %s", out);
+    CHECK(kz_name_fit("a\x01" "b", NULL, out, sizeof out, &changed, &why) == KZ_OK &&
+          changed && strcmp(out, "a_b") == 0, "control character -> %s", out);
+    char longname[400];
+    memset(longname, 'x', 390);
+    memcpy(longname + 390, ".txt", 5);
+    CHECK(kz_name_fit(longname, NULL, out, sizeof out, &changed, &why) == KZ_OK && changed &&
+          strlen(out) <= KZ_COMPONENT_MAX && strcmp(out + strlen(out) - 4, ".txt") == 0,
+          "a long name is shortened, extension kept (%zu)", strlen(out));
+    /* Too small a buffer: an error and "", never a cut name. */
+    char small[4];
+    CHECK(kz_name_fit("CON.txt", &windows, small, sizeof small, &changed, &why) ==
+          KZ_ERR_NAME_TOO_LONG && small[0] == '\0' && !changed, "small buffer refused");
+    CHECK(kz_name_fit("abcd", NULL, small, sizeof small, &changed, &why) == KZ_ERR_NAME_TOO_LONG,
+          "exactly one too long");
+    CHECK(kz_name_fit("abc", NULL, small, sizeof small, &changed, &why) == KZ_OK &&
+          strcmp(small, "abc") == 0, "exactly fits");
+}
+
+static void sizes_format_without_overflow(void)
+{
+    char text[64];
+    kz_format_size(999, text, sizeof text);
+    CHECK(strcmp(text, "999 bytes") == 0, "%s", text);
+    kz_format_size(1234567, text, sizeof text);
+    CHECK(strcmp(text, "1.2 MB") == 0, "%s", text);
+    kz_format_size(UINT64_MAX, text, sizeof text);
+    CHECK(strcmp(text, "18446744.0 TB") == 0, "UINT64_MAX: %s", text);
+    kz_format_size(UINT64_MAX / 10 + 1, text, sizeof text);   /* overflowed before */
+    CHECK(strcmp(text, "1844674.4 TB") == 0, "past the old overflow: %s", text);
+}
+
+/* Many files: the duplicate check and kz_add's lookups are sorted, so
+ * thousands of names are quick; and both still give the right answers. */
+static void many_names(void)
+{
+    enum { MANY = 4000 };
+    char *first = fresh("many-a");
+    char *second = fresh("many-b");
+    char name[64], text[64];
+    for (int i = 0; i < MANY; i++) {
+        snprintf(name, sizeof name, "file-%05d.txt", i);
+        snprintf(text, sizeof text, "first %d\n", i);
+        write_text(path_of(first, name), text);
+        if (i % 2 == 0) {
+            snprintf(text, sizeof text, "second %d\n", i);
+            write_text(path_of(second, name), text);
+        }
+    }
+    struct kz_result r;
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    co.level = 0;
+    const char *all[] = { path_of(first, ".") };
+    char *made = path_of(work, "many.zip");
+    CHECK_STATUS(kz_create(made, all, 1, &co, &r), KZ_OK, r);
+    CHECK(r.files == MANY, "%lu files", (unsigned long)r.files);
+    /* Half of them replaced by kz_add; the count stays. */
+    const char *half[] = { path_of(second, ".") };
+    CHECK_STATUS(kz_add(made, half, 1, &co, &r), KZ_OK, r);
+    kz_archive *a;
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    if (a != NULL) {
+        CHECK(kz_entry_count(a) == MANY, "%lu entries after add, not %d", (unsigned long)kz_entry_count(a),
+              MANY);
+        kz_close(a);
+    }
+    char *target = fresh("many-out");
+    struct kz_extract_options o = extract_options();
+    CHECK_STATUS(kz_open(made, NULL, &a, &r), KZ_OK, r);
+    if (a != NULL) {
+        CHECK_STATUS(kz_extract(a, target, NULL, 0, &o, &r), KZ_OK, r);
+        kz_close(a);
+    }
+    CHECK(file_says(path_of(target, "file-00000.txt"), "second 0\n"), "even: replaced");
+    CHECK(file_says(path_of(target, "file-00001.txt"), "first 1\n"), "odd: kept");
+    CHECK(file_says(path_of(target, "file-03998.txt"), "second 3998\n"), "the last even");
+
+    /* Two sources of one name: refused, naming both. */
+    const char *twice[] = { path_of(first, "file-00002.txt"), path_of(second, "file-00002.txt") };
+    CHECK_STATUS(kz_create(path_of(work, "twice.zip"), twice, 2, &co, &r), KZ_ERR_EXISTS, r);
+    CHECK(strstr(r.message, "many-a/file-00002.txt") != NULL &&
+          strstr(r.message, "many-b/file-00002.txt") != NULL &&
+          strstr(r.message, "many-a") < strstr(r.message, "many-b"),
+          "both named, in order: %s", r.message);
+    CHECK(!exists(path_of(work, "twice.zip")), "nothing made");
+}
+
 static int remove_one(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st; (void)flag; (void)ftw;
@@ -769,6 +947,10 @@ int main(int argc, char **argv)
     cancel_leaves_nothing_partial();
     create_and_round_trip();
     zip64_when_needed(big);
+    temporary_files_are_never_deleted();
+    names_fit_or_fail();
+    sizes_format_without_overflow();
+    many_names();
 
     printf("kondensar host test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

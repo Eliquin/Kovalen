@@ -102,24 +102,39 @@ int kzp_unlink(const char *path)
  * systems refuse (FAT: -EEXIST). Then the old one is moved aside first,
  * and put back if the rename still fails, so `to` is never lost; it is
  * deleted only once `from` has its name. A folder is never replaced. */
-int kzp_rename(const char *from, const char *to)
+int kzp_rename(const char *from, const char *to, char *stranded, size_t size)
 {
+    if (stranded != NULL && size > 0)
+        stranded[0] = '\0';
     int err = file_rename(from, to);
     if (err != -EEXIST)
         return err;
     struct file_info info;
     if (file_lstat(to, &info) < 0 || info.type == FILE_TYPE_DIR)
         return err;
+    /* Move the old file aside under a name nobody else has: never delete a
+     * file to make room (it could be another writer's, or the user's). */
     char aside[FILE_PATH_MAX];
-    if ((size_t)snprintf(aside, sizeof aside, "%s.kz-old", to) >= sizeof aside)
-        return -ENAMETOOLONG;
-    file_delete(aside);                     /* one left by a crash */
-    int moved = file_rename(to, aside);
+    int moved = -EEXIST;
+    for (unsigned attempt = 0; attempt < 100 && moved == -EEXIST; attempt++) {
+        int n = snprintf(aside, sizeof aside, "%s.kz-old-%lu-%u", to,
+                         (unsigned long)kzp_pid(), attempt);
+        if (n < 0 || (size_t)n >= sizeof aside)
+            return -ENAMETOOLONG;
+        struct file_info taken;
+        int check = file_lstat(aside, &taken);
+        if (check == 0)
+            continue;                       /* in use: try the next name */
+        if (check != -ENOENT)
+            return check;
+        moved = file_rename(to, aside);     /* -EEXIST if someone took it meanwhile */
+    }
     if (moved < 0)
         return moved;
     err = file_rename(from, to);
     if (err < 0) {
-        file_rename(aside, to);
+        if (file_rename(aside, to) < 0 && stranded != NULL && size > 0)
+            snprintf(stranded, size, "%s", aside);   /* the caller says where it is */
         return err;
     }
     file_delete(aside);

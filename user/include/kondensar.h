@@ -339,7 +339,7 @@ void kz_create_options_default(struct kz_create_options *options);
 /* Make the archive `path` from files and folders. Each source is stored
  * under its own name ("/home/ana/Trip" -> "Trip/...", relative names
  * only); links inside are skipped with a warning; the archive itself is
- * never taken in. Written to "path.kz-part" and renamed into place when
+ * never taken in. Written to "path.kz-part-PID-N" and renamed into place when
  * complete (and verified); on cancel or error nothing is left. A gzip
  * file holds exactly one file. */
 int kz_create(const char *path, const char *const *sources, size_t count,

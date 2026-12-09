@@ -480,7 +480,9 @@ KTEST(kondensar_cancel_leaves_nothing_partial)
     KCHECK_RUN(KZ(CRED_ROOT, "create", at(work, "cancelled.zip"), at(kz, "src/."), "-0",
                   "--test-cancel-after", "300K"), KZ_ERR_CANCELLED);
     KCHECK(!exists(at(work, "cancelled.zip")));
-    KCHECK(!exists(at(work, "cancelled.zip.kz-part")));
+    long cancel_left = 0;                       /* "cancelled.zip.kz-part-PID-N" */
+    count_tree(work, &cancel_left);
+    KCHECK_EQ(cancel_left, 0);
 
     /* A real Ctrl+C (SIGINT, as the console sends it) while 4 GiB is read. */
     const char *argv[] = { "kondensar", "test", at(kz, "big4g.zip"), "--no-limits", "-q" };

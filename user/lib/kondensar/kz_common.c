@@ -178,7 +178,7 @@ void kz_format_size(uint64_t bytes, char *out, size_t size)
         snprintf(out, size, "%lu bytes", (unsigned long)bytes);
         return;
     }
-    uint64_t scaled = bytes * 10 / 1000;      /* tenths of a KB, ... */
+    uint64_t scaled = bytes / 100;            /* tenths of a KB (no overflow) */
     unsigned unit = 0;
     while (scaled >= 10000 && unit < 3) {
         scaled /= 1000;

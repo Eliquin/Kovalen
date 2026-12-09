@@ -103,8 +103,10 @@ int kzp_unlink(const char *path)
     return unlink(path) < 0 ? -errno : 0;
 }
 
-int kzp_rename(const char *from, const char *to)
+int kzp_rename(const char *from, const char *to, char *stranded, size_t size)
 {
+    if (stranded != NULL && size > 0)
+        stranded[0] = '\0';               /* POSIX rename replaces in one step */
     return rename(from, to) < 0 ? -errno : 0;
 }
 
