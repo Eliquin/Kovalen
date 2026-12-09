@@ -14,6 +14,7 @@
 #include "mm/page_cache.h"
 #include "mm/pmm.h"
 #include "mm/leakcheck.h"
+#include "mm/kheap.h"
 #include "fs/vfs.h"
 #include "sync/futex.h"
 #include "abi/memory.h"
@@ -457,4 +458,44 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/* A cache in use that grows between two measurements - a live program
+ * bringing in a page of its file, as accountk did in the fuzz test with
+ * 4 processors - is memory in use, not lost (mm/leakcheck.h, 6.); a heap
+ * block really kept between them still shows. */
+KTEST(cache_pages_in_use_are_not_counted_as_lost)
+{
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    struct page_cache *pc = NULL;
+    if (page_cache_get(f, &pc) < 0) {
+        vfs_close(f);
+        vfs_unlink(CACHE_FILE);
+        KCHECK(false);
+    }
+    /* One page of the file in its (new) cache, the rest not yet. */
+    static uint8_t page[PAGE_SIZE];
+    bool first = vfs_pread(f, 0, page, PAGE_SIZE) == PAGE_SIZE;
+    struct mem_snapshot before, grown, kept;
+    mem_snapshot_now(&before);
+    size_t resident_before = page_cache_resident(pc);
+    bool reads = file_reads_right(f);          /* brings in the rest */
+    bool settled = mem_settle_like(&before, 10000, &grown);
+    size_t resident_after = page_cache_resident(pc);
+    void *block = kmalloc(32);                 /* a block "lost" for a moment */
+    mem_settle_like(&grown, 200, &kept);       /* never equal: 200 ms */
+    kfree(block);
+    page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(settled);
+    KCHECK(first);
+    KCHECK(reads);
+    KCHECK(block != NULL);
+    KCHECK_EQ(resident_before, 1);
+    KCHECK_EQ(resident_after, CACHE_PAGES);
+    KCHECK_EQ(grown.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(grown.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(kept.heap_allocations, grown.heap_allocations + 1);
 }

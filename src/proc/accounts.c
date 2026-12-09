@@ -754,9 +754,12 @@ static int64_t wait_request(struct process *me, uint64_t user_out, uint64_t time
 {
     if (!user_range_ok(user_out, sizeof(struct account_svc_request)))
         return -EFAULT;
-    struct account_svc_request *copy = kmalloc(sizeof *copy);
-    if (copy == NULL)
-        return -ENOMEM;
+    /* On the stack, not the heap: accountk spends its life in this wait,
+     * and a heap block held only while it waits made every leak count
+     * depend on whether it was in the wait at that moment (the fuzz
+     * test's "one block more" with 4 processors). Wiped below, as before. */
+    struct account_svc_request request;
+    struct account_svc_request *copy = &request;
     uint64_t deadline = timeout_ms == TIMEOUT_FOREVER ? WAIT_FOREVER
                                                        : timer_deadline_ms(timeout_ms);
     int64_t result;
@@ -803,7 +806,6 @@ static int64_t wait_request(struct process *me, uint64_t user_out, uint64_t time
         result = -EFAULT;
     }
     secure_zero(copy, sizeof *copy);
-    kfree(copy);
     return result;
 }
 

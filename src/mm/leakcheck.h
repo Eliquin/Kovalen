@@ -3,8 +3,8 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Five things used to
- * make it wobble even when nothing leaked (debt K11):
+ * only works if "every page back" is a stable number. Seven things used to
+ * make it wobble even when nothing leaked (debt K11; 6 and 7: K220):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
  *      descriptor are freed by the next thread on its CPU; a terminal's
@@ -39,6 +39,29 @@
  *      once keeps its pages, an open and a few heap blocks, for the next
  *      read. Which files are kept depends on what ran before; they are
  *      all dropped before each measurement.
+ *   6. The pages of page caches still IN USE: a file a live program maps
+ *      (its own image above all) or someone has open. A program that
+ *      lives through the measurement - a service such as accountk -
+ *      brings a page of its code in when it runs that code, the first
+ *      time or again after the page was taken back (page_cache_reclaim
+ *      under memory pressure takes clean pages even from live mappings),
+ *      and the page stays while it runs: memory in use, not lost. The
+ *      fuzz test showed it with 4 processors: accountk answered one of
+ *      the fuzzer's requests with its request loop's code page reclaimed
+ *      since the warm-up, and the run ended one heap block (the page's
+ *      record) "short" for good. Each cache page is exactly one heap
+ *      block and one page, counted by the cache (page_cache_pages):
+ *      `cache_pages`. They are left out of `heap_allocations` and
+ *      counted as in use in `comparable_pages`.
+ *      A cache that is never given back still shows: its own heap blocks
+ *      (the cache, its open, its path) are counted as before.
+ *   7. The heap's slab pages (pages cut into small objects). Like the
+ *      kernel tables (3.), how many there are depends on WHERE the live
+ *      objects lie: the same objects packed into fewer slabs, or spread
+ *      over one more (as the 63 new records of a cache that just grew by 63
+ *      pages may need), and empty ones go back at once (kheap_trim). So
+ *      they are counted as in use; the objects in them are still
+ *      counted one by one (`heap_allocations`), so a lost one shows.
  *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a
@@ -56,8 +79,11 @@ struct mem_snapshot {
     uint64_t kernel_tables;         /* KVA page tables (vmm_kva_table_census) */
     uint64_t empty_kernel_tables;   /* of those, mapping nothing: must be 0   */
     uint64_t comparable_pages;      /* free_pages + kernel_tables + the heap
-                                       register's pages (above)              */
-    uint64_t heap_allocations;      /* kernel heap: live objects             */
+                                       register's and slab pages + the pages
+                                       of caches in use (above)              */
+    uint64_t heap_allocations;      /* kernel heap: live objects, but not the
+                                       records of cache_pages (above)         */
+    uint64_t cache_pages;           /* pages of page caches in use (6.)      */
     uint64_t threads;               /* thread descriptors that exist         */
 };
 
