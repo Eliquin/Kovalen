@@ -1,0 +1,746 @@
+/*
+ * acpi_os.c - ACPICA's OS services layer (the AcpiOs* functions) on
+ * Kovalen's kernel.
+ *
+ * ACPICA (src/drivers/acpica) is written to run on any operating system:
+ * everything it needs from one goes through the functions in acpiosxf.h,
+ * and this file provides them:
+ *
+ *   memory        kmalloc/kfree; ACPICA's own object caches on top
+ *   mapping       physical memory (tables, SystemMemory operation regions)
+ *                 through vmm_map_physical - write-back where the memory
+ *                 map says RAM or ACPI memory, uncached elsewhere (device
+ *                 registers); every mapping is remembered, so an unmap of
+ *                 the wrong size can never reach vmm_unmap_physical (which
+ *                 would panic) - it is logged and corrected instead
+ *   locks         a spinlock taken with interrupts off; semaphores (also
+ *                 ACPICA's mutexes) as struct semaphore, every "forever"
+ *                 wait cut at AML_FOREVER_LIMIT_MS
+ *   interrupts    the SCI on its legacy line, shared; the line is set to
+ *                 level-triggered in the 8259's ELCR, as the ACPI
+ *                 specification says the SCI is (Linux does the same)
+ *   I/O           ports (inb/inw/inl), physical memory, and PCI
+ *                 configuration space (segment 0, through 0xCF8)
+ *   time          the uptime clock in 100 ns units; Sleep on the
+ *                 scheduler, Stall as a busy wait
+ *   deferred work two kernel threads: "acpi events" (GPE methods, EC
+ *                 queries) and "acpi notify" (Notify handlers). Work is
+ *                 queued in fixed rings, so the SCI handler never
+ *                 allocates; a full ring drops the work and counts it
+ *   messages      ACPICA's printf output, put together into lines for the
+ *                 kernel log; errors and warnings are counted, and after
+ *                 AML_LOG_LINES_MAX lines only counted
+ *
+ * Nothing here panics on ACPICA's behalf: a firmware bug must cost a
+ * logged error, never the kernel.
+ */
+#include "drivers/acpi/aml_internal.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "boot/boot_info.h"
+#include "mm/kheap.h"
+#include "mm/vmm.h"
+#include "sync/spinlock.h"
+#include "sync/semaphore.h"
+#include "sched/thread.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/io.h"
+#include "arch/x86_64/cpu.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+
+struct aml_counters aml_counters;
+
+void aml_count_error(void)
+{
+    __atomic_add_fetch(&aml_counters.errors, 1, __ATOMIC_RELAXED);
+}
+
+/* ---- start and stop ---------------------------------------------------- */
+
+ACPI_STATUS AcpiOsInitialize(void)
+{
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsTerminate(void)
+{
+    return AE_OK;
+}
+
+ACPI_PHYSICAL_ADDRESS AcpiOsGetRootPointer(void)
+{
+    return (ACPI_PHYSICAL_ADDRESS)boot_info()->acpi_rsdp_physical;
+}
+
+/* No table or predefined name is replaced: the firmware's are used. */
+ACPI_STATUS AcpiOsPredefinedOverride(const ACPI_PREDEFINED_NAMES *InitVal, ACPI_STRING *NewVal)
+{
+    (void)InitVal;
+    *NewVal = NULL;
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsTableOverride(ACPI_TABLE_HEADER *ExistingTable, ACPI_TABLE_HEADER **NewTable)
+{
+    (void)ExistingTable;
+    *NewTable = NULL;
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *ExistingTable,
+                                        ACPI_PHYSICAL_ADDRESS *NewAddress,
+                                        UINT32 *NewTableLength)
+{
+    (void)ExistingTable;
+    *NewAddress = 0;
+    *NewTableLength = 0;
+    return AE_OK;
+}
+
+/* ---- memory ------------------------------------------------------------- */
+
+void *AcpiOsAllocate(ACPI_SIZE Size)
+{
+    return kmalloc(Size == 0 ? 1 : Size);
+}
+
+void AcpiOsFree(void *Memory)
+{
+    kfree(Memory);
+}
+
+/*
+ * Every mapping ACPICA holds: the address vmm_map_physical gave and the
+ * size it was given, so the unmap uses exactly those.
+ */
+struct mapping {
+    struct mapping *next;
+    void           *address;
+    size_t          size;
+};
+static struct mapping *mappings;
+static struct spinlock mappings_lock = SPINLOCK_INIT("acpi mappings");
+
+/* Is [pa, pa + length) RAM or firmware memory the direct map may cache
+ * (so it must be mapped write-back too)? */
+static bool range_is_memory(uint64_t pa, uint64_t length)
+{
+    const struct boot_info *boot = boot_info();
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        if (pa >= r->base + r->length || pa + length <= r->base)
+            continue;
+        switch (r->type) {
+        case BOOT_MEMORY_USABLE:
+        case BOOT_MEMORY_ACPI_RECLAIMABLE:
+        case BOOT_MEMORY_ACPI_NVS:
+        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE:
+        case BOOT_MEMORY_KERNEL:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
+{
+    if (Length == 0 || Where + Length < Where)
+        return NULL;
+    struct mapping *m = kmalloc(sizeof *m);
+    if (m == NULL)
+        return NULL;
+    unsigned cached = VMM_WRITE, uncached = VMM_WRITE | VMM_UNCACHED;
+    bool memory = range_is_memory(Where, Length);
+    void *address = vmm_map_physical(Where, Length, memory ? cached : uncached);
+    if (address == NULL)            /* the direct map knows better */
+        address = vmm_map_physical(Where, Length, memory ? uncached : cached);
+    if (address == NULL) {
+        kfree(m);
+        return NULL;
+    }
+    m->address = address;
+    m->size = Length;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    m->next = mappings;
+    mappings = m;
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    return address;
+}
+
+void AcpiOsUnmapMemory(void *LogicalAddress, ACPI_SIZE Size)
+{
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    struct mapping **link = &mappings, *m;
+    while ((m = *link) != NULL && m->address != LogicalAddress)
+        link = &m->next;
+    if (m != NULL)
+        *link = m->next;
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    if (m == NULL) {
+        klog_warn("ACPI: asked to unmap %p, which it never mapped; ignored", LogicalAddress);
+        aml_count_error();
+        return;
+    }
+    if (m->size != Size)
+        klog_warn("ACPI: unmap of %p with %lu bytes, mapped with %lu; used that",
+                  LogicalAddress, (unsigned long)Size, (unsigned long)m->size);
+    vmm_unmap_physical(m->address, m->size);
+    kfree(m);
+}
+
+ACPI_STATUS AcpiOsGetPhysicalAddress(void *LogicalAddress, ACPI_PHYSICAL_ADDRESS *PhysicalAddress)
+{
+    phys_addr_t pa;
+    if (LogicalAddress == NULL || PhysicalAddress == NULL ||
+        !vmm_query(vmm_kernel_space(), (uintptr_t)LogicalAddress & ~(uintptr_t)(PAGE_SIZE - 1),
+                   &pa, NULL))
+        return AE_ERROR;
+    *PhysicalAddress = pa + ((uintptr_t)LogicalAddress & (PAGE_SIZE - 1));
+    return AE_OK;
+}
+
+/* ---- spinlocks ----------------------------------------------------------- */
+
+ACPI_STATUS AcpiOsCreateLock(ACPI_SPINLOCK *OutHandle)
+{
+    struct spinlock *lock = kmalloc(sizeof *lock);
+    if (lock == NULL)
+        return AE_NO_MEMORY;
+    *lock = (struct spinlock)SPINLOCK_INIT("acpi");
+    *OutHandle = lock;
+    return AE_OK;
+}
+
+void AcpiOsDeleteLock(ACPI_SPINLOCK Handle)
+{
+    kfree(Handle);
+}
+
+ACPI_CPU_FLAGS AcpiOsAcquireLock(ACPI_SPINLOCK Handle)
+{
+    return spin_lock_irqsave(Handle);
+}
+
+void AcpiOsReleaseLock(ACPI_SPINLOCK Handle, ACPI_CPU_FLAGS Flags)
+{
+    spin_unlock_irqrestore(Handle, Flags);
+}
+
+/* ---- semaphores (and ACPICA's mutexes, which are binary semaphores) ----- */
+
+ACPI_STATUS AcpiOsCreateSemaphore(UINT32 MaxUnits, UINT32 InitialUnits, ACPI_SEMAPHORE *OutHandle)
+{
+    (void)MaxUnits;
+    if (OutHandle == NULL)
+        return AE_BAD_PARAMETER;
+    struct semaphore *s = kmalloc(sizeof *s);
+    if (s == NULL)
+        return AE_NO_MEMORY;
+    semaphore_init(s, InitialUnits, "acpi");
+    *OutHandle = s;
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsDeleteSemaphore(ACPI_SEMAPHORE Handle)
+{
+    if (Handle == NULL)
+        return AE_BAD_PARAMETER;
+    kfree(Handle);
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units, UINT16 Timeout)
+{
+    if (Handle == NULL || Units == 0)
+        return AE_BAD_PARAMETER;
+    /* In an interrupt handler nothing may sleep: only what is there now. */
+    bool may_sleep = !in_interrupt() && Timeout != 0;
+    bool forever = Timeout == ACPI_WAIT_FOREVER;
+    uint64_t limit = forever ? AML_FOREVER_LIMIT_MS : Timeout;
+    uint64_t deadline = timer_uptime_ms() + limit;
+    for (UINT32 taken = 0; taken < Units; taken++) {
+        bool got;
+        if (!may_sleep) {
+            got = semaphore_trydown(Handle);
+        } else {
+            uint64_t now = timer_uptime_ms();
+            got = now < deadline && semaphore_down_timeout(Handle, deadline - now) == 0;
+        }
+        if (!got) {
+            for (UINT32 i = 0; i < taken; i++)
+                semaphore_up(Handle);
+            if (forever && may_sleep) {
+                __atomic_add_fetch(&aml_counters.waits_cut, 1, __ATOMIC_RELAXED);
+                aml_count_error();
+                klog_warn("ACPI: a wait that should last until done gave up after %u s",
+                          AML_FOREVER_LIMIT_MS / 1000);
+            }
+            return AE_TIME;
+        }
+    }
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsSignalSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units)
+{
+    if (Handle == NULL)
+        return AE_BAD_PARAMETER;
+    for (UINT32 i = 0; i < Units; i++)
+        semaphore_up(Handle);
+    return AE_OK;
+}
+
+/*
+ * The Global Lock, shared with the firmware (SMM, the EC) through a word
+ * in the FACS (ACPI 6.5 section 5.2.10.1.1): bit 0 "pending", bit 1
+ * "owned". To take it, set owned; if it was owned already, set pending
+ * instead and wait for the firmware's release event. Returns non-zero if
+ * the lock is now ours (ACPICA's ACPI_ACQUIRE_GLOBAL_LOCK).
+ */
+int kovalen_acpi_acquire_global_lock(void *facs)
+{
+    volatile uint32_t *lock = &((ACPI_TABLE_FACS *)facs)->GlobalLock;
+    uint32_t old = *lock, new;
+    do {
+        new = (old & ~3u) | 2u;                 /* owned */
+        new |= (old >> 1) & 1u;                 /* pending, if it was owned */
+    } while (!__atomic_compare_exchange_n(lock, &old, new, false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED));
+    return (new & 3u) < 3u;
+}
+
+/* Give it back; non-zero if someone is waiting (the firmware must be told,
+ * through GBL_RLS: ACPICA does that). */
+int kovalen_acpi_release_global_lock(void *facs)
+{
+    volatile uint32_t *lock = &((ACPI_TABLE_FACS *)facs)->GlobalLock;
+    uint32_t old = *lock, new;
+    do {
+        new = old & ~3u;
+    } while (!__atomic_compare_exchange_n(lock, &old, new, false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED));
+    return (int)(old & 1u);
+}
+
+/* ---- the SCI ------------------------------------------------------------- */
+
+static ACPI_OSD_HANDLER sci_routine;
+static void *sci_context;
+static int sci_irq = -1;
+
+static bool sci_interrupt(void *context)
+{
+    (void)context;
+    ACPI_OSD_HANDLER routine = sci_routine;
+    if (routine == NULL)
+        return false;
+    if (routine(sci_context) != ACPI_INTERRUPT_HANDLED)
+        return false;
+    __atomic_add_fetch(&aml_counters.sci, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+/* The 8259's edge/level control registers (ports 0x4D0, 0x4D1): one bit
+ * per line, 1 = level-triggered. */
+#define ELCR_PORT(irq) ((uint16_t)(0x4D0 + (irq) / 8))
+
+ACPI_STATUS AcpiOsInstallInterruptHandler(UINT32 InterruptNumber, ACPI_OSD_HANDLER ServiceRoutine,
+                                          void *Context)
+{
+    if (ServiceRoutine == NULL)
+        return AE_BAD_PARAMETER;
+    /* Kovalen routes device lines through the 8259 only: a SCI above 15
+     * would need an I/O APIC. The interpreter still works without it;
+     * the EC is polled (ec.c). */
+    if (InterruptNumber == 0 || InterruptNumber >= 16 || InterruptNumber == 2 ||
+        InterruptNumber == 8) {
+        klog_warn("ACPI: the SCI is on line %u, which this kernel can't take; events are polled",
+                  InterruptNumber);
+        return AE_NOT_IMPLEMENTED;
+    }
+    if (sci_routine != NULL)
+        return AE_ALREADY_EXISTS;
+    /* The SCI is "shareable, level, active low" (ACPI 6.5 5.2.9, SCI_INT):
+     * make sure the 8259 treats its line that way. */
+    uint8_t elcr = inb(ELCR_PORT(InterruptNumber));
+    uint8_t bit = (uint8_t)(1u << (InterruptNumber % 8));
+    if (!(elcr & bit)) {
+        outb(ELCR_PORT(InterruptNumber), (uint8_t)(elcr | bit));
+        klog_detail("ACPI: line %u set to level-triggered for the SCI", InterruptNumber);
+    }
+    sci_context = Context;
+    sci_routine = ServiceRoutine;
+    if (irq_register_shared((int)InterruptNumber, sci_interrupt, NULL) != 0) {
+        sci_routine = NULL;
+        klog_warn("ACPI: line %u is not shareable; the SCI is not used", InterruptNumber);
+        return AE_ALREADY_EXISTS;
+    }
+    sci_irq = (int)InterruptNumber;
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsRemoveInterruptHandler(UINT32 InterruptNumber, ACPI_OSD_HANDLER ServiceRoutine)
+{
+    if (sci_routine != ServiceRoutine || (int)InterruptNumber != sci_irq)
+        return AE_NOT_EXIST;
+    irq_unregister_shared((int)InterruptNumber, sci_interrupt, NULL);
+    sci_routine = NULL;
+    sci_irq = -1;
+    return AE_OK;
+}
+
+int aml_os_sci_irq(void)
+{
+    return sci_irq;
+}
+
+/* ---- threads and deferred work -------------------------------------------- */
+
+ACPI_THREAD_ID AcpiOsGetThreadId(void)
+{
+    struct thread *t = thread_current();
+    /* Never 0 and never (UINT64)-1: ACPICA uses those as "nobody". */
+    return t != NULL ? (ACPI_THREAD_ID)t->id + 1 : 1;
+}
+
+#define WORK_SLOTS 64
+
+struct work {
+    ACPI_OSD_EXEC_CALLBACK function;
+    void *context;
+};
+
+struct work_queue {
+    struct spinlock  lock;
+    struct work      slots[WORK_SLOTS];
+    unsigned         head, count;
+    unsigned         running;           /* a worker is inside a function */
+    struct semaphore ready;
+    const char      *name;
+};
+
+static struct work_queue events_queue = {
+    .lock = SPINLOCK_INIT("acpi events"),
+    .ready = SEMAPHORE_INIT(events_queue.ready, 0, "acpi events"),
+    .name = "acpi events",
+};
+static struct work_queue notify_queue = {
+    .lock = SPINLOCK_INIT("acpi notify"),
+    .ready = SEMAPHORE_INIT(notify_queue.ready, 0, "acpi notify"),
+    .name = "acpi notify",
+};
+static bool workers_started;
+
+static bool work_take(struct work_queue *q, struct work *out)
+{
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    bool got = q->count > 0;
+    if (got) {
+        *out = q->slots[q->head];
+        q->head = (q->head + 1) % WORK_SLOTS;
+        q->count--;
+        q->running++;
+    }
+    spin_unlock_irqrestore(&q->lock, flags);
+    return got;
+}
+
+static void work_done(struct work_queue *q)
+{
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    q->running--;
+    spin_unlock_irqrestore(&q->lock, flags);
+}
+
+static int worker_main(void *argument)
+{
+    struct work_queue *q = argument;
+    bool events = q == &events_queue;
+    for (;;) {
+        if (events) {
+            /* Twice a second without work: look at the EC ourselves. */
+            if (semaphore_down_timeout(&q->ready, 500) != 0) {
+                aml_ec_poll();
+                continue;
+            }
+        } else {
+            semaphore_down_idle(&q->ready);
+        }
+        struct work w;
+        while (work_take(q, &w)) {
+            w.function(w.context);
+            work_done(q);
+        }
+    }
+    return 0;
+}
+
+bool aml_os_start_workers(void)
+{
+    if (workers_started)
+        return true;
+    struct thread *e = thread_create("acpi events", worker_main, &events_queue);
+    struct thread *n = thread_create("acpi notify", worker_main, &notify_queue);
+    if (e != NULL)
+        thread_detach(e);
+    if (n != NULL)
+        thread_detach(n);
+    workers_started = e != NULL && n != NULL;
+    return workers_started;
+}
+
+ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE Type, ACPI_OSD_EXEC_CALLBACK Function, void *Context)
+{
+    if (Function == NULL)
+        return AE_BAD_PARAMETER;
+    struct work_queue *q = Type == OSL_NOTIFY_HANDLER ? &notify_queue : &events_queue;
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    bool queued = q->count < WORK_SLOTS;
+    if (queued) {
+        q->slots[(q->head + q->count) % WORK_SLOTS] = (struct work){ Function, Context };
+        q->count++;
+    }
+    spin_unlock_irqrestore(&q->lock, flags);
+    if (!queued) {
+        __atomic_add_fetch(&aml_counters.deferred_dropped, 1, __ATOMIC_RELAXED);
+        aml_count_error();
+        return AE_NO_MEMORY;
+    }
+    semaphore_up(&q->ready);
+    return AE_OK;
+}
+
+static bool queue_idle(struct work_queue *q)
+{
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    bool idle = q->count == 0 && q->running == 0;
+    spin_unlock_irqrestore(&q->lock, flags);
+    return idle;
+}
+
+/* Wait (at most AML_FOREVER_LIMIT_MS) until all deferred work is done.
+ * A worker itself must not wait for its own queue. */
+void AcpiOsWaitEventsComplete(void)
+{
+    if (in_interrupt())
+        return;
+    uint64_t deadline = timer_uptime_ms() + AML_FOREVER_LIMIT_MS;
+    while (!(queue_idle(&events_queue) && queue_idle(&notify_queue))) {
+        if (timer_uptime_ms() >= deadline) {
+            klog_warn("ACPI: deferred work still running after %u s; not waiting longer",
+                      AML_FOREVER_LIMIT_MS / 1000);
+            return;
+        }
+        thread_sleep_ms(1);
+    }
+}
+
+/* ---- time ------------------------------------------------------------------ */
+
+void AcpiOsSleep(UINT64 Milliseconds)
+{
+    if (in_interrupt()) {
+        AcpiOsStall((UINT32)(Milliseconds * 1000 > 0xFFFFFFFFu ? 0xFFFFFFFFu
+                                                                : Milliseconds * 1000));
+        return;
+    }
+    thread_sleep_ms(Milliseconds);
+}
+
+void AcpiOsStall(UINT32 Microseconds)
+{
+    uint64_t end = timer_uptime_ns() + (uint64_t)Microseconds * 1000;
+    while (timer_uptime_ns() < end)
+        cpu_relax();
+}
+
+/* In 100 ns units, as ACPICA's Timer opcode and loop limits count. */
+UINT64 AcpiOsGetTimer(void)
+{
+    return timer_uptime_ns() / 100;
+}
+
+/* ---- ports, memory, PCI ---------------------------------------------------- */
+
+ACPI_STATUS AcpiOsReadPort(ACPI_IO_ADDRESS Address, UINT32 *Value, UINT32 Width)
+{
+    if (Address > 0xFFFF)
+        return AE_BAD_ADDRESS;
+    uint16_t port = (uint16_t)Address;
+    switch (Width) {
+    case 8:  *Value = inb(port); return AE_OK;
+    case 16: *Value = inw(port); return AE_OK;
+    case 32: *Value = inl(port); return AE_OK;
+    default: return AE_BAD_PARAMETER;
+    }
+}
+
+ACPI_STATUS AcpiOsWritePort(ACPI_IO_ADDRESS Address, UINT32 Value, UINT32 Width)
+{
+    if (Address > 0xFFFF)
+        return AE_BAD_ADDRESS;
+    uint16_t port = (uint16_t)Address;
+    switch (Width) {
+    case 8:  outb(port, (uint8_t)Value); return AE_OK;
+    case 16: outw(port, (uint16_t)Value); return AE_OK;
+    case 32: outl(port, Value); return AE_OK;
+    default: return AE_BAD_PARAMETER;
+    }
+}
+
+ACPI_STATUS AcpiOsReadMemory(ACPI_PHYSICAL_ADDRESS Address, UINT64 *Value, UINT32 Width)
+{
+    if (Width != 8 && Width != 16 && Width != 32 && Width != 64)
+        return AE_BAD_PARAMETER;
+    volatile void *p = AcpiOsMapMemory(Address, Width / 8);
+    if (p == NULL)
+        return AE_BAD_ADDRESS;
+    switch (Width) {
+    case 8:  *Value = *(volatile uint8_t *)p; break;
+    case 16: *Value = *(volatile uint16_t *)p; break;
+    case 32: *Value = *(volatile uint32_t *)p; break;
+    default: *Value = *(volatile uint64_t *)p; break;
+    }
+    AcpiOsUnmapMemory((void *)p, Width / 8);
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsWriteMemory(ACPI_PHYSICAL_ADDRESS Address, UINT64 Value, UINT32 Width)
+{
+    if (Width != 8 && Width != 16 && Width != 32 && Width != 64)
+        return AE_BAD_PARAMETER;
+    volatile void *p = AcpiOsMapMemory(Address, Width / 8);
+    if (p == NULL)
+        return AE_BAD_ADDRESS;
+    switch (Width) {
+    case 8:  *(volatile uint8_t *)p = (uint8_t)Value; break;
+    case 16: *(volatile uint16_t *)p = (uint16_t)Value; break;
+    case 32: *(volatile uint32_t *)p = (uint32_t)Value; break;
+    default: *(volatile uint64_t *)p = Value; break;
+    }
+    AcpiOsUnmapMemory((void *)p, Width / 8);
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsReadPciConfiguration(ACPI_PCI_ID *PciId, UINT32 Reg, UINT64 *Value, UINT32 Width)
+{
+    uint32_t v;
+    if (PciId == NULL || Value == NULL)
+        return AE_BAD_PARAMETER;
+    if (PciId->Segment != 0 || PciId->Bus > 255 || PciId->Device > 31 || PciId->Function > 7 ||
+        Reg > 255 || Width == 64)
+        return AE_SUPPORT;
+    if (!pci_config_read((uint8_t)PciId->Bus, (uint8_t)PciId->Device, (uint8_t)PciId->Function,
+                         (uint16_t)Reg, Width, &v))
+        return AE_BAD_PARAMETER;
+    *Value = v;
+    return AE_OK;
+}
+
+ACPI_STATUS AcpiOsWritePciConfiguration(ACPI_PCI_ID *PciId, UINT32 Reg, UINT64 Value, UINT32 Width)
+{
+    if (PciId == NULL)
+        return AE_BAD_PARAMETER;
+    if (PciId->Segment != 0 || PciId->Bus > 255 || PciId->Device > 31 || PciId->Function > 7 ||
+        Reg > 255 || Width == 64)
+        return AE_SUPPORT;
+    if (!pci_config_write((uint8_t)PciId->Bus, (uint8_t)PciId->Device, (uint8_t)PciId->Function,
+                          (uint16_t)Reg, Width, (uint32_t)Value))
+        return AE_BAD_PARAMETER;
+    return AE_OK;
+}
+
+/* ---- messages ----------------------------------------------------------------- */
+
+static struct spinlock print_lock = SPINLOCK_INIT("acpi print");
+static char print_line[200];
+static size_t print_length;
+static uint64_t lines_logged;
+
+static bool starts_with(const char *s, const char *prefix)
+{
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+/* One whole line from ACPICA (print_lock held). */
+static void flush_line(void)
+{
+    print_line[print_length] = '\0';
+    print_length = 0;
+    const char *s = print_line;
+    while (*s == ' ')
+        s++;
+    if (*s == '\0')
+        return;
+    enum klog_level level = KLOG_DETAIL;
+    if (starts_with(s, "ACPI Error") || starts_with(s, "ACPI Exception") ||
+        starts_with(s, "Firmware Error") || starts_with(s, "ACPI BIOS Error")) {
+        aml_count_error();
+        level = KLOG_WARN;
+    } else if (starts_with(s, "ACPI Warning") || starts_with(s, "Firmware Warning") ||
+               starts_with(s, "ACPI BIOS Warning")) {
+        __atomic_add_fetch(&aml_counters.warnings, 1, __ATOMIC_RELAXED);
+        level = KLOG_WARN;
+    }
+    if (lines_logged >= AML_LOG_LINES_MAX) {
+        if (lines_logged++ == AML_LOG_LINES_MAX)
+            klog_warn("ACPI: more messages than %u; from now on they are only counted",
+                      AML_LOG_LINES_MAX);
+        __atomic_add_fetch(&aml_counters.lines_suppressed, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    lines_logged++;
+    if (starts_with(s, "ACPI"))
+        klog(level, "%s", s);
+    else
+        klog(level, "ACPI: %s", s);
+}
+
+void AcpiOsVprintf(const char *Format, va_list Args)
+{
+    char text[200];
+    vsnprintf(text, sizeof text, Format, Args);     /* ACPICA's own, for its formats */
+    uint64_t flags = spin_lock_irqsave(&print_lock);
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p == '\n') {
+            flush_line();
+        } else if (print_length + 1 < sizeof print_line) {
+            print_line[print_length++] = *p == '\t' ? ' ' : *p;
+        }
+    }
+    spin_unlock_irqrestore(&print_lock, flags);
+}
+
+void ACPI_INTERNAL_VAR_XFACE AcpiOsPrintf(const char *Format, ...)
+{
+    va_list args;
+    va_start(args, Format);
+    AcpiOsVprintf(Format, args);
+    va_end(args);
+}
+
+/* AML's Fatal opcode, and breakpoints: logged, never acted on. */
+ACPI_STATUS AcpiOsSignal(UINT32 Function, void *Info)
+{
+    if (Function == ACPI_SIGNAL_FATAL) {
+        ACPI_SIGNAL_FATAL_INFO *f = Info;
+        aml_count_error();
+        klog_warn("ACPI: the firmware's AML signalled a fatal error (type 0x%x, code 0x%x, "
+                  "argument 0x%x); carrying on", f ? f->Type : 0, f ? f->Code : 0,
+                  f ? f->Argument : 0);
+    }
+    return AE_OK;
+}
+
+/* Kovalen never sleeps (S1-S4); S5 needs nothing from us. */
+ACPI_STATUS AcpiOsEnterSleep(UINT8 SleepState, UINT32 RegaValue, UINT32 RegbValue)
+{
+    (void)SleepState;
+    (void)RegaValue;
+    (void)RegbValue;
+    return AE_OK;
+}

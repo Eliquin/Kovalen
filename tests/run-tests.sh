@@ -366,8 +366,14 @@ else
     echo "note: no python3; the network end-to-end test is skipped" >&2
 fi
 
+# The AML interpreter's test SSDT (tests/acpi/ktest-ssdt.asl): a fake
+# battery, AC adapter, lid and EC for src/drivers/acpi/aml_test.c. QEMU
+# adds it to the firmware's tables, under SeaBIOS and OVMF alike.
+ACPI_TABLE_ARGS=(-acpitable file=tests/acpi/ktest-ssdt.aml)
+
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M "${MACHINE}" -m 256M "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
+    "${ACPI_TABLE_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \
     -display none \

@@ -92,6 +92,46 @@ void pci_write16(const struct pci_device *d, uint8_t offset, uint16_t value)
     spin_unlock_irqrestore(&config_lock, flags);
 }
 
+static bool config_access_ok(uint8_t slot, uint8_t function, uint16_t offset, unsigned width)
+{
+    return slot < 32 && function < 8 && offset < 256 &&
+           (width == 8 || width == 16 || width == 32) && offset % (width / 8) == 0;
+}
+
+bool pci_config_read(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                     unsigned width, uint32_t *value)
+{
+    if (!config_access_ok(slot, function, offset, width))
+        return false;
+    uint32_t word = raw_read32(bus, slot, function, (uint8_t)(offset & 0xFC));
+    unsigned shift = (offset & 3u) * 8;
+    *value = width == 32 ? word : (word >> shift) & ((1u << width) - 1);
+    return true;
+}
+
+bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                      unsigned width, uint32_t value)
+{
+    if (!config_access_ok(slot, function, offset, width))
+        return false;
+    uint8_t aligned = (uint8_t)(offset & 0xFC);
+    if (width == 32) {
+        raw_write32(bus, slot, function, aligned, value);
+        return true;
+    }
+    /* A part of a dword: read, change that part, write back - under the
+     * lock, so nothing else writes the dword in between. */
+    unsigned shift = (offset & 3u) * 8;
+    uint32_t mask = ((1u << width) - 1) << shift;
+    uint64_t flags = spin_lock_irqsave(&config_lock);
+    outl(CONFIG_ADDRESS, config_address(bus, slot, function, aligned));
+    uint32_t old = inl(CONFIG_DATA);
+    outl(CONFIG_ADDRESS, config_address(bus, slot, function, aligned));
+    outl(CONFIG_DATA, (old & ~mask) | ((value << shift) & mask));
+    spin_unlock_irqrestore(&config_lock, flags);
+    return true;
+}
+
 /* Read the BARs of a normal (header type 0) device, sizing each one. */
 static void read_bars(struct pci_device *d)
 {

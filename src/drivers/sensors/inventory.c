@@ -29,6 +29,7 @@
 #include "mm/mem_stats.h"
 #include "lib/elf_symbols.h"
 #include "lib/string.h"
+#include "drivers/acpi/aml.h"
 #include "lib/kprintf.h"
 
 /* ---------------------------------------------------------------- ACPI -- */
@@ -36,6 +37,19 @@
 void inventory_acpi(struct hwinfo_acpi *out)
 {
     acpi_describe_tables(out);
+    struct aml_summary aml;
+    acpi_aml_summary(&aml);
+    switch (aml.state) {
+    case AML_OFF:       out->aml_state = HWINFO_AML_OFF; break;
+    case AML_NO_TABLES: out->aml_state = HWINFO_AML_NO_TABLES; break;
+    case AML_FAILED:    out->aml_state = HWINFO_AML_FAILED; break;
+    case AML_RUNNING:   out->aml_state = HWINFO_AML_RUNNING; break;
+    default:            out->aml_state = HWINFO_AML_NOT_STARTED; break;
+    }
+    out->aml_version = aml.version;
+    out->aml_objects = aml.objects;
+    out->aml_methods = aml.methods;
+    out->aml_errors = aml.errors;
 }
 
 /* ----------------------------------------------------------------- PCI -- */

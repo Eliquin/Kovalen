@@ -344,6 +344,36 @@ static void part_services(struct writer *w, const struct snapshot *snap,
     }
 }
 
+/* The AML interpreter, in one line: "AML: 1234 objects, 456 methods,
+ * errors 0 (ACPICA 20260930)". */
+static const char *aml_text(const struct inventory *inv, char *out, size_t size)
+{
+    const struct hwinfo_acpi *a = &inv->acpi;
+    if (a->h.size < sizeof *a) {
+        snprintf(out, size, "AML not reported by this kernel");
+        return out;
+    }
+    switch (a->aml_state) {
+    case HWINFO_AML_RUNNING:
+        snprintf(out, size, "AML: %lu objects, %lu methods, errors %lu (ACPICA %x)",
+                 a->aml_objects, a->aml_methods, a->aml_errors, a->aml_version);
+        break;
+    case HWINFO_AML_OFF:
+        snprintf(out, size, "AML off (boot option acpi=noaml)");
+        break;
+    case HWINFO_AML_FAILED:
+        snprintf(out, size, "AML interpreter failed to start (see the log)");
+        break;
+    case HWINFO_AML_NO_TABLES:
+        snprintf(out, size, "no ACPI tables");
+        break;
+    default:
+        snprintf(out, size, "AML not started");
+        break;
+    }
+    return out;
+}
+
 static void part_board(struct writer *w, const struct snapshot *snap,
                        const struct inventory *inv)
 {
@@ -427,6 +457,7 @@ static void part_board(struct writer *w, const struct snapshot *snap,
         if (snap->hypervisor[0] != '\0')
             put(w, "Virtual:      running under %s\n", snap->hypervisor);
     }
+    put(w, "ACPI:         %s\n", aml_text(inv, text, sizeof text));
 }
 
 static void part_boot(struct writer *w, const struct snapshot *snap,

@@ -1,0 +1,245 @@
+/*
+ * ktest-ssdt.asl - an SSDT for the kernel tests of the AML interpreter
+ * (src/drivers/acpi/aml_test.c). tests/run-tests.sh gives it to QEMU with
+ * -acpitable, so the test machine has what a laptop's firmware has:
+ *
+ *   \_SB.KEC0   an embedded controller - NOT PNP0C09, so the boot leaves
+ *               it alone; a test attaches Kovalen's EC driver to it over a
+ *               simulated EC (aml_test.c). Its _REG sets ECON, as real
+ *               firmware does; its _Q50/_Q51/_Q52 notify the battery, the
+ *               adapter and the lid
+ *   \_SB.KBAT   a battery (PNP0C0A): _STA, _BIF, _BIX, _BST
+ *   \_SB.KAC0   an AC adapter (ACPI0003): _PSR
+ *   \_SB.KLID   a lid (PNP0C0D): _LID
+ *   \_SB.KTST   helpers: NTFY (Notify a device on request), WLID (AML
+ *               writing an EC register), SPIN (a loop that never ends:
+ *               the loop limit must stop it)
+ *
+ * The battery, adapter and lid read the EC's registers once the EC is
+ * there (ECON), else the defaults below: so a test changes what they
+ * report by writing the simulated EC's registers, the way the real EC
+ * would.
+ *
+ * Built with ACPICA's iasl (tools/acpi/make_ktest_ssdt.sh); the .aml
+ * beside this file is the result, kept in git so the tests need no iasl.
+ */
+DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
+{
+    Scope (\_SB)
+    {
+        Device (KEC0)
+        {
+            Name (_HID, "KOV0C09")
+            Name (_UID, One)
+            Name (ECON, Zero)
+            Method (_REG, 2, NotSerialized)
+            {
+                If ((Arg0 == 0x03))
+                {
+                    ECON = Arg1
+                }
+            }
+
+            OperationRegion (ERAM, EmbeddedControl, Zero, 0x0100)
+            Field (ERAM, ByteAcc, NoLock, Preserve)
+            {
+                Offset (0x10),
+                BSTS,   8,      /* battery state: 1 discharging, 2 charging */
+                Offset (0x12),
+                BRTE,   16,     /* present rate, mW */
+                BREM,   16,     /* remaining capacity, mWh */
+                BVLT,   16,     /* present voltage, mV */
+                BFCC,   16,     /* last full charge capacity, mWh */
+                ACIN,   8,      /* 1: on AC */
+                LIDS,   8,      /* 1: lid open */
+                BCYC,   16      /* cycle count */
+            }
+
+            Method (_Q50, 0, NotSerialized)
+            {
+                Notify (\_SB.KBAT, 0x80)
+            }
+
+            Method (_Q51, 0, NotSerialized)
+            {
+                Notify (\_SB.KAC0, 0x80)
+            }
+
+            Method (_Q52, 0, NotSerialized)
+            {
+                Notify (\_SB.KLID, 0x80)
+            }
+        }
+
+        Device (KBAT)
+        {
+            Name (_HID, EisaId ("PNP0C0A"))
+            Name (_UID, One)
+            Name (_PCL, Package (0x01) { \_SB })
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x1F)
+            }
+
+            /* Full charge: from the EC, else 50000 mWh. */
+            Method (FULL, 0, NotSerialized)
+            {
+                If (\_SB.KEC0.ECON)
+                {
+                    Return (\_SB.KEC0.BFCC)
+                }
+
+                Return (50000)
+            }
+
+            Name (PBIF, Package (0x0D)
+            {
+                Zero,           /* power unit: mW / mWh */
+                60000,          /* design capacity */
+                50000,          /* last full charge capacity (FULL) */
+                One,            /* rechargeable */
+                11400,          /* design voltage, mV */
+                3000,           /* warning level */
+                1500,           /* low level */
+                100,
+                100,
+                "KTEST-BAT",
+                "0001",
+                "LION",
+                "Kovalen"
+            })
+            Method (_BIF, 0, NotSerialized)
+            {
+                PBIF [0x02] = FULL ()
+                Return (PBIF)
+            }
+
+            Name (PBIX, Package (0x15)
+            {
+                One,            /* revision */
+                Zero,           /* power unit */
+                60000,          /* design capacity */
+                50000,          /* last full charge capacity (FULL) */
+                One,            /* rechargeable */
+                11400,          /* design voltage */
+                3000,           /* warning */
+                1500,           /* low */
+                Zero,           /* cycle count (the EC's) */
+                95000,          /* measurement accuracy, 1/1000 % */
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                100,
+                100,
+                "KTEST-BAT",
+                "0001",
+                "LION",
+                "Kovalen",
+                Zero            /* swapping: none */
+            })
+            Method (_BIX, 0, NotSerialized)
+            {
+                PBIX [0x03] = FULL ()
+                If (\_SB.KEC0.ECON)
+                {
+                    PBIX [0x08] = \_SB.KEC0.BCYC
+                }
+                Else
+                {
+                    PBIX [0x08] = Zero
+                }
+
+                Return (PBIX)
+            }
+
+            /* Discharging, 1500 mW, 40000 mWh, 11400 mV - or the EC's. */
+            Name (PBST, Package (0x04) { One, 1500, 40000, 11400 })
+            Method (_BST, 0, NotSerialized)
+            {
+                If (\_SB.KEC0.ECON)
+                {
+                    PBST [Zero] = \_SB.KEC0.BSTS
+                    PBST [One] = \_SB.KEC0.BRTE
+                    PBST [0x02] = \_SB.KEC0.BREM
+                    PBST [0x03] = \_SB.KEC0.BVLT
+                }
+                Else
+                {
+                    PBST [Zero] = One
+                    PBST [One] = 1500
+                    PBST [0x02] = 40000
+                    PBST [0x03] = 11400
+                }
+
+                Return (PBST)
+            }
+        }
+
+        Device (KAC0)
+        {
+            Name (_HID, "ACPI0003")
+            Name (_PCL, Package (0x01) { \_SB })
+            Method (_PSR, 0, NotSerialized)
+            {
+                If (\_SB.KEC0.ECON)
+                {
+                    Return (\_SB.KEC0.ACIN)
+                }
+
+                Return (Zero)
+            }
+        }
+
+        Device (KLID)
+        {
+            Name (_HID, EisaId ("PNP0C0D"))
+            Method (_LID, 0, NotSerialized)
+            {
+                If (\_SB.KEC0.ECON)
+                {
+                    Return (\_SB.KEC0.LIDS)
+                }
+
+                Return (One)
+            }
+        }
+
+        Device (KTST)
+        {
+            Name (_HID, "KOV0001")
+            Method (NTFY, 2, NotSerialized)
+            {
+                If ((Arg0 == One))
+                {
+                    Notify (\_SB.KBAT, Arg1)
+                }
+                ElseIf ((Arg0 == 0x02))
+                {
+                    Notify (\_SB.KAC0, Arg1)
+                }
+                Else
+                {
+                    Notify (\_SB.KLID, Arg1)
+                }
+            }
+
+            /* AML writing the EC: the lid register, through the region. */
+            Method (WLID, 1, NotSerialized)
+            {
+                \_SB.KEC0.LIDS = Arg0
+            }
+
+            Method (SPIN, 0, NotSerialized)
+            {
+                Local0 = Zero
+                While (One)
+                {
+                    Local0++
+                }
+
+                Return (Local0)
+            }
+        }
+    }
+}

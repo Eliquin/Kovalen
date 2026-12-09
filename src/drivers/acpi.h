@@ -28,6 +28,10 @@ bool acpi_can_power_off(void);
  * your data to disk first (storage_shutdown). */
 void acpi_power_off(void);
 
+/* The \_S5 sleep types this file decoded from the DSDT by itself (the
+ * fallback power-off). False if it found none. */
+bool acpi_table_s5(uint16_t *type_a, uint16_t *type_b);
+
 /* Restart through the FADT's reset register (ACPI 2.0+), if the firmware
  * offers one in I/O space. Returns only if there is none or it did not
  * work; interrupts must be off. */
