@@ -7,7 +7,11 @@
  *   2. a made-up tree of N entries (100 000 by default; deterministic, so
  *      two runs are the same tree): building it, then the name order
  *   3. searches over it: one-off words, wildcards, ext:, path:, a word
- *      typed letter by letter (what typing costs), and the sorts
+ *      typed letter by letter (what typing costs: each letter a search
+ *      of its own, and as the window does it - search_state, which looks
+ *      only through what the shorter word found), and the sorts
+ *   4. the saved file: making it (store_encode) and reading it back
+ *      with every check (store_decode), and its size
  *
  * Every line starts with "bench:" so a log can be grepped. Exit code 0.
  */
@@ -42,14 +46,21 @@ static const char *const extensions[] = {
 };
 #define COUNT_OF(a) (sizeof (a) / sizeof (a)[0])
 
-/* N entries: about one folder in ten, each in a random earlier folder. */
+/* N entries: about one folder in ten, each in a random earlier folder.
+ * No deeper than a walk goes (SEARCH_MAX_DEPTH): past that a would-be
+ * folder is a file. */
 static void make_tree(struct index *ix, size_t n)
 {
     index_init(ix);
     uint32_t *folders = malloc(n * sizeof *folders);
-    if (folders == NULL)
+    uint8_t *depth = malloc(n);
+    if (folders == NULL || depth == NULL) {
+        free(folders);
+        free(depth);
         return;
+    }
     size_t folder_count = 0;
+    depth[folder_count] = 0;
     folders[folder_count++] = index_add(ix, "", SEARCH_NO_PARENT, 0, 0, true);
     char name[96];
     for (size_t i = 1; i < n; i++) {
@@ -58,6 +69,8 @@ static void make_tree(struct index *ix, size_t n)
         size_t pick = folder_count > 8 && rnd(3) != 0 ? folder_count - 1 - rnd(8)
                                                        : rnd((uint32_t)folder_count);
         uint32_t parent = folders[pick];
+        if (depth[pick] + 1 >= SEARCH_MAX_DEPTH)
+            dir = false;
         const char *w = words[rnd(COUNT_OF(words))];
         if (dir)
             snprintf(name, sizeof name, "%s %u", w, rnd(1000));
@@ -68,10 +81,13 @@ static void make_tree(struct index *ix, size_t n)
                                1600000000 + (int64_t)rnd(200000000), dir);
         if (e == SEARCH_NO_PARENT)
             break;
-        if (dir)
+        if (dir) {
+            depth[folder_count] = (uint8_t)(depth[pick] + 1);
             folders[folder_count++] = e;
+        }
     }
     free(folders);
+    free(depth);
 }
 
 static void time_query(const struct index *ix, const char *text, enum column column,
@@ -116,6 +132,57 @@ static void time_typing(const struct index *ix, const char *word)
            (unsigned long)found);
 }
 
+/* The same, the way the window searches as you type. */
+static void time_typing_state(const struct index *ix, const char *word)
+{
+    char text[64];
+    uint64_t total = 0, worst = 0;
+    size_t n = strlen(word);
+    struct search_state st;
+    search_state_init(&st);
+    for (size_t i = 1; i <= n && i < sizeof text; i++) {
+        memcpy(text, word, i);
+        text[i] = '\0';
+        uint64_t t0 = now_us();
+        search_state_run(&st, ix, text, COL_NAME, false);
+        uint64_t us = now_us() - t0;
+        total += us;
+        if (us > worst)
+            worst = us;
+    }
+    printf("bench: typing \"%s\" (window): %lu us in all, slowest %lu us, %lu found\n", word,
+           (unsigned long)total, (unsigned long)worst, (unsigned long)st.count);
+    search_state_free(&st);
+}
+
+/* The saved file: write it to memory, read it back with every check. */
+static void time_store(const struct index *ix)
+{
+    struct store_meta meta = { .uid = 1000, .options_hash = 42 };
+    void *file = NULL;
+    size_t size = 0;
+    uint64_t t0 = now_us();
+    if (store_encode(ix, &meta, &file, &size) != STORE_OK) {
+        printf("bench: store: out of memory\n");
+        return;
+    }
+    uint64_t encoded = now_us() - t0;
+    static struct index back;
+    index_init(&back);
+    struct store_meta got;
+    t0 = now_us();
+    int err = store_decode(file, size, &back, &got);
+    uint64_t decoded = now_us() - t0;
+    printf("bench: file: %lu KB (%lu bytes per entry), made in %lu ms, read and checked in "
+           "%lu ms %s\n", (unsigned long)(size / 1024),
+           (unsigned long)(ix->count ? size / ix->count : 0), (unsigned long)(encoded / 1000),
+           (unsigned long)(decoded / 1000), err == STORE_OK ? "" : store_error_text(err));
+    if (err == STORE_OK)
+        index_free(&back);
+    else
+        free(file);
+}
+
 static size_t number(const char *s)
 {
     size_t v = 0;
@@ -136,6 +203,7 @@ int search_bench(int argc, char **argv)
     size_t before = heap_in_use();
     uint64_t t0 = now_us();
     index_init(&real);
+    index_options_default(&real.options);
     index_start(&real, "/");
     while (index_step(&real, 1000))
         ;
@@ -176,6 +244,11 @@ int search_bench(int argc, char **argv)
     time_query(&ix, "", COL_DATE, true);
     time_typing(&ix, "holiday-2026");
     time_typing(&ix, "kovalen");
+    time_typing_state(&ix, "holiday-2026");
+    time_typing_state(&ix, "kovalen");
+
+    /* 4. The file. */
+    time_store(&ix);
     index_free(&ix);
     printf("bench: done\n");
     return 0;

@@ -1,6 +1,12 @@
 /*
  * search_app_test.c - the Search app (user/programs/search) passes its
- * own self-test: the search rules, and an index of a small tree in /tmp.
+ * own self-test: the search rules and typing on (narrowing), an index of
+ * a small tree in /tmp (hidden files, folders left out, the path order),
+ * the saved index - its file format, a round trip, cut, flipped and
+ * crafted files refused, saving and loading on disk, atomically and
+ * private - the refresh schedule, the settings and the start-in-the-tray
+ * entry, the column widths, the tray menu, and the Ctrl+Space rules the
+ * desktop follows (user/include/search_prefs.h).
  */
 #include <stdint.h>
 #include "proc/process.h"
