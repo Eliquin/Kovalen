@@ -39,14 +39,27 @@ void mem_snapshot_now(struct mem_snapshot *out)
     out->threads = sched_thread_descriptors();
     page_cache_drop_idle(NULL, NULL, NULL);
     kheap_trim();
+    /* The caches in use (leakcheck.h, 6.) can grow or shrink while we
+     * read the rest: read their page count before and after the other
+     * counts, and again if it moved, so a page is not left out of one
+     * count and kept in another. (A page half made or half freed at that
+     * moment can still be; mem_settle_like measures again.) */
     struct pmm_stats pages;
-    pmm_get_stats(&pages);
     struct kheap_stats heap;
-    kheap_get_stats(&heap);
+    uint64_t cached;
+    for (int attempt = 0;; attempt++) {
+        cached = page_cache_pages();
+        pmm_get_stats(&pages);
+        kheap_get_stats(&heap);
+        if (page_cache_pages() == cached || attempt == 9)
+            break;
+    }
     out->free_pages = pages.free_pages;
+    out->cache_pages = cached;
     vmm_kva_table_census(&out->kernel_tables, &out->empty_kernel_tables);
-    out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages;
-    out->heap_allocations = heap.live_allocations;
+    out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages +
+                            heap.slab_pages + cached;
+    out->heap_allocations = heap.live_allocations - cached;
 }
 
 bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out)
