@@ -1867,6 +1867,16 @@ static const char *touches_boot(const struct disk_request *rq, struct ptable *t,
     return NULL;
 }
 
+/* The one job on a read-only disk: a plain new partition (no format) in
+ * the own space of the stick Kovalen started from, started without
+ * usbdisk=rw (block.h, "THE BOOT STICK'S OWN SPACE"). ptable_write and the
+ * block layer decide again, sector by sector; this only lets it begin. */
+static bool own_space_create(const struct disk_request *rq, struct block_device *disk)
+{
+    return rq->op == DISK_OP_CREATE && !(rq->flags & DISK_REQ_FORMAT) &&
+           rq->start >= disk->own_start && block_own_space_active(disk);
+}
+
 /* One job, start to end. Returns 0 or the error; the message is set. */
 static int run_job(struct run *r)
 {
@@ -1883,7 +1893,8 @@ static int run_job(struct run *r)
     if (r->disk == NULL || r->disk->parent != NULL) {
         say(r, "There is no disk \"%s\" (was it unplugged?). Nothing was done.", rq->disk);
         err = -ENODEV;
-    } else if (op_writes(rq->op, rq->flags) && r->disk->read_only) {
+    } else if (op_writes(rq->op, rq->flags) && r->disk->read_only &&
+               !own_space_create(rq, r->disk)) {
         say(r, "%s is read-only (%s). Nothing was written.", r->disk->name,
             r->disk->read_only_reason[0] ? r->disk->read_only_reason : "the device");
         err = -EROFS;

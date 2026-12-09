@@ -409,3 +409,272 @@ KTEST(ptable_moves_a_gpt_backup_left_before_the_end)
     block_unregister(disk);
     ramdisk_destroy(disk);
 }
+
+/* ---------------- the boot stick's own space, without usbdisk=rw (K171) -- */
+
+#define OWN_IMAGE   8292u                       /* ends mid-MiB, as a real ISO */
+#define OWN_START   10240u                      /* the next whole MiB          */
+
+/* A RAM disk made to look like a USB disk started without usbdisk=rw (as
+ * msc.c sets it), or like an NVMe SSD without nvme=rw. */
+static struct block_device *gated_disk(const char *name, uint64_t sectors, uint8_t bus)
+{
+    struct block_device *d = ramdisk_create(name, sectors);
+    if (d == NULL)
+        return NULL;
+    d->ejected = true;
+    d->bus = bus;
+    if (block_register(d) < 0) {
+        ramdisk_destroy(d);
+        return NULL;
+    }
+    return d;
+}
+
+static void gate(struct block_device *d)
+{
+    d->read_only = true;
+    d->boot_gate = d->bus == BLOCK_BUS_USB;
+    strlcpy(d->read_only_reason, d->bus == BLOCK_BUS_USB
+            ? "started without the boot option usbdisk=rw"
+            : "started without the boot option nvme=rw", sizeof d->read_only_reason);
+}
+
+static void drop(struct block_device *d)
+{
+    if (d == NULL)
+        return;
+    block_remove_partitions(d);
+    block_unregister(d);
+    ramdisk_destroy(d);
+}
+
+static uint32_t crc_of(struct block_device *d, uint64_t from, uint64_t to)
+{
+    uint8_t *s = kmalloc(512);
+    uint32_t crc = 0;
+    for (uint64_t at = from; s != NULL && at < to; at++) {
+        if (block_read(d, at, 1, s) < 0)
+            return 0xDEADu;
+        crc = crc32(crc, s, 512);
+    }
+    kfree(s);
+    return crc;
+}
+
+/*
+ * Started without usbdisk=rw: the stick Kovalen started from may be
+ * written from the first whole MiB after its boot partitions to its end,
+ * and its table only to add the one partition there (the main GPT around
+ * the cache, never sector 0); its boot partitions, sector 0, the gap before
+ * the next MiB, another USB disk and an NVMe SSD stay refused, and a twin
+ * stick takes the exception away from both.
+ */
+KTEST(bootdisk_own_space_is_writable_without_usbdisk_rw_and_nothing_else)
+{
+    struct block_device *stick = gated_disk("ownstick", STICK, BLOCK_BUS_USB);
+    struct block_device *other = gated_disk("ownother", 8192, BLOCK_BUS_USB);
+    struct block_device *nvme = gated_disk("ownnvme", 8192, BLOCK_BUS_NVME);
+    struct block_device *twin = NULL;
+    struct ptable *t = kzalloc(sizeof *t);
+    uint8_t *s = kzalloc(512);
+    KCHECK(stick != NULL && other != NULL && nvme != NULL && t != NULL && s != NULL);
+    uint8_t guid[16];
+    KCHECK_EQ(bootdisk_test_write_iso_stick(stick, OWN_IMAGE, guid), 0);
+    gate(stick);
+    gate(other);
+    gate(nvme);
+    struct bootdisk_media m = { 0 };
+    memcpy(m.gpt_disk_uuid, guid, 16);
+    bootdisk_pretend(&m);
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    KCHECK_EQ(stick->boot_end, OWN_IMAGE);
+    KCHECK_EQ(stick->own_start, OWN_START);
+    KCHECK(block_own_space_active(stick));
+    KCHECK(!block_own_space_active(other) && !block_own_space_active(nvme));
+    KCHECK_EQ(other->own_start, 0);
+    uint8_t sector0[512];
+    KCHECK_EQ(block_read(stick, 0, 1, sector0), 0);
+    uint32_t boot_area = crc_of(stick, 15, OWN_START);
+
+    /* The block layer: the own space yes, everything else no. */
+    memset(s, 0x5A, 512);
+    KCHECK_EQ(block_write(stick, OWN_START, 1, s), 0);
+    KCHECK_EQ(block_write(stick, STICK - 1, 1, s), 0);
+    KCHECK_EQ(block_write(stick, 0, 1, s), -EROFS);
+    KCHECK_EQ(block_write(stick, 1, 1, s), -EROFS);
+    KCHECK_EQ(block_write(stick, 2000, 1, s), -EROFS);              /* a boot partition */
+    KCHECK_EQ(block_write(stick, OWN_IMAGE - 1, 1, s), -EROFS);
+    KCHECK_EQ(block_write(stick, OWN_IMAGE, 1, s), -EROFS);         /* before the MiB  */
+    KCHECK_EQ(block_write(stick, OWN_START - 1, 2, s), -EROFS);     /* across it       */
+    KCHECK_EQ(block_write(other, 4096, 1, s), -EROFS);
+    KCHECK_EQ(block_write(other, 0, 1, s), -EROFS);
+    KCHECK_EQ(block_write(nvme, 4096, 1, s), -EROFS);
+    KCHECK_EQ(block_sync(stick), 0);
+    /* The drivers' own check says the same. */
+    KCHECK(block_driver_may_write(stick, OWN_START, 8));
+    KCHECK(!block_driver_may_write(stick, 0, 8));
+    KCHECK(!block_driver_may_write(stick, 1, 14));                  /* window closed */
+    KCHECK(!block_driver_may_write(stick, OWN_START - 8, 8));
+    KCHECK(!block_driver_may_write(other, 4096, 8));
+    KCHECK(!block_driver_may_write(nvme, 4096, 8));
+    KCHECK_EQ(block_write_own_table(stick, 1, 1, s), -EROFS);       /* not open */
+    /* The boot partitions stay read-only. */
+    struct block_device *p1 = block_get("ownstickp1"), *p2 = block_get("ownstickp2");
+    KCHECK(p1 != NULL && p2 != NULL);
+    KCHECK(p1->read_only && p2->read_only && !block_writable(p1) && !block_writable(p2));
+    KCHECK_EQ(block_write(p2, 0, 1, s), -EROFS);
+    block_put(p1);
+    block_put(p2);
+
+    /* The table: refused unless it is exactly one partition added in the
+     * own space; nothing written then. */
+    char what[240];
+    static const uint8_t basic[16] = DISK_GUID_BASIC_DATA, esp[16] = DISK_GUID_EFI_SYSTEM;
+    uint32_t n;
+    KCHECK_EQ(reread(stick, t), 0);
+    /* (Between the boot partitions and the next MiB: the disk manager
+     * never offers it, so it is made by hand here.) */
+    KCHECK_EQ(ptable_add(t, OWN_START, PT_ALIGN, 0, basic, "X", &n), 0);
+    struct pt_entry *early = ptable_find(t, n);
+    KCHECK(early != NULL);
+    if (early != NULL) {
+        early->start = OWN_IMAGE + 8;
+        put64(t->gpt_entries + (size_t)(n - 1) * t->entry_size + 32, OWN_IMAGE + 8);
+    }
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK(strstr(what, "own space") != NULL);
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_add(t, OWN_START, PT_ALIGN, 0, basic, "A", &n), 0);
+    KCHECK_EQ(ptable_add(t, OWN_START + PT_ALIGN, PT_ALIGN, 0, basic, "B", &n), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);   /* two at once */
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_add(t, OWN_START, PT_ALIGN, 0, basic, "A", &n), 0);
+    KCHECK_EQ(ptable_set_name(t, 3, "Gap9"), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);   /* and a boot one */
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_remove(t, 2), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_set_type(t, 3, 0, esp), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(ptable_new(t, STICK, PT_GPT), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(ptable_new(t, STICK, PT_MBR), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(block_create_single_partition(stick), -EROFS);
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(t->count, 3);
+    KCHECK(t->backup_moved);
+    KCHECK_EQ(block_read(stick, 0, 1, s), 0);
+    KCHECK_EQ(memcmp(s, sector0, 512), 0);
+
+    /* A twin stick (K173): no exception for either; its own space too. */
+    twin = gated_disk("owntwin", STICK, BLOCK_BUS_USB);
+    KCHECK(twin != NULL);
+    if (twin != NULL) {
+        uint8_t same[16];
+        twin->read_only = false;
+        KCHECK_EQ(bootdisk_test_write_iso_stick(twin, OWN_IMAGE, same), 0);
+        gate(twin);
+        KCHECK_EQ(block_scan_partitions(twin), 3);
+        KCHECK(twin->boot_end != 0);
+        KCHECK(!block_own_space_active(stick) && !block_own_space_active(twin));
+        KCHECK_EQ(block_write(stick, OWN_START, 1, s), -EROFS);
+        KCHECK_EQ(block_write(twin, OWN_START, 1, s), -EROFS);
+        KCHECK_EQ(reread(stick, t), 0);
+        KCHECK_EQ(ptable_add(t, OWN_START, 16 * PT_ALIGN, 0, basic, "K", &n), 0);
+        KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+        drop(twin);
+        twin = NULL;
+    }
+    /* So does an NVMe SSD with a copy of the image. */
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    nvme->read_only = false;
+    uint8_t copy[16];
+    KCHECK_EQ(bootdisk_test_write_iso_stick(nvme, 4096, copy), 0);
+    gate(nvme);
+    block_scan_partitions(nvme);
+    KCHECK(nvme->boot_end != 0);
+    KCHECK_EQ(block_write(stick, OWN_START, 1, s), -EROFS);
+    KCHECK_EQ(block_write(nvme, 4096, 1, s), -EROFS);
+    block_remove_partitions(nvme);
+    nvme->boot_end = 0;
+    KCHECK(block_own_space_active(stick));
+
+    /* The partition in the own space: the table written - the backup at
+     * the stick's end, the main copy in sectors 1-14 - and nothing else
+     * below the own space, not sector 0. */
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_add(t, OWN_START, 16 * PT_ALIGN, 0, basic, "Kovalen homes", &n), 0);
+    KCHECK_EQ(n, 4);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), 0);
+    KCHECK_EQ(stick->own_table_end, 0);                             /* closed again */
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(t->state, PT_OK);
+    KCHECK_EQ(t->count, 4);
+    KCHECK_EQ(block_read_device(stick, 0, 1, s), 0);
+    KCHECK_EQ(memcmp(s, sector0, 512), 0);
+    KCHECK_EQ(crc_of(stick, 15, OWN_START), boot_area);
+    KCHECK_EQ(block_read_device(stick, STICK - 1, 1, s), 0);
+    KCHECK_EQ(memcmp(s, "EFI PART", 8), 0);
+    KCHECK_EQ(block_read_device(stick, 1, 1, s), 0);
+    KCHECK_EQ(memcmp(s, "EFI PART", 8), 0);
+    KCHECK_EQ(block_scan_partitions(stick), 4);
+    KCHECK_EQ(stick->own_start, OWN_START);
+    struct block_device *p4 = block_get("ownstickp4");
+    KCHECK(p4 != NULL);
+    if (p4 != NULL) {
+        KCHECK(!p4->read_only && block_writable(p4));
+        KCHECK_EQ(block_write(p4, 0, 1, s), 0);
+        KCHECK_EQ(block_write(p4, p4->sectors - 1, 1, s), 0);
+        KCHECK_EQ(block_sync(p4), 0);
+        block_put(p4);
+    }
+    /* Only one partition: a second, or deleting it, needs usbdisk=rw. */
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_add(t, OWN_START + 16 * PT_ALIGN, PT_ALIGN, 0, basic, "B", &n), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(reread(stick, t), 0);
+    KCHECK_EQ(ptable_remove(t, 4), 0);
+    KCHECK_EQ(ptable_write(stick, t, what, sizeof what), -EROFS);
+    KCHECK_EQ(block_read_device(stick, 0, 1, s), 0);
+    KCHECK_EQ(memcmp(s, sector0, 512), 0);
+
+    /* Started from something else (another GUID), or found by an MBR id
+     * only: no own space. */
+    struct bootdisk_media elsewhere = m;
+    elsewhere.gpt_disk_uuid[0] ^= 1;
+    bootdisk_pretend(&elsewhere);
+    KCHECK_EQ(block_scan_partitions(stick), 4);
+    KCHECK_EQ(stick->own_start, 0);
+    KCHECK_EQ(block_write(stick, OWN_START, 1, s), -EROFS);
+    p4 = block_get("ownstickp4");
+    KCHECK(p4 != NULL && p4->read_only);
+    block_put(p4);
+    struct block_device *mbr = gated_disk("ownmbr", 8192, BLOCK_BUS_USB);
+    KCHECK(mbr != NULL);
+    if (mbr != NULL) {
+        iso_like_mbr(s);
+        KCHECK_EQ(block_write(mbr, 0, 1, s), 0);
+        gate(mbr);
+        struct bootdisk_media by_id = { .mbr_disk_id = ID };
+        bootdisk_pretend(&by_id);
+        block_scan_partitions(stick);                   /* (no longer marked) */
+        KCHECK_EQ(block_scan_partitions(mbr), 2);
+        KCHECK_EQ(mbr->boot_end, 564);
+        KCHECK_EQ(mbr->own_start, 0);
+        KCHECK_EQ(block_write(mbr, 4096, 1, s), -EROFS);
+        drop(mbr);
+    }
+    /* (The boot loader's real answer again.) */
+    bootdisk_pretend(NULL);
+
+    kfree(s);
+    ptable_free(t);
+    kfree(t);
+    drop(twin);
+    drop(stick);
+    drop(other);
+    drop(nvme);
+}

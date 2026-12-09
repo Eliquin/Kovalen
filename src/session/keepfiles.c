@@ -260,11 +260,14 @@ static void plan_make(struct plan *p)
         p->flags |= DISK_KEEP_DECLINED;
     kfree(s);
 
-    if (p->disk->read_only) {
+    /* Started without usbdisk=rw, the stick is read-only but for its own
+     * space after the boot partitions - the block layer's one exception
+     * (block_own_space), which is all this needs. */
+    if (p->disk->read_only && !block_own_space_active(p->disk)) {
         p->flags |= DISK_KEEP_READ_ONLY;
-        if (strstr(p->disk->read_only_reason, "usbdisk=rw") != NULL)
-            why(p, "The stick is read-only now. Restart and choose \"Kovalen (allow writing "
-                   "to USB disks)\" in the boot menu to set this up.");
+        if (p->disk->boot_gate)
+            why(p, "The stick stays read-only: another disk looks just like it, so Kovalen "
+                   "can't be sure it is the one it started from.");
         else
             why(p, "The stick can't be written (%s).",
                 p->disk->read_only_reason[0] ? p->disk->read_only_reason : "read-only");
@@ -417,7 +420,7 @@ static int write_marker(bool never)
     int err = 0;
     if (p.disk == NULL || p.t == NULL || p.t->kind != PT_GPT)
         err = -ENODEV;
-    else if (p.disk->read_only)
+    else if (p.disk->read_only && !block_own_space_active(p.disk))
         err = -EROFS;
     else if (!p.marker_place)
         err = -ENOSPC;

@@ -165,8 +165,9 @@ static int msc_write(struct block_device *dev, uint64_t lba, size_t count, const
 {
     /* The block layer refuses writes to a read-only device already; the
      * driver refuses too, so the "usbdisk=rw" protection does not rest on
-     * a single check far away from the hardware. */
-    if (dev->read_only)
+     * a single check far away from the hardware. The one exception (the
+     * boot stick's own space, K171) is checked here again too. */
+    if (dev->read_only && !block_driver_may_write(dev, lba, count))
         return -EROFS;
     return transfer(dev, lba, count, (void *)buffer, true);
 }
@@ -342,6 +343,9 @@ static bool probe(struct msc_disk *d, const char *what)
     else if (d->dev.read_only)
         strlcpy(d->dev.read_only_reason, "started without the boot option usbdisk=rw",
                 sizeof d->dev.read_only_reason);
+    /* Read-only only by the boot gate: if this turns out to be the stick
+     * Kovalen started from, its own space may be written (bootdisk.c). */
+    d->dev.boot_gate = !protected && d->dev.read_only && d->block_size == SECTOR_SIZE;
     d->dev.bus = BLOCK_BUS_USB;
     d->dev.ops = &msc_ops;
     d->dev.driver_data = d;

@@ -9,7 +9,11 @@
  * are never written, even with usbdisk=rw: their partitions are
  * read-only, and a partition table may only be written if it keeps them
  * and the boot code exactly as they are. The rest of the stick (a
- * partition after them) is like any other USB disk.
+ * partition after them) is like any other USB disk - except that started
+ * WITHOUT usbdisk=rw it is the stick's own space, which may be written all
+ * the same (own_start here; the decision is block.c's block_own_space,
+ * block.h "THE BOOT STICK'S OWN SPACE"); the one table change allowed then
+ * is the partition added there (bootdisk_check_own_table).
  *
  * Which disk: the bootloader tells the disk id of the table it read the
  * kernel from (the MBR's 32-bit id, or the GPT's disk GUID). Two sticks
@@ -91,6 +95,29 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
     return end < disk_sectors ? end : disk_sectors;
 }
 
+/*
+ * Where the stick's own space starts (block.h, "THE BOOT STICK'S OWN
+ * SPACE"), or 0: only on a USB disk read-only by the boot gate alone,
+ * found by its GPT disk GUID (not by an MBR id: no GPT, no exception), its
+ * table a GPT with a good main copy saying the same GUID; then the first
+ * whole MiB after the boot partitions - the disk manager's rule (K176).
+ */
+static uint64_t own_start(const struct block_device *disk, const struct bootdisk_media *m,
+                          const uint8_t *gpt_header, const struct ptable *t)
+{
+    if (!disk->boot_gate || disk->bus != BLOCK_BUS_USB || disk->parent != NULL ||
+        m->media_type != 0 || disk->boot_end == 0 || t == NULL)
+        return 0;
+    if (all_zero(m->gpt_disk_uuid, 16) || memcmp(gpt_header, "EFI PART", 8) != 0 ||
+        memcmp(gpt_header + 56, m->gpt_disk_uuid, 16) != 0)
+        return 0;
+    if (t->kind != PT_GPT || (t->state != PT_OK && t->state != PT_BACKUP_BAD) ||
+        memcmp(t->disk_guid, m->gpt_disk_uuid, 16) != 0)
+        return 0;
+    uint64_t from = (disk->boot_end + PT_ALIGN - 1) / PT_ALIGN * PT_ALIGN;
+    return from >= disk->boot_end && from < disk->sectors ? from : 0;
+}
+
 static const struct bootdisk_media *test_media;
 
 void bootdisk_pretend(const struct bootdisk_media *m)
@@ -101,6 +128,7 @@ void bootdisk_pretend(const struct bootdisk_media *m)
 void bootdisk_mark(struct block_device *disk, const struct ptable *t)
 {
     disk->boot_end = 0;
+    disk->own_start = 0;
     struct bootdisk_media m;
     if (test_media != NULL) {
         m = *test_media;
@@ -128,11 +156,20 @@ void bootdisk_mark(struct block_device *disk, const struct ptable *t)
         have_pvd = false;
     disk->boot_end = bootdisk_end(&m, buf, buf + 512, have_pvd ? buf + 1024 : NULL, t,
                                   disk->sectors);
+    if (disk->boot_end != 0)
+        disk->own_start = own_start(disk, &m, buf + 512, t);
     kfree(buf);
     if (disk->boot_end != 0)
         klog_info("%s: the stick Kovalen started from: its boot partitions (the first "
                   "%lu MiB) stay read-only", disk->name,
                   (unsigned long)((disk->boot_end + 2047) / 2048));
+    if (disk->own_start != 0 && block_own_space_active(disk))
+        klog_info("%s: its own space, from %lu MiB to its end, may be written (the rest of "
+                  "it, and every other disk, stays read-only)", disk->name,
+                  (unsigned long)(disk->own_start / 2048));
+    else if (disk->own_start != 0)
+        klog_warn("%s: another disk looks like the stick Kovalen started from: neither is "
+                  "written", disk->name);
 }
 
 static bool same_entry(const struct pt_entry *a, const struct pt_entry *b)
@@ -194,5 +231,96 @@ int bootdisk_check_table(struct block_device *disk, const struct ptable *t,
                       (unsigned long)((disk->boot_end + 2047) / 2048), why);
         return -EROFS;
     }
+    return 0;
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+    return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
+int bootdisk_check_own_table(struct block_device *disk, const struct ptable *t,
+                             uint64_t *window_end, char *what, size_t size)
+{
+    *window_end = 0;
+    if (disk->parent != NULL || !block_own_space_active(disk)) {
+        if (what != NULL)
+            ksnprintf(what, size, "%s is read-only (%s). Nothing was written.", disk->name,
+                      disk->read_only_reason[0] ? disk->read_only_reason : "the device");
+        return -EROFS;
+    }
+    struct ptable *now = kzalloc(sizeof *now);
+    uint8_t *h = kmalloc(SECTOR_SIZE);
+    if (now == NULL || h == NULL) {
+        kfree(now);
+        kfree(h);
+        return -ENOMEM;
+    }
+    const char *why = NULL;
+    int err = ptable_read(disk, now);
+    uint64_t array = 0;
+    if (err == 0 && block_read(disk, 1, 1, h) < 0)
+        why = "its partition table can't be read";
+    else if (err < 0)
+        why = NULL;
+    else if (t->kind != PT_GPT || now->kind != PT_GPT || t->wipe_old)
+        why = "only a partition added to its GPT may be written";
+    else if (!ptable_editable(now) || t->disk_sectors != disk->sectors ||
+             now->disk_sectors != disk->sectors)
+        why = "its partition table is not in a state to be changed";
+    else if (memcmp(h, "EFI PART", 8) != 0 || get64(h + 24) != 1 || get64(h + 72) != 2 ||
+             memcmp(h + 56, now->disk_guid, 16) != 0)
+        why = "its GPT's main copy is not where Kovalen writes it";
+    else if (memcmp(t->disk_guid, now->disk_guid, 16) != 0 ||
+             t->entry_count != now->entry_count || t->entry_size != now->entry_size ||
+             t->first_usable != now->first_usable || t->gpt_entries == NULL ||
+             now->gpt_entries == NULL)
+        why = "the table would change more than one new partition";
+    if (err == 0 && why == NULL) {
+        array = ((uint64_t)t->entry_count * t->entry_size + SECTOR_SIZE - 1) / SECTOR_SIZE;
+        if (2 + array > 34 || 2 + array > disk->boot_end)
+            why = "its GPT's main copy is not where Kovalen writes it";
+    }
+    /* Nothing after the boot partitions yet: this makes THE partition. */
+    for (size_t i = 0; err == 0 && why == NULL && i < now->count; i++)
+        if (now->e[i].start + now->e[i].sectors > disk->boot_end)
+            why = "a partition is there already";
+    /* Exactly one entry added, in an empty slot; every other byte kept. */
+    uint32_t added = 0, added_number = 0;
+    for (uint32_t i = 0; err == 0 && why == NULL && i < t->entry_count; i++) {
+        const uint8_t *a = now->gpt_entries + (size_t)i * t->entry_size;
+        const uint8_t *b = t->gpt_entries + (size_t)i * t->entry_size;
+        if (memcmp(a, b, t->entry_size) == 0)
+            continue;
+        if (all_zero(a, 16) && !all_zero(b, 16) && added++ == 0)
+            added_number = i + 1;
+        else
+            why = "the table would change more than one new partition";
+    }
+    if (err == 0 && why == NULL) {
+        const struct pt_entry *e = NULL;
+        for (size_t i = 0; i < t->count; i++)
+            if (t->e[i].number == added_number)
+                e = &t->e[i];
+        if (added != 1 || e == NULL || e->bad || t->count != now->count + 1)
+            why = "the table would change more than one new partition";
+        else if (e->start < disk->own_start || e->sectors == 0 ||
+                 e->start + e->sectors > disk->sectors - 1 - array)
+            why = "the new partition would not lie in the stick's own space";
+    }
+    ptable_free(now);
+    kfree(now);
+    kfree(h);
+    if (err < 0)
+        return err;
+    if (why != NULL) {
+        if (what != NULL)
+            ksnprintf(what, size, "%s is read-only (%s); only a partition in the free space "
+                      "after its boot partitions may be added - %s. Nothing was written.",
+                      disk->name, disk->read_only_reason[0] ? disk->read_only_reason
+                                                            : "the device", why);
+        return -EROFS;
+    }
+    *window_end = 2 + array;
     return 0;
 }

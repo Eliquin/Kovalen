@@ -365,7 +365,7 @@ static int open_with(struct block_device *under, const struct header *h, int cur
     strlcpy(v->dev.name, device_name, sizeof v->dev.name);
     strlcpy(v->dev.model, "Encrypted volume", sizeof v->dev.model);
     v->dev.sectors = h->data_sectors;
-    v->dev.read_only = under->read_only || disk->read_only;
+    v->dev.read_only = !block_writable(under);
     if (v->dev.read_only)
         strlcpy(v->dev.read_only_reason,
                 under->read_only_reason[0] ? under->read_only_reason : disk->read_only_reason,
@@ -420,8 +420,7 @@ bool crypt_probe(struct block_device *dev, bool *ready, uint8_t volume_id[16])
 int crypt_create(struct block_device *dev, const char *name, const char *password,
                  uint32_t iterations, const char *device_name, struct crypt_volume **out)
 {
-    struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
-    if (dev->read_only || disk->read_only)
+    if (!block_writable(dev))           /* read-only, but for a stick's own space */
         return -EROFS;
     if (block_in_use(dev))
         return -EBUSY;

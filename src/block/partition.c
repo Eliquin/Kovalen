@@ -80,6 +80,12 @@ int block_scan_partitions(struct block_device *disk)
         p->partition_number = (int)e->number;
         p->read_only = disk->read_only;
         strlcpy(p->read_only_reason, disk->read_only_reason, sizeof p->read_only_reason);
+        /* On the boot stick started without usbdisk=rw: a partition
+         * entirely in its own space is writable (block_own_space). */
+        if (p->read_only && block_own_space(disk, p->start, p->sectors)) {
+            p->read_only = false;
+            p->read_only_reason[0] = '\0';
+        }
         if (!p->read_only && p->start < disk->boot_end) {
             p->read_only = true;
             strlcpy(p->read_only_reason, BOOTDISK_REASON, sizeof p->read_only_reason);

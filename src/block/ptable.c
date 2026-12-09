@@ -997,8 +997,55 @@ static int write_mbr_table(struct block_device *disk, struct ptable *t, char *wh
     return err;
 }
 
+/*
+ * The boot stick's table while it is read-only (no usbdisk=rw): one
+ * partition added in its own space (bootdisk_check_own_table said so, and
+ * opened [1, own_table_end)). Different from the usual way:
+ *   - the BACKUP first (at the stick's end, in its own space, through the
+ *     cache), synced: until the main copy changes, the main copy still
+ *     points at the old backup at the image's end, so the old table is
+ *     what everyone reads; a cut while the main copy is written leaves the
+ *     new backup at the stick's end, where a firmware looks when the main
+ *     copy is bad - either way a good table with the boot partitions;
+ *   - the main copy as ONE command of exactly sectors 1..n, around the
+ *     cache (block_write_own_table): sector 0 shares a cache block with
+ *     them and is never written, so the protective MBR stays as the image
+ *     has it (its 0xEE entry covers the image, not the whole stick, which
+ *     GPT readers accept).
+ * Both are read back from the disk afterwards.
+ */
+static int write_own_gpt(struct block_device *disk, char *what, size_t size,
+                         const uint8_t *main_h, const uint8_t *array, size_t array_sectors,
+                         const struct written *backup_w)
+{
+    int err = write_ranges(disk, backup_w, 2);
+    if (err < 0) {
+        say(what, size, "Writing the backup copy of the GPT failed; the main copy still holds "
+                        "the previous table. Nothing else was changed.");
+        return err;
+    }
+    uint8_t *head = kmalloc((1 + array_sectors) * SECTOR_SIZE);
+    if (head == NULL)
+        return -ENOMEM;
+    memcpy(head, main_h, SECTOR_SIZE);
+    memcpy(head + SECTOR_SIZE, array, array_sectors * SECTOR_SIZE);
+    err = block_write_own_table(disk, 1, 1 + array_sectors, head);
+    if (err < 0) {
+        say(what, size, "The backup copy of the GPT was written, but writing the main copy "
+                        "failed. Check what the stick shows now.");
+    } else {
+        struct written w[3] = { { 1, 1 + array_sectors, head }, backup_w[0], backup_w[1] };
+        err = verify(disk, w, 3);
+        if (err < 0)
+            say(what, size, "The GPT did not read back correctly from the stick: it may be "
+                            "failing. Check what it shows now.");
+    }
+    kfree(head);
+    return err;
+}
+
 static int write_gpt_table(struct block_device *disk, struct ptable *t, char *what,
-                           size_t size)
+                           size_t size, bool own)
 {
     uint64_t bytes = (uint64_t)t->entry_count * t->entry_size;
     uint64_t array_sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
@@ -1044,6 +1091,16 @@ static int write_gpt_table(struct block_device *disk, struct ptable *t, char *wh
     struct written backup_w[2] = { { last - array_sectors, (size_t)array_sectors, array },
                                    { last, 1, backup_h } };
     struct written mbr_w[1] = { { 0, 1, mbr } };
+    if (own) {
+        if (err == 0)
+            err = write_own_gpt(disk, what, size, main_h, array, (size_t)array_sectors,
+                                backup_w);
+        kfree(array);
+        kfree(main_h);
+        kfree(backup_h);
+        kfree(mbr);
+        return err;
+    }
     if (err == 0 && (err = write_ranges(disk, main_w, 2)) < 0)
         say(what, size, "Writing the main copy of the GPT failed. The backup copy still "
                         "holds the previous table; use \"Repair table\" after checking the disk.");
@@ -1080,24 +1137,34 @@ int ptable_write(struct block_device *disk, struct ptable *t, char *what, size_t
 {
     if (disk->parent != NULL || (t->kind != PT_MBR && t->kind != PT_GPT))
         return -EINVAL;
-    if (disk->read_only)
-        return -EROFS;
     if (t->disk_sectors != disk->sectors) {
         say(what, size, "The disk changed size; nothing written.");
         return -ESTALE;
     }
+    /* A read-only disk: only the boot stick's partition in its own space
+     * (bootdisk_check_own_table), nothing else. */
+    uint64_t window = 0;
+    if (disk->read_only) {
+        int err = bootdisk_check_own_table(disk, t, &window, what, size);
+        if (err < 0)
+            return err;
+    }
     int err = bootdisk_check_table(disk, t, what, size);
     if (err < 0)
         return err;
-    disk->table_write_open = true;
+    if (window != 0)
+        disk->own_table_end = window;
+    else
+        disk->table_write_open = true;
     if (t->kind == PT_MBR) {
         struct written w[3];
         size_t n;
-        err = write_mbr_table(disk, t, what, size, w, &n);
+        err = window != 0 ? -EROFS : write_mbr_table(disk, t, what, size, w, &n);
     } else {
-        err = write_gpt_table(disk, t, what, size);
+        err = write_gpt_table(disk, t, what, size, window != 0);
     }
     disk->table_write_open = false;
+    disk->own_table_end = 0;
     if (err < 0)
         return err;
 

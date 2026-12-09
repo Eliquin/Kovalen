@@ -40,6 +40,20 @@ void bootdisk_mark(struct block_device *disk, const struct ptable *t);
 int bootdisk_check_table(struct block_device *disk, const struct ptable *t,
                          char *what, size_t size);
 
+/* May table `t` be written on `disk` although the disk is read-only (no
+ * usbdisk=rw)? Only as the one change that makes Kovalen's partition in
+ * the stick's own space (block.h, "THE BOOT STICK'S OWN SPACE"): the
+ * exception holds for the disk, its GPT's main copy is good with its
+ * entries at sector 2, nothing lies after the boot partitions yet, and
+ * `t` is the table on the disk with exactly ONE entry added, in an empty
+ * slot, entirely in the own space - every other byte of the entries, the
+ * GUID and the sizes as they are. Then *window_end is where the main
+ * copy ends (header and entries: [1, *window_end)), the only sectors
+ * below the own space ptable_write may write. 0, or -EROFS with the
+ * reason in `what` (may be NULL). */
+int bootdisk_check_own_table(struct block_device *disk, const struct ptable *t,
+                             uint64_t *window_end, char *what, size_t size);
+
 /* Tests: take `m` as the bootloader's answer (NULL: the real one again). */
 void bootdisk_pretend(const struct bootdisk_media *m);
 

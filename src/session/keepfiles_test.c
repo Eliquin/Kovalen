@@ -304,3 +304,146 @@ KTEST(keepfiles_offers_and_sets_up_only_the_boot_stick)
     KCHECK(!vault_scan());
     homes_refresh();
 }
+
+/*
+ * keepfiles_sets_up_the_boot_stick_without_usbdisk_rw
+ *     The same, started with the normal entries: every USB disk read-only
+ *     by the boot gate (no usbdisk=rw), the NVMe SSD too (no nvme=rw).
+ *     The stick's own space after its boot partitions is all that may be
+ *     written (block.h, "THE BOOT STICK'S OWN SPACE", K171): offered,
+ *     "don't ask again" noted, set up; of the stick's first MiBs only its
+ *     main GPT (sectors 1-14) changes, never sector 0; the other USB disk
+ *     and the NVMe SSD are byte for byte as before, and refuse writes; an
+ *     NVMe SSD carrying a copy of the image (the stick is then not certain)
+ *     takes the exception away.
+ */
+static void gate(struct block_device *d, uint8_t bus)
+{
+    d->bus = bus;
+    d->read_only = true;
+    d->boot_gate = bus == BLOCK_BUS_USB;
+    strlcpy(d->read_only_reason, bus == BLOCK_BUS_USB
+            ? "started without the boot option usbdisk=rw"
+            : "started without the boot option nvme=rw", sizeof d->read_only_reason);
+}
+
+static void gated_body(struct ktest_context *ktest_ctx)
+{
+    struct cred root = CRED_ROOT;
+    static struct disk_keep_info k;
+    uint8_t guid[16], same[16];
+    char device[BLOCK_NAME_MAX], key[CRYPT_RECOVERY_TEXT];
+    KCHECK(stick != NULL && nvme != NULL && other != NULL);
+    KCHECK_EQ(bootdisk_test_write_iso_stick(stick, IMAGE, guid), 0);
+    uint8_t *s = kzalloc(SECTOR_SIZE);
+    KCHECK(s != NULL);
+    if (s == NULL)
+        return;
+    memset(s, 0x77, SECTOR_SIZE);
+    for (uint64_t at = 0; at < nvme->sectors; at += 997)
+        KCHECK_EQ(block_write(nvme, at, 1, s), 0);
+    KCHECK_EQ(block_sync(nvme), 0);
+    gate(stick, BLOCK_BUS_USB);
+    gate(other, BLOCK_BUS_USB);
+    gate(nvme, BLOCK_BUS_NVME);
+    memcpy(media.gpt_disk_uuid, guid, 16);
+    bootdisk_pretend(&media);
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    KCHECK_EQ(stick->boot_end, IMAGE);
+    KCHECK_EQ(stick->own_start, 5u * 2048);
+    uint32_t sector0 = sum(stick, 0, 1), boot_area = sum(stick, 15, stick->own_start);
+    uint32_t nvme_all = sum(nvme, 0, nvme->sectors), other_all = sum(other, 0, other->sectors);
+
+    /* Offered, not read-only. */
+    info_as(&root, &k);
+    KCHECK_EQ(k.state, DISK_KEEP_FREE);
+    KCHECK_EQ(k.free_start, 5u * 2048);
+    KCHECK_EQ(k.flags & (DISK_KEEP_ASK | DISK_KEEP_READ_ONLY | DISK_KEEP_DECLINED),
+              DISK_KEEP_ASK);
+
+    /* An NVMe SSD with a copy of the image: which disk did Kovalen start
+     * from? No exception, nothing written. */
+    struct block_device *copy = new_disk("ktkcopy", STICK);
+    KCHECK(copy != NULL);
+    if (copy != NULL) {
+        KCHECK_EQ(bootdisk_test_write_iso_stick(copy, IMAGE, same), 0);
+        gate(copy, BLOCK_BUS_NVME);
+        KCHECK_EQ(block_scan_partitions(copy), 3);
+        info_as(&root, &k);
+        KCHECK_EQ(k.state, DISK_KEEP_FREE);
+        KCHECK_EQ(k.flags & (DISK_KEEP_ASK | DISK_KEEP_READ_ONLY), DISK_KEEP_READ_ONLY);
+        KCHECK(strstr(k.why, "looks just like it") != NULL);
+        KCHECK_EQ(keepfiles_choose(DISK_KEEP_NEVER, &root), -EROFS);
+        KCHECK_EQ(keepfiles_run(0, false, ROOT_PW, 0, device, key, NULL, NULL), -EROFS);
+        KCHECK_EQ(block_write(stick, stick->own_start, 1, s), -EROFS);
+        drop_disk(&copy);
+    }
+    keepfiles_test_mode(true);
+
+    /* "Don't ask again", and back: the marker sector, in the own space. */
+    KCHECK_EQ(keepfiles_choose(DISK_KEEP_NEVER, &root), 0);
+    keepfiles_test_mode(true);
+    info_as(&root, &k);
+    KCHECK_EQ(k.flags & (DISK_KEEP_ASK | DISK_KEEP_DECLINED), DISK_KEEP_DECLINED);
+    KCHECK_EQ(keepfiles_choose(DISK_KEEP_ASK_AGAIN, &root), 0);
+    info_as(&root, &k);
+    KCHECK_EQ(k.flags & DISK_KEEP_ASK, DISK_KEEP_ASK);
+
+    /* The other disks refuse every write. */
+    KCHECK_EQ(block_write(other, 0, 1, s), -EROFS);
+    KCHECK_EQ(block_write(other, other->sectors - 34, 1, s), -EROFS);
+    KCHECK_EQ(block_write(nvme, nvme->sectors - 34, 1, s), -EROFS);
+    KCHECK_EQ(block_write(stick, 0, 1, s), -EROFS);
+    KCHECK_EQ(block_write(stick, 64, 1, s), -EROFS);
+
+    /* The setup. */
+    KCHECK_EQ(keepfiles_run(0, false, ROOT_PW, 0, device, key, NULL, NULL), 0);
+    secure_zero(key, sizeof key);
+    KCHECK_STR_EQ(device, "ktkstickp4");
+    KCHECK(vault_is_open());
+    struct block_device *p4 = block_get(device);
+    KCHECK(p4 != NULL);
+    if (p4 != NULL) {
+        KCHECK(p4->parent == stick && p4->start == stick->own_start);
+        KCHECK(!p4->read_only && block_writable(p4));
+        block_put(p4);
+    }
+    info_as(&root, &k);
+    KCHECK_EQ(k.state, DISK_KEEP_DONE);
+    KCHECK_EQ(sum(stick, 0, 1), sector0);
+    KCHECK_EQ(sum(stick, 15, stick->own_start), boot_area);
+    KCHECK_EQ(sum(nvme, 0, nvme->sectors), nvme_all);
+    KCHECK_EQ(sum(other, 0, other->sectors), other_all);
+    KCHECK(stick->read_only && other->read_only && nvme->read_only);
+
+    /* After a restart (the partitions read again): still writable. */
+    KCHECK_EQ(vault_test_forget(), 0);
+    KCHECK_EQ(block_scan_partitions(stick), 4);
+    p4 = block_get("ktkstickp4");
+    KCHECK(p4 != NULL && !p4->read_only && block_writable(p4));
+    block_put(p4);
+    info_as(&root, &k);
+    KCHECK_EQ(k.state, DISK_KEEP_DONE);
+    kfree(s);
+}
+
+KTEST(keepfiles_sets_up_the_boot_stick_without_usbdisk_rw)
+{
+    accounts_test_mode(true);
+    keepfiles_test_mode(true);
+    KCHECK(!vault_scan());
+    memset(&media, 0, sizeof media);
+    stick = new_disk("ktkstick", STICK);
+    nvme = new_disk("ktknvme", 16u * 2048);
+    other = new_disk("ktkother", 32u * 2048);
+    gated_body(ktest_ctx);
+    vault_test_forget();
+    drop_disk(&twin);
+    drop_disk(&stick);
+    drop_disk(&nvme);
+    drop_disk(&other);
+    bootdisk_pretend(NULL);
+    keepfiles_test_mode(false);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}

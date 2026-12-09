@@ -195,7 +195,7 @@ static void setup(const char *device)
     const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
     bool partition = dev->parent != NULL;
     bool nvme = disk->bus == BLOCK_BUS_NVME;
-    bool read_only = dev->read_only || disk->read_only;
+    bool read_only = !block_writable(dev);
     char reason[48];
     strlcpy(reason, dev->read_only_reason[0] ? dev->read_only_reason : disk->read_only_reason,
             sizeof reason);
@@ -376,7 +376,9 @@ static void stick_status(const struct disk_keep_info *k)
     case DISK_KEEP_FREE:
         kprintf("%s, the stick Kovalen started from, has %s free after its boot "
                 "partitions.\n'homes stick setup all' (or a SIZE of at least %s) keeps the "
-                "homes, the accounts\nand the settings there, encrypted.\n", k->disk, free,
+                "homes, the accounts\nand the settings there, encrypted. Any boot entry "
+                "will do: only that space after\nthe boot partitions is ever written, the "
+                "rest of the stick and every other disk\nstay read-only.\n", k->disk, free,
                 min);
         break;
     case DISK_KEEP_EXISTING:

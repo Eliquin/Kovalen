@@ -19,9 +19,16 @@
  *     between the new partition and a READY volume is recognised at the
  *     next start and offered again ("finish setting up"): the partition
  *     is used as it is then (vault_setup writes it from its first sector).
- * The device gates stay as they are: with the stick read-only (started
- * without usbdisk=rw) nothing can be written, and the offer says how to
- * start with writing allowed instead of asking.
+ * Started with the normal boot entries (no usbdisk=rw) the stick is
+ * read-only but for its OWN SPACE: from the first whole MiB after the boot
+ * partitions to its end (block.h, "THE BOOT STICK'S OWN SPACE", K171).
+ * That is decided by the block layer for every write, not here: the
+ * partition, the table change that adds it (the main GPT only, never
+ * sector 0: bootdisk_check_own_table), the "don't ask again" sector and the
+ * encrypted homes all lie there. Every other USB disk, the NVMe SSD and
+ * the boot partitions stay as read-only as before; when another disk
+ * looks like the stick (K173) there is no exception and nothing is
+ * offered.
  *
  * WHEN IT IS OFFERED (DISK_KEEP_ASK)
  * At root's login (the desktop starts `keepfiles --login`, which asks

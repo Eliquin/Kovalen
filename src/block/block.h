@@ -127,6 +127,23 @@ struct block_device {
     bool     table_write_open;          /* whole disks: ptable_write is
                                          * writing a table it checked keeps
                                          * the boot partitions (bootdisk.c) */
+    bool     boot_gate;                 /* whole disks: read-only ONLY because
+                                         * the boot option that allows writing
+                                         * it is missing (a USB disk without
+                                         * usbdisk=rw), 512-byte sectors - set
+                                         * by the driver. Only such a disk can
+                                         * have an own space (below)        */
+    uint64_t own_start;                 /* whole disks: the boot stick's OWN
+                                         * SPACE starts here - the first whole
+                                         * MiB after its boot partitions; 0 =
+                                         * none. Set by bootdisk_mark; see
+                                         * "THE BOOT STICK'S OWN SPACE"      */
+    uint64_t own_table_end;             /* whole disks: while ptable_write
+                                         * adds the partition in the own space
+                                         * (bootdisk_check_own_table passed):
+                                         * sectors [1, this) - the main GPT -
+                                         * may be written around the cache;
+                                         * 0 = closed                       */
     bool     claimed;                   /* whole disks: being changed by the
                                          * disk manager (block_claim)       */
     bool     stacked;                   /* whole disks: its driver writes to
@@ -256,6 +273,47 @@ void   block_put_all(struct block_device **list, size_t count);
  */
 int  block_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer);
 int  block_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer);
+
+/*
+ * THE BOOT STICK'S OWN SPACE (PLAN.md K171)
+ * A USB disk started without usbdisk=rw is read-only - with ONE exception,
+ * decided here, at the block layer, for every write (block_write and the
+ * cache's write-back, and again by the USB driver): the stick Kovalen
+ * started from may be written from `own_start` (the first whole MiB after
+ * its boot partitions) to its end. That is where Kovalen keeps the files
+ * (session/keepfiles.h). It holds only when ALL of these are true:
+ *   - the disk is read-only only because of the boot gate (boot_gate: a
+ *     USB disk, not write-protected, no writes lost, 512-byte sectors);
+ *   - bootdisk.c marked it as the disk the boot loader read the kernel
+ *     from BY ITS GPT DISK GUID (not an MBR id, not a CD), with a GPT
+ *     whose main copy is good, and set own_start;
+ *   - no other disk now registered is marked as the boot disk too (two
+ *     sticks from the same ISO, or anything else with that GUID: K173);
+ *   - the whole range lies at or after own_start.
+ * Sector 0, the boot partitions and every other disk stay as read-only as
+ * before. The partition table that makes the partition there is the
+ * one write below own_start: bootdisk_check_own_table and ptable_write
+ * (the main GPT only, around the cache, never sector 0).
+ */
+/* May [sector, sector + count) of whole disk `disk` be written although
+ * the disk is read-only? (Takes the device list's lock.) */
+bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count);
+/* Does the exception hold for `disk` at all now? */
+bool block_own_space_active(struct block_device *disk);
+/* May all of `dev` (a disk or a partition) be written? Not read-only, or
+ * a partition entirely in its disk's own space. */
+bool block_writable(struct block_device *dev);
+/* For drivers, the check next to the hardware (no locks): may this write
+ * of the driver's disk go out? Writable disks: yes; a read-only one only
+ * in its own space, or in the open window of the main GPT. */
+bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_t count);
+/* ptable_write's write of the boot stick's main GPT (header and entries,
+ * one command) while own_table_end is open: straight to the driver,
+ * exactly these sectors - so sector 0, which shares a cache block with
+ * them, is never written - and the cached copies updated. -EROFS outside
+ * [1, own_table_end). */
+int  block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
+                           const void *buffer);
 
 /* Write every dirty block of `dev`'s disk (NULL: of all disks) and flush
  * the disks' own caches. 0 or -EIO if anything could not be written. */

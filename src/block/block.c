@@ -398,10 +398,14 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
     if (err < 0)
         return err;
     struct block_device *disk = disk_of(dev);
-    if (write_buffer != NULL && (dev->read_only || disk->read_only))
+    uint64_t sector = lba + (dev->parent ? dev->start : 0);
+    /* A read-only disk is written only in the boot stick's own space
+     * (block_own_space: the one exception, K171). */
+    if (write_buffer != NULL &&
+        ((dev != disk && dev->read_only) ||
+         (disk->read_only && !block_own_space(disk, sector, count))))
         return -EROFS;
 
-    uint64_t sector = lba + (dev->parent ? dev->start : 0);
     /* The boot partitions of the stick Kovalen started from: only a
      * partition table checked to keep them may be written there. */
     if (write_buffer != NULL && sector < disk->boot_end && !disk->table_write_open)
@@ -963,6 +967,111 @@ int block_read_uncached(struct block_device *dev, uint64_t lba, size_t count, vo
         return -EIO;
     }
     disk->sectors_read += count;
+    return 0;
+}
+
+/* ------------------------------------------ the boot stick's own space -- */
+
+bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_t count)
+{
+    if (!disk->read_only)
+        return true;
+    if (disk->parent != NULL || !disk->boot_gate || disk->bus != BLOCK_BUS_USB ||
+        disk->lost_writes != 0 || disk->boot_end == 0 || count == 0 ||
+        lba >= disk->sectors || count > disk->sectors - lba)
+        return false;
+    if (disk->own_start != 0 && disk->own_start >= disk->boot_end && lba >= disk->own_start)
+        return true;
+    /* The main GPT, while ptable_write adds the partition (never sector 0). */
+    return disk->own_table_end != 0 && lba >= 1 && lba + count <= disk->own_table_end;
+}
+
+/* No other registered whole disk is marked as the one Kovalen started
+ * from (two sticks from one ISO, or a disk with a copy of it: K173). */
+static bool only_boot_disk(const struct block_device *disk)
+{
+    bool only = true;
+    mutex_lock(&devices_lock);
+    list_for_each(node, &devices) {
+        const struct block_device *d = list_entry(node, struct block_device, node);
+        if (d != disk && d->parent == NULL && d->boot_end != 0)
+            only = false;
+    }
+    mutex_unlock(&devices_lock);
+    return only;
+}
+
+bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count)
+{
+    if (disk->parent != NULL || disk->own_start == 0 || sector < disk->own_start ||
+        count == 0 || count > (uint64_t)SIZE_MAX ||
+        !block_driver_may_write(disk, sector, (size_t)count))
+        return false;
+    return only_boot_disk(disk);
+}
+
+bool block_own_space_active(struct block_device *disk)
+{
+    return disk->parent == NULL && disk->read_only && disk->own_start != 0 &&
+           disk->own_start < disk->sectors && block_own_space(disk, disk->own_start, 1);
+}
+
+bool block_writable(struct block_device *dev)
+{
+    struct block_device *disk = disk_of(dev);
+    if (dev->read_only)
+        return false;
+    if (!disk->read_only)
+        return true;
+    return dev->parent != NULL && block_own_space(disk, dev->start, dev->sectors);
+}
+
+int block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
+                          const void *buffer)
+{
+    sched_assert_may_block();
+    if (disk->parent != NULL)
+        return -EINVAL;
+    int err = check_range(disk, lba, count);
+    if (err < 0)
+        return err;
+    if (count == 0 || lba == 0 || !disk->read_only || disk->own_table_end == 0 ||
+        lba + count > disk->own_table_end || !block_driver_may_write(disk, lba, count) ||
+        !only_boot_disk(disk))
+        return -EROFS;
+    err = disk->ops->write(disk, lba, count, buffer);
+    if (err < 0) {
+        disk->io_errors++;
+        return err == -EROFS ? -EROFS : -EIO;
+    }
+    if (disk->ops->flush != NULL && disk->ops->flush(disk) < 0)
+        return -EIO;
+    mutex_lock(&cache_lock);
+    disk->sectors_written += count;
+    mutex_unlock(&cache_lock);
+    /* What the cache holds of these sectors: the new data (it stays clean:
+     * the disk has it). */
+    const uint8_t *in = buffer;
+    for (uint64_t s = lba; s < lba + count;) {
+        uint64_t index = s / SECTORS_PER_BLOCK;
+        size_t offset = (size_t)(s % SECTORS_PER_BLOCK);
+        size_t chunk = SECTORS_PER_BLOCK - offset;
+        if (chunk > lba + count - s)
+            chunk = (size_t)(lba + count - s);
+        mutex_lock(&cache_lock);
+        struct cache_block *b = lookup(disk, index);
+        if (b != NULL)
+            b->users++;
+        mutex_unlock(&cache_lock);
+        if (b != NULL) {
+            mutex_lock(&b->lock);
+            if (b->valid)
+                memcpy(b->data + offset * SECTOR_SIZE, in + (s - lba) * SECTOR_SIZE,
+                       chunk * SECTOR_SIZE);
+            put_block(b, false);
+        }
+        s += chunk;
+    }
     return 0;
 }
 

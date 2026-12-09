@@ -855,7 +855,7 @@ static int usable(struct block_device *dev, bool allow_whole)
         return -EINVAL;                 /* a partition, please */
     if (dev->parent != NULL && dev->start < disk->boot_end)
         return -EPERM;                  /* the boot stick's boot partitions */
-    if (dev->read_only || disk->read_only)
+    if (!block_writable(dev))           /* read-only, but for the stick's own space */
         return -EROFS;
     if (block_in_use(dev) || block_claimed(dev))
         return -EBUSY;

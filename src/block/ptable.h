@@ -24,6 +24,10 @@
  *    protective MBR. A power cut at any moment leaves at least one copy
  *    with correct checksums - the new or the old one - which is what a
  *    reader uses (and what DISK_OP_REPAIR_TABLE copies over the other).
+ *  - The boot stick started without usbdisk=rw (read-only but for its own
+ *    space, block.h): only one partition added there, checked by
+ *    bootdisk_check_own_table; the backup first, then the main copy in one
+ *    command around the cache, and never sector 0 (write_own_gpt).
  *  - Afterwards every sector written is read back from the disk itself,
  *    around the block cache (block_read_device), and compared; then the
  *    table is read again (ptable_read) and must describe exactly the
