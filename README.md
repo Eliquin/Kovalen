@@ -449,7 +449,7 @@ understand all of it.
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
-  `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
+  `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
@@ -1884,11 +1884,16 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 - DEFLATE in Kondensar: [miniz](https://github.com/richgel999/miniz) 3.0.2
   by Rich Geldreich and others (MIT license), its inflate and deflate
   engines in `user/lib/kondensar/miniz/` with their `LICENSE`.
+- The AML interpreter: [ACPICA](https://github.com/acpica/acpica) release
+  20260930 by Intel Corporation (dual-licensed; used under its BSD-3-Clause
+  terms), its core in `src/drivers/acpica/` unchanged, with
+  `LICENSE.BSD-3-Clause`; `tools/fetch_acpica.sh --check` verifies it.
 
 ## License
 
 Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
-fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT). Intel's Wi-Fi firmware is
+fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT), ACPICA
+(BSD-3-Clause, chosen from its BSD/GPL dual licence). Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with
 Intel's own redistribution licence, when you build.
