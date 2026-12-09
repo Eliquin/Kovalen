@@ -201,11 +201,47 @@ def accounts_seeds():
             "check": b"\x01" + request, "create": b"\x01" + create}
 
 
+def search_index(entries, names, by_name, built_at=1800000000):
+    # Search's saved index (user/programs/search/store.c): an 80-byte
+    # header, the 24-byte entries, the name order, the names - each part
+    # padded to 8 bytes - and a CRC-32 of all but the header.
+    import zlib
+
+    def pad(b):
+        return b + b"\0" * (-len(b) % 8)
+    body = b"".join(struct.pack("<IIQIB3x", name, parent, size, modified, flags)
+                    for name, parent, size, modified, flags in entries)
+    order = pad(b"".join(struct.pack("<I", i) for i in by_name))
+    body += order + pad(names)
+    header = struct.pack("<8sIIIIqQQQIII3I", b"KOVSRCH\x1a", 1, 80, 1000, 0x1234, built_at,
+                         len(entries), len(by_name), len(names), 1500, 0,
+                         zlib.crc32(body), 0, 0, 0)
+    return header + body
+
+
+def searchidx_seeds():
+    root = 0xFFFFFFFF
+    # "" (the root "/"), b/, b/a.txt, c.md: names in the pool by name.
+    names = b"\0a.txt\0b\0c.md\0"
+    small = search_index([(0, root, 0, 0, 1), (7, 0, 1, 1700000000, 1),
+                          (1, 1, 100, 1700000100, 0), (9, 0, 5, 1700000200, 0)],
+                         names, [2, 1, 3])
+    # Two roots: "/" and "/disk1" (a root is named by its path, without
+    # the first slash), with a photo on the second.
+    names2 = b"\0disk1\0a.txt\0b\0c.md\0photo.jpg\0"
+    two = search_index([(0, root, 0, 0, 1), (13, 0, 1, 0, 1), (7, 1, 100, 0, 0),
+                        (15, 0, 5, 0, 0), (1, root, 2, 0, 1), (20, 4, 3000000, 0, 0)],
+                       names2, [2, 1, 3, 5])
+    return {"small": small, "two-roots": two, "cut": small[:-9],
+            "empty": search_index([(0, root, 0, 0, 1)], b"\0", [])}
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
-               "fwconf": fwconf_seeds(), "accounts": accounts_seeds()}
+               "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
+               "searchidx": searchidx_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

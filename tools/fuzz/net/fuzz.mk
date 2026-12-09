@@ -24,13 +24,14 @@
 #   fwconf  firewall.conf and rule text (fuzz_fwconf.c)
 #   accounts the accounts file and requests to the account service,
 #           accountk (fuzz_accounts.c)
+#   searchidx Search's saved index file, ~/.search/index (fuzz_searchidx.c)
 
 FUZZ_NET_DIR     := tools/fuzz/net
 FUZZ_NET_OUT     := build/fuzz-net
 FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
-FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts
+FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts searchidx
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
 # interrupts and CPUs) and its kovalen.h the user library's (netk's code
@@ -55,6 +56,11 @@ FUZZ_NET_STACK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_STACK))
 # accountk's code: only its own target links it (it needs accountk_io).
 FUZZ_NET_ACCOUNTK   := user/programs/accountk/accounts.c user/programs/accountk/throttle.c
 FUZZ_NET_ACCOUNTK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_ACCOUNTK))
+# Search's index code (the file format, the index, the searches): only
+# its own target links it.
+FUZZ_NET_SEARCH     := user/programs/search/store.c user/programs/search/index.c \
+                       user/programs/search/query.c src/lib/crc32.c
+FUZZ_NET_SEARCH_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_SEARCH))
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o
 FUZZ_NET_DRIVER_OBJ := $(FUZZ_NET_OUT)/driver.o
 FUZZ_NET_GLUE_OBJ   := $(FUZZ_NET_OUT)/netk_glue.o
@@ -63,7 +69,7 @@ FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*.h $
                          src/net/*.h src/net/wifi/*.h src/abi/net.h src/abi/socket.h \
                          src/lib/dns.h src/drivers/net/netdev.h src/abi/netservice.h \
                          user/programs/netk/*.h user/programs/accountk/*.h \
-                         src/abi/accountservice.h)
+                         src/abi/accountservice.h user/programs/search/search.h)
 
 $(FUZZ_NET_OUT)/src/%.o: src/%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
@@ -96,6 +102,10 @@ $(FUZZ_NET_OUT)/netfuzz-%: $(FUZZ_NET_OUT)/fuzz_%.o $(FUZZ_NET_STACK_OBJS) $(FUZ
 	$(FUZZ_NET_CC) -fsanitize=address,undefined $^ -o $@
 
 $(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)
+$(FUZZ_NET_OUT)/netfuzz-searchidx: $(FUZZ_NET_SEARCH_OBJS)
+# search.h is found in Search's own folder (only for these: its other
+# headers' names are not to shadow anyone's).
+$(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_OUT)/fuzz_searchidx.o: FUZZ_NET_CFLAGS += -I user/programs/search
 
 # Each target starts from its seeds and runs for the time given; leak
 # checking is off because the stack is meant to keep its state (ARP,
@@ -128,4 +138,4 @@ fuzz-net: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 
 # Keep the objects when this file is used on its own (make -f): the
 # main makefile keeps every intermediate file already.
-.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
+.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
