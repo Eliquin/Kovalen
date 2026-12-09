@@ -36,11 +36,12 @@
  * point in the arithmetic, so the self-test's answers are exact.
  *
  * WHAT IS NOT HERE, AND WHY
- * Fan speeds, the battery and the AC adapter are read through ACPI
- * methods (AML), and Kovalen has no AML interpreter yet: they are shown
- * as "needs ACPI (planned for v0.4)", never guessed (debt K105). The
- * chipset's (PCH) temperature has no register that is reliable without
- * ACPI either (K106).
+ * The battery and the AC adapter come from the kernel's power service
+ * (HWINFO_POWER), which reads the firmware's _BST, _BIX/_BIF and _PSR
+ * through the AML interpreter; without it (acpi=noaml) they show as
+ * unavailable. Fan speeds are not read yet: never guessed (debt K105).
+ * The chipset's (PCH) temperature has no register that is reliable
+ * without ACPI either (K106).
  */
 #ifndef SYSMON_H
 #define SYSMON_H
@@ -353,6 +354,10 @@ struct snapshot {
     bool     drivers_valid;
     uint32_t driver_count;
     struct hwinfo_driver drivers[HWINFO_DRIVERS_MAX];
+    /* The battery and the charger (HWINFO_POWER): power_valid false when
+     * the kernel's power service doesn't run (no AML interpreter). */
+    bool     power_valid;
+    struct hwinfo_power power;
 };
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */
@@ -380,7 +385,29 @@ struct inventory {
     bool                 audio_present;
     struct display_info  display;
     struct net_wifi_status wifi;
+    bool                 power_valid;       /* the kernel's power service runs */
+    struct hwinfo_power  power;
 };
+
+/* A battery the firmware's ACPI methods report (the power service). */
+static inline bool inventory_acpi_battery(const struct inventory *inv)
+{
+    if (!inv->power_valid)
+        return false;
+    for (uint32_t i = 0; i < inv->power.battery_count && i < HWINFO_BATTERIES_MAX; i++)
+        if (inv->power.batteries[i].flags & HWINFO_BAT_PRESENT)
+            return true;
+    return false;
+}
+
+/* SMBIOS's battery (type 22) is shown only when ACPI has none and it
+ * looks real: firmwares fill it with a dummy (the Legion 5 15IMH6:
+ * "-Virtual Battery 0-", zinc air, design 0 mWh). */
+static inline bool inventory_smbios_battery(const struct inventory *inv)
+{
+    return (inv->smbios.flags & HWINFO_SMBIOS_BATTERY) && inv->smbios.battery_design_mwh > 0 &&
+           !inventory_acpi_battery(inv);
+}
 
 /* ------------------------------------------------------------ sample.c -- */
 

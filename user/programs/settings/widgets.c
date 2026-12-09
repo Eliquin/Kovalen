@@ -469,7 +469,7 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_NOTIFICATIONS] = 0xFFD9483B, [ICON_NETWORK] = 0xFF2F8FE0,
         [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
         [ICON_LOCK]       = 0xFF4A6FA5, [ICON_SECURITY]  = 0xFF2E8B57,
-        [ICON_WIFI]       = 0xFF1F7AE0,
+        [ICON_WIFI]       = 0xFF1F7AE0, [ICON_POWER]     = 0xFF3FA34D,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -618,6 +618,16 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         LINE(14.6, 10.5, 10, 16, 1.5);
         LINE(7.6, 10, 9.4, 11.8, 1.6);
         LINE(9.4, 11.8, 12.6, 8.2, 1.6);
+        break;
+    case ICON_POWER:
+        /* A battery lying down, two thirds full. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3.5), (int32_t)PY(6.5), (int32_t)U(12),
+                                             (int32_t)U(7)),
+                            (int32_t)U(1.2), (int32_t)(U(1.2) + 0.5f), white);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)PX(15.5), (int32_t)PY(8.7), (int32_t)U(1.4),
+                                       (int32_t)U(2.6)), white);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)PX(5.3), (int32_t)PY(8.3), (int32_t)U(5.6),
+                                       (int32_t)U(3.4)), white);
         break;
     }
 }

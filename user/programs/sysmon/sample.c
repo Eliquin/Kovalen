@@ -1132,14 +1132,76 @@ static void build_watchdog(struct snapshot *s)
     }
 }
 
+/* The battery and the charger, as the kernel's power service read them
+ * (HWINFO_POWER: _BST, _BIX/_BIF, _PSR through the AML interpreter). */
+static void build_power(struct snapshot *s)
+{
+    static struct hwinfo_power pw;
+    s->power_valid = power_status(&pw) == 0 && (pw.flags & HWINFO_POWER_SERVICE);
+    if (s->power_valid)
+        s->power = pw;
+    const struct hwinfo_battery *b = NULL;
+    for (uint32_t i = 0; s->power_valid && i < pw.battery_count && i < HWINFO_BATTERIES_MAX; i++)
+        if (pw.batteries[i].flags & HWINFO_BAT_PRESENT) {
+            b = &pw.batteries[i];
+            break;
+        }
+    const char *detail = !s->power_valid ? "fans, battery, charger"
+                         : !(pw.flags & HWINFO_POWER_AC_PRESENT) ? "fans, battery"
+                         : (pw.flags & HWINFO_POWER_AC_ONLINE) ? "charger plugged in"
+                                                               : "charger not plugged in";
+    int g = group_add(s, "Cooling and power", detail);
+    sensor_na(sensor_add(s, g, "acpi.fan", "Fan speed", UNIT_NONE),
+              "not read yet: the fans' ACPI methods (K105)");
+    struct sensor *sen = sensor_add(s, g, "acpi.battery", "Battery charge", UNIT_PERCENT);
+    if (!s->power_valid) {
+        sensor_na(sen, "the firmware's power methods can't be read (no AML interpreter)");
+    } else if (b == NULL) {
+        sensor_na(sen, "no battery (a desktop, or a virtual machine)");
+    } else {
+        if (pw.percent != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)pw.percent * 100);
+        else
+            sensor_na(sen, "the battery doesn't say");
+        sen = sensor_add(s, g, "acpi.battery.rate",
+                         pw.state == HWINFO_POWER_STATE_CHARGING ? "Charging power"
+                                                                 : "Battery power drawn",
+                         UNIT_WATT);
+        if (b->rate_mw != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)b->rate_mw);       /* mW: thousandths of a W */
+        else
+            sensor_na(sen, "the battery doesn't say");
+        sen = sensor_add(s, g, "acpi.battery.time",
+                         pw.state == HWINFO_POWER_STATE_CHARGING ? "Time to full" : "Time left",
+                         UNIT_MINUTES);
+        if (pw.minutes != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)pw.minutes * 1000);
+        else
+            sensor_na(sen, pw.state == HWINFO_POWER_STATE_DISCHARGING ||
+                                   pw.state == HWINFO_POWER_STATE_CHARGING
+                               ? "the battery reports no rate yet"
+                               : "not charging or discharging");
+        sen = sensor_add(s, g, "acpi.battery.wear", "Battery wear", UNIT_PERCENT);
+        if (b->wear != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)b->wear * 100);
+        else
+            sensor_na(sen, "the battery doesn't give its design capacity");
+        sen = sensor_add(s, g, "acpi.battery.cycles", "Charge cycles", UNIT_COUNT);
+        if (b->cycles != HWINFO_POWER_UNKNOWN && b->cycles != 0)
+            sensor_set(sen, (int64_t)b->cycles * 1000);
+        else
+            sensor_na(sen, (b->flags & HWINFO_BAT_BIX) ? "the battery doesn't count them"
+                                                       : "only _BIX has them (this one has _BIF)");
+    }
+    if (!s->power_valid)
+        sensor_na(sensor_add(s, g, "acpi.ac", "AC adapter", UNIT_NONE),
+                  "the firmware's power methods can't be read (no AML interpreter)");
+}
+
 static void build_unreadable(struct snapshot *s)
 {
-    int g = group_add(s, "Cooling and power", "fans, battery, charger");
-    static const char *const acpi = "needs ACPI (planned for v0.4)";
-    sensor_na(sensor_add(s, g, "acpi.fan", "Fan speed", UNIT_NONE), acpi);
-    sensor_na(sensor_add(s, g, "acpi.battery", "Battery charge", UNIT_PERCENT), acpi);
-    sensor_na(sensor_add(s, g, "acpi.ac", "AC adapter", UNIT_NONE), acpi);
-    g = group_add(s, "Chipset", "the platform controller hub (PCH)");
+    build_power(s);
+    int g = group_add(s, "Chipset", "the platform controller hub (PCH)");
     sensor_na(sensor_add(s, g, "pch.temp", "PCH temperature", UNIT_CELSIUS),
               "not read: no register reliable without ACPI");
 }
@@ -1483,6 +1545,14 @@ static void read_inventory(void)
     TERMINATE(inv->wifi.ssid); TERMINATE(inv->wifi.device); TERMINATE(inv->wifi.message);
     if (!am_root)
         memset(inv->wifi.bssid, 0, sizeof inv->wifi.bssid);
+    inv->power_valid = power_status(&inv->power) == 0 &&
+                       (inv->power.flags & HWINFO_POWER_SERVICE);
+    for (uint32_t i = 0; i < HWINFO_BATTERIES_MAX; i++) {
+        TERMINATE(inv->power.batteries[i].path); TERMINATE(inv->power.batteries[i].model);
+        TERMINATE(inv->power.batteries[i].serial);
+        TERMINATE(inv->power.batteries[i].technology);
+        TERMINATE(inv->power.batteries[i].manufacturer);
+    }
     mutex_lock(&lock);
     inv->generation = inv_generation + 1;
     inv_generation = inv->generation;

@@ -353,7 +353,7 @@ static void make_snapshot(struct snapshot *s)
     strlcpy(f->name, "Fan speeds", sizeof f->name);
     f->group = 1;
     f->unit = UNIT_COUNT;
-    strlcpy(f->reason, "needs ACPI (planned for v0.4)", sizeof f->reason);
+    strlcpy(f->reason, "not read yet: the fans' ACPI methods (K105)", sizeof f->reason);
     strlcpy(s->cpu_brand, "Test CPU", sizeof s->cpu_brand);
     s->cpus = 4;
 }
@@ -379,7 +379,8 @@ static void test_report(void)
           strstr(text, "71.3 \xC2\xB0""C") != NULL, "temperature row");
     CHECK(strstr(text, "TjMax 100 C (MSR 0x1A2)") != NULL, "range source in the report");
     CHECK(strstr(text, "0.500 - 1.520 V") != NULL, "voltage range");
-    CHECK(strstr(text, "unavailable (needs ACPI (planned for v0.4))") != NULL, "fan row");
+    CHECK(strstr(text, "unavailable (not read yet: the fans' ACPI methods (K105))") != NULL,
+          "fan row");
     CHECK(strstr(text, "Healthy") != NULL, "verdict in the report");
     CHECK(strstr(text, "Not read.") != NULL, "no inventory said");
     CHECK(strstr(text, "serial numbers left out") != NULL, "masking said");
@@ -956,6 +957,62 @@ static void test_drivers(void)
     CHECK(strstr(report, "initk is not running") != NULL, "no initk");
 }
 
+/* The battery's Diagnostics row: OK, Attention when worn (> 40 %) or
+ * critical, cannot-be-checked without the power service. */
+static const struct finding *battery_finding(void)
+{
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        if (strcmp(hand.findings[i].title, "Battery") == 0)
+            return &hand.findings[i];
+    return NULL;
+}
+
+static void test_power(void)
+{
+    struct diag_input in = { .snap = &hand, .irq_storm_line = 0xFF };
+    make_snapshot(&hand);
+    diagnose(&in, &hand);
+    const struct finding *f = battery_finding();
+    CHECK(f != NULL && f->severity == SEV_UNCHECKED, "no power service: cannot check");
+
+    make_snapshot(&hand);
+    hand.power_valid = true;
+    memset(&hand.power, 0, sizeof hand.power);
+    hand.power.flags = HWINFO_POWER_SERVICE | HWINFO_POWER_AC_PRESENT;
+    hand.power.battery_count = 1;
+    hand.power.percent = 800;
+    struct hwinfo_battery *b = &hand.power.batteries[0];
+    b->flags = HWINFO_BAT_PRESENT | HWINFO_BAT_BIX;
+    b->percent = 800;
+    b->wear = 167;
+    b->cycles = 12;
+    diagnose(&in, &hand);
+    f = battery_finding();
+    CHECK(f != NULL && f->severity == SEV_OK, "a healthy battery");
+    CHECK(f != NULL && strstr(f->detail, "80%, 16.7% worn, on battery") != NULL, "detail: %s",
+          f != NULL ? f->detail : "");
+    CHECK(hand.verdict == VERDICT_HEALTHY, "healthy verdict");
+
+    b->wear = 401;
+    diagnose(&in, &hand);
+    f = battery_finding();
+    CHECK(f != NULL && f->severity == SEV_ATTENTION, "worn over 40 %%: attention");
+    CHECK(hand.verdict == VERDICT_ATTENTION, "attention verdict");
+
+    b->wear = 100;
+    b->flags |= HWINFO_BAT_CRITICAL;
+    diagnose(&in, &hand);
+    f = battery_finding();
+    CHECK(f != NULL && f->severity == SEV_ATTENTION, "critical: attention");
+
+    hand.power.batteries[0].flags = 0;
+    hand.power.flags |= HWINFO_POWER_AC_ONLINE;
+    diagnose(&in, &hand);
+    f = battery_finding();
+    CHECK(f != NULL && f->severity == SEV_INFO && strstr(f->detail, "mains") != NULL,
+          "no battery: said");
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -963,7 +1020,7 @@ int selftest_run(void)
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
-        { "services", test_services }, { "drivers", test_drivers },
+        { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

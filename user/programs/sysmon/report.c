@@ -427,8 +427,8 @@ static void part_board(struct writer *w, const struct snapshot *snap,
                 put(w, ", serial %s", m->serial);
             put(w, "\n");
         }
-        if (sm->flags & HWINFO_SMBIOS_BATTERY)
-            put(w, "Battery:      %s %s, %s, design %u mWh at %u mV (charge needs ACPI)\n",
+        if (inventory_smbios_battery(inv))
+            put(w, "Battery:      %s %s, %s, design %u mWh at %u mV (SMBIOS)\n",
                 sm->battery_manufacturer, sm->battery_name, sm->battery_chemistry,
                 sm->battery_design_mwh, sm->battery_design_mv);
     } else {
@@ -537,8 +537,33 @@ static void part_devices(struct writer *w, const struct snapshot *snap,
         put(w, " %.4s%s", inv->acpi.tables[i].signature,
             inv->acpi.tables[i].checksum_ok ? "" : "(bad checksum)");
     put(w, "%s\n", inv->acpi.count == 0 ? " none read" : "");
-    put(w, "\nNot readable yet: fan speeds, battery charge, AC adapter (need ACPI, planned "
-            "for v0.4); chipset temperature.\n");
+    if (inv->power_valid) {
+        const struct hwinfo_power *p = &inv->power;
+        for (uint32_t i = 0; i < p->battery_count && i < HWINFO_BATTERIES_MAX; i++) {
+            const struct hwinfo_battery *b = &p->batteries[i];
+            if (!(b->flags & HWINFO_BAT_PRESENT))
+                continue;
+            put(w, "Battery %u:    %s %s, ", i + 1, b->manufacturer, b->model);
+            if (b->percent != HWINFO_POWER_UNKNOWN)
+                put(w, "%u.%u%%", b->percent / 10, b->percent % 10);
+            else
+                put(w, "charge unknown");
+            if (b->wear != HWINFO_POWER_UNKNOWN)
+                put(w, ", wear %u.%u%%", b->wear / 10, b->wear % 10);
+            if (b->cycles != HWINFO_POWER_UNKNOWN)
+                put(w, ", %u cycles", b->cycles);
+            put(w, "%s\n", (b->flags & HWINFO_BAT_CRITICAL) ? ", CRITICAL" : "");
+        }
+        if (p->flags & HWINFO_POWER_AC_PRESENT)
+            put(w, "AC adapter:   %s\n",
+                (p->flags & HWINFO_POWER_AC_ONLINE) ? "plugged in" : "not plugged in");
+        if (p->flags & HWINFO_POWER_LID_PRESENT)
+            put(w, "Lid:          %s\n", (p->flags & HWINFO_POWER_LID_OPEN) ? "open" : "closed");
+        put(w, "\nNot readable yet: fan speeds (K105); chipset temperature.\n");
+    } else {
+        put(w, "\nNot readable yet: fan speeds, battery charge, AC adapter (the AML "
+                "interpreter is off); chipset temperature.\n");
+    }
 }
 
 static void part_header(struct writer *w, const struct snapshot *snap,

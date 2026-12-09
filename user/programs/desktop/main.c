@@ -927,6 +927,9 @@ int main(int argc, char **argv)
         t = net_status_tick();
         if (t < timeout)
             timeout = t;
+        t = battery_tick();
+        if (t < timeout)
+            timeout = t;
         t = notify_tick();
         if (t < timeout)
             timeout = t;
@@ -950,6 +953,7 @@ int main(int argc, char **argv)
                 layout_load();
                 brightness_load();
                 prefs_load();
+                battery_settings_changed();
                 panel_settings_changed();
             }
             next_settings = desktop.now + SETTINGS_MS;

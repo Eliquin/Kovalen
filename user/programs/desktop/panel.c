@@ -54,11 +54,12 @@
 #define PILL_BACKGROUND     gfx_rgba(255, 255, 255, 0x22)
 
 enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_TRAY, PART_KEYBOARD,
-            PART_POWER, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP };
+            PART_POWER, PART_BATTERY, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP };
 #define PART_FIRST  PART_APPS
 #define PART_LAST   PART_DESKTOP
 #define DESKTOP_W   12          /* the show-desktop strip              */
 #define GLYPH_W     30          /* the glyph buttons on the right      */
+#define BATTERY_W   34          /* the battery: a little wider          */
 
 static enum part hover, pressed;
 /* The press closed this part's own pop-up: its release must not open it
@@ -164,8 +165,8 @@ static struct gfx_rect desktop_strip_rect(void)
     return gfx_rect_make(desktop.width - DESKTOP_W, 0, DESKTOP_W, PANEL_HEIGHT);
 }
 
-/* From the edge inwards: bell, sound, network, power, keyboard, tray. A
- * part that isn't shown has no width and takes no room. */
+/* From the edge inwards: bell, sound, network, battery, power, keyboard,
+ * tray. A part that isn't shown has no width and takes no room. */
 static struct gfx_rect left_of(struct gfx_rect r, int32_t width, int32_t gap)
 {
     if (width == 0)
@@ -188,9 +189,14 @@ static struct gfx_rect network_rect(void)
     return left_of(volume_rect(), net_icon_shown() ? GLYPH_W : 0, 2);
 }
 
+static struct gfx_rect battery_rect(void)
+{
+    return left_of(network_rect(), battery_icon_shown() ? BATTERY_W : 0, 2);
+}
+
 static struct gfx_rect power_rect(void)
 {
-    return left_of(network_rect(), GLYPH_W, 2);
+    return left_of(battery_rect(), GLYPH_W, 2);
 }
 
 static struct gfx_rect keyboard_rect(void)
@@ -216,6 +222,7 @@ static struct gfx_rect part_rect(enum part p)
     case PART_KEYBOARD: return keyboard_rect();
     case PART_TRAY:    return tray_rect();
     case PART_POWER:   return power_rect();
+    case PART_BATTERY: return battery_rect();
     case PART_DESKTOP: return desktop_strip_rect();
     default:           return gfx_rect_make(0, 0, 0, 0);
     }
@@ -237,6 +244,7 @@ static enum popup_kind part_popup(enum part p)
     case PART_WINDOWS: return POPUP_WINDOWLIST;
     case PART_CLOCK:   return POPUP_CALENDAR;
     case PART_POWER:   return POPUP_QUICK;
+    case PART_BATTERY: return POPUP_BATTERY;
     case PART_BELL:    return POPUP_NOTIFY;
     case PART_NETWORK: return POPUP_NETWORK;
     case PART_VOLUME:  return POPUP_VOLUME;
@@ -376,6 +384,10 @@ void panel_draw(struct gfx_surface *s)
     if (net_icon_shown()) {
         struct gfx_rect nr = network_rect();
         draw_net_glyph(s, (float)nr.x + (float)nr.w / 2.0f, (float)mid, FLAT_TEXT);
+    }
+    if (battery_icon_shown()) {
+        struct gfx_rect br = battery_rect();
+        draw_battery_glyph(s, (float)br.x + (float)br.w / 2.0f, (float)mid, FLAT_TEXT);
     }
     struct gfx_rect bl = bell_rect();
     float bx = (float)bl.x + (float)bl.w / 2.0f;
@@ -835,6 +847,7 @@ static void activate_part(enum part p)
     case PART_KEYBOARD: open_settings("keyboard"); break;
     case PART_TRAY:    tray_toggle(tray_rect()); break;
     case PART_POWER:   quick_toggle(power_rect()); break;
+    case PART_BATTERY: battery_flyout_toggle(battery_rect()); break;
     case PART_BELL:    notify_center_toggle(bell_rect()); break;
     case PART_NETWORK: net_flyout_toggle(network_rect()); break;
     case PART_VOLUME:  volume_flyout_toggle(volume_rect()); break;

@@ -20,10 +20,10 @@
 #define BUTTON_H       26
 #define BUTTON_GAP     8
 #define FOOTER_H       (BUTTON_H + 2 * 11)
-#define MAX_BUTTONS    2
+#define MAX_BUTTONS    3
 #define MAX_DIALOGS    8                /* message boxes etc. open at once */
 
-enum dialog_kind { DIALOG_MESSAGE, DIALOG_RUN, DIALOG_ABOUT };
+enum dialog_kind { DIALOG_MESSAGE, DIALOG_RUN, DIALOG_ABOUT, DIALOG_POWER_QUESTION };
 
 struct dialog {
     bool             used;
@@ -36,6 +36,7 @@ struct dialog {
     int              button_count;
     int              hover;             /* button under the pointer, or -1 */
     int              pressed;           /* button held down, or -1         */
+    bool             quiet;             /* closed by the desktop itself    */
 };
 
 /* A fixed pool: a dialog can always be made, even with no memory to spare
@@ -236,6 +237,10 @@ static void redraw(struct window *w)
 static void dialog_close(struct window *w)
 {
     struct dialog *d = w->data;
+    /* The power button's question closed by the person (X, Esc, Cancel):
+     * the kernel must not shut down after all. */
+    if (d != NULL && d->kind == DIALOG_POWER_QUESTION && !d->quiet)
+        power_policy(POWER_POLICY_BUTTON_CANCEL, 0);
     if (d != NULL)
         d->used = false;
     window_destroy(w);
@@ -245,6 +250,13 @@ static void dialog_close(struct window *w)
 static void dialog_button(struct window *w, int i)
 {
     struct dialog *d = w->data;
+    if (d->kind == DIALOG_POWER_QUESTION && i < 2) {
+        /* Shut down / Restart: the usual way (initk), as the menu's. */
+        d->quiet = true;
+        dialog_close(w);
+        power_action(i == 0 ? POWER_OFF : POWER_RESTART);
+        return;
+    }
     if (d->kind == DIALOG_RUN && i == 0) {
         if (d->input.length == 0)
             return;
@@ -435,4 +447,99 @@ void log_off(void)
      * again (the kernel does it all - this desktop is ended with it). */
     logout();
     desktop.quit = true;
+}
+
+/* ------------------------------------------- the power policy's dialogs -- */
+
+/* A message box the desktop closes itself later (battery.c): its window
+ * id, or 0. */
+uint32_t message_box_kept(const char *title, const char *text, const char *icon)
+{
+    struct dialog *d = dialog_new(DIALOG_MESSAGE);
+    if (d == NULL)
+        return 0;
+    strlcpy(d->text, text, sizeof d->text);
+    d->icon = icon_get(icon);
+    d->buttons[0] = "OK";
+    d->button_count = 1;
+    int32_t width = 380;
+    int32_t text_w = width - DIALOG_PAD * 2 - 44;
+    int32_t text_h = gfx_text_wrapped_height(desktop.font, d->text, text_w);
+    int32_t body = text_h + 12 > 32 ? text_h + 12 : 32;
+    struct window *w = dialog_show(d, &message_ops, title, icon, width,
+                                   DIALOG_PAD * 2 + body + FOOTER_H);
+    return w != NULL ? w->id : 0;
+}
+
+/* Close a dialog by its window id (gone already: nothing). */
+void dialog_close_id(uint32_t id)
+{
+    struct window *w = id != 0 ? window_find(id) : NULL;
+    if (w == NULL || w->client != NULL || w->data == NULL)
+        return;
+    if (w->ops != &message_ops)
+        return;
+    struct dialog *d = w->data;
+    d->quiet = true;
+    dialog_close(w);
+}
+
+static uint32_t question_id;
+
+static void question_text(struct dialog *d, uint32_t seconds)
+{
+    snprintf(d->text, sizeof d->text,
+             "Shut down Kovalen? Your programs are asked to save first. Without an answer "
+             "it shuts down in %u second%s.", seconds, seconds == 1 ? "" : "s");
+}
+
+void power_question_show(uint32_t seconds)
+{
+    struct window *w = question_id != 0 ? window_find(question_id) : NULL;
+    if (w != NULL && w->data != NULL && ((struct dialog *)w->data)->kind ==
+                                            DIALOG_POWER_QUESTION) {
+        struct dialog *d = w->data;
+        char before[sizeof d->text];
+        strlcpy(before, d->text, sizeof before);
+        question_text(d, seconds);
+        if (strcmp(before, d->text) != 0)
+            redraw(w);
+        return;
+    }
+    struct dialog *d = dialog_new(DIALOG_POWER_QUESTION);
+    if (d == NULL)
+        return;
+    question_text(d, seconds);
+    d->icon = icon_get("info");
+    d->buttons[0] = "Shut down";
+    d->buttons[1] = "Restart";
+    d->buttons[2] = "Cancel";
+    d->button_count = 3;
+    int32_t width = 400;
+    int32_t text_w = width - DIALOG_PAD * 2 - 44;
+    int32_t text_h = gfx_text_wrapped_height(desktop.font, d->text, text_w);
+    int32_t body = text_h + 12 > 32 ? text_h + 12 : 32;
+    w = dialog_show(d, &message_ops, "Shut down?", "info", width,
+                    DIALOG_PAD * 2 + body + FOOTER_H);
+    question_id = w != NULL ? w->id : 0;
+    if (w != NULL)
+        window_activate(w);
+}
+
+void power_question_close(void)
+{
+    struct window *w = question_id != 0 ? window_find(question_id) : NULL;
+    question_id = 0;
+    if (w == NULL || w->data == NULL ||
+        ((struct dialog *)w->data)->kind != DIALOG_POWER_QUESTION)
+        return;
+    ((struct dialog *)w->data)->quiet = true;
+    dialog_close(w);
+}
+
+bool power_question_open(void)
+{
+    struct window *w = question_id != 0 ? window_find(question_id) : NULL;
+    return w != NULL && w->data != NULL &&
+           ((struct dialog *)w->data)->kind == DIALOG_POWER_QUESTION;
 }

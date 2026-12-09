@@ -4,7 +4,7 @@
  *   settings              open it, on the page it was left on
  *   settings PAGE         open it on a page: appearance, wallpaper,
  *                         display, notifications, network, sound,
- *                         keyboard, mouse, users, lock, datetime,
+ *                         keyboard, mouse, users, lock, power, datetime,
  *                         storage, about
  *   settings --selftest   check its calculations without a window; exit
  *                         code = number of failed checks (the kernel
@@ -60,7 +60,7 @@ struct app_state app;
 static const struct page *const pages[] = {
     &page_appearance, &page_wallpaper, &page_display, &page_notifications,
     &page_network, &page_wifi, &page_sound, &page_keyboard, &page_mouse,
-    &page_users, &page_lock, &page_security,
+    &page_users, &page_lock, &page_security, &page_power,
     &page_datetime, &page_storage, &page_about,
 };
 #define PAGE_COUNT ((int)(sizeof pages / sizeof pages[0]))

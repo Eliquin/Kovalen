@@ -336,7 +336,7 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 /* The pop-ups (see below). */
 enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
                   POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK,
-                  POPUP_NOTIFY, POPUP_NETWORK, POPUP_VOLUME, POPUP_TRAY };
+                  POPUP_NOTIFY, POPUP_NETWORK, POPUP_VOLUME, POPUP_TRAY, POPUP_BATTERY };
 
 /* The two looks (layout.c): the panel along the top, or the taskbar. */
 enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
@@ -554,6 +554,18 @@ void about_open(void);
 void power_action(unsigned action);
 /* Log off: the session ends, the login screen comes back. */
 void log_off(void);
+/* A message box the desktop closes itself later: its window id (0: none
+ * could be opened), and closing it by that id. */
+uint32_t message_box_kept(const char *title, const char *text, const char *icon);
+void dialog_close_id(uint32_t id);
+/* The power button's question (battery.c asks): "Shut down?" with Shut
+ * down / Restart / Cancel and the seconds the kernel still waits; opens
+ * it or updates the seconds. Closing it by hand (X, Esc, Cancel) tells
+ * the kernel "Cancel"; power_question_close (the kernel stopped asking)
+ * does not. */
+void power_question_show(uint32_t seconds);
+void power_question_close(void);
+bool power_question_open(void);
 
 /* Notifications (notify.c): toasts, and the bell's list. */
 void notify(const char *title, const char *body, const char *icon);
@@ -580,6 +592,15 @@ bool volume_icon_shown(void);
 void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void volume_wheel(int steps);
 void volume_flyout_toggle(struct gfx_rect anchor);
+
+/* The battery on the panel, the low-battery warnings, the power button's
+ * question and the lid setting (battery.c). */
+uint64_t battery_tick(void);
+bool battery_icon_shown(void);
+void draw_battery_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
+void battery_flyout_toggle(struct gfx_rect anchor);
+/* The settings changed: send [power] lid to the kernel again. */
+void battery_settings_changed(void);
 
 /* The tray (tray.c): icons of programs running in the background. */
 int  tray_count(void);

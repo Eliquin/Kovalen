@@ -531,6 +531,49 @@ static void check_drivers(struct snapshot *s)
             running == 1 ? "" : "s");
 }
 
+/* The battery: Attention when it is worn (over 40 % of its design
+ * capacity lost) or the firmware says critical; the charger: told as it
+ * is. Without the kernel's power service: cannot be checked. */
+static void check_power(struct snapshot *s)
+{
+    if (!s->power_valid) {
+        add(s, SEV_UNCHECKED, "Power", "Battery", "The firmware's power methods can't be read "
+            "(no AML interpreter): charge, wear and the charger are unknown.");
+        return;
+    }
+    const struct hwinfo_power *p = &s->power;
+    const struct hwinfo_battery *b = NULL;
+    for (uint32_t i = 0; i < p->battery_count && i < HWINFO_BATTERIES_MAX; i++)
+        if (p->batteries[i].flags & HWINFO_BAT_PRESENT) {
+            b = &p->batteries[i];
+            break;
+        }
+    if (b == NULL) {
+        add(s, SEV_INFO, "Power", "Battery", "No battery: %s.",
+            (p->flags & HWINFO_POWER_AC_ONLINE) ? "running on mains power"
+                                                : "a desktop, or a virtual machine");
+        return;
+    }
+    char charge[24] = "unknown";
+    if (p->percent != HWINFO_POWER_UNKNOWN)
+        snprintf(charge, sizeof charge, "%u%%", (p->percent + 5) / 10);
+    char wear[48] = "";
+    if (b->wear != HWINFO_POWER_UNKNOWN)
+        snprintf(wear, sizeof wear, ", %u.%u%% worn", b->wear / 10, b->wear % 10);
+    const char *ac = !(p->flags & HWINFO_POWER_AC_PRESENT) ? ""
+                     : (p->flags & HWINFO_POWER_AC_ONLINE) ? ", charger plugged in"
+                                                           : ", on battery";
+    if (b->flags & HWINFO_BAT_CRITICAL)
+        add(s, SEV_ATTENTION, "Power", "Battery",
+            "The firmware says the battery is critical (%s%s): plug in the charger.", charge, ac);
+    else if (b->wear != HWINFO_POWER_UNKNOWN && b->wear > 400)
+        add(s, SEV_ATTENTION, "Power", "Battery",
+            "Worn: it holds %u.%u%% less than when new (%s%s). Expect much less time on "
+            "battery; a replacement would help.", b->wear / 10, b->wear % 10, charge, ac);
+    else
+        add(s, SEV_OK, "Power", "Battery", "%s%s%s.", charge, wear, ac);
+}
+
 void diagnose(const struct diag_input *in, struct snapshot *s)
 {
     s->finding_count = 0;
@@ -541,13 +584,10 @@ void diagnose(const struct diag_input *in, struct snapshot *s)
     check_system(in, s);
     check_watchdog(s);
     check_drivers(s);
+    check_power(s);
     /* What Kovalen cannot see yet. */
-    add(s, SEV_UNCHECKED, "Cooling", "Fans", "Fan speeds are read through ACPI, which needs "
-        "an AML interpreter (planned for v0.4).");
-    add(s, SEV_UNCHECKED, "Power", "Battery", "Charge, wear and charging state need ACPI "
-        "(planned for v0.4).");
-    add(s, SEV_UNCHECKED, "Power", "AC adapter", "Whether the charger is plugged in needs ACPI "
-        "(planned for v0.4).");
+    add(s, SEV_UNCHECKED, "Cooling", "Fans", "Fan speeds are read through the fans' ACPI "
+        "methods, which Kovalen does not call yet (K105).");
     add(s, SEV_UNCHECKED, "Chipset", "Chipset temperature", "The PCH thermal sensor has no "
         "register that is reliable without ACPI; not read.");
     if (in->log == NULL)

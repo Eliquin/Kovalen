@@ -376,6 +376,16 @@ understand all of it.
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
   pointer, PCI, AHCI (SATA), NVMe, HD Audio, network cards (Intel e1000/e1000e,
   Realtek RTL8111/8168, Intel Wi-Fi 6 AX201), ACPI power-off
+- **Battery, charger, lid and power button** (through the firmware's
+  ACPI methods, run by ACPICA; checked in QEMU, a real laptop not yet):
+  a battery icon on the panel with the charge, the time left, the
+  battery's wear and cycles; "Battery low" at 10 %, "Battery very low"
+  at 5 %, and at 2 % Kovalen saves everything and shuts down by itself.
+  Closing the lid shuts down cleanly (Settings > Power can make it do
+  nothing while you are logged in); Kovalen never sleeps. The power
+  button asks "Shut down?" first and shuts down after a minute without
+  an answer. The kernel decides all of it, so it happens even when the
+  desktop is gone. `battery` in the shell shows the same
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the
@@ -450,7 +460,7 @@ understand all of it.
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
-  `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
+  `input`, `log`, `crash`, `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network

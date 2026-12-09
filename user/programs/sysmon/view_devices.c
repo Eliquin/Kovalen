@@ -159,17 +159,15 @@ static void add_smbios(struct builder *b, const struct inventory *inv)
         extra(r, "Part number", "%s", m->part_number);
         extra(r, "Serial number", "%s", serial_text(m->serial, masked));
     }
-    if (sm->flags & HWINFO_SMBIOS_BATTERY) {
+    if (inventory_smbios_battery(inv)) {
         snprintf(name, sizeof name, "%s %s", sm->battery_manufacturer, sm->battery_name);
         r = row_add(b, "Power", name);
-        detail(r, "battery, %s; charge needs ACPI (planned for v0.4)",
-               or_dash(sm->battery_chemistry));
+        detail(r, "battery, %s (SMBIOS)", or_dash(sm->battery_chemistry));
         extra(r, "Chemistry", "%s", sm->battery_chemistry);
         if (sm->battery_design_mwh > 0)
             extra(r, "Design capacity", "%u mWh", sm->battery_design_mwh);
         if (sm->battery_design_mv > 0)
             extra(r, "Design voltage", "%u mV", sm->battery_design_mv);
-        extra(r, "Charge, wear, rate", "needs ACPI (planned for v0.4)");
     }
 }
 
@@ -430,10 +428,98 @@ static void add_other(struct builder *b, const struct inventory *inv)
             }
         }
     }
-    struct device_row *r = row_add(b, "Power", "Fans, battery charge, AC adapter");
-    detail(r, "needs ACPI (planned for v0.4)");
-    extra(r, "Why", "they are read through ACPI methods (AML); Kovalen has no AML interpreter "
-                    "yet, and the embedded controller is never guessed at");
+}
+
+static const char *battery_state_text(uint32_t state)
+{
+    switch (state) {
+    case HWINFO_POWER_STATE_DISCHARGING: return "discharging";
+    case HWINFO_POWER_STATE_CHARGING:    return "charging";
+    case HWINFO_POWER_STATE_FULL:        return "full";
+    case HWINFO_POWER_STATE_IDLE:        return "not charging";
+    default:                             return "unknown";
+    }
+}
+
+/* The batteries and the charger, as the kernel's power service read them
+ * from the firmware (_BST, _BIX/_BIF, _PSR). */
+static void add_power(struct builder *b, const struct inventory *inv)
+{
+    struct device_row *r;
+    if (!inv->power_valid) {
+        r = row_add(b, "Power", "Battery, AC adapter");
+        detail(r, "unavailable: no AML interpreter");
+        extra(r, "Why", "they are read through the firmware's ACPI methods; the interpreter "
+                        "is off (acpi=noaml) or failed to start");
+        r = row_add(b, "Power", "Fans");
+        detail(r, "not read yet (K105)");
+        return;
+    }
+    const struct hwinfo_power *p = &inv->power;
+    bool any = false;
+    for (uint32_t i = 0; i < p->battery_count && i < HWINFO_BATTERIES_MAX; i++) {
+        const struct hwinfo_battery *bat = &p->batteries[i];
+        if (!(bat->flags & HWINFO_BAT_PRESENT))
+            continue;
+        any = true;
+        char name[64];
+        strlcpy(name, "Battery", sizeof name);
+        if (bat->model[0])
+            snprintf(name, sizeof name, "%s%s%s", bat->manufacturer,
+                     bat->manufacturer[0] ? " " : "", bat->model);
+        r = row_add(b, "Power", name);
+        if (bat->percent != HWINFO_POWER_UNKNOWN)
+            detail(r, "battery, %u%%, %s", (bat->percent + 5) / 10,
+                   battery_state_text(bat->state));
+        else
+            detail(r, "battery, %s", battery_state_text(bat->state));
+        extra(r, "Firmware path", "%s", bat->path);
+        if (bat->remaining_mwh != HWINFO_POWER_UNKNOWN)
+            extra(r, "Remaining", "%u mWh", bat->remaining_mwh);
+        if (bat->full_mwh != HWINFO_POWER_UNKNOWN)
+            extra(r, "Full charge", "%u mWh", bat->full_mwh);
+        if (bat->design_mwh != HWINFO_POWER_UNKNOWN)
+            extra(r, "Design capacity", "%u mWh", bat->design_mwh);
+        if (bat->wear != HWINFO_POWER_UNKNOWN)
+            extra(r, "Wear", "%u.%u %% of the design capacity lost", bat->wear / 10,
+                  bat->wear % 10);
+        if (bat->rate_mw != HWINFO_POWER_UNKNOWN)
+            extra(r, "Rate", "%u mW", bat->rate_mw);
+        if (bat->minutes != HWINFO_POWER_UNKNOWN)
+            extra(r, bat->state == HWINFO_POWER_STATE_CHARGING ? "Time to full" : "Time left",
+                  "%u h %02u min", bat->minutes / 60, bat->minutes % 60);
+        if (bat->voltage_mv != HWINFO_POWER_UNKNOWN)
+            extra(r, "Voltage", "%u mV (design %u mV)", bat->voltage_mv,
+                  bat->design_voltage_mv != HWINFO_POWER_UNKNOWN ? bat->design_voltage_mv : 0);
+        if (bat->cycles != HWINFO_POWER_UNKNOWN)
+            extra(r, "Cycles", "%u", bat->cycles);
+        if (bat->warning_mwh != HWINFO_POWER_UNKNOWN && bat->low_mwh != HWINFO_POWER_UNKNOWN)
+            extra(r, "Firmware levels", "warning %u mWh, low %u mWh", bat->warning_mwh,
+                  bat->low_mwh);
+        extra(r, "Technology", "%s", bat->technology);
+        extra(r, "Serial number", "%s",
+              serial_text(bat->serial, (p->h.flags & HWINFO_FLAG_MASKED) != 0));
+        extra(r, "Reported as", "%s%s%s%s",
+              (bat->flags & HWINFO_BAT_BIX) ? "_BIX" : (bat->flags & HWINFO_BAT_BIF) ? "_BIF" : "?",
+              (bat->flags & HWINFO_BAT_UNIT_MA) ? ", mA/mAh" : ", mW/mWh",
+              (bat->flags & HWINFO_BAT_CRITICAL) ? ", CRITICAL" : "",
+              (bat->flags & HWINFO_BAT_READ_FAILED) ? ", last read failed" : "");
+    }
+    if (p->flags & HWINFO_POWER_AC_PRESENT) {
+        r = row_add(b, "Power", "AC adapter");
+        detail(r, (p->flags & HWINFO_POWER_AC_ONLINE) ? "plugged in" : "not plugged in");
+    }
+    if (p->flags & HWINFO_POWER_LID_PRESENT) {
+        r = row_add(b, "Power", "Lid");
+        detail(r, "%s; closing it %s", (p->flags & HWINFO_POWER_LID_OPEN) ? "open" : "closed",
+               p->lid_action == HWINFO_LID_NOTHING ? "does nothing" : "shuts down");
+    }
+    if (!any && !(p->flags & HWINFO_POWER_AC_PRESENT)) {
+        r = row_add(b, "Power", "Battery");
+        detail(r, "none (a desktop, or a virtual machine)");
+    }
+    r = row_add(b, "Power", "Fans");
+    detail(r, "not read yet (K105)");
 }
 
 size_t devices_build(const struct inventory *inv, struct device_row *rows, size_t max)
@@ -445,6 +531,7 @@ size_t devices_build(const struct inventory *inv, struct device_row *rows, size_
     add_cpu(&b, inv);
     add_storage(&b, inv);
     add_other(&b, inv);
+    add_power(&b, inv);
     add_usb(&b, inv);
     add_pci(&b, inv);
     return b.count;
@@ -661,7 +748,8 @@ void devices_draw(struct gfx_surface *s, const struct layout *l)
                                                             detail_w, ROW_H - 2),
                              row->detail, GFX_ALIGN_LEFT,
                              strncmp(row->detail, "unavailable", 11) == 0 ||
-                             strncmp(row->detail, "needs ACPI", 10) == 0 ? COLOR_NONE
+                             strncmp(row->detail, "needs ACPI", 10) == 0 ||
+                             strncmp(row->detail, "not read yet", 12) == 0 ? COLOR_NONE
                              : LOOK_TEXT_2);
     }
     if (shown_count == 0)

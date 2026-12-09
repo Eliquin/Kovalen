@@ -467,9 +467,9 @@ Desktop:
 - ACPI support.
   <sub>✅ Tables yes, AML yes: ACPICA 20260930 (vendored unchanged), with Kovalen's OS layer, SCI/GPE and Notify handling, an embedded-controller driver (ECDT or PNP0C09, polled, no burst mode), `_OSI` answered as Linux does, power-off through `\_S5_`. Hard limits on loops and waits; AML errors are logged, never a panic; `acpi=noaml` turns it off. Root's `acpi` command shows the namespace, evaluates a short read-only list of methods and the recent events. No sleep methods are ever run.</sub>
 - Battery monitoring.
-  <sub>🟡 AML runs and `acpi eval \_SB...BAT0._BST` reads it; the battery service, tray icon and warnings are step B.</sub>
+  <sub>✅ in QEMU (the KTEST SSDT's battery behind a simulated EC); the Legion is not checked yet. The kernel's power service ("acpi power") reads `_BST` and `_BIX` (or `_BIF`) of every PNP0C0A battery: charge, charging or not, time left, design and full capacity, wear, cycles; mW and mA units, unknown values, a rate of 0. Read again on Notify 0x80/0x81, EC queries and a poll (30 s on battery, 2 min otherwise). Warnings at 10 % and 5 %, a clean shutdown at 2 % (or the firmware's critical level), decided in the kernel, so killing the desktop stops none of it. A tray icon and flyout, the System Monitor's values and Diagnostics row, Settings > Power, the `battery` command.</sub>
 - AC adapter detection.
-  <sub>🟡 `_PSR` readable and its Notify received; the service is step B.</sub>
+  <sub>✅ in QEMU: `_PSR` of every ACPI0003, read again on its Notify; plugging in cancels the low-battery warnings. The Legion is not checked yet.</sub>
 - CPU frequency scaling.
   <sub>⬜ The firmware's settings; Kovalen only reads the clock.</sub>
 - CPU idle states.
@@ -489,12 +489,12 @@ Desktop:
 - Screen brightness *(added)*.
   <sub>🟡 A software brightness slider; the real backlight needs ACPI or a GPU driver.</sub>
 - The lid *(added)*.
-  <sub>🟡 `_LID` readable and its Notify received; shutting down when it closes (owner's decision) is step B.</sub>
+  <sub>✅ in QEMU: closing it shuts Kovalen down cleanly when it is still closed 2 s after the Notify, by the same path as `shutdown`; Settings > Power can choose "Do nothing" for the person logged in. It never sleeps. The Legion is not checked yet.</sub>
 
 > This is the next big area after the Foundation stage: a laptop OS that
 > only works while plugged in isn't finished. Order (PLAN.md, "Next
-> steps"): ACPICA (AML, step A: done), the battery, AC, lid and
-> backlight (step B), then idle states, frequency and power profiles;
+> steps"): ACPICA (AML, step A: done), the battery, AC and lid (step
+> B: done in QEMU, the Legion pending), the backlight, then idle states, frequency and power profiles;
 > installing apps after that.
 
 ## L. System diagnostics and reliability

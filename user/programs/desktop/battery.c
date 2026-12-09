@@ -1,0 +1,425 @@
+/*
+ * battery.c - the battery, the charger, the lid and the power button, as
+ * the desktop shows them.
+ *
+ * The kernel decides; the desktop only shows. Once a second it asks the
+ * kernel's power service how things are (SYS_HWINFO's HWINFO_POWER, see
+ * abi/hwinfo.h "power"); `generation` tells at a glance whether anything
+ * changed, as with the network icon. The kernel makes every decision
+ * itself - warn at 10 % and 5 %, shut down at 2 %, the lid, the power
+ * button's minute - so killing the desktop stops none of them.
+ *
+ * THE PANEL
+ * With a battery, an icon left of the network: an outline filled to the
+ * charge (red at 10 % and below), with a lightning bolt while the charger
+ * is plugged in. No battery (a desktop PC, QEMU without the test tables):
+ * no icon. A click opens a flyout: the charge, the state and the time
+ * left, the charger, the battery's health (wear, cycles), what closing
+ * the lid does, and "Power settings..." (Settings > Power).
+ *
+ * LOW BATTERY
+ * `warning_sequence` rises each time the kernel warns or takes a warning
+ * back (the charger plugged in). Then:
+ *   LOW       a notification "Battery low (10%)" - "Plug in the charger."
+ *   VERY_LOW  a notification and a message box that stays until the
+ *             charger is plugged in: "Battery very low. Kovalen will shut
+ *             down at 2%."
+ *   EMPTY     a notification (the kernel is already shutting down; its
+ *             shutdown screen says "Battery empty: shutting down...").
+ *   NONE      the message box goes.
+ *
+ * THE POWER BUTTON
+ * When the button was pressed the kernel says ASKING and counts down
+ * (`button_seconds`). The desktop tells it the question is on the screen
+ * (POWER_POLICY_BUTTON_SHOWN) - without that it shuts down after 3 s,
+ * which is what happens on the console, at the login screen, or here
+ * while the screen is locked (the person at a locked screen can't answer:
+ * the button means "off" then). The dialog offers Shut down, Restart and
+ * Cancel; Cancel tells the kernel (POWER_POLICY_BUTTON_CANCEL).
+ *
+ * THE LID
+ * [power] lid in desktop.conf: shutdown (the default) or nothing. The
+ * desktop hands it to the kernel at the start and whenever it changes
+ * (POWER_POLICY_LID); the kernel forgets it when this person logs out.
+ */
+#include "desktop.h"
+
+#define POLL_MS         1000
+#define FLYOUT_W        300
+#define ROW             22
+
+static struct {
+    bool                known;
+    struct hwinfo_power p;
+    uint64_t            next_poll;
+    uint64_t            seen_warning;   /* warning_sequence handled        */
+    uint64_t            seen_button;    /* button_sequence answered        */
+    uint32_t            kept_box;       /* the "very low" message box      */
+    uint32_t            lid_sent;       /* HWINFO_LID_* handed over, +1    */
+    struct gfx_rect     settings_link;  /* in the flyout                   */
+    bool                link_hover;
+} bt;
+
+static struct gfx_rect P;               /* the flyout                      */
+
+static bool percent_known(uint32_t tenths)
+{
+    return tenths != HWINFO_POWER_UNKNOWN && tenths <= 1000;
+}
+
+static bool on_ac(void)
+{
+    return (bt.p.flags & HWINFO_POWER_AC_ONLINE) != 0;
+}
+
+bool battery_icon_shown(void)
+{
+    if (!bt.known || !(bt.p.flags & HWINFO_POWER_SERVICE))
+        return false;
+    for (uint32_t i = 0; i < bt.p.battery_count && i < HWINFO_BATTERIES_MAX; i++)
+        if (bt.p.batteries[i].flags & HWINFO_BAT_PRESENT)
+            return true;
+    return false;
+}
+
+static void format_minutes(char *out, size_t size, uint32_t minutes)
+{
+    if (minutes == HWINFO_POWER_UNKNOWN)
+        strlcpy(out, "", size);
+    else if (minutes < 60)
+        snprintf(out, size, "%u min", minutes);
+    else
+        snprintf(out, size, "%u h %02u min", minutes / 60, minutes % 60);
+}
+
+static const char *state_name(uint32_t state)
+{
+    switch (state) {
+    case HWINFO_POWER_STATE_DISCHARGING: return "On battery";
+    case HWINFO_POWER_STATE_CHARGING:    return "Charging";
+    case HWINFO_POWER_STATE_FULL:        return "Fully charged";
+    case HWINFO_POWER_STATE_IDLE:        return "Plugged in, not charging";
+    default:                             return "No battery";
+    }
+}
+
+/* "80% - 2 h 05 min left" and the like. */
+static void summary(char *out, size_t size)
+{
+    char time[24];
+    format_minutes(time, sizeof time, bt.p.minutes);
+    if (!percent_known(bt.p.percent)) {
+        strlcpy(out, state_name(bt.p.state), size);
+        return;
+    }
+    unsigned pc = (bt.p.percent + 5) / 10;
+    if (bt.p.state == HWINFO_POWER_STATE_DISCHARGING && time[0])
+        snprintf(out, size, "%u%% - %s left", pc, time);
+    else if (bt.p.state == HWINFO_POWER_STATE_CHARGING && time[0])
+        snprintf(out, size, "%u%% - full in %s", pc, time);
+    else
+        snprintf(out, size, "%u%% - %s", pc, state_name(bt.p.state));
+}
+
+/* A battery lying down, filled to the charge; a bolt on AC. */
+void draw_battery_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    int32_t x = (int32_t)cx - 10, y = (int32_t)cy - 6;
+    gfx_draw_round_rect(s, gfx_rect_make(x, y, 19, 12), 2, 1, color);
+    gfx_fill_rect(s, gfx_rect_make(x + 19, y + 4, 2, 4), color);
+    uint32_t pc = percent_known(bt.p.percent) ? bt.p.percent : 0;
+    bool low = percent_known(bt.p.percent) && pc <= 100 && !on_ac();
+    int32_t fill = (int32_t)((pc * 15u + 999u) / 1000u);
+    if (fill < 1 && percent_known(bt.p.percent))
+        fill = 1;
+    if (fill > 15)
+        fill = 15;
+    if (fill > 0)
+        gfx_fill_rect(s, gfx_rect_make(x + 2, y + 2, fill, 8),
+                      low ? gfx_rgb(0xFF, 0x5A, 0x4A) : color);
+    if (on_ac()) {
+        /* A small bolt over the right end, outlined in the panel's dark. */
+        uint32_t dark = gfx_rgb(0x20, 0x20, 0x20);
+        float bx = cx + 1.0f, by = cy;
+        gfx_draw_line_smooth(s, bx + 2.0f, by - 7.0f, bx - 2.0f, by + 0.5f, 3.2f, dark);
+        gfx_draw_line_smooth(s, bx - 2.0f, by + 0.5f, bx + 2.0f, by - 0.5f, 3.2f, dark);
+        gfx_draw_line_smooth(s, bx + 2.0f, by - 0.5f, bx - 2.0f, by + 7.0f, 3.2f, dark);
+        uint32_t bolt = gfx_rgb(0xFF, 0xD4, 0x4A);
+        gfx_draw_line_smooth(s, bx + 2.0f, by - 7.0f, bx - 2.0f, by + 0.5f, 1.6f, bolt);
+        gfx_draw_line_smooth(s, bx - 2.0f, by + 0.5f, bx + 2.0f, by - 0.5f, 1.6f, bolt);
+        gfx_draw_line_smooth(s, bx + 2.0f, by - 0.5f, bx - 2.0f, by + 7.0f, 1.6f, bolt);
+    }
+}
+
+/* --------------------------------------------------------- the flyout -- */
+
+static void separator(struct gfx_surface *s, int32_t *y)
+{
+    if (s != NULL)
+        gfx_draw_hline(s, P.x + 14, *y + 4, P.w - 28, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+    *y += 10;
+}
+
+static void row(struct gfx_surface *s, int32_t *y, const char *label, const char *value)
+{
+    if (s != NULL) {
+        gfx_draw_text_in(s, desktop.font, gfx_rect_make(P.x + 18, *y, 110, ROW), label,
+                         GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
+        gfx_draw_text_in(s, desktop.font, gfx_rect_make(P.x + 128, *y, P.w - 146, ROW), value,
+                         GFX_ALIGN_LEFT, FLAT_TEXT);
+    }
+    *y += ROW;
+}
+
+static int32_t layout(struct gfx_surface *s)
+{
+    char text[64];
+    if (s != NULL) {
+        draw_popup_shadow(s, P, 10);
+        draw_flyout(s, P, 10);
+        draw_battery_glyph(s, (float)P.x + 28.0f, (float)P.y + 26.0f, FLAT_TEXT);
+        gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(P.x + 48, P.y + 10, 220, 20),
+                         "Battery", GFX_ALIGN_LEFT, FLAT_TEXT);
+        summary(text, sizeof text);
+        bool low = percent_known(bt.p.percent) && bt.p.percent <= 100 && !on_ac();
+        gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(P.x + 48, P.y + 28, 240, 16), text,
+                         GFX_ALIGN_LEFT, low ? gfx_rgb(0xFF, 0x7A, 0x6A) : FLAT_TEXT_DIM);
+    }
+    int32_t y = P.y + 52;
+    row(s, &y, "State", state_name(bt.p.state));
+    if (bt.p.flags & HWINFO_POWER_AC_PRESENT)
+        row(s, &y, "Charger", on_ac() ? "Plugged in" : "Not plugged in");
+    char time[24];
+    format_minutes(time, sizeof time, bt.p.minutes);
+    if (time[0])
+        row(s, &y, bt.p.state == HWINFO_POWER_STATE_CHARGING ? "Full in" : "Time left", time);
+    for (uint32_t i = 0; i < bt.p.battery_count && i < HWINFO_BATTERIES_MAX; i++) {
+        const struct hwinfo_battery *b = &bt.p.batteries[i];
+        if (!(b->flags & HWINFO_BAT_PRESENT))
+            continue;
+        separator(s, &y);
+        if (bt.p.battery_count > 1) {
+            char label[16];
+            snprintf(label, sizeof label, "Battery %u", i + 1);
+            if (percent_known(b->percent))
+                snprintf(text, sizeof text, "%u%%", (b->percent + 5) / 10);
+            else
+                strlcpy(text, "-", sizeof text);
+            row(s, &y, label, text);
+        }
+        if (b->wear != HWINFO_POWER_UNKNOWN) {
+            unsigned health = b->wear >= 1000 ? 0 : (1000 - b->wear + 5) / 10;
+            snprintf(text, sizeof text, "%u%% of new%s", health,
+                     b->wear > 400 ? " (worn)" : "");
+            row(s, &y, "Health", text);
+        }
+        if (b->full_mwh != HWINFO_POWER_UNKNOWN && b->design_mwh != HWINFO_POWER_UNKNOWN) {
+            snprintf(text, sizeof text, "%u.%u / %u.%u Wh", b->full_mwh / 1000,
+                     (b->full_mwh % 1000) / 100, b->design_mwh / 1000,
+                     (b->design_mwh % 1000) / 100);
+            row(s, &y, "Capacity", text);
+        }
+        if (b->cycles != HWINFO_POWER_UNKNOWN && b->cycles != 0) {
+            snprintf(text, sizeof text, "%u", b->cycles);
+            row(s, &y, "Cycles", text);
+        }
+        if (b->model[0]) {
+            snprintf(text, sizeof text, "%s%s%s", b->manufacturer,
+                     b->manufacturer[0] ? " " : "", b->model);
+            row(s, &y, "Model", text);
+        }
+        if (b->flags & HWINFO_BAT_CRITICAL)
+            row(s, &y, "Warning", "The firmware says: critical");
+    }
+    separator(s, &y);
+    if (bt.p.flags & HWINFO_POWER_LID_PRESENT)
+        row(s, &y, "Closing the lid",
+            bt.p.lid_action == HWINFO_LID_NOTHING ? "Does nothing" : "Shuts down");
+    bt.settings_link = gfx_rect_make(P.x + 18, y + 2, 140, ROW);
+    if (s != NULL)
+        gfx_draw_text_in(s, desktop.font, bt.settings_link, "Power settings...",
+                         GFX_ALIGN_LEFT, bt.link_hover ? FLAT_TEXT : FLAT_ACCENT);
+    y += ROW + 4;
+    return y - P.y + 8;
+}
+
+static void battery_flyout_draw(struct gfx_surface *s)
+{
+    P = popup.rect;
+    layout(s);
+}
+
+static void flyout_refresh(void)
+{
+    if (popup.kind != POPUP_BATTERY)
+        return;
+    damage(popup.rect);
+    P = popup.rect;
+    int32_t h = layout(NULL);
+    if (h != popup.rect.h) {
+        popup_resize(gfx_rect_make(popup.rect.x, popup.rect.y, popup.rect.w, h));
+        P = popup.rect;
+        layout(NULL);
+    }
+    damage(popup.rect);
+}
+
+static bool battery_flyout_pointer(const struct input_event *e)
+{
+    bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    bool over = gfx_rect_contains(bt.settings_link, e->x, e->y);
+    if (over != bt.link_hover) {
+        bt.link_hover = over;
+        damage(popup.rect);
+    }
+    if (up && over) {
+        popup_close();
+        if (program_launch("settings power") < 0)
+            notify("Can't open Settings", "Settings didn't start.", "info");
+    }
+    return true;
+}
+
+static bool battery_flyout_key(const struct input_event *e)
+{
+    if (e->action != KEY_ACTION_RELEASE && e->key == KEY_ESCAPE)
+        popup_close();
+    return true;
+}
+
+static void battery_flyout_closed(void)
+{
+    bt.link_hover = false;
+    damage(bar_rect());
+}
+
+void battery_flyout_toggle(struct gfx_rect anchor)
+{
+    if (popup.kind == POPUP_BATTERY) {
+        popup_close();
+        return;
+    }
+    bt.next_poll = 0;
+    int32_t x = anchor.x + anchor.w / 2 - FLYOUT_W / 2;
+    if (x + FLYOUT_W > desktop.width - 4)
+        x = desktop.width - 4 - FLYOUT_W;
+    if (x < 4)
+        x = 4;
+    P = gfx_rect_make(x, desktop.work.y + 4, FLYOUT_W, 100);
+    P.h = layout(NULL);
+    struct popup p = {
+        .kind = POPUP_BATTERY,
+        .rect = P,
+        .draw = battery_flyout_draw,
+        .pointer = battery_flyout_pointer,
+        .key = battery_flyout_key,
+        .closed = battery_flyout_closed,
+    };
+    popup_open(&p);
+    damage(bar_rect());
+}
+
+/* ------------------------------------------------- warnings, the button -- */
+
+static void warning_changed(void)
+{
+    char body[96];
+    switch (bt.p.warning) {
+    case HWINFO_POWER_WARN_LOW:
+        snprintf(body, sizeof body, "Battery low (%u%%). Plug in the charger.", bt.p.warn_low);
+        notify("Battery low", body, "battery");
+        break;
+    case HWINFO_POWER_WARN_VERY_LOW:
+        snprintf(body, sizeof body, "Kovalen will shut down at %u%%. Plug in the charger now.",
+                 bt.p.shutdown_at);
+        notify("Battery very low", body, "battery");
+        if (bt.kept_box != 0 && window_find(bt.kept_box) == NULL)
+            bt.kept_box = 0;            /* closed with OK meanwhile */
+        if (bt.kept_box == 0) {
+            snprintf(body, sizeof body,
+                     "Battery very low. Kovalen will shut down at %u%%. Plug in the charger.",
+                     bt.p.shutdown_at);
+            bt.kept_box = message_box_kept("Battery very low", body, "battery");
+        }
+        break;
+    case HWINFO_POWER_WARN_EMPTY:
+        notify("Battery empty", "Shutting down...", "battery");
+        break;
+    default:                            /* taken back: the charger */
+        dialog_close_id(bt.kept_box);
+        bt.kept_box = 0;
+        break;
+    }
+}
+
+static void button_tick(void)
+{
+    if (bt.p.button != HWINFO_POWER_BUTTON_ASKING) {
+        if (power_question_open())
+            power_question_close();
+        return;
+    }
+    /* A locked screen can't answer: say nothing, and the kernel shuts
+     * down after a few seconds, as the button asked. */
+    if (lock_requested())
+        return;
+    if (bt.p.button_sequence != bt.seen_button) {
+        /* A new press: show the question, and tell the kernel it is up. */
+        bt.seen_button = bt.p.button_sequence;
+        power_question_show(bt.p.button_seconds);
+        power_policy(POWER_POLICY_BUTTON_SHOWN, 0);
+    } else if (power_question_open()) {
+        power_question_show(bt.p.button_seconds);   /* the countdown */
+    }
+}
+
+void battery_settings_changed(void)
+{
+    const char *lid = settings_get_string(desktop.settings, "power", "lid", "shutdown");
+    uint32_t want = strcmp(lid, "nothing") == 0 ? HWINFO_LID_NOTHING : HWINFO_LID_SHUT_DOWN;
+    if (bt.lid_sent == want + 1)
+        return;
+    int err = power_policy(POWER_POLICY_LID, want);
+    if (err == 0 || err == -ENODEV || err == -ENOSYS || err == -EINVAL)
+        bt.lid_sent = want + 1;         /* done, or nothing to tell */
+    else
+        printf("desktop: can't hand over the lid setting: %s\n", error_name(err));
+}
+
+uint64_t battery_tick(void)
+{
+    if (desktop.now < bt.next_poll)
+        return bt.next_poll - desktop.now;
+    bt.next_poll = desktop.now + POLL_MS;
+    if (bt.lid_sent == 0)
+        battery_settings_changed();
+    struct hwinfo_power now;
+    if (power_status(&now) < 0)
+        return POLL_MS;                 /* an old kernel */
+    bool first = !bt.known;
+    bool changed = first || now.generation != bt.p.generation;
+    bool shown_before = battery_icon_shown();
+    bt.p = now;
+    bt.known = true;
+    if (changed) {
+        if (battery_icon_shown() != shown_before)
+            panel_settings_changed();   /* the icons move */
+        damage(bar_rect());
+        flyout_refresh();
+    }
+    if (first) {
+        bt.seen_button = now.button_sequence;
+        bt.seen_warning = now.warning_sequence;
+        /* Logged in at 4 %: say so now. */
+        if (now.warning == HWINFO_POWER_WARN_LOW || now.warning == HWINFO_POWER_WARN_VERY_LOW)
+            warning_changed();
+        /* A press older than this desktop still waiting: answer it. */
+        if (now.button == HWINFO_POWER_BUTTON_ASKING)
+            bt.seen_button = now.button_sequence - 1;
+    } else if (now.warning_sequence != bt.seen_warning) {
+        bt.seen_warning = now.warning_sequence;
+        warning_changed();
+    }
+    button_tick();
+    return POLL_MS;
+}

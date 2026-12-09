@@ -678,6 +678,14 @@ test-scrollback: build/kovalen-console.iso | $(if $(filter test,$(MAKECMDGOALS))
 	tests/scrollback-test.sh build/kovalen-console.iso
 test: test-scrollback
 .PHONY: test-scrollback
+
+# K step B's end-to-end check (tests/battery-test.sh): with the KTEST SSDT
+# the battery is run down from a Terminal (`battery simulate`): the tray
+# icon, the warnings, and at 2 % a clean shutdown by the kernel itself.
+test-battery: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-scrollback)
+	tests/battery-test.sh
+test: test-battery
+.PHONY: test-battery
 .PHONY: test-hw-faults
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds

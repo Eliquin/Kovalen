@@ -214,6 +214,21 @@ def info(path):
     finish(img, path)
 
 
+def battery(path):
+    """The low-battery warning: a battery lying down, almost empty (red)."""
+    img = canvas()
+    d = ImageDraw.Draw(img)
+    body = [s(4), s(13), s(40), s(35)]
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle(body, radius=s(4), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (250, 250, 252, 255),
+                                                 (205, 210, 218, 255)), shape))
+    d.rounded_rectangle(body, radius=s(4), outline=(60, 66, 78, 255), width=s(2))
+    d.rounded_rectangle([s(40), s(19), s(45), s(29)], radius=s(1.5), fill=(60, 66, 78, 255))
+    d.rounded_rectangle([s(8), s(17), s(14), s(31)], radius=s(1.5), fill=(220, 50, 40, 255))
+    finish(img, path)
+
+
 def user(path):
     """The Start menu's account picture: a person on a sky background."""
     img = canvas()
@@ -628,6 +643,7 @@ def main():
     shapes(f"{out}/shapes.bmp")
     run_box(f"{out}/run.bmp")
     info(f"{out}/info.bmp")
+    battery(f"{out}/battery.bmp")
     user(f"{out}/user.bmp")
     pictures(f"{out}/pictures.bmp")
     notepad(f"{out}/notepad.bmp")
