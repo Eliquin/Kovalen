@@ -47,6 +47,7 @@
 #include "shell/hw_cmds.h"
 #include "shell/acpi_cmds.h"
 #include "shell/battery_cmds.h"
+#include "shell/sensors_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -635,7 +636,8 @@ static const struct command commands[] = {
       "; 'firewall allow tcp 80', 'firewall on|off', 'firewall ping on|off'" },
     /* CAT_DEVICES */
     { "hw",       cmd_hw,       CAT_DEVICES,  0,
-      "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw disks' (health), 'hw all'",
+      "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw disks' (health), "
+      "'hw thermal', 'hw power', 'hw firmware', 'hw all'",
       NULL },
     { "volume",   cmd_volume,   CAT_DEVICES,  0,
       "sound: 'volume 70', 'volume mute'; per program: 'volume apps', 'volume app music 40'",
@@ -652,6 +654,8 @@ static const struct command commands[] = {
     /* CAT_POWER */
     { "battery",  cmd_battery,  CAT_POWER,    0,
       "the battery, the charger and the lid: charge, time left, wear, cycles", NULL },
+    { "sensors",  cmd_sensors,  CAT_POWER,    0,
+      "every temperature: the firmware's sensors (ACPI), the processor's; the fans", NULL },
     { "reboot",   cmd_reboot,   CAT_POWER,    0,
       "save everything and restart the computer", NULL },
     { "shutdown", cmd_shutdown, CAT_POWER,    0,

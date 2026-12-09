@@ -1,0 +1,68 @@
+/*
+ * thermal.h - the firmware's temperature sensors, and the read-only
+ * firmware view (HWINFO_THERMAL and HWINFO_FIRMWARE, abi/hwinfo.h).
+ *
+ * WHAT IT READS (through the firmware's AML, aml.h; methods of the
+ * read-only list only, acpi_aml_eval_safe)
+ *   - every ACPI thermal zone (ThermalZone objects): _TMP, _CRT, _STR;
+ *   - every present Intel DPTF sensor (INT3403, and the newer platforms'
+ *     INTC1043/INTC1046/INTC1062/INTC10A1 of the same driver): _TMP,
+ *     _STR. The Legion 5 15IMH6 has seven (\_SB.PCI0.LPCB.EC0.SEN1-SEN7)
+ *     and no thermal zone: its EC runs the fans by itself;
+ *   - the first display with a backlight (_BCL): its levels once, _BQC
+ *     with the temperatures (at most every 10 s);
+ *   - the device list `acpi devices` prints, once after boot and every
+ *     10 minutes (it runs _STA).
+ * A _TMP answer is validated (HWINFO_THERMAL_MIN_DK..MAX_DK: -50 to
+ * 125 C); 0 or anything outside is "not read" (BAD_VALUE), never shown as
+ * a temperature. A _TMP that fails is retried later and later (2 s, 4 s,
+ * ... up to a minute), so a broken one costs one log line a minute.
+ *
+ * WHEN (a kernel thread, "acpi thermal", beside the power service's)
+ *   every HWINFO_THERMAL_POLL_MS (2 s). Programs read the kept answer:
+ *   thermal_read and thermal_firmware_read only copy, under a spinlock -
+ *   no AML ever runs in a system call.
+ *
+ * NEVER WRITTEN: no trip point (_SCP, _PSV), no fan (_FSL, _ON), no
+ * backlight (_BCM), no MSR. Kovalen only reads.
+ */
+#ifndef DRIVERS_ACPI_THERMAL_H
+#define DRIVERS_ACPI_THERMAL_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "abi/hwinfo.h"
+
+#define THERMAL_RETRY_MAX_MS    60000   /* a failing _TMP: at most this long apart */
+#define THERMAL_DEVICES_EVERY_MS 600000 /* the device list again                   */
+#define THERMAL_BQC_EVERY_MS    10000   /* the backlight's level again             */
+
+/* Find the sensors and the backlight, read once, start the thread
+ * (battery_start's caller, AML running). */
+void thermal_start(void);
+bool thermal_running(void);
+
+/* HWINFO_THERMAL: the kept answer. */
+void thermal_read(struct hwinfo_thermal *out);
+/* HWINFO_FIRMWARE: the interpreter's counts and the events now, the
+ * device list and the backlight as last read. */
+void thermal_firmware_read(struct hwinfo_firmware *out);
+
+/* Is this _TMP answer (tenths of a kelvin) a temperature? (pure) */
+bool thermal_value_ok(uint64_t decikelvin);
+/* An _STR answer (a Unicode buffer, as ACPI says, or a string) as
+ * printable ASCII in `out`; false if there is nothing printable. (pure) */
+bool thermal_name_from_str(const uint8_t *bytes, size_t length, bool is_string, char *out,
+                           size_t size);
+
+/* ---- for the KTESTs ---------------------------------------------------------- */
+
+/* Hold the thread (no AML from it); false lets it run again. */
+void thermal_test_hold(bool hold);
+/* One pass now, in the calling thread, ignoring the retry delays. */
+void thermal_test_refresh(void);
+/* The sensor with this path in the kept answer; false if there is none. */
+bool thermal_test_sensor(const char *path, struct hwinfo_thermal_sensor *out);
+
+#endif

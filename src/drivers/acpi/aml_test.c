@@ -146,7 +146,7 @@ KTEST(aml_eval_allows_only_the_read_only_list)
         "\\_SB.KBAT._STA", "\\_SB.KBAT._BST", "\\_SB.KBAT._BIF", "\\_SB.KBAT._BIX",
         "\\_SB.KAC0._PSR", "\\_SB.KLID._LID", "\\_SB.GFX0.LCD0._BCL", "\\_SB.GFX0.LCD0._BQC",
         "\\_TZ.TZ00._TMP", "\\_SB.KAC0._HID", "\\_SB.KBAT._UID", "\\_SB.PCI0._ADR",
-        "\\_SB.PCI0._CRS", "_STA", "^_STA",
+        "\\_SB.PCI0._CRS", "_STA", "^_STA", "\\_SB.KTS1._STR", "\\_TZ.KTZ0._CRT",
     };
     for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
         KCHECK(acpi_aml_eval_allowed(allowed[i]));
@@ -154,6 +154,7 @@ KTEST(aml_eval_allows_only_the_read_only_list)
         "\\_SB.KTST.SPIN", "\\_SB.KTST.NTFY", "\\_SB.KTST.WLID", "\\_PTS", "\\_WAK",
         "\\_SB.KEC0._REG", "\\_SB.KEC0._Q50", "\\_TZ.FAN0._ON_", "\\_SB.KBAT.X_BST",
         "\\_SB.KBAT._BSTX", "\\_SB.KBAT._bst", "", "\\", "_ST", "\\_S5_", "\\_SB.KTST._PS3",
+        "\\_SB.KTST.STMP", "\\_TZ.KTZ0._SCP", "\\_TZ.KTZ0._PSV", "\\_SB.KGFX.KLCD._BCM",
     };
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
         KCHECK(!acpi_aml_eval_allowed(refused[i]));

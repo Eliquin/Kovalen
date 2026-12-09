@@ -11,9 +11,18 @@
  *   \_SB.KBAT   a battery (PNP0C0A): _STA, _BIF, _BIX, _BST
  *   \_SB.KAC0   an AC adapter (ACPI0003): _PSR
  *   \_SB.KLID   a lid (PNP0C0D): _LID
+ *   \_SB.KTS1   an Intel DPTF temperature sensor (INT3403) with a name
+ *               (_STR): its _TMP answers what the tests set (KTST.STMP),
+ *               or fails (a division by zero) when they ask it to
+ *   \_SB.KTS2   another INT3403 without a _TMP (a charger participant)
+ *   \_TZ.KTZ0   an ACPI thermal zone: _TMP 45.0 C, _CRT 100.0 C
+ *   \_SB.KGFX.KLCD  a display with a backlight: _BCL (AC 80, battery 50,
+ *               levels 0-100 by 10), _BQC (KTST.BQCV)
+ *               (src/drivers/acpi/thermal.c reads these four, read only)
  *   \_SB.KTST   helpers: NTFY (Notify a device on request), WLID (AML
  *               writing an EC register), SPIN (a loop that never ends:
- *               the loop limit must stop it)
+ *               the loop limit must stop it), STMP (KTS1's temperature
+ *               and whether its _TMP fails)
  *
  * The battery, adapter and lid read the EC's registers once the EC is
  * there (ECON), else the defaults below: so a test changes what they
@@ -205,9 +214,74 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
             }
         }
 
+        Device (KTS1)
+        {
+            Name (_HID, "INT3403")
+            Name (_UID, One)
+            Name (PTYP, 0x03)
+            Name (_STR, Unicode ("Test CPU sensor"))
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            Method (_TMP, 0, NotSerialized)
+            {
+                If (\_SB.KTST.TFAL)
+                {
+                    Local1 = Zero
+                    Local0 = (One / Local1)     /* fails: AE_AML_DIVIDE_BY_ZERO */
+                    Return (Local0)
+                }
+
+                Return (\_SB.KTST.TMPV)
+            }
+        }
+
+        Device (KTS2)
+        {
+            Name (_HID, "INT3403")
+            Name (_UID, 0x02)
+            Name (PTYP, 0x0B)
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+        }
+
+        Device (KGFX)
+        {
+            Name (_HID, "KOV0002")
+            Device (KLCD)
+            {
+                Name (_ADR, 0x0400)
+                Method (_BCL, 0, NotSerialized)
+                {
+                    Return (Package (0x0D)
+                    {
+                        80, 50, Zero, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100
+                    })
+                }
+
+                Method (_BQC, 0, NotSerialized)
+                {
+                    Return (\_SB.KTST.BQCV)
+                }
+            }
+        }
+
         Device (KTST)
         {
             Name (_HID, "KOV0001")
+            Name (TMPV, 0x0C3C)         /* KTS1's _TMP: 40.0 C, as the Legion's SEN1 */
+            Name (TFAL, Zero)           /* 1: KTS1's _TMP fails */
+            Name (BQCV, 70)             /* the backlight's level now */
+            Method (STMP, 2, NotSerialized)
+            {
+                TMPV = Arg0
+                TFAL = Arg1
+            }
+
             Method (NTFY, 2, NotSerialized)
             {
                 If ((Arg0 == One))
@@ -239,6 +313,22 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
                 }
 
                 Return (Local0)
+            }
+        }
+    }
+
+    Scope (\_TZ)
+    {
+        ThermalZone (KTZ0)
+        {
+            Method (_TMP, 0, NotSerialized)
+            {
+                Return (0x0C6E)         /* 3182: 45.0 C */
+            }
+
+            Method (_CRT, 0, NotSerialized)
+            {
+                Return (0x0E94)         /* 3732: 100.0 C */
             }
         }
     }

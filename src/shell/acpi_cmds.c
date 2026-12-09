@@ -8,7 +8,7 @@
  *   acpi tree [PATH]   the namespace below PATH (all of it without one)
  *   acpi eval PATH     evaluate one read-only method of a fixed list
  *                      (_STA _BST _BIF _BIX _PSR _LID _BCL _BQC _TMP _HID
- *                      _UID _ADR _CRS), e.g. 'acpi eval \_SB.BAT0._BST'
+ *                      _UID _ADR _CRS _STR _CRT), e.g. 'acpi eval \_SB.BAT0._BST'
  *   acpi devices       the devices worth knowing about (battery, charger,
  *                      lid, buttons, EC, fans, thermal zones, backlight)
  *                      with their paths
@@ -78,7 +78,7 @@ static void usage(void)
             "  acpi               the AML interpreter: state, objects, errors, EC\n"
             "  acpi tree [PATH]   the namespace (e.g. 'acpi tree \\_SB')\n"
             "  acpi eval PATH     a read-only method: _STA _BST _BIF _BIX _PSR _LID\n"
-            "                     _BCL _BQC _TMP _HID _UID _ADR _CRS\n"
+            "                     _BCL _BQC _TMP _HID _UID _ADR _CRS _STR _CRT\n"
             "                     (e.g. 'acpi eval \\_SB.PCI0.LPCB.EC0.BAT0._BST')\n"
             "  acpi devices       battery, charger, lid, buttons, EC, fans, thermal\n"
             "                     zones and backlight, with their paths\n"
@@ -143,7 +143,7 @@ static void eval(const char *path)
     }
     case -EPERM:
         out("acpi: only these read-only methods, without arguments: _STA _BST _BIF _BIX "
-                "_PSR _LID _BCL _BQC _TMP _HID _UID _ADR _CRS\n");
+                "_PSR _LID _BCL _BQC _TMP _HID _UID _ADR _CRS _STR _CRT\n");
         break;
     case -ENODEV:
         out("acpi: the AML interpreter is not running\n");

@@ -42,6 +42,15 @@
  *                                                           power policy is doing (see
  *                                                           "power" below): a kept answer,
  *                                                           cheap to ask once a second
+ *   HWINFO_THERMAL      struct hwinfo_thermal      0        the firmware's temperature
+ *                                                           sensors (ACPI thermal zones,
+ *                                                           Intel INT3403): a kept answer
+ *                                                           (see "thermal" below)
+ *   HWINFO_FIRMWARE     struct hwinfo_firmware     0        the AML interpreter's counts, the
+ *                                                           ACPI devices worth knowing, the
+ *                                                           firmware's recent events, the
+ *                                                           display backlight's levels (read
+ *                                                           only; see "firmware" below)
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -117,7 +126,9 @@
 #define HWINFO_WATCHDOG     9u
 #define HWINFO_DRIVERS      10u
 #define HWINFO_POWER        11u
-#define HWINFO_OP_COUNT     12u
+#define HWINFO_THERMAL      12u
+#define HWINFO_FIRMWARE     13u
+#define HWINFO_OP_COUNT     14u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -941,5 +952,175 @@ struct hwinfo_power {
 };
 _Static_assert(sizeof(struct hwinfo_power) == 112 + 200 * HWINFO_BATTERIES_MAX,
                "struct hwinfo_power is ABI");
+
+/* -------------------------------------------------------------- thermal -- */
+/*
+ * HWINFO_THERMAL: the temperatures the FIRMWARE knows (src/drivers/acpi/
+ * thermal.h). The processor's own temperatures are HWINFO_CPU's (its
+ * thermal status registers); these are the others - the ones laptops
+ * keep behind ACPI:
+ *   - ACPI thermal zones (ThermalZone objects, usually \_TZ.TZ00): _TMP,
+ *     and _CRT, the temperature at which the firmware itself switches off;
+ *   - Intel's Dynamic Platform and Thermal Framework sensors (INT3403
+ *     devices, e.g. the Legion 5's \_SB.PCI0.LPCB.EC0.SEN1-SEN7): _TMP, and
+ *     _STR, the firmware's own name for it, if it has one.
+ * The kernel reads them on a thread of its own ("acpi thermal") every
+ * HWINFO_THERMAL_POLL_MS and keeps the answer: asking costs a copy, no
+ * AML. Nothing is ever written: no trip point, no fan, no _SCP.
+ *
+ * UNITS. Temperatures in tenths of a kelvin, as ACPI gives them;
+ * programs show (dk - 2732) / 10 degrees Celsius (ACPI's and Linux's
+ * convention: 3132 is 40.0 C). 0 means "not known". A _TMP answer
+ * outside HWINFO_THERMAL_MIN_DK..HWINFO_THERMAL_MAX_DK (-50 to 125 C) is
+ * no reading (firmware that answers 0, or garbage, before its EC is up):
+ * flag BAD_VALUE, VALID cleared, the last good value kept. A _TMP that
+ * fails (an AML error) is FAILED, the same way, and is tried again less
+ * and less often (up to once a minute) so a broken one does not fill the
+ * log. min_dk/max_dk are over the good readings since boot.
+ *
+ * WHO MAY: anyone. Names and paths are the firmware's, the same on every
+ * machine of a model.
+ */
+#define HWINFO_THERMAL_MAX      16
+#define HWINFO_THERMAL_MIN_DK   2232u       /* -50.0 C                          */
+#define HWINFO_THERMAL_MAX_DK   3982u       /* 125.0 C                          */
+#define HWINFO_THERMAL_POLL_MS  2000u
+
+/* hwinfo_thermal.flags */
+#define HWINFO_THERMAL_SERVICE      (1u << 0)   /* the reader runs (it needs the AML
+                                                   interpreter)                   */
+#define HWINFO_THERMAL_TRUNCATED    (1u << 1)   /* more sensors than fit           */
+
+/* hwinfo_thermal_sensor.kind */
+#define HWINFO_THERMAL_ZONE         1u          /* an ACPI ThermalZone              */
+#define HWINFO_THERMAL_INT3403      2u          /* an Intel DPTF sensor             */
+
+/* hwinfo_thermal_sensor.flags */
+#define HWINFO_THERMAL_VALID        (1u << 0)   /* the latest _TMP was a good reading */
+#define HWINFO_THERMAL_NO_TMP       (1u << 1)   /* it has no _TMP: never read         */
+#define HWINFO_THERMAL_FAILED       (1u << 2)   /* the latest _TMP failed (AML error) */
+#define HWINFO_THERMAL_BAD_VALUE    (1u << 3)   /* the latest _TMP was out of bounds  */
+#define HWINFO_THERMAL_NAMED        (1u << 4)   /* `name` is the firmware's (_STR)    */
+#define HWINFO_THERMAL_HAS_CRT      (1u << 5)   /* critical_dk is the zone's _CRT     */
+
+struct hwinfo_thermal_sensor {
+    uint32_t flags;                         /* HWINFO_THERMAL_VALID, ...        */
+    uint32_t kind;                          /* HWINFO_THERMAL_ZONE / _INT3403   */
+    uint32_t current_dk;                    /* the last good reading; 0 none    */
+    uint32_t min_dk, max_dk;                /* since boot; 0 none               */
+    uint32_t critical_dk;                   /* _CRT; 0 none                     */
+    uint32_t raw;                           /* _TMP's last answer, as it was    */
+    uint32_t failures;                      /* _TMP failures since boot         */
+    uint64_t reads;                         /* good readings since boot         */
+    uint64_t updated_ms;                    /* uptime of the last good reading  */
+    char     path[48];                      /* "\_SB.PCI0.LPCB.EC0.SEN1"        */
+    char     name[32];                      /* _STR, printable; else "Sensor 1"
+                                               (or a zone's "Zone TZ00")       */
+};
+_Static_assert(sizeof(struct hwinfo_thermal_sensor) == 128,
+               "struct hwinfo_thermal_sensor is ABI");
+
+struct hwinfo_thermal {
+    struct hwinfo_header h;
+    uint64_t generation;                    /* rises with every change below    */
+    uint32_t flags;                         /* HWINFO_THERMAL_SERVICE, ...      */
+    uint32_t count;                         /* entries in sensors[]             */
+    uint32_t poll_ms;                       /* how often they are read          */
+    uint32_t reserved;
+    uint64_t passes;                        /* reading passes since boot        */
+    uint64_t reserved2[2];
+    struct hwinfo_thermal_sensor sensors[HWINFO_THERMAL_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_thermal) == 64 + 128 * HWINFO_THERMAL_MAX,
+               "struct hwinfo_thermal is ABI");
+
+/* ------------------------------------------------------------- firmware -- */
+/*
+ * HWINFO_FIRMWARE: what root's `acpi`, `acpi devices` and `acpi events`
+ * show, for everyone, read-only:
+ *   - the AML interpreter: state, counts, the EC, the SCI;
+ *   - the devices worth knowing (battery, charger, lid, buttons, EC,
+ *     fans, thermal zones and sensors, WMI, the backlight): what each is
+ *     and its namespace path - listed by the thermal reader's thread (it
+ *     runs _STA) once after boot, then every 10 minutes;
+ *   - the firmware's last HWINFO_FW_EVENTS_MAX events (Notify, the power
+ *     button, EC queries, GPEs switched off), oldest first;
+ *   - the first display with a backlight (_BCL): its levels and, if _BQC
+ *     answers, the level now (read with the temperatures). Only READ:
+ *     Kovalen never calls _BCM.
+ * Who may: anyone. The paths and levels are the firmware's, the same on
+ * every machine of the model; the events say only that the charger, the
+ * lid or the power button did something (HWINFO_POWER already tells as
+ * much) - nothing of any account. Running a method stays root's (`acpi
+ * eval`).
+ */
+#define HWINFO_FW_DEVICES_MAX       48
+#define HWINFO_FW_EVENTS_MAX        32
+#define HWINFO_BACKLIGHT_LEVELS_MAX 128
+
+/* hwinfo_fw_event.kind (= drivers/acpi/aml.h's enum aml_event_kind) */
+#define HWINFO_FW_EVENT_NOTIFY      1u
+#define HWINFO_FW_EVENT_BUTTON      2u          /* the power button              */
+#define HWINFO_FW_EVENT_GPE_OFF     3u          /* a GPE that fired too often    */
+#define HWINFO_FW_EVENT_EC_QUERY    4u          /* the EC asked for _Qxx         */
+
+/* hwinfo_firmware.flags */
+#define HWINFO_FW_DEVICES_READ      (1u << 0)   /* the device list was made      */
+#define HWINFO_FW_DEVICES_TRUNCATED (1u << 1)
+
+/* hwinfo_firmware.backlight_flags */
+#define HWINFO_BACKLIGHT_PRESENT    (1u << 0)   /* a display with _BCL           */
+#define HWINFO_BACKLIGHT_LEVELS     (1u << 1)   /* _BCL answered a package       */
+#define HWINFO_BACKLIGHT_CURRENT    (1u << 2)   /* _BQC answered                 */
+#define HWINFO_BACKLIGHT_TRUNCATED  (1u << 3)   /* more levels than fit          */
+
+struct hwinfo_fw_device {
+    char     kind[24];                      /* "battery", "Intel thermal sensor" */
+    char     path[40];                      /* "\_SB.PCI0.LPCB.EC0.BAT0"        */
+};
+_Static_assert(sizeof(struct hwinfo_fw_device) == 64, "struct hwinfo_fw_device is ABI");
+
+struct hwinfo_fw_event {
+    uint64_t sequence;                      /* 1, 2, ... since boot             */
+    uint64_t uptime_ms;
+    uint32_t kind;                          /* HWINFO_FW_EVENT_*                */
+    uint32_t value;                         /* the Notify value, the query's xx */
+    char     path[48];
+};
+_Static_assert(sizeof(struct hwinfo_fw_event) == 72, "struct hwinfo_fw_event is ABI");
+
+struct hwinfo_firmware {
+    struct hwinfo_header h;
+    uint32_t aml_state;                     /* HWINFO_AML_*                     */
+    uint32_t aml_version;                   /* ACPICA's, e.g. 0x20260930        */
+    uint64_t objects, methods;              /* in the namespace                 */
+    uint64_t errors, warnings;              /* ACPICA's messages and the glue's */
+    uint64_t sci, gpes, notifies;           /* since boot                       */
+    uint64_t ec_timeouts;                   /* EC transactions that timed out   */
+    uint64_t init_ms;                       /* how long starting it took        */
+    int32_t  sci_irq;                       /* -1: no SCI (events polled)       */
+    uint32_t flags;                         /* HWINFO_FW_*                      */
+    char     why[64];                       /* AML_FAILED: which step           */
+    char     ec[96];                        /* "\_SB.PCI0.LPCB.EC0 ports 0x62/0x66 GPE 0x16" */
+    uint32_t device_count;                  /* entries in devices[]             */
+    uint32_t event_count;                   /* entries in events[]              */
+    uint64_t event_sequence;                /* the newest event's (0: none)     */
+    struct hwinfo_fw_device devices[HWINFO_FW_DEVICES_MAX];
+    struct hwinfo_fw_event  events[HWINFO_FW_EVENTS_MAX];
+    /* The backlight (read only). */
+    uint32_t backlight_flags;               /* HWINFO_BACKLIGHT_*               */
+    uint32_t backlight_count;               /* brightness levels in _BCL (all)  */
+    uint32_t backlight_ac;                  /* _BCL's first: the level on AC    */
+    uint32_t backlight_battery;             /* ... second: on battery           */
+    uint32_t backlight_min, backlight_max;  /* of the levels                    */
+    uint32_t backlight_current;             /* _BQC                             */
+    uint32_t reserved;
+    char     backlight_path[48];            /* "\_SB.PCI0.GFX0.DD1F"            */
+    uint16_t backlight_levels[HWINFO_BACKLIGHT_LEVELS_MAX];    /* as listed     */
+};
+_Static_assert(sizeof(struct hwinfo_firmware) ==
+               280 + 64 * HWINFO_FW_DEVICES_MAX + 72 * HWINFO_FW_EVENTS_MAX + 80 +
+               2 * HWINFO_BACKLIGHT_LEVELS_MAX, "struct hwinfo_firmware is ABI");
+
 
 #endif

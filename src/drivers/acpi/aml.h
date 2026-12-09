@@ -111,8 +111,14 @@ int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
 
 /* Only a read-only method of a fixed list, with no arguments (aml.c's
  * allowlist: _STA _BST _BIF _BIX _PSR _LID _BCL _BQC _TMP _HID _UID _ADR
- * _CRS). -EPERM for anything else. */
+ * _CRS _STR _CRT). -EPERM for anything else. */
 int  acpi_aml_eval_safe(const char *path, struct aml_result *out);
+/* The same, for a method that answers integers - a package of them (all
+ * its elements, e.g. a _BCL of 103 levels) or one: up to `max` into out,
+ * and *count says how many there are. -EINVAL if it answers anything
+ * else (or a package with something else in it). */
+int  acpi_aml_eval_safe_integers(const char *path, uint64_t *out, size_t max,
+                                 uint32_t *count);
 bool acpi_aml_eval_allowed(const char *path);
 
 /* A result as one line of text ("0x1F", "Package(4) { 0x0, 0x10CC, ... }"). */
@@ -130,6 +136,10 @@ long acpi_aml_tree(const char *path, void (*line)(const char *text, void *contex
  * thermal zones and displays with a backlight (_BCL). Present devices only
  * (their _STA). Returns how many, or -ENODEV. */
 long acpi_aml_devices(void (*line)(const char *text, void *context), void *context);
+/* The same devices, one call each with what it is and its path
+ * (HWINFO_FIRMWARE's list, thermal.c). */
+long acpi_aml_devices_each(void (*found)(const char *what, const char *path, void *context),
+                           void *context);
 
 /* ---- what the firmware told us -------------------------------------------- */
 

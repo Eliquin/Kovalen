@@ -24,6 +24,7 @@
 #include "sync/spinlock.h"
 #include "drivers/timer.h"
 #include "drivers/acpi/battery.h"
+#include "drivers/acpi/thermal.h"
 #include "proc/syscall_audio.h"
 #include "abi/syscall.h"
 
@@ -42,6 +43,8 @@ static size_t answer_size(uint64_t op)
     case HWINFO_WATCHDOG:   return sizeof(struct hwinfo_watchdog);
     case HWINFO_DRIVERS:    return sizeof(struct hwinfo_drivers);
     case HWINFO_POWER:      return sizeof(struct hwinfo_power);
+    case HWINFO_THERMAL:    return sizeof(struct hwinfo_thermal);
+    case HWINFO_FIRMWARE:   return sizeof(struct hwinfo_firmware);
     }
     return 0;
 }
@@ -164,6 +167,10 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         storage_driver_report(answer);
         break;
     case HWINFO_POWER:      battery_read(answer, root); break;
+    /* Both kept answers (no AML here) and the same for everyone:
+     * abi/hwinfo.h says why nothing in them is root's. */
+    case HWINFO_THERMAL:    thermal_read(answer); break;
+    case HWINFO_FIRMWARE:   thermal_firmware_read(answer); break;
     }
     if (rc < 0)
         return rc;

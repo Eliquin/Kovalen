@@ -1098,6 +1098,30 @@ static void test_hwinfo(void)
     EXPECT((smbios.h.flags & HWINFO_FLAG_MASKED) != 0, !root);
     if (!root)
         EXPECT(smbios.system_serial[0], 0);
+
+    /* The firmware's temperatures and its read-only view: kept answers,
+     * the same for everyone, every argument checked. */
+    static struct hwinfo_thermal thermal;
+    static struct hwinfo_firmware firmware;
+    EXPECT(hwinfo(HWINFO_THERMAL, &thermal, sizeof thermal, 0), (long)sizeof thermal);
+    EXPECT(thermal.h.size, sizeof thermal);
+    EXPECT(thermal.h.version, 1);
+    EXPECT(thermal.count <= HWINFO_THERMAL_MAX, 1);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, &firmware, sizeof firmware, 0), (long)sizeof firmware);
+    EXPECT(firmware.h.size, sizeof firmware);
+    EXPECT(firmware.device_count <= HWINFO_FW_DEVICES_MAX, 1);
+    EXPECT(firmware.event_count <= HWINFO_FW_EVENTS_MAX, 1);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, &firmware, 16, 0), 16);       /* just the header */
+    EXPECT(hwinfo(HWINFO_THERMAL, &thermal, 15, 0), -EINVAL);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, &firmware, 0, 0), -EINVAL);
+    EXPECT(hwinfo(HWINFO_THERMAL, &thermal, sizeof thermal, 1), -EINVAL);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, &firmware, sizeof firmware, 1ull << 33), -EINVAL);
+    EXPECT(syscall5(SYS_HWINFO, HWINFO_THERMAL, (uint64_t)&thermal, sizeof thermal, 0, 1),
+           -EINVAL);
+    EXPECT(hwinfo(HWINFO_THERMAL, NULL, sizeof thermal, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, (void *)KERNEL_ADDRESS, sizeof firmware, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_FIRMWARE, (void *)UNMAPPED, sizeof firmware, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_THERMAL, (void *)0x400000, sizeof thermal, 0), -EFAULT);
 }
 
 /* SYS_AUDIO's streams and programs (abi/audio.h): every bad argument.
