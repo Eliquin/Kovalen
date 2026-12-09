@@ -548,6 +548,31 @@ bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char
     return true;
 }
 
+void cpu_vector_text(const struct hwinfo_cpu *c, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    if (!(c->fpu_flags & HWINFO_FPU_REPORTED)) {
+        snprintf(out, size, "not reported by this kernel");
+        return;
+    }
+    if (!(c->fpu_flags & HWINFO_FPU_XSAVE)) {
+        snprintf(out, size, "SSE only (fxsave, %u-byte state; %s)", c->fpu_state_size,
+                 (c->fpu_flags & HWINFO_FPU_NOXSAVE) ? "XSAVE off: boot option noxsave"
+                 : (c->features & HWINFO_FEATURE_XSAVE) ? "XSAVE not used"
+                 : "the processor has no XSAVE");
+        return;
+    }
+    bool avx = (c->xcr0 & 4) && (c->features & HWINFO_FEATURE_AVX);
+    bool avx2 = avx && (c->features & HWINFO_FEATURE_AVX2);
+    bool avx512 = (c->xcr0 & 0xE0) == 0xE0 && (c->features & HWINFO_FEATURE_AVX512F);
+    snprintf(out, size, "%s (%s, %u-byte state, %u bytes a thread)",
+             avx512 ? "SSE, AVX, AVX2, AVX-512" : avx2 ? "SSE, AVX, AVX2"
+             : avx ? "SSE, AVX" : "SSE only",
+             (c->fpu_flags & HWINFO_FPU_XSAVEOPT) ? "xsaveopt" : "xsave",
+             c->fpu_state_size, c->fpu_thread_cost);
+}
+
 void cpu_answer_fix(struct hwinfo_cpu *c)
 {
     TERMINATE(c->vendor);
@@ -747,6 +772,7 @@ static const struct {
     { "acpi=noaml",      "the AML interpreter off (ACPI tables and power-off only)" },
     { "idle=halt",       "the processor idles with HLT only (no deep sleep states)" },
     { "nohwp",           "the processor's frequency control left as the firmware set it" },
+    { "noxsave",         "programs get SSE only, no AVX (registers saved with fxsave)" },
     { "securityk=off",   "the security service off" },
     { "securityd=off",   "the security service off" },
     { "service.securityk=off", "the security service off" },

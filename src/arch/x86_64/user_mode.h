@@ -51,14 +51,7 @@ static inline void user_access_end(void)
         __asm__ volatile ("clac" ::: "memory");
 }
 
-/* FPU/SSE register state: 512 bytes, saved with fxsave (16-byte aligned). */
-#define FPU_STATE_SIZE 512
-void fpu_init_state(void *state);       /* clean state for a new program */
-/* The MXCSR bits this processor accepts (its own fxsave's MXCSR_MASK,
- * 0xFFBF if it gave 0): an FPU image from a program must be cut to these
- * before fxrstor, or the restore faults in the kernel. */
-uint32_t fpu_mxcsr_mask(void);
-void fpu_save(void *state);
-void fpu_restore(const void *state);
+/* The FPU/SSE/AVX registers: arch/x86_64/fpu.h. */
+#include "arch/x86_64/fpu.h"
 
 #endif

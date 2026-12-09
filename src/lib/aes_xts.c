@@ -10,7 +10,7 @@
 #include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
 #include "arch/x86_64/cpu.h"
-#include "arch/x86_64/user_mode.h"      /* fpu_save / fpu_restore */
+#include "arch/x86_64/fpu.h"            /* fpu_save_legacy / fpu_restore_legacy */
 #include "sched/preempt.h"
 
 /* ------------------------------------------------------------ tables -- */
@@ -107,14 +107,17 @@ bool aes_hardware_test_use(bool use)
  * The kernel doesn't use the SSE registers, so they hold some program's
  * values: saved before, put back after, with no switch in between (no
  * interrupt handler touches them; lib/aes.c's callers, Wi-Fi's CCMP and
- * the tests, run on threads too).
+ * the tests, run on threads too). Only the legacy part (fxsave, 512
+ * bytes): the AES-NI code uses legacy SSE instructions on xmm0-3, which
+ * leave the upper halves of the ymm/zmm registers, the AVX-512 masks and
+ * everything else XSAVE adds untouched.
  */
-_Static_assert(sizeof(struct aes_ni_section) == FPU_STATE_SIZE, "aes_ni_section");
+_Static_assert(sizeof(struct aes_ni_section) == FPU_LEGACY_SIZE, "aes_ni_section");
 
 void aes_ni_begin(struct aes_ni_section *s)
 {
     preempt_disable();
-    fpu_save(s->state);
+    fpu_save_legacy(s->state);
 }
 
 void aes_ni_end(struct aes_ni_section *s)
@@ -122,7 +125,7 @@ void aes_ni_end(struct aes_ni_section *s)
     /* The xmm registers held key material: cleared, then the owner's back. */
     __asm__ volatile ("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2" ::
                           : "memory");
-    fpu_restore(s->state);
+    fpu_restore_legacy(s->state);
     preempt_enable();
 }
 

@@ -64,6 +64,8 @@
 #include "drivers/sensors/sensors.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
+#include "arch/x86_64/fpu.h"
+#include "boot/boot_info.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/tsc.h"
@@ -341,6 +343,10 @@ static void read_package(struct hwinfo_cpu *out)
     out->package_ms = timer_uptime_ms();
 }
 
+_Static_assert(HWINFO_FEATURE_AVX == CPU_FEATURE_AVX && HWINFO_FEATURE_AVX2 == CPU_FEATURE_AVX2 &&
+               HWINFO_FEATURE_AVX512F == CPU_FEATURE_AVX512F &&
+               HWINFO_FEATURE_XSAVE == CPU_FEATURE_XSAVE, "abi/hwinfo.h's feature bits");
+
 void cpu_sensors_read(struct hwinfo_cpu *out)
 {
     prepare();
@@ -357,6 +363,13 @@ void cpu_sensors_read(struct hwinfo_cpu *out)
     out->cpuid6_ecx = identity.cpuid6_ecx;
     out->cpuid1_ecx = identity.cpuid1_ecx;
     out->tsc_hz = timer_tsc_hz();
+    out->xcr0 = fpu_xcr0();
+    out->fpu_state_size = (uint32_t)fpu_state_size();
+    out->fpu_thread_cost = (uint32_t)fpu_state_cost();
+    out->fpu_flags = HWINFO_FPU_REPORTED |
+                     (fpu_xsave_enabled() ? HWINFO_FPU_XSAVE : 0) |
+                     (fpu_mode() == FPU_MODE_XSAVEOPT ? HWINFO_FPU_XSAVEOPT : 0) |
+                     (boot_cmdline_has("noxsave") ? HWINFO_FPU_NOXSAVE : 0);
 
     /* One request at a time: a second program waits for the first. */
     mutex_lock(&read_lock);

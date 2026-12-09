@@ -139,7 +139,9 @@ struct thread {
     /* Who it acts for (proc/cred.h): its process's for a program's
      * thread; its creator's for a kernel thread (root at boot). */
     struct cred        cred;
-    void              *fpu_state;       /* its saved FPU/SSE registers       */
+    void              *fpu_state;       /* its saved FPU/SSE/AVX registers
+                                           (arch/x86_64/fpu.h; 64-byte aligned) */
+    void              *fpu_block;       /* the heap block it lies in        */
     /* In which kind of wait: 0 = not interruptible, 1 = only a stop request
      * ends it (wait_queue_wait_killable), 2 = a stop request or a signal
      * (wait_queue_wait_interruptible). */
