@@ -97,8 +97,9 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 	  echo '*esp_link:'; echo; echo '*esp_options:'; echo; echo '*esp_cpp_options:'; echo; \
 	} > $@.new && mv -f $@.new $@
 
-# The first ported program: hello world, and what Phase 1 can check.
-build/musl/bin/muslhello: user/musl/tests/muslhello.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+# The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
+# malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2).
+build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)
 	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -o $@ $<

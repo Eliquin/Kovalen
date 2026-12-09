@@ -103,6 +103,22 @@ static void std_resolve(void)
 		KV0(SYS_YIELD);             /* another thread is at it */
 }
 
+/*
+ * Every call that makes a handle resolves 0-2 first: a new handle could
+ * otherwise take a free number 0-2 and be mistaken for a standard one.
+ * And once at the start, before main (a constructor), for programs that
+ * make handles some other way.
+ */
+hidden void __kv_std_resolve(void)
+{
+	std_resolve();
+}
+
+__attribute__((constructor)) static void resolve_at_start(void)
+{
+	std_resolve();
+}
+
 hidden unsigned long long __kv_fd_get(long fd)
 {
 	if ((unsigned long)fd >= KV_FD_MAX)
@@ -255,8 +271,14 @@ hidden long __kv_fcntl(long fd, long cmd, long arg)
 			return r;
 		return on ? set_flags(fd, KV_FDF_NONBLOCK, 0) : set_flags(fd, 0, KV_FDF_NONBLOCK);
 	}
+	case 5: case 6: case 7:                 /* F_GETLK, F_SETLK, F_SETLKW */
+	case 36: case 37: case 38:              /* F_OFD_GETLK, _SETLK, _SETLKW */
+		return __kv_fcntl_lock(fd, cmd, (void *)arg);
+	case 1033:                              /* F_ADD_SEALS: no sealing */
+	case 1034:                              /* F_GET_SEALS */
+		return -KE_INVAL;
 	default:
-		return -KE_INVAL;       /* locks: Phase 2 (SYS_LOCK) */
+		return -KE_INVAL;
 	}
 }
 
@@ -275,26 +297,12 @@ hidden long __kv_ioctl(long fd, long request, long arg)
 	unsigned kind = KV_FD_KIND(e);
 	switch (request) {
 	case L_TIOCGWINSZ:
-		/* The console is a terminal (isatty, line-buffered stdout).
-		 * Its size: Kovalen's text console's (K-debt: no call tells a
-		 * terminal window's size yet). */
-		if (kind != KV_FD_CONSOLE)
-			return -KE_NOTTY;
-		if (arg) {
-			unsigned short *ws = (unsigned short *)arg;
-			ws[0] = 25;     /* rows    */
-			ws[1] = 80;     /* columns */
-			ws[2] = 0;
-			ws[3] = 0;
-		}
-		return 0;
 	case L_TCGETS:
 		if (kind != KV_FD_CONSOLE)
 			return -KE_NOTTY;
-		/* Phase 1: the console is a terminal, but its modes can't be
-		 * read or set (cooked, echoing input is all Kovalen's console
-		 * does). */
-		return -KE_NOTTY;
+		if (!arg)
+			return -KE_FAULT;
+		return __kv_console_ioctl(request, arg);
 	case L_FIONBIO: {
 		int on = arg && *(const int *)arg;
 		long r = object_nonblock(e, on);
@@ -308,7 +316,11 @@ hidden long __kv_ioctl(long fd, long request, long arg)
 			n = KV2(SYS_PIPE, PIPE_AVAILABLE, KV_FD_HANDLE(e));
 			if (n < 0)
 				return __kv_err(n);
-		} else if (kind != KV_FD_CONSOLE && kind != KV_FD_FILE) {
+		} else if (kind == KV_FD_CONSOLE) {
+			n = __kv_console_ready(0) > 0 ? 1 : 0;   /* at least */
+		} else if (kind == KV_FD_SOCKET) {
+			n = (KV2(SYS_SOCKET, SOCKET_POLL, KV_FD_HANDLE(e)) & HANDLE_READABLE) ? 1 : 0;
+		} else if (kind != KV_FD_FILE) {
 			return -KE_NOTTY;
 		}
 		if (arg)
@@ -316,7 +328,10 @@ hidden long __kv_ioctl(long fd, long request, long arg)
 		return 0;
 	}
 	default:
-		return kind == KV_FD_CONSOLE ? -KE_INVAL : -KE_NOTTY;
+		/* The other terminal requests (TCSETS, TCFLSH...): console.c. */
+		if (kind == KV_FD_CONSOLE)
+			return __kv_console_ioctl(request, arg);
+		return -KE_NOTTY;
 	}
 }
 
@@ -330,6 +345,13 @@ hidden long __kv_lseek(long fd, long offset, long whence)
 	unsigned kind = KV_FD_KIND(e);
 	if (kind != KV_FD_FILE && kind != KV_FD_DIR)
 		return -KE_SPIPE;
+	if (kind == KV_FD_DIR) {
+		/* Back to the start (rewinddir) only: Kovalen's directory
+		 * position counts entries it has handed out. */
+		if (whence == 0 && offset == 0)
+			return __kv_dir_rewind(KV_FD_HANDLE(e));
+		return -KE_INVAL;
+	}
 	if (whence < 0 || whence > 2)
 		return -KE_INVAL;           /* SEEK_DATA, SEEK_HOLE: not kept */
 	return __kv_err(KV3(SYS_FILE_SEEK, KV_FD_HANDLE(e), offset, whence));
@@ -349,21 +371,25 @@ hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
 	unsigned long long e = __kv_fd_get(fd);
 	int h = KV_FD_HANDLE(e);
 	switch (KV_FD_KIND(e)) {
-	case KV_FD_CONSOLE:
+	case KV_FD_CONSOLE: {
 		if (size == 0)
 			return 0;
+		long ready = __kv_console_take(buffer, size);
+		if (ready > 0)
+			return ready;
 		if (KV_FD_FLAGS(e) & KV_FDF_NONBLOCK) {
 			long n = KV4(SYS_CONSOLE_READ, buffer, size, CONSOLE_READ_TIMEOUT, 0);
 			return n == 0 ? -KE_AGAIN : __kv_err(n);
 		}
-		return __kv_err(KV2(SYS_CONSOLE_READ, buffer, size));
+		return __kv_err(KVB2(SYS_CONSOLE_READ, buffer, size));
+	}
 	case KV_FD_FILE:
 	case KV_FD_PIPE:
 		if (KV_FD_FLAGS(e) & KV_FDF_WRONLY)
 			return -KE_BADF;
-		return rw_err(KV3(SYS_FILE_READ, h, buffer, size));
+		return rw_err(KVB3(SYS_FILE_READ, h, buffer, size));
 	case KV_FD_SOCKET:
-		return rw_err(KV4(SYS_SOCKET, SOCKET_RECV, h, buffer, size));
+		return rw_err(KVB4(SYS_SOCKET, SOCKET_RECV, h, buffer, size));
 	case KV_FD_DIR:
 		return -KE_ISDIR;
 	default:
@@ -382,9 +408,9 @@ hidden long __kv_write_slow(int fd, const void *data, unsigned long size)
 	case KV_FD_PIPE:
 		if (KV_FD_FLAGS(e) & KV_FDF_RDONLY)
 			return -KE_BADF;
-		return rw_err(KV3(SYS_FILE_WRITE, h, data, size));
+		return rw_err(KVB3(SYS_FILE_WRITE, h, data, size));
 	case KV_FD_SOCKET:
-		return rw_err(KV4(SYS_SOCKET, SOCKET_SEND, h, data, size));
+		return rw_err(KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size));
 	case KV_FD_DIR:
 		return -KE_ISDIR;
 	default:

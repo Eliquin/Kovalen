@@ -1,0 +1,278 @@
+/*
+ * poll.c - poll, ppoll, select and pselect on SYS_HANDLE_WAIT
+ * (abi/syscall.h).
+ *
+ * Pipes and sockets are handles: one SYS_HANDLE_WAIT watches them all
+ * (readable, writable, hung up). Files and folders never wait: they are
+ * always ready, as on Linux. The console is not a handle: when it is
+ * watched for input too, the wait takes turns - the handles for a
+ * moment, then the console (a read ahead with a timeout, console.c) -
+ * until something is ready (debt K239: up to CONSOLE_SLICE_MS later than
+ * the event). Signals end a wait with -EINTR, never restarted (as Linux's
+ * poll after a handler).
+ */
+#include "kovalen_impl.h"
+
+#define L_POLLIN     0x001
+#define L_POLLPRI    0x002
+#define L_POLLOUT    0x004
+#define L_POLLERR    0x008
+#define L_POLLHUP    0x010
+#define L_POLLNVAL   0x020
+#define L_POLLRDNORM 0x040
+#define L_POLLRDBAND 0x080
+#define L_POLLWRNORM 0x100
+#define L_POLLWRBAND 0x200
+
+#define IN_BITS  (L_POLLIN | L_POLLRDNORM)
+#define OUT_BITS (L_POLLOUT | L_POLLWRNORM)
+
+#define WAIT_MAX 128            /* SYS_HANDLE_WAIT's limit */
+#define CONSOLE_SLICE_MS 20
+
+struct kv_pollfd {
+	int fd;
+	short events, revents;
+};
+
+/* Ready now without waiting: what a file, a folder or the console's
+ * output always is. */
+static short immediate(unsigned kind, short events)
+{
+	switch (kind) {
+	case KV_FD_FILE:
+	case KV_FD_DIR:
+		return events & (IN_BITS | OUT_BITS);
+	case KV_FD_CONSOLE:
+		return events & OUT_BITS;
+	default:
+		return 0;
+	}
+}
+
+static short from_ready(unsigned ready, short events)
+{
+	short r = 0;
+	if (ready & HANDLE_READABLE)
+		r |= events & IN_BITS;
+	if (ready & HANDLE_WRITABLE)
+		r |= events & OUT_BITS;
+	if (ready & HANDLE_HUNG_UP)
+		r |= L_POLLHUP;
+	if (ready & HANDLE_INVALID)
+		r |= L_POLLNVAL;
+	return r;
+}
+
+/* timeout_ms < 0: no timeout. */
+hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
+{
+	struct kv_pollfd *fds = fds_in;
+	if (n < 0 || n > KV_FD_MAX)
+		return -KE_INVAL;
+	struct handle_wait items[WAIT_MAX];
+	short slot[WAIT_MAX];       /* which pollfd each item is for */
+	int count = 0, ready = 0, console = -1;
+	for (long i = 0; i < n; i++) {
+		fds[i].revents = 0;
+		if (fds[i].fd < 0)
+			continue;
+		unsigned long long e = __kv_fd_get(fds[i].fd);
+		if (e == 0) {
+			fds[i].revents = L_POLLNVAL;
+			ready++;
+			continue;
+		}
+		unsigned kind = KV_FD_KIND(e);
+		short now = immediate(kind, fds[i].events);
+		if (kind == KV_FD_CONSOLE && (fds[i].events & IN_BITS)) {
+			if (__kv_console_ready(0) > 0)
+				now |= fds[i].events & IN_BITS;
+			else if (console < 0)
+				console = (int)i;
+		}
+		if (kind == KV_FD_PIPE || kind == KV_FD_SOCKET) {
+			if (count == WAIT_MAX)
+				return -KE_INVAL;   /* more than Kovalen can watch at once */
+			items[count].handle = KV_FD_HANDLE(e);
+			items[count].wanted = ((fds[i].events & IN_BITS) ? HANDLE_READABLE : 0) |
+			                      ((fds[i].events & OUT_BITS) ? HANDLE_WRITABLE : 0);
+			items[count].ready = 0;
+			items[count].reserved = 0;
+			slot[count] = (short)i;
+			count++;
+		}
+		if (now) {
+			fds[i].revents = now;
+			ready++;
+		}
+	}
+
+	unsigned long long deadline = 0;
+	if (timeout_ms > 0)
+		deadline = __kv_monotonic_ns() + (unsigned long long)timeout_ms * 1000000ull;
+	long wait = ready ? 0 : timeout_ms;
+	for (;;) {
+		long slice = wait;
+		if (console >= 0 && count > 0 && (slice < 0 || slice > CONSOLE_SLICE_MS))
+			slice = CONSOLE_SLICE_MS;
+		if (count > 0) {
+			long r = KVB3(SYS_HANDLE_WAIT, items, count,
+			              console >= 0 ? 0 : (slice < 0 ? (long)TIMEOUT_FOREVER : slice));
+			if (r < 0)
+				return __kv_err(r);
+			if (r > 0) {
+				for (int k = 0; k < count; k++) {
+					short got = from_ready(items[k].ready, fds[slot[k]].events);
+					if (got) {
+						if (fds[slot[k]].revents == 0)
+							ready++;
+						fds[slot[k]].revents |= got;
+					}
+				}
+			}
+		}
+		if (console >= 0 && !ready) {
+			int r = __kv_console_ready(count > 0 ? slice : wait);
+			if (r < 0)
+				return r;
+			if (r > 0) {
+				for (long i = 0; i < n; i++) {
+					unsigned long long e = fds[i].fd >= 0 ? __kv_fd_get(fds[i].fd) : 0;
+					if (e && KV_FD_KIND(e) == KV_FD_CONSOLE && (fds[i].events & IN_BITS)) {
+						if (fds[i].revents == 0)
+							ready++;
+						fds[i].revents |= fds[i].events & IN_BITS;
+					}
+				}
+			}
+		}
+		if (ready || wait == 0 || (count == 0 && console < 0))
+			return ready;
+		if (wait > 0) {
+			unsigned long long now = __kv_monotonic_ns();
+			if (now >= deadline)
+				return 0;
+			wait = (long)((deadline - now + 999999) / 1000000);
+		}
+		if (count == 0 && console < 0)
+			return 0;
+	}
+}
+
+struct kv_timespec {
+	long sec, nsec;
+};
+
+static long timeout_of(const struct kv_timespec *ts)
+{
+	if (!ts)
+		return -1;
+	if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000L)
+		return -KE_INVAL - 1000;    /* marker, see callers */
+	if (ts->sec > 1000000000L)
+		return -1;
+	return ts->sec * 1000 + (ts->nsec + 999999) / 1000000;
+}
+
+/* With a signal mask for the wait (not atomic with it: debt K239). */
+static long masked(const void *mask, long size, uint64_t *old)
+{
+	if (!mask)
+		return 0;
+	if (size != 8)
+		return -KE_INVAL;
+	return __kv_err(KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, mask, old));
+}
+
+hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size)
+{
+	long t = timeout_of(ts);
+	if (t == -KE_INVAL - 1000)
+		return -KE_INVAL;
+	uint64_t old;
+	long r = masked(mask, size, &old);
+	if (r < 0)
+		return r;
+	r = __kv_poll(fds, n, t);
+	if (mask)
+		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old, 0);
+	return r;
+}
+
+/* select and pselect6: the sets become a poll array. tv_us >= 0 is
+ * select's timeval in microseconds (ts is then unused); mask_arg is
+ * pselect6's { const sigset_t *, size_t } (or 0). */
+hidden long __kv_pselect(long n, void *r_in, void *w_in, void *e_in, const void *ts,
+                         long tv_us, const void *mask_arg)
+{
+	unsigned long *rs = r_in, *ws = w_in, *es = e_in;
+	if (n < 0 || n > KV_FD_MAX)
+		return -KE_INVAL;
+	long timeout;
+	if (tv_us >= -1 && !ts) {
+		timeout = tv_us < 0 ? -1 : (tv_us + 999) / 1000;
+	} else {
+		timeout = timeout_of(ts);
+		if (timeout == -KE_INVAL - 1000)
+			return -KE_INVAL;
+	}
+	struct kv_pollfd fds[KV_FD_MAX];
+	int count = 0;
+	const int bits = 8 * sizeof(unsigned long);
+	for (int fd = 0; fd < n; fd++) {
+		unsigned long m = 1ul << (fd % bits);
+		short ev = 0;
+		if (rs && (rs[fd / bits] & m)) ev |= L_POLLIN;
+		if (ws && (ws[fd / bits] & m)) ev |= L_POLLOUT;
+		if (es && (es[fd / bits] & m)) ev |= L_POLLPRI;
+		if (!ev)
+			continue;
+		fds[count].fd = fd;
+		fds[count].events = ev;
+		fds[count].revents = 0;
+		count++;
+	}
+	uint64_t old = 0;
+	const void *mask = 0;
+	if (mask_arg) {
+		const unsigned long *a = mask_arg;
+		mask = (const void *)a[0];
+		long r = masked(mask, (long)a[1], &old);
+		if (r < 0)
+			return r;
+	}
+	long r = __kv_poll(fds, count, timeout);
+	if (mask)
+		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old, 0);
+	if (r < 0)
+		return r;
+	for (int i = 0; i < count; i++)
+		if (fds[i].revents & L_POLLNVAL)
+			return -KE_BADF;
+	int words = (int)((n + bits - 1) / bits);
+	for (int i = 0; i < words; i++) {
+		if (rs) rs[i] = 0;
+		if (ws) ws[i] = 0;
+		if (es) es[i] = 0;
+	}
+	long total = 0;
+	for (int i = 0; i < count; i++) {
+		int fd = fds[i].fd;
+		unsigned long m = 1ul << (fd % bits);
+		short got = fds[i].revents;
+		if (rs && (fds[i].events & L_POLLIN) && (got & (L_POLLIN | L_POLLHUP | L_POLLERR))) {
+			rs[fd / bits] |= m;
+			total++;
+		}
+		if (ws && (fds[i].events & L_POLLOUT) && (got & (L_POLLOUT | L_POLLERR))) {
+			ws[fd / bits] |= m;
+			total++;
+		}
+		if (es && (fds[i].events & L_POLLPRI) && (got & L_POLLPRI)) {
+			es[fd / bits] |= m;
+			total++;
+		}
+	}
+	return total;
+}

@@ -1,7 +1,7 @@
 /*
  * kovalen_impl.h - shared by the translation layer's files (src/kovalen/):
  * Kovalen's ABI headers, raw system calls, the descriptor table's
- * internal functions. Included only by src/kovalen/*.c, never by musl's
+ * internal functions. Included only by the files of src/kovalen/, never by musl's
  * own sources (see the note at the top of kovalen_syscall.h).
  */
 #ifndef KOVALEN_IMPL_H
@@ -17,6 +17,8 @@
 #include "abi/memory.h"
 #include "abi/thread.h"
 #include "abi/socket.h"
+#include "abi/signal.h"
+#include "abi/process.h"
 
 #define hidden __attribute__((__visibility__("hidden")))
 
@@ -49,6 +51,15 @@
 #define KE_SPIPE    29
 #define KE_RANGE    34
 #define KE_NOSYS    38
+#define KE_CHILD    10
+#define KE_SRCH     3
+#define KE_2BIG     7
+#define KE_NOSPC    28
+#define KE_PIPE     32
+#define KE_NAMETOOLONG 36
+#define KE_NOTEMPTY 39
+#define KE_LOOP     40
+#define KE_TIMEDOUT 110
 #define KE_OPNOTSUPP 95
 
 /* One descriptor table entry (kovalen_syscall.h). */
@@ -65,6 +76,8 @@ hidden unsigned long long __kv_fd_get(long fd);
  * entry; -EMFILE when none is free. Takes a reference on the handle. */
 hidden int __kv_fd_install(unsigned long long entry, int minimum);
 hidden long __kv_close(long fd);
+/* Descriptors 0-2 looked at: before any call that makes a handle. */
+hidden void __kv_std_resolve(void);
 hidden long __kv_dup3(long old, long new_fd, long flags);
 hidden long __kv_fcntl(long fd, long cmd, long arg);
 hidden long __kv_ioctl(long fd, long request, long arg);
@@ -81,5 +94,117 @@ hidden long __kv_clock_getres(long clock, void *ts);
 hidden long __kv_nanosleep(const void *request, void *remaining);
 hidden long __kv_clock_nanosleep(long clock, long flags, const void *request, void *remaining);
 hidden long __kv_getrandom(void *buffer, long size, long flags);
+
+
+/* Blocking Kovalen calls: a cancellation point (musl's __syscall_cp) makes
+ * them through __kv_cp_syscall, where pthread_cancel can stop them
+ * (thread/x86_64/syscall_cp.c); otherwise plain. */
+hidden long __kv_block(long n, long a, long b, long c, long d, long e);
+#define KVB2(n, a, b)          __kv_block((n), (long)(a), (long)(b), 0, 0, 0)
+#define KVB3(n, a, b, c)       __kv_block((n), (long)(a), (long)(b), (long)(c), 0, 0)
+#define KVB4(n, a, b, c, d)    __kv_block((n), (long)(a), (long)(b), (long)(c), (long)(d), 0)
+#define KVB5(n, a, b, c, d, e) __kv_block((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+
+/* Read-ahead of the console (poll.c looks, fd.c's console read takes it
+ * first). */
+hidden long __kv_console_take(void *buffer, unsigned long size);
+hidden int  __kv_console_ready(long timeout_ms);
+hidden long __kv_console_ioctl(long request, long arg);
+
+/* file.c */
+hidden const char *__kv_handle_path(int h);
+hidden void __kv_set_handle_path(int h, const char *absolute);
+hidden long __kv_resolve(long dirfd, const char *path, char *out);
+hidden long __kv_openat(long dirfd, const char *path, long flags, long mode);
+hidden long __kv_fstat(long fd, void *out);
+hidden long __kv_fstatat(long dirfd, const char *path, void *out, long flags);
+hidden long __kv_faccessat(long dirfd, const char *path, long mode, long flags);
+hidden long __kv_getdents64(long fd, void *buffer, long size);
+hidden long __kv_dir_rewind(int h);
+hidden void __kv_handle_opened(int h);
+hidden long __kv_mkdirat(long dirfd, const char *path, long mode);
+hidden long __kv_unlinkat(long dirfd, const char *path, long flags);
+hidden long __kv_renameat(long olddir, const char *from, long newdir, const char *to,
+                          long flags);
+hidden long __kv_chdir(const char *path);
+hidden long __kv_fchdir(long fd);
+hidden long __kv_getcwd(char *buffer, long size);
+hidden long __kv_fchmodat(long dirfd, const char *path, long mode, long flags);
+hidden long __kv_fchmod(long fd, long mode);
+hidden long __kv_fchownat(long dirfd, const char *path, long uid, long gid, long flags);
+hidden long __kv_symlinkat(const char *target, long dirfd, const char *path);
+hidden long __kv_linkat(long olddir, const char *from, long newdir, const char *to, long flags);
+hidden long __kv_readlinkat(long dirfd, const char *path, char *buffer, long size);
+hidden long __kv_statfs(const char *path, void *out);
+hidden long __kv_fstatfs(long fd, void *out);
+hidden long __kv_ftruncate(long fd, long length);
+hidden long __kv_truncate(const char *path, long length);
+hidden long __kv_fsync(long fd);
+hidden long __kv_pread(long fd, void *buffer, long size, long offset, int write);
+hidden long __kv_pipe2(int *fds, long flags);
+hidden long __kv_fcntl_lock(long fd, long cmd, void *arg);
+hidden long __kv_flock(long fd, long op);
+hidden long __kv_umask(long mask);
+
+/* socket.c */
+struct kv_msghdr;
+hidden long __kv_socket(long domain, long type, long protocol);
+hidden long __kv_socketpair(long domain, long type, long protocol, int *fds);
+hidden long __kv_bind(long fd, const void *addr, long len);
+hidden long __kv_connect(long fd, const void *addr, long len);
+hidden long __kv_listen(long fd, long backlog);
+hidden long __kv_accept4(long fd, void *addr, unsigned *lenp, long flags);
+hidden long __kv_shutdown(long fd, long how);
+hidden long __kv_sockname(long fd, void *addr, unsigned *lenp, int peer);
+hidden long __kv_sendto(long fd, const void *data, long size, long flags, const void *addr,
+                        long alen);
+hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp);
+hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags);
+hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags);
+hidden long __kv_setsockopt(long fd, long level, long name, const void *value, long len);
+hidden long __kv_getsockopt(long fd, long level, long name, void *value, unsigned *lenp);
+
+/* signal.c */
+hidden long __kv_sigaction(long sig, const void *act, void *old, long size);
+hidden long __kv_sigpending(void *set, long size);
+hidden long __kv_sigsuspend(const void *set, long size);
+hidden long __kv_sigtimedwait(const void *set, void *info, const void *timeout, long size);
+hidden long __kv_sigaltstack(const void *ss, void *old);
+hidden long __kv_kill(long pid, long sig);
+hidden long __kv_tgkill(long tgid, long tid, long sig);
+hidden long __kv_pause(void);
+
+/* poll.c */
+hidden long __kv_poll(void *fds, long n, long timeout_ms);
+hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size);
+hidden long __kv_pselect(long n, void *r, void *w, void *e, const void *ts, long tv_us,
+                         const void *mask_arg);
+
+/* process.c */
+hidden long __kv_wait4(long pid, int *status, long options, void *rusage);
+hidden long __kv_waitid(long type, long id, void *info, long options, void *rusage);
+hidden long __kv_getppid(void);
+hidden long __kv_execve(const char *path, char *const *argv, char *const *envp);
+hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
+                       const int *std_fds, const char *cwd, int new_group);
+hidden long __kv_sched(long n, long a, long b, long c);
+hidden long __kv_getrusage(long who, void *out);
+hidden long __kv_times(void *out);
+hidden long __kv_sysinfo(void *out);
+hidden long __kv_prctl(long op, long a, long b, long c, long d);
+
+/* timer.c */
+hidden long __kv_setitimer(long which, const void *value, void *old);
+hidden long __kv_getitimer(long which, void *value);
+hidden long __kv_alarm(long seconds);
+hidden long __kv_timer_create(long clock, void *sev, int *id);
+hidden long __kv_timer_settime(long id, long flags, const void *value, void *old);
+hidden long __kv_timer_gettime(long id, void *value);
+hidden long __kv_timer_getoverrun(long id);
+hidden long __kv_timer_delete(long id);
+
+/* time.c: nanoseconds on the monotonic clock. */
+hidden unsigned long long __kv_monotonic_ns(void);
 
 #endif

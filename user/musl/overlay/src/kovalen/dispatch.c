@@ -14,7 +14,6 @@
  */
 #include <sys/syscall.h>
 #include "kovalen_impl.h"
-#include "abi/signal.h"
 
 /* --- the numbers kovalen_syscall.h spells out must be the right ones -- */
 _Static_assert(KV_SYS_EXIT == SYS_EXIT && KV_SYS_CONSOLE_WRITE == SYS_CONSOLE_WRITE &&
@@ -129,8 +128,12 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 
 /* ----------------------------------------------------------- futexes -- */
 
-#define L_FUTEX_WAIT     0
-#define L_FUTEX_WAKE     1
+#define L_FUTEX_WAIT          0
+#define L_FUTEX_WAKE          1
+#define L_FUTEX_REQUEUE       3
+#define L_FUTEX_CMP_REQUEUE   4
+#define L_FUTEX_WAIT_BITSET   9
+#define L_FUTEX_WAKE_BITSET   10
 #define L_FUTEX_PRIVATE  128
 #define L_FUTEX_CLOCK_REALTIME 256
 
@@ -139,34 +142,67 @@ struct kv_timespec {
 	long tv_nsec;
 };
 
+static long count_of(long n)
+{
+	return n < 0 || n > 0x7fffffff ? 0x7fffffff : n;
+}
+
 /*
- * Phase 1: FUTEX_WAIT with a relative timeout, in Kovalen's milliseconds
- * (rounded up: never shorter than asked), and FUTEX_WAKE. Phase 2 adds
- * nanosecond and absolute deadlines, FUTEX_WAIT_BITSET (Rust's std) and
- * FUTEX_REQUEUE / CMP_REQUEUE (musl's condition variables) - see
- * docs/MUSL.md.
+ * Linux's futex calls on Kovalen's (abi/thread.h): FUTEX_WAIT has a
+ * relative timeout, FUTEX_WAIT_BITSET an absolute one (on the monotonic
+ * clock, or the real-time one with FUTEX_CLOCK_REALTIME) - both become
+ * FUTEX_WAIT_NS. Bitsets, FUTEX_REQUEUE and FUTEX_CMP_REQUEUE (musl's
+ * condition variables) map one to one. A word is always private to the
+ * program in Kovalen (FUTEX_PRIVATE_FLAG changes nothing).
  */
 hidden long __kv_futex(long address, long op, long value, long timeout, long address2,
                        long value3)
 {
-	(void)address2;
-	(void)value3;
+	int realtime = (op & L_FUTEX_CLOCK_REALTIME) != 0;
 	switch (op & ~(long)(L_FUTEX_PRIVATE | L_FUTEX_CLOCK_REALTIME)) {
-	case L_FUTEX_WAIT: {
-		uint64_t ms = TIMEOUT_FOREVER;
+	case L_FUTEX_WAIT:
+	case L_FUTEX_WAIT_BITSET: {
+		int bitset = (op & 127) == L_FUTEX_WAIT_BITSET;
+		unsigned mask = bitset ? (unsigned)value3 : 0;
+		if (bitset && mask == 0)
+			return -KE_INVAL;
+		if (!bitset && realtime)
+			return -KE_NOSYS;   /* as Linux: only with an absolute time */
+		uint64_t ns = TIMEOUT_FOREVER;
+		uint64_t flags = 0;
 		if (timeout) {
 			const struct kv_timespec *t = (const void *)timeout;
 			if (t->tv_sec < 0 || t->tv_nsec < 0 || t->tv_nsec >= 1000000000L)
 				return -KE_INVAL;
-			if ((unsigned long)t->tv_sec < (1UL << 40))
-				ms = (uint64_t)t->tv_sec * 1000 + ((uint64_t)t->tv_nsec + 999999) / 1000000;
+			if ((unsigned long)t->tv_sec < (1UL << 33))
+				ns = (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec;
+			if (bitset)
+				flags = FUTEX_NS_ABSOLUTE | (realtime ? FUTEX_NS_REALTIME : 0);
 		}
-		return __kv_err(KV4(SYS_FUTEX, FUTEX_WAIT, address, (uint32_t)value, ms));
+		if (mask == 0xffffffffu)
+			mask = 0;           /* all bits: Kovalen's 0 */
+		return __kv_err(KVB5(SYS_FUTEX, FUTEX_WAIT_NS, address, (uint32_t)value, ns,
+		                     (uint64_t)mask | flags << 32));
 	}
 	case L_FUTEX_WAKE:
-		return __kv_err(KV3(SYS_FUTEX, FUTEX_WAKE, address, value < 0 ? 0x7fffffff : value));
+		return __kv_err(KV3(SYS_FUTEX, FUTEX_WAKE, address, count_of(value)));
+	case L_FUTEX_WAKE_BITSET: {
+		unsigned mask = (unsigned)value3;
+		if (mask == 0)
+			return -KE_INVAL;
+		return __kv_err(KV4(SYS_FUTEX, FUTEX_WAKE_MASK, address, count_of(value),
+		                    mask == 0xffffffffu ? 0 : mask));
+	}
+	case L_FUTEX_REQUEUE:
+	case L_FUTEX_CMP_REQUEUE: {
+		/* The requeue count comes in the timeout argument's place. */
+		uint64_t counts = (uint64_t)count_of(value) | (uint64_t)count_of(timeout) << 32;
+		uint64_t compare = (op & 127) == L_FUTEX_CMP_REQUEUE
+		                 ? FUTEX_REQUEUE_COMPARE | (uint32_t)value3 : 0;
+		return __kv_err(KV5(SYS_FUTEX, FUTEX_REQUEUE, address, counts, address2, compare));
+	}
 	default:
-		return -KE_NOSYS;
+		return -KE_NOSYS;       /* PI futexes, FUTEX_WAKE_OP: none */
 	}
 }
 
@@ -174,17 +210,54 @@ hidden long __kv_futex(long address, long op, long value, long timeout, long add
 
 #define L_ARCH_SET_FS 0x1002
 #define L_ARCH_GET_FS 0x1003
+#define L_AT_FDCWD    (-100)
 
 hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
-	/* Descriptors (fd.c). read and write come here only through
-	 * syscall() with a number not known at compile time. */
-	case SYS_read:          return __kv_read(a, b, c);
-	case SYS_write:         return __kv_write(a, b, c);
+	/* Descriptors (fd.c). read and write come here from a cancellation
+	 * point (or syscall() with a number not known at compile time): the
+	 * slow path, whose waits can be cancelled. */
+	case SYS_read:          return __kv_read_slow((int)a, (void *)b, (unsigned long)c);
+	case SYS_write:         return __kv_write_slow((int)a, (const void *)b, (unsigned long)c);
 	case SYS_readv:         return __kv_readv(a, (const void *)b, c);
 	case SYS_writev:        return __kv_writev(a, (const void *)b, c);
+	case SYS_pread64:       return __kv_pread(a, (void *)b, c, d, 0);
+	case SYS_pwrite64:      return __kv_pread(a, (void *)b, c, d, 1);
+	case SYS_preadv:
+	case SYS_preadv2:
+	case SYS_pwritev:
+	case SYS_pwritev2: {
+		/* One piece at a time at increasing offsets. */
+		const struct { void *base; unsigned long len; } *iov = (const void *)b;
+		int w = n == SYS_pwritev || n == SYS_pwritev2;
+		if (c < 0 || c > 1024)
+			return -KE_INVAL;
+		if (d == -1 && (n == SYS_preadv2 || n == SYS_pwritev2))
+			return w ? __kv_writev(a, iov, c) : __kv_readv(a, iov, c);
+		long done = 0;
+		for (long i = 0; i < c; i++) {
+			if (iov[i].len == 0)
+				continue;
+			long r = __kv_pread(a, iov[i].base, (long)iov[i].len, d + done, w);
+			if (r < 0)
+				return done ? done : r;
+			done += r;
+			if ((unsigned long)r < iov[i].len)
+				break;
+		}
+		return done;
+	}
 	case SYS_close:         return __kv_close(a);
+	case SYS_close_range: {
+		if (c & ~4L)            /* CLOSE_RANGE_CLOEXEC: kept as nothing */
+			return -KE_INVAL;
+		if (c)
+			return 0;
+		for (unsigned long fd = (unsigned long)a; fd <= (unsigned long)b && fd < KV_FD_MAX; fd++)
+			__kv_close((long)fd);
+		return 0;
+	}
 	case SYS_dup: {
 		unsigned long long en = __kv_fd_get(a);
 		if (en == 0)
@@ -200,6 +273,154 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_fcntl:         return __kv_fcntl(a, b, c);
 	case SYS_ioctl:         return __kv_ioctl(a, b, c);
 	case SYS_lseek:         return __kv_lseek(a, b, c);
+	case SYS_pipe:          return __kv_pipe2((int *)a, 0);
+	case SYS_pipe2:         return __kv_pipe2((int *)a, b);
+	case SYS_flock:         return __kv_flock(a, b);
+
+	/* Files and folders (file.c). */
+	case SYS_open:          return __kv_openat(L_AT_FDCWD, (const char *)a, b, c);
+	case SYS_creat:         return __kv_openat(L_AT_FDCWD, (const char *)a, 01 | 0100 | 01000, b);
+	case SYS_openat:        return __kv_openat(a, (const char *)b, c, d);
+	case SYS_stat:          return __kv_fstatat(L_AT_FDCWD, (const char *)a, (void *)b, 0);
+	case SYS_lstat:         return __kv_fstatat(L_AT_FDCWD, (const char *)a, (void *)b, 0x100);
+	case SYS_fstat:         return __kv_fstat(a, (void *)b);
+	case SYS_newfstatat:    return __kv_fstatat(a, (const char *)b, (void *)c, d);
+	case SYS_statx:         return -KE_NOSYS;   /* musl uses newfstatat on x86-64 */
+	case SYS_access:        return __kv_faccessat(L_AT_FDCWD, (const char *)a, b, 0);
+	case SYS_faccessat:     return __kv_faccessat(a, (const char *)b, c, 0);
+	case SYS_faccessat2:    return __kv_faccessat(a, (const char *)b, c, d);
+	case SYS_getdents64:    return __kv_getdents64(a, (void *)b, c);
+	case SYS_mkdir:         return __kv_mkdirat(L_AT_FDCWD, (const char *)a, b);
+	case SYS_mkdirat:       return __kv_mkdirat(a, (const char *)b, c);
+	case SYS_rmdir:         return __kv_unlinkat(L_AT_FDCWD, (const char *)a, 0x200);
+	case SYS_unlink:        return __kv_unlinkat(L_AT_FDCWD, (const char *)a, 0);
+	case SYS_unlinkat:      return __kv_unlinkat(a, (const char *)b, c);
+	case SYS_rename:
+		return __kv_renameat(L_AT_FDCWD, (const char *)a, L_AT_FDCWD, (const char *)b, 0);
+	case SYS_renameat:      return __kv_renameat(a, (const char *)b, c, (const char *)d, 0);
+	case SYS_renameat2:     return __kv_renameat(a, (const char *)b, c, (const char *)d, e);
+	case SYS_chdir:         return __kv_chdir((const char *)a);
+	case SYS_fchdir:        return __kv_fchdir(a);
+	case SYS_getcwd:        return __kv_getcwd((char *)a, b);
+	case SYS_chmod:         return __kv_fchmodat(L_AT_FDCWD, (const char *)a, b, 0);
+	case SYS_fchmod:        return __kv_fchmod(a, b);
+	case SYS_fchmodat:      return __kv_fchmodat(a, (const char *)b, c, 0);
+	case SYS_fchmodat2:     return __kv_fchmodat(a, (const char *)b, c, d);
+	case SYS_chown:         return __kv_fchownat(L_AT_FDCWD, (const char *)a, b, c, 0);
+	case SYS_lchown:        return __kv_fchownat(L_AT_FDCWD, (const char *)a, b, c, 0x100);
+	case SYS_fchown:        return __kv_fchownat(a, "", b, c, 0x1000);
+	case SYS_fchownat:      return __kv_fchownat(a, (const char *)b, c, d, e);
+	case SYS_symlink:       return __kv_symlinkat((const char *)a, L_AT_FDCWD, (const char *)b);
+	case SYS_symlinkat:     return __kv_symlinkat((const char *)a, b, (const char *)c);
+	case SYS_link:
+		return __kv_linkat(L_AT_FDCWD, (const char *)a, L_AT_FDCWD, (const char *)b, 0);
+	case SYS_linkat:        return __kv_linkat(a, (const char *)b, c, (const char *)d, e);
+	case SYS_readlink:      return __kv_readlinkat(L_AT_FDCWD, (const char *)a, (char *)b, c);
+	case SYS_readlinkat:    return __kv_readlinkat(a, (const char *)b, (char *)c, d);
+	case SYS_statfs:        return __kv_statfs((const char *)a, (void *)b);
+	case SYS_fstatfs:       return __kv_fstatfs(a, (void *)b);
+	case SYS_truncate:      return __kv_truncate((const char *)a, b);
+	case SYS_ftruncate:     return __kv_ftruncate(a, b);
+	case SYS_fsync:
+	case SYS_fdatasync:
+	case SYS_syncfs:        return __kv_fsync(a);
+	case SYS_sync:          KV0(SYS_FS_SYNC); return 0;
+	case SYS_umask:         return __kv_umask(a);
+	case SYS_utimensat:
+	case SYS_utimes:
+	case SYS_futimesat:
+	case SYS_utime:
+		return -KE_NOSYS;   /* Kovalen keeps no settable times (K236) */
+	case SYS_mknod:
+	case SYS_mknodat:
+		return -KE_PERM;    /* no device or FIFO files */
+	case SYS_fallocate:     return -KE_OPNOTSUPP;
+	case SYS_fadvise64:
+	case SYS_readahead:
+	case SYS_sync_file_range:
+		return __kv_fd_get(a) ? 0 : -KE_BADF;   /* advice: nothing to do */
+	case SYS_sendfile: {
+		/* sendfile(out, in, offset, count): read and write. */
+		char buffer[4096];
+		long *offset = (long *)c, done = 0;
+		while (done < d) {
+			long want = d - done < (long)sizeof buffer ? d - done : (long)sizeof buffer;
+			long r = offset ? __kv_pread(b, buffer, want, *offset, 0)
+			                : __kv_read_slow((int)b, buffer, (unsigned long)want);
+			if (r <= 0) {
+				if (r < 0 && done == 0)
+					return r;
+				break;
+			}
+			long w = __kv_write_slow((int)a, buffer, (unsigned long)r);
+			if (w < 0)
+				return done ? done : w;
+			if (offset)
+				*offset += w;
+			done += w;
+			if (w < r)
+				break;
+		}
+		return done;
+	}
+
+	/* Sockets (socket.c). */
+	case SYS_socket:        return __kv_socket(a, b, c);
+	case SYS_socketpair:    return __kv_socketpair(a, b, c, (int *)d);
+	case SYS_bind:          return __kv_bind(a, (const void *)b, c);
+	case SYS_connect:       return __kv_connect(a, (const void *)b, c);
+	case SYS_listen:        return __kv_listen(a, b);
+	case SYS_accept:        return __kv_accept4(a, (void *)b, (unsigned *)c, 0);
+	case SYS_accept4:       return __kv_accept4(a, (void *)b, (unsigned *)c, d);
+	case SYS_shutdown:      return __kv_shutdown(a, b);
+	case SYS_getsockname:   return __kv_sockname(a, (void *)b, (unsigned *)c, 0);
+	case SYS_getpeername:   return __kv_sockname(a, (void *)b, (unsigned *)c, 1);
+	case SYS_sendto:        return __kv_sendto(a, (const void *)b, c, d, (const void *)e, f);
+	case SYS_recvfrom:      return __kv_recvfrom(a, (void *)b, c, d, (void *)e, (unsigned *)f);
+	case SYS_sendmsg:       return __kv_sendmsg(a, (const void *)b, c);
+	case SYS_recvmsg:       return __kv_recvmsg(a, (void *)b, c);
+	case SYS_sendmmsg:
+	case SYS_recvmmsg: {
+		/* One message after another (struct mmsghdr: msghdr + length). */
+		struct mm { char hdr[56]; unsigned len; int pad; } *v = (void *)b;
+		long i = 0;
+		for (; i < c; i++) {
+			long r = n == SYS_sendmmsg ? __kv_sendmsg(a, (const void *)v[i].hdr, d)
+			                           : __kv_recvmsg(a, (void *)v[i].hdr, d & ~0x10000L);
+			if (r < 0)
+				return i ? i : r;
+			v[i].len = (unsigned)r;
+		}
+		return i;
+	}
+	case SYS_setsockopt:    return __kv_setsockopt(a, b, c, (const void *)d, e);
+	case SYS_getsockopt:    return __kv_getsockopt(a, b, c, (void *)d, (unsigned *)e);
+
+	/* Waiting for several at once (poll.c). */
+	case SYS_poll:          return __kv_poll((void *)a, b, c);
+	case SYS_ppoll:         return __kv_ppoll((void *)a, b, (const void *)c, (const void *)d, e);
+	case SYS_select:
+		if (e) {
+			const long *tv = (const long *)e;
+			if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000)
+				return -KE_INVAL;
+			long us = tv[0] > 1000000000L ? -1 : tv[0] * 1000000 + tv[1];
+			return __kv_pselect(a, (void *)b, (void *)c, (void *)d, 0, us, 0);
+		}
+		return __kv_pselect(a, (void *)b, (void *)c, (void *)d, 0, -1, 0);
+	case SYS_pselect6:
+		return __kv_pselect(a, (void *)b, (void *)c, (void *)d, (const void *)e,
+		                    e ? -2 : -1, (const void *)f);
+	case SYS_epoll_create:
+	case SYS_epoll_create1:
+	case SYS_eventfd:
+	case SYS_eventfd2:
+	case SYS_signalfd:
+	case SYS_signalfd4:
+	case SYS_timerfd_create:
+	case SYS_inotify_init:
+	case SYS_inotify_init1:
+		return -KE_NOSYS;   /* docs/MUSL.md: not in Kovalen (yet) */
 
 	/* Memory (memory.c). */
 	case SYS_mmap:          return __kv_mmap(a, b, c, d, e, f);
@@ -208,14 +429,57 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_madvise:       return __kv_madvise(a, b, c);
 	case SYS_msync:         return __kv_msync(a, b, c);
 	case SYS_brk:           return -KE_NOMEM;   /* no heap break: musl's malloc maps */
+	case SYS_mremap:        return -KE_NOSYS;   /* musl's realloc copies instead */
+	case SYS_mlock:
+	case SYS_munlock:
+	case SYS_mlock2:
+	case SYS_munlockall:    return 0;   /* Kovalen never pages memory out */
+	case SYS_mlockall:      return (a & ~7L) ? -KE_INVAL : 0;
+	case SYS_mincore:       return -KE_NOSYS;
 
-	/* Time and chance (time.c). */
+	/* Time and chance (time.c, timer.c). */
 	case SYS_clock_gettime: return __kv_clock_gettime(a, (void *)b);
 	case SYS_clock_getres:  return __kv_clock_getres(a, (void *)b);
 	case SYS_nanosleep:     return __kv_nanosleep((const void *)a, (void *)b);
 	case SYS_clock_nanosleep:
 		return __kv_clock_nanosleep(a, b, (const void *)c, (void *)d);
 	case SYS_getrandom:     return __kv_getrandom((void *)a, b, c);
+	case SYS_gettimeofday: {
+		struct kv_timespec ts;
+		long r = __kv_clock_gettime(0, &ts);
+		if (r < 0)
+			return r;
+		if (a) {
+			long *tv = (long *)a;
+			tv[0] = ts.tv_sec;
+			tv[1] = ts.tv_nsec / 1000;
+		}
+		if (b)
+			((int *)b)[0] = ((int *)b)[1] = 0;
+		return 0;
+	}
+	case SYS_time: {
+		struct kv_timespec ts;
+		__kv_clock_gettime(0, &ts);
+		if (a)
+			*(long *)a = ts.tv_sec;
+		return ts.tv_sec;
+	}
+	case SYS_clock_settime:
+	case SYS_settimeofday:
+	case SYS_clock_adjtime:
+	case SYS_adjtimex:      return -KE_PERM;   /* Kovalen's time service sets it */
+	case SYS_alarm:         return __kv_alarm(a);
+	case SYS_setitimer:     return __kv_setitimer(a, (const void *)b, (void *)c);
+	case SYS_getitimer:     return __kv_getitimer(a, (void *)b);
+	case SYS_timer_create:  return __kv_timer_create(a, (void *)b, (int *)c);
+	case SYS_timer_settime: return __kv_timer_settime(a, b, (const void *)c, (void *)d);
+	case SYS_timer_gettime: return __kv_timer_gettime(a, (void *)b);
+	case SYS_timer_getoverrun: return __kv_timer_getoverrun(a);
+	case SYS_timer_delete:  return __kv_timer_delete(a);
+	case SYS_times:         return __kv_times((void *)a);
+	case SYS_getrusage:     return __kv_getrusage(a, (void *)b);
+	case SYS_sysinfo:       return __kv_sysinfo((void *)a);
 
 	/* The process and its threads. */
 	case SYS_exit_group:
@@ -226,11 +490,17 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 		for (;;)
 			KV3(SYS_THREAD, THREAD_EXIT, a & 0xff, 0);
 	case SYS_getpid:        return KV0(SYS_GETPID);
+	case SYS_getppid:       return __kv_getppid();
 	case SYS_gettid:        return KV1(SYS_THREAD, THREAD_SELF) & 0x3fffffff;
 	case SYS_set_tid_address:
-		/* Phase 1: the id only. Phase 2 registers the word the kernel
-		 * clears and wakes when the thread ends (THREAD_SET_CLEAR_ID). */
-		return KV1(SYS_THREAD, THREAD_SELF) & 0x3fffffff;
+		/* The word the kernel clears and wakes when this thread ends
+		 * (musl: the thread list's lock); returns the id. */
+		return __kv_err(KV2(SYS_THREAD, THREAD_SET_CLEAR_ID, a)) & 0x3fffffff;
+	case SYS_set_robust_list:
+		/* Accepted, not kept: a thread that dies holding a robust mutex
+		 * ends the whole program in Kovalen anyway (K234). */
+		return b == 24 ? 0 : -KE_INVAL;
+	case SYS_get_robust_list: return -KE_NOSYS;
 	case SYS_arch_prctl:
 		if (a == L_ARCH_SET_FS)
 			return __kv_err(KV2(SYS_THREAD, THREAD_SET_TLS, b));
@@ -247,14 +517,54 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_sched_yield:   return KV0(SYS_YIELD);
 	case SYS_futex:         return __kv_futex(a, b, c, d, e, f);
 	case SYS_membarrier:    return -KE_NOSYS;   /* musl falls back to signals */
+	case SYS_sched_getaffinity: case SYS_sched_setaffinity:
+	case SYS_sched_getscheduler: case SYS_sched_setscheduler:
+	case SYS_sched_getparam: case SYS_sched_setparam:
+	case SYS_sched_get_priority_max: case SYS_sched_get_priority_min:
+	case SYS_sched_rr_get_interval:
+	case SYS_getpriority: case SYS_setpriority:
+		return __kv_sched(n, a, b, c);
+	case SYS_prctl:         return __kv_prctl(a, b, c, d, e);
+	case SYS_getcpu:
+		/* Which processor: Kovalen moves threads freely; 0 is as true
+		 * as any (sched_getcpu is a hint). */
+		if (a)
+			*(unsigned *)a = 0;
+		if (b)
+			*(unsigned *)b = 0;
+		return 0;
+	case SYS_personality:   return (a == 0 || a == 0xffffffff) ? 0 : -KE_INVAL;
+	case SYS_wait4:         return __kv_wait4(a, (int *)b, c, (void *)d);
+	case SYS_waitid:        return __kv_waitid(a, b, (void *)c, d, (void *)e);
+	case SYS_getpgid:
+	case SYS_getsid:
+		/* A program's group and session are taken to be itself (K240). */
+		return (a == 0 || a == KV0(SYS_GETPID)) ? KV0(SYS_GETPID) : -KE_SRCH;
+	case SYS_getpgrp:       return KV0(SYS_GETPID);
+	case SYS_setpgid:       return (a == 0 || a == KV0(SYS_GETPID)) ? 0 : -KE_SRCH;
+	case SYS_setsid:        return KV0(SYS_GETPID);
 
-	/* Signals: the mask only, for now (Phase 2: actions, sending, the
-	 * alternate stack, sigsuspend, sigtimedwait). Linux's sigset is the
-	 * same 64-bit word as Kovalen's: bit n - 1 for signal n. */
+	/* Signals (signal.c). Linux's sigset is the same 64-bit word as
+	 * Kovalen's: bit n - 1 for signal n. */
 	case SYS_rt_sigprocmask:
 		if (d != 8)
 			return -KE_INVAL;
 		return __kv_err(KV4(SYS_SIGNAL, SIGNAL_MASK, a, b, c));
+	case SYS_rt_sigaction:  return __kv_sigaction(a, (const void *)b, (void *)c, d);
+	case SYS_rt_sigpending: return __kv_sigpending((void *)a, b);
+	case SYS_rt_sigsuspend: return __kv_sigsuspend((const void *)a, b);
+	case SYS_rt_sigtimedwait:
+		return __kv_sigtimedwait((const void *)a, (void *)b, (const void *)c, d);
+	case SYS_sigaltstack:   return __kv_sigaltstack((const void *)a, (void *)b);
+	case SYS_kill:          return __kv_kill(a, b);
+	case SYS_tkill:         return __kv_tgkill(-1, a, b);
+	case SYS_tgkill:        return __kv_tgkill(a, b, c);
+	case SYS_rt_sigqueueinfo:   /* the value is not carried (K238) */
+		return __kv_kill(a, b);
+	case SYS_rt_tgsigqueueinfo:
+		return __kv_tgkill(a, b, c);
+	case SYS_pause:         return __kv_pause();
+	case SYS_rt_sigreturn:  return -KE_NOSYS;   /* __restore_rt: SIGNAL_RETURN */
 
 	/* Who it runs as: Kovalen has no set-user-id, so real = effective =
 	 * saved, and nothing may change it. */
@@ -285,13 +595,20 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_getrlimit:     return prlimit(0, a, 0, (void *)b);
 	case SYS_setrlimit:     return prlimit(0, a, (const void *)b, 0);
 
-	/* No fork, no exec: Kovalen starts programs with its own spawn
-	 * (posix_spawn, Phase 2). */
+	/* No fork: Kovalen starts programs with its own spawn
+	 * (process/posix_spawn.c); execve is a spawn that the caller then
+	 * stands in for until it ends (process.c). */
 	case SYS_fork:
 	case SYS_vfork:
-	case SYS_execve:
-	case SYS_execveat:
+	case SYS_clone:
+	case SYS_clone3:
 		return -KE_NOSYS;
+	case SYS_execve:
+		return __kv_execve((const char *)a, (char *const *)b, (char *const *)c);
+	case SYS_execveat:
+		if (a != L_AT_FDCWD && ((const char *)b)[0] != '/')
+			return -KE_NOSYS;
+		return __kv_execve((const char *)b, (char *const *)c, (char *const *)d);
 
 	default:
 		return -KE_NOSYS;

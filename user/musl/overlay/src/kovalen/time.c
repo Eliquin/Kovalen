@@ -48,6 +48,13 @@ hidden long __kv_clock_gettime(long clock, void *ts_out)
 	return 0;
 }
 
+hidden unsigned long long __kv_monotonic_ns(void)
+{
+	uint64_t ns = 0;
+	KV3(SYS_CLOCK, CLOCK_OP_GET, CLOCK_ID_MONOTONIC, &ns);
+	return ns;
+}
+
 hidden long __kv_clock_getres(long clock, void *ts_out)
 {
 	long id = kovalen_clock(clock);
@@ -105,7 +112,7 @@ hidden long __kv_clock_nanosleep(long clock, long flags, const void *request, vo
 		return 0;           /* an absolute moment before 1970 */
 	uint64_t left = 0;
 	int relative = !(flags & 1);
-	long r = KV5(SYS_CLOCK, CLOCK_OP_SLEEP, id, relative ? 0 : CLOCK_SLEEP_ABSOLUTE, ns,
+	long r = KVB5(SYS_CLOCK, CLOCK_OP_SLEEP, id, relative ? 0 : CLOCK_SLEEP_ABSOLUTE, ns,
 	             relative && remaining ? &left : 0);
 	if (r == -KE_INTR && relative && remaining)
 		from_ns(left, remaining);
@@ -120,7 +127,7 @@ hidden long __kv_nanosleep(const void *request, void *remaining)
 		return past;
 	if (past)
 		return -KE_INVAL;   /* a negative duration */
-	long r = KV5(SYS_CLOCK, CLOCK_OP_SLEEP, CLOCK_ID_MONOTONIC, 0, ns,
+	long r = KVB5(SYS_CLOCK, CLOCK_OP_SLEEP, CLOCK_ID_MONOTONIC, 0, ns,
 	             remaining ? &left : 0);
 	if (r == -KE_INTR && remaining)
 		from_ns(left, remaining);

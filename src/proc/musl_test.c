@@ -8,6 +8,12 @@
  * - marked as Kovalen's by musl's crt1.o (abi/program.h) - loads, gets
  * the System V start (arguments and the auxiliary vector), and exits 0,
  * both on the console and with its standard output redirected to a file.
+ *
+ * Phase 2's programs check the rest of the translation layer the same way:
+ * muslthreads (pthreads on THREAD_CREATE_EX and the futex calls, with a
+ * stress round), muslsignals (handlers, masks, waits, timers) and
+ * muslfiles (files and folders, pipes, poll and select, TCP and UDP over
+ * loopback, posix_spawn with an environment, the console's size).
  */
 #include "test/ktest.h"
 #include "proc/process.h"
@@ -18,6 +24,10 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
+#include "lib/format.h"
+#include "proc/terminal.h"
+#include "drivers/screen.h"
+#include "abi/syscall.h"
 
 #define OUT "/tmp/musl-test.out"
 
@@ -77,4 +87,70 @@ KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
     KCHECK(strstr(text, "muslhello: all checks passed\n") != NULL);
     kfree(data);
     vfs_unlink(OUT);
+}
+
+/* Run a Phase 2 test program with its output in OUT; it must exit 0 and
+ * say "<name>: all checks passed". */
+static void run_checks(struct ktest_context *ktest_ctx, const char *name,
+                       const char *const *argv, size_t argc)
+{
+    struct cred user = CRED_USER;
+    int code = run(argv, argc, user, true);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
+    char text[2048] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    char passed[64];
+    ksnprintf(passed, sizeof passed, "%s: all checks passed\n", name);
+    if (code != 0 || strstr(text, passed) == NULL)
+        kprintf("%s (exit %d) said:\n%s\n", name, code, text);
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, passed) != NULL);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+KTEST(musl_threads_mutexes_conditions_and_cancellation_work)
+{
+    const char *argv[] = { "muslthreads" };
+    run_checks(ktest_ctx, "muslthreads", argv, 1);
+}
+
+KTEST(musl_signals_handlers_waits_and_timers_work)
+{
+    const char *argv[] = { "muslsignals" };
+    run_checks(ktest_ctx, "muslsignals", argv, 1);
+}
+
+KTEST(musl_files_pipes_sockets_and_spawn_work)
+{
+    const char *argv[] = { "muslfiles" };
+    run_checks(ktest_ctx, "muslfiles", argv, 1);
+    /* Once more on the console: isatty, the console's size and modes. */
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(argv, 1, user, false), 0);
+}
+
+/* SYS_CONSOLE_INFO: a program on the screen's console gets the text
+ * window's real size (TIOCGWINSZ), and the console always reads lines
+ * with echo (TCGETS). */
+KTEST(the_console_tells_its_size_and_modes)
+{
+    struct console_info info;
+    memset(&info, 0xff, sizeof info);
+    console_info_fill(&info);
+    KCHECK(info.columns > 0 && info.rows > 0);
+    KCHECK_EQ(info.modes, CONSOLE_LINE_MODE | CONSOLE_ECHO);
+    KCHECK_EQ(info.flags & CONSOLE_INFO_WINDOW, 0u);
+    if (screen_window_columns() > 0 && screen_window_rows() > 0) {
+        KCHECK_EQ(info.columns, (uint32_t)screen_window_columns());
+        KCHECK_EQ(info.rows, (uint32_t)screen_window_rows());
+        KCHECK_EQ(info.flags & CONSOLE_INFO_SIZE_GUESSED, 0u);
+    } else {
+        KCHECK_EQ(info.columns, CONSOLE_DEFAULT_COLUMNS);
+        KCHECK_EQ(info.rows, CONSOLE_DEFAULT_ROWS);
+        KCHECK(info.flags & CONSOLE_INFO_SIZE_GUESSED);
+    }
 }

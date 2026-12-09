@@ -51,6 +51,12 @@ struct process;
  * caller runs. Never NULL-safe to call from an interrupt: returns NULL. */
 struct terminal *terminal_current(void);
 
+/* SYS_CONSOLE_INFO's answer for the calling thread's console: the
+ * screen's text window (its size; the default without a screen) or a
+ * terminal window (the default size, CONSOLE_INFO_SIZE_GUESSED). */
+struct console_info;
+void console_info_fill(struct console_info *out);
+
 void terminal_get(struct terminal *t);
 void terminal_put(struct terminal *t);
 
