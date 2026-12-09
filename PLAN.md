@@ -1629,6 +1629,11 @@ confirming.
 | K226 | A refused app says "install it again" and which part changed only for the first difference found; there is no tool that lists every changed file | items 2-6 | open |
 | K227 | Data files an app reads at run time (its own pictures, `message.txt`) are covered only at the program's start: a file changed after the app started is read changed (it is root's and read-only, so only root or an offline edit can) | items 2-6 | accepted |
 | K228 | Files' *Install* opens a Terminal running `sudo install "FILE"` rather than a window of its own; a path with a double quote or a control character can't be installed this way (Terminal refuses it; `install` at the console still works) | items 2-6 | open |
+| K229 | Programs get no environment: the start's `envp` is empty (docs/MUSL.md section 4.2), so musl's `getenv` returns NULL for everything. Needs an environment block in `SYS_SPAWN` (musl Phase 2) | musl | open |
+| K230 | musl's futex waits time out in whole milliseconds (rounded up) until `FUTEX_WAIT_NS` (docs/MUSL.md section 7.1); `FUTEX_REQUEUE` and `FUTEX_WAIT_BITSET` return ENOSYS in Phase 1 | musl | open |
+| K231 | In musl's user-space fd table `O_NONBLOCK` belongs to the fd, not to the open file: a `dup` of a socket or pipe does not see it change (docs/MUSL.md section 9, question 2) | musl | open |
+| K232 | A program's main stack is a fixed 256 KiB (`USER_STACK_PAGES`); musl reports it as `RLIMIT_STACK` and cannot raise it, so a port that needs more must run its work on a thread with a bigger stack | musl | open |
+| K233 | The console as musl's fds 0-2 is 80x25 for `TIOCGWINSZ` and has no termios (`TCGETS` is ENOTTY): line editing and raw mode for ported programs wait for musl Phase 2 | musl | open |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
