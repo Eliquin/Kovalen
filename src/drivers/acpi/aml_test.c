@@ -22,6 +22,9 @@
 #include "drivers/timer.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "shell/acpi_cmds.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
 
 /* With acpi=noaml: the interpreter is off, the old power-off is ready. */
 static bool aml_off_by_option(void)
@@ -464,4 +467,75 @@ KTEST(aml_tree_shows_the_namespace)
     KCHECK(total > 50);
     KCHECK(all.bst && all.bat);
     KCHECK_EQ(acpi_aml_tree("\\_SB.NOPE", tree_line, &s), (uint64_t)-ENOENT);
+}
+
+struct devices_seen {
+    long lines;
+    bool battery, adapter, lid;
+};
+
+static void device_line(const char *text, void *context)
+{
+    struct devices_seen *s = context;
+    s->lines++;
+    if (strstr(text, "battery") == text && strstr(text, "\\_SB.KBAT") != NULL)
+        s->battery = true;
+    if (strstr(text, "AC adapter") == text && strstr(text, "\\_SB.KAC0") != NULL)
+        s->adapter = true;
+    if (strstr(text, "lid") == text && strstr(text, "\\_SB.KLID") != NULL)
+        s->lid = true;
+}
+
+KTEST(aml_devices_lists_battery_charger_and_lid)
+{
+    struct devices_seen s = { 0 };
+    long n = acpi_aml_devices(device_line, &s);
+    if (aml_off_by_option()) {
+        KCHECK_EQ(n, (uint64_t)-ENODEV);
+        return;
+    }
+    KCHECK(n >= 3);
+    KCHECK_EQ(n, s.lines);
+    KCHECK(s.battery);
+    KCHECK(s.adapter);
+    KCHECK(s.lid);
+}
+
+/* 'acpi tree PATH > FILE' and 'acpi devices >> FILE': the text lands in
+ * the file, none of it is lost, and >> adds to the end. */
+KTEST(aml_acpi_command_writes_into_a_file)
+{
+    if (aml_off_by_option())
+        return;
+    const char *file = "/tmp/ktacpi.txt";
+    vfs_unlink(file);
+    cmd_acpi("tree \\_SB.KBAT > /tmp/ktacpi.txt");
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(file, 1 << 20, &data, &size), 0);
+    bool has_bst = data != NULL && strstr(data, "\\_SB.KBAT._BST  Method (0 arguments)\n");
+    bool has_count = data != NULL && strstr(data, " objects)\n");
+    kfree(data);
+    KCHECK(has_bst);
+    KCHECK(has_count);
+    size_t first = size;
+    cmd_acpi("devices >> /tmp/ktacpi.txt");
+    data = NULL;
+    KCHECK_EQ(vfs_read_whole(file, 1 << 20, &data, &size), 0);
+    bool kept = data != NULL && strstr(data, "\\_SB.KBAT._BST") != NULL;
+    bool added = data != NULL && strstr(data, "\\_SB.KLID") != NULL;
+    kfree(data);
+    KCHECK(size > first);
+    KCHECK(kept);
+    KCHECK(added);
+    /* The whole namespace: far more than any screen. */
+    cmd_acpi("tree > /tmp/ktacpi.txt");
+    data = NULL;
+    KCHECK_EQ(vfs_read_whole(file, 8 << 20, &data, &size), 0);
+    long lines = 0;
+    for (size_t i = 0; i < size; i++)
+        lines += ((char *)data)[i] == '\n';
+    kfree(data);
+    KCHECK(lines > 50);
+    vfs_unlink(file);
 }

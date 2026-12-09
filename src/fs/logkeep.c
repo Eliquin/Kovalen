@@ -41,10 +41,15 @@ static int path_of(char *out, size_t size, const char *name)
 
 static void make_folder(void)
 {
+    /* Only what is missing: "Kovalen" itself is guarded by the security
+     * store (security/store.c), and asking to make it when it is there
+     * already is refused - and logged as a refusal on every boot. */
     char path[FILE_PATH_MAX];
-    if (ksnprintf(path, sizeof path, "%s/Kovalen", mount_path) < (int)sizeof path)
-        vfs_mkdir(path);                /* (there already, normally) */
-    if (path_of(path, sizeof path, "") == 0)
+    struct file_info info;
+    if (ksnprintf(path, sizeof path, "%s/Kovalen", mount_path) < (int)sizeof path &&
+        vfs_stat(path, &info) != 0)
+        vfs_mkdir(path);
+    if (path_of(path, sizeof path, "") == 0 && vfs_stat(path, &info) != 0)
         vfs_mkdir(path);
 }
 

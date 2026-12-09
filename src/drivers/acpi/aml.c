@@ -112,7 +112,6 @@ const char *acpi_aml_notify_meaning(uint32_t value)
     case 0x80: return "status changed";
     case 0x81: return "information changed";
     case 0x82: return "device-specific (0x82)";
-    case 0x86: return "brightness down / device-specific";
     default:   return value >= 0x80 ? "device-specific" : "reserved";
     }
 }
@@ -565,5 +564,82 @@ long acpi_aml_tree(const char *path, void (*line)(const char *text, void *contex
     if (start != ACPI_ROOT_OBJECT)
         tree_object(start, 0, &w, NULL);
     AcpiWalkNamespace(ACPI_TYPE_ANY, start, ACPI_UINT32_MAX, tree_object, NULL, &w, NULL);
+    return w.count;
+}
+
+/* ---- acpi devices: the objects worth knowing about ---------------------- */
+
+static const struct {
+    const char *hid;
+    const char *what;
+} device_kinds[] = {
+    { "PNP0C0A",  "battery" },
+    { "ACPI0003", "AC adapter (charger)" },
+    { "PNP0C0D",  "lid" },
+    { "PNP0C0C",  "power button" },
+    { "PNP0C0E",  "sleep button" },
+    { "PNP0C09",  "embedded controller" },
+    { "PNP0C0B",  "fan" },
+    { "INT3400",  "Intel thermal framework" },
+    { "INT3403",  "Intel thermal sensor" },
+    { "PNP0C14",  "WMI (vendor extras)" },
+    { "PNP0C02",  NULL },               /* motherboard resources: too many */
+};
+
+struct device_walk {
+    const char *what;
+    struct tree_walk *w;
+};
+
+static ACPI_STATUS device_found(ACPI_HANDLE handle, UINT32 level, void *context, void **ret)
+{
+    (void)level;
+    (void)ret;
+    struct device_walk *d = context;
+    char path[160], text[220];
+    aml_node_path(handle, path, sizeof path);
+    ksnprintf(text, sizeof text, "%-22s %s", d->what, path);
+    d->w->line(text, d->w->context);
+    d->w->count++;
+    return AE_OK;
+}
+
+static ACPI_STATUS thermal_found(ACPI_HANDLE handle, UINT32 level, void *context, void **ret)
+{
+    struct device_walk d = { "thermal zone", context };
+    return device_found(handle, level, &d, ret);
+}
+
+/* A _BCL method: its device is a display with a backlight. */
+static ACPI_STATUS backlight_found(ACPI_HANDLE handle, UINT32 level, void *context, void **ret)
+{
+    (void)level;
+    (void)ret;
+    ACPI_NAMESPACE_NODE *node = AcpiNsValidateHandle(handle);
+    if (node == NULL || !ACPI_COMPARE_NAMESEG(node->Name.Ascii, "_BCL"))
+        return AE_OK;
+    ACPI_HANDLE parent;
+    if (ACPI_FAILURE(AcpiGetParent(handle, &parent)))
+        return AE_OK;
+    struct device_walk d = { "display backlight", context };
+    return device_found(parent, 0, &d, NULL);
+}
+
+long acpi_aml_devices(void (*line)(const char *text, void *context), void *context)
+{
+    if (state != AML_RUNNING)
+        return -ENODEV;
+    struct tree_walk w = { line, context, 0 };
+    for (size_t i = 0; i < sizeof device_kinds / sizeof device_kinds[0]; i++) {
+        if (device_kinds[i].what == NULL)
+            continue;
+        struct device_walk d = { device_kinds[i].what, &w };
+        /* Present ones only: AcpiGetDevices checks _STA. */
+        AcpiGetDevices((char *)device_kinds[i].hid, device_found, &d, NULL);
+    }
+    AcpiWalkNamespace(ACPI_TYPE_THERMAL, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX, thermal_found,
+                      NULL, &w, NULL);
+    AcpiWalkNamespace(ACPI_TYPE_METHOD, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX, backlight_found,
+                      NULL, &w, NULL);
     return w.count;
 }

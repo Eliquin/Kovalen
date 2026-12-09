@@ -643,7 +643,7 @@ static const struct command commands[] = {
     { "lspci",    cmd_lspci,    CAT_DEVICES,  0,
       "list PCI devices", NULL },
     { "acpi",     cmd_acpi,     CAT_DEVICES,  ROOT,
-      "the firmware's AML: 'acpi', 'acpi tree \\_SB', 'acpi eval PATH._BST', 'acpi events'",
+      "the firmware's AML: 'acpi', 'acpi devices', 'acpi tree \\_SB', 'acpi eval PATH._BST', 'acpi events'; '> FILE' saves it",
       NULL },
     { "input",    cmd_input,    CAT_DEVICES,  0,
       "show the keyboard and mouse: devices, pointer, locks", NULL },

@@ -124,6 +124,13 @@ void acpi_aml_result_text(const struct aml_result *r, char *out, size_t size);
 long acpi_aml_tree(const char *path, void (*line)(const char *text, void *context),
                    void *context);
 
+/* The devices worth knowing about, one line each: what it is and its path
+ * ("battery                \_SB.PCI0.LPCB.EC0.BAT0"). Batteries, AC
+ * adapters, the lid, power and sleep buttons, embedded controllers, fans,
+ * thermal zones and displays with a backlight (_BCL). Present devices only
+ * (their _STA). Returns how many, or -ENODEV. */
+long acpi_aml_devices(void (*line)(const char *text, void *context), void *context);
+
 /* ---- what the firmware told us -------------------------------------------- */
 
 enum aml_event_kind {
