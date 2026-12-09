@@ -629,6 +629,67 @@ playback of 1080p video, decoded on the processor; 4K is not a goal yet.
   hardware needs a GPU driver and is far off; the processor path doesn't
   depend on it.
 
+**Safe saving** (from an outside review of Kondensar, December 2026; the
+review's fixes are in, see the Kondensar hardening commit). Three steps,
+in the owner's order, then two smaller ones. They matter for every
+program that saves files, not just Kondensar.
+
+1. **Replace a file in one step (kernel).** Today `file_rename` refuses a
+   name that exists (FAT, exFAT, the RAM file system: -EEXIST), so every
+   saver moves the old file aside first and renames twice: a crash between
+   the two leaves the name missing, with the old file under another name
+   (Kondensar's `.kz-old-PID-N`, the settings library's `.old`/`.new`
+   recovery rules). Plan:
+   - A new call, `file_replace(from, to)` (SYS_FILE_REPLACE, or a flag on
+     rename): replaces a *file* (never a folder, never across volumes, a
+     file open elsewhere -EBUSY as now). Kovalen's own call, documented
+     in the ABI; musl's `rename` maps to it later.
+   - Per file system: the RAM file system swaps one directory pointer.
+     FAT and exFAT: the name's directory entry is rewritten to point at the
+     new data (first cluster, size, times) in **one sector write** - the
+     moment the name changes from old to new - then the source entry is
+     removed and the old clusters freed. exFAT entry sets carry a checksum,
+     so a torn write is seen; an entry set that would cross a sector
+     boundary is moved first. ext4 and NTFS stay read-only (-EROFS).
+   - Crash tests: a fault point after each write of the replace (the
+     `hw-fault` harness style: the QEMU run stops there, the next boot
+     checks the volume); after any cut the name holds the whole old file
+     or the whole new one, and exFAT's check (`disk check`) repairs what
+     is left (a lost source entry, unfreed clusters) without losing either.
+   - Then the savers use it: Kondensar (`kzp_rename` keeps the aside path
+     only for file systems without it), the settings library (the
+     `.old`/`.new` recovery stays to read what older builds left), Notepad,
+     Paint, Files, Search, Music, Calendar, securityk.
+2. **Data on the disk before the name changes.** A rename can reach the
+   disk before the file's data does (the cache writes back later), so a
+   power cut can leave a complete-looking name over an empty or short
+   file. `fs_sync_path` exists (the volume's cached data written, -EIO if
+   it didn't all arrive); Kondensar doesn't call it yet. Plan: Kondensar
+   syncs before the rename of a created or added archive, and once at the
+   end of an extraction (one sync per file would make a 10 000-file
+   extraction crawl; the files are whole or absent, and the last ones are
+   on the disk when it says "done"). Check every other saver for the same
+   gap (Notepad, Paint, settings, Calendar, securityk) with a KTEST each:
+   save, cut power, boot, the file is the old or the new one, whole. If
+   whole-volume syncs prove slow, a per-file `SYS_FILE_SYNC` (fsync) is
+   the next kernel item.
+3. **Simulated out-of-memory in the host tests.** The host builds of
+   Kondensar (and later the settings, fonts and app-list libraries) link
+   malloc, calloc, realloc and strdup through a counter
+   (`-Wl,--wrap=malloc` ...); each test scenario runs again with the Nth
+   allocation failing, for every N it makes. Each run must end with a
+   clean error status, no crash, nothing leaked (AddressSanitizer's leak
+   check) and no partial file left. This tests every out-of-memory path
+   instead of trusting them by reading - including verify's error path,
+   which nothing else reaches.
+4. **Leftovers in Files.** Kondensar now reports a `.kz-part-*` or
+   `.kz-old-*` file left by an interrupted write instead of deleting it;
+   Files shows such files with a note and a *Delete* button.
+5. **Fuzz the name rules and archive creation**: `kz_name_fit` and
+   `kz_name_clean` with random names (Windows rules on and off: the result
+   always obeys the rules or is an error), and `kz_create` over random
+   trees of names, as the archive readers are fuzzed now.
+
 **Kondensar - archives, like KDE's Ark** (track A; owner's request,
 December 2026):
 1. ✅ **The library and the command** (December 2026): `user/lib/kondensar`

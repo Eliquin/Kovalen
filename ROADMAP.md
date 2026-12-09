@@ -1197,6 +1197,18 @@ processor), laid during the musl port:
 - [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and
       a media player. Hardware decoding needs a GPU driver: far off
 
+**Safe saving** (from an outside review of Kondensar; its fixes are in;
+details in PLAN.md "Safe saving"):
+- [ ] Replace a file in one step in the kernel (`file_replace`): FAT and
+      exFAT switch the name to the new data in one sector write; crash
+      tests; then every saver uses it
+- [ ] Data on the disk before the name changes: Kondensar and the other
+      savers call `fs_sync_path` before renaming; power-cut KTESTs
+- [ ] Simulated out-of-memory in the host tests: every allocation made to
+      fail in turn, each must end in a clean error with nothing leaked
+- [ ] Files shows leftovers of interrupted writes with a *Delete* button;
+      fuzzing of the name rules and of archive creation
+
 **Later: apps from strangers** (after TLS, the toolkit and per-app
 rights; PLAN.md "Apps from strangers"):
 - [ ] Signed apps: the owner's offline Kovalen root key (on a hardware
