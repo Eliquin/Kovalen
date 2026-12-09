@@ -1,0 +1,87 @@
+/*
+ * fuzz_appconf.c - app.conf, the file at the top of every app package
+ * and installed app (tools/fuzz/net).
+ *
+ * It comes from whoever made the package: `install` (user/programs/
+ * kondensar/install.c) reads it from the .kapp before anything is
+ * unpacked, and the desktop's app list reads it from /InstalledApps. Both
+ * use user/lib/appconf.c, built here unchanged.
+ *
+ * Input: the text of an app.conf. Checked:
+ *   - appconf_parse never writes past its fields: each is NUL-terminated
+ *     within its size; `why` is NUL-terminated, even one byte long;
+ *   - what it accepts obeys the rules: a good name (no '/', no leading
+ *     '.'), a program path inside the folder (no "..", not absolute), an
+ *     icon that is such a path too, no control characters in any field;
+ *   - the same text parses the same way again (no hidden state).
+ */
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include "fuzz_net.h"
+#include "appconf.h"
+
+const char *fuzz_target_name = "appconf";
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "appconf: broken promise: %s\n", #c); abort(); } } while (0)
+
+static bool terminated(const char *field, size_t size)
+{
+    return memchr(field, '\0', size) != NULL;
+}
+
+static bool printable(const char *s)
+{
+    for (; *s; s++)
+        if ((unsigned char)*s < 0x20 || *s == 0x7f)
+            return false;
+    return true;
+}
+
+static bool path_inside(const char *p)
+{
+    return p[0] != '/' && p[0] != '.' && strstr(p, "/.") == NULL && strstr(p, "//") == NULL;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    char *text = malloc(size ? size : 1);
+    if (text == NULL)
+        abort();
+    memcpy(text, data, size);
+
+    static struct appconf conf, again;
+    memset(&conf, 0x55, sizeof conf);
+    char why[96];
+    memset(why, 0x55, sizeof why);
+    int r = appconf_parse(text, size, &conf, why, sizeof why);
+    CHECK(r == 0 || r == -1);
+    if (r < 0) {
+        CHECK(terminated(why, sizeof why) && why[0] != '\0');
+    } else {
+        CHECK(size <= APPCONF_MAX);
+        CHECK(terminated(conf.name, sizeof conf.name));
+        CHECK(terminated(conf.version, sizeof conf.version));
+        CHECK(terminated(conf.program, sizeof conf.program));
+        CHECK(terminated(conf.title, sizeof conf.title));
+        CHECK(terminated(conf.icon, sizeof conf.icon));
+        CHECK(terminated(conf.description, sizeof conf.description));
+        CHECK(appconf_name_ok(conf.name) && strchr(conf.name, '/') == NULL);
+        CHECK(appconf_path_ok(conf.program) && path_inside(conf.program));
+        CHECK(conf.icon[0] == '\0' || (appconf_path_ok(conf.icon) && path_inside(conf.icon)));
+        CHECK(conf.version[0] != '\0' && conf.title[0] != '\0');
+        CHECK(printable(conf.version) && printable(conf.title) && printable(conf.description));
+    }
+    /* Again, with a one-byte `why`, and with none. */
+    char tiny[1] = { 'x' };
+    CHECK(appconf_parse(text, size, &again, tiny, sizeof tiny) == r);
+    CHECK(r == 0 || tiny[0] == '\0');
+    CHECK(appconf_parse(text, size, &again, NULL, 0) == r);
+    if (r == 0)
+        CHECK(strcmp(conf.name, again.name) == 0 && strcmp(conf.program, again.program) == 0 &&
+              strcmp(conf.title, again.title) == 0 && strcmp(conf.icon, again.icon) == 0 &&
+              strcmp(conf.version, again.version) == 0 &&
+              strcmp(conf.description, again.description) == 0);
+    free(text);
+    return 0;
+}

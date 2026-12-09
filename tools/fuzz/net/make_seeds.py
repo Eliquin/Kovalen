@@ -183,6 +183,29 @@ def fwconf_seeds():
             "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n"}
 
 
+def applist_seeds():
+    # The list as the kernel writes it (src/security/apps_list.c).
+    head = ("# Kovalen: the installed apps (/InstalledApps). Written by the kernel through\n"
+            "# the security service when root installs or uninstalls an app; see\n"
+            "# src/security/apps.h. A changed line stops every installed app.\n"
+            "kovalen-installed-apps 1\n")
+    one = "app\thello-window\t0123456789abcdef\thello-window\t" + "ab" * 64 + "\n"
+    two = "app\tpaint-2\tfedcba9876543210\tbin/paint.elf\t" + "0f" * 64 + "\n"
+    return {"empty": head.encode(), "one": (head + one).encode(),
+            "two": (head + one + two).encode(), "twice": (head + one + one).encode(),
+            "crlf": (head + one).replace("\n", "\r\n").encode()}
+
+
+def appconf_seeds():
+    good = ('# Hello Window\nname = hello-window\nversion = 1.0\nprogram = hello-window\n'
+            'title = "Hello \\"Window\\""\nicon = icon.png\n'
+            'description = Says hello in a window\n')
+    return {"good": good.encode(),
+            "least": b"name=a\nversion=1\nprogram=bin/a\n",
+            "slip": b"name = a\nversion = 1\nprogram = ../../bin/sh\n",
+            "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n"}
+
+
 def accounts_seeds():
     # Byte 0 even: an accounts file as accountk writes it; odd: a request.
     salt, digest = "00" * 16, "ab" * 32
@@ -280,7 +303,8 @@ def main():
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
-               "searchidx": searchidx_seeds(), "fonts": font_seeds()}
+               "searchidx": searchidx_seeds(), "fonts": font_seeds(),
+               "applist": applist_seeds(), "appconf": appconf_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)
