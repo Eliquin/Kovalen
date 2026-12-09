@@ -17,6 +17,7 @@
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/aml_internal.h"
 #include "shell/power.h"
+#include "arch/x86_64/cpu_power.h"
 #include "session/session.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
@@ -492,6 +493,9 @@ static uint64_t refresh(bool read_firmware)
         .discharging = p.state == HWINFO_POWER_STATE_DISCHARGING && !ac_online,
         .critical = critical,
     };
+    /* The processor's profile: Power saver while on the battery, when the
+     * person wants that (arch/x86_64/cpu_power.h). */
+    cpu_power_set_on_battery(in.discharging);
     uint64_t confirm_at = 0;
     enum battery_action action = BATTERY_NOTHING;
     if (reading)

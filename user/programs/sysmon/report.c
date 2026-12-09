@@ -374,6 +374,41 @@ static const char *aml_text(const struct inventory *inv, char *out, size_t size)
     return out;
 }
 
+/* The processor's power management, in a few lines (`hw`, the report). */
+static void cpu_power_lines(struct writer *w, const struct snapshot *snap)
+{
+    if (snap == NULL || !snap->cpu_power_valid)
+        return;
+    const struct hwinfo_cpu_power *c = &snap->cpu_power;
+    put(w, "Power mode:   %s", cpu_profile_name(c->profile));
+    if (c->profile != c->profile_chosen)
+        put(w, " (on battery; chosen %s)", cpu_profile_name(c->profile_chosen));
+    put(w, "; Power saver on battery %s\n", c->saver_on_battery ? "on" : "off");
+    put(w, "Speed Shift:  %s", !(c->flags & HWINFO_CPUPM_HWP) ? "not on this processor"
+                               : (c->flags & HWINFO_CPUPM_HWP_ON) ? "on" : "off");
+    if (c->flags & HWINFO_CPUPM_NOHWP)
+        put(w, " (boot option nohwp)");
+    if (c->hwp_highest != 0)
+        put(w, ", performance %u-%u (efficient %u, guaranteed %u), request %u-%u EPP 0x%02x",
+            c->hwp_lowest, c->hwp_highest, c->hwp_efficient, c->hwp_guaranteed, c->req_min,
+            c->req_max, c->req_epp);
+    put(w, "; %u of %u processors\n", c->cpus_applied, c->cpus_online);
+    put(w, "Idle states:  %s:", c->idle_source == HWINFO_IDLE_CST ? "the firmware's _CST"
+                                : c->idle_source == HWINFO_IDLE_CPUID ? "CPUID" : "hlt only");
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++)
+        total += c->cstates[i].residency_us;
+    for (uint32_t i = 0; i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++) {
+        char name[8];
+        memcpy(name, c->cstates[i].name, sizeof name);
+        name[sizeof name - 1] = '\0';
+        uint64_t share = total ? c->cstates[i].residency_us * 1000 / total : 0;
+        put(w, " %s %lu.%lu%%", name, (unsigned long)(share / 10), (unsigned long)(share % 10));
+    }
+    put(w, " of the time asleep%s%s\n", (c->flags & HWINFO_CPUPM_IDLE_HALT) ? " (idle=halt)" : "",
+        (c->flags & HWINFO_CPUPM_ARAT) ? "" : " (no ARAT)");
+}
+
 static void part_board(struct writer *w, const struct snapshot *snap,
                        const struct inventory *inv)
 {
@@ -532,6 +567,7 @@ static void part_devices(struct writer *w, const struct snapshot *snap,
             put(w, "  None.\n");
         return;
     }
+    cpu_power_lines(w, snap);
     put(w, "\nACPI tables:");
     for (uint32_t i = 0; i < inv->acpi.count; i++)
         put(w, " %.4s%s", inv->acpi.tables[i].signature,

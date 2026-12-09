@@ -112,6 +112,8 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/lapic.h"
+#include "arch/x86_64/cpu_idle.h"
+#include "arch/x86_64/cpu_power.h"
 
 /* Size of the kernel's main stack (allocated in phase 1). */
 #define BOOT_STACK_PAGES 16             /* 64 KiB */
@@ -655,6 +657,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     boot_stage_begin(BOOT_STAGE_PROCESSORS);
     STEP(52, "Starting the other processors");
     log_processors();
+    /* Idle states (CPUID's; the firmware's _CST comes with the AML
+     * interpreter) and Speed Shift with the Balanced profile on every
+     * processor (arch/x86_64/cpu_idle.h, cpu_power.h). Boot options
+     * idle=halt and nohwp turn them off. */
+    cpu_idle_init();
+    cpu_power_init();
 
     /* Keyboard and mouse. Their setup waits for the devices' answers
      * (with time limits), so it needs the timer ticking. */

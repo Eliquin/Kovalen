@@ -7,6 +7,7 @@
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
 #include "drivers/acpi/battery.h"
+#include "drivers/acpi/cstate.h"
 #include "abi/syscall.h"
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
@@ -307,6 +308,8 @@ void acpi_aml_init(void)
         klog_detail("\\_S5: sleep type %u/%u (through the interpreter)", a, b);
     /* The batteries, the charger, the lid and the power policy. */
     battery_start();
+    /* The processors' idle states (_OSC/_PDC, then _CST). */
+    acpi_cstates_init();
 }
 
 void acpi_aml_summary(struct aml_summary *out)

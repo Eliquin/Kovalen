@@ -371,6 +371,27 @@ bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint
     return true;
 }
 
+bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_ms,
+                        uint32_t cpus, int64_t *out)
+{
+    if (residency1_us < residency0_us || interval_ms == 0 || cpus == 0)
+        return false;
+    uint64_t d = residency1_us - residency0_us;
+    uint64_t whole = interval_ms * 1000ull * cpus;      /* us of processor time */
+    uint64_t milli = d >= whole ? 100000 : d * 100000 / whole;
+    *out = (int64_t)milli;
+    return true;
+}
+
+const char *cpu_profile_name(uint32_t profile)
+{
+    switch (profile) {
+    case HWINFO_PROFILE_SAVER:       return "Power saver";
+    case HWINFO_PROFILE_PERFORMANCE: return "Performance";
+    default:                         return "Balanced";
+    }
+}
+
 bool clock_active_milli(uint64_t aperf0, uint64_t aperf1, uint64_t mperf0, uint64_t mperf1,
                         uint64_t tsc_hz, int64_t *out)
 {
@@ -722,6 +743,8 @@ static const struct {
     { "msi=off",         "interrupts by line, not by message" },
     { "efivars=off",     "not asking the firmware about Secure Boot" },
     { "acpi=noaml",      "the AML interpreter off (ACPI tables and power-off only)" },
+    { "idle=halt",       "the processor idles with HLT only (no deep sleep states)" },
+    { "nohwp",           "the processor's frequency control left as the firmware set it" },
     { "securityk=off",   "the security service off" },
     { "securityd=off",   "the security service off" },
     { "service.securityk=off", "the security service off" },

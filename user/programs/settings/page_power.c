@@ -10,6 +10,12 @@
  *   When the lid     Shut down (the default) or Do nothing - [power] lid
  *   closes           in desktop.conf; the desktop hands it to the kernel
  *                    (POWER_POLICY_LID), which forgets it at log-out
+ *   Power mode       Power saver, Balanced (the default) or Performance -
+ *                    [power] profile; "Use Power saver on battery"
+ *                    ([power] saver_on_battery, on by default). The
+ *                    desktop hands both to the kernel (POWER_POLICY_CPU_
+ *                    PROFILE, _SAVER_ON_BATTERY), which sets the
+ *                    processor's Speed Shift range and energy preference
  *   Low battery      what happens at 10 %, 5 % and 2 % - fixed, shown
  *
  * Kovalen never sleeps or hibernates: closing the lid shuts it down
@@ -17,7 +23,7 @@
  */
 #include "settingsapp.h"
 
-enum { ID_LID = 1 };
+enum { ID_LID = 1, ID_PROFILE, ID_SAVER };
 
 static struct hwinfo_power pw;
 static bool have_pw;
@@ -43,6 +49,32 @@ static bool lid_nothing(void)
                           ? settings_get_string(app.desktop, "power", "lid", "shutdown")
                           : "shutdown";
     return strcmp(lid, "nothing") == 0;
+}
+
+/* [power] profile: "saver", "balanced" (the default), "performance". */
+static const char *const profile_keys[HWINFO_PROFILE_COUNT] = { "saver", "balanced",
+                                                                 "performance" };
+
+static uint32_t chosen_profile(void)
+{
+    const char *v = app.desktop != NULL
+                        ? settings_get_string(app.desktop, "power", "profile", "balanced")
+                        : "balanced";
+    for (uint32_t i = 0; i < HWINFO_PROFILE_COUNT; i++)
+        if (strcmp(v, profile_keys[i]) == 0)
+            return i;
+    return HWINFO_PROFILE_BALANCED;
+}
+
+static bool saver_on_battery(void)
+{
+    return app.desktop == NULL || settings_get_bool(app.desktop, "power", "saver_on_battery",
+                                                    true);
+}
+
+static bool have_cpu(void)
+{
+    return have_pw && pw.h.size >= sizeof pw && pw.h.version >= 2;
 }
 
 static void enter(void)
@@ -191,6 +223,49 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
                   "while you are logged in; after you log out a closed lid shuts down again.") +
         GAP_SECTION;
 
+    /* The processor's power mode. */
+    y = draw_heading(s, x, y, w, "Power mode");
+    {
+        static const char *const modes[HWINFO_PROFILE_COUNT] = { "Power saver", "Balanced",
+                                                                  "Performance" };
+        int32_t mode_w = segmented_width(modes, HWINFO_PROFILE_COUNT);
+        bool tight = w - mode_w - 2 * CARD_PAD < 220;
+        int32_t mode_h = tight ? 92 : 60;
+        card = gfx_rect_make(x, y, w, mode_h + 56);
+        draw_card(s, card);
+        const char *detail = "How fast the processor may run, and how much power it may draw";
+        if (have_cpu() && !(pw.cpu.flags & HWINFO_CPUPM_HWP))
+            detail = "This processor has no Speed Shift: its firmware sets the clock";
+        draw_row(s, gfx_rect_make(x, y, tight ? w : w - mode_w - 20, tight ? 50 : mode_h),
+                 "Power mode", detail, NULL);
+        anchor_add("Power mode", gfx_rect_make(x, y, w, mode_h));
+        ui_segmented(s, x + w - CARD_PAD, tight ? y + 66 : y + mode_h / 2, ID_PROFILE, modes,
+                     HWINFO_PROFILE_COUNT, (int)chosen_profile(), app.desktop != NULL);
+        y += mode_h;
+        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Use Power saver on battery",
+                 "Back to your choice when the charger is plugged in", NULL);
+        anchor_add("Use Power saver on battery", gfx_rect_make(x, y, w, 56));
+        ui_switch(s, x + w - CARD_PAD, y + 28, ID_SAVER, saver_on_battery(), app.desktop != NULL);
+        y += 56 + GAP_AFTER_CARD;
+        if (have_cpu()) {
+            const struct hwinfo_cpu_power *c = &pw.cpu;
+            char idle[32];
+            if (c->cstate_count > 0)
+                snprintf(idle, sizeof idle, "%s", c->cstates[c->cstate_count - 1].name);
+            else
+                strlcpy(idle, "C1", sizeof idle);
+            snprintf(line, sizeof line, "In force now: %s%s. Speed Shift %s; idle down to %s.",
+                     c->profile == HWINFO_PROFILE_SAVER ? "Power saver"
+                     : c->profile == HWINFO_PROFILE_PERFORMANCE ? "Performance" : "Balanced",
+                     c->profile != c->profile_chosen ? " (on battery)" : "",
+                     (c->flags & HWINFO_CPUPM_HWP_ON) ? "on"
+                     : (c->flags & HWINFO_CPUPM_HWP) ? "off" : "not available", idle);
+            y = draw_note(s, x, y, w, line);
+        }
+        y += GAP_SECTION;
+    }
+
     /* Low battery: fixed. */
     y = draw_heading(s, x, y, w, "Low battery");
     uint32_t lo = have_pw && pw.warn_low ? pw.warn_low : 10;
@@ -236,6 +311,25 @@ static void activate(int id, int value)
                                             : "Closing the lid shuts Kovalen down.");
         }
     }
+    if (id == ID_PROFILE && value >= 0 && value < (int)HWINFO_PROFILE_COUNT &&
+        (uint32_t)value != chosen_profile()) {
+        settings_set_string(app.desktop, "power", "profile", profile_keys[value]);
+        if (app_save_desktop()) {
+            int err = power_policy(POWER_POLICY_CPU_PROFILE, (uint64_t)value);
+            if (err < 0)
+                app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
+        }
+    }
+    if (id == ID_SAVER) {
+        bool on = !saver_on_battery();
+        settings_set_bool(app.desktop, "power", "saver_on_battery", on);
+        if (app_save_desktop()) {
+            int err = power_policy(POWER_POLICY_SAVER_ON_BATTERY, on ? 1 : 0);
+            if (err < 0)
+                app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
+        }
+    }
+    have_pw = power_status(&pw) == 0;
     app_redraw();
 }
 
@@ -244,7 +338,9 @@ const struct page page_power = {
     .key = "power",
     .keywords = "Battery=Charge|Charge|Charging=Charge|Time left=Charge|Health|Wear=Health|"
                 "Cycles=Health|When the lid closes|Lid=When the lid closes|"
-                "Laptop=When the lid closes|Low battery|Shut down|Shutdown=Shut down",
+                "Laptop=When the lid closes|Low battery|Shut down|Shutdown=Shut down|"
+                "Power mode|Profile=Power mode|Performance=Power mode|Power saver=Power mode|"
+                "Battery saver=Use Power saver on battery|Use Power saver on battery",
     .icon = ICON_POWER,
     .group_end = false,
     .enter = enter,

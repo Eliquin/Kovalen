@@ -47,6 +47,7 @@
 #include "shell/hw_cmds.h"
 #include "shell/acpi_cmds.h"
 #include "shell/battery_cmds.h"
+#include "shell/power_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -652,6 +653,9 @@ static const struct command commands[] = {
     /* CAT_POWER */
     { "battery",  cmd_battery,  CAT_POWER,    0,
       "the battery, the charger and the lid: charge, time left, wear, cycles", NULL },
+    { "power",    cmd_power,    CAT_POWER,    0,
+      "the processor's power: profile, Speed Shift, idle states, clocks; "
+      "'power saver|balanced|performance', 'power battery-saver on|off'", NULL },
     { "reboot",   cmd_reboot,   CAT_POWER,    0,
       "save everything and restart the computer", NULL },
     { "shutdown", cmd_shutdown, CAT_POWER,    0,

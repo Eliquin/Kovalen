@@ -41,6 +41,15 @@
  * [power] lid in desktop.conf: shutdown (the default) or nothing. The
  * desktop hands it to the kernel at the start and whenever it changes
  * (POWER_POLICY_LID); the kernel forgets it when this person logs out.
+ *
+ * THE POWER MODE
+ * [power] profile (saver, balanced - the default -, performance) and
+ * [power] saver_on_battery (true by default) are handed to the kernel the
+ * same way (POWER_POLICY_CPU_PROFILE, POWER_POLICY_SAVER_ON_BATTERY); it
+ * sets the processor's Speed Shift range and energy preference, and
+ * switches to Power saver itself when the charger is unplugged. The
+ * flyout shows the mode in force with the three to pick from (saved in
+ * desktop.conf, as Settings > Power does).
  */
 #include "desktop.h"
 
@@ -56,7 +65,11 @@ static struct {
     uint64_t            seen_button;    /* button_sequence answered        */
     uint32_t            kept_box;       /* the "very low" message box      */
     uint32_t            lid_sent;       /* HWINFO_LID_* handed over, +1    */
+    uint32_t            profile_sent;   /* HWINFO_PROFILE_* handed over, +1 */
+    uint32_t            saver_sent;     /* saver_on_battery handed over, +1 */
     struct gfx_rect     settings_link;  /* in the flyout                   */
+    struct gfx_rect     modes[HWINFO_PROFILE_COUNT];    /* in the flyout   */
+    int                 mode_hover;     /* -1: none                        */
     bool                link_hover;
 } bt;
 
@@ -171,6 +184,54 @@ static void row(struct gfx_surface *s, int32_t *y, const char *label, const char
     *y += ROW;
 }
 
+static const char *const mode_names[HWINFO_PROFILE_COUNT] = { "Saver", "Balanced",
+                                                               "Performance" };
+static const char *const mode_keys[HWINFO_PROFILE_COUNT] = { "saver", "balanced",
+                                                              "performance" };
+
+static uint32_t chosen_profile(void)
+{
+    const char *v = settings_get_string(desktop.settings, "power", "profile", "balanced");
+    for (uint32_t i = 0; i < HWINFO_PROFILE_COUNT; i++)
+        if (strcmp(v, mode_keys[i]) == 0)
+            return i;
+    return HWINFO_PROFILE_BALANCED;
+}
+
+/* "Power mode: Power saver (on battery)" and the three to pick from. */
+static int32_t power_mode_row(struct gfx_surface *s, int32_t y)
+{
+    bool known = bt.p.h.size >= sizeof bt.p && bt.p.h.version >= 2;
+    const struct hwinfo_cpu_power *c = &bt.p.cpu;
+    char text[64];
+    if (known)
+        snprintf(text, sizeof text, "%s%s",
+                 c->profile == HWINFO_PROFILE_SAVER ? "Power saver"
+                 : c->profile == HWINFO_PROFILE_PERFORMANCE ? "Performance" : "Balanced",
+                 c->profile != c->profile_chosen ? " (on battery)" : "");
+    else
+        strlcpy(text, "unknown", sizeof text);
+    row(s, &y, "Power mode", text);
+    int32_t x = P.x + 18, w = (P.w - 36 - 8) / HWINFO_PROFILE_COUNT;
+    uint32_t chosen = chosen_profile();
+    for (uint32_t i = 0; i < HWINFO_PROFILE_COUNT; i++) {
+        struct gfx_rect r = gfx_rect_make(x + (int32_t)i * (w + 4), y + 2, w, ROW);
+        bt.modes[i] = r;
+        if (s == NULL)
+            continue;
+        bool on = i == chosen;
+        uint32_t fill = on ? FLAT_ACCENT : bt.mode_hover == (int)i
+                                               ? gfx_rgba(0x80, 0x80, 0x80, 0x50)
+                                               : gfx_rgba(0x80, 0x80, 0x80, 0x28);
+        gfx_fill_round_rect(s, r, 6, fill);
+        gfx_draw_text_in(s, desktop.font_small, r, mode_names[i], GFX_ALIGN_CENTER,
+                         on ? gfx_rgb(0xFF, 0xFF, 0xFF) : FLAT_TEXT);
+    }
+    y += ROW + 8;
+    separator(s, &y);
+    return y;
+}
+
 static int32_t layout(struct gfx_surface *s)
 {
     char text[64];
@@ -232,6 +293,7 @@ static int32_t layout(struct gfx_surface *s)
             row(s, &y, "Warning", "The firmware says: critical");
     }
     separator(s, &y);
+    y = power_mode_row(s, y);
     if (bt.p.flags & HWINFO_POWER_LID_PRESENT)
         row(s, &y, "Closing the lid",
             bt.p.lid_action == HWINFO_LID_NOTHING ? "Does nothing" : "Shuts down");
@@ -264,9 +326,34 @@ static void flyout_refresh(void)
     damage(popup.rect);
 }
 
+static void choose_mode(uint32_t profile)
+{
+    if (profile >= HWINFO_PROFILE_COUNT || profile == chosen_profile())
+        return;
+    settings_set_string(desktop.settings, "power", "profile", mode_keys[profile]);
+    settings_save(desktop.settings);    /* a failure: only not kept */
+    bt.profile_sent = 0;
+    battery_settings_changed();         /* to the kernel, now */
+    bt.next_poll = 0;
+    battery_tick();
+    flyout_refresh();
+}
+
 static bool battery_flyout_pointer(const struct input_event *e)
 {
     bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    int hover = -1;
+    for (uint32_t i = 0; i < HWINFO_PROFILE_COUNT; i++)
+        if (gfx_rect_contains(bt.modes[i], e->x, e->y))
+            hover = (int)i;
+    if (hover != bt.mode_hover) {
+        bt.mode_hover = hover;
+        damage(popup.rect);
+    }
+    if (up && hover >= 0) {
+        choose_mode((uint32_t)hover);
+        return true;
+    }
     bool over = gfx_rect_contains(bt.settings_link, e->x, e->y);
     if (over != bt.link_hover) {
         bt.link_hover = over;
@@ -290,6 +377,7 @@ static bool battery_flyout_key(const struct input_event *e)
 static void battery_flyout_closed(void)
 {
     bt.link_hover = false;
+    bt.mode_hover = -1;
     damage(bar_rect());
 }
 
@@ -300,6 +388,7 @@ void battery_flyout_toggle(struct gfx_rect anchor)
         return;
     }
     bt.next_poll = 0;
+    bt.mode_hover = -1;
     int32_t x = anchor.x + anchor.w / 2 - FLYOUT_W / 2;
     if (x + FLYOUT_W > desktop.width - 4)
         x = desktop.width - 4 - FLYOUT_W;
@@ -377,13 +466,31 @@ void battery_settings_changed(void)
 {
     const char *lid = settings_get_string(desktop.settings, "power", "lid", "shutdown");
     uint32_t want = strcmp(lid, "nothing") == 0 ? HWINFO_LID_NOTHING : HWINFO_LID_SHUT_DOWN;
-    if (bt.lid_sent == want + 1)
-        return;
-    int err = power_policy(POWER_POLICY_LID, want);
-    if (err == 0 || err == -ENODEV || err == -ENOSYS || err == -EINVAL)
-        bt.lid_sent = want + 1;         /* done, or nothing to tell */
-    else
-        printf("desktop: can't hand over the lid setting: %s\n", error_name(err));
+    if (bt.lid_sent != want + 1) {
+        int err = power_policy(POWER_POLICY_LID, want);
+        if (err == 0 || err == -ENODEV || err == -ENOSYS || err == -EINVAL)
+            bt.lid_sent = want + 1;     /* done, or nothing to tell */
+        else
+            printf("desktop: can't hand over the lid setting: %s\n", error_name(err));
+    }
+    /* The power mode (no AML needed: the kernel takes it on any machine). */
+    uint32_t profile = chosen_profile();
+    if (bt.profile_sent != profile + 1) {
+        int err = power_policy(POWER_POLICY_CPU_PROFILE, profile);
+        if (err == 0 || err == -ENOSYS || err == -EINVAL)
+            bt.profile_sent = profile + 1;
+        else
+            printf("desktop: can't hand over the power mode: %s\n", error_name(err));
+    }
+    uint32_t saver = settings_get_bool(desktop.settings, "power", "saver_on_battery", true) ? 1
+                                                                                         : 0;
+    if (bt.saver_sent != saver + 1) {
+        int err = power_policy(POWER_POLICY_SAVER_ON_BATTERY, saver);
+        if (err == 0 || err == -ENOSYS || err == -EINVAL)
+            bt.saver_sent = saver + 1;
+        else
+            printf("desktop: can't hand over saver_on_battery: %s\n", error_name(err));
+    }
 }
 
 uint64_t battery_tick(void)
@@ -391,7 +498,7 @@ uint64_t battery_tick(void)
     if (desktop.now < bt.next_poll)
         return bt.next_poll - desktop.now;
     bt.next_poll = desktop.now + POLL_MS;
-    if (bt.lid_sent == 0)
+    if (bt.lid_sent == 0 || bt.profile_sent == 0 || bt.saver_sent == 0)
         battery_settings_changed();
     struct hwinfo_power now;
     if (power_status(&now) < 0)

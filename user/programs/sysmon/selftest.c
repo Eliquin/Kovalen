@@ -243,6 +243,12 @@ static void test_registers(void)
     CHECK(!clock_active_milli(5, 4, 0, 1, hz, &v), "counter went back");
     CHECK(!clock_effective_milli(0, 1, 7, 7, hz, &v), "no time passed");
     CHECK(!clock_effective_milli(0, 1, 0, 1, 0, &v), "TSC rate unknown");
+    /* C-state residency: 12 processors, 1 s, 9 s of C6 between them = 75 %. */
+    CHECK(cstate_share_milli(1000, 1000 + 9000000, 1000, 12, &v) && v == 75000,
+          "C6 75%%: %ld", (long)v);
+    CHECK(cstate_share_milli(0, 99000000, 1000, 12, &v) && v == 100000, "capped at 100%%");
+    CHECK(!cstate_share_milli(5, 4, 1000, 12, &v), "residency went back");
+    CHECK(!cstate_share_milli(0, 4, 0, 12, &v), "no interval");
     /* RAPL: energy unit 2^-14 J (Intel's usual 0xA0E03: power 1/8 W,
      * energy 1/16384 J). 45 W for 1 s = 45 * 16384 units. */
     uint64_t unit = 0xA0E03;

@@ -24,6 +24,8 @@
 #include "sync/spinlock.h"
 #include "drivers/timer.h"
 #include "drivers/acpi/battery.h"
+#include "arch/x86_64/cpu_power.h"
+#include "arch/x86_64/cpu_idle.h"
 #include "proc/syscall_audio.h"
 #include "abi/syscall.h"
 
@@ -53,6 +55,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
         return written >= sizeof(struct hwinfo_interrupts) ? 2 : 1;
     if (op == HWINFO_ACPI)
         return written >= sizeof(struct hwinfo_acpi) ? 2 : 1;
+    if (op == HWINFO_POWER)
+        return written >= sizeof(struct hwinfo_power) ? 2 : 1;
     if (op == HWINFO_SYSTEM)
         return written >= sizeof(struct hwinfo_system) ? 4
              : written >= HWINFO_SYSTEM_V3_SIZE      ? 3
@@ -163,7 +167,15 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         driver_list_report(answer);
         storage_driver_report(answer);
         break;
-    case HWINFO_POWER:      battery_read(answer, root); break;
+    case HWINFO_POWER: {
+        struct hwinfo_power *p = answer;
+        battery_read(p, root);
+        /* The processor's part, whether or not the power service runs. */
+        memset(&p->cpu, 0, sizeof p->cpu);
+        cpu_power_report(&p->cpu);
+        cpu_idle_report(&p->cpu);
+        break;
+    }
     }
     if (rc < 0)
         return rc;
@@ -220,10 +232,19 @@ int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
     if (b != 0 || c != 0 || d != 0)
         return -EINVAL;
     struct cred me = cred_current();
-    if (op > POWER_POLICY_BUTTON_CANCEL)
+    if (op > POWER_POLICY_SAVER_ON_BATTERY)
+        return -EINVAL;
+    if (op == POWER_POLICY_CPU_PROFILE && a >= HWINFO_PROFILE_COUNT)
+        return -EINVAL;
+    if (op == POWER_POLICY_SAVER_ON_BATTERY && a > 1)
         return -EINVAL;
     if (!audio_may_change_volume(&me))
         return -EPERM;
+    /* The processor's profile needs no AML (arch/x86_64/cpu_power.h). */
+    if (op == POWER_POLICY_CPU_PROFILE)
+        return cpu_power_set_profile((uint32_t)a);
+    if (op == POWER_POLICY_SAVER_ON_BATTERY)
+        return cpu_power_set_saver_on_battery(a != 0);
     if (!battery_running())
         return -ENODEV;
     switch (op) {

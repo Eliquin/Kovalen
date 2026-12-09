@@ -67,6 +67,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "drivers/sensors/sensors.h"   /* cpu_sensors_tick */
+#include "arch/x86_64/cpu_power.h"       /* cpu_power_tick */
 
 /* "Start the other CPUs for us" - Limine fills in the response. No flags:
  * we don't ask for x2APIC mode, but cope if the firmware chose it. */
@@ -419,6 +420,7 @@ void smp_timer_interrupt(const struct interrupt_frame *frame)
     if (this_cpu()->tsc_adjust_repairs != repairs)
         timer_lapic_rearm();                /* a TSC deadline was armed on the old TSC */
     cpu_sensors_tick();                     /* the System Monitor asked? (one compare) */
+    cpu_power_tick();                       /* a new power profile? (one compare) */
 }
 
 static void pause_if_asked(void);

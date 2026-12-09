@@ -14,6 +14,14 @@
  *   \_SB.KTST   helpers: NTFY (Notify a device on request), WLID (AML
  *               writing an EC register), SPIN (a loop that never ends:
  *               the loop limit must stop it)
+ *   \_SB.KCPU   a processor's idle states for src/arch/x86_64/
+ *               cpu_power_test.c: _OSC (keeps the capabilities it was
+ *               given in OSCC) and a _CST as a Comet Lake laptop's
+ *               firmware has it, plus an I/O-port entry and a hint no
+ *               processor lists. _HID "KOV0007", NOT ACPI0007, so the boot
+ *               leaves it alone (its states are never used)
+ *   \_SB.KCP2   only _PDC (keeps its capabilities in PDCC)
+ *   \_SB.KCP3   an _OSC that answers "failed"
  *
  * The battery, adapter and lid read the EC's registers once the EC is
  * there (ECON), else the defaults below: so a test changes what they
@@ -202,6 +210,107 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
                 }
 
                 Return (One)
+            }
+        }
+
+        Device (KCPU)
+        {
+            Name (_HID, "KOV0007")
+            Name (_UID, One)
+            Name (OSCC, Zero)
+            Method (_OSC, 4, Serialized)
+            {
+                CreateDWordField (Arg3, Zero, STS0)
+                CreateDWordField (Arg3, 0x04, CAP0)
+                If ((Arg0 == ToUUID ("4077a616-290c-47be-9ebd-d87058713953")))
+                {
+                    OSCC = CAP0
+                }
+                Else
+                {
+                    STS0 |= 0x04    /* unknown UUID */
+                }
+
+                Return (Arg3)
+            }
+
+            Name (_CST, Package (0x06)
+            {
+                0x05,
+                Package (0x04)      /* C1: MWAIT 0x00 */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000000, 0x01, )
+                    },
+                    One,
+                    One,
+                    1000
+                },
+                Package (0x04)      /* C6: MWAIT 0x20 */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000020, 0x03, )
+                    },
+                    0x02,
+                    0x97,
+                    200
+                },
+                Package (0x04)      /* C10: MWAIT 0x60 */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000060, 0x03, )
+                    },
+                    0x03,
+                    0x0418,
+                    100
+                },
+                Package (0x04)      /* an I/O-port C3: not used */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (SystemIO, 0x08, 0x00, 0x0000000000001816, , )
+                    },
+                    0x03,
+                    0xFD,
+                    150
+                },
+                Package (0x04)      /* MWAIT 0x52: no processor lists it */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000052, 0x03, )
+                    },
+                    0x03,
+                    0x0800,
+                    50
+                }
+            })
+        }
+
+        Device (KCP2)
+        {
+            Name (_HID, "KOV0007")
+            Name (_UID, 0x02)
+            Name (PDCC, Zero)
+            Method (_PDC, 1, Serialized)
+            {
+                CreateDWordField (Arg0, 0x08, CAPS)
+                PDCC = CAPS
+            }
+        }
+
+        Device (KCP3)
+        {
+            Name (_HID, "KOV0007")
+            Name (_UID, 0x03)
+            Method (_OSC, 4, Serialized)
+            {
+                CreateDWordField (Arg3, Zero, STS0)
+                STS0 |= 0x02        /* "_OSC failure" */
+                Return (Arg3)
             }
         }
 

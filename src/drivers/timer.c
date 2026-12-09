@@ -929,6 +929,17 @@ void timer_lapic_rearm(void)
     event_rearm(e, index, timer_uptime_ns());
 }
 
+uint64_t timer_next_event_ns(uint64_t now)
+{
+    uint32_t index = this_cpu_index();
+    if (index >= MAX_CPUS)
+        return now + TIMER_TICK_NS;
+    const struct cpu_events *e = &events[index];
+    if (!e->started || (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE))
+        return now + TIMER_TICK_NS;     /* a periodic tick, or the PIT's */
+    return e->armed_ns;
+}
+
 void timer_lapic_check(void)
 {
     uint32_t index = this_cpu_index();

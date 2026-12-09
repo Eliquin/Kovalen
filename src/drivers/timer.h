@@ -94,6 +94,11 @@ void timer_events_watchdog(void);
  * make sure the timer fires by then. */
 void timer_event_request(uint64_t deadline_ns);
 
+/* This CPU, interrupts off: when its timer fires next (clock ns), for the
+ * idle governor (arch/x86_64/cpu_idle.h); UINT64_MAX if it is not armed;
+ * `now` + one tick when it ticks periodically. */
+uint64_t timer_next_event_ns(uint64_t now);
+
 /* Does CPU `index` wake sleepers at their deadline (one-shot events), or
  * only at its next tick? */
 bool timer_events_precise(uint32_t index);

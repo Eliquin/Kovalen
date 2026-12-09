@@ -378,10 +378,24 @@ struct handle_wait {
  *       The person answered "Cancel": nothing happens. (-EALREADY: there
  *       was no question.) "Shut down" and "Restart" go through initk, as
  *       any shutdown does (power() in the library).
+ *   POWER_POLICY_CPU_PROFILE (a = HWINFO_PROFILE_SAVER, _BALANCED or
+ *       _PERFORMANCE)
+ *       The processor's power profile (src/arch/x86_64/cpu_power.h): the
+ *       Speed Shift range and energy preference every processor gets. It
+ *       stays until it is set again (the desktop sets it from [power]
+ *       profile at every login). Works without the AML interpreter (no
+ *       -ENODEV); a processor without HWP keeps its firmware's clock.
+ *   POWER_POLICY_SAVER_ON_BATTERY (a = 0 or 1)
+ *       1 (the default): Power saver is in force while the computer runs
+ *       on its battery, whatever the profile; the chosen one comes back
+ *       when the charger is plugged in. [power] saver_on_battery.
+ * Only a profile number goes in: no program can name a register.
  */
 #define POWER_POLICY_LID            0u
 #define POWER_POLICY_BUTTON_SHOWN   1u
 #define POWER_POLICY_BUTTON_CANCEL  2u
+#define POWER_POLICY_CPU_PROFILE    3u
+#define POWER_POLICY_SAVER_ON_BATTERY 4u
 
 /* Filled in by SYS_SYSTEM_INFO. All sizes in bytes. */
 struct system_info {

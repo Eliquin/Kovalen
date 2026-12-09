@@ -145,6 +145,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "sched/thread.h"
+#include "arch/x86_64/cpu_idle.h"
 #include "sched/wait.h"
 #include "sched/preempt.h"
 #include "arch/x86_64/cpu.h"
@@ -781,6 +782,7 @@ static void account_previous(struct run_queue *rq, struct cpu *c, struct thread 
     previous->cpu_ns += delta;
     if (previous == c->idle) {
         rq->idle_ns += delta;
+        cpu_idle_switched_out(now);     /* a sleep ended here (cpu_idle.c) */
     } else {
         rq->busy_ns += delta;
         charge_level(rq, previous, delta);
@@ -1622,6 +1624,9 @@ void thread_sleep_ns(uint64_t nanoseconds)
  * and ends the halt at once. Work waiting on other CPUs is stolen at the
  * switch; if that fails (their lock was busy), the CPU halts anyway and
  * its next tick looks again.
+ * The sleep itself is cpu_idle_enter (arch/x86_64/cpu_idle.h): `hlt`, or
+ * `mwait` into the C-state its governor picks, entered with the same
+ * "sti; <sleep>" step.
  */
 __attribute__((noreturn)) static void idle_loop(void)
 {
@@ -1644,7 +1649,7 @@ __attribute__((noreturn)) static void idle_loop(void)
         /* Nothing to do: be found by the next wake-up. */
         __atomic_or_fetch(&idle_cpus, cpu_bit(me), __ATOMIC_RELAXED);
         raw_spin_unlock(&rq->lock);
-        cpu_enable_interrupts_and_halt();
+        cpu_idle_enter();               /* hlt or mwait: arch/x86_64/cpu_idle.h */
     }
 }
 

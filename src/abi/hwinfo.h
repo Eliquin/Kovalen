@@ -41,7 +41,9 @@
  *                                                           the lid, and what the kernel's
  *                                                           power policy is doing (see
  *                                                           "power" below): a kept answer,
- *                                                           cheap to ask once a second
+ *                                                           cheap to ask once a second;
+ *                                                           version 2: the processor's
+ *                                                           idle states, HWP, profile
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -71,6 +73,10 @@
  *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
  *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
  *                         the whole: 1)
+ *   HWINFO_POWER       2  the processor's power management (`cpu`: idle
+ *                         states, Speed Shift, the profile) appended
+ *                         (HWINFO_POWER_V1_SIZE bytes or more but less
+ *                         than the whole: 1)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -912,6 +918,89 @@ _Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is A
 #define HWINFO_POWER_REASON_LID     2u
 #define HWINFO_POWER_REASON_BUTTON  3u
 
+/*
+ * hwinfo_power.cpu (HWINFO_POWER version 2): the processor's own power
+ * management (src/arch/x86_64/cpu_power.h, cpu_idle.h; PLAN.md K step C).
+ * Filled whether or not the AML interpreter runs.
+ *
+ *   IDLE STATES. What an idle processor does: `hlt` (C1), or `mwait` with
+ *   a hint for a deeper C-state - from the firmware's _CST (its FFH
+ *   entries), else CPUID leaf 5's C1/C1E. A state deeper than C1E is used
+ *   only when the APIC timer keeps running in it (CPUID ARAT). The idle
+ *   loop picks a state per sleep from the time to the next timer event
+ *   and the recent sleeps (a small "menu" governor). usage/residency_us
+ *   add up every processor; they only ever grow (a new table, read from
+ *   _CST after the boot, starts them again).
+ *   SPEED SHIFT (HWP). The processor picks its own clock within the range
+ *   and with the energy-performance preference (EPP) the profile sets.
+ *   PROFILES. HWINFO_PROFILE_*: the person's choice (profile_chosen) and
+ *   the one in force (profile: Power saver while on battery when
+ *   saver_on_battery is set). Set with SYS_POWER_POLICY.
+ */
+#define HWINFO_PROFILE_SAVER        0u
+#define HWINFO_PROFILE_BALANCED     1u      /* the default                  */
+#define HWINFO_PROFILE_PERFORMANCE  2u
+#define HWINFO_PROFILE_COUNT        3u
+
+/* hwinfo_cpu_power.flags */
+#define HWINFO_CPUPM_HWP            (1u << 0)   /* the processor has HWP      */
+#define HWINFO_CPUPM_HWP_ON         (1u << 1)   /* ... and it is on          */
+#define HWINFO_CPUPM_HWP_FIRMWARE   (1u << 2)   /* the firmware had switched
+                                                   it on already             */
+#define HWINFO_CPUPM_EPP            (1u << 3)   /* HWP has the EPP field     */
+#define HWINFO_CPUPM_EPB            (1u << 4)   /* IA32_ENERGY_PERF_BIAS     */
+#define HWINFO_CPUPM_MWAIT          (1u << 5)   /* MONITOR/MWAIT             */
+#define HWINFO_CPUPM_ARAT           (1u << 6)   /* the APIC timer always runs */
+#define HWINFO_CPUPM_NOHWP          (1u << 7)   /* boot option nohwp: no MSR
+                                                   write at all              */
+#define HWINFO_CPUPM_IDLE_HALT      (1u << 8)   /* boot option idle=halt     */
+#define HWINFO_CPUPM_ON_BATTERY     (1u << 9)   /* the power service says so */
+#define HWINFO_CPUPM_OSC            (1u << 10)  /* _OSC or _PDC told the
+                                                   firmware what Kovalen does */
+
+/* hwinfo_cpu_power.idle_source */
+#define HWINFO_IDLE_HLT             0u      /* hlt only                     */
+#define HWINFO_IDLE_CPUID           1u      /* CPUID leaf 5: C1 (and C1E)   */
+#define HWINFO_IDLE_CST             2u      /* the firmware's _CST          */
+
+#define HWINFO_CSTATES_MAX          8
+#define HWINFO_CSTATE_HLT           0xFFFFFFFFu /* mwait_hint: `hlt`, not mwait */
+
+struct hwinfo_cstate {
+    char     name[8];                       /* "C1", "C1E", "C6", "C10"     */
+    uint32_t mwait_hint;                    /* or HWINFO_CSTATE_HLT          */
+    uint32_t latency_us;                    /* to wake up from it            */
+    uint32_t target_us;                     /* the shortest sleep worth it   */
+    uint32_t reserved;
+    uint64_t usage;                         /* times entered, all CPUs       */
+    uint64_t residency_us;                  /* time spent in it, all CPUs    */
+};
+_Static_assert(sizeof(struct hwinfo_cstate) == 40, "struct hwinfo_cstate is ABI");
+
+struct hwinfo_cpu_power {
+    uint32_t flags;                         /* HWINFO_CPUPM_*                */
+    uint32_t profile;                       /* in force: HWINFO_PROFILE_*    */
+    uint32_t profile_chosen;                /* the person's choice           */
+    uint32_t saver_on_battery;              /* 1: Power saver on battery     */
+    uint32_t idle_source;                   /* HWINFO_IDLE_*                 */
+    uint32_t cstate_count;                  /* entries in cstates[]          */
+    /* HWP: IA32_HWP_CAPABILITIES, and IA32_HWP_REQUEST as written (ratios:
+     * x 100 MHz on Intel's client processors); all 0 without HWP. */
+    uint8_t  hwp_highest, hwp_guaranteed, hwp_efficient, hwp_lowest;
+    uint8_t  req_min, req_max, req_desired, req_epp;
+    uint32_t epb;                           /* 0-15 as written, or UNKNOWN   */
+    uint32_t cpus_applied;                  /* processors running the profile */
+    uint32_t cpus_online;
+    uint32_t msr_refused;                   /* writes the allowlist refused  */
+    uint32_t msr_faults;                    /* writes the processor refused  */
+    uint32_t reserved;
+    uint64_t idle_entries;                  /* every sleep, all CPUs         */
+    struct hwinfo_cstate cstates[HWINFO_CSTATES_MAX];
+};
+#define HWINFO_CPU_POWER_SIZE   (64 + 40 * HWINFO_CSTATES_MAX)
+_Static_assert(sizeof(struct hwinfo_cpu_power) == HWINFO_CPU_POWER_SIZE,
+               "struct hwinfo_cpu_power is ABI");
+
 struct hwinfo_power {
     struct hwinfo_header h;
     uint64_t generation;                    /* rises with every change below    */
@@ -938,8 +1027,13 @@ struct hwinfo_power {
     uint64_t refreshes;                     /* firmware reads since boot        */
     uint64_t events;                        /* notifications that woke it       */
     struct hwinfo_battery batteries[HWINFO_BATTERIES_MAX];
+    /* Version 2: the processor's power management (above). */
+    struct hwinfo_cpu_power cpu;
 };
-_Static_assert(sizeof(struct hwinfo_power) == 112 + 200 * HWINFO_BATTERIES_MAX,
+#define HWINFO_POWER_V1_SIZE    (112 + 200 * HWINFO_BATTERIES_MAX)
+_Static_assert(__builtin_offsetof(struct hwinfo_power, cpu) == HWINFO_POWER_V1_SIZE,
+               "struct hwinfo_power is ABI");
+_Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V1_SIZE + HWINFO_CPU_POWER_SIZE,
                "struct hwinfo_power is ABI");
 
 #endif

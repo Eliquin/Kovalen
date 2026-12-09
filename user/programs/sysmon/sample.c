@@ -1132,6 +1132,55 @@ static void build_watchdog(struct snapshot *s)
     }
 }
 
+/* The processor's power management (HWINFO_POWER version 2): the
+ * profile and Speed Shift in the group's line, each idle state's share
+ * of the processors' time since the last sample. */
+static void build_cpu_power(struct snapshot *s, uint64_t now)
+{
+    static struct hwinfo_power pw;
+    static struct hwinfo_cpu_power prev;
+    static uint64_t prev_ms;
+    static bool prev_valid;
+    s->cpu_power_valid = power_status(&pw) == 0 && pw.h.size >= sizeof pw &&
+                         pw.h.version >= 2;
+    if (!s->cpu_power_valid) {
+        prev_valid = false;
+        return;
+    }
+    const struct hwinfo_cpu_power *c = &pw.cpu;
+    s->cpu_power = *c;
+    char detail[96];
+    snprintf(detail, sizeof detail, "%s%s; Speed Shift %s; idle: %s",
+             cpu_profile_name(c->profile), c->profile != c->profile_chosen ? " (on battery)" : "",
+             (c->flags & HWINFO_CPUPM_HWP_ON) ? "on" : (c->flags & HWINFO_CPUPM_HWP) ? "off"
+                                                                                  : "none",
+             c->idle_source == HWINFO_IDLE_CST ? "firmware _CST"
+             : c->idle_source == HWINFO_IDLE_CPUID ? "CPUID" : "hlt");
+    int g = group_add(s, "Processor power", detail);
+    /* A new table (the kernel read _CST) restarts the counts. */
+    bool same = prev_valid && prev.cstate_count == c->cstate_count && now > prev_ms;
+    for (uint32_t i = 0; same && i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++)
+        same = prev.cstates[i].mwait_hint == c->cstates[i].mwait_hint &&
+               prev.cstates[i].residency_us <= c->cstates[i].residency_us;
+    for (uint32_t i = 0; i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++) {
+        char key[32], name[48], cs[8];
+        memcpy(cs, c->cstates[i].name, sizeof cs);
+        cs[sizeof cs - 1] = '\0';
+        snprintf(key, sizeof key, "cpu.idle.%u", i);
+        snprintf(name, sizeof name, "Time in %s (%u us to wake)", cs, c->cstates[i].latency_us);
+        struct sensor *sen = sensor_add(s, g, key, name, UNIT_PERCENT);
+        int64_t v;
+        if (same && cstate_share_milli(prev.cstates[i].residency_us, c->cstates[i].residency_us,
+                                       now - prev_ms, c->cpus_online ? c->cpus_online : 1, &v))
+            sensor_set(sen, v);
+        else
+            sensor_na(sen, "needs two samples");
+    }
+    prev = *c;
+    prev_ms = now;
+    prev_valid = true;
+}
+
 /* The battery and the charger, as the kernel's power service read them
  * (HWINFO_POWER: _BST, _BIX/_BIF, _PSR through the AML interpreter). */
 static void build_power(struct snapshot *s)
@@ -1363,6 +1412,7 @@ static void take_sample(bool reset)
     char storm_name[32];
     build_interrupts(s, &storm_line, &storm_rate, storm_name);
     build_watchdog(s);
+    build_cpu_power(s, start);
     build_unreadable(s);
     copy_services(s);
     finalize(s, reset);

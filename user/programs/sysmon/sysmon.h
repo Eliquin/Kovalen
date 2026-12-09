@@ -162,6 +162,14 @@ bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint
                            uint64_t tsc_hz, int64_t *out);
 bool clock_active_milli(uint64_t aperf0, uint64_t aperf1, uint64_t mperf0, uint64_t mperf1,
                         uint64_t tsc_hz, int64_t *out);
+/* A C-state's share of the processors' time between two readings of its
+ * residency (us, all processors added up) `interval_ms` apart, `cpus`
+ * processors: in milli-per-cent (54.5 % = 54500), at most 100 %; false
+ * without an interval or with a counter that went back. */
+bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_ms,
+                        uint32_t cpus, int64_t *out);
+/* "Balanced", "Power saver", "Performance" (HWINFO_PROFILE_*). */
+const char *cpu_profile_name(uint32_t profile);
 /* RAPL: power from two readings of a 32-bit energy counter (wraps). */
 bool rapl_milliwatts(uint64_t rapl_unit, uint64_t energy0, uint64_t energy1,
                      uint64_t tsc0, uint64_t tsc1, uint64_t tsc_hz, int64_t *out);
@@ -358,6 +366,11 @@ struct snapshot {
      * the kernel's power service doesn't run (no AML interpreter). */
     bool     power_valid;
     struct hwinfo_power power;
+    /* The processor's power management (HWINFO_POWER version 2: the
+     * profile, Speed Shift, the idle states): valid false on an older
+     * kernel. */
+    bool     cpu_power_valid;
+    struct hwinfo_cpu_power cpu_power;
 };
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */
