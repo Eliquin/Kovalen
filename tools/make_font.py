@@ -1,22 +1,39 @@
 #!/usr/bin/env python3
 """
-make_font.py - turn a TrueType/OpenType font into C source for Kovalen.
+make_font.py - draw Kovalen's fonts: the font file, and the built-in fonts.
 
 Kovalen has no font rasteriser of its own (that would be thousands of lines
 of curve maths). Instead, each font is drawn ONCE, here on the build
 machine, at the sizes the desktop uses, and the result - an anti-aliased
-picture of every character - is stored in C arrays that are compiled into
-the user library (user/gfx/fonts/). The generated files are committed, so
-building Kovalen does NOT need this script, Python or the fonts; you only
-run it to add a size or a font:
+picture of every character - is stored:
 
-    python3 tools/make_font.py FONT_FILE NAME SIZE OUT.c [--mono]
+  - in ONE font file, res/fonts/fonts.kfp, which the programs load at run
+    time from /res/fonts (user/gfx/fontpack.h has the format, user/gfx/
+    fonts.c the loader). Every font and size the desktop uses is in it.
+  - as C source for the two small fonts that stay compiled into the user
+    library (user/gfx/fonts/sans_13.c and mono_14.c), drawn when the font
+    file is missing or refused, so the login and secure screens always
+    have text.
 
-    e.g. python3 tools/make_font.py /usr/share/fonts/opentype/inter/Inter-Regular.otf \\
-             sans 13 user/gfx/fonts/sans_13.c
+The results are committed, like the pictures in res/ (make_resources.py),
+so building Kovalen does NOT need this script, Python, Pillow or the fonts;
+you run it to add a size or a font:
+
+    python3 tools/make_font.py pack OUT.kfp FONTS_DIR
+        every font of the standard list (FONTS below) into one font file;
+        FONTS_DIR holds Inter-Regular.otf, Inter-SemiBold.otf and
+        JetBrainsMono-Regular.ttf
+    python3 tools/make_font.py c FONT_FILE NAME SIZE OUT.c [--mono]
+        one font as C source, e.g.
+        python3 tools/make_font.py c Inter-Regular.otf sans 13 user/gfx/fonts/sans_13.c
+    python3 tools/make_font.py dump FILE.kfp
+        what a font file holds
 
 It needs Pillow (pip install pillow), which uses FreeType to draw the
-glyphs, with FreeType's hinting and grayscale anti-aliasing.
+glyphs, with FreeType's hinting and grayscale anti-aliasing. The same
+FreeType gives the same pictures: check a new file against the old one
+with `dump` (and the host test, make host-tests, which compares every font
+with the pictures it had when the fonts were compiled in).
 
 WHAT IS STORED, PER CHARACTER ("glyph")
   - its code point (Unicode number)
@@ -34,8 +51,9 @@ them. A character is "missing" if FreeType draws the font's "missing glyph"
 box for it (we compare with U+0378, a code point Unicode has never assigned; a
 Private Use one is no good: some fonts, Inter among them, put logos there).
 """
+import os
+import struct
 import sys
-from PIL import ImageFont
 
 # Latin-1 (all of Western Europe), typography and the symbols a desktop
 # needs (arrows, check mark, close cross, triangles for menus/scrollbars).
@@ -51,6 +69,25 @@ MONO_EXTRA = list(range(0x2500, 0x2580)) + list(range(0x2580, 0x25A0))
 
 MISSING_PROBE = 0x0378      # unassigned in Unicode: never a real glyph
 
+STYLES = {"sans": 0, "sans_bold": 1, "mono": 2}       # enum gfx_font_style
+FAMILIES = {"sans": "Sans", "sans_bold": "Sans Bold", "mono": "Mono"}
+
+# The font file's fonts: (style, source file, sizes). Mono 12, 20 and 24
+# are Notepad's zoom steps (gfx_font_exact).
+FONTS = [
+    ("sans", "Inter-Regular.otf", [11, 13, 16, 20, 28]),
+    ("sans_bold", "Inter-SemiBold.otf", [13, 16, 20, 28]),
+    ("mono", "JetBrainsMono-Regular.ttf", [12, 14, 16, 20, 24]),
+]
+
+# The font file (user/gfx/fontpack.h).
+MAGIC = b"KVFONTS\0"
+VERSION = 1
+HEADER = struct.Struct("<8sHHHHIIII")           # 32 bytes
+ENTRY = struct.Struct("<24sBBHhhhHHHIIII8s")    # 64 bytes
+GLYPH = struct.Struct("<IHbbBBHI")              # 16 bytes
+NONE = 0xFFFF
+
 
 def render(font, cp):
     mask, offset = font.getmask2(chr(cp), mode="L")
@@ -59,12 +96,9 @@ def render(font, cp):
     return w, h, offset, pixels, font.getlength(chr(cp))
 
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    mono = "--mono" in sys.argv
-    if len(args) != 4:
-        sys.exit(__doc__)
-    path, name, size, out = args[0], args[1], int(args[2]), args[3]
+def draw_font(path, name, size, mono):
+    """One font at one size, drawn with FreeType: a dict (see write_pack)."""
+    from PIL import ImageFont
     font = ImageFont.truetype(path, size)
     ascent, descent = font.getmetrics()
 
@@ -88,49 +122,157 @@ def main():
         glyphs.append((cp, round(advance * 16), left, top, w, h, offset))
 
     index = {cp: i for i, (cp, *_rest) in enumerate(glyphs)}
-    latin1 = [index.get(cp, 0xFFFF) for cp in range(256)]
-    fallback = index.get(ord("?"), 0)
-    symbol = f"gfx_font_{name}_{size}"
-    family = {"sans": "Sans", "sans_bold": "Sans Bold", "mono": "Mono"}.get(name, name)
-    source = path.split("/")[-1]
+    return {
+        "name": name, "family": FAMILIES.get(name, name), "style": STYLES[name],
+        "size": size, "ascent": ascent, "descent": descent, "mono": mono,
+        "glyphs": glyphs, "bitmaps": bytes(data),
+        "latin1": [index.get(cp, NONE) for cp in range(256)],
+        "fallback": index.get(ord("?"), 0), "source": os.path.basename(path),
+    }
 
-    with open(out, "w") as f:
-        f.write(f"/*\n * {symbol} - {family}, {size} pixels: {len(glyphs)} characters.\n"
-                f" *\n * GENERATED by tools/make_font.py from {source} - do not edit.\n"
-                f" * This file is a derivative of the font and is under the font's own\n"
-                f" * license: see fonts/LICENSE-*.txt.\n */\n")
-        f.write('#include "gfx/font.h"\n\n')
-        f.write(f"static const uint8_t bitmaps[{max(len(data), 1)}] = {{\n")
+
+def write_pack(fonts, out):
+    """The fonts (dicts as draw_font makes) as one font file; its size."""
+    blob = pack_bytes(fonts)
+    with open(out, "wb") as fh:
+        fh.write(blob)
+    return len(blob)
+
+
+def pack_bytes(fonts):
+    """The fonts (dicts as draw_font makes) as the bytes of a font file,
+    version 1."""
+    count = len(fonts)
+    data_start = HEADER.size + ENTRY.size * count
+    entries = bytearray()
+    body = bytearray()
+
+    def place(blob, align):
+        while (data_start + len(body)) % align:
+            body.append(0)
+        at = data_start + len(body)
+        body.extend(blob)
+        return at
+
+    for f in fonts:
+        table = b"".join(GLYPH.pack(cp, adv, left, top, w, h, 0, off)
+                         for cp, adv, left, top, w, h, off in f["glyphs"])
+        glyphs_at = place(table, 4)
+        latin1_at = place(struct.pack("<256H", *f["latin1"]), 2)
+        bitmaps_at = place(f["bitmaps"], 1)
+        family = f["family"].encode("ascii")
+        assert 0 < len(family) < 24
+        entries += ENTRY.pack(family.ljust(24, b"\0"), f["style"], 1 if f["mono"] else 0,
+                              f["size"], f["ascent"], f["descent"],
+                              f["ascent"] + f["descent"], len(f["glyphs"]), f["fallback"], 0,
+                              glyphs_at, latin1_at, bitmaps_at, len(f["bitmaps"]), b"\0" * 8)
+    while len(body) % 4:
+        body.append(0)
+    size = data_start + len(body)
+    blob = HEADER.pack(MAGIC, VERSION, HEADER.size, ENTRY.size, count, size,
+                       HEADER.size, data_start, 0) + entries + body
+    assert len(blob) == size
+    return blob
+
+
+def read_pack(path_or_bytes):
+    """A font file back into dicts (no checking beyond what unpacking needs:
+    the C reader, user/gfx/fontpack.c, is the one that judges files)."""
+    blob = path_or_bytes
+    if isinstance(path_or_bytes, str):
+        with open(path_or_bytes, "rb") as fh:
+            blob = fh.read()
+    magic, version, _hs, _es, count, _size, directory, _data, _r = HEADER.unpack_from(blob, 0)
+    if magic != MAGIC or version != VERSION:
+        raise ValueError("not a version 1 font file")
+    names = {v: k for k, v in STYLES.items()}
+    fonts = []
+    for i in range(count):
+        (family, style, flags, size, ascent, descent, _lh, glyph_count, fallback, _r0,
+         glyphs_at, latin1_at, bitmaps_at, bitmaps_size, _r1) = \
+            ENTRY.unpack_from(blob, directory + i * ENTRY.size)
+        glyphs = []
+        for g in range(glyph_count):
+            cp, adv, left, top, w, h, _r2, off = GLYPH.unpack_from(blob, glyphs_at + g * GLYPH.size)
+            glyphs.append((cp, adv, left, top, w, h, off))
+        fonts.append({
+            "name": names.get(style, str(style)), "family": family.rstrip(b"\0").decode(),
+            "style": style, "size": size, "ascent": ascent, "descent": descent,
+            "mono": bool(flags & 1), "glyphs": glyphs,
+            "bitmaps": bytes(blob[bitmaps_at:bitmaps_at + bitmaps_size]),
+            "latin1": list(struct.unpack_from("<256H", blob, latin1_at)),
+            "fallback": fallback,
+        })
+    return fonts
+
+
+def write_c(f, symbol, out):
+    """One font as C source for the user library (a built-in font)."""
+    data, glyphs, latin1 = f["bitmaps"], f["glyphs"], f["latin1"]
+    with open(out, "w") as fh:
+        fh.write(f"/*\n * {symbol} - {f['family']}, {f['size']} pixels: {len(glyphs)} characters.\n"
+                 f" *\n * GENERATED by tools/make_font.py from {f.get('source', '?')} - do not edit.\n"
+                 f" * This file is a derivative of the font and is under the font's own\n"
+                 f" * license: see fonts/LICENSE-*.txt.\n */\n")
+        fh.write('#include "gfx/font.h"\n\n')
+        fh.write(f"static const uint8_t bitmaps[{max(len(data), 1)}] = {{\n")
         for i in range(0, len(data), 20):
-            f.write("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 20]) + ",\n")
+            fh.write("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 20]) + ",\n")
         if not data:
-            f.write("    0\n")
-        f.write("};\n\n")
-        f.write(f"static const struct gfx_glyph glyphs[{len(glyphs)}] = {{\n")
+            fh.write("    0\n")
+        fh.write("};\n\n")
+        fh.write(f"static const struct gfx_glyph glyphs[{len(glyphs)}] = {{\n")
         for cp, adv, left, top, w, h, off in glyphs:
-            f.write(f"    {{ 0x{cp:04x}, {adv}, {left}, {top}, {w}, {h}, {off} }},\n")
-        f.write("};\n\n")
-        f.write("static const uint16_t latin1[256] = {\n")
+            fh.write(f"    {{ 0x{cp:04x}, {adv}, {left}, {top}, {w}, {h}, {off} }},\n")
+        fh.write("};\n\n")
+        fh.write("static const uint16_t latin1[256] = {\n")
         for i in range(0, 256, 16):
-            f.write("    " + ", ".join(f"{v}" if v != 0xFFFF else "NONE"
-                                       for v in latin1[i:i + 16]) + ",\n")
-        f.write("};\n\n")
-        f.write(f"const struct gfx_font {symbol} = {{\n"
-                f'    .family = "{family}",\n'
-                f"    .size = {size},\n"
-                f"    .ascent = {ascent},\n"
-                f"    .descent = {descent},\n"
-                f"    .line_height = {ascent + descent},\n"
-                f"    .monospace = {'true' if mono else 'false'},\n"
-                f"    .glyph_count = {len(glyphs)},\n"
-                f"    .glyphs = glyphs,\n"
-                f"    .latin1 = latin1,\n"
-                f"    .bitmaps = bitmaps,\n"
-                f"    .bitmaps_size = sizeof bitmaps,\n"
-                f"    .fallback = {fallback},\n"
-                f"}};\n")
-    print(f"{out}: {len(glyphs)} glyphs, {len(data)} bytes of bitmaps, "
-          f"ascent {ascent}, descent {descent}")
+            fh.write("    " + ", ".join(f"{v}" if v != NONE else "NONE"
+                                        for v in latin1[i:i + 16]) + ",\n")
+        fh.write("};\n\n")
+        fh.write(f"const struct gfx_font {symbol} = {{\n"
+                 f'    .family = "{f["family"]}",\n'
+                 f"    .size = {f['size']},\n"
+                 f"    .ascent = {f['ascent']},\n"
+                 f"    .descent = {f['descent']},\n"
+                 f"    .line_height = {f['ascent'] + f['descent']},\n"
+                 f"    .monospace = {'true' if f['mono'] else 'false'},\n"
+                 f"    .glyph_count = {len(glyphs)},\n"
+                 f"    .glyphs = glyphs,\n"
+                 f"    .latin1 = latin1,\n"
+                 f"    .bitmaps = bitmaps,\n"
+                 f"    .bitmaps_size = sizeof bitmaps,\n"
+                 f"    .fallback = {f['fallback']},\n"
+                 f"}};\n")
+
+
+def describe(f):
+    return (f"{f['family']} {f['size']}: {len(f['glyphs'])} glyphs, {len(f['bitmaps'])} bytes "
+            f"of bitmaps, ascent {f['ascent']}, descent {f['descent']}")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        sys.exit(__doc__)
+    command = args.pop(0)
+    if command == "pack" and len(args) == 2:
+        out, folder = args
+        fonts = [draw_font(os.path.join(folder, source), name, size, name == "mono")
+                 for name, source, sizes in FONTS for size in sizes]
+        for f in fonts:
+            print(describe(f))
+        print(f"{out}: {len(fonts)} fonts, {write_pack(fonts, out)} bytes")
+    elif command == "c" and len(args) == 4:
+        path, name, size, out = args[0], args[1], int(args[2]), args[3]
+        f = draw_font(path, name, size, "--mono" in sys.argv)
+        write_c(f, f"gfx_font_{name}_{size}", out)
+        print(f"{out}: {describe(f)}")
+    elif command == "dump" and len(args) == 1:
+        for f in read_pack(args[0]):
+            print(describe(f))
+    else:
+        sys.exit(__doc__)
 
 
 if __name__ == "__main__":

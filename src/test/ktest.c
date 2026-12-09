@@ -84,7 +84,8 @@ static void check_left_clean(struct ktest_context *ctx)
 
 /*
  * Boot options for chasing a rare failure: "ktest=WORD" runs only the
- * tests whose name contains WORD, and "ktest.repeat=N" (1-1000) runs them
+ * tests whose name contains WORD ("ktest=a,b": a or b), and
+ * "ktest.repeat=N" (1-1000) runs them
  * N times over (make test-one KTEST=WORD REPEAT=N). Each pass counts.
  * "ktest.dirs=src/drivers/,src/net/" runs only the tests whose source
  * file starts with one of those (comma-separated) paths: `make test-iommu`
@@ -146,6 +147,23 @@ static bool in_dirs(const char *file, const char *dirs)
     return false;
 }
 
+/* Does `name` contain one of the comma-separated words of `only`? ("":
+ * every name does.) */
+static bool name_matches(const char *name, const char *only)
+{
+    if (only[0] == '\0')
+        return true;
+    for (const char *p = only; *p != '\0';) {
+        const char *end = strchr(p, ',');
+        size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
+        for (const char *h = name; n > 0 && *h != '\0'; h++)
+            if (strncmp(h, p, n) == 0)
+                return true;
+        p += n + (end != NULL);
+    }
+    return false;
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -156,7 +174,7 @@ bool ktest_run_all(void)
     size_t count = total;
 
     const char *cmdline = boot_info()->cmdline;
-    char only[64] = "", dirs[160] = "", repeat_text[8];
+    char only[160] = "", dirs[160] = "", repeat_text[8];
     unsigned repeat = 1;
     option_value(cmdline, "ktest", only, sizeof only);
     option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
@@ -169,7 +187,7 @@ bool ktest_run_all(void)
     if (only[0] != '\0' || dirs[0] != '\0') {
         count = 0;
         for (size_t i = 0; i < total; i++)
-            if (strstr(__kernel_tests_start[i]->name, only) != NULL &&
+            if (name_matches(__kernel_tests_start[i]->name, only) &&
                 in_dirs(__kernel_tests_start[i]->file, dirs))
                 count++;
     }
@@ -191,7 +209,7 @@ bool ktest_run_all(void)
     for (size_t round = 0; round < repeat; round++)
     for (size_t i = 0; i < all; i++) {
         const struct ktest *test = __kernel_tests_start[i];
-        if ((only[0] != '\0' && strstr(test->name, only) == NULL) ||
+        if (!name_matches(test->name, only) ||
             !in_dirs(test->file, dirs))
             continue;
         struct ktest_context ctx = { .failed = false };

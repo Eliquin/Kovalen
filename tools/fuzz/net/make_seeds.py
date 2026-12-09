@@ -236,12 +236,51 @@ def searchidx_seeds():
             "empty": search_index([(0, root, 0, 0, 1)], b"\0", [])}
 
 
+def font_seeds():
+    """Small font files cut from the real one (res/fonts/fonts.kfp, read
+    with tools/make_font.py): a few glyphs of a few fonts, so a seed fits
+    the fuzzer's 4096 bytes and still has every table; and the real file's
+    first 4096 bytes (refused: too short, but its header and directory are
+    the real ones)."""
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location(
+        "make_font", os.path.join(here, "..", "..", "make_font.py"))
+    mf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mf)
+    real = os.path.join(here, "..", "..", "..", "res", "fonts", "fonts.kfp")
+    fonts = {(f["style"], f["size"]): f for f in mf.read_pack(real)}
+
+    def cut(font, codepoints):
+        glyphs, data = [], bytearray()
+        for cp, adv, left, top, w, h, off in font["glyphs"]:
+            if cp in codepoints:
+                n = (w * h + 1) // 2
+                glyphs.append((cp, adv, left, top, w, h, len(data)))
+                data += font["bitmaps"][off:off + n]
+        index = {g[0]: i for i, g in enumerate(glyphs)}
+        return dict(font, glyphs=glyphs, bitmaps=bytes(data),
+                    latin1=[index.get(c, mf.NONE) for c in range(256)],
+                    fallback=index.get(ord("?"), 0))
+
+    basic = {0x20, ord("?"), ord("A"), ord("g"), 0xE9, 0x20AC}
+    seeds = {
+        "sans11": mf.pack_bytes([cut(fonts[(0, 11)], basic)]),
+        "mono14-box": mf.pack_bytes([cut(fonts[(2, 14)], basic | {0x2500, 0x2502, 0x2588})]),
+        "three": mf.pack_bytes([cut(fonts[(0, 13)], {0x20, ord("?")}), cut(fonts[(1, 13)], {ord("?"), ord("i")}),
+                       cut(fonts[(2, 12)], {ord("?"), 0x2026})]),
+    }
+    with open(real, "rb") as f:
+        seeds["real-head"] = f.read(4096)
+    return seeds
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
-               "searchidx": searchidx_seeds()}
+               "searchidx": searchidx_seeds(), "fonts": font_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

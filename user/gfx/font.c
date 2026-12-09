@@ -12,51 +12,8 @@
 #include "gfx/font.h"
 #include "gfx/pixel.h"
 
-/* The fonts (in user/gfx/fonts/, generated). */
-extern const struct gfx_font gfx_font_sans_11, gfx_font_sans_13, gfx_font_sans_16,
-    gfx_font_sans_20, gfx_font_sans_28;
-extern const struct gfx_font gfx_font_sans_bold_13, gfx_font_sans_bold_16,
-    gfx_font_sans_bold_20, gfx_font_sans_bold_28;
-extern const struct gfx_font gfx_font_mono_14, gfx_font_mono_16;
-
-static const struct gfx_font *const sans[] = {
-    &gfx_font_sans_11, &gfx_font_sans_13, &gfx_font_sans_16, &gfx_font_sans_20,
-    &gfx_font_sans_28,
-};
-static const struct gfx_font *const sans_bold[] = {
-    &gfx_font_sans_bold_13, &gfx_font_sans_bold_16, &gfx_font_sans_bold_20,
-    &gfx_font_sans_bold_28,
-};
-static const struct gfx_font *const mono[] = { &gfx_font_mono_14, &gfx_font_mono_16 };
-
-#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define ELLIPSIS 0x2026                 /* … */
 #define REPLACEMENT 0xFFFD              /* what broken UTF-8 turns into */
-
-const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size)
-{
-    const struct gfx_font *const *list = sans;
-    size_t count = COUNT(sans);
-    if (style == GFX_FONT_SANS_BOLD) {
-        list = sans_bold;
-        count = COUNT(sans_bold);
-    } else if (style == GFX_FONT_MONO) {
-        list = mono;
-        count = COUNT(mono);
-    }
-    /* The closest size; on a tie the smaller one (it fits where asked). */
-    const struct gfx_font *best = list[0];
-    for (size_t i = 1; i < count; i++) {
-        int32_t d_best = best->size - size, d = list[i]->size - size;
-        if (d_best < 0)
-            d_best = -d_best;
-        if (d < 0)
-            d = -d;
-        if (d < d_best)
-            best = list[i];
-    }
-    return best;
-}
 
 /* The glyph index for a character, or NONE. */
 static uint32_t find_glyph(const struct gfx_font *font, uint32_t codepoint)

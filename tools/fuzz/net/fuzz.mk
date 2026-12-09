@@ -25,13 +25,15 @@
 #   accounts the accounts file and requests to the account service,
 #           accountk (fuzz_accounts.c)
 #   searchidx Search's saved index file, ~/.search/index (fuzz_searchidx.c)
+#   fonts   the font file, /res/fonts/fonts.kfp, and drawing with what it
+#           holds (fuzz_fonts.c; seeds cut from the real file)
 
 FUZZ_NET_DIR     := tools/fuzz/net
 FUZZ_NET_OUT     := build/fuzz-net
 FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
-FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts searchidx
+FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts searchidx fonts
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
 # interrupts and CPUs) and its kovalen.h the user library's (netk's code
@@ -61,6 +63,9 @@ FUZZ_NET_ACCOUNTK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_ACCOUNTK
 FUZZ_NET_SEARCH     := user/programs/search/store.c user/programs/search/index.c \
                        user/programs/search/query.c src/lib/crc32.c
 FUZZ_NET_SEARCH_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_SEARCH))
+# The font file's reader and the drawing code: only its own target.
+FUZZ_NET_FONTS      := user/gfx/fontpack.c user/gfx/font.c user/gfx/surface.c
+FUZZ_NET_FONTS_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_FONTS))
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o
 FUZZ_NET_DRIVER_OBJ := $(FUZZ_NET_OUT)/driver.o
 FUZZ_NET_GLUE_OBJ   := $(FUZZ_NET_OUT)/netk_glue.o
@@ -69,7 +74,8 @@ FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*.h $
                          src/net/*.h src/net/wifi/*.h src/abi/net.h src/abi/socket.h \
                          src/lib/dns.h src/drivers/net/netdev.h src/abi/netservice.h \
                          user/programs/netk/*.h user/programs/accountk/*.h \
-                         src/abi/accountservice.h user/programs/search/search.h)
+                         src/abi/accountservice.h user/programs/search/search.h \
+                         user/gfx/fontpack.h user/gfx/font.h user/gfx/gfx.h user/gfx/pixel.h)
 
 $(FUZZ_NET_OUT)/src/%.o: src/%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
@@ -103,6 +109,9 @@ $(FUZZ_NET_OUT)/netfuzz-%: $(FUZZ_NET_OUT)/fuzz_%.o $(FUZZ_NET_STACK_OBJS) $(FUZ
 
 $(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-searchidx: $(FUZZ_NET_SEARCH_OBJS)
+$(FUZZ_NET_OUT)/netfuzz-fonts: $(FUZZ_NET_FONTS_OBJS)
+# The graphics headers are found as gfx/... from user/.
+$(FUZZ_NET_FONTS_OBJS) $(FUZZ_NET_OUT)/fuzz_fonts.o: FUZZ_NET_CFLAGS += -I user
 # search.h is found in Search's own folder (only for these: its other
 # headers' names are not to shadow anyone's).
 $(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_OUT)/fuzz_searchidx.o: FUZZ_NET_CFLAGS += -I user/programs/search
@@ -124,7 +133,7 @@ define fuzz_net_run
 endef
 
 # The seeds: a few valid inputs per target (make_seeds.py says why).
-$(FUZZ_NET_OUT)/seeds.stamp: $(FUZZ_NET_DIR)/make_seeds.py
+$(FUZZ_NET_OUT)/seeds.stamp: $(FUZZ_NET_DIR)/make_seeds.py tools/make_font.py res/fonts/fonts.kfp
 	@mkdir -p $(FUZZ_NET_OUT)
 	python3 $< $(FUZZ_NET_OUT)/seeds
 	@touch $@
@@ -138,4 +147,4 @@ fuzz-net: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 
 # Keep the objects when this file is used on its own (make -f): the
 # main makefile keeps every intermediate file already.
-.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
+.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_FONTS_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))

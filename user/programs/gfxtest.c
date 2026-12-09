@@ -8,15 +8,19 @@
  *
  * The kernel's test suite runs both (src/proc/proc_test.c). The library
  * tests check results pixel by pixel - blending arithmetic, clipping,
- * text measuring and wrapping, UTF-8, BMP round trips - and the display
+ * text measuring and wrapping, UTF-8, BMP round trips, the font file
+ * (each font pixel for pixel as it was when compiled in; the loader with
+ * a missing, a damaged and a good file) - and the display
  * tests attack the system calls with bad arguments, like syscalltest.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#include "gfx/fontpack.h"
 #include "gfx/bmp.h"
 #include "gfx/damage.h"
 #include "gfx/system.h"
+#include "gfxtest_fonts.h"
 
 static int failures;
 
@@ -366,6 +370,203 @@ static void test_fonts(void)
     EXPECT(beyond, 0);
 }
 
+/* --------------------------------------------------------- font file -- */
+
+/* Missing font file: every font is a built-in one, and text still draws.
+ * Runs FIRST, before anything has asked for a font. */
+static void test_font_fallback(void)
+{
+    gfx_font_use_path("/res/fonts/missing.kfp");
+    const struct gfx_font *sans = gfx_font_get(GFX_FONT_SANS, 28);
+    EXPECT(sans == gfx_font_builtin(GFX_FONT_SANS), 1);
+    EXPECT(gfx_font_get(GFX_FONT_SANS_BOLD, 16) == gfx_font_builtin(GFX_FONT_SANS_BOLD), 1);
+    EXPECT(gfx_font_exact(GFX_FONT_MONO, 24) == gfx_font_builtin(GFX_FONT_MONO), 1);
+    EXPECT(gfx_font_builtin(GFX_FONT_MONO)->monospace, 1);
+    EXPECT(gfx_font_builtin(GFX_FONT_MONO)->size, 14);
+    EXPECT(gfx_font_builtin(GFX_FONT_SANS)->size, 13);
+    struct gfx_font_status st;
+    gfx_font_status(&st);
+    EXPECT(st.tried && !st.loaded, 1);
+    EXPECT(strstr(st.why, "can't open it") != NULL, 1);
+    struct gfx_surface s;
+    make(&s, 64, 32, 0xFF000000);
+    EXPECT(gfx_draw_text(&s, sans, 0, 0, "Hi", 0xFFFFFFFF) > 0, 1);
+    EXPECT(count_not(&s, 0xFF000000) > 10, 1);
+    gfx_font_use_path(NULL);
+}
+
+static uint8_t *read_whole(const char *path, size_t *size)
+{
+    struct file_info info;
+    if (file_stat(path, &info) < 0)
+        return NULL;
+    uint8_t *data = malloc(info.size);
+    int h = file_open(path, FILE_READ);
+    if (data == NULL || h < 0) {
+        free(data);
+        if (h >= 0)
+            handle_close(h);
+        return NULL;
+    }
+    long n = file_read(h, data, info.size);
+    handle_close(h);
+    if (n != (long)info.size) {
+        free(data);
+        return NULL;
+    }
+    *size = info.size;
+    return data;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+#define DAMAGED_FONT "/tmp/gfxtest-font.kfp"
+
+/* Write `size` bytes of `data` as a font file and open it with the
+ * loader's own code: refused, with a reason containing `why`. */
+static void expect_font_refused(const uint8_t *data, size_t size, const char *why, int line)
+{
+    int h = file_open(DAMAGED_FONT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0 || file_write(h, data, size) != (long)size) {
+        printf("gfxtest: FAILED line %d: can't write %s\n", line, DAMAGED_FONT);
+        failures++;
+        if (h >= 0)
+            handle_close(h);
+        return;
+    }
+    handle_close(h);
+    static struct gfx_font_pack_font out[GFX_FONT_PACK_MAX];
+    void *mapping;
+    size_t mapping_size;
+    char reason[96];
+    size_t n = gfx_font_pack_open(DAMAGED_FONT, out, GFX_FONT_PACK_MAX, &mapping, &mapping_size,
+                                  reason, sizeof reason);
+    if (n != 0 || strstr(reason, why) == NULL) {
+        printf("gfxtest: FAILED line %d: damaged font file: %zu fonts, \"%s\" (expected \"%s\")\n",
+               line, n, reason, why);
+        failures++;
+        gfx_font_pack_unmap(mapping, mapping_size);
+    }
+}
+
+static void test_font_pack(void)
+{
+    /* This program's fonts came from the file: no built-in one. */
+    const struct gfx_font *mono = gfx_font_get(GFX_FONT_MONO, 14);
+    struct gfx_font_status st;
+    gfx_font_status(&st);
+    EXPECT(st.loaded, 1);
+    EXPECT(st.fonts, FONT_GOLDEN_COUNT);
+    EXPECT(st.fallbacks, 0);
+    EXPECT(st.why[0], 0);
+    EXPECT(mono != gfx_font_builtin(GFX_FONT_MONO), 1);
+    EXPECT(gfx_font_exact(GFX_FONT_MONO, 20)->size, 20);
+    EXPECT(gfx_font_exact(GFX_FONT_SANS, 20)->size, 20);
+    EXPECT(gfx_font_exact(GFX_FONT_MONO, 18)->size, 16);      /* not in the file: nearest */
+
+    /* Pixel for pixel what the compiled-in fonts drew (gfxtest_fonts.h). */
+    uint32_t *pixels = malloc(FONT_DRAW_W * FONT_DRAW_H * sizeof *pixels);
+    EXPECT(pixels != NULL, 1);
+    for (size_t i = 0; pixels != NULL && i < FONT_GOLDEN_COUNT; i++) {
+        const struct font_golden *g = &font_golden[i];
+        const struct gfx_font *f = gfx_font_exact((enum gfx_font_style)g->style, g->size);
+        if (f->size != g->size || font_golden_content(f) != g->content ||
+            font_golden_drawn(f, pixels) != g->drawn) {
+            printf("gfxtest: FAILED: font %d/%d is not the font that was compiled in\n",
+                   g->style, g->size);
+            failures++;
+        }
+    }
+    free(pixels);
+
+    /* The loader on the real file, a missing one, a folder, damaged ones. */
+    static struct gfx_font_pack_font out[GFX_FONT_PACK_MAX];
+    void *mapping;
+    size_t mapping_size;
+    char why[96];
+    /* What a program's first text costs: open, map, check it all (its
+     * pages are in the page cache already, as they are for every program
+     * but the first one that drew text since the boot). */
+    uint64_t best = UINT64_MAX;
+    for (int round = 0; round < 5; round++) {
+        uint64_t start = uptime_ns();
+        size_t n = gfx_font_pack_open(GFX_FONT_PACK_PATH, out, GFX_FONT_PACK_MAX, &mapping,
+                                      &mapping_size, why, sizeof why);
+        uint64_t took = uptime_ns() - start;
+        EXPECT(n, FONT_GOLDEN_COUNT);
+        gfx_font_pack_unmap(mapping, mapping_size);
+        if (took < best)
+            best = took;
+    }
+    printf("gfxtest: the font file is opened, mapped and checked in %lu us\n",
+           (unsigned long)(best / 1000));
+    EXPECT(gfx_font_pack_open("/res/fonts/missing.kfp", out, GFX_FONT_PACK_MAX, &mapping,
+                              &mapping_size, why, sizeof why), 0);
+    EXPECT(strstr(why, "can't open it") != NULL, 1);
+    EXPECT(gfx_font_pack_open("/res/fonts", out, GFX_FONT_PACK_MAX, &mapping, &mapping_size,
+                              why, sizeof why), 0);
+    EXPECT(why[0] != 0, 1);
+
+    size_t size = 0;
+    uint8_t *good = read_whole(GFX_FONT_PACK_PATH, &size);
+    EXPECT(good != NULL, 1);
+    if (good == NULL)
+        return;
+    uint8_t *bad = malloc(size);
+    EXPECT(bad != NULL, 1);
+    if (bad == NULL) {
+        free(good);
+        return;
+    }
+    expect_font_refused(good, 0, "not a font file", __LINE__);
+    expect_font_refused(good, size - 1, "not the size it says", __LINE__);
+    memcpy(bad, good, size);
+    bad[0] = 'Q';
+    expect_font_refused(bad, size, "wrong magic", __LINE__);
+    memcpy(bad, good, size);
+    bad[8] = 9;                                              /* version 9 */
+    expect_font_refused(bad, size, "version", __LINE__);
+    memcpy(bad, good, size);
+    uint8_t *entry = bad + 32 + 64 * 3;                       /* the fourth font */
+    put32(entry + 52, 0xFFFFFF00u);                           /* bitmaps far too long */
+    expect_font_refused(bad, size, "bitmaps are outside", __LINE__);
+    memcpy(bad, good, size);
+    uint8_t *glyph = bad + get32(entry + 40) + 16 * 40;       /* its 41st glyph */
+    put32(glyph + 12, get32(entry + 52));                     /* bitmap at the very end */
+    glyph[8] = 9;
+    glyph[9] = 9;
+    expect_font_refused(bad, size, "bitmap is outside", __LINE__);
+    memcpy(bad, good, size);
+    uint8_t *latin1 = bad + get32(entry + 44);
+    latin1[2 * 'A'] ^= 1;                                     /* 'A' names 'B' or '@' */
+    expect_font_refused(bad, size, "Latin-1", __LINE__);
+    memcpy(bad, good, size);
+    bad[32 + 64 * 1 + 26] = bad[32 + 26];                     /* two Sans 11 */
+    bad[32 + 64 * 1 + 28] = bad[32 + 28];
+    bad[32 + 64 * 1 + 30] = bad[32 + 30];
+    bad[32 + 64 * 1 + 32] = bad[32 + 32];
+    expect_font_refused(bad, size, "same style and size", __LINE__);
+
+    /* A program given a damaged file draws with the built-in fonts. */
+    gfx_font_use_path(DAMAGED_FONT);
+    EXPECT(gfx_font_get(GFX_FONT_SANS, 13) == gfx_font_builtin(GFX_FONT_SANS), 1);
+    gfx_font_status(&st);
+    EXPECT(st.tried && !st.loaded && strstr(st.why, "refused") != NULL, 1);
+    gfx_font_use_path(NULL);
+    EXPECT(gfx_font_get(GFX_FONT_SANS, 13) != gfx_font_builtin(GFX_FONT_SANS), 1);
+    file_delete(DAMAGED_FONT);
+    free(bad);
+    free(good);
+}
+
 /* ----------------------------------------------------------- damage -- */
 
 static void test_damage(void)
@@ -634,6 +835,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hold") == 0)
         return hold();
+    test_font_fallback();               /* first: before any font is loaded */
     test_colours();
     test_rects();
     test_clipping();
@@ -642,6 +844,7 @@ int main(int argc, char **argv)
     test_blits();
     test_utf8();
     test_fonts();
+    test_font_pack();
     test_damage();
     test_bmp();
     test_files();
