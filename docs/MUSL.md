@@ -6,14 +6,18 @@ Kovalen without being rewritten. Kovalen's own programs keep their own
 library (`user/lib`); musl is for *ported* programs. When the code and this
 file disagree, one of them is a bug.
 
-Status: **Phases 1 and 2 done.** Phase 1: this file, the fetch script, the
-overlay, the compiler wrapper, a static hello world that runs in QEMU and
-checks the start, TLS, stdio, malloc, clocks, random bytes. Phase 2: the
-kernel additions of section 4.3, and the rest of the translation layer
+Status: **Phases 1, 2 and 3 done.** Phase 1: this file, the fetch script,
+the overlay, the compiler wrapper, a static hello world that runs in QEMU
+and checks the start, TLS, stdio, malloc, clocks, random bytes. Phase 2:
+the kernel additions of section 4.3, and the rest of the translation layer
 (section 5.5) - threads, signals, files and folders, pipes, poll and
 select, sockets, timers, posix_spawn, wait - checked by three test
-programs and by musl's own test suite, libc-test (section 8). Phase 3
-(section 7.3) waits for review.
+programs and by musl's own test suite, libc-test (section 8). Phase 3:
+`/dev` with `null`, `zero` and `shm` in the kernel (section 4.4);
+eventfd, timerfd, signalfd, epoll, memfd_create and a small-mapping arena
+in the layer (section 5.6); Lua 5.4.7 built unchanged and run in QEMU;
+benchmarks against `user/lib` (section 8.2); a host fuzzer of the layer's
+conversions; crash resilience checks (section 8).
 
 ## 1. The rules
 
@@ -120,6 +124,11 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   `-z separate-code` (W^X: Kovalen's loader refuses a segment that is both
   writable and executable, or two segments sharing a page) and
   `-z noexecstack`. A port's build system uses it as `CC`.
+* `tools/fetch_lua.sh` fetches Lua 5.4.7's release tarball the same way
+  (SHA-256 `9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30`,
+  lua.org or its PUC-Rio mirror) for the real-program test; `musl.mk`
+  unpacks it into `build/musl/lua` and runs Lua's own Makefile with
+  `CC=tools/kovalen-musl-gcc`.
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (test-only, stripped and hashed like
   every program). Building the test ISO therefore needs the tarball:
@@ -186,8 +195,27 @@ All Kovalen-native (any program can use them), each with KTESTs:
 | `FUTEX_WAIT_NS` (nanoseconds; relative, absolute monotonic or absolute real-time; a bitset), `FUTEX_WAKE_MASK`, `FUTEX_REQUEUE` with an optional compare. A requeued sleeper's timeout stays clean (the waiter knows its current bucket) | `sync/futex.c` | the same |
 | `SYS_CONSOLE_INFO` (89): the console's columns and rows (the screen's text window, or 80×25 marked as a guess), whether input/output are redirected, and its modes (line mode with echo: the only ones it has) | `proc/terminal.h`, `proc/syscall.c` | `the_console_tells_its_size_and_modes` |
 
-The shared time page (section 7.1) is not done: Phase 3's benchmarks
-decide whether `clock_gettime`'s cost matters.
+The shared time page (section 7.1) is not done, on Phase 3's numbers
+(section 8.2).
+
+### 4.4 Phase 3: `/dev`
+
+| Change | Where | KTEST |
+|---|---|---|
+| A fixed device folder at `/dev` (`devfs`): `null` (reads end at once, writes vanish), `zero` (reads give zeroes, writes vanish) - a new file type, `FILE_TYPE_DEVICE`, which is never run (not even by root) and never mapped - and `shm` | `fs/devfs.c`, `abi/file.h`, `proc/cred.c` | `dev_null_and_dev_zero_read_and_write_as_on_unix`, `dev_is_fixed_and_its_devices_are_neither_run_nor_mapped` |
+| `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. Everywhere else an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
+
+Why in the kernel and not emulated by the layer: a child's standard
+streams are kernel handles, so `posix_spawn` with "stdin from
+`/dev/null`" (what Rust's `Stdio::null()` does) needs a real file to
+open; and Kovalen's own programs, services and Rust programs get them
+too, with one set of permission checks. `shm_open` is musl's own,
+unchanged: it opens a file in `/dev/shm` and maps it `MAP_SHARED`, which
+Kovalen's page cache keeps coherent between programs - so the video frame
+path can share a frame buffer by name. No new system call was needed.
+`memfd_create` is a file in `/dev/shm` removed at once (section 5.6).
+`/dev` itself is fixed: nothing can be made, removed or renamed in it
+(EPERM), and its devices' modes cannot be changed.
 
 ## 5. The translation layer
 
@@ -224,7 +252,8 @@ handles 0-2 only when its output was redirected).
 ### 5.3 Memory, time, identity
 
 Direct translations (table below). `brk` fails (mallocng then maps), which
-is what musl does on any kernel refusing `brk`.
+is what musl does on any kernel refusing `brk`. Small mappings go through
+the arena of section 5.6.
 
 ### 5.4 TLS
 
@@ -286,12 +315,59 @@ and `process/posix_spawn{,p}.c`.
 * **Limits**: `RLIMIT_NOFILE` can be lowered and is enforced by the fd
   table; the other limits report what Kovalen allows.
 
+### 5.6 Phase 3: what the layer adds
+
+* **Event objects** (`events.c`): eventfd, timerfd, signalfd and epoll
+  are *layer objects* - an fd of kind `KV_FD_OBJ` names one, counted by
+  the fds that name it (`dup`). Kovalen's `HANDLE_WAIT` watches pipes, so
+  an object that can become readable carries a pipe of its own (never an
+  fd) holding one byte exactly while it is readable; `poll`, `select` and
+  epoll wait on that pipe with everything else.
+  * eventfd: a 64-bit counter (EFD_SEMAPHORE, EFD_NONBLOCK, the 0xffff...
+    limit and EINVAL cases as Linux).
+  * timerfd: a slot of `timer.c`'s helper thread that counts expirations
+    into the object instead of sending a signal; relative and
+    `TFD_TIMER_ABSTIME`, intervals, `timerfd_gettime`.
+  * signalfd: reads pending signals of its set (through `sigtimedwait`) as
+    `signalfd_siginfo` records. Nothing tells a waiter that a *blocked*
+    signal arrived, so a poll or epoll that includes one looks again in
+    20 ms slices (K245).
+  * epoll: an interest list of up to 1024 entries in an anonymous
+    mapping; `epoll_wait` is a poll of the list (an epoll inside a poll or
+    another epoll is looked at without waiting, then in slices).
+    `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
+    correct for programs that read until EAGAIN, as edge-triggered use
+    requires, with more wake-ups; an entry whose fd was closed (or now
+    names something else) is dropped, where Linux watches the open file
+    while any duplicate lives (K245).
+* **memfd_create**: a file `/dev/shm/.memfd-PID-N`, removed as soon as it
+  is open, so it is an ordinary fd (read, write, `ftruncate`, `mmap
+  MAP_SHARED`, `fstat`) whose memory goes with its last fd or mapping.
+  `MFD_ALLOW_SEALING` is accepted; seals themselves are EINVAL (K246).
+* **The small-mapping arena** (`arena.c`): musl's malloc asks for its
+  memory in many small anonymous mappings; Linux merges neighbouring ones,
+  Kovalen keeps each as a region with a guard page and allows a program
+  1024 regions (a bound on the kernel memory a program can make it
+  spend). Lua holding 30 MB of small objects hit that bound ("not enough
+  memory" with RAM to spare). So private read/write anonymous mappings of
+  at most 128 KiB with no address asked are cut from 2 MiB chunks, one
+  Kovalen mapping each, with a page bitmap; `munmap` gives the frames
+  back (`MEMORY_ADVICE_DONT_NEED`: zeroes for the next user) and a chunk
+  that is all free again is unmapped. Given up on purpose: no guard page
+  between two small mappings, and a page touched after its `munmap` reads
+  zeroes instead of faulting (K247). Bigger, shared, file, fixed and other
+  mappings go to the kernel as before; a `MAP_FIXED` mapping over arena
+  pages takes them out of the arena for good.
+* **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
+  sender's address a second time using the length the first write had
+  already changed to the full size - a write past a short address buffer.
+
 ## 6. The system call table
 
 Every Linux system call musl 1.2.5 can make on x86_64 (those its source
 names that exist on x86_64, plus the socket calls it reaches through
-`socketcall`), and what Kovalen does with it. *Phases 1 and 2* are done;
-*3* is the plan; *never* returns `ENOSYS` (or the error named) for the
+`socketcall`), and what Kovalen does with it. *Phases 1, 2 and 3* are
+done; *never* returns `ENOSYS` (or the error named) for the
 reason given, and musl or the program copes as on a Linux kernel without
 that call. musl's public `syscall()` function goes through the same
 dispatcher, so a program calling it directly gets the same answers.
@@ -312,7 +388,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `exit` | **1 (done)** | `THREAD_EXIT` (the last thread's exit ends the process) |
 | `exit_group` | **1 (done)** | `SYS_EXIT` |
 | `fcntl` | **1 (done)** | `F_DUPFD(_CLOEXEC)`, `F_GETFD/SETFD`, `F_GETFL/SETFL` (O_NONBLOCK → `PIPE_SET_FLAGS` / `SOCKET_SETOPT`); locks (`F_SETLK(W)`, `F_GETLK`, OFD forms) → `SYS_LOCK`, per open file (K237) |
-| `fork` | **1 (done)** | ENOSYS: Kovalen has no fork; `posix_spawn` is built on `SYS_SPAWN` (K240) |
+| `fork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `futex` | **1 (done)** | WAIT/WAIT_BITSET → `FUTEX_WAIT_NS` (ns, relative or absolute, monotonic or realtime, bitset), WAKE/WAKE_BITSET → `FUTEX_WAKE(_MASK)`, (CMP_)REQUEUE → `FUTEX_(CMP_)REQUEUE`; PI ops ENOSYS (K234) |
 | `getegid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `geteuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
@@ -329,10 +405,10 @@ dispatcher, so a program calling it directly gets the same answers.
 | `lseek` | **1 (done)** | `FILE_SEEK`; ESPIPE for console, pipes, sockets |
 | `madvise` | **1 (done)** | `MEMORY_ADVISE` (MADV_FREE as MADV_DONTNEED) |
 | `membarrier` | **1 (done)** | ENOSYS: musl falls back to its signal-based barrier |
-| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV |
+| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV. Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
 | `mprotect` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
-| `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
+| `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |
 | `nanosleep` | **1 (done)** | `CLOCK_OP_SLEEP` (ns, relative or TIMER_ABSTIME, remaining time on EINTR) |
 | `prlimit64` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `read` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
@@ -351,7 +427,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `setrlimit` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `setuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `uname` | **1 (done)** | filled in user space: `Kovalen`, `kovalen`, release `0.3`, `x86_64` |
-| `vfork` | **1 (done)** | ENOSYS: Kovalen has no fork; `posix_spawn` is built on `SYS_SPAWN` (K240) |
+| `vfork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
 | `write` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
 | `writev` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
 | `accept` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; `SOCKET_ACCEPT` |
@@ -499,19 +575,19 @@ dispatcher, so a program calling it directly gets the same answers.
 | `vmsplice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
 | `wait4` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; exit codes and signal deaths as Linux statuses |
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |
-| `epoll_create` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `epoll_create1` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `epoll_ctl` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `epoll_pwait` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `epoll_wait` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `eventfd` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `eventfd2` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `memfd_create` | 3 | `SHM_CREATE` as an fd (no name, no file operations but mmap/ftruncate) |
-| `signalfd` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `signalfd4` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `timerfd_create` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `timerfd_gettime` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
-| `timerfd_settime` | 3 | Phase 3, after a real program needs them: emulated on pipes + `HANDLE_WAIT` |
+| `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
+| `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
+| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
+| `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set around it as `ppoll` (K239) |
+| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
+| `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
+| `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
+| `memfd_create` | **3 (done)** | a file in `/dev/shm`, removed at once: an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
+| `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
+| `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
+| `timerfd_create` | **3 (done)** | a layer object fed by a slot of timer.c's helper thread (expirations counted) |
+| `timerfd_gettime` | **3 (done)** | the slot's remaining time and interval |
+| `timerfd_settime` | **3 (done)** | the slot armed: relative or TFD_TIMER_ABSTIME, with an interval |
 | `acct` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `capget` | never | ENOSYS: no Linux capabilities or namespaces |
 | `capset` | never | ENOSYS: no Linux capabilities or namespaces |
@@ -545,10 +621,10 @@ dispatcher, so a program calling it directly gets the same answers.
 | `mq_timedreceive` | never | ENOSYS: no POSIX message queues |
 | `mq_timedsend` | never | ENOSYS: no POSIX message queues |
 | `mq_unlink` | never | ENOSYS: no POSIX message queues |
-| `msgctl` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `msgget` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `msgrcv` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `msgsnd` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
+| `msgctl` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `msgget` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `msgrcv` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `msgsnd` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
 | `name_to_handle_at` | never | ENOSYS: no file handles |
 | `open_by_handle_at` | never | ENOSYS: no file handles |
 | `pivot_root` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
@@ -559,19 +635,19 @@ dispatcher, so a program calling it directly gets the same answers.
 | `reboot` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `remap_file_pages` | never | ENOSYS: deprecated on Linux too |
 | `removexattr` | never | ENOSYS: no extended attributes (ENOTSUP) |
-| `semctl` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `semget` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `semop` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `semtimedop` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
+| `semctl` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `semget` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `semop` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `semtimedop` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
 | `set_thread_area` | never | ENOSYS: not used on x86_64 (arch_prctl is) |
 | `setdomainname` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `sethostname` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `setns` | never | ENOSYS: no Linux capabilities or namespaces |
 | `setxattr` | never | ENOSYS: no extended attributes (ENOTSUP) |
-| `shmat` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `shmctl` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `shmdt` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
-| `shmget` | never | ENOSYS: no System V IPC (Phase 3 could build shm on `SHM_CREATE`) |
+| `shmat` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `shmctl` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `shmdt` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
+| `shmget` | never | ENOSYS: no System V IPC, a decided won't-do (K243); `shm_open` (`/dev/shm`) is the way |
 | `swapoff` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `swapon` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
 | `syslog` | never | ENOSYS: system administration belongs to Kovalen's own services and commands |
@@ -581,7 +657,7 @@ dispatcher, so a program calling it directly gets the same answers.
 
 ## 7. Phase 2 and 3 plans
 
-### 7.1 Kernel additions (Kovalen-native, each with KTESTs) - done but the time page
+### 7.1 Kernel additions (Kovalen-native, each with KTESTs) - done; the time page not needed
 
 | Addition | Why | Who else gains |
 |---|---|---|
@@ -590,7 +666,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `THREAD_EXIT_RANGE`: end the thread and unmap [base, base+len) | musl's `__unmapself` (a detached thread frees its own stack, which `mprotect` of the guard page split into two mappings) | user/lib detached threads |
 | `FUTEX_WAIT_NS` (nanoseconds, relative or absolute, monotonic or realtime) and `FUTEX_WAIT_BITSET`-style mask | condition variable and `sem_timedwait` deadlines; Rust's std uses `FUTEX_WAIT_BITSET` with an absolute deadline | user/lib's timed waits |
 | `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE` | musl's condition variables (without it, a wake of all waiters: correct, thundering herd) | - |
-| A shared, read-only time page (maybe) | `clock_gettime` with no system call (Linux's vDSO). Only if the benchmarks show the call matters | every program |
+| ~~A shared, read-only time page~~ not done | `clock_gettime` with no system call (Linux's vDSO). The benchmarks (section 8.2) say it does not matter yet | every program |
 
 All of them exist in the kernel's own terms (wait queues with nanosecond
 deadlines already exist: `wait_queue_wait_interruptible_ns`).
@@ -620,15 +696,18 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   checksums like musl's; the KTEST runs it and compares against a list of
   expected failures kept in the repository.
 
-### 7.3 Phase 3: a real program, benchmarks, fuzzing
+### 7.3 Phase 3: a real program, benchmarks, fuzzing - done
 
-* Port one real program (candidates: Lua, sqlite3's shell, or BusyBox's
-  applets that need no fork) with its own build system and
-  `CC=tools/kovalen-musl-gcc`.
-* Benchmarks: system call cost (inline vs dispatch vs `user/lib`),
-  malloc, stdio throughput, thread create/join, futex ping-pong.
-* Fuzzing the translation layer on the host (the dispatcher is plain C:
-  a host build with a fake kernel underneath).
+* `/dev/null`, `/dev/zero`, `/dev/shm` in the kernel (section 4.4); the
+  13 event calls and `memfd_create` in the layer (section 5.6).
+* Lua 5.4.7, unchanged, built by its own Makefile with
+  `CC=tools/kovalen-musl-gcc` (section 8).
+* Benchmarks of musl against `user/lib` (section 8.2).
+* A host fuzzer of the layer's conversions (section 8).
+* Crash resilience: a musl program that faults takes down only itself
+  (section 8).
+* Decided won't-dos (owner, Phase 2 review): `fork`/`vfork` (K240) and
+  System V IPC (K243). The shell stays a later plan item (K242).
 
 ## 8. Tests
 
@@ -677,30 +756,154 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   and exits 0 only if every failure is listed in
   `user/musl/libc-test/expected-failures.txt` - with a reason and a debt
   row each - and no listed test passes (the list can only shrink).
-  Today: 110 of 131 pass; the 21 expected failures are fork/vfork (5),
-  no shell or tools (3), System V IPC and `/dev/shm` (6), robust and PI
-  mutexes (3), `/dev/null` and `/dev/zero` (2), file times (1) and
-  strptime's `%F %s %z`, which came after musl 1.2.5 (1).
+  Today: 113 of 131 pass; the 18 expected failures are fork/vfork (5,
+  won't-do), no shell or tools (3), System V IPC (3, won't-do), robust
+  and PI mutexes (3), named semaphores (2: `sem_open` tells semaphores
+  apart by `st_ino`, a hash of the path here, K236), file times (1) and
+  strptime's `%F %s %z`, which came after musl 1.2.5 (1). Phase 3 closed
+  `stat`, `syscall-sign-extend` (`/dev/null`) and `pthread_cancel-points`
+  (`shm_open`).
+* Phase 3's programs, run the same way:
+  - `muslevents` (`musl_eventfd_timerfd_signalfd_epoll_memfd_and_shm_work`):
+    eventfd (semaphore mode, limits, a thread adding while another
+    waits, `dup`), timerfd (one-shot, periodic counts, absolute,
+    disarming), signalfd (read, poll, epoll), epoll (pipes, eventfd,
+    timerfd and a listening socket in one list, one-shot, MOD/DEL and
+    their errors, timeouts, a closed fd leaving the list),
+    memfd_create (write, mmap shared, ftruncate), `/dev/null` and
+    `/dev/zero` (also as a spawned child's output), `shm_open` between
+    two programs, and the arena (3000 small mappings - three times the
+    region limit - unmapped and mapped again zeroed, `MAP_FIXED` laid over
+    them, 40 MB of small mallocs).
+  - `muslcrash` (`a_musl_program_that_crashes_takes_down_only_itself`):
+    children that dereference NULL, overflow the main stack, overflow a
+    thread's stack, fault in a thread, `abort`, and return from a SIGSEGV
+    handler (`SA_RESETHAND`); each ends alone with the signal `waitpid`
+    reports, the parent goes on, and another program runs afterwards.
+  - `lua` (`lua_built_unchanged_with_musl_runs_a_script`): Lua 5.4.7 from
+    its release tarball (`tools/fetch_lua.sh`, SHA-256 checked, in
+    `external/`), built by its own Makefile (`posix` settings) with
+    `CC=tools/kovalen-musl-gcc`, not one file changed, shipped as
+    `/bin/lua` on the test ISO. The KTEST writes a script to `/tmp` and
+    runs it: 34 checks - numbers through printf and strtod, string
+    patterns, `string.pack`, utf8, sorting, closures, coroutines, errors
+    through setjmp/longjmp, the C stack overflowing safely, 200 000 small
+    tables allocated and collected, files in `/tmp` (lines, seek,
+    rename, remove, `tmpname`), `strerror`, `os.time`/`os.date`/`mktime`,
+    `load` and `string.dump`.
+  - `muslbench` and `libbench` (`libc_benchmarks_run_with_musl_and_with_user_lib`):
+    section 8.2.
+* **The host fuzzer** (`make fuzz-net-quick` runs it with the others, a
+  few seconds; `make fuzz-net` for minutes): `tools/fuzz/net/fuzz_musl.c`
+  builds the layer's files unchanged for the build machine
+  (`KOVALEN_HOST_FUZZ` turns the `syscall` instruction into a call to a
+  made-up kernel) under ASan and UBSan, and drives the conversions both
+  ways: paths (`__kv_resolve`: working folder, dirfds, `.`, `..`, too
+  long), `struct stat` from any file information (files, folders,
+  devices, links, pipes, sockets, the console), `getdents64` records with
+  any buffer size, socket addresses to the kernel (any family and length)
+  and back (into a buffer of any length, `MSG_WAITALL` too), the signal
+  frame through the trampoline into `siginfo_t`/`ucontext_t` and the
+  handler's changes back, wait statuses from any exit code, `statfs` and
+  `readlink`. The kernel side keeps its documented promises (names
+  NUL-terminated, counts no larger than asked); the values are anything.
+  It found the `recvfrom` overflow of section 5.6. Environment blocks are
+  not converted by the layer (the kernel builds them from `envp`;
+  `src/proc/environment_test.c` tests that side).
+
+### 8.2 Benchmarks
+
+`muslbench` and `libbench` are the same source
+(`user/musl/bench/libc_bench.h`), built once with musl and once with
+`user/lib`; each measurement is the median of five rounds. `make test-one
+KTEST=libc_benchmarks KTEST_CMDLINE=bench=full` runs the full set (about
+five minutes); the KTEST in `make test` runs a tenth of it and only wants
+both to finish. The numbers are from QEMU **without** KVM (the build
+machine has no `/dev/kvm`): every instruction is emulated, so absolute
+times are far above real hardware and run-to-run noise is large (getpid
+moved from 554 to 875 ns between two runs of the same code). Ratios
+between the two columns are what to read; re-measuring on the Legion is
+K248. Run B is the final code (with the arena); run A was before it.
+
+| ns per operation (median) | musl, run A | musl, run B | user/lib, run A | user/lib, run B |
+|---|---:|---:|---:|---:|
+| system call (`getpid`) | 554 | 875 | 595 | 577 |
+| `clock_gettime` | 2 687 | 1 761 | 1 761 | 1 943 |
+| `memcpy` 64 B | 92 | 82 | 83 | 86 |
+| `memcpy` 4 KiB | 28 386 | 28 208 | 28 342 | 31 831 |
+| `memcpy` 1 MiB (source misaligned by 1) | 7 594 027 | 8 074 148 | 1 901 367 | 1 990 165 |
+| `strlen` 1000 B | 274 | 273 | 2 592 | 2 936 |
+| `malloc`+`free` 64 B | 2 266 | 3 267 | 27 112 | 27 316 |
+| `malloc`+`free` 4 KiB | 1 068 | 1 162 | 68 230 | 79 509 |
+| `malloc`+`free` 256 KiB | 111 354 | 80 320 | 88 697 | 47 986 |
+| thread start + join | 189 376 | 240 629 | 150 437 | 82 073 |
+| futex ping-pong (one way) | 8 425 | 9 668 | 11 297 | 8 431 |
+
+What they say:
+* **System calls cost the same** through musl's layer as through
+  `user/lib` (`getpid`: one Kovalen call either way; the differences are
+  noise). The inline fast paths work.
+* **`clock_gettime`** is one Kovalen call in both, and the two runs swap
+  which is faster: within noise. musl looks for a vDSO once (none) and
+  then calls the layer. **No shared time page**: at about a microsecond
+  per call even under emulation, a video player asking the time a few
+  thousand times a second spends well under 1% there. The question comes
+  back if a profile on real hardware says otherwise.
+* **`strlen`** is 10× faster in musl (a word at a time; `user/lib` goes
+  byte by byte); **small `malloc`s** 10-60× (mallocng's slots against
+  `user/lib`'s simple allocator).
+* **Large `memcpy` from a misaligned source** is 4× slower in musl under
+  emulation: musl's `memcpy.s` uses `rep movsq`, which QEMU's TCG runs
+  slowly, while `user/lib` copies with SSE loops chosen for exactly that
+  (see `src/lib/string.c`). On real processors `rep movsq` is fast; K248
+  is to check on the Legion before deciding anything.
+* **256 KiB `malloc`** is a fresh `mmap`/`munmap` each time in musl
+  (above mallocng's threshold): two system calls and page faults.
+* **Thread start + join** costs more in musl (a stack mapped with a
+  guard page, TLS copied, `THREAD_CREATE_EX`, the join's futex) - 1.3× to
+  3× under emulation; it is not on any hot path of the planned ports.
+* **Futex ping-pong** is the same kernel path in both.
 
 ## 9. Questions for review
 
-Phase 1's eight questions were answered (all approved as proposed; the
-console's real size and termios, the environment block and the boot
-module limit were done in Phase 2). Phase 2's:
+Phase 1's and Phase 2's questions were answered (below). Phase 3's:
 
-1. **Signals through a layer trampoline** (section 5.5): the kernel calls
-   one trampoline per program, which builds Linux's `siginfo_t` and
-   `ucontext_t`; Kovalen's signal frame is unchanged. The cost is a copy
-   of about 1 KiB per signal. The alternative is a Linux-shaped frame
-   from the kernel for marked musl programs.
-2. **Timers on a helper thread** in each program that uses them (no
-   kernel timer objects). The alternative is a kernel `SYS_TIMER`.
-3. **`execve` as spawn + wait + exit** (the pid changes; the old program
-   stays in memory until the new one ends). Fine for shells' `exec`, not
-   for programs that check their pid across `exec`.
-4. **Expected failures** of libc-test: the list in section 8. Which of
-   K240 (fork), K242 (a shell), K243 (System V IPC, `/dev/shm`) and K244
-   (`/dev/null`) should Phase 3 or later take on?
+1. **`/dev` in the kernel** (section 4.4): a fixed device folder with
+   `null`, `zero` and a `/dev/shm` ramfs where files may be removed while
+   open. The alternative was the layer emulating `/dev/null` - which
+   cannot give a spawned child a handle. Is a kernel device folder (a
+   new file type, `FILE_TYPE_DEVICE`) the shape you want for later
+   devices (`/dev/random`, `/dev/tty`)?
+2. **The small-mapping arena** (section 5.6): small anonymous mappings
+   share 2 MiB chunks in the layer, losing the guard pages between them
+   (K247). The alternative is in the kernel: merge neighbouring anonymous
+   mappings as Linux does (and drop the guard page between them), or raise
+   the 1024-region limit (the region list is a linked list: lookups would
+   get slower).
+3. **No time page**: the benchmarks (section 8.2) do not show
+   `clock_gettime` mattering. Agree to leave it until a profile on real
+   hardware asks for it?
+4. **Event objects in the layer** (section 5.6): signalfd and epoll's
+   approximations (slices, level-triggered ET, dropped closed fds, K245).
+   A kernel event object (a waitable counter, signals as a waitable
+   source) would remove the slices; worth it before Rust's async
+   runtimes arrive?
+5. **Lua as the real program**: unchanged source, checked by a script the
+   KTEST writes. Should Lua's own test suite (lua-5.4.7-tests) follow, or
+   is the next real program the Rust standard library (ROADMAP step 3)?
+
+### Phase 2's questions (answered)
+
+1. Signals through the layer trampoline (Linux `siginfo_t`/`ucontext_t`
+   built in user space, Kovalen's frame unchanged): approved.
+2. POSIX timers on one helper thread per program: approved for now; to
+   revisit if video playback needs many precise timers (K249).
+3. `execve` as spawn + wait + exit: approved as a documented compromise
+   (K240).
+4. Next gaps: `/dev/null` and `/dev/zero` (K244) and `shm_open` (K243's
+   `/dev/shm` part) in Phase 3 - done (section 4.4); `fork` (K240) and
+   System V IPC (K243) are won't-dos; the shell stays a later plan item
+   (K242).
 
 ### Phase 1's questions (answered)
 
@@ -751,4 +954,15 @@ reaches only ourselves (K238); `poll` on the console in slices and
 `ppoll`'s mask not atomic (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
 clock and count no overruns (K241); no shell or Unix tools (K242); no
-System V IPC or `/dev/shm` (K243); no `/dev/null`, `/dev/zero` (K244).
+System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
+Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
+
+K245-K249 (Phase 3): signalfd and an epoll inside a poll are looked at
+in 20 ms slices, epoll reports EPOLLET as level-triggered and drops
+entries whose fd was closed (K245); `memfd_create` has no seals and its
+file shows in `/dev/shm` for a moment (K246); the small-mapping arena
+gives up guard pages between small mappings, and a page touched after
+its `munmap` reads zeroes (K247); the benchmarks are from emulation only,
+and musl's misaligned large `memcpy` is 4× slower there (K248); POSIX
+timers share one helper thread per program, 32 of them, to revisit if
+video playback needs many precise timers (K249).

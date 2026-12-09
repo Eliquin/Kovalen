@@ -1172,9 +1172,13 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        cache and shared by every program; text pixel-identical; 4.5 MB
        less in the programs, the ISO 3.8 MB smaller; two small fonts stay
        built in for the login and secure screens (debt K216-K219)
-2. [ ] **musl**: a full C library with musl's interface kept exactly;
+2. [x] **musl**: a full C library with musl's interface kept exactly;
        its Linux system calls become Kovalen's inside the library, never
-       in the kernel. Threads, clocks, `mmap`, files and sockets real
+       in the kernel. Threads, clocks, `mmap`, files and sockets real;
+       signals, timers, epoll/eventfd/timerfd/signalfd, `/dev/null`,
+       `/dev/zero`, `shm_open`; libc-test 113 of 131 (the rest listed with
+       reasons); Lua 5.4.7 built unchanged; benchmarks, a host fuzzer
+       (docs/MUSL.md; debts K229-K249)
 3. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
        standard library linked against Kovalen's musl
 4. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
@@ -1191,7 +1195,8 @@ processor), laid during the musl port:
       thread's full state (832 bytes on the Legion), checks it in signal
       frames, and falls back to SSE only (`noxsave`); the Legion check is
       pending (K221)
-- [ ] Threads and clocks in musl; a shared-memory frame path in the
+- [ ] Threads and clocks in musl (done), shared memory by name
+      (`/dev/shm`, done); a shared-memory frame path in the
       window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
       for picture and sound to follow
 - [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and

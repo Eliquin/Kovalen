@@ -2028,6 +2028,16 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 - DEFLATE in Kondensar: [miniz](https://github.com/richgel999/miniz) 3.0.2
   by Rich Geldreich and others (MIT license), its inflate and deflate
   engines in `user/lib/kondensar/miniz/` with their `LICENSE`.
+- The C library for ported programs: [musl](https://musl.libc.org/) 1.2.5
+  by Rich Felker and contributors (MIT license). Its source is not in this
+  repository: `tools/fetch_musl.sh` downloads the release and checks its
+  SHA-256; Kovalen keeps only its overlay (`user/musl/`, docs/MUSL.md).
+- musl's test suite, [libc-test](https://wiki.musl-libc.org/libc-test)
+  by Szabolcs Nagy and contributors (MIT license), fetched file by file
+  with SHA-256s by `tools/fetch_libc_test.sh`, never committed.
+- [Lua](https://www.lua.org/) 5.4.7 by Lua.org, PUC-Rio (MIT license),
+  built unchanged as a test of the musl port; fetched with its SHA-256 by
+  `tools/fetch_lua.sh`, never committed.
 - The AML interpreter: [ACPICA](https://github.com/acpica/acpica) release
   20260930 by Intel Corporation (dual-licensed; used under its BSD-3-Clause
   terms), its core in `src/drivers/acpica/` unchanged, with
@@ -2038,6 +2048,7 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
 fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT), ACPICA
-(BSD-3-Clause, chosen from its BSD/GPL dual licence). Intel's Wi-Fi firmware is
+(BSD-3-Clause, chosen from its BSD/GPL dual licence). musl, libc-test and
+Lua (all MIT) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with
 Intel's own redistribution licence, when you build.
