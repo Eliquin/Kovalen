@@ -1189,8 +1189,8 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 processor), laid during the musl port:
 - [x] AVX/AVX2 in programs: the kernel turns on XSAVE and saves each
       thread's full state (832 bytes on the Legion), checks it in signal
-      frames, and falls back to SSE only (`noxsave`); the Legion check is
-      pending (K221)
+      frames, and falls back to SSE only (`noxsave`); checked on the
+      Legion with Helium-513 (`hw`: SSE, AVX, AVX2, xsaveopt)
 - [ ] Threads and clocks in musl; a shared-memory frame path in the
       window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
       for picture and sound to follow

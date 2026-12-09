@@ -24,7 +24,7 @@ Update this file whenever a feature lands. The details live in
 **Layer 0: Hardware and firmware**
 CPU · RAM · PCIe · USB · Storage · GPU · ACPI · Network devices
 
-<sub>Target hardware: Lenovo Legion 5 15IMH6 (i7-10750H), QEMU q35 and VMware. The firmware is used through Limine (BIOS and UEFI). ACPI tables are read and ACPI's AML methods run (ACPICA); battery, AC and lid are read through them from v0.4 step B.</sub>
+<sub>Target hardware: Lenovo Legion 5 15IMH6 (i5-10500H), QEMU q35 and VMware. The firmware is used through Limine (BIOS and UEFI). ACPI tables are read and ACPI's AML methods run (ACPICA); battery, AC and lid are read through them from v0.4 step B.</sub>
 
 **Layer 1: Kernel**
 Processes · Memory · Scheduler · IPC · Security · VFS · Drivers
@@ -83,7 +83,7 @@ available.
 - Single-core operation.
   <sub>✅ Tested with 1 CPU in QEMU.</sub>
 - SMP support (multiple logical processors).
-  <sub>✅ All 12 threads of the Legion's i7-10750H; `TEST_SMP=4` in the tests.</sub>
+  <sub>✅ All 12 threads of the Legion's i5-10500H; `TEST_SMP=4` in the tests.</sub>
 - CPU topology detection.
   <sub>✅ Cores, hyper-threads and hybrid (P/E) cores are told apart (K108).</sub>
 - Per-CPU data structures.
