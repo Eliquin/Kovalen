@@ -31,6 +31,7 @@
 #include "proc/terminal.h"
 #include "drivers/screen.h"
 #include "abi/syscall.h"
+#include "boot/boot_info.h"
 
 #define OUT "/tmp/musl-test.out"
 
@@ -234,4 +235,37 @@ KTEST(a_musl_program_that_crashes_takes_down_only_itself)
     const char *hello[] = { "muslhello" };
     struct cred user = CRED_USER;
     KCHECK_EQ(run(hello, 1, user, false), 0);
+}
+
+/* The C libraries compared (docs/MUSL.md section 8.2): muslbench and
+ * libbench make the same measurements (user/musl/bench/libc_bench.h),
+ * a tenth of them here; with "bench=full" on the kernel's command line
+ * (make test-one KTEST=libc_benchmarks KTEST_CMDLINE=bench=full) all of
+ * them - the numbers in docs/MUSL.md. The numbers go to the log; the
+ * test only wants both to finish. */
+static void run_bench(struct ktest_context *ktest_ctx, const char *name)
+{
+    bool full = boot_cmdline_has("bench=full");
+    const char *argv[] = { name, "--quick" };
+    struct cred user = CRED_USER;
+    int code = run_for(argv, full ? 1 : 2, user, true, 300);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
+    char text[4096] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    kprintf("%s", text);
+    char done[64];
+    ksnprintf(done, sizeof done, "%s: done\n", name);
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, done) != NULL);
+    kfree(data);
+    vfs_unlink(OUT);
+}
+
+KTEST(libc_benchmarks_run_with_musl_and_with_user_lib)
+{
+    run_bench(ktest_ctx, "muslbench");
+    run_bench(ktest_ctx, "libbench");
 }
