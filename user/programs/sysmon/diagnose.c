@@ -510,6 +510,16 @@ static void check_drivers(struct snapshot *s)
         const struct hwinfo_driver *d = &s->drivers[i];
         if (d->state == HWINFO_DRIVER_RUNNING)
             running++;
+        if (d->state == HWINFO_DRIVER_FAILED && strcmp(d->name, "ps2mouse") == 0) {
+            /* Most laptops of the last years connect the touchpad over I2C
+             * (HID over I2C), not the PS/2 port: nothing answering there is
+             * normal for them, not a fault (K256: the Legion). */
+            any = true;
+            add(s, SEV_INFO, "Drivers", "No PS/2 mouse or touchpad",
+                "%s (%s). A laptop's touchpad is usually connected over I2C, which "
+                "Kovalen has no driver for yet; a USB mouse works.", d->what, d->message);
+            continue;
+        }
         if (d->state == HWINFO_DRIVER_FAILED) {
             any = true;
             char title[64];

@@ -574,7 +574,11 @@ static void build_cpu(struct snapshot *s, uint64_t now)
     if (rmin > 0 && rturbo >= rmin) {
         snprintf(text, sizeof text, "ratios %u-%u x 100 MHz (MSR 0xCE, 0x1AD%s)", rmin, rturbo,
                  turbo_off ? "; turbo off" : "");
-        range_set(&clock_range, RANGE_LOW | RANGE_HIGH, (int64_t)rmin * 100000,
+        /* A measuring margin both ways: the counters' rounding gives 799
+         * MHz for a processor at its lowest ratio of 800 (130 false
+         * "out of range" events in ten minutes on the Legion, K255).
+         * Throttling below the lowest ratio shows in its own sensors. */
+        range_set(&clock_range, RANGE_LOW | RANGE_HIGH, (int64_t)rmin * 100000 - 25000,
                   (int64_t)rturbo * 100000 + 50000, text);
     }
     if (any_clock && cpu_prev_valid) {

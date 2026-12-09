@@ -236,7 +236,7 @@ void inventory_system(struct hwinfo_system *out)
     strlcpy(out->bootloader, info->bootloader_name, sizeof out->bootloader);
     strlcpy(out->bootloader_version, info->bootloader_version, sizeof out->bootloader_version);
     strlcpy(out->clock, timer_clock_name(timer_clock_kind()), sizeof out->clock);
-    const char *source = timer_tsc_rate_source();
+    const char *source = timer_tsc_rate_summary();
     strlcpy(out->tsc_source, source != NULL ? source : "", sizeof out->tsc_source);
     out->tsc_hz = timer_tsc_hz();
     out->firmware = info->firmware == BOOT_FIRMWARE_BIOS ? HWINFO_FIRMWARE_BIOS

@@ -555,6 +555,16 @@ static void part_devices(struct writer *w, const struct snapshot *snap,
         put(w, "Not read.\n");
         return;
     }
+    /* The inventory is read when System Monitor starts; the battery and
+     * the charger change, so they come from this sample like the Power
+     * section's (K257: "charging, 43 %" here, "discharging, 32 %" there). */
+    static struct inventory fresh;
+    if (snap != NULL && snap->power_valid) {
+        fresh = *inv;
+        fresh.power = snap->power;
+        fresh.power_valid = true;
+        inv = &fresh;
+    }
     static struct device_row rows[320];
     size_t n = devices_build(inv, rows, sizeof rows / sizeof rows[0]);
     if (n > sizeof rows / sizeof rows[0])

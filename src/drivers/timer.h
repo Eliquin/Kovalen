@@ -171,6 +171,8 @@ uint64_t timer_clock_read_ns(enum timer_clock clock);
 /* The TSC's rate in Hz as found at boot (0 if unknown), and how. */
 uint64_t timer_tsc_hz(void);
 const char *timer_tsc_rate_source(void);
+/* The same in at most 63 characters (for HWINFO's text fields). */
+const char *timer_tsc_rate_summary(void);
 
 /* smp.c, after the start-up hand-shake of CPU `index` (tsc.h): logs it
  * (with what was moved through TSC_ADJUST, `adjusted`, and the enum

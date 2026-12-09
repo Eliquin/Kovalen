@@ -455,6 +455,9 @@ static struct clock_counter counters[TIMER_CLOCK_COUNT] = {
 
 static uint64_t tsc_hz;
 static const char *tsc_rate_source = "unknown";
+/* The same, short enough for HWINFO's 64-byte text (System Monitor's
+ * "Clock:" line): the long one above is for the boot log. */
+static char tsc_rate_summary[64] = "unknown";
 
 /* Guarded by clock_seq (READING THE CLOCK, at the top). */
 static volatile uint32_t clock_seq;
@@ -567,6 +570,11 @@ uint64_t timer_clock_read_ns(enum timer_clock clock)
 uint64_t timer_tsc_hz(void)
 {
     return tsc_hz;
+}
+
+const char *timer_tsc_rate_summary(void)
+{
+    return tsc_rate_summary;
 }
 
 const char *timer_tsc_rate_source(void)
@@ -759,12 +767,16 @@ static uint64_t find_tsc_rate(bool have_hpet, bool have_pm, bool have_pit2)
         ppm(distance(stated, measured), measured) <= 5000) {
         ksnprintf(source, sizeof source, "%s; measured against %s within %lu ppm",
                   stated_how, against, ppm(distance(stated, measured), measured));
+        ksnprintf(tsc_rate_summary, sizeof tsc_rate_summary, "from CPUID; %s agrees within %lu ppm",
+                  against, ppm(distance(stated, measured), measured));
         tsc_rate_source = source;
         return stated;
     }
     if (measured != 0) {
         ksnprintf(source, sizeof source, "measured against %s (%s, windows within %u ppm)",
                   against, method, spread);
+        ksnprintf(tsc_rate_summary, sizeof tsc_rate_summary, "measured against %s, within %u ppm",
+                  against, spread);
         if (stated != 0)
             klog_warn("Clock: the CPU says the TSC runs at %lu kHz, measured %lu kHz; "
                       "using the measurement", stated / 1000, measured / 1000);
@@ -773,6 +785,7 @@ static uint64_t find_tsc_rate(bool have_hpet, bool have_pm, bool have_pit2)
     }
     if (stated != 0) {
         tsc_rate_source = stated_how;
+        ksnprintf(tsc_rate_summary, sizeof tsc_rate_summary, "%s", stated_how);
         return stated;
     }
     return 0;

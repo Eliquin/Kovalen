@@ -966,6 +966,20 @@ static void test_drivers(void)
         passed |= hand.findings[i].severity == SEV_OK &&
                   strcmp(hand.findings[i].area, "Drivers") == 0;
     CHECK(passed, "no failed driver: passed");
+    /* A PS/2 port nobody answers on is normal for a laptop with an I2C
+     * touchpad (K256): told, not "Attention". */
+    driver(&hand.drivers[2], "ps2mouse", HWINFO_DRIVER_INPUT, HWINFO_DRIVER_FAILED, 0);
+    diagnose(&in, &hand);
+    bool mouse_info = false, mouse_attention = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++) {
+        if (strcmp(hand.findings[i].area, "Drivers") != 0)
+            continue;
+        mouse_info |= hand.findings[i].severity == SEV_INFO &&
+                      strstr(hand.findings[i].detail, "I2C") != NULL;
+        mouse_attention |= hand.findings[i].severity == SEV_ATTENTION;
+    }
+    CHECK(mouse_info && !mouse_attention, "no PS/2 mouse: Info about I2C, not Attention");
+    memcpy(hand.drivers, list, sizeof list);
 
     /* The report lists them, and the services. */
     hand.drivers[2].state = HWINFO_DRIVER_FAILED;
