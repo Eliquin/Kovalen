@@ -98,12 +98,28 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 	} > $@.new && mv -f $@.new $@
 
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
-# malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2).
+# malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2); and
+# libctest, below.
 build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)
 	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -o $@ $<
 musl-hello: build/musl/bin/muslhello
+
+# libc-test (musl's test suite) as one program, libctest: its source at a
+# fixed commit, every file SHA-256 checked (tools/fetch_libc_test.sh), its
+# tests linked together with renamed mains (tools/build_libc_test.sh).
+LIBC_TEST_REV := $(shell sed -n 's/^REV="\(.*\)"$$/\1/p' tools/fetch_libc_test.sh)
+LIBC_TEST_DIR := external/libc-test-$(LIBC_TEST_REV)
+$(LIBC_TEST_DIR)/.fetched: user/musl/libc-test/SHA256SUMS tools/fetch_libc_test.sh
+	tools/fetch_libc_test.sh
+	@touch $@
+build/musl/bin/libctest: $(LIBC_TEST_DIR)/.fetched tools/build_libc_test.sh \
+                         user/musl/tests/libctest.c user/musl/libc-test/skip.txt \
+                         user/musl/libc-test/expected-failures.txt \
+                         $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@mkdir -p $(dir $@)
+	@tools/build_libc_test.sh $(LIBC_TEST_DIR) build/musl/libc-test $@
 
 # On the test ISO (GNUmakefile: MUSL_PROGRAMS, test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules

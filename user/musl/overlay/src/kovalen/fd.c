@@ -131,15 +131,21 @@ hidden unsigned long long __kv_fd_get(long fd)
 	return e;
 }
 
+/* RLIMIT_NOFILE (setrlimit, prlimit64): new descriptors stay below the
+ * soft limit; the hard limit can only come down. */
+hidden int __kv_fd_limit = KV_FD_MAX;
+hidden int __kv_fd_hard_limit = KV_FD_MAX;
+
 hidden int __kv_fd_install(unsigned long long entry, int minimum)
 {
 	std_resolve();                  /* before 0-2 can be taken */
-	if (minimum < 0 || minimum >= KV_FD_MAX)
+	int limit = __atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED);
+	if (minimum < 0 || minimum >= limit)
 		return -KE_INVAL;
 	int h = KV_FD_HANDLE(entry);
 	if (has_handle(KV_FD_KIND(entry)))
 		handle_ref(h);
-	for (int fd = minimum; fd < KV_FD_MAX; fd++) {
+	for (int fd = minimum; fd < limit; fd++) {
 		unsigned long long expected = 0;
 		if (__atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED) == 0 &&
 		    __atomic_compare_exchange_n(&__kv_fds[fd], &expected, entry, 0,
@@ -174,7 +180,7 @@ hidden long __kv_dup3(long old, long new_fd, long flags)
 	if (old == new_fd)
 		return -KE_INVAL;
 	unsigned long long e = __kv_fd_get(old);
-	if (e == 0 || (unsigned long)new_fd >= KV_FD_MAX)
+	if (e == 0 || new_fd < 0 || new_fd >= __atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED))
 		return -KE_BADF;
 	if (new_fd < 3)
 		std_resolve();
@@ -244,7 +250,7 @@ hidden long __kv_fcntl(long fd, long cmd, long arg)
 	switch (cmd) {
 	case L_F_DUPFD:
 	case L_F_DUPFD_CLOEXEC: {
-		if (arg < 0 || arg >= KV_FD_MAX)
+		if (arg < 0 || arg >= __atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED))
 			return -KE_INVAL;
 		unsigned nf = (f & ~KV_FDF_CLOEXEC) | (cmd == L_F_DUPFD_CLOEXEC ? KV_FDF_CLOEXEC : 0);
 		return __kv_fd_install(kv_fd_entry(KV_FD_HANDLE(e), KV_FD_KIND(e), nf), (int)arg);

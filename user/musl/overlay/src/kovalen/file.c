@@ -621,6 +621,10 @@ static long fill_statfs(const char *abs, struct kv_statfs *out)
 	out->f_blocks = info.total_bytes / bs;
 	out->f_bfree = info.free_bytes / bs;
 	out->f_bavail = out->f_bfree;
+	/* Kovalen's file systems keep no count of file nodes: as many as
+	 * blocks, as on Linux's tmpfs (programs divide by f_files). */
+	out->f_files = out->f_blocks;
+	out->f_ffree = out->f_bfree;
 	out->f_namelen = 255;
 	out->f_flags = info.read_only ? 1 /* ST_RDONLY */ : 0;
 	return 0;

@@ -14,6 +14,9 @@
  * stress round), muslsignals (handlers, masks, waits, timers) and
  * muslfiles (files and folders, pipes, poll and select, TCP and UDP over
  * loopback, posix_spawn with an environment, the console's size).
+ * And libctest: musl's own test suite, libc-test (tools/fetch_libc_test.sh,
+ * tools/build_libc_test.sh), each test in a process of its own, against
+ * the list of failures Kovalen expects (user/musl/libc-test/).
  */
 #include "test/ktest.h"
 #include "proc/process.h"
@@ -31,8 +34,10 @@
 
 #define OUT "/tmp/musl-test.out"
 
-/* Run argv as `who` (standard output to OUT if to_file); its exit code. */
-static int run(const char *const *argv, size_t argc, struct cred who, bool to_file)
+/* Run argv as `who` (standard output to OUT if to_file), for at most
+ * `seconds`; its exit code. */
+static int run_for(const char *const *argv, size_t argc, struct cred who,
+                   bool to_file, uint32_t seconds)
 {
     struct vfs_file *log = NULL;
     struct spawn_std std = { 0 };
@@ -53,13 +58,18 @@ static int run(const char *const *argv, size_t argc, struct cred who, bool to_fi
     if (err < 0)
         return err;
     int code = -99999;
-    if (process_wait(p, &code, false, timer_deadline_ms(60000)) < 0) {
+    if (process_wait(p, &code, false, timer_deadline_ms((uint64_t)seconds * 1000)) < 0) {
         process_kill(p);
         process_wait(p, &code, false, WAIT_FOREVER);
         code = -99999;
     }
     process_release(p);
     return code;
+}
+
+static int run(const char *const *argv, size_t argc, struct cred who, bool to_file)
+{
+    return run_for(argv, argc, who, to_file, 60);
 }
 
 KTEST(a_program_built_with_musl_runs_on_the_console)
@@ -153,4 +163,53 @@ KTEST(the_console_tells_its_size_and_modes)
         KCHECK_EQ(info.rows, CONSOLE_DEFAULT_ROWS);
         KCHECK(info.flags & CONSOLE_INFO_SIZE_GUESSED);
     }
+}
+
+/* Find `needle` in text[0..size). */
+static const char *find_in(const char *text, size_t size, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= size; i++)
+        if (memcmp(text + i, needle, n) == 0)
+            return text + i;
+    return NULL;
+}
+
+/* libc-test: every test that is not on the expected-failures list
+ * passes, and every one on it still fails (else the list is stale). */
+KTEST(musl_libc_test_has_no_unexpected_failures)
+{
+    const char *argv[] = { "libctest" };
+    struct cred user = CRED_USER;
+    int code = run_for(argv, 1, user, true, 400);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(OUT, 1 << 20, &data, &size), 0);
+    const char *text = data != NULL ? data : "";
+    bool clean = code == 0 &&
+                 find_in(text, size, "libctest: no unexpected failures\n") != NULL;
+    if (!clean) {
+        kprintf("libctest (exit %d) said:\n", code);
+        char chunk[257];
+        for (size_t at = 0; at < size; at += 256) {
+            size_t n = size - at < 256 ? size - at : 256;
+            memcpy(chunk, text + at, n);
+            chunk[n] = 0;
+            kprintf("%s", chunk);
+        }
+    } else {
+        /* The summary line, for the log. */
+        const char *line = find_in(text, size, "libctest: ");
+        char summary[160] = { 0 };
+        if (line != NULL) {
+            size_t n = 0;
+            while (n < sizeof summary - 1 && line + n < text + size && line[n] != '\n')
+                n++;
+            memcpy(summary, line, n);
+            kprintf("%s\n", summary);
+        }
+    }
+    KCHECK(clean);
+    kfree(data);
+    vfs_unlink(OUT);
 }

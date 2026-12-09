@@ -207,4 +207,7 @@ hidden long __kv_timer_delete(long id);
 /* time.c: nanoseconds on the monotonic clock. */
 hidden unsigned long long __kv_monotonic_ns(void);
 
+/* RLIMIT_NOFILE: the soft and hard limits on descriptor numbers (fd.c). */
+extern hidden int __kv_fd_limit, __kv_fd_hard_limit;
+
 #endif

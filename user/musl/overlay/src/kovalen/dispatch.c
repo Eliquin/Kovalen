@@ -101,7 +101,9 @@ struct kv_rlimit {
 #define L_RLIMIT_NOFILE  7
 #define L_RLIMIT_NLIMITS 16
 
-/* prlimit64 on ourselves (pid 0): what Kovalen allows, read only. */
+/* prlimit64 on ourselves (pid 0): what Kovalen allows. Only
+ * RLIMIT_NOFILE can be changed (the descriptor table is the layer's);
+ * other limits accept being lowered and do not enforce it. */
 static long prlimit(long pid, long resource, const void *new_limit, void *old_limit)
 {
 	if (pid != 0 && pid != KV0(SYS_GETPID))
@@ -111,18 +113,24 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 	struct kv_rlimit r = { L_RLIM_INFINITY, L_RLIM_INFINITY };
 	if (resource == L_RLIMIT_STACK)
 		r.cur = r.max = 256 * 1024;     /* USER_STACK_PAGES (proc/process.h) */
-	else if (resource == L_RLIMIT_NOFILE)
-		r.cur = r.max = KV_FD_MAX;
-	if (old_limit)
-		*(struct kv_rlimit *)old_limit = r;
+	else if (resource == L_RLIMIT_NOFILE) {
+		r.cur = (unsigned)__atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED);
+		r.max = (unsigned)__atomic_load_n(&__kv_fd_hard_limit, __ATOMIC_RELAXED);
+	}
+	struct kv_rlimit old = r;
 	if (new_limit) {
 		const struct kv_rlimit *n = new_limit;
 		if (n->cur > n->max)
 			return -KE_INVAL;
 		if (n->max > r.max)
 			return -KE_PERM;
-		/* Lowering is accepted and not enforced (docs/MUSL.md). */
+		if (resource == L_RLIMIT_NOFILE) {
+			__atomic_store_n(&__kv_fd_hard_limit, (int)n->max, __ATOMIC_RELAXED);
+			__atomic_store_n(&__kv_fd_limit, (int)n->cur, __ATOMIC_RELAXED);
+		}
 	}
+	if (old_limit)
+		*(struct kv_rlimit *)old_limit = old;
 	return 0;
 }
 
