@@ -83,6 +83,9 @@ $(MUSL_LIBC): $(MUSL_OVERLAID) $(MUSL_OBJ)/config.mak $(MUSL_OBJ)/.headers FORCE
 	@tools/musl_check_syscalls.sh $(MUSL_SRC)
 
 $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
+	@# The empty esp_* specs come before *link: gcc 13 says "specs file
+	@# malformed" for most file sizes when the file ENDS with an empty spec
+	@# (it worked in one checkout and not in another, by path length).
 	@mkdir -p $(dir $@)
 	@sysroot=$(abspath $(MUSL_SYSROOT)); { \
 	  echo '%rename cpp_options old_cpp_options'; echo; \
@@ -93,8 +96,8 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 	  echo '*libgcc:'; echo 'libgcc.a%s %:if-exists(libgcc_eh.a%s)'; echo; \
 	  echo '*startfile:'; echo "$$sysroot/lib/crt1.o $$sysroot/lib/crti.o crtbeginT.o%s"; echo; \
 	  echo '*endfile:'; echo "crtend.o%s $$sysroot/lib/crtn.o"; echo; \
-	  echo '*link:'; echo '-nostdlib -static %{rdynamic:-export-dynamic}'; echo; \
 	  echo '*esp_link:'; echo; echo '*esp_options:'; echo; echo '*esp_cpp_options:'; echo; \
+	  echo '*link:'; echo '-nostdlib -static %{rdynamic:-export-dynamic}'; echo; \
 	} > $@.new && mv -f $@.new $@
 
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
