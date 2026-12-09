@@ -18,7 +18,7 @@
  *      firmware's; the target residency twice that (Linux's rule).
  *   3. what this processor can do stays (cpu_idle_filter: CPUID leaf 5's
  *      sub-states, ARAT for anything deeper than C1E), and every
- *      processor uses it (one table for all: K196).
+ *      processor uses it (one table for all: K201).
  * Nothing is written but what _OSC/_PDC write themselves.
  */
 #ifndef DRIVERS_ACPI_CSTATE_H

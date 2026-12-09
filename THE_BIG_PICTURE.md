@@ -471,9 +471,9 @@ Desktop:
 - AC adapter detection.
   <sub>✅ in QEMU: `_PSR` of every ACPI0003, read again on its Notify; plugging in cancels the low-battery warnings. The Legion is not checked yet.</sub>
 - CPU frequency scaling.
-  <sub>⬜ The firmware's settings; Kovalen only reads the clock.</sub>
+  <sub>✅ in QEMU, the Legion pending: Intel's Speed Shift (HWP) switched on on every processor (or used as the firmware left it) and its request built from the processor's capabilities and the power profile, plus the energy-performance hint. Exactly three registers may be written (IA32_PM_ENABLE, IA32_HWP_REQUEST, IA32_ENERGY_PERF_BIAS: the owner's approval, December 2026), all through one checked, #GP-safe function; no power limits, voltages, turbo ratios or legacy P-states. The `power` command shows each processor's effective clock; `nohwp` writes nothing.</sub>
 - CPU idle states.
-  <sub>🟡 `hlt` only.</sub>
+  <sub>✅ in QEMU, the Legion pending: MWAIT C-states from the firmware's `_CST` (after telling the processors through `_OSC`/`_PDC`), else CPUID leaf 5, else `hlt`; deep states only where the local APIC timer keeps running (ARAT); a menu governor; every state's use and residency counted (`power`, System Monitor). `idle=halt` for `hlt` only. The 1 ms tick still runs on idle processors (tickless idle is the next saving).</sub>
 - Thermal monitoring.
   <sub>✅ CPU package and per-core temperatures (read-only MSRs), throttle flags, NVMe temperatures; the firmware's own sensors - ACPI thermal zones and Intel's INT3403 sensors (the Legion has seven) - read by the kernel every 2 s through `_TMP` (HWINFO_THERMAL: named from `_STR`, since-boot range, impossible values refused). The System Monitor's Thermal page, the `sensors` command, `hw thermal`.</sub>
 - Fan management where supported.
@@ -485,7 +485,7 @@ Desktop:
 - Shutdown and reboot.
   <sub>✅ Clean ACPI power-off and restart, writing every disk first.</sub>
 - Power profiles.
-  <sub>⬜</sub>
+  <sub>✅ in QEMU: Power saver, Balanced (default) and Performance, chosen in Settings > Power, the battery flyout or `power`; "Use Power saver on battery" (on by default) follows the charger. Saved in desktop.conf and handed to the kernel; programs only choose a profile, never a register.</sub>
 - Screen brightness *(added)*.
   <sub>🟡 A software brightness slider. The real backlight's levels (`_BCL`) and current level (`_BQC`) are read and shown (System Monitor > Power, `hw power`); nothing sets it yet.</sub>
 - The lid *(added)*.
@@ -494,7 +494,8 @@ Desktop:
 > This is the next big area after the Foundation stage: a laptop OS that
 > only works while plugged in isn't finished. Order (PLAN.md, "Next
 > steps"): ACPICA (AML, step A: done), the battery, AC and lid (step
-> B: done in QEMU, the Legion pending), the backlight, then idle states, frequency and power profiles;
+> B: done in QEMU, the Legion pending), idle states, frequency and power
+> profiles (step C: done in QEMU, the Legion pending), the backlight;
 > installing apps after that.
 
 ## L. System diagnostics and reliability

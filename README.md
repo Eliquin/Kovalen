@@ -408,6 +408,15 @@ understand all of it.
   button asks "Shut down?" first and shuts down after a minute without
   an answer. The kernel decides all of it, so it happens even when the
   desktop is gone. `battery` in the shell shows the same
+- **Using less power** (checked in QEMU, a real laptop not yet): idle
+  processors sleep in the deepest MWAIT state the firmware lists that
+  suits the expected pause, and Intel's Speed Shift runs the clock;
+  three power profiles - Power saver, Balanced, Performance - in
+  Settings > Power and the battery flyout, with "Use Power saver on
+  battery" on by default. `power` in the shell shows the profile, the
+  idle states with their share of the time and each processor's clock.
+  Kovalen writes only three of the processor's power registers, and
+  the boot entry "Kovalen (power management off)" writes none
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the
@@ -510,6 +519,9 @@ understand all of it.
     `hw power`, `hw firmware`, `hw all`) and
     `boot` the boot check, Secure Boot, the policy, the boot options and
     each boot step's time; both print `sysmon --print PART`
+  - `power` shows the processor's power profile, Speed Shift, idle
+    states and clocks; `power saver|balanced|performance` and `power
+    battery-saver on|off` change them (root or the person logged in)
   - `sensors` prints every temperature: the firmware's own sensors
     (ACPI thermal zones, Intel INT3403) with their since-boot range and
     critical level, the processor's package and cores, and the fans
@@ -873,6 +885,7 @@ Read the files in the order the computer runs them:
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
 | 175d | `src/drivers/acpi/thermal.h`, `thermal.c`, `thermal_test.c`, `user/programs/sysmon/view_thermal.c`, `view_power.c`, `view_firmware.c` | **Reading the firmware's thermometers:** ACPI thermal zones and Intel's INT3403 sensors, tenths of a kelvin, refusing a value that is no temperature, backing off a method that fails, and answering programs from a kept copy so no system call ever runs the firmware's code |
+| 175e | `src/arch/x86_64/cpu_power.c`, `cpu_power_msr.asm`, `cpu_idle.c`, `src/drivers/acpi/cstate.c`, `src/sched/sched.c` (`idle_loop`) | **Using less power:** MWAIT hints and C-states, telling the firmware with `_OSC`/`_PDC` and reading `_CST`, why deep states need ARAT, a menu governor from the next timer event and recent sleeps; Speed Shift's capabilities and request, EPP and EPB; writing model-specific registers through one allowlist that checks CPUID, masks reserved bits and survives a #GP |
 
 ## Run it in VMware Workstation (Windows)
 

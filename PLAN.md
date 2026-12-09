@@ -759,6 +759,59 @@ uses Kovalen daily and the Legion ran out of battery with no warning.
    Balanced / Performance). These need a small, reviewed set of MSR
    writes - asked of the owner before they are allowed. Fans stay under
    the firmware's control: read only, never driven.
+   **Step C done in QEMU (December 2026; the Legion is not checked
+   yet).** *The owner's approval (2026-12-09)* allows exactly three MSR
+   writes and nothing else: IA32_PM_ENABLE (0x770, bit 0: HWP on, one-way
+   until reset), IA32_HWP_REQUEST (0x774: minimum, maximum, desired
+   performance and the EPP field) and IA32_ENERGY_PERF_BIAS (0x1B0, the
+   0-15 hint). Every write goes through one function,
+   `cpu_power_wrmsr` (src/arch/x86_64/cpu_power.c): any other address is
+   refused (-EPERM, a warning), a register CPUID does not show is
+   refused (-ENODEV: 06H:EAX bit 7 HWP, bit 10 EPP, ECX bit 3 EPB; Intel
+   only), reserved bits are refused (PM_ENABLE only bit 0, HWP_REQUEST
+   bits 0-23 and the EPP byte only with EPP, minimum <= maximum, EPB
+   0-15), the write is #GP-safe (an exception-table fixup: a fault is a
+   logged error, never a panic) and the first write of each register is
+   logged. Power limits, the voltage mailbox, MSR_POWER_CTL, turbo
+   ratios, TjMax, lock bits, HWP_REQUEST_PKG and MISC_ENABLE are never
+   written; legacy P-states (IA32_PERF_CTL) neither. User space has no
+   MSR system call: it chooses a profile number.
+   *Idle states* (src/arch/x86_64/cpu_idle.c, src/drivers/acpi/cstate.c):
+   every processor is told through `_OSC` (Intel's processor UUID) or
+   else `_PDC` that Kovalen does MWAIT C-states (capabilities 0x31A);
+   then the first processor's `_CST` gives the states (FFH entries: the
+   MWAIT hint; C1 as an I/O or FFH class 1: HLT). Without `_CST`, CPUID
+   leaf 5 gives C1 (and C1E); without MWAIT, HLT. States deeper than C1
+   are used only with ARAT (the local APIC timer keeps running), hints
+   CPUID does not list are dropped. A menu governor picks the deepest
+   state whose target residency (twice its exit latency) fits the time
+   to the next timer event and twice the average of the last eight
+   sleeps; each state's entries and residency are counted.
+   *Speed Shift (HWP)*, src/arch/x86_64/cpu_power.c: on every processor
+   (each applies the current request in its own timer tick), HWP is
+   switched on if firmware left it off (or used as firmware left it),
+   HWP_REQUEST is built from IA32_HWP_CAPABILITIES and the profile, EPB
+   set where it exists. *Profiles*: Power saver (lowest to guaranteed,
+   EPP 0xC0, EPB 8), Balanced (lowest to highest, EPP 0x80, EPB 6, the
+   default), Performance (most efficient to highest, EPP 0x00, EPB 0);
+   "Use Power saver on battery" (on by default) switches on the
+   charger's events. Settings > Power has the picker and the switch, the
+   battery flyout a quick switch; both saved in desktop.conf `[power]`
+   and handed to the kernel through SYS_POWER_POLICY ops 3 and 4 (root
+   or the person logged in). The shell's `power` shows the profile, HWP,
+   every idle state with its share of the time and each processor's
+   effective clock (APERF/MPERF); `power saver|balanced|performance` and
+   `power battery-saver on|off` set them. HWINFO_POWER version 2 carries
+   it all; the System Monitor has a "Processor power" group and the
+   report and `hw` a part. Boot options `idle=halt` (HLT only) and
+   `nohwp` (no power register written), together in the Limine entry
+   "Kovalen (power management off)"; a release build takes both. KTESTs
+   `cpupm_*` (the allowlist, masks, an unsupported processor, the #GP
+   fixup, the profiles from the Legion's capabilities, the governor,
+   CPUID checks, `_OSC`/`_PDC`/`_CST` on fake processors in the test
+   SSDT, the system call, the boot options). To check on the Legion:
+   the battery's discharge rate at idle on the desktop before (boot
+   "power management off") and after, in each profile. Debt K201-K208.
 4. **No sleep and no resume (owner's decision):** closing the lid shuts
    Kovalen down cleanly (programs asked to save, every disk written, the
    encrypted homes locked and their key wiped), for security: a sleeping
@@ -1280,6 +1333,14 @@ confirming.
 | K198 | The backlight is read only: `_BCL` once, `_BQC` at most every 10 s and dropped after its first failure (on the Legion it goes through the integrated GPU's OpRegion, which Kovalen does not set up, so it may fail or answer 0). The brightness slider is still a software one; `_BCM` is never called (no backlight writes) | Backlight | with the real backlight |
 | K199 | HWINFO_FIRMWARE lists at most 48 devices and the last 32 firmware events (the kernel's own ring); both are readable by everyone: the paths and levels are the firmware's, and the events show only what HWINFO_POWER already shows (the charger, the lid, the button). The device list is rebuilt every 10 minutes, so a device that appears later (a dock) is listed late | Firmware view | accepted |
 | K200 | The thermal reader's since-boot minimum and maximum are the kernel's (kept across the System Monitor's restarts); the power-draw graph is the System Monitor's own ten-minute history of the battery's rate, so it starts empty each time the monitor starts. A failing `_TMP` logs "ACPI: ..._TMP failed" at each try: after 4 s, 8 s, ... then once a minute | Thermal | if it bothers |
+| K201 | Only the first processor's `_CST` is read and used for every processor (every processor is still told through `_OSC`/`_PDC`). Laptops list the same states for all; a machine whose processors differ would get the first one's | K step C | accepted |
+| K202 | `_CST` entries that are I/O-port reads (SystemIO C2/C3, the pre-MWAIT way) are skipped, as are FFH entries that are not MWAIT hints: only MWAIT and HLT are used. Intel processors since Nehalem list FFH entries | K step C | accepted |
+| K203 | The scheduler's 1 ms tick still runs on idle processors, so no sleep is longer than 1 ms and deep states (C6-C10, whose target residency is hundreds of microseconds) are entered for short stretches only: the biggest saving left is a tickless idle | K step C | v0.4 |
+| K204 | A `_CST` change notified by the firmware (Notify 0x81 on a processor, e.g. on charger events) is not re-read: the table is read once at boot | K step C | v0.4 |
+| K205 | No bus-master activity check (PM1 BM_STS, ARB_DIS) before deep states: on MWAIT-capable Intel processors the hardware handles it and Kovalen does not write those registers | K step C | accepted |
+| K206 | Without `_CST` (or with `acpi=noaml`) only C1 and C1E come from CPUID leaf 5: the deeper hints' latencies are not in CPUID, and a table of Intel's per-model values (as Linux's intel_idle has) is not kept | K step C | accepted |
+| K207 | A profile chosen with the shell's `power` is not saved: the desktop hands its `[power]` settings to the kernel at the next login. Settings and the battery flyout save them | K step C | accepted |
+| K208 | Not yet checked on the Legion: expect "CPU power: Speed Shift (HWP) ... performance 1-45" (or the firmware's numbers), "CPU idle: \\_SB.PR00._CST lists ..." and the first writes of 0x770/0x774/0x1B0 logged once each; then the discharge rate at idle, before (power management off) and after, per profile | K step C | Legion confirmation pending |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

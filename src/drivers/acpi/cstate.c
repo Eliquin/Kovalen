@@ -135,7 +135,7 @@ static bool parse_entry(const ACPI_OBJECT *e, struct idle_state *out)
                (space == SPACE_SYSTEM_IO && t == 1)) {
         out->hint = IDLE_HLT;           /* C1 is `hlt` */
     } else {
-        return false;                   /* I/O-port C2/C3: not used (K197) */
+        return false;                   /* I/O-port C2/C3: not used (K202) */
     }
     cpu_idle_hint_name(out->hint, out->name, sizeof out->name);
     out->target_us = out->latency_us > 0 ? 2 * out->latency_us : 1;

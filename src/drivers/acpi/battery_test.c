@@ -451,7 +451,7 @@ KTEST(battery_service_reads_the_test_ssdt)
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, false, answer), 0);
     memcpy(&p, answer, sizeof p);
     KCHECK_EQ(p.h.size, sizeof(struct hwinfo_power));
-    KCHECK_EQ(p.h.version, 1);
+    KCHECK_EQ(p.h.version, 2);       /* 2: the processor's part */
     if (!battery_running()) {
         /* acpi=noaml: no service, an empty answer; the policy calls refused. */
         KCHECK(!(p.flags & HWINFO_POWER_SERVICE));

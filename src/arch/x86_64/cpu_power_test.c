@@ -62,7 +62,10 @@ KTEST(cpupm_allowlist_refuses_every_other_register)
     /* The pure check, over the whole low range and the AMD/long-mode one,
      * on a processor that has every feature. */
     for (uint32_t msr = 0; msr < 0x2000; msr++) {
-        int rc = cpu_power_msr_check(&comet_lake, msr, 0x1, &masked);
+        /* A valid value for each of the three (HWP_REQUEST: minimum 1,
+         * maximum 1), so only the address decides. */
+        uint64_t value = msr == MSR_IA32_HWP_REQUEST ? 0x0101 : 0x1;
+        int rc = cpu_power_msr_check(&comet_lake, msr, value, &masked);
         if (msr == MSR_IA32_PM_ENABLE || msr == MSR_IA32_HWP_REQUEST ||
             msr == MSR_IA32_ENERGY_PERF_BIAS)
             KCHECK_EQ(rc, 0);

@@ -71,7 +71,7 @@ static void print_hwp(const struct hwinfo_cpu_power *p)
 
 static void print_idle(const struct hwinfo_cpu_power *p)
 {
-    static const char *const sources[] = { "hlt only", "CPUID (C1, C1E)", "the firmware's _CST" };
+    static const char *const sources[] = { "hlt only", "CPUID leaf 5", "the firmware's _CST" };
     kprintf("Idle: %s; MWAIT %s, ARAT %s%s%s\n",
             p->idle_source < 3 ? sources[p->idle_source] : "?",
             (p->flags & HWINFO_CPUPM_MWAIT) ? "yes" : "no",
