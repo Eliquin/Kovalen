@@ -72,6 +72,14 @@ hidden long __kv_mmap(long address, long length, long prot, long flags, long fd,
 		r.flags |= MEMORY_FIXED;
 	if (flags & L_MAP_ANON) {
 		r.flags |= MEMORY_ANONYMOUS;
+		/* Small private read/write memory comes from the arena
+		 * (arena.c); when it is full, a mapping of its own. */
+		if (r.flags == (MEMORY_PRIVATE | MEMORY_ANONYMOUS) && address == 0 &&
+		    r.protection == (MEMORY_READ | MEMORY_WRITE)) {
+			unsigned long got = __kv_arena_alloc((unsigned long)length);
+			if (got != 0)
+				return (long)got;
+		}
 	} else {
 		unsigned long long e = __kv_fd_get(fd);
 		if (e == 0)
@@ -80,13 +88,21 @@ hidden long __kv_mmap(long address, long length, long prot, long flags, long fd,
 			return -19;         /* ENODEV: pipes, sockets, the console */
 		r.handle = KV_FD_HANDLE(e);
 	}
-	return __kv_err(KV2(SYS_MEMORY, MEMORY_MAP, &r));
+	long got = __kv_err(KV2(SYS_MEMORY, MEMORY_MAP, &r));
+	if (got >= 0 && (r.flags & (MEMORY_FIXED | MEMORY_FIXED_NOREPLACE)) &&
+	    __kv_arena_touches((unsigned long)got, (unsigned long)got + (unsigned long)length))
+		__kv_arena_foreign((unsigned long)got, (unsigned long)got + (unsigned long)length);
+	return got;
 }
 
 hidden long __kv_munmap(long address, long length)
 {
 	if ((address & (PAGE - 1)) || length <= 0)
 		return -KE_INVAL;
+	unsigned long end = ((unsigned long)address + (unsigned long)length + PAGE - 1) &
+	                    ~(unsigned long)(PAGE - 1);
+	if (end > (unsigned long)address && __kv_arena_touches((unsigned long)address, end))
+		return __kv_arena_unmap((unsigned long)address, end);
 	return __kv_err(KV3(SYS_MEMORY, MEMORY_UNMAP, address, length));
 }
 

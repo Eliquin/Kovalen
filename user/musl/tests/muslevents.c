@@ -391,6 +391,72 @@ static void check_shm(const char *self)
 	close(fd);
 }
 
+/* The small-mapping arena (src/kovalen/arena.c): far more small mappings
+ * than Kovalen's 1024 regions a program, unmapped and mapped again
+ * zeroed, a MAP_FIXED mapping laid over some, and malloc holding 40 MB in
+ * small pieces. */
+static void check_small_mappings(void)
+{
+	enum { COUNT = 3000 };
+	static unsigned char *map[COUNT];
+	int ok = 1;
+	for (int i = 0; i < COUNT && ok; i++) {
+		size_t len = 4096 * (1 + i % 3);
+		map[i] = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (map[i] == MAP_FAILED) {
+			ok = 0;
+			break;
+		}
+		map[i][0] = (unsigned char)(i + 1);
+		map[i][len - 1] = (unsigned char)(i + 2);
+	}
+	CHECK(ok);
+	for (int i = 0; ok && i < COUNT; i++)
+		if (map[i][0] != (unsigned char)(i + 1) ||
+		    map[i][4096 * (1 + i % 3) - 1] != (unsigned char)(i + 2))
+			ok = 0;
+	CHECK(ok);              /* no two overlap */
+	for (int i = 0; ok && i < COUNT; i += 2)
+		if (munmap(map[i], 4096 * (1 + i % 3)) != 0)
+			ok = 0;
+	CHECK(ok);
+	/* Mapped again: zeroes, never an old page's bytes. */
+	for (int i = 0; ok && i < COUNT; i += 2) {
+		map[i] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (map[i] == MAP_FAILED || map[i][0] != 0 || map[i][4095] != 0)
+			ok = 0;
+		else
+			map[i][0] = 0x5a;
+	}
+	CHECK(ok);
+	/* A file mapped with MAP_FIXED over an arena page, then unmapped. */
+	int fd = memfd_create("over", 0);
+	CHECK(fd >= 0 && write(fd, "fixed", 5) == 5);
+	unsigned char *at = map[1];
+	CHECK(mmap(at, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == at);
+	CHECK(memcmp(at, "fixed", 5) == 0);
+	CHECK(munmap(at, 4096 * 2) == 0);
+	close(fd);
+	for (int i = 2; i < COUNT; i++)
+		munmap(map[i], i % 2 ? 4096 * (1 + i % 3) : 4096);
+	munmap(map[0], 4096);
+	/* malloc: 40 MB in 64-byte pieces (about 2700 chunks' worth of
+	 * mallocng groups were separate mappings before the arena). */
+	enum { PIECES = 40 * 1024 * 1024 / 64 };
+	void **piece = malloc(PIECES * sizeof *piece);
+	CHECK(piece != 0);
+	int got = 0;
+	for (int i = 0; piece && i < PIECES; i++, got++)
+		if ((piece[i] = malloc(48)) == 0)
+			break;
+		else
+			memset(piece[i], i & 0xff, 48);
+	CHECK(got == PIECES);
+	for (int i = 0; piece && i < got; i++)
+		free(piece[i]);
+	free(piece);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "shm-child") == 0)
@@ -406,6 +472,7 @@ int main(int argc, char **argv)
 	check_memfd();
 	check_devices(argv[0]);
 	check_shm(argv[0]);
+	check_small_mappings();
 	if (failures == 0)
 		printf("muslevents: all checks passed\n");
 	return failures == 0 ? 0 : 1;

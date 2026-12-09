@@ -121,6 +121,31 @@ build/musl/bin/libctest: $(LIBC_TEST_DIR)/.fetched tools/build_libc_test.sh \
 	@mkdir -p $(dir $@)
 	@tools/build_libc_test.sh $(LIBC_TEST_DIR) build/musl/libc-test $@
 
+# Lua 5.4.7, a real program built UNCHANGED (docs/MUSL.md section 8.3):
+# the release tarball (tools/fetch_lua.sh, SHA-256 checked) unpacked into
+# build/musl/lua and built by Lua's own Makefile, its "posix" settings,
+# with the musl wrapper as the compiler. Shipped as /bin/lua on the test
+# ISO; a KTEST runs a script with it.
+LUA_VERSION := 5.4.7
+LUA_TARBALL := external/lua-$(LUA_VERSION).tar.gz
+LUA_DIR     := $(MUSL_DIR)/lua
+$(LUA_TARBALL): tools/fetch_lua.sh
+	tools/fetch_lua.sh
+	@touch $@
+$(LUA_DIR)/.unpacked: $(LUA_TARBALL)
+	@echo "  LUA  unpack $(LUA_VERSION)"
+	@mkdir -p $(LUA_DIR)
+	@tar -xzf $(LUA_TARBALL) -C $(LUA_DIR) --strip-components=1
+	@touch $@
+$(MUSL_DIR)/bin/lua: $(LUA_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (Lua $(LUA_VERSION), its own Makefile)"
+	@mkdir -p $(dir $@)
+	@rm -f $(LUA_DIR)/src/lua
+	@$(MAKE) -s -C $(LUA_DIR)/src lua SYSCFLAGS="-DLUA_USE_POSIX" \
+	    CC="$(abspath $(MUSL_CC))" > $(LUA_DIR)/build.log 2>&1 || \
+	    { tail -30 $(LUA_DIR)/build.log; exit 1; }
+	@cp $(LUA_DIR)/src/lua $@
+
 # On the test ISO (GNUmakefile: MUSL_PROGRAMS, test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules
 # take programs from.

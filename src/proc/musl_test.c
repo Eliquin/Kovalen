@@ -269,3 +269,104 @@ KTEST(libc_benchmarks_run_with_musl_and_with_user_lib)
     run_bench(ktest_ctx, "muslbench");
     run_bench(ktest_ctx, "libbench");
 }
+
+/* A real program, unchanged (docs/MUSL.md section 8.3): Lua 5.4.7 from its
+ * release tarball, built by its own Makefile with the musl wrapper. It
+ * runs this script - numbers through printf and strtod, patterns, sort,
+ * coroutines, errors through setjmp/longjmp, its stack overflowing
+ * safely, 200 000 allocations collected, files in /tmp, time and dates,
+ * the compiler at run time. */
+static const char lua_script[] =
+    "local n = 0\n"
+    "local function check(ok, what)\n"
+    "  n = n + 1\n"
+    "  if not ok then print(\"lua: FAILED \" .. what); os.exit(1) end\n"
+    "end\n"
+    "check(arg[1] == \"kovalen\" and #arg == 1, \"arguments\")\n"
+    "check(_VERSION == \"Lua 5.4\", \"version\")\n"
+    "-- numbers: printf and strtod underneath\n"
+    "check(tostring(1/3) == \"0.33333333333333\", \"tostring float\")\n"
+    "check(string.format(\"%5.2f|%g|%x|%q\", 3.14159, 1e20, 255, \"a\\nb\") == \" 3.14|1e+20|ff|\\\"a\\\\\\nb\\\"\", \"format\")\n"
+    "check(tonumber(\"0x1p4\") == 16.0 and tonumber(\"  12.5e1 \") == 125.0 and tonumber(\"z\") == nil, \"tonumber\")\n"
+    "check(math.maxinteger + 1 == math.mininteger and 7 // 2 == 3 and 7.0 // 2 == 3.0, \"integers\")\n"
+    "check(math.abs(math.sin(math.pi / 6) - 0.5) < 1e-12 and math.sqrt(2) ^ 2 - 2 < 1e-12, \"math\")\n"
+    "check(math.floor(-3.5) == -4 and math.fmod(7, 3) == 1 and math.huge > 1e308, \"math 2\")\n"
+    "-- strings and patterns\n"
+    "local s = \"The quick brown fox\"\n"
+    "check(s:upper() == \"THE QUICK BROWN FOX\" and s:rep(2, \"-\"):len() == 39, \"string\")\n"
+    "local words = {}\n"
+    "for w in s:gmatch(\"%a+\") do words[#words + 1] = w end\n"
+    "check(#words == 4 and words[4] == \"fox\", \"gmatch\")\n"
+    "check((\"hello world\"):gsub(\"o\", \"0\") == \"hell0 w0rld\", \"gsub\")\n"
+    "check(string.pack(\"<i4\", 0x01020304) == \"\\4\\3\\2\\1\", \"pack\")\n"
+    "check(utf8.len(\"na\\u{EF}ve\") == 5 and utf8.char(0x263A) == \"\\u{263A}\", \"utf8\")\n"
+    "-- tables, sort, closures\n"
+    "local t = {}\n"
+    "for i = 1, 1000 do t[i] = (i * 7919) % 1000 end\n"
+    "table.sort(t)\n"
+    "local sorted = true\n"
+    "for i = 2, #t do if t[i - 1] > t[i] then sorted = false end end\n"
+    "check(sorted and t[1] == 0 and t[1000] == 999, \"sort\")\n"
+    "check(table.concat({1, 2, 3}, \",\") == \"1,2,3\", \"concat\")\n"
+    "local function counter() local c = 0; return function() c = c + 1; return c end end\n"
+    "local c1 = counter(); c1(); c1()\n"
+    "check(c1() == 3, \"closure\")\n"
+    "-- coroutines\n"
+    "local co = coroutine.wrap(function(a) local b = coroutine.yield(a + 1); return b * 2 end)\n"
+    "check(co(1) == 2 and co(10) == 20, \"coroutine\")\n"
+    "-- errors (setjmp/longjmp underneath), and the stack overflowing safely\n"
+    "local ok, err = pcall(error, {code = 42})\n"
+    "check(not ok and err.code == 42, \"pcall\")\n"
+    "local function deep(k) return 1 + deep(k + 1) end\n"
+    "ok, err = pcall(deep, 1)\n"
+    "check(not ok and tostring(err):find(\"stack overflow\") ~= nil, \"stack overflow caught\")\n"
+    "-- memory: allocate and collect a lot\n"
+    "local big = {}\n"
+    "for i = 1, 200000 do big[i] = { i, tostring(i) } end\n"
+    "check(#big == 200000 and big[123456][2] == \"123456\", \"allocate\")\n"
+    "big = nil\n"
+    "collectgarbage()\n"
+    "check(collectgarbage(\"count\") < 10000, \"collect\")\n"
+    "-- files: io on /tmp (open, write, seek, lines, rename, remove, tmpname)\n"
+    "local path = \"/tmp/lua-check.txt\"\n"
+    "local f = assert(io.open(path, \"w\"))\n"
+    "for i = 1, 100 do f:write(\"line \", i, \"\\n\") end\n"
+    "f:close()\n"
+    "f = assert(io.open(path, \"r\"))\n"
+    "local count = 0\n"
+    "for line in f:lines() do count = count + 1 end\n"
+    "check(count == 100, \"lines\")\n"
+    "check(f:seek(\"set\", 5) == 5 and f:read(\"l\") == \"1\", \"seek\")\n"
+    "check(f:seek(\"end\") == 792, \"size\")\n"
+    "f:close()\n"
+    "check(os.rename(path, path .. \".2\") and io.open(path) == nil, \"rename\")\n"
+    "check(os.remove(path .. \".2\") and not os.remove(path .. \".2\"), \"remove\")\n"
+    "local tmp = os.tmpname()\n"
+    "check(tmp:sub(1, 5) == \"/tmp/\" and os.remove(tmp), \"tmpname\")\n"
+    "local nf, msg = io.open(\"/no/such/file\")\n"
+    "check(nf == nil and msg:find(\"No such file\") ~= nil, \"strerror\")\n"
+    "-- time and environment\n"
+    "check(os.time() > 1700000000 and os.clock() >= 0, \"time\")\n"
+    "check(os.date(\"!%Y-%m-%d %H:%M:%S\", 86400 * 365) == \"1971-01-01 00:00:00\", \"date\")\n"
+    "check(os.time({year = 2000, month = 1, day = 1, hour = 12}) > 0, \"mktime\")\n"
+    "check(os.getenv(\"NO_SUCH_VARIABLE\") == nil, \"getenv\")\n"
+    "-- load and string.dump: the compiler at run time\n"
+    "local fn = load(\"return function(x) return x * x end\")()\n"
+    "check(fn(12) == 144, \"load\")\n"
+    "check(load(string.dump(fn))(9) == 81, \"dump\")\n"
+    "print(string.format(\"lua: %d checks\", n))\n"
+    "print(\"lua: all checks passed\")\n";
+
+KTEST(lua_built_unchanged_with_musl_runs_a_script)
+{
+    const char *path = "/tmp/lua-check.lua";
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file), 0);
+    if (file == NULL)
+        return;
+    KCHECK_EQ(vfs_write(file, lua_script, sizeof lua_script - 1), (long)(sizeof lua_script - 1));
+    vfs_close(file);
+    const char *argv[] = { "lua", path, "kovalen" };
+    run_checks(ktest_ctx, "lua", argv, 3);
+    vfs_unlink(path);
+}

@@ -75,6 +75,12 @@ hidden unsigned long long __kv_fd_get(long fd);
 /* A new descriptor (the lowest free one at or above `minimum`) for an
  * entry; -EMFILE when none is free. Takes a reference on the handle. */
 hidden int __kv_fd_install(unsigned long long entry, int minimum);
+/* arena.c: small private anonymous mappings cut from shared chunks. */
+#define ARENA_MAX_PAGES 32UL                    /* 128 KiB at most */
+hidden unsigned long __kv_arena_alloc(unsigned long length);
+hidden int __kv_arena_touches(unsigned long address, unsigned long end);
+hidden long __kv_arena_unmap(unsigned long address, unsigned long end);
+hidden void __kv_arena_foreign(unsigned long address, unsigned long end);
 hidden long __kv_close(long fd);
 /* Descriptors 0-2 looked at: before any call that makes a handle. */
 hidden void __kv_std_resolve(void);

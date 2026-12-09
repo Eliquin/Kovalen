@@ -154,7 +154,7 @@ SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
-MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest
+MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest lua
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
