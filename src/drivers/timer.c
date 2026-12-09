@@ -1194,8 +1194,16 @@ bool timer_lapic_event(void)
                 e->next_tick_ns = now + TIMER_TICK_NS;
         }
     }
-    if (sched_next_wake_ns(index) <= now)
+    if (sched_next_wake_ns(index) <= now) {
         sched_wake_due(now);
+        /* A sleeper woke on a CPU with its tick stopped: the thread
+         * will run and timer_nohz_exit() restart the tick - armed for
+         * it here already, so that wake costs one reprogram, not two.
+         * (If the thread runs elsewhere, one tick finds nothing and is
+         * stretched again.) */
+        if (e->nohz && e->next_tick_ns > now + TIMER_TICK_NS)
+            e->next_tick_ns = now + TIMER_TICK_NS;
+    }
     event_rearm(e, index, now);
     return tick;
 }

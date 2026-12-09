@@ -211,12 +211,13 @@ KTEST(tickless_semaphore_timeouts_end_on_time)
 
 /* ------------------------------------------ woken from another CPU -- */
 
-enum { ROUNDS = 15 };
+enum { ROUNDS = 15, ATTEMPTS = 45 };
 static struct semaphore go;
-static volatile uint64_t woke_at[ROUNDS];
-static volatile int32_t woke_cpu[ROUNDS];
-static volatile uint64_t short_late[ROUNDS];
+static volatile uint64_t woke_at[ATTEMPTS];
+static volatile int32_t woke_cpu[ATTEMPTS];
+static volatile uint64_t short_late[ATTEMPTS];
 static volatile int waiter_round;
+static volatile int waiter_rounds;      /* how many the test will make */
 
 /* Blocks (its CPU goes idle, tick stopped); once woken, notes when, then
  * sleeps 2 ms on that CPU, whose event was armed a second away a moment
@@ -224,7 +225,7 @@ static volatile int waiter_round;
 static int waiter(void *argument)
 {
     (void)argument;
-    for (int i = 0; i < ROUNDS; i++) {
+    for (int i = 0; i < __atomic_load_n(&waiter_rounds, __ATOMIC_ACQUIRE); i++) {
         __atomic_store_n(&waiter_round, i, __ATOMIC_RELEASE);
         semaphore_down(&go);
         woke_at[i] = timer_uptime_ns();
@@ -264,7 +265,7 @@ static bool parked_tickless(struct thread *t, uint32_t me, uint64_t settle_ms)
 
 /*
  * A thread made ready from this CPU while its own CPU idles with the
- * tick stopped (for 50-100 ms: long idle): it runs within microseconds
+ * tick stopped (for 50 ms or more: long idle): it runs within microseconds
  * (the reschedule IPI), as before tickless - not at the stretched tick.
  * The test thread keeps its CPU (no preemption) so the wake-up really
  * crosses CPUs.
@@ -277,13 +278,17 @@ KTEST(tickless_wakeup_from_another_cpu_is_quick)
     }
     semaphore_init(&go, 0, "tickless wake");
     waiter_round = 0;
-    for (int i = 0; i < ROUNDS; i++)
-        woke_at[i] = 0;
+    waiter_rounds = ATTEMPTS;
+    for (int i = 0; i < ATTEMPTS; i++)
+        woke_at[i] = short_late[i] = 0;
     struct thread *t = thread_create("tickless waiter", waiter, NULL);
     KCHECK(t != NULL);
-    static uint64_t latency[ROUNDS];
-    int measured = 0;
-    for (int i = 0; i < ROUNDS; i++) {
+    static uint64_t latency[ATTEMPTS];
+    int measured = 0, rounds = 0;
+    for (int i = 0; i < ATTEMPTS; i++) {
+        rounds = i + 1;
+        if (measured == ROUNDS || i == ATTEMPTS - 1)
+            __atomic_store_n(&waiter_rounds, rounds, __ATOMIC_RELEASE);  /* the last */
         while (__atomic_load_n(&waiter_round, __ATOMIC_ACQUIRE) < i)
             thread_sleep_ms(1);
         preempt_disable();
@@ -300,10 +305,14 @@ KTEST(tickless_wakeup_from_another_cpu_is_quick)
         KCHECK(at != 0);
         if (parked)
             latency[measured++] = at > sent ? at - sent : 0;
+        if (rounds == __atomic_load_n(&waiter_rounds, __ATOMIC_ACQUIRE))
+            break;
     }
     thread_join(t);
     /* Most rounds find its CPU parked; a busy machine (other tests'
-     * threads) or the waiter landing on an always-ticking CPU skip some. */
+     * threads, services starting at boot) or the waiter landing on an
+     * always-ticking CPU skip some - up to ATTEMPTS rounds are made to
+     * measure ROUNDS. */
     KCHECK(measured >= 3);
     sort_u64(latency, (size_t)measured);
     kprintf("(%d wake-ups from long idle: median %lu us, worst %lu us) ", measured,
@@ -313,14 +322,14 @@ KTEST(tickless_wakeup_from_another_cpu_is_quick)
     KCHECK(latency[measured / 2] < 2 * NS_PER_MS);
     KCHECK(latency[measured - 1] < 50 * NS_PER_MS);
     /* The 2 ms sleeps right after: the earlier deadline was armed. */
-    static uint64_t lates[ROUNDS];
-    for (int i = 0; i < ROUNDS; i++)
+    static uint64_t lates[ATTEMPTS];
+    for (int i = 0; i < rounds; i++)
         lates[i] = short_late[i];
-    sort_u64(lates, ROUNDS);
-    kprintf("(2 ms sleeps after: median +%lu us, worst +%lu us) ", lates[ROUNDS / 2] / NS_PER_US,
-            lates[ROUNDS - 1] / NS_PER_US);
-    KCHECK(lates[ROUNDS / 2] < 2 * NS_PER_MS);
-    KCHECK(lates[ROUNDS - 1] < 30 * NS_PER_MS);
+    sort_u64(lates, (size_t)rounds);
+    kprintf("(2 ms sleeps after: median +%lu us, worst +%lu us) ", lates[rounds / 2] / NS_PER_US,
+            lates[rounds - 1] / NS_PER_US);
+    KCHECK(lates[rounds / 2] < 2 * NS_PER_MS);
+    KCHECK(lates[rounds - 1] < 30 * NS_PER_MS);
 }
 
 /*
