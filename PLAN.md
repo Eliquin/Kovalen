@@ -617,6 +617,80 @@ December 2026):
    Notepad's Open), and K169's helper process (the window runs the
    library in its own worker thread).
 
+**Search, grown up** (track A; owner's request, December 2026) ✅:
+`user/programs/search`, the same look, now
+1. **faster and smaller:** an entry is 24 bytes (its size field holds a
+   folder's place in the path order), the names pool is laid out in name
+   order so a search reads it straight through, the name order is a
+   merge sort of 8-byte keys, the Path column sorts by each folder's rank
+   instead of building paths, `search_state` looks only through what the
+   shorter word found while typing, and the walk reads folders in
+   batches. All the slow work runs on a thread of its own (worker.c): the
+   window never waits for a walk, a load or a save. `search --bench N`
+   (bench.c, KTEST `the_search_app_benchmark_runs`) gives the numbers, in
+   TCG, 100 000 made-up entries:
+
+   | | before | after |
+   |---|---|---|
+   | walk of / (about 7 200 entries) | 366 ms, 412 KB | 253 ms, 300 KB |
+   | made-up tree: build / name order | 424 / 584 ms | 284 / 331 ms |
+   | memory per entry (all of it) | 66 bytes | 47 bytes |
+   | everything, by name | 35 ms | 1.8 ms |
+   | `report` / `zzqx` / `img 2026` | 59 / 51 / 51 ms | 47 / 49 / 50 ms |
+   | `*.jpg` / `ext:txt;md` / `!test` | 89 / 57 / 62 ms | 66 / 44 / 53 ms |
+   | `path:music` | 630 ms | 36 ms |
+   | `report` by path | 457 ms | 53 ms |
+   | everything by path | 14.5 s | 59 ms |
+   | everything by size / date | 177 / 166 ms | 53 / 56 ms |
+   | typing "holiday-2026", as the window does | 343 ms in all, 35 ms slowest | 60 ms in all, 35 ms slowest |
+   | typing "kovalen", as the window does | 202 ms in all, 37 ms slowest | 38 ms in all, 33 ms slowest |
+   | the saved file: size, write, read and check | - | 4.6 MB, 53 ms, 55 ms |
+
+   (QEMU without KVM, so every figure moves by 10-30 % from run to run;
+   the made-up tree is the same but for folders past the walk's depth
+   limit, which are files now.)
+
+2. **a saved index:** `~/.search/index` in the person's own home (the
+   folder made 0700, the file 0600; only names the walk could list with
+   their rights), its own format (store.c: "KOVSRCH\x1a", version 1, the
+   header's size, the owner's uid, the options' hash, the counts and a
+   CRC-32; every offset, parent, count and the name order checked; a
+   damaged, cut, foreign or other-version file is refused with a reason
+   and built again), written atomically (index.new synced, renamed over;
+   index.old taken when a save was cut between its renames). Host fuzzer
+   `searchidx` in tools/fuzz/net (decode, encode again byte for byte,
+   search and sort what was accepted), in `make fuzz-net-quick`.
+3. **refreshed on its own:** every 6 hours by default (1, 6, 12, 24,
+   never: [index] refresh_hours), at the start when the saved index is
+   older than that or was made with other folders, F5 and "Index now";
+   the window keeps the old index until the new one is ready and keeps
+   the selection by path. The status bar: how old, how many, how big.
+4. **settings** (the gear in the status bar, Ctrl+,): the interval, the
+   folders to index and to leave out, USB drives, hidden files, minimize
+   to the tray, start in the tray at login (a `search --tray` startup
+   entry), Ctrl+Space; `res/defaults/search.conf`, only what differs is
+   written.
+5. **Ctrl+Space** (the desktop, summon.c; the rules in
+   `user/include/search_prefs.h`): Search running - with a window or only
+   its tray icon - is raised and gets WM_EV_SUMMON (its window back, the
+   search selected); otherwise it is started (not twice within 4 s).
+   Never on the login screen (no desktop) or the locked screen (the
+   secure screen has the keys), and not when the setting is off (the key
+   is then the window's).
+6. **the tray:** minimized, Search closes its window and keeps a tray
+   icon (WM_TRAY_MENU, a menu the desktop draws: Show Search, Index now,
+   the last indexed line greyed, Settings, Quit; WM_EV_TRAY_MENU back).
+7. **columns:** the header's dividers drag with a <-> pointer (the new
+   WM_SET_CURSOR), minimum widths, a double click fits the column to what
+   it shows, widths and sort kept in the settings; Ctrl+1..4 sort,
+   Ctrl+Shift+O opens the folder.
+Tests: `search --selftest` (rules, narrowing, the walk with hidden files
+and left-out folders, the path order, the file's round trip and its
+corruptions, saving and loading on disk, the schedule, the settings and
+the startup entry, the column arithmetic, the tray menu, the Ctrl+Space
+rules) from KTEST `the_search_app_passes_its_selftest`; pictures with
+`tests/search-shots.sh` (build/search-shots/). Debt K190-K195.
+
 **Next steps (owner's decisions, December 2026).** K first: the owner
 uses Kovalen daily and the Legion ran out of battery with no warning.
 1. *K step A: an AML interpreter* - ACPICA ported (section 7: reuse
@@ -1173,6 +1247,12 @@ confirming.
 | K187 | The Classic layout's taskbar shows no battery icon (only the Pantheon panel has one); the warnings and the power button's question work in both | Desktop | with the next Classic work |
 | K188 | `battery simulate` (root's shell, for the end-to-end test and screenshots) works only with the KTEST SSDT's \_SB.KEC0 (`_HID` "KOV0C09"): it writes the simulated EC's registers and raises its queries; on real hardware it refuses (-ENOENT). The simulated EC stays attached until `battery simulate off` | Battery (step B) | - |
 | K189 | Two batteries are added up by energy (the percentage of the sum, the time left from the summed rate), but only HWINFO_BATTERIES_MAX = 2 are read; a battery whose `_BST` fails keeps its last values (flagged) and is not taken out of the sum until `_STA` says it is gone | Battery (step B) | if a machine has three |
+| K190 | Search goes to the tray only in the Pantheon layout: the Classic taskbar has no tray, so there minimizing stays the usual kind (Ctrl+Space still brings it back) | Search | with the next Classic work |
+| K191 | Search's walk reads one directory entry per `dir_read` system call (there is no call that returns several); on a big disk the walk's time is mostly that. It is on its own thread and the window doesn't wait, but a first index of a full disk takes minutes in QEMU | Search | when a batch read call exists |
+| K192 | The Path column (the folder each entry is in) sorts in the tree's order - folder by folder, each name compared without case, then by name within a folder - not as plain strings: what is in "/a/b" comes before what is in "/a/b-c" ('/' ends a name). It is what a file manager shows and costs no paths, but differs from `sort` on the printed paths | Search | accepted |
+| K193 | Back from the tray, Search's window is a new window: its size is kept (the settings), its place on the screen is the desktop's choice, not where it was; a maximized window comes back unmaximized | Search | if it bothers |
+| K194 | The index knows nothing between refreshes: there are no change notifications in Kovalen, so a file made, renamed or deleted after the last walk is found (or not) only after the next one (6 h by default, or F5) | Search | with file change notifications |
+| K195 | The saved index keeps the names its owner could list when it was built: a folder that is closed to them later stays in their index (only theirs, in their private home) until the next refresh. A folder they could never open is never in it | Search | accepted |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

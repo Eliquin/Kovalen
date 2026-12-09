@@ -576,6 +576,8 @@ Desktop:
 
 - Everyday apps.
   <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks.</sub>
+- Desktop search *(added)*.
+  <sub>✅ Search: names as you type over a saved index in the person's private home (`~/.search`), refreshed in the background on a schedule, Ctrl+Space from anywhere, a tray icon. Names only, no file contents; no change notifications, so new files show after the next refresh.</sub>
 - Media player (video).
   <sub>⬜ After the Foundation stage; the reason for v0.3's threading, mixer and frame-pacing work.</sub>
 - Web browser.
