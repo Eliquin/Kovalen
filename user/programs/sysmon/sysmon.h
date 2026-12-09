@@ -150,6 +150,9 @@ bool cpu_tjmax(const struct hwinfo_cpu *c, int *tjmax, int *offset);
 /* "6 cores, 12 threads" (hybrid: "16 cores (8 performance, 8
  * efficient), 24 threads"); "" from a kernel that doesn't say (K108). */
 void cpu_layout_text(const struct hwinfo_cpu *c, char *out, size_t size);
+/* The vector registers programs may use and how the kernel saves them:
+ * "SSE, AVX, AVX2 (xsaveopt, 832-byte state, 1024 bytes a thread)". */
+void cpu_vector_text(const struct hwinfo_cpu *c, char *out, size_t size);
 /* The name of a core's temperature row: "Core 3", "Core 3 (P-core)",
  * "Package 1 core 3" with more than one package. */
 void core_name(const struct hwinfo_cpu *c, const struct hwinfo_core *core, char *out,

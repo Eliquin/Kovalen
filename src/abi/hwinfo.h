@@ -267,10 +267,28 @@ struct hwinfo_cpu {
     uint32_t packages;
     uint32_t performance_cores; /* hybrid parts: of the physical cores        */
     uint32_t efficient_cores;
-    uint64_t reserved[4];
+    /* The programs' FPU/vector registers (all 0 from older kernels). */
+    uint64_t xcr0;              /* state components saved (XCR0); 0: no XSAVE  */
+    uint32_t fpu_state_size;    /* bytes of one thread's save image            */
+    uint32_t fpu_flags;         /* HWINFO_FPU_*                                */
+    uint32_t fpu_thread_cost;   /* heap bytes per program thread               */
+    uint32_t reserved32;
+    uint64_t reserved[1];
     struct hwinfo_core cores[HWINFO_CPUS_MAX];
 };
 _Static_assert(sizeof(struct hwinfo_cpu) == 7576, "struct hwinfo_cpu is ABI");
+/* hwinfo_cpu.fpu_flags */
+#define HWINFO_FPU_REPORTED   (1u << 0)     /* the fields above are filled in */
+#define HWINFO_FPU_XSAVE      (1u << 1)     /* XSAVE on: AVX usable if in XCR0 */
+#define HWINFO_FPU_XSAVEOPT   (1u << 2)     /* ... saved with xsaveopt         */
+#define HWINFO_FPU_NOXSAVE    (1u << 3)     /* boot option noxsave turned it off */
+/* hwinfo_cpu.features: a few of the kernel's cpu_feature bits by name
+ * (what the processor has; usable by programs only if XCR0 has their
+ * state too). */
+#define HWINFO_FEATURE_AVX      (1u << 7)
+#define HWINFO_FEATURE_AVX2     (1u << 8)
+#define HWINFO_FEATURE_AVX512F  (1u << 9)
+#define HWINFO_FEATURE_XSAVE    (1u << 19)
 
 /* --------------------------------------------------------------- SMBIOS -- */
 

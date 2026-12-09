@@ -112,6 +112,8 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR4_OSXMMEXCPT (1ul << 10)  /* OS handles SSE exceptions             */
 #define CR4_UMIP (1ul << 11)   /* programs may not read the GDT/IDT/... address
                                   (sgdt, sidt, sldt, smsw, str)              */
+#define CR4_OSXSAVE (1ul << 18) /* OS saves state with XSAVE: xgetbv,
+                                  xsetbv and AVX usable (arch/x86_64/fpu.c) */
 #define CR4_SMEP (1ul << 20)   /* kernel may not EXECUTE user pages          */
 #define CR4_SMAP (1ul << 21)   /* kernel may not ACCESS user pages (unless
                                   it says so with `stac`)                    */
@@ -186,6 +188,31 @@ static inline void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
     __asm__ volatile ("cpuid"
                       : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
                       : "a"(leaf), "c"(0));
+}
+
+/* The same for a leaf with sub-leaves (ECX = subleaf), e.g. 0Dh. */
+static inline void cpuid_count(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                               uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile ("cpuid"
+                      : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                      : "a"(leaf), "c"(subleaf));
+}
+
+/* The extended control registers (XCR0: which state components XSAVE
+ * manages and AVX may use). Only with CR4.OSXSAVE set. xsetbv is not an
+ * MSR write: it changes nothing but this register. */
+static inline uint64_t xgetbv(uint32_t index)
+{
+    uint32_t low, high;
+    __asm__ volatile ("xgetbv" : "=a"(low), "=d"(high) : "c"(index));
+    return ((uint64_t)high << 32) | low;
+}
+
+static inline void xsetbv(uint32_t index, uint64_t value)
+{
+    __asm__ volatile ("xsetbv" : : "c"(index), "a"((uint32_t)value),
+                      "d"((uint32_t)(value >> 32)) : "memory");
 }
 
 /* ------------------------------------------------- model-specific regs -- */

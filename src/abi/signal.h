@@ -107,8 +107,9 @@
  *       Only for the restorer (below): end a handler, putting back the
  *       registers, FPU state and mask saved in the signal frame. A frame
  *       that isn't one (wrong magic word) gives -EINVAL and changes
- *       nothing; one with an impossible instruction pointer or stack
- *       ends the program (EXIT_SIGNALED(SIGSEGV)).
+ *       nothing; one with an impossible instruction pointer or stack, or
+ *       an FPU image that was tampered with (see THE FPU IMAGE), ends the
+ *       program (EXIT_SIGNALED(SIGSEGV)).
  *
  * HOW A HANDLER IS CALLED
  * The kernel builds a `struct signal_frame` below the interrupted stack
@@ -125,6 +126,22 @@
  *   never writes code into a program. `context` may be read and changed:
  *   what SIGNAL_RETURN finds there is what the program continues with
  *   (rflags only in its arithmetic and direction bits).
+ *
+ * THE FPU IMAGE
+ * context.fpu is the last member of the frame, and the FPU image may go on
+ * past the frame's end: with XSAVE (a processor with AVX), it is the whole
+ * XSAVE area in the standard layout - the 512-byte fxsave part, the
+ * 64-byte header (XSTATE_BV: which components the image holds; a 0 bit
+ * means "in its initial state, zeros"), then the components at their
+ * CPUID 0Dh offsets (AVX: the upper halves of ymm0-15 at offset 576). The
+ * image starts on a 64-byte boundary. Without XSAVE it is the 512-byte
+ * fxsave image only. Bytes 464..511 of it, which the processor leaves to
+ * software, hold a struct signal_fpu_info saying which kind and how big;
+ * SIGNAL_RETURN refuses a frame where it changed, and one whose header
+ * names a component the kernel did not enable or has a reserved bit set
+ * (the program is ended, as for a broken frame). Registers may be
+ * changed in the image; the handler itself starts with a clean FPU
+ * (default control word and MXCSR, all registers zero).
  *
  * THE ALTERNATE STACK (K96)
  * A handler installed with SIGNAL_ONSTACK runs on the thread's alternate
@@ -221,7 +238,9 @@
  * stack_t (ss_sp, ss_flags, ss_size). */
 #define SIGNAL_STACK_ONSTACK  1u    /* old: running on it now; new: = 0       */
 #define SIGNAL_STACK_DISABLE  2u    /* no alternate stack                     */
-#define SIGNAL_STACK_MIN      2048u /* smaller: -ENOMEM (a frame is 712 bytes) */
+#define SIGNAL_STACK_MIN      2048u /* smaller: -ENOMEM (a frame is 712 bytes,
+                                     * plus 320 with AVX and 2176 with AVX-512:
+                                     * use SIGNAL_STACK_SIZE)                 */
 #define SIGNAL_STACK_SIZE     16384u    /* a good size for one                */
 struct signal_stack {
     uint64_t base;          /* lowest address                                 */
@@ -274,8 +293,10 @@ struct signal_context {
     uint64_t rip, rflags, rsp;
     uint64_t blocked;       /* the thread's mask before the handler           */
     uint64_t magic;         /* SIGNAL_FRAME_MAGIC                             */
-    uint8_t  fpu[512];      /* FPU/SSE registers, as fxsave stores them (16-byte
-                             * aligned within the frame the kernel builds)   */
+    uint8_t  fpu[512];      /* FPU/SSE registers, as fxsave stores them; with
+                             * XSAVE the image goes on past the frame (THE FPU
+                             * IMAGE). 64-byte aligned in the frames the
+                             * kernel builds.                                */
 };
 _Static_assert(sizeof(struct signal_context) == 20 * 8 + 512, "struct signal_context is ABI");
 
@@ -285,12 +306,31 @@ struct signal_frame {
     struct signal_context context;
 };
 /* The frame starts 8 bytes past a 16-byte boundary (a called function's
- * stack), which puts the FPU area on a 16-byte boundary. */
+ * stack), which puts the FPU area on a 16-byte boundary; the kernel places
+ * it so the FPU area is on a 64-byte boundary (XSAVE's alignment). */
 _Static_assert(__builtin_offsetof(struct signal_frame, context) +
                __builtin_offsetof(struct signal_context, fpu) == 200,
                "signal frame layout");
 _Static_assert((200 + 8) % 16 == 0, "the FPU area is 16-byte aligned");
 _Static_assert(sizeof(struct signal_frame) == 712, "SIGNAL_STACK_MIN's comment");
+
+/* At context.fpu + SIGNAL_FPU_INFO_OFFSET (bytes the processor leaves to
+ * software): what the FPU image is. Written by the kernel; SIGNAL_RETURN
+ * ends a program that changed it. */
+#define SIGNAL_FPU_INFO_OFFSET  464
+#define SIGNAL_FPU_MAGIC        0x5850464bu     /* "KFPX" */
+#define SIGNAL_FPU_FXSAVE       0u              /* 512 bytes, fxsave layout   */
+#define SIGNAL_FPU_XSAVE        1u              /* the XSAVE standard layout  */
+struct signal_fpu_info {
+    uint32_t magic;         /* SIGNAL_FPU_MAGIC                               */
+    uint32_t size;          /* bytes of the image from context.fpu[0]         */
+    uint64_t features;      /* XSAVE: the components it may hold (XCR0); 0
+                             * for SIGNAL_FPU_FXSAVE                          */
+    uint32_t format;        /* SIGNAL_FPU_*                                   */
+    uint32_t reserved[7];   /* 0                                              */
+};
+_Static_assert(sizeof(struct signal_fpu_info) == 512 - SIGNAL_FPU_INFO_OFFSET,
+               "struct signal_fpu_info fills the software bytes");
 
 /* Exit codes of programs ended by a signal (see EXIT CODES above). */
 #define EXIT_SIGNALED(signal)    (-1200 - (int)(signal))

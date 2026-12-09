@@ -4,6 +4,7 @@
  * Read abi/signal.h (what programs see) and proc/signal.h (the design)
  * first.
  */
+#include <stddef.h>
 #include "proc/signal.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
@@ -13,6 +14,7 @@
 #include "arch/x86_64/user_mode.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
+#include "mm/memory.h"
 #include "sched/preempt.h"
 #include "drivers/timer.h"
 #include "security/security.h"
@@ -684,10 +686,19 @@ static bool push_frame(struct interrupt_frame *frame, int sig, const struct sign
         sp = t->signals.alt_base + t->signals.alt_size;
         skip = 0;                       /* nobody's red zone up there */
     }
-    if (sp < floor + skip + sizeof(struct signal_frame) + 24 || sp > USER_SPACE_END)
-        return false;                   /* (24: room for the alignment below) */
-    sp -= skip + sizeof(struct signal_frame);
-    sp = (sp & ~15ull) - 8;             /* as after a call: rsp + 8 aligned */
+    /* The FPU image (fpu.h: fpu_state_size() bytes) starts at context.fpu
+     * and may go on past the frame (abi/signal.h, THE FPU IMAGE); it is
+     * put on a 64-byte boundary, which leaves rsp 8 past a 16-byte one,
+     * as after a call. */
+    const uint64_t fpu_at = offsetof(struct signal_frame, context) +
+                            offsetof(struct signal_context, fpu);
+    _Static_assert(offsetof(struct signal_frame, context) +
+                   offsetof(struct signal_context, fpu) == 200, "fpu_at");
+    _Static_assert((0u - 200u) % 16u == 8u, "rsp + 8 stays 16-byte aligned");
+    const uint64_t image = fpu_state_size();
+    if (sp > USER_SPACE_END || sp < floor + skip + fpu_at + image + 64)
+        return false;                   /* (64: room for the alignment below) */
+    sp = ((sp - skip - image) & ~63ull) - fpu_at;
 
     struct signal_frame f;
     memset(&f, 0, sizeof f);
@@ -702,22 +713,35 @@ static bool push_frame(struct interrupt_frame *frame, int sig, const struct sign
     c->blocked = old_blocked;
     c->magic = SIGNAL_FRAME_MAGIC;
     /* The FPU registers in this CPU are this thread's: the kernel never
-     * uses the FPU, and a thread switch saves and reloads them. fxsave
-     * needs a 16-byte aligned buffer. */
-    uint8_t fpu[FPU_STATE_SIZE] __attribute__((aligned(16)));
+     * uses the FPU, and a thread switch saves and reloads them. Saved into
+     * the thread's own area, which is what a switch would do too: if one
+     * comes while the frame is copied out, it saves the same registers
+     * again. */
     preempt_disable();
-    fpu_save(fpu);
+    fpu_save(t->fpu_state);
     preempt_enable();
-    memcpy(c->fpu, fpu, FPU_STATE_SIZE);
+    memcpy(c->fpu, t->fpu_state, FPU_LEGACY_SIZE);
+    struct signal_fpu_info fi;
+    memset(&fi, 0, sizeof fi);
+    fi.magic = SIGNAL_FPU_MAGIC;
+    fi.size = (uint32_t)image;
+    fi.features = fpu_xcr0();
+    fi.format = fpu_xsave_enabled() ? SIGNAL_FPU_XSAVE : SIGNAL_FPU_FXSAVE;
+    memcpy(c->fpu + SIGNAL_FPU_INFO_OFFSET, &fi, sizeof fi);
 
     if (copy_to_user((void *)sp, &f, sizeof f) < 0)
         return false;
-    /* The handler starts with a clean FPU (as after fninit, default
-     * MXCSR), as a freshly called function may expect; SIGNAL_RETURN puts
-     * the program's back. */
-    fpu_init_state(fpu);
+    if (image > FPU_LEGACY_SIZE &&
+        copy_to_user((uint8_t *)sp + sizeof f, (const uint8_t *)t->fpu_state + FPU_LEGACY_SIZE,
+                     image - FPU_LEGACY_SIZE) < 0)
+        return false;
+    /* The handler starts with a clean FPU (as after a reset: default
+     * control word and MXCSR, every register zero), as a freshly called
+     * function may expect; SIGNAL_RETURN puts the program's back. Loaded
+     * from the clean image, never from the thread's area (fpu.c, THE
+     * XSAVEOPT RULE). */
     preempt_disable();
-    fpu_restore(fpu);
+    fpu_restore_clean();
     preempt_enable();
     struct signal_frame *user = (struct signal_frame *)sp;
     frame->rip = action->handler;
@@ -854,6 +878,15 @@ bool signal_fault(struct interrupt_frame *frame, uint64_t fault_address)
 
 /* ----------------------------------------------------- SIGNAL_RETURN -- */
 
+/* A signal frame's FPU image was tampered with: never loaded, the
+ * program ends. */
+__attribute__((noreturn)) static void bad_fpu_image(struct process *p, const char *why)
+{
+    klog_warn("'%s' (process %ld): a signal handler returned with a damaged FPU image (%s): "
+              "ended", p->name, process_pid(p), why);
+    process_exit(EXIT_SIGNALED(SIGSEGV));
+}
+
 static int64_t signal_return(void)
 {
     struct thread *t = thread_current();
@@ -873,20 +906,55 @@ static int64_t signal_return(void)
                   p->name, process_pid(p));
         process_exit(EXIT_SIGNALED(SIGSEGV));
     }
-    /* The FPU registers. Reserved MXCSR bits would make fxrstor fault (in
-     * the kernel): they are cleared with the PROCESSOR's mask - never the
-     * one in the image, which the program wrote (audit 2: a mask of all
-     * ones kept them and panicked the kernel). */
-    uint8_t fpu[FPU_STATE_SIZE] __attribute__((aligned(16)));
-    memcpy(fpu, c->fpu, FPU_STATE_SIZE);
-    uint32_t mxcsr, mxcsr_mask = fpu_mxcsr_mask();
-    memcpy(&mxcsr, fpu + 24, 4);
-    mxcsr &= mxcsr_mask;
-    memcpy(fpu + 24, &mxcsr, 4);
-    memcpy(fpu + 28, &mxcsr_mask, 4);
-    preempt_disable();
-    fpu_restore(fpu);
-    preempt_enable();
+    /* The FPU image (abi/signal.h, THE FPU IMAGE). A program may change
+     * the registers in it, never what it is: its description must be the
+     * one the kernel wrote, and fpu_check_user_image refuses whatever
+     * would make the restore fault in the kernel (reserved MXCSR bits are
+     * cut; with XSAVE, a header naming a component that is not enabled,
+     * XCOMP_BV or reserved bytes set). A frame that fails is not loaded:
+     * the program ends, as for a broken stack pointer. */
+    const size_t image = fpu_state_size();
+    struct signal_fpu_info fi;
+    memcpy(&fi, c->fpu + SIGNAL_FPU_INFO_OFFSET, sizeof fi);
+    uint32_t reserved = 0;
+    for (size_t i = 0; i < sizeof fi.reserved / sizeof fi.reserved[0]; i++)
+        reserved |= fi.reserved[i];
+    if (fi.magic != SIGNAL_FPU_MAGIC || fi.size != image || fi.features != fpu_xcr0() ||
+        fi.format != (fpu_xsave_enabled() ? SIGNAL_FPU_XSAVE : SIGNAL_FPU_FXSAVE) ||
+        reserved != 0)
+        bad_fpu_image(p, "its description was changed");
+    /* Copied in and checked in a buffer of its own: the thread's area
+     * can't take it while the copy may sleep (a switch would save the
+     * registers over it). Then, with preemption off, into the thread's
+     * area and loaded from there - so the registers always come from the
+     * thread's own area or the clean image (fpu.c, THE XSAVEOPT RULE;
+     * a freed buffer must never be the last one loaded from). */
+    uint8_t *fpu = kmalloc(image);
+    if (fpu == NULL)
+        return -ENOMEM;                 /* nothing changed yet */
+    memcpy(fpu, c->fpu, FPU_LEGACY_SIZE);
+    const char *why = "";
+    if (image > FPU_LEGACY_SIZE &&
+        copy_from_user(fpu + FPU_LEGACY_SIZE, (const uint8_t *)at + sizeof f,
+                       image - FPU_LEGACY_SIZE) < 0) {
+        why = "its extended part can't be read";
+    } else if (fpu_check_user_image(fpu, image, &why) == 0) {
+        preempt_disable();
+        memcpy(t->fpu_state, fpu, image);
+        if (fpu_restore_user(t->fpu_state) == 0) {
+            why = NULL;
+        } else {
+            /* Refused all the same: never leave that in the area (the
+             * next switch-in would load it). */
+            why = "the processor refused it";
+            fpu_init_state(t->fpu_state);
+            fpu_restore(t->fpu_state);
+        }
+        preempt_enable();
+    }
+    kfree(fpu);
+    if (why != NULL)
+        bad_fpu_image(p, why);
 
     frame->r15 = c->r15; frame->r14 = c->r14; frame->r13 = c->r13; frame->r12 = c->r12;
     frame->r11 = c->r11; frame->r10 = c->r10; frame->r9 = c->r9;   frame->r8 = c->r8;

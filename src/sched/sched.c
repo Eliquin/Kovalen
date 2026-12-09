@@ -701,8 +701,9 @@ static void finish_switch(void)
         /* Its FPU registers are meaningless now. Thread ids are never
          * reused, so a CPU whose fpu_owner_id still names it can never
          * mistake them for someone else's. */
-        kfree(previous->fpu_state);
+        fpu_state_free(previous->fpu_block);
         previous->fpu_state = NULL;
+        previous->fpu_block = NULL;
         struct process *process = previous->process;
         previous->process = NULL;
         process_thread_released(process);
@@ -727,6 +728,8 @@ static void finish_switch(void)
  * task such as the disk flusher, the same program again - then costs no
  * load at all. Moving a thread to another run queue changes nothing
  * here: the check is made at the switch, wherever it happens.
+ * With XSAVE (arch/x86_64/fpu.c) the same holds for the AVX/AVX-512
+ * registers; xsaveopt then writes only what changed since the load.
  */
 static void switch_hardware(struct cpu *c, struct thread *previous, struct thread *next)
 {
@@ -756,6 +759,7 @@ static void switch_hardware(struct cpu *c, struct thread *previous, struct threa
     wrmsr(MSR_FS_BASE, next->fs_base);
     if (c->fpu_owner_id != next->id || next->fpu_cpu != (int32_t)c->index) {
         fpu_restore(next->fpu_state);
+        fpu_count_restore(next->fpu_cpu >= 0 && next->fpu_cpu != (int32_t)c->index);
         c->fpu_owner_id = next->id;
         next->fpu_cpu = (int32_t)c->index;
     }
@@ -1372,13 +1376,16 @@ static struct thread *prepare_thread(const char *name, thread_entry_t entry,
     t->cred = creator != NULL ? creator->cred : CRED_ROOT;
 
     if (process != NULL) {
-        t->fpu_state = kmalloc(FPU_STATE_SIZE);    /* kmalloc aligns to 16 */
+        /* A clean FPU (default control word and MXCSR, all registers
+         * zero), whoever creates the thread: a new program and a new
+         * thread of a running one start the same. fpu_state_cost() bytes
+         * (1 KiB with AVX, 512 without), given back when it ends. */
+        t->fpu_state = fpu_state_alloc(&t->fpu_block);
         if (t->fpu_state == NULL) {
             vmm_free(t->stack, t->stack_pages);
             free_descriptor(t);
             return NULL;
         }
-        fpu_init_state(t->fpu_state);
         t->process = process;
         t->cred = process_cred(process);
         process_thread_acquired(process);
@@ -1409,8 +1416,9 @@ void thread_discard_prepared(struct thread *t)
     vmm_free(t->stack, t->stack_pages);
     t->stack = NULL;
     if (t->process != NULL) {
-        kfree(t->fpu_state);
+        fpu_state_free(t->fpu_block);
         t->fpu_state = NULL;
+        t->fpu_block = NULL;
         struct process *process = t->process;
         t->process = NULL;
         process_thread_released(process);

@@ -606,12 +606,15 @@ above, in this order:
 question, December 2026). Nothing here plays a video yet; it makes sure
 nothing has to be redone when a player comes. Target set by the owner:
 playback of 1080p video, decoded on the processor; 4K is not a goal yet.
-- **AVX in user programs (kernel).** The kernel saves only the SSE state
-  (`fxsave`) and never sets XCR0, so AVX/AVX2 can't be used by any program.
-  Turn on XSAVE, save and restore the full state per thread, with save
-  areas sized from CPUID; tests that a thread's AVX registers survive
-  switches and signals. Decoders and Rust's SIMD both need it. First,
-  beside the musl work.
+- **AVX in user programs (kernel).** ✅ Done (K215): XSAVE on every
+  processor (CR4.OSXSAVE, XCR0 = x87 | SSE | AVX, plus AVX-512's three
+  components where all exist), each thread's full state saved and restored
+  (`xsaveopt` where the processor has it), save areas sized from CPUID 0Dh,
+  the whole state in signal frames (checked on return), `fxsave` as before
+  without XSAVE or with `noxsave`. `avxtest` checks AVX2 code, threads on
+  several processors, signals, clean starts and damaged frames. Programs
+  must still check CPUID's OSXSAVE and XCR0 (xgetbv) before using AVX, as
+  everywhere.
 - **Threads and clocks in musl** (step 2's must-haves): decoders split
   their work across threads.
 - **A frame path for video** in the window protocol: a shared-memory
@@ -1494,11 +1497,13 @@ confirming.
 | K212 | Threads waiting in a busy processor's queue reach an idle processor (tick stopped) when the busy one's tick kicks it - within a millisecond, as before, not at once; and a processor stuck in the hypervisor is judged by its last tick or the last kick it was sent (balance_pull's STUCK test) | Tickless | accepted |
 | K213 | Tickless idle not yet checked on the Legion: expect the boot line "Timer: tickless idle ...", `power` showing a handful of timer interrupts a second on idle processors and sleeps of tens of milliseconds, deeper C-states' share up; then the discharge rate at idle against the entry "Kovalen (power management off)" (now also `nohz=off`) | Tickless | Legion confirmation pending |
 | K214 | The profiler samples busy processors only; its idle share is the scheduler's measured idle time in 1 ms units (not samples), so `profile` can't say what an idle processor was doing when it woke (always the idle loop) | Tickless | accepted |
-| K215 | No AVX in user programs: the kernel saves only the SSE state (`fxsave`) and never sets XCR0, so a program that uses AVX/AVX2 gets an invalid-opcode fault; video decoders and Rust SIMD need it (see "Groundwork for video playback") | Platform | open |
+| K215 | ~~No AVX in user programs: the kernel saves only the SSE state (`fxsave`) and never sets XCR0, so a program that uses AVX/AVX2 gets an invalid-opcode fault; video decoders and Rust SIMD need it (see "Groundwork for video playback")~~ **Done:** `src/arch/x86_64/fpu.c` turns XSAVE on at boot on every processor (CR4.OSXSAVE; XCR0 = x87, SSE, AVX - and opmask/ZMM_Hi256/Hi16_ZMM only if all three exist - cut to CPUID 0Dh.0 EAX); save areas of CPUID 0Dh.0 EBX bytes, 64-byte aligned, from the kernel heap (1 KiB per program thread with AVX, 512 bytes without; given back when the thread ends); `xsaveopt` if CPUID 0Dh.1 has it, else `xsave`; `xrstor` to load. Saved and restored at every switch between program threads (and when one moves to another processor), for signal handlers (the frame holds the whole XSAVE image, described in its software bytes; SIGNAL_RETURN refuses a changed description, wrong size, XSTATE_BV bits outside XCR0, XCOMP_BV or reserved header bytes, and ends that program; the restore also sits behind an exception-table entry so the kernel never takes a #GP from it). New threads and programs start clean (MXCSR 0x1F80, x87 control word 0x37F, all registers zero). Without XSAVE, or with the boot option `noxsave`, `fxsave` as before (programs see OSXSAVE = 0). Boot line "CPU: XSAVE on (xsaveopt), state 832 bytes, XCR0 0x7, AVX AVX2; 1024 bytes per program thread"; HWINFO_CPU's new FPU fields; System Monitor and `hw` show "Vector registers". KTESTs `fpu_*` and `user/programs/avxtest` (built with -mavx2 for one file); `TEST_CPU=max` gives QEMU's software CPU with AVX2 | Platform | done |
 | K216 | The test stick's Limine entry holds 127 of the 128 modules the kernel takes (`BOOT_MAX_MODULES`, with the four Wi-Fi firmware files; the font file took one of the last two): the next boot file needs the limit raised (`boot_info.h`, `verified_boot.c`'s tables, the check in `make_conf`) or files bundled as the fonts were | Fonts | raise to 256 with the next boot file |
 | K217 | Inter is not on this build machine: `res/fonts/fonts.kfp` was converted from the old generated C arrays, and `make_font.py pack` was checked to give the same bytes only for JetBrains Mono (all five sizes). Drawing Inter again needs the same Inter release and FreeType, else every Sans glyph may change: then check by eye (`tests/font-shots.sh`) and make the golden numbers again (`build/host/font_test FILE --print`) | Fonts | when a size or font is added |
 | K218 | Without the font file every size of a style is the one built-in font (Sans 13 or Mono 14): headings shrink and Notepad's zoom does nothing; every graphical program logs the same warning once (a dozen lines in a boot) | Fonts | accepted (rescue only) |
 | K219 | The built-in fonts (~40 KB) are still in each of the 19 graphical programs' files; the font file is mapped whole and checked whole at each program's first text (the glyph and Latin-1 tables, ~75 KB of its 417 KB, are read) | Fonts | accepted; measured in `gfxtest` |
+| K220 | A signal frame holds the whole XSAVE image: 712 + 320 bytes with AVX, 712 + 2176 with AVX-512, plus up to 63 for alignment - more than SIGNAL_STACK_MIN (2048) on an AVX-512 processor, so an alternate stack of exactly the minimum size can't take a handler's frame there (the program is ended as for "no room"). The Legion (AVX2) is not affected. Raise SIGNAL_STACK_MIN, or report the real minimum through a call, if a program ever runs on AVX-512 with a small alternate stack | K215 | accepted |
+| K221 | XSAVE not yet checked on the Legion (i7-10750H: AVX2, no AVX-512): expect the boot line "CPU: XSAVE on (xsaveopt), state 832 bytes, XCR0 0x7, AVX AVX2; 1024 bytes per program thread", `hw` showing "Vectors: SSE, AVX, AVX2 (xsaveopt, 832-byte state, 1024 bytes a thread)", and no "damaged FPU image" warnings; the safe entry can add `noxsave` if a hang points at it | K215 | Legion confirmation pending |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

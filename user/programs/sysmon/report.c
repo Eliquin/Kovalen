@@ -478,6 +478,10 @@ static void part_board(struct writer *w, const struct snapshot *snap,
         if (snap->microcode_valid)
             put(w, ", microcode 0x%lx", snap->microcode);
         put(w, "\n");
+        if (inv->cpu.h.version != 0) {
+            cpu_vector_text(&inv->cpu, text, sizeof text);
+            put(w, "Vectors:      %s\n", text);
+        }
         if (snap->ratio_base > 0)
             put(w, "Clocks:       base %u MHz, lowest %u MHz, turbo up to %u MHz\n",
                 snap->ratio_base * 100, snap->ratio_min * 100, snap->ratio_turbo * 100);

@@ -81,7 +81,7 @@ void aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, 
  * lib/aes.c (AES-128 for Wi-Fi) uses these too.
  */
 struct aes_ni_section {
-    uint8_t state[512] __attribute__((aligned(16)));     /* FPU_STATE_SIZE */
+    uint8_t state[512] __attribute__((aligned(16)));     /* FPU_LEGACY_SIZE */
 };
 void aes_ni_begin(struct aes_ni_section *s);
 void aes_ni_end(struct aes_ni_section *s);

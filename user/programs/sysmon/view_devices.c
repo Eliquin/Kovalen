@@ -190,6 +190,9 @@ static void add_cpu(struct builder *b, const struct inventory *inv)
     cpu_layout_text(c, layout, sizeof layout);
     if (layout[0] != '\0')
         extra(r, "Cores", "%s", layout);
+    char vectors[128];
+    cpu_vector_text(c, vectors, sizeof vectors);
+    extra(r, "Vector registers", "%s", vectors);
     if (c->msr_valid & HWINFO_MSR_MICROCODE)
         extra(r, "Microcode", "0x%lx", (unsigned long)(c->microcode >> 32));
     if (c->tsc_hz > 0)

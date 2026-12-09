@@ -56,7 +56,7 @@ available.
 - BIOS/UEFI boot support.
   <sub>✅ Through the Limine bootloader, both BIOS and UEFI, from a USB stick or an ISO.</sub>
 - CPU identification and feature detection.
-  <sub>✅ CPUID: vendor, model, features (SMEP, SMAP, UMIP, x2APIC, invariant TSC, ...); shown in the System Monitor.</sub>
+  <sub>✅ CPUID: vendor, model, features (SMEP, SMAP, UMIP, x2APIC, invariant TSC, AVX/AVX2/AVX-512, XSAVE, ...); shown in the System Monitor, with the vector registers programs may use (`hw`).</sub>
 - RAM detection and memory-map interpretation.
   <sub>✅ From the bootloader's memory map; SMBIOS memory modules in the System Monitor.</sub>
 - PCI/PCIe device enumeration.
@@ -155,7 +155,7 @@ available.
 - Thread creation and termination.
   <sub>✅ `SYS_THREAD` (v0.2): join, detach, thread-local storage.</sub>
 - Context switching.
-  <sub>✅ With lazy-safe FPU/SSE state.</sub>
+  <sub>✅ With lazy-safe FPU state: the full XSAVE state (x87, SSE, AVX/AVX2, AVX-512 where present; `xsaveopt` when the processor has it) per thread, `fxsave` without XSAVE or with `noxsave`. Programs may use AVX2.</sub>
 - Scheduling and priorities.
   <sub>✅ Four priority levels with stride scheduling (none starves); precise sleeps with deadlines.</sub>
 - Process isolation.

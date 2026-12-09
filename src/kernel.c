@@ -624,6 +624,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(44, "Preparing user mode");
     user_mode_init();
     klog_ok("User mode: system calls ready");
+    {
+        /* The programs' FPU/vector registers (arch/x86_64/fpu.c). */
+        char fpu[160];
+        fpu_describe(fpu, sizeof fpu);
+        klog_detail("CPU: %s; %lu bytes per program thread", fpu,
+                    (unsigned long)fpu_state_cost());
+    }
     klog_detail("SMEP (kernel never runs user code): %s",
                 cpu_has_smep() ? "on" : "not supported by this CPU");
     klog_detail("SMAP (kernel never reads user memory by accident): %s",

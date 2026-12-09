@@ -1183,8 +1183,10 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 
 **Groundwork for video playback** (target: 1080p, decoded on the
 processor), laid during the musl port:
-- [ ] AVX/AVX2 in programs: the kernel saves the full XSAVE state (K215;
-      in progress)
+- [x] AVX/AVX2 in programs: the kernel turns on XSAVE and saves each
+      thread's full state (832 bytes on the Legion), checks it in signal
+      frames, and falls back to SSE only (`noxsave`); the Legion check is
+      pending (K221)
 - [ ] Threads and clocks in musl; a shared-memory frame path in the
       window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
       for picture and sound to follow

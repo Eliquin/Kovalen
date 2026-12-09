@@ -323,6 +323,23 @@ static void test_answers(void)
           strlen(c->hypervisor) == sizeof c->hypervisor - 1, "strings terminated");
     CHECK(c->core_count == HWINFO_CPUS_MAX && c->answered == HWINFO_CPUS_MAX, "counts capped");
     CHECK(c->msr_valid == 1, "valid only what was tried");
+    /* The vector registers line (K215). */
+    char vectors[128];
+    memset(c, 0, sizeof *c);
+    cpu_vector_text(c, vectors, sizeof vectors);
+    EXPECT_TEXT(vectors, "not reported by this kernel");
+    c->fpu_flags = HWINFO_FPU_REPORTED | HWINFO_FPU_XSAVE | HWINFO_FPU_XSAVEOPT;
+    c->xcr0 = 7;
+    c->features = HWINFO_FEATURE_AVX | HWINFO_FEATURE_AVX2 | HWINFO_FEATURE_XSAVE;
+    c->fpu_state_size = 832;
+    c->fpu_thread_cost = 1024;
+    cpu_vector_text(c, vectors, sizeof vectors);
+    EXPECT_TEXT(vectors, "SSE, AVX, AVX2 (xsaveopt, 832-byte state, 1024 bytes a thread)");
+    c->fpu_flags = HWINFO_FPU_REPORTED | HWINFO_FPU_NOXSAVE;
+    c->xcr0 = 0;
+    c->fpu_state_size = 512;
+    cpu_vector_text(c, vectors, sizeof vectors);
+    EXPECT_TEXT(vectors, "SSE only (fxsave, 512-byte state; XSAVE off: boot option noxsave)");
     free(c);
     char field[4] = { 'a', 'b', 'c', 'd' };
     terminate(field, sizeof field);
