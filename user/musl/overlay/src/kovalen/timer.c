@@ -26,6 +26,7 @@ struct timer {
 	long thread;                /* 0: the process; else SIGNAL_SEND_THREAD */
 	unsigned long long deadline;    /* monotonic ns; 0: disarmed */
 	unsigned long long interval;
+	int obj;                    /* a timerfd's object + 1 (events.c), or 0 */
 };
 
 static struct timer timers[TIMERS];
@@ -61,8 +62,9 @@ static void helper(void *unused)
 	for (;;) {
 		unsigned seen = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
 		unsigned long long now = __kv_monotonic_ns(), next = 0;
-		int fire[TIMERS], fire_count = 0;
+		int fire[TIMERS], fire_obj[TIMERS], fire_count = 0;
 		long fire_thread[TIMERS];
+		unsigned long long fire_periods[TIMERS];
 		while (__atomic_exchange_n(&table_lock, 1, __ATOMIC_ACQUIRE))
 			KV0(SYS_YIELD);
 		for (int i = 0; i < TIMERS; i++) {
@@ -70,21 +72,30 @@ static void helper(void *unused)
 			if (!t->used || t->deadline == 0)
 				continue;
 			if (t->deadline <= now) {
+				unsigned long long periods = 1;
 				fire[fire_count] = t->signo;
-				fire_thread[fire_count++] = t->thread;
+				fire_obj[fire_count] = t->obj;
+				fire_thread[fire_count] = t->thread;
 				if (t->interval) {
-					/* Skipped periods are overruns (not counted). */
+					/* Skipped periods: overruns for a signal (not
+					 * counted), expirations for a timerfd. */
 					unsigned long long late = now - t->deadline;
-					t->deadline += (late / t->interval + 1) * t->interval;
+					periods = late / t->interval + 1;
+					t->deadline += periods * t->interval;
 				} else {
 					t->deadline = 0;
 				}
+				fire_periods[fire_count++] = periods;
 			}
 			if (t->deadline && (next == 0 || t->deadline < next))
 				next = t->deadline;
 		}
 		__atomic_store_n(&table_lock, 0, __ATOMIC_RELEASE);
 		for (int i = 0; i < fire_count; i++) {
+			if (fire_obj[i]) {
+				__kv_timerfd_fired(fire_obj[i] - 1, fire_periods[i]);
+				continue;
+			}
 			if (fire[i] == 0)
 				continue;       /* SIGEV_NONE */
 			if (fire_thread[i])
@@ -328,6 +339,7 @@ hidden long __kv_timer_create(long clock, void *sev_in, int *id)
 			timers[i].used = 1;
 			timers[i].signo = signo;
 			timers[i].thread = thread;
+			timers[i].obj = 0;
 			timers[i].deadline = 0;
 			timers[i].interval = 0;
 			timers[i].used |= (clock == 0) ? 2 : 0;     /* realtime */
@@ -342,7 +354,7 @@ hidden long __kv_timer_create(long clock, void *sev_in, int *id)
 
 static int valid(long id)
 {
-	return id >= 1 && id < TIMERS && timers[id].used;
+	return id >= 1 && id < TIMERS && timers[id].used && !timers[id].obj;
 }
 
 hidden long __kv_timer_settime(long id, long flags, const void *value, void *old)
@@ -380,4 +392,52 @@ hidden long __kv_timer_delete(long id)
 	unlock(&saved);
 	poke();
 	return 0;
+}
+
+/* ------------------------------------------------- timerfd (events.c) -- */
+
+hidden long __kv_timer_fd_create(long clock, int obj)
+{
+	uint64_t saved;
+	lock(&saved);
+	for (int i = 1; i < TIMERS; i++) {
+		if (!timers[i].used) {
+			timers[i].used = 1 | (clock == 0 ? 2 : 0);
+			timers[i].signo = 0;
+			timers[i].thread = 0;
+			timers[i].obj = obj + 1;
+			timers[i].deadline = 0;
+			timers[i].interval = 0;
+			unlock(&saved);
+			return i;
+		}
+	}
+	unlock(&saved);
+	return -KE_MFILE;
+}
+
+hidden long __kv_timer_fd_arm(int slot, long flags, const void *value, void *old)
+{
+	long clock = (timers[slot].used & 2) ? 0 : 1;
+	return arm(slot, value, flags & 1 /* TFD_TIMER_ABSTIME */, clock, old);
+}
+
+hidden long __kv_timer_fd_get(int slot, void *value)
+{
+	uint64_t saved;
+	lock(&saved);
+	current(slot, value);
+	unlock(&saved);
+	return 0;
+}
+
+hidden void __kv_timer_fd_delete(int slot)
+{
+	uint64_t saved;
+	lock(&saved);
+	timers[slot].used = 0;
+	timers[slot].obj = 0;
+	timers[slot].deadline = 0;
+	unlock(&saved);
+	poke();
 }

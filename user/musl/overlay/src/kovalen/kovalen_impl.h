@@ -207,6 +207,35 @@ hidden long __kv_timer_delete(long id);
 /* time.c: nanoseconds on the monotonic clock. */
 hidden unsigned long long __kv_monotonic_ns(void);
 
+/* events.c: the layer's own objects behind KV_FD_OBJ descriptors. */
+hidden void __kv_obj_ref(int obj);
+hidden void __kv_obj_unref(int obj);
+hidden long __kv_obj_read(int obj, void *buffer, unsigned long size, unsigned fd_flags);
+hidden long __kv_obj_write(int obj, const void *data, unsigned long size, unsigned fd_flags);
+/* For poll: what obj is ready for now (POLL* bits of `events`), and a
+ * handle to wait on for more (*handle, *wanted: HANDLE_READABLE...; -1
+ * none). *slices: it can become ready with nothing to wait on (signalfd,
+ * an epoll inside poll): look again every few milliseconds. */
+hidden short __kv_obj_poll(int obj, short events, int *handle, unsigned *wanted, int *slices);
+/* events.c: the system calls. */
+hidden long __kv_eventfd2(unsigned long initial, long flags);
+hidden long __kv_timerfd_create(long clock, long flags);
+hidden long __kv_timerfd_settime(long fd, long flags, const void *value, void *old);
+hidden long __kv_timerfd_gettime(long fd, void *value);
+hidden long __kv_signalfd4(long fd, const void *mask, long size, long flags);
+hidden long __kv_epoll_create1(long flags);
+hidden long __kv_epoll_ctl(long epfd, long op, long fd, const void *event);
+hidden long __kv_epoll_pwait(long epfd, void *events, long max, long timeout,
+                             const void *mask, long mask_size);
+hidden long __kv_memfd_create(const char *name, long flags);
+/* timer.c, for timerfd: a timer slot whose expiry calls
+ * __kv_timerfd_fired(obj, how many periods) instead of sending a signal. */
+hidden long __kv_timer_fd_create(long clock, int obj);
+hidden long __kv_timer_fd_arm(int slot, long flags, const void *value, void *old);
+hidden long __kv_timer_fd_get(int slot, void *value);
+hidden void __kv_timer_fd_delete(int slot);
+hidden void __kv_timerfd_fired(int obj, unsigned long long periods);
+
 /* RLIMIT_NOFILE: the soft and hard limits on descriptor numbers (fd.c). */
 extern hidden int __kv_fd_limit, __kv_fd_hard_limit;
 

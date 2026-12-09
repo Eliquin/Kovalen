@@ -4,7 +4,8 @@
 # and names a listed test that passes, so the list can only shrink.
 # The K numbers are debt rows in PLAN.md.
 
-# No fork or vfork: Kovalen starts programs with spawn only (K240).
+# No fork or vfork: Kovalen starts programs with spawn only - a decided
+# won't-do (K240).
 functional/vfork                 vfork: ENOSYS
 regression/daemon-failure        fork: ENOSYS
 regression/fflush-exit           fork: ENOSYS
@@ -16,25 +17,23 @@ functional/popen                 popen runs /bin/sh -c
 functional/spawn                 posix_spawnp("echo"): no echo program
 regression/execle-env            execle("/bin/sh"): no /bin/sh
 
-# No System V IPC and no /dev/shm (shm_open, named semaphores) (K243).
+# No System V IPC: a decided won't-do (K243).
 functional/ipc_msg               msgget: ENOSYS
 functional/ipc_sem               semget: ENOSYS
 functional/ipc_shm               shmget: ENOSYS
-functional/sem_open              sem_open: no /dev/shm (then crashes using SEM_FAILED)
-regression/sem_close-unmap       sem_open: no /dev/shm (then crashes using SEM_FAILED)
-functional/pthread_cancel-points its shm_open case: no /dev/shm
 
 # No robust or priority-inheriting mutexes (K234).
 functional/pthread_mutex_pi      PTHREAD_PRIO_INHERIT: ENOSYS
 functional/pthread_robust        pthread_mutexattr_setrobust: ENOSYS (then times out)
 regression/pthread-robust-detach pthread_mutexattr_setrobust: ENOSYS
 
-# No /dev/null, /dev/zero (K244).
-functional/stat                  stat("/dev/null")
-regression/syscall-sign-extend   open("/dev/zero")
-
 # A file's times can't be set: utimensat, futimens (K236).
 functional/utime                 utimensat: ENOSYS
+# Named semaphores: sem_open tells semaphores apart by st_ino, and the
+# layer's st_ino is a hash of the path, so the name made by link() from
+# a temporary file gets another number than the file it maps (K236).
+functional/sem_open              reopening gives a second mapping
+regression/sem_close-unmap       follows from sem_open
 
 # musl 1.2.5 itself: strptime's %F, %s and %z came after the release
 # (libc-test at this commit is newer).

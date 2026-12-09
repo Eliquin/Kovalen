@@ -253,11 +253,14 @@ static void fill_stat(struct kv_stat *st, const struct file_info *info, const ch
 {
 	__builtin_memset(st, 0, sizeof *st);
 	unsigned type = info->type == FILE_TYPE_DIR ? L_S_IFDIR :
-	                info->type == FILE_TYPE_LINK ? L_S_IFLNK : L_S_IFREG;
+	                info->type == FILE_TYPE_LINK ? L_S_IFLNK :
+	                info->type == FILE_TYPE_DEVICE ? L_S_IFCHR : L_S_IFREG;
 	st->st_dev = 1;
 	st->st_ino = __kv_ino(abs);
 	st->st_nlink = info->links ? info->links : 1;
 	st->st_mode = type | (info->mode & 07777);
+	if (type == L_S_IFCHR)          /* Linux's numbers: mem 1,3 and 1,5 */
+		st->st_rdev = __builtin_strcmp(abs, "/dev/zero") == 0 ? 0x105 : 0x103;
 	st->st_uid = info->uid;
 	st->st_gid = info->gid;
 	st->st_size = (long)info->size;
@@ -375,6 +378,7 @@ struct kv_dirent64 {
 	char d_name[];
 };
 
+#define L_DT_CHR 2
 #define L_DT_DIR 4
 #define L_DT_REG 8
 #define L_DT_LNK 10
@@ -417,7 +421,8 @@ hidden long __kv_getdents64(long fd, void *buffer, long size)
 		d->d_off = ++dir_offsets[(unsigned)h % KV_HANDLES];
 		d->d_reclen = reclen;
 		d->d_type = entry.type == FILE_TYPE_DIR ? L_DT_DIR :
-		            entry.type == FILE_TYPE_LINK ? L_DT_LNK : L_DT_REG;
+		            entry.type == FILE_TYPE_LINK ? L_DT_LNK :
+		            entry.type == FILE_TYPE_DEVICE ? L_DT_CHR : L_DT_REG;
 		__builtin_memcpy(d->d_name, entry.name, name_len + 1);
 		used += reclen;
 	}

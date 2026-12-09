@@ -213,3 +213,12 @@ KTEST(musl_libc_test_has_no_unexpected_failures)
     kfree(data);
     vfs_unlink(OUT);
 }
+
+/* Phase 3's calls (docs/MUSL.md section 5.6): eventfd, timerfd, signalfd,
+ * epoll, memfd_create, /dev/null and /dev/zero, and shm_open between two
+ * programs. */
+KTEST(musl_eventfd_timerfd_signalfd_epoll_memfd_and_shm_work)
+{
+    const char *argv[] = { "muslevents" };
+    run_checks(ktest_ctx, "muslevents", argv, 1);
+}

@@ -419,13 +419,21 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_pselect6:
 		return __kv_pselect(a, (void *)b, (void *)c, (void *)d, (const void *)e,
 		                    e ? -2 : -1, (const void *)f);
-	case SYS_epoll_create:
-	case SYS_epoll_create1:
-	case SYS_eventfd:
-	case SYS_eventfd2:
-	case SYS_signalfd:
-	case SYS_signalfd4:
-	case SYS_timerfd_create:
+	/* The layer's own objects (events.c). */
+	case SYS_epoll_create:  return a > 0 ? __kv_epoll_create1(0) : -KE_INVAL;
+	case SYS_epoll_create1: return __kv_epoll_create1(a);
+	case SYS_epoll_ctl:     return __kv_epoll_ctl(a, b, c, (const void *)d);
+	case SYS_epoll_wait:    return __kv_epoll_pwait(a, (void *)b, c, d, 0, 8);
+	case SYS_epoll_pwait:   return __kv_epoll_pwait(a, (void *)b, c, d, (const void *)e, f);
+	case SYS_eventfd:       return __kv_eventfd2((unsigned long)a, 0);
+	case SYS_eventfd2:      return __kv_eventfd2((unsigned long)a, b);
+	case SYS_signalfd:      return __kv_signalfd4(a, (const void *)b, c, 0);
+	case SYS_signalfd4:     return __kv_signalfd4(a, (const void *)b, c, d);
+	case SYS_timerfd_create: return __kv_timerfd_create(a, b);
+	case SYS_timerfd_settime:
+		return __kv_timerfd_settime(a, b, (const void *)c, (void *)d);
+	case SYS_timerfd_gettime: return __kv_timerfd_gettime(a, (void *)b);
+	case SYS_memfd_create:  return __kv_memfd_create((const char *)a, b);
 	case SYS_inotify_init:
 	case SYS_inotify_init1:
 		return -KE_NOSYS;   /* docs/MUSL.md: not in Kovalen (yet) */

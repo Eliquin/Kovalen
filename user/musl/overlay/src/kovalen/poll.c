@@ -10,6 +10,11 @@
  * until something is ready (debt K239: up to CONSOLE_SLICE_MS later than
  * the event). Signals end a wait with -EINTR, never restarted (as Linux's
  * poll after a handler).
+ *
+ * The layer's objects (events.c: eventfd, timerfd, signalfd, epoll) say
+ * what they are ready for now and which handle to wait on; those that
+ * can become ready with nothing to wait on (a signalfd, an epoll) are
+ * looked at again every CONSOLE_SLICE_MS, as the console is (K245).
  */
 #include "kovalen_impl.h"
 
@@ -72,7 +77,7 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 		return -KE_INVAL;
 	struct handle_wait items[WAIT_MAX];
 	short slot[WAIT_MAX];       /* which pollfd each item is for */
-	int count = 0, ready = 0, console = -1;
+	int count = 0, ready = 0, console = -1, slicing = 0;
 	for (long i = 0; i < n; i++) {
 		fds[i].revents = 0;
 		if (fds[i].fd < 0)
@@ -90,6 +95,22 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				now |= fds[i].events & IN_BITS;
 			else if (console < 0)
 				console = (int)i;
+		}
+		if (kind == KV_FD_OBJ) {
+			int handle, sl;
+			unsigned wanted;
+			now |= __kv_obj_poll(KV_FD_HANDLE(e), fds[i].events, &handle, &wanted, &sl);
+			slicing |= sl;
+			if (handle >= 0 && !now) {
+				if (count == WAIT_MAX)
+					return -KE_INVAL;
+				items[count].handle = handle;
+				items[count].wanted = wanted;
+				items[count].ready = 0;
+				items[count].reserved = 0;
+				slot[count] = (short)i;
+				count++;
+			}
 		}
 		if (kind == KV_FD_PIPE || kind == KV_FD_SOCKET) {
 			if (count == WAIT_MAX)
@@ -114,8 +135,9 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 	long wait = ready ? 0 : timeout_ms;
 	for (;;) {
 		long slice = wait;
-		if (console >= 0 && count > 0 && (slice < 0 || slice > CONSOLE_SLICE_MS))
-			slice = CONSOLE_SLICE_MS;
+		if ((console >= 0 && count > 0) || slicing)
+			if (slice < 0 || slice > CONSOLE_SLICE_MS)
+				slice = CONSOLE_SLICE_MS;
 		if (count > 0) {
 			long r = KVB3(SYS_HANDLE_WAIT, items, count,
 			              console >= 0 ? 0 : (slice < 0 ? (long)TIMEOUT_FOREVER : slice));
@@ -129,6 +151,28 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 							ready++;
 						fds[slot[k]].revents |= got;
 					}
+				}
+			}
+		}
+		if (count == 0 && console < 0 && slicing && slice != 0) {
+			long r = KVB2(SYS_SLEEP, slice, 0);
+			if (r == -KE_INTR)
+				return -KE_INTR;
+		}
+		if (slicing && !ready) {
+			/* Look at the objects that can't be waited on again. */
+			for (long i = 0; i < n; i++) {
+				unsigned long long e = fds[i].fd >= 0 ? __kv_fd_get(fds[i].fd) : 0;
+				if (!e || KV_FD_KIND(e) != KV_FD_OBJ)
+					continue;
+				int handle, sl;
+				unsigned wanted;
+				short got = __kv_obj_poll(KV_FD_HANDLE(e), fds[i].events, &handle,
+				                          &wanted, &sl);
+				if (got) {
+					if (fds[i].revents == 0)
+						ready++;
+					fds[i].revents |= got;
 				}
 			}
 		}
@@ -147,7 +191,7 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				}
 			}
 		}
-		if (ready || wait == 0 || (count == 0 && console < 0))
+		if (ready || wait == 0 || (count == 0 && console < 0 && !slicing))
 			return ready;
 		if (wait > 0) {
 			unsigned long long now = __kv_monotonic_ns();
@@ -155,7 +199,7 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				return 0;
 			wait = (long)((deadline - now + 999999) / 1000000);
 		}
-		if (count == 0 && console < 0)
+		if (count == 0 && console < 0 && !slicing)
 			return 0;
 	}
 }

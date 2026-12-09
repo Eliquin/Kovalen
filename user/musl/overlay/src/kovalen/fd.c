@@ -47,7 +47,7 @@ static unsigned short handle_refs[KV_HANDLES];
 
 static int has_handle(unsigned kind)
 {
-	return kind >= KV_FD_FILE;
+	return kind >= KV_FD_FILE && kind <= KV_FD_SOCKET;
 }
 
 static void handle_ref(int h)
@@ -61,6 +61,24 @@ static void handle_unref(int h)
 	if ((unsigned)h < KV_HANDLES &&
 	    __atomic_sub_fetch(&handle_refs[h], 1, __ATOMIC_ACQ_REL) == 0)
 		KV1(SYS_HANDLE_CLOSE, h);
+}
+
+/* One more / one less descriptor names what entry e names: a handle's
+ * count, or a layer object's (events.c). */
+static void entry_ref(unsigned long long e)
+{
+	if (has_handle(KV_FD_KIND(e)))
+		handle_ref(KV_FD_HANDLE(e));
+	else if (KV_FD_KIND(e) == KV_FD_OBJ)
+		__kv_obj_ref(KV_FD_HANDLE(e));
+}
+
+static void entry_unref(unsigned long long e)
+{
+	if (has_handle(KV_FD_KIND(e)))
+		handle_unref(KV_FD_HANDLE(e));
+	else if (KV_FD_KIND(e) == KV_FD_OBJ)
+		__kv_obj_unref(KV_FD_HANDLE(e));
 }
 
 /* ------------------------------------------------- descriptors 0-2 -- */
@@ -142,9 +160,7 @@ hidden int __kv_fd_install(unsigned long long entry, int minimum)
 	int limit = __atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED);
 	if (minimum < 0 || minimum >= limit)
 		return -KE_INVAL;
-	int h = KV_FD_HANDLE(entry);
-	if (has_handle(KV_FD_KIND(entry)))
-		handle_ref(h);
+	entry_ref(entry);
 	for (int fd = minimum; fd < limit; fd++) {
 		unsigned long long expected = 0;
 		if (__atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED) == 0 &&
@@ -152,8 +168,7 @@ hidden int __kv_fd_install(unsigned long long entry, int minimum)
 		                                __ATOMIC_RELEASE, __ATOMIC_RELAXED))
 			return fd;
 	}
-	if (has_handle(KV_FD_KIND(entry)))
-		handle_unref(h);
+	entry_unref(entry);
 	return -KE_MFILE;
 }
 
@@ -166,8 +181,7 @@ hidden long __kv_close(long fd)
 	unsigned long long e = __atomic_exchange_n(&__kv_fds[fd], 0, __ATOMIC_ACQ_REL);
 	if (e == 0)
 		return -KE_BADF;
-	if (has_handle(KV_FD_KIND(e)))
-		handle_unref(KV_FD_HANDLE(e));
+	entry_unref(e);
 	return 0;
 }
 
@@ -188,11 +202,10 @@ hidden long __kv_dup3(long old, long new_fd, long flags)
 	if (flags)
 		f |= KV_FDF_CLOEXEC;
 	unsigned long long n = kv_fd_entry(KV_FD_HANDLE(e), KV_FD_KIND(e), f);
-	if (has_handle(KV_FD_KIND(e)))
-		handle_ref(KV_FD_HANDLE(e));
+	entry_ref(n);
 	unsigned long long previous = __atomic_exchange_n(&__kv_fds[new_fd], n, __ATOMIC_ACQ_REL);
-	if (previous != 0 && has_handle(KV_FD_KIND(previous)))
-		handle_unref(KV_FD_HANDLE(previous));
+	if (previous != 0)
+		entry_unref(previous);
 	return new_fd;
 }
 
@@ -396,6 +409,8 @@ hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
 		return rw_err(KVB3(SYS_FILE_READ, h, buffer, size));
 	case KV_FD_SOCKET:
 		return rw_err(KVB4(SYS_SOCKET, SOCKET_RECV, h, buffer, size));
+	case KV_FD_OBJ:
+		return __kv_obj_read(h, buffer, size, KV_FD_FLAGS(e));
 	case KV_FD_DIR:
 		return -KE_ISDIR;
 	default:
@@ -417,6 +432,8 @@ hidden long __kv_write_slow(int fd, const void *data, unsigned long size)
 		return rw_err(KVB3(SYS_FILE_WRITE, h, data, size));
 	case KV_FD_SOCKET:
 		return rw_err(KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size));
+	case KV_FD_OBJ:
+		return __kv_obj_write(h, data, size, KV_FD_FLAGS(e));
 	case KV_FD_DIR:
 		return -KE_ISDIR;
 	default:
