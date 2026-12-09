@@ -99,6 +99,10 @@ struct ramfs {
     /* Private folders (ramfs_make_private): the root's entries are seen
      * only by their owner and root - /home without a disk. */
     bool             private_root;
+    /* Names of open files can go (ramfs_unlink_open): Unix's rule, for
+     * /dev/shm - the file lives on, nameless, until its last open (a
+     * mapping holds one) is gone. Elsewhere an open file is busy. */
+    bool             unlink_open;
     /* Work counted for the tests (ramfs_steps): entries readdir stepped
      * over, names a lookup compared. */
     uint64_t         readdir_steps, lookup_steps;
@@ -628,8 +632,9 @@ static int remove_node(struct filesystem *fs, const char *path, bool folder)
     struct ram_inode *inode = n->inode;
     if (folder != (inode->type == FILE_TYPE_DIR))
         return folder ? -ENOTDIR : -EISDIR;
-    /* Open through this name or any other (one inode): busy. */
-    if (inode->open_count > 0)
+    /* Open through this name or any other (one inode): busy - unless
+     * this file system lets names of open files go (/dev/shm). */
+    if (inode->open_count > 0 && (folder || !ramfs_of(fs)->unlink_open))
         return -EBUSY;
     if (folder && !list_empty(&n->children))
         return -ENOTEMPTY;
@@ -655,7 +660,7 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     struct ram_node *n = walk(r, from, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    if (n->inode->open_count > 0)
+    if (n->inode->open_count > 0 && !r->unlink_open)
         return -EBUSY;
     struct ram_node *parent;
     const char *name;
@@ -819,6 +824,11 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
 void ramfs_make_private(struct filesystem *fs)
 {
     ramfs_of(fs)->private_root = true;
+}
+
+void ramfs_unlink_open(struct filesystem *fs)
+{
+    ramfs_of(fs)->unlink_open = true;
 }
 
 void ramfs_steps(struct filesystem *fs, uint64_t *readdir_steps, uint64_t *lookup_steps)

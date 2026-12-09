@@ -308,9 +308,16 @@ struct vfs_file *vfs_file_from_object(struct kobject *object);
 /* The RAM filesystem (ramfs.c): its root directory belongs to uid/gid
  * with `mode` (e.g. 01777 for /tmp). And the boot programs (bootfs.c). */
 struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode);
+/* /dev: null, zero and the folder shm (devfs.c). */
+struct filesystem *devfs_create(void);
 /* Its top folder's entries are seen only by their owners and root (the
  * folders in /home, when there is no disk to keep them on). */
 void ramfs_make_private(struct filesystem *fs);
+/* Open files' names may be removed and renamed (Unix's rule; elsewhere
+ * an open file is busy): the file lives on until its last open is gone.
+ * For /dev/shm, where "open, unlink, map" is how shared memory is made
+ * private (memfd_create, shm_open + shm_unlink). */
+void ramfs_unlink_open(struct filesystem *fs);
 /* For the tests: the work a ramfs has done so far - entries its readdir
  * stepped over, names its lookups compared (K143: both stay linear). */
 void ramfs_steps(struct filesystem *fs, uint64_t *readdir_steps, uint64_t *lookup_steps);

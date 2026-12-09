@@ -58,6 +58,9 @@ int cred_check(const struct cred *c, const struct file_info *info, unsigned want
         if ((want & ACCESS_EXEC) && info->type == FILE_TYPE_FILE &&
             (info->mode & (FILE_MODE_OWNER_X | FILE_MODE_GROUP_X | FILE_MODE_OTHER_X)) == 0)
             return -EACCES;
+        /* A device (/dev/null) is never a program. */
+        if ((want & ACCESS_EXEC) && info->type == FILE_TYPE_DEVICE)
+            return -EACCES;
         return 0;
     }
     /* The one set of bits that applies: owner, else group, else others. */
@@ -77,7 +80,8 @@ int cred_check_sticky(const struct cred *c, const struct file_info *dir,
 void mode_string(uint32_t type, uint32_t mode, char *out)
 {
     static const char letters[] = "rwxrwxrwx";
-    out[0] = type == FILE_TYPE_DIR ? 'd' : type == FILE_TYPE_LINK ? 'l' : '-';
+    out[0] = type == FILE_TYPE_DIR ? 'd' : type == FILE_TYPE_LINK ? 'l' :
+             type == FILE_TYPE_DEVICE ? 'c' : '-';
     for (int i = 0; i < 9; i++)
         out[1 + i] = (mode & (0400u >> i)) ? letters[i] : '-';
     if (mode & FILE_MODE_STICKY)
