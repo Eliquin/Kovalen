@@ -29,3 +29,11 @@ KTEST(the_search_app_passes_its_selftest)
     const char *bad[] = { "search", "--no-such-option" };
     KCHECK_EQ(run(bad, 2), 2);
 }
+
+/* The numbers PLAN.md quotes: `search --bench` (bench.c) prints them to
+ * the log; here it only has to finish. */
+KTEST(the_search_app_benchmark_runs)
+{
+    const char *bench[] = { "search", "--bench", "100000" };
+    KCHECK_EQ(run(bench, 3), 0);
+}

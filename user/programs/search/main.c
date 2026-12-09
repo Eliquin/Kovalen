@@ -822,6 +822,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return search_selftest();
+    if (argc >= 2 && strcmp(argv[1], "--bench") == 0)
+        return search_bench(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--print") == 0)
         return search_print(argc, argv);
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {

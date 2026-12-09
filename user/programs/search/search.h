@@ -92,6 +92,11 @@ void index_free(struct index *ix);
 void index_start(struct index *ix, const char *root);
 /* Walk for about budget_ms; false when the walk is over (or none). */
 bool index_step(struct index *ix, uint32_t budget_ms);
+/* Add one entry by hand (the benchmark's made-up trees); its number. */
+uint32_t index_add(struct index *ix, const char *name, uint32_t parent, uint64_t size,
+                   int64_t modified, bool is_dir);
+/* The walk is over: put everything in name order for the searches. */
+void index_finish(struct index *ix);
 const char *index_name(const struct index *ix, uint32_t i);
 /* The full path of entry i; false if it doesn't fit. */
 bool index_path(const struct index *ix, uint32_t i, char *out, size_t size);
@@ -146,6 +151,7 @@ void sort_entries(const struct index *ix, uint32_t *idx, size_t count, enum colu
                   bool descending);
 
 int search_selftest(void);
+int search_bench(int argc, char **argv);
 
 /* "12 KB", "1.5 GB"; "2026-12-08 14:30" (empty for no date). */
 void search_format_size(uint64_t bytes, char *out, size_t size);

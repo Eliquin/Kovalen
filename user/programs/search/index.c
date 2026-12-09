@@ -41,7 +41,7 @@ const char *index_name(const struct index *ix, uint32_t i)
 }
 
 /* Add an entry; its number, or SEARCH_NO_PARENT if memory ran out. */
-static uint32_t add(struct index *ix, const char *name, uint32_t parent, uint64_t size,
+uint32_t index_add(struct index *ix, const char *name, uint32_t parent, uint64_t size,
                     int64_t modified, bool is_dir)
 {
     size_t length = strlen(name) + 1;
@@ -156,14 +156,14 @@ void index_start(struct index *ix, const char *root)
 {
     index_free(ix);
     ix->walk_started = uptime_ms();
-    uint32_t top = add(ix, "", SEARCH_NO_PARENT, 0, 0, true);
+    uint32_t top = index_add(ix, "", SEARCH_NO_PARENT, 0, 0, true);
     if (top == SEARCH_NO_PARENT)
         return;
     /* A root other than "/" (the self-test's) is named by its whole path
      * minus the leading '/': index_path puts it back. */
     if (strcmp(root, "/") != 0) {
         /* No parent: it is not a result itself, only its contents. */
-        uint32_t r = add(ix, root[0] == '/' ? root + 1 : root, SEARCH_NO_PARENT, 0, 0, true);
+        uint32_t r = index_add(ix, root[0] == '/' ? root + 1 : root, SEARCH_NO_PARENT, 0, 0, true);
         if (r == SEARCH_NO_PARENT)
             return;
         top = r;
@@ -193,7 +193,7 @@ bool index_step(struct index *ix, uint32_t budget_ms)
         if (strcmp(fe.name, ".") == 0 || strcmp(fe.name, "..") == 0 || fe.name[0] == '\0')
             continue;
         bool is_dir = fe.type == FILE_TYPE_DIR;
-        uint32_t e = add(ix, fe.name, d->entry, is_dir ? 0 : fe.size, fe.modified, is_dir);
+        uint32_t e = index_add(ix, fe.name, d->entry, is_dir ? 0 : fe.size, fe.modified, is_dir);
         if (e == SEARCH_NO_PARENT) {
             walk_stop(ix);                      /* out of memory: keep what we have */
             break;
@@ -206,7 +206,12 @@ bool index_step(struct index *ix, uint32_t budget_ms)
     }
     walk_stop(ix);
     ix->walk_ms = uptime_ms() - ix->walk_started;
+    index_finish(ix);
+    return false;
+}
 
+void index_finish(struct index *ix)
+{
     /* Everything in name order, once, for the searches to come. */
     free(ix->by_name);
     ix->by_name = malloc((ix->count + 1) * sizeof *ix->by_name);
@@ -217,5 +222,4 @@ bool index_step(struct index *ix, uint32_t budget_ms)
                 ix->by_name[ix->by_name_count++] = (uint32_t)i;
         sort_entries(ix, ix->by_name, ix->by_name_count, COL_NAME, false);
     }
-    return false;
 }
