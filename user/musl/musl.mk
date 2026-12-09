@@ -175,8 +175,34 @@ $(MUSL_DIR)/bin/minigzip: $(ZLIB_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUS
 	    { tail -30 build.log; exit 1; }
 	@cp $(ZLIB_DIR)/minigzip $@
 
-# On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench and minigzip
-# on kovalen.iso too, the rest test-only), stripped and
+# sqlite3, SQLite 3.55.0's own command-line shell (docs/MUSL.md section 8):
+# the "autoconf" release tarball (tools/fetch_sqlite.sh, SHA-256 checked)
+# unpacked into build/musl/sqlite, and its two files compiled as they are
+# - shell.c and the amalgamation sqlite3.c - the way sqlite.org's "How To
+# Compile SQLite" builds the shell, with the options its own configure
+# turns on (FTS5, math functions; JSON is built in). No extension loading
+# (Kovalen has no dynamic linker). Shipped as /bin/sqlite3 on both ISOs;
+# a KTEST builds, reopens and checks a database in three processes.
+SQLITE_VERSION := 3550000
+SQLITE_TARBALL := external/sqlite-autoconf-$(SQLITE_VERSION).tar.gz
+SQLITE_DIR     := $(MUSL_DIR)/sqlite
+SQLITE_FLAGS   := -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 \
+                  -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0
+$(SQLITE_TARBALL): tools/fetch_sqlite.sh
+	tools/fetch_sqlite.sh
+	@touch $@
+$(SQLITE_DIR)/.unpacked: $(SQLITE_TARBALL)
+	@echo "  SQLITE unpack $(SQLITE_VERSION)"
+	@mkdir -p $(SQLITE_DIR)
+	@tar -xzf $(SQLITE_TARBALL) -C $(SQLITE_DIR) --strip-components=1
+	@touch $@
+$(MUSL_DIR)/bin/sqlite3: $(SQLITE_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (SQLite $(SQLITE_VERSION): shell.c + sqlite3.c)"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) $(SQLITE_FLAGS) -o $@ $(SQLITE_DIR)/shell.c $(SQLITE_DIR)/sqlite3.c -lm
+
+# On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench, minigzip and
+# sqlite3 on kovalen.iso too, the rest test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules
 # take programs from.
 $(addprefix build/user/bin/,$(MUSL_PROGRAMS)): build/user/bin/%: $(MUSL_DIR)/bin/%

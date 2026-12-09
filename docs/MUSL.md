@@ -134,9 +134,14 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   zlib's GitHub release or zlib.net's archive); `musl.mk` unpacks it into
   `build/musl/zlib`, runs `./configure --static` and `make minigzip`
   with `CC=tools/kovalen-musl-gcc`.
+* `tools/fetch_sqlite.sh` fetches SQLite 3.55.0's "autoconf" tarball
+  from sqlite.org (its published SHA3-256 matched; the script checks the
+  SHA-256 `1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8`);
+  `musl.mk` compiles `shell.c` and `sqlite3.c` with FTS5, the math
+  functions and no extension loading.
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
-  program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `muslbench` - go
+  program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`, `muslbench` - go
   on the user's stick too, the rest are test-only. Building either ISO
   therefore needs the tarballs: `make` fetches them once.
 
@@ -709,7 +714,10 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * Lua 5.4.7, unchanged, built by its own Makefile with
   `CC=tools/kovalen-musl-gcc` (section 8).
 * zlib 1.3.1's `minigzip`, unchanged, built by zlib's own configure and
-  Makefile (section 8). Lua, `minigzip` and `muslbench` are on the
+  Makefile (section 8).
+* SQLite 3.55.0's shell `sqlite3`, unchanged: `shell.c` and the
+  amalgamation `sqlite3.c` compiled as sqlite.org's own instructions do
+  (section 8). Lua, `minigzip`, `sqlite3` and `muslbench` are on the
   user's stick too (`MUSL_SHIPPED`), the rest of the musl programs only
   on the test ISO.
 * Benchmarks of musl against `user/lib` (section 8.2).
@@ -809,6 +817,16 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     goes, the `.gz` has gzip's magic and is smaller - and unpacks it
     byte for byte; opens a `.gz` the build machine's gzip made; and a
     damaged `.gz` ends with minigzip's own error (exit 1), not a crash.
+  - `sqlite3` (`sqlite3_built_unchanged_with_musl_keeps_a_database`):
+    SQLite 3.55.0's shell, about 1.7 MB on the stick. Three processes on
+    one database in `/tmp`, each running a script with `-bail` whose
+    checks go into a table: the first inserts 20 000 rows in a
+    transaction and checks sums, an index, JSON, `sqrt`, dates,
+    `randomblob` (getrandom) and an FTS5 full-text search; the second
+    reopens it (all there, `integrity_check` ok), rolls a `DELETE` back,
+    switches to WAL (a `MAP_SHARED` mapping of the `-shm` file, `fcntl`
+    locks) and updates in it; the third sees the update, checks integrity
+    again and checkpoints.
   - `muslbench` and `libbench` (`libc_benchmarks_run_with_musl_and_with_user_lib`):
     section 8.2.
 * **The host fuzzer** (`make fuzz-net-quick` runs it with the others, a

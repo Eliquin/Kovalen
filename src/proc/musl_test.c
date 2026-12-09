@@ -463,3 +463,80 @@ KTEST(minigzip_built_unchanged_with_musl_packs_and_unpacks_gzip)
     vfs_unlink("/tmp/mgz-bad.gz");
     vfs_unlink("/tmp/mgz-bad");
 }
+
+/* SQLite's own shell, built unchanged (docs/MUSL.md section 8). Three
+ * processes on one database file: the first builds it (20 000 rows in a
+ * transaction, an index, JSON, math functions, a full-text index); the
+ * second opens it again - all there, integrity_check ok - rolls a delete
+ * back, switches to WAL (a shared mapping of the -shm file and POSIX
+ * locks) and updates in it; the third sees the update and checkpoints.
+ * Each script records its checks in a table and says "sqlite3: all checks
+ * passed" only if every one held. */
+#define SQLITE_DB "/tmp/sqlite-test.db"
+#define SQLITE_RESULT \
+    "SELECT CASE WHEN (SELECT count(*) FROM c WHERE ok IS NOT 1) = 0\n" \
+    "  THEN 'sqlite3: all checks passed'\n" \
+    "  ELSE 'sqlite3: FAILED ' || (SELECT group_concat(n) FROM c WHERE ok IS NOT 1) END;\n"
+
+static const char sqlite_first[] =
+    "CREATE TEMP TABLE c(n INTEGER, ok);\n"
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v REAL);\n"
+    "BEGIN;\n"
+    "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000)\n"
+    "  INSERT INTO t SELECT i, 'row' || i, i * 0.5 FROM s;\n"
+    "COMMIT;\n"
+    "CREATE INDEX t_name ON t(name);\n"
+    "CREATE VIRTUAL TABLE doc USING fts5(body);\n"
+    "INSERT INTO doc VALUES ('Kovalen runs SQLite built with musl'),\n"
+    "  ('a quick brown fox'), ('musl is the C library of ported programs');\n"
+    "INSERT INTO c VALUES (1, (SELECT count(*) FROM t) = 20000);\n"
+    "INSERT INTO c VALUES (2, (SELECT sum(v) FROM t) = 100005000.0);\n"
+    "INSERT INTO c VALUES (3, (SELECT id FROM t WHERE name = 'row777') = 777);\n"
+    "INSERT INTO c VALUES (4, json_extract('{\"a\":[1,2,{\"b\":\"x\"}]}', '$.a[2].b') = 'x');\n"
+    "INSERT INTO c VALUES (5, printf('%.3f', sqrt(2.0)) = '1.414');\n"
+    "INSERT INTO c VALUES (6, (SELECT count(*) FROM doc WHERE doc MATCH 'musl') = 2);\n"
+    "INSERT INTO c VALUES (7, date('2026-12-09', '+1 month') = '2027-01-09');\n"
+    "INSERT INTO c VALUES (8, length(randomblob(16)) = 16 AND randomblob(8) <> randomblob(8));\n"
+    "INSERT INTO c VALUES (9, (SELECT count(*) FROM t WHERE id % 2 = 0) = 10000);\n"
+    "INSERT INTO c VALUES (10, (SELECT count(*) FROM sqlite_schema WHERE name = 't_name') = 1);\n"
+    SQLITE_RESULT;
+
+static const char sqlite_second[] =
+    "CREATE TEMP TABLE c(n INTEGER, ok);\n"
+    "INSERT INTO c VALUES (11, (SELECT count(*) FROM t) = 20000);\n"
+    "INSERT INTO c VALUES (12, (SELECT integrity_check FROM pragma_integrity_check) = 'ok');\n"
+    "BEGIN; DELETE FROM t; ROLLBACK;\n"
+    "INSERT INTO c VALUES (13, (SELECT count(*) FROM t) = 20000);\n"
+    "PRAGMA journal_mode = WAL;\n"
+    "INSERT INTO c VALUES (14, (SELECT journal_mode FROM pragma_journal_mode) = 'wal');\n"
+    "UPDATE t SET v = 0 WHERE id <= 100;\n"
+    "INSERT INTO c VALUES (15, (SELECT sum(v) FROM t) = 100002475.0);\n"
+    SQLITE_RESULT;
+
+static const char sqlite_third[] =
+    "CREATE TEMP TABLE c(n INTEGER, ok);\n"
+    "INSERT INTO c VALUES (16, (SELECT journal_mode FROM pragma_journal_mode) = 'wal');\n"
+    "INSERT INTO c VALUES (17, (SELECT sum(v) FROM t) = 100002475.0);\n"
+    "INSERT INTO c VALUES (18, (SELECT integrity_check FROM pragma_integrity_check) = 'ok');\n"
+    "PRAGMA wal_checkpoint(TRUNCATE);\n"
+    "INSERT INTO c VALUES (19, (SELECT count(*) FROM doc WHERE doc MATCH 'kovalen') = 1);\n"
+    SQLITE_RESULT;
+
+static void sqlite_run(struct ktest_context *ktest_ctx, const char *script, size_t size)
+{
+    KCHECK(write_whole("/tmp/sqlite-test.sql", script, size));
+    const char *argv[] = { "sqlite3", "-bail", SQLITE_DB, ".read /tmp/sqlite-test.sql" };
+    run_checks(ktest_ctx, "sqlite3", argv, 4);
+}
+
+KTEST(sqlite3_built_unchanged_with_musl_keeps_a_database)
+{
+    vfs_unlink(SQLITE_DB);
+    sqlite_run(ktest_ctx, sqlite_first, sizeof sqlite_first - 1);
+    sqlite_run(ktest_ctx, sqlite_second, sizeof sqlite_second - 1);
+    sqlite_run(ktest_ctx, sqlite_third, sizeof sqlite_third - 1);
+    vfs_unlink("/tmp/sqlite-test.sql");
+    vfs_unlink(SQLITE_DB "-wal");
+    vfs_unlink(SQLITE_DB "-shm");
+    vfs_unlink(SQLITE_DB);
+}

@@ -155,10 +155,11 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest lua \
-                 minigzip
+                 minigzip sqlite3
 # The ones the user's stick carries too: real programs to try on the
-# hardware (Lua, zlib's minigzip) and the benchmarks to measure there (K248).
-MUSL_SHIPPED  := lua muslbench minigzip
+# hardware (Lua, zlib's minigzip, SQLite's shell) and the benchmarks to
+# measure there (K248).
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
