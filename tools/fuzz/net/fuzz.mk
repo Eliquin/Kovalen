@@ -30,6 +30,9 @@
 #   applist the list of installed apps in the security store, which
 #           decides what may run (fuzz_applist.c)
 #   appconf app.conf, from an app package (fuzz_appconf.c)
+#   musl    the musl translation layer's conversions both ways: paths,
+#           stat, dirent, socket addresses, signal frames, wait statuses,
+#           statfs, links (fuzz_musl.c; docs/MUSL.md section 8.4)
 
 FUZZ_NET_DIR     := tools/fuzz/net
 FUZZ_NET_OUT     := build/fuzz-net
@@ -37,7 +40,7 @@ FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
 FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts searchidx fonts \
-                    applist appconf
+                    applist appconf musl
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
 # interrupts and CPUs) and its kovalen.h the user library's (netk's code
@@ -75,6 +78,13 @@ FUZZ_NET_APPLIST    := src/security/apps_list.c
 FUZZ_NET_APPLIST_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_APPLIST))
 FUZZ_NET_APPCONF    := user/lib/appconf.c
 FUZZ_NET_APPCONF_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_APPCONF))
+# The musl translation layer (user/musl/overlay/src/kovalen), unchanged
+# but for KOVALEN_HOST_FUZZ (kovalen_syscall.h): its kernel calls go to
+# fuzz_musl.c's made-up kernel. Only its own target links it.
+FUZZ_NET_MUSL_DIR   := user/musl/overlay/src/kovalen
+FUZZ_NET_MUSL       := $(wildcard $(FUZZ_NET_MUSL_DIR)/*.c)
+FUZZ_NET_MUSL_OBJS  := $(patsubst user/%.c,$(FUZZ_NET_OUT)/user/%.o,$(FUZZ_NET_MUSL))
+FUZZ_NET_MUSL_FLAGS := -DKOVALEN_HOST_FUZZ -I $(FUZZ_NET_MUSL_DIR) -I user/musl/overlay/src/internal
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o
 FUZZ_NET_DRIVER_OBJ := $(FUZZ_NET_OUT)/driver.o
 FUZZ_NET_GLUE_OBJ   := $(FUZZ_NET_OUT)/netk_glue.o
@@ -122,6 +132,18 @@ $(FUZZ_NET_OUT)/netfuzz-searchidx: $(FUZZ_NET_SEARCH_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-fonts: $(FUZZ_NET_FONTS_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-applist: $(FUZZ_NET_APPLIST_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-appconf: $(FUZZ_NET_APPCONF_OBJS)
+$(FUZZ_NET_OUT)/netfuzz-musl: $(FUZZ_NET_MUSL_OBJS)
+# The layer's files: its own headers (not the shim's, not the kernel's
+# sync/), Kovalen's ABI headers after everything else, as in musl's build.
+$(FUZZ_NET_MUSL_OBJS): $(FUZZ_NET_OUT)/user/%.o: user/%.c $(wildcard $(FUZZ_NET_MUSL_DIR)/*.h) \
+                       user/musl/overlay/src/internal/kovalen_syscall.h $(wildcard src/abi/*.h)
+	@mkdir -p $(dir $@)
+	$(FUZZ_NET_CC) -std=gnu11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
+	    -fno-sanitize-recover=undefined -Wall -Wextra -Wno-unused-parameter \
+	    $(FUZZ_NET_MUSL_FLAGS) -idirafter src $(FUZZ_NET_COVER) -c $< -o $@
+$(FUZZ_NET_OUT)/fuzz_musl.o: FUZZ_NET_CFLAGS += $(FUZZ_NET_MUSL_FLAGS)
+$(FUZZ_NET_OUT)/fuzz_musl.o: $(wildcard $(FUZZ_NET_MUSL_DIR)/*.h) \
+                             user/musl/overlay/src/internal/kovalen_syscall.h
 # appconf.h is with the user library's headers: searched after the shim's
 # (whose kovalen.h stands in for the library's).
 $(FUZZ_NET_APPCONF_OBJS) $(FUZZ_NET_OUT)/fuzz_appconf.o: FUZZ_NET_CFLAGS += -idirafter user/include
@@ -162,4 +184,4 @@ fuzz-net: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 
 # Keep the objects when this file is used on its own (make -f): the
 # main makefile keeps every intermediate file already.
-.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_FONTS_OBJS) $(FUZZ_NET_APPLIST_OBJS) $(FUZZ_NET_APPCONF_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
+.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_FONTS_OBJS) $(FUZZ_NET_APPLIST_OBJS) $(FUZZ_NET_APPCONF_OBJS) $(FUZZ_NET_MUSL_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))

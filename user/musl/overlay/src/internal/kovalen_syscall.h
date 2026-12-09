@@ -38,6 +38,15 @@
 #define KV_CLOCK_OP_GET        0
 #define KV_EUNTRUSTED          140      /* Kovalen's own error (abi/errno.h) */
 
+#ifdef KOVALEN_HOST_FUZZ
+/* Built on the build machine for the host fuzzer (tools/fuzz/musl/): the
+ * kernel is a made-up one there, which answers from the fuzzer's input. */
+long __kv_raw5(long n, long a1, long a2, long a3, long a4, long a5);
+static __inline long __kv_raw3(long n, long a1, long a2, long a3)
+{
+	return __kv_raw5(n, a1, a2, a3, 0, 0);
+}
+#else
 /* The raw Kovalen system call: rax = number, rdi rsi rdx r10 r8 =
  * arguments, rax = result (negative: -error). rcx and r11 are clobbered,
  * as by every `syscall`. */
@@ -58,6 +67,7 @@ static __inline long __kv_raw3(long n, long a1, long a2, long a3)
 	                      : "rcx", "r11", "memory");
 	return ret;
 }
+#endif
 
 /* Kovalen's error numbers are Linux's, but for its own EUNTRUSTED
  * (a program in a place not trusted to hold programs): EACCES there. */

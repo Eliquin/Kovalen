@@ -261,14 +261,20 @@ hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *ad
 		return r;
 	if (flags & (L_MSG_PEEK | L_MSG_OOB))
 		return -KE_OPNOTSUPP;
+	/* The address buffer's size as the program gave it: with MSG_WAITALL
+	 * the address may be written more than once, and *alenp already says
+	 * the full size after the first (found by the host fuzzer). */
+	unsigned room = alenp ? *alenp : 0;
 	int dw = dontwait_begin(h, flags);
 	long done = 0;
 	for (;;) {
 		struct socket_address a;
 		r = addr ? KVB5(SYS_SOCKET, SOCKET_RECVFROM, h, (char *)buffer + done, size - done, &a)
 		         : KVB4(SYS_SOCKET, SOCKET_RECV, h, (char *)buffer + done, size - done);
-		if (r > 0 && addr)
+		if (r > 0 && addr && alenp) {
+			*alenp = room;
 			to_linux(&a, addr, alenp);
+		}
 		if (r <= 0 || !(flags & L_MSG_WAITALL))
 			break;
 		done += r;
