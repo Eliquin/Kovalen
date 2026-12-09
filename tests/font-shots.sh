@@ -42,10 +42,11 @@ for name in sorted(os.listdir(a)):
         continue
     diff = ImageChops.difference(x, y)
     box = diff.getbbox()
-    count = sum(1 for p in diff.getdata() if p != (0, 0, 0))
+    mask = diff.convert("L").point(lambda v: 255 if v else 0)
+    count = mask.histogram()[255]
     print(f"{name}: {count} pixels differ" + (f" within {box}" if box else ""))
     if box:
-        diff.point(lambda v: 255 if v else 0).save(os.path.join(b, name[:-4] + ".diff.png"))
+        mask.save(os.path.join(b, name[:-4] + ".diff.png"))
 PY
 fi
 LABEL="${1:-}"

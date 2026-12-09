@@ -1217,7 +1217,14 @@ Rendering is unchanged pixel for pixel: the file was converted byte for
 byte from the old arrays, and `make host-tests` and `gfxtest` compare
 every font with hashes of its content and of what the drawing code drew
 from the old compiled-in font (`user/programs/gfxtest_fonts.h`);
-`tests/font-shots.sh` takes before/after pictures. Notepad's own Mono
+`tests/font-shots.sh` takes before/after pictures (login, desktop,
+secure screen, Notepad at all five zooms, terminal, Settings: 0 pixels
+differ). Measured in QEMU: the ISO 26.9 -> 23.1 MB, RAM the boot modules
+hold 20 -> 16 MiB; programs' own memory unchanged (23.9 MB for 13
+programs); opening, mapping and checking the file costs 0.35 ms per
+program (`gfxtest`); app start to a still window (screen polled: notepad,
+calc, settings, sysmon, files, 3 times each) the same within the
+measurement's noise (0.1-0.6 s either way). Notepad's own Mono
 12/20/24 are in the file too (`gfx_font_exact`); `gfx_font_get` still
 chooses among the same sizes as before. Debt K215-K218.
 
