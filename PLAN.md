@@ -932,6 +932,7 @@ uses Kovalen daily and the Legion ran out of battery with no warning.
    `NAME.kapp` packages (Kondensar's library packs and checks them),
    `install` by root only, installed in one step, every file hashed and
    checked before it runs; the Applications menu; removing an app.
+   **Done (December 2026):** items 2-6 of "After Stage F" below (K13).
 Short debt rounds between the steps; TLS stays in v0.5.
 
 **v0.4 - The laptop** (track H)
@@ -1249,6 +1250,48 @@ decisions, December 2026).** Simple like the Mac, robust, no back doors.
 Order: the partition, then programs run from disk with the hash rule
 (K13), then `install`/`uninstall` and the format; the owner's first own
 app is the first one installed this way.
+**Items 2-6 done (December 2026).**
+- *The hash rule (K13 closed)*: `src/security/apps.c`. A program in
+  `/InstalledApps` (a bind of `Kovalen/Apps` on the kept-files volume,
+  made only when the homes are that ext4 volume) gets its own verdict in
+  `exec_policy_open_image`: after `vfs_deny_write` on the one open file,
+  `apps_check_image` hashes the app's whole folder - a manifest of every
+  folder and file (path, size, BLAKE2b-512 of its bytes), sorted, itself
+  hashed - reading the program through that same open file, and compares
+  with the list. The pages are then mapped from that file, which can't
+  be written meanwhile, so what was hashed is what runs (no gap between
+  check and use). Links, other programs in the folder, extra or missing
+  files: refused, "install it again". Homes and USB sticks stay refused.
+- *The list*: `installed-apps` in the security store (written through
+  `security_store_replace`, like the execution policy), one line per app
+  - name, install generation, program, hash - parsed strictly
+  (`apps_list.c`: one wrong byte and no installed app runs; /bin is
+  never affected), fuzzed (`applist`).
+- *The package*: `NAME.kapp`, a zip of the folder (Kondensar's library;
+  zip because every system makes and opens it, entries can be listed and
+  judged before anything is unpacked, and Kondensar already checks names,
+  bombs and CRCs; a tar.gz would have to be unpacked twice to be judged).
+  `app.conf` is parsed strictly (`user/lib/appconf.c`, fuzzed: `appconf`).
+- *install / uninstall / apps* (`/bin/kondensar`, run by the shell
+  commands; no new boot module): root only, the package shown and
+  confirmed (`--yes`), unpacked into `.install-NAME-GEN` made by the
+  kernel (SECURITY_APP_BEGIN), then SECURITY_APP_COMMIT makes the files
+  root's and read-only, hashes, writes the list (the commit point) and
+  renames into place; an update the same way (the old folder renamed
+  aside, then deleted). At the next attach, a cut install is rolled
+  forward if the list names it, else deleted; a cut uninstall likewise.
+  `uninstall NAME` keeps `~/AppData/NAME` unless `--delete-data`.
+  Without the kept-files partition both refuse and point to *Keep your
+  files on this stick*.
+- *Found* by `run NAME` (a name not in /bin), the Start menu (the
+  desktop reads the list and each `app.conf`, its icon from the app),
+  and *Install* on a `.kapp` in Files (a Terminal running `sudo install
+  "FILE"`: the package and root's password in the open).
+- *Sample and tests*: `apps/hello-window` (a window; `~/AppData`
+  counter; `--selftest`), hostile fixtures from `tests/make-kapps.py`;
+  KTESTs `apps_` (parser, hash rule, install/update/uninstall, power
+  cuts, the end-to-end run with refusals); `make test-gpt-stick` installs
+  an app on a stick, restarts, changes it, restarts. Debt K223-K228.
 
 **Recovery hardened after an outside review (December 2026).** An
 outside review of the console and recovery code found real gaps, all
@@ -1324,7 +1367,7 @@ confirming.
 | K10 | ~~`memcpy` is a bare `rep movsb`~~ Confirmed (kernel too), **fixed in v0.2:** 16-byte SSE moves in programs, `rep movsq` in the kernel, overlapping word moves for short sizes; a host test checks both against byte loops | Terminal | done (v0.2) |
 | K11 | ~~The fuzz test's free-page check fails now and then~~ Root cause, **fixed in v0.2:** clean-up after a run is asynchronous (a fixed sleep raced it), the heap caches one empty slab per size, and kernel page tables were never freed (K6). `mm/leakcheck` waits for the threads to be gone, trims the caches and compares exactly | Terminal, several runs | done (v0.2) |
 | K12 | The shell and the session manager live inside the kernel | design | **Decided (v0.2 audit): both move to user space, in v0.3** - the shell first, at the start of v0.3 once pipes (K2) and stop requests (K3) exist; the session manager after the security service (S4) can hold the password hashes. Until then: no new shell commands that reach kernel data except through the locked interfaces programs use. See "K12: the decision" below |
-| K13 | Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c` | design | v0.3 |
+| K13 | ~~Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c`~~ **Done (December 2026):** apps are installed from `NAME.kapp` into `/InstalledApps` on the kept-files partition and run only while their folder hashes to the list (`src/security/apps.c`; "After Stage F", items 2-6) | design | done |
 | K14 | ~~No per-program disk and network accounting~~ **Done:** every program counts the bytes through its file calls (`SYS_FILE_READ`/`WRITE` on files, not pipes) and its sockets (`SOCKET_SEND`/`RECV`); `process_details` gives them (four of its spare fields) to the program's own account or root only (`PROCESS_DETAIL_IO_HIDDEN` otherwise), and the Task Manager's Properties box shows "Files" and "Network". Counted at the system call, so it is what the program asked for, not disk blocks (the block cache is shared) | Task Manager | done |
 | K15 | Every app had its own controls; `user/look` is only a start of a toolkit | ROADMAP priority 5 | v0.3 |
 | K16 | ~~Block devices have no reference count: `block_find`/`block_list` hand out bare pointers, safe only while the caller holds the storage lock or a claim~~ **Fixed in v0.2.1:** `block_get`/`block_get_all` take a reference, `block_put`/`block_put_all` give it back (`block_hold` adds one, `block_exists` checks a name); a partition's reference also counts on its disk. `block_unregister` takes the disk and its partitions off the list at once, then waits for the count to reach zero before the driver may free it; a partition removed by a rescan while referenced is freed by the last put. `storage_forget` unregisters outside the storage lock. Every caller converted (shell, storage, disk manager, USB disk, tests); KTESTs `block_unregister_waits_for_the_last_reference`, `block_rescan_defers_freeing_a_referenced_partition` | v0.2 audit (storage) | done (v0.2.1) |
@@ -1505,6 +1548,12 @@ confirming.
 | K220 | A signal frame holds the whole XSAVE image: 712 + 320 bytes with AVX, 712 + 2176 with AVX-512, plus up to 63 for alignment - more than SIGNAL_STACK_MIN (2048) on an AVX-512 processor, so an alternate stack of exactly the minimum size can't take a handler's frame there (the program is ended as for "no room"). The Legion (AVX2) is not affected. Raise SIGNAL_STACK_MIN, or report the real minimum through a call, if a program ever runs on AVX-512 with a small alternate stack | K215 | accepted |
 | K221 | XSAVE not yet checked on the Legion (i7-10750H: AVX2, no AVX-512): expect the boot line "CPU: XSAVE on (xsaveopt), state 832 bytes, XCR0 0x7, AVX AVX2; 1024 bytes per program thread", `hw` showing "Vectors: SSE, AVX, AVX2 (xsaveopt, 832-byte state, 1024 bytes a thread)", and no "damaged FPU image" warnings; the safe entry can add `noxsave` if a hang points at it | K215 | Legion confirmation pending |
 | K222 | The leak checks (`mm/leakcheck`) count only what a program that lives through the measurement can change on its own: the pages of page caches in use (`cache_pages`, leakcheck.h point 6, added after the fuzz test failed with 4 processors: accountk brought back a code page that reclaim had taken from it) are left out of the heap and page counts, and the heap's slab pages count as in use (point 7: the records live objects are counted one by one), so a page lost inside a cache that stays in use shows only in the page-cache tests (`memory_test.c`). Probably still not counted (not confirmed): a USER page table that reclaim frees when it unmaps the last page of a 2 MiB range of a live program (`vmm_unmap_if`) and that comes back only when the program touches it again - seen once in five 4-processor runs of `running_out_of_ram_at_first_touch_ends_only_that_program` (one page more free, heap equal - what a freed table would give; that test reclaims every mapped page itself, live programs' included). A per-space table count would let the snapshot count live programs' tables as in use | Fuzz SMP | open |
+| K223 | An installed app's whole folder is hashed at every start of its program (a 512 MiB app: seconds on a USB stick). Fine for small apps; cache the verdict per (inode, change count) while the volume stays attached, or hash files lazily as they are read (a Merkle tree, as fs-verity), if big apps come | items 2-6 | open |
+| K224 | The list holds at most 32 apps (the security store's 8 KiB file limit); `install` refuses the 33rd. Raise the store's limit or split the list if it is ever reached | items 2-6 | accepted |
+| K225 | The hash rule covers what the kernel reads through the file system. Someone with the stick and the vault's key (root's password or the recovery key) can change the app and the list together, offline: the list is not signed. Sign the list with a key held in the TPM, or with the owner's key, later (item 4: "maybe later") | items 2-6 | accepted |
+| K226 | A refused app says "install it again" and which part changed only for the first difference found; there is no tool that lists every changed file | items 2-6 | open |
+| K227 | Data files an app reads at run time (its own pictures, `message.txt`) are covered only at the program's start: a file changed after the app started is read changed (it is root's and read-only, so only root or an offline edit can) | items 2-6 | accepted |
+| K228 | Files' *Install* opens a Terminal running `sudo install "FILE"` rather than a window of its own; a path with a double quote or a control character can't be installed this way (Terminal refuses it; `install` at the console still works) | items 2-6 | open |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

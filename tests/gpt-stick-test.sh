@@ -42,6 +42,10 @@
 #     (BIOS pc, console): the file is there, and a second one is written;
 #     again (BIOS q35, desktop): it starts, nothing is offered; again (UEFI
 #     pc, console): the second file is there;
+#   - an app (a copy of /bin/hello with an app.conf, packed on the stick
+#     with `kondensar pack`) is installed by root and runs; started again,
+#     it still runs; changed behind the list's back (its app.conf), it is
+#     refused from the next start on, and `apps` says to install it again;
 #   - after all those starts, the boot area and the other disks are still
 #     byte for byte as they were.
 # Screens are saved as build/gpt-stick-test/keep-*.ppm (and .png with
@@ -490,6 +494,108 @@ elif c=$(crashed "$W/keep8.log"); then v="FAIL: $c"
 elif g=$(gated "$W/keep8.log") && [ -n "$g" ]; then v="FAIL: $g"
 fi
 verdict keep-read-2 "$v"
+
+# K9: an app installed into the kept files (PLAN.md "After Stage F",
+# items 2-6): packed on the stick from a copy of /bin/hello, installed by
+# root, run; started again (BIOS, q35, console), it still runs.
+cat > "$W/keep9.steps" <<'EOF'
+menu
+key down
+key ret
+expect Kovalen login:
+sleep 2
+type root
+expect Password:
+type secret12
+expect @kovalen:
+sleep 2
+type mkdir /home/root/tiny
+expect @kovalen:
+type cp /bin/hello /home/root/tiny/tiny
+expect @kovalen:
+type echo name=tiny > /home/root/tiny/app.conf
+expect @kovalen:
+type echo version=1 >> /home/root/tiny/app.conf
+expect @kovalen:
+type echo program=tiny >> /home/root/tiny/app.conf
+expect @kovalen:
+type kondensar pack /home/root/tiny /home/root/tiny.kapp
+expect packed tiny 1 into
+type install /home/root/tiny.kapp --yes
+expect tiny 1 installed.
+type run tiny from-the-stick
+expect "from-the-stick"
+type sync
+expect @kovalen:
+sleep 3
+EOF
+IMG="$W/keep.img" why=$(boot keep9 uefi pc "$W/keep9.steps")
+v=PASS
+if [ -n "$why" ]; then v="FAIL: $why"
+elif c=$(crashed "$W/keep9.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep9.log") && [ -n "$g" ]; then v="FAIL: $g"
+fi
+verdict app-install "$v"
+
+# K10: started again, the app runs; then changed behind the list's back
+# (root makes its app.conf writable and adds a line - what an edit of the
+# partition offline would do: it is encrypted, so the host can't): from
+# the next start it is refused, with "install it again".
+cat > "$W/keep10.steps" <<'EOF'
+menu
+key down
+key ret
+expect Kovalen login:
+sleep 2
+type root
+expect Password:
+type secret12
+expect @kovalen:
+sleep 2
+type run tiny after-a-restart
+expect "after-a-restart"
+type chmod 644 /InstalledApps/tiny/app.conf
+expect @kovalen:
+type echo description=changed >> /InstalledApps/tiny/app.conf
+expect @kovalen:
+type sync
+expect @kovalen:
+sleep 3
+EOF
+IMG="$W/keep.img" why=$(boot keep10 bios q35 "$W/keep10.steps")
+v=PASS
+if [ -n "$why" ]; then v="FAIL: $why"
+elif c=$(crashed "$W/keep10.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep10.log") && [ -n "$g" ]; then v="FAIL: $g"
+fi
+verdict app-kept "$v"
+
+cat > "$W/keep11.steps" <<'EOF'
+menu
+key down
+key ret
+expect Kovalen login:
+sleep 2
+type root
+expect Password:
+type secret12
+expect @kovalen:
+sleep 2
+type run tiny
+expect has changed since it was installed
+type apps
+expect install it again
+sleep 2
+EOF
+IMG="$W/keep.img" why=$(boot keep11 uefi q35 "$W/keep11.steps")
+v=PASS
+if [ -n "$why" ]; then v="FAIL: $why"
+elif c=$(crashed "$W/keep11.log"); then v="FAIL: $c"
+elif g=$(gated "$W/keep11.log") && [ -n "$g" ]; then v="FAIL: $g"
+elif grep -q "Hello from user mode" <<<"$(text "$W/keep11.log")"; then
+    v="FAIL: the changed app ran"
+fi
+verdict app-changed-refused "$v"
 
 # After every start: the boot area and the other disks as they were.
 v=PASS

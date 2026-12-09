@@ -43,6 +43,7 @@
  * tools (both in PLAN.md's debt register, K53).
  */
 #include "security/security.h"
+#include "security/apps.h"
 #include "fs/vfs.h"
 #include "proc/process.h"
 #include "sched/thread.h"
@@ -355,6 +356,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     }
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
+    apps_load_store();                  /* the installed apps (apps.c) */
 }
 
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder)

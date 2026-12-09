@@ -936,6 +936,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    apps_catalog_init();                /* the built-in and installed apps */
     int err = start_up();
     if (err < 0)
         return 1;

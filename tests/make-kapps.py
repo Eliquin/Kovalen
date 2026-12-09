@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""make-kapps.py - the sample app and hostile packages for the install tests.
+
+    make-kapps.py OUT_DIR PROGRAM APP_DIR ICON
+
+PROGRAM is the sample app's built program (build/apps/hello-window/
+hello-window), APP_DIR its source folder (apps/hello-window: app.conf,
+message.txt), ICON the picture to put in as icon.bmp. Writes into OUT_DIR:
+
+    hello-window.kapp      the app, version 1.0          (installs)
+    hello-window-2.kapp    the same app, version 2.0      (an update)
+    bad-*.kapp             packages `install` must refuse, each for one
+                           reason (the name says which), writing nothing
+
+A .kapp is a zip of the app's folder with its files at the top
+(user/programs/kondensar/install.c). The entries are written in a fixed
+order with fixed dates, so the files are the same at every build.
+"""
+import io
+import os
+import sys
+import tarfile
+import warnings
+import zipfile
+
+# bad-twice.kapp holds a name twice on purpose.
+warnings.filterwarnings("ignore", "Duplicate name")
+
+DATE = (2026, 12, 1, 12, 0, 0)
+
+
+def entry(name, mode=0o100644):
+    info = zipfile.ZipInfo(name, DATE)
+    info.external_attr = mode << 16
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3          # Unix: the mode bits mean what they say
+    return info
+
+
+def write(path, files):
+    """files: a list of (name, bytes, mode) - written as given."""
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data, mode in files:
+            if name.endswith("/"):
+                info = entry(name, 0o40755)
+                info.compress_type = zipfile.ZIP_STORED
+                z.writestr(info, b"")
+            else:
+                z.writestr(entry(name, mode), data)
+
+
+def conf(version="1.0", extra="", name="hello-window", program="hello-window"):
+    return ("# hello-window: the sample installed app\n"
+            "name = %s\nversion = %s\nprogram = %s\ntitle = Hello Window\n"
+            "icon = icon.bmp\n"
+            "description = A tiny window from an installed app\n%s"
+            % (name, version, program, extra)).encode()
+
+
+def main():
+    out, program_path, app_dir, icon_path = sys.argv[1:5]
+    os.makedirs(out, exist_ok=True)
+    program = open(program_path, "rb").read()
+    icon = open(icon_path, "rb").read()
+    message = open(os.path.join(app_dir, "message.txt"), "rb").read()
+
+    def app(version="1.0", **kw):
+        return [("app.conf", conf(version, **kw), 0o100644),
+                ("hello-window", program, 0o100755),
+                ("icon.bmp", icon, 0o100644),
+                ("data/", b"", 0),
+                ("data/message.txt", message, 0o100644),
+                ("message.txt", message, 0o100644)]
+
+    write(os.path.join(out, "hello-window.kapp"), app())
+    write(os.path.join(out, "hello-window-2.kapp"), app("2.0"))
+
+    bad = {
+        # Names that would land outside the app's folder.
+        "slip": app() + [("../evil.txt", b"x", 0o100644)],
+        "absolute": app() + [("/tmp/evil.txt", b"x", 0o100644)],
+        "backslash": app() + [("..\\evil.txt", b"x", 0o100644)],
+        # A link (to anything) is never part of an app.
+        "link": app() + [("link", b"/bin/hello", 0o120777)],
+        # app.conf: missing, damaged, naming a missing program, a bad name,
+        # a system program's name.
+        "noconf": app()[1:],
+        "conf": [("app.conf", conf(extra="colour = red\n"), 0o100644)] + app()[1:],
+        "noprogram": [("app.conf", conf(program="missing"), 0o100644)] + app()[1:],
+        "badname": [("app.conf", conf(name="Hello Window"), 0o100644)] + app()[1:],
+        "sysname": [("app.conf", conf(name="hello", program="hello-window"), 0o100644)]
+                   + app()[1:],
+        # The same name twice: which one would be installed?
+        "twice": app() + [("message.txt", b"the other one\n", 0o100644)],
+        # A zip bomb: 24 MiB of zeros, deflated more than 1000 to 1.
+        "bomb": app() + [("zeros.bin", bytes(24 << 20), 0o100644)],
+    }
+    for reason, files in bad.items():
+        write(os.path.join(out, "bad-%s.kapp" % reason), files)
+
+    # A damaged package: one byte of the program's data changed (its
+    # CRC-32 no longer agrees).
+    data = bytearray(open(os.path.join(out, "hello-window.kapp"), "rb").read())
+    at = data.find(b"hello-window", data.find(b"PK\x03\x04", 1)) + 200
+    data[at] ^= 0xFF
+    open(os.path.join(out, "bad-crc.kapp"), "wb").write(data)
+
+    # Not a zip: a tar of the same files named .kapp.
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        for name, content, mode in app():
+            if name.endswith("/"):
+                continue
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mtime = 1796000000
+            info.mode = mode & 0o777
+            t.addfile(info, io.BytesIO(content))
+    open(os.path.join(out, "bad-tar.kapp"), "wb").write(buffer.getvalue())
+
+    with open(os.path.join(out, "names.txt"), "w") as f:
+        for name in sorted(os.listdir(out)):
+            if name.endswith(".kapp"):
+                f.write(name + "\n")
+
+
+if __name__ == "__main__":
+    main()

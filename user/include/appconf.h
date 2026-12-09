@@ -1,0 +1,60 @@
+/*
+ * appconf.h - app.conf, the one file every installed app has at the top
+ * of its folder (/InstalledApps/NAME/app.conf; PLAN.md "After Stage F",
+ * item 2). It says what the app is called and which file is its program:
+ *
+ *   # Comments: whole lines starting with '#'.
+ *   name        = hello-window       the folder's name (required): 1-32
+ *                                    of a-z 0-9 - _, starting with a
+ *                                    letter or digit
+ *   version     = 1.0                (required) 1-32 printable characters
+ *   program     = hello-window       (required) its path in the folder:
+ *                                    parts of A-Z a-z 0-9 . _ -, not
+ *                                    starting with '.', at most 4 parts
+ *   title       = Hello Window       what menus show (optional; the name)
+ *   icon        = icon.png           (optional) a .bmp or .png in the folder
+ *   description = Says hello in a window      (optional, <= 200 bytes)
+ *
+ * The look of the settings files (settings.h: `key = value`, a value may
+ * be in double quotes with \" and \\), but STRICT, as the list of
+ * installed apps is: an unknown key, a key twice, a line that is not
+ * `key = value`, a control character, a '\r', a missing required key, a
+ * file over APPCONF_MAX bytes - the whole file is refused, with the line
+ * and the reason in `why`. What a package says is checked before anything
+ * of it is unpacked (user/programs/kondensar/install.c), and again by
+ * whoever reads it later (the desktop's app list).
+ *
+ * Pure C, no system calls: the host fuzzer builds it as it is
+ * (tools/fuzz/net/fuzz_appconf.c).
+ */
+#ifndef APPCONF_H
+#define APPCONF_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#define APPCONF_MAX          4096
+#define APPCONF_NAME_MAX     32
+#define APPCONF_VERSION_MAX  32
+#define APPCONF_PROGRAM_MAX  127
+#define APPCONF_TITLE_MAX    48
+#define APPCONF_ICON_MAX     127
+#define APPCONF_DESC_MAX     200
+
+struct appconf {
+    char name[APPCONF_NAME_MAX + 1];
+    char version[APPCONF_VERSION_MAX + 1];
+    char program[APPCONF_PROGRAM_MAX + 1];
+    char title[APPCONF_TITLE_MAX + 1];          /* the name if not given */
+    char icon[APPCONF_ICON_MAX + 1];            /* "" if none            */
+    char description[APPCONF_DESC_MAX + 1];
+};
+
+/* 0, or -1 with `why` (may be NULL) saying which line and why. */
+int  appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
+                   size_t why_size);
+/* The rules for the fields, as the kernel's (security/apps_list.c). */
+bool appconf_name_ok(const char *name);
+bool appconf_path_ok(const char *path);
+
+#endif

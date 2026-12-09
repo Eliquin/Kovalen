@@ -37,6 +37,27 @@
  *                        kernel records WHO wrote it (account, program,
  *                        pid), so nobody can pass for the kernel; at
  *                        most SECURITY_REPORTS_PER_SECOND in all
+ *
+ * INSTALLED APPS (src/security/apps.h: the list, the hash rule, what a
+ * power cut leaves; the installer is `install`, user/programs/kondensar)
+ *   SECURITY_APP_BEGIN   (const char *name, char *staging_out)  root
+ *                        -> 0 and a new hidden folder (FILE_PATH_MAX) in
+ *                        /InstalledApps to unpack the app into; -ENODEV:
+ *                        no persistent partition (files not kept on the
+ *                        stick), -EEXIST: the name of a /bin program
+ *   SECURITY_APP_COMMIT  (const char *name, const char *staging,
+ *                         const char *program)                  root
+ *                        -> 0: the folder is the app NAME now (made
+ *                        root's and read-only, every file hashed into the
+ *                        list, renamed into place in one step); else it
+ *                        is gone (-EINVAL: a link or a bad name in it,
+ *                        -ENOENT: no such program, -ENOSPC: APPS_MAX)
+ *   SECURITY_APP_ABORT   (const char *staging)                  root
+ *   SECURITY_APP_REMOVE  (const char *name)                     root
+ *                        the app and its list entry go (not its data)
+ *   SECURITY_APP_LIST    (struct security_app *out, size_t max) anyone
+ *                        -> how many apps are installed; -ENODEV: no
+ *                        persistent partition
  *   SECURITY_SERVICE_WAIT (struct security_request *out,
  *                          uint64_t timeout_ms)   the protected service only
  *                        -> 1 with a request in *out, 0 = timed out
@@ -60,6 +81,11 @@
 #define SECURITY_CHECK_EXEC     4u
 #define SECURITY_EVENTS         5u
 #define SECURITY_REPORT         6u
+#define SECURITY_APP_BEGIN      7u
+#define SECURITY_APP_COMMIT     8u
+#define SECURITY_APP_ABORT      9u
+#define SECURITY_APP_REMOVE     10u
+#define SECURITY_APP_LIST       11u
 #define SECURITY_SERVICE_WAIT   16u
 #define SECURITY_SERVICE_DONE   17u
 
@@ -85,6 +111,15 @@ struct security_place {
                                      * this was kept - matched by name) */
 };
 _Static_assert(sizeof(struct security_place) == 280, "struct security_place is ABI");
+
+/* SECURITY_APP_LIST. */
+struct security_app {
+    char name[40];                  /* the folder in /InstalledApps     */
+    char gen[24];                   /* which install (16 hex digits)    */
+    char program[128];              /* its program, inside the folder   */
+    char path[FILE_PATH_MAX];       /* "/InstalledApps/NAME"            */
+};
+_Static_assert(sizeof(struct security_app) == 448, "struct security_app is ABI");
 
 /* SECURITY_STATUS. */
 #define SECURITY_STATUS_SERVICE_RUNNING  (1u << 0)  /* securityk is up       */

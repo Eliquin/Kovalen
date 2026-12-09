@@ -121,7 +121,7 @@ const struct icon *icon_get(const char *name);
 
 /* A program the desktop knows how to start (apps.c). */
 struct app {
-    const char *program;                /* in /bin                         */
+    const char *program;                /* in /bin, or an installed app's name */
     const char *name;                   /* shown to the user               */
     const char *description;            /* the Start menu's tooltip        */
     const char *icon;
@@ -130,8 +130,16 @@ struct app {
     void      (*internal)(void);        /* desktop's own window, not a program */
 };
 
-extern const struct app apps[];
-extern const int app_count;
+/* The catalog: the built-in apps, then the installed ones (/InstalledApps,
+ * from each one's app.conf; apps.c). An installed app's `program` is its
+ * name (spawn finds it) and its icon "@NAME" (its own picture). */
+#define APPS_CATALOG_MAX 64
+extern struct app apps[];
+extern int app_count;
+/* Build it (main, before anything else uses it). */
+void apps_catalog_init(void);
+/* Look at the installed apps again; true if the catalog changed. */
+bool apps_refresh_installed(void);
 
 /* Pinned apps and the launcher's stacks (stacks.c), saved per user. */
 #define STACK_MAX       8

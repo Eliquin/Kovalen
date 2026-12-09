@@ -163,6 +163,13 @@ static bool ends_with_nocase(const char *name, const char *suffix)
     return true;
 }
 
+/* An app package: "NAME.kapp", spelled so (`install` wants it so). */
+bool name_is_app_package(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 5 && strcmp(name + n - 5, ".kapp") == 0;
+}
+
 bool name_is_archive(const char *name)
 {
     /* ".tar.gz" ends in ".gz" too. */
@@ -178,6 +185,8 @@ unsigned archive_actions(const char *const *names, const bool *folders, size_t c
     unsigned actions = ARCHIVE_COMPRESS;
     if (count == 1 && !folders[0] && name_is_archive(names[0]))
         actions |= ARCHIVE_EXTRACT;
+    if (count == 1 && !folders[0] && name_is_app_package(names[0]))
+        actions |= ARCHIVE_INSTALL;
     return actions;
 }
 

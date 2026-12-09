@@ -7,6 +7,7 @@
  *   kondensar create  ARCHIVE FILE-OR-FOLDER...
  *   kondensar add     ARCHIVE FILE-OR-FOLDER...
  *   kondensar help [COMMAND]
+ *   kondensar install|uninstall|apps|pack ...   installed apps (install.c)
  *
  * Everything is done by the Kondensar library (user/include/kondensar.h);
  * this file reads the command line, prints progress lines ("extract  42%
@@ -21,6 +22,7 @@
 #include "kovalen.h"
 #include "kondensar.h"
 #include "lib/time.h"
+#include "kapp.h"
 
 #define EXIT_USAGE 2
 
@@ -35,6 +37,12 @@ static const char *const help_general =
     "  kondensar create ARCHIVE FILE-OR-FOLDER...\n"
     "  kondensar add ARCHIVE FILE-OR-FOLDER...   (zip, tar, tar.gz)\n"
     "  kondensar help COMMAND              that command's options\n"
+    "\n"
+    "Apps (one file each, NAME.kapp - a zip of the app's folder):\n"
+    "  kondensar install FILE.kapp [--yes]  root: install or update it ('install')\n"
+    "  kondensar uninstall NAME [--delete-data] [--yes]   root ('uninstall')\n"
+    "  kondensar apps                       the installed apps ('apps')\n"
+    "  kondensar pack FOLDER [FILE.kapp]    an app's folder into one file\n"
     "\n"
     "The format is told by the archive's content (by its name when creating:\n"
     ".zip, .tar, .tar.gz or .tgz, .gz). Esc or Ctrl+C cancels; nothing half\n"
@@ -654,6 +662,10 @@ int main(int argc, char **argv)
     if (strcmp(command, "help") == 0 || strcmp(command, "-h") == 0 ||
         strcmp(command, "--help") == 0)
         return help(argc > 2 ? argv[2] : NULL);
+    /* Apps (install.c): the shell's install, uninstall and apps. */
+    if (strcmp(command, "install") == 0 || strcmp(command, "uninstall") == 0 ||
+        strcmp(command, "apps") == 0 || strcmp(command, "pack") == 0)
+        return kapp_main(argc, argv);
     bool known = strcmp(command, "list") == 0 || strcmp(command, "l") == 0 ||
                  strcmp(command, "test") == 0 || strcmp(command, "t") == 0 ||
                  strcmp(command, "extract") == 0 || strcmp(command, "x") == 0 ||

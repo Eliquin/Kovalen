@@ -10,9 +10,13 @@
  *                      nobody else (owner_ok; a USB stick allowed with
  *                      --removable excepted).
  * Nothing else: not /tmp, not a home folder, not a USB stick, not another
- * disk, not the system disk outside an allowed place. (Programs are boot
- * modules today, debt K13; when installation comes in v0.3, its folder
- * becomes a built-in trusted place that only root can write.)
+ * disk, not the system disk outside an allowed place.
+ *   /InstalledApps     the installed apps (apps.c): a program there runs
+ *                      only if it is an app's program and the app's every
+ *                      file hashes to what the list of installed apps
+ *                      says - checked on the open file below, after
+ *                      writing to it is denied. An allowed place can't
+ *                      take that check away.
  *
  * WHY THE CHECK IS ON THE OPEN FILE
  * exec_policy_open_image() opens the program once and asks THAT open file
@@ -44,6 +48,7 @@
  * trying in a loop can't drown the log; the rest are counted.
  */
 #include "security/security.h"
+#include "security/apps.h"
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "proc/process.h"
@@ -120,6 +125,7 @@ enum trust {
     TRUST_BIN,          /* the boot image                                */
     TRUST_PLACE,        /* an allowed place: the file must also be root's */
     TRUST_REMOVABLE,    /* an allowed USB stick (root accepted the risk) */
+    TRUST_APP,          /* /InstalledApps: the hash rule (apps.c) decides */
 };
 
 /* The verdict for a program at `path` (normalised) on file system `fs`. */
@@ -158,12 +164,12 @@ static enum trust trusted(const char *path, const struct filesystem *fs)
  */
 static bool owner_ok(enum trust verdict, const struct file_info *info)
 {
-    if (verdict != TRUST_PLACE)
+    if (verdict != TRUST_PLACE && verdict != TRUST_APP)
         return verdict != TRUST_NONE;
     return info->uid == UID_ROOT && (info->mode & 022) == 0;
 }
 
-static void log_refusal(const char *path, const struct filesystem *fs)
+static void log_refusal_why(const char *path, const struct filesystem *fs, const char *why)
 {
     __atomic_add_fetch(&refused_total, 1, __ATOMIC_RELAXED);
     uint64_t second = timer_uptime_ms() / 1000;
@@ -180,9 +186,29 @@ static void log_refusal(const char *path, const struct filesystem *fs)
     device_of(fs, device);
     struct process *me = process_current();
     struct cred who = cred_current();
+    if (why != NULL) {
+        security_event(SECURITY_EVENT_EXEC_REFUSED, who.uid, me != NULL ? process_pid(me) : 0,
+                       me != NULL ? me->name : thread_current_name(), "%s", why);
+        klog_warn("Security: %s refused: %s", path, why);
+        return;
+    }
     security_event(SECURITY_EVENT_EXEC_REFUSED, who.uid, me != NULL ? process_pid(me) : 0,
                    me != NULL ? me->name : thread_current_name(), "%s (%s%s%s) is not in a "
                    "trusted place", path, fs->type, device[0] ? " on " : "", device);
+}
+
+static void log_refusal(const char *path, const struct filesystem *fs)
+{
+    log_refusal_why(path, fs, NULL);
+}
+
+/* The verdict for an open program file: the hash rule's place first
+ * (an allowed place around /InstalledApps can't skip the hash). */
+static enum trust trusted_file(const struct vfs_file *file)
+{
+    if (apps_in_place(file))
+        return TRUST_APP;
+    return trusted(file->path, file->fs);
 }
 
 int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
@@ -195,7 +221,7 @@ int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file 
     /* Where the file really is, links resolved (see SYMBOLIC LINKS). */
     const char *real = file->path;
     bool open = exec_policy_open();
-    enum trust verdict = open ? TRUST_BIN : trusted(real, file->fs);
+    enum trust verdict = open ? TRUST_BIN : trusted_file(file);
     if (verdict == TRUST_NONE) {
         log_refusal(real, file->fs);
         vfs_close(file);
@@ -221,6 +247,15 @@ int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file 
         err = vfs_fstat(file, &info);
         if (err == 0 && info.size > max_size)
             err = -EFBIG;
+        /* An installed app: its bytes are hashed through this very file,
+         * writing to it denied already - what is hashed is what is mapped
+         * (apps.c, THE HASH RULE). */
+        if (err == 0 && verdict == TRUST_APP) {
+            char why[160];
+            err = apps_check_image(file, why, sizeof why);
+            if (err == -EUNTRUSTED)
+                log_refusal_why(real, file->fs, why);
+        }
         if (err < 0)
             vfs_allow_write(file);
     }
@@ -250,12 +285,14 @@ int exec_policy_check(const char *path)
     if (err < 0)
         return err;
     if (!exec_policy_open()) {
-        enum trust verdict = trusted(file->path, file->fs);
+        enum trust verdict = trusted_file(file);
         struct file_info info;
         if (verdict == TRUST_NONE)
             err = -EUNTRUSTED;
         else if ((err = vfs_fstat(file, &info)) == 0 && !owner_ok(verdict, &info))
             err = -EUNTRUSTED;
+        else if (err == 0 && verdict == TRUST_APP)
+            err = apps_check_image(file, NULL, 0);
     }
     vfs_close(file);
     return err;

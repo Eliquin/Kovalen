@@ -156,6 +156,17 @@ PY
                 "::/Kovalen/kz/$(basename "$f")"
         done
     fi
+    # The sample app and the hostile packages (tests/make-kapps.py) in
+    # Kovalen/kapp, for the install tests (src/proc/kondensar_test.c).
+    if [ -f build/kapps/.made ]; then
+        MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
+            2>/dev/null || true
+        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen/kapp
+        for f in build/kapps/*.kapp build/kapps/names.txt; do
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" "$f" \
+                "::/Kovalen/kapp/$(basename "$f")"
+        done
+    fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
                 -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)
     HAVE_HOST_DISK=1

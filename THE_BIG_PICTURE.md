@@ -595,7 +595,7 @@ Desktop:
 - Installing to a disk.
   <sub>⬜ Not planned yet. ext4, which it needs, is done; the Windows NVMe stays read-only.</sub>
 - Installing apps.
-  <sub>⬜ Planned (PLAN.md): one self-contained folder per app in `/InstalledApps`, installed by root only, every file hashed and checked before it runs. Its place is ready: the boot stick's own partition keeps files across boots (K171, checked on the Legion).</sub>
+  <sub>✅ `install NAME.kapp` (root only, confirmed) puts one self-contained folder per app in `/InstalledApps`, on the boot stick's kept-files partition; the folder's hash goes into root's list in the security store, and the kernel checks it at every start of the app's program, through the very file it runs - a changed or added file and it is refused ("install it again"). Updates and `uninstall` the same way, safe against a power cut; found by `run NAME`, the Start menu and *Install* in Files. Not signed with the owner's key yet (K225).</sub>
 - Updating the system.
   <sub>⬜ Today: write a new ISO to the stick.</sub>
 - Signed updates.

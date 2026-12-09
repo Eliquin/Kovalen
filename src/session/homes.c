@@ -15,6 +15,7 @@
  */
 #include "fs/logkeep.h"
 #include "security/security.h"
+#include "security/apps.h"
 #include "session/homes.h"
 #include "session/session.h"
 #include "session/vault.h"
@@ -39,6 +40,7 @@ static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
 static bool config_bound;
+static bool apps_bound;                 /* /InstalledApps shows the vault's apps */
 static bool owned;                      /* `disk` keeps owners (ext4: the
                                          * encrypted homes): homes are
                                          * given to their accounts     */
@@ -320,6 +322,40 @@ static int set_up_disk(const char *mount)
     return 0;
 }
 
+/* homes_lock held: the installed apps (security/apps.h) live on the
+ * encrypted homes only - the persistent partition - never on a FAT32
+ * disk nor in RAM. /InstalledApps shows its Kovalen/Apps. */
+static void attach_apps(struct filesystem *fs, const char *mount)
+{
+    char folder[FILE_PATH_MAX];
+    ksnprintf(folder, sizeof folder, "%s/" APPS_DISK_FOLDER, mount);
+    int err = ensure_dir(folder);
+    if (err == 0 && (err = vfs_chown(folder, UID_ROOT, GID_ROOT)) == 0)
+        err = vfs_chmod(folder, 0755);
+    if (err == 0)
+        err = ensure_dir(APPS_PATH);
+    if (err == 0)
+        err = vfs_bind(APPS_PATH, folder);
+    if (err < 0) {
+        klog_warn("Homes: no %s (%s): apps can't be installed", APPS_PATH, error_name(err));
+        return;
+    }
+    apps_bound = true;
+    apps_attach(fs, APPS_PATH);
+}
+
+static void detach_apps(void)
+{
+    apps_detach();
+    if (apps_bound) {
+        int err = vfs_unmount(APPS_PATH);
+        if (err < 0)
+            klog_warn("Homes: %s stays (%s)", APPS_PATH, error_name(err));
+        else
+            apps_bound = false;
+    }
+}
+
 /* homes_lock held, nobody logged in. Put /home on `fs` (mounted at
  * `mount`). */
 static int use_disk(struct filesystem *fs, const char *mount)
@@ -345,6 +381,10 @@ static int use_disk(struct filesystem *fs, const char *mount)
     disk = fs;
     strlcpy(disk_mount, mount, sizeof disk_mount);
     klog_ok("Homes: /home is %s", folder);
+    /* The apps' folder before the store: reading the list finishes an
+     * install a power cut interrupted (security/apps.c). */
+    if (owned && strcmp(mount, VAULT_PATH) == 0)
+        attach_apps(fs, mount);
     /* The security store first (security/store.c): the accounts are
      * saved through it. */
     security_store_attach(fs, mount, SYSTEM_DISK_FOLDER);
@@ -439,6 +479,7 @@ static int leave_locked(void)
             logkeep_attach(disk_mount);
             return err;
         }
+        detach_apps();
         disk = NULL;
         disk_mount[0] = '\0';
         owned = false;
