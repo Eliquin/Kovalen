@@ -573,6 +573,58 @@ home), the desktop's app list is built from the manifests instead of the
 fixed list in `apps.c`, and apps can be installed and removed; developer
 tools move to `/system/tests`.
 
+**The order agreed with the owner (December 2026)** - the platform work
+above, in this order:
+1. **Fonts as files.** The pre-rendered fonts leave the programs (about
+   22,000 generated lines of C arrays) and become checked font files in
+   `/res/fonts`, loaded and validated at run time; one small font stays
+   built in for the secure screen and rescue.
+2. **musl.** musl's interface is kept exactly; the translation from its
+   Linux system calls to ours lives inside the C library and never in the
+   kernel (section 5, "No foreign programs as they are"). Must-haves, not
+   stubs: `pthread` (threads, mutexes, condition variables, TLS),
+   `clock_gettime(CLOCK_MONOTONIC)`, `nanosleep`, `mmap`/`munmap`,
+   aligned allocation, `poll`, files and folders, sockets, `getrandom`.
+   Each gets tests of its own, with threads under stress.
+3. **Rust, cross-compiled.** The stock `x86_64-unknown-linux-musl` standard
+   library, linked on a PC against Kovalen's musl and marked as a Kovalen
+   program; the goal is to run existing Rust programs, not to write
+   Kovalen in Rust. A compiler on Kovalen itself comes much later.
+4. **`wordcraft-cli`** (https://github.com/storytold/wordcraft, MIT/Apache):
+   its pure-Rust document engine as the first real Rust program.
+5. **The shared toolkit.** Widgets with the look of System Monitor,
+   Search and Task Manager (columns, lists, menus, settings windows),
+   replacing the column code repeated in about 20 programs; the apps move
+   over one by one.
+6. **WordCraft's desktop app.** A Kovalen back end for winit, and egui drawn
+   on the processor (no wgpu); the Linux-only extras (D-Bus, X11, the
+   updater) left out.
+7. The shell as a user program: postponed by the owner ("leave it as is
+   for the moment").
+
+**Groundwork for video playback, laid during the musl port** (owner's
+question, December 2026). Nothing here plays a video yet; it makes sure
+nothing has to be redone when a player comes:
+- **AVX in user programs (kernel).** The kernel saves only the SSE state
+  (`fxsave`) and never sets XCR0, so AVX/AVX2 can't be used by any program.
+  Turn on XSAVE, save and restore the full state per thread, with save
+  areas sized from CPUID; tests that a thread's AVX registers survive
+  switches and signals. Decoders and Rust's SIMD both need it. First,
+  beside the musl work.
+- **Threads and clocks in musl** (step 2's must-haves): decoders split
+  their work across threads.
+- **A frame path for video** in the window protocol: a shared-memory
+  buffer the window manager shows without copying, double buffered, with
+  "show this frame at time T" tied to the display's refresh.
+- **YUV to RGB conversion and scaling** in `user/gfx` (SSE2 now, AVX2 once
+  the kernel allows it).
+- **An audio clock**: the sound interface reports how much is queued and
+  what is playing now, so pictures can follow the sound.
+- Later, after musl: dav1d (AV1), the Opus, Vorbis and FLAC decoders, then
+  FFmpeg's libavcodec, then a media player app. Decoding by the graphics
+  hardware needs a GPU driver and is far off; the processor path doesn't
+  depend on it.
+
 **Kondensar - archives, like KDE's Ark** (track A; owner's request,
 December 2026):
 1. ✅ **The library and the command** (December 2026): `user/lib/kondensar`
@@ -1398,6 +1450,7 @@ confirming.
 | K212 | Threads waiting in a busy processor's queue reach an idle processor (tick stopped) when the busy one's tick kicks it - within a millisecond, as before, not at once; and a processor stuck in the hypervisor is judged by its last tick or the last kick it was sent (balance_pull's STUCK test) | Tickless | accepted |
 | K213 | Tickless idle not yet checked on the Legion: expect the boot line "Timer: tickless idle ...", `power` showing a handful of timer interrupts a second on idle processors and sleeps of tens of milliseconds, deeper C-states' share up; then the discharge rate at idle against the entry "Kovalen (power management off)" (now also `nohz=off`) | Tickless | Legion confirmation pending |
 | K214 | The profiler samples busy processors only; its idle share is the scheduler's measured idle time in 1 ms units (not samples), so `profile` can't say what an idle processor was doing when it woke (always the idle loop) | Tickless | accepted |
+| K215 | No AVX in user programs: the kernel saves only the SSE state (`fxsave`) and never sets XCR0, so a program that uses AVX/AVX2 gets an invalid-opcode fault; video decoders and Rust SIMD need it (see "Groundwork for video playback") | Platform | open |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
