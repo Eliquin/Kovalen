@@ -483,6 +483,20 @@ KTEST(shell_recover_says_when_the_source_or_the_destination_goes)
     KCHECK(same(DST "/ktrec/older.bin", DST "/ktrec/Pictures/beach.jpg"));
     KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
     KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.old"));
+
+    /* The replacement works but the sync after it fails: the new copy
+     * stays in place, the older one is kept beside it as NAME.old, and
+     * the failure is said - never "put back" over the new one. */
+    f = (struct recover_faults){ .sync_error = -EIO };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(same(SRC "/Pictures/beach.jpg", DST "/ktrec/Pictures/beach.jpg"));
+    KCHECK(same(DST "/ktrec/older.bin", DST "/ktrec/Pictures/beach.jpg.old"));
+    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
+    vfs_unlink(DST "/ktrec/Pictures/beach.jpg.old");
     vfs_unlink(DST "/ktrec/older.bin");
 
     /* The destination goes: nothing written into the folder it leaves. */

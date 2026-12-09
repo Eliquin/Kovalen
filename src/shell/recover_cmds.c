@@ -345,8 +345,9 @@ static bool dest_error(int err)
 }
 
 /* NAME.part (checked) in place of NAME: an older NAME is moved to
- * NAME.old first, deleted only once NAME is the new copy, and put back
- * if that fails - so a failed replacement never loses the older copy.
+ * NAME.old first, deleted only once NAME is the new copy and on the disk,
+ * and put back if the rename fails - so a failed replacement never loses
+ * the older copy (if only the sync fails, both stay: NAME and NAME.old).
  * `kind`: what an older NAME may be (a file for a file, a link for a
  * link); anything else there is never touched (-EEXIST). */
 static int put_in_place(const char *part, const char *to, uint32_t kind)
@@ -368,13 +369,19 @@ static int put_in_place(const char *part, const char *to, uint32_t kind)
         err = vfs_rename(to, aside);
     if (err == 0) {
         err = faults.replace_error != 0 ? faults.replace_error : vfs_rename(part, to);
-        /* The new name on the disk before the older copy's space is given
-         * back (FAT frees clusters in a sector written before the
-         * directory's); only when a copy is replaced, so rarely. */
-        if (err == 0 && vfs_sync_path(to) == 0)
-            vfs_unlink(aside);
-        else
+        if (err < 0) {
             vfs_rename(aside, to);          /* the older copy back */
+        } else {
+            /* The new name on the disk before the older copy's space is
+             * given back (FAT frees clusters in a sector written before
+             * the directory's); only when a copy is replaced, so rarely.
+             * If that sync fails, the new copy stays in place (its name
+             * already taken: the older one can't go back) and the older
+             * one stays as NAME.old; the error is the caller's to say. */
+            err = faults.sync_error != 0 ? faults.sync_error : vfs_sync_path(to);
+            if (err == 0)
+                vfs_unlink(aside);
+        }
     }
     kfree(aside);
     return err;
