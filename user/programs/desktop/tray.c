@@ -18,7 +18,10 @@
  *
  * The desktop never runs anything for a tray icon: a click is only a
  * message to the program, which decides what it means (usually: show my
- * window). The pictures come from /res by name, like a window's icon -
+ * window). A program may also give an icon a right-click MENU
+ * (WM_TRAY_MENU: Search's Show, Index now, Settings, Quit): the desktop
+ * draws it - the program may have no window to draw it in - and sends
+ * back only the index of the item chosen (WM_EV_TRAY_MENU). The pictures come from /res by name, like a window's icon -
  * icon_get refuses odd names, so a program can't point it at other
  * files.
  */
@@ -37,6 +40,8 @@ struct tray_item {
     uint32_t            id;
     const struct icon  *icon;
     char                tooltip[WM_TRAY_TIP_MAX];
+    struct wm_tray_menu_item menu[WM_TRAY_MENU_ITEMS];
+    int                 menu_count;
 };
 
 static struct tray_item items[TRAY_MAX];
@@ -137,6 +142,54 @@ static void send_click(const struct tray_item *it, uint32_t button)
     client_send(it->client, &m, sizeof m, -1);
 }
 
+/* The menu being shown: a copy, so a program that changes or loses its
+ * icon meanwhile can't pull the labels from under it. The choice goes to
+ * the program only if it still has that icon. */
+static struct {
+    int64_t pid;
+    uint32_t id;
+    int map[WM_TRAY_MENU_ITEMS];        /* menu row -> the program's item  */
+    char labels[WM_TRAY_MENU_ITEMS][WM_TRAY_LABEL_MAX];
+} shown;
+
+static void menu_chosen(int row, void *unused)
+{
+    (void)unused;
+    if (row < 0 || row >= WM_TRAY_MENU_ITEMS || shown.map[row] < 0)
+        return;
+    struct client *c = client_of(shown.pid);
+    struct tray_item *it = NULL;
+    for (int i = 0; i < TRAY_MAX && c != NULL; i++)
+        if (items[i].used && items[i].client == c && items[i].id == shown.id)
+            it = &items[i];
+    if (it == NULL)
+        return;
+    struct wm_ev_tray_menu m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_EV_TRAY_MENU;
+    m.id = shown.id;
+    m.item = (uint32_t)shown.map[row];
+    client_send(c, &m, sizeof m, -1);
+}
+
+static void open_menu(const struct tray_item *it, int32_t x, int32_t y)
+{
+    struct menu_item list[WM_TRAY_MENU_ITEMS];
+    memset(&shown, 0, sizeof shown);
+    shown.pid = it->client->pid;
+    shown.id = it->id;
+    for (int i = 0; i < it->menu_count; i++) {
+        const struct wm_tray_menu_item *m = &it->menu[i];
+        strlcpy(shown.labels[i], m->label, sizeof shown.labels[i]);
+        bool separator = (m->flags & WM_TRAY_ITEM_SEPARATOR) != 0;
+        list[i].label = separator ? NULL : shown.labels[i];
+        list[i].disabled = (m->flags & WM_TRAY_ITEM_DISABLED) != 0;
+        list[i].bold = (m->flags & WM_TRAY_ITEM_BOLD) != 0;
+        shown.map[i] = separator || list[i].disabled ? -1 : i;
+    }
+    menu_open(x, y, false, list, it->menu_count, menu_chosen, NULL);
+}
+
 static bool tray_pointer(const struct input_event *e)
 {
     int at = item_at(e->x, e->y);
@@ -156,6 +209,13 @@ static bool tray_pointer(const struct input_event *e)
         if (was >= 0 && was == at && items[at].used) {
             uint32_t button = (up & BUTTON_LEFT) ? BUTTON_LEFT
                             : (up & BUTTON_RIGHT) ? BUTTON_RIGHT : BUTTON_MIDDLE;
+            if (button == BUTTON_RIGHT && items[at].menu_count > 0) {
+                /* Its menu, where the click was; the flyout goes. */
+                struct tray_item it = items[at];
+                popup_close();
+                open_menu(&it, e->x, e->y);
+                return true;
+            }
             send_click(&items[at], button);
             popup_close();
             return true;
@@ -253,6 +313,18 @@ void tray_set(struct client *c, const struct wm_tray_set *m)
     it->icon = icon_get(m->icon[0] != '\0' ? m->icon : "app");
     strlcpy(it->tooltip, m->tooltip, sizeof it->tooltip);
     changed();
+}
+
+void tray_set_menu(struct client *c, const struct wm_tray_menu *m)
+{
+    struct tray_item *it = find(c, m->id);
+    if (it == NULL)
+        return;                         /* the icon first */
+    int n = m->count > WM_TRAY_MENU_ITEMS ? WM_TRAY_MENU_ITEMS : (int)m->count;
+    memcpy(it->menu, m->items, sizeof it->menu);
+    for (int i = 0; i < WM_TRAY_MENU_ITEMS; i++)
+        it->menu[i].label[WM_TRAY_LABEL_MAX - 1] = '\0';
+    it->menu_count = n;
 }
 
 void tray_remove(struct client *c, uint32_t id)

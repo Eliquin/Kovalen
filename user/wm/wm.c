@@ -64,6 +64,7 @@ struct wm_window {
     bool               animating;       /* wm_window_animate(true)          */
     bool               rearm;           /* ask for the next frame on the
                                            next wm_wait_event              */
+    uint32_t           cursor;          /* the last WM_SET_CURSOR sent      */
 };
 
 enum mode { NOT_CONNECTED, ON_DESKTOP, STANDALONE };
@@ -524,6 +525,25 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_TRAY_MENU: {
+        const struct wm_ev_tray_menu *t = (const struct wm_ev_tray_menu *)data;
+        if (size < (long)sizeof *t || t->id >= WM_TRAY_PER_PROGRAM ||
+            !(wm.tray & (1u << t->id)) || t->item >= WM_TRAY_MENU_ITEMS)
+            break;
+        e.type = WM_EVENT_TRAY_MENU;
+        e.window = NULL;
+        e.tray_id = t->id;
+        e.item = t->item;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_SUMMON:
+        if (size < (long)sizeof(struct wm_ev_summon))
+            break;
+        e.type = WM_EVENT_SUMMON;
+        e.window = NULL;
+        push_event(&e);
+        break;
     case WM_EV_PRESENTED:
         if (w != NULL) {
             w->in_flight = false;
@@ -969,6 +989,41 @@ int wm_tray_remove(uint32_t id)
         wm.head = wm.count = 0;
     }
     return err;
+}
+
+int wm_tray_menu(uint32_t id, const struct wm_tray_menu_item *items, size_t count)
+{
+    if (id >= WM_TRAY_PER_PROGRAM || count > WM_TRAY_MENU_ITEMS || (count > 0 && items == NULL))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || !(wm.tray & (1u << id)))
+        return -ENOENT;                 /* set the icon first */
+    struct wm_tray_menu m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_TRAY_MENU;
+    m.id = id;
+    m.count = (uint32_t)count;
+    for (size_t i = 0; i < count; i++) {
+        m.items[i].flags = items[i].flags;
+        copy_text(m.items[i].label, items[i].label, sizeof m.items[i].label);
+    }
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_window_set_cursor(struct wm_window *w, uint32_t cursor)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || w->cursor == cursor)
+        return 0;                       /* standalone: the library draws an arrow */
+    struct wm_set_cursor m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_SET_CURSOR;
+    m.header.window = w->id;
+    m.cursor = cursor;
+    int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err == 0)
+        w->cursor = cursor;
+    return err == -EAGAIN ? 0 : err;
 }
 
 int wm_lock_screen(void)

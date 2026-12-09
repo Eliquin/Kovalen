@@ -271,6 +271,8 @@ static struct window *owned(struct client *c, uint32_t id)
     return w != NULL && w->client == c ? w : NULL;
 }
 
+static void cursor_update(int32_t x, int32_t y);
+
 static void on_message(int64_t pid, void *data, size_t size, int handle)
 {
     const struct wm_header *h = data;
@@ -350,6 +352,24 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             terminate(m->icon, sizeof m->icon);
             terminate(m->tooltip, sizeof m->tooltip);
             tray_set(c, m);
+        }
+        break;
+    }
+    case WM_TRAY_MENU: {
+        struct wm_tray_menu *m = data;
+        if (size == sizeof *m) {
+            for (int i = 0; i < WM_TRAY_MENU_ITEMS; i++)
+                terminate(m->items[i].label, sizeof m->items[i].label);
+            tray_set_menu(c, m);
+        }
+        break;
+    }
+    case WM_SET_CURSOR: {
+        const struct wm_set_cursor *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL) {
+            w->cursor = m->cursor < WM_CURSOR_COUNT ? m->cursor : WM_CURSOR_ARROW;
+            cursor_update(desktop.pointer_x, desktop.pointer_y);    /* at once */
         }
         break;
     }
@@ -454,6 +474,19 @@ static void desktop_menu_chosen(int index, void *context)
     }
 }
 
+/* The pointer's shape at (x, y): arrows on the bar and pop-ups, else
+ * what the window there says. */
+static void cursor_update(int32_t x, int32_t y)
+{
+    if (menu_is_open()) {
+        set_cursor(WM_CURSOR_ARROW, x, y);
+        return;
+    }
+    bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, x, y);
+    bool over_taskbar = gfx_rect_contains(bar_rect(), x, y) && !windows_dragging();
+    set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(x, y), x, y);
+}
+
 static void on_pointer(const struct input_event *e)
 {
     desktop.buttons = e->buttons;
@@ -508,11 +541,8 @@ static void on_pointer(const struct input_event *e)
             menu_open(e->x, e->y, false, items, DM_COUNT, desktop_menu_chosen, NULL);
         }
     }
-cursor:;
-    bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, e->x, e->y);
-    bool over_taskbar = gfx_rect_contains(bar_rect(), e->x, e->y) && !windows_dragging();
-    set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(e->x, e->y), e->x,
-               e->y);
+cursor:
+    cursor_update(e->x, e->y);
 }
 
 static bool is_super(uint16_t key)
@@ -585,6 +615,10 @@ static void on_key(const struct input_event *e)
         return;
     }
     if (menu_layer_key(e))
+        return;
+    /* Ctrl+Space: Search (summon.c). Before the pop-ups, so it works with
+     * the Start menu open too. */
+    if (summon_key(e))
         return;
     if (popup.kind != POPUP_NONE && popup.key != NULL) {
         popup.key(e);

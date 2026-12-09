@@ -714,6 +714,8 @@ static void pump(uint64_t timeout)
         case WM_EVENT_FRAME:   break;          /* never asks for frames */
         case WM_EVENT_WINDOW_LIST: break;      /* nor watches the windows */
         case WM_EVENT_ATTENTION: break;        /* only for the secure screen */
+        case WM_EVENT_TRAY_MENU: break;        /* no tray menus */
+        case WM_EVENT_SUMMON:  break;          /* only Search is summoned */
         case WM_EVENT_FOCUS:   p.focused = e.on; p.dirty = true; break;
         case WM_EVENT_RESIZE:
         case WM_EVENT_VISIBLE: p.dirty = true; break;

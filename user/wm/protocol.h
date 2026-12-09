@@ -59,8 +59,8 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-14, events
- * 101-116. Add new ones at the end of each list, never reuse a number.
+ * up from 1, events from 101. Taken so far: requests 1-16, events
+ * 101-118. Add new ones at the end of each list, never reuse a number.
  */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
@@ -101,6 +101,8 @@ enum wm_request {
     WM_WATCH_WINDOWS,   /* 12: tell us (or stop telling us) of changes      */
     WM_WINDOW_ACTION,   /* 13: activate / minimize / close another window   */
     WM_GET_STATS,       /* 14: the compositor's frame statistics            */
+    WM_TRAY_MENU,       /* 15: the right-click menu of one of our tray icons */
+    WM_SET_CURSOR,      /* 16: the pointer's shape over our window's contents */
 };
 
 struct wm_hello {
@@ -163,6 +165,40 @@ struct wm_tray_remove {
     uint32_t id;
 };
 _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port message");
+
+/* WM_TRAY_MENU: what a RIGHT click on one of our tray icons shows - a
+ * menu the desktop draws (the program may have no window then), up to
+ * WM_TRAY_MENU_ITEMS items. Choosing one sends WM_EV_TRAY_MENU with its
+ * index; a program that set no menu (count 0) gets the right click as
+ * WM_EV_TRAY, as before. Sending it again replaces the menu (a progress
+ * line kept up to date); a menu already open shows what it had. */
+#define WM_TRAY_MENU_ITEMS     6
+#define WM_TRAY_LABEL_MAX      39
+#define WM_TRAY_ITEM_DISABLED  (1u << 0)    /* greyed: a line of information */
+#define WM_TRAY_ITEM_BOLD      (1u << 1)    /* what a left click does         */
+#define WM_TRAY_ITEM_SEPARATOR (1u << 2)    /* a line between groups          */
+struct wm_tray_menu_item {
+    uint8_t flags;                  /* WM_TRAY_ITEM_*                        */
+    char    label[WM_TRAY_LABEL_MAX];
+};
+struct wm_tray_menu {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;                    /* the tray icon (set with WM_TRAY_SET)  */
+    uint32_t count;                 /* 0 .. WM_TRAY_MENU_ITEMS                */
+    struct wm_tray_menu_item items[WM_TRAY_MENU_ITEMS];
+};
+_Static_assert(sizeof(struct wm_tray_menu) <= 256, "a tray menu is one port message");
+
+/* WM_SET_CURSOR: the pointer's shape while it is over the contents of
+ * window `header.window` - a value of enum wm_cursor (user/wm/cursor.h:
+ * 0 arrow, 1 left-right, 2 up-down, 3 and 4 the diagonals, 5 text). A
+ * column's edge in a list shows the left-right arrows. The frame's edges
+ * keep their own shapes; an unknown value is the arrow. */
+struct wm_set_cursor {
+    struct wm_header header;        /* window = one of ours                  */
+    uint32_t cursor;
+    uint32_t reserved;
+};
 
 /*
  * WM_FRAME (a bare wm_header naming one of our windows): "tell me when
@@ -291,6 +327,8 @@ enum wm_event_kind {
     WM_EV_WINDOW_CHANGED,   /* 114: a window we watch changed              */
     WM_EV_ACTION_DONE,      /* 115: the answer to WM_WINDOW_ACTION         */
     WM_EV_STATS,            /* 116: the answer to WM_GET_STATS             */
+    WM_EV_TRAY_MENU,        /* 117: an item of a tray icon's menu was chosen */
+    WM_EV_SUMMON,           /* 118: the person asked for this program      */
 };
 
 struct wm_ev_welcome {
@@ -352,6 +390,26 @@ struct wm_ev_tray {
     struct wm_header header;        /* window = 0                            */
     uint32_t id;                    /* the program's tray id                 */
     uint32_t button;
+};
+
+/* WM_EV_TRAY_MENU: item `item` (an index into what WM_TRAY_MENU sent)
+ * of tray icon `id`'s menu was chosen. */
+struct wm_ev_tray_menu {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;
+    uint32_t item;
+};
+
+/* WM_EV_SUMMON: the person asked for this program with a desktop-wide
+ * shortcut (`reason`): show your window and put the keyboard where they
+ * will type. Only the program the shortcut belongs to gets it - Search,
+ * for Ctrl+Space (user/include/search_prefs.h) - and the desktop has
+ * already raised and focused its window, if it has one. */
+#define WM_SUMMON_SHORTCUT  1u
+struct wm_ev_summon {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t reason;                /* WM_SUMMON_*                           */
+    uint32_t reserved;
 };
 
 /*

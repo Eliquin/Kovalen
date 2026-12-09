@@ -254,6 +254,7 @@ struct window {
                                            frame in which it can be seen   */
     uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
     bool                hung_drawn;     /* "(Not Responding)" is on screen  */
+    uint32_t            cursor;         /* WM_SET_CURSOR: over the contents */
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -608,6 +609,11 @@ void tray_toggle(struct gfx_rect anchor);
 void tray_set(struct client *c, const struct wm_tray_set *m);
 void tray_remove(struct client *c, uint32_t id);
 void tray_client_gone(struct client *c);
+void tray_set_menu(struct client *c, const struct wm_tray_menu *m);
+
+/* Ctrl+Space (summon.c): show Search, or start it (search_prefs.h). True
+ * if the key was the shortcut and was used. */
+bool summon_key(const struct input_event *e);
 
 /* Locking (lock.c): the kernel locks the session and covers the desktop
  * with the secure screen (login --secure). 0 or -errno (also shown). */

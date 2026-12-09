@@ -1077,7 +1077,13 @@ enum wm_cursor windows_cursor(int32_t x, int32_t y)
     if (drag.kind != DRAG_NONE)
         return WM_CURSOR_ARROW;
     struct window *w = window_at(x, y);
-    return w != NULL ? cursor_for(window_part_at(w, x, y)) : WM_CURSOR_ARROW;
+    if (w == NULL)
+        return WM_CURSOR_ARROW;
+    enum frame_part part = window_part_at(w, x, y);
+    /* Over the contents: the shape the program asked for (WM_SET_CURSOR). */
+    if (part == PART_CONTENT && w->client != NULL && w->cursor < WM_CURSOR_COUNT)
+        return (enum wm_cursor)w->cursor;
+    return cursor_for(part);
 }
 
 bool windows_dragging(void)

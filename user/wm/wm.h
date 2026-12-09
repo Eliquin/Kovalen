@@ -87,6 +87,8 @@ enum wm_event_type {
     WM_EVENT_FRAME,         /* a frame callback: draw now (frame)           */
     WM_EVENT_WINDOW_LIST,   /* a watched window changed: change, entry      */
     WM_EVENT_ATTENTION,     /* secure screen only: Ctrl+Alt+Del was pressed */
+    WM_EVENT_TRAY_MENU,     /* a tray icon's menu item was chosen: tray_id, item */
+    WM_EVENT_SUMMON,        /* the person asked for us (Ctrl+Space): show up */
 };
 
 /* WM_EVENT_FRAME: see WM_EV_FRAME in protocol.h. Monotonic nanoseconds. */
@@ -108,6 +110,7 @@ struct wm_event {
     int32_t            width, height;   /* RESIZE                           */
     uint32_t           tray_id;         /* TRAY: which of our icons          */
     uint32_t           button;          /* TRAY: BUTTON_LEFT / RIGHT / MIDDLE */
+    uint32_t           item;            /* TRAY_MENU: which item             */
     struct wm_frame_info frame;         /* FRAME                             */
     uint32_t           change;          /* WINDOW_LIST: WM_CHANGE_*          */
     struct wm_window_entry entry;       /* WINDOW_LIST: the window, now      */
@@ -182,6 +185,16 @@ void wm_set_secure(bool on);
  */
 int wm_tray_set(uint32_t id, const char *icon, const char *tooltip);
 int wm_tray_remove(uint32_t id);
+/* The icon's right-click menu, drawn by the desktop (protocol.h,
+ * WM_TRAY_MENU): up to WM_TRAY_MENU_ITEMS items; the one chosen comes
+ * back as WM_EVENT_TRAY_MENU. Set the icon first. count 0: no menu (the
+ * right click is a WM_EVENT_TRAY again). */
+int wm_tray_menu(uint32_t id, const struct wm_tray_menu_item *items, size_t count);
+
+/* The pointer's shape over the window's contents (enum wm_cursor in
+ * wm/cursor.h): a column edge's left-right arrows, a text field's
+ * I-beam. Sent only when it changes. 0, or -EINVAL. */
+int wm_window_set_cursor(struct wm_window *window, uint32_t cursor);
 
 /*
  * Frame callbacks. wm_window_request_frame: one WM_EVENT_FRAME after the
