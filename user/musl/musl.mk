@@ -1,0 +1,112 @@
+# =============================================================================
+# musl.mk - Kovalen's musl: the C library for ported programs (docs/MUSL.md).
+# Included by the GNUmakefile.
+#
+#   make musl           build/musl/sysroot: lib/libc.a, crt1.o, crti.o,
+#                       crtn.o, include/, and the compiler wrapper's specs
+#   make musl-hello     build/musl/bin/muslhello, the first ported program
+#
+# HOW IT IS BUILT
+# musl 1.2.5's release tarball (tools/fetch_musl.sh, SHA-256 checked) is
+# unpacked into build/musl/src; the files in user/musl/remove.list are
+# taken out and Kovalen's overlay (user/musl/overlay/, the same paths as in
+# musl's tree) is copied over it; then musl's own configure and Makefile
+# build it, out of tree in build/musl/obj. Nothing of musl's source is in
+# the repository. Incremental: an overlay .c file that changes rebuilds
+# its object only; an overlay header or a Kovalen ABI header that changes
+# rebuilds the library (musl's Makefile does not track headers).
+#
+# Programs are built with tools/kovalen-musl-gcc, a gcc wrapper (like
+# musl's own musl-gcc) that compiles against these headers and links
+# statically with this libc and Kovalen's crt1.o - which carries the
+# Kovalen mark (src/abi/program.h) the kernel's loader insists on.
+# =============================================================================
+
+MUSL_VERSION  := 1.2.5
+MUSL_TARBALL  := external/musl-$(MUSL_VERSION).tar.gz
+MUSL_DIR      := build/musl
+MUSL_SRC      := $(MUSL_DIR)/src
+MUSL_OBJ      := $(MUSL_DIR)/obj
+MUSL_SYSROOT  := $(MUSL_DIR)/sysroot
+MUSL_LIBC     := $(MUSL_SYSROOT)/lib/libc.a
+MUSL_SPECS    := $(MUSL_SYSROOT)/lib/kovalen-musl-gcc.specs
+MUSL_CC       := tools/kovalen-musl-gcc
+MUSL_OVERLAY  := $(shell find user/musl/overlay -type f | sort)
+MUSL_OVERLAID := $(patsubst user/musl/overlay/%,$(MUSL_SRC)/%,$(MUSL_OVERLAY))
+MUSL_PATCHES  := $(sort $(wildcard user/musl/patches/*.patch))
+# What every object of the library may depend on without musl's Makefile
+# knowing: the overlay's headers and Kovalen's ABI headers.
+MUSL_HEADERS  := $(filter %.h,$(MUSL_OVERLAY)) $(wildcard src/abi/*.h)
+# -idirafter: Kovalen's src/ comes after all of musl's include folders, so
+# only "abi/..." is found there (by the translation layer, src/kovalen/).
+MUSL_CFLAGS   := -O2 -g -fno-stack-protector -idirafter $(abspath src)
+
+.PHONY: musl musl-hello
+musl: $(MUSL_LIBC) $(MUSL_SPECS)
+
+$(MUSL_TARBALL): tools/fetch_musl.sh
+	tools/fetch_musl.sh
+	@touch $@
+
+# Unpack, patch, take out what the overlay replaces.
+$(MUSL_DIR)/.unpacked: $(MUSL_TARBALL) $(MUSL_PATCHES) user/musl/remove.list user/musl/musl.mk
+	@echo "  MUSL unpack $(MUSL_VERSION)"
+	@mkdir -p $(MUSL_SRC)
+	@tar -xzf $(MUSL_TARBALL) -C $(MUSL_SRC) --strip-components=1
+	@for p in $(MUSL_PATCHES); do patch -s -p1 -d $(MUSL_SRC) < $$p || exit 1; done
+	@grep -v '^#' user/musl/remove.list | while read -r f; do \
+	    [ -z "$$f" ] || rm -f "$(MUSL_SRC)/$$f"; done
+	@touch $@
+
+$(MUSL_SRC)/%: user/musl/overlay/% $(MUSL_DIR)/.unpacked
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(MUSL_OBJ)/config.mak: $(MUSL_DIR)/.unpacked user/musl/musl.mk
+	@echo "  MUSL configure"
+	@mkdir -p $(MUSL_OBJ)
+	@cd $(MUSL_OBJ) && $(abspath $(MUSL_SRC))/configure --prefix=$(abspath $(MUSL_SYSROOT)) \
+	    --disable-shared --enable-static CC=gcc CFLAGS="$(MUSL_CFLAGS)" > configure.log
+
+# A header changed: the objects that may include it are made again.
+$(MUSL_OBJ)/.headers: $(MUSL_HEADERS) $(MUSL_OBJ)/config.mak
+	@if [ -d $(MUSL_OBJ)/obj ]; then \
+	    find $(MUSL_OBJ)/obj $(MUSL_OBJ)/lib -name '*.o' -delete 2>/dev/null; \
+	    find $(MUSL_OBJ)/obj -name '*.lo' -delete 2>/dev/null; true; fi
+	@touch $@
+
+# musl's own Makefile decides what to rebuild; it copies into the sysroot
+# only what changed, so programs relink only then.
+$(MUSL_LIBC): $(MUSL_OVERLAID) $(MUSL_OBJ)/config.mak $(MUSL_OBJ)/.headers FORCE
+	@$(MAKE) -s -C $(MUSL_OBJ) install-libs install-headers > $(MUSL_OBJ)/build.log 2>&1 || \
+	    { tail -30 $(MUSL_OBJ)/build.log; exit 1; }
+	@tools/musl_check_syscalls.sh $(MUSL_SRC)
+
+$(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
+	@mkdir -p $(dir $@)
+	@sysroot=$(abspath $(MUSL_SYSROOT)); { \
+	  echo '%rename cpp_options old_cpp_options'; echo; \
+	  echo '*cpp_options:'; \
+	  echo "-nostdinc -isystem $$sysroot/include -isystem include%s %(old_cpp_options)"; echo; \
+	  echo '*cc1:'; echo "%(cc1_cpu) -nostdinc -isystem $$sysroot/include -isystem include%s"; echo; \
+	  echo '*link_libgcc:'; echo "-L$$sysroot/lib -L .%s"; echo; \
+	  echo '*libgcc:'; echo 'libgcc.a%s %:if-exists(libgcc_eh.a%s)'; echo; \
+	  echo '*startfile:'; echo "$$sysroot/lib/crt1.o $$sysroot/lib/crti.o crtbeginT.o%s"; echo; \
+	  echo '*endfile:'; echo "crtend.o%s $$sysroot/lib/crtn.o"; echo; \
+	  echo '*link:'; echo '-nostdlib -static %{rdynamic:-export-dynamic}'; echo; \
+	  echo '*esp_link:'; echo; echo '*esp_options:'; echo; echo '*esp_cpp_options:'; echo; \
+	} > $@.new && mv -f $@.new $@
+
+# The first ported program: hello world, and what Phase 1 can check.
+build/musl/bin/muslhello: user/musl/tests/muslhello.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -o $@ $<
+musl-hello: build/musl/bin/muslhello
+
+# On the test ISO (GNUmakefile: MUSL_PROGRAMS, test-only), stripped and
+# hashed like every program: build/user/bin/ is where the shipping rules
+# take programs from.
+$(addprefix build/user/bin/,$(MUSL_PROGRAMS)): build/user/bin/%: $(MUSL_DIR)/bin/%
+	@mkdir -p $(dir $@)
+	@cp $< $@

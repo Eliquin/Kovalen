@@ -1,0 +1,11 @@
+# Files of musl 1.2.5 taken out of the build tree before Kovalen's overlay
+# goes on (user/musl/musl.mk). Each executed the `syscall` instruction with
+# a Linux call number; its replacement (a .c file of the same name in
+# user/musl/overlay/, or musl's own generic C file) goes through the
+# translation layer instead. docs/MUSL.md, "Assembly that made system calls".
+src/thread/x86_64/__set_thread_area.s
+src/thread/x86_64/__unmapself.s
+src/thread/x86_64/clone.s
+src/thread/x86_64/syscall_cp.s
+src/signal/x86_64/restore.s
+src/process/x86_64/vfork.s

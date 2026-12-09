@@ -1,0 +1,30 @@
+#!/bin/sh
+# =============================================================================
+# kovalen-musl-gcc - build a C program for Kovalen against Kovalen's musl
+# (docs/MUSL.md). Use it like gcc:
+#
+#   tools/kovalen-musl-gcc -O2 -o hello hello.c
+#   CC=tools/kovalen-musl-gcc ./configure ...      (a port's own build)
+#
+# It is the host's gcc with a specs file (like musl's musl-gcc) that
+# compiles against build/musl/sysroot/include instead of the host's C
+# library, and links statically with build/musl/sysroot/lib/libc.a and
+# Kovalen's crt1.o - which carries the Kovalen mark (src/abi/program.h),
+# without which Kovalen's loader refuses a program. `make musl` builds the
+# sysroot first.
+#
+# Always: -static (Kovalen has no dynamic linker), -no-pie (programs load
+# at their link address), 4 KiB pages (no two segments share a page, as
+# the loader insists), code apart from data (W^X), no executable stack.
+# KOVALEN_MUSL_SYSROOT=<dir> uses another sysroot; KOVALEN_HOST_CC=<cc>
+# another gcc.
+# =============================================================================
+here=$(cd "$(dirname "$0")/.." && pwd)
+sysroot=${KOVALEN_MUSL_SYSROOT:-$here/build/musl/sysroot}
+specs=$sysroot/lib/kovalen-musl-gcc.specs
+if [ ! -f "$specs" ]; then
+    echo "kovalen-musl-gcc: no $specs - run 'make musl' first" >&2
+    exit 1
+fi
+exec "${KOVALEN_HOST_CC:-gcc}" -specs "$specs" -static -no-pie "$@" \
+    -Wl,-z,max-page-size=4096 -Wl,-z,separate-code -Wl,-z,noexecstack

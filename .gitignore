@@ -6,3 +6,4 @@ firmware/
 /shim/
 keys/
 __pycache__/
+external/

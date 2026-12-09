@@ -152,7 +152,10 @@ USER_LIB         := build/user/libkovalen.a
 # a folder of files (user/programs/desktop/*.c) linked together.
 SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
-PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS))
+# Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
+# their own build rules, but shipped and hashed like the rest.
+MUSL_PROGRAMS := muslhello
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -187,7 +190,8 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # files it was given, so an entry with no file costs nothing.
 TEST_ONLY_PROGRAMS := audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
-                      signaltest sockettest syscalltest termtest threadtest wmtest
+                      signaltest sockettest syscalltest termtest threadtest wmtest \
+                      $(MUSL_PROGRAMS)
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
@@ -820,6 +824,8 @@ test-plain test-iommu test-one: build/kapps/.made
 # with the sanitizers. make test runs each target for a few seconds;
 # make fuzz (or make fuzz-net) for minutes.
 include tools/fuzz/net/fuzz.mk
+# --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
+include user/musl/musl.mk
 test: fuzz-net-quick
 
 # A fault before the kernel's interrupt table is reported (K139): the test

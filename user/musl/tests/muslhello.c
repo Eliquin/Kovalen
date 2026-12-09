@@ -1,0 +1,131 @@
+/*
+ * muslhello.c - the first program built with Kovalen's musl (docs/MUSL.md,
+ * Phase 1): plain, unmodified C against the standard library, built with
+ * tools/kovalen-musl-gcc. It prints a greeting and then checks what Phase
+ * 1 promises - the start (arguments, the auxiliary vector, static TLS from
+ * PT_TLS), stdio, malloc, clocks and sleeping, random bytes, uname - and
+ * exits 0 only if all of it holds. The kernel's test
+ * (src/proc/musl_test.c) runs it and reads its exit code and output.
+ */
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(condition)                                                      \
+	do {                                                                  \
+		if (!(condition)) {                                           \
+			fprintf(stderr, "muslhello: FAILED %s (line %d, errno %d)\n", \
+			        #condition, __LINE__, errno);                 \
+			failures++;                                           \
+		}                                                             \
+	} while (0)
+
+/* Static TLS: musl finds its initial image through AT_PHDR's PT_TLS. */
+static __thread int tls_initialised = 42;
+static __thread char tls_zeroed[64];
+
+static long long now_ns(clockid_t clock)
+{
+	struct timespec ts;
+	if (clock_gettime(clock, &ts) != 0)
+		return -1;
+	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+int main(int argc, char **argv)
+{
+	printf("Hello from musl on Kovalen!\n");
+	fflush(stdout);
+
+	CHECK(argc >= 1 && argv[0] != NULL && argv[argc] == NULL);
+	CHECK(getauxval(AT_PAGESZ) == 4096);
+	CHECK(getauxval(AT_RANDOM) != 0);
+	CHECK(getauxval(AT_PHDR) != 0 && getauxval(AT_PHENT) == 56 && getauxval(AT_PHNUM) > 0);
+	CHECK(getauxval(AT_HWCAP) & (1u << 25));        /* SSE: every x86-64 has it */
+	CHECK(sysconf(_SC_PAGESIZE) == 4096);
+
+	CHECK(tls_initialised == 42);
+	tls_initialised++;
+	CHECK(tls_initialised == 43);
+	for (size_t i = 0; i < sizeof tls_zeroed; i++)
+		CHECK(tls_zeroed[i] == 0);
+
+	/* malloc (musl's mallocng, on mmap), small and large. */
+	char *small = malloc(100);
+	char *big = malloc(4 << 20);
+	CHECK(small != NULL && big != NULL);
+	if (small && big) {
+		memset(small, 'a', 100);
+		memset(big, 'b', 4 << 20);
+		CHECK(small[99] == 'a' && big[(4 << 20) - 1] == 'b');
+	}
+	free(small);
+	free(big);
+	void *aligned = aligned_alloc(4096, 8192);
+	CHECK(aligned != NULL && ((uintptr_t)aligned & 4095) == 0);
+	free(aligned);
+	void *map = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(map != MAP_FAILED);
+	if (map != MAP_FAILED) {
+		CHECK(((char *)map)[5000] == 0);
+		CHECK(mprotect(map, 4096, PROT_READ) == 0);
+		CHECK(munmap(map, 3 * 4096) == 0);
+	}
+
+	/* Formatting and maths. */
+	char text[64];
+	snprintf(text, sizeof text, "%d %s %.3f %x", -12, "ok", sqrt(2.0), 255);
+	CHECK(strcmp(text, "-12 ok 1.414 ff") == 0);
+	CHECK(strtod("2.5e3", NULL) == 2500.0);
+
+	/* Clocks and sleeping. */
+	long long t0 = now_ns(CLOCK_MONOTONIC);
+	struct timespec nap = { 0, 20 * 1000 * 1000 };
+	CHECK(nanosleep(&nap, NULL) == 0);
+	long long t1 = now_ns(CLOCK_MONOTONIC);
+	CHECK(t0 > 0 && t1 - t0 >= 20 * 1000 * 1000);
+	CHECK(now_ns(CLOCK_REALTIME) > 1500000000LL * 1000000000LL);   /* after 2017 */
+	CHECK(now_ns(CLOCK_PROCESS_CPUTIME_ID) >= 0);
+	struct timespec res;
+	CHECK(clock_getres(CLOCK_MONOTONIC, &res) == 0 && res.tv_sec == 0 && res.tv_nsec > 0);
+	errno = 0;
+	CHECK(clock_gettime((clockid_t)99, &res) == -1 && errno == EINVAL);
+
+	/* Random bytes: two draws differ. */
+	unsigned char r1[32], r2[32];
+	CHECK(getrandom(r1, sizeof r1, 0) == sizeof r1);
+	CHECK(getrandom(r2, sizeof r2, 0) == sizeof r2);
+	CHECK(memcmp(r1, r2, sizeof r1) != 0);
+
+	struct utsname u;
+	CHECK(uname(&u) == 0 && strcmp(u.sysname, "Kovalen") == 0);
+	CHECK(getpid() > 0);
+	/* "muslhello file": standard output was redirected to a file (the
+	 * kernel's test does both), else it is the console. */
+	int to_file = argc > 1 && strcmp(argv[1], "file") == 0;
+	CHECK(isatty(1) == !to_file);
+	if (to_file)
+		CHECK(lseek(1, 0, SEEK_CUR) > 0);      /* the greeting is in it */
+	errno = 0;
+	CHECK(write(77, "x", 1) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(fork() == -1 && errno == ENOSYS);
+
+	if (failures) {
+		fprintf(stderr, "muslhello: %d checks failed\n", failures);
+		return 1;
+	}
+	printf("muslhello: all checks passed\n");
+	return 0;
+}
