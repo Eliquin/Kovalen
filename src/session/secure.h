@@ -47,5 +47,9 @@ void session_secure_test_attention(void);
 void session_secure_test_lock(void);
 int  session_secure_test_starts(void);
 bool session_secure_test_gave_up(void);
+/* Tests: keep the thread from looking (true; it finishes the look it is
+ * in first) until false - what the interrupt alone does, then the thread,
+ * in an order the test chooses instead of the scheduler. */
+void session_secure_test_pause(bool pause);
 
 #endif

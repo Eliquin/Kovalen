@@ -41,6 +41,7 @@
 #include "sched/thread.h"
 #include "sync/spinlock.h"
 #include "sync/semaphore.h"
+#include "sync/mutex.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
 #include "lib/string.h"
@@ -66,6 +67,9 @@ static bool            attention_hold;  /* Ctrl+Alt+Del held the input      */
 
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
 static bool started;
+/* Held by the thread around each tick(); a test holds it to keep the
+ * thread from looking while it types (session_secure_test_pause). */
+static struct mutex tick_mutex = MUTEX_INIT(tick_mutex, "secure screen tick");
 
 /* Tests: what to start instead of /bin/login --secure. */
 static const char *const *test_argv;
@@ -262,7 +266,9 @@ static int secure_thread(void *unused)
     (void)unused;
     for (;;) {
         semaphore_down_timeout(&wake, POLL_MS);
+        mutex_lock(&tick_mutex);
         tick();
+        mutex_unlock(&tick_mutex);
     }
     return 0;
 }
@@ -418,6 +424,14 @@ void session_secure_test_lock(void)
     spin_unlock_irqrestore(&secure_lock, f);
     set_hold(true);
     semaphore_up(&wake);
+}
+
+void session_secure_test_pause(bool pause)
+{
+    if (pause)
+        mutex_lock(&tick_mutex);
+    else
+        mutex_unlock(&tick_mutex);
 }
 
 int session_secure_test_starts(void)
