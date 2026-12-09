@@ -479,9 +479,9 @@ Desktop:
 - Fan management where supported.
   <sub>⬜ Fans stay under the firmware's control (the safe choice); reading their speed needs AML.</sub>
 - Sleep/suspend.
-  <sub>⬜</sub>
+  <sub>➖ Not planned (owner's decision, December 2026): a sleeping machine keeps the encryption key in memory; closing the lid shuts down instead.</sub>
 - Resume.
-  <sub>⬜</sub>
+  <sub>➖ Not planned, as sleep.</sub>
 - Shutdown and reboot.
   <sub>✅ Clean ACPI power-off and restart, writing every disk first.</sub>
 - Power profiles.
@@ -489,10 +489,12 @@ Desktop:
 - Screen brightness *(added)*.
   <sub>🟡 A software brightness slider; the real backlight needs ACPI or a GPU driver.</sub>
 - The lid *(added)*.
-  <sub>⬜ Needs AML.</sub>
+  <sub>⬜ Needs AML. Closing it shuts Kovalen down cleanly (owner's decision).</sub>
 
 > This is the next big area after the Foundation stage: a laptop OS that
-> only works while plugged in isn't finished.
+> only works while plugged in isn't finished. Order (PLAN.md, "Next
+> steps"): installing apps first, then ACPICA (AML), the battery, AC,
+> lid and backlight, then idle states, frequency and power profiles.
 
 ## L. System diagnostics and reliability
 

@@ -617,9 +617,32 @@ December 2026):
    Notepad's Open), and K169's helper process (the window runs the
    library in its own worker thread).
 
+**Next steps (owner's decisions, December 2026).**
+1. *Finish persistence: installing apps* ("After Stage F", items 2-4):
+   `NAME.kapp` packages (Kondensar's library packs and checks them),
+   `install` by root only, installed in one step, every file hashed and
+   checked before it runs; the Applications menu; removing an app.
+2. *K, power management: an AML interpreter* - ACPICA ported (section
+   7: reuse proven code), the base for everything below.
+3. *What AML gives first:* the battery (charge, time left, charging,
+   wear; a tray icon; a low-battery warning, then save and shut down),
+   the AC adapter, the lid, the real backlight and the brightness keys.
+4. *Using less power:* the CPU's idle states (`_CST`, not just `hlt`),
+   frequency scaling (Intel's HWP) and power profiles (Battery saver /
+   Balanced / Performance). These need a small, reviewed set of MSR
+   writes - asked of the owner before they are allowed. Fans stay under
+   the firmware's control: read only, never driven.
+5. **No sleep and no resume (owner's decision):** closing the lid shuts
+   Kovalen down cleanly (programs asked to save, every disk written, the
+   encrypted homes locked and their key wiped), for security: a sleeping
+   machine keeps the key in memory. Sleep/suspend and resume are ➖ not
+   planned.
+Short debt rounds between the steps; TLS stays in v0.5.
+
 **v0.4 - The laptop** (track H)
 Wi-Fi verified on the real card; the touchpad (I2C-HID); USB hubs;
-power - battery, the lid, sleep (ACPI's AML interpreter); remembering the
+power - battery, the lid (it shuts down; no sleep, owner's decision),
+idle states and frequency (ACPI's AML interpreter); remembering the
 volume; HDMI audio.
 
 **v0.5 - The internet** (tracks K, S, A)
