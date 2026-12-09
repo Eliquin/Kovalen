@@ -49,8 +49,10 @@ set -u
 ISO="${1:?usage: run-tests.sh ISO}"
 LOG="build/test-serial.log"
 # A hang guard, not a time budget: the plain pass (757 tests without KVM)
-# takes about 320 s, so 300 s cut a healthy run off (December 2026).
-TIMEOUT_SECONDS="${TEST_TIMEOUT:-450}"   # TEST_TIMEOUT=600 for slow runs (TEST_SMP=4)
+# takes about 320 s, so 300 s cut a healthy run off (December 2026). With
+# 834 tests a quiet run takes 407 s and one beside busy builds passed 442 s,
+# so 450 s cut it off again: 700 s keeps a hang guard with room to spare.
+TIMEOUT_SECONDS="${TEST_TIMEOUT:-700}"   # TEST_TIMEOUT=900 for slow runs (TEST_SMP=4)
 HOST_DISK="build/test-disk.img"
 SCRATCH_DISK="build/test-scratch.img"
 PART_START=2048                     # sectors: the partition starts at 1 MiB
