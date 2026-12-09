@@ -14,6 +14,7 @@
  */
 #include "test/ktest.h"
 #include "drivers/acpi/aml.h"
+#include "drivers/acpi/battery.h"
 #include "drivers/acpi.h"
 #include "boot/boot_info.h"
 #include "sched/thread.h"
@@ -384,7 +385,13 @@ KTEST(aml_ec_that_never_answers_fails_the_method_not_the_kernel)
 {
     if (aml_off_by_option())
         return;
-    KCHECK_EQ(acpi_ec_test_attach("\\_SB.KEC0", &dead_io), 0);
+    /* The power service must not read the battery through it meanwhile
+     * (each of its reads would wait 500 ms too, and this one with them). */
+    battery_test_hold(true);
+    if (acpi_ec_test_attach("\\_SB.KEC0", &dead_io) != 0) {
+        battery_test_hold(false);
+        KCHECK(false);
+    }
     uint64_t timeouts = acpi_ec_timeouts();
     struct aml_summary before, after;
     acpi_aml_summary(&before);
@@ -393,6 +400,7 @@ KTEST(aml_ec_that_never_answers_fails_the_method_not_the_kernel)
     int result = eval_integer("\\_SB.KAC0._PSR", &v);
     uint64_t took = timer_uptime_ms() - start;
     acpi_ec_test_detach();
+    battery_test_hold(false);
     acpi_aml_summary(&after);
     KCHECK_EQ(result, (uint64_t)-EIO);
     KCHECK(acpi_ec_timeouts() > timeouts);

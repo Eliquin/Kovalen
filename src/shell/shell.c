@@ -46,6 +46,7 @@
 #include "shell/time_cmds.h"
 #include "shell/hw_cmds.h"
 #include "shell/acpi_cmds.h"
+#include "shell/battery_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -649,6 +650,8 @@ static const struct command commands[] = {
     { "keymap",   cmd_keymap,   CAT_DEVICES,  0,
       "keyboard layout: 'keymap' lists them, 'keymap de' switches", NULL },
     /* CAT_POWER */
+    { "battery",  cmd_battery,  CAT_POWER,    0,
+      "the battery, the charger and the lid: charge, time left, wear, cycles", NULL },
     { "reboot",   cmd_reboot,   CAT_POWER,    0,
       "save everything and restart the computer", NULL },
     { "shutdown", cmd_shutdown, CAT_POWER,    0,

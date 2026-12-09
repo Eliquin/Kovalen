@@ -37,6 +37,11 @@
  *                                                           kernel: what it is for, the
  *                                                           devices it runs, whether it
  *                                                           failed or was turned off
+ *   HWINFO_POWER        struct hwinfo_power        0        the batteries, the AC adapter,
+ *                                                           the lid, and what the kernel's
+ *                                                           power policy is doing (see
+ *                                                           "power" below): a kept answer,
+ *                                                           cheap to ask once a second
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -82,7 +87,7 @@
  * and 0x01 Error Information), at most once a second per disk.
  *
  * WHO MAY: anyone reads sensors and names. Serial numbers and UUIDs
- * (SMBIOS system/board/chassis/memory, NVMe) only root: for anyone else
+ * (SMBIOS system/board/chassis/memory, NVMe, the battery) only root: for anyone else
  * they are empty and header.flags has HWINFO_FLAG_MASKED. The kernel log
  * (HWINFO_LOG) only root: it tells a lot about the machine.
  *
@@ -111,7 +116,8 @@
 #define HWINFO_LOG          8u
 #define HWINFO_WATCHDOG     9u
 #define HWINFO_DRIVERS      10u
-#define HWINFO_OP_COUNT     11u
+#define HWINFO_POWER        11u
+#define HWINFO_OP_COUNT     12u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -790,5 +796,150 @@ struct hwinfo_drivers {
 };
 _Static_assert(sizeof(struct hwinfo_drivers) == 24 + 272 * HWINFO_DRIVERS_MAX,
                "struct hwinfo_drivers is ABI");
+
+/* ---------------------------------------------------------------- power -- */
+/*
+ * HWINFO_POWER: the batteries (PNP0C0A: _STA, _BST, _BIX or _BIF), the AC
+ * adapter (ACPI0003: _PSR), the lid (PNP0C0D: _LID) and the kernel's power
+ * policy (src/drivers/acpi/battery.h). The kernel runs the firmware's
+ * methods on a thread of its own - when the firmware says something
+ * changed (Notify 0x80/0x81, an EC event) and every 30 s while
+ * discharging (every 2 min otherwise) - and keeps the answer: asking
+ * costs a copy, no AML. Anyone may ask (the battery's serial: root).
+ *
+ * EVENTS WITHOUT A PORT. `generation` rises with every change of anything
+ * here; a program that shows it (the desktop's battery icon, the System
+ * Monitor) asks once a second and redraws only when it moved - the way
+ * the desktop follows the network (NET_STATUS's generation). The policy's
+ * events carry counters of their own: `warning_sequence` rises once per
+ * low-battery warning (and once when plugging in cancels it),
+ * `button_sequence` once per press of the power button. The DECISIONS -
+ * shutting down at 2 % or when the lid stays closed, the power button's
+ * time-out - are the kernel's: no program has to be running for them, and
+ * killing the desktop stops none of them. Programs only show them and
+ * answer the button's question (SYS_POWER_POLICY, abi/syscall.h).
+ *
+ * UNITS. Energies in mWh, powers in mW, whatever the firmware uses: a
+ * battery that reports mA/mAh (HWINFO_BAT_UNIT_MA) is converted with its
+ * design voltage (else its present voltage); if neither is known the
+ * energies are HWINFO_POWER_UNKNOWN, but the percentage and the time left
+ * (ratios of the firmware's own numbers) still are known. A value the
+ * firmware gives as 0xFFFFFFFF ("unknown"), or one that can't be worked
+ * out (a time left at a rate of 0), is HWINFO_POWER_UNKNOWN. Percentages
+ * are in tenths (0-1000).
+ */
+#define HWINFO_BATTERIES_MAX    2
+#define HWINFO_POWER_UNKNOWN    0xFFFFFFFFu
+
+/* hwinfo_battery.flags */
+#define HWINFO_BAT_PRESENT      (1u << 0)   /* _STA: a battery is in the slot   */
+#define HWINFO_BAT_DISCHARGING  (1u << 1)   /* _BST state bit 0                 */
+#define HWINFO_BAT_CHARGING     (1u << 2)   /* _BST state bit 1                 */
+#define HWINFO_BAT_CRITICAL     (1u << 3)   /* _BST state bit 2: the firmware
+                                               says it is critically low       */
+#define HWINFO_BAT_BIX          (1u << 4)   /* the details came from _BIX       */
+#define HWINFO_BAT_BIF          (1u << 5)   /* ... from _BIF (no _BIX)          */
+#define HWINFO_BAT_UNIT_MA      (1u << 6)   /* the firmware counts mA and mAh   */
+#define HWINFO_BAT_BELOW_LOW    (1u << 7)   /* at or below the firmware's "low"
+                                               level (its critical level)       */
+#define HWINFO_BAT_READ_FAILED  (1u << 8)   /* the last _BST failed: old values */
+
+/* hwinfo_battery.state and hwinfo_power.state */
+#define HWINFO_POWER_STATE_NONE         0u  /* no battery                       */
+#define HWINFO_POWER_STATE_DISCHARGING  1u
+#define HWINFO_POWER_STATE_CHARGING     2u
+#define HWINFO_POWER_STATE_FULL         3u  /* neither, and (nearly) full       */
+#define HWINFO_POWER_STATE_IDLE         4u  /* neither, not full: plugged in but
+                                               not charging (a charge limit)    */
+
+struct hwinfo_battery {
+    uint32_t flags;                         /* HWINFO_BAT_*                     */
+    uint32_t state;                         /* HWINFO_POWER_STATE_*             */
+    uint32_t percent;                       /* tenths of a per cent; UNKNOWN    */
+    uint32_t minutes;                       /* to empty (discharging) or to full
+                                               (charging); UNKNOWN              */
+    uint32_t remaining_mwh;                 /* the energies (UNITS above)       */
+    uint32_t full_mwh;                      /* when last fully charged          */
+    uint32_t design_mwh;                    /* when new                         */
+    uint32_t warning_mwh;                   /* the firmware's warning level     */
+    uint32_t low_mwh;                       /* ... and its low (critical) level */
+    uint32_t rate_mw;                       /* drawn or charged, never negative */
+    uint32_t voltage_mv;                    /* now                              */
+    uint32_t design_voltage_mv;
+    uint32_t wear;                          /* tenths of a per cent of the design
+                                               capacity lost; UNKNOWN           */
+    uint32_t cycles;                        /* charge cycles (_BIX); UNKNOWN    */
+    uint32_t raw_state;                     /* _BST's first value, as it was    */
+    uint32_t reserved;
+    uint64_t updated_ms;                    /* uptime of the last _BST          */
+    char     path[40];                      /* "\_SB.PCI0.LPCB.EC0.BAT0"        */
+    char     model[24];                     /* _BIX/_BIF's strings, printable   */
+    char     serial[24];                    /* root only (HWINFO_FLAG_MASKED)   */
+    char     technology[16];                /* "LION", "LiP"                    */
+    char     manufacturer[24];
+};
+_Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is ABI");
+
+/* hwinfo_power.flags */
+#define HWINFO_POWER_SERVICE       (1u << 0)    /* the kernel's power service runs
+                                                   (it needs the AML interpreter) */
+#define HWINFO_POWER_AC_PRESENT    (1u << 1)    /* an AC adapter device exists     */
+#define HWINFO_POWER_AC_ONLINE     (1u << 2)    /* ... and the charger is plugged in */
+#define HWINFO_POWER_LID_PRESENT   (1u << 3)
+#define HWINFO_POWER_LID_OPEN      (1u << 4)
+#define HWINFO_POWER_SHUTTING_DOWN (1u << 5)    /* the policy started a shutdown   */
+
+/* hwinfo_power.warning: the low-battery warning in force */
+#define HWINFO_POWER_WARN_NONE      0u
+#define HWINFO_POWER_WARN_LOW       1u      /* at warn_low (10 %)               */
+#define HWINFO_POWER_WARN_VERY_LOW  2u      /* at warn_very_low (5 %)           */
+#define HWINFO_POWER_WARN_EMPTY     3u      /* at shutdown_at (2 %), or critical:
+                                               shutting down                    */
+
+/* hwinfo_power.button */
+#define HWINFO_POWER_BUTTON_NONE    0u
+#define HWINFO_POWER_BUTTON_ASKING  1u      /* pressed: "Shut down?" is due; the
+                                               kernel shuts down when
+                                               button_seconds runs out          */
+
+/* hwinfo_power.lid_action (and SYS_POWER_POLICY's POWER_POLICY_LID) */
+#define HWINFO_LID_SHUT_DOWN        0u      /* the default                      */
+#define HWINFO_LID_NOTHING          1u      /* an external screen: keep running */
+
+/* hwinfo_power.shutdown_reason: why the policy shut the computer down */
+#define HWINFO_POWER_REASON_NONE    0u
+#define HWINFO_POWER_REASON_BATTERY 1u
+#define HWINFO_POWER_REASON_LID     2u
+#define HWINFO_POWER_REASON_BUTTON  3u
+
+struct hwinfo_power {
+    struct hwinfo_header h;
+    uint64_t generation;                    /* rises with every change below    */
+    uint32_t flags;                         /* HWINFO_POWER_*                   */
+    uint32_t battery_count;                 /* entries in batteries[]           */
+    /* All batteries together. */
+    uint32_t state;                         /* HWINFO_POWER_STATE_*             */
+    uint32_t percent;                       /* tenths; UNKNOWN                  */
+    uint32_t minutes;                       /* to empty or to full; UNKNOWN     */
+    /* Low battery (only while discharging, not on AC). */
+    uint32_t warning;                       /* HWINFO_POWER_WARN_*              */
+    uint64_t warning_sequence;              /* +1 per warning or cancellation   */
+    uint32_t warn_low;                      /* per cent: 10                     */
+    uint32_t warn_very_low;                 /* 5                                */
+    uint32_t shutdown_at;                   /* 2                                */
+    /* The power button. */
+    uint32_t button;                        /* HWINFO_POWER_BUTTON_*            */
+    uint64_t button_sequence;               /* +1 per press                     */
+    uint32_t button_seconds;                /* ASKING: seconds before it shuts down */
+    /* The lid. */
+    uint32_t lid_action;                    /* HWINFO_LID_* in force now        */
+    uint32_t lid_closes;                    /* times it was seen closing        */
+    uint32_t shutdown_reason;               /* HWINFO_POWER_REASON_*            */
+    uint64_t refreshes;                     /* firmware reads since boot        */
+    uint64_t events;                        /* notifications that woke it       */
+    struct hwinfo_battery batteries[HWINFO_BATTERIES_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_power) == 112 + 200 * HWINFO_BATTERIES_MAX,
+               "struct hwinfo_power is ABI");
 
 #endif

@@ -104,10 +104,15 @@ static void save_everything(const char *text)
     hold_power_screen();
 }
 
+/* power_request_clean's words for the shutdown screen (NULL: the usual). */
+static const char *screen_text_override;
+static bool clean_requested;
+
 _Noreturn void power_off_now(void)
 {
     __atomic_store_n(&shutting_down, true, __ATOMIC_RELAXED);
-    save_everything("Shutting down...");
+    const char *text = __atomic_load_n(&screen_text_override, __ATOMIC_ACQUIRE);
+    save_everything(text != NULL ? text : "Shutting down...");
     if (acpi_can_power_off()) {
         kprintf("Powering off.\n");
         acpi_power_off();
@@ -215,4 +220,55 @@ void power_from_console(unsigned action)
     if (action == POWER_RESTART)
         power_restart_now();
     power_off_now();
+}
+
+/* power_request_clean's thread: power_from_console's steps, except that
+ * the last one goes through power_request, so it never runs a second
+ * shutdown beside one that initk (or anyone) already started. */
+static int clean_thread(void *argument)
+{
+    unsigned action = (unsigned)(uintptr_t)argument;
+    int err = ask_init(action);
+    if (err == 0) {
+        thread_sleep_ms(POWER_INIT_GRACE_MS);
+        if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE))
+            return 0;                           /* initk did it */
+        klog_fail("Power: initk did not %s within %d s; the kernel does it",
+                  action == POWER_RESTART ? "restart" : "switch off",
+                  POWER_INIT_GRACE_MS / 1000);
+    } else if (err != -ENOENT) {
+        klog_warn("Power: can't ask initk (%s); the kernel does it", error_name(err));
+    }
+    err = power_request(action);
+    if (err != 0 && err != -EBUSY) {
+        /* No thread for it: this one does it. */
+        if (action == POWER_RESTART)
+            power_restart_now();
+        power_off_now();
+    }
+    return 0;
+}
+
+int power_request_clean(unsigned action, const char *screen_text)
+{
+    if (action != POWER_OFF && action != POWER_RESTART)
+        return -EINVAL;
+    if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&clean_requested, true, __ATOMIC_ACQ_REL))
+        return -EBUSY;
+    if (screen_text != NULL && action == POWER_OFF)
+        __atomic_store_n(&screen_text_override, screen_text, __ATOMIC_RELEASE);
+    struct thread *t = thread_create("power-clean", clean_thread, (void *)(uintptr_t)action);
+    if (t == NULL) {
+        __atomic_store_n(&clean_requested, false, __ATOMIC_RELEASE);
+        return -ENOMEM;
+    }
+    thread_detach(t);
+    return 0;
+}
+
+bool power_shutting_down(void)
+{
+    return __atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&clean_requested, __ATOMIC_ACQUIRE);
 }

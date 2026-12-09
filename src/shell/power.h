@@ -9,6 +9,8 @@
 #ifndef SHELL_POWER_H
 #define SHELL_POWER_H
 
+#include <stdbool.h>
+
 /* Do it now, in the calling thread. They never return. The caller must
  * not be a user process's thread: stopping every program would stop it. */
 _Noreturn void power_off_now(void);
@@ -29,5 +31,18 @@ int power_request(unsigned action);
  */
 #define POWER_INIT_GRACE_MS 75000
 _Noreturn void power_from_console(unsigned action);
+
+/*
+ * The same clean path, asked for by the kernel itself from any thread
+ * (the power policy, drivers/acpi/battery.h: the battery is empty, the
+ * lid closed, the power button's question timed out): a new kernel thread
+ * asks initk, waits for it as power_from_console does, and does it itself
+ * if initk doesn't. `screen_text` (NULL: the usual "Shutting down...") is
+ * what the shutdown screen says. Returns at once: 0, -EBUSY (a shutdown
+ * is already on its way), -EINVAL, -ENOMEM.
+ */
+int power_request_clean(unsigned action, const char *screen_text);
+/* Is a shutdown or restart on its way (any of the paths above)? */
+bool power_shutting_down(void);
 
 #endif

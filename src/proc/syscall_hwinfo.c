@@ -23,6 +23,9 @@
 #include "lib/string.h"
 #include "sync/spinlock.h"
 #include "drivers/timer.h"
+#include "drivers/acpi/battery.h"
+#include "proc/syscall_audio.h"
+#include "abi/syscall.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -38,6 +41,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_SYSTEM:     return sizeof(struct hwinfo_system);
     case HWINFO_WATCHDOG:   return sizeof(struct hwinfo_watchdog);
     case HWINFO_DRIVERS:    return sizeof(struct hwinfo_drivers);
+    case HWINFO_POWER:      return sizeof(struct hwinfo_power);
     }
     return 0;
 }
@@ -159,6 +163,7 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         driver_list_report(answer);
         storage_driver_report(answer);
         break;
+    case HWINFO_POWER:      battery_read(answer, root); break;
     }
     if (rc < 0)
         return rc;
@@ -201,4 +206,35 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
         rc = copy_to_user((void *)(uintptr_t)out, answer, n);
     kfree(answer);
     return rc < 0 ? rc : (int64_t)n;
+}
+
+/*
+ * SYS_POWER_POLICY (88): the person at the computer answers the kernel's
+ * power policy (abi/syscall.h; drivers/acpi/battery.h decides). The same
+ * rule as the volume's: root, or a program of the logged-in account (with
+ * nobody logged in, anyone) - the desktop's dialog and Settings run as
+ * that person.
+ */
+int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    if (b != 0 || c != 0 || d != 0)
+        return -EINVAL;
+    struct cred me = cred_current();
+    if (op > POWER_POLICY_BUTTON_CANCEL)
+        return -EINVAL;
+    if (!audio_may_change_volume(&me))
+        return -EPERM;
+    if (!battery_running())
+        return -ENODEV;
+    switch (op) {
+    case POWER_POLICY_LID:
+        if (a > 0xFFFFFFFFull)
+            return -EINVAL;
+        return battery_set_lid_action((uint32_t)a, me.uid);
+    case POWER_POLICY_BUTTON_SHOWN:
+        return a != 0 ? -EINVAL : battery_button_shown();
+    case POWER_POLICY_BUTTON_CANCEL:
+        return a != 0 ? -EINVAL : battery_button_cancel();
+    }
+    return -EINVAL;
 }

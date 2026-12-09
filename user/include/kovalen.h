@@ -439,6 +439,18 @@ static inline long kernel_threads(struct kernel_thread_entry *out, size_t max)
  * for anyone but root). */
 static inline long hwinfo(uint32_t op, void *out, size_t size, uint64_t index)
 { return syscall4(SYS_HWINFO, op, out, size, index); }
+/* The batteries, the charger, the lid and the kernel's power policy
+ * (HWINFO_POWER, abi/hwinfo.h "power"): 0, or a negative error (an old
+ * kernel: -EINVAL). Cheap: ask once a second and compare `generation`. */
+static inline int power_status(struct hwinfo_power *out)
+{
+    long n = hwinfo(HWINFO_POWER, out, sizeof *out, 0);
+    return n < 0 ? (int)n : 0;
+}
+/* Answer the power policy (SYS_POWER_POLICY, abi/syscall.h): the lid's
+ * setting, the power button's question. */
+static inline int power_policy(uint32_t op, uint64_t a)
+{ return (int)syscall2(SYS_POWER_POLICY, op, a); }
 
 /* ---------------------------------------------------------------------------
  * Networking (abi/net.h explains the structures and every error).

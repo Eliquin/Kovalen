@@ -212,6 +212,10 @@ enum syscall_number {
     /* Any program's lines in the kernel log, tagged and rate-limited by
      * the kernel; the last ones with who wrote them, for initk (abi/log.h). */
     SYS_LOG             = 87, /* (uint32_t op = LOG_*, a, b, c)          -> see abi/log.h */
+    /* The person at the computer answers the kernel's power policy: the
+     * lid's setting, the power button's question (POWER_POLICY_* below;
+     * the state is read with SYS_HWINFO's HWINFO_POWER). */
+    SYS_POWER_POLICY    = 88, /* (uint32_t op = POWER_POLICY_*, a)       -> 0 */
     SYS_COUNT
 };
 
@@ -352,6 +356,32 @@ struct handle_wait {
 /* SYS_POWER actions. */
 #define POWER_OFF           1
 #define POWER_RESTART       2
+
+/*
+ * SYS_POWER_POLICY operations (src/drivers/acpi/battery.h). Who may:
+ * root, and the programs of the person logged in (with nobody logged in -
+ * the console, the kernel's tests - anyone); others get -EPERM. -ENODEV:
+ * the power service doesn't run (no AML interpreter); -EINVAL: an unknown
+ * op or value.
+ *
+ *   POWER_POLICY_LID (a = HWINFO_LID_SHUT_DOWN or HWINFO_LID_NOTHING)
+ *       What closing the lid does. It holds for the login of the person
+ *       who set it: when they log out (or someone else logs in) it goes
+ *       back to shutting down, so the login screen always shuts down. The
+ *       desktop sets it from [power] lid in the person's desktop.conf
+ *       (Settings > Power).
+ *   POWER_POLICY_BUTTON_SHOWN
+ *       The power button's question is on the screen. Without this within
+ *       3 s of a press (no desktop: the console, the login screen), the
+ *       kernel shuts down at once, as before the question existed.
+ *   POWER_POLICY_BUTTON_CANCEL
+ *       The person answered "Cancel": nothing happens. (-EALREADY: there
+ *       was no question.) "Shut down" and "Restart" go through initk, as
+ *       any shutdown does (power() in the library).
+ */
+#define POWER_POLICY_LID            0u
+#define POWER_POLICY_BUTTON_SHOWN   1u
+#define POWER_POLICY_BUTTON_CANCEL  2u
 
 /* Filled in by SYS_SYSTEM_INFO. All sizes in bytes. */
 struct system_info {

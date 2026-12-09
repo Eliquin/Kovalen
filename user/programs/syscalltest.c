@@ -1370,6 +1370,16 @@ static void test_links(void)
     EXPECT(dir_delete("/tmp/scdir"), 0);
 }
 
+/* SYS_POWER_POLICY's bad arguments: refused before anything else is
+ * looked at (the permission, the power service), so the same for anyone. */
+static void test_power_policy_errors(void)
+{
+    EXPECT(syscall2(SYS_POWER_POLICY, 3, 0), -EINVAL);              /* no such op */
+    EXPECT(syscall2(SYS_POWER_POLICY, 0xFFFFFFFFull, 0), -EINVAL);
+    EXPECT(syscall3(SYS_POWER_POLICY, POWER_POLICY_BUTTON_CANCEL, 0, 1), -EINVAL);
+    EXPECT(syscall5(SYS_POWER_POLICY, POWER_POLICY_LID, 0, 0, 0, 1), -EINVAL);
+}
+
 /* SYS_LOG's bad arguments (the full run): none of these logs anything. */
 static void test_log_errors(void)
 {
@@ -1585,6 +1595,7 @@ int main(int argc, char **argv)
     test_file_locks();
     test_links();
     test_log_errors();
+    test_power_policy_errors();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

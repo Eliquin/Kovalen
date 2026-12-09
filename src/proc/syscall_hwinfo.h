@@ -10,6 +10,8 @@
 #include "abi/hwinfo.h"
 
 int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uint64_t a5);
+/* SYS_POWER_POLICY (88): see abi/syscall.h. */
+int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
 /*
  * Build answer `op` (not HWINFO_LOG) into `answer`, which holds the full

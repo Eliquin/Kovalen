@@ -6,7 +6,7 @@
 #include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
-#include "shell/power.h"
+#include "drivers/acpi/battery.h"
 #include "abi/syscall.h"
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
@@ -69,6 +69,9 @@ void aml_event_record(enum aml_event_kind kind, uint32_t value, const char *path
     e->value = value;
     strlcpy(e->path, path != NULL ? path : "", sizeof e->path);
     spin_unlock_irqrestore(&events_lock, flags);
+    /* An EC event may be the battery's even without a Notify. */
+    if (kind == AML_EVENT_EC_QUERY)
+        battery_poke();
 }
 
 size_t acpi_aml_events(struct aml_event *out, size_t max)
@@ -125,16 +128,10 @@ static bool device_is(ACPI_HANDLE handle, const char *hid)
     return match;
 }
 
-static void request_power_off(const char *why)
-{
-    klog_info("ACPI: %s: shutting down cleanly", why);
-    int result = power_request(POWER_OFF);
-    if (result != 0 && result != -EBUSY)
-        klog_warn("ACPI: the shutdown could not be started (%d)", result);
-}
-
-/* Every Notify() of the firmware (the "acpi notify" thread): recorded,
- * and a control-method power button pressed means a clean shutdown. */
+/* Every Notify() of the firmware (the "acpi notify" thread): recorded;
+ * the battery's, the adapter's and the lid's wake the power service
+ * (battery.h); a control-method power button pressed asks the person
+ * (battery_power_button: "Shut down?", then a clean shutdown). */
 static void notify_handler(ACPI_HANDLE device, UINT32 value, void *context)
 {
     (void)context;
@@ -142,9 +139,11 @@ static void notify_handler(ACPI_HANDLE device, UINT32 value, void *context)
     aml_node_path(device, path, sizeof path);
     __atomic_add_fetch(&aml_counters.notifies, 1, __ATOMIC_RELAXED);
     aml_event_record(AML_EVENT_NOTIFY, value, path);
+    if (battery_notify(device, value))
+        return;
     if (value == 0x80 && device_is(device, "PNP0C0C")) {
         aml_event_record(AML_EVENT_POWER_BUTTON, value, path);
-        request_power_off("the power button was pressed");
+        battery_power_button();
     }
 }
 
@@ -153,7 +152,7 @@ static void power_button_work(void *context)
 {
     (void)context;
     aml_event_record(AML_EVENT_POWER_BUTTON, 0, "fixed power button");
-    request_power_off("the power button was pressed");
+    battery_power_button();
 }
 
 static UINT32 power_button_event(void *context)
@@ -307,6 +306,8 @@ void acpi_aml_init(void)
     uint16_t a, b;
     if (acpi_aml_s5(&a, &b))
         klog_detail("\\_S5: sleep type %u/%u (through the interpreter)", a, b);
+    /* The batteries, the charger, the lid and the power policy. */
+    battery_start();
 }
 
 void acpi_aml_summary(struct aml_summary *out)
