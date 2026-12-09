@@ -155,7 +155,24 @@ understand all of it.
   **Calendar** (month, week and day
   views, an event editor with repeats, reminders, colours, place and
   notes; drag an event to move it in the week view; search; reminders
-  pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
+  pop up as desktop toasts even when the app is closed), **Search** (finds
+  any file or folder by name as you type, like Everything: `report 2026`,
+  `*.jpg`, `ext:mp3;flac`, `path:music`, `!tmp`, `a|b`; columns Name, Path,
+  Size and Date that sort with a click and resize by dragging the line
+  between two headers - a double click fits the column - the widths kept
+  in its settings. Its index of every name it may see is kept in your own
+  home, in a private `~/.search` (its own file format with a checksum; a
+  damaged or old file is rebuilt, never trusted), so it answers at once
+  after a restart; it is built again in the background every 6 hours (1,
+  6, 12 or 24 hours, or never; F5 or "Index now" for one now) while the
+  window keeps answering, and the status bar says how old, how big and
+  how many. The gear in the status bar opens its Settings: the interval,
+  the folders to index and to leave out, USB drives, hidden files,
+  minimize to the tray, start in the tray at login, Ctrl+Space. Minimized
+  it waits in the tray - a click brings it back; the right-click menu has
+  Show Search, Index now, when it last indexed, Settings and Quit - and
+  **Ctrl+Space** anywhere on the desktop shows it with the search
+  selected, or starts it), **Task Manager** (laid out like
   Windows 11's: a process table with 13 columns to choose from, search by
   name, PID or path, grouped into your processes, Kovalen's (the kernel,
   process 1, the services and everything run by root or a service account)
@@ -900,7 +917,9 @@ ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 **Applications** on the panel (or the Windows key; in the Classic layout the
 Start button) to start Files, Notepad, the Calculator, the
 Terminal, the Task Manager, the Image Viewer or the Graphics Demo; in the
-launcher just type to search. The pill next to Applications lists the
+launcher just type to search. **Ctrl+Space** opens Search (or brings it
+back from the tray) from anywhere on the desktop - not on the login or
+lock screen; Search's Settings can turn it off. The pill next to Applications lists the
 open windows: click one to switch to it. Right-click the panel to switch
 to the Classic layout (Windows 7 taskbar) and back - or do it in
 **Settings** (Applications, Settings, or `settings wallpaper` in the

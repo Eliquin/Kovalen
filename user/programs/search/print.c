@@ -11,8 +11,6 @@
  */
 #include "search.h"
 
-static const char *const print_skip[] = { "/config", "/disk/Kovalen/Home" };
-
 static int usage(void)
 {
     printf("usage: search --print [--in DIR] [--sort name|size|date|path] WORDS...\n");
@@ -67,8 +65,7 @@ int search_print(int argc, char **argv)
 
     static struct index ix;
     index_init(&ix);
-    ix.skip = print_skip;
-    ix.skip_count = sizeof print_skip / sizeof print_skip[0];
+    index_options_default(&ix.options);         /* the built-in places left out */
     uint64_t start = uptime_ms();
     index_start(&ix, root);
     while (index_step(&ix, 1000))
@@ -89,7 +86,7 @@ int search_print(int argc, char **argv)
         char path[SEARCH_PATH_MAX], size[24], date[24];
         if (!index_path(&ix, found[i], path, sizeof path))
             strlcpy(path, "(path too long)", sizeof path);
-        if (e->is_dir) {
+        if (entry_is_dir(e)) {
             strlcpy(size, "<folder>", sizeof size);
         } else {
             search_format_size(e->size, size, sizeof size);

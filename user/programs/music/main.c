@@ -1730,6 +1730,8 @@ int main(int argc, char **argv)
             break;
         case WM_EVENT_FRAME:        /* never asks for frames */
         case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
+        case WM_EVENT_TRAY_MENU:     /* no tray menus */
+        case WM_EVENT_SUMMON:        /* only Search is summoned */
         case WM_EVENT_ATTENTION:     /* only for the secure screen */
             break;
         case WM_EVENT_TRAY:

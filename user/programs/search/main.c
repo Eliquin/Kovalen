@@ -6,7 +6,7 @@
  *   | Name          | Path              | Size  | Date modified |
  *   | notes.txt     | /home/alice       | 2 KB  | 2026-12-01 .. |
  *   | ...                                                       |
- *   | 1,234 objects                     Indexing /disk/... 42 k |
+ *   | 1,234 objects       Indexed 2 hours ago - 98,765, 2.3 MB [*]|
  *   +-----------------------------------------------------------+
  *
  * The keyboard stays in the search box: typing searches at once, the
@@ -14,17 +14,24 @@
  * opens it, Ctrl+Enter opens the folder it is in, Ctrl+Shift+C copies
  * its full path, Esc clears the box (and closes when it is empty), F5
  * indexes again. A click selects, a double click opens, a right click
- * has a menu. Column headers sort (again: the other way round) and
- * their edges can be dragged.
+ * has a menu. Column headers sort (again: the other way round); their
+ * edges can be dragged, and a double click on one fits the column to
+ * what it shows. [*] opens the settings (options.c).
+ *
+ * The slow work - loading the saved index, walking the disks - is done
+ * by worker.c on a thread of its own, so the window always answers. The
+ * loop below waits for events with a timeout: short while the worker
+ * runs (to show its progress and pick up its result), otherwise until
+ * the next refresh is due (or a minute, to keep "2 hours ago" true).
+ *
+ * The index the window searches (cur) is app.index once there is one.
+ * The very first time there is none: then it is the one being walked,
+ * read under the worker's lock (worker_view_begin) for exactly the time
+ * one event is handled and the window drawn.
  */
-#include "search.h"
+#include "app.h"
 #include "clipboard.h"
-#include "gfx/gfx.h"
-#include "gfx/font.h"
 #include "gfx/system.h"
-#include "wm/wm.h"
-#include "look/look.h"
-#include "lib/time.h"
 
 #define TOP_H        46
 #define HEADER_H     26
@@ -32,12 +39,11 @@
 #define STATUS_H     26
 #define ICON_SIZE    16
 #define QUERY_MAX    256
-#define MIN_COLUMN   50
 #define DOUBLE_MS    450
-#define REFRESH_MS   700     /* re-run the search this often while indexing */
-
-/* Duplicates of places that are walked anyway (bind mounts). */
-static const char *const skip_places[] = { "/config", "/disk/Kovalen/Home" };
+#define REFRESH_MS   700     /* re-run the search this often while walking live */
+#define BUSY_TICK_MS 200     /* look at the worker this often while it works   */
+#define IDLE_TICK_MS 60000   /* and this often otherwise ("2 hours ago")       */
+#define FIT_ROWS     4000    /* a double-click fit measures this many rows     */
 
 enum menu_item { MENU_OPEN, MENU_OPEN_FOLDER, MENU_COPY_PATH, MENU_COPY_NAME,
                  MENU_PROPERTIES, MENU_COUNT };
@@ -49,42 +55,177 @@ static const char *const menu_keys[MENU_COUNT] = {
 };
 
 static struct {
-    struct wm_window  *window;
+    struct wm_window  *window;      /* NULL: in the tray                   */
     struct gfx_surface *s;
     int32_t  w, h;
     bool     focused, gone;
 
-    struct index index;
+    struct settings *settings;
+    struct search_prefs prefs;
+
+    struct index index;             /* the finished index, if `have`       */
+    bool     have;
+    uint32_t index_hash;            /* the options it was walked with      */
+    const struct index *cur;        /* what is searched and shown now      */
+    bool     viewing;               /* cur is the worker's (lock held)     */
+    char     problem[160];          /* the last load or walk trouble       */
+    int      save_error;
+    bool     want_walk;             /* index (again) when the worker is free */
+    bool     restart_walk;          /* ...stopping the walk that runs      */
+
     char     text[QUERY_MAX];
     size_t   length, cursor, anchor;
-    struct query query;
-
-    uint32_t *results;
-    size_t   result_count;
-    uint64_t searched_version;
+    struct search_state st;
     uint64_t last_search;
 
-    long     selected;          /* index into results, -1 none          */
-    int64_t  scroll;            /* first row's pixel offset              */
-    enum column sort;
-    bool     descending;
-    int32_t  widths[COL_COUNT];
+    long     selected;              /* index into results, -1 none         */
+    int64_t  scroll;                /* first row's pixel offset             */
 
     struct look_scrollbar bar;
-    int64_t  drag_from;         /* scroll bar drag: offset in the thumb  */
-    int      resizing;          /* column being resized, -1 none          */
-    int32_t  resize_x0, resize_w0;
+    int64_t  drag_from;             /* scroll bar drag: offset in the thumb */
+    int      resizing;              /* column edge being dragged, -1 none   */
+    int32_t  resize_x0;
+    int32_t  resize_start[COL_COUNT];
     long     last_click_row;
     uint64_t last_click_ms;
+    int      last_edge;             /* for a double click on an edge        */
+    uint64_t last_edge_ms;
 
     bool     menu_open;
     struct gfx_rect menu_rect;
     int      menu_hot;
-    int32_t  px, py;            /* the pointer                           */
+    int32_t  px, py;                /* the pointer                          */
 
-    struct gfx_surface icon_folder, icon_file;
-    uint32_t icon_pixels[2][ICON_SIZE * ICON_SIZE];
+    char     tray_status[WM_TRAY_LABEL_MAX];
+    bool     tray_busy;
+
+    struct gfx_surface icon_folder, icon_file, icon_gear;
+    uint32_t icon_pixels[3][ICON_SIZE * ICON_SIZE];
 } app;
+
+/* ------------------------------------------------------------ the index -- */
+
+/* Make cur the index to show: ours, the one being walked (its lock held
+ * until view_end), or none. */
+static void view_begin(void)
+{
+    if (app.have) {
+        app.cur = &app.index;
+        return;
+    }
+    app.cur = worker_view_begin();
+    app.viewing = app.cur != NULL;
+}
+
+static void view_end(void)
+{
+    if (app.viewing)
+        worker_view_end();
+    app.viewing = false;
+    app.cur = NULL;
+}
+
+static bool results_valid(void)
+{
+    return app.cur != NULL && app.st.valid && app.st.ix == app.cur;
+}
+
+static size_t result_count(void)
+{
+    return results_valid() ? app.st.count : 0;
+}
+
+static bool walking_live(void)
+{
+    return app.viewing && app.cur != NULL && app.cur->walking;
+}
+
+/* The worker's phase. The view is only had while it walks - and with
+ * the view held, asking would wait for the lock we hold. */
+static enum worker_phase phase(void)
+{
+    return app.viewing ? WORKER_WALKING : worker_phase();
+}
+
+/* How many entries the worker has found so far (never with the view
+ * held by someone else: it takes the lock). */
+static size_t found_so_far(char *now, size_t size)
+{
+    size_t found = 0;
+    if (app.viewing) {
+        found = app.cur->files + app.cur->folders;
+        if (now != NULL)
+            strlcpy(now, app.cur->now, size);
+    } else {
+        worker_progress(&found, now, size);
+    }
+    return found;
+}
+
+/* One line: what the index is doing or how old it is. */
+static void index_status(char *out, size_t size)
+{
+    char count[32];
+    int64_t now = 0;
+    switch (phase()) {
+    case WORKER_LOADING:
+        snprintf(out, size, "Loading the index...");
+        return;
+    case WORKER_WALKING:
+        search_format_count(found_so_far(NULL, 0), count, sizeof count);
+        snprintf(out, size, "Indexing... %s found", count);
+        return;
+    case WORKER_FINISHING:
+        snprintf(out, size, "Putting the index in order...");
+        return;
+    case WORKER_SAVING:
+        snprintf(out, size, "Saving the index...");
+        return;
+    default:
+        break;
+    }
+    if (!app.have) {
+        snprintf(out, size, "Not indexed yet");
+        return;
+    }
+    char age[32];
+    unix_time(&now);
+    search_format_age(now - app.index.built_at, age, sizeof age);
+    snprintf(out, size, "Indexed %s", age);
+}
+
+/* Index again when the worker is free; `restart`: stop a walk that is
+ * running (the folders changed under it). */
+static void request_walk(bool restart)
+{
+    app.want_walk = true;
+    if (restart)
+        app.restart_walk = true;
+}
+
+static void start_walk(void)
+{
+    struct index_options o;
+    prefs_index_options(&app.prefs, &o);
+    if (worker_walk(&o)) {
+        app.want_walk = false;
+        app.restart_walk = false;
+    }
+}
+
+static int64_t clock_now(void)
+{
+    int64_t now = 0;
+    unix_time(&now);
+    return now;
+}
+
+static bool options_differ(void)
+{
+    struct index_options o;
+    prefs_index_options(&app.prefs, &o);
+    return index_options_hash(&o) != app.index_hash;
+}
 
 /* ------------------------------------------------------------ layout -- */
 
@@ -92,29 +233,19 @@ static struct gfx_rect field_rect(void) { return gfx_rect_make(10, 8, app.w - 20
 static int32_t header_y(void) { return TOP_H; }
 static int32_t list_y(void) { return TOP_H + HEADER_H; }
 static int32_t list_h(void) { int32_t h = app.h - list_y() - STATUS_H; return h > 0 ? h : 0; }
-static int64_t content_h(void) { return (int64_t)app.result_count * ROW_H; }
+static int32_t list_w(void) { return app.w - LOOK_SCROLLBAR_SIZE; }
+static int64_t content_h(void) { return (int64_t)result_count() * ROW_H; }
+static int32_t *widths(void) { return app.prefs.widths; }
+static int32_t column_x(int c) { return columns_x(widths(), c); }
 
-/* Name and Path share what Size and Date leave. */
-static void fit_columns(void)
+static struct gfx_rect gear_rect(void)
 {
-    int32_t room = app.w - LOOK_SCROLLBAR_SIZE - app.widths[COL_SIZE] - app.widths[COL_DATE];
-    if (app.widths[COL_NAME] <= 0)
-        app.widths[COL_NAME] = room * 2 / 5;
-    if (app.widths[COL_NAME] > room - MIN_COLUMN)
-        app.widths[COL_NAME] = room - MIN_COLUMN;
-    if (app.widths[COL_NAME] < MIN_COLUMN)
-        app.widths[COL_NAME] = MIN_COLUMN;
-    app.widths[COL_PATH] = room - app.widths[COL_NAME];
-    if (app.widths[COL_PATH] < MIN_COLUMN)
-        app.widths[COL_PATH] = MIN_COLUMN;
+    return gfx_rect_make(app.w - 6 - 26, app.h - STATUS_H + 2, 26, STATUS_H - 4);
 }
 
-static int32_t column_x(int c)
+static void fit_columns(void)
 {
-    int32_t x = 0;
-    for (int i = 0; i < c; i++)
-        x += app.widths[i];
-    return x;
+    columns_fit(widths(), list_w());
 }
 
 static void clamp_scroll(void)
@@ -138,127 +269,103 @@ static void reveal(long row)
     clamp_scroll();
 }
 
+static uint32_t selected_entry(void)
+{
+    if (app.selected < 0 || (size_t)app.selected >= result_count())
+        return SEARCH_NO_PARENT;
+    return app.st.results[app.selected];
+}
+
 /* ----------------------------------------------------------- search -- */
+
+static long find_result(uint32_t entry)
+{
+    if (entry == SEARCH_NO_PARENT)
+        return -1;
+    for (size_t i = 0; i < result_count(); i++)
+        if (app.st.results[i] == entry)
+            return (long)i;
+    return -1;
+}
+
+/* Run the search again (new text, new sort, a new index). `keep`: the
+ * entry to keep selected if it is still found. */
+static void search_keeping(uint32_t keep)
+{
+    if (app.cur == NULL)
+        return;
+    app.text[app.length] = '\0';
+    if (!search_state_run(&app.st, app.cur, app.text, app.prefs.sort, app.prefs.descending))
+        search_state_reset(&app.st);
+    app.last_search = uptime_ms();
+    app.selected = find_result(keep);
+    if (app.selected < 0 && result_count() > 0 && app.length > 0)
+        app.selected = 0;
+    clamp_scroll();
+}
 
 static void search(void)
 {
-    uint32_t keep = app.selected >= 0 && (size_t)app.selected < app.result_count
-                  ? app.results[app.selected] : SEARCH_NO_PARENT;
-    app.text[app.length] = '\0';
-    query_parse(&app.query, app.text);
-    uint32_t *r;
-    size_t n;
-    if (search_run(&app.index, &app.query, app.sort, app.descending, &r, &n)) {
-        free(app.results);
-        app.results = r;
-        app.result_count = n;
-    }
-    app.searched_version = app.index.version;
-    app.last_search = uptime_ms();
-    /* Keep the same item selected if it is still there. */
-    app.selected = -1;
-    if (keep != SEARCH_NO_PARENT)
-        for (size_t i = 0; i < app.result_count; i++)
-            if (app.results[i] == keep) {
-                app.selected = (long)i;
-                break;
-            }
-    if (app.selected < 0 && app.result_count > 0 && app.length > 0)
-        app.selected = 0;
-    clamp_scroll();
+    search_keeping(selected_entry());
 }
 
 static void text_changed(void)
 {
     app.scroll = 0;
     app.selected = -1;
-    search();
+    search_keeping(SEARCH_NO_PARENT);
 }
 
 /* --------------------------------------------------------- drawing -- */
-
-void search_format_size(uint64_t bytes, char *out, size_t size)
-{
-    if (bytes < 1024)
-        snprintf(out, size, "%lu B", (unsigned long)bytes);
-    else if (bytes < 1024 * 1024)
-        snprintf(out, size, "%lu KB", (unsigned long)((bytes + 1023) / 1024));
-    else if (bytes < 1024ull * 1024 * 1024)
-        snprintf(out, size, "%lu.%lu MB", (unsigned long)(bytes >> 20),
-                 (unsigned long)((bytes & 0xFFFFF) * 10 >> 20));
-    else
-        snprintf(out, size, "%lu.%lu GB", (unsigned long)(bytes >> 30),
-                 (unsigned long)((bytes & 0x3FFFFFFF) * 10 >> 30));
-}
-
-void search_format_date(int64_t seconds, char *out, size_t size)
-{
-    if (seconds <= 0) {
-        out[0] = '\0';
-        return;
-    }
-    struct date_time dt;
-    time_from_unix(seconds, &dt);
-    snprintf(out, size, "%d-%02u-%02u %02u:%02u", (int)dt.year, dt.month, dt.day, dt.hour,
-             dt.minute);
-}
-
-/* 12345678 -> "12,345,678". */
-static void format_count(size_t n, char *out, size_t size)
-{
-    char digits[32];
-    snprintf(digits, sizeof digits, "%lu", (unsigned long)n);
-    size_t len = strlen(digits), o = 0;
-    for (size_t i = 0; i < len && o + 2 < size; i++) {
-        if (i > 0 && (len - i) % 3 == 0)
-            out[o++] = ',';
-        out[o++] = digits[i];
-    }
-    out[o] = '\0';
-}
 
 static void draw_header(struct gfx_surface *s)
 {
     static const char *const titles[COL_COUNT] = { "Name", "Path", "Size", "Date modified" };
     const struct gfx_font *font = look_font(LOOK_FONT_SMALL);
     gfx_fill_rect(s, gfx_rect_make(0, header_y(), app.w, HEADER_H), LOOK_TOOLBAR);
+    int edge = app.resizing >= 0 ? app.resizing
+             : app.py >= header_y() && app.py < list_y() ? columns_edge_at(widths(), app.px) : -1;
     for (int c = 0; c < COL_COUNT; c++) {
-        int32_t x = column_x(c), w = app.widths[c];
+        int32_t x = column_x(c), w = widths()[c];
         struct gfx_rect r = gfx_rect_make(x, header_y(), w, HEADER_H);
-        if (gfx_rect_contains(r, app.px, app.py) && app.resizing < 0 && !app.menu_open)
+        if (gfx_rect_contains(r, app.px, app.py) && edge < 0 && !app.menu_open)
             gfx_fill_rect(s, r, LOOK_HOVER);
         gfx_draw_text_in(s, font, gfx_rect_make(x + 8, header_y(), w - 24, HEADER_H), titles[c],
                          c == COL_SIZE ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
-                         app.sort == (enum column)c ? LOOK_TEXT : LOOK_TEXT_2);
-        if (app.sort == (enum column)c)
+                         app.prefs.sort == (enum column)c ? LOOK_TEXT : LOOK_TEXT_2);
+        if (app.prefs.sort == (enum column)c)
             look_chevron(s, (float)(x + w - 10), (float)header_y() + HEADER_H / 2.0f,
-                         app.descending ? 1 : 0, LOOK_TEXT_2);
-        look_separator_v(s, x + w - 1, header_y() + 5, HEADER_H - 10);
+                         app.prefs.descending ? 1 : 0, LOOK_TEXT_2);
+        if (c == edge)      /* the edge under the pointer, or dragged */
+            gfx_fill_rect(s, gfx_rect_make(x + w - 2, header_y() + 3, 3, HEADER_H - 6),
+                          LOOK_ACCENT);
+        else
+            look_separator_v(s, x + w - 1, header_y() + 5, HEADER_H - 10);
     }
     look_separator(s, 0, list_y() - 1, app.w);
 }
 
 static void draw_row(struct gfx_surface *s, long row, int32_t y)
 {
-    const struct index *ix = &app.index;
-    uint32_t i = app.results[row];
+    const struct index *ix = app.cur;
+    uint32_t i = app.st.results[row];
     const struct entry *e = &ix->entries[i];
     const struct gfx_font *font = look_font(LOOK_FONT_NORMAL);
-    int32_t list_w = app.w - LOOK_SCROLLBAR_SIZE;
-    struct gfx_rect band = gfx_rect_make(0, y, list_w, ROW_H);
+    struct gfx_rect band = gfx_rect_make(0, y, list_w(), ROW_H);
     if (row == app.selected)
         gfx_fill_rect(s, band, app.focused ? LOOK_ACCENT : LOOK_SELECTION_DIM);
-    else if (gfx_rect_contains(band, app.px, app.py) && !app.menu_open && app.py >= list_y())
+    else if (gfx_rect_contains(band, app.px, app.py) && !app.menu_open && app.py >= list_y() &&
+             app.resizing < 0)
         gfx_fill_rect(s, band, LOOK_HOVER);
     int32_t text_y = y + (ROW_H - 17) / 2;
 
     /* Name: icon, then the name with the matched part highlighted. */
     const char *name = index_name(ix, i);
-    struct gfx_surface *icon = e->is_dir ? &app.icon_folder : &app.icon_file;
+    struct gfx_surface *icon = entry_is_dir(e) ? &app.icon_folder : &app.icon_file;
     gfx_blend(s, 6, y + (ROW_H - ICON_SIZE) / 2, icon, gfx_surface_rect(icon), 255);
-    int32_t nx = 6 + ICON_SIZE + 6, nw = app.widths[COL_NAME] - (nx + 6);
+    int32_t nx = 6 + ICON_SIZE + 6, nw = widths()[COL_NAME] - (nx + 6);
     size_t hs, hl;
-    if (row != app.selected && query_highlight(&app.query, name, &hs, &hl)) {
+    if (row != app.selected && query_highlight(&app.st.query, name, &hs, &hl)) {
         int32_t a = gfx_text_width_n(font, name, hs);
         int32_t b = gfx_text_width_n(font, name + hs, hl);
         if (a < nw) {
@@ -273,16 +380,16 @@ static void draw_row(struct gfx_surface *s, long row, int32_t y)
     uint32_t dim = row == app.selected ? LOOK_TEXT : LOOK_TEXT_2;
     int32_t x = column_x(COL_PATH);
     if (index_folder(ix, i, text, sizeof text))
-        gfx_draw_text_fit(s, font, x + 8, text_y, text, app.widths[COL_PATH] - 16, dim);
+        gfx_draw_text_fit(s, font, x + 8, text_y, text, widths()[COL_PATH] - 16, dim);
     x = column_x(COL_SIZE);
-    if (!e->is_dir) {
+    if (!entry_is_dir(e)) {
         search_format_size(e->size, text, sizeof text);
-        gfx_draw_text_in(s, font, gfx_rect_make(x + 8, y, app.widths[COL_SIZE] - 24, ROW_H),
+        gfx_draw_text_in(s, font, gfx_rect_make(x + 8, y, widths()[COL_SIZE] - 24, ROW_H),
                          text, GFX_ALIGN_RIGHT, dim);
     }
     x = column_x(COL_DATE);
     search_format_date(e->modified, text, sizeof text);
-    gfx_draw_text_fit(s, font, x + 8, text_y, text, app.widths[COL_DATE] - 16, dim);
+    gfx_draw_text_fit(s, font, x + 8, text_y, text, widths()[COL_DATE] - 16, dim);
 }
 
 static void draw_status(struct gfx_surface *s)
@@ -291,31 +398,49 @@ static void draw_status(struct gfx_surface *s)
     int32_t y = app.h - STATUS_H;
     gfx_fill_rect(s, gfx_rect_make(0, y, app.w, STATUS_H), LOOK_TOOLBAR);
     look_separator(s, 0, y, app.w);
-    char count[32], left[96], right[SEARCH_PATH_MAX + 96];
-    format_count(app.result_count, count, sizeof count);
-    snprintf(left, sizeof left, "%s object%s", count, app.result_count == 1 ? "" : "s");
-    if (app.selected >= 0 && (size_t)app.selected < app.result_count) {
-        const struct entry *e = &app.index.entries[app.results[app.selected]];
-        if (!e->is_dir) {
-            char size[32];
-            search_format_size(e->size, size, sizeof size);
-            size_t n = strlen(left);
-            snprintf(left + n, sizeof left - n, "  -  1 selected, %s", size);
-        }
+    char count[32], left[96], right[SEARCH_PATH_MAX + 160];
+    search_format_count(result_count(), count, sizeof count);
+    snprintf(left, sizeof left, "%s object%s", count, result_count() == 1 ? "" : "s");
+    uint32_t sel = selected_entry();
+    if (sel != SEARCH_NO_PARENT && !entry_is_dir(&app.cur->entries[sel])) {
+        char size[32];
+        search_format_size(app.cur->entries[sel].size, size, sizeof size);
+        size_t n = strlen(left);
+        snprintf(left + n, sizeof left - n, "  -  1 selected, %s", size);
     }
-    format_count(app.index.files + app.index.folders, count, sizeof count);
-    if (app.index.walking)
-        snprintf(right, sizeof right, "Indexing... %s found  -  %s", count, app.index.now);
-    else
-        snprintf(right, sizeof right, "%s indexed in %lu.%lu s%s", count,
-                 (unsigned long)(app.index.walk_ms / 1000),
-                 (unsigned long)(app.index.walk_ms % 1000 / 100),
-                 app.index.unreadable ? " (some folders could not be read)" : "");
+
+    /* Right: what the index is doing, or its age, size and count. */
+    enum worker_phase now_phase = phase();
+    if (now_phase == WORKER_WALKING) {
+        char now[SEARCH_PATH_MAX];
+        search_format_count(found_so_far(now, sizeof now), count, sizeof count);
+        snprintf(right, sizeof right, "%s %s found  -  %s",
+                 app.have ? "Indexing again..." : "Indexing...", count, now);
+    } else if (now_phase != WORKER_IDLE || !app.have) {
+        index_status(right, sizeof right);
+        if (now_phase == WORKER_IDLE && app.problem[0] != '\0') {
+            size_t n = strlen(right);
+            snprintf(right + n, sizeof right - n, " (%s)", app.problem);
+        }
+    } else {
+        char age[48], memory[32];
+        index_status(age, sizeof age);
+        search_format_count(app.index.files + app.index.folders, count, sizeof count);
+        search_format_size(index_memory(&app.index), memory, sizeof memory);
+        snprintf(right, sizeof right, "%s  -  %s objects, %s%s%s", age, count, memory,
+                 app.index.unreadable ? "  -  some folders could not be read" : "",
+                 app.save_error ? "  -  not saved" : "");
+    }
+    struct gfx_rect gear = gear_rect();
     int32_t lw = gfx_text_width(font, left) + 16;
     gfx_draw_text_in(s, font, gfx_rect_make(10, y, lw, STATUS_H), left, GFX_ALIGN_LEFT,
                      LOOK_TEXT_2);
-    gfx_draw_text_in(s, font, gfx_rect_make(10 + lw, y, app.w - lw - 20, STATUS_H), right,
-                     GFX_ALIGN_RIGHT, LOOK_TEXT_3);
+    gfx_draw_text_in(s, font, gfx_rect_make(10 + lw, y, gear.x - 8 - (10 + lw), STATUS_H),
+                     right, GFX_ALIGN_RIGHT, LOOK_TEXT_3);
+    look_hover(s, gear, 4, gfx_rect_contains(gear, app.px, app.py) && !app.menu_open
+                           ? LOOK_HOT : 0);
+    gfx_blend(s, gear.x + (gear.w - ICON_SIZE) / 2, gear.y + (gear.h - ICON_SIZE) / 2,
+              &app.icon_gear, gfx_surface_rect(&app.icon_gear), 255);
 }
 
 static void draw_menu(struct gfx_surface *s)
@@ -332,6 +457,8 @@ static void draw_menu(struct gfx_surface *s)
 
 static void draw(void)
 {
+    if (app.window == NULL)
+        return;
     struct gfx_surface *s = app.s;
     gfx_fill_rect(s, gfx_surface_rect(s), LOOK_WINDOW);
     look_field(s, field_rect(), app.text, app.length, app.cursor, app.anchor,
@@ -343,21 +470,25 @@ static void draw(void)
     gfx_fill_rect(s, list, LOOK_EDITOR);
     struct gfx_surface clip = *s;
     gfx_set_clip(&clip, list);
+    size_t count = result_count();
     long first = (long)(app.scroll / ROW_H);
-    for (long row = first; row < (long)app.result_count; row++) {
+    for (long row = first; row < (long)count; row++) {
         int32_t y = list_y() + (int32_t)((int64_t)row * ROW_H - app.scroll);
         if (y >= list_y() + list_h())
             break;
         draw_row(&clip, row, y);
     }
-    if (app.result_count == 0) {
-        const char *msg = app.index.walking ? "Looking..." : "Nothing found";
+    if (count == 0) {
+        enum worker_phase now_phase = phase();
+        const char *msg = now_phase == WORKER_LOADING ? "Loading the index..."
+                        : now_phase == WORKER_FINISHING ? "Putting the index in order..."
+                        : !app.have && now_phase != WORKER_IDLE ? "Looking..."
+                        : "Nothing found";
         gfx_draw_text_in(&clip, look_font(LOOK_FONT_NORMAL),
                          gfx_rect_make(0, list_y() + 20, app.w, 24), msg, GFX_ALIGN_CENTER,
                          LOOK_TEXT_3);
     }
-    app.bar.rect = gfx_rect_make(app.w - LOOK_SCROLLBAR_SIZE, list_y(), LOOK_SCROLLBAR_SIZE,
-                                 list_h());
+    app.bar.rect = gfx_rect_make(list_w(), list_y(), LOOK_SCROLLBAR_SIZE, list_h());
     app.bar.vertical = true;
     app.bar.total = content_h();
     app.bar.visible = list_h();
@@ -373,9 +504,8 @@ static void draw(void)
 
 static bool selected_path(char *out, size_t size)
 {
-    if (app.selected < 0 || (size_t)app.selected >= app.result_count)
-        return false;
-    return index_path(&app.index, app.results[app.selected], out, size);
+    uint32_t i = selected_entry();
+    return i != SEARCH_NO_PARENT && index_path(app.cur, i, out, size);
 }
 
 static bool has_extension(const char *name, const char *const *list)
@@ -414,9 +544,9 @@ static void open_selected(void)
         return;
     static const char *const images[] = { "png", "jpg", "jpeg", "bmp", "gif", NULL };
     static const char *const audio[] = { "mp3", "flac", "wav", NULL };
-    const struct entry *e = &app.index.entries[app.results[app.selected]];
-    const char *name = index_name(&app.index, app.results[app.selected]);
-    if (e->is_dir)
+    uint32_t i = selected_entry();
+    const char *name = index_name(app.cur, i);
+    if (entry_is_dir(&app.cur->entries[i]))
         launch("files", path, NULL);
     else if (has_extension(name, images))
         launch("imgview", path, NULL);
@@ -431,9 +561,8 @@ static void open_selected(void)
 static void open_folder(void)
 {
     char folder[SEARCH_PATH_MAX];
-    if (app.selected < 0 || (size_t)app.selected >= app.result_count)
-        return;
-    if (index_folder(&app.index, app.results[app.selected], folder, sizeof folder))
+    uint32_t i = selected_entry();
+    if (i != SEARCH_NO_PARENT && index_folder(app.cur, i, folder, sizeof folder))
         launch("files", folder, NULL);
 }
 
@@ -442,7 +571,7 @@ static void copy_selected(bool whole_path)
     char path[SEARCH_PATH_MAX];
     if (!selected_path(path, sizeof path))
         return;
-    const char *text = whole_path ? path : index_name(&app.index, app.results[app.selected]);
+    const char *text = whole_path ? path : index_name(app.cur, selected_entry());
     clipboard_put_text(text, strlen(text));
 }
 
@@ -477,9 +606,9 @@ static void menu_show(int32_t x, int32_t y)
 
 static void move_selection(long by)
 {
-    if (app.result_count == 0)
+    if (result_count() == 0)
         return;
-    long n = (long)app.result_count;
+    long n = (long)result_count();
     long at = app.selected < 0 ? (by > 0 ? -1 : n) : app.selected;
     at += by;
     if (at < 0)
@@ -490,10 +619,68 @@ static void move_selection(long by)
     reveal(at);
 }
 
-static void reindex(void)
+static void save_prefs(void)
 {
-    index_start(&app.index, "/");
+    prefs_save(app.settings, &app.prefs);
+}
+
+static void sort_by(enum column c)
+{
+    if (app.prefs.sort == c) {
+        app.prefs.descending = !app.prefs.descending;
+    } else {
+        app.prefs.sort = c;
+        app.prefs.descending = c == COL_SIZE || c == COL_DATE;
+    }
     search();
+    reveal(app.selected);
+    save_prefs();
+}
+
+/* The widest thing column c shows (among the first FIT_ROWS results and
+ * its title), for a double click on its edge. */
+static int32_t content_width(int c)
+{
+    static const char *const titles[COL_COUNT] = { "Name", "Path", "Size", "Date modified" };
+    const struct gfx_font *font = look_font(LOOK_FONT_NORMAL);
+    int32_t widest = gfx_text_width(look_font(LOOK_FONT_SMALL), titles[c]) + 24;
+    size_t n = result_count();
+    if (n > FIT_ROWS)
+        n = FIT_ROWS;
+    char text[SEARCH_PATH_MAX];
+    for (size_t k = 0; k < n; k++) {
+        uint32_t i = app.st.results[k];
+        const struct entry *e = &app.cur->entries[i];
+        int32_t w = 0;
+        switch (c) {
+        case COL_NAME:
+            w = gfx_text_width(font, index_name(app.cur, i)) + 6 + ICON_SIZE + 6 + 10;
+            break;
+        case COL_PATH:
+            if (index_folder(app.cur, i, text, sizeof text))
+                w = gfx_text_width(font, text) + 18;
+            break;
+        case COL_SIZE:
+            if (!entry_is_dir(e)) {
+                search_format_size(e->size, text, sizeof text);
+                w = gfx_text_width(font, text) + 26;
+            }
+            break;
+        default:
+            search_format_date(e->modified, text, sizeof text);
+            w = gfx_text_width(font, text) + 18;
+            break;
+        }
+        if (w > widest)
+            widest = w;
+    }
+    return widest;
+}
+
+static void fit_edge(int edge)
+{
+    columns_fit_to(widths(), edge, content_width(edge), list_w());
+    save_prefs();
 }
 
 /* ------------------------------------------------------- text field -- */
@@ -537,6 +724,8 @@ static size_t next_char(size_t at)
     return at;
 }
 
+static void open_options(void);
+
 /* Handle a key; false means quit. */
 static bool on_key(const struct input_event *e)
 {
@@ -573,7 +762,7 @@ static bool on_key(const struct input_event *e)
     case KEY_DOWN:      move_selection(1); return true;
     case KEY_PAGE_UP:   move_selection(-page); return true;
     case KEY_PAGE_DOWN: move_selection(page); return true;
-    case KEY_F5:        reindex(); return true;
+    case KEY_F5:        request_walk(false); return true;
     case KEY_MENU:
         if (app.selected >= 0) {
             int32_t y = list_y() + (int32_t)((int64_t)app.selected * ROW_H - app.scroll) + ROW_H;
@@ -581,11 +770,11 @@ static bool on_key(const struct input_event *e)
         }
         return true;
     case KEY_HOME:
-        if (ctrl) { app.selected = 0; reveal(0); }
+        if (ctrl) { app.selected = result_count() > 0 ? 0 : -1; reveal(0); }
         else { app.cursor = 0; if (!shift) app.anchor = 0; }
         return true;
     case KEY_END:
-        if (ctrl) { move_selection((long)app.result_count); }
+        if (ctrl) { move_selection((long)result_count()); }
         else { app.cursor = app.length; if (!shift) app.anchor = app.cursor; }
         return true;
     case KEY_LEFT:
@@ -651,6 +840,12 @@ static bool on_key(const struct input_event *e)
         } else if (e->key == KEY_F || e->key == KEY_L) {
             app.anchor = 0;
             app.cursor = app.length;
+        } else if (e->key == KEY_O && shift) {
+            open_folder();
+        } else if (e->key == KEY_COMMA) {
+            open_options();
+        } else if (e->key >= KEY_1 && e->key <= KEY_4) {
+            sort_by((enum column)(e->key - KEY_1));     /* Ctrl+1..4: sort */
         }
         return true;
     }
@@ -676,18 +871,24 @@ static long row_at(int32_t y)
     if (y < list_y() || y >= list_y() + list_h())
         return -1;
     int64_t row = (app.scroll + (y - list_y())) / ROW_H;
-    return row < (int64_t)app.result_count ? (long)row : -1;
+    return row < (int64_t)result_count() ? (long)row : -1;
 }
 
-/* The column edge under x in the header (for resizing), or -1. */
-static int edge_at(int32_t x)
+static int header_edge_at(int32_t x, int32_t y)
 {
-    for (int c = 0; c < COL_COUNT - 1; c++) {
-        int32_t edge = column_x(c) + app.widths[c];
-        if (x >= edge - 4 && x <= edge + 4)
-            return c;
-    }
-    return -1;
+    if (y < header_y() || y >= list_y())
+        return -1;
+    return columns_edge_at(widths(), x);
+}
+
+static void set_cursor(int32_t x, int32_t y)
+{
+    uint32_t c = WM_CURSOR_ARROW;
+    if (app.resizing >= 0 || header_edge_at(x, y) >= 0)
+        c = WM_CURSOR_RESIZE_LR;
+    else if (gfx_rect_contains(field_rect(), x, y) && !app.menu_open)
+        c = WM_CURSOR_TEXT;
+    wm_window_set_cursor(app.window, c);
 }
 
 static void on_pointer(const struct input_event *e)
@@ -697,6 +898,7 @@ static void on_pointer(const struct input_event *e)
     bool left_down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool left_up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     bool right_down = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
+    set_cursor(e->x, e->y);
 
     if (app.menu_open) {
         app.menu_hot = -1;
@@ -715,11 +917,12 @@ static void on_pointer(const struct input_event *e)
     /* Dragging a column edge, or the scroll bar's thumb. */
     if (app.resizing >= 0) {
         if (e->buttons & BUTTON_LEFT) {
-            int32_t w = app.resize_w0 + (e->x - app.resize_x0);
-            app.widths[app.resizing] = w < MIN_COLUMN ? MIN_COLUMN : w;
-            fit_columns();          /* Path takes what is left */
+            columns_drag(widths(), app.resize_start, app.resizing, e->x - app.resize_x0,
+                         list_w());
         } else {
             app.resizing = -1;
+            save_prefs();
+            set_cursor(e->x, e->y);
         }
         return;
     }
@@ -741,10 +944,15 @@ static void on_pointer(const struct input_event *e)
     }
 
     if (left_down) {
+        uint64_t now = uptime_ms();
         if (gfx_rect_contains(field_rect(), e->x, e->y)) {
             app.cursor = look_field_offset(field_rect(), app.text, app.length, app.cursor, e->x);
             if (!(e->modifiers & MOD_SHIFT))
                 app.anchor = app.cursor;
+            return;
+        }
+        if (gfx_rect_contains(gear_rect(), e->x, e->y)) {
+            open_options();
             return;
         }
         if (app.bar.hot != LOOK_SCROLL_NONE) {
@@ -758,29 +966,29 @@ static void on_pointer(const struct input_event *e)
             return;
         }
         if (e->y >= header_y() && e->y < list_y()) {
-            int edge = edge_at(e->x);
+            int edge = header_edge_at(e->x, e->y);
             if (edge >= 0) {
+                if (edge == app.last_edge && now - app.last_edge_ms < DOUBLE_MS) {
+                    fit_edge(edge);             /* a double click: fit */
+                    app.last_edge = -1;
+                    return;
+                }
+                app.last_edge = edge;
+                app.last_edge_ms = now;
                 app.resizing = edge;
                 app.resize_x0 = e->x;
-                app.resize_w0 = app.widths[edge];
+                memcpy(app.resize_start, widths(), sizeof app.resize_start);
                 return;
             }
             for (int c = 0; c < COL_COUNT; c++)
-                if (e->x >= column_x(c) && e->x < column_x(c) + app.widths[c]) {
-                    if (app.sort == (enum column)c)
-                        app.descending = !app.descending;
-                    else {
-                        app.sort = (enum column)c;
-                        app.descending = c == COL_SIZE || c == COL_DATE;
-                    }
-                    search();
+                if (e->x >= column_x(c) && e->x < column_x(c) + widths()[c]) {
+                    sort_by((enum column)c);
                     break;
                 }
             return;
         }
         long row = row_at(e->y);
         if (row >= 0) {
-            uint64_t now = uptime_ms();
             app.selected = row;
             if (row == app.last_click_row && now - app.last_click_ms < DOUBLE_MS) {
                 open_selected();
@@ -816,112 +1024,359 @@ static void load_icon(struct gfx_surface *out, uint32_t *pixels, const char *pat
     }
 }
 
+/* ------------------------------------------- the window and the tray -- */
+
+static void tray_update(bool force)
+{
+    if (!tray_shown())
+        return;
+    char status[WM_TRAY_LABEL_MAX];
+    index_status(status, sizeof status);
+    bool busy = worker_busy();
+    if (!force && busy == app.tray_busy && strcmp(status, app.tray_status) == 0)
+        return;
+    strlcpy(app.tray_status, status, sizeof app.tray_status);
+    app.tray_busy = busy;
+    char tip[96];
+    snprintf(tip, sizeof tip, "Search - %s", status);
+    tray_show(tip, busy, status);
+}
+
+static void window_sized(void)
+{
+    app.s = wm_window_surface(app.window);
+    app.w = app.s->width;
+    app.h = app.s->height;
+    fit_columns();
+    clamp_scroll();
+}
+
+static bool open_window(void)
+{
+    int err = 0;
+    app.window = wm_window_open("Search", app.prefs.width, app.prefs.height, WM_FLAG_RESIZABLE,
+                                "search", &err);
+    if (app.window == NULL) {
+        printf("search: can't open a window: %s\n", error_name(err));
+        return false;
+    }
+    app.focused = true;
+    app.resizing = -1;
+    app.menu_open = false;
+    window_sized();
+    return true;
+}
+
+/* Minimized: into the tray (the window closes; everything else stays). */
+static void to_tray(void)
+{
+    app.prefs.width = app.w;
+    app.prefs.height = app.h;
+    save_prefs();
+    char status[WM_TRAY_LABEL_MAX];
+    index_status(status, sizeof status);
+    if (tray_show("Search", worker_busy(), status) < 0)
+        return;                         /* no tray after all: stay minimized */
+    tray_update(true);
+    wm_window_close(app.window);
+    app.window = NULL;
+    app.s = NULL;
+}
+
+/* Out of the tray (or to the front), the search box ready for typing. */
+static void show_window(bool select_all)
+{
+    if (app.window == NULL) {
+        if (!open_window()) {
+            app.gone = !tray_shown();
+            return;
+        }
+        tray_hide();
+    } else {
+        wm_window_control(wm_window_id(app.window), WM_ACTION_ACTIVATE);
+    }
+    if (select_all) {
+        app.anchor = 0;
+        app.cursor = app.length;
+    }
+}
+
+/* The settings window's hooks. */
+static void options_changed(bool index_changed)
+{
+    if (index_changed)
+        request_walk(true);
+}
+
+static void options_index_now(void)
+{
+    request_walk(false);
+}
+
+static bool options_indexing(void)
+{
+    return worker_busy();
+}
+
+static void open_options(void)
+{
+    static const struct options_hooks hooks = {
+        .changed = options_changed,
+        .index_now = options_index_now,
+        .status = index_status,
+        .indexing = options_indexing,
+    };
+    options_open(&app.prefs, app.settings, &hooks);
+}
+
+/* Handle one event (with the view held); true: redraw. */
+static bool on_event(const struct wm_event *e)
+{
+    if (options_event(e))
+        return false;
+    switch (e->type) {
+    case WM_EVENT_GONE:
+        app.gone = true;
+        return false;
+    case WM_EVENT_TRAY:
+        if (e->button == BUTTON_LEFT || e->button == BUTTON_MIDDLE)
+            show_window(false);
+        return true;
+    case WM_EVENT_TRAY_MENU:
+        switch (e->item) {
+        case TRAY_SHOW:      show_window(false); return true;
+        case TRAY_INDEX_NOW: request_walk(false); return true;
+        case TRAY_SETTINGS:  open_options(); return false;
+        case TRAY_QUIT:      app.gone = true; return false;
+        default:             return false;
+        }
+    case WM_EVENT_SUMMON:
+        show_window(true);
+        return true;
+    default:
+        break;
+    }
+    if (e->window == NULL || e->window != app.window)
+        return false;
+    switch (e->type) {
+    case WM_EVENT_CLOSE:
+        app.gone = true;
+        return false;
+    case WM_EVENT_KEY:
+        if (!on_key(&e->input))
+            app.gone = true;
+        return true;
+    case WM_EVENT_POINTER:
+        on_pointer(&e->input);
+        return true;
+    case WM_EVENT_RESIZE:
+        window_sized();
+        return true;
+    case WM_EVENT_FOCUS:
+        app.focused = e->on;
+        return true;
+    case WM_EVENT_VISIBLE:
+        if (!e->on && app.prefs.tray && tray_available()) {
+            to_tray();
+            return false;
+        }
+        return e->on;
+    default:
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------ the worker -- */
+
+/* Take what the worker finished; true: the window changed. Never with
+ * the view held (the thread is joined). */
+static bool worker_finished(void)
+{
+    struct index fresh;
+    struct worker_result r;
+    if (!worker_take(&fresh, &r))
+        return false;
+    if (r.job == WORKER_LOADING) {
+        if (r.error == 0) {
+            app.index = fresh;
+            app.have = true;
+            app.index_hash = r.options_hash;
+            app.problem[0] = '\0';
+            if (search_prefs_refresh_due(app.index.built_at, clock_now(),
+                                         app.prefs.refresh_hours) || options_differ())
+                request_walk(false);
+        } else {
+            if (r.error != -ENOENT)
+                snprintf(app.problem, sizeof app.problem, "the saved index %s: built again",
+                         r.why);
+            request_walk(false);
+        }
+    } else if (r.error == 0) {
+        /* The new index takes the old one's place; the selection stays
+         * if the same path is still there. */
+        char path[SEARCH_PATH_MAX];
+        app.cur = app.have ? &app.index : NULL;
+        bool had = app.have && selected_path(path, sizeof path);
+        app.cur = NULL;
+        if (app.have)
+            index_free(&app.index);
+        app.index = fresh;
+        app.have = true;
+        app.index_hash = r.options_hash;
+        app.save_error = r.save_error;
+        app.problem[0] = '\0';
+        if (r.save_error)
+            snprintf(app.problem, sizeof app.problem, "not saved: %s",
+                     error_name(r.save_error));
+        search_state_reset(&app.st);
+        app.cur = &app.index;
+        search_keeping(had ? index_find_path(&app.index, path) : SEARCH_NO_PARENT);
+        if (app.selected >= 0)
+            reveal(app.selected);
+        app.cur = NULL;
+    } else if (r.error != -EINTR) {
+        snprintf(app.problem, sizeof app.problem, "indexing failed: %s", r.why);
+    }
+    if (!app.have)
+        search_state_reset(&app.st);    /* its results were the walk's */
+    return true;
+}
+
+/* Start what is wanted; when nothing runs, a walk when one is due. */
+static void schedule(void)
+{
+    if (app.restart_walk && worker_job() == WORKER_WALKING) {
+        worker_cancel();
+        if (!app.have)
+            search_state_reset(&app.st);
+    }
+    if (worker_busy())
+        return;
+    if (!app.want_walk && app.have &&
+        search_prefs_refresh_due(app.index.built_at, clock_now(), app.prefs.refresh_hours))
+        app.want_walk = true;
+    if (app.want_walk)
+        start_walk();
+}
+
+/* How long to wait for the next event. */
+static uint64_t next_timeout(void)
+{
+    if (worker_busy())
+        return BUSY_TICK_MS;
+    if (!app.have)
+        return IDLE_TICK_MS;
+    int64_t next = search_prefs_next_refresh(app.index.built_at, app.prefs.refresh_hours);
+    int64_t left = next - clock_now();
+    if (left <= 0)
+        return 1;
+    if (left > IDLE_TICK_MS / 1000)
+        return IDLE_TICK_MS;
+    return (uint64_t)left * 1000;
+}
+
 /* --------------------------------------------------------------- main -- */
+
+static int usage(void)
+{
+    printf("usage: search [WORDS]    find files and folders by name\n"
+           "       search --tray     start in the tray (at login)\n"
+           "       search --print [--in DIR] [--sort name|size|date|path] WORDS...\n"
+           "                         print them (the console's 'search')\n"
+           "       search --selftest check the search rules\n"
+           "       search --bench [N] time the index and the searches\n");
+    return 2;
+}
 
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return search_selftest();
+    if (argc >= 2 && strcmp(argv[1], "--bench") == 0)
+        return search_bench(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--print") == 0)
         return search_print(argc, argv);
-    if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
-        printf("usage: search [WORDS]    find files and folders by name\n"
-               "       search --print [--in DIR] [--sort name|size|date|path] WORDS...\n"
-               "                         print them (the console's 'search')\n"
-               "       search --selftest check the search rules\n");
-        return 2;
-    }
-    if (argc == 2) {
+    bool start_in_tray = argc == 2 && strcmp(argv[1], "--tray") == 0;
+    if (!start_in_tray && (argc > 2 || (argc == 2 && argv[1][0] == '-')))
+        return usage();
+    if (argc == 2 && !start_in_tray) {
         strlcpy(app.text, argv[1], sizeof app.text);
         app.length = app.cursor = app.anchor = strlen(app.text);
     }
     app.selected = -1;
     app.resizing = -1;
     app.last_click_row = -1;
-    app.focused = true;
-    app.widths[COL_SIZE] = 90;
-    app.widths[COL_DATE] = 140;
+    app.last_edge = -1;
+    app.settings = settings_open(SEARCH_PREFS_DOMAIN);
+    prefs_load(app.settings, &app.prefs);
+    search_state_init(&app.st);
+    index_init(&app.index);
     load_icon(&app.icon_folder, app.icon_pixels[0], "/res/folder.bmp");
     load_icon(&app.icon_file, app.icon_pixels[1], "/res/file.bmp");
+    load_icon(&app.icon_gear, app.icon_pixels[2], "/res/settings.bmp");
 
-    int err = 0;
-    app.window = wm_window_open("Search", 960, 600, WM_FLAG_RESIZABLE, "search", &err);
-    if (app.window == NULL) {
-        printf("search: can't open a window: %s\n", error_name(err));
+    if (start_in_tray && tray_available()) {
+        char status[WM_TRAY_LABEL_MAX];
+        index_status(status, sizeof status);
+        if (tray_show("Search", false, status) < 0 && !open_window())
+            return 1;
+    } else if (!open_window()) {
         return 1;
     }
-    app.s = wm_window_surface(app.window);
-    app.w = app.s->width;
-    app.h = app.s->height;
-    fit_columns();
+    if (!worker_load())
+        request_walk(false);
 
-    index_init(&app.index);
-    app.index.skip = skip_places;
-    app.index.skip_count = sizeof skip_places / sizeof skip_places[0];
-    index_start(&app.index, "/");
-    search();
+    view_begin();
     draw();
-
+    view_end();
     while (!app.gone) {
-        /* While indexing: walk a little, then look at the events. */
-        uint64_t timeout = app.index.walking ? 0 : TIMEOUT_FOREVER;
         struct wm_event e;
-        int r = wm_wait_event(&e, timeout);
+        int r = wm_wait_event(&e, next_timeout());
         if (r < 0)
             break;
-        bool redraw = false;
-        if (r > 0) {
-            switch (e.type) {
-            case WM_EVENT_GONE:
-                app.gone = true;
-                break;
-            case WM_EVENT_CLOSE:
-                app.gone = true;
-                break;
-            case WM_EVENT_KEY:
-                if (!on_key(&e.input))
-                    app.gone = true;
-                redraw = true;
-                break;
-            case WM_EVENT_POINTER:
-                on_pointer(&e.input);
-                redraw = true;
-                break;
-            case WM_EVENT_RESIZE:
-                app.s = wm_window_surface(app.window);
-                app.w = app.s->width;
-                app.h = app.s->height;
-                fit_columns();
-                clamp_scroll();
-                redraw = true;
-                break;
-            case WM_EVENT_FOCUS:
-                app.focused = e.on;
-                redraw = true;
-                break;
-            case WM_EVENT_VISIBLE:
-                redraw = e.on;
-                break;
-            default:
-                break;
-            }
-            if (app.gone)
-                break;
+        bool redraw = r == 0;           /* a tick: progress, the age */
+        if (worker_done())
+            redraw |= worker_finished();
+        schedule();
+
+        view_begin();
+        if (r > 0)
+            redraw |= on_event(&e);
+        if (app.gone) {
+            view_end();
+            break;
         }
-        if (app.index.walking) {
-            bool still = index_step(&app.index, 12);
-            uint64_t now = uptime_ms();
-            if (!still || now - app.last_search >= REFRESH_MS) {
-                if (app.index.version != app.searched_version || !still)
-                    search();
-                redraw = true;
-            }
+        /* Results that no longer fit the index (it was swapped), or new
+         * entries in a walk shown live. */
+        uint64_t now = uptime_ms();
+        if (app.cur != NULL && !results_valid()) {
+            search();
+            redraw = true;
+        } else if (walking_live() && app.cur->version != app.st.version &&
+                   now - app.last_search >= REFRESH_MS) {
+            search();
+            redraw = true;
         }
         if (redraw)
             draw();
+        view_end();
+        if (r == 0) {
+            tray_update(false);
+            options_refresh();
+        }
     }
-    wm_window_close(app.window);
-    index_free(&app.index);
-    free(app.results);
+    if (app.window != NULL) {
+        app.prefs.width = app.w;
+        app.prefs.height = app.h;
+        save_prefs();
+        wm_window_close(app.window);
+    }
+    options_close();
+    tray_hide();
+    worker_cancel();
+    if (app.have)
+        index_free(&app.index);
+    search_state_free(&app.st);
+    settings_close(app.settings);
     return 0;
 }
