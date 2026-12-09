@@ -1,0 +1,164 @@
+/*
+ * apps.h - INSTALLED APPS: /InstalledApps and the list of installed apps
+ * (PLAN.md "After Stage F", items 2-6; debt K13).
+ *
+ * WHAT AN APP IS
+ * One self-contained folder, /InstalledApps/NAME/, holding app.conf, its
+ * program and its files - nothing else, no links, everything root's and
+ * read-only to everyone else. It travels as one file, NAME.kapp (the
+ * folder packed as a zip: user/programs/kondensar/install.c). Apps never
+ * depend on other apps; an app's data is in each person's home
+ * (~/AppData/NAME), never in its folder.
+ *
+ * WHERE: ONLY ON THE PERSISTENT PARTITION
+ * /InstalledApps shows Kovalen/Apps on the encrypted homes volume (the
+ * boot stick's own partition, "Keep your files on this stick";
+ * session/vault.h), bound there by session/homes.c while /home is on it.
+ * Without that volume there is no /InstalledApps and nothing can be
+ * installed (-ENODEV: the installer says how to set it up). Never in RAM.
+ *
+ * THE LIST OF INSTALLED APPS (root's, kept like the execution policy)
+ * The file `installed-apps` in the security store (Kovalen/System on the
+ * same volume, security/store.c): only the security service - or the
+ * kernel itself - may change it; root's programs can't. Format
+ * (apps_list_parse, strictly: one wrong byte and the whole file is
+ * refused, so then no installed app runs):
+ *
+ *   # comments (whole lines starting with '#')
+ *   kovalen-installed-apps 1                      the first other line
+ *   app<TAB>NAME<TAB>GEN<TAB>PROGRAM<TAB>B2       one line per app
+ *
+ *   NAME     the app's folder: 1-32 of a-z 0-9 - _, starting with a
+ *            letter or digit (apps_name_ok); unique in the file
+ *   GEN      16 lowercase hex digits: which install of it (its folder
+ *            was ".install-NAME-GEN" while it was being installed)
+ *   PROGRAM  the program's path inside the folder ("hello",
+ *            "bin/hello"): parts of A-Z a-z 0-9 . _ -, not starting with
+ *            '.', at most 4 parts, 1-127 bytes (apps_program_ok)
+ *   B2       128 lowercase hex digits: the BLAKE2b-512 of the app's
+ *            MANIFEST, below
+ * Every line ends with '\n' (no '\r'); at most APPS_MAX apps.
+ *
+ * THE MANIFEST (never stored: computed from the folder at install and at
+ * every start of the program, apps.c)
+ *   kovalen-app-manifest 1\n
+ *   d<TAB>PATH\n                         a folder
+ *   f<TAB>SIZE<TAB>B2<TAB>PATH\n         a file: its size (decimal) and the
+ *                                        BLAKE2b-512 of its bytes
+ * one line for everything in the folder, by PATH (relative, '/'-separated)
+ * in byte order. So the one hash in the list covers every name, every
+ * size and every byte of the app: a changed byte, an added, removed or
+ * renamed file all give another hash.
+ *
+ * THE HASH RULE (security/policy.c asks apps_check_image)
+ * A program under /InstalledApps runs only if it is the PROGRAM of a NAME
+ * on the list and the app's manifest, computed now - the program's own
+ * bytes read through the very open file that will be mapped, with writing
+ * to it already denied - has the list's hash. Otherwise -EUNTRUSTED, and
+ * the log says "install it again".
+ */
+#ifndef SECURITY_APPS_H
+#define SECURITY_APPS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define APPS_MAX              32          /* the list fits SECURITY_REQUEST_DATA_MAX */
+#define APPS_NAME_MAX         32          /* bytes, without the '\0'           */
+#define APPS_PROGRAM_MAX      127
+#define APPS_GEN_DIGITS       16
+#define APPS_HASH_HEX         128
+#define APPS_LIST_FILE        "installed-apps"   /* in the security store     */
+#define APPS_LIST_HEADER      "kovalen-installed-apps 1"
+#define APPS_MANIFEST_HEADER  "kovalen-app-manifest 1"
+#define APPS_PATH             "/InstalledApps"
+#define APPS_DISK_FOLDER      "Kovalen/Apps"     /* on the encrypted homes    */
+/* A whole app: what one start may hash. */
+#define APPS_FILES_MAX        4096
+#define APPS_BYTES_MAX        (512ull << 20)
+#define APPS_DEPTH_MAX        8
+#define APPS_ENTRY_PATH_MAX   255
+
+struct app_entry {
+    char    name[APPS_NAME_MAX + 1];
+    char    gen[APPS_GEN_DIGITS + 1];
+    char    program[APPS_PROGRAM_MAX + 1];
+    uint8_t hash[64];
+};
+
+/* ------------------------------------------- apps_list.c (no kernel) -- */
+
+bool apps_name_ok(const char *name);
+bool apps_program_ok(const char *program);
+bool apps_gen_ok(const char *gen);
+/* May a name inside an app's folder be in a manifest (one part: no '/',
+ * not "." or "..", no control characters, no TAB, 1-255 bytes)? */
+bool apps_part_ok(const char *part, size_t length);
+
+/* Parse the list: 0 and *count_out, or -EINVAL (the whole file is
+ * refused). `out` holds APPS_MAX entries. */
+int    apps_list_parse(const char *text, size_t size, struct app_entry *out, size_t *count_out);
+/* Format `count` entries: the bytes written (always < size when size is
+ * at least apps_list_size(count)), 0 if it doesn't fit. */
+size_t apps_list_format(char *out, size_t size, const struct app_entry *entries, size_t count);
+size_t apps_list_size(size_t count);
+
+/* -------------------------------------------------- apps.c (kernel) -- */
+
+struct vfs_file;
+struct filesystem;
+struct security_app;
+
+/*
+ * session/homes.c: the apps' folder is `dir` (absolute: APPS_PATH, the
+ * bind of the encrypted homes' Kovalen/Apps) on `fs`, which must also hold
+ * the security store. NULL fs: there is none (homes in memory or on a
+ * FAT32 disk): nothing can be installed and nothing there runs.
+ * The list is read (and an install cut short finished or undone) by
+ * apps_load_store, which security_store_attach calls.
+ */
+void apps_attach(struct filesystem *fs, const char *dir);
+void apps_detach(void);
+void apps_load_store(void);
+/* Is there a place for apps now? */
+bool apps_available(void);
+
+/*
+ * The hash rule (policy.c). apps_in_place: is this open file in the apps'
+ * folder (its path under it, on its file system)? Then only
+ * apps_check_image decides: `image` is the program's open file, writing
+ * to it denied; 0 if it is an installed app's program and the app is
+ * exactly as installed, -EUNTRUSTED otherwise (`why` says why, for the
+ * log; may be NULL).
+ */
+bool apps_in_place(const struct vfs_file *file);
+int  apps_check_image(struct vfs_file *image, char *why, size_t why_size);
+/* The last reason the app NAME was refused, for `run` (false: none). */
+bool apps_refusal(const char *name, char *why, size_t why_size);
+
+/* spawn's "NAME": the program of the installed app NAME
+ * ("/InstalledApps/NAME/PROGRAM", FILE_PATH_MAX), if there is one. */
+bool apps_program_path(const char *name, char *out);
+
+/*
+ * Installing (SYS_SECURITY's SECURITY_APP_*; root only, checked by the
+ * caller). begin: a new hidden folder for NAME in the apps' folder, its
+ * path to `staging_out` (FILE_PATH_MAX). commit: that folder, filled,
+ * becomes the app (see apps.c for the steps and what a power cut leaves).
+ * abort: it goes. remove: the app goes, its data in the homes stays.
+ */
+int  apps_begin(const char *name, char *staging_out);
+int  apps_commit(const char *name, const char *staging, const char *program);
+int  apps_abort(const char *staging);
+int  apps_remove(const char *name);
+/* SECURITY_APP_LIST: up to `max` into `out`; how many there are, or
+ * -ENODEV (no place for apps). */
+long apps_list(struct security_app *out, size_t max);
+
+/* Tests: stop apps_commit at a point (1: before the list is written, 2:
+ * after it, before the folders are renamed) as a power cut would - nothing
+ * after it is done, nothing is cleaned up; -EINTR. 0: off. */
+void apps_test_cut(int point);
+
+#endif

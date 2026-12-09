@@ -34,6 +34,7 @@
 #include "lib/kprintf.h"
 #include "lib/random.h"
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
+#include "security/apps.h"         /* installed apps by name */
 #include "sched/poll.h"
 #include "proc/signal.h"
 #include "net/service.h"          /* the network service ending */
@@ -397,6 +398,10 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     /* Running a file needs r and x for the one who will run it. */
     struct file_info info;
     int err = vfs_stat(path, &info);
+    /* Not a system program: an installed app of that name runs its
+     * program (security/apps.h; the hash rule still decides). */
+    if (err == -ENOENT && strchr(program, '/') == NULL && apps_program_path(program, path))
+        err = vfs_stat(path, &info);
     if (err == 0 && info.type == FILE_TYPE_FILE)
         err = cred_check(&cred, &info, ACCESS_READ | ACCESS_EXEC);
     if (err < 0)

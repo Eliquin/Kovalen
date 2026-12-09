@@ -39,6 +39,7 @@
  * stop it (shutdown; an unresponsive service), never a program.
  */
 #include "security/security.h"
+#include "security/apps.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "proc/accounts.h"
@@ -517,6 +518,39 @@ static int64_t status(uint64_t out)
     return copy_to_user((void *)out, &s, sizeof s) < 0 ? -EFAULT : 0;
 }
 
+/* SECURITY_APP_BEGIN .. _REMOVE, the caller root. */
+static int64_t app_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c)
+{
+    char name[APPS_NAME_MAX + 2];
+    char path[FILE_PATH_MAX], program[APPS_PROGRAM_MAX + 2];
+    long n;
+    int err;
+    if (op == SECURITY_APP_ABORT) {
+        if ((err = user_path(a, path)) < 0)
+            return err;
+        return apps_abort(path);
+    }
+    n = copy_string_from_user(name, (const char *)a, sizeof name);
+    if (n < 0)
+        return n == -ENAMETOOLONG ? -EINVAL : n;
+    switch (op) {
+    case SECURITY_APP_BEGIN:
+        err = apps_begin(name, path);
+        if (err == 0 && copy_to_user((void *)b, path, strlen(path) + 1) < 0)
+            err = -EFAULT;
+        return err;
+    case SECURITY_APP_COMMIT:
+        if ((err = user_path(b, path)) < 0)
+            return err;
+        n = copy_string_from_user(program, (const char *)c, sizeof program);
+        if (n < 0)
+            return n == -ENAMETOOLONG ? -EINVAL : n;
+        return apps_commit(name, path, program);
+    default:
+        return apps_remove(name);
+    }
+}
+
 int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
@@ -581,6 +615,26 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         struct process *p = process_current();
         return security_events_report(me.uid, p != NULL ? process_pid(p) : 0,
                                       p != NULL ? p->name : thread_current_name(), text);
+    }
+    case SECURITY_APP_BEGIN:
+    case SECURITY_APP_COMMIT:
+    case SECURITY_APP_ABORT:
+    case SECURITY_APP_REMOVE:
+        if (!cred_is_root(&me))
+            return -EPERM;
+        return app_syscall(op, a, b, c);
+    case SECURITY_APP_LIST: {
+        size_t max = b > APPS_MAX ? APPS_MAX : (size_t)b;
+        if (max > 0 && !user_range_ok(a, max * sizeof(struct security_app)))
+            return -EFAULT;
+        struct security_app *list = kmalloc(sizeof *list * APPS_MAX);
+        if (list == NULL)
+            return -ENOMEM;
+        long total = apps_list(list, max);
+        size_t n = total > 0 ? ((size_t)total < max ? (size_t)total : max) : 0;
+        err = n > 0 && copy_to_user((void *)a, list, n * sizeof *list) < 0 ? -EFAULT : 0;
+        kfree(list);
+        return err < 0 ? err : total;
     }
     case SECURITY_SERVICE_WAIT:
         return security_service_wait((struct security_request *)a, b);
