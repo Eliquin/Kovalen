@@ -230,7 +230,7 @@ int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
     case POWER_POLICY_LID:
         if (a > 0xFFFFFFFFull)
             return -EINVAL;
-        return battery_set_lid_action((uint32_t)a, me.uid);
+        return battery_set_lid_action((uint32_t)a);
     case POWER_POLICY_BUTTON_SHOWN:
         return a != 0 ? -EINVAL : battery_button_shown();
     case POWER_POLICY_BUTTON_CANCEL:

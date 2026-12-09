@@ -19,6 +19,8 @@
 #include "drivers/timer.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "session/session.h"
+#include "proc/cred.h"
 
 #define UNKNOWN HWINFO_POWER_UNKNOWN
 
@@ -631,6 +633,39 @@ KTEST(battery_lid_set_to_do_nothing)
     KCHECK(nothing);
     KCHECK_EQ(back, 0);
     KCHECK(fired);
+}
+
+/* "Do nothing" set by root (this test's thread) while someone is logged
+ * in holds for that login - and goes when it ends. (The full run once
+ * failed here: an earlier test had left a person logged in, and the
+ * setting was tied to the caller's uid, not to the login.) */
+KTEST(battery_lid_do_nothing_holds_for_the_login_in_force)
+{
+    if (!setup(true))
+        return;
+    session_test_forget();
+    session_test_login("ktuser", CRED_USER);
+    int set = sys_power_policy(POWER_POLICY_LID, HWINFO_LID_NOTHING, 0, 0, 0);
+    battery_test_refresh();
+    bool holds = now_state().lid_action == HWINFO_LID_NOTHING;
+    session_test_forget();              /* ktuser logs out */
+    battery_test_refresh();
+    bool gone = now_state().lid_action == HWINFO_LID_SHUT_DOWN;
+    /* Set with nobody logged in, then someone logs in: not theirs. */
+    int again = sys_power_policy(POWER_POLICY_LID, HWINFO_LID_NOTHING, 0, 0, 0);
+    battery_test_refresh();
+    bool nobody = now_state().lid_action == HWINFO_LID_NOTHING;
+    session_test_login("ktuser", CRED_USER);
+    battery_test_refresh();
+    bool not_theirs = now_state().lid_action == HWINFO_LID_SHUT_DOWN;
+    session_test_forget();
+    cleanup();
+    KCHECK_EQ(set, 0);
+    KCHECK(holds);
+    KCHECK(gone);
+    KCHECK_EQ(again, 0);
+    KCHECK(nobody);
+    KCHECK(not_theirs);
 }
 
 KTEST(battery_power_button_asks_before_shutting_down)

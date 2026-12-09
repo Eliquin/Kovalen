@@ -365,9 +365,9 @@ struct handle_wait {
  * op or value.
  *
  *   POWER_POLICY_LID (a = HWINFO_LID_SHUT_DOWN or HWINFO_LID_NOTHING)
- *       What closing the lid does. It holds for the login of the person
- *       who set it: when they log out (or someone else logs in) it goes
- *       back to shutting down, so the login screen always shuts down. The
+ *       What closing the lid does. It holds for the login in force when it
+ *       is set (by that person, or by root): when they log out (or someone
+ *       else logs in) it goes back to shutting down, so the login screen always shuts down. The
  *       desktop sets it from [power] lid in the person's desktop.conf
  *       (Settings > Power).
  *   POWER_POLICY_BUTTON_SHOWN

@@ -153,9 +153,10 @@ void battery_power_button(void);
 void battery_read(struct hwinfo_power *out, bool root);
 
 /* SYS_POWER_POLICY's operations, after the caller was checked: 0 or -errno
- * (abi/syscall.h). `uid` is who asks (the lid setting holds for their
- * login). */
-int battery_set_lid_action(uint32_t action, uint32_t uid);
+ * (abi/syscall.h). The lid setting holds for the login in force when it
+ * is set - whoever set it (that person, or root on their behalf) - and
+ * reverts to shutting down once that login has ended. */
+int battery_set_lid_action(uint32_t action);
 int battery_button_shown(void);
 int battery_button_cancel(void);
 

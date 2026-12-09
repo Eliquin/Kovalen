@@ -66,8 +66,8 @@ static uint64_t button_sequence;
 static uint64_t button_asked_at;
 static bool button_shown;
 static uint32_t lid_action = HWINFO_LID_SHUT_DOWN;
-static uint32_t lid_setter_uid;
-static bool lid_setter_logged_in;
+static uint32_t lid_login_uid;           /* the login "Do nothing" is for     */
+static bool lid_login_in;               /* ... or nobody logged in (tests)    */
 static uint32_t lid_closes;
 static bool fired;
 static uint32_t fired_reason;
@@ -142,32 +142,33 @@ static void fire(uint32_t reason)
 /* ---- the lid setting ---------------------------------------------------------------- */
 
 /* The lid action in force (state_lock held): "Do nothing" only for the
- * login of the person who chose it. */
+ * login in force when it was set (root may set it for that login). */
 static uint32_t lid_action_now(void)
 {
     if (lid_action == HWINFO_LID_SHUT_DOWN)
         return HWINFO_LID_SHUT_DOWN;
     struct cred who;
     bool logged_in = session_user(NULL, 0, &who);
-    bool same = logged_in ? lid_setter_logged_in && who.uid == lid_setter_uid
-                          : !lid_setter_logged_in;
+    bool same = logged_in ? lid_login_in && who.uid == lid_login_uid
+                          : !lid_login_in;
     if (!same)
         lid_action = HWINFO_LID_SHUT_DOWN;      /* they left: back to the default */
     return lid_action;
 }
 
-int battery_set_lid_action(uint32_t action, uint32_t uid)
+int battery_set_lid_action(uint32_t action)
 {
     if (action != HWINFO_LID_SHUT_DOWN && action != HWINFO_LID_NOTHING)
         return -EINVAL;
     if (!running)
         return -ENODEV;
-    bool logged_in = session_user(NULL, 0, NULL);
+    struct cred who = { 0, 0 };
+    bool logged_in = session_user(NULL, 0, &who);
     uint64_t flags = spin_lock_irqsave(&state_lock);
     bool changed = lid_action != action;
     lid_action = action;
-    lid_setter_uid = uid;
-    lid_setter_logged_in = logged_in;
+    lid_login_uid = logged_in ? who.uid : 0;
+    lid_login_in = logged_in;
     published.lid_action = action;
     if (changed)
         published.generation++;
