@@ -129,10 +129,16 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   lua.org or its PUC-Rio mirror) for the real-program test; `musl.mk`
   unpacks it into `build/musl/lua` and runs Lua's own Makefile with
   `CC=tools/kovalen-musl-gcc`.
+* `tools/fetch_zlib.sh` fetches zlib 1.3.1's release tarball the same way
+  (SHA-256 `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`,
+  zlib's GitHub release or zlib.net's archive); `musl.mk` unpacks it into
+  `build/musl/zlib`, runs `./configure --static` and `make minigzip`
+  with `CC=tools/kovalen-musl-gcc`.
 * Programs built with musl that ship on the test ISO are listed in
-  `MUSL_PROGRAMS` in the GNUmakefile (test-only, stripped and hashed like
-  every program). Building the test ISO therefore needs the tarball:
-  `make` fetches it once.
+  `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
+  program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `muslbench` - go
+  on the user's stick too, the rest are test-only. Building either ISO
+  therefore needs the tarballs: `make` fetches them once.
 
 ## 4. Kernel changes
 
@@ -702,6 +708,10 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   13 event calls and `memfd_create` in the layer (section 5.6).
 * Lua 5.4.7, unchanged, built by its own Makefile with
   `CC=tools/kovalen-musl-gcc` (section 8).
+* zlib 1.3.1's `minigzip`, unchanged, built by zlib's own configure and
+  Makefile (section 8). Lua, `minigzip` and `muslbench` are on the
+  user's stick too (`MUSL_SHIPPED`), the rest of the musl programs only
+  on the test ISO.
 * Benchmarks of musl against `user/lib` (section 8.2).
 * A host fuzzer of the layer's conversions (section 8).
 * Crash resilience: a musl program that faults takes down only itself
@@ -784,13 +794,21 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     its release tarball (`tools/fetch_lua.sh`, SHA-256 checked, in
     `external/`), built by its own Makefile (`posix` settings) with
     `CC=tools/kovalen-musl-gcc`, not one file changed, shipped as
-    `/bin/lua` on the test ISO. The KTEST writes a script to `/tmp` and
+    `/bin/lua` on both ISOs (about 460 KB on the stick). The KTEST writes a script to `/tmp` and
     runs it: 34 checks - numbers through printf and strtod, string
     patterns, `string.pack`, utf8, sorting, closures, coroutines, errors
     through setjmp/longjmp, the C stack overflowing safely, 200 000 small
     tables allocated and collected, files in `/tmp` (lines, seek,
     rename, remove, `tmpname`), `strerror`, `os.time`/`os.date`/`mktime`,
     `load` and `string.dump`.
+  - `minigzip` (`minigzip_built_unchanged_with_musl_packs_and_unpacks_gzip`):
+    zlib 1.3.1's own small gzip, from its release tarball
+    (`tools/fetch_zlib.sh`, SHA-256 checked), built by zlib's configure
+    and Makefile, not one file changed; about 210 KB on the stick. The
+    KTEST packs 200 KB (half text, half random) with `-9` - the original
+    goes, the `.gz` has gzip's magic and is smaller - and unpacks it
+    byte for byte; opens a `.gz` the build machine's gzip made; and a
+    damaged `.gz` ends with minigzip's own error (exit 1), not a crash.
   - `muslbench` and `libbench` (`libc_benchmarks_run_with_musl_and_with_user_lib`):
     section 8.2.
 * **The host fuzzer** (`make fuzz-net-quick` runs it with the others, a

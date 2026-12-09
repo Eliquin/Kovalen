@@ -127,8 +127,8 @@ build/musl/bin/libctest: $(LIBC_TEST_DIR)/.fetched tools/build_libc_test.sh \
 # Lua 5.4.7, a real program built UNCHANGED (docs/MUSL.md section 8.3):
 # the release tarball (tools/fetch_lua.sh, SHA-256 checked) unpacked into
 # build/musl/lua and built by Lua's own Makefile, its "posix" settings,
-# with the musl wrapper as the compiler. Shipped as /bin/lua on the test
-# ISO; a KTEST runs a script with it.
+# with the musl wrapper as the compiler. Shipped as /bin/lua on both
+# ISOs; a KTEST runs a script with it.
 LUA_VERSION := 5.4.7
 LUA_TARBALL := external/lua-$(LUA_VERSION).tar.gz
 LUA_DIR     := $(MUSL_DIR)/lua
@@ -149,7 +149,34 @@ $(MUSL_DIR)/bin/lua: $(LUA_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	    { tail -30 $(LUA_DIR)/build.log; exit 1; }
 	@cp $(LUA_DIR)/src/lua $@
 
-# On the test ISO (GNUmakefile: MUSL_PROGRAMS, test-only), stripped and
+# minigzip, zlib 1.3.1's own small gzip (docs/MUSL.md section 8): the
+# release tarball (tools/fetch_zlib.sh, SHA-256 checked) unpacked into
+# build/musl/zlib, configured by zlib's own configure (--static) and built
+# by its own Makefile with the musl wrapper as the compiler - no file
+# changed. Shipped as /bin/minigzip on both ISOs; a KTEST packs and
+# unpacks with it and opens a file the build machine's gzip made.
+ZLIB_VERSION := 1.3.1
+ZLIB_TARBALL := external/zlib-$(ZLIB_VERSION).tar.gz
+ZLIB_DIR     := $(MUSL_DIR)/zlib
+$(ZLIB_TARBALL): tools/fetch_zlib.sh
+	tools/fetch_zlib.sh
+	@touch $@
+$(ZLIB_DIR)/.unpacked: $(ZLIB_TARBALL)
+	@echo "  ZLIB unpack $(ZLIB_VERSION)"
+	@mkdir -p $(ZLIB_DIR)
+	@tar -xzf $(ZLIB_TARBALL) -C $(ZLIB_DIR) --strip-components=1
+	@touch $@
+$(MUSL_DIR)/bin/minigzip: $(ZLIB_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (zlib $(ZLIB_VERSION), its own configure and Makefile)"
+	@mkdir -p $(dir $@)
+	@rm -f $(ZLIB_DIR)/minigzip
+	@cd $(ZLIB_DIR) && CC="$(abspath $(MUSL_CC))" CFLAGS="-O2" ./configure --static \
+	    > build.log 2>&1 && $(MAKE) -s minigzip >> build.log 2>&1 || \
+	    { tail -30 build.log; exit 1; }
+	@cp $(ZLIB_DIR)/minigzip $@
+
+# On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench and minigzip
+# on kovalen.iso too, the rest test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules
 # take programs from.
 $(addprefix build/user/bin/,$(MUSL_PROGRAMS)): build/user/bin/%: $(MUSL_DIR)/bin/%

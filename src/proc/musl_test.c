@@ -370,3 +370,96 @@ KTEST(lua_built_unchanged_with_musl_runs_a_script)
     run_checks(ktest_ctx, "lua", argv, 3);
     vfs_unlink(path);
 }
+
+/* zlib's minigzip, built unchanged (docs/MUSL.md section 8.4). It packs a
+ * file into FILE.gz and removes FILE, then unpacks it back, byte for byte;
+ * and it opens a .gz the build machine's gzip made (Python's gzip module,
+ * the same format), so what Kovalen packs and what it reads are real gzip. */
+static const uint8_t host_gz[] = {
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xf3, 0x4d, 0x4c, 0x49,
+    0x55, 0x48, 0xaa, 0x54, 0x48, 0xaf, 0xca, 0x2c, 0x50, 0xc8, 0xcf, 0x53, 0x28, 0xc9,
+    0x00, 0x72, 0x4b, 0x33, 0x73, 0x52, 0x14, 0x72, 0x13, 0x93, 0x33, 0x32, 0xf3, 0x52,
+    0xad, 0x14, 0xbc, 0xf3, 0xcb, 0x12, 0x73, 0x52, 0xf3, 0x14, 0x8a, 0x52, 0x13, 0x53,
+    0x8a, 0x15, 0x32, 0x4b, 0xf4, 0xb8, 0x7c, 0x47, 0x35, 0x8d, 0x6a, 0x1a, 0xd5, 0x34,
+    0x52, 0x34, 0x01, 0x00, 0x12, 0x6a, 0x8d, 0xc3, 0x24, 0x04, 0x00, 0x00,
+};
+static const char host_line[] = "Made by gzip on the build machine: Kovalen reads it.\n";
+
+static bool write_whole(const char *path, const void *data, size_t size)
+{
+    struct vfs_file *file = NULL;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file) < 0)
+        return false;
+    bool ok = vfs_write(file, data, size) == (long)size;
+    vfs_close(file);
+    return ok;
+}
+
+KTEST(minigzip_built_unchanged_with_musl_packs_and_unpacks_gzip)
+{
+    struct cred root = CRED_ROOT;
+    struct file_info info;
+
+    /* 1. Pack and unpack 200 KB: text that compresses, and bytes that don't. */
+    const size_t size = 200 * 1024;
+    uint8_t *data = kmalloc(size);
+    KCHECK(data != NULL);
+    if (data == NULL)
+        return;
+    uint32_t x = 12345;
+    for (size_t i = 0; i < size; i++) {
+        x = x * 1103515245u + 12345u;
+        data[i] = i < size / 2 ? (uint8_t)("Kovalen packs this. "[i % 20]) : (uint8_t)(x >> 24);
+    }
+    KCHECK(write_whole("/tmp/mgz-test.bin", data, size));
+    const char *pack[] = { "minigzip", "-9", "/tmp/mgz-test.bin" };
+    KCHECK_EQ(run(pack, 3, root, false), 0);
+    KCHECK(vfs_stat("/tmp/mgz-test.bin", &info) < 0);        /* removed, as gzip does */
+    void *gz = NULL;
+    size_t gz_size = 0;
+    KCHECK_EQ(vfs_read_whole("/tmp/mgz-test.bin.gz", 1 << 20, &gz, &gz_size), 0);
+    if (gz != NULL) {
+        KCHECK(gz_size > 18 && ((uint8_t *)gz)[0] == 0x1f && ((uint8_t *)gz)[1] == 0x8b);
+        KCHECK(gz_size < size * 6 / 10);                      /* the text half shrank */
+        kfree(gz);
+    }
+    const char *unpack[] = { "minigzip", "-d", "/tmp/mgz-test.bin.gz" };
+    KCHECK_EQ(run(unpack, 3, root, false), 0);
+    KCHECK(vfs_stat("/tmp/mgz-test.bin.gz", &info) < 0);
+    void *back = NULL;
+    size_t back_size = 0;
+    KCHECK_EQ(vfs_read_whole("/tmp/mgz-test.bin", 1 << 20, &back, &back_size), 0);
+    KCHECK_EQ(back_size, size);
+    KCHECK(back != NULL && back_size == size && memcmp(back, data, size) == 0);
+    kfree(back);
+    kfree(data);
+    vfs_unlink("/tmp/mgz-test.bin");
+
+    /* 2. A .gz from another gzip. */
+    KCHECK(write_whole("/tmp/mgz-host.txt.gz", host_gz, sizeof host_gz));
+    const char *open_host[] = { "minigzip", "-d", "/tmp/mgz-host.txt.gz" };
+    KCHECK_EQ(run(open_host, 3, root, false), 0);
+    void *text = NULL;
+    size_t text_size = 0;
+    KCHECK_EQ(vfs_read_whole("/tmp/mgz-host.txt", 1 << 16, &text, &text_size), 0);
+    KCHECK_EQ(text_size, 20 * (sizeof host_line - 1));
+    bool same = text != NULL && text_size == 20 * (sizeof host_line - 1);
+    for (size_t i = 0; same && i < 20; i++)
+        same = memcmp((char *)text + i * (sizeof host_line - 1), host_line,
+                      sizeof host_line - 1) == 0;
+    KCHECK(same);
+    kfree(text);
+    vfs_unlink("/tmp/mgz-host.txt");
+
+    /* 3. A damaged .gz is refused with an error, not a crash. */
+    uint8_t bad[sizeof host_gz];
+    memcpy(bad, host_gz, sizeof bad);
+    bad[20] ^= 0x55;
+    bad[sizeof bad - 6] ^= 0xff;                              /* and the CRC */
+    KCHECK(write_whole("/tmp/mgz-bad.gz", bad, sizeof bad));
+    const char *open_bad[] = { "minigzip", "-d", "/tmp/mgz-bad.gz" };
+    int code = run(open_bad, 3, root, false);
+    KCHECK_EQ(code, 1);                                       /* its error(): exit(1) */
+    vfs_unlink("/tmp/mgz-bad.gz");
+    vfs_unlink("/tmp/mgz-bad");
+}

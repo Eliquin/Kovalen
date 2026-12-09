@@ -2038,6 +2038,9 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 - [Lua](https://www.lua.org/) 5.4.7 by Lua.org, PUC-Rio (MIT license),
   built unchanged as a test of the musl port; fetched with its SHA-256 by
   `tools/fetch_lua.sh`, never committed.
+- [zlib](https://zlib.net/) 1.3.1 by Jean-loup Gailly and Mark Adler
+  (zlib license): its own `minigzip`, built unchanged with musl; fetched
+  with its SHA-256 by `tools/fetch_zlib.sh`, never committed.
 - The AML interpreter: [ACPICA](https://github.com/acpica/acpica) release
   20260930 by Intel Corporation (dual-licensed; used under its BSD-3-Clause
   terms), its core in `src/drivers/acpica/` unchanged, with
@@ -2049,6 +2052,6 @@ Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
 fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT), ACPICA
 (BSD-3-Clause, chosen from its BSD/GPL dual licence). musl, libc-test and
-Lua (all MIT) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
+Lua (all MIT) and zlib (zlib license) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with
 Intel's own redistribution licence, when you build.

@@ -154,7 +154,11 @@ SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
-MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest lua
+MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest lua \
+                 minigzip
+# The ones the user's stick carries too: real programs to try on the
+# hardware (Lua, zlib's minigzip) and the benchmarks to measure there (K248).
+MUSL_SHIPPED  := lua muslbench minigzip
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
@@ -191,7 +195,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 TEST_ONLY_PROGRAMS := audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
-                      $(MUSL_PROGRAMS)
+                      $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
