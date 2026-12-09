@@ -1293,6 +1293,54 @@ app is the first one installed this way.
   cuts, the end-to-end run with refusals); `make test-gpt-stick` installs
   an app on a stick, restarts, changes it, restarts. Debt K223-K228.
 
+**Apps from strangers: signed apps and an app store (owner's decision,
+December 2026; a later stage, after TLS in v0.5).** Today a `.kapp` is
+trusted because the person installing it trusts whoever gave it to them
+(K225: nothing proves who made it). For apps shared between strangers:
+1. *Who signs what (public-key signatures, Ed25519).* Three levels, as
+   in Apple's and Microsoft's schemes, made small:
+   - **The Kovalen root key** - the owner's, kept offline (never on the
+     build machine, never in the repository, like the Secure Boot keys).
+     Its public half is built into every Kovalen release and checked by
+     the boot policy with the rest of the system.
+   - **Developer certificates** - a developer registers on the owner's
+     web page, makes a key pair on their own machine (the private half
+     never leaves it) and sends the public half; the owner signs a small
+     certificate: the developer's name, their public key, an id, valid
+     from/until. The root key signs only certificates, never apps.
+   - **App signatures** - the developer signs each `.kapp` with their
+     private key; the package carries the signature and the certificate.
+2. *Checking before install*: the certificate is signed by the Kovalen
+   root key and in date; the package's signature is the developer's; the
+   developer and the app are not on the **revocation list** (signed by
+   the root key, fetched from the store, also shipped with each
+   release). Any failure: not installed, with the reason. An update
+   must come from the same developer id as the installed app. The
+   installed-apps list records the developer id (closes K225's "who").
+   Unsigned packages stay installable by root after a clear warning
+   (friends sharing apps, the owner's own development).
+3. *The store also checks*: apps submitted to the store are reviewed
+   and counter-signed by the store, so a stolen developer key alone
+   can't publish to it; the store shows who made each app.
+4. *Rights per app* (with the toolkit or before the store): an app says
+   what it needs in `app.conf` - network, sound, files outside its own
+   data folder - and the person is asked; the kernel enforces it.
+   Without this, a signature only says who made an app, not that it is
+   harmless.
+5. *The store app* ("App Store", owner's sketches: a game launcher's
+   layout - December 2026): a sidebar (Library, Store, Downloads,
+   Updates, Settings); the Library as a grid of app covers with an
+   install/open button and search, categories, filters and A-Z; an app
+   page with its cover, description, developer (verified), size,
+   version, rights asked, install path, and Install/Open/Uninstall;
+   Downloads with a speed graph, progress, a queue, pause and cancel;
+   per-app settings. Kovalen's own look (the toolkit: System Monitor,
+   Search, Task Manager), not a copy of the sketches.
+6. *The server side* (the owner's web page): developer registration,
+   certificate signing (offline, by the owner), app submission and
+   review, the catalogue and the revocation list over HTTPS.
+Needs first: TLS (v0.5), the toolkit, per-app rights. A design review
+of the key handling before any key is made.
 **Recovery hardened after an outside review (December 2026).** An
 outside review of the console and recovery code found real gaps, all
 fixed with failure-injection tests: `image --resume` checks that the map

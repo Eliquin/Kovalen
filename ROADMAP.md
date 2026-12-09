@@ -1197,6 +1197,16 @@ processor), laid during the musl port:
 - [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and
       a media player. Hardware decoding needs a GPU driver: far off
 
+**Later: apps from strangers** (after TLS, the toolkit and per-app
+rights; PLAN.md "Apps from strangers"):
+- [ ] Signed apps: the owner's offline Kovalen root key signs developer
+      certificates, developers sign their `.kapp`, the system checks both
+      and a revocation list before installing
+- [ ] Per-app rights (network, sound, files outside the app's data)
+- [ ] The App Store: Library grid, app pages, Downloads with progress
+      and a queue, updates; the owner's web page for developer sign-up,
+      submissions and the catalogue
+
 ## Interrupts by message on the laptop: what to check
 
 On the first boot of an ISO with this work (`log` or the boot screen):
