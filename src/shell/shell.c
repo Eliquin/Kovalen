@@ -45,6 +45,7 @@
 #include "shell/homes_cmds.h"
 #include "shell/time_cmds.h"
 #include "shell/hw_cmds.h"
+#include "shell/acpi_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -640,6 +641,9 @@ static const struct command commands[] = {
       NULL },
     { "lspci",    cmd_lspci,    CAT_DEVICES,  0,
       "list PCI devices", NULL },
+    { "acpi",     cmd_acpi,     CAT_DEVICES,  ROOT,
+      "the firmware's AML: 'acpi', 'acpi tree \\_SB', 'acpi eval PATH._BST', 'acpi events'",
+      NULL },
     { "input",    cmd_input,    CAT_DEVICES,  0,
       "show the keyboard and mouse: devices, pointer, locks", NULL },
     { "keymap",   cmd_keymap,   CAT_DEVICES,  0,

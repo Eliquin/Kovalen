@@ -42,7 +42,7 @@ fi
 EVERYTHING='^(GNUmakefile|tests/(run-tests|stick-lib|quick-test)\.sh|src/(arch|mm|sched|sync|abi|test)/|src/kernel\.[ch])'
 RULES=(
   "host-tests:^(src/lib/|tests/host/)"
-  "test-iommu:^src/drivers/(iommu|usb|net|audio|pci|ahci|nvme)|^src/drivers/.*(pci|ahci|nvme)"
+  "test-iommu:^src/drivers/(iommu|usb|net|audio|pci|ahci|nvme|acpi)|^src/drivers/.*(pci|ahci|nvme)"
   "fuzz-check-storage:^(src/(fs|block)/|tools/fuzz/storage/|src/drivers/usb/msc)"
   "fuzz-net-quick:^(src/net/|tools/fuzz/net)"
   "test-secureboot-if-possible:^(src/(boot|security)/|tools/|tests/secureboot)"
@@ -56,6 +56,7 @@ RULES=(
   "test-service-kill:^(src/(proc|session)/|user/programs/(initk|sessionk|accountk|securityk|netk|diskk|desktop|terminal|service)|tests/service-kill)"
   "test-scrollback:^(src/drivers/(screen|scrollback|serial|keyboard)|src/input/|src/lib/kprintf|src/shell/|tests/scrollback)"
   "test-early-fault:^(src/(arch|boot)/|tests/early-fault)"
+  "test-noaml:^(src/drivers/acpi|src/drivers/acpica/|tests/acpi/)"
 )
 
 parts=()

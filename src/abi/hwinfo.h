@@ -10,7 +10,8 @@
  *   HWINFO_CPU          struct hwinfo_cpu          0        CPUID identity, temperatures,
  *                                                           clocks, voltage, energy, throttling
  *   HWINFO_SMBIOS       struct hwinfo_smbios       0        the firmware's inventory (SMBIOS)
- *   HWINFO_ACPI         struct hwinfo_acpi         0        the ACPI tables' headers
+ *   HWINFO_ACPI         struct hwinfo_acpi         0        the ACPI tables' headers;
+ *                                                           version 2: the AML interpreter
  *   HWINFO_PCI          struct hwinfo_pci          0        every PCI device, its driver
  *   HWINFO_USB          struct hwinfo_usb          0        every USB device Kovalen set up
  *   HWINFO_NVME         struct hwinfo_nvme         disk     identity and SMART/health of
@@ -62,6 +63,9 @@
  *                         the boot options (HWINFO_SYSTEM_V3_SIZE);
  *                         version 4: the boot steps' times (the whole
  *                         structure)
+ *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
+ *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
+ *                         the whole: 1)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -329,6 +333,13 @@ struct hwinfo_acpi_table {
 };
 _Static_assert(sizeof(struct hwinfo_acpi_table) == 48, "struct hwinfo_acpi_table is ABI");
 
+/* hwinfo_acpi.aml_state (version 2): the AML interpreter */
+#define HWINFO_AML_NOT_STARTED  0u
+#define HWINFO_AML_OFF          1u          /* the boot option acpi=noaml     */
+#define HWINFO_AML_NO_TABLES    2u
+#define HWINFO_AML_FAILED       3u
+#define HWINFO_AML_RUNNING      4u
+
 struct hwinfo_acpi {
     struct hwinfo_header h;
     uint32_t count;
@@ -336,8 +347,17 @@ struct hwinfo_acpi {
     uint8_t  reserved[3];
     char     rsdp_oem[8];
     struct hwinfo_acpi_table tables[HWINFO_ACPI_TABLES_MAX];
+    /* Version 2: the AML interpreter (ACPICA, drivers/acpi/aml.h). */
+    uint32_t aml_state;                     /* HWINFO_AML_*                   */
+    uint32_t aml_version;                   /* ACPICA's, e.g. 0x20260930      */
+    uint64_t aml_objects;                   /* in the namespace               */
+    uint64_t aml_methods;
+    uint64_t aml_errors;                    /* logged and counted since boot  */
 };
-_Static_assert(sizeof(struct hwinfo_acpi) == 3104, "struct hwinfo_acpi is ABI");
+#define HWINFO_ACPI_V1_SIZE 3104u
+_Static_assert(__builtin_offsetof(struct hwinfo_acpi, aml_state) == HWINFO_ACPI_V1_SIZE,
+               "struct hwinfo_acpi version 2 is appended");
+_Static_assert(sizeof(struct hwinfo_acpi) == 3136, "struct hwinfo_acpi is ABI");
 
 /* ------------------------------------------------------------------ PCI -- */
 

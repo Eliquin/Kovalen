@@ -98,6 +98,7 @@
 #include "drivers/iommu/iommu.h"
 #include "drivers/ahci.h"
 #include "drivers/acpi.h"
+#include "drivers/acpi/aml.h"
 #include "block/block.h"
 #include "fs/vfs.h"
 #include "fs/storage.h"
@@ -677,6 +678,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * from here on each driver's device reaches only what it is given. */
     STEP(72, "Setting up DMA isolation");
     iommu_init();
+
+    /* The firmware's AML (ACPICA): the EC, the battery, the lid, events.
+     * After the tables and PCI (AML reaches PCI configuration space);
+     * before the drivers, as on other systems. acpi=noaml: not at all. */
+    STEP(73, "Starting ACPI's AML interpreter");
+    acpi_aml_init();
 
     /* USB keyboards and mice: a thread per controller sets it up and
      * serves it, so the boot doesn't wait for the devices. */

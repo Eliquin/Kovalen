@@ -7,6 +7,7 @@
  * isn't ours, so each is mapped (read-only) just while we read it.
  */
 #include "drivers/acpi.h"
+#include "drivers/acpi/aml.h"
 #include "drivers/driver_list.h"
 #include "abi/hwinfo.h"
 #include "boot/boot_info.h"
@@ -547,13 +548,28 @@ void acpi_reset(void)
         ;
 }
 
+bool acpi_table_s5(uint16_t *type_a, uint16_t *type_b)
+{
+    if (!power.ready)
+        return false;
+    *type_a = power.sleep_type_a;
+    *type_b = power.sleep_type_b;
+    return true;
+}
+
 bool acpi_can_power_off(void)
 {
-    return power.ready;
+    uint16_t a, b;
+    return power.ready || acpi_aml_s5(&a, &b);
 }
 
 void acpi_power_off(void)
 {
+    /* With the AML interpreter running, ACPICA does it (\_S5 evaluated
+     * as the firmware wrote it, the GPEs quietened first); this file's
+     * own decoding stays as the fallback, and is all there is with
+     * acpi=noaml. */
+    acpi_aml_power_off();
     if (!power.ready)
         return;
     /* Some chipsets start in "legacy" mode: ask the firmware to switch to

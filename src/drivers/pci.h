@@ -62,6 +62,16 @@ uint16_t pci_read16(const struct pci_device *d, uint8_t offset);
 void     pci_write32(const struct pci_device *d, uint8_t offset, uint32_t value);
 void     pci_write16(const struct pci_device *d, uint8_t offset, uint16_t value);
 
+/* Configuration space by address, for a function no struct pci_device
+ * names (ACPI's AML reaches the chipset's own functions this way:
+ * drivers/acpi/acpi_os.c). Bus 0-255, slot 0-31, function 0-7, offset
+ * 0-255 (the legacy 0xCF8 window: no extended space). 8, 16 or 32 bits,
+ * naturally aligned; false for anything else (nothing is touched). */
+bool pci_config_read(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                     unsigned width, uint32_t *value);
+bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset,
+                      unsigned width, uint32_t value);
+
 /*
  * Switch the device on: let it respond to memory (and I/O) accesses, and
  * optionally act as BUS MASTER - start memory transfers on its own (DMA).

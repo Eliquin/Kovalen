@@ -721,6 +721,7 @@ static const struct {
     { "intremap=off",    "no interrupt remapping" },
     { "msi=off",         "interrupts by line, not by message" },
     { "efivars=off",     "not asking the firmware about Secure Boot" },
+    { "acpi=noaml",      "the AML interpreter off (ACPI tables and power-off only)" },
     { "securityk=off",   "the security service off" },
     { "securityd=off",   "the security service off" },
     { "service.securityk=off", "the security service off" },

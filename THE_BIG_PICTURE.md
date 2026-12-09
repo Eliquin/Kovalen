@@ -24,7 +24,7 @@ Update this file whenever a feature lands. The details live in
 **Layer 0: Hardware and firmware**
 CPU · RAM · PCIe · USB · Storage · GPU · ACPI · Network devices
 
-<sub>Target hardware: Lenovo Legion 5 15IMH6 (i7-10750H), QEMU q35 and VMware. The firmware is used through Limine (BIOS and UEFI). ACPI tables are read; ACPI's AML methods are not run yet.</sub>
+<sub>Target hardware: Lenovo Legion 5 15IMH6 (i7-10750H), QEMU q35 and VMware. The firmware is used through Limine (BIOS and UEFI). ACPI tables are read and ACPI's AML methods run (ACPICA); battery, AC and lid are read through them from v0.4 step B.</sub>
 
 **Layer 1: Kernel**
 Processes · Memory · Scheduler · IPC · Security · VFS · Drivers
@@ -64,7 +64,7 @@ available.
 - USB controller and device enumeration.
   <sub>🟡 xHCI (USB 3) with keyboards, mice and disks. No USB hubs yet, so a device behind a dock or hub isn't seen. EHCI/UHCI (old USB 2/1 controllers) aren't supported.</sub>
 - ACPI table discovery and interpretation.
-  <sub>🟡 Tables are found and read (MADT, FADT, DMAR, HPET, MCFG, ...); clean power-off works. No AML interpreter, so battery, lid, fans and sleep are not reachable yet (debt K105; planned for v0.4).</sub>
+  <sub>✅ Tables are found and read (MADT, FADT, DMAR, HPET, MCFG, ...); clean power-off (through ACPICA, the old path as fallback). ACPICA 20260930 runs the firmware's AML: SCI and GPEs, Notify, the embedded controller, `_OSI` as Linux answers. Boot option `acpi=noaml` turns it off. The battery, AC and lid services on top of it are step B (debt K105).</sub>
 - Interrupt controller initialization (PIC/APIC).
   <sub>✅ Local APIC on every CPU (xAPIC or x2APIC), the PIC for the old lines, MSI/MSI-X for devices, IOMMU interrupt remapping. 🟡 No I/O APIC driver (debt K110).</sub>
 - Timer discovery and initialization.
@@ -199,7 +199,7 @@ IPC mechanisms:
 | Graphics | Framebuffer, GPU | 🟡 Framebuffer only; no GPU driver |
 | Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) in progress |
 | Audio | HDA, USB audio | 🟡 HD Audio with a mixer; ⬜ USB audio |
-| System | ACPI, thermal sensors, battery | 🟡 CPU temperature, power, clocks, SMBIOS, NVMe health; ⬜ battery and fans (need AML) |
+| System | ACPI, thermal sensors, battery | 🟡 CPU temperature, power, clocks, SMBIOS, NVMe health; 🟡 battery and AC readable through AML (`acpi eval`), the service is step B; ⬜ fans |
 | Buses | PCIe, USB, I²C, SPI | 🟡 PCIe and USB (no hubs); ⬜ I²C, SPI |
 | Other | Bluetooth, cameras, printers | ⬜ none |
 
@@ -465,11 +465,11 @@ Desktop:
 ## K. Power management and hardware monitoring
 
 - ACPI support.
-  <sub>🟡 Tables yes, AML no (needed for most of this list; v0.4).</sub>
+  <sub>✅ Tables yes, AML yes: ACPICA 20260930 (vendored unchanged), with Kovalen's OS layer, SCI/GPE and Notify handling, an embedded-controller driver (ECDT or PNP0C09, polled, no burst mode), `_OSI` answered as Linux does, power-off through `\_S5_`. Hard limits on loops and waits; AML errors are logged, never a panic; `acpi=noaml` turns it off. Root's `acpi` command shows the namespace, evaluates a short read-only list of methods and the recent events. No sleep methods are ever run.</sub>
 - Battery monitoring.
-  <sub>⬜ Needs AML.</sub>
+  <sub>🟡 AML runs and `acpi eval \_SB...BAT0._BST` reads it; the battery service, tray icon and warnings are step B.</sub>
 - AC adapter detection.
-  <sub>⬜ Needs AML.</sub>
+  <sub>🟡 `_PSR` readable and its Notify received; the service is step B.</sub>
 - CPU frequency scaling.
   <sub>⬜ The firmware's settings; Kovalen only reads the clock.</sub>
 - CPU idle states.
@@ -477,7 +477,7 @@ Desktop:
 - Thermal monitoring.
   <sub>✅ CPU package and per-core temperatures, throttle flags, NVMe temperatures (System Monitor).</sub>
 - Fan management where supported.
-  <sub>⬜ Fans stay under the firmware's control (the safe choice); reading their speed needs AML.</sub>
+  <sub>⬜ Fans stay under the firmware's control (the safe choice); reading their speed needs the EC fields (AML runs; not done).</sub>
 - Sleep/suspend.
   <sub>➖ Not planned (owner's decision, December 2026): a sleeping machine keeps the encryption key in memory; closing the lid shuts down instead.</sub>
 - Resume.
@@ -489,12 +489,13 @@ Desktop:
 - Screen brightness *(added)*.
   <sub>🟡 A software brightness slider; the real backlight needs ACPI or a GPU driver.</sub>
 - The lid *(added)*.
-  <sub>⬜ Needs AML. Closing it shuts Kovalen down cleanly (owner's decision).</sub>
+  <sub>🟡 `_LID` readable and its Notify received; shutting down when it closes (owner's decision) is step B.</sub>
 
 > This is the next big area after the Foundation stage: a laptop OS that
 > only works while plugged in isn't finished. Order (PLAN.md, "Next
-> steps"): ACPICA (AML), the battery, AC, lid and backlight, then idle
-> states, frequency and power profiles; installing apps after that.
+> steps"): ACPICA (AML, step A: done), the battery, AC, lid and
+> backlight (step B), then idle states, frequency and power profiles;
+> installing apps after that.
 
 ## L. System diagnostics and reliability
 

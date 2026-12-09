@@ -1382,7 +1382,7 @@ static void read_inventory(void)
                            sizeof inv->error)) \
         memset(&inv->field, 0, sizeof inv->field);
     READ(HWINFO_SMBIOS, smbios, smbios_error, 1);
-    READ(HWINFO_ACPI, acpi, acpi_error, 1);
+    READ(HWINFO_ACPI, acpi, acpi_error, 2);
     READ(HWINFO_PCI, pci, pci_error, 1);
     READ(HWINFO_USB, usb, usb_error, 1);
     READ(HWINFO_SYSTEM, system, system_error, 4);

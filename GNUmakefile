@@ -224,6 +224,20 @@ build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt \
 	@gcc $(CFLAGS) -DKOVALEN_BUILD_DATE='"$(BUILD_DATE)"' \
 	    -DKOVALEN_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' -c $< -o $@
 
+# ACPICA, the AML interpreter (src/drivers/acpica, vendored unchanged from
+# Intel's release; tools/fetch_acpica.sh checks it), and Kovalen's glue
+# around it (src/drivers/acpi/): both see ACPICA's headers and our host
+# configuration (src/drivers/acpi/include/ackovalen.h). ACPICA itself is
+# built with the kernel's flags, less the warnings its own style trips
+# (unused parameters in its OS-independent code, its "may fall through"
+# switches); our glue keeps every warning.
+# (Our glue sees ACPICA's headers as system headers: their inline
+# stubs' unused parameters are ACPICA's style, not our warnings.)
+ACPICA_INCLUDES := -Isrc/drivers/acpi/include -Isrc/drivers/acpica/source/include
+build/obj/drivers/acpi/%.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
+build/obj/drivers/acpica/%.o: CFLAGS += $(ACPICA_INCLUDES) -Wno-unused-parameter \
+    -Wno-implicit-fallthrough -Wno-sign-compare -Wno-missing-field-initializers
+
 # --- step 2: assembly file -> object file -----------------------------------
 build/obj/%.asm.o: src/%.asm GNUmakefile
 	@mkdir -p $(dir $@)
@@ -672,6 +686,8 @@ include tools/fuzz/storage/fuzz.mk
 # ... and of Kondensar's zip, tar, gzip and inflate readers; adds
 # fuzz-archive-quick to `make test`.
 include tools/fuzz/archive/fuzz.mk
+# ... and of ACPICA's AML interpreter; adds fuzz-aml-quick to `make test`.
+include tools/fuzz/acpica/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -745,6 +761,22 @@ build/kovalen-early-fault.iso: build/limine-early-fault.conf $(ISO_INPUTS) | $(L
 test-early-fault: build/kovalen-early-fault.iso
 	tests/early-fault-test.sh build/kovalen-early-fault.iso
 test: test-early-fault
+
+# The boot option acpi=noaml (the menu's "ACPI's AML interpreter off"):
+# the driver tests with the AML interpreter left off must pass as before,
+# and the AML tests (src/drivers/acpi/aml_test.c) check it is really off
+# and the old power-off is ready. Only the kernel tests count (ONE_TEST,
+# as in test-one): the user-space checks (the network end to end, the
+# disks) don't run with ktest.dirs.
+build/limine-noaml.conf: build/limine-test.conf
+	@sed 's#^\( *cmdline: selftest\)#\1 acpi=noaml ktest.dirs=src/drivers/#' $< > $@
+build/kovalen-noaml.iso: build/limine-noaml.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-noaml.conf,$@,test)
+test-noaml: build/kovalen-noaml.iso build/kondensar-archives/.made \
+            | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
+	ONE_TEST=1 tests/run-tests.sh build/kovalen-noaml.iso
+.PHONY: test-noaml
+test: test-noaml
 
 # The parts of `make test` that cover what changed since the last full
 # test that passed (tests/quick-test.sh): for work in progress and merges.
