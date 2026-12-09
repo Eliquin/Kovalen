@@ -809,11 +809,13 @@ test-stress:
 # One kernel test (or every test whose name contains KTEST), REPEAT times
 # over, to chase a failure that comes once in many runs:
 #   make test-one KTEST=futex_in_shared_memory REPEAT=50
+# KTEST_CMDLINE adds boot options, e.g. KTEST=tickless KTEST_CMDLINE=nohz=off.
 KTEST ?=
 REPEAT ?= 1
+KTEST_CMDLINE ?=
 build/limine-ktest.conf: build/limine-test.conf FORCE
 	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
-	@sed 's/^\( *cmdline: selftest\)/\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)/' $< > $@.new
+	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
 build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-ktest.conf,$@,test)

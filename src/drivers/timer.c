@@ -99,11 +99,8 @@
  *   - the earliest deadline of the threads asleep on this CPU (sched.c
  *     keeps one sorted list per CPU and calls timer_event_request when a
  *     new earliest one appears).
- * Keeping the tick was a choice: going "tickless" would save power on an
- * idle CPU, but every part of the scheduler that counts in ticks (slices,
- * balancing, the safety net that wakes another CPU's overdue sleepers)
- * would need another driver, for a laptop that is plugged in during
- * development. The precision comes from the extra one-shot events alone.
+ * A BUSY CPU keeps its tick: it ends time slices and does the balancing.
+ * An IDLE CPU stops it (TICKLESS IDLE, below).
  *
  * Two one-shot modes, best first:
  *   TSC DEADLINE  the timer fires when this CPU's TSC reaches a value. Used
@@ -122,6 +119,35 @@
  * keeps the old periodic mode. Without a usable local APIC (one CPU, or
  * the firmware turned it off) the PIT ticks and wake-ups are rounded to
  * the tick, as before.
+ *
+ * TICKLESS IDLE ("NO_HZ idle", PLAN.md K203)
+ * With the tick every idle CPU woke 1000 times a second just to find
+ * nothing to do, and the deep C-states (cpu_idle.c), worth entering only
+ * for hundreds of microseconds, were cut short each time. So when a CPU
+ * goes idle (timer_nohz_enter, from the idle loop with interrupts off),
+ * its tick is STRETCHED: the next one is due NOHZ_MAX_NS (1 s, or a
+ * quarter of a narrow clock counter's lap, see NARROW COUNTERS) after
+ * its last tick, and the one-shot event is armed for that or for the
+ * earliest sleeper on this CPU, whichever comes first. That is every
+ * timer this CPU owns: sleeps, semaphore, mutex and wait-queue timeouts
+ * all go through its timer list (sched.c), always on the CPU where the
+ * thread blocked, so a deadline is never added to another CPU's list.
+ * The governor then sees the real time to the next event. When the CPU
+ * leaves its idle thread (timer_nohz_exit, from the switch) the tick is
+ * due again one period later. The clock needs nothing: it is read from a
+ * counter, so time is exact however long the CPU slept.
+ * The stretched tick still comes once a second while a CPU idles and
+ * runs the periodic chores (the lockup watchdog's heartbeat, TSC_ADJUST,
+ * the safety nets); counting from the LAST tick, not from each idle
+ * entry, guarantees it even for a CPU that wakes often for short work.
+ * What used to wait for "every CPU's next tick" is sent with the
+ * reschedule IPI to the CPUs whose tick is stopped (timer_kick_tickless):
+ * a new power profile, a sensor request, and work for an idle CPU
+ * (sched.c). An idle CPU checks those requests itself as it stops its
+ * tick, after a full barrier, so a request can't slip between the two.
+ * Not tickless: a CPU without one-shot events (periodic mode), the boot
+ * CPU while the PIT ticks it, the clock of counted ticks (time would
+ * stop), and boot option "nohz=off" (the periodic tick, as before).
  *
  * CALIBRATION (finding the TSC's rate, or the local APIC timer's)
  * Measured against the first reference that counts: the HPET, the PM
@@ -154,9 +180,12 @@
 #include "drivers/timer.h"
 #include "mm/vmm.h"
 #include "lib/kprintf.h"
+#include "lib/string.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
 #include "sched/thread.h"
+#include "drivers/sensors/sensors.h"    /* cpu_sensors_tick */
+#include "arch/x86_64/cpu_power.h"      /* cpu_power_tick */
 
 #define PIT_FREQUENCY 1193182ull
 #define PIT_CHANNEL0  0x40      /* the counter connected to IRQ 0 */
@@ -778,6 +807,14 @@ struct cpu_events {
     uint64_t armed_ns;          /* what the timer is armed for, or UINT64_MAX */
     volatile uint64_t last_event_ns;   /* its last interrupt (the watchdog) */
     uint32_t lost;              /* events found lost (timer_lapic_check)     */
+    /* TICKLESS IDLE: the tick is stretched while this CPU idles. */
+    volatile bool nohz;
+    uint64_t last_tick_ns;      /* when its last tick ran                    */
+    uint64_t nohz_since;
+    /* Statistics (read by other CPUs as hints). */
+    volatile uint64_t ticks_run;        /* ticks (the periodic part)         */
+    volatile uint64_t nohz_entries;     /* times its tick was stopped        */
+    volatile uint64_t nohz_ns;          /* time with its tick stopped        */
 };
 static struct cpu_events events[MAX_CPUS];
 
@@ -792,6 +829,11 @@ static struct cpu_events events[MAX_CPUS];
 #define EVENT_WATCHDOG_NS   (100ull * NS_PER_MS)
 #define EVENT_LATE_NS       (50ull * NS_PER_MS)
 #define EVENT_WATCHDOG_TICKS 64
+
+/* TICKLESS IDLE (at the top): the longest an idle CPU goes without a
+ * tick. */
+#define NOHZ_MAX_NS         (1000ull * NS_PER_MS)
+static bool nohz_off;                   /* boot option nohz=off             */
 
 static bool cpu_has_hypervisor(void)
 {
@@ -842,6 +884,137 @@ static void event_rearm(struct cpu_events *e, uint32_t index, uint64_t now)
         event_disarm(e);
     else
         event_program(e, target, now);
+}
+
+/* ------------------------------------------------------ tickless idle -- */
+
+static bool event_mode_precise(const struct cpu_events *e)
+{
+    return e->mode == EVENT_ONE_SHOT || e->mode == EVENT_TSC_DEADLINE;
+}
+
+/* A clock counter's lap in ns, if it is narrow (0: 64 bits, no lap). */
+static uint64_t clock_lap_ns(void)
+{
+    uint32_t kind = __atomic_load_n(&clock_kind, __ATOMIC_RELAXED);
+    const struct wide_counter *w = kind == TIMER_CLOCK_HPET ? &hpet_wide
+                                 : kind == TIMER_CLOCK_PM   ? &pm_wide : NULL;
+    if (w == NULL || w->mask == 0 || w->mask >= 0xFFFFFFFFFFull)
+        return 0;
+    return timer_scale(w->mask + 1, counters[kind].factor);
+}
+
+uint64_t timer_nohz_max_ns(void)
+{
+    /* The clock must be read at least once a lap (NARROW COUNTERS): a
+     * quarter of it leaves room for a late interrupt. */
+    uint64_t lap = clock_lap_ns();
+    uint64_t limit = lap != 0 && lap / 4 < NOHZ_MAX_NS ? lap / 4 : NOHZ_MAX_NS;
+    return limit < TIMER_TICK_NS ? TIMER_TICK_NS : limit;
+}
+
+bool timer_nohz_enabled(void)
+{
+    return !nohz_off && __atomic_load_n(&clock_kind, __ATOMIC_RELAXED) != TIMER_CLOCK_TICKS;
+}
+
+/* May CPU `index` stop its tick? Not the boot CPU while the PIT ticks
+ * it (the PIT can't be stopped), nor a CPU without one-shot events. */
+static bool nohz_allowed(const struct cpu_events *e, uint32_t index)
+{
+    return timer_nohz_enabled() && e->started && e->ticks && event_mode_precise(e) &&
+           (index != 0 || use_lapic);
+}
+
+void timer_nohz_enter(void)
+{
+    KASSERT(!interrupts_enabled());
+    uint32_t index = this_cpu_index();
+    if (index >= MAX_CPUS)
+        return;
+    struct cpu_events *e = &events[index];
+    if (e->nohz || !nohz_allowed(e, index))
+        return;
+    uint64_t now = timer_uptime_ns();
+    __atomic_store_n(&e->nohz, true, __ATOMIC_RELAXED);
+    /* Pairs with timer_kick_tickless(): either the requester sees `nohz`
+     * and sends the IPI, or we see its request here. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    cpu_sensors_tick();
+    cpu_power_tick();
+    e->nohz_since = now;
+    e->nohz_entries++;
+    /* Stretched: one NOHZ max after the last tick, never earlier than the
+     * tick already due (a CPU that comes and goes still ticks). */
+    uint64_t stretched = e->last_tick_ns + timer_nohz_max_ns();
+    if (stretched > e->next_tick_ns)
+        e->next_tick_ns = stretched;
+    uint64_t target = e->next_tick_ns;
+    uint64_t wake = sched_next_wake_ns(index);
+    if (wake < target)
+        target = wake;
+    if (target != e->armed_ns)
+        event_program(e, target, now);
+}
+
+void timer_nohz_exit(uint64_t now)
+{
+    uint32_t index = this_cpu_index();
+    if (index >= MAX_CPUS)
+        return;
+    struct cpu_events *e = &events[index];
+    if (!e->nohz)
+        return;
+    __atomic_store_n(&e->nohz, false, __ATOMIC_RELAXED);
+    if (now > e->nohz_since)
+        e->nohz_ns += now - e->nohz_since;
+    if (e->next_tick_ns > now + TIMER_TICK_NS)
+        e->next_tick_ns = now + TIMER_TICK_NS;
+    if (e->armed_ns > e->next_tick_ns)
+        event_program(e, e->next_tick_ns, now);
+}
+
+bool timer_nohz_somewhere(void)
+{
+    uint64_t online = smp_online_cpus();
+    for (uint32_t i = 0; i < MAX_CPUS; i++)
+        if (((online >> i) & 1) && nohz_allowed(&events[i], i))
+            return true;
+    return false;
+}
+
+bool timer_tick_stopped(uint32_t index)
+{
+    return index < MAX_CPUS && __atomic_load_n(&events[index].nohz, __ATOMIC_RELAXED);
+}
+
+void timer_kick_tickless(void)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* the request, before `nohz` */
+    uint64_t online = smp_online_cpus();
+    uint32_t me = this_cpu_index();
+    for (uint32_t i = 0; i < MAX_CPUS; i++)
+        if (i != me && (online & (1ull << i)) && timer_tick_stopped(i))
+            smp_kick(i);
+}
+
+void timer_cpu_stats(uint32_t index, struct timer_cpu_stats *out)
+{
+    memset(out, 0, sizeof *out);
+    if (index >= MAX_CPUS)
+        return;
+    const struct cpu_events *e = &events[index];
+    out->ticks = e->ticks_run;
+    out->nohz_entries = e->nohz_entries;
+    out->nohz_ns = e->nohz_ns;
+    out->stopped = e->nohz;
+    out->tickless = nohz_allowed(e, index);
+    if (out->stopped) {                 /* the stretch going on now */
+        uint64_t since = __atomic_load_n(&e->nohz_since, __ATOMIC_RELAXED);
+        uint64_t now = timer_uptime_ns();
+        if (now > since && __atomic_load_n(&e->nohz, __ATOMIC_RELAXED))
+            out->nohz_ns += now - since;
+    }
 }
 
 /* Does `mode` fire on this CPU? Interrupts are off: the interrupt stays
@@ -901,6 +1074,8 @@ void timer_lapic_cpu_start(bool ticks)
         return;
     }
     uint64_t now = timer_uptime_ns();
+    e->nohz = false;
+    e->last_tick_ns = now;
     e->next_tick_ns = now + TIMER_TICK_NS;
     e->last_event_ns = now;
     e->watchdog_countdown = EVENT_WATCHDOG_TICKS;
@@ -968,16 +1143,24 @@ void timer_events_watchdog(void)
 {
     uint32_t index = this_cpu_index();
     struct cpu_events *mine = &events[index];
-    if (mine->watchdog_countdown == 0 || --mine->watchdog_countdown != 0)
+    /* A ticking CPU looks every EVENT_WATCHDOG_TICKS ticks; one whose
+     * tick is stretched (tickless idle) at each of its rare ticks. */
+    if (!mine->nohz && (mine->watchdog_countdown == 0 || --mine->watchdog_countdown != 0))
         return;
     mine->watchdog_countdown = EVENT_WATCHDOG_TICKS;
     uint64_t now = timer_uptime_ns();
     uint64_t online = smp_online_cpus();
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
         struct cpu_events *e = &events[i];
-        if (i == index || !(online & (1ull << i)) || !e->ticks ||
-            (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE))
+        if (i == index || !(online & (1ull << i)) || !e->ticks || !event_mode_precise(e))
             continue;
+        if (__atomic_load_n(&e->nohz, __ATOMIC_RELAXED)) {
+            /* Silent by design: only an event long overdue is suspect. */
+            uint64_t armed = __atomic_load_n(&e->armed_ns, __ATOMIC_RELAXED);
+            if (armed != UINT64_MAX && armed + EVENT_WATCHDOG_NS < now)
+                smp_kick(i);
+            continue;
+        }
         uint64_t last = __atomic_load_n(&e->last_event_ns, __ATOMIC_RELAXED);
         if (last + EVENT_WATCHDOG_NS < now)
             smp_kick(i);
@@ -988,19 +1171,28 @@ bool timer_lapic_event(void)
 {
     uint32_t index = this_cpu_index();
     struct cpu_events *e = &events[index];
-    if (e->mode == EVENT_PERIODIC || e->mode == EVENT_NONE)
+    if (e->mode == EVENT_PERIODIC || e->mode == EVENT_NONE) {
+        e->ticks_run++;
         return true;                    /* every interrupt is a tick */
+    }
     uint64_t now = timer_uptime_ns();
     e->armed_ns = UINT64_MAX;
     e->last_event_ns = now;
     bool tick = false;
     if (e->ticks && now >= e->next_tick_ns) {
         tick = true;
-        /* The next one a period later; after a long stop (a virtual CPU
-         * the host didn't run) one tick, not a burst to catch up. */
-        e->next_tick_ns += TIMER_TICK_NS;
-        if (e->next_tick_ns <= now)
-            e->next_tick_ns = now + TIMER_TICK_NS;
+        e->ticks_run++;
+        e->last_tick_ns = now;
+        if (e->nohz) {
+            /* Idle with the tick stopped: the next one, a stretch later. */
+            e->next_tick_ns = now + timer_nohz_max_ns();
+        } else {
+            /* The next one a period later; after a long stop (a virtual
+             * CPU the host didn't run) one tick, not a burst to catch up. */
+            e->next_tick_ns += TIMER_TICK_NS;
+            if (e->next_tick_ns <= now)
+                e->next_tick_ns = now + TIMER_TICK_NS;
+        }
     }
     if (sched_next_wake_ns(index) <= now)
         sched_wake_due(now);
@@ -1179,6 +1371,7 @@ static enum timer_clock choose_clock(bool tsc_invariant, const char **forced_by)
 void timer_init(void)
 {
     bool force_pit = boot_cmdline_has("timer=pit");
+    nohz_off = boot_cmdline_has("nohz=off");
     bool force_lapic = boot_cmdline_has("timer=lapic");
 
     /* 1. The counters there are. */
@@ -1279,6 +1472,14 @@ void timer_init(void)
         timer_lapic_cpu_start(use_lapic);
         irq_restore(flags);
         log_events(0, true);
+        if (nohz_off)
+            klog_info("Timer: boot option nohz=off - idle processors keep the 1 ms tick");
+        else if (!timer_nohz_enabled())
+            klog_info("Timer: idle processors keep the tick (no clock counter to read)");
+        else if (timer_events_precise(0))
+            klog_detail("Timer: tickless idle - an idle processor's tick waits for its next "
+                        "event, at most %lu ms%s", (uint64_t)(timer_nohz_max_ns() / NS_PER_MS),
+                        use_lapic ? "" : " (not the boot processor: the PIT ticks it)");
     } else {
         klog_info("Timer: no local APIC timer, so wake-ups are rounded to the PIT's tick");
     }

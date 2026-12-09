@@ -1,7 +1,9 @@
 /*
  * power_cmds.c - `power`: the processor's power management (PLAN.md, K
  * step C): the profile, Speed Shift (HWP), the idle states with the time
- * spent in each, and every processor's clock over a quarter second.
+ * spent in each, the tick (tickless idle: each processor's timer
+ * interrupts per second and average sleep over half a second) and every
+ * processor's clock over a quarter second.
  *
  *   power                            everything (anyone)
  *   power saver|balanced|performance the profile (root, or the person
@@ -19,6 +21,9 @@
 #include "proc/cred.h"
 #include "proc/syscall_audio.h"
 #include "sched/thread.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -94,6 +99,59 @@ static void print_idle(const struct hwinfo_cpu_power *p)
         kprintf("  %-6s %-6s %6u us %6u us %12lu %11lu ms %3lu.%lu%%\n", s->name, hint,
                 s->latency_us, s->target_us, s->usage, s->residency_us / 1000, share / 10,
                 share % 10);
+    }
+}
+
+/* Tickless idle (drivers/timer.c): each processor's timer interrupts per
+ * second and its average idle sleep, over half a second. */
+static void print_tickless(const struct hwinfo_cpu_power *p)
+{
+    kprintf("Tick: %s", (p->flags & HWINFO_CPUPM_TICKLESS) ? "tickless idle" : "1 ms on every "
+            "processor");
+    if (p->flags & HWINFO_CPUPM_TICKLESS)
+        kprintf(" (an idle processor's tick waits for its next event, at most %u ms)",
+                p->tickless_max_ms);
+    else if (p->flags & HWINFO_CPUPM_NOHZ_OFF)
+        kprintf(" (boot option nohz=off)");
+    kprintf("\n");
+    enum { N = 16 };                    /* the first 16 processors */
+    static struct {
+        uint64_t irqs, sleeps, slept_ns, ticks;
+    } before[N];
+    uint64_t online = smp_online_cpus();
+    for (uint32_t i = 0; i < N; i++) {
+        struct cpu *c = cpu_at(i);
+        struct timer_cpu_stats ts;
+        timer_cpu_stats(i, &ts);
+        before[i].irqs = c != NULL ? c->timer_ticks : 0;
+        before[i].ticks = ts.ticks;
+        cpu_idle_cpu_totals(i, &before[i].sleeps, &before[i].slept_ns);
+    }
+    uint64_t start = timer_uptime_ns();
+    thread_sleep_ms(500);
+    uint64_t ms = (timer_uptime_ns() - start) / 1000000;
+    if (ms == 0)
+        ms = 1;
+    kprintf("  Over %lu ms: timer interrupts (of them ticks) per second, average idle sleep\n",
+            ms);
+    for (uint32_t i = 0; i < N; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || !((online >> i) & 1))
+            continue;
+        struct timer_cpu_stats ts;
+        timer_cpu_stats(i, &ts);
+        uint64_t sleeps, slept_ns;
+        cpu_idle_cpu_totals(i, &sleeps, &slept_ns);
+        uint64_t irqs = (c->timer_ticks - before[i].irqs) * 1000 / ms;
+        uint64_t ticks = (ts.ticks - before[i].ticks) * 1000 / ms;
+        kprintf("  CPU %-2u %6lu/s (%lu/s ticks)", i, irqs, ticks);
+        if (sleeps > before[i].sleeps) {
+            uint64_t us = (slept_ns - before[i].slept_ns) / 1000 / (sleeps - before[i].sleeps);
+            kprintf(", sleeps of %lu.%lu ms", us / 1000, us % 1000 / 100);
+        } else {
+            kprintf(", no sleep");
+        }
+        kprintf("%s\n", !ts.tickless ? " (always ticks)" : ts.stopped ? ", tick stopped now" : "");
     }
 }
 
@@ -176,5 +234,6 @@ void cmd_power(const char *args)
         return;
     print_hwp(&p);
     print_idle(&p);
+    print_tickless(&p);
     print_clocks();
 }

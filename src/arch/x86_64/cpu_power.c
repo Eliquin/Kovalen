@@ -9,6 +9,7 @@
 #include "arch/x86_64/percpu.h"
 #include "drivers/sensors/sensors.h"    /* msr_read_safe: reads are fine */
 #include "boot/boot_info.h"
+#include "drivers/timer.h"              /* timer_kick_tickless */
 #include "sync/spinlock.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
@@ -324,6 +325,9 @@ static void changed_unlock(uint64_t flags)
         uint64_t f = irq_save();
         apply_here(gen);
         irq_restore(f);
+        /* The others at their next tick - or now, for an idle one whose
+         * tick is stopped (drivers/timer.c, TICKLESS IDLE). */
+        timer_kick_tickless();
     }
 }
 
@@ -409,6 +413,11 @@ void cpu_power_report(struct hwinfo_cpu_power *out)
         out->flags |= HWINFO_CPUPM_HWP_FIRMWARE;
     if (nohwp)
         out->flags |= HWINFO_CPUPM_NOHWP;
+    if (timer_nohz_somewhere())
+        out->flags |= HWINFO_CPUPM_TICKLESS;
+    if (boot_cmdline_has("nohz=off"))
+        out->flags |= HWINFO_CPUPM_NOHZ_OFF;
+    out->tickless_max_ms = (uint32_t)(timer_nohz_max_ns() / 1000000);
     out->epb = HWINFO_POWER_UNKNOWN;
     uint32_t online = 0, applied = 0;
     bool first = true;

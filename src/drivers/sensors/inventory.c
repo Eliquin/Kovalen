@@ -23,6 +23,7 @@
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/tsc.h"
 #include "arch/x86_64/irq_vector.h"
+#include "arch/x86_64/cpu_idle.h"
 #include "sync/mutex.h"
 #include "boot/boot_info.h"
 #include "boot/build_info.h"
@@ -185,6 +186,18 @@ void inventory_interrupts(struct hwinfo_interrupts *out)
         out->cpus[n].timer_ticks = c->timer_ticks;
         out->cpus[n].ipis = c->ipis_received;
         out->cpus[n].shootdowns = c->shootdowns;
+        /* Version 3: tickless idle (drivers/timer.c). */
+        struct timer_cpu_stats ts;
+        timer_cpu_stats(i, &ts);
+        struct hwinfo_cpu_idle *idle = &out->cpu_idle[n];
+        uint64_t slept_ns;
+        cpu_idle_cpu_totals(i, &idle->sleeps, &slept_ns);
+        idle->index = i;
+        idle->ticks = ts.ticks;
+        idle->sleep_us = slept_ns / 1000;
+        idle->tickless_us = ts.nohz_ns / 1000;
+        idle->flags = (ts.tickless ? HWINFO_CPU_IDLE_TICKLESS : 0) |
+                      (ts.stopped ? HWINFO_CPU_IDLE_STOPPED : 0);
         n++;
     }
     out->cpu_count = n;

@@ -35,8 +35,10 @@
  *     whose registers are still being saved on its old CPU (on_cpu) goes
  *     back there: see "WAKING A THREAD THAT IS STILL LEAVING".
  *   - an idle CPU STEALS: when its own queues are empty, schedule_locked
- *     takes a waiting thread from another CPU's queues (and every tick an
- *     idle CPU checks whether anybody waits anywhere).
+ *     takes a waiting thread from another CPU's queues. An idle CPU's
+ *     tick is stopped (TICKLESS IDLE, drivers/timer.c), so a busy CPU
+ *     with threads waiting in its queue kicks one at its own tick
+ *     (wake_tickless_helper).
  *   - BALANCING: every BALANCE_TICKS ticks a CPU compares its LOAD with
  *     the busiest CPU's and pulls one waiting thread over if that makes
  *     the two more even (balance_pull). The load is the sum of the
@@ -140,6 +142,19 @@
  * safety net every tick, on every CPU, looks at the front of EVERY CPU's
  * list, so a sleeper on a CPU that stopped taking interrupts (a virtual
  * CPU the host didn't run) is still woken by the others' ticks.
+ *
+ * TICKLESS IDLE (v0.4, K203)
+ * An idle CPU stops its tick (timer_nohz_enter, in the idle loop) and
+ * its timer is armed for its next real event: the front of its timer
+ * list, or its stretched tick once a second. Every deadline is on the
+ * list of the CPU where its thread blocked, added by that CPU itself,
+ * so no other CPU ever needs to move an idle CPU's event earlier. What
+ * idle CPUs used to notice at their tick now comes to them: a thread
+ * made ready on an idle CPU brings a reschedule IPI (notify_cpu, as
+ * before), a busy CPU with waiting threads kicks an idle one
+ * (wake_tickless_helper). Leaving the idle thread restarts the tick
+ * (timer_nohz_exit, in account_previous). CPU time needs nothing: it
+ * was already measured with the clock, not counted in ticks.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -476,8 +491,13 @@ static void notify_cpu(struct run_queue *rq, const struct thread *t)
     bool idles = c->current == c->idle;
     if (!idles && t->priority <= c->current->priority)
         return;
-    if (idles)
+    if (idles) {
         __atomic_and_fetch(&idle_cpus, ~cpu_bit(rq->index), __ATOMIC_RELAXED);
+        /* Its tick may be stopped (tickless idle) for up to a second: the
+         * STUCK test in balance_pull counts from this kick instead. */
+        if (rq->index != this_cpu_index())
+            __atomic_store_n(&rq->last_tick_ns, timer_uptime_ns(), __ATOMIC_RELAXED);
+    }
     if (rq->index == this_cpu_index()) {
         this_cpu_set_need_resched(true);    /* at the end of the interrupt, or soon */
         return;
@@ -783,6 +803,8 @@ static void account_previous(struct run_queue *rq, struct cpu *c, struct thread 
     if (previous == c->idle) {
         rq->idle_ns += delta;
         cpu_idle_switched_out(now);     /* a sleep ended here (cpu_idle.c) */
+        timer_nohz_exit(now);           /* the tick again (tickless idle) */
+        __atomic_store_n(&rq->last_tick_ns, now, __ATOMIC_RELAXED);
     } else {
         rq->busy_ns += delta;
         charge_level(rq, previous, delta);
@@ -981,6 +1003,26 @@ static void balance_pull(struct run_queue *mine, uint64_t now)
 }
 
 /*
+ * Threads wait in this busy CPU's queue (it ticks) while another CPU idles
+ * with its tick stopped: that one no longer looks for work by itself
+ * (its stretched tick comes once a second), so it is told, as an idle
+ * CPU's own tick used to find out within a millisecond. One per tick.
+ */
+static void wake_tickless_helper(uint32_t me)
+{
+    uint64_t idle = __atomic_load_n(&idle_cpus, __ATOMIC_RELAXED) & smp_online_cpus() &
+                    ~cpu_bit(me);
+    if (idle == 0)
+        return;
+    uint32_t target = pick_idle(idle, me);
+    struct cpu *c = cpu_at(target);
+    if (c == NULL || !timer_tick_stopped(target))
+        return;                         /* its own tick will look */
+    __atomic_store_n(&c->need_resched, 1, __ATOMIC_RELEASE);
+    smp_kick(target);
+}
+
+/*
  * The part of a timer tick that concerns THIS CPU: end the running
  * thread's turn when its slice is used up - but only if someone waits
  * here; let an idle CPU look for work anywhere; balance now and then.
@@ -1014,6 +1056,8 @@ void sched_local_tick(void)
         else
             t->slice_left = slice_ticks;     /* nobody waiting here: keep going */
     }
+    if (smp_active() && __atomic_load_n(&rq->ready, __ATOMIC_RELAXED) > 0)
+        wake_tickless_helper(c->index);
     if (smp_active() && --rq->balance_countdown == 0) {
         rq->balance_countdown = BALANCE_TICKS;
         balance_pull(rq, now);
@@ -1623,7 +1667,8 @@ void thread_sleep_ns(uint64_t nanoseconds)
  * CPU's need_resched if the interrupt was its own), which stays pending
  * and ends the halt at once. Work waiting on other CPUs is stolen at the
  * switch; if that fails (their lock was busy), the CPU halts anyway and
- * its next tick looks again.
+ * a busy CPU's tick kicks it again (wake_tickless_helper). Before the
+ * sleep its tick is stopped (TICKLESS IDLE, above).
  * The sleep itself is cpu_idle_enter (arch/x86_64/cpu_idle.h): `hlt`, or
  * `mwait` into the C-state its governor picks, entered with the same
  * "sti; <sleep>" step.
@@ -1649,6 +1694,7 @@ __attribute__((noreturn)) static void idle_loop(void)
         /* Nothing to do: be found by the next wake-up. */
         __atomic_or_fetch(&idle_cpus, cpu_bit(me), __ATOMIC_RELAXED);
         raw_spin_unlock(&rq->lock);
+        timer_nohz_enter();             /* stop the tick: drivers/timer.c */
         cpu_idle_enter();               /* hlt or mwait: arch/x86_64/cpu_idle.h */
     }
 }

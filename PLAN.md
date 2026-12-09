@@ -812,6 +812,57 @@ uses Kovalen daily and the Legion ran out of battery with no warning.
    SSDT, the system call, the boot options). To check on the Legion:
    the battery's discharge rate at idle on the desktop before (boot
    "power management off") and after, in each profile. Debt K201-K208.
+   **Tickless idle (December 2026, K203; done in QEMU, the Legion
+   pending):** an idle processor no longer takes the 1 ms tick
+   (src/drivers/timer.c "TICKLESS IDLE", src/sched/sched.c). As the idle
+   loop goes to sleep (`timer_nohz_enter`, interrupts off) the tick is
+   stretched to one second after the processor's last tick (a quarter
+   of a narrow clock counter's lap at most, so the HPET or PM timer is
+   still read often enough) and the one-shot event - TSC deadline, else
+   the APIC's one-shot count - is armed for that or for the front of the
+   processor's timer list, which holds every deadline of the threads
+   that blocked there (sleeps, semaphore and wait-queue timeouts,
+   futexes): deadlines are only ever added by the processor itself, so
+   no other processor needs to move its event. Switching away from the
+   idle thread restarts the tick (`timer_nohz_exit`). The clock is read
+   from a counter, so time stays exact and monotonic however long a
+   processor slept; CPU time was already measured with the clock.
+   What idle processors used to find at their tick now comes to them:
+   a thread made ready there brings the reschedule IPI (as before); a
+   busy processor with threads waiting in its queue kicks an idle one at
+   its tick; a new power profile and a System Monitor sensor request
+   are sent with the reschedule IPI to the processors whose tick is
+   stopped (`timer_kick_tickless`), whose handler applies them, and each
+   processor looks once more as it stops its tick, after a full barrier.
+   The stretched tick still runs the periodic chores once a second
+   (the lockup watchdog's heartbeat, TSC_ADJUST, the timer watchdog,
+   which now also checks idle processors' overdue events). The profiler
+   samples busy processors only and counts idle time from the clock.
+   Not tickless: the boot processor while the PIT ticks it (no ARAT,
+   e.g. QEMU's default processor), periodic-mode timers, the clock of
+   counted ticks. Boot option `nohz=off` keeps the tick (a release build
+   takes it; in the "power management off" entry with `idle=halt
+   nohwp`). `power` shows each processor's timer interrupts a second
+   and average sleep, the System Monitor's "Processor power" group the
+   same (HWINFO_INTERRUPTS version 3, per processor; HWINFO_POWER's
+   flags TICKLESS and NOHZ_OFF). Measured in QEMU (4 processors,
+   `-cpu max`, HLT idle, one second of an idle test): with `nohz=off`
+   1004-1043 timer interrupts a second per processor and sleeps of
+   0.97-1.0 ms; tickless 5, 25, 76 and 142 a second and average sleeps
+   of 154, 36, 12 and 7 ms (the rest are kernel threads that poll,
+   K211). With QEMU's default processor the three application
+   processors take 1 timer interrupt a second and sleep 250-590 ms on
+   average (the boot processor keeps the PIT's tick). With MWAIT idle
+   QEMU returns from MWAIT at once, so sleeps there say nothing; the
+   timer interrupts fall from about 1000 to 14-48 a second. KTESTs
+   `tickless_*` (sleeps of 50 us to 1.5 s on time, semaphore timeouts,
+   a wake-up from another processor after 50-100 ms of idle within a
+   millisecond and the 2 ms sleep right after it, waiting threads
+   spread to idle processors, uptime against a second counter after
+   long idles, idle time counted, a profile change and a sensor read
+   reaching idle processors, the profiler, `nohz=off`); `make test-one
+   KTEST=... KTEST_CMDLINE=nohz=off` runs tests with a boot option. Debt
+   K209-K214.
 4. **No sleep and no resume (owner's decision):** closing the lid shuts
    Kovalen down cleanly (programs asked to save, every disk written, the
    encrypted homes locked and their key wiped), for security: a sleeping
@@ -1240,7 +1291,7 @@ confirming.
 | K100 | Waiting and waking still share one global lock, `wait_lock` (wait queues, blocked threads, sleep lists); only running and ready threads are per CPU. Fine for 12 threads; with many CPUs waking at once it would be the next contention point | K4 (v0.3) | when measurements show it |
 | K101 | The stride shares 1:4:16:32 are exact among threads on one CPU; across CPUs the balancer evens weighted load, so shares are approximate (KTEST tolerance: high/normal 1.4-2.8, normal/low 2.5-6.5, low/idle 2-8). No CPU affinity yet | K4 (v0.3) | acceptable |
 | K102 | Precise wake-ups use the local APIC timer in TSC-deadline mode where CPUID shows it (invariant TSC or a hypervisor), else one-shot; each mode is tested at start (it must fire within 50 ms) and a mode that loses events falls back to one-shot, then to the 1 ms tick (boot options `timer=nodeadline`, `timer=periodic`). QEMU (TCG) shows one-shot only. Legion check pending: expect "Wake-ups at their deadline on processor N (TSC deadline events)" for N = 0..11 and no "did not fire" warning | K80 work | Legion confirmation pending |
-| K103 | Every CPU keeps its 1 ms tick, idle ones too (preemption, CPU time sums, balancing and a safety net for lost events): no tickless idle, so an idle laptop wakes 12 000 times a second | K80 work | with power management |
+| K103 | ~~Every CPU keeps its 1 ms tick, idle ones too (preemption, CPU time sums, balancing and a safety net for lost events): no tickless idle, so an idle laptop wakes 12 000 times a second~~ **Done in QEMU (December 2026, with K203):** tickless idle; a busy CPU keeps its tick (K210) | K80 work | done (the Legion: K213) |
 | K104 | ~~The wall clock could step forward by up to almost a second whenever the RTC was re-read (every 10 s), because our second boundaries followed the moment of reading~~ **Done:** an "rtc-align" thread finds the chip's second boundary (1 ms polling) soon after boot and again every minute; re-reads then fix only whole lost seconds and keep the anchor (KTEST `the_clock_lines_up_with_the_real_time_clock`). Left: one forward step of under a second at the first alignment, about a second into boot; millisecond accuracy beyond the timer's needs a time service (NTP) | K80 (SYS_CLOCK) | done |
 | K105 | ~~Fans~~ (decided, December 2026: the fans are not read and never driven), the battery (charge, wear, rate) and the AC adapter are read through ACPI methods (`_BST`, `_BIF`/`_BIX`, `_PSR`, the EC's fan fields). **Step A done (December 2026): the AML interpreter runs** (ACPICA, see K177-K183), so `acpi eval` reads `_BST`/`_BIX`/`_PSR`/`_LID` and their Notify reaches the kernel. **Step B done for the battery and the AC adapter (December 2026, QEMU; the Legion K184):** the kernel's power service reads them (HWINFO_POWER) and the System Monitor shows charge, rate, time left, wear and cycles, Devices rows for the batteries, the charger and the lid, and a Diagnostics row (Attention when worn over 40 % or critical). **The fans: why not.** On the Legion 5 15IMH6 (BIOS G8CN17WW) the embedded controller runs them by itself: its ACPI has no PNP0C0B fan device and no `_FST`, so there is no speed for a read-only method to give; the speed sits only in EC registers whose layout is Lenovo's and undocumented, and the kernel never reads EC offsets itself (only the firmware's AML does). The System Monitor, `sensors` and the report say "controlled by the firmware" (and name a PNP0C0B device if a machine has one); a firmware that has one would be read through `_FST` then. Never written | System Monitor | done (not read) |
 | K106 | The chipset (PCH) temperature is not read: on Comet Lake-H its thermal sensor sits behind a PCI function / MMIO BAR whose layout is chipset-specific and normally reached through ACPI; nothing is guessed | System Monitor | with K105 |
@@ -1335,12 +1386,18 @@ confirming.
 | K200 | The thermal reader's since-boot minimum and maximum are the kernel's (kept across the System Monitor's restarts); the power-draw graph is the System Monitor's own ten-minute history of the battery's rate, so it starts empty each time the monitor starts. A failing `_TMP` logs "ACPI: ..._TMP failed" at each try: after 4 s, 8 s, ... then once a minute | Thermal | if it bothers |
 | K201 | Only the first processor's `_CST` is read and used for every processor (every processor is still told through `_OSC`/`_PDC`). Laptops list the same states for all; a machine whose processors differ would get the first one's | K step C | accepted |
 | K202 | `_CST` entries that are I/O-port reads (SystemIO C2/C3, the pre-MWAIT way) are skipped, as are FFH entries that are not MWAIT hints: only MWAIT and HLT are used. Intel processors since Nehalem list FFH entries | K step C | accepted |
-| K203 | The scheduler's 1 ms tick still runs on idle processors, so no sleep is longer than 1 ms and deep states (C6-C10, whose target residency is hundreds of microseconds) are entered for short stretches only: the biggest saving left is a tickless idle | K step C | v0.4 |
+| K203 | ~~The scheduler's 1 ms tick still runs on idle processors, so no sleep is longer than 1 ms and deep states (C6-C10, whose target residency is hundreds of microseconds) are entered for short stretches only: the biggest saving left is a tickless idle~~ **Done in QEMU (December 2026; the Legion pending, K213):** an idle processor stops its tick and its timer is armed for its next real event (the front of its timer list, or its stretched tick once a second); the governor sees that time. In QEMU (4 processors, HLT idle) an idle processor's timer interrupts fell from about 1000 a second to 5-140 (median about 50), its average sleep from 1 ms to 7-150 ms. `nohz=off` keeps the tick. See "Tickless idle" under step C | K step C | done in QEMU |
 | K204 | A `_CST` change notified by the firmware (Notify 0x81 on a processor, e.g. on charger events) is not re-read: the table is read once at boot | K step C | v0.4 |
 | K205 | No bus-master activity check (PM1 BM_STS, ARB_DIS) before deep states: on MWAIT-capable Intel processors the hardware handles it and Kovalen does not write those registers | K step C | accepted |
 | K206 | Without `_CST` (or with `acpi=noaml`) only C1 and C1E come from CPUID leaf 5: the deeper hints' latencies are not in CPUID, and a table of Intel's per-model values (as Linux's intel_idle has) is not kept | K step C | accepted |
 | K207 | A profile chosen with the shell's `power` is not saved: the desktop hands its `[power]` settings to the kernel at the next login. Settings and the battery flyout save them | K step C | accepted |
 | K208 | Not yet checked on the Legion: expect "CPU power: Speed Shift (HWP) ... performance 1-45" (or the firmware's numbers), "CPU idle: \\_SB.PR00._CST lists ..." and the first writes of 0x770/0x774/0x1B0 logged once each; then the discharge rate at idle, before (power management off) and after, per profile | K step C | Legion confirmation pending |
+| K209 | A thread made ready on an idle processor is announced with the reschedule IPI, never by writing the line MWAIT monitors (which would save the interrupt): QEMU's MWAIT does not sleep with several processors (it returns at once) and KVM's is a no-op, so a monitor wake-up could not be tested here. The IPI costs a few microseconds on real hardware | Tickless | if the Legion's wake-up latency matters |
+| K210 | Only idle processors are tickless: a busy one keeps its 1 ms tick (time slices, balancing), even with a single thread and nobody waiting ("full tickless" is not planned) | Tickless | accepted |
+| K211 | Kernel threads that poll still wake an idle machine: each xHCI controller's port scan (4 a second; every 2 ms without its interrupt), the network poll (10 a second; 100 without interrupts), the audio mixer while stopped (10), the disk watcher (4), the thermal reader (0.5), the flusher (0.2); and every idle processor's stretched tick once a second (the lockup watchdog's heartbeat, TSC_ADJUST, the safety nets). In QEMU that is 5-140 timer interrupts a second per processor | Tickless | measure on the Legion (`power`), then lengthen what shows |
+| K212 | Threads waiting in a busy processor's queue reach an idle processor (tick stopped) when the busy one's tick kicks it - within a millisecond, as before, not at once; and a processor stuck in the hypervisor is judged by its last tick or the last kick it was sent (balance_pull's STUCK test) | Tickless | accepted |
+| K213 | Tickless idle not yet checked on the Legion: expect the boot line "Timer: tickless idle ...", `power` showing a handful of timer interrupts a second on idle processors and sleeps of tens of milliseconds, deeper C-states' share up; then the discharge rate at idle against the entry "Kovalen (power management off)" (now also `nohz=off`) | Tickless | Legion confirmation pending |
+| K214 | The profiler samples busy processors only; its idle share is the scheduler's measured idle time in 1 ms units (not samples), so `profile` can't say what an idle processor was doing when it woke (always the idle loop) | Tickless | accepted |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

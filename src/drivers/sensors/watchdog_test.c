@@ -98,8 +98,10 @@ KTEST(watchdog_and_interrupt_sources_answers)
     /* The version follows what the caller asked for. */
     KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_header)), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V1_SIZE), 1);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts) - 1), 1);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts)), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V2_SIZE - 1), 1);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V2_SIZE), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts) - 1), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts)), 3);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_WATCHDOG, sizeof(struct hwinfo_watchdog)), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_CPU, sizeof(struct hwinfo_cpu)), 1);
 
@@ -115,7 +117,7 @@ KTEST(watchdog_and_interrupt_sources_answers)
     KCHECK(irq != NULL);
     if (irq != NULL) {
         KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, irq), 0);
-        KCHECK_EQ(irq->h.version, 2);
+        KCHECK_EQ(irq->h.version, 3);
         KCHECK_EQ(irq->h.size, sizeof *irq);
         KCHECK(irq->source_count <= HWINFO_IRQ_SOURCES_MAX);
         KCHECK(irq->source_count <= irq->source_total);

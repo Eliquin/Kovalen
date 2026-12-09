@@ -337,7 +337,7 @@ static void read_raw(uint64_t now)
     irq_prev_ms = irq_ms;
     char why[96];
     rc = hwinfo(HWINFO_INTERRUPTS, &irq_now, sizeof irq_now, 0);
-    irq_valid = answer_ok_version(rc, &irq_now, sizeof irq_now, 2, why, sizeof why);
+    irq_valid = answer_ok_version(rc, &irq_now, sizeof irq_now, 3, why, sizeof why);
     if (irq_valid && irq_now.cpu_count > HWINFO_CPUS_MAX)
         irq_now.cpu_count = HWINFO_CPUS_MAX;
     if (irq_valid && irq_now.h.version < 2)
@@ -1132,6 +1132,50 @@ static void build_watchdog(struct snapshot *s)
     }
 }
 
+/* Tickless idle (HWINFO_INTERRUPTS version 3): each processor's timer
+ * interrupts per second - 1000 and more while it is busy or ticks, a
+ * handful while it idles with its tick stopped - and the average idle
+ * sleep over all of them since the last sample. */
+static void build_tickless(struct snapshot *s, int g)
+{
+    bool have = irq_valid && irq_now.h.version >= 3;
+    bool two = have && irq_prev_valid && irq_prev.h.version >= 3 && irq_ms > irq_prev_ms;
+    uint64_t ms = irq_ms - irq_prev_ms;
+    uint64_t sleeps0 = 0, sleeps1 = 0, us0 = 0, us1 = 0;
+    for (uint32_t i = 0; have && i < irq_now.cpu_count && i < HWINFO_CPUS_MAX; i++) {
+        const struct hwinfo_cpu_idle *n = &irq_now.cpu_idle[i];
+        char key[32], name[48];
+        snprintf(key, sizeof key, "cpu.timer.%u", n->index);
+        snprintf(name, sizeof name, "Timer interrupts, CPU %u%s", n->index,
+                 (n->flags & HWINFO_CPU_IDLE_TICKLESS) ? "" : " (always ticks)");
+        struct sensor *sen = sensor_add(s, g, key, name, UNIT_PER_SECOND);
+        const struct hwinfo_cpu_idle *o = NULL;
+        for (uint32_t k = 0; two && k < irq_prev.cpu_count && k < HWINFO_CPUS_MAX; k++)
+            if (irq_prev.cpu_idle[k].index == n->index)
+                o = &irq_prev.cpu_idle[k];
+        if (o == NULL) {
+            sensor_na(sen, "needs two samples");
+            continue;
+        }
+        sensor_set(sen, rate_per_second(irq_prev.cpus[o - irq_prev.cpu_idle].timer_ticks,
+                                        irq_now.cpus[i].timer_ticks, ms));
+        if (n->sleeps >= o->sleeps && n->sleep_us >= o->sleep_us) {
+            sleeps0 += o->sleeps;
+            sleeps1 += n->sleeps;
+            us0 += o->sleep_us;
+            us1 += n->sleep_us;
+        }
+    }
+    struct sensor *avg = sensor_add(s, g, "cpu.idle.sleep", "Average idle sleep",
+                                    UNIT_MILLISECONDS);
+    if (!have)
+        sensor_na(avg, "an older kernel");
+    else if (!two || sleeps1 <= sleeps0)
+        sensor_na(avg, "needs two samples with sleeps");
+    else
+        sensor_set(avg, (int64_t)((us1 - us0) / (sleeps1 - sleeps0)));  /* us = milli-ms */
+}
+
 /* The processor's power management (HWINFO_POWER version 2): the
  * profile and Speed Shift in the group's line, each idle state's share
  * of the processors' time since the last sample. */
@@ -1149,13 +1193,15 @@ static void build_cpu_power(struct snapshot *s, uint64_t now)
     }
     const struct hwinfo_cpu_power *c = &pw.cpu;
     s->cpu_power = *c;
-    char detail[96];
-    snprintf(detail, sizeof detail, "%s%s; Speed Shift %s; idle: %s",
+    char detail[128];
+    snprintf(detail, sizeof detail, "%s%s; Speed Shift %s; idle: %s, %s",
              cpu_profile_name(c->profile), c->profile != c->profile_chosen ? " (on battery)" : "",
              (c->flags & HWINFO_CPUPM_HWP_ON) ? "on" : (c->flags & HWINFO_CPUPM_HWP) ? "off"
                                                                                   : "none",
              c->idle_source == HWINFO_IDLE_CST ? "firmware _CST"
-             : c->idle_source == HWINFO_IDLE_CPUID ? "CPUID" : "hlt");
+             : c->idle_source == HWINFO_IDLE_CPUID ? "CPUID" : "hlt",
+             (c->flags & HWINFO_CPUPM_TICKLESS) ? "tickless"
+             : (c->flags & HWINFO_CPUPM_NOHZ_OFF) ? "1 ms tick (nohz=off)" : "1 ms tick");
     int g = group_add(s, "Processor power", detail);
     /* A new table (the kernel read _CST) restarts the counts. */
     bool same = prev_valid && prev.cstate_count == c->cstate_count && now > prev_ms;
@@ -1176,6 +1222,7 @@ static void build_cpu_power(struct snapshot *s, uint64_t now)
         else
             sensor_na(sen, "needs two samples");
     }
+    build_tickless(s, g);
     prev = *c;
     prev_ms = now;
     prev_valid = true;

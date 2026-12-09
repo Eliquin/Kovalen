@@ -47,7 +47,9 @@
  * (an IPI) and waiting with interrupts off, a request number is raised;
  * each processor's own timer interrupt (1000 a second, smp.c) compares it
  * with the last one it served - one comparison - and if it is new, reads
- * its few registers into its slot. The caller reads its own processor at
+ * its few registers into its slot. An idle processor's tick is stopped
+ * (tickless idle): those are sent the reschedule IPI, which does the same
+ * comparison, and each looks once more as it stops its tick. The caller reads its own processor at
  * once and sleeps a millisecond at a time, at most CORE_WAIT_MS, for the
  * others. A processor that does not answer in time keeps its previous
  * values, reported without HWINFO_CORE_ANSWERED. Requests come from
@@ -364,7 +366,9 @@ void cpu_sensors_read(struct hwinfo_cpu *out)
     read_package(out);
     irq_restore(flags);
 
-    /* The others answer on their next tick. */
+    /* The others answer on their next tick; one idling with its tick
+     * stopped (drivers/timer.c, TICKLESS IDLE) is kicked now. */
+    timer_kick_tickless();
     uint64_t online = smp_active() ? smp_online_cpus() : (1ull << this_cpu_index());
     for (uint32_t waited = 0; waited < CORE_WAIT_MS; waited++) {
         bool all = true;

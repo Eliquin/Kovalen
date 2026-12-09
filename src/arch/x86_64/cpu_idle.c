@@ -182,6 +182,8 @@ struct idle_cpu {
     uint64_t usage[IDLE_STATES_MAX];
     uint64_t residency_ns[IDLE_STATES_MAX];
     uint64_t recent[IDLE_RECENT];
+    /* Never reset (a new table resets the above): for rates over time. */
+    volatile uint64_t all_sleeps, all_slept_ns;
     volatile uint64_t monitor_line[8] __attribute__((aligned(64)));
 } __attribute__((aligned(64)));
 static struct idle_cpu cpus[MAX_CPUS];
@@ -316,6 +318,8 @@ void cpu_idle_enter(void)
     c->usage[i]++;
     c->residency_ns[i] += slept;
     c->entries++;
+    c->all_sleeps++;
+    c->all_slept_ns += slept;
     c->recent[c->recent_next] = slept;
     c->recent_next = (c->recent_next + 1) % IDLE_RECENT;
     if (c->recent_count < IDLE_RECENT)
@@ -373,4 +377,11 @@ void cpu_idle_report(struct hwinfo_cpu_power *out)
         if (__atomic_load_n(&cpus[k].gen, __ATOMIC_RELAXED) == a->gen)
             entries += __atomic_load_n(&cpus[k].entries, __ATOMIC_RELAXED);
     out->idle_entries = entries;
+}
+
+void cpu_idle_cpu_totals(uint32_t index, uint64_t *sleeps, uint64_t *slept_ns)
+{
+    *sleeps = index < MAX_CPUS ? __atomic_load_n(&cpus[index].all_sleeps, __ATOMIC_RELAXED) : 0;
+    *slept_ns = index < MAX_CPUS ? __atomic_load_n(&cpus[index].all_slept_ns, __ATOMIC_RELAXED)
+                                 : 0;
 }

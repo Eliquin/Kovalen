@@ -85,6 +85,7 @@ enum unit {
     UNIT_BYTES_PER_SECOND,
     UNIT_DBM,
     UNIT_FLAG,                      /* 0 no, 1 earlier (logged), 2 now      */
+    UNIT_MILLISECONDS,
     UNIT_COUNT_
 };
 /* The unit's symbol ("°C"), "" for counts. */

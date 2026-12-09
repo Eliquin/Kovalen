@@ -32,16 +32,21 @@ void profile_sample(const struct interrupt_frame *frame)
 {
     if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE))
         return;
+    struct cpu *c = this_cpu();
+    struct thread *t = thread_current();
+    /* Busy processors only: an idle one's tick is stopped (tickless
+     * idle) and comes once a second at most, so its share is taken from
+     * the measured idle time instead (profile_run). */
+    if (t != NULL && c != NULL && t == c->idle)
+        return;
     uint64_t i = __atomic_fetch_add(&next_sample, 1, __ATOMIC_RELAXED);
     if (i >= SAMPLES_MAX)
         return;                         /* counted as dropped at the end  */
     struct sample *s = &samples[i];
-    struct cpu *c = this_cpu();
-    struct thread *t = thread_current();
     s->rip = frame->rip;
     s->cpu = (uint16_t)this_cpu_index();
     s->user = (frame->cs & 3) == 3;
-    s->idle = t != NULL && c != NULL && t == c->idle;
+    s->idle = false;
     s->program[0] = '\0';
     if (s->user && t != NULL && t->process != NULL)
         strlcpy(s->program, t->process->name, sizeof s->program);
@@ -99,16 +104,20 @@ int profile_run(uint64_t ms, struct profile_result *out)
         goto out;
     }
     __atomic_store_n(&next_sample, 0, __ATOMIC_RELAXED);
+    struct sched_stats before, after;
+    sched_get_stats(&before);
     uint64_t start = timer_uptime_ms();
     __atomic_store_n(&active, true, __ATOMIC_RELEASE);
     thread_sleep_ms(ms);
     __atomic_store_n(&active, false, __ATOMIC_RELEASE);
+    sched_get_stats(&after);
+    uint64_t ran_ms = timer_uptime_ms() - start;
     /* A timer interrupt that saw `active` just before may still be
      * writing its sample: wait out one tick on every processor. */
     thread_sleep_ms(3);
 
     memset(out, 0, sizeof *out);
-    out->ms = timer_uptime_ms() - start;
+    out->ms = ran_ms;
     uint64_t taken = __atomic_load_n(&next_sample, __ATOMIC_RELAXED);
     size_t n = taken > SAMPLES_MAX ? SAMPLES_MAX : (size_t)taken;
     out->dropped = taken - n;
@@ -135,8 +144,14 @@ int profile_run(uint64_t ms, struct profile_result *out)
                 count_name(kernel, &kernel_count, NAMES_MAX, "?", 1);
         }
     }
+    /* The idle share: the processors' measured idle time (sched.c, the
+     * clock), in samples of one tick each. */
+    out->idle = after.idle_ms > before.idle_ms ? after.idle_ms - before.idle_ms : 0;
+    out->samples += out->idle;
     for (; cpus_seen != 0; cpus_seen &= cpus_seen - 1)
         out->cpus++;                    /* (no popcount helper in the kernel) */
+    if (out->cpus < after.cpus)
+        out->cpus = after.cpus;         /* the idle ones count too */
     top(kernel, kernel_count, out->kernel_top, &out->kernel_count);
     top(user, user_count, out->user_top, &out->user_count);
 out:

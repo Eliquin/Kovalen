@@ -34,6 +34,10 @@
  * processor. A change raises a generation number; each processor's timer
  * tick (cpu_power_tick, one comparison otherwise) sees it and applies the
  * profile to itself; the caller applies it to its own processor at once.
+ * An idle processor's tick is stopped (tickless idle, drivers/timer.c):
+ * it is sent the reschedule IPI, whose handler applies it, and it also
+ * looks each time it stops its tick - so the change reaches it within
+ * microseconds, never at its stretched tick a second later.
  *
  * WITHOUT HWP (an older processor, a virtual machine): the clock is left
  * to the firmware - no legacy P-state writes (not approved). EPB alone is
@@ -121,7 +125,8 @@ const char *cpu_power_profile_name(uint32_t profile);
 /* At boot, once the other processors run: features, `nohwp`, HWP on and
  * Balanced on every processor. */
 void cpu_power_init(void);
-/* Every processor's timer tick (smp.c): applies a new profile here. */
+/* Every processor's timer tick, reschedule IPI and tick stop (smp.c,
+ * timer.c): applies a new profile here. */
 void cpu_power_tick(void);
 
 /* SYS_POWER_POLICY, after the caller was checked: 0 or -EINVAL. */

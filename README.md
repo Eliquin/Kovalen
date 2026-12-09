@@ -393,7 +393,9 @@ understand all of it.
   CPU's invariant TSC, calibrated against the HPET, the ACPI PM timer or
   the PIT and kept in step across CPUs, or the HPET or PM timer itself),
   with a 1000 Hz tick from the PIT, or from the local APIC timer on
-  laptops whose PIT is switched off, only to wake threads; real-time
+  laptops whose PIT is switched off, only on busy processors (an idle
+  one stops it and sleeps until its next timer event: tickless idle,
+  `nohz=off` keeps it); real-time
   clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
   pointer, PCI, AHCI (SATA), NVMe, HD Audio, network cards (Intel e1000/e1000e,
@@ -409,14 +411,18 @@ understand all of it.
   an answer. The kernel decides all of it, so it happens even when the
   desktop is gone. `battery` in the shell shows the same
 - **Using less power** (checked in QEMU, a real laptop not yet): idle
-  processors sleep in the deepest MWAIT state the firmware lists that
-  suits the expected pause, and Intel's Speed Shift runs the clock;
+  processors stop their 1 ms tick (tickless idle: a handful of timer
+  interrupts a second instead of a thousand) and sleep in the deepest
+  MWAIT state the firmware lists that suits the time to their next
+  timer event, and Intel's Speed Shift runs the clock;
   three power profiles - Power saver, Balanced, Performance - in
   Settings > Power and the battery flyout, with "Use Power saver on
   battery" on by default. `power` in the shell shows the profile, the
-  idle states with their share of the time and each processor's clock.
+  idle states with their share of the time, each processor's timer
+  interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
-  the boot entry "Kovalen (power management off)" writes none
+  the boot entry "Kovalen (power management off)" writes none and keeps
+  the tick (`idle=halt nohwp nohz=off`)
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the

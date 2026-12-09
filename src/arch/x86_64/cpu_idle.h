@@ -118,5 +118,8 @@ void cpu_idle_switched_out(uint64_t now_ns);
 void cpu_idle_report(struct hwinfo_cpu_power *out);
 /* The table in force (a copy). */
 void cpu_idle_table(struct idle_table *out);
+/* Processor `index`: its sleeps and their total length since boot (never
+ * reset; an average sleep is the one over the other). */
+void cpu_idle_cpu_totals(uint32_t index, uint64_t *sleeps, uint64_t *slept_ns);
 
 #endif

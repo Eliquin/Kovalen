@@ -19,7 +19,9 @@
  *                                                           the last one)
  *   HWINFO_INTERRUPTS   struct hwinfo_interrupts   0        interrupt counts per line and CPU;
  *                                                           version 2: per source (every
- *                                                           vector: MSI, MSI-X, legacy)
+ *                                                           vector: MSI, MSI-X, legacy);
+ *                                                           version 3: each CPU's ticks
+ *                                                           and idle sleeps (tickless)
  *   HWINFO_SYSTEM       struct hwinfo_system       0        kernel name, clock, TSC sync,
  *                                                           IOMMU, framebuffer, firmware;
  *                                                           version 2: Secure Boot and the
@@ -71,8 +73,11 @@
  * 1 keeps working), and one that asks with the whole structure gets the
  * newest. A program accepts any version from 1 up to the one it knows
  * (and treats fields beyond header.size as absent). So far:
- *   HWINFO_INTERRUPTS  2  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
- *                         bytes or more but less than the whole: 1)
+ *   HWINFO_INTERRUPTS  3  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
+ *                         bytes or more but less than HWINFO_INTERRUPTS_V2_SIZE:
+ *                         1); then cpu_idle[] (tickless idle: each CPU's
+ *                         ticks, sleeps and whether its tick is stopped; the
+ *                         whole structure: 3)
  *   HWINFO_SYSTEM      4  version 2: Secure Boot and the boot files' hash
  *                         check appended (HWINFO_SYSTEM_V1_SIZE bytes or
  *                         more: 2 needs HWINFO_SYSTEM_V2_SIZE); version 3:
@@ -96,7 +101,8 @@
  * never a crash. Nothing here ever WRITES a register, an MSR, PCI
  * configuration space or the embedded controller. Per-processor values
  * (core temperature, APERF/MPERF, voltage) are read by each processor
- * itself, on its next timer tick after a request; one that does not
+ * itself, on its next timer tick after a request (an idle one whose
+ * tick is stopped is sent the reschedule IPI); one that does not
  * answer within a few ticks keeps its previous values, marked stale.
  * NVMe health is two read-only admin commands (Get Log Page 0x02 SMART
  * and 0x01 Error Information), at most once a second per disk.
@@ -521,7 +527,8 @@ _Static_assert(sizeof(struct hwinfo_nvme) == 296, "struct hwinfo_nvme is ABI");
 /* ----------------------------------------------------------- interrupts -- */
 
 struct hwinfo_cpu_interrupts {
-    uint64_t timer_ticks;                   /* its local APIC timer           */
+    uint64_t timer_ticks;                   /* its local APIC timer's interrupts:
+                                               ticks and one-shot events      */
     uint64_t ipis;                          /* messages from other CPUs       */
     uint64_t shootdowns;                    /* TLB requests served            */
 };
@@ -547,6 +554,27 @@ struct hwinfo_irq_source {
 };
 _Static_assert(sizeof(struct hwinfo_irq_source) == 48, "struct hwinfo_irq_source is ABI");
 
+/*
+ * Version 3: each CPU's tick and idle sleeps (tickless idle, PLAN.md
+ * K203; src/drivers/timer.c). A busy processor ticks 1000 times a
+ * second; an idle one stops its tick and sleeps until its next event, so
+ * its timer interrupts per second (timer_ticks above, over time) fall to
+ * a handful, and its average sleep (sleep_us / sleeps) grows.
+ * Same order as cpus[] (cpu_count entries).
+ */
+#define HWINFO_CPU_IDLE_TICKLESS    (1u << 0)   /* may stop its tick when idle */
+#define HWINFO_CPU_IDLE_STOPPED     (1u << 1)   /* its tick is stopped now     */
+
+struct hwinfo_cpu_idle {
+    uint64_t ticks;                         /* ticks that ran (the 1 ms part) */
+    uint64_t sleeps;                        /* idle sleeps (hlt/mwait)       */
+    uint64_t sleep_us;                      /* their total length            */
+    uint64_t tickless_us;                   /* time with its tick stopped    */
+    uint32_t flags;                         /* HWINFO_CPU_IDLE_*             */
+    uint32_t index;                         /* the processor (0 = boot)      */
+};
+_Static_assert(sizeof(struct hwinfo_cpu_idle) == 40, "struct hwinfo_cpu_idle is ABI");
+
 struct hwinfo_interrupts {
     struct hwinfo_header h;
     uint64_t irq[16];                       /* legacy lines (8259 PIC), all CPUs */
@@ -558,12 +586,17 @@ struct hwinfo_interrupts {
     uint32_t source_count;                  /* entries in sources[]           */
     uint32_t source_total;                  /* sources in all (more: TRUNCATED) */
     struct hwinfo_irq_source sources[HWINFO_IRQ_SOURCES_MAX];
+    /* ---- version 3 ---- */
+    struct hwinfo_cpu_idle cpu_idle[HWINFO_CPUS_MAX];
 };
 #define HWINFO_INTERRUPTS_V1_SIZE (16u + 128u + 8u + 8u + 24u * HWINFO_CPUS_MAX)
+#define HWINFO_INTERRUPTS_V2_SIZE (HWINFO_INTERRUPTS_V1_SIZE + 8 + 48 * HWINFO_IRQ_SOURCES_MAX)
 _Static_assert(__builtin_offsetof(struct hwinfo_interrupts, source_count) ==
                HWINFO_INTERRUPTS_V1_SIZE, "struct hwinfo_interrupts version 1 is ABI");
+_Static_assert(__builtin_offsetof(struct hwinfo_interrupts, cpu_idle) ==
+               HWINFO_INTERRUPTS_V2_SIZE, "struct hwinfo_interrupts version 2 is ABI");
 _Static_assert(sizeof(struct hwinfo_interrupts) ==
-               HWINFO_INTERRUPTS_V1_SIZE + 8 + 48 * HWINFO_IRQ_SOURCES_MAX,
+               HWINFO_INTERRUPTS_V2_SIZE + 40 * HWINFO_CPUS_MAX,
                "struct hwinfo_interrupts is ABI");
 
 /* ------------------------------------------------------------- watchdog -- */
@@ -944,6 +977,9 @@ _Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is A
  *   _CST after the boot, starts them again).
  *   SPEED SHIFT (HWP). The processor picks its own clock within the range
  *   and with the energy-performance preference (EPP) the profile sets.
+ *   TICKLESS IDLE. An idle CPU stops its 1 ms tick and sleeps until its
+ *   next timer event (at most tickless_max_ms); boot option nohz=off keeps
+ *   the tick. Each CPU's ticks and sleeps: HWINFO_INTERRUPTS version 3.
  *   PROFILES. HWINFO_PROFILE_*: the person's choice (profile_chosen) and
  *   the one in force (profile: Power saver while on battery when
  *   saver_on_battery is set). Set with SYS_POWER_POLICY.
@@ -968,6 +1004,9 @@ _Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is A
 #define HWINFO_CPUPM_ON_BATTERY     (1u << 9)   /* the power service says so */
 #define HWINFO_CPUPM_OSC            (1u << 10)  /* _OSC or _PDC told the
                                                    firmware what Kovalen does */
+#define HWINFO_CPUPM_TICKLESS       (1u << 11)  /* tickless idle: an idle CPU
+                                                   stops its 1 ms tick       */
+#define HWINFO_CPUPM_NOHZ_OFF       (1u << 12)  /* boot option nohz=off      */
 
 /* hwinfo_cpu_power.idle_source */
 #define HWINFO_IDLE_HLT             0u      /* hlt only                     */
@@ -1004,7 +1043,9 @@ struct hwinfo_cpu_power {
     uint32_t cpus_online;
     uint32_t msr_refused;                   /* writes the allowlist refused  */
     uint32_t msr_faults;                    /* writes the processor refused  */
-    uint32_t reserved;
+    uint32_t tickless_max_ms;               /* TICKLESS: the longest an idle
+                                               CPU goes without a tick (0 from
+                                               a kernel before K203)         */
     uint64_t idle_entries;                  /* every sleep, all CPUs         */
     struct hwinfo_cstate cstates[HWINFO_CSTATES_MAX];
 };

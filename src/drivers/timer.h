@@ -1,7 +1,7 @@
 /*
  * timer.h - the clock (time since boot, from a counter that can't miss
- * anything) and the tick (an interrupt every millisecond, which wakes
- * sleeping threads and ends time slices). See timer.c.
+ * anything) and the tick (an interrupt every millisecond on a busy CPU,
+ * which ends time slices; an idle CPU stops it). See timer.c.
  */
 #ifndef DRIVERS_TIMER_H
 #define DRIVERS_TIMER_H
@@ -67,9 +67,9 @@ uint64_t timer_resolution_ns(void);
 
 /*
  * Each CPU's local APIC timer, in one-shot mode where it works, is armed
- * for whichever comes first: this CPU's next periodic tick (if it ticks)
- * or the earliest deadline of the threads asleep on it (sched.c). See
- * "PRECISE EVENTS" in timer.c.
+ * for whichever comes first: this CPU's next periodic tick (if it ticks;
+ * stretched while it idles: TICKLESS IDLE) or the earliest deadline of
+ * the threads asleep on it (sched.c). See "PRECISE EVENTS" in timer.c.
  */
 
 /* This CPU, interrupts off: start its local APIC timer. `ticks`: it also
@@ -96,7 +96,8 @@ void timer_event_request(uint64_t deadline_ns);
 
 /* This CPU, interrupts off: when its timer fires next (clock ns), for the
  * idle governor (arch/x86_64/cpu_idle.h); UINT64_MAX if it is not armed;
- * `now` + one tick when it ticks periodically. */
+ * `now` + one tick when it ticks periodically. With the tick stopped
+ * (tickless idle) it is the next real event. */
 uint64_t timer_next_event_ns(uint64_t now);
 
 /* Does CPU `index` wake sleepers at their deadline (one-shot events), or
@@ -107,6 +108,42 @@ const char *timer_event_mode_name(uint32_t index);
 /* smp.c, once CPU `index` is online: log how its timer works if it is
  * different from the boot CPU's (a CPU can't log while it starts). */
 void timer_cpu_events_log(uint32_t index);
+
+/* --------------------------------------------- tickless idle (K203) -- */
+
+/* See "TICKLESS IDLE" in timer.c. */
+
+/* The idle loop (sched.c), interrupts off, just before the sleep: stop
+ * this CPU's tick (stretch it to timer_nohz_max_ns after its last one)
+ * and arm the timer for its next real event. Does nothing where tickless
+ * idle is not used, or if the tick is already stopped. */
+void timer_nohz_enter(void);
+/* sched.c, interrupts off: this CPU switches away from its idle thread
+ * at `now_ns`: the tick is due again one period later. */
+void timer_nohz_exit(uint64_t now_ns);
+/* Tickless idle in use (not boot option nohz=off, and a clock to read)? */
+bool timer_nohz_enabled(void);
+/* ...and some online CPU may stop its tick (one-shot events; the boot
+ * CPU not while the PIT ticks it)? */
+bool timer_nohz_somewhere(void);
+/* The longest an idle CPU goes without a tick (1 s, less with a narrow
+ * clock counter). */
+uint64_t timer_nohz_max_ns(void);
+/* Is CPU `index` idle with its tick stopped right now? (a hint) */
+bool timer_tick_stopped(uint32_t index);
+/* After publishing something every CPU picks up "at its next tick" (a
+ * new power profile, a sensor request): send the reschedule IPI to the
+ * CPUs whose tick is stopped, which check it in that IPI's handler. */
+void timer_kick_tickless(void);
+
+struct timer_cpu_stats {
+    uint64_t ticks;                 /* ticks that ran on it                 */
+    uint64_t nohz_entries;          /* times its tick was stopped           */
+    uint64_t nohz_ns;               /* time with its tick stopped           */
+    bool     stopped;               /* stopped right now                    */
+    bool     tickless;              /* may stop it (tickless idle works here) */
+};
+void timer_cpu_stats(uint32_t index, struct timer_cpu_stats *out);
 
 /* --------------------------------------------------------- the clock -- */
 

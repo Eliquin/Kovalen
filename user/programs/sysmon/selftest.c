@@ -175,6 +175,7 @@ static void test_formatting(void)
     format_value(UNIT_WATT, 12345, t, sizeof t);     EXPECT_TEXT(t, "12.35 W");
     format_value(UNIT_MHZ, 2600000, t, sizeof t);    EXPECT_TEXT(t, "2600 MHz");
     format_value(UNIT_MHZ, 4499600, t, sizeof t);    EXPECT_TEXT(t, "4500 MHz");
+    format_value(UNIT_MILLISECONDS, 12345, t, sizeof t); EXPECT_TEXT(t, "12.3 ms");
     format_value(UNIT_PERCENT, 100000, t, sizeof t); EXPECT_TEXT(t, "100.0 %");
     format_value(UNIT_COUNT, 1234567000, t, sizeof t); EXPECT_TEXT(t, "1,234,567");
     format_value(UNIT_COUNT, 0, t, sizeof t);        EXPECT_TEXT(t, "0");
@@ -478,27 +479,30 @@ static bool has_finding(const struct snapshot *s, uint8_t severity, const char *
 
 static void test_watchdog(void)
 {
-    /* The layout versions: interrupts may be 1 or 2, nothing else. */
+    /* The layout versions: interrupts may be 1, 2 or 3, nothing else. */
     static struct hwinfo_interrupts irq;
     char why[96];
     memset(&irq, 0, sizeof irq);
     irq.h.size = sizeof irq;
     irq.h.version = 2;
-    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
+    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
           "interrupts version 2: %s", why);
     CHECK(!answer_ok((long)sizeof irq, &irq, sizeof irq, why, sizeof why) &&
           strstr(why, "2") != NULL, "version 2 where only 1 is known: %s", why);
     irq.h.version = 3;
-    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
-          "version 3 refused");
+    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
+          "interrupts version 3: %s", why);
+    irq.h.version = 4;
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
+          "version 4 refused");
     irq.h.version = 0;
-    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
           "version 0 refused");
     /* An older kernel: version 1, only the first part; the sources read 0. */
     memset(&irq, 0xAB, sizeof irq);
     irq.h.size = HWINFO_INTERRUPTS_V1_SIZE;
     irq.h.version = 1;
-    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V1_SIZE, &irq, sizeof irq, 2, why, sizeof why) &&
+    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V1_SIZE, &irq, sizeof irq, 3, why, sizeof why) &&
           irq.source_count == 0 && irq.source_total == 0, "a version 1 answer: %s", why);
 
     /* Nothing noticed: one OK finding, still healthy. */

@@ -55,7 +55,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
 {
     /* abi/hwinfo.h, VERSIONS: the version the caller's size covers. */
     if (op == HWINFO_INTERRUPTS)
-        return written >= sizeof(struct hwinfo_interrupts) ? 2 : 1;
+        return written >= sizeof(struct hwinfo_interrupts) ? 3
+             : written >= HWINFO_INTERRUPTS_V2_SIZE      ? 2 : 1;
     if (op == HWINFO_ACPI)
         return written >= sizeof(struct hwinfo_acpi) ? 2 : 1;
     if (op == HWINFO_POWER)

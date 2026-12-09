@@ -45,6 +45,7 @@ const char *unit_symbol(enum unit u)
     case UNIT_BYTES:            return "B";
     case UNIT_BYTES_PER_SECOND: return "B/s";
     case UNIT_DBM:              return "dBm";
+    case UNIT_MILLISECONDS:     return "ms";
     default:                    return "";
     }
 }
@@ -110,6 +111,7 @@ void format_value(enum unit u, int64_t milli, char *out, size_t size)
     switch (u) {
     case UNIT_CELSIUS:
     case UNIT_PERCENT:
+    case UNIT_MILLISECONDS:
         fixed(milli, 1, number, sizeof number);
         snprintf(out, size, "%s %s", number, unit_symbol(u));
         return;

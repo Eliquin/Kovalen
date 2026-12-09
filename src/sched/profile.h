@@ -3,9 +3,11 @@
  * (PLAN Foundation 2 item 5, "measuring before optimising").
  *
  * HOW
- * While a profile runs, every processor's timer interrupt (1000 a second,
- * TIMER_HZ) notes what it interrupted: the instruction's address, kernel
- * or program, which program, or that the processor was idle. Nothing is
+ * While a profile runs, every busy processor's timer interrupt (1000 a
+ * second, TIMER_HZ) notes what it interrupted: the instruction's address,
+ * kernel or program, which program. Idle processors are not sampled
+ * (their tick is stopped: tickless idle); the idle share is their idle
+ * time as the scheduler measured it, one "sample" per millisecond. Nothing is
  * added to a path that isn't sampled but one load of a flag. At the end
  * the samples are counted up: the kernel's by function (its symbol table,
  * lib/elf_symbols.h), the programs' by program - a function that shows in

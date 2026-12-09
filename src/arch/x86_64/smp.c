@@ -392,13 +392,15 @@ void smp_kick(uint32_t index)
 void smp_timer_interrupt(const struct interrupt_frame *frame)
 {
     lapic_eoi();
+    this_cpu()->timer_ticks++;          /* every local timer interrupt */
     /* In one-shot mode the timer also fires for sleepers' deadlines
      * (drivers/timer.c, PRECISE EVENTS): those are handled there, and only
-     * an interrupt that is also this CPU's tick goes on. */
+     * an interrupt that is also this CPU's tick goes on. While the CPU
+     * idles its tick is stretched to once a second (TICKLESS IDLE): the
+     * chores below then run that rarely, which they allow. */
     if (!timer_lapic_event())
         return;
     profile_sample(frame);              /* one per tick, while a profile runs */
-    this_cpu()->timer_ticks++;
     /* The boot CPU's timer may also be the clock (timer.c). That tick
      * does the scheduler's local part itself while only one CPU runs. */
     if (this_cpu_index() == 0 && timer_uses_lapic()) {
@@ -433,6 +435,10 @@ void smp_reschedule_interrupt(void)
     this_cpu()->ipis_received++;
     lapic_eoi();
     timer_lapic_check();                    /* the timer watchdog's kick (timer.c) */
+    /* What a CPU whose tick is stopped is kicked for (timer_kick_tickless):
+     * one compare each, as in the tick. */
+    cpu_sensors_tick();
+    cpu_power_tick();
     pause_if_asked();
 }
 

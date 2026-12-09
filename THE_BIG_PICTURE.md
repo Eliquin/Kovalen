@@ -103,9 +103,9 @@ available.
 - CPU affinity.
   <sub>⬜ Not yet (debt K101).</sub>
 - Idle CPU handling.
-  <sub>🟡 Idle CPUs halt (`hlt`) and TSC-deadline timers mean no needless ticks; deep C-states via `mwait` are not used yet.</sub>
+  <sub>✅ in QEMU, the Legion pending: idle CPUs sleep in MWAIT C-states (or `hlt`) and stop their 1 ms tick (tickless idle): the timer is armed for the next real event, at most a second away; see K.</sub>
 - CPU frequency and power-state management.
-  <sub>⬜ The firmware's defaults run the show; Kovalen reads the clock and power (RAPL) but sets nothing. Planned with laptop power (K).</sub>
+  <sub>✅ in QEMU, the Legion pending: Speed Shift (HWP) and power profiles, see K.</sub>
 - Processor hotplugging.
   <sub>➖ Not needed on a laptop.</sub>
 
@@ -473,7 +473,7 @@ Desktop:
 - CPU frequency scaling.
   <sub>✅ in QEMU, the Legion pending: Intel's Speed Shift (HWP) switched on on every processor (or used as the firmware left it) and its request built from the processor's capabilities and the power profile, plus the energy-performance hint. Exactly three registers may be written (IA32_PM_ENABLE, IA32_HWP_REQUEST, IA32_ENERGY_PERF_BIAS: the owner's approval, December 2026), all through one checked, #GP-safe function; no power limits, voltages, turbo ratios or legacy P-states. The `power` command shows each processor's effective clock; `nohwp` writes nothing.</sub>
 - CPU idle states.
-  <sub>✅ in QEMU, the Legion pending: MWAIT C-states from the firmware's `_CST` (after telling the processors through `_OSC`/`_PDC`), else CPUID leaf 5, else `hlt`; deep states only where the local APIC timer keeps running (ARAT); a menu governor; every state's use and residency counted (`power`, System Monitor). `idle=halt` for `hlt` only. The 1 ms tick still runs on idle processors (tickless idle is the next saving).</sub>
+  <sub>✅ in QEMU, the Legion pending: MWAIT C-states from the firmware's `_CST` (after telling the processors through `_OSC`/`_PDC`), else CPUID leaf 5, else `hlt`; deep states only where the local APIC timer keeps running (ARAT); a menu governor; every state's use and residency counted (`power`, System Monitor). `idle=halt` for `hlt` only. **Tickless idle** (in QEMU, the Legion pending): an idle processor stops its 1 ms tick and its timer is armed for its next event (its sleepers' deadlines, or once a second), so the governor sees long sleeps and picks deep states; wake-ups from other processors come by IPI, a new profile reaches idle processors at once, time and CPU-time accounting stay exact. In QEMU an idle processor's timer interrupts fell from about 1000 a second to 5-140, its average sleep from 1 ms to 7-150 ms. `nohz=off` keeps the tick; `power` and the System Monitor show each processor's timer interrupts a second and average sleep.</sub>
 - Thermal monitoring.
   <sub>✅ CPU package and per-core temperatures (read-only MSRs), throttle flags, NVMe temperatures; the firmware's own sensors - ACPI thermal zones and Intel's INT3403 sensors (the Legion has seven) - read by the kernel every 2 s through `_TMP` (HWINFO_THERMAL: named from `_STR`, since-boot range, impossible values refused). The System Monitor's Thermal page, the `sensors` command, `hw thermal`.</sub>
 - Fan management where supported.
