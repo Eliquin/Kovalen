@@ -21,7 +21,10 @@
 #define BUTTON_GAP     8
 #define FOOTER_H       (BUTTON_H + 2 * 11)
 #define MAX_BUTTONS    3
-#define MAX_DIALOGS    8                /* message boxes etc. open at once */
+#define MAX_DIALOGS    12               /* message boxes etc. open at once:
+                                           room for the copies' progress
+                                           boxes (icons.c) and messages   */
+#define PROGRESS_STEP  26               /* each progress box below the last */
 
 enum dialog_kind { DIALOG_MESSAGE, DIALOG_RUN, DIALOG_ABOUT, DIALOG_POWER_QUESTION };
 
@@ -37,6 +40,7 @@ struct dialog {
     int              hover;             /* button under the pointer, or -1 */
     int              pressed;           /* button held down, or -1         */
     bool             quiet;             /* closed by the desktop itself    */
+    bool             progress;          /* a copy's box (progress_box_open) */
 };
 
 /* A fixed pool: a dialog can always be made, even with no memory to spare
@@ -330,6 +334,20 @@ static struct window *dialog_show(struct dialog *d, const struct window_ops *ops
         d->used = false;
         return NULL;
     }
+    if (d->progress) {
+        /* Several copies run at once (K261): each box a step down and
+         * right of the ones open, so none hides another. */
+        int steps = 0;
+        for (int i = 0; i < MAX_DIALOGS; i++)
+            steps += dialogs[i].used && dialogs[i].progress && &dialogs[i] != d;
+        int32_t step = (steps % 6) * PROGRESS_STEP;
+        if (w->frame.y + w->frame.h + step <= desktop.work.y + desktop.work.h &&
+            w->frame.x + w->frame.w + step <= desktop.width) {
+            w->frame.x += step;
+            w->frame.y += step;
+            w->restore = w->frame;
+        }
+    }
     struct gfx_rect c = window_content(w);
     if (gfx_surface_alloc(&w->shown, c.w, c.h) < 0) {
         d->used = false;
@@ -494,6 +512,7 @@ uint32_t progress_box_open(const char *title, const char *text)
         return 0;
     strlcpy(d->text, text, sizeof d->text);
     d->icon = icon_get("folder");
+    d->progress = true;
     d->buttons[0] = "Cancel";
     d->button_count = 1;
     /* Room for three lines: the text changes, the box doesn't. */

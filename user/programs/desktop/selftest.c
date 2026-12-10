@@ -1,0 +1,403 @@
+/*
+ * selftest.c - `desktop --selftest places` and `desktop --selftest jobs`
+ * (also part of the whole `desktop --selftest`, icons.c): the icons'
+ * places (places.c, K260) and the copy queue (jobs.c, K261), without a
+ * screen, in the self-test's folder of /tmp.
+ *
+ *   places   the grid sorted with nothing saved; saved places taken
+ *            first and the rest around them; two names saved on one
+ *            cell; a cell off a smaller grid (placed elsewhere, its
+ *            saved place kept); more icons than cells ("N more" in the
+ *            last cell); moving one icon and several, onto a taken cell
+ *            and off the grid; closing the gaps; and desktop.conf
+ *            written and read back - odd names, only new names saved
+ *            when asked, names gone pruned, a rename, forgetting, the
+ *            limit of PLACES_MAX entries, damaged entries.
+ *   jobs     six one-file copies: four run at once, the fifth and sixth
+ *            wait; the sixth called off while waiting (it never starts,
+ *            is handed back first); the second called off while running
+ *            (nothing copied); the fifth starting only after one ended;
+ *            each handed back once; then a copy under a taken name
+ *            ("x (2)") and a move.
+ */
+#include "desktop.h"
+
+#define CHECK SELFTEST_CHECK
+
+/* ----------------------------------------------------------- the places -- */
+
+static bool at(const struct icon_cell *c, int column, int row)
+{
+    return c->column == column && c->row == row;
+}
+
+/* places_arrange: sorted, saved, collisions, off the grid, too many. */
+static void arrange_rules(void)
+{
+    struct place_want want[8];
+    struct icon_cell cells[8];
+    bool more;
+    memset(want, 0, sizeof want);
+
+    /* Nothing saved: column by column, in name order (3 x 4 cells). */
+    size_t shown = places_arrange(want, 5, 3, 4, cells, &more);
+    CHECK(shown == 5 && !more, "five shown: %lu", (unsigned long)shown);
+    CHECK(at(&cells[0], 0, 0) && at(&cells[3], 0, 3) && at(&cells[4], 1, 0),
+          "sorted down the first column, then the next: (%d,%d) (%d,%d) (%d,%d)",
+          cells[0].column, cells[0].row, cells[3].column, cells[3].row, cells[4].column,
+          cells[4].row);
+
+    /* Saved places first, the rest in the free cells around them. */
+    want[0] = (struct place_want){ true, 2, 3 };
+    want[3] = (struct place_want){ true, 0, 1 };
+    places_arrange(want, 5, 3, 4, cells, &more);
+    CHECK(at(&cells[0], 2, 3) && at(&cells[3], 0, 1), "the saved ones where they were saved");
+    CHECK(at(&cells[1], 0, 0) && at(&cells[2], 0, 2) && at(&cells[4], 0, 3),
+          "the others around them, in order: (%d,%d) (%d,%d) (%d,%d)", cells[1].column,
+          cells[1].row, cells[2].column, cells[2].row, cells[4].column, cells[4].row);
+
+    /* Two names saved on one cell: the first in name order keeps it. */
+    memset(want, 0, sizeof want);
+    want[1] = (struct place_want){ true, 1, 1 };
+    want[2] = (struct place_want){ true, 1, 1 };
+    places_arrange(want, 3, 3, 4, cells, &more);
+    CHECK(at(&cells[1], 1, 1), "the first keeps the cell");
+    CHECK(at(&cells[0], 0, 0) && at(&cells[2], 0, 1), "the other takes a free one: (%d,%d)",
+          cells[2].column, cells[2].row);
+
+    /* A cell off a smaller grid (a smaller screen): placed elsewhere; the
+     * same want on the big grid puts it back. */
+    memset(want, 0, sizeof want);
+    want[0] = (struct place_want){ true, 5, 0 };
+    places_arrange(want, 2, 3, 4, cells, &more);
+    CHECK(at(&cells[0], 0, 0) && at(&cells[1], 0, 1), "off the grid: the first free cell");
+    places_arrange(want, 2, 8, 4, cells, &more);
+    CHECK(at(&cells[0], 5, 0) && at(&cells[1], 0, 0), "a big enough grid: back in its cell");
+
+    /* More icons than cells (3 x 2): the last cell says "N more", the
+     * last ones in name order are not shown - also when one was saved on
+     * the "more" cell. */
+    memset(want, 0, sizeof want);
+    want[1] = (struct place_want){ true, 2, 1 };
+    shown = places_arrange(want, 8, 3, 2, cells, &more);
+    CHECK(more && shown == 5, "eight in six cells: five shown and \"more\" (%lu)",
+          (unsigned long)shown);
+    bool last_free = true;
+    for (int i = 0; i < 8; i++)
+        last_free &= !at(&cells[i], 2, 1);
+    CHECK(last_free, "nothing in the \"more\" cell");
+    CHECK(at(&cells[1], 0, 1) && at(&cells[4], 2, 0) && cells[5].column < 0 &&
+          cells[7].column < 0, "the one saved there shown elsewhere (%d,%d), the last "
+          "ones not", cells[1].column, cells[1].row);
+    shown = places_arrange(want, 6, 3, 2, cells, &more);
+    CHECK(!more && shown == 6, "six in six cells: all of them");
+}
+
+/* places_move and places_align. */
+static void move_rules(void)
+{
+    /* 4 x 3 cells; icons at (0,0) (0,1) (0,2). */
+    struct icon_cell start[3] = { { 0, 0 }, { 0, 1 }, { 0, 2 } }, cells[3];
+    bool moving[3] = { true, true, false };
+    memcpy(cells, start, sizeof cells);
+    CHECK(places_move(cells, 3, moving, 0, 2, 0, 4, 3, false), "moved");
+    CHECK(at(&cells[0], 2, 0) && at(&cells[1], 2, 1) && at(&cells[2], 0, 2),
+          "two moved together two columns right, the third stayed");
+
+    /* One dropped on a taken cell: the nearest free one. */
+    memcpy(cells, start, sizeof cells);
+    bool one[3] = { true, false, false };
+    places_move(cells, 3, one, 0, 0, 2, 4, 3, false);
+    CHECK(at(&cells[0], 1, 2) && at(&cells[2], 0, 2),
+          "onto a taken cell: the nearest free one (%d,%d)", cells[0].column, cells[0].row);
+
+    /* Several, some pushed off the grid: snapped back onto it. */
+    memcpy(cells, start, sizeof cells);
+    bool all3[3] = { true, true, true };
+    places_move(cells, 3, all3, 2, 3, 1, 4, 3, false);
+    bool distinct = !at(&cells[0], cells[1].column, cells[1].row) &&
+                    !at(&cells[1], cells[2].column, cells[2].row) &&
+                    !at(&cells[0], cells[2].column, cells[2].row);
+    bool on = true;
+    for (int i = 0; i < 3; i++)
+        on &= cells[i].column >= 0 && cells[i].column < 4 && cells[i].row >= 0 &&
+              cells[i].row < 3;
+    CHECK(at(&cells[2], 3, 2) && on && distinct,
+          "the pressed one exactly there, the others on the grid, no two in one cell: "
+          "(%d,%d) (%d,%d) (%d,%d)", cells[0].column, cells[0].row, cells[1].column,
+          cells[1].row, cells[2].column, cells[2].row);
+
+    /* Never onto the "more" cell. */
+    memcpy(cells, start, sizeof cells);
+    places_move(cells, 3, one, 0, 3, 2, 4, 3, true);
+    CHECK(!at(&cells[0], 3, 2), "not onto \"N more\": (%d,%d)", cells[0].column,
+          cells[0].row);
+
+    /* No offset: nothing to do. */
+    memcpy(cells, start, sizeof cells);
+    CHECK(!places_move(cells, 3, one, 0, 0, 0, 4, 3, false), "no offset: not moved");
+
+    /* Align: the gaps close, the reading order stays. */
+    struct icon_cell spread[3] = { { 2, 1 }, { 0, 2 }, { 3, 0 } };
+    places_align(spread, 3, 4, 3);
+    CHECK(at(&spread[1], 0, 0) && at(&spread[0], 0, 1) && at(&spread[2], 0, 2),
+          "aligned in reading order: (%d,%d) (%d,%d) (%d,%d)", spread[0].column,
+          spread[0].row, spread[1].column, spread[1].row, spread[2].column, spread[2].row);
+}
+
+/* Does `path`'s text contain `part`? */
+static bool file_says(const char *path, const char *part)
+{
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    static char text[SETTINGS_FILE_MAX + 1];
+    long n = file_read(h, text, SETTINGS_FILE_MAX);
+    handle_close(h);
+    if (n < 0)
+        return false;
+    text[n] = '\0';
+    return strstr(text, part) != NULL;
+}
+
+/* The saved places in a desktop.conf of the self-test's own (in `root`). */
+static void settings_round_trip(const char *root)
+{
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/desktop.conf", root);
+    char long_name[201];
+    memset(long_name, 'q', 200);
+    long_name[200] = '\0';
+    const char *names[] = { "a.txt", "Folder", "odd \"name\", with, commas = [and] \\", long_name };
+    struct icon_cell cells[4] = { { 3, 1 }, { 0, 0 }, { 7, 2 }, { 1, 4 } };
+
+    struct settings *s = settings_open_in(root, "desktop");
+    CHECK(s != NULL, "opened the settings in %s", root);
+    CHECK(places_store(s, names, cells, 4, true) == 0, "saved");
+    settings_close(s);
+    CHECK(file_says(path, "[icons]") && file_says(path, "\"3,1,a.txt\""),
+          "written to %s", path);
+
+    s = settings_open_in(root, "desktop");
+    int32_t column, row;
+    bool all_back = true;
+    for (int i = 0; i < 4; i++)
+        all_back &= places_get(s, names[i], &column, &row) && column == cells[i].column &&
+                    row == cells[i].row;
+    CHECK(all_back, "every place read back, odd and 200-byte names too");
+    CHECK(!places_get(s, "b.txt", &column, &row), "no place for a name never saved");
+    CHECK(places_count(s) == 4, "four entries: %lu", (unsigned long)places_count(s));
+
+    /* Only new names (a screen change, new icons): the old entries stay. */
+    const char *more_names[] = { "a.txt", "new.txt" };
+    struct icon_cell moved[2] = { { 0, 3 }, { 2, 2 } };
+    places_store(s, more_names, moved, 2, false);
+    CHECK(places_get(s, "a.txt", &column, &row) && column == 3 && row == 1,
+          "a saved place is not overwritten: (%d,%d)", (int)column, (int)row);
+    CHECK(places_get(s, "new.txt", &column, &row) && column == 2 && row == 2,
+          "a new name is saved");
+    CHECK(places_get(s, "Folder", &column, &row), "names not given are kept");
+
+    /* All (the person moved something): written again, names gone pruned. */
+    places_store(s, more_names, moved, 2, true);
+    CHECK(places_get(s, "a.txt", &column, &row) && column == 0 && row == 3,
+          "moved: the new place saved");
+    CHECK(!places_get(s, "Folder", &column, &row) && places_count(s) == 2,
+          "names gone are forgotten: %lu left", (unsigned long)places_count(s));
+
+    /* Not shown (no room): its entry stays as it is. */
+    struct icon_cell hidden[2] = { { -1, -1 }, { 2, 2 } };
+    places_store(s, more_names, hidden, 2, true);
+    CHECK(places_get(s, "a.txt", &column, &row) && column == 0 && row == 3,
+          "a hidden icon keeps its saved place");
+
+    /* A rename keeps the place. */
+    places_rename(s, "a.txt", "renamed.txt");
+    CHECK(places_get(s, "renamed.txt", &column, &row) && column == 0 && row == 3 &&
+          !places_get(s, "a.txt", &column, &row), "renamed: the place goes with the name");
+
+    /* A damaged entry is ignored, and pruned at the next arranging. */
+    settings_set_string(s, "icons", "p0000000000000000", "x,y,broken");
+    CHECK(!places_get(s, "broken", &column, &row), "a damaged entry: no place");
+    const char *renamed[] = { "renamed.txt", "new.txt" };
+    places_store(s, renamed, moved, 2, true);
+    CHECK(places_count(s) == 2, "the damaged entry pruned: %lu",
+          (unsigned long)places_count(s));
+
+    /* Sort by name: everything forgotten, also in the file. */
+    CHECK(places_forget(s) == 0 && places_count(s) == 0, "forgotten");
+    settings_close(s);
+    s = settings_open_in(root, "desktop");
+    CHECK(places_count(s) == 0 && !file_says(path, "renamed.txt"), "forgotten in the file too");
+
+    /* The limit: 400 icons, at most PLACES_MAX (300) saved, and the file
+     * still well within what the settings library reads. */
+    enum { MANY = 400 };
+    static char many_names[MANY][24];
+    static const char *many[MANY];
+    static struct icon_cell many_cells[MANY];
+    for (int i = 0; i < MANY; i++) {
+        snprintf(many_names[i], sizeof many_names[i], "file number %03d.txt", i);
+        many[i] = many_names[i];
+        many_cells[i].column = (int16_t)(i / 20);
+        many_cells[i].row = (int16_t)(i % 20);
+    }
+    CHECK(places_store(s, many, many_cells, MANY, true) == 0, "400 stored (as many as fit)");
+    size_t count = places_count(s);
+    CHECK(count == 300, "300 saved: %lu", (unsigned long)count);
+    struct file_info info;
+    CHECK(file_stat(path, &info) == 0 && info.size < 32 * 1024, "the file is %llu bytes",
+          (unsigned long long)info.size);
+    settings_close(s);
+    s = settings_open_in(root, "desktop");
+    CHECK(places_count(s) == 300 && settings_problem_count(s) == 0,
+          "read back whole: %lu entries, %lu problems", (unsigned long)places_count(s),
+          (unsigned long)settings_problem_count(s));
+    settings_close(s);
+    CHECK(places_store(NULL, many, many_cells, 1, true) < 0 && !places_get(NULL, "x", &column,
+                                                                          &row),
+          "no settings: nothing saved, nothing read");
+    file_delete(path);
+}
+
+void places_selftest(const char *root)
+{
+    arrange_rules();
+    move_rules();
+    settings_round_trip(root);
+}
+
+/* ------------------------------------------------------------- the jobs -- */
+
+static void make_file(const char *path, const char *text)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0, "made %s", path);
+    if (h >= 0) {
+        file_write(h, text, strlen(text));
+        handle_close(h);
+    }
+}
+
+static bool there(const char *dir, const char *name)
+{
+    char path[FILE_PATH_MAX];
+    struct file_info info;
+    return path_join(dir, name, path) == 0 && file_lstat(path, &info) == 0;
+}
+
+/* Hand back finished jobs until none is left (at most 20 s): each one's
+ * id, start and end order, started and cancelled, in the order handed
+ * back, freed. How many. */
+struct handed {
+    uint32_t id;
+    unsigned start_order, end_order, items;
+    bool     started, cancelled;
+};
+
+static size_t hand_back(struct handed *out, size_t max)
+{
+    size_t n = 0;
+    for (int waited = 0; jobs_busy() && waited < 20000; waited += 10) {
+        struct desk_job *j;
+        while ((j = jobs_poll()) != NULL) {
+            if (n < max)
+                out[n] = (struct handed){ j->id, j->start_order, j->end_order, j->report.items,
+                                          j->started, j->report.cancelled };
+            n++;
+            jobs_free(j);
+        }
+        if (jobs_busy())
+            sleep_ms(10);
+    }
+    return n;
+}
+
+static const struct handed *find(const struct handed *h, size_t n, uint32_t id)
+{
+    for (size_t i = 0; i < n; i++)
+        if (h[i].id == id)
+            return &h[i];
+    return NULL;
+}
+
+void jobs_selftest(const char *root)
+{
+    char src[FILE_PATH_MAX], dest[FILE_PATH_MAX], file[6][FILE_PATH_MAX];
+    path_join(root, "jobs-from", src);
+    path_join(root, "jobs-to", dest);
+    CHECK(dir_create(src) == 0 && dir_create(dest) == 0, "made %s and %s", src, dest);
+    for (int i = 0; i < 6; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "f%d.txt", i + 1);
+        path_join(src, name, file[i]);
+        make_file(file[i], "a file to copy\n");
+    }
+
+    /* Six copies while the workers are held: four run, two wait. */
+    jobs_hold(true);
+    struct desk_job *job[6];
+    uint32_t id[6];
+    for (int i = 0; i < 6; i++) {
+        const char *one[] = { file[i] };
+        job[i] = jobs_add(one, 1, dest, false);
+        CHECK(job[i] != NULL, "job %d added", i + 1);
+        if (job[i] == NULL) {
+            jobs_hold(false);
+            return;
+        }
+        id[i] = job[i]->id;
+    }
+    CHECK(job[0]->started && job[1]->started && job[2]->started && job[3]->started,
+          "the first four run at once");
+    CHECK(!job[4]->started && !job[5]->started, "the fifth and sixth wait");
+    CHECK(jobs_waiting_before(job[5]) == 1 && jobs_waiting_before(job[4]) == 0,
+          "the sixth is behind the fifth");
+
+    /* The sixth called off while waiting: handed back at once, never run. */
+    jobs_cancel(job[5]);
+    struct desk_job *first = jobs_poll();
+    CHECK(first == job[5] && !first->started && first->report.cancelled,
+          "the waiting one cancelled: back first, never started");
+    jobs_free(first);
+    CHECK(!job[4]->started, "the fifth still waits (four run)");
+
+    /* The second called off while it runs; then the workers go. */
+    jobs_cancel(job[1]);
+    jobs_hold(false);
+    struct handed h[8];
+    size_t n = hand_back(h, 8);
+    CHECK(n == 5 && !jobs_busy(), "the other five handed back, once each: %lu",
+          (unsigned long)n);
+    const struct handed *second = find(h, n, id[1]), *fifth = find(h, n, id[4]);
+    CHECK(second != NULL && second->cancelled && second->items == 0,
+          "the running one cancelled: nothing copied");
+    unsigned first_end = ~0u;
+    for (int i = 0; i < 4; i++) {
+        const struct handed *x = find(h, n, id[i]);
+        if (x != NULL && x->end_order < first_end)
+            first_end = x->end_order;
+    }
+    CHECK(fifth != NULL && fifth->started && fifth->start_order > first_end,
+          "the fifth started only after one of the four ended (%u > %u)",
+          fifth != NULL ? fifth->start_order : 0, first_end);
+    for (int i = 0; i < 5; i++) {
+        const struct handed *x = find(h, n, id[i]);
+        if (i != 1)
+            CHECK(x != NULL && !x->cancelled && x->items == 1, "job %d copied its file", i + 1);
+    }
+    CHECK(there(dest, "f1.txt") && there(dest, "f3.txt") && there(dest, "f4.txt") &&
+          there(dest, "f5.txt"), "the four copies are there");
+    CHECK(!there(dest, "f2.txt") && !there(dest, "f6.txt"), "the cancelled ones are not");
+    CHECK(there(src, "f1.txt"), "a copy leaves the original");
+
+    /* A taken name is never overwritten: "f1 (2).txt". Then a move. */
+    const char *again[] = { file[0] };
+    jobs_add(again, 1, dest, false);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && there(dest, "f1 (2).txt"), "copied again as \"f1 (2).txt\"");
+    const char *move[] = { file[5] };
+    jobs_add(move, 1, dest, true);
+    n = hand_back(h, 8);
+    CHECK(n == 1 && there(dest, "f6.txt") && !there(src, "f6.txt"), "moved");
+}

@@ -637,9 +637,17 @@ understand all of it.
   open, F2 renames in place - names up to 255 bytes, the name without its
   extension selected, Shift or the mouse to select -, Delete to the
   Trash, Ctrl+C / X / V; the
-  wallpaper's menu makes a New folder or New text file), and **drag and
+  wallpaper's menu makes a New folder or New text file), **icons where
+  you put them** - drag one onto the wallpaper and it snaps to that cell
+  of the grid, its place saved by name in your `desktop.conf`, new icons
+  fill the free cells around the placed ones, "Sort by name" and "Align
+  to grid" in the wallpaper's menu, an "N more" cell that opens Files
+  when they don't all fit, icons off a smaller screen put in free cells
+  without losing their places - and **drag and
   drop** between the desktop and Files - copy or move as Windows decides
-  it, a "+ Copy" / "Move" badge under the pointer, Esc to cancel; glass **window frames** with minimize, maximize
+  it, a "+ Copy" / "Move" badge under the pointer, Esc to cancel; up to
+  four copies or moves into the desktop at once, each with its own
+  progress box and Cancel, more waiting their turn; glass **window frames** with minimize, maximize
   and close, moving, resizing from every edge, double-click to maximize,
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
   Win+Up/Down, Alt+F4; **Ctrl+Alt+Del** and a **lock screen** that the
@@ -926,7 +934,7 @@ Read the files in the order the computer runs them:
 | 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
 | 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
-| 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; a long copy on a thread of its own so the screen never stops |
+| 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `places.c`, `jobs.c`, `selftest.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; icons in grid cells saved by name in a settings file (a hash for the key, the name in the value), arranged by pure functions a self-test can check; copies on threads of their own, a few at once and the rest in a queue, so the screen never stops |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
