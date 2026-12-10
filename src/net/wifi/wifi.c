@@ -152,6 +152,10 @@ static struct {
     struct saved_network saved[NET_WIFI_KNOWN_MAX];
     size_t saved_count;
     bool saved_loaded, saved_dirty;
+    /* The radio switch, kept in the same file (K151): off stays off from
+     * one start to the next. `radio_chosen`: switched since the file was
+     * last read, so what the file says when it is read doesn't win. */
+    bool radio_off_saved, radio_chosen;
     struct ring rx, to_air, to_stack;
     bool link_wanted;
     uint64_t rx_dropped;
@@ -397,6 +401,9 @@ static void set_link(bool up)
  * Saved networks: one line each, in root's settings folder,
  *   psk <ssid in hex> <PMK in hex>
  *   open <ssid in hex>
+ * and the radio switch, a system-wide setting (K151): a line
+ *   radio off
+ * when it was left off (none: on). Kernels before it skip that line.
  * The PMK is what the passphrase turns into (PBKDF2): enough to connect,
  * but not the passphrase itself. The file is root's alone (mode 0600, in
  * a folder only root can see). All file work happens on the wifi thread,
@@ -486,6 +493,7 @@ static void store_load(void)
     }
     struct saved_network list[NET_WIFI_KNOWN_MAX];
     size_t count = 0;
+    bool radio_off = false;
     const char *p = data, *end = (const char *)data + size;
     while (p != NULL && p < end && count < NET_WIFI_KNOWN_MAX) {
         char line[256];
@@ -507,6 +515,7 @@ static void store_load(void)
             s.ssid_len = (uint8_t)read_hex(line + 5, s.ssid, NET_WIFI_SSID_MAX, &q);
             s.open = true;
         } else {
+            radio_off |= strcmp(line, "radio off") == 0;
             continue;
         }
         /* The options after it (written since NET_WIFI_KNOWN_SET; older
@@ -545,12 +554,17 @@ static void store_load(void)
             if (!have && sta.saved_count < NET_WIFI_KNOWN_MAX)
                 sta.saved[sta.saved_count++] = list[i];
         }
+        /* The switch as it was left, unless it was switched since. */
+        if (!sta.radio_chosen)
+            sta.radio_off_saved = radio_off;
         sta.saved_loaded = true;
     }
     size_t total = sta.saved_count;
+    bool off = sta.radio_off_saved;
     spin_unlock_irqrestore(&sta.lock, flags);
     secure_zero(list, sizeof list);
-    wifi_log(KLOG_INFO, "%lu saved network(s)", (uint64_t)total);
+    wifi_log(KLOG_INFO, "%lu saved network(s)%s", (uint64_t)total,
+             off ? "; the radio was left off" : "");
 }
 
 static void store_save(void)
@@ -563,8 +577,11 @@ static void store_save(void)
                                  "# psk <network name in hex> <WPA2 key in hex> | "
                                  "open <network name in hex>,\n"
                                  "# then perhaps: noauto (not joined by itself), "
-                                 "prio=0..15 (default 8)\n");
+                                 "prio=0..15 (default 8)\n"
+                                 "# radio off: the Wi-Fi switch was left off\n");
     uint64_t flags = spin_lock_irqsave(&sta.lock);
+    if (sta.radio_off_saved)
+        n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "radio off\n");
     for (size_t i = 0; i < sta.saved_count; i++) {
         char ssid[2 * NET_WIFI_SSID_MAX + 1], pmk[2 * WPA_PMK_LEN + 1];
         write_hex(ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
@@ -1711,6 +1728,31 @@ static const struct netdev_ops wlan_ops = { .transmit = wlan_transmit, .poll = w
 
 /* ------------------------------------------------------------ the thread -- */
 
+/* Switch the radio off: leave the network, stop the card. */
+static void radio_off(const char *why)
+{
+    leave(WLAN_REASON_DEAUTH_LEAVING, true);
+    if (sta.scanning)
+        sta.hw->ops->scan_abort(sta.hw);
+    sta.scanning = false;
+    sta.want_connected = false;
+    sta.hw->ops->stop(sta.hw);
+    sta.radio_on = false;
+    wifi_log(KLOG_INFO, "radio switched off%s", why);
+    publish();
+}
+
+/* The switch was left off (the file says so, or it was switched off
+ * before the card was there): off again, before anything is joined. */
+static void apply_saved_radio(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool off = sta.saved_loaded && sta.radio_off_saved;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (off && sta.device_ok && sta.radio_on)
+        radio_off(" (it was left off)");
+}
+
 static void start_device(void)
 {
     struct wifi_hw *hw = sta.hw;
@@ -1755,6 +1797,7 @@ static void start_device(void)
     if (sta.next_store_try < timer_uptime_ms() + 1000)
         sta.next_store_try = timer_uptime_ms() + 1000;
     publish();
+    apply_saved_radio();                /* a card that came after the file */
 }
 
 static void handle_requests(void)
@@ -1783,17 +1826,8 @@ static void handle_requests(void)
         secure_zero(pmk, sizeof pmk);
         return;
     }
-    if (r & REQ_RADIO_OFF && sta.radio_on) {
-        leave(WLAN_REASON_DEAUTH_LEAVING, true);
-        if (sta.scanning)
-            sta.hw->ops->scan_abort(sta.hw);
-        sta.scanning = false;
-        sta.want_connected = false;
-        sta.hw->ops->stop(sta.hw);
-        sta.radio_on = false;
-        wifi_log(KLOG_INFO, "radio switched off");
-        publish();
-    }
+    if (r & REQ_RADIO_OFF && sta.radio_on)
+        radio_off("");
     if (r & REQ_RADIO_ON && !sta.radio_on) {
         wifi_log(KLOG_INFO, "radio switching on");
         int err = sta.hw->ops->start(sta.hw);
@@ -1941,7 +1975,12 @@ static void handle_timers(uint64_t now)
         break;
     }
     lost_flag = false;
-    /* The saved networks: read once /home is there; written when changed. */
+}
+
+/* The saved networks and the radio switch: read once /home is there;
+ * written when changed. Radio on or off: the switch is written either way. */
+static void handle_store(uint64_t now)
+{
     if (now >= sta.next_store_try && vfs_mounted_at("/") != NULL) {
         sta.next_store_try = now + STORE_RETRY_MS;
         uint64_t flags = spin_lock_irqsave(&sta.lock);
@@ -1952,8 +1991,10 @@ static void handle_timers(uint64_t now)
             flags = spin_lock_irqsave(&sta.lock);
             bool now_loaded = sta.saved_loaded;
             spin_unlock_irqrestore(&sta.lock, flags);
-            if (now_loaded)
+            if (now_loaded) {
+                apply_saved_radio();        /* left off: no joining at all */
                 sta.next_auto_scan = now;   /* look for them right away */
+            }
             loaded = now_loaded;
         }
         if (loaded && dirty)
@@ -2044,6 +2085,8 @@ static int wifi_thread(void *unused)
         }
 
         uint64_t now = timer_uptime_ms();
+        if (sta.hw != NULL && sta.device_ok)
+            handle_store(now);
         uint32_t interval = POLL_IDLE_MS;
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
             if (sta.state != ST_IDLE && sta.state != ST_CONNECTED)
@@ -2357,7 +2400,20 @@ int wifi_enable(bool on)
 {
     if (!usable() && !(on && wifi_present()))
         return -ENODEV;
-    request(on ? REQ_RADIO_ON : REQ_RADIO_OFF);
+    /* Kept for the next start (K151). The caller was checked as for any
+     * change to Wi-Fi (net.c, may_change_wifi); the file is root's. */
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool changed = sta.radio_off_saved != !on;
+    sta.radio_off_saved = !on;
+    sta.radio_chosen = true;
+    if (changed)
+        sta.saved_dirty = true;
+    sta.requests |= on ? REQ_RADIO_ON : REQ_RADIO_OFF;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (changed)
+        sta.next_store_try = 0;
     return 0;
 }
 
@@ -2369,6 +2425,7 @@ void wifi_set_store_path(const char *path)
     sta.saved_count = 0;
     sta.saved_loaded = false;
     sta.saved_dirty = false;
+    sta.radio_off_saved = sta.radio_chosen = false;
     spin_unlock_irqrestore(&sta.lock, flags);
     sta.next_store_try = 0;
 }

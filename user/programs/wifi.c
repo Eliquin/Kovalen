@@ -16,7 +16,8 @@
  *                           asked to
  *   wifi priority NAME N    0-15 (8 normal): of the saved networks in
  *                           range the highest is joined by itself
- *   wifi on | off           switch the radio on or off
+ *   wifi on | off           switch the radio on or off (kept: off stays
+ *                           off from one start to the next)
  *   wifi log                the driver's detailed log
  *   wifi log save FILE      write it, followed by the kernel log, to FILE
  *                           (e.g. /usb/wifi-log.txt - mount the stick with

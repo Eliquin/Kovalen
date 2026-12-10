@@ -56,7 +56,9 @@
  *   SYS_NET(NET_WIFI_KNOWN, struct net_wifi_known *out, size_t max) -> n
  *       The saved networks (names only - never the keys).
  *   SYS_NET(NET_WIFI_ENABLE, uint64_t on)                        -> 0
- *       Switch the Wi-Fi radio on or off. -EPERM as above.
+ *       Switch the Wi-Fi radio on or off. -EPERM as above. A system-wide
+ *       setting: kept in the saved-networks file (root only), so a radio
+ *       left off stays off from the next start on, and joins nothing.
  *   SYS_NET(NET_WIFI_LOG, char *buffer, size_t size, flags)      -> bytes
  *       The Wi-Fi driver's detailed log, as text ('\0'-terminated if it
  *       fits). With flags NET_WIFI_LOG_WITH_KERNEL the kernel log follows:

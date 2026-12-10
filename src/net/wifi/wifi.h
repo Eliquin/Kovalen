@@ -171,7 +171,7 @@ static inline bool wifi_auto_better(unsigned p, int dbm, unsigned best_p, int be
 }
 int      wifi_enable(bool on);
 
-/* Where saved networks live: root's settings folder (root's /config),
+/* Where saved networks (and the radio switch, K151) live: root's settings folder (root's /config),
  * which only root can read. Settable for the tests. */
 #define WIFI_STORE_PATH "/home/root/Settings/wifi-networks"
 void     wifi_set_store_path(const char *path);
