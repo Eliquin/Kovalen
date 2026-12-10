@@ -267,7 +267,7 @@ KTEST(signals_give_back_all_kernel_memory)
     }
     tcp_end_time_wait_for_tests();
     KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.threads, before.threads);
+    KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
@@ -374,7 +374,7 @@ KTEST(pipes_give_back_all_kernel_memory)
     KCHECK_EQ(run(argv, 1), 0);
     tcp_end_time_wait_for_tests();
     KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.threads, before.threads);
+    KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);

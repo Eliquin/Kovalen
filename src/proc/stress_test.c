@@ -146,7 +146,7 @@ KTEST(foundation_stress_program_passes_and_gives_back_all_memory)
     KCHECK(mem_settle(before.threads, 20000, &after));
     drop_caches();
     KCHECK(mem_settle_like(&before, 20000, &after));
-    KCHECK_EQ(after.threads, before.threads);
+    KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);

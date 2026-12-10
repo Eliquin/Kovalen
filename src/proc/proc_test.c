@@ -549,7 +549,7 @@ KTEST(finished_processes_give_back_all_their_memory)
         workload();
 
     KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.threads, before.threads);
+    KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);

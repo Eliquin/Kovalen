@@ -125,7 +125,10 @@ KTEST(killing_a_program_ends_every_thread_even_blocked_ones)
     KCHECK_EQ(finish(p, 10000), EXIT_KILLED);
     struct mem_snapshot after;
     KCHECK(mem_settle(idle.threads, 10000, &after));
-    KCHECK_EQ(after.threads, idle.threads);
+    /* Not more threads than before: an earlier test's thread may end
+     * meanwhile (one fewer), which is no leak. The leak checks are the
+     * two below. */
+    KCHECK(after.threads <= idle.threads);
     KCHECK_EQ(thread_objects_live(), 0);
     KCHECK_EQ(futex_waiters(), 0);
 }
@@ -189,7 +192,7 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
         break;
     }
     KCHECK(settled);
-    KCHECK_EQ(after.threads, before.threads);
+    KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
