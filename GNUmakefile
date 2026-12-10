@@ -188,8 +188,9 @@ FONTS        := $(sort $(wildcard res/fonts/*.kfp))
 SERVICES     := $(sort $(wildcard res/services/*.conf))
 # Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:
 # tools/fetch_firmware.sh downloads it, with checked hashes, into
-# firmware/ (git-ignored). Without it the ISO still builds, and the Wi-Fi
-# driver says "firmware missing". Intel's licence goes along with it, as
+# firmware/ (git-ignored). Without it the development ISO still builds,
+# and the Wi-Fi driver says "firmware missing"; the release refuses
+# (RELEASE_FIRMWARE, below). Intel's licence goes along with it, as
 # /res/licenses/iwlwifi-firmware.txt (LICENSES, below).
 FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
 # The licence notices of the third-party parts (PLAN.md K259), shown as
@@ -631,9 +632,32 @@ kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 # `make release`: the same stick with the release kernel and its own list
 # of hashes (src/boot/boot_policy.h, docs/SECURE_BOOT.md "The boot
 # policy"). Signed like kovalen.iso when a key is given.
+#
+# A release stick must carry the Wi-Fi firmware: without it the ISO would
+# build quietly and the Wi-Fi would say "firmware missing" on the machine
+# (December 2026: a release made in a worktree with no firmware/). So the
+# release refuses to finish unless each file tools/fetch_firmware.sh
+# fetches, and Intel's licence, is in firmware/. To make a release without
+# Wi-Fi on purpose: make release RELEASE_WITHOUT_WIFI=1.
+RELEASE_FIRMWARE := iwlwifi-QuZ-a0-hr-b0-77.ucode iwlwifi-Qu-b0-hr-b0-77.ucode \
+                    iwlwifi-Qu-c0-hr-b0-77.ucode LICENCE.iwlwifi_firmware
+RELEASE_FIRMWARE_MISSING := $(filter-out $(wildcard $(addprefix firmware/,$(RELEASE_FIRMWARE))), \
+                                         $(addprefix firmware/,$(RELEASE_FIRMWARE)))
 release: kovalen-release.iso
 kovalen-release.iso: build/release/limine.conf $(SHIP_RELEASE_KERNEL) build/release/hashes.b2 \
                      $(ISO_INPUTS) | $(LIMINE_DIR)
+ifneq ($(RELEASE_FIRMWARE_MISSING),)
+ifneq ($(RELEASE_WITHOUT_WIFI),1)
+	@echo "error: the release needs the Wi-Fi firmware, and firmware/ lacks:" >&2
+	@for f in $(RELEASE_FIRMWARE_MISSING); do echo "    $$f" >&2; done
+	@echo "  Run tools/fetch_firmware.sh (or, in a worktree, link firmware/ to the" >&2
+	@echo "  main checkout's), then make release again. A release without Wi-Fi on" >&2
+	@echo "  purpose: make release RELEASE_WITHOUT_WIFI=1" >&2
+	@exit 1
+else
+	@echo "  NOTE kovalen-release.iso: no Wi-Fi firmware (RELEASE_WITHOUT_WIFI=1)"
+endif
+endif
 	$(call make_iso,build/release/limine.conf,$@,,$(SHIP_RELEASE_KERNEL),build/release/hashes.b2)
 
 build/kovalen-test.iso: build/limine-test.conf $(ISO_INPUTS) | $(LIMINE_DIR)
