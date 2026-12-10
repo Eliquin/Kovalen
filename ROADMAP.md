@@ -1238,8 +1238,16 @@ processor), laid during the musl port:
       (`/dev/shm`, done); a shared-memory frame path in the
       window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
       for picture and sound to follow
-- [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and
-      a media player. Hardware decoding needs a GPU driver: far off
+- [x] Then dav1d, the Opus/Vorbis/FLAC decoders and FFmpeg's libavcodec:
+      FFmpeg 9.1's libavformat, libavcodec, libswscale, libswresample and
+      libavutil and dav1d 1.5.5, built unchanged with musl as static
+      libraries (LGPL only, x86 SIMD up to AVX2/AVX-512, frame and slice
+      threads), with the containers and codecs of films and series;
+      `avtest` decodes 32 clips in Kovalen exactly as the same versions do
+      on the build machine, survives damaged files, and measures 1080p
+      speed (`avtest --bench`, for the Legion) (docs/MUSL.md section 8.5)
+- [ ] A media player on them. Hardware decoding needs a GPU driver: far
+      off
 
 **Safe saving** (from an outside review of Kondensar; its fixes are in;
 details in PLAN.md "Safe saving"):
