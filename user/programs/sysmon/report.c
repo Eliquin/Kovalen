@@ -632,7 +632,8 @@ static void part_header(struct writer *w, const struct snapshot *snap,
     put(w, "Taken:        %s (uptime %s)\n", text,
         (format_duration(snap->uptime_ms, a, sizeof a), a));
     if (inv != NULL && inv->system.kernel_name[0] != '\0')
-        put(w, "Kernel:       %s, built %s\n", inv->system.kernel_name, inv->system.build_date);
+        put(w, "Kernel:       %s, built %s%s%s\n", inv->system.kernel_name, inv->system.build_date,
+            inv->system.build_commit[0] != '\0' ? ", commit " : "", inv->system.build_commit);
     put(w, "Program:      sysmon %s, refresh %u ms, sample took %u us\n", program_version,
         snap->interval_ms, snap->sample_cost_us);
     put(w, "Made by:      %s\n", snap->root ? "root (serial numbers included)"

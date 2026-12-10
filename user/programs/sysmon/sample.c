@@ -1627,7 +1627,7 @@ static void read_inventory(void)
     READ(HWINFO_ACPI, acpi, acpi_error, 2);
     READ(HWINFO_PCI, pci, pci_error, 1);
     READ(HWINFO_USB, usb, usb_error, 1);
-    READ(HWINFO_SYSTEM, system, system_error, 4);
+    READ(HWINFO_SYSTEM, system, system_error, 5);
     READ(HWINFO_CPU, cpu, cpu_error, 1);
 #undef READ
     /* Every string the kernel gave must end inside its field; counts
@@ -1680,7 +1680,7 @@ static void read_inventory(void)
     TERMINATE(sy->bootloader_version); TERMINATE(sy->clock); TERMINATE(sy->tsc_source);
     TERMINATE(sy->iommu_last_fault_text);
     TERMINATE(sy->secure_boot_note); TERMINATE(sy->boot_first_problem);
-    TERMINATE(sy->boot_options);
+    TERMINATE(sy->boot_options); TERMINATE(sy->build_commit);
     if (sy->tsc_count > HWINFO_CPUS_MAX)
         sy->tsc_count = HWINFO_CPUS_MAX;
     cpu_answer_fix(&inv->cpu);
