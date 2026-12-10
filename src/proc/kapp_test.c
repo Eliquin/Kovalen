@@ -433,6 +433,12 @@ KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
     KCHECK(said("installed"));
     KCHECK_EQ(vfs_stat(APPS "/tcc/include/stdio.h", &info), 0);
     KCHECK_EQ(vfs_stat(APPS "/tcc/lib/libc.a", &info), 0);
+    /* Its notices go with it (PLAN.md K259): TinyCC's LGPL 2.1, where its
+     * source is, and musl's for the libc.a and crt files it carries. The
+     * licence index names the first (Settings > About opens it). */
+    KCHECK_EQ(vfs_stat(APPS "/tcc/licenses/COPYING.txt", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/tcc/licenses/SOURCE.txt", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/tcc/licenses/musl-COPYRIGHT.txt", &info), 0);
     /* Its app.conf says it is a command-line app (terminal = tcc -v, which
      * install checked): menus open it as `terminal --app=tcc`. A name
      * that is no such app opens nothing. */

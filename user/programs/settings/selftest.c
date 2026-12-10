@@ -782,6 +782,71 @@ static void test_real_shell_prompt(void)
     CHECK_EQ(p, PROMPT_SHELL);
 }
 
+/* About's "Third-party licences": the index tools/make_licenses.sh
+ * writes, read back; and the one on this stick, when there is one. */
+static void test_licences(void)
+{
+    static struct licence_entry e[LICENCE_MAX];
+    const char *t = "# Kovalen: the third-party components on this stick.\n"
+                    "# Entries are separated by a blank line.\n"
+                    "\n"
+                    "name:    musl\n"
+                    "version: 1.2.5\n"
+                    "licence: MIT\n"
+                    "used in: the C library: a: colon in the value\n"
+                    "source:  https://musl.libc.org/\n"
+                    "text:    /res/licenses/musl.txt\n"
+                    "\n"
+                    "name:    no text, left out\n"
+                    "version: 1\n"
+                    "\n"
+                    "name:    SQLite\r\n"
+                    "licence: Public domain\r\n"
+                    "text:    /res/licenses/sqlite.txt";      /* no blank line at the end */
+    int n = licence_index_parse(t, strlen(t), e, LICENCE_MAX);
+    CHECK_EQ(n, 2);
+    CHECK_STR(e[0].name, "musl");
+    CHECK_STR(e[0].version, "1.2.5");
+    CHECK_STR(e[0].licence, "MIT");
+    CHECK_STR(e[0].text, "/res/licenses/musl.txt");
+    CHECK_STR(e[1].name, "SQLite");
+    CHECK_STR(e[1].version, "");
+    CHECK_STR(e[1].licence, "Public domain");
+    CHECK_STR(e[1].text, "/res/licenses/sqlite.txt");
+    CHECK_EQ(licence_index_parse(t, strlen(t), e, 1), 1);          /* only room for one */
+    CHECK_EQ(licence_index_parse("", 0, e, LICENCE_MAX), 0);
+    CHECK_EQ(licence_index_parse("# only a comment\n", 17, e, LICENCE_MAX), 0);
+    /* A value longer than its field is cut, not spilled. */
+    const char *longer = "name: a name longer than the forty bytes the field has room for\n"
+                         "text: /x\n";
+    CHECK_EQ(licence_index_parse(longer, strlen(longer), e, LICENCE_MAX), 1);
+    CHECK_EQ(strlen(e[0].name), sizeof e[0].name - 1);
+
+    /* The stick's own index (tools/make_licenses.sh): every entry read. */
+    int h = file_open(LICENCE_INDEX_PATH, FILE_READ);
+    if (h < 0) {
+        printf("settings selftest: no %s (%s), its check skipped\n", LICENCE_INDEX_PATH,
+               error_name(h));
+        return;
+    }
+    static char index[16384];
+    long got = 0, part;
+    while (got < (long)sizeof index &&
+           (part = file_read(h, index + got, sizeof index - (size_t)got)) > 0)
+        got += part;
+    handle_close(h);
+    CHECK(got > 0 && got < (long)sizeof index);
+    if (got <= 0)
+        return;
+    n = licence_index_parse(index, (size_t)got, e, LICENCE_MAX);
+    CHECK(n >= 12);
+    int names = 0;
+    for (size_t i = 0; i + 6 <= (size_t)got; i++)
+        names += index[i] == 'n' && (i == 0 || index[i - 1] == '\n') &&
+                 memcmp(index + i, "name:", 5) == 0;
+    CHECK_EQ(n, names);
+}
+
 /* The Apps page: the command it types into the hidden shell, and how it
  * reads what Kondensar and sudo answer (transcripts as they print them,
  * prompts and the echoed command line included). */
@@ -898,6 +963,7 @@ int selftest_run(void)
     test_real_shell_prompt();
     test_info();
     test_apps();
+    test_licences();
     test_anchors();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;

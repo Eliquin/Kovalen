@@ -256,14 +256,26 @@ $(MUSL_DIR)/bin/tcc: $(TCC_DIR)/.unpacked user/musl/tcc/kovalen_tcc_start.c $(MU
 	@$(MUSL_CC) -O2 -Wall -Wextra -Werror -c user/musl/tcc/kovalen_tcc_start.c \
 	    -o $(TCC_DIR)/kovalen_tcc_start.o
 	@$(MUSL_CC) -o $@ $(TCC_DIR)/kovalen_tcc_start.o $(TCC_DIR)/tcc-main.o $(TCC_DIR)/libtcc.a -lm
-# The app's folder, laid out as configured above, then packed.
+# The app's folder, laid out as configured above, then packed. Its
+# licenses/ (PLAN.md K259): TinyCC's COPYING (LGPL 2.1), SOURCE.txt (the
+# exact commit, and that it is built unchanged: apps/tcc/SOURCE.txt.in
+# with the commit and SHA-256 of tools/fetch_tcc.sh filled in) and musl's
+# COPYRIGHT, for the libc.a, headers and crt files the app carries.
 TCC_EMPTY_LIBS := libm.a libpthread.a librt.a libdl.a libutil.a libxnet.a libresolv.a libcrypt.a
+TCC_SHA256     := $(shell sed -n 's/^SHA256="\(.*\)"$$/\1/p' tools/fetch_tcc.sh)
 build/kapps/tcc.kapp: $(MUSL_DIR)/bin/tcc $(TCC_HOST_DIR)/libtcc1.a $(MUSL_LIBC) apps/tcc/app.conf \
-                      tools/make_kapp.py
+                      apps/tcc/SOURCE.txt.in tools/fetch_tcc.sh tools/make_kapp.py
 	@echo "  KAPP $@"
 	@[ ! -d $(TCC_KAPP_DIR) ] || find $(TCC_KAPP_DIR) -delete
-	@mkdir -p $(TCC_KAPP_DIR)/lib/tcc/include $(dir $@)
+	@mkdir -p $(TCC_KAPP_DIR)/lib/tcc/include $(TCC_KAPP_DIR)/licenses $(dir $@)
 	@cp apps/tcc/app.conf $(TCC_KAPP_DIR)/
+	@test "$(TCC_SHA256)" != "" && grep -q '^COMMIT="$(TCC_COMMIT)"' tools/fetch_tcc.sh || \
+	    { echo "musl.mk: TCC_COMMIT is not tools/fetch_tcc.sh's COMMIT"; exit 1; }
+	@cp $(TCC_DIR)/COPYING $(TCC_KAPP_DIR)/licenses/COPYING.txt
+	@cp $(MUSL_SRC)/COPYRIGHT $(TCC_KAPP_DIR)/licenses/musl-COPYRIGHT.txt
+	@sed -e 's/@TCC_COMMIT@/$(TCC_COMMIT)/' -e 's/@TCC_SHA256@/$(TCC_SHA256)/' \
+	    -e 's/@MUSL_VERSION@/$(MUSL_VERSION)/' apps/tcc/SOURCE.txt.in \
+	    > $(TCC_KAPP_DIR)/licenses/SOURCE.txt
 	@strip --strip-debug -o $(TCC_KAPP_DIR)/tcc $(MUSL_DIR)/bin/tcc
 	@cp -R $(MUSL_SYSROOT)/include $(TCC_KAPP_DIR)/include
 	@# libc.a and the start files without debug data, and without gcc's

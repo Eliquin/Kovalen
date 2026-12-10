@@ -721,6 +721,8 @@ user/
 res/                  icons and wallpapers (PNG), shown as /res
 res/defaults/         every program's default settings, shown as /res/defaults
 res/fonts/            the font file (every font and size), shown as /res/fonts
+                      (and /res/licenses: the third-party licences, made at
+                      build time by tools/make_licenses.sh into build/licenses)
 fonts/                the fonts' licenses
 tools/                scripts that made the fonts and the pictures
 tests/                scripts and config for `make test`
@@ -1760,6 +1762,17 @@ from the real file). `tests/font-shots.sh LABEL` takes pictures of the
 login, desktop, secure screen, Notepad at every zoom, terminal and
 Settings, and `tests/font-shots.sh compare A B` counts what changed.
 
+**The licence notices** (`/res/licenses`, below) are tested twice. `make
+host-tests` runs `tests/host/licenses_check.py`: the index lists every
+third-party part with all its fields, each text it names is there and
+holds that licence, nothing unlisted lies about, and `tcc.kapp` carries
+TinyCC's `COPYING`, its `SOURCE.txt` naming the commit
+`tools/fetch_tcc.sh` fetches, and musl's `COPYRIGHT`. The KTEST
+`licenses_index_lists_every_part` reads the index on the booted stick
+(the Wi-Fi firmware's too when the stick has firmware), `settings
+--selftest` parses it as About does, and the TinyCC KTEST finds the
+notices in the installed app.
+
 **The Secure Boot chain** is tested end to end:
 
 ```bash
@@ -2043,6 +2056,9 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 ## Credits
 
 - Bootloader: [Limine](https://github.com/limine-bootloader/limine) (BSD license); `src/limine.h` is 0BSD.
+- Secure Boot: [shim](https://github.com/rhboot/shim) 16.1 and MokManager
+  by Red Hat and contributors (BSD-2-Clause), Debian's signed binaries
+  unchanged, fetched with their SHA-256s by `tools/fetch_shim.sh`.
 - Font: public domain 8x8 VGA font by Daniel Hepper ([font8x8](https://github.com/dhepper/font8x8)), ASCII and Latin-1.
 - Fonts for graphical programs, pre-drawn into `res/fonts/fonts.kfp` (and
   two sizes into `user/gfx/fonts/`):
@@ -2081,9 +2097,22 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 ## License
 
 Kovalen is released under the [MIT License](LICENSE). The parts listed
-under Credits keep their own licenses: the Limine bootloader (BSD), the
-fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT), ACPICA
-(BSD-3-Clause, chosen from its BSD/GPL dual licence). musl, libc-test and
-Lua (all MIT), zlib (zlib license), SQLite (public domain) and TinyCC (LGPL 2.1) are downloaded when you build, not kept here. Intel's Wi-Fi firmware is
-not part of this repository: `tools/fetch_firmware.sh` downloads it, with
-Intel's own redistribution licence, when you build.
+under Credits keep their own licenses: the Limine bootloader (BSD), shim
+and MokManager (BSD-2-Clause), the fonts (public domain, SIL OFL 1.1,
+Apache 2.0), miniz (MIT), ACPICA (BSD-3-Clause, chosen from its BSD/GPL
+dual licence). musl, libc-test and Lua (all MIT), zlib (zlib license),
+SQLite (public domain) and TinyCC (LGPL 2.1) are downloaded when you
+build, not kept here. Intel's Wi-Fi firmware is not part of this
+repository: `tools/fetch_firmware.sh` downloads it, with Intel's own
+redistribution licence, when you build.
+
+**On the stick.** The build puts every third-party part's licence text
+on the stick, in `/res/licenses` (`tools/make_licenses.sh`, from the
+licence files in the fetched tarballs and downloads, and the ones kept
+in this tree; nothing of them is committed). `INDEX.txt` there lists each
+part: its version, licence, what of the stick it is in and where its
+source comes from. Settings > About > *Third-party licences* lists them
+and opens each text in Notepad. `tcc.kapp` carries its own: TinyCC's
+`COPYING` (LGPL 2.1), a `SOURCE.txt` naming the exact commit it is built
+from, unchanged, and musl's `COPYRIGHT` for the C library it ships
+(`licenses/` in the app's folder).

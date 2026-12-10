@@ -312,6 +312,22 @@ const char *uninstall_result_text(enum uninstall_result r);
  * 3 not root, 4 no apps here, 7 no such app. */
 int apps_uninstall_cli(int argc, char **argv);
 
+/* The third-party licences the stick carries (About, "Third-party
+ * licences"): /res/licenses/INDEX.txt, written by tools/make_licenses.sh -
+ * "key: value" lines, a blank line between entries, "#" lines a comment. */
+#define LICENCE_INDEX_PATH "/res/licenses/INDEX.txt"
+#define LICENCE_MAX        24
+struct licence_entry {
+    char name[40];
+    char version[64];
+    char licence[64];
+    char text[96];                  /* the path of its licence text        */
+};
+/* The entries of the index text, into out[0..max); returns how many. An
+ * entry without a name or a text is left out; a value too long is cut;
+ * other keys ("used in", "source") are skipped. */
+int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max);
+
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
 
@@ -594,6 +610,8 @@ void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports
  * a failure as a toast; true if started. */
 bool app_launch(const char *program);
+/* The same with one argument (Notepad and a file to open). */
+bool app_launch_with(const char *program, const char *argument);
 
 /* Helpers shared by the pages: a centred sheet (modal box) of w x h in
  * the panel, drawn over a dimmed page. Returns the box. */

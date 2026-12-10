@@ -49,7 +49,10 @@ not sealed".
 SHA-256 hashes, and those of the files inside, against fixed values. If
 Debian's mirror no longer has them, it uses snapshot.debian.org instead.
 Nothing from them is stored in git. Debian's `fbx64.efi` is left out on
-purpose: it would write boot entries into the firmware.
+purpose: it would write boot entries into the firmware. Debian's
+copyright file for shim (BSD-2-Clause) is kept too, checked the same
+way, and goes on the stick as `/res/licenses/shim.txt`
+(`tools/make_licenses.sh`).
 
 ## Building a signed stick
 

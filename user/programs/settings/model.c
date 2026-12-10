@@ -1023,3 +1023,71 @@ const char *program_base(const char *program)
     const char *slash = strrchr(program, '/');
     return slash != NULL ? slash + 1 : program;
 }
+
+/* ---- the licence index ---- */
+
+/* Copy the n bytes at `from` into out (size bytes), cut to fit. */
+static void copy_value(char *out, size_t size, const char *from, size_t n)
+{
+    if (n > size - 1)
+        n = size - 1;
+    memcpy(out, from, n);
+    out[n] = '\0';
+}
+
+/* Keep `e` if it has what the page needs to show and open it. */
+static bool licence_complete(const struct licence_entry *e)
+{
+    return e->name[0] != '\0' && e->text[0] != '\0';
+}
+
+int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max)
+{
+    int count = 0;
+    bool open = false;              /* out[count] is being filled         */
+    size_t at = 0;
+    while (at < length && count < max) {
+        size_t end = at;
+        while (end < length && text[end] != '\n')
+            end++;
+        const char *line = text + at;
+        size_t n = end - at;
+        if (n > 0 && line[n - 1] == '\r')
+            n--;
+        at = end + 1;
+        if (n == 0) {
+            /* A blank line: the entry so far is done. */
+            if (open && licence_complete(&out[count]))
+                count++;
+            open = false;
+            continue;
+        }
+        const char *colon = memchr(line, ':', n);
+        if (line[0] == '#' || colon == NULL)
+            continue;
+        if (!open) {
+            memset(&out[count], 0, sizeof out[count]);
+            open = true;
+        }
+        size_t key = (size_t)(colon - line);
+        const char *value = colon + 1;
+        size_t left = n - key - 1;
+        while (left > 0 && *value == ' ') {
+            value++;
+            left--;
+        }
+        struct licence_entry *e = &out[count];
+        if (key == 4 && memcmp(line, "name", 4) == 0)
+            copy_value(e->name, sizeof e->name, value, left);
+        else if (key == 7 && memcmp(line, "version", 7) == 0)
+            copy_value(e->version, sizeof e->version, value, left);
+        else if (key == 7 && memcmp(line, "licence", 7) == 0)
+            copy_value(e->licence, sizeof e->licence, value, left);
+        else if (key == 4 && memcmp(line, "text", 4) == 0)
+            copy_value(e->text, sizeof e->text, value, left);
+    }
+    /* The last entry, when no blank line follows it. */
+    if (open && count < max && licence_complete(&out[count]))
+        count++;
+    return count;
+}

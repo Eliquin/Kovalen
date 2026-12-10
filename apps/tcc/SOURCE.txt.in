@@ -1,0 +1,34 @@
+TinyCC in this app: its licence and where its source is
+=========================================================
+
+The compiler in this app, "tcc", is TinyCC (the Tiny C Compiler) by
+Fabrice Bellard and contributors. It is free software under the GNU
+Lesser General Public License, version 2.1: the licence's text is
+COPYING.txt, next to this file. lib/tcc/libtcc1.a and lib/tcc/include/
+are TinyCC's own runtime library and headers, from the same source.
+
+THE EXACT SOURCE
+  TinyCC's git repository, commit
+      @TCC_COMMIT@
+  at https://repo.or.cz/tinycc.git (also https://github.com/TinyCC/tinycc),
+  taken as a `git archive` of that commit whose SHA-256 is
+      @TCC_SHA256@
+  (tools/fetch_tcc.sh in Kovalen's source repository fetches and checks it).
+
+BUILT UNCHANGED
+  No file of TinyCC's source is changed. It is built by its own configure
+  and Makefile with Kovalen's musl as the C library (user/musl/musl.mk in
+  Kovalen's source repository gives every option). Two steps act on the
+  built object files, not on the source: TinyCC's main() is renamed
+  tcc_main in tcc.o (objcopy --redefine-sym), and Kovalen's own start,
+  user/musl/tcc/kovalen_tcc_start.c (MIT licence), calls it with -static
+  put first, because Kovalen runs static programs only. The same
+  repository holds everything needed to build this app again, with
+  TinyCC changed or replaced.
+
+THE C LIBRARY
+  include/, lib/libc.a and lib/crt1.o, crti.o and crtn.o are musl
+  @MUSL_VERSION@ (MIT licence, its notice in musl-COPYRIGHT.txt next to
+  this file) with Kovalen's overlay (user/musl/ in Kovalen's source
+  repository, MIT). Programs you compile with tcc link them in, so a
+  program you give to others should carry musl-COPYRIGHT.txt too.
