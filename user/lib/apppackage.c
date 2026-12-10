@@ -202,6 +202,14 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
             return 0;   /* damaged: as above */
     }
     if (built == 0) {
+        /* A damaged program may well read as one without a mark (a
+         * changed byte in deflated data need not be a read error): its
+         * CRC decides. Damaged: the installer's whole check refuses it
+         * and says exactly what is wrong. */
+        struct kz_limits l;
+        kapp_limits(&l);
+        if (kz_test(archive, &program, 1, &l, NULL, &r) != KZ_OK)
+            return 0;
         snprintf(why, why_size, "its program %s is not a Kovalen program (no Kovalen mark)",
                  conf->program);
         return -1;
