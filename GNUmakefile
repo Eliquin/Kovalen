@@ -37,7 +37,7 @@ LIMINE_VERSION := v9.6.7-binary
 # so. Either way limine.conf lists every file's BLAKE2B hash and its own
 # hash is enrolled in Limine, so a changed file is refused.
 SHIM_DIR := shim
-SHIM_FILES := $(SHIM_DIR)/shimx64.efi $(SHIM_DIR)/mmx64.efi
+SHIM_FILES := $(SHIM_DIR)/shimx64.efi $(SHIM_DIR)/mmx64.efi $(SHIM_DIR)/copyright
 KOVALEN_SIGNING_KEY  ?= $(wildcard keys/kovalen-mok.key)
 KOVALEN_SIGNING_CERT ?= $(wildcard keys/kovalen-mok.crt)
 # Only a RELEASE stick is signed with the owner's key (PLAN.md K131): with
@@ -182,11 +182,19 @@ SERVICES     := $(sort $(wildcard res/services/*.conf))
 # Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:
 # tools/fetch_firmware.sh downloads it, with checked hashes, into
 # firmware/ (git-ignored). Without it the ISO still builds, and the Wi-Fi
-# driver says "firmware missing". Intel's licence goes along with it.
+# driver says "firmware missing". Intel's licence goes along with it, as
+# /res/licenses/iwlwifi-firmware.txt (LICENSES, below).
 FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
-ifneq ($(FIRMWARE),)
-FIRMWARE     += $(wildcard firmware/LICENCE.iwlwifi_firmware)
-endif
+# The licence notices of the third-party parts (PLAN.md K259), shown as
+# /res/licenses: each part's licence text and INDEX.txt, the list of them
+# (name, version, licence, where on the stick, where the source comes
+# from) that Settings -> About shows. Made at build time by
+# tools/make_licenses.sh from the fetched tarballs' own licence files and
+# the ones kept in the tree (the rule is after musl.mk's include, which
+# names the tarballs); never committed. Hash checked like every boot file.
+LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl shim sqlite zlib \
+                 $(if $(FIRMWARE),iwlwifi-firmware)
+LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # Programs that only the kernel's tests run: they go on the test ISO and
 # stay off kovalen.iso, so the user's stick carries only real programs
@@ -396,6 +404,9 @@ define make_conf
 	@for service in $(notdir $(SERVICES)); do \
 	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
 	done
+	@for license in $(notdir $(LICENSES)); do \
+	    echo "    module_path: boot():/boot/res/licenses/$$license" >> $(2).modules; \
+	done
 	@for firmware in $(notdir $(FIRMWARE)); do \
 	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
 	done
@@ -450,6 +461,8 @@ define make_files_list
 	       printf '%s  /boot/res/fonts/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(SERVICES); do \
 	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(LICENSES); do \
+	       printf '%s  /boot/res/licenses/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FIRMWARE); do \
 	       printf '%s  /boot/firmware/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	} > $@.new && mv -f $@.new $@
@@ -458,7 +471,7 @@ define make_hashes
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
 	@mv -f $@.new $@
 endef
-HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(FIRMWARE) \
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) $(FIRMWARE) \
                 build/firmware.list GNUmakefile
 
 build/files.b2: $(HASHED_FILES)
@@ -554,6 +567,8 @@ define make_iso
 	    cp $(FONTS) $(call iso_root_of,$(2))/boot/res/fonts/)
 	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
 	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
+	@mkdir -p $(call iso_root_of,$(2))/boot/res/licenses && \
+	    cp $(LICENSES) $(call iso_root_of,$(2))/boot/res/licenses/
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
 	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
@@ -567,7 +582,8 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(FIRMWARE) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) \
+              $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 
@@ -833,6 +849,33 @@ include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
 test: fuzz-net-quick
+
+# --- the licence notices, /res/licenses (LICENSES, above; PLAN.md K259) ------
+# One run of tools/make_licenses.sh makes them all, from the release
+# tarballs (fetched like the programs they are in), Limine's and shim's
+# downloads and the licence files kept in the tree. Never committed.
+LICENSE_INPUTS := tools/make_licenses.sh $(wildcard tools/fetch_*.sh) GNUmakefile \
+                  $(MUSL_TARBALL) $(LUA_TARBALL) $(ZLIB_TARBALL) $(SQLITE_TARBALL) \
+                  $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause \
+                  user/lib/kondensar/miniz/LICENSE fonts/LICENSE-Inter.txt \
+                  fonts/LICENSE-JetBrainsMono.txt build/firmware.list \
+                  $(if $(FIRMWARE),$(wildcard firmware/LICENCE.iwlwifi_firmware))
+$(LICENSES) &: $(LICENSE_INPUTS) | $(LIMINE_DIR)
+	@echo "  GEN  build/licenses (the third-party licence notices)"
+	@LIMINE_DIR=$(LIMINE_DIR) SHIM_DIR=$(SHIM_DIR) LIMINE_VERSION=$(LIMINE_VERSION) \
+	    MUSL_SHIPPED="$(MUSL_SHIPPED)" tools/make_licenses.sh build/licenses \
+	    $(if $(FIRMWARE),--firmware)
+	@touch $(LICENSES)
+.PHONY: licenses
+licenses: $(LICENSES)
+# The host check: the index lists every part with all its fields, every
+# text it names is there, and tcc.kapp carries TinyCC's and musl's
+# notices (tests/host/licenses_check.py).
+.PHONY: licenses-host-test
+licenses-host-test: $(LICENSES) build/kapps/tcc.kapp tests/host/licenses_check.py
+	@echo '==> host check (licence notices):'
+	@python3 tests/host/licenses_check.py build/licenses build/kapps/tcc.kapp $(if $(FIRMWARE),--firmware)
+host-tests: licenses-host-test
 
 # A fault before the kernel's interrupt table is reported (K139): the test
 # ISO's entry with "early_fault_test" added, which faults on purpose where

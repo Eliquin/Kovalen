@@ -18,7 +18,9 @@
 # fetches the exact Debian packages Kovalen was tested with, checks each
 # package AND each extracted file against the SHA-256 below (anything
 # else is refused), and leaves shimx64.efi and mmx64.efi in shim/ (ignored
-# by git). `make` runs it by itself the first time, like the Limine
+# by git), with Debian's copyright file for them (shim/copyright: shim's
+# BSD-2-Clause licence, which the stick carries as /res/licenses/shim.txt,
+# tools/make_licenses.sh). `make` runs it by itself the first time, like the Limine
 # download.
 #
 # WHICH VERSION, AND SBAT
@@ -64,6 +66,7 @@ PACKAGES=(
 FILES=(
   "usr/lib/shim/shimx64.efi.signed shimx64.efi 637d7916c0b0b9cb505612f39e8c47b47894957f15a1e711b22a2ae5bbec286d"
   "usr/lib/shim/mmx64.efi.signed   mmx64.efi   3480a42892865d356a15759cb2271bfeb009d5687c153896d3983c354cd2d949"
+  "usr/share/doc/shim-signed/copyright copyright 9a121b9d67f67de8465483f83614f80d20b24b25eb261eda5b142e54f53a2f82"
 )
 
 for tool in curl ar tar; do

@@ -153,7 +153,13 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   but an app, `build/kapps/tcc.kapp` (about 1.1 MB, packed by
   `tools/make_kapp.py`): the compiler, musl's headers, `libc.a`, the
   `crt` files (without `.note.gnu.property`, which TinyCC would join
-  into a note too long for the loader) and TinyCC's own headers.
+  into a note too long for the loader) and TinyCC's own headers. Its
+  `licenses/` folder carries TinyCC's `COPYING` (LGPL 2.1), a
+  `SOURCE.txt` (from `apps/tcc/SOURCE.txt.in`: the exact commit and
+  SHA-256 of `tools/fetch_tcc.sh`, and that the source is built unchanged)
+  and musl's `COPYRIGHT` for the library and `crt` files it ships. The
+  licences of the musl programs on the stick are in `/res/licenses`
+  (`tools/make_licenses.sh`, PLAN.md K259).
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`, `muslbench` - go

@@ -226,6 +226,11 @@ static void reap_children(void)
 
 bool app_launch(const char *program)
 {
+    return app_launch_with(program, NULL);
+}
+
+bool app_launch_with(const char *program, const char *argument)
+{
     if (wm_standalone()) {
         app_toast(true, "Without the desktop only one program can be on the screen.");
         return false;
@@ -235,8 +240,8 @@ bool app_launch(const char *program)
         app_toast(true, "Programs started from here are still open; close one first.");
         return false;
     }
-    const char *argv[] = { program };
-    int64_t pid = spawn(program, argv, 1);
+    const char *argv[] = { program, argument };
+    int64_t pid = spawn(program, argv, argument != NULL ? 2 : 1);
     if (pid < 0) {
         app_toast(true, "%s could not be started: %s.", program, error_name((int)pid));
         return false;

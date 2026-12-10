@@ -24,6 +24,11 @@
  *                     as the firmware said, the kernel's own check of the
  *                     boot files, and the boot menu entry's options
  *
+ *   third-party       /res/licenses/INDEX.txt (tools/make_licenses.sh, PLAN.md
+ *   licences          K259), read on each visit: one row per part, its
+ *                     version and licence; Open shows its licence text in
+ *                     Notepad
+ *
  * All the values are put into words by compose() into one table; the
  * page is redrawn once a second only if a word changed (the uptime does,
  * a minute at a time after the first one). "Copy Details" puts the same
@@ -33,7 +38,7 @@
 #include "settingsapp.h"
 #include "clipboard.h"
 
-enum { ID_COPY = 1 };
+enum { ID_COPY = 1, ID_LICENCE };
 
 /* The details table: labels fixed, values composed. */
 enum {
@@ -322,9 +327,54 @@ static void read_boot(void)
         strlcpy(boot_options, sys.boot_options, sizeof boot_options);
 }
 
+/* "Third-party licences": the index the build put on the stick. */
+static struct licence_entry licences[LICENCE_MAX];
+static int licence_count;
+static int licence_error;           /* why the index couldn't be read, or 0 */
+
+static void read_licences(void)
+{
+    static char text[16384];
+    licence_count = 0;
+    licence_error = 0;
+    int h = file_open(LICENCE_INDEX_PATH, FILE_READ);
+    if (h < 0) {
+        licence_error = h;
+        return;
+    }
+    long used = 0, n;
+    while (used < (long)sizeof text &&
+           (n = file_read(h, text + used, sizeof text - (size_t)used)) > 0)
+        used += n;
+    handle_close(h);
+    licence_count = licence_index_parse(text, (size_t)used, licences, LICENCE_MAX);
+    if (licence_count == 0)
+        licence_error = -EINVAL;
+}
+
+/* Open part i's licence text in Notepad. A text kept inside an app
+ * (TinyCC's, in tcc.kapp) is there only once the app is installed. */
+static void open_licence(int i)
+{
+    if (i < 0 || i >= licence_count)
+        return;
+    const struct licence_entry *e = &licences[i];
+    struct file_info info;
+    int err = file_stat(e->text, &info);
+    if (err < 0 && strncmp(e->text, "/InstalledApps/", 15) == 0)
+        app_toast(false, "%s is not on this stick: its licence comes with its app, which "
+                  "is not installed here.", e->name);
+    else if (err < 0)
+        app_toast(true, "%s's licence text (%s) can't be read: %s.", e->name, e->text,
+                  error_name(err));
+    else
+        app_launch_with("notepad", e->text);
+}
+
 static void enter(void)
 {
     read_boot();
+    read_licences();
     if (cpu_model[0] == '\0')
         read_cpu_model();
     if (info_state == INFO_FAILED)
@@ -340,6 +390,8 @@ static bool tick(void)
 }
 
 /* ---- drawing ---- */
+
+#define LICENCE_ROW_H 52                /* a name, and its version and licence */
 
 /* The Kovalen mark: the boot screen's blue, as a rounded tile with the
  * name's first letter. */
@@ -428,7 +480,40 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     const char *boot_values[] = { boot_secure, boot_files, boot_policy, boot_options };
     y = draw_table(s, x, y, w, boot_labels, boot_values, 4);
     y = draw_note(s, x, y, w, "Boot options are the boot menu entry's (safe mode, writing "
-                  "to USB disks...). Docs: docs/SECURE_BOOT.md.");
+                  "to USB disks...). Docs: docs/SECURE_BOOT.md.") + GAP_SECTION;
+
+    /* Other people's work on the stick, and the licence of each. */
+    y = draw_heading(s, x, y, w, "Third-party licences");
+    if (licence_count == 0) {
+        struct gfx_rect card = gfx_rect_make(x, y, w, LICENCE_ROW_H);
+        draw_card(s, card);
+        draw_row(s, card, "The list of licences could not be read", LICENCE_INDEX_PATH,
+                 error_name(licence_error));
+        y += card.h + GAP_AFTER_CARD;
+    } else {
+        struct gfx_rect card = gfx_rect_make(x, y, w, licence_count * LICENCE_ROW_H);
+        draw_card(s, card);
+        int32_t bw = button_width("Open");
+        for (int i = 0; i < licence_count; i++) {
+            const struct licence_entry *e = &licences[i];
+            int32_t ry = y + i * LICENCE_ROW_H;
+            if (i > 0)
+                draw_separator(s, x + 14, ry, w - 28);
+            char detail[sizeof e->version + sizeof e->licence + 8];
+            if (e->version[0] != '\0')
+                snprintf(detail, sizeof detail, "%s \xC2\xB7 %s", e->version, e->licence);
+            else
+                strlcpy(detail, e->licence, sizeof detail);
+            draw_row(s, gfx_rect_make(x, ry, w - bw - 24, LICENCE_ROW_H), e->name, detail, NULL);
+            ui_button(s, gfx_rect_make(x + w - bw - 14, ry + (LICENCE_ROW_H - 30) / 2, bw, 30),
+                      ID_LICENCE, i, "Open", BUTTON_NORMAL, true);
+        }
+        y += card.h + GAP_AFTER_CARD;
+    }
+    y = draw_note(s, x, y, w, "Kovalen is under the MIT licence; these parts of it are other "
+                  "people's work, under their own. Open shows a licence's text in Notepad. "
+                  "All of them are in /res/licenses, where INDEX.txt also says what each "
+                  "part is used for and where its source comes from.");
     return y - area.y;
 }
 
@@ -455,9 +540,10 @@ static void copy_details(void)
 
 static void activate(int id, int value)
 {
-    (void)value;
     if (id == ID_COPY)
         copy_details();
+    else if (id == ID_LICENCE)
+        open_licence(value);
     app_redraw();
 }
 
@@ -469,7 +555,9 @@ const struct page page_about = {
                 "Memory|RAM=Memory|Screen|Resolution=Screen|Disks|Network adapter|"
                 "Sound device|Uptime=Running for|Running for|Programs|Kernel log|"
                 "System=This computer|Secure Boot|Boot options=Secure Boot|"
-                "Boot files=Secure Boot|This start=Secure Boot",
+                "Boot files=Secure Boot|This start=Secure Boot|Third-party licences|"
+                "Licences=Third-party licences|Licenses=Third-party licences|"
+                "Open source=Third-party licences|Copyright=Third-party licences",
     .icon = ICON_ABOUT,
     .enter = enter,
     .draw = draw,
