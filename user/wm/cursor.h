@@ -18,6 +18,7 @@ enum wm_cursor {
     WM_CURSOR_RESIZE_NWSE,      /* top-left / bottom-right corner        */
     WM_CURSOR_RESIZE_NESW,      /* top-right / bottom-left corner        */
     WM_CURSOR_TEXT,             /* I-beam, over a text box               */
+    WM_CURSOR_NONE,             /* no pointer: a film in full screen (K343) */
     WM_CURSOR_COUNT
 };
 

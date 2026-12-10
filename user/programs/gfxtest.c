@@ -21,6 +21,7 @@
 #include "gfx/damage.h"
 #include "gfx/system.h"
 #include "gfxtest_fonts.h"
+#include "wm/cursor.h"
 
 static int failures;
 
@@ -597,6 +598,34 @@ static void test_damage(void)
     EXPECT(gfx_damage_area(&d), 1000000);
 }
 
+/* ----------------------------------------------------- pointer shapes -- */
+
+/* The pointer's shapes (user/wm/cursor.c): each draws inside its own
+ * rectangle; WM_CURSOR_NONE (K343, a film in full screen) has none and
+ * draws nothing; an unknown shape is the arrow. */
+static void test_cursors(void)
+{
+    struct gfx_surface s;
+    for (int c = 0; c < WM_CURSOR_COUNT; c++) {
+        make(&s, 64, 64, 0x00808080);
+        wm_cursor_draw(&s, (enum wm_cursor)c, 30, 30);
+        struct gfx_rect r = wm_cursor_rect((enum wm_cursor)c, 30, 30);
+        int32_t inside = 0;
+        for (int32_t y = 0; y < 64; y++)
+            for (int32_t x = 0; x < 64; x++)
+                if (scratch[y * 64 + x] != 0x00808080 &&
+                    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+                    inside++;
+        EXPECT(count_not(&s, 0x00808080), inside);      /* never outside its rect */
+        EXPECT(inside > 0, c != WM_CURSOR_NONE);
+    }
+    EXPECT(gfx_rect_empty(wm_cursor_rect(WM_CURSOR_NONE, 30, 30)), 1);
+    struct gfx_rect arrow = wm_cursor_rect(WM_CURSOR_ARROW, 5, 6);
+    struct gfx_rect unknown = wm_cursor_rect((enum wm_cursor)99, 5, 6);
+    EXPECT(unknown.x == arrow.x && unknown.y == arrow.y && unknown.w == arrow.w &&
+           unknown.h == arrow.h, 1);
+}
+
 /* -------------------------------------------------------------- BMP -- */
 
 static void test_bmp(void)
@@ -846,6 +875,7 @@ int main(int argc, char **argv)
     test_fonts();
     test_font_pack();
     test_damage();
+    test_cursors();
     test_bmp();
     test_files();
     test_display();

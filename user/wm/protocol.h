@@ -212,9 +212,13 @@ _Static_assert(sizeof(struct wm_tray_menu) <= 256, "a tray menu is one port mess
 
 /* WM_SET_CURSOR: the pointer's shape while it is over the contents of
  * window `header.window` - a value of enum wm_cursor (user/wm/cursor.h:
- * 0 arrow, 1 left-right, 2 up-down, 3 and 4 the diagonals, 5 text). A
- * column's edge in a list shows the left-right arrows. The frame's edges
- * keep their own shapes; an unknown value is the arrow. */
+ * 0 arrow, 1 left-right, 2 up-down, 3 and 4 the diagonals, 5 text, 6 none).
+ * A column's edge in a list shows the left-right arrows. 6 hides the
+ * pointer while it is over the contents (K343: a film in full screen hides
+ * it with its controls after 2 s still, and sets the arrow again when the
+ * mouse moves); the frame's edges, other windows, the panel and the
+ * taskbar keep theirs. The frame's edges keep their own shapes; an
+ * unknown value is the arrow (so 6 on an older desktop is the arrow). */
 struct wm_set_cursor {
     struct wm_header header;        /* window = one of ours                  */
     uint32_t cursor;

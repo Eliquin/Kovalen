@@ -80,6 +80,7 @@ static const struct shape shapes[WM_CURSOR_COUNT] = {
     [WM_CURSOR_RESIZE_NWSE] = { DIAGONAL, DIAGONAL, DIAGONAL / 2, DIAGONAL / 2 },
     [WM_CURSOR_RESIZE_NESW] = { DIAGONAL, DIAGONAL, DIAGONAL / 2, DIAGONAL / 2 },
     [WM_CURSOR_TEXT]        = { 7, ROWS(text_beam), 3, 7 },
+    [WM_CURSOR_NONE]        = { 0, 0, 0, 0 },     /* nothing drawn, nothing damaged */
 };
 
 /*
