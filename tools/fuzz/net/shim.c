@@ -193,6 +193,8 @@ int vfs_unlink(const char *path) { (void)path; return -ENOENT; }
 int vfs_rename(const char *a, const char *b) { (void)a; (void)b; return -ENOENT; }
 int vfs_chmod(const char *path, uint32_t mode) { (void)path; (void)mode; return -ENOENT; }
 int vfs_sync_all(void) { return 0; }
+int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode)
+{ (void)path; (void)data; (void)size; (void)mode; return -EIO; }
 int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
 {
     (void)path; (void)flags; (void)out;
