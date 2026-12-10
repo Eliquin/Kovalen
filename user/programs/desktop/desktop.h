@@ -256,9 +256,12 @@ struct window {
     bool                maximized, snapped, minimized;
 
     /* What is shown: a buffer of the program's (shared memory). During a
-     * resize, `next` is the new one until the program has drawn it. */
+     * resize, `next` is the new one until the program has drawn it. A
+     * WM_FLAG_FLIP window's buffers hold two frames (wm/protocol.h,
+     * WM_FLIP): `shown` is the one shown, shown_memory where frame 0 is. */
     struct gfx_surface  shown;
     void               *shown_memory;
+    uint32_t            shown_frame;    /* 0 or 1 (WM_FLAG_FLIP windows)   */
     uint32_t            shown_serial;
     struct gfx_surface  next;
     void               *next_memory;
@@ -314,6 +317,8 @@ struct window *window_active(void);
 /* The program presented: switch buffers if needed; note the damage. */
 void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
                       uint32_t count);
+/* WM_FLIP: show frame `frame` (0 or 1) of buffer `serial`, all of it. */
+void window_flipped(struct window *w, uint32_t serial, uint32_t frame);
 
 /* Frame parts under a point (window coordinates relative to the frame). */
 enum frame_part {

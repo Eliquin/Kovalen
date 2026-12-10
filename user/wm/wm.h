@@ -142,7 +142,7 @@ struct wm_event {
 
 /*
  * Open a window of width x height pixels of contents. `flags` are
- * WM_FLAG_*; `icon` names a picture in /res for the taskbar ("image" for
+ * WM_FLAG_* (RESIZABLE; FLIP: whole frames, below); `icon` names a picture in /res for the taskbar ("image" for
  * /res/image.bmp), or NULL. Returns NULL with *error set on failure
  * (-ENOMEM, -EBUSY: full screen and the screen is taken...). Standalone,
  * the window is the whole screen whatever size was asked; only one.
@@ -163,6 +163,24 @@ struct gfx_surface *wm_window_surface(struct wm_window *window);
 /* Show what changed: `count` rectangles, or all of it (rects NULL, count
  * 0). 0, or -EPIPE if the desktop or the screen is gone. */
 int wm_window_present(struct wm_window *window, const struct gfx_rect *rects, size_t count);
+
+/*
+ * WHOLE FRAMES: WM_FLAG_FLIP (protocol.h, WM_FLIP). For a program that
+ * redraws ALL of its window every frame - a video player, a game. Its
+ * window has two frames in the shared memory and no private copy: the
+ * surface is the frame the desktop is not showing, so the picture goes
+ * from the program's drawing to the screen without a copy in the program
+ * (a 1920x1080 frame is 8 MB). wm_window_present shows the whole surface
+ * (rects are ignored) and hands the program the other frame - but it
+ * may draw into it only once wm_window_ready() says so (the desktop
+ * has taken the flip; until then it may still be reading that frame).
+ * Present returns -EBUSY when it isn't. Drawing on WM_EVENT_FRAME needs no
+ * check: the frame's answer comes after the flip was shown. After a
+ * present the surface (the same pointer) describes the other frame,
+ * which holds the picture before last, not the last one: draw all of it. Standalone the flag changes nothing (ready is always
+ * true).
+ */
+bool wm_window_ready(struct wm_window *window);
 
 /* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
 int wm_window_set_title(struct wm_window *window, const char *title);

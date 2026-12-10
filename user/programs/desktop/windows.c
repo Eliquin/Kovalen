@@ -294,12 +294,20 @@ void windows_key(const struct input_event *e)
 
 /* --------------------------------------------------------------- buffers -- */
 
-/* A new buffer for a program window: shared memory we map too. Filled
+/* How many frames a window's buffers hold: two for WM_FLAG_FLIP. */
+static uint32_t frames_of(const struct window *w)
+{
+    return (w->flags & WM_FLAG_FLIP) ? 2 : 1;
+}
+
+/* A new buffer for a program window: shared memory we map too, `frames`
+ * pictures of width x height one after the other (out: frame 0). Filled
  * with the window colour so the window looks right before the program
  * draws. Returns the handle to send, or a negative error. */
-static int make_buffer(int32_t width, int32_t height, struct gfx_surface *out, void **memory)
+static int make_buffer(int32_t width, int32_t height, uint32_t frames, struct gfx_surface *out,
+                       void **memory)
 {
-    size_t bytes = (size_t)width * (size_t)height * 4;
+    size_t bytes = (size_t)width * (size_t)height * 4 * frames;
     int handle = shm_create(bytes);
     if (handle < 0)
         return handle;
@@ -309,10 +317,20 @@ static int make_buffer(int32_t width, int32_t height, struct gfx_surface *out, v
         handle_close(handle);
         return err;
     }
-    gfx_surface_init(out, (uint32_t *)address, width, height, width);
+    gfx_surface_init(out, (uint32_t *)address, width, height * (int32_t)frames, width);
     gfx_clear(out, WINDOW_BACKGROUND);
+    gfx_surface_init(out, (uint32_t *)address, width, height, width);
     *memory = address;
     return handle;
+}
+
+/* Show frame `frame` of the buffer at w->shown_memory. */
+static void show_frame(struct window *w, uint32_t frame)
+{
+    w->shown_frame = frame;
+    gfx_surface_init(&w->shown, (uint32_t *)w->shown_memory + (size_t)frame *
+                     (size_t)w->shown.stride * (size_t)w->shown.height,
+                     w->shown.width, w->shown.height, w->shown.stride);
 }
 
 /* Give the program a buffer of the contents' current size, if it doesn't
@@ -324,7 +342,7 @@ static void request_buffer(struct window *w)
     struct gfx_rect c = window_content(w);
     if (c.w == w->shown.width && c.h == w->shown.height)
         return;
-    int handle = make_buffer(c.w, c.h, &w->next, &w->next_memory);
+    int handle = make_buffer(c.w, c.h, frames_of(w), &w->next, &w->next_memory);
     if (handle < 0)
         return;                 /* out of memory: keep the old size; try on the next change */
     w->next_serial = ++w->serials;
@@ -344,8 +362,9 @@ static void damage_if_shown(const struct window *w, struct gfx_rect r)
         damage(r);
 }
 
-void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
-                      uint32_t count)
+/* WM_PRESENT (frame -1) and WM_FLIP (frame 0 or 1). */
+static void presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
+                      uint32_t count, int frame)
 {
     struct gfx_rect c = window_content(w);
     if (w->next_memory != NULL && serial == w->next_serial) {
@@ -354,10 +373,18 @@ void window_presented(struct window *w, uint32_t serial, const struct wm_rect *r
         w->shown = w->next;
         w->shown_memory = w->next_memory;
         w->shown_serial = w->next_serial;
+        w->shown_frame = 0;
         w->next_memory = NULL;
+        if (frame > 0)
+            show_frame(w, (uint32_t)frame);
         w->drawn = true;
         damage_if_shown(w, c);
         request_buffer(w);      /* the size may have changed again since */
+    } else if (serial == w->shown_serial && frame >= 0) {
+        /* A whole new picture in the other frame (or the same one again). */
+        show_frame(w, (uint32_t)frame);
+        w->drawn = true;
+        damage_if_shown(w, c);
     } else if (serial == w->shown_serial) {
         /*
          * Still presenting the OLD buffer long after it was sent a new
@@ -393,6 +420,18 @@ void window_presented(struct window *w, uint32_t serial, const struct wm_rect *r
     w->ack_serial = serial;
 }
 
+void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
+                      uint32_t count)
+{
+    presented(w, serial, rects, count, -1);
+}
+
+void window_flipped(struct window *w, uint32_t serial, uint32_t frame)
+{
+    if ((w->flags & WM_FLAG_FLIP) && frame < 2)
+        presented(w, serial, NULL, 0, (int)frame);
+}
+
 /* ------------------------------------------------------- creating -- */
 
 /* Clean up text from a program: no control characters in a title. */
@@ -423,7 +462,9 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
     w->client = c;
     if (c != NULL)
         c->windows++;                   /* window_destroy takes it back */
-    w->flags = flags & WM_FLAG_RESIZABLE;
+    /* Two frames only for a program's window (the desktop's own draw
+     * into their surfaces directly). */
+    w->flags = flags & (c != NULL ? WM_FLAGS_KNOWN : WM_FLAG_RESIZABLE);
     w->app = c != NULL ? app_of_process(c->pid) : -1;
     copy_title(w->title, title);
     /* The program's icon if it named one; else its catalog icon. */
@@ -468,7 +509,7 @@ int window_show_new(struct window *w, uint32_t request)
     if (w->client != NULL) {
         /* Its first buffer, sent with the answer to WM_CREATE. */
         struct gfx_rect c = window_content(w);
-        int handle = make_buffer(c.w, c.h, &w->shown, &w->shown_memory);
+        int handle = make_buffer(c.w, c.h, frames_of(w), &w->shown, &w->shown_memory);
         if (handle < 0)
             return handle;
         w->shown_serial = ++w->serials;

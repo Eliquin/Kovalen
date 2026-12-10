@@ -271,7 +271,7 @@ static void on_create(struct client *c, struct wm_create *m)
     terminate(m->icon, sizeof m->icon);
     if (m->width < WM_WINDOW_MIN_SIDE || m->height < WM_WINDOW_MIN_SIDE ||
         m->width > WM_WINDOW_MAX_SIDE || m->height > WM_WINDOW_MAX_SIDE ||
-        (m->flags & ~WM_FLAG_RESIZABLE) != 0) {
+        (m->flags & ~WM_FLAGS_KNOWN) != 0) {
         send_failed(c, m->request, -EINVAL);
         return;
     }
@@ -360,6 +360,15 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         struct window *w = owned(c, h->window);
         if (w != NULL) {
             window_presented(w, m->serial, m->rects, m->count);
+            bar_window_drawn(w);
+        }
+        break;
+    }
+    case WM_FLIP: {
+        const struct wm_flip *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL) {
+            window_flipped(w, m->serial, m->frame);
             bar_window_drawn(w);
         }
         break;

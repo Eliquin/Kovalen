@@ -21,6 +21,15 @@
  * program slower than the screen gets every other frame, never a queue
  * of them.
  *
+ * WHOLE FRAMES (WM_FLAG_FLIP, protocol.h's WM_FLIP)
+ * Such a window has no private copy: its buffer holds two frames, and
+ * `surface` is always the one the desktop is NOT showing (`front` is the
+ * one it shows, or will once the flip in flight arrives). A present sends
+ * WM_FLIP for the back frame and swaps the two; until WM_EV_PRESENTED
+ * comes the program must not draw (wm_window_ready says when). A new
+ * buffer (after a resize) is not shown at all until its first flip, so
+ * its frame 0 is the back one then.
+ *
  * THE WINDOW LIST
  * wm_list_windows / wm_window_control / wm_desktop_stats send a request
  * and wait for its answer (matched by a request number), queueing other
@@ -56,6 +65,8 @@ struct wm_window {
      * for the copy, `surface` is the shared buffer itself, as before. */
     struct gfx_surface shared;
     bool               private_copy;
+    bool               flip;            /* WM_FLAG_FLIP: two frames, no copy */
+    unsigned           front;           /* ... the frame the desktop shows   */
     uint32_t           serial;          /* of the buffer drawn in           */
     struct gfx_damage  pending;         /* changed, not yet sent            */
     bool               in_flight;       /* a present awaits confirmation    */
@@ -209,13 +220,30 @@ static void *map_buffer(int handle, int32_t width, int32_t height, uint32_t stri
     return address;
 }
 
+/* A WM_FLAG_FLIP window draws into the frame not shown: frame 1 - front
+ * of the shared buffer (which holds both, one after the other). */
+static void use_back_frame(struct wm_window *w)
+{
+    const struct gfx_surface *f0 = &w->shared;
+    gfx_surface_init(&w->surface, f0->pixels + (size_t)(1 - w->front) * (size_t)f0->stride *
+                     (size_t)f0->height, f0->width, f0->height, f0->stride);
+}
+
 /* Give window w the private surface for its new shared buffer (see
- * struct wm_window); the old private one, if any, is freed. */
+ * struct wm_window); the old private one, if any, is freed. A flip
+ * window draws into the shared buffer itself: frame 0 of a buffer the
+ * desktop does not show yet. */
 static void use_buffer(struct wm_window *w, const struct gfx_surface *shared)
 {
     if (w->private_copy)
         gfx_surface_free(&w->surface);
     w->shared = *shared;
+    if (w->flip) {
+        w->private_copy = false;
+        w->front = 1;
+        use_back_frame(w);
+        return;
+    }
     w->private_copy = gfx_surface_alloc(&w->surface, shared->width, shared->height) == 0;
     if (w->private_copy)
         gfx_blit(&w->surface, 0, 0, shared, gfx_surface_rect(shared));
@@ -401,6 +429,23 @@ static int flush(struct wm_window *w)
         return 0;
     if (w->in_flight && uptime_ms() - w->sent_at < PRESENT_TIMEOUT_MS)
         return 0;                       /* wait for WM_EV_PRESENTED */
+
+    if (w->flip) {
+        struct wm_flip f = { { WM_FLIP, w->id }, w->serial, 1 - w->front };
+        int err = port_send(wm.server, &f, sizeof f, NO_HANDLE, 0);
+        if (err == -EAGAIN)
+            return 0;                   /* the desktop is busy: retry soon */
+        if (err < 0) {
+            push_gone();
+            return err;
+        }
+        w->front = 1 - w->front;        /* shown from the next frame on... */
+        use_back_frame(w);              /* ...so draw in the other, later  */
+        w->in_flight = true;
+        w->sent_at = uptime_ms();
+        gfx_damage_clear(&w->pending);
+        return 0;
+    }
 
     publish(w);
     struct wm_present p;
@@ -846,7 +891,12 @@ static int create_on_desktop(struct wm_window *w, const char *title, int32_t wid
             w->buffer = map_buffer(info.handle, m->width, m->height, m->stride, &shared);
             if (w->buffer != NULL) {
                 w->private_copy = false;
+                w->flip = (flags & WM_FLAG_FLIP) != 0;
                 use_buffer(w, &shared);
+                if (w->flip) {
+                    w->front = 0;       /* the desktop shows frame 0 of it */
+                    use_back_frame(w);
+                }
             }
             if (w->buffer == NULL) {
                 /* The desktop has the window; tell it we can't use it. */
@@ -984,12 +1034,27 @@ struct gfx_surface *wm_window_surface(struct wm_window *w)
     return &w->surface;
 }
 
+bool wm_window_ready(struct wm_window *w)
+{
+    if (w == NULL || !w->used || !w->flip || wm.mode != ON_DESKTOP)
+        return true;
+    if (!gfx_damage_empty(&w->pending))
+        return false;                   /* a flip still to be sent */
+    return !w->in_flight || uptime_ms() - w->sent_at >= PRESENT_TIMEOUT_MS;
+}
+
 int wm_window_present(struct wm_window *w, const struct gfx_rect *rects, size_t count)
 {
     if (w == NULL || !w->used)
         return -EINVAL;
     if (wm.gone)
         return -EPIPE;
+    if (w->flip && wm.mode == ON_DESKTOP) {
+        if (!wm_window_ready(w))
+            return -EBUSY;              /* the last frame isn't shown yet */
+        gfx_damage_all(&w->pending);    /* (a flip shows all of it) */
+        return flush(w);
+    }
     struct gfx_rect all = gfx_surface_rect(&w->surface);
     if (wm.mode == STANDALONE) {
         if (rects == NULL || count == 0)

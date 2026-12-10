@@ -34,6 +34,11 @@
  *   - DRAG AND DROP (WM_DRAG_*, WM_EV_DRAG_*): a program starts a drag of
  *     a list of files; the desktop carries it under the pointer to
  *     whichever window it is dropped on. Below, at the messages.
+ *   - WHOLE FRAMES (WM_FLAG_FLIP, WM_FLIP): a video player or a game
+ *     that redraws everything each frame gets TWO frames in its buffer
+ *     and draws straight into the one the desktop is not showing, then
+ *     flips: no copy in the program, no half-drawn frame. Below, at
+ *     WM_FLIP.
  *
  * WHO IS WHO
  * Every message carries its sender's process id, filled in by the kernel
@@ -63,7 +68,7 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-20, events
+ * up from 1, events from 101. Taken so far: requests 1-21, events
  * 101-124. Add new ones at the end of each list, never reuse a number.
  */
 
@@ -74,8 +79,10 @@
 #define WM_PRESENT_RECTS    14      /* rectangles per WM_PRESENT              */
 #define WM_WINDOWS_PER_PROGRAM 8
 
-/* Window flags (WM_CREATE). */
+/* Window flags (WM_CREATE). Others are refused (-EINVAL). */
 #define WM_FLAG_RESIZABLE   (1u << 0)   /* the user may resize/maximize it   */
+#define WM_FLAG_FLIP        (1u << 1)   /* two frames per buffer: WM_FLIP    */
+#define WM_FLAGS_KNOWN      (WM_FLAG_RESIZABLE | WM_FLAG_FLIP)
 
 /* Every message starts with this. */
 struct wm_header {
@@ -112,6 +119,8 @@ enum wm_request {
     WM_DRAG_DATA,       /* 18: ... a piece of their paths                   */
     WM_DRAG_ANSWER,     /* 19: a drop here would copy / move / be refused   */
     WM_DRAG_CANCEL,     /* 20: the drag we started is off                   */
+    /* Whole frames (December 2026). */
+    WM_FLIP,            /* 21: show the other frame (WM_FLAG_FLIP windows)  */
 };
 
 struct wm_hello {
@@ -222,6 +231,36 @@ struct wm_set_cursor {
  * The usual loop ("draw on frame callback"): ask, draw when the answer
  * comes, present, ask again. wm.h's wm_window_animate() does the asking.
  */
+
+/*
+ * WHOLE FRAMES: WM_FLAG_FLIP AND WM_FLIP
+ *
+ * A window made with WM_FLAG_FLIP gets buffers (the first, and each one a
+ * resize brings) twice as tall as the contents: FRAME 0 is the first
+ * height x stride pixels, FRAME 1 the next. The desktop shows one of them
+ * - frame 0 of a new buffer, until told otherwise - and reads only that
+ * one. The program draws a whole picture into the other and sends
+ * WM_FLIP naming it (and the buffer's serial): from the next frame it
+ * composes, the desktop shows that one, all of it, and answers
+ * WM_EV_PRESENTED as for WM_PRESENT. From the moment that answer comes,
+ * the frame shown before is the program's to draw in; until then it must
+ * touch neither (the desktop may still be reading the old one). So
+ * pictures go from the program's drawing straight to the screen with no
+ * copy in between, and the screen never shows half of one.
+ *
+ * The first WM_FLIP with a new buffer's serial (after WM_EV_RESIZE)
+ * switches to that buffer, at the frame it names. A WM_PRESENT on such a
+ * window still works: it repaints those rectangles of the frame shown
+ * (useful only to a program that keeps drawing into it, which flips are
+ * there to avoid). The memory is twice that of a plain window; a window
+ * that changes a little at a time (most programs) is better off without
+ * the flag.
+ */
+struct wm_flip {
+    struct wm_header header;        /* window = one of ours, made with the flag */
+    uint32_t serial;                /* of the buffer drawn in                */
+    uint32_t frame;                 /* 0 or 1: the frame to show now         */
+};
 
 /*
  * THE WINDOW LIST
