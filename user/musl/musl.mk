@@ -138,6 +138,16 @@ $(KOVALEN_MUSL_LIB): $(KOVALEN_MUSL_OBJECTS)
 	@ar rcs $@ $(KOVALEN_MUSL_OBJECTS)
 -include $(KOVALEN_MUSL_OBJECTS:.o=.d)
 
+# Programs of user/musl/tests that use the bridge: muslwindow (a window,
+# keys, the pointer, resizing, closing, a tone and the sound clock) and
+# muslframes (how fast whole frames reach the screen).
+KOVALEN_MUSL_TESTS := muslwindow muslframes
+$(addprefix $(MUSL_DIR)/bin/,$(KOVALEN_MUSL_TESTS)): $(MUSL_DIR)/bin/%: user/musl/tests/%.c \
+                         $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (with the bridge)"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -o $@ $< $(KOVALEN_MUSL_LIBS)
+
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
 # malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
 # muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,

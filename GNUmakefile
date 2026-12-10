@@ -157,11 +157,12 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3
+                 minigzip sqlite3 muslwindow muslframes
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell) and the benchmarks to
-# measure there (K248).
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3
+# measure there (K248; muslframes: how fast whole frames reach the screen,
+# for video), and muslwindow, the window-and-sound demo of the bridge.
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
