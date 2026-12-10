@@ -373,6 +373,13 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         }
         break;
     }
+    case WM_FULLSCREEN: {
+        const struct wm_fullscreen *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL)
+            window_set_fullscreen(w, m->on != 0);
+        break;
+    }
     case WM_SET_TITLE: {
         struct wm_set_title *m = data;
         struct window *w = owned(c, h->window);
@@ -543,7 +550,8 @@ static void cursor_update(int32_t x, int32_t y)
         return;
     }
     bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, x, y);
-    bool over_taskbar = gfx_rect_contains(bar_rect(), x, y) && !windows_dragging();
+    bool over_taskbar = gfx_rect_contains(bar_rect(), x, y) && !windows_dragging() &&
+                        !windows_bar_hidden();
     set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(x, y), x, y);
 }
 
@@ -580,7 +588,7 @@ static void on_pointer(const struct input_event *e)
         if (popup.pointer != NULL)
             popup.pointer(e);
     } else {
-        bool on_taskbar = gfx_rect_contains(bar_rect(), e->x, e->y);
+        bool on_taskbar = gfx_rect_contains(bar_rect(), e->x, e->y) && !windows_bar_hidden();
         if (popup.kind != POPUP_NONE && pressed) {
             /* A click outside the pop-up closes it. On the taskbar the
              * click is used up, or clicking the Start button to close
@@ -683,7 +691,7 @@ static void on_key(const struct input_event *e)
                 window_toggle_maximize(w);
             return;
         case KEY_DOWN:
-            if (w != NULL && w->maximized)
+            if (w != NULL && w->maximized && !w->fullscreen)
                 window_toggle_maximize(w);
             else if (w != NULL && w->ops == NULL)
                 window_minimize(w);

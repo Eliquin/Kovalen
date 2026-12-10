@@ -12,14 +12,16 @@
  *                          middle and closes it (Alt+F4); it checks it saw
  *                          each, then plays a tone and waits until it was
  *                          heard (QEMU's HD Audio, or the null output);
- *   muslframes --selftest  whole frames (WM_FLAG_FLIP): four colours, each
+ *   muslframes --selftest  whole frames (WM_FLAG_FLIP): five colours, each
  *                          flipped into the frame the desktop isn't
  *                          showing; this test reads the framebuffer's
  *                          middle pixel for each - so the desktop really
  *                          shows the frame named, from both halves of the
  *                          buffer and from a new buffer after a resize -
- *                          then one second of each path, plain and flip,
- *                          whose numbers go to the log;
+ *                          and, for the last one (full screen), the
+ *                          screen's edges too: no frame, no panel or
+ *                          taskbar; then one second of each path, plain
+ *                          and flip, whose numbers go to the log;
  *   muslwindow --clock     the sound clock as a video player uses it
  *                          (abi/audio.h, "A/V SYNC"): its rate against
  *                          the monotonic clock, pause, flush for a seek.
@@ -47,7 +49,8 @@
 #define FRAMES_NEXT     "/tmp/muslframes.next"
 
 /* muslframes' colours, in its order (0x00RRGGBB, as the framebuffer). */
-static const uint32_t colours[4] = { 0xD02020, 0x20B040, 0x2040E0, 0xE0C010 };
+static const uint32_t colours[5] = { 0xD02020, 0x20B040, 0x2040E0, 0xE0C010, 0x10C0C0 };
+#define FULL_SCREEN 4                   /* the colour muslframes shows full screen */
 
 static void forget_files(void)
 {
@@ -259,10 +262,15 @@ KTEST(musl_window_types_resizes_clicks_closes_and_plays)
 }
 
 /* The framebuffer's pixel at the middle of the screen. */
+static uint32_t pixel_at(uint64_t x, uint64_t y)
+{
+    uint32_t *row = screen_framebuffer_row(y);
+    return row != NULL ? row[x] & 0xFFFFFF : 0xFFFFFFFF;
+}
+
 static uint32_t middle_pixel(void)
 {
-    uint32_t *row = screen_framebuffer_row(screen_height() / 2);
-    return row != NULL ? row[screen_width() / 2] & 0xFFFFFF : 0xFFFFFFFF;
+    return pixel_at(screen_width() / 2, screen_height() / 2);
 }
 
 KTEST(musl_window_flips_whole_frames_to_the_screen)
@@ -276,7 +284,7 @@ KTEST(musl_window_flips_whole_frames_to_the_screen)
     const char *argv[] = { "muslframes", "--selftest" };
     struct process *p = start(argv, 2);
     KCHECK(p != NULL);
-    for (int i = 0; p != NULL && i < 4; i++) {
+    for (int i = 0; p != NULL && i < 5; i++) {
         bool shown = false;
         for (int waited = 0; waited < 20000 && !shown; waited += 20) {
             shown = file_says(FRAMES_SHOWN, i);
@@ -295,6 +303,17 @@ KTEST(musl_window_flips_whole_frames_to_the_screen)
             seen = middle_pixel();
         }
         KCHECK_EQ(seen, colours[i]);
+        if (i == FULL_SCREEN) {
+            /* Edge to edge: where the title bar, the borders and the
+             * panel (top) or taskbar (bottom) would be. Not the bottom
+             * left: the pointer is there. */
+            uint64_t w = screen_width(), h = screen_height();
+            KCHECK_EQ(pixel_at(w / 2, 0), colours[i]);
+            KCHECK_EQ(pixel_at(w - 1, 0), colours[i]);
+            KCHECK_EQ(pixel_at(w - 1, h / 2), colours[i]);
+            KCHECK_EQ(pixel_at(w / 2, h - 1), colours[i]);
+            KCHECK_EQ(pixel_at(w - 1, h - 1), colours[i]);
+        }
         if (i == 1) {
             chord(KEY_LEFT_SUPER, KEY_UP);      /* maximize: a new buffer */
             thread_sleep_ms(300);

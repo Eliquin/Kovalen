@@ -68,7 +68,7 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-21, events
+ * up from 1, events from 101. Taken so far: requests 1-22, events
  * 101-124. Add new ones at the end of each list, never reuse a number.
  */
 
@@ -121,6 +121,7 @@ enum wm_request {
     WM_DRAG_CANCEL,     /* 20: the drag we started is off                   */
     /* Whole frames (December 2026). */
     WM_FLIP,            /* 21: show the other frame (WM_FLAG_FLIP windows)  */
+    WM_FULLSCREEN,      /* 22: the whole screen for our window, or back     */
 };
 
 struct wm_hello {
@@ -263,6 +264,27 @@ struct wm_flip {
 };
 
 /*
+ * FULL SCREEN: WM_FULLSCREEN (on = 1, or 0 to come back)
+ *
+ * A resizable window of ours (WM_FLAG_RESIZABLE) gets the whole screen:
+ * no title bar, no border, nothing of the panel or taskbar while it is
+ * the topmost window - a film, a slide show, a game. Its contents become
+ * the screen's size, so it gets WM_EV_RESIZE (and a new buffer) as for
+ * any resize; on = 0 puts it back where it was (maximized, if it was).
+ * Everything else stays: Alt+Tab, Super, Ctrl+Alt+Del and notifications
+ * work over it, another window raised over it shows the panel again,
+ * and Super+Down minimizes it. Leaving is the program's job (Esc, F11, a
+ * double click), as on other systems. Ignored for a window that is not
+ * resizable, or not ours; standalone the window is the screen already.
+ * The window list shows it as WM_STATE_FULLSCREEN.
+ */
+struct wm_fullscreen {
+    struct wm_header header;        /* window = one of ours                  */
+    uint32_t on;                    /* 1: full screen; 0: back               */
+    uint32_t reserved;              /* 0                                     */
+};
+
+/*
  * THE WINDOW LIST
  *
  * WM_LIST_WINDOWS: the desktop answers with one WM_EV_WINDOW per window
@@ -311,6 +333,7 @@ struct wm_flip {
 #define WM_STATE_DESKTOP    (1u << 4)   /* one of the desktop's own windows  */
 #define WM_STATE_HIDDEN     (1u << 5)   /* can't be seen now: minimized,
                                            covered, or behind the lock     */
+#define WM_STATE_FULLSCREEN (1u << 6)   /* has the whole screen (WM_FULLSCREEN) */
 
 struct wm_window_entry {
     uint32_t id;                    /* the window (as in wm_header.window)   */
@@ -623,6 +646,7 @@ enum wm_window_change {
     WM_CHANGE_RESTORED,             /* shown again after being minimized     */
     WM_CHANGE_MAXIMIZED,
     WM_CHANGE_UNMAXIMIZED,
+    WM_CHANGE_FULLSCREEN,           /* took, or gave back, the whole screen  */
 };
 
 struct wm_ev_window_list_end {

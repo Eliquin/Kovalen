@@ -124,6 +124,8 @@ struct gfx_rect bar_clock_rect(void)
 
 void bar_draw(struct gfx_surface *s)
 {
+    if (windows_bar_hidden())
+        return;                         /* a full-screen window is on top */
     if (desktop.layout == LAYOUT_CLASSIC)
         taskbar_draw(s);
     else
@@ -132,6 +134,8 @@ void bar_draw(struct gfx_surface *s)
 
 bool bar_pointer(const struct input_event *e)
 {
+    if (windows_bar_hidden())
+        return false;
     return desktop.layout == LAYOUT_CLASSIC ? taskbar_pointer(e) : panel_pointer(e);
 }
 

@@ -25,11 +25,12 @@
  *
  *   muslframes [seconds]   measure each path for that long (default 5)
  *   muslframes --selftest  for the kernel's test (src/proc/musl_window_test.c):
- *                          four solid colours flipped one after the
+ *                          five solid colours flipped one after the
  *                          other, each kept on the screen until the test
  *                          has seen it there (files in /tmp), with the
- *                          window maximized in between (a new buffer);
- *                          then one second of each path.
+ *                          window maximized in between (a new buffer)
+ *                          and full screen for the last one; then one
+ *                          second of each path.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -43,7 +44,9 @@
 #define NEXT_FILE   "/tmp/muslframes.next"
 
 /* The self-test's colours (the kernel's test has the same list). */
-static const uint32_t colours[4] = { 0xD02020, 0x20B040, 0x2040E0, 0xE0C010 };
+static const uint32_t colours[5] = { 0xD02020, 0x20B040, 0x2040E0, 0xE0C010, 0x10C0C0 };
+#define COLOURS     5
+#define FULL_SCREEN 4               /* the colour shown full screen */
 
 static uint64_t now_ns(void)
 {
@@ -260,7 +263,15 @@ static int selftest(void)
     }
     struct gfx_surface *s = wm_window_surface(w);
     int resized = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < COLOURS; i++) {
+        if (i == FULL_SCREEN) {
+            /* The whole screen: the answer is a resize to its size. */
+            if (wm_window_set_fullscreen(w, true) != 0 || !wait_for(w, WM_EVENT_RESIZE, 5000)) {
+                printf("muslframes: no full screen\n");
+                return 7;
+            }
+            resized++;
+        }
         /* Ready: the last flip was taken (the window's frame callback came
          * after it), so the back frame is ours. */
         uint64_t end = uptime_ms() + 5000;
@@ -296,8 +307,14 @@ static int selftest(void)
             return 5;
         }
     }
+    /* And back to the frame it had (maximized): another resize. */
+    if (wm_window_set_fullscreen(w, false) != 0 || !wait_for(w, WM_EVENT_RESIZE, 5000)) {
+        printf("muslframes: full screen never ended\n");
+        return 8;
+    }
+    resized++;
     wm_window_close(w);
-    printf("muslframes: 4 colours flipped, %d resize(s)\n", resized);
+    printf("muslframes: %d colours flipped, %d resize(s)\n", COLOURS, resized);
 
     struct result plain, flip;
     int a = measure(WM_FLAG_RESIZABLE, 1, &plain);        /* (each one a new connection, */

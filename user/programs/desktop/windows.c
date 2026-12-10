@@ -89,6 +89,8 @@ static bool flat(void)
 
 static int32_t top_size(const struct window *w)
 {
+    if (w->fullscreen)
+        return 0;
     if (flat())
         return w->maximized ? FLAT_MAX_TITLE_HEIGHT : FLAT_TITLE_HEIGHT;
     return w->maximized ? MAX_TITLE_HEIGHT : TITLE_HEIGHT;
@@ -96,7 +98,7 @@ static int32_t top_size(const struct window *w)
 
 static int32_t side_size(const struct window *w)
 {
-    return w->maximized ? 0 : flat() ? 1 : BORDER;
+    return w->maximized || w->fullscreen ? 0 : flat() ? 1 : BORDER;
 }
 
 struct gfx_rect window_content(const struct window *w)
@@ -130,6 +132,8 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
+    if (w->fullscreen)
+        return gfx_rect_make(0, 0, 0, 0);       /* no title bar */
     if (flat()) {
         /* All three on the right, as on Windows: minimize, maximize,
          * close at the edge. */
@@ -179,7 +183,7 @@ static struct gfx_rect hit_rect(const struct window *w)
     /* gfx_rect_inset GROWS by a positive amount (gfx.h): FLAT_GRAB
      * pixels all round. It was -FLAT_GRAB, which shrank the frame, so
      * only the title bar's top could ever resize a window. */
-    if (flat() && resizable(w) && !w->maximized)
+    if (flat() && resizable(w) && !w->maximized && !w->fullscreen)
         return gfx_rect_inset(w->frame, FLAT_GRAB);
     return w->frame;
 }
@@ -203,7 +207,7 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     if (gfx_rect_contains(window_content(w), x, y))
         return PART_CONTENT;
 
-    if (resizable(w) && !w->maximized) {
+    if (resizable(w) && !w->maximized && !w->fullscreen) {
         const int32_t corner = 16;
         int32_t edge = flat() ? FLAT_GRAB + side_size(w) : BORDER;
         int32_t edge_top = flat() ? FLAT_GRAB + 2 : 5;
@@ -680,7 +684,9 @@ void windows_refit(const struct gfx_rect *contents)
     for (int i = 0; i < stack_count; i++) {
         struct window *w = stack[i];
         struct gfx_rect f;
-        if (w->maximized) {
+        if (w->fullscreen) {
+            f = gfx_rect_make(0, 0, desktop.width, desktop.height);
+        } else if (w->maximized) {
             f = area;
         } else if (w->snapped) {
             f = w->frame;
@@ -704,7 +710,7 @@ void windows_refit(const struct gfx_rect *contents)
 
 void window_toggle_maximize(struct window *w)
 {
-    if (!has_maximize(w))
+    if (!has_maximize(w) || w->fullscreen)
         return;
     if (w->maximized) {
         w->maximized = false;
@@ -776,6 +782,44 @@ void window_restore(struct window *w)
     if (window_active() == NULL)
         set_focus(w);
     bar_changed();
+}
+
+/*
+ * FULL SCREEN (wm/protocol.h, WM_FULLSCREEN)
+ *
+ * The frame becomes the screen and has no parts: top_size and side_size
+ * are 0, so the contents are the whole of it, and window_draw draws only
+ * them. While such a window is the topmost one shown, the bar is neither
+ * drawn nor clicked (layout.c asks windows_bar_hidden); compose.c's
+ * covered-window shortcut then makes each of its frames a copy of its
+ * pixels and nothing else. maximized/snapped are left alone, so leaving
+ * goes back to exactly what it was.
+ */
+void window_set_fullscreen(struct window *w, bool on)
+{
+    if (w->client == NULL || !resizable(w) || w->fullscreen == on)
+        return;
+    window_damage(w);
+    if (on) {
+        w->fs_restore = w->frame;
+        w->fullscreen = true;
+        window_set_frame(w, gfx_rect_make(0, 0, desktop.width, desktop.height));
+    } else {
+        w->fullscreen = false;
+        window_set_frame(w, w->maximized ? work_area() : w->fs_restore);
+    }
+    damage(bar_rect());         /* hidden, or back */
+    window_damage(w);           /* the decorations went or came back */
+    winlist_changed(w, WM_CHANGE_FULLSCREEN);
+    window_activate(w);
+}
+
+bool windows_bar_hidden(void)
+{
+    for (int i = stack_count - 1; i >= 0; i--)
+        if (!stack[i]->minimized)
+            return stack[i]->fullscreen;
+    return false;
 }
 
 void window_set_title(struct window *w, const char *title)
@@ -1038,6 +1082,10 @@ void window_draw(struct gfx_surface *s, const struct window *w)
         return;
     if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
         return;                         /* nothing of it in this repaint */
+    if (w->fullscreen) {
+        draw_contents(s, w, w->frame);  /* nothing round it */
+        return;
+    }
     bool active = w == window_active();
     if (flat()) {
         draw_flat_frame(s, w, active);

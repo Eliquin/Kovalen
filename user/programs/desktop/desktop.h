@@ -254,6 +254,10 @@ struct window {
     struct gfx_rect     frame;          /* outer edge, screen coordinates  */
     struct gfx_rect     restore;        /* frame before maximize or snap   */
     bool                maximized, snapped, minimized;
+    /* WM_FULLSCREEN: no frame, the whole screen; fs_restore is the frame
+     * to go back to (maximized and snapped stay as they were). */
+    bool                fullscreen;
+    struct gfx_rect     fs_restore;
 
     /* What is shown: a buffer of the program's (shared memory). During a
      * resize, `next` is the new one until the program has drawn it. A
@@ -310,6 +314,11 @@ void window_restore(struct window *w);
 /* Move/resize to `frame` (outer). Program windows get a new buffer. */
 void window_set_frame(struct window *w, struct gfx_rect frame);
 void window_set_title(struct window *w, const char *title);
+/* WM_FULLSCREEN: the whole screen for a resizable window of a program's,
+ * or back to its frame. */
+void window_set_fullscreen(struct window *w, bool on);
+/* The topmost shown window is full screen: no panel or taskbar now. */
+bool windows_bar_hidden(void);
 /* The window under (x, y), skipping minimized ones; NULL for none. */
 struct window *window_at(int32_t x, int32_t y);
 /* The active (focused) window, or NULL. */

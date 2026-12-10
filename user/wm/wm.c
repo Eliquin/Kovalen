@@ -1085,6 +1085,20 @@ int wm_window_set_title(struct wm_window *w, const char *title)
     return err == -EAGAIN ? 0 : err;    /* a lost title is not worth failing for */
 }
 
+int wm_window_set_fullscreen(struct wm_window *w, bool on)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;                       /* the window is the screen already */
+    struct wm_fullscreen f;
+    memset(&f, 0, sizeof f);
+    f.header.type = WM_FULLSCREEN;
+    f.header.window = w->id;
+    f.on = on ? 1 : 0;
+    return port_send(wm.server, &f, sizeof f, NO_HANDLE, 0);
+}
+
 int wm_notify(const char *title, const char *body, const char *icon)
 {
     struct wm_notify n;

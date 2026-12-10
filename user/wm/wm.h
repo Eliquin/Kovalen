@@ -177,10 +177,16 @@ int wm_window_present(struct wm_window *window, const struct gfx_rect *rects, si
  * Present returns -EBUSY when it isn't. Drawing on WM_EVENT_FRAME needs no
  * check: the frame's answer comes after the flip was shown. After a
  * present the surface (the same pointer) describes the other frame,
- * which holds the picture before last, not the last one: draw all of it. Standalone the flag changes nothing (ready is always
- * true).
+ * which holds the picture before last, not the last one: draw all of
+ * it. Standalone the flag changes nothing (ready is always true).
  */
 bool wm_window_ready(struct wm_window *window);
+
+/* Full screen (protocol.h, WM_FULLSCREEN) for a WM_FLAG_RESIZABLE window,
+ * or (on = false) back to its frame. The answer is a WM_EVENT_RESIZE to
+ * the screen's size (and back). Standalone the window is the screen
+ * already: 0, nothing changes. */
+int wm_window_set_fullscreen(struct wm_window *window, bool on);
 
 /* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
 int wm_window_set_title(struct wm_window *window, const char *title);

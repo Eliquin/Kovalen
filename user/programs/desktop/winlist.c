@@ -83,6 +83,8 @@ void winlist_entry(const struct window *w, struct wm_window_entry *out)
         out->state |= WM_STATE_MINIMIZED;
     if (w->maximized)
         out->state |= WM_STATE_MAXIMIZED;
+    if (w->fullscreen)
+        out->state |= WM_STATE_FULLSCREEN;
     if (w->flags & WM_FLAG_RESIZABLE)
         out->state |= WM_STATE_RESIZABLE;
     if (w->client == NULL)
