@@ -309,10 +309,13 @@ build/kapps/tcc.kapp: $(MUSL_DIR)/bin/tcc $(TCC_HOST_DIR)/libtcc1.a $(MUSL_LIBC)
 tcc-kapp: build/kapps/tcc.kapp
 test-plain test-iommu test-one: build/kapps/tcc.kapp
 
-# On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench, minigzip and
-# sqlite3 on kovalen.iso too, the rest test-only), stripped and
+# On the test ISO (GNUmakefile: MUSL_PROGRAMS; lua, muslbench, minigzip,
+# sqlite3 and avtest on kovalen.iso too, the rest test-only), stripped and
 # hashed like every program: build/user/bin/ is where the shipping rules
 # take programs from.
 $(addprefix build/user/bin/,$(MUSL_PROGRAMS)): build/user/bin/%: $(MUSL_DIR)/bin/%
 	@mkdir -p $(dir $@)
 	@cp $< $@
+
+# FFmpeg's libraries and dav1d, and avtest (docs/MUSL.md section 8.5).
+include user/musl/ffmpeg.mk
