@@ -9,12 +9,23 @@
  * (the menu's New items are greyed). Names starting with '.' are hidden,
  * as in Files.
  *
- * THE GRID
- * The icons stand in columns from the top left of the work area (the
- * screen less the panel or the taskbar), top to bottom and then the next
- * column, sorted as Files sorts by name: folders first, then "file2"
- * before "file10". Positions are not saved - the grid is the order.
- * Icons that don't fit on the screen are not shown (Files shows them).
+ * THE GRID (places.c has the rules)
+ * The icons stand in the cells of a grid over the work area (the screen
+ * less the panel or the taskbar). Until the person puts one somewhere,
+ * they fill the columns from the top left, top to bottom and then the
+ * next column, sorted as Files sorts by name: folders first, then "file2"
+ * before "file10". An icon dragged onto the wallpaper itself (not onto a
+ * folder icon or a window) MOVES THERE - snapped to the cell under it;
+ * several selected ones keep their places to each other - and every
+ * shown icon's cell is saved by name in the person's desktop.conf
+ * ([icons]). New icons then take the free cells around the placed ones,
+ * and keep them. The wallpaper's menu has "Sort by name" (the saved
+ * places are forgotten) and "Align to grid" (the gaps close up, column
+ * by column, the order staying). A renamed icon keeps its place.
+ * More icons than cells: the bottom right cell says "N more" and opens
+ * the folder in Files. A smaller screen or work area (the other layout)
+ * puts icons whose cells are off it into free cells, without changing
+ * what is saved - until the person moves something.
  * The pictures are the ones Files uses for the same kinds (folder,
  * picture, program, file: fileops' kind_icon_name).
  *
@@ -47,12 +58,16 @@
  *
  * DRAG AND DROP (dnd.c carries it)
  * Icons are dragged off after a few pixels, to any window that takes
- * files (Files) or onto a folder icon. Dropping on the wallpaper puts
- * things into ~/Desktop, on a folder icon into that folder; copy or move
- * as fileops' drop_decide says (Windows' rules). The copy or move runs on
- * a thread of its own, so the screen never stops: a box with Cancel
- * appears when it takes more than a moment, and what went wrong is said
- * at the end, as Files says it.
+ * files (Files) or onto a folder icon; the desktop's own icons dropped on
+ * the wallpaper are moved on it (above; with Ctrl held, copied as
+ * Windows does). Files dropped on the wallpaper from elsewhere go into
+ * ~/Desktop, on a folder icon into that folder; copy or move as fileops'
+ * drop_decide says (Windows' rules). Each copy or move is a job of
+ * jobs.c: on a thread of its own, so the screen never stops, up to
+ * JOBS_AT_ONCE at a time and the rest waiting their turn - none is
+ * refused. Each has its own box with Cancel when it takes more than a
+ * moment (a waiting one says so; Cancel takes it off the list), and what
+ * went wrong is said at its end, as Files says it.
  *
  * KEEPING UP
  * Every two seconds the folder's modification time is looked at (one
@@ -108,8 +123,19 @@ static struct {
     uint32_t        drop_modifiers;
     uint32_t        drop_action;
     bool            drop_known;
+    /* Where each icon stands (places.c), in step with list.items. */
+    struct icon_cell *cells;            /* column -1: not shown (no room)  */
+    long           *order;              /* the shown ones, reading order   */
+    long            shown;              /* how many                        */
+    bool            more;               /* the last cell says "N more"     */
+    int32_t         columns, rows;      /* the grid they were placed in    */
+    /* A drag of our own icons (they may be moved on the wallpaper). */
+    bool            own_drag;
+    long            drag_index;         /* the icon pressed                */
+    char            drag_name[FILE_NAME_MAX];   /* ... its name            */
+    int32_t         drag_x, drag_y;     /* where                           */
 } icons = { .focus = -1, .anchor = -1, .press_index = -1, .last_click_index = -1,
-            .drop_index = -1 };
+            .drop_index = -1, .drag_index = -1 };
 
 /* ------------------------------------------------------------- grid -- */
 
@@ -120,38 +146,36 @@ static struct gfx_rect grid_area(void)
                          w.h - 2 * GRID_MARGIN);
 }
 
-/* Column-major: index -> (column, row) with `rows` icons per column. */
-static void grid_place(long index, long rows, long *column, long *row)
+/* How many cells fit across and down the work area (at least one). */
+static void grid_size(int32_t *columns, int32_t *rows)
 {
-    if (rows < 1)
-        rows = 1;
-    *column = index / rows;
-    *row = index % rows;
+    struct gfx_rect a = grid_area();
+    *columns = a.w / CELL_W < 1 ? 1 : a.w / CELL_W;
+    *rows = a.h / CELL_H < 1 ? 1 : a.h / CELL_H;
 }
 
-static long grid_rows(void)
+static struct gfx_rect cell_at(int32_t column, int32_t row)
 {
-    long rows = grid_area().h / CELL_H;
-    return rows < 1 ? 1 : rows;
+    struct gfx_rect a = grid_area();
+    return gfx_rect_make(a.x + column * CELL_W, a.y + row * CELL_H, CELL_W, CELL_H);
 }
 
-/* How many icons are shown (the ones that fit on the screen). */
-static long shown_count(void)
+/* Is icon `index` on the screen (in a cell)? */
+static bool is_shown(long index)
 {
-    if (!icons.available)
-        return 0;
-    long columns = grid_area().w / CELL_W;
-    long fit = (columns < 1 ? 1 : columns) * grid_rows();
-    return (long)icons.list.count < fit ? (long)icons.list.count : fit;
+    return icons.available && index >= 0 && index < (long)icons.list.count &&
+           icons.cells != NULL && icons.cells[index].column >= 0;
 }
 
 static struct gfx_rect cell_rect(long index)
 {
-    struct gfx_rect a = grid_area();
-    long column, row;
-    grid_place(index, grid_rows(), &column, &row);
-    return gfx_rect_make(a.x + (int32_t)column * CELL_W, a.y + (int32_t)row * CELL_H, CELL_W,
-                         CELL_H);
+    return cell_at(icons.cells[index].column, icons.cells[index].row);
+}
+
+/* The "N more" cell, bottom right, when not every icon fits. */
+static struct gfx_rect more_rect(void)
+{
+    return cell_at(icons.columns - 1, icons.rows - 1);
 }
 
 /* The part of a cell that is "the icon": picture and name, a little in. */
@@ -166,31 +190,33 @@ static struct gfx_rect rename_rect(long index)
     return gfx_rect_make(c.x - 12, c.y + LABEL_TOP, c.w + 24, desktop.font->line_height + 10);
 }
 
-/* All the cells in use (to repaint after a change). */
-static struct gfx_rect grid_used(long count)
+/* All of the grid (to repaint after the icons moved). */
+static struct gfx_rect grid_damage(void)
 {
-    if (count <= 0)
-        return gfx_rect_make(0, 0, 0, 0);
-    struct gfx_rect a = grid_area();
-    long rows = grid_rows(), columns = (count + rows - 1) / rows;
-    long tall = count < rows ? count : rows;
-    return gfx_rect_make(a.x - 8, a.y - 8, (int32_t)columns * CELL_W + 16,
-                         (int32_t)tall * CELL_H + 16);
+    return gfx_rect_inset(grid_area(), -GRID_MARGIN);
 }
 
 static long icon_at(int32_t x, int32_t y)
 {
-    long n = shown_count();
-    for (long i = 0; i < n; i++)
-        if (gfx_rect_contains(hit_rect(i), x, y))
-            return i;
+    for (long k = 0; k < icons.shown; k++)
+        if (gfx_rect_contains(hit_rect(icons.order[k]), x, y))
+            return icons.order[k];
     return -1;
 }
 
 static void damage_icon(long index)
 {
-    if (index >= 0 && index < shown_count())
+    if (is_shown(index))
         damage(gfx_rect_inset(cell_rect(index), 8));
+}
+
+/* Where icon `index` is in reading order (column by column), or -1. */
+static long rank_of(long index)
+{
+    for (long k = 0; k < icons.shown; k++)
+        if (icons.order[k] == index)
+            return k;
+    return -1;
 }
 
 /* --------------------------------------------------------- the folder -- */
@@ -254,13 +280,107 @@ static size_t selected_count(void)
     return n;
 }
 
+/* Every icon's name, in list order (pointers into the listing): for
+ * places_store. NULL without memory. */
+static const char **all_names(void)
+{
+    const char **names = malloc((icons.list.count + 1) * sizeof *names);
+    for (size_t i = 0; names != NULL && i < icons.list.count; i++)
+        names[i] = name_of((long)i);
+    return names;
+}
+
+/*
+ * Put the icons in their cells for the grid as it is now (places.c):
+ * saved places first, the rest around them. Once anything has a saved
+ * place, icons that have none yet are saved where they landed, so they
+ * stay there when more come (`save_new`); saved places are never
+ * changed here - an icon whose cell is off a smaller grid stands
+ * elsewhere for now and goes back when the grid is big enough again.
+ */
+static void relayout(bool save_new)
+{
+    damage(grid_damage());
+    free(icons.cells);
+    free(icons.order);
+    icons.cells = NULL;
+    icons.order = NULL;
+    icons.shown = 0;
+    icons.more = false;
+    grid_size(&icons.columns, &icons.rows);
+    size_t n = icons.list.count;
+    struct place_want *want = malloc((n + 1) * sizeof *want);
+    icons.cells = malloc((n + 1) * sizeof *icons.cells);
+    icons.order = malloc((n + 1) * sizeof *icons.order);
+    if (want == NULL || icons.cells == NULL || icons.order == NULL) {
+        free(icons.cells);
+        free(icons.order);
+        free(want);
+        icons.cells = NULL;             /* no memory: no icons for now    */
+        icons.order = NULL;
+        return;
+    }
+    bool any_saved = false;
+    for (size_t i = 0; i < n; i++) {
+        want[i].saved = places_get(desktop.settings, name_of((long)i), &want[i].column,
+                                   &want[i].row);
+        any_saved |= want[i].saved;
+    }
+    icons.shown = (long)places_arrange(want, n, icons.columns, icons.rows, icons.cells,
+                                       &icons.more);
+    /* The reading order: by cell, column by column (a map of the cells;
+     * without memory for it, name order). */
+    long cells = (long)icons.columns * icons.rows, k = 0;
+    long *map = malloc((size_t)cells * sizeof *map);
+    if (map != NULL) {
+        for (long c = 0; c < cells; c++)
+            map[c] = -1;
+        for (size_t i = 0; i < n; i++)
+            if (icons.cells[i].column >= 0)
+                map[(long)icons.cells[i].column * icons.rows + icons.cells[i].row] = (long)i;
+        for (long c = 0; c < cells; c++)
+            if (map[c] >= 0)
+                icons.order[k++] = map[c];
+        free(map);
+    } else {
+        for (size_t i = 0; i < n; i++)
+            if (icons.cells[i].column >= 0)
+                icons.order[k++] = (long)i;
+    }
+    icons.shown = k;
+    bool unsaved = false;
+    for (size_t i = 0; i < n; i++)
+        unsaved |= !want[i].saved && icons.cells[i].column >= 0;
+    free(want);
+    if (save_new && any_saved && unsaved) {
+        const char **names = all_names();
+        if (names != NULL)
+            places_store(desktop.settings, names, icons.cells, n, false);
+        free(names);
+    }
+    if (icons.focus >= 0 && !is_shown(icons.focus))
+        icons.focus = -1;
+    if (icons.anchor >= 0 && !is_shown(icons.anchor))
+        icons.anchor = -1;
+}
+
+/* Save every shown icon's cell in `cells` (the person moved some) and
+ * put them there. */
+static void store_and_relayout(const struct icon_cell *cells)
+{
+    const char **names = all_names();
+    if (names != NULL)
+        places_store(desktop.settings, names, cells, icons.list.count, true);
+    free(names);                        /* a failure: kept until the end   */
+    relayout(false);                    /* of the session, not saved       */
+}
+
 /* Read the folder again, keeping the selection, the focus and a rename
  * by name. */
 static void reload(void)
 {
     if (!icons.available)
         return;
-    long before = shown_count();
     struct listing fresh;
     memset(&fresh, 0, sizeof fresh);
     struct file_info info;
@@ -291,9 +411,11 @@ static void reload(void)
     icons.focus = focus_name[0] != '\0' ? index_of(focus_name) : -1;
     if (icons.anchor >= (long)icons.list.count)
         icons.anchor = -1;
+    /* The places: a folder that couldn't be read saves nothing. */
+    relayout(err == 0);
     if (icons.renaming) {
         icons.rename_index = index_of(icons.rename_from);
-        if (icons.rename_index < 0)
+        if (!is_shown(icons.rename_index))
             icons.renaming = icons.rename_selecting = false;   /* it went away */
     }
     if (icons.select_after[0] != '\0') {
@@ -301,16 +423,32 @@ static void reload(void)
         if (i >= 0) {
             for (size_t k = 0; k < icons.list.count; k++)
                 icons.list.items[k].selected = (long)k == i;
-            icons.focus = icons.anchor = i;
-            if (icons.rename_after && i < shown_count())
+            icons.focus = icons.anchor = is_shown(i) ? i : -1;
+            if (icons.rename_after && is_shown(i))
                 rename_open(i);
         }
         icons.select_after[0] = '\0';
         icons.rename_after = false;
     }
     icons.drop_known = false;
-    long after = shown_count();
-    damage(grid_used(before > after ? before : after));
+    if (icons.drag_index >= 0)          /* the indexes changed             */
+        icons.drag_index = index_of(icons.drag_name);
+}
+
+/* The work area changed size (a screen of another size, the other
+ * layout): the icons into the new grid. */
+static void grid_check(void)
+{
+    int32_t columns, rows;
+    grid_size(&columns, &rows);
+    if (icons.available && (columns != icons.columns || rows != icons.rows))
+        relayout(true);
+}
+
+void icons_settings_changed(void)
+{
+    if (icons.available)
+        relayout(true);
 }
 
 void icons_init(void)
@@ -319,6 +457,12 @@ void icons_init(void)
     if (!icons.available) {
         listing_free(&icons.list);
         memset(&icons.list, 0, sizeof icons.list);
+        free(icons.cells);
+        free(icons.order);
+        icons.cells = NULL;
+        icons.order = NULL;
+        icons.shown = 0;
+        icons.more = false;
         return;
     }
     reload();
@@ -330,156 +474,71 @@ bool icons_available(void)
     return icons.available;
 }
 
-/* ------------------------------------------------------- the background job -- */
+/* ------------------------------------------------------ the copies (jobs.c) -- */
 
-/*
- * A copy or move into the Desktop folder (a drop, a paste) on a thread of
- * its own: fileops' copy_tree / move_tree with their reports, never
- * overwriting (free_destination names a copy "x (2)"). What could be
- * checked beforehand was checked on the main thread (drop_problem,
- * paste_problem); the thread only copies, and stops at the next file or
- * 64 KiB when `cancel` is set (the box closed).
- */
-static struct {
-    bool              running;
-    thread_t          thread;
-    char            (*paths)[FILE_PATH_MAX];
-    size_t            count;
-    char              dest[FILE_PATH_MAX];
-    bool              move;
-    struct op_report  report;
-    volatile uint32_t cancel;
-    volatile uint32_t finished;
-    volatile uint32_t item;             /* the one being worked on          */
-    uint64_t          started;
-    uint32_t          box;              /* the progress box's window id     */
-    uint64_t          clip_sequence;    /* a paste of Cut files: clear it    */
-    bool              clip_clear;
-} job;
-
-static bool job_progress(void *context, const struct op_report *r, const char *verb,
-                         const char *current)
+/* A job finished: its box goes, and what went wrong is said (not for
+ * one called off before it started: nothing happened). */
+static void job_finish(struct desk_job *j)
 {
-    (void)context;
-    (void)r;
-    (void)verb;
-    (void)current;
-    return __atomic_load_n(&job.cancel, __ATOMIC_ACQUIRE) == 0;
-}
-
-static int job_thread(void *argument)
-{
-    (void)argument;
-    struct op_context ctx = { job_progress, NULL, 0 };
-    for (size_t i = 0; i < job.count && !job.report.cancelled; i++) {
-        __atomic_store_n(&job.item, (uint32_t)i, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&job.cancel, __ATOMIC_ACQUIRE)) {
-            job.report.cancelled = true;
-            break;
-        }
-        const char *from = job.paths[i];
-        char parent[FILE_PATH_MAX], target[FILE_PATH_MAX];
-        path_parent(from, parent);
-        struct file_info info;
-        bool is_folder = file_stat(from, &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(job.dest, path_name(from), is_folder,
-                                   strcmp(parent, job.dest) == 0, target);
-        if (err < 0) {
-            report_failure(&job.report, "find a free name for", from, err);
-            continue;
-        }
-        if (strcmp(path_name(target), path_name(from)) != 0)
-            job.report.renamed++;
-        if (job.move)
-            move_tree(from, target, &job.report, &ctx);
-        else
-            copy_tree(from, target, &job.report, &ctx);
-    }
-    __atomic_store_n(&job.finished, 1, __ATOMIC_RELEASE);
-    return 0;
-}
-
-/* Start copying (or moving) `paths` into `dest`. They were checked. */
-static void job_start(const char *const *paths, size_t count, const char *dest, bool move)
-{
-    if (job.running) {
-        message_box("Desktop", "Another copy to the desktop is still going on. Try again "
-                    "when it has finished.", "info");
-        return;
-    }
-    memset(&job, 0, sizeof job);
-    job.paths = malloc(count * FILE_PATH_MAX);
-    if (job.paths == NULL) {
-        message_box("Desktop", "There isn't enough memory to start the copy.", "info");
-        return;
-    }
-    for (size_t i = 0; i < count; i++)
-        strlcpy(job.paths[i], paths[i], FILE_PATH_MAX);
-    job.count = count;
-    strlcpy(job.dest, dest, sizeof job.dest);
-    job.move = move;
-    report_init(&job.report);
-    job.started = desktop.now;
-    if (thread_create(&job.thread, job_thread, NULL) < 0) {
-        free(job.paths);
-        job.paths = NULL;
-        message_box("Desktop", "The copy couldn't be started (no thread for it). Try again, "
-                    "or use Files.", "info");
-        return;
-    }
-    job.running = true;
-}
-
-/* The copy finished: say how it went if anything went wrong. */
-static void job_finish(void)
-{
-    thread_join(job.thread, NULL);
-    job.running = false;
-    if (job.box != 0)
-        dialog_close_id(job.box);
-    if (job.move && job.clip_clear && job.report.failures == 0 && !job.report.cancelled)
-        clipboard_clear(job.clip_sequence);
-    const struct op_report *r = &job.report;
-    if (r->failures > 0 || r->cancelled) {
+    if (j->box != 0 && j->box != UINT32_MAX)
+        dialog_close_id(j->box);
+    if (j->move && j->clip_clear && j->report.failures == 0 && !j->report.cancelled)
+        clipboard_clear(j->clip_sequence);
+    const struct op_report *r = &j->report;
+    if ((r->failures > 0 || r->cancelled) && j->started) {
         char text[400];
         size_t n = (size_t)snprintf(text, sizeof text, "%s %u of %lu items %s.",
                                     r->cancelled ? "Cancelled:" : "Not everything went:",
-                                    r->items, (unsigned long)job.count,
-                                    job.move ? "were moved" : "were copied");
+                                    r->items, (unsigned long)j->count,
+                                    j->move ? "were moved" : "were copied");
         for (int i = 0; i < REPORT_LINES && n < sizeof text; i++)
             if (r->lines[i][0] != '\0')
                 n += (size_t)snprintf(text + n, sizeof text - n, "\n\n%s", r->lines[i]);
-        message_box(job.move ? "Move" : "Copy", text, "info");
+        message_box(j->move ? "Move" : "Copy", text, "info");
     }
-    free(job.paths);
-    job.paths = NULL;
+    jobs_free(j);
     reload();
 }
 
-static void job_tick(void)
+/* What a job's box says. */
+static void job_text(const struct desk_job *j, char *text, size_t size)
 {
-    if (!job.running)
-        return;
-    if (__atomic_load_n(&job.finished, __ATOMIC_ACQUIRE)) {
-        job_finish();
+    if (j->started) {
+        uint32_t item = __atomic_load_n(&j->item, __ATOMIC_ACQUIRE);
+        snprintf(text, size, "%s %u of %lu: %s\n\nCancel stops after the file being %s.",
+                 j->move ? "Moving" : "Copying", item + 1, (unsigned long)j->count,
+                 path_name(j->paths[item < j->count ? item : 0]), j->move ? "moved" : "copied");
         return;
     }
-    char text[200];
-    uint32_t item = __atomic_load_n(&job.item, __ATOMIC_ACQUIRE);
-    snprintf(text, sizeof text, "%s %u of %lu: %s\n\nCancel stops after the file being %s.",
-             job.move ? "Moving" : "Copying", item + 1, (unsigned long)job.count,
-             path_name(job.paths[item < job.count ? item : 0]), job.move ? "moved" : "copied");
-    if (job.box == 0 && desktop.now - job.started >= JOB_BOX_MS) {
-        job.box = progress_box_open(job.move ? "Moving to the desktop" : "Copying to the desktop",
-                                    text);
-        if (job.box == 0)
-            job.box = UINT32_MAX;       /* no box: no way to cancel either */
-    } else if (job.box != 0 && job.box != UINT32_MAX) {
-        if (window_find(job.box) == NULL) {
-            __atomic_store_n(&job.cancel, 1, __ATOMIC_RELEASE);   /* closed: stop */
-            job.box = UINT32_MAX;
+    size_t ahead = jobs_waiting_before(j);
+    snprintf(text, size, "Waiting for its turn: %d copies are going on, %lu more wait before "
+             "this one.\n\nCancel takes it off the list.", JOBS_AT_ONCE, (unsigned long)ahead);
+}
+
+/* Finished jobs are handed back; each running or waiting job gets its box
+ * once it has taken JOB_BOX_MS (a waiting one too, so that it can be
+ * called off), kept up to date; closing the box (Cancel, X, Esc) cancels
+ * the job. No room for a box (too many dialogs open): asked again at the
+ * next tick. */
+static void job_tick(void)
+{
+    struct desk_job *done;
+    while ((done = jobs_poll()) != NULL)
+        job_finish(done);
+    for (struct desk_job *j = jobs_first(); j != NULL; j = j->next) {
+        if (j->box == UINT32_MAX)
+            continue;                   /* closed: it is stopping          */
+        char text[240];
+        job_text(j, text, sizeof text);
+        if (j->box == 0) {
+            if (desktop.now - j->added >= JOB_BOX_MS)
+                j->box = progress_box_open(j->move ? "Moving to the desktop"
+                                                   : "Copying to the desktop", text);
+        } else if (window_find(j->box) == NULL) {
+            jobs_cancel(j);             /* closed: stop                    */
+            j->box = UINT32_MAX;
         } else {
-            progress_box_update(job.box, text);
+            progress_box_update(j->box, text);
         }
     }
 }
@@ -488,7 +547,8 @@ uint64_t icons_tick(void)
 {
     job_tick();
     if (!icons.available)
-        return UINT64_MAX;
+        return jobs_busy() ? JOB_POLL_MS : UINT64_MAX;
+    grid_check();
     if (desktop.now >= icons.next_poll) {
         icons.next_poll = desktop.now + POLL_MS;
         struct file_info info;
@@ -502,7 +562,7 @@ uint64_t icons_tick(void)
             reload();
     }
     uint64_t wait = icons.next_poll - desktop.now;
-    if (job.running && wait > JOB_POLL_MS)
+    if (jobs_busy() && wait > JOB_POLL_MS)
         wait = JOB_POLL_MS;
     return wait;
 }
@@ -547,10 +607,43 @@ static void draw_rename(struct gfx_surface *s, long index)
     look_edit_draw(s, r, &icons.box, NULL, LOOK_FOCUS);
 }
 
+/* "N more": the icons that don't fit, said in the last cell; a click
+ * there opens the folder in Files. */
+static void draw_more(struct gfx_surface *s)
+{
+    struct gfx_rect cell = more_rect();
+    if (!gfx_rect_overlaps(gfx_rect_inset(cell, 8), s->clip))
+        return;
+    const struct icon *picture = icon_get("folder");
+    gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
+              gfx_surface_rect(&picture->large), 0xA0);
+    char lines[2][40];
+    snprintf(lines[0], sizeof lines[0], "%ld more",
+             (long)icons.list.count - icons.shown);
+    strlcpy(lines[1], "open in Files", sizeof lines[1]);
+    int32_t y = cell.y + LABEL_TOP;
+    for (int i = 0; i < 2; i++, y += desktop.font->line_height) {
+        int32_t w = gfx_text_width(desktop.font, lines[i]);
+        int32_t x = cell.x + (CELL_W - w) / 2;
+        gfx_draw_text(s, desktop.font, x + 1, y + 1, lines[i], gfx_rgba(0, 0, 0, 0xC0));
+        gfx_draw_text(s, desktop.font, x, y, lines[i], TEXT_LIGHT);
+    }
+}
+
+static void open_in_files(void)
+{
+    const char *argv[] = { "files", icons.folder };
+    if (program_launch_argv("files", argv, 2) < 0)
+        message_box("Desktop", "Files couldn't be opened.", "info");
+}
+
 void icons_draw(struct gfx_surface *s)
 {
-    long n = shown_count();
-    for (long i = 0; i < n; i++) {
+    grid_check();                       /* the layout may have just changed */
+    if (icons.more)
+        draw_more(s);
+    for (long k = 0; k < icons.shown; k++) {
+        long i = icons.order[k];
         struct gfx_rect cell = cell_rect(i);
         if (!gfx_rect_overlaps(gfx_rect_inset(cell, 8), s->clip))
             continue;
@@ -569,7 +662,7 @@ void icons_draw(struct gfx_surface *s)
             draw_label(s, i, cell);
     }
     /* The rename box last: it is wider than its cell, over the next ones. */
-    if (icons.renaming && icons.rename_index >= 0 && icons.rename_index < n &&
+    if (icons.renaming && is_shown(icons.rename_index) &&
         gfx_rect_overlaps(rename_rect(icons.rename_index), s->clip))
         draw_rename(s, icons.rename_index);
     if (!gfx_rect_empty(icons.band)) {
@@ -594,18 +687,28 @@ static void select_only(long index)
     damage_icon(index);
 }
 
+/* Select the icons from `from` to `to` in reading order (column by
+ * column, as they stand). */
 static void select_range(long from, long to, bool add)
 {
-    if (from < 0)
-        from = to;
-    long lo = from < to ? from : to, hi = from < to ? to : from;
+    long a = rank_of(from < 0 ? to : from), b = rank_of(to);
+    bool *in = calloc(icons.list.count + 1, sizeof *in);
+    if (b < 0 || in == NULL) {
+        free(in);
+        return;
+    }
+    if (a < 0)
+        a = b;
+    for (long k = a < b ? a : b; k <= (a < b ? b : a); k++)
+        in[icons.order[k]] = true;
     for (long i = 0; i < (long)icons.list.count; i++) {
-        bool on = (i >= lo && i <= hi) || (add && icons.list.items[i].selected);
+        bool on = in[i] || (add && icons.list.items[i].selected);
         if (icons.list.items[i].selected != on) {
             icons.list.items[i].selected = on;
             damage_icon(i);
         }
     }
+    free(in);
     damage_icon(icons.focus);
     icons.focus = to;
     damage_icon(to);
@@ -741,7 +844,7 @@ static bool same_letters(const char *a, const char *b)
 
 static void rename_start(long index)
 {
-    if (index < 0 || index >= shown_count())
+    if (!is_shown(index))
         return;
     rename_open(index);
     damage(gfx_rect_inset(rename_rect(index), 8));
@@ -800,6 +903,7 @@ static bool rename_commit(void)
     }
     rename_stop();
     if (changes) {
+        places_rename(desktop.settings, icons.rename_from, name);   /* it stays put */
         strlcpy(icons.select_after, name, sizeof icons.select_after);
         reload();
     }
@@ -882,16 +986,23 @@ bool icons_can_paste(void)
 }
 
 /* Check `paths` for a copy (or move) into `dest` on this thread, then
- * start it on the job's. Refusals are said at once. */
-static void transfer(const char *const *paths, size_t count, const char *dest, bool move,
-                     const char *what)
+ * make it a job (jobs.c: it starts at once, or waits its turn). Refusals
+ * are said at once. The job, or NULL. */
+static struct desk_job *transfer(const char *const *paths, size_t count, const char *dest,
+                                 bool move, const char *what)
 {
     char why[REPORT_LINE_MAX];
     if (drop_problem(paths, count, dest, move ? DROP_MOVE : DROP_COPY, why, sizeof why) != NULL) {
         message_box(what, why, "info");
-        return;
+        return NULL;
     }
-    job_start(paths, count, dest, move);
+    struct desk_job *j = jobs_add(paths, count, dest, move);
+    if (j == NULL) {
+        message_box(what, "There isn't enough memory to start the copy.", "info");
+        return NULL;
+    }
+    j->added = desktop.now;
+    return j;
 }
 
 void icons_paste(void)
@@ -901,10 +1012,11 @@ void icons_paste(void)
     struct clipboard_files f;
     if (clipboard_get_files(&f) < 0 || f.count == 0)
         return;
-    transfer((const char *const *)f.paths, f.count, icons.folder, f.cut, "Paste");
-    if (job.running && f.cut) {
-        job.clip_clear = true;          /* moved: off the clipboard after */
-        job.clip_sequence = f.sequence;
+    struct desk_job *j = transfer((const char *const *)f.paths, f.count, icons.folder, f.cut,
+                                  "Paste");
+    if (j != NULL && f.cut) {
+        j->clip_clear = true;           /* moved: off the clipboard after */
+        j->clip_sequence = f.sequence;
     }
     clipboard_files_free(&f);
 }
@@ -967,7 +1079,8 @@ static void start_drag(void)
     if (list != NULL) {
         for (size_t i = 0; i < count; i++)
             list[i] = paths[i];
-        dnd_start_internal(list, count, DROP_COPY | DROP_MOVE);
+        /* Ours: dropped on the wallpaper, the icons move there. */
+        icons.own_drag = dnd_start_internal(list, count, DROP_COPY | DROP_MOVE);
         free(list);
     }
     free(paths);
@@ -982,8 +1095,8 @@ static void band_update(int32_t x, int32_t y)
     int32_t y1 = icons.press_y > y ? icons.press_y : y;
     icons.band = gfx_rect_make(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
     damage(gfx_rect_inset(icons.band, 2));
-    long n = shown_count();
-    for (long i = 0; i < n; i++) {
+    for (long k = 0; k < icons.shown; k++) {
+        long i = icons.order[k];
         struct gfx_rect c = cell_rect(i);
         struct gfx_rect body = gfx_rect_make(c.x + 10, c.y + 4, CELL_W - 20, CELL_H - 12);
         bool on = gfx_rect_overlaps(body, icons.band) ||
@@ -1035,6 +1148,10 @@ bool icons_pointer(const struct input_event *e)
             release_grab();
             if (!icons.list.items[index].selected)
                 select_only(index);
+            icons.drag_index = index;   /* where a move on the wallpaper  */
+            strlcpy(icons.drag_name, name_of(index), sizeof icons.drag_name);
+            icons.drag_x = icons.press_x;   /* is measured from            */
+            icons.drag_y = icons.press_y;
             start_drag();               /* dnd.c has the pointer from now on */
             return true;
         }
@@ -1065,6 +1182,10 @@ bool icons_pointer(const struct input_event *e)
                 return true;            /* a click elsewhere keeps the name */
         }
         windows_focus_desktop();
+        if (index < 0 && icons.more && gfx_rect_contains(more_rect(), e->x, e->y)) {
+            open_in_files();            /* "N more": they are all there    */
+            return true;
+        }
         icons.grabbing = true;
         icons.press_index = index;
         icons.press_x = e->x;
@@ -1129,17 +1250,35 @@ bool icons_pointer(const struct input_event *e)
     return false;
 }
 
-/* Move the focus with an arrow: up/down within a column, left/right a
- * column over. */
+/* The icon an arrow goes to from `from`: the nearest one that way
+ * (dc, dr: one of them -1 or 1), straight on counting more than to the
+ * side; `from` itself when there is none. With no focus, the first. */
+static long icon_toward(long from, int dc, int dr)
+{
+    if (!is_shown(from))
+        return icons.shown > 0 ? icons.order[0] : -1;
+    long best = from, best_score = 0;
+    for (long k = 0; k < icons.shown; k++) {
+        long i = icons.order[k];
+        long ddc = icons.cells[i].column - icons.cells[from].column;
+        long ddr = icons.cells[i].row - icons.cells[from].row;
+        long along = dc != 0 ? ddc * dc : ddr * dr, across = dc != 0 ? ddr : ddc;
+        if (along <= 0)
+            continue;
+        long score = along * along + 4 * across * across;
+        if (best == from || score < best_score) {
+            best = i;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/* Move the focus to icon `to` (Shift: select up to it). */
 static void move_focus(long to, bool extend)
 {
-    long n = shown_count();
-    if (n == 0)
+    if (!is_shown(to))
         return;
-    if (to < 0)
-        to = 0;
-    if (to >= n)
-        to = n - 1;
     if (extend) {
         select_range(icons.anchor < 0 ? to : icons.anchor, to, false);
     } else {
@@ -1160,12 +1299,14 @@ bool icons_key(const struct input_event *e)
     bool ctrl = (e->modifiers & MOD_CTRL) != 0;
     bool shift = (e->modifiers & MOD_SHIFT) != 0;
     bool alt = (e->modifiers & MOD_ALT) != 0;
-    long focus = icons.focus, rows = grid_rows();
+    long focus = icons.focus;
+    long first = icons.shown > 0 ? icons.order[0] : -1;
+    long last = icons.shown > 0 ? icons.order[icons.shown - 1] : -1;
     if (ctrl && !alt) {
         switch (e->key) {
         case KEY_A:
-            select_range(0, shown_count() - 1, false);
-            return shown_count() > 0;
+            select_range(first, last, false);
+            return icons.shown > 0;
         case KEY_C: clipboard_set(false); return true;
         case KEY_X: clipboard_set(true); return true;
         case KEY_V: icons_paste(); return true;
@@ -1187,12 +1328,12 @@ bool icons_key(const struct input_event *e)
     case KEY_DELETE:
         trash_selected();
         return true;
-    case KEY_UP:    move_focus(focus < 0 ? 0 : focus - 1, shift); return true;
-    case KEY_DOWN:  move_focus(focus < 0 ? 0 : focus + 1, shift); return true;
-    case KEY_LEFT:  move_focus(focus < 0 ? 0 : focus - rows, shift); return true;
-    case KEY_RIGHT: move_focus(focus < 0 ? 0 : focus + rows, shift); return true;
-    case KEY_HOME:  move_focus(0, shift); return true;
-    case KEY_END:   move_focus(shown_count() - 1, shift); return true;
+    case KEY_UP:    move_focus(icon_toward(focus, 0, -1), shift); return true;
+    case KEY_DOWN:  move_focus(icon_toward(focus, 0, 1), shift); return true;
+    case KEY_LEFT:  move_focus(icon_toward(focus, -1, 0), shift); return true;
+    case KEY_RIGHT: move_focus(icon_toward(focus, 1, 0), shift); return true;
+    case KEY_HOME:  move_focus(first, shift); return true;
+    case KEY_END:   move_focus(last, shift); return true;
     default:        return false;
     }
 }
@@ -1226,16 +1367,57 @@ static void drop_highlight(long index)
     damage_icon(index);
 }
 
+/* Is a drag of our own icons, with these keys, over the wallpaper (no
+ * folder icon: index -1) a move of the icons on it? Ctrl makes it a copy,
+ * as in Windows. */
+static bool is_reposition(long index, uint32_t modifiers)
+{
+    return icons.own_drag && index < 0 && !(modifiers & MOD_CTRL) && is_shown(icons.drag_index);
+}
+
+/* The icons dropped at (x, y): the one pressed goes to the cell under
+ * where it was dropped (the grab's offset kept: where its picture was),
+ * the other selected ones keep their places to it, snapped to the grid
+ * (places_move); every shown icon's cell is then saved. */
+static void reposition(int32_t x, int32_t y)
+{
+    long first = icons.drag_index;
+    size_t n = icons.list.count;
+    struct gfx_rect a = grid_area(), from = cell_rect(first);
+    int32_t left = from.x + (x - icons.drag_x) - a.x + CELL_W / 2;
+    int32_t top = from.y + (y - icons.drag_y) - a.y + CELL_H / 2;
+    int32_t column = left < 0 ? 0 : left / CELL_W, row = top < 0 ? 0 : top / CELL_H;
+    if (column >= icons.columns)
+        column = icons.columns - 1;
+    if (row >= icons.rows)
+        row = icons.rows - 1;
+    struct icon_cell *cells = malloc((n + 1) * sizeof *cells);
+    bool *moving = calloc(n + 1, sizeof *moving);
+    if (cells != NULL && moving != NULL) {
+        memcpy(cells, icons.cells, n * sizeof *cells);
+        for (size_t i = 0; i < n; i++)
+            moving[i] = icons.list.items[i].selected && cells[i].column >= 0;
+        moving[first] = true;
+        if (places_move(cells, n, moving, (size_t)first, column - cells[first].column,
+                        row - cells[first].row, icons.columns, icons.rows, icons.more))
+            store_and_relayout(cells);
+    }
+    free(cells);
+    free(moving);
+}
+
 uint32_t icons_drag_over(const char *const *paths, size_t count, int32_t x, int32_t y,
                          uint32_t modifiers, uint32_t allowed)
 {
-    if (!icons.available || job.running) {
+    if (!icons.available) {
         drop_highlight(-1);
         return 0;
     }
     char dest[FILE_PATH_MAX];
     long index = drop_target(paths, count, x, y, dest);
     drop_highlight(index);
+    if (is_reposition(index, modifiers))
+        return allowed & DROP_MOVE;     /* "Move": the icons, on the wallpaper */
     /* The decision stats the files: only again when something changed. */
     if (icons.drop_known && strcmp(dest, icons.drop_dest) == 0 &&
         modifiers == icons.drop_modifiers)
@@ -1259,7 +1441,11 @@ void icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y, ui
     if (!icons.available || (action != DROP_COPY && action != DROP_MOVE))
         return;
     char dest[FILE_PATH_MAX];
-    drop_target(paths, count, x, y, dest);
+    long index = drop_target(paths, count, x, y, dest);
+    if (action == DROP_MOVE && is_reposition(index, 0)) {   /* (Ctrl: a copy) */
+        reposition(x, y);               /* no file moves: the icons do     */
+        return;
+    }
     /* Checked again now: things may have changed since the last move. */
     transfer(paths, count, dest, action == DROP_MOVE, action == DROP_MOVE ? "Move" : "Copy");
 }
@@ -1269,25 +1455,56 @@ void icons_drag_done(bool dropped, uint32_t action)
     /* Moved away from here (or copied onto a folder icon here): read the
      * folder now rather than at the next look. */
     (void)action;
+    icons.own_drag = false;
+    icons.drag_index = -1;
     if (dropped)
         reload();
+}
+
+void icons_sort_by_name(void)
+{
+    if (!icons.available)
+        return;
+    places_forget(desktop.settings);
+    relayout(false);
+}
+
+void icons_align(void)
+{
+    if (!icons.available || icons.cells == NULL)
+        return;
+    size_t n = icons.list.count;
+    struct icon_cell *cells = malloc((n + 1) * sizeof *cells);
+    if (cells == NULL)
+        return;
+    memcpy(cells, icons.cells, n * sizeof *cells);
+    places_align(cells, n, icons.columns, icons.rows);
+    store_and_relayout(cells);
+    free(cells);
 }
 
 /* ------------------------------------------------------- the self-test -- */
 
 static int checks, failures;
 
-#define CHECK(condition, ...)                                                \
-    do {                                                                     \
-        checks++;                                                            \
-        if (!(condition)) {                                                  \
-            failures++;                                                      \
-            printf("desktop selftest: FAILED line %d: %s\n    ", __LINE__,   \
-                   #condition);                                              \
-            printf(__VA_ARGS__);                                             \
-            printf("\n");                                                    \
-        }                                                                    \
-    } while (0)
+void selftest_result(bool ok, const char *file, int line, const char *condition,
+                     const char *format, ...)
+{
+    checks++;
+    if (ok)
+        return;
+    failures++;
+    const char *slash = strrchr(file, '/');
+    printf("desktop selftest: FAILED %s line %d: %s\n    ", slash != NULL ? slash + 1 : file,
+           line, condition);
+    va_list args;
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    printf("\n");
+}
+
+#define CHECK SELFTEST_CHECK
 
 static bool exists(const char *dir, const char *name, uint32_t type)
 {
@@ -1464,17 +1681,6 @@ static void selftest_basics(const char *root)
     CHECK(create_new_item(root, true, out) == 0 &&
           strcmp(path_name(out), "New folder (5)") == 0, "past a file: %s", out);
 
-    /* The grid: column-major, rows per column. */
-    long column, row;
-    grid_place(0, 5, &column, &row);
-    CHECK(column == 0 && row == 0, "first icon top left");
-    grid_place(4, 5, &column, &row);
-    CHECK(column == 0 && row == 4, "fifth at the bottom of column 0");
-    grid_place(5, 5, &column, &row);
-    CHECK(column == 1 && row == 0, "sixth starts column 1");
-    grid_place(7, 0, &column, &row);
-    CHECK(column == 7 && row == 0, "no room: one row");
-
     /* Drops, as the wallpaper decides them: same volume moves, Ctrl
      * copies, Shift moves, a folder never into itself. */
     char folder[FILE_PATH_MAX], inner[FILE_PATH_MAX], file[FILE_PATH_MAX];
@@ -1590,27 +1796,36 @@ static void selftest_look_edit(void)
 /*
  * `desktop --selftest`: what the icons do, without a screen, in
  * /tmp/desktop-selftest-PID (removed at the end, also after failures):
- * New folder / New text file naming with collisions, the grid's order,
- * where a drop goes and what it does (fileops' rules, as the desktop
- * asks them), a drop on the Trash (always a move; what is refused), and
- * the rename box (200- and 255-byte names, the stem selected, Shift and
- * mouse selection, renames on disk) and the shared field's other uses
- * (look/edit.h: a static field, a path-long buffer, ASCII-only and
- * password fields). With `only` "trash-rename", just the last three
- * (src/proc/desktop_dnd_test.c runs that on its own too).
- * Prints one line per failure; the exit code is the number of failed
- * checks (capped at 100).
+ * New folder / New text file naming with collisions, where a drop goes
+ * and what it does (fileops' rules, as the desktop asks them), a drop on
+ * the Trash (always a move; what is refused), the rename box (200- and
+ * 255-byte names, the stem selected, Shift and mouse selection, renames
+ * on disk) and the shared field's other uses (look/edit.h), the grid's places (selftest.c: saved places, collisions,
+ * moves, a smaller grid, "N more", desktop.conf written and read back)
+ * and the copy queue (selftest.c: four at once, the rest waiting, Cancel,
+ * the order they start and end in). `only` runs one part:
+ * "trash-rename" (the Trash and the rename box), "places" or "jobs"
+ * (src/proc/desktop_dnd_test.c runs them on their own too). Prints one
+ * line per failure; the exit code is the number of failed checks (capped
+ * at 100).
  */
 int icons_selftest(const char *only)
 {
     char root[FILE_PATH_MAX];
     snprintf(root, sizeof root, "/tmp/desktop-selftest-%lld", (long long)getpid());
     CHECK(dir_create(root) == 0, "made %s", root);
-    if (only == NULL)
+    bool all = only == NULL;
+    if (all)
         selftest_basics(root);
-    selftest_trash_drop(root);
-    selftest_rename_box(root);
-    selftest_look_edit();
+    if (all || strcmp(only, "trash-rename") == 0) {
+        selftest_trash_drop(root);
+        selftest_rename_box(root);
+        selftest_look_edit();
+    }
+    if (all || strcmp(only, "places") == 0)
+        places_selftest(root);
+    if (all || strcmp(only, "jobs") == 0)
+        jobs_selftest(root);
 
     /* Cleaning up, whatever happened. */
     struct op_report r;

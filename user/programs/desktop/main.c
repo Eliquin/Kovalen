@@ -470,9 +470,9 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
 }
 
 /* The menu of the empty desktop. Indexes into its items, below. */
-enum { DM_NEW_FOLDER, DM_NEW_TEXT, DM_PASTE, DM_SEPARATOR0, DM_FILES, DM_TERMINAL, DM_TASKMGR,
-       DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH, DM_SEPARATOR2, DM_PROPERTIES,
-       DM_ABOUT, DM_COUNT };
+enum { DM_NEW_FOLDER, DM_NEW_TEXT, DM_PASTE, DM_SEPARATOR_ICONS, DM_SORT_NAME, DM_ALIGN,
+       DM_SEPARATOR0, DM_FILES, DM_TERMINAL, DM_TASKMGR, DM_RUN, DM_SEPARATOR1,
+       DM_SHOW_DESKTOP, DM_REFRESH, DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
 
 /* The catalog entry that starts `program`, or -1. */
 static int app_for_program(const char *program)
@@ -491,6 +491,8 @@ static void desktop_menu_chosen(int index, void *context)
     case DM_NEW_FOLDER:   icons_new_item(true); break;
     case DM_NEW_TEXT:     icons_new_item(false); break;
     case DM_PASTE:        icons_paste(); break;
+    case DM_SORT_NAME:    icons_sort_by_name(); break;
+    case DM_ALIGN:        icons_align(); break;
     case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
     case DM_TERMINAL:     app_launch(app_for_program("terminal"), NULL); break;
     case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
@@ -581,6 +583,9 @@ static void on_pointer(const struct input_event *e)
                 [DM_NEW_FOLDER]   = { "New folder", !icons, false },
                 [DM_NEW_TEXT]     = { "New text file", !icons, false },
                 [DM_PASTE]        = { "Paste", !icons || !icons_can_paste(), false },
+                [DM_SEPARATOR_ICONS] = { NULL, false, false },
+                [DM_SORT_NAME]    = { "Sort by name", !icons, false },
+                [DM_ALIGN]        = { "Align to grid", !icons, false },
                 [DM_SEPARATOR0]   = { NULL, false, false },
                 [DM_FILES]        = { "Open Files", false, true },
                 [DM_TERMINAL]     = { "Open terminal", false, false },
@@ -977,13 +982,16 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--stats") == 0) {
             stats = true;
         } else if (strcmp(argv[i], "--selftest") == 0 && argc == 2) {
-            /* The icons' rules (names, the grid, drops, the Trash, the
-             * rename box) in /tmp, without a screen: for
+            /* The icons' rules (names, drops, the Trash, the rename box,
+             * the grid's places, the copy queue) in /tmp, without a
+             * screen: for
              * src/proc/desktop_dnd_test.c. */
             return icons_selftest(NULL);
         } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
-                   strcmp(argv[2], "trash-rename") == 0) {
-            /* Just a drop on the Trash and the rename box. */
+                   (strcmp(argv[2], "trash-rename") == 0 || strcmp(argv[2], "places") == 0 ||
+                    strcmp(argv[2], "jobs") == 0)) {
+            /* One part: a drop on the Trash and the rename box, the
+             * icons' places, or the copy queue. */
             return icons_selftest(argv[2]);
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
@@ -1002,9 +1010,10 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --selftest [trash-rename]\n"
+                   "       desktop --selftest [trash-rename | places | jobs]\n"
                    "                         check the desktop icons' rules in /tmp (or only\n"
-                   "                         a drop on the Trash and the rename box)\n"
+                   "                         a drop on the Trash and the rename box, the\n"
+                   "                         icons' places, or the copy queue)\n"
                    "       desktop --run-startup [--measure MS]\n"
                    "                         start the startup apps now (and measure their\n"
                    "                         impact over MS milliseconds), then exit\n");
@@ -1068,6 +1077,7 @@ int main(int argc, char **argv)
                 prefs_load();
                 battery_settings_changed();
                 panel_settings_changed();
+                icons_settings_changed();   /* the saved places ([icons]) */
             }
             next_settings = desktop.now + SETTINGS_MS;
         }

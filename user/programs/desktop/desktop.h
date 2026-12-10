@@ -69,6 +69,7 @@
 #include "settings.h"
 #include "clipboard.h"
 #include "wm/cursor.h"
+#include "fileops/fileops.h"      /* struct op_report (jobs.c) */
 
 /* ------------------------------------------------------------ sizes -- */
 
@@ -381,7 +382,8 @@ void dnd_client_gone(struct client *c);
 
 /*
  * The icons on the wallpaper: the person's Desktop folder (~/Desktop,
- * made when missing), in a grid from the top left, as Files shows them.
+ * made when missing), in a grid from the top left, as Files shows them,
+ * or where the person put them (places.c keeps their cells).
  * They are selected, opened, renamed, deleted (to the Trash) and created
  * here; files are dragged off them and dropped on them (dnd.c).
  */
@@ -411,10 +413,116 @@ void     icons_drag_leave(void);
 void     icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y,
                     uint32_t action);
 void     icons_drag_done(bool dropped, uint32_t action);
-/* `desktop --selftest [trash-rename]`: the icons' rules in a folder of
- * /tmp (`only` NULL: all of them; "trash-rename": a drop on the Trash and
- * the rename box). */
+/* The wallpaper's menu: "Sort by name" (the saved places are forgotten)
+ * and "Align to grid" (the gaps close up, the order stays). */
+void     icons_sort_by_name(void);
+void     icons_align(void);
+/* desktop.conf was changed by someone else: the saved places again. */
+void     icons_settings_changed(void);
+/* `desktop --selftest [trash-rename | places | jobs]`: the icons' rules
+ * in a folder of /tmp (`only` NULL: all of them; "trash-rename": a drop
+ * on the Trash and the rename box; "places": the grid and its saved
+ * places; "jobs": the copy queue). */
 int      icons_selftest(const char *only);
+/* The self-test's checks, counted in icons.c (for places.c and jobs.c
+ * too): a line saying what failed, and where. */
+void     selftest_result(bool ok, const char *file, int line, const char *condition,
+                         const char *format, ...) __attribute__((format(printf, 5, 6)));
+#define SELFTEST_CHECK(condition, ...) \
+    selftest_result((condition), __FILE__, __LINE__, #condition, __VA_ARGS__)
+/* The parts in selftest.c, in folder `root`: the grid's places (places.c)
+ * and the copy queue (jobs.c). */
+void     places_selftest(const char *root);
+void     jobs_selftest(const char *root);
+
+/* --------------------------------------------------------- places.c -- */
+
+/*
+ * Where the icons stand (K260): cells of a grid, `columns` x `rows`,
+ * numbered column by column from the top left; saved per name in
+ * desktop.conf's [icons]. See places.c.
+ */
+struct icon_cell {
+    int16_t column, row;                /* -1: not shown (no room)         */
+};
+struct place_want {
+    bool    saved;                      /* a saved place, at:              */
+    int32_t column, row;
+};
+#define PLACE_KEY_SIZE 18               /* "p" + 16 hex digits + '\0'      */
+/* Put `count` icons (in name order) into the grid: saved places first
+ * (on the grid and free), the rest in the free cells in reading order.
+ * More icons than cells: *more is set, the last cell is kept for "N
+ * more", and the icons left over get -1. Returns how many are shown. */
+size_t places_arrange(const struct place_want *want, size_t count, int32_t columns,
+                      int32_t rows, struct icon_cell *out, bool *more);
+/* Move the icons marked `moving` by (dc, dr) cells: `first` (the one
+ * pressed) exactly there if it can, each of the others to the same
+ * offset, or the nearest free cell where that is off the grid or taken.
+ * The others stay. False if nothing moved (no offset, no memory). */
+bool   places_move(struct icon_cell *cells, size_t count, const bool *moving, size_t first,
+                   int32_t dc, int32_t dr, int32_t columns, int32_t rows, bool more);
+/* Close the gaps: the shown icons, in reading order of their cells, into
+ * the first cells. */
+void   places_align(struct icon_cell *cells, size_t count, int32_t columns, int32_t rows);
+/* The saved place of `name`, if there is one. */
+bool   places_get(struct settings *s, const char *name, int32_t *column, int32_t *row);
+/* Save the shown icons' cells (`all`: every one, and entries of names not
+ * in `names` go; else only names with no entry yet) and save the file.
+ * At most PLACES_MAX entries are kept. 0 or the save's error. */
+int    places_store(struct settings *s, const char *const *names,
+                    const struct icon_cell *cells, size_t count, bool all);
+/* A renamed icon keeps its place. */
+int    places_rename(struct settings *s, const char *from, const char *to);
+/* Forget every saved place. */
+int    places_forget(struct settings *s);
+/* How many places are saved. */
+size_t places_count(struct settings *s);
+
+/* ----------------------------------------------------------- jobs.c -- */
+
+/*
+ * Copies and moves into the desktop (K261): each on its own thread, up to
+ * JOBS_AT_ONCE at a time, the rest waiting in order. icons.c shows each
+ * one's progress box. See jobs.c.
+ */
+#define JOBS_AT_ONCE 4
+struct desk_job {
+    struct desk_job  *next;
+    uint32_t          id;
+    bool              started;          /* has (had) a worker              */
+    thread_t          thread;
+    char            (*paths)[FILE_PATH_MAX];
+    size_t            count;
+    char              dest[FILE_PATH_MAX];
+    bool              move;
+    struct op_report  report;
+    volatile uint32_t cancel;           /* main thread -> worker           */
+    volatile uint32_t finished;         /* worker -> main thread           */
+    volatile uint32_t item;             /* the one being worked on         */
+    unsigned          start_order, end_order;  /* 1, 2...: the self-test   */
+    /* icons.c's: */
+    uint64_t          added;            /* uptime when it came             */
+    uint32_t          box;              /* its progress box, 0: none (yet) */
+    uint64_t          clip_sequence;    /* a paste of Cut files: clear it  */
+    bool              clip_clear;
+};
+/* A new job (copied lists): started at once if fewer than JOBS_AT_ONCE
+ * run, else queued. NULL only without memory. */
+struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move);
+/* Stop it: a waiting one at once, a running one at its next file. */
+void   jobs_cancel(struct desk_job *j);
+/* A finished job (once each; NULL: none now), its worker joined; free it
+ * with jobs_free. Also gives waiting jobs the workers that came free. */
+struct desk_job *jobs_poll(void);
+void   jobs_free(struct desk_job *j);
+/* The jobs not yet handed back, in order (->next), and whether any. */
+struct desk_job *jobs_first(void);
+bool   jobs_busy(void);
+/* How many waiting jobs are ahead of `j`. */
+size_t jobs_waiting_before(const struct desk_job *j);
+/* The self-test: workers wait before their first file while held. */
+void   jobs_hold(bool hold);
 
 /* --------------------------------------------------------- the screen -- */
 

@@ -29,6 +29,9 @@
 #include "proc/process.h"
 #include "proc/port.h"
 #include "proc/programs.h"
+#include "proc/cred.h"
+#include "session/homes.h"
+#include "mm/kheap.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "drivers/screen.h"
@@ -130,6 +133,38 @@ KTEST(desktop_icons_selftest_passes)
 KTEST(desktop_trash_drop_and_rename_box_rules_hold)
 {
     const char *argv[] = { "desktop", "--selftest", "trash-rename" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+    KCHECK(!folder_has_prefix("/tmp", "desktop-selftest-"));
+}
+
+/*
+ * The icons' places (K260), without a screen: `desktop --selftest
+ * places` - the grid sorted with nothing saved, saved places first and
+ * the rest around them, two names on one cell, cells off a smaller grid
+ * (placed elsewhere, still saved), "N more" when they don't all fit,
+ * moving one and several icons, Align, and desktop.conf's [icons]
+ * written and read back (odd names, pruning, rename, forget, the limit).
+ */
+KTEST(desktop_icon_places_are_arranged_and_saved)
+{
+    const char *argv[] = { "desktop", "--selftest", "places" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+    KCHECK(!folder_has_prefix("/tmp", "desktop-selftest-"));
+}
+
+/*
+ * Copies into the desktop (K261): `desktop --selftest jobs` - six at
+ * once: four run, two wait; one called off while waiting, one while
+ * running; the fifth starts only when one of the four has ended; each is
+ * handed back once; a taken name gets "(2)"; a move.
+ */
+KTEST(desktop_copies_run_four_at_once_and_the_rest_wait)
+{
+    const char *argv[] = { "desktop", "--selftest", "jobs" };
     struct process *p = NULL;
     KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
     KCHECK_EQ(finish(p, 60000), 0);
@@ -311,5 +346,158 @@ KTEST(desktop_drags_files_between_windows)
     KCHECK_EQ(source_code, 0);
     KCHECK_EQ(raw_result, 0);
     KCHECK_EQ(target_code, 0);
+    KCHECK(!screen_console_detached());
+}
+
+/* ------------------------------------------- icons moved on the wallpaper -- */
+
+#define PLACES_CONF "/config/desktop.conf"
+
+/* Does `path`'s text contain `part`, within `ms`? */
+static bool text_appears(const char *path, const char *part, uint64_t ms)
+{
+    for (uint64_t waited = 0;; waited += 100) {
+        void *data;
+        size_t size;
+        bool found = false;
+        if (vfs_read_whole(path, 64 * 1024, &data, &size) == 0) {
+            char *text = kmalloc(size + 1);
+            if (text != NULL) {
+                memcpy(text, data, size);
+                text[size] = '\0';
+                found = strstr(text, part) != NULL;
+                kfree(text);
+            }
+            kfree(data);
+        }
+        if (found || waited >= ms)
+            return found;
+        thread_sleep_ms(100);
+    }
+}
+
+static void put_text(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+        vfs_write(f, text, strlen(text));
+        vfs_close(f);
+    }
+    vfs_chown(path, UID_USER, GID_USERS);
+}
+
+/* The middle of grid cell (column, row) on the screen: the Pantheon
+ * layout's work area starts under its 28-pixel panel; the grid 10 pixels
+ * in, cells of 86 x 92 (icons.c). */
+static int32_t cell_x(int column)
+{
+    return 10 + column * 86 + 43;
+}
+
+static int32_t cell_y(int row)
+{
+    return 28 + 10 + row * 92 + 46;
+}
+
+/*
+ * K260 on a real desktop, as ktuser (a home, a Desktop folder, their own
+ * /config): two files in ~/Desktop stand sorted at (0,0) and (0,1). The
+ * first is dragged with this test's pointer to cell (3,1) and let go on
+ * the wallpaper: it is NOT moved as a file (it is still in ~/Desktop),
+ * and desktop.conf's [icons] now holds both icons' cells, the dragged
+ * one where it was dropped. Then a third file is made and the second icon
+ * moved a cell down: the new icon takes the first free cell, (0,0), and
+ * is saved there too. (The rules themselves are checked
+ * by `desktop --selftest places`.)
+ */
+KTEST(desktop_icons_dragged_on_the_wallpaper_stay_there)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    char home[FILE_PATH_MAX], folder[FILE_PATH_MAX], a[FILE_PATH_MAX], b[FILE_PATH_MAX],
+        c[FILE_PATH_MAX];
+    KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
+    ksnprintf(folder, sizeof folder, "%s/Desktop", home);
+    ksnprintf(a, sizeof a, "%s/ktplace-a.txt", folder);
+    ksnprintf(b, sizeof b, "%s/ktplace-b.txt", folder);
+    ksnprintf(c, sizeof c, "%s/ktplace-c.txt", folder);
+    /* ktuser's settings as they were, to put back. */
+    void *before = NULL;
+    size_t before_size = 0;
+    bool had_conf = vfs_read_whole(PLACES_CONF, 64 * 1024, &before, &before_size) == 0;
+    bool made_folder = vfs_mkdir(folder) == 0;
+    vfs_chown(folder, UID_USER, GID_USERS);
+    put_text(PLACES_CONF, "[layout]\nstyle = \"pantheon\"\n");
+    put_text(a, "a\n");
+    put_text(b, "b\n");
+
+    struct process *desktop = NULL;
+    static const char *const argv[] = { "desktop" };
+    input_reset_state();
+    held = 0;
+    struct cred who = CRED_USER;
+    bool started = process_spawn_as("desktop", argv, 1, NULL, "/", SPAWN_FOREGROUND, &who,
+                                    &desktop) == 0;
+    for (int i = 0; started && i < 200; i++) {
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    thread_sleep_ms(1000);              /* its first frame, the icons read */
+
+    /* (0,0) -> (3,1), let go on the wallpaper. */
+    pointer_at(cell_x(0), cell_y(0));
+    thread_sleep_ms(100);
+    buttons(cell_x(0), cell_y(0), BUTTON_LEFT);
+    thread_sleep_ms(100);
+    glide(cell_x(0), cell_y(0), cell_x(3), cell_y(1));
+    thread_sleep_ms(300);
+    buttons(cell_x(3), cell_y(1), 0);
+    bool dragged_saved = started && text_appears(PLACES_CONF, "\"3,1,ktplace-a.txt\"", 5000);
+    bool other_saved = text_appears(PLACES_CONF, "\"0,1,ktplace-b.txt\"", 1000);
+    bool still_there = file_exists(a) && file_exists(b);
+
+    /* A new file, then the second icon moved (0,1) -> (0,2): the folder
+     * is read again after the drop (the 2 s look at the folder's time
+     * can't be relied on here: see K315), and the new icon takes the
+     * first free cell, (0,0), and is saved there. */
+    put_text(c, "c\n");
+    thread_sleep_ms(300);
+    pointer_at(cell_x(0), cell_y(1));
+    thread_sleep_ms(100);
+    buttons(cell_x(0), cell_y(1), BUTTON_LEFT);
+    thread_sleep_ms(100);
+    glide(cell_x(0), cell_y(1), cell_x(0), cell_y(2));
+    thread_sleep_ms(300);
+    buttons(cell_x(0), cell_y(2), 0);
+    bool second_saved = started && text_appears(PLACES_CONF, "\"0,2,ktplace-b.txt\"", 5000);
+    bool new_saved = started && text_appears(PLACES_CONF, "\"0,0,ktplace-c.txt\"", 5000);
+
+    stop_desktop(started ? desktop : NULL);
+    vfs_unlink(a);
+    vfs_unlink(b);
+    vfs_unlink(c);
+    if (made_folder)
+        vfs_rmdir(folder);
+    if (had_conf) {
+        struct vfs_file *f;
+        if (vfs_open(PLACES_CONF, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+            vfs_write(f, before, before_size);
+            vfs_close(f);
+        }
+        kfree(before);
+    } else {
+        vfs_unlink(PLACES_CONF);
+    }
+    homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
+    KCHECK(started);
+    KCHECK(dragged_saved);              /* where it was dropped */
+    KCHECK(other_saved);                /* every shown icon's cell */
+    KCHECK(still_there);                /* a move on the wallpaper, not of the file */
+    KCHECK(second_saved);               /* one step down */
+    KCHECK(new_saved);                 /* new icons around the placed ones */
     KCHECK(!screen_console_detached());
 }
