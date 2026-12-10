@@ -295,7 +295,7 @@ overrides the one before it:
    only. It can also add tokens of its own ("brand-green").
 3. **Style classes**: a named set of properties ("big-call-to-action",
    "danger-outline") defined once in the app theme or in code and given
-   to any element. Like CSS classes, without CSS's cascade puzzles:
+   to any element. Like CSS classes or WPF styles, without CSS's cascade puzzles:
    there are no selectors, an element lists the classes it has, and
    later classes win.
 4. **Properties on one element**: set directly in the view, for example
@@ -309,11 +309,30 @@ border width, shadow, opacity, background image, icon, and a separate
 value for each **state** - normal, hover, pressed, focused, selected,
 disabled, checked.
 
-**Replacing the drawing.** When properties aren't enough, an element
-can be given a **custom painter**: the app draws the button (or slider,
-or list row) itself with `gfx`, while the toolkit keeps its behaviour -
-clicking, keyboard use, focus, accessibility. A cool-looking control
-stays a real control.
+**Templates: replacing a control's look without code** (the idea the
+owner likes in WPF). Every built-in control's look is itself a small
+tree of elements - a button is a rounded box holding an icon and a
+label - described in the same layout-file format as an app's windows.
+An app can give any control a different **template**: a round button
+with a glow, a slider drawn as a dial, a list row as a card. The
+control's behaviour - clicking, dragging, keyboard use, focus,
+accessibility - stays the toolkit's; only the tree it shows changes.
+Templates are:
+- made of the same elements and styles as everything else, so a
+  designer can edit them visually, with no drawing code;
+- given a **state**: the template names what changes on hover, press,
+  focus, disable or check (WPF's triggers), and optional transitions
+  between states use the theme's motion durations;
+- placed in an app theme (for every button in the app), a style class
+  or a single element.
+
+This is why the built-in controls are themselves built from templates
+from TK2 on: if the system's own controls use the mechanism, it is
+complete and tested, not an add-on.
+
+**Custom painters** remain for what a tree can't express: the app
+draws the control itself with `gfx`, and the toolkit keeps its
+behaviour. A cool-looking control stays a real control either way.
 
 **Limits that protect the user** (and nothing else):
 - The user's accessibility choices win over the app: high contrast,
@@ -350,6 +369,9 @@ these are hard to add afterwards:
   the user turns it on.
 - **Themes as editable files**: a designer can edit an app theme and
   see every window change at once.
+- **Templates in the designer**: a developer opens a control's template,
+  restyles or rebuilds it visually, and sees every use of it change -
+  the freedom WPF gives, with the controls still doing their job.
 
 The IDE itself is a later project (ROADMAP). The toolkit's part is the
 catalogue, the layout files, the headless preview and the inspector:
@@ -440,7 +462,7 @@ toolkit" rule honest without refusing good programs.
 |---|---|---|
 | **TK0** | This design reviewed by the owner; name chosen; open questions (section 12) answered | owner's yes |
 | **TK1** | Golden images of today's apps kept as the reference (section 6a); the dark theme measured from them and `look.h`. Core: element tree, the diff by id, layout (row, column, stack, grid, scroll), events, focus and Tab order, theme tokens, rendering through `look`/`gfx`, headless rendering for tests | a test app's golden images match; layout fuzzed on the host |
-| **TK2** | The first set of elements (section 6), each with keyboard use, accessibility role and golden-image tests; every visual property overridable per state; app themes, style classes, per-element styles and custom painters (section 6b); the **light theme** | every element passes its tests in dark and light themes and with a test app theme |
+| **TK2** | The first set of elements (section 6), each with keyboard use, accessibility role and golden-image tests; every visual property overridable per state; app themes, style classes, per-element styles, **templates** (the built-in controls themselves made from them) and custom painters (section 6b); the **light theme** | every element passes its tests in dark and light themes and with a test app theme |
 | **TK3** | The declarative API in C (`kui_run`, view/update, `kui_post`, timers) | the counter example and a to-do list app run |
 | **TK3b** | The element catalogue (`kui_catalog`) with headers and docs generated from it; layout files (load, check, save) and their fuzzer (section 6c) | a layout file round-trips; the fuzzer finds nothing in a long run |
 | **TK4** | First apps moved: **Calculator** (small), then **Calendar** and **Disks** | they match their reference images (section 6a); their self-tests pass; lines of code drop |

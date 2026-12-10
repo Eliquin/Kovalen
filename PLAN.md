@@ -1546,7 +1546,7 @@ linux-musl-x64 (no JIT: W^X, K92). Closes K15.
 
 - [x] TK0 Design reviewed (owner, December 2026): Kovalen UI; static until 1.0, then shared; light theme in TK2; before the Rust step; keep today's look; full styling for app developers; ready for an IDE
 - [ ] TK1 Reference images of today's apps; the dark theme measured from them. Core: element tree, diff by id, layout, events, focus, theme tokens, headless rendering
-- [ ] TK2 The first elements, each with keyboard use, an accessibility role and golden images; styling (app themes, style classes, per-element properties, custom painters); the light theme
+- [ ] TK2 The first elements, each with keyboard use, an accessibility role and golden images; styling (app themes, style classes, per-element properties, templates that replace a control's look, custom painters); the light theme
 - [ ] TK3 The declarative C API (`kui_run`, view/update, `kui_post`, timers)
 - [ ] TK3b The element catalogue and layout files (for a designer), fuzzed
 - [ ] TK4 Calculator, then Calendar and Disks moved over, matching their reference images
