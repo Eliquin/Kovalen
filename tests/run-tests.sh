@@ -71,7 +71,7 @@ EXTRA_QEMU_ARGS=()
 # QEMU then runs one host thread per processor ("multi-threaded TCG"), so
 # the processors really run at the same time, as on hardware.
 # Set TEST_KAPPS="FILE.kapp ..." to put apps of other repositories on the
-# host disk (Kovalen/extapps) for their EXTRA_KTESTS (docs/APPS-SDK.md).
+# host disk (Kovalen/extapps) for the app test runner (docs/APPS-SDK.md).
 # Set TEST_MEM=SIZE (QEMU's -m, default 256M) for more RAM: e.g. TEST_SMP=12
 # TEST_MEM=2G decodes HEVC with as many FFmpeg threads as the Legion (K347).
 if [ "${TEST_UEFI:-0}" = 1 ]; then
@@ -186,8 +186,12 @@ PY
             build/video-clips/bad/* ::/Kovalen/avbad/
     fi
     # Apps of other repositories (docs/APPS-SDK.md): TEST_KAPPS="a.kapp
-    # b.kapp" puts them in Kovalen/extapps, where their own kernel tests
-    # (EXTRA_KTESTS) install them from (src/test/app_install.h).
+    # b.kapp" puts them in Kovalen/extapps, where the app test runner
+    # (src/proc/app_selftest_test.c) installs them from. Not set: the
+    # sample app (apps/hello-window), so every run checks the runner.
+    if [ -z "${TEST_KAPPS+set}" ] && [ -f build/kapps/hello-window.kapp ]; then
+        TEST_KAPPS=build/kapps/hello-window.kapp
+    fi
     if [ -n "${TEST_KAPPS:-}" ]; then
         MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
             2>/dev/null || true

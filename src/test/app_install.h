@@ -1,6 +1,7 @@
 /*
- * app_install.h - for the kernel tests of apps that live in other
- * repositories (docs/APPS-SDK.md): install the app's .kapp the way the
+ * app_install.h - for the app test runner (proc/app_selftest_test.c),
+ * which tests apps that live in other repositories (docs/APPS-SDK.md):
+ * install the app's .kapp the way the
  * owner does (`install FILE.kapp`, Kondensar's program, as root), into an
  * apps folder of the test's own, so the app then runs by its name -
  * spawn("video", ...) finds /InstalledApps/video/ - and is checked by the
@@ -15,8 +16,8 @@
  *   ktest_app_teardown(&env);                     uninstalled, all put back
  *
  * The packages come from the host disk's Kovalen/extapps
- * (KTEST_APPS_DIR), put there by tests/run-tests.sh from TEST_KAPPS; the
- * tests themselves are compiled in with EXTRA_KTESTS. The apps folder is a
+ * (KTEST_APPS_DIR), put there by tests/run-tests.sh from TEST_KAPPS. The
+ * apps folder is a
  * RAM file system laid out as on a stick with kept files (as
  * src/proc/kapp_test.c does), bound at /InstalledApps; the security store
  * goes there too for the test and is put back after.

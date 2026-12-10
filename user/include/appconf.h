@@ -21,6 +21,18 @@
  *                                    A-Z a-z 0-9 space . _ - = / : , +
  *                                    (<= 64 bytes, nothing the shell or
  *                                    a quote could read differently)
+ *   requires    = 1                  (optional; 1 if not given) the app
+ *                                    interface it was built for
+ *                                    (docs/APPS-SDK.md section 1): the
+ *                                    installer refuses an app for an
+ *                                    interface this system does not run,
+ *                                    and one whose program's Kovalen mark
+ *                                    says a newer one than this line
+ *   selftest    = video --selftest   (optional) the app's own check: the
+ *                                    same rules as terminal. Kovalen's
+ *                                    tests run it, installed, on the
+ *                                    desktop; it passes with exit code 0
+ *                                    (docs/APPS-SDK.md section 3)
  *
  * The look of the settings files (settings.h: `key = value`, a value may
  * be in double quotes with \" and \\), but STRICT, as the list of
@@ -48,6 +60,8 @@
 #define APPCONF_ICON_MAX     127
 #define APPCONF_DESC_MAX     200
 #define APPCONF_TERMINAL_MAX 64
+#define APPCONF_SELFTEST_MAX 64
+#define APPCONF_REQUIRES_MAX 9999       /* a sane bound, not a version */
 
 struct appconf {
     char name[APPCONF_NAME_MAX + 1];
@@ -57,6 +71,8 @@ struct appconf {
     char icon[APPCONF_ICON_MAX + 1];            /* "" if none            */
     char description[APPCONF_DESC_MAX + 1];
     char terminal[APPCONF_TERMINAL_MAX + 1];    /* "" if a window app */
+    char selftest[APPCONF_SELFTEST_MAX + 1];    /* "" if none */
+    unsigned requires;                          /* 1 if not given */
 };
 
 /* 0, or -1 with `why` (may be NULL) saying which line and why. */

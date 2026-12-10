@@ -7,6 +7,10 @@
 #include "appconf.h"
 #include "security.h"
 #include "apppackage.h"
+#include "abi/program.h"
+
+static int interface_check(kz_archive *archive, size_t program, const struct appconf *conf,
+                           char *why, size_t why_size);
 
 int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
                size_t *files_out, char *why, size_t why_size)
@@ -95,6 +99,8 @@ int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
         snprintf(why, why_size, "its program %s is not in the package", conf->program);
         return -1;
     }
+    if (interface_check(archive, (size_t)program, conf, why, why_size) < 0)
+        return -1;
     if (conf->icon[0] != '\0') {
         long icon = kz_find(archive, conf->icon);
         if (icon < 0 || kz_entry_at(archive, (size_t)icon)->type != KZ_ENTRY_FILE) {
@@ -104,6 +110,92 @@ int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
     }
     *bytes_out = bytes;
     *files_out = files;
+    return 0;
+}
+
+/* The ABI number in an ELF program's Kovalen mark (abi/program.h), from
+ * the start of the file; 0 if there is none there. */
+static uint32_t mark_abi(const uint8_t *f, size_t n)
+{
+    if (n < 64 || memcmp(f, "\x7f" "ELF", 4) != 0 || f[4] != 2 || f[5] != 1)
+        return 0;
+    uint64_t phoff;
+    uint16_t phentsize, phnum;
+    memcpy(&phoff, f + 32, 8);
+    memcpy(&phentsize, f + 54, 2);
+    memcpy(&phnum, f + 56, 2);
+    if (phentsize < 56)
+        return 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        uint64_t at = phoff + (uint64_t)i * phentsize;
+        if (at > n || n - at < 56)
+            return 0;
+        uint32_t type;
+        uint64_t offset, size;
+        memcpy(&type, f + at, 4);
+        memcpy(&offset, f + at + 8, 8);
+        memcpy(&size, f + at + 32, 8);
+        if (type != 4 /* PT_NOTE */ || offset > n || size > n - offset)
+            continue;
+        /* Each note: namesz, descsz, type, the name and the description,
+         * each padded to 4 bytes. */
+        for (uint64_t p = offset; p + 12 <= offset + size;) {
+            uint32_t h[3];
+            memcpy(h, f + p, 12);
+            uint64_t name_end = p + 12 + ((h[0] + 3u) & ~3u);
+            uint64_t next = name_end + ((h[1] + 3u) & ~3u);
+            if (next > offset + size)
+                break;
+            if (h[0] == KOVALEN_NOTE_NAME_SIZE && h[1] == 4 && h[2] == KOVALEN_NOTE_PROGRAM &&
+                memcmp(f + p + 12, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
+                uint32_t abi;
+                memcpy(&abi, f + name_end, 4);
+                return abi;
+            }
+            p = next;
+        }
+    }
+    return 0;
+}
+
+/* The app interface (docs/APPS-SDK.md section 1): what app.conf says it
+ * needs and what its program was built for, against what this system
+ * runs (KOVALEN_NOTE_ABI_MIN..KOVALEN_NOTE_ABI). Said before anything is
+ * unpacked, in words, rather than a program that will not start. */
+static int interface_check(kz_archive *archive, size_t program, const struct appconf *conf,
+                           char *why, size_t why_size)
+{
+    static uint8_t head[64 * 1024];
+    size_t length = 0;
+    struct kz_result r;
+    if (kz_read_entry(archive, program, head, sizeof head, true, &length, &r) != KZ_OK) {
+        snprintf(why, why_size, "its program %s can't be read", conf->program);
+        return -1;
+    }
+    uint32_t built = mark_abi(head, length);
+    if (built == 0) {
+        snprintf(why, why_size, "its program %s is not a Kovalen program (no Kovalen mark)",
+                 conf->program);
+        return -1;
+    }
+    uint32_t needs = conf->requires;
+    if (built > needs) {
+        snprintf(why, why_size, "its program is built for app interface %u, but app.conf says "
+                 "requires = %u: the package is not consistent", (unsigned)built,
+                 conf->requires);
+        return -1;
+    }
+    if (needs > KOVALEN_NOTE_ABI) {
+        snprintf(why, why_size, "it needs Kovalen's app interface %u, and this Kovalen has %u: "
+                 "update Kovalen first", (unsigned)needs, (unsigned)KOVALEN_NOTE_ABI);
+        return -1;
+    }
+    if (needs < KOVALEN_NOTE_ABI_MIN) {
+        snprintf(why, why_size, "it is built for app interface %u, which this Kovalen no longer "
+                 "runs (%u is the oldest): get a newer version of the app", (unsigned)needs,
+                 (unsigned)KOVALEN_NOTE_ABI_MIN);
+        return -1;
+    }
     return 0;
 }
 

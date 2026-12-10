@@ -49,12 +49,21 @@ def write(path, files):
                 z.writestr(entry(name, mode), data)
 
 
-def conf(version="1.0", extra="", name="hello-window", program="hello-window"):
+def conf(version="1.0", extra="", name="hello-window", program="hello-window", requires="1"):
     return ("# hello-window: the sample installed app\n"
             "name = %s\nversion = %s\nprogram = %s\ntitle = Hello Window\n"
             "icon = icon.bmp\n"
-            "description = A tiny window from an installed app\n%s"
-            % (name, version, program, extra)).encode()
+            "description = A tiny window from an installed app\n"
+            "requires = %s\nselftest = hello-window --selftest\n%s"
+            % (name, version, program, requires, extra)).encode()
+
+
+def newer_mark(program):
+    """The program with its Kovalen mark (abi/program.h) saying ABI 2."""
+    mark = b"\x08\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00Kovalen\x00\x01\x00\x00\x00"
+    at = program.find(mark)
+    assert at >= 0, "no Kovalen mark in the sample program"
+    return program[:at + 20] + b"\x02" + program[at + 21:]
 
 
 def main():
@@ -96,6 +105,17 @@ def main():
                       0o100644)] + app()[1:],
         "terminalname": [("app.conf", conf(extra="terminal = reboot\n"), 0o100644)]
                         + app()[1:],
+        # The app interface (docs/APPS-SDK.md section 1): one this system
+        # does not run, a nonsense one, a program with no Kovalen mark, a
+        # program built for a newer interface than app.conf says.
+        "requiresnew": [("app.conf", conf(requires="2"), 0o100644)] + app()[1:],
+        "requireszero": [("app.conf", conf(requires="0"), 0o100644)] + app()[1:],
+        "nomark": [("app.conf", conf(program="message.txt"), 0o100644)] + app()[1:],
+        "marknewer": [app()[0], ("hello-window", newer_mark(program), 0o100755)] + app()[2:],
+        # selftest = ...: the same rules as terminal.
+        "selftest": [("app.conf", conf(extra="").replace(b"selftest = hello-window --selftest",
+                                                          b"selftest = reboot"), 0o100644)]
+                    + app()[1:],
         # The same name twice: which one would be installed?
         "twice": app() + [("message.txt", b"the other one\n", 0o100644)],
         # A zip bomb: 24 MiB of zeros, deflated more than 1000 to 1.

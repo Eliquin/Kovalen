@@ -1,0 +1,1719 @@
+# Kovalen app interface v1, frozen (tools/app_interface.py; docs/APPS-SDK.md section 1).
+# Never edit: every entry stays, with this value, for as long as Kovalen runs v1 apps.
+audio.h:AUDIO_CHANNELS 2
+audio.h:AUDIO_DEFAULT_BUFFER_BYTES 122880
+audio.h:AUDIO_DRAIN_MAX_MS 60000
+audio.h:AUDIO_FADE_MAX_MS 1000
+audio.h:AUDIO_FADE_OUT 5
+audio.h:AUDIO_FLAG_HEADPHONES 8
+audio.h:AUDIO_FLAG_HW_VOLUME 4
+audio.h:AUDIO_FLAG_MUTED 1
+audio.h:AUDIO_FLAG_PLAYING 2
+audio.h:AUDIO_FORMAT_F32 2
+audio.h:AUDIO_FORMAT_S16 1
+audio.h:AUDIO_FRAME_BYTES 4
+audio.h:AUDIO_INFO 0
+audio.h:AUDIO_OP_COUNT 15
+audio.h:AUDIO_PLAY 3
+audio.h:AUDIO_PROGRAMS 13
+audio.h:AUDIO_PROGRAMS_MAX 32
+audio.h:AUDIO_PROGRAM_MUTED 1
+audio.h:AUDIO_PROGRAM_PLAYING 2
+audio.h:AUDIO_PROGRAM_VOLUME 14
+audio.h:AUDIO_SAMPLE_BITS 16
+audio.h:AUDIO_SAMPLE_RATE 48000
+audio.h:AUDIO_SET_MUTE 2
+audio.h:AUDIO_SET_VOLUME 1
+audio.h:AUDIO_STOP 4
+audio.h:AUDIO_STREAMS_MAX 32
+audio.h:AUDIO_STREAMS_PER_PROGRAM 8
+audio.h:AUDIO_STREAM_BUFFER_BYTES_MAX 262144
+audio.h:AUDIO_STREAM_BUFFER_MS_DEFAULT 200
+audio.h:AUDIO_STREAM_BUFFER_MS_MAX 2000
+audio.h:AUDIO_STREAM_BUFFER_MS_MIN 10
+audio.h:AUDIO_STREAM_CONFIG_FLAGS 3
+audio.h:AUDIO_STREAM_DRAIN 10
+audio.h:AUDIO_STREAM_FLAG_DRAINED 8
+audio.h:AUDIO_STREAM_FLAG_MUTED 4
+audio.h:AUDIO_STREAM_FLAG_NO_DEVICE 16
+audio.h:AUDIO_STREAM_FLAG_PAUSED 2
+audio.h:AUDIO_STREAM_FLAG_PLAYING 1
+audio.h:AUDIO_STREAM_FLUSH 9
+audio.h:AUDIO_STREAM_OPEN 6
+audio.h:AUDIO_STREAM_PAUSE 8
+audio.h:AUDIO_STREAM_RATE_MAX 48000
+audio.h:AUDIO_STREAM_RATE_MIN 8000
+audio.h:AUDIO_STREAM_START_MUTED 2
+audio.h:AUDIO_STREAM_START_PAUSED 1
+audio.h:AUDIO_STREAM_STATUS 12
+audio.h:AUDIO_STREAM_VOLUME 11
+audio.h:AUDIO_STREAM_WRITE 7
+audio.h:AUDIO_VOLUME_MAX 100
+audio.h:AUDIO_WRITE_WAIT 1
+audio.h:alignof(struct audio_info) 8
+audio.h:alignof(struct audio_program) 8
+audio.h:alignof(struct audio_stream_config) 4
+audio.h:alignof(struct audio_stream_status) 8
+audio.h:offsetof(struct audio_info, bits) 14
+audio.h:offsetof(struct audio_info, buffer_bytes) 16
+audio.h:offsetof(struct audio_info, channels) 12
+audio.h:offsetof(struct audio_info, flags) 0
+audio.h:offsetof(struct audio_info, name) 32
+audio.h:offsetof(struct audio_info, output) 80
+audio.h:offsetof(struct audio_info, played_bytes) 24
+audio.h:offsetof(struct audio_info, queued_bytes) 20
+audio.h:offsetof(struct audio_info, reserved) 116
+audio.h:offsetof(struct audio_info, sample_rate) 8
+audio.h:offsetof(struct audio_info, volume) 4
+audio.h:offsetof(struct audio_info, volume_steps) 112
+audio.h:offsetof(struct audio_program, flags) 12
+audio.h:offsetof(struct audio_program, name) 24
+audio.h:offsetof(struct audio_program, pid) 0
+audio.h:offsetof(struct audio_program, reserved) 20
+audio.h:offsetof(struct audio_program, streams) 16
+audio.h:offsetof(struct audio_program, volume) 8
+audio.h:offsetof(struct audio_stream_config, buffer_ms) 12
+audio.h:offsetof(struct audio_stream_config, channels) 4
+audio.h:offsetof(struct audio_stream_config, flags) 20
+audio.h:offsetof(struct audio_stream_config, format) 0
+audio.h:offsetof(struct audio_stream_config, rate) 8
+audio.h:offsetof(struct audio_stream_config, reserved) 24
+audio.h:offsetof(struct audio_stream_config, volume) 16
+audio.h:offsetof(struct audio_stream_status, buffer_frames) 44
+audio.h:offsetof(struct audio_stream_status, dropped_frames) 32
+audio.h:offsetof(struct audio_stream_status, flags) 56
+audio.h:offsetof(struct audio_stream_status, latency_ns) 16
+audio.h:offsetof(struct audio_stream_status, played_frames) 0
+audio.h:offsetof(struct audio_stream_status, queued_frames) 40
+audio.h:offsetof(struct audio_stream_status, rate) 60
+audio.h:offsetof(struct audio_stream_status, reserved) 68
+audio.h:offsetof(struct audio_stream_status, room_frames) 48
+audio.h:offsetof(struct audio_stream_status, time_ns) 8
+audio.h:offsetof(struct audio_stream_status, underruns) 52
+audio.h:offsetof(struct audio_stream_status, volume) 64
+audio.h:offsetof(struct audio_stream_status, written_frames) 24
+audio.h:sizeof(struct audio_info) 128
+audio.h:sizeof(struct audio_program) 64
+audio.h:sizeof(struct audio_stream_config) 32
+audio.h:sizeof(struct audio_stream_status) 96
+clipboard.h:CLIPBOARD_CUT 1
+clipboard.h:CLIPBOARD_FILES 2
+clipboard.h:CLIPBOARD_FLAGS 1
+clipboard.h:CLIPBOARD_FORMATS 3
+clipboard.h:CLIPBOARD_IMAGE 3
+clipboard.h:CLIPBOARD_ITEM_MAX 4194304
+clipboard.h:CLIPBOARD_TEXT 1
+clipboard.h:CLIPBOARD_TOTAL_MAX 8388608
+clipboard.h:alignof(struct clipboard_info) 8
+clipboard.h:alignof(struct clipboard_item) 8
+clipboard.h:offsetof(struct clipboard_info, flags) 12
+clipboard.h:offsetof(struct clipboard_info, formats) 8
+clipboard.h:offsetof(struct clipboard_info, owner_pid) 48
+clipboard.h:offsetof(struct clipboard_info, owner_uid) 56
+clipboard.h:offsetof(struct clipboard_info, reserved) 60
+clipboard.h:offsetof(struct clipboard_info, sequence) 0
+clipboard.h:offsetof(struct clipboard_info, size) 16
+clipboard.h:offsetof(struct clipboard_item, data) 8
+clipboard.h:offsetof(struct clipboard_item, format) 0
+clipboard.h:offsetof(struct clipboard_item, reserved) 4
+clipboard.h:offsetof(struct clipboard_item, size) 16
+clipboard.h:sizeof(struct clipboard_info) 64
+clipboard.h:sizeof(struct clipboard_item) 24
+clock.h:CLOCK_ID_COUNT 4
+clock.h:CLOCK_ID_MONOTONIC 1
+clock.h:CLOCK_ID_PROCESS_CPU 2
+clock.h:CLOCK_ID_REALTIME 0
+clock.h:CLOCK_ID_THREAD_CPU 3
+clock.h:CLOCK_NS_PER_SECOND 1000000000
+clock.h:CLOCK_OP_GET 0
+clock.h:CLOCK_OP_RESOLUTION 1
+clock.h:CLOCK_OP_SET 3
+clock.h:CLOCK_OP_SET_ZONE 5
+clock.h:CLOCK_OP_SLEEP 2
+clock.h:CLOCK_OP_ZONE 4
+clock.h:CLOCK_REALTIME_MAX_SECONDS 9223372035
+clock.h:CLOCK_SET_MAX_SECONDS 4102444799
+clock.h:CLOCK_SET_MIN_SECONDS 946684800
+clock.h:CLOCK_SLEEP_ABSOLUTE 1
+clock.h:CLOCK_ZONE_ALIGNED 2
+clock.h:CLOCK_ZONE_CHOSEN 1
+clock.h:CLOCK_ZONE_MAX_MINUTES 840
+clock.h:CLOCK_ZONE_MIN_MINUTES -720
+clock.h:CLOCK_ZONE_NAME_MAX 48
+clock.h:alignof(struct clock_zone) 8
+clock.h:offsetof(struct clock_zone, flags) 4
+clock.h:offsetof(struct clock_zone, name) 8
+clock.h:offsetof(struct clock_zone, offset_minutes) 0
+clock.h:offsetof(struct clock_zone, reserved) 56
+clock.h:sizeof(struct clock_zone) 64
+display.h:DISPLAY_FORMAT_XRGB8888 1
+display.h:DISPLAY_OPEN_SECURE 1
+display.h:DISPLAY_PRESENT_MAX_RECTS 256
+display.h:alignof(struct display_frame) 8
+display.h:alignof(struct display_info) 4
+display.h:alignof(struct display_rect) 4
+display.h:offsetof(struct display_frame, height) 12
+display.h:offsetof(struct display_frame, pixels) 0
+display.h:offsetof(struct display_frame, reserved) 20
+display.h:offsetof(struct display_frame, stride) 16
+display.h:offsetof(struct display_frame, width) 8
+display.h:offsetof(struct display_info, format) 8
+display.h:offsetof(struct display_info, height) 4
+display.h:offsetof(struct display_info, refresh_mhz) 12
+display.h:offsetof(struct display_info, width) 0
+display.h:offsetof(struct display_rect, h) 12
+display.h:offsetof(struct display_rect, w) 8
+display.h:offsetof(struct display_rect, x) 0
+display.h:offsetof(struct display_rect, y) 4
+display.h:sizeof(struct display_frame) 24
+display.h:sizeof(struct display_info) 16
+display.h:sizeof(struct display_rect) 16
+errno.h:E2BIG 7
+errno.h:EACCES 13
+errno.h:EADDRINUSE 98
+errno.h:EADDRNOTAVAIL 99
+errno.h:EAGAIN 11
+errno.h:EALREADY 114
+errno.h:EBADF 9
+errno.h:EBUSY 16
+errno.h:ECANCELED 125
+errno.h:ECHILD 10
+errno.h:ECONNABORTED 103
+errno.h:ECONNREFUSED 111
+errno.h:ECONNRESET 104
+errno.h:EDEADLK 35
+errno.h:EEXIST 17
+errno.h:EFAULT 14
+errno.h:EFBIG 27
+errno.h:EHOSTDOWN 112
+errno.h:EHOSTUNREACH 113
+errno.h:EINPROGRESS 115
+errno.h:EINTR 4
+errno.h:EINVAL 22
+errno.h:EIO 5
+errno.h:EISCONN 106
+errno.h:EISDIR 21
+errno.h:ELOOP 40
+errno.h:EMFILE 24
+errno.h:EMLINK 31
+errno.h:EMSGSIZE 90
+errno.h:ENAMETOOLONG 36
+errno.h:ENETDOWN 100
+errno.h:ENETUNREACH 101
+errno.h:ENFILE 23
+errno.h:ENOBUFS 105
+errno.h:ENODATA 61
+errno.h:ENODEV 19
+errno.h:ENOENT 2
+errno.h:ENOEXEC 8
+errno.h:ENOKEY 126
+errno.h:ENOLCK 37
+errno.h:ENOMEM 12
+errno.h:ENOSPC 28
+errno.h:ENOSYS 38
+errno.h:ENOTCONN 107
+errno.h:ENOTDIR 20
+errno.h:ENOTEMPTY 39
+errno.h:ENOTSOCK 88
+errno.h:EPERM 1
+errno.h:EPIPE 32
+errno.h:EPROTO 71
+errno.h:ERANGE 34
+errno.h:EROFS 30
+errno.h:ESPIPE 29
+errno.h:ESRCH 3
+errno.h:ESTALE 116
+errno.h:ETIMEDOUT 110
+errno.h:ETXTBSY 26
+errno.h:EUNTRUSTED 140
+errno.h:EXDEV 18
+exceptions.h:EXCEPTION_BREAKPOINT 3
+exceptions.h:EXCEPTION_DEVICE_UNAVAILABLE 7
+exceptions.h:EXCEPTION_DIVIDE 0
+exceptions.h:EXCEPTION_GENERAL_PROTECTION 13
+exceptions.h:EXCEPTION_INVALID_OPCODE 6
+exceptions.h:EXCEPTION_PAGE_FAULT 14
+exceptions.h:EXCEPTION_SIMD_FLOATING 19
+file.h:FILE_APPEND 16
+file.h:FILE_ATTR_HIDDEN 2
+file.h:FILE_ATTR_READ_ONLY 1
+file.h:FILE_ATTR_SYSTEM 4
+file.h:FILE_CREATE 4
+file.h:FILE_DIRECTORY 64
+file.h:FILE_EXCLUSIVE 32
+file.h:FILE_LOCKS_MAX 4096
+file.h:FILE_LOCKS_PER_PROCESS 256
+file.h:FILE_LOCK_EXCLUSIVE 2
+file.h:FILE_LOCK_QUERY 2
+file.h:FILE_LOCK_SHARED 1
+file.h:FILE_LOCK_TRY 0
+file.h:FILE_LOCK_UNLOCK 0
+file.h:FILE_LOCK_WAIT 1
+file.h:FILE_MODE_ALL_W 146
+file.h:FILE_MODE_BITS 1023
+file.h:FILE_MODE_GROUP_R 32
+file.h:FILE_MODE_GROUP_W 16
+file.h:FILE_MODE_GROUP_X 8
+file.h:FILE_MODE_OTHER_R 4
+file.h:FILE_MODE_OTHER_W 2
+file.h:FILE_MODE_OTHER_X 1
+file.h:FILE_MODE_OWNER_R 256
+file.h:FILE_MODE_OWNER_W 128
+file.h:FILE_MODE_OWNER_X 64
+file.h:FILE_MODE_STICKY 512
+file.h:FILE_NAME_MAX 256
+file.h:FILE_NOFOLLOW 128
+file.h:FILE_PATH_MAX 256
+file.h:FILE_READ 1
+file.h:FILE_TRUNCATE 8
+file.h:FILE_TYPE_DEVICE 4
+file.h:FILE_TYPE_DIR 2
+file.h:FILE_TYPE_FILE 1
+file.h:FILE_TYPE_LINK 3
+file.h:FILE_WRITE 2
+file.h:LINK_FOLLOW_MAX 40
+file.h:SEEK_CUR 1
+file.h:SEEK_END 2
+file.h:SEEK_SET 0
+file.h:alignof(struct file_entry) 8
+file.h:alignof(struct file_info) 8
+file.h:alignof(struct file_lock) 8
+file.h:alignof(struct fs_info) 8
+file.h:offsetof(struct file_entry, attributes) 260
+file.h:offsetof(struct file_entry, gid) 288
+file.h:offsetof(struct file_entry, mode) 280
+file.h:offsetof(struct file_entry, modified) 272
+file.h:offsetof(struct file_entry, name) 0
+file.h:offsetof(struct file_entry, reserved) 292
+file.h:offsetof(struct file_entry, size) 264
+file.h:offsetof(struct file_entry, type) 256
+file.h:offsetof(struct file_entry, uid) 284
+file.h:offsetof(struct file_info, attributes) 4
+file.h:offsetof(struct file_info, created) 24
+file.h:offsetof(struct file_info, gid) 40
+file.h:offsetof(struct file_info, links) 44
+file.h:offsetof(struct file_info, mode) 32
+file.h:offsetof(struct file_info, modified) 16
+file.h:offsetof(struct file_info, size) 8
+file.h:offsetof(struct file_info, type) 0
+file.h:offsetof(struct file_info, uid) 36
+file.h:offsetof(struct file_lock, length) 16
+file.h:offsetof(struct file_lock, pid) 24
+file.h:offsetof(struct file_lock, reserved) 4
+file.h:offsetof(struct file_lock, start) 8
+file.h:offsetof(struct file_lock, type) 0
+file.h:offsetof(struct fs_info, block_size) 64
+file.h:offsetof(struct fs_info, device) 72
+file.h:offsetof(struct fs_info, free_bytes) 56
+file.h:offsetof(struct fs_info, label) 16
+file.h:offsetof(struct fs_info, read_only) 68
+file.h:offsetof(struct fs_info, total_bytes) 48
+file.h:offsetof(struct fs_info, type) 0
+file.h:sizeof(struct file_entry) 296
+file.h:sizeof(struct file_info) 48
+file.h:sizeof(struct file_lock) 32
+file.h:sizeof(struct fs_info) 88
+input.h:BUTTON_BACK 8
+input.h:BUTTON_FORWARD 16
+input.h:BUTTON_LEFT 1
+input.h:BUTTON_MIDDLE 4
+input.h:BUTTON_RIGHT 2
+input.h:INPUT_CONFIG_FLAGS 3
+input.h:INPUT_CONFIG_GET 0
+input.h:INPUT_CONFIG_LEFT_HANDED 1
+input.h:INPUT_CONFIG_NATURAL_SCROLL 2
+input.h:INPUT_CONFIG_SET 1
+input.h:INPUT_CONFIG_SET_LAYOUT 2
+input.h:INPUT_DEVICE_5BUTTONS 8
+input.h:INPUT_DEVICE_ABSOLUTE 16
+input.h:INPUT_DEVICE_KEYBOARD 1
+input.h:INPUT_DEVICE_MOUSE 2
+input.h:INPUT_DEVICE_WHEEL 4
+input.h:INPUT_EVENT_ATTENTION 5
+input.h:INPUT_EVENT_EXPOSE 4
+input.h:INPUT_EVENT_KEY 1
+input.h:INPUT_EVENT_OVERFLOW 3
+input.h:INPUT_EVENT_POINTER 2
+input.h:INPUT_LAYOUT_NAME_MAX 16
+input.h:INPUT_OPEN_SECURE 1
+input.h:INPUT_REPEAT_DELAY_DEFAULT 500
+input.h:INPUT_REPEAT_DELAY_MAX 1000
+input.h:INPUT_REPEAT_DELAY_MIN 250
+input.h:INPUT_REPEAT_RATE_DEFAULT 20
+input.h:INPUT_REPEAT_RATE_MAX 30
+input.h:INPUT_REPEAT_RATE_MIN 2
+input.h:INPUT_SPEED_DEFAULT 100
+input.h:INPUT_SPEED_MAX 400
+input.h:INPUT_SPEED_MIN 25
+input.h:KEY_0 36
+input.h:KEY_1 27
+input.h:KEY_102ND 53
+input.h:KEY_2 28
+input.h:KEY_3 29
+input.h:KEY_4 30
+input.h:KEY_5 31
+input.h:KEY_6 32
+input.h:KEY_7 33
+input.h:KEY_8 34
+input.h:KEY_9 35
+input.h:KEY_A 1
+input.h:KEY_ACTION_PRESS 1
+input.h:KEY_ACTION_RELEASE 0
+input.h:KEY_ACTION_REPEAT 2
+input.h:KEY_APOSTROPHE 48
+input.h:KEY_B 2
+input.h:KEY_BACKSLASH 46
+input.h:KEY_BACKSPACE 39
+input.h:KEY_C 3
+input.h:KEY_CAPS_LOCK 54
+input.h:KEY_COMMA 50
+input.h:KEY_COUNT 106
+input.h:KEY_D 4
+input.h:KEY_DELETE 73
+input.h:KEY_DOWN 78
+input.h:KEY_E 5
+input.h:KEY_END 74
+input.h:KEY_ENTER 37
+input.h:KEY_EQUAL 43
+input.h:KEY_ESCAPE 38
+input.h:KEY_F 6
+input.h:KEY_F1 55
+input.h:KEY_F10 64
+input.h:KEY_F11 65
+input.h:KEY_F12 66
+input.h:KEY_F2 56
+input.h:KEY_F3 57
+input.h:KEY_F4 58
+input.h:KEY_F5 59
+input.h:KEY_F6 60
+input.h:KEY_F7 61
+input.h:KEY_F8 62
+input.h:KEY_F9 63
+input.h:KEY_G 7
+input.h:KEY_GRAVE 49
+input.h:KEY_H 8
+input.h:KEY_HOME 71
+input.h:KEY_I 9
+input.h:KEY_INSERT 70
+input.h:KEY_J 10
+input.h:KEY_K 11
+input.h:KEY_KP_0 95
+input.h:KEY_KP_1 86
+input.h:KEY_KP_2 87
+input.h:KEY_KP_3 88
+input.h:KEY_KP_4 89
+input.h:KEY_KP_5 90
+input.h:KEY_KP_6 91
+input.h:KEY_KP_7 92
+input.h:KEY_KP_8 93
+input.h:KEY_KP_9 94
+input.h:KEY_KP_ENTER 85
+input.h:KEY_KP_MINUS 83
+input.h:KEY_KP_PERIOD 96
+input.h:KEY_KP_PLUS 84
+input.h:KEY_KP_SLASH 81
+input.h:KEY_KP_STAR 82
+input.h:KEY_L 12
+input.h:KEY_LEFT 77
+input.h:KEY_LEFT_ALT 100
+input.h:KEY_LEFT_BRACKET 44
+input.h:KEY_LEFT_CTRL 98
+input.h:KEY_LEFT_SHIFT 99
+input.h:KEY_LEFT_SUPER 101
+input.h:KEY_M 13
+input.h:KEY_MENU 97
+input.h:KEY_MINUS 42
+input.h:KEY_N 14
+input.h:KEY_NONE 0
+input.h:KEY_NUM_LOCK 80
+input.h:KEY_O 15
+input.h:KEY_P 16
+input.h:KEY_PAGE_DOWN 75
+input.h:KEY_PAGE_UP 72
+input.h:KEY_PAUSE 69
+input.h:KEY_PERIOD 51
+input.h:KEY_PRINT_SCREEN 67
+input.h:KEY_Q 17
+input.h:KEY_R 18
+input.h:KEY_RIGHT 76
+input.h:KEY_RIGHT_ALT 104
+input.h:KEY_RIGHT_BRACKET 45
+input.h:KEY_RIGHT_CTRL 102
+input.h:KEY_RIGHT_SHIFT 103
+input.h:KEY_RIGHT_SUPER 105
+input.h:KEY_S 19
+input.h:KEY_SCROLL_LOCK 68
+input.h:KEY_SEMICOLON 47
+input.h:KEY_SLASH 52
+input.h:KEY_SPACE 41
+input.h:KEY_T 20
+input.h:KEY_TAB 40
+input.h:KEY_U 21
+input.h:KEY_UP 79
+input.h:KEY_V 22
+input.h:KEY_W 23
+input.h:KEY_X 24
+input.h:KEY_Y 25
+input.h:KEY_Z 26
+input.h:MOD_ALT 48
+input.h:MOD_CAPS_LOCK 256
+input.h:MOD_CTRL 12
+input.h:MOD_LEFT_ALT 16
+input.h:MOD_LEFT_CTRL 4
+input.h:MOD_LEFT_SHIFT 1
+input.h:MOD_LEFT_SUPER 64
+input.h:MOD_NUM_LOCK 512
+input.h:MOD_RIGHT_ALT 32
+input.h:MOD_RIGHT_CTRL 8
+input.h:MOD_RIGHT_SHIFT 2
+input.h:MOD_RIGHT_SUPER 128
+input.h:MOD_SCROLL_LOCK 1024
+input.h:MOD_SHIFT 3
+input.h:MOD_SUPER 192
+input.h:alignof(struct input_config) 4
+input.h:alignof(struct input_event) 8
+input.h:alignof(struct input_state) 8
+input.h:offsetof(struct input_config, flags) 4
+input.h:offsetof(struct input_config, pointer_speed) 0
+input.h:offsetof(struct input_config, repeat_delay_ms) 8
+input.h:offsetof(struct input_config, repeat_rate) 10
+input.h:offsetof(struct input_config, reserved) 12
+input.h:offsetof(struct input_event, accent) 20
+input.h:offsetof(struct input_event, action) 14
+input.h:offsetof(struct input_event, buttons) 24
+input.h:offsetof(struct input_event, changed) 28
+input.h:offsetof(struct input_event, codepoint) 16
+input.h:offsetof(struct input_event, dx) 40
+input.h:offsetof(struct input_event, dy) 44
+input.h:offsetof(struct input_event, hwheel) 52
+input.h:offsetof(struct input_event, key) 12
+input.h:offsetof(struct input_event, modifiers) 10
+input.h:offsetof(struct input_event, time_ms) 0
+input.h:offsetof(struct input_event, type) 8
+input.h:offsetof(struct input_event, wheel) 48
+input.h:offsetof(struct input_event, x) 32
+input.h:offsetof(struct input_event, y) 36
+input.h:offsetof(struct input_state, buttons) 8
+input.h:offsetof(struct input_state, devices) 24
+input.h:offsetof(struct input_state, dropped_events) 64
+input.h:offsetof(struct input_state, grabbed) 28
+input.h:offsetof(struct input_state, key_events) 48
+input.h:offsetof(struct input_state, keys_down) 32
+input.h:offsetof(struct input_state, layout) 72
+input.h:offsetof(struct input_state, modifiers) 12
+input.h:offsetof(struct input_state, pointer_events) 56
+input.h:offsetof(struct input_state, screen_height) 20
+input.h:offsetof(struct input_state, screen_width) 16
+input.h:offsetof(struct input_state, x) 0
+input.h:offsetof(struct input_state, y) 4
+input.h:sizeof(struct input_config) 16
+input.h:sizeof(struct input_event) 56
+input.h:sizeof(struct input_state) 88
+log.h:LOG_BURST 20
+log.h:LOG_INFO 0
+log.h:LOG_LINE_MAX 200
+log.h:LOG_PROBLEM 2
+log.h:LOG_READ 2
+log.h:LOG_RECORDS_KEPT 64
+log.h:LOG_REFILL_MS 250
+log.h:LOG_WARNING 1
+log.h:LOG_WRITE 1
+log.h:alignof(struct log_record) 8
+log.h:offsetof(struct log_record, group) 24
+log.h:offsetof(struct log_record, level) 36
+log.h:offsetof(struct log_record, name) 40
+log.h:offsetof(struct log_record, pid) 16
+log.h:offsetof(struct log_record, reserved) 37
+log.h:offsetof(struct log_record, sequence) 0
+log.h:offsetof(struct log_record, text) 72
+log.h:offsetof(struct log_record, time_ms) 8
+log.h:offsetof(struct log_record, uid) 32
+log.h:sizeof(struct log_record) 280
+memory.h:EXIT_OUT_OF_MEMORY -1001
+memory.h:MEMORY_ADVICE_DONT_NEED 4
+memory.h:MEMORY_ADVICE_NORMAL 0
+memory.h:MEMORY_ADVICE_RANDOM 1
+memory.h:MEMORY_ADVICE_SEQUENTIAL 2
+memory.h:MEMORY_ADVICE_WILL_NEED 3
+memory.h:MEMORY_ADVISE 4
+memory.h:MEMORY_ANONYMOUS 4
+memory.h:MEMORY_EXEC 4
+memory.h:MEMORY_FIXED 8
+memory.h:MEMORY_FIXED_NOREPLACE 16
+memory.h:MEMORY_MAP 0
+memory.h:MEMORY_MAP_MAX_BYTES 4294967296
+memory.h:MEMORY_NONE 0
+memory.h:MEMORY_PRIVATE 2
+memory.h:MEMORY_PROTECT 2
+memory.h:MEMORY_PROT_ALL 7
+memory.h:MEMORY_READ 1
+memory.h:MEMORY_SHARED 1
+memory.h:MEMORY_SYNC 3
+memory.h:MEMORY_SYNC_FLAGS 3
+memory.h:MEMORY_SYNC_INVALIDATE 2
+memory.h:MEMORY_SYNC_NOW 1
+memory.h:MEMORY_UNMAP 1
+memory.h:MEMORY_WRITE 2
+memory.h:alignof(struct memory_map_request) 8
+memory.h:offsetof(struct memory_map_request, address) 0
+memory.h:offsetof(struct memory_map_request, flags) 20
+memory.h:offsetof(struct memory_map_request, handle) 24
+memory.h:offsetof(struct memory_map_request, length) 8
+memory.h:offsetof(struct memory_map_request, offset) 32
+memory.h:offsetof(struct memory_map_request, protection) 16
+memory.h:sizeof(struct memory_map_request) 40
+net.h:NET_ADAPTERS_MAX 4
+net.h:NET_ADAPTER_DHCP 8
+net.h:NET_ADAPTER_FULL_DUPLEX 2
+net.h:NET_ADAPTER_INTERRUPTS 16
+net.h:NET_ADAPTER_IPV4 4
+net.h:NET_ADAPTER_LINK_UP 1
+net.h:NET_ADAPTER_MAC_HIDDEN 64
+net.h:NET_ADAPTER_WIRELESS 32
+net.h:NET_DNS 16
+net.h:NET_DNS_SERVERS_MAX 3
+net.h:NET_DOMAIN_MAX 64
+net.h:NET_FW_ADD 50
+net.h:NET_FW_CHECK 54
+net.h:NET_FW_CHECK_ALLOWED 1
+net.h:NET_FW_CHECK_BLOCKED 0
+net.h:NET_FW_CHECK_SOME 2
+net.h:NET_FW_CLEAR 55
+net.h:NET_FW_DROPS 53
+net.h:NET_FW_DROPS_MAX 32
+net.h:NET_FW_ENABLED 1
+net.h:NET_FW_LOADED 4
+net.h:NET_FW_OPT_ENABLED 1
+net.h:NET_FW_OPT_PING 2
+net.h:NET_FW_PING 2
+net.h:NET_FW_PROTO_ICMP 1
+net.h:NET_FW_PROTO_TCP 6
+net.h:NET_FW_PROTO_UDP 17
+net.h:NET_FW_REMOVE 51
+net.h:NET_FW_RULES 49
+net.h:NET_FW_RULES_MAX 64
+net.h:NET_FW_RULE_TEXT_MAX 48
+net.h:NET_FW_SET 52
+net.h:NET_FW_STATUS 48
+net.h:NET_FW_UNSAVED 8
+net.h:NET_INFO 1
+net.h:NET_NAME_MAX 48
+net.h:NET_PING 2
+net.h:NET_PING_PAYLOAD 56
+net.h:NET_PING_TIMEOUT_MAX 10000
+net.h:NET_STATE_LINK_UP 2
+net.h:NET_STATE_NO_ADAPTER 0
+net.h:NET_STATE_ONLINE 3
+net.h:NET_STATE_UNPLUGGED 1
+net.h:NET_STATUS 0
+net.h:NET_STATUS_WIFI_PRESENT 1
+net.h:NET_STATUS_WIFI_PRIMARY 2
+net.h:NET_WIFI_BSS_CURRENT 4
+net.h:NET_WIFI_BSS_SAVED 2
+net.h:NET_WIFI_BSS_SUPPORTED 1
+net.h:NET_WIFI_CONNECT 35
+net.h:NET_WIFI_CONNECTED 7
+net.h:NET_WIFI_CONNECTING 5
+net.h:NET_WIFI_CONNECT_SAVE 1
+net.h:NET_WIFI_DISCONNECT 36
+net.h:NET_WIFI_DISCONNECTED 4
+net.h:NET_WIFI_ENABLE 39
+net.h:NET_WIFI_FAIL_ASSOC 4
+net.h:NET_WIFI_FAIL_AUTH 3
+net.h:NET_WIFI_FAIL_DEVICE 7
+net.h:NET_WIFI_FAIL_KICKED 9
+net.h:NET_WIFI_FAIL_LOST 8
+net.h:NET_WIFI_FAIL_NONE 0
+net.h:NET_WIFI_FAIL_NOT_FOUND 1
+net.h:NET_WIFI_FAIL_PASSWORD 5
+net.h:NET_WIFI_FAIL_TIMEOUT 6
+net.h:NET_WIFI_FAIL_UNSUPPORTED 2
+net.h:NET_WIFI_FLAG_FAILED 2
+net.h:NET_WIFI_FLAG_FIRMWARE_MISSING 16
+net.h:NET_WIFI_FLAG_ONLINE 8
+net.h:NET_WIFI_FLAG_RFKILL 32
+net.h:NET_WIFI_FLAG_SAVED 4
+net.h:NET_WIFI_FLAG_SCANNING 1
+net.h:NET_WIFI_FORGET 37
+net.h:NET_WIFI_HANDSHAKE 6
+net.h:NET_WIFI_KNOWN 38
+net.h:NET_WIFI_KNOWN_MAX 16
+net.h:NET_WIFI_KNOWN_NO_AUTO 2
+net.h:NET_WIFI_KNOWN_OPEN 1
+net.h:NET_WIFI_KNOWN_PRIORITY_MASK 3840
+net.h:NET_WIFI_KNOWN_PRIORITY_SHIFT 8
+net.h:NET_WIFI_KNOWN_SET 41
+net.h:NET_WIFI_LOG 40
+net.h:NET_WIFI_LOG_KERNEL_MAX 163840
+net.h:NET_WIFI_LOG_WITH_KERNEL 1
+net.h:NET_WIFI_NO_DEVICE 0
+net.h:NET_WIFI_OFF 3
+net.h:NET_WIFI_PASSPHRASE_MAX 64
+net.h:NET_WIFI_PRIORITY_DEFAULT 8
+net.h:NET_WIFI_PRIORITY_MAX 15
+net.h:NET_WIFI_RESULTS 34
+net.h:NET_WIFI_RESULTS_MAX 48
+net.h:NET_WIFI_SCAN 33
+net.h:NET_WIFI_SEC_ENTERPRISE 3
+net.h:NET_WIFI_SEC_OPEN 0
+net.h:NET_WIFI_SEC_OTHER 6
+net.h:NET_WIFI_SEC_WEP 4
+net.h:NET_WIFI_SEC_WPA1 5
+net.h:NET_WIFI_SEC_WPA2_PSK 1
+net.h:NET_WIFI_SEC_WPA3_SAE 2
+net.h:NET_WIFI_SSID_MAX 32
+net.h:NET_WIFI_STARTING 2
+net.h:NET_WIFI_STATUS 32
+net.h:NET_WIFI_UNAVAILABLE 1
+net.h:alignof(struct net_adapter_info) 8
+net.h:alignof(struct net_dns_info) 4
+net.h:alignof(struct net_fw_drop) 8
+net.h:alignof(struct net_fw_rule) 4
+net.h:alignof(struct net_fw_status) 8
+net.h:alignof(struct net_ping_result) 4
+net.h:alignof(struct net_status) 8
+net.h:alignof(struct net_wifi_bss) 4
+net.h:alignof(struct net_wifi_connect) 4
+net.h:alignof(struct net_wifi_known) 4
+net.h:alignof(struct net_wifi_status) 8
+net.h:offsetof(struct net_adapter_info, dns) 24
+net.h:offsetof(struct net_adapter_info, driver) 96
+net.h:offsetof(struct net_adapter_info, flags) 4
+net.h:offsetof(struct net_adapter_info, gateway) 20
+net.h:offsetof(struct net_adapter_info, ifname) 40
+net.h:offsetof(struct net_adapter_info, index) 0
+net.h:offsetof(struct net_adapter_info, ipv4) 12
+net.h:offsetof(struct net_adapter_info, lease_seconds) 28
+net.h:offsetof(struct net_adapter_info, link_changes) 184
+net.h:offsetof(struct net_adapter_info, location) 112
+net.h:offsetof(struct net_adapter_info, mac) 32
+net.h:offsetof(struct net_adapter_info, name) 48
+net.h:offsetof(struct net_adapter_info, netmask) 16
+net.h:offsetof(struct net_adapter_info, reserved) 38
+net.h:offsetof(struct net_adapter_info, rx_bytes) 136
+net.h:offsetof(struct net_adapter_info, rx_dropped) 160
+net.h:offsetof(struct net_adapter_info, rx_errors) 176
+net.h:offsetof(struct net_adapter_info, rx_packets) 128
+net.h:offsetof(struct net_adapter_info, speed_mbps) 8
+net.h:offsetof(struct net_adapter_info, tx_bytes) 152
+net.h:offsetof(struct net_adapter_info, tx_dropped) 168
+net.h:offsetof(struct net_adapter_info, tx_packets) 144
+net.h:offsetof(struct net_dns_info, adapter) 16
+net.h:offsetof(struct net_dns_info, count) 0
+net.h:offsetof(struct net_dns_info, domain) 24
+net.h:offsetof(struct net_dns_info, reserved) 20
+net.h:offsetof(struct net_dns_info, servers) 4
+net.h:offsetof(struct net_fw_drop, count) 24
+net.h:offsetof(struct net_fw_drop, destination) 12
+net.h:offsetof(struct net_fw_drop, destination_port) 18
+net.h:offsetof(struct net_fw_drop, protocol) 20
+net.h:offsetof(struct net_fw_drop, reserved) 21
+net.h:offsetof(struct net_fw_drop, reserved2) 28
+net.h:offsetof(struct net_fw_drop, source) 8
+net.h:offsetof(struct net_fw_drop, source_port) 16
+net.h:offsetof(struct net_fw_drop, uptime_ms) 0
+net.h:offsetof(struct net_fw_rule, port_first) 2
+net.h:offsetof(struct net_fw_rule, port_last) 4
+net.h:offsetof(struct net_fw_rule, prefix) 1
+net.h:offsetof(struct net_fw_rule, protocol) 0
+net.h:offsetof(struct net_fw_rule, reserved) 6
+net.h:offsetof(struct net_fw_rule, reserved2) 12
+net.h:offsetof(struct net_fw_rule, source) 8
+net.h:offsetof(struct net_fw_status, allowed) 40
+net.h:offsetof(struct net_fw_status, dropped_icmp) 32
+net.h:offsetof(struct net_fw_status, dropped_tcp) 16
+net.h:offsetof(struct net_fw_status, dropped_udp) 24
+net.h:offsetof(struct net_fw_status, flags) 0
+net.h:offsetof(struct net_fw_status, generation) 8
+net.h:offsetof(struct net_fw_status, rules) 4
+net.h:offsetof(struct net_fw_status, store) 48
+net.h:offsetof(struct net_ping_result, address) 0
+net.h:offsetof(struct net_ping_result, bytes) 12
+net.h:offsetof(struct net_ping_result, reserved) 20
+net.h:offsetof(struct net_ping_result, rtt_ms) 4
+net.h:offsetof(struct net_ping_result, sequence) 16
+net.h:offsetof(struct net_ping_result, ttl) 8
+net.h:offsetof(struct net_status, adapters) 8
+net.h:offsetof(struct net_status, flags) 4
+net.h:offsetof(struct net_status, gateway) 32
+net.h:offsetof(struct net_status, generation) 40
+net.h:offsetof(struct net_status, ipv4) 28
+net.h:offsetof(struct net_status, links_up) 12
+net.h:offsetof(struct net_status, primary) 20
+net.h:offsetof(struct net_status, reserved) 36
+net.h:offsetof(struct net_status, speed_mbps) 24
+net.h:offsetof(struct net_status, state) 0
+net.h:offsetof(struct net_status, unsupported) 16
+net.h:offsetof(struct net_status, unsupported_name) 48
+net.h:offsetof(struct net_wifi_bss, age_ms) 20
+net.h:offsetof(struct net_wifi_bss, bssid) 0
+net.h:offsetof(struct net_wifi_bss, channel) 10
+net.h:offsetof(struct net_wifi_bss, flags) 7
+net.h:offsetof(struct net_wifi_bss, frequency_mhz) 16
+net.h:offsetof(struct net_wifi_bss, security) 12
+net.h:offsetof(struct net_wifi_bss, signal_dbm) 8
+net.h:offsetof(struct net_wifi_bss, ssid) 24
+net.h:offsetof(struct net_wifi_bss, ssid_len) 6
+net.h:offsetof(struct net_wifi_connect, flags) 44
+net.h:offsetof(struct net_wifi_connect, passphrase) 48
+net.h:offsetof(struct net_wifi_connect, reserved) 120
+net.h:offsetof(struct net_wifi_connect, ssid) 0
+net.h:offsetof(struct net_wifi_connect, ssid_len) 40
+net.h:offsetof(struct net_wifi_known, flags) 44
+net.h:offsetof(struct net_wifi_known, ssid) 0
+net.h:offsetof(struct net_wifi_known, ssid_len) 40
+net.h:offsetof(struct net_wifi_status, adapter) 12
+net.h:offsetof(struct net_wifi_status, bssid) 40
+net.h:offsetof(struct net_wifi_status, channel) 16
+net.h:offsetof(struct net_wifi_status, device) 96
+net.h:offsetof(struct net_wifi_status, flags) 4
+net.h:offsetof(struct net_wifi_status, generation) 32
+net.h:offsetof(struct net_wifi_status, message) 144
+net.h:offsetof(struct net_wifi_status, quality) 47
+net.h:offsetof(struct net_wifi_status, reason) 8
+net.h:offsetof(struct net_wifi_status, reserved) 224
+net.h:offsetof(struct net_wifi_status, results) 28
+net.h:offsetof(struct net_wifi_status, security) 20
+net.h:offsetof(struct net_wifi_status, signal_dbm) 24
+net.h:offsetof(struct net_wifi_status, ssid) 48
+net.h:offsetof(struct net_wifi_status, ssid_len) 46
+net.h:offsetof(struct net_wifi_status, state) 0
+net.h:sizeof(struct net_adapter_info) 192
+net.h:sizeof(struct net_dns_info) 88
+net.h:sizeof(struct net_fw_drop) 32
+net.h:sizeof(struct net_fw_rule) 16
+net.h:sizeof(struct net_fw_status) 112
+net.h:sizeof(struct net_ping_result) 32
+net.h:sizeof(struct net_status) 96
+net.h:sizeof(struct net_wifi_bss) 64
+net.h:sizeof(struct net_wifi_connect) 128
+net.h:sizeof(struct net_wifi_known) 48
+net.h:sizeof(struct net_wifi_status) 256
+pipe.h:PIPE_ATOMIC_MAX 4096
+pipe.h:PIPE_AVAILABLE 3
+pipe.h:PIPE_BUFFER_SIZE 65536
+pipe.h:PIPE_CREATE 0
+pipe.h:PIPE_FLAGS 1
+pipe.h:PIPE_GET_FLAGS 2
+pipe.h:PIPE_MAX_PER_USER 64
+pipe.h:PIPE_MAX_TOTAL 256
+pipe.h:PIPE_NONBLOCK 1
+pipe.h:PIPE_SET_FLAGS 1
+pipe.h:PIPE_SPAWN 4
+pipe.h:PIPE_SPAWN_INHERIT -1
+pipe.h:STD_ERROR 2
+pipe.h:STD_INPUT 0
+pipe.h:STD_OUTPUT 1
+pipe.h:alignof(struct pipe_spawn) 8
+pipe.h:offsetof(struct pipe_spawn, argc) 16
+pipe.h:offsetof(struct pipe_spawn, argv) 8
+pipe.h:offsetof(struct pipe_spawn, flags) 36
+pipe.h:offsetof(struct pipe_spawn, program) 0
+pipe.h:offsetof(struct pipe_spawn, std) 24
+pipe.h:sizeof(struct pipe_spawn) 40
+process.h:INIT_BOOT_OPTIONS 3
+process.h:INIT_LOG 1
+process.h:INIT_LOG_FAIL 3
+process.h:INIT_LOG_INFO 0
+process.h:INIT_LOG_LINE_MAX 200
+process.h:INIT_LOG_OK 1
+process.h:INIT_LOG_WARN 2
+process.h:INIT_POWER 2
+process.h:INIT_RESCUE 4
+process.h:INIT_RESCUE_REASON_MAX 200
+process.h:PROCESS_GROUP_COUNT 5
+process.h:PROCESS_GROUP_SIGNAL 4
+process.h:PROCESS_OPEN 1
+process.h:PROCESS_SPAWN 3
+process.h:PROCESS_SPAWN_ACCOUNT_SERVICE 32
+process.h:PROCESS_SPAWN_DISK_SERVICE 64
+process.h:PROCESS_SPAWN_ENVIRONMENT 128
+process.h:PROCESS_SPAWN_FOREGROUND 4
+process.h:PROCESS_SPAWN_NET_SERVICE 16
+process.h:PROCESS_SPAWN_NEW_GROUP 1
+process.h:PROCESS_SPAWN_PROTECTED 2
+process.h:PROCESS_SPAWN_SESSION_MANAGER 8
+process.h:PROCESS_STATUS 2
+process.h:PROCESS_STATUS_ENDED 1
+process.h:PROCESS_STATUS_RUNNING 0
+process.h:alignof(struct process_spawn) 8
+process.h:alignof(struct process_spawn_env) 8
+process.h:alignof(struct process_spawned) 8
+process.h:alignof(struct process_status) 8
+process.h:offsetof(struct process_spawn, argc) 16
+process.h:offsetof(struct process_spawn, argv) 8
+process.h:offsetof(struct process_spawn, cwd) 24
+process.h:offsetof(struct process_spawn, flags) 44
+process.h:offsetof(struct process_spawn, gid) 52
+process.h:offsetof(struct process_spawn, program) 0
+process.h:offsetof(struct process_spawn, std) 32
+process.h:offsetof(struct process_spawn, uid) 48
+process.h:offsetof(struct process_spawn_env, envc) 64
+process.h:offsetof(struct process_spawn_env, envp) 56
+process.h:offsetof(struct process_spawn_env, spawn) 0
+process.h:offsetof(struct process_spawned, group) 8
+process.h:offsetof(struct process_spawned, handle) 16
+process.h:offsetof(struct process_spawned, pid) 0
+process.h:offsetof(struct process_spawned, reserved) 20
+process.h:offsetof(struct process_status, end_ms) 40
+process.h:offsetof(struct process_status, ended_by) 24
+process.h:offsetof(struct process_status, exit_code) 52
+process.h:offsetof(struct process_status, gid) 60
+process.h:offsetof(struct process_status, group) 8
+process.h:offsetof(struct process_status, parent_pid) 16
+process.h:offsetof(struct process_status, pid) 0
+process.h:offsetof(struct process_status, start_ms) 32
+process.h:offsetof(struct process_status, state) 48
+process.h:offsetof(struct process_status, uid) 56
+process.h:sizeof(struct process_spawn) 56
+process.h:sizeof(struct process_spawn_env) 72
+process.h:sizeof(struct process_spawned) 24
+process.h:sizeof(struct process_status) 64
+program.h:AT_BASE 7
+program.h:AT_CLKTCK 17
+program.h:AT_EGID 14
+program.h:AT_ENTRY 9
+program.h:AT_EUID 12
+program.h:AT_EXECFN 31
+program.h:AT_FLAGS 8
+program.h:AT_GID 13
+program.h:AT_HWCAP 16
+program.h:AT_HWCAP2 26
+program.h:AT_IGNORE 1
+program.h:AT_NULL 0
+program.h:AT_PAGESZ 6
+program.h:AT_PHDR 3
+program.h:AT_PHENT 4
+program.h:AT_PHNUM 5
+program.h:AT_PLATFORM 15
+program.h:AT_RANDOM 25
+program.h:AT_SECURE 23
+program.h:AT_UID 11
+program.h:KOVALEN_NOTE_NAME_SIZE 8
+program.h:KOVALEN_NOTE_PROGRAM 1
+program.h:KOVALEN_NOTE_SIZE 24
+protocol.h:WM_ACTION_ACTIVATE 1
+protocol.h:WM_ACTION_CLOSE 4
+protocol.h:WM_ACTION_MINIMIZE 2
+protocol.h:WM_ACTION_RESTORE 3
+protocol.h:WM_APP_NAME_MAX 32
+protocol.h:WM_CHANGE_ACTIVATED 4
+protocol.h:WM_CHANGE_CLOSED 2
+protocol.h:WM_CHANGE_CREATED 1
+protocol.h:WM_CHANGE_FULLSCREEN 9
+protocol.h:WM_CHANGE_MAXIMIZED 7
+protocol.h:WM_CHANGE_MINIMIZED 5
+protocol.h:WM_CHANGE_RESTORED 6
+protocol.h:WM_CHANGE_TITLE 3
+protocol.h:WM_CHANGE_UNMAXIMIZED 8
+protocol.h:WM_CREATE 2
+protocol.h:WM_DESTROY 3
+protocol.h:WM_DRAG_ANSWER 19
+protocol.h:WM_DRAG_BYTES_MAX 16384
+protocol.h:WM_DRAG_CANCEL 20
+protocol.h:WM_DRAG_CANCELLED 2
+protocol.h:WM_DRAG_COPY 1
+protocol.h:WM_DRAG_DATA 18
+protocol.h:WM_DRAG_DROPPED 1
+protocol.h:WM_DRAG_MOVE 2
+protocol.h:WM_DRAG_PATHS_MAX 256
+protocol.h:WM_DRAG_PIECE_MAX 224
+protocol.h:WM_DRAG_START 17
+protocol.h:WM_EV_ACTION_DONE 115
+protocol.h:WM_EV_CLOSE 106
+protocol.h:WM_EV_CREATED 102
+protocol.h:WM_EV_DRAG_DONE 124
+protocol.h:WM_EV_DRAG_ENTER 120
+protocol.h:WM_EV_DRAG_LEAVE 122
+protocol.h:WM_EV_DRAG_OVER 121
+protocol.h:WM_EV_DRAG_STARTED 119
+protocol.h:WM_EV_DROP 123
+protocol.h:WM_EV_FAILED 103
+protocol.h:WM_EV_FOCUS 105
+protocol.h:WM_EV_FRAME 111
+protocol.h:WM_EV_INPUT 104
+protocol.h:WM_EV_PRESENTED 109
+protocol.h:WM_EV_RESIZE 107
+protocol.h:WM_EV_STATS 116
+protocol.h:WM_EV_SUMMON 118
+protocol.h:WM_EV_TRAY 110
+protocol.h:WM_EV_TRAY_MENU 117
+protocol.h:WM_EV_VISIBLE 108
+protocol.h:WM_EV_WELCOME 101
+protocol.h:WM_EV_WINDOW 112
+protocol.h:WM_EV_WINDOW_CHANGED 114
+protocol.h:WM_EV_WINDOW_LIST_END 113
+protocol.h:WM_FLAGS_KNOWN 3
+protocol.h:WM_FLAG_FLIP 2
+protocol.h:WM_FLAG_RESIZABLE 1
+protocol.h:WM_FLIP 21
+protocol.h:WM_FRAME 10
+protocol.h:WM_FULLSCREEN 22
+protocol.h:WM_GET_STATS 14
+protocol.h:WM_HELLO 1
+protocol.h:WM_ICON_MAX 48
+protocol.h:WM_LIST_PAGE 16
+protocol.h:WM_LIST_WINDOWS 11
+protocol.h:WM_LOCK 7
+protocol.h:WM_NOTIFY 6
+protocol.h:WM_NOTIFY_BODY_MAX 152
+protocol.h:WM_NOTIFY_TITLE_MAX 48
+protocol.h:WM_PRESENT 4
+protocol.h:WM_PRESENT_RECTS 14
+protocol.h:WM_PROGRAM_MAX 32
+protocol.h:WM_PROTOCOL_VERSION 1
+protocol.h:WM_SET_CURSOR 16
+protocol.h:WM_SET_TITLE 5
+protocol.h:WM_STATE_ACTIVE 1
+protocol.h:WM_STATE_DESKTOP 16
+protocol.h:WM_STATE_FULLSCREEN 64
+protocol.h:WM_STATE_HIDDEN 32
+protocol.h:WM_STATE_MAXIMIZED 4
+protocol.h:WM_STATE_MINIMIZED 2
+protocol.h:WM_STATE_RESIZABLE 8
+protocol.h:WM_SUMMON_SHORTCUT 1
+protocol.h:WM_TITLE_MAX 64
+protocol.h:WM_TRAY_ITEM_BOLD 2
+protocol.h:WM_TRAY_ITEM_DISABLED 1
+protocol.h:WM_TRAY_ITEM_SEPARATOR 4
+protocol.h:WM_TRAY_LABEL_MAX 39
+protocol.h:WM_TRAY_MENU 15
+protocol.h:WM_TRAY_MENU_ITEMS 6
+protocol.h:WM_TRAY_PER_PROGRAM 4
+protocol.h:WM_TRAY_REMOVE 9
+protocol.h:WM_TRAY_SET 8
+protocol.h:WM_TRAY_TIP_MAX 96
+protocol.h:WM_WATCH_WINDOWS 12
+protocol.h:WM_WINDOWS_PER_PROGRAM 8
+protocol.h:WM_WINDOW_ACTION 13
+protocol.h:WM_WINDOW_MAX_SIDE 4096
+protocol.h:WM_WINDOW_MIN_SIDE 64
+protocol.h:alignof(struct wm_create) 4
+protocol.h:alignof(struct wm_drag_answer) 4
+protocol.h:alignof(struct wm_drag_cancel) 4
+protocol.h:alignof(struct wm_drag_data) 4
+protocol.h:alignof(struct wm_drag_start) 4
+protocol.h:alignof(struct wm_ev_action_done) 4
+protocol.h:alignof(struct wm_ev_created) 4
+protocol.h:alignof(struct wm_ev_drag) 4
+protocol.h:alignof(struct wm_ev_drag_done) 4
+protocol.h:alignof(struct wm_ev_drag_started) 4
+protocol.h:alignof(struct wm_ev_failed) 4
+protocol.h:alignof(struct wm_ev_frame) 8
+protocol.h:alignof(struct wm_ev_input) 8
+protocol.h:alignof(struct wm_ev_presented) 4
+protocol.h:alignof(struct wm_ev_resize) 4
+protocol.h:alignof(struct wm_ev_state) 4
+protocol.h:alignof(struct wm_ev_stats) 8
+protocol.h:alignof(struct wm_ev_summon) 4
+protocol.h:alignof(struct wm_ev_tray) 4
+protocol.h:alignof(struct wm_ev_tray_menu) 4
+protocol.h:alignof(struct wm_ev_welcome) 4
+protocol.h:alignof(struct wm_ev_window) 8
+protocol.h:alignof(struct wm_ev_window_list_end) 4
+protocol.h:alignof(struct wm_flip) 4
+protocol.h:alignof(struct wm_fullscreen) 4
+protocol.h:alignof(struct wm_get_stats) 4
+protocol.h:alignof(struct wm_header) 4
+protocol.h:alignof(struct wm_hello) 4
+protocol.h:alignof(struct wm_list_windows) 4
+protocol.h:alignof(struct wm_notify) 4
+protocol.h:alignof(struct wm_present) 4
+protocol.h:alignof(struct wm_rect) 4
+protocol.h:alignof(struct wm_set_cursor) 4
+protocol.h:alignof(struct wm_set_title) 4
+protocol.h:alignof(struct wm_tray_menu) 4
+protocol.h:alignof(struct wm_tray_menu_item) 1
+protocol.h:alignof(struct wm_tray_remove) 4
+protocol.h:alignof(struct wm_tray_set) 4
+protocol.h:alignof(struct wm_watch_windows) 4
+protocol.h:alignof(struct wm_window_action) 4
+protocol.h:alignof(struct wm_window_entry) 8
+protocol.h:offsetof(struct wm_create, flags) 20
+protocol.h:offsetof(struct wm_create, header) 0
+protocol.h:offsetof(struct wm_create, height) 16
+protocol.h:offsetof(struct wm_create, icon) 88
+protocol.h:offsetof(struct wm_create, request) 8
+protocol.h:offsetof(struct wm_create, title) 24
+protocol.h:offsetof(struct wm_create, width) 12
+protocol.h:offsetof(struct wm_drag_answer, action) 12
+protocol.h:offsetof(struct wm_drag_answer, drag) 8
+protocol.h:offsetof(struct wm_drag_answer, header) 0
+protocol.h:offsetof(struct wm_drag_cancel, drag) 8
+protocol.h:offsetof(struct wm_drag_cancel, header) 0
+protocol.h:offsetof(struct wm_drag_cancel, reserved) 12
+protocol.h:offsetof(struct wm_drag_data, data) 24
+protocol.h:offsetof(struct wm_drag_data, header) 0
+protocol.h:offsetof(struct wm_drag_data, length) 16
+protocol.h:offsetof(struct wm_drag_data, offset) 12
+protocol.h:offsetof(struct wm_drag_data, request) 8
+protocol.h:offsetof(struct wm_drag_data, reserved) 20
+protocol.h:offsetof(struct wm_drag_start, actions) 12
+protocol.h:offsetof(struct wm_drag_start, bytes) 20
+protocol.h:offsetof(struct wm_drag_start, count) 16
+protocol.h:offsetof(struct wm_drag_start, header) 0
+protocol.h:offsetof(struct wm_drag_start, request) 8
+protocol.h:offsetof(struct wm_ev_action_done, error) 12
+protocol.h:offsetof(struct wm_ev_action_done, header) 0
+protocol.h:offsetof(struct wm_ev_action_done, request) 8
+protocol.h:offsetof(struct wm_ev_created, header) 0
+protocol.h:offsetof(struct wm_ev_created, height) 16
+protocol.h:offsetof(struct wm_ev_created, request) 8
+protocol.h:offsetof(struct wm_ev_created, serial) 20
+protocol.h:offsetof(struct wm_ev_created, stride) 24
+protocol.h:offsetof(struct wm_ev_created, width) 12
+protocol.h:offsetof(struct wm_ev_drag, action) 28
+protocol.h:offsetof(struct wm_ev_drag, actions) 24
+protocol.h:offsetof(struct wm_ev_drag, bytes) 36
+protocol.h:offsetof(struct wm_ev_drag, count) 32
+protocol.h:offsetof(struct wm_ev_drag, drag) 8
+protocol.h:offsetof(struct wm_ev_drag, header) 0
+protocol.h:offsetof(struct wm_ev_drag, modifiers) 20
+protocol.h:offsetof(struct wm_ev_drag, x) 12
+protocol.h:offsetof(struct wm_ev_drag, y) 16
+protocol.h:offsetof(struct wm_ev_drag_done, action) 16
+protocol.h:offsetof(struct wm_ev_drag_done, drag) 8
+protocol.h:offsetof(struct wm_ev_drag_done, header) 0
+protocol.h:offsetof(struct wm_ev_drag_done, reserved) 20
+protocol.h:offsetof(struct wm_ev_drag_done, result) 12
+protocol.h:offsetof(struct wm_ev_drag_started, drag) 16
+protocol.h:offsetof(struct wm_ev_drag_started, error) 12
+protocol.h:offsetof(struct wm_ev_drag_started, header) 0
+protocol.h:offsetof(struct wm_ev_drag_started, request) 8
+protocol.h:offsetof(struct wm_ev_drag_started, reserved) 20
+protocol.h:offsetof(struct wm_ev_failed, error) 12
+protocol.h:offsetof(struct wm_ev_failed, header) 0
+protocol.h:offsetof(struct wm_ev_failed, request) 8
+protocol.h:offsetof(struct wm_ev_frame, frame) 8
+protocol.h:offsetof(struct wm_ev_frame, header) 0
+protocol.h:offsetof(struct wm_ev_frame, next_ns) 32
+protocol.h:offsetof(struct wm_ev_frame, period_ns) 24
+protocol.h:offsetof(struct wm_ev_frame, time_ns) 16
+protocol.h:offsetof(struct wm_ev_input, event) 8
+protocol.h:offsetof(struct wm_ev_input, header) 0
+protocol.h:offsetof(struct wm_ev_presented, header) 0
+protocol.h:offsetof(struct wm_ev_presented, reserved) 12
+protocol.h:offsetof(struct wm_ev_presented, serial) 8
+protocol.h:offsetof(struct wm_ev_resize, header) 0
+protocol.h:offsetof(struct wm_ev_resize, height) 16
+protocol.h:offsetof(struct wm_ev_resize, serial) 8
+protocol.h:offsetof(struct wm_ev_resize, stride) 20
+protocol.h:offsetof(struct wm_ev_resize, width) 12
+protocol.h:offsetof(struct wm_ev_state, header) 0
+protocol.h:offsetof(struct wm_ev_state, on) 8
+protocol.h:offsetof(struct wm_ev_state, reserved) 12
+protocol.h:offsetof(struct wm_ev_stats, callbacks) 112
+protocol.h:offsetof(struct wm_ev_stats, compose_ns_avg) 80
+protocol.h:offsetof(struct wm_ev_stats, compose_ns_max) 88
+protocol.h:offsetof(struct wm_ev_stats, copy_ns_avg) 96
+protocol.h:offsetof(struct wm_ev_stats, frames) 24
+protocol.h:offsetof(struct wm_ev_stats, header) 0
+protocol.h:offsetof(struct wm_ev_stats, last_frame) 40
+protocol.h:offsetof(struct wm_ev_stats, last_pixels) 56
+protocol.h:offsetof(struct wm_ev_stats, last_time_ns) 48
+protocol.h:offsetof(struct wm_ev_stats, late_ns_max) 104
+protocol.h:offsetof(struct wm_ev_stats, missed) 32
+protocol.h:offsetof(struct wm_ev_stats, period_ns) 16
+protocol.h:offsetof(struct wm_ev_stats, pixels) 64
+protocol.h:offsetof(struct wm_ev_stats, refresh_mhz) 12
+protocol.h:offsetof(struct wm_ev_stats, request) 8
+protocol.h:offsetof(struct wm_ev_stats, screen_pixels) 72
+protocol.h:offsetof(struct wm_ev_summon, header) 0
+protocol.h:offsetof(struct wm_ev_summon, reason) 8
+protocol.h:offsetof(struct wm_ev_summon, reserved) 12
+protocol.h:offsetof(struct wm_ev_tray, button) 12
+protocol.h:offsetof(struct wm_ev_tray, header) 0
+protocol.h:offsetof(struct wm_ev_tray, id) 8
+protocol.h:offsetof(struct wm_ev_tray_menu, header) 0
+protocol.h:offsetof(struct wm_ev_tray_menu, id) 8
+protocol.h:offsetof(struct wm_ev_tray_menu, item) 12
+protocol.h:offsetof(struct wm_ev_welcome, header) 0
+protocol.h:offsetof(struct wm_ev_welcome, refresh_mhz) 24
+protocol.h:offsetof(struct wm_ev_welcome, screen_height) 16
+protocol.h:offsetof(struct wm_ev_welcome, screen_width) 12
+protocol.h:offsetof(struct wm_ev_welcome, version) 8
+protocol.h:offsetof(struct wm_ev_welcome, work_height) 20
+protocol.h:offsetof(struct wm_ev_window, change) 12
+protocol.h:offsetof(struct wm_ev_window, entry) 16
+protocol.h:offsetof(struct wm_ev_window, header) 0
+protocol.h:offsetof(struct wm_ev_window, request) 8
+protocol.h:offsetof(struct wm_ev_window_list_end, count) 12
+protocol.h:offsetof(struct wm_ev_window_list_end, header) 0
+protocol.h:offsetof(struct wm_ev_window_list_end, more) 16
+protocol.h:offsetof(struct wm_ev_window_list_end, request) 8
+protocol.h:offsetof(struct wm_ev_window_list_end, reserved) 20
+protocol.h:offsetof(struct wm_flip, frame) 12
+protocol.h:offsetof(struct wm_flip, header) 0
+protocol.h:offsetof(struct wm_flip, serial) 8
+protocol.h:offsetof(struct wm_fullscreen, header) 0
+protocol.h:offsetof(struct wm_fullscreen, on) 8
+protocol.h:offsetof(struct wm_fullscreen, reserved) 12
+protocol.h:offsetof(struct wm_get_stats, header) 0
+protocol.h:offsetof(struct wm_get_stats, request) 8
+protocol.h:offsetof(struct wm_get_stats, reserved) 12
+protocol.h:offsetof(struct wm_header, type) 0
+protocol.h:offsetof(struct wm_header, window) 4
+protocol.h:offsetof(struct wm_hello, header) 0
+protocol.h:offsetof(struct wm_hello, reserved) 12
+protocol.h:offsetof(struct wm_hello, version) 8
+protocol.h:offsetof(struct wm_list_windows, after) 12
+protocol.h:offsetof(struct wm_list_windows, header) 0
+protocol.h:offsetof(struct wm_list_windows, request) 8
+protocol.h:offsetof(struct wm_notify, body) 56
+protocol.h:offsetof(struct wm_notify, header) 0
+protocol.h:offsetof(struct wm_notify, icon) 208
+protocol.h:offsetof(struct wm_notify, title) 8
+protocol.h:offsetof(struct wm_present, count) 12
+protocol.h:offsetof(struct wm_present, header) 0
+protocol.h:offsetof(struct wm_present, rects) 16
+protocol.h:offsetof(struct wm_present, serial) 8
+protocol.h:offsetof(struct wm_rect, h) 12
+protocol.h:offsetof(struct wm_rect, w) 8
+protocol.h:offsetof(struct wm_rect, x) 0
+protocol.h:offsetof(struct wm_rect, y) 4
+protocol.h:offsetof(struct wm_set_cursor, cursor) 8
+protocol.h:offsetof(struct wm_set_cursor, header) 0
+protocol.h:offsetof(struct wm_set_cursor, reserved) 12
+protocol.h:offsetof(struct wm_set_title, header) 0
+protocol.h:offsetof(struct wm_set_title, title) 8
+protocol.h:offsetof(struct wm_tray_menu, count) 12
+protocol.h:offsetof(struct wm_tray_menu, header) 0
+protocol.h:offsetof(struct wm_tray_menu, id) 8
+protocol.h:offsetof(struct wm_tray_menu, items) 16
+protocol.h:offsetof(struct wm_tray_menu_item, flags) 0
+protocol.h:offsetof(struct wm_tray_menu_item, label) 1
+protocol.h:offsetof(struct wm_tray_remove, header) 0
+protocol.h:offsetof(struct wm_tray_remove, id) 8
+protocol.h:offsetof(struct wm_tray_set, header) 0
+protocol.h:offsetof(struct wm_tray_set, icon) 12
+protocol.h:offsetof(struct wm_tray_set, id) 8
+protocol.h:offsetof(struct wm_tray_set, tooltip) 60
+protocol.h:offsetof(struct wm_watch_windows, header) 0
+protocol.h:offsetof(struct wm_watch_windows, on) 8
+protocol.h:offsetof(struct wm_watch_windows, reserved) 12
+protocol.h:offsetof(struct wm_window_action, action) 8
+protocol.h:offsetof(struct wm_window_action, header) 0
+protocol.h:offsetof(struct wm_window_action, request) 12
+protocol.h:offsetof(struct wm_window_entry, app) 120
+protocol.h:offsetof(struct wm_window_entry, icon) 152
+protocol.h:offsetof(struct wm_window_entry, id) 0
+protocol.h:offsetof(struct wm_window_entry, pid) 8
+protocol.h:offsetof(struct wm_window_entry, program) 88
+protocol.h:offsetof(struct wm_window_entry, state) 4
+protocol.h:offsetof(struct wm_window_entry, title) 24
+protocol.h:offsetof(struct wm_window_entry, uid) 16
+protocol.h:offsetof(struct wm_window_entry, workspace) 20
+protocol.h:sizeof(struct wm_create) 136
+protocol.h:sizeof(struct wm_drag_answer) 16
+protocol.h:sizeof(struct wm_drag_cancel) 16
+protocol.h:sizeof(struct wm_drag_data) 248
+protocol.h:sizeof(struct wm_drag_start) 24
+protocol.h:sizeof(struct wm_ev_action_done) 16
+protocol.h:sizeof(struct wm_ev_created) 28
+protocol.h:sizeof(struct wm_ev_drag) 40
+protocol.h:sizeof(struct wm_ev_drag_done) 24
+protocol.h:sizeof(struct wm_ev_drag_started) 24
+protocol.h:sizeof(struct wm_ev_failed) 16
+protocol.h:sizeof(struct wm_ev_frame) 40
+protocol.h:sizeof(struct wm_ev_input) 64
+protocol.h:sizeof(struct wm_ev_presented) 16
+protocol.h:sizeof(struct wm_ev_resize) 24
+protocol.h:sizeof(struct wm_ev_state) 16
+protocol.h:sizeof(struct wm_ev_stats) 120
+protocol.h:sizeof(struct wm_ev_summon) 16
+protocol.h:sizeof(struct wm_ev_tray) 16
+protocol.h:sizeof(struct wm_ev_tray_menu) 16
+protocol.h:sizeof(struct wm_ev_welcome) 28
+protocol.h:sizeof(struct wm_ev_window) 216
+protocol.h:sizeof(struct wm_ev_window_list_end) 24
+protocol.h:sizeof(struct wm_flip) 16
+protocol.h:sizeof(struct wm_fullscreen) 16
+protocol.h:sizeof(struct wm_get_stats) 16
+protocol.h:sizeof(struct wm_header) 8
+protocol.h:sizeof(struct wm_hello) 16
+protocol.h:sizeof(struct wm_list_windows) 16
+protocol.h:sizeof(struct wm_notify) 256
+protocol.h:sizeof(struct wm_present) 240
+protocol.h:sizeof(struct wm_rect) 16
+protocol.h:sizeof(struct wm_set_cursor) 16
+protocol.h:sizeof(struct wm_set_title) 72
+protocol.h:sizeof(struct wm_tray_menu) 256
+protocol.h:sizeof(struct wm_tray_menu_item) 40
+protocol.h:sizeof(struct wm_tray_remove) 12
+protocol.h:sizeof(struct wm_tray_set) 156
+protocol.h:sizeof(struct wm_watch_windows) 16
+protocol.h:sizeof(struct wm_window_action) 16
+protocol.h:sizeof(struct wm_window_entry) 200
+signal.h:SIGALRM 14
+signal.h:SIGBUS 7
+signal.h:SIGCHLD 17
+signal.h:SIGFPE 8
+signal.h:SIGHUP 1
+signal.h:SIGILL 4
+signal.h:SIGINT 2
+signal.h:SIGKILL 9
+signal.h:SIGNAL_ACTION 0
+signal.h:SIGNAL_ALTSTACK 7
+signal.h:SIGNAL_BLOCK 0
+signal.h:SIGNAL_DEFAULT 0
+signal.h:SIGNAL_FPU_FXSAVE 0
+signal.h:SIGNAL_FPU_INFO_OFFSET 464
+signal.h:SIGNAL_FPU_XSAVE 1
+signal.h:SIGNAL_FROM_FAULT 3
+signal.h:SIGNAL_FROM_KERNEL 2
+signal.h:SIGNAL_FROM_PROCESS 0
+signal.h:SIGNAL_FROM_QUEUE 4
+signal.h:SIGNAL_FROM_THREAD 1
+signal.h:SIGNAL_IGNORE 1
+signal.h:SIGNAL_MASK 1
+signal.h:SIGNAL_MAX 64
+signal.h:SIGNAL_NODEFER 2
+signal.h:SIGNAL_ONSTACK 8
+signal.h:SIGNAL_PENDING 4
+signal.h:SIGNAL_QUEUE_PROCESS 32
+signal.h:SIGNAL_QUEUE_USER 128
+signal.h:SIGNAL_RESETHAND 4
+signal.h:SIGNAL_RESTART 1
+signal.h:SIGNAL_RETURN 6
+signal.h:SIGNAL_SEND 2
+signal.h:SIGNAL_SEND_ALL 11
+signal.h:SIGNAL_SEND_THREAD 3
+signal.h:SIGNAL_SEND_THREAD_VALUE 9
+signal.h:SIGNAL_SEND_TREE 10
+signal.h:SIGNAL_SEND_VALUE 8
+signal.h:SIGNAL_SETMASK 2
+signal.h:SIGNAL_STACK_DISABLE 2
+signal.h:SIGNAL_STACK_MIN 2048
+signal.h:SIGNAL_STACK_ONSTACK 1
+signal.h:SIGNAL_STACK_SIZE 16384
+signal.h:SIGNAL_SUSPEND 5
+signal.h:SIGNAL_UNBLOCK 1
+signal.h:SIGNAL_WAIT 12
+signal.h:SIGPIPE 13
+signal.h:SIGQUIT 3
+signal.h:SIGSEGV 11
+signal.h:SIGTERM 15
+signal.h:SIGTRAP 5
+signal.h:SIGUSR1 10
+signal.h:SIGUSR2 12
+signal.h:alignof(struct signal_action) 8
+signal.h:alignof(struct signal_context) 8
+signal.h:alignof(struct signal_fpu_info) 8
+signal.h:alignof(struct signal_frame) 8
+signal.h:alignof(struct signal_info) 8
+signal.h:alignof(struct signal_stack) 8
+signal.h:offsetof(struct signal_action, flags) 16
+signal.h:offsetof(struct signal_action, handler) 0
+signal.h:offsetof(struct signal_action, mask) 8
+signal.h:offsetof(struct signal_action, reserved) 20
+signal.h:offsetof(struct signal_action, restorer) 24
+signal.h:offsetof(struct signal_context, blocked) 144
+signal.h:offsetof(struct signal_context, fpu) 160
+signal.h:offsetof(struct signal_context, magic) 152
+signal.h:offsetof(struct signal_context, r10) 40
+signal.h:offsetof(struct signal_context, r11) 32
+signal.h:offsetof(struct signal_context, r12) 24
+signal.h:offsetof(struct signal_context, r13) 16
+signal.h:offsetof(struct signal_context, r14) 8
+signal.h:offsetof(struct signal_context, r15) 0
+signal.h:offsetof(struct signal_context, r8) 56
+signal.h:offsetof(struct signal_context, r9) 48
+signal.h:offsetof(struct signal_context, rax) 112
+signal.h:offsetof(struct signal_context, rbp) 64
+signal.h:offsetof(struct signal_context, rbx) 104
+signal.h:offsetof(struct signal_context, rcx) 96
+signal.h:offsetof(struct signal_context, rdi) 72
+signal.h:offsetof(struct signal_context, rdx) 88
+signal.h:offsetof(struct signal_context, rflags) 128
+signal.h:offsetof(struct signal_context, rip) 120
+signal.h:offsetof(struct signal_context, rsi) 80
+signal.h:offsetof(struct signal_context, rsp) 136
+signal.h:offsetof(struct signal_fpu_info, features) 8
+signal.h:offsetof(struct signal_fpu_info, format) 16
+signal.h:offsetof(struct signal_fpu_info, magic) 0
+signal.h:offsetof(struct signal_fpu_info, reserved) 20
+signal.h:offsetof(struct signal_fpu_info, size) 4
+signal.h:offsetof(struct signal_frame, context) 40
+signal.h:offsetof(struct signal_frame, info) 8
+signal.h:offsetof(struct signal_frame, return_address) 0
+signal.h:offsetof(struct signal_info, child_pid) 24
+signal.h:offsetof(struct signal_info, code) 4
+signal.h:offsetof(struct signal_info, fault_address) 24
+signal.h:offsetof(struct signal_info, sender_pid) 8
+signal.h:offsetof(struct signal_info, sender_uid) 16
+signal.h:offsetof(struct signal_info, signal) 0
+signal.h:offsetof(struct signal_info, status) 20
+signal.h:offsetof(struct signal_info, value) 24
+signal.h:offsetof(struct signal_stack, base) 0
+signal.h:offsetof(struct signal_stack, flags) 8
+signal.h:offsetof(struct signal_stack, reserved) 12
+signal.h:offsetof(struct signal_stack, size) 16
+signal.h:sizeof(struct signal_action) 32
+signal.h:sizeof(struct signal_context) 672
+signal.h:sizeof(struct signal_fpu_info) 48
+signal.h:sizeof(struct signal_frame) 712
+signal.h:sizeof(struct signal_info) 32
+signal.h:sizeof(struct signal_stack) 24
+socket.h:SOCKET_ACCEPT 3
+socket.h:SOCKET_BACKLOG_MAX 128
+socket.h:SOCKET_BIND 1
+socket.h:SOCKET_BUFFER_MAX 262144
+socket.h:SOCKET_BUFFER_MIN 4096
+socket.h:SOCKET_CONNECT 4
+socket.h:SOCKET_CREATE 0
+socket.h:SOCKET_DATAGRAM 2
+socket.h:SOCKET_EPHEMERAL_FIRST 49152
+socket.h:SOCKET_GETOPT 12
+socket.h:SOCKET_INFO_ORPHAN 1
+socket.h:SOCKET_LIST 14
+socket.h:SOCKET_LISTEN 2
+socket.h:SOCKET_NAME 10
+socket.h:SOCKET_NONBLOCK 1
+socket.h:SOCKET_OPT_ERROR 8
+socket.h:SOCKET_OPT_FIREWALL 12
+socket.h:SOCKET_OPT_FIREWALL_DROPS 13
+socket.h:SOCKET_OPT_KEEPALIVE 11
+socket.h:SOCKET_OPT_NODELAY 2
+socket.h:SOCKET_OPT_NONBLOCK 1
+socket.h:SOCKET_OPT_RECV_BUFFER 6
+socket.h:SOCKET_OPT_RECV_TIMEOUT 4
+socket.h:SOCKET_OPT_REUSEADDR 3
+socket.h:SOCKET_OPT_SEND_BUFFER 7
+socket.h:SOCKET_OPT_SEND_TIMEOUT 5
+socket.h:SOCKET_OPT_STATE 10
+socket.h:SOCKET_OPT_TYPE 9
+socket.h:SOCKET_POLL 13
+socket.h:SOCKET_RANDOM 15
+socket.h:SOCKET_RANDOM_MAX 256
+socket.h:SOCKET_RECV 6
+socket.h:SOCKET_RECVFROM 8
+socket.h:SOCKET_SEND 5
+socket.h:SOCKET_SENDTO 7
+socket.h:SOCKET_SETOPT 11
+socket.h:SOCKET_SHUTDOWN 9
+socket.h:SOCKET_SHUT_BOTH 3
+socket.h:SOCKET_SHUT_READ 1
+socket.h:SOCKET_SHUT_WRITE 2
+socket.h:SOCKET_STATE_BOUND 11
+socket.h:SOCKET_STATE_CLOSED 0
+socket.h:SOCKET_STATE_CLOSE_WAIT 7
+socket.h:SOCKET_STATE_CLOSING 8
+socket.h:SOCKET_STATE_CONNECTED 12
+socket.h:SOCKET_STATE_ESTABLISHED 4
+socket.h:SOCKET_STATE_FIN_WAIT_1 5
+socket.h:SOCKET_STATE_FIN_WAIT_2 6
+socket.h:SOCKET_STATE_LAST_ACK 9
+socket.h:SOCKET_STATE_LISTEN 1
+socket.h:SOCKET_STATE_SYN_RECEIVED 3
+socket.h:SOCKET_STATE_SYN_SENT 2
+socket.h:SOCKET_STATE_TIME_WAIT 10
+socket.h:SOCKET_STREAM 1
+socket.h:alignof(struct socket_address) 4
+socket.h:alignof(struct socket_info) 8
+socket.h:offsetof(struct socket_address, address) 0
+socket.h:offsetof(struct socket_address, port) 4
+socket.h:offsetof(struct socket_address, reserved) 6
+socket.h:offsetof(struct socket_info, bytes_received) 48
+socket.h:offsetof(struct socket_info, bytes_sent) 56
+socket.h:offsetof(struct socket_info, cwnd) 72
+socket.h:offsetof(struct socket_info, flags) 36
+socket.h:offsetof(struct socket_info, local) 8
+socket.h:offsetof(struct socket_info, pid) 24
+socket.h:offsetof(struct socket_info, receive_queue) 40
+socket.h:offsetof(struct socket_info, remote) 16
+socket.h:offsetof(struct socket_info, reserved) 76
+socket.h:offsetof(struct socket_info, retransmits) 64
+socket.h:offsetof(struct socket_info, rtt_ms) 68
+socket.h:offsetof(struct socket_info, send_queue) 44
+socket.h:offsetof(struct socket_info, state) 4
+socket.h:offsetof(struct socket_info, type) 0
+socket.h:offsetof(struct socket_info, uid) 32
+socket.h:sizeof(struct socket_address) 8
+socket.h:sizeof(struct socket_info) 80
+syscall.h:ACCOUNT_LIST_MAX 16
+syscall.h:ACCOUNT_NAME_MAX 32
+syscall.h:CONSOLE_DEFAULT_COLUMNS 80
+syscall.h:CONSOLE_DEFAULT_ROWS 25
+syscall.h:CONSOLE_ECHO 2
+syscall.h:CONSOLE_ENTER_CR 8
+syscall.h:CONSOLE_INFO_INPUT_REDIRECTED 4
+syscall.h:CONSOLE_INFO_OUTPUT_REDIRECTED 8
+syscall.h:CONSOLE_INFO_SIZE_GUESSED 2
+syscall.h:CONSOLE_INFO_WINDOW 1
+syscall.h:CONSOLE_LINE_MAX 1024
+syscall.h:CONSOLE_LINE_MODE 1
+syscall.h:CONSOLE_MODE_DEFAULT 4
+syscall.h:CONSOLE_MODE_DEPTH 8
+syscall.h:CONSOLE_MODE_GET 0
+syscall.h:CONSOLE_MODE_GET_TERMINAL 3
+syscall.h:CONSOLE_MODE_SET 1
+syscall.h:CONSOLE_MODE_SET_FLUSH 2
+syscall.h:CONSOLE_READ_TIMEOUT 1
+syscall.h:CONSOLE_SIGNALS 4
+syscall.h:CPU_STATS_MAX 64
+syscall.h:EXIT_KILLED -1000
+syscall.h:HANDLE_HUNG_UP 2
+syscall.h:HANDLE_INVALID 4
+syscall.h:HANDLE_READABLE 1
+syscall.h:HANDLE_WAIT_MAX 128
+syscall.h:HANDLE_WRITABLE 8
+syscall.h:LINK_HARD 2
+syscall.h:LINK_LSTAT 3
+syscall.h:LINK_OP_COUNT 4
+syscall.h:LINK_READ 1
+syscall.h:LINK_SYMLINK 0
+syscall.h:LOGIN_CHANGE 4
+syscall.h:LOGIN_CHANGE_REQUIRED 1
+syscall.h:LOGIN_FLAG_DEFAULT_ROOT 1
+syscall.h:LOGIN_FLAG_IN_MEMORY 2
+syscall.h:LOGIN_FLAG_MUST_CHANGE 4
+syscall.h:LOGIN_FLAG_RECOVERY_KEY 8
+syscall.h:LOGIN_INFO 0
+syscall.h:LOGIN_LOCK 7
+syscall.h:LOGIN_LOGOUT 2
+syscall.h:LOGIN_NEW_PASSWORD_MIN 4
+syscall.h:LOGIN_READY 6
+syscall.h:LOGIN_READY_FIRST 1
+syscall.h:LOGIN_SECURE_ATTENTION 1
+syscall.h:LOGIN_SECURE_INFO 8
+syscall.h:LOGIN_SECURE_LOCKED 2
+syscall.h:LOGIN_TRY 1
+syscall.h:LOGIN_UNLOCK 3
+syscall.h:LOGIN_WAIT 5
+syscall.h:MAP_READ 1
+syscall.h:MAP_WRITE 2
+syscall.h:NO_HANDLE -1
+syscall.h:PORT_KERNEL_EXTRA 8
+syscall.h:PORT_MESSAGE_MAX 256
+syscall.h:PORT_NAME_MAX 32
+syscall.h:PORT_QUEUE_MAX 64
+syscall.h:PORT_SENDER_SHARE 32
+syscall.h:POWER_OFF 1
+syscall.h:POWER_POLICY_BUTTON_CANCEL 2
+syscall.h:POWER_POLICY_BUTTON_SHOWN 1
+syscall.h:POWER_POLICY_CPU_PROFILE 3
+syscall.h:POWER_POLICY_LID 0
+syscall.h:POWER_POLICY_SAVER_ON_BATTERY 4
+syscall.h:POWER_RESTART 2
+syscall.h:PROCESS_ENTRY_FINISHED 1
+syscall.h:PROCESS_ENTRY_FOREGROUND 2
+syscall.h:PROCESS_ENTRY_INIT 16
+syscall.h:PROCESS_ENTRY_PRIORITY_SHIFT 8
+syscall.h:PROCESS_ENTRY_RUNNING 0
+syscall.h:PROCESS_ENTRY_SERVICE 8
+syscall.h:PROCESS_ENTRY_SUSPENDED 4
+syscall.h:PROCESS_ENTRY_SYSTEM 1
+syscall.h:PROCESS_LIST_MAX 256
+syscall.h:PROGRAM_NAME_MAX 64
+syscall.h:RIGHT_READ 1
+syscall.h:RIGHT_RECEIVE 8
+syscall.h:RIGHT_SEND 4
+syscall.h:RIGHT_TRANSFER 16
+syscall.h:RIGHT_WRITE 2
+syscall.h:SPAWN_MAX_ARGS 32
+syscall.h:SPAWN_MAX_ARG_BYTES 4096
+syscall.h:SPAWN_MAX_ENV 256
+syscall.h:SPAWN_MAX_ENV_BYTES 16384
+syscall.h:SYS_ACCOUNT_LIST 52
+syscall.h:SYS_AUDIO 61
+syscall.h:SYS_CHDIR 35
+syscall.h:SYS_CHMOD 49
+syscall.h:SYS_CHOWN 50
+syscall.h:SYS_CLIPBOARD_CLEAR 56
+syscall.h:SYS_CLIPBOARD_GET 54
+syscall.h:SYS_CLIPBOARD_INFO 55
+syscall.h:SYS_CLIPBOARD_SET 53
+syscall.h:SYS_CLOCK 77
+syscall.h:SYS_CONSOLE_INFO 89
+syscall.h:SYS_CONSOLE_MODE 90
+syscall.h:SYS_CONSOLE_READ 2
+syscall.h:SYS_CONSOLE_WRITE 1
+syscall.h:SYS_COUNT 93
+syscall.h:SYS_CPU_STATS 47
+syscall.h:SYS_DIR_CREATE 29
+syscall.h:SYS_DIR_DELETE 31
+syscall.h:SYS_DIR_READ 27
+syscall.h:SYS_DISK 64
+syscall.h:SYS_DISPLAY_INFO 41
+syscall.h:SYS_DISPLAY_OPEN 40
+syscall.h:SYS_DISPLAY_PRESENT 42
+syscall.h:SYS_EXIT 0
+syscall.h:SYS_FILE_DELETE 30
+syscall.h:SYS_FILE_FSTAT 26
+syscall.h:SYS_FILE_OPEN 21
+syscall.h:SYS_FILE_READ 22
+syscall.h:SYS_FILE_REPLACE 92
+syscall.h:SYS_FILE_SEEK 24
+syscall.h:SYS_FILE_STAT 28
+syscall.h:SYS_FILE_SYNC 91
+syscall.h:SYS_FILE_TRUNCATE 25
+syscall.h:SYS_FILE_WRITE 23
+syscall.h:SYS_FS_INFO 34
+syscall.h:SYS_FS_SYNC 33
+syscall.h:SYS_FUTEX 72
+syscall.h:SYS_GETCWD 36
+syscall.h:SYS_GETPID 6
+syscall.h:SYS_HANDLE_CLOSE 13
+syscall.h:SYS_HANDLE_WAIT 43
+syscall.h:SYS_HWINFO 81
+syscall.h:SYS_IDENTITY 51
+syscall.h:SYS_INIT 83
+syscall.h:SYS_INPUT_CONFIG 65
+syscall.h:SYS_INPUT_OPEN 37
+syscall.h:SYS_INPUT_READ 38
+syscall.h:SYS_INPUT_STATE 39
+syscall.h:SYS_KILL 9
+syscall.h:SYS_LINK 85
+syscall.h:SYS_LOCK 86
+syscall.h:SYS_LOG 87
+syscall.h:SYS_LOGIN 60
+syscall.h:SYS_MEMORY 78
+syscall.h:SYS_MEMORY_MAP 11
+syscall.h:SYS_MEMORY_UNMAP 12
+syscall.h:SYS_NET 62
+syscall.h:SYS_PIPE 75
+syscall.h:SYS_PORT_CREATE 16
+syscall.h:SYS_PORT_LOOKUP 18
+syscall.h:SYS_PORT_PUBLISH 17
+syscall.h:SYS_PORT_RECEIVE 20
+syscall.h:SYS_PORT_SEND 19
+syscall.h:SYS_POWER 44
+syscall.h:SYS_POWER_POLICY 88
+syscall.h:SYS_PROCESS 82
+syscall.h:SYS_PROCESS_END 48
+syscall.h:SYS_PROCESS_LIST 46
+syscall.h:SYS_RENAME 32
+syscall.h:SYS_SCHED 74
+syscall.h:SYS_SECURITY 73
+syscall.h:SYS_SESSION 84
+syscall.h:SYS_SHM_CREATE 14
+syscall.h:SYS_SHM_MAP 15
+syscall.h:SYS_SIGNAL 76
+syscall.h:SYS_SLEEP 3
+syscall.h:SYS_SOCKET 70
+syscall.h:SYS_SPAWN 7
+syscall.h:SYS_STATS 66
+syscall.h:SYS_SYSTEM_INFO 45
+syscall.h:SYS_TERMINAL_OPEN 57
+syscall.h:SYS_TERMINAL_READ 58
+syscall.h:SYS_TERMINAL_WRITE 59
+syscall.h:SYS_THREAD 71
+syscall.h:SYS_TIME 5
+syscall.h:SYS_UPTIME 4
+syscall.h:SYS_VOLUME 63
+syscall.h:SYS_WAIT 8
+syscall.h:SYS_YIELD 10
+syscall.h:TERMINAL_INPUT_KEYS 1
+syscall.h:TERMINAL_INPUT_TEXT 2
+syscall.h:TIMEOUT_FOREVER -1
+syscall.h:WAIT_NO_HANG 1
+syscall.h:alignof(struct account_entry) 4
+syscall.h:alignof(struct console_info) 4
+syscall.h:alignof(struct console_mode) 4
+syscall.h:alignof(struct cpu_stats) 8
+syscall.h:alignof(struct handle_wait) 4
+syscall.h:alignof(struct login_info) 4
+syscall.h:alignof(struct port_message_info) 8
+syscall.h:alignof(struct process_entry) 8
+syscall.h:alignof(struct system_info) 8
+syscall.h:offsetof(struct account_entry, description) 72
+syscall.h:offsetof(struct account_entry, gid) 4
+syscall.h:offsetof(struct account_entry, group) 40
+syscall.h:offsetof(struct account_entry, name) 8
+syscall.h:offsetof(struct account_entry, uid) 0
+syscall.h:offsetof(struct console_info, columns) 0
+syscall.h:offsetof(struct console_info, flags) 8
+syscall.h:offsetof(struct console_info, modes) 12
+syscall.h:offsetof(struct console_info, rows) 4
+syscall.h:offsetof(struct console_mode, depth) 6
+syscall.h:offsetof(struct console_mode, flags) 0
+syscall.h:offsetof(struct console_mode, min) 4
+syscall.h:offsetof(struct console_mode, reserved) 7
+syscall.h:offsetof(struct console_mode, time) 5
+syscall.h:offsetof(struct cpu_stats, apic_id) 4
+syscall.h:offsetof(struct cpu_stats, idle_ticks) 16
+syscall.h:offsetof(struct cpu_stats, index) 0
+syscall.h:offsetof(struct cpu_stats, online_ms) 24
+syscall.h:offsetof(struct cpu_stats, reserved) 36
+syscall.h:offsetof(struct cpu_stats, ticks_per_second) 32
+syscall.h:offsetof(struct cpu_stats, total_ticks) 8
+syscall.h:offsetof(struct handle_wait, handle) 0
+syscall.h:offsetof(struct handle_wait, ready) 8
+syscall.h:offsetof(struct handle_wait, reserved) 12
+syscall.h:offsetof(struct handle_wait, wanted) 4
+syscall.h:offsetof(struct login_info, accounts) 4
+syscall.h:offsetof(struct login_info, flags) 0
+syscall.h:offsetof(struct login_info, last_name) 8
+syscall.h:offsetof(struct login_info, reserved) 40
+syscall.h:offsetof(struct port_message_info, handle) 8
+syscall.h:offsetof(struct port_message_info, sender_pid) 0
+syscall.h:offsetof(struct port_message_info, size) 12
+syscall.h:offsetof(struct process_entry, cpu_time_ms) 104
+syscall.h:offsetof(struct process_entry, exit_code) 84
+syscall.h:offsetof(struct process_entry, flags) 120
+syscall.h:offsetof(struct process_entry, handles) 96
+syscall.h:offsetof(struct process_entry, memory_bytes) 88
+syscall.h:offsetof(struct process_entry, name) 16
+syscall.h:offsetof(struct process_entry, parent_pid) 8
+syscall.h:offsetof(struct process_entry, pid) 0
+syscall.h:offsetof(struct process_entry, start_ms) 112
+syscall.h:offsetof(struct process_entry, state) 80
+syscall.h:offsetof(struct process_entry, threads) 100
+syscall.h:offsetof(struct process_entry, uid) 124
+syscall.h:offsetof(struct system_info, kernel_heap) 48
+syscall.h:offsetof(struct system_info, kernel_heap_peak) 56
+syscall.h:offsetof(struct system_info, log_failures) 80
+syscall.h:offsetof(struct system_info, log_warnings) 76
+syscall.h:offsetof(struct system_info, own_memory) 64
+syscall.h:offsetof(struct system_info, processes) 72
+syscall.h:offsetof(struct system_info, ram_available) 24
+syscall.h:offsetof(struct system_info, ram_managed) 16
+syscall.h:offsetof(struct system_info, ram_peak_used) 32
+syscall.h:offsetof(struct system_info, ram_reported) 8
+syscall.h:offsetof(struct system_info, ram_reserved) 40
+syscall.h:offsetof(struct system_info, reserved) 84
+syscall.h:offsetof(struct system_info, uptime_ms) 0
+syscall.h:sizeof(struct account_entry) 136
+syscall.h:sizeof(struct console_info) 16
+syscall.h:sizeof(struct console_mode) 8
+syscall.h:sizeof(struct cpu_stats) 40
+syscall.h:sizeof(struct handle_wait) 16
+syscall.h:sizeof(struct login_info) 64
+syscall.h:sizeof(struct port_message_info) 16
+syscall.h:sizeof(struct process_entry) 128
+syscall.h:sizeof(struct system_info) 88
+thread.h:FUTEX_NS_ABSOLUTE 1
+thread.h:FUTEX_NS_REALTIME 2
+thread.h:FUTEX_REQUEUE 4
+thread.h:FUTEX_REQUEUE_COMPARE 4294967296
+thread.h:FUTEX_WAIT 0
+thread.h:FUTEX_WAIT_NS 2
+thread.h:FUTEX_WAKE 1
+thread.h:FUTEX_WAKE_MASK 3
+thread.h:PRIORITY_HIGH 3
+thread.h:PRIORITY_IDLE 0
+thread.h:PRIORITY_LOW 1
+thread.h:PRIORITY_NORMAL 2
+thread.h:SCHED_GET_PRIORITY 0
+thread.h:SCHED_RESUME 3
+thread.h:SCHED_SET_PRIORITY 1
+thread.h:SCHED_SUSPEND 2
+thread.h:THREAD_CREATE 0
+thread.h:THREAD_CREATE_EX 6
+thread.h:THREAD_DETACH 3
+thread.h:THREAD_EXIT 1
+thread.h:THREAD_EXIT_RANGE 8
+thread.h:THREAD_JOIN 2
+thread.h:THREAD_SELF 4
+thread.h:THREAD_SET_CLEAR_ID 7
+thread.h:THREAD_SET_TLS 5
+thread.h:alignof(struct thread_create) 8
+thread.h:offsetof(struct thread_create, argument) 8
+thread.h:offsetof(struct thread_create, clear_id) 40
+thread.h:offsetof(struct thread_create, entry) 0
+thread.h:offsetof(struct thread_create, flags) 48
+thread.h:offsetof(struct thread_create, reserved) 52
+thread.h:offsetof(struct thread_create, set_id) 32
+thread.h:offsetof(struct thread_create, stack_top) 16
+thread.h:offsetof(struct thread_create, tls) 24
+thread.h:sizeof(struct thread_create) 56

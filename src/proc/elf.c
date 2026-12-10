@@ -221,7 +221,7 @@ bool elf_note_is_kovalen(const void *notes, size_t size)
             memcmp(name, KOVALEN_NOTE_NAME, KOVALEN_NOTE_NAME_SIZE) == 0) {
             uint32_t abi;
             memcpy(&abi, desc, sizeof abi);
-            return abi >= 1 && abi <= KOVALEN_NOTE_ABI;
+            return abi >= KOVALEN_NOTE_ABI_MIN && abi <= KOVALEN_NOTE_ABI;
         }
         at += (size_t)(name_room + desc_room);
     }

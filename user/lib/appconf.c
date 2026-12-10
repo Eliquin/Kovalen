@@ -117,8 +117,10 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
                   size_t why_size)
 {
     static const char *const keys[] = { "name", "version", "program", "title", "icon",
-                                         "description", "terminal" };
-    enum { K_NAME, K_VERSION, K_PROGRAM, K_TITLE, K_ICON, K_DESC, K_TERMINAL, K_COUNT };
+                                         "description", "terminal", "selftest", "requires" };
+    enum { K_NAME, K_VERSION, K_PROGRAM, K_TITLE, K_ICON, K_DESC, K_TERMINAL, K_SELFTEST,
+           K_REQUIRES, K_COUNT };
+    char requires[8] = "";
     memset(out, 0, sizeof *out);
     if (size > APPCONF_MAX)
         return fail(why, why_size, 0, "longer than 4096 bytes");
@@ -163,11 +165,14 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
         char *field = k == K_NAME ? out->name : k == K_VERSION ? out->version
                     : k == K_PROGRAM ? out->program : k == K_TITLE ? out->title
                     : k == K_ICON ? out->icon : k == K_DESC ? out->description
-                    : out->terminal;
+                    : k == K_TERMINAL ? out->terminal : k == K_SELFTEST ? out->selftest
+                    : requires;
         size_t field_size = k == K_NAME ? sizeof out->name : k == K_VERSION ? sizeof out->version
                           : k == K_PROGRAM ? sizeof out->program : k == K_TITLE ? sizeof out->title
                           : k == K_ICON ? sizeof out->icon
-                          : k == K_DESC ? sizeof out->description : sizeof out->terminal;
+                          : k == K_DESC ? sizeof out->description
+                          : k == K_TERMINAL ? sizeof out->terminal
+                          : k == K_SELFTEST ? sizeof out->selftest : sizeof requires;
         if (!take_value(p, line_end, field, field_size))
             return fail(why, why_size, line_number, "a value too long or badly quoted");
         for (const char *c = field; *c; c++)
@@ -190,6 +195,20 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
         return fail(why, why_size, 0, "the icon must be a .bmp or .png inside the app");
     if (out->terminal[0] != '\0' && !terminal_ok(out->terminal, out->name))
         return fail(why, why_size, 0, "terminal must be the app's name, then plain arguments");
+    if (out->selftest[0] != '\0' && !terminal_ok(out->selftest, out->name))
+        return fail(why, why_size, 0, "selftest must be the app's name, then plain arguments");
+    out->requires = 1;
+    if (requires[0] != '\0') {
+        unsigned v = 0;
+        for (const char *c = requires; *c; c++) {
+            if (*c < '0' || *c > '9' || v > APPCONF_REQUIRES_MAX)
+                return fail(why, why_size, 0, "requires must be a whole number from 1");
+            v = v * 10 + (unsigned)(*c - '0');
+        }
+        if (v == 0 || v > APPCONF_REQUIRES_MAX || (requires[0] == '0'))
+            return fail(why, why_size, 0, "requires must be a whole number from 1");
+        out->requires = v;
+    }
     if (out->title[0] == '\0')
         snprintf(out->title, sizeof out->title, "%s", out->name);
     return 0;

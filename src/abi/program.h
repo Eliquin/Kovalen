@@ -20,8 +20,19 @@
  * the code that turns Linux system calls into Kovalen's lives in the C
  * library linked into a program, never in the kernel, and a file that was
  * not linked against it would hand Linux system call numbers to the
- * kernel. A program with a newer ABI number than the kernel knows is
- * refused too. The mark is a promise by the build, not a signature: what
+ * kernel. A program with an ABI number the kernel does not run - newer
+ * than KOVALEN_NOTE_ABI, or older than KOVALEN_NOTE_ABI_MIN - is refused
+ * too.
+ *
+ * THE ABI NUMBER IS THE APP INTERFACE'S VERSION (docs/APPS-SDK.md 1)
+ * An app is linked statically: the system call numbers, the structures
+ * and the window protocol it was built with are inside it for good.
+ * Version N of that interface is frozen in src/abi/interface/vN.lock
+ * (tools/app_interface.py, checked at every kernel build): an entry can
+ * be added, never changed or taken away. A change that must break apps
+ * is version N+1 - a new lock and KOVALEN_NOTE_ABI raised; the kernel
+ * keeps running version N's programs until KOVALEN_NOTE_ABI_MIN is
+ * raised past it (and the installer then says to update those apps). The mark is a promise by the build, not a signature: what
  * may RUN is still decided by execution control (S3) and verified boot.
  *
  * THE INITIAL STACK (the System V ABI's, as on every Unix)
@@ -74,6 +85,7 @@
 #define KOVALEN_NOTE_NAME_SIZE  8u
 #define KOVALEN_NOTE_PROGRAM    1u          /* the note's type               */
 #define KOVALEN_NOTE_ABI        1u          /* the newest ABI this kernel runs */
+#define KOVALEN_NOTE_ABI_MIN    1u          /* the oldest it still runs        */
 #define KOVALEN_NOTE_SIZE       24u         /* header 12 + name 8 + desc 4   */
 
 /* Auxiliary vector types (System V ABI / Linux numbering). */

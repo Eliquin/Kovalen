@@ -8,10 +8,59 @@ folder per app. Each app goes out as one `.kapp` package, which the owner
 installs with `install FILE.kapp` (or Files → Install). The first app
 there is the Video Player (`video/`, K344).
 
-This file says what this repository gives such an app: the SDK it is
-built with, and the hooks that run its kernel tests on Kovalen's kernel.
+This file says what this repository gives such an app: a versioned app
+interface it can rely on, the SDK it is built with, and the runner that
+tests it on Kovalen.
 
-## 1. The SDK: `make app-sdk`
+## 1. The app interface, and its version
+
+An app is linked statically. Everything it was built with that touches
+the system is frozen inside it for good: the system call numbers, the
+structures it passes to the kernel, and the window protocol's messages.
+That set is the **app interface**. Its version is the ABI number in every
+program's Kovalen mark (`KOVALEN_NOTE_ABI` in `src/abi/program.h`).
+Version 1 is today's.
+
+**Frozen.** `src/abi/interface/v1.lock` records version 1: every enum
+value and `#define`d number in the app-facing headers, plus every
+structure's size, alignment and field offsets (1,717 entries). The
+compiler reads them (`tools/app_interface.py`, via clang), not a text
+search, so a value without an explicit `= n` is caught too. Every kernel
+build checks the headers against every lock. Adding an entry is fine,
+since apps built earlier never use it. Changing or removing one fails
+the build and names the entry, because it would break the apps built for
+that version.
+
+The app-facing headers are `src/abi/` (system calls, files, processes,
+threads, memory, signals, clocks, pipes, sockets, network, sound,
+display, input, clipboard, log, exceptions, the program mark) and
+`user/wm/protocol.h`. The system-only headers (the service channels,
+Disks, the System Monitor, sessions, security) are not part of it: those
+programs ship in the image with the kernel and change with it. Their
+system call numbers are still locked, since a number is never reused.
+
+**A breaking change** is a new version: write `vN.lock`
+(`tools/app_interface.py freeze N`) and raise `KOVALEN_NOTE_ABI`. The
+kernel keeps running version N-1 programs until `KOVALEN_NOTE_ABI_MIN` is
+raised past it. The loader refuses any program outside
+`KOVALEN_NOTE_ABI_MIN..KOVALEN_NOTE_ABI`.
+
+**In app.conf:** `requires = N` says which version the app needs (1 if
+not given). Before unpacking anything, the installer
+(`user/lib/apppackage.c`) refuses, in words:
+
+* an app that needs a newer interface than this Kovalen runs: "update
+  Kovalen first";
+* one built for an interface this Kovalen no longer runs: "get a newer
+  version of the app";
+* a program with no Kovalen mark;
+* a program whose mark says a newer interface than its `requires` (an
+  inconsistent package).
+
+`tests/make-kapps.py` builds one hostile package for each case, and
+`src/proc/kapp_test.c` checks that each one is refused.
+
+## 2. The SDK: `make app-sdk`
 
 ```bash
 make app-sdk
@@ -54,12 +103,13 @@ FFmpeg's licence and a note saying where the exact source is and how to
 relink it (LGPL 2.1, section 6). The Video Player's `SOURCE.txt.in` is
 the model for that note.
 
-## 2. The package
+### The package
 
 An app is a folder:
 
-* `app.conf` (strict; `user/lib/appconf.c`): `name`, `version`,
-  `program`, `title`, `icon`, `description`, optionally `terminal`.
+* `app.conf` (strict; `user/include/appconf.h`): `name`, `version`,
+  `program`, `title`, `icon`, `description`, optionally `terminal`,
+  `requires` (section 1) and `selftest` (section 3).
 * The program.
 * Anything else it needs, such as its icon, `defaults/` and `licenses/`.
 
@@ -78,42 +128,65 @@ does not get one. It has its defaults built in, as settings already
 allows (`settings_get_*` with a default value). Its user settings go to
 `/config/NAME.conf` as usual.
 
-## 3. Kernel tests from another repository
+## 3. Testing an app: its self-test, run by Kovalen
 
-Two make variables, both used only when they are set:
+An app is tested only through what any app has: its package, the
+installer, its own program and the desktop. No code of an app is ever
+compiled into Kovalen, so a change inside the kernel cannot break an
+app's tests, and an app's tests cannot reach into the kernel.
 
-* `EXTRA_KTESTS=/abs/a_test.c ...` compiles those files into the kernel
-  with the kernel's flags, as `build/obj-ext/<file name>.o`, so two
-  apps' tests need different file names. They use `test/ktest.h` and
-  `test/app_install.h`. The kernel relinks when the list changes.
-* `TEST_KAPPS="/abs/a.kapp ..."` makes `tests/run-tests.sh` copy the
-  packages to the test host disk's `Kovalen/extapps`. The host disk is
-  64 MB, so the packages must fit beside the test clips.
+The app declares its self-test in `app.conf`:
 
-`src/test/app_install.h` gives a test the owner's way to install:
-
-```c
-struct ktest_app_env env;
-char kapp[FILE_PATH_MAX];
-if (!ktest_app_kapp("video.kapp", kapp))   /* not given: say so, pass */
-    return;
-KCHECK_EQ(ktest_app_setup(&env), 0);      /* a RAM apps folder at /InstalledApps */
-KCHECK_EQ(ktest_app_install(kapp), 0);    /* `kondensar install` as root */
-/* ... spawn("video", ...) and check it ... */
-ktest_app_uninstall("video");
-ktest_app_teardown(&env);                 /* everything put back */
+```
+selftest = video --selftest
 ```
 
-From Kovalen-apps, `make test-video` runs:
+It follows the same rules as `terminal`: the app's own name, then plain
+words. The command checks everything it can about the app and exits 0
+when all of it passed.
+
+Kovalen's **app test runner** (`src/proc/app_selftest_test.c`) takes
+every package in the test host disk's `Kovalen/extapps` and:
+
+1. installs it with `install` as root, into an apps folder of the test's
+   own, exactly as the owner would;
+2. starts the desktop (when there is a screen) and runs the `selftest`
+   line, installed, as root (the test disk's clips are root's). It must
+   exit 0 within 30 minutes;
+3. answers the app's **screen probes** while it runs (below);
+4. uninstalls it and checks its folder is gone.
+
+An app without a `selftest` line is only installed and uninstalled.
+
+**The screen probe.** An app cannot read the screen, and should not be
+able to. To check that what it drew really appears, after the desktop
+has composed it, the app asks the runner:
+
+* it writes lines `X Y RRGGBB` (screen coordinates, at most 16 lines) to
+  `/tmp/selftest-screen/probe.new` and renames that to `probe`;
+* the runner looks at those pixels for up to a second, removes `probe`,
+  and writes `/tmp/selftest-screen/answer`: `ok`, or
+  `different X Y: RRGGBB` for the first pixel that differs;
+* any answer other than `ok` fails the test, whatever the app's exit
+  code.
+
+The folder exists only under the runner. Outside it, an app skips its
+screen checks and says so.
+
+**Packages on the test disk.** `TEST_KAPPS="/abs/a.kapp ..."` makes
+`tests/run-tests.sh` copy them to `Kovalen/extapps`. The host disk is
+64 MB, so they must fit beside the test clips. From Kovalen-apps,
+`make test-video` runs:
 
 ```bash
-make -C KOVALEN test-one KTEST=video_app EXTRA_KTESTS=.../video/tests/video_test.c TEST_KAPPS=.../build/video.kapp
+make -C KOVALEN test-one KTEST=app_packages TEST_KAPPS=.../build/video.kapp
 ```
 
-Without these variables, Kovalen's own `make test` neither builds nor
-runs any app test. Kovalen's tests therefore never depend on
-Kovalen-apps. Kovalen-apps pins the Kovalen commit it was tested with as
-a submodule (`kovalen`).
+Without `TEST_KAPPS`, the runner tests Kovalen's own sample app
+(`apps/hello-window`, whose `app.conf` has a `selftest` line), so every
+`make test` checks the runner itself. Kovalen's own tests never depend on
+Kovalen-apps. Kovalen-apps
+pins the Kovalen commit it was tested with as a submodule (`kovalen`).
 
 ## 4. What needs a new Kovalen image, and what does not
 
