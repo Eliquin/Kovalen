@@ -211,8 +211,9 @@ cannot end the test run), a KTEST, and a line in this table.
 The same rule applies to anything two pieces of work could both invent:
 kernel object types (`src/proc/object.h`), `SYS_NET` operations
 (`src/abi/net.h`), window protocol message numbers (`user/wm/protocol.h`; taken so far:
-requests 1-14 and events 101-116 - v0.3 Foundation's frame pacing and
-window list took requests 10-14 and events 111-116), clipboard formats
+requests 1-20 and events 101-124 - v0.3 Foundation's frame pacing and
+window list took requests 10-14 and events 111-116; drag and drop took
+requests 17-20 and events 119-124), clipboard formats
 (`src/abi/clipboard.h`), settings domains and file names in `/config`,
 panel parts and popup kinds in the desktop, tray ids (each program's own,
 0 to `WM_TRAY_PER_PROGRAM` - 1), and **service names**. Before adding one, look in
@@ -1760,6 +1761,11 @@ confirming.
 | K257 | System Monitor report: the Devices section shows the battery "43 %, charging" and the AC adapter "plugged in" while the Power section (same report) shows 32 %, discharging, charger not plugged in - the devices list is the one read when System Monitor started. Read it again for the report. Also: the "Clock:" line is cut ("measured against the)"); and the PROCHOT seen once at +11 min 57 s came at the moment the charger was unplugged (the processors' Notify 0x80/0x81 and the battery's 0x81 at the same second): the embedded controller asserts it for about a second while the power source changes - harmless, and the report could say so | sysmon | open |
 | K258 | On a charger change the firmware notifies every processor object (\_SB.PR00-PR19, Notify 0x80 "performance capabilities" and 0x81 "C-states changed"); Kovalen ignores them, so the C-state table (`_CST`) read at boot stays in use on battery and `_PPC` limits are not followed. Re-read `_CST` (and `_PPC`) on those notifications | Power | open |
 | K259 | The user's stick now carries programs built from others' code - musl, Lua (MIT), zlib's minigzip (zlib license), SQLite's shell (public domain, no notice needed), TinyCC in `tcc.kapp` (LGPL 2.1: its notice, and where its source is, must go with the app), as Kondensar already carries miniz (MIT) and the fonts their own licences - but not their licence texts: the README credits them, the stick does not. MIT asks for its notice in copies of the software. Put the notices on the stick (`/res/licenses`, built from the fetched tarballs' own files) and list them in Settings → About | musl | open |
+| K260 | Desktop icons have no saved places: the grid is sorted by name (folders first) and fills columns from the top left; a dragged icon can't be put somewhere else on the wallpaper, and icons beyond one screen of grid are not shown (Files shows them, from its Desktop place). Save positions per name (in the user's desktop.conf) and arrange the rest around them | Desktop | open |
+| K261 | One copy or move into the desktop at a time: a second drop or paste onto the wallpaper while one runs is refused with a message ("still going on"); the wallpaper refuses drops meanwhile. Files does its copies in the window itself (the status bar, Esc), one window at a time. A shared queue of file jobs with one progress window (as Windows has) would serve both | Desktop | open |
+| K262 | Drag and drop carries files only (paths): no text, pictures or other formats between programs, no drag from the desktop's menus or the taskbar, and no drop onto the Trash (Files' sidebar and the desktop refuse it; Delete does it). The protocol has room for a format field; add text first (Notepad), with the same "only the person's drag, only to their own user's windows" rules | Desktop | open |
+| K263 | A drag of the desktop's icons, or out of Files, is refused for more than 256 paths or 16 KiB of them (WM_DRAG_PATHS_MAX / WM_DRAG_BYTES_MAX); Files says so and points at Cut and Paste. Lift the limits by sending the list as shared memory once the kernel can say how big a shared-memory handle is (no such call today: a short mapping would crash the desktop reading it) | Desktop | open |
+| K264 | Renaming an icon in place on the desktop takes names up to 127 bytes (the desktop's text box), and the box has no selection or mouse caret placement: typing at once replaces the name but keeps the extension, then it edits like a one-line field. Longer names: Files' Rename | Desktop | open |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

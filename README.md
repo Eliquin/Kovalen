@@ -99,14 +99,17 @@ understand all of it.
   boots `build/kovalen-test.iso`; `kovalen.iso` carries only the programs above)
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
   **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
-  places - Home, Recent, Starred, Trash, your starred folders - and the
+  places - Home, Desktop, Recent, Starred, Trash, your starred folders - and the
   drives by friendly name ("Local disk", "DATA (USB drive)", "System
   (memory)") with a slim bar of how full each is, and an **eject**
   button on USB drives (a toast says when the stick can be pulled out;
   the ejected drive stays listed, greyed, one click from mounting it
   again; root can also unmount other disks from their menu); a Computer
   page of drive cards; clickable breadcrumbs, search-as-you-type, list or icon
-  view, sortable columns; cut / copy / paste / rename with progress and
+  view, sortable columns; **drag and drop** of files and folders to and
+  from other Files windows and the desktop (onto the list, a folder or a
+  place in the sidebar: moved on the same drive, copied to another, Ctrl
+  copies, Shift moves, as in Windows); cut / copy / paste / rename with progress and
   Esc to cancel (a copy is counted first: it shows how much is done, and
   one that can't fit is refused before it writes anything); a real
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
@@ -622,7 +625,12 @@ understand all of it.
   calendar, and "Show desktop" in the corner; a two-column **Start menu**
   with pinned and recent programs, All Programs, **search as you type**
   (programs and pictures), links, and Shut down / Restart / Exit to
-  console; a clean desktop (no icons); glass **window frames** with minimize, maximize
+  console; **files on the desktop**: your `~/Desktop` folder as icons on
+  the wallpaper, in both layouts (select, rubber band, double-click to
+  open, F2 renames in place, Delete to the Trash, Ctrl+C / X / V; the
+  wallpaper's menu makes a New folder or New text file), and **drag and
+  drop** between the desktop and Files - copy or move as Windows decides
+  it, a "+ Copy" / "Move" badge under the pointer, Esc to cancel; glass **window frames** with minimize, maximize
   and close, moving, resizing from every edge, double-click to maximize,
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
   Win+Up/Down, Alt+F4; **Ctrl+Alt+Del** and a **lock screen** that the
@@ -791,7 +799,7 @@ Read the files in the order the computer runs them:
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
 | 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes |
-| 68 | `user/programs/files/files.h`, `fileops.c`, `view.c`, `volumes.c`, `trash.c` | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
+| 68 | `user/programs/files/files.h`, `view.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 | 71 | `user/include/settings.h`, `res/defaults/desktop.conf` | **Settings:** what a program sees - layers, types, the file format |
@@ -907,6 +915,7 @@ Read the files in the order the computer runs them:
 | 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
 | 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
+| 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; a long copy on a thread of its own so the screen never stops |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
@@ -963,7 +972,10 @@ output or any other key brings the screen back to the bottom (the key is
 typed as usual). If a program that took over the keyboard
 ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
-**The desktop** starts by itself after the boot. Double-click an icon or use
+**The desktop** starts by itself after the boot. The icons on it are the
+files in your `~/Desktop` folder: right-click the wallpaper for New folder
+or New text file, double-click one to open it, drag it onto Files (or
+drag files from Files onto the wallpaper) to copy or move it. Use
 **Applications** on the panel (or the Windows key; in the Classic layout the
 Start button) to start Files, Notepad, the Calculator, the
 Terminal, the Task Manager, the Image Viewer or the Graphics Demo; in the
