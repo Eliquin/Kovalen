@@ -6,13 +6,6 @@
  *     terminal --selftest   check the models (selftest.c)
  *     terminal --flood [N]  print N lines fast (bench.c; for measuring)
  *     terminal --bench      measure parsing and drawing (bench.c)
- *     terminal --install FILE.kapp
- *                           a shell that runs `sudo install "FILE.kapp"`
- *                           (just `install` for root): Files' "Install"
- *                           item. The shell shows what the package holds,
- *                           asks to go on and asks root's password, in the
- *                           open, as if typed; nothing else can be run
- *                           this way (only that one command, built here).
  *
  * KEYS
  *   everything typed goes to the shell of the tab shown (or the program
@@ -83,22 +76,6 @@ struct app app;
 static char start_folder[GRID_PATH_MAX];
 static char start_command[GRID_PATH_MAX + 32];   /* typed in at the start */
 
-/* `terminal --install FILE`: the command to type, or false for a name it
- * can't be (not an absolute *.kapp path, or quotes/control characters
- * that would change the command). */
-static bool install_command(const char *file)
-{
-    size_t n = strlen(file);
-    if (file[0] != '/' || n < 6 || n >= GRID_PATH_MAX || strcmp(file + n - 5, ".kapp") != 0)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)file[i] < 0x20 || file[i] == '"' || file[i] == 0x7f)
-            return false;
-    struct account_entry me;
-    bool root = identity(&me) == 0 && me.uid == 0;
-    snprintf(start_command, sizeof start_command, "%sinstall \"%s\"\n", root ? "" : "sudo ", file);
-    return true;
-}
 /* `terminal --app=NAME` (the desktop's menu entry for a command-line
  * app): the command its own app.conf names (`terminal = ...`, appconf.h),
  * read here again rather than taken from whoever started us, so only
@@ -1322,18 +1299,13 @@ int main(int argc, char **argv)
         int64_t n = 0;
         return terminal_flood(argc > 2 && parse_int(argv[2], &n) ? (long)n : 0);
     }
-    if (argc == 3 && strcmp(argv[1], "--install") == 0) {
-        if (!install_command(argv[2])) {
-            printf("terminal: '%s' is not a package's path (/.../NAME.kapp)\n", argv[2]);
-            return 2;
-        }
-    } else if (argc == 2 && strncmp(argv[1], "--app=", 6) == 0) {
+    if (argc == 2 && strncmp(argv[1], "--app=", 6) == 0) {
         if (!installed_app_command(argv[1] + 6)) {
             printf("terminal: '%s' is not an installed command-line app\n", argv[1] + 6);
             return 2;
         }
     } else if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
-        printf("usage: terminal [FOLDER] | --install FILE.kapp | --app=NAME | --selftest | "
+        printf("usage: terminal [FOLDER] | --app=NAME | --selftest | "
                "--bench | --flood [LINES]\n");
         return 2;
     } else if (argc == 2) {

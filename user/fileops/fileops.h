@@ -89,9 +89,8 @@ bool name_is_archive(const char *name);
  * folders; nothing in the Trash. The menu starts the Kondensar window
  * (`kondensar-app --extract-here PATH`, `--extract-to PATH`,
  * `--compress PATH...`) to do it. One app package (NAME.kapp) also gets
- * "Install": a Terminal runs `sudo install "PATH"`, which shows what the
- * package holds, asks to go on and asks root's password (`terminal
- * --install PATH`). */
+ * "Install": Settings' install window (`settings --install-app PATH`)
+ * shows what the package holds and asks root's password. */
 #define KONDENSAR_APP     "kondensar-app"
 #define ARCHIVE_EXTRACT   1u
 #define ARCHIVE_COMPRESS  2u
