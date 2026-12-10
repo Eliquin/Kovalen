@@ -1229,13 +1229,11 @@ static struct page_cache *lock_cache_and_fs(struct vfs_file *file)
     }
 }
 
-long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
+/* A write at `offset` (FILE_APPEND: at the end, as Linux does even for
+ * pwrite); `move`: the position follows (file->lock held). */
+static long write_at(struct vfs_file *file, uint64_t offset, bool move, const void *buffer,
+                     size_t size)
 {
-    if (!(file->flags & FILE_WRITE))
-        return -EBADF;
-    if (file->type == FILE_TYPE_DIR)
-        return -EISDIR;
-    mutex_lock(&file->lock);
     struct filesystem *fs = file->fs;
     /* If the file has a page cache, it must get the same bytes, with no
      * fill of the old ones slipping in between (mm/page_cache.h). */
@@ -1245,19 +1243,42 @@ long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
         struct file_info info;
         n = fs->ops->fstat(file, &info);
         if (n == 0)
-            file->position = info.size;
+            offset = info.size;
     }
     if (n == 0 && size > 0)
-        n = fs->ops->write(file, file->position, buffer, size);
+        n = fs->ops->write(file, offset, buffer, size);
     mutex_unlock(&fs->lock);
     if (pc != NULL) {
         if (n > 0)
-            page_cache_wrote_locked(pc, file->position, buffer, (size_t)n);
+            page_cache_wrote_locked(pc, offset, buffer, (size_t)n);
         page_cache_unlock(pc);
         page_cache_put(pc);
     }
-    if (n > 0)
-        file->position += (uint64_t)n;
+    if (move && (n > 0 || (file->flags & FILE_APPEND)))
+        file->position = offset + (uint64_t)(n > 0 ? n : 0);
+    return n;
+}
+
+long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    mutex_lock(&file->lock);
+    long n = write_at(file, file->position, true, buffer, size);
+    mutex_unlock(&file->lock);
+    return n;
+}
+
+long vfs_pwrite(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    mutex_lock(&file->lock);
+    long n = write_at(file, offset, false, buffer, size);
     mutex_unlock(&file->lock);
     return n;
 }

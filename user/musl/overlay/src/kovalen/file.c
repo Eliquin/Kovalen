@@ -756,11 +756,9 @@ hidden long __kv_syncfs(long fd)
 }
 
 /*
- * pread / pwrite: Kovalen has no positional calls. The position is moved,
- * the data read or written, and the position put back - so a program
- * that mixes pread with read on one descriptor sees what it expects; two
- * threads doing pread on one descriptor at once can disturb each other
- * (debt K237).
+ * pread / pwrite: SYS_FILE_PREAD / SYS_FILE_PWRITE, at the offset with the
+ * position untouched, so threads sharing a descriptor don't disturb each
+ * other (K237, done). O_APPEND still writes at the end, as on Linux.
  */
 hidden long __kv_pread(long fd, void *buffer, long size, long offset, int write)
 {
@@ -772,13 +770,8 @@ hidden long __kv_pread(long fd, void *buffer, long size, long offset, int write)
 	if (offset < 0)
 		return -KE_INVAL;
 	int h = KV_FD_HANDLE(e);
-	long old = KV3(SYS_FILE_SEEK, h, 0, SEEK_CUR);
-	if (old < 0)
-		return __kv_err(old);
-	long r = KV3(SYS_FILE_SEEK, h, offset, SEEK_SET);
-	if (r >= 0)
-		r = write ? KV3(SYS_FILE_WRITE, h, buffer, size) : KV3(SYS_FILE_READ, h, buffer, size);
-	KV3(SYS_FILE_SEEK, h, old, SEEK_SET);
+	long r = write ? KV4(SYS_FILE_PWRITE, h, buffer, size, offset)
+	               : KV4(SYS_FILE_PREAD, h, buffer, size, offset);
 	return r == -KE_PERM ? -KE_BADF : __kv_err(r);
 }
 

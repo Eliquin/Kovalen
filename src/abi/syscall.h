@@ -243,6 +243,13 @@ enum syscall_number {
      * exFAT: -EACCES. What a saver calls after file_sync of the new file
      * (file_save_atomic in the C library does it all). */
     SYS_FILE_REPLACE    = 92, /* (const char *from, const char *to)       -> 0 */
+    /* pread / pwrite: a file read or written at `offset`, its position
+     * untouched, so two threads sharing a handle don't disturb each other
+     * (fs/vfs.h, vfs_pread / vfs_pwrite). A file opened with FILE_APPEND
+     * is still written at its end, as Linux does. Files only: a pipe or a
+     * socket's handle is -EBADF. Offsets over INT64_MAX: -EINVAL. */
+    SYS_FILE_PREAD      = 93, /* (int handle, void *buffer, size_t size, uint64_t offset) -> bytes read */
+    SYS_FILE_PWRITE     = 94, /* (int handle, const void *data, size_t size, uint64_t offset) -> bytes written */
     SYS_COUNT
 };
 

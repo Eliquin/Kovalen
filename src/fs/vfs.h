@@ -248,6 +248,7 @@ long vfs_read(struct vfs_file *file, void *buffer, size_t size);
 long vfs_write(struct vfs_file *file, const void *buffer, size_t size);
 /* At an explicit offset, without moving the position. */
 long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
+long vfs_pwrite(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
 /* For the page cache (mm/page_cache.c): straight to the file system,
  * never through the cache, at an offset (ignoring FILE_APPEND). The write
  * needs a file opened for writing on a writable file system (-EBADF,

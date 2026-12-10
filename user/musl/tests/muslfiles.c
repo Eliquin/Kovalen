@@ -52,6 +52,21 @@ static int failures;
 
 /* ------------------------------------------------------------- files -- */
 
+
+/* A thread that preads one byte at its offset, again and again. */
+struct preader { int fd; int offset; int wrong; };
+
+static void *preader_run(void *arg)
+{
+	struct preader *p = arg;
+	for (int i = 0; i < 200; i++) {
+		char c = 0;
+		if (pread(p->fd, &c, 1, p->offset) != 1 || c != "0123456789abcdef"[p->offset])
+			p->wrong++;
+	}
+	return NULL;
+}
+
 static void check_files(void)
 {
 	mkdir(DIR_, 0755);
@@ -74,6 +89,27 @@ static void check_files(void)
 	memset(buf, 0, sizeof buf);
 	CHECK(pread(fd, buf, 5, 0) == 5 && memcmp(buf, "HELLO", 5) == 0);
 	CHECK(lseek(fd, 0, SEEK_CUR) == 12);
+	/* Two threads reading one descriptor at their own offsets, while
+	 * this one reads it in order: none disturbs another (K237). */
+	{
+		CHECK(pwrite(fd, "0123456789abcdef", 16, 0) == 16);
+		CHECK(lseek(fd, 0, SEEK_SET) == 0);
+		struct preader pr[2] = { { fd, 2, 0 }, { fd, 11, 0 } };
+		pthread_t t[2];
+		CHECK(pthread_create(&t[0], NULL, preader_run, &pr[0]) == 0);
+		CHECK(pthread_create(&t[1], NULL, preader_run, &pr[1]) == 0);
+		int in_order = 1;
+		for (int i = 0; i < 200; i++) {
+			char c;
+			if (lseek(fd, i % 16, SEEK_SET) != i % 16 || read(fd, &c, 1) != 1 ||
+			    c != "0123456789abcdef"[i % 16])
+				in_order = 0;
+		}
+		pthread_join(t[0], NULL);
+		pthread_join(t[1], NULL);
+		CHECK(in_order && pr[0].wrong == 0 && pr[1].wrong == 0);
+		CHECK(lseek(fd, 12, SEEK_SET) == 12);
+	}
 
 	CHECK(ftruncate(fd, 5) == 0);
 	CHECK(fstat(fd, &st) == 0 && st.st_size == 5);

@@ -12,6 +12,8 @@
 
 FILE_SYSCALL(sys_file_open);
 FILE_SYSCALL(sys_file_read);
+FILE_SYSCALL(sys_file_pread);
+FILE_SYSCALL(sys_file_pwrite);
 FILE_SYSCALL(sys_file_write);
 FILE_SYSCALL(sys_file_seek);
 FILE_SYSCALL(sys_file_truncate);

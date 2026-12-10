@@ -194,6 +194,11 @@ def newest_abi():
     return int(re.search(r"#define KOVALEN_NOTE_ABI\s+(\d+)", text).group(1))
 
 
+# Counts that only say how many there are now: an app never passes them,
+# so they may GROW (an addition: new system calls), never shrink.
+GROWS = {"syscall.h:SYS_COUNT"}
+
+
 def check():
     now = current()
     versions = locks()
@@ -206,6 +211,8 @@ def check():
         for key, value in sorted(read_lock(path).items()):
             if key not in now:
                 bad.append("v%d: %s (%d) is gone" % (version, key, value))
+            elif key in GROWS and now[key] > value:
+                continue
             elif now[key] != value:
                 bad.append("v%d: %s was %d, is %d" % (version, key, value, now[key]))
     if bad:

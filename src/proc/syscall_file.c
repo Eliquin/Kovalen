@@ -503,3 +503,67 @@ FILE_SYSCALL(sys_link)
     kfree(paths);
     return err;
 }
+
+/* SYS_FILE_PREAD / SYS_FILE_PWRITE: at an offset, the position untouched
+ * (fs/vfs.h, vfs_pread / vfs_pwrite). Files only. */
+static int64_t positional_io(uint64_t handle, uint64_t buffer, uint64_t size_asked,
+                             uint64_t offset, bool write)
+{
+    size_t size = size_asked > IO_MAX ? IO_MAX : (size_t)size_asked;
+    if (offset > (uint64_t)INT64_MAX)
+        return -EINVAL;
+    if (size > 0 && !user_range_ok(buffer, size))
+        return -EFAULT;
+    struct vfs_file *file = NULL;
+    int err = get_file(handle, write ? RIGHT_WRITE : RIGHT_READ, &file);
+    if (err < 0)
+        return err;
+    uint8_t small[SMALL_IO];
+    uint8_t *bounce = size == 0 ? NULL : size <= SMALL_IO ? small : bounce_get();
+    int64_t done = 0;
+    if (size > 0 && bounce == NULL)
+        done = -ENOMEM;
+    if (size == 0)
+        done = write ? vfs_pwrite(file, offset, NULL, 0) : vfs_pread(file, offset, NULL, 0);
+    while (done >= 0 && (size_t)done < size) {
+        size_t chunk = size - (size_t)done < BOUNCE_SIZE ? size - (size_t)done : BOUNCE_SIZE;
+        long n;
+        if (write) {
+            if (copy_from_user(bounce, (const uint8_t *)buffer + done, chunk) < 0) {
+                done = done ? done : -EFAULT;
+                break;
+            }
+            n = vfs_pwrite(file, offset + (uint64_t)done, bounce, chunk);
+        } else {
+            n = vfs_pread(file, offset + (uint64_t)done, bounce, chunk);
+            if (n > 0 && copy_to_user((uint8_t *)buffer + done, bounce, (size_t)n) < 0) {
+                done = done ? done : -EFAULT;
+                break;
+            }
+        }
+        if (n < 0) {
+            done = done ? done : n;
+            break;
+        }
+        done += n;
+        if ((size_t)n < chunk)
+            break;                          /* end of file, or a short write */
+    }
+    if (bounce != small)
+        bounce_put(bounce);
+    vfs_close(file);
+    process_count_io(write ? PROCESS_IO_FILE_WRITTEN : PROCESS_IO_FILE_READ, done);
+    return done;
+}
+
+FILE_SYSCALL(sys_file_pread)
+{
+    UNUSED3(a5, 0, 0);
+    return positional_io(a1, a2, a3, a4, false);
+}
+
+FILE_SYSCALL(sys_file_pwrite)
+{
+    UNUSED3(a5, 0, 0);
+    return positional_io(a1, a2, a3, a4, true);
+}

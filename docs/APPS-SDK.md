@@ -29,7 +29,8 @@ search, so a value without an explicit `= n` is caught too. Every kernel
 build checks the headers against every lock. Adding an entry is fine,
 since apps built earlier never use it. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
-that version.
+that version. One count may grow: `SYS_COUNT`, when system calls are
+added (an app never passes it).
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,

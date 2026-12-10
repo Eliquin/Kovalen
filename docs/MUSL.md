@@ -615,7 +615,7 @@ and `process/posix_spawn{,p}.c`.
 * **Files and folders** (`file.c`): paths resolved in user space against
   the working folder or a dirfd's path; `struct stat` from `FILE_STAT`
   (`st_ino` a hash of the path, K236); `fcntl` locks on `SYS_LOCK`
-  (per open file, K237); `pread`/`pwrite` as seek, transfer, seek back.
+  (per open file, K237); `pread`/`pwrite` on `SYS_FILE_PREAD`/`SYS_FILE_PWRITE`.
   fds 0-2 are resolved before the first handle is made, so a new handle
   never takes their numbers.
 * **Waiting for several** (`poll.c`): `poll`/`select` build one
@@ -843,13 +843,13 @@ dispatcher, so a program calling it directly gets the same answers.
 | `poll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
 | `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
 | `prctl` | **2 (done)** | PR_SET_NAME/GET_NAME kept in user space; others EINVAL |
-| `pread64` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
-| `preadv` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
-| `preadv2` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
+| `pread64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
+| `preadv` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
+| `preadv2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pselect6` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
-| `pwrite64` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
-| `pwritev` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
-| `pwritev2` | **2 (done)** | seek, read/write, seek back (no positional call; two threads at once on one fd can disturb each other: K237) |
+| `pwrite64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
+| `pwritev` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
+| `pwritev2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `readahead` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
 | `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
@@ -1631,8 +1631,8 @@ program may ask for a main stack bigger than 256 KiB (K232, done: section
 K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
 console's raw and no-echo modes (K235, done: section 4.5; what they
 leave approximate, K275); no inode numbers or settable
-file times (K236); `pread`/`pwrite` and `fcntl` locks only approximate
-POSIX (K237); signals: `sigqueue`'s value, `sigtimedwait`, `kill(0)` and
+file times (K236); `fcntl` locks only approximate POSIX (K237; `pread`
+and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `kill(0)` and
 `kill(-1)` (K238, done: section 5.5); `poll` on the console in slices and
 `ppoll`'s mask not atomic (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
