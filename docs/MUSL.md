@@ -166,8 +166,8 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`,
-  `muslbench`, `muslwindow`, `muslframes`, `avtest` - go on the user's stick too,
-  the rest are test-only. Building either ISO therefore needs the
+  `muslbench`, `muslwindow`, `muslframes` - go on the user's stick too,
+  the rest are test-only (avtest too, since K332: the Video Player is an app). Building either ISO therefore needs the
   tarballs: `make` fetches them once.
 
 ### 3.1 Windows, drawing and sound: the bridge
@@ -1433,7 +1433,7 @@ they were. (dav1d asks `dlsym` for `__pthread_get_minstack`; musl's
 static `dlsym` says no, and dav1d then picks its own thread stack
 size, as on any static build.)
 
-**avtest** (`user/musl/tests/avtest.c`, on both ISOs as `/bin/avtest`):
+**avtest** (`user/musl/tests/avtest.c`, on the test ISO as `/bin/avtest`; off the user's stick since K332):
 
 * `avtest FILE` - every stream decoded, one line per frame with an MD5
   (like `ffmpeg -f framemd5`): pictures converted to yuv420p by
@@ -1528,9 +1528,9 @@ processor (`qemu64`, no AVX2) the tests use is unaffected. On the Legion
 **Sizes.** The libraries (no DWARF): libavcodec.a 10.5 MB, libdav1d.a
 3.6 MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.3 MB,
 libswresample.a 0.2 MB. avtest: 16.5 MB as linked, 15.2 MB as shipped
-(debug info stripped; its code is 11.4 MB). Both ISOs grow by that much
-(`kovalen.iso` 42.1 MB with it), and, as a boot module, avtest is in
-memory at every boot (K332). The clips on the test disk: 11.5 MB.
+(debug info stripped; its code is 11.4 MB). It is on the test ISO only
+(K332: until then both ISOs carried it, `kovalen.iso` 42.1 MB with it, and
+it was in memory at every boot; without it `kovalen.iso` is 32 MB). The clips on the test disk: 11.5 MB.
 
 **Licences.** FFmpeg's parts are LGPL 2.1 or later, dav1d BSD-2-Clause;
 both are in the ISO's notices (`make licenses`: FFmpeg's LICENSE.md and
@@ -1652,7 +1652,7 @@ video playback needs many precise timers (K249).
 K330-K333 (FFmpeg and dav1d, section 8.5): dav1d's AVX2 `ipred_z2` fails
 under QEMU 8.2's `-cpu max`, to be confirmed fine on the Legion (K330);
 an ISO given away needs the FFmpeg and dav1d tarballs beside it (K331);
-avtest is a 15 MB boot module on both ISOs (K332); `dvdsub` and `pgssub`
+avtest is on the test ISO only (K332, done); `dvdsub` and `pgssub`
 have no test clip, and float sound is checked within rounding (K333).
 
 K340-K346 (the Video Player, section 3.1): bitmap subtitles are not

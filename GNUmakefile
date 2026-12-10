@@ -162,11 +162,13 @@ MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcras
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
-# for video; avtest: FFmpeg's decoding speed on the Legion), and
-# muslwindow, the window-and-sound demo of the bridge. The Video Player
-# is not here: it is an app of its own repository, Kovalen-apps, built
-# against `make app-sdk` (user/musl/sdk.mk) and installed as video.kapp.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes avtest
+# for video), and muslwindow, the window-and-sound demo of the bridge.
+# The Video Player is not here: it is an app of its own repository,
+# Kovalen-apps, built against `make app-sdk` (user/musl/sdk.mk) and
+# installed as video.kapp, with FFmpeg's and dav1d's notices inside. So
+# avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
+# stick carries no FFmpeg, and video --bench measures decoding there.
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
@@ -200,7 +202,7 @@ FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
 # tools/make_licenses.sh from the fetched tarballs' own licence files and
 # the ones kept in the tree (the rule is after musl.mk's include, which
 # names the tarballs); never committed. Hash checked like every boot file.
-LICENSE_NAMES := INDEX acpica dav1d ffmpeg font8x8 inter jetbrains-mono limine lua miniz musl shim \
+LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl shim \
                  sqlite zlib \
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
@@ -920,7 +922,6 @@ test: fuzz-net-quick
 # downloads and the licence files kept in the tree. Never committed.
 LICENSE_INPUTS := tools/make_licenses.sh $(wildcard tools/fetch_*.sh) GNUmakefile \
                   $(MUSL_TARBALL) $(LUA_TARBALL) $(ZLIB_TARBALL) $(SQLITE_TARBALL) \
-                  $(FFMPEG_TARBALL) $(DAV1D_TARBALL) user/musl/ffmpeg-SOURCE.txt.in \
                   $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause \
                   user/lib/kondensar/miniz/LICENSE fonts/LICENSE-Inter.txt \
                   fonts/LICENSE-JetBrainsMono.txt build/firmware.list \

@@ -36,8 +36,8 @@ PARTS = {
     "Lua": "Permission is hereby granted",
     "zlib": "This software is provided 'as-is'",
     "SQLite": "The author disclaims copyright",
-    "FFmpeg": "GNU LESSER GENERAL PUBLIC LICENSE",
-    "dav1d": "Redistribution and use in source and binary forms",
+    "FFmpeg": None,                         # its text is in video.kapp (K332)
+    "dav1d": None,                          # likewise
     "TinyCC": None,                         # its text is in tcc.kapp
 }
 FIRMWARE_PART = ("Intel Wi-Fi firmware", "Redistribution and use in binary form")
