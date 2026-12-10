@@ -531,7 +531,7 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     KCHECK(sys->memory_reported > 0);
     /* Version 2: the boot's checks (boot/verified_boot.h). The test ISO
      * lists every file's hash; plain QEMU starts by BIOS or by UEFI. */
-    KCHECK_EQ(sys->h.version, 4u);
+    KCHECK_EQ(sys->h.version, 5u);
     KCHECK_EQ(sys->boot_hashes, HWINFO_BOOT_HASH_OK);
     KCHECK(sys->boot_files_checked > 0 && sys->boot_kernel_checked == 1);
     KCHECK_EQ(sys->boot_files_mismatched, 0u);

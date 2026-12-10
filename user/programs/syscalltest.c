@@ -1032,7 +1032,8 @@ static void test_hwinfo(void)
     static char log[256];
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0), (long)sizeof system);
     EXPECT(system.h.size, sizeof system);
-    EXPECT(system.h.version, 4);
+    EXPECT(system.h.version, 5);
+    EXPECT(strlen(system.build_commit) >= 7, 1);   /* version 5: the commit */
     EXPECT(strncmp(system.kernel_name, "Helium-", 7), 0);
     /* Version 3 adds the boot options; the test ISO starts "selftest". */
     EXPECT(strncmp(system.boot_options, "selftest", 8), 0);
