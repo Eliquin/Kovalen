@@ -508,13 +508,21 @@ struct handle_wait {
  *       1 (the default): Power saver is in force while the computer runs
  *       on its battery, whatever the profile; the chosen one comes back
  *       when the charger is plugged in. [power] saver_on_battery.
- * Only a profile number goes in: no program can name a register.
+ *   POWER_POLICY_BACKLIGHT (a = 0-100, per cent)
+ *       The screen's real brightness (src/drivers/backlight.h): the Intel
+ *       GPU's backlight PWM when the firmware left it safely running, else
+ *       the display's ACPI _BCM. Never below 5 %. -ENODEV: there is no way
+ *       on this computer - the desktop then dims the picture in software.
+ *       Works without the AML interpreter (the Intel way needs none).
+ * Only a profile number or a per cent goes in: no program can name a
+ * register.
  */
 #define POWER_POLICY_LID            0u
 #define POWER_POLICY_BUTTON_SHOWN   1u
 #define POWER_POLICY_BUTTON_CANCEL  2u
 #define POWER_POLICY_CPU_PROFILE    3u
 #define POWER_POLICY_SAVER_ON_BATTERY 4u
+#define POWER_POLICY_BACKLIGHT      5u
 
 /* Filled in by SYS_SYSTEM_INFO. All sizes in bytes. */
 struct system_info {

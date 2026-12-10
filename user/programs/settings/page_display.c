@@ -9,9 +9,10 @@
  * from SYS_DISPLAY_INFO and the window manager, and how to get another
  * size: change the virtual machine's display, then restart.
  *
- * THE BRIGHTNESS can be changed, in software: there is no backlight
- * driver either, so the desktop lays black of some transparency over its
- * whole picture (desktop/quick.c, which has the same slider in the
+ * THE BRIGHTNESS is the screen's real one where the kernel can set it
+ * (the Intel GPU's backlight or the firmware's _BCM); elsewhere the
+ * desktop lays black of some transparency over its whole picture. The
+ * desktop does either (desktop/quick.c, which has the same slider in the
  * panel's power pop-over). The setting is display.brightness in the
  * "desktop" domain, 20-100 per cent; the desktop re-reads its settings
  * every 2 seconds. While the slider is dragged the value is saved now and

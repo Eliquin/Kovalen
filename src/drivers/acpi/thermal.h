@@ -23,8 +23,13 @@
  *   thermal_read and thermal_firmware_read only copy, under a spinlock -
  *   no AML ever runs in a system call.
  *
- * NEVER WRITTEN: no trip point (_SCP, _PSV), no fan (_FSL, _ON), no
- * backlight (_BCM), no MSR. Kovalen only reads.
+ * NEVER WRITTEN: no trip point (_SCP, _PSV), no fan (_FSL, _ON), no MSR.
+ * The one exception is the backlight's level: _BCM with one of the
+ * display's own _BCL levels, when the brightness slider asks for it
+ * (thermal_backlight_set, through drivers/backlight.c) and only when the
+ * Intel GPU's own registers can't be used. It runs on the thread, after
+ * the call has returned; if _BQC then disagrees, it is never tried again
+ * and the desktop dims in software.
  */
 #ifndef DRIVERS_ACPI_THERMAL_H
 #define DRIVERS_ACPI_THERMAL_H
@@ -48,6 +53,12 @@ void thermal_read(struct hwinfo_thermal *out);
 /* HWINFO_FIRMWARE: the interpreter's counts and the events now, the
  * device list and the backlight as last read. */
 void thermal_firmware_read(struct hwinfo_firmware *out);
+
+/* The backlight through the firmware: can _BCM be used (it exists, the
+ * levels were read, it has not failed)? Set: the nearest level to
+ * `percent` (0-100), queued for the thread -> 0, -ENODEV, -EINVAL. */
+bool thermal_backlight_settable(void);
+int  thermal_backlight_set(uint32_t percent);
 
 /* Is this _TMP answer (tenths of a kelvin) a temperature? (pure) */
 bool thermal_value_ok(uint64_t decikelvin);

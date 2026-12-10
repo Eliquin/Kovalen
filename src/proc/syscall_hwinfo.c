@@ -10,6 +10,7 @@
  * touched. Serial numbers, UUIDs are blanked for anyone but root
  * (HWINFO_FLAG_MASKED); the kernel log only goes to root.
  */
+#include "drivers/backlight.h"
 #include "proc/syscall_hwinfo.h"
 #include "proc/cred.h"
 #include "proc/uaccess.h"
@@ -241,7 +242,9 @@ int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
     if (b != 0 || c != 0 || d != 0)
         return -EINVAL;
     struct cred me = cred_current();
-    if (op > POWER_POLICY_SAVER_ON_BATTERY)
+    if (op > POWER_POLICY_BACKLIGHT)
+        return -EINVAL;
+    if (op == POWER_POLICY_BACKLIGHT && a > 100)
         return -EINVAL;
     if (op == POWER_POLICY_CPU_PROFILE && a >= HWINFO_PROFILE_COUNT)
         return -EINVAL;
@@ -254,6 +257,9 @@ int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return cpu_power_set_profile((uint32_t)a);
     if (op == POWER_POLICY_SAVER_ON_BATTERY)
         return cpu_power_set_saver_on_battery(a != 0);
+    /* The backlight: the Intel GPU's needs no AML (drivers/backlight.h). */
+    if (op == POWER_POLICY_BACKLIGHT)
+        return backlight_set((uint32_t)a);
     if (!battery_running())
         return -ENODEV;
     switch (op) {

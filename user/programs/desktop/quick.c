@@ -15,10 +15,12 @@
  *   +----------------------------------------+
  *
  * BRIGHTNESS
- * Kovalen has no backlight driver, so the brightness is done in software:
- * the compositor lays black of some transparency over the whole picture
- * (desktop.dim, compose.c). 20 % is the least, so the screen never goes
- * black. It is kept in the settings (display.brightness in desktop.conf),
+ * The screen's real brightness where the kernel can set it (the Intel
+ * GPU's backlight or the firmware's _BCM: POWER_POLICY_BACKLIGHT,
+ * src/drivers/backlight.h). Where it can't (-ENODEV), it is done in
+ * software: the compositor lays black of some transparency over the whole
+ * picture (desktop.dim, compose.c). 20 % is the least, so the screen never
+ * goes black. It is kept in the settings (display.brightness in desktop.conf),
  * so `config set desktop display.brightness 70` works too.
  *
  * Drag the slider or click on it; with the keyboard Left/Right (or
@@ -62,7 +64,17 @@ static void apply_brightness(int percent)
     if (percent > BRIGHT_MAX)
         percent = BRIGHT_MAX;
     brightness = percent;
-    uint32_t dim = (uint32_t)(BRIGHT_MAX - percent) * 255 / 100;
+    /* The real backlight first; once the kernel says there is none, only
+     * software (it does not change while running). */
+    static bool no_backlight;
+    bool real = false;
+    if (!no_backlight) {
+        int err = power_policy(POWER_POLICY_BACKLIGHT, (uint32_t)percent);
+        real = err == 0;
+        if (err == -ENODEV)
+            no_backlight = true;
+    }
+    uint32_t dim = real ? 0 : (uint32_t)(BRIGHT_MAX - percent) * 255 / 100;
     if (dim != desktop.dim) {
         desktop.dim = dim;
         damage_all();

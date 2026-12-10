@@ -369,6 +369,77 @@ static void read_backlight_now(uint64_t now)
     spin_unlock_irqrestore(&state_lock, flags);
 }
 
+/* ---- the backlight's level, set through the firmware (_BCM) ----------------------- */
+
+static bool bcm_usable;                 /* _BCM there and the levels read       */
+static bool bcm_failed;                 /* it did not take: the caller dims     */
+static int32_t bcm_pending = -1;        /* the level to set, -1 none (atomic)   */
+
+/* The firmware's level for `percent` (state_lock held): the nearest of its
+ * list, never 0 when there is a level above it - the screen stays lit. */
+static uint32_t bcm_level_for(uint32_t percent)
+{
+    uint32_t count = fw.backlight_count < HWINFO_BACKLIGHT_LEVELS_MAX ?
+                     fw.backlight_count : HWINFO_BACKLIGHT_LEVELS_MAX;
+    uint32_t best = fw.backlight_max, best_distance = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = fw.backlight_levels[i];
+        if (v == 0 && fw.backlight_max > 0)
+            continue;
+        uint32_t distance = v > percent ? v - percent : percent - v;
+        if (distance < best_distance) {
+            best = v;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+bool thermal_backlight_settable(void)
+{
+    return running && bcm_usable && !__atomic_load_n(&bcm_failed, __ATOMIC_ACQUIRE);
+}
+
+int thermal_backlight_set(uint32_t percent)
+{
+    if (percent > 100)
+        return -EINVAL;
+    if (!thermal_backlight_settable())
+        return -ENODEV;
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    uint32_t level = bcm_level_for(percent);
+    spin_unlock_irqrestore(&state_lock, flags);
+    __atomic_store_n(&bcm_pending, (int32_t)level, __ATOMIC_RELEASE);
+    semaphore_up(&wake);                /* AML runs on the thread, never here */
+    return 0;
+}
+
+/* The thread: the last level asked for, then _BQC to see that it took. */
+static void set_backlight_pending(void)
+{
+    int32_t level = __atomic_exchange_n(&bcm_pending, -1, __ATOMIC_ACQ_REL);
+    if (level < 0)
+        return;
+    char full[PATH_MAX_AML + 8];
+    ksnprintf(full, sizeof full, "%s._BCM", backlight_full_path);
+    uint64_t argument = (uint64_t)level;
+    int rc = acpi_aml_evaluate(full, &argument, 1, &scratch);
+    bool took = rc == 0;
+    if (took && backlight_has_bqc && eval_child(backlight_full_path, "_BQC", &scratch) == 0 &&
+        scratch.value.type == AML_INTEGER && scratch.value.integer != (uint64_t)level)
+        took = false;
+    if (!took) {
+        __atomic_store_n(&bcm_failed, true, __ATOMIC_RELEASE);
+        klog_warn("Backlight: the firmware's _BCM(%d) did not take (%d): brightness in software",
+                  (int)level, rc);
+        return;
+    }
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    fw.backlight_flags |= HWINFO_BACKLIGHT_CURRENT;
+    fw.backlight_current = (uint32_t)level;
+    spin_unlock_irqrestore(&state_lock, flags);
+}
+
 /* Everything that is due: the sensors, the backlight's level, the device
  * list; then publish. */
 static void pass(bool force)
@@ -412,6 +483,7 @@ static int thermal_thread(void *argument)
             ;
         if (__atomic_load_n(&held, __ATOMIC_ACQUIRE))
             continue;
+        set_backlight_pending();
         pass(false);
     }
     return 0;
@@ -428,6 +500,8 @@ void thermal_start(void)
     for (size_t i = 0; i < sizeof sensor_hids / sizeof sensor_hids[0]; i++)
         AcpiGetDevices((char *)sensor_hids[i], dptf_found, &sensors, NULL);
     read_backlight_levels();
+    bcm_usable = (fw.backlight_flags & HWINFO_BACKLIGHT_LEVELS) && fw.backlight_count > 0 &&
+                 backlight_full_path[0] != '\0' && child_exists(backlight_full_path, "_BCM");
     running = true;
     mutex_unlock(&read_lock);
     /* Read once now, so the first answer (and the boot log) has them. */
@@ -462,9 +536,10 @@ void thermal_start(void)
         }
     }
     if (fw.backlight_flags & HWINFO_BACKLIGHT_PRESENT)
-        klog_detail("Backlight %s: %u levels %u-%u%s (read only)", fw.backlight_path,
+        klog_detail("Backlight %s: %u levels %u-%u%s, %s", fw.backlight_path,
                     fw.backlight_count, fw.backlight_min, fw.backlight_max,
-                    (fw.backlight_flags & HWINFO_BACKLIGHT_LEVELS) ? "" : " (_BCL failed)");
+                    (fw.backlight_flags & HWINFO_BACKLIGHT_LEVELS) ? "" : " (_BCL failed)",
+                    bcm_usable ? "_BCM there" : "no _BCM");
 }
 
 /* ---- the answers ----------------------------------------------------------------------- */

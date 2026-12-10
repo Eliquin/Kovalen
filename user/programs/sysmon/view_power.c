@@ -167,8 +167,8 @@ size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, 
         ROW(rows, n, max, "Now (_BQC)", LOOK_TEXT, "%u", f->backlight_current);
     else
         ROW(rows, n, max, "Now (_BQC)", COLOR_NONE, "not reported by the firmware");
-    ROW(rows, n, max, "Kovalen", LOOK_TEXT_2, "reads these only: the brightness slider is still "
-        "a software one");
+    ROW(rows, n, max, "Kovalen", LOOK_TEXT_2, "the brightness slider sets the Intel GPU's backlight "
+        "if it can, else _BCM, else dims in software (kernel log: Backlight)");
     return n;
 }
 

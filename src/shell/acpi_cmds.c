@@ -24,6 +24,7 @@
 #include "drivers/acpi/aml.h"
 #include "drivers/acpi/thermal.h"
 #include "drivers/pci.h"
+#include "drivers/backlight.h"
 #include "boot/boot_info.h"
 #include "mm/vmm.h"
 #include "abi/hwinfo.h"
@@ -392,8 +393,12 @@ static void backlight(void)
     backlight_gpus(&intel);
     out("\n");
     backlight_intel(intel);
-    out("\nSend this to Kovalen's developers: it decides how the slider can set the real\n"
-        "brightness (K198).\n");
+    enum backlight_way w = backlight_way();
+    out("\n4. What the brightness slider uses: %s\n",
+        w == BACKLIGHT_INTEL ? "the Intel GPU's backlight (real)" :
+        w == BACKLIGHT_ACPI ? "the firmware's _BCM (real)" : "software dimming");
+    out("\nIf the slider does not change the real brightness, send this to Kovalen's\n"
+        "developers (K198).\n");
 }
 
 void cmd_acpi(const char *args)

@@ -375,8 +375,9 @@ static void draw_scene(struct gfx_surface *s)
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
     menu_layer_draw(s);                 /* over the pop-up that opened it */
-    /* Brightness, in software (there is no backlight driver): the whole
-     * picture darkened - all but the pointer and the statistics. */
+    /* Brightness in software, where the kernel has no real backlight
+     * (quick.c): the whole picture darkened - all but the pointer and the
+     * statistics. */
     if (desktop.dim > 0)
         gfx_fill_rect(s, s->clip, gfx_rgba(0, 0, 0, desktop.dim));
     draw_overlay(s);

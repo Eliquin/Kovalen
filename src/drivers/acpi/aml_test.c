@@ -562,6 +562,7 @@ KTEST(aml_acpi_backlight_reports_without_changing_anything)
     KCHECK(strstr(text, "2. The graphics devices\n") != NULL);
     KCHECK(strstr(text, "(class 03.") != NULL);
     KCHECK(strstr(text, "No Intel GPU at 00:02.0.\n") != NULL);
+    KCHECK(strstr(text, "4. What the brightness slider uses: software dimming\n") != NULL);
     kfree(data);
     vfs_unlink(file);
 }
