@@ -136,6 +136,9 @@ int  acpi_aml_eval_safe(const char *path, struct aml_result *out);
 int  acpi_aml_eval_safe_integers(const char *path, uint64_t *out, size_t max,
                                  uint32_t *count);
 bool acpi_aml_eval_allowed(const char *path);
+/* Is there an object at `path` ("\\_SB.PCI0.GFX0.DD1F._BCM")? Runs no AML
+ * (a namespace lookup); false when the interpreter is not running. */
+bool acpi_aml_exists(const char *path);
 
 /* A result as one line of text ("0x1F", "Package(4) { 0x0, 0x10CC, ... }"). */
 void acpi_aml_result_text(const struct aml_result *r, char *out, size_t size);

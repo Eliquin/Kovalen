@@ -373,6 +373,14 @@ static const char *const safe_methods[] = {
     "_ADR", "_CRS", "_STR", "_CRT",
 };
 
+bool acpi_aml_exists(const char *path)
+{
+    if (path == NULL || path[0] != '\\' || !acpi_aml_running())
+        return false;
+    ACPI_HANDLE h;
+    return ACPI_SUCCESS(AcpiGetHandle(NULL, (ACPI_STRING)path, &h));
+}
+
 bool acpi_aml_eval_allowed(const char *path)
 {
     if (path == NULL)

@@ -540,3 +540,28 @@ KTEST(aml_acpi_command_writes_into_a_file)
     KCHECK(lines > 50);
     vfs_unlink(file);
 }
+
+/* 'acpi backlight' (K198): reads only. On the test machine: the test
+ * SSDT's display with its 11 levels and no _BCM, QEMU's graphics card
+ * listed, and no Intel GPU, so no registers are read. */
+KTEST(aml_acpi_backlight_reports_without_changing_anything)
+{
+    if (aml_off_by_option())
+        return;
+    const char *file = "/tmp/ktbacklight.txt";
+    vfs_unlink(file);
+    cmd_acpi("backlight > /tmp/ktbacklight.txt");
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(file, 1 << 20, &data, &size), 0);
+    const char *text = data != NULL ? data : "";
+    KCHECK(strstr(text, "Display:        \\_SB.KGFX.KLCD\n") != NULL);
+    KCHECK(strstr(text, "Levels (_BCL):  11, from 0 to 100 (on AC 80, on battery 50)\n") != NULL);
+    KCHECK(strstr(text, "_BCM            missing\n") != NULL);
+    KCHECK(strstr(text, "_BQC            exists (not run)\n") != NULL);
+    KCHECK(strstr(text, "2. The graphics devices\n") != NULL);
+    KCHECK(strstr(text, "(class 03.") != NULL);
+    KCHECK(strstr(text, "No Intel GPU at 00:02.0.\n") != NULL);
+    kfree(data);
+    vfs_unlink(file);
+}
