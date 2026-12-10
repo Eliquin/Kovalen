@@ -805,6 +805,18 @@ static inline int audio_stream_volume(int stream, unsigned volume, bool muted)
 /* The playback clock and the buffer's state. */
 static inline int audio_stream_status(int stream, struct audio_stream_status *out)
 { return (int)syscall3(SYS_AUDIO, AUDIO_STREAM_STATUS, stream, out); }
+/* THE STREAM'S POSITION, for keeping pictures in step with the sound
+ * (abi/audio.h, "A/V SYNC"): how many of the stream's frames are behind
+ * the speaker at the moment *now_ns (CLOCK_ID_MONOTONIC, filled in) -
+ * heard, or thrown away by FLUSH - carried forward from the DMA reading
+ * to now at the stream's rate while it plays, never past what was
+ * written. It holds still while paused or run dry. A player that flushed
+ * at a seek remembers written_frames then (W): the new sound's position
+ * is position - W (below 0 while the old sound fades out: not yet).
+ * 0 or a negative error; *status (may be NULL) gets the reading. In
+ * audio.c. */
+int audio_stream_position(int stream, uint64_t *frames, uint64_t *now_ns,
+                          struct audio_stream_status *status);
 /* The programs that have sound streams: fills up to `max`, returns how
  * many there are. */
 static inline long audio_programs(struct audio_program *out, size_t max)

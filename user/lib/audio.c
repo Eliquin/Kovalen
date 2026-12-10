@@ -2,6 +2,15 @@
  * audio.c - small helpers for playing sound (kovalen.h, abi/audio.h):
  * feeding the kernel's buffer, and making tones.
  *
+ * THE POSITION (audio_stream_position)
+ * The kernel's stream clock says how many frames had been heard
+ * (played_frames) when the DMA position was read (time_ns), and how many
+ * were thrown away by FLUSH (dropped_frames). Their sum is where the
+ * stream's own timeline is - every frame ever written has a place on it -
+ * and while the stream plays it moves on at the stream's rate, so the
+ * reading is carried forward to the moment of the call. Never past the
+ * last frame written: running dry, the sound stops there.
+ *
  * MAKING A TONE
  * A tone is a sine wave: sample n of a tone of f Hz is
  *     amplitude * sin(2 * pi * f * n / 48000).
@@ -142,4 +151,29 @@ int audio_stream_open_simple(unsigned channels, unsigned rate)
         .volume = AUDIO_VOLUME_MAX,
     };
     return audio_stream_open(&config);
+}
+
+int audio_stream_position(int stream, uint64_t *frames, uint64_t *now_ns,
+                          struct audio_stream_status *status)
+{
+    struct audio_stream_status st;
+    int err = audio_stream_status(stream, &st);
+    if (err < 0)
+        return err;
+    uint64_t now = uptime_ns();
+    uint64_t position = st.played_frames + st.dropped_frames;
+    if ((st.flags & AUDIO_STREAM_FLAG_PLAYING) && now > st.time_ns && st.rate > 0) {
+        uint64_t elapsed = now - st.time_ns;
+        if (elapsed > 1000000000ull)
+            elapsed = 1000000000ull;    /* (a stale reading: never guess far) */
+        position += elapsed * st.rate / 1000000000ull;
+        if (position > st.written_frames)
+            position = st.written_frames;
+    }
+    *frames = position;
+    if (now_ns != NULL)
+        *now_ns = now;
+    if (status != NULL)
+        *status = st;
+    return 0;
 }

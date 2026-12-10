@@ -117,6 +117,37 @@
  * Closing the handle, or the program ending, fades the stream out over
  * 5 ms and throws away what was not played; DRAIN first to hear it all.
  *
+ * A/V SYNC: WHICH FRAME IS HEARD NOW
+ * Every frame ever written has a place on the stream's own timeline:
+ * frame k is the k-th frame WRITE took (counting from 0). At all times
+ *     played_frames + dropped_frames + queued_frames == written_frames
+ * (give or take the one frame being resampled; dropped ones were thrown
+ * away by FLUSH, always from the end of what was queued; exact once
+ * drained), so the timeline's position - the frames behind the
+ * speaker - is played_frames + dropped_frames, read at time_ns. It is the
+ * mixer's record of which device frames came from the stream, at the
+ * device's DMA position (LPIB) read during the call: exact to the frame,
+ * give or take the codec's few samples, with no estimate in it. Between
+ * readings it moves at the stream's own rate while PLAYING is set and
+ * stands still otherwise (paused, run dry, drained). user/lib's
+ * audio_stream_position() does that sum and carries it forward to "now".
+ * A video player:
+ *   - shows the picture whose time is that of the frame heard when the
+ *     picture reaches the screen (wm/protocol.h, WM_EV_FRAME: next_ns),
+ *     i.e. position + (next_ns - time_ns) * rate / 1e9;
+ *   - PAUSE 1 / PAUSE 0 for pause and play: the position holds and goes
+ *     on exactly there;
+ *   - for a seek, FLUSH (fade 0) and remember written_frames then (W):
+ *     the new sound starts at W, so its position is position - W, at
+ *     most 0 until the first new frame is heard (the old sound's few ms
+ *     of fade and lead play out first);
+ *   - latency_ns says how long a frame written now waits: how far ahead
+ *     of the pictures to decode the sound.
+ * Measured in QEMU (HD Audio emulated, no KVM): the position followed
+ * the monotonic clock's line within about 2.5 ms over 1.5 s of 5 ms
+ * readings (QEMU moves the DMA position in steps); on real HD Audio the
+ * steps are a few samples.
+ *
  * WITHOUT A SOUND DEVICE streams still work: the mixer runs against a
  * silent "null" output paced by the clock, so a program plays (into
  * nothing) and its clock advances at the real rate. AUDIO_INFO's -ENODEV
