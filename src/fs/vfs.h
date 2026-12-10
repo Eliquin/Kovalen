@@ -105,6 +105,20 @@ struct fs_ops {
     int  (*readlink)(struct filesystem *fs, const char *path, char *out, size_t size);
     int  (*link)(struct filesystem *fs, const char *existing, const char *path);
     int  (*sync)(struct filesystem *fs);
+    /* SYS_FILE_SYNC (optional; NULL: `sync` of the whole volume instead,
+     * or nothing to write without one): what is cached of the one open
+     * `file` - its data, its size, the directory entry or inode that
+     * describes it, and what the volume needs to find them (FAT's table,
+     * exFAT's bitmap, ext4's journal) - on the disk before it returns.
+     * The block cache keeps no list of whose blocks are dirty, so a
+     * driver may write more than this file's blocks; what it must not do
+     * is the extra work of a volume sync (FSInfo, exFAT's VolumeDirty).
+     * Never called on a read-only file system. */
+    int  (*fsync)(struct vfs_file *file);
+    /* The file's identity and change count (optional; NULL: this file
+     * system has none, and vfs_file_stamp says -ENOSYS). See struct
+     * vfs_stamp. */
+    int  (*stamp)(struct vfs_file *file, uint64_t *identity, uint64_t *changes);
     int  (*statfs)(struct filesystem *fs, struct fs_info *out);
     /* Last step of unmounting: write everything, free the driver data. */
     void (*unmount)(struct filesystem *fs);
@@ -130,6 +144,11 @@ struct filesystem {
                                            protected by the VFS mount lock  */
     uint32_t             sync_users;    /* of `users`, those held only by
                                          * vfs_sync_all (mount_lock)      */
+    uint64_t             serial;        /* new at every vfs_mount and every
+                                         * vfs_with_filesystem (a check or
+                                         * repair: writes that bypass the
+                                         * driver's change counts); never
+                                         * 0 once mounted. fs->lock      */
     /* PRIVATE FOLDERS: a folder ("Kovalen/Home", relative to the root;
      * NULL: none) whose entries are each seen only by their owner and
      * root - for anyone else, an entry there and everything in it is not
@@ -239,6 +258,39 @@ int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
 int  vfs_truncate(struct vfs_file *file, uint64_t size);
 int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */
 int  vfs_fstat(struct vfs_file *file, struct file_info *out);
+/* SYS_FILE_SYNC, fsync: what the open `file` changed (its mapped pages
+ * too) on the disk before it returns - its data and what describes it
+ * (struct fs_ops' fsync). A folder: its entries. 0, or -EIO when it did
+ * not all reach the disk. A read-only file system: 0. */
+int  vfs_file_sync(struct vfs_file *file);
+
+/*
+ * CHANGE STAMPS: which file an open is, and how often it has changed, as
+ * far as the file system can tell - for a verdict about a file's bytes
+ * that may be kept while the file stays the same (security/apps.c).
+ *   serial    the file system's mount (struct filesystem's serial):
+ *             another after an unmount and a mount again, or a check
+ *   identity  the file, never reused while mounted (ext4: the inode
+ *             number and its generation; the RAM file system: a number
+ *             given once)
+ *   changes   grows at every change of the file through its driver: its
+ *             bytes, its size, its owner, mode or link count, and for a
+ *             folder its entries (a name added, removed or renamed)
+ * Two equal stamps of one file system's file mean nothing changed in
+ * between - except through an open that still writes: a shared mapping
+ * changes the page cache before the file (vfs_file_has_writers says if
+ * there is one). -ENOSYS where the driver keeps no counts (FAT, exFAT,
+ * NTFS: their entries have no room for one), -EIO for an ext4 volume that
+ * failed a write.
+ */
+struct vfs_stamp {
+    uint64_t serial;
+    uint64_t identity;
+    uint64_t changes;
+};
+int  vfs_file_stamp(struct vfs_file *file, struct vfs_stamp *out);
+/* Is the file of this open open for writing now (by anyone)? */
+bool vfs_file_has_writers(struct vfs_file *file);
 
 /* Names. */
 int  vfs_stat(const char *path, struct file_info *out);

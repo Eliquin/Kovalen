@@ -337,6 +337,19 @@ FILE_SYSCALL(sys_fs_sync)
     return err < 0 ? err : vfs_sync_path(path);
 }
 
+/* fsync (SYS_FILE_SYNC): any handle to an open file or folder. */
+FILE_SYSCALL(sys_file_sync)
+{
+    UNUSED3(a2, a3, a4); (void)a5;
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, 0, &file);
+    if (err < 0)
+        return err;
+    err = vfs_file_sync(file);
+    vfs_close(file);
+    return err;
+}
+
 FILE_SYSCALL(sys_fs_info)
 {
     UNUSED3(a3, a4, a5);

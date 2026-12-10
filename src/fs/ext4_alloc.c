@@ -419,6 +419,24 @@ int ext4_free_inode(struct volume *v, uint32_t ino, bool dir)
     return 0;
 }
 
+uint64_t ext4_inode_version(const struct volume *v, const uint8_t *raw)
+{
+    uint64_t version = get32(raw + I_VERSION_LO);
+    if (ext4_inode_fits(v, raw, I_VERSION_HI, 4))
+        version |= (uint64_t)get32(raw + I_VERSION_HI) << 32;
+    return version;
+}
+
+/* One more change in i_version, as Linux counts it with "iversion" (it
+ * only has to grow; Linux reads it as an opaque number). */
+static void count_change(const struct volume *v, uint8_t *raw)
+{
+    uint64_t version = ext4_inode_version(v, raw) + 1;
+    put32(raw + I_VERSION_LO, (uint32_t)version);
+    if (ext4_inode_fits(v, raw, I_VERSION_HI, 4))
+        put32(raw + I_VERSION_HI, (uint32_t)(version >> 32));
+}
+
 int ext4_inode_store(struct volume *v, struct node *n)
 {
     uint64_t block;
@@ -429,6 +447,7 @@ int ext4_inode_store(struct volume *v, struct node *n)
         err = ext4_meta_write(v, block, &b);
     if (err < 0)
         return err;
+    count_change(v, n->raw);
     if (v->csum) {
         uint32_t c = ext4_inode_csum(v, n->ino, n->raw);
         put16(n->raw + I_CHECKSUM_LO, (uint16_t)c);

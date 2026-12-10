@@ -135,6 +135,33 @@ int kzp_sync(const char *path)
     return err;
 }
 
+/* fsync of one file or folder, under the same switches as kzp_sync. */
+static int host_fsync(int fd)
+{
+    const char *fail = getenv("KZ_HOST_SYNC_FAIL");
+    if (fail != NULL && fail[0] == '1')
+        return -EIO;
+    const char *real = getenv("KZ_HOST_SYNC");
+    if (real == NULL || real[0] != '1')
+        return 0;
+    return fsync(fd) < 0 ? -errno : 0;
+}
+
+int kzp_file_sync(int handle)
+{
+    return host_fsync(handle);
+}
+
+int kzp_sync_folder(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    int err = host_fsync(fd);
+    close(fd);
+    return err;
+}
+
 int kzp_chmod(const char *path, uint32_t mode)
 {
     return chmod(path, mode) < 0 ? -errno : 0;

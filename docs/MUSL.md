@@ -219,7 +219,8 @@ All Kovalen-native (any program can use them), each with KTESTs:
 | Environments: `PROCESS_SPAWN_ENVIRONMENT` gives a child an environment block (`struct process_spawn_env`); without it a child inherits its parent's (same account) or gets its account's default (PATH, HOME, USER, LOGNAME, LANG). It reaches the program as `envp` on the System V start; `user/lib` programs ignore it | `proc/environment.[ch]`, `syscall_spawn.c` | `src/proc/environment_test.c` |
 | `THREAD_CREATE_EX` (set id, clear-and-wake id, no handle), `THREAD_SET_CLEAR_ID`, `THREAD_EXIT_RANGE` (end the thread and unmap its stack) | `abi/thread.h`, `proc/syscall.c` | `the_kernel_calls_pthreads_are_built_on_work` (threadtest) |
 | `FUTEX_WAIT_NS` (nanoseconds; relative, absolute monotonic or absolute real-time; a bitset), `FUTEX_WAKE_MASK`, `FUTEX_REQUEUE` with an optional compare. A requeued sleeper's timeout stays clean (the waiter knows its current bucket) | `sync/futex.c` | the same |
-| `SYS_CONSOLE_INFO` (89): the console's columns and rows (the screen's text window, or 80×25 marked as a guess), whether input/output are redirected, and its modes (the mode in force: section 4.5) | `proc/terminal.h`, `proc/syscall.c` | `the_console_tells_its_size_and_modes` |
+| `SYS_CONSOLE_INFO` (89): the console's columns and rows (the screen's text window, or 80×25 marked as a guess), whether input/output are redirected, and its modes (line mode with echo: the only ones it has) | `proc/terminal.h`, `proc/syscall.c` | `the_console_tells_its_size_and_modes` |
+| `SYS_FILE_SYNC` (91, K250): fsync of one open file or folder - its mapped pages, data and what describes it on the disk, without the whole volume's sync (FAT: its FAT window and the cache, no FSInfo; exFAT: the cache, VolumeDirty left set; ext4: the journal commit). `fsync` and `fdatasync` use it; `syncfs` is `SYS_FS_SYNC` on the descriptor's path | `fs/vfs.c` (`vfs_file_sync`), `proc/syscall_file.c`, the drivers | `musl_files_pipes_sockets_and_spawn_work`, `safe_save_kondensar_extract_survives_power_cuts` |
 
 The shared time page (section 7.1) is not done, on Phase 3's numbers
 (section 8.2).
@@ -559,11 +560,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
 | `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
 | `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
-| `fdatasync` | **2 (done)** | `FS_SYNC` |
+| `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |
 | `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236); `FILE_FSTAT` for an fd |
 | `fstatfs` | **2 (done)** | `FS_INFO` on the fd's path |
-| `fsync` | **2 (done)** | `FS_SYNC` |
+| `fsync` | **2 (done)** | `FILE_SYNC` (91) on the descriptor's handle: that file's data and what describes it on the disk, not the whole volume (K250); a folder too; EINVAL for a pipe, socket or the console |
 | `ftruncate` | **2 (done)** | `FILE_TRUNCATE` |
 | `futimesat` | **2 (done)** | ENOSYS: no settable file times (K236) |
 | `get_robust_list` | **2 (done)** | ENOSYS |
@@ -662,7 +663,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `symlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `sync` | **2 (done)** | `FS_SYNC` |
 | `sync_file_range` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
-| `syncfs` | **2 (done)** | `FS_SYNC` |
+| `syncfs` | **2 (done)** | `FS_SYNC` with the descriptor's path (the one file system it is on; all of them if the path isn't known) |
 | `sysinfo` | **2 (done)** | `SYS_SYSTEM_INFO` (uptime, memory, processes) |
 | `tee` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
 | `timer_create` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241); SIGEV_THREAD timers are musl's own threads |

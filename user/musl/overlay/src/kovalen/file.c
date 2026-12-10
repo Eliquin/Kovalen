@@ -677,6 +677,15 @@ hidden long __kv_truncate(const char *path, long length)
 	return r;
 }
 
+/*
+ * fsync, fdatasync: SYS_FILE_SYNC on the descriptor's own handle - that
+ * file's data and what describes it, not the whole disk. fdatasync is the
+ * same call (Kovalen's file systems write a file's size and entry with
+ * its data anyway). A folder works too (its entries: what a rename
+ * changed); a pipe, socket or the console is EINVAL, as on Linux.
+ * syncfs: the whole file system the descriptor is on (SYS_FS_SYNC with
+ * the descriptor's path; every one when the path isn't known).
+ */
 hidden long __kv_fsync(long fd)
 {
 	unsigned long long e = __kv_fd_get(fd);
@@ -685,7 +694,16 @@ hidden long __kv_fsync(long fd)
 	unsigned kind = KV_FD_KIND(e);
 	if (kind != KV_FD_FILE && kind != KV_FD_DIR)
 		return -KE_INVAL;
-	return __kv_err(KV0(SYS_FS_SYNC));
+	return __kv_err(KV1(SYS_FILE_SYNC, KV_FD_HANDLE(e)));
+}
+
+hidden long __kv_syncfs(long fd)
+{
+	unsigned long long e = __kv_fd_get(fd);
+	if (e == 0)
+		return -KE_BADF;
+	const char *path = __kv_handle_path(KV_FD_HANDLE(e));
+	return __kv_err(KV1(SYS_FS_SYNC, path[0] ? path : 0));
 }
 
 /*

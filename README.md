@@ -328,7 +328,9 @@ understand all of it.
   `diskk`: root can give a stick, by its serial number, its own folder
   (`/backup`), make it read-only or keep it from being mounted by itself
   (`/home/root/Settings/disks.conf`; docs/SERVICES.md section 15).
-  Programs use files through system calls; `fsck` checks and repairs a
+  Programs use files through system calls - `file_sync` (fsync) puts
+  one file on the disk without syncing the whole volume, as a saver needs
+  before it renames a new file over an old one; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
 - **DMA isolation** with an Intel IOMMU (VT-d) when the machine has one:
   every device with a driver can copy only to and from the memory its
@@ -1123,7 +1125,9 @@ starts. Names the disk can't hold (FAT's `? * : < > | "`, `CON`, a
 trailing dot) are renamed with a note (`--strict-names` refuses them).
 Existing files: `--ask` (the default), `--skip`, `--overwrite`,
 `--rename` ("name (2).txt"). Each file is written under a temporary name
-and renamed into place only when whole and its CRC agrees; Esc or
+and renamed into place only when whole, its CRC agrees and it is on the
+disk (its own sync), so a power cut leaves each name with the old file
+or the new one, never a short one; Esc or
 Ctrl+C cancels, and the half-written file is deleted. Extracted files
 belong to whoever extracts them, mode 0644 (folders 0755): never set-id,
 never executable. Creating writes to `ARCHIVE.kz-part`, tests the new
@@ -1504,10 +1508,13 @@ hidden folder in `/InstalledApps`, its files become root's and read-only,
 the security store, next to the execution policy), and the folder is
 renamed into place - a power cut leaves the old app or the new one,
 never half of one. From then on the app's program runs **only while its
-folder still hashes to what the list says**: the kernel hashes it at
-every start, through the very file it then runs. A changed or added file
-- also one changed with the stick in another computer - and it is
-refused: "install it again". Programs still never run from homes or USB
+folder still hashes to what the list says**: the kernel hashes it at a
+start, through the very file it then runs, and remembers the "yes" with
+each file's and folder's change count (ext4's `i_version`) - the next
+start of an unchanged app checks the counts instead of reading it all
+again, while the stick stays attached. A changed or added file - also
+one changed through a link or another path, or with the stick in another
+computer - and it is refused: "install it again". Programs still never run from homes or USB
 sticks. Apps keep their data in `~/AppData/NAME`. Without the kept-files
 partition, `install` says so and points to *Keep your files on this
 stick*. `apps/hello-window` is a sample app (`make kapps` packs it into
@@ -1725,7 +1732,10 @@ tar, gzip and inflate readers.
 
 **Installed apps** are tested at three levels. KTESTs `apps_` check the
 list's strict parser, the hash rule (a changed, added or removed file,
-another program in the folder, a damaged list: all refused), install,
+another program in the folder, a damaged list: all refused), the
+remembered verdict (a second start hashes nothing; an edit that keeps
+the size and the time, an edit through a link or a bind mount, a
+remount: hashed again), install,
 update and uninstall with power cuts at each step (recovery at the next
 attach), and, end to end, `install`/`uninstall` on the sample app and on
 hostile packages (zip slip, absolute and backslash names, links, a bomb,

@@ -1333,6 +1333,29 @@ static int ext4_sync(struct filesystem *fs)
     return ext4_commit(v);
 }
 
+/* fsync: ext4 changes go into one running transaction, so a file's sync
+ * is its commit - which first writes the file data the new metadata
+ * points at (ext4_journal.c, step 2). */
+static int ext4_fsync(struct vfs_file *file)
+{
+    return ext4_sync(file->fs);
+}
+
+/* struct vfs_stamp: the inode's number and generation (a number reused
+ * after a deletion gets another generation: v->generation counts up), and
+ * its i_version, which every ext4_inode_store counts up. A volume that
+ * failed a change half way may hold one not stored: no stamps then. */
+static int ext4_stamp(struct vfs_file *file, uint64_t *identity, uint64_t *changes)
+{
+    struct volume *v = volume_of(file->fs);
+    struct node *n = file->node;
+    if (v->failed)
+        return -EIO;
+    *identity = (uint64_t)n->ino | (uint64_t)get32(n->raw + I_GENERATION) << 32;
+    *changes = ext4_inode_version(v, n->raw);
+    return 0;
+}
+
 static int ext4_statfs(struct filesystem *fs, struct fs_info *out)
 {
     struct volume *v = volume_of(fs);
@@ -1412,6 +1435,7 @@ static const struct fs_ops ext4_ops = {
     .rename = ext4_rename, .chmod = ext4_chmod, .chown = ext4_chown,
     .symlink = ext4_symlink, .readlink = ext4_readlink, .link = ext4_link,
     .sync = ext4_sync, .statfs = ext4_statfs, .unmount = ext4_unmount,
+    .fsync = ext4_fsync, .stamp = ext4_stamp,
 };
 
 /* ------------------------------------------------------------- state -- */

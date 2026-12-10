@@ -24,15 +24,16 @@
  * (skip, rename). On cancel or any error the partial file is deleted;
  * the files finished before stay.
  *
- * THE SYNC: once the last file is in place, the volume's cached data is
- * written to the disk (kzp_sync) - once per extraction, not per file, so
- * a 10 000-file extraction doesn't crawl. Only then is it done; a sync
- * that fails is an error saying the files may not all be on the disk.
- * A power cut before that can leave some of the files just extracted
- * short or empty under their names (their data still in the cache when
- * the names reached the disk), and a file overwritten unreadable (its old
- * clusters freed before its entry changed); a per-file sync (fsync) would
- * close that, at that price (PLAN.md K250).
+ * THE SYNC: each file is synced (kzp_file_sync: that file's own fsync,
+ * not the whole volume's) before its rename, so its name never reaches
+ * the disk over data that didn't; an old file it replaces on FAT or exFAT
+ * (moved aside by kzp_rename) is deleted only after the folder is synced
+ * too. So a power cut at any moment leaves each name with the whole old
+ * file or the whole new one, never a short or empty one (PLAN.md K250;
+ * proc/safe_save_test.c cuts the power across an extraction). Once the
+ * last file is in place the volume's cached data is written (kzp_sync):
+ * only then is it done. A sync that fails is an error saying the files
+ * may not all be on the disk.
  *
  * What a path-based system can't promise: another program of the same
  * account swapping a folder for a link between our check and our create.
@@ -492,12 +493,21 @@ static int write_file(struct extractor *x, size_t i, struct kz_stream *data)
         drop_temp(x);
         return st;
     }
+    /* On the disk before it takes its name (see THE SYNC at the top). */
+    err = kzp_file_sync(x->temp_handle);
+    if (err < 0) {
+        drop_temp(x);
+        return kz_fail(r, kz_status_from_os(err), err,
+                       "%s: the disk reported an error while storing it (%s): not extracted, "
+                       "and the files before it may not all be on the disk", final,
+                       kz_os_error_name(err));
+    }
     kzp_close(x->temp_handle);
     x->temp_handle = -1;
     /* Never executable, never set-id: whatever the archive said. */
     kzp_chmod(x->temp, 0644);
-    char stranded[KZ_PATH_MAX];
-    err = kzp_rename(x->temp, final, stranded, sizeof stranded, NULL, 0);
+    char stranded[KZ_PATH_MAX], aside[KZ_PATH_MAX];
+    err = kzp_rename(x->temp, final, stranded, sizeof stranded, aside, sizeof aside);
     if (err < 0) {
         drop_temp(x);
         if (stranded[0] != '\0')
@@ -508,6 +518,22 @@ static int write_file(struct extractor *x, size_t i, struct kz_stream *data)
                        kz_os_error_name(err));
     }
     x->temp_live = false;
+    /* An old file moved aside (FAT, exFAT) goes only once the new name is
+     * on the disk: FAT frees a deleted file's clusters in a sector written
+     * before the folder's, so deleting it in the same write-back as the
+     * renames could leave the name, after a power cut, over freed
+     * clusters. */
+    if (aside[0] != '\0') {
+        char folder[KZ_PATH_MAX];
+        snprintf(folder, sizeof folder, "%.*s", (int)dir, final);
+        err = kzp_sync_folder(dir > 0 ? folder : "/");
+        if (err < 0)
+            return kz_fail(r, kz_status_from_os(err), err,
+                           "%s: extracted, but the disk reported an error while storing it "
+                           "(%s); the old file is kept as %s", final, kz_os_error_name(err),
+                           aside);
+        kzp_unlink(aside);
+    }
     if (r != NULL) {
         r->files++;
         r->bytes += e->size;
@@ -590,9 +616,8 @@ int kz_extract(kz_archive *a, const char *target, const size_t *indices, size_t 
         uint64_t total = 0;
         st = kz_walk(a, x.go, &options->limits, &total, visit, &x, r);
         drop_temp(&x);
-        /* One sync at the end, not one per file (a whole-volume sync per
-         * file would make a 10 000-file extraction crawl): "done" means
-         * every file is on the disk. */
+        /* Each file was synced before its rename; this writes the last
+         * renames and deletions: "done" means every file is on the disk. */
         if (st == KZ_OK) {
             int err2 = kzp_sync(target);
             if (err2 < 0)

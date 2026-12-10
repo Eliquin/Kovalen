@@ -74,6 +74,22 @@ static void check_files(void)
 	CHECK(ftruncate(fd, 5) == 0);
 	CHECK(fstat(fd, &st) == 0 && st.st_size == 5);
 	CHECK(fsync(fd) == 0);
+	/* fsync and fdatasync: this file's own sync (SYS_FILE_SYNC); a
+	 * folder's too (what a rename changed); not a pipe's. syncfs: the
+	 * file system the descriptor is on. */
+	CHECK(fdatasync(fd) == 0);
+	CHECK(syncfs(fd) == 0);
+	int dir_fd = open(DIR_, O_RDONLY | O_DIRECTORY);
+	CHECK(dir_fd >= 0 && fsync(dir_fd) == 0);
+	close(dir_fd);
+	int sp[2];
+	CHECK(pipe(sp) == 0);
+	errno = 0;
+	CHECK(fsync(sp[0]) == -1 && errno == EINVAL);
+	close(sp[0]);
+	close(sp[1]);
+	errno = 0;
+	CHECK(fsync(9999) == -1 && errno == EBADF);
 
 	/* Descriptor flags. */
 	CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);

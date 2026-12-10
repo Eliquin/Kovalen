@@ -186,6 +186,7 @@ struct block_device;
 #define I_LINKS             0x1A
 #define I_BLOCKS_LO         0x1C
 #define I_FLAGS             0x20
+#define I_VERSION_LO        0x24        /* osd1: Linux's l_i_version        */
 #define I_BLOCK             0x28        /* 60 bytes: extents, block map, or data */
 #define I_GENERATION        0x64
 #define I_FILE_ACL_LO       0x68
@@ -202,6 +203,7 @@ struct block_device;
 #define I_ATIME_EXTRA       0x8C
 #define I_CRTIME            0x90
 #define I_CRTIME_EXTRA      0x94
+#define I_VERSION_HI        0x98
 #define GOOD_OLD_INODE_SIZE 128
 #define I_BLOCK_SIZE        60
 #define EXTRA_ISIZE_NEW     32          /* what new inodes get: up to i_projid */
@@ -556,8 +558,14 @@ int  ext4_apply_frees(struct volume *v, const struct block_range *ranges, uint32
 int  ext4_store_groups(struct volume *v);
 int  ext4_alloc_inode(struct volume *v, uint32_t parent, bool dir, uint32_t *ino);
 int  ext4_free_inode(struct volume *v, uint32_t ino, bool dir);
-/* Store the node's raw inode (with its checksum) in the transaction. */
+/* Store the node's raw inode (with its checksum) in the transaction.
+ * Every store counts one more change in the inode's i_version (struct
+ * vfs_stamp: every change of a file, its data included, ends with one, or
+ * fails the volume). */
 int  ext4_inode_store(struct volume *v, struct node *n);
+/* The inode's change count (i_version: low 32 bits, and the high ones
+ * where the inode has room). */
+uint64_t ext4_inode_version(const struct volume *v, const uint8_t *raw);
 uint64_t ext4_inode_blocks(const struct volume *v, const struct node *n);
 void ext4_inode_set_blocks(struct volume *v, struct node *n, uint64_t sectors);
 void ext4_inode_add_blocks(struct volume *v, struct node *n, int64_t fs_blocks);

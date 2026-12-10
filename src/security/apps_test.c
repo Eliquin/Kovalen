@@ -5,7 +5,9 @@
  *
  * The tests attach their own apps' folder and security store (a RAM file
  * system at /tmp/ktapps, laid out as the encrypted homes are:
- * Kovalen/System, Kovalen/Apps) and put the real store back afterwards.
+ * Kovalen/System, Kovalen/Apps; for the verdict cache also an ext4 RAM
+ * disk there, as the apps really are) and put the real store back
+ * afterwards.
  * The app installed is /bin/hello under another name. The whole path
  * through a .kapp file, the `install` command and a restart is
  * kondensar_app_test.c's and tests/gpt-stick-test.sh's.
@@ -17,6 +19,11 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
+#include "fs/storage.h"
+#include "fs/ext4.h"
+#include "fs/ext4_internal.h"
+#include "block/block.h"
+#include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -492,4 +499,276 @@ KTEST(apps_install_update_uninstall_and_power_cuts)
     KCHECK_EQ(apps_begin("kthello", staging), -ENODEV);
     apps_detach();
     tear_down(&saved);
+}
+
+/* ------------------------------------------------ the verdict cache -- */
+
+/* Hashes of a whole app since boot (apps_test_hashes). */
+#define HASHES() apps_test_hashes()
+
+/* run(PROG) and how many whole-app hashes it took. */
+static int run_counted(const char *program, uint64_t *hashed)
+{
+    uint64_t before = HASHES();
+    int code = run(program);
+    *hashed = HASHES() - before;
+    return code;
+}
+
+KTEST(apps_second_start_of_an_unchanged_app_is_not_hashed)
+{
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    KCHECK_EQ(install("1.0", "data.txt", "some data\n"), 0);
+    uint64_t hashed;
+    /* The first start hashes the app; the next ones don't. */
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+    KCHECK_EQ(run_counted("kthello", &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+
+    /* Changed and put back: hashed again (fine), then remembered again. */
+    KCHECK_EQ(flip_byte(APP "/data.txt", 2), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(hashed, 1);                           /* a "no" is never kept */
+    KCHECK_EQ(flip_byte(APP "/data.txt", 2), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+
+    /* A file of the app open for writing (a mapping could change its
+     * bytes before the file): hashed at every start, kept again after. */
+    struct vfs_file *writer;
+    KCHECK_EQ(vfs_open(APP "/data.txt", FILE_READ | FILE_WRITE, &writer), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    vfs_close(writer);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+
+    /* Changes that keep every byte: the owner, the mode, a name added
+     * and removed again in a folder of the app, a hard link elsewhere. */
+    KCHECK_EQ(vfs_chmod(APP "/data.txt", 0666), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(vfs_chmod(APP "/data.txt", 0444), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(vfs_chown(APP "/data.txt", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(vfs_chown(APP "/data.txt", UID_ROOT, GID_ROOT), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(vfs_link(APP "/data.txt", TOP "/second-name"), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);       /* two names */
+    KCHECK_EQ(vfs_unlink(TOP "/second-name"), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+
+    /* An update, an uninstall and a new install, a reload of the list:
+     * each hashes again. */
+    KCHECK_EQ(install("2.0", "data.txt", "some data\n"), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(apps_remove("kthello"), 0);
+    KCHECK_EQ(run(PROG), -ENOENT);
+    KCHECK_EQ(install("2.0", "data.txt", "some data\n"), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+    apps_load_store();
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    tear_down(&saved);
+}
+
+/* On ext4, as the apps really are: a RAM disk formatted ext4, mounted at
+ * TOP and laid out like the encrypted homes. */
+static struct block_device *apps_disk;
+
+static struct filesystem *attach_ext4(void)
+{
+    struct filesystem *fs = vfs_mounted_at(TOP);
+    if (fs == NULL)
+        return NULL;
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+    return fs;
+}
+
+static struct filesystem *setup_ext4(struct saved *s)
+{
+    security_store_test_get(&s->fs, s->mount, s->folder);
+    exec_policy_test_open(false);
+    apps_disk = ramdisk_create("ktapps", (24u << 20) / SECTOR_SIZE);
+    if (apps_disk == NULL)
+        return NULL;
+    apps_disk->ejected = true;          /* mounted by hand only, here */
+    if (block_register(apps_disk) < 0 || ext4_format(apps_disk, "KtApps") < 0)
+        return NULL;
+    vfs_unmount(TOP);                   /* (an earlier run that failed) */
+    if (storage_mount(apps_disk, TOP, NULL) < 0)
+        return NULL;
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_mkdir(TOP "/Kovalen/Home");
+    vfs_mkdir(APPS);
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    return attach_ext4();
+}
+
+static void tear_down_ext4(const struct saved *s)
+{
+    apps_detach();
+    if (s->fs != NULL)
+        security_store_attach(s->fs, s->mount, s->folder);
+    else
+        security_store_detach();
+    storage_unmount(TOP);
+    vfs_rmdir(TOP);
+    if (apps_disk != NULL) {
+        block_unregister(apps_disk);
+        ramdisk_destroy(apps_disk);
+        apps_disk = NULL;
+    }
+}
+
+/* The raw modification time of an ext4 file (seconds and the extra
+ * field), read or written back as it was - what a tool that sets file
+ * times would do. The file system's lock held, as a driver call. */
+struct raw_time {
+    uint8_t bytes[8];
+};
+
+static int ext4_mtime(const char *relative, struct raw_time *t, bool put_back)
+{
+    struct filesystem *fs = vfs_mounted_at(TOP);
+    if (fs == NULL)
+        return -ENOENT;
+    mutex_lock(&fs->lock);
+    struct volume *v = volume_of(fs);
+    struct node *n;
+    int err = ext4_walk(v, relative, &n);
+    if (err == 0) {
+        if (!put_back) {
+            memcpy(t->bytes, n->raw + I_MTIME, 4);
+            memcpy(t->bytes + 4, n->raw + I_MTIME_EXTRA, 4);
+        } else {
+            err = ext4_tx_room(v, 8);
+            if (err == 0) {
+                memcpy(n->raw + I_MTIME, t->bytes, 4);
+                memcpy(n->raw + I_MTIME_EXTRA, t->bytes + 4, 4);
+                err = ext4_inode_store(v, n);
+            }
+            if (err == 0)
+                err = ext4_node_parse(v, n);
+        }
+        ext4_node_put(v, n);
+    }
+    mutex_unlock(&fs->lock);
+    return err;
+}
+
+static int nothing_to_do(struct filesystem *fs, void *arg)
+{
+    (void)fs;
+    (void)arg;
+    return 0;
+}
+
+KTEST(apps_verdict_cache_on_ext4_sees_every_change_and_remount)
+{
+    struct saved saved;
+    struct filesystem *fs = setup_ext4(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL) {
+        tear_down_ext4(&saved);
+        return;
+    }
+    KCHECK_EQ(install("1.0", "data.txt", "0123456789abcdef\n"), 0);
+    uint64_t hashed;
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);                           /* remembered */
+
+    /* One byte changed, the size the same, the time put back exactly:
+     * still refused - the change count is the file's, not its size's or
+     * time's. */
+    struct file_info before, after;
+    struct raw_time t;
+    KCHECK_EQ(vfs_stat(APP "/data.txt", &before), 0);
+    KCHECK_EQ(ext4_mtime("Kovalen/Apps/kthello/data.txt", &t, false), 0);
+    KCHECK_EQ(flip_byte(APP "/data.txt", 5), 0);
+    KCHECK_EQ(ext4_mtime("Kovalen/Apps/kthello/data.txt", &t, true), 0);
+    KCHECK_EQ(vfs_stat(APP "/data.txt", &after), 0);
+    KCHECK(after.size == before.size && after.modified == before.modified);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(flip_byte(APP "/data.txt", 5), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+
+    /* Changed through another path: a symbolic link to the file, and the
+     * apps' folder reached under a bind mount. */
+    KCHECK_EQ(vfs_symlink(APP "/data.txt", TOP "/ktlink"), 0);
+    KCHECK_EQ(flip_byte(TOP "/ktlink", 1), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(flip_byte(TOP "/ktlink", 1), 0);
+    vfs_unlink(TOP "/ktlink");
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(vfs_mkdir(TOP "/Other"), 0);
+    KCHECK_EQ(vfs_bind(TOP "/Other", APPS), 0);
+    KCHECK_EQ(flip_byte(TOP "/Other/kthello/kthello", 200), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), -EUNTRUSTED);
+    KCHECK_EQ(flip_byte(TOP "/Other/kthello/kthello", 200), 0);
+    KCHECK_EQ(vfs_unmount(TOP "/Other"), 0);
+    vfs_rmdir(TOP "/Other");
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    /* A file put in and taken out again: the folder changed. */
+    KCHECK_EQ(put_text(APP "/added.txt", "x"), 0);
+    KCHECK_EQ(vfs_unlink(APP "/added.txt"), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+
+    /* A check of the volume (it could change it behind the driver):
+     * hashed again. */
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+    KCHECK_EQ(vfs_with_filesystem(TOP, nothing_to_do, NULL), 0);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+
+    /* Unmounted and mounted again (the stick out and back in): hashed
+     * again, then remembered again. */
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+    apps_detach();
+    if (saved.fs != NULL)               /* the real store meanwhile */
+        security_store_attach(saved.fs, saved.mount, saved.folder);
+    else
+        security_store_detach();
+    KCHECK_EQ(storage_unmount(TOP), 0);
+    KCHECK_EQ(storage_mount(apps_disk, TOP, NULL), 0);
+    KCHECK(attach_ext4() != NULL);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 1);
+    KCHECK_EQ(run_counted(PROG, &hashed), 0);
+    KCHECK_EQ(hashed, 0);
+    tear_down_ext4(&saved);
 }

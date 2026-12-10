@@ -76,6 +76,14 @@ static void test_basic_file(void)
     for (int i = 0; i < 50; i++)
         zeros = zeros && buffer[i] == 0;
     EXPECT(zeros, true);
+    /* fsync (SYS_FILE_SYNC): this file on the disk, by any handle. */
+    EXPECT(file_sync(h), 0);
+    EXPECT(handle_close(h), 0);
+    h = file_open("a.txt", FILE_READ);
+    EXPECT(file_sync(h), 0);
+    EXPECT(handle_close(h), 0);
+    h = file_open(".", FILE_READ | FILE_DIRECTORY);
+    EXPECT(file_sync(h), 0);                             /* a folder: its entries */
     EXPECT(handle_close(h), 0);
 
     /* Append mode always writes at the end. */
@@ -261,6 +269,13 @@ static void test_bad_arguments(void)
     EXPECT(file_open("x", FILE_READ | FILE_TRUNCATE), -EINVAL);
     EXPECT(file_open("", FILE_READ), -EINVAL);
     EXPECT(file_read(12345, NULL, 0), -EBADF);
+    EXPECT(file_sync(12345), -EBADF);
+    EXPECT(file_sync(-1), -EBADF);
+    int ends[2];
+    EXPECT(pipe_create(ends, 0), 0);
+    EXPECT(file_sync(ends[0]), -EBADF);                  /* not a file */
+    handle_close(ends[0]);
+    handle_close(ends[1]);
     int h = file_open("bad.txt", FILE_READ | FILE_WRITE | FILE_CREATE);
     EXPECT(file_read(h, (void *)0xffffffff80000000ull, 16), -EFAULT);
     EXPECT(file_write(h, (const void *)0x1000, 16), -EFAULT);
