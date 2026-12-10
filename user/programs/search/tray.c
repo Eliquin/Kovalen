@@ -1,5 +1,5 @@
 /*
- * tray.c - Search in the panel's tray (app.h).
+ * tray.c - Search in the desktop's tray (app.h).
  *
  * Minimizing Search (with [window] tray on, the default) closes its
  * window and leaves an icon in the tray instead of a taskbar button: the
@@ -59,12 +59,9 @@ bool tray_shown(void)
     return shown;
 }
 
+/* Both layouts have a tray (the panel's chevron, the taskbar's next to
+ * the clock); without the desktop (wm_standalone) there is none. */
 bool tray_available(void)
 {
-    if (wm_standalone())
-        return false;
-    struct settings *s = settings_open("desktop");
-    bool pantheon = strcmp(settings_get_string(s, "layout", "style", "pantheon"), "pantheon") == 0;
-    settings_close(s);
-    return pantheon;
+    return !wm_standalone();
 }

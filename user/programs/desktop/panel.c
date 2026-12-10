@@ -281,13 +281,6 @@ static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x,
                     GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
 }
 
-static void draw_chevron(struct gfx_surface *s, float cx, float cy, bool up, uint32_t color)
-{
-    float d = up ? -2.0f : 2.0f;
-    gfx_draw_line_smooth(s, cx - 4.0f, cy - d, cx, cy + d, 1.5f, color);
-    gfx_draw_line_smooth(s, cx, cy + d, cx + 4.0f, cy - d, 1.5f, color);
-}
-
 /* The power symbol: a ring open at the top, and a stroke into it. */
 static void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {

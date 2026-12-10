@@ -9,9 +9,11 @@
  * itself - warn at 10 % and 5 %, shut down at 2 %, the lid, the power
  * button's minute - so killing the desktop stops none of them.
  *
- * THE PANEL
- * With a battery, an icon left of the network: an outline filled to the
- * charge (red at 10 % and below), with a lightning bolt while the charger
+ * THE PANEL (AND THE TASKBAR)
+ * With a battery, an icon left of the network (in the Classic layout,
+ * left of the taskbar's clock, its flyout above the taskbar): an outline
+ * filled to the charge (red at 10 % and below), with a lightning bolt
+ * while the charger
  * is plugged in. No battery (a desktop PC, QEMU without the test tables):
  * no icon. A click opens a flyout: the charge, the state and the time
  * left, the charger, the battery's health (wear, cycles), what closing
@@ -74,6 +76,7 @@ static struct {
 } bt;
 
 static struct gfx_rect P;               /* the flyout                      */
+static struct gfx_rect anchor_icon;     /* the icon it opened from         */
 
 static bool percent_known(uint32_t tenths)
 {
@@ -117,7 +120,7 @@ static const char *state_name(uint32_t state)
 }
 
 /* "80% - 2 h 05 min left" and the like. */
-static void summary(char *out, size_t size)
+void battery_summary(char *out, size_t size)
 {
     char time[24];
     format_minutes(time, sizeof time, bt.p.minutes);
@@ -241,7 +244,7 @@ static int32_t layout(struct gfx_surface *s)
         draw_battery_glyph(s, (float)P.x + 28.0f, (float)P.y + 26.0f, FLAT_TEXT);
         gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(P.x + 48, P.y + 10, 220, 20),
                          "Battery", GFX_ALIGN_LEFT, FLAT_TEXT);
-        summary(text, sizeof text);
+        battery_summary(text, sizeof text);
         bool low = percent_known(bt.p.percent) && bt.p.percent <= 100 && !on_ac();
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(P.x + 48, P.y + 28, 240, 16), text,
                          GFX_ALIGN_LEFT, low ? gfx_rgb(0xFF, 0x7A, 0x6A) : FLAT_TEXT_DIM);
@@ -319,7 +322,7 @@ static void flyout_refresh(void)
     P = popup.rect;
     int32_t h = layout(NULL);
     if (h != popup.rect.h) {
-        popup_resize(gfx_rect_make(popup.rect.x, popup.rect.y, popup.rect.w, h));
+        popup_resize(bar_flyout_rect(anchor_icon, popup.rect.w, h));
         P = popup.rect;
         layout(NULL);
     }
@@ -389,13 +392,10 @@ void battery_flyout_toggle(struct gfx_rect anchor)
     }
     bt.next_poll = 0;
     bt.mode_hover = -1;
-    int32_t x = anchor.x + anchor.w / 2 - FLYOUT_W / 2;
-    if (x + FLYOUT_W > desktop.width - 4)
-        x = desktop.width - 4 - FLYOUT_W;
-    if (x < 4)
-        x = 4;
-    P = gfx_rect_make(x, desktop.work.y + 4, FLYOUT_W, 100);
-    P.h = layout(NULL);
+    anchor_icon = anchor;
+    P = bar_flyout_rect(anchor, FLYOUT_W, 100);
+    P = bar_flyout_rect(anchor, FLYOUT_W, layout(NULL));    /* now its height is known */
+    layout(NULL);                       /* the buttons and the link, where it is */
     struct popup p = {
         .kind = POPUP_BATTERY,
         .rect = P,

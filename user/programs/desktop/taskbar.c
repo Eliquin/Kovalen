@@ -1,10 +1,17 @@
 /*
  * taskbar.c - the bar along the bottom, Windows 7 style.
  *
- *  [orb] [img] [shp] [   ]                       | 14:05      ||
- *   ^      ^ program buttons: one per PROGRAM    | 2026-12-03 ||
- *   Start    (its windows are grouped), pinned     ^ clock     ^ show desktop
- *            ones stay when closed
+ *  [orb] [img] [shp] [   ]                ^ [B]  | 14:05      ||
+ *   ^      ^ program buttons: one per PROGRAM ^  ^   | 2026-12-03 ||
+ *   Start    (its windows are grouped), pinned |  |    ^ clock     ^ show desktop
+ *            ones stay when closed     the tray  the battery
+ *
+ * THE TRAY AND THE BATTERY
+ * Left of the clock, as the Pantheon panel has them: the tray's chevron
+ * (tray.c: the icons of programs running in the background, Search
+ * minimized among them; a dot under it when there are any) and, on a
+ * machine with a battery, the battery (battery.c). A click opens the same
+ * flyout as on the panel, above the taskbar.
  *
  * PROGRAM BUTTONS ("groups")
  * Pinned programs come first, in catalog order, whether running or not;
@@ -26,6 +33,8 @@
 #define ORB_WIDTH       54
 #define BUTTON_WIDTH    60
 #define SHOW_DESKTOP_W  15
+#define TRAY_W          22      /* the tray's chevron                   */
+#define BATTERY_W       32      /* the battery icon                     */
 #define MAX_GROUPS      MAX_WINDOWS
 #define GROUP_WINDOWS   16
 #define HOVER_DELAY_MS  450     /* before thumbnails appear            */
@@ -44,6 +53,12 @@ static int group_count;
 static int hover_group = -1;
 static int pressed_group = -1;
 static bool orb_hover, orb_pressed, show_desktop_hover, clock_hover;
+/* The tray's chevron and the battery: under the pointer, pressed, and
+ * whether the press closed the button's own flyout (then the release
+ * must not open it again). */
+enum corner { CORNER_NONE, CORNER_TRAY, CORNER_BATTERY };
+static enum corner corner_hover, corner_pressed;
+static bool corner_closed_it;
 static uint64_t hover_since;            /* when hover_group last changed   */
 static uint64_t left_at;                /* when the pointer left the thumbnails */
 static int thumbnails_group = -1;
@@ -96,16 +111,51 @@ struct gfx_rect taskbar_clock_rect(void)
     return gfx_rect_make(sd.x - 4 - w, desktop.work.h, w, TASKBAR_HEIGHT);
 }
 
+/* Left of the clock: the battery (when there is one), then the tray. */
+static struct gfx_rect battery_rect(void)
+{
+    int32_t w = battery_icon_shown() ? BATTERY_W : 0;
+    return gfx_rect_make(taskbar_clock_rect().x - 2 - w, desktop.work.h, w, TASKBAR_HEIGHT);
+}
+
+static struct gfx_rect tray_rect(void)
+{
+    return gfx_rect_make(battery_rect().x - 2 - TRAY_W, desktop.work.h, TRAY_W, TASKBAR_HEIGHT);
+}
+
+static struct gfx_rect corner_rect(enum corner c)
+{
+    if (c == CORNER_TRAY)
+        return tray_rect();
+    if (c == CORNER_BATTERY)
+        return battery_rect();
+    return gfx_rect_make(0, 0, 0, 0);
+}
+
+static enum corner corner_at(int32_t x, int32_t y)
+{
+    if (gfx_rect_contains(tray_rect(), x, y))
+        return CORNER_TRAY;
+    if (gfx_rect_contains(battery_rect(), x, y))
+        return CORNER_BATTERY;
+    return CORNER_NONE;
+}
+
+static enum popup_kind corner_popup(enum corner c)
+{
+    return c == CORNER_TRAY ? POPUP_TRAY : c == CORNER_BATTERY ? POPUP_BATTERY : POPUP_NONE;
+}
+
 static struct gfx_rect group_rect(int i)
 {
     int32_t x = ORB_WIDTH + 2 + i * BUTTON_WIDTH;
     return gfx_rect_make(x, desktop.work.h, BUTTON_WIDTH, TASKBAR_HEIGHT);
 }
 
-/* How many buttons fit before the clock. */
+/* How many buttons fit before the tray. */
 static int visible_groups(void)
 {
-    int32_t room = taskbar_clock_rect().x - 8 - (ORB_WIDTH + 2);
+    int32_t room = tray_rect().x - 6 - (ORB_WIDTH + 2);
     int fit = room > 0 ? room / BUTTON_WIDTH : 0;
     return group_count < fit ? group_count : fit;
 }
@@ -353,6 +403,30 @@ static void draw_clock(struct gfx_surface *s)
                      GFX_ALIGN_CENTER, TEXT_LIGHT);
 }
 
+/* The tray's chevron and the battery, white on the glass. */
+static void draw_corner(struct gfx_surface *s)
+{
+    for (enum corner c = CORNER_TRAY; c <= CORNER_BATTERY; c++) {
+        struct gfx_rect r = corner_rect(c);
+        if (r.w == 0)
+            continue;
+        bool open = popup.kind == corner_popup(c);
+        if (c == corner_hover || open)
+            draw_glass_hover(s, gfx_rect_make(r.x, r.y + 2, r.w, r.h - 4),
+                             open || c == corner_pressed);
+    }
+    float mid = (float)desktop.work.h + (float)TASKBAR_HEIGHT / 2.0f;
+    struct gfx_rect tr = tray_rect();
+    float cx = (float)tr.x + (float)tr.w / 2.0f;
+    draw_chevron(s, cx, mid, popup.kind != POPUP_TRAY, TEXT_LIGHT);
+    if (tray_count() > 0)
+        gfx_fill_circle(s, cx, mid + 7.5f, 1.5f, TEXT_LIGHT);
+    if (battery_icon_shown()) {
+        struct gfx_rect br = battery_rect();
+        draw_battery_glyph(s, (float)br.x + (float)br.w / 2.0f, mid, TEXT_LIGHT);
+    }
+}
+
 /* The tooltip of the button under the pointer (Windows shows the window
  * title, or the program name). Drawn above the taskbar. */
 static struct gfx_rect tooltip_rect(const char **text_out)
@@ -380,6 +454,14 @@ static struct gfx_rect tooltip_rect(const char **text_out)
     } else if (orb_hover && popup.kind == POPUP_NONE) {
         text = "Start";
         anchor = orb_rect();
+    } else if (corner_hover == CORNER_TRAY && popup.kind == POPUP_NONE) {
+        text = "Show hidden icons";
+        anchor = tray_rect();
+    } else if (corner_hover == CORNER_BATTERY && popup.kind == POPUP_NONE) {
+        static char battery_text[64];
+        battery_summary(battery_text, sizeof battery_text);
+        text = battery_text;
+        anchor = battery_rect();
     }
     if (text == NULL)
         return gfx_rect_make(0, 0, 0, 0);
@@ -417,6 +499,7 @@ void taskbar_draw(struct gfx_surface *s)
         int visible = visible_groups();
         for (int i = 0; i < visible; i++)
             draw_task_button(s, i);
+        draw_corner(s);
         draw_clock(s);
 
         struct gfx_rect sd = show_desktop_rect();
@@ -796,6 +879,7 @@ bool taskbar_pointer(const struct input_event *e)
     bool on_orb = inside && gfx_rect_contains(orb_rect(), x, y);
     bool on_sd = inside && gfx_rect_contains(show_desktop_rect(), x, y);
     bool on_clock = inside && gfx_rect_contains(taskbar_clock_rect(), x, y);
+    enum corner corner = inside ? corner_at(x, y) : CORNER_NONE;
 
     if (g != hover_group) {
         if (hover_group >= 0)
@@ -821,6 +905,11 @@ bool taskbar_pointer(const struct input_event *e)
         clock_hover = on_clock;
         damage(taskbar_clock_rect());
     }
+    if (corner != corner_hover) {
+        damage(corner_rect(corner_hover));
+        corner_hover = corner;
+        damage(corner_rect(corner));
+    }
     if (popup.kind == POPUP_THUMBNAILS && g < 0 && left_at == 0)
         left_at = desktop.now;          /* left the button: maybe close soon */
     if (popup.kind == POPUP_THUMBNAILS && g >= 0)
@@ -828,9 +917,10 @@ bool taskbar_pointer(const struct input_event *e)
     update_tooltip();
 
     if (!inside) {
-        if (orb_pressed || pressed_group >= 0) {
+        if (orb_pressed || pressed_group >= 0 || corner_pressed != CORNER_NONE) {
             orb_pressed = false;
             pressed_group = -1;
+            corner_pressed = CORNER_NONE;
             damage(taskbar_rect());
         }
         return false;
@@ -844,15 +934,29 @@ bool taskbar_pointer(const struct input_event *e)
             pressed_group = g;
             damage(group_rect(g));
         }
+        if (corner != CORNER_NONE && (e->buttons & BUTTON_LEFT)) {
+            corner_pressed = corner;
+            corner_closed_it = desktop.closed_by_press == corner_popup(corner);
+            damage(corner_rect(corner));
+        }
         return true;
     }
     if (left_up) {
         bool was_orb = orb_pressed;
         int was_group = pressed_group;
+        enum corner was_corner = corner_pressed;
+        bool closed_it = corner_closed_it;
         orb_pressed = false;
         pressed_group = -1;
+        corner_pressed = CORNER_NONE;
+        corner_closed_it = false;
         damage(taskbar_rect());
-        if (on_orb && was_orb)
+        if (corner != CORNER_NONE && corner == was_corner && !closed_it) {
+            if (corner == CORNER_TRAY)
+                tray_toggle(tray_rect());
+            else
+                battery_flyout_toggle(battery_rect());
+        } else if (on_orb && was_orb)
             start_menu_toggle();
         else if (g >= 0 && g == was_group)
             click_group(g);
@@ -862,7 +966,7 @@ bool taskbar_pointer(const struct input_event *e)
             calendar_toggle();
     } else if (right_up && g >= 0) {
         open_group_menu(g);
-    } else if (right_up && !on_orb && !on_sd) {
+    } else if (right_up && !on_orb && !on_sd && corner == CORNER_NONE) {
         bar_menu_open(x, desktop.work.h - 2, true);     /* the empty bar: Layout */
     } else if (middle_up && g >= 0 && groups[g].app >= 0 && apps[groups[g].app].internal == NULL) {
         app_launch(groups[g].app, NULL);
