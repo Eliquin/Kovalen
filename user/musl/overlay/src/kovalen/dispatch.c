@@ -604,10 +604,8 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_kill:          return __kv_kill(a, b);
 	case SYS_tkill:         return __kv_tgkill(-1, a, b);
 	case SYS_tgkill:        return __kv_tgkill(a, b, c);
-	case SYS_rt_sigqueueinfo:   /* the value is not carried (K238) */
-		return __kv_kill(a, b);
-	case SYS_rt_tgsigqueueinfo:
-		return __kv_tgkill(a, b, c);
+	case SYS_rt_sigqueueinfo:   return __kv_sigqueueinfo(a, b, (const void *)c);
+	case SYS_rt_tgsigqueueinfo: return __kv_tgsigqueueinfo(a, b, c, (const void *)d);
 	case SYS_pause:         return __kv_pause();
 	case SYS_rt_sigreturn:  return -KE_NOSYS;   /* __restore_rt: SIGNAL_RETURN */
 

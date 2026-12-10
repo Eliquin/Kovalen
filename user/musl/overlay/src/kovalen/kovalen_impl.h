@@ -181,6 +181,8 @@ hidden long __kv_sigtimedwait(const void *set, void *info, const void *timeout, 
 hidden long __kv_sigaltstack(const void *ss, void *old);
 hidden long __kv_kill(long pid, long sig);
 hidden long __kv_tgkill(long tgid, long tid, long sig);
+hidden long __kv_sigqueueinfo(long pid, long sig, const void *info);
+hidden long __kv_tgsigqueueinfo(long tgid, long tid, long sig, const void *info);
 hidden long __kv_pause(void);
 
 /* poll.c */

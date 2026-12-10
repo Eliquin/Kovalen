@@ -35,8 +35,10 @@
  * read or write on one can wait; PIPE_SPAWN is left out (as spawn).
  * Signals: SIGPIPE is ignored for the whole run (a write to a pipe
  * whose reader is gone sends it), SIGNAL_ACTION never touches SIGPIPE
- * or SIGCHLD, SIGNAL_SEND / SEND_THREAD send only signal 0 or go to an
- * id that does not exist, and SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
+ * or SIGCHLD, SIGNAL_SEND / SEND_THREAD (and their _VALUE forms) send
+ * only signal 0 or go to an id that does not exist, SEND_TREE and
+ * SEND_ALL only signal 0, SIGNAL_WAIT only looks (a zero timeout), and
+ * SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
  * (no handler is running) are left out. File locks (SYS_LOCK) wait at
  * most 2 ms: a timeout of 0 would wait for ever behind a lock the
  * fuzzer itself took through another handle. SYS_FILE_SYNC is made as it
@@ -543,7 +545,12 @@ int main(int argc, char **argv)
                 a[0] = SIGNAL_PENDING;
             if (a[0] == SIGNAL_ACTION && (a[1] == SIGPIPE || a[1] == SIGCHLD))
                 a[1] = SIGUSR1;
-            if (a[0] == SIGNAL_SEND || a[0] == SIGNAL_SEND_THREAD) {
+            if (a[0] == SIGNAL_SEND_TREE || a[0] == SIGNAL_SEND_ALL)
+                a[1] = 0;                           /* only "who is there" */
+            if (a[0] == SIGNAL_WAIT)
+                a[3] = 0;                           /* only looks */
+            if (a[0] == SIGNAL_SEND || a[0] == SIGNAL_SEND_THREAD ||
+                a[0] == SIGNAL_SEND_VALUE || a[0] == SIGNAL_SEND_THREAD_VALUE) {
                 if (below(2) == 0)
                     a[2] = 0;                       /* "may I": sends nothing */
                 else
