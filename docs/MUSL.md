@@ -160,10 +160,13 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   and musl's `COPYRIGHT` for the library and `crt` files it ships. The
   licences of the musl programs on the stick are in `/res/licenses`
   (`tools/make_licenses.sh`, PLAN.md K259).
+* `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch FFmpeg 9.1
+  and dav1d 1.5.5; `user/musl/ffmpeg.mk` builds them as static libraries
+  for programs to link, and `avtest` (section 8.5).
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`,
-  `muslbench`, `muslwindow`, `muslframes` - go on the user's stick too,
+  `muslbench`, `muslwindow`, `muslframes`, `avtest` - go on the user's stick too,
   the rest are test-only. Building either ISO therefore needs the
   tarballs: `make` fetches them once.
 
@@ -1305,6 +1308,211 @@ second at 1080p is within reach - to be measured there (`muslframes 10`
 in a terminal; PLAN.md K336). Running both copies only for the changed
 part and skipping covered layers already happens (desktop `compose.c`).
 
+### 8.5 FFmpeg and dav1d: the libraries of a media player
+
+What a player will link, built and checked; the player itself is not
+here. Everything is in `user/musl/ffmpeg.mk` (included by `musl.mk`).
+
+**Sources.** FFmpeg 9.1 (`tools/fetch_ffmpeg.sh`: ffmpeg.org's
+`ffmpeg-9.1.tar.xz`, SHA-256
+`1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`,
+whose detached signature was checked with FFmpeg's release key FCF9 86EA
+15E6 E293 A564 4F10 B432 2F04 D676 58D8 - FFmpeg publishes no checksum
+file) and dav1d 1.5.5 (`tools/fetch_dav1d.sh`: VideoLAN's
+`dav1d-1.5.5.tar.xz`, SHA-256
+`ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e`, the
+value VideoLAN publishes beside it; its signature checked too, with the
+VideoLAN release key 65F7 C6B4 206B D057 A7EB 7378 7180 713B E58D 1ADC,
+which gpg reports as expired). Tarballs in `external/`, never committed;
+**built unchanged**: no patch, no file changed, and nothing had to be
+added to the translation layer (below).
+
+**dav1d** is built by meson and ninja. meson is not a tool of the build
+machine: `make` installs one version (1.12.1, its wheel's SHA-256 pinned
+with `pip --require-hashes`) into a venv, `build/meson-venv`. A cross
+file (`build/musl/dav1d-cross.txt`) names `tools/kovalen-musl-gcc` as the
+compiler and the host as "linux x86_64" - musl's interface is Linux's.
+Options: static, `-Dbitdepths=8,16` (8-bit and 10/12-bit AV1),
+`-Denable_asm=true` (its SSE2 ... AVX2 and AVX-512 code, chosen at run
+time), no tools, tests, examples or docs.
+
+**FFmpeg** is built by its configure and Makefile, out of tree in
+`build/musl/ffmpeg-obj`, with `--enable-cross-compile --arch=x86_64
+--target-os=linux --cc=tools/kovalen-musl-gcc`, finding dav1d through the
+build machine's `pkg-config` (`PKG_CONFIG_LIBDIR=build/musl/av/lib/pkgconfig`,
+`--pkg-config-flags=--static`), and `FFMPEG_CONFIGURE`:
+
+```
+--enable-static --disable-shared --disable-programs --disable-doc
+--disable-avdevice --disable-avfilter --disable-network --disable-autodetect
+--disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm
+--disable-everything --enable-libdav1d --enable-protocol=file
+--enable-demuxer=matroska,mov,avi,mpegts,mpegps,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf
+--enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg
+--enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*'
+--enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub
+--enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,vp3,aac,aac_latm,ac3,dca
+--enable-parser=mpegaudio,opus,vorbis,flac,mlp,dvdsub
+--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe_split
+--enable-bsf=extract_extradata,av1_frame_split
+```
+
+Why: `--disable-everything` then only what films and series need;
+`--disable-autodetect` so no library of the build machine slips in (it
+would not exist on Kovalen); no GPL or nonfree part, and the build fails
+if configure stops saying "License: LGPL version 2.1 or later"; no
+programs, devices, filters, network or GPU decoding (no GPU driver);
+`--disable-debug` (DWARF would quadruple the libraries); threads and the
+x86 SIMD code because 1080p on the processor needs every core and AVX2.
+In: 70 decoders (configure adds `h263` for MPEG-4 and MS-MPEG-4, `vp3`
+for Theora; 36 of them PCM variants), 15 demuxers (MKV/WebM, MP4/MOV,
+AVI, MPEG-TS, MPEG-PS, Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
+ASF/WMA), 19 parsers, 6 bitstream filters, the `file` protocol. AV1 is
+dav1d (FFmpeg's own AV1 decoder only drives GPUs); `mp3` and `mp2` are
+FFmpeg's fixed-point decoders. musl's `iconv` is used (configure probes
+the C library's own even with `--disable-autodetect`), so subtitles can
+be recoded
+(`sub_charenc`). Both libraries install into `build/musl/av`.
+
+**Linking them** (a player, later):
+
+```
+$(MUSL_CC) $(FFMPEG_CFLAGS) ... -o prog prog.c $(FFMPEG_LIBS)    # depend on $(FFMPEG_STAMP)
+FFMPEG_CFLAGS = -Ibuild/musl/av/include
+FFMPEG_LIBS   = build/musl/av/lib/{libavformat,libavcodec,libswscale,libswresample,libavutil,libdav1d}.a -lm -lpthread
+```
+
+What a player should know: decoders want `thread_count = 0` (automatic:
+FFmpeg asks `sched_getaffinity` through musl, which the layer answers
+with every processor; `av_cpu_count()` and `sysconf(_SC_NPROCESSORS_ONLN)`
+give the same number) and `thread_type = FF_THREAD_FRAME |
+FF_THREAD_SLICE`; frame threads delay output by a frame per thread.
+dav1d through libavcodec takes the same setting. Convert pictures with
+`sws_scale_frame` (FFmpeg 9's API; the decoder's frames are usually
+yuv420p, 10-bit ones yuv420p10) and sound with `swr_convert`. avtest
+(below) is a working example of each. Pitfalls: link order as above;
+give the program a big main stack (`-Wl,-z,stack-size=8388608`, section
+4.6; avtest does) if it decodes in its main thread; float sound decoders
+(AAC, AC-3, E-AC-3, DTS, Opus, Vorbis, WMA) round differently with and
+without SIMD, harmless for listening.
+
+Nothing was missing from the translation layer: threads, futexes,
+`sched_getaffinity`, `sysconf`, `clock_gettime`, `mmap`/`munmap`/
+`mprotect`, `posix_memalign`, `prctl`, `iconv` and files all worked as
+they were. (dav1d asks `dlsym` for `__pthread_get_minstack`; musl's
+static `dlsym` says no, and dav1d then picks its own thread stack
+size, as on any static build.)
+
+**avtest** (`user/musl/tests/avtest.c`, on both ISOs as `/bin/avtest`):
+
+* `avtest FILE` - every stream decoded, one line per frame with an MD5
+  (like `ffmpeg -f framemd5`): pictures converted to yuv420p by
+  libswscale (bit-exact mode), sound to interleaved s16 by libswresample
+  (plus the sum of the samples' sizes), subtitles as times, text and
+  pixels.
+* `avtest --verify DIR`, `avtest --hostile DIR` - the checks below.
+* `avtest --bench FILE [SECONDS]` - the video as fast as it can with all
+  processors (default 10 s, going round the file; 0 = once through),
+  then again converting each picture to BGRA as a player would: pictures
+  per second and the real-time factor. **This is the number to measure
+  on the Legion with real 1080p files.**
+* `--cpuflags FLAGS` first restricts FFmpeg's SIMD (`0` = plain C).
+
+**Tests.** `tests/make-video-clips.py` (run by `make` before the QEMU
+tests; skipped without an `ffmpeg` on the build machine) makes 32 clips
+with the build machine's ffmpeg (6.1 here, with libx264, libx265,
+libvpx, libaom, SVT-AV1, libtheora, libvorbis, libopus, libmp3lame and
+its own encoders): 320x240, 25 pictures/s, 2 s, stereo 48 kHz (5.1 for
+E-AC-3, DTS, TrueHD), subtitle tracks in MP4 (mov_text), MKV (SRT and
+ASS) and WebM (WebVTT) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
+MPEG-TS (AAC-LATM), HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
+MPEG-4, MS-MPEG-4 v3 and MP3 in AVI, MPEG-2 in TS, MPEG-1 in PS, Theora
+in Ogg, MJPEG in AVI and MOV, and sound alone: DTS, TrueHD, ALAC, WMA v2,
+FLAC, PCM s16 and f32, MP3, MP2, ADTS AAC, Opus, Vorbis; and SRT and ASS
+files. Not made: `dvdsub` and `pgssub` (ffmpeg can't turn text into
+bitmap subtitles; the decoders are in, unchecked). Plus `bench.mp4`,
+1080p H.264, 2 s with grain (1.8 MB). The references come from
+`build/host-av/avtest`: avtest built for the build machine against the
+**same** FFmpeg 9.1 and dav1d 1.5.5 (built a second time, with its own
+gcc and glibc, by `ffmpeg.mk`), never the system's ffmpeg. Each clip is
+listed four times on the build machine - all its SIMD (AVX-512), the
+Legion's (AVX2), QEMU's default processor's (`qemu64`: SSE3 at most),
+plain C; `--cpuflags` limits FFmpeg's code through `av_force_cpu_flags`
+and dav1d's through its own `dav1d_set_cpu_flags_mask`, which FFmpeg's
+setting does not reach - and the script fails unless they agree:
+pictures, subtitles and the integer
+sound decoders to the bit (the decoders run with
+`AV_CODEC_FLAG_BITEXACT`, which makes MPEG-4's IDCT exact); float sound
+within rounding (the same frames and sizes, MD5s aside, the sums within
+one per sample). Clips with float sound keep the plain C listing too
+(`NAME.cref`). `tests/run-tests.sh` puts them on the host-made FAT32 disk
+(`Kovalen/av`, the damaged copies in `Kovalen/avbad`, about 11.5 MB).
+KTESTs in `src/proc/avtest_test.c`:
+
+* `ffmpeg_and_dav1d_decode_every_clip_as_on_the_build_machine`:
+  `avtest --verify` - every clip against its `.ref` with all of
+  Kovalen's processor's SIMD, then the clips with float sound again in
+  plain C against `.cref` (to the bit but for one WMA v2 frame: its
+  tables are computed with `sin`/`cos` at start, and musl's libm and
+  glibc's differ in a last bit, so that line is within rounding too).
+  Each stream's lines are kept apart and written stream by stream, as
+  frame threads hand pictures and sound out in an order that depends on
+  the number of processors.
+* `ffmpeg_ends_cleanly_on_damaged_clips`: `avtest --hostile` runs itself
+  on 38 damaged copies (every clip up to 200 KB cut at 40%, and with
+  0.5% of its bits flipped), each in its own process with a 120 s limit;
+  each must end by itself with exit 0 (decoded what it could) or 1
+  (refused) - no signal, no hang.
+* `avtest_bench_decodes_1080p`: `avtest --bench bench.mp4 0`.
+
+**Results** (QEMU 8.2 without KVM, `make test-one`): with 1 processor
+and with `TEST_SMP=4`, all three pass - 32 clips as on the build machine
+(15 with float sound within rounding; 17 again in plain C, 16 to the
+bit), 38 damaged files each ended by itself (9 refused as unreadable),
+and the benchmark on `bench.mp4` (1080p H.264, 50 pictures):
+
+| QEMU, no KVM | decode | decode + BGRA |
+|---|---|---|
+| 1 processor (`qemu64`), one thread | 7.50 pictures/s, 0.30x real time | 7.99 pictures/s, 0.32x |
+| 4 processors (`qemu64`), 5 frame threads | 29.23 pictures/s, 1.17x | 28.78 pictures/s, 1.15x |
+| 4 processors (`-cpu max`, AVX2), 5 frame threads | 21.58 pictures/s, 0.86x | 17.81 pictures/s, 0.71x |
+
+These say only that it runs: QEMU without KVM translates every
+instruction (and emulates AVX2 slower than SSE2). The Legion's number
+comes from `avtest --bench` on real files there.
+
+**QEMU's `-cpu max` and dav1d's AVX2 (K330).** With `TEST_CPU=max` the
+AV1 clip `av1-opus.mkv` gives one different picture, and twice avtest
+ended with a page fault inside `dav1d_ipred_z2_8bpc_avx2` (a
+`vpgatherdq` reading 2 GiB below the stack: only avtest ended, the
+kernel and the other tests went on). dav1d's own `checkasm`, built for
+Kovalen and run there single-threaded, fails exactly one function,
+`intra_pred_z2_w4_8bpc_avx2`; all its SSSE3 versions pass, and on the
+build machine the same code passes and the AVX2, AVX-512, SSE and C
+listings agree. A plain `vpgatherdq` test (index register's upper half
+full of garbage) passes in Kovalen under the same QEMU. So this is
+QEMU 8.2's emulation of that AVX2 sequence, not Kovalen: the default
+processor (`qemu64`, no AVX2) the tests use is unaffected. On the Legion
+`avtest --verify` on the clips would settle it.
+
+**Sizes.** The libraries (no DWARF): libavcodec.a 10.5 MB, libdav1d.a
+3.6 MB, libswscale.a 2.9 MB, libavutil.a 1.5 MB, libavformat.a 1.3 MB,
+libswresample.a 0.2 MB. avtest: 16.5 MB as linked, 15.2 MB as shipped
+(debug info stripped; its code is 11.4 MB). Both ISOs grow by that much
+(`kovalen.iso` 42.1 MB with it), and, as a boot module, avtest is in
+memory at every boot (K332). The clips on the test disk: 11.5 MB.
+
+**Licences.** FFmpeg's parts are LGPL 2.1 or later, dav1d BSD-2-Clause;
+both are in the ISO's notices (`make licenses`: FFmpeg's LICENSE.md and
+COPYING.LGPLv2.1, dav1d's COPYING) with a source note
+(`user/musl/ffmpeg-SOURCE.txt.in`) naming the exact tarballs, their
+SHA-256s, that they were built unchanged with `user/musl/ffmpeg.mk`, and
+how to relink avtest with a changed FFmpeg - LGPL's condition for a
+statically linked program (avtest's own source is in this repository).
+What the build cannot do: hand the FFmpeg and dav1d sources to whoever
+gets an ISO; giving an ISO away means putting the two tarballs beside it
+(or a written offer) (K331).
+
 ## 9. Questions for review
 
 Phase 1's and Phase 2's questions were answered (below). Phase 3's:
@@ -1409,3 +1617,9 @@ its `munmap` reads zeroes (K247); the benchmarks are from emulation only,
 and musl's misaligned large `memcpy` is 4× slower there (K248); POSIX
 timers share one helper thread per program, 32 of them, to revisit if
 video playback needs many precise timers (K249).
+
+K330-K333 (FFmpeg and dav1d, section 8.5): dav1d's AVX2 `ipred_z2` fails
+under QEMU 8.2's `-cpu max`, to be confirmed fine on the Legion (K330);
+an ISO given away needs the FFmpeg and dav1d tarballs beside it (K331);
+avtest is a 15 MB boot module on both ISOs (K332); `dvdsub` and `pgssub`
+have no test clip, and float sound is checked within rounding (K333).

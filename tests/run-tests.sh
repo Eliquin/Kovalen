@@ -167,6 +167,20 @@ PY
                 "::/Kovalen/kapp/$(basename "$f")"
         done
     fi
+    # The video clips (tests/make-video-clips.py, made by the GNUmakefile
+    # with this machine's ffmpeg) in Kovalen/av with their references and
+    # the 1080p benchmark clip, their damaged copies in Kovalen/avbad
+    # (src/proc/avtest_test.c).
+    if [ -f build/video-clips/.made ]; then
+        MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
+            2>/dev/null || true
+        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen/av \
+            ::/Kovalen/avbad
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+            build/video-clips/clips/* build/video-clips/bench.mp4 ::/Kovalen/av/
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+            build/video-clips/bad/* ::/Kovalen/avbad/
+    fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
                 -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)
     HAVE_HOST_DISK=1
