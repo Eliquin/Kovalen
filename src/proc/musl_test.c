@@ -254,6 +254,23 @@ KTEST(a_musl_program_that_crashes_takes_down_only_itself)
     KCHECK_EQ(run(hello, 1, user, false), 0);
 }
 
+/* PLAN.md K232: a program linked with -z stack-size=8 MiB gets an 8 MiB
+ * main stack - getrlimit says so, recursion 8 MiB deep survives, and the
+ * fault comes at its bottom; one linked plainly gets 256 KiB, its guard
+ * likewise at the bottom; one asking for 128 MiB is refused at load
+ * (-ENOEXEC), from the kernel and from posix_spawn. The checks are
+ * muslstack's (user/musl/tests/muslstack.c). */
+KTEST(a_program_can_ask_for_a_bigger_main_stack)
+{
+    const char *big[] = { "muslstack" };
+    run_checks(ktest_ctx, "muslstack", big, 1);
+    const char *normal[] = { "muslstack256" };
+    run_checks(ktest_ctx, "muslstack", normal, 1);
+    const char *huge[] = { "muslstackhuge" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run(huge, 1, user, false), -ENOEXEC);
+}
+
 /* The C libraries compared (docs/MUSL.md section 8.2): muslbench and
  * libbench make the same measurements (user/musl/bench/libc_bench.h),
  * a tenth of them here; with "bench=full" on the kernel's command line

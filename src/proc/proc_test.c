@@ -637,6 +637,60 @@ KTEST(the_elf_loader_rejects_damaged_program_files)
     kfree(elf_copy);
 }
 
+/* PLAN.md K232: the main stack's size is read from PT_GNU_STACK's p_memsz
+ * (the GNU linker's -z stack-size): none or a small one gives the default
+ * 256 KiB, others are rounded up to whole pages, and more than 64 MiB
+ * refuses the file. muslstack is linked asking for 8 MiB, muslstack256
+ * and the user library's hello for nothing. */
+KTEST(the_main_stack_size_comes_from_pt_gnu_stack)
+{
+    const void *image;
+    struct elf_info info;
+    KCHECK(program_find("hello", &image, &elf_size));
+    KCHECK_EQ(elf_check(image, elf_size, &info), 0);
+    KCHECK_EQ(info.stack_pages, USER_STACK_PAGES);
+    KCHECK(program_find("muslstack256", &image, &elf_size));
+    KCHECK_EQ(elf_check(image, elf_size, &info), 0);
+    KCHECK_EQ(info.stack_pages, USER_STACK_PAGES);
+    KCHECK(program_find("muslstack", &image, &elf_size));
+    KCHECK_EQ(elf_check(image, elf_size, &info), 0);
+    KCHECK_EQ(info.stack_pages, (8u << 20) / PAGE_SIZE);
+
+    elf_copy = kmalloc(elf_size);
+    KCHECK(elf_copy != NULL);
+    memcpy(elf_copy, image, elf_size);
+    uint16_t phnum;
+    memcpy(&phnum, elf_copy + E_PHNUM, 2);
+    size_t stack = 0;
+    for (int i = 0; i < phnum; i++) {
+        uint32_t type;
+        memcpy(&type, elf_copy + phdr(i), 4);
+        if (type == 0x6474e551)                 /* PT_GNU_STACK */
+            stack = phdr(i);
+    }
+    if (stack == 0)
+        kfree(elf_copy);
+    KCHECK(stack != 0);
+    static const struct { uint64_t size; int err; uint64_t pages; } cases[] = {
+        { 0,                       0,        USER_STACK_PAGES },
+        { 4096,                    0,        USER_STACK_PAGES },
+        { 256 * 1024 + 1,          0,        USER_STACK_PAGES + 1 },
+        { 1 << 20,                 0,        256 },
+        { USER_STACK_MAX_PAGES * PAGE_SIZE, 0, USER_STACK_MAX_PAGES },
+        { USER_STACK_MAX_PAGES * PAGE_SIZE + 1, -ENOEXEC, 0 },
+        { 128ull << 20,            -ENOEXEC, 0 },
+        { UINT64_MAX,              -ENOEXEC, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        put64(stack + P_MEMSZ, cases[i].size);
+        int err = elf_check(elf_copy, elf_size, &info);
+        KCHECK_EQ(err, cases[i].err);
+        if (err == 0)
+            KCHECK_EQ(info.stack_pages, cases[i].pages);
+    }
+    kfree(elf_copy);
+}
+
 /* The Kovalen mark (abi/program.h): a file without it is not a Kovalen
  * program and is refused, whatever else is right about it. */
 KTEST(programs_without_the_kovalen_mark_are_refused)

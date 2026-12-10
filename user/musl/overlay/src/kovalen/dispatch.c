@@ -14,6 +14,7 @@
  */
 #include <sys/syscall.h>
 #include "kovalen_impl.h"
+#include "abi/program.h"
 
 /* --- the numbers kovalen_syscall.h spells out must be the right ones -- */
 _Static_assert(KV_SYS_EXIT == SYS_EXIT && KV_SYS_CONSOLE_WRITE == SYS_CONSOLE_WRITE &&
@@ -101,9 +102,29 @@ struct kv_rlimit {
 #define L_RLIMIT_NOFILE  7
 #define L_RLIMIT_NLIMITS 16
 
+/* The main stack's size, as the kernel tells it in the auxiliary vector
+ * (AT_KOVALEN_STACK, abi/program.h): 256 KiB, or what the program was
+ * linked to ask for with -Wl,-z,stack-size=N (at most 64 MiB). */
+hidden unsigned long __getauxval(unsigned long);       /* (musl's own) */
+#define L_STACK_DEFAULT  (256 * 1024)   /* USER_STACK_PAGES (proc/process.h) */
+
+static unsigned long long stack_size(void)
+{
+	unsigned long size = __getauxval(AT_KOVALEN_STACK);
+	return size ? size : L_STACK_DEFAULT;   /* (an older kernel) */
+}
+
+/* RLIMIT_STACK as setrlimit left it, once stack_changed is set (before
+ * that: the real size, both). Lowering is remembered - getrlimit reports
+ * it - but cannot shrink a stack that is already there; raising past the
+ * real size is EPERM. */
+static unsigned long long stack_cur, stack_max;
+static int stack_changed;
+
 /* prlimit64 on ourselves (pid 0): what Kovalen allows. Only
- * RLIMIT_NOFILE can be changed (the descriptor table is the layer's);
- * other limits accept being lowered and do not enforce it. */
+ * RLIMIT_NOFILE is enforced (the descriptor table is the layer's);
+ * RLIMIT_STACK accepts being lowered and remembers it; other limits
+ * accept being lowered and do not enforce it. */
 static long prlimit(long pid, long resource, const void *new_limit, void *old_limit)
 {
 	if (pid != 0 && pid != KV0(SYS_GETPID))
@@ -111,9 +132,13 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 	if ((unsigned long)resource >= L_RLIMIT_NLIMITS)
 		return -KE_INVAL;
 	struct kv_rlimit r = { L_RLIM_INFINITY, L_RLIM_INFINITY };
-	if (resource == L_RLIMIT_STACK)
-		r.cur = r.max = 256 * 1024;     /* USER_STACK_PAGES (proc/process.h) */
-	else if (resource == L_RLIMIT_NOFILE) {
+	if (resource == L_RLIMIT_STACK) {
+		r.cur = r.max = stack_size();
+		if (__atomic_load_n(&stack_changed, __ATOMIC_ACQUIRE)) {
+			r.cur = __atomic_load_n(&stack_cur, __ATOMIC_RELAXED);
+			r.max = __atomic_load_n(&stack_max, __ATOMIC_RELAXED);
+		}
+	} else if (resource == L_RLIMIT_NOFILE) {
 		r.cur = (unsigned)__atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED);
 		r.max = (unsigned)__atomic_load_n(&__kv_fd_hard_limit, __ATOMIC_RELAXED);
 	}
@@ -127,6 +152,10 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 		if (resource == L_RLIMIT_NOFILE) {
 			__atomic_store_n(&__kv_fd_hard_limit, (int)n->max, __ATOMIC_RELAXED);
 			__atomic_store_n(&__kv_fd_limit, (int)n->cur, __ATOMIC_RELAXED);
+		} else if (resource == L_RLIMIT_STACK) {
+			__atomic_store_n(&stack_max, n->max, __ATOMIC_RELAXED);
+			__atomic_store_n(&stack_cur, n->cur, __ATOMIC_RELAXED);
+			__atomic_store_n(&stack_changed, 1, __ATOMIC_RELEASE);
 		}
 	}
 	if (old_limit)

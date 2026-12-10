@@ -60,6 +60,12 @@ struct elf_info {
      * file is refused). Their CONTENTS are checked by elf_marked. */
     size_t             note_count;
     struct elf_note    notes[ELF_MAX_NOTES];
+    /* The main stack the program gets, in pages (PLAN.md K232): what
+     * its PT_GNU_STACK asks for (the GNU linker's `-z stack-size=N`),
+     * rounded up to whole pages and to at least USER_STACK_PAGES; just
+     * USER_STACK_PAGES when it asks for nothing. A request above
+     * USER_STACK_MAX_PAGES makes the file refused (proc/process.h). */
+    uint64_t           stack_pages;
 };
 
 /* Validate a program file's structure: header, segments, at least one

@@ -8,6 +8,7 @@
 #include "mm/memory.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
 #include "abi/program.h"
 
 /* The file header. */
@@ -48,6 +49,7 @@ struct elf64_program_header {
 #define PT_DYNAMIC   2
 #define PT_INTERP    3
 #define PT_NOTE      4
+#define PT_GNU_STACK 0x6474e551 /* the stack: p_memsz its size, 0 = default */
 #define PF_X         1
 #define PF_W         2
 
@@ -98,6 +100,7 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
     info->phdr_count = h.e_phnum;
     info->phdr_address = 0;
     info->note_count = 0;
+    info->stack_pages = USER_STACK_PAGES;
     bool entry_ok = false;
 
     for (uint16_t i = 0; i < h.e_phnum; i++) {
@@ -117,6 +120,26 @@ static int check_segments(const void *header, const uint8_t *table, uint64_t siz
             info->notes[info->note_count].file_offset = ph.p_offset;
             info->notes[info->note_count].file_size = ph.p_filesz;
             info->note_count++;
+        }
+        /*
+         * The main stack's size (PLAN.md K232). The GNU linker writes a
+         * PT_GNU_STACK into every program - p_memsz 0 unless the program
+         * was linked with `-z stack-size=N`. Only the size is read: the
+         * stack is never executable, whatever p_flags say. A size above
+         * the maximum refuses the file, rather than giving it less than
+         * it was built to need; a small one gets the default.
+         */
+        if (ph.p_type == PT_GNU_STACK && ph.p_memsz != 0) {
+            if (ph.p_memsz > USER_STACK_MAX_PAGES * PAGE_SIZE) {
+                klog_warn("ELF: a program asks for a main stack of %lu bytes (PT_GNU_STACK), "
+                          "more than the %lu allowed (64 MiB): refused",
+                          (unsigned long)ph.p_memsz,
+                          (unsigned long)(USER_STACK_MAX_PAGES * PAGE_SIZE));
+                return -ENOEXEC;
+            }
+            uint64_t pages = ALIGN_UP(ph.p_memsz, PAGE_SIZE) / PAGE_SIZE;
+            if (pages > info->stack_pages)
+                info->stack_pages = pages;
         }
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
             continue;               /* notes etc.: nothing to load */

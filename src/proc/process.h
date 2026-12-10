@@ -28,7 +28,8 @@
  *   0x0000000000400000  the program (code, constants, data), from its ELF file
  *   0x0000100000000000  memory the program asks for (SYS_MEMORY_MAP) and
  *                       shared memory it maps, each behind a guard gap
- *   0x00007fffffff0000  the top of the stack (grows down; 256 KiB), with
+ *   0x00007fffffff0000  the top of the stack (grows down; 256 KiB, or what
+ *                       the program file asks for, up to 64 MiB), with
  *                       unmapped space below it, so an overflow crashes
  *                       cleanly instead of running into other data
  *
@@ -77,6 +78,20 @@ struct shm;
 #define USER_MAP_END       0x0000700000000000ull
 #define USER_STACK_TOP     0x00007fffffff0000ull
 #define USER_STACK_PAGES   64                      /* 256 KiB                     */
+/*
+ * THE MAIN STACK'S SIZE (PLAN.md K232). USER_STACK_PAGES is the default,
+ * and the least a program gets. A program that needs more says so in its
+ * file: the PT_GNU_STACK program header's size, which the GNU linker sets
+ * with `-z stack-size=N` (proc/elf.c reads it). Up to USER_STACK_MAX_PAGES;
+ * a file asking for more is refused (-ENOEXEC, and a line in the log).
+ * The whole stack is promised when the program starts (mm/user_memory.h),
+ * so it counts in PROCESS_MEMORY_LIMIT_PAGES and in what the machine can
+ * promise; its pages get RAM only as they are touched. Below its lowest
+ * page nothing is ever mapped, so an overflow still faults.
+ * The program is told the size in the auxiliary vector (AT_KOVALEN_STACK,
+ * abi/program.h): musl's getrlimit(RLIMIT_STACK) reports it.
+ */
+#define USER_STACK_MAX_PAGES 16384                 /* 64 MiB                      */
 
 /* Address space layout randomisation: each program's stack top is moved
  * down, and its mapped memory (heap, shared memory) up, by a random

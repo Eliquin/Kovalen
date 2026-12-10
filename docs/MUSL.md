@@ -210,6 +210,7 @@ no environment yet), NULL, then the auxiliary vector:
 | CLKTCK | 100 |
 | PLATFORM | `"x86_64"` |
 | EXECFN | the program's path |
+| KOVALEN_STACK (`0x4b56`, Kovalen's own) | the main stack's size in bytes (section 4.6) |
 
 `rdi`/`rsi` still carry `argc`/`argv`, so `user/lib`'s `crt0` is unchanged.
 musl's `_start` reads `rsp`. The auxiliary vector is what lets musl find
@@ -309,6 +310,59 @@ KTESTs: `console_line_mode_edits_echoes_and_hides_a_password`,
 (`src/proc/console_mode_test.c`, keys injected with
 `input_report_key`, echo caught with `kprintf_capture`); the musl ones
 in section 8.
+
+### 4.6 The main stack's size (K232)
+
+A program's main stack is 256 KiB (`USER_STACK_PAGES`) unless its file
+asks for more. A port that needs a deeper stack links with
+
+```
+tools/kovalen-musl-gcc ... -Wl,-z,stack-size=8388608
+```
+
+and gets an 8 MiB main stack. The GNU linker writes the size into the
+`PT_GNU_STACK` program header (`p_memsz`; 0 when the flag is not given),
+and the loader (`proc/elf.c`, `check_segments`) reads it with the other
+program headers:
+
+* 0, or less than 256 KiB: 256 KiB. Otherwise the size rounded up to
+  whole pages.
+* More than 64 MiB (`USER_STACK_MAX_PAGES`): the file is refused,
+  `-ENOEXEC` (`posix_spawn` returns `ENOEXEC`), and the log says
+  `ELF: a program asks for a main stack of N bytes (PT_GNU_STACK), more
+  than the 67108864 allowed (64 MiB): refused`. A program built to need a big stack
+  is not started with less.
+* The stack is a `REGION_STACK` mapping of that size below the
+  (randomised) stack top. As for every private mapping, all of it is
+  promised at start (`mm/user_memory.h`), so it counts in the per-program
+  limit (`PROCESS_MEMORY_LIMIT_PAGES`, 256 MiB) and in what the machine
+  can promise - a machine that could not give the program its stack
+  refuses it with `-ENOMEM` instead of killing it later; but RAM comes
+  page by page, as the program touches it. Nothing is ever mapped below
+  its lowest page, so an overflow still ends in SIGSEGV at the bottom.
+  There are no per-account limits on private memory (K153 covers shared
+  memory, terminals and audio streams), so there is nothing more to count.
+* The size reaches the program in the auxiliary vector,
+  `AT_KOVALEN_STACK` (`abi/program.h`). The layer's `prlimit64`
+  (`getrlimit`/`setrlimit`) reports it as `RLIMIT_STACK`, soft and hard.
+  Lowering is accepted and remembered (getrlimit reports the lowered
+  values) but does not shrink the stack already there; raising the hard
+  limit past what was given, or the soft one past the hard one, is
+  `EPERM`/`EINVAL`, as on Linux for an unprivileged process.
+
+Why `PT_GNU_STACK` and not a field in the Kovalen mark (section 4.1): it
+is the standard place, set by a standard linker flag that a port's build
+system can pass through `LDFLAGS` with no source change - a field in the
+note would need a new note layout, a way for each program to fill it in
+(crt1 is shared by all programs) and a new ABI version. The loader
+already walks the program headers inside the checked table, so reading it
+is one bounded number: nothing in the file is followed or parsed. The
+header's flags (an executable stack) are ignored: Kovalen's stacks are
+never executable.
+
+KTESTs: `the_main_stack_size_comes_from_pt_gnu_stack`
+(`src/proc/proc_test.c`: the sizes the loader takes and refuses) and
+`a_program_can_ask_for_a_bigger_main_stack` (`muslstack`, section 8).
 
 ## 5. The translation layer
 
@@ -426,7 +480,8 @@ and `process/posix_spawn{,p}.c`.
   wait, and exit with the child's status (a signal death is raised again);
   the pid changes (K240). `fork` stays ENOSYS.
 * **Limits**: `RLIMIT_NOFILE` can be lowered and is enforced by the fd
-  table; the other limits report what Kovalen allows.
+  table; `RLIMIT_STACK` is the main stack's real size (section 4.6); the
+  other limits report what Kovalen allows.
 
 ### 5.6 Phase 3: what the layer adds
 
@@ -511,7 +566,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces (flags ignored: never blocks) |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
-| `getrlimit` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `gettid` | **1 (done)** | `THREAD_SELF` (masked to 30 bits, as futex owner fields need) |
 | `getuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `ioctl` | **1 (done)** | `TIOCGWINSZ` (the console's size from `SYS_CONSOLE_INFO`), `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TCFLSH` on `SYS_CONSOLE_MODE` (ICANON, ECHO, ISIG, ICRNL, VMIN, VTIME honoured; section 5.5), `FIONBIO`, `FIONREAD` |
@@ -523,7 +578,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |
 | `nanosleep` | **1 (done)** | `CLOCK_OP_SLEEP` (ns, relative or TIMER_ABSTIME, remaining time on EINTR) |
-| `prlimit64` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `prlimit64` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `read` | **1 (done)** | fd table (below): console → `CONSOLE_READ/WRITE`, file → `FILE_READ/WRITE`, pipe/socket → their handle calls; inline fast path |
 | `readv` | **1 (done)** | the same; writev gathers up to 4 KiB into one call (one console line stays whole) |
 | `rt_sigprocmask` | **1 (done)** | `SIGNAL_MASK` (same `how` values, one 64-bit set) |
@@ -537,7 +592,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `setresgid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setresuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `setreuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
-| `setrlimit` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
+| `setrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `setuid` | **1 (done)** | EPERM: identity changes only through Kovalen's login/sudo services |
 | `uname` | **1 (done)** | filled in user space: `Kovalen`, `kovalen`, release `0.3`, `x86_64` |
 | `vfork` | **1 (done)** | ENOSYS: Kovalen has no fork, a decided won't-do; `posix_spawn` is built on `SYS_SPAWN` (K240) |
@@ -930,6 +985,16 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     thread's stack, fault in a thread, `abort`, and return from a SIGSEGV
     handler (`SA_RESETHAND`); each ends alone with the signal `waitpid`
     reports, the parent goes on, and another program runs afterwards.
+  - `muslstack` (`a_program_can_ask_for_a_bigger_main_stack`, K232): one
+    source built three ways (`user/musl/musl.mk`). `muslstack`, linked
+    with `-z stack-size=8 MiB`, and `muslstack256`, linked plainly, each
+    check `getrlimit(RLIMIT_STACK)` (8 MiB and 256 KiB), that raising
+    it is EPERM and lowering it is reported, that a child recursing
+    until 64 KiB is left survives, and that one recursing without end
+    gets SIGSEGV just below the stack's bottom (its handler, on an
+    alternate stack, checks the fault address). `muslstackhuge` asks for
+    128 MiB: the KTEST's spawn and `muslstack`'s `posix_spawn` both get
+    ENOEXEC.
   - `lua` (`lua_built_unchanged_with_musl_runs_a_script`): Lua 5.4.7 from
     its release tarball (`tools/fetch_lua.sh`, SHA-256 checked, in
     `external/`), built by its own Makefile (`posix` settings) with
@@ -1118,8 +1183,9 @@ Phase 1's and Phase 2's questions were answered (below). Phase 3's:
 K229-K233 (Phase 1): K229 (no environment at spawn) and K230 (futex
 timeouts in milliseconds) are done in Phase 2, and K233 (the console's
 fixed size, no termios) partly: the real size and a canonical termios,
-and the rest with K235 (raw and no-echo modes, done: section 4.5). Open: `O_NONBLOCK` per fd (K231); a fixed 256 KiB
-main stack (K232).
+and the rest with K235 (raw and no-echo modes, done: section 4.5); a
+program may ask for a main stack bigger than 256 KiB (K232, done: section
+4.6). Open: `O_NONBLOCK` per fd (K231).
 
 K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
 console's raw and no-echo modes (K235, done: section 4.5; what they

@@ -289,7 +289,8 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
         { AT_UID, p->cred.uid }, { AT_EUID, p->cred.uid },
         { AT_GID, p->cred.gid }, { AT_EGID, p->cred.gid }, { AT_SECURE, 0 },
         { AT_RANDOM, random_at }, { AT_HWCAP, edx }, { AT_HWCAP2, 0 }, { AT_CLKTCK, 100 },
-        { AT_PLATFORM, platform_at }, { AT_EXECFN, path_at }, { AT_NULL, 0 },
+        { AT_PLATFORM, platform_at }, { AT_EXECFN, path_at },
+        { AT_KOVALEN_STACK, elf->stack_pages * PAGE_SIZE }, { AT_NULL, 0 },
     };
     STATIC_ASSERT(sizeof aux / sizeof aux[0] <= START_AUX_MAX, "START_AUX_MAX");
     for (size_t i = 0; i < sizeof aux / sizeof aux[0]; i++) {
@@ -529,8 +530,10 @@ int process_spawn_env(const char *program, const char *const *argv, size_t argc,
     err = elf != NULL ? elf_load_file(p, image, image_size, elf) : -ENOMEM;
     if (err == 0) {
         p->start_entry = elf->entry;
-        err = process_map_fixed(p, p->stack_top - USER_STACK_PAGES * PAGE_SIZE,
-                                USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
+        /* Its main stack: the size its file asks for (process.h, THE MAIN
+         * STACK'S SIZE), promised now, given RAM as it is touched. */
+        err = process_map_fixed(p, p->stack_top - elf->stack_pages * PAGE_SIZE,
+                                elf->stack_pages, VMM_WRITE, REGION_STACK);
     }
     if (err == 0)
         err = push_arguments(p, argv, argc, elf, image);
