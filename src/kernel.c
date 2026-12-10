@@ -968,6 +968,12 @@ void kmain(void)
     /* From here on kprintf, klog (and panic) work. The boot screen takes
      * over the display; every step below reports through klog. */
     boot_screen_start();
+    /* Which build this is, first: a log from the wrong stick is then
+     * plain from its first line. */
+    klog_info("Kovalen %s, kernel %s, %s%s%s%s", boot_policy_built() == BOOT_POLICY_RELEASE
+              ? "release" : "development", kovalen_kernel_name,
+              kovalen_build_commit[0] ? "commit " : "", kovalen_build_commit,
+              kovalen_build_commit[0] ? ", built " : "built ", kovalen_build_date);
     STEP(2, "Reading the bootloader's information");
     log_bootloader();
     if (have_screen)

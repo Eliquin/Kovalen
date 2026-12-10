@@ -291,6 +291,8 @@ static void draw(void)
                          "No FAT32 disk: accounts and files are kept in memory until shutdown.",
                          GFX_ALIGN_LEFT, gfx_rgb(235, 240, 248));
 
+    /* Which build this is, above the power buttons (version.c). */
+    login_draw_version(s, s->width - 16, power_rect(0).y - 12);
     draw_button(s, power_rect(0), "Restart", false, hover == T_RESTART);
     draw_button(s, power_rect(1), "Shut down", false, hover == T_SHUT_DOWN);
     wm_window_present(window, NULL, 0);

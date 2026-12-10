@@ -82,8 +82,9 @@
  *                         check appended (HWINFO_SYSTEM_V1_SIZE bytes or
  *                         more: 2 needs HWINFO_SYSTEM_V2_SIZE); version 3:
  *                         the boot options (HWINFO_SYSTEM_V3_SIZE);
- *                         version 4: the boot steps' times (the whole
- *                         structure)
+ *                         version 4: the boot steps' times
+ *                         (HWINFO_SYSTEM_V4_SIZE); version 5: the commit
+ *                         the kernel was built from (the whole structure)
  *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
  *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
  *                         the whole: 1)
@@ -778,6 +779,9 @@ struct hwinfo_system {
     /* Version 4: when this boot reached each step, in milliseconds since
      * the kernel started (HWINFO_BOOT_STEP_*); 0 not (yet) reached. */
     uint64_t boot_step_ms[HWINFO_BOOT_STEPS];
+    /* Version 5: the commit the kernel was built from - "15b621f", with
+     * "+" after it if built with uncommitted changes; "" without git. */
+    char     build_commit[16];
 };
 #define HWINFO_SYSTEM_V1_SIZE 3040u
 #define HWINFO_SYSTEM_V2_SIZE (HWINFO_SYSTEM_V1_SIZE + 192u)
@@ -788,7 +792,10 @@ _Static_assert(__builtin_offsetof(struct hwinfo_system, boot_options) == HWINFO_
 #define HWINFO_SYSTEM_V3_SIZE (HWINFO_SYSTEM_V2_SIZE + HWINFO_BOOT_OPTIONS_MAX)
 _Static_assert(__builtin_offsetof(struct hwinfo_system, boot_step_ms) == HWINFO_SYSTEM_V3_SIZE,
                "struct hwinfo_system version 3 is ABI");
-_Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V3_SIZE + 8 * HWINFO_BOOT_STEPS,
+#define HWINFO_SYSTEM_V4_SIZE (HWINFO_SYSTEM_V3_SIZE + 8u * HWINFO_BOOT_STEPS)
+_Static_assert(__builtin_offsetof(struct hwinfo_system, build_commit) == HWINFO_SYSTEM_V4_SIZE,
+               "struct hwinfo_system version 4 is ABI");
+_Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V4_SIZE + 16,
                "struct hwinfo_system is ABI");
 
 /* hwinfo_system.secure_boot: what the firmware's SecureBoot variable said. */

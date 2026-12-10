@@ -21,6 +21,7 @@
 #include "mm/kheap.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "boot/build_info.h"
 
 /* ----------------------------------------------------- register plans -- */
 
@@ -548,7 +549,10 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V1_SIZE), 1u);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V2_SIZE), 2u);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V3_SIZE), 3u);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, sizeof *sys), 4u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V4_SIZE), 4u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, sizeof *sys), 5u);
+    /* Version 5: the commit, as the build stamped it. */
+    KCHECK_EQ(strcmp(sys->build_commit, kovalen_build_commit), 0);
     /* Version 3: the boot options, as the boot loader passed them. */
     KCHECK(strncmp(sys->boot_options, "selftest", 8) == 0);
     /* Version 4: the tests run after "Boot complete". */

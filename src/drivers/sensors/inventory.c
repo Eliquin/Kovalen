@@ -233,6 +233,7 @@ void inventory_system(struct hwinfo_system *out)
     const struct boot_info *info = boot_info();
     strlcpy(out->kernel_name, kovalen_kernel_name, sizeof out->kernel_name);
     strlcpy(out->build_date, kovalen_build_date, sizeof out->build_date);
+    strlcpy(out->build_commit, kovalen_build_commit, sizeof out->build_commit);
     strlcpy(out->bootloader, info->bootloader_name, sizeof out->bootloader);
     strlcpy(out->bootloader_version, info->bootloader_version, sizeof out->bootloader_version);
     strlcpy(out->clock, timer_clock_name(timer_clock_kind()), sizeof out->clock);

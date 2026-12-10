@@ -17,4 +17,9 @@ extern const char kovalen_build_date[];
  * built without git. */
 extern const char kovalen_kernel_name[];
 
+/* The commit it was built from: "15b621f", "15b621f+" if built with
+ * uncommitted changes, "" if built without git (GNUmakefile,
+ * KERNEL_COMMIT). */
+extern const char kovalen_build_commit[];
+
 #endif

@@ -234,7 +234,8 @@ static void cmd_info(const char *args)
     const char *hypervisor = cpu_hypervisor_name();
 
     kprintf("Kovalen %s - a small x86_64 learning kernel\n", KOVALEN_VERSION);
-    kprintf("Built:    %s\n", kovalen_build_date);
+    kprintf("Built:    %s%s%s\n", kovalen_build_date, kovalen_build_commit[0] ? ", commit " : "",
+            kovalen_build_commit);
     kprintf("CPU:      %s\n", cpu->brand[0] ? cpu->brand : cpu->vendor);
     kprintf("          %s, family %u, model %u, stepping %u\n", cpu->vendor,
             cpu->family, cpu->model, cpu->stepping);

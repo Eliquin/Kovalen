@@ -143,6 +143,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
+                    build/user/lib/version_text.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
@@ -248,13 +249,25 @@ KERNEL_NAME = $(KERNEL_ELEMENT)-$(KERNEL_COMMITS)
 build/kernel_name.txt: FORCE
 	@mkdir -p build
 	@echo "$(KERNEL_NAME)" | cmp -s - $@ || echo "$(KERNEL_NAME)" > $@
+#
+# The commit it was built from (src/boot/build_info.h): the short hash,
+# with "+" after it if tracked files had changes not yet committed (so a
+# build of uncommitted work never passes for the commit). Empty without
+# git. Shown on the login screen, in the boot log, `info` and Settings >
+# About, so which build a machine runs is one look away. Rewritten only
+# when it changes, like the name.
+KERNEL_COMMIT = $(shell tools/build_commit.sh)
+build/kernel_commit.txt: FORCE
+	@mkdir -p build
+	@echo "$(KERNEL_COMMIT)" | cmp -s - $@ || echo "$(KERNEL_COMMIT)" > $@
 
-build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt \
+build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt build/kernel_commit.txt \
                              $(filter-out build/obj/boot/build_info.o,$(OBJECTS)) GNUmakefile
 	@mkdir -p $(dir $@)
-	@echo "  CC   $< ($(shell cat build/kernel_name.txt), $(BUILD_DATE))"
+	@echo "  CC   $< ($(shell cat build/kernel_name.txt), $(shell cat build/kernel_commit.txt), $(BUILD_DATE))"
 	@gcc $(CFLAGS) -DKOVALEN_BUILD_DATE='"$(BUILD_DATE)"' \
-	    -DKOVALEN_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' -c $< -o $@
+	    -DKOVALEN_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' \
+	    -DKOVALEN_BUILD_COMMIT='"$(shell cat build/kernel_commit.txt)"' -c $< -o $@
 
 # ACPICA, the AML interpreter (src/drivers/acpica, vendored unchanged from
 # Intel's release; tools/fetch_acpica.sh checks it), and Kovalen's glue

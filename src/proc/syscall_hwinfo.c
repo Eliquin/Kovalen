@@ -62,7 +62,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
     if (op == HWINFO_POWER)
         return written >= sizeof(struct hwinfo_power) ? 2 : 1;
     if (op == HWINFO_SYSTEM)
-        return written >= sizeof(struct hwinfo_system) ? 4
+        return written >= sizeof(struct hwinfo_system) ? 5
+             : written >= HWINFO_SYSTEM_V4_SIZE      ? 4
              : written >= HWINFO_SYSTEM_V3_SIZE      ? 3
              : written >= HWINFO_SYSTEM_V2_SIZE      ? 2 : 1;
     return 1;

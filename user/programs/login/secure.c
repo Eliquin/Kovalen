@@ -264,6 +264,7 @@ static void draw_curtain(struct gfx_surface *s)
     draw_shadowed(s, sc.font_large, gfx_rect_make(0, top + h + 4, s->width, 28), date, TEXT);
     draw_shadowed(s, sc.font_large, gfx_rect_make(0, s->height - 80, s->width, 28),
                   "Press Ctrl+Alt+Del to unlock", TEXT);
+    login_draw_version(s, s->width - 18, s->height - 14);
 }
 
 static void draw_avatar(struct gfx_surface *s, int32_t cy)
@@ -330,6 +331,7 @@ static void draw_sign_in(struct gfx_surface *s)
     }
     gfx_draw_text_in(s, sc.font, gfx_rect_make(0, f.y + f.h + 14, s->width, 20), hint,
                      GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
+    login_draw_version(s, s->width - 18, s->height - 14);
 }
 
 static void draw_menu(struct gfx_surface *s)
