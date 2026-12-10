@@ -200,10 +200,26 @@ static void send_failed(struct client *c, uint32_t request, int error)
     client_send(c, &m, sizeof m, -1);
 }
 
+/* Is c's connection dead already: doomed, or its event port gone? */
+static bool client_dead(struct client *c)
+{
+    if (doomed[c - clients])
+        return true;
+    struct handle_wait item = { .handle = c->port, .wanted = 0 };
+    return handle_wait(&item, 1, 0) > 0 && (item.ready & (HANDLE_HUNG_UP | HANDLE_INVALID));
+}
+
 static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
 {
     if (handle < 0)
         return;                         /* nothing to answer to */
+    /* A program that closed its last window (the library disconnects)
+     * and opens another at once says hello again before this loop has
+     * seen its old event port hang up: that connection is over, so it
+     * goes now, and the new one is welcome. */
+    struct client *old = client_of(pid);
+    if (old != NULL && client_dead(old))
+        client_remove(old);
     if (m->version != WM_PROTOCOL_VERSION || client_of(pid) != NULL) {
         /* Wrong protocol, or a second hello: the program gets nothing
          * (its wm library times out and reports it). */
