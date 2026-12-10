@@ -54,6 +54,18 @@
  *   AT_PLATFORM                   "x86_64"
  *   AT_EXECFN                     the program's path
  *   AT_BASE, AT_FLAGS             0 (no dynamic linker)
+ *   AT_KOVALEN_STACK              Kovalen's own: the size of the main
+ *                                 stack in bytes (C libraries ignore types
+ *                                 they don't know; Kovalen's musl reports
+ *                                 it as RLIMIT_STACK)
+ *
+ * THE MAIN STACK'S SIZE (PLAN.md K232)
+ * 256 KiB, unless the program's file asks for more in the size of its
+ * PT_GNU_STACK program header - what the GNU linker writes for
+ * `-z stack-size=N` (with Kovalen's musl: `-Wl,-z,stack-size=N`). At most
+ * 64 MiB: a file asking for more is refused (-ENOEXEC). Less than 256 KiB
+ * gets 256 KiB. The numbers are proc/process.h's USER_STACK_PAGES and
+ * USER_STACK_MAX_PAGES.
  */
 #ifndef ABI_PROGRAM_H
 #define ABI_PROGRAM_H
@@ -85,5 +97,7 @@
 #define AT_RANDOM       25
 #define AT_HWCAP2       26
 #define AT_EXECFN       31
+/* Kovalen's own type, far above any the System V ABI or Linux uses. */
+#define AT_KOVALEN_STACK 0x4b56     /* "KV": the main stack's size in bytes */
 
 #endif

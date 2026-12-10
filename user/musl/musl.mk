@@ -103,12 +103,24 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
 # malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
 # muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,
-# K235); and libctest, below.
+# K235), muslstack (below); and libctest, below.
 build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)
 	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -o $@ $<
 musl-hello: build/musl/bin/muslhello
+
+# muslstack (PLAN.md K232): one source, three main stacks asked for in
+# PT_GNU_STACK (-z stack-size): 8 MiB, none (256 KiB), and 128 MiB - more
+# than the kernel allows, so that one is refused at load.
+MUSL_STACK_FLAGS_muslstack     := -DSTACK_SIZE='(8ul << 20)' -Wl,-z,stack-size=8388608
+MUSL_STACK_FLAGS_muslstack256  :=
+MUSL_STACK_FLAGS_muslstackhuge := -DSTACK_SIZE='(128ul << 20)' -Wl,-z,stack-size=134217728
+build/musl/bin/muslstack build/musl/bin/muslstack256 build/musl/bin/muslstackhuge: \
+                         user/musl/tests/muslstack.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(MUSL_STACK_FLAGS_$(notdir $@)) -o $@ $<
 
 # libc-test (musl's test suite) as one program, libctest: its source at a
 # fixed commit, every file SHA-256 checked (tools/fetch_libc_test.sh), its
