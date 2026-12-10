@@ -122,6 +122,8 @@ enum wm_request {
     /* Whole frames (December 2026). */
     WM_FLIP,            /* 21: show the other frame (WM_FLAG_FLIP windows)  */
     WM_FULLSCREEN,      /* 22: the whole screen for our window, or back     */
+    /* Big drags (December 2026, K263). */
+    WM_DRAG_START_SHARED, /* 23: WM_DRAG_START with its paths in shared memory */
 };
 
 struct wm_hello {
@@ -411,7 +413,7 @@ struct wm_get_stats {
  * (-EBUSY). `count` paths of `bytes` bytes in all follow in WM_DRAG_DATA
  * pieces, in order, each naming the same `request`: the paths one after
  * the other, each ending with its '\0'. At most WM_DRAG_PATHS_MAX paths
- * and WM_DRAG_BYTES_MAX bytes (-E2BIG). Only the program and window that
+ * and WM_DRAG_BYTES_MAX bytes this way (-E2BIG). Only the program and window that
  * sent the START may send its pieces (anyone else's are ignored, and a
  * piece out of order ends it with -EINVAL). When the last piece is in,
  * every path is checked (wm_drag_paths_check in wm.h, the same function
@@ -422,6 +424,18 @@ struct wm_get_stats {
  * is WM_EV_DRAG_STARTED with `error` 0 and the drag's id, or the error;
  * a button released before the last piece came is -ECANCELED. From then
  * on the source's window gets no pointer input until the drag ends.
+ *
+ * WM_DRAG_START_SHARED: a bigger list (K263) - the same struct and the
+ * same rules, but no pieces follow: the paths are in the shared memory
+ * attached (READ is enough), at its start, `bytes` of them. At most
+ * WM_DRAG_SHARED_PATHS_MAX paths and WM_DRAG_SHARED_BYTES_MAX bytes
+ * (-E2BIG). The desktop asks the kernel how big the memory really is
+ * (MEMORY_SHM_SIZE, abi/memory.h) before it maps it: nothing attached,
+ * something that is not shared memory, or less of it than `bytes`:
+ * -EINVAL. It copies the list out at once and checks its copy, so the
+ * source writing to the memory afterwards changes nothing. The library
+ * sends a list this way only when it is too big for pieces; the answer
+ * is WM_EV_DRAG_STARTED as for pieces.
  *
  * `actions` says what the source allows: WM_DRAG_COPY, WM_DRAG_MOVE (not
  * out of a folder it can't change). The target chooses within it. A move
@@ -436,7 +450,10 @@ struct wm_get_stats {
  * desktop's background is a target too (its icons: ~/Desktop).
  * WM_EV_DRAG_ENTER attaches a READ-only shared memory copy of the list,
  * made for that window alone; its `bytes` and `count` say what is in it
- * (the library checks it again before handing it on).
+ * (the library checks it again before handing it on). However the source
+ * sent it, the list can be as big as WM_DRAG_SHARED_*_MAX; a program
+ * built before K263 sees such a drag without its paths (its library
+ * refuses lists over WM_DRAG_PATHS_MAX / WM_DRAG_BYTES_MAX).
  *
  * WM_DRAG_ANSWER: from the program of the window the drag is over (now),
  * for the current drag id, else ignored: what a drop at the last
@@ -454,8 +471,13 @@ struct wm_get_stats {
  * WM_DRAG_CANCELLED. Every drag that started ends with exactly one
  * WM_EV_DRAG_DONE.
  */
-#define WM_DRAG_PATHS_MAX   256         /* paths in one drag                   */
+#define WM_DRAG_PATHS_MAX   256         /* paths in one drag sent in pieces    */
 #define WM_DRAG_BYTES_MAX   16384       /* all of them, each with its '\0'     */
+/* WM_DRAG_START_SHARED's limits (K263): what any drag may carry. 8 MiB
+ * holds 65536 paths of 128 bytes; the desktop keeps one copy, and each
+ * window the drag goes over gets its own while it is over it. */
+#define WM_DRAG_SHARED_PATHS_MAX  65536
+#define WM_DRAG_SHARED_BYTES_MAX  (8 * 1024 * 1024)
 #define WM_DRAG_PIECE_MAX   224         /* bytes of paths per WM_DRAG_DATA     */
 #define WM_DRAG_COPY        1u          /* actions: the target copies them     */
 #define WM_DRAG_MOVE        2u          /* ... moves them                      */

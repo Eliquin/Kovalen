@@ -550,8 +550,8 @@ static bool drag_keep(uint32_t id, int handle, uint32_t bytes, uint32_t count)
 {
     if (handle < 0)
         return drag_find(id) != NULL;   /* the same drag again: kept already */
-    if (drag_find(id) != NULL || bytes == 0 || bytes > WM_DRAG_BYTES_MAX || count == 0 ||
-        count > WM_DRAG_PATHS_MAX) {
+    if (drag_find(id) != NULL || bytes == 0 || bytes > WM_DRAG_SHARED_BYTES_MAX ||
+        count == 0 || count > WM_DRAG_SHARED_PATHS_MAX) {
         handle_close(handle);
         return drag_find(id) != NULL;
     }
@@ -1596,19 +1596,66 @@ int wm_desktop_stats(struct wm_ev_stats *out)
 
 /* ------------------------------------------------- drag and drop -- */
 
-/* Send a request the desktop must get (a piece of a drag): if its queue
- * is full, wait a moment and try again, for up to ANSWER_TIMEOUT_MS. */
-static int send_surely(const void *message, size_t size)
+/* Send a request the desktop must get (a piece of a drag), with `attach`
+ * (a handle, RIGHT_READ only; NO_HANDLE: none): if its queue is full,
+ * wait a moment and try again, for up to ANSWER_TIMEOUT_MS. */
+static int send_surely(const void *message, size_t size, int attach)
 {
     uint64_t deadline = uptime_ms() + ANSWER_TIMEOUT_MS;
     for (;;) {
-        int err = port_send(wm.server, message, size, NO_HANDLE, 0);
+        int err = port_send(wm.server, message, size, attach,
+                            attach == NO_HANDLE ? 0 : RIGHT_READ);
         if (err != -EAGAIN)
             return err;
         if (uptime_ms() >= deadline)
             return -ETIMEDOUT;
         sleep_ms(RETRY_MS);
     }
+}
+
+/* A small list: WM_DRAG_START, then the paths in WM_DRAG_DATA pieces. */
+static int drag_send_pieces(struct wm_drag_start *s, const char *data, size_t bytes)
+{
+    s->header.type = WM_DRAG_START;
+    int err = send_surely(s, sizeof *s, NO_HANDLE);
+    for (size_t offset = 0; err == 0 && offset < bytes; offset += WM_DRAG_PIECE_MAX) {
+        struct wm_drag_data d;
+        memset(&d, 0, sizeof d);
+        d.header.type = WM_DRAG_DATA;
+        d.header.window = s->header.window;
+        d.request = s->request;
+        d.offset = (uint32_t)offset;
+        d.length = (uint32_t)(bytes - offset < WM_DRAG_PIECE_MAX ? bytes - offset
+                                                                 : WM_DRAG_PIECE_MAX);
+        memcpy(d.data, data + offset, d.length);
+        err = send_surely(&d, sizeof d - WM_DRAG_PIECE_MAX + d.length, NO_HANDLE);
+    }
+    return err;
+}
+
+/* A big list (K263): WM_DRAG_START_SHARED with the paths in shared
+ * memory, which the desktop copies out at once. *made_here: the error is
+ * ours (no memory for it), not the desktop's. */
+static int drag_send_shared(struct wm_drag_start *s, const char *data, size_t bytes,
+                            bool *made_here)
+{
+    *made_here = true;
+    int handle = shm_create(bytes);
+    if (handle < 0)
+        return handle;
+    int err;
+    void *shared = shm_map(handle, MAP_READ | MAP_WRITE, &err);
+    if (shared == NULL) {
+        handle_close(handle);
+        return err;
+    }
+    *made_here = false;
+    memcpy(shared, data, bytes);
+    memory_unmap(shared);
+    s->header.type = WM_DRAG_START_SHARED;
+    err = send_surely(s, sizeof *s, handle);
+    handle_close(handle);               /* the message holds its own */
+    return err;
 }
 
 int wm_drag_start(struct wm_window *w, const char *const *paths, size_t count,
@@ -1621,7 +1668,7 @@ int wm_drag_start(struct wm_window *w, const char *const *paths, size_t count,
         return -ENOENT;                 /* standalone: nowhere to drop */
     if (wm.gone)
         return -EPIPE;
-    if (count > WM_DRAG_PATHS_MAX)
+    if (count > WM_DRAG_SHARED_PATHS_MAX)
         return -E2BIG;
     /* The list as it travels: each path with its '\0', one after the
      * other. Checked here first, with the desktop's own check, so a bad
@@ -1633,7 +1680,7 @@ int wm_drag_start(struct wm_window *w, const char *const *paths, size_t count,
         if (err < 0)
             return err;
         bytes += n + 1;
-        if (bytes > WM_DRAG_BYTES_MAX)
+        if (bytes > WM_DRAG_SHARED_BYTES_MAX)
             return -E2BIG;
     }
     char *data = malloc(bytes);
@@ -1648,28 +1695,19 @@ int wm_drag_start(struct wm_window *w, const char *const *paths, size_t count,
 
     struct wm_drag_start s;
     memset(&s, 0, sizeof s);
-    s.header.type = WM_DRAG_START;
     s.header.window = w->id;
     s.request = ++wm.next_request;
     s.actions = actions;
     s.count = (uint32_t)count;
     s.bytes = (uint32_t)bytes;
-    int err = send_surely(&s, sizeof s);
-    for (size_t offset = 0; err == 0 && offset < bytes; offset += WM_DRAG_PIECE_MAX) {
-        struct wm_drag_data d;
-        memset(&d, 0, sizeof d);
-        d.header.type = WM_DRAG_DATA;
-        d.header.window = w->id;
-        d.request = s.request;
-        d.offset = (uint32_t)offset;
-        d.length = (uint32_t)(bytes - offset < WM_DRAG_PIECE_MAX ? bytes - offset
-                                                                 : WM_DRAG_PIECE_MAX);
-        memcpy(d.data, data + offset, d.length);
-        err = send_surely(&d, sizeof d - WM_DRAG_PIECE_MAX + d.length);
-    }
+    /* Small drags in pieces, as always; bigger ones in shared memory. */
+    bool small = count <= WM_DRAG_PATHS_MAX && bytes <= WM_DRAG_BYTES_MAX;
+    bool made_here = false;
+    int err = small ? drag_send_pieces(&s, data, bytes)
+                    : drag_send_shared(&s, data, bytes, &made_here);
     free(data);
     if (err < 0) {
-        if (err != -ETIMEDOUT)
+        if (err != -ETIMEDOUT && !made_here)
             push_gone();
         return err;
     }
@@ -1696,7 +1734,7 @@ int wm_drag_cancel(struct wm_window *w, uint32_t drag_id)
     m.header.type = WM_DRAG_CANCEL;
     m.header.window = w->id;
     m.drag = drag_id;
-    return send_surely(&m, sizeof m);
+    return send_surely(&m, sizeof m, NO_HANDLE);
 }
 
 int wm_drag_answer(struct wm_window *w, uint32_t drag_id, uint32_t action)
@@ -1712,5 +1750,5 @@ int wm_drag_answer(struct wm_window *w, uint32_t drag_id, uint32_t action)
     m.header.window = w->id;
     m.drag = drag_id;
     m.action = action;
-    return send_surely(&m, sizeof m);
+    return send_surely(&m, sizeof m, NO_HANDLE);
 }

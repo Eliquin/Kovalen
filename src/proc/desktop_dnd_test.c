@@ -17,11 +17,19 @@
  *                          times: dropped (a move), dropped with Ctrl held
  *                          (a copy), cancelled with Esc over the target,
  *                          and let go over the panel (nothing takes it);
+ *                          then 1000 paths, too many for pieces: sent in
+ *                          shared memory (K263) and dropped, the target
+ *                          checking every one;
  *     wmtest dnd-raw       the protocol broken by hand: no press, another
  *                          program's window, payloads too big or badly
  *                          formed, pieces out of order, a second drag, the
  *                          paths' copy written to, someone else's cancel,
- *                          the button let go before the list was complete.
+ *                          the button let go before the list was complete;
+ *                          and big drags in shared memory gone wrong (none
+ *                          attached, a port, too short for what is
+ *                          announced, over the limits, a bad list in it):
+ *                          refused, and the desktop carries on.
+ * The kernel's half of a big drag, MEMORY_SHM_SIZE, is in syscalltest.
  * Files' own rules for drops (drop_choose, drop_problem) are in `files
  * --selftest` (files_test.c).
  */
@@ -51,7 +59,7 @@
 
 static const char *const dnd_files[] = {
     DND_TARGET_FILE, DND_SOURCE_FILE, DND_ROUND_FILE "1", DND_ROUND_FILE "2",
-    DND_ROUND_FILE "3", DND_ROUND_FILE "4", DND_RAW_READY, DND_RAW_REPRESS,
+    DND_ROUND_FILE "3", DND_ROUND_FILE "4", DND_ROUND_FILE "5", DND_RAW_READY, DND_RAW_REPRESS,
     DND_RAW_RELEASE, DND_DONE_FILE,
 };
 
@@ -244,7 +252,7 @@ static void stop_desktop(struct process *desktop)
 }
 
 /*
- * The four drags of dnd-source. The target fills the screen (its frame
+ * The five drags of dnd-source (the fifth, of 1000 paths, as the first). The target fills the screen (its frame
  * the whole work area); the source, opened after it, stands at the first
  * cascade place: its frame at (60, work top + 30), 200 x 150 of contents
  * under its title bar. (161, 130) is inside those contents whether the
@@ -256,7 +264,7 @@ static int drag_rounds(void)
     int32_t w = (int32_t)screen_width(), h = (int32_t)screen_height();
     const int32_t sx = 161, sy = 130;
     int32_t tx = w * 3 / 4, ty = h * 3 / 4;
-    for (int round = 1; round <= 4; round++) {
+    for (int round = 1; round <= 5; round++) {
         pointer_at(sx, sy);
         thread_sleep_ms(100);
         buttons(sx, sy, BUTTON_LEFT);

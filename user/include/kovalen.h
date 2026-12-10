@@ -212,6 +212,10 @@ static inline int handle_close(int handle)
 { return (int)syscall1(SYS_HANDLE_CLOSE, handle); }
 static inline int shm_create(size_t bytes)
 { return (int)syscall1(SYS_SHM_CREATE, bytes); }
+/* How many bytes shared memory `handle` holds (whole pages: what shm_map
+ * maps), or -EBADF if it is not shared memory (abi/memory.h). */
+static inline long shm_size(int handle)
+{ return (long)syscall2(SYS_MEMORY, MEMORY_SHM_SIZE, handle); }
 /* Map shared memory. Returns the address, or NULL with *error set. */
 static inline void *shm_map(int handle, unsigned map_flags, int *error)
 {

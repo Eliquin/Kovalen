@@ -871,12 +871,17 @@ static int perm_other_mode(void)
  *               is told - the paths, the modifiers, the drop;
  *   dnd-source  a small window on top of it: four drags of two paths -
  *               dropped (move), dropped with Ctrl (copy), cancelled with
- *               Esc, dropped where nothing takes it - and what the library
- *               refuses before asking the desktop;
+ *               Esc, dropped where nothing takes it - then a fifth of
+ *               DND_MANY paths, too many for pieces: it goes in shared
+ *               memory (K263), and the target checks every one; and what
+ *               the library refuses before asking the desktop;
  *   dnd-raw     speaks the protocol by hand and breaks its rules: drags
  *               nobody started, other programs' windows, payloads too big,
  *               bad paths, pieces out of order, a second drag at once,
- *               the paths' copy written to, cancels that aren't its own.
+ *               the paths' copy written to, cancels that aren't its own;
+ *               and big drags in shared memory gone wrong: none attached,
+ *               a port instead, too little of it for what is announced,
+ *               more than the limits, a list badly formed inside it.
  */
 #define DND_TARGET_FILE "/tmp/dnd.target"
 #define DND_SOURCE_FILE "/tmp/dnd.source"
@@ -887,6 +892,24 @@ static int perm_other_mode(void)
 #define DND_DONE_FILE   "/tmp/dnd.done"
 
 static const char *const dnd_paths[] = { "/tmp/dnd one.txt", "/tmp/dnd-folder" };
+
+/* The big drag (round 5): more paths than WM_DRAG_PATHS_MAX, and more
+ * bytes than WM_DRAG_BYTES_MAX (1000 x 27 bytes), so the library sends
+ * them in shared memory. They need not exist: nobody copies them. */
+#define DND_MANY 1000
+#define DND_MANY_FORMAT "/tmp/dnd-many/item %04u.txt"
+_Static_assert(DND_MANY > WM_DRAG_PATHS_MAX && DND_MANY * 27 > WM_DRAG_BYTES_MAX,
+               "round 5 must be too big for pieces");
+static char dnd_many_text[DND_MANY][32];
+static const char *dnd_many[DND_MANY];
+
+static void make_many(void)
+{
+    for (unsigned i = 0; i < DND_MANY; i++) {
+        snprintf(dnd_many_text[i], sizeof dnd_many_text[i], DND_MANY_FORMAT, i);
+        dnd_many[i] = dnd_many_text[i];
+    }
+}
 
 static void write_file(const char *path, const char *text)
 {
@@ -911,6 +934,17 @@ static bool same_paths(const struct wm_drag_info *d)
     return strcmp(d->paths[0], dnd_paths[0]) == 0 && strcmp(d->paths[1], dnd_paths[1]) == 0;
 }
 
+/* Round 5's list, every path of it, in order. */
+static bool many_paths(const struct wm_drag_info *d)
+{
+    if (d->count != DND_MANY || d->paths == NULL)
+        return false;
+    for (unsigned i = 0; i < DND_MANY; i++)
+        if (strcmp(d->paths[i], dnd_many[i]) != 0)
+            return false;
+    return true;
+}
+
 static int dnd_target_mode(void)
 {
     struct wm_window *w = plain_window("wmtest dnd target", 4096, 4096);
@@ -919,8 +953,9 @@ static int dnd_target_mode(void)
     char text[16];
     snprintf(text, sizeof text, "%u", wm_window_id(w));
     write_file(DND_TARGET_FILE, text);
-    int enters = 0, leaves = 0, drops = 0;
-    uint32_t actions[4] = { 0, 0, 0, 0 };
+    make_many();
+    int enters = 0, leaves = 0, drops = 0, many_drops = 0;
+    uint32_t actions[5] = { 0, 0, 0, 0, 0 };
     uint32_t inside = 0;                /* the drag over us now, 0: none */
     uint64_t deadline = uptime_ms() + 90000;
     while (!exists(DND_DONE_FILE) && uptime_ms() < deadline) {
@@ -935,7 +970,7 @@ static int dnd_target_mode(void)
             /* fall through */
         case WM_EVENT_DRAG_OVER: {
             CHECK(e.drag.id == inside);
-            CHECK(same_paths(&e.drag));
+            CHECK(same_paths(&e.drag) || many_paths(&e.drag));
             CHECK(e.drag.actions == (WM_DRAG_COPY | WM_DRAG_MOVE));
             uint32_t action = e.drag.modifiers & MOD_CTRL ? WM_DRAG_COPY : WM_DRAG_MOVE;
             CHECK(wm_drag_answer(w, e.drag.id, action) == 0);
@@ -948,8 +983,10 @@ static int dnd_target_mode(void)
             break;
         case WM_EVENT_DROP:
             CHECK(e.drag.id == inside);
-            CHECK(same_paths(&e.drag));
-            if (drops < 4)
+            CHECK(same_paths(&e.drag) || many_paths(&e.drag));
+            if (many_paths(&e.drag))
+                many_drops++;
+            if (drops < 5)
                 actions[drops] = e.drag.action;
             drops++;
             inside = 0;
@@ -958,14 +995,18 @@ static int dnd_target_mode(void)
             break;
         }
     }
-    printf("wmtest dnd-target: %d enters, %d leaves, %d drops\n", enters, leaves, drops);
+    printf("wmtest dnd-target: %d enters, %d leaves, %d drops (%d of %d paths)\n", enters,
+           leaves, drops, many_drops, DND_MANY);
     CHECK(exists(DND_DONE_FILE));
     /* Round 1 dropped (a move), 2 with Ctrl (a copy); 3 was cancelled
-     * over us (Esc: a leave), 4 left us for the panel. */
-    CHECK(drops == 2);
+     * over us (Esc: a leave), 4 left us for the panel; 5 dropped the big
+     * list (a move), every path of it here. */
+    CHECK(drops == 3);
     CHECK(actions[0] == WM_DRAG_MOVE);
     CHECK(actions[1] == WM_DRAG_COPY);
-    CHECK(enters >= 4);
+    CHECK(actions[2] == WM_DRAG_MOVE);
+    CHECK(many_drops == 1);
+    CHECK(enters >= 5);
     CHECK(leaves >= 2);
     CHECK(inside == 0);
     wm_window_close(w);
@@ -1024,11 +1065,17 @@ static int dnd_source_mode(void)
     if (w == NULL)
         return 1;
     uint32_t id = 0;
+    make_many();
     /* What the library refuses itself, and the desktop without a press. */
-    static const char *many[WM_DRAG_PATHS_MAX + 1];
-    for (size_t i = 0; i < WM_DRAG_PATHS_MAX + 1; i++)
-        many[i] = "/tmp/x";
-    CHECK(wm_drag_start(w, many, WM_DRAG_PATHS_MAX + 1, WM_DRAG_COPY, &id) == -E2BIG);
+    static const char *too_many[WM_DRAG_SHARED_PATHS_MAX + 1];
+    for (size_t i = 0; i < WM_DRAG_SHARED_PATHS_MAX + 1; i++)
+        too_many[i] = "/tmp/x";
+    CHECK(wm_drag_start(w, too_many, WM_DRAG_SHARED_PATHS_MAX + 1, WM_DRAG_COPY, &id) ==
+          -E2BIG);
+    /* Over the pieces' limits, not the shared ones: the desktop is asked
+     * (in shared memory), and says no press. */
+    CHECK(wm_drag_start(w, too_many, WM_DRAG_PATHS_MAX + 1, WM_DRAG_COPY, &id) == -EPERM);
+    CHECK(wm_drag_start(w, dnd_many, DND_MANY, WM_DRAG_COPY, &id) == -EPERM);
     const char *relative[] = { "tmp/x" };
     CHECK(wm_drag_start(w, relative, 1, WM_DRAG_COPY, &id) == -EINVAL);
     const char *dots[] = { "/tmp/../etc" };
@@ -1042,15 +1089,18 @@ static int dnd_source_mode(void)
     CHECK(wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY | WM_DRAG_MOVE, &id) == -EPERM);
 
     write_file(DND_SOURCE_FILE, "ready");
-    static const uint32_t want_result[4] = { WM_DRAG_DROPPED, WM_DRAG_DROPPED,
-                                             WM_DRAG_CANCELLED, WM_DRAG_CANCELLED };
-    static const uint32_t want_action[4] = { WM_DRAG_MOVE, WM_DRAG_COPY, 0, 0 };
-    for (int round = 0; round < 4; round++) {
+    static const uint32_t want_result[5] = { WM_DRAG_DROPPED, WM_DRAG_DROPPED,
+                                             WM_DRAG_CANCELLED, WM_DRAG_CANCELLED,
+                                             WM_DRAG_DROPPED };
+    static const uint32_t want_action[5] = { WM_DRAG_MOVE, WM_DRAG_COPY, 0, 0, WM_DRAG_MOVE };
+    for (int round = 0; round < 5; round++) {
         bool gesture = wait_drag_gesture(20000);
         CHECK(gesture);
         if (!gesture)
             break;
-        int err = wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY | WM_DRAG_MOVE, &id);
+        int err = round == 4
+            ? wm_drag_start(w, dnd_many, DND_MANY, WM_DRAG_COPY | WM_DRAG_MOVE, &id)
+            : wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY | WM_DRAG_MOVE, &id);
         CHECK(err == 0);
         if (err != 0) {
             printf("wmtest dnd-source: round %d: wm_drag_start: %s\n", round + 1,
@@ -1106,6 +1156,72 @@ static int raw_drag_start(uint32_t window, uint32_t count, uint32_t bytes, uint3
     if (drag != NULL)
         *drag = s->drag;
     return s->error;
+}
+
+/* Raw: a WM_DRAG_START_SHARED with `attach` (NO_HANDLE: nothing) given
+ * READ (a port: SEND); what WM_EV_DRAG_STARTED said, as raw_drag_start. */
+static int raw_drag_start_shared(uint32_t window, uint32_t count, uint32_t bytes, int attach)
+{
+    struct wm_drag_start m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DRAG_START_SHARED;
+    m.header.window = window;
+    m.request = ++raw_request;
+    m.actions = WM_DRAG_COPY;
+    m.count = count;
+    m.bytes = bytes;
+    uint32_t rights = attach == NO_HANDLE ? 0 : attach == server ? RIGHT_SEND : RIGHT_READ;
+    CHECK(port_send(server, &m, sizeof m, attach, rights) == 0);
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    long n = expect(WM_EV_DRAG_STARTED, data, &info, ANSWER_MS);
+    if (n != sizeof(struct wm_ev_drag_started))
+        return -ETIMEDOUT;
+    const struct wm_ev_drag_started *s = (const void *)data;
+    CHECK(s->request == m.request);
+    return s->error;
+}
+
+/* Shared memory of `size` bytes, starting with `length` bytes of `text`. */
+static int shared_text(size_t size, const char *text, size_t length)
+{
+    int handle = shm_create(size);
+    CHECK(handle >= 0);
+    int err;
+    char *p = handle >= 0 ? shm_map(handle, MAP_READ | MAP_WRITE, &err) : NULL;
+    CHECK(p != NULL);
+    if (p != NULL) {
+        memcpy(p, text, length);
+        memory_unmap(p);
+    }
+    return handle;
+}
+
+/* Big drags gone wrong (K263): each is refused, and the desktop is still
+ * there to refuse the next. Our press stays ours throughout. */
+static void raw_shared_refusals(uint32_t win)
+{
+    /* Nothing attached, or a port instead of shared memory. */
+    CHECK(raw_drag_start_shared(win, 300, 9000, NO_HANDLE) == -EINVAL);
+    CHECK(raw_drag_start_shared(win, 300, 9000, server) == -EINVAL);
+    /* One page, 40000 bytes announced: reading them would run off the end
+     * of the mapping - the kernel's size says no first. */
+    int short_one = shared_text(4096, "/tmp/a", 7);
+    CHECK(raw_drag_start_shared(win, 300, 40000, short_one) == -EINVAL);
+    CHECK(raw_drag_start_shared(win, 1, 4097, short_one) == -EINVAL);
+    /* More than any drag may carry. */
+    CHECK(raw_drag_start_shared(win, WM_DRAG_SHARED_PATHS_MAX + 1, 4096, short_one) ==
+          -E2BIG);
+    CHECK(raw_drag_start_shared(win, 2, WM_DRAG_SHARED_BYTES_MAX + 1, short_one) == -E2BIG);
+    handle_close(short_one);
+    /* Enough memory, a bad list in it: two paths announced, one there
+     * (the rest of the page is zeroes: empty paths), and a relative one. */
+    int bad = shared_text(4096, "/tmp/a", 7);
+    CHECK(raw_drag_start_shared(win, 2, 4096, bad) == -EINVAL);
+    handle_close(bad);
+    bad = shared_text(8192, "tmp/a", 6);
+    CHECK(raw_drag_start_shared(win, 1, 6, bad) == -EINVAL);
+    handle_close(bad);
 }
 
 /* Send `bytes` of `payload` in pieces from `offset` on (the request is
@@ -1251,6 +1367,7 @@ static int dnd_raw_mode(void)
     CHECK(raw_drag_start(win, 1, 0, WM_DRAG_COPY, true, NULL) == -EINVAL);
     CHECK(raw_drag_start(win, 1, 8, 0, true, NULL) == -EINVAL);
     CHECK(raw_drag_start(win, 1, 8, WM_DRAG_COPY | 4, true, NULL) == -EINVAL);
+    raw_shared_refusals(win);
 
     /* 5. Payloads the desktop must refuse once complete. */
     static const struct { const char *text; uint32_t bytes, count; int error; } bad[] = {

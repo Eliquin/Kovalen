@@ -315,8 +315,11 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             handle_close(handle);
         return;
     }
-    /* Only hello carries a handle. */
-    if (handle >= 0)
+    /* Only hello and a big drag's start carry a handle. */
+    int list = -1;
+    if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
+        list = handle;                  /* dnd_start_shared takes it */
+    else if (handle >= 0)
         handle_close(handle);
     if (h->type == WM_NOTIFY) {
         /* From any program of the session, connected or not. */
@@ -337,8 +340,11 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         return;
     }
     struct client *c = client_of(pid);
-    if (c == NULL || doomed[c - clients])
+    if (c == NULL || doomed[c - clients]) {
+        if (list >= 0)
+            handle_close(list);
         return;                         /* never said hello */
+    }
     switch (h->type) {
     case WM_CREATE:
         if (size == sizeof(struct wm_create))
@@ -443,6 +449,12 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_DRAG_START:
         if (size == sizeof(struct wm_drag_start))
             dnd_start(c, data);
+        break;
+    case WM_DRAG_START_SHARED:
+        if (size == sizeof(struct wm_drag_start))
+            dnd_start_shared(c, data, list);
+        else if (list >= 0)
+            handle_close(list);
         break;
     case WM_DRAG_DATA:
         /* Variable length: the fixed part, then `length` bytes. */

@@ -283,7 +283,9 @@ int  wm_desktop_stats(struct wm_ev_stats *out);
  * then on the window gets no pointer input until WM_EVENT_DRAG_DONE (so
  * forget the press) - or -EPERM (the button isn't held, or went down in
  * another window), -EBUSY (another drag), -E2BIG (more than
- * WM_DRAG_PATHS_MAX paths or WM_DRAG_BYTES_MAX bytes), -EINVAL /
+ * WM_DRAG_SHARED_PATHS_MAX paths or WM_DRAG_SHARED_BYTES_MAX bytes; a
+ * list over WM_DRAG_PATHS_MAX / WM_DRAG_BYTES_MAX travels in shared
+ * memory, a smaller one in pieces), -ENOMEM, -EINVAL /
  * -ENAMETOOLONG (a path that isn't absolute and canonical),
  * -ECANCELED (the button went up meanwhile), -ENOENT (no desktop).
  * wm_drag_cancel() calls it off.

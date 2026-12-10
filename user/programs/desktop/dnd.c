@@ -12,6 +12,8 @@
  *   idle          nothing is dragged
  *   collecting    a program sent WM_DRAG_START; its WM_DRAG_DATA pieces
  *                 are arriving. The pointer still goes to its window.
+ *                 (A WM_DRAG_START_SHARED brings the whole list at once,
+ *                 in shared memory: straight to dragging.)
  *   dragging      the list is complete and checked: every pointer event
  *                 and key comes here until the drag ends
  *
@@ -23,6 +25,10 @@
  *   - Pieces are taken only from the client and window that started, in
  *     order, never past the announced size; anything else is ignored or
  *     ends the collection with an error.
+ *   - A list in shared memory (K263) is read only after the kernel said
+ *     the memory holds at least the announced size (MEMORY_SHM_SIZE),
+ *     and copied out before it is checked: the source keeps its handle
+ *     and could change it under us.
  *   - The complete list is checked by wm_drag_paths_check (wm/drag.c):
  *     limits, absolute canonical paths, no control characters, exactly
  *     the announced count and size.
@@ -356,30 +362,29 @@ static int begin(void)
     return 0;
 }
 
-void dnd_start(struct client *c, const struct wm_drag_start *m)
+/* What is wrong with a START from c, with at most `paths_max` paths of
+ * `bytes_max` bytes: 0, or the error. *window: the source window. */
+static int start_error(struct client *c, const struct wm_drag_start *m, uint32_t paths_max,
+                       uint32_t bytes_max, struct window **window)
 {
-    struct window *w = window_find(m->header.window);
-    int error = 0;
+    struct window *w = *window = window_find(m->header.window);
     if (w == NULL || w->client != c)
-        error = -ENOENT;                /* not one of its windows */
-    else if (dnd.state != DND_IDLE)
-        error = -EBUSY;
-    else if (!(desktop.buttons & BUTTON_LEFT) || windows_content_press() != w)
-        error = -EPERM;                 /* no press of the person's in it */
-    else if (m->count == 0 || m->bytes == 0 || (m->actions & ~(WM_DRAG_COPY | WM_DRAG_MOVE)) ||
-             (m->actions & (WM_DRAG_COPY | WM_DRAG_MOVE)) == 0)
-        error = -EINVAL;
-    else if (m->count > WM_DRAG_PATHS_MAX || m->bytes > WM_DRAG_BYTES_MAX)
-        error = -E2BIG;
-    if (error == 0) {
-        dnd.data = malloc(m->bytes);
-        if (dnd.data == NULL)
-            error = -ENOMEM;
-    }
-    if (error < 0) {
-        send_started(c, m->header.window, m->request, error, 0);
-        return;
-    }
+        return -ENOENT;                 /* not one of its windows */
+    if (dnd.state != DND_IDLE)
+        return -EBUSY;
+    if (!(desktop.buttons & BUTTON_LEFT) || windows_content_press() != w)
+        return -EPERM;                  /* no press of the person's in it */
+    if (m->count == 0 || m->bytes == 0 || (m->actions & ~(WM_DRAG_COPY | WM_DRAG_MOVE)) ||
+        (m->actions & (WM_DRAG_COPY | WM_DRAG_MOVE)) == 0)
+        return -EINVAL;
+    if (m->count > paths_max || m->bytes > bytes_max)
+        return -E2BIG;
+    return 0;
+}
+
+/* The drag's source is c's window w, as m announced it. */
+static void take_source(struct client *c, struct window *w, const struct wm_drag_start *m)
+{
     dnd.state = DND_COLLECTING;
     dnd.client = c;
     dnd.client_pid = c->pid;
@@ -390,6 +395,73 @@ void dnd_start(struct client *c, const struct wm_drag_start *m)
     dnd.count = m->count;
     dnd.bytes = m->bytes;
     dnd.received = 0;
+}
+
+void dnd_start(struct client *c, const struct wm_drag_start *m)
+{
+    struct window *w;
+    int error = start_error(c, m, WM_DRAG_PATHS_MAX, WM_DRAG_BYTES_MAX, &w);
+    char *data = NULL;
+    if (error == 0 && (data = malloc(m->bytes)) == NULL)
+        error = -ENOMEM;
+    if (error < 0) {
+        send_started(c, m->header.window, m->request, error, 0);
+        return;
+    }
+    take_source(c, w, m);
+    dnd.data = data;
+}
+
+/*
+ * The first `bytes` of the source's shared memory `handle` into `out`.
+ * The kernel says how big the memory really is BEFORE it is mapped: a
+ * sender announcing more than it gave would otherwise have the desktop
+ * read past the end of the mapping, and crash. Copied out at once - the
+ * source can still write to it, so only the copy is checked and used.
+ * 0, -EINVAL (nothing attached, not shared memory, too short) or -ENOMEM.
+ */
+static int copy_shared_list(int handle, uint32_t bytes, char *out)
+{
+    if (handle < 0)
+        return -EINVAL;
+    long size = shm_size(handle);
+    if (size < 0 || (unsigned long)size < bytes)
+        return -EINVAL;
+    int err;
+    const void *shared = shm_map(handle, MAP_READ, &err);
+    if (shared == NULL)
+        return err == -ENOMEM ? -ENOMEM : -EINVAL;
+    memcpy(out, shared, bytes);
+    memory_unmap((void *)shared);
+    return 0;
+}
+
+void dnd_start_shared(struct client *c, const struct wm_drag_start *m, int handle)
+{
+    struct window *w;
+    int error = start_error(c, m, WM_DRAG_SHARED_PATHS_MAX, WM_DRAG_SHARED_BYTES_MAX, &w);
+    char *data = NULL;
+    if (error == 0 && (data = malloc(m->bytes)) == NULL)
+        error = -ENOMEM;
+    if (error == 0)
+        error = copy_shared_list(handle, m->bytes, data);
+    if (handle >= 0)
+        handle_close(handle);
+    if (error < 0) {
+        free(data);
+        send_started(c, m->header.window, m->request, error, 0);
+        return;
+    }
+    take_source(c, w, m);
+    dnd.data = data;
+    dnd.received = m->bytes;
+    error = begin();                    /* checks every path of the copy */
+    if (error < 0) {
+        send_started(c, dnd.window, dnd.request, error, 0);
+        forget();
+        return;
+    }
+    send_started(c, dnd.window, dnd.request, 0, dnd.id);
 }
 
 void dnd_data(struct client *c, const struct wm_drag_data *m, size_t size)
@@ -425,12 +497,12 @@ void dnd_data(struct client *c, const struct wm_drag_data *m, size_t size)
 
 bool dnd_start_internal(const char *const *paths, size_t count, uint32_t actions)
 {
-    if (dnd.state != DND_IDLE || count == 0 || count > WM_DRAG_PATHS_MAX)
+    if (dnd.state != DND_IDLE || count == 0 || count > WM_DRAG_SHARED_PATHS_MAX)
         return false;
     size_t bytes = 0;
     for (size_t i = 0; i < count; i++)
         bytes += strlen(paths[i]) + 1;
-    if (bytes > WM_DRAG_BYTES_MAX || (dnd.data = malloc(bytes)) == NULL)
+    if (bytes > WM_DRAG_SHARED_BYTES_MAX || (dnd.data = malloc(bytes)) == NULL)
         return false;
     size_t at = 0;
     for (size_t i = 0; i < count; i++) {
