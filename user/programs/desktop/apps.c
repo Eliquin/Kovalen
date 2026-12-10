@@ -77,7 +77,9 @@ static struct installed {
     char gen[24];
     char title[APPCONF_TITLE_MAX + 1];
     char description[APPCONF_DESC_MAX + 1];
-    char icon_key[WM_ICON_MAX];         /* "@NAME", or "app"               */
+    char icon_key[WM_ICON_MAX];         /* "@NAME", "app" or "terminal"    */
+    char argument[48];                  /* "--app=NAME" for a command-line
+                                         * app (opened in the Terminal)    */
     char icon_path[FILE_PATH_MAX];      /* its picture, or ""              */
 } installed[INSTALLED_MAX];
 static int installed_count;
@@ -125,9 +127,13 @@ bool apps_refresh_installed(void)
             snprintf(a->icon_key, sizeof a->icon_key, "@%s", a->name);
             snprintf(a->icon_path, sizeof a->icon_path, "%s/%s", list[i].path, conf.icon);
         } else {
-            snprintf(a->icon_key, sizeof a->icon_key, "app");
+            snprintf(a->icon_key, sizeof a->icon_key, conf.terminal[0] ? "terminal" : "app");
             a->icon_path[0] = '\0';
         }
+        if (conf.terminal[0] != '\0')
+            snprintf(a->argument, sizeof a->argument, "--app=%s", a->name);
+        else
+            a->argument[0] = '\0';
     }
     /* (An app left out because of its app.conf is looked at again at the
      * next change of the list.) */
@@ -135,9 +141,13 @@ bool apps_refresh_installed(void)
     for (int i = 0; i < BUILTIN_COUNT; i++)
         apps[i] = builtin_apps[i];
     for (int i = 0; i < count; i++)
-        apps[BUILTIN_COUNT + i] = (struct app){ installed[i].name, installed[i].title,
-                                                installed[i].description, installed[i].icon_key,
-                                                NULL, false, NULL };
+        apps[BUILTIN_COUNT + i] = installed[i].argument[0] == '\0'
+            ? (struct app){ installed[i].name, installed[i].title, installed[i].description,
+                            installed[i].icon_key, NULL, false, NULL }
+            /* A command-line app: no window of its own, so the Terminal
+             * opens and types its command (terminal --app=NAME). */
+            : (struct app){ "terminal", installed[i].title, installed[i].description,
+                            installed[i].icon_key, installed[i].argument, false, NULL };
     app_count = BUILTIN_COUNT + count;
     return true;
 }
@@ -359,6 +369,9 @@ void app_launch(int index, const char *argument)
         a->internal();
         return;
     }
+    /* A command-line app's entry keeps its own argument (--app=NAME). */
+    if (a->argument != NULL && strncmp(a->argument, "--app=", 6) == 0)
+        argument = NULL;
     const char *argv[2] = { a->program, argument != NULL ? argument : a->argument };
     int err = start(a->program, argv, argv[1] != NULL ? 2 : 1, index, a->name);
     if (err < 0) {

@@ -96,12 +96,29 @@ static bool take_value(const char *p, const char *end, char *out, size_t size)
     return true;
 }
 
+/* `terminal = NAME [ARGS]`: typed into a shell after `run`, so only
+ * characters no shell reads specially, and the app's own name first. */
+static bool terminal_ok(const char *line, const char *name)
+{
+    size_t n = strlen(name);
+    if (strncmp(line, name, n) != 0 || (line[n] != '\0' && line[n] != ' '))
+        return false;
+    for (const char *c = line; *c; c++) {
+        char b = *c;
+        if (!((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+              b == ' ' || b == '.' || b == '_' || b == '-' || b == '=' || b == '/' ||
+              b == ':' || b == ',' || b == '+'))
+            return false;
+    }
+    return true;
+}
+
 int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
                   size_t why_size)
 {
     static const char *const keys[] = { "name", "version", "program", "title", "icon",
-                                         "description" };
-    enum { K_NAME, K_VERSION, K_PROGRAM, K_TITLE, K_ICON, K_DESC, K_COUNT };
+                                         "description", "terminal" };
+    enum { K_NAME, K_VERSION, K_PROGRAM, K_TITLE, K_ICON, K_DESC, K_TERMINAL, K_COUNT };
     memset(out, 0, sizeof *out);
     if (size > APPCONF_MAX)
         return fail(why, why_size, 0, "longer than 4096 bytes");
@@ -145,10 +162,12 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
         seen[k] = true;
         char *field = k == K_NAME ? out->name : k == K_VERSION ? out->version
                     : k == K_PROGRAM ? out->program : k == K_TITLE ? out->title
-                    : k == K_ICON ? out->icon : out->description;
+                    : k == K_ICON ? out->icon : k == K_DESC ? out->description
+                    : out->terminal;
         size_t field_size = k == K_NAME ? sizeof out->name : k == K_VERSION ? sizeof out->version
                           : k == K_PROGRAM ? sizeof out->program : k == K_TITLE ? sizeof out->title
-                          : k == K_ICON ? sizeof out->icon : sizeof out->description;
+                          : k == K_ICON ? sizeof out->icon
+                          : k == K_DESC ? sizeof out->description : sizeof out->terminal;
         if (!take_value(p, line_end, field, field_size))
             return fail(why, why_size, line_number, "a value too long or badly quoted");
         for (const char *c = field; *c; c++)
@@ -169,6 +188,8 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
         (!appconf_path_ok(out->icon) || !(ends_with(out->icon, ".bmp") ||
                                           ends_with(out->icon, ".png"))))
         return fail(why, why_size, 0, "the icon must be a .bmp or .png inside the app");
+    if (out->terminal[0] != '\0' && !terminal_ok(out->terminal, out->name))
+        return fail(why, why_size, 0, "terminal must be the app's name, then plain arguments");
     if (out->title[0] == '\0')
         snprintf(out->title, sizeof out->title, "%s", out->name);
     return 0;

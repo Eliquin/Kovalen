@@ -55,6 +55,7 @@
  */
 #include "app.h"
 #include "clipboard.h"
+#include "appconf.h"
 
 #define WHEEL_LINES   3
 #define READ_BUDGET   (256 * 1024)  /* shell output taken before a redraw  */
@@ -88,6 +89,31 @@ static bool install_command(const char *file)
     snprintf(start_command, sizeof start_command, "%sinstall \"%s\"\n", root ? "" : "sudo ", file);
     return true;
 }
+/* `terminal --app=NAME` (the desktop's menu entry for a command-line
+ * app): the command its own app.conf names (`terminal = ...`, appconf.h),
+ * read here again rather than taken from whoever started us, so only
+ * what the installed app says is ever typed. False if it isn't one. */
+static bool installed_app_command(const char *name)
+{
+    if (!appconf_name_ok(name))
+        return false;
+    char path[GRID_PATH_MAX];
+    snprintf(path, sizeof path, "/InstalledApps/%s/app.conf", name);
+    static char text[APPCONF_MAX + 1];
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    long n = file_read(h, text, sizeof text);
+    handle_close(h);
+    struct appconf conf;
+    if (n < 0 || (size_t)n > APPCONF_MAX ||
+        appconf_parse(text, (size_t)n, &conf, NULL, 0) < 0 ||
+        strcmp(conf.name, name) != 0 || conf.terminal[0] == '\0')
+        return false;
+    snprintf(start_command, sizeof start_command, "run %s\n", conf.terminal);
+    return true;
+}
+
 static uint64_t last_search_ms;
 
 /* ------------------------------------------------------------ helpers -- */
@@ -1278,9 +1304,14 @@ int main(int argc, char **argv)
             printf("terminal: '%s' is not a package's path (/.../NAME.kapp)\n", argv[2]);
             return 2;
         }
+    } else if (argc == 2 && strncmp(argv[1], "--app=", 6) == 0) {
+        if (!installed_app_command(argv[1] + 6)) {
+            printf("terminal: '%s' is not an installed command-line app\n", argv[1] + 6);
+            return 2;
+        }
     } else if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
-        printf("usage: terminal [FOLDER] | --install FILE.kapp | --selftest | --bench | "
-               "--flood [LINES]\n");
+        printf("usage: terminal [FOLDER] | --install FILE.kapp | --app=NAME | --selftest | "
+               "--bench | --flood [LINES]\n");
         return 2;
     } else if (argc == 2) {
         strlcpy(start_folder, argv[1], sizeof start_folder);

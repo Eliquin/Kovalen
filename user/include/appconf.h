@@ -14,6 +14,13 @@
  *   title       = Hello Window       what menus show (optional; the name)
  *   icon        = icon.png           (optional) a .bmp or .png in the folder
  *   description = Says hello in a window      (optional, <= 200 bytes)
+ *   terminal    = tcc -v             (optional) a command-line program:
+ *                                    menus open it in the Terminal, which
+ *                                    types `run` and this line. Its first
+ *                                    word is the app's name; then only
+ *                                    A-Z a-z 0-9 space . _ - = / : , +
+ *                                    (<= 64 bytes, nothing the shell or
+ *                                    a quote could read differently)
  *
  * The look of the settings files (settings.h: `key = value`, a value may
  * be in double quotes with \" and \\), but STRICT, as the list of
@@ -40,6 +47,7 @@
 #define APPCONF_TITLE_MAX    48
 #define APPCONF_ICON_MAX     127
 #define APPCONF_DESC_MAX     200
+#define APPCONF_TERMINAL_MAX 64
 
 struct appconf {
     char name[APPCONF_NAME_MAX + 1];
@@ -48,6 +56,7 @@ struct appconf {
     char title[APPCONF_TITLE_MAX + 1];          /* the name if not given */
     char icon[APPCONF_ICON_MAX + 1];            /* "" if none            */
     char description[APPCONF_DESC_MAX + 1];
+    char terminal[APPCONF_TERMINAL_MAX + 1];    /* "" if a window app */
 };
 
 /* 0, or -1 with `why` (may be NULL) saying which line and why. */

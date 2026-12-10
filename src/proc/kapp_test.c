@@ -181,7 +181,7 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
     /* Every hostile package is refused, and writes nothing. */
     static const char *const bad[] = {
         "slip", "absolute", "backslash", "link", "noconf", "conf", "noprogram", "badname",
-        "sysname", "twice", "bomb", "crc", "tar",
+        "sysname", "terminal", "terminalname", "twice", "bomb", "crc", "tar",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         char path[FILE_PATH_MAX];
@@ -433,6 +433,12 @@ KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
     KCHECK(said("installed"));
     KCHECK_EQ(vfs_stat(APPS "/tcc/include/stdio.h", &info), 0);
     KCHECK_EQ(vfs_stat(APPS "/tcc/lib/libc.a", &info), 0);
+    /* Its app.conf says it is a command-line app (terminal = tcc -v, which
+     * install checked): menus open it as `terminal --app=tcc`. A name
+     * that is no such app opens nothing. */
+    KCHECK_RUN(RUN(CRED_USER, "terminal", "--app=nosuch"), 2);
+    KCHECK(said("not an installed command-line app"));
+    KCHECK_RUN(RUN(CRED_USER, "terminal", "--app=../tcc"), 2);
 
     KCHECK(put_file("/tmp/kttcc-main.c", tcc_main_c, sizeof tcc_main_c - 1));
     KCHECK(put_file("/tmp/kttcc-util.c", tcc_util_c, sizeof tcc_util_c - 1));

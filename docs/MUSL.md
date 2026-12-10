@@ -740,6 +740,11 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   the execution policy allows programs - root compiles into a folder
   root allowed with `security allow` - and `tcc -run` cannot work, by
   design, since it needs memory both writable and executable.
+  Its `app.conf` has `terminal = tcc -v`: TinyCC has no window, so the
+  Start menu opens it in the Terminal (`terminal --app=tcc`), which reads
+  that line from the installed app.conf and types `run tcc -v`. As every
+  program in Kovalen's shell, it is started with `run`:
+  `run tcc hello.c -o hello`.
 * Benchmarks of musl against `user/lib` (section 8.2).
 * A host fuzzer of the layer's conversions (section 8).
 * Crash resilience: a musl program that faults takes down only itself

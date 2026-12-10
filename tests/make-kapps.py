@@ -90,6 +90,12 @@ def main():
         "badname": [("app.conf", conf(name="Hello Window"), 0o100644)] + app()[1:],
         "sysname": [("app.conf", conf(name="hello", program="hello-window"), 0o100644)]
                    + app()[1:],
+        # terminal = ...: typed into a shell, so nothing the shell reads
+        # specially, and only the app's own program.
+        "terminal": [("app.conf", conf(extra="terminal = hello-window; reboot\n"),
+                      0o100644)] + app()[1:],
+        "terminalname": [("app.conf", conf(extra="terminal = reboot\n"), 0o100644)]
+                        + app()[1:],
         # The same name twice: which one would be installed?
         "twice": app() + [("message.txt", b"the other one\n", 0o100644)],
         # A zip bomb: 24 MiB of zeros, deflated more than 1000 to 1.
