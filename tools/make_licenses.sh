@@ -23,7 +23,11 @@
 #   Lua              the notice at the end of src/lua.h (Lua's tarball
 #                    has no licence file; its readme.html points there)
 #   SQLite           the public-domain blessing at the top of sqlite3.c
-#   Limine           LICENSE of the binary release (limine/, cloned by make)
+#   FFmpeg           user/musl/ffmpeg-SOURCE.txt.in (the exact source, how
+#                    to relink: the LGPL's ask), then LICENSE.md and
+#                    COPYING.LGPLv2.1 from the release tarball
+#   dav1d            COPYING in the release tarball
+#   Limine          LICENSE of the binary release (limine/, cloned by make)
 #   shim             Debian's copyright file from the shim-signed package
 #                    (tools/fetch_shim.sh puts it in shim/, SHA-256 checked)
 #   ACPICA, miniz    the LICENSE files kept in the tree with their sources
@@ -57,7 +61,7 @@ SHIM_DIR="${SHIM_DIR:-shim}"
 FIRMWARE_DIR="${FIRMWARE_DIR:-firmware}"
 EXTERNAL_DIR="${EXTERNAL_DIR:-external}"
 LIMINE_VERSION="${LIMINE_VERSION:-$(sed -n 's/^LIMINE_VERSION := *//p' GNUmakefile)}"
-MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3}"
+MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 avtest}"
 WHERE="/res/licenses"
 
 # A variable's value in a fetch script: NAME="value".
@@ -86,6 +90,10 @@ ZLIB_SHA="$(script_value fetch_zlib.sh SHA256)"
 SQLITE_NUMBER="$(script_value fetch_sqlite.sh VERSION)"
 SQLITE_SHA="$(script_value fetch_sqlite.sh SHA256)"
 TCC_COMMIT="$(script_value fetch_tcc.sh COMMIT)"
+FFMPEG_VERSION="$(script_value fetch_ffmpeg.sh VERSION)"
+FFMPEG_SHA="$(script_value fetch_ffmpeg.sh SHA256)"
+DAV1D_VERSION="$(script_value fetch_dav1d.sh VERSION)"
+DAV1D_SHA="$(script_value fetch_dav1d.sh SHA256)"
 ACPICA_TAG="$(script_value fetch_acpica.sh TAG)"
 MINIZ_TAG="$(script_value fetch_miniz.sh TAG)"
 FIRMWARE_TAG="$(script_value fetch_firmware.sh TAG)"
@@ -101,6 +109,11 @@ need "$MUSL_TAR" "tools/fetch_musl.sh fetches it"
 need "$LUA_TAR" "tools/fetch_lua.sh fetches it"
 need "$ZLIB_TAR" "tools/fetch_zlib.sh fetches it"
 need "$SQLITE_TAR" "tools/fetch_sqlite.sh fetches it"
+FFMPEG_TAR="$EXTERNAL_DIR/ffmpeg-$FFMPEG_VERSION.tar.xz"
+DAV1D_TAR="$EXTERNAL_DIR/dav1d-$DAV1D_VERSION.tar.xz"
+need "$FFMPEG_TAR" "tools/fetch_ffmpeg.sh fetches it"
+need "$DAV1D_TAR" "tools/fetch_dav1d.sh fetches it"
+need user/musl/ffmpeg-SOURCE.txt.in "in the tree"
 need "$LIMINE_DIR/LICENSE" "make clones Limine"
 need "$SHIM_DIR/copyright" "tools/fetch_shim.sh fetches it"
 need src/drivers/acpica/LICENSE.BSD-3-Clause "in the tree"
@@ -242,6 +255,28 @@ component sqlite "SQLite" "$SQLITE_VERSION" "Public domain" \
     "/bin/sqlite3 (SQLite's own shell, shell.c and sqlite3.c), built unchanged with musl" \
     "https://sqlite.org/2026/sqlite-autoconf-$SQLITE_NUMBER.tar.gz, SHA-256 $SQLITE_SHA (tools/fetch_sqlite.sh)" \
     < "$work/sqlite.in"
+
+# FFmpeg (LGPL 2.1+, linked statically into avtest): first the source note
+# (user/musl/ffmpeg-SOURCE.txt.in: the exact release, its SHA-256, built
+# unchanged, how to relink), then FFmpeg's LICENSE.md and the LGPL 2.1.
+{
+    sed -e "s/@FFMPEG_VERSION@/$FFMPEG_VERSION/g" -e "s/@FFMPEG_SHA256@/$FFMPEG_SHA/g" \
+        -e "s/@DAV1D_VERSION@/$DAV1D_VERSION/g" -e "s/@DAV1D_SHA256@/$DAV1D_SHA/g" \
+        user/musl/ffmpeg-SOURCE.txt.in
+    printf '\n%s\n\n' "----------------------------------------------------------------------"
+    tar -xJOf "$FFMPEG_TAR" "ffmpeg-$FFMPEG_VERSION/LICENSE.md"
+    printf '\n%s\n\n' "----------------------------------------------------------------------"
+    tar -xJOf "$FFMPEG_TAR" "ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1"
+} > "$work/ffmpeg.in"
+component ffmpeg "FFmpeg" "$FFMPEG_VERSION" "LGPL 2.1 or later" \
+    "/bin/avtest: libavformat, libavcodec, libswscale, libswresample and libavutil, built unchanged with musl and linked statically" \
+    "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz, SHA-256 $FFMPEG_SHA (tools/fetch_ffmpeg.sh)" \
+    < "$work/ffmpeg.in"
+tar -xJOf "$DAV1D_TAR" "dav1d-$DAV1D_VERSION/COPYING" > "$work/dav1d.in"
+component dav1d "dav1d" "$DAV1D_VERSION" "BSD-2-Clause" \
+    "/bin/avtest: the AV1 decoder FFmpeg uses (libdav1d), built unchanged with musl" \
+    "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D_VERSION/dav1d-$DAV1D_VERSION.tar.xz, SHA-256 $DAV1D_SHA (tools/fetch_dav1d.sh)" \
+    < "$work/dav1d.in"
 
 # --- firmware ------------------------------------------------------------------
 if [ "$WITH_FIRMWARE" = 1 ]; then

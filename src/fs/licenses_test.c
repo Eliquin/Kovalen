@@ -23,7 +23,7 @@
 /* Every part the stick carries (and TinyCC, whose text is in its app). */
 static const char *const parts[] = {
     "Limine", "shim and MokManager", "ACPICA", "font8x8", "Inter", "JetBrains Mono",
-    "miniz", "musl", "Lua", "zlib", "SQLite", "TinyCC",
+    "miniz", "musl", "Lua", "zlib", "SQLite", "FFmpeg", "dav1d", "TinyCC",
 };
 
 /* The value of the line "key: value" that follows `from` in the index
