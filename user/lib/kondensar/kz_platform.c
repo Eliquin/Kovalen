@@ -150,11 +150,26 @@ int kzp_rename(const char *from, const char *to, char *stranded, size_t size, ch
 }
 
 /* The volume's cached data written: -EIO if it didn't all reach the disk.
- * A whole-volume sync (Kovalen has no per-file one yet), so Kondensar
- * calls it once per archive written and once per extraction. */
+ * A whole-volume sync, so Kondensar calls it once per archive written and
+ * once per extraction; extraction syncs each file with kzp_file_sync. */
 int kzp_sync(const char *path)
 {
     return fs_sync_path(path);
+}
+
+int kzp_file_sync(int handle)
+{
+    return file_sync(handle);
+}
+
+int kzp_sync_folder(const char *path)
+{
+    int h = file_open(path, FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return h;
+    int err = file_sync(h);
+    handle_close(h);
+    return err;
 }
 
 int kzp_chmod(const char *path, uint32_t mode)

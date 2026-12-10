@@ -214,6 +214,12 @@ static inline int file_truncate(int handle, uint64_t size)
 { return (int)syscall2(SYS_FILE_TRUNCATE, (uint64_t)handle, size); }
 static inline int file_fstat(int handle, struct file_info *out)
 { return (int)syscall2(SYS_FILE_FSTAT, (uint64_t)handle, out); }
+/* fsync: this one file's (or folder's) data and what describes it on
+ * the disk before it returns - not the whole volume's (fs_sync_path).
+ * -EIO when it did not all reach the disk. What a saver calls before it
+ * renames a new file over an old one. */
+static inline int file_sync(int handle)
+{ return (int)syscall1(SYS_FILE_SYNC, (uint64_t)handle); }
 /* The next entry of a directory opened with FILE_READ | FILE_DIRECTORY:
  * 1 (filled in), 0 at the end, or an error. */
 static inline int dir_read(int handle, struct file_entry *out)

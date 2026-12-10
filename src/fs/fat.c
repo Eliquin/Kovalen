@@ -2378,6 +2378,21 @@ static int fat_sync(struct filesystem *fs)
     return err < 0 ? err : err2 < 0 ? err2 : err3;
 }
 
+/* fsync (struct fs_ops): a file's directory entry is rewritten in the
+ * block cache at every write (finish_write), so what it needs on the disk
+ * is the FAT sector kept in memory (the window) and the cache. FSInfo's
+ * free count is only a hint (a check recounts it): left for the volume's
+ * next sync, so a file's sync costs no extra sector. */
+static int fat_fsync(struct vfs_file *file)
+{
+    struct fat_volume *v = volume_of(file->fs);
+    if (v->read_only)
+        return 0;
+    int err = window_flush(v);
+    int err2 = block_sync(v->dev);
+    return err < 0 ? err : err2;
+}
+
 /* The file system's own name (fs_info.type). */
 static const char *fat_type_name(const struct fat_volume *v)
 {
@@ -2453,7 +2468,7 @@ static const struct fs_ops fat_ops = {
     .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
     .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
-    .rename = fat_rename, .sync = fat_sync, .statfs = fat_statfs, .unmount = fat_unmount,
+    .rename = fat_rename, .sync = fat_sync, .fsync = fat_fsync, .statfs = fat_statfs, .unmount = fat_unmount,
     .chmod = fat_chmod,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
 

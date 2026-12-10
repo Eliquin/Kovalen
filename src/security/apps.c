@@ -68,6 +68,7 @@ static bool list_damaged;                      /* the list was refused     */
 static int cut_point;
 static char refused_name[APPS_NAME_MAX + 1];
 static char refused_why[160];
+static void cache_drop(const char *name);
 
 void apps_test_cut(int point)
 {
@@ -142,6 +143,8 @@ struct item {
     char    *path;                  /* relative to the app's folder         */
     uint32_t type;
     uint64_t size;
+    struct vfs_stamp stamp;         /* at its first look (see THE VERDICT
+                                     * CACHE below), if w->stamped         */
 };
 
 struct walk {
@@ -151,10 +154,36 @@ struct walk {
     uint64_t     bytes;
     bool         fix;               /* commit: make everything root's       */
     const char  *program;           /* commit: the one file made 0555       */
+    /* A check (not commit) takes every item's change stamp before it
+     * looks at it; `stamped` stays true while all could be taken. */
+    bool         stamped;
+    struct vfs_stamp root_stamp;
     char         why[128];
 };
 
-static int add_item(struct walk *w, const char *rel, uint32_t type, uint64_t size)
+/* The first look at `path` (a file or folder, never a link): its change
+ * stamp, then what it is (owner, mode, size, links) through the same open
+ * - so whatever is judged of it is no older than the stamp. False if the
+ * file system has no stamps or it changed kind meanwhile: *info is then
+ * left as it was (the caller's lstat). */
+static bool first_look(const char *path, bool dir, struct vfs_stamp *stamp,
+                       struct file_info *info)
+{
+    struct vfs_file *file;
+    unsigned flags = FILE_READ | FILE_NOFOLLOW | (dir ? FILE_DIRECTORY : 0);
+    if (vfs_open(path, flags, &file) < 0)
+        return false;
+    struct file_info now;
+    bool ok = vfs_file_stamp(file, stamp) == 0 && vfs_fstat(file, &now) == 0 &&
+              now.type == info->type;
+    vfs_close(file);
+    if (ok)
+        *info = now;
+    return ok;
+}
+
+static int add_item(struct walk *w, const char *rel, uint32_t type, uint64_t size,
+                    const struct vfs_stamp *stamp)
 {
     if (w->count == APPS_FILES_MAX) {
         ksnprintf(w->why, sizeof w->why, "more than %u files", APPS_FILES_MAX);
@@ -176,7 +205,7 @@ static int add_item(struct walk *w, const char *rel, uint32_t type, uint64_t siz
     if (copy == NULL)
         return -ENOMEM;
     memcpy(copy, rel, n);
-    w->items[w->count++] = (struct item){ copy, type, size };
+    w->items[w->count++] = (struct item){ copy, type, size, *stamp };
     return 0;
 }
 
@@ -207,6 +236,9 @@ static int walk_dir(struct walk *w, const char *rel, int depth)
                      : (strlcpy(dir_path, w->root, FILE_PATH_MAX), 0);
     if (err == 0)
         err = vfs_open(dir_path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
+    /* (This folder's stamp was taken at its first look, before its
+     * entries are read here: by its parent, or manifest_hash for the
+     * app's folder.) */
     while (err == 0) {
         int r = vfs_readdir(dir, entry);
         if (r <= 0) {
@@ -234,6 +266,9 @@ static int walk_dir(struct walk *w, const char *rel, int depth)
             err = -EINVAL;
             break;
         }
+        struct vfs_stamp stamp = { 0, 0, 0 };
+        if (w->stamped && !first_look(child_abs, info.type == FILE_TYPE_DIR, &stamp, &info))
+            w->stamped = false;
         if (info.type == FILE_TYPE_FILE && info.links > 1) {
             ksnprintf(w->why, sizeof w->why, "%s has another name (a hard link)", child_rel);
             err = -EINVAL;
@@ -259,7 +294,7 @@ static int walk_dir(struct walk *w, const char *rel, int depth)
                 break;
             }
         }
-        if ((err = add_item(w, child_rel, info.type, info.size)) < 0)
+        if ((err = add_item(w, child_rel, info.type, info.size, &stamp)) < 0)
             break;
         if (info.type == FILE_TYPE_DIR && (err = walk_dir(w, child_rel, depth + 1)) < 0)
             break;
@@ -338,16 +373,22 @@ static void hex64(const uint8_t *bytes, char *out)
  * `image`: the program's open file, and `program` its path inside the
  * folder - its bytes are hashed through that open file, which must be
  * the file at that path. With `fix`, everything is made root's first
- * (commit). Fills `why` on refusal.
+ * (commit). Fills `why` on refusal. `walk_out` (a check): every item's
+ * change stamp is taken at its first look, and the walk handed back
+ * there (walk_free it) if all could be - for the verdict cache.
  */
 static int manifest_hash(const char *root, const char *program, struct vfs_file *image,
-                         bool fix, uint8_t out[64], bool *has_program, char *why, size_t why_size)
+                         bool fix, uint8_t out[64], bool *has_program, char *why, size_t why_size,
+                         struct walk *walk_out)
 {
-    struct walk w = { .root = root, .fix = fix, .program = program };
+    struct walk w = { .root = root, .fix = fix, .program = program,
+                      .stamped = walk_out != NULL && !fix };
     struct file_info info;
     int err = vfs_lstat(root, &info);
     if (err == 0 && info.type != FILE_TYPE_DIR)
         err = -ENOTDIR;
+    if (err == 0 && w.stamped && !first_look(root, true, &w.root_stamp, &info))
+        w.stamped = false;
     if (err == 0 && !fix && (info.uid != UID_ROOT || (info.mode & 022) != 0)) {
         ksnprintf(w.why, sizeof w.why, "its folder is not root's read-only folder");
         err = -EINVAL;
@@ -415,6 +456,10 @@ static int manifest_hash(const char *root, const char *program, struct vfs_file 
     }
     kfree(line);
     kfree(path);
+    if (err == 0 && w.stamped && walk_out != NULL) {
+        *walk_out = w;                  /* the caller frees it */
+        return 0;
+    }
     walk_free(&w);
     return err;
 }
@@ -564,6 +609,7 @@ static void recover(void)
 void apps_load_store(void)
 {
     mutex_lock(&apps_mutex);
+    cache_drop(NULL);
     table_count = 0;
     list_damaged = false;
     if (apps_fs == NULL || !store_is_ours()) {
@@ -602,6 +648,7 @@ void apps_load_store(void)
 void apps_attach(struct filesystem *fs, const char *dir)
 {
     mutex_lock(&apps_mutex);
+    cache_drop(NULL);
     apps_fs = fs;
     strlcpy(apps_dir, dir, sizeof apps_dir);
     table_count = 0;
@@ -611,10 +658,253 @@ void apps_attach(struct filesystem *fs, const char *dir)
 void apps_detach(void)
 {
     mutex_lock(&apps_mutex);
+    cache_drop(NULL);
     apps_fs = NULL;
     apps_dir[0] = '\0';
     table_count = 0;
     mutex_unlock(&apps_mutex);
+}
+
+/* ------------------------------------------------- the verdict cache -- */
+
+/*
+ * THE VERDICT CACHE (debt K223). Hashing a whole app at every start takes
+ * seconds for a big one on a USB stick. So a "yes" is kept, per app,
+ * with the change stamp (fs/vfs.h, struct vfs_stamp) of everything that
+ * went into it: the app's folder and every folder and file in it, each
+ * taken BEFORE anything of that item was looked at or read (first_look).
+ * It is kept only if, after the hash, every stamp still holds - nothing
+ * changed while the app was read. The next start of the same install
+ * (the same NAME, GEN, program and hash on the list) opens every one of
+ * those paths again, never following a link, and the "yes" stands only
+ * if each is the same file (identity) with the same change count, on the
+ * same mount of the same file system (serial), the program is the very
+ * file being started, and no file of the app is open for writing (a
+ * shared mapping changes the page cache before the file). Anything else:
+ * the cached "yes" goes and the whole app is hashed, as before. A "no" is
+ * never kept.
+ *
+ * Why that is the same verdict: every change to a file - its bytes, size,
+ * owner, mode, link count - counts up its change count, and every change
+ * to a folder's entries (a name added, removed or renamed: a file swapped
+ * for another, a link put in) counts up the folder's. The count belongs
+ * to the FILE, not to a path, so a change made through another name - a
+ * hard link (which also changes the link count the rule refuses), a
+ * symbolic link, a bind mount, the file system's own mount path - is the
+ * same change. A file system mounted over a folder of the app answers
+ * with another serial. Size and time are not used at all: an edit that
+ * keeps both is still a change. What the stamps can't see is a write that
+ * bypasses the driver: the volume changed in another computer (that
+ * needs an unmount, and a new mount has another serial), a check or
+ * repair (vfs_with_filesystem: another serial), raw writes to a mounted
+ * disk (the disk tools refuse a disk in use; programs have no raw
+ * device), or a disk that answers reads dishonestly - which the hash at
+ * every start could not stop either, as the loader reads pages after it.
+ * Only file systems that keep counts take part (ext4: its i_version,
+ * counted at every inode store; the RAM file system); FAT, exFAT and NTFS
+ * have none, and apps live only on the ext4 homes volume anyway.
+ *
+ * Dropped: all of it at an attach, a detach or a reload of the list; an
+ * app's at its install, update or uninstall; the least recently used
+ * when the cache would grow past CACHE_BUDGET bytes.
+ */
+#define CACHE_BUDGET (1u << 20)
+
+struct cached_item {
+    uint32_t path;                  /* offset in names ("" = the folder)    */
+    bool     dir;
+    struct vfs_stamp stamp;
+};
+
+struct cached_app {
+    bool     used;
+    char     name[APPS_NAME_MAX + 1];
+    char     gen[APPS_GEN_DIGITS + 1];
+    char     program[APPS_PROGRAM_MAX + 1];
+    uint8_t  hash[64];
+    struct filesystem *fs;
+    struct cached_item *items;
+    size_t   count;
+    char    *names;
+    size_t   bytes;
+    uint64_t last_used;
+};
+
+static struct cached_app cache[APPS_MAX];      /* all under apps_mutex     */
+static size_t cache_bytes;
+static uint64_t cache_clock;
+static uint64_t hashes_done;                    /* apps_test_hashes         */
+
+static void cache_free(struct cached_app *c)
+{
+    if (!c->used)
+        return;
+    cache_bytes -= c->bytes;
+    kfree(c->items);
+    kfree(c->names);
+    memset(c, 0, sizeof *c);
+}
+
+/* apps_mutex held: forget NAME's verdict (NULL: every one). */
+static void cache_drop(const char *name)
+{
+    for (size_t i = 0; i < APPS_MAX; i++)
+        if (cache[i].used && (name == NULL || strcmp(cache[i].name, name) == 0))
+            cache_free(&cache[i]);
+}
+
+static void cache_discard(struct cached_app *c)
+{
+    kfree(c->items);
+    kfree(c->names);
+    kfree(c);
+}
+
+/* A new entry from a check's walk (every item stamped), not kept yet. */
+static struct cached_app *cache_build(const struct walk *w, const struct app_entry *e,
+                                      struct filesystem *fs)
+{
+    size_t names = 1;
+    for (size_t i = 0; i < w->count; i++)
+        names += strlen(w->items[i].path) + 1;
+    size_t count = w->count + 1;
+    size_t bytes = names + count * sizeof(struct cached_item);
+    if (bytes > CACHE_BUDGET)
+        return NULL;                    /* an app this big is hashed each time */
+    struct cached_app *c = kzalloc(sizeof *c);
+    if (c == NULL)
+        return NULL;
+    c->items = kmalloc(count * sizeof *c->items);
+    c->names = kmalloc(names);
+    if (c->items == NULL || c->names == NULL) {
+        cache_discard(c);
+        return NULL;
+    }
+    strlcpy(c->name, e->name, sizeof c->name);
+    strlcpy(c->gen, e->gen, sizeof c->gen);
+    strlcpy(c->program, e->program, sizeof c->program);
+    memcpy(c->hash, e->hash, 64);
+    c->fs = fs;
+    c->count = count;
+    c->bytes = bytes;
+    c->names[0] = '\0';
+    c->items[0] = (struct cached_item){ 0, true, w->root_stamp };
+    size_t at = 1;
+    for (size_t i = 0; i < w->count; i++) {
+        size_t n = strlen(w->items[i].path) + 1;
+        memcpy(c->names + at, w->items[i].path, n);
+        c->items[i + 1] = (struct cached_item){ (uint32_t)at, w->items[i].type == FILE_TYPE_DIR,
+                                                w->items[i].stamp };
+        at += n;
+    }
+    return c;
+}
+
+/* As the kernel: is every item of `c` (the app in folder `root`) still
+ * the file it was, unchanged, none open for writing - and its program the
+ * open file `image`? */
+static bool cache_still_true(const struct cached_app *c, const char *root,
+                             struct vfs_file *image)
+{
+    char *path = kmalloc(FILE_PATH_MAX);
+    bool same = path != NULL && c->count > 0;
+    for (size_t i = 0; same && i < c->count; i++) {
+        const struct cached_item *it = &c->items[i];
+        const char *rel = c->names + it->path;
+        if (rel[0] == '\0')
+            strlcpy(path, root, FILE_PATH_MAX);
+        else if (join(path, root, rel) < 0)
+            same = false;
+        struct vfs_file *file;
+        unsigned flags = FILE_READ | FILE_NOFOLLOW | (it->dir ? FILE_DIRECTORY : 0);
+        if (!same || vfs_open(path, flags, &file) < 0) {
+            same = false;
+            break;
+        }
+        struct vfs_stamp now;
+        same = vfs_file_stamp(file, &now) == 0 && now.serial == it->stamp.serial &&
+               now.identity == it->stamp.identity && now.changes == it->stamp.changes &&
+               (file->type == FILE_TYPE_DIR) == it->dir && !vfs_file_has_writers(file);
+        if (same && !it->dir && strcmp(rel, c->program) == 0)
+            same = file->fs == image->fs && vfs_file_identity(file) == vfs_file_identity(image);
+        vfs_close(file);
+    }
+    kfree(path);
+    return same;
+}
+
+/* apps_mutex held: the cached "yes" for the install `e` (its folder
+ * `root`), if there is one and it still holds; one that doesn't goes. */
+static bool cache_says_yes(const struct app_entry *e, const char *root, struct vfs_file *image)
+{
+    for (size_t i = 0; i < APPS_MAX; i++) {
+        struct cached_app *c = &cache[i];
+        if (!c->used || strcmp(c->name, e->name) != 0)
+            continue;
+        bool yes = c->fs == apps_fs && c->fs == image->fs && strcmp(c->gen, e->gen) == 0 &&
+                   strcmp(c->program, e->program) == 0 && memcmp(c->hash, e->hash, 64) == 0;
+        if (yes) {
+            struct cred saved = cred_begin_system_work();
+            yes = cache_still_true(c, root, image);
+            cred_end_system_work(saved);
+        }
+        if (!yes) {
+            cache_free(c);
+            return false;
+        }
+        c->last_used = ++cache_clock;
+        return true;
+    }
+    return false;
+}
+
+/* apps_mutex held: keep `fresh` (taken over) if its install is still the
+ * one on the list and every stamp still holds. */
+static void cache_keep(struct cached_app *fresh, const char *root, struct vfs_file *image)
+{
+    long at = find(table, table_count, fresh->name);
+    bool keep = apps_fs != NULL && fresh->fs == apps_fs && at >= 0 &&
+                strcmp(table[at].gen, fresh->gen) == 0 &&
+                strcmp(table[at].program, fresh->program) == 0 &&
+                memcmp(table[at].hash, fresh->hash, 64) == 0;
+    if (keep) {
+        struct cred saved = cred_begin_system_work();
+        keep = cache_still_true(fresh, root, image);
+        cred_end_system_work(saved);
+    }
+    if (!keep) {
+        cache_discard(fresh);
+        return;
+    }
+    cache_drop(fresh->name);
+    while (cache_bytes + fresh->bytes > CACHE_BUDGET) {
+        struct cached_app *oldest = NULL;
+        for (size_t i = 0; i < APPS_MAX; i++)
+            if (cache[i].used && (oldest == NULL || cache[i].last_used < oldest->last_used))
+                oldest = &cache[i];
+        if (oldest == NULL)
+            break;
+        cache_free(oldest);
+    }
+    for (size_t i = 0; i < APPS_MAX; i++) {
+        if (!cache[i].used) {
+            cache[i] = *fresh;
+            cache[i].used = true;
+            cache[i].last_used = ++cache_clock;
+            cache_bytes += cache[i].bytes;
+            kfree(fresh);               /* its arrays are the entry's now */
+            return;
+        }
+    }
+    cache_discard(fresh);
+}
+
+uint64_t apps_test_hashes(void)
+{
+    mutex_lock(&apps_mutex);
+    uint64_t n = hashes_done;
+    mutex_unlock(&apps_mutex);
+    return n;
 }
 
 /* ---------------------------------------------------- the hash rule -- */
@@ -685,20 +975,36 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
             ksnprintf(root, FILE_PATH_MAX, "%s/%s", apps_dir, name);
         }
     }
+    /* The same install, unchanged since a check said yes: yes (THE
+     * VERDICT CACHE). */
+    bool cached = err == 0 && cache_says_yes(&e, root, image);
+    if (err == 0 && !cached)
+        hashes_done++;
     mutex_unlock(&apps_mutex);
-    if (err == 0) {
+    if (err == 0 && !cached) {
         uint8_t digest[64];
         bool has_program;
         char detail[128] = "";
+        struct walk walked = { .stamped = false };
         struct cred saved = cred_begin_system_work();
         int r = manifest_hash(root, e.program, image, false, digest, &has_program, detail,
-                              sizeof detail);
+                              sizeof detail, &walked);
         cred_end_system_work(saved);
         if (r < 0 || !has_program || memcmp(digest, e.hash, 64) != 0) {
             ksnprintf(reason, sizeof reason, "%s has changed since it was installed%s%s: "
                       "install it again", name, detail[0] ? ": " : "", detail);
             err = -EUNTRUSTED;
+        } else if (walked.stamped) {
+            /* Kept only if every stamp still holds now, after the hash:
+             * nothing changed while it was being read. */
+            struct cached_app *fresh = cache_build(&walked, &e, image->fs);
+            if (fresh != NULL) {
+                mutex_lock(&apps_mutex);
+                cache_keep(fresh, root, image);
+                mutex_unlock(&apps_mutex);
+            }
         }
+        walk_free(&walked);
     }
     if (err < 0 && name[0] != '\0') {
         mutex_lock(&apps_mutex);
@@ -787,6 +1093,7 @@ int apps_commit(const char *name, const char *staging, const char *program)
         mutex_unlock(&apps_mutex);
         return -ENODEV;
     }
+    cache_drop(name);                   /* an update: hashed again */
     struct cred saved = cred_begin_system_work();
     /* (Only a folder apps_begin made for this NAME is ever deleted.) */
     bool staged = staging_ok(staging, staged_name, gen) && strcmp(staged_name, name) == 0;
@@ -795,7 +1102,8 @@ int apps_commit(const char *name, const char *staging, const char *program)
     bool has_program = false;
     char why[128] = "";
     if (err == 0)
-        err = manifest_hash(staging, program, NULL, true, digest, &has_program, why, sizeof why);
+        err = manifest_hash(staging, program, NULL, true, digest, &has_program, why, sizeof why,
+                            NULL);
     if (err == 0 && !has_program) {
         ksnprintf(why, sizeof why, "its program %s is not there", program);
         err = -ENOENT;
@@ -887,6 +1195,7 @@ int apps_remove(const char *name)
         return -ENOMEM;
     }
     mutex_lock(&apps_mutex);
+    cache_drop(name);
     struct cred saved = cred_begin_system_work();
     int err = apps_fs == NULL || !store_is_ours() ? -ENODEV : 0;
     long at = err == 0 ? find(table, table_count, name) : -1;

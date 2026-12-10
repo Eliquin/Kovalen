@@ -522,8 +522,16 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->open_files = 0;
     fs->users = 0;
     fs->sync_users = 0;
+    fs->serial = 0;
     fs->private_dir = NULL;
     mutex_init(&fs->lock, "filesystem");
+}
+
+/* Mount serials (struct filesystem's serial), never 0, never reused. */
+static uint64_t next_serial(void)
+{
+    static uint64_t last;
+    return __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
 }
 
 int vfs_mount(const char *path, struct filesystem *fs)
@@ -556,6 +564,8 @@ int vfs_mount(const char *path, struct filesystem *fs)
         struct mount *m = &mounts[mount_count++];
         strlcpy(m->path, normal, sizeof m->path);
         m->fs = fs;
+        /* Nobody reaches fs before this: no fs->lock needed. */
+        fs->serial = next_serial();
         m->root[0] = '\0';
         m->bind = false;
     }
@@ -1362,6 +1372,52 @@ int vfs_fstat(struct vfs_file *file, struct file_info *out)
     return err;
 }
 
+int vfs_file_sync(struct vfs_file *file)
+{
+    int result = 0;
+    /* What shared mappings changed first: those pages become ordinary
+     * writes of the file, which the driver's fsync then makes durable. */
+    if (file->type == FILE_TYPE_FILE) {
+        struct page_cache *pc = page_cache_find(file);
+        if (pc != NULL) {
+            if (page_cache_sync(pc) < 0)
+                result = -EIO;
+            page_cache_put(pc);
+        }
+    }
+    struct filesystem *fs = file->fs;
+    if (fs->read_only)
+        return result;
+    mutex_lock(&fs->lock);
+    int err = fs->ops->fsync != NULL ? fs->ops->fsync(file)
+            : fs->ops->sync != NULL  ? fs->ops->sync(fs) : 0;
+    mutex_unlock(&fs->lock);
+    return err < 0 ? -EIO : result;
+}
+
+int vfs_file_stamp(struct vfs_file *file, struct vfs_stamp *out)
+{
+    struct filesystem *fs = file->fs;
+    if (fs->ops->stamp == NULL)
+        return -ENOSYS;
+    mutex_lock(&fs->lock);
+    out->serial = fs->serial;
+    int err = fs->ops->stamp(file, &out->identity, &out->changes);
+    mutex_unlock(&fs->lock);
+    return err;
+}
+
+bool vfs_file_has_writers(struct vfs_file *file)
+{
+    if (file->fs->read_only || file->type != FILE_TYPE_FILE)
+        return false;
+    spin_lock(&write_access_lock);
+    struct write_access *w = write_access_find(file->fs, file->node, false);
+    bool writers = w != NULL && w->count > 0;
+    spin_unlock(&write_access_lock);
+    return writers;
+}
+
 /* --------------------------------------------------------------- names -- */
 
 /* Run one name operation: resolve (following a link as the last part
@@ -1856,6 +1912,9 @@ int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs,
      * idle page caches' (mm/page_cache.h) go first. */
     page_cache_drop_idle(fs, NULL, NULL);
     mutex_lock(&fs->lock);
+    /* A check or repair may change the volume behind its driver's change
+     * counts: every stamp taken before is void (struct vfs_stamp). */
+    fs->serial = next_serial();
     err = fn(fs, arg);
     mutex_unlock(&fs->lock);
     release(fs);

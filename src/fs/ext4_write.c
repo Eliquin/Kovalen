@@ -903,6 +903,10 @@ long ext4_w_write(struct vfs_file *file, uint64_t offset, const void *buffer, si
     int err = file_prepare(v, n);
     if (err < 0)
         return err;
+    /* Bytes may change in place before anything of the inode does: once
+     * a block may have been written, the inode is stored at the end even
+     * if nothing counts as done, so its change count (i_version) says so. */
+    bool touched = offset > n->size;
     if (offset > n->size)
         err = zero_tail(v, n, n->size);
     const uint8_t *data = buffer;
@@ -940,6 +944,7 @@ long ext4_w_write(struct vfs_file *file, uint64_t offset, const void *buffer, si
         uint64_t end = (lblk + want) * bs;
         if (end > offset + size)
             end = offset + size;
+        touched = true;
         err = write_run(v, physical, lblk, want, fresh, offset, data, size);
         if (err == 0 && m.zero && !m.uninit) {
             err = ext4_extent_insert(v, n, (uint32_t)lblk, physical, (uint32_t)want, false);
@@ -956,7 +961,7 @@ long ext4_w_write(struct vfs_file *file, uint64_t offset, const void *buffer, si
         if (offset + done > n->size)
             ext4_inode_set_size(v, n, offset + done);
     }
-    if (done > 0) {
+    if (done > 0 || touched) {
         ext4_inode_touch(v, n, TOUCH_M | TOUCH_C);
         int store = ext4_inode_store(v, n);
         if (store < 0) {

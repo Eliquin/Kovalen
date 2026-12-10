@@ -330,8 +330,8 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_truncate:      return __kv_truncate((const char *)a, b);
 	case SYS_ftruncate:     return __kv_ftruncate(a, b);
 	case SYS_fsync:
-	case SYS_fdatasync:
-	case SYS_syncfs:        return __kv_fsync(a);
+	case SYS_fdatasync:     return __kv_fsync(a);
+	case SYS_syncfs:        return __kv_syncfs(a);
 	case SYS_sync:          KV0(SYS_FS_SYNC); return 0;
 	case SYS_umask:         return __kv_umask(a);
 	case SYS_utimensat:

@@ -74,6 +74,9 @@ struct ram_inode {
     /* Permissions (abi/file.h): kept exactly, as Unix filesystems do. */
     uint32_t          mode;
     uint32_t          uid, gid;
+    /* struct vfs_stamp: a number never given to another inode, and the
+     * last change (both from `sequence`, so they only grow). */
+    uint64_t          identity, changes;
 };
 
 struct ram_node {
@@ -115,6 +118,22 @@ static bool hidden(const struct ramfs *r, const struct ram_node *dir, const stru
         return false;
     struct cred me = cred_current();
     return !cred_is_root(&me) && me.uid != c->inode->uid;
+}
+
+/* Numbers for struct vfs_stamp, shared by every RAM file system (each
+ * has its own lock): an inode's identity, and the moment of each change. */
+static uint64_t sequence;
+
+static uint64_t next_in_sequence(void)
+{
+    return __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
+}
+
+/* The inode changed: its bytes or size, its names or entries, its owner,
+ * mode or link count. */
+static void changed(struct ram_inode *inode)
+{
+    inode->changes = next_in_sequence();
 }
 
 static int64_t now(void)
@@ -230,11 +249,13 @@ static struct ram_node *new_name(const char *name, struct ram_inode *inode,
     list_init(&n->children);
     list_node_init(&n->sibling);
     inode->links++;
+    changed(inode);
     if (inode->type == FILE_TYPE_DIR)
         inode->dir = n;
     if (parent != NULL) {
         attach(parent, n);
         parent->inode->modified = now();
+        changed(parent->inode);
     }
     return n;
 }
@@ -246,6 +267,7 @@ static struct ram_node *new_node(const char *name, uint32_t type, struct ram_nod
     if (inode == NULL)
         return NULL;
     inode->type = type;
+    inode->identity = next_in_sequence();
     inode->created = inode->modified = now();
     struct cred c = cred_current();
     inode->uid = c.uid;
@@ -284,10 +306,13 @@ static void inode_maybe_free(struct ramfs *r, struct ram_inode *inode)
 static void free_node(struct ramfs *r, struct ram_node *n)
 {
     struct ram_inode *inode = n->inode;
-    if (n->parent != NULL && list_node_linked(&n->sibling))
+    if (n->parent != NULL && list_node_linked(&n->sibling)) {
         detach(n);
+        changed(n->parent->inode);
+    }
     KASSERT(inode->links > 0);
     inode->links--;
+    changed(inode);
     if (inode->dir == n)
         inode->dir = NULL;
     kfree(n->table);
@@ -417,6 +442,7 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
         free_pages_from(r, inode, 0);
         inode->size = 0;
         inode->modified = now();
+        changed(inode);
     }
     inode->open_count++;
     file->node = inode;
@@ -510,6 +536,7 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
     if (offset + done > n->size)
         n->size = offset + done;
     n->modified = now();
+    changed(n);
     return (long)done;
 }
 
@@ -531,6 +558,7 @@ static int ramfs_truncate(struct vfs_file *file, uint64_t size)
     }
     n->size = size;                 /* growing just makes a hole */
     n->modified = now();
+    changed(n);
     return 0;
 }
 
@@ -669,9 +697,12 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
         return err;
     detach(n);
     n->parent->inode->modified = now();
+    changed(n->parent->inode);
     strlcpy(n->name, name, sizeof n->name);
     attach(parent, n);              /* a new place: at the end */
     parent->inode->modified = now();
+    changed(parent->inode);
+    changed(n->inode);
     return 0;
 }
 
@@ -696,6 +727,7 @@ static int ramfs_symlink(struct filesystem *fs, const char *path, const char *ta
     }
     n->inode->target = copy;
     n->inode->size = length;
+    changed(n->inode);
     return 0;
 }
 
@@ -739,6 +771,15 @@ static int ramfs_sync(struct filesystem *fs)
     return 0;                       /* nothing to write anywhere */
 }
 
+/* struct vfs_stamp: every change above is counted (changed()). */
+static int ramfs_stamp(struct vfs_file *file, uint64_t *identity, uint64_t *changes)
+{
+    struct ram_inode *inode = file->node;
+    *identity = inode->identity;
+    *changes = inode->changes;
+    return 0;
+}
+
 static int ramfs_statfs(struct filesystem *fs, struct fs_info *out)
 {
     struct pmm_stats stats;
@@ -775,6 +816,7 @@ static int ramfs_chmod(struct filesystem *fs, const char *path, uint32_t mode)
     if (n->inode->type == FILE_TYPE_LINK)
         return -ELOOP;                      /* a link's mode is always 0777 */
     n->inode->mode = mode;
+    changed(n->inode);
     return 0;
 }
 
@@ -786,6 +828,7 @@ static int ramfs_chown(struct filesystem *fs, const char *path, uint32_t uid, ui
         return err;
     n->inode->uid = uid;
     n->inode->gid = gid;
+    changed(n->inode);
     return 0;
 }
 
@@ -797,6 +840,7 @@ static const struct fs_ops ramfs_ops = {
     .statfs = ramfs_statfs, .unmount = ramfs_unmount,
     .chmod = ramfs_chmod, .chown = ramfs_chown,
     .symlink = ramfs_symlink, .readlink = ramfs_readlink, .link = ramfs_link,
+    .stamp = ramfs_stamp,
 };
 
 struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)

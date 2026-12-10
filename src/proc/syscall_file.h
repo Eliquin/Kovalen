@@ -23,6 +23,7 @@ FILE_SYSCALL(sys_file_delete);
 FILE_SYSCALL(sys_dir_delete);
 FILE_SYSCALL(sys_rename);
 FILE_SYSCALL(sys_fs_sync);
+FILE_SYSCALL(sys_file_sync);
 FILE_SYSCALL(sys_fs_info);
 FILE_SYSCALL(sys_chdir);
 FILE_SYSCALL(sys_getcwd);

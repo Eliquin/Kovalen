@@ -1843,6 +1843,20 @@ static int exfat_sync(struct filesystem *fs)
     return exfat_sync_volume(volume_of(fs));
 }
 
+/* fsync (struct fs_ops): a file's entry set, the FAT and the bitmap are
+ * all written through the block cache at each change (node_store, step 2
+ * at the top), so the cache's write-back is the file's sync. VolumeDirty
+ * stays set: clearing it (and setting it again at the next change) would
+ * cost two more synced writes per file, and the volume IS in use. */
+static int exfat_fsync(struct vfs_file *file)
+{
+    struct volume *v = volume_of(file->fs);
+    if (v->read_only)
+        return 0;
+    int err = block_sync(v->dev);
+    return err < 0 ? err : v->write_failed ? -EIO : 0;
+}
+
 /* Free space: count the used bits of the allocation bitmap, once. */
 static void count_free(struct volume *v)
 {
@@ -1911,7 +1925,7 @@ static const struct fs_ops exfat_ops = {
     .truncate = exfat_truncate, .readdir = exfat_readdir, .fstat = exfat_fstat,
     .stat = exfat_stat, .mkdir = exfat_mkdir, .unlink = exfat_unlink, .rmdir = exfat_rmdir,
     .rename = exfat_rename, .chmod = exfat_chmod,   /* no chown: exFAT has no owners */
-    .sync = exfat_sync, .statfs = exfat_statfs, .unmount = exfat_unmount,
+    .sync = exfat_sync, .fsync = exfat_fsync, .statfs = exfat_statfs, .unmount = exfat_unmount,
 };
 
 /* ------------------------------------------------------------ check -- */

@@ -146,6 +146,7 @@ hidden long __kv_fstatfs(long fd, void *out);
 hidden long __kv_ftruncate(long fd, long length);
 hidden long __kv_truncate(const char *path, long length);
 hidden long __kv_fsync(long fd);
+hidden long __kv_syncfs(long fd);
 hidden long __kv_pread(long fd, void *buffer, long size, long offset, int write);
 hidden long __kv_pipe2(int *fds, long flags);
 hidden long __kv_fcntl_lock(long fd, long cmd, void *arg);

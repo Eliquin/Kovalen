@@ -220,6 +220,13 @@ enum syscall_number {
      * reads (struct console_info below) - a C library's isatty, TIOCGWINSZ
      * and termios. */
     SYS_CONSOLE_INFO    = 89, /* (struct console_info *out)               -> 0 */
+    /* fsync: what is cached of one open file or folder - its data, its
+     * size and what describes it on the volume - written to the disk
+     * before it returns (fs/vfs.h, vfs_file_sync), without the whole
+     * volume's sync (SYS_FS_SYNC). Any handle to the file (read or write
+     * open); a pipe or another kind of handle: -EBADF. -EIO when it did
+     * not all reach the disk. A read-only volume: 0. */
+    SYS_FILE_SYNC       = 90, /* (int handle)                             -> 0 */
     SYS_COUNT
 };
 

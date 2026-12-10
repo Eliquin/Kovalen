@@ -136,9 +136,14 @@ int     kzp_chmod(const char *path, uint32_t mode);
 /* Make sure what was written to the file system `path` is on (a file or a
  * folder there) has reached the disk: 0, or an error when it did not all
  * arrive. Kovalen syncs the whole volume (fs_sync_path); called before a
- * new archive takes its name and once at the end of an extraction - not
- * per file. */
+ * new archive takes its name and once at the end of an extraction. */
 int     kzp_sync(const char *path);
+/* fsync: the one open file `handle` (its data and what describes it) on
+ * the disk - Kovalen's file_sync, no whole-volume sync: what extraction
+ * calls for every file before it takes its name. 0 or an error. */
+int     kzp_file_sync(int handle);
+/* The same for a folder: its entries (what a rename changed). */
+int     kzp_sync_folder(const char *path);
 int     kzp_fs_info(const char *path, struct kzp_fs *out);
 /* Folder listing: open, next (1 and a name and type, 0 at the end), close. */
 int     kzp_dir_open(const char *path, int *handle);

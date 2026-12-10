@@ -55,7 +55,10 @@
  * on the list and the app's manifest, computed now - the program's own
  * bytes read through the very open file that will be mapped, with writing
  * to it already denied - has the list's hash. Otherwise -EUNTRUSTED, and
- * the log says "install it again".
+ * the log says "install it again". A "yes" is kept while every file and
+ * folder of the app keeps its change stamp (fs/vfs.h, struct vfs_stamp):
+ * the next start of an unchanged app checks the stamps instead of hashing
+ * it all again (apps.c, THE VERDICT CACHE: why that is the same verdict).
  */
 #ifndef SECURITY_APPS_H
 #define SECURITY_APPS_H
@@ -134,6 +137,9 @@ bool apps_available(void);
  */
 bool apps_in_place(const struct vfs_file *file);
 int  apps_check_image(struct vfs_file *image, char *why, size_t why_size);
+/* Tests: how many times a start hashed a whole app (not answered by the
+ * verdict cache, apps.c). */
+uint64_t apps_test_hashes(void);
 /* The last reason the app NAME was refused, for `run` (false: none). */
 bool apps_refusal(const char *name, char *why, size_t why_size);
 

@@ -39,7 +39,8 @@
  * id that does not exist, and SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
  * (no handler is running) are left out. File locks (SYS_LOCK) wait at
  * most 2 ms: a timeout of 0 would wait for ever behind a lock the
- * fuzzer itself took through another handle.
+ * fuzzer itself took through another handle. SYS_FILE_SYNC is made as it
+ * comes, with any handle: it only writes what is already cached.
  * suspending itself is refused). SYS_MEMORY (shape_memory) may only
  * change a scratch mapping made at the start, or name addresses that
  * are bad anyway (the kernel's, non-canonical, the program's own code,

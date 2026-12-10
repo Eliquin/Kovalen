@@ -862,6 +862,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_LOG]             = sys_log,             /* proc/program_log.c */
     [SYS_POWER_POLICY]    = sys_power_policy,    /* proc/syscall_hwinfo.c */
     [SYS_CONSOLE_INFO]    = sys_console_info,
+    [SYS_FILE_SYNC]       = sys_file_sync,       /* proc/syscall_file.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
