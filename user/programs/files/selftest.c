@@ -339,6 +339,15 @@ static void test_listing(void)
     CHECK(text[0] == '\0', "unknown date");
     format_date(1764770700, text, sizeof text);         /* 2025-12-03 14:05 UTC */
     CHECK(strcmp(text, "2025-12-03 14:05") == 0, "date %s", text);
+
+    /* Watching a folder's time (K315): read at 11 with FAT's time 10, a
+     * change at 11.5 still says 10 - unsure until the seconds are over. */
+    CHECK(!folder_time_unsure(10, 11, 11), "unsure, but still the same second");
+    CHECK(folder_time_unsure(10, 11, 12) && folder_time_unsure(11, 11, 12) &&
+          folder_time_unsure(9, 11, 13), "unsure within FAT's two seconds");
+    CHECK(!folder_time_unsure(8, 11, 13), "older than the two seconds: sure");
+    CHECK(!folder_time_unsure(0, 11, 13), "no time (a FAT root): nothing to go by");
+    CHECK(!folder_time_unsure(20, 11, 13), "a time ahead of the clock isn't read again and again");
 }
 
 /* Stop at the first call: for testing cancellation. */

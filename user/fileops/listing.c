@@ -149,6 +149,15 @@ static bool grow(struct listing *l, size_t name_bytes)
     return true;
 }
 
+/* The coarsest clock of a file system Kovalen writes: FAT's 2 seconds. */
+#define FOLDER_TIME_STEP 2
+
+bool folder_time_unsure(int64_t modified, int64_t read_at, int64_t now)
+{
+    return modified != 0 && modified <= read_at && read_at - modified <= FOLDER_TIME_STEP &&
+           now > read_at;
+}
+
 int listing_load(struct listing *out, const char *path)
 {
     return listing_load_ex(out, path, NULL, NULL);

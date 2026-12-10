@@ -468,12 +468,13 @@ KTEST(desktop_icons_dragged_on_the_wallpaper_stay_there)
     bool other_saved = text_appears(PLACES_CONF, "\"0,1,ktplace-b.txt\"", 1000);
     bool still_there = file_exists(a) && file_exists(b);
 
-    /* A new file, then the second icon moved (0,1) -> (0,2): the folder
-     * is read again after the drop (the 2 s look at the folder's time
-     * can't be relied on here: see K315), and the new icon takes the
-     * first free cell, (0,0), and is saved there. */
+    /* A new file, made by someone else (here, through the VFS): the
+     * desktop's own look at the folder's time every 2 s notices it
+     * (K315: FAT didn't change a folder's time when an entry was made in
+     * it), and the new icon takes the first free cell, (0,0), and is
+     * saved there. Then the second icon moved (0,1) -> (0,2). */
     put_text(c, "c\n");
-    thread_sleep_ms(300);
+    bool new_saved = started && text_appears(PLACES_CONF, "\"0,0,ktplace-c.txt\"", 8000);
     pointer_at(cell_x(0), cell_y(1));
     thread_sleep_ms(100);
     buttons(cell_x(0), cell_y(1), BUTTON_LEFT);
@@ -482,7 +483,7 @@ KTEST(desktop_icons_dragged_on_the_wallpaper_stay_there)
     thread_sleep_ms(300);
     buttons(cell_x(0), cell_y(2), 0);
     bool second_saved = started && text_appears(PLACES_CONF, "\"0,2,ktplace-b.txt\"", 5000);
-    bool new_saved = started && text_appears(PLACES_CONF, "\"0,0,ktplace-c.txt\"", 5000);
+    bool new_stays = started && text_appears(PLACES_CONF, "\"0,0,ktplace-c.txt\"", 1000);
 
     stop_desktop(started ? desktop : NULL);
     vfs_unlink(a);
@@ -505,7 +506,8 @@ KTEST(desktop_icons_dragged_on_the_wallpaper_stay_there)
     KCHECK(dragged_saved);              /* where it was dropped */
     KCHECK(other_saved);                /* every shown icon's cell */
     KCHECK(still_there);                /* a move on the wallpaper, not of the file */
+    KCHECK(new_saved);                  /* noticed by itself; around the placed ones */
     KCHECK(second_saved);               /* one step down */
-    KCHECK(new_saved);                 /* new icons around the placed ones */
+    KCHECK(new_stays);
     KCHECK(!screen_console_detached());
 }

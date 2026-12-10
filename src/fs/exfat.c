@@ -1222,6 +1222,32 @@ static void touch(struct node *n)
 /* -------------------------------------------------- changing a directory -- */
 
 /*
+ * A name was added to, removed from or renamed in the directory that
+ * holds `path`: that directory's "last modified" becomes now, as Windows
+ * does, so that a program looking at a folder's time (the desktop and
+ * Files, every 2 s) sees the change (PLAN.md K315). The root has no
+ * entry and so no time. The change itself is done by then: a failure
+ * here is the volume's (v->write_failed), not the change's, so it is
+ * not returned.
+ */
+static void dir_changed(struct volume *v, const char *path)
+{
+    struct node *copy = kmalloc(sizeof *copy);
+    const char *last;
+    if (copy == NULL)
+        return;
+    if (walk_parent(v, path, copy, &last, NULL) == 0 && !copy->is_root && !copy->damaged) {
+        struct node *dir = node_get(v, copy);
+        if (dir != NULL) {
+            touch(dir);
+            (void)node_store(v, dir);
+            node_put(dir);
+        }
+    }
+    kfree(copy);
+}
+
+/*
  * Make a directory one cluster bigger: zeroed (entry type 0 = "the end"),
  * then attached, then the directory's size in its entry (the root has
  * none: its chain is its size).
@@ -1475,6 +1501,8 @@ static int create(struct volume *v, const char *path, bool dir, struct node *out
         if (err < 0 && dir)
             node_trim(v, &fresh, 0);
     }
+    if (err == 0)
+        dir_changed(v, path);
     kfree(set);
     kfree(f);
     kfree(name);
@@ -1753,6 +1781,8 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
     if (err == 0)
         err = set_delete(v, n);
     if (err == 0)
+        dir_changed(v, path);
+    if (err == 0)
         err = extent_release(v, &n->data, n->clusters, 0);
     kfree(n);
     return err;
@@ -1819,6 +1849,10 @@ static int exfat_rename(struct filesystem *fs, const char *from, const char *to)
     }
     if (err == 0)
         err = set_delete(v, source);
+    if (err == 0) {
+        dir_changed(v, from);
+        dir_changed(v, to);
+    }
     kfree(set);
     kfree(name);
     kfree(f);
@@ -1929,6 +1963,10 @@ static int exfat_replace(struct filesystem *fs, const char *from, const char *to
     }
     if (err == 0)
         err = write_barrier(v);
+    if (err == 0) {
+        dir_changed(v, from);
+        dir_changed(v, to);
+    }
     if (err == 0)                           /* 3 */
         err = extent_release(v, &target->data, target->clusters, 0);
     else
