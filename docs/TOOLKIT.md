@@ -118,7 +118,11 @@ The core is plain C with a small platform layer (window, surface,
 events, clock, clipboard). It is built twice, as Kondensar already is:
 against `user/lib` for Kovalen's own programs, and against musl for
 ported programs and other languages. That is what lets Lua, Rust and C#
-programs - which are musl programs - use the same toolkit.
+programs - which are musl programs - use the same toolkit. The layer
+under it already is: `user/wm`, `user/gfx`, `user/look` and the sound
+and settings parts of `user/lib` build into `libkovalen-musl.a`
+(`make kovalen-musl`, docs/MUSL.md section 3.1); kui's musl build adds
+its own sources to the same pattern.
 
 ## 5. The programming model
 

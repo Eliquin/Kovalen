@@ -379,7 +379,9 @@ understand all of it.
   (`src/abi/audio.h`). A **mixer** in the kernel lets several programs
   play at once: each opens sound streams (any rate from 8 to 48 kHz,
   16-bit or float, mono or stereo) with its own volume, pause, drain and
-  a clock of what has been heard; the panel's sound popup has a slider
+  a clock of what has been heard (`audio_stream_position`, precise to a
+  few milliseconds, for keeping pictures in step with the sound); the
+  panel's sound popup has a slider
   per program. No sound card is fine: the boot logs it and goes on
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
   F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
@@ -678,7 +680,11 @@ understand all of it.
   override), repainting and copying only what changed; programs that
   animate get a **frame callback** once per frame ("your frame reached
   the screen at T, the next is at T'") and draw exactly at the screen's
-  rate - none while minimized or covered. **Super+F** shows frame times,
+  rate - none while minimized or covered. A program that redraws all of
+  its window every frame (a video player, a game) can use **whole
+  frames**: two in its shared buffer, drawn into the hidden one and
+  flipped, with no copy in the program; and a window can go **full
+  screen** (no frame, no panel or taskbar). **Super+F** shows frame times,
   missed frames and pixels per frame in the corner. Other programs can
   read the **window list** (titles, programs, states), follow its changes
   and activate, minimize or politely close windows of their own user
@@ -809,7 +815,7 @@ Read the files in the order the computer runs them:
 | 53 | `user/gfx/bmp.c` | Reading a file format safely: trust nothing, check every size |
 | 54 | `src/abi/display.h`, `src/proc/syscall_display.c`, `user/gfx/damage.c`, `user/gfx/system.c` | Lending the screen to a program; dirty rectangles; Ctrl+Alt+Backspace; the refresh rate from the EDID; copying a frame in one downward sweep |
 | 55 | `src/sched/poll.c`, `src/proc/syscall_wait.c` | Waiting for many things at once (`handle_wait`), without missing any |
-| 56 | `user/wm/protocol.h`, `user/wm/wm.c` | **Windows:** a protocol of messages and shared memory; paced presenting; frame callbacks; the window list; one library for desktop and full screen |
+| 56 | `user/wm/protocol.h`, `user/wm/wm.c` | **Windows:** a protocol of messages and shared memory; paced presenting; frame callbacks; whole frames (flip) and full screen windows; the window list; one library for desktop and full screen |
 | 57 | `user/programs/desktop/desktop.h`, `main.c` | **The window manager:** a server that trusts no one; one wait for everything |
 | 58 | `user/programs/desktop/compose.c`, `windows.c`, `winlist.c` | Compositing from damage on a frame clock (one frame per refresh, precise sleeps, honest about tearing); window frames, dragging, snapping, focus; one window list for the panel, Alt+Tab and other programs, and who may control whose windows |
 | 59 | `user/programs/desktop/layout.c`, `panel.c`, `launcher.c`, `taskbar.c`, `startmenu.c`, `ui.c` | A shell's look, two ways: a top panel and launcher, or glass, a Start menu and thumbnails |

@@ -618,13 +618,38 @@ playback of 1080p video, decoded on the processor; 4K is not a goal yet.
   everywhere.
 - **Threads and clocks in musl** (step 2's must-haves): decoders split
   their work across threads.
-- **A frame path for video** in the window protocol: a shared-memory
-  buffer the window manager shows without copying, double buffered, with
-  "show this frame at time T" tied to the display's refresh.
-- **YUV to RGB conversion and scaling** in `user/gfx` (SSE2 now, AVX2 once
-  the kernel allows it).
-- **An audio clock**: the sound interface reports how much is queued and
-  what is playing now, so pictures can follow the sound.
+- **Kovalen's windows, drawing and sound for musl programs.** ✅ Done
+  (December 2026): `user/wm`, `user/gfx`, `user/look` and `user/lib`'s
+  sound, clipboard, settings and safe-saving files built a second time
+  against musl into `build/musl/kovalen/libkovalen-musl.a`
+  (`make kovalen-musl`; `KOVALEN_MUSL_CFLAGS`/`KOVALEN_MUSL_LIBS` in
+  `user/musl/musl.mk`), with `#ifdef KOVALEN_MUSL` seams in `kovalen.h`
+  for what musl gives itself (docs/MUSL.md section 3.1). `muslwindow`
+  (text, shapes, a text field, keys, mouse, resize, close, a tone) is
+  tested on a real desktop.
+- **A frame path for video** in the window protocol. ✅ Done (December
+  2026): `WM_FLAG_FLIP` windows have two frames in their shared buffer;
+  the program draws into the one not shown and sends `WM_FLIP`, so a
+  frame goes from the decoder's output to the screen without a copy in
+  the program; `wm_window_ready()` says when the other frame is free.
+  Frame callbacks (`WM_EV_FRAME`, already there) say when a frame
+  reached the screen and when the next is composed - that is the pacing;
+  "show this frame at time T" is the player's choice of picture for
+  `next_ns`, not a protocol message. Full screen for a window
+  (`WM_FULLSCREEN`). `muslframes` measures frames per second (K336 for
+  the Legion), KTESTs check the flipped frames on the framebuffer.
+  The desktop still copies twice (window to back buffer, back buffer to
+  framebuffer) and does not wait for the vertical blank (K335).
+- **YUV to RGB conversion and scaling**: not in `user/gfx` after all -
+  FFmpeg's libswscale does it in the player, writing into the window's
+  frame (`AV_PIX_FMT_BGR0`).
+- **An audio clock.** ✅ Done (December 2026): `audio_stream_position()`
+  gives the frames heard at a monotonic time (`AUDIO_STREAM_STATUS`'s
+  played frames at the moment the DMA position was read, carried forward
+  to now); pause holds it, a flush for a seek lands it on what was
+  written; `src/abi/audio.h` "A/V SYNC" explains the timeline. KTEST
+  `musl_audio_clock_follows_the_sound`: rate within 0.01% under QEMU,
+  within about 2.5 ms of the monotonic clock.
 - Later, after musl: dav1d (AV1), the Opus, Vorbis and FLAC decoders, then
   FFmpeg's libavcodec, then a media player app. Decoding by the graphics
   hardware needs a GPU driver and is far off; the processor path doesn't
@@ -1815,6 +1840,8 @@ confirming.
 | K275 | Console modes (K235) left approximate: echo and line editing happen as the program reads, so keys typed ahead show when they are read, not when typed; a Tab erases as one cell; termios's other control characters (VERASE, VINTR, VEOL...) and IXON, IEXTEN (Ctrl+V literal), ECHONL, NOFLSH are accepted but not honoured (TCGETS reports the fixed ones); a background program's TCSETS waits for the foreground instead of a SIGTTOU stop; and a Kovalen program started by a musl program in line mode inherits it and gets edited, echoed lines (its own readline echoes again). See docs/MUSL.md section 4.5 | K235 | accepted |
 | K280 | ~~`signals_give_back_all_kernel_memory` fails now and then with `TEST_SMP=4 TEST_CPU=max`: signaltest's queue check sees SIGCHLD 3 times instead of 2 (2 of 6 runs; also with `lazytlb=off` and the heap's kept blocks switched off, so not K254's doing). Probably a child of an earlier step ending late into the blocked window~~ **Done (December 2026):** a kernel bug, not the test: signaltest waits for every child it starts. `process_exit` made the child a zombie and woke its waiters under the process lock, but sent the parent's SIGCHLD only after letting go of it. On another processor the parent could collect the child, return from the wait, go on to the next step, install the queue check's handler and block SIGCHLD - and only then did the last step's child (`segvtwice`) land its SIGCHLD, a third one. Now `signal_child_ended_locked` queues SIGCHLD in the same hold of the lock, before the state turns zombie (which `process_has_ended` reads without the lock) and before any waiter is woken; the same for the SIGCHLD to process 1 when it adopts children that have already ended. So a returned wait means that child's SIGCHLD is already pending (`abi/signal.h`). New KTEST `a_childs_sigchld_is_sent_before_a_wait_for_it_returns` (`signaltest reaporder 200`: 200 rounds of block, spawn, wait, unblock, with exactly one SIGCHLD expected as the unblock returns): on the old kernel with 4 CPUs it failed 3 of 3 runs (a late SIGCHLD in round 155, 69, 186). Fixed: it and `signals_give_back_all_kernel_memory` passed 10 of 10 each with `TEST_SMP=4 TEST_CPU=max`, and all 14 tests named `signal` (musl's and process 1's among them) passed with it on 1 CPU | K254 testing | done |
 | K281 | ~~ACPI's temporary mappings are made and unmapped each time (`AcpiOsReadMemory`/`WriteMemory` per access, operation regions declared inside methods per call): each unmap is a kernel-half shootdown. Under QEMU they happen only at boot; if `cpus tlb` on the Legion shows `AcpiOsUnmapMemory` callers at idle, keep the last few mappings for reuse as the heap does (K254)~~ **Done (December 2026):** `acpi_os.c` keeps the last 8 mappings ACPICA gave back (each up to 4 pages, 16 in all) and hands one back to a request for exactly the same first physical page, page count and cache type - so an uncached mapping is never reused as cached or the reverse, and device registers stay uncached. When full, the least recently used half is unmapped in one batch; `acpi_os_release_kept_mappings()` unmaps all on demand; boot option `acpikeep=off` keeps none, as before ("MAPPINGS KEPT FOR REUSE"). Only ranges nobody else can get are kept: a mapping that touches free RAM, the bootloader's memory (the page allocator takes it), the kernel or the framebuffer is unmapped at once, as before. The callers of `AcpiOsUnmapMemory` were checked: the table manager (ACPI memory and the BIOS area, never given away), the deactivation of SystemMemory regions and `AcpiOsReadMemory`/`WriteMemory` (wherever the AML or a register block says: hence the check). `acpi` now counts mappings made, reused and unmapped. The test SSDT gets `KTST.MRD4`/`MWR4` (a dword of physical memory through a region declared inside the method). **Under QEMU, 4 CPUs, desktop logged in, System Monitor open, 270 s:** with the plain test SSDT ACPI unmaps only at boot - 39 unmaps before, 0 after (42 mappings made → 7 made and 35 reused; kernel-device invalidations 95 → 56); with a firmware-like SSDT whose battery `_BST` and both `_TMP`s read a register through a region declared inside the method (as laptop firmware does, polled by the kernel), **319 unmaps (about 1 a second; `cpus tlb`: 249 from `AcpiEvSystemMemoryRegionSetup`) and 375 kernel-device invalidations, 361 of them told to other CPUs, before - 0 unmaps and 56 invalidations (all at boot, none ACPI's) after**, 314 mappings reused, no `AcpiOsUnmapMemory` caller left in `cpus tlb`. KTESTs `acpi_methods_run_repeatedly_unmap_a_bounded_number_of_times` (200 rounds of 3 AML methods and an `AcpiOsReadMemory` on the RSDP, the RSDT and the HPET, 4 CPUs: 800 unmaps, 800 invalidations, 2248 shootdown interrupts sent before; 3 made, 797 reused, 0 unmapped, 0 invalidations kept; a page of RAM written and read through AML is still unmapped each time, 2 a round; every reading right, checks a bound of 8 unmaps) and `acpi_kept_mappings_keep_their_cache_type` (the HPET mapped uncached, given back and reused uncached; a request while it is held gets its own; RAM mapped write-back and never kept). **The Legion confirms it at its next boot** (`acpi` for the mappings made, reused and unmapped, `cpus tlb` for any `AcpiOsUnmapMemory` caller left; `acpikeep=off` to compare) | K254 | done |
+| K335 | Video frames still cross the desktop twice: a `WM_FLAG_FLIP` window's frame is copied into the desktop's back buffer, then the changed part to the framebuffer (`SYS_DISPLAY_PRESENT`), 8 MB each at 1080p; and nothing waits for the vertical blank (the GOP framebuffer has no such signal), so a fast-moving picture can tear. A full-screen flip window could be copied straight to the framebuffer (one copy, no back buffer), and page flipping needs a display driver. Do it only if K336's numbers say the two copies are too slow | Desktop, video | open |
+| K336 | The frame speed is measured only under QEMU without KVM (`muslframes`: 43-70 frames/s at 1264x734, 30-34 scaled to 1080p, the emulated copies dominating). Run `muslframes 10` on the Legion at 1920x1080 and record the numbers in docs/MUSL.md 8.2; 60 frames/s with a frame budget left is the goal | Desktop, video | open |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

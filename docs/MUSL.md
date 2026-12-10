@@ -162,9 +162,87 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   (`tools/make_licenses.sh`, PLAN.md K259).
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
-  program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`, `muslbench` - go
-  on the user's stick too, the rest are test-only. Building either ISO
-  therefore needs the tarballs: `make` fetches them once.
+  program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`,
+  `muslbench`, `muslwindow`, `muslframes` - go on the user's stick too,
+  the rest are test-only. Building either ISO therefore needs the
+  tarballs: `make` fetches them once.
+
+### 3.1 Windows, drawing and sound: the bridge
+
+A musl program gets Kovalen's windows, drawing and sound from the same
+sources as native programs, built a second time against musl:
+
+```
+make kovalen-musl    # build/musl/kovalen/libkovalen-musl.a
+```
+
+| Part | What a program gets |
+|---|---|
+| `user/wm` | `wm/wm.h`: windows on the desktop (or the whole screen without one), events, frame callbacks, whole frames (`WM_FLAG_FLIP`), full screen, clipboard, drag and drop |
+| `user/gfx` (+ its fonts) | `gfx/gfx.h`: surfaces, rectangles, text, images, gradients |
+| `user/look` | `look/look.h`, `look/edit.h`: the system's look (colours, frames) and the one-line text field |
+| `user/lib`: `audio.c`, `clipboard.c`, `util.c`, `settings.c`, `settings_format.c`, `safesave.c` | `kovalen.h`'s sound streams (`audio_stream_*`, the clock `audio_stream_position`), the clipboard, `uptime_ms`/`uptime_ns`, `error_name`, settings, safe saving |
+
+How a program uses it (two make variables from `user/musl/musl.mk`):
+
+```
+CC=tools/kovalen-musl-gcc
+$(CC) -O2 $(KOVALEN_MUSL_CFLAGS) -c player.c
+$(CC) -o player player.o $(KOVALEN_MUSL_LIBS)    # (and -lpthread etc. as usual)
+```
+
+`KOVALEN_MUSL_CFLAGS` is `-std=gnu11 -DKOVALEN_MUSL` and the folders
+`src` (the ABI headers), `user/include` (`kovalen.h`) and `user` (`wm/`,
+`gfx/`, `look/`) as `-idirafter`, so musl's headers come first and win
+for every name both define. `-std=gnu11` matters: the sources use GNU C.
+`KOVALEN_MUSL_LIBS` is the library's absolute path and `-lm`. A build
+outside this tree (FFmpeg's player) points at the same files; the
+library has no other dependencies.
+
+The seams are small `#ifdef KOVALEN_MUSL` blocks (also turned on
+automatically when `kovalen.h` sees musl's `<stdint.h>`): `kovalen.h`
+then leaves out what musl already gives - `exit`, `getpid`, `kill`,
+`chdir`/`getcwd`, stdio, `malloc`, `user/lib`'s threads, mutexes and
+futexes, signals and `assert` - and includes musl's headers for them
+instead. Everything Kovalen-only stays: handles, ports, shared memory,
+`audio_stream_*`, `uptime_*`, `handle_wait`. The handles the library
+opens (the desktop's port, the window buffers' shared memory, sound
+streams) are Kovalen handles, not file descriptors; the translation
+layer's fd table lives beside them and never sees them, so they behave
+exactly as in a native program. Use pthreads, not `user/lib`'s
+`thread_*`, for threads: the wm library and the sound calls take no
+locks of their own, so one thread should own the window (another can
+own the sound stream).
+
+Two example programs, both in `MUSL_SHIPPED`:
+* `user/musl/tests/muslwindow.c` - a window with text and shapes
+  (`gfx`, `look`), a text field, keys, the mouse, resizing, closing, and
+  a short tone (`audio_stream_*`); `--clock` measures the sound clock.
+* `user/musl/tests/muslframes.c` - a benchmark of frames per second at
+  any window size, plain and whole-frame (section 8.2).
+
+**For a video player** (the frame path and the clock, in short):
+* Open the window with `WM_FLAG_FLIP | WM_FLAG_RESIZABLE`. The surface
+  (`wm_window_surface`) is shared memory the desktop shows directly:
+  have libswscale write the RGB picture straight into `surface->pixels`
+  with `surface->stride` (bytes are B, G, R, X: `AV_PIX_FMT_BGR0`), then
+  `wm_window_present(w, NULL, 0)`. After a present the surface is the
+  other frame; write into it only when `wm_window_ready(w)` (present
+  says `-EBUSY` otherwise). YUV to RGB is libswscale's job; `user/gfx`
+  has no converter and needs none.
+* Pace on frame callbacks: `wm_window_request_frame(w)`, then on
+  `WM_EVENT_FRAME` show the picture whose time is due at the event's
+  `next_ns` (when the desktop composes the next frame, which goes to
+  the screen at once), measured on
+  the sound clock below. A frame callback comes only while the window
+  can be seen.
+* `wm_window_set_fullscreen(w, true)` for full screen (a resize to the
+  screen's size follows; F11 or Esc back is the player's job).
+* The sound clock: `audio_stream_position(stream, &frames, &now_ns,
+  &status)` gives the frames heard at `now_ns` (`uptime_ns`); the
+  timeline, pause, seek with flush and the latency are explained in
+  `src/abi/audio.h`, "A/V SYNC". Under QEMU it stays within about 2.5 ms
+  of the monotonic clock (`muslwindow --clock`).
 
 ## 4. Kernel changes
 
@@ -1127,6 +1205,23 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   not converted by the layer (the kernel builds them from `envp`;
   `src/proc/environment_test.c` tests that side).
 
+* The bridge (section 3.1), in `src/proc/musl_window_test.c`, on a real
+  desktop:
+  - `muslwindow --selftest`
+    (`musl_window_types_resizes_clicks_closes_and_plays`): the test types
+    "kv" into its field, maximizes it (Super+Up), clicks its middle and
+    closes it (Alt+F4); the program checks it saw each, then plays a tone
+    and waits until it was heard.
+  - `muslframes --selftest` (`musl_window_flips_whole_frames_to_the_screen`):
+    five colours flipped with `WM_FLAG_FLIP`, the framebuffer's middle
+    pixel read for each (both halves of the buffer, and a new buffer after
+    a resize), the last one full screen with the screen's edges checked;
+    then one second of each path, whose numbers go to the log.
+  - `muslwindow --clock` (`musl_audio_clock_follows_the_sound`): the sound
+    clock's rate against the monotonic clock (within 5%) and its deviation
+    every 5 ms, pause (it holds), flush for a seek (it lands exactly on
+    what was written), drain.
+
 ### 8.2 Benchmarks
 
 `muslbench` and `libbench` are the same source
@@ -1179,6 +1274,36 @@ What they say:
   guard page, TLS copied, `THREAD_CREATE_EX`, the join's futex) - 1.3× to
   3× under emulation; it is not on any hot path of the planned ports.
 * **Futex ping-pong** is the same kernel path in both.
+
+**Frames to the screen (`muslframes [seconds]`).** It opens a window
+the size of the screen (a 1920x1080 window where the screen allows),
+draws on frame callbacks (copies of prepared pictures and a moving bar,
+as a player copies decoded frames) and reports frames per second, the
+program's time per frame (drawing, presenting), the desktop's (composing,
+of which the copy to the screen), missed frames, and the same costs
+scaled to 1920x1080. Plain is the ordinary window (the wm library draws
+into a private copy and copies the changed part into the shared buffer
+on present); flip is `WM_FLAG_FLIP` (no copy in the program). From the
+KTEST under QEMU **without** KVM, a 1264x734 window (December 2026; two
+runs, so the noise shows):
+
+| per frame | plain | flip |
+|---|---:|---:|
+| frames/s (60 Hz clock) | 39.7 / 58.7 | 42.7 / 54.9 |
+| program: draw | 2.84 / 2.05 ms | 3.09 / 2.52 ms |
+| program: present | 2.42 / 1.58 ms | 0.07 / 0.05 ms |
+| desktop: compose (to the screen) | 20.3 (14.4) / 13.3 (9.4) ms | 20.0 (14.8) / 14.8 (10.7) ms |
+| scaled to 1080p: program / desktop | 11.8 / 45.3 ms; 8.1 / 29.8 ms | 7.1 / 44.6 ms; 5.8 / 33.0 ms |
+
+The flip removes the program's copy (present: 2.4 ms to under 0.1 ms;
+at 1080p about 5 ms of emulated copying a frame). What is left is the
+desktop's two copies (the window into its back buffer, the back buffer to
+the framebuffer), each 8 MB at 1080p. Under emulation they cost 30-45 ms
+together; on the Legion an 8 MB copy in memory takes about 1-2 ms and
+the write-combined copy to the framebuffer a few ms, so 60 frames a
+second at 1080p is within reach - to be measured there (`muslframes 10`
+in a terminal; PLAN.md K336). Running both copies only for the changed
+part and skipping covered layers already happens (desktop `compose.c`).
 
 ## 9. Questions for review
 

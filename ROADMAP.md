@@ -386,8 +386,8 @@ monolithic - see the kernel-types discussion in the project history.)
       cache, real helpers) runs in the kernel tests; `imgview --bench`
       times a 12 Mpx JPEG (about 1.1 s under QEMU without KVM) and a 6 Mpx
       PNG (0.6 s)
-- [ ] Photos: true full screen (the window manager has no way to give a
-      window the whole screen; F11 hides the window's own chrome), video,
+- [ ] Photos: true full screen (the window manager now has one,
+      `WM_FULLSCREEN`; Photos' F11 still hides only its own chrome), video,
       editing (crop, light and colour), albums and people, printing,
       saving rotations as JPEG without loss (needs a JPEG encoder or
       lossless transforms), HEIC/WebP/TIFF, colour profiles
@@ -1234,10 +1234,25 @@ processor), laid during the musl port:
       thread's full state (832 bytes on the Legion), checks it in signal
       frames, and falls back to SSE only (`noxsave`); checked on the
       Legion with Helium-513 (`hw`: SSE, AVX, AVX2, xsaveopt)
-- [ ] Threads and clocks in musl (done), shared memory by name
-      (`/dev/shm`, done); a shared-memory frame path in the
-      window protocol; YUV to RGB conversion in `user/gfx`; an audio clock
-      for picture and sound to follow
+- [x] Threads and clocks in musl, shared memory by name (`/dev/shm`)
+- [x] Kovalen's windows, drawing and sound for musl programs: `wm`, `gfx`,
+      `look` and the sound and settings parts of `user/lib` built a second
+      time against musl (`libkovalen-musl.a`, docs/MUSL.md section 3.1);
+      `muslwindow` shows it, and is tested on a real desktop
+- [x] A shared-memory frame path in the window protocol: whole frames
+      (`WM_FLAG_FLIP`), two frames in the window's shared buffer, the
+      program draws into the one not shown and flips, with no copy in the
+      program; frame callbacks say when a frame was shown and when the
+      next one is due; full screen for a window (`WM_FULLSCREEN`).
+      `muslframes` measures it (QEMU without KVM: 43-70 frames/s at
+      1264x734; the Legion's 1080p numbers still to take)
+- [x] An audio clock: `audio_stream_position` gives the frames heard at a
+      monotonic time, with pause, flush for a seek and the latency
+      (`src/abi/audio.h`, "A/V SYNC"); within about 2.5 ms of the
+      monotonic clock under QEMU
+- YUV to RGB conversion and scaling: done by FFmpeg's libswscale in the
+  player, straight into the window's frame; nothing to write in
+  `user/gfx`
 - [ ] Then dav1d, the Opus/Vorbis/FLAC decoders, FFmpeg's libavcodec and
       a media player. Hardware decoding needs a GPU driver: far off
 
