@@ -489,6 +489,7 @@ void window_destroy(struct window *w)
     if (w == NULL || !w->used)
         return;
     window_damage(w);
+    dnd_window_gone(w);                     /* a drag from it, or over it */
     winlist_changed(w, WM_CHANGE_CLOSED);   /* while its entry can still be read */
     int at = -1;
     for (int i = 0; i < stack_count; i++)
@@ -578,6 +579,25 @@ void window_activate(struct window *w)
     }
     set_focus(w);
     bar_changed();
+}
+
+void windows_focus_desktop(void)
+{
+    if (focused != NULL) {
+        set_focus(NULL);
+        bar_changed();
+    }
+}
+
+struct window *windows_content_press(void)
+{
+    return drag.kind == DRAG_CONTENT ? drag.w : NULL;
+}
+
+void windows_content_press_end(void)
+{
+    if (drag.kind == DRAG_CONTENT)
+        memset(&drag, 0, sizeof drag);
 }
 
 void window_minimize(struct window *w)

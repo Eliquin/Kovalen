@@ -31,13 +31,17 @@
  * Every function takes the trash folder, so `files --selftest` can try
  * all of this in /tmp without touching anybody's real Trash. Nothing
  * here draws.
+ *
+ * The home folder and its Desktop are found here too: the Trash, the
+ * Desktop and Files' "Home" are all /home/NAME, NAME being the account
+ * the program runs as (identity()).
  */
-#include "files.h"
+#include "fileops/fileops.h"
 #include "lib/time.h"
 
 #define INFO_SUFFIX ".trashinfo"
 
-int trash_folder(char *out)
+int home_folder(char *out)
 {
     struct account_entry me;
     if (identity(&me) < 0)
@@ -48,7 +52,41 @@ int trash_folder(char *out)
     struct file_info info;
     if (file_stat(home, &info) < 0 || info.type != FILE_TYPE_DIR)
         return -ENOENT;
-    return path_join(home, ".Trash", out);
+    strlcpy(out, home, FILE_PATH_MAX);
+    return 0;
+}
+
+int desktop_folder(char *out, bool create)
+{
+    char home[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    int err = home_folder(home);
+    if (err == 0)
+        err = path_join(home, DESKTOP_FOLDER_NAME, path);
+    if (err < 0)
+        return err;
+    struct file_info info;
+    err = file_stat(path, &info);
+    if (err == -ENOENT && create) {
+        /* The first desktop of a new account: make it, as Windows does. */
+        err = dir_create(path);
+        if (err == -EEXIST)
+            err = 0;            /* made by another program meanwhile */
+        if (err == 0)
+            err = file_stat(path, &info);
+    }
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_DIR)
+        return -ENOTDIR;
+    strlcpy(out, path, FILE_PATH_MAX);
+    return 0;
+}
+
+int trash_folder(char *out)
+{
+    char home[FILE_PATH_MAX];
+    int err = home_folder(home);
+    return err < 0 ? err : path_join(home, ".Trash", out);
 }
 
 /* trash + "/files" or "/info" (+ "/" + name [+ suffix]). */

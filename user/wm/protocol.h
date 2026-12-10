@@ -31,6 +31,9 @@
  *     WM_WINDOW_ACTION) lets a task manager, a dock or a switcher see
  *     every top-level window and ask for one to be activated, minimized
  *     or (politely) closed. The permission rule is below, at the messages.
+ *   - DRAG AND DROP (WM_DRAG_*, WM_EV_DRAG_*): a program starts a drag of
+ *     a list of files; the desktop carries it under the pointer to
+ *     whichever window it is dropped on. Below, at the messages.
  *
  * WHO IS WHO
  * Every message carries its sender's process id, filled in by the kernel
@@ -50,6 +53,7 @@
 #ifndef WM_PROTOCOL_H
 #define WM_PROTOCOL_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "abi/syscall.h"
 #include "abi/input.h"
@@ -59,8 +63,8 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-16, events
- * 101-118. Add new ones at the end of each list, never reuse a number.
+ * up from 1, events from 101. Taken so far: requests 1-20, events
+ * 101-124. Add new ones at the end of each list, never reuse a number.
  */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
@@ -103,6 +107,11 @@ enum wm_request {
     WM_GET_STATS,       /* 14: the compositor's frame statistics            */
     WM_TRAY_MENU,       /* 15: the right-click menu of one of our tray icons */
     WM_SET_CURSOR,      /* 16: the pointer's shape over our window's contents */
+    /* Drag and drop (December 2026). */
+    WM_DRAG_START,      /* 17: start dragging files out of our window       */
+    WM_DRAG_DATA,       /* 18: ... a piece of their paths                   */
+    WM_DRAG_ANSWER,     /* 19: a drop here would copy / move / be refused   */
+    WM_DRAG_CANCEL,     /* 20: the drag we started is off                   */
 };
 
 struct wm_hello {
@@ -307,6 +316,117 @@ struct wm_get_stats {
     uint32_t reserved;
 };
 
+/*
+ * DRAG AND DROP
+ *
+ * What travels is a list of FILE PATHS, nothing else: no file contents,
+ * no handles to files. The program the files are dropped on reads,
+ * copies or moves them itself, with its own rights - so a drop can never
+ * give a program anything it couldn't already open. The desktop owns the
+ * drag: it checks the list, draws it under the pointer, finds the window
+ * below and tells it, and decides when it ends.
+ *
+ *   source                     desktop                       target
+ *   (button down in its window, pointer moved a few pixels)
+ *   WM_DRAG_START ---------->  checks the source owns the window the
+ *   WM_DRAG_DATA x n ------->  button went down in; collects the paths,
+ *                              checks them all
+ *               <----------- WM_EV_DRAG_STARTED (0 + drag id, or error)
+ *                              the pointer comes over a window:
+ *                              WM_EV_DRAG_ENTER (+ the paths) -------->
+ *                              WM_EV_DRAG_OVER (moves, Ctrl/Shift) --->
+ *                                  <--------------- WM_DRAG_ANSWER (copy,
+ *                                                   move, or 0: refused)
+ *                              button up over it, last answer not 0:
+ *               <----------- WM_EV_DRAG_DONE      WM_EV_DROP --------->
+ *                              (dropped, action)      the target copies
+ *                                                     or moves the files
+ *
+ * WM_DRAG_START: `window` is one of the source's windows, and it must be
+ * the window the left button went down in, with the button still held
+ * (-EPERM otherwise: a program can't start a drag the person didn't
+ * make, nor take over another program's press); one drag at a time
+ * (-EBUSY). `count` paths of `bytes` bytes in all follow in WM_DRAG_DATA
+ * pieces, in order, each naming the same `request`: the paths one after
+ * the other, each ending with its '\0'. At most WM_DRAG_PATHS_MAX paths
+ * and WM_DRAG_BYTES_MAX bytes (-E2BIG). Only the program and window that
+ * sent the START may send its pieces (anyone else's are ignored, and a
+ * piece out of order ends it with -EINVAL). When the last piece is in,
+ * every path is checked (wm_drag_paths_check in wm.h, the same function
+ * the library uses on the way in): absolute and canonical ("/a/b", no
+ * "." or ".." parts, no "//", no '/' at the end, not "/" itself),
+ * shorter than FILE_PATH_MAX (-ENAMETOOLONG), no control characters,
+ * exactly `count` of them filling exactly `bytes` (-EINVAL). The answer
+ * is WM_EV_DRAG_STARTED with `error` 0 and the drag's id, or the error;
+ * a button released before the last piece came is -ECANCELED. From then
+ * on the source's window gets no pointer input until the drag ends.
+ *
+ * `actions` says what the source allows: WM_DRAG_COPY, WM_DRAG_MOVE (not
+ * out of a folder it can't change). The target chooses within it.
+ *
+ * WHO SEES THE PATHS
+ * Only the window under the pointer, and only if its program runs as the
+ * same user as the source's, or as root (the window list's rule): a drag
+ * never shows one user's file names to another user's program. The
+ * desktop's background is a target too (its icons: ~/Desktop).
+ * WM_EV_DRAG_ENTER attaches a READ-only shared memory copy of the list,
+ * made for that window alone; its `bytes` and `count` say what is in it
+ * (the library checks it again before handing it on).
+ *
+ * WM_DRAG_ANSWER: from the program of the window the drag is over (now),
+ * for the current drag id, else ignored: what a drop at the last
+ * position would do - WM_DRAG_COPY, WM_DRAG_MOVE, or 0 (refused: a
+ * folder into itself, a read-only folder, a part of the window that
+ * takes nothing). The pointer shows it. A window that never answers
+ * refuses.
+ *
+ * Ending: the button goes up over a window whose last answer was not 0:
+ * WM_EV_DROP there (`action` = that answer; `modifiers` as they are now)
+ * and WM_EV_DRAG_DONE to the source with WM_DRAG_DROPPED. Anywhere else
+ * (a refusing window, the panel, a frame), Esc, the source's
+ * WM_DRAG_CANCEL, or the source or its window going away: the target
+ * gets WM_EV_DRAG_LEAVE and the source WM_EV_DRAG_DONE with
+ * WM_DRAG_CANCELLED. Every drag that started ends with exactly one
+ * WM_EV_DRAG_DONE.
+ */
+#define WM_DRAG_PATHS_MAX   256         /* paths in one drag                   */
+#define WM_DRAG_BYTES_MAX   16384       /* all of them, each with its '\0'     */
+#define WM_DRAG_PIECE_MAX   224         /* bytes of paths per WM_DRAG_DATA     */
+#define WM_DRAG_COPY        1u          /* actions: the target copies them     */
+#define WM_DRAG_MOVE        2u          /* ... moves them                      */
+#define WM_DRAG_DROPPED     1u          /* wm_ev_drag_done.result              */
+#define WM_DRAG_CANCELLED   2u
+
+struct wm_drag_start {
+    struct wm_header header;        /* window = ours, where the press was    */
+    uint32_t request;               /* echoed in WM_EV_DRAG_STARTED          */
+    uint32_t actions;               /* WM_DRAG_COPY | WM_DRAG_MOVE           */
+    uint32_t count;                 /* paths                                 */
+    uint32_t bytes;                 /* all of them, '\0's included           */
+};
+
+struct wm_drag_data {
+    struct wm_header header;        /* window = the same                     */
+    uint32_t request;               /* the START's                           */
+    uint32_t offset;                /* where this piece goes: the bytes sent
+                                       so far                              */
+    uint32_t length;                /* 1 .. WM_DRAG_PIECE_MAX                */
+    uint32_t reserved;
+    char     data[WM_DRAG_PIECE_MAX];
+};
+
+struct wm_drag_answer {
+    struct wm_header header;        /* window = ours, the one it is over     */
+    uint32_t drag;                  /* the id from WM_EV_DRAG_ENTER          */
+    uint32_t action;                /* WM_DRAG_COPY, WM_DRAG_MOVE or 0       */
+};
+
+struct wm_drag_cancel {
+    struct wm_header header;        /* window = the source window            */
+    uint32_t drag;
+    uint32_t reserved;
+};
+
 /* ------------------------------------------- desktop -> program -- */
 
 enum wm_event_kind {
@@ -329,6 +449,14 @@ enum wm_event_kind {
     WM_EV_STATS,            /* 116: the answer to WM_GET_STATS             */
     WM_EV_TRAY_MENU,        /* 117: an item of a tray icon's menu was chosen */
     WM_EV_SUMMON,           /* 118: the person asked for this program      */
+    /* Drag and drop (December 2026). */
+    WM_EV_DRAG_STARTED,     /* 119: the answer to WM_DRAG_START + DATA     */
+    WM_EV_DRAG_ENTER,       /* 120: a drag came over this window (attach:
+                               its paths, shm READ)                        */
+    WM_EV_DRAG_OVER,        /* 121: ... moved, or the keys changed         */
+    WM_EV_DRAG_LEAVE,       /* 122: ... went away, or was cancelled        */
+    WM_EV_DROP,             /* 123: ... was dropped here: do it            */
+    WM_EV_DRAG_DONE,        /* 124: the drag we started ended              */
 };
 
 struct wm_ev_welcome {
@@ -496,6 +624,47 @@ struct wm_ev_stats {
     uint64_t callbacks;             /* WM_EV_FRAME sent, all windows         */
 };
 
+/* WM_EV_DRAG_STARTED: the answer to a WM_DRAG_START and its pieces. */
+struct wm_ev_drag_started {
+    struct wm_header header;        /* window = the source window            */
+    uint32_t request;
+    int32_t  error;                 /* 0, -EPERM, -EBUSY, -E2BIG, -EINVAL... */
+    uint32_t drag;                  /* the drag's id (error 0)               */
+    uint32_t reserved;
+};
+
+/* WM_EV_DRAG_ENTER / OVER / LEAVE and WM_EV_DROP, to the window under
+ * the pointer. ENTER attaches the paths (shm, READ only): `count` paths
+ * of `bytes` bytes, as WM_DRAG_DATA carried them. */
+struct wm_ev_drag {
+    struct wm_header header;        /* window = the target window            */
+    uint32_t drag;
+    int32_t  x, y;                  /* the pointer, in the window's contents */
+    uint32_t modifiers;             /* MOD_* now (Ctrl copies, Shift moves)  */
+    uint32_t actions;               /* what the source allows                */
+    uint32_t action;                /* DROP: the target's last answer        */
+    uint32_t count;                 /* ENTER: paths in the attachment        */
+    uint32_t bytes;                 /* ENTER: their size                     */
+};
+
+/* WM_EV_DRAG_DONE: the drag this program started is over. */
+struct wm_ev_drag_done {
+    struct wm_header header;        /* window = the source window            */
+    uint32_t drag;
+    uint32_t result;                /* WM_DRAG_DROPPED or WM_DRAG_CANCELLED  */
+    uint32_t action;                /* DROPPED: what the target said it does */
+    uint32_t reserved;
+};
+
+/* The checks the desktop and the library make (user/wm/drag.c, in libkovalen): one path of
+ * `length` bytes (0 or -EINVAL / -ENAMETOOLONG), and a whole list -
+ * `count` paths filling `bytes` bytes of `data`, each with its '\0' (0,
+ * with out[i] pointing at path i when `out` is given; or -EINVAL, -E2BIG,
+ * -ENAMETOOLONG). */
+int wm_drag_path_check(const char *path, size_t length);
+int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char **out);
+
+_Static_assert(sizeof(struct wm_drag_data) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_create) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");

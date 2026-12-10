@@ -1168,6 +1168,31 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 - [ ] On the Legion: the idle numbers (`power`, the battery's rate),
       the low-battery warnings
 
+**Files on the desktop, drag and drop** ✅ (owner's request, December 2026)
+- [x] `~/Desktop` (made when missing) shown as icons on the wallpaper:
+      a grid from the top left, Files' pictures, select / Ctrl / Shift /
+      rubber band, open with a double-click or Enter, F2 renames in
+      place, Delete to the Trash, Cut / Copy / Paste, Properties; New
+      folder and New text file on the wallpaper's menu ("New folder (2)"
+      as Windows names them); the folder followed with one stat every 2 s
+- [x] Files' core (paths, listings, copy / move / delete, the Trash, the
+      drop rules) moved into the shared library (`user/fileops`), so the
+      desktop uses the same code
+- [x] Drag and drop owned by the window manager (protocol.h, requests
+      17-20, events 119-124): only paths, only from a press the person
+      made in the source's window, checked limits and paths, seen only by
+      the same user's (or root's) windows, each target a read-only copy;
+      the target answers copy / move / no and does the work itself. Files
+      drags its selection and takes drops on the list, a folder row or a
+      place; the desktop drags its icons and takes drops on the wallpaper
+      (~/Desktop) and folder icons. Same drive moves, another copies, Ctrl
+      copies, Shift moves; a folder never into itself; Esc cancels
+- [x] Tests: `desktop --selftest`, `files --selftest` (drops, names), and
+      `src/proc/desktop_dnd_test.c` (real drags with the test's pointer,
+      the protocol broken by hand)
+- [ ] Saved icon places, more than one screen of icons, a job queue for
+      copies, formats other than files (K260-K264)
+
 ## Next: the platform (order agreed with the owner, December 2026)
 
 1. [x] **Fonts as files**: the 14 pre-rendered fonts left the programs

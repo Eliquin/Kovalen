@@ -1220,6 +1220,109 @@ static void test_fit(void)
     CHECK(list_fit(items, 4, 3, kept) == 0, "nothing fits");
 }
 
+/* -------------------------------------------------------------- drops -- */
+
+/*
+ * Drag and drop's rules (drop.c), as Files and the desktop ask them: the
+ * action from the keys and the volumes (Windows' rules), and the drops
+ * that are refused - a folder into itself or one of its own folders,
+ * moving into the folder things already are in, a read-only destination,
+ * a source that is gone. Also the names New folder / New text file get
+ * (free_destination, as Files and the desktop make them).
+ */
+static void test_drops(void)
+{
+    const uint32_t both = DROP_COPY | DROP_MOVE;
+    /* drop_choose: the whole table. */
+    CHECK(drop_choose(true, false, false, both) == DROP_MOVE, "same volume: move");
+    CHECK(drop_choose(false, false, false, both) == DROP_COPY, "another volume: copy");
+    CHECK(drop_choose(true, true, false, both) == DROP_COPY, "Ctrl: copy");
+    CHECK(drop_choose(false, false, true, both) == DROP_MOVE, "Shift: move");
+    CHECK(drop_choose(false, true, true, both) == DROP_COPY, "Ctrl and Shift: Ctrl wins");
+    CHECK(drop_choose(true, false, false, DROP_COPY) == DROP_COPY, "no move allowed: copy");
+    CHECK(drop_choose(false, false, false, DROP_MOVE) == DROP_MOVE, "no copy allowed: move");
+    CHECK(drop_choose(true, false, true, DROP_COPY) == 0, "Shift, no move allowed: nothing");
+    CHECK(drop_choose(true, true, false, DROP_MOVE) == 0, "Ctrl, no copy allowed: nothing");
+    CHECK(drop_choose(true, false, false, 0) == 0, "nothing allowed");
+
+    /* A tree to drop things around in. */
+    CHECK(dir_create(at("drop")) == 0, "made %s", at("drop"));
+    CHECK(dir_create(at("drop/folder")) == 0, "made the folder");
+    CHECK(dir_create(at("drop/folder/inner")) == 0, "made the inner folder");
+    CHECK(dir_create(at("drop/other")) == 0, "made another folder");
+    CHECK(write_file(at("drop/note.txt"), "hi", 2) == 0, "made a file");
+    char folder[FILE_PATH_MAX], inner[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    char note[FILE_PATH_MAX], here[FILE_PATH_MAX];
+    strlcpy(folder, at("drop/folder"), sizeof folder);
+    strlcpy(inner, at("drop/folder/inner"), sizeof inner);
+    strlcpy(other, at("drop/other"), sizeof other);
+    strlcpy(note, at("drop/note.txt"), sizeof note);
+    strlcpy(here, at("drop"), sizeof here);
+    char why[REPORT_LINE_MAX];
+
+    const char *self[] = { folder };
+    CHECK(drop_problem(self, 1, folder, DROP_COPY, why, sizeof why) != NULL,
+          "a folder into itself");
+    CHECK(drop_problem(self, 1, inner, DROP_MOVE, why, sizeof why) != NULL,
+          "a folder into its own folder");
+    CHECK(drop_decide(self, 1, inner, true, false, both, why, sizeof why) == 0 && why[0] != '\0',
+          "refused, with a reason");
+    const char *two[] = { note, folder };
+    CHECK(drop_problem(two, 2, other, DROP_MOVE, why, sizeof why) == NULL, "%s", why);
+    CHECK(drop_decide(two, 2, other, false, false, both, NULL, 0) == DROP_MOVE,
+          "the same volume: moved");
+    CHECK(drop_problem(two, 2, inner, DROP_MOVE, why, sizeof why) != NULL,
+          "one of them into itself refuses the whole drop");
+    /* Into the folder they are in: a move does nothing (refused); a copy
+     * makes "- Copy"s, as a paste there would. */
+    CHECK(drop_problem(two, 2, here, DROP_MOVE, why, sizeof why) != NULL, "moved where it is");
+    CHECK(drop_decide(two, 2, here, false, false, both, NULL, 0) == 0, "nothing to do");
+    CHECK(drop_decide(two, 2, here, true, false, both, NULL, 0) == DROP_COPY,
+          "a copy there is fine");
+    /* Read-only places take nothing; a source that is gone, nothing. */
+    CHECK(drop_problem(two, 2, "/res", DROP_COPY, why, sizeof why) != NULL, "into /res");
+    const char *gone[] = { at("drop/not-there") };
+    CHECK(drop_problem(gone, 1, other, DROP_COPY, why, sizeof why) != NULL, "a missing source");
+    CHECK(drop_problem(two, 0, other, DROP_COPY, why, sizeof why) != NULL, "nothing dropped");
+    CHECK(drop_problem(two, 2, other, 0, why, sizeof why) != NULL, "no action");
+    /* Volumes: the RAM ones (/, /tmp) count as one - their space is the
+     * same RAM - so a drop between them moves; a disk is another volume
+     * (copied unless Shift says move). The test machine's /disk, when it
+     * is one. */
+    CHECK(same_volume_paths(note, other), "one volume");
+    CHECK(same_volume_paths(note, "/"), "RAM volumes are one");
+    struct fs_info disk;
+    if (fs_info("/disk", &disk) == 0 && strcmp(disk.type, "ramfs") != 0 && !disk.read_only) {
+        CHECK(!same_volume_paths(note, "/disk"), "/tmp and /disk are two volumes");
+        CHECK(drop_decide(two, 2, "/disk", false, false, both, NULL, 0) == DROP_COPY,
+              "another volume: copied");
+        CHECK(drop_decide(two, 2, "/disk", false, true, both, NULL, 0) == DROP_MOVE,
+              "Shift: moved");
+    }
+
+    /* New folder, New folder (2)...; New text file (2).txt. */
+    char out[FILE_PATH_MAX];
+    CHECK(free_destination(other, "New folder", true, false, out) == 0 &&
+          strcmp(path_name(out), "New folder") == 0, "%s", out);
+    CHECK(dir_create(out) == 0, "made %s", out);
+    CHECK(free_destination(other, "New folder", true, false, out) == 0 &&
+          strcmp(path_name(out), "New folder (2)") == 0, "%s", out);
+    CHECK(write_file(at("drop/other/New text file.txt"), "", 0) == 0, "made a text file");
+    CHECK(free_destination(other, "New text file.txt", false, false, out) == 0 &&
+          strcmp(path_name(out), "New text file (2).txt") == 0, "%s", out);
+
+    /* The program a file opens with, as both open them. */
+    char program[FILE_PATH_MAX];
+    open_program_for(note, KIND_TEXT, program);
+    CHECK(strcmp(path_name(program), "notepad") == 0, "a text file: %s", program);
+    CHECK(strcmp(kind_icon_name(KIND_FOLDER), "folder") == 0, "a folder's picture");
+
+    struct op_report r;
+    report_init(&r);
+    delete_tree(here, &r, NULL);
+    CHECK(!exists(here), "removed %s", here);
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -1239,6 +1342,7 @@ int files_selftest(void)
         test_trash();
         test_log();
         test_links(NULL);
+        test_drops();
     }
     test_fit();
     test_volumes();

@@ -17,6 +17,10 @@
  *   wmtest perm-target / perm-other   the permission rule: perm-other runs
  *                   as another user (the kernel test starts it so) and may
  *                   neither see nor touch perm-target's window
+ *   wmtest dnd-target / dnd-source / dnd-raw   drag and drop: a target
+ *                   window, a source dragging into it with the kernel
+ *                   test's pointer, and the protocol broken by hand
+ *                   (src/proc/desktop_dnd_test.c)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -857,6 +861,503 @@ static int perm_other_mode(void)
     return failures == 0 ? 0 : 1;
 }
 
+/* ---------------------------------------------------- drag and drop -- */
+
+/*
+ * The drag-and-drop protocol (protocol.h, "DRAG AND DROP"), driven by the
+ * kernel test src/proc/desktop_dnd_test.c with a real pointer:
+ *   dnd-target  a window as big as the screen allows: answers every drag
+ *               over it (Ctrl held: copy, else move) and checks what it
+ *               is told - the paths, the modifiers, the drop;
+ *   dnd-source  a small window on top of it: four drags of two paths -
+ *               dropped (move), dropped with Ctrl (copy), cancelled with
+ *               Esc, dropped where nothing takes it - and what the library
+ *               refuses before asking the desktop;
+ *   dnd-raw     speaks the protocol by hand and breaks its rules: drags
+ *               nobody started, other programs' windows, payloads too big,
+ *               bad paths, pieces out of order, a second drag at once,
+ *               the paths' copy written to, cancels that aren't its own.
+ */
+#define DND_TARGET_FILE "/tmp/dnd.target"
+#define DND_SOURCE_FILE "/tmp/dnd.source"
+#define DND_ROUND_FILE  "/tmp/dnd.round"        /* + the round's number */
+#define DND_RAW_READY   "/tmp/dnd.raw-ready"
+#define DND_RAW_REPRESS "/tmp/dnd.raw-repress"
+#define DND_RAW_RELEASE "/tmp/dnd.raw-release"
+#define DND_DONE_FILE   "/tmp/dnd.done"
+
+static const char *const dnd_paths[] = { "/tmp/dnd one.txt", "/tmp/dnd-folder" };
+
+static void write_file(const char *path, const char *text)
+{
+    int f = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(f >= 0);
+    if (f >= 0) {
+        CHECK(file_write(f, text, strlen(text)) == (long)strlen(text));
+        handle_close(f);
+    }
+}
+
+static bool exists(const char *path)
+{
+    struct file_info info;
+    return file_stat(path, &info) == 0;
+}
+
+static bool same_paths(const struct wm_drag_info *d)
+{
+    if (d->count != 2 || d->paths == NULL)
+        return false;
+    return strcmp(d->paths[0], dnd_paths[0]) == 0 && strcmp(d->paths[1], dnd_paths[1]) == 0;
+}
+
+static int dnd_target_mode(void)
+{
+    struct wm_window *w = plain_window("wmtest dnd target", 4096, 4096);
+    if (w == NULL)
+        return 1;
+    char text[16];
+    snprintf(text, sizeof text, "%u", wm_window_id(w));
+    write_file(DND_TARGET_FILE, text);
+    int enters = 0, leaves = 0, drops = 0;
+    uint32_t actions[4] = { 0, 0, 0, 0 };
+    uint32_t inside = 0;                /* the drag over us now, 0: none */
+    uint64_t deadline = uptime_ms() + 90000;
+    while (!exists(DND_DONE_FILE) && uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        switch (e.type) {
+        case WM_EVENT_DRAG_ENTER:
+            CHECK(inside == 0);
+            inside = e.drag.id;
+            enters++;
+            /* fall through */
+        case WM_EVENT_DRAG_OVER: {
+            CHECK(e.drag.id == inside);
+            CHECK(same_paths(&e.drag));
+            CHECK(e.drag.actions == (WM_DRAG_COPY | WM_DRAG_MOVE));
+            uint32_t action = e.drag.modifiers & MOD_CTRL ? WM_DRAG_COPY : WM_DRAG_MOVE;
+            CHECK(wm_drag_answer(w, e.drag.id, action) == 0);
+            break;
+        }
+        case WM_EVENT_DRAG_LEAVE:
+            CHECK(e.drag.id == inside);
+            inside = 0;
+            leaves++;
+            break;
+        case WM_EVENT_DROP:
+            CHECK(e.drag.id == inside);
+            CHECK(same_paths(&e.drag));
+            if (drops < 4)
+                actions[drops] = e.drag.action;
+            drops++;
+            inside = 0;
+            break;
+        default:
+            break;
+        }
+    }
+    printf("wmtest dnd-target: %d enters, %d leaves, %d drops\n", enters, leaves, drops);
+    CHECK(exists(DND_DONE_FILE));
+    /* Round 1 dropped (a move), 2 with Ctrl (a copy); 3 was cancelled
+     * over us (Esc: a leave), 4 left us for the panel. */
+    CHECK(drops == 2);
+    CHECK(actions[0] == WM_DRAG_MOVE);
+    CHECK(actions[1] == WM_DRAG_COPY);
+    CHECK(enters >= 4);
+    CHECK(leaves >= 2);
+    CHECK(inside == 0);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
+/* Wait for the left button to go down in our window, then for the
+ * pointer to move a few pixels with it held. False if it didn't happen. */
+static bool wait_drag_gesture(uint64_t ms)
+{
+    uint64_t deadline = uptime_ms() + ms;
+    bool pressed = false;
+    int32_t x0 = 0, y0 = 0;
+    while (uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_POINTER)
+            continue;
+        const struct input_event *in = &e.input;
+        if ((in->changed & BUTTON_LEFT) && (in->buttons & BUTTON_LEFT)) {
+            pressed = true;
+            x0 = in->x;
+            y0 = in->y;
+        } else if (pressed && !(in->buttons & BUTTON_LEFT)) {
+            pressed = false;
+        } else if (pressed) {
+            int32_t dx = in->x - x0, dy = in->y - y0;
+            if (dx * dx + dy * dy >= 36)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Wait for our drag's end; its result and action. */
+static bool wait_drag_done(uint32_t id, uint32_t *result, uint32_t *action, uint64_t ms)
+{
+    uint64_t deadline = uptime_ms() + ms;
+    while (uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        /* A drag over our own window is not answered: refused. */
+        if (e.type == WM_EVENT_DRAG_DONE) {
+            CHECK(e.drag.id == id);
+            *result = e.drag.result;
+            *action = e.drag.action;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int dnd_source_mode(void)
+{
+    struct wm_window *w = plain_window("wmtest dnd source", 200, 150);
+    if (w == NULL)
+        return 1;
+    uint32_t id = 0;
+    /* What the library refuses itself, and the desktop without a press. */
+    static const char *many[WM_DRAG_PATHS_MAX + 1];
+    for (size_t i = 0; i < WM_DRAG_PATHS_MAX + 1; i++)
+        many[i] = "/tmp/x";
+    CHECK(wm_drag_start(w, many, WM_DRAG_PATHS_MAX + 1, WM_DRAG_COPY, &id) == -E2BIG);
+    const char *relative[] = { "tmp/x" };
+    CHECK(wm_drag_start(w, relative, 1, WM_DRAG_COPY, &id) == -EINVAL);
+    const char *dots[] = { "/tmp/../etc" };
+    CHECK(wm_drag_start(w, dots, 1, WM_DRAG_COPY, &id) == -EINVAL);
+    static char long_path[FILE_PATH_MAX + 8];
+    long_path[0] = '/';
+    memset(long_path + 1, 'a', FILE_PATH_MAX + 2);
+    const char *too_long[] = { long_path };
+    CHECK(wm_drag_start(w, too_long, 1, WM_DRAG_COPY, &id) == -ENAMETOOLONG);
+    CHECK(wm_drag_start(w, dnd_paths, 2, 0, &id) == -EINVAL);
+    CHECK(wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY | WM_DRAG_MOVE, &id) == -EPERM);
+
+    write_file(DND_SOURCE_FILE, "ready");
+    static const uint32_t want_result[4] = { WM_DRAG_DROPPED, WM_DRAG_DROPPED,
+                                             WM_DRAG_CANCELLED, WM_DRAG_CANCELLED };
+    static const uint32_t want_action[4] = { WM_DRAG_MOVE, WM_DRAG_COPY, 0, 0 };
+    for (int round = 0; round < 4; round++) {
+        bool gesture = wait_drag_gesture(20000);
+        CHECK(gesture);
+        if (!gesture)
+            break;
+        int err = wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY | WM_DRAG_MOVE, &id);
+        CHECK(err == 0);
+        if (err != 0) {
+            printf("wmtest dnd-source: round %d: wm_drag_start: %s\n", round + 1,
+                   error_name(err));
+            break;
+        }
+        CHECK(id != 0);
+        if (round == 0) {
+            uint32_t second;
+            CHECK(wm_drag_start(w, dnd_paths, 2, WM_DRAG_COPY, &second) == -EBUSY);
+        }
+        uint32_t result = 0, action = 0;
+        bool done = wait_drag_done(id, &result, &action, 20000);
+        CHECK(done);
+        CHECK(result == want_result[round]);
+        CHECK(action == want_action[round]);
+        printf("wmtest dnd-source: round %d: result %u, action %u\n", round + 1, result,
+               action);
+        char name[40];
+        snprintf(name, sizeof name, "%s%d", DND_ROUND_FILE, round + 1);
+        write_file(name, "done");
+    }
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
+/* Raw: a WM_DRAG_START; returns what WM_EV_DRAG_STARTED said (the error,
+ * or 0 with *drag set), or -ETIMEDOUT if nothing came. With `wait`
+ * false, the answer is not waited for (1). */
+static uint32_t raw_request = 1000;
+
+static int raw_drag_start(uint32_t window, uint32_t count, uint32_t bytes, uint32_t actions,
+                          bool wait, uint32_t *drag)
+{
+    struct wm_drag_start m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DRAG_START;
+    m.header.window = window;
+    m.request = ++raw_request;
+    m.actions = actions;
+    m.count = count;
+    m.bytes = bytes;
+    send(&m, sizeof m);
+    if (!wait)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    long n = expect(WM_EV_DRAG_STARTED, data, &info, ANSWER_MS);
+    if (n != sizeof(struct wm_ev_drag_started))
+        return -ETIMEDOUT;
+    const struct wm_ev_drag_started *s = (const void *)data;
+    CHECK(s->request == m.request);
+    if (drag != NULL)
+        *drag = s->drag;
+    return s->error;
+}
+
+/* Send `bytes` of `payload` in pieces from `offset` on (the request is
+ * the last START's); then the answer, as raw_drag_start. */
+static _Alignas(8) uint8_t saved_enter[PORT_MESSAGE_MAX];
+static long saved_enter_size;
+static struct port_message_info saved_enter_info;
+
+static int raw_drag_data(uint32_t window, const char *payload, uint32_t bytes,
+                         uint32_t offset, uint32_t *drag)
+{
+    uint32_t done = 0;
+    while (done < bytes) {
+        struct wm_drag_data m;
+        memset(&m, 0, sizeof m);
+        m.header.type = WM_DRAG_DATA;
+        m.header.window = window;
+        m.request = raw_request;
+        m.offset = offset + done;
+        m.length = bytes - done < WM_DRAG_PIECE_MAX ? bytes - done : WM_DRAG_PIECE_MAX;
+        memcpy(m.data, payload + done, m.length);
+        send(&m, sizeof m - sizeof m.data + m.length);
+        done += m.length;
+    }
+    /* The answer; a DRAG_ENTER can come first (the desktop tells the
+     * window under the pointer before it answers): kept for the caller. */
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    long n = 0;
+    while (uptime_ms() < deadline) {
+        n = receive(data, &info, deadline - uptime_ms());
+        if (n <= 0)
+            break;
+        uint32_t type = ((const struct wm_header *)data)->type;
+        if (type == WM_EV_DRAG_STARTED)
+            break;
+        if (type == WM_EV_DRAG_ENTER && saved_enter_size == 0) {
+            memcpy(saved_enter, data, (size_t)n);
+            saved_enter_size = n;
+            saved_enter_info = info;
+            continue;
+        }
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        n = 0;
+    }
+    if (n != sizeof(struct wm_ev_drag_started))
+        return -ETIMEDOUT;
+    const struct wm_ev_drag_started *s = (const void *)data;
+    CHECK(s->request == raw_request);
+    if (drag != NULL)
+        *drag = s->drag;
+    return s->error;
+}
+
+static uint32_t read_number(const char *path)
+{
+    char text[16] = "";
+    uint32_t value = 0;
+    int f = file_open(path, FILE_READ);
+    if (f >= 0) {
+        long n = file_read(f, text, sizeof text - 1);
+        handle_close(f);
+        for (long k = 0; k < n && text[k] >= '0' && text[k] <= '9'; k++)
+            value = value * 10 + (uint32_t)(text[k] - '0');
+    }
+    return value;
+}
+
+static int dnd_raw_mode(void)
+{
+    server = port_lookup(WM_PORT_NAME);
+    events = port_create();
+    CHECK(server >= 0 && events >= 0);
+    if (server < 0 || events < 0)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    struct wm_hello hello = { { WM_HELLO, 0 }, WM_PROTOCOL_VERSION, 0 };
+    CHECK(port_send(server, &hello, sizeof hello, events, RIGHT_SEND) == 0);
+    CHECK(expect(WM_EV_WELCOME, data, &info, ANSWER_MS) == sizeof(struct wm_ev_welcome));
+    desktop_pid = info.sender_pid;
+    /* As big as the screen allows (the desktop makes it smaller): its
+     * contents fill the middle of the screen, where the test presses. */
+    struct wm_create c;
+    memset(&c, 0, sizeof c);
+    c.header.type = WM_CREATE;
+    c.request = 1;
+    c.width = 4096;
+    c.height = 4096;
+    strlcpy(c.title, "wmtest dnd raw", sizeof c.title);
+    send(&c, sizeof c);
+    int64_t made = -ETIMEDOUT;
+    if (expect(WM_EV_CREATED, data, &info, ANSWER_MS) == sizeof(struct wm_ev_created)) {
+        made = ((const struct wm_header *)data)->window;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+    }
+    CHECK(made > 0);
+    if (made <= 0)
+        return 1;
+    uint32_t win = (uint32_t)made;
+    struct wm_present show;
+    memset(&show, 0, sizeof show);
+    show.header.type = WM_PRESENT;
+    show.header.window = win;
+    show.serial = 1;
+    send(&show, sizeof show - sizeof show.rects);
+    CHECK(expect(WM_EV_PRESENTED, data, &info, ANSWER_MS) > 0);
+    uint32_t drag = 0;
+
+    /* 1. No button held in our window: nobody is dragging. */
+    CHECK(raw_drag_start(win, 1, 8, WM_DRAG_COPY, true, NULL) == -EPERM);
+    write_file(DND_RAW_READY, "ready");
+
+    /* 2. The kernel test presses the button in our window. */
+    bool pressed = false;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (!pressed && uptime_ms() < deadline) {
+        long n = receive(data, &info, 100);
+        if (n == sizeof(struct wm_ev_input) && ((struct wm_header *)data)->type == WM_EV_INPUT) {
+            const struct input_event *in = &((const struct wm_ev_input *)data)->event;
+            pressed = in->type == INPUT_EVENT_POINTER && (in->buttons & BUTTON_LEFT);
+        } else if (n > 0 && info.handle >= 0) {
+            handle_close(info.handle);
+        }
+    }
+    CHECK(pressed);
+    if (!pressed)
+        return 1;
+
+    /* 3. Someone else's window, or none: not ours to drag from. */
+    uint32_t other = read_number(DND_TARGET_FILE);
+    CHECK(other != 0 && other != win);
+    CHECK(raw_drag_start(other, 1, 8, WM_DRAG_COPY, true, NULL) == -ENOENT);
+    CHECK(raw_drag_start(0x7FFFFFF0, 1, 8, WM_DRAG_COPY, true, NULL) == -ENOENT);
+
+    /* 4. Announcements out of bounds. */
+    CHECK(raw_drag_start(win, WM_DRAG_PATHS_MAX + 1, 4096, WM_DRAG_COPY, true, NULL) == -E2BIG);
+    CHECK(raw_drag_start(win, 2, WM_DRAG_BYTES_MAX + 1, WM_DRAG_COPY, true, NULL) == -E2BIG);
+    CHECK(raw_drag_start(win, 0, 8, WM_DRAG_COPY, true, NULL) == -EINVAL);
+    CHECK(raw_drag_start(win, 1, 0, WM_DRAG_COPY, true, NULL) == -EINVAL);
+    CHECK(raw_drag_start(win, 1, 8, 0, true, NULL) == -EINVAL);
+    CHECK(raw_drag_start(win, 1, 8, WM_DRAG_COPY | 4, true, NULL) == -EINVAL);
+
+    /* 5. Payloads the desktop must refuse once complete. */
+    static const struct { const char *text; uint32_t bytes, count; int error; } bad[] = {
+        { "abcd",               5, 1, -EINVAL },        /* not absolute         */
+        { "/tmp/../x",         10, 1, -EINVAL },        /* not canonical        */
+        { "/tmp/a/",            8, 1, -EINVAL },        /* a trailing '/'       */
+        { "/",                  2, 1, -EINVAL },        /* the root itself      */
+        { "/tmp/a\n",           8, 1, -EINVAL },        /* a control character  */
+        { "/tmp/a",             7, 2, -EINVAL },        /* fewer paths than said */
+        { "/tmp/a\0/tmp/b",    13, 2, -EINVAL },        /* the last one unended */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        CHECK(raw_drag_start(win, bad[i].count, bad[i].bytes, WM_DRAG_COPY, false, NULL) == 1);
+        int err = raw_drag_data(win, bad[i].text, bad[i].bytes, 0, NULL);
+        if (err != bad[i].error)
+            printf("wmtest dnd-raw: bad payload %lu: %d\n", (unsigned long)i, err);
+        CHECK(err == bad[i].error);
+    }
+    /* A path as long as a whole path may be, plus one. */
+    static char long_payload[FILE_PATH_MAX + 2];
+    long_payload[0] = '/';
+    memset(long_payload + 1, 'a', FILE_PATH_MAX);
+    long_payload[FILE_PATH_MAX + 1] = '\0';
+    CHECK(raw_drag_start(win, 1, FILE_PATH_MAX + 2, WM_DRAG_COPY, false, NULL) == 1);
+    CHECK(raw_drag_data(win, long_payload, FILE_PATH_MAX + 2, 0, NULL) == -ENAMETOOLONG);
+    /* A piece out of order ends the collection. */
+    CHECK(raw_drag_start(win, 1, 8, WM_DRAG_COPY, false, NULL) == 1);
+    CHECK(raw_drag_data(win, "/tmp/ab", 4, 4, NULL) == -EINVAL);
+
+    /* 6. One drag at a time; a piece for a request not the current one is
+     * ignored; then a good drag, over our own window. */
+    const char good[] = "/tmp/dnd one.txt\0/tmp/dnd-folder";
+    uint32_t good_bytes = sizeof good;
+    CHECK(raw_drag_start(win, 2, good_bytes, WM_DRAG_COPY | WM_DRAG_MOVE, false, NULL) == 1);
+    uint32_t first = raw_request;
+    CHECK(raw_drag_start(win, 1, 8, WM_DRAG_COPY, true, NULL) == -EBUSY);
+    raw_request = first;
+    int err = raw_drag_data(win, good, good_bytes, 0, &drag);
+    CHECK(err == 0 && drag != 0);
+    /* We are under the pointer: our window is the target. */
+    long n = saved_enter_size;
+    if (n > 0) {
+        memcpy(data, saved_enter, (size_t)n);
+        info = saved_enter_info;
+    } else {
+        n = expect(WM_EV_DRAG_ENTER, data, &info, ANSWER_MS);
+    }
+    CHECK(n == sizeof(struct wm_ev_drag));
+    if (n == sizeof(struct wm_ev_drag)) {
+        const struct wm_ev_drag *d = (const void *)data;
+        CHECK(d->drag == drag && d->count == 2 && d->bytes == good_bytes);
+        CHECK(d->actions == (WM_DRAG_COPY | WM_DRAG_MOVE));
+        CHECK(info.handle >= 0);
+        if (info.handle >= 0) {
+            int e2 = 0;
+            /* Our copy can be read - and not written. */
+            CHECK(shm_map(info.handle, MAP_READ | MAP_WRITE, &e2) == NULL);
+            const char *copy = shm_map(info.handle, MAP_READ, &e2);
+            CHECK(copy != NULL);
+            if (copy != NULL) {
+                CHECK(memcmp(copy, good, good_bytes) == 0);
+                memory_unmap((void *)copy);
+            }
+            handle_close(info.handle);
+        }
+    }
+    struct wm_drag_answer answer = { { WM_DRAG_ANSWER, win }, drag, WM_DRAG_COPY };
+    send(&answer, sizeof answer);
+    /* A cancel of another drag does nothing; of ours, ends it. */
+    struct wm_drag_cancel cancel = { { WM_DRAG_CANCEL, win }, drag + 77, 0 };
+    send(&cancel, sizeof cancel);
+    CHECK(expect(WM_EV_DRAG_DONE, data, &info, SILENCE_MS) == 0);
+    cancel.drag = drag;
+    send(&cancel, sizeof cancel);
+    n = expect(WM_EV_DRAG_DONE, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_drag_done));
+    if (n == sizeof(struct wm_ev_drag_done)) {
+        const struct wm_ev_drag_done *d = (const void *)data;
+        CHECK(d->drag == drag && d->result == WM_DRAG_CANCELLED);
+    }
+
+    /* 7. The drag took the press: a new one is needed. Then the button
+     * let go while the list was still coming: cancelled. */
+    CHECK(raw_drag_start(win, 2, good_bytes, WM_DRAG_COPY, true, NULL) == -EPERM);
+    write_file(DND_RAW_REPRESS, "again");
+    pressed = false;
+    deadline = uptime_ms() + 20000;
+    while (!pressed && uptime_ms() < deadline) {
+        n = receive(data, &info, 100);
+        if (n == sizeof(struct wm_ev_input) && ((struct wm_header *)data)->type == WM_EV_INPUT) {
+            const struct input_event *in = &((const struct wm_ev_input *)data)->event;
+            pressed = in->type == INPUT_EVENT_POINTER && (in->changed & BUTTON_LEFT) &&
+                      (in->buttons & BUTTON_LEFT);
+        } else if (n > 0 && info.handle >= 0) {
+            handle_close(info.handle);
+        }
+    }
+    CHECK(pressed);
+    CHECK(raw_drag_start(win, 2, good_bytes, WM_DRAG_COPY, false, NULL) == 1);
+    write_file(DND_RAW_RELEASE, "release");
+    n = expect(WM_EV_DRAG_STARTED, data, &info, 20000);
+    CHECK(n == sizeof(struct wm_ev_drag_started));
+    if (n == sizeof(struct wm_ev_drag_started))
+        CHECK(((const struct wm_ev_drag_started *)data)->error == -ECANCELED);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -876,11 +1377,19 @@ int main(int argc, char **argv)
         r = perm_target_mode();
     else if (argc == 2 && strcmp(argv[1], "perm-other") == 0)
         r = perm_other_mode();
+    else if (argc == 2 && strcmp(argv[1], "dnd-target") == 0)
+        r = dnd_target_mode();
+    else if (argc == 2 && strcmp(argv[1], "dnd-source") == 0)
+        r = dnd_source_mode();
+    else if (argc == 2 && strcmp(argv[1], "dnd-raw") == 0)
+        r = dnd_raw_mode();
     else if (argc == 1)
         r = normal_mode();
     else {
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | perm-target | "
-               "perm-other]\n       (run by the kernel tests, with the desktop)\n");
+               "perm-other |\n"
+               "              dnd-target | dnd-source | dnd-raw]\n"
+               "       (run by the kernel tests, with the desktop)\n");
         return 2;
     }
     printf("wmtest%s%s: %s\n", argc == 2 ? " " : "", argc == 2 ? argv[1] : "",
