@@ -29,7 +29,9 @@
  * a slow read runs on a thread (load_folder) while the window stays
  * live. The folder shown is read again when it changes (watch_folder:
  * its modification time, checked every 2 s), when the window gets the
- * focus back, and after every operation here.
+ * focus back, and after every operation here. Copying, moving and
+ * deleting run on a worker thread (THE JOB, jobs.c), one at a time, so
+ * browsing goes on during a long copy.
  *
  * PROGRAMS WE START
  * Opening a picture starts Photos (imgview), a text file Notepad, a
@@ -1353,37 +1355,128 @@ static void open_item(long index)
 
 /* ---------------------------------------------------------- progress -- */
 
+/* The status bar's line about long work: "Copying photo.jpg ...  42%: 1.2
+ * GB of 2.9 GB, 310 files.  Esc to cancel" (with a total, a copy says
+ * how much of it is done). */
+static void progress_line(const char *verb, const char *name, unsigned files, uint64_t bytes,
+                          uint64_t total, char *out, size_t size)
+{
+    char done[32];
+    format_bytes_short(bytes, done, sizeof done);
+    if (total > 0 && strcmp(verb, "Copying") == 0) {
+        char all[32];
+        format_bytes_short(total, all, sizeof all);
+        unsigned percent = bytes >= total ? 100 : (unsigned)(bytes * 100 / total);
+        snprintf(out, size, "%s %s ...   %u%%: %s of %s, %u files.   Esc to cancel", verb,
+                 name, percent, done, all, files);
+    } else if (strcmp(verb, "Counting") == 0) {
+        snprintf(out, size, "Counting %s ...   Esc to cancel", name);
+    } else {
+        snprintf(out, size, "%s %s ...   %u files, %s done.   Esc to cancel", verb, name,
+                 files, done);
+    }
+}
+
 /*
- * Called during long operations (fileops.c). Shows how far it got in
+ * Called while Delete counts what it would remove, before it asks (on
+ * this thread: the question needs the answer). Shows how far it got in
  * the status bar, and looks at the input without blocking: Esc cancels,
  * closing the window cancels and then quits. Other input is dropped -
- * the user is waiting for the operation - except what keeps the window
- * correct (resize, minimize).
+ * the user is waiting - except what keeps the window correct (resize,
+ * minimize). The work itself runs on a worker (THE JOB, below).
  */
-/* The size of what a copy will write, when it was counted first (0:
- * unknown): the progress line then says how much of it is done. */
-static uint64_t progress_total;
-
 static bool on_progress(void *context, const struct op_report *r, const char *verb,
                         const char *current)
 {
     (void)context;
-    char size[32], text[200];
-    format_bytes_short(r->bytes, size, sizeof size);
-    if (progress_total > 0 && strcmp(verb, "Copying") == 0) {
-        char total[32];
-        format_bytes_short(progress_total, total, sizeof total);
-        unsigned percent = r->bytes >= progress_total ? 100
-                           : (unsigned)(r->bytes * 100 / progress_total);
-        snprintf(text, sizeof text, "%s %s ...   %u%%: %s of %s, %u files.   Esc to cancel",
-                 verb, path_name(current), percent, size, total, r->files);
-    } else {
-        snprintf(text, sizeof text, "%s %s ...   %u files, %s done.   Esc to cancel", verb,
-                 path_name(current), r->files, size);
-    }
+    char text[200];
+    progress_line(verb, path_name(current), r->files, r->bytes, 0, text, sizeof text);
     show_progress(text);
     view_flush();
     return pump_events();
+}
+
+/* ------------------------------------------------------------ the job -- */
+
+/*
+ * Copying, moving and deleting run on a worker thread (jobs.c), one job
+ * at a time: `job` is it, from file_job_start until the window has read
+ * its results (job_finish, once the worker has finished and no box or
+ * menu is open). Meanwhile the window goes on as usual: the event loop
+ * wakes every JOB_SHOW_MS to show the progress, and Esc on the list
+ * cancels. A second paste or delete is refused (job_busy) - one job at a
+ * time keeps one status bar honest.
+ */
+#define JOB_SHOW_MS     100
+#define JOB_MESSAGE_MS  2500    /* another message stays this long over it */
+
+static struct file_job *job;
+static char job_line[sizeof ui.status];  /* the progress line shown last   */
+
+/* Is a job running? Then say so (`what` was refused) and true. */
+static bool job_busy(const char *what)
+{
+    if (job == NULL)
+        return false;
+    char text[sizeof ui.status];
+    snprintf(text, sizeof text, "%s must wait: Files is still busy with the work before it "
+             "(Esc on the list cancels that).", what);
+    set_status(text, true);
+    return true;
+}
+
+/* The job's progress in the status bar - unless another message came
+ * meanwhile (a Copy, a rename's...): that one is left up for a while. */
+static void show_job_progress(void)
+{
+    struct file_job_progress p;
+    file_job_progress(job, &p);
+    char text[sizeof ui.status];
+    if (file_job_cancelling(job))
+        strlcpy(text, "Cancelling ...", sizeof text);
+    else if (p.verb[0] == '\0')
+        strlcpy(text, "Starting ...   Esc to cancel", sizeof text);
+    else
+        progress_line(p.verb, p.current, p.files, p.bytes, p.total, text, sizeof text);
+    uint64_t now = uptime_ms();
+    bool other = ui.status[0] != '\0' && strcmp(ui.status, job_line) != 0 &&
+                 now + STATUS_SHOW_MS < ui.status_until + JOB_MESSAGE_MS;
+    strlcpy(job_line, text, sizeof job_line);
+    if (!other)
+        show_progress(text);
+}
+
+/* Start `j` (filled in by the caller). On failure nothing was done: say
+ * so and free it. */
+static void job_begin(struct file_job *j)
+{
+    if (j == NULL) {
+        set_status("Not enough memory to start that.", true);
+        return;
+    }
+    int err = file_job_start(j);
+    if (err < 0) {
+        files_log("could not start a worker thread: %s", error_name(err));
+        char text[200];
+        snprintf(text, sizeof text, "Files could not start the work (%s). Nothing was "
+                 "changed.", error_name(err));
+        dialog_message("Files", text);
+        file_job_free(j);
+        return;
+    }
+    job = j;
+    job_line[0] = '\0';
+    show_job_progress();
+}
+
+/* Esc on the list: stop the job (it ends at the next file or 64 KiB). */
+static bool job_cancel(void)
+{
+    if (job == NULL || file_job_finished(job))
+        return false;
+    file_job_cancel(job);
+    show_job_progress();
+    return true;
 }
 
 /* "3 folders and 25 files", "1 folder", "25 files", "nothing": counts in
@@ -1651,7 +1744,7 @@ static bool none_is_volume(const char *verb)
 
 static void delete_selected(void)
 {
-    if (ui.selected == 0)
+    if (ui.selected == 0 || job_busy("Deleting"))
         return;
     forget_delete();
     delete_paths = selected_paths(&delete_count);
@@ -1716,44 +1809,57 @@ static void refocus_after_removal(long focus)
     }
 }
 
+/* A job over delete_paths (which it takes), with the Trash's folders. */
+static struct file_job *delete_job(enum file_job_kind kind)
+{
+    struct file_job *j = file_job_new(kind, delete_paths, delete_count);
+    delete_paths = NULL;                /* the job's now, whatever happened */
+    delete_count = 0;
+    forget_delete();
+    if (j != NULL) {
+        strlcpy(j->trash, ui.trash, sizeof j->trash);
+        strlcpy(j->trash_files, ui.trash_files, sizeof j->trash_files);
+    }
+    return j;
+}
+
 static void run_delete(void)
 {
-    struct op_report r;
-    report_init(&r);
-    struct op_context ctx = { on_progress, NULL, 0 };
+    if (job_busy("Deleting")) {
+        forget_delete();
+        return;
+    }
     files_activity("deleting %lu items in %s for good", (unsigned long)delete_count,
                    ui.list.path);
-    for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
-        /* In the Trash, its note goes too. */
-        char parent[FILE_PATH_MAX];
-        path_parent(delete_paths[i], parent);
-        if (ui.trash_files[0] != '\0' && strcmp(parent, ui.trash_files) == 0)
-            trash_erase(ui.trash, path_name(delete_paths[i]), &r, &ctx);
-        else
-            delete_tree(delete_paths[i], &r, &ctx);
-        if (is_starred(delete_paths[i]))
-            set_starred(delete_paths[i], false);
+    job_begin(delete_job(FILE_JOB_DELETE));
+}
+
+static void finish_delete(struct file_job *j)
+{
+    const struct op_report *r = &j->report;
+    /* What is gone is no longer starred. */
+    for (size_t i = 0; i < j->count; i++) {
+        struct file_info info;
+        if (is_starred(j->paths[i]) && file_lstat(j->paths[i], &info) == -ENOENT)
+            set_starred(j->paths[i], false);
     }
-    size_t asked = delete_count;
-    forget_delete();
-    files_log_report("delete for good", &r);
-    ui.status[0] = '\0';
+    files_log_report("delete for good", r);
     long focus = ui.focus;
     reload(NULL, 0);
     refocus_after_removal(focus);
     char text[DIALOG_TEXT_MAX], headline[300], counts[96];
-    count_text(r.folders, r.files, counts, sizeof counts);
-    if (r.failures == 0 && !r.cancelled) {
+    count_text(r->folders, r->files, counts, sizeof counts);
+    if (r->failures == 0 && !r->cancelled) {
         snprintf(headline, sizeof headline, "Deleted %s.", counts);
         set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were deleted completely (%s "
              "deleted in all).",
-             r.cancelled ? "Cancelled." : "Not everything could be deleted.", r.items,
-             (unsigned long)asked, counts);
-    report_text(&r, headline, text, sizeof text);
-    dialog_message(r.cancelled ? "Delete cancelled" : "Delete", text);
+             r->cancelled ? "Cancelled." : "Not everything could be deleted.", r->items,
+             (unsigned long)j->count, counts);
+    report_text(r, headline, text, sizeof text);
+    dialog_message(r->cancelled ? "Delete cancelled" : "Delete", text);
 }
 
 /* Why the selection can't go to the Trash (NULL: it can). */
@@ -1780,6 +1886,8 @@ static void trash_selected(void)
         dialog_message("Move to Trash", problem);
         return;
     }
+    if (job_busy("Moving to the Trash"))
+        return;
     forget_delete();
     delete_paths = selected_paths(&delete_count);
     if (delete_paths == NULL)
@@ -1791,46 +1899,52 @@ static void trash_selected(void)
     trash_delete_paths();
 }
 
-/* Move delete_paths to the Trash now and say how it went: Delete's work,
- * and a drop on the Trash's (checked by the caller). */
+/* Move delete_paths to the Trash (on the worker): Delete's work, and a
+ * drop on the Trash's (checked by the caller). */
 static void trash_delete_paths(void)
 {
-    struct op_report r;
-    report_init(&r);
-    struct op_context ctx = { on_progress, NULL, 0 };
-    unsigned moved = 0;
+    if (job_busy("Moving to the Trash")) {
+        forget_delete();
+        return;
+    }
     files_activity("moving %lu items from %s to the Trash", (unsigned long)delete_count,
                    ui.list.path);
-    for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
-        bool was_starred = is_starred(delete_paths[i]);
-        if (trash_put(ui.trash, delete_paths[i], NULL, 0, &r, &ctx) == 0) {
-            moved++;
-            if (was_starred)
-                set_starred(delete_paths[i], false);
-        }
-    }
-    size_t asked = delete_count;
-    char first[FILE_NAME_MAX];
-    strlcpy(first, path_name(delete_paths[0]), sizeof first);
-    forget_delete();
-    files_log_report("move to the Trash", &r);
-    ui.status[0] = '\0';
+    job_begin(delete_job(FILE_JOB_TRASH));
+}
+
+static unsigned done_count(const struct file_job *j)
+{
+    unsigned n = 0;
+    for (size_t i = 0; i < j->count; i++)
+        n += j->done[i];
+    return n;
+}
+
+static void finish_trash(struct file_job *j)
+{
+    const struct op_report *r = &j->report;
+    unsigned moved = done_count(j);
+    for (size_t i = 0; i < j->count; i++)
+        if (j->done[i] && is_starred(j->paths[i]))
+            set_starred(j->paths[i], false);
+    files_log_report("move to the Trash", r);
     long focus = ui.focus;
     reload(NULL, 0);
     refocus_after_removal(focus);
     char text[DIALOG_TEXT_MAX], headline[300];
-    if (r.failures == 0 && !r.cancelled) {
+    if (r->failures == 0 && !r->cancelled) {
         if (moved == 1)
-            snprintf(headline, sizeof headline, "\"%s\" was moved to the Trash.", first);
+            snprintf(headline, sizeof headline, "\"%s\" was moved to the Trash.",
+                     path_name(j->paths[0]));
         else
             snprintf(headline, sizeof headline, "%u items were moved to the Trash.", moved);
         set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were moved to the Trash.",
-             r.cancelled ? "Cancelled." : "Not everything could be moved to the Trash.",
-             moved, (unsigned long)asked);
-    report_text(&r, headline, text, sizeof text);
+             r->cancelled ? "Cancelled." : "Not everything could be moved to the Trash.",
+             moved, (unsigned long)j->count);
+    report_text(r, headline, text, sizeof text);
     dialog_message("Move to Trash", text);
 }
 
@@ -1838,46 +1952,48 @@ static void restore_selected(void)
 {
     if (!ui.in_trash || ui.selected == 0 || strcmp(ui.list.path, ui.trash_files) != 0)
         return;
+    if (job_busy("Restoring"))
+        return;
     size_t count;
     char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
     if (paths == NULL)
         return;
-    struct op_report r;
-    report_init(&r);
-    struct op_context ctx = { on_progress, NULL, 0 };
-    unsigned restored = 0;
-    char where[FILE_PATH_MAX] = "";
     files_activity("restoring %lu items from the Trash", (unsigned long)count);
-    for (size_t i = 0; i < count && !r.cancelled; i++)
-        if (trash_restore(ui.trash, path_name(paths[i]), where, &r, &ctx) == 0)
-            restored++;
-    free(paths);
-    files_log_report("restore from the Trash", &r);
-    ui.status[0] = '\0';
+    struct file_job *j = file_job_new(FILE_JOB_RESTORE, paths, count);
+    if (j != NULL)
+        strlcpy(j->trash, ui.trash, sizeof j->trash);
+    job_begin(j);
+}
+
+static void finish_restore(struct file_job *j)
+{
+    const struct op_report *r = &j->report;
+    unsigned restored = done_count(j);
+    files_log_report("restore from the Trash", r);
     long focus = ui.focus;
     reload(NULL, 0);
     refocus_after_removal(focus);
     char text[DIALOG_TEXT_MAX], headline[300], folder[FILE_PATH_MAX];
-    if (r.failures == 0 && !r.cancelled) {
-        path_parent(where, folder);
+    if (r->failures == 0 && !r->cancelled) {
+        path_parent(j->restored_to, folder);
         if (restored == 1)
-            snprintf(headline, sizeof headline, "Restored \"%s\" to %s.", path_name(where),
-                     folder);
+            snprintf(headline, sizeof headline, "Restored \"%s\" to %s.",
+                     path_name(j->restored_to), folder);
         else
             snprintf(headline, sizeof headline, "Restored %u items.", restored);
         set_status(headline, false);
         return;
     }
     snprintf(headline, sizeof headline, "%s %u of %lu items were restored.",
-             r.cancelled ? "Cancelled." : "Not everything could be restored.", restored,
-             (unsigned long)count);
-    report_text(&r, headline, text, sizeof text);
+             r->cancelled ? "Cancelled." : "Not everything could be restored.", restored,
+             (unsigned long)j->count);
+    report_text(r, headline, text, sizeof text);
     dialog_message("Restore", text);
 }
 
 static void empty_trash(void)
 {
-    if (ui.trash[0] == '\0')
+    if (ui.trash[0] == '\0' || job_busy("Emptying the Trash"))
         return;
     size_t n = trash_count(ui.trash);
     if (n == 0) {
@@ -1894,21 +2010,27 @@ static void empty_trash(void)
 
 static void run_empty_trash(void)
 {
-    struct op_report r;
-    report_init(&r);
-    struct op_context ctx = { on_progress, NULL, 0 };
-    files_activity("emptying the Trash");
-    trash_empty(ui.trash, &r, &ctx);
     forget_delete();
-    files_log_report("empty the Trash", &r);
-    ui.status[0] = '\0';
+    if (job_busy("Emptying the Trash"))
+        return;
+    files_activity("emptying the Trash");
+    struct file_job *j = file_job_new(FILE_JOB_EMPTY_TRASH, NULL, 0);
+    if (j != NULL)
+        strlcpy(j->trash, ui.trash, sizeof j->trash);
+    job_begin(j);
+}
+
+static void finish_empty_trash(struct file_job *j)
+{
+    const struct op_report *r = &j->report;
+    files_log_report("empty the Trash", r);
     reload(NULL, 0);
-    if (r.failures == 0 && !r.cancelled) {
+    if (r->failures == 0 && !r->cancelled) {
         set_status("The Trash was emptied.", false);
         return;
     }
     char text[DIALOG_TEXT_MAX];
-    report_text(&r, r.cancelled ? "Cancelled: the Trash was emptied only in part."
+    report_text(r, r->cancelled ? "Cancelled: the Trash was emptied only in part."
                                 : "Not everything in the Trash could be deleted.",
                 text, sizeof text);
     dialog_message("Empty Trash", text);
@@ -2057,175 +2179,193 @@ static bool pending_drop;
 static bool pending_trash_drop;
 
 /*
- * Before a copy: is there room for it? The sources are counted first
- * (with progress, Esc cancels), so the copy can show how much of it is
- * done - and a copy that can't fit is refused before it writes anything,
- * instead of failing at 90% with the disk full. 1: go on; 0: refused or
- * cancelled (said so).
+ * Copy (or move, clip_cut) clip_paths into transfer_dest, on the worker
+ * (jobs.c), with progress in the status bar (Esc cancels), never
+ * overwriting (free_destination); finish_transfer says how it went. A
+ * paste, or a drop from another window or the desktop: the same work,
+ * the same checks (paste_problem per item). A copy counts its sources
+ * first: one that can't fit is refused before it writes anything, and
+ * the progress can say how much of it is done.
  */
-static int check_room_for_copy(void)
-{
-    progress_total = 0;
-    if (clip_cut)
-        return 1;           /* a move on one volume writes nothing; across, it's checked as it goes */
-    struct fs_info fs;
-    bool known = fs_info(transfer_dest, &fs) == 0 && fs.total_bytes > 0;
-    struct tree_count total = { 0, 0, 0 };
-    struct op_context ctx = { on_progress, NULL, uptime_ms() };
-    files_activity("counting what to paste into %s", transfer_dest);
-    for (size_t i = 0; i < clip_count; i++) {
-        struct tree_count one;
-        int err = tree_count(clip_paths[i], &one, &ctx);
-        if (err == -EINTR) {
-            ui.status[0] = '\0';
-            set_status("Paste cancelled.", false);
-            return 0;
-        }
-        if (err < 0)
-            return 1;       /* can't tell: let the copy say what fails */
-        total.bytes += one.bytes;
-    }
-    ui.status[0] = '\0';
-    invalidate(DIRTY_STATUS);
-    progress_total = total.bytes;
-    /* Files take whole clusters: allow a little for that. */
-    if (known && total.bytes > fs.free_bytes) {
-        char need[32], room[32], message[DIALOG_TEXT_MAX];
-        format_bytes_short(total.bytes, need, sizeof need);
-        format_bytes_short(fs.free_bytes, room, sizeof room);
-        snprintf(message, sizeof message, "There isn't enough room in %s: what you are pasting "
-                 "takes %s, and only %s is free.\n\nNothing was copied.", transfer_dest, need,
-                 room);
-        files_log("paste into %s refused: needs %lu bytes, %lu free", transfer_dest,
-                  (unsigned long)total.bytes, (unsigned long)fs.free_bytes);
-        dialog_message("Not enough room", message);
-        return 0;
-    }
-    return 1;
-}
+static bool job_from_clipboard;         /* the job's paths came from it   */
+static uint64_t job_clip_sequence;      /* ...from this clip              */
 
-/*
- * Copy (or move, clip_cut) clip_paths into transfer_dest, with progress
- * in the status bar (Esc cancels), never overwriting (free_destination),
- * and say how it went. A paste, or a drop from another window or the
- * desktop: the same work, the same checks (paste_problem per item).
- */
 static void run_transfer(void)
 {
-    if (check_room_for_copy() == 0)
+    if (job_busy(transfer_from_clipboard ? "Pasting" : clip_cut ? "Moving" : "Copying"))
         return;
-    struct op_report r;
-    report_init(&r);
-    struct op_context ctx = { on_progress, NULL, 0 };
+    char (*paths)[FILE_PATH_MAX] = malloc((clip_count > 0 ? clip_count : 1) * FILE_PATH_MAX);
+    if (paths == NULL) {
+        set_status("Not enough memory to start that.", true);
+        return;
+    }
+    memcpy(paths, clip_paths, clip_count * FILE_PATH_MAX);
+    struct file_job *j = file_job_new(FILE_JOB_TRANSFER, paths, clip_count);
+    if (j != NULL) {
+        strlcpy(j->dest, transfer_dest, sizeof j->dest);
+        j->move = clip_cut;
+        j->check_room = !clip_cut;  /* a move on one volume writes nothing; */
+                                    /* across, it's checked as it goes      */
+    }
+    job_from_clipboard = transfer_from_clipboard;
+    job_clip_sequence = clip_sequence;
     files_activity("%s %lu items into %s", clip_cut ? "moving" : "copying",
                    (unsigned long)clip_count, transfer_dest);
-    /* Names of what was pasted, to select them afterwards. */
-    char (*pasted)[FILE_NAME_MAX] = malloc(clip_count * FILE_NAME_MAX);
-    const char **names = malloc(clip_count * sizeof *names);
-    size_t pasted_count = 0, refused = 0;
-    char refusals[3][REPORT_LINE_MAX];
-    bool *done = calloc(clip_count, sizeof *done);
-    for (size_t i = 0; i < clip_count && !r.cancelled; i++) {
-        char why[REPORT_LINE_MAX];
-        const char *problem = paste_problem(clip_paths[i], transfer_dest, clip_cut, why,
-                                            sizeof why);
-        if (problem != NULL) {
-            if (refused < 3)
-                strlcpy(refusals[refused], problem, REPORT_LINE_MAX);
-            refused++;
-            continue;
-        }
-        char parent[FILE_PATH_MAX], target[FILE_PATH_MAX];
-        path_parent(clip_paths[i], parent);
-        struct file_info info;
-        bool is_folder = file_stat(clip_paths[i], &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(transfer_dest, path_name(clip_paths[i]), is_folder,
-                                   strcmp(parent, transfer_dest) == 0, target);
-        if (err < 0) {
-            report_failure(&r, "find a free name for", clip_paths[i], err);
-            continue;
-        }
-        if (strcmp(path_name(target), path_name(clip_paths[i])) != 0)
-            r.renamed++;
-        err = clip_cut ? move_tree(clip_paths[i], target, &r, &ctx)
-                       : copy_tree(clip_paths[i], target, &r, &ctx);
-        if (err == 0 && done != NULL)
-            done[i] = true;
-        /* Even a partly copied folder exists now: select it too. */
-        if (pasted != NULL && names != NULL && file_stat(target, &info) == 0) {
-            strlcpy(pasted[pasted_count], path_name(target), FILE_NAME_MAX);
-            names[pasted_count] = pasted[pasted_count];
-            pasted_count++;
-        }
+    job_begin(j);
+}
+
+/* A copy that couldn't fit: nothing was written. */
+static void say_no_room(const struct file_job *j)
+{
+    char need[32], room[32], message[DIALOG_TEXT_MAX];
+    format_bytes_short(j->need, need, sizeof need);
+    format_bytes_short(j->room, room, sizeof room);
+    snprintf(message, sizeof message, "There isn't enough room in %s: what you are pasting "
+             "takes %s, and only %s is free.\n\nNothing was copied.", j->dest, need, room);
+    files_log("paste into %s refused: needs %lu bytes, %lu free", j->dest,
+              (unsigned long)j->need, (unsigned long)j->room);
+    dialog_message("Not enough room", message);
+}
+
+static void finish_transfer(struct file_job *j)
+{
+    const struct op_report *r = &j->report;
+    if (j->no_room) {
+        say_no_room(j);
+        return;
     }
-    size_t asked = clip_count;
+    if (j->cancelled_counting) {
+        set_status("Paste cancelled.", false);
+        return;
+    }
     /* What was moved is gone from where it was: drop it from the
-     * clipboard (what failed stays, to try again). */
-    if (clip_cut && done != NULL && transfer_from_clipboard) {
-        size_t kept = 0;
-        for (size_t i = 0; i < clip_count; i++)
-            if (!done[i])
-                memmove(clip_paths[kept++], clip_paths[i], FILE_PATH_MAX);
-        clip_count = kept;
-        clipboard_after_move();
+     * clipboard (what failed stays, to try again) - unless something
+     * else was put on it meanwhile (clipboard_after_move checks). */
+    if (j->move && job_from_clipboard) {
+        char (*kept)[FILE_PATH_MAX] = malloc((j->count > 0 ? j->count : 1) * FILE_PATH_MAX);
+        if (kept != NULL) {
+            size_t n = 0;
+            for (size_t i = 0; i < j->count; i++)
+                if (!j->done[i])
+                    memcpy(kept[n++], j->paths[i], FILE_PATH_MAX);
+            free(clip_paths);
+            clip_paths = kept;
+            clip_count = n;
+            clip_cut = true;
+            clip_sequence = job_clip_sequence;
+            clipboard_after_move();
+        }
     }
-    free(done);
-    progress_total = 0;
-    files_log_report(transfer_from_clipboard ? (clip_cut ? "move (paste)" : "copy (paste)")
-                                             : (clip_cut ? "move (drop)" : "copy (drop)"), &r);
-    ui.status[0] = '\0';
+    files_log_report(job_from_clipboard ? (j->move ? "move (paste)" : "copy (paste)")
+                                        : (j->move ? "move (drop)" : "copy (drop)"), r);
     /* Into the folder shown: select what came; elsewhere (a folder row, a
-     * place), what left this folder must go from the list. */
-    if (ui.mode == MODE_FOLDER && strcmp(transfer_dest, ui.list.path) == 0)
-        reload(names, pasted_count);
-    else
+     * place, or another folder opened meanwhile), just read it again. */
+    const char **names = malloc((j->made_count > 0 ? j->made_count : 1) * sizeof *names);
+    if (names != NULL && ui.mode == MODE_FOLDER && strcmp(j->dest, ui.list.path) == 0) {
+        for (size_t i = 0; i < j->made_count; i++)
+            names[i] = j->made[i];
+        reload(names, j->made_count);
+    } else {
         reload(NULL, 0);
-    free(pasted);
+    }
     free(names);
 
     char headline[300], text[DIALOG_TEXT_MAX];
-    const char *verb = clip_cut ? "Moved" : "Copied";
+    const char *verb = j->move ? "Moved" : "Copied";
     char size[32], counts[96];
-    format_size(r.bytes, size, sizeof size);
-    count_text(r.folders, r.files, counts, sizeof counts);
-    if (r.failures == 0 && refused == 0 && !r.cancelled) {
+    format_size(r->bytes, size, sizeof size);
+    count_text(r->folders, r->files, counts, sizeof counts);
+    if (r->failures == 0 && j->refused == 0 && !r->cancelled) {
         snprintf(headline, sizeof headline, "%s %s, %s%s.", verb, counts, size,
-                 r.renamed > 0 ? "; some got a new name, as the old one was taken" : "");
+                 r->renamed > 0 ? "; some got a new name, as the old one was taken" : "");
         set_status(headline, false);
         return;
     }
     size_t n;
-    if (refused == asked)
+    if (j->refused == j->count)
         n = (size_t)snprintf(headline, sizeof headline, "Nothing was %s.",
-                             transfer_from_clipboard ? "pasted" : clip_cut ? "moved" : "copied");
+                             job_from_clipboard ? "pasted" : j->move ? "moved" : "copied");
     else
         n = (size_t)snprintf(headline, sizeof headline, "%s%s %u of %lu items completely "
                              "(%s, %s in all).",
-                             r.cancelled ? "Cancelled. " : "", verb, r.items,
-                             (unsigned long)asked, counts, size);
-    for (size_t i = 0; i < refused && i < 3 && n < sizeof headline; i++)
-        n += (size_t)snprintf(headline + n, sizeof headline - n, "\n\n%s", refusals[i]);
-    if (refused > 3 && n < sizeof headline)
+                             r->cancelled ? "Cancelled. " : "", verb, r->items,
+                             (unsigned long)j->count, counts, size);
+    for (size_t i = 0; i < j->refused && i < JOB_REFUSALS && n < sizeof headline; i++)
+        n += (size_t)snprintf(headline + n, sizeof headline - n, "\n\n%s", j->refusals[i]);
+    if (j->refused > JOB_REFUSALS && n < sizeof headline)
         snprintf(headline + n, sizeof headline - n, "\n\n(%lu items were refused in all.)",
-                 (unsigned long)refused);
-    report_text(&r, headline, text, sizeof text);
-    const char *title = transfer_from_clipboard ? "Paste" : clip_cut ? "Move" : "Copy";
+                 (unsigned long)j->refused);
+    report_text(r, headline, text, sizeof text);
+    const char *title = job_from_clipboard ? "Paste" : j->move ? "Move" : "Copy";
     char caption[40];
-    snprintf(caption, sizeof caption, "%s%s", title, r.cancelled ? " cancelled" : "");
+    snprintf(caption, sizeof caption, "%s%s", title, r->cancelled ? " cancelled" : "");
     dialog_message(caption, text);
+}
+
+/* The job has finished: join its worker, read the folder again and say
+ * how it went - once no box or menu is open (the answer is a box, and a
+ * menu belongs to the listing a reload replaces). */
+static void job_finish(void)
+{
+    struct file_job *j = job;
+    job = NULL;
+    file_job_wait(j);
+    if (ui.status[0] != '\0' && strcmp(ui.status, job_line) == 0) {
+        ui.status[0] = '\0';
+        invalidate(DIRTY_STATUS);
+    }
+    switch (j->kind) {
+    case FILE_JOB_TRANSFER:    finish_transfer(j); break;
+    case FILE_JOB_DELETE:      finish_delete(j); break;
+    case FILE_JOB_TRASH:       finish_trash(j); break;
+    case FILE_JOB_RESTORE:     finish_restore(j); break;
+    case FILE_JOB_EMPTY_TRASH: finish_empty_trash(j); break;
+    }
+    file_job_free(j);
+}
+
+/* Once per pass of the event loop: the job's progress, or its end. */
+static void watch_job(void)
+{
+    static uint64_t shown;
+    if (job == NULL)
+        return;
+    if (file_job_finished(job)) {
+        if (!dialog_open() && !menu_is_open())
+            job_finish();
+        return;
+    }
+    uint64_t now = uptime_ms();
+    if (now - shown >= JOB_SHOW_MS) {
+        shown = now;
+        show_job_progress();
+    }
+}
+
+/* Files is closing: stop the job and wait for its worker (a half-copied
+ * file is removed by it), keeping its problems in the log. */
+static void job_quit(void)
+{
+    if (job == NULL)
+        return;
+    file_job_cancel(job);
+    file_job_wait(job);
+    files_log_report("work stopped as Files closed", &job->report);
+    file_job_free(job);
+    job = NULL;
 }
 
 static void run_paste(void)
 {
-    if (!can_change_here() || !clipboard_load())
+    if (job_busy("Pasting") || !can_change_here() || !clipboard_load())
         return;
     strlcpy(transfer_dest, ui.list.path, sizeof transfer_dest);
     transfer_from_clipboard = true;
     run_transfer();
 }
 
-/* Work that must happen after a dialog has closed (so the box isn't
- * left on screen during a long operation). */
+/* Work that starts after a dialog has closed (the question's box, or a
+ * message about the drop). */
 static void run_pending(void)
 {
     if (pending_confirmed && !dialog_open()) {
@@ -2942,6 +3082,9 @@ static void watch_drives(bool force)
  * to read it again. A change within the second it was read can't be
  * told from the read itself: then it is read once more, a second later.
  * A folder that disappeared is noticed the same way (reload goes up).
+ * Not while a copy or delete runs (THE JOB): the folder may change with
+ * every file then, and it is read again when the job ends. (There are no
+ * change notifications from the kernel yet: K164's other half.)
  */
 static void watch_folder(void)
 {
@@ -2951,7 +3094,7 @@ static void watch_folder(void)
         return;
     last_check = now_ms;
     if (!watch_valid || ui.mode != MODE_FOLDER || dialog_open() || menu_is_open() ||
-        pending_confirmed || pending_paste)
+        pending_confirmed || pending_paste || job != NULL)
         return;
     struct file_info info;
     int64_t now = 0;
@@ -3531,6 +3674,8 @@ static void list_key(const struct input_event *e)
         }
         return;
     case KEY_ESCAPE:
+        if (job_cancel())
+            return;                     /* the copy (or delete) first */
         find_length = 0;
         if (ui.selected == 0 && ui.search.length > 0) {
             field_set(&ui.search, &ui.search_scroll, "");
@@ -4020,6 +4165,8 @@ static int run(const char *start, const char *crashed_in)
         uint64_t timeout = ui.visible ? DRIVES_CHECK_MS : TIMEOUT_FOREVER;
         if (child_count > 0 || ui.status[0] != '\0')
             timeout = 500;
+        if (job != NULL)
+            timeout = JOB_SHOW_MS;      /* its progress, and its end */
         struct wm_event e;
         int r = wm_wait_event(&e, timeout);
         if (r < 0) {
@@ -4099,6 +4246,7 @@ static int run(const char *start, const char *crashed_in)
             r = wm_wait_event(&e, 0);
         }
         reap_children();
+        watch_job();
         expire_status();
         watch_clipboard();
         if (ui.window != NULL)
@@ -4109,6 +4257,7 @@ static int run(const char *start, const char *crashed_in)
             view_flush();
     }
 
+    job_quit();
     reap_children();
     if (!screen_gone)
         remember_state();

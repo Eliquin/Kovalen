@@ -124,8 +124,19 @@ static void write_line(const char *line, size_t length)
         append_to(FILES_LOG_FALLBACK, line, length);
 }
 
+/* files_log runs on the window's thread and on a copy's worker (jobs.c:
+ * its failures are logged as they happen): the burst counts and the
+ * file's lines are one thread's at a time. */
+static mutex_t log_lock;
+
 void files_log(const char *format, ...)
 {
+    char line[FILES_LINE_MAX], when[32], what[FILES_LINE_MAX];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(what, sizeof what, format, args);
+    va_end(args);
+    mutex_lock(&log_lock);
     problems_logged++;
     uint64_t now = uptime_ms();
     if (burst_start == 0 || now - burst_start > FILES_BURST_MS) {
@@ -134,13 +145,9 @@ void files_log(const char *format, ...)
     }
     if (++burst_count > FILES_BURST) {
         dropped++;
+        mutex_unlock(&log_lock);
         return;
     }
-    char line[FILES_LINE_MAX], when[32], what[FILES_LINE_MAX];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(what, sizeof what, format, args);
-    va_end(args);
     /* The kernel log too (K144), where `log problems` and the System
      * Monitor count it; the kernel puts "files[pid] uid N:" in front and
      * cleans the text itself. Not from the self-test. */
@@ -167,6 +174,7 @@ void files_log(const char *format, ...)
     write_line(line, n);
     if (!log_quiet)
         console_write(line, n);
+    mutex_unlock(&log_lock);
 }
 
 void files_log_report(const char *what, const struct op_report *r)
