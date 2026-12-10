@@ -18,7 +18,9 @@
  *                   minimize / restore / polite close, also of another
  *                   program's window;
  *   wmtest perm-*   the permission rule: a program of another user sees
- *                   none of root's windows and may not act on them.
+ *                   none of root's windows and may not act on them;
+ *   wmtest list-flood(-raw)   a watcher that reads nothing loses change
+ *                   events, gets one "list again" marker, and lists right.
  * Finally the whole round - desktop, programs, windows, frames - must give
  * back every page of kernel memory (mm/leakcheck.h).
  */
@@ -318,6 +320,23 @@ KTEST(desktop_paces_frames_and_keeps_a_window_list)
     KCHECK_EQ(frames, 0);
     KCHECK_EQ(list, 0);
     KCHECK_EQ(permission, 0);
+    KCHECK(!screen_console_detached());
+}
+
+/* K123: a watcher too busy to read its window-list changes loses some;
+ * it is told so once ("list again"), and a list made then is right -
+ * through the wm library and by hand. */
+KTEST(desktop_tells_a_busy_watcher_to_list_again)
+{
+    if (screen_width() == 0)
+        return;
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    int library = run_wmtest("list-flood", 60000);
+    int raw = run_wmtest("list-flood-raw", 60000);
+    stop_desktop(desktop);
+    KCHECK_EQ(library, 0);
+    KCHECK_EQ(raw, 0);
     KCHECK(!screen_console_detached());
 }
 

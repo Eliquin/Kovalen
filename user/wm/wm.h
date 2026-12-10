@@ -85,7 +85,8 @@ enum wm_event_type {
                                screen back: nothing more will work; exit */
     WM_EVENT_TRAY,          /* a tray icon was clicked: tray_id, button     */
     WM_EVENT_FRAME,         /* a frame callback: draw now (frame)           */
-    WM_EVENT_WINDOW_LIST,   /* a watched window changed: change, entry      */
+    WM_EVENT_WINDOW_LIST,   /* a watched window changed: change, entry (or
+                               WM_CHANGE_LIST_AGAIN: some were lost)       */
     WM_EVENT_ATTENTION,     /* secure screen only: Ctrl+Alt+Del was pressed */
     WM_EVENT_TRAY_MENU,     /* a tray icon's menu item was chosen: tray_id, item */
     WM_EVENT_SUMMON,        /* the person asked for us (Ctrl+Space): show up */
@@ -262,9 +263,14 @@ uint64_t wm_frame_period_ns(void);
  * wm_list_windows: up to `max` windows, oldest first; the count, or a
  * negative error. wm_watch_windows(true): WM_EVENT_WINDOW_LIST events
  * (window NULL) for every change from now on; the program stays
- * connected while watching. wm_window_control: WM_ACTION_ACTIVATE /
- * MINIMIZE / RESTORE / CLOSE (polite) on window `id`; 0, -ENOENT,
- * -EPERM, -EINVAL. All: -ENOENT without a desktop.
+ * connected while watching. If some were lost (the program was too busy
+ * to read them), one event with change WM_CHANGE_LIST_AGAIN and an empty
+ * entry comes instead, and the changes queued before it are dropped:
+ * call wm_list_windows then, and apply the changes after it as usual
+ * (a watcher starts the same way: watch, then list).
+ * wm_window_control: WM_ACTION_ACTIVATE / MINIMIZE / RESTORE / CLOSE
+ * (polite) on window `id`; 0, -ENOENT, -EPERM, -EINVAL. All: -ENOENT
+ * without a desktop.
  */
 long wm_list_windows(struct wm_window_entry *out, size_t max);
 int  wm_watch_windows(bool on);

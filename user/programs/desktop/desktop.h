@@ -210,6 +210,8 @@ struct client {
     uint32_t uid;                       /* the user it runs as (SYS_STATS) */
     char     program[WM_PROGRAM_MAX];   /* its program's name              */
     bool     watching;                  /* WM_WATCH_WINDOWS is on          */
+    uint32_t list_lost;                 /* change events dropped, not yet
+                                           told (WM_EV_WINDOW_LIST_OVERFLOW) */
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -631,6 +633,9 @@ void winlist_changed(struct window *w, uint32_t change);
 /* The protocol requests. */
 void winlist_list(struct client *c, const struct wm_list_windows *m);
 void winlist_watch(struct client *c, const struct wm_watch_windows *m);
+/* A change event for c had to be dropped (its backlog is full): it gets
+ * one WM_EV_WINDOW_LIST_OVERFLOW once there is room (main.c). */
+void winlist_lost(struct client *c);
 void winlist_action(struct client *c, const struct wm_window_action *m);
 /* Can anybody see w right now? (Not minimized, not entirely covered by
  * windows above it, not behind the lock screen.) */

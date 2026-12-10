@@ -14,6 +14,9 @@
  *                   repainting only its rectangle, no memory growth
  *   wmtest list     the window list: contents, change events, actions on
  *                   our own windows and on another program's (wmtest victim)
+ *   wmtest list-flood / list-flood-raw   a watcher too busy to read its
+ *                   change events: one "list again" marker, and a list
+ *                   made then is right (with the library, and by hand)
  *   wmtest perm-target / perm-other   the permission rule: perm-other runs
  *                   as another user (the kernel test starts it so) and may
  *                   neither see nor touch perm-target's window
@@ -749,6 +752,238 @@ static int list_mode(void)
     return failures == 0 ? 0 : 1;
 }
 
+/* ----------------------------------------- the window list's overflow -- */
+
+/*
+ * K123: a watcher that reads nothing while windows change loses change
+ * events (its port and the desktop's backlog for it fill up). The
+ * desktop then sends ONE WM_EV_WINDOW_LIST_OVERFLOW once it reads again,
+ * and the library turns it into one WM_CHANGE_LIST_AGAIN; a list made
+ * then is right. Window A is retitled FLOOD_TITLES times, B is closed
+ * half-way, C stays as it was.
+ */
+#define FLOOD_TITLES   300
+#define FLOOD_FINAL    "flood final"
+
+/* Window id's entry in list[0..n), or NULL. */
+static const struct wm_window_entry *entry_in(const struct wm_window_entry *list, long n,
+                                              uint32_t id)
+{
+    for (long i = 0; i < n; i++)
+        if (list[i].id == id)
+            return &list[i];
+    return NULL;
+}
+
+static void check_flooded_list(const struct wm_window_entry *list, long n, uint32_t ida,
+                               uint32_t idb, uint32_t idc)
+{
+    const struct wm_window_entry *a = entry_in(list, n, ida);
+    CHECK(a != NULL && strcmp(a->title, FLOOD_FINAL) == 0);
+    CHECK(entry_in(list, n, idb) == NULL);      /* closed while we were deaf */
+    CHECK(entry_in(list, n, idc) != NULL);
+}
+
+static int list_flood_mode(void)
+{
+    struct wm_window *a = plain_window("flood A", 200, 120);
+    struct wm_window *b = plain_window("flood B", 200, 120);
+    struct wm_window *c = plain_window("flood C", 200, 120);
+    if (a == NULL || b == NULL || c == NULL)
+        return 1;
+    uint32_t ida = wm_window_id(a), idb = wm_window_id(b), idc = wm_window_id(c);
+    sleep_ms(100);
+    CHECK(wm_watch_windows(true) == 0);
+
+    /* Deaf: change things, read nothing. A title the desktop's full
+     * queue refuses is simply lost, so go at its pace (and pause before
+     * the two changes that must arrive). */
+    char title[WM_TITLE_MAX];
+    for (int i = 0; i < FLOOD_TITLES; i++) {
+        snprintf(title, sizeof title, "flood %d", i);
+        CHECK(wm_window_set_title(a, title) == 0);
+        if (i % 8 == 7)
+            sleep_ms(2);
+        if (i == FLOOD_TITLES / 2) {
+            sleep_ms(50);
+            wm_window_close(b);
+        }
+    }
+    sleep_ms(50);
+    CHECK(wm_window_set_title(a, FLOOD_FINAL) == 0);
+    sleep_ms(300);
+
+    /* Awake: the marker comes, after fewer title changes than were made. */
+    int titles = 0, again = 0;
+    struct wm_event e;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    while (again == 0 && uptime_ms() < deadline) {
+        int r = wm_wait_event(&e, deadline - uptime_ms());
+        if (r < 0)
+            break;
+        if (r == 1 && e.type == WM_EVENT_WINDOW_LIST && e.change == WM_CHANGE_TITLE)
+            titles++;
+        if (r == 1 && e.type == WM_EVENT_WINDOW_LIST && e.change == WM_CHANGE_LIST_AGAIN) {
+            again++;
+            CHECK(e.window == NULL && e.entry.id == 0);
+        }
+    }
+    printf("wmtest list-flood: %d title changes made, %d seen before the marker\n",
+           FLOOD_TITLES + 1, titles);
+    CHECK(again == 1);
+    CHECK(titles < FLOOD_TITLES + 1);
+
+    /* Listing again gives the windows as they are now. */
+    static struct wm_window_entry list[64];
+    long n = wm_list_windows(list, 64);
+    CHECK(n >= 2);
+    check_flooded_list(list, n, ida, idb, idc);
+
+    /* Nothing more is lost now: at most one more marker (the library may
+     * have made the first from an overflow of its own queue, before the
+     * desktop's came), and a new change comes through as a change. */
+    deadline = uptime_ms() + SILENCE_MS;
+    while (uptime_ms() < deadline)
+        if (wm_wait_event(&e, deadline - uptime_ms()) == 1 && e.type == WM_EVENT_WINDOW_LIST &&
+            e.change == WM_CHANGE_LIST_AGAIN)
+            again++;
+    CHECK(again <= 2);
+    CHECK(wm_window_set_title(c, "flood C2") == 0);
+    CHECK(wait_change(idc, WM_CHANGE_TITLE, ANSWER_MS));
+    CHECK(wm_watch_windows(false) == 0);
+    wm_window_close(c);
+    wm_window_close(a);
+    return failures == 0 ? 0 : 1;
+}
+
+/* Send to the desktop, waiting while its queue is full. */
+static void send_surely(const void *data, size_t size)
+{
+    int err;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    while ((err = port_send(server, data, size, NO_HANDLE, 0)) == -EAGAIN &&
+           uptime_ms() < deadline)
+        sleep_ms(1);
+    CHECK(err == 0);
+}
+
+static void raw_title(uint32_t window, const char *text)
+{
+    struct wm_set_title t;
+    memset(&t, 0, sizeof t);
+    t.header.type = WM_SET_TITLE;
+    t.header.window = window;
+    strlcpy(t.title, text, sizeof t.title);
+    send_surely(&t, sizeof t);
+}
+
+/* The window list by hand, page by page, into list[0..max); the count. */
+static long raw_list(struct wm_window_entry *list, long max)
+{
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    long count = 0;
+    uint32_t after = 0;
+    for (uint32_t page = 0; page < 8; page++) {
+        struct wm_list_windows ask = { { WM_LIST_WINDOWS, 0 }, 900 + page, after };
+        send_surely(&ask, sizeof ask);
+        bool more = false;
+        for (;;) {
+            long n = receive(data, &info, ANSWER_MS);
+            CHECK(n > 0);
+            if (n <= 0)
+                return count;
+            if (info.handle >= 0)
+                handle_close(info.handle);
+            const struct wm_header *h = (const struct wm_header *)data;
+            if (h->type == WM_EV_WINDOW && n == sizeof(struct wm_ev_window) && count < max) {
+                list[count++] = ((const struct wm_ev_window *)data)->entry;
+                after = list[count - 1].id;
+            } else if (h->type == WM_EV_WINDOW_LIST_END &&
+                       n == sizeof(struct wm_ev_window_list_end)) {
+                more = ((const struct wm_ev_window_list_end *)data)->more != 0;
+                break;
+            }
+        }
+        if (!more)
+            break;
+    }
+    return count;
+}
+
+/* The same by hand, to count exactly: every change is either seen or
+ * counted in the one marker's `lost`, and the marker comes after all
+ * that was waiting (here: after every change, all made before we read). */
+static int list_flood_raw_mode(void)
+{
+    server = port_lookup(WM_PORT_NAME);
+    events = port_create();
+    CHECK(server >= 0 && events >= 0);
+    if (server < 0 || events < 0)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    struct wm_hello hello = { { WM_HELLO, 0 }, WM_PROTOCOL_VERSION, 0 };
+    CHECK(port_send(server, &hello, sizeof hello, events, RIGHT_SEND) == 0);
+    if (expect(WM_EV_WELCOME, data, &info, ANSWER_MS) != sizeof(struct wm_ev_welcome))
+        return 1;
+    desktop_pid = info.sender_pid;
+    int64_t ida = create(160, 100, 0, 1), idb = create(160, 100, 0, 2);
+    int64_t idc = create(160, 100, 0, 3);
+    CHECK(ida > 0 && idb > 0 && idc > 0);
+    if (ida <= 0 || idb <= 0 || idc <= 0)
+        return 1;
+    struct wm_watch_windows watch = { { WM_WATCH_WINDOWS, 0 }, 1, 0 };
+    send_surely(&watch, sizeof watch);
+
+    char title[WM_TITLE_MAX];
+    for (int i = 0; i < FLOOD_TITLES; i++) {
+        snprintf(title, sizeof title, "flood %d", i);
+        raw_title((uint32_t)ida, title);
+        if (i == FLOOD_TITLES / 2) {
+            struct wm_header destroy = { WM_DESTROY, (uint32_t)idb };
+            send_surely(&destroy, sizeof destroy);
+        }
+    }
+    raw_title((uint32_t)ida, FLOOD_FINAL);
+    sleep_ms(300);
+
+    int changes = 0, markers = 0, after_marker = 0;
+    uint32_t lost = 0;
+    for (;;) {
+        long n = receive(data, &info, SILENCE_MS);
+        if (n <= 0)
+            break;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        const struct wm_header *h = (const struct wm_header *)data;
+        if (h->type == WM_EV_WINDOW_CHANGED && n == sizeof(struct wm_ev_window)) {
+            changes++;
+            after_marker += markers > 0;
+        } else if (h->type == WM_EV_WINDOW_LIST_OVERFLOW &&
+                   n == sizeof(struct wm_ev_window_list_overflow)) {
+            const struct wm_ev_window_list_overflow *m = (const void *)data;
+            CHECK(info.sender_pid == desktop_pid && h->window == 0 && m->reserved == 0);
+            markers++;
+            lost += m->lost;
+        }
+    }
+    printf("wmtest list-flood-raw: %d changes seen, %d marker(s) for %u lost\n", changes,
+           markers, lost);
+    CHECK(markers == 1);
+    CHECK(lost > 0);
+    CHECK(after_marker == 0);
+    /* FLOOD_TITLES + 1 titles and B's closing at least (focus changes
+     * may add some). */
+    CHECK((uint32_t)changes + lost >= FLOOD_TITLES + 2);
+
+    static struct wm_window_entry list[64];
+    long count = raw_list(list, 64);
+    check_flooded_list(list, count, (uint32_t)ida, (uint32_t)idb, (uint32_t)idc);
+    /* Leaving without closing: the desktop removes our windows. */
+    return failures == 0 ? 0 : 1;
+}
+
 /* A window that waits to be closed politely (exit 0), or gives up. */
 static int victim_mode(void)
 {
@@ -1373,6 +1608,10 @@ int main(int argc, char **argv)
         r = list_mode();
     else if (argc == 2 && strcmp(argv[1], "victim") == 0)
         r = victim_mode();
+    else if (argc == 2 && strcmp(argv[1], "list-flood") == 0)
+        r = list_flood_mode();
+    else if (argc == 2 && strcmp(argv[1], "list-flood-raw") == 0)
+        r = list_flood_raw_mode();
     else if (argc == 2 && strcmp(argv[1], "perm-target") == 0)
         r = perm_target_mode();
     else if (argc == 2 && strcmp(argv[1], "perm-other") == 0)
@@ -1386,8 +1625,8 @@ int main(int argc, char **argv)
     else if (argc == 1)
         r = normal_mode();
     else {
-        printf("usage: wmtest [raw | gone | frames | stall | list | victim | perm-target | "
-               "perm-other |\n"
+        printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
+               "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;

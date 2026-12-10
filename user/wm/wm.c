@@ -96,6 +96,8 @@ static struct {
     uint32_t         next_request;
     uint32_t         tray;              /* bit i: tray icon i is shown      */
     bool             watching;          /* wm_watch_windows(true)           */
+    bool             list_lost;         /* window-list events were lost: a
+                                           WM_CHANGE_LIST_AGAIN is due      */
     uint64_t         period_ns;         /* one refresh of the screen        */
 
     /* STANDALONE */
@@ -171,7 +173,8 @@ static bool any_window_open(void)
 
 /* Hand an event to the program (later, from wm_wait_event). When the
  * queue is full, plain pointer movements are dropped first: losing one
- * is harmless; losing a click or a key is not. */
+ * is harmless; losing a click or a key is not. A lost window-list change
+ * is made good by a WM_CHANGE_LIST_AGAIN (take_event). */
 static void push_event(const struct wm_event *e)
 {
     bool motion = e->type == WM_EVENT_POINTER && e->input.changed == 0 &&
@@ -180,6 +183,8 @@ static void push_event(const struct wm_event *e)
         if (motion)
             return;
         /* Make room: drop the oldest event. */
+        if (wm.queue[wm.head].type == WM_EVENT_WINDOW_LIST && wm.watching)
+            wm.list_lost = true;
         wm.head = (wm.head + 1) % EVENT_QUEUE;
         wm.count--;
     }
@@ -729,6 +734,12 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_WINDOW_LIST_OVERFLOW:
+        /* The desktop lost change events for us: the program lists the
+         * windows again (take_event hands it WM_CHANGE_LIST_AGAIN). */
+        if (wm.watching && size >= (long)sizeof(struct wm_ev_window_list_overflow))
+            wm.list_lost = true;
+        break;
     case WM_EV_WINDOW_CHANGED: {
         const struct wm_ev_window *m = (const struct wm_ev_window *)data;
         if (!wm.watching || size < (long)sizeof *m)
@@ -1246,6 +1257,36 @@ static bool is_plain_move(const struct wm_event *e)
            e->input.wheel == 0 && e->input.hwheel == 0;
 }
 
+/* Forget the window-list events still queued. */
+static void forget_list_events(void)
+{
+    unsigned kept = 0;
+    for (unsigned i = 0; i < wm.count; i++) {
+        struct wm_event e = wm.queue[(wm.head + i) % EVENT_QUEUE];
+        if (e.type != WM_EVENT_WINDOW_LIST)
+            wm.queue[(wm.head + kept++) % EVENT_QUEUE] = e;
+    }
+    wm.count = kept;
+}
+
+/*
+ * Window-list changes were lost (by the desktop, which said so with
+ * WM_EV_WINDOW_LIST_OVERFLOW, or here, in a full queue): one
+ * WM_CHANGE_LIST_AGAIN, however many. The program lists the windows when
+ * it takes it - so the list is as new as any change still queued, and
+ * those are dropped: one list replaces them all, and a stale one applied
+ * after it could only make the program's view wrong again.
+ */
+static void take_list_again(struct wm_event *out)
+{
+    wm.list_lost = false;
+    forget_list_events();
+    memset(out, 0, sizeof *out);
+    out->type = WM_EVENT_WINDOW_LIST;
+    out->window = NULL;
+    out->change = WM_CHANGE_LIST_AGAIN;
+}
+
 /*
  * Take the next event from the queue. Consecutive plain pointer moves for
  * the same window (same buttons held) are merged into the LAST one, with
@@ -1256,6 +1297,10 @@ static bool is_plain_move(const struct wm_event *e)
  */
 static void take_event(struct wm_event *out)
 {
+    if (wm.list_lost) {
+        take_list_again(out);
+        return;
+    }
     *out = wm.queue[wm.head];
     wm.head = (wm.head + 1) % EVENT_QUEUE;
     wm.count--;
@@ -1311,7 +1356,7 @@ int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extr
     }
     uint64_t start = uptime_ms();
     for (;;) {
-        if (wm.count > 0) {
+        if (wm.count > 0 || wm.list_lost) {
             take_event(out);
             return 1;
         }
@@ -1375,7 +1420,7 @@ int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extr
             if (items[1].ready & (HANDLE_HUNG_UP | HANDLE_INVALID))
                 push_gone();
         }
-        if (timeout_ms == 0 && wm.count == 0)
+        if (timeout_ms == 0 && wm.count == 0 && !wm.list_lost)
             return 0;
     }
 }
@@ -1539,16 +1584,11 @@ int wm_watch_windows(bool on)
     err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
     if (err == 0)
         wm.watching = on;
-    if (!on) {
-        /* Forget change events still queued: nobody wants them now. */
-        unsigned kept = 0;
-        for (unsigned i = 0; i < wm.count; i++) {
-            struct wm_event e = wm.queue[(wm.head + i) % EVENT_QUEUE];
-            if (e.type != WM_EVENT_WINDOW_LIST)
-                wm.queue[(wm.head + kept++) % EVENT_QUEUE] = e;
-        }
-        wm.count = kept;
-    }
+    /* Off: nobody wants the changes still queued. On: the program lists
+     * the windows now, as it must anyway. */
+    wm.list_lost = false;
+    if (!on)
+        forget_list_events();
     disconnect_if_unused();
     return err;
 }
