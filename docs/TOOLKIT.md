@@ -1,7 +1,8 @@
 # The Kovalen toolkit (design, December 2026)
 
-Status: **design, agreed in principle with the owner; not started.**
-Working name: `kui` (Kovalen UI). The name is the owner's to change.
+Status: **design agreed with the owner (TK0 done, December 2026); not
+started.** Name: **Kovalen UI**, `kui` in code. The owner's answers are
+in section 12; two of them added sections 6a, 6b and 6c.
 Plan steps: PLAN.md "The toolkit (TK0-TK10)". Debt it closes: K15
 ("every app has its own controls"), K300's follow-ups.
 
@@ -75,8 +76,16 @@ SDK and the App Store (ROADMAP "Later: apps from strangers").
    Rust, C# - is a binding over it. The C rules (section 7) are chosen
    so that C# can call it directly.
 4. **The look lives in one place**: a theme made of named tokens
-   (colours, spacing, radii, type sizes). Apps name tokens, never
-   colours. Changing the theme changes every app.
+   (colours, spacing, radii, type sizes). By default apps name tokens,
+   not colours, so changing the theme changes every app. An app that
+   wants its own look overrides tokens and properties for its own
+   windows (section 6b); it never has to fork a control to do it.
+9. **Today's apps are the reference look.** The default theme and
+   controls reproduce what Disks, Files, Search, System Monitor,
+   Calculator, Task Manager and Calendar look like now (section 6a).
+10. **Everything a designer tool needs is exposed**: every element
+    describes its own properties, so a future Kovalen IDE can list,
+    edit and preview them (section 6c).
 5. **Security is part of the toolkit**, not added later: the system
    owns file choosing, password fields and anything that grants rights
    (section 9).
@@ -199,9 +208,12 @@ model allows **custom elements**: an element that draws itself into its
 rectangle with `gfx` and handles its own input, inside a declarative
 window. Nothing forces a whole app through the diff.
 
-There is **no markup language** (like XAML) in the first versions: the
-view is code. A markup format can be added on top later if it earns its
-place; it can never be the only way.
+Code is the main way to write a view. Because the owner wants a
+visual designer later (section 6c), the toolkit also gets a **layout
+file** - a plain, versioned text description of an element tree with
+its properties - that the designer saves and an app loads. It is a
+second way in, never the only one: anything a layout file can say, the
+C interface can say.
 
 ## 6. What the core provides
 
@@ -229,9 +241,10 @@ drag and drop through the existing window protocol (`WM_DRAG_*`).
 **Theme:** the tokens in `look.h` become a theme file
 (`/res/themes/*.theme`): colours by role (window, surface, text,
 secondary text, accent, danger...), spacing steps, radii, type scale,
-motion durations. Dark is the default (today's look); light and
-high-contrast themes are files, not code. Apps may add their own tokens
-but can't override the system's.
+motion durations. Dark is the default (today's look, section 6a); a
+**light theme comes in TK2** next to it, and high contrast in TK9. They
+are files, not code. How an app overrides the look for itself is
+section 6b.
 
 **Text:** the fonts in `/res/fonts`; UTF-8 everywhere in the API;
 shaping and right-to-left later (HarfBuzz is in PLAN.md "Reusing
@@ -245,6 +258,102 @@ costs little and is nearly impossible to add to apps afterwards.
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce
 motion".
+
+## 6a. The reference look: today's apps
+
+The owner likes the look and feel of the apps as they are: **Disks,
+Files, Search, System Monitor, Calculator, Task Manager and Calendar**.
+The toolkit keeps it; it does not invent a new style.
+
+- **The default theme is measured, not designed.** In TK1 the colours,
+  spacing, radii, font sizes, row heights, hover and pressed states and
+  focus rings are read out of these apps and `look.h` into the dark
+  theme file. Where the apps differ from each other, the choice is
+  written down in the theme file's comments and shown to the owner.
+- **Golden images of today's apps are taken before any app moves.**
+  Each app's self-test already renders its windows headless; those
+  frames are kept as the reference.
+- **An app moved to the toolkit must match its reference** (TK4, TK7):
+  its windows are compared with the old frames, and every pixel
+  difference is either zero or listed and accepted by the owner. Moving
+  an app is not a redesign.
+- The light theme (TK2) is the same design with light roles: same
+  spacing, shapes and fonts, new colours.
+
+## 6b. Styling: an app can give itself its own look
+
+The defaults are the system look, but a developer may want an app that
+looks different - its own colours, fonts, sizes, shapes. Everything
+visual is a property that can be overridden, in four layers. Each layer
+overrides the one before it:
+
+1. **System theme**: the user's chosen theme (dark, light, high
+   contrast). The defaults.
+2. **App theme**: an app may ship a theme file in its `.kapp` that
+   overrides any token - accent colour, window background, radii, the
+   type scale, a font from the app's own files - for its own windows
+   only. It can also add tokens of its own ("brand-green").
+3. **Style classes**: a named set of properties ("big-call-to-action",
+   "danger-outline") defined once in the app theme or in code and given
+   to any element. Like CSS classes, without CSS's cascade puzzles:
+   there are no selectors, an element lists the classes it has, and
+   later classes win.
+4. **Properties on one element**: set directly in the view, for example
+   `KUI_STYLE(.background = KUI_COLOR(0x1e88e5), .radius = 12,
+   .font = "Display", .font_size = 20)`.
+
+**What can be styled**, for every element, documented per element:
+colours (background, text, border, accent, icon), font family, size
+and weight, padding, margins, minimum/maximum size, corner radius,
+border width, shadow, opacity, background image, icon, and a separate
+value for each **state** - normal, hover, pressed, focused, selected,
+disabled, checked.
+
+**Replacing the drawing.** When properties aren't enough, an element
+can be given a **custom painter**: the app draws the button (or slider,
+or list row) itself with `gfx`, while the toolkit keeps its behaviour -
+clicking, keyboard use, focus, accessibility. A cool-looking control
+stays a real control.
+
+**Limits that protect the user** (and nothing else):
+- The user's accessibility choices win over the app: high contrast,
+  text scaling and "reduce motion" replace an app's colours, sizes and
+  animations. An app can't hide the keyboard focus ring.
+- System-owned surfaces - the file chooser, password fields, the root
+  dialog, the secure screen - can't be restyled by an app (section 9):
+  if any app could draw them, any app could fake them.
+- An app's styles reach only its own windows, never another app's or
+  the desktop.
+
+## 6c. Ready for a designer: a Kovalen IDE later
+
+The owner wants a development app later - like Visual Studio - in which
+people build apps for Kovalen. The toolkit is shaped for it now, because
+these are hard to add afterwards:
+
+- **Every element describes itself.** A catalogue in the toolkit
+  (`kui_catalog`) lists each element: its name, its properties with
+  type, default, allowed range and whether it can change at run time,
+  its events, its states and its accessibility role. The C headers,
+  the documentation, the Lua/C# bindings and the designer's property
+  panel are all generated from this one list, so they can't drift
+  apart.
+- **Layout files** (section 5): what the designer saves. Versioned,
+  readable, diff-friendly text; loaded and checked by the toolkit like
+  any other untrusted input (fuzzed).
+- **Live preview**: the toolkit renders headless into a surface, so the
+  designer shows a real preview of a layout, in any theme and at any
+  scale, without running the app.
+- **Inspector**: a running app can, when the developer allows it, show
+  its element tree and each element's current properties and styles -
+  like a web browser's developer tools. Off for installed apps unless
+  the user turns it on.
+- **Themes as editable files**: a designer can edit an app theme and
+  see every window change at once.
+
+The IDE itself is a later project (ROADMAP). The toolkit's part is the
+catalogue, the layout files, the headless preview and the inspector:
+steps TK3b and TK8.
 
 ## 7. The C interface: rules that keep it stable and bindable
 
@@ -330,30 +439,35 @@ toolkit" rule honest without refusing good programs.
 | Step | What | Done when |
 |---|---|---|
 | **TK0** | This design reviewed by the owner; name chosen; open questions (section 12) answered | owner's yes |
-| **TK1** | Core: element tree, the diff by id, layout (row, column, stack, grid, scroll), events, focus and Tab order, theme tokens from `look.h`, rendering through `look`/`gfx`, headless rendering for tests | a test app's golden images match; layout fuzzed on the host |
-| **TK2** | The first set of elements (section 6), each with keyboard use, accessibility role and golden-image tests | every element passes its tests in dark and light themes |
+| **TK1** | Golden images of today's apps kept as the reference (section 6a); the dark theme measured from them and `look.h`. Core: element tree, the diff by id, layout (row, column, stack, grid, scroll), events, focus and Tab order, theme tokens, rendering through `look`/`gfx`, headless rendering for tests | a test app's golden images match; layout fuzzed on the host |
+| **TK2** | The first set of elements (section 6), each with keyboard use, accessibility role and golden-image tests; every visual property overridable per state; app themes, style classes, per-element styles and custom painters (section 6b); the **light theme** | every element passes its tests in dark and light themes and with a test app theme |
 | **TK3** | The declarative API in C (`kui_run`, view/update, `kui_post`, timers) | the counter example and a to-do list app run |
-| **TK4** | First apps moved: **Calculator** (small), then **Calendar** and **Disks** | they behave as before; their self-tests pass; lines of code drop |
+| **TK3b** | The element catalogue (`kui_catalog`) with headers and docs generated from it; layout files (load, check, save) and their fuzzer (section 6c) | a layout file round-trips; the fuzzer finds nothing in a long run |
+| **TK4** | First apps moved: **Calculator** (small), then **Calendar** and **Disks** | they match their reference images (section 6a); their self-tests pass; lines of code drop |
 | **TK5** | System file chooser (portal) and system root dialog; Notepad and Paint use them | an app can open and save without path access |
 | **TK6** | Lua binding and `kui-lua`; two sample apps; an app template | a 50-line Lua app installs as a `.kapp` and runs |
 | **TK7** | The big apps moved one by one: Settings, Search, Task Manager, System Monitor, Music, Photos, Files, Notepad, Paint, Terminal, Kondensar; the desktop's own dialogs | no app keeps its own controls; `look` is only kui's renderer |
-| **TK8** | API 1.0 frozen; the SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
+| **TK8** | API 1.0 frozen; the toolkit becomes a shared system library; the SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua; the inspector and headless preview a designer needs (section 6c) | a person outside the project builds and installs an app from the docs alone |
 | **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme; text scaling | a window can be used by keyboard and screen reader only |
 | **TK10** | C#: a NativeAOT test program built for `linux-musl-x64`, linked with Kovalen's musl; then a C# binding (`Kovalen.Kui`) and the counter example in C# | a C# app runs on the Legion |
 
 TK1-TK4 are one stage of work; TK5-TK7 the next; TK8-TK10 after.
-Rust and C# bindings follow their platform steps, not the other way
-round.
+The toolkit comes **before** the Rust step of the platform (owner,
+December 2026). Rust and C# bindings follow their platform steps. A
+Kovalen IDE (section 6c) is a later project on top of TK8.
 
-## 12. Questions for the owner
+## 12. The owner's answers (December 2026)
 
-1. **The name**: `kui` is a working name.
-2. **Static or shared library**: linked into each app (simple, each app
-   self-contained, as today) or one shared system library (a theme or
-   bug fix reaches every app without rebuilding; needs a shared-library
-   loader and the hash rule for it). The recommendation is static until
-   TK8, shared from 1.0.
-3. **A light theme** in TK2, or dark only at first.
-4. **Order**: the toolkit before or after the Rust step of the platform
-   (ROADMAP "Next: the platform" puts Rust first; the toolkit doesn't
-   depend on Rust).
+1. **Name**: Kovalen UI; `kui` in code.
+2. **Static or shared library**: static (linked into each app) until
+   TK8, a shared system library from API 1.0.
+3. **Light theme**: yes, in TK2, next to the dark one.
+4. **Order**: the toolkit before the Rust step.
+
+And two requirements the owner added:
+
+5. **Keep today's look**: Disks, Files, Search, System Monitor,
+   Calculator, Task Manager and Calendar are the reference (section 6a).
+6. **Let developers restyle everything** for their own apps, and keep
+   the door open for a Visual-Studio-like IDE for Kovalen (sections 6b
+   and 6c).

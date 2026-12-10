@@ -1207,21 +1207,26 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        `/dev/zero`, `shm_open`; libc-test 113 of 131 (the rest listed with
        reasons); Lua 5.4.7 built unchanged; benchmarks, a host fuzzer
        (docs/MUSL.md; debts K229-K249)
-3. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
-       standard library linked against Kovalen's musl
-4. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
-       PNG and text)
-5. [ ] **The toolkit** (docs/TOOLKIT.md, PLAN.md TK0-TK10): one
+3. [ ] **The toolkit, Kovalen UI** (docs/TOOLKIT.md, PLAN.md TK0-TK10;
+       first, by the owner's choice): one
        toolkit for every app, declarative, with a plain C interface that
        Lua, Rust and later C# (through NativeAOT) use; the look in one
        theme; the system owns Open/Save and password fields; keyboard,
-       scaling and accessibility from the start; the apps moved over one
+       scaling and accessibility from the start; today's look kept; every
+       control restylable by app developers; the apps moved over one
        by one, then a frozen API 1.0 and the SDK
+4. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
+       standard library linked against Kovalen's musl
+5. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
+       PNG and text)
 6. [ ] **WordCraft's desktop app**: a Kovalen back end for winit, egui
        drawn on the processor
        (a ported app with its own interface: allowed, but not a system
        toolkit; TOOLKIT.md section 10)
 7. [ ] The shell as a user program: later
+8. [ ] **A Kovalen IDE**: a development app for building Kovalen apps
+       (designer, editor, build, packaging), on top of the toolkit's
+       catalogue, layout files and preview (TOOLKIT.md section 6c)
 
 **Groundwork for video playback** (target: 1080p, decoded on the
 processor), laid during the musl port:

@@ -1537,15 +1537,16 @@ ported with their own interface (egui) run as ported apps, never as
 system apps or in the SDK. C# later through .NET NativeAOT for
 linux-musl-x64 (no JIT: W^X, K92). Closes K15.
 
-- [ ] TK0 Design reviewed; name, static or shared library, light theme, order against the Rust step (TOOLKIT.md section 12)
-- [ ] TK1 Core: element tree, diff by id, layout, events, focus, theme tokens, headless rendering
-- [ ] TK2 The first elements, each with keyboard use, an accessibility role and golden images
+- [x] TK0 Design reviewed (owner, December 2026): Kovalen UI; static until 1.0, then shared; light theme in TK2; before the Rust step; keep today's look; full styling for app developers; ready for an IDE
+- [ ] TK1 Reference images of today's apps; the dark theme measured from them. Core: element tree, diff by id, layout, events, focus, theme tokens, headless rendering
+- [ ] TK2 The first elements, each with keyboard use, an accessibility role and golden images; styling (app themes, style classes, per-element properties, custom painters); the light theme
 - [ ] TK3 The declarative C API (`kui_run`, view/update, `kui_post`, timers)
-- [ ] TK4 Calculator, then Calendar and Disks moved over
+- [ ] TK3b The element catalogue and layout files (for a designer), fuzzed
+- [ ] TK4 Calculator, then Calendar and Disks moved over, matching their reference images
 - [ ] TK5 The system file chooser and root dialog; Notepad and Paint use them
 - [ ] TK6 Lua binding, `kui-lua`, samples, an app template
 - [ ] TK7 Every other app moved; `look` becomes kui's renderer only
-- [ ] TK8 API 1.0 frozen; the SDK (headers, libraries, `.kapp` packaging, docs, samples)
+- [ ] TK8 API 1.0 frozen, a shared library from then; the inspector and headless preview; the SDK (headers, libraries, `.kapp` packaging, docs, samples)
 - [ ] TK9 Accessibility service, high-contrast theme, text scaling
 - [ ] TK10 C#: NativeAOT on Kovalen's musl, then the `Kovalen.Kui` binding
 
