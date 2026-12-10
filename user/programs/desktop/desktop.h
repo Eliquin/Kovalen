@@ -378,6 +378,9 @@ void windows_content_press_end(void);
 /* Drag and drop (protocol.h, "DRAG AND DROP"): the requests... */
 void dnd_start(struct client *c, const struct wm_drag_start *m);
 void dnd_data(struct client *c, const struct wm_drag_data *m, size_t size);
+/* WM_DRAG_START_SHARED: the list in shared memory `handle` (closed here;
+ * -1: none attached). */
+void dnd_start_shared(struct client *c, const struct wm_drag_start *m, int handle);
 void dnd_answer(struct client *c, const struct wm_drag_answer *m);
 void dnd_cancel_request(struct client *c, const struct wm_drag_cancel *m);
 /* ... a drag of the desktop's own (its icons): false if one can't start ... */

@@ -183,7 +183,7 @@ static void scratch_range(uint64_t *address, uint64_t *length)
 static void shape_memory(uint64_t *a)
 {
     if (below(8) != 0)
-        a[0] = below(MEMORY_ADVISE + 2);            /* mostly real operations */
+        a[0] = below(MEMORY_SHM_SIZE + 2);            /* mostly real operations */
     bool in_scratch = scratch != NULL && below(4) != 0;
     if (a[0] == MEMORY_MAP) {
         if (below(4) == 0) {

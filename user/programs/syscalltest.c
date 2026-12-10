@@ -216,8 +216,14 @@ static void test_shared_memory(void)
         EXPECT(b[9999], 7);
     }
     EXPECT(shm_map(shm, 4, &err) == NULL && err == -EINVAL, 1);   /* unknown flag */
+    /* Its size, before anyone maps it (K263): whole pages, what a mapping
+     * covers. */
+    EXPECT(shm_size(shm), 12288);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SHM_SIZE, shm, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SHM_SIZE, shm, 0, 1), -EINVAL);
     /* The memory outlives the handle while it's mapped. */
     EXPECT(handle_close(shm), 0);
+    EXPECT(shm_size(shm), -EBADF);                  /* closed */
     if (a && b) {
         a[1] = 1;
         EXPECT(b[1], 1);
@@ -235,6 +241,7 @@ static void test_shared_memory(void)
     EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 1);
     EXPECT(info.handle >= 0 && info.handle != shm, 1);
     EXPECT(shm_map(info.handle, MAP_READ | MAP_WRITE, &err) == NULL && err == -EPERM, 1);
+    EXPECT(shm_size(info.handle), 4096);           /* read-only: the size all the same */
     void *view = shm_map(info.handle, MAP_READ, &err);
     EXPECT(view != NULL, 1);
     memory_unmap(view);
@@ -245,6 +252,22 @@ static void test_shared_memory(void)
     EXPECT(port_send(port, "s", 1, info.handle, RIGHT_READ), -EPERM);
     EXPECT(handle_close(info.handle), 0);
     EXPECT(handle_close(read_only), 0);
+    /* Bad handles, and handles to other things than shared memory. */
+    EXPECT(shm_size(-1), -EBADF);
+    EXPECT(shm_size(64), -EBADF);
+    EXPECT(shm_size(1 << 30), -EBADF);
+    EXPECT(shm_size(read_only), -EBADF);            /* closed just now */
+    EXPECT(shm_size(port), -EBADF);                 /* a port */
+    int file = file_open("/", FILE_READ | FILE_DIRECTORY);
+    EXPECT(file >= 0, 1);
+    EXPECT(shm_size(file), -EBADF);                 /* a folder */
+    handle_close(file);
+    int ends[2];
+    if (pipe_create(ends, 0) == 0) {
+        EXPECT(shm_size(ends[0]), -EBADF);          /* a pipe */
+        handle_close(ends[0]);
+        handle_close(ends[1]);
+    }
     /* A port's RECEIVE right can never be given away. */
     EXPECT(port_send(port, "p", 1, port, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER), 0);
     EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 1);

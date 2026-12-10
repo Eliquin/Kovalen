@@ -28,6 +28,7 @@
  *   MEMORY_PROTECT   address                          length   prot    0
  *   MEMORY_SYNC      address                          length   flags   0
  *   MEMORY_ADVISE    address                          length   advice  0
+ *   MEMORY_SHM_SIZE  handle                           0        0       bytes
  *
  * Addresses must be page-aligned (4096); lengths are rounded up to whole
  * pages and may not be 0.
@@ -98,6 +99,17 @@
  *       shared contents (shared memory and shared files keep their data;
  *       changed file pages are written first).
  *
+ * MEMORY_SHM_SIZE - how many bytes the shared memory object behind
+ *   `handle` holds: its size rounded up to whole pages, exactly what
+ *   SYS_SHM_MAP maps (so reading that many bytes from the mapping is
+ *   always safe). Any handle to the object will do, whatever its rights:
+ *   the size is not the contents. A program handed shared memory by
+ *   another one asks this BEFORE it maps and reads it, instead of
+ *   trusting a size the sender announced (the desktop does, for a
+ *   drag's list of paths: wm/protocol.h, WM_DRAG_START_SHARED). -EBADF:
+ *   no such handle, or one to something else (a port, a file...);
+ *   -EINVAL: b or c not 0.
+ *
  * The older calls stay as they were: SYS_MEMORY_MAP (11) is a private
  * anonymous read/write MEMORY_MAP, SYS_MEMORY_UNMAP (12) removes a whole
  * mapping by its start address, SYS_SHM_MAP (15) maps all of a shared
@@ -121,6 +133,7 @@
 #define MEMORY_PROTECT      2u
 #define MEMORY_SYNC         3u
 #define MEMORY_ADVISE       4u
+#define MEMORY_SHM_SIZE     5u      /* added December 2026 (K263) */
 
 /* Protection (as PROT_*). */
 #define MEMORY_NONE         0u

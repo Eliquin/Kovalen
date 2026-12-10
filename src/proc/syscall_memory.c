@@ -9,10 +9,13 @@
  * can only ever change its OWN memory, and can only map a file through a
  * handle it holds - with no more rights than the handle (and the open
  * file) give: read to map at all, write for a writable shared mapping.
+ * MEMORY_SHM_SIZE only reads the size of an object the caller already
+ * holds a handle to.
  */
 #include "proc/syscall_memory.h"
 #include "proc/process.h"
 #include "proc/object.h"
+#include "proc/shm.h"
 #include "proc/uaccess.h"
 #include "abi/memory.h"
 #include "abi/syscall.h"
@@ -57,6 +60,20 @@ static int64_t memory_map_op(struct process *p, uint64_t user_request)
     return err < 0 ? err : (int64_t)address;
 }
 
+/* The bytes a mapping of shared memory `handle` covers (whole pages). */
+static int64_t memory_shm_size_op(struct process *p, uint64_t handle, uint64_t b, uint64_t c)
+{
+    if (b != 0 || c != 0)
+        return -EINVAL;
+    struct kobject *object;
+    int err = handle_get(&p->handles, handle_from_user(handle), KOBJECT_SHM, 0, &object, NULL);
+    if (err < 0)
+        return err;
+    int64_t bytes = (int64_t)(shm_from_object(object)->pages * PAGE_SIZE);
+    kobject_put(object);
+    return bytes;
+}
+
 int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
@@ -86,6 +103,8 @@ int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         default:
             return -EINVAL;
         }
+    case MEMORY_SHM_SIZE:
+        return memory_shm_size_op(p, a, b, c);
     default:
         return -EINVAL;
     }

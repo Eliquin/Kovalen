@@ -45,8 +45,8 @@ int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char
 {
     if (count == 0 || bytes == 0)
         return -EINVAL;
-    if (count > WM_DRAG_PATHS_MAX || bytes > WM_DRAG_BYTES_MAX)
-        return -E2BIG;
+    if (count > WM_DRAG_SHARED_PATHS_MAX || bytes > WM_DRAG_SHARED_BYTES_MAX)
+        return -E2BIG;                  /* more than any drag may carry */
     size_t at = 0;
     for (size_t i = 0; i < count; i++) {
         if (at >= bytes)

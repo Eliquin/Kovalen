@@ -2289,10 +2289,10 @@ static void start_drag(void)
     drag_tried = true;
     if (ui.in_trash || ui.mode == MODE_COMPUTER || ui.selected == 0)
         return;
-    if (ui.selected > WM_DRAG_PATHS_MAX) {
+    if (ui.selected > WM_DRAG_SHARED_PATHS_MAX) {
         char text[120];
         snprintf(text, sizeof text, "Too many items to drag (at most %d): use Cut and "
-                 "Paste.", WM_DRAG_PATHS_MAX);
+                 "Paste.", WM_DRAG_SHARED_PATHS_MAX);
         set_status(text, true);
         return;
     }
@@ -2323,7 +2323,10 @@ static void start_drag(void)
         ui.pressed.kind = HIT_NONE;
         files_activity("dragging %lu items", (unsigned long)count);
     } else if (err == -E2BIG) {
-        set_status("The selection is too big to drag: use Cut and Paste.", true);
+        char text[120];
+        snprintf(text, sizeof text, "The selection's names are too long to drag together "
+                 "(%d MiB at most): use Cut and Paste.", WM_DRAG_SHARED_BYTES_MAX >> 20);
+        set_status(text, true);
     } else if (err != -ECANCELED && err != -EPERM) {
         char text[120];
         snprintf(text, sizeof text, "Couldn't start dragging (%s).", error_name(err));
