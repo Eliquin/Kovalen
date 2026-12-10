@@ -177,10 +177,10 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
     static uint8_t head[64 * 1024];
     size_t length = 0;
     struct kz_result r;
-    if (kz_read_entry(archive, program, head, sizeof head, true, &length, &r) != KZ_OK) {
-        snprintf(why, why_size, "its program %s can't be read", conf->program);
-        return -1;
-    }
+    if (kz_read_entry(archive, program, head, sizeof head, true, &length, &r) != KZ_OK)
+        return 0;       /* damaged: the installer's whole check (kz_test), which
+                         * always comes before unpacking, refuses it and says
+                         * exactly what is wrong */
     uint64_t need = 0;
     uint32_t built = mark_abi(head, length, &need);
     if (built == 0 && need > length && need <= kz_entry_at(archive, program)->size &&
@@ -192,11 +192,14 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
             return -1;
         }
         size_t got = 0;
-        if (kz_read_entry(archive, program, more, (size_t)need, true, &got, &r) == KZ_OK) {
+        int status = kz_read_entry(archive, program, more, (size_t)need, true, &got, &r);
+        if (status == KZ_OK) {
             uint64_t again;
             built = mark_abi(more, got, &again);
         }
         free(more);
+        if (status != KZ_OK)
+            return 0;   /* damaged: as above */
     }
     if (built == 0) {
         snprintf(why, why_size, "its program %s is not a Kovalen program (no Kovalen mark)",
