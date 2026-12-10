@@ -300,8 +300,13 @@ struct wm_fullscreen {
  * change to a window the asker may see: created, closed, title, active,
  * minimized, restored, maximized, unmaximized. (on = 0 stops it.) Like
  * every message from the desktop, they wait for a busy program (main.c's
- * backlog); a program that reads nothing for long can lose some, so a
- * watcher that was busy for seconds lists the windows again.
+ * backlog); a program that reads nothing for long can lose some. Then
+ * the desktop remembers it, and as soon as the program takes messages
+ * again it sends ONE WM_EV_WINDOW_LIST_OVERFLOW (however many were lost;
+ * `lost` counts them), in order: the changes before it may be
+ * incomplete, so the watcher lists the windows again, and the changes
+ * after it are complete again. (A program older than this message
+ * ignores it, as every unknown event.)
  *
  * WM_WINDOW_ACTION: activate (raise, restore, focus), minimize, restore
  * or close another window. CLOSE is the polite kind: the window's program
@@ -544,6 +549,9 @@ enum wm_event_kind {
     WM_EV_DRAG_LEAVE,       /* 122: ... went away, or was cancelled        */
     WM_EV_DROP,             /* 123: ... was dropped here: do it            */
     WM_EV_DRAG_DONE,        /* 124: the drag we started ended              */
+    /* Window-list overflow marker (December 2026, K123). */
+    WM_EV_WINDOW_LIST_OVERFLOW, /* 125: change events we watch were lost:
+                                   list the windows again              */
 };
 
 struct wm_ev_welcome {
@@ -669,6 +677,9 @@ enum wm_window_change {
     WM_CHANGE_MAXIMIZED,
     WM_CHANGE_UNMAXIMIZED,
     WM_CHANGE_FULLSCREEN,           /* took, or gave back, the whole screen  */
+    /* Never sent by the desktop: the wm library's WM_EVENT_WINDOW_LIST
+     * for a WM_EV_WINDOW_LIST_OVERFLOW (entry empty): list again. */
+    WM_CHANGE_LIST_AGAIN = 10,
 };
 
 struct wm_ev_window_list_end {
@@ -677,6 +688,13 @@ struct wm_ev_window_list_end {
     uint32_t count;                 /* WM_EV_WINDOW messages sent before it  */
     uint32_t more;                  /* 1: ask again with `after` = last id   */
     uint32_t reserved;
+};
+
+struct wm_ev_window_list_overflow {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t lost;                  /* WM_EV_WINDOW_CHANGED dropped since the
+                                       last marker (at least 1)             */
+    uint32_t reserved;              /* 0                                     */
 };
 
 struct wm_ev_action_done {

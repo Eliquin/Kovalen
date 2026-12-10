@@ -29,6 +29,11 @@
  *
  * Changes are reported by windows.c (winlist_changed), at the one place
  * each state changes - so no code path can forget to tell the watchers.
+ * A watcher too busy to read them, whose backlog is full, loses some:
+ * main.c counts them here (winlist_lost) and, as soon as the backlog has
+ * room, queues one WM_EV_WINDOW_LIST_OVERFLOW for all of them, after
+ * what was already waiting and before any newer message - the watcher
+ * lists the windows again there (K123).
  */
 #include "desktop.h"
 
@@ -161,6 +166,13 @@ void winlist_list(struct client *c, const struct wm_list_windows *m)
 void winlist_watch(struct client *c, const struct wm_watch_windows *m)
 {
     c->watching = m->on != 0;
+    c->list_lost = 0;                   /* off: nothing to tell; on: it lists */
+}
+
+void winlist_lost(struct client *c)
+{
+    if (c->watching && c->list_lost < UINT32_MAX)
+        c->list_lost++;
 }
 
 void winlist_action(struct client *c, const struct wm_window_action *m)

@@ -83,6 +83,29 @@ static void doom(struct client *c)
     doomed[c - clients] = true;
 }
 
+/* A window-list change event (WM_WATCH_WINDOWS)? */
+static bool is_list_change(const void *message, size_t size)
+{
+    const struct wm_header *h = message;
+    return size == sizeof(struct wm_ev_window) && h->type == WM_EV_WINDOW_CHANGED;
+}
+
+/* Window-list changes were dropped while c's backlog was full: once it
+ * has room again, queue one marker for all of them (winlist.c, K123).
+ * Queued like any message, it comes after what is already waiting and
+ * before anything newer - exactly where the gap is. */
+static void tell_list_lost(struct client *c)
+{
+    if (c->list_lost == 0 || c->backlog_count == BACKLOG || doomed[c - clients])
+        return;
+    struct wm_ev_window_list_overflow m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_EV_WINDOW_LIST_OVERFLOW;
+    m.lost = c->list_lost;
+    c->list_lost = 0;                   /* first: client_send comes back here */
+    client_send(c, &m, sizeof m, -1);
+}
+
 /* Send what waits in c's backlog, oldest first, until it is empty or
  * the program's queue is full again. */
 static void flush_backlog(struct client *c)
@@ -92,7 +115,7 @@ static void flush_backlog(struct client *c)
         int err = port_send(c->port, o->data, o->size, o->handle,
                             o->handle >= 0 ? o->rights : 0);
         if (err == -EAGAIN)
-            return;
+            break;
         if (o->handle >= 0)
             handle_close(o->handle);
         o->handle = -1;
@@ -105,6 +128,7 @@ static void flush_backlog(struct client *c)
             return;
         }
     }
+    tell_list_lost(c);
 }
 
 void client_send(struct client *c, const void *message, size_t size, int handle)
@@ -120,6 +144,8 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
             handle_close(handle);
         return;
     }
+    /* Lost changes are told before anything newer goes out. */
+    tell_list_lost(c);
     /* Keep the order: nothing jumps ahead of what is already waiting. */
     if (c->backlog_count == 0) {
         int err = port_send(c->port, message, size, handle, handle >= 0 ? rights : 0);
@@ -147,10 +173,13 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
          */
         if (handle >= 0)
             handle_close(handle);
-        if (desktop.now - c->stalled_since >= CLIENT_HUNG_MS)
+        if (desktop.now - c->stalled_since >= CLIENT_HUNG_MS) {
             doom(c);
-        else
+        } else {
             c->dropped++;
+            if (is_list_change(message, size))
+                winlist_lost(c);        /* told once there is room again */
+        }
         return;
     }
     if (c->backlog_count == 0)
