@@ -18,6 +18,14 @@
  *   - `exit` ends the shell: the handle reports HUNG_UP, reads -EPIPE
  *   - closing the handle ends the shell too (the window was closed)
  *
+ * `termtest rawmode`: the terminal's console modes (proc/console_mode.h)
+ * with muslterm (user/musl/tests/muslterm.c), a musl program using
+ * termios: a line read with echo and editing, a password read without
+ * echo (it must never show), raw keys one by one (an arrow as ESC [ A,
+ * Ctrl+C as a byte), and the mode back to the default - SYS_CONSOLE_MODE
+ * on the terminal's handle - after it exits and after it crashes; the
+ * shell then echoes, and Ctrl+C stops a program, as before.
+ *
  * Exit code: the number of failed checks. The kernel runs it
  * (terminal_test.c).
  */
@@ -76,22 +84,131 @@ static void type(int h, const char *text)
         fail("typing was not taken whole");
 }
 
-static void press_ctrl_c(int h)
+/* A key event, as the Terminal window sends one. */
+static void press(int h, uint16_t key, uint32_t codepoint, uint32_t modifiers)
 {
     struct input_event e;
     memset(&e, 0, sizeof e);
     e.type = INPUT_EVENT_KEY;
     e.action = KEY_ACTION_PRESS;
-    e.key = KEY_C;
-    e.codepoint = 'c';
-    e.modifiers = MOD_LEFT_CTRL;
+    e.key = key;
+    e.codepoint = codepoint;
+    e.modifiers = modifiers;
     if (terminal_write(h, &e, sizeof e, TERMINAL_INPUT_KEYS) != (long)sizeof e)
         fail("a key event was not taken");
 }
 
+static void press_ctrl_c(int h)
+{
+    press(h, KEY_C, 'c', MOD_LEFT_CTRL);
+}
+
+/* The terminal's mode is the default again: nobody's mode kept. */
+static void check_default_mode(int h, const char *when)
+{
+    struct console_mode mode;
+    memset(&mode, 0xff, sizeof mode);
+    char what[96];
+    snprintf(what, sizeof what, "the terminal's mode is not the default %s", when);
+    if (terminal_mode(h, &mode) != 0 || mode.flags != CONSOLE_MODE_DEFAULT ||
+        mode.min != 1 || mode.time != 0 || mode.depth != 0)
+        fail(what);
+}
+
+static int rawmode(void)
+{
+    int h = terminal_open("/");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    check_default_mode(h, "at the start");
+    struct console_mode mode;
+    if (console_mode(CONSOLE_MODE_GET, &mode) != 0)
+        fail("CONSOLE_MODE_GET on our own console");
+    if (terminal_mode(99, &mode) != -EBADF)
+        fail("CONSOLE_MODE_GET_TERMINAL of a bad handle");
+
+    /* A Linux program's default: lines, echoed and edited as typed. */
+    type(h, "run muslterm line\n");
+    if (!expect(h, "muslterm: name?"))
+        fail("muslterm line did not start");
+    type(h, "hellp\bo wo");
+    press(h, KEY_LEFT, 0, 0);           /* left out of the line */
+    type(h, "rld\n");
+    if (!expect(h, "hellp\b \bo world\n"))
+        fail("the line was not echoed as typed and edited");
+    if (!expect(h, "muslterm: type ctrl-d"))
+        fail("muslterm line did not read its line");
+    press(h, KEY_D, 'd', MOD_LEFT_CTRL);
+    if (!expect(h, "muslterm: line passed") || !expect(h, "kovalen"))
+        fail("muslterm line");
+    check_default_mode(h, "after muslterm line");
+
+    /* A password: read, never shown. */
+    type(h, "run muslterm secret\n");
+    if (!expect(h, "muslterm: password?"))
+        fail("muslterm secret did not start");
+    if (terminal_mode(h, &mode) != 0 || mode.flags != (CONSOLE_LINE_MODE | CONSOLE_SIGNALS) ||
+        mode.depth != 1)
+        fail("no-echo line mode while the password is asked");
+    type(h, "hunter2\n");
+    if (!expect(h, "muslterm: secret passed") || !expect(h, "kovalen"))
+        fail("muslterm secret");
+    if (strstr(output, "hunter2") != NULL)
+        fail("the password was shown");
+    check_default_mode(h, "after muslterm secret");
+
+    /* Raw: keys one by one. */
+    type(h, "run muslterm raw\n");
+    if (!expect(h, "muslterm: type a"))
+        fail("muslterm raw did not start");
+    if (terminal_mode(h, &mode) != 0 || mode.flags != CONSOLE_ENTER_CR || mode.min != 1)
+        fail("raw mode while muslterm raw reads");
+    type(h, "a");
+    if (!expect(h, "muslterm: type up"))
+        fail("muslterm raw: 'a'");
+    press(h, KEY_UP, 0, 0);
+    if (!expect(h, "muslterm: type ctrl-c"))
+        fail("muslterm raw: Up");
+    press_ctrl_c(h);                    /* a byte now, not a stop */
+    if (!expect(h, "muslterm: type enter"))
+        fail("muslterm raw: Ctrl+C");
+    press(h, KEY_ENTER, 0, 0);
+    if (!expect(h, "muslterm: type b"))
+        fail("muslterm raw: Enter");
+    type(h, "b");
+    if (!expect(h, "muslterm: raw passed") || !expect(h, "kovalen"))
+        fail("muslterm raw");
+    check_default_mode(h, "after muslterm raw (it did not put it back)");
+
+    /* A crash in raw mode: put back all the same. */
+    type(h, "run muslterm crash\n");
+    if (!expect(h, "muslterm: raw, crashing") || !expect(h, "kovalen"))
+        fail("muslterm crash");
+    check_default_mode(h, "after muslterm crashed");
+
+    /* The shell as ever: it echoes, and Ctrl+C stops a program. */
+    type(h, "echo still here\n");
+    if (!expect(h, "echo still here") || !expect(h, "still here\n"))
+        fail("the shell's echo after raw mode");
+    type(h, "run spin\n");
+    sleep_ms(300);
+    press_ctrl_c(h);
+    if (!expect(h, "^C") || !expect(h, "kovalen"))
+        fail("Ctrl+C after raw mode");
+    handle_close(h);
+    if (failures == 0)
+        printf("termtest rawmode: all checks passed\n");
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc > 1 && strcmp(argv[1], "rawmode") == 0)
+        return rawmode();
     int h = terminal_open("/bin");
     if (h < 0) {
         printf("termtest FAILED: terminal_open: %s\n", error_name(h));

@@ -394,6 +394,8 @@ hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
 		if (size == 0)
 			return 0;
 		long ready = __kv_console_take(buffer, size);
+		if (ready == 0)
+			__kv_console_prepare();     /* line mode with echo, at first */
 		if (ready > 0)
 			return ready;
 		if (KV_FD_FLAGS(e) & KV_FDF_NONBLOCK) {

@@ -32,13 +32,17 @@
 #include "drivers/screen.h"
 #include "abi/syscall.h"
 #include "boot/boot_info.h"
+#include "proc/console_mode.h"
+#include "input/input.h"
+#include "input/tty.h"
+#include "sched/thread.h"
 
 #define OUT "/tmp/musl-test.out"
 
 /* Run argv as `who` (standard output to OUT if to_file), for at most
  * `seconds`; its exit code. */
-static int run_for(const char *const *argv, size_t argc, struct cred who,
-                   bool to_file, uint32_t seconds)
+static int run_for_flags(const char *const *argv, size_t argc, struct cred who,
+                         bool to_file, uint32_t seconds, unsigned flags)
 {
     struct vfs_file *log = NULL;
     struct spawn_std std = { 0 };
@@ -52,7 +56,7 @@ static int run_for(const char *const *argv, size_t argc, struct cred who,
         std.rights[2] = RIGHT_WRITE;
     }
     struct process *p;
-    int err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &who,
+    int err = process_spawn_with(argv[0], argv, argc, NULL, "/", flags, &who,
                                  to_file ? &std : NULL, &p);
     if (log != NULL)
         vfs_close(log);
@@ -65,7 +69,15 @@ static int run_for(const char *const *argv, size_t argc, struct cred who,
         code = -99999;
     }
     process_release(p);
+    if (flags & SPAWN_FOREGROUND)
+        process_set_foreground(0);      /* the tests own the console again */
     return code;
+}
+
+static int run_for(const char *const *argv, size_t argc, struct cred who,
+                   bool to_file, uint32_t seconds)
+{
+    return run_for_flags(argv, argc, who, to_file, seconds, 0);
 }
 
 static int run(const char *const *argv, size_t argc, struct cred who, bool to_file)
@@ -139,21 +151,26 @@ KTEST(musl_files_pipes_sockets_and_spawn_work)
 {
     const char *argv[] = { "muslfiles" };
     run_checks(ktest_ctx, "muslfiles", argv, 1);
-    /* Once more on the console: isatty, the console's size and modes. */
+    /* Once more on the console: isatty, the console's size and modes
+     * (in the foreground: only the foreground may set a mode). */
     struct cred user = CRED_USER;
-    KCHECK_EQ(run(argv, 1, user, false), 0);
+    KCHECK_EQ(run_for_flags(argv, 1, user, false, 60, SPAWN_FOREGROUND), 0);
+    struct console_mode mode;
+    console_mode_get(console_state_of(NULL), &mode);
+    KCHECK_EQ(mode.depth, 0);                       /* put back at its end */
 }
 
 /* SYS_CONSOLE_INFO: a program on the screen's console gets the text
- * window's real size (TIOCGWINSZ), and the console always reads lines
- * with echo (TCGETS). */
+ * window's real size (TIOCGWINSZ), and the console's mode now (by
+ * default keys as typed, Ctrl+C an interrupt: proc/console_mode.h). */
 KTEST(the_console_tells_its_size_and_modes)
 {
     struct console_info info;
     memset(&info, 0xff, sizeof info);
+    console_mode_reset(console_state_of(NULL));
     console_info_fill(&info);
     KCHECK(info.columns > 0 && info.rows > 0);
-    KCHECK_EQ(info.modes, CONSOLE_LINE_MODE | CONSOLE_ECHO);
+    KCHECK_EQ(info.modes, CONSOLE_MODE_DEFAULT);
     KCHECK_EQ(info.flags & CONSOLE_INFO_WINDOW, 0u);
     if (screen_window_columns() > 0 && screen_window_rows() > 0) {
         KCHECK_EQ(info.columns, (uint32_t)screen_window_columns());
@@ -539,4 +556,209 @@ KTEST(sqlite3_built_unchanged_with_musl_keeps_a_database)
     vfs_unlink(SQLITE_DB "-wal");
     vfs_unlink(SQLITE_DB "-shm");
     vfs_unlink(SQLITE_DB);
+}
+
+/* ------------------------------------------- the console's modes -- */
+
+/*
+ * muslterm (user/musl/tests/muslterm.c) on the screen's console, in the
+ * foreground, its output in OUT: keys are injected as the keyboard would
+ * report them (input_report_key, as input_test.c does) when it says it
+ * is ready for them. termios through musl's layer, the kernel's modes
+ * (proc/console_mode.h), and the mode put back when it ends or crashes.
+ * The echo itself is checked in console_mode_test.c and by termtest
+ * (where the output can be read).
+ */
+static void key_tap(uint16_t key)
+{
+    input_report_key(key, true);
+    input_report_key(key, false);
+}
+
+static void key_ctrl(uint16_t key)
+{
+    input_report_key(KEY_LEFT_CTRL, true);
+    key_tap(key);
+    input_report_key(KEY_LEFT_CTRL, false);
+}
+
+static void key_type(const char *text)
+{
+    for (; *text != '\0'; text++) {
+        char c = *text;
+        if (c >= 'a' && c <= 'z')
+            key_tap((uint16_t)(KEY_A + (c - 'a')));
+        else if (c >= '1' && c <= '9')
+            key_tap((uint16_t)(KEY_1 + (c - '1')));
+        else if (c == ' ')
+            key_tap(KEY_SPACE);
+        else if (c == '\n')
+            key_tap(KEY_ENTER);
+    }
+}
+
+/* Wait (at most 15 s) until OUT holds "muslterm: <step>". */
+static bool wait_for_step(const char *step)
+{
+    char needle[96];
+    ksnprintf(needle, sizeof needle, "muslterm: %s\n", step);
+    uint64_t until = timer_uptime_ms() + 15000;
+    while (timer_uptime_ms() < until) {
+        void *data = NULL;
+        size_t size = 0;
+        bool found = false;
+        if (vfs_read_whole(OUT, 1 << 16, &data, &size) == 0 && data != NULL)
+            found = find_in(data, size, needle) != NULL;
+        kfree(data);
+        if (found)
+            return true;
+        thread_sleep_ms(20);
+    }
+    return false;
+}
+
+/* muslterm `what` started in the foreground; NULL if it could not be. */
+static struct process *start_muslterm(const char *what)
+{
+    struct vfs_file *log = NULL;
+    if (vfs_open(OUT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &log) < 0)
+        return NULL;
+    struct spawn_std std = { 0 };
+    std.object[1] = &log->object;       /* its standard input stays the console */
+    std.object[2] = &log->object;
+    std.rights[1] = RIGHT_WRITE;
+    std.rights[2] = RIGHT_WRITE;
+    const char *argv[] = { "muslterm", what };
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int err = process_spawn_with("muslterm", argv, 2, NULL, "/", SPAWN_FOREGROUND, &user,
+                                 &std, &p);
+    vfs_close(log);
+    return err < 0 ? NULL : p;
+}
+
+/* Its exit code (killed after 15 s: -99999); prints its output if
+ * `expected` is not what came (CRASHED: any crash), or `passed` is not
+ * in it (then -99998). */
+#define CRASHED (-1)
+static int end_muslterm(struct process *p, int expected, const char *passed)
+{
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms(15000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    process_set_foreground(0);
+    void *data = NULL;
+    size_t size = 0;
+    vfs_read_whole(OUT, 1 << 16, &data, &size);
+    bool said = passed == NULL || (data != NULL && find_in(data, size, passed) != NULL);
+    bool as_expected = expected == CRASHED ? code < 0 && code != -99999 : code == expected;
+    if (!as_expected || !said) {
+        char text[1024] = { 0 };
+        if (data != NULL)
+            memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+        kprintf("muslterm (exit %d) said:\n%s\n", code, text);
+    }
+    kfree(data);
+    vfs_unlink(OUT);
+    return said ? code : -99998;
+}
+
+/* The screen's console is back to the default, nothing kept: keys as
+ * typed, and Ctrl+C an interrupt again. */
+static bool console_is_default(void)
+{
+    struct console_mode mode;
+    console_mode_get(console_state_of(NULL), &mode);
+    if (mode.flags != CONSOLE_MODE_DEFAULT || mode.min != 1 || mode.time != 0 ||
+        mode.depth != 0)
+        return false;
+    uint64_t interrupts = tty_interrupt_count();
+    key_ctrl(KEY_C);
+    char c;
+    bool no_byte = tty_read_until(&c, 1, false, timer_deadline_ms(0)) == 0;
+    return tty_interrupt_count() == interrupts + 1 && no_byte;
+}
+
+KTEST(musl_raw_mode_reads_single_bytes_and_the_console_mode_comes_back)
+{
+    input_reset_state();
+    console_mode_reset(console_state_of(NULL));
+    tty_discard_input();
+    uint64_t interrupts = tty_interrupt_count();
+
+    struct process *p = start_muslterm("raw");
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_step("type a"));
+    /* Raw, set by the program: no line mode, no echo, no signals. */
+    KCHECK_EQ(console_mode_flags(console_state_of(NULL)), CONSOLE_ENTER_CR);
+    key_type("a");
+    KCHECK(wait_for_step("type up"));
+    key_tap(KEY_UP);
+    KCHECK(wait_for_step("type ctrl-c"));
+    key_ctrl(KEY_C);
+    KCHECK(wait_for_step("type enter"));
+    key_tap(KEY_ENTER);
+    KCHECK(wait_for_step("type b"));
+    key_type("b");
+    KCHECK_EQ(end_muslterm(p, 0, "muslterm: raw passed\n"), 0);
+    KCHECK_EQ(tty_interrupt_count(), interrupts);   /* Ctrl+C was a byte */
+    /* It ended in raw mode: the kernel put the default back. */
+    KCHECK(console_is_default());
+
+    /* Crashing in raw mode: put back all the same. */
+    p = start_muslterm("crash");
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_step("raw, crashing"));
+    int code = end_muslterm(p, CRASHED, NULL);
+    KCHECK(code < 0 && code != -99999);
+    KCHECK(console_is_default());
+    input_reset_state();
+    tty_discard_input();
+}
+
+KTEST(musl_no_echo_and_line_modes_read_lines_and_the_mode_comes_back)
+{
+    input_reset_state();
+    console_mode_reset(console_state_of(NULL));
+    tty_discard_input();
+
+    /* No echo, still lines: a password. */
+    struct process *p = start_muslterm("secret");
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_step("password?"));
+    KCHECK_EQ(console_mode_flags(console_state_of(NULL)), CONSOLE_LINE_MODE | CONSOLE_SIGNALS);
+    key_type("hunter2\n");
+    KCHECK_EQ(end_muslterm(p, 0, "muslterm: secret passed\n"), 0);
+    KCHECK(console_is_default());
+
+    /* A Linux program's default: line mode with echo, set by musl at its
+     * first read; edited with Backspace (an arrow is left out); Ctrl+D. */
+    p = start_muslterm("line");
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_step("name?"));
+    key_type("hellp");
+    key_tap(KEY_BACKSPACE);
+    key_type("o wo");
+    key_tap(KEY_LEFT);
+    key_type("rld\n");
+    KCHECK(wait_for_step("type ctrl-d"));
+    KCHECK_EQ(console_mode_flags(console_state_of(NULL)),
+              CONSOLE_LINE_MODE | CONSOLE_ECHO | CONSOLE_SIGNALS);
+    key_ctrl(KEY_D);
+    KCHECK_EQ(end_muslterm(p, 0, "muslterm: line passed\n"), 0);
+    KCHECK(console_is_default());
+    input_reset_state();
+    tty_discard_input();
 }

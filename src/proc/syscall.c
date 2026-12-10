@@ -20,6 +20,7 @@
 #include "arch/x86_64/idt.h"
 #include "proc/process.h"
 #include "proc/terminal.h"
+#include "proc/console_mode.h"     /* SYS_CONSOLE_MODE */
 #include "mm/memory.h"
 #include "lib/klog.h"
 #include "mm/mem_stats.h"
@@ -122,7 +123,7 @@ void console_info_fill(struct console_info *out)
     out->columns = CONSOLE_DEFAULT_COLUMNS;
     out->rows = CONSOLE_DEFAULT_ROWS;
     out->flags = 0;
-    out->modes = CONSOLE_LINE_MODE | CONSOLE_ECHO;
+    out->modes = console_mode_flags(console_state_of(p != NULL ? p->terminal : NULL));
     if (p != NULL && p->terminal != NULL) {
         out->flags |= CONSOLE_INFO_WINDOW | CONSOLE_INFO_SIZE_GUESSED;
     } else {
@@ -179,10 +180,12 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t fla
                                : process_wait_for_foreground(self());
     if (err < 0)
         return err;
-    char chunk[64];
+    /* As the console's mode says (proc/console_mode.h): keys as typed
+     * (the default), raw with VMIN/VTIME, or edited lines; echoed or not. */
+    char chunk[256];
     size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    long count = terminal != NULL ? terminal_read_until(terminal, chunk, want, true, deadline)
-                                  : tty_read_until(chunk, want, true, deadline);
+    long count = console_mode_read(console_state_of(terminal), chunk, want,
+                                   (flags_ & CONSOLE_READ_TIMEOUT) != 0, deadline);
     if (count < 0)
         return count;
     if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)
@@ -862,6 +865,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_LOG]             = sys_log,             /* proc/program_log.c */
     [SYS_POWER_POLICY]    = sys_power_policy,    /* proc/syscall_hwinfo.c */
     [SYS_CONSOLE_INFO]    = sys_console_info,
+    [SYS_CONSOLE_MODE]    = sys_console_mode,    /* proc/console_mode.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

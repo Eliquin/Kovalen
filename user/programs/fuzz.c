@@ -469,6 +469,9 @@ int main(int argc, char **argv)
         case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
         case SYS_POWER_POLICY:   a[0] = POWER_POLICY_BUTTON_CANCEL; break; /* never the lid */
         case SYS_INPUT_CONFIG:   a[0] = INPUT_CONFIG_GET; break; /* never swap the buttons */
+        case SYS_CONSOLE_MODE:                       /* looking only: a SET waits */
+            a[0] = below(2) == 0 ? CONSOLE_MODE_GET : CONSOLE_MODE_GET_TERMINAL;
+            break;                                   /* for the foreground       */
         case SYS_STATS:          a[0] = below(4); break;     /* read-only: mostly real ops */
         case SYS_HWINFO:                                     /* read-only: mostly real ops */
             a[0] = below(HWINFO_OP_COUNT + 1);

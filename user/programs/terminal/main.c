@@ -22,8 +22,18 @@
  *   Ctrl+Page Down / Page Up)         ... Ctrl+1..9: that tab (9: last)
  *   Ctrl+C                            copy when text is selected, else stop
  *                                     the running program (Windows Terminal)
+ *                                     - or, for a program that reads keys
+ *                                     raw without signals, the byte 3
  *   Ctrl+Shift+C                      copy
- *   Ctrl+V, Ctrl+Shift+V, Shift+Insert   paste
+ *   Ctrl+V, Ctrl+Shift+V, Shift+Insert   paste (Ctrl+V: not while a program
+ *                                     reads keys raw - an editor gets it;
+ *                                     the other two still paste)
+ *
+ * RAW MODE: the keys go to the kernel as key events either way, and the
+ * terminal's console mode (proc/console_mode.h) decides what they become:
+ * arrows and function keys as escape sequences, Enter as '\r' or '\n',
+ * Ctrl+C as an interrupt or a byte. The window only needs the mode for
+ * Ctrl+V (reads_raw).
  *   Ctrl+Shift+A                      select all
  *   Ctrl+Shift+F                      find (Enter: the match above,
  *                                     Shift+Enter: below; Esc closes)
@@ -376,6 +386,17 @@ static void send_text(struct tab *t, const char *text, size_t length)
     }
 }
 
+/* Does a program in this tab read keys raw (it set a mode without line
+ * mode: an editor)? The shell's own default - keys as typed, edited by
+ * the shell - is not that: nobody set it (depth 0). */
+static bool reads_raw(const struct tab *t)
+{
+    struct console_mode mode;
+    if (t->shell < 0 || terminal_mode(t->shell, &mode) != 0)
+        return false;
+    return mode.depth > 0 && !(mode.flags & CONSOLE_LINE_MODE);
+}
+
 static void paste(struct tab *t)
 {
     if (t->ended || t->shell < 0)
@@ -384,7 +405,8 @@ static void paste(struct tab *t)
     char *text = clipboard_get_text(&length, NULL);
     if (text == NULL)
         return;
-    /* Windows line ends become plain ones; a pasted line ends with Enter. */
+    /* Windows line ends become plain ones; a pasted line ends with Enter
+     * (the kernel makes it '\r' for a program that wants Enter so). */
     size_t n = 0;
     for (size_t i = 0; i < length; i++)
         if (text[i] != '\r')
@@ -814,7 +836,8 @@ static void on_key(const struct input_event *e)
         copy_selection(t, false);
         return;
     }
-    if ((ctrl && !alt && e->key == KEY_V && !(app.find_focus && t->find_open)) ||
+    if ((ctrl && !alt && e->key == KEY_V && !(app.find_focus && t->find_open) &&
+         (shift || !reads_raw(t))) ||
         (shift && !ctrl && e->key == KEY_INSERT)) {
         paste(t);
         return;
