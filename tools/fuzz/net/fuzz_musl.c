@@ -47,6 +47,8 @@ const char *fuzz_target_name = "musl";
 char __cp_end[1];
 __thread volatile int *__kv_cp_flag;
 void __restore_rt(void) {}
+/* dispatch.c's main stack size (K232): no AT_KOVALEN_STACK here. */
+unsigned long __getauxval(unsigned long type) { (void)type; return 0; }
 
 static struct fuzz_input in;
 
