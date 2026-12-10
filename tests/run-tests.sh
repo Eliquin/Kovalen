@@ -70,6 +70,8 @@ EXTRA_QEMU_ARGS=()
 # Set TEST_SMP=N to give the machine N processors (default 1). Without KVM
 # QEMU then runs one host thread per processor ("multi-threaded TCG"), so
 # the processors really run at the same time, as on hardware.
+# Set TEST_KAPPS="FILE.kapp ..." to put apps of other repositories on the
+# host disk (Kovalen/extapps) for their EXTRA_KTESTS (docs/APPS-SDK.md).
 # Set TEST_MEM=SIZE (QEMU's -m, default 256M) for more RAM: e.g. TEST_SMP=12
 # TEST_MEM=2G decodes HEVC with as many FFmpeg threads as the Legion (K347).
 if [ "${TEST_UEFI:-0}" = 1 ]; then
@@ -182,6 +184,19 @@ PY
             build/video-clips/clips/* build/video-clips/bench.mp4 ::/Kovalen/av/
         MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
             build/video-clips/bad/* ::/Kovalen/avbad/
+    fi
+    # Apps of other repositories (docs/APPS-SDK.md): TEST_KAPPS="a.kapp
+    # b.kapp" puts them in Kovalen/extapps, where their own kernel tests
+    # (EXTRA_KTESTS) install them from (src/test/app_install.h).
+    if [ -n "${TEST_KAPPS:-}" ]; then
+        MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
+            2>/dev/null || true
+        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen/extapps
+        for f in ${TEST_KAPPS}; do
+            [ -f "$f" ] || { echo "error: TEST_KAPPS: no file $f" >&2; exit 1; }
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" "$f" \
+                "::/Kovalen/extapps/$(basename "$f")"
+        done
     fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
                 -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)

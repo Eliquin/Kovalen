@@ -111,6 +111,13 @@ C_SOURCES   := $(shell find src -name '*.c')
 ASM_SOURCES := $(shell find src -name '*.asm')
 OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
                $(patsubst src/%.asm,build/obj/%.asm.o,$(ASM_SOURCES))
+# Kernel tests of apps from other repositories (docs/APPS-SDK.md):
+# EXTRA_KTESTS=/abs/path/app_test.c ... compiles them into the kernel with
+# the same flags (they use test/ktest.h and test/app_install.h), only while
+# set - Kovalen-apps' `make test-video` sets it with TEST_KAPPS. Each is
+# build/obj-ext/<its file name>.o: two apps' tests need different names.
+EXTRA_KTEST_OBJECTS := $(addprefix build/obj-ext/,$(notdir $(EXTRA_KTESTS:.c=.o)))
+OBJECTS     += $(EXTRA_KTEST_OBJECTS)
 
 # -----------------------------------------------------------------------------
 # User programs. They are ordinary (if small) C programs, compiled for ring 3:
@@ -157,14 +164,15 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest video
+                 minigzip sqlite3 muslwindow muslframes avtest
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
 # for video; avtest: FFmpeg's decoding speed on the Legion), and
-# muslwindow, the window-and-sound demo of the bridge; and video, the
-# Video Player (user/musl/video: FFmpeg and the bridge).
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes avtest video
+# muslwindow, the window-and-sound demo of the bridge. The Video Player
+# is not here: it is an app of its own repository, Kovalen-apps, built
+# against `make app-sdk` (user/musl/sdk.mk) and installed as video.kapp.
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes avtest
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
@@ -224,6 +232,15 @@ build/obj/%.o: src/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $<"
 	@gcc $(CFLAGS) -c $< -o $@
+
+# The extra kernel tests (EXTRA_KTESTS, above): wherever they are.
+define extra_ktest_rule
+build/obj-ext/$(notdir $(1:.c=.o)): $(1) GNUmakefile
+	@mkdir -p build/obj-ext
+	@echo "  CC   $(1) (an app's kernel test)"
+	@gcc $$(CFLAGS) -c $(1) -o $$@
+endef
+$(foreach t,$(EXTRA_KTESTS),$(eval $(call extra_ktest_rule,$(abspath $(t)))))
 
 # The build date shown on the boot screen (src/boot/build_info.c). That one
 # file is compiled with the date, and again whenever any other part of the
@@ -861,8 +878,8 @@ test-plain test-iommu test-one: build/kapps/.made
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
-# --- the Video Player (FFmpeg and the bridge) ---------------------------------
-include user/musl/video/video.mk
+# --- the app SDK: what apps of other repositories build with ------------------
+include user/musl/sdk.mk
 test: fuzz-net-quick
 
 # --- the licence notices, /res/licenses (LICENSES, above; PLAN.md K259) ------

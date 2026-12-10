@@ -160,7 +160,8 @@ understand all of it.
   columns; shuffle, repeat, play next, a queue you reorder by dragging; a
   seek bar, the system volume, a small spectrum; a tray icon - left click
   plays or pauses, right click skips; Files opens songs in it),
-  **Video Player** (`video`, the first musl window program: whatever
+  **Video Player** (`video`, an app from the Kovalen-apps repository,
+  installed with `install video.kapp`; the first musl window program: whatever
   the built-in FFmpeg decodes - MKV, MP4, AVI, WebM, MOV, TS with H.264,
   HEVC, VP9, AV1 and more, 10-bit included - all on the processor;
   the picture scaled with its shape kept, the sound mixed down to stereo
@@ -1056,7 +1057,8 @@ are remembered in `terminal.conf`. The wheel and Shift+Page Up/Down
 scroll back; `exit` closes the tab. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
 with: Image Viewer or Paint); a song (MP3, FLAC, WAV) opens in Music,
-a video (MKV, MP4, AVI, WebM...) in the Video Player.
+a video (MKV, MP4, AVI, WebM...) in the Video Player, once its app is
+installed.
 Delete moves to the Trash (restore from there with right-click,
 Restore), and so does dragging items onto the Trash in the sidebar;
 Shift+Delete deletes for good after asking. Ctrl+D stars an

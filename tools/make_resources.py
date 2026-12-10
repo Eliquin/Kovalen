@@ -345,24 +345,6 @@ def music(path):
     finish(img, path)
 
 
-def video(path):
-    """The Video Player: a play triangle on a deep blue rounded square,
-    with a strip of film holes along the top and bottom."""
-    img = canvas()
-    shape = Image.new("L", img.size, 0)
-    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
-    img.alpha_composite(masked(vertical_gradient(img.size, (70, 130, 235, 255),
-                                                 (40, 60, 160, 255)), shape))
-    d = ImageDraw.Draw(img)
-    holes = (255, 255, 255, 150)
-    for i in range(5):
-        x = 11 + i * 6.5
-        d.rounded_rectangle([s(x), s(8.5), s(x + 3.5), s(11)], radius=s(0.8), fill=holes)
-        d.rounded_rectangle([s(x), s(37), s(x + 3.5), s(39.5)], radius=s(0.8), fill=holes)
-    d.polygon([(s(19), s(16)), (s(33), s(24)), (s(19), s(32))], fill=(255, 255, 255, 255))
-    finish(img, path)
-
-
 def task_manager(path):
     """Task Manager: a dark monitor showing a busy-processor graph."""
     img = canvas()
@@ -669,7 +651,6 @@ def main():
     task_manager(f"{out}/taskmgr.bmp")
     system_monitor(f"{out}/sysmon.bmp")
     music(f"{out}/music.bmp")
-    video(f"{out}/video.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")

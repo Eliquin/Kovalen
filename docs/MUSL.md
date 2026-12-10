@@ -166,7 +166,7 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`,
-  `muslbench`, `muslwindow`, `muslframes`, `avtest`, `video` - go on the user's stick too,
+  `muslbench`, `muslwindow`, `muslframes`, `avtest` - go on the user's stick too,
   the rest are test-only. Building either ISO therefore needs the
   tarballs: `make` fetches them once.
 
@@ -247,9 +247,11 @@ Two example programs, both in `MUSL_SHIPPED`:
   `src/abi/audio.h`, "A/V SYNC". Under QEMU it stays within about 2.5 ms
   of the monotonic clock (`muslwindow --clock`).
 
-**The Video Player** (`user/musl/video`, `make video`, `/bin/video` in
-`MUSL_SHIPPED` with a Start menu entry) is the first real musl window
-program, built exactly as above plus FFmpeg's libraries (section 8.5).
+**The Video Player** is the first real musl window program, built
+exactly as above plus FFmpeg's libraries (section 8.5). It now lives in
+the Kovalen-apps repository (`video/`), built against this tree's app SDK
+(`make app-sdk`, docs/APPS-SDK.md) and installed as an app
+(`install video.kapp`); it is no longer on the stick (K344).
 A reader thread fills two bounded packet queues; a video thread decodes
 into a ring of 12 pictures; an audio thread decodes, has libswresample
 mix down to stereo S16 at 48 kHz and writes the stream. The main thread
@@ -262,13 +264,14 @@ decoder flushes when it meets it, the audio thread flushes the stream,
 and anything older is thrown away where it is found. Text subtitles are
 decoded by the reader, an `.srt` beside the file is read in UTF-8 or
 Latin-1. `video --selftest` checks every clip headless (play, seek, the
-subtitles, the damaged copies; KTESTs in `src/proc/video_test.c`, one of
-them with the window on the desktop) and `video --bench FILE` measures
+subtitles, the damaged copies; its kernel test is Kovalen-apps'
+`video/tests/video_test.c`, run by `make test-video` there, with the
+window on the desktop) and `video --bench FILE` measures
 decoding, scaling and presenting: under QEMU without KVM (1 processor,
 no AVX2), 1080p H.264 decodes at 14 pictures/s and at 8.4 with scaling
 to 1280x800 and presenting (80 ms a picture to scale); the Legion's
-numbers are still to be taken (K345). Shipped it is 15.5 MB (17.6 MB as
-linked), a boot module like avtest (K344, K332). One lesson for the next program: in
+numbers are still to be taken (K345). It is 15.5 MB stripped; as an
+app it is read from the disk when started, not kept in memory from boot. One lesson for the next program: in
 a file that includes `kovalen.h`, include the C library's headers (and
 FFmpeg's, `pthread.h`) first - `kovalen.h`'s `lib/string.h` makes
 `memcpy` a macro that breaks any of them included after it.
@@ -1534,7 +1537,8 @@ both are in the ISO's notices (`make licenses`: FFmpeg's LICENSE.md and
 COPYING.LGPLv2.1, dav1d's COPYING) with a source note
 (`user/musl/ffmpeg-SOURCE.txt.in`) naming the exact tarballs, their
 SHA-256s, that they were built unchanged with `user/musl/ffmpeg.mk`, and
-how to relink the Video Player and avtest with a changed FFmpeg - LGPL's condition for a
+how to relink avtest with a changed FFmpeg (the Video Player's package
+carries its own note: Kovalen-apps' `video/SOURCE.txt.in`) - LGPL's condition for a
 statically linked program (their own sources are in this repository).
 What the build cannot do: hand the FFmpeg and dav1d sources to whoever
 gets an ISO; giving an ISO away means putting the two tarballs beside it
@@ -1655,6 +1659,6 @@ K340-K346 (the Video Player, section 3.1): bitmap subtitles are not
 shown (K340); "Open..." takes a typed path, there is no file picker
 (K341); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
 `mpegvideo` demuxer (K342); the pointer is not hidden in full screen
-(K343); the player is a 15.5 MB boot module (K344); its speed is known
+(K343); its speed is known
 only under QEMU (K345); seeking in `.ts`/`.mpg`, resume by path and
 `.ts` taken for video (K346).

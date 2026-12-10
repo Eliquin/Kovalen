@@ -1268,6 +1268,11 @@ processor), laid during the musl port:
       bar that hides itself; Files opens videos in it (docs/MUSL.md
       section 3.1). Everything is decoded on the processor: hardware
       decoding needs a GPU driver, far off
+- [x] Apps outside the system: the Video Player moved to its own
+      repository, Kovalen-apps (a folder per app, each a `.kapp`), built
+      against Kovalen's app SDK (`make app-sdk`, docs/APPS-SDK.md) and
+      tested on Kovalen's kernel from there (`make test-video`); fixing
+      an app needs no new Kovalen image (K344)
 
 **Safe saving** (from an outside review of Kondensar; its fixes are in;
 details in PLAN.md "Safe saving"):

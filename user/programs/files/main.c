@@ -1100,8 +1100,9 @@ static void explain_spawn_error(const char *program, const char *target, int err
 {
     files_log("can't start %s for %s: %s", program, target, error_name(err));
     if (err == -ENOENT && strchr(program, '/') == NULL)
-        snprintf(out, size, "There's no program to open \"%s\" with: /bin/%s isn't "
-                 "installed.", target, program);
+        snprintf(out, size, "There's no program to open \"%s\" with: \"%s\" is neither "
+                 "a system program nor an installed app (some, such as the Video Player, "
+                 "come as an app: install its .kapp).", target, program);
     else if (err == -ENOEXEC)
         snprintf(out, size, "\"%s\" isn't a program Kovalen can run.", target);
     else if (err == -EAGAIN)
