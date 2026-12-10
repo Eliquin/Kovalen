@@ -47,25 +47,23 @@
  * from it, or deleted for good (Shift+Delete). A right-click (or the
  * Menu key, or Shift+F10) shows what can be done with the item, the
  * folder, the place or the drive; Properties (Alt+Enter) shows its size,
- * dates and permissions, and lets its owner change them.
+ * dates and permissions, and lets its owner change them. Items are
+ * dragged out to other windows and the desktop, and dropped in onto the
+ * list, a folder or a place (main.c, "DRAG AND DROP").
  *
  * THE FILES, from the bottom up
- *   path.c       paths as text: join, parent, normalise, valid names.
- *                No system calls: pure string work, easy to test.
- *   listing.c    reading a folder into memory, sorting it, describing
- *                an entry (its type, its size as "1.4 MB", its date);
- *                also "listings" of paths from anywhere (Recent, Starred).
+ *   ../../fileops/  the core, shared with the desktop (fileops.h, in
+ *                libkovalen): path.c (paths as text), listing.c
+ *                (reading and sorting a folder), fileops.c (copy, move,
+ *                delete whole trees, with a report of every failure),
+ *                trash.c (the Trash, the home and Desktop folders) and
+ *                drop.c (what a drag and drop does: copy or move).
  *   loader.c     reading a folder on a thread of its own (slow disks).
  *   log.c        Files' own log of problems, and the note a crash leaves.
- *   fileops.c    the operations that change files: copy and delete
- *                whole trees, move, count, and the checks that refuse a
- *                paste that can't work. Every failure is written into a
- *                report, so the user is told exactly what was and wasn't
- *                done - nothing fails silently.
- *   trash.c      the Trash: move there, restore, empty (~/.Trash).
  *   volumes.c    the drives: finding them, their friendly names, which
  *                may be ejected or unmounted.
- *   selftest.c   `files --selftest`: exercises the eight above in /tmp.
+ *   selftest.c   `files --selftest`: exercises the core and volumes.c in
+ *                /tmp.
  *   widgets.c    the look: palette, fonts, icons and line-art glyphs,
  *                buttons, usage bars, the text field.
  *   dialog.c     the modal boxes drawn inside our own window: messages,
@@ -110,203 +108,8 @@
 #include "settings.h"
 #include "clipboard.h"
 
-/* ================================================================ path.c */
+#include "fileops/fileops.h"
 
-/*
- * All path functions work on buffers of FILE_PATH_MAX bytes (abi/file.h)
- * and never write past them: a result that would not fit is an error
- * (-ENAMETOOLONG), never a cut-off path - a cut-off path names a
- * DIFFERENT file, and deleting that one would be a disaster.
- */
-
-/* Make `input` absolute and canonical. A relative input is taken from
- * folder `base` (itself absolute). "." and empty parts vanish, ".."
- * removes the part before it (at the root it stays at the root), and
- * there is never a '/' at the end except for the root itself.
- * 0, -EINVAL (empty input, or a relative one without a base) or
- * -ENAMETOOLONG. `out` may be the same buffer as `input`. */
-int  path_resolve(const char *base, const char *input, char *out);
-
-/* out = dir + "/" + name. `name` must be one name (no '/'). 0 or
- * -ENAMETOOLONG / -EINVAL. */
-int  path_join(const char *dir, const char *name, char *out);
-
-/* The folder holding `path` ("/a/b" -> "/a", "/a" -> "/", "/" -> "/"). */
-void path_parent(const char *path, char *out);
-
-/* The last part of a canonical path ("/a/b.txt" -> "b.txt"; "/" -> "/"). */
-const char *path_name(const char *path);
-
-/* Is `path` the folder `ancestor` itself or somewhere inside it?
- * Both canonical. "/ab" is NOT inside "/a": whole parts are compared. */
-bool path_is_within(const char *path, const char *ancestor);
-
-/* "/" itself, and the folders right under it - where the volumes are
- * mounted (/bin, /tmp, /disk...). Neither may be renamed, moved or
- * deleted by the explorer: the VFS would refuse to remove a mount point,
- * but only AFTER a recursive delete had emptied it. */
-bool path_is_root(const char *path);
-bool path_is_top_level(const char *path);
-
-/* The extension of a name, without the dot ("photo.BMP" -> "BMP"), or ""
- * for none. A leading dot (".profile") is not an extension. */
-const char *name_extension(const char *name);
-
-/* Is `name` an archive Kondensar opens: .zip, .tar, .tar.gz, .tgz or .gz
- * (any case)? By the name only: double-clicking it opens Kondensar. */
-bool name_is_archive(const char *name);
-
-/* The Kondensar items the right-click menu offers for the selected
- * `names` (folders[i]: names[i] is a folder): "Extract here" and
- * "Extract to..." for one archive file, "Compress..." for any files and
- * folders; nothing in the Trash. The menu starts the Kondensar window
- * (`kondensar-app --extract-here PATH`, `--extract-to PATH`,
- * `--compress PATH...`) to do it. One app package (NAME.kapp) also gets
- * "Install": a Terminal runs `sudo install "PATH"`, which shows what the
- * package holds, asks to go on and asks root's password (`terminal
- * --install PATH`). */
-#define KONDENSAR_APP     "kondensar-app"
-#define ARCHIVE_EXTRACT   1u
-#define ARCHIVE_COMPRESS  2u
-#define ARCHIVE_INSTALL   4u
-bool name_is_app_package(const char *name);
-unsigned archive_actions(const char *const *names, const bool *folders, size_t count,
-                         bool in_trash);
-
-/* Is `name` acceptable as a new file or folder name? NULL if so, else a
- * sentence saying why not (for a message box). Refused: empty, "." and
- * "..", '/', control characters, the characters FAT (and Windows) can't
- * store: \ : * ? " < > |, a space or dot at the end, and names too long
- * for one directory entry. */
-const char *name_problem(const char *name);
-
-/* Case-insensitive "natural" comparison: digits compare as numbers, so
- * "file2" comes before "file10", like in Windows Explorer. Ties (names
- * that differ only in case or in leading zeros) are broken by plain
- * strcmp, so two different names never compare equal. */
-int  name_compare(const char *a, const char *b);
-
-/* Does `name` start with `prefix`, ignoring ASCII case? (type-to-find) */
-bool name_starts_with(const char *name, const char *prefix, size_t prefix_length);
-
-/* Does `name` contain `query` anywhere, ignoring ASCII case? (the search
- * field) An empty query is in every name. */
-bool name_contains(const char *name, const char *query);
-
-/* ============================================================= listing.c */
-
-/* What kind of thing an entry is: chooses its icon, its "Type" text and
- * what opening it does. */
-enum item_kind {
-    KIND_FOLDER,
-    KIND_IMAGE,         /* a picture: opened with Photos (imgview)     */
-    KIND_PROGRAM,       /* in /bin: run it                              */
-    KIND_TEXT,          /* .txt and other text: Notepad                 */
-    KIND_FILE,          /* anything else: Notepad too                   */
-    KIND_AUDIO,         /* .mp3, .flac, .wav: Music                     */
-    KIND_COUNT
-};
-
-struct item {
-    uint32_t name;          /* offset of the name in listing.names        */
-    uint16_t name_length;   /* bytes, without the '\0'                    */
-    uint8_t  kind;          /* enum item_kind                             */
-    bool     selected;
-    uint32_t attributes;    /* FILE_ATTR_*                                */
-    uint32_t origin;        /* in a filtered view: its index in the full  */
-                            /* listing (listing_filter)                   */
-    uint64_t size;          /* bytes (0 for folders)                      */
-    int64_t  modified;      /* seconds since 1970, 0 = unknown            */
-};
-
-/*
- * A folder's contents. Names are kept in ONE growing block of text
- * (`names`) and items refer to them by offset: thousands of entries cost
- * two allocations, not thousands, and the items stay small (32 bytes),
- * which keeps sorting fast (it moves items, never the text).
- */
-struct listing {
-    char         path[FILE_PATH_MAX];
-    struct item *items;
-    size_t       count, capacity;
-    char        *names;
-    size_t       names_used, names_capacity;
-    size_t       folders, files;    /* how many of each               */
-    uint64_t     bytes;             /* the files' sizes added up      */
-    bool         virtual_view;      /* paths from anywhere (Recent...): */
-                                    /* see listing_load_paths          */
-    bool         borrowed_names;    /* a filtered view: `names` belongs */
-                                    /* to the full listing             */
-};
-_Static_assert(sizeof(struct item) == 32, "items stay small: sorting moves them");
-
-enum sort_key { SORT_NAME, SORT_DATE, SORT_TYPE, SORT_SIZE };
-
-static inline const char *item_name(const struct listing *l, const struct item *it)
-{
-    return l->names + it->name;
-}
-
-/* Read folder `path` (canonical) into a fresh listing (`out` must be
- * zeroed or freed). 0, or a negative error with `out` left empty:
- * -ENOENT, -ENOTDIR, -ENOMEM (thousands of entries and no memory)... */
-int  listing_load(struct listing *out, const char *path);
-/* The same, for a reader on another thread (loader.c): stops with
- * -ECANCELED as soon as *cancel is non-zero, and keeps *progress at the
- * number of entries read so far. Either may be NULL. */
-int  listing_load_ex(struct listing *out, const char *path, const volatile uint32_t *cancel,
-                     volatile uint32_t *progress);
-/* Frees what the listing owns (a view's borrowed names are left alone). */
-void listing_free(struct listing *l);
-
-/* A filtered VIEW of `full`: the items `keep` says yes to (all, when
- * `keep` is NULL), in full's order, each with `origin` set to its index
- * in `full`. The names are not copied: the view borrows full's, so it
- * must be freed (listing_free) before or with `full`. One allocation,
- * O(n): filtering 5000 entries as the user types costs well under a
- * millisecond, where reading the folder again could take seconds on a
- * slow disk. `out` must be empty (zeroed or freed). 0 or -ENOMEM. */
-typedef bool (*listing_keep_fn)(const struct listing *l, const struct item *it,
-                                const void *context);
-int  listing_filter(struct listing *out, const struct listing *full, listing_keep_fn keep,
-                    const void *context);
-
-/* Sort: folders always first, then by `key` (names break ties), reversed
- * if `descending`. In place, O(n log n), no memory needed (heapsort). */
-void listing_sort(struct listing *l, enum sort_key key, bool descending);
-
-/* A listing of files from anywhere (Recent, Starred): `paths` are full
- * paths; those that don't exist any more are left out. `tag` becomes the
- * listing's path ("recent:"). Each item is shown by its name, and
- * item_path() gives its full path. 0 or -ENOMEM. */
-int  listing_load_paths(struct listing *out, const char *tag, const char *const *paths,
-                        size_t count);
-/* The full path of an item, in any listing. 0 or -ENAMETOOLONG. */
-int  item_path(const struct listing *l, const struct item *it, char *out);
-/* Keep only the items `keep` says yes to (in order); the counts follow. */
-void listing_keep(struct listing *l, listing_keep_fn keep, const void *context);
-
-/* The "Type" column: "File folder", "BMP image", "Application",
- * "Text document", "ZIP file", "File". */
-void item_type_text(const struct listing *l, const struct item *it, char *out, size_t size);
-
-/* The kind of `name` in `folder` (FILE_TYPE_* `type`), and the "Type"
- * text for a name of that kind - what item_type_text uses. */
-enum item_kind kind_for(const char *folder, const char *name, uint32_t type);
-void type_text_for(enum item_kind kind, const char *name, char *out, size_t size);
-
-/* "0 bytes", "1 KB", "12 KB", "1.4 MB", "3.2 GB" (Explorer style: KB are
- * rounded UP, so a 1-byte file shows 1 KB, never "0 KB"). */
-void format_size(uint64_t bytes, char *out, size_t size);
-/* Free space: "63.2 MB" with one decimal under 100 of a unit. */
-void format_bytes_short(uint64_t bytes, char *out, size_t size);
-/* "2026-12-03 14:05", or "" when unknown. */
-void format_date(int64_t seconds, char *out, size_t size);
-
-/* How many of `items` (newest first) fit into a settings line of
- * `budget` bytes, kept in `out` (in order): an item too long on its own is
- * left out, not the ones after it. Returns the count kept. */
-size_t list_fit(const char *const *items, size_t count, size_t budget, const char **out);
 
 /* ============================================================== loader.c */
 
@@ -360,127 +163,6 @@ void files_crash_guard(void);
  * note is removed). */
 bool files_crash_note(char *folder, size_t size);
 
-/* ============================================================= fileops.c */
-
-/*
- * The result of an operation on many files. Counts what was done, and
- * keeps the first few failures as sentences ("Couldn't copy /tmp/a.txt:
- * no space left."), so the summary shown to the user can say precisely
- * what happened, even when 3 of 40 files failed.
- */
-#define REPORT_LINES     4
-#define REPORT_LINE_MAX  (FILE_PATH_MAX + 80)
-struct op_report {
-    unsigned items;                 /* top-level things fully done    */
-    unsigned files, folders;        /* done successfully (all levels) */
-    uint64_t bytes;                 /* of file data copied            */
-    unsigned failures;              /* how many things went wrong     */
-    unsigned renamed;               /* pasted under a new name ("(2)") */
-    bool     cancelled;             /* the user pressed Esc           */
-    char     lines[REPORT_LINES][REPORT_LINE_MAX];
-};
-
-/*
- * Called during long operations, at most every PROGRESS_INTERVAL_MS
- * (and at least once per file): `current` is the file being worked on.
- * Return false to cancel. May be NULL.
- */
-#define PROGRESS_INTERVAL_MS 120
-typedef bool (*op_progress)(void *context, const struct op_report *r, const char *verb,
-                            const char *current);
-struct op_context {
-    op_progress progress;
-    void       *context;
-    uint64_t    last_call;          /* uptime of the last call        */
-};
-
-void report_init(struct op_report *r);
-/* Called with every failure line (also those beyond REPORT_LINES), when
- * set: main.c logs them. NULL by default (the self-test). */
-extern void (*report_hook)(const char *line);
-/* Add "<verb> <path>: <error>." as a failure line. */
-void report_failure(struct op_report *r, const char *verb, const char *path, int error);
-/* Add a line of text (if there is room for one more). */
-void report_note(struct op_report *r, const char *text);
-
-/* What's in a tree: files, folders (`path` itself included: a file
- * counts 1 file, an empty folder 1 folder) and bytes. Stops at the first
- * folder it can't read and returns its error, with the counts so far. */
-struct tree_count {
-    unsigned files, folders;
-    uint64_t bytes;
-};
-int  tree_count(const char *path, struct tree_count *out, struct op_context *ctx);
-
-/* Copy file or folder `from` to the NEW name `to` (which must not exist:
- * nothing is ever overwritten). Folders are copied with everything in
- * them. Carries on after a failure (one unreadable file doesn't stop the
- * rest) and records it; a file that failed half-way is removed, so no
- * truncated copy is left looking like a good one. Returns 0 if
- * everything was copied, else the first error. */
-int  copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
-
-/* Delete a file, or a folder with everything in it (deepest first).
- * Carries on past failures, records them. 0 or the first error. */
-int  delete_tree(const char *path, struct op_report *r, struct op_context *ctx);
-
-/* Move `from` to the new name `to`: a rename when both are on the same
- * volume (instant, nothing copied); otherwise a copy, and the original
- * is deleted ONLY if every single file was copied. 0 or an error. */
-int  move_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
-
-/* Can new things be put into folder `dir`? NULL if so, else why not:
- * "/" holds only the volumes; read-only volumes (/bin, /res) refuse. */
-const char *folder_write_problem(const char *dir);
-
-/* Can `source` be pasted (copied, or moved if `cut`) into folder `dir`?
- * NULL if so, else a sentence for the user. Refuses: a missing source, a
- * folder into itself or into one of its own folders, a read-only
- * destination, moving out of a read-only volume, moving a volume. */
-const char *paste_problem(const char *source, const char *dir, bool cut, char *buffer,
-                          size_t size);
-
-/* A name in `dir` for a pasted `name` that doesn't exist yet: the name
- * itself if it's free, else "name (2).txt", "name (3).txt"...; when
- * copying into the folder the original is in (`same_folder`), "name -
- * Copy.txt", "name - Copy (2).txt"... A folder's name has no extension
- * ("my.photos (2)"). Writes the full path to `out`. 0, -ENAMETOOLONG,
- * or -EEXIST if no free name was found. */
-int  free_destination(const char *dir, const char *name, bool is_folder, bool same_folder,
-                      char *out);
-
-/* =============================================================== trash.c */
-
-/* The Trash of whoever runs Files: /home/NAME/.Trash. -ENOENT if there
- * is no home. Every function below takes the folder (the self-test uses
- * one of its own). */
-int  trash_folder(char *out);
-/* Its "files" folder: what the Trash view shows. */
-int  trash_files_folder(const char *trash, char *out);
-/* Make the folders if they don't exist yet. */
-int  trash_prepare(const char *trash);
-/* Move `path` (a file or a whole folder) to the Trash, noting where it
- * came from. Its name in the Trash goes to `trashed_name` (NULL: not
- * needed). 0, or an error with the reason in the report (the original is
- * kept unless everything got there). */
-int  trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
-               struct op_report *r, struct op_context *ctx);
-/* Where `name` (in the Trash's files folder) came from. */
-int  trash_origin(const char *trash, const char *name, char *out);
-/* Put `name` back where it came from (making its folder again if it is
- * gone; under a new name if that one is taken). Where it went goes to
- * `restored` (FILE_PATH_MAX; may be NULL). */
-int  trash_restore(const char *trash, const char *name, char *restored,
-                   struct op_report *r, struct op_context *ctx);
-/* Delete `name` from the Trash for good. */
-int  trash_erase(const char *trash, const char *name, struct op_report *r,
-                 struct op_context *ctx);
-/* Delete everything in the Trash for good. */
-int  trash_empty(const char *trash, struct op_report *r, struct op_context *ctx);
-/* How many things are in it. */
-size_t trash_count(const char *trash);
-/* Is anything in it? (Reads one entry, not the whole folder.) */
-bool trash_has_items(const char *trash);
 
 /* ============================================================= volumes.c */
 
@@ -516,8 +198,6 @@ const char *volume_kind_text(enum volume_kind kind);
 /* The friendly name of the volume mounted at `path`: "System (memory)",
  * "Local disk", "DATA (USB drive)", "Programs"... */
 void volume_name(const struct fs_info *fs, const char *path, char *out, size_t size);
-/* Do two answers of fs_info describe the same volume? */
-bool volume_same(const struct fs_info *a, const struct fs_info *b);
 /* Used share in tenths of a percent (0-1000). */
 uint32_t usage_permille(uint64_t total, uint64_t free);
 /* "12.3 GB free of 32.0 GB", "1.2 MB, read-only". */
@@ -801,6 +481,7 @@ struct hit {
 /* The sidebar: places, then the drives. */
 enum place_kind {
     PLACE_HOME, PLACE_RECENT, PLACE_STARRED, PLACE_TRASH, PLACE_BOOKMARK,
+    PLACE_DESKTOP,          /* ~/Desktop: what the desktop shows as icons */
     PLACE_DRIVES,           /* the "Drives" heading: the Computer page    */
     PLACE_DRIVE,
 };
@@ -855,6 +536,10 @@ struct explorer {
     int32_t           pointer_x, pointer_y;
     bool              dragging_thumb;
     int32_t           drag_offset;      /* pointer to thumb top            */
+    /* Drag and drop (main.c, "DRAG AND DROP"): what a drop now would go
+     * into - a folder row (HIT_ROW), a place (HIT_PLACE) or the folder
+     * shown (HIT_LIST_EMPTY) - drawn highlighted; HIT_NONE: nothing. */
+    struct hit        drop;
     /* The status bar's message (replaces the counts for a while). */
     char              status[160];
     bool              status_is_error;

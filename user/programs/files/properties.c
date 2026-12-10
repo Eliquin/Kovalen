@@ -716,6 +716,11 @@ static void pump(uint64_t timeout)
         case WM_EVENT_ATTENTION: break;        /* only for the secure screen */
         case WM_EVENT_TRAY_MENU: break;        /* no tray menus */
         case WM_EVENT_SUMMON:  break;          /* only Search is summoned */
+        case WM_EVENT_DRAG_ENTER:            /* takes no drops: not answering */
+        case WM_EVENT_DRAG_OVER:             /* refuses them (protocol.h)     */
+        case WM_EVENT_DRAG_LEAVE:
+        case WM_EVENT_DROP:
+        case WM_EVENT_DRAG_DONE: break;     /* and starts no drags */
         case WM_EVENT_FOCUS:   p.focused = e.on; p.dirty = true; break;
         case WM_EVENT_RESIZE:
         case WM_EVENT_VISIBLE: p.dirty = true; break;

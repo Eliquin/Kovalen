@@ -365,6 +365,7 @@ static void draw_scene(struct gfx_surface *s)
     }
     if (!covered) {
         gfx_blit(s, clip.x, clip.y, &desktop.wallpaper, clip);
+        icons_draw(s);                  /* ~/Desktop, on the wallpaper */
     }
     for (int i = first; i < stack_count; i++)
         window_draw(s, stack[i]);
@@ -379,6 +380,7 @@ static void draw_scene(struct gfx_surface *s)
     if (desktop.dim > 0)
         gfx_fill_rect(s, s->clip, gfx_rgba(0, 0, 0, desktop.dim));
     draw_overlay(s);
+    dnd_draw(s);                        /* files being dragged */
     wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
 }
 

@@ -18,7 +18,7 @@
  * the comparison always ends with the name, and names are unique within
  * a folder, so there are never two equal items.
  */
-#include "files.h"
+#include "fileops/fileops.h"
 #include "lib/time.h"
 
 /* ---------------------------------------------------------- reading -- */

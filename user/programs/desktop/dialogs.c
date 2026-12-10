@@ -484,6 +484,37 @@ void dialog_close_id(uint32_t id)
     dialog_close(w);
 }
 
+/* A long copy's box (icons.c): its text changes as the copy goes on; its
+ * one button, Cancel - or X, or Esc - closes it, which is how the copy
+ * learns it should stop (progress_box_open's caller watches the id). */
+uint32_t progress_box_open(const char *title, const char *text)
+{
+    struct dialog *d = dialog_new(DIALOG_MESSAGE);
+    if (d == NULL)
+        return 0;
+    strlcpy(d->text, text, sizeof d->text);
+    d->icon = icon_get("folder");
+    d->buttons[0] = "Cancel";
+    d->button_count = 1;
+    /* Room for three lines: the text changes, the box doesn't. */
+    int32_t body = 3 * desktop.font->line_height + 12;
+    struct window *w = dialog_show(d, &message_ops, title, "folder", 400,
+                                   DIALOG_PAD * 2 + body + FOOTER_H);
+    return w != NULL ? w->id : 0;
+}
+
+void progress_box_update(uint32_t id, const char *text)
+{
+    struct window *w = id != 0 ? window_find(id) : NULL;
+    if (w == NULL || w->client != NULL || w->ops != &message_ops || w->data == NULL)
+        return;
+    struct dialog *d = w->data;
+    if (strcmp(d->text, text) == 0)
+        return;
+    strlcpy(d->text, text, sizeof d->text);
+    redraw(w);
+}
+
 static uint32_t question_id;
 
 static void question_text(struct dialog *d, uint32_t seconds)

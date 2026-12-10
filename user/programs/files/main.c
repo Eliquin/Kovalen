@@ -485,6 +485,11 @@ static void load_places(void)
         add_place(PLACE_HOME, ui.home, "Home");
     else
         ui.home[0] = '\0';
+    /* The desktop's folder (its icons on the wallpaper), when there is one;
+     * the desktop makes it, Files only shows it. */
+    char desktop[FILE_PATH_MAX];
+    if (ui.home[0] != '\0' && desktop_folder(desktop, false) == 0)
+        add_place(PLACE_DESKTOP, desktop, "Desktop");
     add_place(PLACE_RECENT, TAG_RECENT, "Recent");
     add_place(PLACE_STARRED, TAG_STARRED, "Starred");
     ui.trash[0] = ui.trash_files[0] = '\0';
@@ -1194,23 +1199,13 @@ static void show_properties(const char *path)
     }
 }
 
-/* Does the file start like an ELF program? */
-static bool is_program_file(const char *path)
-{
-    int h = file_open(path, FILE_READ);
-    if (h < 0)
-        return false;
-    char magic[4];
-    long n = file_read(h, magic, sizeof magic);
-    handle_close(h);
-    return n == 4 && memcmp(magic, "\x7f" "ELF", 4) == 0;
-}
-
 /* Open a file (not a folder) with what suits it; remember it in Recent. */
 static void open_file(const char *path, enum item_kind kind)
 {
     const char *name = path_name(path);
-    if (kind == KIND_PROGRAM || is_program_file(path)) {
+    char program[FILE_PATH_MAX];
+    open_program_for(path, kind, program);      /* drop.c: the desktop's choice too */
+    if (strcmp(program, path) == 0) {
         launch(path, NULL, name);
         return;
     }
@@ -1220,11 +1215,7 @@ static void open_file(const char *path, enum item_kind kind)
         return;
     }
     remember_recent(path);
-    if (kind != KIND_IMAGE && kind != KIND_AUDIO && name_is_archive(name)) {
-        launch(KONDENSAR_APP, path, name);
-        return;
-    }
-    launch(kind == KIND_IMAGE ? "imgview" : kind == KIND_AUDIO ? "music" : "notepad", path, name);
+    launch(program, path, name);
 }
 
 /* ------------------------------------------------- Kondensar: archives -- */
@@ -2035,6 +2026,13 @@ static void clipboard_after_move(void)
 
 static bool pending_paste;
 
+/* What a paste or a drop copies or moves (clip_paths, clip_count,
+ * clip_cut) goes into this folder; from the clipboard (a paste) or
+ * dropped (DRAG AND DROP, below). */
+static char transfer_dest[FILE_PATH_MAX];
+static bool transfer_from_clipboard;
+static bool pending_drop;
+
 /*
  * Before a copy: is there room for it? The sources are counted first
  * (with progress, Esc cancels), so the copy can show how much of it is
@@ -2048,10 +2046,10 @@ static int check_room_for_copy(void)
     if (clip_cut)
         return 1;           /* a move on one volume writes nothing; across, it's checked as it goes */
     struct fs_info fs;
-    bool known = fs_info(ui.list.path, &fs) == 0 && fs.total_bytes > 0;
+    bool known = fs_info(transfer_dest, &fs) == 0 && fs.total_bytes > 0;
     struct tree_count total = { 0, 0, 0 };
     struct op_context ctx = { on_progress, NULL, uptime_ms() };
-    files_activity("counting what to paste into %s", ui.list.path);
+    files_activity("counting what to paste into %s", transfer_dest);
     for (size_t i = 0; i < clip_count; i++) {
         struct tree_count one;
         int err = tree_count(clip_paths[i], &one, &ctx);
@@ -2073,9 +2071,9 @@ static int check_room_for_copy(void)
         format_bytes_short(total.bytes, need, sizeof need);
         format_bytes_short(fs.free_bytes, room, sizeof room);
         snprintf(message, sizeof message, "There isn't enough room in %s: what you are pasting "
-                 "takes %s, and only %s is free.\n\nNothing was copied.", ui.list.path, need,
+                 "takes %s, and only %s is free.\n\nNothing was copied.", transfer_dest, need,
                  room);
-        files_log("paste into %s refused: needs %lu bytes, %lu free", ui.list.path,
+        files_log("paste into %s refused: needs %lu bytes, %lu free", transfer_dest,
                   (unsigned long)total.bytes, (unsigned long)fs.free_bytes);
         dialog_message("Not enough room", message);
         return 0;
@@ -2083,17 +2081,21 @@ static int check_room_for_copy(void)
     return 1;
 }
 
-static void run_paste(void)
+/*
+ * Copy (or move, clip_cut) clip_paths into transfer_dest, with progress
+ * in the status bar (Esc cancels), never overwriting (free_destination),
+ * and say how it went. A paste, or a drop from another window or the
+ * desktop: the same work, the same checks (paste_problem per item).
+ */
+static void run_transfer(void)
 {
-    if (!can_change_here() || !clipboard_load())
-        return;
     if (check_room_for_copy() == 0)
         return;
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
     files_activity("%s %lu items into %s", clip_cut ? "moving" : "copying",
-                   (unsigned long)clip_count, ui.list.path);
+                   (unsigned long)clip_count, transfer_dest);
     /* Names of what was pasted, to select them afterwards. */
     char (*pasted)[FILE_NAME_MAX] = malloc(clip_count * FILE_NAME_MAX);
     const char **names = malloc(clip_count * sizeof *names);
@@ -2102,7 +2104,7 @@ static void run_paste(void)
     bool *done = calloc(clip_count, sizeof *done);
     for (size_t i = 0; i < clip_count && !r.cancelled; i++) {
         char why[REPORT_LINE_MAX];
-        const char *problem = paste_problem(clip_paths[i], ui.list.path, clip_cut, why,
+        const char *problem = paste_problem(clip_paths[i], transfer_dest, clip_cut, why,
                                             sizeof why);
         if (problem != NULL) {
             if (refused < 3)
@@ -2114,8 +2116,8 @@ static void run_paste(void)
         path_parent(clip_paths[i], parent);
         struct file_info info;
         bool is_folder = file_stat(clip_paths[i], &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(ui.list.path, path_name(clip_paths[i]), is_folder,
-                                   strcmp(parent, ui.list.path) == 0, target);
+        int err = free_destination(transfer_dest, path_name(clip_paths[i]), is_folder,
+                                   strcmp(parent, transfer_dest) == 0, target);
         if (err < 0) {
             report_failure(&r, "find a free name for", clip_paths[i], err);
             continue;
@@ -2136,7 +2138,7 @@ static void run_paste(void)
     size_t asked = clip_count;
     /* What was moved is gone from where it was: drop it from the
      * clipboard (what failed stays, to try again). */
-    if (clip_cut && done != NULL) {
+    if (clip_cut && done != NULL && transfer_from_clipboard) {
         size_t kept = 0;
         for (size_t i = 0; i < clip_count; i++)
             if (!done[i])
@@ -2146,9 +2148,15 @@ static void run_paste(void)
     }
     free(done);
     progress_total = 0;
-    files_log_report(clip_cut ? "move (paste)" : "copy (paste)", &r);
+    files_log_report(transfer_from_clipboard ? (clip_cut ? "move (paste)" : "copy (paste)")
+                                             : (clip_cut ? "move (drop)" : "copy (drop)"), &r);
     ui.status[0] = '\0';
-    reload(names, pasted_count);
+    /* Into the folder shown: select what came; elsewhere (a folder row, a
+     * place), what left this folder must go from the list. */
+    if (ui.mode == MODE_FOLDER && strcmp(transfer_dest, ui.list.path) == 0)
+        reload(names, pasted_count);
+    else
+        reload(NULL, 0);
     free(pasted);
     free(names);
 
@@ -2165,7 +2173,8 @@ static void run_paste(void)
     }
     size_t n;
     if (refused == asked)
-        n = (size_t)snprintf(headline, sizeof headline, "Nothing was pasted.");
+        n = (size_t)snprintf(headline, sizeof headline, "Nothing was %s.",
+                             transfer_from_clipboard ? "pasted" : clip_cut ? "moved" : "copied");
     else
         n = (size_t)snprintf(headline, sizeof headline, "%s%s %u of %lu items completely "
                              "(%s, %s in all).",
@@ -2177,7 +2186,19 @@ static void run_paste(void)
         snprintf(headline + n, sizeof headline - n, "\n\n(%lu items were refused in all.)",
                  (unsigned long)refused);
     report_text(&r, headline, text, sizeof text);
-    dialog_message(r.cancelled ? "Paste cancelled" : "Paste", text);
+    const char *title = transfer_from_clipboard ? "Paste" : clip_cut ? "Move" : "Copy";
+    char caption[40];
+    snprintf(caption, sizeof caption, "%s%s", title, r.cancelled ? " cancelled" : "");
+    dialog_message(caption, text);
+}
+
+static void run_paste(void)
+{
+    if (!can_change_here() || !clipboard_load())
+        return;
+    strlcpy(transfer_dest, ui.list.path, sizeof transfer_dest);
+    transfer_from_clipboard = true;
+    run_transfer();
 }
 
 /* Work that must happen after a dialog has closed (so the box isn't
@@ -2195,6 +2216,232 @@ static void run_pending(void)
         pending_paste = false;
         run_paste();
     }
+    if (pending_drop && !dialog_open()) {
+        pending_drop = false;
+        run_transfer();
+    }
+}
+
+/* ------------------------------------------------------ DRAG AND DROP -- */
+
+/*
+ * Files dragged between windows and the desktop (protocol.h, "DRAG AND
+ * DROP"; the rules are fileops' drop_decide, the same the desktop uses).
+ *
+ * As a SOURCE: a press on an item that moves DRAG_PIXELS with the button
+ * held drags the selection (the item is selected first if it wasn't) -
+ * not from the Trash (Restore takes things out) nor the Computer page.
+ * Moving is allowed only out of folders that can be changed. When the
+ * drag ends, the folder is read again (things may have moved away).
+ *
+ * As a TARGET, a drop goes into: a folder's row or icon; a place in the
+ * sidebar (Home, Desktop, a starred folder, a drive); anywhere else on
+ * the list, the folder shown. Not into the Trash, Recent, Starred or the
+ * Computer page. While a drag is over the window, that folder is
+ * outlined and the status bar says what a drop would do (or why not).
+ * The copy or move itself is a paste's (run_transfer), run once the
+ * event is handled.
+ */
+#define DRAG_PIXELS 6
+
+static int32_t press_x, press_y;        /* where the left button went down */
+static bool    drag_tried;              /* this press tried to drag already */
+static long    collapse_on_release = -1;   /* a click on one of several:   */
+                                           /* select just it, unless dragged */
+static uint32_t own_drag;               /* the drag this window started    */
+
+static void invalidate_hit(struct hit h);      /* (with the pointer, below) */
+
+static void start_drag(void)
+{
+    drag_tried = true;
+    if (ui.in_trash || ui.mode == MODE_COMPUTER || ui.selected == 0)
+        return;
+    if (ui.selected > WM_DRAG_PATHS_MAX) {
+        char text[120];
+        snprintf(text, sizeof text, "Too many items to drag (at most %d): use Cut and "
+                 "Paste.", WM_DRAG_PATHS_MAX);
+        set_status(text, true);
+        return;
+    }
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    const char **list = malloc((count + 1) * sizeof *list);
+    if (list == NULL) {
+        free(paths);
+        return;
+    }
+    uint32_t actions = WM_DRAG_COPY | WM_DRAG_MOVE;
+    for (size_t i = 0; i < count; i++) {
+        list[i] = paths[i];
+        char parent[FILE_PATH_MAX];
+        path_parent(paths[i], parent);
+        if (folder_write_problem(parent) != NULL)
+            actions = WM_DRAG_COPY;     /* can't take it out of there */
+    }
+    int err = count > 0 ? wm_drag_start(ui.window, list, count, actions, &own_drag) : -EINVAL;
+    free(list);
+    free(paths);
+    if (err == 0) {
+        /* The desktop has the pointer until the drag ends. */
+        collapse_on_release = -1;
+        invalidate_hit(ui.pressed);
+        ui.pressed.kind = HIT_NONE;
+        files_activity("dragging %lu items", (unsigned long)count);
+    } else if (err == -E2BIG) {
+        set_status("The selection is too big to drag: use Cut and Paste.", true);
+    } else if (err != -ECANCELED && err != -EPERM) {
+        char text[120];
+        snprintf(text, sizeof text, "Couldn't start dragging (%s).", error_name(err));
+        set_status(text, true);
+    }
+}
+
+/* Our drag ended: dropped somewhere, things may have moved away. */
+static void drag_done(const struct wm_drag_info *d)
+{
+    if (d->id != own_drag)
+        return;
+    own_drag = 0;
+    if (d->result == WM_DRAG_DROPPED)
+        reload(NULL, 0);
+}
+
+/* Where a drop at (x, y) would go: 0 and the folder in `dest`, with the
+ * thing to outline in *what; or -1 (nowhere). */
+static int drop_destination(int32_t x, int32_t y, char *dest, struct hit *what)
+{
+    struct hit h = hit_test(x, y);
+    what->kind = HIT_NONE;
+    if (h.kind == HIT_PLACE && h.index < ui.place_count) {
+        const struct place *p = &ui.places[h.index];
+        bool folder = p->kind == PLACE_HOME || p->kind == PLACE_DESKTOP ||
+                      p->kind == PLACE_BOOKMARK ||
+                      (p->kind == PLACE_DRIVE && p->volume >= 0 &&
+                       !ui.volumes[p->volume].offline);
+        if (!folder)
+            return -1;
+        strlcpy(dest, p->path, FILE_PATH_MAX);
+        *what = h;
+        return 0;
+    }
+    if (ui.mode == MODE_COMPUTER)
+        return -1;
+    if (h.kind == HIT_ROW && h.index < (long)ui.list.count &&
+        ui.list.items[h.index].kind == KIND_FOLDER && !ui.in_trash &&
+        item_path(&ui.list, &ui.list.items[h.index], dest) == 0) {
+        *what = h;
+        return 0;
+    }
+    if (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY || h.kind == HIT_HEADER ||
+        h.kind == HIT_SCROLL_TRACK || h.kind == HIT_SCROLL_THUMB) {
+        if (ui.mode != MODE_FOLDER || ui.in_trash)
+            return -1;                  /* Recent, Starred, the Trash */
+        strlcpy(dest, ui.list.path, FILE_PATH_MAX);
+        what->kind = HIT_LIST_EMPTY;
+        what->index = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static void set_drop_hit(struct hit h)
+{
+    if (h.kind == ui.drop.kind && h.index == ui.drop.index)
+        return;
+    invalidate_hit(ui.drop);
+    ui.drop = h;
+    invalidate_hit(h);
+}
+
+/* The last answer, so a pointer moving over the same folder costs no
+ * file_stat calls. */
+static struct {
+    uint32_t id;
+    char     dest[FILE_PATH_MAX];
+    uint32_t modifiers;
+    uint32_t action;
+} drop_cache;
+
+static void drag_over(const struct wm_drag_info *d, bool entering)
+{
+    char dest[FILE_PATH_MAX];
+    struct hit what;
+    uint32_t action = 0;
+    char why[REPORT_LINE_MAX] = "";
+    if (dialog_open() || menu_is_open() || d->count == 0 ||
+        drop_destination(d->x, d->y, dest, &what) < 0) {
+        what.kind = HIT_NONE;
+        dest[0] = '\0';
+    } else if (!entering && drop_cache.id == d->id && drop_cache.modifiers == d->modifiers &&
+               strcmp(drop_cache.dest, dest) == 0) {
+        action = drop_cache.action;
+    } else {
+        action = drop_decide(d->paths, d->count, dest, (d->modifiers & MOD_CTRL) != 0,
+                             (d->modifiers & MOD_SHIFT) != 0, d->actions, why, sizeof why);
+        drop_cache.id = d->id;
+        drop_cache.modifiers = d->modifiers;
+        drop_cache.action = action;
+        strlcpy(drop_cache.dest, dest, sizeof drop_cache.dest);
+        /* Say what a drop would do (once per folder, not per move). */
+        char text[sizeof ui.status];
+        if (action != 0)
+            snprintf(text, sizeof text, "%s %lu item%s to %s", action == DROP_MOVE ? "Move"
+                     : "Copy", (unsigned long)d->count, d->count == 1 ? "" : "s",
+                     path_name(dest)[0] != '\0' ? path_name(dest) : dest);
+        else
+            strlcpy(text, why[0] != '\0' ? why : "Can't drop here.", sizeof text);
+        set_status(text, false);
+    }
+    set_drop_hit(action != 0 ? what : (struct hit){ HIT_NONE, 0 });
+    wm_drag_answer(ui.window, d->id, action);
+}
+
+static void drag_leave(void)
+{
+    set_drop_hit((struct hit){ HIT_NONE, 0 });
+    drop_cache.id = 0;
+    if (ui.status[0] != '\0') {
+        ui.status[0] = '\0';
+        invalidate(DIRTY_STATUS);
+    }
+}
+
+/* The drop: copy the paths now (the event's are borrowed), do the work
+ * once this event is handled (run_pending), with the checks of a paste. */
+static void drop(const struct wm_drag_info *d)
+{
+    char dest[FILE_PATH_MAX];
+    struct hit what;
+    drag_leave();
+    if (d->paths == NULL || d->count == 0 || dialog_open() ||
+        (d->action != DROP_COPY && d->action != DROP_MOVE) ||
+        drop_destination(d->x, d->y, dest, &what) < 0)
+        return;
+    free(clip_paths);
+    clip_count = 0;
+    clip_paths = malloc(d->count * FILE_PATH_MAX);
+    if (clip_paths == NULL) {
+        set_status("Not enough memory for the drop.", true);
+        return;
+    }
+    for (size_t i = 0; i < d->count; i++)
+        strlcpy(clip_paths[i], d->paths[i], FILE_PATH_MAX);
+    clip_count = d->count;
+    clip_cut = d->action == DROP_MOVE;
+    strlcpy(transfer_dest, dest, sizeof transfer_dest);
+    transfer_from_clipboard = false;
+    /* What isn't allowed (any more) is said at once, as a whole. */
+    char why[REPORT_LINE_MAX];
+    if (drop_problem((const char *const *)d->paths, d->count, dest, d->action, why,
+                     sizeof why) != NULL) {
+        dialog_message(clip_cut ? "Can't move" : "Can't copy", why);
+        clip_count = 0;
+        return;
+    }
+    pending_drop = true;
 }
 
 /* Star the selection, or - when all of it is starred - unstar it. */
@@ -3329,6 +3576,12 @@ static void click_row(long row, const struct input_event *e)
         set_selected(row, !ui.list.items[row].selected);
         set_focus(row);
         ui.anchor = row;
+    } else if (ui.list.items[row].selected && ui.selected > 1) {
+        /* One of several: they may be about to be dragged together, so
+         * the selection stays until the button goes up (as in Explorer). */
+        set_focus(row);
+        ui.anchor = row;
+        collapse_on_release = row;
     } else {
         select_only(row);
     }
@@ -3462,6 +3715,10 @@ static void on_pointer(const struct input_event *e)
     bool left_up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     if (left_down) {
         ui.pressed = h;
+        press_x = e->x;
+        press_y = e->y;
+        drag_tried = false;
+        collapse_on_release = -1;
         invalidate_hit(h);
         press(h, e);
         if (ui.window == NULL)
@@ -3476,12 +3733,22 @@ static void on_pointer(const struct input_event *e)
         } else if (was.kind == h.kind && was.index == h.index) {
             release(h);
         }
+        if (collapse_on_release >= 0 && collapse_on_release < (long)ui.list.count)
+            select_only(collapse_on_release);   /* a click, not a drag */
+        collapse_on_release = -1;
     } else if (e->buttons & BUTTON_LEFT) {
         struct gfx_surface *s = wm_window_surface(ui.window);
         struct layout l;
         layout_compute(&l, s->width, s->height);
+        int32_t dx = e->x - press_x, dy = e->y - press_y;
         if (ui.dragging_thumb) {
             drag_thumb(e->y);
+        } else if (ui.pressed.kind == HIT_ROW && !drag_tried &&
+                   dx * dx + dy * dy >= DRAG_PIXELS * DRAG_PIXELS) {
+            if (ui.pressed.index < (long)ui.list.count &&
+                !ui.list.items[ui.pressed.index].selected)
+                select_only(ui.pressed.index);
+            start_drag();
         } else if (ui.pressed.kind == HIT_PATHBAR && ui.address_focused) {
             field_click(&ui.address, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
                                                    l.pathbar.w - 24, l.pathbar.h),
@@ -3690,6 +3957,19 @@ static int run(const char *start, const char *crashed_in)
             case WM_EVENT_ATTENTION:     /* only for the secure screen */
             case WM_EVENT_TRAY_MENU:     /* no tray menus */
             case WM_EVENT_SUMMON:        /* only Search is summoned */
+                break;
+            case WM_EVENT_DRAG_ENTER:
+            case WM_EVENT_DRAG_OVER:
+                drag_over(&e.drag, e.type == WM_EVENT_DRAG_ENTER);
+                break;
+            case WM_EVENT_DRAG_LEAVE:
+                drag_leave();
+                break;
+            case WM_EVENT_DROP:
+                drop(&e.drag);
+                break;
+            case WM_EVENT_DRAG_DONE:
+                drag_done(&e.drag);
                 break;
             case WM_EVENT_GONE:
                 screen_gone = true;

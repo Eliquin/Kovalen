@@ -61,6 +61,10 @@ struct client *client_of(int64_t pid)
  * just gets a few fewer repeats). */
 static bool is_droppable(const void *message, size_t size)
 {
+    /* A drag moving over a busy window: the next one says where it is. */
+    const struct wm_header *h = message;
+    if (size == sizeof(struct wm_ev_drag) && h->type == WM_EV_DRAG_OVER)
+        return true;
     const struct wm_ev_input *m = message;
     if (size != sizeof *m || m->header.type != WM_EV_INPUT)
         return false;
@@ -86,7 +90,7 @@ static void flush_backlog(struct client *c)
     while (c->backlog_count > 0) {
         struct outgoing *o = &c->backlog[c->backlog_head];
         int err = port_send(c->port, o->data, o->size, o->handle,
-                            o->handle >= 0 ? RIGHT_READ | RIGHT_WRITE : 0);
+                            o->handle >= 0 ? o->rights : 0);
         if (err == -EAGAIN)
             return;
         if (o->handle >= 0)
@@ -105,6 +109,12 @@ static void flush_backlog(struct client *c)
 
 void client_send(struct client *c, const void *message, size_t size, int handle)
 {
+    client_send_rights(c, message, size, handle, RIGHT_READ | RIGHT_WRITE);
+}
+
+void client_send_rights(struct client *c, const void *message, size_t size, int handle,
+                        uint32_t rights)
+{
     if (c == NULL || !c->used || doomed[c - clients] || size > PORT_MESSAGE_MAX) {
         if (handle >= 0)
             handle_close(handle);
@@ -112,8 +122,7 @@ void client_send(struct client *c, const void *message, size_t size, int handle)
     }
     /* Keep the order: nothing jumps ahead of what is already waiting. */
     if (c->backlog_count == 0) {
-        int err = port_send(c->port, message, size, handle,
-                            handle >= 0 ? RIGHT_READ | RIGHT_WRITE : 0);
+        int err = port_send(c->port, message, size, handle, handle >= 0 ? rights : 0);
         if (err != -EAGAIN) {
             /* Sent (the program got its own copy of the handle), or the
              * program is gone. Either way our handle is done. */
@@ -150,6 +159,7 @@ void client_send(struct client *c, const void *message, size_t size, int handle)
     memcpy(o->data, message, size);
     o->size = (uint32_t)size;
     o->handle = handle;
+    o->rights = rights;
     c->backlog_count++;
 }
 
@@ -168,6 +178,7 @@ static void client_remove(struct client *c)
         c->backlog_count--;
     }
     tray_client_gone(c);
+    dnd_client_gone(c);
     handle_close(c->port);
     doomed[c - clients] = false;
     memset(c, 0, sizeof *c);
@@ -397,6 +408,24 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         if (size == sizeof(struct wm_window_action))
             winlist_action(c, data);
         break;
+    case WM_DRAG_START:
+        if (size == sizeof(struct wm_drag_start))
+            dnd_start(c, data);
+        break;
+    case WM_DRAG_DATA:
+        /* Variable length: the fixed part, then `length` bytes. */
+        if (size >= sizeof(struct wm_drag_data) - WM_DRAG_PIECE_MAX &&
+            size <= sizeof(struct wm_drag_data))
+            dnd_data(c, data, size);
+        break;
+    case WM_DRAG_ANSWER:
+        if (size == sizeof(struct wm_drag_answer))
+            dnd_answer(c, data);
+        break;
+    case WM_DRAG_CANCEL:
+        if (size == sizeof(struct wm_drag_cancel))
+            dnd_cancel_request(c, data);
+        break;
     case WM_GET_STATS: {
         const struct wm_get_stats *m = data;
         if (size == sizeof *m) {
@@ -441,8 +470,9 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
 }
 
 /* The menu of the empty desktop. Indexes into its items, below. */
-enum { DM_FILES, DM_TERMINAL, DM_TASKMGR, DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH,
-       DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
+enum { DM_NEW_FOLDER, DM_NEW_TEXT, DM_PASTE, DM_SEPARATOR0, DM_FILES, DM_TERMINAL, DM_TASKMGR,
+       DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH, DM_SEPARATOR2, DM_PROPERTIES,
+       DM_ABOUT, DM_COUNT };
 
 /* The catalog entry that starts `program`, or -1. */
 static int app_for_program(const char *program)
@@ -458,12 +488,15 @@ static void desktop_menu_chosen(int index, void *context)
 {
     (void)context;
     switch (index) {
+    case DM_NEW_FOLDER:   icons_new_item(true); break;
+    case DM_NEW_TEXT:     icons_new_item(false); break;
+    case DM_PASTE:        icons_paste(); break;
     case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
     case DM_TERMINAL:     app_launch(app_for_program("terminal"), NULL); break;
     case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
     case DM_RUN:          run_dialog_open(); break;
     case DM_SHOW_DESKTOP: windows_show_desktop(); break;
-    case DM_REFRESH:      damage_all(); break;
+    case DM_REFRESH:      icons_init(); damage_all(); break;
     case DM_PROPERTIES:
         /* "Computer": every volume, the root's permissions. */
         if (program_launch("files --properties /") < 0)
@@ -487,17 +520,32 @@ static void cursor_update(int32_t x, int32_t y)
     set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(x, y), x, y);
 }
 
+void cursor_refresh(void)
+{
+    cursor_update(desktop.pointer_x, desktop.pointer_y);
+}
+
 static void on_pointer(const struct input_event *e)
 {
     desktop.buttons = e->buttons;
     bool pressed = (e->changed & e->buttons) != 0;
     desktop.closed_by_press = POPUP_NONE;
 
+    /* A drag of files takes all of the pointer until it ends (dnd.c). */
+    if (dnd_active()) {
+        dnd_pointer(e);
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
+    if (dnd_collecting())
+        dnd_check_press();
     if (menu_layer_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
-    if (windows_dragging()) {
+    if (icons_grabbing()) {
+        icons_pointer(e);               /* a press on the wallpaper: all of it */
+    } else if (windows_dragging()) {
         windows_pointer(e);
     } else if (popup.kind != POPUP_NONE &&
                (popup.grabbed || gfx_rect_contains(popup.rect, e->x, e->y))) {
@@ -523,10 +571,17 @@ static void on_pointer(const struct input_event *e)
             windows_pointer_away(e);
         } else if (windows_pointer(e)) {
             /* used by a window */
+        } else if (icons_pointer(e)) {
+            /* an icon on the wallpaper, or a rubber band (icons.c) */
         } else if ((e->changed & BUTTON_RIGHT) &&
                    !(e->buttons & BUTTON_RIGHT)) {
             /* Right-click on the empty desktop. */
-            static const struct menu_item items[DM_COUNT] = {
+            bool icons = icons_available();
+            struct menu_item items[DM_COUNT] = {
+                [DM_NEW_FOLDER]   = { "New folder", !icons, false },
+                [DM_NEW_TEXT]     = { "New text file", !icons, false },
+                [DM_PASTE]        = { "Paste", !icons || !icons_can_paste(), false },
+                [DM_SEPARATOR0]   = { NULL, false, false },
                 [DM_FILES]        = { "Open Files", false, true },
                 [DM_TERMINAL]     = { "Open terminal", false, false },
                 [DM_TASKMGR]      = { "Task Manager", false, false },
@@ -616,6 +671,9 @@ static void on_key(const struct input_event *e)
     }
     if (menu_layer_key(e))
         return;
+    /* Esc, Ctrl and Shift while files are dragged (dnd.c). */
+    if (dnd_key(e))
+        return;
     /* Ctrl+Space: Search (summon.c). Before the pop-ups, so it works with
      * the Start menu open too. */
     if (summon_key(e))
@@ -624,6 +682,10 @@ static void on_key(const struct input_event *e)
         popup.key(e);
         return;
     }
+    /* No window is active: the keys are the desktop icons' (F2, Delete,
+     * Enter, the arrows...). */
+    if (window_active() == NULL && icons_key(e))
+        return;
     windows_key(e);
 }
 
@@ -886,6 +948,7 @@ static int start_up(void)
     brightness_load();
     idle.last_input = desktop.now;
     prefs_load();
+    icons_init();
     bar_changed();
     damage_all();
     return 0;
@@ -913,6 +976,10 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--stats") == 0) {
             stats = true;
+        } else if (strcmp(argv[i], "--selftest") == 0 && argc == 2) {
+            /* The icons' rules (names, the grid, drops) in /tmp, without
+             * a screen: for src/proc/desktop_dnd_test.c. */
+            return icons_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -930,6 +997,7 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
+                   "       desktop --selftest  check the desktop icons' rules in /tmp\n"
                    "       desktop --run-startup [--measure MS]\n"
                    "                         start the startup apps now (and measure their\n"
                    "                         impact over MS milliseconds), then exit\n");
@@ -972,6 +1040,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = stats_tick();
+        if (t < timeout)
+            timeout = t;
+        t = icons_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

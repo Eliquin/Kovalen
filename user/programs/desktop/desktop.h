@@ -168,6 +168,9 @@ void stack_rename(int stack, const char *name);
 void app_launch(int index, const char *argument);
 /* Start any program by name with arguments (the Run box). 0 or error. */
 int  program_launch(const char *command_line);
+/* The same with the arguments apart (argv[0] is the program's name): file
+ * names with spaces. 0 or error. */
+int  program_launch_argv(const char *program, const char *const *argv, size_t argc);
 /* The app a process belongs to (we started it), or -1. */
 int  app_of_process(int64_t pid);
 /* Collect programs that have finished; report crashes. */
@@ -190,6 +193,7 @@ struct outgoing {                       /* a message a program couldn't take yet
     uint8_t  data[PORT_MESSAGE_MAX];
     uint32_t size;
     int      handle;                    /* attached handle, or -1          */
+    uint32_t rights;                    /* ... passing on these rights     */
 };
 
 struct client {
@@ -216,6 +220,12 @@ struct client *client_of(int64_t pid);
  * busy; anything else waits in its backlog. `handle` (or -1) is attached
  * and then CLOSED here, sent or not. */
 void client_send(struct client *c, const void *message, size_t size, int handle);
+/* The same, passing on only `rights` of the handle (a drag's paths go
+ * READ-only). client_send gives RIGHT_READ | RIGHT_WRITE (window buffers). */
+void client_send_rights(struct client *c, const void *message, size_t size, int handle,
+                        uint32_t rights);
+/* Set the pointer's shape again for where it is (after a drag). */
+void cursor_refresh(void);
 
 /* ------------------------------------------------------------- windows -- */
 
@@ -339,6 +349,70 @@ void windows_refit(const struct gfx_rect *contents);
 void windows_show_desktop(void);
 /* Send a pointer event to a window's contents (x, y made local). */
 void window_send_pointer(struct window *w, const struct input_event *e);
+/* No window has the keyboard: the desktop's icons do (a click on the
+ * wallpaper). */
+void windows_focus_desktop(void);
+/* The window whose contents the left button went down in, while it is
+ * held (its pointer input all goes there), or NULL; and ending that, when
+ * a drag takes the press over (dnd.c). */
+struct window *windows_content_press(void);
+void windows_content_press_end(void);
+
+/* ------------------------------------------------------------ dnd.c -- */
+
+/* Drag and drop (protocol.h, "DRAG AND DROP"): the requests... */
+void dnd_start(struct client *c, const struct wm_drag_start *m);
+void dnd_data(struct client *c, const struct wm_drag_data *m, size_t size);
+void dnd_answer(struct client *c, const struct wm_drag_answer *m);
+void dnd_cancel_request(struct client *c, const struct wm_drag_cancel *m);
+/* ... a drag of the desktop's own (its icons): false if one can't start ... */
+bool dnd_start_internal(const char *const *paths, size_t count, uint32_t actions);
+/* ... and while one is on, all pointer input and keys (Esc cancels). */
+bool dnd_active(void);
+bool dnd_collecting(void);              /* a program is still sending its list */
+void dnd_pointer(const struct input_event *e);
+bool dnd_key(const struct input_event *e);
+void dnd_check_press(void);             /* the button went up: still collecting? */
+void dnd_draw(struct gfx_surface *s);   /* what is dragged, under the pointer */
+void dnd_window_gone(struct window *w);
+void dnd_client_gone(struct client *c);
+
+/* ---------------------------------------------------------- icons.c -- */
+
+/*
+ * The icons on the wallpaper: the person's Desktop folder (~/Desktop,
+ * made when missing), in a grid from the top left, as Files shows them.
+ * They are selected, opened, renamed, deleted (to the Trash) and created
+ * here; files are dragged off them and dropped on them (dnd.c).
+ */
+void     icons_init(void);
+/* Look at the folder again when it changed (a cheap stat), and at a copy
+ * running in the background; ms until it needs calling again. */
+uint64_t icons_tick(void);
+void     icons_draw(struct gfx_surface *s);
+/* The pointer over the empty desktop (no window, bar or pop-up there):
+ * true if it was used (an icon, a rubber band, a menu). */
+bool     icons_pointer(const struct input_event *e);
+/* A button went down on the wallpaper and is still held (an icon pressed,
+ * a rubber band): the icons get the pointer wherever it goes. */
+bool     icons_grabbing(void);
+/* A key while no window is active. True if used. */
+bool     icons_key(const struct input_event *e);
+/* The desktop's menu (right-click on the wallpaper): its new items. */
+bool     icons_available(void);
+void     icons_new_item(bool folder);
+void     icons_paste(void);
+bool     icons_can_paste(void);
+/* The wallpaper as a drop target: the action a drop at (x, y) would take
+ * (0: none), the drop itself, and the end of a drag that started here. */
+uint32_t icons_drag_over(const char *const *paths, size_t count, int32_t x, int32_t y,
+                         uint32_t modifiers, uint32_t allowed);
+void     icons_drag_leave(void);
+void     icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y,
+                    uint32_t action);
+void     icons_drag_done(bool dropped, uint32_t action);
+/* `desktop --selftest`: the icons' rules in a folder of /tmp. */
+int      icons_selftest(void);
 
 /* --------------------------------------------------------- the screen -- */
 
@@ -567,6 +641,11 @@ void log_off(void);
  * could be opened), and closing it by that id. */
 uint32_t message_box_kept(const char *title, const char *text, const char *icon);
 void dialog_close_id(uint32_t id);
+/* A box for a long copy or move: its id (0: none), a new text for it, and
+ * dialog_close_id when done. The person closing it (Cancel, X, Esc)
+ * means "stop": window_find(id) is NULL then. */
+uint32_t progress_box_open(const char *title, const char *text);
+void progress_box_update(uint32_t id, const char *text);
 /* The power button's question (battery.c asks): "Shut down?" with Shut
  * down / Restart / Cancel and the seconds the kernel still waits; opens
  * it or updates the seconds. Closing it by hand (X, Esc, Cancel) tells

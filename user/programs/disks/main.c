@@ -2166,6 +2166,11 @@ int main(int argc, char **argv)
         case WM_EVENT_ATTENTION:     /* only for the secure screen */
         case WM_EVENT_TRAY_MENU:     /* no tray menus */
         case WM_EVENT_SUMMON:        /* only Search is summoned */
+        case WM_EVENT_DRAG_ENTER:    /* takes no drops: not answering */
+        case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
+        case WM_EVENT_DRAG_LEAVE:
+        case WM_EVENT_DROP:
+        case WM_EVENT_DRAG_DONE:     /* and starts no drags */
             break;
         case WM_EVENT_GONE:
             status = -EPIPE;

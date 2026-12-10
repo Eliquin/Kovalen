@@ -34,13 +34,11 @@
  * destination can't hold links (FAT, exFAT), skips it and says so in the
  * report (a move then keeps the original).
  */
-#include "files.h"
+#include "fileops/fileops.h"
 
 #define COPY_CHUNK  (64 * 1024)
 #define MAX_DEPTH   100
 
-/* One copy buffer for the whole program: copies never run in parallel. */
-static uint8_t copy_buffer[COPY_CHUNK];
 
 /* ----------------------------------------------------------- reports -- */
 
@@ -189,12 +187,22 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
         report_failure(r, "create", to, out);
         return out;
     }
+    /* A buffer per copy, not one for the program: the desktop copies on
+     * a thread while its main loop may move something to the Trash. */
+    uint8_t *copy_buffer = malloc(COPY_CHUNK);
+    if (copy_buffer == NULL) {
+        handle_close(in);
+        handle_close(out);
+        file_delete(to);
+        report_failure(r, "copy", from, -ENOMEM);
+        return -ENOMEM;
+    }
     int err = 0;
     const char *failed_verb = "read";
     const char *failed_path = from;
     progress(ctx, r, "Copying", from, true);
     for (;;) {
-        long n = file_read(in, copy_buffer, sizeof copy_buffer);
+        long n = file_read(in, copy_buffer, COPY_CHUNK);
         if (n < 0) {
             err = (int)n;
             break;
@@ -213,6 +221,7 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
             break;
         }
     }
+    free(copy_buffer);
     handle_close(in);
     /* Closing writes what the filesystem still caches: its error counts. */
     int close_err = handle_close(out);

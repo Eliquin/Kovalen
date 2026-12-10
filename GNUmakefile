@@ -146,6 +146,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
 # A program is either one file (user/programs/hello.c) or, when it is big,
@@ -315,6 +316,13 @@ build/user/lib/%.o: src/lib/%.c GNUmakefile
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
 build/user/wm/%.o: user/wm/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# Files' core (paths, listings, copying, the Trash, drag and drop rules),
+# shared with the desktop: user/fileops/fileops.h.
+build/user/fileops/%.o: user/fileops/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@

@@ -465,6 +465,91 @@ static void handle_resize(const struct wm_ev_resize *m, int handle)
     push_event(&e);
 }
 
+/* ---------------------------------------------------- drag and drop -- */
+
+/*
+ * The paths of the drags we were shown (WM_EV_DRAG_ENTER), kept for the
+ * last DRAG_KEEP drags: a program handles a DROP long before two more
+ * drags have come over its windows. Each is checked again here
+ * (wm_drag_paths_check) - the desktop is trusted, but the check is cheap
+ * and keeps a bug there from reaching every program.
+ */
+#define DRAG_KEEP 2
+static struct drag_paths {
+    uint32_t     id;                    /* 0: unused                         */
+    char        *data;
+    const char **paths;
+    size_t       count;
+} drags[DRAG_KEEP];
+static unsigned drag_next;              /* the slot to reuse next            */
+
+static struct drag_paths *drag_find(uint32_t id)
+{
+    for (int i = 0; i < DRAG_KEEP; i++)
+        if (id != 0 && drags[i].id == id)
+            return &drags[i];
+    return NULL;
+}
+
+/* Fill in the paths of drag `id` (or nothing, if we don't have them). */
+static void drag_attach(struct wm_drag_info *d)
+{
+    struct drag_paths *p = drag_find(d->id);
+    d->paths = p != NULL ? p->paths : NULL;
+    d->count = p != NULL ? p->count : 0;
+}
+
+/* Keep the paths of drag `id`, read from the shared memory the desktop
+ * attached (`handle`, closed here). False if they are unusable. */
+static bool drag_keep(uint32_t id, int handle, uint32_t bytes, uint32_t count)
+{
+    if (handle < 0)
+        return drag_find(id) != NULL;   /* the same drag again: kept already */
+    if (drag_find(id) != NULL || bytes == 0 || bytes > WM_DRAG_BYTES_MAX || count == 0 ||
+        count > WM_DRAG_PATHS_MAX) {
+        handle_close(handle);
+        return drag_find(id) != NULL;
+    }
+    int err;
+    const void *shared = shm_map(handle, MAP_READ, &err);
+    handle_close(handle);
+    if (shared == NULL)
+        return false;
+    char *data = malloc(bytes);
+    const char **paths = malloc(count * sizeof *paths);
+    bool ok = data != NULL && paths != NULL;
+    if (ok) {
+        memcpy(data, shared, bytes);    /* our copy: checked, then used */
+        ok = wm_drag_paths_check(data, bytes, count, paths) == 0;
+    }
+    memory_unmap((void *)shared);
+    if (!ok) {
+        free(data);
+        free(paths);
+        return false;
+    }
+    /* Reuse the oldest slot. Events still queued for that drag lose their
+     * paths rather than point at freed memory. */
+    struct drag_paths *slot = &drags[drag_next];
+    drag_next = (drag_next + 1) % DRAG_KEEP;
+    if (slot->id != 0)
+        for (unsigned i = 0; i < wm.count; i++) {
+            struct wm_event *e = &wm.queue[(wm.head + i) % EVENT_QUEUE];
+            if (e->type >= WM_EVENT_DRAG_ENTER && e->type <= WM_EVENT_DROP &&
+                e->drag.id == slot->id) {
+                e->drag.paths = NULL;
+                e->drag.count = 0;
+            }
+        }
+    free(slot->data);
+    free((void *)slot->paths);
+    slot->id = id;
+    slot->data = data;
+    slot->paths = paths;
+    slot->count = count;
+    return true;
+}
+
 /* One message from the desktop. */
 static void dispatch(const uint8_t *data, long size, const struct port_message_info *info)
 {
@@ -534,6 +619,42 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         e.window = NULL;
         e.tray_id = t->id;
         e.item = t->item;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_DRAG_ENTER:
+    case WM_EV_DRAG_OVER:
+    case WM_EV_DRAG_LEAVE:
+    case WM_EV_DROP: {
+        const struct wm_ev_drag *m = (const struct wm_ev_drag *)data;
+        if (w == NULL || size < (long)sizeof *m || m->drag == 0)
+            break;
+        if (h->type == WM_EV_DRAG_ENTER) {
+            handle_used = true;         /* drag_keep closes it */
+            if (!drag_keep(m->drag, handle, m->bytes, m->count))
+                break;                  /* unusable: as if it never came */
+        }
+        e.type = h->type == WM_EV_DRAG_ENTER ? WM_EVENT_DRAG_ENTER
+               : h->type == WM_EV_DRAG_OVER  ? WM_EVENT_DRAG_OVER
+               : h->type == WM_EV_DRAG_LEAVE ? WM_EVENT_DRAG_LEAVE : WM_EVENT_DROP;
+        e.drag.id = m->drag;
+        e.drag.x = m->x;
+        e.drag.y = m->y;
+        e.drag.modifiers = m->modifiers;
+        e.drag.actions = m->actions & (WM_DRAG_COPY | WM_DRAG_MOVE);
+        e.drag.action = m->action & (WM_DRAG_COPY | WM_DRAG_MOVE);
+        drag_attach(&e.drag);
+        push_event(&e);
+        break;
+    }
+    case WM_EV_DRAG_DONE: {
+        const struct wm_ev_drag_done *m = (const struct wm_ev_drag_done *)data;
+        if (w == NULL || size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_DRAG_DONE;
+        e.drag.id = m->drag;
+        e.drag.result = m->result;
+        e.drag.action = m->action & (WM_DRAG_COPY | WM_DRAG_MOVE);
         push_event(&e);
         break;
     }
@@ -1392,4 +1513,125 @@ int wm_desktop_stats(struct wm_ev_stats *out)
     }
     disconnect_if_unused();
     return err;
+}
+
+/* ------------------------------------------------- drag and drop -- */
+
+/* Send a request the desktop must get (a piece of a drag): if its queue
+ * is full, wait a moment and try again, for up to ANSWER_TIMEOUT_MS. */
+static int send_surely(const void *message, size_t size)
+{
+    uint64_t deadline = uptime_ms() + ANSWER_TIMEOUT_MS;
+    for (;;) {
+        int err = port_send(wm.server, message, size, NO_HANDLE, 0);
+        if (err != -EAGAIN)
+            return err;
+        if (uptime_ms() >= deadline)
+            return -ETIMEDOUT;
+        sleep_ms(RETRY_MS);
+    }
+}
+
+int wm_drag_start(struct wm_window *w, const char *const *paths, size_t count,
+                  uint32_t actions, uint32_t *drag_id)
+{
+    if (w == NULL || !w->used || paths == NULL || count == 0 ||
+        (actions & ~(WM_DRAG_COPY | WM_DRAG_MOVE)) != 0 || actions == 0)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOENT;                 /* standalone: nowhere to drop */
+    if (wm.gone)
+        return -EPIPE;
+    if (count > WM_DRAG_PATHS_MAX)
+        return -E2BIG;
+    /* The list as it travels: each path with its '\0', one after the
+     * other. Checked here first, with the desktop's own check, so a bad
+     * path is the caller's error at once. */
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strlen(paths[i]);
+        int err = wm_drag_path_check(paths[i], n);
+        if (err < 0)
+            return err;
+        bytes += n + 1;
+        if (bytes > WM_DRAG_BYTES_MAX)
+            return -E2BIG;
+    }
+    char *data = malloc(bytes);
+    if (data == NULL)
+        return -ENOMEM;
+    size_t at = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strlen(paths[i]) + 1;
+        memcpy(data + at, paths[i], n);
+        at += n;
+    }
+
+    struct wm_drag_start s;
+    memset(&s, 0, sizeof s);
+    s.header.type = WM_DRAG_START;
+    s.header.window = w->id;
+    s.request = ++wm.next_request;
+    s.actions = actions;
+    s.count = (uint32_t)count;
+    s.bytes = (uint32_t)bytes;
+    int err = send_surely(&s, sizeof s);
+    for (size_t offset = 0; err == 0 && offset < bytes; offset += WM_DRAG_PIECE_MAX) {
+        struct wm_drag_data d;
+        memset(&d, 0, sizeof d);
+        d.header.type = WM_DRAG_DATA;
+        d.header.window = w->id;
+        d.request = s.request;
+        d.offset = (uint32_t)offset;
+        d.length = (uint32_t)(bytes - offset < WM_DRAG_PIECE_MAX ? bytes - offset
+                                                                 : WM_DRAG_PIECE_MAX);
+        memcpy(d.data, data + offset, d.length);
+        err = send_surely(&d, sizeof d - WM_DRAG_PIECE_MAX + d.length);
+    }
+    free(data);
+    if (err < 0) {
+        if (err != -ETIMEDOUT)
+            push_gone();
+        return err;
+    }
+    struct wm_ev_drag_started answer;
+    long got = await_answer(WM_EV_DRAG_STARTED, s.request, &answer, sizeof answer, NULL, 0,
+                            NULL);
+    if (got < 0)
+        return (int)got;
+    if (answer.error < 0)
+        return answer.error;
+    if (drag_id != NULL)
+        *drag_id = answer.drag;
+    return 0;
+}
+
+int wm_drag_cancel(struct wm_window *w, uint32_t drag_id)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;
+    struct wm_drag_cancel m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DRAG_CANCEL;
+    m.header.window = w->id;
+    m.drag = drag_id;
+    return send_surely(&m, sizeof m);
+}
+
+int wm_drag_answer(struct wm_window *w, uint32_t drag_id, uint32_t action)
+{
+    if (w == NULL || !w->used || (action & ~(WM_DRAG_COPY | WM_DRAG_MOVE)) != 0 ||
+        action == (WM_DRAG_COPY | WM_DRAG_MOVE))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;
+    struct wm_drag_answer m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DRAG_ANSWER;
+    m.header.window = w->id;
+    m.drag = drag_id;
+    m.action = action;
+    return send_surely(&m, sizeof m);
 }

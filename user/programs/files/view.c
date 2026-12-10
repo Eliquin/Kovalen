@@ -525,7 +525,8 @@ int current_place(void)
             want = PLACE_TRASH;
         else
             for (int i = 0; i < ui.place_count; i++)
-                if (ui.places[i].kind == PLACE_BOOKMARK &&
+                if ((ui.places[i].kind == PLACE_BOOKMARK ||
+                     ui.places[i].kind == PLACE_DESKTOP) &&
                     strcmp(ui.places[i].path, ui.list.path) == 0)
                     return i;
         if (want == PLACE_DRIVE && ui.home[0] != '\0' && path_is_within(ui.list.path, ui.home))
@@ -686,6 +687,8 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
         else if (hovering(HIT_PLACE, i) || hovering(HIT_EJECT, i))
             gfx_fill_round_rect(s, row, 7, pressing(HIT_PLACE, i) ? COLOR_PRESSED
                                                                   : COLOR_HOVER);
+        if (ui.drop.kind == HIT_PLACE && ui.drop.index == i)
+            gfx_draw_round_rect(s, row, 7, 2, COLOR_ACCENT_HOVER);   /* a drop goes here */
         enum glyph g = GLYPH_FOLDER;
         switch ((enum place_kind)p->kind) {
         case PLACE_HOME:     g = GLYPH_HOME; break;
@@ -693,6 +696,7 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
         case PLACE_STARRED:  g = GLYPH_STAR; break;
         case PLACE_TRASH:    g = ui.trash_full ? GLYPH_TRASH_FULL : GLYPH_TRASH; break;
         case PLACE_BOOKMARK: g = GLYPH_FOLDER; break;
+        case PLACE_DESKTOP:  g = GLYPH_FOLDER; break;
         case PLACE_DRIVE:    g = volume_glyph(ui.volumes[p->volume].kind); break;
         case PLACE_DRIVES:   break;
         }
@@ -856,6 +860,11 @@ static void draw_selection_pill(struct gfx_surface *s, struct gfx_rect band, lon
         gfx_fill_round_rect(s, band, radius, COLOR_HOVER);
     if (index == ui.focus && has_keyboard && !it->selected)
         gfx_draw_round_rect(s, band, radius, 1, gfx_rgba(0x2D, 0x7D, 0xD2, 0xC0));
+    /* The folder a drop would go into. */
+    if (ui.drop.kind == HIT_ROW && ui.drop.index == index) {
+        gfx_fill_round_rect(s, band, radius, COLOR_HOVER);
+        gfx_draw_round_rect(s, band, radius, 2, COLOR_ACCENT_HOVER);
+    }
 }
 
 /* One row of the list view. */

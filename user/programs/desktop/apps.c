@@ -412,6 +412,20 @@ int program_launch(const char *command_line)
     return start(argv[0], argv, argc, app, argv[0]);
 }
 
+int program_launch_argv(const char *program, const char *const *argv, size_t argc)
+{
+    /* As program_launch, with the words already apart: a file name with
+     * spaces in it ("My notes.txt" on the desktop) stays one argument. */
+    int app = -1;
+    for (int i = 0; i < app_count; i++)
+        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0) {
+            app = i;
+            break;
+        }
+    const char *slash = strrchr(program, '/');
+    return start(program, argv, argc, app, slash != NULL ? slash + 1 : program);
+}
+
 int app_of_process(int64_t pid)
 {
     for (int i = 0; i < MAX_CHILDREN; i++)

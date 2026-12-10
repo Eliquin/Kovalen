@@ -89,6 +89,29 @@ enum wm_event_type {
     WM_EVENT_ATTENTION,     /* secure screen only: Ctrl+Alt+Del was pressed */
     WM_EVENT_TRAY_MENU,     /* a tray icon's menu item was chosen: tray_id, item */
     WM_EVENT_SUMMON,        /* the person asked for us (Ctrl+Space): show up */
+    /* Drag and drop (see "DRAG AND DROP" below): `drag` says more. */
+    WM_EVENT_DRAG_ENTER,    /* files are dragged over the window: answer   */
+    WM_EVENT_DRAG_OVER,     /* ... they moved, or Ctrl/Shift changed: answer */
+    WM_EVENT_DRAG_LEAVE,    /* ... they went away (or the drag was cancelled) */
+    WM_EVENT_DROP,          /* ... they were dropped here: copy or move them */
+    WM_EVENT_DRAG_DONE,     /* a drag we started is over (drag.result)      */
+};
+
+/* WM_EVENT_DRAG_*: what is dragged and where. `paths` (count of them,
+ * absolute and checked) belong to the library: they stay valid until the
+ * program has taken two newer drags' ENTER events - plenty to handle a
+ * DROP - and are NULL (count 0) in the rare event that is not so. */
+struct wm_drag_info {
+    uint32_t           id;              /* the drag (one per drag)          */
+    int32_t            x, y;            /* the pointer, in the contents     */
+    uint32_t           modifiers;       /* MOD_* now                        */
+    uint32_t           actions;         /* what the source allows           */
+    uint32_t           action;          /* DROP: the target's last answer;
+                                           DRAG_DONE: what the target does */
+    uint32_t           result;          /* DRAG_DONE: WM_DRAG_DROPPED or
+                                           WM_DRAG_CANCELLED                */
+    size_t             count;
+    const char *const *paths;
 };
 
 /* WM_EVENT_FRAME: see WM_EV_FRAME in protocol.h. Monotonic nanoseconds. */
@@ -114,6 +137,7 @@ struct wm_event {
     struct wm_frame_info frame;         /* FRAME                             */
     uint32_t           change;          /* WINDOW_LIST: WM_CHANGE_*          */
     struct wm_window_entry entry;       /* WINDOW_LIST: the window, now      */
+    struct wm_drag_info drag;           /* DRAG_*, DROP                      */
 };
 
 /*
@@ -223,6 +247,35 @@ int  wm_watch_windows(bool on);
 int  wm_window_control(uint32_t id, uint32_t action);
 /* The desktop's frame statistics (protocol.h, struct wm_ev_stats). */
 int  wm_desktop_stats(struct wm_ev_stats *out);
+
+/*
+ * DRAG AND DROP (protocol.h has the whole story): files dragged from one
+ * window to another, as paths. The program a drop lands on copies or
+ * moves them itself (Files' rules: user/fileops/fileops.h, drop_decide).
+ *
+ * The source: once the left button went down in its window and the
+ * pointer moved a few pixels with it held, wm_drag_start(w, paths, count,
+ * WM_DRAG_COPY | WM_DRAG_MOVE, &id). 0 when the desktop took it - from
+ * then on the window gets no pointer input until WM_EVENT_DRAG_DONE (so
+ * forget the press) - or -EPERM (the button isn't held, or went down in
+ * another window), -EBUSY (another drag), -E2BIG (more than
+ * WM_DRAG_PATHS_MAX paths or WM_DRAG_BYTES_MAX bytes), -EINVAL /
+ * -ENAMETOOLONG (a path that isn't absolute and canonical),
+ * -ECANCELED (the button went up meanwhile), -ENOENT (no desktop).
+ * wm_drag_cancel() calls it off.
+ *
+ * The target: WM_EVENT_DRAG_ENTER and WM_EVENT_DRAG_OVER ask "what would
+ * a drop here do?": answer each with wm_drag_answer(w, drag.id, action)
+ * - WM_DRAG_COPY, WM_DRAG_MOVE or 0 (no) - and show where it would go.
+ * WM_EVENT_DRAG_LEAVE: stop showing it. WM_EVENT_DROP: do it (drag.action
+ * is the last answer; look again - the files may have changed).
+ */
+int wm_drag_start(struct wm_window *window, const char *const *paths, size_t count,
+                  uint32_t actions, uint32_t *drag_id);
+int wm_drag_cancel(struct wm_window *window, uint32_t drag_id);
+int wm_drag_answer(struct wm_window *window, uint32_t drag_id, uint32_t action);
+/* wm_drag_path_check / wm_drag_paths_check: in protocol.h (the desktop
+ * checks with them too). */
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

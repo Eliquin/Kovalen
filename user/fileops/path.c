@@ -14,7 +14,7 @@
  * (vfs_normalize in src/fs/vfs.c), so a canonical path here names the
  * same file the kernel will use.
  */
-#include "files.h"
+#include "fileops/fileops.h"
 
 /* -------------------------------------------------------- resolving -- */
 
