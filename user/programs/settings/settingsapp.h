@@ -69,6 +69,7 @@
 #include "wm/wm.h"
 #include "lib/time.h"
 #include "look/look.h"
+#include "look/edit.h"
 #include "appconf.h"
 
 #define APP_TITLE        "Settings"
@@ -469,6 +470,8 @@ struct control {
     int             value;          /* which choice (0 for most)           */
     uint8_t         kind;           /* enum control_kind                   */
     bool            enabled;
+    struct look_edit *field;        /* a FIELD's text (a click places the
+                                     * caret in it), else NULL             */
 };
 #define MAX_CONTROLS 128
 
@@ -543,18 +546,22 @@ void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, cons
 /* Width a button needs for its label. */
 int32_t button_width(const char *label);
 
-/* A text field. */
+/* A text field: the shared one-line editing (look/edit.h) on a buffer
+ * of FIELD_MAX bytes - LOOK_EDIT_ON(buffer) in a static initializer, or
+ * look_edit_init after a memset. It takes printable ASCII only (the text
+ * goes to the shell: account names, passwords); a password's field has
+ * LOOK_EDIT_SECRET (field_secret): dots, and it is never copied out. A
+ * click places the caret, a drag selects (main.c). */
 #define FIELD_MAX 72                    /* a Wi-Fi key: 64 hex digits */
-struct text_field {
-    char   text[FIELD_MAX];
-    size_t length;
-    bool   secret;                  /* shown as dots (passwords)            */
-};
-void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, const struct text_field *f,
+void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, struct look_edit *f,
               const char *placeholder, bool enabled);
-/* Typing into a field: printable characters, Backspace. True if used. */
-bool field_key(struct text_field *f, const struct input_event *e);
-void field_clear(struct text_field *f);     /* also wipes the old text  */
+/* A key for a focused field: true if used. The field's own keys are used
+ * even when they change nothing (Backspace when it is empty, Left at the
+ * start), so they never reach the page around it. */
+bool field_key(struct look_edit *f, const struct input_event *e);
+void field_clear(struct look_edit *f);      /* also wipes the old text  */
+void field_set(struct look_edit *f, const char *text);
+void field_secret(struct look_edit *f, bool secret);
 
 /* A slider across r (give it ~28 px of height: all of r takes clicks),
  * at `permille` (0-1000). Dragging it calls the page's slide(). */

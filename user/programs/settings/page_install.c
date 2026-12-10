@@ -72,7 +72,8 @@ static struct {
     size_t     files;
     char       old[APPCONF_VERSION_MAX + 1];
     enum state state;
-    struct text_field admin;
+    struct look_edit admin;                 /* on admin_text                */
+    char       admin_text[FIELD_MAX];
     char       message[400];
     bool       message_error;
     char       stage[24];                   /* the installer's progress     */
@@ -84,7 +85,7 @@ static struct {
     struct wm_window *window;
     bool       dirty, quit, visible;
     uint64_t   next_frame;
-} w;
+} w = { .admin = LOOK_EDIT_ON(w.admin_text) };
 
 /* ----------------------------------------------------------- the package -- */
 
@@ -602,7 +603,8 @@ int install_app_main(int argc, char **argv)
     memset(&w, 0, sizeof w);
     w.exit_code = 1;                    /* not installed (until it is) */
     w.cli = !window;
-    w.admin.secret = true;
+    look_edit_init(&w.admin, w.admin_text, sizeof w.admin_text, 0, "");
+    field_secret(&w.admin, true);
     struct account_entry me;
     w.root = identity(&me) == 0 && me.uid == 0;
     strlcpy(w.path, file, sizeof w.path);

@@ -88,10 +88,12 @@ static struct {
     bool              hidden;           /* "Other Network...": name typed   */
     char              ssid[NET_WIFI_SSID_MAX + 1];
     uint32_t          security;         /* NET_WIFI_SEC_OPEN or _WPA2_PSK   */
-    struct text_field name, password;
+    struct look_edit  name, password;   /* on name_text, password_text  */
+    char              name_text[FIELD_MAX], password_text[FIELD_MAX];
     bool              show, remember;
     char              error[160];
-} sheet;
+} sheet = { .name = LOOK_EDIT_ON(sheet.name_text),
+            .password = LOOK_EDIT_ON(sheet.password_text) };
 
 /* Overwrite memory that held a password (`volatile`: the compiler may
  * not leave it out because nothing reads it afterwards). */
@@ -601,8 +603,10 @@ static void open_sheet(const struct net_wifi_bss *b)
     field_clear(&sheet.password);
     field_clear(&sheet.name);
     memset(&sheet, 0, sizeof sheet);
+    look_edit_init(&sheet.name, sheet.name_text, sizeof sheet.name_text, 0, "");
+    look_edit_init(&sheet.password, sheet.password_text, sizeof sheet.password_text, 0, "");
     sheet.open = true;
-    sheet.password.secret = true;
+    field_secret(&sheet.password, true);
     if (b == NULL) {
         sheet.hidden = true;
         sheet.security = NET_WIFI_SEC_WPA2_PSK;
@@ -819,7 +823,7 @@ static void activate(int id, int value)
         break;
     case ID_SHEET_SHOW:
         sheet.show = !sheet.show;
-        sheet.password.secret = !sheet.show;
+        field_secret(&sheet.password, !sheet.show);
         break;
     case ID_SHEET_REMEMBER:
         sheet.remember = !sheet.remember;

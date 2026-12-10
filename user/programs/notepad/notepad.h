@@ -23,7 +23,8 @@
  *                 times it on a 50 MB file.
  *
  *   THE USER INTERFACE
- *     widgets.c   the one-line text field of the dialogs and the find bar.
+ *     widgets.c   the document font at each zoom step (the one-line fields
+ *                 of the dialogs and the find bar are look/edit.h's).
  *     view.c      the editor's window: layout, word wrap, painting only
  *                 what changed, scrolling, hit testing.
  *     chrome.c    the menus, the find bar, the status bar, the dialogs.
@@ -59,6 +60,7 @@
 #include "settings.h"
 #include "clipboard.h"
 #include "look/look.h"
+#include "look/edit.h"
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -633,23 +635,10 @@ extern const int32_t zoom_sizes[ZOOM_STEPS];
  * fonts.cell and fonts.line. Returns the size used. */
 int32_t fonts_set_text_size(int32_t size);
 
-/* A one-line text field (dialogs, the find bar). The editing is here; the
- * drawing is the shared look's (look_field). */
+/* A one-line text field (dialogs, the find bar) is the shared one
+ * (look/edit.h: the editing, drawn by look_field) on a buffer of
+ * FIELD_MAX bytes. */
 #define FIELD_MAX FILE_PATH_MAX
-struct text_field {
-    char   text[FIELD_MAX];
-    size_t length;
-    size_t cursor;
-    size_t anchor;                      /* selection: [min, max) of the two */
-    size_t limit;                       /* most bytes it takes (0: FIELD_MAX - 1) */
-};
-void field_set(struct text_field *f, const char *text);
-/* A key for the field: true if it changed (text or cursor). Ctrl+A, C, X
- * and V work on the system clipboard. */
-bool field_key(struct text_field *f, const struct input_event *e);
-void field_click(struct text_field *f, struct gfx_rect r, int32_t x, bool extend);
-void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct text_field *f,
-                bool focused, const char *placeholder);
 
 /* Scrollbars: the shared look's slim ones (look/look.h). */
 #define SCROLLBAR_SIZE LOOK_SCROLLBAR_SIZE
@@ -750,7 +739,8 @@ struct dialog {
     int              focus;             /* the button Enter presses         */
     int              cancel;            /* the button Esc means             */
     int              hover, pressed;    /* buttons under / held by the mouse */
-    struct text_field field;            /* DIALOG_PROMPT                    */
+    struct look_edit field;             /* DIALOG_PROMPT, on field_text     */
+    char             field_text[FIELD_MAX];
     char             error[200];        /* DIALOG_PROMPT: shown under it    */
     struct gfx_rect  rect;              /* where it is (dialog_layout)      */
 };
@@ -767,7 +757,8 @@ struct find_bar {
     bool             replace;           /* the Replace row is shown         */
     int              focus;             /* FIND_FIELD or REPLACE_FIELD      */
     int              hover, pressed;    /* enum find_part under / held      */
-    struct text_field find, with;
+    struct look_edit find, with;        /* on find_text, with_text          */
+    char             find_text[FIELD_MAX], with_text[FIELD_MAX];
     bool             match_case, whole_word, wrap;
     bool             not_found;         /* the field turns red              */
     size_t           origin;            /* where typing-to-search starts    */

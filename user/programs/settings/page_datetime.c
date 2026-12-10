@@ -72,7 +72,9 @@ static const struct { int16_t minutes; const char *places; } zones[] = {
 static struct clock_zone zone;          /* the kernel's (flags: chosen, aligned) */
 static bool root;
 static enum { SHEET_NONE, SHEET_TIME, SHEET_ZONE } sheet;
-static struct text_field date_field, time_field;
+static char date_text[FIELD_MAX], time_text[FIELD_MAX];
+static struct look_edit date_field = LOOK_EDIT_ON(date_text);
+static struct look_edit time_field = LOOK_EDIT_ON(time_text);
 static int zone_pick;                   /* index into zones[] in the sheet */
 static char sheet_error[120];
 
@@ -329,11 +331,11 @@ static void open_sheet(int kind)
         field_clear(&date_field);
         field_clear(&time_field);
         if (have_time) {
-            snprintf(date_field.text, sizeof date_field.text, "%04d-%02u-%02u", (int)now.year,
-                     now.month, now.day);
-            snprintf(time_field.text, sizeof time_field.text, "%02u:%02u", now.hour, now.minute);
-            date_field.length = strlen(date_field.text);
-            time_field.length = strlen(time_field.text);
+            char text[FIELD_MAX];
+            snprintf(text, sizeof text, "%04d-%02u-%02u", (int)now.year, now.month, now.day);
+            field_set(&date_field, text);
+            snprintf(text, sizeof text, "%02u:%02u", now.hour, now.minute);
+            field_set(&time_field, text);
         }
         sheet = SHEET_TIME;
         control_focus(ID_TIME_FIELD, 0);

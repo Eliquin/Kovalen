@@ -774,7 +774,7 @@ static bool open_file(const char *path, char *detail, size_t size)
 }
 
 /* Copy a dialog field's text without spaces around it. */
-static void field_text(const struct text_field *f, char *out, size_t size)
+static void field_text(const struct look_edit *f, char *out, size_t size)
 {
     const char *t = f->text;
     while (*t == ' ')
@@ -1112,7 +1112,7 @@ static void find_open(bool replace)
         char text[FIND_MAX + 1];
         tb_copy(&app.doc.text, a, b - a, text);
         text[b - a] = '\0';
-        field_set(&f->find, text);
+        look_edit_set(&f->find, text);
     }
     f->find.anchor = 0;
     f->find.cursor = f->find.length;        /* all selected: typing replaces */
@@ -1261,11 +1261,11 @@ static bool find_key(const struct input_event *e)
               e->key == KEY_RIGHT || e->key == KEY_BACKSPACE || e->key == KEY_DELETE))
             return false;
     }
-    struct text_field *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
+    struct look_edit *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
     size_t old_length = field->length;
     char old[FIND_MAX + 1];
     memcpy(old, field->text, field->length);
-    if (field_key(field, e)) {
+    if (look_edit_key(field, e)) {
         find_damage();
         /* Typing in Find searches as you type, from where it began. */
         if (field == &f->find && (field->length != old_length ||
@@ -1710,12 +1710,12 @@ static bool find_pointer(const struct input_event *e, bool pressed, bool release
         view_damage(&app.view, app.view.find);
     }
     if (mouse.drag == DRAG_FIELD) {
-        struct text_field *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
+        struct look_edit *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
         int which = f->focus == REPLACE_FIELD ? REPLACE_FIELD : FIND_FIELD;
         if (released)
             mouse.drag = DRAG_NONE;
         else if (e->buttons & BUTTON_LEFT)
-            field_click(field, find_part_rect(which), e->x, true);
+            look_edit_click(field, find_part_rect(which), e->x, true);
         view_damage(&app.view, app.view.find);
         return true;
     }
@@ -1729,8 +1729,8 @@ static bool find_pointer(const struct input_event *e, bool pressed, bool release
     if (pressed) {
         if (part == FIND_FIELD || part == REPLACE_FIELD) {
             f->focus = part;
-            struct text_field *field = part == REPLACE_FIELD ? &f->with : &f->find;
-            field_click(field, find_part_rect(part), e->x, (e->modifiers & MOD_SHIFT) != 0);
+            struct look_edit *field = part == REPLACE_FIELD ? &f->with : &f->find;
+            look_edit_click(field, find_part_rect(part), e->x, (e->modifiers & MOD_SHIFT) != 0);
             mouse.drag = DRAG_FIELD;
         } else {
             f->pressed = part;
@@ -2120,8 +2120,8 @@ int main(int argc, char **argv)
     app.find.wrap = settings_get_bool(prefs, "find", "wrap", true);
     app.find.focus = FIND_NONE;
     app.find.hover = app.find.pressed = FIND_NONE;
-    app.find.find.limit = FIND_MAX;
-    app.find.with.limit = FIND_MAX;
+    look_edit_init(&app.find.find, app.find.find_text, sizeof app.find.find_text, FIND_MAX, "");
+    look_edit_init(&app.find.with, app.find.with_text, sizeof app.find.with_text, FIND_MAX, "");
     recovery_own_path(recovery_file, sizeof recovery_file);
 
     doc_init(&app.doc);

@@ -557,7 +557,7 @@ static void draw_pathbar(struct gfx_surface *s, const struct layout *l)
     gfx_fill_round_rect(s, r, 8, COLOR_FIELD);
     if (ui.address_focused) {
         gfx_draw_round_rect(s, r, 8, 2, COLOR_ACCENT);
-        field_draw_text(s, gfx_rect_make(r.x + 12, r.y, r.w - 24, r.h), &ui.address, true);
+        field_draw_text(s, gfx_rect_make(r.x + 12, r.y, r.w - 24, r.h), &ui.address, &ui.address_scroll, true);
         return;
     }
     gfx_draw_round_rect(s, r, 8, 1, hovering(HIT_PATHBAR, 0) ? gfx_rgba(0xA0, 0xA0, 0xA0, 0x80)
@@ -607,7 +607,7 @@ static void draw_search(struct gfx_surface *s, const struct layout *l)
         gfx_draw_text_in(s, fonts.normal, inner, "Search", GFX_ALIGN_LEFT, COLOR_FAINT_TEXT);
         return;
     }
-    field_draw_text(s, inner, &ui.search, ui.search_focused);
+    field_draw_text(s, inner, &ui.search, &ui.search_scroll, ui.search_focused);
     if (ui.search.length > 0) {
         float cx = (float)(r.x + r.w - 15), cy = (float)r.y + (float)r.h / 2.0f;
         gfx_fill_circle(s, cx, cy, 8.0f, hovering(HIT_SEARCH_CLEAR, 0)

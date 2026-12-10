@@ -42,7 +42,9 @@ static struct {
     int               button_count;
     int               focus;            /* the button Enter picks        */
     int               hover, pressed;   /* -1: none                      */
-    struct text_field field;            /* BOX_INPUT                     */
+    struct look_edit  field;            /* BOX_INPUT, on field_text      */
+    char              field_text[FIELD_MAX];
+    int32_t           field_scroll;
     char              error[200];       /* under the field               */
     bool              danger;           /* the first button is red       */
     dialog_done       done;
@@ -91,8 +93,8 @@ void dialog_input(const char *title, const char *prompt, const char *initial,
                   size_t select_to, dialog_done done)
 {
     open_box(BOX_INPUT, title, prompt, "OK", "Cancel", done);
-    field_set(&box.field, initial);
-    field_select(&box.field, 0, select_to);
+    look_edit_init(&box.field, box.field_text, sizeof box.field_text, 0, initial);
+    look_edit_select(&box.field, 0, select_to);
 }
 
 bool dialog_open(void)
@@ -193,7 +195,7 @@ void dialog_draw(struct gfx_surface *s)
     s->clip = saved;
 
     if (box.type == BOX_INPUT) {
-        field_draw(s, l.field, &box.field, true);
+        field_draw(s, l.field, &box.field, &box.field_scroll, true);
         if (box.error[0] != '\0')
             gfx_draw_text_fit(s, fonts.small, l.error.x, l.error.y, box.error, l.error.w,
                               COLOR_ERROR);
@@ -243,7 +245,7 @@ void dialog_key(const struct input_event *e)
     default:
         break;
     }
-    if (box.type == BOX_INPUT && field_key(&box.field, e)) {
+    if (box.type == BOX_INPUT && look_edit_key(&box.field, e)) {
         box.error[0] = '\0';
         invalidate(DIRTY_ALL);
     } else if (box.type == BOX_ASK && e->codepoint != 0 && !(e->modifiers & MOD_CTRL)) {
@@ -275,7 +277,7 @@ void dialog_pointer(const struct input_event *e)
     if (down) {
         box.pressed = hit;
         if (box.type == BOX_INPUT && gfx_rect_contains(l.field, e->x, e->y)) {
-            field_click(&box.field, field_inner(l.field), e->x, (e->modifiers & MOD_SHIFT) != 0);
+            field_click(&box.field, box.field_scroll, field_inner(l.field), e->x, (e->modifiers & MOD_SHIFT) != 0);
             box.pressed = -2;           /* selecting text */
         }
         invalidate(DIRTY_ALL);
@@ -286,7 +288,7 @@ void dialog_pointer(const struct input_event *e)
         if (pressed >= 0 && pressed == hit)
             choose(hit);
     } else if (box.pressed == -2 && (e->buttons & BUTTON_LEFT)) {
-        field_click(&box.field, field_inner(l.field), e->x, true);       /* drag-select */
+        field_click(&box.field, box.field_scroll, field_inner(l.field), e->x, true);       /* drag-select */
         invalidate(DIRTY_ALL);
     }
 }

@@ -562,7 +562,7 @@ void find_bar_paint(struct gfx_surface *s)
     gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, gfx_rgba(0x00, 0x00, 0x00, 0x60));
 
     struct gfx_rect field = find_part_rect(FIND_FIELD);
-    field_draw(s, field, &f->find, f->focus == FIND_FIELD, "Find");
+    look_edit_draw(s, field, &f->find, "Find", f->focus == FIND_FIELD ? LOOK_FOCUS : 0);
     if (f->not_found && f->find.length > 0)
         gfx_draw_rect(s, field, 1, COLOR_ERROR);
     static const struct { int part; const char *label; } toggles[] = {
@@ -581,8 +581,8 @@ void find_bar_paint(struct gfx_surface *s)
     look_button(s, close, "\xC3\x97", LOOK_BUTTON_FLAT, part_flags(FIND_CLOSE));
 
     if (f->replace) {
-        field_draw(s, find_part_rect(REPLACE_FIELD), &f->with, f->focus == REPLACE_FIELD,
-                   "Replace with");
+        look_edit_draw(s, find_part_rect(REPLACE_FIELD), &f->with, "Replace with",
+                       f->focus == REPLACE_FIELD ? LOOK_FOCUS : 0);
         unsigned off = app.doc.read_only ? LOOK_OFF : 0;
         look_button(s, find_part_rect(FIND_REPLACE_ONE), "Replace", LOOK_BUTTON_NORMAL,
                     part_flags(FIND_REPLACE_ONE) | off);
@@ -652,7 +652,8 @@ void dialog_prompt(int purpose, const char *title, const char *text, const char 
     d->button_count = 2;
     d->focus = 0;
     d->cancel = 1;
-    field_set(&d->field, value);
+    look_edit_init(&d->field, d->field_text, sizeof d->field_text, 0, value);
+    look_edit_select(&d->field, 0, d->field.length);    /* typing replaces it */
     dialog_layout();
     view_damage_all(&app.view);
 }
@@ -748,7 +749,7 @@ void dialog_paint(struct gfx_surface *s)
         gfx_draw_text_in(s, fonts.ui, gfx_rect_make(x, y + 12, r.w - 2 * DIALOG_PAD, 20),
                          d->text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
         struct gfx_rect field = field_rect();
-        field_draw(s, field, &d->field, true, NULL);
+        look_edit_draw(s, field, &d->field, NULL, LOOK_FOCUS);
         if (d->error[0] != '\0')
             gfx_draw_text_wrapped(s, fonts.ui,
                                   gfx_rect_make(field.x + 2, field.y + field.h + 6, field.w - 4,
@@ -785,7 +786,7 @@ int dialog_key(const struct input_event *e)
     if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
         return d->focus;
     if (d->kind == DIALOG_PROMPT) {
-        if (field_key(&d->field, e)) {
+        if (look_edit_key(&d->field, e)) {
             d->error[0] = '\0';             /* typing makes the old error moot */
             damage_dialog();
         }
@@ -830,7 +831,7 @@ int dialog_pointer(const struct input_event *e)
         if (hit >= 0)
             damage_dialog();
         if (d->kind == DIALOG_PROMPT && gfx_rect_contains(field_rect(), e->x, e->y)) {
-            field_click(&d->field, field_rect(), e->x, (e->modifiers & MOD_SHIFT) != 0);
+            look_edit_click(&d->field, field_rect(), e->x, (e->modifiers & MOD_SHIFT) != 0);
             damage_dialog();
         }
     } else if (released) {
@@ -841,7 +842,7 @@ int dialog_pointer(const struct input_event *e)
             return hit;
     } else if ((e->buttons & BUTTON_LEFT) && d->kind == DIALOG_PROMPT && d->pressed < 0 &&
                gfx_rect_contains(gfx_rect_inset(field_rect(), 40), e->x, e->y)) {
-        field_click(&d->field, field_rect(), e->x, true);   /* drag-select */
+        look_edit_click(&d->field, field_rect(), e->x, true);   /* drag-select */
         damage_dialog();
     }
     return -1;

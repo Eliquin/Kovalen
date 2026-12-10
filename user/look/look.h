@@ -83,6 +83,7 @@
 #define LOOK_OFF        (1u << 2)   /* disabled                              */
 #define LOOK_FOCUS      (1u << 3)   /* has the keyboard (a ring is drawn)    */
 #define LOOK_ON         (1u << 4)   /* selected / checked / open             */
+#define LOOK_SECRET     (1u << 5)   /* a text field shows dots (passwords)   */
 
 /* --------------------------------------------------------------- fonts -- */
 
@@ -139,15 +140,22 @@ int32_t  look_button_width(const char *label);
  * with the selection [min(cursor, anchor), max(...)) and, when focused,
  * the caret at `cursor`. A text longer than the field scrolls so the
  * caret shows. `placeholder` (may be NULL) is shown grey when empty.
- * look_field_offset() answers the opposite question: the byte offset of
- * the character edge nearest to pixel x (for a click) - it scrolls the
- * same way, so a click always lands where the text was drawn. What the
- * keys do to such a field is in look/edit.h.
+ * With LOOK_SECRET it shows one dot per character instead of the text
+ * (a password). look_field_offset() answers the opposite question: the
+ * byte offset of the character edge nearest to pixel x (for a click) -
+ * it scrolls the same way, so a click always lands where the text was
+ * drawn; look_field_offset_flags() is the same for a field drawn with
+ * `flags` (LOOK_SECRET). look_text_offset() is that edge for text drawn
+ * in font `f` from x = 0, for a field an app draws itself. What the keys
+ * do to such a field is in look/edit.h.
  */
 void   look_field(struct gfx_surface *s, struct gfx_rect r, const char *text, size_t length,
                   size_t cursor, size_t anchor, const char *placeholder, unsigned flags);
 size_t look_field_offset(struct gfx_rect r, const char *text, size_t length, size_t cursor,
                          int32_t x);
+size_t look_field_offset_flags(struct gfx_rect r, const char *text, size_t length,
+                               size_t cursor, int32_t x, unsigned flags);
+size_t look_text_offset(const struct gfx_font *f, const char *text, size_t length, int32_t x);
 #define LOOK_FIELD_H 30
 
 /* ---------------------------------------------- switch, slider, tabs -- */

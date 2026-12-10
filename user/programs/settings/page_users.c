@@ -40,12 +40,19 @@ static bool have_login;
 
 static struct {
     enum sheet        kind;
-    struct text_field current, fresh, again, name, admin;
+    struct look_edit  current, fresh, again, name, admin;  /* on text[] */
+    char              text[5][FIELD_MAX];
     bool              delete_home;
     int               target;           /* SHEET_REMOVE: index in accounts */
     char              error[160];
     bool              working;          /* the shell is on it              */
-} sheet;
+} sheet = {
+    .current = LOOK_EDIT_ON(sheet.text[0]),
+    .fresh = LOOK_EDIT_ON(sheet.text[1]),
+    .again = LOOK_EDIT_ON(sheet.text[2]),
+    .name = LOOK_EDIT_ON(sheet.text[3]),
+    .admin = LOOK_EDIT_ON(sheet.text[4]),
+};
 
 static bool is_root(void)
 {
@@ -84,7 +91,10 @@ static void open_sheet(enum sheet kind, int first_field)
 {
     wipe_fields();
     field_clear(&sheet.name);
-    sheet.current.secret = sheet.fresh.secret = sheet.again.secret = sheet.admin.secret = true;
+    field_secret(&sheet.current, true);
+    field_secret(&sheet.fresh, true);
+    field_secret(&sheet.again, true);
+    field_secret(&sheet.admin, true);
     sheet.kind = kind;
     sheet.error[0] = '\0';
     sheet.working = false;
@@ -203,7 +213,7 @@ static void submit(void)
 
 /* A labelled field in a sheet; returns the y below it. */
 static int32_t sheet_field(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                           const char *label, int id, const struct text_field *f,
+                           const char *label, int id, struct look_edit *f,
                            const char *placeholder)
 {
     gfx_draw_text(s, fonts.normal, x, y, label, COLOR_TEXT_2);
@@ -340,7 +350,7 @@ static bool key(const struct input_event *e)
         }
         return false;
     }
-    struct text_field *f = NULL;
+    struct look_edit *f = NULL;
     switch (controls.focus_id) {
     case ID_FIELD_CURRENT: f = &sheet.current; break;
     case ID_FIELD_NEW:     f = &sheet.fresh;   break;

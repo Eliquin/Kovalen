@@ -1503,6 +1503,90 @@ static void selftest_basics(const char *root)
           DROP_COPY, "copying there is fine (\"- Copy\")");
 }
 
+/* The shared field's other uses (look/edit.h, look_field): a static
+ * field (LOOK_EDIT_ON), a new text (look_edit_set), a path-long buffer
+ * (Files, Notepad), Settings' ASCII-only and password fields, and a
+ * click in a field an app draws itself (look_text_offset). */
+static char edit_path_text[FILE_PATH_MAX];
+static struct look_edit edit_path = LOOK_EDIT_ON(edit_path_text);
+
+static void selftest_look_edit(void)
+{
+    struct input_event key = { .type = INPUT_EVENT_KEY, .action = KEY_ACTION_PRESS };
+    /* A static field works without look_edit_init; its limit is the
+     * buffer's: FILE_PATH_MAX - 1 bytes. */
+    key.codepoint = 'p';
+    CHECK(look_edit_key(&edit_path, &key) && strcmp(edit_path_text, "p") == 0 &&
+          edit_path.cursor == 1, "a static field takes typing");
+    char longest[FILE_PATH_MAX + 20];
+    memset(longest, 'q', sizeof longest - 1);
+    longest[sizeof longest - 1] = '\0';
+    look_edit_set(&edit_path, longest);
+    CHECK(edit_path.length == FILE_PATH_MAX - 1 && edit_path.cursor == edit_path.length &&
+          edit_path.anchor == edit_path.length, "a path buffer: %lu bytes",
+          (unsigned long)edit_path.length);
+    CHECK(!look_edit_key(&edit_path, &key), "no byte past FILE_PATH_MAX - 1");
+    /* A new text: cut before a character it can't hold whole; the field
+     * may be given its own text; what it gave up is zeroed. */
+    char small[8];
+    struct look_edit e;
+    look_edit_init(&e, small, sizeof small, 0, "");
+    e.flags = LOOK_EDIT_ASCII;
+    look_edit_set(&e, "abcde\xE2\x82\xAC");            /* "abcde" and a euro sign */
+    CHECK(e.length == 5 && strcmp(small, "abcde") == 0 && e.flags == LOOK_EDIT_ASCII,
+          "set: cut at a character, flags kept: %s", small);
+    look_edit_set(&e, e.text + 2);
+    CHECK(strcmp(small, "cde") == 0 && small[4] == 0 && small[5] == 0,
+          "set from its own text: %s", small);
+    key.key = KEY_BACKSPACE;
+    key.codepoint = 0;
+    look_edit_key(&e, &key);
+    CHECK(e.length == 2 && small[2] == 0 && small[3] == 0, "Backspace zeroes what it took");
+    /* ASCII only: an e acute is refused, '^' (a dead key's accent) and x
+     * are typed, the accent of a non-ASCII one is not. */
+    look_edit_set(&e, "");
+    key.key = 0;
+    key.codepoint = 0xE9;
+    CHECK(!look_edit_key(&e, &key) && e.length == 0, "ASCII: no e acute");
+    key.codepoint = 'x';
+    key.accent = '^';
+    CHECK(look_edit_key(&e, &key) && strcmp(small, "^x") == 0, "ASCII: ^ and x: %s", small);
+    key.accent = 0xB4;                                 /* an acute accent, not ASCII */
+    look_edit_key(&e, &key);
+    CHECK(strcmp(small, "^xx") == 0, "ASCII: a non-ASCII accent left out: %s", small);
+    key.accent = 0;
+    /* Without the flag the same field takes UTF-8 (the accent too). */
+    e.flags = 0;
+    key.codepoint = 0xE9;
+    CHECK(look_edit_key(&e, &key) && strcmp(small, "^xx\xC3\xA9") == 0, "UTF-8: e acute");
+    /* A password: Ctrl+X doesn't cut (nothing is copied out). */
+    look_edit_set(&e, "secret");
+    e.flags = LOOK_EDIT_ASCII | LOOK_EDIT_SECRET;
+    look_edit_select(&e, 0, e.length);
+    key.key = KEY_X;
+    key.codepoint = 'x';
+    key.modifiers = MOD_CTRL;
+    look_edit_key(&e, &key);
+    CHECK(e.length == 6 && strcmp(small, "secret") == 0, "a password isn't cut: %s", small);
+    key.modifiers = 0;
+    /* A password's dots are 10 pixels a character: a click lands on a
+     * character's edge by count, whatever its bytes. */
+    struct gfx_rect box = gfx_rect_make(100, 100, 200, 30);
+    const char *mixed = "\xC3\xA9\xE2\x82\xAC" "a";   /* e acute, euro, a: 2 + 3 + 1 bytes */
+    CHECK(look_field_offset_flags(box, mixed, 6, 0, box.x + 10 + 11, LOOK_SECRET) == 2,
+          "a click after the first dot");
+    CHECK(look_field_offset_flags(box, mixed, 6, 0, box.x + 10 + 19, LOOK_SECRET) == 5,
+          "a click after the second dot");
+    CHECK(look_field_offset_flags(box, mixed, 6, 0, box.x + 500, LOOK_SECRET) == 6,
+          "a click past the dots");
+    /* A field an app draws itself (Files): the nearest character edge. */
+    const struct gfx_font *font = look_font(LOOK_FONT_NORMAL);
+    int32_t ab = gfx_text_width_n(font, "ab", 2);
+    CHECK(look_text_offset(font, "abc", 3, -20) == 0, "left of the text: its start");
+    CHECK(look_text_offset(font, "abc", 3, ab) == 2, "at a character edge: that edge");
+    CHECK(look_text_offset(font, "abc", 3, 10000) == 3, "right of the text: its end");
+}
+
 /*
  * `desktop --selftest`: what the icons do, without a screen, in
  * /tmp/desktop-selftest-PID (removed at the end, also after failures):
@@ -1510,8 +1594,10 @@ static void selftest_basics(const char *root)
  * where a drop goes and what it does (fileops' rules, as the desktop
  * asks them), a drop on the Trash (always a move; what is refused), and
  * the rename box (200- and 255-byte names, the stem selected, Shift and
- * mouse selection, renames on disk). With `only` "trash-rename", just
- * the last two (src/proc/desktop_dnd_test.c runs that on its own too).
+ * mouse selection, renames on disk) and the shared field's other uses
+ * (look/edit.h: a static field, a path-long buffer, ASCII-only and
+ * password fields). With `only` "trash-rename", just the last three
+ * (src/proc/desktop_dnd_test.c runs that on its own too).
  * Prints one line per failure; the exit code is the number of failed
  * checks (capped at 100).
  */
@@ -1524,6 +1610,7 @@ int icons_selftest(const char *only)
         selftest_basics(root);
     selftest_trash_drop(root);
     selftest_rename_box(root);
+    selftest_look_edit();
 
     /* Cleaning up, whatever happened. */
     struct op_report r;

@@ -1,6 +1,7 @@
 /*
  * widgets.c - the look of the explorer: fonts, icons, line-art glyphs,
- * buttons, usage bars, flyouts and the one-line text field.
+ * buttons, usage bars, flyouts and how the one-line text field is drawn
+ * (its editing is the shared look/edit.h).
  *
  * Everything follows the desktop's Pantheon style (desktop/ui.c's
  * draw_flyout and draw_flat_hover, and the Settings app's widgets.c):
@@ -524,172 +525,23 @@ void draw_check_box(struct gfx_surface *s, struct gfx_rect box, bool checked, bo
 
 /* -------------------------------------------------------- text field -- */
 
-/* Byte offsets of the character before / after `at` (UTF-8 aware:
- * continuation bytes are 10xxxxxx). */
-static size_t previous_char(const struct text_field *f, size_t at)
-{
-    if (at == 0)
-        return 0;
-    at--;
-    while (at > 0 && ((uint8_t)f->text[at] & 0xC0) == 0x80)
-        at--;
-    return at;
-}
-
-static size_t next_char(const struct text_field *f, size_t at)
-{
-    if (at >= f->length)
-        return f->length;
-    at++;
-    while (at < f->length && ((uint8_t)f->text[at] & 0xC0) == 0x80)
-        at++;
-    return at;
-}
-
-void field_set(struct text_field *f, const char *text)
-{
-    memset(f, 0, sizeof *f);
-    strlcpy(f->text, text, sizeof f->text);
-    f->length = strlen(f->text);
-    /* A text too long for the field was cut, maybe in the middle of a
-     * multi-byte character: drop that broken last character, so the
-     * text stays valid UTF-8. */
-    if (strlen(text) >= sizeof f->text) {
-        size_t lead = f->length;
-        while (lead > 0 && ((uint8_t)f->text[lead - 1] & 0xC0) == 0x80)
-            lead--;
-        if (lead > 0) {
-            uint8_t c = (uint8_t)f->text[lead - 1];
-            size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (f->length - (lead - 1) < need) {
-                f->length = lead - 1;
-                f->text[f->length] = '\0';
-            }
-        }
-    }
-    f->cursor = f->anchor = f->length;
-}
-
-void field_select(struct text_field *f, size_t from, size_t to)
-{
-    f->anchor = from <= f->length ? from : f->length;
-    f->cursor = to <= f->length ? to : f->length;
-}
-
-static bool has_selection(const struct text_field *f)
-{
-    return f->anchor != f->cursor;
-}
-
-/* Remove the selected text; the cursor goes where it was. */
-static void delete_selection(struct text_field *f)
-{
-    size_t from = f->anchor < f->cursor ? f->anchor : f->cursor;
-    size_t to = f->anchor < f->cursor ? f->cursor : f->anchor;
-    memmove(f->text + from, f->text + to, f->length - to + 1);
-    f->length -= to - from;
-    f->cursor = f->anchor = from;
-}
-
-bool field_key(struct text_field *f, const struct input_event *e)
-{
-    if (e->type != INPUT_EVENT_KEY || e->action == KEY_ACTION_RELEASE)
-        return false;
-    bool shift = (e->modifiers & MOD_SHIFT) != 0;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
-    size_t old_cursor = f->cursor, old_anchor = f->anchor, old_length = f->length;
-    size_t target = f->cursor;
-    bool moving = true;
-    switch (e->key) {
-    case KEY_LEFT:
-        if (has_selection(f) && !shift)
-            target = f->anchor < f->cursor ? f->anchor : f->cursor;
-        else
-            target = previous_char(f, f->cursor);
-        break;
-    case KEY_RIGHT:
-        if (has_selection(f) && !shift)
-            target = f->anchor > f->cursor ? f->anchor : f->cursor;
-        else
-            target = next_char(f, f->cursor);
-        break;
-    case KEY_HOME: target = 0; break;
-    case KEY_END:  target = f->length; break;
-    default:
-        moving = false;
-        break;
-    }
-    if (moving) {
-        f->cursor = target;
-        if (!shift)
-            f->anchor = target;
-        return f->cursor != old_cursor || f->anchor != old_anchor;
-    }
-
-    if (ctrl && e->key == KEY_A) {
-        field_select(f, 0, f->length);
-    } else if (e->key == KEY_BACKSPACE || e->key == KEY_DELETE) {
-        if (has_selection(f)) {
-            delete_selection(f);
-        } else {
-            size_t from = e->key == KEY_BACKSPACE ? previous_char(f, f->cursor) : f->cursor;
-            size_t to = e->key == KEY_BACKSPACE ? f->cursor : next_char(f, f->cursor);
-            if (to > from) {
-                memmove(f->text + from, f->text + to, f->length - to + 1);
-                f->length -= to - from;
-                f->cursor = f->anchor = from;
-            }
-        }
-    } else if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
-               !(e->modifiers & (MOD_CTRL | MOD_LEFT_ALT))) {
-        /* A character to type (not with Ctrl or Alt: shortcuts). AltGr
-         * (right Alt) types characters on European layouts, so it's
-         * allowed. */
-        char bytes[8];
-        size_t n = 0;
-        if (e->accent != 0)
-            n += gfx_utf8_encode(e->accent, bytes);
-        n += gfx_utf8_encode(e->codepoint, bytes + n);
-        if (has_selection(f))
-            delete_selection(f);
-        if (n > 0 && f->length + n < sizeof f->text) {
-            memmove(f->text + f->cursor + n, f->text + f->cursor, f->length - f->cursor + 1);
-            memcpy(f->text + f->cursor, bytes, n);
-            f->length += n;
-            f->cursor += n;
-            f->anchor = f->cursor;
-        }
-    } else {
-        return false;
-    }
-    return f->cursor != old_cursor || f->anchor != old_anchor || f->length != old_length;
-}
+/* The editing is look/edit.h's; here is only how Files draws a field
+ * and where a click in it lands (the same scroll, the same font). */
 
 struct gfx_rect field_inner(struct gfx_rect r)
 {
     return gfx_rect_make(r.x + 9, r.y + 1, r.w - 18, r.h - 2);
 }
 
-void field_click(struct text_field *f, struct gfx_rect inner, int32_t x, bool extend)
+void field_click(struct look_edit *f, int32_t scroll, struct gfx_rect inner, int32_t x,
+                 bool extend)
 {
-    int32_t want = x - inner.x + f->scroll;
-    /* Walk the characters; stop at the one whose middle is past x. */
-    size_t at = 0;
-    while (at < f->length) {
-        size_t next = next_char(f, at);
-        int32_t left = gfx_text_width_n(fonts.normal, f->text, at);
-        int32_t right = gfx_text_width_n(fonts.normal, f->text, next);
-        if (want < (left + right) / 2)
-            break;
-        at = next;
-    }
-    f->cursor = at;
-    if (!extend)
-        f->anchor = at;
+    size_t at = look_text_offset(fonts.normal, f->text, f->length, x - inner.x + scroll);
+    look_edit_select(f, extend ? f->anchor : at, at);
 }
 
-void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, struct text_field *f,
-                     bool focused)
+void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, const struct look_edit *f,
+                     int32_t *scroll, bool focused)
 {
     const struct gfx_font *font = fonts.normal;
     if (inner.w <= 2)
@@ -698,18 +550,18 @@ void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, struct text_f
 
     /* Scroll so the cursor stays visible (only as much as needed). */
     int32_t cursor_x = gfx_text_width_n(font, f->text, f->cursor);
-    if (cursor_x - f->scroll > inner.w - 2)
-        f->scroll = cursor_x - (inner.w - 2);
-    if (cursor_x - f->scroll < 0)
-        f->scroll = cursor_x;
+    if (cursor_x - *scroll > inner.w - 2)
+        *scroll = cursor_x - (inner.w - 2);
+    if (cursor_x - *scroll < 0)
+        *scroll = cursor_x;
     int32_t total = gfx_text_width_n(font, f->text, f->length);
-    if (f->scroll > 0 && total - f->scroll < inner.w - 2)
-        f->scroll = total - (inner.w - 2) > 0 ? total - (inner.w - 2) : 0;
+    if (*scroll > 0 && total - *scroll < inner.w - 2)
+        *scroll = total - (inner.w - 2) > 0 ? total - (inner.w - 2) : 0;
 
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, gfx_rect_intersect(saved, inner));
-    int32_t x0 = inner.x - f->scroll;
-    if (focused && has_selection(f)) {
+    int32_t x0 = inner.x - *scroll;
+    if (focused && f->anchor != f->cursor) {
         size_t from = f->anchor < f->cursor ? f->anchor : f->cursor;
         size_t to = f->anchor < f->cursor ? f->cursor : f->anchor;
         int32_t a = gfx_text_width_n(font, f->text, from);
@@ -723,9 +575,10 @@ void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, struct text_f
     s->clip = saved;
 }
 
-void field_draw(struct gfx_surface *s, struct gfx_rect r, struct text_field *f, bool focused)
+void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct look_edit *f,
+                int32_t *scroll, bool focused)
 {
     gfx_fill_round_rect(s, r, 6, COLOR_FIELD);
     gfx_draw_round_rect(s, r, 6, focused ? 2 : 1, focused ? COLOR_ACCENT : COLOR_FIELD_BORDER);
-    field_draw_text(s, field_inner(r), f, focused);
+    field_draw_text(s, field_inner(r), f, scroll, focused);
 }

@@ -58,6 +58,7 @@ void control_add(struct gfx_rect r, int id, int value, enum control_kind kind, b
     c->value = value;
     c->kind = (uint8_t)kind;
     c->enabled = enabled;
+    c->field = NULL;
 }
 
 void anchor_add(const char *name, struct gfx_rect r)
@@ -312,70 +313,57 @@ void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, cons
     control_add(r, id, value, CONTROL_BUTTON, enabled);
 }
 
-void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, const struct text_field *f,
+void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, struct look_edit *f,
               const char *placeholder, bool enabled)
 {
     bool focused = enabled && control_focused(id, 0);
-    gfx_fill_round_rect(s, r, 7, COLOR_FIELD);
-    if (focused)
-        gfx_draw_round_rect(s, r, 7, 2, COLOR_ACCENT);
-    else
-        gfx_draw_round_rect(s, r, 7, 1, control_hovered(id, 0) && enabled
-                                            ? gfx_rgba(0xA0, 0xA0, 0xA0, 0x80)
-                                            : COLOR_FIELD_BORDER);
-    int32_t tx = r.x + 10;
-    struct gfx_rect inner = gfx_rect_make(tx, r.y, r.w - 20, r.h);
-    int32_t caret = tx;
-    if (f->length == 0) {
-        if (placeholder != NULL)
-            gfx_draw_text_in(s, fonts.normal, inner, placeholder, GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    } else if (f->secret) {
-        /* One dot per character; never the password itself. */
-        float cy = (float)r.y + (float)r.h / 2.0f;
-        for (size_t i = 0; i < f->length && tx + (int32_t)i * 10 + 8 < r.x + r.w - 8; i++)
-            gfx_fill_circle(s, (float)tx + 4.0f + (float)i * 10.0f, cy, 3.2f, COLOR_TEXT);
-        caret = tx + (int32_t)f->length * 10;
-    } else {
-        /* Show the end of a long text, where the typing is. */
-        size_t start = 0;
-        while (start < f->length &&
-               gfx_text_width_n(fonts.normal, f->text + start, f->length - start) > inner.w - 4)
-            start++;
-        gfx_draw_text_in(s, fonts.normal, inner, f->text + start, GFX_ALIGN_LEFT, COLOR_TEXT);
-        caret = tx + gfx_text_width_n(fonts.normal, f->text + start, f->length - start);
-    }
-    if (focused && caret < r.x + r.w - 6)
-        gfx_draw_vline(s, caret + 1, r.y + 8, r.h - 16, COLOR_TEXT);
+    unsigned flags = focused ? LOOK_FOCUS : control_hovered(id, 0) && enabled ? LOOK_HOT : 0;
+    look_edit_draw(s, r, f, placeholder, flags);
+    int n = controls.count;
     control_add(r, id, 0, CONTROL_FIELD, enabled);
+    if (controls.count > n)
+        controls.list[n].field = f;
 }
 
-bool field_key(struct text_field *f, const struct input_event *e)
+bool field_key(struct look_edit *f, const struct input_event *e)
 {
     if (e->action == KEY_ACTION_RELEASE)
         return false;
-    if (e->key == KEY_BACKSPACE) {
-        if (f->length > 0)
-            f->text[--f->length] = '\0';
+    f->flags |= LOOK_EDIT_ASCII;
+    bool changed = look_edit_key(f, e);
+    bool ctrl = e->modifiers & MOD_CTRL;
+    switch (e->key) {
+    case KEY_BACKSPACE: case KEY_DELETE: case KEY_LEFT: case KEY_RIGHT: case KEY_HOME:
+    case KEY_END:
         return true;
+    case KEY_A: case KEY_C: case KEY_X: case KEY_V:
+        if (ctrl)
+            return true;
+        break;
+    default:
+        break;
     }
-    /* Plain ASCII only: account names and passwords are typed into the
-     * shell, and one byte per character keeps Backspace right. */
-    if (e->codepoint >= 0x20 && e->codepoint < 0x7F && !(e->modifiers & (MOD_CTRL | MOD_ALT))) {
-        if (f->length + 1 < sizeof f->text) {
-            f->text[f->length++] = (char)e->codepoint;
-            f->text[f->length] = '\0';
-        }
-        return true;
-    }
-    return false;
+    /* A character: typed, or refused (not ASCII, or the field is full). */
+    return changed || (e->codepoint >= 0x20 && e->codepoint != 0x7F && !ctrl &&
+                       !(e->modifiers & MOD_LEFT_ALT));
 }
 
-void field_clear(struct text_field *f)
+void field_clear(struct look_edit *f)
 {
     volatile char *v = f->text;
-    for (size_t i = 0; i < sizeof f->text; i++)
+    for (size_t i = 0; i < f->size; i++)
         v[i] = 0;
-    f->length = 0;
+    f->length = f->cursor = f->anchor = 0;
+}
+
+void field_set(struct look_edit *f, const char *text)
+{
+    look_edit_set(f, text);
+}
+
+void field_secret(struct look_edit *f, bool secret)
+{
+    f->flags = secret ? f->flags | LOOK_EDIT_SECRET : f->flags & ~LOOK_EDIT_SECRET;
 }
 
 void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille)

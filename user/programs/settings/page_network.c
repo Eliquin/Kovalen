@@ -61,16 +61,18 @@ enum { ID_TEST = 1, ID_WIFI, ID_WIFI_PAGE, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOV
 static struct net_dns_info dns_info;
 static bool have_dns;
 static bool dns_custom;                 /* [dns] mode = "custom"            */
-static struct text_field dns_field;     /* the list being edited           */
+static char dns_text[FIELD_MAX];
+static struct look_edit dns_field = LOOK_EDIT_ON(dns_text);    /* the list being edited */
 static char dns_error[120];
 
 /* The "Add Port" sheet. */
 static struct {
     bool              open;
     int               protocol;         /* 0 TCP, 1 UDP */
-    struct text_field port, from;
+    struct look_edit  port, from;       /* on port_text, from_text */
+    char              port_text[FIELD_MAX], from_text[FIELD_MAX];
     char              error[120];
-} add;
+} add = { .port = LOOK_EDIT_ON(add.port_text), .from = LOOK_EDIT_ON(add.from_text) };
 
 static struct net_status status;
 static bool have_status;
@@ -130,12 +132,12 @@ static void load_dns_settings(void)
     const char *items[NET_DNS_SERVERS_MAX];
     size_t count = settings_get_list(n, "dns", "servers", items, NET_DNS_SERVERS_MAX);
     field_clear(&dns_field);
+    char list[FIELD_MAX] = "";
     for (size_t i = 0; i < count; i++) {
-        size_t used = dns_field.length;
-        snprintf(dns_field.text + used, sizeof dns_field.text - used, "%s%s", i ? ", " : "",
-                 items[i]);
-        dns_field.length = strlen(dns_field.text);
+        size_t used = strlen(list);
+        snprintf(list + used, sizeof list - used, "%s%s", i ? ", " : "", items[i]);
     }
+    field_set(&dns_field, list);
     settings_close(n);
 }
 
@@ -660,6 +662,8 @@ static void firewall_result(int err)
 static void open_add(void)
 {
     memset(&add, 0, sizeof add);
+    look_edit_init(&add.port, add.port_text, sizeof add.port_text, 0, "");
+    look_edit_init(&add.from, add.from_text, sizeof add.from_text, 0, "");
     add.open = true;
     control_focus(ID_SHEET_PORT, 0);
 }

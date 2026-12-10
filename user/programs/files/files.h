@@ -65,7 +65,7 @@
  *   selftest.c   `files --selftest`: exercises the core and volumes.c in
  *                /tmp.
  *   widgets.c    the look: palette, fonts, icons and line-art glyphs,
- *                buttons, usage bars, the text field.
+ *                buttons, usage bars, the text field's drawing.
  *   dialog.c     the modal boxes drawn inside our own window: messages,
  *                "are you sure?", "type a name".
  *   menu.c       the right-click menu (with one level of submenus),
@@ -107,6 +107,7 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
+#include "look/edit.h"
 
 #include "fileops/fileops.h"
 
@@ -347,29 +348,25 @@ void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 void draw_check_box(struct gfx_surface *s, struct gfx_rect box, bool checked, bool enabled,
                     bool hot);
 
-/* A one-line text field with a cursor and a selection (UTF-8). */
+/* A one-line text field: the shared editing (look/edit.h: the caret by
+ * UTF-8 characters, Shift and Ctrl+A to select, Ctrl+C / X / V; Enter,
+ * Esc and Tab are left to the owner) on a buffer of FIELD_MAX bytes. It
+ * is drawn here - a box in a dialog, just the text in the path bar and
+ * the search field - scrolled as little as keeps the caret in sight:
+ * `*scroll` (pixels hidden on the left) is the field's own, kept by the
+ * owner, 0 for a new text. */
 #define FIELD_MAX FILE_PATH_MAX
-struct text_field {
-    char   text[FIELD_MAX];
-    size_t length;
-    size_t cursor;              /* byte offset                      */
-    size_t anchor;              /* the other end of the selection   */
-    int32_t scroll;             /* pixels hidden on the left        */
-};
-void field_set(struct text_field *f, const char *text);
-void field_select(struct text_field *f, size_t from, size_t to);
-/* Handle a key; true if the text or cursor changed. Enter, Esc and Tab
- * are NOT handled (the owner decides what they mean). */
-bool field_key(struct text_field *f, const struct input_event *e);
-/* Put the cursor where (x) was clicked in the text area `inner`;
- * `extend` keeps the anchor. */
-void field_click(struct text_field *f, struct gfx_rect inner, int32_t x, bool extend);
+/* Put the caret where (x) was clicked in the text area `inner`, scrolled
+ * by `scroll`; `extend` keeps the anchor. */
+void field_click(struct look_edit *f, int32_t scroll, struct gfx_rect inner, int32_t x,
+                 bool extend);
 /* A boxed field (dialogs): field_inner(r) is where its text goes. */
-void field_draw(struct gfx_surface *s, struct gfx_rect r, struct text_field *f, bool focused);
+void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct look_edit *f,
+                int32_t *scroll, bool focused);
 struct gfx_rect field_inner(struct gfx_rect r);
-/* Just the text, cursor and selection, in the area `inner` (no box). */
-void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, struct text_field *f,
-                     bool focused);
+/* Just the text, caret and selection, in the area `inner` (no box). */
+void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, const struct look_edit *f,
+                     int32_t *scroll, bool focused);
 
 /* =============================================================== dialog.c */
 
@@ -516,10 +513,14 @@ struct explorer {
     uint64_t          selected_bytes;
     /* The path bar: buttons, or (editing) a text field. */
     bool              address_focused;
-    struct text_field address;
+    struct look_edit  address;          /* on address_text               */
+    char              address_text[FIELD_MAX];
+    int32_t           address_scroll;
     /* The search field: filters what the folder shows. */
     bool              search_focused;
-    struct text_field search;
+    struct look_edit  search;           /* on search_text                */
+    char              search_text[FIELD_MAX];
+    int32_t           search_scroll;
     /* The sidebar. */
     struct place      places[MAX_PLACES];
     int               place_count;

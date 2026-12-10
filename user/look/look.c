@@ -155,12 +155,26 @@ int32_t look_button_width(const char *label)
 /* ---------------------------------------------------------- text field -- */
 
 #define FIELD_PAD 10                /* text inset from the field's edges    */
+#define SECRET_DOT 10               /* LOOK_SECRET: one dot per 10 pixels   */
+
+/* Where byte offset `at` of the text is drawn, in pixels from its start:
+ * the text's width, or for a secret field 10 pixels a character. */
+static int32_t field_x(const struct gfx_font *f, const char *text, size_t at, unsigned flags)
+{
+    if (!(flags & LOOK_SECRET))
+        return gfx_text_width_n(f, text, at);
+    int32_t characters = 0;
+    for (size_t i = 0; i < at; i++)
+        if (((uint8_t)text[i] & 0xC0) != 0x80)
+            characters++;
+    return characters * SECRET_DOT;
+}
 
 /* How far the text is scrolled (pixels) so the caret shows. */
 static int32_t field_scroll(const struct gfx_font *f, const char *text, size_t cursor,
-                            int32_t inner_w)
+                            int32_t inner_w, unsigned flags)
 {
-    int32_t x = gfx_text_width_n(f, text, cursor);
+    int32_t x = field_x(f, text, cursor, flags);
     return x > inner_w - 2 ? x - (inner_w - 2) : 0;
 }
 
@@ -190,36 +204,41 @@ void look_field(struct gfx_surface *s, struct gfx_rect r, const char *text, size
             anchor = length;
         size_t a = anchor < cursor ? anchor : cursor;
         size_t b = anchor < cursor ? cursor : anchor;
-        int32_t x = inner.x - field_scroll(f, text, cursor, inner.w);
+        int32_t x = inner.x - field_scroll(f, text, cursor, inner.w, flags);
         if (a != b) {
-            int32_t x0 = gfx_text_width_n(f, text, a), x1 = gfx_text_width_n(f, text, b);
+            int32_t x0 = field_x(f, text, a, flags), x1 = field_x(f, text, b, flags);
             gfx_fill_round_rect(s, gfx_rect_make(x + x0, y, x1 - x0, f->line_height), 2,
                                 focused ? LOOK_SELECTION : LOOK_SELECTION_DIM);
         }
-        gfx_draw_text_n(s, f, x, y, text, length, (flags & LOOK_OFF) ? LOOK_DISABLED : LOOK_TEXT);
+        uint32_t color = (flags & LOOK_OFF) ? LOOK_DISABLED : LOOK_TEXT;
+        if (flags & LOOK_SECRET) {
+            /* One dot per character; never the password itself. */
+            float cy = (float)r.y + (float)r.h / 2.0f;
+            int32_t n = field_x(f, text, length, flags) / SECRET_DOT;
+            for (int32_t i = 0; i < n; i++)
+                gfx_fill_circle(s, (float)(x + i * SECRET_DOT) + 4.0f, cy, 3.2f, color);
+        } else {
+            gfx_draw_text_n(s, f, x, y, text, length, color);
+        }
     }
     if (focused) {
-        int32_t cx = inner.x - (length ? field_scroll(f, text, cursor, inner.w) : 0) +
-                     (length ? gfx_text_width_n(f, text, cursor) : 0);
+        int32_t cx = inner.x - (length ? field_scroll(f, text, cursor, inner.w, flags) : 0) +
+                     (length ? field_x(f, text, cursor, flags) : 0);
         gfx_fill_rect(s, gfx_rect_make(cx, y + 1, 1, f->line_height - 2), LOOK_TEXT);
     }
     s->clip = saved;
 }
 
-size_t look_field_offset(struct gfx_rect r, const char *text, size_t length, size_t cursor,
-                         int32_t x)
+/* The character edge of the text nearest to pixel `want` (from the
+ * text's start; UTF-8: skip continuation bytes, so the answer is always
+ * on a character boundary). */
+static size_t nearest_edge(const struct gfx_font *f, const char *text, size_t length,
+                           int32_t want, unsigned flags)
 {
-    const struct gfx_font *f = look_font(LOOK_FONT_NORMAL);
-    int32_t inner_w = r.w - 2 * FIELD_PAD;
-    if (cursor > length)
-        cursor = length;
-    int32_t want = x - (r.x + FIELD_PAD) + field_scroll(f, text, cursor, inner_w);
-    /* The character edge nearest to the click (UTF-8: skip continuation
-     * bytes, so the answer is always on a character boundary). */
     size_t best = 0;
     int32_t best_distance = INT32_MAX;
     for (size_t at = 0;;) {
-        int32_t d = gfx_text_width_n(f, text, at) - want;
+        int32_t d = field_x(f, text, at, flags) - want;
         if (d < 0)
             d = -d;
         if (d < best_distance) {
@@ -233,6 +252,28 @@ size_t look_field_offset(struct gfx_rect r, const char *text, size_t length, siz
             at++;
     }
     return best;
+}
+
+size_t look_field_offset_flags(struct gfx_rect r, const char *text, size_t length,
+                               size_t cursor, int32_t x, unsigned flags)
+{
+    const struct gfx_font *f = look_font(LOOK_FONT_NORMAL);
+    int32_t inner_w = r.w - 2 * FIELD_PAD;
+    if (cursor > length)
+        cursor = length;
+    int32_t want = x - (r.x + FIELD_PAD) + field_scroll(f, text, cursor, inner_w, flags);
+    return nearest_edge(f, text, length, want, flags);
+}
+
+size_t look_field_offset(struct gfx_rect r, const char *text, size_t length, size_t cursor,
+                         int32_t x)
+{
+    return look_field_offset_flags(r, text, length, cursor, x, 0);
+}
+
+size_t look_text_offset(const struct gfx_font *f, const char *text, size_t length, int32_t x)
+{
+    return nearest_edge(f, text, length, x, 0);
 }
 
 /* ---------------------------------------------- switch, slider, tabs -- */

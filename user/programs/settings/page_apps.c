@@ -60,10 +60,11 @@ static struct {
     char              title[APPCONF_TITLE_MAX + 1]; /* may change under it */
     bool              delete_data;
     bool              running;
-    struct text_field admin;
+    struct look_edit  admin;            /* on admin_text                   */
+    char              admin_text[FIELD_MAX];
     char              error[200];
     bool              working;          /* the shell is on it              */
-} sheet;
+} sheet = { .admin = LOOK_EDIT_ON(sheet.admin_text) };
 
 /* The job's result (job_done), for the window and for --uninstall-app. */
 static struct {
@@ -311,7 +312,7 @@ static int start_job(const char *admin)
 static void open_sheet(const struct app_row *r)
 {
     field_clear(&sheet.admin);
-    sheet.admin.secret = true;
+    field_secret(&sheet.admin, true);
     snprintf(sheet.name, sizeof sheet.name, "%s", r->name);
     snprintf(sheet.title, sizeof sheet.title, "%s", r->title);
     mark_running();

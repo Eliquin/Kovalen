@@ -47,7 +47,17 @@
  */
 #include "files.h"
 
-struct explorer ui;
+struct explorer ui = {
+    .address = LOOK_EDIT_ON(ui.address_text),
+    .search = LOOK_EDIT_ON(ui.search_text),
+};
+
+/* A new text in a field, scrolled back to its start. */
+static void field_set(struct look_edit *f, int32_t *scroll, const char *text)
+{
+    look_edit_set(f, text);
+    *scroll = 0;
+}
 
 #define HISTORY_MAX     32
 #define MAX_CHILDREN    16
@@ -771,7 +781,7 @@ static void install_listing(struct listing *fresh)
     ui.hover.kind = HIT_NONE;
     ui.read_only = ui.mode != MODE_FOLDER || folder_write_problem(ui.list.path) != NULL;
     if (!ui.address_focused)
-        field_set(&ui.address, ui.mode == MODE_FOLDER ? ui.list.path : "");
+        field_set(&ui.address, &ui.address_scroll, ui.mode == MODE_FOLDER ? ui.list.path : "");
     last_load = uptime_ms();
     watch_remember();
     files_showing(full.path);
@@ -835,7 +845,7 @@ void navigate(const char *input, bool remember)
     }
     /* A new place: the search starts afresh. */
     if (strcmp(path, ui.list.path) != 0 && ui.search.length > 0) {
-        field_set(&ui.search, "");
+        field_set(&ui.search, &ui.search_scroll, "");
         ui.search_focused = false;
     }
     struct listing fresh;
@@ -993,7 +1003,7 @@ static void go_history(int direction)
         strlcpy(target, from[--*from_count], sizeof target);
         struct listing fresh;
         if (ui.search.length > 0) {
-            field_set(&ui.search, "");
+            field_set(&ui.search, &ui.search_scroll, "");
             ui.search_focused = false;
         }
         int err = load_any(&fresh, target);
@@ -3311,8 +3321,8 @@ static void focus_address(bool on)
     ui.address_focused = on;
     if (on) {
         ui.search_focused = false;
-        field_set(&ui.address, ui.mode == MODE_FOLDER ? ui.list.path : "");
-        field_select(&ui.address, 0, ui.address.length);
+        field_set(&ui.address, &ui.address_scroll, ui.mode == MODE_FOLDER ? ui.list.path : "");
+        look_edit_select(&ui.address, 0, ui.address.length);
     }
     invalidate(DIRTY_NAV | DIRTY_LIST);
 }
@@ -3324,7 +3334,7 @@ static void focus_search(bool on)
     ui.search_focused = on;
     if (on) {
         ui.address_focused = false;
-        field_select(&ui.search, 0, ui.search.length);
+        look_edit_select(&ui.search, 0, ui.search.length);
     }
     invalidate(DIRTY_NAV | DIRTY_LIST);
 }
@@ -3346,7 +3356,7 @@ static void address_key(const struct input_event *e)
         focus_address(false);
         return;
     default:
-        if (field_key(&ui.address, e))
+        if (look_edit_key(&ui.address, e))
             invalidate(DIRTY_NAV);
     }
 }
@@ -3363,7 +3373,7 @@ static void search_key(const struct input_event *e)
     switch (e->key) {
     case KEY_ESCAPE:
         if (ui.search.length > 0) {
-            field_set(&ui.search, "");
+            field_set(&ui.search, &ui.search_scroll, "");
             search_changed();
         }
         focus_search(false);
@@ -3383,7 +3393,7 @@ static void search_key(const struct input_event *e)
     size_t before = ui.search.length;
     char old[FIELD_MAX];
     strlcpy(old, ui.search.text, sizeof old);
-    if (field_key(&ui.search, e)) {
+    if (look_edit_key(&ui.search, e)) {
         invalidate(DIRTY_NAV);
         if (ui.search.length != before || strcmp(old, ui.search.text) != 0)
             search_changed();
@@ -3517,7 +3527,7 @@ static void list_key(const struct input_event *e)
     case KEY_ESCAPE:
         find_length = 0;
         if (ui.selected == 0 && ui.search.length > 0) {
-            field_set(&ui.search, "");
+            field_set(&ui.search, &ui.search_scroll, "");
             search_changed();
         }
         clear_selection();
@@ -3672,7 +3682,7 @@ static void press(struct hit h, const struct input_event *e)
         if (!ui.address_focused)
             focus_address(true);        /* beside the crumbs: type a path */
         else
-            field_click(&ui.address, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
+            field_click(&ui.address, ui.address_scroll, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
                                                    l.pathbar.w - 24, l.pathbar.h),
                         e->x, (e->modifiers & MOD_SHIFT) != 0);
         invalidate(DIRTY_NAV);
@@ -3681,7 +3691,7 @@ static void press(struct hit h, const struct input_event *e)
         if (!ui.search_focused)
             focus_search(true);
         else
-            field_click(&ui.search, gfx_rect_make(l.search.x + 30, l.search.y,
+            field_click(&ui.search, ui.search_scroll, gfx_rect_make(l.search.x + 30, l.search.y,
                                                   l.search.w - 58, l.search.h),
                         e->x, (e->modifiers & MOD_SHIFT) != 0);
         invalidate(DIRTY_NAV);
@@ -3730,7 +3740,7 @@ static void release(struct hit h)
         }
         break;
     case HIT_SEARCH_CLEAR:
-        field_set(&ui.search, "");
+        field_set(&ui.search, &ui.search_scroll, "");
         focus_search(false);
         search_changed();
         break;
@@ -3821,12 +3831,12 @@ static void on_pointer(const struct input_event *e)
                 select_only(ui.pressed.index);
             start_drag();
         } else if (ui.pressed.kind == HIT_PATHBAR && ui.address_focused) {
-            field_click(&ui.address, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
+            field_click(&ui.address, ui.address_scroll, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
                                                    l.pathbar.w - 24, l.pathbar.h),
                         e->x, true);    /* drag-select */
             invalidate(DIRTY_NAV);
         } else if (ui.pressed.kind == HIT_SEARCH && ui.search_focused) {
-            field_click(&ui.search, gfx_rect_make(l.search.x + 30, l.search.y,
+            field_click(&ui.search, ui.search_scroll, gfx_rect_make(l.search.x + 30, l.search.y,
                                                   l.search.w - 58, l.search.h),
                         e->x, true);
             invalidate(DIRTY_NAV);

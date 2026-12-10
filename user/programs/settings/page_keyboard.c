@@ -52,7 +52,8 @@ static struct input_state state;
 static bool have_state;
 static struct input_config config;
 static bool have_config;
-static struct text_field try_field;
+static char try_text[FIELD_MAX];
+static struct look_edit try_field = LOOK_EDIT_ON(try_text);
 
 static void read_state(void)
 {

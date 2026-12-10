@@ -1050,6 +1050,55 @@ static void test_install(void)
     CHECK(text_contains(replaces, "same version, 2.0"));
 }
 
+/* A text field (look/edit.h, through widgets.c): ASCII only, the field's
+ * own keys used even when they change nothing, the caret anywhere, and
+ * field_clear wiping all of the buffer. */
+static void test_fields(void)
+{
+    static char text[FIELD_MAX];
+    static struct look_edit f = LOOK_EDIT_ON(text);
+    struct input_event key = { .type = INPUT_EVENT_KEY, .action = KEY_ACTION_PRESS };
+    key.key = KEY_BACKSPACE;
+    CHECK(field_key(&f, &key));                     /* empty: used all the same */
+    key.key = 0;
+    key.codepoint = 'b';
+    CHECK(field_key(&f, &key));
+    key.codepoint = 0xE9;                           /* e acute: refused, used */
+    CHECK(field_key(&f, &key));
+    CHECK_STR(text, "b");
+    key.codepoint = 0;
+    key.key = KEY_HOME;
+    CHECK(field_key(&f, &key));
+    key.key = 0;
+    key.codepoint = 'a';
+    field_key(&f, &key);
+    CHECK_STR(text, "ab");                          /* typed at the caret */
+    key.codepoint = 0;
+    key.key = KEY_UP;
+    CHECK(!field_key(&f, &key));                    /* not the field's */
+    field_secret(&f, true);
+    CHECK(f.flags & LOOK_EDIT_SECRET);
+    field_secret(&f, false);
+    CHECK(!(f.flags & LOOK_EDIT_SECRET));
+    field_set(&f, "longer text");
+    field_set(&f, "x");
+    field_clear(&f);
+    bool zero = f.length == 0 && f.cursor == 0 && f.anchor == 0;
+    for (size_t i = 0; i < sizeof text; i++)
+        zero = zero && text[i] == 0;
+    CHECK(zero);
+    /* A full field: one more character is refused (used, though). */
+    char full[FIELD_MAX];
+    memset(full, '7', sizeof full - 1);
+    full[sizeof full - 1] = '\0';
+    field_set(&f, full);
+    key.key = 0;
+    key.codepoint = '8';
+    CHECK(field_key(&f, &key));
+    CHECK_EQ(f.length, FIELD_MAX - 1);
+    field_clear(&f);
+}
+
 int selftest_run(void)
 {
     test_search();
@@ -1071,6 +1120,7 @@ int selftest_run(void)
     test_install();
     test_licences();
     test_anchors();
+    test_fields();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;
 }

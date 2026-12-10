@@ -1,8 +1,7 @@
 /*
  * edit.c - the editing behind a one-line text field (see edit.h).
  *
- * Notepad's field editing (notepad/widgets.c), on a buffer the caller
- * owns. Offsets are bytes and always on a character's first byte: the
+ * Notepad's field editing, on a buffer the caller owns. Offsets are bytes and always on a character's first byte: the
  * caret moves by whole UTF-8 characters, and text that would not fit is
  * cut before a character, never in the middle of one.
  */
@@ -50,9 +49,19 @@ void look_edit_init(struct look_edit *e, char *buffer, size_t size, size_t limit
     e->text = buffer;
     e->size = size;
     e->limit = limit;
+    e->flags = 0;
+    e->length = 0;
+    look_edit_set(e, text);
+}
+
+void look_edit_set(struct look_edit *e, const char *text)
+{
+    size_t old_length = e->length;
     size_t n = whole_characters(text, strlen(text), edit_limit(e));
-    memcpy(e->text, text, n);
+    memmove(e->text, text, n);
     e->text[n] = '\0';
+    if (old_length > n)
+        memset(e->text + n + 1, 0, old_length - n);
     e->length = e->cursor = e->anchor = n;
 }
 
@@ -131,9 +140,11 @@ bool look_edit_key(struct look_edit *e, const struct input_event *ev)
         e->anchor = 0;
         e->cursor = e->length;
     } else if (ctrl && (letter == 'c' || letter == 'x')) {
+        /* A password is never copied out (nor cut, which would lose it). */
         size_t a = e->anchor < e->cursor ? e->anchor : e->cursor;
         size_t b = e->anchor < e->cursor ? e->cursor : e->anchor;
-        if (b > a && clipboard_put_text(e->text + a, b - a) == 0 && letter == 'x')
+        if (b > a && !(e->flags & LOOK_EDIT_SECRET) &&
+            clipboard_put_text(e->text + a, b - a) == 0 && letter == 'x')
             edit_delete_selection(e);
     } else if (ctrl && letter == 'v') {
         size_t n;
@@ -142,29 +153,47 @@ bool look_edit_key(struct look_edit *e, const struct input_event *ev)
         if (clip != NULL) {
             /* One line only: stop at the first line break. */
             const char *nl = memchr(clip, '\n', n);
-            edit_insert(e, clip, nl != NULL ? (size_t)(nl - clip) : n);
+            n = nl != NULL ? (size_t)(nl - clip) : n;
+            if (e->flags & LOOK_EDIT_ASCII) {
+                /* Leave out what isn't ASCII: all of a UTF-8 character's
+                 * bytes are 0x80 or more, so whole characters go. */
+                size_t kept = 0;
+                for (size_t i = 0; i < n; i++)
+                    if ((uint8_t)clip[i] < 0x80)
+                        clip[kept++] = clip[i];
+                n = kept;
+            }
+            edit_insert(e, clip, n);
             free(clip);
         }
     } else if (ev->codepoint >= 0x20 && ev->codepoint != 0x7F && !ctrl &&
                !(ev->modifiers & MOD_LEFT_ALT)) {
         /* A character (AltGr - the right Alt - is allowed: it types
-         * characters like @ or { on many keyboards). */
+         * characters like @ or { on many keyboards). An ASCII field
+         * takes only ASCII (an accent that is, like ^, comes with it). */
+        bool ascii = e->flags & LOOK_EDIT_ASCII;
         char bytes[8];
         size_t n = 0;
-        if (ev->accent != 0)
-            n += gfx_utf8_encode(ev->accent, bytes);
-        n += gfx_utf8_encode(ev->codepoint, bytes + n);
+        if (!ascii || ev->codepoint < 0x7F) {
+            if (ev->accent != 0 && (!ascii || ev->accent < 0x7F))
+                n += gfx_utf8_encode(ev->accent, bytes);
+            n += gfx_utf8_encode(ev->codepoint, bytes + n);
+        }
         size_t a = e->anchor < e->cursor ? e->anchor : e->cursor;
         size_t b = e->anchor < e->cursor ? e->cursor : e->anchor;
-        if (e->length - (b - a) + n <= edit_limit(e))
+        if (n > 0 && e->length - (b - a) + n <= edit_limit(e))
             edit_insert(e, bytes, n);
     }
+    /* What the text gave up is zeroed (no password left behind). */
+    if (e->length < old_length)
+        memset(e->text + e->length + 1, 0, old_length - e->length);
     return e->cursor != old_cursor || e->anchor != old_anchor || e->length != old_length;
 }
 
 void look_edit_click(struct look_edit *e, struct gfx_rect r, int32_t x, bool extend)
 {
-    e->cursor = look_field_offset(r, e->text, e->length, e->cursor, x);
+    unsigned look = (e->flags & LOOK_EDIT_SECRET) ? LOOK_SECRET : 0;
+    e->cursor = look_field_offset_flags(r, e->text, e->length, e->cursor, x, look);
     if (!extend)
         e->anchor = e->cursor;
 }
@@ -172,5 +201,7 @@ void look_edit_click(struct look_edit *e, struct gfx_rect r, int32_t x, bool ext
 void look_edit_draw(struct gfx_surface *s, struct gfx_rect r, const struct look_edit *e,
                     const char *placeholder, unsigned flags)
 {
+    if (e->flags & LOOK_EDIT_SECRET)
+        flags |= LOOK_SECRET;
     look_field(s, r, e->text, e->length, e->cursor, e->anchor, placeholder, flags);
 }

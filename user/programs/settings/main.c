@@ -922,17 +922,17 @@ static const struct control *control_at(int32_t x, int32_t y)
     return NULL;
 }
 
-/* The slider being dragged (the pressed control, if it is one), found by
- * id: the list is rebuilt on every draw, so a pointer into it would not
- * last. */
-static const struct control *pressed_slider(void)
+/* The slider being dragged, or the field being selected in (the pressed
+ * control, if it is of that kind), found by id: the list is rebuilt on
+ * every draw, so a pointer into it would not last. */
+static const struct control *pressed_control(enum control_kind kind)
 {
     if (controls.press_id < 0)
         return NULL;
     for (int i = 0; i < controls.count; i++) {
         const struct control *c = &controls.list[i];
         if (c->id == controls.press_id && c->value == controls.press_value &&
-            c->kind == CONTROL_SLIDER)
+            c->kind == kind)
             return c;
     }
     return NULL;
@@ -1003,6 +1003,8 @@ static void on_pointer(const struct input_event *e)
             if (ui.area != AREA_CONTENT)
                 set_area(AREA_CONTENT);
             control_focus(c->id, c->value);     /* fields take the typing */
+            if (c->kind == CONTROL_FIELD && c->field != NULL)
+                look_edit_click(c->field, c->full, e->x, (e->modifiers & MOD_SHIFT) != 0);
             if (c->kind == CONTROL_SLIDER)
                 slide(c, e->x, false);          /* a click jumps there */
             app_redraw();
@@ -1014,8 +1016,14 @@ static void on_pointer(const struct input_event *e)
             app_redraw();
         }
     }
+    /* Dragging in a field selects. */
+    const struct control *typing = pressed_control(CONTROL_FIELD);
+    if (typing != NULL && typing->field != NULL && !pressed && (e->buttons & BUTTON_LEFT)) {
+        look_edit_click(typing->field, typing->full, e->x, true);
+        app_redraw();
+    }
     /* Dragging a slider: it follows the pointer, wherever it goes. */
-    const struct control *held = pressed_slider();
+    const struct control *held = pressed_control(CONTROL_SLIDER);
     if (held != NULL && !pressed) {
         bool done = !(e->buttons & BUTTON_LEFT);    /* let go (or a lost release) */
         slide(held, e->x, done);
