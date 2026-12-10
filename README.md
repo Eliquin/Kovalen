@@ -74,8 +74,10 @@ understand all of it.
 - **Multiple processors**: every CPU core of the machine runs threads (up
   to 64), taking them from one shared run queue. Each core has its own
   data (via the GS register), segment tables, local APIC timer and idle
-  thread; cores wake each other, keep their TLBs consistent (shootdowns)
-  and are all stopped when the kernel crashes. `cpus` shows each core
+  thread; cores wake each other, keep their TLBs consistent (shootdowns;
+  a sleeping core is not woken for one but catches up as it wakes) and
+  are all stopped when the kernel crashes. `cpus` shows each core,
+  `cpus tlb` where the shootdowns come from
 - **User programs** in ring 3, each in its own address space: a crashing
   program is ended and cleaned up, the rest of the system runs on.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory
@@ -416,7 +418,9 @@ understand all of it.
   processors stop their 1 ms tick (tickless idle: a handful of timer
   interrupts a second instead of a thousand) and sleep in the deepest
   MWAIT state the firmware lists that suits the time to their next
-  timer event, and Intel's Speed Shift runs the clock;
+  timer event, and are not woken for TLB shootdowns (they flush once on
+  waking instead; boot option `lazytlb=off` wakes them as before), and
+  Intel's Speed Shift runs the clock;
   three power profiles - Power saver, Balanced, Performance - in
   Settings > Power and the battery flyout, with "Use Power saver on
   battery" on by default. `power` in the shell shows the profile, the
@@ -737,8 +741,8 @@ Read the files in the order the computer runs them:
 | 11 | `src/arch/x86_64/probe.asm`, `extable.c` | Memory accesses that are *allowed* to fail |
 | 12 | `src/sync/spinlock.h`, `src/sched/preempt.h` | Why shared data needs locks, and how they work |
 | 13 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
-| 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c`, `src/arch/x86_64/tlb.h` | Page tables, enforced W^X and no-execute, frozen kernel layout, all-or-nothing mapping, owned KVA blocks, TLB invalidation |
-| 15 | `src/mm/kheap.c`, `src/mm/kheap_internal.h` | `kmalloc`/`kfree`: slabs for small objects, guarded pages and an authoritative registry for large ones; every piece of metadata validated before use; `mem check` walks it all |
+| 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c`, `src/arch/x86_64/tlb.h` | Page tables, enforced W^X and no-execute, frozen kernel layout, all-or-nothing mapping, owned KVA blocks, TLB invalidation (and why a sleeping CPU may skip it until it wakes) |
+| 15 | `src/mm/kheap.c`, `src/mm/kheap_internal.h` | `kmalloc`/`kfree`: slabs for small objects, guarded pages and an authoritative registry for large ones (a few freed ones kept mapped for reuse, poisoned); every piece of metadata validated before use; `mem check` walks it all |
 | 16 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
 | 17 | `src/drivers/timer.c`, `src/drivers/rtc.c`, `src/lib/time.c` | Counting time; reading the date; calendar maths |
 | 18 | `src/lib/list.h` | The linked list used everywhere in the kernel |
@@ -783,7 +787,7 @@ Read the files in the order the computer runs them:
 | 57 | `user/programs/desktop/desktop.h`, `main.c` | **The window manager:** a server that trusts no one; one wait for everything |
 | 58 | `user/programs/desktop/compose.c`, `windows.c`, `winlist.c` | Compositing from damage on a frame clock (one frame per refresh, precise sleeps, honest about tearing); window frames, dragging, snapping, focus; one window list for the panel, Alt+Tab and other programs, and who may control whose windows |
 | 59 | `user/programs/desktop/layout.c`, `panel.c`, `launcher.c`, `taskbar.c`, `startmenu.c`, `ui.c` | A shell's look, two ways: a top panel and launcher, or glass, a Start menu and thumbnails |
-| 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns |
+| 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm`, `tlb_stats.h`, `tlb.c` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns, lazy CPUs, and counting where shootdowns come from |
 | 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | A run queue per CPU: the lock order, the lock handed across the switch, waking a thread that is still leaving its CPU; spinlocks that wait safely |
 | 62 | `user/programs/gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
 | 63 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
