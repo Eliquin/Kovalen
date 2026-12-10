@@ -35,6 +35,9 @@ struct aml_counters {
     uint64_t deferred_dropped;  /* work that found its queue full             */
     uint64_t waits_cut;         /* "forever" waits that hit the limit         */
     uint64_t lines_suppressed;  /* log lines over AML_LOG_LINES_MAX           */
+    uint64_t maps_made;         /* AcpiOsMapMemory: new mappings made         */
+    uint64_t maps_reused;       /* ...a kept one taken back instead (K281)    */
+    uint64_t maps_unmapped;     /* mappings really unmapped (a shootdown each)*/
 };
 extern struct aml_counters aml_counters;
 

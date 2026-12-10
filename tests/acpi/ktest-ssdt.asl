@@ -22,7 +22,9 @@
  *   \_SB.KTST   helpers: NTFY (Notify a device on request), WLID (AML
  *               writing an EC register), SPIN (a loop that never ends:
  *               the loop limit must stop it), STMP (KTS1's temperature
- *               and whether its _TMP fails)
+ *               and whether its _TMP fails), MRD4/MWR4 (a dword of
+ *               physical memory through a region declared inside the
+ *               method: acpi_os.c's kept mappings)
  *   \_SB.KCPU   a processor's idle states for src/arch/x86_64/
  *               cpu_power_test.c: _OSC (keeps the capabilities it was
  *               given in OSCC) and a _CST as a Comet Lake laptop's
@@ -411,6 +413,32 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
             Method (WLID, 1, NotSerialized)
             {
                 \_SB.KEC0.LIDS = Arg0
+            }
+
+            /* A dword of physical memory, read and written through a
+             * SystemMemory region declared inside the method - as laptop
+             * firmware's battery and thermal methods do: mapped at the
+             * first access, unmapped when the method returns (K281). */
+            Method (MRD4, 1, Serialized)
+            {
+                OperationRegion (MREG, SystemMemory, Arg0, 0x04)
+                Field (MREG, DWordAcc, NoLock, Preserve)
+                {
+                    MVAL,   32
+                }
+
+                Return (MVAL)
+            }
+
+            Method (MWR4, 2, Serialized)
+            {
+                OperationRegion (MREG, SystemMemory, Arg0, 0x04)
+                Field (MREG, DWordAcc, NoLock, Preserve)
+                {
+                    MVAL,   32
+                }
+
+                MVAL = Arg1
             }
 
             Method (SPIN, 0, NotSerialized)

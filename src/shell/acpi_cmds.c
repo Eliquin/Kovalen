@@ -105,6 +105,8 @@ static void summary(void)
     else
         out("  SCI: not used (events polled)\n");
     out("  Notifications: %lu ('acpi events')\n", s.notifies);
+    out("  Memory mappings: %lu made, %lu reused, %lu unmapped; %lu kept for reuse\n",
+            s.maps_made, s.maps_reused, s.maps_unmapped, s.maps_kept);
     out("  Embedded controller: %s; %lu timeouts\n", s.ec[0] ? s.ec : "none",
             acpi_ec_timeouts());
 }

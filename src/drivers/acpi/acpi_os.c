@@ -12,7 +12,10 @@
  *                 map says RAM or ACPI memory, uncached elsewhere (device
  *                 registers); every mapping is remembered, so an unmap of
  *                 the wrong size can never reach vmm_unmap_physical (which
- *                 would panic) - it is logged and corrected instead
+ *                 would panic) - it is logged and corrected instead;
+ *                 the last few ACPICA gave back stay mapped for reuse,
+ *                 where nobody else can get the memory (K281, "MAPPINGS
+ *                 KEPT FOR REUSE")
  *   locks         a spinlock taken with interrupts off; semaphores (also
  *                 ACPICA's mutexes) as struct semaphore, every "forever"
  *                 wait cut at AML_FOREVER_LIMIT_MS
@@ -40,6 +43,7 @@
 #include "boot/boot_info.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
+#include "mm/memory.h"
 #include "sync/spinlock.h"
 #include "sync/semaphore.h"
 #include "sched/thread.h"
@@ -61,6 +65,10 @@ void aml_count_error(void)
 
 ACPI_STATUS AcpiOsInitialize(void)
 {
+    /* Boot option acpikeep=off: unmap every mapping at once, as before
+     * K281 (to compare; "MAPPINGS KEPT FOR REUSE" below). */
+    if (boot_cmdline_has("acpikeep=off"))
+        acpi_os_keep_mappings(false);
     return AE_OK;
 }
 
@@ -112,16 +120,79 @@ void AcpiOsFree(void *Memory)
 }
 
 /*
- * Every mapping ACPICA holds: the address vmm_map_physical gave and the
- * size it was given, so the unmap uses exactly those.
+ * Every mapping ACPICA holds: the address it was given and the size it
+ * asked for, so an unmap of the wrong size is caught (and corrected, never
+ * passed on); and the mapping underneath - its block, the physical
+ * address of its first page and its cache type - which is what is kept
+ * for reuse or unmapped.
  */
 struct mapping {
     struct mapping *next;
-    void           *address;
-    size_t          size;
+    void           *address;    /* what AcpiOsMapMemory returned          */
+    size_t          size;       /* what it was asked for                  */
+    uintptr_t       base;       /* the block: page-aligned, `pages` long  */
+    uint64_t        first;      /* the physical address of its first page */
+    uint64_t        pages;
+    unsigned        flags;      /* VMM_WRITE, with VMM_UNCACHED or not    */
+    bool            keepable;   /* may stay mapped once ACPICA is done    */
 };
 static struct mapping *mappings;
 static struct spinlock mappings_lock = SPINLOCK_INIT("acpi mappings");
+
+/*
+ * MAPPINGS KEPT FOR REUSE (PLAN.md K281)
+ *
+ * Once it runs, ACPICA maps and unmaps all the time: AcpiOsReadMemory and
+ * AcpiOsWriteMemory map for every single access (registers in memory
+ * space), and an operation region declared inside a method is mapped at
+ * its first access and unmapped when the method returns - the battery's
+ * and the thermal zones' methods on many laptops, at every poll. Each
+ * unmap is a kernel-half change every other CPU must hear about (a TLB
+ * shootdown, tlb.h), and the next call maps the same page again.
+ *
+ * So the last few mappings ACPICA gave back stay mapped, in `kept`, and a
+ * request for the same physical pages with the same cache type takes one
+ * back: no map, no unmap, no shootdown. The key is exact - the first
+ * physical page, the number of pages and the cache type - so a mapping is
+ * never reused with the other cache type, nor for a range the rules below
+ * would map differently (a two-page mapping that is write-back because
+ * one page is ACPI memory never serves the device page beside it). When
+ * every slot or the page budget is taken, the least recently used half
+ * goes, in one batch. acpi_os_release_kept_mappings() gives all of them
+ * back (the tests; anyone who wants the address space); the boot option
+ * acpikeep=off keeps none. `acpi` in the shell counts the mappings made,
+ * reused and unmapped; `cpus tlb` names who still unmaps.
+ *
+ * ONLY WHAT NOBODY ELSE CAN GET. A mapping stays only if none of its
+ * pages is memory the kernel hands out or maps another way: free RAM,
+ * the bootloader's memory (the page allocator takes it after startup),
+ * the kernel's own, the framebuffer (mapped write-combining). Those are
+ * unmapped at once, as before: a page of RAM can be someone's page table
+ * or an uncached buffer a moment later, and must not keep a second,
+ * write-back way in. What remains - ACPI tables and NVS, reserved ranges
+ * and device registers outside the memory map - never changes owner: the
+ * tables and NVS are never given to the page allocator, and a register
+ * keeps its address. A kept mapping of such a range is exactly the one a
+ * new AcpiOsMapMemory would build.
+ *
+ * Who calls AcpiOsUnmapMemory: the table manager (tables, their headers,
+ * the RSDP: ACPI memory or the BIOS area), the deactivation of a
+ * SystemMemory operation region (wherever the AML said: checked as above)
+ * and AcpiOsReadMemory/WriteMemory (wherever a register block said:
+ * checked as above). Kovalen's own code does not map through here.
+ */
+#define KEPT_SLOTS          8
+#define KEPT_MAX_PAGES      4           /* mappings up to 16 KiB are kept  */
+#define KEPT_TOTAL_PAGES    16          /* 64 KiB of address space at most */
+static struct {
+    uintptr_t base;                     /* 0: a free slot                  */
+    uint64_t  first, pages;
+    unsigned  flags;
+    uint64_t  used;                     /* when it was given back (LRU)    */
+} kept[KEPT_SLOTS];
+static uint64_t kept_pages;             /* all of kept: mappings_lock      */
+static uint64_t kept_clock;
+static bool     keep_allowed = true;
 
 /* Is [pa, pa + length) RAM or firmware memory the direct map may cache
  * (so it must be mapped write-back too)? */
@@ -146,29 +217,209 @@ static bool range_is_memory(uint64_t pa, uint64_t length)
     return false;
 }
 
+/* May a mapping of the pages [first, first + pages) stay once ACPICA is
+ * done with it (MAPPINGS KEPT FOR REUSE: "only what nobody else can get")? */
+static bool range_stays_put(uint64_t first, uint64_t pages)
+{
+    if (pages > KEPT_MAX_PAGES)
+        return false;
+    uint64_t end = first + pages * PAGE_SIZE;
+    const struct boot_info *boot = boot_info();
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        if (first >= r->base + r->length || end <= r->base)
+            continue;
+        switch (r->type) {
+        case BOOT_MEMORY_USABLE:
+        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE:
+        case BOOT_MEMORY_KERNEL:
+        case BOOT_MEMORY_FRAMEBUFFER:
+            return false;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+/* Take the kept mapping of exactly these pages with exactly this cache
+ * type out of `kept`: its block, or 0. mappings_lock held. */
+static uintptr_t kept_take(uint64_t first, uint64_t pages, unsigned flags)
+{
+    for (int i = 0; i < KEPT_SLOTS; i++) {
+        if (kept[i].base == 0 || kept[i].first != first || kept[i].pages != pages ||
+            kept[i].flags != flags)
+            continue;
+        uintptr_t base = kept[i].base;
+        kept[i].base = 0;
+        kept_pages -= pages;
+        return base;
+    }
+    return 0;
+}
+
+/* Empty slots into victims[] (KEPT_SLOTS long), least recently used
+ * first: at least `slots` of them, and on until a free slot and room for
+ * `pages` more are there. Returns how many. mappings_lock held; the
+ * caller unmaps them after letting go of it. */
+static int kept_evict(int slots, uint64_t pages, uintptr_t *victims, uint64_t *victim_pages)
+{
+    int n = 0;
+    for (;;) {
+        int used = 0, oldest = -1;
+        for (int i = 0; i < KEPT_SLOTS; i++) {
+            if (kept[i].base == 0)
+                continue;
+            used++;
+            if (oldest < 0 || kept[i].used < kept[oldest].used)
+                oldest = i;
+        }
+        if (oldest < 0 ||
+            (n >= slots && used < KEPT_SLOTS && kept_pages + pages <= KEPT_TOTAL_PAGES))
+            return n;
+        victims[n] = kept[oldest].base;
+        victim_pages[n++] = kept[oldest].pages;
+        kept_pages -= kept[oldest].pages;
+        kept[oldest].base = 0;
+    }
+}
+
+static void unmap_blocks(const uintptr_t *blocks, const uint64_t *pages, int n)
+{
+    for (int i = 0; i < n; i++)
+        vmm_unmap_physical((void *)blocks[i], pages[i] * PAGE_SIZE);
+    if (n > 0)
+        __atomic_add_fetch(&aml_counters.maps_unmapped, (uint64_t)n, __ATOMIC_RELAXED);
+}
+
+/* ACPICA is done with m: keep its block (making room by unmapping the
+ * older half when full), or unmap it. */
+static void give_back(const struct mapping *m)
+{
+    uintptr_t blocks[KEPT_SLOTS + 1];
+    uint64_t pages[KEPT_SLOTS + 1];
+    int n = 0, slot = -1;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    if (keep_allowed && m->keepable) {
+        for (int i = 0; i < KEPT_SLOTS && slot < 0; i++)
+            if (kept[i].base == 0)
+                slot = i;
+        if (slot < 0 || kept_pages + m->pages > KEPT_TOTAL_PAGES) {
+            n = kept_evict(KEPT_SLOTS / 2, m->pages, blocks, pages);
+            for (int i = 0; i < KEPT_SLOTS && slot < 0; i++)
+                if (kept[i].base == 0)
+                    slot = i;
+        }
+        if (slot >= 0 && kept_pages + m->pages <= KEPT_TOTAL_PAGES) {
+            kept[slot].base = m->base;
+            kept[slot].first = m->first;
+            kept[slot].pages = m->pages;
+            kept[slot].flags = m->flags;
+            kept[slot].used = ++kept_clock;
+            kept_pages += m->pages;
+        } else {
+            slot = -1;
+        }
+    }
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    if (slot < 0) {
+        blocks[n] = m->base;
+        pages[n++] = m->pages;
+    }
+    unmap_blocks(blocks, pages, n);
+}
+
+size_t acpi_os_release_kept_mappings(void)
+{
+    uintptr_t blocks[KEPT_SLOTS];
+    uint64_t pages[KEPT_SLOTS];
+    int n = 0;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    for (int i = 0; i < KEPT_SLOTS; i++) {
+        if (kept[i].base == 0)
+            continue;
+        blocks[n] = kept[i].base;
+        pages[n++] = kept[i].pages;
+        kept_pages -= kept[i].pages;
+        kept[i].base = 0;
+    }
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    unmap_blocks(blocks, pages, n);
+    return (size_t)n;
+}
+
+bool acpi_os_keep_mappings(bool allowed)
+{
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    bool was = keep_allowed;
+    keep_allowed = allowed;
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    if (!allowed)
+        acpi_os_release_kept_mappings();
+    return was;
+}
+
+size_t acpi_os_kept_mappings(void)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    for (int i = 0; i < KEPT_SLOTS; i++)
+        if (kept[i].base != 0)
+            n++;
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    return n;
+}
+
 void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
 {
-    if (Length == 0 || Where + Length < Where)
+    if (Length == 0 || Where + Length < Where || Where + Length > UINT64_MAX - PAGE_SIZE)
         return NULL;
     struct mapping *m = kmalloc(sizeof *m);
     if (m == NULL)
         return NULL;
+    uint64_t first = ALIGN_DOWN(Where, PAGE_SIZE);
+    uint64_t pages = (ALIGN_UP(Where + Length, PAGE_SIZE) - first) / PAGE_SIZE;
     unsigned cached = VMM_WRITE, uncached = VMM_WRITE | VMM_UNCACHED;
     bool memory = range_is_memory(Where, Length);
-    void *address = vmm_map_physical(Where, Length, memory ? cached : uncached);
-    if (address == NULL)            /* the direct map knows better */
-        address = vmm_map_physical(Where, Length, memory ? uncached : cached);
-    if (address == NULL) {
-        kfree(m);
-        return NULL;
-    }
-    m->address = address;
-    m->size = Length;
+    const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
+
+    /* A kept mapping of these pages first. Both cache types are looked
+     * for: the second is only ever kept when the first could not be made
+     * (the direct map knows better, below) - and still could not be. */
+    uintptr_t base = 0;
+    unsigned type = types[0];
     uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    for (int i = 0; i < 2 && base == 0; i++)
+        if ((base = kept_take(first, pages, types[i])) != 0)
+            type = types[i];
+    spin_unlock_irqrestore(&mappings_lock, flags);
+    if (base != 0) {
+        __atomic_add_fetch(&aml_counters.maps_reused, 1, __ATOMIC_RELAXED);
+    } else {
+        void *address = vmm_map_physical(Where, Length, types[0]);
+        if (address == NULL) {          /* the direct map knows better */
+            type = types[1];
+            address = vmm_map_physical(Where, Length, types[1]);
+        }
+        if (address == NULL) {
+            kfree(m);
+            return NULL;
+        }
+        base = ALIGN_DOWN((uintptr_t)address, PAGE_SIZE);
+        __atomic_add_fetch(&aml_counters.maps_made, 1, __ATOMIC_RELAXED);
+    }
+    m->address = (void *)(base + (Where - first));
+    m->size = Length;
+    m->base = base;
+    m->first = first;
+    m->pages = pages;
+    m->flags = type;
+    m->keepable = range_stays_put(first, pages);
+    flags = spin_lock_irqsave(&mappings_lock);
     m->next = mappings;
     mappings = m;
     spin_unlock_irqrestore(&mappings_lock, flags);
-    return address;
+    return m->address;
 }
 
 void AcpiOsUnmapMemory(void *LogicalAddress, ACPI_SIZE Size)
@@ -188,7 +439,7 @@ void AcpiOsUnmapMemory(void *LogicalAddress, ACPI_SIZE Size)
     if (m->size != Size)
         klog_warn("ACPI: unmap of %p with %lu bytes, mapped with %lu; used that",
                   LogicalAddress, (unsigned long)Size, (unsigned long)m->size);
-    vmm_unmap_physical(m->address, m->size);
+    give_back(m);
     kfree(m);
 }
 

@@ -61,10 +61,26 @@ struct aml_summary {
     uint64_t init_ms;           /* how long acpi_aml_init took                */
     char     why[64];           /* AML_FAILED: which step                     */
     char     ec[96];            /* the EC: "\_SB.PCI0.LPCB.EC0 ports 0x62/0x66 GPE 0x16", or "" */
+    uint64_t maps_made;         /* physical memory mapped for ACPICA          */
+    uint64_t maps_reused;       /* ...a kept mapping reused instead           */
+    uint64_t maps_unmapped;     /* mappings unmapped (each a TLB shootdown)   */
+    uint64_t maps_kept;         /* kept for reuse now                         */
 };
 void acpi_aml_summary(struct aml_summary *out);
 bool acpi_aml_running(void);
 const char *acpi_aml_state_name(enum aml_state state);
+
+/*
+ * The mappings of physical memory ACPICA gave back are kept for reuse - a
+ * few, of ACPI and device memory only (acpi_os.c, "MAPPINGS KEPT FOR
+ * REUSE"; PLAN.md K281). acpi_os_release_kept_mappings unmaps them all
+ * and says how many; acpi_os_keep_mappings(false) releases them and keeps
+ * none from then on (the tests measure both ways), and returns what was
+ * set before. acpi_os_kept_mappings: how many are kept now.
+ */
+size_t acpi_os_release_kept_mappings(void);
+bool acpi_os_keep_mappings(bool allowed);
+size_t acpi_os_kept_mappings(void);
 
 /* The \_S5 values through the interpreter (the method or package the
  * firmware has). False if AML is not running or there is none. */

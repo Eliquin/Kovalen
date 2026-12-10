@@ -329,6 +329,10 @@ void acpi_aml_summary(struct aml_summary *out)
     out->notifies = __atomic_load_n(&aml_counters.notifies, __ATOMIC_RELAXED);
     out->sci_irq = state == AML_RUNNING ? aml_os_sci_irq() : -1;
     out->init_ms = init_ms;
+    out->maps_made = __atomic_load_n(&aml_counters.maps_made, __ATOMIC_RELAXED);
+    out->maps_reused = __atomic_load_n(&aml_counters.maps_reused, __ATOMIC_RELAXED);
+    out->maps_unmapped = __atomic_load_n(&aml_counters.maps_unmapped, __ATOMIC_RELAXED);
+    out->maps_kept = acpi_os_kept_mappings();
     strlcpy(out->why, failed_step, sizeof out->why);
     if (state == AML_RUNNING)
         aml_ec_describe(out->ec, sizeof out->ec);

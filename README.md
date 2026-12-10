@@ -425,8 +425,11 @@ understand all of it.
   interrupts a second instead of a thousand) and sleep in the deepest
   MWAIT state the firmware lists that suits the time to their next
   timer event, and are not woken for TLB shootdowns (they flush once on
-  waking instead; boot option `lazytlb=off` wakes them as before), and
-  Intel's Speed Shift runs the clock;
+  waking instead; boot option `lazytlb=off` wakes them as before); the
+  firmware's methods reuse the last few memory mappings they gave back
+  instead of unmapping each time (every unmap is a shootdown; `acpi`
+  counts them, `acpikeep=off` unmaps at once as before), and Intel's
+  Speed Shift runs the clock;
   three power profiles - Power saver, Balanced, Performance - in
   Settings > Power and the battery flyout, with "Use Power saver on
   battery" on by default. `power` in the shell shows the profile, the
