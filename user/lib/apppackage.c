@@ -114,9 +114,13 @@ int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
 }
 
 /* The ABI number in an ELF program's Kovalen mark (abi/program.h), from
- * the start of the file; 0 if there is none there. */
-static uint32_t mark_abi(const uint8_t *f, size_t n)
+ * the first n bytes of the file; 0 if there is none. *need gets how many
+ * bytes from the start would hold all the notes, when n is too few (the
+ * user library's linker script puts the note after .rodata, musl's crt1
+ * at the start). */
+static uint32_t mark_abi(const uint8_t *f, size_t n, uint64_t *need)
 {
+    *need = 0;
     if (n < 64 || memcmp(f, "\x7f" "ELF", 4) != 0 || f[4] != 2 || f[5] != 1)
         return 0;
     uint64_t phoff;
@@ -135,8 +139,13 @@ static uint32_t mark_abi(const uint8_t *f, size_t n)
         memcpy(&type, f + at, 4);
         memcpy(&offset, f + at + 8, 8);
         memcpy(&size, f + at + 32, 8);
-        if (type != 4 /* PT_NOTE */ || offset > n || size > n - offset)
+        if (type != 4 /* PT_NOTE */)
             continue;
+        if (offset > n || size > n - offset) {
+            if (offset + size > *need && offset + size >= offset)
+                *need = offset + size;
+            continue;
+        }
         /* Each note: namesz, descsz, type, the name and the description,
          * each padded to 4 bytes. */
         for (uint64_t p = offset; p + 12 <= offset + size;) {
@@ -172,7 +181,23 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
         snprintf(why, why_size, "its program %s can't be read", conf->program);
         return -1;
     }
-    uint32_t built = mark_abi(head, length);
+    uint64_t need = 0;
+    uint32_t built = mark_abi(head, length, &need);
+    if (built == 0 && need > length && need <= kz_entry_at(archive, program)->size &&
+        need <= KAPP_MAX_BYTES) {
+        /* The note is further in: read up to its end. */
+        uint8_t *more = malloc((size_t)need);
+        if (more == NULL) {
+            snprintf(why, why_size, "no memory to read its program");
+            return -1;
+        }
+        size_t got = 0;
+        if (kz_read_entry(archive, program, more, (size_t)need, true, &got, &r) == KZ_OK) {
+            uint64_t again;
+            built = mark_abi(more, got, &again);
+        }
+        free(more);
+    }
     if (built == 0) {
         snprintf(why, why_size, "its program %s is not a Kovalen program (no Kovalen mark)",
                  conf->program);
