@@ -21,6 +21,25 @@
  * Like the kernel (and Linux's raw system calls), every function that can
  * fail returns a NEGATIVE error code: -ENOMEM, -EFAULT, ... There is no
  * global errno. error_name(-result) turns one into text.
+ *
+ * BUILT WITH MUSL (docs/MUSL.md, "Windows, drawing and sound")
+ * A program built with Kovalen's musl (tools/kovalen-musl-gcc) may include
+ * this file too, to open windows (wm/wm.h), draw (gfx/, look/) and play
+ * sound: the libraries are compiled a second time against musl, into
+ * build/musl/lib/libkovalen-musl.a. Then KOVALEN_MUSL is defined (by the
+ * build, or here when musl's <stdint.h> is recognised) and this file
+ * changes in one way: the C library's own part - exit, getpid, kill,
+ * chdir, getcwd, printf and the rest of stdio, malloc, assert - is musl's
+ * (<stdio.h>, <stdlib.h>, <string.h>, <unistd.h>, <assert.h> are included
+ * instead), and what only user/lib's own start-up can do is left out:
+ * user/lib's threads, mutexes and condition variables (use pthreads), its
+ * signal handlers and masks (use sigaction and sigprocmask), readline and
+ * the malloc statistics. Every system call wrapper stays as it is: a
+ * handle, a port, shared memory or a sound stream works exactly as in a
+ * native program (musl's descriptors are a table of its own beside the
+ * handles, docs/MUSL.md section 5.2). Functions in parts of user/lib that
+ * the bridge doesn't carry (power, the sockets helpers, ...) are declared
+ * but missing at link time.
  */
 #ifndef KOVALEN_H
 #define KOVALEN_H
@@ -29,6 +48,18 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdarg.h>
+/* musl's <stdint.h> defines __DEFINED_int8_t (bits/alltypes.h); the
+ * compiler's own, which user/lib programs get, does not. */
+#if !defined(KOVALEN_MUSL) && defined(__DEFINED_int8_t)
+#define KOVALEN_MUSL 1
+#endif
+#ifdef KOVALEN_MUSL
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <assert.h>
+#endif
 #include "abi/syscall.h"
 #include "abi/file.h"
 #include "abi/input.h"
@@ -81,7 +112,9 @@ static inline int64_t syscall5(uint64_t number, uint64_t a1, uint64_t a2, uint64
  * Typed wrappers, one per system call. The comments in abi/syscall.h say
  * what each one does and returns.
  * ------------------------------------------------------------------------- */
+#ifndef KOVALEN_MUSL
 __attribute__((noreturn)) void exit(int code);
+#endif
 
 static inline long console_write(const char *text, size_t length)
 { return syscall2(SYS_CONSOLE_WRITE, text, length); }
@@ -126,8 +159,10 @@ static inline uint64_t uptime_ms(void)
 { return (uint64_t)syscall0(SYS_UPTIME); }
 static inline int unix_time(int64_t *seconds)
 { return (int)syscall1(SYS_TIME, seconds); }
+#ifndef KOVALEN_MUSL                    /* musl's: <unistd.h>, <signal.h> */
 static inline int64_t getpid(void)
 { return syscall0(SYS_GETPID); }
+#endif
 static inline int64_t spawn(const char *program, const char *const *argv, size_t argc)
 { return syscall3(SYS_SPAWN, program, argv, argc); }
 static inline int64_t wait_child(int64_t pid, int *exit_code)
@@ -135,8 +170,10 @@ static inline int64_t wait_child(int64_t pid, int *exit_code)
 /* The same, but don't wait: -EAGAIN if the child is still running. */
 static inline int64_t wait_child_no_hang(int64_t pid, int *exit_code)
 { return syscall3(SYS_WAIT, pid, exit_code, WAIT_NO_HANG); }
+#ifndef KOVALEN_MUSL
 static inline int kill(int64_t pid)
 { return (int)syscall1(SYS_KILL, pid); }
+#endif
 static inline void yield(void)
 { syscall0(SYS_YIELD); }
 static inline void *memory_map(size_t bytes, int *error)
@@ -274,11 +311,13 @@ static inline int fs_sync_path(const char *path)
 { return (int)syscall1(SYS_FS_SYNC, path); }
 static inline int fs_info(const char *path, struct fs_info *out)
 { return (int)syscall2(SYS_FS_INFO, path, out); }
+#ifndef KOVALEN_MUSL                    /* musl's: <unistd.h> */
 static inline int chdir(const char *path)
 { return (int)syscall1(SYS_CHDIR, path); }
 /* Copy the working directory; returns its length. */
 static inline long getcwd(char *buffer, size_t capacity)
 { return syscall2(SYS_GETCWD, buffer, capacity); }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Saving a file safely (user/lib/safesave.c; docs/SAFE_SAVING.md). The
@@ -779,6 +818,8 @@ static inline int audio_program_volume(int64_t pid, unsigned volume, bool muted)
  * ------------------------------------------------------------------------- */
 #define PRINTF_FORMAT(f, a) __attribute__((format(printf, f, a)))
 
+#ifndef KOVALEN_MUSL                    /* musl's: <stdio.h>, <stdlib.h> */
+
 int    printf(const char *format, ...) PRINTF_FORMAT(1, 2);
 int    vprintf(const char *format, va_list args);
 size_t snprintf(char *buffer, size_t size, const char *format, ...) PRINTF_FORMAT(3, 4);
@@ -887,6 +928,8 @@ typedef struct { volatile uint32_t state; } once_t;
 #define ONCE_INIT { 0 }
 void once(once_t *o, void (*function)(void));
 
+#endif /* !KOVALEN_MUSL */
+
 /* Priorities and suspending (SYS_SCHED, abi/thread.h). pid 0 = this program. */
 static inline int sched_get_priority(int64_t pid)
 { return (int)syscall2(SYS_SCHED, SCHED_GET_PRIORITY, pid); }
@@ -908,6 +951,7 @@ static inline int process_resume(int64_t pid)
  * sig_atomic-style: an int written once) and act on it in the main code
  * when in doubt.
  * ------------------------------------------------------------------------- */
+#ifndef KOVALEN_MUSL                    /* musl's: sigaction, sigprocmask */
 typedef void (*signal_handler_t)(int signal, struct signal_info *info,
                                  struct signal_context *context);
 /* Where handlers return to (signal.c): it makes SIGNAL_RETURN. */
@@ -925,12 +969,14 @@ int signal_default(int signal);
  * may be NULL. */
 static inline int signal_mask(unsigned how, uint64_t set, uint64_t *old)
 { return (int)syscall4(SYS_SIGNAL, SIGNAL_MASK, how, &set, old); }
+#endif
 static inline int signal_send(int64_t pid, int signal)
 { return (int)syscall3(SYS_SIGNAL, SIGNAL_SEND, pid, signal); }
 static inline int signal_send_thread(int64_t thread_id, int signal)
 { return (int)syscall3(SYS_SIGNAL, SIGNAL_SEND_THREAD, thread_id, signal); }
 static inline int signal_pending(uint64_t *out)
 { return (int)syscall2(SYS_SIGNAL, SIGNAL_PENDING, out); }
+#ifndef KOVALEN_MUSL
 /* Sleep with `mask` until a handler has run: -EINTR. */
 static inline int signal_suspend(uint64_t mask)
 { return (int)syscall2(SYS_SIGNAL, SIGNAL_SUSPEND, &mask); }
@@ -940,6 +986,8 @@ static inline int signal_suspend(uint64_t mask)
 static inline int signal_altstack(const struct signal_stack *new_stack,
                                   struct signal_stack *old)
 { return (int)syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, new_stack, old); }
+
+#endif
 
 /* ---------------------------------------------------------------------------
  * Pipes (abi/pipe.h). Read and write the ends with file_read and
@@ -1045,11 +1093,13 @@ void        describe_exit_code(int code, char *buffer, size_t size);
 
 #define ABORT_EXIT_CODE 134
 
+#ifndef KOVALEN_MUSL                    /* musl's: <assert.h> */
 #define assert(condition)                                                    \
     do {                                                                     \
         if (!(condition))                                                    \
             abort_with("assertion failed: " #condition " (" __FILE__ ")");   \
     } while (0)
+#endif
 
 int main(int argc, char **argv);
 

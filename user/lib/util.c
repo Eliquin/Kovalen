@@ -1,8 +1,12 @@
 /*
  * util.c - exit, abort and small helpers for user programs.
+ *
+ * Also in the musl bridge (user/musl/musl.mk, KOVALEN_MUSL): there exit
+ * is musl's, which runs atexit handlers and flushes stdio first.
  */
 #include "kovalen.h"
 
+#ifndef KOVALEN_MUSL
 void exit(int code)
 {
     syscall1(SYS_EXIT, code);
@@ -11,6 +15,7 @@ void exit(int code)
     for (;;)
         __asm__ volatile ("ud2");
 }
+#endif
 
 void abort_with(const char *message)
 {

@@ -100,6 +100,44 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 	  echo '*link:'; echo '-nostdlib -static %{rdynamic:-export-dynamic}'; echo; \
 	} > $@.new && mv -f $@.new $@
 
+# --- the bridge: Kovalen's window, drawing and sound libraries for musl ---
+# (docs/MUSL.md section 3.1). The SAME sources as libkovalen.a - the
+# window client (user/wm), the drawing library (user/gfx and its built-in
+# fonts), the look and the one-line field (user/look), and the pieces of
+# user/lib they and a media program need (sound helpers, clipboard,
+# settings, safe saving, program_log) - compiled a second time, with the
+# musl wrapper against musl's headers. kovalen.h then leaves the C
+# library's part to musl (KOVALEN_MUSL); its system call wrappers are the
+# same, so handles, ports, shared memory and sound streams behave exactly
+# as in a native program. A musl program uses it with
+#
+#   $(MUSL_CC) $(KOVALEN_MUSL_CFLAGS) -c prog.c
+#   $(MUSL_CC) -o prog prog.o $(KOVALEN_MUSL_LIBS)
+#
+# (-idirafter: musl's headers win for every name; Kovalen's folders come
+# after them, for "kovalen.h", "wm/wm.h", "gfx/gfx.h", "abi/...".)
+KOVALEN_MUSL_DIR     := $(MUSL_DIR)/kovalen
+KOVALEN_MUSL_LIB     := $(KOVALEN_MUSL_DIR)/libkovalen-musl.a
+KOVALEN_MUSL_CFLAGS  := -std=gnu11 -DKOVALEN_MUSL -idirafter $(abspath src) \
+                        -idirafter $(abspath user/include) -idirafter $(abspath user)
+KOVALEN_MUSL_LIBS    := $(abspath $(KOVALEN_MUSL_LIB)) -lm
+KOVALEN_MUSL_SOURCES := $(sort $(wildcard user/wm/*.c user/gfx/*.c user/gfx/fonts/*.c \
+                                          user/look/*.c)) \
+                        $(addprefix user/lib/,audio.c clipboard.c util.c settings.c \
+                                              settings_format.c safesave.c)
+KOVALEN_MUSL_OBJECTS := $(patsubst user/%.c,$(KOVALEN_MUSL_DIR)/%.o,$(KOVALEN_MUSL_SOURCES))
+.PHONY: kovalen-musl
+kovalen-musl: $(KOVALEN_MUSL_LIB)
+$(KOVALEN_MUSL_DIR)/%.o: user/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/musl/musl.mk
+	@echo "  MUSLCC $< (bridge)"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MMD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+$(KOVALEN_MUSL_LIB): $(KOVALEN_MUSL_OBJECTS)
+	@echo "  AR   $@"
+	@rm -f $@
+	@ar rcs $@ $(KOVALEN_MUSL_OBJECTS)
+-include $(KOVALEN_MUSL_OBJECTS:.o=.d)
+
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
 # malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
 # muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,
