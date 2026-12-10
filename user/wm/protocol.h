@@ -362,7 +362,10 @@ struct wm_get_stats {
  * on the source's window gets no pointer input until the drag ends.
  *
  * `actions` says what the source allows: WM_DRAG_COPY, WM_DRAG_MOVE (not
- * out of a folder it can't change). The target chooses within it.
+ * out of a folder it can't change). The target chooses within it. A move
+ * may go to the Trash: Files' sidebar Trash place answers WM_DRAG_MOVE
+ * whatever the keys, and on the drop moves the files there as Delete
+ * does (fileops' trash_drop_decide, trash_put).
  *
  * WHO SEES THE PATHS
  * Only the window under the pointer, and only if its program runs as the

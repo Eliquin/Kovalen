@@ -26,9 +26,13 @@
  *   double click, Enter  open: a folder in Files, a file with its app
  *                        (fileops' open_program_for: Photos, Music,
  *                        Kondensar, Notepad; a program is run)
- *   F2                   rename in place (Enter keeps it, Esc doesn't);
- *                        typing at once replaces the name but not its
- *                        extension, as in Windows
+ *   F2                   rename in place (Enter or a click elsewhere
+ *                        keeps it, Esc doesn't): the name without its
+ *                        extension starts selected, as in Windows, and
+ *                        the box edits like any one-line field - names up
+ *                        to FILE_NAME_MAX - 1 bytes, Shift and the mouse
+ *                        select, a click places the caret (look/edit.h,
+ *                        the shared field editing; look_field draws it)
  *   Delete               to the Trash (fileops' trash_put, as Files)
  *   Ctrl+C / X / V, A    copy, cut, paste (the system clipboard, as
  *                        Files), select all
@@ -58,6 +62,7 @@
  */
 #include "desktop.h"
 #include "fileops/fileops.h"
+#include "look/edit.h"
 
 #define CELL_W          86          /* one icon with its name             */
 #define CELL_H          92
@@ -87,12 +92,13 @@ static struct {
     bool           *band_before;        /* the selection when it started   */
     uint64_t        last_click;
     long            last_click_index;
-    /* Renaming in place. */
+    /* Renaming in place: the field (look/edit.h) edits `rename_text`. */
     bool            renaming;
     long            rename_index;
     char            rename_from[FILE_NAME_MAX];
-    struct text_box box;
-    bool            fresh;              /* typing replaces the name         */
+    char            rename_text[FILE_NAME_MAX];
+    struct look_edit box;
+    bool            rename_selecting;   /* the button held in the box      */
     /* After the next read: select this name (and rename it). */
     char            select_after[FILE_NAME_MAX];
     bool            rename_after;
@@ -157,7 +163,7 @@ static struct gfx_rect hit_rect(long index)
 static struct gfx_rect rename_rect(long index)
 {
     struct gfx_rect c = cell_rect(index);
-    return gfx_rect_make(c.x - 6, c.y + LABEL_TOP, c.w + 12, desktop.font->line_height + 8);
+    return gfx_rect_make(c.x - 12, c.y + LABEL_TOP, c.w + 24, desktop.font->line_height + 10);
 }
 
 /* All the cells in use (to repaint after a change). */
@@ -213,6 +219,33 @@ static long index_of(const char *name)
     return -1;
 }
 
+/* How much of `name` the rename box selects at the start: the name
+ * without its extension ("notes" of "notes.txt"), all of a folder's. */
+static size_t name_stem_length(const char *name, bool folder)
+{
+    const char *ext = name_extension(name);
+    return folder || ext[0] == '\0' ? strlen(name) : (size_t)(ext - name) - 1;
+}
+
+/* The rename box's field on `buffer` with `name`, its stem selected. */
+static void rename_field_start(struct look_edit *e, char *buffer, size_t size,
+                               const char *name, bool folder)
+{
+    look_edit_init(e, buffer, size, size - 1, name);
+    look_edit_select(e, 0, name_stem_length(e->text, folder));
+}
+
+/* Start renaming icon `index` in place. */
+static void rename_open(long index)
+{
+    icons.renaming = true;
+    icons.rename_selecting = false;
+    icons.rename_index = index;
+    strlcpy(icons.rename_from, name_of(index), sizeof icons.rename_from);
+    rename_field_start(&icons.box, icons.rename_text, sizeof icons.rename_text,
+                       icons.rename_from, icons.list.items[index].kind == KIND_FOLDER);
+}
+
 static size_t selected_count(void)
 {
     size_t n = 0;
@@ -261,7 +294,7 @@ static void reload(void)
     if (icons.renaming) {
         icons.rename_index = index_of(icons.rename_from);
         if (icons.rename_index < 0)
-            icons.renaming = false;     /* it went away meanwhile */
+            icons.renaming = icons.rename_selecting = false;   /* it went away */
     }
     if (icons.select_after[0] != '\0') {
         long i = index_of(icons.select_after);
@@ -269,16 +302,8 @@ static void reload(void)
             for (size_t k = 0; k < icons.list.count; k++)
                 icons.list.items[k].selected = (long)k == i;
             icons.focus = icons.anchor = i;
-            if (icons.rename_after && i < shown_count()) {
-                icons.renaming = true;
-                icons.rename_index = i;
-                strlcpy(icons.rename_from, name_of(i), sizeof icons.rename_from);
-                text_box_clear(&icons.box);
-                strlcpy(icons.box.text, icons.rename_from, sizeof icons.box.text);
-                icons.box.length = strlen(icons.box.text);
-                icons.box.cursor = icons.box.length;
-                icons.fresh = true;
-            }
+            if (icons.rename_after && i < shown_count())
+                rename_open(i);
         }
         icons.select_after[0] = '\0';
         icons.rename_after = false;
@@ -512,37 +537,14 @@ static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
     }
 }
 
-/* The in-place rename: a white box with the name; while `fresh`, the
- * part typing would replace is shown selected. */
+/* The in-place rename: the shared one-line field (look_field draws it,
+ * look_field_offset places clicks the same way), on a solid ground so it
+ * reads on any wallpaper. */
 static void draw_rename(struct gfx_surface *s, long index)
 {
-    const struct gfx_font *font = desktop.font;
     struct gfx_rect r = rename_rect(index);
-    gfx_fill_rect(s, r, gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_draw_round_rect(s, r, 0, 1, ACCENT);
-    struct gfx_rect inner = gfx_rect_inset(r, 3);
-    struct gfx_rect saved = s->clip;
-    gfx_set_clip(s, gfx_rect_intersect(saved, inner));
-    const char *text = icons.box.text;
-    int32_t caret = gfx_text_width_n(font, text, icons.box.cursor);
-    int32_t total = gfx_text_width(font, text);
-    int32_t shift = total <= inner.w ? (inner.w - total) / 2
-                  : caret > inner.w - 2 ? inner.w - 2 - caret : 0;
-    int32_t x = inner.x + shift, y = inner.y + (inner.h - font->line_height) / 2;
-    if (icons.fresh) {
-        const char *ext = name_extension(text);
-        bool folder = icons.rename_index >= 0 &&
-                      icons.list.items[icons.rename_index].kind == KIND_FOLDER;
-        size_t stem = folder || ext[0] == '\0' ? icons.box.length : (size_t)(ext - text) - 1;
-        int32_t w = gfx_text_width_n(font, text, stem);
-        gfx_fill_rect(s, gfx_rect_make(x, y, w, font->line_height), ACCENT);
-        gfx_draw_text_n(s, font, x, y, text, stem, TEXT_LIGHT);
-        gfx_draw_text(s, font, x + w, y, text + stem, TEXT_DARK);
-    } else {
-        gfx_draw_text(s, font, x, y, text, TEXT_DARK);
-        gfx_fill_rect(s, gfx_rect_make(x + caret, y, 1, font->line_height), TEXT_DARK);
-    }
-    s->clip = saved;
+    gfx_fill_round_rect(s, r, LOOK_RADIUS, LOOK_EDITOR);
+    look_edit_draw(s, r, &icons.box, NULL, LOOK_FOCUS);
 }
 
 void icons_draw(struct gfx_surface *s)
@@ -563,11 +565,13 @@ void icons_draw(struct gfx_surface *s)
         const struct icon *picture = icon_get(kind_icon_name((enum item_kind)it->kind));
         gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
                   gfx_surface_rect(&picture->large), 255);
-        if (icons.renaming && i == icons.rename_index)
-            draw_rename(s, i);
-        else
+        if (!icons.renaming || i != icons.rename_index)
             draw_label(s, i, cell);
     }
+    /* The rename box last: it is wider than its cell, over the next ones. */
+    if (icons.renaming && icons.rename_index >= 0 && icons.rename_index < n &&
+        gfx_rect_overlaps(rename_rect(icons.rename_index), s->clip))
+        draw_rename(s, icons.rename_index);
     if (!gfx_rect_empty(icons.band)) {
         gfx_fill_rect(s, icons.band, gfx_rgba(0x2D, 0x7D, 0xD2, 0x40));
         gfx_draw_round_rect(s, icons.band, 0, 1, gfx_rgba(0x5A, 0xA0, 0xF0, 0xE0));
@@ -739,19 +743,7 @@ static void rename_start(long index)
 {
     if (index < 0 || index >= shown_count())
         return;
-    if (strlen(name_of(index)) >= TEXT_MAX) {
-        message_box("Rename", "This name is too long to change here: rename it in Files.",
-                    "info");
-        return;
-    }
-    icons.renaming = true;
-    icons.rename_index = index;
-    strlcpy(icons.rename_from, name_of(index), sizeof icons.rename_from);
-    text_box_clear(&icons.box);
-    strlcpy(icons.box.text, icons.rename_from, sizeof icons.box.text);
-    icons.box.length = strlen(icons.box.text);
-    icons.box.cursor = icons.box.length;
-    icons.fresh = true;
+    rename_open(index);
     damage(gfx_rect_inset(rename_rect(index), 8));
 }
 
@@ -759,9 +751,33 @@ static void rename_stop(void)
 {
     if (!icons.renaming)
         return;
-    icons.renaming = false;
+    icons.renaming = icons.rename_selecting = false;
     damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
     damage_icon(icons.rename_index);
+}
+
+/* Rename `from_name` in `folder` to `name` (trimmed; "" or the same name
+ * changes nothing). NULL when done, else why not. Also the self-test's. */
+static const char *rename_in(const char *folder, const char *from_name, const char *name)
+{
+    if (name[0] == '\0' || strcmp(name, from_name) == 0)
+        return NULL;
+    const char *problem = name_problem(name);
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    if (problem == NULL && (path_join(folder, from_name, from) < 0 ||
+                            path_join(folder, name, to) < 0))
+        problem = "That name makes the path too long.";
+    struct file_info info;
+    /* The same name in other letters ("notes" -> "Notes") is a rename on
+     * FAT too; any other existing name is not replaced. */
+    if (problem == NULL && file_lstat(to, &info) == 0 && !same_letters(name, from_name))
+        problem = "There is already a file or folder with that name.";
+    if (problem == NULL) {
+        int err = file_rename(from, to);
+        if (err < 0)
+            problem = error_name(err);
+    }
+    return problem;
 }
 
 /* Keep the typed name. False (and still renaming) if it can't be used. */
@@ -769,43 +785,31 @@ static bool rename_commit(void)
 {
     if (!icons.renaming)
         return true;
-    char typed[TEXT_MAX];
+    char typed[FILE_NAME_MAX];
     strlcpy(typed, icons.box.text, sizeof typed);
     char *name = trim(typed);
-    if (name[0] == '\0' || strcmp(name, icons.rename_from) == 0) {
-        rename_stop();
-        return true;                    /* nothing changes */
-    }
-    const char *problem = name_problem(name);
-    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
-    int err = 0;
-    if (problem == NULL && (path_join(icons.folder, icons.rename_from, from) < 0 ||
-                            path_join(icons.folder, name, to) < 0))
-        problem = "That name makes the path too long.";
-    struct file_info info;
-    /* The same name in other letters ("notes" -> "Notes") is a rename on
-     * FAT too; any other existing name is not replaced. */
-    if (problem == NULL && file_lstat(to, &info) == 0 && !same_letters(name, icons.rename_from))
-        problem = "There is already a file or folder with that name.";
-    if (problem == NULL) {
-        err = file_rename(from, to);
-        if (err < 0)
-            problem = error_name(err);
-    }
+    bool changes = name[0] != '\0' && strcmp(name, icons.rename_from) != 0;
+    const char *problem = rename_in(icons.folder, icons.rename_from, name);
     if (problem != NULL) {
-        char text[300];
+        char text[FILE_NAME_MAX + 200];
         snprintf(text, sizeof text, "\"%s\" couldn't be renamed: %s", icons.rename_from,
                  problem);
+        icons.rename_selecting = false;
         message_box("Rename", text, "info");
-        icons.fresh = false;
         return false;
     }
     rename_stop();
-    strlcpy(icons.select_after, name, sizeof icons.select_after);
-    reload();
+    if (changes) {
+        strlcpy(icons.select_after, name, sizeof icons.select_after);
+        reload();
+    }
     return true;
 }
 
+/* A key in the rename box: Enter keeps the name, Esc doesn't, the rest
+ * edits it as any one-line field (look/edit.h): typing replaces the
+ * selection - at the start the name without its extension, as Windows
+ * does - Shift+arrows select, Ctrl+A, C, X, V. */
 static void rename_key(const struct input_event *e)
 {
     if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
@@ -816,29 +820,8 @@ static void rename_key(const struct input_event *e)
         rename_stop();
         return;
     }
-    if (icons.fresh) {
-        bool typing = e->codepoint >= 0x20 && e->codepoint != 0x7F &&
-                      !(e->modifiers & (MOD_CTRL | MOD_LEFT_ALT));
-        bool erasing = e->key == KEY_BACKSPACE || e->key == KEY_DELETE;
-        if (typing || erasing) {
-            /* Replace the name, keep the extension: "New text file.txt"
-             * -> "notes.txt" by typing "notes". */
-            const char *ext = name_extension(icons.box.text);
-            bool folder = icons.list.items[icons.rename_index].kind == KIND_FOLDER;
-            size_t stem = folder || ext[0] == '\0' ? icons.box.length
-                                                   : (size_t)(ext - icons.box.text) - 1;
-            memmove(icons.box.text, icons.box.text + stem, icons.box.length - stem + 1);
-            icons.box.length -= stem;
-            icons.box.cursor = 0;
-        }
-        icons.fresh = false;
-        if (erasing) {
-            damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
-            return;
-        }
-    }
-    text_box_key(&icons.box, e);
-    damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
+    if (look_edit_key(&icons.box, e))
+        damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
 }
 
 /* Delete: to the Trash, as Files does. Desktop and Trash are both in the
@@ -970,7 +953,7 @@ static void open_icon_menu(int32_t x, int32_t y)
 
 bool icons_grabbing(void)
 {
-    return icons.grabbing;
+    return icons.grabbing || icons.rename_selecting;
 }
 
 /* Start dragging the selection (dnd.c): the wallpaper's own drag. */
@@ -1033,6 +1016,17 @@ bool icons_pointer(const struct input_event *e)
     bool ctrl = (desktop.modifiers & MOD_CTRL) != 0;
     bool shift = (desktop.modifiers & MOD_SHIFT) != 0;
 
+    /* The button held in the rename box: dragging selects, as in any
+     * one-line field. */
+    if (icons.rename_selecting) {
+        if (!icons.renaming || !(e->buttons & BUTTON_LEFT)) {
+            icons.rename_selecting = false;
+        } else {
+            look_edit_click(&icons.box, rename_rect(icons.rename_index), e->x, true);
+            damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
+        }
+        return true;
+    }
     if (icons.grabbing) {
         int32_t dx = e->x - icons.press_x, dy = e->y - icons.press_y;
         bool far = dx * dx + dy * dy >= DRAG_PIXELS * DRAG_PIXELS;
@@ -1059,11 +1053,16 @@ bool icons_pointer(const struct input_event *e)
     long index = icon_at(e->x, e->y);
     if (left_down) {
         if (icons.renaming) {
-            if (index == icons.rename_index &&
-                gfx_rect_contains(rename_rect(index), e->x, e->y))
-                return true;            /* in the box: keep typing */
-            if (!rename_commit())
+            if (gfx_rect_contains(rename_rect(icons.rename_index), e->x, e->y)) {
+                /* In the box: the caret goes there (Shift: the selection
+                 * stretches to it), and a drag selects. */
+                look_edit_click(&icons.box, rename_rect(icons.rename_index), e->x, shift);
+                icons.rename_selecting = true;
+                damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
                 return true;
+            }
+            if (!rename_commit())
+                return true;            /* a click elsewhere keeps the name */
         }
         windows_focus_desktop();
         icons.grabbing = true;
@@ -1298,19 +1297,144 @@ static bool exists(const char *dir, const char *name, uint32_t type)
            info.type == type;
 }
 
-/*
- * `desktop --selftest`: what the icons do, without a screen, in
- * /tmp/desktop-selftest-PID (removed at the end, also after failures):
- * New folder / New text file naming with collisions, the grid's order,
- * and where a drop goes and what it does (fileops' rules, as the desktop
- * asks them). Prints one line per failure; the exit code is the number
- * of failed checks (capped at 100).
- */
-int icons_selftest(void)
+/* A drop on the Trash (Files' sidebar place; the desktop has no Trash
+ * icon), in `root`: always a move, refused in Delete's words for the
+ * Trash and what is in it, volumes and read-only volumes. */
+static void selftest_trash_drop(const char *root)
 {
-    char root[FILE_PATH_MAX], out[FILE_PATH_MAX], sub[FILE_PATH_MAX];
-    snprintf(root, sizeof root, "/tmp/desktop-selftest-%lld", (long long)getpid());
-    CHECK(dir_create(root) == 0, "made %s", root);
+    char trash[FILE_PATH_MAX], trashed[FILE_PATH_MAX], file[FILE_PATH_MAX];
+    char why[REPORT_LINE_MAX];
+    path_join(root, ".Trash", trash);
+    path_join(root, "Trash me.txt", file);
+    int h = file_open(file, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    CHECK(h >= 0, "made %s", file);
+    if (h >= 0)
+        handle_close(h);
+    const char *one[] = { file };
+    const uint32_t both = DROP_COPY | DROP_MOVE;
+    CHECK(trash_drop_decide(one, 1, trash, both, why, sizeof why) == DROP_MOVE, "%s", why);
+    CHECK(trash_drop_decide(one, 1, trash, DROP_COPY, why, sizeof why) == 0,
+          "the source allows no move: %s", why);
+    const char *trash_itself[] = { trash };
+    CHECK(trash_drop_decide(trash_itself, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "Trash itself") != NULL, "the Trash itself: %s", why);
+    const char *volume[] = { "/tmp" };
+    CHECK(trash_drop_decide(volume, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "volumes") != NULL, "a volume: %s", why);
+    struct fs_info fs;
+    if (fs_info("/bin", &fs) == 0 && fs.read_only) {
+        const char *read_only[] = { "/bin/desktop" };
+        CHECK(trash_drop_decide(read_only, 1, trash, both, why, sizeof why) == 0 &&
+              strstr(why, "read-only") != NULL, "a read-only volume: %s", why);
+    }
+    struct op_report r;
+    report_init(&r);
+    char trashed_name[FILE_NAME_MAX] = "";
+    CHECK(trash_put(trash, file, trashed_name, sizeof trashed_name, &r, NULL) == 0 &&
+          !exists(root, "Trash me.txt", FILE_TYPE_FILE), "moved to the Trash: %s",
+          r.lines[0]);
+    char trash_files[FILE_PATH_MAX];
+    trash_files_folder(trash, trash_files);
+    path_join(trash_files, trashed_name, trashed);
+    const char *in_trash[] = { trashed };
+    CHECK(trash_drop_decide(in_trash, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "in the Trash already") != NULL, "already in the Trash: %s", why);
+}
+
+/* The rename box, in `root`: the shared field (look/edit.h) on a name
+ * buffer of FILE_NAME_MAX bytes - a 200-byte name whole, its stem
+ * selected, selecting with keys and the mouse - and renames on disk. */
+static void selftest_rename_box(const char *root)
+{
+    char name200[201], buffer[FILE_NAME_MAX];
+    memset(name200, 'n', 196);
+    memcpy(name200 + 196, ".txt", 5);
+    struct look_edit e;
+    rename_field_start(&e, buffer, sizeof buffer, name200, false);
+    CHECK(e.length == 200 && strcmp(buffer, name200) == 0, "a 200-byte name: %lu",
+          (unsigned long)e.length);
+    CHECK(e.anchor == 0 && e.cursor == 196, "its stem selected: %lu-%lu",
+          (unsigned long)e.anchor, (unsigned long)e.cursor);
+    struct input_event key = { .type = INPUT_EVENT_KEY, .action = KEY_ACTION_PRESS };
+    key.codepoint = 'x';
+    CHECK(look_edit_key(&e, &key) && strcmp(buffer, "x.txt") == 0 && e.cursor == 1,
+          "typing replaces the stem, keeps the extension: %s", buffer);
+    /* Selecting with Shift, then typing over the selection. */
+    rename_field_start(&e, buffer, sizeof buffer, name200, false);
+    key.codepoint = 0;
+    key.key = KEY_END;
+    look_edit_key(&e, &key);
+    key.key = KEY_LEFT;
+    key.modifiers = MOD_SHIFT;
+    for (int i = 0; i < 4; i++)
+        look_edit_key(&e, &key);
+    CHECK(e.anchor == 200 && e.cursor == 196, "Shift+Left x4 selects \".txt\": %lu-%lu",
+          (unsigned long)e.anchor, (unsigned long)e.cursor);
+    key.key = KEY_RIGHT;
+    key.modifiers = 0;
+    look_edit_key(&e, &key);
+    CHECK(e.anchor == 200 && e.cursor == 200, "Right goes to the selection's end");
+    key.key = KEY_A;
+    key.codepoint = 'a';
+    key.modifiers = MOD_CTRL;
+    look_edit_key(&e, &key);
+    CHECK(e.anchor == 0 && e.cursor == 200, "Ctrl+A selects all");
+    key.key = KEY_BACKSPACE;
+    key.codepoint = 0;
+    key.modifiers = 0;
+    look_edit_key(&e, &key);
+    CHECK(e.length == 0 && buffer[0] == '\0', "Backspace erases the selection");
+    /* The most a name takes: FILE_NAME_MAX - 1 bytes, not one more. */
+    char longest[FILE_NAME_MAX];
+    memset(longest, 'l', sizeof longest - 1);
+    longest[sizeof longest - 1] = '\0';
+    rename_field_start(&e, buffer, sizeof buffer, longest, false);
+    CHECK(e.length == FILE_NAME_MAX - 1 && e.anchor == 0 && e.cursor == e.length,
+          "a 255-byte name, no extension: all selected");
+    key.key = KEY_END;
+    look_edit_key(&e, &key);
+    key.key = KEY_L;
+    key.codepoint = 'l';
+    CHECK(!look_edit_key(&e, &key) && e.length == FILE_NAME_MAX - 1, "no 256th byte");
+    /* A folder's whole name is selected, dots and all. */
+    rename_field_start(&e, buffer, sizeof buffer, "my.photos", true);
+    CHECK(e.anchor == 0 && e.cursor == 9, "a folder: all of it");
+    /* The mouse: a click places the caret, a drag (extend) selects. */
+    struct gfx_rect box = gfx_rect_make(100, 100, 110, 26);
+    rename_field_start(&e, buffer, sizeof buffer, "ab.txt", false);
+    look_edit_click(&e, box, box.x + box.w + 400, false);
+    CHECK(e.cursor == 6 && e.anchor == 6, "a click past the end: the caret at the end");
+    look_edit_click(&e, box, box.x - 50, true);
+    CHECK(e.cursor == 0 && e.anchor == 6, "dragged to the start: all selected");
+    look_edit_click(&e, box, box.x - 50, false);
+    CHECK(e.cursor == 0 && e.anchor == 0, "a plain click: no selection");
+    /* Renaming to and from 200-byte names (the old box stopped at 127). */
+    char long_file[FILE_PATH_MAX];
+    path_join(root, name200, long_file);
+    int h = file_open(long_file, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    CHECK(h >= 0, "made a file with a 200-byte name");
+    if (h >= 0)
+        handle_close(h);
+    char other200[201];
+    memcpy(other200, name200, sizeof other200);
+    other200[0] = 'm';
+    const char *problem = rename_in(root, name200, other200);
+    CHECK(problem == NULL && exists(root, other200, FILE_TYPE_FILE) &&
+          !exists(root, name200, FILE_TYPE_FILE), "renamed to another 200-byte name: %s",
+          problem != NULL ? problem : "");
+    char taken[FILE_PATH_MAX];
+    path_join(root, "Taken", taken);
+    CHECK(dir_create(taken) == 0, "made %s", taken);
+    CHECK(rename_in(root, other200, "Taken") != NULL, "an existing name is refused");
+    CHECK(rename_in(root, other200, "") == NULL && exists(root, other200, FILE_TYPE_FILE),
+          "an empty name changes nothing");
+    CHECK(rename_in(root, other200, "a:b") != NULL, "a name FAT can't keep is refused");
+}
+
+/* The icons' own rules, in `root`: names, the grid, drops. */
+static void selftest_basics(const char *root)
+{
+    char out[FILE_PATH_MAX], sub[FILE_PATH_MAX];
 
     /* New folder, New folder (2), (3); a file of the folder's name counts. */
     CHECK(create_new_item(root, true, out) == 0 && strcmp(path_name(out), "New folder") == 0,
@@ -1377,6 +1501,29 @@ int icons_selftest(void)
           "moving into the folder it is in: nothing to do");
     CHECK(drop_decide(one, 1, root, true, false, DROP_COPY | DROP_MOVE, why, sizeof why) ==
           DROP_COPY, "copying there is fine (\"- Copy\")");
+}
+
+/*
+ * `desktop --selftest`: what the icons do, without a screen, in
+ * /tmp/desktop-selftest-PID (removed at the end, also after failures):
+ * New folder / New text file naming with collisions, the grid's order,
+ * where a drop goes and what it does (fileops' rules, as the desktop
+ * asks them), a drop on the Trash (always a move; what is refused), and
+ * the rename box (200- and 255-byte names, the stem selected, Shift and
+ * mouse selection, renames on disk). With `only` "trash-rename", just
+ * the last two (src/proc/desktop_dnd_test.c runs that on its own too).
+ * Prints one line per failure; the exit code is the number of failed
+ * checks (capped at 100).
+ */
+int icons_selftest(const char *only)
+{
+    char root[FILE_PATH_MAX];
+    snprintf(root, sizeof root, "/tmp/desktop-selftest-%lld", (long long)getpid());
+    CHECK(dir_create(root) == 0, "made %s", root);
+    if (only == NULL)
+        selftest_basics(root);
+    selftest_trash_drop(root);
+    selftest_rename_box(root);
 
     /* Cleaning up, whatever happened. */
     struct op_report r;

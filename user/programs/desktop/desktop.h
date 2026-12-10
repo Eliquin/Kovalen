@@ -411,8 +411,10 @@ void     icons_drag_leave(void);
 void     icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y,
                     uint32_t action);
 void     icons_drag_done(bool dropped, uint32_t action);
-/* `desktop --selftest`: the icons' rules in a folder of /tmp. */
-int      icons_selftest(void);
+/* `desktop --selftest [trash-rename]`: the icons' rules in a folder of
+ * /tmp (`only` NULL: all of them; "trash-rename": a drop on the Trash and
+ * the rename box). */
+int      icons_selftest(const char *only);
 
 /* --------------------------------------------------------- the screen -- */
 

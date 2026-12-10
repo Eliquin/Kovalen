@@ -141,7 +141,8 @@ int32_t  look_button_width(const char *label);
  * caret shows. `placeholder` (may be NULL) is shown grey when empty.
  * look_field_offset() answers the opposite question: the byte offset of
  * the character edge nearest to pixel x (for a click) - it scrolls the
- * same way, so a click always lands where the text was drawn.
+ * same way, so a click always lands where the text was drawn. What the
+ * keys do to such a field is in look/edit.h.
  */
 void   look_field(struct gfx_surface *s, struct gfx_rect r, const char *text, size_t length,
                   size_t cursor, size_t anchor, const char *placeholder, unsigned flags);

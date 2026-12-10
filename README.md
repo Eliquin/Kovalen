@@ -111,7 +111,8 @@ understand all of it.
   view, sortable columns; **drag and drop** of files and folders to and
   from other Files windows and the desktop (onto the list, a folder or a
   place in the sidebar: moved on the same drive, copied to another, Ctrl
-  copies, Shift moves, as in Windows); cut / copy / paste / rename with progress and
+  copies, Shift moves, as in Windows; onto the sidebar's Trash: moved to
+  the Trash, as Delete does); cut / copy / paste / rename with progress and
   Esc to cancel (a copy is counted first: it shows how much is done, and
   one that can't fit is refused before it writes anything); a real
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
@@ -633,7 +634,9 @@ understand all of it.
   (programs and pictures), links, and Shut down / Restart / Exit to
   console; **files on the desktop**: your `~/Desktop` folder as icons on
   the wallpaper, in both layouts (select, rubber band, double-click to
-  open, F2 renames in place, Delete to the Trash, Ctrl+C / X / V; the
+  open, F2 renames in place - names up to 255 bytes, the name without its
+  extension selected, Shift or the mouse to select -, Delete to the
+  Trash, Ctrl+C / X / V; the
   wallpaper's menu makes a New folder or New text file), and **drag and
   drop** between the desktop and Files - copy or move as Windows decides
   it, a "+ Copy" / "Move" badge under the pointer, Esc to cancel; glass **window frames** with minimize, maximize
@@ -835,7 +838,7 @@ Read the files in the order the computer runs them:
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
-| 88 | `user/look/look.h`, `look.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic |
+| 88 | `user/look/look.h`, `look.c`, `edit.h`, `edit.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic; the one-line field's editing (UTF-8 caret, selection, clipboard) on a buffer the caller owns |
 | 89 | `src/drivers/net/netdev.h`, `netdev.c` | **Network cards:** what every driver provides; one thread for all receiving, woken by interrupts but never trusting them; noticing a pulled cable |
 | 90 | `src/drivers/net/e1000.c` | **A network driver:** descriptor rings and the DD bit, HEAD and TAIL, the EEPROM, link status |
 | 91 | `src/drivers/net/rtl8168.c` | The same idea with an OWN bit; one PCI id, dozens of chip versions; a driver written for hardware it was never tested on, so it gives up instead of guessing |
@@ -1028,7 +1031,8 @@ scroll back; `exit` closes the tab. In Files, double-click a text file to open i
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
 with: Image Viewer or Paint); a song (MP3, FLAC, WAV) opens in Music.
 Delete moves to the Trash (restore from there with right-click,
-Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an
+Restore), and so does dragging items onto the Trash in the sidebar;
+Shift+Delete deletes for good after asking. Ctrl+D stars an
 item (Starred; a starred folder also gets a place in the sidebar),
 Ctrl+F searches the folder, Ctrl+1 / Ctrl+2 switch between the list and
 the icons, and hovering a drive shows its free space. Right-click (or the

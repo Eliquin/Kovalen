@@ -8,7 +8,9 @@
  *                          "New text file (2).txt" with collisions and
  *                          gaps, the grid's order, and what a drop does
  *                          (same volume moves, Ctrl copies, Shift moves,
- *                          a folder never into itself or where it is);
+ *                          a folder never into itself or where it is),
+ *                          a drop on the Trash and the rename box (also
+ *                          alone: `desktop --selftest trash-rename`);
  *   a real desktop, with this test's pointer and keyboard -
  *     wmtest dnd-target    a window filling the screen that takes drops;
  *     wmtest dnd-source    a small window on it that drags two paths four
@@ -111,6 +113,25 @@ KTEST(desktop_icons_selftest_passes)
 {
     struct process *p = start("desktop", "--selftest");
     KCHECK(p != NULL);
+    KCHECK_EQ(finish(p, 60000), 0);
+    KCHECK(!folder_has_prefix("/tmp", "desktop-selftest-"));
+}
+
+/*
+ * A drop on the Trash, and the rename box (K262, K264). The only Trash a
+ * drag can reach is Files' sidebar place, whose place on the screen this
+ * test can't know (Files lays its window out itself), so the decisions
+ * are checked without a pointer: `desktop --selftest trash-rename` -
+ * always a move to the Trash, Ctrl or not; refused for the Trash itself,
+ * what is in it, volumes and read-only volumes, in Delete's words; then
+ * the in-place rename's field with 200- and 255-byte names, the stem
+ * selected, Shift and mouse selection, and renames on disk.
+ */
+KTEST(desktop_trash_drop_and_rename_box_rules_hold)
+{
+    const char *argv[] = { "desktop", "--selftest", "trash-rename" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", argv, 3, NULL, &p), 0);
     KCHECK_EQ(finish(p, 60000), 0);
     KCHECK(!folder_has_prefix("/tmp", "desktop-selftest-"));
 }

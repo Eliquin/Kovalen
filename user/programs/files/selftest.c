@@ -1008,6 +1008,96 @@ static void test_trash(void)
     delete_tree(trash, &r, NULL);
 }
 
+/* ----------------------------------------------- drops on the Trash -- */
+
+/*
+ * A drop on the sidebar's Trash place (trash_drop_decide, as Files asks
+ * it): always a move to the Trash - the function takes no keys, so Ctrl
+ * and Shift can't change it - done with trash_put as Delete does. Refused
+ * in Delete's words: volumes, the Trash itself, a folder holding it, what
+ * is in it already, a read-only volume, a source that is gone, a source
+ * that allows no move; one refused item refuses the whole drop.
+ */
+static void test_trash_drops(void)
+{
+    const uint32_t both = DROP_COPY | DROP_MOVE;
+    char trash[FILE_PATH_MAX], files[FILE_PATH_MAX], why[REPORT_LINE_MAX];
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX], gone[FILE_PATH_MAX], top[FILE_PATH_MAX];
+    strlcpy(trash, at(".Trash-drop"), sizeof trash);
+    strlcpy(a, at("td/a.txt"), sizeof a);
+    strlcpy(b, at("td/b"), sizeof b);
+    strlcpy(gone, at("td/gone.txt"), sizeof gone);
+    strlcpy(top, root, sizeof top);
+    CHECK(dir_create(at("td")) == 0 && write_file(a, "a", 1) == 0 && dir_create(b) == 0,
+          "made the Trash drop's files");
+    const char *two[] = { a, b };
+
+    /* Taken: a move, whatever the source allows besides. */
+    CHECK(trash_drop_decide(two, 2, trash, both, why, sizeof why) == DROP_MOVE, "%s", why);
+    CHECK(trash_drop_decide(two, 2, trash, DROP_MOVE, NULL, 0) == DROP_MOVE, "move only");
+    CHECK(trash_drop_problem(two, 2, trash, both, why, sizeof why) == NULL, "%s", why);
+
+    /* Refused, each with its reason. */
+    CHECK(trash_drop_decide(two, 2, trash, DROP_COPY, why, sizeof why) == 0 &&
+          strstr(why, "can't be moved from where they are") != NULL,
+          "the source allows no move: %s", why);
+    CHECK(trash_drop_decide(two, 0, trash, both, why, sizeof why) == 0 && why[0] != '\0',
+          "nothing dropped");
+    CHECK(trash_drop_decide(two, 2, "", both, why, sizeof why) == 0 &&
+          strstr(why, "no Trash") != NULL, "no home, no Trash: %s", why);
+    const char *volume[] = { "/tmp" };
+    CHECK(trash_drop_decide(volume, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "volumes") != NULL, "a volume: %s", why);
+    const char *slash[] = { "/" };
+    CHECK(trash_drop_decide(slash, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "volumes") != NULL, "the root: %s", why);
+    const char *itself[] = { trash };
+    CHECK(trash_drop_decide(itself, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "is the Trash itself") != NULL, "the Trash itself: %s", why);
+    const char *holder[] = { top };
+    CHECK(trash_drop_decide(holder, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "holds it") != NULL, "a folder holding the Trash: %s", why);
+    const char *missing[] = { gone };
+    CHECK(trash_drop_decide(missing, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "Couldn't find") != NULL, "a missing source: %s", why);
+    struct fs_info fs;
+    if (fs_info("/bin", &fs) == 0 && fs.read_only && exists("/bin/files")) {
+        const char *read_only[] = { "/bin/files" };
+        CHECK(trash_drop_decide(read_only, 1, trash, both, why, sizeof why) == 0 &&
+              strstr(why, "read-only") != NULL, "a read-only volume: %s", why);
+        const char *mixed[] = { a, "/bin/files" };
+        CHECK(trash_drop_decide(mixed, 2, trash, both, why, sizeof why) == 0,
+              "one refused item refuses the whole drop");
+    }
+
+    /* Done as Delete does it: trash_put, each noted where it came from. */
+    struct op_report r;
+    report_init(&r);
+    CHECK(trash_put(trash, a, NULL, 0, &r, NULL) == 0 &&
+          trash_put(trash, b, NULL, 0, &r, NULL) == 0, "moved to the Trash: '%s'", r.lines[0]);
+    CHECK(!exists(a) && !exists(b) && trash_count(trash) == 2, "both are in the Trash");
+    char origin[FILE_PATH_MAX] = "";
+    CHECK(trash_origin(trash, "a.txt", origin) == 0 && strcmp(origin, a) == 0,
+          "it knows where it came from: %s", origin);
+
+    /* What is in the Trash already can't be dropped on it again, and
+     * Delete's trash_put says so in the same words. */
+    char in_trash[FILE_PATH_MAX];
+    CHECK(trash_files_folder(trash, files) == 0 && path_join(files, "a.txt", in_trash) == 0,
+          "the trashed file's path");
+    const char *again[] = { in_trash };
+    CHECK(trash_drop_decide(again, 1, trash, both, why, sizeof why) == 0 &&
+          strstr(why, "in the Trash already") != NULL, "already in the Trash: %s", why);
+    report_init(&r);
+    CHECK(trash_put(trash, in_trash, NULL, 0, &r, NULL) < 0 &&
+          report_mentions(&r, "in the Trash already") && exists(in_trash),
+          "trash_put refuses it the same way: '%s'", r.lines[0]);
+
+    report_init(&r);
+    delete_tree(trash, &r, NULL);
+    delete_tree(at("td"), &r, NULL);
+}
+
 /* ------------------------------------------------------------ the log -- */
 
 static size_t count_lines(const char *path, const char *containing, char *first,
@@ -1340,6 +1430,7 @@ int files_selftest(void)
         test_many();
         test_virtual();
         test_trash();
+        test_trash_drops();
         test_log();
         test_links(NULL);
         test_drops();

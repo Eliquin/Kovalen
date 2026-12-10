@@ -1753,6 +1753,8 @@ static const char *trash_problem(void)
     return NULL;
 }
 
+static void trash_delete_paths(void);
+
 static void trash_selected(void)
 {
     if (ui.selected == 0)
@@ -1774,6 +1776,13 @@ static void trash_selected(void)
         forget_delete();
         return;
     }
+    trash_delete_paths();
+}
+
+/* Move delete_paths to the Trash now and say how it went: Delete's work,
+ * and a drop on the Trash's (checked by the caller). */
+static void trash_delete_paths(void)
+{
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
@@ -2032,6 +2041,8 @@ static bool pending_paste;
 static char transfer_dest[FILE_PATH_MAX];
 static bool transfer_from_clipboard;
 static bool pending_drop;
+/* A drop on the Trash place: delete_paths go to the Trash (run_pending). */
+static bool pending_trash_drop;
 
 /*
  * Before a copy: is there room for it? The sources are counted first
@@ -2220,6 +2231,11 @@ static void run_pending(void)
         pending_drop = false;
         run_transfer();
     }
+    if (pending_trash_drop && !dialog_open()) {
+        pending_trash_drop = false;
+        if (delete_paths != NULL && pending_work == PENDING_NONE)
+            trash_delete_paths();
+    }
 }
 
 /* ------------------------------------------------------ DRAG AND DROP -- */
@@ -2236,11 +2252,15 @@ static void run_pending(void)
  *
  * As a TARGET, a drop goes into: a folder's row or icon; a place in the
  * sidebar (Home, Desktop, a starred folder, a drive); anywhere else on
- * the list, the folder shown. Not into the Trash, Recent, Starred or the
- * Computer page. While a drag is over the window, that folder is
- * outlined and the status bar says what a drop would do (or why not).
- * The copy or move itself is a paste's (run_transfer), run once the
- * event is handled.
+ * the list, the folder shown. Not into Recent, Starred or the Computer
+ * page, nor onto the Trash's list. While a drag is over the window, that
+ * folder is outlined and the status bar says what a drop would do (or
+ * why not). The copy or move itself is a paste's (run_transfer), run
+ * once the event is handled.
+ *
+ * The sidebar's Trash place takes a drop too: always "move to the
+ * Trash" (fileops' trash_drop_decide, whatever Ctrl and Shift say), done
+ * as Delete does it (trash_delete_paths) and refused in Delete's words.
  */
 #define DRAG_PIXELS 6
 
@@ -2310,11 +2330,20 @@ static void drag_done(const struct wm_drag_info *d)
 }
 
 /* Where a drop at (x, y) would go: 0 and the folder in `dest`, with the
- * thing to outline in *what; or -1 (nowhere). */
+ * thing to outline in *what; or -1 (nowhere). The Trash place gives the
+ * Trash folder (ui.trash): drop_on_trash says so. */
 static int drop_destination(int32_t x, int32_t y, char *dest, struct hit *what)
 {
     struct hit h = hit_test(x, y);
     what->kind = HIT_NONE;
+    if (h.kind == HIT_PLACE && h.index < ui.place_count &&
+        ui.places[h.index].kind == PLACE_TRASH) {
+        if (ui.trash[0] == '\0')
+            return -1;
+        strlcpy(dest, ui.trash, FILE_PATH_MAX);
+        *what = h;
+        return 0;
+    }
     if (h.kind == HIT_PLACE && h.index < ui.place_count) {
         const struct place *p = &ui.places[h.index];
         bool folder = p->kind == PLACE_HOME || p->kind == PLACE_DESKTOP ||
@@ -2345,6 +2374,12 @@ static int drop_destination(int32_t x, int32_t y, char *dest, struct hit *what)
         return 0;
     }
     return -1;
+}
+
+/* Is drop_destination's `dest` the Trash (its sidebar place)? */
+static bool drop_on_trash(const char *dest)
+{
+    return ui.trash[0] != '\0' && strcmp(dest, ui.trash) == 0;
 }
 
 static void set_drop_hit(struct hit h)
@@ -2379,15 +2414,23 @@ static void drag_over(const struct wm_drag_info *d, bool entering)
                strcmp(drop_cache.dest, dest) == 0) {
         action = drop_cache.action;
     } else {
-        action = drop_decide(d->paths, d->count, dest, (d->modifiers & MOD_CTRL) != 0,
-                             (d->modifiers & MOD_SHIFT) != 0, d->actions, why, sizeof why);
+        bool trash = drop_on_trash(dest);
+        if (trash)
+            action = trash_drop_decide(d->paths, d->count, ui.trash, d->actions, why,
+                                       sizeof why);
+        else
+            action = drop_decide(d->paths, d->count, dest, (d->modifiers & MOD_CTRL) != 0,
+                                 (d->modifiers & MOD_SHIFT) != 0, d->actions, why, sizeof why);
         drop_cache.id = d->id;
         drop_cache.modifiers = d->modifiers;
         drop_cache.action = action;
         strlcpy(drop_cache.dest, dest, sizeof drop_cache.dest);
         /* Say what a drop would do (once per folder, not per move). */
         char text[sizeof ui.status];
-        if (action != 0)
+        if (action != 0 && trash)
+            snprintf(text, sizeof text, "Move %lu item%s to the Trash", (unsigned long)d->count,
+                     d->count == 1 ? "" : "s");
+        else if (action != 0)
             snprintf(text, sizeof text, "%s %lu item%s to %s", action == DROP_MOVE ? "Move"
                      : "Copy", (unsigned long)d->count, d->count == 1 ? "" : "s",
                      path_name(dest)[0] != '\0' ? path_name(dest) : dest);
@@ -2409,6 +2452,29 @@ static void drag_leave(void)
     }
 }
 
+/* A drop on the Trash place: checked again now (things may have changed
+ * since the pointer came), then moved to the Trash once this event is
+ * handled (run_pending), as Delete moves the selection. */
+static void drop_on_the_trash(const struct wm_drag_info *d)
+{
+    char why[REPORT_LINE_MAX];
+    if (trash_drop_problem((const char *const *)d->paths, d->count, ui.trash, d->actions, why,
+                           sizeof why) != NULL) {
+        dialog_message("Move to Trash", why);
+        return;
+    }
+    forget_delete();
+    delete_paths = malloc(d->count * FILE_PATH_MAX);
+    if (delete_paths == NULL) {
+        set_status("Not enough memory for the drop.", true);
+        return;
+    }
+    for (size_t i = 0; i < d->count; i++)
+        strlcpy(delete_paths[i], d->paths[i], FILE_PATH_MAX);
+    delete_count = d->count;
+    pending_trash_drop = true;
+}
+
 /* The drop: copy the paths now (the event's are borrowed), do the work
  * once this event is handled (run_pending), with the checks of a paste. */
 static void drop(const struct wm_drag_info *d)
@@ -2420,6 +2486,10 @@ static void drop(const struct wm_drag_info *d)
         (d->action != DROP_COPY && d->action != DROP_MOVE) ||
         drop_destination(d->x, d->y, dest, &what) < 0)
         return;
+    if (drop_on_trash(dest)) {
+        drop_on_the_trash(d);
+        return;
+    }
     free(clip_paths);
     clip_count = 0;
     clip_paths = malloc(d->count * FILE_PATH_MAX);

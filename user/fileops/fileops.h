@@ -340,6 +340,10 @@ int  trash_prepare(const char *trash);
  * kept unless everything got there). */
 int  trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
                struct op_report *r, struct op_context *ctx);
+/* Why trash_put refuses `path` before trying (NULL: it doesn't): it is
+ * the Trash or holds it, or it is in the Trash already. The sentence goes
+ * to `buffer`. */
+const char *trash_put_problem(const char *trash, const char *path, char *buffer, size_t size);
 /* Where `name` (in the Trash's files folder) came from. */
 int  trash_origin(const char *trash, const char *name, char *out);
 /* Put `name` back where it came from (making its folder again if it is
@@ -404,6 +408,21 @@ const char *drop_problem(const char *const *paths, size_t count, const char *des
  * `why` when given). The first path's volume decides "same volume". */
 uint32_t drop_decide(const char *const *paths, size_t count, const char *dest, bool ctrl,
                      bool shift, uint32_t allowed, char *why, size_t why_size);
+
+/*
+ * A drop on the Trash (Files' sidebar place): always "move to the Trash"
+ * (trash_put, as Delete does), whatever Ctrl and Shift say. Refused, with
+ * the sentences Delete gives: a volume (the folders right under /), the
+ * Trash itself or anything in it, an item on a read-only volume (or in a
+ * folder that can't be changed), a source that is gone, and a source
+ * that doesn't allow moving. One refused item refuses the whole drop.
+ * `trash` is the Trash folder (trash_folder; "" when there is none).
+ * trash_drop_decide: DROP_MOVE, or 0 with the reason in `why`.
+ */
+const char *trash_drop_problem(const char *const *paths, size_t count, const char *trash,
+                               uint32_t allowed, char *buffer, size_t size);
+uint32_t trash_drop_decide(const char *const *paths, size_t count, const char *trash,
+                           uint32_t allowed, char *why, size_t why_size);
 
 /* What opens a file (not a folder): the program, written to `out`
  * (FILE_PATH_MAX): the file itself when it is a program (in /bin, or it

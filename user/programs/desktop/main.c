@@ -977,9 +977,14 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--stats") == 0) {
             stats = true;
         } else if (strcmp(argv[i], "--selftest") == 0 && argc == 2) {
-            /* The icons' rules (names, the grid, drops) in /tmp, without
-             * a screen: for src/proc/desktop_dnd_test.c. */
-            return icons_selftest();
+            /* The icons' rules (names, the grid, drops, the Trash, the
+             * rename box) in /tmp, without a screen: for
+             * src/proc/desktop_dnd_test.c. */
+            return icons_selftest(NULL);
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "trash-rename") == 0) {
+            /* Just a drop on the Trash and the rename box. */
+            return icons_selftest(argv[2]);
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -997,7 +1002,9 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --selftest  check the desktop icons' rules in /tmp\n"
+                   "       desktop --selftest [trash-rename]\n"
+                   "                         check the desktop icons' rules in /tmp (or only\n"
+                   "                         a drop on the Trash and the rename box)\n"
                    "       desktop --run-startup [--measure MS]\n"
                    "                         start the startup apps now (and measure their\n"
                    "                         impact over MS milliseconds), then exit\n");

@@ -24,6 +24,11 @@
  * the folder they are already in (nothing would happen), and a source
  * that is gone. One refused item refuses the whole drop, so a drop never
  * does half of what the pointer showed.
+ *
+ * ON THE TRASH (trash_drop_decide): always a move to the Trash, Ctrl or
+ * Shift or not - trash_put, as Delete does it. Refused, in Delete's
+ * words: volumes, the Trash itself and what is in it already, items a
+ * read-only volume (or a folder that can't be changed) can't give away.
  */
 #include "fileops/fileops.h"
 
@@ -102,6 +107,66 @@ uint32_t drop_decide(const char *const *paths, size_t count, const char *dest, b
     if (drop_problem(paths, count, dest, action, why, why_size) != NULL)
         return 0;
     return action;
+}
+
+/* ------------------------------------------------ a drop on the Trash -- */
+
+const char *trash_drop_problem(const char *const *paths, size_t count, const char *trash,
+                               uint32_t allowed, char *buffer, size_t size)
+{
+    if (count == 0) {
+        strlcpy(buffer, "There is nothing to drop.", size);
+        return buffer;
+    }
+    if (trash == NULL || trash[0] == '\0') {
+        strlcpy(buffer, "You have no home folder, so there is no Trash.", size);
+        return buffer;
+    }
+    /* Item by item, Delete's checks in Delete's words: Files' (volumes,
+     * a folder that can't be changed), then trash_put's own. */
+    for (size_t i = 0; i < count; i++) {
+        const char *path = paths[i];
+        if (path_is_root(path) || path_is_top_level(path)) {
+            strlcpy(buffer, "The folders right under / are volumes: they can't be moved to "
+                    "the Trash.", size);
+            return buffer;
+        }
+        if (trash_put_problem(trash, path, buffer, size) != NULL)
+            return buffer;
+        struct file_info info;
+        int err = file_lstat(path, &info);
+        if (err < 0) {
+            snprintf(buffer, size, "Couldn't find %s: %s.", path, error_name(err));
+            return buffer;
+        }
+        char parent[FILE_PATH_MAX];
+        path_parent(path, parent);
+        const char *problem = folder_write_problem(parent);
+        if (problem != NULL) {
+            strlcpy(buffer, problem, size);
+            return buffer;
+        }
+    }
+    /* Everything could go; the source must let it be moved away. */
+    if (!(allowed & DROP_MOVE)) {
+        strlcpy(buffer, "These items can't be moved from where they are.", size);
+        return buffer;
+    }
+    return NULL;
+}
+
+uint32_t trash_drop_decide(const char *const *paths, size_t count, const char *trash,
+                           uint32_t allowed, char *why, size_t why_size)
+{
+    char scratch[REPORT_LINE_MAX];
+    if (why == NULL || why_size == 0) {
+        why = scratch;
+        why_size = sizeof scratch;
+    }
+    why[0] = '\0';
+    /* Always a move to the Trash: Ctrl and Shift don't change it. */
+    return trash_drop_problem(paths, count, trash, allowed, why, why_size) != NULL ? 0
+                                                                                   : DROP_MOVE;
 }
 
 bool is_program_file(const char *path)

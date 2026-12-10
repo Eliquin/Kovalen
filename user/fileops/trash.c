@@ -148,6 +148,17 @@ static int write_text(const char *path, const char *text)
     return err;
 }
 
+const char *trash_put_problem(const char *trash, const char *path, char *buffer, size_t size)
+{
+    if (path_is_within(trash, path))
+        snprintf(buffer, size, "%s is the Trash itself, or holds it.", path);
+    else if (path_is_within(path, trash))
+        snprintf(buffer, size, "%s is in the Trash already.", path);
+    else
+        return NULL;
+    return buffer;
+}
+
 int trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
               struct op_report *r, struct op_context *ctx)
 {
@@ -157,9 +168,8 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
         report_failure(r, "make the Trash folder", trash, err);
         return err;
     }
-    if (path_is_within(path, trash) || path_is_within(trash, path)) {
-        char line[REPORT_LINE_MAX];
-        snprintf(line, sizeof line, "%s is the Trash itself, or holds it.", path);
+    char line[REPORT_LINE_MAX];
+    if (trash_put_problem(trash, path, line, sizeof line) != NULL) {
         r->failures++;
         report_note(r, line);
         return -EINVAL;
