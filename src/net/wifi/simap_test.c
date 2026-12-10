@@ -1474,6 +1474,66 @@ KTEST_WITH_NETK(wifi_sim_ap_saved_networks_priority_and_auto_join)
     cred_set_current(old);
 }
 
+/* K151: the radio switch is a system-wide setting, kept in the same
+ * root-only file. Switched off, then a restart (the card goes, everything
+ * the station remembered is dropped, the card comes back and the file is
+ * read again, as at boot): the radio comes back off and joins nothing,
+ * though a saved network that is joined by itself is in range. */
+KTEST_WITH_NETK(wifi_sim_ap_radio_off_is_kept_across_a_restart)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    KCHECK(WAIT_UNTIL(store_has_a_network(), 8000));
+
+    /* Off: written down (the radio is off, the file still is). */
+    KCHECK_EQ(wifi_enable(false), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_OFF, 3000));
+    KCHECK(WAIT_UNTIL(store_contains("\nradio off\n"), 8000));
+
+    /* The restart. */
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    wifi_set_store_path(SIM_STORE);             /* forget all; read the file again */
+    unsigned assocs = sim.assoc_rx, auths = sim.auth_rx;
+    KCHECK(sim_attach(false));
+    struct net_wifi_known known[4];
+    KCHECK(WAIT_UNTIL(wifi_known(known, 4) == 1, 8000));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_OFF, 3000));
+    thread_sleep_ms(2500);                      /* an auto-join would have begun */
+    KCHECK_EQ(status_now().state, NET_WIFI_OFF);
+    KCHECK_EQ(sim.auth_rx, auths);
+    KCHECK_EQ(sim.assoc_rx, assocs);
+    KCHECK_EQ(wifi_scan(), -ENETDOWN);
+
+    /* On again: kept too (the line goes), and the saved network is joined. */
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED &&
+                      strcmp(status_now().ssid, "Kovalen-Test") == 0, 8000));
+    KCHECK(WAIT_UNTIL(!store_contains("\nradio off\n"), 8000));
+    KCHECK(store_has_a_network());
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
+    KCHECK_EQ(info.mode & 077, 0);
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), 0);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
 /*
  * Under load (K170: the Legion lost its AP while httpd served a phone):
  * a burst of CCMP frames bigger than the station's ring, at every poll.

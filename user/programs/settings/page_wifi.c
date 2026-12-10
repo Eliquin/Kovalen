@@ -19,7 +19,8 @@
  * WHAT IT CHANGES
  *   the radio         NET_WIFI_ENABLE: off is Kovalen's "airplane mode"
  *                     for Wi-Fi (the card stops sending; wired networking
- *                     is not affected)
+ *                     is not affected); remembered from one start to
+ *                     the next, for everyone (the kernel keeps it)
  *   Scan              NET_WIFI_SCAN: the results come in over a few
  *                     seconds; a spinner turns meanwhile
  *   Connect           NET_WIFI_CONNECT, with the password typed into a
