@@ -12,6 +12,10 @@
  *   settings --uninstall-app NAME [--delete-data]
  *                         the Apps page's Uninstall without a window, as
  *                         root (the kernel tests; page_apps.c)
+ *   settings --install-app FILE.kapp [--no-window]
+ *                         the install window of its own (Files' Install;
+ *                         page_install.c); --no-window: the same as root,
+ *                         without a window (the kernel tests)
  *
  * THE WINDOW
  *   +-------------+--------------------------------------+
@@ -1211,6 +1215,8 @@ int main(int argc, char **argv)
         return selftest_run();
     if (argc >= 2 && strcmp(argv[1], "--uninstall-app") == 0)
         return apps_uninstall_cli(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "--install-app") == 0)
+        return install_app_main(argc, argv);
     int wanted = -1;
     if (argc == 2) {
         for (int i = 0; i < PAGE_COUNT; i++)

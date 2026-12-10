@@ -140,6 +140,7 @@ static int flip_byte(const char *path, uint64_t at)
     return err;
 }
 
+/* Leftovers of an install or uninstall (the records' folder is not one). */
 static int count_hidden(void)
 {
     struct vfs_file *dir;
@@ -148,7 +149,7 @@ static int count_hidden(void)
     struct file_entry e;
     int n = 0;
     while (vfs_readdir(dir, &e) == 1)
-        n += e.name[0] == '.';
+        n += e.name[0] == '.' && strcmp(e.name, APPS_RECORDS) != 0;
     vfs_close(dir);
     return n;
 }

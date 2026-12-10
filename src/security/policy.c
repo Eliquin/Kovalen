@@ -251,7 +251,7 @@ int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file 
          * writing to it denied already - what is hashed is what is mapped
          * (apps.c, THE HASH RULE). */
         if (err == 0 && verdict == TRUST_APP) {
-            char why[160];
+            char why[288];
             err = apps_check_image(file, why, sizeof why);
             if (err == -EUNTRUSTED)
                 log_refusal_why(real, file->fs, why);

@@ -42,6 +42,7 @@ static const char *const help_general =
     "  kondensar install FILE.kapp [--yes]  root: install or update it ('install')\n"
     "  kondensar uninstall NAME [--delete-data] [--yes]   root ('uninstall')\n"
     "  kondensar apps                       the installed apps ('apps')\n"
+    "  kondensar apps check NAME            every file of it that changed ('apps check')\n"
     "  kondensar pack FOLDER [FILE.kapp]    an app's folder into one file\n"
     "\n"
     "The format is told by the archive's content (by its name when creating:\n"

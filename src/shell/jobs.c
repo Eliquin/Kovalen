@@ -180,7 +180,7 @@ void cmd_run(const char *args)
         kprintf("run: there is no program '%s' ('programs' lists them)\n", words[0]);
         return;
     }
-    char why[160];
+    char why[288];
     if (err == -EUNTRUSTED && apps_refusal(words[0], why, sizeof why)) {
         kprintf("run: can't start '%s': %s\n", words[0], why);
         return;
@@ -281,7 +281,7 @@ static void run_kapp(const char *command, const char *args)
 
 void cmd_install(const char *args)   { run_kapp("install", args); }
 void cmd_uninstall(const char *args) { run_kapp("uninstall", args); }
-void cmd_apps(const char *args)      { (void)args; run_kapp("apps", ""); }
+void cmd_apps(const char *args)      { run_kapp("apps", args); }
 
 /* `search WORDS`: the Search app's own index and rules, printed. */
 void cmd_search(const char *args)

@@ -41,11 +41,14 @@
 #define JOB_TIMEOUT_MS   20000      /* a wrong password takes ~2 s; plenty */
 #define TRANSCRIPT_MAX   4096
 #define SECRET_MAX       (FIELD_MAX + 1)
+#define COMMAND_MAX      160        /* a command line, with its NUL */
+/* The longest line typed into the shell: a command or a secret. */
+#define TYPED_MAX        (COMMAND_MAX > SECRET_MAX ? COMMAND_MAX : SECRET_MAX)
 
 static struct {
     bool          busy;
     int           handle;           /* the terminal, or -1                 */
-    char          command[160];
+    char          command[COMMAND_MAX];
     bool          command_sent;
     char          current[SECRET_MAX], admin[SECRET_MAX], fresh[SECRET_MAX];
     bool          has_current, has_admin, has_fresh;
@@ -54,6 +57,7 @@ static struct {
     size_t        pending;          /* bytes of an unfinished escape code  */
     size_t        seen;             /* text before this has been answered  */
     uint64_t      deadline;
+    uint64_t      idle_ms;          /* shell_patience: the deadline moves   */
     shell_done_fn done;
     bool          in_done;          /* calling `done`: the text is valid   */
 } job = { .handle = -1 };
@@ -102,6 +106,9 @@ int shell_run(const char *command, const char *current, const char *admin, const
 {
     if (job.busy)
         return -EBUSY;
+    /* Never typed cut short: half a command is another command. */
+    if (strlen(command) >= sizeof job.command)
+        return -ENAMETOOLONG;
     int handle = terminal_open("/");
     if (handle < 0)
         return handle;
@@ -114,8 +121,23 @@ int shell_run(const char *command, const char *current, const char *admin, const
     keep(job.fresh, &job.has_fresh, fresh);
     job.length = job.pending = job.seen = 0;
     job.deadline = uptime_ms() + JOB_TIMEOUT_MS;
+    job.idle_ms = 0;
     job.done = done;
     return 0;
+}
+
+void shell_patience(uint64_t idle_ms)
+{
+    if (!job.busy)
+        return;
+    job.idle_ms = idle_ms;
+    job.deadline = uptime_ms() + idle_ms;
+}
+
+const char *shell_text_so_far(size_t *length)
+{
+    *length = job.busy ? job.length - job.pending : 0;
+    return job.text;
 }
 
 /* The job is over: close the terminal (its shell ends), wipe, report. */
@@ -146,10 +168,11 @@ const char *shell_output(size_t *length)
     return job.text;
 }
 
-/* Type a line into the shell, as if pasted. */
+/* Type a line into the shell, as if pasted. Sized for a command as well
+ * as a secret (a command once cut at a secret's length lost its end). */
 static bool type_line(const char *text)
 {
-    char line[SECRET_MAX + 2];
+    char line[TYPED_MAX + 1];
     size_t n = strlcpy(line, text, sizeof line - 1);
     if (n > sizeof line - 2)
         n = sizeof line - 2;
@@ -200,6 +223,8 @@ void shell_poll(void)
         size_t cleaned = transcript_clean(job.text + before, job.length + (size_t)n - before,
                                           &job.pending);
         job.length = before + cleaned;
+        if (job.idle_ms > 0)
+            job.deadline = uptime_ms() + job.idle_ms;   /* it is still working */
     }
     if (uptime_ms() >= job.deadline) {
         finish(false, "The shell did not answer in time.");

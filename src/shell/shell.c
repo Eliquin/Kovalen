@@ -521,7 +521,7 @@ static const struct command commands[] = {
     { "uninstall", cmd_uninstall, CAT_PROGRAMS, ROOT,
       "remove an installed app, keeping its data: 'uninstall hello-window'", NULL },
     { "apps",     cmd_apps,     CAT_PROGRAMS, 0,
-      "the installed apps (in /InstalledApps; 'run NAME' starts one)", NULL },
+      "the installed apps ('run NAME' starts one); 'apps check NAME': what changed", NULL },
     { "jobs",     cmd_jobs,     CAT_PROGRAMS, 0,
       "list programs running in the background", NULL },
     { "ps",       cmd_ps,       CAT_PROGRAMS, 0,

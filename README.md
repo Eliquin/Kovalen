@@ -1500,14 +1500,17 @@ one, or `cd FOLDER && zip -r ../NAME.kapp .` on another machine).
 install /disk/hello-window.kapp           shows the app, asks, installs
 install hello-window-2.kapp --yes         the same name again: an update
 apps                                      what is installed (anyone)
+apps check hello-window                   what changed in it since (anyone)
 run hello-window                          start it (or from the Start menu)
 uninstall hello-window                    the app goes; ~/AppData stays
 uninstall hello-window --delete-data      ... and everyone's AppData too
 ```
 
-In Files, right-click a `.kapp`: *Install* opens a Terminal that runs
-`sudo install "FILE"`, so you see what the package holds and type root's
-password there. The package is judged whole before anything is unpacked
+In Files, right-click a `.kapp`: *Install* opens Settings' install
+window - the app's name, version, title, description and size, and the
+version it replaces - where you type root's password and watch it
+install (any file name works, quotes and all: the path never goes
+through a shell line). The package is judged whole before anything is unpacked
 (names, links, sizes, a zip bomb, `app.conf`); it is unpacked into a
 hidden folder in `/InstalledApps`, its files become root's and read-only,
 **a hash of the whole folder** goes into the list of installed apps (in
@@ -1520,7 +1523,8 @@ each file's and folder's change count (ext4's `i_version`) - the next
 start of an unchanged app checks the counts instead of reading it all
 again, while the stick stays attached. A changed or added file - also
 one changed through a link or another path, or with the stick in another
-computer - and it is refused: "install it again". Programs still never run from homes or USB
+computer - and it is refused: "install it again"; `apps check NAME`
+lists every changed, missing and added file. Programs still never run from homes or USB
 sticks. Apps keep their data in `~/AppData/NAME`. Without the kept-files
 partition, `install` says so and points to *Keep your files on this
 stick*. `apps/hello-window` is a sample app (`make kapps` packs it into

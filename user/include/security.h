@@ -49,6 +49,8 @@ static inline int security_app_remove(const char *name)
 { return (int)syscall2(SYS_SECURITY, SECURITY_APP_REMOVE, name); }
 static inline long security_apps(struct security_app *out, size_t max)
 { return (long)syscall3(SYS_SECURITY, SECURITY_APP_LIST, out, max); }
+static inline long security_app_check(const char *name, char *out, size_t size)
+{ return (long)syscall4(SYS_SECURITY, SECURITY_APP_CHECK, name, out, size); }
 /* The protected service only (user/programs/securityk.c). */
 static inline long security_service_wait(struct security_request *out, uint64_t timeout_ms)
 { return (long)syscall3(SYS_SECURITY, SECURITY_SERVICE_WAIT, out, timeout_ms); }

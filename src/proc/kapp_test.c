@@ -103,12 +103,27 @@ static void data_folder(char *out)
     out[n] = '\0';
 }
 
-/* Entries in the apps' folder (hidden ones too): nothing half-installed. */
+/* Entries in the apps' folder (hidden ones too): nothing half-installed.
+ * The records' folder (apps.c, THE RECORD) is not an app. */
 static int entries(void)
 {
     struct vfs_file *dir;
     if (vfs_open(APPS, FILE_READ | FILE_DIRECTORY, &dir) < 0)
         return -1;
+    struct file_entry e;
+    int n = 0;
+    while (vfs_readdir(dir, &e) == 1)
+        n += strcmp(e.name, APPS_RECORDS) != 0;
+    vfs_close(dir);
+    return n;
+}
+
+/* The records kept (APPS_RECORDS): one per installed app. */
+static int records(void)
+{
+    struct vfs_file *dir;
+    if (vfs_open(APPS "/" APPS_RECORDS, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return 0;
     struct file_entry e;
     int n = 0;
     while (vfs_readdir(dir, &e) == 1)
@@ -241,6 +256,131 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
 }
 
 /*
+ * `apps check NAME` (debt K226): an installed app changed behind the
+ * system's back - one file changed, one deleted, one added - is refused,
+ * the refusal points at `apps check`, and that lists all three (the
+ * kernel's SECURITY_APP_CHECK lines and Kondensar's words for them), not
+ * just the first difference. A record that is not the installed manifest
+ * any more is not believed: then only "changed, can't tell which". Each
+ * install keeps one record; an uninstall takes it away.
+ */
+KTEST(apps_check_lists_every_changed_missing_and_added_file)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/names.txt", &info) < 0) {
+        kprintf("(no packages on a host-made disk: nothing to test)\n");
+        return;
+    }
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+    static char lines[4096];
+
+    /* Nothing installed: said so. */
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps", "check", "hello-window"), 7);
+    KCHECK(said("no app called 'hello-window'"));
+    KCHECK_EQ(apps_check_files("hello-window", lines, sizeof lines), -ENOENT);
+
+    /* Installed: its record is kept, and it is exactly as installed. */
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp", "--yes"), 0);
+    KCHECK_EQ(records(), 1);
+    KCHECK_EQ(vfs_stat(APPS "/" APPS_RECORDS "/hello-window", &info), 0);
+    KCHECK(info.uid == UID_ROOT && (info.mode & 0777) == 0444);
+    KCHECK_EQ(apps_check_files("hello-window", lines, sizeof lines), 0);
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps", "check", "hello-window"), 0);
+    KCHECK(said("exactly as it was installed"));
+
+    /* One file changed, one deleted, one added - behind its back. */
+    struct vfs_file *f = NULL;
+    KCHECK_EQ(vfs_open(APPS "/hello-window/message.txt", FILE_WRITE, &f), 0);
+    if (f != NULL) {
+        vfs_write(f, "J", 1);
+        vfs_close(f);
+    }
+    KCHECK_EQ(vfs_unlink(APPS "/hello-window/data/message.txt"), 0);
+    f = NULL;
+    KCHECK_EQ(vfs_open(APPS "/hello-window/extra.txt", FILE_WRITE | FILE_CREATE, &f), 0);
+    if (f != NULL) {
+        vfs_write(f, "x", 1);
+        vfs_close(f);
+    }
+    vfs_chmod(APPS "/hello-window/extra.txt", 0444);
+
+    /* Refused, and the refusal says where to look. */
+    KCHECK_EQ(RUN(CRED_USER, "hello-window", "--selftest"), -EUNTRUSTED);
+    static char why[288];
+    KCHECK(apps_refusal("hello-window", why, sizeof why));
+    KCHECK(strstr(why, "install it again") != NULL);
+    KCHECK(strstr(why, "'apps check hello-window'") != NULL);
+
+    /* The kernel's answer: all three, in path order. */
+    KCHECK_EQ(apps_check_files("hello-window", lines, sizeof lines), 3);
+    KCHECK(strcmp(lines, "missing\tdata/message.txt\nadded\textra.txt\n"
+                         "changed\tmessage.txt\n") == 0);
+    if (strcmp(lines, "missing\tdata/message.txt\nadded\textra.txt\nchanged\tmessage.txt\n"))
+        kprintf("apps_check_files said:\n%s\n", lines);
+    /* Counted even when they don't fit; only whole lines kept. */
+    static char small[30];
+    KCHECK_EQ(apps_check_files("hello-window", small, sizeof small), 3);
+    KCHECK(strcmp(small, "missing\tdata/message.txt\n") == 0);
+
+    /* Kondensar's words, as anyone. */
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps", "check", "hello-window"), 8);
+    KCHECK(said("3 differences"));
+    KCHECK(said("changed: message.txt") && said("missing: data/message.txt") &&
+           said("added:   extra.txt"));
+    KCHECK(said("install it again") && said("install FILE.kapp"));
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps"), 0);
+    KCHECK(said("[changed: install it again]") && said("apps check hello-window"));
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps", "check"), 2);
+
+    /* A record that is not the installed manifest is not believed. */
+    f = NULL;
+    KCHECK_EQ(vfs_open(APPS "/" APPS_RECORDS "/hello-window", FILE_WRITE | FILE_APPEND, &f), 0);
+    if (f != NULL) {
+        vfs_write(f, "d\tzzz\n", 6);
+        vfs_close(f);
+    }
+    KCHECK_EQ(apps_check_files("hello-window", lines, sizeof lines), 1);
+    KCHECK(strcmp(lines, "unknown\t.\n") == 0);
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps", "check", "hello-window"), 8);
+    KCHECK(said("which file can't be told"));
+
+    /* Installed again: as installed, with a new record; then gone. */
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp", "--yes"), 0);
+    KCHECK_EQ(apps_check_files("hello-window", lines, sizeof lines), 0);
+    KCHECK_RUN(RUN(CRED_USER, "hello-window", "--selftest"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "hello-window", "--delete-data",
+                   "--yes"), 0);   /* its start count too: tests that follow count from 1 */
+    KCHECK_EQ(records(), 0);
+    KCHECK_EQ(entries(), 0);
+
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}
+
+/*
  * Settings > Apps (user/programs/settings/page_apps.c) uninstalls the way
  * its Uninstall button does: `settings --uninstall-app NAME` builds the
  * page's command, types it into a hidden shell of its own (a terminal,
@@ -345,6 +485,161 @@ KTEST(apps_uninstall_as_settings_apps_page_does)
         security_store_attach(saved_fs, saved_mount, saved_folder);
     else
         security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}
+
+/* Copy a package to `to` (any name). */
+static bool copy_package(const char *from, const char *to)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(from, 64u << 20, &data, &size) < 0)
+        return false;
+    struct vfs_file *f = NULL;
+    bool ok = vfs_open(to, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0 &&
+              vfs_write(f, data, size) == (long)size;
+    if (f != NULL)
+        vfs_close(f);
+    kfree(data);
+    return ok;
+}
+
+/* Files left in /tmp by the install window (its path files). */
+static int path_files_left(void)
+{
+    struct vfs_file *dir;
+    if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return -1;
+    struct file_entry e;
+    int n = 0;
+    while (vfs_readdir(dir, &e) == 1)
+        n += strncmp(e.name, "settings-install-", 17) == 0;
+    vfs_close(dir);
+    return n;
+}
+
+/*
+ * The install window (debt K228; `settings --install-app FILE`, which
+ * Files' Install opens): a package whose path holds a double quote, a
+ * semicolon, a tab, a newline and a control character installs - the
+ * path goes to the installer in a file, never through the shell line
+ * (Terminal's `sudo install "FILE"` could not take it). Without a window
+ * (--no-window, as root: nobody to ask a password of) it does what the
+ * window does - the same path file, hidden shell, `install --path-file
+ * --expect --progress` and reading of the answer - and prints the
+ * window's message. Also: a package the installer refuses (a bad CRC,
+ * found only when it is tested) and one the window refuses itself, an
+ * update, not root, and no path file left behind.
+ */
+KTEST(apps_install_window_takes_any_file_name)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/names.txt", &info) < 0) {
+        kprintf("(no packages on a host-made disk: nothing to test)\n");
+        return;
+    }
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+    vfs_mkdir(TOP "/in");
+    static const char odd[] = TOP "/in/he said \"hi\"; reboot $x\t\n\x01.kapp";
+    static const char odd2[] = TOP "/in/\"v2\".kapp";
+    static const char crc[] = TOP "/in/bad \"crc\".kapp";
+    static const char noconf[] = TOP "/in/no\"conf.kapp";
+    KCHECK(copy_package(KAPPS "/hello-window.kapp", odd));
+    KCHECK(copy_package(KAPPS "/hello-window-2.kapp", odd2));
+    KCHECK(copy_package(KAPPS "/bad-crc.kapp", crc));
+    KCHECK(copy_package(KAPPS "/bad-noconf.kapp", noconf));
+    int left = path_files_left();
+
+    /* No place for apps: said, before anything is asked. */
+    apps_detach();
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window"), 4);
+    KCHECK(said("not kept on this stick"));
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+
+    /* Not root, and no window to ask root's password in: refused. */
+    KCHECK_RUN(RUN(CRED_USER, "settings", "--install-app", odd, "--no-window"), 3);
+    KCHECK_EQ(entries(), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app"), 2);
+
+    /* The odd name installs; what the window says, and the list agrees. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window"), 0);
+    KCHECK(said("Hello Window 1.0 (hello-window)") && said("replaces: nothing"));
+    KCHECK(said("Hello Window 1.0 was installed"));
+    KCHECK_EQ(entries(), 1);
+    KCHECK_EQ(path_files_left(), left);
+    KCHECK_RUN(RUN(CRED_USER, "hello-window", "--selftest"), 0);
+
+    /* An update, from another quoted name. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd2, "--no-window"), 0);
+    KCHECK(said("replaces: 1.0") && said("Hello Window 2.0 was updated"));
+    KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps"), 0);
+    KCHECK(said("2.0"));
+
+    /* Refused by the installer (its CRC is checked as root, in the
+     * shell): the reason comes back to the window. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", crc, "--no-window"), 5);
+    KCHECK(said("The package was refused"));
+    /* Refused by the window itself: never handed over. */
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", noconf, "--no-window"), 5);
+    KCHECK(said("can't be installed") && said("app.conf"));
+    KCHECK_EQ(entries(), 1);
+    KCHECK_EQ(path_files_left(), left);
+    KCHECK_RUN(RUN(CRED_USER, "hello-window", "--selftest"), 0);
+
+    /* The installer's own --path-file: a file others may write is not
+     * believed, and an app other than --expect's is refused. */
+    struct vfs_file *f = NULL;
+    KCHECK_EQ(vfs_open("/tmp/ktkapp.path", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f), 0);
+    if (f != NULL) {
+        vfs_write(f, odd, sizeof odd - 1);
+        vfs_close(f);
+    }
+    vfs_chmod("/tmp/ktkapp.path", 0666);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
+                   "--yes"), 2);
+    KCHECK(said("only its owner can write"));
+    vfs_chmod("/tmp/ktkapp.path", 0600);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
+                   "--expect", "other", "--yes"), 5);
+    KCHECK(said("it is the app hello-window now, not other"));
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
+                   "--progress", "--yes"), 0);
+    KCHECK(said("Progress: checking") && said("Progress: unpacking 100%") &&
+           said("Progress: installing") && said("Hello Window 1.0 updated"));
+    /* The name is printed without its control characters. */
+    KCHECK(!said("\x01"));
+    vfs_unlink("/tmp/ktkapp.path");
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "hello-window", "--delete-data",
+                   "--yes"), 0);   /* its start count too */
+    vfs_unlink(odd);
+    vfs_unlink(odd2);
+    vfs_unlink(crc);
+    vfs_unlink(noconf);
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_rmdir(TOP "/in");
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
 }

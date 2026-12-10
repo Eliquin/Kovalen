@@ -58,6 +58,24 @@
  *   SECURITY_APP_LIST    (struct security_app *out, size_t max) anyone
  *                        -> how many apps are installed; -ENODEV: no
  *                        persistent partition
+ *   SECURITY_APP_CHECK   (const char *name, char *out, size_t size) anyone
+ *                        -> how many differences there are between the
+ *                        app's folder now and its manifest as installed
+ *                        (0: exactly as installed: it runs), each a line
+ *                        "KIND<TAB>PATH\n" in `out` (whole lines that
+ *                        fit, NUL-terminated; at most
+ *                        SECURITY_APP_CHECK_MAX bytes are written).
+ *                        PATH is inside the app's folder ("." the folder
+ *                        itself). KIND: changed, missing, added; link (a
+ *                        link or special file), owner (not root's and
+ *                        read-only), hardlink (a file with another name),
+ *                        deep (folders too deep), badname (a name that
+ *                        can't be in an app, in folder PATH), unreadable;
+ *                        unknown (it differs, but the record of what was
+ *                        installed is missing or old: which file can't
+ *                        be told). -ENOENT: no such app; -ENODEV: no
+ *                        persistent partition; -EFBIG: more than an app
+ *                        may hold (security/apps.c, THE RECORD)
  *   SECURITY_SERVICE_WAIT (struct security_request *out,
  *                          uint64_t timeout_ms)   the protected service only
  *                        -> 1 with a request in *out, 0 = timed out
@@ -86,6 +104,8 @@
 #define SECURITY_APP_ABORT      9u
 #define SECURITY_APP_REMOVE     10u
 #define SECURITY_APP_LIST       11u
+#define SECURITY_APP_CHECK      12u
+#define SECURITY_APP_CHECK_MAX  (64u * 1024)    /* bytes of lines, at most */
 #define SECURITY_SERVICE_WAIT   16u
 #define SECURITY_SERVICE_DONE   17u
 

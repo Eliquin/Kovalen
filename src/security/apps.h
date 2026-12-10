@@ -77,6 +77,9 @@
 #define APPS_MANIFEST_HEADER  "kovalen-app-manifest 1"
 #define APPS_PATH             "/InstalledApps"
 #define APPS_DISK_FOLDER      "Kovalen/Apps"     /* on the encrypted homes    */
+/* In the apps' folder: each app's manifest as installed, NAME (apps.c,
+ * THE RECORD; for `apps check`, never for the hash rule). */
+#define APPS_RECORDS          ".manifests"
 /* A whole app: what one start may hash. */
 #define APPS_FILES_MAX        4096
 #define APPS_BYTES_MAX        (512ull << 20)
@@ -161,6 +164,14 @@ int  apps_remove(const char *name);
 /* SECURITY_APP_LIST: up to `max` into `out`; how many there are, or
  * -ENODEV (no place for apps). */
 long apps_list(struct security_app *out, size_t max);
+/* SECURITY_APP_CHECK (`apps check NAME`): everything that differs between
+ * the app's folder now and its manifest as installed, one line each,
+ * "KIND<TAB>PATH\n" (abi/security.h lists the kinds), into `out` (`size`
+ * bytes, NUL-terminated, whole lines only). How many there are (0: the
+ * app is exactly as installed), even when not all fit; -ENOENT no such
+ * app, -ENODEV no place for apps, -EFBIG past APPS_FILES_MAX or
+ * APPS_BYTES_MAX, or an error reading. */
+long apps_check_files(const char *name, char *out, size_t size);
 
 /* Tests: stop apps_commit at a point (1: before the list is written, 2:
  * after it, before the folders are renamed) as a power cut would - nothing

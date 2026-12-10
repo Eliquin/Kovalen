@@ -945,6 +945,111 @@ static void test_apps(void)
     CHECK_STR(program_base("bin/tool"), "tool");
 }
 
+/* The install window (page_install.c): the command it types (the
+ * package's path is never in it: only our own path file's name), the
+ * progress lines it follows, how it reads what the installer and sudo
+ * answer, and what it says an install replaces. */
+static void test_install(void)
+{
+    char command[160];
+    CHECK(install_command("/tmp/settings-install-12-345-0.path", "hello-window", true,
+                          command, sizeof command));
+    CHECK_STR(command, "install --path-file /tmp/settings-install-12-345-0.path --expect "
+                       "hello-window --progress --yes");
+    CHECK(install_command("/tmp/x.path", "hello-window", false, command, sizeof command));
+    CHECK_STR(command, "sudo install --path-file /tmp/x.path --expect hello-window --progress "
+                       "--yes");
+    /* Nothing the shell could read differently gets in: no quote, space,
+     * semicolon, control character - and only an app's name. */
+    CHECK(!install_command("/tmp/a\"b.path", "x", true, command, sizeof command));
+    CHECK_STR(command, "");
+    CHECK(!install_command("/tmp/a b.path", "x", true, command, sizeof command));
+    CHECK(!install_command("/tmp/a;reboot", "x", true, command, sizeof command));
+    CHECK(!install_command("/tmp/a\nb", "x", true, command, sizeof command));
+    CHECK(!install_command("tmp/relative", "x", true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x;reboot", true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "Hello", true, command, sizeof command));
+    CHECK(!install_command(NULL, "x", true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "hello-window", false, command, 30));
+
+    /* Progress: the last WHOLE "Progress:" line. */
+    char stage[24];
+    int percent = 7;
+    CHECK(!install_progress("", 0, stage, sizeof stage, &percent));
+    const char *p1 = "alice@kovalen:/> sudo install --path-file /tmp/x --progress --yes\n"
+                     "root's password: \nProgress: checking 0%\nProgress: checking 45%\n"
+                     "Progress: chec";
+    CHECK(install_progress(p1, strlen(p1), stage, sizeof stage, &percent));
+    CHECK_STR(stage, "checking");
+    CHECK_EQ(percent, 45);
+    const char *p2 = "Progress: unpacking 100%\nApp:     Hello Window (hello-window)\n"
+                     "Progress: installing\n";
+    CHECK(install_progress(p2, strlen(p2), stage, sizeof stage, &percent));
+    CHECK_STR(stage, "installing");
+    CHECK_EQ(percent, -1);
+    const char *p3 = "Progress: unpacking 250%\n";
+    CHECK(install_progress(p3, strlen(p3), stage, sizeof stage, &percent));
+    CHECK_EQ(percent, -1);                  /* nonsense: no percent */
+
+#define VERDICT(t, name) install_verdict((t), strlen(t), (name), detail, sizeof detail)
+    char detail[200];
+    const char *done =
+        "root@kovalen:/# install --path-file /tmp/x.path --expect hello-window --progress "
+        "--yes\nProgress: checking 0%\nProgress: checking 100%\n"
+        "App:     Hello Window (hello-window)\nVersion: 1.0\nSize:    120 KiB in 5 files\n"
+        "         A tiny window from an installed app\nProgress: unpacking 0%\n"
+        "Progress: unpacking 100%\nProgress: installing\n"
+        "Hello Window 1.0 installed. Start it from the menu, or: run hello-window\n"
+        "root@kovalen:/# ";
+    CHECK_EQ(VERDICT(done, "hello-window"), INSTALL_DONE);
+    CHECK_EQ(VERDICT(done, "hello"), INSTALL_FAILED);          /* another app */
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo install --path-file /tmp/x --yes\n"
+                     "root's password: \nHello Window 2.0 updated. Start it from the menu, "
+                     "or: run hello-window\nalice@kovalen:/> ", "hello-window"),
+             INSTALL_UPDATED);
+    /* A package's description (indented) can't pass for the answer. */
+    CHECK_EQ(VERDICT("root@kovalen:/# install --path-file /tmp/x --yes\n"
+                     "         Fake. Start it from the menu, or: run evil\n"
+                     "install: evil was not installed: I/O error\nroot@kovalen:/# ", "evil"),
+             INSTALL_FAILED);
+    CHECK_STR(detail, "evil was not installed: I/O error");
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo install --path-file /tmp/x --yes\n"
+                     "root's password: \nWrong password.\nalice@kovalen:/> ", "x"),
+             INSTALL_WRONG_PASSWORD);
+    CHECK_EQ(VERDICT("alice@kovalen:/> sudo install --path-file /tmp/x --yes\n"
+                     "Too many wrong passwords. Try again in 30 s.\nalice@kovalen:/> ", "x"),
+             INSTALL_TOO_MANY_TRIES);
+    CHECK_EQ(VERDICT("root@kovalen:/# install --path-file /tmp/x --yes\n"
+                     "install: /disk/a\"b.kapp is refused: its program x is not in the "
+                     "package\nroot@kovalen:/# ", "x"), INSTALL_REFUSED);
+    CHECK_STR(detail, "its program x is not in the package");
+    CHECK_EQ(VERDICT("root@kovalen:/# install --path-file /tmp/x --expect x --yes\n"
+                     "install: /disk/x.kapp is refused: it is the app y now, not x\n"
+                     "root@kovalen:/# ", "x"), INSTALL_REFUSED);
+    CHECK_EQ(VERDICT("root@kovalen:/# install --path-file /tmp/x --yes\n"
+                     "install: Installing apps needs your files kept on this stick, and "
+                     "they are not:\nroot@kovalen:/# ", "x"), INSTALL_NO_PLACE);
+    CHECK_EQ(VERDICT("bob@kovalen:/> install --path-file /tmp/x --yes\n"
+                     "install: only root installs apps (try: sudo install /disk/x.kapp)\n"
+                     "bob@kovalen:/> ", "x"), INSTALL_NOT_ROOT);
+    CHECK_EQ(VERDICT("", "x"), INSTALL_FAILED);
+    CHECK_STR(detail, "");
+#undef VERDICT
+    for (int r = INSTALL_DONE; r <= INSTALL_FAILED; r++)
+        CHECK(install_result_text((enum install_result)r)[0] != '\0');
+    CHECK(text_contains(install_result_text(INSTALL_WRONG_PASSWORD), "root's password"));
+
+    char replaces[160];
+    install_replaces_text("", "1.0", replaces, sizeof replaces);
+    CHECK(text_contains(replaces, "new app"));
+    install_replaces_text(NULL, "1.0", replaces, sizeof replaces);
+    CHECK(text_contains(replaces, "new app"));
+    install_replaces_text("1.0", "2.0", replaces, sizeof replaces);
+    CHECK(text_contains(replaces, "Version 1.0") && text_contains(replaces, "data"));
+    install_replaces_text("2.0", "2.0", replaces, sizeof replaces);
+    CHECK(text_contains(replaces, "same version, 2.0"));
+}
+
 int selftest_run(void)
 {
     test_search();
@@ -963,6 +1068,7 @@ int selftest_run(void)
     test_real_shell_prompt();
     test_info();
     test_apps();
+    test_install();
     test_licences();
     test_anchors();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
