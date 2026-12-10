@@ -314,6 +314,24 @@ struct region_spec {
     struct page_cache *cache;      /* the caller's reference moves here */
 };
 
+/* proc/process.h: half the RAM, between 256 MiB and 8 GiB. Worked out
+ * once (the RAM doesn't change). */
+size_t process_memory_limit_pages(void)
+{
+    static size_t limit;
+    size_t l = __atomic_load_n(&limit, __ATOMIC_RELAXED);
+    if (l == 0) {
+        struct pmm_stats st;
+        pmm_get_stats(&st);
+        uint64_t half = st.total_pages / 2;
+        l = half < PROCESS_MEMORY_LIMIT_PAGES ? PROCESS_MEMORY_LIMIT_PAGES
+          : half > PROCESS_MEMORY_LIMIT_MAX_PAGES ? PROCESS_MEMORY_LIMIT_MAX_PAGES
+          : (size_t)half;
+        __atomic_store_n(&limit, l, __ATOMIC_RELAXED);
+    }
+    return l;
+}
+
 /*
  * Create a region (no RAM, no page tables: those come at first touch).
  * Caller holds memory_lock. 0, or -EINVAL / -EEXIST / -ENOMEM with
@@ -339,7 +357,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     if (region == NULL)
         return -ENOMEM;
     if (spec->charged &&
-        user_memory_commit(&p->committed_pages, PROCESS_MEMORY_LIMIT_PAGES, pages) < 0) {
+        user_memory_commit(&p->committed_pages, process_memory_limit_pages(), pages) < 0) {
         kfree(region);
         return -ENOMEM;
     }
@@ -841,7 +859,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err == 0)
         err = spares_take(p, &s);
     if (err == 0 && to_charge > 0)
-        err = user_memory_commit(&p->committed_pages, PROCESS_MEMORY_LIMIT_PAGES, to_charge);
+        err = user_memory_commit(&p->committed_pages, process_memory_limit_pages(), to_charge);
     if (err < 0) {
         spares_drop(&s);
         mutex_unlock(&p->memory_lock);

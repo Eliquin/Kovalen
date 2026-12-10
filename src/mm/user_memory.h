@@ -19,7 +19,7 @@
  *
  * i.e. if every page already promised, and this one, could not all be
  * given RAM from what is free (or quickly freed) now. Per program, the
- * promise is also capped at PROCESS_MEMORY_LIMIT_PAGES (proc/process.h).
+ * promise is also capped at process_memory_limit_pages() (proc/process.h).
  * Shared memory and the page cache are not promised to anyone: they take
  * their RAM at once (shared memory) or can give it back (clean cache).
  *

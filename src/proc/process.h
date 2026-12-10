@@ -99,8 +99,19 @@ struct shm;
 #define ASLR_STACK_PAGES   (1ull << 22)            /* stack: up to 16 GiB lower   */
 #define ASLR_MAP_PAGES     (1ull << 28)            /* map area: up to 1 TiB higher */
 
-/* At most this much private memory per process (256 MiB)... */
-#define PROCESS_MEMORY_LIMIT_PAGES 65536
+/*
+ * At most this much private memory per process: half the machine's RAM,
+ * never less than PROCESS_MEMORY_LIMIT_PAGES (256 MiB) nor more than
+ * PROCESS_MEMORY_LIMIT_MAX_PAGES (8 GiB). A fixed 256 MiB was too little
+ * for real programs: FFmpeg's HEVC decoder with one frame thread per
+ * processor on a 12-thread laptop needs more for a 1080p 10-bit film, and
+ * its picture allocations failed ("Could not find ref", PLAN.md K347).
+ * What all programs together may promise is still capped by the machine
+ * (mm/user_memory.h): one big program can't take the kernel's reserve.
+ */
+#define PROCESS_MEMORY_LIMIT_PAGES     65536        /* the least: 256 MiB      */
+#define PROCESS_MEMORY_LIMIT_MAX_PAGES (1u << 21)   /* the most: 8 GiB         */
+size_t process_memory_limit_pages(void);
 /* ...and programs can never take the last 2 MiB of RAM: the kernel needs
  * some to keep running (and to clean up the greedy program). */
 #define USER_MEMORY_RESERVE_PAGES  512
@@ -111,11 +122,14 @@ struct shm;
  * loop of SYS_SHM_MAP could otherwise eat the kernel's RAM. These caps
  * bound what any one process can make the kernel spend on its behalf.
  */
-/* 2 GiB: room for a 1 GiB file mapped whole beside everything else a
- * program maps (the Foundation's stress test); at most about 4 MiB of
- * page tables if every page is touched. */
-#define PROCESS_MAPPED_LIMIT_PAGES (8 * PROCESS_MEMORY_LIMIT_PAGES)
-#define PROCESS_MAX_REGIONS        1024
+/* Eight times the private limit (at least 2 GiB): room for a 1 GiB file
+ * mapped whole beside everything else a program maps (the Foundation's
+ * stress test); page tables only for the pages touched. */
+#define PROCESS_MAPPED_LIMIT_PAGES (8 * process_memory_limit_pages())
+/* musl's malloc maps each large block on its own: a decoder holding
+ * dozens of pictures and per-thread buffers needs more than 1024. A
+ * region is about 100 bytes of kernel memory: 8192 of them under 1 MiB. */
+#define PROCESS_MAX_REGIONS        8192
 /*
  * Process-count limits. Every process - running, or a zombie whose exit
  * code nobody collected yet - holds kernel memory (descriptor, kernel

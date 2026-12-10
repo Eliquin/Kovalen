@@ -70,6 +70,8 @@ EXTRA_QEMU_ARGS=()
 # Set TEST_SMP=N to give the machine N processors (default 1). Without KVM
 # QEMU then runs one host thread per processor ("multi-threaded TCG"), so
 # the processors really run at the same time, as on hardware.
+# Set TEST_MEM=SIZE (QEMU's -m, default 256M) for more RAM: e.g. TEST_SMP=12
+# TEST_MEM=2G decodes HEVC with as many FFmpeg threads as the Legion (K347).
 if [ "${TEST_UEFI:-0}" = 1 ]; then
     EXTRA_QEMU_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}")
 fi
@@ -399,7 +401,7 @@ fi
 ACPI_TABLE_ARGS=(-acpitable file=tests/acpi/ktest-ssdt.aml)
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
-    -M "${MACHINE}" -m 256M "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
+    -M "${MACHINE}" -m "${TEST_MEM:-256M}" "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
     "${ACPI_TABLE_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \

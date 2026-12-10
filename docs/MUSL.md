@@ -442,7 +442,8 @@ program headers:
 * The stack is a `REGION_STACK` mapping of that size below the
   (randomised) stack top. As for every private mapping, all of it is
   promised at start (`mm/user_memory.h`), so it counts in the per-program
-  limit (`PROCESS_MEMORY_LIMIT_PAGES`, 256 MiB) and in what the machine
+  limit (`process_memory_limit_pages()`: half the RAM, from 256 MiB to
+  8 GiB) and in what the machine
   can promise - a machine that could not give the program its stack
   refuses it with `-ENOMEM` instead of killing it later; but RAM comes
   page by page, as the program touches it. Nothing is ever mapped below

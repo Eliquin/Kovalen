@@ -684,6 +684,10 @@ static int hostile(const char *self, const char *dir)
 	return 0;
 }
 
+/* --threads N: the decoder threads for --bench (0: one per processor and
+ * one more, FFmpeg's choice). Tells a threading problem from others. */
+static int bench_threads;
+
 /* ---- --bench ---------------------------------------------------------------- */
 
 /* Decode the video for `seconds` (0: once through the file), going back
@@ -770,7 +774,7 @@ static int bench(const char *path, double seconds)
 	}
 	AVStream *st = fmt->streams[index];
 	struct stream s = { 0 };
-	err = open_decoder(st, &s, 0, 0);
+	err = open_decoder(st, &s, bench_threads, 0);
 	if (err < 0) {
 		fprintf(stderr, "avtest: %s: %s\n", path, av_err2str(err));
 		return 1;
@@ -811,7 +815,7 @@ static int usage(void)
 	        "usage: avtest [--cpuflags FLAGS] FILE\n"
 	        "       avtest [--cpuflags FLAGS] --verify DIR\n"
 	        "       avtest --hostile DIR\n"
-	        "       avtest [--cpuflags FLAGS] --bench FILE [SECONDS]\n");
+	        "       avtest [--cpuflags FLAGS] [--threads N] --bench FILE [SECONDS]\n");
 	return 2;
 }
 
@@ -830,6 +834,15 @@ int main(int argc, char **argv)
 		}
 		av_force_cpu_flags((int)flags);
 		dav1d_set_cpu_flags_mask(dav1d_mask(flags));
+		argc -= 2;
+		argv += 2;
+	}
+	if (argc >= 3 && strcmp(argv[1], "--threads") == 0) {
+		bench_threads = atoi(argv[2]);
+		if (bench_threads < 0 || bench_threads > 64) {
+			fprintf(stderr, "avtest: bad --threads %s\n", argv[2]);
+			return 2;
+		}
 		argc -= 2;
 		argv += 2;
 	}
