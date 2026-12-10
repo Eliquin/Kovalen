@@ -4,7 +4,10 @@
  * calls of the file and socket families as a ported Unix program uses
  * them, each checked against what POSIX says. Run with "child" it is the
  * program posix_spawn starts (it reports its environment and standard
- * descriptors and exits 7). Exits 0 only if everything holds.
+ * descriptors and exits 7); with "rename FOLDER" it checks only rename
+ * over existing names, in FOLDER (made and removed; the kernel test runs
+ * it on the RAM file system, FAT32 and exFAT). Exits 0 only if everything
+ * holds.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -26,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -179,6 +183,104 @@ static void check_files(void)
 	errno = 0;
 	CHECK(rmdir("/tmp") == -1);
 	CHECK(rmdir(DIR_) == 0);
+}
+
+/* ---------------------------------------------- rename over a name -- */
+
+#define L_RENAME_NOREPLACE 1
+#define L_RENAME_EXCHANGE  2
+
+static void put_text(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
+		close(fd);
+	}
+}
+
+/* Does the file at `path` hold exactly `text`? */
+static int holds(const char *path, const char *text)
+{
+	char buf[64] = { 0 };
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	return n == (ssize_t)strlen(text) && memcmp(buf, text, (size_t)n) == 0;
+}
+
+static long renameat2_(int olddir, const char *from, int newdir, const char *to,
+                       unsigned flags)
+{
+	return syscall(SYS_renameat2, olddir, from, newdir, to, flags);
+}
+
+/* Linux's rename: a file over a file replaces it (Kovalen's FAT, exFAT and
+ * RAM file system refuse the name, so the layer uses file_replace, K321);
+ * the usual errors for folders; the same name, nothing; renameat and
+ * renameat2 the same, RENAME_NOREPLACE EEXIST. */
+static void check_rename_over(const char *dir)
+{
+	char old[256], new[256], sub[256], other[256];
+	snprintf(old, sizeof old, "%s/old.txt", dir);
+	snprintf(new, sizeof new, "%s/new.txt", dir);
+	snprintf(sub, sizeof sub, "%s/sub", dir);
+	snprintf(other, sizeof other, "%s/other.txt", dir);
+	mkdir(dir, 0755);
+	struct stat st;
+	CHECK(stat(dir, &st) == 0 && S_ISDIR(st.st_mode));
+
+	put_text(old, "old");
+	put_text(new, "the new one");
+	CHECK(rename(new, old) == 0);
+	CHECK(holds(old, "the new one"));
+	errno = 0;
+	CHECK(stat(new, &st) == -1 && errno == ENOENT);
+	CHECK(rename(old, old) == 0 && holds(old, "the new one"));
+
+	/* Folders: a file over one EISDIR, one over a file ENOTDIR; both
+	 * left as they were. */
+	CHECK(mkdir(sub, 0755) == 0);
+	errno = 0;
+	CHECK(rename(old, sub) == -1 && errno == EISDIR);
+	errno = 0;
+	CHECK(rename(sub, old) == -1 && errno == ENOTDIR);
+	CHECK(holds(old, "the new one"));
+	CHECK(stat(sub, &st) == 0 && S_ISDIR(st.st_mode));
+
+	/* renameat, relative to the folder. */
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+	CHECK(dfd >= 0);
+	errno = 0;
+	CHECK(renameat(dfd, "no-such-file", dfd, "old.txt") == -1 && errno == ENOENT);
+	put_text(new, "by renameat");
+	CHECK(renameat(dfd, "new.txt", dfd, "old.txt") == 0);
+	CHECK(holds(old, "by renameat"));
+
+	/* renameat2: no flags replaces; RENAME_NOREPLACE keeps both; to a
+	 * free name it moves; RENAME_EXCHANGE is not kept. */
+	put_text(new, "by renameat2");
+	CHECK(renameat2_(dfd, "new.txt", dfd, "old.txt", 0) == 0);
+	CHECK(holds(old, "by renameat2"));
+	put_text(new, "kept");
+	errno = 0;
+	CHECK(renameat2_(dfd, "new.txt", dfd, "old.txt", L_RENAME_NOREPLACE) == -1 &&
+	      errno == EEXIST);
+	CHECK(holds(old, "by renameat2") && holds(new, "kept"));
+	CHECK(renameat2_(dfd, "new.txt", dfd, "other.txt", L_RENAME_NOREPLACE) == 0);
+	CHECK(holds(other, "kept"));
+	errno = 0;
+	CHECK(renameat2_(dfd, "other.txt", dfd, "old.txt", L_RENAME_EXCHANGE) == -1 &&
+	      errno == EINVAL);
+	close(dfd);
+
+	CHECK(unlink(old) == 0);
+	CHECK(unlink(other) == 0);
+	CHECK(rmdir(sub) == 0);
+	CHECK(rmdir(dir) == 0);
 }
 
 /* ------------------------------------------------- pipes and polling -- */
@@ -391,7 +493,14 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "child") == 0)
 		return child();
+	if (argc > 2 && strcmp(argv[1], "rename") == 0) {
+		check_rename_over(argv[2]);
+		if (failures == 0)
+			printf("muslfiles: all checks passed\n");
+		return failures == 0 ? 0 : 1;
+	}
 	check_files();
+	check_rename_over(DIR_ "-rename");
 	check_pipes_poll();
 	check_tcp();
 	check_udp();

@@ -22,6 +22,10 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
+#include "fs/fat.h"
+#include "fs/storage.h"
+#include "block/block.h"
+#include "test/ktest_disk.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
@@ -271,6 +275,50 @@ KTEST(musl_files_pipes_sockets_and_spawn_work)
     struct console_mode mode;
     console_mode_get(console_state_of(NULL), &mode);
     KCHECK_EQ(mode.depth, 0);                       /* put back at its end */
+}
+
+/* K321: musl's rename over an existing file replaces it, as on Linux,
+ * where Kovalen's own rename refuses the name - on the RAM file system,
+ * then on FAT32 and exFAT volumes on RAM disks (`muslfiles rename DIR`:
+ * a file over a file, the folder errors, the same name, renameat, and
+ * renameat2 with and without RENAME_NOREPLACE). */
+#define RENAME_MOUNT "/tmp/ktmuslrename"
+
+static void rename_on_volume(struct ktest_context *ktest_ctx, bool exfat)
+{
+    struct block_device *disk = ramdisk_create("ktmuslrn", exfat ? 16u * 2048 : 40u * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    disk->ejected = true;               /* mounted only here, by hand */
+    int err = 0;
+    if (exfat) {
+        struct ktest_exfat_layout layout;
+        err = ktest_make_exfat(disk, 12, "KTMUSL", &layout);
+    }
+    if (err == 0)
+        err = block_register(disk);
+    if (err == 0 && !exfat)
+        err = fat_format(disk, "KTMUSL");
+    if (err == 0)
+        err = storage_mount(disk, RENAME_MOUNT, NULL);
+    KCHECK_EQ(err, 0);
+    if (err == 0) {
+        const char *argv[] = { "muslfiles", "rename", RENAME_MOUNT "/r" };
+        run_checks_as(ktest_ctx, "muslfiles", argv, 3, CRED_ROOT, 0);
+        KCHECK_EQ(storage_unmount(RENAME_MOUNT), 0);
+    }
+    vfs_rmdir(RENAME_MOUNT);
+    block_unregister(disk);
+    ramdisk_destroy(disk);
+}
+
+KTEST(musl_rename_replaces_an_existing_file)
+{
+    const char *argv[] = { "muslfiles", "rename", "/tmp/ktmuslrename-ram" };
+    run_checks(ktest_ctx, "muslfiles", argv, 3);
+    rename_on_volume(ktest_ctx, false);
+    rename_on_volume(ktest_ctx, true);
 }
 
 /* SYS_CONSOLE_INFO: a program on the screen's console gets the text

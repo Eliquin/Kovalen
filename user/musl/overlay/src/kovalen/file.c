@@ -484,16 +484,65 @@ hidden long __kv_unlinkat(long dirfd, const char *path, long flags)
 	return __kv_err(r);
 }
 
+#define L_RENAME_NOREPLACE 1
+
+/* What is at `path`, a link not followed: FILE_TYPE_*, or an error
+ * (-KE_NOENT: nothing). */
+static long type_at(const char *path)
+{
+	struct file_info info;
+	long r = KV3(SYS_LINK, LINK_LSTAT, path, &info);
+	return r < 0 ? r : (long)info.type;
+}
+
+/* Kovalen's rename refused because `to` exists (FAT, exFAT and the RAM
+ * file system keep the old name; ext4 replaces by itself). Linux's answer:
+ * a file over a file replaces it - file_replace, in one step a power cut
+ * can't leave half done (docs/SAFE_SAVING.md); a folder over something
+ * else ENOTDIR, something else over a folder EISDIR. Still EEXIST: a
+ * folder over a folder (Linux would replace an empty one) and a link on
+ * either side (file_replace follows the link at `to`, rename must not). */
+static long rename_over(const char *from, const char *to)
+{
+	long source = type_at(from);
+	long target = type_at(to);
+	if (source < 0 || target < 0)
+		return __kv_err(source < 0 ? source : target);
+	if (source == FILE_TYPE_DIR && target != FILE_TYPE_DIR)
+		return -KE_NOTDIR;
+	if (source != FILE_TYPE_DIR && target == FILE_TYPE_DIR)
+		return -KE_ISDIR;
+	if (source == FILE_TYPE_FILE && target == FILE_TYPE_FILE)
+		return __kv_err(KV2(SYS_FILE_REPLACE, from, to));
+	return -KE_EXIST;
+}
+
+/* rename, renameat, renameat2. RENAME_NOREPLACE: EEXIST if `to` is there
+ * (looked at first, so not atomic against another process making it);
+ * RENAME_EXCHANGE and RENAME_WHITEOUT are not kept (EINVAL). The same
+ * path twice: nothing to do (the kernel's rename). */
 hidden long __kv_renameat(long olddir, const char *from, long newdir, const char *to,
                           long flags)
 {
-	if (flags != 0)
-		return -KE_INVAL;           /* RENAME_NOREPLACE etc.: not kept */
+	if (flags & ~(long)L_RENAME_NOREPLACE)
+		return -KE_INVAL;
 	char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
 	long r = __kv_resolve(olddir, from, a);
 	if (r == 0)
 		r = __kv_resolve(newdir, to, b);
-	return r < 0 ? r : __kv_err(KV2(SYS_RENAME, a, b));
+	if (r < 0)
+		return r;
+	if (flags & L_RENAME_NOREPLACE) {
+		r = type_at(b);
+		if (r >= 0)
+			return -KE_EXIST;
+		if (r != -KE_NOENT)
+			return __kv_err(r);
+	}
+	r = KV2(SYS_RENAME, a, b);
+	if (r == -KE_EXIST && !(flags & L_RENAME_NOREPLACE))
+		return rename_over(a, b);
+	return __kv_err(r);
 }
 
 hidden long __kv_chdir(const char *path)
