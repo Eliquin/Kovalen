@@ -5,6 +5,7 @@
 #include "arch/x86_64/cpu_idle.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
+#include "arch/x86_64/tlb.h"
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
 #include "sync/spinlock.h"
@@ -235,6 +236,11 @@ void cpu_idle_init(void)
 {
     cpu_idle_features_now(&features);
     halt_only = boot_cmdline_has("idle=halt");
+    /* Lazy TLB invalidation for sleeping CPUs (tlb.h): on unless asked. */
+    if (boot_cmdline_has("lazytlb=off")) {
+        tlb_lazy_allow(false);
+        klog_info("CPU idle: lazy TLB invalidation off (boot option lazytlb=off)");
+    }
     struct idle_table t;
     if (halt_only) {
         struct idle_features none = { 0 };
@@ -285,7 +291,9 @@ void cpu_idle_enter(void)
     uint32_t me = this_cpu_index();
     struct installed *a = __atomic_load_n(&active, __ATOMIC_ACQUIRE);
     if (a == NULL || me >= MAX_CPUS || a->table.count == 0) {
+        tlb_lazy_enter();               /* see below */
         cpu_enable_interrupts_and_halt();
+        tlb_lazy_leave();
         return;
     }
     struct idle_cpu *c = &cpus[me];
@@ -304,6 +312,13 @@ void cpu_idle_enter(void)
 
     c->woke_ns = 0;
     c->sleeping = true;
+    /* LAZY CPUS (tlb.h, PLAN.md K254): asleep, this CPU is not woken for
+     * TLB shootdowns; it is told instead, and catches up as it wakes - at
+     * the start of the interrupt that wakes it (idt.c), or below if the
+     * sleep ended without one. From here to the sleep it touches only
+     * this file's static data and its own stack: mappings that never
+     * change. */
+    tlb_lazy_enter();
     if (hint == IDLE_HLT)
         cpu_enable_interrupts_and_halt();
     else
@@ -312,6 +327,7 @@ void cpu_idle_enter(void)
      * thread ready, that thread ran first and cpu_idle_switched_out wrote
      * down when the sleep ended. */
     interrupts_disable();
+    tlb_lazy_leave();                   /* mwait may end without an interrupt */
     uint64_t end = c->sleeping ? timer_uptime_ns() : c->woke_ns;
     c->sleeping = false;
     uint64_t slept = end > start ? end - start : 0;

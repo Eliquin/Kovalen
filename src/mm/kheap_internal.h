@@ -14,6 +14,8 @@
 
 #define SLAB_MAGIC   0x534C41424C4F434Bull   /* "SLABLOCK" in ASCII */
 #define LARGE_MAGIC  0x4C41524745424C4Bull   /* "LARGEBLK"          */
+#define LARGE_KEPT_MAGIC 0x4B4550544C415247ull /* "KEPTLARG": freed, kept
+                                                 mapped for reuse      */
 #define POISON_BYTE  0x6B                    /* fills every free slot */
 
 /*

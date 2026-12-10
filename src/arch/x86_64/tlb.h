@@ -27,7 +27,61 @@
  *
  * The contract callers must keep:
  *   - invalidate AFTER the page-table entry has been changed;
- *   - do not free (or reuse) the physical page until the call returned.
+ *   - do not free (or reuse) the physical page until the call returned;
+ *   - say whether page TABLES were unlinked too (`tables_freed`), and
+ *     free them only after the call returned as well.
+ *
+ * LAZY CPUS: NO INTERRUPT FOR A SLEEPING PROCESSOR (PLAN.md K254)
+ * A shootdown interrupt wakes its target. A processor asleep in its idle
+ * thread - in a deep C-state, on a laptop - would wake only to forget a
+ * translation it is not using, and that costs power: on the Legion, at
+ * idle, about 800 such interrupts a second. So a sleeping processor is
+ * "lazy": instead of an interrupt it gets a note ("your TLB is stale"),
+ * and reads it before it touches any memory whose mapping may change.
+ *
+ *   going to sleep   the idle thread, interrupts off, as its very last
+ *                    step before hlt/mwait: tlb_lazy_enter() sets
+ *                    TLB_LAZY_ASLEEP in its own word (struct cpu).
+ *   a change         the requester, for each target that is ASLEEP,
+ *                    swaps ASLEEP for ASLEEP|STALE with a compare-and-
+ *                    swap, and sends no interrupt; a target that is not
+ *                    asleep gets the interrupt as before (smp.c).
+ *   waking up        FIRST thing in every interrupt (idt.c) and after the
+ *                    sleep: tlb_lazy_leave() sets the word back to 0 with
+ *                    a compare-and-swap; if STALE was set, it first
+ *                    flushes its whole TLB, global entries included.
+ *
+ * Why no change can be missed: the requester's swap and the waking CPU's
+ * swap to 0 are atomic operations on the SAME word, so one of them comes
+ * first. If the requester's comes first, the waking CPU sees STALE and
+ * flushes before it clears the word (and the changed entry was written
+ * before the swap, so the flush finds it). If the waking CPU's comes
+ * first, the requester's fails (the word is no longer ASLEEP) and it
+ * sends the interrupt and waits for it, as always. A requester that read
+ * the word as "awake" and interrupts a CPU that has gone to sleep
+ * meanwhile is harmless: the interrupt wakes it and is served.
+ *
+ * Why the CPU may sleep with stale entries: between tlb_lazy_enter and
+ * tlb_lazy_leave it runs only the end of the idle step, the sleep, and
+ * the entry of an interrupt (interrupts.asm up to idt.c's first line).
+ * Those touch only mappings that never change: the kernel image (code,
+ * data, its own idle bookkeeping), its own struct cpu and its own stacks
+ * (allocated once, never freed). A stale translation that is never used
+ * does no harm, and the flush comes before anything else.
+ *
+ * What is never deferred: a change that also FREES page tables
+ * (`tables_freed`). A processor keeps the upper levels of walks cached
+ * ("paging-structure caches"); even while it only runs the few lines
+ * above, speculative execution could walk through a cached pointer into a
+ * page that is no longer a page table - and load what that garbage
+ * points at, a device's registers perhaps. So those go to every holder,
+ * asleep or not, as Linux does. Requests that must RUN on the target
+ * (smp_leave_space) are never deferred either.
+ *
+ * WHERE THEY COME FROM: every invalidation names its cause (enum
+ * tlb_cause), and kernel-half ones also the code that asked (tlb.c); the
+ * shell's `cpus tlb` shows both, with the interrupts sent and the ones
+ * the lazy CPUs saved.
  */
 #ifndef ARCH_X86_64_TLB_H
 #define ARCH_X86_64_TLB_H
@@ -38,9 +92,22 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/tlb_stats.h"
 
 #define TLB_PAGE_SIZE 4096
 #define TLB_FULL_FLUSH_PAGES 32     /* more than this: flush everything */
+
+/* Count one invalidation of this CPU's (tlb_stats.h). Interrupts off. */
+static inline void tlb_count(enum tlb_cause cause, uint64_t remote, uint64_t ipis,
+                             uint64_t deferred, uint64_t forced)
+{
+    struct tlb_cause_counts *n = &this_cpu()->tlb_counts[cause];
+    n->changes++;
+    n->remote += remote;
+    n->ipis += ipis;
+    n->deferred += deferred;
+    n->forced += forced;
+}
 
 /* Everything on THIS CPU, global (kernel) entries included: switching
  * CR4.PGE off and on again flushes the whole TLB. Only if global pages
@@ -56,15 +123,69 @@ static inline void tlb_flush_local_everything(void)
     }
 }
 
+/* struct cpu.tlb_lazy (LAZY CPUS above). */
+#define TLB_LAZY_ASLEEP 1ull
+#define TLB_LAZY_STALE  2ull
+
+/*
+ * This CPU is about to sleep in its idle thread: from now on others may
+ * leave it a note instead of an interrupt. Interrupts must be off, and
+ * until tlb_lazy_leave() the CPU must touch only mappings that never
+ * change (LAZY CPUS above).
+ */
+static inline void tlb_lazy_enter(void)
+{
+    if (__atomic_load_n(&tlb_lazy_allowed, __ATOMIC_RELAXED))
+        __atomic_store_n(&this_cpu()->tlb_lazy, TLB_LAZY_ASLEEP, __ATOMIC_SEQ_CST);
+}
+
+/*
+ * Awake: stop being lazy, and if a change was noted meanwhile, forget
+ * every translation before anything else. Cheap when the CPU was not lazy
+ * (one load): idt.c calls it on every interrupt.
+ *
+ * The word goes to 0 only AFTER a flush covered every note in it: while
+ * the CPU flushes it stays ASLEEP, so a requester meanwhile still leaves
+ * a note (and the swap back to ASLEEP fails, and the loop flushes again).
+ * So an interrupt or NMI that arrives anywhere in here and calls this
+ * again finds either a non-zero word (and does the same itself) or a 0
+ * that is true: whatever it then touches has been flushed already.
+ */
+static inline void tlb_lazy_leave(void)
+{
+    struct cpu *c = this_cpu();
+    volatile uint64_t *word = &c->tlb_lazy;
+    /* Only this CPU makes the word non-zero, so 0 is a safe answer. */
+    uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    while (seen != 0) {
+        if (seen & TLB_LAZY_STALE) {
+            tlb_flush_local_everything();
+            c->tlb_lazy_flushes++;
+            /* The notes up to `seen` are done; a newer one fails this. */
+            if (__atomic_compare_exchange_n(word, &seen, TLB_LAZY_ASLEEP, false,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                seen = TLB_LAZY_ASLEEP;
+        } else if (__atomic_compare_exchange_n(word, &seen, 0, false,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            return;                     /* awake, nothing left to forget */
+        }
+        /* A failed swap reloaded `seen` (a new note, or an NMI did it). */
+    }
+}
+
 /*
  * The mappings of pages [va, va + pages * 4 KiB) changed or went away.
  *  `shared`       true for kernel-half addresses (see the top);
  *  `active_cpus`  for user-half addresses: the changed address space's set
- *                 of CPUs that have it loaded.
+ *                 of CPUs that have it loaded;
+ *  `cause`        what it is for, for the counters (tlb.c);
+ *  `tables_freed` page tables were unlinked too: never deferred to a lazy
+ *                 CPU (LAZY CPUS above).
  * Call with the page-table lock held (so the caller stays on this CPU).
  */
 static inline void tlb_invalidate_range(uintptr_t va, size_t pages, bool shared,
-                                        const volatile uint64_t *active_cpus)
+                                        const volatile uint64_t *active_cpus,
+                                        enum tlb_cause cause, bool tables_freed)
 {
     uint64_t me = 1ull << this_cpu_index();
     /* The entries were changed just before. A CPU that loads this address
@@ -83,13 +204,16 @@ static inline void tlb_invalidate_range(uintptr_t va, size_t pages, bool shared,
         }
     }
     if (smp_active() && (holders & ~me) != 0)
-        smp_tlb_shootdown(holders & ~me, va, pages);
+        smp_tlb_shootdown(holders & ~me, va, pages, cause, tables_freed);
+    else
+        tlb_count(cause, 0, 0, 0, 0);
 }
 
 static inline void tlb_invalidate_page(uintptr_t va, bool shared,
-                                       const volatile uint64_t *active_cpus)
+                                       const volatile uint64_t *active_cpus,
+                                       enum tlb_cause cause, bool tables_freed)
 {
-    tlb_invalidate_range(va, 1, shared, active_cpus);
+    tlb_invalidate_range(va, 1, shared, active_cpus, cause, tables_freed);
 }
 
 /* Everything on this CPU (used while setting up a CPU's tables). */

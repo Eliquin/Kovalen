@@ -66,7 +66,11 @@
  *           ("paging-structure caches"), and must not keep a path into a
  *           page that is being reused. Each address space knows which CPUs
  *           have it loaded (active_cpus), so a user-half change disturbs
- *           only those.
+ *           only those; a CPU asleep in its idle thread is not disturbed
+ *           at all but catches up as it wakes - unless the change freed
+ *           page tables (tlb.h, "LAZY CPUS"). Every invalidation says
+ *           what it is for (enum tlb_cause), and vmm_free and
+ *           vmm_unmap_physical note who called them: `cpus tlb`.
  *
  * SAFETY FEATURES TURNED ON HERE (each only if CPUID says it exists)
  *  - NX ("no execute"): data can't be run as code.
@@ -332,7 +336,8 @@ static void remove_created_tables(struct created_tables *created, uintptr_t va,
         *created->entry[i] = 0;
     }
     /* invlpg also drops the cached upper levels of the walk for va. */
-    tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus);
+    tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus,
+                        in_upper_half(va) ? TLB_CAUSE_KERNEL_OTHER : TLB_CAUSE_USER_UNMAP, true);
     for (int i = 0; i < created->count; i++)
         table_free(pages[i]);
     created->count = 0;
@@ -423,8 +428,10 @@ static bool table_is_empty(const uint64_t *table)
  *
  * Freeing a KERNEL table is safe for the same reason as a user one: the
  * caller invalidates the address on every CPU (kernel addresses are
- * "shared", so the shootdown goes to all of them) before the page is
- * reused, and invlpg also drops the cached upper levels of the walk.
+ * "shared", so the shootdown goes to all of them - sleeping ones too:
+ * the caller says `tables_freed`, which is never deferred, tlb.h) before
+ * the page is reused, and invlpg also drops the cached upper levels of
+ * the walk.
  * Everything else that walks the kernel half holds kernel_space.lock, as
  * we do here.
  */
@@ -523,7 +530,9 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
         empty_count = unlink_empty_tables(owner, va, empty_tables);
         /* The CPU may still have the old translation (and the path to it)
          * cached: drop them, then the tables may be reused. */
-        tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus);
+        tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus,
+                            in_upper_half(va) ? TLB_CAUSE_KERNEL_OTHER : TLB_CAUSE_USER_UNMAP,
+                            empty_count > 0);
     }
 
     spin_unlock_irqrestore(&owner->lock, lock_flags);
@@ -564,10 +573,12 @@ static void fill_info(struct vmm_page_info *info, uintptr_t va, uint64_t pte)
  * The one unmapping loop: vmm_unmap_range and vmm_unmap_range_each.
  * Each page that was mapped is reported (to `each` with everything, or to
  * `release` with the frame) AFTER the invalidation, outside the lock.
+ * `kernel_cause`: what a kernel-half unmap is counted as (tlb_stats.h).
  */
 static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_t pages,
                                 void (*release)(phys_addr_t pa, void *context),
-                                vmm_page_fn each, void *context)
+                                vmm_page_fn each, void *context,
+                                enum tlb_cause kernel_cause)
 {
     int err = check_range(space, va, pages);
     if (err < 0)
@@ -595,7 +606,9 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
             table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
         }
         if (found > 0)
-            tlb_invalidate_range(batch, count, in_upper_half(batch), &owner->active_cpus);
+            tlb_invalidate_range(batch, count, in_upper_half(batch), &owner->active_cpus,
+                                 in_upper_half(batch) ? kernel_cause : TLB_CAUSE_USER_UNMAP,
+                                 table_count > 0);
         spin_unlock_irqrestore(&owner->lock, lock_flags);
 
         for (size_t i = 0; i < found; i++) {
@@ -614,13 +627,13 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
 int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
                         void (*release)(phys_addr_t pa, void *context), void *context)
 {
-    return unmap_range_core(space, va, pages, release, NULL, context);
+    return unmap_range_core(space, va, pages, release, NULL, context, TLB_CAUSE_KERNEL_OTHER);
 }
 
 int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t pages,
                              vmm_page_fn each, void *context)
 {
-    return unmap_range_core(space, va, pages, NULL, each, context);
+    return unmap_range_core(space, va, pages, NULL, each, context, TLB_CAUSE_KERNEL_OTHER);
 }
 
 /* Walk to the level-1 entry of user page `va` (no tables made). Caller
@@ -654,7 +667,7 @@ int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected
         if (dirty_out != NULL)
             *dirty_out = (old & PTE_DIRTY) != 0;
         empty_count = unlink_empty_tables(space, va, empty_tables);
-        tlb_invalidate_page(va, false, &space->active_cpus);
+        tlb_invalidate_page(va, false, &space->active_cpus, TLB_CAUSE_USER_UNMAP, empty_count > 0);
         err = 0;
     }
     spin_unlock_irqrestore(&space->lock, lock_flags);
@@ -678,7 +691,7 @@ int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expe
             *dirty_out = (old & PTE_DIRTY) != 0;
         /* Every CPU must forget the old frame before the caller frees or
          * reuses it. */
-        tlb_invalidate_page(va, false, &space->active_cpus);
+        tlb_invalidate_page(va, false, &space->active_cpus, TLB_CAUSE_USER_REPLACE, false);
         err = 0;
     }
     spin_unlock_irqrestore(&space->lock, lock_flags);
@@ -733,7 +746,8 @@ int64_t vmm_protect_range(struct address_space *space, uintptr_t va, size_t page
             found++;
         }
         if (found > 0)
-            tlb_invalidate_range(batch, count, false, &space->active_cpus);
+            tlb_invalidate_range(batch, count, false, &space->active_cpus, TLB_CAUSE_USER_PROTECT,
+                                 false);
         spin_unlock_irqrestore(&space->lock, lock_flags);
         changed += (int64_t)found;
     }
@@ -768,7 +782,8 @@ int64_t vmm_harvest_dirty(struct address_space *space, uintptr_t va, size_t page
          * write without marking the entry again: make them all forget it,
          * so the next write after this sets the dirty bit anew. */
         if (found > 0)
-            tlb_invalidate_range(batch, count, false, &space->active_cpus);
+            tlb_invalidate_range(batch, count, false, &space->active_cpus, TLB_CAUSE_USER_DIRTY,
+                                 false);
         spin_unlock_irqrestore(&space->lock, lock_flags);
         for (size_t i = 0; i < found; i++)
             each(&infos[i], context);
@@ -1303,8 +1318,10 @@ static void unmap_block_pages(uintptr_t va, size_t pages, bool free_frames)
 {
     if (pages == 0)
         return;
-    int64_t unmapped = vmm_unmap_range(&kernel_space, va, pages,
-                                       free_frames ? free_frame : NULL, NULL);
+    int64_t unmapped = unmap_range_core(&kernel_space, va, pages,
+                                        free_frames ? free_frame : NULL, NULL, NULL,
+                                        free_frames ? TLB_CAUSE_KERNEL_FREE
+                                                    : TLB_CAUSE_KERNEL_DEVICE);
     if (unmapped != (int64_t)pages)
         panic("vmm: kernel block %p (%zu pages): only %ld could be unmapped",
               (void *)va, pages, unmapped);
@@ -1344,6 +1361,8 @@ void vmm_free(void *address, size_t pages)
     uintptr_t va = (uintptr_t)address;
     /* Validate EVERYTHING before changing anything (panics if wrong). */
     kva_claim_block(va, pages, false, "vmm_free");
+    /* Who frees kernel memory that often? (tlb.c, PLAN.md K254) */
+    tlb_note_kernel_caller(TLB_CAUSE_KERNEL_FREE, (uint64_t)__builtin_frame_address(0));
     unmap_block_pages(va, pages, true);
     kva_finish_release(va, pages);
 }
@@ -1425,6 +1444,7 @@ void vmm_unmap_physical(void *address, size_t size)
         panic("vmm_unmap_physical: %p (%zu bytes): %s", address, size,
               vmm_free_status_name(VMM_FREE_OUTSIDE));
     kva_claim_block(start, pages, true, "vmm_unmap_physical");
+    tlb_note_kernel_caller(TLB_CAUSE_KERNEL_DEVICE, (uint64_t)__builtin_frame_address(0));
     unmap_block_pages(start, pages, false);
     kva_finish_release(start, pages);
 }

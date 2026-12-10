@@ -30,6 +30,7 @@
 #include "mm/pmm.h"
 #include "sched/thread.h"
 #include "arch/x86_64/percpu.h"
+#include "arch/x86_64/tlb_stats.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/recover_cmds.h"
@@ -146,10 +147,18 @@ static void cmd_ps(const char *args)
 }
 
 /* `cpus`: each processor - what it runs now, how busy it has been, and
- * how much it hears from its timer and from the other processors. */
+ * how much it hears from its timer and from the other processors.
+ * `cpus tlb`: where the TLB shootdowns come from (PLAN.md K254). */
 static void cmd_cpus(const char *args)
 {
-    (void)args;
+    if (strcmp(args, "tlb") == 0) {
+        tlb_stats_print();
+        return;
+    }
+    if (*args != '\0') {
+        kprintf("Usage: cpus [tlb]\n");
+        return;
+    }
     struct cpu_sched_info *list = kmalloc(MAX_CPUS * sizeof *list);
     if (list == NULL) {
         kprintf("cpus: out of memory\n");
@@ -558,7 +567,8 @@ static const struct command commands[] = {
     { "timezone", cmd_timezone, CAT_SYSTEM,   0,
       "the time zone the clock is in", "; 'timezone set +01:00 Berlin' chooses one" },
     { "cpus",     cmd_cpus,     CAT_SYSTEM,   0,
-      "list the processors: what each runs, how busy it is", NULL },
+      "list the processors: what each runs, how busy it is",
+      "; 'cpus tlb': where TLB shootdowns come from" },
     { "mem",      cmd_mem,      CAT_SYSTEM,   0,
       "memory use ('mem map': the memory map, 'mem check': check the allocators)", NULL },
     { "service",  cmd_service,  CAT_SYSTEM,   SERVICES,

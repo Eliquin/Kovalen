@@ -128,6 +128,38 @@ static uint64_t class_live[CLASS_COUNT];
 static uint64_t large_live;
 static uint64_t registry_pages;
 
+/*
+ * LARGE BLOCKS KEPT FOR REUSE (PLAN.md K254)
+ * Freeing a large block unmaps it (vmm_free), and unmapping kernel memory
+ * means a TLB shootdown: every other processor is told. Some large blocks
+ * come and go many times a second - ACPI's interpreter allocates one for
+ * each method it runs (the battery, the thermal zones: the System Monitor
+ * asks every second), the hardware-information call one per answer - so
+ * an idle machine kept interrupting its sleeping processors for nothing.
+ * A few freed blocks of up to KEPT_MAX_PAGES pages (the largest answer of
+ * that call, the PCI list, is 9) therefore stay mapped here, at most
+ * KEPT_TOTAL_PAGES in all, and a request of exactly that many pages takes
+ * one back. When no slot or room is left, the slot after the last one
+ * replaced goes (round robin), so the sizes in use now win over old ones.
+ *
+ * What is kept is checked like a free slab slot: the block is filled with
+ * poison when it is freed, and the poison must be intact when it is
+ * handed out again or the heap is checked (else: use-after-free, panic).
+ * Handed out, it is zeroed, as vmm_alloc's fresh pages are. Its guard
+ * page stays in front of it. What is lost: a use-after-free READ of a
+ * kept block finds poison instead of faulting. kheap_trim() (leak tests,
+ * kheap.h) gives every kept block back.
+ */
+#define KEPT_SLOTS       12
+#define KEPT_MAX_PAGES   16             /* blocks up to 64 KiB           */
+#define KEPT_TOTAL_PAGES 64             /* 256 KiB at most               */
+static struct {
+    uintptr_t base;                     /* 0: a free slot                */
+    uint64_t  pages;                    /* 0 (with a base): being filled */
+} kept[KEPT_SLOTS];
+static uint64_t kept_pages;             /* heap_lock                     */
+static int kept_next_victim;            /* heap_lock                     */
+
 /* After live_bytes went up (heap_lock held). */
 static inline void note_peak(void)
 {
@@ -319,6 +351,115 @@ static int poison_damage(const struct slab *s, const uint8_t *slot)
             return (int)i;
     }
     return -1;
+}
+
+/* Is a kept large block (LARGE BLOCKS KEPT FOR REUSE) as it was left:
+ * its header marked kept, everything after it poison? If not, *bad gets
+ * the offset of the first damaged byte. */
+static bool kept_intact(uintptr_t base, uint64_t pages, size_t *bad)
+{
+    const struct large_header *h = (const struct large_header *)base;
+    if (h->magic != LARGE_KEPT_MAGIC || h->pages != pages) {
+        *bad = 0;
+        return false;
+    }
+    /* A word at a time (up to 64 KiB); the header size keeps it aligned. */
+    const uint64_t poison = 0x0101010101010101ull * POISON_BYTE;
+    const uint64_t *w = (const uint64_t *)base;
+    for (size_t i = LARGE_HEADER_SIZE / 8; i < pages * PAGE_SIZE / 8; i++) {
+        if (w[i] != poison) {
+            const uint8_t *b = (const uint8_t *)&w[i];
+            size_t k = 0;
+            while (k < 7 && b[k] == POISON_BYTE)
+                k++;
+            *bad = i * 8 + k;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Take a kept block of exactly `pages` pages, checked and zeroed; NULL
+ * if there is none. */
+static uint8_t *kept_take(uint64_t pages)
+{
+    uintptr_t base = 0;
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    for (int i = 0; i < KEPT_SLOTS && base == 0; i++) {
+        if (kept[i].base != 0 && kept[i].pages == pages) {
+            base = kept[i].base;
+            kept[i].base = 0;
+            kept[i].pages = 0;
+            kept_pages -= pages;
+        }
+    }
+    spin_unlock_irqrestore(&heap_lock, flags);
+    if (base == 0)
+        return NULL;
+    size_t bad;
+    if (!kept_intact(base, pages, &bad))
+        panic("kheap: large block %p was modified after being freed "
+              "(use-after-free; byte %zu of %lu pages)", (void *)base, bad, pages);
+    memset((void *)base, 0, pages * PAGE_SIZE);
+    return (uint8_t *)base;
+}
+
+/* A large block was freed (out of the registry already): keep it for
+ * reuse if it is small enough (making room by giving back an older one
+ * if need be), else unmap it. */
+static void release_large(uintptr_t base, uint64_t pages)
+{
+    int slot = -1;
+    uintptr_t victim = 0;
+    uint64_t victim_pages = 0;
+    if (pages <= KEPT_MAX_PAGES) {
+        uint64_t flags = spin_lock_irqsave(&heap_lock);
+        if (kept_pages + pages <= KEPT_TOTAL_PAGES)
+            for (int i = 0; i < KEPT_SLOTS && slot < 0; i++)
+                if (kept[i].base == 0)
+                    slot = i;
+        /* No free slot or no room: replace a ready one that makes room. */
+        for (int k = 0; k < KEPT_SLOTS && slot < 0; k++) {
+            int i = (kept_next_victim + k) % KEPT_SLOTS;
+            if (kept[i].base != 0 && kept[i].pages != 0 &&
+                kept_pages - kept[i].pages + pages <= KEPT_TOTAL_PAGES) {
+                victim = kept[i].base;
+                victim_pages = kept[i].pages;
+                kept_pages -= victim_pages;
+                kept_next_victim = (i + 1) % KEPT_SLOTS;
+                slot = i;
+            }
+        }
+        if (slot >= 0) {
+            kept[slot].base = base;     /* taken; pages 0: not ready yet */
+            kept[slot].pages = 0;
+        }
+        spin_unlock_irqrestore(&heap_lock, flags);
+    }
+    if (victim != 0) {
+        size_t bad;
+        if (!kept_intact(victim, victim_pages, &bad))
+            panic("kheap: large block %p was modified after being freed "
+                  "(use-after-free; byte %zu of %lu pages)", (void *)victim, bad, victim_pages);
+        vmm_free((void *)victim, victim_pages);
+    }
+    if (slot < 0) {
+        vmm_free((void *)base, pages);
+        return;
+    }
+    /* Poisoned outside the lock (up to 64 KiB); nobody takes the slot
+     * meanwhile: its page count (0) matches no request. */
+    struct large_header *h = (struct large_header *)base;
+    h->magic = LARGE_KEPT_MAGIC;
+    h->pages = pages;
+    h->requested = 0;
+    h->seal = 0;
+    memset((uint8_t *)base + LARGE_HEADER_SIZE, POISON_BYTE,
+           pages * PAGE_SIZE - LARGE_HEADER_SIZE);
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    kept[slot].pages = pages;
+    kept_pages += pages;
+    spin_unlock_irqrestore(&heap_lock, flags);
 }
 
 /*
@@ -580,7 +721,9 @@ static void *alloc_large(size_t size)
 {
     /* size <= LARGE_MAX: no overflow below. */
     size_t pages = ALIGN_UP(size + LARGE_HEADER_SIZE, PAGE_SIZE) / PAGE_SIZE;
-    uint8_t *block = vmm_alloc(pages, VMM_WRITE);
+    uint8_t *block = kept_take(pages);  /* one kept for reuse, else new */
+    if (block == NULL)
+        block = vmm_alloc(pages, VMM_WRITE);
     if (block == NULL) {
         count_failure();
         return NULL;
@@ -724,7 +867,7 @@ void kfree(void *ptr)
         large_live--;
         ((struct large_header *)base)->magic = 0;
         spin_unlock_irqrestore(&heap_lock, flags);
-        vmm_free((void *)base, pages);
+        release_large(base, pages);     /* kept for reuse, or unmapped */
         return;
     }
 
@@ -921,6 +1064,20 @@ bool kheap_check_consistency(char *problem, size_t size)
     if (requested != live_requested)
         FAIL("%lu bytes requested by live blocks, %lu counted", requested, live_requested);
 
+    /* Every large block kept for reuse: still poison, still counted. */
+    uint64_t kept_found = 0;
+    for (int i = 0; i < KEPT_SLOTS; i++) {
+        size_t bad;
+        if (kept[i].base == 0 || kept[i].pages == 0)
+            continue;               /* free, or being poisoned right now */
+        if (!kept_intact(kept[i].base, kept[i].pages, &bad))
+            FAIL("kept large block %p was modified after being freed (byte %zu)",
+                 (void *)kept[i].base, bad);
+        kept_found += kept[i].pages;
+    }
+    if (kept_found != kept_pages)
+        FAIL("%lu pages of large blocks kept for reuse, %lu counted", kept_found, kept_pages);
+
 out:
     spin_unlock_irqrestore(&heap_lock, flags);
     return ok;
@@ -929,16 +1086,40 @@ out:
 
 /*
  * Give back the one empty slab each class keeps for quick reuse (see
- * kfree). Nothing is lost: the next allocation of that class just takes a
- * fresh page. Used where the exact number of free pages matters - a
- * memory-leak test compares it before and after some work, and whether a
- * class happens to hold a cached empty slab at that moment depends on the
- * order of the last few frees, not on whether anything leaked.
+ * kfree), and the large blocks kept for reuse (LARGE BLOCKS KEPT FOR
+ * REUSE). Nothing is lost: the next allocation just takes fresh pages.
+ * Used where the exact number of free pages matters - a memory-leak test
+ * compares it before and after some work, and whether a class happens to
+ * hold a cached empty slab at that moment depends on the order of the
+ * last few frees, not on whether anything leaked.
  */
 size_t kheap_trim(void)
 {
     size_t released = 0;
+    uintptr_t bases[KEPT_SLOTS];
+    uint64_t counts[KEPT_SLOTS];
+    int n = 0;
     uint64_t flags = spin_lock_irqsave(&heap_lock);
+    for (int i = 0; i < KEPT_SLOTS; i++) {
+        if (kept[i].base == 0 || kept[i].pages == 0)
+            continue;               /* free, or being poisoned right now */
+        bases[n] = kept[i].base;
+        counts[n++] = kept[i].pages;
+        kept_pages -= kept[i].pages;
+        kept[i].base = 0;
+        kept[i].pages = 0;
+    }
+    spin_unlock_irqrestore(&heap_lock, flags);
+    for (int i = 0; i < n; i++) {
+        size_t bad;
+        if (!kept_intact(bases[i], counts[i], &bad))
+            panic("kheap_trim: kept large block %p was modified after being freed "
+                  "(byte %zu)", (void *)bases[i], bad);
+        vmm_free((void *)bases[i], counts[i]);
+        released += counts[i];
+    }
+
+    flags = spin_lock_irqsave(&heap_lock);
     for (int i = 0; i < CLASS_COUNT; i++) {
         struct slab *s = classes[i].empty_cache;
         if (s == NULL)
@@ -972,6 +1153,7 @@ void kheap_get_stats(struct kheap_stats *stats)
     stats->peak_bytes = peak_bytes;
     stats->failed_allocations = failed_allocations;
     stats->large_live = large_live;
+    stats->large_kept_pages = kept_pages;
     for (int i = 0; i < CLASS_COUNT; i++) {
         stats->class_size[i] = class_sizes[i];
         stats->class_live[i] = class_live[i];

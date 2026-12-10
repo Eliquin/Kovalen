@@ -63,7 +63,8 @@ void stats_memory(struct memory_stats *out)
      * is a heap object, counted with the heap). */
     out->file_cache = cache.blocks * PAGE_SIZE;
     out->file_cache_dirty = cache.dirty * PAGE_SIZE;
-    out->kernel_heap = (heap.slab_pages + heap.large_pages + heap.registry_pages) * PAGE_SIZE;
+    out->kernel_heap = (heap.slab_pages + heap.large_pages + heap.large_kept_pages +
+                        heap.registry_pages) * PAGE_SIZE;
     out->kernel_heap_used = heap.live_bytes;
     out->page_tables = vmm.table_pages * PAGE_SIZE;
     out->failed_allocations = summary.failed_allocations;

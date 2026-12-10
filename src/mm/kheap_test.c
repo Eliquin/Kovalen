@@ -496,3 +496,62 @@ KTEST(kheap_failed_realloc_keeps_the_original)
     kfree(q);
     KCHECK(heap_consistent());
 }
+
+/* LARGE BLOCKS KEPT FOR REUSE (kheap.c, PLAN.md K254): a freed large block
+ * of a few pages stays mapped, poisoned, and the next request of that size
+ * gets it back zeroed - no unmap, so no TLB shootdown. A write after the
+ * free is still caught; kheap_trim gives everything back. The other CPUs
+ * stand still meanwhile (one of them could take the block). */
+KTEST(kheap_freed_large_blocks_are_kept_poisoned_and_reused)
+{
+    smp_pause_others();
+    kheap_trim();                               /* nothing kept to start */
+    uint64_t kept_at_start = heap_stats().large_kept_pages;
+    uint8_t *a = kmalloc(5000);                 /* two pages             */
+    if (a == NULL) {
+        smp_resume_others();
+        KCHECK(a != NULL);
+    }
+    memset(a, 0x5A, 5000);
+    kfree(a);
+    uint64_t kept = heap_stats().large_kept_pages;
+    uint8_t *b = kmalloc(6000);                 /* two pages: it again   */
+    if (b == NULL) {
+        smp_resume_others();
+        KCHECK(b != NULL);
+    }
+    bool zeroed = true;
+    for (size_t i = 0; zeroed && i < 6000; i++)
+        zeroed = b[i] == 0;
+    enum kheap_status live = kheap_check(b);
+    kfree(b);
+
+    /* A write after the free: found in the poison, then repaired. With
+     * interrupts off, so no handler takes the damaged block meanwhile. */
+    char problem[160];
+    uint64_t flags = irq_save();
+    uint8_t saved = b[100];
+    b[100] = 0;
+    bool found = !kheap_check_consistency(problem, sizeof problem);
+    b[100] = saved;
+    bool repaired = kheap_check_consistency(problem, sizeof problem);
+    irq_restore(flags);
+
+    size_t released = kheap_trim();
+    uint64_t value;
+    int gone = probe_read_u64(b, &value);       /* unmapped now          */
+    smp_resume_others();
+
+    KCHECK(a != NULL);
+    KCHECK_EQ(kept_at_start, 0);
+    KCHECK_EQ(kept, 2);
+    KCHECK(b == a);
+    KCHECK(zeroed);
+    KCHECK_EQ(live, KHEAP_OK);
+    KCHECK(found);
+    KCHECK(repaired);
+    KCHECK(released >= 2);
+    KCHECK_EQ(heap_stats().large_kept_pages, 0);
+    KCHECK_EQ(gone, -EFAULT);
+    KCHECK(heap_consistent());
+}

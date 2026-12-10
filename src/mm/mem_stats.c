@@ -138,7 +138,8 @@ void mem_stats_print(mem_stats_printer print, const char *indent, bool with_map)
     print("%s  by size:    ", indent);
     for (int i = 0; i < KHEAP_CLASS_COUNT; i++)
         print(" %u:%lu", h.class_size[i], h.class_live[i]);
-    print("  large:%lu (%lu pages)\n", h.large_live, h.large_pages);
+    print("  large:%lu (%lu pages; %lu kept for reuse)\n", h.large_live, h.large_pages,
+          h.large_kept_pages);
 
     print("%sKernel space:  %lu of %lu pages in %lu allocations (with guard pages)\n",
           indent, v.kva_used_pages, v.kva_total_pages, v.kva_allocations);

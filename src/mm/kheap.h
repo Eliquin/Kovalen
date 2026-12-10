@@ -78,6 +78,8 @@ struct kheap_stats {
     uint64_t large_pages;       /* pages used for large blocks             */
     uint64_t registry_pages;    /* pages of the large-block registry       */
     uint64_t large_live;        /* large blocks in use                     */
+    uint64_t large_kept_pages;  /* freed large blocks kept mapped for reuse
+                                   (kheap.c; kheap_trim gives them back)    */
     uint64_t peak_bytes;        /* the most live_bytes ever, since boot    */
     uint64_t failed_allocations;/* requests (size > 0) that got NULL: out of
                                    memory, or an impossible size           */
@@ -87,8 +89,9 @@ struct kheap_stats {
 void kheap_get_stats(struct kheap_stats *stats);
 
 /* Release the empty slabs the size classes keep cached for reuse (one per
- * class at most); returns how many pages went back. For leak tests that
- * compare free pages exactly (kheap.c explains why). */
+ * class at most) and the freed large blocks kept mapped for reuse (a few
+ * of up to 32 KiB each); returns how many pages went back. For leak tests
+ * that compare free pages exactly (kheap.c explains why). */
 size_t kheap_trim(void);
 
 #endif
