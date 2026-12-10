@@ -31,6 +31,8 @@ static const struct app builtin_apps[] = {
       "paint", NULL, false, NULL },
     { "music", "Music", "Play MP3, FLAC and WAV songs; your music library by album and artist",
       "music", NULL, false, NULL },
+    { "video", "Video Player", "Play films and series (MKV, MP4, AVI, WebM...), with subtitles",
+      "video", NULL, false, NULL },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", NULL, false, NULL },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",

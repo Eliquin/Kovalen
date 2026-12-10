@@ -1261,8 +1261,13 @@ processor), laid during the musl port:
       `avtest` decodes 32 clips in Kovalen exactly as the same versions do
       on the build machine, survives damaged files, and measures 1080p
       speed (`avtest --bench`, for the Legion) (docs/MUSL.md section 8.5)
-- [ ] A media player on them. Hardware decoding needs a GPU driver: far
-      off
+- [x] A media player on them: the Video Player (`video`), a musl window
+      program on FFmpeg - a reader and two decoding threads, the picture
+      kept in step with the sound, scaled by libswscale straight into the
+      window; text subtitles and `.srt` files; seeking, full screen, a
+      bar that hides itself; Files opens videos in it (docs/MUSL.md
+      section 3.1). Everything is decoded on the processor: hardware
+      decoding needs a GPU driver, far off
 
 **Safe saving** (from an outside review of Kondensar; its fixes are in;
 details in PLAN.md "Safe saving"):

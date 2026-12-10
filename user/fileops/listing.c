@@ -67,6 +67,24 @@ static bool is_audio_extension(const char *ext)
     return false;
 }
 
+/* The films and series the Video Player plays (user/musl/video): the
+ * containers of its FFmpeg (docs/MUSL.md 8.5). */
+static bool is_video_extension(const char *ext)
+{
+    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts",
+                                         "m2ts", "mts", "mpg", "mpeg", "ogv", "flv" };
+    for (size_t i = 0; i < sizeof video / sizeof video[0]; i++) {
+        const char *a = ext, *b = video[i];
+        while (*a != '\0' && *b != '\0' && (*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return true;
+    }
+    return false;
+}
+
 /* The pictures Kovalen reads (gfx/image.h), by extension: "PNG image" for
  * "png", NULL for anything else. */
 static const char *image_type_name(const char *ext)
@@ -99,6 +117,8 @@ enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
         return KIND_IMAGE;
     if (is_audio_extension(ext))
         return KIND_AUDIO;
+    if (is_video_extension(ext))
+        return KIND_VIDEO;
     return is_text_extension(ext) ? KIND_TEXT : KIND_FILE;
 }
 
@@ -315,6 +335,16 @@ void type_text_for(enum item_kind kind, const char *name, char *out, size_t size
         out[n] = '\0';
         if (n + 1 < size)
             strlcpy(out + n, " audio", size - n);
+        return;
+    }
+    case KIND_VIDEO: {
+        /* "MKV video", "MP4 video". */
+        size_t n = 0;
+        for (; ext[n] != '\0' && n < 8 && n + 1 < size; n++)
+            out[n] = (char)(ext[n] >= 'a' && ext[n] <= 'z' ? ext[n] - 32 : ext[n]);
+        out[n] = '\0';
+        if (n + 1 < size)
+            strlcpy(out + n, " video", size - n);
         return;
     }
     case KIND_FILE:

@@ -1,6 +1,7 @@
 FFmpeg's libraries on this stick: their licence and where their source is
 
-/bin/avtest is linked statically with five libraries of FFmpeg
+/bin/video (the Video Player) and /bin/avtest are linked statically
+with five libraries of FFmpeg
 @FFMPEG_VERSION@ - libavformat, libavcodec, libswscale, libswresample and
 libavutil - and with dav1d @DAV1D_VERSION@ (its notice is dav1d.txt, next
 to this file). FFmpeg is free software under the GNU Lesser General
@@ -20,14 +21,18 @@ BUILT UNCHANGED
   No file of FFmpeg's or dav1d's source is changed. They are built by
   their own configure/Makefile and meson with Kovalen's musl as the C
   library; user/musl/ffmpeg.mk in Kovalen's source repository gives
-  every option. avtest itself is Kovalen's (user/musl/tests/avtest.c,
-  MIT licence).
+  every option. The two programs themselves are Kovalen's, MIT licence:
+  the Video Player is user/musl/video/ (with Kovalen's window, drawing
+  and sound libraries, libkovalen-musl.a, built from user/), avtest is
+  user/musl/tests/avtest.c.
 
 RELINKING (the LGPL's section 6)
-  Kovalen's source repository holds everything needed to build avtest
-  again - its source, the build rules, and the scripts that fetch the
-  exact FFmpeg and dav1d sources above - so it can be rebuilt and
-  relinked with a changed or newer FFmpeg: after `make avtest`, change
-  the source in build/musl/ffmpeg-src, run
-  `make -C build/musl/ffmpeg-obj install`, delete build/musl/bin/avtest
-  and run `make avtest` again.
+  Kovalen's source repository holds everything needed to build both
+  programs again - their sources, the build rules, and the scripts that
+  fetch the exact FFmpeg and dav1d sources above - so they can be
+  rebuilt and relinked with a changed or newer FFmpeg: after `make video
+  avtest`, change the source in build/musl/ffmpeg-src, run
+  `make -C build/musl/ffmpeg-obj install`, delete build/musl/bin/video
+  and build/musl/bin/avtest and run `make video avtest` again (the
+  program objects are linked against the installed libraries in
+  build/musl/av/lib; user/musl/video/video.mk has the exact command).

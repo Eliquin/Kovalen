@@ -544,6 +544,8 @@ static void open_selected(void)
         return;
     static const char *const images[] = { "png", "jpg", "jpeg", "bmp", "gif", NULL };
     static const char *const audio[] = { "mp3", "flac", "wav", NULL };
+    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts",
+                                          "m2ts", "mts", "mpg", "mpeg", "ogv", "flv", NULL };
     uint32_t i = selected_entry();
     const char *name = index_name(app.cur, i);
     if (entry_is_dir(&app.cur->entries[i]))
@@ -552,6 +554,8 @@ static void open_selected(void)
         launch("imgview", path, NULL);
     else if (has_extension(name, audio))
         launch("music", path, NULL);
+    else if (has_extension(name, video))
+        launch("video", path, NULL);
     else if (is_program(path))
         launch(path, NULL, NULL);
     else

@@ -61,7 +61,7 @@ SHIM_DIR="${SHIM_DIR:-shim}"
 FIRMWARE_DIR="${FIRMWARE_DIR:-firmware}"
 EXTERNAL_DIR="${EXTERNAL_DIR:-external}"
 LIMINE_VERSION="${LIMINE_VERSION:-$(sed -n 's/^LIMINE_VERSION := *//p' GNUmakefile)}"
-MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes avtest}"
+MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes avtest video}"
 WHERE="/res/licenses"
 
 # A variable's value in a fetch script: NAME="value".
@@ -256,7 +256,7 @@ component sqlite "SQLite" "$SQLITE_VERSION" "Public domain" \
     "https://sqlite.org/2026/sqlite-autoconf-$SQLITE_NUMBER.tar.gz, SHA-256 $SQLITE_SHA (tools/fetch_sqlite.sh)" \
     < "$work/sqlite.in"
 
-# FFmpeg (LGPL 2.1+, linked statically into avtest): first the source note
+# FFmpeg (LGPL 2.1+, linked statically into video and avtest): first the source note
 # (user/musl/ffmpeg-SOURCE.txt.in: the exact release, its SHA-256, built
 # unchanged, how to relink), then FFmpeg's LICENSE.md and the LGPL 2.1.
 {
@@ -269,12 +269,12 @@ component sqlite "SQLite" "$SQLITE_VERSION" "Public domain" \
     tar -xJOf "$FFMPEG_TAR" "ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1"
 } > "$work/ffmpeg.in"
 component ffmpeg "FFmpeg" "$FFMPEG_VERSION" "LGPL 2.1 or later" \
-    "/bin/avtest: libavformat, libavcodec, libswscale, libswresample and libavutil, built unchanged with musl and linked statically" \
+    "/bin/video and /bin/avtest: libavformat, libavcodec, libswscale, libswresample and libavutil, built unchanged with musl and linked statically" \
     "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz, SHA-256 $FFMPEG_SHA (tools/fetch_ffmpeg.sh)" \
     < "$work/ffmpeg.in"
 tar -xJOf "$DAV1D_TAR" "dav1d-$DAV1D_VERSION/COPYING" > "$work/dav1d.in"
 component dav1d "dav1d" "$DAV1D_VERSION" "BSD-2-Clause" \
-    "/bin/avtest: the AV1 decoder FFmpeg uses (libdav1d), built unchanged with musl" \
+    "/bin/video and /bin/avtest: the AV1 decoder FFmpeg uses (libdav1d), built unchanged with musl" \
     "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D_VERSION/dav1d-$DAV1D_VERSION.tar.xz, SHA-256 $DAV1D_SHA (tools/fetch_dav1d.sh)" \
     < "$work/dav1d.in"
 

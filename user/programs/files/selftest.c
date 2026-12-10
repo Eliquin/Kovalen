@@ -259,6 +259,7 @@ static bool build_tree(void)
 static void test_listing(void)
 {
     struct listing l;
+    char program_for_kind[FILE_PATH_MAX];
     int err = listing_load(&l, at("src"));
     CHECK(err == 0, "list src: %s", error_name(err));
     if (err < 0)
@@ -312,6 +313,13 @@ static void test_listing(void)
     CHECK(kind_for("/tmp", "a.m4a", FILE_TYPE_FILE) == KIND_FILE, "kind of a.m4a");
     type_text_for(KIND_AUDIO, "a.flac", text, sizeof text);
     CHECK(strcmp(text, "FLAC audio") == 0, "type text of a.flac: %s", text);
+    /* Films in the Video Player. */
+    CHECK(kind_for("/tmp", "Film.MKV", FILE_TYPE_FILE) == KIND_VIDEO, "kind of Film.MKV");
+    CHECK(kind_for("/tmp", "e01.mp4", FILE_TYPE_FILE) == KIND_VIDEO, "kind of e01.mp4");
+    type_text_for(KIND_VIDEO, "a.webm", text, sizeof text);
+    CHECK(strcmp(text, "WEBM video") == 0, "type text of a.webm: %s", text);
+    open_program_for("/tmp/Film.mkv", KIND_VIDEO, program_for_kind);
+    CHECK(strcmp(program_for_kind, "video") == 0, "a film opens in: %s", program_for_kind);
     listing_free(&l);
 
     CHECK(listing_load(&l, at("nothing-here")) == -ENOENT, "a missing folder");

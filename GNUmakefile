@@ -157,13 +157,14 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest
+                 minigzip sqlite3 muslwindow muslframes avtest video
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
 # for video; avtest: FFmpeg's decoding speed on the Legion), and
-# muslwindow, the window-and-sound demo of the bridge.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes avtest
+# muslwindow, the window-and-sound demo of the bridge; and video, the
+# Video Player (user/musl/video: FFmpeg and the bridge).
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes avtest video
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
@@ -860,6 +861,8 @@ test-plain test-iommu test-one: build/kapps/.made
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
+# --- the Video Player (FFmpeg and the bridge) ---------------------------------
+include user/musl/video/video.mk
 test: fuzz-net-quick
 
 # --- the licence notices, /res/licenses (LICENSES, above; PLAN.md K259) ------

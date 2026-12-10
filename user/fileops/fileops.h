@@ -130,6 +130,7 @@ enum item_kind {
     KIND_TEXT,          /* .txt and other text: Notepad                 */
     KIND_FILE,          /* anything else: Notepad too                   */
     KIND_AUDIO,         /* .mp3, .flac, .wav: Music                     */
+    KIND_VIDEO,         /* .mkv, .mp4, .avi, .webm...: the Video Player */
     KIND_COUNT
 };
 
