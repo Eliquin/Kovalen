@@ -39,6 +39,18 @@ static long take(struct input_client *c, struct input_event *out, size_t max)
     return input_read(c, out, max, 0, false);
 }
 
+/* Waits up to 5 s for at least one event: the desktop is told to draw
+ * only after the secure screen has been stopped, which comes after the
+ * lock is cleared, so under load it can arrive a little later. */
+static long take_within(struct input_client *c, struct input_event *out, size_t max)
+{
+    uint64_t end = timer_uptime_ms() + 5000;
+    long n;
+    while ((n = take(c, out, max)) == 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(10);
+    return n;
+}
+
 static void press(uint16_t key)
 {
     input_report_key(key, true);
@@ -311,7 +323,7 @@ static void crashing_secure_screen_body(struct ktest_context *ktest_ctx, struct 
     while (session_locked() && timer_uptime_ms() < end)
         thread_sleep_ms(20);
     KCHECK(!session_locked());
-    KCHECK_EQ(take(c->desktop, c->ev, 32), 1);
+    KCHECK_EQ(take_within(c->desktop, c->ev, 32), 1);
     KCHECK_EQ(c->ev[0].type, INPUT_EVENT_EXPOSE);
     press(KEY_B);
     release(KEY_B);
