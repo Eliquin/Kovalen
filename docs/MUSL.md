@@ -1373,7 +1373,7 @@ build machine's `pkg-config` (`PKG_CONFIG_LIBDIR=build/musl/av/lib/pkgconfig`,
 --disable-avdevice --disable-avfilter --disable-network --disable-autodetect
 --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm
 --disable-everything --enable-libdav1d --enable-protocol=file
---enable-demuxer=matroska,mov,avi,mpegts,mpegps,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf
+--enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf
 --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg
 --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*'
 --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub
@@ -1391,8 +1391,8 @@ programs, devices, filters, network or GPU decoding (no GPU driver);
 `--disable-debug` (DWARF would quadruple the libraries); threads and the
 x86 SIMD code because 1080p on the processor needs every core and AVX2.
 In: 70 decoders (configure adds `h263` for MPEG-4 and MS-MPEG-4, `vp3`
-for Theora; 36 of them PCM variants), 15 demuxers (MKV/WebM, MP4/MOV,
-AVI, MPEG-TS, MPEG-PS, Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
+for Theora; 36 of them PCM variants), 16 demuxers (MKV/WebM, MP4/MOV,
+AVI, MPEG-TS, MPEG-PS, MPEG video (which MPEG-PS needs to find MPEG-1/2 pictures, K342), Ogg, FLV, WAV, MP3, AAC, FLAC, SRT, ASS, WebVTT,
 ASF/WMA), 19 parsers, 6 bitstream filters, the `file` protocol. AV1 is
 dav1d (FFmpeg's own AV1 decoder only drives GPUs); `mp3` and `mp2` are
 FFmpeg's fixed-point decoders. musl's `iconv` is used (configure probes

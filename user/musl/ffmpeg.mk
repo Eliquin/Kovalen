@@ -83,7 +83,7 @@ FFMPEG_CONFIGURE := \
     --disable-avdevice --disable-avfilter --disable-network --disable-autodetect \
     --disable-hwaccels --disable-debug --enable-pthreads --enable-x86asm --x86asmexe=nasm \
     --disable-everything --enable-libdav1d --enable-protocol=file \
-    --enable-demuxer=matroska,mov,avi,mpegts,mpegps,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf \
+    --enable-demuxer=matroska,mov,avi,mpegts,mpegps,mpegvideo,ogg,flv,wav,mp3,aac,flac,srt,ass,webvtt,asf \
     --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v3,theora,mjpeg \
     --enable-decoder=aac,aac_latm,ac3,eac3,dca,mp3,mp2,opus,vorbis,flac,alac,truehd,wmav2,'pcm_*' \
     --enable-decoder=subrip,srt,ass,ssa,movtext,webvtt,dvdsub,pgssub \
@@ -160,7 +160,7 @@ $(AV_DIR)/.dav1d: $(DAV1D_SRC)/.unpacked $(MUSL_DIR)/dav1d-cross.txt $(MESON) $(
 	$(call build_dav1d,$(MUSL_DIR)/dav1d-obj,$(AV_DIR),$(MUSL_DIR)/dav1d-cross.txt)
 	@touch $@
 
-$(FFMPEG_STAMP): $(FFMPEG_SRC)/.unpacked $(AV_DIR)/.dav1d $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+$(FFMPEG_STAMP): $(FFMPEG_SRC)/.unpacked $(AV_DIR)/.dav1d user/musl/ffmpeg.mk $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC FFmpeg $(FFMPEG_VERSION)'s libraries (its own configure and Makefile)"
 	$(call build_ffmpeg,$(MUSL_DIR)/ffmpeg-obj,$(AV_DIR),--enable-cross-compile \
 	    --arch=x86_64 --target-os=linux --cc=$(abspath $(MUSL_CC)))
@@ -180,7 +180,7 @@ $(HOST_AV_DIR)/av/.dav1d: $(DAV1D_SRC)/.unpacked $(MESON)
 	@echo "  CC   libdav1d.a for this machine (the tests' references)"
 	$(call build_dav1d,$(HOST_AV_DIR)/dav1d-obj,$(HOST_AV_DIR)/av,)
 	@touch $@
-$(HOST_AV_STAMP): $(FFMPEG_SRC)/.unpacked $(HOST_AV_DIR)/av/.dav1d
+$(HOST_AV_STAMP): $(FFMPEG_SRC)/.unpacked $(HOST_AV_DIR)/av/.dav1d user/musl/ffmpeg.mk
 	@echo "  CC   FFmpeg $(FFMPEG_VERSION)'s libraries for this machine (the tests' references)"
 	$(call build_ffmpeg,$(HOST_AV_DIR)/ffmpeg-obj,$(HOST_AV_DIR)/av,)
 	@touch $@
