@@ -1735,6 +1735,33 @@ static int node_store(struct fat_volume *v, struct fat_node *n)
     return n->slot == NO_SLOT ? 0 : slot_write(v, n->dir, n->slot, &n->de);
 }
 
+/*
+ * A name was added to, removed from or renamed in the directory that
+ * holds `path`: that directory's "last modified" becomes now, as Windows
+ * does, so that a program looking at a folder's time (the desktop and
+ * Files, every 2 s) sees the change (PLAN.md K315). Through its node when
+ * it is open, so that the open copy of its entry doesn't write the old
+ * time back later. The root has no entry and so no time. The change
+ * itself is done by then: a failure here is not returned as its.
+ */
+static void dir_changed(struct fat_volume *v, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL)
+        return;                         /* in the root */
+    struct fat_entry e;
+    bool is_root;
+    if (walk(v, path, (size_t)(slash - path), &e, &is_root) < 0 || is_root ||
+        !(e.de.attr & ATTR_DIRECTORY))
+        return;
+    struct fat_node *n = node_get(v, &e);
+    if (n == NULL)
+        return;
+    touch_modified(&n->de);
+    (void)node_store(v, n);
+    node_put(n);
+}
+
 /* ------------------------------------------------------------ file data -- */
 
 /*
@@ -2013,6 +2040,7 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
         }
         if (err < 0)
             return err;
+        dir_changed(v, path);
         /* Its owner, now that it exists. */
         err = walk_owned(v, path, strlen(path), &e, &is_root, &owner);
         if (err < 0)
@@ -2228,10 +2256,12 @@ static int fat_mkdir(struct filesystem *fs, const char *path)
         new_entry_template(&template, ATTR_DIRECTORY, cluster);
         err = entry_create(v, parent, name, strlen(name), &template, &e);
     }
-    if (err < 0)
+    if (err < 0) {
         free_chain(v, cluster);
-    else
+    } else {
         layout_changed(v, parent);
+        dir_changed(v, path);
+    }
     return err;
 }
 
@@ -2262,6 +2292,8 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
             return err;
     }
     err = entry_delete(v, &e);
+    if (err == 0)
+        dir_changed(v, path);
     if (err == 0 && first != 0)
         err = free_chain(v, first);
     if (is_dir)
@@ -2364,6 +2396,10 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
         layout_changed(v, source.dir);
         layout_changed(v, parent);
     }
+    if (err == 0) {
+        dir_changed(v, from);
+        dir_changed(v, to);
+    }
     return err;
 }
 
@@ -2449,6 +2485,8 @@ static int fat_replace(struct filesystem *fs, const char *from, const char *to)
                   "it leaves", v->dev->name, to, error_name(err));
         return err;
     }
+    dir_changed(v, from);
+    dir_changed(v, to);
     if (old_first != 0 && old_first != entry_cluster(&d))
         err = free_chain(v, old_first);     /* 3 */
     return err;

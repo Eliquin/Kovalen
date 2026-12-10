@@ -2958,7 +2958,7 @@ static void watch_folder(void)
     unix_time(&now);
     if (file_stat(full.path, &info) == 0 && info.type == FILE_TYPE_DIR &&
         info.modified == watch_modified &&
-        !(watch_modified == watch_read_at && now > watch_read_at))
+        !folder_time_unsure(watch_modified, watch_read_at, now))
         return;                         /* nothing new */
     reload(NULL, 0);
 }

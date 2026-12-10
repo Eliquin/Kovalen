@@ -555,10 +555,10 @@ uint64_t icons_tick(void)
         int64_t now = 0;
         unix_time(&now);
         int err = file_stat(icons.folder, &info);
-        /* Changed - or changed within the second it was read in, which
-         * the time alone can't tell (seconds): read it again then. */
+        /* Changed - or perhaps changed within the seconds it was read
+         * in, which the time alone can't tell: read it again then. */
         if (err < 0 || info.modified != icons.modified ||
-            (icons.modified == icons.read_at && now > icons.read_at))
+            folder_time_unsure(icons.modified, icons.read_at, now))
             reload();
     }
     uint64_t wait = icons.next_poll - desktop.now;

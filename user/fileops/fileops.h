@@ -186,6 +186,18 @@ int  listing_load_ex(struct listing *out, const char *path, const volatile uint3
 /* Frees what the listing owns (a view's borrowed names are left alone). */
 void listing_free(struct listing *l);
 
+/*
+ * Watching a folder by its modification time (Files and the desktop look
+ * every 2 s; there are no change notifications, K164): a folder read at
+ * `read_at` whose time was `modified` - may it have changed by `now`
+ * although file_stat still says `modified`? Times are whole seconds, and
+ * FAT's are even ones: a change within the same two seconds as the
+ * reading leaves the folder's time as it was (PLAN.md K315). Then it
+ * should be read again once those seconds are over. 0 (unknown: a FAT
+ * root has no time) says nothing either way: false.
+ */
+bool folder_time_unsure(int64_t modified, int64_t read_at, int64_t now);
+
 /* A filtered VIEW of `full`: the items `keep` says yes to (all, when
  * `keep` is NULL), in full's order, each with `origin` set to its index
  * in `full`. The names are not copied: the view borrows full's, so it
