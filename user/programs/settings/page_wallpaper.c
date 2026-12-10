@@ -241,6 +241,10 @@ static void list_folder(const char *folder)
     while (queue_len < MAX_QUEUE && dir_read(dir, &entry) == 1) {
         if (entry.type != FILE_TYPE_FILE || entry.size < MIN_FILE || !is_picture_name(entry.name))
             continue;
+        /* The login screen's own picture (Glass Waves with the logo
+         * moved up) is not a wallpaper to choose. */
+        if (strcmp(folder, "/res") == 0 && strcmp(entry.name, "login.png") == 0)
+            continue;
         char path[FILE_PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", folder, entry.name) >= (int)sizeof path)
             continue;

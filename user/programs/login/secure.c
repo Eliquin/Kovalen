@@ -153,7 +153,7 @@ static void make_backgrounds(void)
     if (sc.have_blurred)
         gfx_surface_free(&sc.blurred);
     sc.have_blurred = false;
-    sc.have_sharp = login_load_wallpaper(&sc.sharp, s->width, s->height, 0);
+    sc.have_sharp = login_load_wallpaper(&sc.sharp, DEFAULT_WALLPAPER, s->width, s->height, 0);
     if (!sc.have_sharp)
         return;
     int32_t tw = (s->width + 15) / 16, th = (s->height + 15) / 16;

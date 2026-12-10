@@ -131,9 +131,10 @@ static enum target target_at(int32_t x, int32_t y)
 
 /* ---------------------------------------------------------- drawing -- */
 
-/* The wallpaper, covering a `width` x `height` picture, darkened by
+/* A wallpaper covering a `width` x `height` picture, darkened by
  * `shade` (alpha). Also used by the secure screen (secure.c). */
-bool login_load_wallpaper(struct gfx_surface *out, int32_t width, int32_t height, uint8_t shade)
+bool login_load_wallpaper(struct gfx_surface *out, const char *path, int32_t width,
+                          int32_t height, uint8_t shade)
 {
     if (gfx_surface_alloc(out, width, height) < 0)
         return false;
@@ -141,7 +142,8 @@ bool login_load_wallpaper(struct gfx_surface *out, int32_t width, int32_t height
     gfx_fill_gradient(out, all, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48),
                       GFX_VERTICAL);
     struct gfx_surface image;
-    if (gfx_image_load("/res/wallpaper.png", &image, NULL) == 0) {
+    if (gfx_image_load(path, &image, NULL) == 0 ||
+        gfx_image_load(DEFAULT_WALLPAPER, &image, NULL) == 0) {
         /* Cover the screen, cropped to its shape. */
         struct gfx_rect src = gfx_surface_rect(&image);
         int64_t lhs = (int64_t)image.width * height;
@@ -167,7 +169,8 @@ static void paint_background(void)
     struct gfx_surface *s = surface();
     if (have_background)
         gfx_surface_free(&background);
-    have_background = login_load_wallpaper(&background, s->width, s->height, 90);
+    have_background = login_load_wallpaper(&background, LOGIN_WALLPAPER, s->width, s->height,
+                                           90);
 }
 
 static void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *text, bool primary,

@@ -9,8 +9,15 @@
 #include <stdint.h>
 #include "gfx/gfx.h"
 
-/* The wallpaper, covering `width` x `height`, darkened by `shade`. */
-bool login_load_wallpaper(struct gfx_surface *out, int32_t width, int32_t height, uint8_t shade);
+/* A wallpaper (`path`, or Glass Waves if that can't be read), covering
+ * `width` x `height`, darkened by `shade`. */
+bool login_load_wallpaper(struct gfx_surface *out, const char *path, int32_t width,
+                          int32_t height, uint8_t shade);
+
+/* The login screen's own picture: Glass Waves with the Kovalen logo
+ * moved up, above the card (tools/make_login_wallpaper.py). */
+#define LOGIN_WALLPAPER "/res/login.png"
+#define DEFAULT_WALLPAPER "/res/wallpaper.png"
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`
  * and ending at `bottom`; returns the top of the first line. */
