@@ -38,6 +38,9 @@
  *   queueorder  SIGUSR1 blocked until a SIGUSR2; then exit with how many
  *               SIGUSR1s came (-1: not from senders 101, 102... in order)
  *   blockall    block every signal, handle SIGUSR2 (as "ready"), wait
+ *   reaporder N N rounds of: SIGCHLD blocked, start a child, wait for it,
+ *               unblock - its SIGCHLD must come right then (K280); exit
+ *               code = the rounds where it did not
  */
 #include "kovalen.h"
 
@@ -804,6 +807,41 @@ static void nested_fault_handler(int sig, struct signal_info *info,
     *bad_pointer = 1;                   /* SIGSEGV is blocked here: a crash */
 }
 
+/* reaporder (K280): once a wait for a child has returned, that child's
+ * SIGCHLD has been sent, so a program that waits for every child it
+ * starts never gets one of them late, in some later step. Each round
+ * blocks SIGCHLD, starts a child, waits for it and unblocks: exactly one
+ * SIGCHLD must be delivered as the unblock returns. */
+static int reap_order(const char *rounds_text)
+{
+    int64_t rounds = 0;
+    parse_int(rounds_text, &rounds);
+    signal_handle(SIGCHLD, counting_handler, 0);
+    const char *exit0[] = { "signaltest", "exit", "0" };
+    int wrong = 0;
+    for (int64_t i = 0; i < rounds; i++) {
+        handled[SIGCHLD] = 0;
+        signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGCHLD), NULL);
+        int64_t pid = spawn("signaltest", exit0, 3);
+        if (pid < 0) {
+            printf("signaltest reaporder: spawn gave %ld\n", (long)pid);
+            return 1000;
+        }
+        int code = -1;
+        wait_child(pid, &code);
+        signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGCHLD), NULL);
+        int seen = handled[SIGCHLD];
+        if (seen != 1) {
+            wrong++;
+            printf("signaltest reaporder: round %ld: SIGCHLD ran %d times as it was "
+                   "unblocked, not 1\n", (long)i, seen);
+            sleep_ms(20);               /* a late one lands before the next round */
+        }
+    }
+    signal_default(SIGCHLD);
+    return wrong;
+}
+
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[1];
@@ -879,6 +917,8 @@ static int helper(int argc, char **argv)
         for (;;)
             sleep_ms(1000);
     }
+    if (strcmp(mode, "reaporder") == 0 && argc > 2)
+        return reap_order(argv[2]);
     if (strcmp(mode, "segvignored") == 0 || strcmp(mode, "segvtwice") == 0) {
         if (mode[4] == 'i')
             signal_ignore(SIGSEGV);

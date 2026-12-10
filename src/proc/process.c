@@ -932,40 +932,37 @@ void process_exit(int exit_code)
             ended_code = child->exit_code;
         }
     }
-    if (adopter != NULL) {
-        adopter->references++;
-        if (ended_child != 0)
-            wait_queue_wake_all(&adopter->child_waiters);
+    if (adopter != NULL && ended_child != 0) {
+        /* SIGCHLD first, under the same lock (see step 4). */
+        signal_child_ended_locked(adopter, ended_child, ended_code);
+        wait_queue_wake_all(&adopter->child_waiters);
     }
     spin_unlock_irqrestore(&process_lock, flags);
-    if (adopter != NULL) {
-        if (ended_child != 0)
-            signal_child_ended(adopter, ended_child, ended_code);
-        process_put(adopter);
-    }
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
         process_release(list_entry(node, struct process, sibling_node));
 
     /* 4. Become a zombie: record the exit code and tell anyone waiting -
-     *    the parent also with SIGCHLD (ignored unless it has a handler). */
+     *    the parent also with SIGCHLD (ignored unless it has a handler).
+     *    The SIGCHLD goes in the same hold of the lock (K280): sent after
+     *    it, a parent on another processor could collect this child, go
+     *    on, and block SIGCHLD for a later child before this one's
+     *    arrived - then counting one SIGCHLD too many. It even goes
+     *    before the state changes, which process_has_ended reads without
+     *    the lock. */
     flags = spin_lock_irqsave(&process_lock);
     leave_locked(p, self, exit_code);
     p->exit_code = exit_code;
     p->end_ms = timer_uptime_ms();
-    p->state = PROCESS_ZOMBIE;
-    wait_queue_wake_all(&p->exit_waiters);
     struct process *parent = p->parent;
-    if (parent != NULL) {
-        parent->references++;
+    if (parent != NULL)
+        signal_child_ended_locked(parent, p->pid, exit_code);
+    __atomic_store_n(&p->state, PROCESS_ZOMBIE, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&p->exit_waiters);
+    if (parent != NULL)
         wait_queue_wake_all(&parent->child_waiters);
-    }
     spin_unlock_irqrestore(&process_lock, flags);
     poll_notify(p);                     /* process handles (SYS_PROCESS) */
-    if (parent != NULL) {
-        signal_child_ended(parent, p->pid, exit_code);
-        process_put(parent);
-    }
 
     /* 5. End the thread. When the scheduler has freed its stack, it drops
      *    the thread's reference to this process (process_thread_released). */
