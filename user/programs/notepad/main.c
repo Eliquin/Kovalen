@@ -2102,6 +2102,8 @@ static void open_argument(const char *argument, char *message, size_t size,
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
+        return notepad_save_only(argv[3], argv[4]);
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
         return notepad_selftest();
     if (argc > 2 || (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)))

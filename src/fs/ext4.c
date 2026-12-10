@@ -1301,6 +1301,21 @@ static int ext4_rename(struct filesystem *fs, const char *from, const char *to)
     return can_write(volume_of(fs)) ? ext4_w_rename(fs, from, to) : -EROFS;
 }
 
+static int ext4_sync(struct filesystem *fs);
+
+/* Replace (struct fs_ops): ext4's rename over an existing file already is
+ * one journal transaction (the name set to the new inode, the old one's
+ * link dropped - an orphan freed at the next mount if the cut comes
+ * before its last open goes): after a cut, the journal's replay makes it
+ * all or nothing. The commit makes it durable before this returns. */
+static int ext4_replace(struct filesystem *fs, const char *from, const char *to)
+{
+    if (!can_write(volume_of(fs)))
+        return -EROFS;
+    int err = ext4_w_rename(fs, from, to);
+    return err < 0 ? err : ext4_sync(fs);
+}
+
 static int ext4_chmod(struct filesystem *fs, const char *path, uint32_t mode)
 {
     return can_write(volume_of(fs)) ? ext4_w_chmod(fs, path, mode) : -EROFS;
@@ -1432,7 +1447,7 @@ static const struct fs_ops ext4_ops = {
     .open = ext4_open, .close = ext4_close, .read = ext4_read, .write = ext4_write,
     .truncate = ext4_truncate, .readdir = ext4_readdir, .fstat = ext4_fstat,
     .stat = ext4_stat, .mkdir = ext4_mkdir, .unlink = ext4_unlink, .rmdir = ext4_rmdir,
-    .rename = ext4_rename, .chmod = ext4_chmod, .chown = ext4_chown,
+    .rename = ext4_rename, .replace = ext4_replace, .chmod = ext4_chmod, .chown = ext4_chown,
     .symlink = ext4_symlink, .readlink = ext4_readlink, .link = ext4_link,
     .sync = ext4_sync, .statfs = ext4_statfs, .unmount = ext4_unmount,
     .fsync = ext4_fsync, .stamp = ext4_stamp,

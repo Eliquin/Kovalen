@@ -1664,7 +1664,7 @@ int vfs_volume_plug(const char *path, uint64_t *out)
     return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
 }
 
-static int rename_once(const char *from, const char *to);
+static int rename_once(const char *from, const char *to, bool replace);
 
 int vfs_rename(const char *from, const char *to)
 {
@@ -1672,18 +1672,61 @@ int vfs_rename(const char *from, const char *to)
      * replaces. */
     drop_cached(from, true);
     drop_cached(to, true);
-    int err = rename_once(from, to);
+    int err = rename_once(from, to, false);
     if (err == -EBUSY && drop_cached_volume(from))
-        err = rename_once(from, to);
+        err = rename_once(from, to, false);
     return err;
 }
 
-static int rename_once(const char *from, const char *to)
+int vfs_replace(const char *from, const char *to)
+{
+    /* As rename: the idle cached pages of both files go. `to` is the
+     * file a link there names (rename_once follows it too). */
+    char target[FILE_PATH_MAX];
+    if (vfs_realpath(to, true, target) == 0)
+        drop_cached(target, false);
+    drop_cached(from, false);
+    int err = rename_once(from, to, true);
+    if (err == -EBUSY && drop_cached_volume(from))
+        err = rename_once(from, to, true);
+    return err;
+}
+
+/* Lock held: what replace adds to rename's checks, then the driver. The
+ * source must be a file; the target a file, or not there (then it is a
+ * rename). */
+static int replace_locked(struct filesystem *fs, const char *from, const char *to,
+                          const struct cred *c)
+{
+    struct file_info source, target;
+    int err = fs->ops->stat(fs, from, &source);
+    if (err < 0)
+        return err;
+    if (source.type != FILE_TYPE_FILE)
+        return source.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    err = fs->ops->stat(fs, to, &target);
+    if (err == -ENOENT)
+        return fs->ops->rename(fs, from, to);
+    if (err < 0)
+        return err;
+    if (target.type != FILE_TYPE_FILE)
+        return target.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    /* Replacing deletes the old file: the sticky rule applies to it. */
+    if (!cred_is_root(c)) {
+        err = check_remove(fs, to, c);
+        if (err < 0)
+            return err;
+    }
+    return fs->ops->replace != NULL ? fs->ops->replace(fs, from, to) : -ENOSYS;
+}
+
+static int rename_once(const char *from, const char *to, bool replace)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
     int err = vfs_realpath(from, false, a);
+    /* A saver replaces the file a link names, not the link. */
     if (err == 0)
-        err = vfs_realpath(to, false, b);
+        err = vfs_realpath(to, replace, b);
     if (err < 0)
         return err;
     if (strcmp(a, b) == 0)
@@ -1731,7 +1774,8 @@ static int rename_once(const char *from, const char *to)
         if (err == 0)
             err = security_store_guard(fa, rel_b);
         if (err == 0)
-            err = fa->ops->rename(fa, rel_a, rel_b);
+            err = replace ? replace_locked(fa, rel_a, rel_b, &cred)
+                          : fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     release(fb);
@@ -1918,6 +1962,37 @@ int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs,
     err = fn(fs, arg);
     mutex_unlock(&fs->lock);
     release(fs);
+    return err;
+}
+
+int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode)
+{
+    char fresh[FILE_PATH_MAX];
+    if (ksnprintf(fresh, sizeof fresh, "%s.new", path) >= sizeof fresh)
+        return -ENAMETOOLONG;
+    struct vfs_file *file;
+    int err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    if (err < 0)
+        return err;
+    const uint8_t *p = data;
+    size_t done = 0;
+    while (err == 0 && done < size) {
+        long n = vfs_write(file, p + done, size - done);
+        err = n < 0 ? (int)n : n == 0 ? -ENOSPC : 0;
+        done += n > 0 ? (size_t)n : 0;
+    }
+    /* The new bytes on the disk before the name is theirs. */
+    if (err == 0)
+        err = vfs_file_sync(file);
+    vfs_close(file);
+    if (err == 0 && mode != 0) {
+        int chmod_err = vfs_chmod(fresh, mode);
+        err = chmod_err == -ENOSYS ? 0 : chmod_err;
+    }
+    if (err == 0)
+        err = vfs_replace(fresh, path);
+    if (err < 0)
+        vfs_unlink(fresh);
     return err;
 }
 

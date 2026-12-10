@@ -1589,6 +1589,8 @@ static void on_sigterm(int sig, struct signal_info *info, struct signal_context 
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
+        return music_save_only(argv[3], argv[4]);
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         if (argc > 3 || (argc == 3 && strcmp(argv[2], "fast") != 0))
             return usage();

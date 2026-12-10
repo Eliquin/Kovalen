@@ -1,0 +1,182 @@
+# Saving a file safely: `file_replace`
+
+This is the design of Kovalen's atomic replace (PLAN.md "Safe saving",
+step 1; debt rows K251 and K252). It is the contract the code and the
+power-cut tests are written against. When the code and this file
+disagree, one of them is a bug.
+
+## 1. The promise
+
+A program saves `PATH` by writing the new content under a temporary name
+next to it, syncing that file, and then calling
+
+    file_replace(temp, PATH)        /* SYS_FILE_REPLACE, 92 */
+
+From the moment the call returns, `PATH` holds the new file on the disk.
+If the power goes at **any** moment before or during the save, `PATH`
+holds, after the next mount, either the whole old file or the whole new
+one, byte for byte: never a short, empty or missing file, never a mix.
+This holds on FAT32, exFAT and ext4 (NTFS is read-only; the RAM file
+system has no power cut to survive).
+
+What a cut may leave besides that is garbage that hurts nobody: the
+temporary file (a name the saver chose and can recognise), or clusters
+marked used that no file owns ("lost": the volume is marked dirty and
+`disk check ... repair`, chkdsk or fsck give them back).
+
+## 2. The call
+
+`file_replace(from, to)`:
+
+- `from` must be a file (a folder: -EISDIR; anything else: -EINVAL).
+- If `to` is not there, it is an ordinary rename.
+- If `to` is a file, it is replaced in one step. A folder: -EISDIR.
+  Never across volumes (-EXDEV). A file open anywhere: -EBUSY (the VFS
+  first drops cached pages that nobody holds, then tries once more). A
+  read-only file on FAT/exFAT: -EACCES, as deleting it would be. A user
+  other than root needs the same right as for deleting `to`.
+- A link at `to` is followed: the file it points at is replaced and the
+  link stays (what an editor saving through a link expects).
+- When the call returns 0, the change is on the disk (each driver ends
+  with a write barrier or a journal commit).
+- A driver without the operation: -ENOSYS (NTFS's read-only driver and
+  the boot volume never get that far: -EROFS).
+
+In the kernel the call is `vfs_replace`; `vfs_save_atomic(path, data,
+size, mode)` is the whole save for content in memory (it writes
+`path.new`, syncs it, replaces). In user space `kovalen.h` has
+`file_replace`, and `user/lib/safesave.c` the whole save:
+
+    struct file_save s;
+    if (file_save_begin(&s, path) == 0) {      /* PATH.kvsave-PID-N    */
+        file_save_write(&s, data, size);       /* or write s.handle    */
+        err = file_save_commit(&s);            /* sync, mode, replace  */
+    }
+    /* or, for content in memory: file_save_atomic(path, data, size) */
+
+`file_save_commit` copies the old file's permissions onto the new file
+before the replace, and on any failure deletes the temporary file and
+leaves the old one untouched. `file_save_begin` refuses a folder
+(-EISDIR) and a read-only file (-EACCES) before writing anything.
+
+## 3. Why each file system's replace is crash-safe
+
+The whole argument is the same everywhere: find the **one write** that
+switches the name from the old data to the new data, make sure everything
+the new data needs is on the disk *before* it (a barrier: the cache
+written out and the device flushed), and free the old data only *after*
+it. Then a cut before the write leaves the old file, and a cut after it
+leaves the new one.
+
+The saver has already synced the new file (`file_sync`), so its data,
+its cluster chain or extents and its directory entry are on the disk
+when the replace starts.
+
+### FAT32 (and FAT12/16) - `fat_replace`
+
+A FAT file's name, first cluster and size live together in its 32-byte
+short directory entry; its long name is in the entries just before it.
+
+0. Barrier.
+1. The new file's own entry (and its long-name entries) are deleted;
+   barrier. A cut from here on leaves the old file under its name and the
+   new file's clusters lost.
+2. The **old file's short entry is rewritten in place**: the new file's
+   first cluster, size, attributes and modified and accessed times go
+   into it; the name, the long name, the case bits and the creation time
+   stay. A 32-byte entry never crosses a sector, so this is one sector
+   write: the moment the name changes. Barrier.
+3. The old file's clusters are freed.
+
+A rename-based save would need to delete the old entry and write the new
+name elsewhere (FAT directories are clusters anywhere on the disk): two
+writes in two places, with a moment between them when the name is
+missing. That is the gap K252 described.
+
+### exFAT - `exfat_replace`
+
+An exFAT name is an *entry set*: a file entry (attributes, times, the
+set's checksum), a stream entry (first cluster, sizes, the NoFatChain
+flag) and one or more name entries. The file and stream entries are the
+two that change; the checksum covers the whole set, so a torn write is
+seen, never trusted.
+
+0. Barrier.
+1. The new file's set is deleted; barrier (as on FAT, a cut leaves lost
+   clusters at worst).
+2. The old set's file and stream entries get the new file's attributes,
+   times, NoFatChain flag, sizes and first cluster and a new checksum
+   (the name and the creation time kept), written in **one sector write**
+   when the two entries lie in one sector. Barrier.
+3. The old file's clusters are freed.
+
+The two entries lie in one sector unless the set starts at the last
+32-byte slot of a 512-byte sector. Kovalen never starts a set there:
+`dir_find_room` skips that slot (and, when the set would start on an
+"end" entry there, writes an unused entry first, since only "end"
+entries may follow an "end" entry). So every set Kovalen made can be
+replaced in place.
+
+A set made by another system may start at that slot. Then the replace
+writes a **new set** with the name and the new data elsewhere in the
+folder (in one sector), barrier, deletes the old set, barrier. A cut
+between those two leaves the name in the folder twice, once with each
+file, both whole and both with good checksums; lookups find the first.
+No data is lost, but the folder has a duplicate name until someone
+deletes one (PLAN.md K320: `disk check` doesn't repair duplicates yet).
+
+### ext4 - `ext4_replace`
+
+The ext4 driver writes through its journal: a rename over an existing
+file (remove the old name, add the new one, free the old inode and its
+blocks) is one journal transaction, and a transaction is replayed whole
+or not at all at the next mount. The replace is that rename followed by
+a journal commit, so it is on the disk when the call returns.
+
+### The RAM file system - `ramfs_replace`
+
+The old node is freed and the new one renamed under the lock; there is
+no disk.
+
+## 4. The savers
+
+Every program that saves a file now goes through this path:
+
+| Saver | How |
+|---|---|
+| Notepad (`notepad/fileio.c`), its recovery file (`recovery.c`) | `file_save_*`; recovery: sync, `file_replace` |
+| Paint (`paint/fileio.c`) | `file_save_*` |
+| Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
+| Music's library cache (`music/library.c`) | `file_save_atomic` |
+| Search's index (`search/persist.c`) | `file_save_*` (the new file 0600) |
+| The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
+| The calendar library (`lib/calendar.c`) | the same |
+| securityk's store files | `NAME.new`, sync, `file_replace` |
+| The firewall's rules (`net/firewall.c`) | `vfs_save_atomic` (0600) |
+| The time zone (`sched/clock.c`) | `vfs_save_atomic` |
+| Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
+
+The loaders still understand what older builds left (`.old`/`.new`
+files, a moved-aside old file): nothing new creates them.
+
+## 5. The tests
+
+`src/proc/safe_save_test.c` runs each saver's real save code - the
+programs' `--selftest save PATH N` modes (Notepad, Paint, Photos, Music,
+Search, `settingstest save`, the calendar, securityk) and the kernel
+functions (`firewall_store_write`, `clock_zone_write`) - over an old file
+on a FAT32, an exFAT and an ext4 RAM disk, with the disk's writes cut
+silently after a budget of sectors (`src/test/ktest_disk.h`): 32 cuts
+spread across the save and the unmount after it, then cuts halving the
+gap around the write where the name changes. After each cut the volume
+is mounted from what reached the disk and the name must hold the whole
+old file or the whole new one.
+
+- `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
+  with sets placed at the end of a sector on purpose
+  (`exfat_test_place_anywhere`).
+- `safe_save_replace_rules`: the call's rules on the RAM file system,
+  FAT32, exFAT and ext4 (over a file, a missing target, folders, across
+  volumes, a case change, an open target).
+- The programs' own self-tests make each step of a save fail (write,
+  sync, replace) and check that the old file stays and nothing is left.

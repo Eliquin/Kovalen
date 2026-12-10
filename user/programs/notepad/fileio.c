@@ -34,19 +34,15 @@
  * would be gone and the new one incomplete. So:
  *
  *   1. the text goes into a NEW file next to the old one,
- *      "name.notepad-tmpN", which is then pushed to the disk (sync) - so
- *      the next steps never put an unwritten file in the old one's place;
- *   2. the old file is renamed to "name.notepad-oldN";
- *   3. the new file gets the old one's permissions and is renamed to the
- *      real name;
- *   4. the old one is deleted.
+ *      "name.kvsave-PID-N" (file_save_begin, the C library);
+ *   2. it is pushed to the disk (file_sync) - so the next step never puts
+ *      an unwritten file in the old one's place;
+ *   3. it gets the old one's permissions and takes its place in one step
+ *      (file_replace), which a power cut can't leave half done.
  *
- * Any failure undoes the steps before it, so the original is untouched.
- * Kovalen's rename never replaces an existing file (it fails with
- * -EEXIST), which is why the old file is moved aside instead of being
- * renamed over in one atomic step as on Unix. The only moment the real
- * name doesn't exist is between steps 2 and 3, and even a power cut
- * there leaves BOTH versions on the disk under their temporary names.
+ * Any failure deletes the new file, so the original is untouched; a power
+ * cut at any moment leaves the name with the whole old text or the whole
+ * new one (docs/SAFE_SAVING.md).
  */
 #include "notepad.h"
 
@@ -423,132 +419,45 @@ int doc_write_contents(const struct document *doc, int handle)
     return err;
 }
 
-static bool exists(const char *path)
-{
-    struct file_info info;
-    return file_stat(path, &info) == 0;
-}
-
-/* A name next to `path` that doesn't exist yet: path + suffix + digit. */
-static int sibling_name(const char *path, const char *suffix, char *out, size_t size)
-{
-    for (int i = 0; i < 100; i++) {
-        size_t n = snprintf(out, size, "%s.%s%d", path, suffix, i);
-        if (n >= size)
-            return -ENAMETOOLONG;
-        if (!exists(out))
-            return 0;
-    }
-    return -EEXIST;
-}
-
 int doc_save(struct document *doc, const char *path, char *detail, size_t detail_size)
 {
     detail[0] = '\0';
     const char *name = path_base_name(path);
     int err = path[0] == '\0' || name[0] == '\0' ? -EINVAL : 0;
-    struct file_info info;
-    bool replacing = false;
-    if (err == 0) {
-        int r = file_stat(path, &info);
-        if (r == 0) {
-            replacing = true;
-            if (info.type == FILE_TYPE_DIR)
-                err = -EISDIR;
-            else if (info.attributes & FILE_ATTR_READ_ONLY)
-                err = -EPERM;
-        } else if (r != -ENOENT) {
-            err = r;
-        }
-    }
 
-    /* 1. The new text into a new file. */
-    char temp[FILE_PATH_MAX], backup[FILE_PATH_MAX];
-    int handle = -1;
+    /* 1. The new text into a new file next to the old one (the library
+     * refuses a folder or a read-only file, and makes the new file with
+     * FILE_EXCLUSIVE: never one that appeared meanwhile). */
+    struct file_save save;
     if (err == 0)
-        err = sibling_name(path, "notepad-tmp", temp, sizeof temp);
-    if (err == 0) {
-        /* EXCLUSIVE: never write into a file that appeared meanwhile. */
-        handle = file_open(temp, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
-        if (handle < 0)
-            err = handle;
-    }
+        err = file_save_begin(&save, path);
+    if (err == -EACCES)
+        err = -EPERM;                   /* "the file may be read-only" */
     if (err < 0) {
         snprintf(detail, detail_size, "Notepad can't save %s. %s", name, np_error_text(err));
         return err;
     }
-    err = doc_write_contents(doc, handle);
+    err = doc_write_contents(doc, save.handle);
     if (err == 0 && np_save_fail_step == 1)
         err = -ENOSPC;                  /* self-test: "the disk is full" */
-    int close_err = handle_close(handle);
-    if (err == 0 && close_err < 0)
-        err = close_err;
-    /* The new text must be on the disk before it takes the old one's
-     * place: a crash after the rename must not leave an empty file. */
-    if (err == 0)
-        err = fs_sync_path(temp);
     if (err < 0) {
-        file_delete(temp);
+        file_save_abort(&save);
         snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
                  name, np_error_text(err));
         return err;
     }
-
-    /* The same permissions as the file it replaces (best effort: the
-     * text is saved either way). */
-    if (replacing && info.mode != 0)
-        file_chmod(temp, info.mode & FILE_MODE_BITS);
-
-    if (replacing) {
-        /* 2. The old file aside... */
-        err = sibling_name(path, "notepad-old", backup, sizeof backup);
-        if (err == 0)
-            err = np_save_fail_step == 2 ? -EIO : file_rename(path, backup);
-        if (err < 0) {
-            file_delete(temp);
-            snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
-                     name, np_error_text(err));
-            return err;
-        }
-        /* 3. ...the new one in its place... */
-        err = np_save_fail_step == 3 ? -EIO : file_rename(temp, path);
-        if (err < 0) {
-            int restored = file_rename(backup, path);
-            file_delete(temp);
-            if (restored == 0)
-                snprintf(detail, detail_size,
-                         "Notepad can't save %s. %s The file was not changed.", name,
-                         np_error_text(err));
-            else
-                snprintf(detail, detail_size,
-                         "Notepad can't save %s. %s The old version is safe in %s.", name,
-                         np_error_text(err), backup);
-            return err;
-        }
-    } else {
-        err = np_save_fail_step == 3 ? -EIO : file_rename(temp, path);
-        if (err < 0) {
-            file_delete(temp);
-            snprintf(detail, detail_size, "Notepad can't save %s. %s", name, np_error_text(err));
-            return err;
-        }
-    }
-
-    /* Push it all to the disk now: "Saved" should mean saved - and before
-     * the old file's space is given back (FAT frees a deleted file's
-     * clusters in a sector written before the directory's: deleted in the
-     * same write-back as the renames, a power cut could leave the name
-     * over freed clusters). */
-    err = fs_sync_path(path);
+    /* 2. and 3. Synced, then in the old file's place in one step (with
+     * its permissions); on any failure the old file is untouched and the
+     * new one gone. */
+    file_save_fail_step = np_save_fail_step == 2 ? FILE_SAVE_FAIL_SYNC
+                        : np_save_fail_step == 3 ? FILE_SAVE_FAIL_REPLACE : 0;
+    err = file_save_commit(&save);
+    file_save_fail_step = 0;
     if (err < 0) {
-        snprintf(detail, detail_size, "%s was written, but the disk reported an error while "
-                 "storing it. %s", name, np_error_text(err));
+        snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
+                 name, np_error_text(err));
         return err;
     }
-    /* 4. ...and the old one gone. If it can't be deleted, the save still
-     * succeeded; a leftover backup is untidy, not harmful. */
-    if (replacing)
-        file_delete(backup);
     if (path != doc->path)
         strlcpy(doc->path, path, sizeof doc->path);
     doc_mark_saved(doc);

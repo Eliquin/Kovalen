@@ -154,22 +154,15 @@ int recovery_job_step(struct recovery_job *job, const struct document *doc, size
     if (err == 0 && job->written < job->length)
         return 0;                       /* more next time */
     if (err == 0)
-        err = handle_close(job->handle);
-    else
-        handle_close(job->handle);
-    job->handle = -1;
+        err = file_sync(job->handle);
+    int closed = handle_close(job->handle);
     if (err == 0)
-        err = fs_sync_path(job->temp);
-    if (err == 0) {
-        /* The new one is complete and on the disk: now it may replace
-         * the old one (Kovalen's rename never replaces a file). */
-        /* (The deletion on the disk before the rename: FAT frees the
-         * clusters in a sector written before the directory's, so in one
-         * write-back a power cut could leave the name over freed ones.) */
-        if (file_delete(job->file) == 0)
-            fs_sync_path(job->temp);
-        err = file_rename(job->temp, job->file);
-    }
+        err = closed;
+    job->handle = -1;
+    /* The new one is complete and on the disk: now it takes the old
+     * one's place, in one step a power cut can't leave half done. */
+    if (err == 0)
+        err = file_replace(job->temp, job->file);
     if (err < 0) {
         file_delete(job->temp);
         job->active = false;

@@ -85,6 +85,15 @@ struct fs_ops {
     int  (*unlink)(struct filesystem *fs, const char *path);     /* files       */
     int  (*rmdir)(struct filesystem *fs, const char *path);      /* empty dirs  */
     int  (*rename)(struct filesystem *fs, const char *from, const char *to);
+    /* SYS_FILE_REPLACE (optional; NULL: -ENOSYS): the FILE `from` takes
+     * the place of the FILE `to` in one step that a power cut cannot
+     * leave half done - after a cut, `to` names the whole old file or
+     * the whole new one, never nothing and never a mix. The VFS has
+     * checked both are files and `to` exists; a `to` that is `from`
+     * itself spelled in another case is a rename. Open files: as rename
+     * (-EBUSY where the driver refuses it). Returns once the new name is
+     * on the disk. See docs/SAFE_SAVING.md for how each driver does it. */
+    int  (*replace)(struct filesystem *fs, const char *from, const char *to);
     /* Permissions (abi/file.h). The VFS has checked who may; the driver
      * stores what it can. NULL: the filesystem has no permissions to
      * change (-ENOSYS). New files and directories get the caller's
@@ -317,6 +326,21 @@ int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);
 int  vfs_rename(const char *from, const char *to);
+/* SYS_FILE_REPLACE: the file `from` replaces the file `to` atomically,
+ * even across a power cut (struct fs_ops' replace; docs/SAFE_SAVING.md):
+ * once it returns, `to` names the new file on the disk. `to` not there:
+ * a plain rename. Files only (-EISDIR for a folder on either side), on
+ * one volume (-EXDEV). A link as `to` is followed: the file it names is
+ * replaced. Permissions: those of renaming `from`, and of deleting `to`.
+ * -ENOSYS where the file system has no replace. */
+int  vfs_replace(const char *from, const char *to);
+/* A saver's whole job, for the kernel's own files (the time zone, the
+ * firewall's rules): `size` bytes of `data` into a new file next to
+ * `path` (path + ".new"), synced (vfs_file_sync), then vfs_replace over
+ * `path`, which gets `mode` (0: the file system's default). After a
+ * power cut at any point, `path` holds the whole old file or the whole
+ * new one. A leftover path + ".new" from an earlier cut is overwritten. */
+int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode);
 /* Change a file's mode (the owner or root: else -EPERM) / owner and group
  * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
  * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */

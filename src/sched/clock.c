@@ -168,7 +168,8 @@ static int check_writable_u64(uint64_t address)
  *     offset_minutes = 60
  *     name = Berlin, Paris, Rome
  * Read the first time someone asks once /home/root is there; written
- * (clock.conf.new, then renamed over) when root chooses a zone.
+ * (clock.conf.new, synced, then put in its place in one step:
+ * vfs_save_atomic) when root chooses a zone.
  */
 #define ZONE_FOLDER "/home/root/Settings"
 #define ZONE_PATH   ZONE_FOLDER "/clock.conf"
@@ -248,38 +249,28 @@ static void zone_load(void)
         klog_warn("Clock: %s could not be understood; no time zone", ZONE_PATH);
 }
 
-/* Under zone_lock. */
-static int zone_save(const struct clock_zone *z)
+int clock_zone_write(const char *path, const struct clock_zone *z)
 {
     char text[128];
     size_t n = ksnprintf(text, sizeof text, "# The time zone (Settings, Date & Time)\n"
                          "offset_minutes = %d\nname = %s\n", z->offset_minutes, z->name);
     if (n >= sizeof text)
         return -EINVAL;
+    /* path.new, synced, then put in the old file's place in one step:
+     * a power cut leaves the old zone or the new one, never none. */
+    return vfs_save_atomic(path, text, n, 0);
+}
+
+/* Under zone_lock. */
+static int zone_save(const struct clock_zone *z)
+{
     struct cred saved = cred_begin_system_work();
     struct file_info info;
     int err = 0;
     if (vfs_stat(ZONE_FOLDER, &info) != 0)
         err = vfs_stat("/home/root", &info) == 0 ? vfs_mkdir(ZONE_FOLDER) : -ENOENT;
-    struct vfs_file *file = NULL;
     if (err == 0)
-        err = vfs_open(ZONE_PATH ".new", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
-    if (err == 0) {
-        long w = vfs_write(file, text, n);
-        vfs_close(file);
-        err = w == (long)n ? 0 : (w < 0 ? (int)w : -EIO);
-    }
-    /* On the disk before the name changes: a power cut must not leave
-     * the zone's name over an empty file. */
-    if (err == 0)
-        err = vfs_sync_path(ZONE_PATH ".new");
-    if (err == 0) {
-        /* (The deletion on the disk before the rename: FAT frees the
-         * clusters in a sector written before the directory's.) */
-        if (vfs_unlink(ZONE_PATH) == 0)
-            vfs_sync_path(ZONE_PATH ".new");
-        err = vfs_rename(ZONE_PATH ".new", ZONE_PATH);
-    }
+        err = clock_zone_write(ZONE_PATH, z);
     cred_end_system_work(saved);
     return err;
 }

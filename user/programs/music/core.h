@@ -608,5 +608,8 @@ extern const size_t music_test_file_count;
 
 /* `music --selftest [fast]`: 0 if every check passed (selftest.c). */
 int music_selftest(int argc, char **argv);
+/* `music --selftest save PATH N`: a library made from N saved to PATH as
+ * the library cache is (library_save; the power-cut test). 0 or 1. */
+int music_save_only(const char *path, const char *number);
 
 #endif

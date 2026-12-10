@@ -706,6 +706,31 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     return 0;
 }
 
+/* Replace (struct fs_ops): nothing here survives a power cut anyway, and
+ * the file system lock makes the two steps one - the old name goes, the
+ * new file takes it. Checked first, so that neither step can fail after
+ * the other is done. Two names of one file: nothing to do (POSIX). */
+static int ramfs_replace(struct filesystem *fs, const char *from, const char *to)
+{
+    struct ramfs *r = ramfs_of(fs);
+    int err;
+    struct ram_node *n = walk(r, from, NULL, NULL, &err);
+    if (n == NULL)
+        return err;
+    struct ram_node *old = walk(r, to, NULL, NULL, &err);
+    if (old == NULL)
+        return err;
+    if (old->inode == n->inode)
+        return 0;
+    if (n->inode->type != FILE_TYPE_FILE || old->inode->type != FILE_TYPE_FILE)
+        return -EISDIR;
+    if (!r->unlink_open && (n->inode->open_count > 0 || old->inode->open_count > 0))
+        return -EBUSY;
+    old->parent->inode->modified = now();
+    free_node(r, old);
+    return ramfs_rename(fs, from, to);
+}
+
 static int ramfs_symlink(struct filesystem *fs, const char *path, const char *target)
 {
     struct ram_node *parent;
@@ -836,7 +861,7 @@ static const struct fs_ops ramfs_ops = {
     .open = ramfs_open, .close = ramfs_close, .read = ramfs_read, .write = ramfs_write,
     .truncate = ramfs_truncate, .readdir = ramfs_readdir, .fstat = ramfs_fstat,
     .stat = ramfs_stat, .mkdir = ramfs_mkdir, .unlink = ramfs_unlink,
-    .rmdir = ramfs_rmdir, .rename = ramfs_rename, .sync = ramfs_sync,
+    .rmdir = ramfs_rmdir, .rename = ramfs_rename, .replace = ramfs_replace, .sync = ramfs_sync,
     .statfs = ramfs_statfs, .unmount = ramfs_unmount,
     .chmod = ramfs_chmod, .chown = ramfs_chown,
     .symlink = ramfs_symlink, .readlink = ramfs_readlink, .link = ramfs_link,

@@ -13,13 +13,13 @@
  * picture, then decodes. A file can contain anything: every failure ends
  * with the old picture untouched and a sentence saying why.
  *
- * SAVING is safe, like Notepad's (and with the same steps):
+ * SAVING is safe, like Notepad's (the C library's file_save):
  *   1. write the new file under a temporary name next to the target,
- *   2. move the old file (if any) aside to a backup name,
- *   3. rename the temporary file to the target's name,
- *   4. delete the backup.
- * A full disk, a removed disk or any other failure undoes what was done:
- * the old file is never lost or left half-written. The BMP is written
+ *   2. sync it,
+ *   3. put it in the old file's place in one step (file_replace).
+ * A full disk, a removed disk or any other failure deletes the new file:
+ * the old file is never lost or left half-written, and a power cut
+ * leaves the whole old picture or the whole new one. The BMP is written
  * row by row through a 64 KiB buffer, so saving a 4000 x 3000 picture
  * needs no 36 MB copy of it.
  */
@@ -279,128 +279,45 @@ static int write_bmp(int handle, const struct gfx_surface *img, int bits)
     return err;
 }
 
-static bool exists(const char *path)
-{
-    struct file_info info;
-    return file_stat(path, &info) == 0;
-}
-
-/* A name next to `path` that doesn't exist yet: path + suffix + digit. */
-static int sibling_name(const char *path, const char *suffix, char *out, size_t size)
-{
-    for (int i = 0; i < 100; i++) {
-        size_t n = snprintf(out, size, "%s.%s%d", path, suffix, i);
-        if (n >= size)
-            return -ENAMETOOLONG;
-        if (!exists(out))
-            return 0;
-    }
-    return -EEXIST;
-}
-
 int picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,
                  size_t detail_size)
 {
     detail[0] = '\0';
     const char *name = path_base_name(path);
     int err = path[0] == '\0' || name[0] == '\0' ? -EINVAL : 0;
-    bool replacing = false;
-    if (err == 0) {
-        struct file_info info;
-        int r = file_stat(path, &info);
-        if (r == 0) {
-            replacing = true;
-            if (info.type == FILE_TYPE_DIR)
-                err = -EISDIR;
-            else if (info.attributes & FILE_ATTR_READ_ONLY)
-                err = -EPERM;
-        } else if (r != -ENOENT) {
-            err = r;
-        }
-    }
 
-    /* 1. The new picture into a new file. */
-    char temp[FILE_PATH_MAX], backup[FILE_PATH_MAX];
-    int handle = -1;
+    /* 1. The new picture into a new file next to the old one (the library
+     * refuses a folder and a read-only file). */
+    struct file_save save;
     if (err == 0)
-        err = sibling_name(path, "paint-tmp", temp, sizeof temp);
-    if (err == 0) {
-        /* EXCLUSIVE: never write into a file that appeared meanwhile. */
-        handle = file_open(temp, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
-        if (handle < 0)
-            err = handle;
-    }
+        err = file_save_begin(&save, path);
+    if (err == -EACCES)
+        err = -EPERM;
     if (err < 0) {
         snprintf(detail, detail_size, "Paint can't save %s. %s", name, paint_error_text(err));
         return err;
     }
-    err = write_bmp(handle, img, bits);
-    int close_err = handle_close(handle);
-    if (err == 0 && close_err < 0)
-        err = close_err;
-    /* 1b. ...on the disk before any name changes: otherwise a rename can
-     * reach the disk first (the cache writes back later) and a power cut
-     * leaves the picture's name over a short or empty file. */
-    if (err == 0)
-        err = paint_save_fail_step == 4 ? -EIO : fs_sync_path(temp);
+    bool replacing = save.replacing;
+    err = write_bmp(save.handle, img, bits);
     if (err < 0) {
-        file_delete(temp);
+        file_save_abort(&save);
         snprintf(detail, detail_size, "Paint can't save %s. %s %s", name,
                  paint_error_text(err), replacing ? "The file was not changed." : "");
         return err;
     }
-
-    if (replacing) {
-        /* 2. The old file aside... */
-        err = sibling_name(path, "paint-old", backup, sizeof backup);
-        if (err == 0)
-            err = paint_save_fail_step == 2 ? -EIO : file_rename(path, backup);
-        if (err < 0) {
-            file_delete(temp);
-            snprintf(detail, detail_size, "Paint can't save %s. %s The file was not changed.",
-                     name, paint_error_text(err));
-            return err;
-        }
-        /* 3. ...the new one in its place... */
-        err = paint_save_fail_step == 3 ? -EIO : file_rename(temp, path);
-        if (err < 0) {
-            int restored = file_rename(backup, path);
-            file_delete(temp);
-            if (restored == 0)
-                snprintf(detail, detail_size,
-                         "Paint can't save %s. %s The file was not changed.", name,
-                         paint_error_text(err));
-            else
-                snprintf(detail, detail_size,
-                         "Paint can't save %s. %s The old version is safe in %s.", name,
-                         paint_error_text(err), backup);
-            return err;
-        }
-    } else {
-        err = paint_save_fail_step == 3 ? -EIO : file_rename(temp, path);
-        if (err < 0) {
-            file_delete(temp);
-            snprintf(detail, detail_size, "Paint can't save %s. %s", name,
-                     paint_error_text(err));
-            return err;
-        }
-    }
-
-    /* "Saved" should mean on the disk: the new name too - and before the
-     * old file's space is given back (FAT frees a deleted file's clusters
-     * in a sector written before the directory's: deleted in the same
-     * write-back as the renames, a power cut could leave the name over
-     * freed clusters). */
-    err = fs_sync_path(path);
+    /* 2. On the disk before any name changes (else a power cut could
+     * leave the picture's name over a short or empty file), then 3. in
+     * the old file's place in one step a power cut can't leave half done.
+     * Any failure: the new file goes, the old one is untouched. */
+    file_save_fail_step = paint_save_fail_step == 2 ? FILE_SAVE_FAIL_SYNC
+                        : paint_save_fail_step == 3 ? FILE_SAVE_FAIL_REPLACE : 0;
+    err = file_save_commit(&save);
+    file_save_fail_step = 0;
     if (err < 0) {
-        snprintf(detail, detail_size, "%s was written, but the disk reported an error while "
-                 "storing it. %s", name, paint_error_text(err));
+        snprintf(detail, detail_size, "Paint can't save %s. %s %s", name,
+                 paint_error_text(err), replacing ? "The file was not changed." : "");
         return err;
     }
-    /* 4. ...and the old one gone. A leftover backup (if it can't be
-     * deleted) is untidy, not harmful: the save succeeded. */
-    if (replacing)
-        file_delete(backup);
     return 0;
 }
 

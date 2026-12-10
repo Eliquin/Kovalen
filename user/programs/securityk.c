@@ -56,6 +56,11 @@ static int write_all(int handle, const void *data, size_t size)
     return 0;
 }
 
+/* NAME's new content: NAME.new written and synced, then in NAME's place
+ * in one step (file_replace): a power cut leaves the whole old store file
+ * or the whole new one, never none and never a short one. (The kernel
+ * still reads NAME.new when NAME is missing: what builds before
+ * file_replace could leave, deleting NAME before the rename.) */
 static int replace(const char *path, const void *data, size_t size)
 {
     char temporary[FILE_PATH_MAX];
@@ -65,32 +70,43 @@ static int replace(const char *path, const void *data, size_t size)
     if (h < 0)
         return h;
     int err = write_all(h, data, size);
-    handle_close(h);
-    /* NAME.new on the disk before NAME changes: otherwise the rename (or
-     * the deletion that leaves the kernel reading NAME.new) can reach the
+    /* On the disk before the name is its: else the replace can reach the
      * disk before the data, and a power cut leaves a short file. */
     if (err == 0)
-        err = fs_sync_path(temporary);
-    if (err == 0) {
-        int gone = file_delete(path);
-        if (gone < 0 && gone != -ENOENT)
-            err = gone;
-        /* NAME gone on the disk before NAME.new takes its name: FAT frees
-         * the clusters in a sector written before the directory's, so in
-         * one write-back with the rename a power cut could leave NAME over
-         * freed clusters - read as damaged, where a missing NAME sends the
-         * kernel to NAME.new. (Its error shows in the last sync.) */
-        else if (gone == 0)
-            fs_sync_path(temporary);
-    }
+        err = file_sync(h);
+    int closed = handle_close(h);
     if (err == 0)
-        err = file_rename(temporary, path);
+        err = closed;
+    /* Saved only once on the disk (file_replace returns then): a disk
+     * that lost the writes fails the change instead of letting it vanish
+     * at the next boot. */
+    if (err == 0)
+        err = file_replace(temporary, path);
     if (err < 0)
         file_delete(temporary);
-    /* Saved only if it reached the disk: a disk that lost the writes
-     * fails the change instead of letting it vanish at the next boot. */
-    int synced = fs_sync_path(path);
-    return err < 0 ? err : synced;
+    return err;
+}
+
+/* `securityk --selftest save PATH N`: store content made from N (the same
+ * N, the same bytes) saved to PATH with replace() above, as a store file
+ * is - for the kernel's power-cut test (src/proc/safe_save_test.c). */
+static int save_only(const char *path, const char *number)
+{
+    static uint8_t data[24 * 1024];
+    uint32_t x = 2166136261u;
+    for (const char *c = number; *c; c++)
+        x = (x ^ (uint8_t)*c) * 16777619u;
+    size_t size = 9000 + x % 12000;
+    for (size_t i = 0; i < size; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        data[i] = (uint8_t)x;
+    }
+    int err = replace(path, data, size);
+    if (err < 0)
+        printf("securityk: saving %s: %s\n", path, error_name(err));
+    return err < 0 ? 1 : 0;
 }
 
 static int append(const char *path, const void *data, size_t size)
@@ -114,6 +130,8 @@ static int append(const char *path, const void *data, size_t size)
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
+        return save_only(argv[3], argv[4]);
     bool stall = argc > 1 && strcmp(argv[1], "--test-stall") == 0;
     if (argc > 1 && strcmp(argv[1], "--test-crash") == 0)
         __builtin_trap();               /* an invalid instruction: a crash */

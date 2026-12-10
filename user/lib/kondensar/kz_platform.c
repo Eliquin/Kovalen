@@ -99,11 +99,14 @@ int kzp_unlink(const char *path)
 }
 
 /* Rename, replacing a file (or link) of the new name - which some file
- * systems refuse (FAT: -EEXIST). Then the old one is moved aside first,
- * and put back if the rename still fails, so `to` is never lost; it is
- * deleted only once `from` has its name - or left to the caller (`kept`),
- * who deletes it once the new name is on the disk. A folder is never
- * replaced. */
+ * systems refuse (FAT, exFAT, the RAM file system: -EEXIST). A file is
+ * then replaced in one step a power cut can't leave half done
+ * (file_replace: the old file or the new one under the name, never
+ * neither). Where that is not there (-ENOSYS), and for a link, the old
+ * one is moved aside first, and put back if the rename still fails, so
+ * `to` is never lost; it is deleted only once `from` has its name - or
+ * left to the caller (`kept`), who deletes it once the new name is on the
+ * disk. A folder is never replaced. */
 int kzp_rename(const char *from, const char *to, char *stranded, size_t size, char *kept,
                size_t kept_size)
 {
@@ -117,6 +120,11 @@ int kzp_rename(const char *from, const char *to, char *stranded, size_t size, ch
     struct file_info info;
     if (file_lstat(to, &info) < 0 || info.type == FILE_TYPE_DIR)
         return err;
+    if (info.type == FILE_TYPE_FILE) {
+        err = file_replace(from, to);
+        if (err != -ENOSYS)
+            return err;
+    }
     /* Move the old file aside under a name nobody else has: never delete a
      * file to make room (it could be another writer's, or the user's). */
     char aside[FILE_PATH_MAX];

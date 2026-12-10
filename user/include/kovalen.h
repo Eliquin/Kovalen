@@ -242,6 +242,12 @@ static inline int dir_delete(const char *path)
 { return (int)syscall1(SYS_DIR_DELETE, path); }
 static inline int file_rename(const char *from, const char *to)
 { return (int)syscall2(SYS_RENAME, from, to); }
+/* The file `from` takes the place of the file `to` in one step a power
+ * cut can't leave half done (SYS_FILE_REPLACE): afterwards `to` names the
+ * whole old file or the whole new one. `to` not there: a rename. Sync
+ * `from` first (file_sync) - or let file_save_atomic do it all. */
+static inline int file_replace(const char *from, const char *to)
+{ return (int)syscall2(SYS_FILE_REPLACE, from, to); }
 /* Links (abi/file.h, LINKS). A symbolic link at `path` holding the text
  * `target` (absolute, or relative to the link's folder); -EPERM on a file
  * system without links (FAT, exFAT). */
@@ -273,6 +279,40 @@ static inline int chdir(const char *path)
 /* Copy the working directory; returns its length. */
 static inline long getcwd(char *buffer, size_t capacity)
 { return syscall2(SYS_GETCWD, buffer, capacity); }
+
+/* ---------------------------------------------------------------------------
+ * Saving a file safely (user/lib/safesave.c; docs/SAFE_SAVING.md). The
+ * new content goes into a new file next to the old one (PATH.kvsave-N),
+ * is synced (file_sync), gets the old file's permissions and then takes
+ * the old one's place with file_replace. A failure at any step leaves the
+ * old file as it was; a power cut at any moment leaves PATH holding the
+ * whole old file or the whole new one - on FAT32, exFAT and ext4 alike.
+ * ------------------------------------------------------------------------- */
+struct file_save {
+    int  handle;                        /* write the new content here    */
+    bool replacing;                     /* PATH was there                */
+    uint32_t mode;                      /* ... with these permissions    */
+    char path[FILE_PATH_MAX];
+    char temp[FILE_PATH_MAX];
+};
+/* Start saving `path`: the new file is made (-EISDIR if path is a folder;
+ * -EACCES if it is a read-only file). Then write to s->handle (or with
+ * file_save_write) and end with file_save_commit or file_save_abort. */
+int  file_save_begin(struct file_save *s, const char *path);
+/* All `size` bytes, however many writes it takes. */
+int  file_save_write(struct file_save *s, const void *data, size_t size);
+/* Sync, close, replace. 0: saved and on the disk. An error: the old file
+ * is untouched and the new one gone. Either way `s` is finished. */
+int  file_save_commit(struct file_save *s);
+/* Give up: the new file goes, the old one stays. */
+void file_save_abort(struct file_save *s);
+/* The whole job for content in memory. */
+int  file_save_atomic(const char *path, const void *data, size_t size);
+/* Self-tests: make the next commit fail at a step (FILE_SAVE_FAIL_SYNC,
+ * FILE_SAVE_FAIL_REPLACE) with -EIO, as a disk would; reset after use. */
+#define FILE_SAVE_FAIL_SYNC    1
+#define FILE_SAVE_FAIL_REPLACE 2
+extern int file_save_fail_step;
 
 /* File locks (abi/file.h, FILE LOCKS): advisory, held by the OPEN (this
  * handle and its copies) until unlocked or closed. type FILE_LOCK_SHARED

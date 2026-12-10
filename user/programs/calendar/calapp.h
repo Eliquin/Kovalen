@@ -46,6 +46,9 @@ void calapp_move(struct cal_event *e, struct cal_date day, int start);
 bool calapp_matches(const struct cal_event *e, const char *query);
 
 int  calendar_selftest(void);
+/* `calendar --selftest save PATH N`: an event made from N added to the
+ * events file PATH with cal_store_add (one save; the power-cut test). */
+int  calendar_save_only(const char *path, const char *number);
 
 /* ------------------------------------------------------------ field.c -- */
 

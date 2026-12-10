@@ -791,25 +791,6 @@ static bool exists(const char *path)
     return file_stat(path, &info) == 0;
 }
 
-static int write_whole(const char *path, const char *data, size_t size)
-{
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-    if (h < 0)
-        return h;
-    int err = 0;
-    size_t done = 0;
-    while (done < size) {
-        long n = file_write(h, data + done, size - done);
-        if (n <= 0) {
-            err = n < 0 ? (int)n : -ENOSPC;
-            break;
-        }
-        done += (size_t)n;
-    }
-    int close_err = handle_close(h);
-    return err ? err : close_err;
-}
-
 int library_save(struct library *lib, const char *path)
 {
     struct text_buffer b = { 0 };
@@ -850,33 +831,13 @@ int library_save(struct library *lib, const char *path)
         free(b.data);
         return -ENOMEM;
     }
-    char new_path[MUSIC_PATH_MAX + 8], old_path[MUSIC_PATH_MAX + 8];
-    path_with(path, ".new", new_path, sizeof new_path);
-    path_with(path, ".old", old_path, sizeof old_path);
-    int err = write_whole(new_path, b.data, b.len);
+    /* A new file, synced, then in the old one's place in one step
+     * (file_save_atomic): a power cut leaves the old cache or the new
+     * one, never none. */
+    int err = file_save_atomic(path, b.data, b.len);
     free(b.data);
-    if (err == 0)
-        err = fs_sync_path(new_path);
-    if (err < 0) {
-        file_delete(new_path);
+    if (err < 0)
         return err;
-    }
-    bool had = exists(path);
-    if (had && (err = file_rename(path, old_path)) < 0) {
-        file_delete(new_path);
-        return err;
-    }
-    if ((err = file_rename(new_path, path)) < 0) {
-        if (had)
-            file_rename(old_path, path);
-        file_delete(new_path);
-        return err;
-    }
-    /* The new name on the disk before the old file's space is given back
-     * (FAT frees clusters in a sector written before the directory's). */
-    fs_sync();
-    if (had)
-        file_delete(old_path);
     lib->dirty = false;
     return 0;
 }
@@ -912,8 +873,9 @@ static int64_t number(const char *s)
 
 int library_load(struct library *lib, const char *path)
 {
-    /* An interrupted save: finish it (the new file is complete if it is
-     * there with the old one but the main file is gone). */
+    /* A save an older build left interrupted (it moved the old file
+     * aside and renamed twice): finish it (the new file is complete if it
+     * is there with the old one but the main file is gone). */
     char new_path[MUSIC_PATH_MAX + 8], old_path[MUSIC_PATH_MAX + 8];
     path_with(path, ".new", new_path, sizeof new_path);
     path_with(path, ".old", old_path, sizeof old_path);

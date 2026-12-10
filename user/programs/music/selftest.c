@@ -1743,3 +1743,32 @@ int music_selftest(int argc, char **argv)
            (unsigned long long)(uptime_ms() - start));
     return failed == 0 ? 0 : 1;
 }
+
+/* `music --selftest save PATH N`: a library of made-up folders from N (the
+ * same N, the same bytes) saved to PATH as the library cache is, with
+ * library_save - the real save. The kernel's power-cut test (src/proc/
+ * safe_save_test.c) runs it with the disk's writes cut at many places. */
+int music_save_only(const char *path, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    struct library lib;
+    library_init(&lib);
+    int err = 0;
+    for (uint32_t i = 0; i < LIBRARY_MAX_FOLDERS && err == 0; i++) {
+        char folder[MUSIC_PATH_MAX];
+        size_t used = (size_t)snprintf(folder, sizeof folder, "/Music/save %u/folder %u", n, i);
+        /* Long paths make a cache of several sectors. */
+        for (uint32_t part = 0; part < 4 + n * 2 && used + 80 < sizeof folder; part++)
+            used += (size_t)snprintf(folder + used, sizeof folder - used,
+                                     "/a folder of albums, number %u of save %u", part, n);
+        err = library_add_folder(&lib, folder);
+    }
+    if (err == 0)
+        err = library_save(&lib, path);
+    if (err < 0)
+        printf("music: saving %s: %s\n", path, error_name(err));
+    library_free(&lib);
+    return err < 0 ? 1 : 0;
+}

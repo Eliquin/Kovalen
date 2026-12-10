@@ -2367,6 +2367,93 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
     return err;
 }
 
+/* Everything changed so far on the disk before the next write: the FAT
+ * sector kept in memory into the cache, the cache to the disk. What
+ * orders the steps of fat_replace. */
+static int write_barrier(struct fat_volume *v)
+{
+    int err = window_flush(v);
+    int err2 = block_sync(v->dev);
+    return err < 0 ? err : err2;
+}
+
+/*
+ * Replace (struct fs_ops; docs/SAFE_SAVING.md): the file `from` takes the
+ * place of the file `to`. Its directory entry is the one thing that
+ * changes from old to new, and that is ONE 32-byte slot in one sector:
+ *
+ *   0. a barrier - the new file's data, its chain and its entry on the
+ *      disk (the saver synced it already; this costs nothing then);
+ *   1. the new file's own entry (and its long name) deleted, barrier: its
+ *      clusters belong to no entry now. A cut here leaves the old file
+ *      under its name and the new one's clusters lost (the volume is
+ *      marked dirty: a check gives them back);
+ *   2. the old file's short entry rewritten in place - its name, long
+ *      name and creation time kept, the new file's first cluster, size,
+ *      attributes and times in it - barrier. That one sector write is
+ *      the moment the name changes: before it the name has the whole old
+ *      file, after it the whole new one;
+ *   3. the old file's clusters freed (only now: freed before the entry
+ *      reached the disk, they could be reused under it).
+ * No cut leaves two entries sharing clusters, and none leaves the name
+ * missing. A rename that deletes the old file and renames would need two
+ * directory writes in different places (FAT32 directories are clusters
+ * anywhere on the disk), with a moment between them without the name.
+ */
+static int fat_replace(struct filesystem *fs, const char *from, const char *to)
+{
+    struct fat_volume *v = volume_of(fs);
+    if (v->read_only)
+        return -EROFS;
+    struct fat_entry source, target;
+    bool is_root;
+    int err = walk(v, from, strlen(from), &source, &is_root);
+    if (err == 0 && is_root)
+        err = -EBUSY;
+    if (err < 0)
+        return err;
+    err = walk(v, to, strlen(to), &target, &is_root);
+    if (err == -ENOENT ||
+        (err == 0 && target.dir == source.dir && target.slot == source.slot))
+        return fat_rename(fs, from, to);    /* not there, or a case change */
+    if (err == 0 && is_root)
+        err = -EBUSY;
+    if (err < 0)
+        return err;
+    if ((source.de.attr | target.de.attr) & ATTR_DIRECTORY)
+        return -EISDIR;
+    if (entry_is_open(v, &source) || entry_is_open(v, &target))
+        return -EBUSY;
+    if (target.de.attr & ATTR_READ_ONLY)
+        return -EACCES;                     /* as deleting it */
+    uint32_t old_first = entry_cluster(&target.de);
+
+    err = write_barrier(v);                 /* 0 */
+    if (err == 0)
+        err = entry_delete(v, &source);     /* 1 */
+    if (err == 0)
+        err = write_barrier(v);
+    if (err < 0)
+        return err;
+    struct fat_dirent d = source.de;        /* 2 */
+    memcpy(d.name, target.de.name, sizeof d.name);
+    d.nt_case = target.de.nt_case;
+    d.created_tenth = target.de.created_tenth;
+    d.created_time = target.de.created_time;
+    d.created_date = target.de.created_date;
+    err = slot_write(v, target.dir, target.slot, &d);
+    if (err == 0)
+        err = write_barrier(v);
+    if (err < 0) {
+        klog_warn("fat: %s: replacing %s failed half way (%s); a check gives back the space "
+                  "it leaves", v->dev->name, to, error_name(err));
+        return err;
+    }
+    if (old_first != 0 && old_first != entry_cluster(&d))
+        err = free_chain(v, old_first);     /* 3 */
+    return err;
+}
+
 static int fat_sync(struct filesystem *fs)
 {
     struct fat_volume *v = volume_of(fs);
@@ -2468,7 +2555,8 @@ static const struct fs_ops fat_ops = {
     .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
     .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
-    .rename = fat_rename, .sync = fat_sync, .fsync = fat_fsync, .statfs = fat_statfs, .unmount = fat_unmount,
+    .rename = fat_rename, .replace = fat_replace, .sync = fat_sync, .fsync = fat_fsync,
+    .statfs = fat_statfs, .unmount = fat_unmount,
     .chmod = fat_chmod,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
 

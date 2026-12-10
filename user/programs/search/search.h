@@ -245,6 +245,9 @@ bool search_state_run(struct search_state *st, const struct index *ix, const cha
                       enum column column, bool descending);
 
 int search_selftest(void);
+/* `search --selftest save FOLDER N`: an index made from N saved as
+ * FOLDER/index with persist_save (the power-cut test). 0 or 1. */
+int search_save_only(const char *folder, const char *number);
 int search_print(int argc, char **argv);
 int search_bench(int argc, char **argv);
 

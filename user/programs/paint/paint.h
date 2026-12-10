@@ -418,9 +418,8 @@ int  picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t
  */
 int  picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,
                   size_t detail_size);
-/* For the self-test: make save step N fail (1 = writing, 2 = moving the
- * old file aside, 3 = the final rename, 4 = the sync of the new file
- * before any rename; 0 = none). */
+/* For the self-test: make save step N fail (1 = writing, 2 = the sync of
+ * the new file, 3 = the replace; 0 = none). */
 extern int paint_save_fail_step;
 /* The format of the picture picture_load opened last (BMP, PNG, ...). */
 extern enum gfx_image_format paint_last_format;

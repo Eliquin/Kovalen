@@ -102,15 +102,12 @@ static bool file_is(const char *path, const char *data, size_t length)
     return n == (long)length && memcmp(buffer, data, length) == 0;
 }
 
-/* No "name.notepad-tmpN" / "name.notepad-oldN" left behind. */
+/* No "name.kvsave-PID-N" (the safe save's new file) left behind. */
 static bool no_leftovers(const char *path)
 {
     char name[FILE_PATH_MAX];
     struct file_info info;
-    snprintf(name, sizeof name, "%s.notepad-tmp0", path);
-    if (file_stat(name, &info) == 0)
-        return false;
-    snprintf(name, sizeof name, "%s.notepad-old0", path);
+    snprintf(name, sizeof name, "%s.kvsave-%ld-0", path, (long)getpid());
     return file_stat(name, &info) != 0;
 }
 
@@ -611,7 +608,7 @@ static bool test_safe_save(void)
     CHECK(strcmp(doc.path, path) == 0 && !doc_modified(&doc));
     /* A leftover temporary file from an earlier crash is not overwritten. */
     char leftover[FILE_PATH_MAX];
-    snprintf(leftover, sizeof leftover, "%s.notepad-tmp0", path);
+    snprintf(leftover, sizeof leftover, "%s.kvsave-%ld-0", path, (long)getpid());
     CHECK(put_file(leftover, "keep me", 7) == 0);
     CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
     CHECK(file_is(leftover, "keep me", 7));
@@ -1896,4 +1893,33 @@ int notepad_selftest(void)
     }
     printf("notepad selftest: all %u checks passed\n", checks);
     return 0;
+}
+
+/* `notepad --selftest save PATH N`: a text made from N (the same N, the
+ * same bytes) typed into a document and saved to PATH with doc_save - the
+ * real save, no window. The kernel's power-cut test (src/proc/
+ * safe_save_test.c) runs it with the disk's writes cut at many places. */
+int notepad_save_only(const char *path, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    static char text[40 * 1024];
+    size_t used = 0;
+    unsigned lines = 400 + n * 150;
+    for (unsigned i = 0; i < lines && used + 64 < sizeof text; i++)
+        used += (size_t)snprintf(text + used, sizeof text - used,
+                                 "Save %u, line %u: the quick brown fox.\n", n, i);
+    struct document doc;
+    doc_init(&doc);
+    char detail[300];
+    int err = doc_type(&doc, text, used);
+    if (err == 0)
+        err = doc_save(&doc, path, detail, sizeof detail);
+    else
+        snprintf(detail, sizeof detail, "%s", error_name(err));
+    if (err < 0)
+        printf("notepad: %s\n", detail);
+    doc_free(&doc);
+    return err < 0 ? 1 : 0;
 }

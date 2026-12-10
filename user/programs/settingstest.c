@@ -6,6 +6,9 @@
  *     run settingstest              all the tests (exit code = failures)
  *     run settingstest hammer N     (used by the tests) save key wN of the
  *                                   domain settingstest 20 times
+ *     run settingstest save FOLDER N
+ *                                   (the kernel's power-cut test) save
+ *                                   values made from N in FOLDER/safe.conf
  *
  * It works in the domain "settingstest" (and "settingstest-b") and
  * removes their files again. The defaults layer is checked with the real
@@ -458,10 +461,39 @@ static void test_many_programs(void)
     EXPECT(file_there(FILE_PATH ".old"), 0);
 }
 
+/* `settingstest save FOLDER N`: the domain "safe" in FOLDER, its keys set
+ * to values made from N (the same N, the same file: every save sets the
+ * same keys) and saved with settings_save - the real save, merging with
+ * the file as it is, under the lock. src/proc/safe_save_test.c runs it
+ * with the disk's writes cut at many places. */
+static int save_only(const char *folder, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    struct settings *s = settings_open_in(folder, "safe");
+    int err = s == NULL ? -ENOMEM : 0;
+    for (uint32_t i = 0; i < 120 && err == 0; i++) {
+        char key[32], value[96];
+        snprintf(key, sizeof key, "key%u", i);
+        snprintf(value, sizeof value, "the value of key %u in save %u, and some more text",
+                 i, n);
+        err = settings_set_string(s, "safe", key, value);
+    }
+    if (err == 0)
+        err = settings_save(s);
+    if (err < 0)
+        printf("settingstest: saving in %s: %s\n", folder, error_name(err));
+    settings_close(s);
+    return err < 0 ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "hammer") == 0)
         return hammer((int)(argv[2][0] - '0'));
+    if (argc == 4 && strcmp(argv[1], "save") == 0)
+        return save_only(argv[2], argv[3]);
 
     struct malloc_stats before, after;
     test_names_and_null();

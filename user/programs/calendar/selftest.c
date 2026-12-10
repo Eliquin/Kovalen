@@ -849,3 +849,32 @@ int calendar_selftest(void)
     printf("calendar selftest: %d checks, %d failed\n", checks, failures);
     return failures > 100 ? 100 : failures;
 }
+
+/* `calendar --selftest save PATH N`: one event made from N (the same N,
+ * the same bytes: a fixed id seed) added to the events file PATH with
+ * cal_store_add - one real save, under the lock, re-reading the file
+ * first. The kernel's power-cut test (src/proc/safe_save_test.c) runs it
+ * with the disk's writes cut at many places. */
+int calendar_save_only(const char *path, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    struct cal_store store;
+    cal_store_init(&store, path);
+    store.seed = 0x5AFE0000u + n;
+    int err = cal_store_load(&store);
+    struct cal_event e;
+    cal_event_init(&e, (struct cal_date){ 2026, 12, (uint8_t)(1 + n % 28) });
+    snprintf(e.title, sizeof e.title, "Saved event %u", n);
+    snprintf(e.place, sizeof e.place, "Room %u", n);
+    size_t used = 0;
+    while (used + 40 < sizeof e.notes)
+        used += (size_t)snprintf(e.notes + used, sizeof e.notes - used, "notes of save %u. ", n);
+    if (err == 0)
+        err = cal_store_add(&store, &e);
+    if (err < 0)
+        printf("calendar: saving %s: %s\n", path, error_name(err));
+    cal_store_free(&store);
+    return err < 0 ? 1 : 0;
+}

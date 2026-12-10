@@ -477,6 +477,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return calendar_selftest();
+    if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
+        return calendar_save_only(argv[3], argv[4]);
     struct cal_date start;
     bool have_date = false;
     if (argc == 2) {
