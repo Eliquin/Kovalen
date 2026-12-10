@@ -691,3 +691,31 @@ int search_selftest(void)
     printf("  %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }
+
+/* `search --selftest save FOLDER N`: an index of made-up files from N (the
+ * same N, the same bytes) saved as FOLDER/index with persist_save - the
+ * real save. The kernel's power-cut test (src/proc/safe_save_test.c) runs
+ * it with the disk's writes cut at many places. */
+int search_save_only(const char *folder, const char *number)
+{
+    uint32_t n = 0;
+    for (const char *c = number; *c >= '0' && *c <= '9'; c++)
+        n = n * 10 + (uint32_t)(*c - '0');
+    struct index ix;
+    index_init(&ix);
+    uint32_t root = index_add(&ix, "", SEARCH_NO_PARENT, 0, 0, true);
+    char name[64];
+    for (uint32_t i = 0; i < 300 + n * 200 && root != SEARCH_NO_PARENT; i++) {
+        snprintf(name, sizeof name, "save-%u-file-%u.txt", n, i);
+        if (index_add(&ix, name, root, 1000 + i, 1700000000 + i, false) == SEARCH_NO_PARENT)
+            root = SEARCH_NO_PARENT;
+    }
+    int err = root == SEARCH_NO_PARENT || !index_finish(&ix) ? -ENOMEM : 0;
+    persist_set_folder(folder);
+    if (err == 0)
+        err = persist_save(&ix, n);
+    if (err < 0)
+        printf("search: saving the index in %s: %s\n", folder, error_name(err));
+    index_free(&ix);
+    return err < 0 ? 1 : 0;
+}

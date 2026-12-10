@@ -20,7 +20,7 @@
  * THE FILE is read whole (it is small: CAL_FILE_MAX at most), parsed line
  * by line, and written whole - atomically, under a lock file, re-reading
  * it first, exactly as the settings library saves (user/lib/settings.c
- * has the long explanation of the lock and the two renames).
+ * has the long explanation of the lock and of file_replace).
  */
 #include "kovalen.h"
 #include "calendar.h"
@@ -948,6 +948,8 @@ static int read_file(const char *path, char **text_out, size_t *size_out)
     return 0;
 }
 
+/* Write data to path completely, and sync it (file_sync): on the disk
+ * before any name points at it. */
 static int write_file(const char *path, const char *data, size_t size)
 {
     int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
@@ -967,12 +969,25 @@ static int write_file(const char *path, const char *data, size_t size)
         }
         done += (size_t)n;
     }
+    if (err == 0)
+        err = file_sync(handle);
     int close_err = handle_close(handle);
     return err == 0 ? close_err : err;
 }
 
-/* Rename or delete, waiting a little while someone has the file open
- * (a reader at that very moment: -EBUSY). */
+/* Replace, rename or delete, waiting a little while someone has the file
+ * open (a reader at that very moment: -EBUSY). */
+static int replace_patiently(const char *from, const char *to)
+{
+    int err = -EBUSY;
+    for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
+        err = file_replace(from, to);
+        if (err == -EBUSY)
+            sleep_ms(LOCK_STEP_MS);
+    }
+    return err;
+}
+
 static int rename_patiently(const char *from, const char *to)
 {
     int err = -EBUSY;
@@ -1027,9 +1042,10 @@ static void unlock_file(const struct cal_store *s, int handle)
     file_delete(path);                  /* if this fails, the next one does */
 }
 
-/* A save interrupted between its two renames left no file but .new (the
- * finished new one) and .old: finish it. Any other leftovers go. Only
- * with the lock held. */
+/* A save by an older build (two renames) interrupted between them left
+ * no file but .new (the finished new one) and .old: finish it. Any other
+ * leftovers go (a .new beside the file: a save cut before its replace).
+ * Only with the lock held. */
 static void recover_locked(const struct cal_store *s)
 {
     char new_path[sizeof s->path + 8], old_path[sizeof s->path + 8];
@@ -1045,37 +1061,19 @@ static void recover_locked(const struct cal_store *s)
     delete_patiently(old_path);
 }
 
-/* Write the file atomically: .new completely and on the disk, then the
- * old file out of the way, .new in its place, the old one deleted. */
+/* Write the file atomically: .new completely and on the disk, then in
+ * the old file's place in one step a power cut can't leave half done
+ * (file_replace; docs/SAFE_SAVING.md). */
 static int replace_locked(const struct cal_store *s, const char *text, size_t size)
 {
-    char new_path[sizeof s->path + 8], old_path[sizeof s->path + 8];
+    char new_path[sizeof s->path + 8];
     path_with(s, ".new", new_path, sizeof new_path);
-    path_with(s, ".old", old_path, sizeof old_path);
     int err = write_file(new_path, text, size);
     if (err == 0)
-        err = fs_sync_path(new_path);
-    if (err < 0) {
-        file_delete(new_path);
-        return err;
-    }
-    bool had_file = exists(s->path);
-    if (had_file && (err = rename_patiently(s->path, old_path)) < 0) {
-        file_delete(new_path);
-        return err;
-    }
-    if ((err = rename_patiently(new_path, s->path)) < 0) {
-        if (had_file)
-            rename_patiently(old_path, s->path);
-        file_delete(new_path);
-        return err;
-    }
-    /* The new name on the disk before the old file's space is given back
-     * (FAT frees clusters in a sector written before the directory's). */
-    fs_sync();
-    if (had_file)
-        delete_patiently(old_path);
-    return 0;
+        err = replace_patiently(new_path, s->path);
+    if (err < 0)
+        file_delete(new_path);              /* never in place: the old stays */
+    return err;
 }
 
 static void take_stamp(struct cal_store *s)

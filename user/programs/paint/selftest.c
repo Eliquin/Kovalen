@@ -680,7 +680,7 @@ static bool test_files(void)
      * temporary or backup file is left. */
     struct gfx_surface other;
     CHECK(image_new(&other, 10, 10, RED) == 0);
-    for (int step = 1; step <= 4; step++) {
+    for (int step = 1; step <= 3; step++) {
         paint_save_fail_step = step;
         CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, detail, sizeof detail) < 0);
         CHECK(detail[0] != '\0');

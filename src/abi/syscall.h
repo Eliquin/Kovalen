@@ -233,6 +233,16 @@ enum syscall_number {
      * open); a pipe or another kind of handle: -EBADF. -EIO when it did
      * not all reach the disk. A read-only volume: 0. */
     SYS_FILE_SYNC       = 91, /* (int handle)                             -> 0 */
+    /* The FILE `from` takes the place of the FILE `to` in one step that a
+     * power cut cannot leave half done: afterwards `to` names the whole
+     * old file or the whole new one, never nothing (fs/vfs.h, vfs_replace;
+     * docs/SAFE_SAVING.md). Returns once the new name is on the disk.
+     * `to` not there: a rename. A link as `to` is followed. Folders:
+     * -EISDIR; another volume: -EXDEV; either file open where the file
+     * system refuses that (FAT, exFAT): -EBUSY; a read-only `to` on FAT or
+     * exFAT: -EACCES. What a saver calls after file_sync of the new file
+     * (file_save_atomic in the C library does it all). */
+    SYS_FILE_REPLACE    = 92, /* (const char *from, const char *to)       -> 0 */
     SYS_COUNT
 };
 

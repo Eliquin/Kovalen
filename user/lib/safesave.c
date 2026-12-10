@@ -1,0 +1,143 @@
+/*
+ * safesave.c - saving a file so that nothing can lose it (kovalen.h,
+ * "Saving a file safely"; docs/SAFE_SAVING.md).
+ *
+ * Writing over a file in place loses it when anything goes wrong half
+ * way: the disk fills, a USB stick is pulled, the power goes. So:
+ *
+ *   1. the new content goes into a NEW file next to the old one,
+ *      "PATH.kvsave-N" (or "kvsave-N.tmp" in the same folder when the
+ *      name would be too long), made with FILE_EXCLUSIVE so it is never
+ *      a file someone else made meanwhile;
+ *   2. it is synced (file_sync): its data on the disk before any name
+ *      points at it - else a cut after step 3 could leave the name over
+ *      an empty or short file;
+ *   3. it gets the old file's permissions, and file_replace puts it in
+ *      the old one's place in one step (SYS_FILE_REPLACE: the kernel
+ *      changes the one directory entry that says which data the name
+ *      has, in one sector write; ext4 in one journal transaction).
+ *
+ * Any failure before step 3 deletes the new file and leaves the old one
+ * as it was. A cut before step 3 can leave the new file under its
+ * temporary name, never the old name missing.
+ */
+#include "kovalen.h"
+
+int file_save_fail_step;
+
+/* Fail now, if a self-test asked for it at this step (once). */
+static bool failing_at(int step)
+{
+    if (file_save_fail_step != step)
+        return false;
+    file_save_fail_step = 0;
+    return true;
+}
+
+static int make_temp(struct file_save *s)
+{
+    /* The folder, for the short form. */
+    const char *slash = strrchr(s->path, '/');
+    size_t folder = slash != NULL ? (size_t)(slash - s->path) + 1 : 0;
+    long pid = getpid();
+    for (int i = 0; i < 100; i++) {
+        size_t n = (size_t)snprintf(s->temp, sizeof s->temp, "%s.kvsave-%ld-%d", s->path,
+                                    pid, i);
+        if (n >= sizeof s->temp || strlen(s->path + folder) + 24 >= FILE_NAME_MAX)
+            n = (size_t)snprintf(s->temp, sizeof s->temp, "%.*skvsave-%ld-%d.tmp",
+                                 (int)folder, s->path, pid, i);
+        if (n >= sizeof s->temp)
+            return -ENAMETOOLONG;
+        int h = file_open(s->temp, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+        if (h != -EEXIST) {
+            if (h >= 0)
+                s->handle = h;
+            return h < 0 ? h : 0;
+        }
+    }
+    return -EEXIST;
+}
+
+int file_save_begin(struct file_save *s, const char *path)
+{
+    memset(s, 0, sizeof *s);
+    s->handle = -1;
+    if (path == NULL || path[0] == '\0')
+        return -EINVAL;
+    if (strlen(path) >= sizeof s->path)
+        return -ENAMETOOLONG;
+    strlcpy(s->path, path, sizeof s->path);
+    struct file_info info;
+    int err = file_stat(path, &info);
+    if (err == 0) {
+        if (info.type == FILE_TYPE_DIR)
+            return -EISDIR;
+        if (info.attributes & FILE_ATTR_READ_ONLY)
+            return -EACCES;
+        s->replacing = true;
+        s->mode = info.mode & FILE_MODE_BITS;
+    } else if (err != -ENOENT) {
+        return err;
+    }
+    return make_temp(s);
+}
+
+int file_save_write(struct file_save *s, const void *data, size_t size)
+{
+    const char *p = data;
+    while (size > 0) {
+        long n = file_write(s->handle, p, size);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return -EIO;                    /* no progress: don't loop forever */
+        p += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+void file_save_abort(struct file_save *s)
+{
+    if (s->handle >= 0)
+        handle_close(s->handle);
+    s->handle = -1;
+    if (s->temp[0] != '\0')
+        file_delete(s->temp);
+    s->temp[0] = '\0';
+}
+
+int file_save_commit(struct file_save *s)
+{
+    if (s->handle < 0)
+        return -EBADF;
+    int err = failing_at(FILE_SAVE_FAIL_SYNC) ? -EIO : file_sync(s->handle);
+    int closed = handle_close(s->handle);
+    s->handle = -1;
+    if (err == 0)
+        err = closed;
+    /* The old file's permissions (best effort: on FAT only "read-only"
+     * is kept, and the old file wasn't). */
+    if (err == 0 && s->replacing && s->mode != 0)
+        file_chmod(s->temp, s->mode);
+    if (err == 0)
+        err = failing_at(FILE_SAVE_FAIL_REPLACE) ? -EIO : file_replace(s->temp, s->path);
+    if (err < 0)
+        file_delete(s->temp);
+    s->temp[0] = '\0';
+    return err;
+}
+
+int file_save_atomic(const char *path, const void *data, size_t size)
+{
+    struct file_save s;
+    int err = file_save_begin(&s, path);
+    if (err < 0)
+        return err;
+    err = file_save_write(&s, data, size);
+    if (err < 0) {
+        file_save_abort(&s);
+        return err;
+    }
+    return file_save_commit(&s);
+}

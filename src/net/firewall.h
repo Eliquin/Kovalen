@@ -99,5 +99,11 @@ size_t firewall_format(char *out, size_t size, bool enabled, bool ping,
                        const struct net_fw_rule *rules, size_t count);
 size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping,
                       struct net_fw_rule *rules, size_t max, size_t *count);
+/* The rules as firewall.conf at `path`, saved safely (vfs_save_atomic: the
+ * whole old file or the whole new one after a power cut; owner-only) -
+ * what the firewall thread saves with, and what the power-cut test
+ * drives. As the caller (the thread works as root). */
+int firewall_store_write(const char *path, bool enabled, bool ping,
+                         const struct net_fw_rule *rules, size_t count);
 
 #endif

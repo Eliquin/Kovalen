@@ -109,4 +109,12 @@ int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_f
 int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
                       exfat_say_fn say, void *context);
 
+/* For the tests (src/proc/safe_save_test.c). True: new entry sets go
+ * wherever they fit, as other systems place them - also where a set's
+ * file and stream entries lie in two sectors - so that a replace of such
+ * a set (moved to a new place, struct fs_ops' replace) can be tried. */
+extern bool exfat_test_place_anywhere;
+/* How many replaces had to move the old set (its head in two sectors). */
+extern uint64_t exfat_replace_moves;
+
 #endif

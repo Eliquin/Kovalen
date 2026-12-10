@@ -655,16 +655,27 @@ static int store_load(void)
     return 0;
 }
 
+int firewall_store_write(const char *path, bool enabled, bool ping,
+                         const struct net_fw_rule *rules, size_t count)
+{
+    char *text = kmalloc(STORE_MAX);
+    if (text == NULL)
+        return -ENOMEM;
+    size_t n = firewall_format(text, STORE_MAX, enabled, ping, rules, count);
+    /* path.new, synced, then in the old file's place in one step: a power
+     * cut leaves the old rules or the new ones, never none. */
+    int err = n >= STORE_MAX ? -EFBIG           /* (64 rules always fit) */
+            : vfs_save_atomic(path, text, n, FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+    kfree(text);
+    return err;
+}
+
 /* Write the file (firewall thread). 0 or an error: try later. */
 static int store_save(void)
 {
-    char *text = kmalloc(STORE_MAX);
     struct net_fw_rule *rules = kcalloc(NET_FW_RULES_MAX, sizeof *rules);
-    if (text == NULL || rules == NULL) {
-        kfree(text);
-        kfree(rules);
+    if (rules == NULL)
         return -ENOMEM;
-    }
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     size_t count = 0;
     for (size_t i = 0; i < fw.count; i++)
@@ -673,46 +684,15 @@ static int store_save(void)
     bool enabled = fw.enabled, ping = fw.ping;
     uint64_t generation = fw.generation;
     spin_unlock_irqrestore(&fw_lock, flags);
-    size_t n = firewall_format(text, STORE_MAX, enabled, ping, rules, count);
-    kfree(rules);
-    if (n >= STORE_MAX) {
-        kfree(text);
-        return -EFBIG;                          /* (64 rules always fit) */
-    }
 
-    const char *conf = FIREWALL_STORE_PATH, *fresh = FIREWALL_STORE_PATH ".new",
-               *old = FIREWALL_STORE_PATH ".old";
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
-    struct vfs_file *file = NULL;
     if (err == 0) {
-        store_recover();
-        err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
-    }
-    if (err == 0) {
-        long written = vfs_write(file, text, n);
-        err = written < 0 ? (int)written : (size_t)written != n ? -ENOSPC : 0;
-        vfs_close(file);
-        if (err == 0)
-            err = vfs_sync_all();
-        if (err == 0 && exists(conf))
-            err = vfs_rename(conf, old);
-        if (err == 0)
-            err = vfs_rename(fresh, conf);
-        if (err == 0) {
-            /* The new name on the disk before the old file's space is
-             * given back (FAT frees clusters in a sector written before
-             * the directory's: in one write-back, a power cut could leave
-             * the name over freed clusters). */
-            vfs_chmod(conf, FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
-            vfs_sync_all();
-            vfs_unlink(old);
-        } else {
-            store_recover();                    /* back to the old file */
-        }
+        store_recover();                        /* what an older build left */
+        err = firewall_store_write(FIREWALL_STORE_PATH, enabled, ping, rules, count);
     }
     cred_end_system_work(saved);
-    kfree(text);
+    kfree(rules);
     if (err == 0) {
         flags = spin_lock_irqsave(&fw_lock);
         if (fw.generation == generation)

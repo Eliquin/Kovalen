@@ -1,26 +1,28 @@
 /*
  * safe_save_test.c - the power goes while a program saves a file
- * (PLAN.md "Safe saving", step 2: the data on the disk before the name
- * changes).
+ * (PLAN.md "Safe saving", steps 1 and 2; docs/SAFE_SAVING.md).
  *
- * A saver writes the new version under a temporary name and renames it
- * over the old one. The block cache writes back later, in disk order, so
- * unless the saver syncs before the rename, the renamed directory entry
- * can reach the disk before the file's data: a power cut then leaves a
- * complete-looking name over an empty or short file. These tests run the
- * real programs - kondensar (create --replace, add), Paint's save and
- * Photos' "save the turned picture" (their `--selftest save PATH N`: the
- * app's own save code, no window) - on a FAT32 and an exFAT RAM disk with
- * the old file already there, with the disk's writes cut after a budget of
- * sectors (test/ktest_disk.h: silently, as a power cut), at many places
- * across everything the save and the unmount after it write. After each
- * cut the volume is mounted again from what reached the disk, and the
- * file's name must hold the whole old file or the whole new one, byte for
- * byte (an archive is also tested by `kondensar test`): never a short or
+ * A saver writes the new version under a temporary name, syncs it and
+ * replaces the old file with it (file_replace: one write on the disk
+ * changes the name from the old data to the new). These tests run every
+ * saver's real save code over an old file on a FAT32, an exFAT and an
+ * ext4 RAM disk: the programs - kondensar (create --replace, add), and
+ * the `--selftest save PATH N` modes of Paint, Photos, Notepad, Music,
+ * Search, the calendar and securityk, `settingstest save` (the app's own
+ * save code, no window) - and the kernel's own savers (the firewall's
+ * rules, the time zone). The disk's writes are cut after a budget of
+ * sectors (test/ktest_disk.h: silently, as a power cut), at 32 places
+ * across everything the save and the unmount after it write, then at
+ * places closing in on the write where the name changes. After each cut
+ * the volume is mounted again from what reached the disk, and the file's
+ * name must hold the whole old file or the whole new one, byte for byte
+ * (an archive is also tested by `kondensar test`): never a short or
  * empty file, never missing. Then the disk is put back as it was before
  * the save (powercut_rewind) for the next cut. Kondensar's extraction
  * over old files is cut the same way, every file it writes checked
- * (safe_save_kondensar_extract_survives_power_cuts).
+ * (safe_save_kondensar_extract_survives_power_cuts); exFAT's replace of a
+ * set split across two sectors (made elsewhere) has its own test, and
+ * safe_save_replace_rules checks the call's rules.
  *
  * The programs and their data are the test ISO's own (no boot module of
  * its own: K216): the sources of the archives are made here, in /tmp.
@@ -32,6 +34,10 @@
 #include "fs/fat.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
+#include "fs/exfat.h"
+#include "net/firewall.h"
+#include "sched/clock.h"
+#include "abi/clock.h"
 #include "block/block.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
@@ -318,10 +324,23 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum volume_kind kind,
     KCHECK_EQ(storage_unmount(MOUNT), 0);
     KCHECK_EQ(rewind_disk(), 0);
 
-    /* The same save, the power going after 1/33, 2/33, ... of it. */
-    unsigned olds = 0, news = 0;
-    for (unsigned c = 1; c <= CUTS && !ktest_ctx->failed; c++) {
-        uint64_t budget = total * c / (CUTS + 1);
+    /* The same save, the power going after 1/33, 2/33, ... of it; then
+     * cuts halving the gap between the latest cut that left the old file
+     * and the earliest that left the new one, down to the one sector
+     * whose write changes the name - the cuts right before and after the
+     * moment that matters most, which the even ones can miss (only a few
+     * writes come after it). */
+    unsigned olds = 0, news = 0, cuts = 0;
+    uint64_t last_old = 0, first_new = total;
+    for (unsigned c = 1; !ktest_ctx->failed; c++) {
+        uint64_t budget;
+        if (c <= CUTS)
+            budget = total * c / (CUTS + 1);
+        else if (first_new > last_old + 1)
+            budget = last_old + (first_new - last_old) / 2;
+        else
+            break;
+        cuts++;
         powercut_arm(budget);
         if (mount_it() == 0) {
             s->save();                      /* it can't tell: every write "worked" */
@@ -351,12 +370,17 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum volume_kind kind,
             KCHECK_RUN(RUN("kondensar", "test", "-q", target), 0);
         olds += is_old;
         news += is_new;
+        if (is_old && budget > last_old)
+            last_old = budget;
+        if (is_new && budget < first_new)
+            first_new = budget;
         storage_unmount(MOUNT);
         KCHECK_EQ(rewind_disk(), 0);
     }
     if (!ktest_ctx->failed)
-        kprintf("\n    %s, %s: %u cuts across %lu sectors: %u left the old file, %u the new",
-                volume_name(kind), s->name, CUTS, (unsigned long)total, olds, news);
+        kprintf("\n    %s, %s: %u cuts across %lu sectors: %u left the old file, %u the new "
+                "(the new from sector %lu on)", volume_name(kind), s->name, cuts,
+                (unsigned long)total, olds, news, (unsigned long)first_new);
     /* The cuts span the save: some before the new name, some after. */
     KCHECK(olds > 0 && news > 0);
     kfree(old);
@@ -364,15 +388,28 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum volume_kind kind,
     kfree(now);
 }
 
-static void both_volumes(struct ktest_context *ktest_ctx, const struct saver *s)
+/* The cuts on each kind of volume from FAT32 up to `last`. */
+static void volumes_up_to(struct ktest_context *ktest_ctx, const struct saver *s,
+                          enum volume_kind last)
 {
-    for (int kind = VOLUME_FAT32; kind <= VOLUME_EXFAT && !ktest_ctx->failed; kind++) {
+    for (int kind = VOLUME_FAT32; kind <= (int)last && !ktest_ctx->failed; kind++) {
         power_cuts(ktest_ctx, (enum volume_kind)kind, s);
         drop_volume();
     }
     drop_volume();
     kfree(output);
     output = NULL;
+}
+
+static void both_volumes(struct ktest_context *ktest_ctx, const struct saver *s)
+{
+    volumes_up_to(ktest_ctx, s, VOLUME_EXFAT);
+}
+
+/* FAT32, exFAT and ext4. */
+static void all_volumes(struct ktest_context *ktest_ctx, const struct saver *s)
+{
+    volumes_up_to(ktest_ctx, s, VOLUME_EXT4);
 }
 
 /* ------------------------------------------------------------- the tests -- */
@@ -395,12 +432,12 @@ KTEST(safe_save_kondensar_add_survives_power_cuts)
 
 KTEST(safe_save_paint_survives_power_cuts)
 {
-    both_volumes(ktest_ctx, &paint_saver);
+    all_volumes(ktest_ctx, &paint_saver);
 }
 
 KTEST(safe_save_photos_survives_power_cuts)
 {
-    both_volumes(ktest_ctx, &photos_saver);
+    all_volumes(ktest_ctx, &photos_saver);
 }
 
 /* ------------------------------------------------ extracting over files -- */
@@ -613,4 +650,225 @@ KTEST(safe_save_kondensar_sync_cost)
     vfs_rmdir(SOURCES);
     kfree(output);
     output = NULL;
+}
+
+/* ------------------------------------------------- every saver (K251) -- */
+
+/*
+ * The other savers, each through its own save code (K251): Notepad, the
+ * Music library cache, the Search index, the settings library, the
+ * calendar library and securityk's store files run as programs in their
+ * `--selftest save` mode (settingstest's `save` for the settings library);
+ * the firewall's rules and the time zone are the kernel's own, saved
+ * here by the functions the kernel saves them with. All of them save
+ * through file_replace (SYS_FILE_REPLACE) or vfs_save_atomic, so the same
+ * cuts as above, on FAT32, exFAT and ext4: the name always holds the
+ * whole old file or the whole new one.
+ */
+static int notepad_old(void)  { return RUN("notepad", "--selftest", "save", target, "1"); }
+static int notepad_new(void)  { return RUN("notepad", "--selftest", "save", target, "2"); }
+static int music_old(void)    { return RUN("music", "--selftest", "save", target, "1"); }
+static int music_new(void)    { return RUN("music", "--selftest", "save", target, "2"); }
+static int search_old(void)   { return RUN("search", "--selftest", "save", MOUNT "/srch", "1"); }
+static int search_new(void)   { return RUN("search", "--selftest", "save", MOUNT "/srch", "2"); }
+static int settings_old(void) { return RUN("settingstest", "save", MOUNT, "1"); }
+static int settings_new(void) { return RUN("settingstest", "save", MOUNT, "2"); }
+static int calendar_old(void) { return RUN("calendar", "--selftest", "save", target, "1"); }
+static int calendar_new(void) { return RUN("calendar", "--selftest", "save", target, "2"); }
+static int securityk_old(void) { return RUN("securityk", "--selftest", "save", target, "1"); }
+static int securityk_new(void) { return RUN("securityk", "--selftest", "save", target, "2"); }
+
+/* The firewall's rules: n * 20 of them, as firewall.conf. */
+static int firewall_save(unsigned n)
+{
+    struct net_fw_rule rules[64];
+    memset(rules, 0, sizeof rules);
+    size_t count = n * 20;
+    for (size_t i = 0; i < count; i++) {
+        rules[i].protocol = i % 2 ? NET_FW_PROTO_UDP : NET_FW_PROTO_TCP;
+        rules[i].port_first = (uint16_t)(1000 + 10 * i + n);
+        rules[i].port_last = (uint16_t)(rules[i].port_first + i % 3);
+        if (i % 4 == 0) {
+            rules[i].prefix = 24;
+            rules[i].source = 0x0A000000u | (uint32_t)(i << 8);
+        }
+    }
+    return firewall_store_write(target, n % 2 == 1, n > 1, rules, count);
+}
+static int firewall_old(void) { return firewall_save(1); }
+static int firewall_new(void) { return firewall_save(2); }
+
+/* The time zone's clock.conf. */
+static int zone_save_test(int32_t minutes, const char *name)
+{
+    struct clock_zone z = { .offset_minutes = minutes, .flags = CLOCK_ZONE_CHOSEN };
+    strlcpy(z.name, name, sizeof z.name);
+    return clock_zone_write(target, &z);
+}
+static int zone_old(void) { return zone_save_test(60, "Berlin, Paris, Rome"); }
+static int zone_new(void) { return zone_save_test(-300, "New York, Toronto"); }
+
+static const struct saver notepad_saver = { "Notes.txt", notepad_old, notepad_new, false };
+static const struct saver music_saver = { "library.cache", music_old, music_new, false };
+static const struct saver search_saver = { "srch/index", search_old, search_new, false };
+static const struct saver settings_saver = { "safe.conf", settings_old, settings_new, false };
+static const struct saver calendar_saver = { "events.txt", calendar_old, calendar_new, false };
+static const struct saver securityk_saver = { "store.dat", securityk_old, securityk_new, false };
+static const struct saver firewall_saver = { "firewall.conf", firewall_old, firewall_new, false };
+static const struct saver zone_saver = { "clock.conf", zone_old, zone_new, false };
+
+KTEST(safe_save_notepad_survives_power_cuts)   { all_volumes(ktest_ctx, &notepad_saver); }
+KTEST(safe_save_music_survives_power_cuts)     { all_volumes(ktest_ctx, &music_saver); }
+KTEST(safe_save_search_survives_power_cuts)    { all_volumes(ktest_ctx, &search_saver); }
+KTEST(safe_save_settings_survives_power_cuts)  { all_volumes(ktest_ctx, &settings_saver); }
+KTEST(safe_save_calendar_survives_power_cuts)  { all_volumes(ktest_ctx, &calendar_saver); }
+KTEST(safe_save_securityk_survives_power_cuts) { all_volumes(ktest_ctx, &securityk_saver); }
+KTEST(safe_save_firewall_survives_power_cuts)  { all_volumes(ktest_ctx, &firewall_saver); }
+KTEST(safe_save_time_zone_survives_power_cuts) { all_volumes(ktest_ctx, &zone_saver); }
+
+/* ------------------------------------------- an exFAT set across sectors -- */
+
+/*
+ * exFAT's replace rewrites the old set's file and stream entries in one
+ * sector write. A set another system made may have them in two sectors
+ * (Kovalen never places one so); then the replace writes a new set and
+ * deletes the old one. Here such a set is made on purpose (in a new
+ * folder: sets of 3 entries at 0, 3, ... 15 - the last entry of the
+ * first sector), and replaced with the power cut at many places.
+ */
+#define SPLIT_DIR    MOUNT "/d"
+#define SPLIT_SETS   6
+
+static int split_put(const char *path, unsigned n)
+{
+    size_t size = 9000 + 5000 * n;
+    uint8_t *data = kmalloc(size);
+    if (data == NULL)
+        return -ENOMEM;
+    for (size_t i = 0; i < size; i++)
+        data[i] = (uint8_t)(i * 31 + n * 7);
+    int err = vfs_save_atomic(path, data, size, 0);
+    kfree(data);
+    return err;
+}
+
+static int split_old(void)
+{
+    exfat_test_place_anywhere = true;
+    vfs_mkdir(SPLIT_DIR);
+    int err = 0;
+    for (unsigned i = 0; i < SPLIT_SETS && err == 0; i++) {
+        char path[64];
+        ksnprintf(path, sizeof path, SPLIT_DIR "/f%u", i);
+        struct vfs_file *f;
+        err = vfs_open(path, FILE_WRITE | FILE_CREATE, &f);
+        if (err == 0)
+            vfs_close(f);
+    }
+    exfat_test_place_anywhere = false;
+    /* The last one written over in place (its set stays where it is). */
+    if (err == 0) {
+        struct vfs_file *f;
+        err = vfs_open(target, FILE_WRITE | FILE_TRUNCATE, &f);
+        if (err == 0) {
+            uint8_t chunk[512];
+            for (size_t i = 0; i < 9000 && err == 0; i += sizeof chunk) {
+                for (size_t k = 0; k < sizeof chunk; k++)
+                    chunk[k] = (uint8_t)((i + k) * 31 + 7);
+                size_t n = 9000 - i < sizeof chunk ? 9000 - i : sizeof chunk;
+                err = vfs_write(f, chunk, n) == (long)n ? 0 : -EIO;
+            }
+            vfs_close(f);
+        }
+    }
+    return err;
+}
+
+static int split_new(void) { return split_put(target, 2); }
+
+static const struct saver split_saver = { "d/f5", split_old, split_new, false };
+
+KTEST(safe_save_exfat_split_set_survives_power_cuts)
+{
+    uint64_t moves = exfat_replace_moves;
+    power_cuts(ktest_ctx, VOLUME_EXFAT, &split_saver);
+    drop_volume();
+    exfat_test_place_anywhere = false;
+    /* The replace moved the set: what this test is for. */
+    KCHECK(exfat_replace_moves > moves);
+}
+
+/* -------------------------------------------------- the replace's rules -- */
+
+/* SYS_FILE_REPLACE's rules, the same on every file system that has it:
+ * the RAM file system (/tmp), FAT32, exFAT and ext4. */
+static void replace_rules(struct ktest_context *ktest_ctx, const char *dir)
+{
+    char a[96], b[96], c[96], sub[96];
+    ksnprintf(a, sizeof a, "%s/rr-a.txt", dir);
+    ksnprintf(b, sizeof b, "%s/rr-b.txt", dir);
+    ksnprintf(c, sizeof c, "%s/RR-A.TXT", dir);
+    ksnprintf(sub, sizeof sub, "%s/rr-dir", dir);
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(put_file(a, 3000, 1), 0);
+    KCHECK_EQ(put_file(b, 5000, 2), 0);
+    /* Over a file: b holds a's bytes, a is gone. */
+    KCHECK_EQ(vfs_replace(a, b), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(a, &info), -ENOENT);
+    KCHECK(vfs_stat(b, &info) == 0 && info.size == 3000);
+    /* Not there: a rename. */
+    KCHECK_EQ(vfs_replace(b, a), 0);
+    KCHECK(vfs_stat(a, &info) == 0 && info.size == 3000 && vfs_stat(b, &info) == -ENOENT);
+    KCHECK_EQ(vfs_replace(b, a), -ENOENT);
+    /* Folders, on either side. */
+    KCHECK_EQ(vfs_mkdir(sub), 0);
+    KCHECK_EQ(vfs_replace(a, sub), -EISDIR);
+    KCHECK_EQ(vfs_replace(sub, a), -EISDIR);
+    KCHECK_EQ(vfs_rmdir(sub), 0);
+    /* Another volume. */
+    KCHECK_EQ(put_file(b, 100, 3), 0);
+    int other_volume = strcmp(dir, "/tmp") == 0 ? 0 : -EXDEV;
+    KCHECK_EQ(vfs_replace(b, "/tmp/ktsafe-other.txt"), other_volume);
+    vfs_unlink("/tmp/ktsafe-other.txt");
+    vfs_unlink(b);
+    /* A case change on a volume without case (FAT, exFAT): a rename. */
+    struct filesystem *fs = vfs_mounted_at(dir);
+    if (fs != NULL && fs->ignore_case) {
+        KCHECK_EQ(vfs_replace(a, c), 0);
+        KCHECK(vfs_stat(c, &info) == 0 && info.size == 3000);
+    }
+    /* An open file on FAT and exFAT: busy, nothing changed. */
+    KCHECK_EQ(put_file(b, 200, 4), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(a, FILE_READ, &f), 0);
+    int busy = vfs_replace(b, a);
+    vfs_close(f);
+    KCHECK(busy == -EBUSY || busy == 0);
+    if (busy == -EBUSY) {
+        KCHECK_EQ(vfs_replace(b, a), 0);
+    }
+    KCHECK_EQ(vfs_read_whole(a, FILE_MAX, &data, &size), 0);
+    KCHECK_EQ(size, 200);
+    kfree(data);
+    KCHECK_EQ(vfs_stat(b, &info), -ENOENT);
+    vfs_unlink(a);
+    vfs_unlink(c);
+}
+
+KTEST(safe_save_replace_rules)
+{
+    replace_rules(ktest_ctx, "/tmp");
+    for (int kind = VOLUME_FAT32; kind <= VOLUME_EXT4 && !ktest_ctx->failed; kind++) {
+        KCHECK_EQ(make_volume((enum volume_kind)kind), 0);
+        KCHECK_EQ(mount_it(), 0);
+        replace_rules(ktest_ctx, MOUNT);
+        /* What a volume left by every replace looks like on the disk. */
+        KCHECK_EQ(storage_unmount(MOUNT), 0);
+        KCHECK_EQ(forget_cache(), 0);
+        KCHECK_EQ(mount_it(), 0);
+        drop_volume();
+    }
+    drop_volume();
 }

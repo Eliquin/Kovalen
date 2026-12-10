@@ -532,8 +532,7 @@ enum disk_change doc_disk_check(const struct document *doc);
 void doc_disk_refresh(struct document *doc);
 
 /* For the self-test: make save step N fail (0 = none). 1 = writing the
- * temporary file (the disk is full), 2 = moving the old file aside,
- * 3 = the final rename. */
+ * new file (the disk is full), 2 = its sync, 3 = the replace. */
 extern int np_save_fail_step;
 
 /* A sentence for an error code, for the user ("The disk is full."). */
@@ -597,6 +596,9 @@ extern const char *recovery_dir;
 /* ------------------------------------------- self-test (selftest.c) -- */
 
 int  notepad_selftest(void);
+/* `notepad --selftest save PATH N`: a text made from N saved to PATH with
+ * doc_save (the power-cut test, src/proc/safe_save_test.c). 0 or 1. */
+int  notepad_save_only(const char *path, const char *number);
 
 /* ------------------------------------------ widgets (widgets.c) -- */
 

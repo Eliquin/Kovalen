@@ -326,6 +326,17 @@ FILE_SYSCALL(sys_rename)
     return err < 0 ? err : vfs_rename(from, to);
 }
 
+/* SYS_FILE_REPLACE: a file over another, atomically (fs/vfs.h). */
+FILE_SYSCALL(sys_file_replace)
+{
+    UNUSED3(a3, a4, a5);
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    int err = user_path(a1, from);
+    if (err == 0)
+        err = user_path(a2, to);
+    return err < 0 ? err : vfs_replace(from, to);
+}
+
 /* a1 = NULL: every filesystem; else only the one that path is on. */
 FILE_SYSCALL(sys_fs_sync)
 {

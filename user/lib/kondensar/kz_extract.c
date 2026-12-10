@@ -26,9 +26,9 @@
  *
  * THE SYNC: each file is synced (kzp_file_sync: that file's own fsync,
  * not the whole volume's) before its rename, so its name never reaches
- * the disk over data that didn't; an old file it replaces on FAT or exFAT
- * (moved aside by kzp_rename) is deleted only after the folder is synced
- * too. So a power cut at any moment leaves each name with the whole old
+ * the disk over data that didn't; an old file it replaces goes in the
+ * same step (kzp_rename: file_replace), or, on a file system without
+ * that, is moved aside and deleted only after the folder is synced too. So a power cut at any moment leaves each name with the whole old
  * file or the whole new one, never a short or empty one (PLAN.md K250;
  * proc/safe_save_test.c cuts the power across an extraction). Once the
  * last file is in place the volume's cached data is written (kzp_sync):

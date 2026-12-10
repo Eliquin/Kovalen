@@ -21,25 +21,25 @@
  *   2. recover   finish or undo a save that a crash interrupted (below)
  *   3. read      the file as it is now (missing = empty)
  *   4. apply     the ops
- *   5. write     <domain>.conf.new, completely, then flush the disk
- *   6. swap      <domain>.conf -> <domain>.conf.old,
- *                <domain>.conf.new -> <domain>.conf
- *   7. clean     delete <domain>.conf.old, flush, unlock
+ *   5. write     <domain>.conf.new, completely, then sync it (file_sync)
+ *   6. replace   <domain>.conf.new takes <domain>.conf's place in one step
+ *                a power cut can't leave half done (file_replace;
+ *                docs/SAFE_SAVING.md), then unlock
  *
- * The Kovalen filesystems don't rename over an existing file, so step 6
- * is two renames - with a moment between them when <domain>.conf doesn't
- * exist. That is safe because of the order: .new is complete and on the
- * disk before the first rename, so after a crash at any moment one of these
- * holds, and step 2 (of the next save, or of a reader that finds the file
- * missing) knows what to do:
+ * So after a crash at any moment one of these holds, and step 2 (of the
+ * next save, or of a reader that finds the file missing) knows what to do:
  *
  *   .conf present                  it's good; any .new/.old is leftover junk
- *   .conf missing, .old and .new   crash inside step 6: .new is the finished
- *                                  new file - it takes its place
- *   .conf missing, .old only       (can't happen; to be safe .old goes back)
  *   .conf missing, .new only       a first save crashed before step 6; it may
  *                                  be incomplete, and there were no settings
  *                                  before: it goes ("the old ones")
+ *
+ * Builds before file_replace swapped with two renames (.conf -> .conf.old,
+ * .new -> .conf), and could leave what step 2 still repairs:
+ *
+ *   .conf missing, .old and .new   crash between the renames: .new is the
+ *                                  finished new file - it takes its place
+ *   .conf missing, .old only       (can't happen; to be safe .old goes back)
  *
  * THE LOCK
  * A file that is open can't be deleted (vfs.h), and when a program ends -
@@ -239,7 +239,8 @@ static bool exists(const char *path)
     return file_stat(path, &info) == 0;
 }
 
-/* Write data to path completely (created or emptied first). */
+/* Write data to path completely (created or emptied first), and sync it
+ * (file_sync): on the disk before any name points at it. */
 static int write_file(const char *path, const char *data, size_t size)
 {
     int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
@@ -259,9 +260,24 @@ static int write_file(const char *path, const char *data, size_t size)
         }
         done += (size_t)n;
     }
+    if (err == 0)
+        err = file_sync(handle);
     int close_err = handle_close(handle);
     if (err == 0 && close_err < 0)
         err = close_err;
+    return err;
+}
+
+/* Replace `to` with `from` in one step (file_replace), waiting a little
+ * while someone has either open (-EBUSY on FAT and exFAT). */
+static int replace_patiently(const char *from, const char *to)
+{
+    int err = -EBUSY;
+    for (int i = 0; i < RENAME_TRIES && err == -EBUSY; i++) {
+        err = file_replace(from, to);
+        if (err == -EBUSY)
+            sleep_ms(LOCK_STEP_MS);
+    }
     return err;
 }
 
@@ -833,39 +849,19 @@ bool settings_dirty(const struct settings *s)
  * of this file); text == NULL deletes the file instead. */
 static int replace_locked(const struct settings *s, const char *text, size_t size)
 {
-    char new_path[SETTINGS_PATH_MAX + 8], old_path[SETTINGS_PATH_MAX + 8];
+    char new_path[SETTINGS_PATH_MAX + 8];
     path_with(s, ".new", new_path, sizeof new_path);
-    path_with(s, ".old", old_path, sizeof old_path);
     if (text == NULL) {
         int err = delete_patiently(s->path);
         fs_sync();
         return err;
     }
-    int err = write_file(new_path, text, size);
+    int err = write_file(new_path, text, size);  /* .new is on the disk before ... */
     if (err == 0)
-        err = fs_sync_path(new_path);                /* .new is on the disk before ...  */
-    if (err < 0) {
-        file_delete(new_path);
-        return err;
-    }
-    bool had_file = exists(s->path);
-    if (had_file && (err = rename_patiently(s->path, old_path)) < 0) {
-        file_delete(new_path);
-        return err;
-    }
-    if ((err = rename_patiently(new_path, s->path)) < 0) {
-        /* Put the old file back; .new goes (it was never in place). */
-        if (had_file)
-            rename_patiently(old_path, s->path);
-        file_delete(new_path);
-        return err;
-    }
-    /* The new name on the disk before the old file's space is given back
-     * (FAT frees clusters in a sector written before the directory's). */
-    fs_sync();
-    if (had_file)
-        delete_patiently(old_path);
-    return 0;
+        err = replace_patiently(new_path, s->path); /* ... it takes the name, at once */
+    if (err < 0)
+        file_delete(new_path);                      /* never in place: the old stays */
+    return err;
 }
 
 int settings_save(struct settings *s)

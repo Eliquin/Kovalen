@@ -37,5 +37,9 @@ void clock_get_zone(struct clock_zone *out);
 int  clock_set_zone(const struct clock_zone *zone);
 /* The kernel tests: no zone chosen, and its file gone. */
 void clock_forget_zone(void);
+/* The zone's file (clock.conf) written at `path`, safely (vfs_save_atomic:
+ * the whole old file or the whole new one after a power cut) - what
+ * clock_set_zone saves with, and what the power-cut test drives. */
+int  clock_zone_write(const char *path, const struct clock_zone *zone);
 
 #endif

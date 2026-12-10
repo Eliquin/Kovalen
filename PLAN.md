@@ -635,32 +635,40 @@ review's fixes are in, see the Kondensar hardening commit). Three steps,
 in the owner's order, then two smaller ones. They matter for every
 program that saves files, not just Kondensar.
 
-1. **Replace a file in one step (kernel).** Today `file_rename` refuses a
-   name that exists (FAT, exFAT, the RAM file system: -EEXIST), so every
-   saver moves the old file aside first and renames twice: a crash between
-   the two leaves the name missing, with the old file under another name
-   (Kondensar's `.kz-old-PID-N`, the settings library's `.old`/`.new`
-   recovery rules). Plan:
-   - A new call, `file_replace(from, to)` (SYS_FILE_REPLACE, or a flag on
-     rename): replaces a *file* (never a folder, never across volumes, a
-     file open elsewhere -EBUSY as now). Kovalen's own call, documented
-     in the ABI; musl's `rename` maps to it later.
-   - Per file system: the RAM file system swaps one directory pointer.
-     FAT and exFAT: the name's directory entry is rewritten to point at the
-     new data (first cluster, size, times) in **one sector write** - the
-     moment the name changes from old to new - then the source entry is
-     removed and the old clusters freed. exFAT entry sets carry a checksum,
-     so a torn write is seen; an entry set that would cross a sector
-     boundary is moved first. ext4 and NTFS stay read-only (-EROFS).
-   - Crash tests: a fault point after each write of the replace (the
-     `hw-fault` harness style: the QEMU run stops there, the next boot
-     checks the volume); after any cut the name holds the whole old file
-     or the whole new one, and exFAT's check (`disk check`) repairs what
-     is left (a lost source entry, unfreed clusters) without losing either.
-   - Then the savers use it: Kondensar (`kzp_rename` keeps the aside path
-     only for file systems without it), the settings library (the
-     `.old`/`.new` recovery stays to read what older builds left), Notepad,
-     Paint, Files, Search, Music, Calendar, securityk.
+1. ✅ **Replace a file in one step (kernel)** (December 2026; design and
+   the per-file-system reasoning in `docs/SAFE_SAVING.md`). Before,
+   `file_rename` refused a name that exists on FAT, exFAT and the RAM file
+   system, so every saver moved the old file aside and renamed twice: a
+   cut between the two could leave the name missing. Done:
+   - `file_replace(from, to)` (`SYS_FILE_REPLACE`, 92; `vfs_replace`; a
+     new `replace` driver call): replaces a *file* (a folder -EISDIR,
+     across volumes -EXDEV, an open file -EBUSY, read-only -EACCES); a
+     missing target is a rename; a link at `to` is followed. On the disk
+     when it returns.
+   - FAT: the old file's short entry is rewritten in place (new first
+     cluster, size, attributes, times; name and creation time kept) in
+     one sector write, after the new file's entry is deleted and before
+     the old clusters are freed, with barriers between. exFAT: the same
+     with the set's file and stream entries and a new checksum; Kovalen
+     never starts a set at a sector's last slot, so both entries are in
+     one sector; a foreign set that is split gets a new set first, then
+     the old one deleted (K320). ext4: its rename is one journal
+     transaction, followed by a commit. RAM: under the lock. A cut leaves
+     the whole old or whole new file, at worst lost clusters a check
+     frees. NTFS stays read-only.
+   - `user/lib/safesave.c` (`file_save_begin/write/commit/abort`,
+     `file_save_atomic`): temp file, sync, the old permissions, replace;
+     the kernel's `vfs_save_atomic`. On it now: Notepad (and its
+     recovery file), Paint, Photos, Music, Search, the settings and
+     calendar libraries, securityk, the firewall's rules, the time zone,
+     and Kondensar (`kzp_rename` keeps the aside path only on -ENOSYS).
+     Their loaders still read what older builds left.
+   - Tests: every saver under power cuts on FAT32, exFAT and ext4
+     (`safe_save_*_survives_power_cuts`, through the programs' `--selftest
+     save PATH N` and `settingstest save`), the exFAT relocation path
+     (`safe_save_exfat_split_set_survives_power_cuts`), the call's rules
+     (`safe_save_replace_rules`); the cuts now also close in on the write
+     where the name changes. Debt K251, K252 done; K320, K321 open.
 2. ✅ **Data on the disk before the name changes** (December 2026). A
    rename can reach the disk before the file's data does (the cache
    writes back later, in disk order), so a power cut could leave a
@@ -675,7 +683,7 @@ program that saves files, not just Kondensar.
    - Paint and Photos (the turned picture) sync the new file before any
      rename; Photos no longer deletes the old picture before the new one
      has its name (moved aside, put back on failure); fault steps for
-     the sync (Paint step 4, Photos steps 1-2, in their self-tests).
+     the sync (now Paint step 2, Photos step 1, in their self-tests).
    - securityk synced nothing before replacing a store file: it now syncs
      NAME.new first (so did the kernel's time-zone file, clock.c).
    - A second gap the power-cut tests found: FAT frees a deleted file's
@@ -700,9 +708,8 @@ program that saves files, not just Kondensar.
      `safe_save_kondensar_sync_cost` times a 1000-file archive made and
      extracted on the host-made FAT32 disk. The power-cut wrapper is
      shared with the ext4 tests (`src/test/ktest_disk.c`, with the exFAT
-     volume maker from exfat_test.c). Debt K250-K252.
-   If whole-volume syncs prove slow, a per-file `SYS_FILE_SYNC` (fsync)
-   is the next kernel item (K250).
+     volume maker from exfat_test.c). Debt K250-K252 (all done: the
+     per-file `SYS_FILE_SYNC`, every saver under power cuts, step 1).
 3. **Simulated out-of-memory in the host tests.** The host builds of
    Kondensar (and later the settings, fonts and app-list libraries) link
    malloc, calloc, realloc and strdup through a counter
@@ -1761,8 +1768,10 @@ confirming.
 | K248 | The musl benchmarks exist only under emulation (QEMU without KVM); re-measure on the Legion. Under emulation musl's large `memcpy` from a misaligned source is 4x slower than `user/lib`'s (`rep movsq` against SSE loops) and thread start + join costs 1.3-3x (docs/MUSL.md section 8.2) | musl | open |
 | K249 | musl's POSIX timers (and timerfd) share one helper thread per program, 32 slots, woken by a futex with a nanosecond deadline: approved for now; revisit if video playback needs many precise timers (a kernel timer object) | musl | open |
 | K250 | ~~Kondensar syncs once at the end of an extraction, not per file (a whole-volume sync per file would make a 10 000-file extraction crawl): a power cut during one can leave files just extracted short or empty under their names, and an overwritten file unreadable. A per-file `SYS_FILE_SYNC` (fsync) would let each file be whole or absent at the price of one sync each~~ **Done (December 2026):** `SYS_FILE_SYNC` (91, `file_sync(handle)` in kovalen.h; `vfs_file_sync`): one open file's or folder's mapped pages, data and what describes it on the disk, through a new `fsync` driver call - FAT: its FAT window and the block cache, without FSInfo; exFAT: the block cache, VolumeDirty left set (no two extra synced writes per file); ext4: the journal commit; RAM and read-only volumes: nothing. Any handle to the file; -EBADF for a pipe. Kondensar's extraction syncs each `.kzpart-N` file before its rename, and an old file moved aside on FAT/exFAT is deleted only after the folder is synced (`kzp_file_sync`, `kzp_sync_folder`; the host build fsyncs under `KZ_HOST_SYNC`); the sync at the end stays. musl's `fsync` and `fdatasync` use it, `syncfs` syncs the descriptor's file system. KTEST `safe_save_kondensar_extract_survives_power_cuts` (5 files over old ones and one new, FAT32, exFAT and ext4, 32 cuts each: every name whole old or whole new, the new one whole or absent); `filetest` and `muslfiles` check the call; `safe_save_kondensar_sync_cost` times the per-file syncs | Safe saving, step 2 | done |
-| K251 | The power-cut KTESTs cover Kondensar, Paint and Photos; Notepad, Music, Search, settings, calendar, securityk, the firewall's and the time zone's files got the same fixes by reading, checked by their own tests but not under power cuts. Their save code is not reachable from a KTEST without a mode like `--selftest save` | Safe saving, step 2 | open |
-| K252 | Savers on FAT and exFAT still rename twice (the old file aside, the new one in its place): a cut between the two writes of the directory can leave the name missing with the old file under its aside name, which only some savers' loaders recover (settings, calendar, Music, Search, securityk via the kernel). The power-cut tests found no such cut (their small folders keep both entries in one sector); step 1's `file_replace` closes it | Safe saving, step 2 | open (step 1) |
+| K251 | ~~The power-cut KTESTs cover Kondensar, Paint and Photos; Notepad, Music, Search, settings, calendar, securityk, the firewall's and the time zone's files got the same fixes by reading, checked by their own tests but not under power cuts. Their save code is not reachable from a KTEST without a mode like `--selftest save`~~ **Done (December 2026):** `--selftest save PATH N` in Notepad, Music, Search, the calendar and securityk (Paint and Photos had it), `settingstest save FOLDER N`, and the kernel's `firewall_store_write` and `clock_zone_write`: each saver's own save code, N choosing new content. KTESTs `safe_save_{notepad,music,search,settings,calendar,securityk,firewall,time_zone}_survives_power_cuts`, and Paint and Photos now on ext4 too: FAT32, exFAT and ext4, 32 even cuts plus cuts closing in on the write that changes the name; every time the whole old file or the whole new one | Safe saving, step 2 | done |
+| K252 | ~~Savers on FAT and exFAT still rename twice (the old file aside, the new one in its place): a cut between the two writes of the directory can leave the name missing with the old file under its aside name, which only some savers' loaders recover (settings, calendar, Music, Search, securityk via the kernel). The power-cut tests found no such cut (their small folders keep both entries in one sector); step 1's `file_replace` closes it~~ **Done (December 2026):** `file_replace` (`SYS_FILE_REPLACE`, 92; `docs/SAFE_SAVING.md`): FAT rewrites the old name's entry in one sector write, exFAT the set's file and stream entries (new sets never start at a sector's last slot), ext4 one journal transaction; the savers use it through `user/lib/safesave.c` or `vfs_save_atomic` and no longer move the old file aside (Kondensar only on -ENOSYS). KTESTs `safe_save_replace_rules`, `safe_save_exfat_split_set_survives_power_cuts` and every saver's power-cut test | Safe saving, step 1 | done |
+| K320 | exFAT `file_replace` over an entry set made by another system whose file and stream entries lie in two sectors writes a new set, then deletes the old one: a power cut between the two leaves the name twice in the folder (both whole, the first one opens). `disk check` doesn't merge or report duplicate names | Safe saving, step 1 | open |
+| K321 | musl's `rename` over an existing file is still `SYS_RENAME` (EEXIST on FAT, exFAT and the RAM file system, where Linux replaces): it should use `file_replace` for a file target | musl, Safe saving | open |
 | K253 | **Legion, Helium-513 (System Monitor report, 25 min up, on battery):** 25.8 W drawn from the battery while the processor package draws 2.8 W (cores 0.4 W, memory 0.76 W) - about 22 W go elsewhere. The two known parts: the backlight stays at 100 % (`_BQC`; the firmware's own level on battery is 50, Kovalen never writes it) and the NVIDIA GPU (01:00.0, 10de:25e2) is never powered down (no driver, no runtime D3). Both are power-management work the owner put off for later (no backlight or GPU power writes until then) | Power | later (owner) |
 | K254 | ~~About 800 inter-processor interrupts a second at idle on the Legion, nearly all TLB shootdowns (736/s now, 1052/s average, peaks of 15 572/s) - each wakes a sleeping processor out of C10. User-space shootdowns go only to the CPUs that have the space loaded; kernel-half changes (`shared` in `tlb_invalidate_range`) go to every CPU. Find which mappings change that often at idle (System Monitor's 1 s refresh? the window manager's shared buffers? kernel temporary mappings?) and batch them, map them once, or flush lazily on the next switch~~ **Done (December 2026):** measured first: every invalidation now names its cause and each CPU counts them (to others, interrupts, notes, forced), and `vmm_free`/`vmm_unmap_physical` record who called them - `cpus tlb` prints it (`src/arch/x86_64/tlb.c`, `tlb_stats.h`). Under QEMU (4 CPUs, desktop logged in, System Monitor open, idle) nearly all of them were kernel-half frees of large heap blocks: `sys_hwinfo`'s answer buffer (System Monitor, every second), ACPI's interpreter (`AcpiPsParseAml`, one block per method run: battery, thermal) and `sys_cpu_stats`; window buffers and temporary mappings played no part. Two changes: (1) **lazy CPUs** - a CPU asleep in its idle thread gets a note (a compare-and-swap on its own word) instead of an interrupt, and flushes its whole TLB first thing in the interrupt that wakes it; the word is cleared only after a flush covered every note, so no change can be missed (tlb.h "LAZY CPUS" has the argument); changes that free page tables and "leave this space" requests still interrupt every holder; boot option `lazytlb=off` restores the old way. (2) The kernel heap **keeps up to 12 freed large blocks** (16 pages each, 64 in all) mapped and poisoned for reuse: no unmap, no shootdown; a write after the free is still caught, `kheap_trim` gives them back. Batching was not needed (an unmap already sends one interrupt per 64 pages), and user-half shootdowns already went only to the CPUs that have the space loaded. **Under QEMU, desktop idle, 4 CPUs:** before 26 shootdown interrupts/s and 37 interrupts/s from other CPUs (1866 kernel frees in 210 s); with lazy CPUs alone 0-3 and 10-13; with both **0 shootdowns/s and 6 interrupts/s** (39 kernel frees in 210 s, nearly all at boot). KTESTs `tlb_idle_cpus_are_not_woken_by_kernel_unmaps` (a kernel free every 2 ms: 863 → 12 shootdown interrupts/s, 3.00 → 0.04 CPUs interrupted per change; checks a bound where idle CPUs really sleep - QEMU's MWAIT with several CPUs never does), `tlb_kernel_unmap_stress_with_readers_on_other_cpus` (400 rounds, readers awake and asleep: 0 stale reads), `kheap_freed_large_blocks_are_kept_poisoned_and_reused`. **The Legion confirms it at its next boot** (System Monitor's IPI and shootdown rates; `cpus tlb` for what is left) | Tickless | done |
 | K255 | System Monitor's clock range starts at the lowest ratio (800 MHz), and a processor measured at 799 MHz (the counters' rounding) is reported "out of range": 130 events in ten minutes on the Legion, all false. Allow a measuring tolerance below the lowest ratio (as for the top) **Done (December 2026, 5d1eac4):** the range allows 25 MHz below the lowest ratio; no more false events. | sysmon | done |

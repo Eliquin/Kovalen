@@ -1245,15 +1245,39 @@ static int dir_grow(struct volume *v, struct node *dir)
     return node_store(v, dir);
 }
 
+/* Do the file entry and the stream entry of a set that starts at entry
+ * `index` lie in one sector? Then the two entries a replace changes
+ * (exfat_replace) are written in one sector write, which a power cut
+ * can't tear. Directories are whole clusters, so sectors start at every
+ * 16th entry. */
+static bool set_head_in_one_sector(uint64_t index)
+{
+    return (index * ENTRY_SIZE) % SECTOR_SIZE <= SECTOR_SIZE - 2 * ENTRY_SIZE;
+}
+
+bool exfat_test_place_anywhere;
+uint64_t exfat_replace_moves;
+
+/* May a new set start at entry `index`? */
+static bool set_may_start(uint64_t index)
+{
+    return exfat_test_place_anywhere || set_head_in_one_sector(index);
+}
+
 /*
  * Room for `count` entries in a row: deleted entries, or the end of the
  * directory (all entries after the first "end" one are free too),
- * growing it if needed. *index: the first of them.
+ * growing it if needed. *index: the first of them - never the last
+ * entry of a sector (set_head_in_one_sector), so that every set made
+ * here can be replaced in place. A set that would start on an "end"
+ * entry there starts one later, after an unused entry put there (only
+ * "end" entries may follow an "end" entry).
  */
 static int dir_find_room(struct volume *v, struct node *dir, uint32_t count, uint64_t *index)
 {
     uint8_t entry[ENTRY_SIZE];
     uint64_t run_start = 0, run = 0, i = 0, total = dir->size / ENTRY_SIZE;
+    bool pad = false;                       /* an unused entry at run_start - 1 */
     for (; i < total; i++) {
         long got = node_read(v, dir, i * ENTRY_SIZE, entry, ENTRY_SIZE);
         if (got < 0)
@@ -1261,8 +1285,14 @@ static int dir_find_room(struct volume *v, struct node *dir, uint32_t count, uin
         if (got < ENTRY_SIZE)
             return -EIO;
         if (entry[0] == ENTRY_END) {
-            if (run == 0)
+            if (run == 0) {
                 run_start = i;
+                if (!set_may_start(i)) {
+                    run_start = i + 1;
+                    pad = true;
+                    run = (uint64_t)-1;     /* the padding: one less */
+                }
+            }
             run += total - i;               /* everything after it is free */
             break;
         }
@@ -1270,21 +1300,31 @@ static int dir_find_room(struct volume *v, struct node *dir, uint32_t count, uin
             run = 0;
             continue;
         }
+        if (run == 0 && !set_may_start(i))
+            continue;                       /* a set can't start here */
         if (run++ == 0)
             run_start = i;
         if (run == count)
             break;
     }
-    if (run >= count) {
-        *index = run_start;
-        return 0;
+    if (run < count) {
+        /* Not enough room: the free entries at the end (if any) and new
+         * clusters after them (a cluster starts a sector). With the
+         * padding, the free entries run to the end (perhaps none are
+         * left after it), and the padding must stay: no set may follow
+         * an "end" entry. */
+        if (!pad && (run == 0 || run_start + run != total))
+            run_start = total;
+        while ((dir->size / ENTRY_SIZE) - run_start < count) {
+            int err = dir_grow(v, dir);
+            if (err < 0)
+                return err;
+        }
     }
-    /* Not enough room: the free entries at the end (if any) and new
-     * clusters after them. */
-    if (run == 0 || run_start + run != total)
-        run_start = total;
-    while ((dir->size / ENTRY_SIZE) - run_start < count) {
-        int err = dir_grow(v, dir);
+    if (pad) {
+        uint8_t unused[ENTRY_SIZE] = { ENTRY_FILE & (uint8_t)~ENTRY_IN_USE };
+        int err = extent_write(v, &dir->data, (run_start - 1) * ENTRY_SIZE, unused,
+                               ENTRY_SIZE);
         if (err < 0)
             return err;
     }
@@ -1787,6 +1827,121 @@ static int exfat_rename(struct filesystem *fs, const char *from, const char *to)
     return err;
 }
 
+/* Everything changed so far on the disk before the next write: what
+ * orders the steps of exfat_replace. */
+static int write_barrier(struct volume *v)
+{
+    int err = block_sync(v->dev);
+    return err < 0 ? err : v->write_failed ? -EIO : 0;
+}
+
+/*
+ * Replace (struct fs_ops; docs/SAFE_SAVING.md): the file `from` takes the
+ * place of the file `to`. What says which data the name has is the old
+ * set's file entry (attributes, times, the set's checksum) and stream
+ * entry (first cluster, sizes, NoFatChain), and both are rewritten:
+ *
+ *   0. a barrier - the new file's data, clusters and set on the disk;
+ *   1. the new file's set deleted, barrier: its clusters belong to no set
+ *      (a cut here: the old file whole under its name, the new one's
+ *      clusters lost - the volume is marked dirty, a check frees them);
+ *   2. the old set's file and stream entries, with the new file's data
+ *      and a new checksum (the name and the creation time kept), written
+ *      in ONE sector write when they lie in one sector - every set
+ *      Kovalen makes does (dir_find_room) - then a barrier. That write is
+ *      the moment the name changes; a torn set can't happen.
+ *      A set made elsewhere may have them in two sectors: then a new set
+ *      with the name and the new data goes elsewhere in the folder (in
+ *      one sector: dir_find_room), barrier, and the old set is deleted,
+ *      barrier. A cut between the two leaves the name twice in the
+ *      folder, once with each file, both whole; the first one is what
+ *      opens (PLAN.md K320);
+ *   3. the old file's clusters freed.
+ */
+static int exfat_replace(struct filesystem *fs, const char *from, const char *to)
+{
+    struct volume *v = volume_of(fs);
+    if (v->read_only)
+        return -EROFS;
+    struct node *source = kmalloc(sizeof *source);
+    struct node *target = kmalloc(sizeof *target);
+    struct node *parent = kmalloc(sizeof *parent);
+    uint8_t *set = kmalloc(SET_MAX * ENTRY_SIZE);
+    const char *last;
+    bool rename = false;
+    int err = source && target && parent && set ? 0 : -ENOMEM;
+    if (err == 0)
+        err = walk(v, from, source);
+    if (err == 0) {
+        err = walk(v, to, target);
+        if (err == -ENOENT || (err == 0 && same_entry(target, source)))
+            rename = true;                  /* not there, or a case change */
+    }
+    if (rename || err < 0)
+        goto done;
+    if (source->is_root || target->is_root)
+        err = -EBUSY;
+    else if (source->dir || target->dir)
+        err = -EISDIR;
+    else if (node_find(v, source) != NULL || node_find(v, target) != NULL)
+        err = -EBUSY;
+    else if (node_attributes(target) & ATTR_READ_ONLY)
+        err = -EACCES;                      /* as deleting it */
+    else if (set_has_extras(source) || source->damaged || set_has_extras(target) ||
+             target->damaged)
+        err = -EROFS;
+    if (err == 0)
+        err = walk_parent(v, to, parent, &last, NULL);
+    if (err == 0)
+        err = begin_change(v);
+    if (err == 0)
+        err = write_barrier(v);             /* 0 */
+    if (err == 0)
+        err = set_delete(v, source);        /* 1 */
+    if (err == 0)
+        err = write_barrier(v);
+    if (err < 0)
+        goto done;
+
+    /* 2: the old set, its head taken from the new file's. */
+    memcpy(set, target->set, (size_t)target->entries * ENTRY_SIZE);
+    const uint8_t *from_file = source->set, *from_stream = source->set + ENTRY_SIZE;
+    uint8_t *stream = set + ENTRY_SIZE;
+    memcpy(set + 4, from_file + 4, 2);      /* attributes */
+    memcpy(set + 12, from_file + 12, 8);    /* modified, accessed */
+    set[21] = from_file[21];                /* modified, 10 ms */
+    set[23] = from_file[23];                /* UTC offsets */
+    set[24] = from_file[24];
+    stream[1] = from_stream[1];             /* NoFatChain */
+    memcpy(stream + 8, from_stream + 8, 8); /* ValidDataLength */
+    memcpy(stream + 20, from_stream + 20, 12); /* first cluster, DataLength */
+    if (set_head_in_one_sector(target->index)) {
+        put16(set + 2, set_checksum(set, target->entries));
+        err = extent_write(v, &target->parent, target->index * ENTRY_SIZE, set,
+                           2 * ENTRY_SIZE);
+    } else {
+        exfat_replace_moves++;
+        err = set_insert(v, parent, set, target->entries, NULL);
+        if (err == 0)
+            err = write_barrier(v);
+        if (err == 0)
+            err = set_delete(v, target);
+    }
+    if (err == 0)
+        err = write_barrier(v);
+    if (err == 0)                           /* 3 */
+        err = extent_release(v, &target->data, target->clusters, 0);
+    else
+        klog_warn("exfat: %s: replacing %s failed half way (%s); a check gives back the "
+                  "space it leaves", v->dev->name, to, error_name(err));
+done:
+    kfree(set);
+    kfree(parent);
+    kfree(target);
+    kfree(source);
+    return rename ? exfat_rename(fs, from, to) : err;
+}
+
 /* chmod: exFAT keeps only "read-only" - set when the mode has no w bit at
  * all, cleared otherwise (as on FAT). The root has no attributes. */
 static int exfat_chmod(struct filesystem *fs, const char *path, uint32_t mode)
@@ -1924,7 +2079,8 @@ static const struct fs_ops exfat_ops = {
     .open = exfat_open, .close = exfat_close, .read = exfat_read, .write = exfat_write,
     .truncate = exfat_truncate, .readdir = exfat_readdir, .fstat = exfat_fstat,
     .stat = exfat_stat, .mkdir = exfat_mkdir, .unlink = exfat_unlink, .rmdir = exfat_rmdir,
-    .rename = exfat_rename, .chmod = exfat_chmod,   /* no chown: exFAT has no owners */
+    .rename = exfat_rename, .replace = exfat_replace,
+    .chmod = exfat_chmod,                           /* no chown: exFAT has no owners */
     .sync = exfat_sync, .fsync = exfat_fsync, .statfs = exfat_statfs, .unmount = exfat_unmount,
 };
 
