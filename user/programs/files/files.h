@@ -59,6 +59,7 @@
  *                trash.c (the Trash, the home and Desktop folders) and
  *                drop.c (what a drag and drop does: copy or move).
  *   loader.c     reading a folder on a thread of its own (slow disks).
+ *   jobs.c       copying, moving and deleting on a thread of their own.
  *   log.c        Files' own log of problems, and the note a crash leaves.
  *   volumes.c    the drives: finding them, their friendly names, which
  *                may be ejected or unmounted.
@@ -76,18 +77,19 @@
  *   main.c       start-up, the event loop, the keyboard and the mouse,
  *                the places, and the commands (open, rename, paste...).
  *
- * The first nine never draw, and the last six never touch a file except
- * through the first nine. That split is what makes the core testable by
+ * The first ten never draw, and the last six never touch a file except
+ * through the first ten. That split is what makes the core testable by
  * the kernel's test suite (src/proc/files_test.c).
  *
  * THE WINDOW NEVER FREEZES
  * Reading a folder runs on a thread of its own (loader.c) when it takes
  * more than a moment: the window keeps painting, says how many entries
- * were read so far, and Esc (or closing it) stops the read. A long copy
- * runs inside the event loop: while it runs, it calls a progress
- * function now and then, which repaints the status bar and looks at the
- * input: Esc cancels (at the next file or the next 64 KiB), closing the
- * window cancels too. Filtering (the search field) and sorting work on
+ * were read so far, and Esc (or closing it) stops the read. Copying,
+ * moving and deleting run on a worker thread too (jobs.c, one job at a
+ * time): the status bar shows how far it got, everything else in the
+ * window goes on as usual, Esc cancels (at the next file or the next
+ * 64 KiB), and closing the window cancels and waits for the worker to
+ * stop. When the job ends, the folder shown is read again. Filtering (the search field) and sorting work on
  * the folder as read - in memory, never reading the disk again.
  *
  * WHEN SOMETHING GOES WRONG
@@ -136,6 +138,87 @@ int  folder_job_finish(struct folder_job *job, struct listing *out);
 void folder_job_abandon(struct folder_job *job);
 /* Jobs still alive (both threads' share), for the self-test. */
 unsigned folder_jobs_alive(void);
+
+/* ================================================================ jobs.c */
+
+/*
+ * Copying, moving and deleting on a worker thread, one job at a time, so
+ * the window stays live during a long copy (see jobs.c for what the two
+ * threads share). The window fills in the inputs, starts it, shows its
+ * progress, may cancel it, and - once it has finished - reads the
+ * results and frees it.
+ */
+enum file_job_kind {
+    FILE_JOB_TRANSFER,      /* paste or drop: copy (or move) into dest  */
+    FILE_JOB_DELETE,        /* delete for good (in the Trash: with its note) */
+    FILE_JOB_TRASH,         /* move to the Trash                        */
+    FILE_JOB_RESTORE,       /* put back from the Trash                  */
+    FILE_JOB_EMPTY_TRASH,   /* everything in the Trash, for good        */
+};
+
+#define JOB_REFUSALS 3
+
+/* How far it got, for the status bar. */
+struct file_job_progress {
+    char     verb[16];                  /* "Copying", "Deleting", "Counting" */
+    char     current[FILE_NAME_MAX];    /* the name worked on (no folder)    */
+    unsigned files;                     /* done so far                       */
+    uint64_t bytes;                     /* copied so far                     */
+    uint64_t total;                     /* what a copy writes (0: unknown)   */
+};
+
+struct file_job {
+    /* Inputs: set by the window before file_job_start, then only read. */
+    enum file_job_kind kind;
+    char   (*paths)[FILE_PATH_MAX];     /* what to work on (the job's own)   */
+    size_t   count;
+    char     dest[FILE_PATH_MAX];       /* a transfer: into this folder      */
+    bool     move;                      /* a transfer: move, not copy        */
+    bool     check_room;                /* a copy: count first, refuse if it */
+                                        /* can't fit                         */
+    char     trash[FILE_PATH_MAX];      /* the Trash (not for a transfer)    */
+    char     trash_files[FILE_PATH_MAX];/* its files folder (delete)         */
+
+    /* Results: the worker's until file_job_finished, then the window's. */
+    struct op_report report;
+    bool    *done;                      /* per path: done completely         */
+    char   (*made)[FILE_NAME_MAX];      /* a transfer: names now in dest     */
+    size_t   made_count;
+    size_t   refused;                   /* a transfer: paste_problem said no */
+    char     refusals[JOB_REFUSALS][REPORT_LINE_MAX];
+    bool     no_room;                   /* a copy refused: need > room       */
+    uint64_t need, room;
+    bool     cancelled_counting;        /* cancelled before anything was done */
+    char     restored_to[FILE_PATH_MAX];/* a restore: where the last one went */
+
+    /* Shared while it runs. */
+    mutex_t  lock;                      /* guards `progress`                 */
+    struct file_job_progress progress;
+    volatile uint32_t cancel;           /* set by the window                 */
+    volatile uint32_t finished;         /* set by the worker, last           */
+    thread_t thread;
+    bool     started;                   /* the window's: a thread to join    */
+};
+
+/* A new job of `kind` over `paths` (malloc'ed: the job owns them from now
+ * on, also when this fails). NULL: out of memory. */
+struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_MAX],
+                              size_t count);
+/* Start its worker. 0, or the error of thread_create (nothing was done). */
+int  file_job_start(struct file_job *job);
+/* Has the worker finished? Then the results may be read. */
+bool file_job_finished(const struct file_job *job);
+/* Ask it to stop (at the next file or 64 KiB), and whether that was asked. */
+void file_job_cancel(struct file_job *job);
+bool file_job_cancelling(const struct file_job *job);
+/* A copy of how far it got. */
+void file_job_progress(struct file_job *job, struct file_job_progress *out);
+/* Wait for the worker to end, and join it. */
+void file_job_wait(struct file_job *job);
+/* Wait for it (if it still runs) and free it. NULL is fine. */
+void file_job_free(struct file_job *job);
+/* The self-test: workers wait before they begin while held. */
+void file_jobs_hold(bool hold);
 
 /* ================================================================= log.c */
 

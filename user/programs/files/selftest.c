@@ -4,7 +4,8 @@
  * The kernel's test suite runs this (src/proc/files_test.c) and expects
  * exit code 0. It needs no screen: it exercises the parts that never
  * draw - paths, listing and sorting, copying, moving and deleting trees,
- * the refusals, and which drives may be ejected - on real filesystems:
+ * the refusals, the worker that does them for the window (jobs.c), and
+ * which drives may be ejected - on real filesystems:
  *
  *   /tmp/files-selftest-PID/          everything happens in here
  *       src/  a.txt b.bmp file1.txt file2.txt File10.txt
@@ -1421,6 +1422,167 @@ static void test_drops(void)
     CHECK(!exists(here), "removed %s", here);
 }
 
+/* ------------------------------------------------------- jobs (K164) -- */
+
+/* One path, malloc'ed: a job takes its paths. */
+static char (*one_path(const char *path))[FILE_PATH_MAX]
+{
+    char (*paths)[FILE_PATH_MAX] = malloc(FILE_PATH_MAX);
+    if (paths != NULL)
+        strlcpy(paths[0], path, FILE_PATH_MAX);
+    return paths;
+}
+
+/* Start `j` and wait (up to 20 s) for its worker to finish and end. */
+static bool run_job(struct file_job *j)
+{
+    if (j == NULL || file_job_start(j) < 0)
+        return false;
+    uint64_t until = uptime_ms() + 20000;
+    while (!file_job_finished(j) && uptime_ms() < until)
+        sleep_ms(5);
+    if (!file_job_finished(j))
+        return false;
+    file_job_wait(j);
+    return true;
+}
+
+static struct file_job *transfer_job(const char *from, const char *dest, bool move)
+{
+    struct file_job *j = file_job_new(FILE_JOB_TRANSFER, one_path(from), 1);
+    if (j != NULL) {
+        strlcpy(j->dest, dest, sizeof j->dest);
+        j->move = move;
+        j->check_room = !move;
+    }
+    return j;
+}
+
+/*
+ * The worker that copies, moves and deletes for the window (jobs.c):
+ * the work and its results are those of the same calls on this thread,
+ * the progress is there for the window to read, and a job cancelled
+ * before it began does nothing at all.
+ */
+static void test_jobs(void)
+{
+    static uint8_t big[150000];
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (uint8_t)(i * 13 + 5);
+    bool made = dir_create(at("jobs")) == 0 && dir_create(at("jobs/in")) == 0 &&
+                dir_create(at("jobs/out")) == 0 &&
+                write_file(at("jobs/in/a.txt"), "hello", 5) == 0 &&
+                write_file(at("jobs/in/big.bin"), big, sizeof big) == 0;
+    CHECK(made, "make the jobs' tree");
+    if (!made)
+        return;
+
+    /* A copy: counted first (the total for the progress), then copied. */
+    struct file_job *j = transfer_job(at("jobs/in"), at("jobs/out"), false);
+    CHECK(run_job(j), "the copy job ran");
+    if (j != NULL) {
+        struct file_job_progress p;
+        file_job_progress(j, &p);
+        CHECK(j->report.failures == 0 && j->report.files == 2 && j->report.folders == 1 &&
+              j->report.bytes == 5 + sizeof big && j->done[0] && !j->no_room &&
+              j->refused == 0, "copy: %u failures (%s), %u files, %lu bytes",
+              j->report.failures, j->report.lines[0], j->report.files,
+              (unsigned long)j->report.bytes);
+        CHECK(j->made_count == 1 && strcmp(j->made[0], "in") == 0, "made: %s",
+              j->made_count > 0 ? j->made[0] : "nothing");
+        /* The total is set once counting is done; the rest is a snapshot
+         * (fileops calls at most every PROGRESS_INTERVAL_MS), never ahead. */
+        CHECK(p.total == 5 + sizeof big && p.bytes <= p.total && p.files <= 2 &&
+              p.verb[0] != '\0', "progress: total %lu, %lu bytes, %u files", (unsigned long)p.total,
+              (unsigned long)p.bytes, p.files);
+    }
+    file_job_free(j);
+    CHECK(same_contents(at("jobs/in/big.bin"), at("jobs/out/in/big.bin")),
+          "the job copied the big file exactly");
+
+    /* Again: never overwritten, a new name. */
+    j = transfer_job(at("jobs/in"), at("jobs/out"), false);
+    CHECK(run_job(j) && j->report.renamed == 1 && j->made_count == 1 &&
+          strcmp(j->made[0], "in (2)") == 0, "a second copy gets a new name");
+    file_job_free(j);
+
+    /* Cancelled before it began: nothing at all is done. */
+    file_jobs_hold(true);
+    j = transfer_job(at("jobs/in"), at("jobs/out"), false);
+    bool started = j != NULL && file_job_start(j) == 0;
+    CHECK(started, "start a held job");
+    if (started) {
+        sleep_ms(20);
+        CHECK(!file_job_finished(j), "a held job waits");
+        file_job_cancel(j);
+        CHECK(file_job_cancelling(j), "the cancel is seen");
+    }
+    file_jobs_hold(false);
+    if (started) {
+        uint64_t until = uptime_ms() + 5000;
+        while (!file_job_finished(j) && uptime_ms() < until)
+            sleep_ms(5);
+        file_job_wait(j);
+        CHECK(file_job_finished(j) && j->report.cancelled && j->made_count == 0 &&
+              !exists(at("jobs/out/in (3)")), "a cancelled job did nothing");
+    }
+    file_job_free(j);
+
+    /* A folder into itself: refused, as a paste is. */
+    j = transfer_job(at("jobs/in"), at("jobs/in"), false);
+    CHECK(run_job(j) && j->refused == 1 && j->refusals[0][0] != '\0' && !j->done[0],
+          "into itself: refused");
+    file_job_free(j);
+
+    /* A move (one volume: a rename). */
+    CHECK(dir_create(at("jobs/moved")) == 0, "make jobs/moved");
+    j = transfer_job(at("jobs/out/in (2)"), at("jobs/moved"), true);
+    CHECK(run_job(j) && j->done[0] && j->report.failures == 0 && !exists(at("jobs/out/in (2)")) &&
+          exists(at("jobs/moved/in (2)/big.bin")), "the move job");
+    file_job_free(j);
+
+    /* Delete for good. */
+    j = file_job_new(FILE_JOB_DELETE, one_path(at("jobs/moved/in (2)")), 1);
+    CHECK(run_job(j) && j->done[0] && j->report.failures == 0 &&
+          !exists(at("jobs/moved/in (2)")), "the delete job");
+    file_job_free(j);
+
+    /* To the Trash, back, to the Trash again, and the Trash emptied. */
+    char trash[FILE_PATH_MAX], files[FILE_PATH_MAX], trashed[FILE_PATH_MAX];
+    strlcpy(trash, at("jobs/.Trash"), sizeof trash);
+    trash_files_folder(trash, files);
+    j = file_job_new(FILE_JOB_TRASH, one_path(at("jobs/out/in")), 1);
+    if (j != NULL)
+        strlcpy(j->trash, trash, sizeof j->trash);
+    CHECK(run_job(j) && j->done[0] && !exists(at("jobs/out/in")) && trash_count(trash) == 1,
+          "the Trash job");
+    file_job_free(j);
+    path_join(files, "in", trashed);
+    j = file_job_new(FILE_JOB_RESTORE, one_path(trashed), 1);
+    if (j != NULL)
+        strlcpy(j->trash, trash, sizeof j->trash);
+    CHECK(run_job(j) && j->done[0] && strcmp(j->restored_to, at("jobs/out/in")) == 0 &&
+          exists(at("jobs/out/in/a.txt")) && trash_count(trash) == 0, "the restore job: %s",
+          j != NULL ? j->restored_to : "");
+    file_job_free(j);
+    j = file_job_new(FILE_JOB_TRASH, one_path(at("jobs/out/in")), 1);
+    if (j != NULL)
+        strlcpy(j->trash, trash, sizeof j->trash);
+    CHECK(run_job(j) && trash_count(trash) == 1, "to the Trash again");
+    file_job_free(j);
+    j = file_job_new(FILE_JOB_EMPTY_TRASH, NULL, 0);
+    if (j != NULL)
+        strlcpy(j->trash, trash, sizeof j->trash);
+    CHECK(run_job(j) && j->report.failures == 0 && trash_count(trash) == 0,
+          "the empty-Trash job");
+    file_job_free(j);
+
+    struct op_report r;
+    report_init(&r);
+    delete_tree(at("jobs"), &r, NULL);
+    CHECK(!exists(at("jobs")), "removed the jobs' tree");
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -1442,6 +1604,7 @@ int files_selftest(void)
         test_log();
         test_links(NULL);
         test_drops();
+        test_jobs();
     }
     test_fit();
     test_volumes();
