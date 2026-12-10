@@ -60,6 +60,13 @@ void draw_glass_hover(struct gfx_surface *s, struct gfx_rect r, bool pressed)
     gfx_draw_round_rect(s, r, 3, 1, gfx_rgba(255, 255, 255, pressed ? 0x60 : 0x78));
 }
 
+void draw_chevron(struct gfx_surface *s, float cx, float cy, bool up, uint32_t color)
+{
+    float d = up ? -2.0f : 2.0f;
+    gfx_draw_line_smooth(s, cx - 4.0f, cy - d, cx, cy + d, 1.5f, color);
+    gfx_draw_line_smooth(s, cx, cy + d, cx + 4.0f, cy - d, 1.5f, color);
+}
+
 /* The Pantheon look (as ByteShell's dark theme): a near-black flyout,
  * hardly see-through, with a faint grey edge. */
 void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius)

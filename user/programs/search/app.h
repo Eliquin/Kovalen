@@ -82,8 +82,8 @@ void tray_menu_items(struct wm_tray_menu_item *items, bool indexing, const char 
 int  tray_show(const char *tooltip, bool indexing, const char *status);
 void tray_hide(void);
 bool tray_shown(void);
-/* Is there a tray to go to? (The Pantheon panel has one; the Classic
- * taskbar has none, so minimizing stays the usual kind there.) */
+/* Is there a tray to go to? (Both layouts have one: the Pantheon panel's
+ * chevron, the Classic taskbar's next to its clock.) */
 bool tray_available(void);
 
 /* ---------------------------------------- the settings window (options.c) -- */

@@ -3,7 +3,8 @@
  *
  *   panel:   ... [ v ] [us] (power) (network) (sound) (bell) |
  *                  |
- *                  v
+ *                  v        (the Classic taskbar has a [ ^ ] left of the
+ *                            battery and the clock: it opens above)
  *            +--------------------+
  *            |  [M]  [D]  [T]     |    one cell per icon, four a row
  *            |  Music - playing   |    the tooltip of the one under
@@ -238,17 +239,12 @@ static void tray_closed(void)
     damage(bar_rect());
 }
 
-/* Where the flyout goes: under the anchor, kept on the screen. */
+/* Where the flyout goes: next to the anchor (under the panel, above the
+ * taskbar), kept on the screen. */
 static struct gfx_rect place(struct gfx_rect anchor)
 {
     int n = tray_count();
-    int32_t w = flyout_width(n), h = flyout_height(n);
-    int32_t x = anchor.x + anchor.w / 2 - w / 2;
-    if (x + w > desktop.width - 4)
-        x = desktop.width - 4 - w;
-    if (x < 4)
-        x = 4;
-    return gfx_rect_make(x, desktop.work.y + 4, w, h);
+    return bar_flyout_rect(anchor, flyout_width(n), flyout_height(n));
 }
 
 static struct gfx_rect last_anchor;

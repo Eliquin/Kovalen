@@ -660,6 +660,8 @@ uint64_t bar_tick(void);
 void bar_window_drawn(const struct window *w);
 /* The clock on the bar (the calendar opens next to it). */
 struct gfx_rect bar_clock_rect(void);
+/* Where an icon's flyout goes (the tray, the battery): next to the bar. */
+struct gfx_rect bar_flyout_rect(struct gfx_rect anchor, int32_t w, int32_t h);
 /* The Super key: the Start menu, or the Applications launcher. */
 void main_menu_toggle(void);
 /* Read the layout from the settings (at start, and when they change). */
@@ -811,6 +813,8 @@ uint64_t battery_tick(void);
 bool battery_icon_shown(void);
 void draw_battery_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void battery_flyout_toggle(struct gfx_rect anchor);
+/* "80% - 2 h 05 min left" and the like (the taskbar's tooltip). */
+void battery_summary(char *out, size_t size);
 /* The settings changed: send [power] lid to the kernel again. */
 void battery_settings_changed(void);
 
@@ -842,6 +846,8 @@ void fill_round_gradient(struct gfx_surface *s, struct gfx_rect r, int32_t radiu
 void draw_dark_glass(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 /* The highlight under the mouse on glass (white, faint). */
 void draw_glass_hover(struct gfx_surface *s, struct gfx_rect r, bool pressed);
+/* A small chevron, pointing up or down (the tray's button). */
+void draw_chevron(struct gfx_surface *s, float cx, float cy, bool up, uint32_t color);
 /* The light-blue selection of lists and menus. */
 void draw_selection(struct gfx_surface *s, struct gfx_rect r);
 /* A classic push button (Windows 7 style: light gradient, rounded). */

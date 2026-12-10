@@ -122,6 +122,24 @@ struct gfx_rect bar_clock_rect(void)
     return desktop.layout == LAYOUT_CLASSIC ? taskbar_clock_rect() : panel_clock_rect();
 }
 
+/* Where the flyout of an icon on the bar goes: centred on the icon and
+ * kept on the screen; under the panel, or above the taskbar. */
+struct gfx_rect bar_flyout_rect(struct gfx_rect anchor, int32_t w, int32_t h)
+{
+    int32_t x = anchor.x + anchor.w / 2 - w / 2;
+    if (x + w > desktop.width - 4)
+        x = desktop.width - 4 - w;
+    if (x < 4)
+        x = 4;
+    int32_t y = desktop.work.y + 4;
+    if (desktop.layout == LAYOUT_CLASSIC) {
+        y = desktop.work.y + desktop.work.h - 4 - h;
+        if (y < 4)
+            y = 4;
+    }
+    return gfx_rect_make(x, y, w, h);
+}
+
 void bar_draw(struct gfx_surface *s)
 {
     if (windows_bar_hidden())
