@@ -19,7 +19,10 @@
  *                                  F1-F4 = ESC O P..S, F5-F12 = ESC [ 15 ~ ...
  *   Alt+key                    ESC, then the key's bytes ("meta")
  *   Ctrl+C                     no byte: it counts as an "interrupt", and
- *                              the shell stops the foreground program
+ *                              the shell stops the foreground program -
+ *                              unless the console's mode has no
+ *                              CONSOLE_SIGNALS (a raw-mode editor): then
+ *                              it is the byte 3 (proc/console_mode.h)
  *
  * SCROLLBACK: a few keys are the screen's, not the reader's. While the
  * console shows text on the screen (not lent to a program), they scroll
@@ -48,6 +51,7 @@
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
+#include "abi/syscall.h"
 
 #define TTY_BUFFER_SIZE 256
 
@@ -56,6 +60,8 @@ static unsigned head, tail;             /* write at head, read at tail */
 static struct spinlock tty_lock = SPINLOCK_INIT("tty input");
 static struct wait_queue readers = WAIT_QUEUE_INIT(readers, "console input");
 static volatile uint64_t interrupt_presses;
+/* The real console's CONSOLE_* mode flags (tty_set_modes). */
+static volatile uint32_t key_modes = CONSOLE_MODE_DEFAULT;
 
 /* ----------------------------------------------------- translation -- */
 
@@ -198,6 +204,26 @@ size_t tty_translate(const struct input_event *event, char *out, bool *interrupt
     return n;
 }
 
+size_t tty_translate_mode(const struct input_event *event, char *out, bool *interrupt,
+                          uint32_t modes)
+{
+    size_t n = tty_translate(event, out, interrupt);
+    if (*interrupt && !(modes & CONSOLE_SIGNALS)) {
+        *interrupt = false;
+        out[0] = 3;                     /* Ctrl+C as a byte (ETX) */
+        n = 1;
+    }
+    if ((modes & CONSOLE_ENTER_CR) && n == 1 && out[0] == '\n' &&
+        (event->key == KEY_ENTER || event->key == KEY_KP_ENTER))
+        out[0] = '\r';
+    return n;
+}
+
+void tty_set_modes(uint32_t modes)
+{
+    __atomic_store_n(&key_modes, modes, __ATOMIC_RELEASE);
+}
+
 /* ------------------------------------------------------- scrollback -- */
 
 #define WHEEL_LINES 3
@@ -263,7 +289,8 @@ void tty_deliver(const struct input_event *event)
         return;
     char bytes[TTY_SEQUENCE_MAX];
     bool interrupt;
-    size_t n = tty_translate(event, bytes, &interrupt);
+    size_t n = tty_translate_mode(event, bytes, &interrupt,
+                                  __atomic_load_n(&key_modes, __ATOMIC_ACQUIRE));
     /* Scrolled back and a key that means something: back to the bottom
      * (the key still goes on). Shift on its own etc. types nothing. */
     if ((n > 0 || interrupt) && screen_scrollback_offset() > 0)

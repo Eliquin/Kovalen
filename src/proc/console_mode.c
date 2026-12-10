@@ -1,0 +1,464 @@
+/*
+ * console_mode.c - console modes: line or raw, echo or not, Ctrl+C as an
+ * interrupt or a byte. See console_mode.h and abi/syscall.h
+ * (SYS_CONSOLE_MODE).
+ *
+ * WHERE EACH PART HAPPENS
+ *
+ *     key pressed ──> tty.c / terminal.c: the key's bytes, by the flags
+ *                     in force (Ctrl+C a byte without CONSOLE_SIGNALS,
+ *                     Enter '\r' with CONSOLE_ENTER_CR) ──> input ring
+ *     SYS_CONSOLE_READ ──> console_mode_read: in line mode, the line is
+ *                     edited here as the reader takes bytes from the
+ *                     ring, and echoed; in raw mode, min/time decide how
+ *                     long to wait, and the bytes are echoed if asked
+ *
+ * So echo and line editing happen when a program READS, not when a key
+ * is pressed - only the foreground program reads, so its keys are shown
+ * in its order, and nothing is echoed into another program's screen.
+ * The kernel shell does its own editing (lib/line_edit.c) straight from
+ * the ring, as before; only Ctrl+C's translation reaches it, and the
+ * shell resets the mode before every prompt.
+ *
+ * ECHO
+ * Printable bytes as they are; control bytes as ^X (Linux's ECHOCTL),
+ * Enter as a line end. Erasing in line mode writes "\b \b" per cell: one
+ * per character, two for a ^X. Tabs count as one cell (they may be more
+ * on the screen: an accepted inaccuracy).
+ */
+#include "proc/console_mode.h"
+#include "proc/terminal.h"
+#include "proc/process.h"
+#include "proc/object.h"
+#include "proc/uaccess.h"
+#include "input/tty.h"
+#include "drivers/timer.h"
+#include "sched/wait.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+static struct console_state screen_console;
+static bool screen_console_ready;
+static struct spinlock screen_console_init_lock = SPINLOCK_INIT("console mode init");
+
+static const struct console_mode default_mode = {
+    .flags = CONSOLE_MODE_DEFAULT, .min = 1, .time = 0,
+};
+
+void console_state_init(struct console_state *s, struct terminal *t)
+{
+    memset(s, 0, sizeof *s);
+    s->lock = (struct spinlock)SPINLOCK_INIT("console mode");
+    s->terminal = t;
+    s->mode = default_mode;
+}
+
+struct console_state *console_state_of(struct terminal *t)
+{
+    if (t != NULL)
+        return terminal_console(t);
+    if (!__atomic_load_n(&screen_console_ready, __ATOMIC_ACQUIRE)) {
+        uint64_t flags = spin_lock_irqsave(&screen_console_init_lock);
+        if (!screen_console_ready) {
+            console_state_init(&screen_console, NULL);
+            __atomic_store_n(&screen_console_ready, true, __ATOMIC_RELEASE);
+        }
+        spin_unlock_irqrestore(&screen_console_init_lock, flags);
+    }
+    return &screen_console;
+}
+
+uint32_t console_mode_flags(struct console_state *s)
+{
+    return __atomic_load_n(&s->mode.flags, __ATOMIC_ACQUIRE);
+}
+
+void console_mode_get(struct console_state *s, struct console_mode *out)
+{
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    *out = s->mode;
+    out->depth = (uint8_t)s->depth;
+    out->reserved = 0;
+    spin_unlock_irqrestore(&s->lock, flags);
+}
+
+/* Lock held: the mode becomes `mode`; the keys' translation follows it
+ * (the screen's in tty.c; a terminal reads console_mode_flags itself).
+ * What was half typed in line mode is dropped when line mode ends. */
+static void apply_locked(struct console_state *s, const struct console_mode *mode)
+{
+    bool was_line = (s->mode.flags & CONSOLE_LINE_MODE) != 0;
+    s->mode.min = mode->min;
+    s->mode.time = mode->time;
+    s->mode.depth = 0;
+    s->mode.reserved = 0;
+    __atomic_store_n(&s->mode.flags, mode->flags, __ATOMIC_RELEASE);
+    if (was_line && !(mode->flags & CONSOLE_LINE_MODE)) {
+        s->length = 0;
+        s->ready = 0;
+        s->end_of_input = false;
+    }
+    if (s->terminal == NULL)
+        tty_set_modes(mode->flags);
+}
+
+static void clear_line_locked(struct console_state *s)
+{
+    s->length = 0;
+    s->ready = 0;
+    s->end_of_input = false;
+}
+
+/* Forget the bytes typed but not read yet (and the line being edited). */
+static void discard_input(struct console_state *s)
+{
+    if (s->terminal != NULL)
+        terminal_discard_input(s->terminal);
+    else
+        tty_discard_input();
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    clear_line_locked(s);
+    spin_unlock_irqrestore(&s->lock, flags);
+}
+
+int console_mode_set(struct console_state *s, int64_t pid, const struct console_mode *mode,
+                     bool flush)
+{
+    if ((mode->flags & ~CONSOLE_MODE_FLAGS) != 0 || mode->reserved != 0)
+        return -EINVAL;
+    if (flush)
+        discard_input(s);
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    bool kept = false;
+    for (unsigned i = 0; i < s->depth; i++)
+        if (s->kept[i].pid == pid)
+            kept = true;
+    if (!kept) {
+        if (s->depth == CONSOLE_MODE_DEPTH) {
+            spin_unlock_irqrestore(&s->lock, flags);
+            return -EBUSY;
+        }
+        s->kept[s->depth].pid = pid;
+        s->kept[s->depth].before = s->mode;
+        s->depth++;
+    }
+    apply_locked(s, mode);
+    spin_unlock_irqrestore(&s->lock, flags);
+    return 0;
+}
+
+void console_mode_reset(struct console_state *s)
+{
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    s->depth = 0;
+    apply_locked(s, &default_mode);
+    clear_line_locked(s);
+    spin_unlock_irqrestore(&s->lock, flags);
+}
+
+void console_mode_process_ended(struct process *p)
+{
+    console_mode_pid_ended(console_state_of(p->terminal), process_pid(p));
+}
+
+void console_mode_pid_ended(struct console_state *s, int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&s->lock);
+    for (unsigned i = 0; i < s->depth; i++) {
+        if (s->kept[i].pid != pid)
+            continue;
+        /* Its programs above it on the stack go with it: their modes
+         * were set over its own. */
+        struct console_mode before = s->kept[i].before;
+        s->depth = i;
+        apply_locked(s, &before);
+        clear_line_locked(s);           /* its half-typed line is not the next one's */
+        break;
+    }
+    spin_unlock_irqrestore(&s->lock, flags);
+}
+
+/* ------------------------------------------------------ reading -- */
+
+/* Bytes from the console's input ring (interruptible). */
+static long raw_read(struct console_state *s, char *out, size_t max, uint64_t deadline)
+{
+    if (s->terminal != NULL)
+        return terminal_read_until(s->terminal, out, max, true, deadline);
+    return tty_read_until(out, max, true, deadline);
+}
+
+static void show(struct console_state *s, const char *text, size_t length)
+{
+    if (length == 0)
+        return;
+    if (s->terminal != NULL)
+        terminal_write(s->terminal, text, length, true);
+    else
+        console_write(text, length);
+}
+
+/* How byte c is echoed (into out, at most 2 bytes). */
+static size_t echo_form(char c, char *out)
+{
+    unsigned char u = (unsigned char)c;
+    if (c == '\n' || c == '\r') {
+        out[0] = '\n';
+        return 1;
+    }
+    if (u < 0x20 && c != '\t') {
+        out[0] = '^';
+        out[1] = (char)(u + '@');
+        return 2;
+    }
+    if (u == 0x7F) {
+        out[0] = '^';
+        out[1] = '?';
+        return 2;
+    }
+    out[0] = c;
+    return 1;
+}
+
+/* Cells byte c takes on the screen when echoed (0: a UTF-8 continuation). */
+static unsigned cells(char c)
+{
+    unsigned char u = (unsigned char)c;
+    if ((u & 0xC0) == 0x80)
+        return 0;
+    if ((u < 0x20 && c != '\t') || u == 0x7F)
+        return 2;
+    return 1;
+}
+
+/* Lock held: take the last character off the line; its cells. */
+static unsigned erase_char_locked(struct console_state *s)
+{
+    if (s->length == 0)
+        return 0;
+    size_t at = s->length;
+    unsigned n = 0;
+    do {
+        at--;
+        n += cells(s->line[at]);
+    } while (at > 0 && cells(s->line[at]) == 0);
+    s->length = at;
+    return n;
+}
+
+static bool is_space(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/*
+ * Lock held: one byte typed in line mode. What to show is left in
+ * echo[] / *erase (cells to rub out first), written by the caller once
+ * the lock is let go.
+ */
+static void feed_locked(struct console_state *s, char c, char *echo, size_t *echo_length,
+                        unsigned *erase)
+{
+    *echo_length = 0;
+    *erase = 0;
+    switch (c) {
+    case '\n':
+    case '\r':
+        /* The line ends (with the byte typed); a full line still ends. */
+        if (s->length < CONSOLE_LINE_MAX)
+            s->line[s->length++] = c;
+        s->ready = s->length;
+        echo[(*echo_length)++] = '\n';
+        return;
+    case 4:                             /* Ctrl+D */
+        if (s->length == 0)
+            s->end_of_input = true;
+        else
+            s->ready = s->length;
+        return;
+    case '\b':
+    case 0x7F:                          /* Backspace (and DEL, as sent elsewhere) */
+        *erase = erase_char_locked(s);
+        return;
+    case 0x15:                          /* Ctrl+U: the whole line */
+        while (s->length > 0)
+            *erase += erase_char_locked(s);
+        return;
+    case 0x17:                          /* Ctrl+W: the word before */
+        while (s->length > 0 && is_space(s->line[s->length - 1]))
+            *erase += erase_char_locked(s);
+        while (s->length > 0 && !is_space(s->line[s->length - 1]))
+            *erase += erase_char_locked(s);
+        return;
+    default:
+        break;
+    }
+    /* One byte is kept for the line end. */
+    if (s->length + 1 >= CONSOLE_LINE_MAX)
+        return;
+    s->line[s->length++] = c;
+    *echo_length = echo_form(c, echo);
+}
+
+/* After an ESC in line mode: the rest of its sequence, if any, is read
+ * and dropped (tty.c and terminal.c put a key's whole sequence in at
+ * once, so it is there already). An ESC with nothing after it was the Esc
+ * key: dropped too. Alt+key (ESC, key): the key is kept - returned, or
+ * -1 for none. */
+static int skip_escape(struct console_state *s)
+{
+    char c;
+    if (raw_read(s, &c, 1, timer_deadline_ms(0)) <= 0)
+        return -1;
+    if (c == 'O') {                     /* SS3: one more byte (F1-F4) */
+        raw_read(s, &c, 1, timer_deadline_ms(0));
+        return -1;
+    }
+    if (c != '[')
+        return (unsigned char)c;
+    /* CSI: parameters until a final byte (0x40-0x7E). */
+    for (int i = 0; i < 16; i++) {
+        if (raw_read(s, &c, 1, timer_deadline_ms(0)) <= 0)
+            break;
+        if ((unsigned char)c >= 0x40 && (unsigned char)c <= 0x7E)
+            break;
+    }
+    return -1;
+}
+
+static long read_line_mode(struct console_state *s, char *out, size_t max, uint64_t deadline)
+{
+    for (;;) {
+        /* A finished line (or the end of input) first. */
+        uint64_t flags = spin_lock_irqsave(&s->lock);
+        if (s->ready > 0) {
+            size_t n = s->ready < max ? s->ready : max;
+            memcpy(out, s->line, n);
+            memmove(s->line, s->line + n, s->length - n);
+            s->length -= n;
+            s->ready -= n;
+            spin_unlock_irqrestore(&s->lock, flags);
+            return (long)n;
+        }
+        if (s->end_of_input) {
+            s->end_of_input = false;
+            spin_unlock_irqrestore(&s->lock, flags);
+            return 0;
+        }
+        bool line_mode = (s->mode.flags & CONSOLE_LINE_MODE) != 0;
+        spin_unlock_irqrestore(&s->lock, flags);
+        if (!line_mode)
+            return -EAGAIN;             /* the mode changed while we waited */
+
+        char c;
+        long r = raw_read(s, &c, 1, deadline);
+        if (r <= 0)
+            return r;                   /* 0: time is up; -EINTR, -EPIPE */
+        if (c == '\x1b') {
+            int kept = skip_escape(s);
+            if (kept < 0)
+                continue;
+            c = (char)kept;
+        }
+        char echo[2];
+        size_t echo_length;
+        unsigned erase;
+        flags = spin_lock_irqsave(&s->lock);
+        bool echoing = (s->mode.flags & CONSOLE_ECHO) != 0;
+        feed_locked(s, c, echo, &echo_length, &erase);
+        spin_unlock_irqrestore(&s->lock, flags);
+        if (!echoing)
+            continue;
+        for (unsigned i = 0; i < erase; i++)
+            show(s, "\b \b", 3);
+        show(s, echo, echo_length);
+    }
+}
+
+/* Raw mode: min and time as termios's VMIN and VTIME (abi/syscall.h). */
+static long read_raw_mode(struct console_state *s, char *out, size_t max, bool timed,
+                          uint64_t deadline, const struct console_mode *mode)
+{
+    long n;
+    if (timed) {
+        n = raw_read(s, out, max, deadline);
+    } else if (mode->min == 0) {
+        /* Just look, or wait `time` tenths for one byte. */
+        n = raw_read(s, out, max, timer_deadline_ms((uint64_t)mode->time * 100));
+    } else {
+        size_t want = mode->min < max ? mode->min : max;
+        n = raw_read(s, out, max, WAIT_FOREVER);
+        while (n > 0 && (size_t)n < want) {
+            uint64_t next = mode->time > 0 ? timer_deadline_ms((uint64_t)mode->time * 100)
+                                           : WAIT_FOREVER;
+            long more = raw_read(s, out + n, max - (size_t)n, next);
+            if (more <= 0)
+                break;                  /* time up, or interrupted: what we have */
+            n += more;
+        }
+    }
+    if (n > 0 && (mode->flags & CONSOLE_ECHO)) {
+        for (long i = 0; i < n; i++) {
+            char form[2];
+            show(s, form, echo_form(out[i], form));
+        }
+    }
+    return n;
+}
+
+long console_mode_read(struct console_state *s, char *out, size_t max, bool timed,
+                       uint64_t deadline)
+{
+    if (max == 0)
+        return 0;
+    for (;;) {
+        struct console_mode mode;
+        console_mode_get(s, &mode);
+        if (!(mode.flags & CONSOLE_LINE_MODE))
+            return read_raw_mode(s, out, max, timed, deadline, &mode);
+        long n = read_line_mode(s, out, max, timed ? deadline : WAIT_FOREVER);
+        if (n != -EAGAIN)
+            return n;
+    }
+}
+
+/* -------------------------------------------------- the system call -- */
+
+int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, uint64_t a4,
+                         uint64_t a5)
+{
+    (void)a4; (void)a5;
+    struct process *self = process_current();
+    struct console_mode mode;
+    if (op == CONSOLE_MODE_GET_TERMINAL) {
+        struct kobject *object;
+        int err = handle_get(&self->handles, handle_from_user(handle), KOBJECT_TERMINAL,
+                             RIGHT_READ, &object, NULL);
+        if (err < 0)
+            return err;
+        console_mode_get(terminal_console((struct terminal *)object), &mode);
+        kobject_put(object);
+        return copy_to_user((void *)mode_address, &mode, sizeof mode) < 0 ? -EFAULT : 0;
+    }
+    if (handle != 0)
+        return -EINVAL;
+    struct console_state *s = console_state_of(self->terminal);
+    if (op == CONSOLE_MODE_GET) {
+        console_mode_get(s, &mode);
+        return copy_to_user((void *)mode_address, &mode, sizeof mode) < 0 ? -EFAULT : 0;
+    }
+    if (op != CONSOLE_MODE_SET && op != CONSOLE_MODE_SET_FLUSH)
+        return -EINVAL;
+    if (copy_from_user(&mode, (const void *)mode_address, sizeof mode) < 0)
+        return -EFAULT;
+    if ((mode.flags & ~CONSOLE_MODE_FLAGS) != 0 || mode.reserved != 0)
+        return -EINVAL;
+    /* Only the foreground program decides how the keys are read, as only
+     * it may read them: others wait to be brought forward. */
+    int err = self->terminal != NULL ? terminal_wait_for_foreground(self->terminal, self)
+                                     : process_wait_for_foreground(self);
+    if (err < 0)
+        return err;
+    return console_mode_set(s, process_pid(self), &mode, op == CONSOLE_MODE_SET_FLUSH);
+}

@@ -116,6 +116,7 @@ hidden long __kv_block(long n, long a, long b, long c, long d, long e);
 hidden long __kv_console_take(void *buffer, unsigned long size);
 hidden int  __kv_console_ready(long timeout_ms);
 hidden long __kv_console_ioctl(long request, long arg);
+hidden void __kv_console_prepare(void);
 
 /* file.c */
 hidden const char *__kv_handle_path(int h);

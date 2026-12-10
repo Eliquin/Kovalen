@@ -4,7 +4,8 @@
  * `termtest` (user/programs/termtest.c) drives a terminal the way the
  * Terminal window does - typing commands, starting programs, Ctrl+C,
  * `exit`, closing - and `terminal --selftest` checks the window's text
- * grid. Both report failures through their exit code.
+ * grid. Both report failures through their exit code. `termtest rawmode`
+ * checks the terminal's console modes with a musl program (muslterm).
  */
 #include <stdint.h>
 #include "proc/process.h"
@@ -34,6 +35,14 @@ KTEST(a_terminal_runs_a_shell_of_its_own)
     size_t size;
     KCHECK(program_find("termtest", &image, &size));
     KCHECK_EQ(RUN("termtest"), 0);
+}
+
+/* Console modes in a terminal window (proc/console_mode.h): muslterm
+ * reads a line with echo, a password without, raw keys one by one, and
+ * the mode is the default again after it exits and after it crashes. */
+KTEST(a_terminal_reads_raw_and_no_echo_and_puts_the_mode_back)
+{
+    KCHECK_EQ(RUN("termtest", "rawmode"), 0);
 }
 
 KTEST(the_terminal_text_grid_passes_its_selftest)

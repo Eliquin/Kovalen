@@ -16,6 +16,7 @@
 #include "proc/object.h"
 #include "proc/account_limits.h"
 #include "proc/process.h"
+#include "proc/console_mode.h"
 #include "proc/uaccess.h"
 #include "abi/syscall.h"
 #include "input/tty.h"
@@ -63,6 +64,7 @@ struct terminal {
     bool              hung_up;          /* the window let go              */
     bool              shell_done;       /* the shell ended                */
     uint32_t          uid;              /* the account it is counted against */
+    struct console_state console;       /* its mode, line editing         */
 };
 
 static struct spinlock count_lock = SPINLOCK_INIT("terminal count");
@@ -317,6 +319,18 @@ static bool put_input_locked(struct terminal *t, const char *bytes, size_t n)
     return true;
 }
 
+void terminal_discard_input(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    t->in_tail = t->in_head;
+    spin_unlock_irqrestore(&t->lock, flags);
+}
+
+struct console_state *terminal_console(struct terminal *t)
+{
+    return &t->console;
+}
+
 uint64_t terminal_interrupts(struct terminal *t)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
@@ -454,6 +468,7 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
     wait_queue_init(&t->foreground_waiters, "terminal foreground");
     t->owner = process_pid(self);
     t->uid = uid;
+    console_state_init(&t->console, t);
 
     int handle = handle_install(&self->handles, &t->object, RIGHT_READ | RIGHT_WRITE);
     if (handle < 0) {
@@ -550,7 +565,15 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
         kobject_put(object);
         return -EFAULT;
     }
+    /* Keys are translated by the mode in force (console_mode.h): Ctrl+C
+     * a byte without CONSOLE_SIGNALS, Enter '\r' with CONSOLE_ENTER_CR -
+     * and so are the line ends of pasted text. */
+    uint32_t modes = console_mode_flags(&t->console);
     if (kind == TERMINAL_INPUT_TEXT) {
+        if (modes & CONSOLE_ENTER_CR)
+            for (size_t i = 0; i < size; i++)
+                if (copy[i] == '\n')
+                    copy[i] = '\r';
         uint64_t flags = spin_lock_irqsave(&t->lock);
         size_t n = size < in_room(t) ? size : in_room(t);
         if (n > 0)
@@ -564,7 +587,7 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
             memcpy(&event, copy + i * sizeof event, sizeof event);
             char bytes[TTY_SEQUENCE_MAX];
             bool interrupt;
-            size_t n = tty_translate(&event, bytes, &interrupt);
+            size_t n = tty_translate_mode(&event, bytes, &interrupt, modes);
             uint64_t flags = spin_lock_irqsave(&t->lock);
             if (interrupt)
                 t->interrupts++;

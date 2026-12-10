@@ -12,6 +12,7 @@
 #include "fs/diskservice.h"
 #include "proc/accounts.h"
 #include "proc/terminal.h"
+#include "proc/console_mode.h"
 #include "proc/uaccess.h"
 #include "lib/klog.h"
 #include "lib/elf_symbols.h"
@@ -881,6 +882,10 @@ void process_exit(int exit_code)
     /* The disk service is gone: plugged sticks wait (fs/diskservice.c). */
     if (p->disk_service)
         disk_service_process_ended(p);
+
+    /* A console mode it set (raw, no echo) goes back to the one before,
+     * however it ended - before its parent (the shell) hears it ended. */
+    console_mode_process_ended(p);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */

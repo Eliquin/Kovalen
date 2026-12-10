@@ -21,9 +21,11 @@
  * everything that existed before terminals works exactly as it did.
  * terminal_current() answers "where does my console text go?".
  *
- * A terminal has its own Ctrl+C count and its own FOREGROUND program
+ * A terminal has its own Ctrl+C count, its own FOREGROUND program
  * (the one the shell waits for; only it may read input), like the
- * console's (proc/process.h).
+ * console's (proc/process.h), and its own console MODE (line or raw,
+ * echo or not; proc/console_mode.h): the window's keys are translated by
+ * it as they come in.
  *
  * THE END
  * Closing the window's handle "hangs up" the terminal: input readers get
@@ -75,6 +77,13 @@ long terminal_read(struct terminal *t, char *out, size_t max, bool interruptible
 /* The same, giving up at tick `deadline`: 0 if nothing came in time. */
 long terminal_read_until(struct terminal *t, char *out, size_t max, bool interruptible,
                          uint64_t deadline);
+
+/* Forget the input typed but not read yet (SYS_CONSOLE_MODE's flush). */
+void terminal_discard_input(struct terminal *t);
+
+/* The terminal's console mode and line editing (proc/console_mode.h). */
+struct console_state;
+struct console_state *terminal_console(struct terminal *t);
 
 /* Ctrl+C presses so far, and whether the window is gone. */
 uint64_t terminal_interrupts(struct terminal *t);

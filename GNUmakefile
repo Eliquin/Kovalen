@@ -154,7 +154,7 @@ SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
-MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslbench libctest lua \
+MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  minigzip sqlite3
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell) and the benchmarks to

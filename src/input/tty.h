@@ -23,6 +23,18 @@ void tty_deliver(const struct input_event *event);
  */
 size_t tty_translate(const struct input_event *event, char *out, bool *interrupt);
 
+/*
+ * The same under a console mode's flags (abi/syscall.h, CONSOLE_*):
+ * without CONSOLE_SIGNALS Ctrl+C is the byte 3 and never an interrupt;
+ * with CONSOLE_ENTER_CR, Enter is '\r'. Pure, like tty_translate.
+ */
+size_t tty_translate_mode(const struct input_event *event, char *out, bool *interrupt,
+                          uint32_t modes);
+
+/* The real console's mode flags, used as keys arrive (proc/console_mode.c
+ * sets them; CONSOLE_MODE_DEFAULT at boot). */
+void tty_set_modes(uint32_t modes);
+
 /* Take up to `max` bytes, sleeping until there is at least one. With
  * `interruptible`, a kill request ends the wait with -EINTR. */
 long tty_read(char *out, size_t max, bool interruptible);
@@ -36,8 +48,9 @@ char tty_getc(void);
 /* Forget everything typed but not yet read. */
 void tty_discard_input(void);
 
-/* How many times Ctrl+C was pressed since boot. Ctrl+C never appears as
- * a byte; the shell watches this count to stop the foreground program. */
+/* How many times Ctrl+C was pressed since boot. Ctrl+C appears as a byte
+ * only in a mode without CONSOLE_SIGNALS; otherwise the shell watches
+ * this count to stop the foreground program. */
 uint64_t tty_interrupt_count(void);
 
 #endif

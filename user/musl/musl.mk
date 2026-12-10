@@ -101,8 +101,9 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 	} > $@.new && mv -f $@.new $@
 
 # The test programs (user/musl/tests/): muslhello (Phase 1's start, stdio,
-# malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2); and
-# libctest, below.
+# malloc, clocks), muslthreads, muslsignals and muslfiles (Phase 2),
+# muslevents, muslcrash, muslbench (Phase 3), muslterm (console modes,
+# K235); and libctest, below.
 build/musl/bin/%: user/musl/tests/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@"
 	@mkdir -p $(dir $@)

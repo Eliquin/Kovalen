@@ -991,7 +991,9 @@ Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging (past the top or bottom edge it scrolls),
 double-click for a word, triple-click for a line, Shift+click to extend;
 Ctrl+C copies (with a selection; without one it stops the program) and
-Ctrl+V pastes. Right-click opens a menu (Copy, Paste, Select all, Find,
+Ctrl+V pastes (a program that reads keys raw, as an editor does, gets
+Ctrl+V as a key, and Ctrl+C too if it turned signals off; Ctrl+Shift+C /
+Ctrl+Shift+V still copy and paste). Right-click opens a menu (Copy, Paste, Select all, Find,
 Clear, New tab, Open in Files, font size, Preferences); Preferences can
 make right-click copy and paste instead. **Tabs**: Ctrl+Shift+T opens
 one, Ctrl+Shift+W (or the x, or a middle click) closes it and its shell,

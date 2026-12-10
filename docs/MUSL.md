@@ -219,7 +219,7 @@ All Kovalen-native (any program can use them), each with KTESTs:
 | Environments: `PROCESS_SPAWN_ENVIRONMENT` gives a child an environment block (`struct process_spawn_env`); without it a child inherits its parent's (same account) or gets its account's default (PATH, HOME, USER, LOGNAME, LANG). It reaches the program as `envp` on the System V start; `user/lib` programs ignore it | `proc/environment.[ch]`, `syscall_spawn.c` | `src/proc/environment_test.c` |
 | `THREAD_CREATE_EX` (set id, clear-and-wake id, no handle), `THREAD_SET_CLEAR_ID`, `THREAD_EXIT_RANGE` (end the thread and unmap its stack) | `abi/thread.h`, `proc/syscall.c` | `the_kernel_calls_pthreads_are_built_on_work` (threadtest) |
 | `FUTEX_WAIT_NS` (nanoseconds; relative, absolute monotonic or absolute real-time; a bitset), `FUTEX_WAKE_MASK`, `FUTEX_REQUEUE` with an optional compare. A requeued sleeper's timeout stays clean (the waiter knows its current bucket) | `sync/futex.c` | the same |
-| `SYS_CONSOLE_INFO` (89): the console's columns and rows (the screen's text window, or 80×25 marked as a guess), whether input/output are redirected, and its modes (line mode with echo: the only ones it has) | `proc/terminal.h`, `proc/syscall.c` | `the_console_tells_its_size_and_modes` |
+| `SYS_CONSOLE_INFO` (89): the console's columns and rows (the screen's text window, or 80×25 marked as a guess), whether input/output are redirected, and its modes (the mode in force: section 4.5) | `proc/terminal.h`, `proc/syscall.c` | `the_console_tells_its_size_and_modes` |
 
 The shared time page (section 7.1) is not done, on Phase 3's numbers
 (section 8.2).
@@ -242,6 +242,66 @@ path can share a frame buffer by name. No new system call was needed.
 `memfd_create` is a file in `/dev/shm` removed at once (section 5.6).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
+
+### 4.5 Console modes (K235)
+
+Before this the console had one way of reading: each key's bytes as
+they are typed, nothing echoed (Kovalen's own programs edit and echo
+their lines themselves, `user/lib`'s `readline`), Ctrl+C always an
+interrupt. musl's `TCGETS` claimed canonical with echo, which was not
+what a musl program got. Now the console - the screen's, and each
+terminal window's - has a MODE, kept by the kernel
+(`proc/console_mode.[ch]`, `SYS_CONSOLE_MODE` = 90, `struct
+console_mode` in `abi/syscall.h`):
+
+| Flag | Meaning |
+|---|---|
+| `CONSOLE_LINE_MODE` | the kernel edits a line and hands it over at Enter: Backspace (and DEL) erases a character, Ctrl+U the line, Ctrl+W a word; arrows and other escape sequences are left out; Ctrl+D on an empty line is the end of input (a read returns 0), on a non-empty one hands it over without a newline; lines up to 1023 bytes |
+| `CONSOLE_ECHO` | what is typed is shown (printable bytes as they are, control bytes as `^X`, erasing as `\b \b`) |
+| `CONSOLE_SIGNALS` | Ctrl+C is the interrupt (the shell stops the program, or SIGINT); without it, Ctrl+C is the byte 3 |
+| `CONSOLE_ENTER_CR` | Enter - and a pasted line end - is `'\r'` (a Unix terminal without ICRNL); else `'\n'` |
+| `min`, `time` | without line mode: VMIN and VTIME, all four combinations (wait for `min` bytes; just look; at most `time` tenths for one; `time` between two) |
+
+The default is `CONSOLE_SIGNALS` with `min` 1 - exactly what the
+console did before, so every Kovalen program reads as it did. Arrows and
+function keys are always escape sequences (`input/tty.c`: Up `ESC [ A`,
+F1 `ESC O P`, F5 `ESC [ 15 ~` ...).
+
+* **Where.** Ctrl+C and Enter are translated as keys arrive, by the
+  flags in force (`tty_translate_mode`; the screen's console in
+  `tty.c`, a terminal window's in `terminal.c`). Line editing and echo
+  happen as the program READS (`console_mode_read`, called by
+  `SYS_CONSOLE_READ`): only the foreground program reads, so nothing is
+  echoed into another program's screen. A read with
+  `CONSOLE_READ_TIMEOUT` waits for its first byte (in line mode: a whole
+  line) at most that long; VMIN/VTIME do not apply to it.
+* **Who may set it.** Only the foreground program, as only it may read
+  (`CONSOLE_MODE_SET` waits until the caller is brought forward, like a
+  read; Linux would stop it with SIGTTOU). `CONSOLE_MODE_SET_FLUSH` also
+  forgets the input not read yet (`TCSAFLUSH`).
+* **Put back.** The mode belongs to the console, not to the program: a
+  program's children inherit it, as on Unix. Each program that sets a
+  mode has the mode before it kept (a stack of `CONSOLE_MODE_DEPTH` = 8;
+  the 9th program one inside the other gets EBUSY); when it ends -
+  exit, crash, kill, `process_exit` in every case - the mode before
+  comes back, with those of programs it started that still run. The
+  kernel shell also goes back to the default before every prompt (and
+  before a password), so it can never be left raw, without echo or
+  without Ctrl+C. `CONSOLE_MODE_GET` reports `depth`: how many running
+  programs have set a mode (0: the default, nobody).
+* **The Terminal app** sends key events (`TERMINAL_INPUT_KEYS`), so the
+  kernel translates them by the mode: nothing changes in how it sends
+  keys. It asks the mode (`CONSOLE_MODE_GET_TERMINAL` on its terminal
+  handle) for one decision: while a program reads raw (a mode set, no
+  line mode), plain Ctrl+V goes to the program instead of pasting
+  (Ctrl+Shift+V and Shift+Insert still paste), as an editor wants.
+
+KTESTs: `console_line_mode_edits_echoes_and_hides_a_password`,
+`console_raw_mode_gives_keys_at_once_and_ctrl_c_as_a_byte`,
+`console_mode_comes_back_when_the_program_that_set_it_ends`
+(`src/proc/console_mode_test.c`, keys injected with
+`input_report_key`, echo caught with `kprintf_capture`); the musl ones
+in section 8.
 
 ## 5. The translation layer
 
@@ -329,8 +389,28 @@ and `process/posix_spawn{,p}.c`.
 * **Sockets** (`socket.c`): TCP and UDP over IPv4 on `SYS_SOCKET`,
   addresses and options translated; IPv6 and AF_UNIX are EAFNOSUPPORT.
 * **The console** (`console.c`): `TIOCGWINSZ` from `SYS_CONSOLE_INFO`;
-  `TCGETS` says canonical with echo; `TCSETS` accepts settings that keep
-  them (K235).
+  termios on the console's mode (section 4.5). `TCSETS`, `TCSETSW` (the
+  same: output is never queued) and `TCSETSF` (with a flush) map
+  `ICANON` → line mode, `ECHO` → echo, `ISIG` → Ctrl+C as a signal,
+  `ICRNL` off → Enter as `'\r'`, and `VMIN`/`VTIME`; every other flag is
+  accepted. `TCGETS` reports what the console really does, built from the
+  kernel's mode: `ICANON`, `ISIG`, `ICRNL` as set; with `ECHO` also
+  `ECHOE`, `ECHOK`, `ECHOKE`, `ECHOCTL` (erasing rubs out, control bytes
+  show as `^X`); always `OPOST|ONLCR` (output is always translated) and
+  `B38400|CS8|CREAD`; never `IXON`, `IEXTEN`, `ECHONL`, `TOSTOP` (no flow
+  control, no Ctrl+V literal, no job control). `c_cc`: VINTR ^C, VERASE
+  ^H (what Backspace sends; DEL works too), VKILL ^U, VEOF ^D, VWERASE
+  ^W, VMIN, VTIME; the others 0 (disabled). So a program that sets
+  `cfmakeraw` and reads it back sees `OPOST` still on - honest, and
+  harmless (Linux's `tcsetattr` also succeeds when only some changes
+  take). `TCFLSH` forgets the typed input too (the same mode set again
+  with a flush).
+  A Linux program expects a terminal that reads lines with echo, so at
+  its first console read (`read`, `poll`, `select`), if no running
+  program has set a mode (`depth` 0), the layer sets line mode with echo
+  and signals; the kernel puts the default back when it ends. If the
+  program that started it set one, it is inherited as it is. `TCGETS`
+  before that first read already reports line mode with echo.
 * **Processes** (`process.c`, `posix_spawn.c`): `posix_spawn` works the
   file actions out in the parent (what the child's 0-2 and working folder
   will be), then `PROCESS_SPAWN` with the environment; `posix_spawnp`
@@ -427,7 +507,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getrlimit` | **1 (done)** | read only: RLIMIT_STACK 256 KiB, RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
 | `gettid` | **1 (done)** | `THREAD_SELF` (masked to 30 bits, as futex owner fields need) |
 | `getuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
-| `ioctl` | **1 (done)** | `TIOCGWINSZ` (the console's size from `SYS_CONSOLE_INFO`), `TCGETS` (canonical, echo), `TCSETS*` (EINVAL unless ICANON and ECHO kept: K235), `FIONBIO`, `FIONREAD` |
+| `ioctl` | **1 (done)** | `TIOCGWINSZ` (the console's size from `SYS_CONSOLE_INFO`), `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`/`TCFLSH` on `SYS_CONSOLE_MODE` (ICANON, ECHO, ISIG, ICRNL, VMIN, VTIME honoured; section 5.5), `FIONBIO`, `FIONREAD` |
 | `lseek` | **1 (done)** | `FILE_SEEK`; ESPIPE for console, pipes, sockets |
 | `madvise` | **1 (done)** | `MEMORY_ADVISE` (MADV_FREE as MADV_DONTNEED) |
 | `membarrier` | **1 (done)** | ENOSYS: musl falls back to its signal-based barrier |
@@ -818,6 +898,26 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     two programs, and the arena (3000 small mappings - three times the
     region limit - unmapped and mapped again zeroed, `MAP_FIXED` laid over
     them, 40 MB of small mallocs).
+  - `muslterm` (section 4.5; `user/musl/tests/muslterm.c`): termios
+    through the layer while someone else types. On the screen's console
+    (`musl_raw_mode_reads_single_bytes_and_the_console_mode_comes_back`,
+    `musl_no_echo_and_line_modes_read_lines_and_the_mode_comes_back`
+    in `musl_test.c`: the program says "muslterm: type up" and the KTEST
+    injects the key with `input_report_key`, as `input_test.c` does):
+    `cfmakeraw` then single bytes - 'a' alone, Up as `ESC [ A`, Ctrl+C as
+    the byte 3 (no interrupt counted), Enter as `'\r'` - VMIN 0/VTIME 0
+    (0 at once) and VMIN 0/VTIME 2 (0 after 0.2 s); a password read with
+    ECHO off; a line edited with Backspace and an arrow (left out), then
+    Ctrl+D as the end of input; and the console back to the default -
+    Ctrl+C an interrupt again - after it exits in raw mode and after it
+    crashes in raw mode. In a terminal window
+    (`a_terminal_reads_raw_and_no_echo_and_puts_the_mode_back`, `termtest
+    rawmode`): the same, plus what is shown - the edited line's echo
+    ("hellp\b \bo world"), the password never - the terminal's mode
+    read through its handle, and the shell echoing and stopping a program
+    with Ctrl+C afterwards.
+    libc-test has no test that touches termios (none names `tcgetattr`,
+    `tcsetattr`, `cfmakeraw`, `isatty` or a pty).
   - `muslcrash` (`a_musl_program_that_crashes_takes_down_only_itself`):
     children that dereference NULL, overflow the main stack, overflow a
     thread's stack, fault in a thread, `abort`, and return from a SIGSEGV
@@ -1011,11 +1111,12 @@ Phase 1's and Phase 2's questions were answered (below). Phase 3's:
 K229-K233 (Phase 1): K229 (no environment at spawn) and K230 (futex
 timeouts in milliseconds) are done in Phase 2, and K233 (the console's
 fixed size, no termios) partly: the real size and a canonical termios,
-no raw mode (K235). Open: `O_NONBLOCK` per fd (K231); a fixed 256 KiB
+and the rest with K235 (raw and no-echo modes, done: section 4.5). Open: `O_NONBLOCK` per fd (K231); a fixed 256 KiB
 main stack (K232).
 
 K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
-console has no raw or no-echo mode (K235); no inode numbers or settable
+console's raw and no-echo modes (K235, done: section 4.5; what they
+leave approximate, K275); no inode numbers or settable
 file times (K236); `pread`/`pwrite` and `fcntl` locks only approximate
 POSIX (K237); signals: no `sigqueue` value, `sigtimedwait` polls, `kill`
 reaches only ourselves (K238); `poll` on the console in slices and

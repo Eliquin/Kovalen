@@ -91,6 +91,14 @@ static inline long console_read(char *buffer, size_t capacity)
  * was typed in time. */
 static inline long console_read_timeout(char *buffer, size_t capacity, uint64_t timeout_ms)
 { return syscall4(SYS_CONSOLE_READ, buffer, capacity, CONSOLE_READ_TIMEOUT, timeout_ms); }
+/* How the console reads keys (abi/syscall.h, SYS_CONSOLE_MODE): get it,
+ * or set it (CONSOLE_MODE_SET / _SET_FLUSH; the kernel puts the one
+ * before back when this program ends). */
+static inline int console_mode(unsigned op, struct console_mode *mode)
+{ return (int)syscall3(SYS_CONSOLE_MODE, op, mode, 0); }
+/* The mode of the terminal window `handle` (SYS_TERMINAL_OPEN). */
+static inline int terminal_mode(int handle, struct console_mode *mode)
+{ return (int)syscall3(SYS_CONSOLE_MODE, CONSOLE_MODE_GET_TERMINAL, mode, handle); }
 static inline int sleep_ms(uint64_t milliseconds)
 { return (int)syscall1(SYS_SLEEP, milliseconds); }
 /* SYS_CLOCK (abi/clock.h): clocks in ns and precise sleeps. clock is a

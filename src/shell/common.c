@@ -11,6 +11,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "proc/terminal.h"
+#include "proc/console_mode.h"
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "drivers/screen.h"
@@ -134,6 +135,9 @@ static void read_line(char *line, size_t capacity, bool command)
     };
     struct line_editor editor;
     line_edit_start(&editor, line, capacity, &session->history, &io);
+    /* Whatever a program left (raw, no echo, Ctrl+C as a byte), the
+     * shell reads with the default mode (proc/console_mode.h). */
+    console_mode_reset(console_state_of(session->terminal));
     for (;;) {
         char c;
         if (session->terminal == NULL) {
@@ -165,6 +169,7 @@ bool shell_read_secret(char *line, size_t capacity)
     struct shell_session *session = shell_session();
     size_t length = 0;
     bool ok = true;
+    console_mode_reset(console_state_of(session->terminal));    /* as read_line */
     for (;;) {
         char c;
         if (session->terminal == NULL) {

@@ -127,8 +127,10 @@ enum syscall_number {
      * ended. READ takes output without waiting (0: none now; -EPIPE: the
      * shell ended and everything was read). WRITE gives the shell and its
      * programs input: TERMINAL_INPUT_KEYS (struct input_event[]: keys,
-     * translated as the console does - Ctrl+C stops the running program)
-     * or TERMINAL_INPUT_TEXT (UTF-8, e.g. pasted). Returns how much was
+     * translated as the console does, by the terminal's mode
+     * (SYS_CONSOLE_MODE): Ctrl+C stops the running program, or is byte 3
+     * without CONSOLE_SIGNALS) or TERMINAL_INPUT_TEXT (UTF-8, e.g.
+     * pasted; '\n' is '\r' under CONSOLE_ENTER_CR). Returns how much was
      * taken (events or bytes; less when the input is full). Closing the
      * handle ends the session and stops its programs. -EAGAIN: 16
      * terminals are open, or 8 of this account's (root: none of its own;
@@ -220,6 +222,10 @@ enum syscall_number {
      * reads (struct console_info below) - a C library's isatty, TIOCGWINSZ
      * and termios. */
     SYS_CONSOLE_INFO    = 89, /* (struct console_info *out)               -> 0 */
+    /* How the program's console reads keys: line by line or byte by byte,
+     * with or without echo, Ctrl+C as an interrupt or as a byte (struct
+     * console_mode and CONSOLE_MODE_* below; proc/console_mode.h). */
+    SYS_CONSOLE_MODE    = 90, /* (uint32_t op = CONSOLE_MODE_*, struct console_mode *, int handle) -> 0 */
     SYS_COUNT
 };
 
@@ -288,31 +294,100 @@ struct login_info {
 
 /* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
  * argument's milliseconds (0: just look), then return 0. A program that
- * also watches a socket (nc) reads the keyboard this way. */
+ * also watches a socket (nc) reads the keyboard this way. With the flag,
+ * the console's VMIN and VTIME (struct console_mode) don't apply: the
+ * call waits for the first byte - in line mode, for a whole line - at
+ * most that long. */
 #define CONSOLE_READ_TIMEOUT    (1u << 0)
 
 /* SYS_CONSOLE_INFO. The console is the screen's text window, or a
- * terminal window's (proc/terminal.h). It always reads in LINES (keys are
- * echoed as typed, Backspace edits, Enter hands the line over) - there is
- * no raw mode (debt K235) - so CONSOLE_LINE_MODE and CONSOLE_ECHO are
- * always set. A terminal window does not tell the kernel its size yet:
- * its columns and rows are CONSOLE_DEFAULT_COLUMNS x _ROWS and
- * CONSOLE_INFO_SIZE_GUESSED says so. */
+ * terminal window's (proc/terminal.h). `modes` is how it reads now
+ * (CONSOLE_LINE_MODE etc. below; SYS_CONSOLE_MODE). A terminal window
+ * does not tell the kernel its size yet: its columns and rows are
+ * CONSOLE_DEFAULT_COLUMNS x _ROWS and CONSOLE_INFO_SIZE_GUESSED says so. */
 #define CONSOLE_INFO_WINDOW         (1u << 0)   /* a terminal window's      */
 #define CONSOLE_INFO_SIZE_GUESSED   (1u << 1)   /* columns/rows: the default */
 #define CONSOLE_INFO_INPUT_REDIRECTED  (1u << 2) /* handle 0 is a pipe or file */
 #define CONSOLE_INFO_OUTPUT_REDIRECTED (1u << 3) /* handle 1 is a pipe or file */
-#define CONSOLE_LINE_MODE           (1u << 0)
-#define CONSOLE_ECHO                (1u << 1)
 #define CONSOLE_DEFAULT_COLUMNS     80u
 #define CONSOLE_DEFAULT_ROWS        25u
 struct console_info {
     uint32_t columns;       /* characters per line (> 0)                    */
     uint32_t rows;          /* lines (> 0)                                  */
     uint32_t flags;         /* CONSOLE_INFO_*                               */
-    uint32_t modes;         /* CONSOLE_LINE_MODE | CONSOLE_ECHO              */
+    uint32_t modes;         /* CONSOLE_LINE_MODE, CONSOLE_ECHO, ... (now)   */
 };
 _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
+
+/*
+ * SYS_CONSOLE_MODE: how the console hands typed keys to the program that
+ * reads it (SYS_CONSOLE_READ). A mode belongs to the console - the
+ * screen's, or a terminal window's - not to a program: a program that
+ * sets one changes it for the programs it starts too, as on Unix.
+ *
+ *   flags 0 + CONSOLE_SIGNALS   KEYS AS TYPED: each key's bytes at once,
+ *                               nothing echoed (the default: Kovalen's own
+ *                               programs edit and echo lines themselves,
+ *                               user/lib's readline)
+ *   CONSOLE_LINE_MODE           the console edits a line (Backspace erases
+ *                               a character, Ctrl+U the line, Ctrl+W a
+ *                               word; arrows and other escape sequences are
+ *                               left out) and hands it over at Enter;
+ *                               Ctrl+D on an empty line is the end of input
+ *                               (a read returns 0), on a non-empty one hands
+ *                               it over without a newline
+ *   CONSOLE_ECHO                the console shows what is typed as the
+ *                               program reads it (off: password prompts)
+ *   CONSOLE_SIGNALS             Ctrl+C interrupts (the shell stops the
+ *                               program, or SIGINT); off: it is byte 3
+ *   CONSOLE_ENTER_CR            Enter (and a pasted line end) is '\r', as a
+ *                               Unix terminal without ICRNL gives it; else '\n'
+ *
+ * Without CONSOLE_LINE_MODE, `min` and `time` work as termios's VMIN and
+ * VTIME (time in tenths of a second): min > 0, time 0 - wait for min bytes
+ * (or as many as asked for, if fewer); min 0, time 0 - just look (0 if
+ * nothing was typed); min 0, time > 0 - wait at most `time` for one;
+ * min > 0, time > 0 - wait for the first, then at most `time` between two.
+ * Arrows and function keys always come as escape sequences (input/tty.c).
+ *
+ * Ops (handle is 0 unless said):
+ *   CONSOLE_MODE_GET            the caller's console's mode; `depth` says
+ *                               how many running programs have set one
+ *                               (0: nobody - the default)
+ *   CONSOLE_MODE_SET            set it. Only the foreground program may (as
+ *                               only it may read): others wait until they
+ *                               are brought forward (-EINTR if killed). The
+ *                               mode before is kept and comes back when the
+ *                               program ends, however it ends; the shell
+ *                               also goes back to the default before each
+ *                               prompt. -EBUSY: CONSOLE_MODE_DEPTH programs
+ *                               one inside the other have set modes
+ *   CONSOLE_MODE_SET_FLUSH      the same, and forget what was typed but not
+ *                               read yet (TCSAFLUSH)
+ *   CONSOLE_MODE_GET_TERMINAL   the mode of the terminal window `handle`
+ *                               (RIGHT_READ; the Terminal app asks)
+ * -EINVAL: unknown flags, or reserved bytes not 0 (`depth` is ignored).
+ */
+#define CONSOLE_LINE_MODE           (1u << 0)
+#define CONSOLE_ECHO                (1u << 1)
+#define CONSOLE_SIGNALS             (1u << 2)
+#define CONSOLE_ENTER_CR            (1u << 3)
+#define CONSOLE_MODE_FLAGS          0xfu
+#define CONSOLE_MODE_DEFAULT        CONSOLE_SIGNALS
+#define CONSOLE_MODE_GET            0u
+#define CONSOLE_MODE_SET            1u
+#define CONSOLE_MODE_SET_FLUSH      2u
+#define CONSOLE_MODE_GET_TERMINAL   3u
+#define CONSOLE_MODE_DEPTH          8u
+#define CONSOLE_LINE_MAX            1024u   /* longest line in line mode */
+struct console_mode {
+    uint32_t flags;         /* CONSOLE_LINE_MODE | CONSOLE_ECHO | ...       */
+    uint8_t  min;           /* VMIN  (raw reads; 1 by default)              */
+    uint8_t  time;          /* VTIME, tenths of a second (0 by default)     */
+    uint8_t  depth;         /* GET: programs that set a mode, still running */
+    uint8_t  reserved;      /* 0                                            */
+};
+_Static_assert(sizeof(struct console_mode) == 8, "struct console_mode is ABI");
 
 /* SYS_TERMINAL_WRITE kinds. */
 #define TERMINAL_INPUT_KEYS   1     /* data: struct input_event[], size in bytes */
