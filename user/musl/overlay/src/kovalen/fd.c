@@ -240,6 +240,26 @@ static long set_flags(long fd, unsigned set, unsigned clear)
 	}
 }
 
+/* O_NONBLOCK belongs to the open file, not to one descriptor (Linux's
+ * open file description): every descriptor naming the same handle (or
+ * the same layer object, or the console) gets the change - a dup sees
+ * it, as on Linux (K231). */
+static long set_nonblock_shared(unsigned long long e, int on)
+{
+	unsigned kind = KV_FD_KIND(e);
+	int h = KV_FD_HANDLE(e);
+	for (int fd = 0; fd < KV_FD_MAX; fd++) {
+		unsigned long long o = __atomic_load_n(&__kv_fds[fd], __ATOMIC_ACQUIRE);
+		if (o == 0 || KV_FD_KIND(o) != kind || KV_FD_HANDLE(o) != h)
+			continue;
+		if (on)
+			set_flags(fd, KV_FDF_NONBLOCK, 0);
+		else
+			set_flags(fd, 0, KV_FDF_NONBLOCK);
+	}
+	return 0;
+}
+
 /* Non-blocking mode where Kovalen has it on the object itself. */
 static long object_nonblock(unsigned long long e, int on)
 {
@@ -288,7 +308,7 @@ hidden long __kv_fcntl(long fd, long cmd, long arg)
 		long r = object_nonblock(e, on);
 		if (r < 0)
 			return r;
-		return on ? set_flags(fd, KV_FDF_NONBLOCK, 0) : set_flags(fd, 0, KV_FDF_NONBLOCK);
+		return set_nonblock_shared(e, on);
 	}
 	case 5: case 6: case 7:                 /* F_GETLK, F_SETLK, F_SETLKW */
 	case 36: case 37: case 38:              /* F_OFD_GETLK, _SETLK, _SETLKW */
@@ -327,7 +347,7 @@ hidden long __kv_ioctl(long fd, long request, long arg)
 		long r = object_nonblock(e, on);
 		if (r < 0)
 			return r;
-		return on ? set_flags(fd, KV_FDF_NONBLOCK, 0) : set_flags(fd, 0, KV_FDF_NONBLOCK);
+		return set_nonblock_shared(e, on);
 	}
 	case L_FIONREAD: {
 		long n = 0;

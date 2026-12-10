@@ -1593,8 +1593,9 @@ Phase 1's and Phase 2's questions were answered (below). Phase 3's:
    patch).
 2. **The fd table in user space** with user-space reference counts on
    handles. Consequence: `dup`'d fds share the *handle*, so the offset is
-   shared as on Unix; but `O_NONBLOCK` set through one fd is per fd here
-   (on Unix it is per open file). Fine until a program relies on it.
+   shared as on Unix. `O_NONBLOCK` is per open file too, as on Unix:
+   `F_SETFL` or `FIONBIO` on one fd changes every fd naming the same
+   handle (K231, done).
 3. **Console fds**: fds 0-2 without a handle mean the console, used through
    `CONSOLE_READ`/`CONSOLE_WRITE`; `isatty` is true, `TIOCGWINSZ` says
    80×25, `TCGETS` is ENOTTY until Phase 2 gives the console a termios
@@ -1625,7 +1626,7 @@ timeouts in milliseconds) are done in Phase 2, and K233 (the console's
 fixed size, no termios) partly: the real size and a canonical termios,
 and the rest with K235 (raw and no-echo modes, done: section 4.5); a
 program may ask for a main stack bigger than 256 KiB (K232, done: section
-4.6). Open: `O_NONBLOCK` per fd (K231).
+4.6); `O_NONBLOCK` is shared by dup'd fds (K231, done).
 
 K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
 console's raw and no-echo modes (K235, done: section 4.5; what they

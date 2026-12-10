@@ -306,9 +306,18 @@ static void check_pipes_poll(void)
 	CHECK(read(p[0], c, 2) == 2 && c[0] == 'a');
 
 	/* Non-blocking: EAGAIN; the writer gone: end of file and POLLHUP. */
+	int dup_end = dup(p[0]);
+	CHECK(dup_end >= 0 && !(fcntl(dup_end, F_GETFL) & O_NONBLOCK));
 	CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
 	errno = 0;
 	CHECK(read(p[0], c, 1) == -1 && errno == EAGAIN);
+	/* O_NONBLOCK is the open file's: the dup sees it, both ways (K231). */
+	CHECK(fcntl(dup_end, F_GETFL) & O_NONBLOCK);
+	errno = 0;
+	CHECK(read(dup_end, c, 1) == -1 && errno == EAGAIN);
+	CHECK(fcntl(dup_end, F_SETFL, 0) == 0 && !(fcntl(p[0], F_GETFL) & O_NONBLOCK));
+	CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+	close(dup_end);
 	close(p[1]);
 	CHECK(poll(pf, 1, 1000) == 1 && (pf[0].revents & POLLHUP));
 	CHECK(read(p[0], c, 1) == 0);
