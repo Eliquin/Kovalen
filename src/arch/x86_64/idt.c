@@ -20,6 +20,7 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/vectors.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/tlb.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/irq_vector.h"
 #include "sync/spinlock.h"
@@ -446,6 +447,11 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
  */
 void interrupt_handler(struct interrupt_frame *frame)
 {
+    /* FIRST: a CPU woken from a lazy sleep forgets the translations that
+     * changed meanwhile, before this handler touches anything that may
+     * have been unmapped (tlb.h, LAZY CPUS). One load when it wasn't. */
+    tlb_lazy_leave();
+
     uint64_t n = frame->vector;
 
     if (n < 32) {

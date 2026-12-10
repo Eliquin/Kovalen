@@ -24,6 +24,11 @@
  * for a spinlock the requester holds, or for the slot itself. Every such
  * wait (spinlock.c) therefore serves pending requests while it spins.
  *
+ * A target asleep in its idle thread is not interrupted at all: it gets a
+ * note in its struct cpu and flushes its whole TLB as it wakes ("LAZY
+ * CPUS" in tlb.h, defer_to_lazy below; PLAN.md K254). Only the targets
+ * that are awake take part in the slot, the interrupts and the wait.
+ *
  * =================================================== PAUSING THE OTHERS ===
  * A few things (the heap's self-tests, which damage the heap on purpose for
  * a moment) need the other CPUs to stand still - not only "not run this
@@ -66,6 +71,7 @@
 #include "lib/panic.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/bits.h"
 #include "drivers/sensors/sensors.h"   /* cpu_sensors_tick */
 #include "arch/x86_64/cpu_power.h"       /* cpu_power_tick */
 
@@ -539,17 +545,73 @@ static void end_request(uint64_t flags)
     irq_restore(flags);
 }
 
-void smp_tlb_shootdown(uint64_t targets, uintptr_t start, size_t pages)
+/*
+ * LAZY CPUS (tlb.h): of `targets`, leave each one asleep in its idle
+ * thread a note instead of an interrupt - unless page tables were freed.
+ * Returns the targets that still need the interrupt; *deferred gets the
+ * ones that got a note, *forced counts those asleep but interrupted
+ * anyway. Called after the entries were changed (tlb_invalidate_range's
+ * fence); each note is a sequentially consistent compare-and-swap, which
+ * also publishes those changes to the CPU that reads it.
+ */
+static uint64_t defer_to_lazy(uint64_t targets, bool tables_freed, uint64_t *deferred,
+                              uint64_t *forced)
 {
-    uint64_t flags;
-    if (pages == 0 || !begin_request(&targets, &flags))
+    uint64_t send = 0;
+    *deferred = 0;
+    *forced = 0;
+    for (uint64_t rest = targets; rest != 0; rest &= rest - 1) {
+        uint32_t i = (uint32_t)__builtin_ctzll(rest);
+        uint64_t bit = 1ull << i;
+        volatile uint64_t *word = &cpu_at(i)->tlb_lazy;
+        uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        if (tables_freed) {
+            if (seen & TLB_LAZY_ASLEEP)
+                (*forced)++;
+            send |= bit;
+            continue;
+        }
+        bool noted = false;
+        /* Even an already STALE word is written again: the CPU's exchange
+         * must read from OUR swap to be sure to see our entries. A failed
+         * swap reloads `seen`; once it is not ASLEEP, interrupt. */
+        while ((seen & TLB_LAZY_ASLEEP) && !noted)
+            noted = __atomic_compare_exchange_n(word, &seen, seen | TLB_LAZY_STALE, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (noted)
+            *deferred |= bit;
+        else
+            send |= bit;
+    }
+    return send;
+}
+
+void smp_tlb_shootdown(uint64_t targets, uintptr_t start, size_t pages,
+                       enum tlb_cause cause, bool tables_freed)
+{
+    if (!smp_running || pages == 0) {
+        uint64_t flags = irq_save();
+        tlb_count(cause, 0, 0, 0, 0);
+        irq_restore(flags);
         return;
-    request.kind = REQUEST_PAGES;
-    request.start = start;
-    request.pages = pages;
-    request.space = NULL;
-    post_and_wait(targets);
-    end_request(flags);
+    }
+    uint64_t flags = irq_save();
+    targets &= online_mask & ~(1ull << this_cpu_index());
+    uint64_t deferred = 0, forced = 0;
+    targets = defer_to_lazy(targets, tables_freed, &deferred, &forced);
+    tlb_count(cause, 1, (uint64_t)popcount64(targets),
+              (uint64_t)popcount64(deferred), forced);
+    if (targets != 0) {
+        /* raw: interrupts are off (see begin_request). */
+        raw_spin_lock(&request_lock);
+        request.kind = REQUEST_PAGES;
+        request.start = start;
+        request.pages = pages;
+        request.space = NULL;
+        post_and_wait(targets);
+        raw_spin_unlock(&request_lock);
+    }
+    irq_restore(flags);
 }
 
 void smp_leave_space(uint64_t targets, const void *space)
@@ -557,6 +619,13 @@ void smp_leave_space(uint64_t targets, const void *space)
     uint64_t flags;
     if (!begin_request(&targets, &flags))
         return;
+    /* Must run ON each target: never deferred, lazy or not. */
+    uint64_t asleep = 0;
+    for (uint64_t rest = targets; rest != 0; rest &= rest - 1)
+        if (__atomic_load_n(&cpu_at((uint32_t)__builtin_ctzll(rest))->tlb_lazy,
+                            __ATOMIC_RELAXED) & TLB_LAZY_ASLEEP)
+            asleep++;
+    tlb_count(TLB_CAUSE_LEAVE_SPACE, 1, (uint64_t)popcount64(targets), 0, asleep);
     request.kind = REQUEST_LEAVE_SPACE;
     request.start = 0;
     request.pages = 0;

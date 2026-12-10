@@ -88,9 +88,12 @@ void smp_kick(uint32_t index);
 /*
  * TLB shootdown: make the CPUs in `targets` (this one is ignored) forget
  * the translations of pages [start, start + pages * 4 KiB), and wait until
- * they have. Interrupts may be on or off. A no-op with one CPU.
+ * they have. A target asleep in its idle thread gets a note instead of an
+ * interrupt, unless `tables_freed` (tlb.h, LAZY CPUS). Counted under
+ * `cause`. Interrupts may be on or off. A no-op with one CPU.
  */
-void smp_tlb_shootdown(uint64_t targets, uintptr_t start, size_t pages);
+void smp_tlb_shootdown(uint64_t targets, uintptr_t start, size_t pages,
+                       enum tlb_cause cause, bool tables_freed);
 
 /* Make the CPUs in `targets` stop using address space `space` (switch to
  * the kernel's if it is loaded there), and wait. For vmm_space_destroy. */

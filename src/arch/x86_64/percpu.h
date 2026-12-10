@@ -46,6 +46,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/tlb_stats.h"
 
 /* Upper limit of CPUs used. The CPU sets used for TLB shootdowns are
  * 64-bit masks; more CPUs than this are left unused (see smp.c). */
@@ -98,6 +99,16 @@ struct cpu {
     volatile uint64_t  timer_ticks;     /* local timer interrupts              */
     volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
     volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
+    volatile uint64_t  tlb_lazy_flushes;/* whole-TLB flushes on waking from a
+                                           lazy sleep (tlb.h, LAZY CPUS)       */
+
+    /* LAZY CPUS (tlb.h): TLB_LAZY_ASLEEP while this CPU sleeps in its idle
+     * thread, plus TLB_LAZY_STALE once another CPU changed a mapping
+     * instead of interrupting it. Set and cleared by this CPU; others
+     * only add STALE, with a compare-and-swap. */
+    volatile uint64_t  tlb_lazy;
+    /* The invalidations this CPU asked for, by cause (tlb_stats.h). */
+    struct tlb_cause_counts tlb_counts[TLB_CAUSES];
 
     /* Its time-stamp counter, compared with the boot CPU's at start-up
      * (tsc.c): the difference to add to its own counter, the error of
