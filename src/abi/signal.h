@@ -45,6 +45,10 @@
  * already pending, as standard Unix signals do (that one keeps its info).
  * Making a signal ignored throws away what is queued of it.
  *
+ * A child's SIGCHLD is sent at the moment it ends, before any wait for it
+ * (SYS_WAIT, a process handle) can return (K280): a program that has
+ * waited for every child it started gets no SIGCHLD from them afterwards.
+ *
  * INTERRUPTED WAITS
  * A thread waiting in a system call that can wait indefinitely - sleep,
  * a futex, reading a pipe, a terminal or the console, a handle wait, a

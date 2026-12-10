@@ -234,6 +234,18 @@ KTEST(a_handler_on_the_alternate_stack_catches_a_stack_overflow)
     KCHECK_EQ(run(without, 2), EXIT_CRASHED(EXCEPTION_PAGE_FAULT));
 }
 
+/* K280: a child's SIGCHLD is sent before anyone can see the child ended
+ * (a wait for it returns), not just after. Sent after, it could reach a
+ * parent that had already collected the child and moved on - with SIGCHLD
+ * blocked for another reason, it then counted one too many (signaltest's
+ * queue check, on several processors). Many rounds, since on one
+ * processor the late send nearly always won the race anyway. */
+KTEST(a_childs_sigchld_is_sent_before_a_wait_for_it_returns)
+{
+    const char *argv[] = { "signaltest", "reaporder", "200" };
+    KCHECK_EQ(run(argv, 3), 0);
+}
+
 KTEST(signals_give_back_all_kernel_memory)
 {
     const char *argv[] = { "signaltest" };

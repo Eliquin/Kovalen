@@ -313,13 +313,19 @@ int signal_send_kernel(struct process *p, int sig, int64_t sender_pid)
     return send(p, sig, &info);
 }
 
-void signal_child_ended(struct process *parent, int64_t child_pid, int status)
+void signal_child_ended_locked(struct process *parent, int64_t child_pid, int status)
 {
-    struct signal_info info = {
-        .signal = SIGCHLD, .code = SIGNAL_FROM_KERNEL, .status = status,
-        .child_pid = child_pid,
+    /* Straight to send_locked: SIGCHLD is never SIGKILL, and process 1
+     * may get it (it is ignored by default), so send()'s checks have
+     * nothing to say. -ESRCH: the parent is ending too. */
+    struct send_request r = {
+        .sig = SIGCHLD, .result = -ESRCH,
+        .info = {
+            .signal = SIGCHLD, .code = SIGNAL_FROM_KERNEL, .status = status,
+            .child_pid = child_pid,
+        },
     };
-    send(parent, SIGCHLD, &info);   /* -ESRCH: the parent is ending too */
+    send_locked(parent, &r);
 }
 
 /* The info of a signal sent to one thread: by the kernel, or by a thread

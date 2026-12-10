@@ -78,8 +78,12 @@ int  signal_send_kernel(struct process *p, int signal, int64_t sender_pid);
 /* Does `signal` do nothing by default (SIGCHLD)? Every other one ends
  * the program unless it has a handler. */
 bool signal_default_ignores(int signal);
-/* SIGCHLD to `parent`: its child `child_pid` ended with `status`. */
-void signal_child_ended(struct process *parent, int64_t child_pid, int status);
+/* SIGCHLD to `parent`: its child `child_pid` ended with `status`. The
+ * process lock is held, and the child is made a zombie in the same hold
+ * (K280): its SIGCHLD is pending before any wait can see it ended, so a
+ * parent that waited for a child never gets that child's SIGCHLD later,
+ * when it may be blocking SIGCHLD for a different child. */
+void signal_child_ended_locked(struct process *parent, int64_t child_pid, int status);
 /* `signal` to the calling thread itself, from the kernel (SIGPIPE). */
 void signal_send_current_thread(int signal);
 /* `signal` to `root` and every program it started (directly or not), as
