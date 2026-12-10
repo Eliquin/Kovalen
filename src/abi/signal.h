@@ -45,6 +45,25 @@
  * already pending, as standard Unix signals do (that one keeps its info).
  * Making a signal ignored throws away what is queued of it.
  *
+ * An IGNORED signal (its action IGNORE, or DEFAULT for SIGCHLD) is thrown
+ * away when sent - unless every thread of the receiver blocks it, or one
+ * waits for it (SIGNAL_WAIT): then it is kept, as on Linux, where a
+ * blocked signal is never ignored (the action may change before it is
+ * unblocked, and a blocked SIGCHLD can be waited for with its default
+ * action, K238). Delivered with its action still ignoring it, it is
+ * thrown away then.
+ *
+ * A signal sent with a VALUE (SIGNAL_SEND_VALUE, SIGNAL_SEND_THREAD_VALUE:
+ * POSIX's sigqueue, K238) carries it to the receiver in signal_info.value,
+ * with code SIGNAL_FROM_QUEUE and the sender's pid and user. Each one is
+ * queued like any other, so two values sent are two deliveries, each with
+ * its own - unless a cap is reached, when it merges as above and its
+ * value is lost (POSIX lets sigqueue fail with EAGAIN instead; Kovalen
+ * keeps one rule for every signal). A value sent to a thread whose signal
+ * is not yet pending takes a queue record of its own (a thread keeps no
+ * info for its first pending delivery); with none left, it arrives
+ * without its value.
+ *
  * A child's SIGCHLD is sent at the moment it ends, before any wait for it
  * (SYS_WAIT, a process handle) can return (K280): a program that has
  * waited for every child it started gets no SIGCHLD from them afterwards.
@@ -58,9 +77,26 @@
  * again with the same arguments, as if nothing had happened (a sleep
  * sleeps only the time that was left, and so does a futex wait with a
  * timeout: both wait until the deadline the first call computed).
- * SYS_HANDLE_WAIT and SIGNAL_SUSPEND are never restarted. A call
+ * SYS_HANDLE_WAIT, SIGNAL_SUSPEND and SIGNAL_WAIT are never restarted
+ * after a handler. A call
  * that had already done part of its work (a pipe write of 100 KiB, half
  * written) returns what it did instead of -EINTR.
+ *
+ * WAITING FOR A SIGNAL (SIGNAL_WAIT, K238)
+ * A thread may also TAKE a signal instead of having it delivered: POSIX's
+ * sigwait, sigwaitinfo and sigtimedwait. SIGNAL_WAIT sleeps until one of
+ * a set of signals is pending for the thread or its process, takes the
+ * lowest (with its info, as a handler would have got it) and returns its
+ * number; no handler runs and the thread's mask does not change. The set's
+ * signals are normally blocked by the caller (otherwise one may be
+ * delivered before the wait starts). While a thread waits, a signal of its
+ * set sent to the process goes to it first and wakes only it. The wait
+ * ends with -EINTR when a
+ * signal NOT in the set (and not blocked) comes - its handler runs as the
+ * call returns, and the wait is not restarted (SIGNAL_RESTART or not) -
+ * and with -EAGAIN at its deadline. A wait cut short by a signal that then
+ * needed nothing (taken by another thread meanwhile) is made again
+ * unnoticed, until the same deadline.
  *
  * WHO MAY SIGNAL WHOM (SIGNAL_SEND)
  *   - itself: always
@@ -73,6 +109,19 @@
  *     included)
  *   - signal 0 sends nothing: it only checks that the program exists and
  *     may be signalled (the user rule; the foreground rule doesn't apply)
+ * The same rules for SIGNAL_SEND_VALUE, and for each program that
+ * SIGNAL_SEND_TREE and SIGNAL_SEND_ALL reach: one the caller may not
+ * signal is left out, silently.
+ *
+ * SIGNAL_SEND_TREE and SIGNAL_SEND_ALL (K238) are POSIX's kill(0, ...)
+ * and kill(-1, ...). Kovalen has no process groups for programs (K240),
+ * so "the caller's group" is taken to be the caller and every program it
+ * started, directly or not, that is still running - the job Ctrl+C
+ * reaches (a program whose parent ended belongs to process 1 from then
+ * on, so it is no longer in the tree). "Every process" is every running
+ * program the caller may signal by the rules above, except process 1,
+ * the services (started by process 1: they are stopped through it, never
+ * by a broadcast, root's included) and the caller itself.
  *
  * OPERATIONS (SYS_SIGNAL, a1 = op)
  *   SIGNAL_ACTION (signal, const struct signal_action *new, struct signal_action *old) -> 0
@@ -92,6 +141,26 @@
  *   SIGNAL_SEND_THREAD (thread_id, signal) -> 0
  *       Send `signal` to one thread of the calling program (its THREAD_SELF
  *       id). -ESRCH: no such thread in this program.
+ *   SIGNAL_SEND_VALUE (pid, signal, value) -> 0
+ *   SIGNAL_SEND_THREAD_VALUE (thread_id, signal, value) -> 0
+ *       (K238) The same two, carrying `value` (POSIX's sigqueue and
+ *       pthread_sigqueue): the receiver's signal_info has code
+ *       SIGNAL_FROM_QUEUE and .value.
+ *   SIGNAL_SEND_TREE (signal) -> 0
+ *       (K238) `signal` to the calling program and every program it
+ *       started that is still running (kill(0, ...), above); the caller
+ *       last. 0: the caller had it, at least.
+ *   SIGNAL_SEND_ALL (signal) -> 0
+ *       (K238) `signal` to every program the caller may signal, but process
+ *       1, the services and itself (kill(-1, ...), above). -ESRCH: there
+ *       was none. -EINVAL: not a signal (0 is allowed: who is there).
+ *   SIGNAL_WAIT (const uint64_t *set, struct signal_info *info, timeout_ns) -> signal
+ *       (K238) Take a signal of *set (WAITING FOR A SIGNAL, above); its
+ *       info goes to *info (may be NULL). timeout_ns: nanoseconds from now
+ *       (0: only look), TIMEOUT_FOREVER for none. -EAGAIN: none came in
+ *       time; -EINTR: another signal came; -EFAULT: a pointer the kernel
+ *       can't use. SIGKILL is left out of the set; an empty one waits
+ *       only for another signal or the timeout.
  *   SIGNAL_PENDING (uint64_t *out) -> 0
  *       Signals pending for the calling thread or its program.
  *   SIGNAL_SUSPEND (const uint64_t *mask) -> -EINTR
@@ -215,6 +284,11 @@
 #define SIGNAL_SUSPEND      5u
 #define SIGNAL_RETURN       6u
 #define SIGNAL_ALTSTACK     7u
+#define SIGNAL_SEND_VALUE   8u      /* K238 */
+#define SIGNAL_SEND_THREAD_VALUE 9u
+#define SIGNAL_SEND_TREE    10u
+#define SIGNAL_SEND_ALL     11u
+#define SIGNAL_WAIT         12u
 
 /* SIGNAL_MASK's `how`. */
 #define SIGNAL_BLOCK        0u
@@ -273,6 +347,8 @@ _Static_assert(sizeof(struct signal_action) == 32, "struct signal_action is ABI"
                                      * status = the CPU exception number,
                                      * fault_address = the address (page
                                      * faults; else the instruction)          */
+#define SIGNAL_FROM_QUEUE   4       /* SIGNAL_SEND_VALUE or _THREAD_VALUE
+                                     * (sender_pid, sender_uid, value)        */
 
 struct signal_info {
     int32_t  signal;
@@ -285,6 +361,7 @@ struct signal_info {
     union {
         int64_t  child_pid;     /* SIGCHLD: which child                       */
         uint64_t fault_address; /* SIGNAL_FROM_FAULT                          */
+        uint64_t value;         /* SIGNAL_FROM_QUEUE: the sender's value      */
     };
 };
 _Static_assert(sizeof(struct signal_info) == 32, "struct signal_info is ABI");

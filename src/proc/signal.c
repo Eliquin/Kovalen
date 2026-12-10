@@ -67,14 +67,21 @@ static uint64_t effective_blocked(const struct thread *t)
     return t->signals.blocked & ~KILL_BIT;
 }
 
+/* What may wake t: its unblocked signals, and those it waits for in
+ * SIGNAL_WAIT (K238). */
+static uint64_t wanted(const struct thread *t)
+{
+    return ~effective_blocked(t) | t->signals.waiting;
+}
+
 /*
  * Set or clear t's signal_pending flag from what is pending and not
- * blocked (p's signal lock held). Setting goes through the scheduler, so
- * a waiting thread is woken.
+ * blocked, or waited for (p's signal lock held). Setting goes through the
+ * scheduler, so a waiting thread is woken.
  */
 static void recompute_locked(struct process *p, struct thread *t)
 {
-    uint64_t deliverable = (t->signals.pending | p->signals.pending) & ~effective_blocked(t);
+    uint64_t deliverable = (t->signals.pending | p->signals.pending) & wanted(t);
     if (deliverable != 0)
         thread_signal(t);
     else
@@ -196,6 +203,18 @@ static bool queue_take_locked(struct process *p, struct thread *t, int sig,
     return false;
 }
 
+/* The oldest record of `sig` queued for thread t (NULL: the process), left
+ * on the queue; NULL if there is none. p's lock held. */
+static struct signal_queued *queue_peek_locked(struct process *p, struct thread *t, int sig)
+{
+    list_for_each(node, &p->signals.queue) {
+        struct signal_queued *q = list_entry(node, struct signal_queued, node);
+        if (q->thread == t && q->info.signal == sig)
+            return q;
+    }
+    return NULL;
+}
+
 /* Throw away what is queued for thread t (`all`: for anyone), of `sig`
  * (0: of every signal). p's lock held. */
 static void queue_drop_locked(struct process *p, struct thread *t, bool all, int sig)
@@ -242,6 +261,8 @@ void signal_process_free(struct process *p)
 void signal_thread_init(struct thread *t, const struct thread *creator)
 {
     t->signals.blocked = creator != NULL ? creator->signals.blocked : 0;
+    t->signals.pending_queued = 0;
+    t->signals.waiting = 0;
     t->signals.syscall = -1;
     t->signals.alt_base = 0;            /* no alternate stack (K96) */
     t->signals.alt_size = 0;
@@ -268,8 +289,25 @@ static void send_locked(struct process *p, void *context)
     if (r->sig == 0)
         return;
     uint64_t flags = spin_lock_irqsave(&p->signals.lock);
-    if (!ignored(p, r->sig)) {
-        uint64_t bit = SIGNAL_BIT(r->sig);
+    uint64_t bit = SIGNAL_BIT(r->sig);
+    /* Who takes it: a thread waiting for it in SIGNAL_WAIT (K238) first,
+     * else the first thread that does not block it (the main thread
+     * first). If all block it, it stays pending until one unblocks it
+     * (SIGNAL_MASK re-targets) or waits for it. */
+    struct thread *waiter = NULL, *taker = NULL;
+    list_for_each(node, &p->threads) {
+        struct thread *t = list_entry(node, struct thread, process_node);
+        if (waiter == NULL && (t->signals.waiting & bit))
+            waiter = t;
+        if (taker == NULL && (effective_blocked(t) & bit) == 0)
+            taker = t;
+    }
+    /* Ignored: thrown away - unless it is waited for, or blocked by every
+     * thread: then it is kept, as on Linux (the action may change before
+     * it is unblocked; a blocked SIGCHLD can be waited for with its
+     * default action), and thrown away if it is still ignored when
+     * delivered (K238). */
+    if (!ignored(p, r->sig) || waiter != NULL || taker == NULL) {
         /* Already pending: queued behind it (K98), or - a cap reached -
          * merged with it, which keeps the first one's info. */
         if ((p->signals.pending & bit) == 0)
@@ -277,16 +315,10 @@ static void send_locked(struct process *p, void *context)
         else
             queue_add_locked(p, NULL, &r->info);
         p->signals.pending |= bit;
-        /* The first thread that does not block it (the main thread
-         * first). If all block it, it stays pending until one unblocks
-         * it (SIGNAL_MASK re-targets). */
-        list_for_each(node, &p->threads) {
-            struct thread *t = list_entry(node, struct thread, process_node);
-            if ((effective_blocked(t) & bit) == 0) {
-                thread_signal(t);
-                break;
-            }
-        }
+        if (waiter != NULL)
+            thread_signal(waiter);
+        else if (taker != NULL)
+            thread_signal(taker);
     }
     spin_unlock_irqrestore(&p->signals.lock, flags);
 }
@@ -340,22 +372,36 @@ static void thread_signal_info(struct process *p, int sig, bool from_kernel,
     info->sender_uid = from_kernel ? 0 : process_cred(p).uid;
 }
 
-/* Queue `sig` on thread t of p (p's lock held by the caller's caller). */
-static void send_thread_signal_locked(struct process *p, struct thread *t, int sig,
-                                      bool from_kernel)
+/* Thrown away if sent to thread t: ignored, and t neither blocks it nor
+ * waits for it (as send_locked, K238). p's signal lock held. */
+static bool thread_discards(const struct process *p, const struct thread *t, int sig)
 {
     uint64_t bit = SIGNAL_BIT(sig);
+    return ignored(p, sig) && (effective_blocked(t) & bit) == 0 &&
+           (t->signals.waiting & bit) == 0;
+}
+
+/* Queue `info` (its signal) on thread t of p (p's lock held by the
+ * caller's caller). */
+static void send_thread_signal_locked(struct process *p, struct thread *t,
+                                      const struct signal_info *info)
+{
+    uint64_t bit = SIGNAL_BIT(info->signal);
     if (t->signals.pending & bit) {
         /* Behind the pending one (K98); merged with it if a cap is reached. */
-        struct signal_info info;
-        thread_signal_info(p, sig, from_kernel, &info);
-        queue_add_locked(p, t, &info);
+        queue_add_locked(p, t, info);
     } else {
         t->signals.pending |= bit;
-        if (from_kernel)
+        if (info->code == SIGNAL_FROM_KERNEL)
             t->signals.pending_from_kernel |= bit;
         else
             t->signals.pending_from_kernel &= ~bit;
+        /* A value (K238): the masks can't hold it, a record does - the
+         * first of the thread's queue for this signal. None left: it
+         * comes without its value, as a merge would. */
+        t->signals.pending_queued &= ~bit;
+        if (info->code == SIGNAL_FROM_QUEUE && queue_add_locked(p, t, info))
+            t->signals.pending_queued |= bit;
     }
     recompute_locked(p, t);
 }
@@ -366,8 +412,11 @@ void signal_send_current_thread(int sig)
     struct process *p = t->process;
     KASSERT(p != NULL && valid_signal((uint64_t)sig) && sig != SIGKILL);
     uint64_t flags = spin_lock_irqsave(&p->signals.lock);
-    if (!ignored(p, sig))
-        send_thread_signal_locked(p, t, sig, true);
+    if (!thread_discards(p, t, sig)) {
+        struct signal_info info;
+        thread_signal_info(p, sig, true, &info);
+        send_thread_signal_locked(p, t, &info);
+    }
     spin_unlock_irqrestore(&p->signals.lock, flags);
 }
 
@@ -393,43 +442,102 @@ void signal_send_tree(struct process *root, int sig)
 }
 
 /*
- * SIGNAL_SEND's rules (abi/signal.h, WHO MAY SIGNAL WHOM). The order of
- * the checks: does it exist, then may you.
+ * SIGNAL_SEND's rules (abi/signal.h, WHO MAY SIGNAL WHOM): may `caller`
+ * send `sig` to `target`? 0 or -EPERM.
  */
-static int send_from_program(struct process *caller, int64_t pid, uint64_t sig)
+static int may_send(struct process *caller, struct process *target, uint64_t sig)
+{
+    if (target == caller)
+        return 0;
+    struct cred me = process_cred(caller), them = process_cred(target);
+    if (!cred_is_root(&me) && me.uid != them.uid)
+        return -EPERM;                          /* another user's program */
+    if (security_process_protected(target))
+        return -EPERM;                          /* S4: not even root */
+    /* Process 1: send() refuses every signal that would end it. */
+    if (sig != 0 && !process_descends_from(target, process_pid(caller)) &&
+        !process_in_foreground(caller))
+        return -EPERM;                          /* process_end's foreground rule */
+    return 0;
+}
+
+/* The info of a signal a program sends: SIGNAL_FROM_QUEUE with `value`
+ * if it has one (K238). */
+static struct signal_info program_signal_info(struct process *caller, uint64_t sig,
+                                              bool has_value, uint64_t value)
+{
+    struct signal_info info = {
+        .signal = (int32_t)sig,
+        .code = has_value ? SIGNAL_FROM_QUEUE : SIGNAL_FROM_PROCESS,
+        .sender_pid = process_pid(caller), .sender_uid = process_cred(caller).uid,
+    };
+    if (has_value)
+        info.value = value;
+    return info;
+}
+
+/* SIGNAL_SEND and SIGNAL_SEND_VALUE. The order of the checks: does it
+ * exist, then may you. */
+static int send_from_program(struct process *caller, int64_t pid, uint64_t sig,
+                             bool has_value, uint64_t value)
 {
     if (sig > SIGNAL_MAX)
         return -EINVAL;
     struct process *target = process_find(pid);
     if (target == NULL)
         return -ESRCH;
-    int result = 0;
-    if (target != caller) {
-        struct cred me = process_cred(caller), them = process_cred(target);
-        if (!cred_is_root(&me) && me.uid != them.uid)
-            result = -EPERM;                    /* another user's program */
-        else if (security_process_protected(target))
-            result = -EPERM;                    /* S4: not even root */
-        /* Process 1: send() refuses every signal that would end it. */
-        else if (sig != 0 && !process_descends_from(target, process_pid(caller)) &&
-                 !process_in_foreground(caller))
-            result = -EPERM;                    /* process_end's foreground rule */
-    }
+    int result = may_send(caller, target, sig);
     if (result == 0) {
-        struct signal_info info = {
-            .signal = (int32_t)sig, .code = SIGNAL_FROM_PROCESS,
-            .sender_pid = process_pid(caller), .sender_uid = process_cred(caller).uid,
-        };
+        struct signal_info info = program_signal_info(caller, sig, has_value, value);
         result = send(target, (int)sig, &info);
     }
     process_put(target);
     return result;
 }
 
+/*
+ * SIGNAL_SEND_TREE (`all` false: the caller and the programs it started)
+ * and SIGNAL_SEND_ALL (`all`: every program but process 1, the services
+ * and the caller), K238 - kill(0, ...) and kill(-1, ...), abi/signal.h.
+ * Each program goes through may_send; one it refuses is left out
+ * silently, as Linux leaves out what kill(-1) may not reach. 0 if at
+ * least one got it, else -ESRCH.
+ */
+static int send_to_many(struct process *caller, uint64_t sig, bool all)
+{
+    if (sig > SIGNAL_MAX)
+        return -EINVAL;
+    int64_t me = process_pid(caller);
+    struct process_info *list = kmalloc(PROCESS_LIST_MAX * sizeof *list);
+    if (list == NULL)
+        return -ENOMEM;
+    size_t count = process_snapshot(list, PROCESS_LIST_MAX);
+    struct signal_info info = program_signal_info(caller, sig, false, 0);
+    size_t reached = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (list[i].state != PROCESS_ALIVE || list[i].pid == me)
+            continue;
+        struct process *p = process_find(list[i].pid);
+        if (p == NULL)
+            continue;
+        bool chosen = all ? !process_is_init(p) && !process_is_service(p)
+                          : process_descends_from(p, me);
+        if (chosen && may_send(caller, p, sig) == 0 && send(p, (int)sig, &info) == 0)
+            reached++;
+        process_put(p);
+    }
+    kfree(list);
+    /* The caller last (kill(0, SIGKILL) ends it only once the others had
+     * theirs). */
+    if (!all && send(caller, (int)sig, &info) == 0)
+        reached++;
+    return reached > 0 ? 0 : -ESRCH;
+}
+
 struct thread_send_request {
-    uint64_t thread_id;
-    int      sig;
-    int      result;
+    uint64_t           thread_id;
+    struct signal_info info;        /* .signal 0: only look the thread up */
+    int                result;
 };
 
 static void send_to_thread_locked(struct process *p, void *context)
@@ -443,10 +551,10 @@ static void send_to_thread_locked(struct process *p, void *context)
         if (t->id != r->thread_id)
             continue;
         r->result = 0;
-        if (r->sig != 0) {
+        if (r->info.signal != 0) {
             uint64_t flags = spin_lock_irqsave(&p->signals.lock);
-            if (!ignored(p, r->sig))
-                send_thread_signal_locked(p, t, r->sig, false);
+            if (!thread_discards(p, t, r->info.signal))
+                send_thread_signal_locked(p, t, &r->info);
             spin_unlock_irqrestore(&p->signals.lock, flags);
         }
         return;
@@ -633,12 +741,13 @@ static int exit_code_for(int sig)
     return EXIT_SIGNALED(sig);
 }
 
-/* Take the lowest pending signal t may receive (p's lock held): 0 if none. */
-static int take_locked(struct process *p, struct thread *t, struct signal_info *info)
+/* Take the lowest pending signal of `allowed` (p's lock held): 0 if none.
+ * Delivery allows what t does not block; SIGNAL_WAIT its set. */
+static int take_locked(struct process *p, struct thread *t, uint64_t allowed,
+                       struct signal_info *info)
 {
-    uint64_t blocked = effective_blocked(t);
-    uint64_t mine = t->signals.pending & ~blocked;
-    uint64_t shared = p->signals.pending & ~blocked;
+    uint64_t mine = t->signals.pending & allowed;
+    uint64_t shared = p->signals.pending & allowed;
     if ((mine | shared) == 0)
         return 0;
     int sig = __builtin_ctzll(mine | shared) + 1;
@@ -648,13 +757,23 @@ static int take_locked(struct process *p, struct thread *t, struct signal_info *
     struct signal_info next;
     if (mine & bit) {
         bool kernel = (t->signals.pending_from_kernel & bit) != 0;
-        thread_signal_info(p, sig, kernel, info);
+        /* Its info is a record (a value, K238) - unless a change to
+         * IGNORE threw the records away meanwhile. */
+        if (!(t->signals.pending_queued & bit) || !queue_take_locked(p, t, sig, info))
+            thread_signal_info(p, sig, kernel, info);
         t->signals.pending &= ~bit;
         t->signals.pending_from_kernel &= ~bit;
-        if (queue_take_locked(p, t, sig, &next)) {
+        t->signals.pending_queued &= ~bit;
+        struct signal_queued *q = queue_peek_locked(p, t, sig);
+        if (q != NULL) {
             t->signals.pending |= bit;
-            if (next.code == SIGNAL_FROM_KERNEL)
-                t->signals.pending_from_kernel |= bit;
+            if (q->info.code == SIGNAL_FROM_QUEUE) {
+                t->signals.pending_queued |= bit;   /* stays: it holds the value */
+            } else {
+                if (q->info.code == SIGNAL_FROM_KERNEL)
+                    t->signals.pending_from_kernel |= bit;
+                queue_release_locked(p, q);
+            }
         }
     } else {
         p->signals.pending &= ~bit;
@@ -772,7 +891,7 @@ void signal_deliver(struct interrupt_frame *frame)
     for (;;) {
         struct signal_info info;
         uint64_t flags = spin_lock_irqsave(&p->signals.lock);
-        int sig = take_locked(p, t, &info);
+        int sig = take_locked(p, t, ~effective_blocked(t), &info);
         if (sig == 0) {
             /* Nothing (left) to deliver. A SIGNAL_SUSPEND mask goes back. */
             if (t->signals.has_saved_blocked) {
@@ -1091,6 +1210,75 @@ static int64_t signal_suspend(uint64_t mask_user)
     return -EINTR;
 }
 
+/*
+ * SIGNAL_WAIT (K238): take a signal of *set_user without delivering it
+ * (abi/signal.h, WAITING FOR A SIGNAL). The thread's `waiting` set makes
+ * such a signal wake it (recompute_locked) and makes send_locked pick it
+ * and keep the signal even if ignored; the mask itself never changes, so
+ * nothing needs putting back on any way out.
+ */
+static int64_t signal_wait(uint64_t set_user, uint64_t info_user, uint64_t timeout_ns)
+{
+    struct thread *t = thread_current();
+    struct process *p = t->process;
+    uint64_t set;
+    if (copy_from_user(&set, (const void *)set_user, sizeof set) < 0)
+        return -EFAULT;
+    set &= ~KILL_BIT;               /* (an empty set: a wait for another signal or the time) */
+    if (info_user != 0 && !user_range_ok(info_user, sizeof(struct signal_info)))
+        return -EFAULT;
+    /* Made again after a signal that needed nothing: until the deadline
+     * the first call computed. */
+    uint64_t deadline;
+    if (!signal_restart_deadline(&deadline))
+        deadline = timeout_ns == TIMEOUT_FOREVER ? WAIT_FOREVER : timer_deadline_ns(timeout_ns);
+
+    struct wait_queue never = WAIT_QUEUE_INIT(never, "signal wait");
+    struct signal_info info;
+    int64_t result;
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    t->signals.waiting = set;
+    for (;;) {
+        int sig = take_locked(p, t, set, &info);
+        if (sig != 0) {
+            result = sig;
+            break;
+        }
+        /* Another signal to deliver: the call ends, its handler runs. */
+        if ((t->signals.pending | p->signals.pending) & ~effective_blocked(t)) {
+            result = -EINTR;
+            break;
+        }
+        /* Nothing for us yet: the flag says so, so only a signal sent
+         * from now on (or a stop) ends the wait early. The signal lock
+         * is let go only once the thread is asleep (sched/wait.h). */
+        recompute_locked(p, t);
+        int woken = wait_queue_wait_interruptible_ns(&never, &p->signals.lock, deadline);
+        if (woken == 0)
+            continue;
+        /* Interrupted (a signal of the set, another one, or a stop) or
+         * timed out: one last look. -EINTR with nothing to deliver is
+         * made again unnoticed (signal_deliver); a stop ends the thread. */
+        sig = take_locked(p, t, set, &info);
+        result = sig != 0 ? sig : woken == -ETIMEDOUT ? -EAGAIN : -EINTR;
+        break;
+    }
+    t->signals.waiting = 0;
+    /* A process-wide signal of the set still pending was meant for this
+     * thread: another that does not block it may take it now. */
+    bool retarget = (p->signals.pending & set) != 0;
+    recompute_locked(p, t);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+    if (retarget)
+        process_with_lock(p, retarget_locked, NULL);
+    if (result == -EINTR)
+        signal_note_restart_deadline(deadline);
+    if (result > 0 && info_user != 0 &&
+        copy_to_user((void *)info_user, &info, sizeof info) < 0)
+        return -EFAULT;                 /* (checked above: only if unmapped since) */
+    return result;
+}
+
 /* SIGNAL_ALTSTACK (K96). Only the calling thread uses these fields. */
 static int64_t signal_altstack(uint64_t new_user, uint64_t old_user)
 {
@@ -1144,14 +1332,26 @@ int64_t sys_signal(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case SIGNAL_MASK:
         return signal_mask(a, b, c);
     case SIGNAL_SEND:
-        return send_from_program(p, (int64_t)a, b);
-    case SIGNAL_SEND_THREAD: {
+    case SIGNAL_SEND_VALUE:
+        return send_from_program(p, (int64_t)a, b, op == SIGNAL_SEND_VALUE, c);
+    case SIGNAL_SEND_TREE:
+    case SIGNAL_SEND_ALL:
+        return send_to_many(p, a, op == SIGNAL_SEND_ALL);
+    case SIGNAL_WAIT:
+        return signal_wait(a, b, c);
+    case SIGNAL_SEND_THREAD:
+    case SIGNAL_SEND_THREAD_VALUE: {
         if (b > SIGNAL_MAX)
             return -EINVAL;
         /* SIGKILL ends the whole program, as everywhere: look the thread
          * up (it must exist), then kill. */
-        struct thread_send_request r = { .thread_id = a, .sig = b == SIGKILL ? 0 : (int)b,
-                                         .result = -ESRCH };
+        struct thread_send_request r = { .thread_id = a, .result = -ESRCH };
+        int sig = b == SIGKILL ? 0 : (int)b;
+        if (op == SIGNAL_SEND_THREAD_VALUE) {
+            r.info = program_signal_info(p, (uint64_t)sig, true, c);
+        } else {
+            thread_signal_info(p, sig, false, &r.info);
+        }
         process_with_lock(p, send_to_thread_locked, &r);
         if (r.result == 0 && b == SIGKILL)
             return process_kill(p);

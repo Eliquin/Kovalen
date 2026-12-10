@@ -36,6 +36,7 @@
 #include "input/input.h"
 #include "input/tty.h"
 #include "sched/thread.h"
+#include "proc/signal.h"
 
 #define OUT "/tmp/musl-test.out"
 
@@ -112,13 +113,13 @@ KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
     vfs_unlink(OUT);
 }
 
-/* Run a Phase 2 test program with its output in OUT; it must exit 0 and
- * say "<name>: all checks passed". */
-static void run_checks(struct ktest_context *ktest_ctx, const char *name,
-                       const char *const *argv, size_t argc)
+/* Run a Phase 2 test program as `who` (spawn `flags`) with its output in
+ * OUT; it must exit 0 and say "<name>: all checks passed". */
+static void run_checks_as(struct ktest_context *ktest_ctx, const char *name,
+                          const char *const *argv, size_t argc, struct cred who,
+                          unsigned flags)
 {
-    struct cred user = CRED_USER;
-    int code = run(argv, argc, user, true);
+    int code = run_for_flags(argv, argc, who, true, 60, flags);
     void *data = NULL;
     size_t size = 0;
     KCHECK_EQ(vfs_read_whole(OUT, 1 << 16, &data, &size), 0);
@@ -135,6 +136,12 @@ static void run_checks(struct ktest_context *ktest_ctx, const char *name,
     vfs_unlink(OUT);
 }
 
+static void run_checks(struct ktest_context *ktest_ctx, const char *name,
+                       const char *const *argv, size_t argc)
+{
+    run_checks_as(ktest_ctx, name, argv, argc, CRED_USER, 0);
+}
+
 KTEST(musl_threads_mutexes_conditions_and_cancellation_work)
 {
     const char *argv[] = { "muslthreads" };
@@ -145,6 +152,112 @@ KTEST(musl_signals_handlers_waits_and_timers_work)
 {
     const char *argv[] = { "muslsignals" };
     run_checks(ktest_ctx, "muslsignals", argv, 1);
+}
+
+/* K238: what the waiting thread of `muslsignals waitlong` is doing. */
+struct waiter_look {
+    size_t   threads;
+    int      state;             /* enum thread_state of the first thread */
+    uint64_t wake_ns;
+    uint64_t cpu_ns;
+};
+
+static void look_at_waiter_locked(struct process *p, void *context)
+{
+    struct waiter_look *look = context;
+    look->threads = 0;
+    list_for_each(node, &p->threads) {
+        struct thread *t = list_entry(node, struct thread, process_node);
+        if (look->threads++ == 0) {
+            look->state = (int)t->state;
+            look->wake_ns = t->wake_ns;
+            look->cpu_ns = t->cpu_ns;
+        }
+    }
+}
+
+/* K238: sigtimedwait with a timeout is one sleep in the kernel until its
+ * deadline (SIGNAL_WAIT), no longer a look every 5 ms: the waiting thread
+ * stays blocked with the same deadline and runs not at all (its CPU time
+ * does not move) while nothing comes; a signal then wakes it at once. */
+KTEST(musl_sigtimedwait_sleeps_once_until_its_deadline)
+{
+    struct cred user = CRED_USER;
+    const char *argv[] = { "muslsignals", "waitlong" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_as(argv[0], argv, 2, NULL, "/", 0, &user, &p), 0);
+    if (p == NULL)
+        return;
+    /* Until it waits: blocked, with the 10 s deadline. */
+    struct waiter_look first = { 0 };
+    bool waiting = false;
+    for (int i = 0; i < 2000 && !waiting; i++) {
+        process_with_lock(p, look_at_waiter_locked, &first);
+        uint64_t now = timer_uptime_ns();
+        waiting = first.threads == 1 && first.state == THREAD_BLOCKED &&
+                  first.wake_ns > now + 5000000000ull && first.wake_ns <= now + 10100000000ull;
+        if (!waiting)
+            thread_sleep_ms(5);
+    }
+    KCHECK(waiting);
+    /* 300 ms of nothing: the same sleep, never woken (with the old
+     * 5 ms looks it would have run some 60 times). */
+    for (int i = 0; i < 30 && waiting; i++) {
+        thread_sleep_ms(10);
+        struct waiter_look now = { 0 };
+        process_with_lock(p, look_at_waiter_locked, &now);
+        KCHECK_EQ(now.state, THREAD_BLOCKED);
+        KCHECK_EQ(now.wake_ns, first.wake_ns);
+        KCHECK_EQ(now.cpu_ns, first.cpu_ns);
+        if (now.state != THREAD_BLOCKED || now.cpu_ns != first.cpu_ns)
+            break;
+    }
+    /* The signal ends the wait at once: the program returns 0 for it. */
+    uint64_t sent = timer_uptime_ms();
+    KCHECK_EQ(signal_send_kernel(p, SIGUSR1, 0), 0);
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms(5000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+    }
+    KCHECK_EQ(code, 0);
+    KCHECK(timer_uptime_ms() - sent < 1000);
+    process_release(p);
+}
+
+/*
+ * K238: kill(0, ...) reaches the caller and the programs it started;
+ * kill(-1, ...) every program it may signal but process 1, the services
+ * and itself - and never another user's. `muslsignals killall` runs as a
+ * user of its own, in the foreground, with two `spin`s besides it: one of
+ * its user that it did not start (kill(0)'s SIGUSR2 must not reach it,
+ * kill(-1)'s SIGUSR1 must), and one of another user (nothing may).
+ */
+KTEST(musl_kill_reaches_the_group_and_everyone_it_may)
+{
+    struct cred own = { UID_USER + 7, GID_USERS };
+    struct cred other = { UID_USER + 8, GID_USERS };
+    const char *spin[] = { "spin", "sleep" };
+    struct process *same = NULL, *stranger = NULL;
+    KCHECK_EQ(process_spawn_as(spin[0], spin, 2, NULL, "/", 0, &own, &same), 0);
+    KCHECK_EQ(process_spawn_as(spin[0], spin, 2, NULL, "/", 0, &other, &stranger), 0);
+    const char *argv[] = { "muslsignals", "killall" };
+    run_checks_as(ktest_ctx, "muslsignals", argv, 2, own, SPAWN_FOREGROUND);
+    int code = 0;
+    if (same != NULL) {
+        if (process_wait(same, &code, false, timer_deadline_ms(5000)) < 0) {
+            process_kill(same);
+            process_wait(same, &code, false, WAIT_FOREVER);
+        }
+        KCHECK_EQ(code, EXIT_SIGNALED(SIGUSR1));
+        process_release(same);
+    }
+    if (stranger != NULL) {
+        KCHECK_EQ(process_wait(stranger, &code, false, timer_ticks()), -ETIMEDOUT);
+        process_kill(stranger);
+        process_wait(stranger, &code, false, WAIT_FOREVER);
+        process_release(stranger);
+    }
 }
 
 KTEST(musl_files_pipes_sockets_and_spawn_work)

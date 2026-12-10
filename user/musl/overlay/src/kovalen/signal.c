@@ -19,8 +19,11 @@
  * shows musl's handler the `syscall` instruction of __kv_cp_syscall as
  * where the thread was, so it is ended there (thread/x86_64/syscall_cp.c).
  *
- * sigtimedwait has no kernel call: it is built from SIGNAL_SUSPEND and a
- * catching action (below; debt K238).
+ * sigtimedwait, sigwaitinfo and sigwait are SIGNAL_WAIT (K238), sigqueue
+ * is SIGNAL_SEND_VALUE (the value arrives in si_value with SI_QUEUE), and
+ * kill(0) and kill(-1) are SIGNAL_SEND_TREE and SIGNAL_SEND_ALL - the
+ * caller with the programs it started, and every program it may signal
+ * (docs/MUSL.md, abi/signal.h).
  */
 #include "kovalen_impl.h"
 
@@ -36,6 +39,7 @@
 #define L_SIGCHLD      17
 
 #define L_SI_USER      0
+#define L_SI_QUEUE     (-1)
 #define L_SI_KERNEL    0x80
 #define L_SI_TKILL     (-6)
 #define L_CLD_EXITED   1
@@ -66,6 +70,7 @@ struct kv_siginfo {
 	int signo, errno_, code, pad;
 	union {
 		struct { int pid; unsigned uid; int status; } kill;
+		struct { int pid; unsigned uid; unsigned long value; } queue;
 		struct { void *addr; } fault;
 		char bytes[112];
 	};
@@ -102,6 +107,14 @@ static void fill_siginfo(int sig, const struct signal_info *ki, struct kv_siginf
 		si->code = L_SI_USER;
 		si->kill.pid = (int)ki->sender_pid;
 		si->kill.uid = ki->sender_uid;
+		break;
+	case SIGNAL_FROM_QUEUE:
+		/* sigqueue / pthread_sigqueue (K238): si_value is the union
+		 * sigval the sender gave, both of its members. */
+		si->code = L_SI_QUEUE;
+		si->queue.pid = (int)ki->sender_pid;
+		si->queue.uid = ki->sender_uid;
+		si->queue.value = (unsigned long)ki->value;
 		break;
 	case SIGNAL_FROM_THREAD:
 		/* SIGTIMER (32) from the layer's timer thread (timer.c): musl's
@@ -279,133 +292,79 @@ hidden long __kv_sigaltstack(const void *ss, void *old)
 }
 
 /*
- * sigtimedwait(set, info, timeout): take one of `set`'s signals (which
- * the caller blocks) without running its handler. Kovalen can only
- * deliver a signal, so for the moment of the wait the signals of `set`
- * get a catching action (this file's `caught`), and SIGNAL_SUSPEND
- * unblocks them; the old actions are put back afterwards. With a
- * timeout, the pending set is looked at every few milliseconds instead
- * (Kovalen's SIGNAL_SUSPEND has no timeout). Debt K238: the catching
- * actions are the process's, so another thread that does not block
- * those signals can take one meanwhile; the waits are serialised.
+ * sigtimedwait(set, info, timeout), and so sigwaitinfo and sigwait: take
+ * one of `set`'s signals (which the caller normally blocks) without
+ * running its handler - the kernel's SIGNAL_WAIT (K238), which sleeps
+ * until one is pending, another signal interrupts (EINTR) or the
+ * timeout passes (EAGAIN), and hands back the kernel's signal_info.
  */
-static int wait_lock;
-static volatile int caught_signal;
-static struct signal_info caught_info;
-
-static void caught(int sig, struct signal_info *ki, struct signal_context *kc)
-{
-	(void)kc;
-	caught_info = *ki;
-	caught_signal = sig;
-}
-
-static void lock(void)
-{
-	while (__atomic_exchange_n(&wait_lock, 1, __ATOMIC_ACQUIRE))
-		KV0(SYS_YIELD);
-}
-
-static void unlock(void)
-{
-	__atomic_store_n(&wait_lock, 0, __ATOMIC_RELEASE);
-}
-
-/* Take the lowest pending signal of `want` (pending now). */
-static int take(uint64_t want, uint64_t blocked, struct signal_info *info)
-{
-	struct signal_action catch_action = {
-		.handler = (uint64_t)(unsigned long)caught,
-		.mask = ~0ull,
-		.restorer = (uint64_t)(unsigned long)__restore_rt,
-	};
-	struct signal_action old[SIGNAL_MAX + 1];
-	for (int s = 1; s <= SIGNAL_MAX; s++)
-		if (want & SIGNAL_BIT(s))
-			KV4(SYS_SIGNAL, SIGNAL_ACTION, s, &catch_action, &old[s]);
-	caught_signal = 0;
-	uint64_t mask = blocked & ~want;
-	long r = 0;
-	while (caught_signal == 0 && r != -KE_INTR)
-		r = KVB2(SYS_SIGNAL, SIGNAL_SUSPEND, &mask);
-	for (int s = 1; s <= SIGNAL_MAX; s++)
-		if (want & SIGNAL_BIT(s))
-			KV4(SYS_SIGNAL, SIGNAL_ACTION, s, &old[s], 0);
-	*info = caught_info;
-	return caught_signal;
-}
-
 hidden long __kv_sigtimedwait(const void *set_in, void *info_out, const void *timeout, long size)
 {
 	if (size != 8)
 		return -KE_INVAL;
 	uint64_t want = *(const uint64_t *)set_in & ~(SIGNAL_BIT(SIGKILL) | SIGNAL_BIT(19));
-	unsigned long long deadline = 0;
+	unsigned long long ns = TIMEOUT_FOREVER;
 	if (timeout) {
 		const long *ts = timeout;
 		if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000L)
 			return -KE_INVAL;
-		unsigned long long ns = (unsigned long long)ts[0] * 1000000000ull + (unsigned long long)ts[1];
-		deadline = __kv_monotonic_ns() + ns;
+		/* Beyond ~584 years: as good as for ever. */
+		ns = (unsigned long)ts[0] >= 18000000000ul ? TIMEOUT_FOREVER - 1
+		   : (unsigned long long)ts[0] * 1000000000ull + (unsigned long long)ts[1];
 	}
-	uint64_t blocked;
-	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, 0, &blocked);
-	for (;;) {
-		uint64_t pending = 0;
-		KV2(SYS_SIGNAL, SIGNAL_PENDING, &pending);
-		if (pending & want) {
-			/* Only the lowest: the others stay pending. */
-			uint64_t one = pending & want & -(pending & want);
-			struct signal_info ki;
-			lock();
-			int sig = take(one, blocked, &ki);
-			unlock();
-			if (sig > 0) {
-				if (info_out)
-					fill_siginfo(sig, &ki, info_out);
-				return sig;
-			}
-			continue;
-		}
-		if (timeout) {
-			unsigned long long now = __kv_monotonic_ns();
-			if (now >= deadline)
-				return -KE_AGAIN;
-			unsigned long long left = (deadline - now) / 1000000 + 1;
-			long r = KVB2(SYS_SLEEP, left < 5 ? left : 5, 0);
-			if (r == -KE_INTR)
-				return -KE_INTR;
-			continue;
-		}
-		/* Without a timeout: sleep until one of them (or another,
-		 * unblocked signal) comes. */
-		struct signal_info ki;
-		lock();
-		int sig = take(want, blocked, &ki);
-		unlock();
-		if (sig > 0) {
-			if (info_out)
-				fill_siginfo(sig, &ki, info_out);
-			return sig;
-		}
-		return -KE_INTR;
-	}
+	struct signal_info ki;
+	long sig = KVB4(SYS_SIGNAL, SIGNAL_WAIT, &want, &ki, ns);
+	if (sig < 0)
+		return __kv_err(sig);
+	if (info_out)
+		fill_siginfo((int)sig, &ki, info_out);
+	return sig;
 }
 
 /* --------------------------------------------------------- sending -- */
 
 hidden long __kv_kill(long pid, long sig)
 {
-	long self = KV0(SYS_GETPID);
 	/* Process groups: Kovalen's groups are services' (abi/process.h,
-	 * root only); a program's own group is taken to be itself. */
-	if (pid == 0 || pid == -self)
-		pid = self;
-	else if (pid == -1)
-		pid = self;     /* "everyone we may signal": only ourselves (K238) */
-	else if (pid < 0)
+	 * root only), and a program reports itself as its own group. For
+	 * kill, "our group" is ourselves and the programs we started
+	 * (SIGNAL_SEND_TREE); -1 is every program we may signal but
+	 * process 1, the services and ourselves (SIGNAL_SEND_ALL). Another
+	 * program's group (-pid) is ESRCH, as no program is in it (K238). */
+	if (pid == 0 || (pid < -1 && pid == -KV0(SYS_GETPID)))
+		return __kv_err(KV2(SYS_SIGNAL, SIGNAL_SEND_TREE, sig));
+	if (pid == -1)
+		return __kv_err(KV2(SYS_SIGNAL, SIGNAL_SEND_ALL, sig));
+	if (pid < 0)
 		return -KE_SRCH;
 	return __kv_err(KV3(SYS_SIGNAL, SIGNAL_SEND, pid, sig));
+}
+
+/* sigqueue's rt_sigqueueinfo(pid, sig, siginfo_t *): the value is
+ * si_value (offset 24); the kernel fills in who sent it (K238). */
+hidden long __kv_sigqueueinfo(long pid, long sig, const void *info)
+{
+	if (!info)
+		return -KE_FAULT;
+	if (pid <= 0)
+		return -KE_SRCH;            /* one process, as on Linux */
+	uint64_t value;
+	__builtin_memcpy(&value, (const char *)info + 24, sizeof value);
+	return __kv_err(KV4(SYS_SIGNAL, SIGNAL_SEND_VALUE, pid, sig, value));
+}
+
+/* pthread_sigqueue's rt_tgsigqueueinfo(tgid, tid, sig, siginfo_t *). */
+hidden long __kv_tgsigqueueinfo(long tgid, long tid, long sig, const void *info)
+{
+	if (!info)
+		return -KE_FAULT;
+	if (tgid != KV0(SYS_GETPID))
+		return -KE_SRCH;
+	if (tid <= 0)
+		return -KE_INVAL;
+	uint64_t value;
+	__builtin_memcpy(&value, (const char *)info + 24, sizeof value);
+	return __kv_err(KV4(SYS_SIGNAL, SIGNAL_SEND_THREAD_VALUE, tid, sig, value));
 }
 
 hidden long __kv_tgkill(long tgid, long tid, long sig)

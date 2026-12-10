@@ -364,6 +364,42 @@ KTESTs: `the_main_stack_size_comes_from_pt_gnu_stack`
 (`src/proc/proc_test.c`: the sizes the loader takes and refuses) and
 `a_program_can_ask_for_a_bigger_main_stack` (`muslstack`, section 8).
 
+### 4.7 Signals: values, waiting, broadcasts (K238)
+
+Five new operations of `SYS_SIGNAL` (no new system call; all in
+`abi/signal.h`, Kovalen-native):
+
+| Operation | What | Used for |
+|---|---|---|
+| `SIGNAL_SEND_VALUE` (8), `SIGNAL_SEND_THREAD_VALUE` (9) | `SIGNAL_SEND` / `SIGNAL_SEND_THREAD` carrying a 64-bit value: the receiver's `signal_info` has code `SIGNAL_FROM_QUEUE` and `.value` (a new member of the union), with the sender's pid and user | `sigqueue`, `rt_tgsigqueueinfo` |
+| `SIGNAL_WAIT` (12) | take a signal of a set without delivering it: one sleep until one is pending, another signal comes (-EINTR) or a nanosecond timeout passes (-EAGAIN); restarted unnoticed to the same deadline when a wake turns out to need nothing | `sigtimedwait`, `sigwaitinfo`, `sigwait` (signalfd's reads too) |
+| `SIGNAL_SEND_TREE` (10) | the caller and the programs it started (still running), the caller last | `kill(0)` |
+| `SIGNAL_SEND_ALL` (11) | every program the caller may signal but process 1, the services and itself | `kill(-1)` |
+
+How the kernel keeps them (`proc/signal.c`): a process-wide signal's
+info was already kept whole; a thread's first pending signal was only
+two bits (sent by the kernel or not), so a value sent to a thread takes
+a queue record from the start (`pending_queued`). A waiting thread's set
+(`waiting`) counts as unblocked for waking it and for choosing which
+thread gets a process-wide signal, so the waiter is woken directly; its
+mask never changes. A signal that every thread blocks, or that a thread
+waits for, is no longer thrown away when its action ignores it (Linux's
+rule; thrown away at delivery if it is still ignored) - which is what
+lets a blocked `SIGCHLD` with its default action be waited for. K280's
+order stays: a child's `SIGCHLD` is queued under the process lock before
+any wait for the child returns.
+
+`SIGNAL_SEND_TREE` and `SIGNAL_SEND_ALL` check every program they reach
+with `SIGNAL_SEND`'s own rules (same user or root, never the protected
+security service or process 1, the foreground rule for programs that are
+not the caller's descendants) and skip the ones refused; services are
+left out of `SIGNAL_SEND_ALL` even for root.
+
+KTESTs: `musl_signals_handlers_waits_and_timers_work`,
+`musl_sigtimedwait_sleeps_once_until_its_deadline`,
+`musl_kill_reaches_the_group_and_everyone_it_may` (section 8), and the
+`signal` tests (`src/proc/signal_test.c`) unchanged.
+
 ## 5. The translation layer
 
 ### 5.1 Calls and errors
@@ -430,9 +466,37 @@ and `process/posix_spawn{,p}.c`.
   musl's cancellation handler does) is obeyed. `SIGCANCEL` never gets
   `SA_RESTART`; when it lands at the end of a cancellable call that
   returned `EINTR`, the trampoline shows musl the instruction pointer of
-  the `syscall` instruction, so musl acts on the cancel. `sigtimedwait`
-  has no kernel call: temporary catching actions plus `SIGNAL_SUSPEND`
-  (K238).
+  the `syscall` instruction, so musl acts on the cancel. Since K238:
+  * `sigtimedwait`, `sigwaitinfo` and `sigwait` are the kernel's
+    `SIGNAL_WAIT`: one sleep until a signal of the set is pending (it is
+    taken, with its info, and no handler runs), another signal comes
+    (`EINTR`, which musl's `sigtimedwait` answers by waiting again) or
+    the timeout passes (`EAGAIN`) - no catching actions, no polling. A
+    signal of the set sent to the process goes to the waiting thread.
+    As on Linux, a signal that every thread blocks is kept even if its
+    action ignores it, so a blocked `SIGCHLD` with its default action
+    can be waited for (abi/signal.h).
+  * `sigqueue` (`rt_sigqueueinfo`) is `SIGNAL_SEND_VALUE`, and
+    `rt_tgsigqueueinfo` `SIGNAL_SEND_THREAD_VALUE`: the receiver's
+    `siginfo_t` has `si_code` `SI_QUEUE`, `si_value` (the whole union
+    sigval) and the sender's `si_pid` and `si_uid`, filled in by the
+    kernel. Each is queued with its own value, as everything is (K98);
+    beyond the queue's caps it merges and its value is lost - Linux
+    would fail with `EAGAIN` instead.
+  * `kill(0, sig)` (and `kill(-getpid(), sig)`) is `SIGNAL_SEND_TREE`:
+    there are no process groups for programs (K240), so "the caller's
+    group" is the caller and every program it started, directly or not,
+    that is still running (the job Ctrl+C reaches); the caller gets it
+    last. `kill(-1, sig)` is `SIGNAL_SEND_ALL`: every running program the
+    caller may signal, except process 1, the services (stopped through
+    process 1 only, root's broadcast included) and the caller. Both
+    apply `SIGNAL_SEND`'s rules to each program and leave out the ones
+    it refuses: another user's programs (unless the caller is root), the
+    protected security service, and - from a program not in the
+    foreground - everything but its own descendants. `kill(-1)` is
+    `ESRCH` when nobody was reached; another program's group
+    (`kill(-pid)`) is `ESRCH`, as each program reports itself as its own
+    group.
 * **Timers** (`timer.c`): one helper thread of the layer (made with
   `THREAD_CREATE_EX`, every signal blocked, its own mapped stack) sleeps
   with `FUTEX_WAIT_NS` until the next deadline and sends the signal to
@@ -643,7 +707,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getsockname` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `getsockopt` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; options one by one, others ENOPROTOOPT |
 | `gettimeofday` | **2 (done)** | clock_gettime(CLOCK_REALTIME) (musl itself uses clock_gettime) |
-| `kill` | **2 (done)** | `SIGNAL_SEND`; pid 0 and -1 mean only ourselves (K238) |
+| `kill` | **2 (done)** | `SIGNAL_SEND`; pid 0 (and -getpid()) `SIGNAL_SEND_TREE`: ourselves and the programs we started; -1 `SIGNAL_SEND_ALL`: every program we may signal but process 1, the services and ourselves (K238, section 5.5) |
 | `lchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
 | `link` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `linkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
@@ -686,11 +750,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `renameat2` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY); any flag (RENAME_NOREPLACE...) EINVAL |
 | `rmdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
 | `rt_sigaction` | **2 (done)** | `SIGNAL_ACTION` with the layer's trampoline: Linux siginfo and ucontext built and read back (signal.c); SIGCANCEL without SA_RESTART |
-| `rt_sigpending` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND`; sigtimedwait from temporary catching actions + SIGNAL_SUSPEND (5 ms polls with a timeout; K238) |
-| `rt_sigqueueinfo` | **2 (done)** | as kill: the value is not carried (K238) |
+| `rt_sigpending` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND` |
+| `rt_sigqueueinfo` | **2 (done)** | `SIGNAL_SEND_VALUE`: `si_value` and `SI_QUEUE` delivered, `si_pid`/`si_uid` from the kernel (K238) |
 | `rt_sigreturn` | **2 (done)** | never called: the trampoline returns with `SIGNAL_RETURN` |
-| `rt_sigsuspend` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND`; sigtimedwait from temporary catching actions + SIGNAL_SUSPEND (5 ms polls with a timeout; K238) |
-| `rt_sigtimedwait` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND`; sigtimedwait from temporary catching actions + SIGNAL_SUSPEND (5 ms polls with a timeout; K238) |
+| `rt_sigsuspend` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND` |
+| `rt_sigtimedwait` | **2 (done)** | signal.c: `SIGNAL_WAIT`, one sleep until a signal of the set, another signal (EINTR) or the timeout (EAGAIN) (K238) |
 | `sched_get_priority_max` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_get_priority_min` | **2 (done)** | SCHED_OTHER/BATCH/IDLE with priority 0 only (no realtime classes: EPERM); rr interval 10 ms |
 | `sched_getaffinity` | **2 (done)** | every processor (`SYS_SYSTEM_INFO`); setaffinity accepted, not enforced (K240) |
@@ -734,6 +798,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `timer_settime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
 | `times` | **2 (done)** | `CLOCK` process CPU time |
 | `tkill` | **2 (done)** | `SIGNAL_SEND_THREAD` (pthread_kill, pthread_cancel) |
+| `rt_tgsigqueueinfo` | **2 (done)** | `SIGNAL_SEND_THREAD_VALUE` to a thread of this program, as `rt_sigqueueinfo` (K238) |
 | `truncate` | **2 (done)** | `FILE_TRUNCATE` (opened by path) |
 | `umask` | **2 (done)** | kept in user space, applied to the mode of `FILE_OPEN` / `DIR_CREATE` |
 | `unlink` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
@@ -921,7 +986,18 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     `sigwait`/`sigtimedwait`, the alternate stack, `SA_RESETHAND`,
     `SA_RESTART` against `EINTR`, a handler changing the interrupted
     registers, `alarm`, `setitimer` and POSIX timers (SIGEV_SIGNAL and
-    SIGEV_THREAD).
+    SIGEV_THREAD); and (K238) `sigqueue` values to the process and to a
+    thread, in order, `sigtimedwait`/`sigwaitinfo` woken within 2 ms of
+    the send (the median of 9: the old 5 ms looks gave 2.5 ms or more),
+    timeouts, `EINTR`, a blocked `SIGCHLD` waited for, and `kill(0)` /
+    `kill(-1)` with children of its own. Two kernel tests run it in
+    other modes: `musl_sigtimedwait_sleeps_once_until_its_deadline`
+    (the waiting thread stays asleep on one 10 s deadline and uses no
+    CPU time for 300 ms, then a signal ends the wait at once) and
+    `musl_kill_reaches_the_group_and_everyone_it_may` (as a user of its
+    own in the foreground: `kill(0)` misses a program of that user it did
+    not start, `kill(-1)` reaches it, and another user's program is
+    reached by neither).
   - `muslfiles` (`musl_files_pipes_sockets_and_spawn_work`, run with its
     output in a file and again on the console): files and folders
     (open flags, stat, rename, links, readdir, truncate, `fcntl` locks
@@ -1191,8 +1267,8 @@ K234-K244 (Phase 2): no robust or priority-inheriting mutexes (K234); the
 console's raw and no-echo modes (K235, done: section 4.5; what they
 leave approximate, K275); no inode numbers or settable
 file times (K236); `pread`/`pwrite` and `fcntl` locks only approximate
-POSIX (K237); signals: no `sigqueue` value, `sigtimedwait` polls, `kill`
-reaches only ourselves (K238); `poll` on the console in slices and
+POSIX (K237); signals: `sigqueue`'s value, `sigtimedwait`, `kill(0)` and
+`kill(-1)` (K238, done: section 5.5); `poll` on the console in slices and
 `ppoll`'s mask not atomic (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
 clock and count no overruns (K241); no shell or Unix tools (K242); no

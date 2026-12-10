@@ -5,12 +5,21 @@
  * sigpending, sigsuspend, sigwait/sigtimedwait, the alternate stack,
  * SA_RESETHAND, SA_RESTART against EINTR, a handler changing the
  * interrupted registers, alarm, setitimer and POSIX timers (SIGEV_SIGNAL
- * and SIGEV_THREAD). Exits 0 only if everything holds.
+ * and SIGEV_THREAD), and (K238) sigqueue's value, sigtimedwait and
+ * sigwaitinfo on the kernel's SIGNAL_WAIT (how soon they wake), and
+ * kill(0) and kill(-1). Exits 0 only if everything holds.
+ *
+ * Other modes, for itself and the kernel tests (src/proc/musl_test.c):
+ * "target PID" (a child waiting for SIGUSR1 from PID), "exit7",
+ * "killall" and "waitlong" (below).
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -274,8 +283,388 @@ static void check_timer_thread(void)
 	CHECK(timer_delete(t) == 0);
 }
 
-int main(void)
+/* -------------------------------------- other copies of this program -- */
+
+extern char **environ;
+static const char *self_path;
+
+/* This program again, as `mode` (with our pid as its next argument), its
+ * standard output a pipe whose read end goes to *from (if from is not
+ * NULL). Its pid, or -1. */
+static pid_t spawn_self_reading(const char *mode, int *from)
 {
+	char me[16];
+	snprintf(me, sizeof me, "%d", (int)getpid());
+	char *argv[] = { (char *)self_path, (char *)mode, me, 0 };
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	int p[2] = { -1, -1 };
+	if (from) {
+		if (pipe(p) != 0)
+			return -1;
+		posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	}
+	pid_t pid = -1;
+	if (posix_spawn(&pid, self_path, &fa, NULL, argv, environ) != 0)
+		pid = -1;
+	posix_spawn_file_actions_destroy(&fa);
+	if (from) {
+		close(p[1]);
+		*from = p[0];
+	}
+	return pid;
+}
+
+static pid_t spawn_self(const char *mode)
+{
+	return spawn_self_reading(mode, NULL);
+}
+
+/* ------------------------------------------- sigqueue's value (K238) -- */
+
+static volatile int q_got, q_code, q_value, q_pid;
+static volatile unsigned q_uid;
+
+static void on_queued(int sig, siginfo_t *si, void *ctx)
+{
+	(void)sig;
+	(void)ctx;
+	q_code = si->si_code;
+	q_value = si->si_value.sival_int;
+	q_pid = si->si_pid;
+	q_uid = si->si_uid;
+	q_got++;
+}
+
+/* pthread_sigqueue, which musl does not have: rt_tgsigqueueinfo. */
+static int thread_sigqueue(int sig, union sigval value)
+{
+	siginfo_t si;
+	memset(&si, 0, sizeof si);
+	si.si_signo = sig;
+	si.si_code = SI_QUEUE;
+	si.si_value = value;
+	return (int)syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), sig, &si);
+}
+
+/* The next signal of `set`: its number, code and value. */
+static int take_one(const sigset_t *set, int *code, union sigval *value)
+{
+	siginfo_t si;
+	memset(&si, 0, sizeof si);
+	int sig = sigwaitinfo(set, &si);
+	*code = si.si_code;
+	*value = si.si_value;
+	return sig;
+}
+
+static void check_sigqueue(void)
+{
+	const int s = SIGRTMIN + 3;
+	struct sigaction sa = { .sa_sigaction = on_queued, .sa_flags = SA_SIGINFO };
+	CHECK(sigaction(s, &sa, NULL) == 0);
+	/* Delivered to a handler: SI_QUEUE, the value, who sent it. */
+	q_got = 0;
+	CHECK(sigqueue(getpid(), s, (union sigval){ .sival_int = 42 }) == 0);
+	CHECK(q_got == 1 && q_code == SI_QUEUE && q_value == 42);
+	CHECK(q_pid == getpid() && q_uid == getuid());
+
+	/* Blocked: three to the process, each with its own value, in order
+	 * (a pointer as well as an int: the whole union sigval). */
+	sigset_t set, old;
+	sigemptyset(&set);
+	sigaddset(&set, s);
+	CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+	static int x;
+	CHECK(sigqueue(getpid(), s, (union sigval){ .sival_int = 1 }) == 0);
+	CHECK(sigqueue(getpid(), s, (union sigval){ .sival_int = 2 }) == 0);
+	CHECK(sigqueue(getpid(), s, (union sigval){ .sival_ptr = &x }) == 0);
+	int code = 0;
+	union sigval v;
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_int == 1);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_int == 2);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_ptr == &x);
+
+	/* To this thread: a plain one, then two with values behind it; and
+	 * one with a value that is the first pending. */
+	CHECK(pthread_kill(pthread_self(), s) == 0);
+	CHECK(thread_sigqueue(s, (union sigval){ .sival_int = 7 }) == 0);
+	CHECK(thread_sigqueue(s, (union sigval){ .sival_int = 8 }) == 0);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_TKILL);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_int == 7);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_int == 8);
+	CHECK(thread_sigqueue(s, (union sigval){ .sival_int = 9 }) == 0);
+	CHECK(take_one(&set, &code, &v) == s && code == SI_QUEUE && v.sival_int == 9);
+	sigset_t pending;
+	CHECK(sigpending(&pending) == 0 && !sigismember(&pending, s));
+
+	/* Nobody: ESRCH, as on Linux (sigqueue reaches one process). */
+	errno = 0;
+	CHECK(sigqueue(0, s, (union sigval){ .sival_int = 1 }) == -1 && errno == ESRCH);
+	CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+	signal(s, SIG_DFL);
+}
+
+/* -------------------------- sigtimedwait without polling (K238) -- */
+
+static long long now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static volatile long long sent_us;
+static int late_signal = SIGUSR2;
+
+/* Sends late_signal to the process 20 ms after it starts. */
+static void *late_sender(void *arg)
+{
+	(void)arg;
+	usleep(20000);
+	sent_us = now_us();
+	sigqueue(getpid(), late_signal, (union sigval){ .sival_int = 5 });
+	return NULL;
+}
+
+static int compare_ll(const void *a, const void *b)
+{
+	long long x = *(const long long *)a, y = *(const long long *)b;
+	return x < y ? -1 : x > y;
+}
+
+/* `rounds` (at most 16) waits for a signal another thread sends, with a
+ * timeout or without (sigwaitinfo): the median time from the send to the
+ * wait's return, in microseconds. */
+static long long wake_latency(const sigset_t *set, int timed, int rounds)
+{
+	long long took[16];
+	for (int i = 0; i < rounds; i++) {
+		pthread_t sender;
+		took[i] = 1000000;
+		if (pthread_create(&sender, NULL, late_sender, NULL) != 0) {
+			CHECK(!"pthread_create");
+			continue;
+		}
+		siginfo_t si;
+		struct timespec ts = { 5, 0 };
+		int sig = timed ? sigtimedwait(set, &si, &ts) : sigwaitinfo(set, &si);
+		long long now = now_us();
+		CHECK(sig == SIGUSR2 && si.si_code == SI_QUEUE && si.si_value.sival_int == 5);
+		pthread_join(sender, NULL);
+		took[i] = now - sent_us;
+	}
+	qsort(took, (size_t)rounds, sizeof took[0], compare_ll);
+	return took[rounds / 2];
+}
+
+static void check_sigtimedwait(void)
+{
+	sigset_t set, old;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+
+	/* The waits wake when the signal comes, not at the next look: the
+	 * layer used to look every 5 ms with a timeout (a median of 2.5 ms
+	 * or more); the kernel's SIGNAL_WAIT wakes the waiter at once. The
+	 * kernel test musl_sigtimedwait_sleeps_once_until_its_deadline
+	 * checks from the inside that the waiter does not run meanwhile. */
+	long long timed = wake_latency(&set, 1, 9);
+	long long untimed = wake_latency(&set, 0, 9);
+	printf("muslsignals: a signal wakes sigtimedwait in %lld us, sigwaitinfo in %lld us "
+	       "(medians)\n", timed, untimed);
+	CHECK(timed < 2000);
+	CHECK(untimed < 2000);
+
+	/* A timeout that runs out: EAGAIN, after the time asked (not long
+	 * after either); a zero timeout only looks. */
+	struct timespec ts = { 0, 50 * 1000000 };
+	long long start = now_us();
+	errno = 0;
+	CHECK(sigtimedwait(&set, NULL, &ts) == -1 && errno == EAGAIN);
+	long long waited = now_us() - start;
+	CHECK(waited >= 49000 && waited < 150000);
+	ts.tv_nsec = 0;
+	errno = 0;
+	CHECK(sigtimedwait(&set, NULL, &ts) == -1 && errno == EAGAIN);
+	ts.tv_nsec = 1000000000;
+	errno = 0;
+	CHECK(sigtimedwait(&set, NULL, &ts) == -1 && errno == EINVAL);
+
+	/* Another signal, not in the set, ends the wait with EINTR and its
+	 * handler runs (SA_RESTART or not: the call is never restarted).
+	 * musl's sigtimedwait itself waits again after an EINTR, so the
+	 * call is made raw here. */
+	struct sigaction sa = { .sa_handler = on_alarm, .sa_flags = SA_RESTART };
+	sigaction(SIGUSR1, &sa, NULL);
+	sigset_t usr1;
+	sigemptyset(&usr1);
+	sigaddset(&usr1, SIGUSR1);
+	pthread_sigmask(SIG_BLOCK, &usr1, NULL);    /* the sender won't take it */
+	late_signal = SIGUSR1;
+	pthread_t sender;
+	CHECK(pthread_create(&sender, NULL, late_sender, NULL) == 0);
+	pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+	got = 0;
+	ts = (struct timespec){ 5, 0 };
+	errno = 0;
+	CHECK(syscall(SYS_rt_sigtimedwait, &set, NULL, &ts, 8) == -1 && errno == EINTR);
+	CHECK(got == 1);
+	pthread_join(sender, NULL);
+	late_signal = SIGUSR2;
+	signal(SIGUSR1, SIG_DFL);
+
+	/* sigwaitinfo for a blocked SIGCHLD with its default action: a
+	 * child's end is kept for it, even when it comes before the wait. */
+	sigset_t chld;
+	sigemptyset(&chld);
+	sigaddset(&chld, SIGCHLD);
+	CHECK(sigprocmask(SIG_BLOCK, &chld, NULL) == 0);
+	pid_t pid = spawn_self("exit7");
+	CHECK(pid > 0);
+	usleep(50000);                      /* it has ended, most likely */
+	siginfo_t si;
+	memset(&si, 0, sizeof si);
+	CHECK(sigwaitinfo(&chld, &si) == SIGCHLD && si.si_pid == pid &&
+	      si.si_code == CLD_EXITED && si.si_status == 7);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+	CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+}
+
+/* ---------------------------------- kill(0) and kill(-1) (K238) -- */
+
+/* A "target" child: started, and ready (its handler installed). */
+static pid_t start_target(void)
+{
+	int from = -1;
+	pid_t pid = spawn_self_reading("target", &from);
+	char c = 0;
+	if (pid > 0 && (read(from, &c, 1) != 1 || c != 'r'))
+		CHECK(!"the target said it was ready");
+	if (from >= 0)
+		close(from);
+	return pid;
+}
+
+/* A target's end: 0 if it had SIGUSR1 from us, 2 if nothing came, 4 if
+ * something else; 100 + n if signal n ended it. */
+static int target_result(pid_t pid)
+{
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 100 + WTERMSIG(status);
+}
+
+/* As a "target": SIGUSR1 from the parent (`parent`) within 10 s. */
+static int target_main(const char *parent)
+{
+	struct sigaction sa = { .sa_sigaction = on_info, .sa_flags = SA_SIGINFO };
+	sigaction(SIGUSR1, &sa, NULL);
+	got = 0;
+	if (write(1, "r", 1) != 1)
+		return 3;
+	for (int i = 0; i < 1000 && got == 0; i++)
+		usleep(10000);
+	if (got == 0)
+		return 2;
+	return got_code == SI_USER && got_pid == atoi(parent) && got_signal == SIGUSR1 ? 0 : 4;
+}
+
+static void check_kill_groups(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_info, .sa_flags = SA_SIGINFO };
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+
+	/* kill(0): ourselves and the programs we started. */
+	pid_t child = start_target();
+	CHECK(child > 0);
+	got = 0;
+	CHECK(kill(0, SIGUSR1) == 0);
+	CHECK(got == 1 && got_code == SI_USER && got_pid == getpid());
+	CHECK(target_result(child) == 0);
+	/* kill(-getpid()) names the same group. */
+	child = start_target();
+	got = 0;
+	CHECK(kill(-getpid(), SIGUSR1) == 0);
+	CHECK(got == 1);
+	CHECK(target_result(child) == 0);
+	/* Another program's group: nobody is in it. */
+	errno = 0;
+	CHECK(kill(-12345, SIGUSR1) == -1 && errno == ESRCH);
+
+	/* kill(-1): every program we may signal (here, run in the
+	 * background: our children only), never ourselves. */
+	child = start_target();
+	got = 0;
+	CHECK(kill(-1, SIGUSR1) == 0);
+	usleep(20000);
+	CHECK(got == 0);
+	CHECK(target_result(child) == 0);
+	/* Signal 0 only asks who is there: our child is. */
+	child = start_target();
+	CHECK(kill(-1, 0) == 0);
+	CHECK(kill(0, 0) == 0);
+	CHECK(kill(child, SIGUSR1) == 0);
+	CHECK(target_result(child) == 0);
+	signal(SIGUSR1, SIG_DFL);
+}
+
+/*
+ * "killall", run by the kernel test (musl_kill_reaches_the_group_and_
+ * everyone_it_may) as a user of its own, in the foreground: kill(0,
+ * SIGUSR2), then kill(-1, SIGUSR1) with a target child of ours. The test
+ * has started two `spin`s: one of this user, which only kill(-1) may
+ * reach (it must end with SIGUSR1, not SIGUSR2), and one of another user,
+ * which nothing here may reach.
+ */
+static int killall_main(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_info, .sa_flags = SA_SIGINFO };
+	sigaction(SIGUSR2, &sa, NULL);
+	sigaction(SIGUSR1, &sa, NULL);
+	got = 0;
+	CHECK(kill(0, SIGUSR2) == 0);
+	CHECK(got == 1 && got_signal == SIGUSR2);
+	pid_t child = start_target();
+	got = 0;
+	CHECK(kill(-1, SIGUSR1) == 0);
+	usleep(20000);
+	CHECK(got == 0);
+	CHECK(target_result(child) == 0);
+	if (failures == 0)
+		printf("muslsignals: all checks passed\n");
+	return failures == 0 ? 0 : 1;
+}
+
+/* "waitlong", run by the kernel test (musl_sigtimedwait_sleeps_once_
+ * until_its_deadline): wait for SIGUSR1 with a 10 s timeout; the test
+ * looks at the waiting thread meanwhile, then sends it. */
+static int waitlong_main(void)
+{
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	struct timespec ts = { 10, 0 };
+	siginfo_t si;
+	int sig = sigtimedwait(&set, &si, &ts);
+	return sig == SIGUSR1 && si.si_code == SI_KERNEL ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+	self_path = argv[0];
+	if (argc >= 3 && strcmp(argv[1], "target") == 0)
+		return target_main(argv[2]);
+	if (argc >= 2 && strcmp(argv[1], "exit7") == 0)
+		return 7;
+	if (argc >= 2 && strcmp(argv[1], "killall") == 0)
+		return killall_main();
+	if (argc >= 2 && strcmp(argv[1], "waitlong") == 0)
+		return waitlong_main();
 	check_sigaction();
 	check_mask_pending_suspend();
 	check_altstack_and_resethand();
@@ -284,6 +673,9 @@ int main(void)
 	check_alarm();
 	check_posix_timers();
 	check_timer_thread();
+	check_sigqueue();
+	check_sigtimedwait();
+	check_kill_groups();
 	if (failures == 0)
 		printf("muslsignals: all checks passed\n");
 	return failures == 0 ? 0 : 1;

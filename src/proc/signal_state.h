@@ -24,6 +24,12 @@ struct thread_signals {
     uint64_t pending;           /* sent to this thread (SIGNAL_SEND_THREAD,
                                  * SIGPIPE)                                   */
     uint64_t pending_from_kernel;   /* of those, sent by the kernel           */
+    /* Of those, the ones whose info is the oldest record queued for this
+     * thread (a value carried, K238: the two masks can't rebuild it). */
+    uint64_t pending_queued;
+    /* SIGNAL_WAIT (K238): the set this thread is waiting for, 0 when it is
+     * not waiting. Such signals wake it as unblocked ones would. */
+    uint64_t waiting;
     /* SIGNAL_SUSPEND: the mask to put back once a handler has run. */
     uint64_t saved_blocked;
     bool     has_saved_blocked;

@@ -16,7 +16,17 @@
  * A pending bit is the first delivery of its signal; more of the same
  * sent before it is taken wait in the process's queue (K98), each with
  * its own info, in records from a fixed pool capped per process and per
- * user - full, they merge with the pending one.
+ * user - full, they merge with the pending one. A thread's own first
+ * pending signal is two bits (pending, from the kernel); one that carries
+ * a value (SIGNAL_SEND_THREAD_VALUE, K238) keeps it in a record from the
+ * start (pending_queued).
+ *
+ * WAITING (SIGNAL_WAIT, K238)
+ * A thread in SIGNAL_WAIT has its set in `waiting`: those signals wake it
+ * as unblocked ones would, a process-wide one goes to it before any other
+ * thread, and none of them is thrown away as ignored while it waits. It
+ * takes the signal itself (take_locked with its set) and returns; its
+ * mask is never touched.
  *
  * DELIVERING (signal_deliver)
  * On the way back to the program the kernel holds the program's complete
