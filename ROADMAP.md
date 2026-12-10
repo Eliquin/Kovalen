@@ -1211,10 +1211,16 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        standard library linked against Kovalen's musl
 4. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
        PNG and text)
-5. [ ] **The shared toolkit**: System Monitor's, Search's and Task
-       Manager's look for every app, the apps moved over one by one
+5. [ ] **The toolkit** (docs/TOOLKIT.md, PLAN.md TK0-TK10): one
+       toolkit for every app, declarative, with a plain C interface that
+       Lua, Rust and later C# (through NativeAOT) use; the look in one
+       theme; the system owns Open/Save and password fields; keyboard,
+       scaling and accessibility from the start; the apps moved over one
+       by one, then a frozen API 1.0 and the SDK
 6. [ ] **WordCraft's desktop app**: a Kovalen back end for winit, egui
        drawn on the processor
+       (a ported app with its own interface: allowed, but not a system
+       toolkit; TOOLKIT.md section 10)
 7. [ ] The shell as a user program: later
 
 **Groundwork for video playback** (target: 1080p, decoded on the

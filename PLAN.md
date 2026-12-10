@@ -1524,6 +1524,31 @@ measurement's noise (0.1-0.6 s either way). Notepad's own Mono
 12/20/24 are in the file too (`gfx_font_exact`); `gfx_font_get` still
 chooses among the same sizes as before. Debt K216-K219.
 
+### The toolkit (TK0-TK10)
+
+Kovalen's one toolkit for every app, designed in docs/TOOLKIT.md
+(December 2026, agreed in principle with the owner): declarative
+(state, view, update) on a retained element tree; a plain C interface
+with rules that keep it stable and callable from C#, Rust and Lua;
+the look in one theme of named tokens; the system owns Open/Save,
+password fields and root prompts; keyboard, scaling and an
+accessibility tree from the first version. One toolkit only: programs
+ported with their own interface (egui) run as ported apps, never as
+system apps or in the SDK. C# later through .NET NativeAOT for
+linux-musl-x64 (no JIT: W^X, K92). Closes K15.
+
+- [ ] TK0 Design reviewed; name, static or shared library, light theme, order against the Rust step (TOOLKIT.md section 12)
+- [ ] TK1 Core: element tree, diff by id, layout, events, focus, theme tokens, headless rendering
+- [ ] TK2 The first elements, each with keyboard use, an accessibility role and golden images
+- [ ] TK3 The declarative C API (`kui_run`, view/update, `kui_post`, timers)
+- [ ] TK4 Calculator, then Calendar and Disks moved over
+- [ ] TK5 The system file chooser and root dialog; Notepad and Paint use them
+- [ ] TK6 Lua binding, `kui-lua`, samples, an app template
+- [ ] TK7 Every other app moved; `look` becomes kui's renderer only
+- [ ] TK8 API 1.0 frozen; the SDK (headers, libraries, `.kapp` packaging, docs, samples)
+- [ ] TK9 Accessibility service, high-contrast theme, text scaling
+- [ ] TK10 C#: NativeAOT on Kovalen's musl, then the `Kovalen.Kui` binding
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and
@@ -1554,7 +1579,7 @@ confirming.
 | K12 | The shell and the session manager live inside the kernel | design | **Decided (v0.2 audit): both move to user space, in v0.3** - the shell first, at the start of v0.3 once pipes (K2) and stop requests (K3) exist; the session manager after the security service (S4) can hold the password hashes. Until then: no new shell commands that reach kernel data except through the locked interfaces programs use. See "K12: the decision" below |
 | K13 | ~~Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c`~~ **Done (December 2026):** apps are installed from `NAME.kapp` into `/InstalledApps` on the kept-files partition and run only while their folder hashes to the list (`src/security/apps.c`; "After Stage F", items 2-6) | design | done |
 | K14 | ~~No per-program disk and network accounting~~ **Done:** every program counts the bytes through its file calls (`SYS_FILE_READ`/`WRITE` on files, not pipes) and its sockets (`SOCKET_SEND`/`RECV`); `process_details` gives them (four of its spare fields) to the program's own account or root only (`PROCESS_DETAIL_IO_HIDDEN` otherwise), and the Task Manager's Properties box shows "Files" and "Network". Counted at the system call, so it is what the program asked for, not disk blocks (the block cache is shared) | Task Manager | done |
-| K15 | Every app had its own controls; `user/look` is only a start of a toolkit | ROADMAP priority 5 | v0.3 |
+| K15 | Every app had its own controls; `user/look` is only a start of a toolkit. **Planned (December 2026):** the toolkit, docs/TOOLKIT.md and "The toolkit (TK0-TK10)" | ROADMAP priority 5 | v0.3 |
 | K16 | ~~Block devices have no reference count: `block_find`/`block_list` hand out bare pointers, safe only while the caller holds the storage lock or a claim~~ **Fixed in v0.2.1:** `block_get`/`block_get_all` take a reference, `block_put`/`block_put_all` give it back (`block_hold` adds one, `block_exists` checks a name); a partition's reference also counts on its disk. `block_unregister` takes the disk and its partitions off the list at once, then waits for the count to reach zero before the driver may free it; a partition removed by a rescan while referenced is freed by the last put. `storage_forget` unregisters outside the storage lock. Every caller converted (shell, storage, disk manager, USB disk, tests); KTESTs `block_unregister_waits_for_the_last_reference`, `block_rescan_defers_freeing_a_referenced_partition` | v0.2 audit (storage) | done (v0.2.1) |
 | K17 | ~~FAT12 and FAT16 are refused (small USB sticks, camera cards); only FAT32, exFAT and NTFS are read~~ **Done:** the FAT driver reads and writes FAT16 and FAT12 too. The type follows the cluster count alone (Microsoft's rule: under 4085 FAT12, under 65525 FAT16; the boot sector's text is ignored), except that a FAT32-shaped boot sector stays FAT32 as before; 16-bit and packed 12-bit FAT entries (one can straddle two FAT sectors), their end-of-chain and bad values, the fixed root directory (full is `-ENOSPC`), FAT16's clean bit, the free space counted from the FAT (no FSInfo); both FAT copies kept alike; `fsck`, the Disks check and labels work on them; formatting and resizing stay FAT32 only. Mounting rules unchanged (a FAT12/16 volume is never the system disk). KTESTs in `src/fs/fat1216_test.c` on a stick `mkfs.fat` made (checked after by `fsck.fat`), a hand-made FAT12 and the exact cluster-count limits; FAT12 and FAT16 seeds for the FAT fuzzer | v0.2 audit (storage) | done |
 | K18 | The xHCI transport itself (TRB rings, event lengths, port status changes) is not fuzzed: only the descriptors and the SCSI layer above it are. A malicious device controls the transfer lengths the controller reports | v0.2 audit (USB) | v0.3: a fake controller for the host harness |
