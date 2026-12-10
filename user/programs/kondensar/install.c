@@ -4,8 +4,12 @@
  * src/security/apps.h).
  *
  *   kondensar install FILE.kapp [--yes]       (the shell: install FILE.kapp)
+ *   kondensar install --path-file LIST [--expect NAME] [--progress] [--yes]
+ *                                             the same, for a window (below)
  *   kondensar uninstall NAME [--delete-data] [--yes]   (uninstall NAME)
  *   kondensar apps                            the installed apps  (apps)
+ *   kondensar apps check NAME                 every file of NAME that is not
+ *                                             as installed  (apps check NAME)
  *   kondensar pack FOLDER [FILE.kapp]         an app's folder -> NAME.kapp
  *
  * They live in Kondensar's program because a .kapp is an archive and
@@ -22,16 +26,9 @@
  * through twice for that, and a tar.gz unpacked twice. Made by `kondensar
  * pack FOLDER`, or by any zip tool: `cd FOLDER && zip -r ../NAME.kapp .`.
  *
- * WHAT A PACKAGE MAY HOLD (checked before anything is unpacked)
- *   - files and folders only: a link, a device, an encrypted entry, a
- *     compression method Kondensar lacks - refused;
- *   - names Kondensar's safety rules accept (nothing absolute, no "..",
- *     no drive letter, no '\'), no control characters, each name once,
- *     paths of at most 255 bytes, at most 8 folders deep;
- *   - at most KAPP_MAX_FILES entries and KAPP_MAX_BYTES of data, no entry
- *     unpacking to more than 1000 times its packed size (past 1 MiB);
- *   - app.conf at the top, valid (appconf.h), its program and icon files
- *     in the package.
+ * WHAT A PACKAGE MAY HOLD is checked before anything is unpacked
+ * (apppackage.h: kapp_check, shared with the install window), and no
+ * entry may unpack to more than 1000 times its packed size (past 1 MiB).
  * Then: every CRC checked, the name, version and size shown, the person
  * asked (--yes: no question, for scripts and tests), and as root:
  * SECURITY_APP_BEGIN (a hidden folder in /InstalledApps), the unpacking
@@ -39,25 +36,35 @@
  * SECURITY_APP_COMMIT (the kernel hashes every file into the list and
  * renames the folder into place in one step).
  *
+ * FOR A WINDOW (debt K228: Settings' install window, `settings
+ * --install-app`, runs this in a hidden shell, as `sudo` asks root's
+ * password there)
+ *   --path-file LIST  the package's path is the whole of the file LIST
+ *                     (its bytes, no newline added or taken): a path
+ *                     never goes through a shell line, so any name works
+ *                     - quotes, control characters. LIST must be a plain
+ *                     file that only its owner can write.
+ *   --expect NAME     refuse a package that is not the app NAME (the
+ *                     window showed NAME; the file may have changed since)
+ *   --progress        lines "Progress: checking|unpacking N%" and
+ *                     "Progress: installing" while it works
+ *
  * EXIT CODES: 0 done; 1 not done (the answer was no, or cancelled);
  * 2 a wrong command line; 3 not root; 4 no persistent partition; 5 the
  * package is refused; 6 it failed while installing (nothing changed);
- * 7 no such app.
+ * 7 no such app; 8 `apps check`: the app has changed.
  */
 #include "kovalen.h"
 #include "kondensar.h"
 #include "appconf.h"
 #include "security.h"
+#include "apppackage.h"
 #include "kapp.h"
-
-#define KAPP_MAX_FILES    4096
-#define KAPP_MAX_BYTES    (256ull << 20)
-#define KAPP_PATH_MAX     255
-#define KAPP_DEPTH_MAX    8
 
 enum {
     EXIT_DONE = 0, EXIT_NOT_DONE = 1, EXIT_BAD_USAGE = 2, EXIT_NOT_ROOT = 3,
     EXIT_NO_PARTITION = 4, EXIT_REFUSED = 5, EXIT_FAILED = 6, EXIT_NO_APP = 7,
+    EXIT_CHANGED = 8,
 };
 
 static const char *const no_partition_text =
@@ -75,9 +82,36 @@ static void on_interrupt(int signal, struct signal_info *info, struct signal_con
     interrupted = 1;
 }
 
+/* --progress: what is being done ("checking", "unpacking"), and the last
+ * percent said (a line only when it moved by 5 or more). */
+static const char *progress_stage;
+static int progress_said = -1;
+
+static void progress_line(const char *stage, int percent)
+{
+    if (progress_stage == NULL)
+        return;
+    if (percent < 0)
+        printf("Progress: %s\n", stage);
+    else
+        printf("Progress: %s %d%%\n", stage, percent);
+    progress_said = percent;
+}
+
 static bool on_progress(const struct kz_progress *p, void *user)
 {
-    (void)p; (void)user;
+    (void)user;
+    if (progress_stage != NULL) {
+        int percent = 0;
+        if (p->total_bytes > 0)
+            percent = (int)(p->done_bytes >= p->total_bytes ? 100
+                            : p->done_bytes * 100 / p->total_bytes);
+        else if (p->total_entries > 0)
+            percent = (int)(p->done_entries >= p->total_entries ? 100
+                            : p->done_entries * 100 / p->total_entries);
+        if (percent >= progress_said + 5 || (percent == 100 && progress_said != 100))
+            progress_line(progress_stage, percent);
+    }
     return !interrupted;
 }
 
@@ -118,165 +152,90 @@ static bool ask(const char *question)
     return line[0] == 'y' || line[0] == 'Y';
 }
 
-/* ------------------------------------------------------ checking a .kapp -- */
-
-int kapp_check(kz_archive *archive, struct appconf *conf, uint64_t *bytes_out,
-               size_t *files_out, char *why, size_t why_size)
+/* `path` as it may be printed: a control character (a path can hold any
+ * byte but '/' and NUL) becomes '?', so it can't move the cursor or
+ * colour the terminal. */
+static const char *shown(const char *path)
 {
-    if (kz_archive_format(archive) != KZ_FORMAT_ZIP) {
-        snprintf(why, why_size, "not a .kapp: a .kapp is a zip, this is a %s",
-                 kz_format_name(kz_archive_format(archive)));
-        return -1;
-    }
-    size_t count = kz_entry_count(archive);
-    if (count > KAPP_MAX_FILES) {
-        snprintf(why, why_size, "more than %d entries", KAPP_MAX_FILES);
-        return -1;
-    }
-    uint64_t bytes = 0;
-    size_t files = 0;
-    long conf_index = -1;
-    for (size_t i = 0; i < count; i++) {
-        const struct kz_entry *e = kz_entry_at(archive, i);
-        const char *name = e->name;
-        if (e->type != KZ_ENTRY_FILE && e->type != KZ_ENTRY_FOLDER) {
-            snprintf(why, why_size, "%s is a link or a special file: an app holds only files "
-                     "and folders", name);
-            return -1;
-        }
-        if (e->flags & (KZ_ENTRY_ENCRYPTED | KZ_ENTRY_UNSUPPORTED | KZ_ENTRY_UNSAFE)) {
-            snprintf(why, why_size, "%s is %s", name,
-                     (e->flags & KZ_ENTRY_UNSAFE) ? "an unsafe name (outside the app's folder)"
-                     : (e->flags & KZ_ENTRY_ENCRYPTED) ? "encrypted"
-                     : "packed in a way Kondensar can't read");
-            return -1;
-        }
-        char reason[96];
-        if (kz_check_name(name, reason, sizeof reason) != KZ_OK) {
-            snprintf(why, why_size, "%s: %s", name, reason);
-            return -1;
-        }
-        size_t length = strlen(name);
-        int depth = 1;
-        for (size_t k = 0; k < length; k++) {
-            unsigned char c = (unsigned char)name[k];
-            if (c < 0x20 || c == 0x7f || c == '\\') {
-                snprintf(why, why_size, "an entry's name holds a control character");
-                return -1;
-            }
-            depth += c == '/';
-        }
-        if (length == 0 || length > KAPP_PATH_MAX || depth > KAPP_DEPTH_MAX) {
-            snprintf(why, why_size, "%s: a name too long or too deep", name);
-            return -1;
-        }
-        for (size_t j = 0; j < i; j++)
-            if (strcmp(kz_entry_at(archive, j)->name, name) == 0) {
-                snprintf(why, why_size, "%s is in the package twice", name);
-                return -1;
-            }
-        if (e->type == KZ_ENTRY_FILE) {
-            files++;
-            bytes += e->size;
-            if (bytes > KAPP_MAX_BYTES) {
-                snprintf(why, why_size, "more than %llu MiB of files",
-                         (unsigned long long)(KAPP_MAX_BYTES >> 20));
-                return -1;
-            }
-            if (strcmp(name, "app.conf") == 0)
-                conf_index = (long)i;
-        }
-    }
-    if (conf_index < 0) {
-        snprintf(why, why_size, "no app.conf at the top of the package");
-        return -1;
-    }
-    static char text[APPCONF_MAX + 1];
-    size_t length = 0;
-    struct kz_result r;
-    if (kz_entry_at(archive, (size_t)conf_index)->size > APPCONF_MAX ||
-        kz_read_entry(archive, (size_t)conf_index, text, APPCONF_MAX, false, &length, &r) !=
-            KZ_OK) {
-        snprintf(why, why_size, "app.conf can't be read (or is over %d bytes)", APPCONF_MAX);
-        return -1;
-    }
-    if (appconf_parse(text, length, conf, why, why_size) < 0)
-        return -1;
-    long program = kz_find(archive, conf->program);
-    if (program < 0 || kz_entry_at(archive, (size_t)program)->type != KZ_ENTRY_FILE) {
-        snprintf(why, why_size, "its program %s is not in the package", conf->program);
-        return -1;
-    }
-    if (conf->icon[0] != '\0') {
-        long icon = kz_find(archive, conf->icon);
-        if (icon < 0 || kz_entry_at(archive, (size_t)icon)->type != KZ_ENTRY_FILE) {
-            snprintf(why, why_size, "its icon %s is not in the package", conf->icon);
-            return -1;
-        }
-    }
-    *bytes_out = bytes;
-    *files_out = files;
-    return 0;
+    /* Two buffers, used in turn: one printf may show two names. */
+    static char buffers[2][FILE_PATH_MAX];
+    static int turn;
+    char *out = buffers[turn];
+    turn ^= 1;
+    size_t i = 0;
+    for (; path[i] != '\0' && i + 1 < FILE_PATH_MAX; i++)
+        out[i] = (unsigned char)path[i] < 0x20 || path[i] == 0x7f ? '?' : path[i];
+    out[i] = '\0';
+    return out;
 }
 
-static void limits(struct kz_limits *l)
+/* --path-file LIST: the package's path is LIST's bytes, all of them. 0,
+ * or a message (exit EXIT_BAD_USAGE). */
+static int read_path_file(const char *list, char *out)
 {
-    kz_limits_default(l);
-    l->max_total_bytes = KAPP_MAX_BYTES;
-    l->max_entries = KAPP_MAX_FILES;
-}
-
-/* The installed version of NAME ("" if none). */
-static void installed_version(const char *name, char *out, size_t size)
-{
-    out[0] = '\0';
-    static struct security_app list[64];
-    long n = security_apps(list, 64);
-    for (long i = 0; i < n && i < 64; i++) {
-        if (strcmp(list[i].name, name) != 0)
-            continue;
-        char path[FILE_PATH_MAX];
-        snprintf(path, sizeof path, "%s/app.conf", list[i].path);
-        struct appconf conf;
-        if (kapp_read_conf(path, &conf, NULL, 0) == 0)
-            snprintf(out, size, "%s", conf.version);
+    struct file_info info;
+    int err = file_lstat(list, &info);
+    if (err < 0) {
+        printf("install: the path file %s: %s\n", shown(list), error_name(err));
+        return err;
     }
-}
-
-int kapp_read_conf(const char *path, struct appconf *conf, char *why, size_t why_size)
-{
-    static char text[APPCONF_MAX + 1];
-    int h = file_open(path, FILE_READ);
-    if (h < 0)
+    /* Whoever may write it decides what root installs: only its owner. */
+    if (info.type != FILE_TYPE_FILE || (info.mode & 022) != 0) {
+        printf("install: the path file %s must be a plain file only its owner can write\n",
+               shown(list));
+        return -EPERM;
+    }
+    int h = file_open(list, FILE_READ | FILE_NOFOLLOW);
+    if (h < 0) {
+        printf("install: the path file %s: %s\n", shown(list), error_name(h));
         return h;
-    long n = file_read(h, text, sizeof text);
+    }
+    long n = file_read(h, out, FILE_PATH_MAX);
     handle_close(h);
-    if (n < 0)
-        return (int)n;
-    if ((size_t)n > APPCONF_MAX)
-        return -EFBIG;
-    return appconf_parse(text, (size_t)n, conf, why, why_size) < 0 ? -EINVAL : 0;
+    if (n <= 0 || n >= FILE_PATH_MAX || memchr(out, '\0', (size_t)n) != NULL) {
+        printf("install: the path file %s holds no path (1-%d bytes, no NUL)\n", shown(list),
+               FILE_PATH_MAX - 1);
+        return -EINVAL;
+    }
+    out[n] = '\0';
+    return 0;
 }
 
 static int cmd_install(int argc, char **argv)
 {
-    const char *file = NULL;
-    bool yes = false;
+    static const char usage[] =
+        "Usage: install FILE.kapp [--yes]   (an app packed as one file)\n"
+        "       install --path-file LIST [--expect NAME] [--progress] [--yes]\n";
+    const char *file = NULL, *list = NULL, *expect = NULL;
+    bool yes = false, progress = false;
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--yes") == 0 || strcmp(argv[i], "-y") == 0)
+        if (strcmp(argv[i], "--yes") == 0 || strcmp(argv[i], "-y") == 0) {
             yes = true;
-        else if (argv[i][0] == '-' || file != NULL) {
-            printf("Usage: install FILE.kapp [--yes]\n");
+        } else if (strcmp(argv[i], "--progress") == 0) {
+            progress = true;
+        } else if (strcmp(argv[i], "--path-file") == 0 && i + 1 < argc && list == NULL) {
+            list = argv[++i];
+        } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc && expect == NULL) {
+            expect = argv[++i];
+        } else if (argv[i][0] == '-' || file != NULL) {
+            printf("%s", usage);
             return EXIT_BAD_USAGE;
-        } else
+        } else {
             file = argv[i];
+        }
     }
-    if (file == NULL) {
-        printf("Usage: install FILE.kapp [--yes]   (an app packed as one file)\n");
+    if ((file == NULL) == (list == NULL)) {
+        printf("%s", usage);
         return EXIT_BAD_USAGE;
     }
+    static char from_list[FILE_PATH_MAX];
+    if (list != NULL) {
+        if (read_path_file(list, from_list) < 0)
+            return EXIT_BAD_USAGE;
+        file = from_list;
+    }
     if (!am_root()) {
-        printf("install: only root installs apps (try: sudo install %s)\n", file);
+        printf("install: only root installs apps (try: sudo install %s)\n", shown(file));
         return EXIT_NOT_ROOT;
     }
     struct security_app none;
@@ -284,37 +243,44 @@ static int cmd_install(int argc, char **argv)
         printf("install: %s", no_partition_text);
         return EXIT_NO_PARTITION;
     }
+    if (progress)
+        progress_stage = "checking";
 
-    struct kz_open_options open_options;
-    kz_open_options_default(&open_options);
-    limits(&open_options.limits);
     kz_archive *archive;
-    struct kz_result r;
-    if (kz_open(file, &open_options, &archive, &r) != KZ_OK) {
-        printf("install: %s\n", r.message);
-        return r.status == KZ_ERR_NOT_FOUND || r.status == KZ_ERR_IO ? EXIT_FAILED : EXIT_REFUSED;
-    }
     struct appconf conf;
     uint64_t bytes = 0;
     size_t files = 0;
     char why[KZ_MESSAGE_MAX];
-    if (kapp_check(archive, &conf, &bytes, &files, why, sizeof why) < 0) {
-        printf("install: %s is refused: %s\n", file, why);
+    bool not_found;
+    if (kapp_open(file, &archive, &conf, &bytes, &files, why, sizeof why, &not_found) < 0) {
+        if (not_found)
+            printf("install: %s\n", why);
+        else
+            printf("install: %s is refused: %s\n", shown(file), why);
+        return not_found ? EXIT_FAILED : EXIT_REFUSED;
+    }
+    if (expect != NULL && strcmp(conf.name, expect) != 0) {
+        printf("install: %s is refused: it is the app %s now, not %s\n", shown(file), conf.name,
+               shown(expect));
         kz_close(archive);
         return EXIT_REFUSED;
     }
     struct kz_limits l;
-    limits(&l);
+    kapp_limits(&l);
     struct kz_callbacks callbacks = { .progress = on_progress, .report = on_report };
+    struct kz_result r;
+    progress_line("checking", 0);
     if (kz_test(archive, NULL, 0, &l, &callbacks, &r) != KZ_OK) {
-        printf("install: %s is refused: %s\n", file, r.message);
+        printf("install: %s is refused: %s\n", shown(file), r.message);
         kz_close(archive);
         return EXIT_REFUSED;
     }
+    if (progress_said != 100)
+        progress_line("checking", 100);
 
     char size[32], old[APPCONF_VERSION_MAX + 1];
     format_size(bytes, size, sizeof size);
-    installed_version(conf.name, old, sizeof old);
+    kapp_installed_version(conf.name, old, sizeof old);
     printf("App:     %s (%s)\nVersion: %s%s%s%s\nSize:    %s in %lu file%s\n", conf.title,
            conf.name, conf.version, old[0] ? " - replaces version " : "", old,
            old[0] ? " (an update: people's data stays)" : "", size, (unsigned long)files,
@@ -348,6 +314,9 @@ static int cmd_install(int argc, char **argv)
     o.keep_folders = true;
     o.limits = l;
     o.callbacks = callbacks;
+    if (progress)
+        progress_stage = "unpacking";
+    progress_line("unpacking", 0);
     int status = kz_extract(archive, staging, NULL, 0, &o, &r);
     kz_close(archive);
     if (status != KZ_OK || interrupted) {
@@ -356,6 +325,9 @@ static int cmd_install(int argc, char **argv)
                interrupted ? "cancelled" : r.message);
         return interrupted ? EXIT_NOT_DONE : EXIT_FAILED;
     }
+    if (progress_said != 100)
+        progress_line("unpacking", 100);
+    progress_line("installing", -1);
     err = security_app_commit(conf.name, staging, conf.program);
     if (err < 0) {
         printf("install: %s was not installed: %s%s\n", conf.name, error_name(err),
@@ -447,7 +419,7 @@ static int cmd_uninstall(int argc, char **argv)
         return EXIT_NOT_ROOT;
     }
     char version[APPCONF_VERSION_MAX + 1];
-    installed_version(name, version, sizeof version);
+    kapp_installed_version(name, version, sizeof version);
     printf("Uninstall %s%s%s. %s\n", name, version[0] ? " " : "", version,
            data ? "Everyone's data of it (~/AppData/" : "People's data (~/AppData/");
     printf("%s) %s.\n", name, data ? "is deleted too" : "is kept (--delete-data deletes it)");
@@ -470,8 +442,93 @@ static int cmd_uninstall(int argc, char **argv)
 
 /* ------------------------------------------------------------ apps, pack -- */
 
-static int cmd_apps(void)
+/* `apps check NAME` (debt K226): every file of the app that is not as
+ * installed - the kernel compares (security/apps.c, THE RECORD), this
+ * says it in words. Exit 0 as installed, 8 changed, 7 no such app. */
+static int cmd_apps_check(const char *name)
 {
+    static char text[SECURITY_APP_CHECK_MAX];
+    long n = security_app_check(name, text, sizeof text);
+    if (n == -ENOENT || n == -EINVAL) {
+        printf("apps check: no app called '%s' is installed ('apps' lists them)\n", name);
+        return EXIT_NO_APP;
+    }
+    if (n == -ENODEV) {
+        printf("apps check: no apps here: your files are not kept on this stick\n");
+        return EXIT_NO_APP;
+    }
+    if (n == -EFBIG) {
+        printf("apps check: %s's folder holds more files or bytes than an app may: it is\n"
+               "not as installed. Install it again, as root: install FILE.kapp\n", name);
+        return EXIT_CHANGED;
+    }
+    if (n < 0) {
+        printf("apps check: %s\n", error_name((int)n));
+        return EXIT_FAILED;
+    }
+    if (n == 0) {
+        printf("%s is exactly as it was installed: every file checked.\n", name);
+        return EXIT_DONE;
+    }
+    printf("%s has changed since it was installed (%ld difference%s):\n", name, n,
+           n == 1 ? "" : "s");
+    /* The kernel's kinds (abi/security.h, SECURITY_APP_CHECK) in words. */
+    static const struct { const char *kind, *words; } kinds[] = {
+        { "changed",    "changed:" },
+        { "missing",    "missing:" },
+        { "added",      "added:  " },
+        { "link",       "a link or special file (only files and folders may be there):" },
+        { "owner",      "not root's and read-only:" },
+        { "hardlink",   "a file with a second name (hard link):" },
+        { "deep",       "folders too deep below:" },
+        { "badname",    "a name no app may have, in:" },
+        { "unreadable", "can't be read:" },
+        { "unknown",    "something in it changed, but which file can't be told: the record "
+                        "of what was installed is missing or older than the install" },
+    };
+    long shown = 0;
+    for (char *line = text; *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end == NULL)
+            break;
+        *end = '\0';
+        char *tab = strchr(line, '\t');
+        if (tab != NULL) {
+            *tab = '\0';
+            const char *words = line;
+            for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++)
+                if (strcmp(kinds[k].kind, line) == 0)
+                    words = kinds[k].words;
+            if (strcmp(line, "unknown") == 0)
+                printf("  %s\n", words);
+            else
+                printf("  %s %s\n", words, strcmp(tab + 1, ".") == 0 ? "(the app's folder)"
+                                                                  : tab + 1);
+            shown++;
+        }
+        line = end + 1;
+    }
+    if (shown < n)
+        printf("  ... and %ld more\n", n - shown);
+    printf("It can't run like this. To fix it, install it again from its package, as root:\n"
+           "  install FILE.kapp   (the same or a newer version; people's data in ~/AppData "
+           "stays)\n");
+    return EXIT_CHANGED;
+}
+
+static int cmd_apps(int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[2], "check") == 0) {
+        if (argc != 4) {
+            printf("Usage: apps check NAME   (every file of the app that changed)\n");
+            return EXIT_BAD_USAGE;
+        }
+        return cmd_apps_check(argv[3]);
+    }
+    if (argc != 2) {
+        printf("Usage: apps [check NAME]\n");
+        return EXIT_BAD_USAGE;
+    }
     static struct security_app list[64];
     long n = security_apps(list, 64);
     if (n == -ENODEV) {
@@ -493,6 +550,8 @@ static int cmd_apps(void)
         int ok = security_check_exec(program);
         printf("%-20s %-10s %s%s\n", list[i].name, have ? conf.version : "?",
                have ? conf.title : "", ok == 0 ? "" : "  [changed: install it again]");
+        if (ok != 0)
+            printf("%-20s (what changed: apps check %s)\n", "", list[i].name);
     }
     return EXIT_DONE;
 }
@@ -554,6 +613,6 @@ int kapp_main(int argc, char **argv)
     if (strcmp(command, "uninstall") == 0)
         return cmd_uninstall(argc, argv);
     if (strcmp(command, "apps") == 0)
-        return cmd_apps();
+        return cmd_apps(argc, argv);
     return cmd_pack(argc, argv);
 }

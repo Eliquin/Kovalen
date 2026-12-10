@@ -992,6 +992,177 @@ const char *uninstall_result_text(enum uninstall_result r)
     return "It was not uninstalled.";
 }
 
+/*
+ * The install window (page_install.c) installs the way `install` does in
+ * the Terminal - `sudo install ...` in the hidden shell - but the
+ * package's path never goes into that line: it is written to a file of
+ * our own, whose name is ours too (letters, digits, / . _ - only), and
+ * the line names that file (`install --path-file`). So a path with a
+ * quote, a semicolon or a control character installs like any other,
+ * and nothing in it can be read by the shell as a command.
+ */
+
+static bool path_file_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '/' || c == '.' || c == '_' || c == '-';
+}
+
+bool install_command(const char *path_file, const char *name, bool root, char *out,
+                     size_t size)
+{
+    if (size > 0)
+        out[0] = '\0';
+    if (path_file == NULL || path_file[0] != '/' || name == NULL || !appconf_name_ok(name))
+        return false;
+    for (const char *p = path_file; *p != '\0'; p++)
+        if (!path_file_char(*p))
+            return false;
+    int n = snprintf(out, size, "%sinstall --path-file %s --expect %s --progress --yes",
+                     root ? "" : "sudo ", path_file, name);
+    if (n < 0 || (size_t)n >= size) {
+        if (size > 0)
+            out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool install_progress(const char *text, size_t length, char *stage, size_t stage_size,
+                      int *percent)
+{
+    static const char label[] = "Progress: ";
+    const size_t k = sizeof label - 1;
+    bool found = false;
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n')
+            end++;
+        /* Only a whole line counts (the last one may still be coming). */
+        if (end < length && end - start > k && memcmp(text + start, label, k) == 0) {
+            size_t from = start + k, word = from;
+            while (word < end && text[word] != ' ')
+                word++;
+            size_t n = word - from < stage_size - 1 ? word - from : stage_size - 1;
+            memcpy(stage, text + from, n);
+            stage[n] = '\0';
+            int value = -1;
+            if (word < end && text[word] == ' ') {
+                value = 0;
+                size_t i = word + 1;
+                while (i < end && text[i] >= '0' && text[i] <= '9' && value <= 100)
+                    value = value * 10 + (text[i++] - '0');
+                if (i == word + 1 || i >= end || text[i] != '%' || value > 100)
+                    value = -1;
+            }
+            *percent = value;
+            found = true;
+        }
+        start = end + 1;
+    }
+    return found;
+}
+
+/* After "install: " in line[0..n), cut to fit, into `out`. */
+static void after_prefix(const char *line, size_t n, size_t skip, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    size_t copy = n > skip ? n - skip : 0;
+    if (copy > size - 1)
+        copy = size - 1;
+    memcpy(out, line + skip, copy);
+    out[copy] = '\0';
+}
+
+enum install_result install_verdict(const char *text, size_t length, const char *name,
+                                    char *detail, size_t detail_size)
+{
+    enum install_result result = INSTALL_FAILED;
+    bool done = false, updated = false;
+    if (detail_size > 0)
+        detail[0] = '\0';
+    char ending[APPCONF_NAME_MAX + 48];
+    snprintf(ending, sizeof ending, ". Start it from the menu, or: run %s",
+             name != NULL ? name : "");
+    size_t ending_n = strlen(ending);
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n')
+            end++;
+        const char *line = text + start;
+        size_t n = end - start;
+        start = end + 1;
+        if (n == 0 || is_command_line(line, n))
+            continue;
+        if (n > ending_n && line[0] != ' ' &&
+            memcmp(line + n - ending_n, ending, ending_n) == 0) {
+            /* "TITLE VERSION installed. Start it ..." or "... updated. ..."
+             * (not the package's description, which is indented; the
+             * window also asks the kernel's list afterwards). */
+            done = true;
+            updated = n >= ending_n + 8 && memcmp(line + n - ending_n - 8, " updated", 8) == 0;
+        } else if (line_starts(line, n, "Wrong password")) {
+            result = INSTALL_WRONG_PASSWORD;
+        } else if (line_starts(line, n, "Too many wrong passwords")) {
+            result = INSTALL_TOO_MANY_TRIES;
+        } else if (line_starts(line, n, "install: Installing apps needs your files kept")) {
+            result = INSTALL_NO_PLACE;
+        } else if (line_starts(line, n, "install: only root")) {
+            result = INSTALL_NOT_ROOT;
+        } else if (line_starts(line, n, "install: ")) {
+            /* "install: FILE is refused: WHY" - the reason is what matters
+             * (the file's name the window shows already). */
+            bool refused = line_has(line, n, " is refused: ");
+            size_t skip = 9;
+            if (refused)
+                for (size_t i = 9; i + 13 <= n; i++)
+                    if (memcmp(line + i, " is refused: ", 13) == 0) {
+                        skip = i + 13;
+                        break;
+                    }
+            result = refused ? INSTALL_REFUSED : INSTALL_FAILED;
+            after_prefix(line, n, skip, detail, detail_size);
+        }
+    }
+    if (done)
+        return updated ? INSTALL_UPDATED : INSTALL_DONE;
+    return result;
+}
+
+const char *install_result_text(enum install_result r)
+{
+    switch (r) {
+    case INSTALL_DONE:           return "It was installed: start it from the menu.";
+    case INSTALL_UPDATED:        return "It was updated: start it from the menu. People's "
+                                        "data of it is kept.";
+    case INSTALL_WRONG_PASSWORD: return "That is not root's password; nothing was installed.";
+    case INSTALL_TOO_MANY_TRIES: return "Too many wrong passwords: wait a little, then try "
+                                        "again.";
+    case INSTALL_NO_PLACE:       return "Apps can't be installed here: your files are not kept "
+                                        "on this stick (Settings > Storage).";
+    case INSTALL_NOT_ROOT:       return "Only root may install apps.";
+    case INSTALL_REFUSED:        return "The package was refused; nothing was installed.";
+    case INSTALL_FAILED:         break;
+    }
+    return "It was not installed.";
+}
+
+void install_replaces_text(const char *old_version, const char *new_version, char *out,
+                           size_t size)
+{
+    if (old_version == NULL || old_version[0] == '\0')
+        snprintf(out, size, "Nothing: it is a new app.");
+    else if (new_version != NULL && strcmp(old_version, new_version) == 0)
+        snprintf(out, size, "The same version, %s, already installed: installed again. "
+                 "People's data of it is kept.", old_version);
+    else
+        snprintf(out, size, "Version %s, installed now. People's data of it is kept.",
+                 old_version);
+}
+
 static int compare_apps(const struct app_row *a, const struct app_row *b)
 {
     for (size_t i = 0;; i++) {

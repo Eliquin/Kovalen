@@ -67,7 +67,7 @@ static size_t table_count;
 static bool list_damaged;                      /* the list was refused     */
 static int cut_point;
 static char refused_name[APPS_NAME_MAX + 1];
-static char refused_why[160];
+static char refused_why[288];
 static void cache_drop(const char *name);
 
 void apps_test_cut(int point)
@@ -368,6 +368,38 @@ static void hex64(const uint8_t *bytes, char *out)
     out[128] = '\0';
 }
 
+/* A text that grows (the manifest kept as the app's record). `failed`:
+ * memory ran out, the text is incomplete (and is not kept). */
+struct text {
+    char  *data;
+    size_t length, capacity;
+    bool   failed;
+};
+
+static void text_add(struct text *t, const char *s, size_t n)
+{
+    if (t->failed)
+        return;
+    if (t->length + n + 1 > t->capacity) {
+        size_t capacity = t->capacity ? t->capacity : 4096;
+        while (t->length + n + 1 > capacity)
+            capacity *= 2;
+        char *bigger = kmalloc(capacity);
+        if (bigger == NULL) {
+            t->failed = true;
+            return;
+        }
+        if (t->length > 0)
+            memcpy(bigger, t->data, t->length);
+        kfree(t->data);
+        t->data = bigger;
+        t->capacity = capacity;
+    }
+    memcpy(t->data + t->length, s, n);
+    t->length += n;
+    t->data[t->length] = '\0';
+}
+
 /*
  * The manifest's hash of the app folder `root` (apps.h, THE MANIFEST).
  * `image`: the program's open file, and `program` its path inside the
@@ -376,10 +408,11 @@ static void hex64(const uint8_t *bytes, char *out)
  * (commit). Fills `why` on refusal. `walk_out` (a check): every item's
  * change stamp is taken at its first look, and the walk handed back
  * there (walk_free it) if all could be - for the verdict cache.
+ * `record` (commit): the manifest's text is added to it too (THE RECORD).
  */
 static int manifest_hash(const char *root, const char *program, struct vfs_file *image,
                          bool fix, uint8_t out[64], bool *has_program, char *why, size_t why_size,
-                         struct walk *walk_out)
+                         struct walk *walk_out, struct text *record)
 {
     struct walk w = { .root = root, .fix = fix, .program = program,
                       .stamped = walk_out != NULL && !fix };
@@ -405,6 +438,8 @@ static int manifest_hash(const char *root, const char *program, struct vfs_file 
     struct blake2b s;
     blake2b_init(&s);
     blake2b_update(&s, APPS_MANIFEST_HEADER "\n", sizeof APPS_MANIFEST_HEADER);
+    if (record != NULL)
+        text_add(record, APPS_MANIFEST_HEADER "\n", sizeof APPS_MANIFEST_HEADER);
     char *line = kmalloc(FILE_PATH_MAX + 200);
     char *path = kmalloc(FILE_PATH_MAX);
     if (err == 0 && (line == NULL || path == NULL))
@@ -446,6 +481,8 @@ static int manifest_hash(const char *root, const char *program, struct vfs_file 
                                   it->path);
         }
         blake2b_update(&s, line, n);
+        if (record != NULL)
+            text_add(record, line, n);
     }
     blake2b_final(&s, out);
     if (err < 0 && why != NULL) {
@@ -485,6 +522,122 @@ static long find(const struct app_entry *entries, size_t count, const char *name
         if (strcmp(entries[i].name, name) == 0)
             return (long)i;
     return -1;
+}
+
+/* ------------------------------------------------------- the records -- */
+
+/*
+ * THE RECORD (debt K226). The list keeps one hash per app, so a refusal
+ * can't say WHICH files changed: the hash rule stops at the first thing
+ * it can't accept, and a changed byte is only a different hash. So the
+ * manifest itself - its text, every path with its size and hash - is
+ * kept too, as APPS_RECORDS/NAME in the apps' folder (root's, read-only),
+ * written by apps_commit right after the list. It is NOT trusted for
+ * anything: `apps check` (apps_check_files) uses it only if its BLAKE2b
+ * is the list's hash for NAME, which makes it exactly the manifest that
+ * was installed - an old one (a power cut between the list and the
+ * record), a damaged or forged one is simply not used, and the check
+ * then says the record can't tell. The hash rule never reads it.
+ * Records of apps no longer on the list go at the next start (recover).
+ */
+
+/* apps_mutex held: "APPS_DIR/APPS_RECORDS" and, with `name`, "/NAME"
+ * (`suffix` after it, may be ""). */
+static int record_path(char *out, const char *name, const char *suffix)
+{
+    size_t n = name == NULL
+               ? (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s", apps_dir, APPS_RECORDS)
+               : (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s/%s%s", apps_dir, APPS_RECORDS,
+                                   name, suffix);
+    return n >= FILE_PATH_MAX ? -ENAMETOOLONG : 0;
+}
+
+/* apps_mutex held, as the kernel: keep `text` as NAME's record (written
+ * to NAME.new - an app's name has no '.' - then renamed over it). */
+static int keep_record(const char *name, const char *text, size_t length)
+{
+    char *dir = kmalloc(FILE_PATH_MAX), *path = kmalloc(FILE_PATH_MAX),
+         *fresh = kmalloc(FILE_PATH_MAX);
+    int err = dir && path && fresh ? 0 : -ENOMEM;
+    if (err == 0)
+        err = record_path(dir, NULL, "");
+    if (err == 0)
+        err = record_path(path, name, "");
+    if (err == 0)
+        err = record_path(fresh, name, ".new");
+    struct file_info info;
+    if (err == 0 && vfs_lstat(dir, &info) < 0) {
+        if ((err = vfs_mkdir(dir)) == 0 && (err = vfs_chown(dir, UID_ROOT, GID_ROOT)) == 0)
+            err = vfs_chmod(dir, 0755);
+    } else if (err == 0 && info.type != FILE_TYPE_DIR) {
+        err = -ENOTDIR;
+    }
+    struct vfs_file *file = NULL;
+    if (err == 0 && exists(fresh))
+        vfs_unlink(fresh);
+    if (err == 0)
+        err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW, &file);
+    if (err == 0) {
+        long n = vfs_write(file, text, length);
+        if (n >= 0 && (size_t)n != length)
+            n = -EIO;
+        vfs_close(file);
+        err = n < 0 ? (int)n : 0;
+        if (err == 0 && (err = vfs_chown(fresh, UID_ROOT, GID_ROOT)) == 0)
+            err = vfs_chmod(fresh, 0444);
+        if (err == 0 && exists(path))
+            err = vfs_unlink(path);
+        if (err == 0)
+            err = vfs_rename(fresh, path);
+        if (err < 0)
+            vfs_unlink(fresh);
+    }
+    if (err == 0)
+        err = vfs_sync_path(dir);
+    kfree(dir);
+    kfree(path);
+    kfree(fresh);
+    return err;
+}
+
+/* apps_mutex held, as the kernel: NAME's record goes. */
+static void drop_record(const char *name)
+{
+    char *path = kmalloc(FILE_PATH_MAX);
+    if (path != NULL && record_path(path, name, "") == 0 && exists(path))
+        vfs_unlink(path);
+    kfree(path);
+}
+
+/* apps_mutex held, as the kernel: records of apps not on the list (and
+ * a NAME.new a cut left) go. */
+static void prune_records(void)
+{
+    char *dir = kmalloc(FILE_PATH_MAX), *path = kmalloc(FILE_PATH_MAX);
+    struct file_entry *entry = kmalloc(sizeof *entry);
+    struct vfs_file *folder = NULL;
+    if (dir == NULL || path == NULL || entry == NULL || record_path(dir, NULL, "") < 0 ||
+        vfs_open(dir, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &folder) < 0) {
+        kfree(dir);
+        kfree(path);
+        kfree(entry);
+        return;
+    }
+    /* The names first, then the deleting (as recover does). */
+    enum { MAX_STALE = 16 };
+    char (*stale)[FILE_NAME_MAX] = kmalloc(MAX_STALE * FILE_NAME_MAX);
+    size_t count = 0;
+    while (stale != NULL && count < MAX_STALE && vfs_readdir(folder, entry) == 1)
+        if (find(table, table_count, entry->name) < 0)
+            strlcpy(stale[count++], entry->name, FILE_NAME_MAX);
+    vfs_close(folder);
+    for (size_t i = 0; i < count; i++)
+        if (join(path, dir, stale[i]) == 0)
+            delete_tree(path, 0);
+    kfree(stale);
+    kfree(dir);
+    kfree(path);
+    kfree(entry);
 }
 
 /* Is the store on the apps' file system? (Both on the encrypted homes.) */
@@ -641,6 +794,8 @@ void apps_load_store(void)
     }
     struct cred saved = cred_begin_system_work();
     recover();
+    if (!list_damaged)
+        prune_records();            /* (a damaged list: they wait for it) */
     cred_end_system_work(saved);
     mutex_unlock(&apps_mutex);
 }
@@ -949,7 +1104,7 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
         return -ENOMEM;
     struct app_entry e;
     char name[APPS_NAME_MAX + 1] = "";
-    char reason[160] = "";
+    char reason[288] = "";
     int err = 0;
     mutex_lock(&apps_mutex);
     const char *rest = apps_fs != NULL && image->fs == apps_fs ? inside(image->path) : NULL;
@@ -988,11 +1143,14 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
         struct walk walked = { .stamped = false };
         struct cred saved = cred_begin_system_work();
         int r = manifest_hash(root, e.program, image, false, digest, &has_program, detail,
-                              sizeof detail, &walked);
+                              sizeof detail, &walked, NULL);
         cred_end_system_work(saved);
         if (r < 0 || !has_program || memcmp(digest, e.hash, 64) != 0) {
+            /* `detail` is only the first difference the walk met:
+             * `apps check NAME` lists every one (apps_check_files). */
             ksnprintf(reason, sizeof reason, "%s has changed since it was installed%s%s: "
-                      "install it again", name, detail[0] ? ": " : "", detail);
+                      "install it again ('apps check %s' lists every change)", name,
+                      detail[0] ? ": " : "", detail, name);
             err = -EUNTRUSTED;
         } else if (walked.stamped) {
             /* Kept only if every stamp still holds now, after the hash:
@@ -1101,9 +1259,10 @@ int apps_commit(const char *name, const char *staging, const char *program)
     uint8_t digest[64];
     bool has_program = false;
     char why[128] = "";
+    struct text record = { NULL, 0, 0, false };
     if (err == 0)
         err = manifest_hash(staging, program, NULL, true, digest, &has_program, why, sizeof why,
-                            NULL);
+                            NULL, &record);
     if (err == 0 && !has_program) {
         ksnprintf(why, sizeof why, "its program %s is not there", program);
         err = -ENOENT;
@@ -1142,6 +1301,12 @@ int apps_commit(const char *name, const char *staging, const char *program)
         list_damaged = false;
         if (strcmp(refused_name, name) == 0)
             refused_name[0] = '\0';
+        /* The manifest just put on the list, kept for `apps check`. Not
+         * having it never stops the install (THE RECORD). */
+        int kept = record.failed ? -ENOMEM : keep_record(name, record.data, record.length);
+        if (kept < 0)
+            klog_warn("Apps: %s: the record of its files was not kept (%s): 'apps check' "
+                      "can't name what changes in it", name, error_name(kept));
         if (cut_point == 2) {
             err = -EINTR;
             goto out;
@@ -1160,6 +1325,7 @@ out:
     cred_end_system_work(saved);
     mutex_unlock(&apps_mutex);
     kfree(next);
+    kfree(record.data);
     if (err == 0) {
         char hex[129];
         hex64(digest, hex);
@@ -1230,8 +1396,10 @@ int apps_remove(const char *name)
             vfs_rename(aside, app);         /* not saved: not done either */
         }
     }
-    if (err == 0 && folder) {
+    if (err == 0 && folder)
         delete_tree(aside, 0);
+    if (err == 0) {
+        drop_record(name);
         vfs_sync_path(apps_dir);
     }
     cred_end_system_work(saved);
@@ -1259,4 +1427,398 @@ long apps_list(struct security_app *out, size_t max)
     }
     mutex_unlock(&apps_mutex);
     return total;
+}
+
+/* ------------------------------------------- apps check: every change -- */
+
+/*
+ * apps_check_files (SECURITY_APP_CHECK, `apps check NAME`; debt K226):
+ * the app's folder as it is now against its record (THE RECORD, above),
+ * every difference a line. The folder is read leniently: where the hash
+ * rule stops at the first thing it can't accept, this goes on and names
+ * each one, by the same rules (walk_dir's) - a link or special file, a
+ * file or folder that is not root's and read-only, a second name (hard
+ * link), a name that can't be in an app, folders too deep, a file that
+ * can't be read. Then files and folders are compared with the record by
+ * path: changed (other bytes or another size, or a folder where a file
+ * was), missing, added. As the kernel: the folder may have been made
+ * unreadable. Nothing is changed, and no verdict is cached.
+ */
+
+/* One file or folder found in the app's folder now. */
+struct found {
+    char    *path;                  /* relative to the app's folder          */
+    char     kind;                  /* 'd', 'f', or 'x' (a link, a device)   */
+    bool     not_root, linked, deep, unreadable;
+    uint64_t size;
+    uint8_t  digest[64];            /* 'f': of its bytes now                 */
+};
+
+struct scan {
+    const char   *root;
+    struct found *items;
+    size_t        count, capacity;
+    uint64_t      bytes;
+    bool          bad_names;        /* names no manifest can hold were met  */
+    char         *out;              /* the lines (NUL-terminated)           */
+    size_t        size, used;
+    bool          full;             /* a line didn't fit: no more are added */
+    long          lines;
+};
+
+/* One line "KIND<TAB>PATH\n" of the answer: counted even when it doesn't
+ * fit, and the text keeps only whole lines. */
+static void scan_say(struct scan *s, const char *kind, const char *path)
+{
+    s->lines++;
+    size_t need = strlen(kind) + 1 + strlen(path) + 1;
+    if (s->full || s->used + need + 1 > s->size) {
+        s->full = true;
+        return;
+    }
+    ksnprintf(s->out + s->used, s->size - s->used, "%s\t%s\n", kind, path);
+    s->used += need;
+}
+
+static int scan_add(struct scan *s, const char *rel, char kind, uint64_t size)
+{
+    if (s->count == APPS_FILES_MAX)
+        return -EFBIG;
+    if (s->count == s->capacity) {
+        size_t capacity = s->capacity ? s->capacity * 2 : 32;
+        struct found *bigger = kmalloc(capacity * sizeof *bigger);
+        if (bigger == NULL)
+            return -ENOMEM;
+        if (s->count > 0)
+            memcpy(bigger, s->items, s->count * sizeof *bigger);
+        kfree(s->items);
+        s->items = bigger;
+        s->capacity = capacity;
+    }
+    size_t n = strlen(rel) + 1;
+    char *copy = kmalloc(n);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, rel, n);
+    struct found *f = &s->items[s->count++];
+    memset(f, 0, sizeof *f);
+    f->path = copy;
+    f->kind = kind;
+    f->size = size;
+    return 0;
+}
+
+/* Everything below s->root/rel ("" for the folder itself). */
+static int scan_dir(struct scan *s, const char *rel, int depth)
+{
+    char *dir_path = kmalloc(FILE_PATH_MAX);
+    char *child_rel = kmalloc(FILE_PATH_MAX);
+    char *child_abs = kmalloc(FILE_PATH_MAX);
+    struct file_entry *entry = kmalloc(sizeof *entry);
+    struct vfs_file *dir = NULL;
+    int err = dir_path && child_rel && child_abs && entry ? 0 : -ENOMEM;
+    if (err == 0)
+        err = rel[0] ? join(dir_path, s->root, rel)
+                     : (strlcpy(dir_path, s->root, FILE_PATH_MAX), 0);
+    if (err == 0)
+        err = vfs_open(dir_path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
+    while (err == 0) {
+        int r = vfs_readdir(dir, entry);
+        if (r <= 0) {
+            err = r;
+            break;
+        }
+        size_t length = strlen(entry->name);
+        size_t n = 0;
+        if (apps_part_ok(entry->name, length))
+            n = rel[0] ? (size_t)ksnprintf(child_rel, FILE_PATH_MAX, "%s/%s", rel, entry->name)
+                       : strlcpy(child_rel, entry->name, FILE_PATH_MAX);
+        if (n == 0 || n > APPS_ENTRY_PATH_MAX || join(child_abs, s->root, child_rel) < 0) {
+            /* Not a name a manifest can hold: said with its folder. */
+            s->bad_names = true;
+            scan_say(s, "badname", rel[0] ? rel : ".");
+            continue;
+        }
+        struct file_info info;
+        if ((err = vfs_lstat(child_abs, &info)) < 0)
+            break;
+        bool folder = info.type == FILE_TYPE_DIR;
+        char kind = folder ? 'd' : info.type == FILE_TYPE_FILE ? 'f' : 'x';
+        if ((err = scan_add(s, child_rel, kind, kind == 'f' ? info.size : 0)) < 0)
+            break;
+        struct found *f = &s->items[s->count - 1];
+        f->not_root = kind != 'x' && (info.uid != UID_ROOT || (info.mode & 022) != 0);
+        f->linked = kind == 'f' && info.links > 1;
+        if (kind == 'f') {
+            s->bytes += info.size;
+            if (s->bytes > APPS_BYTES_MAX) {
+                err = -EFBIG;
+                break;
+            }
+        }
+        if (folder && depth + 1 >= APPS_DEPTH_MAX)
+            f->deep = true;             /* (the hash rule refuses it there) */
+        else if (folder && (err = scan_dir(s, child_rel, depth + 1)) < 0)
+            break;
+    }
+    if (dir != NULL)
+        vfs_close(dir);
+    kfree(dir_path);
+    kfree(child_rel);
+    kfree(child_abs);
+    kfree(entry);
+    return err;
+}
+
+/* By path, in byte order (as the manifest): sort_items' shell sort. */
+static void sort_found(struct found *items, size_t n)
+{
+    static const size_t gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+    for (size_t g = 0; g < sizeof gaps / sizeof gaps[0]; g++) {
+        size_t gap = gaps[g];
+        for (size_t i = gap; i < n; i++) {
+            struct found t = items[i];
+            size_t j = i;
+            for (; j >= gap && strcmp(items[j - gap].path, t.path) > 0; j -= gap)
+                items[j] = items[j - gap];
+            items[j] = t;
+        }
+    }
+}
+
+/* One line of a record: 'd' or 'f', its path (`path_n` bytes, not
+ * terminated), and a file's size and hash (APPS_HASH_HEX digits). False
+ * at the end, or at a line that is not one (a record whose hash is the
+ * list's never has one). */
+struct record_line {
+    char        kind;
+    const char *path, *hex;
+    size_t      path_n;
+    uint64_t    size;
+};
+
+static bool record_next(const char **at, const char *end, struct record_line *out)
+{
+    const char *p = *at;
+    const char *eol = p;
+    while (eol < end && *eol != '\n')
+        eol++;
+    if (eol >= end || eol - p < 3 || p[1] != '\t')
+        return false;
+    *at = eol + 1;
+    out->kind = p[0];
+    if (p[0] == 'd') {
+        out->path = p + 2;
+        out->path_n = (size_t)(eol - p - 2);
+        return true;
+    }
+    if (p[0] != 'f')
+        return false;
+    const char *q = p + 2;
+    uint64_t size = 0;
+    while (q < eol && *q >= '0' && *q <= '9')
+        size = size * 10 + (uint64_t)(*q++ - '0');
+    if (eol - q < 1 + APPS_HASH_HEX + 2 || q[0] != '\t' || q[1 + APPS_HASH_HEX] != '\t')
+        return false;
+    out->size = size;
+    out->hex = q + 1;
+    out->path = q + 2 + APPS_HASH_HEX;
+    out->path_n = (size_t)(eol - out->path);
+    return true;
+}
+
+/* A found path against a record's, in byte order. */
+static int path_compare(const char *a, const char *b, size_t b_n)
+{
+    size_t a_n = strlen(a);
+    int c = memcmp(a, b, a_n < b_n ? a_n : b_n);
+    if (c != 0)
+        return c;
+    return a_n < b_n ? -1 : a_n > b_n ? 1 : 0;
+}
+
+/* What is wrong with a found item whatever the record says. */
+static void scan_say_problems(struct scan *s, const struct found *f)
+{
+    if (f->kind == 'x')
+        scan_say(s, "link", f->path);
+    if (f->not_root)
+        scan_say(s, "owner", f->path);
+    if (f->linked)
+        scan_say(s, "hardlink", f->path);
+    if (f->deep)
+        scan_say(s, "deep", f->path);
+    if (f->unreadable)
+        scan_say(s, "unreadable", f->path);
+}
+
+/* The record against what was found: every path of either, once. */
+static void compare_record(struct scan *s, const char *text, size_t length, char *path)
+{
+    const char *at = text + sizeof APPS_MANIFEST_HEADER;    /* past "...1\n" */
+    const char *end = text + length;
+    struct record_line r;
+    bool more = record_next(&at, end, &r);
+    size_t i = 0;
+    while (i < s->count || more) {
+        const struct found *f = i < s->count ? &s->items[i] : NULL;
+        int c = f == NULL ? 1 : !more ? -1 : path_compare(f->path, r.path, r.path_n);
+        if (c > 0) {
+            size_t n = r.path_n < FILE_PATH_MAX - 1 ? r.path_n : FILE_PATH_MAX - 1;
+            memcpy(path, r.path, n);
+            path[n] = '\0';
+            scan_say(s, "missing", path);
+            more = record_next(&at, end, &r);
+            continue;
+        }
+        if (c < 0) {
+            if (f->kind != 'x')         /* (a link: said as one, below) */
+                scan_say(s, "added", f->path);
+        } else {
+            bool changed = f->kind != 'x' && f->kind != r.kind;
+            if (!changed && f->kind == 'f' && !f->unreadable) {
+                char hex[129];
+                hex64(f->digest, hex);
+                changed = f->size != r.size || memcmp(hex, r.hex, APPS_HASH_HEX) != 0;
+            }
+            if (changed)
+                scan_say(s, "changed", f->path);
+            more = record_next(&at, end, &r);
+        }
+        scan_say_problems(s, f);
+        i++;
+    }
+}
+
+long apps_check_files(const char *name, char *out, size_t size)
+{
+    if (!apps_name_ok(name))
+        return -EINVAL;
+    char *root = kmalloc(FILE_PATH_MAX), *record_at = kmalloc(FILE_PATH_MAX);
+    char *path = kmalloc(FILE_PATH_MAX), *line = kmalloc(FILE_PATH_MAX + 200);
+    if (root == NULL || record_at == NULL || path == NULL || line == NULL) {
+        kfree(root);
+        kfree(record_at);
+        kfree(path);
+        kfree(line);
+        return -ENOMEM;
+    }
+    struct app_entry e;
+    memset(&e, 0, sizeof e);
+    mutex_lock(&apps_mutex);
+    long at = apps_fs != NULL ? find(table, table_count, name) : -1;
+    int err = apps_fs == NULL ? -ENODEV : at < 0 ? -ENOENT : 0;
+    if (err == 0) {
+        e = table[at];
+        err = join(root, apps_dir, name);
+        if (err == 0)
+            err = record_path(record_at, name, "");
+    }
+    mutex_unlock(&apps_mutex);
+
+    struct scan s = { .root = root, .out = out, .size = size };
+    if (size > 0)
+        out[0] = '\0';
+    struct cred saved = cred_begin_system_work();
+    bool folder = false;
+    if (err == 0) {
+        struct file_info info;
+        int r = vfs_lstat(root, &info);
+        if (r == 0 && info.type == FILE_TYPE_DIR) {
+            folder = true;
+            if (info.uid != UID_ROOT || (info.mode & 022) != 0)
+                scan_say(&s, "owner", ".");
+        } else if (r == 0) {
+            scan_say(&s, "link", ".");      /* not a folder at all */
+        } else if (r == -ENOENT) {
+            scan_say(&s, "missing", ".");
+        } else {
+            err = r;
+        }
+    }
+    if (err == 0 && folder)
+        err = scan_dir(&s, "", 0);
+    if (err == 0)
+        sort_found(s.items, s.count);
+
+    /* Every file's bytes now, and the manifest they make - the list's
+     * own, when nothing a manifest can't hold is there. */
+    bool clean = folder && !s.bad_names;
+    struct blake2b now;
+    blake2b_init(&now);
+    blake2b_update(&now, APPS_MANIFEST_HEADER "\n", sizeof APPS_MANIFEST_HEADER);
+    for (size_t i = 0; err == 0 && i < s.count; i++) {
+        struct found *f = &s.items[i];
+        size_t n = 0;
+        if (f->kind == 'd') {
+            n = (size_t)ksnprintf(line, FILE_PATH_MAX + 200, "d\t%s\n", f->path);
+        } else if (f->kind == 'f') {
+            struct vfs_file *file = NULL;
+            struct file_info info;
+            int r = join(path, root, f->path);
+            if (r == 0)
+                r = vfs_open(path, FILE_READ | FILE_NOFOLLOW, &file);
+            if (r == 0) {
+                r = vfs_fstat(file, &info);
+                if (r == 0) {
+                    f->size = info.size;
+                    r = hash_open_file(file, info.size, f->digest);
+                }
+                vfs_close(file);
+            }
+            if (r == -ENOMEM) {
+                err = r;
+                break;
+            }
+            f->unreadable = r < 0;
+            clean = clean && r == 0;
+            char hex[129];
+            hex64(f->digest, hex);
+            n = (size_t)ksnprintf(line, FILE_PATH_MAX + 200, "f\t%lu\t%s\t%s\n", f->size, hex,
+                                  f->path);
+        } else {
+            clean = false;
+        }
+        blake2b_update(&now, line, n);
+    }
+    uint8_t digest[64];
+    blake2b_final(&now, digest);
+    bool same = err == 0 && clean && memcmp(digest, e.hash, 64) == 0;
+
+    /* The record - used only if it is the very manifest on the list. */
+    void *data = NULL;
+    size_t length = 0;
+    bool have_record = false;
+    if (err == 0 && vfs_read_whole(record_at, 4u << 20, &data, &length) == 0) {
+        struct blake2b b;
+        uint8_t kept[64];
+        blake2b_init(&b);
+        blake2b_update(&b, data, length);
+        blake2b_final(&b, kept);
+        have_record = memcmp(kept, e.hash, 64) == 0 && length >= sizeof APPS_MANIFEST_HEADER &&
+                      memcmp(data, APPS_MANIFEST_HEADER "\n", sizeof APPS_MANIFEST_HEADER) == 0;
+    }
+    cred_end_system_work(saved);
+
+    if (err == 0 && have_record) {
+        compare_record(&s, data, length, path);
+    } else if (err == 0) {
+        for (size_t i = 0; i < s.count; i++)
+            scan_say_problems(&s, &s.items[i]);
+        /* Without its record only "the same or not" can be told (of a
+         * folder that is there: one that isn't was said above). */
+        if (!same && folder)
+            scan_say(&s, "unknown", ".");
+    }
+    long lines = err == 0 ? s.lines : err;
+
+    kfree(data);
+    for (size_t i = 0; i < s.count; i++)
+        kfree(s.items[i].path);
+    kfree(s.items);
+    kfree(root);
+    kfree(record_at);
+    kfree(path);
+    kfree(line);
+    return lines;
 }

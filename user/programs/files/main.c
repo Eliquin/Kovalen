@@ -1260,16 +1260,17 @@ static void kondensar_extract(bool here)
                     path_name(path));
 }
 
-/* "Install" on a NAME.kapp: a Terminal window that runs `sudo install
- * "PATH"` - the shell shows the package, asks to go on and asks root's
- * password itself, in the open (Files never sees the password). */
+/* "Install" on a NAME.kapp: the install window (`settings --install-app
+ * PATH`, settings/page_install.c) - the path as an argument, never in a
+ * shell line, so any name works. It shows the package and asks root's
+ * password itself (Files never sees the password). */
 static void install_app(void)
 {
     char path[FILE_PATH_MAX];
     if (!primary_path(path))
         return;
-    if (launch_with("terminal", "--install", path, "Terminal") && !wm_standalone())
-        set_status("Installing in a Terminal window: it asks root's password.", false);
+    if (launch_with("settings", "--install-app", path, path_name(path)) && !wm_standalone())
+        set_status("Opening the install window.", false);
 }
 
 /* "Compress...": the Kondensar window, its Create page filled in with

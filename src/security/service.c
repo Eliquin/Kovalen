@@ -636,6 +636,26 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         kfree(list);
         return err < 0 ? err : total;
     }
+    case SECURITY_APP_CHECK: {
+        /* Anyone: what it reads (names, sizes, hashes of root's
+         * read-only files) anyone may read, and starting the app would
+         * hash as much. */
+        char name[APPS_NAME_MAX + 2];
+        long n = copy_string_from_user(name, (const char *)a, sizeof name);
+        if (n < 0)
+            return n == -ENAMETOOLONG ? -EINVAL : n;
+        size_t size = c > SECURITY_APP_CHECK_MAX ? SECURITY_APP_CHECK_MAX : (size_t)c;
+        if (size > 0 && !user_range_ok(b, size))
+            return -EFAULT;
+        char *text = kmalloc(size > 0 ? size : 1);
+        if (text == NULL)
+            return -ENOMEM;
+        long lines = apps_check_files(name, text, size);
+        if (lines >= 0 && size > 0 && copy_to_user((void *)b, text, strlen(text) + 1) < 0)
+            lines = -EFAULT;
+        kfree(text);
+        return lines;
+    }
     case SECURITY_SERVICE_WAIT:
         return security_service_wait((struct security_request *)a, b);
     case SECURITY_SERVICE_DONE:

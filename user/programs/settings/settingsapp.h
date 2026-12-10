@@ -31,6 +31,8 @@
  *                  shell can do: passwords, accounts, the keyboard layout,
  *                  the kernel's version, uninstalling apps
  *   page_*.c       one file per category
+ *   page_install.c not a category: the install window of its own,
+ *                  `settings --install-app FILE.kapp` (Files' Install)
  *
  * THE CONTROL LIST (immediate mode)
  * Pages don't keep widget objects. Each time a page is drawn, every
@@ -304,6 +306,51 @@ enum uninstall_result uninstall_verdict(const char *text, size_t length, const c
 /* The result in words, for the sheet. */
 const char *uninstall_result_text(enum uninstall_result r);
 
+/* ---- installing an app (page_install.c; debt K228) ---- */
+
+/* The shell command that installs the package whose path is in the file
+ * `path_file` (`install --path-file`, so the package's own path never
+ * goes into a shell line): "install --path-file F --expect NAME
+ * --progress --yes", "sudo " in front when not root. False (and "") if
+ * `path_file` is not absolute or holds anything but A-Z a-z 0-9 / . _ -,
+ * or `name` is not an app's name, or it doesn't fit. */
+bool install_command(const char *path_file, const char *name, bool root, char *out,
+                     size_t size);
+/* The last whole "Progress: STAGE [N%]" line the installer printed:
+ * true, its stage ("checking", "unpacking", "installing") and percent
+ * (-1 when none is given). False if there is none yet. */
+bool install_progress(const char *text, size_t length, char *stage, size_t stage_size,
+                      int *percent);
+/* How it went, from everything the shell printed. */
+enum install_result {
+    INSTALL_DONE,               /* "TITLE VERSION installed. Start it ..." */
+    INSTALL_UPDATED,            /* "... updated. Start it ..."            */
+    INSTALL_WRONG_PASSWORD,     /* sudo: "Wrong password."                */
+    INSTALL_TOO_MANY_TRIES,     /* sudo: "Too many wrong passwords. ..."  */
+    INSTALL_NO_PLACE,           /* files not kept on the stick            */
+    INSTALL_NOT_ROOT,           /* "install: only root ..."               */
+    INSTALL_REFUSED,            /* "install: FILE is refused: WHY"        */
+    INSTALL_FAILED,             /* anything else                          */
+};
+/* `detail` (may be 0 bytes): the installer's own reason when it gave one
+ * (REFUSED: the WHY; FAILED: its message). */
+enum install_result install_verdict(const char *text, size_t length, const char *name,
+                                    char *detail, size_t detail_size);
+const char *install_result_text(enum install_result r);
+/* What installing replaces, in words: nothing (a new app), the same
+ * version again, or the version installed now. */
+void install_replaces_text(const char *old_version, const char *new_version, char *out,
+                           size_t size);
+
+/* `settings --install-app FILE` (page_install.c): the install window -
+ * the package's name, version, title, description and size, what it
+ * replaces, root's password (unless root), then the progress and the
+ * result. With --no-window: the same command, path file, hidden shell
+ * and reading of its answer, printing the window's message (root only,
+ * for the kernel tests). Exit 0 installed, 1 not, 2 usage, 3 not root,
+ * 4 no apps here, 5 the package refused. */
+int install_app_main(int argc, char **argv);
+
 /* `settings --uninstall-app NAME [--delete-data]` (page_apps.c): what
  * the Apps page's Uninstall does - the same command, the same hidden
  * shell, the same reading of its answer - without a window, for the
@@ -358,6 +405,13 @@ int  shell_handle(void);
 void shell_poll(void);
 /* When shell_poll must be called at the latest (UINT64_MAX: idle). */
 uint64_t shell_deadline(void);
+/* For a long job (installing an app): instead of the usual time limit,
+ * give up only after `idle_ms` without a word from the shell. Call right
+ * after shell_run. */
+void shell_patience(uint64_t idle_ms);
+/* What the shell has printed so far (cleaned), while the job runs: for
+ * a job whose output is no secret (the installer's progress lines). */
+const char *shell_text_so_far(size_t *length);
 
 /* ----------------------------------------------------------- widgets.c -- */
 
