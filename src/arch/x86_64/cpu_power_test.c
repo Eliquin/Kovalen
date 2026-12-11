@@ -427,7 +427,8 @@ KTEST(cpupm_profile_system_call_takes_only_profiles)
     KCHECK_EQ(sys_power_policy(POWER_POLICY_CPU_PROFILE, 1, 1, 0, 0), -EINVAL);
     KCHECK_EQ(sys_power_policy(POWER_POLICY_SAVER_ON_BATTERY, 2, 0, 0, 0), -EINVAL);
     KCHECK_EQ(sys_power_policy(POWER_POLICY_SAVER_ON_BATTERY, 1, 0, 0, 1), -EINVAL);
-    KCHECK_EQ(sys_power_policy(5, 0, 0, 0, 0), -EINVAL);
+    KCHECK_EQ(sys_power_policy(POWER_POLICY_BACKLIGHT, 101, 0, 0, 0), -EINVAL);
+    KCHECK_EQ(sys_power_policy(6, 0, 0, 0, 0), -EINVAL);
     /* A real change, seen in HWINFO_POWER, then back. */
     struct hwinfo_power *p = kzalloc(sizeof *p);
     KCHECK(p != NULL);

@@ -1,25 +1,30 @@
 # Kovalen
 
-A tiny 64-bit operating system kernel, written in C (plus a little assembly)
+A small 64-bit operating system, written in C (plus a little assembly)
 **for learning**. Every file is heavily commented to explain not just *what*
 the code does, but *why*.
 
-It only targets one machine: a virtual PC (VMware or QEMU). No real hardware
-support, no 30 million lines of drivers - just the basics, so you can
-understand all of it.
+It runs in virtual machines (QEMU, VMware) and on one real laptop, a Lenovo
+Legion 5 15IMH6: started from a USB stick with Secure Boot on, it shows a
+desktop, joins Wi-Fi on the Intel AX201, plays sound, sets the screen's
+brightness and reads (never writes) the Windows disk. It does not try to
+support every PC - only enough to understand all of it.
 
-> **Status: complete (v0.1 alpha, December 2026).** Kovalen did what it
-> was built for: learning how an operating system works by writing every
-> part of one. It is no longer being developed. The code stays here as a
-> finished, working whole - read it, run it, fork it and build on it.
-> See [Where it ended](#where-it-ended) for what it became and what it
-> never got.
+> **Status: in development (v0.3, December 2026).** Each build is named
+> after its place in the history (*Helium-633*, for example, is the 633rd
+> commit) and shows that name and its commit on the login and lock
+> screens.
+> [PLAN.md](PLAN.md) says what comes next and what is still owed.
 
-![Kovalen starting](boot-screen.png)
+![Kovalen starting: the kernel's log and progress bar](boot-screen.png)
 
-![The Kovalen shell](screenshot.png)
+![The login screen, with the build's name and commit](login.png)
 
-![The Kovalen desktop: the Pantheon panel, the open-apps list and windows](desktop.png)
+![The desktop: Files, Notepad and a terminal](desktop.png)
+
+![The terminal: the hw and uptime commands](terminal.png)
+
+![The Task Manager over the desktop](taskmgr.png)
 
 ## What it can do
 
@@ -2034,7 +2039,8 @@ For the whole map - every part a complete operating system needs, and
 which of them Kovalen has, partly has or still lacks - see
 [THE_BIG_PICTURE.md](THE_BIG_PICTURE.md).
 
-Kovalen reached **v0.1 alpha** and is still growing; [PLAN.md](PLAN.md)
+Kovalen reached **v0.1 alpha** in early December 2026 and kept growing
+into v0.3; [PLAN.md](PLAN.md)
 says how - which layer each part belongs to (kernel core, drivers,
 system services, system apps, user apps), the stages after the alpha
 (v0.2 foundations and security first), the kernel debt still owed and
@@ -2045,21 +2051,25 @@ disk that keeps them across restarts. On the way it got more than planned:
 multiple processors, crash reports that explain themselves, settings,
 accounts and file permissions, and a clipboard shared by every program.
 
-In numbers: about 44,000 lines in the kernel and 52,000 in the programs
-and their libraries (both counting the many comments), 25 programs, 198
-kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
-with 1 and 4 processors), and a boot test on 42 virtual machines with
-missing or unusual hardware (among them laptop-like ones: no PIT, no
-PS/2, only USB input, NVMe and USB disks).
+In numbers (December 2026): about 152,000 lines in the kernel (without
+ACPICA) plus 52,000 lines of its tests, and 214,000 in the programs and
+their libraries - all counting the many comments; about 70 programs and
+services; 916 kernel tests run in several machine setups (BIOS, UEFI, a
+modern CPU, 1 to 4 processors, the IOMMU on), end-to-end tests of the boot
+stick, Secure Boot, recovery and the services, and a boot test on 46
+virtual machines with missing or unusual hardware.
 
-**What it never got** - each a big project of its own, and the reason
-Kovalen stays a learning system rather than one to use every day:
-IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS, recording sound (and
-HDMI audio), real-hardware graphics drivers, POSIX
-compatibility (so no existing Linux or Unix programs run on it), a
-shared widget toolkit and a terminal window on the desktop. (Demand
-paging, copy-on-write and a page cache came later, in v0.3 Foundation:
-reading order 164.)
+Since the alpha it got what the alpha listed as missing: a terminal window
+on the desktop, POSIX programs through a musl C library (Lua, SQLite,
+TinyCC, FFmpeg run unchanged), demand paging, copy-on-write and a page
+cache (reading order 164), Wi-Fi on the Legion's card, apps installed from
+packages (the Video Player lives in its own repository, Kovalen-apps), and
+the laptop's own battery, sensors, lid and backlight.
+
+**What it still lacks** - each a big project of its own: IPv6, TLS (so no
+https), WPA3, USB hubs, writing to NTFS, recording sound (and HDMI audio),
+real graphics drivers (the screen is the firmware's framebuffer), fork and
+exec (by design), and a shared widget toolkit.
 [ROADMAP.md](ROADMAP.md) lists what was done and what was left open.
 
 **Reading it.** The [reading order](#reading-order) above goes from the

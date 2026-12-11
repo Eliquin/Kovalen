@@ -1422,7 +1422,8 @@ static void test_links(void)
  * looked at (the permission, the power service), so the same for anyone. */
 static void test_power_policy_errors(void)
 {
-    EXPECT(syscall2(SYS_POWER_POLICY, 5, 0), -EINVAL);              /* no such op */
+    EXPECT(syscall2(SYS_POWER_POLICY, 6, 0), -EINVAL);              /* no such op */
+    EXPECT(syscall2(SYS_POWER_POLICY, POWER_POLICY_BACKLIGHT, 101), -EINVAL);
     EXPECT(syscall2(SYS_POWER_POLICY, 0xFFFFFFFFull, 0), -EINVAL);
     /* The processor's profile: only a profile number, never a register. */
     EXPECT(syscall2(SYS_POWER_POLICY, POWER_POLICY_CPU_PROFILE, HWINFO_PROFILE_COUNT), -EINVAL);
