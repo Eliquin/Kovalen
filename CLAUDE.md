@@ -183,9 +183,9 @@ In short:
 ## Where things stand (December 2026)
 
 - Kovalen `Development`: K353 moved TinyCC out to Kovalen-apps (`tcc/`).
-  The full `make test` was skipped for it at the owner's word, so run one
-  early in the next session. The previous full run (362/362, Secure Boot
-  156/156) was on 89337bc.
+  A full `make test` passed on ad9f695 (11 December 2026): 928/928,
+  362/362, Secure Boot 156/156, every end-to-end test. One earlier run
+  failed a Wi-Fi timing test under host load (K354, open).
 - The owner has the release ISO built from 89337bc but hasn't reported on
   it yet: the battery graph without stale 0 W samples, and the "Display
   backlight" card in System Monitor.
