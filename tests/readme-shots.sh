@@ -7,10 +7,10 @@
 #
 # kovalen.iso boots in QEMU (1280x800); keys go in through QEMU's monitor
 # and the kernel log is read from the serial line (console-drive.py):
-#   while the kernel starts                        -> boot-screen
+#   the console once the kernel has started        -> boot-screen
 #   the login screen                               -> login
-#   log in as root; Files, Notepad with a few lines, a terminal running
-#   `hw` and `uptime`                              -> desktop, terminal
+#   log in as root; Files, Notepad with a few lines -> desktop
+#   a terminal running `hw` and `uptime`           -> terminal
 #   the Task Manager over them                     -> taskmgr
 # The pictures land in build/readme-shots/*.png (not committed); copy the
 # ones wanted to the top folder, where README.md shows them.
@@ -32,11 +32,10 @@ SOCK="$W/monitor"
 PASSWORD=secret12
 
 cat > "$W/steps" <<STEPS
-# The kernel starting: its log and the progress bar.
-expect PCI bus:
+# The console once the kernel has started: its report and the services.
+expect Session: login screen started
 screendump $W/boot-screen.ppm
 # The login screen (logo, clock, build stamp).
-expect Session: login screen started
 sleep 6
 screendump $W/login.ppm
 # Log in: root's built-in password, then a new one twice.
@@ -60,6 +59,7 @@ sleep 6
 type Kovalen - an operating system written to learn how one works.
 type Every file explains why, not just what.
 sleep 2
+screendump $W/desktop.ppm
 # A terminal: the hardware and the uptime.
 key meta_l-r
 sleep 2
@@ -70,8 +70,6 @@ sleep 4
 type uptime
 sleep 3
 screendump $W/terminal.ppm
-sleep 1
-screendump $W/desktop.ppm
 # The Task Manager over them, after a few samples.
 key meta_l-r
 sleep 2

@@ -16,7 +16,7 @@ support every PC - only enough to understand all of it.
 > screens.
 > [PLAN.md](PLAN.md) says what comes next and what is still owed.
 
-![Kovalen starting: the kernel's log and progress bar](boot-screen.png)
+![The console once Kovalen has started: the kernel's report and its services starting](boot-screen.png)
 
 ![The login screen, with the build's name and commit](login.png)
 
