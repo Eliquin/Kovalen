@@ -29,9 +29,13 @@ In short:
 - Owner's answers: the name is Kovalen UI (`kui`). It is a static library
   until TK8 (API 1.0), then a shared system library. The light theme comes
   in TK2, next to the dark one. The toolkit comes before the Rust step.
-- Owner's requirements: **keep today's look**. Disks, Files, Search, System
-  Monitor, Calculator, Task Manager and Calendar are the reference, and
-  their golden images come first (TK1, section 6a). **Developers can
+- Owner's requirements: **keep today's look**. Task Manager, Paint, System
+  Monitor, Disks, Files, Notepad, Music, Calculator, Calendar, Photos,
+  Settings and Search are the reference, and their golden images come
+  first (TK1, section 6a). **Where these apps conflict, or anything about
+  the look or the toolkit is open, ask the owner and decide together.**
+  Show the options, side by side as images where that helps. Don't
+  choose alone. **Developers can
   restyle everything** (app themes, style classes, per-element properties,
   templates, custom painters; section 6b). Keep the door open for a
   Visual-Studio-like Kovalen IDE later (section 6c: catalogue, layout

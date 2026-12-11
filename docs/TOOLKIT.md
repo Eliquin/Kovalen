@@ -81,8 +81,10 @@ SDK and the App Store (ROADMAP "Later: apps from strangers").
    wants its own look overrides tokens and properties for its own
    windows (section 6b); it never has to fork a control to do it.
 9. **Today's apps are the reference look.** The default theme and
-   controls reproduce what Disks, Files, Search, System Monitor,
-   Calculator, Task Manager and Calendar look like now (section 6a).
+   controls reproduce what Task Manager, Paint, System Monitor, Disks,
+   Files, Notepad, Music, Calculator, Calendar, Photos, Settings and
+   Search look like now (section 6a); conflicts are decided with the
+   owner.
 10. **Everything a designer tool needs is exposed**: every element
     describes its own properties, so a future Kovalen IDE can list,
     edit and preview them (section 6c).
@@ -265,15 +267,23 @@ motion".
 
 ## 6a. The reference look: today's apps
 
-The owner likes the look and feel of the apps as they are: **Disks,
-Files, Search, System Monitor, Calculator, Task Manager and Calendar**.
-The toolkit keeps it; it does not invent a new style.
+The owner likes the look and feel of the apps as they are: **Task
+Manager, Paint, System Monitor, Disks, Files, Notepad, Music,
+Calculator, Calendar, Photos, Settings and Search** (the list amended
+by the owner, December 2026). The toolkit keeps it; it does not invent
+a new style.
+
+**Conflicts are decided with the owner.** Where these apps differ from
+each other (a colour, a spacing, a control's shape or behaviour), or
+anything else about the look is open, the choice is not made alone:
+the options are shown to the owner (side by side, as images where it
+helps) and decided together, then written in the theme file.
 
 - **The default theme is measured, not designed.** In TK1 the colours,
   spacing, radii, font sizes, row heights, hover and pressed states and
   focus rings are read out of these apps and `look.h` into the dark
-  theme file. Where the apps differ from each other, the choice is
-  written down in the theme file's comments and shown to the owner.
+  theme file. Where the apps differ from each other, the owner decides
+  (above), and the choice is written down in the theme file's comments.
 - **Golden images of today's apps are taken before any app moves.**
   Each app's self-test already renders its windows headless; those
   frames are kept as the reference.
@@ -492,8 +502,11 @@ Kovalen IDE (section 6c) is a later project on top of TK8.
 
 And two requirements the owner added:
 
-5. **Keep today's look**: Disks, Files, Search, System Monitor,
-   Calculator, Task Manager and Calendar are the reference (section 6a).
+5. **Keep today's look**: Task Manager, Paint, System Monitor, Disks,
+   Files, Notepad, Music, Calculator, Calendar, Photos, Settings and
+   Search are the reference (section 6a; amended December 2026). Any
+   conflict between them, or any open question about the look, is
+   decided together with the owner.
 6. **Let developers restyle everything** for their own apps, and keep
    the door open for a Visual-Studio-like IDE for Kovalen (sections 6b
    and 6c).
