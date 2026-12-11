@@ -1,7 +1,7 @@
 /*
  * view_power.c - the Power page: the battery in detail, the power drawn
  * over the last ten minutes, the charger, the lid and the low-battery
- * levels the kernel acts on, the display backlight's levels (read only),
+ * levels the kernel acts on, the display backlight as the firmware sees it,
  * and the fans (the firmware's).
  *
  * Everything comes from the kernel's kept answers - HWINFO_POWER (the
@@ -9,7 +9,10 @@
  * backlight's _BCL and _BQC) - through the snapshot; the graph is the
  * battery rate sensor's history (sample.c keeps it, one value a sample).
  * Nothing here changes anything: the lid's setting is in Settings >
- * Power, and Kovalen does not set the backlight.
+ * Power, and the brightness slider (the panel's pop-over, Settings >
+ * Display) is what sets the backlight. The graph leaves out the
+ * samples the firmware gave no rate for (sample.c), so a stale 0 W
+ * doesn't pull the average down.
  */
 #include "sysmon.h"
 
@@ -167,8 +170,8 @@ size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, 
         ROW(rows, n, max, "Now (_BQC)", LOOK_TEXT, "%u", f->backlight_current);
     else
         ROW(rows, n, max, "Now (_BQC)", COLOR_NONE, "not reported by the firmware");
-    ROW(rows, n, max, "Kovalen", LOOK_TEXT_2, "the brightness slider sets the Intel GPU's backlight "
-        "if it can, else _BCM, else dims in software (kernel log: Backlight)");
+    ROW(rows, n, max, "The slider", LOOK_TEXT_2, "sets the Intel GPU's backlight if it can, else "
+        "_BCM, else dims in software; `acpi backlight` says which");
     return n;
 }
 
@@ -260,12 +263,12 @@ static int32_t layout(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bo
     ry += draw_graph(s, rx, ry, rw, draw) + 12;
     if (wide) {
         ly += kv_card(s, x, ly, lw, "Charger, lid and the kernel's policy", policy, np, draw) + 12;
-        ry += kv_card(s, rx, ry, rw, "Display backlight (read only)", light, nl, draw) + 12;
+        ry += kv_card(s, rx, ry, rw, "Display backlight", light, nl, draw) + 12;
         ry += draw_fans_card(s, rx, ry, rw, draw) + 12;
         return (ly > ry ? ly : ry) - y;
     }
     ry += kv_card(s, x, ry, w, "Charger, lid and the kernel's policy", policy, np, draw) + 12;
-    ry += kv_card(s, x, ry, w, "Display backlight (read only)", light, nl, draw) + 12;
+    ry += kv_card(s, x, ry, w, "Display backlight", light, nl, draw) + 12;
     ry += draw_fans_card(s, x, ry, w, draw) + 12;
     return ry - y;
 }

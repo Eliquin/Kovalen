@@ -19,7 +19,7 @@
  *                zones, INT3403) with their since-boot range; the fans
  *   Power        the battery in detail, the power drawn over ten minutes
  *                and the time left at that average, charger, lid,
- *                low-battery levels, the backlight's levels (read only)
+ *                low-battery levels, the backlight as the firmware sees it
  *   Devices      the inventory, searchable (type to search)
  *   Firmware     ACPI, read only: the interpreter, its devices, the
  *                firmware's recent events

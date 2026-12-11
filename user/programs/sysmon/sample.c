@@ -1269,10 +1269,19 @@ static void build_power(struct snapshot *s)
                          pw.state == HWINFO_POWER_STATE_CHARGING ? "Charging power"
                                                                  : "Battery power drawn",
                          UNIT_WATT);
-        if (b->rate_mw != HWINFO_POWER_UNKNOWN)
-            sensor_set(sen, (int64_t)b->rate_mw);       /* mW: thousandths of a W */
-        else
+        /* Only a rate that means something: while it charges or
+         * discharges, and not the 0 some firmware reports for a few
+         * seconds after the charger comes or goes. A missing sample is
+         * left out of the graph's average and its time-left estimate. */
+        if (b->rate_mw == HWINFO_POWER_UNKNOWN)
             sensor_na(sen, "the battery doesn't say");
+        else if (pw.state != HWINFO_POWER_STATE_CHARGING &&
+                 pw.state != HWINFO_POWER_STATE_DISCHARGING)
+            sensor_na(sen, "neither charging nor discharging");
+        else if (b->rate_mw == 0)
+            sensor_na(sen, "the battery reports no rate yet");
+        else
+            sensor_set(sen, (int64_t)b->rate_mw);       /* mW: thousandths of a W */
         sen = sensor_add(s, g, "acpi.battery.time",
                          pw.state == HWINFO_POWER_STATE_CHARGING ? "Time to full" : "Time left",
                          UNIT_MINUTES);

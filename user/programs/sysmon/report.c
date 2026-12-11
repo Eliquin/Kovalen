@@ -768,7 +768,7 @@ static void put_rows(struct writer *w, const struct info_row *rows, size_t n)
 }
 
 /* The battery in detail, the power drawn lately, the charger, the lid,
- * the low-battery levels, the display backlight (read only). */
+ * the low-battery levels, the display backlight. */
 static void part_power(struct writer *w, const struct snapshot *snap,
                        const struct inventory *inv)
 {
@@ -801,7 +801,7 @@ static void part_power(struct writer *w, const struct snapshot *snap,
     }
     put(w, "Charger, lid and levels:\n");
     put_rows(w, rows, power_policy_rows(snap, rows, 16));
-    put(w, "Display backlight (read only):\n");
+    put(w, "Display backlight:\n");
     put_rows(w, rows, power_backlight_rows(snap, rows, 16));
 }
 
