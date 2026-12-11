@@ -14,6 +14,84 @@ apps, Secure Boot signed release sticks. The target machine is the owner's
 live in **Kovalen-apps** (`Eliquin/Kovalen-apps`), built against this repo's
 app SDK (`make app-sdk`, `docs/APPS-SDK.md`) and installed as `.kapp` files.
 
+## The quality bar (non-negotiable)
+
+The owner set this bar from the start, and it does not drop in a new
+session: **professional, production-quality work only.** Kovalen is
+becoming a full operating system on real hardware, not a demo. The written
+rules are ROADMAP.md "Quality rules" and PLAN.md section 6 ("Definition of
+done"). In practice:
+
+- **No stubs, no demo code, no placeholders, no "TODO later" paths.** A
+  feature is either complete, error cases included, or it is left out on
+  purpose and refused cleanly with a clear message. Anything left for later
+  is written down as a debt row in PLAN.md (K-number), never hidden in code.
+- **Every error is handled.** Every call that can fail is checked. Input
+  from a disk, a device, the network, a file or a user program is hostile:
+  check its bounds and sizes, set limits, add time-outs. It must never crash
+  the kernel or a service. Assertions guard internal assumptions and fail
+  loudly.
+- **Crash-resilient.** A save survives a power cut (docs/SAFE_SAVING.md).
+  A service can be killed and restarted (initk). A faulting device is shut
+  off cleanly, and the rest keeps running. Fault-injection tests prove it.
+- **Fast by design.** Choose data structures for their real cost. Don't
+  copy where a mapping or a shared buffer will do, and don't add
+  per-frame or per-packet work that isn't needed. Measure before and after
+  (the repo has benchmarks, a profiler and `muslframes`), and never trade
+  correctness for speed.
+- **Tested like it matters.** New kernel or driver code gets KTESTs. Code
+  that reads outside data gets a fuzzer. Apps get a `--selftest`, plus
+  golden images for anything visual. Host checks build with
+  `-Wall -Wextra -Werror` and ASan/UBSan. `make test` passes, twice for
+  layer 0/1 changes. Nothing is "done" on QEMU alone when the hardware
+  matters: the owner checks it on the Legion.
+- **Security first.** Read PLAN.md section 5 (the threat model). Least
+  privilege, W^X, no new kernel attack surface without a reason, and
+  permission checks on every system call. Never weaken a gate to make
+  something work.
+- **Explained.** Every file starts with what it does and why; tricky lines
+  get comments. Docs, PLAN.md and ROADMAP.md change in the same commit as
+  the code.
+- **Honest reporting.** Say what was tested and what wasn't. Report a
+  failing test with its output. Never claim something works without
+  having run it.
+- **Review before merging.** For larger work, review the diff for
+  correctness bugs before it goes to `Development` (the `/code-review`
+  and `/security-review` skills help). Fix what the review finds.
+
+## What to read, and the knowledge this project needs
+
+In the repo, in this order: `README.md` (reading order of the code),
+`PLAN.md` (layers, contracts, stages, debt, security, sections 6-7),
+`docs/SERVICES.md`, `docs/MUSL.md`, `docs/APPS-SDK.md`, `docs/TOOLKIT.md`,
+`docs/SAFE_SAVING.md`, `docs/SECURE_BOOT.md`, `WIFI_TESTING.md`. Before
+writing new code, read the code it sits next to and follow its style.
+
+Outside references, used as the source of truth rather than memory:
+- Intel SDM (x86-64, paging, APIC, MSRs, XSAVE); Intel's Comet Lake
+  graphics PRMs (the backlight, the display).
+- The ACPI and UEFI specifications; ACPICA's documentation.
+- The NVMe, xHCI and USB mass storage, AHCI and PCI Express specs; Intel
+  HD Audio; IEEE 802.11 and the iwlwifi firmware interface.
+- The RFCs for TCP/IP, DHCP, DNS and WPA2 (802.11i).
+- The ext4, exFAT, FAT and NTFS on-disk format documents.
+- musl's source and its manual, for the C library contract.
+- For the toolkit: the design notes of retained, declarative UI toolkits
+  (Elm's model-view-update, SwiftUI, Flutter's element tree, React's
+  reconciliation), the WAI-ARIA roles for accessibility, and Kovalen's
+  own `user/look` and today's apps (the reference look).
+- Linux and BSD source may be read to understand hardware behaviour,
+  **never copied**: Kovalen is MIT, and no GPL code goes in (PLAN.md
+  section 7). Credit what was learned in comments ("Linux does X in
+  file Y; we do the same because ...").
+
+The skills this needs: systems programming in C (freestanding kernel and
+user space), x86-64, concurrency and SMP, drivers, file systems,
+networking, security engineering, graphics and UI architecture, test
+engineering (fuzzing, fault injection, golden images), and the
+discipline to measure performance. When unsure, look it up in the spec
+or the code. Don't guess.
+
 ## Next phase: the toolkit (Kovalen UI, `kui`)
 
 The design is agreed (TK0 done). **Read `docs/TOOLKIT.md` in full before

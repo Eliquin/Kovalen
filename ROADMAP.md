@@ -46,9 +46,15 @@ These are what "production quality" means for this project:
 6. **Explained.** Every file starts with what it does and why; tricky lines
    get comments. It is a learning OS first.
 
-Honest limits: this is a single-machine learning OS (VMware/QEMU, x86_64;
-up to 64 CPU cores, each with its own run queue). "Robust" here means correct and defensive within that scope,
-not "certified to run a bank".
+7. **Professional quality only** (the owner's standard, December 2026):
+   crash-resilient, secure by default, measured and fast. Nothing is
+   demo or placeholder code; the details are in CLAUDE.md "The quality
+   bar" and PLAN.md section 6.
+
+Honest limits: Kovalen targets x86_64 (up to 64 CPU cores, each with its
+own run queue), tested in QEMU and on the owner's Lenovo Legion 5. It
+started as a learning OS and is becoming a full one. "Robust" means
+correct and defensive on that hardware, not certified for every machine.
 
 ---
 
