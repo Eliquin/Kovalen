@@ -6,10 +6,13 @@ layer that could be tested in QEMU was tested there: the firmware file
 parser on the real files, the DMA ring layouts, the start-up time limits,
 the whole station side (scan results, open and WPA2 connections,
 the 4-way handshake, data, deauthentication) against a simulated access
-point. The parts that talk to the card itself are written from the
-documented behaviour and have **never run on the hardware**. This guide
-is the first run: what to do, what you should see, and how to send the
-log back.
+point. The parts that talk to the card itself were written from the
+documented behaviour, then **run on the Legion** (December 2026): it
+connects with WPA2, gets an address, served a phone over Wi-Fi, and a
+drop seen once under load was fixed (PLAN.md K86, K170). Not yet seen on
+the real card: the automatic firmware restart (section 3). This guide is
+for testing a new build the same way: what to do, what you should see,
+and how to send the log back.
 
 Wi-Fi can't harm anything else. If a step fails, the driver stops,
 gives the card back its memory and says why in the network flyout. Wired
@@ -28,10 +31,15 @@ make                        # kovalen.iso, now with /boot/firmware/*.ucode
 ```
 
 The script checks each file's SHA-256 and refuses a file that doesn't
-match. Without `firmware/` the ISO still builds, and the flyout then
-says *"Firmware missing: iwlwifi-QuZ-a0-hr-b0-77.ucode"*.
+match. Without `firmware/` the test ISO still builds, and the flyout then
+says *"Firmware missing: iwlwifi-QuZ-a0-hr-b0-77.ucode"*. The signed
+release stick (`make release`, `kovalen-release.iso`) refuses to build
+without the firmware.
 
-Write `kovalen.iso` to the USB stick the way you did before.
+Write the ISO to the USB stick the way you did before. Check that the
+stick runs the build you meant: the login and lock screens show it in
+their bottom right corner ("Build 1a2b3c4 · date", PLAN.md K351), and an
+old build can look like a Wi-Fi bug.
 
 ## 2. Boot with a writable USB stick (to save the log)
 
@@ -153,7 +161,9 @@ lists the saved networks with a **Forget** button each.
 wifi log save /disk1/wifi-log.txt
 ```
 
-The file holds the Wi-Fi log, followed by the whole kernel log. Neither
+Run it as root (`sudo wifi log save /disk1/wifi-log.txt`) to include
+the kernel log: without root, only the Wi-Fi log is saved. The file
+holds the Wi-Fi log, followed by the whole kernel log. Neither
 contains your password: the driver never logs it. Network names and
 access point addresses do appear. Send the file back, together with
 what you did and what you saw.
@@ -166,5 +176,5 @@ what you did and what you saw.
 - 802.11n/ac/ax rates: data goes at a fixed 802.11a/g rate (12 Mbit/s).
   It works, but slowly. Encryption is done by the processor, not the card.
 - Power saving: the radio stays fully on.
-- Interrupts: the driver doesn't use the card's interrupts. It polls the
+- Interrupts (PLAN.md K111): the driver doesn't use the card's interrupts. It polls the
   card every 2-50 ms, more often while busy.

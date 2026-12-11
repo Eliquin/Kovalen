@@ -1,13 +1,15 @@
 # Kovalen Roadmap
 
-> **Status (9 December 2026): v0.1 alpha, v0.2 and the v0.3 Foundation
+> **Status (11 December 2026): v0.1 alpha, v0.2 and the v0.3 Foundation
 > are done; so are Foundation 2 (services out of the kernel), boot
 > hardening, Stage F (ext4, encrypted homes), keeping files on the boot
-> stick, and the laptop's power (battery, lid, idle states, power
-> profiles, tickless idle). Next is the platform, in the order agreed
-> with the owner: fonts as files, musl, Rust programs, `wordcraft-cli`,
-> the shared toolkit, WordCraft's desktop app - with groundwork for
-> 1080p video playback during the musl port (see "Next: the platform"
+> stick, the laptop's power (battery, lid, idle states, power profiles,
+> tickless idle, the real backlight), fonts as files, musl, and video
+> playback (FFmpeg and dav1d). Apps now also live outside the system,
+> in Kovalen-apps, each a `.kapp` with its own self-test: the Video
+> Player, the Tiny C Compiler and ten games. **Next is the toolkit,
+> Kovalen UI** (docs/TOOLKIT.md, TK1 first), then Rust programs,
+> `wordcraft-cli` and WordCraft's desktop app (see "Next: the platform"
 > at the end).**
 > How the work is ordered from here - the layers (kernel, drivers, system
 > services, system apps, user apps), the system call reservations, the
@@ -286,7 +288,8 @@ monolithic - see the kernel-types discussion in the project history.)
       Classic (right-click the bar, or `layout.style` in desktop.conf);
       windows refit to the new work area
 - [x] Panel right side: keyboard layout, user, search; a power button with
-      a pop-over (software brightness, shortcuts, power) and a
+      a pop-over (brightness - the real backlight since K198 -, shortcuts,
+      power) and a
       show-desktop strip at the edge
 - [x] A lock screen (Win+L, Lock in the power pop-over; the kernel checks
       the password: `LOGIN_UNLOCK`, only for the session's desktop; after
@@ -483,7 +486,8 @@ monolithic - see the kernel-types discussion in the project history.)
       `users` in a hidden terminal, no new system calls), Date & Time (live
       clock and calendar) and About; remembers the page and window size;
       a `--selftest` run by the kernel tests. Display also has a
-      **brightness** slider (software, like the panel's)
+      **brightness** slider (like the panel's; it sets the real backlight
+      since K198)
 - [x] **Settings, second round**: the search finds single settings
       (each page's keywords name anchors - headings and rows - and a
       result scrolls to its setting and flashes it; best matches first;
@@ -597,9 +601,8 @@ time, each finished, tested and documented before the next.
 4. [x] **A terminal window** on the desktop: the shell (chmod, mount,
        fsck...) without leaving the desktop (above)
 5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
-       fields, lists): every app has its own copy today. Step 5 of the
-       platform order, with the look of System Monitor, Search and Task
-       Manager
+       fields, lists): every app has its own copy today. Now the next
+       step of the platform (item 3 of "Next: the platform": Kovalen UI)
 6. [x] **A Settings app**: wallpaper, mouse speed, date and time,
        accounts and passwords - what `config` and `users` do, with a window
        (above; open: key repeat rate, default apps)
@@ -1157,8 +1160,12 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
       dialog. A tray icon and flyout, Settings > Power, `battery`.
       Checked on the Legion (Helium-479)
 - [x] The firmware's thermal sensors (`sensors`, System Monitor's
-      Thermal, Power and Firmware pages); the backlight's levels read,
-      not set
+      Thermal, Power and Firmware pages); the backlight's levels read
+- [x] The real backlight (K198): the slider sets the Intel GPU's PWM
+      duty, else the display's `_BCM`, else dims in software; `acpi
+      backlight` says which. Checked on the Legion (helium-637, hybrid
+      mode: the Intel PWM). Left: dGPU-only mode, restoring the level at
+      log-off
 - [x] MWAIT idle states from `_CST`, Speed Shift (HWP) and the
       energy-performance hint - only the three registers the owner
       approved are ever written - power profiles (Power saver, Balanced,
@@ -1207,12 +1214,15 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        `/dev/zero`, `shm_open`; libc-test 113 of 131 (the rest listed with
        reasons); Lua 5.4.7 built unchanged; benchmarks, a host fuzzer
        (docs/MUSL.md; debts K229-K249)
-3. [ ] **The toolkit, Kovalen UI** (docs/TOOLKIT.md, PLAN.md TK0-TK10;
-       first, by the owner's choice): one
+3. [ ] **The toolkit, Kovalen UI** - NEXT (docs/TOOLKIT.md, PLAN.md
+       TK0-TK10; TK0 done, TK1 next; before Rust, by the owner's choice): one
        toolkit for every app, declarative, with a plain C interface that
        Lua, Rust and later C# (through NativeAOT) use; the look in one
        theme; the system owns Open/Save and password fields; keyboard,
-       scaling and accessibility from the start; today's look kept; every
+       scaling and accessibility from the start; today's look kept (the
+       reference: Task Manager, Paint, System Monitor, Disks, Files,
+       Notepad, Music, Calculator, Calendar, Photos, Settings, Search;
+       conflicts decided with the owner); every
        control restylable by app developers; the apps moved over one
        by one, then a frozen API 1.0 and the SDK
 4. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
@@ -1273,6 +1283,13 @@ processor), laid during the musl port:
       against Kovalen's app SDK (`make app-sdk`, docs/APPS-SDK.md) and
       tested on Kovalen's kernel from there (`make test-video`); fixing
       an app needs no new Kovalen image (K344)
+- [x] The app interface v1 (a numbered ABI, `requires` in app.conf, newer
+      apps refused) and app self-tests (`selftest =` in app.conf, run
+      installed by Kovalen's app test, K350)
+- [x] Kovalen-apps grew: the Tiny C Compiler (`tcc.kapp`; it left Kovalen's
+      own build, K353) and ten original games - Snake, Space Invaders,
+      Tetris, Breakout, Kovi's Quest, Chomp, Lights Out, 2048, Tank Fort,
+      Paddle Rally - all played on the Legion
 
 **Safe saving** (from an outside review of Kondensar; its fixes are in;
 details in PLAN.md "Safe saving"):

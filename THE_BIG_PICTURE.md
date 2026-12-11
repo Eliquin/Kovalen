@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: 9 December 2026. Done: Foundation 2 (services out of the kernel), Stage F (ext4, encrypted homes - both checked on the Legion), keeping files on the boot stick (K171), and power step K: ACPICA, the battery, AC, lid and power button (checked on the Legion), idle states, Speed Shift and power profiles, tickless idle (in QEMU, the Legion pending). Next, in the order agreed with the owner (PLAN.md, "The order agreed with the owner"): fonts as files, musl, Rust programs cross-compiled, `wordcraft-cli`, the shared toolkit, WordCraft's desktop app; groundwork for 1080p video playback during the musl port.</sub>
+<sub>Last updated: 11 December 2026. Done: Foundation 2 (services out of the kernel), Stage F (ext4, encrypted homes - both checked on the Legion), keeping files on the boot stick (K171), power step K: ACPICA, the battery, AC, lid and power button (checked on the Legion), idle states, Speed Shift and power profiles, tickless idle (in QEMU, the Legion pending), the real backlight (K198, checked on the Legion); fonts as files; musl; video playback on FFmpeg and dav1d; apps outside the system (Kovalen-apps: the Video Player, the Tiny C Compiler and ten games, each a `.kapp` with its own self-test). Next, in the order agreed with the owner: **the toolkit, Kovalen UI** (docs/TOOLKIT.md, TK1 first), then Rust programs cross-compiled, `wordcraft-cli`, WordCraft's desktop app.</sub>
 
 ---
 
@@ -34,7 +34,7 @@ Processes · Memory · Scheduler · IPC · Security · VFS · Drivers
 **Layer 2: System libraries and APIs**
 C library · File API · Process API · Graphics API · Networking API
 
-<sub>🟡 The SDK (`user/lib`, `user/gfx`, `user/wm`, `user/look`) covers files, processes, threads, graphics, windows, sockets, settings and sound. It is Kovalen's own small C library, not a full standard one; musl is the next big step (after fonts as files), with its Linux system calls turned into Kovalen's inside the library.</sub>
+<sub>🟡 The SDK (`user/lib`, `user/gfx`, `user/wm`, `user/look`) covers files, processes, threads, graphics, windows, sockets, settings and sound. Beside it, musl is ported (docs/MUSL.md): a full C library whose Linux system calls become Kovalen's inside the library, with threads, signals, sockets and Kovalen's windows and sound (`libkovalen-musl.a`); Lua, SQLite, FFmpeg and TinyCC run on it. Apps built outside the system use `make app-sdk` (docs/APPS-SDK.md). Missing: the toolkit (next) and a frozen SDK (TK8).</sub>
 
 **Layer 3: System services and user applications**
 Login · Service manager · Network manager · Audio · Printing
@@ -197,7 +197,7 @@ IPC mechanisms:
 | Storage | SATA, NVMe, USB storage | ✅ AHCI, NVMe (read-only unless `nvme=rw`), USB mass storage (read-only unless `usbdisk=rw`) |
 | Input | USB keyboard, mouse, touchpad | 🟡 PS/2 and USB keyboard and mouse; ⬜ the Legion's touchpad (I2C-HID) |
 | Graphics | Framebuffer, GPU | 🟡 Framebuffer only; no GPU driver |
-| Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) works on the Legion, with drops under heavy load (K170) |
+| Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) works on the Legion; the drops once seen there were fixed (K170) |
 | Audio | HDA, USB audio | 🟡 HD Audio with a mixer; ⬜ USB audio |
 | System | ACPI, thermal sensors, battery | ✅ ACPI with AML (ACPICA), battery, AC, lid, power button, the firmware's thermal sensors, CPU temperature, power, clocks, SMBIOS, NVMe health; ➖ fans (the firmware's) |
 | Buses | PCIe, USB, I²C, SPI | 🟡 PCIe and USB (no hubs); ⬜ I²C, SPI |
@@ -369,7 +369,7 @@ Kernel hardening and platform security *(added)*:
 Eventually:
 
 - Wi-Fi.
-  <sub>🟡 The Intel AX201 driver and WPA2 (CCMP, 4-way handshake): connects on the Legion and served a phone over Wi-Fi; under heavy load the firmware can lose the access point's beacons and the station leaves (K170). The driver still polls (K111).</sub>
+  <sub>🟡 The Intel AX201 driver and WPA2 (CCMP, 4-way handshake): connects on the Legion and served a phone over Wi-Fi; a drop seen there once (lost beacons, then a firmware assert on leaving) was fixed in v0.3 and not seen again in 20 minutes of load (K170). The driver still polls (K111).</sub>
 - Network configuration.
   <sub>✅ `ifconfig`, Settings.</sub>
 - Routing.
@@ -489,7 +489,7 @@ Desktop:
 - Power profiles.
   <sub>✅ in QEMU: Power saver, Balanced (default) and Performance, chosen in Settings > Power, the battery flyout or `power`; "Use Power saver on battery" (on by default) follows the charger. Saved in desktop.conf and handed to the kernel; programs only choose a profile, never a register.</sub>
 - Screen brightness *(added)*.
-  <sub>🟡 A software brightness slider. The real backlight's levels (`_BCL`) and current level (`_BQC`) are read and shown (System Monitor > Power, `hw power`); nothing sets it yet.</sub>
+  <sub>✅ on the Legion (helium-637, hybrid mode): the slider (panel pop-over, Settings > Display) sets the real backlight - the Intel GPU's PWM duty when the firmware left it running, else the display's `_BCM`, else software dimming; never below 5 %; `acpi backlight` says which way is used; System Monitor > Power shows the levels. Left (PLAN.md K198): the dGPU-only mode, restoring the level at log-off, other GPUs.</sub>
 - The lid *(added)*.
   <sub>✅ in QEMU: closing it shuts Kovalen down cleanly when it is still closed 2 s after the Notify, by the same path as `shutdown`; Settings > Power can choose "Do nothing" for the person logged in. It never sleeps. Both checked on the Legion (Helium-479), and the power button's dialog.</sub>
 
@@ -497,7 +497,8 @@ Desktop:
 > came right after the Foundation stage: ACPICA (step A), the battery, AC
 > and lid (step B, checked on the Legion), idle states, Speed Shift,
 > power profiles and tickless idle (step C, in QEMU; the Legion's numbers
-> pending). The backlight is read, not set; fans, thermal and backlight
+> pending), then the real backlight (K198: the Intel GPU's own PWM
+> register or the firmware's `_BCM`, never an MSR). Fans and thermal
 > writes are forbidden, and so are sleep and resume.
 
 ## L. System diagnostics and reliability
@@ -563,7 +564,7 @@ Desktop:
 - Development headers.
   <sub>✅ The SDK headers (`user/include`, `user/gfx`, `user/wm`, `user/look`).</sub>
 - Compiler/toolchain.
-  <sub>🟡 Programs are built on Linux with GCC. ⬜ Rust programs cross-compiled on a PC against Kovalen's musl (step 3), first `wordcraft-cli`; no compiler running on Kovalen itself yet.</sub>
+  <sub>🟡 Programs are built on Linux with GCC; apps outside the system against Kovalen's app SDK (`make app-sdk`, docs/APPS-SDK.md). A C compiler runs on Kovalen itself: TinyCC with musl, the `tcc.kapp` app (Kovalen-apps). ⬜ Rust programs cross-compiled on a PC against Kovalen's musl (after the toolkit), first `wordcraft-cli`.</sub>
 - Debugging tools.
   <sub>🟡 Crash reports with names, the serial log; ⬜ no debugger.</sub>
 - Basic command-line utilities.
@@ -578,15 +579,15 @@ Desktop:
 ## O. Applications *(added)*
 
 - Everyday apps.
-  <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks, Search, Kondensar (zip, tar, gzip archives).</sub>
+  <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks, Search, Kondensar (zip, tar, gzip archives). Installed apart from Kovalen-apps: the Video Player, the Tiny C Compiler (`tcc`, C programs compiled on Kovalen itself) and ten original games (Snake, Space Invaders, Tetris, Breakout, Kovi's Quest, Chomp, Lights Out, 2048, Tank Fort, Paddle Rally).</sub>
 - Desktop search *(added)*.
   <sub>✅ Search: names as you type over a saved index in the person's private home (`~/.search`), refreshed in the background on a schedule, Ctrl+Space from anywhere, a tray icon. Names only, no file contents; no change notifications, so new files show after the next refresh.</sub>
 - Media player (video).
-  <sub>⬜ Target: 1080p playback decoded on the processor. v0.3 gave it threads, the mixer's clock and frame pacing; the musl port adds the rest of the groundwork (AVX in programs, a video frame path, YUV conversion, an audio clock), then dav1d and FFmpeg's decoders (PLAN.md, "Groundwork for video playback").</sub>
+  <sub>✅ The Video Player, `video.kapp` (Kovalen-apps): FFmpeg 9.1 and dav1d 1.5.5 built unchanged with musl, decoded on the processor (AVX2), the picture kept in step with the sound, subtitles, seeking, full screen; Files opens videos in it. 1080p is the target; the Legion's numbers are still to take (`avtest --bench`). Hardware decoding needs a GPU driver, far off.</sub>
 - Web browser.
   <sub>⬜ Needs musl, TLS and the Foundation.</sub>
 - A widget toolkit shared by every app.
-  <sub>🟡 `user/look` holds the look; the toolkit (step 5 of the agreed order) brings System Monitor's, Search's and Task Manager's widgets to every app.</sub>
+  <sub>🟡 `user/look` holds the look; the toolkit, Kovalen UI (docs/TOOLKIT.md; TK0 design agreed, TK1 next), is the next step of the agreed order. Its look is taken from Task Manager, Paint, System Monitor, Disks, Files, Notepad, Music, Calculator, Calendar, Photos, Settings and Search; conflicts between them are decided with the owner.</sub>
 
 ## P. Installation and updates *(added)*
 

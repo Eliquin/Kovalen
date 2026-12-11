@@ -575,12 +575,17 @@ fixed list in `apps.c`, and apps can be installed and removed; developer
 tools move to `/system/tests`.
 
 **The order agreed with the owner (December 2026)** - the platform work
-above, in this order:
-1. **Fonts as files.** The pre-rendered fonts leave the programs (about
+above, in this order. *Status (11 December 2026): 1 and 2 are done; the
+toolkit was moved up to come next, before Rust (owner's answer in
+docs/TOOLKIT.md section 12), so the order is now fonts, musl, **the
+toolkit (TK1-TK10 below)**, Rust, `wordcraft-cli`, WordCraft's desktop
+app. The video player and the apps repository (Kovalen-apps) came in
+between: see "Groundwork for video playback" and K344, K350, K353.*
+1. ✅ **Fonts as files.** The pre-rendered fonts leave the programs (about
    22,000 generated lines of C arrays) and become checked font files in
    `/res/fonts`, loaded and validated at run time; one small font stays
    built in for the secure screen and rescue.
-2. **musl.** musl's interface is kept exactly; the translation from its
+2. ✅ **musl.** musl's interface is kept exactly; the translation from its
    Linux system calls to ours lives inside the C library and never in the
    kernel (section 5, "No foreign programs as they are"). Must-haves, not
    stubs: `pthread` (threads, mutexes, condition variables, TLS),
@@ -593,10 +598,12 @@ above, in this order:
    Kovalen in Rust. A compiler on Kovalen itself comes much later.
 4. **`wordcraft-cli`** (https://github.com/storytold/wordcraft, MIT/Apache):
    its pure-Rust document engine as the first real Rust program.
-5. **The shared toolkit.** Widgets with the look of System Monitor,
-   Search and Task Manager (columns, lists, menus, settings windows),
-   replacing the column code repeated in about 20 programs; the apps move
-   over one by one.
+5. **The shared toolkit** - now third, before Rust: Kovalen UI (`kui`),
+   docs/TOOLKIT.md and "The toolkit (TK0-TK10)" below. Its look is taken
+   from Task Manager, Paint, System Monitor, Disks, Files, Notepad,
+   Music, Calculator, Calendar, Photos, Settings and Search; conflicts
+   between them are decided with the owner. The apps move over one by
+   one.
 6. **WordCraft's desktop app.** A Kovalen back end for winit, and egui drawn
    on the processor (no wgpu); the Linux-only extras (D-Bus, X11, the
    updater) left out.
@@ -604,8 +611,9 @@ above, in this order:
    for the moment").
 
 **Groundwork for video playback, laid during the musl port** (owner's
-question, December 2026). Nothing here plays a video yet; it makes sure
-nothing has to be redone when a player comes. Target set by the owner:
+question, December 2026). It made sure nothing had to be redone when a
+player came - and the player came: ✅ the Video Player, `video.kapp` in
+Kovalen-apps (K344), on FFmpeg 9.1 and dav1d 1.5.5. Target set by the owner:
 playback of 1080p video, decoded on the processor; 4K is not a goal yet.
 - **AVX in user programs (kernel).** ✅ Done (K215): XSAVE on every
   processor (CR4.OSXSAVE, XCR0 = x87 | SSE | AVX, plus AVX-512's three
@@ -650,8 +658,9 @@ playback of 1080p video, decoded on the processor; 4K is not a goal yet.
   written; `src/abi/audio.h` "A/V SYNC" explains the timeline. KTEST
   `musl_audio_clock_follows_the_sound`: rate within 0.01% under QEMU,
   within about 2.5 ms of the monotonic clock.
-- Later, after musl: dav1d (AV1), the Opus, Vorbis and FLAC decoders, then
-  FFmpeg's libavcodec, then a media player app. Decoding by the graphics
+- ✅ Done after musl: dav1d (AV1), the Opus, Vorbis and FLAC decoders and
+  FFmpeg's libavcodec (docs/MUSL.md section 8.5), then the media player
+  app (`video.kapp`, Kovalen-apps). Decoding by the graphics
   hardware needs a GPU driver and is far off; the processor path doesn't
   depend on it.
 
