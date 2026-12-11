@@ -647,7 +647,8 @@ KTEST(apps_install_window_takes_any_file_name)
 
 /*
  * TinyCC on Kovalen (docs/MUSL.md section 8): tcc.kapp - the compiler,
- * musl's headers and libc.a, TinyCC's runtime - installs as an app, and
+ * musl's headers and libc.a, TinyCC's runtime, an app of Kovalen-apps
+ * (tcc/ there) - installs as an app, and
  * then Kovalen compiles C itself. What it makes is an ordinary program
  * file, so execution control decides where it may run, as for any other:
  *   - anyone may compile (two files, libm, malloc, qsort, printf);
@@ -656,7 +657,11 @@ KTEST(apps_install_window_takes_any_file_name)
  *   - `tcc -run` (compile into memory and jump there) can't work: no
  *     memory is ever writable and executable (W^X), so it fails cleanly;
  *   - a syntax error is an error message and exit 1, not a crash.
+ * It runs when the host-made disk holds tcc.kapp: Kovalen-apps' `make
+ * test-tcc` puts it in Kovalen/extapps (TEST_KAPPS); a plain `make test`
+ * has none and says so.
  */
+#define TCC_KAPP "/disk/Kovalen/extapps/tcc.kapp"
 static const char tcc_main_c[] =
     "#include <stdio.h>\n"
     "#include <stdlib.h>\n"
@@ -696,8 +701,8 @@ static bool put_file(const char *path, const char *text, size_t size)
 KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
 {
     struct file_info info;
-    if (vfs_stat(KAPPS "/tcc.kapp", &info) < 0) {
-        kprintf("(no tcc.kapp on a host-made disk: nothing to test)\n");
+    if (vfs_stat(TCC_KAPP, &info) < 0) {
+        kprintf("(no tcc.kapp on the host-made disk: Kovalen-apps' make test-tcc brings it)\n");
         return;
     }
     struct filesystem *saved_fs;
@@ -725,7 +730,7 @@ KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
     apps_attach(fs, APPS_PATH);
     security_store_attach(fs, TOP, "Kovalen/System");
 
-    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/tcc.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", TCC_KAPP, "--yes"), 0);
     KCHECK(said("installed"));
     KCHECK_EQ(vfs_stat(APPS "/tcc/include/stdio.h", &info), 0);
     KCHECK_EQ(vfs_stat(APPS "/tcc/lib/libc.a", &info), 0);

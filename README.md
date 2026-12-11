@@ -1811,13 +1811,13 @@ Settings, and `tests/font-shots.sh compare A B` counts what changed.
 **The licence notices** (`/res/licenses`, below) are tested twice. `make
 host-tests` runs `tests/host/licenses_check.py`: the index lists every
 third-party part with all its fields, each text it names is there and
-holds that licence, nothing unlisted lies about, and `tcc.kapp` carries
-TinyCC's `COPYING`, its `SOURCE.txt` naming the commit
-`tools/fetch_tcc.sh` fetches, and musl's `COPYRIGHT`. The KTEST
+holds that licence and nothing unlisted lies about (`tcc.kapp`'s own
+notices are Kovalen-apps' to check). The KTEST
 `licenses_index_lists_every_part` reads the index on the booted stick
 (the Wi-Fi firmware's too when the stick has firmware), `settings
---selftest` parses it as About does, and the TinyCC KTEST finds the
-notices in the installed app.
+--selftest` parses it as About does, and the TinyCC KTEST (with
+Kovalen-apps' `tcc.kapp` on the test disk) finds the notices in the
+installed app.
 
 **The Secure Boot chain** is tested end to end:
 
@@ -2137,9 +2137,9 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   with musl; fetched with its checksum by `tools/fetch_sqlite.sh`, never
   committed.
 - [TinyCC](https://bellard.org/tcc/) 0.9.28rc by Fabrice Bellard and
-  contributors (LGPL 2.1): the `tcc.kapp` app, the compiler unchanged
-  and built with musl; fetched with its SHA-256 by `tools/fetch_tcc.sh`,
-  never committed.
+  contributors (LGPL 2.1): the `tcc.kapp` app of Kovalen-apps, the
+  compiler unchanged and built with this SDK's musl; fetched with its
+  SHA-256 by Kovalen-apps' `tcc/fetch_tcc.sh`, never committed.
 - The AML interpreter: [ACPICA](https://github.com/acpica/acpica) release
   20260930 by Intel Corporation (dual-licensed; used under its BSD-3-Clause
   terms), its core in `src/drivers/acpica/` unchanged, with

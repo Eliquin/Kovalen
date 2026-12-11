@@ -1,6 +1,7 @@
 # Examples to try on Kovalen
 
-Two C programs for TinyCC (`tcc.kapp`) and two Lua scripts.
+Two C programs for TinyCC (`tcc.kapp`, from Kovalen-apps: install it
+first with `install tcc.kapp`) and two Lua scripts.
 
 Lua scripts are data, so they run anywhere:
 

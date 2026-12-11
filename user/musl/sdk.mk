@@ -22,6 +22,8 @@
 #   KOVALEN_MUSL_CFLAGS   for a program using the bridge's headers
 #   KOVALEN_MUSL_LIBS     the bridge, to link last
 #   KOVALEN_MUSL_DEPS     files whose change means relink (for rules)
+#   KOVALEN_MUSL_SYSROOT  musl's include/ and lib/ (an app that ships them:
+#                         Kovalen-apps' tcc)
 #   KOVALEN_MAKE_KAPP     python3 tools/make_kapp.py: FOLDER OUT.kapp
 #   MUSL_VERSION, MUSL_COPYRIGHT          musl and its licence file
 #   FFMPEG_VERSION, FFMPEG_SHA256, FFMPEG_CFLAGS, FFMPEG_LIBS,
@@ -47,6 +49,7 @@ $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUS
 	echo "KOVALEN_MUSL_LIBS := $(KOVALEN_MUSL_LIBS)"; \
 	echo "KOVALEN_MUSL_DEPS := $(abspath $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS))"; \
 	echo "KOVALEN_MAKE_KAPP := python3 $$root/tools/make_kapp.py"; \
+	echo "KOVALEN_MUSL_SYSROOT := $(abspath $(MUSL_SYSROOT))"; \
 	echo "MUSL_VERSION := $(MUSL_VERSION)"; \
 	echo "MUSL_COPYRIGHT := $(abspath $(MUSL_SRC))/COPYRIGHT"; \
 	echo "FFMPEG_VERSION := $(FFMPEG_VERSION)"; \

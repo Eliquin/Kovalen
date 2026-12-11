@@ -139,27 +139,17 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   SHA-256 `1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8`);
   `musl.mk` compiles `shell.c` and `sqlite3.c` with FTS5, the math
   functions and no extension loading.
-* `tools/fetch_tcc.sh` fetches TinyCC (the `mob` branch at commit
-  `79ba990875c3c316f8cd06672896063e38f40887`, 0.9.28rc) as a `git archive`
-  tar whose SHA-256 the script checks
-  (`3635b594bfe0c4b44bb2a036dbcc91a9f0402c370bfea5d958a180ac6959ae7d`).
-  `musl.mk` builds it twice: once for the build machine (only to make
-  TinyCC's own runtime `libtcc1.a` and its `c2str` helper) and once with
-  `tools/kovalen-musl-gcc`, configured for `/InstalledApps/tcc`. TinyCC's
-  source is unchanged; its `main` is renamed with `objcopy` and a
-  ten-line start (`user/musl/tcc/kovalen_tcc_start.c`) adds `-static`,
-  because Kovalen's loader refuses dynamic programs and TinyCC has no
-  setting to make static its default. The result is not a boot module
-  but an app, `build/kapps/tcc.kapp` (about 1.1 MB, packed by
-  `tools/make_kapp.py`): the compiler, musl's headers, `libc.a`, the
-  `crt` files (without `.note.gnu.property`, which TinyCC would join
-  into a note too long for the loader) and TinyCC's own headers. Its
-  `licenses/` folder carries TinyCC's `COPYING` (LGPL 2.1), a
-  `SOURCE.txt` (from `apps/tcc/SOURCE.txt.in`: the exact commit and
-  SHA-256 of `tools/fetch_tcc.sh`, and that the source is built unchanged)
-  and musl's `COPYRIGHT` for the library and `crt` files it ships. The
-  licences of the musl programs on the stick are in `/res/licenses`
-  (`tools/make_licenses.sh`, PLAN.md K259).
+* TinyCC (0.9.28rc, commit `79ba990875c3c316f8cd06672896063e38f40887`)
+  is an app of Kovalen-apps since December 2026: `tcc/` there fetches it
+  (`tcc/fetch_tcc.sh`, SHA-256 checked), builds it unchanged with this
+  SDK's musl (`make app-sdk`, docs/APPS-SDK.md) and packs `tcc.kapp`: the
+  compiler, musl's headers, `libc.a`, the `crt` files (without
+  `.note.gnu.property`, which TinyCC would join into a note too long for
+  the loader), TinyCC's own headers and `libtcc1.a`, and its `licenses/`
+  (TinyCC's `COPYING`, `SOURCE.txt`, musl's `COPYRIGHT`). Kovalen keeps
+  only its KTEST (below), which runs when that `tcc.kapp` is on the test
+  disk. The licences of the musl programs on the stick are in
+  `/res/licenses` (`tools/make_licenses.sh`, PLAN.md K259).
 * `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch FFmpeg 9.1
   and dav1d 1.5.5; `user/musl/ffmpeg.mk` builds them as static libraries
   for programs to link, and `avtest` (section 8.5).
@@ -1053,8 +1043,8 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
   (section 8). Lua, `minigzip`, `sqlite3` and `muslbench` are on the
   user's stick too (`MUSL_SHIPPED`), the rest of the musl programs only
   on the test ISO.
-* TinyCC as an installable app, `tcc.kapp` (section 3 and 8): a C
-  compiler on Kovalen. Anyone may compile; what it makes runs only where
+* TinyCC as an installable app, `tcc.kapp` (section 3 and 8; built by
+  Kovalen-apps): a C compiler on Kovalen. Anyone may compile; what it makes runs only where
   the execution policy allows programs - root compiles into a folder
   root allowed with `security allow` - and `tcc -run` cannot work, by
   design, since it needs memory both writable and executable.
@@ -1212,7 +1202,8 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     locks) and updates in it; the third sees the update, checks integrity
     again and checkpoints.
   - `tcc` (`tcc_installed_as_an_app_compiles_c_on_kovalen`, in
-    `src/proc/kapp_test.c`): root installs `tcc.kapp`; a user compiles
+    `src/proc/kapp_test.c`; only with Kovalen-apps' `tcc.kapp` on the
+    test disk, as its `make test-tcc` does): root installs it; a user compiles
     two files and the program is refused in `/tmp` (not a trusted
     place); root compiles them into a folder it then allows, and the
     user runs it (qsort, malloc, `snprintf`, `sqrt`, a function from the

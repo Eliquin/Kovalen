@@ -935,12 +935,11 @@ $(LICENSES) &: $(LICENSE_INPUTS) | $(LIMINE_DIR)
 .PHONY: licenses
 licenses: $(LICENSES)
 # The host check: the index lists every part with all its fields, every
-# text it names is there, and tcc.kapp carries TinyCC's and musl's
-# notices (tests/host/licenses_check.py).
+# text it names is there (tests/host/licenses_check.py).
 .PHONY: licenses-host-test
-licenses-host-test: $(LICENSES) build/kapps/tcc.kapp tests/host/licenses_check.py
+licenses-host-test: $(LICENSES) tests/host/licenses_check.py
 	@echo '==> host check (licence notices):'
-	@python3 tests/host/licenses_check.py build/licenses build/kapps/tcc.kapp $(if $(FIRMWARE),--firmware)
+	@python3 tests/host/licenses_check.py build/licenses $(if $(FIRMWARE),--firmware)
 host-tests: licenses-host-test
 
 # A fault before the kernel's interrupt table is reported (K139): the test

@@ -35,8 +35,8 @@
 # Versions are read from the fetch scripts, so they can't drift.
 #
 # TinyCC, FFmpeg and dav1d are not on the stick: tcc.kapp and video.kapp
-# are apps, built apart, that carry their own notices (user/musl/musl.mk;
-# Kovalen-apps' video/video.mk). The index lists them with where their
+# are apps of Kovalen-apps, built apart, that carry their own notices
+# (tcc/tcc.mk and video/video.mk there). The index lists them with where their
 # texts are once the apps are installed.
 #
 # Usage: tools/make_licenses.sh OUT_DIR [--firmware]
@@ -86,7 +86,8 @@ ZLIB_VERSION="$(script_value fetch_zlib.sh VERSION)"
 ZLIB_SHA="$(script_value fetch_zlib.sh SHA256)"
 SQLITE_NUMBER="$(script_value fetch_sqlite.sh VERSION)"
 SQLITE_SHA="$(script_value fetch_sqlite.sh SHA256)"
-TCC_COMMIT="$(script_value fetch_tcc.sh COMMIT)"
+# TinyCC: the commit Kovalen-apps' tcc/fetch_tcc.sh fetches.
+TCC_COMMIT="79ba990875c3c316f8cd06672896063e38f40887"
 FFMPEG_VERSION="$(script_value fetch_ffmpeg.sh VERSION)"
 FFMPEG_SHA="$(script_value fetch_ffmpeg.sh SHA256)"
 DAV1D_VERSION="$(script_value fetch_dav1d.sh VERSION)"
@@ -273,7 +274,7 @@ fi
 # --- not on the stick ------------------------------------------------------------
 index tinycc "TinyCC" "0.9.28rc, commit $TCC_COMMIT" "LGPL 2.1" \
     "not on the stick: tcc.kapp, an app installed apart, carries TinyCC with its own notices" \
-    "https://repo.or.cz/tinycc.git, commit $TCC_COMMIT (tools/fetch_tcc.sh)" \
+    "https://repo.or.cz/tinycc.git, commit $TCC_COMMIT (Kovalen-apps: tcc/fetch_tcc.sh)" \
     "/InstalledApps/tcc/licenses/COPYING.txt"
 
 # All made: put them in place (a failed run leaves the old set whole).

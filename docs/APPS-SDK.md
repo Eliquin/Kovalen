@@ -91,6 +91,7 @@ includes it:
 | `KOVALEN_MUSL_CFLAGS` | flags for a program using the bridge's headers |
 | `KOVALEN_MUSL_LIBS` | the bridge; link it last |
 | `KOVALEN_MUSL_DEPS` | files whose change means relinking, for rules |
+| `KOVALEN_MUSL_SYSROOT` | musl's `include/` and `lib/`, for an app that ships them (Kovalen-apps' `tcc`) |
 | `KOVALEN_MAKE_KAPP` | `python3 tools/make_kapp.py`, taking `FOLDER OUT.kapp` |
 | `MUSL_VERSION`, `MUSL_COPYRIGHT` | musl's version and licence file |
 | `FFMPEG_VERSION`, `FFMPEG_SHA256` | the FFmpeg release and its tarball's checksum |

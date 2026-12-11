@@ -353,7 +353,8 @@ static void read_licences(void)
 }
 
 /* Open part i's licence text in Notepad. A text kept inside an app
- * (TinyCC's, in tcc.kapp) is there only once the app is installed. */
+ * (TinyCC's, in Kovalen-apps' tcc.kapp) is there only once the app is
+ * installed. */
 static void open_licence(int i)
 {
     if (i < 0 || i >= licence_count)

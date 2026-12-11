@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 """licenses_check.py - the stick's licence notices are all there (PLAN.md K259).
 
-    licenses_check.py LICENSES_DIR TCC_KAPP [--firmware]
+    licenses_check.py LICENSES_DIR [--firmware]
 
 LICENSES_DIR is what tools/make_licenses.sh made (build/licenses, the
-stick's /res/licenses); TCC_KAPP is build/kapps/tcc.kapp. Checked:
+stick's /res/licenses). Checked:
 
   - INDEX.txt lists every third-party part the stick carries (the list
     below: add a part here when one is added to the stick), each with
     all six fields filled in;
   - each text it names in /res/licenses is there, holds that licence (a
     phrase of it: an extraction that matched nothing would leave only
-    the header) and no other text file lies about unlisted;
-  - tcc.kapp carries TinyCC's COPYING (LGPL 2.1), SOURCE.txt naming the
-    commit tools/fetch_tcc.sh fetches, and musl's COPYRIGHT.
+    the header) and no other text file lies about unlisted.
+
+TinyCC is an app of Kovalen-apps now (tcc/ there): that repository
+checks the notices tcc.kapp carries.
 
 The KTEST licenses_index_lists_every_part (src/fs/licenses_test.c)
 checks the same index on the booted stick.
 """
 import os
-import re
 import sys
-import zipfile
 
 # name in the index -> a phrase its licence text must contain.
 PARTS = {
@@ -38,7 +37,7 @@ PARTS = {
     "SQLite": "The author disclaims copyright",
     "FFmpeg": None,                         # its text is in video.kapp (K332)
     "dav1d": None,                          # likewise
-    "TinyCC": None,                         # its text is in tcc.kapp
+    "TinyCC": None,                         # its text is in tcc.kapp (Kovalen-apps)
 }
 FIRMWARE_PART = ("Intel Wi-Fi firmware", "Redistribution and use in binary form")
 FIELDS = ("name", "version", "licence", "used in", "source", "text")
@@ -81,9 +80,9 @@ def main():
     args = sys.argv[1:]
     firmware = "--firmware" in args
     args = [a for a in args if a != "--firmware"]
-    if len(args) != 2:
+    if len(args) != 1:
         sys.exit(__doc__)
-    folder, kapp = args
+    folder = args[0]
     parts = dict(PARTS)
     if firmware:
         parts[FIRMWARE_PART[0]] = FIRMWARE_PART[1]
@@ -133,44 +132,10 @@ def main():
         if f.endswith(".txt") and f != "INDEX.txt" and f not in listed:
             fail("%s is in the folder but not in the index" % f)
 
-    # tcc.kapp: TinyCC's licence, where its source is, musl's notice.
-    commit = None
-    with open("tools/fetch_tcc.sh", encoding="utf-8") as f:
-        m = re.search(r'^COMMIT="([0-9a-f]{40})"', f.read(), re.M)
-        commit = m.group(1) if m else None
-    if commit is None:
-        fail("tools/fetch_tcc.sh names no COMMIT")
-    tcc = named.get("TinyCC", {})
-    if commit and commit not in tcc.get("version", "") + tcc.get("source", ""):
-        fail("INDEX.txt's TinyCC doesn't name commit %s" % commit)
-    with zipfile.ZipFile(kapp) as z:
-        names = set(z.namelist())
-        want = {
-            "licenses/COPYING.txt": ("GNU LESSER GENERAL PUBLIC LICENSE", "Version 2.1"),
-            "licenses/SOURCE.txt": (commit or "TinyCC", "built unchanged"),
-            "licenses/musl-COPYRIGHT.txt": ("musl as a whole is licensed",
-                                            "Permission is hereby granted"),
-        }
-        for member, phrases in want.items():
-            if member not in names:
-                fail("tcc.kapp has no %s" % member)
-                continue
-            body = z.read(member).decode("utf-8", "replace")
-            for phrase in phrases:
-                if phrase.lower() not in body.lower():
-                    fail("tcc.kapp's %s doesn't hold %r" % (member, phrase))
-            if re.search(r"@[A-Z_]+@", body):
-                fail("tcc.kapp's %s has a placeholder left" % member)
-        installed = tcc.get("text", "")
-        if not installed.startswith("/InstalledApps/tcc/") or \
-                installed[len("/InstalledApps/tcc/"):] not in names:
-            fail("INDEX.txt's TinyCC text %r is not a file of tcc.kapp" % installed)
-
     if failures:
         print("licenses_check: %d problem(s)" % failures)
         return 1
-    print("licenses_check: %d parts listed, every text there; tcc.kapp carries its notices"
-          % len(named))
+    print("licenses_check: %d parts listed, every text there" % len(named))
     return 0
 
 
