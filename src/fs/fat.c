@@ -22,8 +22,17 @@
  * Writes are ordered so that a crash at any point leaves at worst "lost
  * clusters" (space marked used that nobody owns), which fat_check() gives
  * back - never two files sharing data:
- *   - growing a file: allocate clusters, write data, then update the size;
- *   - deleting: remove the directory entry first, then free the clusters;
+ *   - growing a file: allocate clusters, write data, then update the size.
+ *     The block cache writes back in its own order (sorted by sector: the
+ *     directory before the data), so "then" needs a barrier: until the
+ *     data is on the disk, the entry in the cache keeps the size it had
+ *     (node_store); the grown size is written after a sync of the data, at
+ *     fsync, sync, unmount or the file's last close (sizes_settle). Before
+ *     G5 the size could reach the disk first, and a power cut left a file
+ *     whose end was whatever the clusters held before - another file's
+ *     old bytes (found by fs/powercut_test.c);
+ *   - deleting: remove the directory entry first, a barrier (the cache
+ *     synced), then free the clusters;
  *   - creating: write the long-name entries first, the short entry last.
  * A write that FAILS (the disk full or refusing writes) gives back the
  * clusters it took and could not fill, and if the file's entry can't be
@@ -220,6 +229,15 @@ struct fat_node {
     uint32_t         slot;              /* its short entry; NO_SLOT = root    */
     uint32_t         type;              /* FILE_TYPE_FILE / FILE_TYPE_DIR     */
     struct fat_dirent de;               /* a copy of its entry                */
+    /* The size its entry says in the block cache - what the disk will
+     * say, and what a power cut may leave. A file's entry gets a grown
+     * size only once the data under it is on the disk (node_store,
+     * sizes_settle): until then this is less than de.size. */
+    uint32_t         disk_size;
+    /* No file has it open, but its grown size could not be written yet
+     * (the disk refused the sync at its last close): kept, refs 0, until a
+     * sync can write it - after `disk retry`, say - or the unmount. */
+    bool             kept;
     struct chain_pos pos;
     struct fat_owner owner;             /* by where it is (owner_below)       */
 };
@@ -1709,6 +1727,7 @@ static struct fat_node *node_get(struct fat_volume *v, const struct fat_entry *e
         n->slot = slot;
         if (e != NULL) {
             n->de = e->de;
+            n->disk_size = e->de.size;
         } else {
             n->de.attr = ATTR_DIRECTORY;
             set_entry_cluster(&n->de, v->root_cluster);
@@ -1717,6 +1736,7 @@ static struct fat_node *node_get(struct fat_volume *v, const struct fat_entry *e
         list_push_back(&v->nodes, &n->link);
     }
     n->refs++;
+    n->kept = false;
     return n;
 }
 
@@ -1732,7 +1752,70 @@ static void node_put(struct fat_node *n)
 /* Write a node's directory entry back (size, first cluster, times). */
 static int node_store(struct fat_volume *v, struct fat_node *n)
 {
-    return n->slot == NO_SLOT ? 0 : slot_write(v, n->dir, n->slot, &n->de);
+    if (n->slot == NO_SLOT)
+        return 0;
+    if (n->type != FILE_TYPE_FILE || n->de.size <= n->disk_size) {
+        n->disk_size = n->de.size;
+        return slot_write(v, n->dir, n->slot, &n->de);
+    }
+    /* Grown: the data under the new size may not be on the disk yet. The
+     * entry keeps the size it has there (and, while that is 0, no first
+     * cluster: a crash leaves the new clusters lost, never an empty file
+     * pointing at a chain); the rest of it - times, attributes - is new.
+     * sizes_settle writes the size once the data is down. */
+    struct fat_dirent d = n->de;
+    d.size = n->disk_size;
+    if (d.size == 0)
+        set_entry_cluster(&d, 0);
+    return slot_write(v, n->dir, n->slot, &d);
+}
+
+/*
+ * Every open file whose grown size is not in its entry yet: the data and
+ * the FAT to the disk first (window and cache synced), then the entries
+ * with their sizes, into the cache (the caller's sync writes them). One
+ * sync for all of them; nothing to do (no sync) when none waits.
+ */
+static int sizes_settle(struct fat_volume *v)
+{
+    bool waiting = false;
+    list_for_each(node, &v->nodes) {
+        struct fat_node *n = list_entry(node, struct fat_node, link);
+        waiting |= n->type == FILE_TYPE_FILE && n->de.size > n->disk_size;
+    }
+    if (!waiting)
+        return 0;
+    int err = window_flush(v);
+    if (err == 0)
+        err = block_sync(v->dev);
+    list_for_each_safe(node, &v->nodes) {
+        struct fat_node *n = list_entry(node, struct fat_node, link);
+        if (err < 0)
+            break;
+        if (n->type == FILE_TYPE_FILE && n->de.size > n->disk_size) {
+            n->disk_size = n->de.size;
+            err = slot_write(v, n->dir, n->slot, &n->de);
+        }
+        if (err == 0 && n->kept) {
+            list_remove(&n->link);              /* its size is written: done */
+            kfree(n);
+        }
+    }
+    return err;
+}
+
+/* At the unmount: nodes kept for a size that never could be written go
+ * (the size with them: the file keeps the one on the disk). */
+static void drop_kept(struct fat_volume *v)
+{
+    list_for_each_safe(node, &v->nodes) {
+        struct fat_node *n = list_entry(node, struct fat_node, link);
+        KASSERT(n->kept && n->refs == 0);
+        klog_warn("fat: %s: a file's new size (%u bytes) could not be written; it keeps %u",
+                  v->dev->name, n->de.size, n->disk_size);
+        list_remove(&n->link);
+        kfree(n);
+    }
 }
 
 /*
@@ -2096,7 +2179,25 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
 
 static void fat_close(struct vfs_file *file)
 {
-    node_put(file->node);
+    struct fat_node *n = file->node;
+    struct fat_volume *v = volume_of(file->fs);
+    /* The last close of a grown file: its size goes into its entry now
+     * (after its data), or the node and the size with it would be gone. */
+    if (n->refs == 1 && n->type == FILE_TYPE_FILE && n->de.size > n->disk_size &&
+        !v->read_only) {
+        int err = sizes_settle(v);
+        if (err < 0 && n->de.size > n->disk_size) {
+            /* The disk refused the data's sync: the node stays (refs 0)
+             * with the size, for the next sync that works (sizes_settle
+             * frees it then) - its data is kept by the block layer too. */
+            klog_warn("fat: %s: a closed file's new size can't be written yet (%s); kept "
+                      "until a sync can write it", v->dev->name, error_name(err));
+            n->refs = 0;
+            n->kept = true;
+            return;
+        }
+    }
+    node_put(n);
 }
 
 static long fat_read(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
@@ -2161,7 +2262,10 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
         *cookie = (uint64_t)e.slot + 1;        /* someone else's home: skip */
     }
     struct file_info info;
-    fill_info(v, &e.de, false, &owner, &info);
+    /* An open file's entry may not hold its grown size yet (node_store):
+     * its node does. */
+    struct fat_node *open = node_find(v, e.dir, e.slot);
+    fill_info(v, open != NULL ? &open->de : &e.de, false, &owner, &info);
     out->type = info.type;
     out->attributes = info.attributes;
     out->size = info.size;
@@ -2186,10 +2290,14 @@ static int fat_stat(struct filesystem *fs, const char *path, struct file_info *o
     struct fat_entry e;
     bool is_root;
     struct fat_owner owner;
-    int err = walk_owned(volume_of(fs), path, strlen(path), &e, &is_root, &owner);
-    if (err == 0)
-        fill_info(volume_of(fs), &e.de, is_root, &owner, out);
-    return err;
+    struct fat_volume *v = volume_of(fs);
+    int err = walk_owned(v, path, strlen(path), &e, &is_root, &owner);
+    if (err < 0)
+        return err;
+    /* An open file's grown size may be in its node only (node_store). */
+    struct fat_node *open = is_root ? NULL : node_find(v, e.dir, e.slot);
+    fill_info(v, open != NULL ? &open->de : &e.de, is_root, &owner, out);
+    return 0;
 }
 
 /* chmod: FAT keeps only "read-only" - set when the mode has no w bit at
@@ -2266,6 +2374,8 @@ static int fat_mkdir(struct filesystem *fs, const char *path)
 }
 
 /* Common part of unlink and rmdir. */
+static int write_barrier(struct fat_volume *v);
+
 static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
 {
     struct fat_volume *v = volume_of(fs);
@@ -2294,6 +2404,14 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
     err = entry_delete(v, &e);
     if (err == 0)
         dir_changed(v, path);
+    /* The entry gone on the disk BEFORE its clusters are freed: the cache
+     * writes back sorted by sector, the FAT before the directory, and a
+     * power cut between the two used to leave the entry pointing at freed
+     * clusters - which the check could only cut to an empty file (found by
+     * fs/powercut_test.c). With the barrier a cut leaves the whole file or
+     * none, and at worst lost clusters. A file without clusters needs none. */
+    if (err == 0 && first != 0)
+        err = write_barrier(v);
     if (err == 0 && first != 0)
         err = free_chain(v, first);
     if (is_dir)
@@ -2497,15 +2615,16 @@ static int fat_sync(struct filesystem *fs)
     struct fat_volume *v = volume_of(fs);
     if (v->read_only)
         return 0;
-    int err = window_flush(v);
+    int err = sizes_settle(v);
+    if (err == 0)
+        err = window_flush(v);
     int err2 = fsinfo_write(v);
     int err3 = block_sync(v->dev);
     return err < 0 ? err : err2 < 0 ? err2 : err3;
 }
 
-/* fsync (struct fs_ops): a file's directory entry is rewritten in the
- * block cache at every write (finish_write), so what it needs on the disk
- * is the FAT sector kept in memory (the window) and the cache. FSInfo's
+/* fsync (struct fs_ops): the data and the FAT first, then the grown size
+ * in the entry (sizes_settle), then the cache again. FSInfo's
  * free count is only a hint (a check recounts it): left for the volume's
  * next sync, so a file's sync costs no extra sector. */
 static int fat_fsync(struct vfs_file *file)
@@ -2513,7 +2632,9 @@ static int fat_fsync(struct vfs_file *file)
     struct fat_volume *v = volume_of(file->fs);
     if (v->read_only)
         return 0;
-    int err = window_flush(v);
+    int err = sizes_settle(v);
+    if (err == 0)
+        err = window_flush(v);
     int err2 = block_sync(v->dev);
     return err < 0 ? err : err2;
 }
@@ -2568,7 +2689,8 @@ static void free_volume(struct fat_volume *v)
 static void fat_unmount(struct filesystem *fs)
 {
     struct fat_volume *v = volume_of(fs);
-    KASSERT(list_empty(&v->nodes));
+    list_for_each(node, &v->nodes)              /* only kept ones (fat_close) */
+        KASSERT(list_entry(node, struct fat_node, link)->refs == 0);
     if (!v->read_only) {
         /* Order matters: first make EVERYTHING durable, then mark the
          * volume clean, then write that one bit. Setting "clean" first
@@ -2585,6 +2707,7 @@ static void fat_unmount(struct filesystem *fs)
             klog_warn("fat: %s: writing failed while unmounting (%s)",
                     v->dev->name, error_name(err));
     }
+    drop_kept(v);
     block_put_user(v->dev);
     free_volume(v);
 }
@@ -3224,6 +3347,12 @@ static int check_directory_tree(struct check_state *c)
         scan_start(&s, v, dir, 0);
         int r;
         while ((r = scan_entry(&s, &e, NULL)) > 0) {
+            /* An open file whose grown size is not in its entry yet
+             * (node_store) is checked as its node has it: the clusters it
+             * took are its own. (A repair needs no node open.) */
+            struct fat_node *open = node_find(v, e.dir, e.slot);
+            if (open != NULL)
+                e.de = open->de;
             bool is_dir = e.de.attr & ATTR_DIRECTORY;
             uint32_t first = entry_cluster(&e.de);
             if (is_dir)
@@ -3267,6 +3396,50 @@ static int check_directory_tree(struct check_state *c)
             err = r;
     }
     kfree(stack);
+    return err;
+}
+
+/*
+ * Are the FAT's copies alike, sector for sector (G5)? The driver writes
+ * every copy of a FAT sector it changes (window_flush), but a copy whose
+ * write failed - quarantined by the block layer and then discarded
+ * (block.h WHEN WRITES FAIL: `disk discard`), or a cut between the copies'
+ * writes - leaves them different, and Windows' chkdsk would then see two
+ * tables. The first copy is the one this driver reads and the one the
+ * directory check above was made against, so a repair writes it over the
+ * others: after it the volume has one table again, and the one the files
+ * were checked with. Only for mirrored FATs (an unmirrored FAT32 uses one
+ * copy alone; the others may differ by design). The sector held in memory
+ * with changes (the window) is written to every copy by the next flush:
+ * it is compared from the window, not from the disk.
+ */
+static int check_fat_copies(struct fat_volume *v, bool repair, struct fat_check_report *out,
+                            const struct fat_progress *progress)
+{
+    if (!v->mirror || v->fat_count < 2)
+        return 0;
+    uint8_t *first = kmalloc(SECTOR), *other = kmalloc(SECTOR);
+    int err = first != NULL && other != NULL ? 0 : -ENOMEM;
+    for (uint32_t s = 0; err == 0 && s < v->fat_size; s++) {
+        if (s % 8192 == 0 && !repair && progress != NULL && progress->cancelled != NULL &&
+            progress->cancelled(progress->context)) {
+            err = -ECANCELED;
+            break;
+        }
+        if (v->window_valid && v->window_dirty && v->window_sector == s)
+            continue;                       /* every copy gets the window next */
+        err = block_read(v->dev, fat_copy_sector(v, 0, s), 1, first);
+        for (uint32_t copy = 1; err == 0 && copy < v->fat_count; copy++) {
+            err = block_read(v->dev, fat_copy_sector(v, copy, s), 1, other);
+            if (err < 0 || memcmp(first, other, SECTOR) == 0)
+                continue;
+            out->fat_copies_differ++;
+            if (repair)
+                err = block_write(v->dev, fat_copy_sector(v, copy, s), 1, first);
+        }
+    }
+    kfree(first);
+    kfree(other);
     return err;
 }
 
@@ -3320,9 +3493,13 @@ int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *ou
         }
     }
     kfree(c.seen);
+    if (err == 0)
+        err = check_fat_copies(v, repair, out, progress);
     if (err < 0)
         return err;
     if (repair && out->lost_clusters)
+        out->repaired++;
+    if (repair && out->fat_copies_differ)
         out->repaired++;
     out->free_clusters = free;
     if (v->free_count != FREE_UNKNOWN && v->free_count != free)

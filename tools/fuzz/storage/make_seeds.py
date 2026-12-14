@@ -326,6 +326,54 @@ def fat_seeds(out):
     write(out, "seed-fat12", sparse(fat1216_volume(12, 4096, 32)))
     write(out, "seed-fat16", sparse(fat1216_volume(16, 10240, 64)))
 
+    # The damage G5 tests (src/fs/fat_damage_test.c), as starting points:
+    # a file chain looping back into itself past its head, a folder chain
+    # looping, two files sharing a tail, long names with unpaired UTF-16
+    # surrogates, and FAT #2 differing from FAT #1.
+    write(out, "regress-loop-mid", sparse(fat_damaged("loop-mid")))
+    write(out, "regress-dir-loop", sparse(fat_damaged("dir-loop")))
+    write(out, "regress-cross-link", sparse(fat_damaged("cross-link")))
+    write(out, "regress-surrogates", sparse(fat_damaged("surrogates")))
+    write(out, "regress-fat-copies", sparse(fat_damaged("fat-copies")))
+
+
+def fat_damaged(kind):
+    v = Fat32()
+    v.file(v.root, b"KEEP    TXT", b"kept\n" * 50)
+    if kind == "loop-mid":
+        chain = v.alloc(3)
+        v.put_data(chain, bytes(range(256)) * 6)
+        v.entry(v.root, b"LOOP    BIN", 0x20, chain[0], 1536)
+        v.fat[chain[2]] = chain[1]
+    elif kind == "dir-loop":
+        sub = v.mkdir(v.root, b"SUB        ")
+        for i in range(20):
+            v.file(sub, ("F%02d     TXT" % i).encode(), b"x")
+    elif kind == "cross-link":
+        a = v.alloc(3)
+        v.put_data(a, b"A" * 1536)
+        v.entry(v.root, b"A       BIN", 0x20, a[0], 1536)
+        b = v.alloc(3)
+        v.put_data(b, b"B" * 1536)
+        v.entry(v.root, b"B       BIN", 0x20, b[0], 1536)
+        v.fat[b[0]] = a[1]
+    elif kind == "surrogates":
+        v.file(v.root, b"HIGHSU~1TXT", b"high", "high\ud800surrogate.txt")
+        v.file(v.root, b"LOWSUR~1TXT", b"low", "\udc00ow surrogate.txt")
+        v.file(v.root, b"PAIRED~1TXT", b"pair", "paired \ud83d\ude00.txt")
+    image = bytearray(v.finish())
+    if kind == "dir-loop":
+        # The folder outgrew its cluster in finish(): its second points back.
+        sub_first = [c for c in v.dirs if c != v.root][0]
+        second = v.fat[sub_first]
+        for copy in range(v.fats):
+            at = (v.reserved + copy * v.fat_size) * SECTOR + second * 4
+            image[at:at + 4] = struct.pack("<I", sub_first)
+    if kind == "fat-copies":
+        at = (v.reserved + v.fat_size) * SECTOR + 2 * 4
+        image[at:at + 4] = struct.pack("<I", 0x0FFFFFF7)      # FAT #2: root "bad"
+    return bytes(image)
+
 
 # --------------------------------------------------------------- exFAT --
 
@@ -335,9 +383,16 @@ def exfat_seeds(out):
     # with a size of 2^50 bytes. Reading near its end once walked the loop
     # ~2^38 times (a hang); now the walk stops at the cluster count.
     write(out, "regress-loop", exfat_image(True))
+    # The damage G5 tests (src/fs/exfat_damage_test.c): two files sharing
+    # clusters, the bitmap calling a file's clusters free, a wrong
+    # SetChecksum, a SecondaryCount running into the next set, a name
+    # entry missing, and names with unpaired UTF-16 surrogates.
+    for damage in ("cross-link", "bitmap-free", "bad-checksum", "secondary-count",
+                   "name-missing", "surrogates"):
+        write(out, "regress-" + damage, exfat_image(False, damage))
 
 
-def exfat_image(looping):
+def exfat_image(looping, damage=None):
     sectors, shift = 8192, 3                       # 4 MiB, 4 KiB clusters
     csize = SECTOR << shift
     fat_sector, fat_len = 128, 64
@@ -427,12 +482,32 @@ def exfat_image(looping):
         fat[file2 + 2] = file2
     r += entry_set("A folder", 0x10, sub, csize, True)
     r += entry_set("empty", 0x20, 0, 0, True)
+    if damage == "cross-link":
+        r += entry_set("shares.bin", 0x20, file1 + 1, 4096, True)
+    elif damage == "surrogates":
+        r += entry_set("high\ud800surrogate.txt", 0x20, 0, 0, True)
+        r += entry_set("\udc00ow surrogate.txt", 0x20, 0, 0, True)
+    elif damage in ("bad-checksum", "secondary-count", "name-missing"):
+        # The second file's set: after the label, bitmap and upcase table
+        # entries and the first file's four ("contiguous file.bin" has
+        # two name entries).
+        at = 32 * 7
+        assert r[at] == 0x85
+        if damage == "bad-checksum":
+            r[at + 2] ^= 0x5A
+        elif damage == "secondary-count":
+            r[at + 1] += 1
+        else:
+            r[at + 64] = 0x41
     put(root, bytes(r))
     put(sub, entry_set("inner.txt", 0x20, inner, 11, True))
     used = nxt[0] - 2
     bits = bytearray((count + 7) // 8)
     for i in range(used):
         bits[i // 8] |= 1 << (i % 8)
+    if damage == "bitmap-free":
+        for c in (file2, file2 + 1):               # the chained file's first two
+            bits[(c - 2) // 8] &= ~(1 << ((c - 2) % 8)) & 0xFF
     put(bitmap, bytes(bits))
 
     b = bytearray(SECTOR)

@@ -180,3 +180,37 @@ old file or the whole new one.
   volumes, a case change, an open target).
 - The programs' own self-tests make each step of a save fail (write,
   sync, replace) and check that the old file stays and nothing is left.
+
+### Every write, every operation: `src/fs/powercut_test.c` (G5)
+
+The tests above follow the programs' saves. The power-cut harness is
+systematic instead: for each of seven operations (create a file with data,
+`vfs_replace` over an existing file, rename, grow a file, delete,
+`mkdir`, `vfs_save_atomic`) on FAT32, exFAT and ext4 it cuts the power
+after write request 0, 1, 2, ... of the mount, the operation and the
+unmount - every one - until a run loses none, once with the writes past
+the cut dropped silently and once with them failing (-EIO: the block
+layer's WHEN WRITES FAIL path). After each cut: a "reboot" (everything
+the kernel holds of the disk forgotten), the file system's own check
+(`fat_check`, `exfat_fsck_device`, ext4's journal replay and
+`ext4_check`), which must find the volume clean or repair it to clean,
+then the files against the contract: `vfs_replace` and `vfs_save_atomic`
+leave the old file or the new one whole; a plain create or grow leaves
+the old state, a prefix of what was written, or all of it - never bytes
+that were not written; a delete leaves the file whole or gone; a rename
+leaves the file whole under one of its two names (on FAT, a cut between
+the new entry and the old one's deletion leaves two names for one chain,
+which the repair turns into one name and an empty file); a folder is
+there and empty, or not there. A file nobody touched stays whole. The
+helpers (`ktest_volume_*`, `powercut_arm_writes`, `test/ktest_disk.h`)
+serve other tests too.
+
+Its first runs found two orderings the block cache had undone (it writes
+back sorted by sector, the FAT and the folders before the data): on FAT32
+and exFAT a grown file's new size could reach the disk before its data,
+so a cut left a file ending in what its new clusters held before; and on
+FAT32 a deleted file's freed clusters could reach the disk before its
+entry was gone, which the check could only cut to an empty file. Since
+G5 a grown size is written only after a sync of the data (at fsync, a
+sync, the unmount or the file's last close), and a delete syncs between
+the entry and the freeing.

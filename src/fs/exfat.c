@@ -43,6 +43,14 @@
  *      written, and only then the size in the directory entry. A crash
  *      leaves clusters marked used that no file owns ("lost": what a check
  *      gives back) - never a file whose size covers what was not written.
+ *      The block cache writes back in its own order (sorted by sector),
+ *      so "only then" takes a barrier: until the data is on the disk the
+ *      entry set in the cache keeps the file's old sizes, first cluster
+ *      and NoFatChain flag (node_store); the new ones are written after a
+ *      sync of the data, at fsync, sync, unmount or the file's last close
+ *      (nodes_settle). Before G5 the entry could reach the disk first, and
+ *      a power cut left a file ending in whatever its new clusters held
+ *      before (found by fs/powercut_test.c).
  *   3. Shrinking and deleting: the directory entry first, then the FAT and
  *      the bitmap. A crash leaves lost clusters again, never a file that
  *      points at clusters marked free.
@@ -62,6 +70,24 @@
  * file takes a few bitmap sectors, not 10 GB of zeros; a write past it
  * fills the gap with zeros first. DataLength and ValidDataLength are
  * 64-bit throughout.
+ *
+ * WHAT IS TRUSTED (G5)
+ * A file's clusters are what its stream entry says: its run (NoFatChain)
+ * or its FAT chain, walked no further than its size needs (a chain that
+ * goes on is refused at open: check_chain_length). Which clusters are
+ * free is what the allocation bitmap says - new space is taken from it
+ * alone, as Windows does; the FAT can't say (a free cluster's FAT entry
+ * may hold anything, and a NoFatChain file's clusters have none). The two
+ * are not compared at mount: that is a walk of the whole volume. A volume
+ * marked clean is trusted to agree; one left dirty (a change cut off) is
+ * mounted read-only until checked. exfat_fsck finds a bitmap that
+ * disagrees (used_but_free: a file's cluster marked free, which a new
+ * file could be given; lost_clusters: marked used, owned by nothing) and
+ * exfat_fsck_device's repair makes the bitmap agree with the files.
+ *
+ * NAMES are compared as a listing shows them (listed_form): a name a
+ * listing shows can always be opened, renamed and deleted by that name,
+ * whatever UTF-16 the disk holds.
  *
  * OPEN FILES
  * Like FAT, every open of one file shares one node (the page cache and the
@@ -169,6 +195,17 @@ struct node {
     struct extent data;
     uint64_t size, valid;               /* bytes; beyond `valid` reads zeros */
     uint64_t clusters;                  /* clusters it has                  */
+    /* What its stream entry says in the block cache (and so, soon, on the
+     * disk): a file's entry takes a grown ValidDataLength only once the
+     * data under it is on the disk (node_store, nodes_settle). Until then
+     * these are the entry's old sizes, first cluster and NoFatChain. */
+    uint64_t disk_size, disk_valid;
+    uint32_t disk_first;
+    bool     disk_contiguous;
+    /* No file has it open, but its grown size could not be written yet
+     * (the disk refused the sync at its last close): kept, refs 0, until
+     * a sync can write it (after `disk retry`) or the unmount. */
+    bool     kept;
 };
 
 struct volume {
@@ -963,6 +1000,10 @@ static void node_from_set(struct volume *v, struct node *n, const struct extent 
         n->damaged = true;
     }
     n->clusters = clusters_for(v, n->size);
+    n->disk_size = n->size;
+    n->disk_valid = n->valid;
+    n->disk_first = n->data.first;
+    n->disk_contiguous = n->data.contiguous;
 }
 
 /* What stat shows. A writable volume belongs to whoever is logged in, as
@@ -1055,16 +1096,56 @@ static void root_node(const struct volume *v, struct node *n)
     n->clusters = v->root_size >> v->cluster_shift;
 }
 
-/* Is `name` (UTF-16) in directory `dir`? 1 (in *out), 0 or an error. */
+/*
+ * A name read from the disk as a listing shows it (exfat_readdir:
+ * utf16_to_utf8, then name_make_safe), still in UTF-16: cut at a 0 unit,
+ * an unpaired surrogate as U+FFFD, a control character, '/' or '\' as
+ * '_', and "", "." or ".." as "_". A lookup compares with this form, so a
+ * file a hostile or damaged disk names "a<unpaired D800>" - listed as
+ * "a�" - can be opened, renamed and deleted by the name it is listed
+ * with (before G5 its lookup compared the raw units: listed, but never
+ * found). Two such names that read the same are found as the first one,
+ * as FAT finds them (fat.c compares the decoded names too). Returns the
+ * units in out[NAME_UNITS_MAX].
+ */
+static size_t listed_form(const uint16_t *name, size_t units, uint16_t *out)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < units && name[i] != 0; i++) {
+        uint16_t c = name[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < units && name[i + 1] >= 0xDC00 &&
+            name[i + 1] <= 0xDFFF) {
+            out[n++] = c;                       /* a pair: both kept */
+            out[n++] = name[++i];
+            continue;
+        }
+        if (c >= 0xD800 && c <= 0xDFFF)
+            c = 0xFFFD;
+        else if (c < 0x20 || c == 0x7F || c == '/' || c == '\\')
+            c = '_';
+        out[n++] = c;
+    }
+    bool dots = (n == 1 && out[0] == '.') || (n == 2 && out[0] == '.' && out[1] == '.');
+    if (n == 0 || dots) {
+        out[0] = '_';
+        n = 1;
+    }
+    return n;
+}
+
+/* Is `name` (UTF-16, valid: from utf8_to_utf16) in directory `dir`, by
+ * the name a listing shows (listed_form)? 1 (in *out), 0 or an error. */
 static int dir_lookup(struct volume *v, struct node *dir, const uint16_t *name, size_t units,
                       struct found *out)
 {
     uint64_t cookie = 0;
+    uint16_t listed[NAME_UNITS_MAX];
     int err;
     while ((err = next_file(v, dir, &cookie, out)) == 1) {
-        bool same = out->name_units == units;
+        size_t listed_units = listed_form(out->name, out->name_units, listed);
+        bool same = listed_units == units;
         for (size_t k = 0; same && k < units; k++)
-            same = upcase(v, out->name[k]) == upcase(v, name[k]);
+            same = upcase(v, listed[k]) == upcase(v, name[k]);
         if (same)
             return 1;
     }
@@ -1170,7 +1251,56 @@ static struct node *node_get(struct volume *v, const struct node *like)
         list_push_back(&v->nodes, &n->link);
     }
     n->refs++;
+    n->kept = false;
     return n;
+}
+
+static int node_store(struct volume *v, struct node *n);
+
+/*
+ * Every open file whose grown data is not in its entry yet: the data, the
+ * FAT and the bitmap to the disk first, then the entry sets with the new
+ * sizes, into the cache (the caller's sync writes them). Nothing to do -
+ * no sync - when none waits.
+ */
+static int nodes_settle(struct volume *v)
+{
+    bool waiting = false;
+    list_for_each(link, &v->nodes) {
+        struct node *n = list_entry(link, struct node, link);
+        waiting |= !n->is_root && !n->dir && n->valid > n->disk_valid;
+    }
+    if (!waiting)
+        return 0;
+    int err = block_sync(v->dev);
+    list_for_each_safe(link, &v->nodes) {
+        struct node *n = list_entry(link, struct node, link);
+        if (err < 0)
+            break;
+        if (!n->is_root && !n->dir && n->valid > n->disk_valid) {
+            n->disk_valid = n->valid;           /* node_store writes it all now */
+            err = node_store(v, n);
+        }
+        if (err == 0 && n->kept) {
+            list_remove(&n->link);              /* its size is written: done */
+            kfree(n);
+        }
+    }
+    return err;
+}
+
+/* At the unmount: nodes kept for a size that never could be written go
+ * (the size with them: the file keeps the one on the disk). */
+static void drop_kept(struct volume *v)
+{
+    list_for_each_safe(link, &v->nodes) {
+        struct node *n = list_entry(link, struct node, link);
+        KASSERT(n->kept && n->refs == 0);
+        klog_warn("exfat: %s: a file's new size (%lu bytes) could not be written; it keeps "
+                  "%lu", v->dev->name, (unsigned long)n->valid, (unsigned long)n->disk_valid);
+        list_remove(&n->link);
+        kfree(n);
+    }
 }
 
 static void node_put(struct node *n)
@@ -1192,11 +1322,24 @@ static int node_store(struct volume *v, struct node *n)
     uint8_t *stream = n->set + ENTRY_SIZE;
     if (n->data.first == 0)
         n->data.contiguous = false;
+    if (n->dir || n->valid <= n->disk_valid) {
+        n->disk_size = n->size;
+        n->disk_valid = n->valid;
+        n->disk_first = n->data.first;
+        n->disk_contiguous = n->data.contiguous;
+    }
+    /* A file whose data grew writes its old sizes, first cluster and
+     * NoFatChain flag until that data is on the disk (nodes_settle): the
+     * old entry still describes clusters it owns exactly (growing never
+     * moves them; a run turned chain has its FAT links), and a crash
+     * leaves the new clusters lost - never a size over unwritten data.
+     * The rest of the set - times, attributes - is new. */
+    bool contiguous = n->disk_first != 0 && n->disk_contiguous;
     stream[1] = (uint8_t)((stream[1] & ~STREAM_NO_FAT_CHAIN) | STREAM_ALLOCATION_POSSIBLE |
-                          (n->data.contiguous ? STREAM_NO_FAT_CHAIN : 0));
-    put64(stream + 8, n->valid);
-    put32(stream + 20, n->data.first);
-    put64(stream + 24, n->size);
+                          (contiguous ? STREAM_NO_FAT_CHAIN : 0));
+    put64(stream + 8, n->disk_valid);
+    put32(stream + 20, n->disk_first);
+    put64(stream + 24, n->disk_size);
     put16(n->set + 2, set_checksum(n->set, n->entries));
     return extent_write(v, &n->parent, n->index * ENTRY_SIZE, n->set,
                         (uint64_t)n->entries * ENTRY_SIZE);
@@ -1616,8 +1759,26 @@ static int exfat_open(struct filesystem *fs, const char *path, unsigned flags,
 
 static void exfat_close(struct vfs_file *file)
 {
-    if (file->node != NULL)
-        node_put(file->node);
+    struct node *n = file->node;
+    struct volume *v = volume_of(file->fs);
+    /* The last close of a grown file: its sizes go into its entry now
+     * (after its data), or they would go with the node. */
+    if (n != NULL && n->refs == 1 && !n->dir && n->valid > n->disk_valid && !v->read_only) {
+        int err = nodes_settle(v);
+        if (err < 0 && n->valid > n->disk_valid) {
+            /* The disk refused the data's sync: the node stays (refs 0)
+             * with the size, for the next sync that works (nodes_settle
+             * frees it then) - its data is kept by the block layer too. */
+            klog_warn("exfat: %s: a closed file's new size can't be written yet (%s); kept "
+                      "until a sync can write it", v->dev->name, error_name(err));
+            n->refs = 0;
+            n->kept = true;
+            file->node = NULL;
+            return;
+        }
+    }
+    if (n != NULL)
+        node_put(n);
     file->node = NULL;
 }
 
@@ -1705,7 +1866,8 @@ static int exfat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
         /* A hostile disk can name a file "..", "a/b" or worse. */
         name_make_safe(out->name);
         struct file_info info;
-        fill_info(v, &f->node, &info);
+        struct node *open = node_find(v, &f->node);     /* its sizes may be newer */
+        fill_info(v, open != NULL ? open : &f->node, &info);
         out->type = info.type;
         out->attributes = info.attributes;
         out->size = info.size;
@@ -1729,9 +1891,13 @@ static int exfat_stat(struct filesystem *fs, const char *path, struct file_info 
     struct node *n = kmalloc(sizeof *n);
     if (n == NULL)
         return -ENOMEM;
-    int err = walk(volume_of(fs), path, n);
-    if (err == 0)
-        fill_info(volume_of(fs), n, out);
+    struct volume *v = volume_of(fs);
+    int err = walk(v, path, n);
+    if (err == 0) {
+        /* An open file's grown sizes may be in its node only. */
+        struct node *open = n->is_root ? NULL : node_find(v, n);
+        fill_info(v, open != NULL ? open : n, out);
+    }
     kfree(n);
     return err;
 }
@@ -2017,6 +2183,11 @@ static int exfat_sync_volume(struct volume *v)
 {
     if (v->read_only)
         return 0;
+    int settle = nodes_settle(v);
+    if (settle < 0) {
+        int err = block_sync(v->dev);
+        return err < 0 ? err : settle;
+    }
     if (!v->dirty)
         return block_sync(v->dev);
     /* A write that failed may have left the volume half changed: then it
@@ -2036,9 +2207,9 @@ static int exfat_sync(struct filesystem *fs)
     return exfat_sync_volume(volume_of(fs));
 }
 
-/* fsync (struct fs_ops): a file's entry set, the FAT and the bitmap are
- * all written through the block cache at each change (node_store, step 2
- * at the top), so the cache's write-back is the file's sync. VolumeDirty
+/* fsync (struct fs_ops): the data, the FAT and the bitmap first, then the
+ * grown sizes in the entry set (nodes_settle, step 2 at the top), then the
+ * cache again. VolumeDirty
  * stays set: clearing it (and setting it again at the next change) would
  * cost two more synced writes per file, and the volume IS in use. */
 static int exfat_fsync(struct vfs_file *file)
@@ -2046,7 +2217,10 @@ static int exfat_fsync(struct vfs_file *file)
     struct volume *v = volume_of(file->fs);
     if (v->read_only)
         return 0;
-    int err = block_sync(v->dev);
+    int err = nodes_settle(v);
+    int err2 = block_sync(v->dev);
+    if (err == 0)
+        err = err2;
     return err < 0 ? err : v->write_failed ? -EIO : 0;
 }
 
@@ -2101,13 +2275,15 @@ static void volume_free(struct volume *v)
 static void exfat_unmount(struct filesystem *fs)
 {
     struct volume *v = volume_of(fs);
-    KASSERT(list_empty(&v->nodes));
+    list_for_each(link, &v->nodes)              /* only kept ones (exfat_close) */
+        KASSERT(list_entry(link, struct node, link)->refs == 0);
     if (!v->read_only && v->dirty) {
         int err = exfat_sync(fs);
         if (err < 0)
             klog_warn("exfat: %s: writing failed while unmounting (%s); the volume stays "
                       "marked dirty", v->dev->name, error_name(err));
     }
+    drop_kept(v);
     block_put_user(v->dev);
     volume_free(v);
     fs->data = NULL;
@@ -2180,6 +2356,21 @@ static int check_extent(struct check *c, struct extent *e, uint64_t bytes)
     return 0;
 }
 
+/* A check of a MOUNTED volume: an open file whose grown sizes are not in
+ * its entry yet (node_store) is checked as its node has it - the clusters
+ * it took are its own, not lost. (A repair runs unmounted: no nodes.) */
+static void open_sizes(struct volume *v, struct node *child)
+{
+    struct node *open = node_find(v, child);
+    if (open == NULL)
+        return;
+    child->data = open->data;
+    extent_forget(&child->data);
+    child->size = open->size;
+    child->valid = open->valid;
+    child->clusters = open->clusters;
+}
+
 static int check_dir(struct check *c, struct node *dir, int depth)
 {
     struct volume *v = c->v;
@@ -2223,6 +2414,7 @@ static int check_dir(struct check *c, struct node *dir, int depth)
             continue;
         }
         node_from_set(v, child, &dir->data, at / ENTRY_SIZE, set, (uint8_t)(1 + secondary));
+        open_sizes(v, child);
         if (child->dir) {
             c->report->directories++;
             if (child->size % v->cluster_size != 0)
@@ -2568,6 +2760,7 @@ static int fsck_dir(struct fsck *f, struct node *dir, int depth)
         bool bad_size = get64(stream + 8) > get64(stream + 24);
         uint64_t raw_size = get64(stream + 24);
         node_from_set(v, child, &dir->data, at / ENTRY_SIZE, set, (uint8_t)(1 + secondary));
+        open_sizes(v, child);
         bool store = false;
         if (bad_sum) {
             r->bad_checksums++;

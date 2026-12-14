@@ -1505,7 +1505,7 @@ void cmd_fsck(const char *args)
     kprintf("  %u directories, %u files, %u clusters used, %u free\n", r->directories,
             r->files, r->used_clusters, r->free_clusters);
     uint32_t problems = r->lost_clusters + r->bad_chains + r->cross_links + r->size_mismatches +
-                        (r->free_count_wrong ? 1 : 0);
+                        r->fat_copies_differ + (r->free_count_wrong ? 1 : 0);
     if (r->lost_clusters)
         kprintf("  %u lost cluster(s) (used, but no file owns them)\n", r->lost_clusters);
     if (r->bad_chains)
@@ -1514,6 +1514,10 @@ void cmd_fsck(const char *args)
         kprintf("  %u cross-linked file(s) (sharing data with another)\n", r->cross_links);
     if (r->size_mismatches)
         kprintf("  %u file(s) whose size doesn't match their data\n", r->size_mismatches);
+    if (r->fat_copies_differ)
+        kprintf("  %u sector(s) of the allocation table differ between its copies%s\n",
+                r->fat_copies_differ, request.repair ? " (the first copy written over the others)"
+                                                     : "");
     if (r->free_count_wrong && !request.repair)
         kprintf("  the free-space count is wrong (really %u free clusters; a check changes "
                 "nothing)\n", r->free_clusters);
