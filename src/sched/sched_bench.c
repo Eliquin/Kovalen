@@ -20,7 +20,15 @@
  *                  once (every block and wake takes the one wait_lock:
  *                  the outside review's likely bottleneck); yields.
  *
- * Futexes wait on user memory; they are measured with the programs (G4).
+ *   sched.futex    the futex table (sync/futex.c, K363): FUTEX_WAKE of a
+ *                  word nobody sleeps on - the hash, the bucket lock and
+ *                  the bucket's walk - from 1, 2 and 4 threads, each on
+ *                  words of its own (no sharing in the program's view: any
+ *                  slowdown with more threads is the table's, buckets
+ *                  sharing a lock or a cache line).
+ *
+ * Futex sleeps wait on user memory; they are measured with the programs
+ * (proc.syscall: futex_wake_200_sleepers).
  */
 #include <stdint.h>
 #include "test/kbench.h"
@@ -30,6 +38,7 @@
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "sync/semaphore.h"
+#include "sync/futex.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "abi/clock.h"
@@ -333,6 +342,53 @@ KBENCH(sched_parallel)
 
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, yield[i], counts[i], par_yield, NULL);
+}
+
+/* ---------------------------------------------------------- futexes -- */
+
+/*
+ * A kernel thread has no process, so futex.c keys these words as private
+ * ones of the "address space" given: any distinct pointer will do, since
+ * a wake with nobody asleep never reads the word. Thread t cycles over
+ * FUTEX_WORDS words of its own, FUTEX_STRIDE apart, at a user address.
+ */
+#define FUTEX_WORDS   16
+#define FUTEX_STRIDE  64
+#define FUTEX_BASE    0x0000100000000000ull
+static uint8_t futex_space_tag;
+static uint32_t futex_wrong;            /* wakes that woke someone (atomic) */
+
+static void futex_wakes(unsigned thread, uint64_t n)
+{
+    struct address_space *space = (struct address_space *)&futex_space_tag;
+    uintptr_t base = FUTEX_BASE + (uintptr_t)thread * FUTEX_WORDS * FUTEX_STRIDE;
+    for (uint64_t i = 0; i < n; i++)
+        if (futex_wake(space, base + (i % FUTEX_WORDS) * FUTEX_STRIDE, 1) != 0)
+            __atomic_add_fetch(&futex_wrong, 1, __ATOMIC_RELAXED);
+}
+
+static void wake_nobody(void *arg, uint64_t n)
+{
+    (void)arg;
+    futex_wakes(0, n);
+}
+
+static void par_wake_nobody(void *arg, unsigned thread, uint64_t n)
+{
+    (void)arg;
+    futex_wakes(thread, n);
+}
+
+KBENCH(sched_futex)
+{
+    static const unsigned counts[] = { 1, 2, 4 };
+    static const char *const wakes[] = { "wake_nobody_1_thread", "wake_nobody_2_threads",
+                                         "wake_nobody_4_threads" };
+    kbench_time(kb, "wake_nobody", wake_nobody, NULL);
+    for (int i = 0; i < 3; i++)
+        kbench_parallel(kb, wakes[i], counts[i], par_wake_nobody, NULL);
+    if (__atomic_load_n(&futex_wrong, __ATOMIC_RELAXED) != 0)
+        kbench_fail(kb, "%u wakes of unused words did not return 0", futex_wrong);
 }
 
 /* ----------------------------------------------------- resource groups -- */

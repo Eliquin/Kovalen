@@ -19,7 +19,14 @@
  * x 21" - which the suite reports like its own kbench_time results:
  *   getpid, random_32 (SOCKET_RANDOM, 32 bytes), pipe_1_byte (a write
  *   and a read on one pipe), open_close (a file in /bin), stat,
- *   map_touch_unmap (a page of anonymous memory, its fault included).
+ *   map_touch_unmap (a page of anonymous memory, its fault included);
+ *   with MANY_MAPS (1000) one-page mappings in place - a program that
+ *   maps a lot, as musl's malloc does (K373) - fault_advise_1000_maps (a
+ *   write fault in the highest of them, then MEMORY_ADVICE_DONT_NEED so
+ *   the next write faults again) and map_touch_unmap_1000_maps;
+ *   futex_wake_200_sleepers (FUTEX_WAKE on words nobody sleeps on, while
+ *   SLEEPERS threads sleep on words of their own: the walk of a futex
+ *   bucket, K363).
  * The numbers to beat are in PLAN.md (item 5); compare like with like:
  * the same machine, nothing else busy, QEMU's numbers are not the
  * Legion's.
@@ -245,6 +252,102 @@ static bool op_map(void *arg, uint64_t n)
     return true;
 }
 
+/* ---------------------------------------- many mappings (K373) -- */
+
+static bool sample(const char *label, op_fn fn, void *arg);
+
+#define MANY_MAPS 1000
+static volatile uint8_t *many[MANY_MAPS];
+
+/* Write to the highest of the many mappings (a fault: its page was
+ * given back), then give the page back again. */
+static bool op_fault_advise(void *arg, uint64_t n)
+{
+    (void)arg;
+    volatile uint8_t *last = many[MANY_MAPS - 1];
+    for (uint64_t i = 0; i < n; i++) {
+        last[0] = 1;
+        if (memory_advise((void *)last, 4096, MEMORY_ADVICE_DONT_NEED) < 0)
+            return false;
+    }
+    return true;
+}
+
+static bool many_maps(void)
+{
+    size_t made = 0;
+    bool ok = true;
+    for (; made < MANY_MAPS; made++) {
+        int err = 0;
+        many[made] = memory_map(4096, &err);
+        if (many[made] == NULL)
+            break;
+    }
+    if (made < MANY_MAPS) {
+        printf("SAMPLE-FAILED fault_advise_1000_maps\nSAMPLE-FAILED map_touch_unmap_1000_maps\n");
+        ok = false;
+    } else {
+        ok = sample("fault_advise_1000_maps", op_fault_advise, NULL);
+        ok = sample("map_touch_unmap_1000_maps", op_map, NULL) && ok;
+    }
+    while (made > 0)
+        if (memory_unmap((void *)many[--made]) < 0)
+            ok = false;
+    return ok;
+}
+
+/* ------------------------------------------- futex buckets (K363) -- */
+
+#define SLEEPERS    200
+#define WAKE_WORDS  64
+
+static uint32_t sleeper_words[SLEEPERS];
+static uint32_t wake_words[WAKE_WORDS];
+
+static int sleeper(void *arg)
+{
+    volatile uint32_t *word = arg;
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0)
+        futex_wait(word, 0, TIMEOUT_FOREVER);
+    return 0;
+}
+
+/* FUTEX_WAKE on words nobody sleeps on: each one's bucket is walked. */
+static bool op_futex_wake(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++)
+        if (futex_wake(&wake_words[i % WAKE_WORDS], 1) != 0)
+            return false;
+    return true;
+}
+
+static bool futex_sleepers(void)
+{
+    static thread_t threads[SLEEPERS];
+    int started = 0;
+    for (; started < SLEEPERS; started++)
+        if (thread_create(&threads[started], sleeper, &sleeper_words[started]) < 0)
+            break;
+    /* Wait until they all sleep (or a second has passed: measured anyway,
+     * with fewer in the buckets, which only makes the number smaller). */
+    uint64_t until = uptime_ns() + 1000000000ull;
+    while (uptime_ns() < until)
+        yield();
+    bool ok = started == SLEEPERS;
+    if (ok)
+        ok = sample("futex_wake_200_sleepers", op_futex_wake, NULL);
+    else
+        printf("SAMPLE-FAILED futex_wake_200_sleepers\n");
+    for (int i = 0; i < started; i++) {
+        __atomic_store_n(&sleeper_words[i], 1, __ATOMIC_RELEASE);
+        futex_wake(&sleeper_words[i], 1);
+    }
+    for (int i = 0; i < started; i++)
+        thread_join(threads[i], NULL);
+    return ok;
+}
+
 /* One line: n found so a sample takes about SAMPLE_NS, then 21 samples. */
 static bool sample(const char *label, op_fn fn, void *arg)
 {
@@ -292,6 +395,8 @@ static int samples(void)
     ok = sample("open_close", op_open_close, "/bin/hello") && ok;
     ok = sample("stat", op_stat, "/bin/hello") && ok;
     ok = sample("map_touch_unmap", op_map, NULL) && ok;
+    ok = many_maps() && ok;
+    ok = futex_sleepers() && ok;
     printf("SAMPLES-DONE\n");
     return ok ? 0 : 1;
 }
