@@ -508,18 +508,8 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
         return -ELOOP;                      /* the VFS follows links, not us */
     if (inode->open_count == UINT32_MAX)
         return -EMFILE;                     /* (COUNTERS, above) */
-    if ((flags & FILE_TRUNCATE) && inode->type == FILE_TYPE_FILE) {
-        file->node = inode;
-        file->type = inode->type;
-        int busy = vfs_take_write_access(file);
-        if (busy < 0)
-            return busy;
-        free_pages_from(r, inode, 0);
-        shrink_slots(inode, 0);
-        inode->size = 0;
-        inode->modified = now();
-        changed(inode);
-    }
+    /* (FILE_TRUNCATE never reaches a driver: the VFS empties the file
+     * with ramfs_truncate after the open - vfs_open.) */
     inode->open_count++;
     file->node = inode;
     file->type = inode->type;

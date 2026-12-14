@@ -82,7 +82,13 @@
  *   again by every later sync, and the failure is reported - once - by
  *   the next MEMORY_SYNC or file sync of that file (-EIO). When the
  *   file's last user is gone, pages that still can't be written are
- *   logged as lost (debt K372: keep them until the disk takes them).
+ *   KEPT in memory (K372): an open of the file finds them again (reads
+ *   show them; its syncs say -EIO while they can't be written), every
+ *   sync tries them again, and the volume stays mounted until they are
+ *   written. Only a volume that goes regardless (its disk unplugged,
+ *   power-off) or more such pages than the kernel keeps (32 MiB, the
+ *   oldest first) loses them - and the system log says which file and
+ *   how much.
  *
  * MEMORY_PROTECT - change the protection of [address, address + length),
  *   which must be completely mapped (-ENOMEM otherwise) by mappings that

@@ -44,7 +44,11 @@ marked used that no file owns ("lost": the volume is marked dirty and
 
 In the kernel the call is `vfs_replace`; `vfs_save_atomic(path, data,
 size, mode)` is the whole save for content in memory (it writes
-`path.new`, syncs it, replaces). In user space `kovalen.h` has
+`path.new`, syncs it, replaces; a folder is refused with -EISDIR before
+anything is made, a size of 0 saves an empty file, and a failure deletes
+`path.new` again where the volume still takes writes - on a disk that
+failed the sync, nothing of it reached the disk: G5,
+`vfs_save_atomic_failing_leaves_the_old_file_and_no_temporary`). In user space `kovalen.h` has
 `file_replace`, and `user/lib/safesave.c` the whole save:
 
     struct file_save s;

@@ -57,6 +57,29 @@
  * show. A cache that goes away clears its pages (secure_zero): an
  * encrypted volume's files leave no plain text in free memory.
  *
+ * CHANGES THAT CAN'T BE WRITTEN (K372; G5, the owner's policy, as the block
+ * layer's WHEN WRITES FAIL, block/block.h)
+ * A shared mapping's changes the file system refuses - a disk the block
+ * layer made read-only after its own writes failed - are never dropped
+ * silently. They stay dirty in the cache, tried again by every sync (the
+ * flusher's every few seconds, `sync`, a file sync, MEMORY_SYNC), and
+ * each sync that can't write them says -EIO. When the file's last user
+ * goes - the mapping unmapped, the program gone, its handle closed (the
+ * close says so in the log) - the cache is KEPT: tried once more, then
+ * put on a list of kept caches with an open of its own to write through
+ * (the program's open, and its file locks, can close), found again by
+ * the next open of the file (so a read shows the changes, and a file sync
+ * reports -EIO while they still can't be written), and written by the
+ * next sync that succeeds - then it goes. Its opens keep the volume
+ * mounted: unmounting (eject, locking the encrypted homes) is refused
+ * with -EBUSY, and the log says why. A person decides: `disk retry` (the
+ * block layer writes its kept blocks, the disk is writable again, the
+ * next sync writes these) - or the volume goes regardless (a disk
+ * unplugged, power-off, vfs_unmount_discarding): then the kept changes
+ * are LOST, loudly (klog_fail, naming the file and how much). Bounded:
+ * the kept caches' changed pages are at most PAGE_CACHE_KEPT_MAX_PAGES
+ * together; past that, the oldest failures are lost, loudly, first.
+ *
  * BOUNDED
  * One file keeps at most PAGE_CACHE_FILE_MAX_PAGES pages (a 1 GiB mapping
  * streams through them: the oldest page is dropped - written back first
@@ -95,6 +118,9 @@ struct vm_region;
 #define PAGE_CACHE_FILE_MAX_PAGES 4096
 /* At most this many idle caches (each keeps an open of its file). */
 #define PAGE_CACHE_IDLE_FILES 128
+/* At most this many changed pages (32 MiB) kept, together, by caches
+ * nobody uses whose changes could not be written (K372). */
+#define PAGE_CACHE_KEPT_MAX_PAGES 8192
 
 /* The cache of the file `file` is an open of, made if there is none yet,
  * with a new reference: 0 or -ENOMEM (or a file system error). */
@@ -112,6 +138,16 @@ void page_cache_put(struct page_cache *pc);
  * how many went. Call it with no lock held. */
 size_t page_cache_drop_idle(struct filesystem *fs,
                             bool (*match)(const char *relative, void *arg), void *arg);
+
+/* Drop the kept caches (K372) of `fs` (NULL: of every one): their changes
+ * that still can't be written are lost - each is logged with its file,
+ * how much, and `reason`. For a volume that goes away whatever happens
+ * (a disk unplugged, power-off, a forced unmount). Kept caches someone
+ * uses right now (a sync, a new open) are left. Returns how many went.
+ * No lock held. */
+size_t page_cache_discard_kept(struct filesystem *fs, const char *reason);
+/* The changed pages kept caches of `fs` (NULL: of all) hold. */
+size_t page_cache_kept_pages(const struct filesystem *fs);
 
 /* Read through the cache: bytes read (0 at the end), or an error. */
 long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_t size);
@@ -180,5 +216,17 @@ void page_cache_set_idle_budget_for_tests(size_t pages);
 /* The frame holding page `index` of the file `file` is an open of, if
  * its cache holds it. */
 bool page_cache_frame_for_tests(struct vfs_file *file, uint64_t index, uint64_t *frame);
+/* Set the kept caches' budget in pages (0: back to the default;
+ * trimmed at once). */
+void page_cache_set_kept_budget_for_tests(size_t pages);
+/* What a shared writable mapping through `writer` (open for writing) does
+ * when the program stores `size` bytes at file offset `offset`: the cache
+ * pages change and are dirty, written back by the next sync, an eviction
+ * or the cache's last put - without a program. Within the file's last
+ * page (-EFAULT past it, as a mapping faults). 0 or an error. */
+int  page_cache_write_mapped_for_tests(struct vfs_file *writer, uint64_t offset,
+                                       const void *data, size_t size);
+/* Changed pages the cache of `file`'s file holds (0: no cache). */
+size_t page_cache_dirty_pages_for_tests(struct vfs_file *file);
 
 #endif

@@ -1098,11 +1098,8 @@ int ext4_w_open(struct filesystem *fs, const char *path, unsigned flags, struct 
         else
             err = n->unreadable;
     }
-    if (err == 0 && (flags & FILE_TRUNCATE) && n->size > 0) {
-        err = set_file_size(v, n, 0);
-        if (err < 0 && err != -ENOMEM)
-            ext4_fail(v, "emptying a file failed");
-    }
+    /* (FILE_TRUNCATE never reaches a driver: the VFS empties the file
+     * with a truncate after the open - vfs_open.) */
     if (err < 0) {
         ext4_node_put(v, n);
         return err;
