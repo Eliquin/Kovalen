@@ -258,6 +258,34 @@ A future permission system should support:
 
 Avoid broad permissions such as “full computer access” as the default. If such a mode is ever offered, it must be clearly identified as high risk and require deliberate user action.
 
+**Giving an agent one folder (G5 groundwork, G8 to expose).** The file
+system part of "this agent may use this folder and nothing else" exists
+in the kernel since G5 and is **not reachable from programs yet**:
+`vfs_open_beneath(base, path, flags, &out)` and `vfs_stat_beneath`
+resolve `path` relative to an open folder and refuse, with -EXDEV,
+anything that would leave it - an absolute path, a ".." above the folder,
+an absolute link, a link whose target leads out, a mount point (another
+file system) on the way. These are the semantics of Linux's `openat2(2)`
+with RESOLVE_BENEATH | RESOLVE_NO_XDEV, the model chosen; RESOLVE_IN_ROOT
+(reading "/" in a link as the folder) was not, because a link meant for
+the whole system would then silently name a different file inside. A
+rename racing the lookup cannot make it escape: the final step runs on
+the resolved text under the file system's lock, after checking under the
+same lock that the folder is still the folder the handle was opened on
+(otherwise -ESTALE). The usual owner and mode checks still apply on top.
+
+How G8 will expose it (a plan, not built): a **folder handle with
+confined rights**. A process gets it from whoever grants the folder (the
+user through the file chooser, or a service starting the agent), as a
+handle like any other (transferable, revocable by closing). Its rights
+say what may be done beneath it: list, read, create, write, delete. A
+system call opening "relative to this handle" always uses the confined
+lookup - there is no flag to turn confinement off - and checks the
+handle's rights before the owner and mode checks. A process started with
+only such handles (no path-based file access) is confined to them.
+Revocation, auditing (FR-12/18) and expiring grants belong to the same
+G8 step.
+
 ### 6.3 Prompt injection and malicious content
 
 Documents, web pages, emails, source code and tool outputs can contain instructions intended to manipulate an agent. The architecture must not treat retrieved content as trusted policy.
@@ -402,7 +430,8 @@ section 11).
 | FR-13 storage controls, FR-08 inspection | Block layer (G5) | Partly | A group's disk traffic is counted (PROCESS_RGROUP_STATS: disk_read_bytes, disk_written_bytes, as Linux's read_bytes/write_bytes), so a task's storage use can be inspected per group. No storage limit or throttle yet: the counters are what one would be built on |
 | Section 7 (large model files), section 9 | Block layer (G5) | Measured | The block bench's `model_load_1m` reads 256 MiB in 1 MiB calls, as a model file is streamed: ~190 MiB/s under QEMU on a RAM disk, read-ahead combining 16 commands per MiB. The Legion's NVMe numbers and K376-K379 decide what to tune |
 | FR-11 memory controls (deleting for good) | Encrypted volumes (G5) | Basis exists | An encrypted volume is erased for good by destroying its key (the header's slots): no overwriting of the data needed. A per-agent or per-store encrypted volume would make "delete this memory" final; the volume layer is ready, the policy comes with Stage 4 |
-| FR-10 context access, FR-11 memory controls | Files (G5), security (G8) | To assess in G5/G8 | The system-owned file chooser (toolkit TK5) is the natural way to grant one file |
+| FR-05 scoped permissions, FR-10 context access (one folder) | Files (G5) | **VFS part implemented, tested; not exposed yet** | Confined lookups (`vfs_open_beneath`, `vfs_stat_beneath`, fs/vfs.c): a path is resolved beneath an open folder and anything that would leave it is refused - "..", absolute paths and links, links leading out, mount points - also against renames racing the lookup (section 6.2). Kernel-internal: the system call and the rights come with G8 |
+| FR-10 context access, FR-11 memory controls | Files (G5), security (G8) | To assess in G8 | The system-owned file chooser (toolkit TK5) is the natural way to grant one file |
 | Accelerators | Drivers (G6) | Deferred | No GPU or NPU driver; section 7 says none may be required |
 | Section 8: AI never on the boot path; recovery without AI | Boot, kernel start (G3) | **Exists, strengthened** | The kernel's start is named stages with deadlines; storage and network devices are contained (a stuck controller costs its deadline, not the boot), and a release acts on a hung stage (the rescue console, or a report). The rescue console needs no service at all, so it stays usable whatever an AI service does. AI services start after login, through initk, like any other (G10 to keep it so) |
 | Section 7: CPU as the baseline accelerator, capability discovery | Processor (G3) | **Exists** | The vector state of AVX, AVX2 and AVX-512 is saved per thread (XSAVE/XSAVEOPT, FXSAVE fallback), so inference code may use them; programs discover them with CPUID and XGETBV, both unprivileged - no new interface needed. Intel AMX (tile registers, 8 KiB more per thread, per-process permission) is deferred: the Legion's Comet Lake CPU has neither AMX nor AVX-512 |

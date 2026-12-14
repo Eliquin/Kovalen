@@ -16,9 +16,12 @@ keyboards, mice and disks, with the SCSI replies of a real stick;
 encrypted volume headers (block/crypt.c) with real key slots.
 
 FAT, exFAT, the tables, HID, USB and ELF seeds are written here byte by
-byte. NTFS needs mkntfs and ntfscp (package ntfs-3g), ext4 mke2fs and
-e2fsck (e2fsprogs); without them those fuzzers start from a hand-made
-boot sector or superblock only.
+byte. NTFS needs mkntfs and ntfscp (package ntfs-3g) for a volume as
+Windows tools make it; the hand-made NTFS volumes (HandNtfs: damaged
+attribute lists, run lists, compressed files, reparse points, records,
+huge sizes) are always written. ext4 needs mke2fs and e2fsck
+(e2fsprogs); without them that fuzzer starts from a hand-made superblock
+only.
 
 Disk images are written in the fuzzers' SPARSE format (shim.c): only the
 non-zero sectors, so mutations land on metadata.
@@ -510,6 +513,7 @@ def ntfs_regressions(image):
 
 
 def ntfs_seeds(out):
+    ntfs_handmade_seeds(out)
     mkntfs, ntfscp = shutil.which("mkntfs"), shutil.which("ntfscp")
     if mkntfs is None:
         for d in ("/usr/sbin", "/sbin"):
@@ -551,7 +555,7 @@ def ntfs_seeds(out):
                     write(out, name, sparse(bad, boring))
                 made = True
     if not made:
-        print("note: no mkntfs; the NTFS fuzzer starts from a bare boot sector", file=sys.stderr)
+        print("note: no mkntfs; the NTFS fuzzer starts from the hand-made volumes", file=sys.stderr)
         b = bytearray(SECTOR)
         b[0:3] = b"\xEB\x52\x90"
         b[3:11] = b"NTFS    "
@@ -562,6 +566,282 @@ def ntfs_seeds(out):
         img = bytearray(4096 * SECTOR)
         img[0:SECTOR] = b
         write(out, "seed-boot", sparse(bytes(img)))
+
+
+class HandNtfs:
+    """A small NTFS made by hand, as src/fs/ntfs_test.c makes it (the two
+    are kept alike): 512-byte clusters, 1 KiB records, a root folder of
+    folders, each holding files damaged in one way (G5): attribute lists
+    (a piece twice, backwards, past the MFT, missing), run lists (length
+    0, cluster past the volume, length near 2^64, below 0, cut short),
+    compressed files (the last unit cut by the file's end, chunks that
+    claim too much, a unit far too big), reparse points (a link, a
+    junction, a WOF file), damaged records (torn, wrong fixup count, an
+    attribute longer than its record, a value outside its attribute,
+    `used` past the record, not in use) and sizes near 2^63 and 2^64."""
+
+    CS, RS, SECTORS, MFT_LCN, MFT_RECORDS = 512, 1024, 8192, 16, 96
+
+    def __init__(self):
+        self.img = bytearray(self.SECTORS * SECTOR)
+        self.next_cluster = self.MFT_LCN + self.MFT_RECORDS * self.RS // self.CS + 16
+
+    def take(self, n):
+        first = self.next_cluster
+        self.next_cluster += n
+        return first
+
+    def fill(self, lcn, clusters, seed):
+        start = lcn * self.CS
+        for i in range(clusters * self.CS):
+            self.img[start + i] = (seed + i % 251) & 0xFF
+
+    def at(self, n):
+        return self.MFT_LCN * self.CS + n * self.RS
+
+    # -- records --
+    def record(self, n, attrs, directory=False):
+        """Write record n from a list of attribute byte strings."""
+        r = bytearray(self.RS)
+        r[0:4] = b"FILE"
+        struct.pack_into("<HH", r, 4, 0x30, self.RS // 512 + 1)
+        struct.pack_into("<HHHH", r, 0x10, 1, 1, 0x38, 1 | (2 if directory else 0))
+        struct.pack_into("<I", r, 0x1C, self.RS)
+        struct.pack_into("<I", r, 0x2C, n)
+        p = 0x38
+        for i, a in enumerate(attrs):
+            a = bytearray(a)
+            struct.pack_into("<H", a, 0xE, i)
+            r[p:p + len(a)] = a
+            p += len(a)
+        struct.pack_into("<I", r, p, 0xFFFFFFFF)
+        struct.pack_into("<I", r, 0x18, p + 8)
+        struct.pack_into("<H", r, 0x28, len(attrs))
+        struct.pack_into("<H", r, 0x30, 1)
+        for i in range(1, self.RS // 512 + 1):
+            end = i * 512 - 2
+            r[0x30 + 2 * i:0x32 + 2 * i] = r[end:end + 2]
+            struct.pack_into("<H", r, end, 1)
+        self.img[self.at(n):self.at(n) + self.RS] = r
+
+    @staticmethod
+    def resident(kind, value, name=""):
+        value_at = (0x18 + 2 * len(name) + 7) & ~7
+        length = (value_at + len(value) + 7) & ~7
+        a = bytearray(length)
+        struct.pack_into("<IIBBH", a, 0, kind, length, 0, len(name), 0x18)
+        struct.pack_into("<IH", a, 0x10, len(value), value_at)
+        a[0x18:0x18 + 2 * len(name)] = name.encode("utf-16-le")
+        a[value_at:value_at + len(value)] = value
+        return bytes(a)
+
+    @staticmethod
+    def runs(pairs):
+        """(lcn or None for a hole, length) pairs, encoded."""
+        out, previous = bytearray(), 0
+        for lcn, length in pairs:
+            ls = max(1, (length.bit_length() + 7) // 8)
+            body = length.to_bytes(ls, "little")
+            os_ = 0
+            if lcn is not None:
+                delta, previous = lcn - previous, lcn
+                os_ = 1
+                while not -(1 << (8 * os_ - 1)) <= delta < (1 << (8 * os_ - 1)):
+                    os_ += 1
+                body += (delta & ((1 << (8 * os_)) - 1)).to_bytes(os_, "little")
+            out += bytes([ls | os_ << 4]) + body
+        return bytes(out + b"\0")
+
+    def nonresident(self, kind, runs, size, initialized=None, flags=0, unit=0, vcn=0,
+                    last_vcn=None):
+        initialized = size if initialized is None else initialized
+        at = 0x48 if flags & 1 else 0x40
+        length = (at + len(runs) + 7) & ~7
+        a = bytearray(length)
+        struct.pack_into("<IIBBHHH", a, 0, kind, length, 1, 0, at, flags, 0)
+        struct.pack_into("<QQHH", a, 0x10, vcn, vcn if last_vcn is None else last_vcn, at, unit)
+        allocated = (size + self.CS - 1) // self.CS * self.CS % (1 << 64)   # (as C wraps)
+        struct.pack_into("<QQQ", a, 0x28, allocated, size, initialized)
+        a[at:at + len(runs)] = runs
+        return bytes(a)
+
+    @staticmethod
+    def std():
+        v = bytearray(0x48)
+        struct.pack_into("<QQ", v, 0, 132000000000000000, 132000000000000000)
+        return HandNtfs.resident(0x10, bytes(v))
+
+    def directory(self, n, parent, entries, reparse_tag=0):
+        """entries: (name, record, is_dir, size)."""
+        entries = sorted(entries, key=lambda e: e[0].upper())
+        value = bytearray(0x20)
+        struct.pack_into("<IIIB", value, 0, 0x30, 1, 4096, 1)
+        for name, record, is_dir, size in entries:
+            key = 0x42 + 2 * len(name)
+            length = (0x10 + key + 7) & ~7
+            e = bytearray(length)
+            struct.pack_into("<QHH", e, 0, record | 1 << 48, length, key)
+            fn = bytearray(key)
+            struct.pack_into("<QQQ", fn, 0, parent | 1 << 48, 132000000000000000,
+                             132000000000000000)
+            struct.pack_into("<QQI", fn, 0x28, size, size, 0x10000000 if is_dir else 0x20)
+            fn[0x40], fn[0x41] = len(name), 1
+            fn[0x42:] = name.encode("utf-16-le")
+            e[0x10:0x10 + key] = fn
+            value += e
+        value += struct.pack("<QHHHH", 0, 0x10, 0, 2, 0)
+        struct.pack_into("<III", value, 0x10, 0x10, len(value) - 0x10, len(value) - 0x10)
+        attrs = [self.std()]
+        if reparse_tag:
+            attrs.append(self.resident(0xC0, struct.pack("<I", reparse_tag) + bytes(12)))
+        attrs.append(self.resident(0x90, bytes(value), "$I30"))
+        self.record(n, attrs, directory=True)
+
+    @staticmethod
+    def lznt1_run_of(c, token=0x0FFC):
+        return bytes([0x03, 0xB0, 0x02, c]) + struct.pack("<H", token)
+
+    def build(self, folders=("ok", "big", "comp", "list", "runs", "rec", "rep")):
+        S = struct
+        img = self.img
+        b = bytearray(SECTOR)
+        b[0:3] = b"\xEB\x52\x90"
+        b[3:11] = b"NTFS    "
+        S.pack_into("<HB", b, 0x0B, 512, self.CS // 512)
+        S.pack_into("<QQQ", b, 0x28, self.SECTORS - 1, self.MFT_LCN, self.MFT_LCN + 64)
+        b[0x40], b[0x44] = 0xF6, 0xF4
+        S.pack_into("<Q", b, 0x48, 0x1234ABCD5678EF00)
+        b[510:512] = b"\x55\xAA"
+        img[0:SECTOR] = b
+        mft = self.MFT_RECORDS * self.RS
+        self.record(0, [self.std(), self.nonresident(
+            0x80, self.runs([(self.MFT_LCN, mft // self.CS)]), mft,
+            last_vcn=mft // self.CS - 1)])
+        self.record(3, [self.resident(0x60, "KTNTFS".encode("utf-16-le"))])
+        n = iter(range(24, self.MFT_RECORDS))
+        root = []
+        small = lambda r, text: self.record(r, [self.std(), self.resident(0x80, text)])
+
+        def data(r, pairs, size, **kw):
+            clusters = sum(length for _, length in pairs)
+            self.record(r, [self.std(), self.nonresident(0x80, self.runs(pairs), size,
+                                                         last_vcn=clusters - 1, **kw)])
+
+        def raw(r, runs, size):
+            self.record(r, [self.std(), self.nonresident(0x80, runs, size)])
+
+        def folder(name, files):
+            d = next(n)
+            root.append((name, d, True, 0))
+            made = [(fname, next(n), False, size) for fname, size in files]
+            self.directory(d, 5, made)
+            return {fname: r for fname, r, _, _ in made}
+
+        if "ok" in folders:
+            f = folder("ok", [("a.txt", 10), ("big.bin", 1500), ("init.bin", 1024)])
+            small(f["a.txt"], b"hello ntfs")
+            lcn = self.take(3)
+            self.fill(lcn, 3, 7)
+            data(f["big.bin"], [(lcn, 3)], 1500)
+            lcn = self.take(2)
+            self.fill(lcn, 2, 9)
+            data(f["init.bin"], [(lcn, 2)], 1024, initialized=600)
+        if "big" in folders:
+            f = folder("big", [("huge", 0), ("max", 0)])
+            lcn = self.take(1)
+            self.fill(lcn, 1, 11)
+            data(f["huge"], [(None, 1 << 54), (lcn, 1)], (1 << 63) + self.CS, flags=0x8000)
+            data(f["max"], [(None, 1 << 56)], (1 << 64) - 1, flags=0x8000)
+        if "comp" in folders:
+            f = folder("comp", [("end", 0), ("bad", 0), ("huge", 0)])
+            u0, u1, ub = self.take(1), self.take(1), self.take(1)
+            c0 = self.lznt1_run_of(ord("A")) * 2
+            img[u0 * self.CS:u0 * self.CS + len(c0)] = c0
+            c1 = self.lznt1_run_of(ord("B"))
+            img[u1 * self.CS:u1 * self.CS + len(c1)] = c1
+            data(f["end"], [(u0, 1), (None, 15), (u1, 1), (None, 15)], 8192 + 3000,
+                 flags=1, unit=4)
+            bad = self.lznt1_run_of(ord("C"), 0x0FFF) + b"\xFF\xBF"
+            img[ub * self.CS:ub * self.CS + len(bad)] = bad
+            data(f["bad"], [(ub, 1), (None, 15)], 8192, flags=1, unit=4)
+            data(f["huge"], [(ub, 1), (None, 255)], 256 * self.CS, flags=1, unit=8)
+        if "list" in folders:
+            f = folder("list", [("good", 2048), ("twice", 2048), ("far", 2048),
+                                ("self", 2048), ("back", 2048)])
+            la, lb = self.take(2), self.take(2)
+            self.fill(la, 2, 21)
+            self.fill(lb, 2, 23)
+            pa, pb = next(n), next(n)
+            self.record(pa, [self.nonresident(0x80, self.runs([(la, 2)]), 2048, last_vcn=1)])
+            self.record(pb, [self.nonresident(0x80, self.runs([(lb, 2)]), 2048, vcn=2,
+                                              last_vcn=3)])
+
+            def listed(r, pieces):
+                value = b"".join(S.pack("<IHBBQQH6x", 0x80, 0x20, 0, 0x1A, vcn, holder | 1 << 48,
+                                        0) for holder, vcn in pieces)
+                self.record(r, [self.std(), self.resident(0x20, value)])
+            listed(f["good"], [(pa, 0), (pb, 2)])
+            listed(f["twice"], [(pa, 0), (pa, 0), (pb, 2)])
+            listed(f["far"], [(pa, 0), (0xFFFFFFFFFF, 2)])
+            listed(f["self"], [(f["self"], 0)])
+            listed(f["back"], [(pb, 2), (pa, 0)])
+        if "runs" in folders:
+            f = folder("runs", [("zero", 512), ("lcn", 512), ("len", 512), ("neg", 512),
+                                ("cut", 512)])
+            raw(f["zero"], bytes([0x11, 0x00, 0x40, 0x11, 0x01, 0x01, 0x00]), 512)
+            raw(f["lcn"], bytes([0x31, 0x01, 0x00, 0x00, 0x01, 0x00]), 512)
+            raw(f["len"], bytes([0x18]) + b"\xFF" * 7 + bytes([0x7F, 0x40, 0x00]), 512)
+            raw(f["neg"], bytes([0x11, 0x01, 0x40, 0x11, 0x01, 0x80, 0x00]), 1024)
+            raw(f["cut"], bytes([0x88, 0x01]), 512)
+        if "rec" in folders:
+            f = folder("rec", [(x, 4) for x in ("torn", "count", "alen", "voff", "used",
+                                                "free")])
+            for r in f.values():
+                small(r, b"good")
+            second = 0x38 + 0x60
+            S.pack_into("<H", img, self.at(f["torn"]) + 1022, 2)
+            S.pack_into("<H", img, self.at(f["count"]) + 6, 2)
+            S.pack_into("<I", img, self.at(f["alen"]) + second + 4, 0x2000)
+            S.pack_into("<H", img, self.at(f["voff"]) + second + 0x14, 0x3F0)
+            S.pack_into("<I", img, self.at(f["used"]) + 0x18, 0x2000)
+            S.pack_into("<H", img, self.at(f["free"]) + 0x16, 0)
+        if "rep" in folders:
+            d = next(n)
+            root.append(("rep", d, True, 0))
+            link, junction, wof = next(n), next(n), next(n)
+            self.directory(d, 5, [("link", link, False, 0), ("junc", junction, True, 0),
+                                  ("wof", wof, False, 16)])
+            target = "\\??\\C:\\Windows".encode("utf-16-le")
+            value = S.pack("<IHH", 0xA000000C, 56, 0) + target
+            self.record(link, [self.std(), self.resident(0xC0, value + bytes(64 - len(value)))])
+            self.directory(junction, d, [], reparse_tag=0xA0000003)
+            self.record(wof, [self.std(), self.resident(0xC0, S.pack("<I", 0x80000017)
+                                                        + bytes(12)),
+                              self.resident(0x80, b"0" * 16)])
+        self.directory(5, 5, root)
+        return bytes(img)
+
+
+def ntfs_handmade_seeds(out):
+    """The hand-made volume (HandNtfs): all of it, each folder alone (so a
+    mutation lands near one kind of damage), and an $MFT whose own
+    attribute list loops."""
+    everything = HandNtfs().build()
+    write(out, "seed-handmade", sparse(everything))
+    for folder in ("ok", "big", "comp", "list", "runs", "rec", "rep"):
+        write(out, "seed-handmade-" + folder, sparse(HandNtfs().build((folder,))))
+    # $MFT in pieces, its list naming record 0's own piece twice: a loop
+    # at mount time (load_attr from ntfs_mount).
+    h = HandNtfs()
+    img = bytearray(h.build(("ok",)))
+    mft = h.MFT_RECORDS * h.RS
+    value = b"".join(struct.pack("<IHBBQQH6x", 0x80, 0x20, 0, 0x1A, 0, 0 | 1 << 48, 1)
+                     for _ in range(2))
+    attrs = [h.std(), h.nonresident(0x80, h.runs([(h.MFT_LCN, mft // h.CS)]), mft,
+                                     last_vcn=mft // h.CS - 1), h.resident(0x20, value)]
+    h.img = img
+    h.record(0, attrs)
+    write(out, "seed-handmade-mft-list-loop", sparse(bytes(h.img)))
 
 
 # ---------------------------------------------------------------- ext4 --

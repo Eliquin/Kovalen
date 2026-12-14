@@ -1,10 +1,15 @@
 /*
  * ramfs_test.c - big folders on a RAM volume (K143): readdir reads every
  * name once in a linear number of steps, also while names come and go,
- * and a name lookup is found by the folder's hash table.
+ * and a name lookup is found by the folder's hash table. And its limits
+ * (G5): sparse files out to 4 GiB, the page, inode and name limits, every
+ * allocation failing on purpose (ramfs_fail_allocations) leaving the file
+ * system as it was, every page and heap block given back (mm/leakcheck.h),
+ * a file living on through an open after its last name went, and readdir
+ * cookies that stay good while names come and go.
  *
  * Each test mounts a ramfs of its own under /tmp, so the work counted
- * (ramfs_steps) is only its own.
+ * (ramfs_steps, ramfs_usage) is only its own.
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
@@ -13,6 +18,7 @@
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "mm/kheap.h"
+#include "mm/leakcheck.h"
 
 static struct filesystem *mount_ramfs(const char *path)
 {
@@ -343,4 +349,498 @@ KTEST(ramfs_lookup_after_rename_and_remove)
 
     KCHECK_EQ(vfs_unmount("/tmp/rdname"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/rdname"), 0);
+}
+
+/* ------------------------------------------------------------ G5 limits -- */
+
+static void drop_ramfs(const char *path)
+{
+    vfs_unmount(path);
+    vfs_rmdir(path);
+}
+
+static long write_at(const char *path, uint64_t offset, const void *data, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_pwrite(f, offset, data, size);
+    vfs_close(f);
+    return n;
+}
+
+static bool all_zero(const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != 0)
+            return false;
+    return true;
+}
+
+#define GIB (1ull << 30)
+
+/* A file written only at its very end (4 GiB - 4 KiB): one page of data,
+ * zeros everywhere else, its size right; nothing past 4 GiB; cut back,
+ * the page and the big page array go. */
+KTEST(ramfs_sparse_file_out_to_4_gib)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rsparse");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    uint8_t *buf = kmalloc(8192);
+    KCHECK(buf != NULL);
+    if (buf == NULL) {
+        drop_ramfs("/tmp/rsparse");
+        return;
+    }
+    memset(buf, 'E', 4096);
+    KCHECK_EQ(write_at("/tmp/rsparse/s", 4 * GIB - 4096, buf, 4096), 4096);
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 1);
+    KCHECK_EQ(inodes, 2);                       /* the root and s */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat("/tmp/rsparse/s", &info), 0);
+    KCHECK_EQ(info.size, 4 * GIB);
+
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/rsparse/s", FILE_READ | FILE_WRITE, &f), 0);
+    /* Holes read as zeros: at the start, in the middle, right before the
+     * data. And the data. */
+    memset(buf, 0xAA, 8192);
+    KCHECK_EQ(vfs_pread(f, 0, buf, 8192), 8192);
+    KCHECK(all_zero(buf, 8192));
+    memset(buf, 0xAA, 8192);
+    KCHECK_EQ(vfs_pread(f, 2 * GIB + 123, buf, 8192), 8192);
+    KCHECK(all_zero(buf, 8192));
+    memset(buf, 0xAA, 8192);
+    KCHECK_EQ(vfs_pread(f, 4 * GIB - 8192, buf, 8192), 8192);
+    KCHECK(all_zero(buf, 4096));
+    KCHECK(buf[4096] == 'E' && buf[8191] == 'E');
+    /* At and past the end: nothing. */
+    KCHECK_EQ(vfs_pread(f, 4 * GIB, buf, 1), 0);
+    /* (Past 2^63 the VFS itself may refuse the offset first.) */
+    long far = vfs_pread(f, UINT64_MAX - 1, buf, 1);
+    KCHECK(far == 0 || far == -EINVAL);
+    /* Nothing is written at or past 4 GiB; a write over the line is cut
+     * short there. */
+    KCHECK_EQ(vfs_pwrite(f, 4 * GIB, buf, 1), -EFBIG);
+    far = vfs_pwrite(f, UINT64_MAX - 10, buf, 4);
+    KCHECK(far == -EFBIG || far == -EINVAL);
+    KCHECK_EQ(vfs_pwrite(f, 4 * GIB - 1, "xy", 2), 1);
+    KCHECK_EQ(vfs_truncate(f, 4 * GIB + 1), -EFBIG);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 4 * GIB);
+
+    /* Cut back to 8 KiB: the data page goes, and so does the page array
+     * of 2^20 slots (8 MiB of heap) - checked by the heap's bytes. */
+    struct kheap_stats before, after;
+    kheap_get_stats(&before);
+    KCHECK_EQ(vfs_truncate(f, 8192), 0);
+    kheap_get_stats(&after);
+    KCHECK(before.live_bytes - after.live_bytes >= 7 * 1024 * 1024);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 0);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 8192);
+    memset(buf, 0xAA, 8192);
+    KCHECK_EQ(vfs_pread(f, 0, buf, 8192), 8192);
+    KCHECK(all_zero(buf, 8192));
+    /* Growing again by truncate is a hole, and a write in it works. */
+    KCHECK_EQ(vfs_truncate(f, 3 * GIB), 0);
+    KCHECK_EQ(vfs_pwrite(f, 3 * GIB - 2, "ok", 2), 2);
+    KCHECK_EQ(vfs_pread(f, 3 * GIB - 4, buf, 8), 4);
+    KCHECK(buf[0] == 0 && buf[1] == 0 && buf[2] == 'o' && buf[3] == 'k');
+    vfs_close(f);
+    kfree(buf);
+    KCHECK_EQ(vfs_unlink("/tmp/rsparse/s"), 0);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 0);
+    KCHECK_EQ(inodes, 1);
+    drop_ramfs("/tmp/rsparse");
+}
+
+/* The page, inode and per-folder name limits: each says -ENOSPC, and
+ * what was refused left nothing behind. statfs tells the page limit. */
+KTEST(ramfs_limits_refuse_cleanly)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rlimit");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    struct ramfs_limits bad = { .max_pages = 0, .max_inodes = 0, .max_entries = 4 };
+    KCHECK_EQ(ramfs_set_limits(fs, &bad), -EINVAL);
+    bad.max_inodes = (1ull << 20) + 1;
+    KCHECK_EQ(ramfs_set_limits(fs, &bad), -EINVAL);
+    struct ramfs_limits limits = { .max_pages = 8, .max_inodes = 6, .max_entries = 4 };
+    KCHECK_EQ(ramfs_set_limits(fs, &limits), 0);
+    struct fs_info fi;
+    KCHECK_EQ(vfs_statfs("/tmp/rlimit", &fi), 0);
+    KCHECK_EQ(fi.total_bytes, 8 * 4096);
+    KCHECK_EQ(fi.free_bytes, 8 * 4096);
+
+    /* Pages: 8, then a short write, then none. */
+    static uint8_t page[4096];
+    memset(page, 'p', sizeof page);
+    KCHECK_EQ(write_at("/tmp/rlimit/a", 0, page, 4096), 4096);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/rlimit/a", FILE_READ | FILE_WRITE, &f), 0);
+    for (unsigned i = 1; i < 7; i++)
+        KCHECK_EQ(vfs_pwrite(f, i * 4096ull, page, 4096), 4096);
+    KCHECK_EQ(vfs_pwrite(f, 7 * 4096ull + 100, page, 4096), 4096 - 100);  /* the 8th */
+    KCHECK_EQ(vfs_pwrite(f, 8 * 4096ull, page, 1), -ENOSPC);
+    /* Writing over pages it has needs none. */
+    KCHECK_EQ(vfs_pwrite(f, 4096, page, 3 * 4096), 3 * 4096);
+    struct file_info info;
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 8 * 4096ull);
+    KCHECK_EQ(vfs_statfs("/tmp/rlimit", &fi), 0);
+    KCHECK_EQ(fi.free_bytes, 0);
+    KCHECK_EQ(vfs_truncate(f, 4096), 0);          /* 7 pages back */
+    KCHECK_EQ(vfs_pwrite(f, 6 * 4096ull, page, 4096), 4096);
+    vfs_close(f);
+
+    /* Inodes: the root, a, and four more; then none of any kind. */
+    KCHECK_EQ(make_file("/tmp/rlimit", 'i', 0), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/rlimit/d"), 0);
+    KCHECK_EQ(vfs_symlink("a", "/tmp/rlimit/l"), 0);
+    KCHECK_EQ(make_file("/tmp/rlimit/d", 'i', 1), 0);
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(inodes, 6);
+    KCHECK_EQ(make_file("/tmp/rlimit", 'i', 2), -ENOSPC);
+    KCHECK_EQ(vfs_mkdir("/tmp/rlimit/e"), -ENOSPC);
+    KCHECK_EQ(vfs_symlink("a", "/tmp/rlimit/m"), -ENOSPC);
+    KCHECK_EQ(stat_file("/tmp/rlimit", 'i', 2), -ENOENT);
+    struct file_info none;
+    KCHECK_EQ(vfs_lstat("/tmp/rlimit/e", &none), -ENOENT);
+    KCHECK_EQ(vfs_lstat("/tmp/rlimit/m", &none), -ENOENT);
+
+    /* Names in one folder: the root has a, i0000, d, l = 4. A hard link
+     * adds no inode but a name: refused there, fine in d. A rename into
+     * the full folder is refused; inside it, it is not. */
+    KCHECK_EQ(vfs_link("/tmp/rlimit/a", "/tmp/rlimit/b"), -ENOSPC);
+    KCHECK_EQ(vfs_link("/tmp/rlimit/a", "/tmp/rlimit/d/b"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/rlimit/d/b", "/tmp/rlimit/b"), -ENOSPC);
+    KCHECK_EQ(vfs_lstat("/tmp/rlimit/d/b", &none), 0);
+    KCHECK_EQ(vfs_rename("/tmp/rlimit/l", "/tmp/rlimit/l2"), 0);
+    /* Room again once something goes. */
+    KCHECK_EQ(vfs_unlink("/tmp/rlimit/l2"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/rlimit/d/b", "/tmp/rlimit/b"), 0);
+    KCHECK_EQ(vfs_stat("/tmp/rlimit/b", &info), 0);
+    KCHECK_EQ(info.links, 2);
+
+    KCHECK_EQ(vfs_unlink("/tmp/rlimit/b"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/rlimit/a"), 0);
+    KCHECK_EQ(remove_file("/tmp/rlimit", 'i', 0), 0);
+    KCHECK_EQ(remove_file("/tmp/rlimit/d", 'i', 1), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/rlimit/d"), 0);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 0);
+    KCHECK_EQ(inodes, 1);
+    drop_ramfs("/tmp/rlimit");
+}
+
+/*
+ * Every allocation the file system makes failing in turn: a new file, a
+ * folder, a link, a hard link, a page array growing, a data page in the
+ * middle of a write. Each failure is -ENOSPC (or a short write) and
+ * leaves things exactly as they were: the names, the size, the bytes,
+ * the pages and inodes counted.
+ */
+KTEST(ramfs_allocation_failures_leave_it_consistent)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rfail");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    static uint8_t data[3 * 4096];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 7 + 1);
+    KCHECK_EQ(write_at("/tmp/rfail/f", 0, data, 4096), 4096);
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 1);
+    KCHECK_EQ(inodes, 2);
+    struct file_info info, none;
+
+    /* Names: the first allocation fails (the inode), then the second
+     * (the name, with its inode already made: freed again). */
+    for (int64_t after = 0; after < 2; after++) {
+        ramfs_fail_allocations(fs, after);
+        KCHECK_EQ(make_file("/tmp/rfail", 'n', 0), -ENOSPC);
+        KCHECK_EQ(vfs_mkdir("/tmp/rfail/d"), -ENOSPC);
+        ramfs_fail_allocations(fs, after);
+        KCHECK_EQ(vfs_symlink("f", "/tmp/rfail/l"), -ENOSPC);
+        ramfs_fail_allocations(fs, 0);
+        KCHECK_EQ(vfs_link("/tmp/rfail/f", "/tmp/rfail/h"), -ENOSPC);
+        ramfs_fail_allocations(fs, -1);
+        KCHECK_EQ(stat_file("/tmp/rfail", 'n', 0), -ENOENT);
+        KCHECK_EQ(vfs_lstat("/tmp/rfail/d", &none), -ENOENT);
+        KCHECK_EQ(vfs_lstat("/tmp/rfail/l", &none), -ENOENT);
+        KCHECK_EQ(vfs_lstat("/tmp/rfail/h", &none), -ENOENT);
+        KCHECK_EQ(vfs_stat("/tmp/rfail/f", &info), 0);
+        KCHECK_EQ(info.links, 1);
+        ramfs_usage(fs, &pages, &inodes);
+        KCHECK_EQ(inodes, 2);
+    }
+
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/rfail/f", FILE_READ | FILE_WRITE, &f), 0);
+    /* The page array can't grow (a write far out): nothing changes. */
+    ramfs_fail_allocations(fs, 0);
+    KCHECK_EQ(vfs_pwrite(f, 1000 * 4096ull, data, 10), -ENOSPC);
+    ramfs_fail_allocations(fs, -1);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 4096);
+    /* A write over three new pages (the array has room: 4 slots) whose
+     * second page fails: the first is written, the size grows that far,
+     * no more. */
+    ramfs_fail_allocations(fs, 1);
+    KCHECK_EQ(vfs_pwrite(f, 4096, data, 3 * 4096), 4096);
+    ramfs_fail_allocations(fs, -1);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 2 * 4096);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 2);
+    static uint8_t back[3 * 4096];
+    KCHECK_EQ(vfs_pread(f, 0, back, sizeof back), 2 * 4096);
+    KCHECK_EQ(memcmp(back, data, 4096), 0);
+    KCHECK_EQ(memcmp(back + 4096, data, 4096), 0);
+    /* The first page of a write failing: -ENOSPC, no change. */
+    ramfs_fail_allocations(fs, 0);
+    KCHECK_EQ(vfs_pwrite(f, 2 * 4096, data, 100), -ENOSPC);
+    ramfs_fail_allocations(fs, -1);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 2 * 4096);
+    /* And without failures it all works again. */
+    KCHECK_EQ(vfs_pwrite(f, 2 * 4096, data, 4096), 4096);
+    vfs_close(f);
+    KCHECK_EQ(vfs_unlink("/tmp/rfail/f"), 0);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 0);
+    KCHECK_EQ(inodes, 1);
+    drop_ramfs("/tmp/rfail");
+}
+
+/* One round of everything, near the page limit: create, write until
+ * full, truncate, rename, hard links, symbolic links, failed
+ * allocations, unlink - ending with the file system empty again. */
+static void churn(struct ktest_context *ktest_ctx, struct filesystem *fs, unsigned round)
+{
+    static uint8_t page[4096];
+    memset(page, (int)('a' + round % 26), sizeof page);
+    char path[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    for (unsigned i = 0; i < 6; i++) {
+        ksnprintf(path, sizeof path, "/tmp/rchurn/f%u", i);
+        /* Each file 3 pages; the 6th file finds the limit (16) on its
+         * second page. */
+        long expect = i < 5 ? 3 * 4096 : 4096;
+        long got = 0;
+        for (unsigned p = 0; p < 3; p++) {
+            long n = write_at(path, p * 4096ull, page, 4096);
+            if (n > 0)
+                got += n;
+        }
+        KCHECK_EQ(got, expect);
+    }
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 16);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/rchurn/f0", FILE_WRITE | FILE_TRUNCATE, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(vfs_open("/tmp/rchurn/f1", FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_truncate(f, 100), 0);
+    KCHECK_EQ(vfs_truncate(f, 50000), 0);           /* a hole: no pages */
+    vfs_close(f);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 11);
+    KCHECK_EQ(vfs_mkdir("/tmp/rchurn/d"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/rchurn/f2", "/tmp/rchurn/d/g"), 0);
+    KCHECK_EQ(vfs_link("/tmp/rchurn/d/g", "/tmp/rchurn/h"), 0);
+    KCHECK_EQ(vfs_symlink("d/g", "/tmp/rchurn/s"), 0);
+    ramfs_fail_allocations(fs, 0);
+    KCHECK_EQ(write_at("/tmp/rchurn/f0", 0, page, 4096), -ENOSPC);
+    KCHECK_EQ(vfs_mkdir("/tmp/rchurn/e"), -ENOSPC);
+    ramfs_fail_allocations(fs, -1);
+    for (unsigned i = 0; i < 6; i++) {
+        if (i == 2)
+            continue;
+        ksnprintf(path, sizeof path, "/tmp/rchurn/f%u", i);
+        ksnprintf(other, sizeof other, "/tmp/rchurn/r%u", i);
+        KCHECK_EQ(vfs_rename(path, other), 0);
+        KCHECK_EQ(vfs_unlink(other), 0);
+    }
+    KCHECK_EQ(vfs_unlink("/tmp/rchurn/s"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/rchurn/h"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/rchurn/d/g"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/rchurn/d"), 0);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 0);
+    KCHECK_EQ(inodes, 1);
+}
+
+/* Many rounds of churn near the limit give back every page and every
+ * heap block (mm/leakcheck.h: exact, not "about"). */
+KTEST(ramfs_churn_near_the_limit_leaks_nothing)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rchurn");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    struct ramfs_limits limits = { .max_pages = 16, .max_inodes = 1u << 20,
+                                   .max_entries = 1u << 20 };
+    KCHECK_EQ(ramfs_set_limits(fs, &limits), 0);
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    churn(ktest_ctx, fs, 0);                        /* warm-up */
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    for (unsigned round = 1; round <= 20; round++)
+        churn(ktest_ctx, fs, round);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    drop_ramfs("/tmp/rchurn");
+}
+
+/*
+ * Hard links and opens: a file open through one name is busy through
+ * every name (the usual ramfs). Where names of open files may go (as in
+ * /dev/shm), the data lives on through the open after its last name is
+ * gone - inode and pages counted - and goes with the last close.
+ */
+KTEST(ramfs_hard_links_open_file_outlives_its_names)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rhard");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    KCHECK_EQ(write_at("/tmp/rhard/a", 0, "first", 5), 5);
+    KCHECK_EQ(vfs_link("/tmp/rhard/a", "/tmp/rhard/b"), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/rhard/b", FILE_READ | FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/rhard/a"), -EBUSY);   /* the same file */
+    vfs_close(f);
+
+    ramfs_unlink_open(fs);
+    KCHECK_EQ(vfs_open("/tmp/rhard/a", FILE_READ | FILE_WRITE, &f), 0);
+    struct vfs_file *g;
+    KCHECK_EQ(vfs_open("/tmp/rhard/b", FILE_READ, &g), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/rhard/a"), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.links, 1);
+    KCHECK_EQ(vfs_unlink("/tmp/rhard/b"), 0);
+    /* (vfs_fstat says 1 link for 0, as for a file system without links:
+     * the names are checked instead.) */
+    KCHECK_EQ(vfs_lstat("/tmp/rhard/a", &info), -ENOENT);
+    KCHECK_EQ(vfs_lstat("/tmp/rhard/b", &info), -ENOENT);
+    /* Nameless, still there: written through one open, read through
+     * the other. */
+    KCHECK_EQ(vfs_pwrite(f, 8192, "later", 5), 5);
+    char back[8] = { 0 };
+    KCHECK_EQ(vfs_pread(g, 0, back, 5), 5);
+    KCHECK_EQ(memcmp(back, "first", 5), 0);
+    KCHECK_EQ(vfs_pread(g, 8192, back, 5), 5);
+    KCHECK_EQ(memcmp(back, "later", 5), 0);
+    uint64_t pages, inodes;
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(pages, 2);
+    KCHECK_EQ(inodes, 2);
+    /* The name is free for a new file meanwhile. */
+    KCHECK_EQ(write_at("/tmp/rhard/a", 0, "new", 3), 3);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(inodes, 3);
+    vfs_close(f);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(inodes, 3);                           /* g still holds it */
+    vfs_close(g);
+    ramfs_usage(fs, &pages, &inodes);
+    KCHECK_EQ(inodes, 2);
+    KCHECK_EQ(pages, 1);
+    KCHECK_EQ(vfs_unlink("/tmp/rhard/a"), 0);
+    drop_ramfs("/tmp/rhard");
+}
+
+/* One readdir step with a cookie of the caller's own, as two readers in
+ * turn would do (the folder's cursor follows whoever read last). */
+static int read_at(struct vfs_file *dir, uint64_t *cookie, struct file_entry *e)
+{
+    mutex_lock(&dir->fs->lock);
+    int r = dir->fs->ops->readdir(dir, cookie, e);
+    mutex_unlock(&dir->fs->lock);
+    return r;
+}
+
+/*
+ * A cookie kept while names come and go stays good: reading on from it
+ * gives every name that was there all along and not read yet exactly
+ * once, no name twice, and each name added meanwhile once - even when
+ * the entry the cookie was taken at is gone and another reader moved the
+ * folder's cursor elsewhere.
+ */
+KTEST(ramfs_readdir_cookie_survives_changes)
+{
+    struct filesystem *fs = mount_ramfs("/tmp/rcookie");
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    enum { N = 200 };
+    for (unsigned i = 0; i < N; i++)
+        KCHECK_EQ(make_file("/tmp/rcookie", 'f', i), 0);
+    struct vfs_file *dir, *other;
+    KCHECK_EQ(vfs_open("/tmp/rcookie", FILE_READ, &dir), 0);
+    KCHECK_EQ(vfs_open("/tmp/rcookie", FILE_READ, &other), 0);
+    static uint8_t seen[N], added_seen[N];
+    memset(seen, 0, sizeof seen);
+    memset(added_seen, 0, sizeof added_seen);
+    uint64_t cookie = 0, cookie2 = 0;
+    struct file_entry e;
+    unsigned bad = 0;
+    for (unsigned i = 0; i < 50; i++) {
+        KCHECK_EQ(read_at(dir, &cookie, &e), 1);
+        int n = number_of(e.name, 'f');
+        if (n < 0 || seen[n]++)
+            bad++;
+    }
+    /* Meanwhile: the entry just read goes (f0049), and one not read yet
+     * (f0100); 20 names are added; the other reader reads 150 names. */
+    KCHECK_EQ(remove_file("/tmp/rcookie", 'f', 49), 0);
+    KCHECK_EQ(remove_file("/tmp/rcookie", 'f', 100), 0);
+    for (unsigned i = 0; i < 20; i++)
+        KCHECK_EQ(make_file("/tmp/rcookie", 'n', i), 0);
+    for (unsigned i = 0; i < 150; i++)
+        KCHECK_EQ(read_at(other, &cookie2, &e), 1);
+    /* Read on from the cookie. */
+    unsigned more = 0;
+    while (read_at(dir, &cookie, &e) == 1) {
+        int n = number_of(e.name, 'f'), a = number_of(e.name, 'n');
+        if (n >= 0 && n != 100 && !seen[n])
+            seen[n] = 1;
+        else if (a >= 0 && a < 20 && !added_seen[a])
+            added_seen[a] = 1;
+        else
+            bad++;
+        more++;
+    }
+    KCHECK_EQ(bad, 0);
+    unsigned missing = 0;
+    for (unsigned i = 0; i < N; i++)
+        missing += i != 100 && !seen[i];
+    for (unsigned i = 0; i < 20; i++)
+        missing += !added_seen[i];
+    KCHECK_EQ(missing, 0);
+    KCHECK_EQ(more, (N - 50 - 1) + 20);
+    /* A cookie past everything stays at the end; a cookie of 0 starts over. */
+    KCHECK_EQ(read_at(dir, &cookie, &e), 0);
+    uint64_t far = UINT64_MAX - 1;
+    KCHECK_EQ(read_at(dir, &far, &e), 0);
+    uint64_t start = 0;
+    KCHECK_EQ(read_at(dir, &start, &e), 1);
+    vfs_close(dir);
+    vfs_close(other);
+    drop_ramfs("/tmp/rcookie");
 }

@@ -228,6 +228,25 @@ bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out);
 /* With FILE_NOFOLLOW, a link as the last part of `path` is -ELOOP. */
 int  vfs_open(const char *path, unsigned flags, struct vfs_file **out);
 void vfs_close(struct vfs_file *file);
+/*
+ * CONFINED LOOKUPS (vfs.c, "confined lookups"; kernel-internal, no system
+ * call yet - G8, docs/AI.md section 6.2). `path` is relative to the open
+ * directory `base` and must stay beneath it: an absolute path, a ".."
+ * above the base, an absolute link or a link leading out of the base, and
+ * crossing a mount point are all -EXDEV (Linux's openat2 RESOLVE_BENEATH
+ * | RESOLVE_NO_XDEV). Links inside are followed as vfs_open does (not the
+ * last part with FILE_NOFOLLOW). The usual permission checks apply. The
+ * base renamed or replaced since it was opened: -ESTALE. "" is -ENOENT
+ * ("." names the base). vfs_stat_beneath: `follow` as vfs_stat (true)
+ * or vfs_lstat (false).
+ */
+int  vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
+                      struct vfs_file **out);
+int  vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                      struct file_info *out);
+/* For the tests: `fn(arg)` runs inside every confined lookup between its
+ * walk and its operation, with no lock held (NULL: none) - to race it. */
+void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
 
 /*
  * A running program's file can't be written (debt K90): its pages are
@@ -398,6 +417,25 @@ void ramfs_unlink_open(struct filesystem *fs);
 /* For the tests: the work a ramfs has done so far - entries its readdir
  * stepped over, names its lookups compared (K143: both stay linear). */
 void ramfs_steps(struct filesystem *fs, uint64_t *readdir_steps, uint64_t *lookup_steps);
+/*
+ * A ramfs's own limits (ramfs.c, LIMITS), on top of the RAM reserve that
+ * every ramfs keeps. Reaching one is -ENOSPC. max_pages 0: no limit of
+ * its own (RAM only). The defaults: no page limit, 2^20 inodes, 2^20
+ * names per folder - also the largest values allowed (-EINVAL above them,
+ * or for 0). A limit set below what is used now refuses new things only.
+ */
+struct ramfs_limits {
+    uint64_t max_pages;             /* data pages of all its files      */
+    uint64_t max_inodes;            /* files, folders and links         */
+    uint32_t max_entries;           /* names in one folder              */
+};
+int  ramfs_set_limits(struct filesystem *fs, const struct ramfs_limits *limits);
+/* What a ramfs holds now: data pages, inodes (counting nameless open ones). */
+void ramfs_usage(struct filesystem *fs, uint64_t *pages, uint64_t *inodes);
+/* For the tests (fault injection): after `after` more allocations of its
+ * own (a name, an inode, a link's text, a page array, a data page), each
+ * further one fails as if RAM were full; -1 turns it off again. */
+void ramfs_fail_allocations(struct filesystem *fs, int64_t after);
 /* A bootfs showing the boot modules of one folder (BOOT_FOLDER_PROGRAMS or
  * BOOT_FOLDER_RESOURCES, proc/programs.h). */
 struct filesystem *bootfs_create(const char *folder);

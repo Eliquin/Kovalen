@@ -1,0 +1,508 @@
+/*
+ * beneath_test.c - confined lookups (vfs_open_beneath, vfs_stat_beneath;
+ * fs/vfs.c, "confined lookups"): a path relative to an open folder that
+ * must stay beneath it - the VFS part of giving an agent one folder
+ * (docs/AI.md, FR-05 and FR-10).
+ *
+ * What is checked:
+ *   - what is allowed: names, ".", "..", links and link chains that stay
+ *     inside, a link to a folder inside, creating a file, through a
+ *     dangling link too;
+ *   - every way out, refused with -EXDEV and leaving no trace: "..",
+ *     "../..", "a/../../x", absolute paths, a link to "/", an absolute
+ *     link (even to a file inside), a relative link out, a chain whose
+ *     last link leads out, a mount point (as the target, on the way, and
+ *     through a link); and -ELOOP for a link loop;
+ *   - races, made to happen at the worst moment with the test hook
+ *     (vfs_beneath_set_test_hook): a folder on the path renamed out of the
+ *     base, a folder swapped for a link out, the base itself renamed away
+ *     and something else put in its place, a file system mounted on the
+ *     path - none lets the lookup reach outside;
+ *   - the same race for real, on every CPU: one thread swaps a folder for
+ *     a link out of the base over and over while another opens through
+ *     it; every open that succeeds reads the file inside, never the one
+ *     outside;
+ *   - the permission checks still apply (a closed folder inside).
+ *
+ * Each test mounts a ramfs of its own (/tmp/ktbn): the base is its
+ * folder "box", next to the file "outside" that must never be reached.
+ */
+#include "test/ktest.h"
+#include "fs/vfs.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/format.h"
+
+#define V   "/tmp/ktbn"
+#define BOX V "/box"
+
+static int put(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text) ? 0 : -EIO;
+}
+
+/* The volume with its tree; the base opened in *base. */
+static int setup(struct vfs_file **base)
+{
+    int err = vfs_mkdir(V);
+    struct filesystem *fs = err == 0 ? ramfs_create(UID_ROOT, GID_ROOT, 0755) : NULL;
+    if (err == 0 && fs == NULL)
+        err = -ENOMEM;
+    if (err == 0 && (err = vfs_mount(V, fs)) < 0) {
+        fs->ops->unmount(fs);
+        kfree(fs);
+    }
+    /* Open folders may be renamed here (as on ext4 and Unix): the race
+     * tests rename the base itself while it is open. */
+    if (err == 0)
+        ramfs_unlink_open(fs);
+    static const char *const dirs[] = { BOX, BOX "/sub", BOX "/mnt", V "/decoy" };
+    for (size_t i = 0; err == 0 && i < sizeof dirs / sizeof dirs[0]; i++)
+        err = vfs_mkdir(dirs[i]);
+    if (err == 0)
+        err = put(V "/outside", "secret");
+    if (err == 0)
+        err = put(V "/decoy/deep", "DECOY");
+    if (err == 0)
+        err = put(BOX "/file", "inside");
+    if (err == 0)
+        err = put(BOX "/sub/deep", "deep");
+    static const char *const links[][2] = {
+        { "..", BOX "/up" },                    /* out: the volume       */
+        { "../outside", BOX "/up2" },           /* out: a file           */
+        { "sub/deep", BOX "/in" },              /* inside                */
+        { "sub", BOX "/insub" },                /* a folder inside       */
+        { "../file", BOX "/sub/back" },         /* up, but still inside  */
+        { "../../outside", BOX "/sub/escape" }, /* out, from deeper      */
+        { "/", BOX "/root" },                   /* absolute: out         */
+        { BOX "/file", BOX "/abs_in" },         /* absolute, even inside */
+        { "chain2", BOX "/chain1" },
+        { "chain3", BOX "/chain2" },
+        { "file", BOX "/chain3" },
+        { "chainout2", BOX "/chainout1" },
+        { "../outside", BOX "/chainout2" },
+        { "loop", BOX "/loop" },
+        { "mnt", BOX "/tomnt" },
+        { "newfile", BOX "/dangling" },
+    };
+    for (size_t i = 0; err == 0 && i < sizeof links / sizeof links[0]; i++)
+        err = vfs_symlink(links[i][0], links[i][1]);
+    /* A file system mounted inside the base. */
+    struct filesystem *inner = err == 0 ? ramfs_create(UID_ROOT, GID_ROOT, 0755) : NULL;
+    if (err == 0 && inner == NULL)
+        err = -ENOMEM;
+    if (err == 0 && (err = vfs_mount(BOX "/mnt", inner)) < 0) {
+        inner->ops->unmount(inner);
+        kfree(inner);
+    }
+    if (err == 0)
+        err = put(BOX "/mnt/x", "mounted");
+    if (err == 0)
+        err = vfs_open(BOX, FILE_READ | FILE_DIRECTORY, base);
+    return err;
+}
+
+/* Everything under V, then V itself. Nothing may be left for the next
+ * test, whatever failed. */
+static void remove_tree(const char *path)
+{
+    struct file_info info;
+    if (vfs_lstat(path, &info) < 0)
+        return;
+    if (info.type != FILE_TYPE_DIR) {
+        vfs_unlink(path);
+        return;
+    }
+    struct vfs_file *dir;
+    if (vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return;
+    struct file_entry e;
+    char child[FILE_PATH_MAX];
+    /* Each pass removes what it read; read again from the start until a
+     * pass finds nothing left to remove (a few passes at most). */
+    for (int pass = 0, again = 1; again && pass < 8; pass++) {
+        again = 0;
+        vfs_seek(dir, 0, SEEK_SET);
+        while (vfs_readdir(dir, &e) == 1) {
+            ksnprintf(child, sizeof child, "%s/%s", path, e.name);
+            if (vfs_mounted_at(child) != NULL)
+                continue;
+            remove_tree(child);
+            again = 1;
+        }
+    }
+    vfs_close(dir);
+    vfs_rmdir(path);
+}
+
+static void teardown(struct vfs_file *base)
+{
+    vfs_beneath_set_test_hook(NULL, NULL);
+    if (base != NULL)
+        vfs_close(base);
+    vfs_unmount(BOX "/mnt");
+    remove_tree(BOX);
+    vfs_unlink(V "/outside");
+    remove_tree(V "/decoy");
+    remove_tree(V "/moved");
+    remove_tree(V "/box_away");
+    vfs_unmount(V);
+    vfs_rmdir(V);
+}
+
+/* Open `path` beneath `base` and read it: 0 and its text in `out`, or the
+ * error. */
+static int read_beneath(struct vfs_file *base, const char *path, char *out, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open_beneath(base, path, FILE_READ, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_read(f, out, size - 1);
+    vfs_close(f);
+    if (n < 0)
+        return (int)n;
+    out[n] = '\0';
+    return 0;
+}
+
+#define READS(path, text) do {                                               \
+        char got_[32];                                                       \
+        KCHECK_EQ(read_beneath(base, (path), got_, sizeof got_), 0);         \
+        KCHECK_EQ(strcmp(got_, (text)), 0);                                  \
+    } while (0)
+
+/* Refused both ways, opening and stat. */
+#define REFUSED(path, error) do {                                            \
+        struct vfs_file *f_;                                                 \
+        struct file_info i_;                                                 \
+        KCHECK_EQ(vfs_open_beneath(base, (path), FILE_READ, &f_), (error));  \
+        KCHECK_EQ(vfs_stat_beneath(base, (path), true, &i_), (error));       \
+    } while (0)
+
+KTEST(beneath_allows_what_stays_inside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    READS("file", "inside");
+    READS("./file", "inside");
+    READS("sub/../file", "inside");
+    READS("sub/./deep", "deep");
+    READS("sub//deep", "deep");
+    READS("in", "deep");                    /* a link inside */
+    READS("insub/deep", "deep");            /* through a link to a folder */
+    READS("sub/back", "inside");            /* "../file" from sub */
+    READS("chain1", "inside");              /* three links */
+
+    /* The base itself, and a folder, open as folders. */
+    struct vfs_file *d;
+    KCHECK_EQ(vfs_open_beneath(base, ".", FILE_READ | FILE_DIRECTORY, &d), 0);
+    vfs_close(d);
+    KCHECK_EQ(vfs_open_beneath(base, "sub/", FILE_READ | FILE_DIRECTORY, &d), 0);
+    vfs_close(d);
+    KCHECK_EQ(vfs_open_beneath(base, "file", FILE_READ | FILE_DIRECTORY, &d), -ENOTDIR);
+    KCHECK_EQ(vfs_open_beneath(base, "nothing", FILE_READ, &d), -ENOENT);
+    KCHECK_EQ(vfs_open_beneath(base, "", FILE_READ, &d), -ENOENT);
+
+    /* stat follows a link unless told not to. */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat_beneath(base, "in", true, &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_FILE);
+    KCHECK_EQ(info.size, 4);
+    KCHECK_EQ(vfs_stat_beneath(base, "in", false, &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);
+    /* Not following the last part looks at the link itself - also one
+     * that leads out, which is only a name inside. */
+    KCHECK_EQ(vfs_stat_beneath(base, "root", false, &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_open_beneath(base, "in", FILE_READ | FILE_NOFOLLOW, &d), -ELOOP);
+
+    /* Creating: a new name, and through a dangling link (its target). */
+    KCHECK_EQ(vfs_open_beneath(base, "sub/made", FILE_WRITE | FILE_CREATE, &d), 0);
+    vfs_close(d);
+    KCHECK_EQ(vfs_stat(BOX "/sub/made", &info), 0);
+    KCHECK_EQ(vfs_open_beneath(base, "dangling", FILE_WRITE | FILE_CREATE, &d), 0);
+    vfs_close(d);
+    KCHECK_EQ(vfs_stat(BOX "/newfile", &info), 0);
+    /* The open file knows where it is. */
+    KCHECK_EQ(vfs_open_beneath(base, "insub/deep", FILE_READ, &d), 0);
+    if (d != NULL) {
+        KCHECK_EQ(strcmp(d->path, BOX "/sub/deep"), 0);
+        vfs_close(d);
+    }
+    teardown(base);
+}
+
+KTEST(beneath_refuses_every_way_out)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    /* "..": on its own, twice, after a name, at the end. */
+    REFUSED("..", -EXDEV);
+    REFUSED("../..", -EXDEV);
+    REFUSED("../outside", -EXDEV);
+    REFUSED("./../outside", -EXDEV);
+    REFUSED("sub/../../outside", -EXDEV);
+    REFUSED("sub/../..", -EXDEV);
+    REFUSED("sub/deep/../../../outside", -EXDEV);
+    /* Absolute paths, even to the base itself. */
+    REFUSED("/tmp/ktbn/outside", -EXDEV);
+    REFUSED(BOX "/file", -EXDEV);
+    REFUSED("/", -EXDEV);
+    /* Links out: "..", relative, from deeper, absolute, a chain whose
+     * last link leads out, and on the way to more. */
+    REFUSED("up", -EXDEV);
+    REFUSED("up/outside", -EXDEV);
+    REFUSED("up2", -EXDEV);
+    REFUSED("sub/escape", -EXDEV);
+    REFUSED("root", -EXDEV);
+    REFUSED("root/tmp/ktbn/outside", -EXDEV);
+    REFUSED("abs_in", -EXDEV);
+    REFUSED("chainout1", -EXDEV);
+    REFUSED("insub/escape", -EXDEV);
+    REFUSED("loop", -ELOOP);
+    /* Another file system mounted inside: as the target, on the way,
+     * spelled another way, and through a link. */
+    REFUSED("mnt", -EXDEV);
+    REFUSED("mnt/x", -EXDEV);
+    REFUSED("sub/../mnt/x", -EXDEV);
+    REFUSED("tomnt/x", -EXDEV);
+
+    /* Creating out of the base: refused, and nothing made. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open_beneath(base, "../evil", FILE_WRITE | FILE_CREATE, &f), -EXDEV);
+    KCHECK_EQ(vfs_open_beneath(base, "up/evil", FILE_WRITE | FILE_CREATE, &f), -EXDEV);
+    KCHECK_EQ(vfs_open_beneath(base, "up2", FILE_WRITE | FILE_TRUNCATE, &f), -EXDEV);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(V "/evil", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.size, 6);                    /* not emptied */
+
+    /* A base that is not a folder, bad arguments. */
+    struct vfs_file *file;
+    KCHECK_EQ(vfs_open(BOX "/file", FILE_READ, &file), 0);
+    KCHECK_EQ(vfs_open_beneath(file, "x", FILE_READ, &f), -ENOTDIR);
+    vfs_close(file);
+    KCHECK_EQ(vfs_open_beneath(base, "file", 0x100u, &f), -EINVAL);
+    KCHECK_EQ(vfs_open_beneath(base, NULL, FILE_READ, &f), -EINVAL);
+    char longer[FILE_PATH_MAX + 8];
+    memset(longer, 'a', sizeof longer - 1);
+    longer[sizeof longer - 1] = '\0';
+    KCHECK_EQ(vfs_open_beneath(base, longer, FILE_READ, &f), -ENAMETOOLONG);
+    teardown(base);
+}
+
+/* --------------------------------------------------------------- races -- */
+
+/* What the hook does, once, in the middle of a lookup. */
+enum race { RACE_MOVE_OUT, RACE_SWAP_FOR_LINK, RACE_REPLACE_BASE, RACE_MOUNT };
+
+struct race_state {
+    enum race what;
+    int done;
+    int err;                                    /* of the hook's own work */
+    struct filesystem *mounted;
+};
+
+static void race_hook(void *arg)
+{
+    struct race_state *r = arg;
+    if (r->done++)
+        return;
+    switch (r->what) {
+    case RACE_MOVE_OUT:                         /* sub goes out of the base */
+        r->err = vfs_rename(BOX "/sub", V "/moved");
+        break;
+    case RACE_SWAP_FOR_LINK:                    /* sub becomes a link out */
+        r->err = vfs_rename(BOX "/sub", BOX "/sub_real");
+        if (r->err == 0)
+            r->err = vfs_symlink("../decoy", BOX "/sub");
+        break;
+    case RACE_REPLACE_BASE:                     /* another folder at its path */
+        r->err = vfs_rename(BOX, V "/box_away");
+        if (r->err == 0)
+            r->err = vfs_mkdir(BOX);
+        if (r->err == 0)
+            r->err = put(BOX "/file", "impostor");
+        break;
+    case RACE_MOUNT:                            /* a file system on the path */
+        r->mounted = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+        r->err = r->mounted == NULL ? -ENOMEM : vfs_mount(BOX "/sub", r->mounted);
+        if (r->err == 0)
+            r->err = put(BOX "/sub/deep", "mounted");
+        break;
+    }
+}
+
+KTEST(beneath_races_never_escape)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    char got[32];
+    struct file_info info;
+
+    /* A folder on the path renamed out of the base: the lookup finds
+     * nothing (the file is still there, outside). The hook's state is
+     * static: a failed check returns at once, and a hook left installed
+     * must not point at a stack frame that is gone. */
+    static struct race_state r;
+    r = (struct race_state){ .what = RACE_MOVE_OUT };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    KCHECK_EQ(read_beneath(base, "sub/deep", got, sizeof got), -ENOENT);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(r.err, 0);
+    KCHECK_EQ(vfs_stat(V "/moved/deep", &info), 0);
+    KCHECK_EQ(vfs_rename(V "/moved", BOX "/sub"), 0);
+
+    /* A folder swapped for a link out: never followed (stat too). */
+    r = (struct race_state){ .what = RACE_SWAP_FOR_LINK };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    KCHECK_EQ(read_beneath(base, "sub/deep", got, sizeof got), -ENOTDIR);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(r.err, 0);
+    /* (Swapped already, no hook: now the walk itself sees the link out.) */
+    KCHECK_EQ(vfs_stat_beneath(base, "sub/deep", true, &info), -EXDEV);
+    KCHECK_EQ(vfs_unlink(BOX "/sub"), 0);
+    KCHECK_EQ(vfs_rename(BOX "/sub_real", BOX "/sub"), 0);
+    r = (struct race_state){ .what = RACE_SWAP_FOR_LINK };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    KCHECK_EQ(vfs_stat_beneath(base, "sub/deep", true, &info), -ENOTDIR);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(vfs_unlink(BOX "/sub"), 0);
+    KCHECK_EQ(vfs_rename(BOX "/sub_real", BOX "/sub"), 0);
+
+    /* The base renamed away and another folder put at its path: the
+     * handle's folder is not that one (-ESTALE), for open and stat. */
+    vfs_unmount(BOX "/mnt");                    /* (a mount point can't move) */
+    r = (struct race_state){ .what = RACE_REPLACE_BASE };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    KCHECK_EQ(read_beneath(base, "file", got, sizeof got), -ESTALE);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(r.err, 0);
+    KCHECK_EQ(vfs_stat_beneath(base, "file", true, &info), -ESTALE);
+    remove_tree(BOX);
+    KCHECK_EQ(vfs_rename(V "/box_away", BOX), 0);
+    READS("file", "inside");                    /* back where it was: fine again */
+
+    /* A file system mounted on the path meanwhile: not crossed. */
+    r = (struct race_state){ .what = RACE_MOUNT };
+    vfs_beneath_set_test_hook(race_hook, &r);
+    KCHECK_EQ(read_beneath(base, "sub/deep", got, sizeof got), -EXDEV);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(r.err, 0);
+    KCHECK_EQ(vfs_unlink(BOX "/sub/deep"), 0);
+    KCHECK_EQ(vfs_unmount(BOX "/sub"), 0);
+    READS("sub/deep", "deep");
+    teardown(base);
+}
+
+/* --------------------------------------------- the race for real (SMP) -- */
+
+#define SWAPS 300
+
+struct swapper {
+    volatile bool stop;
+    int errors;
+};
+
+/* Swap sub for a link out of the base and back, over and over. */
+static int swapper_main(void *argument)
+{
+    struct swapper *s = argument;
+    for (int i = 0; i < SWAPS && !s->stop; i++) {
+        s->errors += vfs_rename(BOX "/sub", BOX "/sub_real") != 0;
+        s->errors += vfs_symlink("../decoy", BOX "/sub") != 0;
+        thread_yield();
+        s->errors += vfs_unlink(BOX "/sub") != 0;
+        s->errors += vfs_rename(BOX "/sub_real", BOX "/sub") != 0;
+        thread_yield();
+    }
+    return 0;
+}
+
+KTEST(beneath_concurrent_swaps_never_reach_outside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct swapper s = { 0 };
+    struct thread *t = thread_create("beneath swapper", swapper_main, &s);
+    KCHECK(t != NULL);
+    unsigned inside = 0, refused = 0, decoy = 0, other = 0;
+    for (int i = 0; t != NULL && !thread_finished(t) && i < 100000; i++) {
+        char got[32];
+        int err = read_beneath(base, "sub/deep", got, sizeof got);
+        if (err == 0 && strcmp(got, "deep") == 0)
+            inside++;
+        else if (err == 0)
+            decoy++;                            /* read something else: out */
+        else if (err == -ENOENT || err == -ENOTDIR || err == -EXDEV || err == -ELOOP)
+            refused++;
+        else
+            other++;
+        struct file_info info;
+        err = vfs_stat_beneath(base, "sub/deep", true, &info);
+        if (err == 0 && info.size != 4)
+            decoy++;
+    }
+    if (t != NULL) {
+        s.stop = true;
+        KCHECK_EQ(thread_join(t), 0);
+    }
+    KCHECK_EQ(s.errors, 0);
+    KCHECK_EQ(decoy, 0);
+    KCHECK_EQ(other, 0);
+    KCHECK(inside > 0);
+    (void)refused;
+    teardown(base);
+}
+
+/* The usual permission checks hold through a confined lookup: a closed
+ * folder inside the base is closed to someone else. */
+static void as_other(struct ktest_context *ktest_ctx, struct vfs_file *base)
+{
+    char got[32];
+    KCHECK_EQ(read_beneath(base, "sub/deep", got, sizeof got), -EACCES);
+    KCHECK_EQ(read_beneath(base, "file", got, sizeof got), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open_beneath(base, "mine", FILE_WRITE | FILE_CREATE, &f), -EACCES);
+}
+
+KTEST(beneath_keeps_the_permission_checks)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    KCHECK_EQ(vfs_chmod(BOX "/sub", 0700), 0);
+    struct cred old = cred_set_current((struct cred){ 1234, 1234 });
+    as_other(ktest_ctx, base);
+    cred_set_current(old);
+    teardown(base);
+}
