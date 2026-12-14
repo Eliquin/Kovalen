@@ -28,7 +28,9 @@
  *                                                           boot files' hash check;
  *                                                           version 3: the boot options;
  *                                                           version 4: the boot's steps
- *                                                           and their times
+ *                                                           and their times; version 5:
+ *                                                           the commit it was built from
+ *                                                           (the version history below)
  *   HWINFO_LOG          char text[size]            0        the kernel log as text (root only)
  *   HWINFO_WATCHDOG     struct hwinfo_watchdog     0        the kernel watchdog's counts and
  *                                                           its last events (throttling,
@@ -83,8 +85,13 @@
  *                         more: 2 needs HWINFO_SYSTEM_V2_SIZE); version 3:
  *                         the boot options (HWINFO_SYSTEM_V3_SIZE);
  *                         version 4: the boot steps' times
- *                         (HWINFO_SYSTEM_V4_SIZE); version 5: the commit
- *                         the kernel was built from (the whole structure)
+ *                         (HWINFO_SYSTEM_V4_SIZE bytes or more); version 5:
+ *                         the commit the kernel was built from (the whole
+ *                         structure). Each HWINFO_SYSTEM_Vn_SIZE is where
+ *                         version n ENDS - version n+1's first field - so
+ *                         a caller with an older, shorter structure gets
+ *                         exactly the fields it knows and the version
+ *                         those make up.
  *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
  *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
  *                         the whole: 1)

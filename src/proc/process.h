@@ -336,6 +336,10 @@ struct process {
      * (abi/pipe.h, PIPE_SPAWN): bit i set = console calls use handle i.
      * Set before the first thread runs, never changed. */
     uint8_t            std_redirected;
+    /* The objects installed as its standard handles at spawn - compared,
+     * never used (no reference held): a handle number reused later for
+     * something else is not one of them (process_std_inheritable). */
+    const struct kobject *std_installed[3];
     /* K144: its SYS_LOG rate limit (proc/program_log.c), under that
      * file's lock. Zeroed: a full bucket. */
     struct program_log_bucket log_bucket;
@@ -415,6 +419,18 @@ int  process_spawn_as(const char *program, const char *const *argv, size_t argc,
  * 0-2). The objects are only borrowed: the child takes its own references.
  */
 struct kobject;
+/*
+ * May `object` (with `rights`, in p's handle `slot` 0-2) become a child's
+ * standard handle `slot`? Only a pipe end or a file going the right way
+ * (READ for input, WRITE for output), and only if it may leave p at all:
+ * RIGHT_TRANSFER, or it is the very object p was given as that standard
+ * handle when it started. A port, a thread or a display handle that
+ * happens to sit in slot 1 never goes (G4 review). The rights the child
+ * gets: the direction's right, plus RIGHT_TRANSFER if p had it.
+ */
+bool process_std_inheritable(const struct process *p, int slot, const struct kobject *object,
+                             uint32_t rights, uint32_t *child_rights);
+
 struct spawn_std {
     struct kobject *object[3];
     uint32_t        rights[3];
@@ -644,6 +660,11 @@ size_t process_group_count(int64_t group);
  * kernel on behalf of `sender_pid`; process 1 and the protected security
  * service are skipped. Returns how many were signalled. */
 size_t process_group_signal(int64_t group, int signal, int64_t sender_pid);
+/* Kill every process in resource group `g` that `who` may signal (its
+ * own account's; root: any), but never process 1 or the protected
+ * security service: the processes killed. (PROCESS_RGROUP_KILL.) */
+struct rgroup;
+size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64_t sender_pid);
 
 /*
  * For the kernel tests only: with a hook set, the end of process 1 calls

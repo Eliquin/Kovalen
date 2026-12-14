@@ -142,7 +142,8 @@ void crypt_wipe_all(void);
  * four ("K7QM-..."), `out` at least CRYPT_RECOVERY_TEXT bytes. Typed
  * back, case and dashes don't matter (crypt_recovery_normalize). */
 #define CRYPT_RECOVERY_TEXT 48
-void crypt_recovery_make(char *out);
+/* 0, or -EAGAIN if the random generator is not seeded (lib/random.h). */
+int crypt_recovery_make(char *out);
 /* Upper case, no dashes or spaces. False if it can't be a recovery key. */
 bool crypt_recovery_normalize(const char *typed, char *out, size_t size);
 

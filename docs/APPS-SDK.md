@@ -61,6 +61,30 @@ not given). Before unpacking anything, the installer
 `tests/make-kapps.py` builds one hostile package for each case, and
 `src/proc/kapp_test.c` checks that each one is refused.
 
+### Reserved fields and unused arguments (G4)
+
+So that a field or an argument can be given a meaning later without an
+old program's leftovers being read as one:
+
+* **Reserved fields in structures a program passes in must be 0**, and
+  so must flag bits that are not defined: anything else is `-EINVAL`.
+* **Arguments a header's table gives as `0` must be 0**, for example
+  `MEMORY_UNMAP`'s third (`-EINVAL` otherwise). Every library (Kovalen's
+  `syscallN`, musl's `KVn`) passes them as 0.
+* **Reserved fields the kernel writes are 0.**
+* **Registers past a call's documented arguments are ignored**, as on
+  Linux. A library may leave them as they were: musl's three-argument
+  calls do.
+* **Two documented exceptions in version 1**, kept because musl passes
+  Linux's own structures through:
+  * `struct signal_stack.reserved` is the padding of Linux's `stack_t`;
+  * `memory_map_request.handle` and `.offset` with `MEMORY_ANONYMOUS`
+    carry mmap's `fd = -1` and its offset.
+
+  Both are ignored.
+
+A new operation or structure follows the rule from the start.
+
 ## 2. The SDK: `make app-sdk`
 
 ```bash

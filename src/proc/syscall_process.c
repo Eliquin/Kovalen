@@ -28,6 +28,8 @@
 #include "shell/power.h"
 #include "session/session.h"
 #include "mm/kheap.h"
+#include "mm/pmm.h"
+#include "sched/rgroup.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
 #include "lib/string.h"
@@ -143,15 +145,23 @@ static int64_t status_op(uint64_t handle, uint64_t out)
     return copy_to_user((void *)out, &status, sizeof status) < 0 ? -EFAULT : 0;
 }
 
-static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
+/* PROCESS_SPAWN, and PROCESS_RGROUP_SPAWN (`group` not NULL: its request
+ * is always a struct process_spawn_env). One copy of the request: what
+ * is checked is what is used (G4 review: it was read twice). */
+static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup *group)
 {
     struct process_spawn_env request_env;
     struct process_spawn request;
     if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
         return -EFAULT;
-    if ((request.flags & PROCESS_SPAWN_ENVIRONMENT) &&
+    bool with_env = (request.flags & PROCESS_SPAWN_ENVIRONMENT) != 0;
+    if ((with_env || group != NULL) &&
         copy_from_user(&request_env, (const void *)request_user, sizeof request_env) < 0)
         return -EFAULT;
+    if (with_env || group != NULL)
+        request = request_env.spawn;    /* the same bytes, from the one copy */
+    if (group != NULL && !with_env && (request_env.envp != 0 || request_env.envc != 0))
+        return -EINVAL;                 /* the ABI's rule: unused means 0 */
     /* The answer's place is written now, while a bad one can still be
      * refused without a child: once the child runs, the caller must be
      * able to learn its handle. */
@@ -254,14 +264,13 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
     }
     /* Its environment, copied in now (proc/environment.h). */
     struct spawn_env env = { 0 };
-    if (request.flags & PROCESS_SPAWN_ENVIRONMENT)
+    if (with_env)
         result = env_copy_from_user(request_env.envp, request_env.envc, &env);
     struct process *child = NULL;
     if (result >= 0)
         result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
                                       &cred, flags,
-                                      (request.flags & PROCESS_SPAWN_ENVIRONMENT) ? &env : NULL,
-                                      &child);
+                                      with_env ? &env : NULL, group, &child);
     env_free(&env);
     pipe_spawn_std_put(&std);
     if (result < 0) {
@@ -317,16 +326,164 @@ static int64_t group_count_op(int64_t group)
     return (int64_t)process_group_count(group);
 }
 
+/* ------------------------------------------------------ resource groups -- */
+
+/* A handle to a resource group: one reference to it (sched/rgroup.h). */
+struct rgroup_object {
+    struct kobject object;
+    struct rgroup *group;
+};
+
+static void rgroup_object_destroy(struct kobject *object)
+{
+    struct rgroup_object *o = (struct rgroup_object *)object;
+    rgroup_put(o->group);
+    kfree(o);
+}
+
+static const struct kobject_ops rgroup_object_ops = {
+    .destroy = rgroup_object_destroy,
+};
+
+/* The limits from user memory, checked; `creating`: the name may be set. */
+static int read_limits(uint64_t user_in, bool creating, struct process_rgroup_limits *out)
+{
+    if (copy_from_user(out, (const void *)user_in, sizeof *out) < 0)
+        return -EFAULT;
+    if (out->reserved != 0 || out->cpu_permille > PROCESS_RGROUP_CPU_MAX)
+        return -EINVAL;
+    if (memchr(out->name, '\0', sizeof out->name) == NULL)
+        return -EINVAL;                 /* no terminator */
+    if (!creating && out->name[0] != '\0')
+        return -EINVAL;                 /* a name is given once */
+    if (out->memory_bytes > UINT64_MAX - (PAGE_SIZE - 1))
+        return -EINVAL;
+    return 0;
+}
+
+static int apply_limits(struct rgroup *g, const struct process_rgroup_limits *l)
+{
+    uint64_t pages = (l->memory_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    int err = rgroup_set_memory_limit(g, pages);
+    if (err == 0)
+        err = rgroup_set_cpu_cap(g, l->cpu_permille);
+    return err;
+}
+
+static int64_t rgroup_create_op(uint64_t user_in)
+{
+    struct process_rgroup_limits l;
+    int err = read_limits(user_in, true, &l);
+    if (err < 0)
+        return err;
+    struct rgroup_object *o = kzalloc(sizeof *o);
+    if (o == NULL)
+        return -ENOMEM;
+    o->group = rgroup_create(l.name[0] != '\0' ? l.name : "group");
+    if (o->group == NULL) {
+        kfree(o);
+        return -ENOMEM;
+    }
+    kobject_init(&o->object, KOBJECT_RGROUP, &rgroup_object_ops);
+    err = apply_limits(o->group, &l);
+    int64_t handle = err < 0 ? err
+                             : handle_install(&process_current()->handles, &o->object,
+                                              RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER);
+    kobject_put(&o->object);            /* the table holds its own, if any */
+    return handle;
+}
+
+/* The group behind a handle with `needed`; a reference for the caller. */
+static int rgroup_from_handle(uint64_t handle, uint32_t needed, struct kobject **object,
+                              struct rgroup **group)
+{
+    int err = handle_get(&process_current()->handles, handle_from_user(handle), KOBJECT_RGROUP,
+                         needed, object, NULL);
+    if (err == 0)
+        *group = ((struct rgroup_object *)*object)->group;
+    return err;
+}
+
+static int64_t rgroup_limits_op(uint64_t handle, uint64_t user_in)
+{
+    struct process_rgroup_limits l;
+    int err = read_limits(user_in, false, &l);
+    if (err < 0)
+        return err;
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    err = rgroup_from_handle(handle, RIGHT_WRITE, &object, &g);
+    if (err < 0)
+        return err;
+    err = apply_limits(g, &l);
+    kobject_put(object);
+    return err;
+}
+
+static int64_t rgroup_stats_op(uint64_t handle, uint64_t user_out)
+{
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    int err = rgroup_from_handle(handle, RIGHT_READ, &object, &g);
+    if (err < 0)
+        return err;
+    struct rgroup_stats st;
+    rgroup_get_stats(g, &st);
+    struct process_rgroup_stats out;
+    memset(&out, 0, sizeof out);
+    out.id = st.id;
+    out.memory_limit_bytes = st.memory_limit_pages * PAGE_SIZE;
+    out.committed_bytes = st.committed_pages * PAGE_SIZE;
+    out.cpu_permille = st.cpu_cap_permille;
+    out.processes = st.members;
+    out.cpu_ns = st.cpu_ns;
+    out.capped_periods = st.capped_periods;
+    strlcpy(out.name, g->name, sizeof out.name);
+    kobject_put(object);
+    return copy_to_user((void *)user_out, &out, sizeof out) < 0 ? -EFAULT : 0;
+}
+
+static int64_t rgroup_spawn_op(uint64_t request, uint64_t handle, uint64_t out)
+{
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    int err = rgroup_from_handle(handle, RIGHT_WRITE, &object, &g);
+    if (err < 0)
+        return err;
+    int64_t result = spawn_op(request, out, g);     /* the child holds its own */
+    kobject_put(object);
+    return result;
+}
+
+static int64_t rgroup_kill_op(uint64_t handle)
+{
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    int err = rgroup_from_handle(handle, RIGHT_WRITE, &object, &g);
+    if (err < 0)
+        return err;
+    struct process *me = process_current();
+    struct cred cred = process_cred(me);
+    size_t killed = process_rgroup_kill(g, &cred, process_pid(me));
+    kobject_put(object);
+    return (int64_t)killed;
+}
+
 int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
-    (void)c; (void)d;
+    (void)d;
     switch (op) {
-    case PROCESS_OPEN:         return open_op((int64_t)a);
-    case PROCESS_STATUS:       return status_op(a, b);
-    case PROCESS_SPAWN:        return spawn_op(a, b);
-    case PROCESS_GROUP_SIGNAL: return group_signal_op((int64_t)a, b);
-    case PROCESS_GROUP_COUNT:  return group_count_op((int64_t)a);
-    default:                   return -EINVAL;
+    case PROCESS_OPEN:          return open_op((int64_t)a);
+    case PROCESS_STATUS:        return status_op(a, b);
+    case PROCESS_SPAWN:         return spawn_op(a, b, NULL);
+    case PROCESS_GROUP_SIGNAL:  return group_signal_op((int64_t)a, b);
+    case PROCESS_GROUP_COUNT:   return group_count_op((int64_t)a);
+    case PROCESS_RGROUP_CREATE: return rgroup_create_op(a);
+    case PROCESS_RGROUP_LIMITS: return rgroup_limits_op(a, b);
+    case PROCESS_RGROUP_STATS:  return rgroup_stats_op(a, b);
+    case PROCESS_RGROUP_SPAWN:  return rgroup_spawn_op(a, b, c);
+    case PROCESS_RGROUP_KILL:   return rgroup_kill_op(a);
+    default:                    return -EINVAL;
     }
 }
 

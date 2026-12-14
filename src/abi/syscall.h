@@ -315,6 +315,7 @@ struct login_info {
 #define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
+#define RIGHTS_KNOWN    (RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER)
 
 /* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
  * argument's milliseconds (0: just look), then return 0. A program that
@@ -431,6 +432,11 @@ _Static_assert(sizeof(struct console_mode) == 8, "struct console_mode is ABI");
                                      * may take beyond PORT_QUEUE_MAX     */
 #define PORT_NAME_MAX      32       /* including the terminating '\0'         */
 #define NO_HANDLE          (-1)     /* "no handle attached"                   */
+/* SYS_PORT_SEND: `attach` is a handle with RIGHT_TRANSFER, or NO_HANDLE
+ * (then attach_rights is not looked at). attach_rights holds only
+ * RIGHTS_KNOWN bits, else -EINVAL; the receiver gets those of them the
+ * sender has, never RIGHT_RECEIVE. A handle number above 32 bits is
+ * -EBADF. */
 #define TIMEOUT_FOREVER    UINT64_MAX
 
 /* Filled in by SYS_PORT_RECEIVE. */

@@ -509,15 +509,23 @@ int pipe_spawn_std_get(const int32_t request_std[3], struct spawn_std *out)
             result = -EBADF;                /* input from a write end, or v.v. */
         else if (!(rights & (input ? RIGHT_READ : RIGHT_WRITE)))
             result = -EPERM;
-        std.rights[i] = rights;
+        /* Only what may leave this process (process_std_inheritable):
+         * transferable, or what it was itself given as this std handle. */
+        else if (!process_std_inheritable(me, i, std.object[i], rights, &std.rights[i]))
+            result = -EPERM;
     }
     /* With PIPE_SPAWN_INHERIT for some, those get what SYS_SPAWN would
      * give: the caller's own redirection of that handle, if any. */
     for (int i = 0; i < 3 && result == 0; i++) {
         if (std.object[i] != NULL || !(me->std_redirected & (1u << i)))
             continue;
-        if (handle_get(&me->handles, i, KOBJECT_ANY, 0, &std.object[i], &std.rights[i]) < 0)
+        uint32_t had = 0;
+        if (handle_get(&me->handles, i, KOBJECT_ANY, 0, &std.object[i], &had) < 0) {
             std.object[i] = NULL;
+        } else if (!process_std_inheritable(me, i, std.object[i], had, &std.rights[i])) {
+            kobject_put(std.object[i]);         /* something else in that slot now */
+            std.object[i] = NULL;
+        }
     }
     if (result < 0) {
         pipe_spawn_std_put(&std);

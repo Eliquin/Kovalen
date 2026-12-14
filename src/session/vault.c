@@ -423,7 +423,9 @@ bool vault_has_slot(const char *name)
 int vault_new_recovery_key(char *recovery_out)
 {
     char key[40];
-    crypt_recovery_make(recovery_out);
+    int made = crypt_recovery_make(recovery_out);
+    if (made < 0)
+        return made;
     crypt_recovery_normalize(recovery_out, key, sizeof key);
     mutex_lock(&work_lock);
     int err = volume == NULL ? -ENOENT : crypt_slot_set(volume, CRYPT_RECOVERY, key, iterations());
@@ -956,9 +958,11 @@ static int setup(const char *device, const char *root_password, bool allow_whole
         say(&c, "Copied and checked: %lu files, %lu KiB.", c.files, c.bytes >> 10);
     if (err == 0) {
         char key[40];
-        crypt_recovery_make(recovery_out);
-        crypt_recovery_normalize(recovery_out, key, sizeof key);
-        err = crypt_slot_set(v, CRYPT_RECOVERY, key, rounds);
+        err = crypt_recovery_make(recovery_out);
+        if (err == 0) {
+            crypt_recovery_normalize(recovery_out, key, sizeof key);
+            err = crypt_slot_set(v, CRYPT_RECOVERY, key, rounds);
+        }
         secure_zero(key, sizeof key);
     }
     if (err == 0)

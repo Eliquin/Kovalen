@@ -84,6 +84,10 @@ struct page_cache {
     struct list_node   lru;
     size_t             pages;
     size_t             dirty_pages;
+    /* A write-back failed since the last sync reported one (-EIO): the
+     * next page_cache_sync / _sync_range says so, once - an unmap, which
+     * can't fail, must not swallow it (abi/memory.h, G4). */
+    int                write_error;
     struct list_node   mappings;    /* struct vm_region, cache_node      */
 };
 
@@ -780,6 +784,18 @@ static int write_back_range(struct page_cache *pc, uint64_t first, uint64_t coun
             write_back(pc, cp) < 0)
             result = -EIO;
     }
+    if (result < 0)
+        pc->write_error = result;       /* kept until a sync reports it */
+    return result;
+}
+
+/* A sync's answer: its own failure, or one an unmap left (then cleared:
+ * reported once). Under pc->lock. */
+static int sync_answer_locked(struct page_cache *pc, int result)
+{
+    if (result == 0)
+        result = pc->write_error;
+    pc->write_error = 0;
     return result;
 }
 
@@ -790,7 +806,7 @@ int page_cache_sync(struct page_cache *pc)
         struct vm_region *r = list_entry(link, struct vm_region, cache_node);
         harvest_region(pc, r, r->start, r->pages);
     }
-    int result = write_back_range(pc, 0, UINT64_MAX);
+    int result = sync_answer_locked(pc, write_back_range(pc, 0, UINT64_MAX));
     mutex_unlock(&pc->lock);
     return result;
 }
@@ -988,7 +1004,9 @@ int page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t 
         return 0;
     mutex_lock(&pc->lock);
     harvest_region(pc, r, va, pages);
-    int result = write_back_range(pc, r->offset + (va - r->start) / PAGE_SIZE, pages);
+    int result = sync_answer_locked(pc, write_back_range(pc, r->offset +
+                                                              (va - r->start) / PAGE_SIZE,
+                                                         pages));
     mutex_unlock(&pc->lock);
     return result;
 }

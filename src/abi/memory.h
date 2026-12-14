@@ -56,7 +56,11 @@
  *       MEMORY_FIXED it must go exactly there, replacing whatever the
  *       program had mapped in that range (its own program image and stack
  *       can't be replaced: -EINVAL); MEMORY_FIXED_NOREPLACE fails with
- *       -EEXIST instead of replacing.
+ *       -EEXIST instead of replacing. A MEMORY_FIXED call that fails
+ *       AFTER the old mappings were removed (-ENOMEM: a limit, or the
+ *       commit) leaves the range unmapped, as Linux's MAP_FIXED does:
+ *       the old contents are gone either way. A program that must not
+ *       lose them maps with MEMORY_FIXED_NOREPLACE into a free range.
  *   prot: MEMORY_READ, MEMORY_WRITE (implies read on x86), or
  *       MEMORY_NONE (reserved, any access ends the program).
  *       MEMORY_EXEC is refused (-EPERM): code may only come from program
@@ -72,7 +76,13 @@
  *   parts of mappings too (the rest stays). Pages of the range that are
  *   not mapped are fine (nothing to do). A range touching the program
  *   image or the main stack is -EINVAL and changes nothing. Shared file
- *   pages written by the program are written to the file first.
+ *   pages written by the program are written to the file first. The
+ *   unmap itself always happens (as POSIX munmap): if that write fails,
+ *   the changed pages stay in the file's cache in memory, are tried
+ *   again by every later sync, and the failure is reported - once - by
+ *   the next MEMORY_SYNC or file sync of that file (-EIO). When the
+ *   file's last user is gone, pages that still can't be written are
+ *   logged as lost (debt K372: keep them until the disk takes them).
  *
  * MEMORY_PROTECT - change the protection of [address, address + length),
  *   which must be completely mapped (-ENOMEM otherwise) by mappings that

@@ -41,6 +41,7 @@ enum cpu_feature {
     CPU_FEATURE_INVTSC   = 1u << 18,     /* ... at a constant rate           */
     CPU_FEATURE_XSAVE    = 1u << 19,
     CPU_FEATURE_FSGSBASE = 1u << 20,
+    CPU_FEATURE_RDSEED   = 1u << 21,     /* the entropy source itself        */
 };
 
 struct cpu_info {

@@ -259,6 +259,10 @@ long sock_send(struct sock *s, const void *data, size_t size);
 long sock_recv(struct sock *s, void *buffer, size_t size);
 long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
 long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address, uint16_t *port);
+/* UDP only: one datagram, and its whole length in *whole (more than the
+ * bytes returned if it was cut). -EINVAL on a TCP socket. */
+long sock_recv_datagram(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                        uint16_t *port, size_t *whole);
 int  sock_shutdown(struct sock *s, uint32_t how);
 int  sock_setopt(struct sock *s, uint32_t option, uint64_t value);
 int64_t sock_getopt(struct sock *s, uint32_t option);

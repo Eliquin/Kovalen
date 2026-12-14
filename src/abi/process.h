@@ -22,14 +22,40 @@
  *       collects it) and out->handle is a process handle to it, made
  *       before the call returns: there is no moment where it runs but
  *       can't be watched. If the handle can't be made (-EMFILE: the
- *       caller's handle table is full) the child is killed before it ran
- *       any of its code and still has to be collected.
+ *       caller's handle table is full) the child is killed at once -
+ *       it may have run for a moment, so a program that must not run
+ *       at all should check its handle room first - and it still has
+ *       to be collected.
  *   PROCESS_GROUP_SIGNAL (int64_t group, int signal) -> processes signalled
  *       `signal` (abi/signal.h; SIGKILL kills) to every running process
  *       of the group. Root only. Process 1 and the protected security
  *       service are skipped: nobody signals them.
  *   PROCESS_GROUP_COUNT (int64_t group) -> running processes in it
  *       Root only.
+ *
+ * RESOURCE GROUPS (G4; sched/rgroup.h) - limits shared by a set of
+ * processes: a memory limit over all they are promised, and a CPU cap in
+ * permille of the whole machine per 100 ms. A group is a handle; anyone
+ * may make one (limits only restrict). A child goes into its parent's
+ * group, so a program started in one keeps everything it starts there.
+ *   PROCESS_RGROUP_CREATE (const struct process_rgroup_limits *in)
+ *       -> handle (RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER)
+ *       A new group with in's limits and name. -EINVAL: a cap above
+ *       1000, a name without its '\0', reserved not 0; -ENOMEM.
+ *   PROCESS_RGROUP_LIMITS (int handle, const struct process_rgroup_limits *in)
+ *       -> 0. New limits (RIGHT_WRITE). in->name must be empty. A memory
+ *       limit below what is promised takes nothing back: nothing more
+ *       is promised until the group is under it again.
+ *   PROCESS_RGROUP_STATS (int handle, struct process_rgroup_stats *out)
+ *       -> 0. Its limits and what its processes use (RIGHT_READ).
+ *   PROCESS_RGROUP_SPAWN (const struct process_spawn_env *request,
+ *                         int handle, struct process_spawned *out) -> pid
+ *       PROCESS_SPAWN, the child in the group (RIGHT_WRITE). Without
+ *       PROCESS_SPAWN_ENVIRONMENT, request's envp and envc must be 0.
+ *   PROCESS_RGROUP_KILL (int handle) -> processes killed
+ *       SIGKILL to every process in the group the caller may signal (its
+ *       own account's; root: any) - one call stops a whole task
+ *       (RIGHT_WRITE). Process 1 and the security service are skipped.
  *
  * GROUPS
  *   Every process is in a group, a number. A child is in its parent's
@@ -66,6 +92,11 @@
 #define PROCESS_SPAWN          3u
 #define PROCESS_GROUP_SIGNAL   4u
 #define PROCESS_GROUP_COUNT    5u
+#define PROCESS_RGROUP_CREATE  6u
+#define PROCESS_RGROUP_LIMITS  7u
+#define PROCESS_RGROUP_STATS   8u
+#define PROCESS_RGROUP_SPAWN   9u
+#define PROCESS_RGROUP_KILL    10u
 
 /* PROCESS_SPAWN flags. */
 #define PROCESS_SPAWN_NEW_GROUP       (1u << 0)  /* its group is its own pid       */
@@ -116,6 +147,32 @@ struct process_spawned {
     uint32_t reserved;      /* 0                                               */
 };
 _Static_assert(sizeof(struct process_spawned) == 24, "struct process_spawned is ABI");
+
+/* Resource groups (PROCESS_RGROUP_*). 0 = no limit. */
+#define PROCESS_RGROUP_NAME_MAX   32
+#define PROCESS_RGROUP_CPU_MAX    1000u   /* permille: the whole machine */
+struct process_rgroup_limits {
+    uint64_t memory_bytes;      /* over all its processes; rounded up to pages */
+    uint32_t cpu_permille;      /* 0, or 1..PROCESS_RGROUP_CPU_MAX             */
+    uint32_t reserved;          /* 0                                           */
+    char     name[PROCESS_RGROUP_NAME_MAX];  /* CREATE: shown in the stats    */
+};
+_Static_assert(sizeof(struct process_rgroup_limits) == 48,
+               "struct process_rgroup_limits is ABI");
+
+struct process_rgroup_stats {
+    uint64_t id;
+    uint64_t memory_limit_bytes;
+    uint64_t committed_bytes;   /* promised to its processes now               */
+    uint32_t cpu_permille;
+    uint32_t processes;         /* in it now                                   */
+    uint64_t cpu_ns;            /* run by its threads, in all                  */
+    uint64_t capped_periods;    /* 100 ms periods it was held back in          */
+    char     name[PROCESS_RGROUP_NAME_MAX];
+    uint64_t reserved[2];       /* 0                                           */
+};
+_Static_assert(sizeof(struct process_rgroup_stats) == 96,
+               "struct process_rgroup_stats is ABI");
 
 /* PROCESS_STATUS. */
 #define PROCESS_STATUS_RUNNING  0u

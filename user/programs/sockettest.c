@@ -326,6 +326,24 @@ static void test_udp(void)
     /* A datagram longer than the buffer: cut off, the rest is gone. */
     EXPECT(socket_sendto(u, "0123456789", 10, LOOPBACK, va.port), 10);
     EXPECT(socket_recv(v, b, 4), 4);
+    /* ...and SOCKET_RECV_DATAGRAM says so: the whole length, TRUNCATED. */
+    struct socket_datagram info;
+    memset(&info, 0xFF, sizeof info);
+    EXPECT(socket_sendto(u, "0123456789", 10, LOOPBACK, va.port), 10);
+    EXPECT(socket_recv_datagram(v, b, 4, &info), 4);
+    EXPECT(info.length, 10);
+    EXPECT(info.flags, SOCKET_DATAGRAM_TRUNCATED);
+    EXPECT(info.from.port, ua.port);
+    EXPECT(info.from.address, LOOPBACK);
+    EXPECT(info.from.reserved, 0);
+    EXPECT(info.reserved, 0);
+    EXPECT(socket_sendto(u, "whole", 5, LOOPBACK, va.port), 5);
+    EXPECT(socket_recv_datagram(v, b, sizeof b, &info), 5);
+    EXPECT(info.length, 5);
+    EXPECT(info.flags, 0);
+    int t = socket_create(SOCKET_STREAM, 0);
+    EXPECT(socket_recv_datagram(t, b, sizeof b, &info), -EINVAL);  /* UDP only */
+    handle_close(t);
     socket_setopt(v, SOCKET_OPT_NONBLOCK, 1);
     EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
     /* Too big for any network: -EMSGSIZE, not fragments. */

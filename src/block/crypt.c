@@ -215,6 +215,10 @@ static void key_check_of(const uint8_t key[VOLUME_KEY], const uint8_t volume_id[
 }
 
 /* Fill slot `index` for name / password, wrapping `key`. */
+/* How long making a key may wait for the random generator to be seeded
+ * (lib/random.h) before it gives up with -EAGAIN. */
+#define CRYPT_RANDOM_WAIT_MS 5000
+
 static void fill_slot(struct header *h, int index, const char *name, const char *password,
                       uint32_t iterations, const uint8_t key[VOLUME_KEY])
 {
@@ -441,8 +445,13 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
         /* Whole 4 KiB blocks: the cache's unit. */
         h->data_sectors = (dev->sectors - CRYPT_DATA_OFFSET) & ~7ull;
         h->slot_count = CRYPT_SLOTS;
-        random_bytes(h->volume_id, sizeof h->volume_id);
-        random_bytes(key, VOLUME_KEY);
+        /* The key that guards everything: only from a seeded generator
+         * (lib/random.h); the slot's salt below then is too. */
+        err = random_bytes_secure(h->volume_id, sizeof h->volume_id, CRYPT_RANDOM_WAIT_MS);
+        if (err == 0)
+            err = random_bytes_secure(key, VOLUME_KEY, CRYPT_RANDOM_WAIT_MS);
+    }
+    if (err == 0) {
         key_check_of(key, h->volume_id, h->key_check);
         fill_slot(h, 0, name, password, iterations, key);
         /* Whatever was in the header area and the first and last MiB of
@@ -584,6 +593,9 @@ static int set_slot(struct crypt_volume *v, struct header *h, void *arg)
     if (key == NULL)
         return -ENOMEM;
     int err = key_of(v, key);
+    /* The new slot's salt (fill_slot): only from a seeded generator. */
+    if (err == 0)
+        err = random_bytes_secure(NULL, 0, CRYPT_RANDOM_WAIT_MS);
     if (err == 0)
         fill_slot(h, index, c->name, c->password, c->iterations, key);
     if (err == 0 && h->slots[index].kind == SLOT_EMPTY)
@@ -726,10 +738,14 @@ static int key_of(struct crypt_volume *v, uint8_t key[VOLUME_KEY])
 /* Letters and digits people can't mix up: no 0/O, 1/I/L. */
 static const char recovery_alphabet[] = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
-void crypt_recovery_make(char *out)
+int crypt_recovery_make(char *out)
 {
     uint8_t random[32];
-    random_bytes(random, sizeof random);
+    int err = random_bytes_secure(random, sizeof random, CRYPT_RANDOM_WAIT_MS);
+    if (err < 0) {
+        out[0] = '\0';
+        return err;
+    }
     size_t n = 0;
     for (int i = 0; i < 32; i++) {
         if (i > 0 && i % 4 == 0)
@@ -740,6 +756,7 @@ void crypt_recovery_make(char *out)
     }
     out[n] = '\0';
     secure_zero(random, sizeof random);
+    return 0;
 }
 
 bool crypt_recovery_normalize(const char *typed, char *out, size_t size)

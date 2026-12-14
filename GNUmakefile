@@ -212,7 +212,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
+TEST_ONLY_PROGRAMS := abiprobe audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -877,6 +877,14 @@ required-files-host-test:
 	@echo "==> host check: the required files of a stick"
 	@tests/host/check-required-test.sh build/host/required-files
 host-tests: required-files-host-test
+
+# The frozen app interface's check (tools/app_interface.py) on copies of
+# the headers broken on purpose: each break must fail, naming it (G4).
+.PHONY: app-interface-host-test
+app-interface-host-test:
+	@echo "==> host check: the frozen app interface catches breaks"
+	@tests/host/app-interface-test.sh build/host/app-interface
+host-tests: app-interface-host-test
 
 # The font file and its reader (tests/host/font_test.c): every font the
 # same, pixel for pixel, as when the fonts were compiled into the

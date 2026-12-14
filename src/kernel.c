@@ -84,6 +84,7 @@
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "lib/string.h"
+#include "lib/random.h"
 #include "abi/process.h"
 #include "proc/process.h"
 #include "security/security.h"
@@ -593,6 +594,9 @@ static const struct {
     { BOOT_STAGE_SCHEDULER, "Starting the scheduler", step_scheduler },
     { BOOT_STAGES, "Starting the interrupt controller and the timer",
       step_interrupt_controller_and_timer },
+    /* Keys, salts and SOCKET_RANDOM need it seeded (lib/random.h): the
+     * CPU's source, else timing jitter - which needs the timer. */
+    { BOOT_STAGES, "Seeding the random generator", random_init },
     { BOOT_STAGES, "Reading the real-time clock", rtc_init },
     { BOOT_STAGES, "Preparing user mode", step_user_mode },
     { BOOT_STAGES, "Asking the firmware about Secure Boot", step_secure_boot },

@@ -604,6 +604,12 @@ static inline long socket_sendto(int s, const void *data, size_t size,
 }
 static inline long socket_recvfrom(int s, void *buffer, size_t size, struct socket_address *from)
 { return syscall5(SYS_SOCKET, SOCKET_RECVFROM, (uint64_t)s, (uint64_t)buffer, size, (uint64_t)from); }
+/* UDP: one datagram, and in *info who sent it, its whole length and
+ * SOCKET_DATAGRAM_TRUNCATED if `size` was too small for it. */
+static inline long socket_recv_datagram(int s, void *buffer, size_t size,
+                                        struct socket_datagram *info)
+{ return syscall5(SYS_SOCKET, SOCKET_RECV_DATAGRAM, (uint64_t)s, (uint64_t)buffer, size,
+                  (uint64_t)info); }
 /* SOCKET_SHUT_READ, _WRITE (sends the end of the stream) or _BOTH. */
 static inline int socket_shutdown(int s, unsigned how)
 { return (int)syscall3(SYS_SOCKET, SOCKET_SHUTDOWN, s, how); }
@@ -1059,6 +1065,19 @@ static inline long process_group_signal(int64_t group, int signal)
 /* Running processes of `group` (root). */
 static inline long process_group_count(int64_t group)
 { return syscall2(SYS_PROCESS, PROCESS_GROUP_COUNT, group); }
+/* Resource groups (abi/process.h): a handle, its limits and numbers, a
+ * program started in it, and every process in it killed at once. */
+static inline int rgroup_create(const struct process_rgroup_limits *limits)
+{ return (int)syscall2(SYS_PROCESS, PROCESS_RGROUP_CREATE, limits); }
+static inline int rgroup_set_limits(int group, const struct process_rgroup_limits *limits)
+{ return (int)syscall3(SYS_PROCESS, PROCESS_RGROUP_LIMITS, group, limits); }
+static inline int rgroup_stats(int group, struct process_rgroup_stats *out)
+{ return (int)syscall3(SYS_PROCESS, PROCESS_RGROUP_STATS, group, out); }
+static inline int64_t rgroup_spawn(const struct process_spawn_env *request, int group,
+                                   struct process_spawned *out)
+{ return syscall4(SYS_PROCESS, PROCESS_RGROUP_SPAWN, request, group, out); }
+static inline long rgroup_kill(int group)
+{ return syscall2(SYS_PROCESS, PROCESS_RGROUP_KILL, group); }
 /* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
  * -EAGAIN (WAIT_NO_HANG: none ended yet). */
 static inline int64_t wait_any(int *code, unsigned flags)

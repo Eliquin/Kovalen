@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/pipe.h"
 #include "sched/rgroup.h"
 #include "fs/diskservice.h"
 #include "proc/accounts.h"
@@ -413,6 +414,25 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
  * asked for, or its parent's redirected ones. Its table is still empty
  * and nobody else can reach it, so installing at 0, 1, 2 can't fail.
  */
+bool process_std_inheritable(const struct process *p, int slot, const struct kobject *object,
+                             uint32_t rights, uint32_t *child_rights)
+{
+    if (slot < 0 || slot > 2 || object == NULL)
+        return false;
+    bool input = slot == STD_INPUT;
+    uint32_t direction = input ? RIGHT_READ : RIGHT_WRITE;
+    if (object->type != KOBJECT_PIPE && object->type != KOBJECT_FILE)
+        return false;
+    if (object->type == KOBJECT_PIPE && pipe_is_write_end(object) == input)
+        return false;                   /* input from a write end, or v.v. */
+    if (!(rights & direction))
+        return false;
+    if (!(rights & RIGHT_TRANSFER) && p->std_installed[slot] != object)
+        return false;                   /* may not leave this process */
+    *child_rights = direction | (rights & RIGHT_TRANSFER);
+    return true;
+}
+
 static void install_std_handles(struct process *p, struct process *parent,
                                 const struct spawn_std *std)
 {
@@ -424,15 +444,21 @@ static void install_std_handles(struct process *p, struct process *parent,
             rights = std->rights[i];
             if (object != NULL)
                 kobject_get(object);
-        } else if (parent != NULL && (parent->std_redirected & (1u << i)) &&
-                   handle_get(&parent->handles, i, KOBJECT_ANY, 0, &object, &rights) < 0) {
-            object = NULL;              /* the parent closed it: not passed on */
+        } else if (parent != NULL && (parent->std_redirected & (1u << i))) {
+            uint32_t had = 0;
+            if (handle_get(&parent->handles, i, KOBJECT_ANY, 0, &object, &had) < 0) {
+                object = NULL;          /* the parent closed it: not passed on */
+            } else if (!process_std_inheritable(parent, i, object, had, &rights)) {
+                kobject_put(object);    /* something else in that slot now */
+                object = NULL;
+            }
         }
         if (object == NULL)
             continue;
         int h = handle_install_at(&p->handles, i, object, rights);
         KASSERT(h == i);
         p->std_redirected |= (uint8_t)(1u << i);
+        p->std_installed[i] = object;
         kobject_put(object);
     }
 }
@@ -496,6 +522,18 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
     err = exec_policy_open_image(path, PROGRAM_FILE_MAX, &image, &image_size);
     if (err < 0)
         return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
+    /* r and x again, on the file just opened: the path's check above may
+     * have looked at another file if a rename came in between (G4
+     * review). This one decides; the first only gives the early, clear
+     * error for a missing program. */
+    struct file_info opened;
+    err = vfs_fstat(image, &opened);
+    if (err == 0)
+        err = cred_check(&cred, &opened, ACCESS_READ | ACCESS_EXEC);
+    if (err < 0) {
+        exec_policy_close_image(image);
+        return err;
+    }
     /* From here on the program is known by where it really is: the path
      * the image was opened at, symbolic links resolved (fs/vfs.h). A link
      * named "accountk" elsewhere is not /bin/accountk, and a link to
@@ -1334,9 +1372,13 @@ void process_thread_exit(int exit_code)
     KASSERT(p != NULL);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     if (!p->exiting && p->thread_count == 1) {
-        /* The last thread: the program ends with this exit code. */
+        /* The last thread: the program ends with this exit code - its low
+         * 8 bits, as SYS_EXIT passes them: codes above 255 are the
+         * kernel's own ("killed", "crashed"), never a program's to give
+         * (G4 review: THREAD_EXIT passed them on whole). A joiner of a
+         * thread that is not the last still sees the full value. */
         spin_unlock_irqrestore(&process_lock, flags);
-        process_exit(exit_code);
+        process_exit(exit_code & 0xff);
     }
     leave_locked(p, self, exit_code);
     spin_unlock_irqrestore(&process_lock, flags);
@@ -1827,6 +1869,50 @@ size_t process_group_signal(int64_t group, int signal, int64_t sender_pid)
             break;
     }
     return signalled;
+}
+
+size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64_t sender_pid)
+{
+    /* As process_group_signal: picked under the lock in pieces sorted by
+     * pid, killed without it. Only processes `who` may signal (its own
+     * account's, or any for root); never process 1 or the protected
+     * security service, whoever asks. */
+    enum { PIECE = 16 };
+    size_t killed = 0;
+    int64_t after = 0;
+    for (;;) {
+        struct process *members[PIECE];
+        size_t n = 0;
+        uint64_t flags = spin_lock_irqsave(&process_lock);
+        list_for_each(node, &all_processes) {
+            struct process *p = list_entry(node, struct process, all_node);
+            if (p->pid <= after || p->rgroup != g || p->state != PROCESS_ALIVE)
+                continue;
+            if (p == init_process || security_process_protected(p) || p->thread == NULL)
+                continue;
+            if (!cred_is_root(who) && p->cred.uid != who->uid)
+                continue;
+            p->references++;
+            members[n++] = p;
+            if (n == PIECE)
+                break;
+        }
+        spin_unlock_irqrestore(&process_lock, flags);
+        for (size_t i = 0; i < n; i++) {
+            struct process *p = members[i];
+            after = p->pid;
+            flags = spin_lock_irqsave(&process_lock);
+            if (p->ended_by == 0)
+                p->ended_by = sender_pid != 0 ? sender_pid : -1;
+            spin_unlock_irqrestore(&process_lock, flags);
+            if (signal_send_kernel(p, SIGKILL, sender_pid) == 0)
+                killed++;
+            process_put(p);
+        }
+        if (n < PIECE)
+            break;
+    }
+    return killed;
 }
 
 void process_status_get(struct process *p, struct process_status *out)

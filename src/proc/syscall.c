@@ -700,7 +700,19 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
      * the rights we have, at most the ones asked for, and never RECEIVE. */
     struct kobject *attached = NULL;
     uint32_t rights = 0;
-    if ((int)attach != NO_HANDLE) {
+    /* NO_HANDLE as a 64-bit -1 (the library's sign extension) or as a
+     * 32-bit one; any other number goes to handle_from_user, which turns
+     * one above 32 bits into -EBADF instead of cutting it down (G4). */
+    bool none = attach == UINT64_MAX || attach == (uint32_t)NO_HANDLE;
+    /* Rights for an attached handle: only the known ones (RECEIVE is
+     * never passed on, below). */
+    if (!none && (attach_rights & ~(uint64_t)RIGHTS_KNOWN)) {
+        kobject_put(port);
+        return -EINVAL;
+    }
+    /* (Rights with NO_HANDLE are ignored, as version 1 always did:
+     * programs pass their usual rights whether they attach or not.) */
+    if (!none) {
         uint32_t our_rights;
         err = handle_get(&me->handles, handle_from_user(attach), KOBJECT_ANY, RIGHT_TRANSFER,
                          &attached, &our_rights);

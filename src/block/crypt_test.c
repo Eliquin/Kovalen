@@ -166,7 +166,7 @@ KTEST(crypt_key_slots_add_change_remove_and_recover)
     KCHECK_EQ(crypt_slot_set(v, "bob", "bob's one", ROUNDS), 0);
     KCHECK(crypt_slot_has(v, "bob"));
     char recovery[CRYPT_RECOVERY_TEXT], plain[40];
-    crypt_recovery_make(recovery);
+    KCHECK_EQ(crypt_recovery_make(recovery), 0);
     KCHECK(crypt_recovery_normalize(recovery, plain, sizeof plain));
     KCHECK_EQ(crypt_slot_set(v, CRYPT_RECOVERY, plain, ROUNDS), 0);
     struct crypt_info info;

@@ -97,6 +97,7 @@ void cpu_info_collect(void)
         cpuid(7, &a, &b, &c, &d);
         if (b & (1u << 0))  info.features |= CPU_FEATURE_FSGSBASE;
         if (b & (1u << 5))  info.features |= CPU_FEATURE_AVX2;
+        if (b & (1u << 18)) info.features |= CPU_FEATURE_RDSEED;
         if (b & (1u << 7))  info.features |= CPU_FEATURE_SMEP;
         if (b & (1u << 16)) info.features |= CPU_FEATURE_AVX512F;
         if (b & (1u << 20)) info.features |= CPU_FEATURE_SMAP;
@@ -167,7 +168,8 @@ size_t cpu_info_feature_names(char *out, size_t size)
         { CPU_FEATURE_SSE4_2, "SSE4.2" },   { CPU_FEATURE_POPCNT, "POPCNT" },
         { CPU_FEATURE_AES, "AES" },         { CPU_FEATURE_AVX, "AVX" },
         { CPU_FEATURE_AVX2, "AVX2" },       { CPU_FEATURE_AVX512F, "AVX-512" },
-        { CPU_FEATURE_RDRAND, "RDRAND" },   { CPU_FEATURE_XSAVE, "XSAVE" },
+        { CPU_FEATURE_RDRAND, "RDRAND" },   { CPU_FEATURE_RDSEED, "RDSEED" },
+        { CPU_FEATURE_XSAVE, "XSAVE" },
         { CPU_FEATURE_NX, "NX" },           { CPU_FEATURE_SMEP, "SMEP" },
         { CPU_FEATURE_SMAP, "SMAP" },       { CPU_FEATURE_PAGE1GB, "1G-pages" },
         { CPU_FEATURE_APIC, "APIC" },       { CPU_FEATURE_X2APIC, "x2APIC" },

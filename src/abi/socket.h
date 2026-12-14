@@ -39,6 +39,13 @@
  *                    Waits (receive timeout).
  *   SOCKET_SENDTO    (h, data, size, const struct socket_address *to)
  *   SOCKET_RECVFROM  (h, buffer, size, struct socket_address *from)
+ *   SOCKET_RECV_DATAGRAM (h, buffer, size, struct socket_datagram *info)
+ *                    -> bytes copied. UDP only (-EINVAL on TCP). Like
+ *                    RECVFROM, and *info says who sent it, the datagram's
+ *                    whole length, and SOCKET_DATAGRAM_TRUNCATED if the
+ *                    buffer held less than that - so a cut message is
+ *                    never taken for a whole one (G4). The rest of a cut
+ *                    datagram is dropped, as with RECV.
  *   SOCKET_SHUTDOWN  (h, SOCKET_SHUT_*)                  -> 0
  *   SOCKET_NAME      (h, struct socket_address *out, which) -> 0
  *                    which: 0 = our end, 1 = the peer (-ENOTCONN)
@@ -50,7 +57,12 @@
  *   SOCKET_RANDOM    (void *out, size)                   -> 0
  *                    up to SOCKET_RANDOM_MAX unpredictable bytes from the
  *                    kernel's generator: network protocols need numbers
- *                    an attacker can't guess (a DNS query's ID).
+ *                    an attacker can't guess (a DNS query's ID); keys and
+ *                    salts too. Only once the generator has been seeded
+ *                    with 256 bits of entropy (at boot, from the CPU or
+ *                    timing jitter): until then the call waits up to a
+ *                    second, then fails with -EAGAIN and writes nothing -
+ *                    try again later. -EINVAL above SOCKET_RANDOM_MAX.
  *
  * TIMEOUTS are options (SOCKET_OPT_RECV_TIMEOUT, _SEND_TIMEOUT, in ms,
  * default TIMEOUT_FOREVER); in non-blocking mode nothing waits and
@@ -93,6 +105,7 @@
 #define SOCKET_POLL         13u
 #define SOCKET_LIST         14u
 #define SOCKET_RANDOM       15u
+#define SOCKET_RECV_DATAGRAM 16u
 #define SOCKET_RANDOM_MAX   256u
 
 /* Types and creation flags. */
@@ -149,6 +162,16 @@ struct socket_address {
     uint16_t reserved;          /* 0                                           */
 };
 _Static_assert(sizeof(struct socket_address) == 8, "struct socket_address is ABI");
+
+/* SOCKET_RECV_DATAGRAM's answer about the datagram. */
+#define SOCKET_DATAGRAM_TRUNCATED (1u << 0)
+struct socket_datagram {
+    struct socket_address from; /* who sent it                                 */
+    uint32_t length;            /* its whole length, even if cut               */
+    uint32_t flags;             /* SOCKET_DATAGRAM_*                           */
+    uint64_t reserved;          /* written as 0                                */
+};
+_Static_assert(sizeof(struct socket_datagram) == 24, "struct socket_datagram is ABI");
 
 /* SOCKET_LIST: one socket. */
 #define SOCKET_INFO_ORPHAN  (1u << 0)   /* closed by its program, still finishing */

@@ -204,15 +204,17 @@ static int64_t thread_join_op(struct process *p, uint64_t handle, uint64_t code_
         err = -EINVAL;                  /* it would wait for itself forever */
     else
         err = process_thread_join(p, o->thread, &code, deadline_from_ms(timeout_ms));
+    if (err == 0 && code_out != 0 &&
+        copy_to_user((void *)code_out, &code, sizeof code) != 0)
+        err = -EFAULT;                  /* handle kept: join again with a good pointer */
+    /* Joined: the handle has done its job - if it is still THIS thread's.
+     * Another thread may have closed the number meanwhile and opened
+     * something else in its place: that is not ours to close. Compared
+     * while our reference keeps the object (and its address) alive. */
+    if (err == 0)
+        handle_close_if(&p->handles, handle_from_user(handle), object);
     kobject_put(object);
-    if (err < 0)
-        return err;
-    if (code_out != 0 && copy_to_user((void *)code_out, &code, sizeof code) != 0)
-        return -EFAULT;                 /* handle kept: join again with a good pointer */
-    /* Joined: the handle has done its job. Another thread may have closed
-     * it meanwhile - then this close says -EBADF, which is harmless. */
-    handle_close(&p->handles, handle_from_user(handle));
-    return 0;
+    return err;
 }
 
 int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
@@ -254,8 +256,10 @@ int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         int err = handle_get(&p->handles, handle_from_user(a), KOBJECT_THREAD, 0, &object, NULL);
         if (err < 0)
             return err;
+        /* Only if the number still names this thread (see join). */
+        err = handle_close_if(&p->handles, handle_from_user(a), object);
         kobject_put(object);
-        return handle_close(&p->handles, handle_from_user(a));
+        return err;
     }
     case THREAD_SELF:
         return (int64_t)thread_current()->id;

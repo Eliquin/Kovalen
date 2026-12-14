@@ -972,9 +972,16 @@ static int64_t event(struct process *me, uint64_t user_in)
     if (e.type != SECURITY_EVENT_LOGIN_FAILED && e.type != SECURITY_EVENT_PASSWORD_CHANGED &&
         e.type != SECURITY_EVENT_ACCOUNT && e.type != SECURITY_EVENT_RECOVERY)
         return -EINVAL;
+    if (e.reserved != 0)
+        return -EINVAL;                 /* the ABI's rule: reserved is 0 */
     e.who[sizeof e.who - 1] = '\0';
     e.text[sizeof e.text - 1] = '\0';
+    /* Both go into the security log: no control characters in either
+     * (a newline in a name would fake a log line; G4 review). */
     for (char *c = e.text; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || *c == 0x7f)
+            *c = '?';
+    for (char *c = e.who; *c != '\0'; c++)
         if ((unsigned char)*c < 0x20 || *c == 0x7f)
             *c = '?';
     /* Who did it: whoever asked the request it is about. */

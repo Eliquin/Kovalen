@@ -24,6 +24,7 @@
 #include "mm/memory.h"
 #include "sched/thread.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 
 #define STRESS_THREADS 4
 #define STRESS_SLOTS   48
@@ -199,15 +200,31 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
         refused += threads[i].refused;
     }
     kfree(threads);
-    kheap_trim();
-    pmm_get_stats(&after);
-    kheap_get_stats(&heap_after);
+    /* The counts are the whole kernel's: something else running meanwhile
+     * (the network's DHCP, a timer) may hold a few blocks or pages for a
+     * moment. Give that up to 2 s to settle; what this test leaked never
+     * does, so a leak still fails (G4: 1 run in ~10 failed on +3 heap
+     * blocks once boot timing moved; the kernel before G4 passed 20/20). */
+    for (int tries = 0;; tries++) {
+        kheap_trim();
+        pmm_get_stats(&after);
+        kheap_get_stats(&heap_after);
+        bool same = after.free_pages == before.free_pages &&
+                    heap_after.live_allocations == heap_before.live_allocations;
+        if (same || tries == 40)
+            break;
+        thread_sleep_ms(50);
+    }
 
     char problem[192];
     KCHECK_EQ(wrong, 0);
     /* 1 GiB or 256 MiB: nothing here should run out. */
     KCHECK_EQ(refused, 0);
     KCHECK_EQ(heap_after.live_allocations, heap_before.live_allocations);
+    if (after.free_pages != before.free_pages)
+        kprintf("\n    mm_stress: free pages %lu before, %lu after (%ld)\n    ",
+                (unsigned long)before.free_pages, (unsigned long)after.free_pages,
+                (long)after.free_pages - (long)before.free_pages);
     KCHECK_EQ(after.free_pages, before.free_pages);
     KCHECK(pmm_check_consistency(problem, sizeof problem));
     KCHECK(kheap_check_consistency(problem, sizeof problem));

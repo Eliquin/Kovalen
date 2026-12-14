@@ -76,12 +76,20 @@ static int64_t memory_shm_size_op(struct process *p, uint64_t handle, uint64_t b
 
 int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
-    (void)d;
     struct process *p = process_current();
+    /* The arguments abi/memory.h's table gives as 0 must be 0 (the ABI's
+     * rule, docs/APPS-SDK.md "Reserved fields and unused arguments"):
+     * room to give them a meaning later without old programs' leftovers
+     * being read as one. Every library passes them as 0. */
+    (void)d;                            /* past the table: ignored */
     switch (op) {
     case MEMORY_MAP:
+        if (b != 0 || c != 0)
+            return -EINVAL;
         return memory_map_op(p, a);
     case MEMORY_UNMAP:
+        if (c != 0)
+            return -EINVAL;
         return process_unmap_range(p, (uintptr_t)a, (size_t)b);
     case MEMORY_PROTECT:
         if (c > UINT32_MAX)

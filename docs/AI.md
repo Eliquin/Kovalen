@@ -394,8 +394,9 @@ section 11).
 |---|---|---|---|
 | FR-13 resource controls, P8, section 7 | Memory (G1) | **Implemented, tested** | Resource groups (`src/sched/rgroup.h`): a memory limit over all a group's processes, checked in one atomic step where memory is promised (`user_memory_commit`); over it a request gets -ENOMEM, the rest of the machine doesn't feel it. Per-process limits stay as they were |
 | FR-13, P8, section 7 (battery, heat, responsiveness) | Scheduler (G2) | **Implemented, tested** | A resource group's CPU cap: at most N permille of all processors per 100 ms period; members wait in user mode's doorway, never inside the kernel. A low-priority job can no longer keep every processor busy on an otherwise idle machine. Priorities (4 levels, stride shares) protect interactive work as before |
-| FR-08 task inspection, P6 | Scheduler, memory (G2, G1) | Partly | Per process: CPU time, memory pages, file and network bytes (K14). Per resource group: CPU time, promised pages, members, capped periods (`rgroup_get_stats`). Not yet visible to programs: the system call and the Task Manager view come with G4 and G10 |
-| FR-09 cancellation | Processes (G4) | Exists | Signals, `process_end` (polite stop, then kill), service groups signalled whole; a throttled member can be killed at once (tested) |
+| FR-08 task inspection, P6 | Scheduler, memory (G2, G1) | Partly | Per process: CPU time, memory pages, file and network bytes (K14). Per resource group: CPU time, promised pages, members, capped periods (`rgroup_get_stats`). Programs read a group's numbers with PROCESS_RGROUP_STATS (G4); the Task Manager view comes with the toolkit |
+| FR-09 cancellation | Processes (G4) | **Implemented, tested** | Signals, `process_end` (polite stop, then kill), service groups signalled whole; a throttled member can be killed at once. G4: a whole task stopped in one call - PROCESS_RGROUP_KILL ends every process of a resource group the caller may signal, whatever started what |
+| FR-13 resource controls, for programs | Processes (G4) | **Implemented, tested** | PROCESS_RGROUP_CREATE / _LIMITS / _STATS / _SPAWN / _KILL (abi/process.h): any program may make a group (limits only restrict), start programs in it (children stay in it) and read its numbers; a handle, transferable like any other |
 | FR-01 service lifecycle, FR-15 degraded operation | Services (G10) | Exists | initk starts, restarts and gives up on services; a service ending does not stop the system |
 | FR-04 agent identity, FR-05 scoped permissions, FR-12/18 audit | Security (G8), services (G10) | To assess in G8/G10 | Per-user credentials and per-app hashes today; no per-process identity separate from its user yet |
 | FR-10 context access, FR-11 memory controls | Files (G5), security (G8) | To assess in G5/G8 | The system-owned file chooser (toolkit TK5) is the natural way to grant one file |
@@ -404,10 +405,9 @@ section 11).
 | Section 7: CPU as the baseline accelerator, capability discovery | Processor (G3) | **Exists** | The vector state of AVX, AVX2 and AVX-512 is saved per thread (XSAVE/XSAVEOPT, FXSAVE fallback), so inference code may use them; programs discover them with CPUID and XGETBV, both unprivileged - no new interface needed. Intel AMX (tile registers, 8 KiB more per thread, per-process permission) is deferred: the Legion's Comet Lake CPU has neither AMX nor AVX-512 |
 | Section 7: battery, heat, power profiles | Processor power (G3) | **Exists** | Speed Shift profiles (SYS_POWER_POLICY) and idle states; a background job's power is bounded by its resource group's CPU cap (G2). Measuring the cost of AVX state on context switches is a Legion task (arch.fpu benchmark) |
 
-Still to do for resource groups: a system call to make one, set its
-limits, start a program in it and read its numbers (with the processes,
-G4); initk service files naming a group's limits (G10); the Task Manager
-showing groups (with the toolkit). PLAN.md tracks them.
+Still to do for resource groups: initk service files naming a group's
+limits (G10); the Task Manager showing groups (with the toolkit).
+PLAN.md tracks them (K366).
 
 ### Stage 2 - Define stable OS contracts
 

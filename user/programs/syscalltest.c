@@ -21,6 +21,8 @@ static int failures;
         }                                                                      \
     } while (0)
 
+#define CHECK(condition) EXPECT(!!(condition), 1)
+
 #define KERNEL_ADDRESS  0xffffffff80000000ull
 #define UNMAPPED        0x0000000000001000ull
 #define NONCANONICAL    0x0000900000000000ull
@@ -1569,6 +1571,116 @@ static int hold(const char *kind, const char *max_text, const char *how)
     return got;
 }
 
+/* --------------------------------------------- resource groups (G4) -- */
+
+static int64_t spawn_in(int group, const char *const *argv, int argc,
+                        struct process_spawned *out)
+{
+    struct process_spawn_env r;
+    memset(&r, 0, sizeof r);
+    r.spawn.program = (uint64_t)(uintptr_t)argv[0];
+    r.spawn.argv = (uint64_t)(uintptr_t)argv;
+    r.spawn.argc = (uint64_t)argc;
+    for (int i = 0; i < 3; i++)
+        r.spawn.std[i] = PIPE_SPAWN_INHERIT;
+    r.spawn.uid = r.spawn.gid = PROCESS_SPAWN_SAME_ACCOUNT;
+    return rgroup_spawn(&r, group, out);
+}
+
+/* SYS_PORT_SEND's attach (G4): a number above 32 bits is not cut down to
+ * NO_HANDLE, and an attached handle's rights hold only known bits. */
+static void test_port_attach(void)
+{
+    int port = port_create();
+    CHECK(port >= 0);
+    int ends[2];
+    CHECK(pipe_create(ends, 0) == 0);
+    uint32_t m = 1;
+    EXPECT(syscall5(SYS_PORT_SEND, port, (uint64_t)(uintptr_t)&m, sizeof m, 0x1FFFFFFFFull, RIGHT_READ), -EBADF);
+    EXPECT(syscall5(SYS_PORT_SEND, port, (uint64_t)(uintptr_t)&m, sizeof m, ends[0], RIGHT_READ | (1u << 9)),
+           -EINVAL);
+    EXPECT(syscall5(SYS_PORT_SEND, port, (uint64_t)(uintptr_t)&m, sizeof m, (uint64_t)(int64_t)NO_HANDLE,
+                    RIGHT_READ), 0);                    /* ignored, as always */
+    EXPECT(syscall5(SYS_PORT_SEND, port, (uint64_t)(uintptr_t)&m, sizeof m, ends[0], RIGHT_READ), 0);
+    handle_close(ends[0]);
+    handle_close(ends[1]);
+    handle_close(port);
+}
+
+static void test_rgroups(void)
+{
+    struct process_rgroup_limits l;
+    memset(&l, 0, sizeof l);
+    strlcpy(l.name, "syscalltest", sizeof l.name);
+    l.memory_bytes = 64ull << 20;
+    l.cpu_permille = 250;
+    int g = rgroup_create(&l);
+    CHECK(g >= 0);
+    struct process_rgroup_stats st;
+    memset(&st, 0xFF, sizeof st);
+    EXPECT(rgroup_stats(g, &st), 0);
+    EXPECT(st.memory_limit_bytes, 64ull << 20);
+    EXPECT(st.cpu_permille, 250);
+    EXPECT(st.processes, 0);
+    CHECK(strcmp(st.name, "syscalltest") == 0);
+    EXPECT(st.reserved[0], 0);
+    EXPECT(st.reserved[1], 0);
+
+    /* The ABI's rule: reserved 0, a cap within the machine, a name with
+     * its end, given only once. */
+    struct process_rgroup_limits bad = l;
+    bad.reserved = 1;
+    EXPECT(rgroup_create(&bad), -EINVAL);
+    bad = l;
+    bad.cpu_permille = 1001;
+    EXPECT(rgroup_create(&bad), -EINVAL);
+    bad = l;
+    memset(bad.name, 'x', sizeof bad.name);
+    EXPECT(rgroup_create(&bad), -EINVAL);
+    EXPECT(rgroup_set_limits(g, &l), -EINVAL);          /* a name again */
+    memset(l.name, 0, sizeof l.name);
+    l.cpu_permille = 500;
+    EXPECT(rgroup_set_limits(g, &l), 0);
+    EXPECT(rgroup_stats(g, &st), 0);
+    EXPECT(st.cpu_permille, 500);
+    EXPECT(rgroup_stats(12345, &st), -EBADF);
+    EXPECT(rgroup_create((const void *)0x10), -EFAULT);
+
+    /* A program in it ends normally; one that spins is stopped by one
+     * PROCESS_RGROUP_KILL, with whatever it started. */
+    const char *hello[] = { "hello" };
+    struct process_spawned sp;
+    int64_t pid = spawn_in(g, hello, 1, &sp);
+    CHECK(pid > 0);
+    int code = -1;
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, 0);
+    handle_close(sp.handle);
+    const char *spin[] = { "spin", "busy" };
+    pid = spawn_in(g, spin, 2, &sp);
+    CHECK(pid > 0);
+    sleep_ms(50);
+    EXPECT(rgroup_stats(g, &st), 0);
+    EXPECT(st.processes, 1);
+    EXPECT(rgroup_kill(g), 1);
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, EXIT_KILLED);
+    handle_close(sp.handle);
+    EXPECT(rgroup_kill(g), 0);                           /* nobody left */
+    /* Unused means 0: envp without PROCESS_SPAWN_ENVIRONMENT. */
+    struct process_spawn_env r;
+    memset(&r, 0, sizeof r);
+    r.spawn.program = (uint64_t)(uintptr_t)"hello";
+    r.spawn.argv = (uint64_t)(uintptr_t)hello;
+    r.spawn.argc = 1;
+    for (int i = 0; i < 3; i++)
+        r.spawn.std[i] = PIPE_SPAWN_INHERIT;
+    r.spawn.uid = r.spawn.gid = PROCESS_SPAWN_SAME_ACCOUNT;
+    r.envc = 1;
+    EXPECT(rgroup_spawn(&r, g, &sp), -EINVAL);
+    EXPECT(handle_close(g), 0);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1646,6 +1758,8 @@ int main(int argc, char **argv)
     test_clock();
     test_pipes_and_signals();
     test_memory();
+    test_rgroups();
+    test_port_attach();
     test_hwinfo();
     test_audio_streams();
     test_file_locks();

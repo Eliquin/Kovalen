@@ -45,6 +45,7 @@
 #include "mm/kheap.h"
 #include "mm/memory.h"
 #include "lib/random.h"
+#include "lib/sha256.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -797,7 +798,7 @@ static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size)
 }
 
 static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *address,
-                     uint16_t *port)
+                     uint16_t *port, size_t *whole)
 {
     uint64_t deadline = deadline_for(s->recv_timeout);
     for (;;) {
@@ -810,6 +811,8 @@ static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *add
                 *address = d->source;
             if (port != NULL)
                 *port = d->port;
+            if (whole != NULL)
+                *whole = d->length;
             udp_datagram_free(s, d);
             return (long)n;
         }
@@ -828,7 +831,7 @@ long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address,
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     long result;
     if (s->type == SOCKET_DATAGRAM) {
-        result = recv_udp(s, buffer, size, address, port);
+        result = recv_udp(s, buffer, size, address, port, NULL);
     } else {
         result = size == 0 ? 0 : recv_tcp(s, buffer, size);
         if (result >= 0 && address != NULL) {
@@ -1164,6 +1167,49 @@ static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t
     return result;
 }
 
+long sock_recv_datagram(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                        uint16_t *port, size_t *whole)
+{
+    if (s->type != SOCKET_DATAGRAM)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    long result = recv_udp(s, buffer, size, address, port, whole);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return result;
+}
+
+static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size, uint64_t info)
+{
+    if (s->type != SOCKET_DATAGRAM)
+        return -EINVAL;
+    if (!user_range_ok(buffer, size) || !user_range_ok(info, sizeof(struct socket_datagram)))
+        return -EFAULT;
+    size_t n = size < IP_DATAGRAM_MAX ? (size_t)size : IP_DATAGRAM_MAX;
+    if (!buffer_writable(buffer, n))
+        return -EFAULT;
+    uint8_t *bounce = kmalloc(n > 0 ? n : 1);
+    if (bounce == NULL)
+        return -ENOMEM;
+    uint32_t address = 0;
+    uint16_t port = 0;
+    size_t whole = 0;
+    long got = sock_recv_datagram(s, bounce, n, &address, &port, &whole);
+    int64_t result = got;
+    if (got > 0 && copy_to_user((void *)buffer, bounce, (size_t)got) < 0)
+        result = -EFAULT;
+    if (got >= 0) {
+        struct socket_datagram d = { 0 };
+        d.from.address = address;
+        d.from.port = port;
+        d.length = whole > UINT32_MAX ? UINT32_MAX : (uint32_t)whole;
+        d.flags = whole > (size_t)got ? SOCKET_DATAGRAM_TRUNCATED : 0;
+        if (copy_to_user((void *)info, &d, sizeof d) < 0)
+            result = -EFAULT;
+    }
+    kfree(bounce);
+    return result;
+}
+
 static int64_t sys_list(uint64_t out, uint64_t max)
 {
     if (max > SOCKETS_MAX)
@@ -1189,13 +1235,21 @@ static int64_t sys_list(uint64_t out, uint64_t max)
     return result;
 }
 
+#define SOCKET_RANDOM_WAIT_MS 1000
+
 static int64_t sys_random(uint64_t out, uint64_t size)
 {
     if (size > SOCKET_RANDOM_MAX)
         return -EINVAL;
     uint8_t bytes[SOCKET_RANDOM_MAX];
-    random_bytes(bytes, size);
-    return copy_to_user((void *)out, bytes, size) < 0 ? -EFAULT : 0;
+    /* A promise of unpredictable bytes (abi/socket.h): only from a seeded
+     * generator - waiting up to a second for it, else -EAGAIN. */
+    int err = random_bytes_secure(bytes, size, SOCKET_RANDOM_WAIT_MS);
+    if (err < 0)
+        return err;
+    err = copy_to_user((void *)out, bytes, size) < 0 ? -EFAULT : 0;
+    secure_zero(bytes, size);
+    return err;
 }
 
 /* K14: the caller's network byte counts (proc/process.h). */
@@ -1236,6 +1290,8 @@ static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, 
         return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, 0));
     case SOCKET_RECVFROM:
         return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, a4));
+    case SOCKET_RECV_DATAGRAM:
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv_datagram(s, a2, a3, a4));
     case SOCKET_SHUTDOWN:
         return a2 > SOCKET_SHUT_BOTH ? -EINVAL : sock_shutdown(s, (uint32_t)a2);
     case SOCKET_NAME: {
@@ -1282,7 +1338,7 @@ int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint6
         return sys_list(a1, a2);
     if (op == SOCKET_RANDOM)
         return sys_random(a1, a2);
-    if (op > SOCKET_RANDOM)
+    if (op > SOCKET_RECV_DATAGRAM)
         return -EINVAL;
     struct sock *s = NULL;
     int err = get_sock(a1, &s);
