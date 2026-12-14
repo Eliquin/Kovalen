@@ -53,12 +53,15 @@
  * with metadata_csum) every descriptor, revoke and commit block ends with
  * a CRC-32C, and each tag carries one of its data block.
  *
- * REPLAY (at mount, if the journal is not empty) is three passes over the
+ * REPLAY (at mount, if the journal is not empty) is four passes over the
  * log from its start: find the last transaction whose commit block is
- * there and right; collect every revoke; copy the blocks of the complete
- * transactions in place, skipping revoked ones. Then the journal is marked
- * empty. Anything we don't understand in the journal leaves the volume
- * read-only.
+ * there and right; collect every revoke; check every block that would be
+ * written; copy the blocks of the committed transactions in place,
+ * skipping revoked ones. Then the journal is marked empty. A committed
+ * transaction that is damaged is never written in part: the ones before
+ * it are, the journal is kept as found and the volume stays read-only
+ * (see "REPLAY IN FOUR PASSES" below). Anything we don't understand in the
+ * journal leaves the volume read-only.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -69,6 +72,7 @@
 #include "lib/errno.h"
 #include "lib/crc32.h"
 #include "lib/klog.h"
+#include "lib/format.h"
 
 #define JBD2_MAGIC          0xC03B3998u
 #define JT_DESCRIPTOR       1
@@ -210,8 +214,49 @@ static int write_journal_superblock(struct volume *v)
 
 /* --------------------------------------------------------------- replay -- */
 
+/*
+ * REPLAY IN FOUR PASSES, AND WHAT A DAMAGED TRANSACTION DOES
+ *
+ *   SCAN    finds the committed transactions: those whose commit block is
+ *           there, with its sequence number and (with checksums) a right
+ *           checksum. The first block that doesn't fit is the end of the
+ *           log - normally where the power went before a commit.
+ *   REVOKE  collects every revoke record of the committed transactions.
+ *   VERIFY  checks every block that would be written, before any is: its
+ *           checksum (with checksums on), and that its target is a block
+ *           of the volume and not one of the journal's own. The first
+ *           committed transaction with a bad block is DAMAGED.
+ *   REPLAY  writes the transactions before the damaged one (all of them
+ *           if none is), each whole, oldest first; revoked blocks skipped.
+ *
+ * Linux's jbd2 also fails the recovery on a bad data block, and ext4 then
+ * refuses the mount. Here the transactions before the damaged one are
+ * written and the volume is mounted read-only, its journal left exactly
+ * as found (start, sequence) - so the damaged transaction, and those after
+ * it, are still there for e2fsck or a later repair. Writing them first is
+ * safe for whoever replays the journal next: a replay writes each logged
+ * block's copy over its target, and copies only, never a computed result,
+ * so writing the same transactions again gives the same blocks (replay is
+ * idempotent, which is also why a replay cut by the power is simply
+ * started again). Each transaction is written whole, so the volume is
+ * never left in the middle of one that was meant to be atomic.
+ *
+ * Revoke records of every committed transaction count, those of the
+ * damaged one and later included: a revoke says the block was freed, and
+ * may hold file data by then; writing an older copy over it could destroy
+ * that, which the complete replay would never do. Damage in a descriptor
+ * or revoke block of a committed transaction (found as jbd2 does: a wrong
+ * checksum followed by a right commit block no older than the last one;
+ * an older one is stale log from before, the end) leaves the later
+ * revokes unknown - then nothing is written at all.
+ */
+
 /* Revoked blocks while replaying: block -> the newest transaction that
- * revoked it (open addressing; 0 = empty slot, so blocks are stored + 1). */
+ * revoked it (open addressing; 0 = empty slot, so blocks are stored + 1).
+ * At most REVOKES_MAX different blocks (a table of at most 6 MiB): a
+ * journal that revokes more is refused, not replayed in part. */
+#define REVOKES_MAX         (1u << 18)
+
 struct revoke_table {
     uint64_t *blocks;
     uint32_t *sequences;
@@ -226,7 +271,11 @@ static uint32_t revoke_slot(const struct revoke_table *t, uint64_t block)
 
 static int revoke_add(struct revoke_table *t, uint64_t block, uint32_t sequence)
 {
+    if (block == UINT64_MAX)
+        return 0;                       /* can't be a block (and + 1 would be 0) */
     if (t->used * 2 >= t->size) {
+        if (t->used >= REVOKES_MAX)
+            return -E2BIG;
         struct revoke_table bigger = { .size = t->size ? t->size * 2 : 256 };
         bigger.blocks = kcalloc(bigger.size, sizeof *bigger.blocks);
         bigger.sequences = kcalloc(bigger.size, sizeof *bigger.sequences);
@@ -262,10 +311,10 @@ static int revoke_add(struct revoke_table *t, uint64_t block, uint32_t sequence)
 }
 
 /* Is `block`, logged in transaction `sequence`, revoked by it or a later
- * one? */
+ * one? (Sequence numbers wrap: compared as a difference.) */
 static bool revoked(const struct revoke_table *t, uint64_t block, uint32_t sequence)
 {
-    if (t->size == 0)
+    if (t->size == 0 || block == UINT64_MAX)
         return false;
     uint32_t s = revoke_slot(t, block);
     while (t->blocks[s] != 0) {
@@ -276,18 +325,73 @@ static bool revoked(const struct revoke_table *t, uint64_t block, uint32_t seque
     return false;
 }
 
-enum pass { PASS_SCAN, PASS_REVOKE, PASS_REPLAY };
+enum pass { PASS_SCAN, PASS_REVOKE, PASS_VERIFY, PASS_REPLAY };
 
 struct replay {
     uint8_t *block, *data;
-    uint32_t end;                       /* the first sequence not complete */
+    uint32_t end;                       /* SCAN: the first sequence not committed */
+    uint32_t good_end;                  /* VERIFY: the first not to be written */
+    uint64_t last_time;                 /* SCAN: the last commit's time (seconds) */
     struct revoke_table revokes;
-    uint32_t replayed, skipped, bad;
+    struct journal_run *by_place;       /* the journal's runs, by volume block */
+    uint32_t replayed, skipped;
+    /* The first damaged committed transaction, if any. */
+    bool damaged, structural;           /* structural: a descriptor or revoke block */
+    uint32_t damaged_sequence;
+    uint64_t damaged_block;             /* the block of the volume concerned */
 };
 
+/* Is volume block `block` one of the journal's own? (by_place is sorted.) */
+static bool in_journal(const struct journal *j, const struct replay *r, uint64_t block)
+{
+    uint32_t low = 0, high = j->run_count;
+    while (low < high) {
+        uint32_t mid = (low + high) / 2;
+        const struct journal_run *run = &r->by_place[mid];
+        if (block < run->pblk)
+            high = mid;
+        else if (block - run->pblk >= run->count)
+            low = mid + 1;
+        else
+            return true;
+    }
+    return false;
+}
+
+/* The runs sorted by where they are on the volume. Insertion sort: the
+ * runs of a journal file are almost always in order already (one run, as
+ * mke2fs makes it), and there are at most RUNS_MAX. */
+static int sort_runs(const struct journal *j, struct replay *r)
+{
+    r->by_place = kmalloc((j->run_count ? j->run_count : 1) * sizeof *r->by_place);
+    if (r->by_place == NULL)
+        return -ENOMEM;
+    for (uint32_t i = 0; i < j->run_count; i++) {
+        struct journal_run run = j->runs[i];
+        uint32_t k = i;
+        while (k > 0 && r->by_place[k - 1].pblk > run.pblk) {
+            r->by_place[k] = r->by_place[k - 1];
+            k--;
+        }
+        r->by_place[k] = run;
+    }
+    return 0;
+}
+
+static void mark_damaged(struct replay *r, uint32_t sequence, uint64_t block, bool structural)
+{
+    r->damaged = true;
+    r->structural = structural;
+    r->damaged_sequence = sequence;
+    r->damaged_block = block;
+}
+
 /*
- * One pass over the log from its start. PASS_SCAN finds where the
- * complete transactions end (r->end); the others stop there.
+ * One pass over the log from its start. SCAN finds where the committed
+ * transactions end (r->end) and any damage in their descriptor and revoke
+ * blocks; REVOKE and VERIFY stop at r->end, REPLAY at r->good_end. The log
+ * is hostile input: every count is bounded by the block it is in, and the
+ * whole walk by one lap of the log (`budget`).
  */
 static int replay_pass(struct volume *v, enum pass pass, struct replay *r)
 {
@@ -295,22 +399,41 @@ static int replay_pass(struct volume *v, enum pass pass, struct replay *r)
     uint32_t bs = v->block_size;
     uint32_t tail = csum_on(j) ? 4 : 0;
     uint32_t pos = j->start, sequence = j->sequence;
+    uint32_t stop = pass == PASS_REPLAY ? r->good_end : r->end;
     uint32_t budget = j->maxlen - j->first;     /* never more than once round */
+    bool suspect = false;               /* SCAN: a block of this transaction is bad */
+    uint64_t suspect_block = 0;
+    if (pass == PASS_VERIFY)
+        r->good_end = r->end;
     while (budget > 0) {
-        if (pass != PASS_SCAN && sequence == r->end)
+        if (pass != PASS_SCAN && sequence == stop)
             break;
         int err = journal_read(v, pos, r->block);
         if (err < 0)
             return pass == PASS_SCAN ? 0 : err;
         budget--;
         uint8_t *b = r->block;
-        if (get_be32(b) != JBD2_MAGIC || get_be32(b + 8) != sequence)
+        if (get_be32(b) != JBD2_MAGIC || get_be32(b + 8) != sequence) {
+            if (pass != PASS_SCAN)
+                return -EIO;            /* it was there for SCAN: the disk changed */
             break;
+        }
         uint32_t type = get_be32(b + 4);
+        if (type == JT_DESCRIPTOR || type == JT_REVOKE) {
+            if (csum_on(j) && csum_wrong(block_csum(j, b, bs, bs - 4) == get_be32(b + bs - 4))) {
+                /* After the end of the log this is normal: stale blocks
+                 * of an older use of the journal. Inside a committed
+                 * transaction it is damage. Which one, the commit block
+                 * that follows (if any) says - see JT_COMMIT. */
+                if (pass != PASS_SCAN)
+                    return -EIO;
+                if (!suspect)
+                    suspect_block = journal_place(j, pos);
+                suspect = true;
+            }
+        }
         if (type == JT_DESCRIPTOR) {
-            if (csum_on(j) && csum_wrong(block_csum(j, b, bs, bs - 4) == get_be32(b + bs - 4)))
-                break;
-            uint32_t at = 12, size = tag_bytes(j), index = 0;
+            uint32_t at = 12, size = tag_bytes(j);
             bool last = false;
             uint32_t data_pos = log_next(j, pos);
             while (!last && at + size <= bs - tail) {
@@ -324,39 +447,42 @@ static int replay_pass(struct volume *v, enum pass pass, struct replay *r)
                 if (budget == 0)
                     return pass == PASS_SCAN ? 0 : -EIO;
                 budget--;
-                if (pass == PASS_REPLAY) {
-                    if (revoked(&r->revokes, target, sequence)) {
+                if ((pass == PASS_VERIFY || pass == PASS_REPLAY) &&
+                    revoked(&r->revokes, target, sequence)) {
+                    if (pass == PASS_REPLAY)
                         r->skipped++;
-                    } else {
-                        err = journal_read(v, data_pos, r->data);
-                        if (err < 0)
-                            return err;
-                        bool ok = true;
-                        if (j->csum_v3)
-                            ok = data_csum(j, sequence, r->data, bs) == get_be32(t + 12);
-                        else if (j->csum_v2)
-                            ok = (data_csum(j, sequence, r->data, bs) & 0xFFFF) ==
-                                 get_be16(t + 4);
+                } else if (pass == PASS_VERIFY || pass == PASS_REPLAY) {
+                    err = journal_read(v, data_pos, r->data);
+                    if (err < 0)
+                        return err;
+                    bool right = true;
+                    if (j->csum_v3)
+                        right = data_csum(j, sequence, r->data, bs) == get_be32(t + 12);
+                    else if (j->csum_v2)
+                        right = (data_csum(j, sequence, r->data, bs) & 0xFFFF) ==
+                                get_be16(t + 4);
+                    bool fits = target < v->blocks_count && !in_journal(j, r, target);
+                    if (csum_wrong(right) || !fits) {
+                        if (pass == PASS_REPLAY)
+                            return -EIO;    /* VERIFY passed it: the disk changed */
+                        mark_damaged(r, sequence, target, false);
+                        r->good_end = sequence;
+                        return 0;
+                    }
+                    if (pass == PASS_REPLAY) {
                         if (flags & TAG_ESCAPE)
                             put_be32(r->data, JBD2_MAGIC);
-                        if (csum_wrong(ok) || target >= v->blocks_count) {
-                            r->bad++;
-                        } else {
-                            err = block_write(v->dev, target * v->sectors_per_block,
-                                              v->sectors_per_block, r->data);
-                            if (err < 0)
-                                return err;
-                            r->replayed++;
-                        }
+                        err = block_write(v->dev, target * v->sectors_per_block,
+                                          v->sectors_per_block, r->data);
+                        if (err < 0)
+                            return err;
+                        r->replayed++;
                     }
                 }
                 data_pos = log_next(j, data_pos);
-                index++;
             }
             pos = data_pos;
         } else if (type == JT_REVOKE) {
-            if (csum_on(j) && csum_wrong(block_csum(j, b, bs, bs - 4) == get_be32(b + bs - 4)))
-                break;
             if (pass == PASS_REVOKE) {
                 uint32_t used = get_be32(b + REVOKE_COUNT);
                 uint32_t record = j->b64 ? 8 : 4;
@@ -374,40 +500,89 @@ static int replay_pass(struct volume *v, enum pass pass, struct replay *r)
             pos = log_next(j, pos);
         } else if (type == JT_COMMIT) {
             if (csum_on(j) &&
-                csum_wrong(block_csum(j, b, bs, COMMIT_CHECKSUM) == get_be32(b + COMMIT_CHECKSUM)))
-                break;
+                csum_wrong(block_csum(j, b, bs, COMMIT_CHECKSUM) == get_be32(b + COMMIT_CHECKSUM))) {
+                if (pass != PASS_SCAN)
+                    return -EIO;
+                break;                  /* a torn commit: not committed, the end */
+            }
+            if (pass == PASS_SCAN) {
+                uint64_t time = (uint64_t)get_be32(b + COMMIT_SEC) << 32 |
+                                get_be32(b + COMMIT_SEC + 4);
+                if (suspect) {
+                    /* Committed after the last one: this transaction was
+                     * written whole and is damaged now. Older: stale. */
+                    if (time >= r->last_time)
+                        mark_damaged(r, sequence, suspect_block, true);
+                    break;
+                }
+                r->last_time = time;
+                r->end = sequence + 1;
+            }
             sequence++;
-            if (pass == PASS_SCAN)
-                r->end = sequence;
             pos = log_next(j, pos);
         } else {
+            if (pass != PASS_SCAN)
+                return -EIO;
             break;
         }
     }
     return 0;
 }
 
-static int replay(struct volume *v)
+/*
+ * Replay the journal (see above). 0 with *kept false: replayed whole, the
+ * journal empty. 0 with *kept true: a committed transaction is damaged;
+ * the ones before it were written, the journal is as it was and
+ * why_read_only says what happened. < 0: an error (-E2BIG: too many
+ * revoked blocks); the journal is as it was. *wrote: blocks were written
+ * (the volume must be read again).
+ */
+static int replay(struct volume *v, bool *kept, bool *wrote)
 {
     struct journal *j = &v->journal;
-    struct replay r = { .end = j->sequence };
+    struct replay r = { .end = j->sequence, .good_end = j->sequence };
+    *kept = false;
+    *wrote = false;
     r.block = kmalloc(v->block_size);
     r.data = kmalloc(v->block_size);
-    int err = r.block == NULL || r.data == NULL ? -ENOMEM : 0;
+    int err = r.block == NULL || r.data == NULL ? -ENOMEM : sort_runs(j, &r);
     if (err == 0)
         err = replay_pass(v, PASS_SCAN, &r);
-    if (err == 0 && r.end != j->sequence)
+    /* Damage in a descriptor or revoke block: what the later transactions
+     * revoke is unknown, so nothing is written. */
+    bool verify = err == 0 && r.end != j->sequence && !(r.damaged && r.structural);
+    if (verify)
         err = replay_pass(v, PASS_REVOKE, &r);
-    if (err == 0 && r.end != j->sequence)
+    if (verify && err == 0)
+        err = replay_pass(v, PASS_VERIFY, &r);
+    if (err == 0 && r.good_end != j->sequence) {
         err = replay_pass(v, PASS_REPLAY, &r);
+        *wrote = r.replayed > 0;
+    }
     if (err == 0)
         err = block_sync(v->dev);
-    if (err == 0) {
+    if (err == 0 && r.damaged) {
+        /* Kept as found: start and sequence unchanged, nothing after the
+         * damaged transaction written. */
+        *kept = true;
+        uint32_t n = r.damaged_sequence;
+        if (r.good_end != j->sequence)
+            ksnprintf(v->why_read_only, sizeof v->why_read_only,
+                      "journal transaction %u is damaged (block %lu): replayed up to %u; "
+                      "read-only - run a check", n, (unsigned long)r.damaged_block, n - 1);
+        else
+            ksnprintf(v->why_read_only, sizeof v->why_read_only,
+                      "journal transaction %u is damaged (block %lu): nothing replayed; "
+                      "read-only - run a check", n, (unsigned long)r.damaged_block);
+        klog_fail("ext4: %s: %s (%u transaction(s) written, %u block(s); the journal is kept "
+                  "for e2fsck)", v->dev->name, v->why_read_only, r.good_end - j->sequence,
+                  r.replayed);
+    } else if (err == 0) {
         klog_info("ext4: %s: journal replayed: %u transaction(s), %u block(s) written, %u "
-                  "revoked, %u damaged", v->dev->name, r.end - j->sequence, r.replayed,
-                  r.skipped, r.bad);
-        /* Empty now. The next transaction gets a number no block left in
-         * the log can have. */
+                  "revoked", v->dev->name, r.end - j->sequence, r.replayed, r.skipped);
+        /* Empty now - last, so that a power cut in the middle of the
+         * replay leaves it all there to be replayed again. The next
+         * transaction gets a number no block left in the log can have. */
         j->sequence = r.end + 1;
         j->start = 0;
         put_be32(j->jsb + JSB_START, 0);
@@ -416,8 +591,11 @@ static int replay(struct volume *v)
         if (err == 0)
             err = block_sync(v->dev);
     }
+    if (r.replayed > 0)
+        *wrote = true;
     kfree(r.revokes.blocks);
     kfree(r.revokes.sequences);
+    kfree(r.by_place);
     kfree(r.block);
     kfree(r.data);
     return err;
@@ -543,6 +721,15 @@ int ext4_journal_open(struct volume *v, bool *replayed)
                              : "its journal uses features Kovalen doesn't know");
         return 0;
     }
+    if (j->start != 0 && (j->incompat & JINCOMPAT_ASYNC) && !csum_on(j)) {
+        /* Async commit writes the commit block without waiting for the
+         * rest; only block checksums (v2/v3) would show a transaction torn
+         * by a power cut, and Kovalen doesn't check the old v1 commit
+         * checksum. Not replayed rather than replayed unchecked. */
+        say_read_only(v, "its journal commits without waiting and has no block checksums, so "
+                         "Linux's last changes can't be checked and replayed");
+        return 0;
+    }
     if (j->start != 0) {
         if (v->dev->read_only) {
             say_read_only(v, "it was not unmounted cleanly, and replaying its journal needs "
@@ -550,11 +737,19 @@ int ext4_journal_open(struct volume *v, bool *replayed)
                              "Linux's last changes");
             return 0;
         }
-        err = replay(v);
+        bool kept, wrote;
+        err = replay(v, &kept, &wrote);
+        /* Blocks written: the volume must be read again, whatever came of
+         * it. The journal is as it was unless it was replayed whole. */
+        *replayed = wrote;
         if (err < 0) {
-            say_read_only(v, "its journal could not be replayed");
+            say_read_only(v, err == -E2BIG ? "its journal revokes more blocks than Kovalen "
+                                             "can keep track of while replaying it"
+                                           : "its journal could not be replayed");
             return 0;
         }
+        if (kept)
+            return 0;                   /* why_read_only says why; "needs recovery" stays */
         *replayed = true;
         /* "Needs recovery" is done: off in the superblock too. */
         uint8_t *sb = kmalloc(SUPERBLOCK_SIZE);

@@ -133,6 +133,15 @@ blocks) is one journal transaction, and a transaction is replayed whole
 or not at all at the next mount. The replace is that rename followed by
 a journal commit, so it is on the disk when the call returns.
 
+Every block of the journal is checked before the replay writes any
+(src/fs/ext4_journal.c). If a committed transaction is damaged (a block
+whose checksum is wrong, or that points outside the volume), the ones
+before it are replayed whole, nothing of it or after it is written, and
+the journal is kept as it was: the volume is mounted read-only, saying
+which transaction, until e2fsck has looked at it. A power cut during the
+replay leaves the journal untouched (it is emptied last), and the next
+mount replays it again with the same result.
+
 ### The RAM file system - `ramfs_replace`
 
 The old node is freed and the new one renamed under the lock; there is

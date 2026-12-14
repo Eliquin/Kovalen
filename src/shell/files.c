@@ -1448,7 +1448,10 @@ static void show_ext4_report(const struct ext4_check_report *r, bool repair)
         kprintf("  %u bad folder entr(y/ies)\n", r->bad_entries);
     if (r->has_errors)
         kprintf("  Linux marked this volume as having errors\n");
-    if (r->problems == 0 && !r->has_errors)
+    if (r->journal_pending)
+        kprintf("  Its journal still holds changes that were not written in place (see why "
+                "it is read-only); this checked the volume without them\n");
+    if (r->problems == 0 && !r->has_errors && !r->journal_pending)
         kprintf("  No problems found.%s\n",
                 r->was_dirty ? " (It wasn't unmounted cleanly last time.)" : "");
     else
