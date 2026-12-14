@@ -1782,6 +1782,12 @@ void sched_init(uint8_t *boot_stack, size_t boot_stack_pages)
     c->current = main_thread;
     c->online_since = timer_ticks();
     start_run_queue(rq_of(0), timer_uptime_ns());
+    /* The boot CPU schedules threads from now on: `online` says so, as
+     * smp_cpu_online says it for the others. Without it smp_kick refused
+     * CPU 0 (G2, December 2026): a thread woken onto an idle CPU 0 by
+     * another CPU, or a higher level queued there, waited for CPU 0's
+     * next tick - up to a second with tickless idle. */
+    __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
     sched_running = true;
 }
 

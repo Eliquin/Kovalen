@@ -98,6 +98,7 @@ struct cpu {
     /* Statistics, for `cpus`. Written only by this CPU. */
     volatile uint64_t  timer_ticks;     /* local timer interrupts              */
     volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
+    volatile uint64_t  kicks_received;  /* of them, reschedule IPIs (smp_kick) */
     volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
     volatile uint64_t  tlb_lazy_flushes;/* whole-TLB flushes on waking from a
                                            lazy sleep (tlb.h, LAZY CPUS)       */

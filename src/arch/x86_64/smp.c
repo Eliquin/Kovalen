@@ -439,6 +439,7 @@ void smp_reschedule_interrupt(void)
      * switch happens at the end of this interrupt (sched_irq_exit). The
      * same IPI also carries "pause" requests (see the top). */
     this_cpu()->ipis_received++;
+    this_cpu()->kicks_received++;
     lapic_eoi();
     timer_lapic_check();                    /* the timer watchdog's kick (timer.c) */
     /* What a CPU whose tick is stopped is kicked for (timer_kick_tickless):

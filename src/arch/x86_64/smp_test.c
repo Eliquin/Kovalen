@@ -270,3 +270,69 @@ KTEST(smp_pause_stops_every_other_cpu)
     KCHECK_EQ(while_paused, at_pause);   /* nobody counted while paused */
     KCHECK(after_resume > while_paused); /* and everybody goes on after */
 }
+
+/* --- every CPU can be kicked, the boot CPU too ------------------------------ */
+
+/*
+ * smp_kick from another CPU reaches CPU 0 (the boot CPU). It used to be
+ * refused there: CPU 0 never marked itself `online` (G2, December 2026),
+ * so a thread woken onto an idle CPU 0 from elsewhere waited for its next
+ * tick. A thread that runs on some other CPU kicks CPU 0 and every other
+ * CPU, and each must count a reschedule interrupt (kicks_received: TLB
+ * shootdowns, which reached CPU 0 all along, are not counted there).
+ */
+static volatile int kicker_cpu = -1;
+static volatile uint64_t kicked_before[MAX_CPUS];
+
+static int kick_everyone(void *argument)
+{
+    (void)argument;
+    preempt_disable();                  /* stay where we are */
+    uint32_t me = this_cpu_index();
+    kicker_cpu = (int)me;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || i == me || !(smp_online_cpus() & (1ull << i)))
+            continue;
+        kicked_before[i] = __atomic_load_n(&c->kicks_received, __ATOMIC_ACQUIRE);
+        smp_kick(i);
+    }
+    preempt_enable();
+    return 0;
+}
+
+KTEST(smp_kick_reaches_every_cpu_the_boot_cpu_too)
+{
+    if (!smp_active())
+        return;                         /* one CPU: nobody to kick */
+    /* Until the kicker runs on a CPU other than 0 (it may start anywhere). */
+    for (int attempt = 0; attempt < 50; attempt++) {
+        kicker_cpu = -1;
+        struct thread *t = thread_create("kicker", kick_everyone, NULL);
+        KCHECK(t != NULL);
+        if (t == NULL)
+            return;
+        thread_join(t);
+        if (kicker_cpu > 0)
+            break;
+    }
+    KCHECK(kicker_cpu > 0);
+    /* Each kicked CPU counts the interrupt when it takes it: give them a
+     * moment (an emulated CPU may not run at once). */
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    bool all = false;
+    while (!all && timer_uptime_ms() < deadline) {
+        all = true;
+        for (uint32_t i = 0; i < MAX_CPUS; i++) {
+            struct cpu *c = cpu_at(i);
+            if (c == NULL || (int)i == kicker_cpu || !(smp_online_cpus() & (1ull << i)))
+                continue;
+            if (__atomic_load_n(&c->kicks_received, __ATOMIC_ACQUIRE) <= kicked_before[i])
+                all = false;
+        }
+        if (!all)
+            thread_sleep_ms(1);
+    }
+    KCHECK(all);
+    KCHECK(cpu_at(0)->online);
+}
