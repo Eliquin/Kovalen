@@ -736,8 +736,8 @@ def ptable_seeds(out):
     # the fuzzer starts next to every rejection.
     last = sectors - 1
     broken = {
-        # main header naming itself as its backup; backup outside the disk;
-        # backup inside the usable space
+        # main header naming itself as its backup; backup outside the disk
+        # (a truncated image: read only); backup inside the usable space
         "main-self": ({"alternate": 1}, None),
         "main-alt-outside": ({"alternate": sectors}, None),
         "main-alt-in-usable": ({"alternate": 8000}, None),
@@ -765,6 +765,10 @@ def ptable_seeds(out):
                            backup_fix={"entries": image})))
     # A moved backup (an ISO written to a bigger stick): still editable.
     write(out, "seed-gpt-backup-moved", sparse(gpt_image(sectors, image=image)))
+    # An image bigger than the disk (truncated): its backup and part of its
+    # usable space past the end; read from the main copy, never written.
+    big = gpt_image(sectors + 4096)
+    write(out, "seed-gpt-truncated", sparse(big[:sectors * SECTOR]))
     # The same next to a hybrid MBR: not editable.
     img = bytearray(gpt_image(sectors, image=image))
     img[462:478] = mbr_entry(0, 0x0C, 2048, 2048)

@@ -72,9 +72,13 @@ typedef void (*gpt_fix)(uint8_t *header, int copy);
 /*
  * A GPT on `dev` whose backup ends the first `image` sectors (dev->sectors:
  * at the disk's end), 128 entries of which the first `parts` are used, 64
- * sectors each from 2048. `fix` may break a header (its CRC stays right,
- * so only the new layout checks can tell).
+ * sectors each from 2048 - and one more of 64 at `extra_start` if that is
+ * not 0. `fix` may break a header (its CRC stays right, so only the new
+ * layout checks can tell). A backup past the disk's end (an image bigger
+ * than the disk: truncated) is left out, as dd would.
  */
+static uint64_t extra_start;
+
 static int put_gpt(struct block_device *dev, uint64_t image, uint32_t parts, gpt_fix fix)
 {
     uint64_t last = image - 1;
@@ -87,6 +91,13 @@ static int put_gpt(struct block_device *dev, uint64_t image, uint32_t parts, gpt
         put32(e + 16, i + 1);                           /* unique GUID */
         put64(e + 32, 2048 + (uint64_t)i * 64);
         put64(e + 40, 2048 + (uint64_t)i * 64 + 63);
+    }
+    if (err == 0 && extra_start != 0) {
+        uint8_t *e = entries + parts * 128;
+        memcpy(e, BASIC, 16);
+        put32(e + 16, 1000);
+        put64(e + 32, extra_start);
+        put64(e + 40, extra_start + 63);
     }
     uint32_t crc = err == 0 ? crc32(0, entries, 128 * 128) : 0;
     for (int copy = 0; copy < 2 && err == 0; copy++) {
@@ -107,6 +118,8 @@ static int put_gpt(struct block_device *dev, uint64_t image, uint32_t parts, gpt
         if (fix != NULL)
             fix(h, copy);
         put32(h + 16, crc32(0, h, 92));
+        if (my >= dev->sectors)
+            continue;
         /* The array first: one moved onto the header loses to it. */
         err = block_write(dev, get64(h + H_ENTRIES), 32, entries);
         if (err == 0)
@@ -135,6 +148,11 @@ static int reread(struct block_device *disk, struct ptable *t)
 
 static void main_names_itself(uint8_t *h, int copy)    { if (!copy) put64(h + H_ALTERNATE, 1); }
 static void main_backup_outside(uint8_t *h, int copy)  { if (!copy) put64(h + H_ALTERNATE, DISK); }
+static void main_usable_past_end(uint8_t *h, int copy)
+{
+    if (!copy)
+        put64(h + H_FIRST, DISK + 100);
+}
 static void main_backup_in_usable(uint8_t *h, int copy)
 {
     if (!copy)
@@ -187,8 +205,7 @@ KTEST(ptable_gpt_headers_must_follow_the_layout)
     /* A main header that fails a check: the backup is used. Before, one
      * naming itself as its backup read the main copy back as its own
      * "backup" and passed. */
-    static const gpt_fix main_bad[] = { main_names_itself, main_backup_outside,
-                                        main_backup_in_usable, main_array_in_usable,
+    static const gpt_fix main_bad[] = { main_names_itself, main_backup_in_usable, main_array_in_usable,
                                         main_usable_over_array };
     for (size_t i = 0; i < sizeof main_bad / sizeof main_bad[0]; i++) {
         KCHECK_EQ(put_gpt(disk, DISK, 2, main_bad[i]), 0);
@@ -297,6 +314,59 @@ KTEST(ptable_gpt_backup_moved_still_editable_unless_hybrid)
     KCHECK(t->backup_moved && !ptable_editable(t));
     char what[200];
     KCHECK_EQ(ptable_write(disk, t, what, sizeof what), -EINVAL);
+    ptable_free(t);
+    kfree(t);
+    drop_disk(disk);
+}
+
+/*
+ * An image written to a smaller disk: its main header names a backup past
+ * the disk's end, and its usable space runs past it. The main copy is
+ * still read (a read-only view beats losing a good table); a partition
+ * reaching past the end is bad, the others are registered; nothing may
+ * write it - not an edit, not the repair.
+ */
+KTEST(ptable_gpt_of_a_truncated_image_is_read_only)
+{
+    struct block_device *disk = make_disk("ktgpt3", DISK);
+    struct ptable *t = kzalloc(sizeof *t);
+    KCHECK(disk != NULL && t != NULL);
+    extra_start = DISK - 32;                    /* runs 32 sectors past the end */
+    int err = put_gpt(disk, DISK + 20000, 2, NULL);
+    extra_start = 0;
+    KCHECK_EQ(err, 0);
+    KCHECK_EQ(reread(disk, t), 0);
+    KCHECK_EQ(t->kind, PT_GPT);
+    KCHECK_EQ(t->state, PT_BACKUP_BAD);
+    KCHECK(strstr(t->note, "past the end of the disk") != NULL);
+    KCHECK(t->backup_past_end && !t->backup_moved);
+    KCHECK_EQ(t->count, 3);
+    KCHECK(!t->e[0].bad && !t->e[1].bad && t->e[2].bad);
+    KCHECK_EQ(t->last_usable, DISK - 1);        /* no free space past the end */
+    KCHECK(!ptable_editable(t));
+    char what[200];
+    what[0] = '\0';
+    KCHECK_EQ(ptable_write(disk, t, what, sizeof what), -EINVAL);
+    KCHECK(what[0] != '\0');
+    KCHECK_EQ(block_scan_partitions(disk), 2);
+
+    /* Only the alternate past the end (the usable space fits): the same. */
+    KCHECK_EQ(put_gpt(disk, DISK, 2, main_backup_outside), 0);
+    KCHECK_EQ(reread(disk, t), 0);
+    KCHECK_EQ(t->state, PT_BACKUP_BAD);
+    KCHECK(t->backup_past_end);
+    KCHECK_EQ(ptable_write(disk, t, what, sizeof what), -EINVAL);
+    KCHECK_EQ(block_scan_partitions(disk), 2);
+
+    /* A usable space that starts past the end: nothing to read (the
+     * backup the case above left at the end is wiped first). */
+    uint8_t zero[SECTOR_SIZE];
+    memset(zero, 0, sizeof zero);
+    KCHECK_EQ(block_write(disk, DISK - 1, 1, zero), 0);
+    KCHECK_EQ(put_gpt(disk, DISK + 20000, 2, main_usable_past_end), 0);
+    KCHECK_EQ(reread(disk, t), 0);
+    KCHECK_EQ(t->state, PT_DAMAGED);
+
     ptable_free(t);
     kfree(t);
     drop_disk(disk);

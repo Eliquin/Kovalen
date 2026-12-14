@@ -246,7 +246,7 @@ bool ptable_editable(const struct ptable *t)
     if (t->state == PT_OK)
         return true;
     return t->kind == PT_GPT && t->state == PT_BACKUP_BAD && t->backup_moved &&
-           gpt_otherwise_clean(t);
+           !t->backup_past_end && gpt_otherwise_clean(t);
 }
 
 bool ptable_region_free(const struct ptable *t, uint64_t start, uint64_t sectors,
@@ -581,22 +581,33 @@ static uint64_t gpt_array_sectors(const struct gpt_header *h)
  * backup must describe a table its main copy could be rebuilt from).
  * The backup need not be at the disk's very end: an image written to a
  * bigger disk keeps it where the image ended (read_gpt, backup_moved).
+ * Nor need it be on the disk at all: an image written to a SMALLER disk
+ * names a backup past the end, and its usable space may run past the end
+ * too. Such a main copy is still read (read_gpt, backup_past_end: read
+ * only; partitions past the end are marked bad by check_entries), as
+ * Linux only warns about a misplaced alternate header - losing a good
+ * table is worse than a read-only view of it. Its usable space must still
+ * start on the disk.
  * Every comparison is written so that nothing can overflow.
  */
 static bool gpt_layout_ok(const struct gpt_header *h, bool primary, uint64_t disk_sectors)
 {
     uint64_t array = gpt_array_sectors(h);
-    if (h->first_usable > h->last_usable || h->last_usable >= disk_sectors ||
+    if (h->first_usable > h->last_usable || h->first_usable >= disk_sectors ||
         h->first_usable < 2 + array)
         return false;
-    if (primary)
-        return h->my_lba == 1 && h->alternate_lba != 1 && h->alternate_lba < disk_sectors &&
-               h->alternate_lba > h->last_usable && h->entries_lba >= 2 &&
-               h->entries_lba <= h->first_usable - array;
+    if (primary) {
+        bool truncated = h->alternate_lba >= disk_sectors;
+        if (!truncated && h->last_usable >= disk_sectors)
+            return false;
+        return h->my_lba == 1 && h->alternate_lba != 1 && h->alternate_lba > h->last_usable &&
+               h->entries_lba >= 2 && h->entries_lba <= h->first_usable - array;
+    }
     /* The backup: my_lba > last_usable >= first_usable > array, so
      * my_lba - array cannot wrap. */
-    return h->alternate_lba == 1 && h->my_lba > h->last_usable &&
-           h->entries_lba > h->last_usable && h->entries_lba <= h->my_lba - array;
+    return h->last_usable < disk_sectors && h->alternate_lba == 1 &&
+           h->my_lba > h->last_usable && h->entries_lba > h->last_usable &&
+           h->entries_lba <= h->my_lba - array;
 }
 
 /* Read and check the header at `lba` (the main copy at 1 if `primary`,
@@ -677,7 +688,8 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
     /* The backup where the main copy says; with no good main copy, where
      * it belongs (the disk's last sector). */
     uint64_t backup_lba = main_ok ? main_h.alternate_lba : disk->sectors - 1;
-    bool backup_ok = read_gpt_copy(disk, backup_lba, false, &backup_h, &backup_e);
+    bool past_end = main_ok && backup_lba >= disk->sectors;
+    bool backup_ok = !past_end && read_gpt_copy(disk, backup_lba, false, &backup_h, &backup_e);
 
     const struct gpt_header *use = main_ok ? &main_h : backup_ok ? &backup_h : NULL;
     if (use == NULL) {
@@ -700,6 +712,16 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
 
     if (!main_ok) {
         set_state(t, PT_PRIMARY_BAD, "the main copy of the GPT is damaged; the backup is used");
+    } else if (past_end) {
+        /* An image written to a smaller disk (gpt_layout_ok): readable,
+         * never written (ptable_editable, ptable_writable). The usable
+         * space is cut at the disk's end, so free space is never shown
+         * past it; partitions past it are bad (check_entries). */
+        set_state(t, PT_BACKUP_BAD, "the GPT's backup lies past the end of the disk (a "
+                                    "truncated image?)");
+        t->backup_past_end = true;
+        if (t->last_usable >= disk->sectors)
+            t->last_usable = disk->sectors - 1;
     } else if (!backup_ok) {
         set_state(t, PT_BACKUP_BAD, "the backup copy of the GPT is missing or damaged");
     } else if (!agree) {
@@ -1281,13 +1303,15 @@ static int write_gpt_table(struct block_device *disk, struct ptable *t, char *wh
  * writing it puts both copies back. Never a table read damaged (no good
  * copy: nothing to write), with bad entries (writing them would make
  * them official), with a hybrid MBR (the rewrite would drop the other
- * system's entries) or of another kind.
+ * system's entries), of a truncated image (backup_past_end: a backup
+ * written inside the disk would describe partitions that don't fit) or
+ * of another kind.
  */
 static bool ptable_writable(const struct ptable *t)
 {
     if (ptable_editable(t))
         return true;
-    return t->kind == PT_GPT && t->gpt_entries != NULL &&
+    return t->kind == PT_GPT && t->gpt_entries != NULL && !t->backup_past_end &&
            (t->state == PT_PRIMARY_BAD || t->state == PT_BACKUP_BAD) && gpt_otherwise_clean(t);
 }
 

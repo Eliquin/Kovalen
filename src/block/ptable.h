@@ -104,6 +104,13 @@ struct ptable {
                                      * bigger disk): still editable, and
                                      * last_usable already reaches the end;
                                      * ptable_write moves the backup there */
+    bool          backup_past_end;  /* the main copy names a backup past the
+                                     * disk's end (an image written to a
+                                     * smaller disk): read from the main
+                                     * copy, never written - not even by
+                                     * the repair, which would squeeze a
+                                     * backup into a disk the partitions
+                                     * may not fit */
 
     /* MBR logical partitions (read from the EBR chain, never changed). */
     struct pt_entry logicals[24];
@@ -177,7 +184,8 @@ int  ptable_set_name(struct ptable *t, uint32_t number, const char *name);
  * error with `what` (may be NULL) telling exactly how far it got. Only an
  * editable table is written (ptable_editable), or for the repair
  * (DISK_OP_REPAIR_TABLE) a GPT with one good copy, otherwise clean: a
- * damaged table, bad entries or a hybrid MBR are refused (-EINVAL).
+ * damaged table, bad entries, a hybrid MBR or a truncated image's GPT
+ * (backup_past_end) are refused (-EINVAL).
  * The partition devices are not touched: a caller that removed them
  * scans the disk again after any attempt (block_create_single_partition,
  * diskman's write_table), so they match what the disk holds even when
