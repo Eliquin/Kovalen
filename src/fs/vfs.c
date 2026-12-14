@@ -11,6 +11,7 @@
 #include "fs/vfs.h"
 #include "fs/lock.h"
 #include "mm/page_cache.h"
+#include "mm/memory.h"
 #include "block/block.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -20,6 +21,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/panic.h"
 
 /* Mounts and binds together. A laptop's disk with three partitions, the
@@ -40,6 +42,12 @@ struct mount {
     struct filesystem *fs;
     char               root[FILE_PATH_MAX]; /* "" unless bind              */
     bool               bind;
+    /* The folder it covers: where `path` lies in the file system it was
+     * found on when mounting (NULL for "/"). Under that file system's
+     * lock it can't be removed or renamed (holds_mount_point_dir), also
+     * when spelled through a bind, and no second mount takes it. */
+    struct filesystem *under_fs;
+    char               under[FILE_PATH_MAX];
 };
 
 static struct mutex  mount_lock = MUTEX_INIT(mount_lock, "mounts");
@@ -205,6 +213,26 @@ static bool holds_bind_root(const struct filesystem *fs, const char *relative)
         const char *root = mounts[i].root;
         size_t n = strlen(relative);
         found = same_names(fs, root, relative, n) && (root[n] == '\0' || root[n] == '/');
+    }
+    mutex_unlock(&mount_lock);
+    return found;
+}
+
+/* Is `relative` (inside fs) the folder a mount covers, or a folder that
+ * holds one? Then it can't be removed or renamed (fs->lock held: a mount
+ * is only added with the lock of the file system it covers held, so the
+ * answer can't change before the caller's operation is done). */
+static bool holds_mount_point_dir(const struct filesystem *fs, const char *relative)
+{
+    mutex_lock(&mount_lock);
+    bool found = false;
+    size_t n = strlen(relative);
+    for (size_t i = 0; i < mount_count && !found; i++) {
+        if (mounts[i].under_fs != fs)
+            continue;
+        const char *under = mounts[i].under;
+        found = n == 0 || (same_names(fs, under, relative, n) &&
+                           (under[n] == '\0' || under[n] == '/'));
     }
     mutex_unlock(&mount_lock);
     return found;
@@ -534,8 +562,81 @@ static uint64_t next_serial(void)
     return __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
 }
 
+static int stat_locked(struct filesystem *fs, const char *relative, const struct cred *c,
+                       struct file_info *out);
+
+/*
+ * Add a mount (or bind) at the normalised `path`, covering the folder
+ * `under` of file system `under_fs` (NULL for "/"): under_fs->lock held,
+ * the folder checked to be there. Refused (-EBUSY) if something is
+ * mounted at that path already, or on that very folder by another
+ * spelling (a bind shows it elsewhere too), or `fs` is mounted already;
+ * -ENOSPC when the table is full. Takes mount_lock.
+ */
+static int add_mount(const char *path, struct filesystem *fs, const char *root, bool bind,
+                     struct filesystem *under_fs, const char *under)
+{
+    int err = 0;
+    mutex_lock(&mount_lock);
+    if (mount_count == MAX_MOUNTS)
+        err = -ENOSPC;
+    for (size_t i = 0; i < mount_count && err == 0; i++) {
+        size_t n = under != NULL ? strlen(under) + 1 : 0;
+        if (strcmp(mounts[i].path, path) == 0 || (!bind && !mounts[i].bind && mounts[i].fs == fs) ||
+            (under_fs != NULL && mounts[i].under_fs == under_fs &&
+             same_names(under_fs, mounts[i].under, under, n)))
+            err = -EBUSY;
+    }
+    if (err == 0) {
+        struct mount *m = &mounts[mount_count++];
+        strlcpy(m->path, path, sizeof m->path);
+        m->fs = fs;
+        strlcpy(m->root, root, sizeof m->root);
+        m->bind = bind;
+        m->under_fs = under_fs;
+        strlcpy(m->under, under != NULL ? under : "", sizeof m->under);
+        /* Nobody reaches a new fs before this: no fs->lock needed. */
+        if (!bind)
+            fs->serial = next_serial();
+    }
+    mutex_unlock(&mount_lock);
+    return err;
+}
+
+/*
+ * Mount (or bind) at the normalised `normal`, which must be an existing
+ * folder: found, checked and added with the lock of the file system it
+ * lies on held - so a rmdir or rename of it (which take that lock and
+ * then look at the mount table) either finishes before, and the folder
+ * is not there, or comes after and finds it covered (G5).
+ */
+static int mount_on_folder(const char *normal, struct filesystem *fs, const char *root,
+                           bool bind)
+{
+    char place[FILE_PATH_MAX];
+    strlcpy(place, normal, sizeof place);
+    struct filesystem *under_fs;
+    const char *under;
+    int err = resolve(place, &under_fs, &under);
+    if (err < 0)
+        return err;
+    struct cred cred = cred_current();
+    struct file_info info;
+    mutex_lock(&under_fs->lock);
+    err = stat_locked(under_fs, under, &cred, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err == 0)
+        err = add_mount(normal, fs, root, bind, under_fs, under);
+    mutex_unlock(&under_fs->lock);
+    release(under_fs);
+    return err;
+}
+
 int vfs_mount(const char *path, struct filesystem *fs)
 {
+    if (path == NULL || fs == NULL)
+        return -EINVAL;
     char normal[FILE_PATH_MAX];
     int err = vfs_realpath(path, true, normal);
     if (err < 0)
@@ -543,40 +644,34 @@ int vfs_mount(const char *path, struct filesystem *fs)
 
     /* Except for the very first ("/"), the mount point must be an
      * existing directory. */
-    if (mount_count > 0) {
-        struct file_info info;
-        err = vfs_stat(normal, &info);
-        if (err < 0)
-            return err;
-        if (info.type != FILE_TYPE_DIR)
-            return -ENOTDIR;
-    } else if (strcmp(normal, "/") != 0) {
-        return -EINVAL;
-    }
-
     mutex_lock(&mount_lock);
-    if (mount_count == MAX_MOUNTS)
-        err = -ENOSPC;
-    for (size_t i = 0; i < mount_count && err == 0; i++)
-        if (strcmp(mounts[i].path, normal) == 0)
-            err = -EBUSY;
-    if (err == 0) {
-        struct mount *m = &mounts[mount_count++];
-        strlcpy(m->path, normal, sizeof m->path);
-        m->fs = fs;
-        /* Nobody reaches fs before this: no fs->lock needed. */
-        fs->serial = next_serial();
-        m->root[0] = '\0';
-        m->bind = false;
-    }
+    bool first = mount_count == 0;
     mutex_unlock(&mount_lock);
+    if (first)
+        err = strcmp(normal, "/") == 0 ? add_mount(normal, fs, "", false, NULL, NULL) : -EINVAL;
+    else
+        err = mount_on_folder(normal, fs, "", false);
     if (err == 0)
         block_changed();                /* the Disks app shows mount points */
     return err;
 }
 
+/* fs->lock held: is `relative` an existing folder? */
+static int folder_there(struct filesystem *fs, const char *relative)
+{
+    struct cred cred = cred_current();
+    struct file_info info;
+    int err = stat_locked(fs, relative, &cred, &info);
+    return err < 0 ? err : info.type != FILE_TYPE_DIR ? -ENOTDIR : 0;
+}
+
+/* Remove the mount at `path` again (a bind whose folder went meanwhile). */
+static void remove_mount_at(const char *path);
+
 int vfs_bind(const char *path, const char *target)
 {
+    if (path == NULL || target == NULL)
+        return -EINVAL;
     char normal[FILE_PATH_MAX], inside[FILE_PATH_MAX];
     int err = vfs_realpath(path, true, normal);
     if (err == 0)
@@ -586,18 +681,6 @@ int vfs_bind(const char *path, const char *target)
     if (strcmp(normal, "/") == 0 || below(inside, normal) != NULL)
         return -EINVAL;                 /* not the root; not into itself */
 
-    /* Both must be existing directories. */
-    struct file_info info;
-    err = vfs_stat(normal, &info);
-    if (err == 0 && info.type != FILE_TYPE_DIR)
-        err = -ENOTDIR;
-    if (err == 0)
-        err = vfs_stat(inside, &info);
-    if (err == 0 && info.type != FILE_TYPE_DIR)
-        err = -ENOTDIR;
-    if (err < 0)
-        return err;
-
     struct filesystem *fs;
     const char *relative;
     err = resolve(inside, &fs, &relative);     /* rewrites `inside`... */
@@ -605,22 +688,25 @@ int vfs_bind(const char *path, const char *target)
         return err;
     char root[FILE_PATH_MAX];
     strlcpy(root, relative, sizeof root);      /* ...so keep a copy */
+    mutex_lock(&fs->lock);
+    err = folder_there(fs, root);
+    mutex_unlock(&fs->lock);
 
-    mutex_lock(&mount_lock);
-    fs->users--;                        /* resolve's count: no longer needed */
-    if (mount_count == MAX_MOUNTS)
-        err = -ENOSPC;
-    for (size_t i = 0; i < mount_count && err == 0; i++)
-        if (strcmp(mounts[i].path, normal) == 0)
-            err = -EBUSY;
+    /* The place it is shown at: checked and added as for a mount. */
+    if (err == 0)
+        err = mount_on_folder(normal, fs, root, true);
+    /* The folder it shows, once more, now that it is in the table: a
+     * rmdir or rename of it before that went unseen (holds_bind_root),
+     * one after it can't happen. Gone meanwhile: undone. (Never both
+     * file systems' locks at once: no order between them.) */
     if (err == 0) {
-        struct mount *m = &mounts[mount_count++];
-        strlcpy(m->path, normal, sizeof m->path);
-        m->fs = fs;
-        strlcpy(m->root, root, sizeof m->root);
-        m->bind = true;
+        mutex_lock(&fs->lock);
+        err = folder_there(fs, root);
+        mutex_unlock(&fs->lock);
+        if (err < 0)
+            remove_mount_at(normal);
     }
-    mutex_unlock(&mount_lock);
+    release(fs);
     return err;
 }
 
@@ -634,7 +720,19 @@ static struct filesystem *remove_mount(size_t i)
     return fs;
 }
 
-int vfs_unmount(const char *path)
+static void remove_mount_at(const char *path)
+{
+    mutex_lock(&mount_lock);
+    for (size_t i = 0; i < mount_count; i++) {
+        if (strcmp(mounts[i].path, path) == 0) {
+            remove_mount(i);
+            break;
+        }
+    }
+    mutex_unlock(&mount_lock);
+}
+
+static int unmount(const char *path, const char *discard_reason)
 {
     char normal[FILE_PATH_MAX];
     int err = vfs_realpath(path, true, normal);
@@ -653,8 +751,13 @@ int vfs_unmount(const char *path)
         if (!mounts[i].bind && strcmp(mounts[i].path, normal) == 0)
             cached = mounts[i].fs;
     mutex_unlock(&mount_lock);
-    if (cached != NULL)
+    if (cached != NULL) {
         page_cache_drop_idle(cached, NULL, NULL);      /* (only compared) */
+        /* Forced: changes kept because they could not be written (K372)
+         * go too - lost, and the log says which. */
+        if (discard_reason != NULL)
+            page_cache_discard_kept(cached, discard_reason);
+    }
 
     /*
      * A filesystem in use can't be unmounted (-EBUSY) - but a reference
@@ -709,8 +812,16 @@ int vfs_unmount(const char *path)
         break;
     }
     mutex_unlock(&mount_lock);
-    if (fs == NULL)
+    if (fs == NULL) {
+        /* Busy because of changes that can't be written (K372)? Say so:
+         * the person decides (retry the disk, or let them go). */
+        size_t kept = err == -EBUSY && cached != NULL ? page_cache_kept_pages(cached) : 0;
+        if (kept > 0)
+            klog_warn("vfs: %s stays mounted: %lu KiB of changes made through mappings could "
+                      "not be written and are kept in memory (every sync tries them again)",
+                      normal, (unsigned long)(kept * (PAGE_SIZE / 1024)));
         return err;
+    }
 
     /* No open files, so no file locks: each is held by an open. */
     KASSERT(vfs_lock_count(fs) == 0);
@@ -720,6 +831,19 @@ int vfs_unmount(const char *path)
     kfree(fs);
     block_changed();
     return 0;
+}
+
+int vfs_unmount(const char *path)
+{
+    return unmount(path, NULL);
+}
+
+size_t vfs_discard_kept_changes(const char *path, const char *reason)
+{
+    struct filesystem *fs = vfs_mounted_at(path);
+    /* (Only compared and passed on: page_cache_discard_kept touches
+     * caches of it, each holding opens that keep it mounted.) */
+    return fs != NULL ? page_cache_discard_kept(fs, reason != NULL ? reason : "by force") : 0;
 }
 
 struct filesystem *vfs_mounted_at(const char *path)
@@ -794,7 +918,9 @@ int vfs_unmount_all(void)
         mutex_unlock(&mount_lock);
         if (!any)
             break;
-        if (vfs_unmount(path) < 0) {
+        /* Power-off: changes that still can't be written are lost now
+         * anyway - said, and the volume unmounted cleanly (K372). */
+        if (unmount(path, "Kovalen is shutting down") < 0) {
             /* In use: at least write its data; leave it mounted. */
             failures++;
             mutex_lock(&mount_lock);
@@ -905,7 +1031,9 @@ void vfs_allow_write(struct vfs_file *file)
     write_access_drop(file, -1);
 }
 
-int vfs_take_write_access(struct vfs_file *file)
+/* Count `file` (an open that writes) in the table: -ETXTBSY while the
+ * file runs. Dropped again when the open goes (file_destroy). */
+static int vfs_take_write_access(struct vfs_file *file)
 {
     if (file->write_access)
         return 0;
@@ -917,6 +1045,8 @@ int vfs_take_write_access(struct vfs_file *file)
 
 /* ----------------------------------------------------------- open files -- */
 
+static struct page_cache *lock_cache_and_fs(struct vfs_file *file);
+
 static void file_destroy(struct kobject *object)
 {
     struct vfs_file *file = vfs_file_from_object(object);
@@ -926,11 +1056,18 @@ static void file_destroy(struct kobject *object)
     if (file->write_access)
         write_access_drop(file, +1);
     /* The last handle to this open is gone: what shared mappings of the
-     * file changed is written now (mm/page_cache.h), before the lock. */
+     * file changed is written now (mm/page_cache.h), before the lock. A
+     * close can't answer an error: if they can't be written, the cache
+     * keeps them (K372) and the log says so - a later file sync or
+     * MEMORY_SYNC of the file answers -EIO while it lasts. */
     if (file->type == FILE_TYPE_FILE) {
         struct page_cache *pc = page_cache_find(file);
         if (pc != NULL) {
-            page_cache_sync(pc);
+            int err = page_cache_sync(pc);
+            if (err < 0 && (file->flags & FILE_WRITE))
+                klog_warn("vfs: closing %s: changes made to it through a mapping could not "
+                          "be written (%s); they are kept in memory and tried again at every "
+                          "sync", file->path != NULL ? file->path : "a file", error_name(err));
             page_cache_put(pc);
         }
     }
@@ -1003,6 +1140,18 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     file->flags = flags;
     mutex_init(&file->lock, "open file");
 
+    /*
+     * FILE_TRUNCATE is not the driver's: it opens the file as it is (told
+     * VFS_OPEN_EMPTYING, so FAT and exFAT skip the check of the cluster
+     * chain a file about to be emptied doesn't need - K20: that is how a
+     * damaged file gets replaced), and the emptying is a truncate to 0
+     * afterwards, below, as vfs_truncate does it: the page cache's lock,
+     * then the file system's, and the cache forgets its pages before
+     * either is let go - so no sync can write a mapping's old changes
+     * back between the file being emptied and the cache knowing it.
+     */
+    bool empty = (flags & FILE_TRUNCATE) != 0;
+    unsigned driver_flags = empty ? (flags & ~FILE_TRUNCATE) | VFS_OPEN_EMPTYING : flags;
     struct cred cred = cred_current();
     mutex_lock(&fs->lock);
     file->private_listing = fs->private_dir != NULL && strcmp(relative, fs->private_dir) == 0;
@@ -1010,7 +1159,7 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
         err = security_store_guard(fs, relative);   /* root included (S4) */
     if (err == 0)
-        err = fs->ops->open(fs, relative, flags, file);
+        err = fs->ops->open(fs, relative, driver_flags, file);
     if (err == 0) {
         fs->open_files++;
         bool is_dir = file->type == FILE_TYPE_DIR;
@@ -1018,8 +1167,8 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
             err = -ENOTDIR;
         else if (is_dir && (flags & (FILE_WRITE | FILE_TRUNCATE)))
             err = -EISDIR;
-        /* Not a running program's file (K90). A driver that empties the
-         * file on open takes this itself, before it empties anything. */
+        /* Not a running program's file (K90): checked before anything
+         * is emptied. */
         else if (!is_dir && writes(flags))
             err = vfs_take_write_access(file);
         if (err < 0) {
@@ -1036,18 +1185,25 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
         release(fs);
         return err;
     }
-    if ((flags & FILE_TRUNCATE) && file->type != FILE_TYPE_DIR) {
-        /* The driver emptied the file; a page cache of it (someone maps
-         * it) must forget its pages too, or readers still see the old
-         * contents and a sync writes them back (audit 2). The driver does
-         * the truncation itself: a damaged FAT file may be emptied
-         * without its chain being checked (K20). */
-        struct page_cache *pc = page_cache_find(file);
+    if (empty && file->type != FILE_TYPE_DIR) {
+        /* (Every driver's truncate of a file that is empty already is
+         * cheap and writes nothing: a new file made by this open costs no
+         * disk write more.) */
+        struct page_cache *pc = lock_cache_and_fs(file);
+        err = fs->ops->truncate(file, 0);
+        mutex_unlock(&fs->lock);
         if (pc != NULL) {
-            page_cache_lock(pc);
-            page_cache_truncated_locked(pc, 0);
+            if (err == 0)
+                page_cache_truncated_locked(pc, 0);
             page_cache_unlock(pc);
             page_cache_put(pc);
+        }
+        if (err < 0) {
+            /* No half-open file: the whole open undone (what the driver
+             * emptied before it failed stays emptied, as for any failed
+             * truncate). */
+            vfs_close(file);
+            return err;
         }
     }
     *out = file;            /* the user reference now belongs to the file */
@@ -1059,10 +1215,13 @@ void vfs_close(struct vfs_file *file)
     kobject_put(&file->object);
 }
 
-int vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **relative_out)
+int vfs_open_for_cache(struct vfs_file *file, bool write, struct vfs_file **out,
+                       char **relative_out)
 {
     if (file->type != FILE_TYPE_FILE || file->path == NULL)
         return -EINVAL;
+    if (write && file->fs->read_only)
+        return -EROFS;
     char normal[FILE_PATH_MAX];
     if (strlcpy(normal, file->path, sizeof normal) >= sizeof normal)
         return -ENAMETOOLONG;
@@ -1086,7 +1245,7 @@ int vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **rela
     char *inside = NULL;
     if (fs != file->fs) {
         err = -ESTALE;                  /* (mounted over since) */
-    } else {
+    } else if (relative_out != NULL) {
         size_t n = strlen(relative) + 1;
         inside = kmalloc(n);
         if (inside == NULL)
@@ -1097,22 +1256,26 @@ int vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **rela
     reader->path = real;
     kobject_init(&reader->object, KOBJECT_FILE, &file_ops);
     reader->fs = fs;
-    reader->flags = FILE_READ;
+    reader->flags = write ? FILE_WRITE : FILE_READ;
     mutex_init(&reader->lock, "open file");
     if (err == 0) {
         /* The kernel's own open: no permission check (the caller's open
-         * passed it), never for writing. It must be the same file -
-         * where a driver lets an open file be renamed or deleted, the
-         * name may say another one now. */
+         * passed it). It must be the same file - where a driver lets an
+         * open file be renamed or deleted, the name may say another one
+         * now. One for writing counts in the write-access table, as any
+         * open that writes (it takes over from a program's: K372). */
         mutex_lock(&fs->lock);
-        err = fs->ops->open(fs, inside, FILE_READ, reader);
+        err = fs->ops->open(fs, relative, reader->flags, reader);
         if (err == 0) {
             fs->open_files++;
             if (reader->type != FILE_TYPE_FILE ||
-                vfs_file_identity(reader) != vfs_file_identity(file)) {
+                vfs_file_identity(reader) != vfs_file_identity(file))
+                err = -ESTALE;
+            else if (write)
+                err = vfs_take_write_access(reader);
+            if (err < 0) {
                 fs->ops->close(reader);
                 fs->open_files--;
-                err = -ESTALE;
             }
         }
         mutex_unlock(&fs->lock);
@@ -1125,7 +1288,8 @@ int vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **rela
         return err;
     }
     *out = reader;
-    *relative_out = inside;
+    if (relative_out != NULL)
+        *relative_out = inside;
     return 0;
 }
 
@@ -1288,6 +1452,10 @@ int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence)
     mutex_lock(&file->lock);
     int64_t base;
     int err = 0;
+    /* Where a seek starts must be a position the answer (an int64_t) can
+     * say: a file size beyond INT64_MAX - which a hostile ext4 inode can
+     * claim - or a position a read moved there is -EINVAL, as a result
+     * out of range is, never a cast to a negative number (G5). */
     if (file->type == FILE_TYPE_DIR) {
         /* Directories: only "back to the start". */
         err = (whence == SEEK_SET && offset == 0) ? 0 : -ESPIPE;
@@ -1295,13 +1463,16 @@ int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence)
     } else if (whence == SEEK_SET) {
         base = 0;
     } else if (whence == SEEK_CUR) {
-        base = (int64_t)file->position;
+        err = file->position > (uint64_t)INT64_MAX ? -EINVAL : 0;
+        base = err == 0 ? (int64_t)file->position : 0;
     } else if (whence == SEEK_END) {
         struct file_info info;
         mutex_lock(&file->fs->lock);
         err = file->fs->ops->fstat(file, &info);
         mutex_unlock(&file->fs->lock);
-        base = (int64_t)info.size;
+        if (err == 0 && info.size > (uint64_t)INT64_MAX)
+            err = -EINVAL;
+        base = err == 0 ? (int64_t)info.size : 0;
     } else {
         err = -EINVAL;
         base = 0;
@@ -1579,8 +1750,11 @@ static int rmdir_once(const char *path)
     /* A mount point (or a filesystem's root) can't be removed. */
     struct cred cred = cred_current();
     int err;
+    /* (A mount point found under the lock: one added while this looked
+     * the path up is seen - holds_mount_point_dir.) */
     return NAME_OP(path, NOFOLLOW, true,
-                   *relative == '\0' || holds_bind_root(fs, relative)      ? -EBUSY
+                   *relative == '\0' || holds_bind_root(fs, relative) ||
+                   holds_mount_point_dir(fs, relative)                     ? -EBUSY
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
                    : fs->ops->rmdir(fs, relative));
 }
@@ -1785,7 +1959,11 @@ static int rename_once(const char *from, const char *to, bool replace)
     else {
         struct cred cred = cred_current();
         mutex_lock(&fa->lock);
-        if (!cred_is_root(&cred)) {
+        /* The text check above can't see a mount added since, nor one
+         * reached through a bind: this one, under the lock, can. */
+        if (holds_mount_point_dir(fa, rel_a) || holds_mount_point_dir(fa, rel_b))
+            err = -EBUSY;
+        else if (!cred_is_root(&cred)) {
             err = check_remove(fa, rel_a, &cred);           /* taken from here */
             if (err == 0)
                 err = check_create(fa, rel_b, &cred);       /* put there       */
@@ -1988,11 +2166,28 @@ int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs,
 
 int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode)
 {
+    if (path == NULL || (data == NULL && size != 0) || (mode & ~FILE_MODE_BITS))
+        return -EINVAL;
+    size_t length = strnlen(path, FILE_PATH_MAX);
+    if (length == 0 || path[0] != '/')
+        return -EINVAL;
     char fresh[FILE_PATH_MAX];
-    if (ksnprintf(fresh, sizeof fresh, "%s.new", path) >= sizeof fresh)
+    if (length + sizeof ".new" > sizeof fresh)
         return -ENAMETOOLONG;
+    /* A path to a folder (or "/x/" spelled with its slash) would make a
+     * file in it called ".new": refused before anything is made. */
+    if (path[length - 1] == '/')
+        return -EISDIR;
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_DIR)
+        return -EISDIR;
+    if (err < 0 && err != -ENOENT)
+        return err;
+    memcpy(fresh, path, length);
+    memcpy(fresh + length, ".new", sizeof ".new");
     struct vfs_file *file;
-    int err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    err = vfs_open(fresh, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
     if (err < 0)
         return err;
     const uint8_t *p = data;
@@ -2017,14 +2212,26 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
     return err;
 }
 
+/* For the tests: called between vfs_read_whole's size and its reads. */
+static void (*read_whole_hook)(struct vfs_file *file);
+
+void vfs_set_read_whole_hook_for_tests(void (*hook)(struct vfs_file *file))
+{
+    read_whole_hook = hook;
+}
+
 int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *size_out)
 {
+    if (path == NULL || data_out == NULL || size_out == NULL)
+        return -EINVAL;
     struct vfs_file *file;
     int err = vfs_open(path, FILE_READ, &file);
     if (err < 0)
         return err;
     struct file_info info;
     err = vfs_fstat(file, &info);
+    if (err == 0 && read_whole_hook != NULL)
+        read_whole_hook(file);
     if (err == 0 && info.type != FILE_TYPE_FILE)
         err = -EISDIR;
     if (err == 0 && info.size > max_size)

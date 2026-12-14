@@ -2059,9 +2059,10 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
         return -ENOMEM;
     /* The first opener checks the chain's length, once (K20): from then on
      * every walk of it is bounded by the size, and our own writes keep it
-     * so. A file opened to be emptied needn't be: free_chain stops at a
-     * loop by itself, and that is how a damaged file gets replaced. */
-    bool emptied = !is_dir && (flags & FILE_TRUNCATE);
+     * so. A file opened to be emptied (the VFS truncates it to 0 right
+     * after: VFS_OPEN_EMPTYING) needn't be: free_chain stops at a loop by
+     * itself, and that is how a damaged file gets replaced. */
+    bool emptied = !is_dir && (flags & VFS_OPEN_EMPTYING);
     if (n->refs == 1 && !emptied) {
         err = chain_check_length(v, entry_cluster(&n->de),
                                  chain_limit(v, is_dir, n->de.size));
@@ -2073,22 +2074,6 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
         }
     }
     n->owner = owner;
-    if (emptied) {
-        file->node = n;
-        file->type = n->type;
-        err = vfs_take_write_access(file);
-        if (err < 0) {
-            node_put(n);
-            return err;
-        }
-    }
-    if (emptied && (n->de.size > 0 || entry_cluster(&n->de))) {
-        err = resize(v, n, 0);
-        if (err < 0) {
-            node_put(n);
-            return err;
-        }
-    }
     file->node = n;
     file->type = n->type;
     return 0;
@@ -2135,7 +2120,12 @@ static long fat_write(struct vfs_file *file, uint64_t offset, const void *buffer
 
 static int fat_truncate(struct vfs_file *file, uint64_t size)
 {
-    return resize(volume_of(file->fs), file->node, size);
+    struct fat_node *n = file->node;
+    /* Empty with no cluster, emptied again (every FILE_TRUNCATE open of a
+     * new file, vfs_open): nothing to change, nothing to write. */
+    if (size == 0 && n->de.size == 0 && entry_cluster(&n->de) == 0)
+        return 0;
+    return resize(volume_of(file->fs), n, size);
 }
 
 static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)

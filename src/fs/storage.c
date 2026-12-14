@@ -734,6 +734,10 @@ int storage_forget(struct block_device *disk)
         char path[FILE_PATH_MAX];
         if ((devices[i] == disk || devices[i]->parent == disk) &&
             storage_mount_point(devices[i], path) == 0) {
+            /* The disk is gone: changes of mapped files kept because they
+             * could not be written (K372) can never be - lost, loudly,
+             * as the block layer's own kept blocks are. */
+            vfs_discard_kept_changes(path, "its disk was unplugged");
             int e = unmount_locked(path);
             if (e == 0)
                 klog_info("%s: unmounted %s", devices[i]->name, path);

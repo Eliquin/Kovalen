@@ -63,12 +63,21 @@ struct block_device;
 struct filesystem;
 struct vfs_file;
 
+/* For fs_ops' open only, never from a program (outside FILE_OPEN_FLAGS):
+ * the open is FILE_TRUNCATE's, and the VFS truncates the file to 0 right
+ * after it (vfs_open). A driver may skip checks a file about to be
+ * emptied doesn't need (FAT and exFAT: the cluster chain, K20). */
+#define VFS_OPEN_EMPTYING (1u << 31)
+
 /* What a filesystem driver provides. Paths given to it are RELATIVE to
  * its root, normalised, without leading '/': "" is the root itself,
  * "a/b.txt" a file in directory a. Called with the filesystem lock held. */
 struct fs_ops {
     /* Open (and with FILE_CREATE, maybe create) path. Fill in file->node
-     * (driver data), file->type and file->size_hint as needed. */
+     * (driver data), file->type and file->size_hint as needed. `flags`
+     * never hold FILE_TRUNCATE: the VFS empties the file afterwards with
+     * `truncate`, under the page cache's lock (vfs_open); such an open
+     * gets VFS_OPEN_EMPTYING instead. */
     int  (*open)(struct filesystem *fs, const char *path, unsigned flags,
                  struct vfs_file *file);
     void (*close)(struct vfs_file *file);
@@ -211,7 +220,16 @@ int  vfs_join(const char *cwd, const char *path, char *out);
 /* Attach `fs` at `path` (an existing, empty directory) / detach it.
  * The VFS takes ownership of fs (allocated by the driver) when mounted. */
 int  vfs_mount(const char *path, struct filesystem *fs);
+/* -EBUSY while it is in use: open files, a bind or mount inside it, or
+ * a mapped file's changes that could not be written and are kept
+ * (K372, mm/page_cache.h; the log says so). */
 int  vfs_unmount(const char *path);
+/* What forces such an unmount: the kept changes of the volume mounted
+ * exactly at `path` are LOST, each logged with its file, its size and
+ * `reason` (NULL: "by force"); then vfs_unmount can succeed. For a volume
+ * that goes whatever happens (its disk unplugged; power-off does the same
+ * in vfs_unmount_all). Returns how many files' changes went. */
+size_t vfs_discard_kept_changes(const char *path, const char *reason);
 /* Show the existing directory `target` (on a mounted filesystem) also at
  * the existing directory `path`: a bind mount. vfs_unmount(path) removes
  * it again; the filesystem can't be unmounted while it is bound. */
@@ -240,10 +258,6 @@ void vfs_close(struct vfs_file *file);
  */
 int  vfs_deny_write(struct vfs_file *file);
 void vfs_allow_write(struct vfs_file *file);
-/* For a driver whose open empties the file (FILE_TRUNCATE): call it with
- * file->node and file->type set, before emptying. -ETXTBSY while the file
- * runs; vfs_open gives it back if the open fails afterwards. */
-int vfs_take_write_access(struct vfs_file *file);
 long vfs_read(struct vfs_file *file, void *buffer, size_t size);
 long vfs_write(struct vfs_file *file, const void *buffer, size_t size);
 /* At an explicit offset, without moving the position. */
@@ -256,14 +270,22 @@ long vfs_pwrite(struct vfs_file *file, uint64_t offset, const void *buffer, size
 long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
 long vfs_pwrite_direct(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
 /* For the page cache: the cache's own open of the file `file` is an open
- * of - read-only, by the kernel (no permission checks), at the path
- * `file` was opened at - and that path inside the file system (a new
- * kmalloc'd string). -ESTALE if that path now names another file (one
- * renamed or deleted while open, where the driver allows it). */
-int  vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **relative_out);
+ * of - read-only, or with `write` for writing (counted as a writer, as
+ * vfs_take_write_access; -EROFS on a read-only file system) - by the
+ * kernel (no permission checks), at the path `file` was opened at, and
+ * that path inside the file system (a new kmalloc'd string; relative_out
+ * may be NULL). -ESTALE if that path now names another file (one renamed
+ * or deleted while open, where the driver allows it). */
+int  vfs_open_for_cache(struct vfs_file *file, bool write, struct vfs_file **out,
+                        char **relative_out);
 /* How many reads went to a file system driver (not served by a page
  * cache) since boot - for the tests (debt K91). */
 uint64_t vfs_file_system_reads(void);
+/* The new position, or -ESPIPE (a folder: only back to the start),
+ * -EINVAL (an unknown whence; a result below 0 or beyond INT64_MAX; or
+ * one counted from a size or position beyond INT64_MAX - which a damaged
+ * or hostile volume's file can claim to have), or the driver's fstat
+ * error (SEEK_END). */
 int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
 int  vfs_truncate(struct vfs_file *file, uint64_t size);
 int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */
@@ -340,7 +362,13 @@ int  vfs_replace(const char *from, const char *to);
  * `path` (path + ".new"), synced (vfs_file_sync), then vfs_replace over
  * `path`, which gets `mode` (0: the file system's default). After a
  * power cut at any point, `path` holds the whole old file or the whole
- * new one. A leftover path + ".new" from an earlier cut is overwritten. */
+ * new one. A leftover path + ".new" from an earlier cut is overwritten.
+ * `size` 0 saves an empty file (data may then be NULL). -EINVAL: path
+ * NULL, empty or not absolute, data NULL with a size, mode bits beyond
+ * FILE_MODE_BITS; -ENAMETOOLONG: path + ".new" does not fit in
+ * FILE_PATH_MAX; -EISDIR: path is a folder (nothing is made). A failure
+ * after path + ".new" was made deletes it again where the volume still
+ * takes writes, and never touches `path`. */
 int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mode);
 /* Change a file's mode (the owner or root: else -EPERM) / owner and group
  * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
@@ -373,8 +401,23 @@ int  vfs_unmount_all(void);
 int  vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs, void *arg),
                          void *arg);
 
-/* Read a whole file into a new kmalloc'd buffer (at most max_size bytes). */
+/*
+ * Read a whole file into a new kmalloc'd buffer (at least 1 byte, even for
+ * an empty file): 0 and *data_out, *size_out; -EFBIG if the file is
+ * larger than max_size when opened; -EISDIR for a folder; -EINVAL for a
+ * NULL argument; or the errors of opening and reading it. The file's size
+ * is taken once, when it is opened, and that is what is read - also if it
+ * changes meanwhile: a file that SHRINKS gives what was still there
+ * (*size_out = the bytes actually read, fewer than its size was), one that
+ * GROWS gives only its first `size` bytes, so the buffer never holds more
+ * than max_size, whatever another writer does. A reader that must have
+ * one consistent version takes a file lock (fs/lock.h) or reads a file
+ * saved with vfs_save_atomic, which never changes in place.
+ */
 int  vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *size_out);
+/* For the tests: `hook` (NULL: none) runs inside vfs_read_whole between
+ * taking the size and reading, to change the file at exactly that moment. */
+void vfs_set_read_whole_hook_for_tests(void (*hook)(struct vfs_file *file));
 
 /* For filesystem drivers: set up a struct filesystem. */
 void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,

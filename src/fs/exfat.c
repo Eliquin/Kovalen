@@ -1588,9 +1588,10 @@ static int exfat_open(struct filesystem *fs, const char *path, unsigned flags,
     if (err < 0)
         return err;
     /* The first opener checks the chain's length (K20). A file opened to
-     * be emptied needn't be: freeing stops after the clusters its size
-     * needs, and that is how a damaged file gets replaced. */
-    bool emptied = !n->dir && (flags & FILE_TRUNCATE);
+     * be emptied (the VFS truncates it to 0 right after:
+     * VFS_OPEN_EMPTYING) needn't be: freeing stops after the clusters its
+     * size needs, and that is how a damaged file gets replaced. */
+    bool emptied = !n->dir && (flags & VFS_OPEN_EMPTYING);
     if (n->refs == 1 && !n->dir && !emptied) {
         err = check_chain_length(v, n);
         if (err < 0) {
@@ -1601,16 +1602,6 @@ static int exfat_open(struct filesystem *fs, const char *path, unsigned flags,
     }
     file->node = n;
     file->type = n->dir ? FILE_TYPE_DIR : FILE_TYPE_FILE;
-    if (emptied) {
-        err = vfs_take_write_access(file);
-        if (err == 0 && (n->size > 0 || n->data.first != 0))
-            err = node_resize(v, n, 0);
-        if (err < 0) {
-            file->node = NULL;
-            node_put(n);
-            return err;
-        }
-    }
     return 0;
 }
 
@@ -1685,7 +1676,12 @@ static long exfat_write(struct vfs_file *file, uint64_t offset, const void *buff
 
 static int exfat_truncate(struct vfs_file *file, uint64_t size)
 {
-    return node_resize(volume_of(file->fs), file->node, size);
+    struct node *n = file->node;
+    /* Empty with no cluster, emptied again (every FILE_TRUNCATE open of a
+     * new file, vfs_open): nothing to change - and no VolumeDirty write. */
+    if (size == 0 && !n->dir && n->size == 0 && n->data.first == 0)
+        return 0;
+    return node_resize(volume_of(file->fs), n, size);
 }
 
 static int exfat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)

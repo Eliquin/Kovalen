@@ -14,6 +14,10 @@
  *   the idle list       caches nobody uses (debt K91), least recently
  *                       used first: kept for the next read, within a
  *                       budget; their pages are the first to go.
+ *   the kept list       caches nobody uses that hold changes the file
+ *                       system refused (K372), oldest failure first:
+ *                       kept until a sync gets them written, within a
+ *                       budget of their own.
  *
  * DIRTY PAGES
  * A shared writable mapping maps a cache page writable. The program then
@@ -50,6 +54,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/panic.h"
 #include "lib/sha256.h"
 
@@ -76,9 +81,24 @@ struct page_cache {
                                      * it may be kept idle               */
     bool               idle;        /* under registry_lock               */
     uint32_t           references;  /* under registry_lock               */
+    /* KEPT (K372), all under registry_lock: on kept_list (no references,
+     * changed pages the file system refused); the dirty pages counted
+     * for it in kept_pages_total; its place in the order of failures
+     * (0: none yet; kept across being used again meanwhile); a put that
+     * tried once more before keeping (so the next put keeps). */
+    bool               kept;
+    size_t             kept_pages;
+    uint64_t           kept_order;
+    bool               put_retried;
+    bool               swap_tried;  /* tried to get its own writer      */
     struct mutex       lock;        /* everything below                  */
     struct vfs_file   *reader;      /* a reference: fills come from it   */
     struct vfs_file   *writer;      /* a reference, or NULL              */
+    bool               own_writer;  /* the writer is the cache's own open
+                                     * (vfs_open_for_cache), not a
+                                     * program's: kept caches take one,
+                                     * so a program's open - and the
+                                     * file locks it holds - can close */
     uint64_t           size;        /* the file's size in bytes          */
     struct cache_page *buckets[CACHE_BUCKETS];
     struct list_node   lru;
@@ -88,6 +108,12 @@ struct page_cache {
      * next page_cache_sync / _sync_range says so, once - an unmap, which
      * can't fail, must not swallow it (abi/memory.h, G4). */
     int                write_error;
+    /* A write-back has failed and none has worked since: said once in the
+     * log when it starts, once when it ends - not at every retry. */
+    bool               failing;
+    /* Why its changed pages are dropped, if it is destroyed with any
+     * (the log says it): set under registry_lock with the decision. */
+    const char        *lost_reason;
     struct list_node   mappings;    /* struct vm_region, cache_node      */
 };
 
@@ -101,6 +127,11 @@ static size_t cache_count;
 static struct list_node idle_list = LIST_INIT(idle_list);   /* oldest first */
 static size_t idle_count;                   /* under registry_lock */
 static size_t idle_budget_override;         /* pages; 0 = the default   */
+/* Kept caches (K372), oldest failure first, and their dirty pages. */
+static struct list_node kept_list = LIST_INIT(kept_list);
+static size_t kept_pages_total;             /* under registry_lock */
+static size_t kept_budget_override;         /* pages; 0 = the default   */
+static uint64_t kept_order_next;            /* under registry_lock */
 /* All caches together; atomics (read by user_memory.c without a lock). */
 static size_t total_pages;
 static size_t total_dirty;
@@ -135,13 +166,29 @@ static struct page_cache *registry_find_locked(const struct filesystem *fs, uint
     return NULL;
 }
 
-/* A new reference (registry_lock held): an idle cache is in use again. */
+/* Off the kept list (registry_lock held). Its place in the order of
+ * failures stays: kept again, it goes back where it was. */
+static void unkeep_locked(struct page_cache *pc)
+{
+    if (!pc->kept)
+        return;
+    list_remove(&pc->idle_node);
+    pc->kept = false;
+    kept_pages_total -= pc->kept_pages;
+    pc->kept_pages = 0;
+}
+
+/* A new reference (registry_lock held): an idle or kept cache is in use
+ * again. */
 static void take_locked(struct page_cache *pc)
 {
-    if (pc->references++ == 0 && pc->idle) {
-        list_remove(&pc->idle_node);
-        pc->idle = false;
-        idle_count--;
+    if (pc->references++ == 0) {
+        if (pc->idle) {
+            list_remove(&pc->idle_node);
+            pc->idle = false;
+            idle_count--;
+        }
+        unkeep_locked(pc);
     }
 }
 
@@ -156,6 +203,7 @@ static void unregister_locked(struct page_cache *pc)
         pc->idle = false;
         idle_count--;
     }
+    unkeep_locked(pc);
 }
 
 /* The idle caches' budget in pages: an eighth of RAM. */
@@ -166,6 +214,19 @@ static size_t idle_budget(void)
     struct pmm_stats stats;
     pmm_get_stats(&stats);
     return stats.total_pages / 8;
+}
+
+/* The kept caches' budget in dirty pages (K372). */
+static size_t kept_budget(void)
+{
+    return kept_budget_override != 0 ? kept_budget_override : PAGE_CACHE_KEPT_MAX_PAGES;
+}
+
+/* The file a cache is of, for the log: the absolute path it was opened
+ * at (links resolved), or "?" if not known. */
+static const char *cache_path(const struct page_cache *pc)
+{
+    return pc->reader != NULL && pc->reader->path != NULL ? pc->reader->path : "?";
 }
 
 /* ------------------------------------------------------------- pages -- */
@@ -272,8 +333,14 @@ static int write_back(struct page_cache *pc, struct cache_page *cp)
     size_t length = pc->size - at < PAGE_SIZE ? (size_t)(pc->size - at) : PAGE_SIZE;
     long n = vfs_pwrite_direct(pc->writer, at, phys_to_virt(cp->frame), length);
     if (n != (long)length) {
-        kprintf("page cache: writing back %lu bytes at %lu failed (%ld)\n",
-                (unsigned long)length, (unsigned long)at, n);
+        /* Said once when it starts failing, not at every retry: a disk
+         * the block layer made read-only refuses each sync (K372). */
+        if (!pc->failing)
+            klog_warn("page cache: %s: changes made through a mapping could not be written "
+                      "(%s, %lu bytes at %lu); they are kept in memory and tried again at "
+                      "every sync", cache_path(pc), n < 0 ? error_name((int)n) : "short write",
+                      (unsigned long)length, (unsigned long)at);
+        pc->failing = true;
         return -EIO;
     }
     set_dirty(pc, cp, false);
@@ -442,6 +509,9 @@ static void destroy(struct page_cache *pc)
 {
     mutex_lock(&pc->lock);
     KASSERT(list_empty(&pc->mappings));
+    /* Only a kept cache dropped on purpose (over the budget, a disk
+     * gone, a forced unmount, power-off) comes here with changed pages:
+     * every other one is kept instead (K372). They are tried once more. */
     size_t lost = 0;
     while (!list_empty(&pc->lru)) {
         struct cache_page *cp = list_entry(pc->lru.next, struct cache_page, lru_node);
@@ -451,8 +521,12 @@ static void destroy(struct page_cache *pc)
     }
     mutex_unlock(&pc->lock);
     if (lost > 0)
-        kprintf("page cache: %lu changed page(s) of a file could not be written: lost\n",
-                (unsigned long)lost);
+        klog_fail("page cache: %s: %lu KiB of changes made through a mapping could not be "
+                  "written - that data is lost (%s)", cache_path(pc),
+                  (unsigned long)(lost * (PAGE_SIZE / 1024)),
+                  pc->lost_reason != NULL ? pc->lost_reason : "dropped");
+    else if (pc->failing)
+        klog_info("page cache: %s: the kept changes were written after all", cache_path(pc));
     vfs_close(pc->reader);
     if (pc->writer != NULL)
         vfs_close(pc->writer);
@@ -494,6 +568,40 @@ static void trim_idle_locked(struct list_node *gone)
     }
 }
 
+/* Keep the kept caches within their budget: the oldest failures go
+ * (onto `gone`, to be destroyed - their changes lost, loudly). Only
+ * caches on the kept list: nobody uses them. registry_lock held. */
+static void trim_kept_locked(struct list_node *gone)
+{
+    size_t budget = kept_budget();
+    while (kept_pages_total > budget && !list_empty(&kept_list)) {
+        struct page_cache *oldest = list_entry(kept_list.next, struct page_cache, idle_node);
+        oldest->lost_reason = "over the memory kept for writes that failed";
+        unregister_locked(oldest);
+        list_push_back(gone, &oldest->idle_node);
+    }
+}
+
+/* Put pc (no references, dirty) on the kept list, in the order of its
+ * first failure. registry_lock held. */
+static void keep_locked(struct page_cache *pc)
+{
+    KASSERT(pc->references == 0 && !pc->kept && !pc->idle);
+    if (pc->kept_order == 0)
+        pc->kept_order = ++kept_order_next;
+    struct list_node *before = &kept_list;      /* insert before this */
+    list_for_each(link, &kept_list) {
+        if (list_entry(link, struct page_cache, idle_node)->kept_order > pc->kept_order) {
+            before = link;
+            break;
+        }
+    }
+    list_insert_before(before, &pc->idle_node);    /* (the head: at the end) */
+    pc->kept = true;
+    pc->kept_pages = pc->dirty_pages;
+    kept_pages_total += pc->kept_pages;
+}
+
 int page_cache_get(struct vfs_file *file, struct page_cache **out)
 {
     if (file->type != FILE_TYPE_FILE)
@@ -510,7 +618,7 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
     if (fresh == NULL)
         return -ENOMEM;
     struct vfs_file *reader = NULL;
-    if (vfs_open_for_cache(file, &reader, &fresh->relative) < 0) {
+    if (vfs_open_for_cache(file, false, &reader, &fresh->relative) < 0) {
         /* (A file renamed or deleted while open, where the driver allows
          * that: the cache reads through this open then, and is never kept
          * idle - the open is the caller's.) */
@@ -601,17 +709,79 @@ static bool may_idle(const struct page_cache *pc)
            pc->dirty_pages == 0 && pc->pages > 0 && list_empty(&pc->mappings);
 }
 
+/*
+ * A cache about to be kept (K372) writes back through an open of a
+ * program's - which would keep that open, and the file locks it holds,
+ * alive for as long as the cache is kept. So it takes an open of its own
+ * for writing (the kernel's, as its reader is) and lets the program's go.
+ * Called with a reference held and no lock. If the file can't be opened
+ * again (renamed or deleted while open, where the driver allows that),
+ * the program's open stays.
+ */
+static void take_own_writer(struct page_cache *pc)
+{
+    mutex_lock(&pc->lock);
+    struct vfs_file *program_writer = pc->own_writer ? NULL : pc->writer;
+    if (program_writer != NULL)
+        kobject_get(&program_writer->object);
+    mutex_unlock(&pc->lock);
+    if (program_writer == NULL)
+        return;
+    struct vfs_file *own = NULL;
+    int err = vfs_open_for_cache(program_writer, true, &own, NULL);
+    struct vfs_file *drop = NULL;
+    mutex_lock(&pc->lock);
+    if (err == 0 && pc->writer == program_writer && !pc->own_writer) {
+        drop = pc->writer;              /* the cache's reference to it */
+        pc->writer = own;
+        pc->own_writer = true;
+        own = NULL;
+    }
+    mutex_unlock(&pc->lock);
+    if (err < 0)
+        klog_warn("page cache: %s: can't open it again to keep its changes (%s); the "
+                  "program's open of it stays open meanwhile", cache_path(pc), error_name(err));
+    if (own != NULL)
+        vfs_close(own);
+    if (drop != NULL)
+        vfs_close(drop);                /* (the last: its close syncs this cache) */
+    vfs_close(program_writer);
+}
+
 void page_cache_put(struct page_cache *pc)
 {
     struct list_node gone = LIST_INIT(gone);
+    bool retry = false;
     mutex_lock(&registry_lock);
     KASSERT(pc->references > 0);
     if (--pc->references == 0) {
-        KASSERT(!pc->idle);
+        KASSERT(!pc->idle && !pc->kept);
+        if (pc->dirty_pages == 0) {
+            pc->kept_order = 0;         /* (a failure after this is new) */
+            pc->put_retried = false;
+        }
         if (may_idle(pc)) {
             pc->idle = true;
             list_push_back(&idle_list, &pc->idle_node);     /* the newest */
             idle_count++;
+        } else if (pc->dirty_pages > 0 && !pc->put_retried &&
+                   (!pc->swap_tried || !pc->failing)) {
+            /*
+             * Changes still to write and nobody left to sync them. Never
+             * drop them (K372): first take an open of the cache's own to
+             * write through and try once more - outside this lock, with
+             * a reference again, so the decision below is made again.
+             */
+            pc->references = 1;
+            pc->put_retried = true;
+            retry = true;
+        } else if (pc->dirty_pages > 0) {
+            /* Tried, and the file system still refuses them: KEPT, found
+             * again by the next open, retried by every sync, within the
+             * budget (the oldest failures beyond it are lost, loudly). */
+            pc->put_retried = false;
+            keep_locked(pc);
+            trim_kept_locked(&gone);
         } else {
             unregister_locked(pc);
             list_push_back(&gone, &pc->idle_node);
@@ -622,6 +792,14 @@ void page_cache_put(struct page_cache *pc)
     /* Off the registry: nobody can find them any more (reclaim walks the
      * registry under its lock), so they are ours alone. */
     destroy_all(&gone);
+    if (retry) {
+        if (!pc->swap_tried) {
+            pc->swap_tried = true;      /* (ours alone: the only reference) */
+            take_own_writer(pc);
+        }
+        page_cache_sync(pc);            /* (a failure is kept in write_error) */
+        page_cache_put(pc);
+    }
 }
 
 size_t page_cache_drop_idle(struct filesystem *fs,
@@ -642,6 +820,38 @@ size_t page_cache_drop_idle(struct filesystem *fs,
     mutex_unlock(&registry_lock);
     destroy_all(&gone);
     return dropped;
+}
+
+size_t page_cache_discard_kept(struct filesystem *fs, const char *reason)
+{
+    struct list_node gone = LIST_INIT(gone);
+    size_t dropped = 0;
+    mutex_lock(&registry_lock);
+    list_for_each_safe(link, &kept_list) {
+        struct page_cache *pc = list_entry(link, struct page_cache, idle_node);
+        if (fs != NULL && pc->fs != fs)
+            continue;
+        pc->lost_reason = reason;
+        unregister_locked(pc);
+        list_push_back(&gone, &pc->idle_node);
+        dropped++;
+    }
+    mutex_unlock(&registry_lock);
+    destroy_all(&gone);                 /* (each says what it lost) */
+    return dropped;
+}
+
+size_t page_cache_kept_pages(const struct filesystem *fs)
+{
+    mutex_lock(&registry_lock);
+    size_t pages = 0;
+    list_for_each(link, &kept_list) {
+        struct page_cache *pc = list_entry(link, struct page_cache, idle_node);
+        if (fs == NULL || pc->fs == fs)
+            pages += pc->kept_pages;
+    }
+    mutex_unlock(&registry_lock);
+    return pages;
 }
 
 /* ---------------------------------------------------------------- VFS -- */
@@ -786,6 +996,11 @@ static int write_back_range(struct page_cache *pc, uint64_t first, uint64_t coun
     }
     if (result < 0)
         pc->write_error = result;       /* kept until a sync reports it */
+    else if (pc->failing && pc->dirty_pages == 0) {
+        pc->failing = false;
+        klog_info("page cache: %s: the changes kept after a failed write are written now",
+                  cache_path(pc));
+    }
     return result;
 }
 
@@ -827,7 +1042,9 @@ int page_cache_sync_all(void)
                 struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
                 if (pc->idle)
                     continue;
-                pc->references++;
+                /* Kept ones too (K372): every sync tries their changes
+                 * again; written, they go at the put. */
+                take_locked(pc);
                 all[taken++] = pc;
             }
         }
@@ -1162,6 +1379,64 @@ bool page_cache_frame_for_tests(struct vfs_file *file, uint64_t index, uint64_t 
     mutex_unlock(&pc->lock);
     page_cache_put(pc);
     return cp != NULL;
+}
+
+void page_cache_set_kept_budget_for_tests(size_t pages)
+{
+    struct list_node gone = LIST_INIT(gone);
+    mutex_lock(&registry_lock);
+    kept_budget_override = pages;
+    trim_kept_locked(&gone);
+    mutex_unlock(&registry_lock);
+    destroy_all(&gone);
+}
+
+int page_cache_write_mapped_for_tests(struct vfs_file *writer, uint64_t offset,
+                                      const void *data, size_t size)
+{
+    if (!(writer->flags & FILE_WRITE) || size == 0)
+        return -EINVAL;
+    struct page_cache *pc;
+    int err = page_cache_get(writer, &pc);
+    if (err < 0)
+        return err;
+    mutex_lock(&pc->lock);
+    /* A mapping can only write pages the file reaches into. */
+    if (offset > ALIGN_UP(pc->size, PAGE_SIZE) ||
+        size > ALIGN_UP(pc->size, PAGE_SIZE) - offset)
+        err = -EFAULT;
+    if (err == 0 && pc->writer == NULL) {
+        kobject_get(&writer->object);   /* as page_cache_attach does */
+        pc->writer = writer;
+    }
+    for (size_t done = 0; err == 0 && done < size;) {
+        uint64_t at = offset + done;
+        size_t n = PAGE_SIZE - (size_t)(at % PAGE_SIZE);
+        if (n > size - done)
+            n = size - done;
+        struct cache_page *cp = page_get(pc, at / PAGE_SIZE, &err);
+        if (cp == NULL)
+            break;
+        memcpy((uint8_t *)phys_to_virt(cp->frame) + at % PAGE_SIZE,
+               (const uint8_t *)data + done, n);
+        set_dirty(pc, cp, true);
+        done += n;
+    }
+    mutex_unlock(&pc->lock);
+    page_cache_put(pc);
+    return err;
+}
+
+size_t page_cache_dirty_pages_for_tests(struct vfs_file *file)
+{
+    struct page_cache *pc = page_cache_find(file);
+    if (pc == NULL)
+        return 0;
+    mutex_lock(&pc->lock);
+    size_t dirty = pc->dirty_pages;
+    mutex_unlock(&pc->lock);
+    page_cache_put(pc);
+    return dirty;
 }
 
 void page_cache_set_file_limit_for_tests(size_t pages)
