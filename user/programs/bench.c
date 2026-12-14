@@ -303,12 +303,16 @@ static bool many_maps(void)
 
 static uint32_t sleeper_words[SLEEPERS];
 static uint32_t wake_words[WAKE_WORDS];
+static uint32_t sleepers_left;          /* detached sleepers still there */
 
+/* Detached: a program has fewer handles (128) than threads (256). */
 static int sleeper(void *arg)
 {
     volatile uint32_t *word = arg;
     while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0)
         futex_wait(word, 0, TIMEOUT_FOREVER);
+    if (__atomic_sub_fetch(&sleepers_left, 1, __ATOMIC_ACQ_REL) == 0)
+        futex_wake(&sleepers_left, 1);
     return 0;
 }
 
@@ -324,11 +328,16 @@ static bool op_futex_wake(void *arg, uint64_t n)
 
 static bool futex_sleepers(void)
 {
-    static thread_t threads[SLEEPERS];
     int started = 0;
-    for (; started < SLEEPERS; started++)
-        if (thread_create(&threads[started], sleeper, &sleeper_words[started]) < 0)
+    __atomic_store_n(&sleepers_left, SLEEPERS, __ATOMIC_RELEASE);
+    for (; started < SLEEPERS; started++) {
+        thread_t t;
+        if (thread_create_sized(&t, sleeper, &sleeper_words[started], THREAD_STACK_MIN) < 0)
             break;
+        thread_detach(t);
+    }
+    /* Those never started are not waited for. */
+    __atomic_sub_fetch(&sleepers_left, SLEEPERS - started, __ATOMIC_ACQ_REL);
     /* Wait until they all sleep (or a second has passed: measured anyway,
      * with fewer in the buckets, which only makes the number smaller). */
     uint64_t until = uptime_ns() + 1000000000ull;
@@ -343,8 +352,9 @@ static bool futex_sleepers(void)
         __atomic_store_n(&sleeper_words[i], 1, __ATOMIC_RELEASE);
         futex_wake(&sleeper_words[i], 1);
     }
-    for (int i = 0; i < started; i++)
-        thread_join(threads[i], NULL);
+    uint32_t left;
+    while ((left = __atomic_load_n(&sleepers_left, __ATOMIC_ACQUIRE)) != 0)
+        futex_wait(&sleepers_left, left, 1000);
     return ok;
 }
 
