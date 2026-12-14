@@ -22,7 +22,6 @@
 #include "net/inet.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
-#include "lib/random.h"
 #include "mm/kheap.h"
 #include "lib/random.h"
 #include "lib/klog.h"
