@@ -36,6 +36,18 @@
  * encrypted files (they read as "access denied"); files that Windows 10
  * "CompactOS" stored compressed in a hidden stream (many under C:\Windows)
  * and OneDrive's online-only files: reading those fails ("unsupported").
+ * Nor do we follow REPARSE POINTS: a symbolic link or a junction (to
+ * C:\Windows, or to another volume) is shown as what its record holds -
+ * an empty file, an empty folder - never as a link: this driver has no
+ * readlink, so the VFS has nothing to follow, on this volume or off it.
+ *
+ * A HOSTILE DISK (G5, tests in fs/ntfs_test.c, fuzzed by
+ * tools/fuzz/storage): every number read is checked before it is used -
+ * fixup arrays (exactly one entry per sector), attribute offsets and
+ * lengths against their record, run lists (no run of length 0, clusters
+ * inside the volume, pieces in order without overlap, so a looping
+ * attribute list is refused), compression units (at most 64 KiB, as
+ * Windows writes them), and sizes up to 2^64 - 1 without overflow.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -159,13 +171,22 @@ static int read_bytes(struct volume *v, uint64_t offset, size_t size, void *buff
     return block_read(v->dev, offset / SECTOR_SIZE, size / SECTOR_SIZE, buffer);
 }
 
-/* Put the fixups back. `stride` is the sector size they protect. */
+/*
+ * Put the fixups back. Every 512-byte sector of `data` has one; `size`
+ * is a whole number of sectors. The array (the sequence number, then one
+ * saved pair per sector) must be exactly that long - a shorter count
+ * would leave sectors unchecked, a torn write unseen - and lie in the
+ * first sector before that sector's own last two bytes, at an even
+ * offset (as Windows writes it, and Linux's ntfs checks): otherwise
+ * putting a sector's bytes back would overwrite the array itself.
+ */
 static bool apply_fixups(uint8_t *data, size_t size, const char *magic)
 {
     if (memcmp(data, magic, 4) != 0)
         return false;
     uint16_t offset = get16(data + 4), count = get16(data + 6);
-    if (count == 0 || offset + count * 2u > size || (count - 1u) * SECTOR_SIZE > size)
+    if (size % SECTOR_SIZE != 0 || count != size / SECTOR_SIZE + 1 || (offset & 1) ||
+        offset < 8 || offset + count * 2u > SECTOR_SIZE - 2)
         return false;
     uint16_t sequence = get16(data + offset);
     for (uint16_t i = 1; i < count; i++) {
@@ -209,10 +230,19 @@ static int add_run(struct attr *a, uint64_t vcn, uint64_t lcn, uint64_t length)
 /* Decode a run list: each run is a header byte (low 4 bits: size of the
  * length, high 4 bits: size of the offset), the length, then the offset
  * of its first cluster RELATIVE to the previous run's (signed). An
- * offset size of 0 means a hole. */
+ * offset size of 0 means a hole. `vcn` is where this piece starts (an
+ * attribute in several records comes in several pieces, attribute list):
+ * the runs must come in order and never overlap - pieces out of order,
+ * twice, or a loop in the list would - or find_run's binary search finds
+ * the wrong one. A run of length 0 is never written: damaged. */
 static int decode_runs(struct volume *v, struct attr *a, const uint8_t *p, const uint8_t *end,
                        uint64_t vcn)
 {
+    if (a->run_count > 0) {
+        const struct run *last = &a->runs[a->run_count - 1];
+        if (vcn < last->vcn + last->length)
+            return -EIO;                        /* overlaps what we have */
+    }
     int64_t lcn = 0;
     while (p < end && *p != 0) {
         uint8_t length_size = *p & 0xF, offset_size = *p >> 4;
@@ -224,6 +254,8 @@ static int decode_runs(struct volume *v, struct attr *a, const uint8_t *p, const
         for (uint8_t i = 0; i < length_size; i++)
             length |= (uint64_t)p[i] << (8 * i);
         p += length_size;
+        if (length == 0)
+            return -EIO;
         uint64_t target = NO_CLUSTER;
         if (offset_size != 0) {
             int64_t delta = 0;
@@ -378,7 +410,8 @@ static int read_compressed(struct volume *v, struct attr *a, uint64_t offset, si
             /* Past the initialized size: zeros (in the file's terms, which
              * only make sense once expanded). */
             uint64_t start = unit * unit_bytes;
-            if (a->initialized < start + unit_bytes) {
+            /* (start + unit_bytes may pass 2^64 for a size near it.) */
+            if (a->initialized - start < unit_bytes || a->initialized < start) {
                 uint64_t from = a->initialized > start ? a->initialized - start : 0;
                 memset(expanded + from, 0, (size_t)(unit_bytes - from));
             }
@@ -404,11 +437,17 @@ static int read_plain(struct volume *v, const struct attr *a, uint64_t offset, s
         const struct run *r = find_run(a, vcn);
         size_t n;
         if (r == NULL || r->lcn == NO_CLUSTER || offset >= limit) {
-            /* A hole: zeros up to the end of the run (or of the request). */
-            uint64_t run_end = r != NULL ? (r->vcn + r->length) * cs : offset + size;
-            n = run_end - offset < size ? (size_t)(run_end - offset) : size;
-            if (n == 0)
-                n = size;
+            /* A hole: zeros up to the end of the run (or of the request).
+             * A hole's run may reach near 2^64 clusters (decode_runs only
+             * keeps vcn + length from wrapping): in bytes that wraps, so
+             * clusters left in the run are compared, not byte ends. */
+            n = size;
+            if (r != NULL && r->lcn == NO_CLUSTER) {
+                uint64_t left = r->vcn + r->length - vcn;      /* >= 1 */
+                if (left <= (size + cs - 1) / cs)
+                    n = (size_t)(left * cs - within) < size ? (size_t)(left * cs - within)
+                                                            : size;
+            }
             memset(out, 0, n);
         } else if (within == 0 && size >= cs) {
             /* Whole clusters straight into the caller's buffer. */
@@ -545,9 +584,16 @@ static int take_attr(struct volume *v, const uint8_t *a, struct attr *out, bool 
         out->flags = get16(a + 0xC);
         out->size = get64(a + 0x30);
         out->initialized = get64(a + 0x38);
+        /* Windows compresses in units of 16 clusters (unit 4) of at most
+         * 4 KiB: 64 KiB. Anything bigger would have us allocate twice the
+         * unit (read_compressed) - up to 1 GiB with 2 MiB clusters - on a
+         * damaged disk's word: refused. */
         uint16_t unit = get16(a + 0x22);
-        if ((out->flags & ATTR_COMPRESSED) && unit != 0 && unit <= 8)
+        if ((out->flags & ATTR_COMPRESSED) && unit != 0) {
+            if (unit > 4 || ((uint64_t)v->cluster_size << unit) > 65536)
+                return -EIO;
             out->unit_clusters = 1u << unit;
+        }
         if (out->initialized > out->size)
             out->initialized = out->size;
     }

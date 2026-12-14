@@ -953,7 +953,16 @@ struct vfs_file *vfs_file_from_object(struct kobject *object)
     return (struct vfs_file *)object;
 }
 
-int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
+/* Confined lookups (below): what open_at checks for one, under the lock. */
+struct beneath;
+static int beneath_check_locked(struct filesystem *fs, const char *relative,
+                                const struct beneath *b);
+
+/* vfs_open; with `b`, the open of a confined lookup (vfs_open_beneath):
+ * `path` is then taken as it is - links already resolved, never followed
+ * again - and must still lie beneath b's folder when the lock is held. */
+static int open_at(const char *path, unsigned flags, const struct beneath *b,
+                   struct vfs_file **out)
 {
     if (flags & ~FILE_OPEN_FLAGS)
         return -EINVAL;
@@ -970,7 +979,7 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
      * (then a link there is a name already taken: -EEXIST). */
     bool follow = !(flags & FILE_NOFOLLOW) &&
                   !((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE));
-    int err = vfs_realpath(path, follow, normal);
+    int err = b != NULL ? vfs_normalize(path, normal) : vfs_realpath(path, follow, normal);
     if (err < 0)
         return err;
     /* The real path, kept: the execution policy judges it, and vfs_readdir
@@ -1006,7 +1015,9 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     struct cred cred = cred_current();
     mutex_lock(&fs->lock);
     file->private_listing = fs->private_dir != NULL && strcmp(relative, fs->private_dir) == 0;
-    err = cred_is_root(&cred) ? 0 : check_open(fs, relative, flags, &cred);
+    err = b != NULL ? beneath_check_locked(fs, relative, b) : 0;
+    if (err == 0 && !cred_is_root(&cred))
+        err = check_open(fs, relative, flags, &cred);
     if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
         err = security_store_guard(fs, relative);   /* root included (S4) */
     if (err == 0)
@@ -1052,6 +1063,11 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     }
     *out = file;            /* the user reference now belongs to the file */
     return 0;
+}
+
+int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
+{
+    return open_at(path, flags, NULL, out);
 }
 
 void vfs_close(struct vfs_file *file)
@@ -2053,6 +2069,312 @@ int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *s
     *data_out = data;
     *size_out = done;
     return 0;
+}
+
+/* ----------------------------------------------- confined lookups (G5) -- */
+
+/*
+ * CONFINED ("BENEATH") LOOKUPS - for giving a program one folder and
+ * nothing else (docs/AI.md, FR-05 and FR-10: an agent's folder). A path
+ * is resolved RELATIVE to an open directory, the BASE, and anything that
+ * would leave the base is refused with -EXDEV, as Linux's openat2(2) does
+ * with RESOLVE_BENEATH | RESOLVE_NO_XDEV (the model):
+ *
+ *   - an absolute path, or an absolute link target;
+ *   - ".." that would climb above the base. A ".." that stays inside
+ *     ("a/../b") is allowed, and taken on the text, the way vfs_normalize
+ *     takes every ".." in Kovalen (not Linux's walk up the real parent);
+ *   - a relative link whose target, put in the link's place, leaves the
+ *     base (Linux's RESOLVE_BENEATH too). Links inside are followed as
+ *     usual (LINK_FOLLOW_MAX, protected links). Not RESOLVE_IN_ROOT,
+ *     which would read "/" in a link as the base: a link meant for the
+ *     whole system would quietly name some other file inside the folder;
+ *     refused, it is plain to see;
+ *   - a mount point on the way, or as the target: the folder given is one
+ *     file system's, never what someone mounts inside it (RESOLVE_NO_XDEV,
+ *     always on). Hard links are another story: a hard link made inside
+ *     the folder to a file elsewhere IS a file of the folder (as on Linux).
+ *
+ * RACES. Kovalen's VFS works on path TEXT (no dentry tree): a lookup
+ * finds the file system by the mount table, then the driver walks the
+ * text from that file system's root, and a driver never follows a link
+ * (on the way: -ENOTDIR; at the end: -ELOOP). The walk below decides the
+ * whole text first - every link replaced, every ".." taken - and the
+ * operation then runs on exactly that text, under the file system's
+ * lock, after checking under the SAME lock (beneath_check_locked) that
+ *   (1) the text still leads to the base's file system, to the place
+ *       below the base it was meant for (nothing mounted there since),
+ *   (2) the base's own path still names the base directory (its
+ *       identity, vfs_file_identity): not renamed away, nothing else put
+ *       in its place.
+ * Renames take the same lock, so nothing can move between that check and
+ * the driver's walk. A directory renamed out of the base during a lookup
+ * thus makes it fail (-ENOENT: the text leads nowhere) and never escape;
+ * a directory swapped for a link makes it fail (-ENOTDIR / -ELOOP); the
+ * base renamed, -ESTALE. Linux needs a sequence counter (rename_lock)
+ * because its walk follows ".." through the real tree; ours never walks
+ * up, so the check at the end is enough. The handle names its folder by
+ * the path it was opened at: once the folder is renamed, confined lookups
+ * through it fail with -ESTALE rather than reach what has that name now.
+ *
+ * Kernel-internal for now. G8 gives programs a directory handle with
+ * confined rights (docs/AI.md, section 6.2).
+ */
+struct beneath {
+    struct vfs_file   *base;
+    struct filesystem *fs;                      /* the base's file system  */
+    char base_inside[FILE_PATH_MAX];            /* the base, inside fs     */
+    char inside[FILE_PATH_MAX];                 /* the target, inside fs   */
+};
+
+/* For the tests: called between the walk and the operation, no locks
+ * held - where a rename racing the lookup would land. */
+static void (*beneath_hook)(void *arg);
+static void *beneath_hook_arg;
+
+void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg)
+{
+    beneath_hook_arg = arg;
+    beneath_hook = fn;
+}
+
+/* Lexical normalisation of a RELATIVE path, below the base: "." goes, a
+ * name and a ".." after it cancel, a ".." with no name before it would
+ * leave the base: -EXDEV. `out` (FILE_PATH_MAX): "" for the base itself,
+ * or "a/b" (no '/' at either end). */
+static int beneath_normalize(const char *in, char *out)
+{
+    size_t length = 0;
+    const char *p = in;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (*p == '\0')
+            break;
+        const char *start = p;
+        while (*p && *p != '/')
+            p++;
+        size_t n = (size_t)(p - start);
+        if (n >= FILE_NAME_MAX)
+            return -ENAMETOOLONG;
+        if (n == 1 && start[0] == '.')
+            continue;
+        if (n == 2 && start[0] == '.' && start[1] == '.') {
+            if (length == 0)
+                return -EXDEV;                  /* above the base */
+            while (length > 0 && out[length - 1] != '/')
+                length--;
+            if (length > 0)
+                length--;
+            continue;
+        }
+        if (length > 0)
+            out[length++] = '/';
+        if (length + n >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        memcpy(out + length, start, n);
+        length += n;
+    }
+    out[length] = '\0';
+    return 0;
+}
+
+/* `dir` and then `rel` ("" = dir itself), with a '/' between when both
+ * have something: a path below an absolute `dir` ("/" alone ends in '/'
+ * already), or below a path inside a file system ("" is its root). */
+static int beneath_join(const char *dir, const char *rel, char *out)
+{
+    size_t a = strlen(dir), b = strlen(rel);
+    bool slash = a > 0 && b > 0 && dir[a - 1] != '/';
+    if (a + slash + b >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    memcpy(out, dir, a);
+    if (slash)
+        out[a] = '/';
+    memcpy(out + a + slash, rel, b + 1);
+    return 0;
+}
+
+static bool mounted_exactly_at(const char *path)
+{
+    mutex_lock(&mount_lock);
+    bool found = false;
+    for (size_t i = 0; i < mount_count && !found; i++)
+        found = strcmp(mounts[i].path, path) == 0;
+    mutex_unlock(&mount_lock);
+    return found;
+}
+
+/*
+ * Lock of fs held, `relative` resolved from the confined lookup's text.
+ * 0 if it is still the place the walk meant - beneath the base - and the
+ * base is still where it was (RACES, above); else -EXDEV or -ESTALE.
+ */
+static int beneath_check_locked(struct filesystem *fs, const char *relative,
+                                const struct beneath *b)
+{
+    if (fs != b->fs || strcmp(relative, b->inside) != 0)
+        return -EXDEV;                          /* mounted over since */
+    struct vfs_file *probe = kzalloc(sizeof *probe);
+    if (probe == NULL)
+        return -ENOMEM;
+    probe->fs = fs;
+    probe->flags = FILE_READ;
+    mutex_init(&probe->lock, "confined lookup");
+    /* The kernel's own look at the base: no permission check. */
+    int err = fs->ops->open(fs, b->base_inside, FILE_READ, probe);
+    if (err == 0) {
+        bool same = probe->type == FILE_TYPE_DIR &&
+                    vfs_file_identity(probe) == vfs_file_identity(b->base);
+        fs->ops->close(probe);
+        err = same ? 0 : -ESTALE;
+    } else if (err != -ENOMEM && err != -EIO) {
+        err = -ESTALE;                          /* gone, or not a folder now */
+    }
+    kfree(probe);
+    return err;
+}
+
+/*
+ * The walk: `path` below `base`, every link on the way (and at the end
+ * with `follow_last`) replaced by its target, checked at each step.
+ * Fills `b` and the absolute path to operate on (`global`, FILE_PATH_MAX).
+ */
+static int beneath_walk(struct vfs_file *base, const char *path, bool follow_last,
+                        char *global, struct beneath *b)
+{
+    if (base == NULL || base->type != FILE_TYPE_DIR)
+        return -ENOTDIR;
+    if (base->path == NULL || path == NULL)
+        return -EINVAL;
+    if (path[0] == '\0')
+        return -ENOENT;
+    if (path[0] == '/')
+        return -EXDEV;
+    if (strnlen(path, FILE_PATH_MAX) >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+
+    /* Where the base is inside its file system, now. */
+    b->base = base;
+    char normal[FILE_PATH_MAX];
+    strlcpy(normal, base->path, sizeof normal);
+    struct filesystem *fs;
+    const char *relative;
+    int err = resolve(normal, &fs, &relative);
+    if (err < 0)
+        return err;
+    b->fs = fs;
+    if (fs != base->fs)
+        err = -ESTALE;                          /* mounted over since */
+    else
+        strlcpy(b->base_inside, relative, sizeof b->base_inside);
+    release(fs);        /* the base's own open keeps fs alive meanwhile */
+    if (err < 0)
+        return err;
+
+    char *work = kmalloc(5 * FILE_PATH_MAX);
+    if (work == NULL)
+        return -ENOMEM;
+    char *rel = work, *prefix = work + FILE_PATH_MAX, *target = work + 2 * FILE_PATH_MAX,
+         *joined = work + 3 * FILE_PATH_MAX;          /* 2 * FILE_PATH_MAX */
+    struct cred cred = cred_current();
+    unsigned followed = 0;
+    err = beneath_normalize(path, rel);
+    /* rel[0..pos) is checked: no link, no mount point; pos starts a name. */
+    size_t pos = 0;
+    while (err == 0 && rel[pos] != '\0') {
+        size_t next = pos;
+        while (rel[next] != '\0' && rel[next] != '/')
+            next++;
+        bool last = rel[next] == '\0';
+        memcpy(prefix, rel, next);
+        prefix[next] = '\0';
+        err = beneath_join(base->path, prefix, global);
+        if (err < 0)
+            break;
+        if (mounted_exactly_at(global)) {
+            err = -EXDEV;                       /* another file system */
+            break;
+        }
+        int found = last && !follow_last ? 0 : link_at(global, &cred, target);
+        if (found < 0) {
+            err = found;
+            break;
+        }
+        if (found == 0) {
+            pos = last ? next : next + 1;
+            continue;
+        }
+        if (++followed > LINK_FOLLOW_MAX) {
+            err = -ELOOP;
+            break;
+        }
+        if (target[0] == '/') {
+            err = -EXDEV;                       /* absolute: leaves the base */
+            break;
+        }
+        /* The target in the link's place: rel[0..pos) (its folder, with
+         * its '/'), the target, the rest; then walked again from the base. */
+        size_t t = strlen(target), rest = strlen(rel + next);
+        if (pos + t + rest >= 2 * FILE_PATH_MAX) {
+            err = -ENAMETOOLONG;
+            break;
+        }
+        memcpy(joined, rel, pos);
+        memcpy(joined + pos, target, t);
+        memcpy(joined + pos + t, rel + next, rest + 1);
+        err = beneath_normalize(joined, rel);
+        pos = 0;
+    }
+    if (err == 0)
+        err = beneath_join(base->path, rel, global);
+    if (err == 0)
+        err = beneath_join(b->base_inside, rel, b->inside);
+    kfree(work);
+    if (err == 0 && beneath_hook != NULL)
+        beneath_hook(beneath_hook_arg);
+    return err;
+}
+
+int vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
+                     struct vfs_file **out)
+{
+    if (flags & ~FILE_OPEN_FLAGS)
+        return -EINVAL;
+    bool follow = !(flags & FILE_NOFOLLOW) &&
+                  !((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE));
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, follow, global, b);
+    if (err == 0)
+        err = open_at(global, flags, b, out);
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                     struct file_info *out)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, follow, global, b);
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        mutex_lock(&fs->lock);
+        err = beneath_check_locked(fs, relative, b);
+        if (err == 0)
+            err = stat_locked(fs, relative, &cred, out);
+        mutex_unlock(&fs->lock);
+        release(fs);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
 }
 
 /* --------------------------------------------------------------- setup -- */

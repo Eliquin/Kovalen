@@ -20,8 +20,25 @@
  * "hole" (never written) reads as zeros. The page array grows as the file
  * does. A symbolic link keeps its target text instead (abi/file.h).
  *
- * Memory is RAM, so the filesystem is "full" when RAM runs low: it never
- * takes the last few MiB, which the kernel needs to keep running.
+ * LIMITS (G5). Memory is RAM, so the filesystem is "full" when RAM runs
+ * low: it never takes the last RESERVE_PAGES (4 MiB), which the kernel
+ * needs to keep running - not for a file's pages, not for its page array,
+ * and not for a new name or inode either (their heap blocks come out of
+ * the same RAM; can_take_pages checks before each). On top of that each
+ * file system has limits of its own (struct ramfs_limits, vfs.h): pages
+ * (0: only the RAM reserve), inodes and names per folder. Every limit
+ * reached is -ENOSPC, and nothing is half done: a write stops at the last
+ * whole page it got (a short write), a page array that can't grow leaves
+ * the file as it was, a name or inode that can't be made leaves no trace.
+ * ramfs_fail_allocations makes the n-th allocation fail, so the tests can
+ * reach each of those paths on purpose.
+ *
+ * COUNTERS. None can wrap. `next_place` (64 bits) grows by one per name
+ * added: 2^64 of them would take centuries at a billion a second
+ * (attach() asserts it all the same). `count` (32 bits) is held under
+ * limits.max_entries, `links` under MAX_LINKS, `open_count` is refused
+ * (-EMFILE) one short of 2^32, `inodes` is held under limits.max_inodes
+ * and `pages_used` can't pass the RAM there is.
  *
  * Every file has an owner, a group and a mode, like on any Unix
  * filesystem: a new one belongs to whoever created it (cred_current()),
@@ -56,6 +73,13 @@
 #define RESERVE_PAGES  1024          /* never use the last 4 MiB of RAM */
 #define MAX_FILE_SIZE  (1ull << 32)  /* like FAT32: up to 4 GiB        */
 #define MAX_LINKS      65000         /* names one file may have        */
+#define MAX_FILE_PAGES (MAX_FILE_SIZE / PAGE_SIZE)
+/* The default limits (struct ramfs_limits). A name and its inode cost
+ * about 640 bytes of heap: a million of them, 640 MiB, is far more than
+ * /tmp needs and still refuses a runaway program long before the RAM is
+ * gone. A folder of a million names has a hash table of 8 MiB. */
+#define DEFAULT_MAX_INODES  (1u << 20)
+#define DEFAULT_MAX_ENTRIES (1u << 20)
 #define HASH_FROM      16            /* a folder this big gets a table */
 #define HASH_FIRST     32            /* its first size (buckets)       */
 
@@ -109,7 +133,42 @@ struct ramfs {
     /* Work counted for the tests (ramfs_steps): entries readdir stepped
      * over, names a lookup compared. */
     uint64_t         readdir_steps, lookup_steps;
+    /* LIMITS (above): what is allowed, and the inodes alive now (named,
+     * or nameless and still open). */
+    struct ramfs_limits limits;
+    uint64_t         inodes;
+    /* Fault injection for the tests (ramfs_fail_allocations): allocations
+     * still allowed before one fails (-1: never fail). */
+    int64_t          fail_after;
 };
+
+/* Should this allocation fail (ramfs_fail_allocations)? */
+static bool injected_failure(struct ramfs *r)
+{
+    if (r->fail_after < 0)
+        return false;
+    if (r->fail_after == 0)
+        return true;
+    r->fail_after--;
+    return false;
+}
+
+/* May the file system take `pages` more pages of RAM (for data, a page
+ * array or the heap blocks of a name), keeping the kernel's reserve? */
+static bool can_take_pages(uint64_t pages)
+{
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    return stats.free_pages > RESERVE_PAGES && stats.free_pages - RESERVE_PAGES > pages;
+}
+
+/* A heap block for the file system's own records, under the reserve. */
+static void *ram_alloc(struct ramfs *r, size_t size)
+{
+    if (injected_failure(r) || !can_take_pages(1))
+        return NULL;
+    return kzalloc(size);
+}
 
 /* Is the root's entry `c` hidden from the calling thread? */
 static bool hidden(const struct ramfs *r, const struct ram_node *dir, const struct ram_node *c)
@@ -206,6 +265,7 @@ static bool resize_table(struct ram_node *dir, uint32_t buckets)
 static void attach(struct ram_node *dir, struct ram_node *c)
 {
     c->parent = dir;
+    KASSERT(dir->next_place != UINT64_MAX);     /* (COUNTERS, above) */
     c->place = dir->next_place++;
     c->hash = name_hash(c->name, strlen(c->name));
     list_push_back(&dir->children, &c->sibling);
@@ -237,11 +297,14 @@ static void detach(struct ram_node *c)
         resize_table(dir, want);    /* the old one is still right if not */
 }
 
-/* A new name in `parent` (NULL: the root) for `inode`. */
-static struct ram_node *new_name(const char *name, struct ram_inode *inode,
+/* A new name in `parent` (NULL: the root) for `inode`. NULL: no memory,
+ * or the folder is full (limits.max_entries). */
+static struct ram_node *new_name(struct ramfs *r, const char *name, struct ram_inode *inode,
                                  struct ram_node *parent)
 {
-    struct ram_node *n = kzalloc(sizeof *n);
+    if (parent != NULL && parent->count >= r->limits.max_entries)
+        return NULL;
+    struct ram_node *n = ram_alloc(r, sizeof *n);
     if (n == NULL)
         return NULL;
     strlcpy(n->name, name, sizeof n->name);
@@ -260,10 +323,14 @@ static struct ram_node *new_name(const char *name, struct ram_inode *inode,
     return n;
 }
 
-/* A new file, folder or link, owned by the caller, under the name `name`. */
-static struct ram_node *new_node(const char *name, uint32_t type, struct ram_node *parent)
+/* A new file, folder or link, owned by the caller, under the name `name`.
+ * NULL: no memory or a limit reached (the caller says -ENOSPC). */
+static struct ram_node *new_node(struct ramfs *r, const char *name, uint32_t type,
+                                 struct ram_node *parent)
 {
-    struct ram_inode *inode = kzalloc(sizeof *inode);
+    if (r->inodes >= r->limits.max_inodes)
+        return NULL;
+    struct ram_inode *inode = ram_alloc(r, sizeof *inode);
     if (inode == NULL)
         return NULL;
     inode->type = type;
@@ -273,11 +340,15 @@ static struct ram_node *new_node(const char *name, uint32_t type, struct ram_nod
     inode->uid = c.uid;
     inode->gid = c.gid;
     inode->mode = type == FILE_TYPE_DIR ? 0755u : type == FILE_TYPE_LINK ? 0777u : 0644u;
-    struct ram_node *n = new_name(name, inode, parent);
+    struct ram_node *n = new_name(r, name, inode, parent);
     if (n == NULL)
         kfree(inode);
+    else
+        r->inodes++;
     return n;
 }
+
+static void shrink_slots(struct ram_inode *n, size_t pages);
 
 static void free_pages_from(struct ramfs *r, struct ram_inode *n, size_t first_page)
 {
@@ -299,6 +370,8 @@ static void inode_maybe_free(struct ramfs *r, struct ram_inode *inode)
     kfree(inode->pages);
     kfree(inode->target);
     kfree(inode);
+    KASSERT(r->inodes > 0);
+    r->inodes--;
 }
 
 /* Remove the name `n` (out of its folder) and free it; its inode goes
@@ -422,9 +495,9 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
         err = place_for(r, path, &parent, &name);
         if (err < 0)
             return err == -EEXIST ? -EACCES : err;   /* there: only hidden */
-        n = new_node(name, FILE_TYPE_FILE, parent);
+        n = new_node(r, name, FILE_TYPE_FILE, parent);
         if (n == NULL)
-            return -ENOMEM;
+            return -ENOSPC;
     } else if (n == NULL) {
         return err;
     } else if ((flags & FILE_EXCLUSIVE) && (flags & FILE_CREATE)) {
@@ -433,6 +506,8 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
     struct ram_inode *inode = n->inode;
     if (inode->type == FILE_TYPE_LINK)
         return -ELOOP;                      /* the VFS follows links, not us */
+    if (inode->open_count == UINT32_MAX)
+        return -EMFILE;                     /* (COUNTERS, above) */
     if ((flags & FILE_TRUNCATE) && inode->type == FILE_TYPE_FILE) {
         file->node = inode;
         file->type = inode->type;
@@ -440,6 +515,7 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
         if (busy < 0)
             return busy;
         free_pages_from(r, inode, 0);
+        shrink_slots(inode, 0);
         inode->size = 0;
         inode->modified = now();
         changed(inode);
@@ -482,11 +558,75 @@ static long ramfs_read(struct vfs_file *file, uint64_t offset, void *buffer, siz
     return (long)done;
 }
 
-static bool can_take_page(void)
+/* May the file system take one more page of data? */
+static bool can_take_data_page(struct ramfs *r)
 {
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages > RESERVE_PAGES;
+    if (r->limits.max_pages != 0 && r->pages_used >= r->limits.max_pages)
+        return false;
+    return !injected_failure(r) && can_take_pages(1);
+}
+
+/*
+ * Make the page array hold `pages` slots. It grows by doubling (a file
+ * written from start to end costs O(log n) copies), never past the 2^20
+ * slots of a 4 GiB file (8 MiB), so `slots * sizeof` can't overflow. The
+ * array's own pages count against the reserve like any other. False: no
+ * memory - then nothing changed, the old array is still the file's.
+ */
+static bool grow_slots(struct ramfs *r, struct ram_inode *n, size_t pages)
+{
+    KASSERT(pages <= MAX_FILE_PAGES);
+    if (pages <= n->page_slots)
+        return true;
+    size_t slots = n->page_slots ? n->page_slots : 4;
+    while (slots < pages)
+        slots *= 2;
+    if (slots > MAX_FILE_PAGES)
+        slots = MAX_FILE_PAGES;
+    if (injected_failure(r) || !can_take_pages(slots * sizeof *n->pages / PAGE_SIZE + 1))
+        return false;
+    phys_addr_t *grown = kmalloc(slots * sizeof *grown);
+    if (grown == NULL)
+        return false;
+    if (n->page_slots > 0)
+        memcpy(grown, n->pages, n->page_slots * sizeof *grown);
+    memset(grown + n->page_slots, 0, (slots - n->page_slots) * sizeof *grown);
+    kfree(n->pages);
+    n->pages = grown;
+    n->page_slots = slots;
+    return true;
+}
+
+/*
+ * The file now needs only `pages` slots (truncated): give a page array
+ * that is mostly empty back - a sparse file written far out once and cut
+ * back would otherwise keep its 8 MiB array for good. Every slot from
+ * `pages` on is PHYS_NULL already. No memory for the smaller copy: the
+ * big one stays, which is still right.
+ */
+static void shrink_slots(struct ram_inode *n, size_t pages)
+{
+    if (n->page_slots <= 4 || pages > n->page_slots / 4)
+        return;
+    for (size_t i = pages; i < n->page_slots; i++)
+        KASSERT(n->pages[i] == PHYS_NULL);
+    if (pages == 0) {
+        kfree(n->pages);
+        n->pages = NULL;
+        n->page_slots = 0;
+        return;
+    }
+    size_t slots = 4;
+    while (slots < pages)
+        slots *= 2;
+    phys_addr_t *smaller = kmalloc(slots * sizeof *smaller);
+    if (smaller == NULL)
+        return;
+    memcpy(smaller, n->pages, pages * sizeof *smaller);
+    memset(smaller + pages, 0, (slots - pages) * sizeof *smaller);
+    kfree(n->pages);
+    n->pages = smaller;
+    n->page_slots = slots;
 }
 
 static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buffer,
@@ -499,19 +639,13 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
     if (size > MAX_FILE_SIZE - offset)
         size = (size_t)(MAX_FILE_SIZE - offset);
 
-    /* Make the page array big enough. */
+    if (size == 0)
+        return 0;
+    /* Make the page array big enough. offset + size <= MAX_FILE_SIZE
+     * (above), so this can't overflow. */
     size_t pages_needed = (size_t)((offset + size + PAGE_SIZE - 1) / PAGE_SIZE);
-    if (pages_needed > n->page_slots) {
-        size_t slots = n->page_slots ? n->page_slots : 4;
-        while (slots < pages_needed)
-            slots *= 2;
-        phys_addr_t *grown = krealloc(n->pages, slots * sizeof *grown);
-        if (grown == NULL)
-            return -ENOSPC;
-        memset(grown + n->page_slots, 0, (slots - n->page_slots) * sizeof *grown);
-        n->pages = grown;
-        n->page_slots = slots;
-    }
+    if (!grow_slots(r, n, pages_needed))
+        return -ENOSPC;
 
     const uint8_t *in = buffer;
     size_t done = 0;
@@ -522,7 +656,7 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
         if (chunk > size - done)
             chunk = size - done;
         if (n->pages[page] == PHYS_NULL) {
-            phys_addr_t fresh = can_take_page() ? pmm_alloc_page_zeroed() : PHYS_NULL;
+            phys_addr_t fresh = can_take_data_page(r) ? pmm_alloc_page_zeroed() : PHYS_NULL;
             if (fresh == PHYS_NULL)
                 break;                              /* RAM is "full" */
             n->pages[page] = fresh;
@@ -549,6 +683,7 @@ static int ramfs_truncate(struct vfs_file *file, uint64_t size)
     if (size < n->size) {
         size_t keep = (size_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
         free_pages_from(r, n, keep);
+        shrink_slots(n, keep);
         /* Zero the rest of the last kept page: growing again must show
          * zeros, not the old data. */
         if (size % PAGE_SIZE && keep > 0 && keep - 1 < n->page_slots &&
@@ -647,7 +782,7 @@ static int ramfs_mkdir(struct filesystem *fs, const char *path)
     int err = place_for(ramfs_of(fs), path, &parent, &name);
     if (err < 0)
         return err;
-    return new_node(name, FILE_TYPE_DIR, parent) ? 0 : -ENOMEM;
+    return new_node(ramfs_of(fs), name, FILE_TYPE_DIR, parent) ? 0 : -ENOSPC;
 }
 
 /* Delete a name: a file's or a link's (unlink), or an empty folder's. */
@@ -695,6 +830,8 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     err = place_for(r, to, &parent, &name);
     if (err < 0)
         return err;
+    if (parent != n->parent && parent->count >= r->limits.max_entries)
+        return -ENOSPC;
     detach(n);
     n->parent->inode->modified = now();
     changed(n->parent->inode);
@@ -741,14 +878,14 @@ static int ramfs_symlink(struct filesystem *fs, const char *path, const char *ta
     size_t length = strnlen(target, FILE_PATH_MAX);
     if (length == 0 || length >= FILE_PATH_MAX)
         return -EINVAL;
-    char *copy = kmalloc(length + 1);
+    char *copy = ram_alloc(ramfs_of(fs), length + 1);
     if (copy == NULL)
-        return -ENOMEM;
+        return -ENOSPC;
     memcpy(copy, target, length + 1);
-    struct ram_node *n = new_node(name, FILE_TYPE_LINK, parent);
+    struct ram_node *n = new_node(ramfs_of(fs), name, FILE_TYPE_LINK, parent);
     if (n == NULL) {
         kfree(copy);
-        return -ENOMEM;
+        return -ENOSPC;
     }
     n->inode->target = copy;
     n->inode->size = length;
@@ -787,7 +924,7 @@ static int ramfs_link(struct filesystem *fs, const char *existing, const char *p
     err = place_for(r, path, &parent, &name);
     if (err < 0)
         return err;
-    return new_name(name, n->inode, parent) ? 0 : -ENOMEM;
+    return new_name(r, name, n->inode, parent) ? 0 : -ENOSPC;
 }
 
 static int ramfs_sync(struct filesystem *fs)
@@ -809,12 +946,19 @@ static int ramfs_statfs(struct filesystem *fs, struct fs_info *out)
 {
     struct pmm_stats stats;
     pmm_get_stats(&stats);
+    struct ramfs *r = ramfs_of(fs);
     uint64_t available = stats.free_pages > RESERVE_PAGES ? stats.free_pages - RESERVE_PAGES : 0;
+    if (r->limits.max_pages != 0) {
+        uint64_t left = r->limits.max_pages > r->pages_used
+                            ? r->limits.max_pages - r->pages_used : 0;
+        if (available > left)
+            available = left;
+    }
     memset(out, 0, sizeof *out);
     strlcpy(out->type, "ramfs", sizeof out->type);
     out->block_size = PAGE_SIZE;
     out->free_bytes = available * PAGE_SIZE;
-    out->total_bytes = (available + ramfs_of(fs)->pages_used) * PAGE_SIZE;
+    out->total_bytes = (available + r->pages_used) * PAGE_SIZE;
     return 0;
 }
 
@@ -872,7 +1016,13 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
 {
     struct filesystem *fs = kzalloc(sizeof *fs);
     struct ramfs *r = kzalloc(sizeof *r);
-    struct ram_node *root = new_node("", FILE_TYPE_DIR, NULL);
+    struct ram_node *root = NULL;
+    if (r != NULL) {
+        r->limits = (struct ramfs_limits){ .max_pages = 0, .max_inodes = DEFAULT_MAX_INODES,
+                                           .max_entries = DEFAULT_MAX_ENTRIES };
+        r->fail_after = -1;
+        root = new_node(r, "", FILE_TYPE_DIR, NULL);
+    }
     if (fs == NULL || r == NULL || root == NULL) {
         kfree(fs);
         kfree(r);
@@ -898,6 +1048,33 @@ void ramfs_make_private(struct filesystem *fs)
 void ramfs_unlink_open(struct filesystem *fs)
 {
     ramfs_of(fs)->unlink_open = true;
+}
+
+int ramfs_set_limits(struct filesystem *fs, const struct ramfs_limits *limits)
+{
+    if (limits->max_inodes == 0 || limits->max_entries == 0 ||
+        limits->max_inodes > DEFAULT_MAX_INODES || limits->max_entries > DEFAULT_MAX_ENTRIES)
+        return -EINVAL;
+    struct ramfs *r = ramfs_of(fs);
+    mutex_lock(&fs->lock);
+    r->limits = *limits;
+    mutex_unlock(&fs->lock);
+    return 0;
+}
+
+void ramfs_usage(struct filesystem *fs, uint64_t *pages, uint64_t *inodes)
+{
+    mutex_lock(&fs->lock);
+    *pages = ramfs_of(fs)->pages_used;
+    *inodes = ramfs_of(fs)->inodes;
+    mutex_unlock(&fs->lock);
+}
+
+void ramfs_fail_allocations(struct filesystem *fs, int64_t after)
+{
+    mutex_lock(&fs->lock);
+    ramfs_of(fs)->fail_after = after;
+    mutex_unlock(&fs->lock);
 }
 
 void ramfs_steps(struct filesystem *fs, uint64_t *readdir_steps, uint64_t *lookup_steps)
