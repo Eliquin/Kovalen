@@ -132,6 +132,20 @@ bad:
     return false;
 }
 
+/* One time result: the samples (ps per operation) sorted, reported. */
+static void report_time(struct kbench_context *kb, const char *label, uint64_t *ps,
+                        size_t count, uint64_t iterations)
+{
+    sort_u64(ps, count);
+    char med[24], p10[24], p90[24], min[24];
+    format_ps(med, sizeof med, ps[count / 2]);
+    format_ps(p10, sizeof p10, ps[rank(count, 100)]);
+    format_ps(p90, sizeof p90, ps[rank(count, 900)]);
+    format_ps(min, sizeof min, ps[0]);
+    kprintf("KBENCH %s/%s ns_per_op median=%s p10=%s p90=%s min=%s n=%zu iters=%lu\n",
+            kb->suite, label, med, p10, p90, min, count, iterations);
+}
+
 void kbench_time(struct kbench_context *kb, const char *label, kbench_fn fn, void *arg)
 {
     if (!label_ok(kb, label))
@@ -160,14 +174,19 @@ void kbench_time(struct kbench_context *kb, const char *label, kbench_fn fn, voi
         uint64_t took = timer_uptime_ns() - start;
         ps[s] = took * 1000 / n;
     }
-    sort_u64(ps, SAMPLES);
-    char med[24], p10[24], p90[24], min[24];
-    format_ps(med, sizeof med, ps[SAMPLES / 2]);
-    format_ps(p10, sizeof p10, ps[rank(SAMPLES, 100)]);
-    format_ps(p90, sizeof p90, ps[rank(SAMPLES, 900)]);
-    format_ps(min, sizeof min, ps[0]);
-    kprintf("KBENCH %s/%s ns_per_op median=%s p10=%s p90=%s min=%s n=%d iters=%lu\n",
-            kb->suite, label, med, p10, p90, min, SAMPLES, n);
+    report_time(kb, label, ps, SAMPLES, n);
+}
+
+void kbench_time_samples(struct kbench_context *kb, const char *label, uint64_t *ps,
+                         size_t count, uint64_t iterations)
+{
+    if (!label_ok(kb, label))
+        return;
+    if (count == 0 || count > KBENCH_SAMPLES_MAX) {
+        kbench_fail(kb, "%s: %zu samples (1-%d)", label, count, KBENCH_SAMPLES_MAX);
+        return;
+    }
+    report_time(kb, label, ps, count, iterations);
 }
 
 void kbench_latency_begin(struct kbench_context *kb)

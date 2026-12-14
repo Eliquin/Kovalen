@@ -13,6 +13,13 @@
  *   boot            when the boot reached each step (HWINFO_SYSTEM)
  *
  * `bench` prints them; `bench --quick` does fewer rounds (the tests).
+ * `bench --samples` is for the kernel's benchmark suite proc.syscall
+ * (src/proc/proc_bench.c): the system calls below, each as 21 samples of
+ * about 1 ms, one line each - "SAMPLE <label> <iterations> <ps per op>
+ * x 21" - which the suite reports like its own kbench_time results:
+ *   getpid, random_32 (SOCKET_RANDOM, 32 bytes), pipe_1_byte (a write
+ *   and a read on one pipe), open_close (a file in /bin), stat,
+ *   map_touch_unmap (a page of anonymous memory, its fault included).
  * The numbers to beat are in PLAN.md (item 5); compare like with like:
  * the same machine, nothing else busy, QEMU's numbers are not the
  * Legion's.
@@ -168,13 +175,136 @@ static void boot(void)
                    (unsigned long)sys.boot_step_ms[i]);
 }
 
+/* ---------------------------------------------- samples (proc.syscall) -- */
+
+#define SAMPLES      21
+#define SAMPLE_NS    1000000ull         /* about 1 ms a sample */
+#define SAMPLE_MAX   (1ull << 22)
+
+typedef bool (*op_fn)(void *arg, uint64_t n);
+
+static bool op_getpid(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++)
+        if (getpid() <= 0)
+            return false;
+    return true;
+}
+
+static bool op_random(void *arg, uint64_t n)
+{
+    (void)arg;
+    uint8_t bytes[32];
+    for (uint64_t i = 0; i < n; i++)
+        if (socket_random(bytes, sizeof bytes) < 0)
+            return false;
+    return true;
+}
+
+static bool op_pipe(void *arg, uint64_t n)
+{
+    int *ends = arg;
+    char c = 'x';
+    for (uint64_t i = 0; i < n; i++)
+        if (file_write(ends[1], &c, 1) != 1 || file_read(ends[0], &c, 1) != 1)
+            return false;
+    return true;
+}
+
+static bool op_open_close(void *arg, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; i++) {
+        int h = file_open(arg, FILE_READ);
+        if (h < 0 || handle_close(h) < 0)
+            return false;
+    }
+    return true;
+}
+
+static bool op_stat(void *arg, uint64_t n)
+{
+    struct file_info info;
+    for (uint64_t i = 0; i < n; i++)
+        if (file_stat(arg, &info) < 0)
+            return false;
+    return true;
+}
+
+static bool op_map(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        int err = 0;
+        volatile uint8_t *p = memory_map(4096, &err);
+        if (p == NULL)
+            return false;
+        p[0] = 1;
+        memory_unmap((void *)p);
+    }
+    return true;
+}
+
+/* One line: n found so a sample takes about SAMPLE_NS, then 21 samples. */
+static bool sample(const char *label, op_fn fn, void *arg)
+{
+    if (!fn(arg, 1))
+        goto failed;
+    uint64_t n = 1;
+    for (;;) {
+        uint64_t start = uptime_ns();
+        if (!fn(arg, n))
+            goto failed;
+        uint64_t took = uptime_ns() - start;
+        if (took >= SAMPLE_NS || n >= SAMPLE_MAX)
+            break;
+        n = took > SAMPLE_NS / 16 ? n * SAMPLE_NS / took + 1 : n * 2;
+        if (n > SAMPLE_MAX)
+            n = SAMPLE_MAX;
+    }
+    printf("SAMPLE %s %lu", label, (unsigned long)n);
+    for (int s = 0; s < SAMPLES; s++) {
+        uint64_t start = uptime_ns();
+        if (!fn(arg, n))
+            goto failed;
+        printf(" %lu", (unsigned long)((uptime_ns() - start) * 1000 / n));
+    }
+    printf("\n");
+    return true;
+failed:
+    printf("\nSAMPLE-FAILED %s\n", label);
+    return false;
+}
+
+static int samples(void)
+{
+    bool ok = sample("getpid", op_getpid, NULL);
+    ok = sample("random_32", op_random, NULL) && ok;
+    int ends[2];
+    if (pipe_create(ends, 0) < 0) {
+        printf("SAMPLE-FAILED pipe_1_byte\n");
+        ok = false;
+    } else {
+        ok = sample("pipe_1_byte", op_pipe, ends) && ok;
+        handle_close(ends[0]);
+        handle_close(ends[1]);
+    }
+    ok = sample("open_close", op_open_close, "/bin/hello") && ok;
+    ok = sample("stat", op_stat, "/bin/hello") && ok;
+    ok = sample("map_touch_unmap", op_map, NULL) && ok;
+    printf("SAMPLES-DONE\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--quick") == 0) {
             quick = true;
+        } else if (strcmp(argv[i], "--samples") == 0) {
+            return samples();
         } else {
-            printf("Usage: bench [--quick]\n");
+            printf("Usage: bench [--quick | --samples]\n");
             return 2;
         }
     }

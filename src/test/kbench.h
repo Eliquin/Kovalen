@@ -85,6 +85,14 @@ typedef void (*kbench_parallel_fn)(void *arg, unsigned thread, uint64_t n);
 /* The cost of one operation (see the top). */
 void kbench_time(struct kbench_context *kb, const char *label, kbench_fn fn, void *arg);
 
+/* A time result measured elsewhere (a user program: proc.syscall): the
+ * samples in picoseconds per operation, each over `iterations`
+ * operations; reported as kbench_time reports its own. The array is
+ * sorted in place. */
+#define KBENCH_SAMPLES_MAX 64
+void kbench_time_samples(struct kbench_context *kb, const char *label, uint64_t *ps,
+                         size_t count, uint64_t iterations);
+
 /* A latency distribution: begin, then kbench_record() once per operation
  * (its duration in ns; up to KBENCH_LATENCY_MAX samples, more are
  * counted but not kept), then end, which prints it. */

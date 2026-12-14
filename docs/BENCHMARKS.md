@@ -93,3 +93,6 @@ page allocator and the heap afterwards, as the test runner does.
 | `arch.irq` | `src/arch/x86_64/arch_bench.c` | an interrupt a CPU sends itself, and one sent to another CPU, each until its handler ran |
 | `arch.tlb` | | `invlpg` and the refill; this CPU's whole TLB; a kernel page invalidated everywhere with the others asleep (lazy notes) and busy (interrupts) |
 | `arch.fpu` | | one save and restore of the vector registers: the mode in use (XSAVEOPT/XSAVE) and FXSAVE; the image's size |
+| `proc.syscall` | `src/proc/proc_bench.c` | system calls made by a program (`bench --samples` in user mode, 21 samples each): getpid, SOCKET_RANDOM of 32 bytes, a pipe's byte written and read, a file opened and closed, a stat, a page mapped, touched and unmapped |
+| `proc.spawn` | | a program (/bin/hello) started and waited for |
+| `lib.random` | `src/lib/random_bench.c` | the kernel's random bytes: 32 bytes, 4 KiB, 32 bytes from 1, 2 and 4 threads |
