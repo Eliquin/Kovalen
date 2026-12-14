@@ -655,6 +655,57 @@ def mbr_entry(boot, kind, start, size):
     return struct.pack("<B3sB3sII", boot, b"\x00\x02\x00", kind, b"\xfe\xff\xff", start, size)
 
 
+GPT_BASIC = bytes.fromhex("A2A0D0EBE5B9334487C068B6B72699C7")
+GPT_LINUX = bytes.fromhex("AF3DC60F838472478E793D69D8477DE4")
+GPT_EFI = bytes.fromhex("28732AC11FF8D211BA4B00A0C93EC93B")
+
+
+def gpt_image(sectors, image=None, main_fix=None, backup_fix=None):
+    """A disk of `sectors` with a GPT whose backup ends the first `image`
+    sectors (the disk's end by default). main_fix / backup_fix change
+    header fields (alternate, first, last, entries, guid) before the CRCs
+    are made; each array is written where its header says."""
+    image = image or sectors
+    img = bytearray(sectors * SECTOR)
+    mbr = bytearray(SECTOR)
+    mbr[446:462] = mbr_entry(0, 0xEE, 1, sectors - 1)
+    mbr[510:512] = b"\x55\xAA"
+    array = bytearray(128 * 128)
+    parts = [(GPT_EFI, 2048, 4095, "EFI system partition"),
+             (GPT_BASIC, 4096, 6143, "Basic data"), (GPT_LINUX, 6144, 10239, "Linux"), (GPT_BASIC, 10240, 12287, "")]
+    for i, (kind, first, last, name) in enumerate(parts):
+        e = bytearray(128)
+        e[0:16] = kind
+        e[16:32] = bytes([i + 1] * 16)
+        struct.pack_into("<QQQ", e, 32, first, last, 1 if i == 0 else 0)
+        n = name.encode("utf-16-le")[:72]
+        e[56:56 + len(n)] = n
+        array[i * 128:(i + 1) * 128] = e
+    crc = zlib.crc32(bytes(array)) & 0xFFFFFFFF
+    last = image - 1
+
+    def header(me, fields):
+        h = bytearray(SECTOR)
+        h[0:8] = b"EFI PART"
+        struct.pack_into("<IIIIQQQQ16sQIII", h, 8, 0x00010000, 92, 0, 0, me,
+                         fields["alternate"], fields["first"], fields["last"], fields["guid"],
+                         fields["entries"], 128, 128, crc)
+        struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])) & 0xFFFFFFFF)
+        return h
+    copies = [(1, dict(alternate=last, first=34, last=last - 33, guid=bytes(range(16)),
+                       entries=2), main_fix),
+              (last, dict(alternate=1, first=34, last=last - 33, guid=bytes(range(16)),
+                          entries=last - 32), backup_fix)]
+    for me, fields, fix in copies:
+        fields.update(fix or {})
+        at = fields["entries"] * SECTOR
+        img[at:at + len(array)] = array[:max(0, len(img) - at)]
+    for me, fields, fix in copies:         # the headers win over a moved array
+        img[me * SECTOR:(me + 1) * SECTOR] = header(me, fields)
+    img[0:SECTOR] = mbr                    # and the MBR over everything
+    return bytes(img)
+
+
 def ptable_seeds(out):
     sectors = 16384                     # 8 MiB: the most the sparse format holds
     img = bytearray(sectors * SECTOR)
@@ -679,39 +730,83 @@ def ptable_seeds(out):
     write(out, "seed-mbr", sparse(bytes(img)))
 
     # GPT: protective MBR, both headers, both arrays.
-    img = bytearray(sectors * SECTOR)
-    mbr = bytearray(SECTOR)
-    mbr[446:462] = mbr_entry(0, 0xEE, 1, sectors - 1)
-    mbr[510:512] = b"\x55\xAA"
-    img[0:SECTOR] = mbr
-    basic = bytes.fromhex("A2A0D0EBE5B9334487C068B6B72699C7")
-    linux = bytes.fromhex("AF3DC60F838472478E793D69D8477DE4")
-    efi = bytes.fromhex("28732AC11FF8D211BA4B00A0C93EC93B")
-    array = bytearray(128 * 128)
-    parts = [(efi, 2048, 4095, "EFI system partition"), (basic, 4096, 6143, "Basic data"),
-             (linux, 6144, 10239, "Linux"), (basic, 10240, 12287, "")]
-    for i, (kind, first, last, name) in enumerate(parts):
-        e = bytearray(128)
-        e[0:16] = kind
-        e[16:32] = bytes([i + 1] * 16)
-        struct.pack_into("<QQQ", e, 32, first, last, 1 if i == 0 else 0)
-        n = name.encode("utf-16-le")[:72]
-        e[56:56 + len(n)] = n
-        array[i * 128:(i + 1) * 128] = e
-    crc = zlib.crc32(bytes(array)) & 0xFFFFFFFF
+    write(out, "seed-gpt", sparse(gpt_image(sectors)))
+    # One seed per layout rule ptable.c checks (gpt_layout_ok,
+    # gpt_copies_agree), each with correct CRCs so only the rule rejects it:
+    # the fuzzer starts next to every rejection.
+    last = sectors - 1
+    broken = {
+        # main header naming itself as its backup; backup outside the disk
+        # (a truncated image: read only); backup inside the usable space
+        "main-self": ({"alternate": 1}, None),
+        "main-alt-outside": ({"alternate": sectors}, None),
+        "main-alt-in-usable": ({"alternate": 8000}, None),
+        # main array in the usable space; usable space over the main array;
+        # main array on the protective MBR
+        "main-array-in-usable": ({"entries": 40}, None),
+        "main-usable-over-array": ({"first": 20}, None),
+        "main-array-at-0": ({"entries": 0}, None),
+        # backup not pointing back at 1; its array in the usable space; its
+        # array after its header (an image, so there is room after it)
+        "backup-points-away": (None, {"alternate": 2}),
+        "backup-array-in-usable": (None, {"entries": last - 40}),
+        # copies that disagree: disk GUID, usable range
+        "backup-guid": (None, {"guid": bytes(range(1, 17))}),
+        "backup-usable": (None, {"last": last - 100}),
+        # both headers naming themselves
+        "both-self": ({"alternate": 1}, {"alternate": last}),
+    }
+    for name, (main_fix, backup_fix) in broken.items():
+        write(out, "seed-gpt-" + name, sparse(gpt_image(sectors, main_fix=main_fix,
+                                                         backup_fix=backup_fix)))
+    image = sectors - 512
+    write(out, "seed-gpt-backup-array-after-header",
+          sparse(gpt_image(sectors, image=image,
+                           backup_fix={"entries": image})))
+    # A moved backup (an ISO written to a bigger stick): still editable.
+    write(out, "seed-gpt-backup-moved", sparse(gpt_image(sectors, image=image)))
+    # An image bigger than the disk (truncated): its backup and part of its
+    # usable space past the end; read from the main copy, never written.
+    big = gpt_image(sectors + 4096)
+    write(out, "seed-gpt-truncated", sparse(big[:sectors * SECTOR]))
+    # The same next to a hybrid MBR: not editable.
+    img = bytearray(gpt_image(sectors, image=image))
+    img[462:478] = mbr_entry(0, 0x0C, 2048, 2048)
+    write(out, "seed-gpt-backup-moved-hybrid", sparse(bytes(img)))
 
-    def header(me, other, entries_lba):
-        h = bytearray(SECTOR)
-        h[0:8] = b"EFI PART"
-        struct.pack_into("<IIIIQQQQ16sQIII", h, 8, 0x00010000, 92, 0, 0, me, other, 34,
-                         sectors - 34, bytes(range(16)), entries_lba, 128, 128, crc)
-        struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])) & 0xFFFFFFFF)
-        return h
-    img[SECTOR:2 * SECTOR] = header(1, sectors - 1, 2)
-    img[2 * SECTOR:34 * SECTOR] = array
-    img[(sectors - 33) * SECTOR:(sectors - 1) * SECTOR] = array
-    img[(sectors - 1) * SECTOR:] = header(sectors - 1, 1, sectors - 33)
-    write(out, "seed-gpt", sparse(bytes(img)))
+    # MBR chains of logical partitions that ptable.c cuts: a logical over
+    # its own EBR, a link into the partition before it, a long chain of
+    # empty EBRs, two extended partitions, an extended one at sector 0.
+    def mbr_disk(primary, ebrs):
+        img = bytearray(sectors * SECTOR)
+        m = bytearray(SECTOR)
+        m[446:446 + 16 * len(primary)] = b"".join(primary)
+        m[510:512] = b"\x55\xAA"
+        img[0:SECTOR] = m
+        for at, first, link in ebrs:
+            e = bytearray(SECTOR)
+            if first is not None:
+                e[446:462] = first
+            if link is not None:
+                e[462:478] = link
+            e[510:512] = b"\x55\xAA"
+            img[at * SECTOR:(at + 1) * SECTOR] = e
+        return bytes(img)
+    ext = mbr_entry(0, 0x0F, 4096, 8192)
+    write(out, "seed-mbr-logical-over-ebr",
+          sparse(mbr_disk([ext], [(4096, mbr_entry(0, 0x83, 0, 1000), None)])))
+    write(out, "seed-mbr-link-into-logical",
+          sparse(mbr_disk([ext], [(4096, mbr_entry(0, 0x83, 63, 2000),
+                                   mbr_entry(0, 0x05, 1000, 500)),
+                                  (5096, mbr_entry(0, 0x83, 63, 100), None)])))
+    write(out, "seed-mbr-long-chain",
+          sparse(mbr_disk([ext], [(4096 + i, None, mbr_entry(0, 0x05, i + 1, 1))
+                                  for i in range(40)])))
+    write(out, "seed-mbr-two-extended",
+          sparse(mbr_disk([ext, mbr_entry(0, 0x05, 12288, 2048)],
+                          [(4096, mbr_entry(0, 0x83, 63, 1000), None),
+                           (12288, mbr_entry(0, 0x83, 63, 1000), None)])))
+    write(out, "seed-mbr-extended-at-0", sparse(mbr_disk([mbr_entry(0, 0x0F, 0, 8192)], [])))
 
     # A disk with a file system on it and no table, and an empty one.
     img = bytearray(4096 * SECTOR)

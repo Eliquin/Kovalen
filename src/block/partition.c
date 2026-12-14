@@ -126,11 +126,23 @@ int block_create_single_partition(struct block_device *disk)
         err = ptable_add(t, PT_ALIGN, sectors, 0x0C, NULL, NULL, &number);   /* FAT32 LBA */
     if (err == 0)
         err = block_remove_partitions(disk);
-    if (err == 0)
-        err = ptable_write(disk, t, NULL, 0);
+    if (err < 0) {
+        /* Nothing was written: the partitions (if removed at all - only
+         * all or none are) still describe the disk. */
+        ptable_free(t);
+        kfree(t);
+        return err;
+    }
+    err = ptable_write(disk, t, NULL, 0);
     ptable_free(t);
     kfree(t);
-    if (err == 0)
-        err = block_scan_partitions(disk);
-    return err < 0 ? err : 0;
+    /* Once a write was tried - whether it worked or not, the disk may
+     * hold the old table, the new one or part of each - the devices are
+     * made again from what the disk holds NOW: never left removed, and
+     * never describing a table that isn't there. The write's error comes
+     * first; the scan's is only reported when the write worked. */
+    int scan = block_scan_partitions(disk);
+    if (err < 0)
+        return err;
+    return scan < 0 ? scan : 0;
 }

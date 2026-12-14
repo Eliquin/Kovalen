@@ -104,6 +104,13 @@ struct ptable {
                                      * bigger disk): still editable, and
                                      * last_usable already reaches the end;
                                      * ptable_write moves the backup there */
+    bool          backup_past_end;  /* the main copy names a backup past the
+                                     * disk's end (an image written to a
+                                     * smaller disk): read from the main
+                                     * copy, never written - not even by
+                                     * the repair, which would squeeze a
+                                     * backup into a disk the partitions
+                                     * may not fit */
 
     /* MBR logical partitions (read from the EBR chain, never changed). */
     struct pt_entry logicals[24];
@@ -131,7 +138,8 @@ struct pt_entry *ptable_find(struct ptable *t, uint32_t number);
 void ptable_usable(const struct ptable *t, uint64_t *first, uint64_t *end);
 
 /* May the table be changed (a healthy MBR or GPT, or a GPT whose only
- * fault is a good backup before the disk's end: backup_moved)? */
+ * fault is a good backup before the disk's end: backup_moved, with no bad
+ * entry and no hybrid MBR)? */
 bool ptable_editable(const struct ptable *t);
 
 /* Is [start, start + sectors) inside the usable area and clear of every
@@ -173,7 +181,15 @@ int  ptable_set_name(struct ptable *t, uint32_t number, const char *name);
 
 /*
  * Write `t` to `disk` (see the top), verify it and read it back. 0, or an
- * error with `what` (may be NULL) telling exactly how far it got.
+ * error with `what` (may be NULL) telling exactly how far it got. Only an
+ * editable table is written (ptable_editable), or for the repair
+ * (DISK_OP_REPAIR_TABLE) a GPT with one good copy, otherwise clean: a
+ * damaged table, bad entries, a hybrid MBR or a truncated image's GPT
+ * (backup_past_end) are refused (-EINVAL).
+ * The partition devices are not touched: a caller that removed them
+ * scans the disk again after any attempt (block_create_single_partition,
+ * diskman's write_table), so they match what the disk holds even when
+ * the write failed half-way.
  */
 int  ptable_write(struct block_device *disk, struct ptable *t, char *what, size_t size);
 
@@ -181,7 +197,8 @@ int  ptable_write(struct block_device *disk, struct ptable *t, char *what, size_
 
 /* "Microsoft basic data", "EFI system", "FAT32 (LBA)", ... */
 void ptable_type_name(const struct ptable *t, const struct pt_entry *e, char *out, size_t size);
-/* The GPT name in UTF-8 ("" if none). */
+/* The GPT name in UTF-8 ("" if none, or too long for `out`); control
+ * characters read from the disk come out as U+FFFD. */
 void ptable_entry_name(const struct pt_entry *e, char *out, size_t size);
 /*
  * Does the entry's TYPE say it belongs to another system (EFI, Microsoft

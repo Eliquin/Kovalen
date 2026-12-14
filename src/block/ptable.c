@@ -144,12 +144,22 @@ void ptable_type_name(const struct ptable *t, const struct pt_entry *e, char *ou
         ksnprintf(out, size, "Type 0x%02X", e->mbr_type);
 }
 
+/* The name comes from the disk: control characters in it (an escape
+ * sequence for the terminal the shell prints it on, a line break that
+ * fakes another line of a listing) become U+FFFD, like a broken
+ * surrogate pair does in utf16_to_utf8. A name too long for `out` is
+ * left out whole rather than cut inside a character. */
 void ptable_entry_name(const struct pt_entry *e, char *out, size_t size)
 {
+    if (size == 0)
+        return;
+    uint16_t name[PT_NAME_UNITS];
     size_t units = 0;
-    while (units < PT_NAME_UNITS && e->name16[units] != 0)
-        units++;
-    if (units == 0 || !utf16_to_utf8(e->name16, units, out, size))
+    while (units < PT_NAME_UNITS && e->name16[units] != 0) {
+        uint16_t u = e->name16[units];
+        name[units++] = u < 0x20 || (u >= 0x7F && u < 0xA0) ? 0xFFFD : u;
+    }
+    if (units == 0 || !utf16_to_utf8(name, units, out, size))
         out[0] = '\0';
 }
 
@@ -207,10 +217,36 @@ void ptable_usable(const struct ptable *t, uint64_t *first, uint64_t *end)
     }
 }
 
+/*
+ * A GPT whose state names only its first problem (set_state) may have
+ * more: is everything else right - no entry marked bad, every entry in
+ * the usable area, no hybrid MBR next to the protective entry? A table
+ * read PT_OK always is; this matters for one whose state says only
+ * "backup moved" or "one copy damaged".
+ */
+static bool gpt_otherwise_clean(const struct ptable *t)
+{
+    for (size_t i = 0; i < t->count; i++) {
+        const struct pt_entry *e = &t->e[i];
+        if (e->bad || e->start < t->first_usable || e->start + e->sectors - 1 > t->last_usable)
+            return false;
+    }
+    for (int slot = 0; slot < 4; slot++) {
+        uint8_t type = t->mbr[MBR_ENTRIES + slot * 16 + 4];
+        if (type != 0 && type != 0xEE)
+            return false;
+    }
+    return true;
+}
+
 bool ptable_editable(const struct ptable *t)
 {
-    return (t->kind == PT_MBR || t->kind == PT_GPT) &&
-           (t->state == PT_OK || (t->state == PT_BACKUP_BAD && t->backup_moved));
+    if (t->kind != PT_MBR && t->kind != PT_GPT)
+        return false;
+    if (t->state == PT_OK)
+        return true;
+    return t->kind == PT_GPT && t->state == PT_BACKUP_BAD && t->backup_moved &&
+           !t->backup_past_end && gpt_otherwise_clean(t);
 }
 
 bool ptable_region_free(const struct ptable *t, uint64_t start, uint64_t sectors,
@@ -343,9 +379,9 @@ static void add_entry(struct ptable *t, const struct pt_entry *e)
 static void check_entries(struct ptable *t)
 {
     const struct pt_entry *container = NULL;
-    for (size_t i = 0; i < t->count; i++)
+    for (size_t i = 0; i < t->count && container == NULL; i++)
         if (t->e[i].extended)
-            container = &t->e[i];
+            container = &t->e[i];       /* the first: parse_mbr's */
     for (size_t i = 0; i < t->count; i++) {
         struct pt_entry *e = &t->e[i];
         if (e->sectors == 0 || e->start == 0 || e->start >= t->disk_sectors ||
@@ -385,38 +421,82 @@ static void check_entries(struct ptable *t)
     }
 }
 
-/* Follow the extended partition's chain of EBRs (see partition.c). */
+/*
+ * Follow the extended partition's chain of EBRs (see partition.c). Each
+ * EBR describes one logical partition (its first entry, relative to the
+ * EBR) and links to the next EBR (its second entry, relative to the
+ * container). Every link is distrusted:
+ *  - the container must lie on the disk, away from sector 0 (an "EBR" at
+ *    0 would be the MBR itself read again);
+ *  - a logical partition starts after its own EBR (relative start 0 would
+ *    put the EBR inside the partition: writing to it would break the
+ *    chain), and the next EBR lies after the partition before it, inside
+ *    the container - so the chain only moves forward and nothing in it
+ *    overlaps, and a loop is impossible;
+ *  - at most MAX_LOGICAL links are followed: a longer chain is reported.
+ * A broken chain makes the table PT_BAD_ENTRIES (not editable); the
+ * logical partitions before the break are kept.
+ */
 static void read_logicals(struct block_device *disk, struct ptable *t, uint64_t ext_start,
                           uint64_t ext_size, uint8_t *sector)
 {
+    if (ext_start == 0 || ext_size == 0 || ext_start >= t->disk_sectors ||
+        ext_size > t->disk_sectors - ext_start)
+        return;                         /* check_entries marks the container bad */
     uint64_t ebr = ext_start;
-    for (int n = 0; n < MAX_LOGICAL; n++) {
-        if (ebr >= t->disk_sectors || block_read(disk, ebr, 1, sector) < 0)
+    for (int n = 0;; n++) {
+        if (block_read(disk, ebr, 1, sector) < 0) {
+            set_state(t, PT_BAD_ENTRIES, "a logical partition's boot record can't be read");
             return;
-        if (sector[510] != 0x55 || sector[511] != 0xAA)
+        }
+        if (sector[510] != 0x55 || sector[511] != 0xAA) {
+            /* An empty container may hold no EBR at all; a link that
+             * leads nowhere is a broken chain. */
+            if (n > 0)
+                set_state(t, PT_BAD_ENTRIES, "the chain of logical partitions is broken");
             return;
+        }
         const uint8_t *e1 = sector + MBR_ENTRIES, *e2 = sector + MBR_ENTRIES + 16;
-        uint64_t next = get32(e2 + 8);
-        if (e1[4] != 0 && t->logical_count < MAX_LOGICAL) {
+        uint64_t after = ebr + 1;       /* where the next EBR may be      */
+        if (e1[4] != 0) {
+            uint32_t rel = get32(e1 + 8);
+            if (rel == 0) {
+                set_state(t, PT_BAD_ENTRIES, "a logical partition covers its own boot record");
+                return;
+            }
             struct pt_entry *e = &t->logicals[t->logical_count++];
             memset(e, 0, sizeof *e);
             e->number = 5 + (uint32_t)(t->logical_count - 1);
-            e->start = ebr + get32(e1 + 8);
+            e->start = ebr + rel;
             e->sectors = get32(e1 + 12);
             e->mbr_type = e1[4];
             e->logical = true;
             e->active = e1[0] == 0x80;
+            after = e->start + e->sectors;
         }
-        if (!is_extended(e2[4]) || next == 0 || next >= ext_size || ext_start + next <= ebr)
+        uint64_t next = get32(e2 + 8);
+        if (!is_extended(e2[4]) || next == 0)
+            return;                     /* the end of the chain           */
+        if (next >= ext_size || ext_start + next < after) {
+            set_state(t, PT_BAD_ENTRIES, "the chain of logical partitions is broken");
             return;
+        }
+        if (n + 1 == MAX_LOGICAL) {    /* EBRs read; logicals <= that   */
+            set_state(t, PT_UNSUPPORTED,
+                      "the chain of logical partitions is longer than Kovalen follows (24)");
+            return;
+        }
         ebr = ext_start + next;
     }
 }
 
-/* The primary entries of t->mbr (and the logicals kept aside) into e[]. */
+/* The primary entries of t->mbr (and the logicals kept aside) into e[]. An
+ * MBR has at most one extended partition: the logicals belong to the
+ * first (ptable_read follows only its chain, and reports a second). */
 static void parse_mbr(struct ptable *t)
 {
     t->count = 0;
+    bool container = false;
     for (int slot = 0; slot < 4; slot++) {
         const uint8_t *p = t->mbr + MBR_ENTRIES + slot * 16;
         if (p[4] == 0)
@@ -430,9 +510,10 @@ static void parse_mbr(struct ptable *t)
         e.active = p[0] == 0x80;
         e.extended = is_extended(p[4]);
         add_entry(t, &e);
-        if (e.extended)
+        if (e.extended && !container)
             for (size_t i = 0; i < t->logical_count; i++)
                 add_entry(t, &t->logicals[i]);
+        container = container || e.extended;
     }
 }
 
@@ -477,10 +558,63 @@ struct gpt_header {
     uint8_t  disk_guid[16];
 };
 
-/* Read and check the header at `lba` and its entry array. On success the
- * array is returned in *entries (kmalloc'ed). */
-static bool read_gpt_copy(struct block_device *disk, uint64_t lba, struct gpt_header *h,
-                          uint8_t **entries)
+/* Sectors of a header's entry array (its size is checked before: at most
+ * GPT_MAX_ARRAY bytes). */
+static uint64_t gpt_array_sectors(const struct gpt_header *h)
+{
+    uint64_t bytes = (uint64_t)h->entry_count * h->entry_size;
+    return (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+}
+
+/*
+ * Is the layout a header describes the one the UEFI specification sets
+ * (5.3.2, "GPT Header")? Both copies and their arrays lie outside the
+ * usable space and never on each other:
+ *
+ *   1 main header | main array | first_usable .. last_usable | backup array | backup header
+ *
+ * The main header is at LBA 1 and names the backup at alternate_lba (not
+ * itself, inside the disk, after the usable space); its array starts at 2
+ * or later and ends before first_usable. The backup header names LBA 1
+ * back; its array lies after last_usable and ends before the header. Both
+ * leave room before first_usable for the main header and an array (a
+ * backup must describe a table its main copy could be rebuilt from).
+ * The backup need not be at the disk's very end: an image written to a
+ * bigger disk keeps it where the image ended (read_gpt, backup_moved).
+ * Nor need it be on the disk at all: an image written to a SMALLER disk
+ * names a backup past the end, and its usable space may run past the end
+ * too. Such a main copy is still read (read_gpt, backup_past_end: read
+ * only; partitions past the end are marked bad by check_entries), as
+ * Linux only warns about a misplaced alternate header - losing a good
+ * table is worse than a read-only view of it. Its usable space must still
+ * start on the disk.
+ * Every comparison is written so that nothing can overflow.
+ */
+static bool gpt_layout_ok(const struct gpt_header *h, bool primary, uint64_t disk_sectors)
+{
+    uint64_t array = gpt_array_sectors(h);
+    if (h->first_usable > h->last_usable || h->first_usable >= disk_sectors ||
+        h->first_usable < 2 + array)
+        return false;
+    if (primary) {
+        bool truncated = h->alternate_lba >= disk_sectors;
+        if (!truncated && h->last_usable >= disk_sectors)
+            return false;
+        return h->my_lba == 1 && h->alternate_lba != 1 && h->alternate_lba > h->last_usable &&
+               h->entries_lba >= 2 && h->entries_lba <= h->first_usable - array;
+    }
+    /* The backup: my_lba > last_usable >= first_usable > array, so
+     * my_lba - array cannot wrap. */
+    return h->last_usable < disk_sectors && h->alternate_lba == 1 &&
+           h->my_lba > h->last_usable && h->entries_lba > h->last_usable &&
+           h->entries_lba <= h->my_lba - array;
+}
+
+/* Read and check the header at `lba` (the main copy at 1 if `primary`,
+ * else a backup) and its entry array. On success the array is returned in
+ * *entries (kmalloc'ed). */
+static bool read_gpt_copy(struct block_device *disk, uint64_t lba, bool primary,
+                          struct gpt_header *h, uint8_t **entries)
 {
     *entries = NULL;
     uint8_t *s = kmalloc(SECTOR_SIZE);
@@ -506,16 +640,17 @@ static bool read_gpt_copy(struct block_device *disk, uint64_t lba, struct gpt_he
         h->entry_count = get32(s + 80);
         h->entry_size = get32(s + 84);
         h->entries_crc = get32(s + 88);
-        ok = h->my_lba == lba && h->first_usable <= h->last_usable &&
-             h->last_usable < disk->sectors && h->entry_size >= 128 &&
-             h->entry_size <= 4096 && h->entry_size % 8 == 0 && h->entry_count > 0 &&
-             (uint64_t)h->entry_count * h->entry_size <= GPT_MAX_ARRAY;
+        /* The array's size first: gpt_layout_ok counts its sectors. */
+        ok = h->my_lba == lba && h->entry_size >= 128 && h->entry_size <= 4096 &&
+             h->entry_size % 8 == 0 && h->entry_count > 0 &&
+             (uint64_t)h->entry_count * h->entry_size <= GPT_MAX_ARRAY &&
+             gpt_layout_ok(h, primary, disk->sectors);
     }
     kfree(s);
     if (!ok)
         return false;
     uint64_t bytes = (uint64_t)h->entry_count * h->entry_size;
-    uint64_t sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    uint64_t sectors = gpt_array_sectors(h);
     if (h->entries_lba >= disk->sectors || sectors > disk->sectors - h->entries_lba)
         return false;
     uint8_t *array = kmalloc(sectors * SECTOR_SIZE);
@@ -530,15 +665,31 @@ static bool read_gpt_copy(struct block_device *disk, uint64_t lba, struct gpt_he
     return true;
 }
 
+/* Do two good copies describe the same table? The backup was read where
+ * the main header points (so its my_lba is the main's alternate_lba) and
+ * points back at 1 (gpt_layout_ok). Everything else must agree too: the
+ * disk GUID, the usable space, the array's shape and its contents (the
+ * CRCs first, then the bytes: two arrays with equal CRCs can differ). */
+static bool gpt_copies_agree(const struct gpt_header *m, const uint8_t *main_e,
+                             const struct gpt_header *b, const uint8_t *backup_e)
+{
+    return b->my_lba == m->alternate_lba && b->alternate_lba == m->my_lba &&
+           b->entry_count == m->entry_count && b->entry_size == m->entry_size &&
+           b->first_usable == m->first_usable && b->last_usable == m->last_usable &&
+           memcmp(b->disk_guid, m->disk_guid, 16) == 0 && b->entries_crc == m->entries_crc &&
+           memcmp(main_e, backup_e, (size_t)m->entry_count * m->entry_size) == 0;
+}
+
 static void read_gpt(struct block_device *disk, struct ptable *t)
 {
     struct gpt_header main_h, backup_h;
     uint8_t *main_e = NULL, *backup_e = NULL;
-    bool main_ok = read_gpt_copy(disk, 1, &main_h, &main_e);
+    bool main_ok = read_gpt_copy(disk, 1, true, &main_h, &main_e);
+    /* The backup where the main copy says; with no good main copy, where
+     * it belongs (the disk's last sector). */
     uint64_t backup_lba = main_ok ? main_h.alternate_lba : disk->sectors - 1;
-    bool backup_ok = read_gpt_copy(disk, backup_lba, &backup_h, &backup_e);
-    if (!backup_ok && main_ok && backup_lba != disk->sectors - 1)
-        backup_ok = false;              /* (where it should be: checked below) */
+    bool past_end = main_ok && backup_lba >= disk->sectors;
+    bool backup_ok = !past_end && read_gpt_copy(disk, backup_lba, false, &backup_h, &backup_e);
 
     const struct gpt_header *use = main_ok ? &main_h : backup_ok ? &backup_h : NULL;
     if (use == NULL) {
@@ -547,6 +698,7 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
         kfree(backup_e);
         return;
     }
+    bool agree = main_ok && backup_ok && gpt_copies_agree(&main_h, main_e, &backup_h, backup_e);
     t->first_usable = use->first_usable;
     t->last_usable = use->last_usable;
     t->entry_count = use->entry_count;
@@ -560,14 +712,19 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
 
     if (!main_ok) {
         set_state(t, PT_PRIMARY_BAD, "the main copy of the GPT is damaged; the backup is used");
+    } else if (past_end) {
+        /* An image written to a smaller disk (gpt_layout_ok): readable,
+         * never written (ptable_editable, ptable_writable). The usable
+         * space is cut at the disk's end, so free space is never shown
+         * past it; partitions past it are bad (check_entries). */
+        set_state(t, PT_BACKUP_BAD, "the GPT's backup lies past the end of the disk (a "
+                                    "truncated image?)");
+        t->backup_past_end = true;
+        if (t->last_usable >= disk->sectors)
+            t->last_usable = disk->sectors - 1;
     } else if (!backup_ok) {
         set_state(t, PT_BACKUP_BAD, "the backup copy of the GPT is missing or damaged");
-    } else if (backup_h.entry_count != main_h.entry_count ||
-               backup_h.entry_size != main_h.entry_size ||
-               backup_h.first_usable != main_h.first_usable ||
-               backup_h.last_usable != main_h.last_usable ||
-               memcmp(backup_h.disk_guid, main_h.disk_guid, 16) != 0 ||
-               backup_h.entries_crc != main_h.entries_crc) {
+    } else if (!agree) {
         set_state(t, PT_BACKUP_BAD, "the two copies of the GPT differ");
     } else if (backup_lba != disk->sectors - 1) {
         set_state(t, PT_BACKUP_BAD, "the GPT's backup is not at the end of the disk (an "
@@ -577,14 +734,12 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
          * backup is at the end of the image. Like `sgdisk -e`, the table
          * may then be changed: the space up to the disk's end becomes
          * usable, and ptable_write puts the backup at the end (the old
-         * one is left where it is, no longer pointed at). */
-        if (backup_lba < disk->sectors - 1 && main_h.last_usable < backup_lba) {
-            uint64_t bytes = (uint64_t)t->entry_count * t->entry_size;
-            uint64_t last = disk->sectors - 2 - (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
-            t->backup_moved = true;
-            if (last > t->last_usable)
-                t->last_usable = last;
-        }
+         * one is left where it is, no longer pointed at). gpt_layout_ok
+         * put the backup inside the disk and after the usable space. */
+        uint64_t last = disk->sectors - 2 - gpt_array_sectors(&main_h);
+        t->backup_moved = true;
+        if (last > t->last_usable)
+            t->last_usable = last;
     }
     /* A hybrid MBR (more entries next to the 0xEE one) describes some
      * partitions twice; rewriting it would break the other system's
@@ -640,10 +795,17 @@ int ptable_read(struct block_device *disk, struct ptable *t)
         uint8_t *sector = kmalloc(SECTOR_SIZE);
         if (sector == NULL)
             return -ENOMEM;
+        bool followed = false;
         for (int slot = 0; slot < 4; slot++) {
             const uint8_t *p = t->mbr + MBR_ENTRIES + slot * 16;
-            if (is_extended(p[4]))
-                read_logicals(disk, t, get32(p + 8), get32(p + 12), sector);
+            if (!is_extended(p[4]))
+                continue;
+            if (followed) {
+                set_state(t, PT_UNSUPPORTED, "more than one extended partition");
+                continue;
+            }
+            read_logicals(disk, t, get32(p + 8), get32(p + 12), sector);
+            followed = true;
         }
         kfree(sector);
         parse_mbr(t);
@@ -1133,10 +1295,34 @@ static int write_gpt_table(struct block_device *disk, struct ptable *t, char *wh
     return err;
 }
 
+/*
+ * May `t` be written? An editable table (a new one, or one read healthy:
+ * ptable_editable), or the repair of a GPT one copy of which failed its
+ * checks (DISK_OP_REPAIR_TABLE, diskman.c): then the copy in `t` is the
+ * good one - read_gpt keeps only a copy that passed every check - and
+ * writing it puts both copies back. Never a table read damaged (no good
+ * copy: nothing to write), with bad entries (writing them would make
+ * them official), with a hybrid MBR (the rewrite would drop the other
+ * system's entries), of a truncated image (backup_past_end: a backup
+ * written inside the disk would describe partitions that don't fit) or
+ * of another kind.
+ */
+static bool ptable_writable(const struct ptable *t)
+{
+    if (ptable_editable(t))
+        return true;
+    return t->kind == PT_GPT && t->gpt_entries != NULL && !t->backup_past_end &&
+           (t->state == PT_PRIMARY_BAD || t->state == PT_BACKUP_BAD) && gpt_otherwise_clean(t);
+}
+
 int ptable_write(struct block_device *disk, struct ptable *t, char *what, size_t size)
 {
     if (disk->parent != NULL || (t->kind != PT_MBR && t->kind != PT_GPT))
         return -EINVAL;
+    if (!ptable_writable(t)) {
+        say(what, size, "The partition table is damaged or not supported; nothing written.");
+        return -EINVAL;
+    }
     if (t->disk_sectors != disk->sectors) {
         say(what, size, "The disk changed size; nothing written.");
         return -ESTALE;
