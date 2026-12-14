@@ -31,6 +31,7 @@
  * faults it in again. Only a page that turned out dirty needs writing
  * first; reclaiming for RAM skips those (it must not wait for a disk).
  */
+#include <limits.h>
 #include "mm/page_cache.h"
 #include "mm/user_memory.h"
 #include "mm/pmm.h"
@@ -89,7 +90,10 @@ struct page_cache {
 static struct mutex registry_lock = MUTEX_INIT(registry_lock, "page caches");
 static struct list_node registry[REGISTRY_BUCKETS];
 static bool registry_ready;
-static size_t cache_count;                  /* under registry_lock */
+/* Changed under registry_lock, always with an atomic add: page_cache_find
+ * peeks at it without the lock (C11: a plain write racing an atomic read
+ * is undefined, so every write is atomic too; G1). */
+static size_t cache_count;
 static struct list_node idle_list = LIST_INIT(idle_list);   /* oldest first */
 static size_t idle_count;                   /* under registry_lock */
 static size_t idle_budget_override;         /* pages; 0 = the default   */
@@ -142,7 +146,7 @@ static void take_locked(struct page_cache *pc)
 static void unregister_locked(struct page_cache *pc)
 {
     list_remove(&pc->registry_node);
-    cache_count--;
+    __atomic_sub_fetch(&cache_count, 1, __ATOMIC_RELAXED);
     if (pc->idle) {
         list_remove(&pc->idle_node);
         pc->idle = false;
@@ -530,7 +534,7 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
         take_locked(pc);
     } else {
         list_push_back(registry_bucket(fresh->fs, fresh->id), &fresh->registry_node);
-        cache_count++;
+        __atomic_add_fetch(&cache_count, 1, __ATOMIC_RELAXED);
     }
     mutex_unlock(&registry_lock);
     if (pc != NULL) {
@@ -640,15 +644,31 @@ size_t page_cache_drop_idle(struct filesystem *fs,
 
 long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_t size)
 {
+    KASSERT(buffer != NULL || size == 0);
     mutex_lock(&pc->lock);
+    /* Bounds first, by subtraction, so nothing below can wrap around or
+     * overflow `done` (G1, from an outside review): nothing at or past
+     * the end; never past the end of the file; never more than a long
+     * can count. */
+    if (offset >= pc->size) {
+        mutex_unlock(&pc->lock);
+        return 0;
+    }
+    if (size > pc->size - offset)
+        size = (size_t)(pc->size - offset);
+    if (size > (size_t)LONG_MAX)
+        size = (size_t)LONG_MAX;
     long done = 0;
     int err = 0;
+    /* The lock is held throughout (fills read under it; a truncation
+     * needs it), so the size can't change; the second check stays as a
+     * guard, and offset + done <= offset + size <= the size can't wrap. */
     while ((size_t)done < size && offset + (uint64_t)done < pc->size) {
         uint64_t at = offset + (uint64_t)done;
         uint64_t index = at / PAGE_SIZE;
         if (page_find(pc, index) == NULL) {
-            uint64_t end = size < pc->size - offset ? offset + size : pc->size;
-            err = fill_run(pc, index, (end - 1) / PAGE_SIZE);
+            /* offset + size <= pc->size (above): no wrap. */
+            err = fill_run(pc, index, (offset + size - 1) / PAGE_SIZE);
             if (err < 0)
                 break;
         }

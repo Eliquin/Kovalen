@@ -457,6 +457,137 @@ KTEST(the_page_cache_is_shared_by_every_open_of_a_file)
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
 }
 
+/*
+ * page_cache_read at the edges (G1, from an outside review): offsets at
+ * and past the end, near 2^64, sizes up to SIZE_MAX - never a wrap, never
+ * a byte past the file, every byte right.
+ */
+KTEST(page_cache_reads_are_bounded_at_every_edge)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    const uint64_t size = (uint64_t)CACHE_PAGES * PAGE_SIZE;
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    struct page_cache *pc = NULL;
+    KCHECK_EQ(page_cache_get(f, &pc), 0);
+    uint8_t *buffer = kmalloc(size + 64);
+    KCHECK(buffer != NULL);
+    long at_end = page_cache_read(pc, size, buffer, 10);
+    long past_end = page_cache_read(pc, size + 1, buffer, 10);
+    long near_top = page_cache_read(pc, UINT64_MAX - 5, buffer, 100);
+    long at_top = page_cache_read(pc, UINT64_MAX, buffer, SIZE_MAX);
+    long nothing = page_cache_read(pc, 0, buffer, 0);
+    memset(buffer, 0xEE, size + 64);
+    long last = page_cache_read(pc, size - 1, buffer, SIZE_MAX);
+    bool last_right = buffer[0] == cache_pattern(size - 1) && buffer[1] == 0xEE;
+    memset(buffer, 0xEE, size + 64);
+    long whole = page_cache_read(pc, 0, buffer, SIZE_MAX);
+    bool whole_right = buffer[size] == 0xEE;
+    for (uint64_t i = 0; i < size && whole_right; i++)
+        whole_right = buffer[i] == cache_pattern(i);
+    long middle = page_cache_read(pc, PAGE_SIZE - 3, buffer, 2 * PAGE_SIZE);
+    bool middle_right = buffer[0] == cache_pattern(PAGE_SIZE - 3) &&
+                        buffer[2 * PAGE_SIZE - 1] == cache_pattern(3 * PAGE_SIZE - 4);
+    kfree(buffer);
+    page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(at_end, 0);
+    KCHECK_EQ(past_end, 0);
+    KCHECK_EQ(near_top, 0);
+    KCHECK_EQ(at_top, 0);
+    KCHECK_EQ(nothing, 0);
+    KCHECK_EQ(last, 1);
+    KCHECK(last_right);
+    KCHECK_EQ(whole, (long)size);
+    KCHECK(whole_right);
+    KCHECK_EQ(middle, (long)(2 * PAGE_SIZE));
+    KCHECK(middle_right);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/*
+ * Four threads open one file, find or make its cache, read a page at a
+ * place of their own, check every byte, and let go - 300 times each, so
+ * caches are made, found, kept idle and taken back while the others do
+ * the same (the registry's lock and counters, G1). Everything comes back.
+ */
+struct cache_race {
+    int bad;                    /* reads that were wrong (atomic)  */
+    int errors;                 /* calls that failed (atomic)      */
+};
+
+static int cache_race_thread(void *argument)
+{
+    struct cache_race *race = argument;
+    uint8_t *page = kmalloc(PAGE_SIZE);
+    if (page == NULL) {
+        __atomic_add_fetch(&race->errors, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    /* Each thread its own sequence of places in the file. */
+    uint64_t seed = (uint64_t)(uintptr_t)thread_current() * 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 300; i++) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        uint64_t offset = (seed >> 20) % ((uint64_t)CACHE_PAGES * PAGE_SIZE);
+        struct vfs_file *f;
+        if (vfs_open(CACHE_FILE, FILE_READ, &f) < 0) {
+            __atomic_add_fetch(&race->errors, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        struct page_cache *pc = (i & 1) ? page_cache_find(f) : NULL;
+        if (pc == NULL && page_cache_get(f, &pc) < 0)
+            pc = NULL;
+        if (pc == NULL) {
+            __atomic_add_fetch(&race->errors, 1, __ATOMIC_RELAXED);
+        } else {
+            long n = page_cache_read(pc, offset, page, PAGE_SIZE);
+            long want = (long)((uint64_t)CACHE_PAGES * PAGE_SIZE - offset);
+            if (want > (long)PAGE_SIZE)
+                want = (long)PAGE_SIZE;
+            bool right = n == want;
+            for (long k = 0; k < n && right; k++)
+                right = page[k] == cache_pattern(offset + (uint64_t)k);
+            if (!right)
+                __atomic_add_fetch(&race->bad, 1, __ATOMIC_RELAXED);
+            page_cache_put(pc);
+        }
+        vfs_close(f);
+    }
+    kfree(page);
+    return 0;
+}
+
+KTEST(page_caches_made_found_and_dropped_from_four_threads_stay_right)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    size_t caches = page_cache_count();
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    vfs_close(f);
+    struct cache_race race = { 0, 0 };
+    struct thread *threads[4];
+    for (int i = 0; i < 4; i++)
+        threads[i] = thread_create("cache race", cache_race_thread, &race);
+    for (int i = 0; i < 4; i++) {
+        KCHECK(threads[i] != NULL);
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+    }
+    page_cache_drop_idle(NULL, NULL, NULL);
+    vfs_unlink(CACHE_FILE);
+    KCHECK_EQ(race.bad, 0);
+    KCHECK_EQ(race.errors, 0);
+    KCHECK_EQ(page_cache_count(), caches);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
 /* When RAM runs short, clean cache pages are given back for programs'
  * pages - and the file reads right again afterwards. A file never keeps
  * more than its limit. */

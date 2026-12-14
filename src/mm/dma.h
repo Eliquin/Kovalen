@@ -41,6 +41,11 @@
 /* An address as a device sees it. */
 typedef uint64_t dma_addr_t;
 
+/* The largest buffer or mapping these functions serve; anything larger
+ * is refused (NULL / -EINVAL) before any arithmetic on its size. Drivers
+ * ask for a few hundred KiB at most. */
+#define DMA_MAX_BYTES ((size_t)64 << 20)
+
 /* dma_alloc_coherent flags */
 #define DMA_32BIT       1u      /* the device only does 32-bit addresses */
 

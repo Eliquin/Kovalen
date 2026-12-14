@@ -1011,10 +1011,12 @@ fuzz: fuzz-net
 # tests, with "selftest kbench"; results in build/bench/NAME.txt.
 #   make bench KBENCH=mm BENCH_NAME=before
 #   make bench KBENCH=mm BENCH_NAME=after
-#   tools/bench_compare.py build/bench/before.txt build/bench/after.txt
+#   tools/bench_compare.py build/bench/before build/bench/after
 # KBENCH picks suites by name (as KTEST does tests; empty: all),
-# BENCH_REPEAT runs them N times over, BENCH_SMP / BENCH_MEM change the
-# machine (default 4 processors, 1 GiB). BENCH_NAME defaults to the
+# BENCH_REPEAT runs them N times over in one boot, BENCH_BOOTS boots the
+# machine N times (default 3: the noise between boots is the larger),
+# BENCH_SMP / BENCH_MEM change the machine (default 4 processors, 1 GiB).
+# Results: build/bench/NAME/boot-N.txt. BENCH_NAME defaults to the
 # commit and the suites.
 KBENCH ?=
 BENCH_REPEAT ?= 1

@@ -10,22 +10,25 @@ better, worse, or no different, and whether a change is needed at all.
 ## Running
 
 ```bash
-make bench KBENCH=mm BENCH_NAME=before      # suites whose name has "mm"
+make build/kovalen-bench.iso KBENCH=mm && cp build/kovalen-bench.iso /tmp/before.iso
 # ... change the code ...
-make bench KBENCH=mm BENCH_NAME=after
-tools/bench_compare.py build/bench/before.txt build/bench/after.txt
+make build/kovalen-bench.iso KBENCH=mm && cp build/kovalen-bench.iso /tmp/after.iso
+tools/bench_ab.sh /tmp/before.iso /tmp/after.iso before after    # 5 boots each, alternated
+tools/bench_compare.py build/bench/before build/bench/after
 ```
+
+`make bench KBENCH=mm BENCH_NAME=x` measures one kernel alone (3 boots),
+for a look at the numbers; a before/after verdict needs `bench_ab.sh`.
 
 - `KBENCH` picks suites by name, like `KTEST` picks tests (empty: all;
   `KBENCH=mm,net`: either).
-- `BENCH_REPEAT=N` runs them N times in one boot; separate boots (several
-  `make bench` with different names) also catch boot-to-boot noise, and
-  `bench_compare.py --old a.txt b.txt --new c.txt d.txt` combines them.
+- `BENCH_BOOTS=N` (default 3) boots N times; `BENCH_REPEAT=N` runs the
+  suites N times within each boot.
 - The machine is fixed: QEMU with 4 processors and 1 GiB (`BENCH_SMP`,
   `BENCH_MEM` change it). Each result file starts with what it was
   measured on; the compare tool warns when two files differ there.
 - `BENCH_NAME` defaults to the commit (with `-dirty`) and the suites.
-- Results go to `build/bench/NAME.txt`. They are not committed (build
+- Results go to `build/bench/NAME/boot-N.txt`. They are not committed (build
   output); numbers that matter are quoted in the commit message and in
   PLAN.md, with the files' headers.
 
@@ -35,14 +38,28 @@ Each result is one line (`src/test/kbench.h` has the details):
 
 | Kind | Line | Judged on |
 |---|---|---|
-| time per operation | `KBENCH mm.pmm/alloc_free_page ns_per_op median=… p10=… p90=… min=…` | the median; noise = half the p10-p90 spread |
+| time per operation | `KBENCH mm.pmm/alloc_free_page ns_per_op median=… p10=… p90=… min=…` | the minimum (interference only adds time) |
 | latency of single operations | `KBENCH mm.pmm/run_256_search_fragmented ns latency p50=… p99=… p999=… max=…` | p50 and p99 (max shown) |
-| throughput of several threads | `KBENCH mm.parallel/kmalloc_64_4_threads ops_per_s median=… min=… max=…` | the median; noise = half of max - min |
+| throughput of several threads | `KBENCH mm.parallel/kmalloc_64_4_threads ops_per_s median=… min=… max=…` | the best round |
 | a plain value | `KBENCH suite/label unit value=…` | not judged; the change is shown |
 
-`bench_compare.py` calls a change **better** or **worse** only when it is
-larger than the noise of both sides (and never below 3 %, `--floor`);
-otherwise **same**. `--fail-on-worse` makes it exit 1, for scripts.
+`bench_compare.py` calls a change **better** or **worse** only when every
+boot of one side beat every boot of the other *and* the medians differ by
+more than 5 % (`--floor`); otherwise **same**. Each line shows both
+sides' ranges. `--fail-on-worse` makes it exit 1, for scripts.
+
+**Why several boots, and why the minimum.** Measured in December 2026
+(QEMU without KVM on a shared host): two boots of the *same* kernel
+differed by up to 54 % in a median, while the minimum stayed mostly
+within 6 %. And the host drifts over minutes: three boots of a kernel
+run after three boots of the *same* kernel came out up to 18 % faster,
+every boot of one set beating every boot of the other. Hence
+`bench_ab.sh`: the two kernels' boots alternate (A, B, A, B...), five
+each, so drift weighs on both sides alike; with five a side, chance alone
+separates the two sides completely less than 1 % of the time. Before
+trusting the verdicts on a new machine, compare a kernel with itself
+(`bench_ab.sh x.iso x.iso a b`, then `bench_compare.py --aa`): every
+result should come out "same".
 
 **QEMU is not the Legion.** Without KVM, QEMU emulates every instruction:
 absolute numbers are many times slower than the real processor, and

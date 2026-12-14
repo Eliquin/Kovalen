@@ -40,6 +40,18 @@ static struct list_node records = LIST_INIT(records);
 static struct spinlock records_lock = SPINLOCK_INIT("dma records");
 static struct dma_stats stats;
 
+/*
+ * The largest buffer or mapping served (DMA_MAX_BYTES, dma.h). Checked
+ * before any arithmetic, so rounding up to pages can't wrap around: a
+ * size near SIZE_MAX would otherwise round to a few pages - refused only
+ * because that happened to round to 0 (G1, from an outside review).
+ */
+static bool size_ok(size_t bytes)
+{
+    return bytes != 0 && bytes <= DMA_MAX_BYTES;
+}
+
+/* Whole pages for `bytes` (size_ok already). */
 static size_t pages_for(size_t bytes)
 {
     return (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -61,12 +73,13 @@ static void count_failure(void)
 void *dma_alloc_coherent(const struct pci_device *dev, size_t bytes, unsigned flags,
                          dma_addr_t *device_address)
 {
+    KASSERT(device_address != NULL);
     *device_address = 0;
-    size_t pages = pages_for(bytes);
-    if (bytes == 0 || pages == 0 || (flags & ~DMA_32BIT) != 0) {
+    if (!size_ok(bytes) || (flags & ~DMA_32BIT) != 0) {
         count_failure();
         return NULL;
     }
+    size_t pages = pages_for(bytes);
     struct record *r = kzalloc(sizeof *r);
     phys_addr_t phys = pages == 1 ? pmm_alloc_page() : pmm_alloc_pages(pages);
     if (r == NULL || phys == PHYS_NULL)
@@ -136,9 +149,10 @@ void dma_free_coherent(void *virt, size_t bytes)
 int dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
                  unsigned direction, dma_addr_t *device_address)
 {
+    KASSERT(device_address != NULL);
     *device_address = 0;
-    if (bytes == 0 || direction == 0 || (direction & ~DMA_BIDIRECTIONAL) != 0 ||
-        phys == PHYS_NULL || phys + bytes < phys || phys + bytes > (1ull << 52)) {
+    if (!size_ok(bytes) || direction == 0 || (direction & ~DMA_BIDIRECTIONAL) != 0 ||
+        phys == PHYS_NULL || phys > (1ull << 52) - bytes) {
         count_failure();
         return -EINVAL;
     }

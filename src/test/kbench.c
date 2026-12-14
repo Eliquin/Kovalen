@@ -12,8 +12,9 @@
  *
  * Why the median: an interrupt or another CPU's TLB shootdown lands in a
  * sample now and then and makes it slow. The median ignores a few of
- * those; p90 shows how often they come. bench_compare.py uses the
- * p10-p90 spread as the noise of a measurement.
+ * those; p90 shows how often they come. The minimum is printed too:
+ * bench_compare.py judges on it, because interference only ever adds
+ * time (docs/BENCHMARKS.md, "Why several boots, and why the minimum").
  *
  * Everything a benchmark needs from the outside world (the runner's
  * buffers, the threads of kbench_parallel) is allocated before its suite

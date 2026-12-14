@@ -72,7 +72,13 @@ KTEST(dma_refuses_bad_requests)
     a = 1;
     KCHECK(dma_alloc_coherent(NULL, 4096, 0x80, &a) == NULL);      /* unknown flag */
     KCHECK_EQ(a, 0);
-    KCHECK(dma_alloc_coherent(NULL, (size_t)1 << 62, 0, &a) == NULL); /* no such memory */
+    KCHECK(dma_alloc_coherent(NULL, (size_t)1 << 62, 0, &a) == NULL); /* too large */
+    /* Sizes whose rounding up to pages would wrap around, and the cap. */
+    a = 1;
+    KCHECK(dma_alloc_coherent(NULL, SIZE_MAX, 0, &a) == NULL);
+    KCHECK_EQ(a, 0);
+    KCHECK(dma_alloc_coherent(NULL, SIZE_MAX - PAGE_SIZE + 2, 0, &a) == NULL);
+    KCHECK(dma_alloc_coherent(NULL, DMA_MAX_BYTES + 1, 0, &a) == NULL);
 
     phys_addr_t page = pmm_alloc_page();
     KCHECK(page != PHYS_NULL);
@@ -81,8 +87,11 @@ KTEST(dma_refuses_bad_requests)
     KCHECK_EQ(dma_map_phys(NULL, page, 16, 8, &a), -EINVAL);
     KCHECK_EQ(dma_map_phys(NULL, PHYS_NULL, 16, DMA_TO_DEVICE, &a), -EINVAL);
     KCHECK_EQ(dma_map_phys(NULL, ~0ull - 8, 16, DMA_TO_DEVICE, &a), -EINVAL);
+    KCHECK_EQ(dma_map_phys(NULL, page, SIZE_MAX, DMA_TO_DEVICE, &a), -EINVAL);
+    KCHECK_EQ(dma_map_phys(NULL, page, DMA_MAX_BYTES + 1, DMA_TO_DEVICE, &a), -EINVAL);
+    KCHECK_EQ(dma_map_phys(NULL, (1ull << 52) - 8, 16, DMA_TO_DEVICE, &a), -EINVAL);
     dma_get_stats(&after);
-    KCHECK_EQ(after.failures, before.failures + 8);
+    KCHECK_EQ(after.failures, before.failures + 14);
     KCHECK_EQ(after.buffers, before.buffers);
     pmm_free_page(page);
 }
