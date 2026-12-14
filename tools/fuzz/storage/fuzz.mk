@@ -1,9 +1,10 @@
 # tools/fuzz/storage/fuzz.mk - host-side fuzzing of everything that reads
 # disks and devices (included by the GNUmakefile).
 #
-# The real kernel sources (file systems, partition tables, USB descriptor,
-# HID and SCSI parsers, the ELF loader, the ACPI table walkers, the
-# SMBIOS parser and the shell's line editor) are compiled for the host with
+# The real kernel sources (file systems, partition tables, encrypted
+# volume headers, USB descriptor, HID and SCSI parsers, the ELF loader,
+# the ACPI table walkers, the SMBIOS parser and the shell's line editor)
+# are compiled for the host with
 # AddressSanitizer and UndefinedBehaviorSanitizer, and linked with
 # shim.c (the few kernel services they call) and tools/fuzz/driver.c (a
 # small coverage-guided mutation fuzzer; libFuzzer is not needed).
@@ -39,7 +40,7 @@ FUZZ_COV     := $(if $(findstring clang,$(shell $(FUZZ_CC) --version 2>/dev/null
 FUZZ_HAVE    := $(shell printf 'int main(void){return 0;}' | \
                   $(FUZZ_CC) $(FUZZ_SAN) -x c - -o /dev/null 2>/dev/null && echo yes)
 
-FUZZ_TARGETS := fat exfat ntfs ext4 ptable hid usb elf acpi line_edit smbios
+FUZZ_TARGETS := fat exfat ntfs ext4 ptable crypt hid usb elf acpi line_edit smbios
 
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c
@@ -47,6 +48,7 @@ FUZZ_SRCS_ntfs   := fs/ntfs.c lib/unicode.c lib/time.c lib/format.c
 FUZZ_SRCS_ext4   := fs/ext4.c fs/ext4_journal.c fs/ext4_alloc.c fs/ext4_write.c fs/ext4_htree.c fs/ext4_grow.c \
                     fs/ext4_mkfs.c fs/ext4_fsck.c lib/crc32.c lib/format.c
 FUZZ_SRCS_ptable := block/ptable.c block/partition.c block/bootdisk.c lib/unicode.c lib/format.c lib/crc32.c
+FUZZ_SRCS_crypt  := block/crypt.c lib/sha256.c
 FUZZ_SRCS_hid    := drivers/usb/hid.c
 FUZZ_SRCS_usb    := lib/format.c
 FUZZ_SRCS_elf    := proc/elf.c
@@ -58,6 +60,7 @@ FUZZ_HARNESS_exfat  := fuzz_fs.c
 FUZZ_HARNESS_ntfs   := fuzz_fs.c
 FUZZ_HARNESS_ext4   := fuzz_fs.c
 FUZZ_HARNESS_ptable := fuzz_ptable.c
+FUZZ_HARNESS_crypt  := fuzz_crypt.c
 FUZZ_HARNESS_hid    := fuzz_hid.c
 FUZZ_HARNESS_usb    := fuzz_usb.c
 FUZZ_HARNESS_elf    := fuzz_elf.c
@@ -75,6 +78,7 @@ FUZZ_MAXLEN_exfat  := 262144
 FUZZ_MAXLEN_ntfs   := 262144
 FUZZ_MAXLEN_ext4   := 262144
 FUZZ_MAXLEN_ptable := 131072
+FUZZ_MAXLEN_crypt  := 8193
 FUZZ_MAXLEN_hid    := 4096
 FUZZ_MAXLEN_usb    := 65536
 FUZZ_MAXLEN_elf    := 65536

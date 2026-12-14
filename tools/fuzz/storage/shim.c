@@ -290,8 +290,9 @@ void block_put_user(struct block_device *dev)
 
 /* The fuzzed disk is never mounted elsewhere: in use only while the code
  * under test holds it (a mount that forgot block_put_user shows up here
- * as "in use" for format and resize, and in the harness's final check). */
-bool block_in_use(struct block_device *dev)
+ * as "in use" for format and resize, and in the harness's final check).
+ * Weak: a harness with devices of its own (fuzz_crypt.c) says which. */
+__attribute__((weak)) bool block_in_use(struct block_device *dev)
 {
     (void)dev;
     return fuzz_block_users > 0;

@@ -5,14 +5,15 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,crypt,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32, FAT16, FAT12
 and exFAT volumes with long names, folders, fragmented and contiguous files; MBR
 tables with an extended chain and GPT tables with both copies; keyboard,
 mouse and combined HID descriptors; configuration descriptors of
-keyboards, mice and disks, with the SCSI replies of a real stick.
+keyboards, mice and disks, with the SCSI replies of a real stick;
+encrypted volume headers (block/crypt.c) with real key slots.
 
 FAT, exFAT, the tables, HID, USB and ELF seeds are written here byte by
 byte. NTFS needs mkntfs and ntfscp (package ntfs-3g), ext4 mke2fs and
@@ -1020,6 +1021,76 @@ def smbios_seeds(out):
     write(out, "seed-entry32", bytes([2, 0, 0]) + smbios_entry32(len(table), 0xF0000, 10))
 
 
+# ----------------------------------------------------- encrypted volumes --
+
+# The header of block/crypt.c, built the way crypt_create and
+# crypt_slot_set build it (the same KDF, wrapping and checks), so a
+# seed opens with its password and the fuzzer starts from headers that
+# pass every check. fuzz_crypt.c's input: a control byte (bit 0 / 1:
+# re-seal copy A / B after mutation, bits 2-3: the disk's size, bit 5:
+# open it with the password, bit 4: crypt_check too), then the two 4 KiB
+# copies. Most seeds go without bit 5 (the field checks only: thousands
+# of inputs a second); two with it (a PBKDF2 run per input that passes
+# them: the open, the repair of a torn copy, a slot change).
+CRYPT_FUZZ_PASSWORD = b"fuzz"
+CRYPT_MIN_ITER = 1000
+
+
+def crypt_slot(volume_id, index, kind, name, password, key, salt, iterations):
+    import hashlib
+    import hmac
+    tag = hashlib.sha256(salt + name).digest()[:16]
+    kek = hashlib.pbkdf2_hmac("sha256", password, salt, iterations, 32)
+    pad = hmac.new(kek, b"wrap 1", "sha256").digest() + hmac.new(kek, b"wrap 2", "sha256").digest()
+    mac_key = hmac.new(kek, b"check", "sha256").digest()
+    wrapped = bytes(a ^ b for a, b in zip(key, pad))
+    bound = volume_id + struct.pack("<III", index, kind, iterations) + tag + salt + wrapped
+    check = hmac.new(mac_key, bound, "sha256").digest()
+    kdf = b"pbkdf2-sha256".ljust(16, b"\0")
+    out = struct.pack("<II", kind, iterations) + kdf + tag + salt + wrapped + check + bytes(24)
+    assert len(out) == 192
+    return out
+
+
+def crypt_header(sequence, data_sectors, flags, slots, key, volume_id):
+    import hashlib
+    import hmac
+    key_check = hmac.new(key, b"Kovalen volume key" + volume_id, "sha256").digest()
+    h = bytearray(4096)
+    struct.pack_into("<8sIIQ24sIIQQ16s32sII", h, 0, b"KOVCRYPT", 1, 4096, sequence,
+                     b"aes-256-xts-plain64", 512, flags, 2048, data_sectors, volume_id,
+                     key_check, 16, 0)
+    for i, slot in enumerate(slots):
+        h[128 + i * 192:128 + (i + 1) * 192] = slot
+    h[4064:4096] = hashlib.sha256(bytes(h[:4064])).digest()
+    return bytes(h)
+
+
+def crypt_seeds(out):
+    key = bytes((i * 37 + 11) & 0xFF for i in range(64))
+    volume_id = bytes(range(16))
+    data = 8192                         # CRYPT_MIN_SECTORS - 2048: size 0 below
+    root = crypt_slot(volume_id, 0, 1, b"root", CRYPT_FUZZ_PASSWORD, key, bytes([1]) * 32,
+                      CRYPT_MIN_ITER)
+    alice = crypt_slot(volume_id, 1, 1, b"alice", b"other", key, bytes([2]) * 32, 1200)
+    recovery = crypt_slot(volume_id, 2, 2, b"\x01recovery", b"A" * 32, key, bytes([3]) * 32,
+                          CRYPT_MIN_ITER)
+    one = crypt_header(1, data, 0, [root], key, volume_id)
+    ready = crypt_header(4, data, 1, [root, alice, recovery], key, volume_id)
+    older = crypt_header(3, data, 1, [root, alice], key, volume_id)
+    seeds = {
+        "new": bytes([0]) + one + one,
+        "ready": bytes([3 | 16]) + ready + ready,
+        "torn": bytes([0]) + ready + older,             # B older: repaired
+        "b-only": bytes([2]) + bytes(4096) + ready,
+        "bigger-disk": bytes([3 | 4]) + ready + ready,
+    }
+    for name, seed in seeds.items():
+        write(out, "seed-" + name, seed)
+        if name in ("ready", "torn"):
+            write(out, "seed-" + name + "-open", bytes([seed[0] | 32]) + seed[1:])
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
@@ -1030,6 +1101,7 @@ def main():
     ntfs_seeds(os.path.join(out, "ntfs"))
     ext4_seeds(os.path.join(out, "ext4"))
     ptable_seeds(os.path.join(out, "ptable"))
+    crypt_seeds(os.path.join(out, "crypt"))
     hid_seeds(os.path.join(out, "hid"))
     usb_seeds(os.path.join(out, "usb"))
     elf_seeds(os.path.join(out, "elf"))
