@@ -21,6 +21,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/tsc.h"
 #include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 #include "drivers/timer.h"
 #include "proc/syscall_hwinfo.h"
 #include "sched/thread.h"
@@ -320,6 +321,54 @@ KTEST(watchdog_notices_a_soft_lockup)
 
 /* --------------------------------------------------------- hard lockup -- */
 
+/*
+ * One try: this CPU spins with interrupts off until a hard lockup is
+ * recorded (or about 40 s). Returns this CPU's index; *found gets the
+ * newest hard lockup recorded for it during the try, if any.
+ *
+ * NO OTHER CPU WAITS FOR US (K370). A CPU that changes kernel mappings
+ * meanwhile asks every other CPU for a TLB shootdown and waits for the
+ * answers in post_and_wait (arch/x86_64/smp.c) with its own interrupts
+ * off - holding the kernel page tables' lock. Were this CPU not to
+ * answer, that CPU would stop ticking too and be reported instead, at
+ * post_and_wait (K370, seen once in a full run; provoked here with an
+ * unmap during the spin: "cpu2 ... at post_and_wait+0x52"), and a third
+ * CPU wanting the page tables' lock would wait past the spinlock
+ * deadlock limit of 5 s and panic (provoked too). So the spin answers
+ * those requests by polling, as a contended spinlock's wait does
+ * (smp_service_requests): interrupts stay off, the tick stays stopped -
+ * the hard lockup the watchdog must find - but nobody else is held up.
+ *
+ * Any other wait for this CPU (a pause of the others) could still get its
+ * waiter reported first: such a try proves nothing about this test's
+ * loop, so the caller repeats it. This CPU's own report is the one
+ * checked, found by its "cpuN" in the text.
+ */
+static uint32_t hard_lockup_try(uint64_t after_seq, bool *found, struct hwinfo_wd_event *e)
+{
+    uint64_t before = watchdog_count(HWINFO_WD_LOCKUP);
+    /* Interrupts off: this CPU's tick stops, and its buddy's watcher
+     * notices, NMIs us and records where we were. The clock does not
+     * run here meanwhile (no tick), so the limit is counted in TSC:
+     * at most 40 s at 1 GHz, less on a faster CPU. */
+    bool was_on = interrupts_enabled();
+    interrupts_disable();
+    uint32_t me = this_cpu_index();
+    uint64_t start = tsc_read_raw();
+    while (watchdog_count(HWINFO_WD_LOCKUP) == before &&
+           tsc_read_raw() - start < 40000000000ull) {
+        smp_service_requests();         /* see the top */
+        cpu_relax();
+    }
+    if (was_on)
+        interrupts_enable();
+    watchdog_check_now();               /* logs it */
+    char needle[40];
+    ksnprintf(needle, sizeof needle, "hard lockup: cpu%u ", me);
+    *found = watchdog_find_events(HWINFO_WD_LOCKUP, needle, e) >= 1 && e->seq > after_seq;
+    return me;
+}
+
 KTEST(watchdog_notices_a_hard_lockup_and_finds_where)
 {
     /* It takes another CPU to see one: with a single CPU there is no
@@ -335,30 +384,49 @@ KTEST(watchdog_notices_a_hard_lockup_and_finds_where)
     }
     struct watchdog_limits saved = watchdog_get_limits(), low = saved;
     low.hard_s = 2;
+    /* Every report logged: past log_per_min lockups in a minute (this
+     * test repeated, `make test-one REPEAT=N`) they are only counted, and
+     * the check below needs this try's own report in the ring. */
+    low.log_per_min = UINT32_MAX;
     watchdog_set_limits(&low);
     uint64_t before = watchdog_count(HWINFO_WD_LOCKUP);
 
-    /* Interrupts off: this CPU's tick stops, and its buddy's watcher
-     * notices, NMIs us and records where we were. The clock does not
-     * run here meanwhile (no tick), so the limit is counted in TSC:
-     * at most 40 s at 1 GHz, less on a faster CPU. */
-    bool was_on = interrupts_enabled();
-    interrupts_disable();
-    uint64_t start = tsc_read_raw();
-    while (watchdog_count(HWINFO_WD_LOCKUP) == before &&
-           tsc_read_raw() - start < 40000000000ull)
-        cpu_relax();
-    if (was_on)
-        interrupts_enable();
-    watchdog_check_now();               /* logs it */
+    /* Where the ring stands: only reports newer than this count. */
+    struct hwinfo_wd_event e;
+    uint64_t last_seq = watchdog_find_events(HWINFO_WD_LOCKUP, NULL, &e) >= 1 ? e.seq : 0;
+    bool found = false;
+    uint32_t me = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        me = hard_lockup_try(last_seq, &found, &e);
+        if (found)
+            break;
+        /* Not this CPU's report: what was recorded instead? Only another
+         * CPU's hard lockup (one that waited for this CPU meanwhile) is a
+         * reason to try again; nothing at all fails below. */
+        struct hwinfo_wd_event other;
+        if (watchdog_find_events(HWINFO_WD_LOCKUP, "hard lockup", &other) == 0 ||
+            other.seq <= last_seq)
+            break;
+        kprintf("(try %d: another CPU was caught instead: %s) ", attempt + 1, other.text);
+        last_seq = other.seq;
+    }
     watchdog_set_limits(&saved);
 
     KCHECK(watchdog_count(HWINFO_WD_LOCKUP) > before);
-    struct hwinfo_wd_event e;
-    KCHECK(watchdog_find_events(HWINFO_WD_LOCKUP, "hard lockup", &e) >= 1);
+    /* This CPU's own report. */
+    KCHECK(found);
+    if (!found)
+        return;
+    KCHECK_EQ(e.cpu, me);
     KCHECK(strstr(e.text, "interrupts off") != NULL);
-    /* The NMI caught us in this test's loop. */
-    KCHECK(strstr(e.text, "watchdog_notices_a_hard_lockup") != NULL ||
-           strstr(e.text, "tsc_read") != NULL || strstr(e.text, "watchdog_count") != NULL);
+    /* The NMI caught us in this test's loop (not, as K370 once saw for
+     * another CPU, in a shootdown's wait): the loop, or what it calls. */
+    bool in_loop = strstr(e.text, "hard_lockup_try") != NULL ||
+                   strstr(e.text, "watchdog_notices_a_hard_lockup") != NULL ||
+                   strstr(e.text, "tsc_read") != NULL || strstr(e.text, "watchdog_count") != NULL ||
+                   strstr(e.text, "smp_handle_requests") != NULL;
+    if (!in_loop)
+        kprintf("(cpu%u's report: %s) ", me, e.text);
+    KCHECK(in_loop);
     KCHECK(e.value >= 2);
 }

@@ -22,6 +22,7 @@
 #include "net/inet.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
+#include "lib/random.h"
 #include "mm/kheap.h"
 #include "lib/random.h"
 #include "lib/klog.h"
@@ -74,6 +75,16 @@ void random_bytes(void *out, size_t size)
         random_state ^= random_state << 17;
         p[i] = (uint8_t)random_state;
     }
+}
+
+/* The kernel's version waits (up to timeout_ms) for the generator to be
+ * seeded; this one always is. Deterministic, as random_bytes: a crash
+ * must replay from its input. 0 = filled. */
+int random_bytes_secure(void *out, size_t size, uint64_t timeout_ms)
+{
+    (void)timeout_ms;
+    random_bytes(out, size);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ log -- */

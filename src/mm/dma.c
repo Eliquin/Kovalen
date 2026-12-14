@@ -22,8 +22,11 @@
 #include "sync/spinlock.h"
 #include "lib/errno.h"
 #include "lib/list.h"
+#include "lib/elf_symbols.h"
+#include "lib/klog.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "test/ktest.h"
 
 enum record_kind { RECORD_BUFFER, RECORD_MAPPING };
 
@@ -70,12 +73,40 @@ static void count_failure(void)
     spin_unlock_irqrestore(&records_lock, flags);
 }
 
+/*
+ * NO DEVICE (dma.h, K359): a NULL device is the tests' pretend hardware
+ * and is allowed only while the kernel tests or benchmarks run. Anywhere
+ * else it is a driver bug: the buffer would be mapped for no device, so
+ * behind an IOMMU the real device's DMA to it is refused - silently, and
+ * only on machines with the IOMMU on. Refused here instead, with the
+ * caller named, so the driver fails to start on every machine and every
+ * test run. A refusal, not a panic: the driver already handles a failed
+ * allocation, and the rest of the machine keeps running.
+ */
+static bool device_allowed(const struct pci_device *dev, const char *what, const void *caller)
+{
+    if (dev != NULL || ktest_is_running())
+        return true;
+    struct elf_symbol sym;
+    if (kernel_symbol_lookup((uint64_t)(uintptr_t)caller, &sym))
+        klog_fail("DMA: %s without a device (NULL), called from %.*s+%#lx: refused - only "
+                  "the kernel tests' pretend hardware may do that; a driver passes its PCI "
+                  "device", what, (int)(sym.name_length < 48 ? sym.name_length : 48), sym.name,
+                  sym.offset);
+    else
+        klog_fail("DMA: %s without a device (NULL), called from %p: refused - only the "
+                  "kernel tests' pretend hardware may do that; a driver passes its PCI device",
+                  what, caller);
+    return false;
+}
+
 void *dma_alloc_coherent(const struct pci_device *dev, size_t bytes, unsigned flags,
                          dma_addr_t *device_address)
 {
     KASSERT(device_address != NULL);
     *device_address = 0;
-    if (!size_ok(bytes) || (flags & ~DMA_32BIT) != 0) {
+    if (!device_allowed(dev, "dma_alloc_coherent", __builtin_return_address(0)) ||
+        !size_ok(bytes) || (flags & ~DMA_32BIT) != 0) {
         count_failure();
         return NULL;
     }
@@ -151,7 +182,8 @@ int dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
 {
     KASSERT(device_address != NULL);
     *device_address = 0;
-    if (!size_ok(bytes) || direction == 0 || (direction & ~DMA_BIDIRECTIONAL) != 0 ||
+    if (!device_allowed(dev, "dma_map_phys", __builtin_return_address(0)) ||
+        !size_ok(bytes) || direction == 0 || (direction & ~DMA_BIDIRECTIONAL) != 0 ||
         phys == PHYS_NULL || phys > (1ull << 52) - bytes) {
         count_failure();
         return -EINVAL;
