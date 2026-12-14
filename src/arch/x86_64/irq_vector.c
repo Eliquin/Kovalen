@@ -155,9 +155,15 @@ void irq_vector_free(uint8_t vector)
 uint64_t irq_vector_count(uint8_t vector)
 {
     struct slot *s = slot_of(vector);
-    if (s == NULL || !s->used)
+    if (s == NULL)
         return 0;
-    return __atomic_load_n(&s->count, __ATOMIC_RELAXED);
+    /* `used` changes under the lock (alloc, free): read it there too, as
+     * every other reader does, so a slot being freed or handed out is
+     * seen whole (G3 review). Not on a hot path: statistics and tests. */
+    uint64_t flags = spin_lock_irqsave(&table_lock);
+    uint64_t count = s->used ? __atomic_load_n(&s->count, __ATOMIC_RELAXED) : 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return count;
 }
 
 uint64_t irq_vector_stray_count(void)

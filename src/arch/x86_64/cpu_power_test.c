@@ -499,3 +499,33 @@ KTEST(cpupm_boot_options_are_taken_by_a_release_build)
         KCHECK_EQ(r1 - r0, 1);
     }
 }
+
+/* The idle tables are read without a lock from two slots: at most two
+ * installs a boot (cpu_idle.c), a third is refused and changes nothing. */
+KTEST(cpupm_idle_tables_are_installed_at_most_twice)
+{
+    uint32_t left = cpu_idle_installs_left();
+    KCHECK(left <= 1);                  /* CPUID's table took one at boot */
+    struct idle_table now;
+    cpu_idle_table(&now);
+    if (now.count == 0 || cpu_idle_halt_only()) {
+        /* Nothing can be installed here at all: refused, nothing used. */
+        KCHECK(!cpu_idle_install(&now));
+        KCHECK_EQ(cpu_idle_installs_left(), left);
+        return;
+    }
+    if (left == 1) {
+        /* No _CST was installed (QEMU): the same table again takes the
+         * second slot - harmless, the counts start over. */
+        KCHECK(cpu_idle_install(&now));
+        KCHECK_EQ(cpu_idle_installs_left(), 0u);
+    }
+    /* Now both slots are used: refused, and the table in force stays. */
+    struct idle_table other = now;
+    other.count = 1;
+    KCHECK(!cpu_idle_install(&other));
+    KCHECK_EQ(cpu_idle_installs_left(), 0u);
+    struct idle_table after;
+    cpu_idle_table(&after);
+    KCHECK_EQ(after.count, now.count);
+}

@@ -90,3 +90,6 @@ page allocator and the heap afterwards, as the test runner does.
 | `boot.hash` | | BLAKE2B over 1 MiB and 4 KiB (the verified boot's real cost) |
 | `boot.verify` | | the whole check of the loaded files run again (`verified_boot_recheck`, latency of 5 runs); the list of hashes read, sorted and bound; one lookup |
 | `boot.modules` | | `boot_module_add` for a short and a deep path (its checks included) |
+| `arch.irq` | `src/arch/x86_64/arch_bench.c` | an interrupt a CPU sends itself, and one sent to another CPU, each until its handler ran |
+| `arch.tlb` | | `invlpg` and the refill; this CPU's whole TLB; a kernel page invalidated everywhere with the others asleep (lazy notes) and busy (interrupts) |
+| `arch.fpu` | | one save and restore of the vector registers: the mode in use (XSAVEOPT/XSAVE) and FXSAVE; the image's size |

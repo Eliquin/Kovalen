@@ -97,8 +97,14 @@ uint32_t cpu_idle_choose(const struct idle_table *t, uint64_t predicted_ns);
 void cpu_idle_init(void);
 /* A better table (the firmware's _CST, already filtered): every processor
  * uses it from its next sleep on, its counts starting again. False if
- * idle=halt or the table is empty. */
+ * idle=halt, the table is empty, or a table was installed after CPUID's
+ * already: tables are installed at most CPU_IDLE_INSTALLS_MAX times a
+ * boot (CPUID's, then the firmware's), as the processors read them
+ * without a lock (cpu_idle.c). */
+#define CPU_IDLE_INSTALLS_MAX 2
 bool cpu_idle_install(const struct idle_table *t);
+/* How many installs are left this boot (tests, the record). */
+uint32_t cpu_idle_installs_left(void);
 /* idle=halt? */
 bool cpu_idle_halt_only(void);
 /* The MWAIT capability bits for _OSC/_PDC: may the firmware offer FFH

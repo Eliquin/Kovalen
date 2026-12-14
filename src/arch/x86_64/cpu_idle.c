@@ -10,6 +10,7 @@
 #include "boot/boot_info.h"
 #include "sync/spinlock.h"
 #include "lib/klog.h"
+#include "lib/panic.h"
 #include "lib/format.h"
 #include "lib/string.h"
 
@@ -160,7 +161,13 @@ uint32_t cpu_idle_choose(const struct idle_table *t, uint64_t predicted_ns)
 /* ------------------------------------------------------------- service -- */
 
 /* Two slots: a new table goes into the one not in use, so a processor
- * that read the old one a moment ago still reads a whole table. */
+ * that read the old one a moment ago still reads a whole table. That is
+ * safe for TWO installs only - CPUID's at boot, then the firmware's
+ * _CST once - because readers hold no lock and a processor may sleep on
+ * the first table for a long time: a third would write over the slot it
+ * reads. So a third is refused (CPU_IDLE_INSTALLS_MAX; G3 review). A
+ * table that must change at run time would need readers that say when
+ * they are done (an RCU-like grace period); nothing asks for that. */
 struct installed {
     struct idle_table table;
     uint32_t gen;
@@ -168,6 +175,7 @@ struct installed {
 static struct installed slots[2];
 static struct installed *volatile active;
 static struct spinlock install_lock = SPINLOCK_INIT("cpu idle");
+static uint32_t installs;               /* under install_lock */
 static uint32_t generation;
 static bool halt_only;
 static bool firmware_told;
@@ -179,15 +187,24 @@ struct idle_cpu {
     uint32_t recent_next, recent_count;
     volatile bool sleeping;             /* in cpu_idle_enter's sleep       */
     uint64_t woke_ns;                   /* cpu_idle_switched_out's moment   */
-    uint64_t entries;
-    uint64_t usage[IDLE_STATES_MAX];
-    uint64_t residency_ns[IDLE_STATES_MAX];
+    /* Read by others with atomic loads; written with count_add. */
+    volatile uint64_t entries;
+    volatile uint64_t usage[IDLE_STATES_MAX];
+    volatile uint64_t residency_ns[IDLE_STATES_MAX];
     uint64_t recent[IDLE_RECENT];
     /* Never reset (a new table resets the above): for rates over time. */
     volatile uint64_t all_sleeps, all_slept_ns;
     volatile uint64_t monitor_line[8] __attribute__((aligned(64)));
 } __attribute__((aligned(64)));
 static struct idle_cpu cpus[MAX_CPUS];
+
+/* A count only its own CPU writes, read by others (the System Monitor,
+ * `cpus idle`): a relaxed atomic load and store - no lock prefix, and no
+ * data race for the readers' atomic loads. */
+static inline void count_add(volatile uint64_t *count, uint64_t n)
+{
+    __atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
+}
 
 bool cpu_idle_halt_only(void)
 {
@@ -204,12 +221,17 @@ void cpu_idle_firmware_told(void)
     firmware_told = true;
 }
 
-static void install_locked(const struct idle_table *t)
+/* False (nothing changed) once both slots have been used. */
+static bool install_locked(const struct idle_table *t)
 {
+    if (installs >= CPU_IDLE_INSTALLS_MAX)
+        return false;
+    installs++;
     struct installed *slot = active == &slots[0] ? &slots[1] : &slots[0];
     slot->table = *t;
     slot->gen = ++generation;
     __atomic_store_n(&active, slot, __ATOMIC_RELEASE);
+    return true;
 }
 
 static void log_table(const struct idle_table *t)
@@ -249,8 +271,9 @@ void cpu_idle_init(void)
         cpu_idle_from_cpuid(&features, &t);
     }
     uint64_t flags = spin_lock_irqsave(&install_lock);
-    install_locked(&t);
+    bool installed = install_locked(&t);
     spin_unlock_irqrestore(&install_lock, flags);
+    KASSERT(installed);                 /* the first install: always room */
     log_table(&t);
 }
 
@@ -259,10 +282,23 @@ bool cpu_idle_install(const struct idle_table *t)
     if (halt_only || t->count == 0)
         return false;
     uint64_t flags = spin_lock_irqsave(&install_lock);
-    install_locked(t);
+    bool installed = install_locked(t);
     spin_unlock_irqrestore(&install_lock, flags);
+    if (!installed) {
+        klog_warn("CPU idle: a table was offered after the firmware's: refused (the "
+                  "processors may still be reading the one in force)");
+        return false;
+    }
     log_table(t);
     return true;
+}
+
+uint32_t cpu_idle_installs_left(void)
+{
+    uint64_t flags = spin_lock_irqsave(&install_lock);
+    uint32_t left = CPU_IDLE_INSTALLS_MAX - installs;
+    spin_unlock_irqrestore(&install_lock, flags);
+    return left;
 }
 
 void cpu_idle_table(struct idle_table *out)
@@ -298,10 +334,12 @@ void cpu_idle_enter(void)
     }
     struct idle_cpu *c = &cpus[me];
     if (c->gen != a->gen) {             /* a new table: count from zero */
-        memset(c->usage, 0, sizeof c->usage);
-        memset(c->residency_ns, 0, sizeof c->residency_ns);
+        for (uint32_t k = 0; k < IDLE_STATES_MAX; k++) {
+            __atomic_store_n(&c->usage[k], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->residency_ns[k], 0, __ATOMIC_RELAXED);
+        }
         c->recent_count = c->recent_next = 0;
-        c->entries = 0;
+        __atomic_store_n(&c->entries, 0, __ATOMIC_RELAXED);
         c->gen = a->gen;
     }
     uint64_t start = timer_uptime_ns();
@@ -331,11 +369,11 @@ void cpu_idle_enter(void)
     uint64_t end = c->sleeping ? timer_uptime_ns() : c->woke_ns;
     c->sleeping = false;
     uint64_t slept = end > start ? end - start : 0;
-    c->usage[i]++;
-    c->residency_ns[i] += slept;
-    c->entries++;
-    c->all_sleeps++;
-    c->all_slept_ns += slept;
+    count_add(&c->usage[i], 1);
+    count_add(&c->residency_ns[i], slept);
+    count_add(&c->entries, 1);
+    count_add(&c->all_sleeps, 1);
+    count_add(&c->all_slept_ns, slept);
     c->recent[c->recent_next] = slept;
     c->recent_next = (c->recent_next + 1) % IDLE_RECENT;
     if (c->recent_count < IDLE_RECENT)

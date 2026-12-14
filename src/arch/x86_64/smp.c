@@ -572,14 +572,9 @@ static uint64_t defer_to_lazy(uint64_t targets, bool tables_freed, uint64_t *def
             send |= bit;
             continue;
         }
-        bool noted = false;
-        /* Even an already STALE word is written again: the CPU's exchange
-         * must read from OUR swap to be sure to see our entries. A failed
-         * swap reloads `seen`; once it is not ASLEEP, interrupt. */
-        while ((seen & TLB_LAZY_ASLEEP) && !noted)
-            noted = __atomic_compare_exchange_n(word, &seen, seen | TLB_LAZY_STALE, false,
-                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        if (noted)
+        /* A note if it sleeps (tlb.h: the count makes every note a new
+         * value), else the interrupt. */
+        if (tlb_lazy_note(word, seen))
             *deferred |= bit;
         else
             send |= bit;

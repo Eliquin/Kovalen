@@ -43,9 +43,10 @@
  *                    step before hlt/mwait: tlb_lazy_enter() sets
  *                    TLB_LAZY_ASLEEP in its own word (struct cpu).
  *   a change         the requester, for each target that is ASLEEP,
- *                    swaps ASLEEP for ASLEEP|STALE with a compare-and-
- *                    swap, and sends no interrupt; a target that is not
- *                    asleep gets the interrupt as before (smp.c).
+ *                    sets STALE and adds one to the word's note count
+ *                    (bits 2-63) with a compare-and-swap, and sends no
+ *                    interrupt; a target that is not asleep gets the
+ *                    interrupt as before (smp.c, tlb_lazy_note).
  *   waking up        FIRST thing in every interrupt (idt.c) and after the
  *                    sleep: tlb_lazy_leave() sets the word back to 0 with
  *                    a compare-and-swap; if STALE was set, it first
@@ -53,7 +54,11 @@
  *
  * Why no change can be missed: the requester's swap and the waking CPU's
  * swap to 0 are atomic operations on the SAME word, so one of them comes
- * first. If the requester's comes first, the waking CPU sees STALE and
+ * first. Every note changes the word - the count goes up even when STALE
+ * is set already - so a waking CPU that flushed for the word it read
+ * fails its swap if a note came in during the flush, and flushes again.
+ * (With only a STALE bit a second note wrote 3 over 3, the swap after
+ * the flush succeeded, and that note was lost: found in G3's review.) If the requester's comes first, the waking CPU sees STALE and
  * flushes before it clears the word (and the changed entry was written
  * before the swap, so the flush finds it). If the waking CPU's comes
  * first, the requester's fails (the word is no longer ASLEEP) and it
@@ -101,12 +106,19 @@
 static inline void tlb_count(enum tlb_cause cause, uint64_t remote, uint64_t ipis,
                              uint64_t deferred, uint64_t forced)
 {
+    /* Only this CPU writes its counts (interrupts off or the page-table
+     * lock held); tlb_stats_total reads them from others. Relaxed atomic
+     * loads and stores: no lock prefix, but no data race either. */
     struct tlb_cause_counts *n = &this_cpu()->tlb_counts[cause];
-    n->changes++;
-    n->remote += remote;
-    n->ipis += ipis;
-    n->deferred += deferred;
-    n->forced += forced;
+#define TLB_COUNT_ADD(field, v) \
+    __atomic_store_n(&n->field, __atomic_load_n(&n->field, __ATOMIC_RELAXED) + (v), \
+                     __ATOMIC_RELAXED)
+    TLB_COUNT_ADD(changes, 1);
+    TLB_COUNT_ADD(remote, remote);
+    TLB_COUNT_ADD(ipis, ipis);
+    TLB_COUNT_ADD(deferred, deferred);
+    TLB_COUNT_ADD(forced, forced);
+#undef TLB_COUNT_ADD
 }
 
 /* Everything on THIS CPU, global (kernel) entries included: switching
@@ -126,6 +138,63 @@ static inline void tlb_flush_local_everything(void)
 /* struct cpu.tlb_lazy (LAZY CPUS above). */
 #define TLB_LAZY_ASLEEP 1ull
 #define TLB_LAZY_STALE  2ull
+#define TLB_LAZY_NOTE   4ull            /* one note: the count, bits 2-63 */
+
+/*
+ * A requester's note for a CPU whose word is `word`: true if the CPU was
+ * asleep and now has the note (no interrupt needed), false if it is
+ * awake (send one). `seen` is the value read before. Even an already
+ * STALE word is written again, with a higher count: the waking CPU's
+ * swap must fail if it read the word before this note (see above).
+ */
+static inline bool tlb_lazy_note(volatile uint64_t *word, uint64_t seen)
+{
+    while (seen & TLB_LAZY_ASLEEP) {
+        if (__atomic_compare_exchange_n(word, &seen, (seen + TLB_LAZY_NOTE) | TLB_LAZY_STALE,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return true;
+        /* A failed swap reloaded `seen`: a newer note, or awake now. */
+    }
+    return false;
+}
+
+/*
+ * The waking CPU's part of tlb_lazy_leave, on its word: flush (with
+ * `flush`) while notes are pending, then clear the word. The word goes
+ * to 0 only after a flush covered every note in it; while the CPU
+ * flushes it stays ASLEEP, so a requester meanwhile still leaves a note -
+ * which changes the word, so the swap after the flush fails and the
+ * loop flushes again. An interrupt or NMI that arrives anywhere in here
+ * and runs this too finds either a non-zero word (and does the same
+ * itself) or a 0 that is true. Returns the number of flushes. Apart from
+ * tlb_lazy_leave, only the tests call it (with a flush that leaves a
+ * note itself, to prove the loop).
+ */
+static inline uint64_t tlb_lazy_settle(volatile uint64_t *word, void (*flush)(void *context),
+                                       void *context)
+{
+    uint64_t flushes = 0;
+    /* Only this CPU makes the word non-zero, so 0 is a safe answer. */
+    uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    while (seen != 0) {
+        if (seen & TLB_LAZY_STALE) {
+            flush(context);
+            flushes++;
+            /* The notes up to `seen` are done; any newer one changed the
+             * count and fails this. The count is kept, so it never
+             * repeats an earlier value within one sleep. */
+            uint64_t done = seen & ~TLB_LAZY_STALE;
+            if (__atomic_compare_exchange_n(word, &seen, done, false, __ATOMIC_SEQ_CST,
+                                            __ATOMIC_SEQ_CST))
+                seen = done;
+        } else if (__atomic_compare_exchange_n(word, &seen, 0, false, __ATOMIC_SEQ_CST,
+                                               __ATOMIC_SEQ_CST)) {
+            break;                      /* awake, nothing left to forget */
+        }
+        /* A failed swap reloaded `seen` (a new note, or an NMI did it). */
+    }
+    return flushes;
+}
 
 /*
  * This CPU is about to sleep in its idle thread: from now on others may
@@ -141,36 +210,25 @@ static inline void tlb_lazy_enter(void)
 
 /*
  * Awake: stop being lazy, and if a change was noted meanwhile, forget
- * every translation before anything else. Cheap when the CPU was not lazy
- * (one load): idt.c calls it on every interrupt.
- *
- * The word goes to 0 only AFTER a flush covered every note in it: while
- * the CPU flushes it stays ASLEEP, so a requester meanwhile still leaves
- * a note (and the swap back to ASLEEP fails, and the loop flushes again).
- * So an interrupt or NMI that arrives anywhere in here and calls this
- * again finds either a non-zero word (and does the same itself) or a 0
- * that is true: whatever it then touches has been flushed already.
+ * every translation before anything else (tlb_lazy_settle). Cheap when
+ * the CPU was not lazy (one load): idt.c calls it on every interrupt.
  */
+static inline void tlb_lazy_flush_cb(void *context)
+{
+    (void)context;
+    tlb_flush_local_everything();
+}
+
 static inline void tlb_lazy_leave(void)
 {
     struct cpu *c = this_cpu();
-    volatile uint64_t *word = &c->tlb_lazy;
-    /* Only this CPU makes the word non-zero, so 0 is a safe answer. */
-    uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
-    while (seen != 0) {
-        if (seen & TLB_LAZY_STALE) {
-            tlb_flush_local_everything();
-            c->tlb_lazy_flushes++;
-            /* The notes up to `seen` are done; a newer one fails this. */
-            if (__atomic_compare_exchange_n(word, &seen, TLB_LAZY_ASLEEP, false,
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                seen = TLB_LAZY_ASLEEP;
-        } else if (__atomic_compare_exchange_n(word, &seen, 0, false,
-                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-            return;                     /* awake, nothing left to forget */
-        }
-        /* A failed swap reloaded `seen` (a new note, or an NMI did it). */
-    }
+    if (__atomic_load_n(&c->tlb_lazy, __ATOMIC_SEQ_CST) == 0)
+        return;                         /* the common case: not lazy */
+    uint64_t flushes = tlb_lazy_settle(&c->tlb_lazy, tlb_lazy_flush_cb, NULL);
+    if (flushes > 0)                    /* only this CPU writes it */
+        __atomic_store_n(&c->tlb_lazy_flushes,
+                         __atomic_load_n(&c->tlb_lazy_flushes, __ATOMIC_RELAXED) + flushes,
+                         __ATOMIC_RELAXED);
 }
 
 /*

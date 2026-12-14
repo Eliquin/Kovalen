@@ -13,7 +13,10 @@
  *       one thread maps and unmaps kernel memory while threads on the other
  *       CPUs read it - some spinning (they get the interrupt), some
  *       sleeping in between (they are lazy, and catch up on waking). A read
- *       of freed memory must fault or find other data, never the old.
+ *       of freed memory must fault or find other data, never the old;
+ *   tlb_lazy_note_during_the_wake_up_flush_is_not_lost
+ *       the lazy word's protocol step by step, with a note arriving during
+ *       the waking CPU's flush: it must flush again (G3 review).
  *
  * Like smp_test.c: every test joins its threads before it checks anything.
  */
@@ -336,4 +339,72 @@ KTEST(tlb_kernel_unmap_stress_with_readers_on_other_cpus)
     KCHECK(b.kernel_free.ipis > a.kernel_free.ipis);
     if (tlb_lazy_allowed)
         KCHECK(b.kernel_free.deferred > a.kernel_free.deferred);
+}
+
+/* ---- the lazy word's protocol, step by step (tlb.h, G3 review) ---- */
+
+struct settle_probe {
+    volatile uint64_t *word;
+    unsigned flushes;
+    unsigned notes_during;              /* notes to leave inside the flushes */
+    unsigned notes_refused;             /* must stay 0: the CPU is asleep */
+};
+
+/* The "flush": a requester's note arrives while the CPU flushes - the
+ * window where, with only a STALE bit, the second note was lost. */
+static void flush_with_a_note_inside(void *context)
+{
+    struct settle_probe *p = context;
+    p->flushes++;
+    if (p->notes_during > 0) {
+        p->notes_during--;
+        uint64_t seen = __atomic_load_n(p->word, __ATOMIC_SEQ_CST);
+        if (!tlb_lazy_note(p->word, seen))          /* still asleep: noted */
+            p->notes_refused++;
+    }
+}
+
+KTEST(tlb_lazy_note_during_the_wake_up_flush_is_not_lost)
+{
+    volatile uint64_t word;
+
+    /* Awake (0): no note, the requester must interrupt. */
+    word = 0;
+    KCHECK(!tlb_lazy_note(&word, word));
+    KCHECK_EQ(word, 0u);
+
+    /* Asleep, no note: waking clears the word without a flush. */
+    struct settle_probe p = { &word, 0, 0, 0 };
+    word = TLB_LAZY_ASLEEP;
+    KCHECK_EQ(tlb_lazy_settle(&word, flush_with_a_note_inside, &p), 0u);
+    KCHECK_EQ(word, 0u);
+
+    /* One note: one flush. */
+    word = TLB_LAZY_ASLEEP;
+    KCHECK(tlb_lazy_note(&word, word));
+    KCHECK(word & TLB_LAZY_STALE);
+    p = (struct settle_probe){ &word, 0, 0, 0 };
+    KCHECK_EQ(tlb_lazy_settle(&word, flush_with_a_note_inside, &p), 1u);
+    KCHECK_EQ(word, 0u);
+
+    /* THE case: the word is STALE already, and another note comes in
+     * during the flush. The CPU must flush once more for it. (The old
+     * protocol wrote STALE over STALE, its swap after the flush
+     * succeeded, and this returned 1.) */
+    word = TLB_LAZY_ASLEEP;
+    KCHECK(tlb_lazy_note(&word, word));
+    p = (struct settle_probe){ &word, 0, 1, 0 };
+    KCHECK_EQ(tlb_lazy_settle(&word, flush_with_a_note_inside, &p), 2u);
+    KCHECK_EQ(p.flushes, 2u);
+    KCHECK_EQ(word, 0u);
+
+    /* Several notes, each during the flush before: one flush each, plus
+     * the first. */
+    word = TLB_LAZY_ASLEEP;
+    KCHECK(tlb_lazy_note(&word, word));
+    KCHECK(tlb_lazy_note(&word, word));         /* two before waking: one flush */
+    p = (struct settle_probe){ &word, 0, 5, 0 };
+    KCHECK_EQ(tlb_lazy_settle(&word, flush_with_a_note_inside, &p), 6u);
+    KCHECK_EQ(word, 0u);
+    KCHECK_EQ(p.notes_refused, 0u);
 }

@@ -22,6 +22,11 @@ struct interrupt_frame {
     uint64_t rip;           /* address of the interrupted instruction */
     uint64_t cs;
     uint64_t rflags;
+    /* Always there, from the kernel too: in 64-bit mode the processor
+     * pushes SS:RSP on EVERY interrupt and exception, with or without a
+     * privilege change or an IST switch (Intel SDM vol. 3A, 6.14.2 "64-Bit
+     * Mode Stack Frame"). Only 32-bit mode leaves them out at the same
+     * privilege level - a G3 review mixed the two up; nothing to fix. */
     uint64_t rsp;
     uint64_t ss;
 };

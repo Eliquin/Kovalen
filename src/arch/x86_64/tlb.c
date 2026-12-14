@@ -58,21 +58,21 @@ void tlb_stats_total(struct tlb_cause_counts out[TLB_CAUSES], uint64_t *lazy_flu
 {
     memset(out, 0, TLB_CAUSES * sizeof *out);
     *lazy_flushes = 0;
-    /* Each CPU writes its own counts with plain stores; a read here may be
-     * a moment old, never torn (aligned 64-bit words). */
+    /* Each CPU writes its own counts (relaxed atomic stores, tlb_count);
+     * a read here may be a moment old, never torn. */
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
         const struct cpu *c = cpu_at(i);
         if (c == NULL)
             continue;
         for (int k = 0; k < TLB_CAUSES; k++) {
-            const volatile struct tlb_cause_counts *n = &c->tlb_counts[k];
-            out[k].changes += n->changes;
-            out[k].remote += n->remote;
-            out[k].ipis += n->ipis;
-            out[k].deferred += n->deferred;
-            out[k].forced += n->forced;
+            const struct tlb_cause_counts *n = &c->tlb_counts[k];
+            out[k].changes += __atomic_load_n(&n->changes, __ATOMIC_RELAXED);
+            out[k].remote += __atomic_load_n(&n->remote, __ATOMIC_RELAXED);
+            out[k].ipis += __atomic_load_n(&n->ipis, __ATOMIC_RELAXED);
+            out[k].deferred += __atomic_load_n(&n->deferred, __ATOMIC_RELAXED);
+            out[k].forced += __atomic_load_n(&n->forced, __ATOMIC_RELAXED);
         }
-        *lazy_flushes += c->tlb_lazy_flushes;
+        *lazy_flushes += __atomic_load_n(&c->tlb_lazy_flushes, __ATOMIC_RELAXED);
     }
 }
 
