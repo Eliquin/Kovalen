@@ -187,12 +187,15 @@ In short:
   (docs/BENCHMARKS.md: `make bench`, `tools/bench_ab.sh`,
   `tools/bench_compare.py`), then a read, its outside review's agreed
   items, fixes with tests, and a before/after measurement. Done and on
-  `Development` (ac0d24d, full `make test` passed: 950/950, IOMMU
-  362/362, every end-to-end test; Secure Boot skipped, no sbsign on the
-  host): G1 (mm), G2 (sched, sync, two passes), resource groups
-  (docs/AI.md Stage 1), G3's boot part. Next: G3's `kernel.c` part,
-  including contained device stages and a release's answer to a hung
-  stage (agreed with the owner), then `src/arch`.
+  `Development` (full `make test` passed on 4562114: 980/980, IOMMU
+  362/362, one-CPU 156/156, Secure Boot and every end-to-end test; run
+  once, the owner waived the second run): G1 (mm), G2 (sched, sync),
+  resource groups, G3 (boot, kernel.c with contained stages and the hang
+  answer, arch), G4 (abi, proc; new random generator), and a debt pass
+  (K355, K356, K359, K360, K363, K369, K370, K373, K374). Open from it:
+  K375 (a one-off +3 heap blocks, not reproduced). Next: G5 (`src/block`,
+  `src/fs`) when the owner sends its review. The K355/K356 speed-ups
+  still need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 
