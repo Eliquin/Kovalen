@@ -2121,6 +2121,8 @@ confirming.
 | K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) | G5 benchmarks | G5 round 2 |
 | K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache | G5 benchmarks | G5 round 2 |
 | K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) | G5 benchmarks | G5 round 2 |
+| K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
+| K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6 (drivers, power) |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
