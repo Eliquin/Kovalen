@@ -578,6 +578,12 @@ build/signing.list: FORCE
 	@echo "$(SIGNING_ID)" | cmp -s - $@ || echo "$(SIGNING_ID)" > $@
 
 # --- step 5: build a bootable ISO -------------------------------------------
+# Every stick is checked before it is packed (tools/secureboot/
+# check_required.sh): each file in src/boot/boot_policy.c's
+# boot_policy_required[] and each res/services/*.conf must be on it, in its
+# list of hashes and loaded by every boot entry - else the build stops,
+# naming the file (a release kernel would stop at the rescue console
+# without it; initk never starts a service whose file is missing).
 # make_iso(config file, output iso): the normal ISO and the test ISO contain
 # the SAME kernel; only limine.conf differs. Each ISO is staged in its OWN
 # folder (build/iso_root-<name>), so `make -j` can build several at once
@@ -616,6 +622,7 @@ define make_iso
 	@cp $(if $(5),$(5),build/hashes.b2) $(call iso_root_of,$(2))/boot/limine/hashes.b2
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(call iso_root_of,$(2))/boot/limine/
+	@tools/secureboot/check_required.sh $(call iso_root_of,$(2)) src/boot/boot_policy.c res/services
 	@LIMINE_DIR=$(LIMINE_DIR) SHIM_DIR=$(SHIM_DIR) PACK_QUIET=$(if $(3),1,0) \
 	    KOVALEN_SIGNING_KEY=$(if $(call signs_iso,$(1),$(2),$(3),$(4)),$(KOVALEN_SIGNING_KEY)) \
 	    KOVALEN_SIGNING_CERT=$(if $(call signs_iso,$(1),$(2),$(3),$(4)),$(KOVALEN_SIGNING_CERT)) \
@@ -626,6 +633,7 @@ endef
 ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) \
               $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
+              tools/secureboot/check_required.sh src/boot/boot_policy.c \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
@@ -857,6 +865,15 @@ kondensar-host-test: build/host/kondensar_test build/kondensar-archives/.made
 	@tests/host/kondensar-check.sh build/host/kondensar-work build/kondensar-archives/src
 	@rm -f build/host/kondensar-work/big.zip build/host/kondensar-work/big.tar
 host-tests: kondensar-host-test
+
+# The build's check of a stick's required files (tools/secureboot/
+# check_required.sh, run by make_iso): made-up sticks that lack a required
+# file or a service file in each way must fail, naming it.
+.PHONY: required-files-host-test
+required-files-host-test:
+	@echo "==> host check: the required files of a stick"
+	@tests/host/check-required-test.sh build/host/required-files
+host-tests: required-files-host-test
 
 # The font file and its reader (tests/host/font_test.c): every font the
 # same, pixel for pixel, as when the fonts were compiled into the

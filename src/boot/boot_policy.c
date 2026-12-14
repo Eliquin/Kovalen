@@ -102,6 +102,9 @@ size_t boot_policy_options_in_effect(enum boot_policy built, const char *cmdline
 
 /* --------------------------------------------------------- the files -- */
 
+/* tools/secureboot/check_required.sh reads this list (one quoted path per
+ * line, up to the NULL) when a stick is made, and refuses an image that
+ * lacks one of them: keep that form. */
 const char *const boot_policy_required[] = {
     "/boot/kernel.elf",
     "/boot/bin/initk",          /* process 1: starts and keeps the services */
@@ -114,6 +117,7 @@ const char *const boot_policy_required[] = {
      * a release built from a tree that lost one would otherwise not notice
      * (the list is made from the files that are there). */
     "/boot/res/services/accountk.conf",
+    "/boot/res/services/securityk.conf",    /* initk starts securityk from it */
     "/boot/res/services/sessionk.conf",
     NULL,
 };
