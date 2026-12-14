@@ -752,7 +752,12 @@ KTEST(host_made_fat_volume_is_readable)
     KCHECK_EQ(memcmp(data, "hello from the host\n", 20), 0);
     kfree(data);
     /* Write something the host checks after the run (fsck.fat, mtype). */
-    KCHECK_EQ(vfs_mkdir("/disk/From Kovalen"), 0);
+    /* -EEXIST only on a repeated pass (make test-one REPEAT=N): the disk
+     * image is fresh at every boot, so only an earlier pass made it. */
+    static unsigned passes;
+    int made = vfs_mkdir("/disk/From Kovalen");
+    KCHECK(made == 0 || (made == -EEXIST && passes > 0));
+    passes++;
     static const char text[] = "written by the Kovalen kernel tests\n";
     KCHECK_EQ(put_file("/disk/From Kovalen/Test Result.txt", text, sizeof text - 1), 0);
     KCHECK_EQ(vfs_sync_all(), 0);
