@@ -1601,7 +1601,24 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   after (5 boots each, alternated): 36 of 37 results the same, one heap
   burst 7.5 % slower with no heap code changed (where its slabs land
   moved); an A/A check of the same kernel: 37 of 37 the same. Left: K355-K359
-- [ ] G2 `src/sync`, `src/sched` - locks, wait queues, the scheduler, clocks and timers
+- [x] G2 `src/sync`, `src/sched` - locks, wait queues, the scheduler, clocks and timers
+  (14 December 2026). Benchmarks first: sched_bench.c (switches, wake-ups,
+  sleeps, locks, clocks, snapshots, 1-4 threads). Fixed: a lock convoy in
+  the mutex (it now spins while the owner runs on another CPU: 2 threads
+  39 400 -> 2 450 000 lock pairs a second, 4 threads 34 400 -> 109 600);
+  the boot CPU never marked itself online, so no reschedule IPI reached
+  CPU 0 (a woken thread could wait up to a second; found through a flaky
+  test that never counted CPU 0); a read of another CPU's thread that
+  could be freed meanwhile (cpu_for_woken); idle_cpus written at every
+  switch; plain writes to fields read without a lock (current, a
+  semaphore's count, a spinlock's holder). The wall clock's clamp is a
+  tested pure function; every wait checks its return contract;
+  statistics moved to sched_report.c. From two outside reviews (sched,
+  sync): what was agreed. Measured before -> after (5 boots each,
+  alternated, QEMU): 2 better, 2 worse, 23 the same - the 2 worse
+  (wake-to-run, round trips) come from the CPU 0 fix alone (checked
+  with and without it): the bug had let the waker's CPU steal the thread
+  (K364). Left: K360-K364
 - [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
@@ -1927,6 +1944,7 @@ confirming.
 | K361 | Spinlocks are test-and-set: no order among waiters, so under heavy contention one CPU can be passed over again and again (measured: 1 thread 15 million lock-unlock pairs a second, 4 threads 8 million together, QEMU). The outside review of src/sync proposed a ticket lock; but a ticket lock stalls everyone when the next ticket's virtual CPU is not running (VMware, QEMU), which is why Linux moved to queued locks. An experiment with numbers from the Legion and from a virtual machine, not a change on principle | outside review (G2) | measured experiment |
 | K362 | No contention statistics per lock (acquisitions, contended ones, longest wait) and no lock-order checker ("lockdep": record which lock is taken while holding which, report a cycle before it deadlocks). Both proposed by the outside review of src/sync. Counters must cost nothing on the uncontended path and must not grow every structure that embeds a spinlock (a table by lock name, filled only on the slow path); the checker belongs behind a development build option | outside review (G2) | later |
 | K363 | Futexes: 64 hash buckets for every program, two buckets per cache line (false sharing between CPUs using different futexes), buckets set up on first use. The outside review asked for one bucket per cache line and more buckets; both need the futex benchmark with real programs (G4) before and after | outside review (G2) | G4 |
+| K364 | No "sync wake-up": a thread that wakes another and then waits at once (a request and its answer between two threads, a pipe) sends the woken thread to its previous CPU, which must leave its idle sleep (an IPI), instead of running it where the waker is about to stop. Measured (G2, QEMU, 5 boots each, alternated): once CPU 0 was really woken (the G2 fix), wake-to-run took 38 us instead of 23 us and 2 pairs of round trips ran 41 % slower - before, CPU 0 was never told and the waker's own CPU stole the thread by chance. Linux passes a "sync" hint with such wake-ups (WF_SYNC) and prefers the waker's CPU. Measure on the Legion, where leaving a C-state costs differently from QEMU | G2 benchmarks | after the Legion's numbers |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
