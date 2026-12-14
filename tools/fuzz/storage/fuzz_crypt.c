@@ -218,7 +218,9 @@ static void use_volume(struct crypt_volume *v)
     if (err == 0 && (!crypt_probe(&disk.dev, NULL, NULL) ||
                      crypt_check(&disk.dev, "bob", "bob's") != 0))
         panic("a slot set on an open volume can't be found again");
-    if (err != 0 && err != -28)                 /* -ENOSPC: all 16 taken */
+    /* -ENOSPC: all 16 taken; -ERANGE: the header's sequence number is at
+     * its end (a header may say so: it opens, but takes no change). */
+    if (err != 0 && err != -28 && err != -34)
         panic("crypt_slot_set: %d", err);
 }
 

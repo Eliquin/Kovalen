@@ -11,9 +11,12 @@
  * The volume, once opened, is a block device ("crypt0") of its own: a
  * file system (ext4) is made and mounted on it like on any disk, and
  * never knows. Every sector goes through the disk under it with
- * block_write, so that disk's rules hold for it too: a read-only USB
- * stick (no usbdisk=rw) or NVMe SSD (no nvme=rw) stays read-only, and
- * the boot stick's boot partitions can't be written.
+ * block_write_direct (block.h: past that disk's cache - the volume's own
+ * cache holds the plain text, and a second, encrypted copy would only
+ * halve what the cache holds: K378), which keeps block_write's gates, so
+ * that disk's rules hold for it too: a read-only USB stick (no
+ * usbdisk=rw) or NVMe SSD (no nvme=rw) stays read-only, and the boot
+ * stick's boot partitions can't be written.
  *
  * THE HEADER (little-endian, crypt.c has the exact layout)
  *   magic "KOVCRYPT", version 1, a sequence number, the cipher's name
@@ -74,7 +77,10 @@
  * Every change writes both copies, the older one first, each followed by
  * block_sync: a power cut while writing one leaves the other whole, so
  * the volume opens either as before the change or as after it, never
- * not at all.
+ * not at all. The copy with the higher sequence number wins; a header
+ * whose number is at its end (2^64 - 1, only ever from a damaged or made
+ * up disk) still opens but takes no change (-ERANGE): counting on would
+ * wrap, and the new copy would lose to the old one.
  *
  * THE KEYS IN MEMORY
  * While a volume is open its key schedule lives in the kernel's heap and
@@ -141,7 +147,8 @@ int  crypt_create(struct block_device *dev, const char *name, const char *passwo
  * name CRYPT_RECOVERY), and register its block device as `device_name`
  * (it starts "ejected": nothing mounts it by itself). 0; -ENOENT (no
  * header), -EACCES (wrong password, or no slot for that name: the same
- * answer after the same time), -EBUSY (`dev` in use), -EIO.
+ * answer after the same time), -EBUSY (`dev` in use - also by another
+ * open or create running at the same moment), -EIO.
  */
 int  crypt_open(struct block_device *dev, const char *name, const char *password,
                 const char *device_name, struct crypt_volume **out);
@@ -157,7 +164,8 @@ int  crypt_set_ready(struct crypt_volume *v);
 /* Add or replace `name`'s slot (CRYPT_RECOVERY: the recovery slot).
  * `iterations` 0: CRYPT_ITERATIONS. -ENOSPC when every slot is taken,
  * -EINVAL for a count outside the bounds, -EAGAIN (random generator not
- * seeded), -EIO once the volume's keys are wiped. */
+ * seeded), -EIO once the volume's keys are wiped, -ERANGE when the
+ * header's sequence number can't count further (CHANGING THE HEADER). */
 int  crypt_slot_set(struct crypt_volume *v, const char *name, const char *password,
                     uint32_t iterations);
 /* Remove it: 0, or -ENOENT if it has none. The last slot can't go
@@ -182,8 +190,10 @@ struct crypt_info {
 };
 void crypt_get_info(struct crypt_volume *v, struct crypt_info *out);
 
-/* Close: the disk unregistered, the keys wiped. -EBUSY while it is
- * mounted (in use). */
+/* Close: synced, the disk unregistered, the keys wiped. -EBUSY while it
+ * is mounted (in use); -EIO while the volume keeps writes the disk under
+ * it refused (block.h, WHEN WRITES FAIL: retry or discard them first -
+ * closing would throw them away). */
 int  crypt_close(struct crypt_volume *v);
 /* At power-off, after everything is unmounted and synced: wipe every
  * open volume's keys (they stay registered, unusable: reads fail with

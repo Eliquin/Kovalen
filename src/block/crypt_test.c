@@ -8,7 +8,11 @@
  * anything this code doesn't write (correctly checksummed, so only the
  * field checks can refuse it) is no volume; iteration counts outside the
  * bounds are refused; and reads and writes racing the key's wipe never
- * use a half-wiped key, nor hang.
+ * use a half-wiped key, nor hang. G5's second round: a block read through
+ * a volume is cached once, not twice (K378); the volume's ops refuse
+ * ranges outside it; two opens at once make one volume; a header at its
+ * last sequence number takes no change; a volume keeping writes its disk
+ * refused doesn't close; a refused recovery key is wiped.
  */
 #include "test/ktest.h"
 #include "block/crypt.h"
@@ -618,4 +622,262 @@ KTEST(crypt_pbkdf2_cost)
     uint64_t ms = timer_uptime_ms() - start;
     klog_info("crypt test: 20000 PBKDF2 rounds in %lu ms: %u rounds would take about %lu ms",
               ms, CRYPT_ITERATIONS, ms * (CRYPT_ITERATIONS / 20000));
+}
+
+/* ------------------------------------------- G5's second round -- */
+
+static uint64_t cached_blocks(void)
+{
+    struct block_cache_stats s;
+    block_cache_stats(&s);
+    return s.blocks;
+}
+
+/*
+ * K378: a block read through a volume is cached ONCE - the volume's plain
+ * copy - not a second time encrypted in the cache of the disk under it.
+ * Measured as what the cache gains reading 1 MiB through the volume after
+ * dropping every clean block: 256 blocks, not 512. And the data is
+ * right, written and read past the disk's cache, and on the disk
+ * encrypted.
+ */
+KTEST(crypt_data_is_cached_once)
+{
+    KCHECK_EQ(make_disk(NULL, SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    uint8_t *data = kmalloc(2048 * SECTOR_SIZE), *back = kmalloc(2048 * SECTOR_SIZE);
+    KCHECK(data != NULL && back != NULL);
+    if (v == NULL || data == NULL || back == NULL) {
+        kfree(data);
+        kfree(back);
+        if (v != NULL)
+            crypt_close(v);
+        drop_disk();
+        return;
+    }
+    struct block_device *dev = crypt_device(v);
+    race_fill(data, 4096, 2048);
+    KCHECK_EQ(block_write(dev, 4096, 2048, data), 0);
+    KCHECK_EQ(block_sync(dev), 0);
+    block_cache_drop_clean();
+    uint64_t before = cached_blocks();
+    KCHECK_EQ(block_read(dev, 4096, 2048, back), 0);
+    uint64_t gained = cached_blocks() - before;
+    klog_info("crypt test: 1 MiB read through a volume cached %lu blocks (256: once)",
+              gained);
+    KCHECK(gained >= 256 && gained < 256 + 64);
+    KCHECK(memcmp(back, data, 2048 * SECTOR_SIZE) == 0);
+    /* On the disk: encrypted (not the plain text) and found again after
+     * the volume's own cache is gone. */
+    KCHECK_EQ(crypt_close(v), 0);
+    uint8_t *image = snapshot(SECTORS);
+    KCHECK(image != NULL);
+    if (image != NULL) {
+        KCHECK(memcmp(image + (CRYPT_DATA_OFFSET + 4096) * SECTOR_SIZE, data, SECTOR_SIZE) != 0);
+        kfree(image);
+    }
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
+    if (v != NULL) {
+        memset(back, 0, 2048 * SECTOR_SIZE);
+        KCHECK_EQ(block_read(crypt_device(v), 4096, 2048, back), 0);
+        KCHECK(memcmp(back, data, 2048 * SECTOR_SIZE) == 0);
+        KCHECK_EQ(crypt_close(v), 0);
+    }
+    kfree(data);
+    kfree(back);
+    drop_disk();
+}
+
+/* The volume's own read and write refuse ranges outside it (the sum
+ * with the data offset must stay inside the partition). */
+KTEST(crypt_volume_ops_refuse_ranges_outside_it)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    if (v == NULL) {
+        drop_disk();
+        return;
+    }
+    struct block_device *dev = crypt_device(v);
+    uint8_t *buffer = kzalloc(16 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+    if (buffer != NULL) {
+        KCHECK_EQ(dev->ops->read(dev, dev->sectors, 8, buffer), -EINVAL);
+        KCHECK_EQ(dev->ops->read(dev, dev->sectors - 8, 16, buffer), -EINVAL);
+        KCHECK_EQ(dev->ops->write(dev, dev->sectors, 8, buffer), -EINVAL);
+        KCHECK_EQ(dev->ops->write(dev, UINT64_MAX - 7, 8, buffer), -EINVAL);
+        KCHECK_EQ(dev->ops->read(dev, dev->sectors - 8, 8, buffer), 0);
+        kfree(buffer);
+    }
+    KCHECK_EQ(crypt_close(v), 0);
+    drop_disk();
+}
+
+/* Two opens of one device at the same moment: one volume, not two. */
+struct opener {
+    const char *device;
+    struct crypt_volume *v;
+    int result;
+};
+
+static int open_main(void *arg)
+{
+    struct opener *o = arg;
+    o->result = crypt_open(disk, "root", "pw", o->device, &o->v);
+    return 0;
+}
+
+KTEST(crypt_opens_at_once_make_one_volume)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    if (v != NULL)
+        KCHECK_EQ(crypt_close(v), 0);
+    for (int round = 0; round < 8 && !ktest_ctx->failed; round++) {
+        struct opener o[2] = { { "ktcrypt0", NULL, 1 }, { "ktcrypt1", NULL, 1 } };
+        struct thread *t[2];
+        for (int i = 0; i < 2; i++)
+            t[i] = thread_create("ktcrypt open", open_main, &o[i]);
+        for (int i = 0; i < 2; i++)
+            if (t[i] != NULL)
+                thread_join(t[i]);
+        KCHECK(t[0] != NULL && t[1] != NULL);
+        int opened = (o[0].result == 0) + (o[1].result == 0);
+        int busy = (o[0].result == -EBUSY) + (o[1].result == -EBUSY);
+        if (t[0] != NULL && t[1] != NULL && (opened != 1 || busy != 1))
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "round %d: opens said %d and %d", round,
+                       o[0].result, o[1].result);
+        for (int i = 0; i < 2; i++)
+            if (o[i].result == 0)
+                KCHECK_EQ(crypt_close(o[i].v), 0);
+        KCHECK(!block_in_use(disk));    /* no user left behind by the loser */
+    }
+    drop_disk();
+}
+
+/* A header whose sequence number is at its end opens, but takes no
+ * change: counting on would wrap, and the new copy lose to the old. */
+KTEST(crypt_header_at_its_last_sequence_takes_no_change)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    if (v != NULL)
+        KCHECK_EQ(crypt_close(v), 0);
+    uint8_t *h = kmalloc(4096), *after = kmalloc(4096);
+    KCHECK(h != NULL && after != NULL);
+    if (h == NULL || after == NULL) {
+        kfree(h);
+        kfree(after);
+        drop_disk();
+        return;
+    }
+    KCHECK_EQ(block_read(disk, 0, 8, h), 0);
+    put64(h + 16, UINT64_MAX);                          /* the sequence */
+    KCHECK_EQ(put_header(h), 0);
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
+    if (v != NULL) {
+        KCHECK_EQ(crypt_slot_set(v, "bob", "x", ROUNDS), -ERANGE);
+        KCHECK(!crypt_slot_has(v, "bob"));
+        KCHECK_EQ(crypt_set_ready(v), -ERANGE);
+        KCHECK_EQ(crypt_close(v), 0);
+    }
+    KCHECK_EQ(block_read(disk, 0, 8, after), 0);
+    KCHECK(memcmp(h, after, 4096) == 0);                /* untouched */
+    KCHECK_EQ(block_read(disk, 8, 8, after), 0);
+    KCHECK(memcmp(h, after, 4096) == 0);
+    KCHECK_EQ(crypt_check(disk, "root", "pw"), 0);
+    kfree(h);
+    kfree(after);
+    drop_disk();
+}
+
+/*
+ * Writes the disk under a volume refuses for good are kept in the
+ * VOLUME's cache now (its writes go past the disk's): closing would drop
+ * them, so crypt_close says -EIO and leaves it open; a retry once the
+ * disk works writes them, and then it closes - with the data on the disk.
+ */
+static int failing_write(struct block_device *dev, uint64_t lba, size_t count,
+                         const void *buffer)
+{
+    (void)dev;
+    (void)lba;
+    (void)count;
+    (void)buffer;
+    return -EIO;
+}
+
+KTEST(crypt_close_keeps_a_volume_with_unwritten_data)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    uint8_t *data = kmalloc(8 * SECTOR_SIZE), *back = kmalloc(8 * SECTOR_SIZE);
+    KCHECK(data != NULL && back != NULL);
+    if (v == NULL || data == NULL || back == NULL) {
+        kfree(data);
+        kfree(back);
+        if (v != NULL)
+            crypt_close(v);
+        drop_disk();
+        return;
+    }
+    struct block_device *dev = crypt_device(v);
+    race_fill(data, 800, 8);
+    KCHECK_EQ(block_write(dev, 800, 8, data), 0);
+    saved_ops = disk->ops;
+    cut_ops = *saved_ops;
+    cut_ops.write = failing_write;
+    disk->ops = &cut_ops;
+    for (int i = 0; i < 5 && dev->failed_blocks == 0; i++)
+        KCHECK_EQ(block_sync(dev), -EIO);
+    KCHECK_EQ(dev->failed_blocks, 1);
+    KCHECK(dev->read_only);
+    KCHECK_EQ(crypt_close(v), -EIO);                    /* kept: still open */
+    KCHECK(block_exists("ktcrypt0"));
+    KCHECK_EQ(block_read(dev, 800, 8, back), 0);        /* and readable */
+    KCHECK(memcmp(back, data, 8 * SECTOR_SIZE) == 0);
+    disk->ops = saved_ops;
+    saved_ops = NULL;
+    KCHECK_EQ(block_retry_failed(dev), 0);
+    KCHECK_EQ(dev->failed_blocks, 0);
+    KCHECK_EQ(crypt_close(v), 0);
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
+    if (v != NULL) {
+        memset(back, 0, 8 * SECTOR_SIZE);
+        KCHECK_EQ(block_read(crypt_device(v), 800, 8, back), 0);
+        KCHECK(memcmp(back, data, 8 * SECTOR_SIZE) == 0);
+        KCHECK_EQ(crypt_close(v), 0);
+    }
+    kfree(data);
+    kfree(back);
+    drop_disk();
+}
+
+/* A typed recovery key that is refused leaves nothing of it in `out`. */
+KTEST(crypt_recovery_normalize_wipes_what_it_refuses)
+{
+    char out[40];
+    KCHECK(!crypt_recovery_normalize("ABCD", out, 0));
+    memset(out, 'x', sizeof out);
+    KCHECK(!crypt_recovery_normalize("ABCD-EFGH-JKMN-PQRS-TUVW-XYZ2-3456-789A-B", out,
+                                     sizeof out));              /* 33 letters */
+    bool wiped = true;
+    for (size_t i = 0; i < sizeof out; i++)
+        wiped = wiped && out[i] == 0;
+    KCHECK(wiped);
+    memset(out, 'x', sizeof out);
+    KCHECK(!crypt_recovery_normalize("ABCD-EFGH-0000", out, sizeof out));    /* no 0 */
+    wiped = true;
+    for (size_t i = 0; i < sizeof out; i++)
+        wiped = wiped && out[i] == 0;
+    KCHECK(wiped);
+    KCHECK(crypt_recovery_normalize("abcd-efgh-jkmn-pqrs-tuvw-xyz2-3456-789a", out,
+                                    sizeof out));
+    KCHECK_EQ(strcmp(out, "ABCDEFGHJKMNPQRSTUVWXYZ23456789A"), 0);
+    KCHECK(!crypt_recovery_normalize("ABCDEFGHJKMNPQRSTUVWXYZ23456789A", out, 32));
 }

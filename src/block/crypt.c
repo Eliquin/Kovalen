@@ -2,6 +2,17 @@
  * crypt.c - encrypted volumes: the header and its key slots, the open
  * volume's block device (AES-256-XTS on every sector), and the recovery
  * key. See crypt.h for the format and what it protects against.
+ *
+ * THE DATA AREA AND THE CACHE (G5, K378)
+ * The volume is a disk with a cache of its own: its blocks hold the plain
+ * text. Its reads and writes of the disk under it go PAST that disk's
+ * cache (block_read_direct, block_write_direct): an encrypted copy kept
+ * there too would only take the room of other data, and a read would
+ * cost a copy more. The header, small and read at every open, goes
+ * through the cache as before. Crash safety is unchanged: a write of the
+ * volume reaches the disk under it before crypt_write returns, and the
+ * volume's flush (block_sync of the disk under it) flushes that disk's
+ * own write cache - the order block_sync promises.
  */
 #include "block/crypt.h"
 #include "block/block.h"
@@ -64,6 +75,22 @@ _Static_assert(sizeof(struct header) == HEADER_BYTES, "header size");
 static void seal(struct header *h)
 {
     sha256(h, HEADER_BYTES - 32, h->checksum);
+}
+
+/*
+ * The next sequence number for a change of `h`: 0, or -ERANGE when
+ * the counter is at its end. A copy with the highest sequence wins
+ * (read_header): wrapping to 0 would make the copy written FIRST lose to
+ * the old one if the power went before the second, and a change could be
+ * undone. No volume made here gets near 2^64 changes; a header from the
+ * disk may say anything.
+ */
+static int next_sequence(struct header *h)
+{
+    if (h->sequence == UINT64_MAX)
+        return -ERANGE;
+    h->sequence++;
+    return 0;
 }
 
 static bool all_zero(const void *p, size_t size)
@@ -220,7 +247,11 @@ static int find_slot(const struct header *h, const char *name)
             continue;
         uint8_t tag[16];
         name_tag(s, name, tag);
-        if (memcmp(tag, s->tag, 16) == 0)
+        /* (Constant time, as every compare with something derived from a
+         * secret here; the name may be one a person keeps to themselves.) */
+        bool same = constant_time_equal(tag, s->tag, 16);
+        secure_zero(tag, sizeof tag);
+        if (same)
             return i;
     }
     return -1;
@@ -363,7 +394,10 @@ static int unwrap(const struct header *h, const char *name, const char *password
 
 /* -------------------------------------------------- the open volume -- */
 
-#define BOUNCE_SECTORS 64
+/* A write is encrypted into this many sectors at a time, then written:
+ * 64 KiB, the most the cache hands a driver at once (a clustered
+ * writeback), so one volume write is one command to the disk under it. */
+#define BOUNCE_SECTORS 128
 
 struct crypt_volume {
     struct block_device  dev;           /* "crypt0": what file systems see */
@@ -439,14 +473,27 @@ static bool io_stopped(struct crypt_volume *v)
     return __atomic_load_n(&v->wiped, __ATOMIC_SEQ_CST);
 }
 
+/* Is [lba, lba + count) inside the volume? The cache only asks for its
+ * blocks, but the ops are callable directly (the tests do): the sum
+ * CRYPT_DATA_OFFSET + lba below must stay inside the partition. */
+static bool in_volume(const struct crypt_volume *v, uint64_t lba, size_t count)
+{
+    return count > 0 && lba < v->dev.sectors && count <= v->dev.sectors - lba;
+}
+
 static int crypt_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
     struct crypt_volume *v = dev->driver_data;
+    if (!in_volume(v, lba, count))
+        return -EINVAL;
     if (!io_enter(v))
         return -EIO;
     /* CRYPT_DATA_OFFSET, not v->header's copy: header_valid allows no
-     * other, and the header may be rewritten (under v->lock) meanwhile. */
-    int err = block_read(v->under, CRYPT_DATA_OFFSET + lba, count, buffer);
+     * other, and the header may be rewritten (under v->lock) meanwhile.
+     * Past the disk's cache, straight into the caller's buffer (the
+     * volume's cache block or staging buffer), decrypted in place: no
+     * copy, and no encrypted block cached (K378). */
+    int err = block_read_direct(v->under, CRYPT_DATA_OFFSET + lba, count, buffer);
     if (err == 0)
         aes_xts_decrypt(&v->xts, lba, SECTOR_SIZE, count, buffer, buffer);
     io_leave(v);
@@ -457,6 +504,8 @@ static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, con
 {
     struct crypt_volume *v = dev->driver_data;
     const uint8_t *in = buffer;
+    if (!in_volume(v, lba, count))
+        return -EINVAL;
     /* In before the lock: stop_io waits for us without holding it. */
     if (!io_enter(v))
         return -EIO;
@@ -465,7 +514,7 @@ static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, con
     while (err == 0 && count > 0) {
         size_t n = count < BOUNCE_SECTORS ? count : BOUNCE_SECTORS;
         aes_xts_encrypt(&v->xts, lba, SECTOR_SIZE, n, in, v->bounce);
-        err = block_write(v->under, CRYPT_DATA_OFFSET + lba, n, v->bounce);
+        err = block_write_direct(v->under, CRYPT_DATA_OFFSET + lba, n, v->bounce);
         lba += n;
         in += n * SECTOR_SIZE;
         count -= n;
@@ -475,8 +524,9 @@ static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, con
     return err;
 }
 
-/* Our cache's blocks went to the disk under us (into ITS cache): now
- * make that permanent too. */
+/* Our cache's blocks went to the disk under us (past its cache): now make
+ * that permanent - block_sync of that disk flushes its write cache (and
+ * says if it holds unwritten data: WHEN WRITES FAIL, block.h). */
 static int crypt_flush(struct block_device *dev)
 {
     struct crypt_volume *v = dev->driver_data;
@@ -493,8 +543,29 @@ static const struct block_ops crypt_ops = {
     .flush = crypt_flush,
 };
 
-/* Set up the volume on `under` with `key` (wiped by the caller) and the
- * header `h`, registering its disk. */
+/*
+ * Take `dev` for a volume being made or opened: 0 if nobody uses it, and
+ * from then on the caller is its user (as a mount is) - or -EBUSY. Under
+ * volumes_lock, so two crypt_create / crypt_open of one device can't both
+ * pass the check: before G5's second round the check came first and the
+ * user was taken only after the password's PBKDF2 (seconds), so two opens
+ * at once could set up two volumes - two caches - on the same sectors,
+ * and a create meanwhile could write a new header under an open volume.
+ * The user is the volume's once open_with succeeds; on any failure
+ * before, the caller gives it back (block_put_user).
+ */
+static int take_device(struct block_device *dev)
+{
+    mutex_lock(&volumes_lock);
+    int err = block_in_use(dev) ? -EBUSY : 0;
+    if (err == 0)
+        block_get_user(dev);
+    mutex_unlock(&volumes_lock);
+    return err;
+}
+
+/* Set up the volume on `under` (taken: take_device) with `key` (wiped by
+ * the caller) and the header `h`, registering its disk. */
 static int open_with(struct block_device *under, const struct header *h, int current,
                      const uint8_t key[VOLUME_KEY], const char *device_name,
                      struct crypt_volume **out)
@@ -536,11 +607,9 @@ static int open_with(struct block_device *under, const struct header *h, int cur
         kfree(v);
         return -ENODEV;
     }
-    v->under = under;
-    block_get_user(under);              /* nothing else mounts or formats it */
+    v->under = under;                   /* its user is ours now (take_device) */
     int err = block_register(&v->dev);
     if (err < 0) {
-        block_put_user(under);
         block_put(under);
         aes_xts_wipe(&v->xts);
         kfree(bounce);
@@ -565,6 +634,7 @@ bool crypt_probe(struct block_device *dev, bool *ready, uint8_t volume_id[16])
         *ready = (h->flags & FLAG_READY) != 0;
     if (found && volume_id != NULL)
         memcpy(volume_id, h->volume_id, 16);
+    secure_zero(h, sizeof *h);
     kfree(h);
     return found;
 }
@@ -574,12 +644,15 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
 {
     if (!block_writable(dev))           /* read-only, but for a stick's own space */
         return -EROFS;
-    if (block_in_use(dev))
-        return -EBUSY;
     if (dev->sectors < CRYPT_MIN_SECTORS)
         return -ENOSPC;
     if (new_slot_iterations(iterations) == 0)
         return -EINVAL;
+    /* Ours from here (nothing mounts, formats or opens it meanwhile);
+     * given back below unless the volume is open at the end. */
+    int taken = take_device(dev);
+    if (taken < 0)
+        return taken;
     struct header *h = kzalloc(sizeof *h);
     uint8_t *key = kmalloc(VOLUME_KEY);
     uint8_t *zeros = kzalloc(BOUNCE_SECTORS * SECTOR_SIZE);
@@ -609,12 +682,15 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
     }
     if (err == 0) {
         /* Whatever was in the header area and the first and last MiB of
-         * the data (where file systems keep their signatures) goes. */
+         * the data (where file systems keep their signatures) goes - past
+         * the cache (K378: 3 MiB of zeros would only push other data out
+         * of it); write_header's syncs below make it permanent before the
+         * header that says "volume" is written. */
         for (uint64_t s = 0; err == 0 && s < CRYPT_DATA_OFFSET + 2048; s += BOUNCE_SECTORS)
-            err = block_write(dev, s, BOUNCE_SECTORS, zeros);
+            err = block_write_direct(dev, s, BOUNCE_SECTORS, zeros);
         uint64_t end = dev->sectors;
         for (uint64_t s = end - 2048; err == 0 && s + BOUNCE_SECTORS <= end; s += BOUNCE_SECTORS)
-            err = block_write(dev, s, BOUNCE_SECTORS, zeros);
+            err = block_write_direct(dev, s, BOUNCE_SECTORS, zeros);
     }
     if (err == 0) {
         /* Both copies are new: write copy B first, as for any change. */
@@ -622,6 +698,8 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
     }
     if (err == 0)
         err = open_with(dev, h, 0, key, device_name, out);
+    if (err < 0)
+        block_put_user(dev);            /* take_device's, not the volume's */
     if (err == 0)
         klog_info("Encrypted volume: made on %s (%lu MiB of data, AES-256-XTS%s)", dev->name,
                   (h->data_sectors * SECTOR_SIZE) >> 20,
@@ -643,21 +721,34 @@ int crypt_open(struct block_device *dev, const char *name, const char *password,
     uint8_t *key = kmalloc(VOLUME_KEY);
     int current = 0;
     bool both_good = false;
-    int err = h == NULL || key == NULL ? -ENOMEM : read_header(dev, h, &current, &both_good);
-    if (err == 0 && block_in_use(dev))
-        err = -EBUSY;
+    /* Taken first, the header read after: no create can write another
+     * between the read and the open. */
+    int err = h == NULL || key == NULL ? -ENOMEM : take_device(dev);
+    bool taken = err == 0;
+    if (err == 0)
+        err = read_header(dev, h, &current, &both_good);
     if (err == 0)
         err = unwrap(h, name, password, key);
     if (err == 0)
         err = open_with(dev, h, current, key, device_name, out);
+    if (err < 0 && taken)
+        block_put_user(dev);
     if (err == 0 && !both_good && !(*out)->dev.read_only) {
-        /* One copy was torn or old: both the same again (the newest). */
+        /* One copy was torn or old: both the same again (the newest). On
+         * the copy in memory only if it was written: a header that can't
+         * count further (next_sequence) is left as it is - it opens. */
         mutex_lock(&(*out)->lock);
-        struct header *fresh = &(*out)->header;
-        fresh->sequence++;
-        if (write_header(dev, fresh, current) == 0)
-            klog_info("Encrypted volume on %s: its second header copy was repaired",
-                      dev->name);
+        struct header *fresh = kmalloc(sizeof *fresh);
+        if (fresh != NULL) {
+            *fresh = (*out)->header;
+            if (next_sequence(fresh) == 0 && write_header(dev, fresh, current) == 0) {
+                (*out)->header = *fresh;
+                klog_info("Encrypted volume on %s: its second header copy was repaired",
+                          dev->name);
+            }
+            secure_zero(fresh, sizeof *fresh);
+            kfree(fresh);
+        }
         mutex_unlock(&(*out)->lock);
     }
     if (key != NULL)
@@ -678,6 +769,8 @@ int crypt_check(struct block_device *dev, const char *name, const char *password
         err = unwrap(h, name, password, key);
     if (key != NULL)
         secure_zero(key, VOLUME_KEY);
+    if (h != NULL)
+        secure_zero(h, sizeof *h);
     kfree(key);
     kfree(h);
     return err;
@@ -698,10 +791,10 @@ static int change_header(struct crypt_volume *v,
     mutex_lock(&v->lock);
     *h = v->header;
     int err = io_stopped(v) ? -EIO : change(v, h, arg);
-    if (err == 0) {
-        h->sequence++;
+    if (err == 0)
+        err = next_sequence(h);
+    if (err == 0)
         err = write_header(v->under, h, v->current);
-    }
     if (err == 0) {
         v->header = *h;
         /* Both copies hold it now; the one written last is "current". */
@@ -829,7 +922,18 @@ int crypt_close(struct crypt_volume *v)
 {
     if (block_in_use(&v->dev))
         return -EBUSY;
+    /*
+     * Writes the disk under the volume refused (three times: WHEN WRITES
+     * FAIL, block.h) are kept in the VOLUME's cache - its writes go past
+     * the disk's cache, so it is the volume's blocks that are kept - and
+     * unregistering would throw them away. Kept, the volume stays open
+     * (its keys with it) until a person retries or discards them, as for
+     * a plain disk. A sync that fails for another reason (data already
+     * lost, a flush refused) leaves nothing more to keep: closed.
+     */
     block_sync(&v->dev);
+    if (__atomic_load_n(&v->dev.failed_blocks, __ATOMIC_RELAXED) > 0)
+        return -EIO;
     int err = block_unregister(&v->dev);
     if (err < 0)
         return err;
@@ -920,8 +1024,12 @@ int crypt_recovery_make(char *out)
     return 0;
 }
 
+/* A recovery key is a password: what was copied of one that is refused
+ * is wiped from `out`, not left there half. */
 bool crypt_recovery_normalize(const char *typed, char *out, size_t size)
 {
+    if (size == 0)
+        return false;
     size_t n = 0;
     for (; *typed; typed++) {
         char c = *typed;
@@ -929,10 +1037,16 @@ bool crypt_recovery_normalize(const char *typed, char *out, size_t size)
             continue;
         if (c >= 'a' && c <= 'z')
             c = (char)(c - 32);
-        if (strchr(recovery_alphabet, c) == NULL || n + 1 >= size)
+        if (strchr(recovery_alphabet, c) == NULL || n + 1 >= size) {
+            secure_zero(out, size);
             return false;
+        }
         out[n++] = c;
     }
     out[n] = '\0';
-    return n == 32;
+    if (n != 32) {
+        secure_zero(out, size);
+        return false;
+    }
+    return true;
 }
