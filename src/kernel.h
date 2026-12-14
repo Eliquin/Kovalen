@@ -7,7 +7,7 @@
 /* The kernel's name, e.g. "Helium-166" (see boot/build_info.h). */
 #define KOVALEN_VERSION kovalen_kernel_name
 
-/* Print the list of RAM areas that the bootloader gave us. */
+/* Print the list of RAM areas that the bootloader gave us (boot/boot_log.c). */
 void print_memory_map(void);
 
 #endif

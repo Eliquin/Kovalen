@@ -452,7 +452,7 @@ the stages before the timer runs get times):
 
 ```
 Boot stage: storage - 9 ms (from 790 to 799 ms)
-Boot complete in 294 ms (854 ms from the kernel's first instruction)
+Boot complete in 854 ms from the kernel's first instruction (timer: 294 ms); slowest: core drivers 310 ms, boot files 205 ms, devices 96 ms
 ```
 
 Each has a deadline, far above what a working machine takes, and a
@@ -472,10 +472,33 @@ it runs, with what the boot thread waits for (`Watchdog: boot stage
 driver that hangs while it starts is seen, not just a frozen progress
 bar. A stage that ends late is logged as late.
 
+Two optional stages are **contained**: storage and network start their
+controllers (AHCI, NVMe; the network adapters) in a worker thread, and
+the boot waits for it only until the stage's deadline. A controller that
+never answers then costs the boot that deadline, not the boot: `Boot
+stage: storage had a problem - did not finish within its deadline of
+30000 ms; the boot goes on without it`. The worker is left to finish on
+its own; if it does after the DMA lockdown, its device is blocked
+already - the safe side.
+
+A **hung** stage - any other, still running at its deadline plus 15 s -
+is acted on in a release build (a development build only reports it, so
+it can be looked at; `bootstage.hang=act` acts there too, for the tests).
+A fatal stage, or any stage before the file system is up, ends with a
+crash report naming the stage and what the boot thread waits for; a
+later one opens the rescue console in a thread of its own, with that
+reason, and no services start. The chipset's hardware watchdog, for a
+hang the watchdog thread can't see, is K371 (G6).
+
+When the kernel's part ends, one line says where the time went:
+`Boot complete in 854 ms from the kernel's first instruction (timer:
+294 ms); slowest: core drivers 310 ms, ...` (the three slowest stages).
+
 `bootstage.fail=<stage>` and `bootstage.stall=<stage>` (the words are the
 names without spaces: `filesystems`, `coredrivers`, ...) make a stage
-fail or overrun its deadline, to test the answers; a release build
-ignores them. `make test-boot-stages` (`tests/boot-stage-test.sh`) boots
+fail or overrun its deadline (in its worker, for a contained one; long
+enough to be acted on with `bootstage.hang=act`), to test the answers; a
+release build ignores the first two. `make test-boot-stages` (`tests/boot-stage-test.sh`) boots
 each answer; the KTESTs in `src/boot/boot_stage_test.c` check the table,
 the arithmetic and this boot's stages.
 

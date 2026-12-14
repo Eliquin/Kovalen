@@ -13,8 +13,16 @@
 #   fail-filesystems     recoverable: the rescue console, no services
 #   fail-bootfiles       recoverable, before the timer runs: the same
 #   fail-memory          fatal: a kernel crash report naming the stage
-#   stall-network        past its deadline: the watchdog reports it while
-#                        it runs, the stage is logged as late, login screen
+#   stall-network        contained (its work in a worker): the boot stops
+#                        waiting at the deadline, the stage is recorded as
+#                        "did not finish", the boot goes on, login screen
+#   stall-devices        not contained: the watchdog reports it while it
+#                        runs, the stage is logged as late, login screen
+#   hang-security        stalled past deadline + grace with
+#                        bootstage.hang=act (a release's behaviour): acted
+#                        on - the rescue console, no services
+#   hang-devices         the same before the file system is up: the stop
+#                        screen, naming the stage
 #   stall-memory         too early to stall (no scheduler): said so, boots
 #   release-ignores      a release stick ignores bootstage.*: login screen
 #
@@ -35,7 +43,10 @@ CASES=(
 "fail-filesystems |dev    |rescue:boot stage 'file systems' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-bootfiles   |dev    |rescue:boot stage 'boot files' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-memory      |dev    |crash:boot stage 'memory' failed: it was made to fail"
-"stall-network    |dev    |boot:Watchdog: boot stage 'network' late|over its deadline of 10000 ms"
+"stall-network    |dev    |boot:Boot stage: network had a problem - did not finish within its deadline of 10000 ms|Boot stage: its worker stalls"
+"stall-devices    |dev    |boot:Watchdog: boot stage 'devices' late|over its deadline of 10000 ms"
+"hang-security    |dev    |rescue:boot stage 'security' did not finish in|The rescue console opens; no services start"
+"hang-devices     |dev    |crash:boot stage 'devices' did not finish in"
 "stall-memory     |dev    |boot:Boot stage: memory can't stall"
 "release-ignores  |release|boot:'bootstage.fail' and 'bootstage.stall' ignored - a release build does not test its boot"
 )
@@ -49,6 +60,9 @@ prepare() {
     fail-bootfiles)   option "$s" bootstage.fail=bootfiles ;;
     fail-memory)      option "$s" bootstage.fail=memory ;;
     stall-network)    option "$s" bootstage.stall=network ;;
+    stall-devices)    option "$s" bootstage.stall=devices ;;
+    hang-security)    option "$s" "bootstage.stall=security bootstage.hang=act" ;;
+    hang-devices)     option "$s" "bootstage.stall=devices bootstage.hang=act" ;;
     stall-memory)     option "$s" bootstage.stall=memory ;;
     release-ignores)  option "$s" bootstage.fail=filesystems ;;
     *) echo "unknown case $name" >&2; return 1 ;;

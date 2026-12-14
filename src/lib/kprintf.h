@@ -43,6 +43,12 @@ void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
  */
 void console_draw(void (*draw)(void *context), void *context);
 
+/* Run fn(context) while holding the console, for a change to the
+ * screen's state that no printing may see half done (a back buffer or
+ * the scrollback attached). Same lock as console_draw; the name says why
+ * it is taken. Not in interrupt handlers. */
+void console_locked(void (*fn)(void *context), void *context);
+
 /*
  * Print one complete line (or several, for a wrapped message), with the
  * screen and the serial port getting different versions: colours for the

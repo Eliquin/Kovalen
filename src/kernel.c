@@ -44,6 +44,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "kernel.h"
+#include "boot/boot_log.h"
 #include "boot/boot_info.h"
 #include "boot/verified_boot.h"
 #include "arch/x86_64/cpu.h"
@@ -82,6 +83,7 @@
 #include "session/session.h"
 #include "lib/errno.h"
 #include "lib/format.h"
+#include "lib/string.h"
 #include "abi/process.h"
 #include "proc/process.h"
 #include "security/security.h"
@@ -100,7 +102,6 @@
 #include "drivers/acpi.h"
 #include "drivers/acpi/aml.h"
 #include "block/block.h"
-#include "fs/vfs.h"
 #include "fs/storage.h"
 #include "fs/diskservice.h"
 #include "session/homes.h"
@@ -118,6 +119,8 @@
 
 /* Size of the kernel's main stack (allocated in phase 1). */
 #define BOOT_STACK_PAGES 16             /* 64 KiB */
+
+#define KIB(bytes) ((bytes) / 1024)
 
 /* That stack, handed to the scheduler in phase 2. */
 static uint8_t *boot_stack;
@@ -155,247 +158,6 @@ static void pmm_setup(void)
     pmm_init(regions, count);
 }
 
-static uint64_t free_mib(void)
-{
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages * PAGE_SIZE / (1024 * 1024);
-}
-
-void print_memory_map(void)
-{
-    const struct boot_info *boot = boot_info();
-
-    kprintf("Physical memory map (from the bootloader):\n");
-    kprintf("  %-18s %-18s %10s  %s\n", "Start", "End", "Size KiB", "Type");
-    for (size_t i = 0; i < boot->memory_count; i++) {
-        const struct boot_memory_region *r = &boot->memory[i];
-        kprintf("  %016lx   %016lx   %10lu  %s\n", r->base, r->base + r->length,
-                r->length / 1024, boot_memory_type_name(r->type));
-    }
-    if (boot->memory_dropped > 0)
-        kprintf("  WARNING: %lu memory map entries were ignored\n", boot->memory_dropped);
-
-    struct pmm_stats p;
-    pmm_get_stats(&p);
-    if (p.lost_pages > 0)
-        kprintf("  WARNING: %lu usable pages ignored (too many regions)\n", p.lost_pages);
-    struct vmm_stats v;
-    vmm_get_stats(&v);
-    kprintf("  no-execute protection: %s\n", v.nx_supported ? "on" : "NOT SUPPORTED by this CPU");
-    kprintf("  caching: %s; global pages: %s\n",
-            v.pat_supported ? "own page attribute table (write-combining screen)"
-                            : "CPU defaults (NO page attribute table)",
-            v.global_pages ? "on" : "not supported");
-    kprintf("  kernel area: %lu of %lu pages, %lu blocks (%lu device mappings)\n",
-            v.kva_used_pages, v.kva_total_pages, v.kva_allocations, v.kva_device_mappings);
-}
-
-/* --------------------------------------------------------------------------
- * The boot log: what each step found, for the boot screen (and `log`).
- * -------------------------------------------------------------------------- */
-
-#define KIB(bytes) ((bytes) / 1024)
-#define MIB(bytes) ((bytes) / (1024 * 1024))
-
-/* The linker script marks where each part of the kernel image is. */
-extern char __kernel_start[], __kernel_end[];
-extern char __kernel_text_start[], __kernel_text_end[];
-extern char __kernel_rodata_start[], __kernel_rodata_end[];
-extern char __kernel_data_start[], __kernel_data_end[];
-
-/*
- * The size of the part of the kernel image between two linker symbols.
- * Each symbol is its own object as far as C is concerned, so subtracting
- * the pointers (`end - start`) is formally undefined - C only allows that
- * within one array. Converting both to integers first is the correct way
- * to do address arithmetic on separate linker-defined addresses.
- */
-static inline uint64_t span_bytes(const char *start, const char *end)
-{
-    return (uint64_t)((uintptr_t)end - (uintptr_t)start);
-}
-
-static void log_bootloader(void)
-{
-    const struct boot_info *boot = boot_info();
-    klog_ok("Bootloader handoff: %s%s%s", boot->bootloader_name,
-            boot->bootloader_version[0] ? " " : "", boot->bootloader_version);
-    klog_detail("Started by %s firmware", boot_firmware_name(boot->firmware));
-    klog_detail("Kernel loaded at physical address %p, running at %p",
-                (void *)boot->kernel_physical_base, (void *)boot->kernel_virtual_base);
-    klog_detail("Command line: %s", boot->cmdline[0] ? boot->cmdline : "(empty)");
-    klog_detail("%lu memory map entries, %lu file(s) loaded with the kernel",
-                (uint64_t)boot->memory_count, (uint64_t)boot->module_count);
-    if (boot->memory_dropped > 0)
-        klog_warn("%lu memory map entries ignored (more than %d)", boot->memory_dropped,
-                  BOOT_MAX_MEMORY_REGIONS);
-    if (boot->memory_invalid > 0)
-        klog_warn("%lu memory map entries with no length or past the physical address space: "
-                  "dropped or cut short", boot->memory_invalid);
-}
-
-static void log_screen(void)
-{
-    const struct boot_info *boot = boot_info();
-    klog_ok("Display: %lu x %lu pixels, 32-bit colour", boot->framebuffer_width,
-            boot->framebuffer_height);
-    klog_detail("Text console: %lu x %lu characters", screen_columns(), screen_rows());
-    klog_detail("Framebuffer at physical address %p, %lu bytes per row",
-                (void *)boot->framebuffer_physical, boot->framebuffer_pitch);
-}
-
-static void log_cpu(void)
-{
-    const struct cpu_info *cpu = cpu_info();
-    klog_ok("CPU: %s", cpu->brand[0] ? cpu->brand : cpu->vendor);
-    klog_detail("%s, family %u, model %u, stepping %u", cpu->vendor, cpu->family,
-                cpu->model, cpu->stepping);
-    char features[256];
-    cpu_info_feature_names(features, sizeof features);
-    klog_detail("Features: %s", features[0] ? features : "(none reported)");
-    if (cpu->physical_address_bits > 0)
-        klog_detail("Addresses: %u-bit physical, %u-bit virtual",
-                    cpu->physical_address_bits, cpu->virtual_address_bits);
-    klog_detail("Logical processors: %u", cpu->logical_processors);
-    const char *hypervisor = cpu_hypervisor_name();
-    if (hypervisor != NULL)
-        klog_detail("Running in a virtual machine: %s", hypervisor);
-    else
-        klog_detail("Running on real hardware (no hypervisor reported)");
-}
-
-static void log_cpu_tables(void)
-{
-    klog_ok("CPU tables loaded: GDT, TSS and IDT");
-    klog_detail("GDT: kernel and user code/data segments, plus the TSS");
-    klog_detail("TSS: emergency stacks for double faults, NMIs and machine checks");
-    klog_detail("IDT: 32 CPU exception handlers and 16 hardware interrupt handlers");
-}
-
-/* What the memory map says, added up by kind. */
-/*
- * The boot log's memory lines. The categories (reported, managed,
- * available, reserved, reclaimable) are defined in mm/mem_stats.h: the
- * firmware's map is NOT a measurement of installed RAM, so it is never
- * called that.
- */
-static void log_physical_memory(void)
-{
-    struct mem_map_summary m;
-    struct pmm_stats p;
-    mem_map_summarize(&m);
-    pmm_get_stats(&p);
-    klog_ok("Physical memory: %lu MiB reported as RAM by the firmware; %lu MiB available",
-            MIB(m.reported_ram), free_mib());
-    klog_detail("Managed by the page allocator: %lu MiB in %lu region(s); its bitmap "
-                "uses %lu KiB", MIB(p.total_pages * PAGE_SIZE), p.region_count,
-                KIB(p.bitmap_pages * PAGE_SIZE));
-    klog_detail("Reclaimable: %lu KiB of bootloader data (given back after the boot), "
-                "%lu KiB of ACPI tables (kept for power-off)",
-                KIB(m.bootloader), KIB(m.acpi_tables));
-    klog_detail("Reserved RAM: %lu KiB kernel and modules, %lu KiB firmware storage",
-                KIB(m.kernel_and_modules), KIB(m.acpi_nvs));
-    /* Plain "reserved" areas are mostly device address ranges, not RAM:
-     * shown apart, never added to the RAM figures. */
-    klog_detail("Not RAM: %lu reserved area(s) for firmware and devices, %lu MiB; "
-                "screen memory %lu KiB", m.other_reserved_areas, MIB(m.other_reserved),
-                KIB(m.framebuffer));
-    if (m.bad > 0)
-        klog_warn("%lu KiB of RAM is marked as broken and will not be used", KIB(m.bad));
-    if (m.unknown > 0)
-        klog_warn("%lu KiB of the memory map has a type we don't know; left alone",
-                  KIB(m.unknown));
-    if (p.lost_pages > 0)
-        klog_warn("%lu usable pages ignored (too many memory regions)", p.lost_pages);
-}
-
-static void log_virtual_memory(void)
-{
-    struct vmm_stats v;
-    vmm_get_stats(&v);
-    klog_ok("Virtual memory: the kernel's own page tables are active");
-    klog_detail("Kernel image: %lu KiB at %p (code %lu KiB, constants %lu KiB, data %lu KiB)",
-                KIB(span_bytes(__kernel_start, __kernel_end)), (void *)__kernel_start,
-                KIB(span_bytes(__kernel_text_start, __kernel_text_end)),
-                KIB(span_bytes(__kernel_rodata_start, __kernel_rodata_end)),
-                KIB(span_bytes(__kernel_data_start, __kernel_data_end)));
-    klog_detail("All RAM is also mapped at %p (the direct map)", (void *)hhdm_offset);
-    klog_detail("Code is never writable, data never executable (W^X)");
-    if (v.nx_supported)
-        klog_detail("No-execute protection: on");
-    else
-        klog_warn("This CPU has no no-execute (NX) support: data pages stay executable");
-    if (!v.pat_supported)
-        klog_warn("This CPU has no page attribute table: the screen is write-through, "
-                  "not write-combining (slower drawing)");
-    if (!v.global_pages)
-        klog_detail("This CPU has no global pages: kernel TLB entries are refilled on "
-                    "every process switch");
-}
-
-/* "greet, hello, inputtest, ..." - the programs the bootloader loaded. */
-static void log_programs(void)
-{
-    size_t count = program_count();
-    if (count == 0) {
-        klog_warn("No programs were loaded with the kernel (limine.conf module_path)");
-        return;
-    }
-    klog_ok("%lu program(s) loaded with the kernel, in /bin", (uint64_t)count);
-    char names[256];
-    size_t length = 0;
-    names[0] = '\0';
-    for (size_t i = 0; i < count; i++) {
-        int n = (int)ksnprintf(names + length, sizeof names - length, "%s%s",
-                               i > 0 ? ", " : "", program_name(i));
-        if (n < 0 || length + (size_t)n >= sizeof names) {
-            names[length] = '\0';
-            break;                      /* out of room: the rest is in `programs` */
-        }
-        length += (size_t)n;
-    }
-    klog_detail("%s", names);
-    /* The pictures (icons, wallpaper) for graphical programs. Not having
-     * them is not a problem for the system, only for those programs. */
-    size_t pictures = boot_file_count(BOOT_FOLDER_RESOURCES);
-    if (pictures > 0)
-        klog_ok("%lu picture(s) for graphical programs, in /res", (uint64_t)pictures);
-    else
-        klog_info("No pictures in /res: graphical programs will look plainer");
-    size_t defaults = boot_file_count(BOOT_FOLDER_DEFAULTS);
-    if (defaults > 0)
-        klog_ok("%lu file(s) of default settings, in /res/defaults", (uint64_t)defaults);
-    if (boot_info()->modules_dropped > 0)
-        klog_warn("%lu boot file(s) ignored; the first: %s", boot_info()->modules_dropped,
-                  boot_info()->modules_drop_reason);
-}
-
-/*
- * The PCI devices, one detail line each - except the many identical
- * "PCI bridge" entries (a VMware VM has dozens of them, one per virtual
- * PCI Express slot), which are only counted.
- */
-static void log_pci(size_t count)
-{
-    klog_ok("PCI bus: %lu device(s)", (uint64_t)count);
-    size_t bridges = 0;
-    for (size_t i = 0; i < count; i++) {
-        const struct pci_device *d = pci_device_at(i);
-        if (d == NULL)
-            continue;
-        if (d->class_code == 0x06 && d->subclass == 0x04) {
-            bridges++;
-            continue;
-        }
-        klog_detail("%02x:%02x.%x %s %s [%04x:%04x]", d->bus, d->slot, d->function,
-                    pci_vendor_name(d->vendor_id), pci_class_name(d),
-                    d->vendor_id, d->device_id);
-    }
-    if (bridges > 0)
-        klog_detail("... and %lu PCI-to-PCI bridge(s)", (uint64_t)bridges);
-}
-
 static size_t count_mounts(void)
 {
     size_t n = 0;
@@ -421,9 +183,12 @@ static void input_devices_init(void)
         klog_info("No PS/2 controller: the keyboard and mouse can only be USB");
         return;
     }
-    klog_ok("PS/2 controller: %s%s%s", ps2_port_exists(PS2_KEYBOARD) ? "keyboard port" : "",
-            ps2_port_exists(PS2_KEYBOARD) && ps2_port_exists(PS2_MOUSE) ? " and " : "",
-            ps2_port_exists(PS2_MOUSE) ? "mouse port" : "");
+    bool keyboard_port = ps2_port_exists(PS2_KEYBOARD), mouse_port = ps2_port_exists(PS2_MOUSE);
+    if (!keyboard_port && !mouse_port)
+        klog_warn("PS/2 controller: neither its keyboard nor its mouse port answers");
+    else
+        klog_ok("PS/2 controller: %s%s%s", keyboard_port ? "keyboard port" : "",
+                keyboard_port && mouse_port ? " and " : "", mouse_port ? "mouse port" : "");
     bool have_mouse = mouse_init();
     bool have_keyboard = keyboard_init();
     ps2_start();
@@ -486,7 +251,7 @@ static void attach_scrollback(void)
     size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     r.memory = vmm_alloc(pages, VMM_WRITE);
     if (r.memory != NULL)
-        console_draw(attach_scrollback_locked, &r);
+        console_locked(attach_scrollback_locked, &r);
     if (r.attached) {
         klog_ok("Console scrollback: %lu KiB of RAM for the last lines that scrolled away "
                 "(Shift+Page Up)", (uint64_t)KIB(size));
@@ -506,7 +271,7 @@ static void attach_back_buffer(void)
     size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     r.memory = vmm_alloc(pages, VMM_WRITE);
     if (r.memory != NULL)
-        console_draw(attach_back_buffer_locked, &r);
+        console_locked(attach_back_buffer_locked, &r);
     if (r.attached) {
         klog_ok("Screen back buffer: %lu KiB of RAM for fast scrolling", (uint64_t)KIB(size));
     } else {
@@ -518,223 +283,270 @@ static void attach_back_buffer(void)
     attach_scrollback();
 }
 
-/* Start the parked processors and report how it went. */
-static void log_processors(void)
-{
-    const char *problem = NULL;
-    uint32_t online = smp_start_others(&problem);
-    if (online > 1) {
-        klog_ok("Multiprocessing: %u processors run threads", online);
-        /* Counts per millisecond / 1000 = MHz, with one decimal. */
-        unsigned long per_ms = lapic_timer_counts_per_ms();
-        klog_detail("Local APIC timers count at %lu.%lu MHz (%s mode); "
-                    "device interrupts go to processor 0",
-                    per_ms / 1000, per_ms % 1000 / 100,
-                    lapic_x2apic_mode() ? "x2APIC" : "xAPIC");
-    } else {
-        klog_info("Multiprocessing: 1 processor runs threads");
-    }
-    {
-        char layout[128];
-        smp_topology_text(layout, sizeof layout);
-        klog_detail("Processor layout: %s", layout);
-    }
-    if (problem != NULL)
-        boot_stage_fail("%s; %u processor(s) run threads", problem, online); /* optional */
-}
-
-/* Progress bar steps: how far the boot is, and what it is doing. */
 #define STEP(percent, task) boot_screen_progress((percent), (task))
 
 static void start_process_one(void);
+static void rescue_without_services(const char *reason);
 
-__attribute__((noreturn)) static void kmain_phase2(void)
+/* ---- contained stages' work (boot/boot_stage.h: run in a worker) ---- */
+
+/* What the disk controllers found. Static: a worker the boot stopped
+ * waiting for still writes here; then nobody reads it. */
+static struct {
+    size_t sata, nvme;
+} disk_controllers;
+
+static void start_disk_controllers(void *argument)
 {
-    klog_ok("Kernel stack: %d KiB, with a guard page below it",
-            BOOT_STACK_PAGES * (int)PAGE_SIZE / 1024);
+    typeof(disk_controllers) *found = argument;
+    found->sata = ahci_init();
+    found->nvme = nvme_init();
+}
 
-    boot_stage_begin(BOOT_STAGE_BOOT_FILES);
+static void start_network_adapters(void *argument)
+{
+    (void)argument;
+    netdev_init();
+}
+
+/* ---- a hung boot stage (boot/boot_stage.h, from the watchdog) ---- */
+
+static char hang_reason[160];
+
+/* Set once the file system is up (step_file_system): from then on the
+ * rescue console has what it needs - the accounts, /bin, /tmp. */
+static bool rescue_possible;            /* atomic */
+
+static int mount_volumes_thread(void *argument)
+{
+    (void)argument;
+    storage_automount();                /* no disk service: every volume */
+    return 0;
+}
+
+static int hang_rescue_thread(void *argument)
+{
+    const char *reason = argument;
+    boot_screen_finish(false);          /* the console, not the bar */
+    /* The console first - it is the point; the volumes after, in a thread
+     * of their own: the hung stage may hold what mounting needs. */
+    session_rescue(reason);
+    struct thread *t = thread_create("rescue volumes", mount_volumes_thread, NULL);
+    if (t != NULL)
+        thread_detach(t);
+    else
+        klog_warn("Rescue: no thread to mount the volumes (out of memory); the disks are not "
+                  "mounted");
+    session_console_thread();
+}
+
+/* Called once, in the watchdog's thread, in a release build (or with
+ * bootstage.hang=act): the boot thread is stuck in `stage`. A fatal
+ * stage's kernel can't be trusted to run, and before the file system is
+ * up a rescue console has nothing to run with: stop with the report,
+ * which names the stage and what the boot thread waits for. Later: the
+ * rescue console, in a thread of its own, so the machine can be used and
+ * the log read. Best effort - if the boot thread hangs holding what the
+ * console needs, that waits too. Should the boot thread get going again,
+ * it ends at the end of its stages (kmain_phase2) without starting the
+ * services. */
+static void boot_stage_hang_answer(enum boot_stage stage, const char *why)
+{
+    if (boot_stage_info(stage)->class == BOOT_STAGE_FATAL)
+        panic("%s", why);
+    if (!__atomic_load_n(&rescue_possible, __ATOMIC_ACQUIRE))
+        panic("%s; too early for the rescue console (no file system yet)", why);
+    klog_fail("Boot stage: %s. The rescue console opens; no services start", why);
+    strlcpy(hang_reason, why, sizeof hang_reason);
+    struct thread *t = thread_create("rescue console", hang_rescue_thread, hang_reason);
+    if (t == NULL)
+        panic("%s; and no memory for the rescue console's thread", why);
+    thread_detach(t);
+}
+
+/*
+ * PHASE 2: the boot's steps after the switch to the kernel's own stack,
+ * one named function each, in the order of the table below. Each step
+ * names the stage it starts (or BOOT_STAGES: it is part of the stage
+ * before) and the words on the progress bar; the bar's percentage comes
+ * from the step's place in the table, from PHASE2_FIRST to PHASE2_LAST,
+ * so a new step needs no renumbering. Steps run in the boot thread, on
+ * this stack - sched_init makes it thread 1 ("main") in its step.
+ */
+#define PHASE2_FIRST 21
+#define PHASE2_LAST  98
+
+/* The handover step's answer, for the step after it. */
+static bool processors_all_parked;
+
+static void step_keep_symbols(void)
+{
     /* Function names for crash reports come from kernel.elf's symbol
      * table, which the bootloader handed us (lib/elf_symbols.h). Keep a
-     * copy NOW: the next step gives the bootloader's memory away. */
+     * copy NOW: the handover gives the bootloader's memory away. */
     size_t symbols = elf_symbols_keep_kernel();
     if (symbols > 0)
         klog_ok("Kernel symbols: %lu functions, so crash reports show names", symbols);
     else
         klog_warn("Kernel symbols: not available; crash reports show bare addresses");
+}
 
+static void step_check_boot_files(void)
+{
     /* Every boot file once more against the list of hashes it came with
      * (boot/verified_boot.h): a file that does not match is left out.
      * Now, while the kernel's own file is still in the bootloader's
      * memory, and before anything uses a module. */
-    STEP(21, "Checking the boot files' hashes");
     verified_boot_check_files();
+}
 
+static void step_park_processors(void)
+{
     /* The other processors wait in a loop the bootloader left them in -
      * in the bootloader's memory, which is about to be given back. Move
      * them into the kernel first (they wait there until the scheduler
      * runs; see smp.h). */
-    boot_stage_begin(BOOT_STAGE_HANDOVER);
-    STEP(22, "Taking over the other processors");
     uint32_t processors = 1;
-    bool all_parked = smp_park_others(&processors);
+    processors_all_parked = smp_park_others(&processors);
     smp_identify_topology(this_cpu());  /* the others did on their way in */
     if (processors > 1)
         klog_ok("Processors: %u found, %u waiting to start", processors, cpu_count() - 1);
-    if (!all_parked)
+    if (!processors_all_parked)
         klog_warn("A processor did not answer; the bootloader's memory is kept "
                   "(it may still be running code there)");
+}
 
+static void step_reclaim_bootloader_memory(void)
+{
     /* Nothing uses the bootloader's memory any more: the boot info was
-     * copied, the page tables and stack are ours. Give it back. */
-    STEP(24, "Reclaiming the bootloader's memory");
-    if (all_parked) {
-        uint64_t reclaimed = pmm_reclaim();
-        klog_ok("Bootloader memory given back: %lu KiB; %lu MiB free now",
-                reclaimed * PAGE_SIZE / 1024, free_mib());
-    }
+     * copied, the page tables and stack are ours. Give it back - unless
+     * a processor may still run code in it. */
+    if (!processors_all_parked)
+        return;
+    uint64_t reclaimed = pmm_reclaim();
+    klog_ok("Bootloader memory given back: %lu KiB; %lu MiB free now",
+            reclaimed * PAGE_SIZE / 1024, boot_log_free_mib());
+}
 
-    /* A copy of the screen in RAM, so scrolling never reads the (slow,
-     * uncached) video memory. Without it everything still works. */
-    STEP(26, "Setting up the screen's back buffer");
-    attach_back_buffer();
-
-    STEP(28, "Starting the kernel heap");
+static void step_kernel_heap(void)
+{
     kheap_init();
     klog_ok("Kernel heap (kmalloc) ready");
     klog_detail("Small objects share pages (slabs); big ones get whole pages");
+}
 
+static void step_scheduler(void)
+{
     /* From here on, this code is thread 1 ("main"); later it becomes the
      * session. Nothing switches threads until the timer starts ticking. */
-    boot_stage_begin(BOOT_STAGE_SCHEDULER);
-    STEP(32, "Starting the scheduler");
     sched_init(boot_stack, BOOT_STACK_PAGES);
     klog_ok("Scheduler: threads take turns every %d ms", SCHED_SLICE_MS);
     klog_detail("This code is now thread 1, \"main\"; it becomes the session");
+}
 
+static void step_interrupt_controller_and_timer(void)
+{
     /* Interrupt controller, then the devices that use interrupts. */
-    STEP(36, "Starting the interrupt controller and the timer");
     pic_init();
     klog_ok("Interrupt controller (8259 PIC): IRQ 0-15 on vectors 32-47");
     timer_init();
     klog_ok("Timer: %d ticks per second", TIMER_HZ);
     klog_detail("Ticks from the %s", timer_description());
     boot_stage_clock_ready();           /* the stages so far get their times */
+}
 
-    STEP(40, "Reading the real-time clock");
-    rtc_init();
-
+static void step_user_mode(void)
+{
     /* User mode: the FPU, the SYSCALL instruction, and the CPU's own
      * protections against the kernel touching user memory by accident. */
-    STEP(44, "Preparing user mode");
     user_mode_init();
     klog_ok("User mode: system calls ready");
-    {
-        /* The programs' FPU/vector registers (arch/x86_64/fpu.c). */
-        char fpu[160];
-        fpu_describe(fpu, sizeof fpu);
-        klog_detail("CPU: %s; %lu bytes per program thread", fpu,
-                    (unsigned long)fpu_state_cost());
-    }
+    /* The programs' FPU/vector registers (arch/x86_64/fpu.c). */
+    char fpu[160];
+    fpu_describe(fpu, sizeof fpu);
+    klog_detail("CPU: %s; %lu bytes per program thread", fpu, (unsigned long)fpu_state_cost());
     klog_detail("SMEP (kernel never runs user code): %s",
                 cpu_has_smep() ? "on" : "not supported by this CPU");
     klog_detail("SMAP (kernel never reads user memory by accident): %s",
                 cpu_has_smap() ? "on" : "not supported by this CPU");
     klog_detail("UMIP (programs can't see where the kernel's tables are): %s",
                 cpu_has_umip() ? "on" : "not supported by this CPU");
-    log_programs();
+    boot_log_programs();
+}
 
+static void step_secure_boot(void)
+{
     /* Was the boot loader's signature checked? Asked from the firmware
      * now: interrupts still off, no program and no other processor
      * running yet (boot/efi_vars.c). Read only. */
-    STEP(46, "Asking the firmware about Secure Boot");
     verified_boot_read_secure_boot();
     verified_boot_log();
+}
 
+static void step_interrupts_and_watchdog(void)
+{
     /* Everything is ready: let interrupts in! From now on the timer
      * ticks, and the scheduler can switch threads. */
-    STEP(50, "Enabling interrupts");
     interrupts_enable();
     klog_ok("Interrupts enabled: multitasking is on");
-
     /* The watchdog: throttling, machine checks, lockups, hung threads,
-     * interrupt storms, NVMe warnings - logged, never acted on. As soon
-     * as the scheduler and the timer can carry it, so that a driver that
-     * hangs while it starts, or a boot stage past its deadline, is
-     * reported too (boot/boot_stage.h). */
+     * interrupt storms, NVMe warnings. As soon as the scheduler and the
+     * timer can carry it, so that a driver that hangs while it starts,
+     * or a boot stage past its deadline, is reported too - and, in a
+     * release, a hung stage acted on (boot/boot_stage.h). */
+    boot_stage_on_hang(boot_stage_hang_answer);    /* before the watchdog that calls it */
     watchdog_start();
+}
 
+static void step_processors(void)
+{
     /* The other processors: each gets its own local timer and idle
      * thread, and from then on takes threads from the run queue. */
-    boot_stage_begin(BOOT_STAGE_PROCESSORS);
-    STEP(52, "Starting the other processors");
-    log_processors();
+    boot_log_processors();
     /* Idle states (CPUID's; the firmware's _CST comes with the AML
      * interpreter) and Speed Shift with the Balanced profile on every
      * processor (arch/x86_64/cpu_idle.h, cpu_power.h). Boot options
      * idle=halt and nohwp turn them off. */
     cpu_idle_init();
     cpu_power_init();
+}
 
-    /* Keyboard and mouse. Their setup waits for the devices' answers
-     * (with time limits), so it needs the timer ticking. */
-    boot_stage_begin(BOOT_STAGE_CORE_DRIVERS);
-    STEP(55, "Detecting the keyboard and mouse");
-    input_devices_init();
+static void step_pci(void)
+{
+    boot_log_pci(pci_init());
+}
 
-    /* The screen for graphical programs (needs the scheduler and input). */
-    STEP(60, "Preparing the display for graphical programs");
-    display_init();
-
-    /* The firmware's power-management tables (for shutting down). */
-    STEP(65, "Reading the ACPI tables");
-    acpi_init();
-
-    /* Storage: find the devices, then the disks on them. */
-    STEP(70, "Scanning the PCI bus");
-    log_pci(pci_init());
-
-    /* The IOMMU (VT-d), before any driver gives a device DMA memory:
-     * from here on each driver's device reaches only what it is given. */
-    STEP(72, "Setting up DMA isolation");
-    iommu_init();
-
-    /* The firmware's AML (ACPICA): the EC, the battery, the lid, events.
-     * After the tables and PCI (AML reaches PCI configuration space);
-     * before the drivers, as on other systems. acpi=noaml: not at all. */
-    STEP(73, "Starting ACPI's AML interpreter");
-    acpi_aml_init();
-
+static void step_usb(void)
+{
     /* USB keyboards and mice: a thread per controller sets it up and
      * serves it, so the boot doesn't wait for the devices. */
-    boot_stage_begin(BOOT_STAGE_DEVICES);
-    STEP(74, "Starting the USB controllers");
     if (xhci_init() == 0)
         klog_info("No USB 3 (xHCI) controller: USB keyboards and mice won't work");
+}
 
-    /* Sound (drivers/audio/): its own thread finds the HD Audio
-     * controller and codec, so the boot doesn't wait for them either. */
-    STEP(76, "Starting the sound card");
-    audio_init();
-
-    boot_stage_begin(BOOT_STAGE_STORAGE);
-    STEP(78, "Starting the disk controllers");
+static void step_storage(void)
+{
+    /* The disk controllers start in a worker the boot waits for only
+     * until the stage's deadline (a contained stage, boot_stage.h): a
+     * controller that never answers costs 30 s, not the boot. The block
+     * layer itself is ours and can't hang, so it starts here. */
     block_init();
-    size_t sata = ahci_init();
-    size_t nvme = nvme_init();
-    if (sata == 0 && nvme == 0)
+    if (boot_stage_run_contained(start_disk_controllers, &disk_controllers) &&
+        disk_controllers.sata == 0 && disk_controllers.nvme == 0)
         klog_info("No SATA (AHCI) or NVMe disk: only the RAM file systems are available");
+}
 
-    /* [net] Network adapters, and the stack that asks for an address
-     * (DHCP) in the background: the boot doesn't wait for the network. */
-    boot_stage_begin(BOOT_STAGE_NETWORK);
-    STEP(84, "Starting the network adapters");
+static void step_network(void)
+{
+    /* [net] The stack that asks for an address (DHCP) in the background
+     * is ours (here); the adapters are contained, as the disks are. */
     net_init();
-    netdev_init();
+    boot_stage_run_contained(start_network_adapters, NULL);
+}
 
+static void step_file_system(void)
+{
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
-    boot_stage_begin(BOOT_STAGE_FILE_SYSTEMS);
-    STEP(88, "Setting up the file system");
     accounts_init();                    /* root, until the disk has more */
     signal_init();                      /* polite stops that turn into kills */
     vfs_init();
@@ -743,7 +555,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     block_set_sync_hook(vfs_sync_all);
     block_set_change_hook(disk_service_changed);
     klog_ok("File system: / and /tmp in RAM, programs in /bin");
-    STEP(94, "Mounting the disks");
+    __atomic_store_n(&rescue_possible, true, __ATOMIC_RELEASE);  /* a hang may rescue now */
+}
+
+static void step_mount_disks(void)
+{
     size_t mounts_before = count_mounts();
     /* Only the system disk now: the rest is the disk service's, or -
      * without one (tests, the rescue console) - mounted below. */
@@ -752,24 +568,102 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
     homes_init();                       /* /home and the accounts: disk or RAM */
     diskman_init();                     /* the Disks app's describer and worker */
+}
 
+static void step_dma_lockdown(void)
+{
     /* Every driver has had its chance to claim its device: the devices
      * nobody claimed lose their access to memory. */
-    boot_stage_begin(BOOT_STAGE_SECURITY);
-    STEP(98, "Locking down DMA");
     iommu_lockdown();
+}
+
+static const struct {
+    enum boot_stage stage;              /* BOOT_STAGES: the stage goes on */
+    const char *task;                   /* on the progress bar */
+    void (*run)(void);
+} phase2_steps[] = {
+    { BOOT_STAGE_BOOT_FILES, "Keeping the kernel's symbols", step_keep_symbols },
+    { BOOT_STAGES, "Checking the boot files' hashes", step_check_boot_files },
+    { BOOT_STAGE_HANDOVER, "Taking over the other processors", step_park_processors },
+    { BOOT_STAGES, "Reclaiming the bootloader's memory", step_reclaim_bootloader_memory },
+    /* A copy of the screen in RAM, so scrolling never reads the (slow,
+     * uncached) video memory. Without it everything still works. */
+    { BOOT_STAGES, "Setting up the screen's back buffer", attach_back_buffer },
+    { BOOT_STAGES, "Starting the kernel heap", step_kernel_heap },
+    { BOOT_STAGE_SCHEDULER, "Starting the scheduler", step_scheduler },
+    { BOOT_STAGES, "Starting the interrupt controller and the timer",
+      step_interrupt_controller_and_timer },
+    { BOOT_STAGES, "Reading the real-time clock", rtc_init },
+    { BOOT_STAGES, "Preparing user mode", step_user_mode },
+    { BOOT_STAGES, "Asking the firmware about Secure Boot", step_secure_boot },
+    { BOOT_STAGES, "Enabling interrupts", step_interrupts_and_watchdog },
+    { BOOT_STAGE_PROCESSORS, "Starting the other processors", step_processors },
+    /* Keyboard and mouse: their setup waits for the devices' answers
+     * (with time limits), so it needs the timer ticking. */
+    { BOOT_STAGE_CORE_DRIVERS, "Detecting the keyboard and mouse", input_devices_init },
+    /* The screen for graphical programs (needs the scheduler and input). */
+    { BOOT_STAGES, "Preparing the display for graphical programs", display_init },
+    /* The firmware's power-management tables (for shutting down). */
+    { BOOT_STAGES, "Reading the ACPI tables", acpi_init },
+    { BOOT_STAGES, "Scanning the PCI bus", step_pci },
+    /* The IOMMU (VT-d), before any driver gives a device DMA memory:
+     * from here on each driver's device reaches only what it is given. */
+    { BOOT_STAGES, "Setting up DMA isolation", iommu_init },
+    /* The firmware's AML (ACPICA): the EC, the battery, the lid, events.
+     * After the tables and PCI (AML reaches PCI configuration space);
+     * before the drivers, as on other systems. acpi=noaml: not at all. */
+    { BOOT_STAGES, "Starting ACPI's AML interpreter", acpi_aml_init },
+    { BOOT_STAGE_DEVICES, "Starting the USB controllers", step_usb },
+    /* Sound (drivers/audio/): its own thread finds the HD Audio
+     * controller and codec, so the boot doesn't wait for them either. */
+    { BOOT_STAGES, "Starting the sound card", audio_init },
+    { BOOT_STAGE_STORAGE, "Starting the disk controllers", step_storage },
+    { BOOT_STAGE_NETWORK, "Starting the network adapters", step_network },
+    { BOOT_STAGE_FILE_SYSTEMS, "Setting up the file system", step_file_system },
+    { BOOT_STAGES, "Mounting the disks", step_mount_disks },
+    { BOOT_STAGE_SECURITY, "Locking down DMA", step_dma_lockdown },
+};
+#define PHASE2_STEPS (sizeof phase2_steps / sizeof phase2_steps[0])
+_Static_assert(PHASE2_STEPS >= 2, "the percentages divide by the steps less one");
+
+__attribute__((noreturn)) static void kmain_phase2(void)
+{
+    klog_ok("Kernel stack: %d KiB, with a guard page below it",
+            BOOT_STACK_PAGES * (int)PAGE_SIZE / 1024);
+
+    for (size_t i = 0; i < PHASE2_STEPS; i++) {
+        if (phase2_steps[i].stage != BOOT_STAGES)
+            boot_stage_begin(phase2_steps[i].stage);
+        STEP(PHASE2_FIRST + (unsigned)((PHASE2_LAST - PHASE2_FIRST) * i / (PHASE2_STEPS - 1)),
+             phase2_steps[i].task);
+        phase2_steps[i].run();
+    }
     boot_stage_begin(BOOT_STAGES);              /* the kernel's part is done */
+
+    /* A stage hung and was acted on (boot_stage_hang_answer above): the
+     * rescue console has the machine. Late as it is, this thread has nothing
+     * left to do - least of all start the services. */
+    if (boot_stage_hang_acted()) {
+        klog_warn("Boot: the boot thread got past its hung stage, %lu ms after the start; the "
+                  "rescue console already runs, so it stops here", timer_uptime_ms());
+        thread_exit(0);
+    }
 
     rtc_align_start();                          /* K104 */
 
-    /* The timer's uptime starts when the timer does; the stages count
-     * from the kernel's first instruction, which is the honest total. */
+    /* The honest total first: from the kernel's first instruction (the
+     * stages' clock). The timer's uptime starts only when the timer does.
+     * Then the three slowest stages - where a slow boot's time went. */
     uint64_t since_start = boot_stage_total_ms();
-    if (since_start > 0)
-        klog_ok("Boot complete in %lu ms (%lu ms from the kernel's first instruction)",
-                timer_uptime_ms(), since_start);
-    else
-        klog_ok("Boot complete in %lu ms", timer_uptime_ms());
+    if (since_start > 0) {
+        char slowest[96];
+        boot_stage_slowest(3, slowest, sizeof slowest);
+        /* Under 160 characters: the `log` command's history keeps that. */
+        klog_ok("Boot complete in %lu ms from the kernel's first instruction (timer: %lu ms); "
+                "slowest: %s", since_start, timer_uptime_ms(), slowest);
+    } else {
+        klog_ok("Boot complete in %lu ms (since the timer started)", timer_uptime_ms());
+    }
     boot_step_reached(BOOT_STEP_KERNEL_READY);
 
     /* The summary stays on the console for the shell. */
@@ -829,7 +723,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
             kbench_run_all();
         else
             ktest_run_all();
-        kprintf("Test run finished. You can turn off the machine.\n");
+        /* In QEMU the runner has ended the machine already (its exit
+         * port); on real hardware or VMware switch it off - the disks
+         * were shut down by the runner - and halt only if that fails. */
+        kprintf("Test run finished. Switching off.\n");
+        interrupts_disable();
+        acpi_power_off();
+        kprintf("Could not switch off: you can turn off the machine.\n");
         cpu_halt_forever();
     }
 
@@ -984,32 +884,32 @@ void kmain(void)
               kovalen_build_commit[0] ? "commit " : "", kovalen_build_commit,
               kovalen_build_commit[0] ? ", built " : "built ", kovalen_build_date);
     STEP(2, "Reading the bootloader's information");
-    log_bootloader();
+    boot_log_bootloader();
     if (have_screen)
-        log_screen();
+        boot_log_screen();
     else
         klog_warn("Display: none usable - %s. Messages go to the serial port only",
                   boot->framebuffer_problem);
 
     STEP(5, "Identifying the processor");
     cpu_info_collect();
-    log_cpu();
+    boot_log_cpu();
 
     /* 4. CPU tables: segments, emergency stacks and interrupts. */
     STEP(8, "Loading the CPU tables");
     gdt_init();
     idt_init();
-    log_cpu_tables();
+    boot_log_cpu_tables();
 
     /* 5. Memory. */
     boot_stage_begin(BOOT_STAGE_MEMORY);
     STEP(12, "Setting up physical memory");
     pmm_setup();
-    log_physical_memory();
+    boot_log_physical_memory();
 
     STEP(16, "Setting up virtual memory");
     vmm_init();
-    log_virtual_memory();
+    boot_log_virtual_memory();
 
     /* The firmware's runtime regions: now a fault in reading them is
      * caught, and memory outside the direct map can be mapped (K139: on

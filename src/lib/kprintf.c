@@ -297,12 +297,17 @@ void kprintf_unlocked(const char *format, ...)
     va_end(args);
 }
 
-void console_draw(void (*draw)(void *context), void *context)
+void console_locked(void (*fn)(void *context), void *context)
 {
     KASSERT(!in_interrupt());
     console_lock_for_output();
-    draw(context);
+    fn(context);
     console_unlock();
+}
+
+void console_draw(void (*draw)(void *context), void *context)
+{
+    console_locked(draw, context);
 }
 
 /*

@@ -35,6 +35,10 @@ struct pci_bar {
     bool     prefetchable;
 };
 
+/* Class codes used by name (PCI Code and ID Assignment Specification). */
+#define PCI_CLASS_BRIDGE         0x06
+#define PCI_SUBCLASS_PCI_BRIDGE  0x04       /* PCI-to-PCI bridge */
+
 struct pci_device {
     uint8_t  bus, slot, function;
     uint16_t vendor_id, device_id;

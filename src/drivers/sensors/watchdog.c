@@ -769,6 +769,8 @@ static void check_boot_stage(uint64_t now_ms)
     uint64_t seconds;
     if (boot_stage_watch(now_ms, wait, text, sizeof text, &seconds))
         record(HWINFO_WD_HUNG, HWINFO_WD_NO_CPU, seconds, 1, "%s", text);
+    /* Past the grace too: a release acts on it (boot_stage.h). */
+    boot_stage_watch_hang(now_ms, wait);
 }
 
 /* ----------------------------------------------------- interrupt storms -- */

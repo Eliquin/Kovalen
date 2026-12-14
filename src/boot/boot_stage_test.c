@@ -5,6 +5,7 @@
 #include "test/ktest.h"
 #include "boot/boot_stage.h"
 #include "lib/string.h"
+#include "sched/thread.h"
 
 /* A failed check with its own message. */
 #define KCHECK_SAYS(condition, ...)                                          \
@@ -55,6 +56,74 @@ KTEST(boot_stage_times_and_deadlines_are_computed_exactly)
     KCHECK(boot_stage_overdue(BOOT_STAGE_NETWORK, 100, 100 + d + 1));
     KCHECK(!boot_stage_overdue(BOOT_STAGE_NETWORK, 500, 100));          /* clock behind */
     KCHECK(!boot_stage_overdue(BOOT_STAGES, 0, ~0ull));
+
+    /* Hung: past the deadline AND the grace, not before. */
+    uint64_t hung_at = 100 + d + BOOT_STAGE_HANG_GRACE_MS;
+    KCHECK(!boot_stage_hung(BOOT_STAGE_NETWORK, 100, 100 + d + 1));   /* only late */
+    KCHECK(!boot_stage_hung(BOOT_STAGE_NETWORK, 100, hung_at));
+    KCHECK(boot_stage_hung(BOOT_STAGE_NETWORK, 100, hung_at + 1));
+    KCHECK(!boot_stage_hung(BOOT_STAGE_NETWORK, 500, 100));
+    KCHECK(!boot_stage_hung(BOOT_STAGES, 0, ~0ull));
+}
+
+KTEST(boot_stages_storage_and_network_are_contained_and_only_they)
+{
+    for (unsigned s = 0; s < BOOT_STAGES; s++) {
+        const struct boot_stage_info *i = boot_stage_info((enum boot_stage)s);
+        bool want = s == BOOT_STAGE_STORAGE || s == BOOT_STAGE_NETWORK;
+        KCHECK_SAYS(i->contained == want, "stage %s: contained is %d", i->name, i->contained);
+        /* Only an optional stage may be left behind by the boot. */
+        KCHECK(!i->contained || i->class == BOOT_STAGE_OPTIONAL);
+    }
+}
+
+/* ---- the contained worker ---- */
+
+static void quick_work(void *argument)
+{
+    __atomic_store_n((int *)argument, 1, __ATOMIC_RELEASE);
+}
+
+static void slow_work(void *argument)
+{
+    thread_sleep_ms(300);
+    __atomic_store_n((int *)argument, 1, __ATOMIC_RELEASE);
+}
+
+KTEST(boot_stage_contained_work_is_waited_for_until_its_deadline_only)
+{
+    /* Static: a worker not waited for keeps using its run. */
+    static struct boot_stage_contained run;
+    static int done;
+
+    /* Quick work: waited for, finished. */
+    memset(&run, 0, sizeof run);
+    done = 0;
+    run.work = quick_work;
+    run.argument = &done;
+    KCHECK(boot_stage_contain(&run, "ktest: quick", 2000));
+    KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1);
+
+    /* Slow work: given up at the deadline, while it still runs... */
+    memset(&run, 0, sizeof run);
+    done = 0;
+    run.work = slow_work;
+    run.argument = &done;
+    KCHECK(!boot_stage_contain(&run, "ktest: slow", 50));
+    KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 0);
+    /* ...and it finishes on its own later, and says so. */
+    KCHECK_EQ(semaphore_down_timeout(&run.done, 5000), 0);
+    KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1);
+
+    /* A stall (bootstage.stall) is applied in the worker, not here. */
+    memset(&run, 0, sizeof run);
+    done = 0;
+    run.work = quick_work;
+    run.argument = &done;
+    run.stall_ms = 300;
+    KCHECK(!boot_stage_contain(&run, "ktest: stalled", 50));
+    KCHECK_EQ(semaphore_down_timeout(&run.done, 5000), 0);
+    KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1);
 }
 
 KTEST(boot_stage_test_options_name_one_stage)
@@ -93,4 +162,33 @@ KTEST(boot_stages_of_this_boot_ran_in_order_and_on_time)
     char text[96];
     uint64_t seconds;
     KCHECK(!boot_stage_watch(~0ull / 2, NULL, text, sizeof text, &seconds));
+    /* ...nor anything to act on; no stage was acted on in this boot. */
+    boot_stage_watch_hang(~0ull / 2, NULL);
+    KCHECK(!boot_stage_hang_acted());
+    for (unsigned s = 0; s < BOOT_STAGES; s++) {
+        struct boot_stage_record r;
+        boot_stage_record_get((enum boot_stage)s, &r);
+        KCHECK_SAYS(!r.abandoned, "stage %s was left behind", boot_stage_info(s)->name);
+    }
+}
+
+KTEST(boot_stage_slowest_names_the_stages_that_took_longest)
+{
+    char text[128];
+    boot_stage_slowest(3, text, sizeof text);
+    KCHECK(text[0] != '\0');                    /* the boot ran: some took time */
+    /* At most three, comma-separated, each "<name> <n> ms". */
+    unsigned commas = 0;
+    for (const char *c = text; *c; c++)
+        commas += *c == ',';
+    KCHECK(commas <= 2);
+    KCHECK(strstr(text, " ms") != NULL);
+    /* Cut short cleanly into a small buffer, never past it. */
+    char tiny[8];
+    memset(tiny, 'x', sizeof tiny);
+    boot_stage_slowest(3, tiny, sizeof tiny);
+    KCHECK(memchr(tiny, '\0', sizeof tiny) != NULL);
+    boot_stage_slowest(0, text, sizeof text);
+    KCHECK_EQ(text[0], '\0');
+    boot_stage_slowest(3, text, 0);             /* no room: nothing written */
 }
