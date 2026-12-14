@@ -1718,7 +1718,32 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   alternated, QEMU without XSAVE): 0 better, 0 worse, 8 the same. Not
   measured here: XSAVE against FXSAVE and the idle states' residency
   (need the Legion)
-- [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
+- [x] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
+  14 December 2026: the owner's outside review of `src/abi`, and a
+  review of `src/proc` done in this pass (no review came for it).
+  Benchmarks first: proc.syscall (system calls from user mode, via
+  `bench --samples` and kbench_time_samples), proc.spawn, lib.random.
+  Fixed: a seeded random generator (ChaCha20, fast key erasure;
+  RDSEED/RDRAND checked, or timing jitter; READY at 256 bits;
+  random_bytes_secure for keys, salts, SOCKET_RANDOM -> -EAGAIN); std
+  handles a child inherits (only a pipe or file, the right way,
+  transferable or the program's own); THREAD_EXIT's exit codes;
+  THREAD_JOIN/DETACH closing a reused handle; spawn's r+x on the opened
+  image; SYS_PORT_SEND's attach number and rights bits; the account
+  service's events. The ABI's rule for reserved fields and unused
+  arguments (APPS-SDK.md, with musl's two v1 exceptions); unmap's
+  write-back failure reported by the next sync (K372); UDP
+  SOCKET_RECV_DATAGRAM (truncation); HWINFO's version table; abiprobe
+  (v1's behaviour, checks only ever added) and a host test that the
+  freeze catches broken headers. K366's system call: PROCESS_RGROUP_*
+  (create, limits, stats, spawn, kill). Tests: the wide set 962/962 on
+  1 CPU; on 4 CPUs 961/962, the one K365 (netk killed mid-handshake,
+  known, G7); host checks pass. Two of this pass's own changes were
+  caught by tests and corrected: "rights with NO_HANDLE refused" broke
+  imgview (v1 behaviour, so dropped); mm_stress turned flaky (K374).
+  Measured (5 boots each, alternated): 6 better, 0 worse, 6 the same -
+  32 random bytes 27.7 -> 2.2 us in the kernel and SOCKET_RANDOM 29.2 ->
+  3.8 us; with 4 threads 22.7k -> 114.7k calls/s. Left: K372, K373, K374
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
