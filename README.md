@@ -442,7 +442,10 @@ support every PC - only enough to understand all of it.
   interrupts a second instead of a thousand) and sleep in the deepest
   MWAIT state the firmware lists that suits the time to their next
   timer event, and are not woken for TLB shootdowns (they flush once on
-  waking instead; boot option `lazytlb=off` wakes them as before); the
+  waking instead; boot option `lazytlb=off` wakes them as before); freed
+  kernel blocks (thread stacks, large heap blocks) wait for one batched
+  flush instead of a shootdown each, their addresses and pages reused
+  only after it (`src/mm/vmm.c`, "DEFERRED FREES"); the
   firmware's methods reuse the last few memory mappings they gave back
   instead of unmapping each time (every unmap is a shootdown; `acpi`
   counts them, `acpikeep=off` unmaps at once as before), and Intel's

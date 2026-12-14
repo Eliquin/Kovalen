@@ -12,8 +12,11 @@
  *   tlb_kernel_unmap_stress_with_readers_on_other_cpus
  *       one thread maps and unmaps kernel memory while threads on the other
  *       CPUs read it - some spinning (they get the interrupt), some
- *       sleeping in between (they are lazy, and catch up on waking). A read
- *       of freed memory must fault or find other data, never the old;
+ *       sleeping in between (they are lazy, and catch up on waking). Freed
+ *       blocks wait for a batched flush (vmm.c, "DEFERRED FREES", K355):
+ *       a read of freed memory may find the old data only until that
+ *       flush, never after it; and a live block - whose address may be a
+ *       freed one's, reused after a flush - always reads its own data;
  *   tlb_lazy_note_during_the_wake_up_flush_is_not_lost
  *       the lazy word's protocol step by step, with a note arriving during
  *       the waking CPU's flush: it must flush again (G3 review).
@@ -112,6 +115,10 @@ static void measure(bool churn, uint64_t ms, struct idle_result *r)
             if (p != NULL) {
                 *p = 1;
                 vmm_free(p, 1);
+                /* One shootdown per free, as before frees were batched
+                 * (K355): this measures how the shootdown reaches
+                 * sleeping CPUs, not how often there is one. */
+                vmm_kva_purge();
             }
         }
         thread_sleep_ms(2);
@@ -206,6 +213,11 @@ static volatile uint64_t *volatile cur_block;
 static volatile uint64_t cur_pages;
 static volatile uint64_t cur_round;     /* published last                */
 static volatile uint64_t freed_round;   /* vmm_free of that round returned */
+/* For the round just freed: was it flushed at once (vmm_kva_purge), and
+ * how many purges had finished when vmm_free returned. */
+static volatile bool     freed_flushed;
+static volatile uint64_t freed_purges;
+static volatile uint64_t waiting_reads; /* old data before the flush: allowed */
 static volatile uint32_t cached, checked;
 static volatile bool stress_stop;
 static volatile uint64_t stale_reads, bad_live_reads, faulted_reads, other_reads;
@@ -215,6 +227,13 @@ static volatile uint64_t stale_reads, bad_live_reads, faulted_reads, other_reads
 static volatile uint64_t *word_of(volatile uint64_t *block, uint64_t pages, uint64_t round)
 {
     return (volatile uint64_t *)((uintptr_t)block + (round % pages) * PAGE_SIZE);
+}
+
+static uint64_t purges_now(void)
+{
+    struct vmm_stats stats;
+    vmm_get_stats(&stats);
+    return stats.kva_purges;
 }
 
 static int stress_reader(void *argument)
@@ -243,14 +262,20 @@ static int stress_reader(void *argument)
             cpu_relax();
 
         /* Freed: the read must fault, or find whatever is there now (the
-         * address given out again) - never the old magic. */
+         * address given out again) - never the old magic once the block's
+         * batched flush has run. Without a flush at once, one has surely
+         * covered the block when two more purges have finished: the one
+         * running while it was freed may have taken the list before. */
+        uint64_t purges_before = purges_now();
         value = 0;
         if (probe_read_u64((const void *)word, &value) != 0)
             __atomic_add_fetch(&faulted_reads, 1, __ATOMIC_RELAXED);
-        else if (value == (STRESS_MAGIC ^ round))
-            __atomic_add_fetch(&stale_reads, 1, __ATOMIC_RELAXED);
-        else
+        else if (value != (STRESS_MAGIC ^ round))
             __atomic_add_fetch(&other_reads, 1, __ATOMIC_RELAXED);
+        else if (!freed_flushed && purges_before < freed_purges + 2)
+            __atomic_add_fetch(&waiting_reads, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_add_fetch(&stale_reads, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&checked, 1, __ATOMIC_ACQ_REL);
         last = round;
     }
@@ -286,7 +311,7 @@ KTEST(tlb_kernel_unmap_stress_with_readers_on_other_cpus)
     cur_round = freed_round = 0;
     cached = checked = 0;
     stress_stop = false;
-    stale_reads = bad_live_reads = faulted_reads = other_reads = 0;
+    stale_reads = bad_live_reads = faulted_reads = other_reads = waiting_reads = 0;
     struct thread *threads[STRESS_READERS] = { NULL };
     for (uint32_t i = 0; i < readers; i++)
         threads[i] = thread_create("tlb stress reader", stress_reader, (void *)(uintptr_t)i);
@@ -312,6 +337,13 @@ KTEST(tlb_kernel_unmap_stress_with_readers_on_other_cpus)
         if ((round & 1) == 0)
             thread_sleep_ms(1);
         vmm_free((void *)block, pages);
+        /* Two rounds in three: flushed at once, so the strict check holds
+         * right away. The third: left to the batch. */
+        bool flush = round % 3 != 0;
+        if (flush)
+            vmm_kva_purge();
+        freed_flushed = flush;
+        freed_purges = purges_now();
         __atomic_store_n(&freed_round, round, __ATOMIC_RELEASE);
         timely = timely && wait_for(&checked, readers);
     }
@@ -323,9 +355,10 @@ KTEST(tlb_kernel_unmap_stress_with_readers_on_other_cpus)
     sample(&b);
 
     kprintf("\n      %u readers, %d rounds: after the free %lu reads faulted, %lu found "
-            "other data, %lu stale; %lu notes to sleeping CPUs, %lu catch-up flushes, "
-            "%lu interrupts\n      ", readers, STRESS_ROUNDS, faulted_reads, other_reads,
-            stale_reads, b.kernel_free.deferred - a.kernel_free.deferred,
+            "other data, %lu the old data before its flush, %lu stale; %lu notes to "
+            "sleeping CPUs, %lu catch-up flushes, %lu interrupts\n      ", readers,
+            STRESS_ROUNDS, faulted_reads, other_reads, waiting_reads, stale_reads,
+            b.kernel_free.deferred - a.kernel_free.deferred,
             b.lazy_flushes - a.lazy_flushes, b.kernel_free.ipis - a.kernel_free.ipis);
     for (uint32_t i = 0; i < readers; i++)
         KCHECK(threads[i] != NULL);
@@ -333,7 +366,7 @@ KTEST(tlb_kernel_unmap_stress_with_readers_on_other_cpus)
     KCHECK(timely);
     KCHECK_EQ(bad_live_reads, 0);
     KCHECK_EQ(stale_reads, 0);          /* THE check: no stale translation used */
-    KCHECK_EQ(faulted_reads + other_reads, (uint64_t)readers * STRESS_ROUNDS);
+    KCHECK_EQ(faulted_reads + other_reads + waiting_reads, (uint64_t)readers * STRESS_ROUNDS);
     /* Both paths were taken: interrupts for the awake readers, notes for
      * the sleeping ones (when lazy CPUs are on). */
     KCHECK(b.kernel_free.ipis > a.kernel_free.ipis);

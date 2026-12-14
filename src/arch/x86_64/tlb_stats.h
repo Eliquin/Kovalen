@@ -20,7 +20,13 @@
 
 /* What an invalidation is for. */
 enum tlb_cause {
-    TLB_CAUSE_KERNEL_FREE,      /* vmm_free: large heap blocks, thread stacks  */
+    TLB_CAUSE_KERNEL_FREE,      /* vmm_free: the batched flush of freed kernel
+                                   blocks (large heap blocks, thread stacks;
+                                   vmm.c, "DEFERRED FREES"), or a block too
+                                   big to defer                               */
+    TLB_CAUSE_KERNEL_FREE_LOCAL,/* vmm_free: one block, deferred - only the
+                                   freeing CPU forgets it at once; the others
+                                   wait for the batch (never "to others")    */
     TLB_CAUSE_KERNEL_DEVICE,    /* vmm_unmap_physical: device and firmware
                                    mappings (ACPI, SMBIOS, drivers)           */
     TLB_CAUSE_KERNEL_OTHER,     /* other kernel-half changes (a failed mapping

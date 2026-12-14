@@ -10,7 +10,8 @@
  * written after being freed, shows as somebody else's pattern.
  *
  * Afterwards: every page and every heap block came back (exact counts
- * after kheap_trim), and the page allocator and the heap pass their own
+ * after kheap_trim and the batched flush; pages counted with the kernel
+ * area's page tables, as leakcheck.h explains), no empty table is kept, and the page allocator and the heap pass their own
  * consistency checks. With TEST_SMP=4 the threads really run at once.
  * `make test-one KTEST=mm_stress REPEAT=N` makes it a soak test.
  * (G1, from an outside review: "multi-CPU stress".)
@@ -191,24 +192,41 @@ static int stress_thread_main(void *argument)
  * (up to 2 s). A leak by this test never comes back, so it still fails.
  */
 struct mm_counts {
-    uint64_t free_pages;
+    /* Pages as leakcheck.h compares them (3. and 8.): free pages plus the
+     * kernel area's page tables. How many tables exist depends on WHERE
+     * the live kernel blocks lie, and since freed blocks' addresses are
+     * reused only after their batched flush (vmm.c, "DEFERRED FREES",
+     * K355), a block someone else allocates meanwhile may land in a 2 MiB
+     * stretch that had no table before: memory in use, not lost. */
+    uint64_t pages;
     uint64_t live_blocks;
+    uint64_t empty_tables;      /* emptied kernel tables still linked: 0 */
+    /* For the diagnosis only (not compared). */
+    uint64_t free_pages, tables, deferred_pages, table_pages, slab_pages;
 };
 
 static void read_counts(struct mm_counts *c)
 {
     struct pmm_stats p;
     struct kheap_stats h;
-    kheap_trim();               /* empty slabs back: exact page counts */
+    struct vmm_stats v;
+    kheap_trim();               /* empty slabs back: exact page counts   */
+    vmm_kva_purge();            /* deferred kernel frees done: the same  */
     pmm_get_stats(&p);
+    vmm_kva_table_census(&c->tables, &c->empty_tables);
     kheap_get_stats(&h);
+    vmm_get_stats(&v);
     c->free_pages = p.free_pages;
+    c->pages = p.free_pages + c->tables;
     c->live_blocks = h.live_allocations;
+    c->deferred_pages = p.deferred_pages;
+    c->table_pages = v.table_pages;
+    c->slab_pages = h.slab_pages;
 }
 
 static bool same_counts(const struct mm_counts *a, const struct mm_counts *b)
 {
-    return a->free_pages == b->free_pages && a->live_blocks == b->live_blocks;
+    return a->pages == b->pages && a->live_blocks == b->live_blocks;
 }
 
 KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
@@ -260,12 +278,20 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     /* 1 GiB or 256 MiB: nothing here should run out. */
     KCHECK_EQ(refused, 0);
     if (!same_counts(&after, &before))
-        kprintf("\n    mm_stress: heap blocks %lu before, %lu after; free pages %lu before, "
-                "%lu after\n    ", (unsigned long)before.live_blocks,
-                (unsigned long)after.live_blocks, (unsigned long)before.free_pages,
-                (unsigned long)after.free_pages);
+        kprintf("\n    mm_stress: heap blocks %lu before, %lu after; free pages + kernel "
+                "tables %lu before, %lu after (free %lu/%lu, tables %lu/%lu, deferred "
+                "%lu/%lu, all page tables %lu/%lu, heap slab pages %lu/%lu)\n    ",
+                (unsigned long)before.live_blocks, (unsigned long)after.live_blocks,
+                (unsigned long)before.pages, (unsigned long)after.pages,
+                (unsigned long)before.free_pages, (unsigned long)after.free_pages,
+                (unsigned long)before.tables, (unsigned long)after.tables,
+                (unsigned long)before.deferred_pages, (unsigned long)after.deferred_pages,
+                (unsigned long)before.table_pages, (unsigned long)after.table_pages,
+                (unsigned long)before.slab_pages, (unsigned long)after.slab_pages);
     KCHECK_EQ(after.live_blocks, before.live_blocks);
-    KCHECK_EQ(after.free_pages, before.free_pages);
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(before.empty_tables, 0);   /* no empty table kept linked */
+    KCHECK_EQ(after.empty_tables, 0);
     KCHECK(pmm_check_consistency(problem, sizeof problem));
     KCHECK(kheap_check_consistency(problem, sizeof problem));
 }

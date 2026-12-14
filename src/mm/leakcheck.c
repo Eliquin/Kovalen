@@ -39,6 +39,10 @@ void mem_snapshot_now(struct mem_snapshot *out)
     out->threads = sched_thread_descriptors();
     page_cache_drop_idle(NULL, NULL, NULL);
     kheap_trim();
+    /* Freed kernel blocks waiting for their batched flush (leakcheck.h,
+     * 8.): flushed now, so a flush between the counts below cannot move
+     * a page table from one of them to another. */
+    vmm_kva_purge();
     /* The caches in use (leakcheck.h, 6.) can grow or shrink while we
      * read the rest: read their page count before and after the other
      * counts, and again if it moved, so a page is not left out of one

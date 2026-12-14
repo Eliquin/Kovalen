@@ -32,7 +32,13 @@ struct pmm_region {
 
 struct pmm_stats {
     uint64_t total_pages;   /* pages the PMM manages (excluding its bitmap) */
-    uint64_t free_pages;    /* pages available right now                    */
+    uint64_t free_pages;    /* pages available right now, `deferred_pages`
+                             * included                                    */
+    uint64_t deferred_pages;/* of those: frames of freed kernel blocks that
+                             * wait for their batched TLB flush (vmm.c,
+                             * "DEFERRED FREES"; at most a few MiB). An
+                             * allocation that finds nothing else free
+                             * forces that flush (pmm_set_deferred_flush) */
     uint64_t bitmap_pages;  /* pages used by the PMM's own bookkeeping      */
     uint64_t region_count;  /* number of separate usable RAM areas           */
     uint64_t lost_pages;    /* usable RAM we had to ignore (should be 0)     */
@@ -146,6 +152,33 @@ phys_addr_t pmm_alloc_pages(size_t count);
 typedef size_t (*pmm_shortage_handler)(size_t pages);
 /* Returns the handler set before (tests put it back). */
 pmm_shortage_handler pmm_set_shortage_handler(pmm_shortage_handler handler);
+
+/*
+ * DEFERRED PAGES (vmm.c, "DEFERRED FREES"). A freed kernel block's frames
+ * may still be reachable through another CPU's stale TLB entry until a
+ * batched flush; until then they stay allocated here, but are counted as
+ * free in pmm_get_stats - they are free in every sense but "now", and an
+ * allocation that finds no other page gets them by forcing the flush.
+ * Counting them as free keeps "free pages before == free pages after"
+ * exact for work that frees kernel blocks, whatever the flush's timing.
+ *
+ *   pmm_note_deferred(n)       n allocated pages are now held only until
+ *                              a flush;
+ *   pmm_free_deferred(f, n)    that flush has happened: free these n
+ *                              frames (each one page, noted before), one
+ *                              lock hold; panics like pmm_free_pages;
+ *   pmm_set_deferred_flush(fn) before failing an allocation (and before
+ *                              the shortage handler), call fn if pages
+ *                              are deferred: it forces the flush where it
+ *                              safely can (same rules as the shortage
+ *                              handler) and returns the pages it freed.
+ */
+void pmm_note_deferred(size_t count);
+/* n noted pages are in use again after all (never freed by a flush). */
+void pmm_undo_deferred(size_t count);
+void pmm_free_deferred(const phys_addr_t *frames, size_t count);
+typedef size_t (*pmm_deferred_flush)(void);
+void pmm_set_deferred_flush(pmm_deferred_flush flush);
 
 /*
  * Give pages back. Freeing a page that isn't allocated (a "double free"),

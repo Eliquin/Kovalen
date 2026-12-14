@@ -71,6 +71,9 @@
  *           page tables (tlb.h, "LAZY CPUS"). Every invalidation says
  *           what it is for (enum tlb_cause), and vmm_free and
  *           vmm_unmap_physical note who called them: `cpus tlb`.
+ *           vmm_free does not interrupt the others for each block: freed
+ *           blocks wait for one batched flush, and their addresses and
+ *           frames are reused only after it ("DEFERRED FREES", K355).
  *
  * SAFETY FEATURES TURNED ON HERE (each only if CPUID says it exists)
  *  - NX ("no execute"): data can't be run as code.
@@ -410,6 +413,64 @@ static bool table_is_empty(const uint64_t *table)
     return true;
 }
 
+/* Is a KVA level-1 table empty? Stricter: a deferred entry (not present,
+ * but holding the frame of a freed block until the batched flush, see
+ * "DEFERRED FREES") keeps its table, or the frame would be lost. */
+static bool kva_table_is_empty(const uint64_t *table)
+{
+    for (int i = 0; i < PAGE_TABLE_ENTRIES; i++) {
+        if (table[i] != 0)
+            return false;
+    }
+    return true;
+}
+
+/*
+ * WHAT EACH KVA TABLE HOLDS, counted (under kernel_space.lock): its
+ * present entries and its deferred ones ("DEFERRED FREES"). A table with
+ * deferred entries but no present one is "freeable": the next purge frees
+ * it, together with the frames. Like those frames, it is counted as free
+ * in the page allocator's statistics from the moment it becomes freeable
+ * (pmm_note_deferred) until it is freed - or until a new mapping lands in
+ * it after all (pmm_undo_deferred). Without that, a thread stack alone in
+ * its 2 MiB stretch would leave "one page less free" after its thread
+ * ended until some later flush, and every exact leak count would see it.
+ * Counters rather than a scan of the table: vmm_free must stay cheap.
+ */
+#define KVA_TABLES (KVA_SIZE / (PAGE_TABLE_ENTRIES * PAGE_SIZE))   /* 512 */
+static uint16_t kva_present[KVA_TABLES];
+static uint16_t kva_deferred[KVA_TABLES];
+
+static inline size_t kva_table_index(uintptr_t va)
+{
+    return (va - KVA_BASE) / (PAGE_TABLE_ENTRIES * PAGE_SIZE);
+}
+
+static inline bool kva_table_freeable(size_t t)
+{
+    return kva_present[t] == 0 && kva_deferred[t] > 0;
+}
+
+/* A present entry was written in the KVA (vmm_map_page). */
+static void kva_count_mapped(uintptr_t va)
+{
+    size_t t = kva_table_index(va);
+    if (kva_table_freeable(t))
+        pmm_undo_deferred(1);           /* in use again, not freed */
+    KASSERT(kva_present[t] < PAGE_TABLE_ENTRIES);
+    kva_present[t]++;
+}
+
+/* A present KVA entry was cleared (an immediate unmap). */
+static void kva_count_unmapped(uintptr_t va)
+{
+    size_t t = kva_table_index(va);
+    KASSERT(kva_present[t] > 0);
+    kva_present[t]--;
+    if (kva_table_freeable(t))
+        pmm_note_deferred(1);
+}
+
 /*
  * After an unmap, unlink the page tables that became empty, so that code
  * which maps and unmaps a lot doesn't slowly turn free memory into empty
@@ -444,7 +505,7 @@ static int unlink_empty_tables(struct address_space *space, uintptr_t va, phys_a
         if (walk(space, va, 2, false, false, &pde) != 0 || !(*pde & PTE_PRESENT) ||
             (*pde & PTE_HUGE))
             return 0;
-        if (!table_is_empty(table_at(*pde)))
+        if (!kva_table_is_empty(table_at(*pde)))
             return 0;
         pages[0] = *pde & PTE_ADDRESS_MASK;
         *pde = 0;
@@ -494,11 +555,17 @@ int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,
     uint64_t *pte;
     int err = walk(owner, va, 3, true, (flags & VMM_USER) != 0, &pte);
     /* A fresh path can't hold a present entry, so -EEXIST here never
-     * leaves new tables behind. */
-    if (err == 0 && (*pte & PTE_PRESENT))
+     * leaves new tables behind. A kernel entry that is not present but
+     * not 0 either is a freed block's page waiting for the batched flush
+     * ("DEFERRED FREES"): its address is not free yet, and the entry
+     * still holds a frame - taken too. */
+    if (err == 0 && ((*pte & PTE_PRESENT) || (in_upper_half(va) && *pte != 0)))
         err = -EEXIST;
-    if (err == 0)
+    if (err == 0) {
         *pte = pa | flags_to_pte(va, flags);
+        if (in_kva(va))
+            kva_count_mapped(va);
+    }
     /* No TLB invalidation needed: the CPU never caches "not present". */
 
     spin_unlock_irqrestore(&owner->lock, lock_flags);
@@ -527,6 +594,8 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
         if (pa_out)
             *pa_out = *pte & PTE_ADDRESS_MASK;
         *pte = 0;
+        if (in_kva(va))
+            kva_count_unmapped(va);
         empty_count = unlink_empty_tables(owner, va, empty_tables);
         /* The CPU may still have the old translation (and the path to it)
          * cached: drop them, then the tables may be reused. */
@@ -603,6 +672,8 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
              * on another processor (it does so with a locked operation). */
             uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
             fill_info(&infos[found++], page, old);
+            if (in_kva(page))
+                kva_count_unmapped(page);
             table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
         }
         if (found > 0)
@@ -1302,6 +1373,259 @@ static void kva_finish_release(uintptr_t va, size_t pages)
     spin_unlock_irqrestore(&kva_lock, lock_flags);
 }
 
+/* ---------------------------------------------------- deferred frees -- */
+/*
+ * DEFERRED FREES (PLAN.md K355)
+ * Freeing a kernel block (vmm_free: thread stacks, large heap blocks)
+ * used to unmap it at once and interrupt every other processor to drop
+ * its translations - one shootdown per free. With several processors
+ * freeing at once that cost dominated: measured on QEMU with 4 CPUs,
+ * 280 000 frees a second from one thread, 17 000 from four together.
+ * Linux has the same problem with vmalloc and frees such areas lazily,
+ * flushing in batches ("lazy purge"); so do we, with one difference:
+ * Linux gives the PHYSICAL pages back at once, trusting that no kernel
+ * code touches freed memory; here they wait for the flush as well, so a
+ * stale translation on another CPU can never reach a page that has a new
+ * owner.
+ *
+ * Freeing a block (defer_block):
+ *   1. its entries become "deferred": not present - any access faults
+ *      from now on, on every CPU that has not cached the translation -
+ *      but still holding the frame (PTE_KVA_DEFERRED, paging.h), so no
+ *      list of frames is needed;
+ *   2. the freeing CPU forgets the translations at once (invlpg, no
+ *      interrupt): touching freed memory still faults there right away,
+ *      as the tests and the crash reports expect;
+ *   3. the block goes on the deferred list; its address range stays
+ *      taken ("dying"), its frames allocated (counted as free in the
+ *      stats, pmm.h "DEFERRED PAGES").
+ * Steps 1 and 3 happen under one hold of kernel_space.lock, so EVERY
+ * deferred entry is on the list whenever that lock is free - which is
+ * what lets a purge treat each deferred entry it finds as its own, and
+ * lets kva_table_is_empty keep their tables.
+ *
+ * The batched flush (purge_deferred), once the list holds
+ * DEFER_PURGE_BLOCKS blocks or DEFER_PURGE_PAGES pages:
+ *   1. take the whole list; clear each deferred entry (collecting the
+ *      frames) and unlink the level-1 tables that became empty;
+ *   2. ONE invalidation of the span of all the blocks, on every CPU
+ *      (a whole-TLB flush when it is longer than TLB_FULL_FLUSH_PAGES;
+ *      never deferred to sleeping CPUs if tables were unlinked, tlb.h);
+ *   3. only then free the frames and the tables, and give the address
+ *      ranges back.
+ * So no address and no frame is reused while any CPU may still hold a
+ * translation to it. Between the free and the flush another CPU may
+ * still READ the old contents through a stale translation; it can never
+ * see anyone else's data there, and nothing reaches the pages through
+ * the address any more.
+ *
+ * Pressure: when the kernel area has no room, or vmm_alloc finds no free
+ * page, it purges at once and tries again; and the page allocator itself
+ * asks for a purge (pmm_set_deferred_flush) before it fails anyone, where
+ * that is safe. Blocks larger than DEFER_BLOCK_MAX_PAGES (rare: big
+ * buffers) are freed at once, as before: one shootdown is cheap next to
+ * them, and the list never holds more than DEFER_MAX_PAGES frames.
+ *
+ * Statistics: the freeing CPU's own invalidation counts as "kernel free
+ * (local)", never "to others"; each purge as one "kernel free (batch)"
+ * change, with its interrupts (tlb_stats.h). vmm_stats has the list's
+ * size and the number of purges.
+ */
+#define DEFER_MAX_BLOCKS        64      /* the list's room                   */
+#define DEFER_MAX_PAGES         1024    /* frames held at most (4 MiB)       */
+#define DEFER_BLOCK_MAX_PAGES   256     /* bigger blocks are freed at once   */
+#define DEFER_PURGE_BLOCKS      DEFER_MAX_BLOCKS
+/* A purge is due here, so that the next block of up to
+ * DEFER_BLOCK_MAX_PAGES still fits in the room left. */
+#define DEFER_PURGE_PAGES       (DEFER_MAX_PAGES - DEFER_BLOCK_MAX_PAGES)
+
+struct deferred_block {
+    uintptr_t va;               /* the first page (the guard is before it) */
+    size_t    pages;
+};
+
+/* The list: under kva_lock, which is taken inside kernel_space.lock
+ * whenever it is added to or taken (see above). */
+static struct deferred_block deferred[DEFER_MAX_BLOCKS];
+static size_t   deferred_count;
+static size_t   deferred_pages;
+static uint64_t deferred_frees;         /* blocks ever deferred (stats)    */
+
+/* One purge at a time, using these (too big for a stack). Taken FIRST:
+ * purge_lock -> kernel_space.lock -> kva_lock -> the page allocator's. */
+static struct spinlock purge_lock = SPINLOCK_INIT("kva purge");
+static struct deferred_block purging[DEFER_MAX_BLOCKS];
+static phys_addr_t purge_frames[DEFER_MAX_PAGES + 2 * DEFER_MAX_BLOCKS]; /* + tables */
+/* A block of up to DEFER_BLOCK_MAX_PAGES pages spans at most two
+ * level-1 tables (2 MiB each). */
+static phys_addr_t purge_tables[2 * DEFER_MAX_BLOCKS];
+static uint64_t purges;                 /* finished; atomic                */
+
+/*
+ * Free block [va, va + pages) lazily (steps 1-3 above). The block must
+ * have been claimed (kva_claim_block) and be fully mapped. Returns false,
+ * changing nothing, if the list has no room for it (the caller purges
+ * and tries again); else true, and *due says whether a purge is due.
+ */
+static bool defer_block(uintptr_t va, size_t pages, bool *due)
+{
+    KASSERT(pages > 0 && pages <= DEFER_BLOCK_MAX_PAGES);
+    uint64_t kernel_flags = spin_lock_irqsave(&kernel_space.lock);
+
+    uint64_t kva_flags = spin_lock_irqsave(&kva_lock);
+    bool room = deferred_count < DEFER_MAX_BLOCKS && deferred_pages + pages <= DEFER_MAX_PAGES;
+    if (room) {
+        deferred[deferred_count++] = (struct deferred_block){ va, pages };
+        deferred_pages += pages;
+        deferred_frees++;
+        *due = deferred_count >= DEFER_PURGE_BLOCKS || deferred_pages >= DEFER_PURGE_PAGES;
+    }
+    spin_unlock_irqrestore(&kva_lock, kva_flags);
+    if (!room) {
+        spin_unlock_irqrestore(&kernel_space.lock, kernel_flags);
+        return false;
+    }
+
+    for (size_t i = 0; i < pages; i++) {
+        uintptr_t page = va + i * PAGE_SIZE;
+        uint64_t *pte;
+        if (walk(&kernel_space, page, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
+            panic("vmm: kernel block %p (%zu pages): page %zu is not mapped",
+                  (void *)va, pages, i);
+        /* Atomically: another CPU may be setting the accessed or dirty
+         * bit right now. The frame stays in the entry, not present. */
+        uint64_t frame = *pte & PTE_ADDRESS_MASK;
+        __atomic_exchange_n(pte, frame | PTE_KVA_DEFERRED, __ATOMIC_SEQ_CST);
+        size_t t = kva_table_index(page);
+        KASSERT(kva_present[t] > 0 && kva_deferred[t] < PAGE_TABLE_ENTRIES);
+        kva_present[t]--;
+        kva_deferred[t]++;
+    }
+    /* The block's tables (one or two) had its present entries before: a
+     * table freeable now has just become so - it goes with the frames. */
+    size_t first_table = kva_table_index(va);
+    size_t last_table = kva_table_index(va + (pages - 1) * PAGE_SIZE);
+    size_t tables = 0;
+    for (size_t t = first_table; t <= last_table; t++)
+        tables += kva_table_freeable(t) ? 1 : 0;
+    pmm_note_deferred(pages + tables);
+
+    /* This CPU forgets them now; the others at the purge. */
+    if (pages > TLB_FULL_FLUSH_PAGES) {
+        tlb_flush_local_everything();
+    } else {
+        for (size_t i = 0; i < pages; i++)
+            invlpg(va + i * PAGE_SIZE);
+    }
+    tlb_count(TLB_CAUSE_KERNEL_FREE_LOCAL, 0, 0, 0, 0);
+
+    spin_unlock_irqrestore(&kernel_space.lock, kernel_flags);
+    return true;
+}
+
+/*
+ * The batched flush (above). Without `force`, only if one is due (another
+ * CPU may have purged meanwhile). Returns the number of frames given back
+ * (0: nothing was deferred, or no purge was due).
+ */
+static size_t purge_deferred(bool force)
+{
+    uint64_t purge_flags = spin_lock_irqsave(&purge_lock);
+    uint64_t kernel_flags = spin_lock_irqsave(&kernel_space.lock);
+
+    uint64_t kva_flags = spin_lock_irqsave(&kva_lock);
+    size_t blocks = deferred_count;
+    bool due = deferred_count >= DEFER_PURGE_BLOCKS || deferred_pages >= DEFER_PURGE_PAGES;
+    if (blocks == 0 || (!force && !due)) {
+        spin_unlock_irqrestore(&kva_lock, kva_flags);
+        spin_unlock_irqrestore(&kernel_space.lock, kernel_flags);
+        spin_unlock_irqrestore(&purge_lock, purge_flags);
+        return 0;
+    }
+    memcpy(purging, deferred, blocks * sizeof deferred[0]);
+    deferred_count = 0;
+    deferred_pages = 0;
+    spin_unlock_irqrestore(&kva_lock, kva_flags);
+
+    /* 1. Clear the entries; collect frames, then the emptied tables.
+     *    Clearing an entry that is not present needs no invalidation of
+     *    its own: what other CPUs may hold is the translation from BEFORE
+     *    the free, which step 2 removes. */
+    size_t frames = 0, tables = 0;
+    uintptr_t low = UINTPTR_MAX, high = 0;
+    for (size_t b = 0; b < blocks; b++) {
+        uintptr_t va = purging[b].va;
+        for (size_t i = 0; i < purging[b].pages; i++) {
+            uint64_t *pte;
+            uint64_t entry = walk(&kernel_space, va + i * PAGE_SIZE, 3, false, false, &pte) == 0
+                             ? *pte : 0;
+            /* Only a purge clears a deferred entry, and only under this
+             * lock with the block on its list: anything else is
+             * corruption of the tables or of the list. */
+            if ((entry & (PTE_PRESENT | PTE_KVA_DEFERRED)) != PTE_KVA_DEFERRED)
+                panic("vmm: deferred kernel block %p (%zu pages): page %zu is no longer "
+                      "deferred (entry %lx)", (void *)va, purging[b].pages, i, entry);
+            KASSERT(frames < DEFER_MAX_PAGES);
+            purge_frames[frames++] = entry & PTE_ADDRESS_MASK;
+            *pte = 0;
+            size_t t = kva_table_index(va + i * PAGE_SIZE);
+            KASSERT(kva_deferred[t] > 0);
+            kva_deferred[t]--;
+        }
+        uintptr_t end = va + purging[b].pages * PAGE_SIZE;
+        if (va < low)
+            low = va;
+        if (end > high)
+            high = end;
+    }
+    for (size_t b = 0; b < blocks; b++) {
+        uintptr_t first = purging[b].va;
+        uintptr_t last = first + (purging[b].pages - 1) * PAGE_SIZE;
+        /* A table already unlinked (shared with an earlier block) is not
+         * found again: unlink_empty_tables returns 0 for it. */
+        tables += (size_t)unlink_empty_tables(&kernel_space, first, &purge_tables[tables]);
+        if (pd_index(last) != pd_index(first))
+            tables += (size_t)unlink_empty_tables(&kernel_space, last, &purge_tables[tables]);
+    }
+
+    /* 2. One invalidation for all of them, on every CPU. */
+    tlb_invalidate_range(low, (high - low) / PAGE_SIZE, true, &kernel_space.active_cpus,
+                         TLB_CAUSE_KERNEL_FREE, tables > 0);
+    spin_unlock_irqrestore(&kernel_space.lock, kernel_flags);
+
+    /* 3. Nobody can reach them now: frames, tables, addresses back. Every
+     *    table unlinked here was freeable - deferred entries only, all of
+     *    them on this list - so it was noted as deferred (kva_count_*). */
+    for (size_t i = 0; i < tables; i++)
+        purge_frames[frames + i] = purge_tables[i];
+    pmm_free_deferred(purge_frames, frames + tables);
+    __atomic_sub_fetch(&table_pages, tables, __ATOMIC_RELAXED);
+    for (size_t b = 0; b < blocks; b++)
+        kva_finish_release(purging[b].va, purging[b].pages);
+    __atomic_add_fetch(&purges, 1, __ATOMIC_RELEASE);
+
+    spin_unlock_irqrestore(&purge_lock, purge_flags);
+    return frames + tables;
+}
+
+size_t vmm_kva_purge(void)
+{
+    return purge_deferred(true);
+}
+
+/*
+ * The page allocator is out of pages and some are deferred (pmm.h). Only
+ * where no spinlock is held and interrupts are on: the allocation may
+ * come from inside this file (a page table, under kernel_space.lock, or
+ * during a purge), and a purge must not wait for a lock this CPU holds.
+ */
+static size_t purge_for_page_allocator(void)
+{
+    if (!vmm_ready || !interrupts_enabled() || this_cpu_preempt_count() != 0)
+        return 0;
+    return purge_deferred(true);
+}
+
 /*
  * Unmap the first `pages` pages of a KVA block; with `free_frames`, give
  * the physical pages back to the page allocator (vmm_alloc's RAM), else
@@ -1334,8 +1658,11 @@ void *vmm_alloc(size_t pages, unsigned flags)
         (flags & (VMM_USER | VMM_SHARED)))
         return NULL;
 
-    /* 1. Reserve virtual space: the guard page + the pages. */
+    /* 1. Reserve virtual space: the guard page + the pages. No room:
+     *    maybe freed blocks are only waiting for their flush. */
     uintptr_t va = kva_block_reserve(pages, false);
+    if (va == 0 && purge_deferred(true) > 0)
+        va = kva_block_reserve(pages, false);
     if (va == 0)
         return NULL;
 
@@ -1343,6 +1670,11 @@ void *vmm_alloc(size_t pages, unsigned flags)
      *    fails halfway, undo everything: never leave half an allocation. */
     for (size_t i = 0; i < pages; i++) {
         phys_addr_t pa = pmm_alloc_page_zeroed();
+        /* Out of pages: the deferred frames first (the page allocator
+         * asks for them itself only where it is sure it may; here we
+         * know we hold no lock). */
+        if (pa == PHYS_NULL && purge_deferred(true) > 0)
+            pa = pmm_alloc_page_zeroed();
         int err = pa == PHYS_NULL ? -ENOMEM
                                   : vmm_map_page(&kernel_space, va + i * PAGE_SIZE, pa, flags);
         if (err < 0) {
@@ -1363,8 +1695,20 @@ void vmm_free(void *address, size_t pages)
     kva_claim_block(va, pages, false, "vmm_free");
     /* Who frees kernel memory that often? (tlb.c, PLAN.md K254) */
     tlb_note_kernel_caller(TLB_CAUSE_KERNEL_FREE, (uint64_t)__builtin_frame_address(0));
-    unmap_block_pages(va, pages, true);
-    kva_finish_release(va, pages);
+    if (pages > DEFER_BLOCK_MAX_PAGES) {
+        /* Too big to hold back: at once, as before (DEFERRED FREES). */
+        unmap_block_pages(va, pages, true);
+        kva_finish_release(va, pages);
+        return;
+    }
+    bool due = false;
+    /* No room means a purge is due (DEFER_PURGE_PAGES leaves room for
+     * any deferrable block), so each round makes room - unless another
+     * CPU purged meanwhile, which makes room too. */
+    while (!defer_block(va, pages, &due))
+        purge_deferred(false);
+    if (due)
+        purge_deferred(false);
 }
 
 /*
@@ -1411,6 +1755,8 @@ void *vmm_map_physical(phys_addr_t pa, size_t size, unsigned flags)
     }
 
     uintptr_t va = kva_block_reserve(pages, true);
+    if (va == 0 && purge_deferred(true) > 0)       /* room once flushed? */
+        va = kva_block_reserve(pages, true);
     if (va == 0)
         return NULL;
     for (size_t i = 0; i < pages; i++) {
@@ -1508,8 +1854,12 @@ void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables)
             uint64_t entry = pde0[i];
             if (!(entry & PTE_PRESENT) || (entry & PTE_HUGE))
                 continue;
+            /* A freeable table (deferred entries only) is counted as free
+             * by the page allocator already: not a table here. */
+            if (kva_table_freeable((size_t)i))
+                continue;
             (*tables)++;
-            if (table_is_empty(table_at(entry)))
+            if (kva_table_is_empty(table_at(entry)))
                 (*empty_tables)++;
         }
     }
@@ -1536,6 +1886,10 @@ void vmm_get_stats(struct vmm_stats *stats)
     stats->kva_used_pages = kva_used_pages;
     stats->kva_allocations = kva_allocations;
     stats->kva_device_mappings = kva_device_mappings;
+    stats->kva_deferred_blocks = deferred_count;
+    stats->kva_deferred_pages = deferred_pages;
+    stats->kva_deferred_frees = deferred_frees;
+    stats->kva_purges = __atomic_load_n(&purges, __ATOMIC_ACQUIRE);
     stats->table_pages = __atomic_load_n(&table_pages, __ATOMIC_RELAXED);
     stats->nx_supported = nx_supported;
     stats->pat_supported = pat_supported;
@@ -1690,6 +2044,7 @@ void vmm_init(void)
     tlb_invalidate_everything();
 
     kva_init();
+    pmm_set_deferred_flush(purge_for_page_allocator);
 
     /* From now on the kernel half is frozen except the KVA. */
     vmm_ready = true;

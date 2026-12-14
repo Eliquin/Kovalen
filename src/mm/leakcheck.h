@@ -3,8 +3,8 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Seven things used to
- * make it wobble even when nothing leaked (debt K11; 6 and 7: K222):
+ * only works if "every page back" is a stable number. Eight things used to
+ * make it wobble even when nothing leaked (debt K11; 6 and 7: K222; 8: K355):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
  *      descriptor are freed by the next thread on its CPU; a terminal's
@@ -62,6 +62,12 @@
  *      pages may need), and empty ones go back at once (kheap_trim). So
  *      they are counted as in use; the objects in them are still
  *      counted one by one (`heap_allocations`), so a lost one shows.
+ *
+ *   8. Freed kernel blocks waiting for their batched TLB flush (vmm.c,
+ *      "DEFERRED FREES", K355). Their frames count as free already
+ *      (pmm.h, DEFERRED PAGES), but their page tables stay until the
+ *      flush, which may come at any moment. Each snapshot runs that
+ *      flush first.
  *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a

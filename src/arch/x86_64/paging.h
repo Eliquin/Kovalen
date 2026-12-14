@@ -42,6 +42,11 @@
 #define PTE_SHARED    (1ull << 9)   /* (ours: bits 9-11 are free for the OS)
                                        the page belongs to a shared memory
                                        object, not to this address space   */
+#define PTE_KVA_DEFERRED (1ull << 10) /* (ours, never with PTE_PRESENT) a freed
+                                       kernel block's page waiting for the
+                                       batched TLB flush: the rest of the
+                                       entry still holds its frame (vmm.c,
+                                       "DEFERRED FREES")                    */
 #define PTE_NX        (1ull << 63)  /* "no execute": code can't run here     */
 
 /* Bits 12-51 hold the physical address of the page or next table. */
