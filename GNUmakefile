@@ -813,6 +813,9 @@ include tools/fuzz/storage/fuzz.mk
 include tools/fuzz/archive/fuzz.mk
 # ... and of ACPICA's AML interpreter; adds fuzz-aml-quick to `make test`.
 include tools/fuzz/acpica/fuzz.mk
+# ... and of the boot folder's readers (the list of hashes, the bootloader's
+# answers); adds fuzz-boot-quick to `make test`.
+include tools/fuzz/boot/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
