@@ -1672,6 +1672,31 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   each, alternated, QEMU): 6 the same, 2 worse - boot_module_add 133 ->
   238 ns and 171 -> 383 ns, the canonical-path scan; 160 files a boot,
   about 17 us in all under QEMU, kept. Left: K368, K369
+  Second part, `src/kernel.c` (14 December 2026, agreed with the
+  owner from the review; the boot watchdog as options 1A and 2A).
+  Contained stages: storage (AHCI, NVMe) and the network adapters start
+  in a worker the boot waits for only until the stage's deadline, then
+  records "did not finish" and goes on (boot_stage_run_contained). A
+  hung stage (deadline + 15 s) is acted on in a release, or with
+  `bootstage.hang=act`: fatal, or before the file system is up -> a
+  crash report naming the stage and what the boot thread waits for;
+  later -> the rescue console in its own thread, no services, and the
+  boot thread ends if it ever gets past. Phase 2 is a table of named
+  step functions, the bar's percentage from the step's place; the boot
+  log helpers moved to src/boot/boot_log.c; console_locked() names the
+  console lock where no drawing happens; "Boot complete" leads with the
+  time from the kernel's first instruction and the three slowest
+  stages; the PS/2 line says which ports answer; PCI bridge constants;
+  a duplicate include gone; a test run switches the machine off (ACPI)
+  instead of halting. Tests: the boot-stage KTESTs 7/7 (1 and 4 CPUs;
+  new: hung arithmetic, contained flags, the worker given up at its
+  deadline and finishing later, the stall applied in the worker, the
+  slowest stages); tests/boot-stage-test.sh 11/11, new cases
+  stall-network (contained), stall-devices, hang-security (rescue),
+  hang-devices (crash report). Measured (5 boots each, alternated,
+  QEMU): 0 better, 0 worse, 8 the same; the stages' own times within
+  the boot-to-boot noise (whole kernel 1395 -> 1441 ms). Left: K371
+  (the chipset's TCO watchdog, option 3A, in G6)
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
