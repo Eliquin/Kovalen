@@ -10,6 +10,7 @@
  * kernel's reserve.
  */
 #include "mm/user_memory.h"
+#include "sched/rgroup.h"
 #include "mm/pmm.h"
 #include "mm/page_cache.h"
 #include "proc/process.h"       /* USER_MEMORY_RESERVE_PAGES */
@@ -47,11 +48,15 @@ uint64_t user_memory_promised_pages(void)
     return (uint64_t)unbacked_pages();
 }
 
-int user_memory_commit(size_t *committed, size_t limit, size_t pages)
+int user_memory_commit(struct rgroup *group, size_t *committed, size_t limit, size_t pages)
 {
     if (pages == 0)
         return 0;
     if (pages > limit || *committed > limit - pages)
+        return -ENOMEM;
+    /* The resource group's limit next (sched/rgroup.h), then the machine's
+     * below; a refusal there gives the group its pages back. */
+    if (group != NULL && rgroup_commit(group, pages) < 0)
         return -ENOMEM;
     /* The check and the promise are one step: two programs mapping at
      * the same moment on two processors must not both pass the check
@@ -67,20 +72,25 @@ int user_memory_commit(size_t *committed, size_t limit, size_t pages)
     do {
         int64_t backed = (int64_t)__atomic_load_n(&backed_total, __ATOMIC_RELAXED);
         int64_t unbacked = (int64_t)total > backed ? (int64_t)total - backed : 0;
-        if (unbacked + (int64_t)pages > takeable)
+        if (unbacked + (int64_t)pages > takeable) {
+            if (group != NULL)
+                rgroup_uncommit(group, pages);
             return -ENOMEM;
+        }
     } while (!__atomic_compare_exchange_n(&committed_total, &total, total + pages, false,
                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     *committed += pages;
     return 0;
 }
 
-void user_memory_uncommit(size_t *committed, size_t pages)
+void user_memory_uncommit(struct rgroup *group, size_t *committed, size_t pages)
 {
     KASSERT(*committed >= pages);
     *committed -= pages;
     uint64_t before = __atomic_fetch_sub(&committed_total, pages, __ATOMIC_RELAXED);
     KASSERT(before >= pages);
+    if (group != NULL)
+        rgroup_uncommit(group, pages);
 }
 
 void user_memory_backed(int64_t delta)

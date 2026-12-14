@@ -34,6 +34,11 @@
 #include "mm/kheap.h"
 #include "abi/clock.h"
 #include "lib/string.h"
+#include "lib/bits.h"
+#include "sched/rgroup.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "arch/x86_64/smp.h"
 
 /* ------------------------------------------------------ round trips -- */
 
@@ -328,4 +333,68 @@ KBENCH(sched_parallel)
 
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, yield[i], counts[i], par_yield, NULL);
+}
+
+/* ----------------------------------------------------- resource groups -- */
+
+/*
+ * sched.rgroup: what resource groups (sched/rgroup.h) cost the scheduler -
+ * a charge at every switch of a member's thread, uncapped (one atomic add)
+ * and capped (the period under the group's leaf lock) - and how well a
+ * cap holds: a group capped at 300 permille with a busy program per CPU,
+ * its measured share over a second (as a value; the KTEST checks 280-320).
+ * Threads outside any group pay nothing at all (the scheduler checks for a
+ * group first): the other sched suites show that, before and after.
+ */
+static void charge_many(void *arg, uint64_t n)
+{
+    struct rgroup *g = arg;
+    uint64_t now = timer_uptime_ns();
+    for (uint64_t i = 0; i < n; i++)
+        rgroup_charge(g, 1000, now);
+}
+
+KBENCH(sched_rgroup)
+{
+    struct rgroup *g = rgroup_create("bench");
+    if (g == NULL) {
+        kbench_fail(kb, "no memory for a resource group");
+        return;
+    }
+    kbench_time(kb, "charge_uncapped", charge_many, g);
+    rgroup_set_cpu_cap(g, RGROUP_CPU_CAP_MAX);  /* capped, never reached */
+    kbench_time(kb, "charge_capped", charge_many, g);
+
+    uint32_t cpus = (uint32_t)popcount64(smp_online_cpus());
+    uint32_t n = cpus == 0 ? 1 : cpus > 8 ? 8 : cpus;
+    rgroup_set_cpu_cap(g, 300);
+    struct process *busy[8] = { NULL };
+    struct cred root = CRED_ROOT;
+    const char *argv[] = { "spin" };
+    bool ok = true;
+    for (uint32_t i = 0; i < n && ok; i++)
+        ok = process_spawn_grouped("spin", argv, 1, NULL, "/", 0, &root, NULL, NULL, g,
+                                   &busy[i]) == 0;
+    if (ok) {
+        thread_sleep_ms(300);
+        struct rgroup_stats a, b;
+        rgroup_get_stats(g, &a);
+        uint64_t start = timer_uptime_ns();
+        thread_sleep_ms(1000);
+        rgroup_get_stats(g, &b);
+        uint64_t elapsed = timer_uptime_ns() - start;
+        kbench_value(kb, "cap_300_share", "permille",
+                     (b.cpu_ns - a.cpu_ns) * 1000 / (elapsed * n));
+    } else {
+        kbench_fail(kb, "the busy programs could not start");
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (busy[i] == NULL)
+            continue;
+        process_kill(busy[i]);
+        int code;
+        process_wait(busy[i], &code, false, WAIT_FOREVER);
+        process_release(busy[i]);
+    }
+    rgroup_put(g);
 }

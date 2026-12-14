@@ -178,6 +178,7 @@
 #include "mm/memory.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/process.h"
+#include "sched/rgroup.h"
 #include "drivers/sensors/watchdog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -799,6 +800,11 @@ static void account_previous(struct run_queue *rq, struct cpu *c, struct thread 
     } else {
         rq->busy_ns += delta;
         charge_level(rq, previous, delta);
+        /* Its resource group (sched/rgroup.h): one atomic add, plus the
+         * cap's period for a capped group (its leaf lock). The group
+         * outlives every thread of its members. */
+        if (previous->process != NULL && previous->process->rgroup != NULL)
+            rgroup_charge(previous->process->rgroup, delta, now);
     }
     rq->switched_at_ns = now > rq->switched_at_ns ? now : rq->switched_at_ns;
     __atomic_store_n(&rq->acct_seq, rq->acct_seq + 1, __ATOMIC_RELEASE);    /* even */
@@ -1049,6 +1055,13 @@ void sched_local_tick(void)
             this_cpu_set_need_resched(true);
         return;
     }
+    /* A member of a CPU-capped resource group that has run its group out
+     * of its share: rgroup_tick marks the group, and this tick's way back
+     * to user mode (process_return_to_user_check) makes the thread wait
+     * for the next period - and every other member at its own next tick. */
+    if (t->process != NULL && t->process->rgroup != NULL)
+        rgroup_tick(t->process->rgroup,
+                    now > rq->switched_at_ns ? now - rq->switched_at_ns : 0, now);
     if (t->slice_left > 0 && --t->slice_left == 0) {
         if (__atomic_load_n(&rq->ready, __ATOMIC_RELAXED) > 0)
             this_cpu_set_need_resched(true);

@@ -382,6 +382,30 @@ Deliverable: An architecture gap analysis identifying which existing interfaces 
 
 Exit criteria: Every proposed AI requirement has an identified OS dependency or an explicit decision to defer it.
 
+#### Stage 1 progress (begun December 2026, with the gardening pass)
+
+The owner chose to start Stage 1 during the gardening pass (PLAN.md
+G1-G12): each folder's pass records here what its area already gives
+the requirements above, what it lacks, and what was built. What is built
+is a general OS facility - nothing in the kernel knows about AI (P3, P4,
+section 11).
+
+| Requirement | Area | Status | Notes |
+|---|---|---|---|
+| FR-13 resource controls, P8, section 7 | Memory (G1) | **Implemented, tested** | Resource groups (`src/sched/rgroup.h`): a memory limit over all a group's processes, checked in one atomic step where memory is promised (`user_memory_commit`); over it a request gets -ENOMEM, the rest of the machine doesn't feel it. Per-process limits stay as they were |
+| FR-13, P8, section 7 (battery, heat, responsiveness) | Scheduler (G2) | **Implemented, tested** | A resource group's CPU cap: at most N permille of all processors per 100 ms period; members wait in user mode's doorway, never inside the kernel. A low-priority job can no longer keep every processor busy on an otherwise idle machine. Priorities (4 levels, stride shares) protect interactive work as before |
+| FR-08 task inspection, P6 | Scheduler, memory (G2, G1) | Partly | Per process: CPU time, memory pages, file and network bytes (K14). Per resource group: CPU time, promised pages, members, capped periods (`rgroup_get_stats`). Not yet visible to programs: the system call and the Task Manager view come with G4 and G10 |
+| FR-09 cancellation | Processes (G4) | Exists | Signals, `process_end` (polite stop, then kill), service groups signalled whole; a throttled member can be killed at once (tested) |
+| FR-01 service lifecycle, FR-15 degraded operation | Services (G10) | Exists | initk starts, restarts and gives up on services; a service ending does not stop the system |
+| FR-04 agent identity, FR-05 scoped permissions, FR-12/18 audit | Security (G8), services (G10) | To assess in G8/G10 | Per-user credentials and per-app hashes today; no per-process identity separate from its user yet |
+| FR-10 context access, FR-11 memory controls | Files (G5), security (G8) | To assess in G5/G8 | The system-owned file chooser (toolkit TK5) is the natural way to grant one file |
+| Accelerators | Drivers (G6) | Deferred | No GPU or NPU driver; section 7 says none may be required |
+
+Still to do for resource groups: a system call to make one, set its
+limits, start a program in it and read its numbers (with the processes,
+G4); initk service files naming a group's limits (G10); the Task Manager
+showing groups (with the toolkit). PLAN.md tracks them.
+
 ### Stage 2 - Define stable OS contracts
 
 Timing: After the gap analysis, before implementing an AI runtime.

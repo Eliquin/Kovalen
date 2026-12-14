@@ -357,7 +357,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     if (region == NULL)
         return -ENOMEM;
     if (spec->charged &&
-        user_memory_commit(&p->committed_pages, process_memory_limit_pages(), pages) < 0) {
+        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), pages) < 0) {
         kfree(region);
         return -ENOMEM;
     }
@@ -391,7 +391,7 @@ static void destroy_region(struct process *p, struct vm_region *r)
 {
     release_pages(p, r, r->start, r->pages);
     if (r->charged)
-        user_memory_uncommit(&p->committed_pages, r->pages);
+        user_memory_uncommit(p->rgroup, &p->committed_pages, r->pages);
     if (r->kind == REGION_FILE) {
         page_cache_detach(r->cache, r);
         page_cache_put(r->cache);
@@ -859,7 +859,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     if (err == 0)
         err = spares_take(p, &s);
     if (err == 0 && to_charge > 0)
-        err = user_memory_commit(&p->committed_pages, process_memory_limit_pages(), to_charge);
+        err = user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), to_charge);
     if (err < 0) {
         spares_drop(&s);
         mutex_unlock(&p->memory_lock);
@@ -1033,7 +1033,7 @@ void process_free_all_memory(struct process *p)
             continue;
         }
         if (r->charged)
-            user_memory_uncommit(&p->committed_pages, r->pages);
+            user_memory_uncommit(p->rgroup, &p->committed_pages, r->pages);
         if (r->kind == REGION_SHARED)
             kobject_put(&r->shm->object);
         list_remove(&r->node);

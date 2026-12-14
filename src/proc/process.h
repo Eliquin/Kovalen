@@ -296,6 +296,12 @@ struct process {
      * it was started by the kernel or with SPAWN_NEW_GROUP. Set at spawn,
      * never changed. */
     int64_t            group;
+    /* Its resource group (sched/rgroup.h): limits and counters it shares
+     * with the other members, or NULL (none). Its parent's, or the one
+     * named at spawn (process_spawn_grouped); set before it runs, never
+     * changed, one reference held until the process is freed - so the
+     * scheduler may follow it without a lock. */
+    struct rgroup     *rgroup;
     /* Started with SPAWN_SESSION_MANAGER (docs/SERVICES.md section 7). */
     bool               session_manager;
     /* Started with SPAWN_NET_SERVICE (docs/SERVICES.md section 12). */
@@ -424,6 +430,15 @@ int  process_spawn_env(const char *program, const char *const *argv, size_t argc
                        struct process *parent, const char *cwd, unsigned flags,
                        const struct cred *cred, const struct spawn_std *std,
                        const struct spawn_env *env, struct process **out);
+/* The same, in resource group `group` (sched/rgroup.h; NULL: the
+ * parent's, as every other spawn). The process holds a reference to it
+ * for its whole life. */
+struct rgroup;
+int  process_spawn_grouped(const char *program, const char *const *argv, size_t argc,
+                           struct process *parent, const char *cwd, unsigned flags,
+                           const struct cred *cred, const struct spawn_std *std,
+                           const struct spawn_env *env, struct rgroup *group,
+                           struct process **out);
 /* Who `p` runs as. */
 struct cred process_cred(const struct process *p);
 /* A consistent copy of p's working directory, and changing it (see

@@ -39,11 +39,15 @@
 
 /*
  * Promise `pages` more to a program whose promise so far is *committed
- * (at most `limit` in all). 0, or -ENOMEM (nothing changed).
+ * (at most `limit` in all), in resource group `group` (sched/rgroup.h:
+ * the group's limit holds too; NULL: none). 0, or -ENOMEM (nothing
+ * changed).
  */
-int  user_memory_commit(size_t *committed, size_t limit, size_t pages);
-/* Take back a promise of `pages` (the mapping is gone or got smaller). */
-void user_memory_uncommit(size_t *committed, size_t pages);
+struct rgroup;
+int  user_memory_commit(struct rgroup *group, size_t *committed, size_t limit, size_t pages);
+/* Take back a promise of `pages` (the mapping is gone or got smaller),
+ * from the same group it was made in. */
+void user_memory_uncommit(struct rgroup *group, size_t *committed, size_t pages);
 /* Promised pages that got RAM (+n) or gave it back (-n): every private
  * frame of a program, as it comes and goes. */
 void user_memory_backed(int64_t delta);

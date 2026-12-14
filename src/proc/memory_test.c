@@ -149,12 +149,12 @@ KTEST(commit_accounting_refuses_more_than_the_machine_has)
 {
     size_t mine = 0;
     uint64_t total = free_pages() + page_cache_clean_pages();
-    KCHECK_EQ(user_memory_commit(&mine, SIZE_MAX, total), -ENOMEM);
+    KCHECK_EQ(user_memory_commit(NULL, &mine, SIZE_MAX, total), -ENOMEM);
     KCHECK_EQ(mine, 0);
-    KCHECK_EQ(user_memory_commit(&mine, 10, 11), -ENOMEM);    /* the program's cap */
-    KCHECK_EQ(user_memory_commit(&mine, SIZE_MAX, 16), 0);
+    KCHECK_EQ(user_memory_commit(NULL, &mine, 10, 11), -ENOMEM);    /* the program's cap */
+    KCHECK_EQ(user_memory_commit(NULL, &mine, SIZE_MAX, 16), 0);
     KCHECK_EQ(mine, 16);
-    user_memory_uncommit(&mine, 16);
+    user_memory_uncommit(NULL, &mine, 16);
     KCHECK_EQ(mine, 0);
 }
 
@@ -177,7 +177,7 @@ static int commit_race_thread(void *argument)
     struct commit_race *race = argument;
     for (int i = 0; i < 2000; i++) {
         size_t mine = 0;
-        if (user_memory_commit(&mine, SIZE_MAX, race->pages) != 0)
+        if (user_memory_commit(NULL, &mine, SIZE_MAX, race->pages) != 0)
             continue;
         int now = __atomic_add_fetch(&race->holders, 1, __ATOMIC_SEQ_CST);
         int most = __atomic_load_n(&race->most_holders, __ATOMIC_RELAXED);
@@ -189,7 +189,7 @@ static int commit_race_thread(void *argument)
         for (volatile int spin = 0; spin < 200; spin++)
             ;
         __atomic_sub_fetch(&race->holders, 1, __ATOMIC_SEQ_CST);
-        user_memory_uncommit(&mine, race->pages);
+        user_memory_uncommit(NULL, &mine, race->pages);
     }
     return 0;
 }

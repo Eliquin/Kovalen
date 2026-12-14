@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "sched/rgroup.h"
 #include "fs/diskservice.h"
 #include "proc/accounts.h"
 #include "proc/terminal.h"
@@ -122,6 +123,11 @@ static void free_process(struct process *p)
     security_unprotect(p);      /* S4: no stale "protected" pointer */
     signal_process_free(p);     /* K98: signals still queued for it */
     env_free(&p->environment);
+    if (p->rgroup != NULL) {    /* its promises were taken back with its memory */
+        rgroup_member_leave(p->rgroup);
+        rgroup_put(p->rgroup);
+        p->rgroup = NULL;
+    }
     p->magic = 0;
     kfree(p);
 }
@@ -445,6 +451,16 @@ int process_spawn_env(const char *program, const char *const *argv, size_t argc,
                       const struct cred *cred_in, const struct spawn_std *std,
                       const struct spawn_env *env, struct process **out)
 {
+    return process_spawn_grouped(program, argv, argc, parent, cwd, flags_in, cred_in, std,
+                                 env, NULL, out);
+}
+
+int process_spawn_grouped(const char *program, const char *const *argv, size_t argc,
+                          struct process *parent, const char *cwd, unsigned flags_in,
+                          const struct cred *cred_in, const struct spawn_std *std,
+                          const struct spawn_env *env, struct rgroup *group,
+                          struct process **out)
+{
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
@@ -494,6 +510,15 @@ int process_spawn_env(const char *program, const char *const *argv, size_t argc,
         return -ENOMEM;
     }
     p->image_file = image;              /* closed with its memory */
+    /* Its resource group: the one named, else its parent's (or none) -
+     * set now, before its program is loaded and its stack mapped, so every
+     * page promised to it is counted in the group that will take it back
+     * (free_process leaves the group, also when the spawn fails). */
+    p->rgroup = group != NULL ? group : parent != NULL ? parent->rgroup : NULL;
+    if (p->rgroup != NULL) {
+        rgroup_hold(p->rgroup);
+        rgroup_member_join(p->rgroup);
+    }
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
     strlcpy(p->path, path, sizeof p->path);
@@ -1215,7 +1240,7 @@ void process_return_to_user_check(struct interrupt_frame *frame)
     if (p == NULL)
         return;
     if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) &&
-        !(t->signal_pending && frame != NULL))
+        !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup))
         return;
     /* Both cases may sleep. The interrupt-return path calls us with
      * interrupts off (the interrupt itself is over by now); put them back
@@ -1230,6 +1255,11 @@ void process_return_to_user_check(struct interrupt_frame *frame)
             wait_queue_wait_killable(&p->resume_waiters, &process_lock, WAIT_FOREVER);
         spin_unlock_irqrestore(&process_lock, flags);
     }
+    /* Its resource group used its CPU share for this period: wait for the
+     * next one (sched/rgroup.h). Here, in user mode's doorway, it holds
+     * no lock and is in the middle of nothing in the kernel. */
+    if (!t->stop_requested && rgroup_throttled(p->rgroup))
+        rgroup_wait_for_period(p->rgroup);
     if (t->stop_requested)
         process_exit(EXIT_KILLED);
     /* Signals (proc/signal.h): run a handler, or end the program. */
