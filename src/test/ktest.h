@@ -110,6 +110,10 @@ bool ktest_name_matches(const char *name, const char *only);
 void ktest_exit_qemu(bool success);
 /* A panic from now on (until false) ends QEMU with a failure. */
 void ktest_mark_running(bool running);
+/* Are the kernel tests or benchmarks running now (between
+ * ktest_mark_running(true) and false, or inside ktest_run_all)? For the
+ * few things only tests may do: dma.c's pretend hardware (no device). */
+bool ktest_is_running(void);
 
 /* Called by panic(): if tests are running, report failure to QEMU. */
 void ktest_report_panic(void);

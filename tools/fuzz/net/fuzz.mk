@@ -182,6 +182,11 @@ fuzz-net-quick: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 fuzz-net: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 	$(call fuzz_net_run,$(FUZZ_NET_SECONDS))
 
-# Keep the objects when this file is used on its own (make -f): the
-# main makefile keeps every intermediate file already.
-.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(FUZZ_NET_SEARCH_OBJS) $(FUZZ_NET_FONTS_OBJS) $(FUZZ_NET_APPLIST_OBJS) $(FUZZ_NET_APPCONF_OBJS) $(FUZZ_NET_MUSL_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
+# Keep the intermediate objects. This must be a bare .SECONDARY: with no
+# list. GNU make merges every .SECONDARY line into one target: when any of
+# them names files, only the files named are kept and the GNUmakefile's
+# bare ".SECONDARY:" (keep every intermediate file) is lost, so make
+# deleted build/user/bin/* and other intermediates at the end of every
+# build and relinked them the next time (K369). A bare line here keeps
+# everything, whether this file is included or used on its own (make -f).
+.SECONDARY:

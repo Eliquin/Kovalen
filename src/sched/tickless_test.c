@@ -211,21 +211,51 @@ KTEST(tickless_semaphore_timeouts_end_on_time)
 
 /* ------------------------------------------ woken from another CPU -- */
 
-enum { ROUNDS = 15, ATTEMPTS = 45 };
+/*
+ * WHERE THE WAITER BLOCKS (K360). A round counts only if the waiter is
+ * blocked on another CPU than the test's, one that idles tickless, and
+ * that CPU's tick has stayed stopped for 50 ms or more. The scheduler
+ * decides where the waiter blocks (there is no pinning): a woken thread
+ * goes back to its previous CPU while that one is idle (cpu_for_woken).
+ * So a waiter that once landed on the boot CPU - which always ticks
+ * while the PIT drives it - stayed there for every later round, and a
+ * run measured nothing: that, and a busy CPU that never stayed quiet
+ * long enough, was the 1 run in 10 that failed with 4 CPUs (measured
+ * December 2026: of 15 runs, 3 failed; two had the waiter on CPU 0 for
+ * 43 of 45 attempts, one on a CPU that was never quiet).
+ *
+ * The test now moves the waiter instead of hoping it moves: after a
+ * round that could not count because of where the waiter is, the waiter
+ * starts its own successor and ends. A new thread starts on an idle CPU,
+ * never the busy one that creates it (cpu_for_new) - so the successor
+ * leaves the CPU that disqualified the old one, and the test thread's
+ * own CPU (busy, spinning). Rounds go on until ROUNDS counted, or
+ * ATTEMPTS were made, or TIME_LIMIT_MS passed; only counted rounds are
+ * judged, and at least MIN_ROUNDS must count.
+ */
+enum { ROUNDS = 15, MIN_ROUNDS = 3, ATTEMPTS = 120 };
+#define TIME_LIMIT_MS 40000ull
 static struct semaphore go;
 static volatile uint64_t woke_at[ATTEMPTS];
 static volatile int32_t woke_cpu[ATTEMPTS];
 static volatile uint64_t short_late[ATTEMPTS];
 static volatile int waiter_round;
 static volatile int waiter_rounds;      /* how many the test will make */
+/* The handover: the test sets waiter_move before waking the waiter; the
+ * waiter, after that round, starts its successor (which takes the next
+ * round), publishes its handle and ends. The handle passes to the test
+ * thread, which joins it like the first. */
+static volatile bool waiter_move;
+static struct thread *volatile waiter_next;
+static volatile bool waiter_handed_over;
 
 /* Blocks (its CPU goes idle, tick stopped); once woken, notes when, then
  * sleeps 2 ms on that CPU, whose event was armed a second away a moment
- * ago: the earlier deadline must be armed. */
+ * ago: the earlier deadline must be armed. Starts at round `argument`. */
 static int waiter(void *argument)
 {
-    (void)argument;
-    for (int i = 0; i < __atomic_load_n(&waiter_rounds, __ATOMIC_ACQUIRE); i++) {
+    for (int i = (int)(uintptr_t)argument; i < __atomic_load_n(&waiter_rounds, __ATOMIC_ACQUIRE);
+         i++) {
         __atomic_store_n(&waiter_round, i, __ATOMIC_RELEASE);
         semaphore_down(&go);
         woke_at[i] = timer_uptime_ns();
@@ -234,14 +264,28 @@ static int waiter(void *argument)
         thread_sleep_ns(2 * NS_PER_MS);
         uint64_t took = timer_uptime_ns() - start;
         short_late[i] = took > 2 * NS_PER_MS ? took - 2 * NS_PER_MS : 0;
+        if (__atomic_exchange_n(&waiter_move, false, __ATOMIC_ACQ_REL)) {
+            /* Created from here, it starts on an idle CPU, not this one. */
+            struct thread *next = thread_create("tickless waiter", waiter,
+                                                (void *)(uintptr_t)(i + 1));
+            __atomic_store_n(&waiter_next, next, __ATOMIC_RELEASE);
+            __atomic_store_n(&waiter_handed_over, true, __ATOMIC_RELEASE);
+            return 0;
+        }
     }
     return 0;
 }
 
-/* Is `t` blocked, and its CPU idle with the tick stopped for a while?
- * (Not when it last ran here, or on a CPU that always ticks: the boot
- * CPU while the PIT ticks it.) */
-static bool parked_tickless(struct thread *t, uint32_t me, uint64_t settle_ms)
+enum parking {
+    PARKED,             /* blocked on a quiet tickless CPU, not this one */
+    PARKED_WRONG_CPU,   /* blocked here, or on a CPU that always ticks  */
+    PARKED_NOT_QUIET,   /* its CPU did not stay tick-stopped long enough */
+};
+
+/* Is `t` blocked, and its CPU idle with the tick stopped for `settle_ms`
+ * on end? (Not when it last ran here, or on a CPU that always ticks: the
+ * boot CPU while the PIT ticks it.) Waits at most 500 ms. */
+static enum parking parked_tickless(struct thread *t, uint32_t me, uint64_t settle_ms)
 {
     uint64_t end = timer_uptime_ms() + 500;
     uint64_t since = 0;
@@ -249,18 +293,18 @@ static bool parked_tickless(struct thread *t, uint32_t me, uint64_t settle_ms)
         int32_t cpu = __atomic_load_n(&t->cpu, __ATOMIC_ACQUIRE);
         bool blocked = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_BLOCKED;
         if (blocked && cpu >= 0 && ((uint32_t)cpu == me || !tickless_on((uint32_t)cpu)))
-            return false;
+            return PARKED_WRONG_CPU;
         bool parked = blocked && cpu >= 0 && timer_tick_stopped((uint32_t)cpu);
         if (!parked) {
             since = 0;
         } else if (since == 0) {
             since = timer_uptime_ms();
         } else if (timer_uptime_ms() - since >= settle_ms) {
-            return true;
+            return PARKED;
         }
         cpu_relax();
     }
-    return false;
+    return PARKED_NOT_QUIET;
 }
 
 /*
@@ -279,21 +323,37 @@ KTEST(tickless_wakeup_from_another_cpu_is_quick)
     semaphore_init(&go, 0, "tickless wake");
     waiter_round = 0;
     waiter_rounds = ATTEMPTS;
+    waiter_move = false;
     for (int i = 0; i < ATTEMPTS; i++)
         woke_at[i] = short_late[i] = 0;
-    struct thread *t = thread_create("tickless waiter", waiter, NULL);
+    struct thread *t = thread_create("tickless waiter", waiter, (void *)(uintptr_t)0);
     KCHECK(t != NULL);
+    if (t == NULL)
+        return;
     static uint64_t latency[ATTEMPTS];
-    int measured = 0, rounds = 0;
+    int measured = 0, rounds = 0, moves = 0, not_quiet = 0;
+    uint64_t give_up = timer_uptime_ms() + TIME_LIMIT_MS;
     for (int i = 0; i < ATTEMPTS; i++) {
         rounds = i + 1;
-        if (measured == ROUNDS || i == ATTEMPTS - 1)
-            __atomic_store_n(&waiter_rounds, rounds, __ATOMIC_RELEASE);  /* the last */
+        bool last = measured == ROUNDS || i == ATTEMPTS - 1 || timer_uptime_ms() >= give_up;
+        if (last)
+            __atomic_store_n(&waiter_rounds, rounds, __ATOMIC_RELEASE);
         while (__atomic_load_n(&waiter_round, __ATOMIC_ACQUIRE) < i)
             thread_sleep_ms(1);
         preempt_disable();
         uint32_t me = this_cpu_index();
-        bool parked = parked_tickless(t, me, 50 + (uint64_t)i * 4);
+        /* 50 ms of quiet at least ("long idle"), up to 110 ms: the
+         * wake-ups land at different points of the stopped tick. */
+        enum parking parking = parked_tickless(t, me, 50 + (uint64_t)(i % 16) * 4);
+        /* A waiter on the wrong CPU, or on one that is not quiet twice
+         * in a row, hands over to a successor elsewhere (see the top). */
+        not_quiet = parking == PARKED_NOT_QUIET ? not_quiet + 1 : 0;
+        bool move = !last && (parking == PARKED_WRONG_CPU || not_quiet >= 2);
+        if (move) {
+            __atomic_store_n(&waiter_handed_over, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&waiter_next, NULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&waiter_move, true, __ATOMIC_RELEASE);
+        }
         uint64_t sent = timer_uptime_ns();
         semaphore_up(&go);
         /* Wait for it here, spinning: this CPU stays busy. */
@@ -303,17 +363,36 @@ KTEST(tickless_wakeup_from_another_cpu_is_quick)
         preempt_enable();
         uint64_t at = woke_at[i];
         KCHECK(at != 0);
-        if (parked)
+        if (parking == PARKED)
             latency[measured++] = at > sent ? at - sent : 0;
-        if (rounds == __atomic_load_n(&waiter_rounds, __ATOMIC_ACQUIRE))
+        if (move) {
+            /* The old waiter ends after its 2 ms sleep; its successor
+             * takes the next round. */
+            uint64_t wait_end = timer_uptime_ms() + 2000;
+            while (!__atomic_load_n(&waiter_handed_over, __ATOMIC_ACQUIRE) &&
+                   timer_uptime_ms() < wait_end)
+                thread_sleep_ms(1);
+            struct thread *next = __atomic_load_n(&waiter_next, __ATOMIC_ACQUIRE);
+            KCHECK(__atomic_load_n(&waiter_handed_over, __ATOMIC_ACQUIRE));
+            KCHECK(next != NULL);
+            if (next == NULL)
+                break;          /* t ends (or ended) on its own: joined below */
+            thread_join(t);
+            t = next;
+            moves++;
+            not_quiet = 0;
+        }
+        if (last)
             break;
     }
     thread_join(t);
-    /* Most rounds find its CPU parked; a busy machine (other tests'
-     * threads, services starting at boot) or the waiter landing on an
-     * always-ticking CPU skip some - up to ATTEMPTS rounds are made to
-     * measure ROUNDS. */
-    KCHECK(measured >= 3);
+    /* Only rounds that found the waiter's CPU long idle are judged. A
+     * busy machine (other tests' threads, services starting at boot)
+     * skips some; at least MIN_ROUNDS must count. */
+    kprintf("(%d of %d rounds counted, %d waiter moves) ", measured, rounds, moves);
+    KCHECK(measured >= MIN_ROUNDS);
+    if (measured == 0)
+        return;
     sort_u64(latency, (size_t)measured);
     kprintf("(%d wake-ups from long idle: median %lu us, worst %lu us) ", measured,
             latency[measured / 2] / NS_PER_US, latency[measured - 1] / NS_PER_US);

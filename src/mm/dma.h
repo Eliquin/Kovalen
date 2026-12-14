@@ -24,7 +24,12 @@
  *
  * The device argument is the PCI device that will do the DMA. NULL is
  * allowed only for the tests' pretend hardware (registers in RAM): no
- * device, nothing to map, the address is the physical one.
+ * device, nothing to map, the address is the physical one. It is
+ * enforced (K359): outside the kernel tests and benchmarks
+ * (ktest_is_running) a NULL device is refused - NULL / -EINVAL, with a
+ * failure line in the log naming the caller - because a driver passing
+ * NULL by mistake would get memory no IOMMU mapping covers, and find out
+ * only when its device's DMA is refused behind an IOMMU.
  *
  * Call these from threads only (not from interrupt handlers): with an
  * IOMMU, mapping waits for the hardware.

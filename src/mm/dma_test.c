@@ -3,14 +3,16 @@
  *
  * These use no real device (NULL: the tests' pretend hardware), so they
  * check the bookkeeping on any machine: zeroed buffers, the 32-bit limit,
- * every page back after a free, bad requests refused. What an IOMMU does
- * with a real device is in drivers/iommu/iommu_test.c.
+ * every page back after a free, bad requests refused - and that the same
+ * NULL is refused outside the tests (K359). What an IOMMU does with a
+ * real device is in drivers/iommu/iommu_test.c.
  */
 #include "test/ktest.h"
 #include "mm/dma.h"
 #include "mm/pmm.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 
 static uint64_t free_pages(void)
 {
@@ -120,4 +122,40 @@ KTEST(dma_map_phys_keeps_the_offset_and_refuses_a_second_mapping)
     KCHECK_EQ(after.mappings, before.mappings);
     KCHECK_EQ(after.mapped_pages, before.mapped_pages);
     pmm_free_pages(page, 2);
+}
+
+/*
+ * No device outside the tests (dma.h, K359): a driver passing NULL by
+ * mistake is refused - a buffer mapped for no device would be out of its
+ * real device's reach behind an IOMMU. The test steps out of "tests
+ * running" for the two calls only (a panic in between would then not end
+ * QEMU at once; the run would still fail, by its time-out).
+ */
+KTEST(dma_refuses_no_device_outside_the_tests)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    phys_addr_t page = pmm_alloc_page();
+    KCHECK(page != PHYS_NULL);
+    dma_addr_t a = 1, b = 1;
+    kprintf("(two refusals logged as [FAILED] next: expected) ");
+    ktest_mark_running(false);
+    void *p = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &a);
+    int mapped = dma_map_phys(NULL, page, 16, DMA_TO_DEVICE, &b);
+    ktest_mark_running(true);
+    KCHECK(p == NULL);
+    KCHECK_EQ(a, 0);
+    KCHECK_EQ(mapped, -EINVAL);
+    KCHECK_EQ(b, 0);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.failures, before.failures + 2);
+    KCHECK_EQ(after.buffers, before.buffers);
+    KCHECK_EQ(after.mappings, before.mappings);
+    /* And inside the tests the same calls are served (the pretend
+     * hardware above relies on it). */
+    p = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &a);
+    KCHECK(p != NULL);
+    dma_free_coherent(p, PAGE_SIZE);
+    if (page != PHYS_NULL)
+        pmm_free_page(page);
 }

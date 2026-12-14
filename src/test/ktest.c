@@ -275,6 +275,11 @@ void ktest_mark_running(bool running)
     tests_running = running;
 }
 
+bool ktest_is_running(void)
+{
+    return tests_running;
+}
+
 void ktest_exit_qemu(bool success)
 {
     outb(QEMU_EXIT_PORT, success ? QEMU_EXIT_SUCCESS : QEMU_EXIT_FAILURE);

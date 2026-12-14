@@ -175,13 +175,55 @@ static int stress_thread_main(void *argument)
     return 0;
 }
 
+/*
+ * THE COUNTS ARE THE WHOLE KERNEL'S (K374). Other kernel threads keep
+ * running during the test and hold heap blocks and pages for a moment.
+ * Measured (December 2026, 4 CPUs, QEMU, a caller ring in kheap for the
+ * test windows): in 25 of 55 windows the "acpi thermal" thread was
+ * evaluating AML (its 2 s poll: some 20 heap blocks per pass, a few live
+ * at once) - starting as the stress threads started, held up by them for
+ * the CPUs, and ending just before or (once) after they were joined.
+ * Sampled every millisecond over 4 idle seconds, the kernel's live block
+ * count left its resting value once or twice, by up to +3 - the +3 of
+ * K374. Others seen: "acpi power", "firewall", "disk flusher". So both
+ * readings are taken when the counts are at rest: "before" when two
+ * readings 20 ms apart agree, "after" when it equals "before" again
+ * (up to 2 s). A leak by this test never comes back, so it still fails.
+ */
+struct mm_counts {
+    uint64_t free_pages;
+    uint64_t live_blocks;
+};
+
+static void read_counts(struct mm_counts *c)
+{
+    struct pmm_stats p;
+    struct kheap_stats h;
+    kheap_trim();               /* empty slabs back: exact page counts */
+    pmm_get_stats(&p);
+    kheap_get_stats(&h);
+    c->free_pages = p.free_pages;
+    c->live_blocks = h.live_allocations;
+}
+
+static bool same_counts(const struct mm_counts *a, const struct mm_counts *b)
+{
+    return a->free_pages == b->free_pages && a->live_blocks == b->live_blocks;
+}
+
 KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
 {
-    kheap_trim();
-    struct pmm_stats before, after;
-    struct kheap_stats heap_before, heap_after;
-    pmm_get_stats(&before);
-    kheap_get_stats(&heap_before);
+    struct mm_counts before, after, again;
+    /* At rest: two readings 20 ms apart agree (up to 2 s; if the kernel
+     * never rests, the last reading is used and the check below says). */
+    read_counts(&before);
+    for (int tries = 0; tries < 100; tries++) {
+        thread_sleep_ms(20);
+        read_counts(&again);
+        if (same_counts(&again, &before))
+            break;
+        before = again;
+    }
 
     struct stress_thread *threads = kzalloc(STRESS_THREADS * sizeof *threads);
     KCHECK(threads != NULL);
@@ -200,31 +242,29 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
         refused += threads[i].refused;
     }
     kfree(threads);
-    /* The counts are the whole kernel's: something else running meanwhile
-     * (the network's DHCP, a timer) may hold a few blocks or pages for a
-     * moment. Give that up to 2 s to settle; what this test leaked never
-     * does, so a leak still fails (G4: 1 run in ~10 failed on +3 heap
-     * blocks once boot timing moved; the kernel before G4 passed 20/20). */
-    for (int tries = 0;; tries++) {
-        kheap_trim();
-        pmm_get_stats(&after);
-        kheap_get_stats(&heap_after);
-        bool same = after.free_pages == before.free_pages &&
-                    heap_after.live_allocations == heap_before.live_allocations;
-        if (same || tries == 40)
+    /* Back at rest, and where it was: up to 2 s for the others to finish
+     * what they were doing (see the top). */
+    uint64_t waited_ms = 0;
+    for (;;) {
+        read_counts(&after);
+        if (same_counts(&after, &before) || waited_ms >= 2000)
             break;
         thread_sleep_ms(50);
+        waited_ms += 50;
     }
+    if (waited_ms > 0 && same_counts(&after, &before))
+        kprintf("(counts back at rest after %lu ms) ", (unsigned long)waited_ms);
 
     char problem[192];
     KCHECK_EQ(wrong, 0);
     /* 1 GiB or 256 MiB: nothing here should run out. */
     KCHECK_EQ(refused, 0);
-    KCHECK_EQ(heap_after.live_allocations, heap_before.live_allocations);
-    if (after.free_pages != before.free_pages)
-        kprintf("\n    mm_stress: free pages %lu before, %lu after (%ld)\n    ",
-                (unsigned long)before.free_pages, (unsigned long)after.free_pages,
-                (long)after.free_pages - (long)before.free_pages);
+    if (!same_counts(&after, &before))
+        kprintf("\n    mm_stress: heap blocks %lu before, %lu after; free pages %lu before, "
+                "%lu after\n    ", (unsigned long)before.live_blocks,
+                (unsigned long)after.live_blocks, (unsigned long)before.free_pages,
+                (unsigned long)after.free_pages);
+    KCHECK_EQ(after.live_blocks, before.live_blocks);
     KCHECK_EQ(after.free_pages, before.free_pages);
     KCHECK(pmm_check_consistency(problem, sizeof problem));
     KCHECK(kheap_check_consistency(problem, sizeof problem));
