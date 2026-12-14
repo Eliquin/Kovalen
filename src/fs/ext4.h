@@ -70,6 +70,10 @@ struct ext4_check_report {
                                            unreadable folder              */
     bool     was_dirty;                 /* not unmounted cleanly (read-only) */
     bool     has_errors;                /* Linux marked it as having errors */
+    bool     journal_pending;           /* its journal holds committed changes
+                                           not replayed (damaged, or a disk
+                                           that can't be written): what was
+                                           checked is the volume without them */
 };
 
 /* Check a mounted ext4 volume (its lock held: see vfs_with_filesystem),

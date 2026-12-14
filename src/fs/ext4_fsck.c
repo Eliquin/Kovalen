@@ -21,6 +21,14 @@
  *
  * Nothing is written. A mounted writable volume first commits its running
  * transaction, so that what is on the disk is all there is.
+ *
+ * The journal is not touched either. A volume whose journal still holds
+ * committed changes (a damaged transaction stopped the replay, or the disk
+ * could not be written: ext4_journal.c) is mounted read-only and checked
+ * as it is on the disk, without them; the report says so
+ * (journal_pending), so that problems found there are not taken for the
+ * whole story. The journal is never "repaired" by emptying it - that
+ * would throw the changes away; e2fsck in Linux decides.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -422,6 +430,10 @@ int ext4_check(struct filesystem *fs, struct ext4_check_report *out)
     out->free_inodes = free_inodes;
     out->was_dirty = !(get16(v->sb + SB_STATE) & STATE_VALID) && !v->writable;
     out->has_errors = (get16(v->sb + SB_STATE) & STATE_ERRORS) != 0;
+    out->journal_pending = !v->journal.present && v->journal.start != 0;
+    if (out->journal_pending)
+        klog_warn("ext4 check: %s: its journal still holds changes that were not replayed; "
+                  "checked without them", v->dev->name);
 
     kfree(c.used);
     kfree(c.names);

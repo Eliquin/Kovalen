@@ -602,6 +602,170 @@ def ext4_tree(root, entries):
             f.write(b"%d" % i)
 
 
+def crc32c_raw(crc, data):
+    """CRC-32C (Castagnoli, reflected) with no pre- or post-inversion: the
+    kernel's crc32c_raw (src/lib/crc32.c), which ext4 and jbd2 use."""
+    table = CRC32C_TABLE
+    for byte in data:
+        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc
+
+
+def _crc32c_table():
+    table = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        table.append(c)
+    return table
+
+
+CRC32C_TABLE = _crc32c_table()
+
+JBD2_MAGIC = 0xC03B3998
+
+
+def ext4_with_journal(image, damage=None, csum=True):
+    """`image` (an ext4 volume mke2fs made, 1 KiB blocks, with a journal)
+    with committed transactions in its journal and "needs recovery" set:
+    what a power cut leaves after Linux committed but before it wrote the
+    blocks in place. The transactions log copies of blocks as they are
+    (the group descriptors, group 0's block bitmap, the first inode table
+    block) - replayed, they change nothing - and a free block that starts
+    with the journal's magic (written escaped), revoked again by the
+    third. A fourth transaction has no commit block (not replayed).
+    damage="target": the second transaction's last block goes past the
+    volume's end (the replay must keep the journal and go read-only).
+    The replay is ext4_journal.c's; the fuzzer mutates from here."""
+    img = bytearray(image)
+    sb = 1024
+    bs = 1024 << struct.unpack_from("<I", img, sb + 0x18)[0]
+    if bs != 1024:
+        return None
+    blocks_count = struct.unpack_from("<I", img, sb + 0x04)[0]
+    first_data = struct.unpack_from("<I", img, sb + 0x14)[0]
+    incompat = struct.unpack_from("<I", img, sb + 0x60)[0]
+    desc_size = struct.unpack_from("<H", img, sb + 0xFE)[0] if incompat & 0x80 else 32
+    # The journal's map, as the superblock keeps a copy (s_jnl_blocks):
+    # an extent header, then up to four extents (a small volume's journal
+    # is often in pieces, around group 0's tables).
+    jnl = sb + 0x10C
+    magic, entries, _, depth = struct.unpack_from("<HHHH", img, jnl)
+    if img[sb + 0xFD] != 1 or magic != 0xF30A or depth != 0 or entries > 4:
+        return None
+    extents = []
+    for e in range(entries):
+        ee_block, ee_len, ee_hi, ee_lo = struct.unpack_from("<IHHI", img, jnl + 12 + 12 * e)
+        extents.append((ee_block, ee_len, ee_lo | ee_hi << 32))
+
+    def place(lblk):
+        for start, length, physical in extents:
+            if start <= lblk < start + length:
+                return physical + lblk - start
+        raise ValueError("journal block %d not mapped" % lblk)
+
+    jsb = place(0) * bs
+    if struct.unpack_from(">I", img, jsb)[0] != JBD2_MAGIC:
+        return None
+    maxlen, first = struct.unpack_from(">II", img, jsb + 0x10)
+    if maxlen < first + 40 or maxlen > sum(length for _, length, _ in extents):
+        return None
+    uuid = bytes(img[jsb + 0x30:jsb + 0x40])
+    seed = crc32c_raw(0xFFFFFFFF, uuid)
+    gdt = first_data + 1
+    bitmap, = struct.unpack_from("<I", img, gdt * bs)
+    itable, = struct.unpack_from("<I", img, gdt * bs + 8)
+    free = None
+    for bit in range(min(8192, blocks_count - first_data) - 1, 0, -1):
+        if not img[bitmap * bs + bit // 8] & (1 << (bit % 8)):
+            free = first_data + bit
+            break
+    if free is None:
+        return None
+
+    def block(lblk):
+        return place(lblk) * bs
+
+    def seal(b, at):
+        if csum:
+            c = crc32c_raw(crc32c_raw(crc32c_raw(seed, b[:at]), b"\0\0\0\0"), b[at + 4:])
+            struct.pack_into(">I", b, at, c)
+
+    sequence = 1000
+    pos = [first]
+
+    def put(b):
+        img[block(pos[0]):block(pos[0]) + bs] = b
+        pos[0] += 1
+
+    def revoke(seq, revoked):
+        b = bytearray(bs)
+        struct.pack_into(">III", b, 0, JBD2_MAGIC, 5, seq)
+        at = 16
+        for r in revoked:
+            struct.pack_into(">II", b, at, r >> 32, r & 0xFFFFFFFF)
+            at += 8
+        struct.pack_into(">I", b, 12, at)
+        seal(b, bs - 4)
+        put(b)
+
+    def transaction(seq, logged, commit=True):
+        d = bytearray(bs)
+        struct.pack_into(">III", d, 0, JBD2_MAGIC, 1, seq)
+        at, copies = 12, []
+        for i, (target, data) in enumerate(logged):
+            data = bytearray(data)
+            flags = (0x2 if i else 0) | (0x8 if i == len(logged) - 1 else 0)
+            if struct.unpack_from(">I", data, 0)[0] == JBD2_MAGIC:
+                data[0:4] = b"\0\0\0\0"
+                flags |= 0x1
+            if csum:
+                c = crc32c_raw(crc32c_raw(seed, struct.pack(">I", seq)), data)
+                struct.pack_into(">IIII", d, at, target & 0xFFFFFFFF, flags, target >> 32, c)
+                at += 16
+            else:
+                struct.pack_into(">IHHI", d, at, target & 0xFFFFFFFF, 0, flags, target >> 32)
+                at += 12
+            if i == 0:
+                d[at:at + 16] = uuid
+                at += 16
+            copies.append(data)
+        seal(d, bs - 4)
+        put(d)
+        for c in copies:
+            put(c)
+        if commit:
+            c = bytearray(bs)
+            struct.pack_into(">III", c, 0, JBD2_MAGIC, 2, seq)
+            struct.pack_into(">QI", c, 0x30, 1700000000 + seq, 0)
+            seal(c, 0x10)
+            put(c)
+
+    def copy(b):
+        return bytes(img[b * bs:(b + 1) * bs])
+
+    magic_block = struct.pack(">I", JBD2_MAGIC) + bytes(range(256)) * 3 + bytes(bs - 4 - 768)
+    second_target = blocks_count + 9 if damage == "target" else free
+    transaction(sequence, [(gdt, copy(gdt)), (bitmap, copy(bitmap))])
+    transaction(sequence + 1, [(itable, copy(itable)), (second_target, magic_block)])
+    revoke(sequence + 2, [free])
+    transaction(sequence + 2, [(gdt, copy(gdt))])
+    transaction(sequence + 3, [(bitmap, copy(bitmap))], commit=False)
+    # The journal's superblock: not empty, from `first`, with the features.
+    struct.pack_into(">II", img, jsb + 0x18, sequence, first)
+    struct.pack_into(">I", img, jsb + 0x28, 0x01 | 0x02 | (0x10 if csum else 0))
+    img[jsb + 0x50] = 4 if csum else 0
+    struct.pack_into(">I", img, jsb + 0xFC, 0)
+    if csum:
+        struct.pack_into(">I", img, jsb + 0xFC, crc32c_raw(0xFFFFFFFF, bytes(img[jsb:jsb + 1024])))
+    # "Needs recovery", and the superblock's checksum right again.
+    struct.pack_into("<I", img, sb + 0x60, incompat | 0x4)
+    if struct.unpack_from("<I", img, sb + 0x64)[0] & 0x400:
+        struct.pack_into("<I", img, sb + 0x3FC, crc32c_raw(0xFFFFFFFF, bytes(img[sb:sb + 0x3FC])))
+    return bytes(img)
+
+
 def ext4_seeds(out):
     mke2fs, e2fsck = tool("mke2fs"), tool("e2fsck")
     made = 0
@@ -636,8 +800,20 @@ def ext4_seeds(out):
                 if e2fsck:              # -D: the big folder gets its htree
                     subprocess.run([e2fsck, "-fyD", img], stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
-                write(out, name, sparse(open(img, "rb").read()))
+                data = open(img, "rb").read()
+                write(out, name, sparse(data))
                 made += 1
+                if name == "seed-ext4-1k":
+                    # The journal replayed: committed transactions, with
+                    # and without checksums, and one damaged.
+                    for suffix, damage, csum in (("", None, True), ("-nocsum", None, False),
+                                                 ("-damaged", "target", True)):
+                        crashed = ext4_with_journal(data, damage, csum)
+                        if crashed is not None:
+                            write(out, "seed-ext4-journal" + suffix, sparse(crashed))
+                        else:
+                            print("note: no journal seeds (the journal isn't where expected)",
+                                  file=sys.stderr)
     if made == 0:
         print("note: no mke2fs; the ext4 fuzzer starts from a bare superblock", file=sys.stderr)
         img = bytearray(2048 * SECTOR)

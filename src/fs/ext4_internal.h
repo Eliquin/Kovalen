@@ -376,7 +376,7 @@ struct volume {
     bool     writable;                  /* everything checked: we write it */
     bool     failed;                    /* a change failed half way: read-only
                                          * from now on, the change dropped  */
-    char     why_read_only[112];        /* for people ("" when writable)  */
+    char     why_read_only[128];        /* for people ("" when writable)  */
     uint8_t  sb[SUPERBLOCK_SIZE];       /* the superblock, kept current   */
     uint64_t sb_block;                  /* the block it is in, and where  */
     uint32_t sb_offset;

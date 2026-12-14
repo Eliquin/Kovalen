@@ -963,6 +963,15 @@ static void remount_linux_volume(struct ktest_context *ktest_ctx, const char *ba
 KTEST(ext4_reads_and_writes_volumes_linux_made)
 {
     static const char *const labels[] = { "Ext4Home", "Ext4Old", "Ext2Disk", "Ext4Tiny" };
+    /* The volumes are left unmounted for the host's checks (see
+     * remount_linux_volume), so a repeat in the same boot (make test-one
+     * REPEAT=2) finds only the ext2 one: there is nothing left to check. */
+    static bool done;
+    if (done) {
+        kprintf("(checked earlier in this boot; left unmounted for the host) ");
+        return;
+    }
+    done = true;
     uint8_t *chunk = kmalloc(53 * 4096);
     KCHECK(chunk != NULL);
     int found = 0;
