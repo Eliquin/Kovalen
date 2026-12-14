@@ -189,3 +189,63 @@ KTEST(semaphore_timeout)
     semaphore_up(&s);
     KCHECK(semaphore_trydown(&s));
 }
+
+/*
+ * SPINNING FIRST (mutex.h): four threads take one mutex 20 000 times each
+ * around a tiny critical section - the case where waiters spin instead
+ * of sleeping. Mutual exclusion holds (the count is exact, and nobody
+ * ever finds another thread inside), every thread gets its turns, and no
+ * single wait is long: a spinner gives up after MUTEX_SPIN_NS and queues,
+ * and a queued thread is handed the mutex in order.
+ */
+static struct mutex hammer_mutex = MUTEX_INIT(hammer_mutex, "hammer");
+static uint64_t hammer_count;
+static int hammer_inside;
+static int hammer_overlaps;
+
+struct hammer {
+    uint64_t taken;
+    uint64_t longest_wait_ns;
+};
+
+static int hammer_thread(void *argument)
+{
+    struct hammer *h = argument;
+    for (int i = 0; i < 20000; i++) {
+        uint64_t start = timer_uptime_ns();
+        mutex_lock(&hammer_mutex);
+        uint64_t waited = timer_uptime_ns() - start;
+        if (waited > h->longest_wait_ns)
+            h->longest_wait_ns = waited;
+        if (__atomic_add_fetch(&hammer_inside, 1, __ATOMIC_SEQ_CST) != 1)
+            __atomic_add_fetch(&hammer_overlaps, 1, __ATOMIC_RELAXED);
+        hammer_count++;
+        __atomic_sub_fetch(&hammer_inside, 1, __ATOMIC_SEQ_CST);
+        mutex_unlock(&hammer_mutex);
+        h->taken++;
+    }
+    return 0;
+}
+
+KTEST(mutex_with_spinning_waiters_stays_exclusive_and_fair)
+{
+    hammer_count = 0;
+    hammer_overlaps = 0;
+    struct hammer h[4] = { { 0, 0 } };
+    struct thread *t[4];
+    for (int i = 0; i < 4; i++)
+        t[i] = thread_create("hammer", hammer_thread, &h[i]);
+    for (int i = 0; i < 4; i++) {
+        KCHECK(t[i] != NULL);
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    }
+    KCHECK_EQ(hammer_count, 80000);
+    KCHECK_EQ(hammer_overlaps, 0);
+    for (int i = 0; i < 4; i++) {
+        KCHECK_EQ(h[i].taken, 20000);
+        /* Generous for QEMU without KVM; a starved thread waits seconds. */
+        KCHECK(h[i].longest_wait_ns < 1000000000ull);
+    }
+    KCHECK(!mutex_is_held_by_me(&hammer_mutex));
+}

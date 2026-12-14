@@ -32,7 +32,8 @@ static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
             return -ETIMEDOUT;
         }
     }
-    s->count--;
+    /* Atomic stores: semaphore_count reads it without the lock. */
+    __atomic_store_n(&s->count, s->count - 1, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&s->lock, flags);
     return 0;
 }
@@ -57,7 +58,7 @@ bool semaphore_trydown(struct semaphore *s)
     uint64_t flags = spin_lock_irqsave(&s->lock);
     bool taken = s->count > 0;
     if (taken)
-        s->count--;
+        __atomic_store_n(&s->count, s->count - 1, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&s->lock, flags);
     return taken;
 }
@@ -66,7 +67,7 @@ void semaphore_up(struct semaphore *s)
 {
     uint64_t flags = spin_lock_irqsave(&s->lock);
     KASSERT(s->count != UINT64_MAX);
-    s->count++;
+    __atomic_store_n(&s->count, s->count + 1, __ATOMIC_RELAXED);
     wait_queue_wake_one(&s->waiters);
     spin_unlock_irqrestore(&s->lock, flags);
 }

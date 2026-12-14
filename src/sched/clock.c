@@ -62,6 +62,41 @@ int64_t clock_realtime_second_ns(int64_t seconds)
     return seconds * (int64_t)CLOCK_NS_PER_SECOND;
 }
 
+/*
+ * KEEPING CLOCK_REALTIME INSIDE THE SECOND THE CHIP SAYS (do not
+ * "simplify" this; the outside review of G2 asked for it to be pinned
+ * down): the wall clock is the monotonic clock plus an offset, so it is
+ * smooth to the nanosecond; but the date chip (time_now) is the truth to
+ * the second. If monotonic + offset has fallen behind the chip's second
+ * (the clock ran slow, or the chip's second just began), the offset grows
+ * so the time is that second's first nanosecond; if it has run past the
+ * second (the clock runs fast), the offset shrinks so the time is that
+ * second's last nanosecond - it then stands still there until the chip's
+ * next second. Either way the wall clock never goes back (unless set),
+ * never leaves the chip's second, and moves smoothly within it.
+ * `low` is the chip second's first nanosecond; *offset is updated.
+ * Pure: clock_realtime_ns uses it under realtime_lock, the tests with
+ * made-up times (clock_realtime_clamp_for_tests).
+ */
+static int64_t realtime_clamp(int64_t monotonic, int64_t low, int64_t *offset)
+{
+    int64_t high = low + (int64_t)CLOCK_NS_PER_SECOND - 1;
+    int64_t t = monotonic + *offset;
+    if (t < low) {
+        *offset += low - t;
+        t = low;
+    } else if (t > high) {
+        *offset -= t - high;
+        t = high;
+    }
+    return t;
+}
+
+int64_t clock_realtime_clamp_for_tests(int64_t monotonic, int64_t low, int64_t *offset)
+{
+    return realtime_clamp(monotonic, low, offset);
+}
+
 bool clock_realtime_ns(uint64_t *now)
 {
     int64_t seconds;
@@ -70,19 +105,11 @@ bool clock_realtime_ns(uint64_t *now)
     uint64_t flags = spin_lock_irqsave(&realtime_lock);
     int64_t monotonic = (int64_t)timer_uptime_ns();
     int64_t low = clock_realtime_second_ns(seconds);
-    int64_t high = low + (int64_t)CLOCK_NS_PER_SECOND - 1;
     if (!realtime_anchored) {
         realtime_offset_ns = low - monotonic;
         realtime_anchored = true;
     }
-    int64_t t = monotonic + realtime_offset_ns;
-    if (t < low) {
-        realtime_offset_ns += low - t;
-        t = low;
-    } else if (t > high) {
-        realtime_offset_ns -= t - high;
-        t = high;
-    }
+    int64_t t = realtime_clamp(monotonic, low, &realtime_offset_ns);
     spin_unlock_irqrestore(&realtime_lock, flags);
     *now = (uint64_t)t;
     return true;

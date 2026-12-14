@@ -1,0 +1,318 @@
+/*
+ * sched_bench.c - benchmarks of the scheduler, its waits and the locks
+ * (src/test/kbench.h). `make bench KBENCH=sched` runs them.
+ *
+ *   sched.switch   giving up the processor with nobody else to run; a
+ *                  round trip between two threads through wait queues (a
+ *                  wake and a switch each way, often across processors);
+ *                  the latency from a wake to the woken thread running;
+ *                  making and joining a thread.
+ *   sched.sleep    how late a sleep of 100 us and of 1 ms ends (timer
+ *                  precision: the one-shot timers of the tickless clock).
+ *   sched.locks    a spinlock, a mutex and a semaphore taken and given
+ *                  back with nobody else wanting them.
+ *   sched.clock    reading the monotonic and the real-time clock.
+ *   sched.report   thread_snapshot (Task Manager's list, with every
+ *                  thread's stack scanned for its high-water mark).
+ *   sched.parallel the same mutex and the same spinlock from 1, 2 and 4
+ *                  threads; 1, 2 and 4 pairs of threads in round trips at
+ *                  once (every block and wake takes the one wait_lock:
+ *                  the outside review's likely bottleneck); yields.
+ *
+ * Futexes wait on user memory; they are measured with the programs (G4).
+ */
+#include <stdint.h>
+#include "test/kbench.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "sched/clock.h"
+#include "sync/spinlock.h"
+#include "sync/mutex.h"
+#include "sync/semaphore.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "abi/clock.h"
+#include "lib/string.h"
+
+/* ------------------------------------------------------ round trips -- */
+
+/*
+ * Two threads hand a turn back and forth through two wait queues, the way
+ * a request and its answer do between a program and a service. The
+ * helper stamps the moment it wakes the main thread, so the main thread
+ * can also measure the latency from that wake to running again.
+ */
+struct pingpong {
+    struct spinlock lock;
+    struct wait_queue main_queue, helper_queue;
+    int turn;                   /* 0: main's, 1: the helper's (lock)     */
+    bool quit;                  /* (lock)                                */
+    uint64_t woken_at;          /* when the helper woke main (lock)      */
+    struct thread *helper;
+};
+
+static int pingpong_helper(void *argument)
+{
+    struct pingpong *pp = argument;
+    uint64_t flags = spin_lock_irqsave(&pp->lock);
+    for (;;) {
+        while (pp->turn != 1 && !pp->quit)
+            wait_queue_wait(&pp->helper_queue, &pp->lock, WAIT_FOREVER);
+        if (pp->quit)
+            break;
+        pp->turn = 0;
+        pp->woken_at = timer_uptime_ns();
+        wait_queue_wake_one(&pp->main_queue);
+    }
+    spin_unlock_irqrestore(&pp->lock, flags);
+    return 0;
+}
+
+static bool pingpong_start(struct pingpong *pp)
+{
+    memset(pp, 0, sizeof *pp);
+    pp->lock = (struct spinlock)SPINLOCK_INIT("bench pingpong");
+    wait_queue_init(&pp->main_queue, "bench main");
+    wait_queue_init(&pp->helper_queue, "bench helper");
+    pp->helper = thread_create("bench helper", pingpong_helper, pp);
+    return pp->helper != NULL;
+}
+
+static void pingpong_stop(struct pingpong *pp)
+{
+    uint64_t flags = spin_lock_irqsave(&pp->lock);
+    pp->quit = true;
+    wait_queue_wake_all(&pp->helper_queue);
+    spin_unlock_irqrestore(&pp->lock, flags);
+    thread_join(pp->helper);
+}
+
+/* One round trip; returns the wake-to-run latency of its second half. */
+static uint64_t pingpong_once(struct pingpong *pp)
+{
+    uint64_t flags = spin_lock_irqsave(&pp->lock);
+    pp->turn = 1;
+    wait_queue_wake_one(&pp->helper_queue);
+    while (pp->turn != 0)
+        wait_queue_wait(&pp->main_queue, &pp->lock, WAIT_FOREVER);
+    uint64_t latency = timer_uptime_ns() - pp->woken_at;
+    spin_unlock_irqrestore(&pp->lock, flags);
+    return latency;
+}
+
+static void round_trips(void *arg, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; i++)
+        pingpong_once(arg);
+}
+
+static void yields(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++)
+        thread_yield();
+}
+
+static int nothing(void *argument)
+{
+    (void)argument;
+    return 0;
+}
+
+static void create_join(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        struct thread *t = thread_create("bench short", nothing, NULL);
+        if (t != NULL)
+            thread_join(t);
+    }
+}
+
+KBENCH(sched_switch)
+{
+    kbench_time(kb, "yield_alone", yields, NULL);
+    struct pingpong *pp = kmalloc(sizeof *pp);
+    if (pp == NULL || !pingpong_start(pp)) {
+        kfree(pp);
+        kbench_fail(kb, "no helper thread for the round trips");
+        return;
+    }
+    kbench_time(kb, "round_trip_two_threads", round_trips, pp);
+    kbench_latency_begin(kb);
+    for (int i = 0; i < 4000; i++)
+        kbench_record(kb, pingpong_once(pp));
+    kbench_latency_end(kb, "wake_to_run");
+    pingpong_stop(pp);
+    kfree(pp);
+    kbench_time(kb, "thread_create_join", create_join, NULL);
+}
+
+/* ------------------------------------------------------------ sleep -- */
+
+KBENCH(sched_sleep)
+{
+    static const uint64_t lengths[] = { 100000, 1000000 };
+    static const char *const labels[] = { "sleep_100us_late_by", "sleep_1ms_late_by" };
+    for (int k = 0; k < 2; k++) {
+        kbench_latency_begin(kb);
+        for (int i = 0; i < 300; i++) {
+            uint64_t start = timer_uptime_ns();
+            thread_sleep_ns(lengths[k]);
+            uint64_t took = timer_uptime_ns() - start;
+            kbench_record(kb, took > lengths[k] ? took - lengths[k] : 0);
+        }
+        kbench_latency_end(kb, labels[k]);
+    }
+}
+
+/* ------------------------------------------------------------ locks -- */
+
+static struct spinlock bench_spin = SPINLOCK_INIT("bench spin");
+static struct mutex bench_mutex = MUTEX_INIT(bench_mutex, "bench mutex");
+static uint64_t bench_counter;
+
+static void spin_pairs(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t flags = spin_lock_irqsave(&bench_spin);
+        bench_counter++;
+        spin_unlock_irqrestore(&bench_spin, flags);
+    }
+}
+
+static void mutex_pairs(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        mutex_lock(&bench_mutex);
+        bench_counter++;
+        mutex_unlock(&bench_mutex);
+    }
+}
+
+static void semaphore_pairs(void *arg, uint64_t n)
+{
+    struct semaphore *s = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        semaphore_down(s);
+        semaphore_up(s);
+    }
+}
+
+KBENCH(sched_locks)
+{
+    kbench_time(kb, "spinlock_irqsave_uncontended", spin_pairs, NULL);
+    kbench_time(kb, "mutex_uncontended", mutex_pairs, NULL);
+    struct semaphore s;
+    semaphore_init(&s, 1, "bench semaphore");
+    kbench_time(kb, "semaphore_uncontended", semaphore_pairs, &s);
+}
+
+/* ------------------------------------------------------------ clock -- */
+
+static void read_monotonic(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++)
+        (void)timer_uptime_ns();
+}
+
+static void read_realtime(void *arg, uint64_t n)
+{
+    (void)arg;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t now;
+        (void)clock_realtime_ns(&now);
+    }
+}
+
+KBENCH(sched_clock)
+{
+    kbench_time(kb, "monotonic_ns", read_monotonic, NULL);
+    kbench_time(kb, "realtime_ns", read_realtime, NULL);
+}
+
+/* ----------------------------------------------------------- report -- */
+
+#define SNAPSHOT_MAX 512
+
+static void snapshot(void *arg, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; i++)
+        (void)thread_snapshot(arg, SNAPSHOT_MAX);
+}
+
+KBENCH(sched_report)
+{
+    struct thread_info *infos = kmalloc(SNAPSHOT_MAX * sizeof *infos);
+    if (infos == NULL) {
+        kbench_fail(kb, "no memory for the snapshot");
+        return;
+    }
+    kbench_value(kb, "threads", "count", thread_snapshot(infos, SNAPSHOT_MAX));
+    kbench_time(kb, "thread_snapshot", snapshot, infos);
+    kfree(infos);
+}
+
+/* --------------------------------------------------------- parallel -- */
+
+static void par_spin(void *arg, unsigned thread, uint64_t n)
+{
+    (void)thread;
+    spin_pairs(arg, n);
+}
+
+static void par_mutex(void *arg, unsigned thread, uint64_t n)
+{
+    (void)thread;
+    mutex_pairs(arg, n);
+}
+
+static void par_yield(void *arg, unsigned thread, uint64_t n)
+{
+    (void)thread;
+    yields(arg, n);
+}
+
+/* Thread i of kbench_parallel ping-pongs with its own helper i. */
+static void par_round_trips(void *arg, unsigned thread, uint64_t n)
+{
+    struct pingpong *pairs = arg;
+    round_trips(&pairs[thread], n);
+}
+
+KBENCH(sched_parallel)
+{
+    static const unsigned counts[] = { 1, 2, 4 };
+    static const char *const spin[] = { "spinlock_1_thread", "spinlock_2_threads",
+                                        "spinlock_4_threads" };
+    static const char *const mutex[] = { "mutex_1_thread", "mutex_2_threads",
+                                         "mutex_4_threads" };
+    static const char *const trips[] = { "round_trips_1_pair", "round_trips_2_pairs",
+                                         "round_trips_4_pairs" };
+    static const char *const yield[] = { "yield_1_thread", "yield_2_threads",
+                                         "yield_4_threads" };
+    for (int i = 0; i < 3; i++)
+        kbench_parallel(kb, spin[i], counts[i], par_spin, NULL);
+    for (int i = 0; i < 3; i++)
+        kbench_parallel(kb, mutex[i], counts[i], par_mutex, NULL);
+
+    struct pingpong *pairs = kzalloc(4 * sizeof *pairs);
+    int started = 0;
+    while (pairs != NULL && started < 4 && pingpong_start(&pairs[started]))
+        started++;
+    if (started == 4) {
+        for (int i = 0; i < 3; i++)
+            kbench_parallel(kb, trips[i], counts[i], par_round_trips, pairs);
+    } else {
+        kbench_fail(kb, "only %d of 4 round-trip helpers could be made", started);
+    }
+    for (int i = 0; i < started; i++)
+        pingpong_stop(&pairs[i]);
+    kfree(pairs);
+
+    for (int i = 0; i < 3; i++)
+        kbench_parallel(kb, yield[i], counts[i], par_yield, NULL);
+}

@@ -575,13 +575,17 @@ static uint32_t cpu_for_woken(const struct thread *t)
     if (idle)
         return pick_idle(idle, previous);
     /* Everybody is busy. A thread above what one of the two runs goes
-     * there (it will run at once); else to the less loaded one. */
-    struct cpu *pc = cpu_at(previous), *mc = cpu_at(me);
-    uint8_t previous_level = pc && pc->current ? pc->current->priority : 0;
-    uint8_t my_level = mc && mc->current ? mc->current->priority : 0;
-    if (t->priority > previous_level && previous_level <= my_level)
+     * there (it will run at once); else to the less loaded one. What a
+     * CPU runs is read from its run queue's running_weight (the weight of
+     * its level, published at every switch), never through its `current`:
+     * without that CPU's queue lock, the thread there may end and be
+     * freed while we look (G2). Weights grow with the level. */
+    uint32_t previous_weight = __atomic_load_n(&rq_of(previous)->running_weight,
+                                               __ATOMIC_RELAXED);
+    uint32_t my_weight = __atomic_load_n(&rq_of(me)->running_weight, __ATOMIC_RELAXED);
+    if (weight_of(t) > previous_weight && previous_weight <= my_weight)
         return previous;
-    if (t->priority > my_level)
+    if (weight_of(t) > my_weight)
         return me;
     return rq_load(rq_of(me)) < rq_load(rq_of(previous)) ? me : previous;
 }
@@ -822,7 +826,9 @@ static void set_current(struct run_queue *rq, struct cpu *c, struct thread *next
 {
     __atomic_store_n(&rq->acct_seq, rq->acct_seq + 1, __ATOMIC_RELAXED);    /* odd */
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    c->current = next;
+    /* Atomic: other processors read it without a lock (load figures,
+     * the mutex's spinners: mutex.c). */
+    __atomic_store_n(&c->current, next, __ATOMIC_RELAXED);
     __atomic_store_n(&rq->running_weight, next == c->idle ? 0 : weight_of(next), __ATOMIC_RELAXED);
     __atomic_store_n(&rq->acct_seq, rq->acct_seq + 1, __ATOMIC_RELEASE);    /* even */
 }
@@ -859,10 +865,16 @@ static void schedule_locked(struct run_queue *rq)
     struct thread *next = rq_pop(rq);
     if (next == NULL)
         next = steal_work(rq);
+    /* idle_cpus is one word every CPU reads and writes: change it only
+     * when this CPU's bit really changes, so a busy CPU switching between
+     * its own threads doesn't pull the word away from the others' caches
+     * at every switch (G2). Only this CPU sets its bit; others clear it
+     * (notify_cpu), so a stale "set" here only costs the clear. */
     if (next == NULL) {
         next = c->idle;
-        __atomic_or_fetch(&idle_cpus, cpu_bit(c->index), __ATOMIC_RELAXED);
-    } else {
+        if (!(__atomic_load_n(&idle_cpus, __ATOMIC_RELAXED) & cpu_bit(c->index)))
+            __atomic_or_fetch(&idle_cpus, cpu_bit(c->index), __ATOMIC_RELAXED);
+    } else if (__atomic_load_n(&idle_cpus, __ATOMIC_RELAXED) & cpu_bit(c->index)) {
         __atomic_and_fetch(&idle_cpus, ~cpu_bit(c->index), __ATOMIC_RELAXED);
     }
     check_thread(next);
@@ -2016,7 +2028,8 @@ void sched_get_stats(struct sched_stats *out)
     uint64_t online = running ? smp_online_cpus() : 0;
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
         struct cpu *c = cpu_at(i);
-        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL || c->current == NULL)
+        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL ||
+            __atomic_load_n(&c->current, __ATOMIC_RELAXED) == NULL)
             continue;
         cpus++;
         struct run_queue *rq = rq_of(i);
@@ -2041,7 +2054,8 @@ size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max)
     size_t count = 0;
     for (uint32_t i = 0; i < MAX_CPUS && count < max; i++) {
         struct cpu *c = cpu_at(i);
-        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL || c->current == NULL)
+        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL ||
+            __atomic_load_n(&c->current, __ATOMIC_RELAXED) == NULL)
             continue;
         struct run_queue *rq = rq_of(i);
         struct cpu_sched_info *info = &out[count++];

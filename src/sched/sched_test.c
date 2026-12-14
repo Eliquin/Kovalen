@@ -17,6 +17,7 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "test/ktest.h"
+#include "sched/clock.h"
 
 static int return_double(void *argument)
 {
@@ -266,4 +267,52 @@ KTEST(thread_create_fails_cleanly_without_memory)
     /* Page tables created on the way may stay (kernel-half tables are
      * kept), and the heap may keep one cached slab page. */
     KCHECK(pages_before - free_pages() <= 3);
+}
+
+/*
+ * The step that keeps the wall clock inside the date chip's second
+ * (clock.c, KEEPING CLOCK_REALTIME INSIDE THE SECOND), on made-up times:
+ * inside the second nothing moves; behind it the offset grows to the
+ * second's first nanosecond; past it the offset shrinks to its last and
+ * the clock stands there; across many readings it never goes back.
+ */
+KTEST(realtime_clamp_keeps_the_wall_clock_inside_the_chips_second)
+{
+    const int64_t S = 1000000000;
+    const int64_t low = 1700000000 * S;         /* the chip says this second */
+    int64_t offset = low - 5 * S;               /* realtime = mono + offset */
+
+    /* Inside the second: returned as is, offset untouched. */
+    KCHECK_EQ(clock_realtime_clamp_for_tests(5 * S + 123, low, &offset), low + 123);
+    KCHECK_EQ(offset, low - 5 * S);
+
+    /* Behind the second (the clock ran slow): moved up to its start. */
+    int64_t behind = low - 5 * S - 40;
+    offset = behind;
+    KCHECK_EQ(clock_realtime_clamp_for_tests(5 * S, low, &offset), low);
+    KCHECK_EQ(offset, low - 5 * S);
+
+    /* Past the second (the clock runs fast): held at its last ns... */
+    offset = low - 5 * S;
+    KCHECK_EQ(clock_realtime_clamp_for_tests(6 * S + 7, low, &offset), low + S - 1);
+    KCHECK_EQ(offset, low - 5 * S - 8);
+    /* ...and it stands there while the chip still says this second... */
+    KCHECK_EQ(clock_realtime_clamp_for_tests(6 * S + 500, low, &offset), low + S - 1);
+    /* ...then moves on smoothly when the chip's next second begins. */
+    int64_t next = clock_realtime_clamp_for_tests(6 * S + 600, low + S, &offset);
+    KCHECK(next >= low + S && next < low + 2 * S);
+
+    /* Many readings, the chip's second stepping now and then, the
+     * monotonic clock 2 % fast: never backwards, never outside. */
+    offset = low;
+    int64_t chip = low, last = 0;
+    bool ok = true;
+    for (int64_t mono = 0; mono < 10 * S && ok; mono += 3333333) {
+        if ((mono * 100 / 102) / S > (chip - low) / S)
+            chip += S;                          /* the chip ticks */
+        int64_t t = clock_realtime_clamp_for_tests(mono, chip, &offset);
+        ok = t >= last && t >= chip && t < chip + S;
+        last = t;
+    }
+    KCHECK(ok);
 }

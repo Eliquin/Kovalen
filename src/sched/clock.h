@@ -18,6 +18,9 @@ bool clock_realtime_ns(uint64_t *now);
 /* The first nanosecond of Unix second `seconds` (>= 0), held at
  * CLOCK_REALTIME_MAX_SECONDS (2262) so that it never overflows. */
 int64_t clock_realtime_second_ns(int64_t seconds);
+/* For the kernel tests only: the step that keeps the wall clock inside
+ * the date chip's second (clock.c, realtime_clamp), on made-up times. */
+int64_t clock_realtime_clamp_for_tests(int64_t monotonic, int64_t low, int64_t *offset);
 
 /*
  * Sleep on clock `id` (REALTIME or MONOTONIC) for `ns`, or until the moment
