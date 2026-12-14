@@ -83,15 +83,23 @@ struct kheap_stats {
     uint64_t peak_bytes;        /* the most live_bytes ever, since boot    */
     uint64_t failed_allocations;/* requests (size > 0) that got NULL: out of
                                    memory, or an impossible size           */
+    uint64_t cpu_cached_objects;/* free small blocks waiting in the CPUs'
+                                   own caches (kheap.c, PER-CPU CACHES):
+                                   not in use, not in live_allocations     */
     uint32_t class_size[KHEAP_CLASS_COUNT];   /* slot size of each class    */
     uint64_t class_live[KHEAP_CLASS_COUNT];   /* objects in use, per class  */
 };
 void kheap_get_stats(struct kheap_stats *stats);
 
-/* Release the empty slabs the size classes keep cached for reuse (one per
- * class at most) and the freed large blocks kept mapped for reuse (a few
+/* Empty the CPUs' own caches of free blocks, then release the empty slabs
+ * the size classes keep cached for reuse (one per class at most) and the freed large blocks kept mapped for reuse (a few
  * of up to 32 KiB each); returns how many pages went back. For leak tests
  * that compare free pages exactly (kheap.c explains why). */
 size_t kheap_trim(void);
+
+/* Give every free block waiting in a CPU's own cache (kheap.c, PER-CPU
+ * CACHES) back to its slab; returns how many. kmalloc does it on its own
+ * before it fails; kheap_trim does it first. */
+size_t kheap_drain_cpu_caches(void);
 
 #endif

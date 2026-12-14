@@ -42,8 +42,10 @@
  *    a heap that keeps going after corruption spreads it.
  *
  * MORE SAFETY CHECKS (cheap enough to always keep on)
- *  - Allocation bitmap per slab: double frees and pointers into the middle
- *    of a slot are caught.
+ *  - Allocation bitmap per slab: pointers into the middle of a slot are
+ *    caught. requested[] (the size asked for, per slot) is 0 for every
+ *    slot not in use, and kfree swaps it to 0 in one atomic step: a
+ *    double free finds 0 and is caught, also on two CPUs at once.
  *  - Poisoning: freed slots are filled with 0x6B; when a slot is handed
  *    out again the poison must be intact, else someone wrote to memory
  *    after freeing it ("use after free").
@@ -51,18 +53,46 @@
  *  - kheap_check_consistency() walks EVERYTHING: every slab, every free
  *    list, every poison byte, every large block against the registry.
  *
+ * PER-CPU CACHES (PLAN.md K356)
+ * With one lock for everything, four CPUs allocating 64-byte blocks got
+ * fewer done than one (QEMU, 4 CPUs: 1.16 million a second from one
+ * thread, 0.73 million from four). So each CPU keeps, per size class, a
+ * small stash of free slots (Linux's SLUB keeps per-CPU slabs for the
+ * same reason): kmalloc and kfree of a small block use only the CPU's
+ * own stash, under its own lock, which no other CPU takes in the normal
+ * case. Slots move between the stashes and the slabs in batches, under
+ * heap_lock - one global lock round trip per batch, not per block.
+ *  - A slot in a stash is still "allocated" in its slab's bitmap, with
+ *    requested[] 0 - that 0 is what makes it FREE for kheap_check, ksize
+ *    and a second kfree. It is poisoned WHOLE (the free-list link isn't
+ *    needed in a stash), and the poison is checked when it is handed out,
+ *    when it goes back to its slab, and by kheap_check_consistency.
+ *  - kfree of a small block checks it without heap_lock: the slab's
+ *    FIXED fields and seal (slab_fixed_problem), the slot boundary, the
+ *    page belonging to the page allocator. The fields that change (free
+ *    count, bitmap, free list) are checked under heap_lock whenever a
+ *    batch moves, and by the consistency check. A slab can't go away
+ *    while one of its slots is live or in a stash.
+ *  - Statistics stay exact: live_allocations, live_bytes and class_live
+ *    leave out the stashed slots; live_requested adds up per-CPU parts.
+ *    peak_bytes counts stashed slots as used (an over-estimate by at most
+ *    the stashes' bytes).
+ *  - Running out: when a class's slabs have no free slot and no page can
+ *    be had, every CPU's stash is given back before kmalloc fails.
+ *  - kheap_trim (leak tests) empties every stash first.
+ *
  * LOCKING AND CONTEXT
- *  - One lock (heap_lock) covers EVERYTHING the heap does with its data,
- *    including finding and validating the slab or record of a pointer:
- *    so a slab can never be released while another kfree/ksize/kmalloc
- *    is still looking at it (also true with several CPUs).
- *  - It is taken with interrupts off (spin_lock_irqsave), so on one CPU no
- *    interrupt can run in the middle of a heap operation: kmalloc and
- *    kfree MAY be used from interrupt handlers.
- *  - Lock order: heap_lock -> the VMM's locks -> the PMM's lock. The VMM
- *    and PMM never call the heap while holding theirs.
- *  - With several CPUs this single lock stays correct, just not fast;
- *    per-CPU caches would be the next step if profiling ever asks for it.
+ *  - heap_lock covers the slabs, the lists, the registry and the global
+ *    counters, including finding and validating the slab or record of a
+ *    pointer under it (ksize, krealloc, kheap_check, large blocks): so a
+ *    slab can never be released while one of those is looking at it.
+ *  - Every lock is taken with interrupts off, so no interrupt can run in
+ *    the middle of a heap operation on its CPU: kmalloc and kfree MAY be
+ *    used from interrupt handlers.
+ *  - Lock order: a CPU's stash lock -> heap_lock -> the VMM's locks -> the
+ *    PMM's locks. The statistics and the consistency check take every
+ *    CPU's stash lock, in CPU order, before heap_lock. The VMM and PMM
+ *    never call the heap while holding theirs.
  *
  * BOOT ORDER
  * The heap needs the page allocator (slabs) AND the VMM's kernel area
@@ -83,6 +113,8 @@
 #include "lib/panic.h"
 #include "lib/string.h"
 #include "sync/spinlock.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
 
 /* ---------------------------------------------------------- size classes -- */
 
@@ -120,13 +152,37 @@ static struct slab *all_slabs;  /* every slab, any state */
 static struct spinlock heap_lock = SPINLOCK_INIT("kheap");
 static bool initialized;
 
-/* Statistics (protected by heap_lock). See kheap.h for their meanings. */
-static uint64_t live_allocations, live_bytes, live_requested, slab_pages, large_pages;
+/* Counters (protected by heap_lock). kheap_get_stats turns them into the
+ * numbers kheap.h describes, taking the CPUs' stashes into account:
+ * class_out counts slots taken out of the slabs - in use or in a stash. */
+static uint64_t class_out[CLASS_COUNT];
+static uint64_t out_bytes;          /* slot sizes of class_out + large blocks */
+static uint64_t large_bytes, large_requested;
+static uint64_t slab_pages, large_pages;
 static uint64_t peak_bytes;
 static uint64_t failed_allocations;
-static uint64_t class_live[CLASS_COUNT];
 static uint64_t large_live;
 static uint64_t registry_pages;
+
+/*
+ * One CPU's stashes (PER-CPU CACHES above): free slots of each class,
+ * at most cache_limit(class) of them - 8 KiB of slots per class, at most
+ * 32 - filled and emptied half that many at a time. `requested` is this
+ * CPU's part of live_requested for small blocks: added to on every
+ * kmalloc here, taken from on every kfree here (so it may be negative;
+ * only the sum over the CPUs means anything). Own cache lines.
+ */
+#define CACHE_MAX_OBJECTS 32
+#define CACHE_BYTES       8192
+struct cpu_cache {
+    struct spinlock lock;
+    int64_t         requested;
+    uint32_t        count[CLASS_COUNT];
+    void           *objects[CLASS_COUNT][CACHE_MAX_OBJECTS];
+} __attribute__((aligned(64)));
+static struct cpu_cache cpu_caches[MAX_CPUS];
+
+static inline uint32_t cache_limit(int class_index);
 
 /*
  * LARGE BLOCKS KEPT FOR REUSE (PLAN.md K254)
@@ -160,11 +216,11 @@ static struct {
 static uint64_t kept_pages;             /* heap_lock                     */
 static int kept_next_victim;            /* heap_lock                     */
 
-/* After live_bytes went up (heap_lock held). */
+/* After out_bytes went up (heap_lock held). */
 static inline void note_peak(void)
 {
-    if (live_bytes > peak_bytes)
-        peak_bytes = live_bytes;
+    if (out_bytes > peak_bytes)
+        peak_bytes = out_bytes;
 }
 
 static void count_failure(void)
@@ -202,6 +258,22 @@ static int class_for_size(size_t size)
             return i;
     }
     return -1;
+}
+
+static inline uint32_t cache_limit(int class_index)
+{
+    uint32_t n = CACHE_BYTES / class_sizes[class_index];
+    return n < CACHE_MAX_OBJECTS ? n : CACHE_MAX_OBJECTS;
+}
+
+/* This CPU's stash, locked. Interrupts go off BEFORE the CPU is asked:
+ * from then on the thread can't move to another one. */
+static inline struct cpu_cache *lock_my_cache(uint64_t *flags)
+{
+    *flags = irq_save();
+    struct cpu_cache *c = &cpu_caches[this_cpu_index()];
+    spin_lock(&c->lock);
+    return c;
 }
 
 /* Is `p` an address in the direct map (where slab pages live)? */
@@ -252,7 +324,7 @@ static bool slot_index(const struct slab *s, uintptr_t p, uint32_t *index)
  * nothing is divided by slot_size or indexed by class_index unchecked.
  * Called with heap_lock held, on a page known to be mapped.
  */
-static const char *slab_problem(const struct slab *s)
+static const char *slab_fixed_problem(const struct slab *s)
 {
     if (s->magic != SLAB_MAGIC)
         return "the slab's magic number is gone";
@@ -264,6 +336,19 @@ static const char *slab_problem(const struct slab *s)
         return "the slab's slot size or capacity doesn't match its class";
     if (s->seal != slab_seal(s))
         return "the slab header's seal doesn't match (header overwritten)";
+    return NULL;
+}
+
+/*
+ * The FIXED fields (above) can be checked without heap_lock: they never
+ * change while the slab lives. The rest below changes under heap_lock
+ * only, so the whole check needs it.
+ */
+static const char *slab_problem(const struct slab *s)
+{
+    const char *fixed = slab_fixed_problem(s);
+    if (fixed != NULL)
+        return fixed;
     if (s->free_count > s->capacity)
         return "the slab claims more free slots than it has";
 
@@ -336,21 +421,41 @@ static void all_push(struct slab *s)
 
 /* ------------------------------------------------------------ poisoning -- */
 
-/* Poison a free slot, except its first 8 bytes (the free-list link; that
- * one is checked by next_free_slot instead). */
-static void poison_slot(uint8_t *slot, uint32_t size)
+/* Poison a free slot from byte `from` on: 8 in a slab's free list (the
+ * first 8 bytes hold the link; next_free_slot checks that one), 0 in a
+ * CPU's stash (no link there). */
+static void poison_slot(uint8_t *slot, uint32_t size, uint32_t from)
 {
-    memset(slot + sizeof(void *), POISON_BYTE, size - sizeof(void *));
+    memset(slot + from, POISON_BYTE, size - from);
 }
 
-/* First damaged byte of a free slot's poison, or -1 if intact. */
-static int poison_damage(const struct slab *s, const uint8_t *slot)
+/* First damaged byte of a free slot's poison from byte `from` on, or -1
+ * if intact. A word at a time where it can (slots are 16-byte aligned). */
+static int poison_damage(const struct slab *s, const uint8_t *slot, uint32_t from)
 {
-    for (uint32_t i = sizeof(void *); i < s->slot_size; i++) {
+    const uint64_t poison = 0x0101010101010101ull * POISON_BYTE;
+    uint32_t i = from;
+    for (; i + 8 <= s->slot_size; i += 8) {
+        if (*(const uint64_t *)(slot + i) != poison)
+            break;
+    }
+    for (; i < s->slot_size; i++) {
         if (slot[i] != POISON_BYTE)
             return (int)i;
     }
     return -1;
+}
+
+/* A slot's recorded size (0: not in use), read or swapped in one step:
+ * kfree on another CPU may swap it at the same moment (a double free). */
+static inline uint16_t requested_load(struct slab *s, uint32_t index)
+{
+    return __atomic_load_n(&slab_requested(s)[index], __ATOMIC_ACQUIRE);
+}
+
+static inline uint16_t requested_swap(struct slab *s, uint32_t index, uint16_t value)
+{
+    return __atomic_exchange_n(&slab_requested(s)[index], value, __ATOMIC_ACQ_REL);
 }
 
 /* Is a kept large block (LARGE BLOCKS KEPT FOR REUSE) as it was left:
@@ -500,7 +605,7 @@ static struct slab *slab_create(int class_index)
     for (uint32_t i = 0; i < s->capacity; i++) {
         uint8_t *slot = slot_address(s, i);
         *(void **)slot = (i + 1 < s->capacity) ? slot_address(s, i + 1) : NULL;
-        poison_slot(slot, s->slot_size);
+        poison_slot(slot, s->slot_size, sizeof(void *));
     }
     s->free_list = slot_address(s, 0);
     all_push(s);
@@ -666,13 +771,50 @@ static enum kheap_status find_block(const void *ptr, struct block *b, const char
     uint32_t index;
     if (!slot_index(s, p, &index))
         return KHEAP_NOT_START;
-    if (!slot_allocated(s, index))
+    /* Not allocated: in its slab's free list. Allocated with no recorded
+     * size: in a CPU's stash. Both are free. */
+    uint16_t requested = requested_load(s, index);
+    if (!slot_allocated(s, index) || requested == 0)
         return KHEAP_FREED;
+    if (requested > s->slot_size) {
+        *why = "the slot's recorded size is larger than the slot";
+        return KHEAP_CORRUPT;
+    }
     b->large = false;
     b->slab = s;
     b->index = index;
     b->usable = s->slot_size;
-    b->requested = slab_requested(s)[index];
+    b->requested = requested;
+    return KHEAP_OK;
+}
+
+/*
+ * The checks kfree makes on a small block WITHOUT heap_lock (PER-CPU
+ * CACHES): the page is one the page allocator handed out and holds a
+ * slab whose FIXED fields are intact, and `p` is the start of one of its
+ * slots. Whether the slot is in use is decided by the caller, with the
+ * atomic swap of its recorded size.
+ */
+static enum kheap_status find_small_unlocked(const void *ptr, struct slab **slab,
+                                             uint32_t *index, const char **why)
+{
+    uintptr_t p = (uintptr_t)ptr;
+    *why = NULL;
+    if (!in_direct_map(p))
+        return KHEAP_NOT_HEAP;
+    uintptr_t page = ALIGN_DOWN(p, PAGE_SIZE);
+    if (pmm_check_free_page_unlocked(virt_to_phys((const void *)page)) != PMM_FREE_OK)
+        return KHEAP_NOT_HEAP;
+    uint64_t magic;
+    if (probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC)
+        return KHEAP_NOT_HEAP;
+    struct slab *s = (struct slab *)page;
+    *why = slab_fixed_problem(s);
+    if (*why != NULL)
+        return KHEAP_CORRUPT;
+    if (!slot_index(s, p, index))
+        return KHEAP_NOT_START;
+    *slab = s;
     return KHEAP_OK;
 }
 
@@ -714,6 +856,8 @@ void kheap_init(void)
         layouts[i].first_slot = first;
     }
     memset(classes, 0, sizeof classes);
+    for (uint32_t i = 0; i < MAX_CPUS; i++)
+        cpu_caches[i].lock = (struct spinlock)SPINLOCK_INIT("kheap cpu cache");
     initialized = true;
 }
 
@@ -745,14 +889,149 @@ static void *alloc_large(size_t size)
     struct large_record r = { .base = (uintptr_t)block, .pages = pages, .requested = size };
     registry_put(registry, registry_capacity, &r);
     registry_live++;
-    live_allocations++;
-    live_bytes += pages * PAGE_SIZE - LARGE_HEADER_SIZE;
-    live_requested += size;
+    large_bytes += pages * PAGE_SIZE - LARGE_HEADER_SIZE;
+    out_bytes += pages * PAGE_SIZE - LARGE_HEADER_SIZE;
+    large_requested += size;
     large_pages += pages;
     large_live++;
     note_peak();
     spin_unlock_irqrestore(&heap_lock, flags);
     return block + LARGE_HEADER_SIZE;
+}
+
+/*
+ * Fill CPU stash `c` of class `ci` (empty) with half its limit of free
+ * slots from the slabs, making slabs as needed; fewer, or none, when no
+ * page is left. The caller holds the stash's lock (interrupts off). The
+ * slots become "allocated" in their slabs with no recorded size, and are
+ * poisoned whole.
+ */
+static void cache_refill(struct cpu_cache *c, int ci)
+{
+    struct size_class *cls = &classes[ci];
+    uint32_t want = cache_limit(ci) / 2;
+    spin_lock(&heap_lock);
+    while (c->count[ci] < want) {
+        struct slab *s = cls->partial;
+        if (s == NULL) {
+            /* Reuse the cached empty slab, or make a new one. */
+            s = cls->empty_cache;
+            cls->empty_cache = NULL;
+            if (s == NULL)
+                s = slab_create(ci);
+            if (s == NULL)
+                break;
+            partial_push(cls, s);
+        }
+        /* The slab and the slots we're about to take must be intact. */
+        const char *why = slab_problem(s);
+        if (why != NULL || s->free_count == 0 || s->class_index != (uint32_t)ci) {
+            spin_unlock(&heap_lock);
+            panic("kmalloc: slab %p of the %u-byte class is damaged: %s", (void *)s,
+                  class_sizes[ci], why != NULL ? why : "it is full or in the wrong list");
+        }
+        while (s->free_count > 0 && c->count[ci] < want) {
+            uint8_t *slot = s->free_list;
+            int damaged = poison_damage(s, slot, sizeof(void *));
+            if (damaged >= 0) {
+                spin_unlock(&heap_lock);
+                panic("kheap: memory at %p was modified after being freed "
+                      "(use-after-free; byte %d of a %u-byte block)", (void *)slot, damaged,
+                      s->slot_size);
+            }
+            s->free_list = next_free_slot(s, slot);
+            s->free_count--;
+            uint32_t index;
+            KASSERT(slot_index(s, (uintptr_t)slot, &index));
+            if (requested_load(s, index) != 0) {
+                spin_unlock(&heap_lock);
+                panic("kheap: free block %p has a recorded size (heap damaged)", (void *)slot);
+            }
+            s->allocated[index / 64] |= 1ull << (index % 64);
+            poison_slot(slot, s->slot_size, 0);     /* the link, too */
+            c->objects[ci][c->count[ci]++] = slot;
+            class_out[ci]++;
+            out_bytes += s->slot_size;
+        }
+        if (s->free_count == 0)
+            partial_remove(cls, s);     /* full: no longer in the "partial" list */
+    }
+    note_peak();
+    spin_unlock(&heap_lock);
+}
+
+/*
+ * Give the last `n` slots of stash `c`, class `ci`, back to their slabs.
+ * The caller holds the stash's lock and heap_lock. Each slot is checked
+ * as a kfree checked it before stashes existed: slab header, slot, and
+ * its poison - which no one may have touched since it was freed.
+ */
+static void cache_drain_locked(struct cpu_cache *c, int ci, uint32_t n)
+{
+    KASSERT(n <= c->count[ci]);
+    struct size_class *cls = &classes[ci];
+    for (uint32_t k = 0; k < n; k++) {
+        uint8_t *slot = c->objects[ci][--c->count[ci]];
+        struct slab *s = (struct slab *)ALIGN_DOWN((uintptr_t)slot, PAGE_SIZE);
+        const char *why = slab_problem(s);
+        uint32_t index;
+        if (why == NULL && s->class_index != (uint32_t)ci)
+            why = "it is in the wrong class";
+        if (why == NULL && !slot_index(s, (uintptr_t)slot, &index))
+            why = "a cached block is not at a slot boundary";
+        if (why == NULL && (!slot_allocated(s, index) || requested_load(s, index) != 0))
+            why = "a cached block is not marked as cached";
+        if (why != NULL) {
+            spin_unlock(&heap_lock);
+            panic("kheap: slab %p of the %u-byte class is damaged: %s", (void *)s,
+                  class_sizes[ci], why);
+        }
+        int damaged = poison_damage(s, slot, 0);
+        if (damaged >= 0) {
+            spin_unlock(&heap_lock);
+            panic("kheap: memory at %p was modified after being freed "
+                  "(use-after-free; byte %d of a %u-byte block)", (void *)slot, damaged,
+                  s->slot_size);
+        }
+        *(void **)slot = s->free_list;
+        s->free_list = slot;
+        s->allocated[index / 64] &= ~(1ull << (index % 64));
+        s->free_count++;
+        class_out[ci]--;
+        out_bytes -= s->slot_size;
+
+        if (s->free_count == 1)
+            partial_push(cls, s);       /* was full: has a free slot again */
+        if (s->free_count == s->capacity) {
+            /* Completely empty. Keep ONE empty slab per class for quick
+             * reuse; give any other back to the page allocator. */
+            partial_remove(cls, s);
+            if (cls->empty_cache == NULL)
+                cls->empty_cache = s;
+            else
+                slab_destroy(s);
+        }
+    }
+}
+
+size_t kheap_drain_cpu_caches(void)
+{
+    if (!initialized)
+        return 0;
+    size_t drained = 0;
+    uint32_t cpus = cpu_count();
+    for (uint32_t i = 0; i < cpus; i++) {
+        struct cpu_cache *c = &cpu_caches[i];
+        uint64_t flags = spin_lock_irqsave(&c->lock);
+        spin_lock(&heap_lock);
+        for (int ci = 0; ci < CLASS_COUNT; ci++) {
+            drained += c->count[ci];
+            cache_drain_locked(c, ci, c->count[ci]);
+        }
+        spin_unlock(&heap_lock);
+        spin_unlock_irqrestore(&c->lock, flags);
+    }
+    return drained;
 }
 
 void *kmalloc(size_t size)
@@ -770,56 +1049,51 @@ void *kmalloc(size_t size)
     if (ci < 0)
         return alloc_large(size);
 
-    struct size_class *c = &classes[ci];
-    uint64_t flags = spin_lock_irqsave(&heap_lock);
-
-    struct slab *s = c->partial;
-    if (s == NULL) {
-        /* Reuse the cached empty slab, or make a new one. */
-        s = c->empty_cache;
-        c->empty_cache = NULL;
-        if (s == NULL)
-            s = slab_create(ci);
-        if (s == NULL) {
-            failed_allocations++;
-            spin_unlock_irqrestore(&heap_lock, flags);
+    uint64_t flags;
+    struct cpu_cache *c = lock_my_cache(&flags);
+    if (c->count[ci] == 0)
+        cache_refill(c, ci);
+    if (c->count[ci] == 0) {
+        /* No free slot in the slabs and no page for a new one - but other
+         * CPUs' stashes may hold free slots of this class. Give them all
+         * back and try once more (on whatever CPU this is then). */
+        spin_unlock_irqrestore(&c->lock, flags);
+        kheap_drain_cpu_caches();
+        c = lock_my_cache(&flags);
+        if (c->count[ci] == 0)
+            cache_refill(c, ci);
+        if (c->count[ci] == 0) {
+            spin_unlock_irqrestore(&c->lock, flags);
+            count_failure();
             return NULL;
         }
-        partial_push(c, s);
     }
 
-    /* The slab and the slot we're about to hand out must be intact. */
-    const char *why = slab_problem(s);
-    if (why != NULL || s->free_count == 0 || s->class_index != (uint32_t)ci) {
-        spin_unlock_irqrestore(&heap_lock, flags);
+    uint8_t *slot = c->objects[ci][--c->count[ci]];
+    struct slab *s = (struct slab *)ALIGN_DOWN((uintptr_t)slot, PAGE_SIZE);
+    /* The slot was checked when it entered the stash; its slab's header
+     * and its poison could have been hit since. */
+    const char *why = slab_fixed_problem(s);
+    if (why != NULL || s->class_index != (uint32_t)ci) {
+        spin_unlock_irqrestore(&c->lock, flags);
         panic("kmalloc: slab %p of the %u-byte class is damaged: %s", (void *)s,
-              class_sizes[ci], why != NULL ? why : "it is full or in the wrong list");
+              class_sizes[ci], why != NULL ? why : "it is in the wrong class");
     }
-    uint8_t *slot = s->free_list;
-    int damaged = poison_damage(s, slot);
+    int damaged = poison_damage(s, slot, 0);
     if (damaged >= 0) {
-        spin_unlock_irqrestore(&heap_lock, flags);
+        spin_unlock_irqrestore(&c->lock, flags);
         panic("kheap: memory at %p was modified after being freed "
               "(use-after-free; byte %d of a %u-byte block)", (void *)slot, damaged,
               s->slot_size);
     }
-    s->free_list = next_free_slot(s, slot);
-    s->free_count--;
-
     uint32_t index;
     KASSERT(slot_index(s, (uintptr_t)slot, &index));
-    s->allocated[index / 64] |= 1ull << (index % 64);
-    slab_requested(s)[index] = (uint16_t)size;
-
-    if (s->free_count == 0)
-        partial_remove(c, s);       /* full: no longer in the "partial" list */
-
-    live_allocations++;
-    live_bytes += s->slot_size;
-    live_requested += size;
-    class_live[ci]++;
-    note_peak();
-    spin_unlock_irqrestore(&heap_lock, flags);
+    if (requested_swap(s, index, (uint16_t)size) != 0) {
+        spin_unlock_irqrestore(&c->lock, flags);
+        panic("kmalloc: block %p in this CPU's cache was in use (heap damaged)", (void *)slot);
+    }
+    c->requested += (int64_t)size;
+    spin_unlock_irqrestore(&c->lock, flags);
     return slot;
 }
 
@@ -842,6 +1116,50 @@ void *kcalloc(size_t count, size_t size)
     return kzalloc(count * size);
 }
 
+/* kfree of a small block: into this CPU's stash (PER-CPU CACHES). */
+static void free_small(void *ptr)
+{
+    uint64_t flags;
+    struct cpu_cache *c = lock_my_cache(&flags);
+    struct slab *s = NULL;
+    uint32_t index = 0;
+    const char *why;
+    enum kheap_status status = find_small_unlocked(ptr, &s, &index, &why);
+    uint16_t requested = 0;
+    if (status == KHEAP_OK) {
+        /* Its recorded size, swapped to 0 in one step: 0 already means it
+         * was free (in a slab or in some CPU's stash) - a double free,
+         * caught even when two CPUs free it at the same moment. */
+        requested = requested_swap(s, index, 0);
+        if (requested == 0) {
+            status = KHEAP_FREED;
+        } else if (requested > s->slot_size ||
+                   !((__atomic_load_n(&s->allocated[index / 64], __ATOMIC_ACQUIRE) >>
+                      (index % 64)) & 1)) {
+            status = KHEAP_CORRUPT;
+            why = "a block in use is not marked allocated, or its size is impossible";
+        }
+    }
+    if (status != KHEAP_OK) {
+        spin_unlock_irqrestore(&c->lock, flags);
+        if (status == KHEAP_CORRUPT)
+            panic("kfree(%p): heap memory is damaged: %s", ptr, why);
+        panic("kfree(%p): %s", ptr, kheap_status_name(status));
+    }
+
+    int ci = (int)s->class_index;
+    poison_slot(ptr, s->slot_size, 0);
+    c->requested -= requested;
+    if (c->count[ci] == cache_limit(ci)) {
+        /* Full: half of it goes back to the slabs. */
+        spin_lock(&heap_lock);
+        cache_drain_locked(c, ci, cache_limit(ci) / 2);
+        spin_unlock(&heap_lock);
+    }
+    c->objects[ci][c->count[ci]++] = ptr;
+    spin_unlock_irqrestore(&c->lock, flags);
+}
+
 void kfree(void *ptr)
 {
     if (ptr == NULL)
@@ -849,54 +1167,31 @@ void kfree(void *ptr)
     if (!initialized)
         panic("kfree(%p): called before kheap_init() (boot order bug)", ptr);
 
-    uint64_t flags = spin_lock_irqsave(&heap_lock);
-    struct block b;
-    find_live_block("kfree", ptr, &b, flags);
-
-    if (b.large) {
-        /* The registry is authoritative: the size comes from there. */
-        uintptr_t base = b.record->base;
-        uint64_t pages = b.record->pages;
-        b.record->base = RECORD_DELETED;
-        registry_live--;
-        registry_deleted++;
-        live_allocations--;
-        live_bytes -= b.usable;
-        live_requested -= b.requested;
-        large_pages -= pages;
-        large_live--;
-        ((struct large_header *)base)->magic = 0;
-        spin_unlock_irqrestore(&heap_lock, flags);
-        release_large(base, pages);     /* kept for reuse, or unmapped */
+    /* Large blocks live in the VMM's kernel area, slabs in the direct map. */
+    if (!vmm_in_kernel_area((uintptr_t)ptr)) {
+        free_small(ptr);
         return;
     }
 
-    struct slab *s = b.slab;
-    struct size_class *c = &classes[s->class_index];
-    uint8_t *slot = ptr;
-    poison_slot(slot, s->slot_size);
-    *(void **)slot = s->free_list;
-    s->free_list = slot;
-    s->allocated[b.index / 64] &= ~(1ull << (b.index % 64));
-    s->free_count++;
-    live_allocations--;
-    live_bytes -= s->slot_size;
-    live_requested -= b.requested;
-    class_live[s->class_index]--;
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    struct block b;
+    find_live_block("kfree", ptr, &b, flags);
+    KASSERT(b.large);
 
-    if (s->free_count == 1)
-        partial_push(c, s);         /* was full: has a free slot again */
-
-    if (s->free_count == s->capacity) {
-        /* Completely empty. Keep ONE empty slab per class for quick reuse;
-         * give any other back to the physical memory manager. */
-        partial_remove(c, s);
-        if (c->empty_cache == NULL)
-            c->empty_cache = s;
-        else
-            slab_destroy(s);
-    }
+    /* The registry is authoritative: the size comes from there. */
+    uintptr_t base = b.record->base;
+    uint64_t pages = b.record->pages;
+    b.record->base = RECORD_DELETED;
+    registry_live--;
+    registry_deleted++;
+    large_bytes -= b.usable;
+    out_bytes -= b.usable;
+    large_requested -= b.requested;
+    large_pages -= pages;
+    large_live--;
+    ((struct large_header *)base)->magic = 0;
     spin_unlock_irqrestore(&heap_lock, flags);
+    release_large(base, pages);     /* kept for reuse, or unmapped */
 }
 
 size_t ksize(const void *ptr)
@@ -919,24 +1214,41 @@ void *krealloc(void *ptr, size_t new_size)
         return NULL;
     }
 
-    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    /* This CPU's stash lock first (the lock order), for its part of
+     * live_requested; then heap_lock to find the block. */
+    uint64_t flags;
+    struct cpu_cache *c = lock_my_cache(&flags);
+    spin_lock(&heap_lock);
     struct block b;
-    find_live_block("krealloc", ptr, &b, flags);
+    const char *why;
+    enum kheap_status status = find_block(ptr, &b, &why);
+    if (status != KHEAP_OK) {
+        spin_unlock(&heap_lock);
+        spin_unlock_irqrestore(&c->lock, flags);
+        if (status == KHEAP_CORRUPT)
+            panic("krealloc(%p): heap memory is damaged: %s", ptr, why);
+        panic("krealloc(%p): %s", ptr, kheap_status_name(status));
+    }
     if (new_size <= b.usable) {
         /* Fits where it is: only the requested size changes. */
-        live_requested = live_requested - b.requested + new_size;
         if (b.large) {
+            large_requested = large_requested - b.requested + new_size;
             b.record->requested = new_size;
             struct large_header *h = (struct large_header *)b.record->base;
             h->requested = new_size;
             h->seal = large_seal(b.record->base, b.record->pages, new_size);
         } else {
-            slab_requested(b.slab)[b.index] = (uint16_t)new_size;
+            /* (Swapped, not stored: a racing kfree of this block - a bug
+             * of the caller - must still find a size, or none.) */
+            requested_swap(b.slab, b.index, (uint16_t)new_size);
+            c->requested += (int64_t)new_size - (int64_t)b.requested;
         }
-        spin_unlock_irqrestore(&heap_lock, flags);
+        spin_unlock(&heap_lock);
+        spin_unlock_irqrestore(&c->lock, flags);
         return ptr;
     }
-    spin_unlock_irqrestore(&heap_lock, flags);
+    spin_unlock(&heap_lock);
+    spin_unlock_irqrestore(&c->lock, flags);
 
     void *new_ptr = kmalloc(new_size);
     if (new_ptr == NULL)
@@ -981,6 +1293,39 @@ const char *kheap_status_name(enum kheap_status status)
         goto out;                                                           \
     } while (0)
 
+/*
+ * Take every CPU's stash lock, in CPU order, then heap_lock: the stashes
+ * and the slabs at one moment (statistics, consistency check). Returns
+ * the interrupt state for unlock_everything; *cpus gets how many stashes
+ * were locked (a CPU started later has empty ones).
+ */
+static uint64_t lock_everything(uint32_t *cpus)
+{
+    uint64_t flags = irq_save();
+    *cpus = cpu_count();
+    for (uint32_t i = 0; i < *cpus; i++)
+        spin_lock(&cpu_caches[i].lock);
+    spin_lock(&heap_lock);
+    return flags;
+}
+
+static void unlock_everything(uint32_t cpus, uint64_t flags)
+{
+    raw_spin_unlock(&heap_lock);
+    preempt_enable_no_resched();
+    for (uint32_t i = cpus; i-- > 0;) {
+        raw_spin_unlock(&cpu_caches[i].lock);
+        preempt_enable_no_resched();
+    }
+    irq_restore(flags);
+    preempt_check_resched();
+}
+
+/* A recorded size no real block has (sizes are at most 1024): the
+ * consistency check marks the stashed slots it has seen with it. */
+#define SEEN_MARK 0xFFFF
+STATIC_ASSERT(LARGEST_CLASS < SEEN_MARK, "SEEN_MARK must not be a real size");
+
 bool kheap_check_consistency(char *problem, size_t size)
 {
     if (problem != NULL && size > 0)
@@ -989,10 +1334,15 @@ bool kheap_check_consistency(char *problem, size_t size)
         return true;
 
     bool ok = true;
-    uint64_t flags = spin_lock_irqsave(&heap_lock);
-    uint64_t slabs = 0, live[CLASS_COUNT] = { 0 }, requested = 0;
+    uint32_t cpus;
+    uint64_t flags = lock_everything(&cpus);
+    uint64_t slabs = 0, out[CLASS_COUNT] = { 0 }, cached[CLASS_COUNT] = { 0 };
+    uint64_t requested = 0;
+    /* How far the stashes were marked "seen" (part 3), to undo it. */
+    uint32_t marked_cpu = 0, marked_class = 0, marked_at = 0;
+    bool marking = false;
 
-    /* Every slab: header, bitmap, free list, poison. */
+    /* 1. Every slab: header, bitmap, free list, poison, recorded sizes. */
     for (struct slab *s = all_slabs; s != NULL; s = s->all_next) {
         uint64_t magic;
         if (!in_direct_map((uintptr_t)s) || !IS_ALIGNED((uintptr_t)s, PAGE_SIZE) ||
@@ -1016,7 +1366,7 @@ bool kheap_check_consistency(char *problem, size_t size)
             if ((seen[index / 64] >> (index % 64)) & 1)
                 FAIL("slab %p: free list visits slot %u twice", (void *)s, index);
             seen[index / 64] |= 1ull << (index % 64);
-            int damaged = poison_damage(s, slot);
+            int damaged = poison_damage(s, slot, sizeof(void *));
             if (damaged >= 0)
                 FAIL("freed block %p was modified after being freed (byte %d)",
                      (void *)slot, damaged);
@@ -1026,25 +1376,37 @@ bool kheap_check_consistency(char *problem, size_t size)
             FAIL("slab %p: free list has %u slots, free count says %u", (void *)s,
                  free_slots, s->free_count);
 
-        live[s->class_index] += s->capacity - s->free_count;
+        out[s->class_index] += s->capacity - s->free_count;
         for (uint32_t i = 0; i < s->capacity; i++) {
-            if (slot_allocated(s, i)) {
-                uint16_t r = slab_requested(s)[i];
-                if (r == 0 || r > s->slot_size)
-                    FAIL("slab %p slot %u: recorded size %u is impossible", (void *)s, i, r);
-                requested += r;
+            uint16_t r = requested_load(s, i);
+            if (!slot_allocated(s, i)) {
+                if (r != 0)
+                    FAIL("slab %p slot %u: free, but with a recorded size %u", (void *)s, i, r);
+                continue;
             }
+            if (r == 0) {
+                /* In a CPU's stash: free, and poisoned whole. */
+                cached[s->class_index]++;
+                int damaged = poison_damage(s, slot_address(s, i), 0);
+                if (damaged >= 0)
+                    FAIL("freed block %p was modified after being freed (byte %d)",
+                         (void *)slot_address(s, i), damaged);
+                continue;
+            }
+            if (r > s->slot_size)
+                FAIL("slab %p slot %u: recorded size %u is impossible", (void *)s, i, r);
+            requested += r;
         }
     }
     if (slabs != slab_pages)
         FAIL("%lu slabs found, %lu counted", slabs, slab_pages);
     for (int i = 0; i < CLASS_COUNT; i++)
-        if (live[i] != class_live[i])
-            FAIL("%u-byte class: %lu blocks in use, %lu counted", class_sizes[i], live[i],
-                 class_live[i]);
+        if (out[i] != class_out[i])
+            FAIL("%u-byte class: %lu blocks taken from the slabs, %lu counted",
+                 class_sizes[i], out[i], class_out[i]);
 
-    /* Every large block: its header against the registry. */
-    uint64_t blocks = 0, pages = 0;
+    /* 2. Every large block: its header against the registry. */
+    uint64_t blocks = 0, pages = 0, large_asked = 0;
     for (uint64_t i = 0; i < registry_capacity; i++) {
         const struct large_record *r = &registry[i];
         if (r->base <= RECORD_DELETED)
@@ -1056,15 +1418,64 @@ bool kheap_check_consistency(char *problem, size_t size)
                  (void *)(r->base + LARGE_HEADER_SIZE));
         blocks++;
         pages += r->pages;
-        requested += r->requested;
+        large_asked += r->requested;
     }
-    if (blocks != large_live || blocks != registry_live || pages != large_pages)
+    if (blocks != large_live || blocks != registry_live || pages != large_pages ||
+        pages * PAGE_SIZE - blocks * LARGE_HEADER_SIZE != large_bytes)
         FAIL("%lu large blocks (%lu pages) registered, %lu (%lu pages) counted", blocks,
              pages, large_live, large_pages);
-    if (requested != live_requested)
-        FAIL("%lu bytes requested by live blocks, %lu counted", requested, live_requested);
+    if (large_asked != large_requested)
+        FAIL("%lu bytes requested by large blocks, %lu counted", large_asked, large_requested);
 
-    /* Every large block kept for reuse: still poison, still counted. */
+    /* 3. The CPUs' stashes: every entry a stashed slot of its class (seen
+     *    once: marked SEEN_MARK as it is visited, undone below), as many
+     *    entries as stashed slots; the CPUs' parts of the requested bytes
+     *    add up to what the live small blocks recorded. */
+    int64_t small_asked = 0;
+    uint64_t entries[CLASS_COUNT] = { 0 };
+    marking = true;
+    for (uint32_t cpu = 0; cpu < cpus; cpu++) {
+        struct cpu_cache *c = &cpu_caches[cpu];
+        small_asked += c->requested;
+        for (int ci = 0; ci < CLASS_COUNT; ci++) {
+            if (c->count[ci] > cache_limit(ci))
+                FAIL("CPU %u's %u-byte cache claims %u blocks (at most %u)", cpu,
+                     class_sizes[ci], c->count[ci], cache_limit(ci));
+            for (uint32_t k = 0; k < c->count[ci]; k++) {
+                uintptr_t p = (uintptr_t)c->objects[ci][k];
+                uintptr_t page = ALIGN_DOWN(p, PAGE_SIZE);
+                uint64_t magic;
+                struct slab *s = (struct slab *)page;
+                uint32_t index;
+                if (!in_direct_map(p) ||
+                    pmm_check_free(virt_to_phys((const void *)page), 1) != PMM_FREE_OK ||
+                    probe_read_u64((const void *)page, &magic) < 0 || magic != SLAB_MAGIC ||
+                    slab_problem(s) != NULL || s->class_index != (uint32_t)ci ||
+                    !slot_index(s, p, &index))
+                    FAIL("CPU %u's %u-byte cache holds %p, not a slot of that class", cpu,
+                         class_sizes[ci], (void *)p);
+                uint16_t r = requested_load(s, index);
+                if (!slot_allocated(s, index) || (r != 0 && r != SEEN_MARK))
+                    FAIL("CPU %u's cache holds %p, which is not marked as cached", cpu,
+                         (void *)p);
+                if (r == SEEN_MARK)
+                    FAIL("block %p is in the CPUs' caches twice", (void *)p);
+                requested_swap(s, index, SEEN_MARK);
+                marked_cpu = cpu;
+                marked_class = (uint32_t)ci;
+                marked_at = k + 1;
+                entries[ci]++;
+            }
+        }
+    }
+    for (int i = 0; i < CLASS_COUNT; i++)
+        if (entries[i] != cached[i])
+            FAIL("%u-byte class: %lu blocks marked as cached, %lu in the CPUs' caches",
+                 class_sizes[i], cached[i], entries[i]);
+    if (small_asked < 0 || (uint64_t)small_asked != requested)
+        FAIL("%lu bytes requested by live small blocks, %ld counted", requested, small_asked);
+
+    /* 4. Every large block kept for reuse: still poison, still counted. */
     uint64_t kept_found = 0;
     for (int i = 0; i < KEPT_SLOTS; i++) {
         size_t bad;
@@ -1079,15 +1490,35 @@ bool kheap_check_consistency(char *problem, size_t size)
         FAIL("%lu pages of large blocks kept for reuse, %lu counted", kept_found, kept_pages);
 
 out:
-    spin_unlock_irqrestore(&heap_lock, flags);
+    /* Undo the SEEN_MARKs of part 3: every stash entry up to the last one
+     * marked (in the order part 3 went). */
+    if (marking && marked_at > 0) {
+        for (uint32_t cpu = 0; cpu <= marked_cpu; cpu++) {
+            for (uint32_t ci = 0; ci < CLASS_COUNT; ci++) {
+                if (cpu == marked_cpu && ci > marked_class)
+                    break;
+                uint32_t upto = cpu == marked_cpu && ci == marked_class
+                                ? marked_at : cpu_caches[cpu].count[ci];
+                for (uint32_t k = 0; k < upto && k < cache_limit((int)ci); k++) {
+                    uintptr_t p = (uintptr_t)cpu_caches[cpu].objects[ci][k];
+                    struct slab *s = (struct slab *)ALIGN_DOWN(p, PAGE_SIZE);
+                    uint32_t index;
+                    /* Every one of these passed the checks above. */
+                    if (slot_index(s, p, &index) && requested_load(s, index) == SEEN_MARK)
+                        requested_swap(s, index, 0);
+                }
+            }
+        }
+    }
+    unlock_everything(cpus, flags);
     return ok;
 }
 #undef FAIL
 
 /*
- * Give back the one empty slab each class keeps for quick reuse (see
- * kfree), and the large blocks kept for reuse (LARGE BLOCKS KEPT FOR
- * REUSE). Nothing is lost: the next allocation just takes fresh pages.
+ * Empty the CPUs' stashes (PER-CPU CACHES), then give back the one empty
+ * slab each class keeps for quick reuse (see cache_drain_locked), and the
+ * large blocks kept for reuse (LARGE BLOCKS KEPT FOR REUSE). Nothing is lost: the next allocation just takes fresh pages.
  * Used where the exact number of free pages matters - a memory-leak test
  * compares it before and after some work, and whether a class happens to
  * hold a cached empty slab at that moment depends on the order of the
@@ -1095,6 +1526,8 @@ out:
  */
 size_t kheap_trim(void)
 {
+    /* The CPUs' stashes first: their slots keep slabs alive. */
+    kheap_drain_cpu_caches();
     size_t released = 0;
     uintptr_t bases[KEPT_SLOTS];
     uint64_t counts[KEPT_SLOTS];
@@ -1140,24 +1573,40 @@ size_t kheap_trim(void)
 
 void kheap_get_stats(struct kheap_stats *stats)
 {
-    /* During a panic, read without the lock: the crash may have happened
-     * while it was held, and a slightly stale number beats a hang. */
-    bool locked = !panic_in_progress();
-    uint64_t flags = locked ? spin_lock_irqsave(&heap_lock) : 0;
-    stats->live_allocations = live_allocations;
-    stats->live_bytes = live_bytes;
-    stats->live_requested = live_requested;
+    /* During a panic, read without the locks: the crash may have happened
+     * while one was held, and a slightly stale number beats a hang. */
+    bool locked = !panic_in_progress() && initialized;
+    uint32_t cpus = cpu_count();
+    uint64_t flags = locked ? lock_everything(&cpus) : 0;
+    /* Slots in the CPUs' stashes are free: out of the slabs, not in use. */
+    int64_t small_requested = 0;
+    uint64_t cached_total = 0;
+    stats->live_allocations = large_live;
+    stats->live_bytes = large_bytes;
+    for (int i = 0; i < CLASS_COUNT; i++) {
+        uint64_t cached = 0;
+        for (uint32_t cpu = 0; cpu < cpus; cpu++)
+            cached += cpu_caches[cpu].count[i];
+        uint64_t live = class_out[i] >= cached ? class_out[i] - cached : 0;
+        stats->class_size[i] = class_sizes[i];
+        stats->class_live[i] = live;
+        stats->live_allocations += live;
+        stats->live_bytes += live * class_sizes[i];
+        cached_total += cached;
+    }
+    for (uint32_t cpu = 0; cpu < cpus; cpu++)
+        small_requested += cpu_caches[cpu].requested;
+    stats->live_requested = large_requested + (small_requested > 0 ? (uint64_t)small_requested : 0);
+    stats->cpu_cached_objects = cached_total;
     stats->slab_pages = slab_pages;
     stats->large_pages = large_pages;
     stats->registry_pages = registry_pages;
-    stats->peak_bytes = peak_bytes;
+    /* peak_bytes counts stashed slots as used (PER-CPU CACHES); never
+     * below what is live now. */
+    stats->peak_bytes = peak_bytes > stats->live_bytes ? peak_bytes : stats->live_bytes;
     stats->failed_allocations = failed_allocations;
     stats->large_live = large_live;
     stats->large_kept_pages = kept_pages;
-    for (int i = 0; i < CLASS_COUNT; i++) {
-        stats->class_size[i] = class_sizes[i];
-        stats->class_live[i] = class_live[i];
-    }
     if (locked)
-        spin_unlock_irqrestore(&heap_lock, flags);
+        unlock_everything(cpus, flags);
 }

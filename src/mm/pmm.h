@@ -5,8 +5,9 @@
  * thread stacks, disk buffers, the screen back buffer) ultimately gets it
  * from here, one or more 4 KiB pages at a time.
  *
- * All functions are safe to call from interrupt handlers and (later) from
- * multiple threads: they use an interrupt-safe spinlock.
+ * All functions are safe to call from interrupt handlers and from several
+ * CPUs at once: they use interrupt-safe spinlocks - one for the bitmap,
+ * and one per CPU for its own cache of free single pages (pmm.c).
  */
 #ifndef MM_PMM_H
 #define MM_PMM_H
@@ -39,6 +40,9 @@ struct pmm_stats {
     uint64_t peak_used_pages;   /* the most ever in use at the same time */
     uint64_t failed_requests;   /* allocations refused (out of memory, or
                                  * no free run long enough)             */
+    uint64_t cpu_cached_pages;  /* of free_pages: in the CPUs' own caches
+                                 * of single pages (pmm.c, PER-CPU PAGE
+                                 * CACHES)                              */
 };
 
 /*
@@ -161,6 +165,17 @@ enum pmm_free_status {
     PMM_FREE_NOT_ALLOCATED,     /* at least one page is already free        */
 };
 enum pmm_free_status pmm_check_free(phys_addr_t first_page, size_t count);
+/* The same for one page, without the allocator's lock (the heap's kfree
+ * asks it for every block). Exact for a page its caller owns; for any
+ * other page an answer that may already be out of date. */
+enum pmm_free_status pmm_check_free_page_unlocked(phys_addr_t page);
+
+/*
+ * Give the pages every CPU keeps for itself (pmm.c, PER-CPU PAGE CACHES)
+ * back to the shared pool. The allocator does it on its own before it
+ * refuses a request; tests use it to start from a known state.
+ */
+void pmm_drain_cpu_caches(void);
 const char *pmm_free_status_name(enum pmm_free_status status);
 
 void pmm_get_stats(struct pmm_stats *stats);
@@ -171,6 +186,8 @@ void pmm_get_stats(struct pmm_stats *stats);
  * shows FRAGMENTATION - 400 MiB free but at most 64 KiB in one piece
  * means many small holes. Scans the bitmap (whole free or used words at a
  * time: a few microseconds per GiB); for statistics, not for hot paths.
+ * Pages in the CPUs' own caches count as used here (a request for a run
+ * empties those caches before it fails, so it may find a little more).
  */
 uint64_t pmm_largest_free_run(void);
 
