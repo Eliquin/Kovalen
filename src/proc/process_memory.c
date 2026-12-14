@@ -4,8 +4,12 @@
  *
  * Every piece of a process's memory is a REGION: a range of pages with one
  * protection and one source for its contents. The list of regions is the
- * kernel's record of what the process owns, kept sorted by address. It is
- * used to:
+ * kernel's record of what the process owns, kept sorted by address, and
+ * indexed by address in a tree (proc/region_tree.h, K373): a lookup, an
+ * overlap check and the search for a free range cost O(log n), and a
+ * range operation walks the list only from the first region it touches.
+ * The two always hold the same regions: they change together, in
+ * link_region / unlink_region and on a split or merge. They are used to:
  *   - find free address ranges for new memory
  *   - decide what a page fault means (and whether the access is allowed)
  *   - unmap, protect, sync and advise ranges (SYS_MEMORY, abi/memory.h)
@@ -109,50 +113,60 @@ static bool changeable(const struct vm_region *r)
     return r->kind != REGION_IMAGE && r->kind != REGION_STACK && !r->image;
 }
 
-/* Insert keeping the list sorted by start address. */
-static void insert_region(struct process *p, struct vm_region *region)
+/* The first region ending above `address` (holding it, or the first one
+ * after it), as a position in the list: the list head if there is none.
+ * A walk over [address, ...) starts here instead of at the lowest
+ * region: those before it all end at or below `address`. */
+static struct list_node *first_from(struct process *p, uintptr_t address)
 {
-    struct list_node *position = &p->regions;
-    list_for_each(node, &p->regions) {
-        if (list_entry(node, struct vm_region, node)->start > region->start) {
-            position = node;
-            break;
-        }
-    }
-    list_insert_before(position, &region->node);
+    struct vm_region *r = region_tree_first_ending_after(&p->region_tree, address);
+    return r != NULL ? &r->node : &p->regions;
+}
+
+/* Walk the regions from the first one ending above `from`, in address
+ * order (`node` may be destroyed in the body: the next is read first). */
+#define for_regions_from(p, from, r)                                         \
+    for (struct list_node *node_ = first_from((p), (from)), *next_ = node_->next; \
+         node_ != &(p)->regions &&                                           \
+         ((r) = list_entry(node_, struct vm_region, node), true);            \
+         node_ = next_, next_ = node_->next)
+
+/* Put a new region on the list (sorted by start) and in the tree. */
+static void link_region(struct process *p, struct vm_region *region)
+{
+    /* No overlap, so the first region ending above our start begins
+     * above it too: we go just before it. */
+    list_insert_before(first_from(p, region->start), &region->node);
+    region_tree_insert(&p->region_tree, region);
+}
+
+static void unlink_region(struct process *p, struct vm_region *region)
+{
+    region_tree_remove(&p->region_tree, region);
+    list_remove(&region->node);
 }
 
 /* The region holding `address`, or NULL. */
 static struct vm_region *find_region(struct process *p, uintptr_t address)
 {
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (address < r->start)
-            return NULL;
-        if (address < region_end(r))
-            return r;
-    }
-    return NULL;
+    return region_tree_find(&p->region_tree, address);
 }
 
 /* Do [start, start + pages) and an existing region overlap? */
 static bool overlaps_existing(struct process *p, uintptr_t start, size_t pages)
 {
-    uintptr_t end = start + pages * PAGE_SIZE;
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (start < region_end(r) && r->start < end)
-            return true;
-    }
-    return false;
+    struct vm_region *r = region_tree_first_ending_after(&p->region_tree, start);
+    return r != NULL && r->start < start + pages * PAGE_SIZE;
 }
 
 /* Does [start, end) touch the image or the stack? */
 static bool touches_fixed_regions(struct process *p, uintptr_t start, uintptr_t end)
 {
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (start < region_end(r) && r->start < end && !changeable(r))
+    struct vm_region *r;
+    for_regions_from(p, start, r) {
+        if (r->start >= end)
+            break;
+        if (!changeable(r))
             return true;
     }
     return false;
@@ -162,8 +176,8 @@ static bool touches_fixed_regions(struct process *p, uintptr_t start, uintptr_t 
 static bool fully_mapped(struct process *p, uintptr_t start, uintptr_t end)
 {
     uintptr_t covered = start;
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
+    struct vm_region *r;
+    for_regions_from(p, start, r) {
         if (region_end(r) <= covered)
             continue;
         if (r->start > covered)
@@ -371,6 +385,8 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     region->shared = spec->shared;
     region->charged = spec->charged;
     region->mapping_id = mapping_id != 0 ? mapping_id : ++p->next_mapping_id;
+    region->mapping_start = start;
+    region->mapping_end = start + pages * PAGE_SIZE;
     region->offset = spec->offset;
     region->shm = spec->shm;
     region->cache = spec->cache;
@@ -380,7 +396,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
         kobject_get(&region->shm->object);
     p->reserved_pages += pages;
     p->region_count++;
-    insert_region(p, region);
+    link_region(p, region);
     if (out != NULL)
         *out = region;
     return 0;
@@ -398,7 +414,7 @@ static void destroy_region(struct process *p, struct vm_region *r)
     }
     if (r->kind == REGION_SHARED)
         kobject_put(&r->shm->object);
-    list_remove(&r->node);
+    unlink_region(p, r);
     p->reserved_pages -= r->pages;
     p->region_count--;
     kfree(r);
@@ -421,13 +437,14 @@ static struct vm_region *split_region(struct process *p, struct vm_region *r, ui
     piece->pages = r->pages - lower;
     piece->offset = r->offset + lower;
     r->pages = lower;
+    region_tree_resized(&p->region_tree, r);
     if (piece->shm != NULL)
         kobject_get(&piece->shm->object);
     if (piece->kind == REGION_FILE) {
         page_cache_hold(piece->cache);
         page_cache_attach_piece(piece->cache, piece);
     }
-    list_insert_before(r->node.next, &piece->node);   /* just after r */
+    link_region(p, piece);                              /* just after r */
     p->region_count++;
     return piece;
 }
@@ -450,14 +467,15 @@ static void merge_with_next(struct process *p, struct vm_region *r)
     struct vm_region *next = list_entry(r->node.next, struct vm_region, node);
     if (!mergeable(r, next))
         return;
+    unlink_region(p, next);
     r->pages += next->pages;
+    region_tree_resized(&p->region_tree, r);
     if (next->kind == REGION_FILE) {
         page_cache_detach(next->cache, next);
         page_cache_put(next->cache);
     }
     if (next->kind == REGION_SHARED)
         kobject_put(&next->shm->object);
-    list_remove(&next->node);
     p->region_count--;
     kfree(next);
 }
@@ -468,17 +486,40 @@ struct spares {
     struct vm_region *item[2];
 };
 
-static int spares_take(struct process *p, struct spares *s)
+static void spares_drop(struct spares *s)
 {
-    /* Splits add at most two regions; the cap must leave room. */
-    if (p->region_count + 2 > PROCESS_MAX_REGIONS)
+    kfree(s->item[0]);
+    kfree(s->item[1]);
+}
+
+/* How many regions split_at_edges(start, end) will cut: 0, 1 or 2. */
+static int splits_needed(struct process *p, uintptr_t start, uintptr_t end)
+{
+    int n = 0;
+    struct vm_region *r = find_region(p, start);
+    if (r != NULL && r->start < start)
+        n++;
+    r = find_region(p, end - 1);
+    if (r != NULL && region_end(r) > end)
+        n++;
+    return n;
+}
+
+/* The spare structures a change of [start, end) needs. Each split adds a
+ * region, so the cap must leave room for exactly those - a change that
+ * cuts nothing (unmapping whole regions) works at the cap too. */
+static int spares_take(struct process *p, struct spares *s, uintptr_t start, uintptr_t end)
+{
+    int needed = splits_needed(p, start, end);
+    s->item[0] = s->item[1] = NULL;
+    if (p->region_count + (size_t)needed > PROCESS_MAX_REGIONS)
         return -ENOMEM;
-    s->item[0] = kmalloc(sizeof(struct vm_region));
-    s->item[1] = kmalloc(sizeof(struct vm_region));
-    if (s->item[0] == NULL || s->item[1] == NULL) {
-        kfree(s->item[0]);
-        kfree(s->item[1]);
-        return -ENOMEM;
+    for (int i = 0; i < needed; i++) {
+        s->item[i] = kmalloc(sizeof(struct vm_region));
+        if (s->item[i] == NULL) {
+            spares_drop(s);
+            return -ENOMEM;
+        }
     }
     return 0;
 }
@@ -495,16 +536,13 @@ static struct vm_region *spare(struct spares *s)
     panic("process_memory: more than two splits in one change");
 }
 
-static void spares_drop(struct spares *s)
-{
-    kfree(s->item[0]);
-    kfree(s->item[1]);
-}
-
 /* Make region boundaries fall exactly at `start` and `end`. */
 static void split_at_edges(struct process *p, uintptr_t start, uintptr_t end, struct spares *s)
 {
-    list_for_each(node, &p->regions) {
+    /* (Not for_regions_from: the upper piece of a split must be the next
+     * region looked at, so the next one is read after the body.) */
+    for (struct list_node *node = first_from(p, start); node != &p->regions;
+         node = node->next) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
         if (r->start >= end)
             break;
@@ -524,12 +562,12 @@ static void split_at_edges(struct process *p, uintptr_t start, uintptr_t end, st
 static int remove_range(struct process *p, uintptr_t start, uintptr_t end)
 {
     struct spares s;
-    int err = spares_take(p, &s);
+    int err = spares_take(p, &s, start, end);
     if (err < 0)
         return err;
     split_at_edges(p, start, end, &s);
-    list_for_each_safe(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
+    struct vm_region *r;
+    for_regions_from(p, start, r) {
         if (r->start >= end)
             break;
         if (r->start >= start)
@@ -541,30 +579,46 @@ static int remove_range(struct process *p, uintptr_t start, uintptr_t end)
 
 /*
  * First fit: the lowest free range in the map area from the process's
- * random base (ASLR, process.h) up, with an unmapped
- * guard page after the previous region, so running off the end of one
+ * random base (ASLR, process.h) up, with an unmapped guard page after the
+ * previous region and before the next, so running off the end of one
  * mapping faults instead of silently entering the next.
+ *
+ * In O(log n), with the tree's gaps (region_tree.h): `first` is the
+ * lowest region that ends less than a guard page below the base. The
+ * range starts at the base if it fits before `first`; otherwise at a
+ * guard page past the end of the predecessor of the lowest region above
+ * `first` whose gap (with both guard pages) fits it; otherwise past the
+ * last region. (Regions don't overlap, so the region before any region
+ * above `first` ends above the base: a gap there is all inside the area
+ * we look in.)
  */
 static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out)
 {
+    if (pages == 0)
+        return -EINVAL;
+    if (pages > (USER_MAP_END - USER_MAP_START) / PAGE_SIZE)
+        return -ENOMEM;
     uintptr_t base = p->map_base >= USER_MAP_START && p->map_base < USER_MAP_END
                    ? p->map_base : USER_MAP_START;
     uintptr_t candidate = base;
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        uintptr_t r_end = region_end(r);
-        if (r_end + PAGE_SIZE <= base)
-            continue;                         /* below where we look */
-        if (r->start >= candidate + (pages + 1) * PAGE_SIZE)
-            break;                            /* the gap before r is big enough */
-        if (r_end + PAGE_SIZE > candidate)
-            candidate = r_end + PAGE_SIZE;
+    struct vm_region *first = region_tree_first_ending_after(&p->region_tree, base - PAGE_SIZE);
+    if (first != NULL && first->start < base + (pages + 1) * PAGE_SIZE) {
+        struct vm_region *fits = region_tree_first_gap_after(&p->region_tree, first->start, pages);
+        struct vm_region *before = fits != NULL ? region_tree_prev(fits)
+                                                : region_tree_last(&p->region_tree);
+        KASSERT(before != NULL);
+        candidate = region_end(before) + PAGE_SIZE;
     }
-    if (pages > (USER_MAP_END - USER_MAP_START) / PAGE_SIZE ||
-        candidate + pages * PAGE_SIZE > USER_MAP_END)
+    if (candidate + pages * PAGE_SIZE > USER_MAP_END)
         return -ENOMEM;
     *start_out = candidate;
     return 0;
+}
+
+int process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t *start_out)
+{
+    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    return find_free_range(p, pages, start_out);
 }
 
 /* --------------------------------------------- the older system calls -- */
@@ -659,9 +713,14 @@ int process_unmap(struct process *p, uintptr_t address)
     struct vm_region *first = find_region(p, address);
     /* The program's own image and stack can't be unmapped. */
     if (first != NULL && first->start == address && changeable(first)) {
+        /* Every piece of the mapping lies in the range it was made with
+         * (pieces only shrink, and only pieces of one mapping merge). */
         uint64_t id = first->mapping_id;
-        list_for_each_safe(node, &p->regions) {
-            struct vm_region *r = list_entry(node, struct vm_region, node);
+        uintptr_t end = first->mapping_end;
+        struct vm_region *r;
+        for_regions_from(p, first->mapping_start, r) {
+            if (r->start >= end)
+                break;
             if (r->mapping_id == id)
                 destroy_region(p, r);
         }
@@ -841,9 +900,11 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     /* Every region must allow it; private file mappings becoming writable
      * must be committed first (their copies will need RAM). */
     size_t to_charge = 0;
+    struct vm_region *r;
     if (err == 0) {
-        list_for_each(node, &p->regions) {
-            struct vm_region *r = list_entry(node, struct vm_region, node);
+        for_regions_from(p, address, r) {
+            if (r->start >= end)
+                break;
             uintptr_t from;
             size_t count;
             clip(r, address, end, &from, &count);
@@ -857,7 +918,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     }
     struct spares s = { { NULL, NULL } };
     if (err == 0)
-        err = spares_take(p, &s);
+        err = spares_take(p, &s, address, end);
     if (err == 0 && to_charge > 0)
         err = user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), to_charge);
     if (err < 0) {
@@ -868,8 +929,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
     split_at_edges(p, address, end, &s);
     spares_drop(&s);
     unsigned own = vmm_flags_of(prot);
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
+    for_regions_from(p, address, r) {
         if (r->start >= end)
             break;
         if (r->start < address)
@@ -882,11 +942,13 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
         unsigned shared_flags = r->kind == REGION_FILE && !r->shared ? own & ~VMM_WRITE : own;
         vmm_protect_range(r->space, r->start, r->pages, own, shared_flags);
     }
-    /* Merge what became alike again (both edges and inside). */
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (region_end(r) < address)
-            continue;
+    /* Merge what became alike again (both edges and inside): from the
+     * region ending at `address` (or holding it) on. (Not
+     * for_regions_from: merging frees the next region, so the next one is
+     * read after the body.) */
+    for (struct list_node *node = first_from(p, address - 1); node != &p->regions;
+         node = node->next) {
+        r = list_entry(node, struct vm_region, node);
         if (r->start > end)
             break;
         while (r->node.next != &p->regions &&
@@ -909,8 +971,10 @@ int process_sync(struct process *p, uintptr_t address, size_t length)
     if (!fully_mapped(p, address, end))
         err = -ENOMEM;
     if (err == 0) {
-        list_for_each(node, &p->regions) {
-            struct vm_region *r = list_entry(node, struct vm_region, node);
+        struct vm_region *r;
+        for_regions_from(p, address, r) {
+            if (r->start >= end)
+                break;
             uintptr_t from;
             size_t count;
             clip(r, address, end, &from, &count);
@@ -933,8 +997,10 @@ int process_advise_dont_need(struct process *p, uintptr_t address, size_t length
     mutex_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
     if (err == 0) {
-        list_for_each(node, &p->regions) {
-            struct vm_region *r = list_entry(node, struct vm_region, node);
+        struct vm_region *r;
+        for_regions_from(p, address, r) {
+            if (r->start >= end)
+                break;
             uintptr_t from;
             size_t count;
             clip(r, address, end, &from, &count);
@@ -1036,7 +1102,7 @@ void process_free_all_memory(struct process *p)
             user_memory_uncommit(p->rgroup, &p->committed_pages, r->pages);
         if (r->kind == REGION_SHARED)
             kobject_put(&r->shm->object);
-        list_remove(&r->node);
+        unlink_region(p, r);
         p->reserved_pages -= r->pages;
         p->region_count--;
         kfree(r);
@@ -1044,7 +1110,8 @@ void process_free_all_memory(struct process *p)
     user_memory_backed(-(int64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED));
     __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->mapped_pages, 0, __ATOMIC_RELAXED);
-    KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0);
+    KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0 &&
+            p->region_tree.count == 0);
     struct vfs_file *image = p->image_file;
     p->image_file = NULL;
     mutex_unlock(&p->memory_lock);

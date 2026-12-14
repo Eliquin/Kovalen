@@ -68,6 +68,7 @@
 #include "proc/signal_state.h"
 #include "proc/program_log.h"
 #include "proc/environment.h"
+#include "proc/region_tree.h"
 
 struct interrupt_frame;
 struct thread;
@@ -128,7 +129,9 @@ size_t process_memory_limit_pages(void);
 #define PROCESS_MAPPED_LIMIT_PAGES (8 * process_memory_limit_pages())
 /* musl's malloc maps each large block on its own: a decoder holding
  * dozens of pictures and per-thread buffers needs more than 1024. A
- * region is about 100 bytes of kernel memory: 8192 of them under 1 MiB. */
+ * region is under 256 bytes of kernel memory (one slab slot, its tree
+ * links included): 8192 of them at most 2 MiB. Looking one up costs
+ * O(log n) (proc/region_tree.h, K373). */
 #define PROCESS_MAX_REGIONS        8192
 /*
  * Process-count limits. Every process - running, or a zombie whose exit
@@ -181,6 +184,7 @@ enum region_kind {
  */
 struct vm_region {
     struct list_node   node;        /* in process->regions, sorted by start */
+    struct region_tree_node tree;   /* in process->region_tree (K373)   */
     uintptr_t          start;
     size_t             pages;
     uint32_t           prot;        /* MEMORY_READ/WRITE (abi/memory.h)     */
@@ -196,6 +200,11 @@ struct vm_region {
     uint64_t           mapping_id;  /* the same for every piece of one
                                        mapping (SYS_MEMORY_UNMAP removes
                                        all of them)                        */
+    uintptr_t          mapping_start, mapping_end;
+                                    /* the whole mapping's range when it
+                                       was made: every piece lies in it,
+                                       so the unmap of all of them looks
+                                       only there                          */
     uint64_t           offset;      /* in pages: into the shm or the file   */
     struct shm        *shm;         /* REGION_SHARED: a reference           */
     struct page_cache *cache;       /* REGION_FILE: a reference             */
@@ -254,6 +263,7 @@ struct process {
 
     struct mutex       memory_lock; /* protects regions and the counts     */
     struct list_node   regions;
+    struct region_tree region_tree; /* the same regions, by address      */
     /* Pages that have RAM right now: its own (private_pages), and all
      * mapped ones, shared memory and file cache pages included
      * (mapped_pages). Atomic: the page cache changes them too, when it
@@ -701,6 +711,11 @@ int  process_advise_dont_need(struct process *p, uintptr_t address, size_t lengt
 /* The range is completely mapped by regions SYS_MEMORY may change: 0,
  * -ENOMEM (a hole), -EINVAL (image or stack). For MEMORY_ADVISE. */
 int  process_check_range(struct process *p, uintptr_t address, size_t length);
+/* Where a new mapping of `pages` pages without an address would go now
+ * (first fit above the map base, with guard pages): 0 and *start_out, or
+ * -EINVAL / -ENOMEM. Caller holds p->memory_lock. For the tests, which
+ * compare it with a plain walk of the regions (region_tree_test.c). */
+int  process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t *start_out);
 
 /*
  * A page fault at user `address` of p (its own thread, p's address space

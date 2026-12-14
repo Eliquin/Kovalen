@@ -7,6 +7,10 @@
  *   threadtest           all the checks below, then "threadtest: ok"
  *   threadtest many N    create and join N threads, 32 at a time
  *   threadtest pthreadcalls   only the checks of the calls below
+ *   threadtest futexmany  many futexes at once in the shared buckets of
+ *                        the kernel's futex table (K363): every wake
+ *                        reaches only its own futex's sleepers, and as
+ *                        many as it says
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
  * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
@@ -977,6 +981,112 @@ static void check_futex_requeue_timeout(void)
     CHECK(futex_wake(&rq_to, 100) == 0);   /* nobody left behind */
 }
 
+/* ------------------------------------- many futexes at once (K363) -- */
+/*
+ * FUTEX_SLEEPERS threads sleep each on a word of its own and GROUP_SLEEPERS
+ * more on one shared word - more futexes than the kernel's table has
+ * buckets have room for without sharing, so many share a bucket (and a
+ * lock) with others. The main thread then wakes words at random while
+ * they sleep. A sleeper counts each time FUTEX_WAIT returned 0 (it was
+ * woken; it then sleeps again while its word is still 0); the main thread
+ * adds up what each FUTEX_WAKE returned. If a wake ever reached the wrong
+ * futex in a shared bucket, or said it woke more or fewer than it did,
+ * the two sums of some word would differ. Words nobody sleeps on must
+ * always report 0.
+ */
+#define FUTEX_SLEEPERS  200
+#define GROUP_SLEEPERS  8
+#define UNUSED_WORDS    64
+
+static uint32_t fm_words[FUTEX_SLEEPERS];
+static uint32_t fm_woken[FUTEX_SLEEPERS];      /* by each sleeper      */
+static uint32_t fm_group;
+static uint32_t fm_group_woken;                /* by the group, atomic */
+static uint32_t fm_unused[UNUSED_WORDS];
+static uint32_t fm_left;                       /* sleepers still there  */
+
+static int fm_sleeper(void *argument)
+{
+    int i = (int)(intptr_t)argument;
+    uint32_t *word = i >= 0 ? &fm_words[i] : &fm_group;
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0) {
+        if (futex_wait(word, 0, TIMEOUT_FOREVER) == 0) {
+            if (i >= 0)
+                __atomic_add_fetch(&fm_woken[i], 1, __ATOMIC_RELAXED);
+            else
+                __atomic_add_fetch(&fm_group_woken, 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (__atomic_sub_fetch(&fm_left, 1, __ATOMIC_ACQ_REL) == 0)
+        futex_wake(&fm_left, 1);
+    return 0;
+}
+
+static int mode_futexmany(void)
+{
+    /* Detached: a program has fewer handles (128) than threads (256). */
+    static uint32_t hits[FUTEX_SLEEPERS];
+    uint32_t group_hits = 0;
+    const int all = FUTEX_SLEEPERS + GROUP_SLEEPERS;
+    int started = 0;
+    __atomic_store_n(&fm_left, (uint32_t)all, __ATOMIC_RELEASE);
+    for (; started < all; started++) {
+        intptr_t i = started < FUTEX_SLEEPERS ? started : -1;
+        thread_t t;
+        if (thread_create_sized(&t, fm_sleeper, (void *)i, THREAD_STACK_MIN) != 0)
+            break;
+        CHECK(thread_detach(t) == 0);
+    }
+    CHECK(started == all);
+    __atomic_sub_fetch(&fm_left, (uint32_t)(all - started), __ATOMIC_ACQ_REL);
+
+    /* Wake at random until every sleeper was found asleep at least once
+     * (or 60 s have passed). */
+    uint64_t seed = 0x9e3779b97f4a7c15ull ^ uptime_ns();
+    uint64_t end = uptime_ns() + 60000000000ull;
+    int found = 0;
+    while (found < FUTEX_SLEEPERS && uptime_ns() < end) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        int i = (int)(seed % FUTEX_SLEEPERS);
+        int r = futex_wake(&fm_words[i], 2);
+        CHECK(r == 0 || r == 1);                /* it has one sleeper */
+        if (r == 1 && hits[i]++ == 0)
+            found++;
+        CHECK(futex_wake(&fm_unused[seed % UNUSED_WORDS], UINT32_MAX) == 0);
+        if (seed % 8 == 0) {
+            int g = futex_wake(&fm_group, 3);
+            CHECK(g >= 0 && g <= 3);
+            group_hits += (uint32_t)(g > 0 ? g : 0);
+        }
+        if (r == 0)
+            yield();                            /* let the woken sleep again */
+    }
+    CHECK(found == FUTEX_SLEEPERS);
+
+    /* The end: every word set, every sleeper woken for the last time. */
+    for (int i = 0; i < FUTEX_SLEEPERS; i++) {
+        __atomic_store_n(&fm_words[i], 1, __ATOMIC_RELEASE);
+        int r = futex_wake(&fm_words[i], UINT32_MAX);
+        CHECK(r == 0 || r == 1);
+        hits[i] += (uint32_t)(r > 0 ? r : 0);
+    }
+    __atomic_store_n(&fm_group, 1, __ATOMIC_RELEASE);
+    int r = futex_wake(&fm_group, UINT32_MAX);
+    CHECK(r >= 0 && r <= GROUP_SLEEPERS);
+    group_hits += (uint32_t)(r > 0 ? r : 0);
+    uint32_t left;
+    while ((left = __atomic_load_n(&fm_left, __ATOMIC_ACQUIRE)) != 0)
+        futex_wait(&fm_left, left, 1000);
+
+    for (int i = 0; i < FUTEX_SLEEPERS; i++)
+        CHECK(fm_woken[i] == hits[i]);
+    CHECK(fm_group_woken == group_hits);
+    printf("threadtest futexmany: %d failure(s)\n", failures);
+    return failures != 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "all";
@@ -1011,6 +1121,8 @@ int main(int argc, char **argv)
         printf("threadtest pthreadcalls: %d failure(s)\n", failures);
         return failures != 0;
     }
+    if (strcmp(mode, "futexmany") == 0)
+        return mode_futexmany();
     if (strcmp(mode, "many") == 0)
         return many_threads((int)parse_or(argc > 2 ? argv[2] : NULL, 100), 32) ? 0 : 1;
 
