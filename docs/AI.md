@@ -400,6 +400,9 @@ section 11).
 | FR-04 agent identity, FR-05 scoped permissions, FR-12/18 audit | Security (G8), services (G10) | To assess in G8/G10 | Per-user credentials and per-app hashes today; no per-process identity separate from its user yet |
 | FR-10 context access, FR-11 memory controls | Files (G5), security (G8) | To assess in G5/G8 | The system-owned file chooser (toolkit TK5) is the natural way to grant one file |
 | Accelerators | Drivers (G6) | Deferred | No GPU or NPU driver; section 7 says none may be required |
+| Section 8: AI never on the boot path; recovery without AI | Boot, kernel start (G3) | **Exists, strengthened** | The kernel's start is named stages with deadlines; storage and network devices are contained (a stuck controller costs its deadline, not the boot), and a release acts on a hung stage (the rescue console, or a report). The rescue console needs no service at all, so it stays usable whatever an AI service does. AI services start after login, through initk, like any other (G10 to keep it so) |
+| Section 7: CPU as the baseline accelerator, capability discovery | Processor (G3) | **Exists** | The vector state of AVX, AVX2 and AVX-512 is saved per thread (XSAVE/XSAVEOPT, FXSAVE fallback), so inference code may use them; programs discover them with CPUID and XGETBV, both unprivileged - no new interface needed. Intel AMX (tile registers, 8 KiB more per thread, per-process permission) is deferred: the Legion's Comet Lake CPU has neither AMX nor AVX-512 |
+| Section 7: battery, heat, power profiles | Processor power (G3) | **Exists** | Speed Shift profiles (SYS_POWER_POLICY) and idle states; a background job's power is bounded by its resource group's CPU cap (G2). Measuring the cost of AVX state on context switches is a Legion task (arch.fpu benchmark) |
 
 Still to do for resource groups: a system call to make one, set its
 limits, start a program in it and read its numbers (with the processes,
