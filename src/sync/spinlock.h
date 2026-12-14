@@ -59,11 +59,20 @@
 
 struct spinlock {
     volatile uint32_t locked;   /* 0 = free, 1 = taken                      */
-    volatile uint32_t holder;   /* CPU index + 1 of the holder (diagnostics) */
+    volatile uint32_t holder;   /* CPU index + 1 of the holder (diagnostics):
+                                 * written right after the lock is won and
+                                 * before it is let go, read by another
+                                 * CPU's deadlock report - so atomically */
     const char       *name;     /* for error messages                       */
 };
 
 #define SPINLOCK_INIT(lock_name) { .locked = 0, .holder = 0, .name = (lock_name) }
+
+/* Record (or clear) the holder: see `holder`. */
+static inline void spin_set_holder(struct spinlock *lock, uint32_t holder)
+{
+    __atomic_store_n(&lock->holder, holder, __ATOMIC_RELAXED);
+}
 
 /* Called when a lock looks stuck. Defined in spinlock.c. */
 __attribute__((noreturn)) void spinlock_deadlock(struct spinlock *lock);
@@ -88,12 +97,12 @@ static inline void raw_spin_lock(struct spinlock *lock)
      */
     if (__builtin_expect(__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0, 0))
         spin_lock_contended(lock);
-    lock->holder = this_cpu_index() + 1;
+    spin_set_holder(lock, this_cpu_index() + 1);
 }
 
 static inline void raw_spin_unlock(struct spinlock *lock)
 {
-    lock->holder = 0;
+    spin_set_holder(lock, 0);
     /* __ATOMIC_RELEASE: everything done inside the lock is visible to
      * others before they can see the lock as free. */
     __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
@@ -110,8 +119,9 @@ static inline bool spin_trylock(struct spinlock *lock)
     preempt_disable();
     /* A plain read first: don't take the cache line from a holder for an
      * exchange that is bound to fail. */
-    if (lock->locked == 0 && __atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0) {
-        lock->holder = this_cpu_index() + 1;
+    if (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED) == 0 &&
+        __atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0) {
+        spin_set_holder(lock, this_cpu_index() + 1);
         return true;
     }
     preempt_enable();
@@ -143,7 +153,7 @@ static inline void spin_unlock_irqrestore(struct spinlock *lock, uint64_t flags)
 
 static inline bool spin_is_locked(const struct spinlock *lock)
 {
-    return lock->locked != 0;
+    return __atomic_load_n(&lock->locked, __ATOMIC_ACQUIRE) != 0;
 }
 
 #endif

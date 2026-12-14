@@ -27,6 +27,9 @@ static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
     while (s->count == 0) {
         int result = idle ? wait_queue_wait_idle(&s->waiters, &s->lock, deadline)
                           : wait_queue_wait(&s->waiters, &s->lock, deadline);
+        /* Uninterruptible waits end only woken (0) or timed out: anything
+         * else would loop here forever unseen (outside review, G2). */
+        KASSERT(result == 0 || result == -ETIMEDOUT);
         if (result == -ETIMEDOUT && s->count == 0) {
             spin_unlock_irqrestore(&s->lock, flags);
             return -ETIMEDOUT;

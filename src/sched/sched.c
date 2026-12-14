@@ -289,8 +289,9 @@ static inline struct run_queue *this_rq(void)
  * scheduler lock. */
 static bool rq_trylock(struct run_queue *rq)
 {
-    if (rq->lock.locked == 0 && __atomic_exchange_n(&rq->lock.locked, 1, __ATOMIC_ACQUIRE) == 0) {
-        rq->lock.holder = this_cpu_index() + 1;
+    if (__atomic_load_n(&rq->lock.locked, __ATOMIC_RELAXED) == 0 &&
+        __atomic_exchange_n(&rq->lock.locked, 1, __ATOMIC_ACQUIRE) == 0) {
+        spin_set_holder(&rq->lock, this_cpu_index() + 1);
         return true;
     }
     return false;
@@ -1182,6 +1183,13 @@ static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64
     int result = block_locked(queue, lock, deadline_ns, interruptible);
     if (lock != NULL)
         spin_lock(lock);
+    /* The contract every caller builds on (wait.h, and the outside
+     * review of src/sync): back with interrupts still off - so the
+     * caller's spin_unlock_irqrestore restores what it saved - and its
+     * lock held again, by this CPU. */
+    assert_irqs_off();
+    KASSERT(lock == NULL || __atomic_load_n(&lock->holder, __ATOMIC_RELAXED) ==
+                                this_cpu_index() + 1);
     return result;
 }
 

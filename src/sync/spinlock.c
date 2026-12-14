@@ -30,6 +30,8 @@
 #define MULTI_CPU_SPIN_LIMIT  (1ull << 34)
 #define MULTI_CPU_TIME_LIMIT_MS 5000
 #define CHECK_EVERY           (1u << 12)    /* look at the clock this often */
+_Static_assert((CHECK_EVERY & (CHECK_EVERY - 1)) == 0,
+               "CHECK_EVERY must be a power of two (spins & (CHECK_EVERY - 1))");
 
 void spin_lock_contended(struct spinlock *lock)
 {
@@ -38,7 +40,7 @@ void spin_lock_contended(struct spinlock *lock)
     do {
         /* Spin on a plain read until it LOOKS free, then retry the
          * exchange. Cheaper for the caches than exchanging in a loop. */
-        while (lock->locked) {
+        while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
             cpu_relax();
             smp_service_requests();         /* see "SEVERAL CPUS" in spinlock.h */
             spins++;
@@ -67,7 +69,7 @@ void spinlock_deadlock(struct spinlock *lock)
      *  - an interrupt handler uses a lock taken WITHOUT spin_lock_irqsave()
      *  - two CPUs take two locks in opposite orders ("ABBA")
      */
-    uint32_t holder = lock->holder;
+    uint32_t holder = __atomic_load_n(&lock->holder, __ATOMIC_RELAXED);
     if (holder == 0)
         panic("deadlock: spinlock '%s' has been held for too long",
               lock->name ? lock->name : "(unnamed)");

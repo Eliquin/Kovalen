@@ -28,8 +28,11 @@
  *   2. Call wait_queue_wait() still holding it. It queues the thread, THEN
  *      releases the lock, and switches threads - all with interrupts off,
  *      so no wake-up can slip in between.
- *   3. When it returns, the lock is held again: check the condition again
- *      in a loop (being woken means "something changed", not "it's true").
+ *   3. When it returns, the lock is held again and interrupts are still
+ *      off (checked there, every time): check the condition again in a
+ *      loop (being woken means "something changed", not "it's true").
+ *      So the flags the caller saved with spin_lock_irqsave before the
+ *      wait are still the right ones for spin_unlock_irqrestore after.
  *
  *     uint64_t flags = spin_lock_irqsave(&lock);
  *     while (buffer_empty())
