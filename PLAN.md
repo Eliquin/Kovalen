@@ -1745,6 +1745,45 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   32 random bytes 27.7 -> 2.2 us in the kernel and SOCKET_RANDOM 29.2 ->
   3.8 us; with 4 threads 22.7k -> 114.7k calls/s. Left: K372, K373, K374
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
+  G5 part 1, `src/block` (outside review agreed with the owner, 14
+  December 2026; wip/g5-block). Benchmarks first: suites `block` and
+  `block_crypt` on RAM disks (cache hit/miss/random, sequential and
+  "model load" reads, write+sync, clustered writeback, 1 vs 4 threads,
+  encrypted read/write, crypt_open at the default rounds); A/A noise up
+  to 26% on the small cases, so 5 alternated boots a side. Encrypted
+  volumes: a header is checked field by field before any PBKDF2 run or
+  registration (exact data offset, bounds by subtraction, flags,
+  reserved bytes, slot kinds, KDF, 1000-10,000,000 rounds, at least one
+  slot, one recovery slot at most); a new header fuzzer (fuzz_crypt, in
+  `make test`) found that a header with no slot made a wrong name cost
+  600,000 rounds. Slot salts from the seeded generator; fill_slot reports
+  failure instead of leaving a volume nobody can open. Reads, writes and
+  flushes count themselves in and out, so crypt_wipe/crypt_close wipe the
+  key only after the I/O in flight ends. AES-XTS is documented as
+  confidentiality only. The cache: writes a disk refuses three times are
+  KEPT (quarantined, readable), the disk turns read-only, nothing retries
+  them on its own and its syncs fail until a person chooses Retry writes
+  or Discard (owner's choice: no automatic retries; Disks app, `disk
+  retry|discard`, DISK_OP_RETRY_WRITES/_DISCARD_WRITES, root); unplugging
+  with kept data logs the loss; after Discard the disk stays read-only
+  until it is plugged in again. block_write_own_table holds the cached
+  blocks across its direct write (a concurrent sync can't put an older
+  GPT back). One synchronisation method per field. A hard cap of 2 x
+  max_blocks where threads wait (not a stacked disk's inner requests).
+  Resource groups count disk bytes read and written (docs/AI.md).
+  Partitions: GPT headers must follow the UEFI layout (no self-pointing
+  backup, arrays off the headers and the usable space, copies that agree
+  byte for byte); a backup left at an image's end stays editable; a
+  truncated image's GPT (backup past the disk's end) is read from its
+  main copy but never written; ptable_write refuses damaged tables, bad
+  entries and hybrid MBRs except the one-good-copy repair. MBR logical
+  chains only move forward, at most 24 boot records, one extended
+  partition; partition names lose control characters;
+  block_create_single_partition rescans after any attempted write.
+  Fuzzers: ptable 1.5M runs, crypt 150k runs, 0 crashes. Measured: block
+  and block_crypt the same within noise (no regression); the 128-entry
+  GPT scan unchanged (~1.3-1.6 ms). Found by the benchmarks, for G5's
+  second round: K376-K379. Next: `src/fs`.
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
@@ -2078,6 +2117,10 @@ confirming.
 | K373 | A process's mappings are a linear list (up to 8192): every page fault, overlap check and free-range search walks it (`process_memory.c`). A program that maps a lot (musl's malloc) pays O(n) per fault. A sorted array or a tree, measured first (proc.syscall map_touch_unmap, a many-mappings benchmark). **Fixed (debt pass after G4):** regions are also in an AVL tree keyed by start, links inside each region (no allocation, can't fail), with the largest free gap per subtree (`proc/region_tree.c`). Faults, overlap checks and the free-range search are O(log n); range operations start at the first region they touch; a whole-mapping unmap looks only inside its original range. `fault_advise_1000_maps` 72.8k -> 12.8k ns, `map_touch_unmap_1000_maps` 64.2k -> 20.2k ns. A region now takes a 256-byte slab slot (at most 2 MiB a process). Also fixed: unmapping whole regions no longer fails with -ENOMEM at the region cap | G4 review | fixed |
 | K374 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed once in 20 (4 CPUs, QEMU): 3 heap blocks more live after the test than before - something in the background allocated meanwhile (the test compares whole-kernel counts). See the G4 line for the A/B against the kernel before G4. **Cause found (debt pass after G4):** background AML, mostly "acpi thermal" (its 2 s poll, up to +3 live blocks), running across the stress window; also "acpi power", "firewall", "disk flusher". Both readings are now taken at rest (two readings agree before; up to 2 s to return after); leak checks unchanged. Why it began with G4 is not proven (85 runs without a failure) | G4 test runs | fixed |
 | K375 | `finished_processes_give_back_all_their_memory` failed once (1 CPU, QEMU, 14 December 2026, the combined test after the debt merges: K355, K356, K373, K363): 3 heap blocks more live after the workload than before (1244 vs 1241), still so after the 10 s settle (mem_settle_like), so not a moment's allocation. Not reproduced: the test alone 15/15, its group (memory, maptest, musl, futex, thread, mutex, proc, signal) 3 times over 372/372, the same set on 4 CPUs 406/406. Same +3 as K374 but persistent: suspect a kernel structure grown once by an earlier test or a block a per-CPU heap cache (K356) holds outside the live count. Catch it with a caller ring (as K374) on the next failure | debt pass, December 2026 | open |
+| K376 | The block cache has one global `cache_lock`, taken at least twice per 4 KiB read (get_block, put_block): cached reads go from ~400k/s on 1 thread to ~170k/s on 4, random reads ~110k/s to ~48k/s (QEMU, block bench, G5). Per-bucket locks for the hash, a per-CPU or batched LRU update | G5 benchmarks | G5 round 2 |
+| K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) | G5 benchmarks | G5 round 2 |
+| K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache | G5 benchmarks | G5 round 2 |
+| K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) | G5 benchmarks | G5 round 2 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
