@@ -73,6 +73,17 @@ KTEST(the_kernel_calls_pthreads_are_built_on_work)
     KCHECK_EQ(futex_waiters(), 0);
 }
 
+/* K363: more futexes at once than the futex table has buckets for
+ * without sharing - every wake reaches only its own futex's sleepers and
+ * returns how many it woke (threadtest futexmany has the details). */
+KTEST(futexes_sharing_buckets_wake_only_their_own_sleepers)
+{
+    const char *argv[] = { "threadtest", "futexmany" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+}
+
 /*
  * K44: a crash in a thread made by SYS_THREAD lists the thread's callers
  * up to its start function, and the list ends there cleanly (the start

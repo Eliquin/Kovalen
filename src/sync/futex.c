@@ -2,8 +2,8 @@
  * futex.c - see futex.h.
  *
  * HOW IT WORKS
- * Sleepers are kept in a small hash table: FUTEX_BUCKETS lists, each with
- * its own spinlock, chosen by hashing the futex's KEY. A sleeper is a
+ * Sleepers are kept in a hash table shared by every program: FUTEX_BUCKETS
+ * lists, each with its own spinlock, chosen by hashing the futex's KEY. A sleeper is a
  * `struct futex_waiter` on its own kernel stack, holding a private wait
  * queue it sleeps on. futex_wake walks the bucket, unlinks up to `count`
  * matching waiters, marks them woken and wakes each one's queue - all
@@ -50,6 +50,19 @@
  * sleep it takes that lock again (bucket_relock), so a wake-up can't be
  * lost, whichever bucket the waker found it in.
  *
+ * THE TABLE'S SIZE AND LAYOUT (K363)
+ * Each bucket has a cache line of its own: two buckets on one line made
+ * two CPUs working on unrelated futexes fight over that line (false
+ * sharing) at every lock and unlock. FUTEX_BUCKETS is 256 (16 KiB): even
+ * with every thread the system allows asleep (THREADS_MAX_TOTAL, 2048) a
+ * bucket holds 8 on average, and usually none, so a wake walks almost
+ * nothing; and two busy futexes share a lock 1 time in 256 instead of 1
+ * in 64. Measured with
+ * sched.futex and proc.syscall futex_wake_200_sleepers (docs/BENCHMARKS.md).
+ * The table is set up on first use (bucket_for): double-checked under
+ * init_lock, published with a release store that the acquire load
+ * pairs with, so no CPU sees a bucket before its list is made.
+ *
  * BITSETS
  * Each sleeper has a 32-bit mask (all ones for FUTEX_WAIT); a wake with a
  * mask wakes only sleepers whose mask shares a bit with it (Linux's
@@ -66,7 +79,9 @@
 #include "lib/list.h"
 #include "lib/errno.h"
 
-#define FUTEX_BUCKETS 64
+#define FUTEX_BUCKET_BITS 8
+#define FUTEX_BUCKETS     (1u << FUTEX_BUCKET_BITS)   /* 256: see the top */
+#define FUTEX_CACHE_LINE  64                          /* x86-64            */
 
 /* Tries of the locked read before giving up with -EAGAIN (the page was
  * taken away again each time between faulting it in and the locked
@@ -86,10 +101,14 @@ struct key_holder {
     void               *object;
 };
 
+/* One per cache line (see the top). */
 struct futex_bucket {
     struct spinlock  lock;
     struct list_node waiters;
-};
+} __attribute__((aligned(FUTEX_CACHE_LINE)));
+
+_Static_assert(sizeof(struct futex_bucket) == FUTEX_CACHE_LINE,
+               "a futex bucket must fill exactly one cache line");
 
 struct futex_waiter {
     struct list_node      node;         /* in its bucket                  */
@@ -100,7 +119,7 @@ struct futex_waiter {
     struct futex_bucket  *bucket;       /* its bucket now (see the top)   */
 };
 
-static struct futex_bucket buckets[FUTEX_BUCKETS];
+static struct futex_bucket buckets[FUTEX_BUCKETS] __attribute__((aligned(FUTEX_CACHE_LINE)));
 static bool buckets_ready;
 static struct spinlock init_lock = SPINLOCK_INIT("futex init");
 static uint32_t waiting;                /* futex_waiters(), atomic */
@@ -110,7 +129,7 @@ static struct futex_bucket *bucket_for(const struct futex_key *key)
     if (!__atomic_load_n(&buckets_ready, __ATOMIC_ACQUIRE)) {
         uint64_t flags = spin_lock_irqsave(&init_lock);
         if (!buckets_ready) {
-            for (int i = 0; i < FUTEX_BUCKETS; i++) {
+            for (unsigned i = 0; i < FUTEX_BUCKETS; i++) {
                 buckets[i].lock = (struct spinlock)SPINLOCK_INIT("futex bucket");
                 list_init(&buckets[i].waiters);
             }
@@ -121,7 +140,7 @@ static struct futex_bucket *bucket_for(const struct futex_key *key)
     /* Words are 4-byte aligned: drop those bits, mix in the object. */
     uint64_t h = (key->offset >> 2) ^ ((uintptr_t)key->object >> 6);
     h *= 0x9e3779b97f4a7c15ull;         /* Fibonacci hashing */
-    return &buckets[h >> 58];           /* the top 6 bits: 0..63 */
+    return &buckets[h >> (64 - FUTEX_BUCKET_BITS)];   /* its top bits */
 }
 
 static bool address_ok(uintptr_t address)

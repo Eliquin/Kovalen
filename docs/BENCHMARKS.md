@@ -93,6 +93,7 @@ page allocator and the heap afterwards, as the test runner does.
 | `arch.irq` | `src/arch/x86_64/arch_bench.c` | an interrupt a CPU sends itself, and one sent to another CPU, each until its handler ran |
 | `arch.tlb` | | `invlpg` and the refill; this CPU's whole TLB; a kernel page invalidated everywhere with the others asleep (lazy notes) and busy (interrupts) |
 | `arch.fpu` | | one save and restore of the vector registers: the mode in use (XSAVEOPT/XSAVE) and FXSAVE; the image's size |
-| `proc.syscall` | `src/proc/proc_bench.c` | system calls made by a program (`bench --samples` in user mode, 21 samples each): getpid, SOCKET_RANDOM of 32 bytes, a pipe's byte written and read, a file opened and closed, a stat, a page mapped, touched and unmapped |
+| `proc.syscall` | `src/proc/proc_bench.c` | system calls made by a program (`bench --samples` in user mode, 21 samples each): getpid, SOCKET_RANDOM of 32 bytes, a pipe's byte written and read, a file opened and closed, a stat, a page mapped, touched and unmapped; with 1000 one-page mappings in place, a write fault in the highest (given back with MEMORY_ADVICE_DONT_NEED each time) and a page mapped, touched and unmapped (K373); FUTEX_WAKE of unused words while 200 threads sleep on words of their own (K363) |
 | `proc.spawn` | | a program (/bin/hello) started and waited for |
+| `sched.futex` | `src/sched/sched_bench.c` | FUTEX_WAKE of a word nobody sleeps on (hash, bucket lock, walk) from 1 thread, and from 1, 2 and 4 threads at once, each on words of its own (bucket locks and cache lines, K363) |
 | `lib.random` | `src/lib/random_bench.c` | the kernel's random bytes: 32 bytes, 4 KiB, 32 bytes from 1, 2 and 4 threads |
