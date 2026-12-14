@@ -1565,6 +1565,42 @@ measurement's noise (0.1-0.6 s either way). Notepad's own Mono
 12/20/24 are in the file too (`gfx_font_exact`); `gfx_font_get` still
 chooses among the same sizes as before. Debt K216-K219.
 
+### The gardening pass (G0-G12)
+
+Before the toolkit (owner, 14 December 2026): one careful pass over the
+whole source tree, folder by folder, so that everything later - the
+toolkit, Rust, the AI environment (docs/AI.md) - stands on a foundation
+that is rock solid. The rules are `engineering_directive.md` and
+section 6. For every folder:
+
+1. read every file in it, whole, with the code it calls;
+2. list what is found: bugs, unchecked errors, races, leaks, unbounded
+   work, integer overflow, slow paths, missing tests, unfinished
+   features;
+3. fix it, each fix with a test (a KTEST, a host test or a fuzzer seed)
+   that fails before and passes after; a speed change measured before
+   and after;
+4. write what is left (too large for the pass, or needing the owner) as
+   a debt row (K-number) and what was fixed in the step's line below;
+5. the folder's tests pass; a full `make test` before the work reaches
+   `Development`.
+
+Moving or rewriting working code for looks is not part of the pass.
+Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
+
+- [ ] G1 `src/mm` - physical pages, the heap, page tables, user memory, the page cache, DMA
+- [ ] G2 `src/sync`, `src/sched` - locks, wait queues, the scheduler, clocks and timers
+- [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
+- [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
+- [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
+- [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
+- [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
+- [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
+- [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
+- [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
+- [ ] G11 the apps and programs in `user/programs`
+- [ ] G12 `tools`, `tests`, the build: warnings, sanitizers, fuzzers, test coverage
+
 ### The toolkit (TK0-TK10)
 
 Kovalen's one toolkit for every app, designed in docs/TOOLKIT.md
@@ -1898,6 +1934,9 @@ is the start of it. Until then the rule in the K12 row applies.
 ## 5. Security
 
 ### Who we defend against (the threat model)
+
+The planned human-AI environment (docs/AI.md, planning only) adds AI agents
+as a new kind of untrusted program; its stages 1-3 extend this model.
 
 In order of importance for one person's laptop:
 

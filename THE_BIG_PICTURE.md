@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: 11 December 2026. Done: Foundation 2 (services out of the kernel), Stage F (ext4, encrypted homes - both checked on the Legion), keeping files on the boot stick (K171), power step K: ACPICA, the battery, AC, lid and power button (checked on the Legion), idle states, Speed Shift and power profiles, tickless idle (in QEMU, the Legion pending), the real backlight (K198, checked on the Legion); fonts as files; musl; video playback on FFmpeg and dav1d; apps outside the system (Kovalen-apps: the Video Player, the Tiny C Compiler and ten games, each a `.kapp` with its own self-test). Next, in the order agreed with the owner: **the toolkit, Kovalen UI** (docs/TOOLKIT.md, TK1 first), then Rust programs cross-compiled, `wordcraft-cli`, WordCraft's desktop app.</sub>
+<sub>Last updated: 11 December 2026. Done: Foundation 2 (services out of the kernel), Stage F (ext4, encrypted homes - both checked on the Legion), keeping files on the boot stick (K171), power step K: ACPICA, the battery, AC, lid and power button (checked on the Legion), idle states, Speed Shift and power profiles, tickless idle (in QEMU, the Legion pending), the real backlight (K198, checked on the Legion); fonts as files; musl; video playback on FFmpeg and dav1d; apps outside the system (Kovalen-apps: the Video Player, the Tiny C Compiler and ten games, each a `.kapp` with its own self-test). Next, in the order agreed with the owner: **the gardening pass** (PLAN.md G1-G12), then **the toolkit, Kovalen UI** (docs/TOOLKIT.md, TK1 first), then Rust programs cross-compiled, `wordcraft-cli`, WordCraft's desktop app.</sub>
 
 ---
 
@@ -577,6 +577,8 @@ Desktop:
 > the kernel.
 
 ## O. Applications *(added)*
+
+<sub>Later, planning only: a human-AI environment with AI agents as permission-bound user-space programs (docs/AI.md).</sub>
 
 - Everyday apps.
   <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks, Search, Kondensar (zip, tar, gzip archives). Installed apart from Kovalen-apps: the Video Player, the Tiny C Compiler (`tcc`, C programs compiled on Kovalen itself) and ten original games (Snake, Space Invaders, Tetris, Breakout, Kovi's Quest, Chomp, Lights Out, 2048, Tank Fort, Paddle Rally).</sub>

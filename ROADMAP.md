@@ -1220,7 +1220,12 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        `/dev/zero`, `shm_open`; libc-test 113 of 131 (the rest listed with
        reasons); Lua 5.4.7 built unchanged; benchmarks, a host fuzzer
        (docs/MUSL.md; debts K229-K249)
-3. [ ] **The toolkit, Kovalen UI** - NEXT (docs/TOOLKIT.md, PLAN.md
+3. [ ] **The gardening pass** - NOW (owner, 14 December 2026; PLAN.md
+       "The gardening pass (G0-G12)"): the whole source tree read folder
+       by folder; bugs, unchecked errors, slow paths and unfinished
+       features fixed, each with a test; what is left written down as
+       debt. The foundation everything later builds on
+   [ ] **The toolkit, Kovalen UI** - after the gardening pass (docs/TOOLKIT.md, PLAN.md
        TK0-TK10; TK0 done, TK1 next; before Rust, by the owner's choice): one
        toolkit for every app, declarative, with a plain C interface that
        Lua, Rust and later C# (through NativeAOT) use; the look in one

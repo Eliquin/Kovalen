@@ -1,0 +1,626 @@
+# Kovalen human-AI computing environment
+
+Architecture vision, requirements and development plan. Brought in by the owner on 14 December 2026. **Planning only: this document authorizes no code.** Its stage 0 is recording it here; the later stages wait until the gardening pass and the toolkit are done (PLAN.md).
+
+Document status: Architecture proposal Implementation status: Planning only — no coding authorized by this document Scope: Long-term architectural preparation for native, secure human–AI collaboration in Kovalen Owner: Kovalen project Version: 1.0 Date: 14 December 2026
+
+## 1. Executive summary
+
+Kovalen is intended to become more than a conventional desktop operating system with an AI assistant added on top. Its long-term direction is to provide a secure, dependable computing environment in which humans and AI systems can work together as first-class participants.
+
+The goal is not to give AI unrestricted control of a computer, nor to make the operating system dependent on an AI service. The goal is to provide consistent operating-system services and carefully controlled interfaces through which AI applications and agents can assist users, operate tools, collaborate on work, and use hardware resources under explicit permissions.
+
+This document records the vision, design principles, requirements, architectural boundaries, dependencies, risks, and a staged roadmap. It is a planning document, not an instruction to begin implementation.
+
+Core principle:
+
+> Design the foundations now so that human–AI collaboration can be implemented later without compromising Kovalen's security, reliability, performance, or independence.
+
+## 2. Vision and product position
+
+### 2.1 Vision
+
+Kovalen will provide a shared computing environment for people and AI systems. Humans remain the owners and decision-makers for their devices and data. AI systems can become capable collaborators, but only within clear, inspectable and revocable boundaries.
+
+The system should support different models, providers and locally hosted AI systems. It should not be tied to one company, model format, cloud service or assistant.
+
+### 2.2 What this is — and is not
+
+Kovalen aims to be:
+
+- An operating system with deliberate support for AI workloads and agents.
+- A platform where applications can expose useful, permission-controlled capabilities to AI.
+- A system where users can understand what an AI process can access and what it has done.
+- A platform that can support local, remote, hybrid and offline AI operation.
+- A conventional, useful operating system even when AI is unavailable.
+
+Kovalen is not intended to be:
+
+- An operating system that requires an AI service to boot or function.
+- A system that gives an AI unrestricted administrator or kernel access.
+- A platform locked to one model vendor or cloud provider.
+- A design that assumes current AI systems are conscious, sentient or have human-like needs.
+- A reason to weaken existing process isolation, user consent or data protection.
+
+### 2.3 Target users
+
+The design should accommodate:
+
+- Individuals using AI as a personal assistant or collaborator.
+- Developers using AI tools inside their development environment.
+- Applications that use AI for specific, bounded tasks.
+- Organizations that require policy, auditability and controlled deployment.
+- Users who prefer local models, offline operation or no AI integration at all.
+
+## 3. Foundational design principles
+
+**P1** Human control and user sovereignty The user owns the device, controls permissions, and can inspect, pause, disable or remove AI services. High-impact actions require appropriate user authorization.
+
+**P2** Least privilege AI processes receive only the permissions required for a specific task. No implicit administrator access. Permissions are scoped, time-limited where appropriate, and revocable.
+
+**P3** Isolation by default AI agents, models, tools and third-party integrations run outside the kernel in isolated processes or sandboxes. A compromised agent must not automatically compromise the OS or unrelated user data.
+
+**P4** Model and provider neutrality The OS defines stable interfaces and capability contracts, not dependence on a particular model, vendor, API or inference engine.
+
+**P5** Offline-first resilience Core OS functions remain available without a network connection or AI model. Local AI should be possible, but not mandatory.
+
+**P6** Transparency and auditability Users can discover which AI service is active, which model/provider it uses, what permissions it holds, what resources it consumes, and what actions it has performed.
+
+**P7** Explicit data boundaries Context, memory, files, credentials and application data have defined owners and access rules. Data is not silently copied into persistent AI memory or sent to remote services.
+
+**P8** Predictable resource management AI workloads must respect CPU, memory, GPU/NPU, storage, network, thermal and battery limits. They must not starve interactive or critical system workloads.
+
+**P9** Application interoperability Applications may expose capabilities through documented interfaces. AI integration must not require every application to implement a different proprietary agent protocol.
+
+**P10** Reliability before autonomy The system should progress from read-only assistance to bounded actions and only then to more autonomous workflows. More autonomy requires stronger safeguards and testing.
+
+**P11** Accessibility and human usability AI features should improve accessibility and usability without becoming mandatory or obstructing users who prefer direct control.
+
+**P12** Secure failure If an AI process crashes, hangs, loses network access, produces invalid output or exceeds a resource limit, the OS must remain stable and the user must retain control.
+
+## 4. Architectural overview
+
+The proposed architecture has several logical layers. These are conceptual boundaries, not a final implementation design.
+
+### 4.1 Kovalen kernel and core OS
+
+Responsibilities:
+
+- CPU scheduling and process lifecycle.
+- Virtual and physical memory management.
+- Process isolation and privilege boundaries.
+- IPC and synchronization primitives.
+- Filesystems, storage and device management.
+- Networking and security enforcement.
+- Timers, power management and resource accounting.
+
+The kernel should remain general-purpose. It should not contain model-specific logic, agent planning logic, prompt processing or application-level AI policy.
+
+Potential future requirements:
+
+- Reliable per-process resource accounting and limits.
+- Strong process identity and capability-based access where practical.
+- Secure IPC with peer identity and access checks.
+- Support for sandboxing and resource groups.
+- Well-defined device interfaces for accelerators.
+- Auditable permission enforcement.
+
+### 4.2 Shared OS service layer
+
+This layer provides common services to human applications and AI applications:
+
+- Process and service management.
+- IPC and message transport.
+- Filesystem and document access.
+- Credential and secret management.
+- Permission and consent services.
+- Notifications and user-presence interaction.
+- Networking and remote-service access.
+- Resource monitoring and scheduling controls.
+- Logging and audit events.
+
+AI must use these services rather than bypassing them.
+
+### 4.3 AI runtime and orchestration layer
+
+A future user-space service responsible for managing AI workloads and agent execution.
+
+Possible responsibilities:
+
+- Discover and manage installed AI runtimes.
+- Load or connect to models through provider adapters.
+- Start, stop, pause and supervise agents.
+- Provide task-scoped identity and permissions.
+- Broker access to approved tools.
+- Enforce execution timeouts and resource limits.
+- Track task state and report actions.
+- Support local, remote and hybrid inference.
+- Expose stable APIs to applications.
+
+This service must not be a single point of failure for the OS. If it stops, ordinary applications and core system functions continue working.
+
+### 4.4 Model and inference adapters
+
+Adapters isolate the rest of Kovalen from model-specific interfaces.
+
+Requirements:
+
+- Support multiple local inference engines over time.
+- Support remote providers through explicit user configuration.
+- Normalize basic request, response, cancellation and error handling.
+- Expose model capabilities and limitations without assuming all models support the same features.
+- Keep provider credentials in the OS credential service, not in application configuration files or agent prompts.
+- Make provider replacement possible without rewriting applications.
+
+Model execution and agent orchestration are separate concerns. A model produces outputs; an agent runtime decides whether and how to use tools under policy.
+
+### 4.5 Agent and tool execution environment
+
+Agents should execute in restricted user-space environments.
+
+A tool is a named capability with a documented input/output contract and permission requirement. Examples may include:
+
+- Search approved files.
+- Read a selected document.
+- Create or edit a document in an approved location.
+- Query system status.
+- Build or test a project.
+- Interact with an application through its published API.
+
+Tool execution must be mediated by the OS or a trusted broker. An agent should not gain broad filesystem, network or process access merely because one tool needs a narrow capability.
+
+### 4.6 Human interface and applications
+
+The desktop and applications remain usable without AI.
+
+Possible future user-facing features:
+
+- A clear AI activity and permission center.
+- Task approvals and confirmation prompts.
+- Visible indication when an AI is reading, editing, transmitting or executing something.
+- Shared workspaces for a person and an agent.
+- Application-specific AI capabilities.
+- A history of actions and changes, with undo or rollback where feasible.
+- Controls to pause, cancel or terminate an agent.
+
+The interface must distinguish suggestions from completed actions.
+
+## 5. Functional requirements
+
+The following are proposed requirements. They are not all immediate implementation tasks.
+
+**FR-01** AI service lifecycle The OS must eventually support starting, stopping, restarting, monitoring and updating AI services independently of the kernel.
+
+**FR-02** Multiple runtimes and providers The architecture must allow multiple model runtimes and providers to coexist.
+
+**FR-03** Local and remote execution The platform should support local inference, remote inference and hybrid workflows, subject to hardware capability and user policy.
+
+**FR-04** Agent identity Every agent process must have a distinct, verifiable identity, separate from the human user’s identity and from other agents.
+
+**FR-05** Scoped permissions An agent must receive explicit, limited permissions for files, applications, tools, network destinations and system operations.
+
+**FR-06** Consent and approvals The OS must support approval requirements for sensitive or consequential operations. Policies may allow low-risk actions to proceed without repeated prompts.
+
+**FR-07** Tool registry Applications and system services should be able to publish discoverable, versioned capabilities with clear permission requirements.
+
+**FR-08** Task management Users should be able to inspect active tasks, progress, resource use, pending approvals and recent actions.
+
+**FR-09** Cancellation Users and supervising services must be able to cancel tasks. Cancellation behavior and cleanup guarantees must be documented.
+
+**FR-10** Context access Agents may access context only through approved services and scopes. Context sources and freshness should be identifiable.
+
+**FR-11** Persistent memory controls If persistent agent memory is provided, users must be able to inspect, correct, export and delete it. Retention and synchronization policies must be explicit.
+
+**FR-12** Audit history Security-relevant actions and tool use must generate structured audit records, subject to privacy and storage policies.
+
+**FR-13** Resource controls Administrators and users must be able to constrain AI workloads by CPU, memory, accelerator use, storage, network and execution time where supported.
+
+**FR-14** Application integration Applications should be able to expose selected operations through documented APIs without granting agents unrestricted access to their internal state.
+
+**FR-15** Degraded operation AI service failure must not prevent login, desktop use, file access, system recovery or ordinary application execution.
+
+**FR-16** Updates and trust AI runtimes, tools and integrations must have authenticated update and installation paths, integrity checks and rollback/recovery plans.
+
+**FR-17** Accessibility The platform should allow AI services to assist with accessibility workflows under user control.
+
+**FR-18** Explainable action records For every tool-mediated action, the system should record the requesting agent, the capability invoked, the target, the result and whether user approval was required or obtained.
+
+## 6. Security, privacy and trust model
+
+Security must be designed before agent autonomy is introduced.
+
+### 6.1 Trust boundaries
+
+At minimum, distinguish:
+
+- Kernel and trusted core OS.
+- Privileged system services.
+- Human user processes.
+- AI runtime and orchestration services.
+- Individual AI agents.
+- Third-party tools and plugins.
+- Local models and inference engines.
+- Remote model providers and external services.
+
+Do not assume that a model’s output is trustworthy. Treat model output, retrieved content, documents, web pages and tool results as untrusted input unless independently validated.
+
+### 6.2 Permission model
+
+A future permission system should support:
+
+- Identity-bound permissions.
+- Per-resource and per-operation scopes.
+- Read versus write distinctions.
+- Explicit network access policies.
+- Expiring or task-scoped grants.
+- User-visible approval and revocation.
+- Deny-by-default behavior for sensitive capabilities.
+
+Avoid broad permissions such as “full computer access” as the default. If such a mode is ever offered, it must be clearly identified as high risk and require deliberate user action.
+
+### 6.3 Prompt injection and malicious content
+
+Documents, web pages, emails, source code and tool outputs can contain instructions intended to manipulate an agent. The architecture must not treat retrieved content as trusted policy.
+
+Mitigations should include:
+
+- Separation of system policy from untrusted content.
+- Tool-level authorization independent of model instructions.
+- Confirmation for sensitive actions.
+- Output validation and argument checking.
+- Restricted execution environments.
+- Audit trails and incident investigation support.
+
+### 6.4 Secrets and credentials
+
+Credentials must be stored in a dedicated secure service. Agents should receive narrowly scoped, short-lived access where possible. Secrets must not be inserted into prompts or ordinary logs unnecessarily.
+
+### 6.5 Privacy and data retention
+
+For every data category, define:
+
+- Where it is stored.
+- Who owns it.
+- Which processes can access it.
+- Whether it can leave the device.
+- How long it is retained.
+- How it can be inspected, exported and deleted.
+
+Remote inference must be visible and governed by user or administrator policy.
+
+## 7. Resource management and hardware
+
+AI workloads can be resource-intensive and can affect battery life, thermal behavior and responsiveness. They must be managed as ordinary but potentially high-cost workloads.
+
+Requirements and design considerations:
+
+- Account CPU time, memory, storage, network and accelerator usage per process or task.
+- Support priorities that protect interactive desktop responsiveness.
+- Provide cancellation and limits for runaway tasks.
+- Avoid unbounded background inference.
+- Respect battery saver, thermal limits and power profiles.
+- Support graceful fallback when an accelerator is unavailable.
+- Do not require a GPU or NPU for basic AI integration.
+- Keep hardware-specific acceleration behind stable interfaces.
+
+Hardware support should be capability-based. The runtime should discover what a device can actually do rather than assume that a model or accelerator is present.
+
+Potential accelerator targets may include CPUs, GPUs and NPUs, but no particular vendor or device should be mandatory.
+
+## 8. Reliability and recovery
+
+The AI environment must be optional to the core OS and recoverable independently.
+
+Requirements:
+
+- AI services must be restartable without rebooting the OS.
+- A failed agent must not corrupt another agent’s state.
+- Tasks should have timeouts, cancellation and cleanup behavior.
+- Long-running operations should persist enough task state to report interruption safely.
+- Updates should support rollback.
+- Corrupt or incompatible models should fail without destabilizing the system.
+- Recovery mode must remain usable without AI services.
+- The system must not block shutdown indefinitely waiting for an agent.
+
+No AI component should be placed on a critical boot or login path unless a future, separately justified design proves it is necessary. The default design is that AI starts after the core system is operational.
+
+## 9. Performance and user experience
+
+The AI layer must not make Kovalen feel slower or less predictable.
+
+Design targets to define during implementation:
+
+- No mandatory AI startup delay during boot or login.
+- Bounded resource consumption for background agents.
+- Responsive cancellation and pause controls.
+- Clear feedback for long-running tasks.
+- No hidden network transfers.
+- No unexplained background inference.
+- AI services must yield to critical OS and interactive workloads.
+- Users must be able to disable AI services without losing normal OS functionality.
+
+Performance targets should be measured on a defined hardware test matrix. Do not invent universal thresholds before representative hardware and workloads are known.
+
+## 10. Development roadmap
+
+This roadmap deliberately separates architectural preparation from implementation. It does not authorize immediate coding.
+
+### Stage 0 - Record the vision and constraints
+
+Status: Planning document.
+
+Deliverables:
+
+- This architecture vision and requirements document.
+- Agreement that AI is a planned first-class user-space workload.
+- Agreement that the OS remains useful without AI.
+- Agreement that security, privacy and user control are non-negotiable.
+
+Exit criteria:
+
+- The project owner approves or revises the principles.
+- Conflicts with existing Kovalen design decisions are recorded.
+
+### Stage 1 - Architecture impact assessment
+
+Timing: When the core OS architecture is sufficiently stable for review.
+
+Review existing and planned:
+
+- Process and thread model.
+- User/kernel privilege separation.
+- IPC.
+- Filesystem permissions.
+- Service lifecycle.
+- Networking.
+- Credential handling.
+- Logging and auditing.
+- Resource accounting and scheduling.
+- Driver and accelerator interfaces.
+
+Deliverable: An architecture gap analysis identifying which existing interfaces already satisfy future needs, which need extension, and which should remain unchanged.
+
+Exit criteria: Every proposed AI requirement has an identified OS dependency or an explicit decision to defer it.
+
+### Stage 2 - Define stable OS contracts
+
+Timing: After the gap analysis, before implementing an AI runtime.
+
+Specify:
+
+- Process identity and capability contracts.
+- Secure IPC contracts.
+- Service lifecycle contracts.
+- Resource limit and accounting interfaces.
+- Filesystem and document access contracts.
+- Credential service contract.
+- Audit event format.
+- Application capability publication format.
+
+Deliverable: Versioned interface specifications and security review.
+
+Exit criteria: The contracts are sufficiently precise to support independent implementations and testing.
+
+### Stage 3 - Security and threat model
+
+Timing: Before enabling agents to execute tools.
+
+Specify:
+
+- Trust boundaries.
+- Agent identity.
+- Permission grants and revocation.
+- Approval policies.
+- Sandboxing.
+- Prompt-injection threat handling.
+- Secrets handling.
+- Audit and incident response.
+- Update and rollback trust.
+
+Deliverable: Threat model, abuse cases, permission matrix and security test plan.
+
+Exit criteria: High-risk operations have enforceable controls that do not depend solely on model cooperation.
+
+### Stage 4 - AI runtime design
+
+Timing: After the OS contracts and security model are approved.
+
+Design:
+
+- Runtime service architecture.
+- Model adapter interface.
+- Agent lifecycle.
+- Task state and cancellation.
+- Tool registry and broker.
+- Local and remote inference.
+- Context access.
+- Resource accounting.
+- Failure handling.
+
+Deliverable: Detailed user-space runtime specification.
+
+Exit criteria: The design supports multiple providers and agents without requiring kernel modifications for ordinary model or tool changes.
+
+### Stage 5 - Minimal controlled prototype
+
+Timing: Only when core Kovalen priorities permit.
+
+Suggested initial scope:
+
+- One user-space AI runtime.
+- One local or remote model adapter.
+- One restricted agent.
+- One read-only tool.
+- Explicit permission grant.
+- Visible activity and audit record.
+- Reliable cancellation.
+- No automatic destructive actions.
+
+Exit criteria: The prototype works without destabilizing the OS, respects permissions and can be disabled completely.
+
+### Stage 6 - Bounded actions and application integration
+
+Add, incrementally:
+
+- Read-only application capabilities.
+- User-approved document creation and editing.
+- Reversible file operations.
+- Developer-tool integration.
+- Task history and recovery.
+- More than one agent with separate identities.
+
+Each capability must have its own tests and permission definition.
+
+### Stage 7 - Mature human–AI environment
+
+Only after earlier stages are stable:
+
+- Shared workspaces.
+- Multi-agent coordination.
+- Advanced local inference.
+- Optional remote/hybrid workflows.
+- Fine-grained resource scheduling.
+- Organization policies.
+- Expanded application ecosystem.
+
+This stage is intentionally open-ended. It should be driven by real user needs and validated technology, not by assumptions about future AI capabilities.
+
+## 11. Dependencies on the existing Kovalen project
+
+The AI environment depends on a mature OS foundation. It should not distract from current kernel and platform priorities.
+
+Important dependencies include:
+
+- Reliable process and thread management.
+- Stable user-mode execution.
+- Memory isolation and robust virtual memory.
+- Secure IPC.
+- Filesystem correctness and permission enforcement.
+- Networking and credential protection.
+- Service supervision and recovery.
+- Scheduling and resource accounting.
+- Stable device and accelerator interfaces.
+- Logging, diagnostics and system update mechanisms.
+
+Not every AI feature requires every dependency to be complete. However, any feature must be limited to the guarantees that the current OS can actually provide.
+
+The AI runtime should initially be a normal user-space service. Avoid adding AI-specific complexity to the kernel unless a demonstrated OS-level requirement cannot be satisfied through existing abstractions.
+
+## 12. Non-goals and decisions to defer
+
+The following are explicitly out of scope for the initial architecture work:
+
+- Building an AI model.
+- Training foundation models.
+- Choosing a permanent model vendor.
+- Building a general autonomous agent with unrestricted access.
+- Making AI mandatory for login, desktop or system recovery.
+- Adding speculative kernel AI instructions or model-specific kernel code.
+- Promising support for every GPU, NPU or inference engine.
+- Defining a complete multi-agent economy or social network.
+- Implementing all proposed features immediately.
+
+Decisions to defer until evidence exists:
+
+- Exact model formats and inference engines.
+- Exact agent communication protocol.
+- Whether context storage is centralized or divided among services.
+- Exact sandbox technology.
+- Exact accelerator abstraction.
+- Exact user-interface design.
+- Exact resource quotas and performance targets.
+
+These decisions should be made against real Kovalen capabilities, security testing and representative hardware.
+
+## 13. Risks and mitigations
+
+Risk: AI scope distracts from core OS completion. Mitigation: Keep this document as an architectural constraint and defer implementation until dependencies are ready.
+
+Risk: A privileged AI service becomes a security vulnerability. Mitigation: Keep agents in user space, isolate them, minimize privileges and mediate tools.
+
+Risk: Model output is incorrect or manipulated. Mitigation: Treat model output as untrusted; validate tool arguments and enforce authorization outside the model.
+
+Risk: AI consumes excessive battery or system resources. Mitigation: Add per-process accounting, limits, priorities, cancellation and power-aware scheduling.
+
+Risk: Vendor lock-in. Mitigation: Use stable provider-neutral interfaces and replaceable adapters.
+
+Risk: Persistent context exposes private information. Mitigation: Explicit ownership, visibility, retention controls, scoped access and deletion.
+
+Risk: AI service failure affects the OS. Mitigation: Keep AI off critical boot paths and ensure independent service recovery.
+
+Risk: Architecture is overdesigned for capabilities that do not materialize. Mitigation: Define interfaces around demonstrated OS needs, keep optional features modular, and review assumptions periodically.
+
+## 14. Acceptance principles for future implementation
+
+A future AI feature should not be accepted merely because a demonstration works.
+
+At minimum, each feature should have:
+
+- A written purpose and scope.
+- Defined user and system permissions.
+- A threat and failure analysis.
+- Explicit resource limits or accounting.
+- Unit and integration tests.
+- Negative tests for unauthorized operations.
+- Cancellation and recovery tests.
+- Performance measurements on representative hardware.
+- User-visible status and action history where appropriate.
+- Documentation of limitations and known issues.
+
+A feature must not be described as secure, supported or production-ready without evidence appropriate to that claim.
+
+## 15. Open architecture questions
+
+These questions should be answered during the relevant roadmap stages, not prematurely:
+
+1. What process identity model can safely distinguish users, services and individual agents?
+
+2. Should permissions be represented as capabilities, policy rules, or a combination?
+
+3. How can an application publish tools without exposing dangerous internal operations?
+
+4. How should the OS represent approval for actions that span multiple applications?
+
+5. What is the safest way to provide an agent with temporary access to selected files?
+
+6. How should context be partitioned between user-owned data, application data and agent-specific memory?
+
+7. How can remote inference be made transparent and policy-controlled?
+
+8. How should agent tasks survive service restarts without repeating non-idempotent actions?
+
+9. How should resource scheduling balance interactive responsiveness against long-running inference?
+
+10. What minimum hardware and OS capabilities are required for a useful local AI runtime?
+
+## 16. Project governance and document maintenance
+
+This document should evolve as Kovalen evolves.
+
+Recommended rules:
+
+- Keep this document in the Kovalen architecture documentation when the repository documentation structure is ready.
+- Record major architectural decisions separately as Architecture Decision Records (ADRs).
+- Each ADR should state the problem, options considered, decision, consequences and date.
+- Revisit assumptions when the process model, security model, IPC or resource management changes.
+- Do not silently turn a future requirement into an immediate coding task.
+- Mark requirements as Proposed, Accepted, Implemented, Tested or Deferred.
+- Record evidence for implementation and testing status.
+
+Suggested requirement status meanings: Proposed: Identified but not approved. Accepted: Approved as a design requirement. Implemented: Code exists. Tested: Defined tests passed. Validated: Tested in the intended environment with documented evidence. Deferred: Deliberately postponed.
+
+## 17. Final direction
+
+Kovalen should be built as a dependable operating system first, with architecture that deliberately leaves room for secure and capable human–AI collaboration.
+
+The human remains in control. AI systems receive useful capabilities, not unlimited authority. Both use common OS services, but their identities, permissions and responsibilities remain clear.
+
+The platform should be open to different models and implementations, resilient without AI, respectful of privacy, efficient with hardware and transparent about actions.
+
+The immediate task is not to build the AI environment. It is to preserve the architectural options and identify the dependencies so that future implementation is natural rather than a collection of patches.
+
+Long-term principle:
+
+> Build an operating system where humans and AI can work together through a common, secure and reliable platform — without making either one dependent on blind trust in the other.
+
+END OF DOCUMENT
