@@ -413,8 +413,11 @@ reason above it. It opens when:
   service or no session service that will start - no file with that
   role, its file refused, or turned off with `service.<name>=off`
   (`initk_core_missing`; `initk --test` folders are not checked). A
-  release stick also lists `accountk.conf` and `sessionk.conf` among the
-  files it can't boot without (`boot_policy_required`).
+  release stick also lists `accountk.conf`, `securityk.conf` and
+  `sessionk.conf` among the files it can't boot without
+  (`boot_policy_required`), and the build refuses to make a stick that
+  lacks any of them, or any `res/services/*.conf` of the tree
+  (`tools/secureboot/check_required.sh`).
 
 The kernel takes the screen and the keyboard back from the program that
 had them, so a hung desktop can't hide it. Process 1 keeps running and

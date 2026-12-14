@@ -230,6 +230,9 @@ static void log_bootloader(void)
     if (boot->memory_dropped > 0)
         klog_warn("%lu memory map entries ignored (more than %d)", boot->memory_dropped,
                   BOOT_MAX_MEMORY_REGIONS);
+    if (boot->memory_invalid > 0)
+        klog_warn("%lu memory map entries with no length or past the physical address space: "
+                  "dropped or cut short", boot->memory_invalid);
 }
 
 static void log_screen(void)
@@ -364,8 +367,8 @@ static void log_programs(void)
     if (defaults > 0)
         klog_ok("%lu file(s) of default settings, in /res/defaults", (uint64_t)defaults);
     if (boot_info()->modules_dropped > 0)
-        klog_warn("%lu boot module(s) ignored (more than %d, or a name or folder too long)",
-                  boot_info()->modules_dropped, BOOT_MAX_MODULES);
+        klog_warn("%lu boot file(s) ignored; the first: %s", boot_info()->modules_dropped,
+                  boot_info()->modules_drop_reason);
 }
 
 /*
@@ -1015,6 +1018,9 @@ void kmain(void)
     if (boot->efi_map_problem[0] != '\0')
         klog_warn("UEFI memory map: %s; Secure Boot will show as unknown",
                   boot->efi_map_problem);
+    if (boot->efi_runtime_invalid > 0)
+        klog_warn("UEFI memory map: %lu runtime region(s) left out, the first: %s",
+                  boot->efi_runtime_invalid, boot->efi_runtime_invalid_first);
 
     /*
      * 6. Our own stack. Limine's stack is in memory we want to reclaim, so

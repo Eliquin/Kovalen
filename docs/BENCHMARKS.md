@@ -86,3 +86,7 @@ page allocator and the heap afterwards, as the test runner does.
 | `mm.vmm` | | kernel blocks of 1 and 16 pages (with their TLB shootdown), a user page mapped and unmapped, a lookup, an address space made and destroyed |
 | `mm.dma` | | a coherent buffer of 4 and 64 KiB |
 | `mm.parallel` | | the heap, the page allocator and kernel blocks from 1, 2 and 4 threads |
+| `boot.stages` | `src/boot/boot_bench.c` | each boot stage's length on this boot (us, from the stage records) and the kernel's whole part (ms): values, for the record |
+| `boot.hash` | | BLAKE2B over 1 MiB and 4 KiB (the verified boot's real cost) |
+| `boot.verify` | | the whole check of the loaded files run again (`verified_boot_recheck`, latency of 5 runs); the list of hashes read, sorted and bound; one lookup |
+| `boot.modules` | | `boot_module_add` for a short and a deep path (its checks included) |

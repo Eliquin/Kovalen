@@ -34,6 +34,14 @@ const struct verified_boot_status *verified_boot_status(void)
 #define LIST_CAPACITY 1024
 static struct boot_list_entry list_table[LIST_CAPACITY];
 
+/* Each module's path is rebuilt as "/boot/<folder>/<name>" into
+ * BOOT_PATH_MAX + 1 bytes below (and in the recheck): the longest folder
+ * and name boot_info keeps must fit whole, or a file would be looked up -
+ * and judged - under a path cut short. 6 + 47 + 1 + 63 = 117. */
+_Static_assert(sizeof "/boot/" - 1 + (BOOT_MODULE_FOLDER_MAX - 1) + 1 + (BOOT_MODULE_NAME_MAX - 1)
+                   <= BOOT_PATH_MAX,
+               "a module's full path would not fit BOOT_PATH_MAX");
+
 /* The files to judge: the kernel's own, then every module but the list. */
 static struct boot_file files[BOOT_MAX_MODULES + 1];
 static char file_paths[BOOT_MAX_MODULES + 1][BOOT_PATH_MAX + 1];

@@ -16,6 +16,8 @@
 #include "lib/blake2b.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
+#include "mm/kheap.h"
+#include "mm/pmm.h"
 #include "test/ktest.h"
 
 KTEST(verified_boot_this_boot)
@@ -84,6 +86,14 @@ KTEST(efi_call_thunk_and_recovery)
     KCHECK(!efi_call_active);
 }
 
+/* One runtime region of device registers (as the Legion's are), mapped. */
+static size_t map_one(uint64_t physical, uint64_t pages, uint64_t probe, uint64_t *entry)
+{
+    struct boot_efi_region r = { .physical = physical, .pages = pages, .type = 11,
+                                 .attribute = 1ull << 63 };
+    return efi_vars_test_map(&r, 1, false, probe, entry);
+}
+
 KTEST(efi_firmware_memory_is_mapped_in_large_pages)
 {
     /* The Legion 5's firmware lists hundreds of MiB of runtime memory
@@ -93,23 +103,23 @@ KTEST(efi_firmware_memory_is_mapped_in_large_pages)
     uint64_t entry;
     uint64_t start = 0xC0000000ull - 0x3000;            /* 3 pages before 3 GiB */
     uint64_t pages = (512ull << 20) / 4096 + 3 + 5;     /* 512 MiB, 3 and 5 extra */
-    size_t tables = efi_vars_test_map(start, pages, 0xC0000000ull + (100ull << 20), &entry);
+    size_t tables = map_one(start, pages, 0xC0000000ull + (100ull << 20), &entry);
     KCHECK(tables > 0 && tables <= 8);
     KCHECK(entry & PTE_HUGE);
     KCHECK_EQ(entry & PTE_ADDRESS_MASK & ~(uint64_t)0x1FFFFF, 0xC0000000ull + (100ull << 20));
     /* The ends: small pages, at their own addresses. */
-    efi_vars_test_map(start, pages, start + 0x1000, &entry);
+    map_one(start, pages, start + 0x1000, &entry);
     KCHECK(!(entry & PTE_HUGE));
     KCHECK_EQ(entry & PTE_ADDRESS_MASK, start + 0x1000);
     uint64_t last = start + (pages - 1) * 4096;
-    efi_vars_test_map(start, pages, last, &entry);
+    map_one(start, pages, last, &entry);
     KCHECK(!(entry & PTE_HUGE));
     KCHECK_EQ(entry & PTE_ADDRESS_MASK, last);
     /* Just past the end: not mapped. */
-    efi_vars_test_map(start, pages, last + 4096, &entry);
+    map_one(start, pages, last + 4096, &entry);
     KCHECK_EQ(entry, 0);
     /* 4 GiB of device memory: still a handful of tables. */
-    tables = efi_vars_test_map(0x100000000ull, (4ull << 30) / 4096, 0x100000000ull, &entry);
+    tables = map_one(0x100000000ull, (4ull << 30) / 4096, 0x100000000ull, &entry);
     KCHECK(tables > 0 && tables <= 8);
 }
 
@@ -157,4 +167,174 @@ KTEST(secure_boot_unknown_never_counts_as_checked)
         sb.state = (enum secure_boot_state)s;
         KCHECK_EQ(verified_boot_signed_chain(&sb), s == SECURE_BOOT_ON);
     }
+}
+
+/* ------------------------------------------- the firmware's regions -- */
+
+#define EFI_TYPE_RESERVED  0u
+#define EFI_TYPE_RT_CODE   5u
+#define EFI_TYPE_RT_DATA   6u
+#define EFI_TYPE_MMIO      11u
+#define EFI_ATTR_RUNTIME   (1ull << 63)
+#define EFI_ATTR_UC        1ull
+
+/* Runtime data and device registers are mapped not executable (when the
+ * CPU has NX); runtime code, and types whose use isn't known, stay
+ * executable; uncached where the firmware says so. */
+KTEST(efi_runtime_data_and_devices_are_mapped_not_executable)
+{
+    struct boot_efi_region code = { 0x1000, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_CODE };
+    struct boot_efi_region data = { 0x2000, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA };
+    struct boot_efi_region mmio = { 0x3000, 1, EFI_ATTR_RUNTIME | EFI_ATTR_UC, EFI_TYPE_MMIO };
+    struct boot_efi_region other = { 0x4000, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RESERVED };
+    struct boot_efi_region code_uc = { 0x5000, 1, EFI_ATTR_RUNTIME | EFI_ATTR_UC,
+                                       EFI_TYPE_RT_CODE };
+    KCHECK(!(efi_vars_region_flags(&code, true) & PTE_NX));
+    KCHECK(efi_vars_region_flags(&data, true) & PTE_NX);
+    KCHECK(efi_vars_region_flags(&mmio, true) & PTE_NX);
+    KCHECK(efi_vars_region_flags(&mmio, true) & PTE_PCD);
+    KCHECK(!(efi_vars_region_flags(&other, true) & PTE_NX));
+    KCHECK(!(efi_vars_region_flags(&code_uc, true) & PTE_NX));
+    KCHECK(efi_vars_region_flags(&code_uc, true) & PTE_PCD);
+    /* Without NX in the CPU the bit is never set (it would be reserved). */
+    KCHECK(!(efi_vars_region_flags(&data, false) & PTE_NX));
+    KCHECK(!(efi_vars_region_flags(&mmio, false) & PTE_NX));
+    /* Every region stays present and writable (firmware writes its own). */
+    KCHECK(efi_vars_region_flags(&code, true) & PTE_WRITABLE);
+    KCHECK(efi_vars_region_flags(&data, true) & PTE_PRESENT);
+
+    /* Mapped: the leaf entries carry it, 4 KiB and 2 MiB alike. */
+    uint64_t entry;
+    KCHECK(efi_vars_test_map(&data, 1, true, 0x2000, &entry) > 0);
+    KCHECK((entry & PTE_NX) && (entry & PTE_PRESENT));
+    KCHECK(efi_vars_test_map(&code, 1, true, 0x1000, &entry) > 0);
+    KCHECK(!(entry & PTE_NX) && (entry & PTE_PRESENT));
+    struct boot_efi_region big = { 0x40000000ull, 1024, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA };
+    KCHECK(efi_vars_test_map(&big, 1, true, 0x40000000ull + 0x200000, &entry) > 0);
+    KCHECK((entry & PTE_HUGE) && (entry & PTE_NX));
+}
+
+/* Two regions the firmware reports overlapping: a page both cover stays
+ * executable if either is code - whichever comes first - so the firmware's
+ * code never faults for a data region listed over it. */
+KTEST(efi_overlapping_regions_keep_code_executable)
+{
+    uint64_t entry;
+    struct boot_efi_region pairs[2][2] = {
+        { { 0x10000, 4, EFI_ATTR_RUNTIME, EFI_TYPE_RT_CODE },
+          { 0x12000, 4, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA } },
+        { { 0x12000, 4, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+          { 0x10000, 4, EFI_ATTR_RUNTIME, EFI_TYPE_RT_CODE } },
+    };
+    for (int k = 0; k < 2; k++) {
+        KCHECK(efi_vars_test_map(pairs[k], 2, true, 0x13000, &entry) > 0);   /* shared */
+        KCHECK((entry & PTE_PRESENT) && !(entry & PTE_NX));
+        KCHECK(efi_vars_test_map(pairs[k], 2, true, 0x15000, &entry) > 0);   /* data only */
+        KCHECK((entry & PTE_PRESENT) && (entry & PTE_NX));
+    }
+    /* A 2 MiB data page with a code page listed inside it. */
+    struct boot_efi_region huge[2] = {
+        { 0x40000000ull, 512, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { 0x40001000ull, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_CODE },
+    };
+    KCHECK(efi_vars_test_map(huge, 2, true, 0x40001000ull, &entry) > 0);
+    KCHECK((entry & PTE_HUGE) && !(entry & PTE_NX));
+}
+
+/* A made-up boot: UEFI, the given regions (as boot_info would hold
+ * them), the system table at `system_table`. */
+static struct boot_info *fake_boot(const struct boot_efi_region *regions, size_t count,
+                                   uint64_t system_table)
+{
+    struct boot_info *b = kzalloc(sizeof *b);
+    if (b == NULL)
+        return NULL;
+    b->firmware = BOOT_FIRMWARE_UEFI64;
+    b->efi_system_table_physical = system_table;
+    for (size_t i = 0; i < count && i < BOOT_MAX_EFI_RUNTIME; i++)
+        b->efi_runtime[b->efi_runtime_count++] = regions[i];
+    return b;
+}
+
+/* A damaged map never crashes and never calls the firmware: the answer is
+ * "unknown", with why. The regions here bypass boot_info's own checks
+ * (as if they had been changed after it), so efi_vars.c's are tried. */
+KTEST(efi_secure_boot_with_a_damaged_map_is_unknown)
+{
+    struct efi_secure_boot sb;
+    phys_addr_t page = pmm_alloc_page_zeroed();      /* a "system table" of zeros */
+    KCHECK(page != PHYS_NULL);
+    if (page == PHYS_NULL)
+        return;
+
+    /* 1. Pages that overflow: never added up or mapped; the system table
+     *    is then in no usable region. */
+    struct boot_efi_region overflow[3] = {
+        { page, 1ull << 62, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { page, 1ull << 62, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { page, UINT64_MAX / 4096 + 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_CODE },
+    };
+    struct boot_info *b = fake_boot(overflow, 3, page);
+    KCHECK(b != NULL);
+    if (b == NULL) {
+        pmm_free_page(page);
+        return;
+    }
+    KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+    KCHECK(strstr(sb.problem, "outside the firmware's memory") != NULL);
+    KCHECK(!sb.firmware_faulted);
+    kfree(b);
+
+    /* 2. Unaligned, and past the physical address space. */
+    struct boot_efi_region odd[2] = {
+        { page + 8, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { (1ull << 52) - 4096, 2, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+    };
+    b = fake_boot(odd, 2, page + 8);
+    KCHECK(b != NULL);
+    if (b != NULL) {
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+        KCHECK(strstr(sb.problem, "outside the firmware's memory") != NULL);
+        kfree(b);
+    }
+
+    /* 3. Valid regions, but more than can be mapped: refused before any
+     *    table is made (the sum is checked, not wrapped). */
+    struct boot_efi_region large[3] = {
+        { page, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { 1ull << 40, 10ull << 20, EFI_ATTR_RUNTIME, EFI_TYPE_MMIO },     /* 40 GiB */
+        { 1ull << 41, 10ull << 20, EFI_ATTR_RUNTIME, EFI_TYPE_MMIO },     /* 40 GiB */
+    };
+    b = fake_boot(large, 3, page);
+    KCHECK(b != NULL);
+    if (b != NULL) {
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+        KCHECK(strstr(sb.problem, "too large") != NULL);
+        kfree(b);
+    }
+
+    /* 4. A usable map whose system table is not one: mapped, read with
+     *    the temporary tables, refused by its signature - no call. */
+    struct boot_efi_region one[2] = {
+        { page, 1, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },
+        { 0x1000, UINT64_MAX / 2, EFI_ATTR_RUNTIME, EFI_TYPE_RT_DATA },     /* skipped */
+    };
+    b = fake_boot(one, 2, page);
+    KCHECK(b != NULL);
+    if (b != NULL) {
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+        KCHECK(strstr(sb.problem, "signature is wrong") != NULL);
+        KCHECK(!sb.firmware_faulted);
+        /* No regions at all; not UEFI; asked not to. */
+        b->efi_runtime_count = 0;
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+        b->efi_runtime_count = 1;
+        strlcpy(b->cmdline, "quiet efivars=off", sizeof b->cmdline);
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_UNKNOWN);
+        KCHECK(strstr(sb.problem, "efivars=off") != NULL);
+        b->firmware = BOOT_FIRMWARE_BIOS;
+        KCHECK_EQ(efi_vars_test_read(b, &sb), SECURE_BOOT_NOT_UEFI);
+        kfree(b);
+    }
+    pmm_free_page(page);
 }

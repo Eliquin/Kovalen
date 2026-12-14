@@ -318,7 +318,26 @@ was built: the kernel, `initk`, `securityk`, `sessionk`, `login`, the
 desktop, and every service file in `/res/services`. Each must be in the
 list, be loaded and match. Leaving an optional file out is always safe -
 a file left out is never read or run - so the classes only decide whether
-the boot goes on.
+the boot goes on. The build refuses to make a stick that lacks one:
+`tools/secureboot/check_required.sh` reads `boot_policy_required[]` from
+`src/boot/boot_policy.c` (the one list) and checks every stick, before it
+is packed, for each of those files and each `res/services/*.conf` of the
+tree - on the stick, in its list of hashes, loaded by every boot entry
+(the build stops with the files named; `make host-tests` tries it on
+made-up sticks).
+
+The kernel also checks the boot loader's own answers before using them
+(`src/boot/boot_input.c`): a loaded file whose path is not canonical (an
+empty, `.` or `..` part, a control character, a trailing `/`) or whose
+address is outside the direct map or past the 52-bit physical address
+space is refused and counted (`N boot file(s) ignored; the first: ...`);
+memory map entries that wrap or run past it are cut short or dropped;
+UEFI runtime regions that are not page aligned, have no pages or reach
+past it are left out (`UEFI memory map: N runtime region(s) left out`),
+and a map with nothing usable left makes Secure Boot read as unknown.
+While the firmware is asked, its runtime DATA and device-register
+regions are mapped not executable; its runtime CODE regions stay
+writable and executable (PLAN.md K368).
 
 **The list** (`/boot/limine/hashes.b2`) is read strictly: every line is
 `<128 lowercase hex digits>  <path>`, every path is under `/boot/` with no

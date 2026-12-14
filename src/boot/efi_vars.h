@@ -33,7 +33,18 @@ struct efi_secure_boot {
  * yet; it switches page tables for the moment of the call. */
 enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out);
 
-/* Tests: the identity mapping of one firmware region (efi_vars.c). */
-size_t efi_vars_test_map(uint64_t physical, uint64_t pages, uint64_t probe, uint64_t *entry);
+struct boot_efi_region;
+struct boot_info;
+
+/* Tests: the identity mapping of firmware regions (efi_vars.c). */
+size_t efi_vars_test_map(const struct boot_efi_region *regions, size_t count, bool nx,
+                         uint64_t probe, uint64_t *entry);
+/* The page-table flags a runtime region is mapped with for the call
+ * (`nx`: the CPU has no-execute). Public for the tests. */
+uint64_t efi_vars_region_flags(const struct boot_efi_region *r, bool nx);
+/* Tests: efi_read_secure_boot with made-up boot information (a damaged
+ * map, a system table outside it). */
+enum secure_boot_state efi_vars_test_read(const struct boot_info *boot,
+                                          struct efi_secure_boot *out);
 
 #endif

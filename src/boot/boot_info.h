@@ -82,15 +82,52 @@ struct boot_module {
  */
 #define BOOT_MAX_EFI_RUNTIME    64
 
+/* ---- the checks of the bootloader's answers (boot_input.c) ------------
+ * Pure functions: boot_info.c's use, public for the kernel tests and the
+ * host fuzzer (tools/fuzz/boot). */
+
+/* The physical address space: 52 bits is the most x86-64 can address
+ * (Intel SDM vol. 3, 4.1.4: MAXPHYADDR is at most 52). Nothing the
+ * bootloader or the firmware describes may reach past it - and so no
+ * base + length that is kept can overflow. The same as PMM_PHYS_LIMIT. */
+#define BOOT_PHYSICAL_LIMIT (1ull << 52)
+#define BOOT_EFI_PAGE       4096ull     /* UEFI's page, whatever ours is   */
+
+/* NULL if `path` is a canonical file path, else why not: no control
+ * characters (below 0x20, 0x7F), no empty part ("//"), no "." or ".."
+ * part, not ending in '/'. One leading '/' is allowed. */
+const char *boot_module_path_problem(const char *path);
+
 /*
  * Add the bootloader's file `path` ("/boot/bin/hello"), at `physical`,
  * `size` bytes, to modules[*count] (BOOT_MAX_MODULES entries). Returns
- * false, and counts it in *dropped, if the list is full or the name or
- * folder would not fit (a name is never cut short). boot_info.c's use;
- * public for the tests.
+ * false, counts it in *dropped and sets *why (if `why` isn't NULL) if
+ * the list is full, the path is not canonical (boot_module_path_problem)
+ * or the name or folder would not fit (a name is never cut short).
  */
 bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropped,
-                     const char *path, uint64_t physical, uint64_t size);
+                     const char *path, uint64_t physical, uint64_t size, const char **why);
+
+/* A loaded file at direct-map `address`, `size` bytes: its physical
+ * address in *physical and NULL, or why it can't be used (below the
+ * direct map, or reaching past BOOT_PHYSICAL_LIMIT). */
+const char *boot_module_location(uint64_t address, uint64_t size, uint64_t hhdm_offset,
+                                 uint64_t *physical);
+
+/* A memory map entry, checked once when it is copied: */
+enum boot_region_fix {
+    BOOT_REGION_KEPT,           /* as it was                              */
+    BOOT_REGION_CLAMPED,        /* *length cut to end at the physical limit
+                                 * (it ran past it, or past 2^64)          */
+    BOOT_REGION_DROPPED,        /* no length, or it starts past the limit */
+};
+enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length);
+
+/* NULL if a UEFI runtime descriptor (its PhysicalStart and NumberOfPages)
+ * can be mapped, else why not: no pages, not 4 KiB aligned, or reaching
+ * past BOOT_PHYSICAL_LIMIT (so pages * 4096 and physical + length never
+ * overflow for one that is kept). */
+const char *boot_efi_region_problem(uint64_t physical, uint64_t pages);
 
 struct boot_efi_region {
     uint64_t physical;
@@ -122,10 +159,13 @@ struct boot_info {
     uint8_t  boot_gpt_disk_uuid[16];
     uint8_t  boot_gpt_part_uuid[16];
 
-    /* The memory map. */
+    /* The memory map. Every entry kept ends at or below
+     * BOOT_PHYSICAL_LIMIT (boot_memory_region_fix). */
     struct boot_memory_region memory[BOOT_MAX_MEMORY_REGIONS];
     size_t   memory_count;
     uint64_t memory_dropped;    /* entries beyond the limit (should be 0) */
+    uint64_t memory_invalid;    /* entries with no length or past the
+                                 * physical limit: dropped or cut short   */
 
     /* The screen, if the bootloader set one up. */
     bool     framebuffer_present;
@@ -148,7 +188,8 @@ struct boot_info {
      * modules", which is never reclaimed, so it stays valid forever. */
     struct boot_module modules[BOOT_MAX_MODULES];
     size_t   module_count;
-    uint64_t modules_dropped;
+    uint64_t modules_dropped;           /* files refused (any reason)      */
+    char     modules_drop_reason[112];  /* the first one: its path and why */
 
     /* Physical address of the ACPI RSDP (the root of the firmware's
      * hardware tables, needed to power off); 0 if the bootloader found
@@ -171,6 +212,9 @@ struct boot_info {
     struct boot_efi_region efi_runtime[BOOT_MAX_EFI_RUNTIME];
     size_t   efi_runtime_count;
     uint64_t efi_runtime_dropped;       /* regions beyond the limit        */
+    uint64_t efi_runtime_invalid;       /* runtime descriptors refused
+                                         * (boot_efi_region_problem)       */
+    char     efi_runtime_invalid_first[96]; /* the first one, and why      */
     char     efi_map_problem[96];       /* why the EFI map was not read    */
 };
 
@@ -191,6 +235,13 @@ void boot_info_forget_module(size_t index);
 /* The UEFI runtime regions and system table (for boot/efi_vars.c), read
  * with fault-safe probes. kmain calls it after vmm_init (K139). */
 void boot_info_collect_efi_runtime(void);
+/* Read a UEFI memory map (`map_size` bytes of `desc_size`-byte
+ * descriptors) into `into`'s efi_runtime list and counters, every read a
+ * probe; each runtime descriptor checked (boot_efi_region_problem).
+ * False, and nothing kept, if any of it can't be read. For
+ * boot_info_collect_efi_runtime and the tests (made-up maps). */
+bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_size,
+                       uint64_t desc_size);
 /* Set up the screen straight from Limine's answer, for a fault reported
  * before the kernel did (K139); false: no usable screen. */
 bool boot_info_early_screen(void);

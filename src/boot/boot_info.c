@@ -173,28 +173,50 @@ static bool peek(const uint8_t *address, uint64_t *value)
     return probe_read_u64(address, value) == 0;
 }
 
-/* Copy the runtime regions out of the map at `map`; false (and nothing
- * kept) if any of it can't be read. */
-static bool read_efi_map(const uint8_t *map, uint64_t map_size, uint64_t desc_size)
+static void efi_map_forget(struct boot_info *into)
 {
-    info.efi_runtime_count = 0;
-    info.efi_runtime_dropped = 0;
-    for (uint64_t offset = 0; offset + desc_size <= map_size; offset += desc_size) {
+    into->efi_runtime_count = 0;
+    into->efi_runtime_dropped = 0;
+    into->efi_runtime_invalid = 0;
+    into->efi_runtime_invalid_first[0] = '\0';
+}
+
+/* Copy the runtime regions out of the map at `map` (boot_info.h). A
+ * descriptor that can't be mapped as it says - not page aligned, no
+ * pages, a length that overflows or reaches past the physical address
+ * space - is left out and counted: efi_vars.c then maps only regions
+ * whose every address is real, and a map with nothing usable left reads
+ * as "Secure Boot: unknown", never a crash. */
+bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_size,
+                       uint64_t desc_size)
+{
+    efi_map_forget(into);
+    if (desc_size < 40)
+        return false;                   /* the fields read below: 40 bytes */
+    for (uint64_t offset = 0; offset <= map_size && desc_size <= map_size - offset;
+         offset += desc_size) {
         const uint8_t *d = map + offset;
         uint64_t type, physical, pages, attribute;
         if (!peek(d, &type) || !peek(d + 8, &physical) || !peek(d + 24, &pages) ||
             !peek(d + 32, &attribute)) {
-            info.efi_runtime_count = 0;
-            info.efi_runtime_dropped = 0;
+            efi_map_forget(into);
             return false;
         }
-        if (!(attribute & EFI_MEMORY_RUNTIME_BIT) || pages == 0)
+        if (!(attribute & EFI_MEMORY_RUNTIME_BIT))
             continue;
-        if (info.efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
-            info.efi_runtime_dropped++;
+        const char *why = boot_efi_region_problem(physical, pages);
+        if (why != NULL) {
+            if (into->efi_runtime_invalid++ == 0)
+                ksnprintf(into->efi_runtime_invalid_first, sizeof into->efi_runtime_invalid_first,
+                          "%s (type %lu at %#lx, %lu pages)", why, type & 0xffffffffu, physical,
+                          pages);
             continue;
         }
-        struct boot_efi_region *r = &info.efi_runtime[info.efi_runtime_count++];
+        if (into->efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
+            into->efi_runtime_dropped++;
+            continue;
+        }
+        struct boot_efi_region *r = &into->efi_runtime[into->efi_runtime_count++];
         r->physical = physical;
         r->pages = pages;
         r->attribute = attribute;
@@ -240,12 +262,13 @@ void boot_info_collect_efi_runtime(void)
     /* Limine gives a direct-map address; an old one gave a physical one. */
     uint64_t physical_map = map_address >= info.hhdm_offset ? map_address - info.hhdm_offset
                                                             : map_address;
-    if (read_efi_map((const uint8_t *)(physical_map + info.hhdm_offset), map_size, desc_size))
+    if (boot_efi_map_read(&info, (const uint8_t *)(physical_map + info.hhdm_offset), map_size,
+                          desc_size))
         return;
     /* The Legion: the map lies in memory the direct map leaves out (Limine
      * maps only some memory types there). Map it on its own and try again. */
     void *mapped = vmm_map_physical(physical_map, map_size, 0);
-    bool read = mapped != NULL && read_efi_map(mapped, map_size, desc_size);
+    bool read = mapped != NULL && boot_efi_map_read(&info, mapped, map_size, desc_size);
     if (mapped != NULL)
         vmm_unmap_physical(mapped, map_size);
     if (!read)
@@ -287,40 +310,6 @@ static void join_kernel_pieces(void)
         info.memory[out++] = *r;
     }
     info.memory_count = out;
-}
-
-bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropped,
-                     const char *path, uint64_t physical, uint64_t size)
-{
-    if (*count >= BOOT_MAX_MODULES || path == NULL) {
-        (*dropped)++;
-        return false;
-    }
-    /* Split "/boot/res/defaults/desktop.conf" into the name
-     * "desktop.conf" and the folder below /boot, "res/defaults"
-     * (bootfs shows deeper folders as subdirectories). A path
-     * outside /boot keeps everything before the name. */
-    if (strncmp(path, "/boot/", 6) == 0)
-        path += 6;
-    else if (path[0] == '/')
-        path++;
-    const char *name = path;
-    for (const char *c = path; *c; c++)
-        if (*c == '/')
-            name = c + 1;
-    struct boot_module *m = &modules[*count];
-    size_t folder_length = name > path ? (size_t)(name - 1 - path) : 0;
-    if (folder_length >= sizeof m->folder || strlen(name) >= sizeof m->name) {
-        (*dropped)++;                   /* never cut a name short */
-        return false;
-    }
-    (*count)++;
-    strlcpy(m->name, name, sizeof m->name);
-    memcpy(m->folder, path, folder_length);
-    m->folder[folder_length] = '\0';
-    m->physical = physical;
-    m->size = size;
-    return true;
 }
 
 static void reserve_range(uint64_t start, uint64_t end)
@@ -389,9 +378,19 @@ const char *boot_info_collect(void)
             info.memory_dropped++;
             continue;
         }
+        uint64_t base = map->entries[i]->base, length = map->entries[i]->length;
+        /* Checked here, once: from now on every entry's base + length is
+         * a real address (reserve_range, pmm_setup and the log rely on
+         * it). A firmware's map with an entry that wraps or runs past the
+         * physical address space loses only that part of it. */
+        enum boot_region_fix fix = boot_memory_region_fix(base, &length);
+        if (fix != BOOT_REGION_KEPT)
+            info.memory_invalid++;
+        if (fix == BOOT_REGION_DROPPED)
+            continue;
         struct boot_memory_region *r = &info.memory[info.memory_count++];
-        r->base = map->entries[i]->base;
-        r->length = map->entries[i]->length;
+        r->base = base;
+        r->length = length;
         r->type = convert_type(map->entries[i]->type);
     }
 
@@ -454,8 +453,15 @@ const char *boot_info_collect(void)
     if (kernel_file_request.response != NULL &&
         kernel_file_request.response->kernel_file != NULL) {
         struct limine_file *file = kernel_file_request.response->kernel_file;
-        info.kernel_file_physical = (uint64_t)file->address - info.hhdm_offset;
-        info.kernel_file_size = file->size;
+        /* Where it is must be real memory, or it is treated as not given
+         * (size 0): verified_boot.c hashes these bytes, and a release boot
+         * then stops, its own file unchecked. */
+        uint64_t physical;
+        if (boot_module_location((uint64_t)file->address, file->size, info.hhdm_offset,
+                                 &physical) == NULL) {
+            info.kernel_file_physical = physical;
+            info.kernel_file_size = file->size;
+        }
         info.boot_media_type = file->media_type;
         info.boot_partition_index = file->partition_index;
         info.boot_mbr_disk_id = file->mbr_disk_id;
@@ -468,9 +474,25 @@ const char *boot_info_collect(void)
         struct limine_module_response *mods = module_request.response;
         for (uint64_t i = 0; i < mods->module_count; i++) {
             struct limine_file *file = mods->modules[i];
-            boot_module_add(info.modules, &info.module_count, &info.modules_dropped,
-                            file->path, (uint64_t)file->address - info.hhdm_offset,
-                            file->size);
+            uint64_t physical = 0;
+            const char *why = boot_module_location((uint64_t)file->address, file->size,
+                                                   info.hhdm_offset, &physical);
+            if (why != NULL)
+                info.modules_dropped++;
+            else if (boot_module_add(info.modules, &info.module_count, &info.modules_dropped,
+                                     file->path, physical, file->size, &why))
+                continue;
+            /* The first refusal, with its path, for the boot log (kernel.c):
+             * one line, however many follow. */
+            if (info.modules_drop_reason[0] == '\0') {
+                ksnprintf(info.modules_drop_reason, sizeof info.modules_drop_reason, "%.48s: %s",
+                          file->path != NULL ? file->path : "(no path)", why);
+                /* The path may be why: never print its control characters
+                 * (an escape sequence would reach the console as is). */
+                for (char *c = info.modules_drop_reason; *c; c++)
+                    if ((unsigned char)*c < 0x20 || *c == 0x7F)
+                        *c = '?';
+            }
         }
     }
 
@@ -528,47 +550,6 @@ const char *boot_firmware_name(enum boot_firmware firmware)
     case BOOT_FIRMWARE_UNKNOWN: break;
     }
     return "unknown firmware";
-}
-
-/*
- * Options switch protections OFF ("nvme=rw" lets the kernel write to the
- * SSD), so a command line too long for our copy must not be cut in the
- * middle of a word: "nvme=rwx" cut after seven characters would read as
- * "nvme=rw". The cut word is dropped instead - an option lost is the safe
- * direction.
- */
-size_t boot_cmdline_copy(char *out, size_t size, const char *in)
-{
-    if (size == 0)
-        return 0;
-    size_t length = strlcpy(out, in, size);
-    if (length < size)
-        return length;                      /* it all fitted */
-    size_t kept = size - 1;
-    if (in[kept] != ' ') {                  /* the cut is inside a word */
-        while (kept > 0 && out[kept - 1] != ' ')
-            kept--;
-    }
-    out[kept] = '\0';
-    return kept;
-}
-
-bool boot_cmdline_contains(const char *cmdline, const char *word)
-{
-    const char *p = cmdline;
-    size_t word_len = strlen(word);
-
-    while (*p) {
-        while (*p == ' ')
-            p++;
-        const char *start = p;
-        while (*p && *p != ' ')
-            p++;
-        if ((size_t)(p - start) == word_len && word_len > 0 &&
-            strncmp(start, word, word_len) == 0)
-            return true;
-    }
-    return false;
 }
 
 bool boot_cmdline_has(const char *word)

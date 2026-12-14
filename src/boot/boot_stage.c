@@ -2,8 +2,15 @@
  * boot_stage.c - the kernel's boot stages (boot_stage.h).
  *
  * Only the boot thread calls boot_stage_begin and boot_stage_fail; the
- * watchdog thread reads the running stage through boot_stage_watch. The
- * small lock keeps the two apart; nothing is logged while it is held.
+ * watchdog thread reads the running stage through boot_stage_watch, and
+ * the tests and benchmarks copy records (boot_stage_record_get). The
+ * small lock keeps them apart: every record field is read and written
+ * under it, and nothing is logged while it is held (what a log line needs
+ * is copied out first).
+ *
+ * The counter's rate is published once (boot_stage_clock_ready): tsc_hz
+ * is written first, then clock_known with release order; a reader that
+ * sees clock_known (acquire) sees tsc_hz and origin_tsc too.
  */
 #include "boot/boot_stage.h"
 #include "boot/boot_info.h"
@@ -42,7 +49,7 @@ static struct boot_stage_record records[BOOT_STAGES];
 static enum boot_stage current = BOOT_STAGES;          /* none yet */
 static uint64_t origin_tsc;                             /* the kernel's first stage */
 static uint64_t tsc_hz;                                 /* 0 until the timer knows */
-static bool clock_known;
+static bool clock_known;            /* atomic: release after tsc_hz is set */
 static struct spinlock lock = SPINLOCK_INIT("boot stages");
 
 /* Test options, read once the boot info is there. */
@@ -118,12 +125,25 @@ static uint64_t now_tsc(void)
     return t;
 }
 
-/* Log a stage that has ended (the clock's rate is known). */
+/* Is the counter's rate known (and tsc_hz set)? */
+static bool clock_is_known(void)
+{
+    return __atomic_load_n(&clock_known, __ATOMIC_ACQUIRE);
+}
+
+/* Log a stage that has ended (the clock's rate is known). The record is
+ * marked and read under the lock - boot_stage_record_get may copy it at
+ * the same time - and the line is written after it is let go. */
 static void log_ended(enum boot_stage s)
 {
-    struct boot_stage_record *r = &records[s];
-    if (r->logged || r->end_tsc == 0)
+    if (!clock_is_known())
         return;
+    uint64_t flags = spin_lock_irqsave(&lock);
+    struct boot_stage_record *r = &records[s];
+    if (r->logged || r->end_tsc == 0) {
+        spin_unlock_irqrestore(&lock, flags);
+        return;
+    }
     r->logged = true;
     uint64_t from = boot_stage_tsc_to_ms(origin_tsc, r->start_tsc, tsc_hz);
     uint64_t to = boot_stage_tsc_to_ms(origin_tsc, r->end_tsc, tsc_hz);
@@ -132,23 +152,26 @@ static void log_ended(enum boot_stage s)
      * short stage can seem to end before it began. */
     uint64_t took = to > from ? to - from : 0;
     r->late = took > stages[s].deadline_ms;
-    if (r->late)
+    bool late = r->late, failed = r->failed;
+    spin_unlock_irqrestore(&lock, flags);
+    if (late)
         klog_warn("Boot stage: %s - %lu ms (from %lu to %lu ms), over its deadline of %u ms",
                   stages[s].name, took, from, to, stages[s].deadline_ms);
     else
         klog_info("Boot stage: %s - %lu ms (from %lu to %lu ms)%s", stages[s].name, took,
-                  from, to, r->failed ? ", failed" : "");
+                  from, to, failed ? ", failed" : "");
 }
 
 void boot_stage_clock_ready(void)
 {
-    tsc_hz = timer_tsc_hz();
-    if (tsc_hz == 0) {
+    uint64_t hz = timer_tsc_hz();
+    if (hz == 0) {
         klog_detail("Boot stage: the counter's rate is not known; stages are not timed");
         return;
     }
     uint64_t flags = spin_lock_irqsave(&lock);
-    clock_known = true;
+    tsc_hz = hz;
+    __atomic_store_n(&clock_known, true, __ATOMIC_RELEASE);
     if (current < BOOT_STAGES)
         records[current].start_ms = timer_uptime_ms();  /* watched from now */
     spin_unlock_irqrestore(&lock, flags);
@@ -184,11 +207,11 @@ void boot_stage_begin(enum boot_stage stage)
         records[ended].end_tsc = t;
     if ((unsigned)stage < BOOT_STAGES) {
         records[stage].start_tsc = t;
-        records[stage].start_ms = clock_known ? timer_uptime_ms() : 0;
+        records[stage].start_ms = clock_is_known() ? timer_uptime_ms() : 0;
     }
     current = stage;
     spin_unlock_irqrestore(&lock, flags);
-    if (ended < BOOT_STAGES && clock_known)
+    if (ended < BOOT_STAGES)
         log_ended(ended);
     if ((unsigned)stage >= BOOT_STAGES || stage == BOOT_STAGE_EARLY)
         return;                         /* the boot info isn't there before */
@@ -196,7 +219,7 @@ void boot_stage_begin(enum boot_stage stage)
     if (!options_read)
         read_options();
     if (stage == stall_stage) {
-        if (clock_known && stage >= BOOT_STAGE_PROCESSORS) {
+        if (clock_is_known() && stage >= BOOT_STAGE_PROCESSORS) {
             uint32_t ms = stages[stage].deadline_ms + 3000;
             klog_info("Boot stage: %s stalls for %u ms (bootstage.stall)", stages[stage].name,
                       ms);
@@ -247,13 +270,15 @@ void boot_stage_fail(const char *format, ...)
 
 uint64_t boot_stage_total_ms(void)
 {
+    if (!clock_is_known())
+        return 0;
     uint64_t last = 0;
     uint64_t flags = spin_lock_irqsave(&lock);
     for (unsigned s = 0; s < BOOT_STAGES; s++)
         if (records[s].end_tsc > last)
             last = records[s].end_tsc;
     spin_unlock_irqrestore(&lock, flags);
-    return clock_known ? boot_stage_tsc_to_ms(origin_tsc, last, tsc_hz) : 0;
+    return boot_stage_tsc_to_ms(origin_tsc, last, tsc_hz);
 }
 
 const char *boot_stage_rescue_reason(void)
@@ -268,7 +293,7 @@ bool boot_stage_watch(uint64_t now_ms, const char *boot_thread_wait, char *out, 
     enum boot_stage s = current;
     bool report = false;
     uint64_t start_ms = 0;
-    if (s < BOOT_STAGES && clock_known && !records[s].overdue_reported &&
+    if (s < BOOT_STAGES && clock_is_known() && !records[s].overdue_reported &&
         boot_stage_overdue(s, records[s].start_ms, now_ms)) {
         records[s].overdue_reported = true;
         start_ms = records[s].start_ms;
