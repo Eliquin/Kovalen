@@ -10,6 +10,12 @@
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
 #include "sched/thread.h"
+#include "sched/rgroup.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "fs/diskman.h"
 
 /* A RAM disk registered under `name`, or NULL. */
 static struct block_device *make_disk(const char *name, uint64_t sectors)
@@ -533,40 +539,482 @@ KTEST(block_rescan_defers_freeing_a_referenced_partition)
     drop_disk(disk);
 }
 
-/* A disk whose writes all fail (a RAM disk with its write swapped out). */
-static int broken_write(struct block_device *dev, uint64_t lba, size_t count,
-                        const void *buffer)
+/* -------------------------------------- failed writes are kept (G5) -- */
+
+/*
+ * A RAM disk whose writes fail on demand (fault injection): its ops are a
+ * copy of the RAM disk's with `write` (and, for the hard cap, `read`)
+ * swapped out. One such disk at a time per test.
+ */
+static const struct block_ops *ram_ops;
+static struct block_ops flaky_ops;
+static bool flaky_fail;                 /* __atomic */
+static uint64_t flaky_attempts;         /* __atomic: write calls */
+static bool gate_closed;                /* __atomic: reads wait while set */
+static uint32_t gate_waiting;           /* __atomic: reads waiting */
+
+static int flaky_write(struct block_device *dev, uint64_t lba, size_t count,
+                       const void *buffer)
 {
-    (void)dev; (void)lba; (void)count; (void)buffer;
-    return -EIO;
+    __atomic_add_fetch(&flaky_attempts, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&flaky_fail, __ATOMIC_ACQUIRE))
+        return -EIO;
+    return ram_ops->write(dev, lba, count, buffer);
 }
 
-/* The cache gives up on a block that can't be written: then the disk goes
- * read-only (nothing more is lost silently), and every sync of it fails -
- * also one after the flusher gave up, which found nothing left to write. */
-KTEST(a_disk_that_loses_writes_turns_read_only_and_its_syncs_fail)
+static int gated_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
-    struct block_device *dev = make_disk("ktram9", 64);
+    if (__atomic_load_n(&gate_closed, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&gate_waiting, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < 20000 && __atomic_load_n(&gate_closed, __ATOMIC_ACQUIRE); i++)
+            thread_sleep_ms(1);
+        __atomic_sub_fetch(&gate_waiting, 1, __ATOMIC_RELAXED);
+    }
+    return ram_ops->read(dev, lba, count, buffer);
+}
+
+static struct block_device *make_flaky(const char *name, uint64_t sectors)
+{
+    struct block_device *dev = ramdisk_create(name, sectors);
+    if (dev == NULL)
+        return NULL;
+    ram_ops = dev->ops;
+    flaky_ops = *ram_ops;
+    flaky_ops.write = flaky_write;
+    flaky_ops.read = gated_read;
+    dev->ops = &flaky_ops;
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gate_closed, false, __ATOMIC_RELEASE);
+    int err = block_register(dev);
+    if (err < 0) {
+        kprintf("      (%s: block_register: %s)\n", name, error_name(err));
+        dev->ops = ram_ops;
+        ramdisk_destroy(dev);
+        return NULL;
+    }
+    return dev;
+}
+
+/* Unregister it (losing what is kept, loudly), give the RAM disk back. */
+static void drop_flaky(struct block_device *dev)
+{
+    if (dev == NULL)
+        return;
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gate_closed, false, __ATOMIC_RELEASE);
+    block_remove_partitions(dev);
+    int err = block_unregister(dev);
+    if (err < 0)
+        kprintf("      (%s: block_unregister: %s)\n", dev->name, error_name(err));
+    dev->ops = ram_ops;
+    ramdisk_destroy(dev);
+}
+
+static void fill(uint8_t *buffer, size_t sectors, uint8_t seed)
+{
+    for (size_t i = 0; i < sectors * SECTOR_SIZE; i++)
+        buffer[i] = (uint8_t)(seed + i * 13);
+}
+
+static bool same_as(const uint8_t *buffer, size_t sectors, uint8_t seed)
+{
+    for (size_t i = 0; i < sectors * SECTOR_SIZE; i++)
+        if (buffer[i] != (uint8_t)(seed + i * 13))
+            return false;
+    return true;
+}
+
+static uint64_t failed_of(const char *name)
+{
+    struct block_io_info info;
+    return io_of(name, &info) ? info.failed_blocks : UINT64_MAX;
+}
+
+/*
+ * The owner's policy (G5): writes that keep failing are KEPT - in the
+ * cache, readable, the disk read-only - not retried by any writeback, and
+ * every sync of the disk fails while they are there. A retry while the
+ * disk still fails keeps them; one after it recovered writes them and
+ * makes it writable again; a discard drops them, counted as lost.
+ */
+KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
+{
+    struct block_device *dev = make_flaky("ktfail0", 4096);
     KCHECK(dev != NULL);
-    static struct block_ops broken;
-    const struct block_ops *working = dev->ops;
-    broken = *working;
-    broken.write = broken_write;
+    uint8_t *buffer = kmalloc(32 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+    if (dev == NULL || buffer == NULL) {
+        kfree(buffer);
+        drop_flaky(dev);
+        return;
+    }
+    struct block_cache_stats before, now;
+    block_cache_stats(&before);
 
-    uint8_t sector[SECTOR_SIZE];
-    memset(sector, 0x5a, sizeof sector);
-    KCHECK_EQ(block_write(dev, 0, 1, sector), 0);       /* only cached */
-    dev->ops = &broken;
+    /* 4 blocks dirty, then the disk fails: kept, read-only, syncs fail. */
+    fill(buffer, 32, 0x31);
+    KCHECK_EQ(block_write(dev, 0, 32, buffer), 0);
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
     KCHECK_EQ(block_sync(dev), -EIO);
-    KCHECK(dev->lost_writes > 0);
-    KCHECK(dev->read_only);
-    KCHECK(dev->read_only_reason[0] != '\0');
-    KCHECK_EQ(block_write(dev, 1, 1, sector), -EROFS);
-    KCHECK_EQ(block_sync(dev), -EIO);                   /* nothing dirty, still */
+    KCHECK_EQ(dev->failed_blocks, 4);
+    KCHECK_EQ(failed_of("ktfail0"), 4);
+    KCHECK(dev->read_only && dev->write_failed && dev->write_failed_ro);
+    KCHECK(strstr(dev->read_only_reason, "unwritten data is kept") != NULL);
+    KCHECK_EQ(dev->lost_writes, 0);
+    block_cache_stats(&now);
+    KCHECK(now.failed >= before.failed + 4);
+    KCHECK_EQ(block_write(dev, 100, 1, buffer), -EROFS);    /* nothing new piles up */
 
-    dev->ops = working;                                 /* to drop it */
+    /* Readable from the cache: what was written, not the disk's zeros. */
+    memset(buffer, 0, 32 * SECTOR_SIZE);
+    KCHECK_EQ(block_read(dev, 0, 32, buffer), 0);
+    KCHECK(same_as(buffer, 32, 0x31));
+
+    /* No writeback tries them again: neither a sync nor the flusher. */
+    uint64_t attempts = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED);
+    KCHECK_EQ(block_sync(dev), -EIO);
+    KCHECK_EQ(block_sync(NULL), -EIO);
+    thread_sleep_ms(5500);                              /* a flusher round */
+    KCHECK_EQ(__atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED), attempts);
+
+    /* A retry while it still fails: each tried once, all still kept. */
+    KCHECK_EQ(block_retry_failed(dev), -EIO);
+    KCHECK_EQ(__atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED), attempts + 4);
+    KCHECK_EQ(dev->failed_blocks, 4);
+    KCHECK(dev->read_only && dev->write_failed);
+
+    /* The disk recovered: written, on the disk itself, writable again. */
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_retry_failed(dev), 0);
+    KCHECK_EQ(dev->failed_blocks, 0);
+    KCHECK(!dev->read_only && !dev->write_failed && !dev->write_failed_ro);
+    KCHECK_EQ(dev->read_only_reason[0], '\0');
+    KCHECK_EQ(block_sync(dev), 0);
+    memset(buffer, 0, 32 * SECTOR_SIZE);
+    KCHECK_EQ(block_read_device(dev, 0, 32, buffer), 0);
+    KCHECK(same_as(buffer, 32, 0x31));
+    KCHECK_EQ(block_retry_failed(dev), 0);              /* nothing left: fine */
+
+    /* Failing again, then discarded: lost, counted, said; read-only. */
+    fill(buffer, 8, 0x77);
+    KCHECK_EQ(block_write(dev, 40, 8, buffer), 0);
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_sync(dev), -EIO);
+    KCHECK_EQ(dev->failed_blocks, 1);
+    uint64_t position = klog_stream_position();
+    KCHECK_EQ(block_discard_failed(dev), 8);
+    static char text[4096];
+    size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
+    text[n] = '\0';
+    KCHECK(strstr(text, "ktfail0: 8 sectors (4 KiB) that could not be written were discarded")
+           != NULL);
+    KCHECK_EQ(dev->failed_blocks, 0);
+    KCHECK_EQ(dev->lost_writes, 1);
+    KCHECK(dev->read_only);
+    KCHECK(strstr(dev->read_only_reason, "was lost") != NULL);
+    KCHECK_EQ(block_sync(dev), -EIO);                   /* lost: syncs keep failing */
+    KCHECK_EQ(block_discard_failed(dev), 0);
+    /* A retry now writes nothing and leaves it read-only. */
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_retry_failed(dev), 0);
+    KCHECK(dev->read_only);
+    /* The disk has what it had before: the dropped block never got there. */
+    memset(buffer, 0xEE, 8 * SECTOR_SIZE);
+    KCHECK_EQ(block_read(dev, 40, 8, buffer), 0);
+    KCHECK_EQ(buffer[0], 0);
+    KCHECK_EQ(buffer[8 * SECTOR_SIZE - 1], 0);
+    block_cache_stats(&now);
+    KCHECK_EQ(now.failed, before.failed);
+
     dev->read_only = false;
+    dev->write_failed = false;
+    dev->write_failed_ro = false;
     dev->lost_writes = 0;
     dev->read_only_reason[0] = '\0';
+    kfree(buffer);
+    drop_flaky(dev);
+}
+
+/*
+ * Making room never spins on a block that can't be written: a dirty victim
+ * whose writes fail is tried MAX_WRITE_FAILURES times, then quarantined
+ * (off the LRU list) and never chosen again; its data stays readable.
+ */
+KTEST(block_eviction_skips_failed_blocks_and_does_not_spin)
+{
+    struct block_device *dev = make_flaky("ktfail1", 2048);
+    struct block_device *other = make_disk("ktfail1b", 400 * 8);
+    uint8_t *buffer = kmalloc(8 * SECTOR_SIZE);
+    KCHECK(dev != NULL && other != NULL && buffer != NULL);
+    if (dev == NULL || other == NULL || buffer == NULL) {
+        kfree(buffer);
+        drop_flaky(dev);
+        if (other != NULL)
+            drop_disk(other);
+        return;
+    }
+    block_sync(NULL);                   /* (its result: other tests' disks) */
+    block_cache_drop_clean();
+    struct block_cache_stats st;
+    block_cache_stats(&st);
+    uint64_t live0 = st.blocks - st.failed;
+    uint64_t old = block_cache_set_limit(16);           /* cap 32 */
+    for (uint64_t b = 0; b < 8; b++) {
+        fill(buffer, 8, (uint8_t)b);
+        KCHECK_EQ(block_write(dev, b * 8, 8, buffer), 0);
+    }
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+    uint64_t attempts = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED);
+    /* Far more than the cache's 16 blocks of another disk: every one of
+     * the 8 failing blocks comes up as the victim. */
+    bool read_all = true;
+    for (uint64_t b = 0; b < 400; b++)
+        read_all = read_all && block_read(other, b * 8, 1, buffer) == 0;
+    KCHECK(read_all);
+    KCHECK_EQ(dev->failed_blocks, 8);
+    KCHECK(__atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED) - attempts <= 8 * 3);
+    /* Blocks were reused, not added: the cache stayed at its size (or
+     * at what it held before, if that was more). */
+    block_cache_stats(&st);
+    KCHECK(st.blocks - st.failed <= (live0 > 16 ? live0 : 16) + 8);
+    /* Still all there, still readable, never evicted. */
+    bool kept = true;
+    for (uint64_t b = 0; b < 8; b++) {
+        memset(buffer, 0, 8 * SECTOR_SIZE);
+        kept = kept && block_read(dev, b * 8, 8, buffer) == 0 && same_as(buffer, 8, (uint8_t)b);
+    }
+    KCHECK(kept);
+    block_cache_set_limit(old);
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_retry_failed(dev), 0);
+    KCHECK(!dev->read_only);
+    kfree(buffer);
+    drop_flaky(dev);
+    drop_disk(other);
+}
+
+/* A disk that goes away with data it could not write: lost, said loudly,
+ * and every block of it freed. */
+KTEST(block_unregister_with_failed_blocks_says_the_data_is_lost)
+{
+    /* (Earlier tests' disks: the disk watcher describes their going
+     * first, or its memory would move during the count.) */
+    diskman_settle(2000);
+    struct block_cache_stats st0, st1;
+    block_cache_stats(&st0);
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    struct block_device *dev = make_flaky("ktfail2", 2048);
+    KCHECK(dev != NULL);
+    if (dev == NULL)
+        return;
+    uint8_t buffer[SECTOR_SIZE];
+    memset(buffer, 0x42, sizeof buffer);
+    KCHECK_EQ(block_write(dev, 3, 1, buffer), 0);
+    KCHECK_EQ(block_write(dev, 1000, 1, buffer), 0);
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_sync(dev), -EIO);
+    KCHECK_EQ(dev->failed_blocks, 2);
+    struct block_cache_stats f0;
+    block_cache_stats(&f0);
+    uint64_t position = klog_stream_position();
+    KCHECK_EQ(block_unregister(dev), 0);
+    static char text[4096];
+    size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
+    text[n] = '\0';
+    KCHECK(strstr(text, "ktfail2: removed with 16 sectors (8 KiB) that could not be written")
+           != NULL);
+    block_cache_stats(&st1);
+    KCHECK_EQ(st1.failed, f0.failed - 2);
+    dev->ops = ram_ops;
+    ramdisk_destroy(dev);
+    mem_settle_like(&before, 2000, &after);
+    /* Every heap object made for it is gone. (The cache's own blocks
+     * come and go with whatever else reads meanwhile - an earlier test
+     * emptied it - so they are left out of the count.) */
+    block_cache_stats(&st1);
+    KCHECK_EQ(after.heap_allocations - st1.blocks, before.heap_allocations - st0.blocks);
+}
+
+/* ----------------------------------------------------- the hard cap -- */
+
+struct pinner {
+    struct block_device *dev;
+    uint64_t             block;
+    int                  result;
+    bool                 right;         /* read what the disk holds */
+};
+
+static int pinner_main(void *argument)
+{
+    struct pinner *p = argument;
+    uint8_t sector[SECTOR_SIZE];
+    p->result = block_read(p->dev, p->block * 8, 1, sector);
+    p->right = p->result == 0 && same_as(sector, 1, (uint8_t)p->block);
+    return 0;
+}
+
+/*
+ * When every block is in use the cache grows past max_blocks, but only to
+ * twice that: past it a thread waits until a block is given back, then
+ * carries on. Here 12 threads each pin a block (their reads are held at
+ * the driver) with a cache of 4 blocks: no more than 8 are made, the rest
+ * wait, and all finish with the right data when the reads are let go.
+ */
+KTEST(block_cache_hard_cap_waits_for_blocks_to_be_given_back)
+{
+    enum { THREADS = 12, SPACING = 20 };
+    struct block_device *dev = make_flaky("ktcap0", (THREADS + 1) * SPACING * 8);
+    KCHECK(dev != NULL);
+    if (dev == NULL)
+        return;
+    /* What the disk holds, put there around the cache. */
+    uint8_t sector[SECTOR_SIZE];
+    for (uint64_t i = 1; i <= THREADS; i++) {
+        fill(sector, 1, (uint8_t)(i * SPACING));
+        KCHECK_EQ(ram_ops->write(dev, i * SPACING * 8, 1, sector), 0);
+    }
+    block_sync(NULL);
+    block_cache_drop_clean();
+    struct block_cache_stats st0, st;
+    block_cache_stats(&st0);
+    __atomic_store_n(&gate_closed, true, __ATOMIC_RELEASE);
+    uint64_t old = block_cache_set_limit(4);
+    uint64_t live0 = st0.blocks - st0.failed;
+
+    static struct pinner pinners[THREADS];
+    struct thread *threads[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+        /* Blocks far apart, none at 0: no read is "sequential" (the
+         * read-ahead hint starts at block 0), none reads ahead. */
+        pinners[i] = (struct pinner){ dev, (uint64_t)(i + 1) * SPACING, 1, false };
+        threads[i] = thread_create("kt pinner", pinner_main, &pinners[i]);
+        KCHECK(threads[i] != NULL);
+    }
+    /* Wait until every thread is either at the driver or at the cap. */
+    uint32_t at_driver = 0;
+    for (int i = 0; i < 2000; i++) {
+        block_cache_stats(&st);
+        at_driver = __atomic_load_n(&gate_waiting, __ATOMIC_RELAXED);
+        if (at_driver + st.waiting >= THREADS)
+            break;
+        thread_sleep_ms(1);
+    }
+    block_cache_stats(&st);
+    uint64_t live = st.blocks - st.failed;
+    kprintf("      (cache before: %lu blocks; now %lu, %u reads pinned, %lu waiting)\n",
+            live0, live, at_driver, st.waiting);
+    /* The cache made no more than the cap's 8 blocks (blocks it already
+     * held - which the sync and the drop above leave few of - were reused
+     * first, and count against the cap too); every reader has a block at
+     * the driver or waits at the cap. */
+    uint64_t cap = live0 > 8 ? live0 : 8;
+    KCHECK(live <= cap);
+    KCHECK(at_driver <= cap);
+    KCHECK(at_driver + st.waiting >= THREADS);
+    KCHECK(live0 >= THREADS || st.waiting >= THREADS - cap);
+    KCHECK(live0 >= THREADS || st.cap_waits > st0.cap_waits);
+
+    __atomic_store_n(&gate_closed, false, __ATOMIC_RELEASE);
+    for (int i = 0; i < THREADS; i++)
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+    block_cache_set_limit(old);
+    bool all = true;
+    for (int i = 0; i < THREADS; i++)
+        all = all && pinners[i].result == 0 && pinners[i].right;
+    KCHECK(all);
+    block_cache_stats(&st);
+    KCHECK_EQ(st.waiting, 0);
+    drop_flaky(dev);
+}
+
+/* ----------------------------------------- charging resource groups -- */
+
+struct reader_job {
+    struct block_device *dev;
+    uint64_t             sectors;
+    int                  result;
+};
+
+static int reader_main(void *argument)
+{
+    struct reader_job *job = argument;
+    uint8_t *buffer = kmalloc(64 * SECTOR_SIZE);
+    job->result = buffer == NULL ? -ENOMEM : 0;
+    for (uint64_t at = 0; job->result == 0 && at < job->sectors; at += 64)
+        job->result = block_read(job->dev, at, 64, buffer);
+    if (job->result == 0) {
+        memset(buffer, 0x5C, 8 * SECTOR_SIZE);
+        job->result = block_write(job->dev, 0, 8, buffer);
+    }
+    kfree(buffer);
+    return 0;
+}
+
+/*
+ * docs/AI.md FR-08 / FR-13: a resource group is charged for the disk
+ * bytes its processes read (from the disk, not hits) and write (when they
+ * hand them over). A thread of a process in a group reads 1 MiB of an
+ * uncached RAM disk and writes 4 KiB: the group's numbers grow by that;
+ * reading it again (all hits) adds nothing.
+ */
+KTEST(rgroup_is_charged_for_the_block_reads_and_writes_of_its_process)
+{
+    struct rgroup *g = rgroup_create("test disk");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    struct block_device *dev = make_disk("ktchg0", 2048);
+    const char *argv[] = { "spin", "sleep" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    KCHECK(dev != NULL);
+    KCHECK_EQ(process_spawn_grouped("spin", argv, 2, NULL, "/", 0, &root, NULL, NULL, g, &p),
+              0);
+    if (dev == NULL || p == NULL) {
+        if (dev != NULL)
+            drop_disk(dev);
+        rgroup_put(g);
+        return;
+    }
+    /* Let it settle into its sleep: the program's own loading is charged
+     * to the group too (from the disk, when it is not cached) - wait until
+     * that stopped. */
+    struct rgroup_stats a, b, c;
+    rgroup_get_stats(g, &a);
+    for (int quiet = 0, i = 0; quiet < 5 && i < 100; i++) {
+        thread_sleep_ms(100);
+        rgroup_get_stats(g, &b);
+        quiet = b.disk_read_bytes == a.disk_read_bytes ? quiet + 1 : 0;
+        a = b;
+    }
+    struct reader_job job = { dev, 2048, 1 };
+    struct thread *t = thread_create_for_process("kt reader", reader_main, &job, p);
+    KCHECK(t != NULL);
+    if (t != NULL)
+        thread_join(t);
+    KCHECK_EQ(job.result, 0);
+    rgroup_get_stats(g, &b);
+    KCHECK_EQ(b.disk_read_bytes - a.disk_read_bytes, 2048 * SECTOR_SIZE);
+    KCHECK_EQ(b.disk_written_bytes - a.disk_written_bytes, 8 * SECTOR_SIZE);
+    /* Again: every block is cached now - no disk read, nothing charged. */
+    job.result = 1;
+    t = thread_create_for_process("kt reader", reader_main, &job, p);
+    KCHECK(t != NULL);
+    if (t != NULL)
+        thread_join(t);
+    rgroup_get_stats(g, &c);
+    KCHECK_EQ(c.disk_read_bytes, b.disk_read_bytes);
+    /* A kernel thread's (this test's) I/O is no group's. */
+    uint8_t sector[SECTOR_SIZE];
+    KCHECK_EQ(block_read_device(dev, 0, 1, sector), 0);
+    rgroup_get_stats(g, &b);
+    KCHECK_EQ(b.disk_read_bytes, c.disk_read_bytes);
+    process_kill(p);
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
     drop_disk(dev);
+    rgroup_put(g);
 }

@@ -1277,3 +1277,119 @@ KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
     kfree(l);
     KCHECK_EQ(vfs_sync_all(), 0);
 }
+
+/* ------------------------------------------- unwritten data (G5) -- */
+
+/* A RAM disk whose writes fail while `refuse_writes` is set. */
+static bool refuse_writes;
+static const struct block_ops *working_ops;
+static struct block_ops refusing_ops;
+
+static int refusing_write(struct block_device *dev, uint64_t lba, size_t count,
+                          const void *buffer)
+{
+    if (__atomic_load_n(&refuse_writes, __ATOMIC_ACQUIRE))
+        return -EIO;
+    return working_ops->write(dev, lba, count, buffer);
+}
+
+/*
+ * The data a failing disk refused (block.h, WHEN WRITES FAIL), through
+ * the disk manager's two jobs: the description shows how much; only root
+ * may retry or discard; discard needs the disk's name; a retry while the
+ * disk still fails keeps it; one after it recovered writes it and makes
+ * the disk writable again; a discard drops it and keeps the disk
+ * read-only.
+ */
+KTEST(diskman_retries_and_discards_unwritten_data)
+{
+    struct block_device *disk = make_disk("ktdmu", 64 * MIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    working_ops = disk->ops;
+    refusing_ops = *working_ops;
+    refusing_ops.write = refusing_write;
+    disk->ops = &refusing_ops;
+    uint8_t *s = kmalloc(512);
+    KCHECK(s != NULL);
+    memset(s, 0x6B, 512);
+    __atomic_store_n(&refuse_writes, true, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_write(disk, 100, 1, s), 0);
+    KCHECK_EQ(block_write(disk, 900, 1, s), 0);
+    KCHECK_EQ(block_sync(disk), -EIO);
+    KCHECK_EQ(disk->failed_blocks, 2);
+    struct disk_layout *l = describe("ktdmu");
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        KCHECK(l->info.flags & DISK_UNWRITTEN);
+        KCHECK(l->info.flags & DISK_READ_ONLY);
+        KCHECK_EQ(l->info.unwritten_bytes, 2 * 4096);
+        KCHECK(strstr(l->info.read_only_reason, "unwritten data is kept") != NULL);
+        kfree(l);
+    }
+
+    /* Root only; discard needs the typed name. */
+    struct cred user = CRED_USER;
+    uint64_t id = 0;
+    char reply[160];
+    struct disk_request r = request(DISK_OP_RETRY_WRITES, "ktdmu");
+    KCHECK_EQ(diskman_start(&r, &user, &id, reply, sizeof reply), -EPERM);
+    r = request(DISK_OP_DISCARD_WRITES, "ktdmu");
+    KCHECK_EQ(diskman_start(&r, &user, &id, reply, sizeof reply), -EPERM);
+    struct cred root = CRED_ROOT;
+    KCHECK_EQ(diskman_start(&r, &root, &id, reply, sizeof reply), -EINVAL);
+    KCHECK(strstr(reply, "name") != NULL);
+
+    /* Still failing: kept, read-only. */
+    r = request(DISK_OP_RETRY_WRITES, "ktdmu");
+    RUN_EQ(r, -EIO);
+    KCHECK_EQ(disk->failed_blocks, 2);
+    KCHECK(disk->read_only);
+    KCHECK(strstr(last.message, "still") != NULL);
+
+    /* Recovered: written, writable again, on the disk itself. */
+    __atomic_store_n(&refuse_writes, false, __ATOMIC_RELEASE);
+    RUN_EQ(r, 0);
+    KCHECK_EQ(disk->failed_blocks, 0);
+    KCHECK(!disk->read_only);
+    KCHECK_EQ(disk->read_only_reason[0], '\0');
+    memset(s, 0, 512);
+    KCHECK_EQ(block_read_device(disk, 900, 1, s), 0);
+    KCHECK_EQ(s[0], 0x6B);
+    KCHECK_EQ(s[511], 0x6B);
+    RUN_EQ(r, 0);                                   /* nothing left: says so */
+    KCHECK(strstr(last.message, "no unwritten data") != NULL);
+
+    /* Failing again, then discarded: lost, read-only. */
+    __atomic_store_n(&refuse_writes, true, __ATOMIC_RELEASE);
+    memset(s, 0x2C, 512);
+    KCHECK_EQ(block_write(disk, 2000, 1, s), 0);
+    KCHECK_EQ(block_sync(disk), -EIO);
+    KCHECK_EQ(disk->failed_blocks, 1);
+    r = request(DISK_OP_DISCARD_WRITES, "ktdmu");
+    strlcpy(r.confirm, "ktdmu", sizeof r.confirm);
+    RUN_EQ(r, 0);
+    KCHECK_EQ(disk->failed_blocks, 0);
+    KCHECK_EQ(disk->lost_writes, 1);
+    KCHECK(disk->read_only);
+    KCHECK(strstr(last.message, "lost") != NULL);
+    l = describe("ktdmu");
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        KCHECK(!(l->info.flags & DISK_UNWRITTEN));
+        KCHECK(strstr(l->info.read_only_reason, "was lost") != NULL);
+        kfree(l);
+    }
+
+    /* Put it back as it was, to drop it. */
+    __atomic_store_n(&refuse_writes, false, __ATOMIC_RELEASE);
+    disk->ops = working_ops;
+    disk->read_only = false;
+    disk->write_failed = false;
+    disk->write_failed_ro = false;
+    disk->lost_writes = 0;
+    disk->read_only_reason[0] = '\0';
+    kfree(s);
+    drop_disk(disk);
+}

@@ -80,6 +80,8 @@ const char *const action_names[ACT_COUNT] = {
     [ACT_MOUNT] = "Mount",            [ACT_UNMOUNT] = "Unmount",
     [ACT_NEW_TABLE] = "New partition table",
     [ACT_REPAIR_TABLE] = "Repair partition table",
+    [ACT_RETRY_WRITES] = "Retry writes",
+    [ACT_DISCARD_WRITES] = "Discard",
 };
 
 const struct type_choice type_choices_gpt[TYPE_CHOICES_GPT] = {
@@ -325,7 +327,8 @@ uint64_t resize_min_sectors(const struct disk_part *p)
 
 bool action_destroys(enum action a)
 {
-    return a == ACT_DELETE || a == ACT_FORMAT || a == ACT_MERGE || a == ACT_NEW_TABLE;
+    return a == ACT_DELETE || a == ACT_FORMAT || a == ACT_MERGE || a == ACT_NEW_TABLE ||
+           a == ACT_DISCARD_WRITES;
 }
 
 static bool may_do(const struct context *c, enum action a, char *why, size_t size)
@@ -336,7 +339,10 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
     const struct disk_info *d = &l->info;
     const struct disk_part *p = context_part(c);
     bool gap = c->item != NULL && c->item->kind == ITEM_GAP;
-    bool writes = a != ACT_CHECK && a != ACT_MOUNT && a != ACT_UNMOUNT;
+    /* Retry and discard are what a disk made read-only by failed writes
+     * is for: the read-only check does not apply to them. */
+    bool writes = a != ACT_CHECK && a != ACT_MOUNT && a != ACT_UNMOUNT &&
+                  a != ACT_RETRY_WRITES && a != ACT_DISCARD_WRITES;
 
     if (!c->root)
         return say(why, size, "Only root can change disks");
@@ -356,6 +362,11 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
         return say(why, size, "This disk holds /home: its table can't change while in use");
 
     switch (a) {
+    case ACT_RETRY_WRITES:
+    case ACT_DISCARD_WRITES:
+        if (!(d->flags & DISK_UNWRITTEN))
+            return say(why, size, "This disk has no unwritten data");
+        return true;
     case ACT_NEW_TABLE:
         if (disk_holds_home(l))
             return say(why, size, "This disk holds /home: it can't be erased while in use");
@@ -587,6 +598,15 @@ void loss_text(const struct context *c, enum action a, const struct disk_part *o
         snprintf(out, size, "Lost space is freed and broken files are cut where they "
                  "break; what was beyond the break is lost.");
         break;
+    case ACT_DISCARD_WRITES: {
+        const struct disk_info *d = &c->layout->info;
+        char kept[24];
+        format_size(d->unwritten_bytes, kept, sizeof kept);
+        snprintf(out, size, "%s written to %s could not be written and is kept in memory. "
+                 "Discarding it loses it for good: files saved there may be incomplete. "
+                 "The disk stays read-only until it is plugged in again.", kept, d->name);
+        break;
+    }
     default:
         break;
     }
@@ -611,6 +631,8 @@ const char *typed_confirmation(const struct context *c, enum action a,
     case ACT_RESIZE:
     case ACT_REPAIR:
         return p != NULL && (p->flags & DPART_PROTECTED) ? p->device : NULL;
+    case ACT_DISCARD_WRITES:
+        return c->layout->info.name;    /* the kernel asks for it */
     case ACT_MERGE:
         /* The kernel asks the second's name for deleting it, and the
          * first's for resizing it: both protected is not offered. */

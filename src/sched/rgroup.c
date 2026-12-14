@@ -218,6 +218,15 @@ void rgroup_wait_for_period(struct rgroup *g)
     }
 }
 
+void rgroup_charge_io(struct rgroup *g, uint64_t read_bytes, uint64_t written_bytes)
+{
+    check(g);
+    if (read_bytes != 0)
+        __atomic_add_fetch(&g->disk_read_bytes, read_bytes, __ATOMIC_RELAXED);
+    if (written_bytes != 0)
+        __atomic_add_fetch(&g->disk_written_bytes, written_bytes, __ATOMIC_RELAXED);
+}
+
 void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out)
 {
     check(g);
@@ -229,4 +238,6 @@ void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out)
     out->members = __atomic_load_n(&g->members, __ATOMIC_RELAXED);
     out->cpu_ns = __atomic_load_n(&g->cpu_ns, __ATOMIC_RELAXED);
     out->capped_periods = __atomic_load_n(&g->capped_periods, __ATOMIC_RELAXED);
+    out->disk_read_bytes = __atomic_load_n(&g->disk_read_bytes, __ATOMIC_RELAXED);
+    out->disk_written_bytes = __atomic_load_n(&g->disk_written_bytes, __ATOMIC_RELAXED);
 }

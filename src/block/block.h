@@ -29,6 +29,28 @@
  * The price: data written in the last few seconds is lost if the power
  * fails. That's the same trade-off every desktop OS makes; `sync` and a
  * clean shutdown make it safe.
+ *
+ * WHEN WRITES FAIL (G5, the owner's choice: kept, retried only when asked)
+ * A block the disk refuses three times in a row is not thrown away: it
+ * stays in the cache, dirty and QUARANTINED ("failed") - still readable,
+ * so what was written can still be read back and copied elsewhere. The
+ * disk turns read-only ("writes failed; unwritten data is kept"), so no
+ * new dirty data can pile up behind it: the quarantine can only hold what
+ * was dirty when the disk failed, which bounds its memory. Writing back
+ * (sync, the flusher, making room) skips failed blocks and never retries
+ * them on its own; block_sync of the disk - and of an encrypted volume on
+ * it, whose flush is a sync of the disk - returns -EIO while it has any.
+ * Then a person decides (the Disks app, the shell's `disk retry` and
+ * `disk discard`, both root's, through the disk manager's jobs):
+ *   block_retry_failed    try each failed block once more (a cable put
+ *                         back, a stick that cooled down); written ones
+ *                         are clean again, and when none is left a disk
+ *                         that was writable before is writable again;
+ *   block_discard_failed  drop them, loudly: that data is lost (counted in
+ *                         lost_writes; the disk stays read-only until it is
+ *                         plugged in again or Kovalen restarts, as when the
+ *                         cache gave up on its own before G5).
+ * A disk that goes away (unplugged) with failed blocks loses them, loudly.
  */
 #ifndef BLOCK_BLOCK_H
 #define BLOCK_BLOCK_H
@@ -101,7 +123,9 @@ struct block_device {
                                          * fail meanwhile. For `recover` and
                                          * `image`, to tell a gone disk from
                                          * bad sectors.                    */
-    uint64_t sectors_read, sectors_written;   /* at the driver level      */
+    /* Traffic at the driver level. Each is changed with an atomic add and
+     * read with an atomic load (block_io_snapshot): no lock guards them. */
+    uint64_t sectors_read, sectors_written;
     uint64_t io_errors;
     uint64_t plug;                      /* new at every block_register: the
                                          * same name with another number is
@@ -109,11 +133,25 @@ struct block_device {
     char     last_place[40];            /* where the disk service last mounted
                                          * it ("" = /diskN): a mount by hand
                                          * after an eject goes back there   */
-    uint64_t lost_writes;               /* whole disks: blocks the cache gave
-                                         * up on; the disk is read-only from
-                                         * the first, and block_sync fails */
+    uint64_t lost_writes;               /* whole disks: unwritten blocks that
+                                         * were dropped (block_discard_failed);
+                                         * the disk stays read-only, and every
+                                         * block_sync of it fails (atomic)  */
+    uint64_t failed_blocks;             /* whole disks: blocks whose writes
+                                         * failed, kept in the cache (WHEN
+                                         * WRITES FAIL); changed under the
+                                         * cache's lock, read atomically    */
+    bool     write_failed;              /* whole disks: held read-only for
+                                         * them; also closes the boot stick's
+                                         * own space (atomic)               */
+    bool     write_failed_ro;           /* ... and it was writable before:
+                                         * read_only was set for this alone,
+                                         * so a retry that writes everything
+                                         * may make it writable again       */
+    bool     write_retrying;            /* block_retry_failed is at work    */
     uint64_t read_ahead_next;           /* whole disks: block after the
-                                         * last read (sequential hint)     */
+                                         * last read (sequential hint; a
+                                         * relaxed atomic, see transfer)   */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
     bool     said_bitlocker;            /* storage logged it once (storage.c) */
@@ -166,7 +204,8 @@ void block_init(void);
 int  block_register(struct block_device *dev);
 /*
  * Remove a disk (and its partitions). Its cached data is DISCARDED - call
- * block_sync first if it matters. -EBUSY if it or a partition is in use
+ * block_sync first if it matters; blocks whose writes failed (see WHEN
+ * WRITES FAIL) are lost with a loud log line. -EBUSY if it or a partition is in use
  * (mounted: a "user") or claimed. Otherwise the disk and its partitions
  * leave the list at once - nobody can find them any more - and then this
  * WAITS until every reference (block_get) to the disk and its partitions
@@ -235,6 +274,8 @@ struct block_io_info {
     uint64_t io_errors;
     uint8_t  bus;                       /* enum block_bus                   */
     bool     read_only;
+    uint64_t failed_blocks;             /* unwritten blocks kept (4 KiB
+                                         * each: WHEN WRITES FAIL)          */
 };
 size_t block_io_snapshot(struct block_io_info *out, size_t max);
 
@@ -310,14 +351,34 @@ bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_
 /* ptable_write's write of the boot stick's main GPT (header and entries,
  * one command) while own_table_end is open: straight to the driver,
  * exactly these sectors - so sector 0, which shares a cache block with
- * them, is never written - and the cached copies updated. -EROFS outside
- * [1, own_table_end). */
+ * them, is never written - and the cached copies updated, holding them
+ * (locked) from before the write to after, so no writeback of an older
+ * copy can land on top of it. -EROFS outside [1, own_table_end). */
 int  block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
                            const void *buffer);
 
 /* Write every dirty block of `dev`'s disk (NULL: of all disks) and flush
- * the disks' own caches. 0 or -EIO if anything could not be written. */
+ * the disks' own caches. 0 or -EIO if anything could not be written - or
+ * was not written before and is still kept (WHEN WRITES FAIL), or was
+ * lost. A stacked disk (an encrypted volume) is always flushed: its flush
+ * syncs the disk under it, so its sync also says when that one failed. */
 int  block_sync(struct block_device *dev);
+
+/*
+ * WHEN WRITES FAIL (above). Both act on `dev`'s whole disk, from thread
+ * context, with a reference held; they are the disk manager's jobs
+ * (DISK_OP_RETRY_WRITES / DISK_OP_DISCARD_WRITES, root only), which check
+ * who asks - these do not.
+ * block_retry_failed: write each failed block once more. 0 when none is
+ * left (then the disk's own cache is flushed; a disk that was read-only
+ * only because of them is writable again - never one the boot options or
+ * the driver keep read-only), -EIO when some still fail (they stay kept,
+ * the disk read-only again), -EBUSY while another retry runs.
+ * block_discard_failed: drop them; returns the sectors lost (0: none), or
+ * -EBUSY while a retry runs.
+ */
+int     block_retry_failed(struct block_device *dev);
+int64_t block_discard_failed(struct block_device *dev);
 
 /* At power-off, after block_sync and the unmounts: each whole disk's
  * `shutdown` (struct block_ops). Returns how many confirmed. */
@@ -366,8 +427,18 @@ struct block_cache_stats {
     uint64_t blocks, max_blocks, dirty;
     uint64_t hits, misses, writebacks;
     uint64_t clustered_reads, clustered_writes;   /* multi-block commands */
+    uint64_t failed;            /* quarantined: writes failed, kept       */
+    uint64_t cap_waits;         /* times a thread waited at the hard cap  */
+    uint64_t waiting;           /* threads waiting there now              */
 };
 void block_cache_stats(struct block_cache_stats *out);
+/*
+ * The cache's size: max_blocks is where it starts reusing blocks; past
+ * twice that (THE HARD CAP, block.c) a thread waits for a block to be
+ * given back. Set at block_init from the RAM; this sets it (at least 4)
+ * and returns the old value - for tests, which must put it back.
+ */
+uint64_t block_cache_set_limit(uint64_t max);
 /* Free every cached block that is clean and unused (dirty ones stay: call
  * block_sync first). Returns how many. For leak tests that compare memory
  * before and after disk work: the cache otherwise keeps what it read. */

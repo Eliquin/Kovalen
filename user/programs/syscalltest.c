@@ -1623,8 +1623,8 @@ static void test_rgroups(void)
     EXPECT(st.cpu_permille, 250);
     EXPECT(st.processes, 0);
     CHECK(strcmp(st.name, "syscalltest") == 0);
-    EXPECT(st.reserved[0], 0);
-    EXPECT(st.reserved[1], 0);
+    EXPECT(st.disk_read_bytes, 0);              /* nobody in it yet */
+    EXPECT(st.disk_written_bytes, 0);
 
     /* The ABI's rule: reserved 0, a cap within the machine, a name with
      * its end, given only once. */

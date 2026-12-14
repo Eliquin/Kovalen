@@ -169,7 +169,13 @@ struct process_rgroup_stats {
     uint64_t cpu_ns;            /* run by its threads, in all                  */
     uint64_t capped_periods;    /* 100 ms periods it was held back in          */
     char     name[PROCESS_RGROUP_NAME_MAX];
-    uint64_t reserved[2];       /* 0                                           */
+    /* Disk bytes its processes read and wrote (G5; were reserved[2]): a
+     * read when the data came from the disk for it (not from the cache),
+     * a write when it handed the data to the disk layer - not later, when
+     * the cache writes it out (block/block.c, "WHO THE DISK TRAFFIC IS
+     * CHARGED TO"). */
+    uint64_t disk_read_bytes;
+    uint64_t disk_written_bytes;
 };
 _Static_assert(sizeof(struct process_rgroup_stats) == 96,
                "struct process_rgroup_stats is ABI");

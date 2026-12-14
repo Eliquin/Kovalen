@@ -167,6 +167,13 @@ struct thread {
     struct terminal   *terminal;
     /* The shell session this thread runs (shell/common.h), or NULL. */
     struct shell_session *shell_session;
+    /* block/block.c: > 0 while this thread is inside the driver of a
+     * STACKED disk (an encrypted volume) called by the block cache - the
+     * driver's own reads and writes of the disk under it come back into
+     * the cache. Such requests may pass the cache's hard cap (they pin one
+     * block each, and waiting there could deadlock), and are not charged
+     * to the resource group again. Only the thread itself touches it. */
+    uint32_t           block_nesting;
 
     /* ---- A program's threads only (proc/process.c, proc/syscall_thread.c) ---- */
     /* The FS segment base the program set for this thread (its thread-

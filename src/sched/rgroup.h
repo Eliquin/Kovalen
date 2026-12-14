@@ -22,7 +22,10 @@
  *    before. This is what keeps a background job - however low its
  *    priority - from keeping every processor busy, hot and drawing the
  *    battery (docs/AI.md section 7).
- *  - COUNTERS: CPU time, promised pages, members, periods spent capped.
+ *  - COUNTERS: CPU time, promised pages, members, periods spent capped,
+ *    and the bytes its processes read from and wrote to disks (G5,
+ *    rgroup_charge_io; what counts is said in block/block.c, "WHO THE
+ *    DISK TRAFFIC IS CHARGED TO").
  *
  * MEMBERSHIP IS FIXED FOR A PROCESS'S LIFE
  * A process gets its group when it is made (its parent's, or one named at
@@ -66,6 +69,8 @@ struct rgroup {
     uint64_t        cpu_ns;                 /* run by its threads, total  */
     uint32_t        members;                /* processes in it now        */
     uint64_t        capped_periods;         /* periods it ran out of time */
+    uint64_t        disk_read_bytes;        /* read from disks for it     */
+    uint64_t        disk_written_bytes;     /* written to disks for it    */
 
     /* The CPU cap's period (under lock). */
     uint64_t        period_start_ns;
@@ -113,12 +118,17 @@ static inline bool rgroup_throttled(const struct rgroup *g)
  * lock held. */
 void rgroup_wait_for_period(struct rgroup *g);
 
+/* Disk traffic done for a member (block/block.c): two relaxed atomic
+ * adds, no lock - callable from any thread context. */
+void rgroup_charge_io(struct rgroup *g, uint64_t read_bytes, uint64_t written_bytes);
+
 /* A consistent copy of the numbers, for statistics and tests. */
 struct rgroup_stats {
     uint64_t id;
     uint64_t memory_limit_pages, committed_pages;
     uint32_t cpu_cap_permille, members;
     uint64_t cpu_ns, capped_periods;
+    uint64_t disk_read_bytes, disk_written_bytes;
 };
 void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out);
 

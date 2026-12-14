@@ -61,6 +61,21 @@
  * background with root's password (checked first: -EACCES), STATUS
  * follows it and hands over the recovery key ONCE, at its end.
  *
+ * UNWRITTEN DATA (G5; block/block.h, WHEN WRITES FAIL)
+ * When a disk keeps refusing writes, what could not be written is KEPT
+ * in memory and the disk turns read-only; disk_info says how much
+ * (DISK_UNWRITTEN, unwritten_bytes). Two jobs, root's like every change,
+ * decide what happens to it:
+ *   DISK_OP_RETRY_WRITES    disk: write it once more (the disk is
+ *                           writable again when everything was written
+ *                           and only this had made it read-only)
+ *   DISK_OP_DISCARD_WRITES  disk, confirm = the disk's name: drop it -
+ *                           that data is lost; the disk stays read-only
+ *                           until it is plugged in again or Kovalen
+ *                           restarts
+ * Neither is refused for the disk being read-only: that is what they are
+ * for.
+ *
  * SAFETY RULES (fs/diskman.c enforces them; the app only mirrors them)
  *  - A read-only disk (nvme=rw / usbdisk=rw missing, write-protected) is
  *    never written: -EROFS.
@@ -128,6 +143,7 @@
 #define DISK_SYSTEM      (1u << 4)  /* holds /home (the accounts' files)     */
 #define DISK_EDITABLE    (1u << 5)  /* the table can be edited (state OK)    */
 #define DISK_TABLE_FULL  (1u << 6)  /* no free entry for another partition   */
+#define DISK_UNWRITTEN   (1u << 7)  /* writes failed: unwritten_bytes kept    */
 
 /* disk_info.table */
 #define DISK_TABLE_NONE     0u      /* empty: no table, no file system       */
@@ -188,6 +204,8 @@ struct disk_info {
     uint64_t first_usable;          /* the first sector a partition may use  */
     uint64_t usable_end;            /* ... and one past the last             */
     char     note[128];             /* the table's state in words            */
+    uint64_t unwritten_bytes;       /* DISK_UNWRITTEN: data kept in memory
+                                     * that the disk refused (G5)           */
 };
 
 struct disk_part {
@@ -256,6 +274,8 @@ struct disk_status {
 #define DISK_OP_MOUNT        9u     /* number                                */
 #define DISK_OP_UNMOUNT     10u     /* number                                */
 #define DISK_OP_REPAIR_TABLE 11u    /* GPT with one good copy: rewrite both   */
+#define DISK_OP_RETRY_WRITES   12u  /* the unwritten data: try it once more  */
+#define DISK_OP_DISCARD_WRITES 13u  /* ... or drop it (confirm: the disk)    */
 
 /* disk_request.flags */
 #define DISK_REQ_FORMAT         (1u << 0)   /* CREATE: format it FAT32 too   */

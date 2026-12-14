@@ -262,6 +262,11 @@ static void describe_locked(struct block_device *disk, struct disk_layout *l,
     }
     if (storage_removable(disk))
         info->flags |= DISK_REMOVABLE;
+    uint64_t failed = __atomic_load_n(&disk->failed_blocks, __ATOMIC_RELAXED);
+    if (failed > 0) {
+        info->flags |= DISK_UNWRITTEN;
+        info->unwritten_bytes = failed * 4096;      /* cache blocks of 4 KiB */
+    }
     if (block_in_use(disk))
         info->flags |= DISK_IN_USE;
 
@@ -630,7 +635,8 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
     const uint32_t known = DISK_REQ_FORMAT | DISK_REQ_MOUNT | DISK_REQ_REPAIR |
                            DISK_REQ_UNMOUNT_FIRST | DISK_REQ_SET_NAME | DISK_REQ_SET_TYPE |
                            DISK_REQ_SET_LABEL;
-    if (req->op < DISK_OP_NEW_TABLE || req->op > DISK_OP_REPAIR_TABLE || (req->flags & ~known))
+    if (req->op < DISK_OP_NEW_TABLE || req->op > DISK_OP_DISCARD_WRITES ||
+        (req->flags & ~known))
         return refuse(reply, reply_size, -EINVAL, "Unknown operation.");
     if (!terminated(req->disk, sizeof req->disk) || !terminated(req->name, sizeof req->name) ||
         !terminated(req->label, sizeof req->label) ||
@@ -649,6 +655,9 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
     if (req->op == DISK_OP_MERGE && (req->number == req->number2 || req->number == 0 ||
                                      req->number2 == 0))
         return refuse(reply, reply_size, -EINVAL, "Merging needs two different partitions.");
+    if (req->op == DISK_OP_DISCARD_WRITES && strcmp(req->confirm, req->disk) != 0)
+        return refuse(reply, reply_size, -EINVAL,
+                      "Discarding unwritten data needs the disk's name typed to confirm.");
 
     mutex_lock(&job_lock);
     if (current != NULL) {
@@ -1835,9 +1844,56 @@ static int op_repair_table(struct run *r)
     return err;
 }
 
+/* The unwritten data of a disk whose writes failed (block.h, WHEN WRITES
+ * FAIL): write it once more, or drop it. Neither reads the table. */
+static int op_unwritten(struct run *r, bool retry)
+{
+    struct block_device *disk = r->disk;
+    uint64_t kept = __atomic_load_n(&disk->failed_blocks, __ATOMIC_RELAXED);
+    storage_unlock();
+    char size[24];
+    size_text(kept * 4096, size, sizeof size);
+    if (kept == 0) {
+        say(r, "%s has no unwritten data. Nothing was done.", disk->name);
+        return 0;
+    }
+    if (retry) {
+        set_phase(r, 100, "Writing the unwritten data");
+        int err = block_retry_failed(disk);
+        uint64_t left = __atomic_load_n(&disk->failed_blocks, __ATOMIC_RELAXED);
+        if (err == 0) {
+            say(r, "The unwritten data of %s (%s) was written.%s", disk->name, size,
+                disk->read_only ? "" : " The disk can be written again.");
+        } else if (err == -EBUSY) {
+            say(r, "%s: a retry is already running.", disk->name);
+        } else if (left > 0) {
+            size_text(left * 4096, size, sizeof size);
+            say(r, "%s still refuses writes: %s of unwritten data is still kept, and the disk "
+                "stays read-only. Retry later, or discard it.", disk->name, size);
+        } else {
+            say(r, "The unwritten data of %s was written, but the disk could not make it "
+                "permanent (%s).", disk->name, error_name(err));
+        }
+        return err;
+    }
+    set_phase(r, 100, "Discarding the unwritten data");
+    int64_t lost = block_discard_failed(disk);
+    if (lost < 0) {
+        say(r, "%s: a retry is running; nothing was discarded.", disk->name);
+        return (int)lost;
+    }
+    size_text((uint64_t)lost * DISK_SECTOR, size, sizeof size);
+    say(r, "%s of unwritten data of %s was discarded: it is lost. The disk stays read-only "
+        "until it is plugged in again or Kovalen restarts.", size, disk->name);
+    return 0;
+}
+
 static bool op_writes(uint32_t op, uint32_t flags)
 {
-    if (op == DISK_OP_MOUNT || op == DISK_OP_UNMOUNT)
+    /* Retry and discard are what a disk read-only after failed writes is
+     * for: block_retry_failed decides what may be written. */
+    if (op == DISK_OP_MOUNT || op == DISK_OP_UNMOUNT || op == DISK_OP_RETRY_WRITES ||
+        op == DISK_OP_DISCARD_WRITES)
         return false;
     if (op == DISK_OP_CHECK)
         return flags & DISK_REQ_REPAIR;
@@ -1901,6 +1957,9 @@ static int run_job(struct run *r)
     } else if (block_claimed(r->disk)) {
         say(r, "%s is being changed by something else. Nothing was done.", r->disk->name);
         err = -EBUSY;
+    } else if (rq->op == DISK_OP_RETRY_WRITES || rq->op == DISK_OP_DISCARD_WRITES) {
+        set_phase(r, 0, "Checking");
+        return op_unwritten(r, rq->op == DISK_OP_RETRY_WRITES);
     } else if (ptable_read(r->disk, r->t) < 0) {
         say(r, "Out of memory. Nothing was done.");
         err = -ENOMEM;

@@ -73,7 +73,10 @@ void map_geometry(const uint64_t *sizes, size_t count, int32_t width, int32_t mi
 /* The actions, in toolbar order. */
 enum action {
     ACT_CREATE, ACT_DELETE, ACT_FORMAT, ACT_RESIZE, ACT_MERGE, ACT_CHECK, ACT_REPAIR,
-    ACT_EDIT, ACT_MOUNT, ACT_UNMOUNT, ACT_NEW_TABLE, ACT_REPAIR_TABLE, ACT_COUNT
+    ACT_EDIT, ACT_MOUNT, ACT_UNMOUNT, ACT_NEW_TABLE, ACT_REPAIR_TABLE,
+    /* The data a failing disk refused, kept in memory (DISK_UNWRITTEN):
+     * write it once more, or drop it. */
+    ACT_RETRY_WRITES, ACT_DISCARD_WRITES, ACT_COUNT
 };
 extern const char *const action_names[ACT_COUNT];
 

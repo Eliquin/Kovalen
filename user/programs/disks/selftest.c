@@ -312,6 +312,29 @@ static void test_rules(void)
     layout.info.flags |= DISK_BUSY;
     CHECK(!can(&c, ACT_CREATE, why));
     make_layout();
+    /* Unwritten data (G5): retry and discard - on a disk read-only because
+     * of it too - for root only; discard destroys and needs the name. */
+    CHECK(!can(&c, ACT_RETRY_WRITES, why));
+    CHECK_STR(why, "This disk has no unwritten data");
+    layout.info.flags |= DISK_UNWRITTEN | DISK_READ_ONLY;
+    layout.info.unwritten_bytes = 48 * 1024;
+    strlcpy(layout.info.read_only_reason, "writes failed; unwritten data is kept",
+            sizeof layout.info.read_only_reason);
+    CHECK(can(&c, ACT_RETRY_WRITES, why));
+    CHECK(can(&c, ACT_DISCARD_WRITES, why));
+    CHECK(!can(&c, ACT_DELETE, why));
+    CHECK(action_destroys(ACT_DISCARD_WRITES));
+    CHECK(!action_destroys(ACT_RETRY_WRITES));
+    CHECK(typed_confirmation(&c, ACT_DISCARD_WRITES, NULL) != NULL);
+    CHECK(typed_confirmation(&c, ACT_RETRY_WRITES, NULL) == NULL);
+    char loss[300];
+    loss_text(&c, ACT_DISCARD_WRITES, NULL, loss, sizeof loss);
+    CHECK(strstr(loss, "48 KiB") != NULL && strstr(loss, "loses it") != NULL);
+    c.root = false;
+    CHECK(!can(&c, ACT_RETRY_WRITES, why));
+    CHECK_STR(why, "Only root can change disks");
+    c.root = true;
+    make_layout();
     /* No disk at all. */
     struct context none = { NULL, NULL, true, false };
     CHECK(!can(&none, ACT_NEW_TABLE, why));

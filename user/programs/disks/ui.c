@@ -127,6 +127,7 @@ void icon_action(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, enum
         LINE(2.5f, 8, 13.5f, 8, 1.4f);
         break;
     case ACT_DELETE:                    /* a bin */
+    case ACT_DISCARD_WRITES:
         LINE(2, 4, 14, 4, 1.3f);
         LINE(6, 4, 6.5f, 2, 1.2f);
         LINE(6.5f, 2, 9.5f, 2, 1.2f);
@@ -186,6 +187,11 @@ void icon_action(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, enum
             LINE(8, 2, 5, 5, 1.3f);
             LINE(8, 2, 11, 5, 1.3f);
         }
+        break;
+    case ACT_RETRY_WRITES:              /* a circle arrow: once more */
+        gfx_draw_circle(s, SX(8), SY(8), (float)size * 5.5f / 16.0f, 1.3f, color);
+        LINE(10.5f, 2.2f, 13.5f, 3.2f, 1.3f);
+        LINE(10.5f, 2.2f, 11.2f, 5.4f, 1.3f);
         break;
     case ACT_NEW_TABLE:                 /* a grid */
     case ACT_REPAIR_TABLE:

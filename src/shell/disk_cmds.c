@@ -48,7 +48,8 @@ static const struct {
     { "name", DISK_SUB_NAME },         { "type", DISK_SUB_TYPE },
     { "check", DISK_SUB_CHECK },       { "repair", DISK_SUB_REPAIR },
     { "jobs", DISK_SUB_JOBS },         { "cancel", DISK_SUB_CANCEL },
-    { "grow", DISK_SUB_GROW },
+    { "grow", DISK_SUB_GROW },         { "retry", DISK_SUB_RETRY },
+    { "discard", DISK_SUB_DISCARD },
 };
 
 enum disk_subcommand disk_parse_subcommand(const char *word)
@@ -267,6 +268,8 @@ static const char *op_words(uint32_t op)
     case DISK_OP_MOUNT:        return "mount";
     case DISK_OP_UNMOUNT:      return "unmount";
     case DISK_OP_REPAIR_TABLE: return "repair table";
+    case DISK_OP_RETRY_WRITES: return "retry writes";
+    case DISK_OP_DISCARD_WRITES: return "discard unwritten data";
     default:                   return "?";
     }
 }
@@ -580,6 +583,11 @@ static void show_list(void)
             kprintf(", being changed");
         if (d->flags & DISK_READ_ONLY)
             kprintf(", read-only (%s)", d->read_only_reason);
+        if (d->flags & DISK_UNWRITTEN) {
+            char kept[24];
+            size_words(d->unwritten_bytes, kept, sizeof kept);
+            kprintf(", %s unwritten", kept);
+        }
         if (d->state != DISK_STATE_OK && d->note[0])
             kprintf(", %s", d->note);
         kprintf("\n");
@@ -610,6 +618,12 @@ static void show_disk(const char *name)
     kprintf(".\n");
     if (d->flags & DISK_READ_ONLY)
         kprintf("Read-only: %s.\n", d->read_only_reason);
+    if (d->flags & DISK_UNWRITTEN) {
+        char kept[24];
+        size_words(d->unwritten_bytes, kept, sizeof kept);
+        kprintf("Unwritten data: %s, kept in memory - 'disk retry %s' writes it again, "
+                "'disk discard %s' drops it.\n", kept, d->name, d->name);
+    }
     if (d->flags & DISK_BUSY)
         kprintf("Being changed right now (what it was before is shown).\n");
     if (d->state != DISK_STATE_OK || d->note[0])
@@ -1049,6 +1063,42 @@ static void do_repair_table(const char *name)
     kfree(l);
 }
 
+/*
+ * The data a failing disk refused, kept in memory (block.h, WHEN WRITES
+ * FAIL): write it once more, or drop it. Dropping destroys data, so the
+ * disk's name is typed back first (and goes to the kernel as `confirm`).
+ */
+static void do_unwritten(const char *name, bool retry)
+{
+    struct disk_layout *l = layout_of(name);
+    if (l == NULL)
+        return;
+    const struct disk_info *d = &l->info;
+    if (!(d->flags & DISK_UNWRITTEN)) {
+        kprintf("%s has no unwritten data.\n", d->name);
+        kfree(l);
+        return;
+    }
+    char kept[24];
+    size_words(d->unwritten_bytes, kept, sizeof kept);
+    struct disk_request r = request_for(retry ? DISK_OP_RETRY_WRITES : DISK_OP_DISCARD_WRITES,
+                                        l, NULL);
+    if (!retry) {
+        kprintf("%s of data written to %s could not be written and is kept in memory. "
+                "Discarding it loses it for good: files saved there may be incomplete.\n",
+                kept, d->name);
+        if (!typed_back("Type the disk's name", d->name)) {
+            kfree(l);
+            return;
+        }
+        strlcpy(r.confirm, d->name, sizeof r.confirm);
+    } else {
+        kprintf("Writing %s of unwritten data to %s again.\n", kept, d->name);
+    }
+    kfree(l);
+    start(&r);
+}
+
 /* ---------------------------------------------------------- the command -- */
 
 static void usage(void)
@@ -1060,6 +1110,7 @@ static void usage(void)
             "       disk resize PART SIZE    disk grow PART (ext4: fill the partition)\n"
             "       disk label|name|type PART TEXT\n"
             "       disk check PART [repair]    disk repair DISK (a GPT with one bad copy)\n"
+            "       disk retry DISK | discard DISK  (data a failing disk refused)\n"
             "  DISK is like usb0, PART like usb0p1; SIZE like 512M or 2G. Types: basic, "
             "linux, efi, ntfs, 0xNN.\n");
 }
@@ -1102,6 +1153,8 @@ void cmd_disk(const char *args)
     case DISK_SUB_GROW:      fits = n == 1; break;
     case DISK_SUB_CHECK:     fits = n == 1 || (n == 2 && strcmp(w[2], "repair") == 0); break;
     case DISK_SUB_REPAIR:    fits = n == 1; break;
+    case DISK_SUB_RETRY:     fits = n == 1; break;
+    case DISK_SUB_DISCARD:   fits = n == 1; break;
     default:                 fits = n == 2; break;      /* label, name, type */
     }
     if (!fits) {
@@ -1135,6 +1188,8 @@ void cmd_disk(const char *args)
     case DISK_SUB_GROW:      do_grow(w[1]); break;
     case DISK_SUB_CHECK:     do_check(w[1], n == 2); break;
     case DISK_SUB_REPAIR:    do_repair_table(w[1]); break;
+    case DISK_SUB_RETRY:     do_unwritten(w[1], true); break;
+    case DISK_SUB_DISCARD:   do_unwritten(w[1], false); break;
     default:                 do_set(sub, w[1], w[2]); break;
     }
 }

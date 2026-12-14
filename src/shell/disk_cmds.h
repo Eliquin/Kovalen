@@ -19,6 +19,9 @@
  *   disk type PART TYPE              basic, linux, efi, ntfs or 0xNN (MBR)
  *   disk check PART [repair]         check (and fix) a FAT32 volume
  *   disk repair DISK                 rewrite a GPT from its one good copy
+ *   disk retry DISK                  write the data a failing disk refused,
+ *                                    kept in memory, once more
+ *   disk discard DISK                drop that data (it is lost)
  *   disk jobs, disk cancel [JOB]     the disk jobs; stop one
  *
  * Every change is a job of the kernel's disk manager (fs/diskman.c), the
@@ -43,7 +46,7 @@ enum disk_subcommand {
     DISK_SUB_UNKNOWN, DISK_SUB_HELP, DISK_SUB_LIST, DISK_SUB_SHOW, DISK_SUB_NEW_TABLE,
     DISK_SUB_CREATE, DISK_SUB_DELETE, DISK_SUB_FORMAT, DISK_SUB_MERGE, DISK_SUB_RESIZE,
     DISK_SUB_LABEL, DISK_SUB_NAME, DISK_SUB_TYPE, DISK_SUB_CHECK, DISK_SUB_REPAIR,
-    DISK_SUB_JOBS, DISK_SUB_CANCEL, DISK_SUB_GROW,
+    DISK_SUB_JOBS, DISK_SUB_CANCEL, DISK_SUB_GROW, DISK_SUB_RETRY, DISK_SUB_DISCARD,
 };
 enum disk_subcommand disk_parse_subcommand(const char *word);
 /* Does it change a disk (root only)? */

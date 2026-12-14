@@ -9,6 +9,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
 #include "lib/crc32.h"
 #include "abi/disk.h"
 
@@ -677,4 +678,87 @@ KTEST(bootdisk_own_space_is_writable_without_usbdisk_rw_and_nothing_else)
     drop(stick);
     drop(other);
     drop(nvme);
+}
+
+/* ------------------------------------------- the own table vs the cache -- */
+
+static bool race_stop;                  /* __atomic */
+
+static int race_sync_main(void *argument)
+{
+    struct block_device *disk = argument;
+    while (!__atomic_load_n(&race_stop, __ATOMIC_ACQUIRE))
+        block_sync(disk);
+    return 0;
+}
+
+/*
+ * G5: block_write_own_table writes the boot stick's main GPT around the
+ * cache. A dirty, OLDER cached copy of those sectors (the block shares
+ * sector 0) must never be written over it by a block_sync running at the
+ * same moment: the cached blocks are held from before the direct write to
+ * after their copies are updated. A thread syncs the stick without a
+ * break while the table is written again and again; each time, the disk
+ * itself must end up with the new table.
+ */
+KTEST(bootdisk_own_table_write_is_not_undone_by_a_concurrent_block_sync)
+{
+    struct block_device *stick = gated_disk("ownrace", STICK, BLOCK_BUS_USB);
+    uint8_t *old = kmalloc(8 * 512), *new = kmalloc(8 * 512), *got = kmalloc(8 * 512);
+    KCHECK(stick != NULL && old != NULL && new != NULL && got != NULL);
+    uint8_t guid[16];
+    if (stick == NULL || old == NULL || new == NULL || got == NULL ||
+        bootdisk_test_write_iso_stick(stick, OWN_IMAGE, guid) != 0) {
+        KCHECK(!"setup failed");
+        kfree(old);
+        kfree(new);
+        kfree(got);
+        drop(stick);
+        return;
+    }
+    gate(stick);
+    struct bootdisk_media m = { 0 };
+    memcpy(m.gpt_disk_uuid, guid, 16);
+    bootdisk_pretend(&m);
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    KCHECK_EQ(stick->own_start, OWN_START);
+
+    __atomic_store_n(&race_stop, false, __ATOMIC_RELEASE);
+    struct thread *syncer = thread_create("kt own-table sync", race_sync_main, stick);
+    KCHECK(syncer != NULL);
+    int wrong = 0, failed = 0;
+    for (int round = 0; round < 200; round++) {
+        memset(old, 2 * round, 8 * 512);
+        memset(new, 2 * round + 1, 8 * 512);
+        /* An older copy, dirty in the cache - made by hand: the stick is
+         * read-only and these are its boot sectors. */
+        stick->read_only = false;
+        stick->table_write_open = true;
+        if (block_write(stick, 2, 8, old) != 0)
+            failed++;
+        stick->table_write_open = false;
+        stick->read_only = true;
+        /* What ptable_write does once bootdisk_check_own_table agreed. */
+        stick->own_table_end = 34;
+        if (block_write_own_table(stick, 2, 8, new) != 0)
+            failed++;
+        stick->own_table_end = 0;
+        if (block_sync(stick) != 0 || block_read_device(stick, 2, 8, got) != 0)
+            failed++;
+        else if (memcmp(got, new, 8 * 512) != 0)
+            wrong++;
+        if (block_read(stick, 2, 8, got) != 0 || memcmp(got, new, 8 * 512) != 0)
+            wrong++;                                /* the cache: the new one too */
+    }
+    __atomic_store_n(&race_stop, true, __ATOMIC_RELEASE);
+    if (syncer != NULL)
+        thread_join(syncer);
+    KCHECK_EQ(failed, 0);
+    KCHECK_EQ(wrong, 0);
+
+    bootdisk_pretend(NULL);
+    kfree(old);
+    kfree(new);
+    kfree(got);
+    drop(stick);
 }

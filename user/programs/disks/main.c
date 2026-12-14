@@ -133,6 +133,7 @@ static struct {
 
     enum focus focus;
     int      hover_disk, hover_item, hover_map, hover_tool;
+    int      hover_unwritten;       /* ACT_RETRY_WRITES / _DISCARD_WRITES, -1 */
     bool     hover_close;
     char     hint[200];             /* why the pointed-at action is greyed   */
 
@@ -165,6 +166,8 @@ struct layout {
     bool   tool_labels;
     struct gfx_rect header, message, banners, map, table;
     int    banner_count;
+    /* The unwritten-data banner's two buttons (empty: no such banner). */
+    struct gfx_rect retry, discard;
 };
 
 /* What the toolbar offers, left to right. Mount / Unmount share a place. */
@@ -189,6 +192,8 @@ static int banner_count(void)
     if (!app.root)
         n++;
     if (app.have_layout && (app.layout.info.flags & DISK_READ_ONLY))
+        n++;
+    if (app.have_layout && (app.layout.info.flags & DISK_UNWRITTEN))
         n++;
     if (app.have_layout && app.layout.info.state != DISK_STATE_OK)
         n++;
@@ -239,6 +244,17 @@ static void layout_compute(const struct gfx_surface *s, struct layout *l)
     y += HEADER_H;
     l->banner_count = banner_count();
     l->banners = gfx_rect_make(m.x + 16, y, m.w - 32, l->banner_count * (BANNER_H + 6));
+    if (app.have_layout && (app.layout.info.flags & DISK_UNWRITTEN)) {
+        /* Its place among the banners (draw_main's order), the buttons at
+         * its right end: Discard last, Retry writes before it. */
+        int index = (!app.root ? 1 : 0) + ((app.layout.info.flags & DISK_READ_ONLY) ? 1 : 0);
+        int32_t by = y + index * (BANNER_H + 6) + (BANNER_H - 26) / 2;
+        int32_t right = l->banners.x + l->banners.w - 6;
+        int32_t dw = look_button_width(action_names[ACT_DISCARD_WRITES]);
+        int32_t rw = look_button_width(action_names[ACT_RETRY_WRITES]);
+        l->discard = gfx_rect_make(right - dw, by, dw, 26);
+        l->retry = gfx_rect_make(right - dw - 6 - rw, by, rw, 26);
+    }
     y += l->banners.h;
     if (app.message[0]) {
         l->message = gfx_rect_make(m.x + 16, y, m.w - 32, 40);
@@ -737,6 +753,13 @@ static void open_dialog(enum action a)
         snprintf(d->body, sizeof d->body, "%s The good copy is written over the damaged one; "
                  "no partition changes.", app.layout.info.note);
         break;
+    case ACT_DISCARD_WRITES:
+        d->req = request_for(DISK_OP_DISCARD_WRITES);
+        d->req.number = 0;
+        d->req.expect_start = d->req.expect_sectors = 0;
+        snprintf(d->title, sizeof d->title, "Discard the unwritten data of %s?",
+                 app.disk_name);
+        break;
     default:
         d->kind = DLG_NONE;
         return;
@@ -745,7 +768,10 @@ static void open_dialog(enum action a)
     bool whole_disk = a == ACT_CREATE || a == ACT_DELETE || a == ACT_RESIZE ||
                       a == ACT_MERGE || a == ACT_NEW_TABLE || a == ACT_REPAIR_TABLE ||
                       (a == ACT_EDIT && d->show_type);
-    unmount_note(whole_disk ? NULL : p, note, sizeof note);
+    if (a == ACT_DISCARD_WRITES)
+        note[0] = '\0';                 /* nothing is unmounted for it */
+    else
+        unmount_note(whole_disk ? NULL : p, note, sizeof note);
     if (note[0]) {
         size_t used = strlen(d->body);
         strlcpy(d->body + used, note, sizeof d->body - used);
@@ -907,6 +933,13 @@ static void run_action(enum action a)
         start_job(&r);
         break;
     }
+    case ACT_RETRY_WRITES: {            /* nothing is lost by trying */
+        struct disk_request r = request_for(DISK_OP_RETRY_WRITES);
+        r.number = 0;
+        r.expect_start = r.expect_sectors = 0;
+        start_job(&r);
+        break;
+    }
     default:
         open_dialog(a);
         break;
@@ -991,6 +1024,7 @@ static const char *ok_label(enum action a)
     case ACT_EDIT:         return "Apply";
     case ACT_NEW_TABLE:    return "Erase disk";
     case ACT_REPAIR_TABLE: return "Repair";
+    case ACT_DISCARD_WRITES: return "Discard";
     default:               return "OK";
     }
 }
@@ -1233,7 +1267,8 @@ static void open_menu(int32_t x, int32_t y)
     app.menu_count = 0;
     static const enum action order[] = {
         ACT_CREATE, ACT_MOUNT, ACT_UNMOUNT, ACT_CHECK, ACT_REPAIR, ACT_FORMAT, ACT_RESIZE,
-        ACT_MERGE, ACT_EDIT, ACT_DELETE, ACT_NEW_TABLE, ACT_REPAIR_TABLE,
+        ACT_MERGE, ACT_EDIT, ACT_DELETE, ACT_NEW_TABLE, ACT_REPAIR_TABLE, ACT_RETRY_WRITES,
+        ACT_DISCARD_WRITES,
     };
     const struct disk_part *p = selected_part();
     for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
@@ -1245,6 +1280,9 @@ static void open_menu(int32_t x, int32_t y)
         if (a == ACT_UNMOUNT && (p == NULL || !(p->flags & DPART_MOUNTED)))
             continue;
         if (a == ACT_REPAIR_TABLE && !allowed(a, NULL, 0))
+            continue;
+        if ((a == ACT_RETRY_WRITES || a == ACT_DISCARD_WRITES) &&
+            !(app.layout.info.flags & DISK_UNWRITTEN))
             continue;
         app.menu_items[app.menu_count++] = a;
     }
@@ -1286,10 +1324,12 @@ static void draw_menu(struct gfx_surface *s, const struct layout *l)
         const char *shortcut = a == ACT_DELETE ? "Del" : a == ACT_EDIT ? "F2"
                              : a == ACT_CREATE ? "Ctrl+N" : NULL;
         char label[48];
-        snprintf(label, sizeof label, "%s%s", action_names[a],
+        snprintf(label, sizeof label, "%s%s",
+                 a == ACT_RETRY_WRITES ? "Retry unwritten data"
+                 : a == ACT_DISCARD_WRITES ? "Discard unwritten data" : action_names[a],
                  a == ACT_CREATE || a == ACT_DELETE || a == ACT_FORMAT || a == ACT_RESIZE ||
                  a == ACT_MERGE || a == ACT_REPAIR || a == ACT_EDIT || a == ACT_NEW_TABLE ||
-                 a == ACT_REPAIR_TABLE ? "..." : "");
+                 a == ACT_REPAIR_TABLE || a == ACT_DISCARD_WRITES ? "..." : "");
         look_menu_item(s, row, label, shortcut,
                        (ok ? 0 : LOOK_OFF) | (i == app.menu_hover ? LOOK_HOT : 0));
         icon_action(s, row.x + 8, row.y + 6, 16, a, ok ? COLOR_TEXT_2 : LOOK_DISABLED);
@@ -1687,6 +1727,27 @@ static void draw_main(struct gfx_surface *s, const struct layout *l)
                     text, true);
         y += BANNER_H + 6;
     }
+    if (d->flags & DISK_UNWRITTEN) {
+        /* The data the disk refused, kept in memory: the person decides. */
+        char kept[24], text[80];
+        format_size(d->unwritten_bytes, kept, sizeof kept);
+        snprintf(text, sizeof text, "Unwritten data: %s", kept);
+        struct gfx_rect r = gfx_rect_make(l->banners.x, y, l->retry.x - 6 - l->banners.x,
+                                          BANNER_H);
+        draw_banner(s, gfx_rect_make(l->banners.x, y, l->banners.w, BANNER_H), COLOR_DANGER,
+                    "", false);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 36, r.y, r.w - 44, r.h), text,
+                         GFX_ALIGN_LEFT, COLOR_TEXT);
+        bool retry_ok = allowed(ACT_RETRY_WRITES, NULL, 0);
+        bool discard_ok = allowed(ACT_DISCARD_WRITES, NULL, 0);
+        look_button(s, l->retry, action_names[ACT_RETRY_WRITES], LOOK_BUTTON_NORMAL,
+                    (app.hover_unwritten == ACT_RETRY_WRITES ? LOOK_HOT : 0) |
+                    (retry_ok ? 0 : LOOK_OFF));
+        look_button(s, l->discard, action_names[ACT_DISCARD_WRITES], LOOK_BUTTON_DANGER,
+                    (app.hover_unwritten == ACT_DISCARD_WRITES ? LOOK_HOT : 0) |
+                    (discard_ok ? 0 : LOOK_OFF));
+        y += BANNER_H + 6;
+    }
     if (d->state != DISK_STATE_OK) {
         char text[200];
         snprintf(text, sizeof text, "%s%s", d->note[0] ? d->note : "The table is unusual",
@@ -2027,6 +2088,17 @@ static void on_pointer(const struct input_event *e)
             app.hint[0] = '\0';
         app_dirty(DIRTY_TOOLBAR | DIRTY_STATUS);
     }
+    int unwritten = gfx_rect_contains(l.retry, e->x, e->y) ? ACT_RETRY_WRITES
+                  : gfx_rect_contains(l.discard, e->x, e->y) ? ACT_DISCARD_WRITES : -1;
+    if (unwritten != app.hover_unwritten) {
+        app.hover_unwritten = unwritten;
+        char why[160];
+        if (unwritten >= 0 && !allowed((enum action)unwritten, why, sizeof why))
+            snprintf(app.hint, sizeof app.hint, "%s: %s", action_names[unwritten], why);
+        else if (tool < 0)
+            app.hint[0] = '\0';
+        app_dirty(DIRTY_MAIN | DIRTY_STATUS);
+    }
     bool close = gfx_rect_contains(l.close, e->x, e->y);
     if (close != app.hover_close) {
         app.hover_close = close;
@@ -2065,6 +2137,10 @@ static void on_pointer(const struct input_event *e)
         run_action(a);
         return;
     }
+    if (unwritten >= 0 && left) {
+        run_action((enum action)unwritten);
+        return;
+    }
     if (disk >= 0) {
         choose_disk(disk);
         app.focus = FOCUS_DISKS;
@@ -2101,6 +2177,7 @@ int main(int argc, char **argv)
     app.disk = -1;
     app.item = -1;
     app.hover_disk = app.hover_item = app.hover_map = app.hover_tool = -1;
+    app.hover_unwritten = -1;
     app.focus = FOCUS_DISKS;
     poll_status();
 

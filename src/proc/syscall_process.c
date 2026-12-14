@@ -438,6 +438,8 @@ static int64_t rgroup_stats_op(uint64_t handle, uint64_t user_out)
     out.processes = st.members;
     out.cpu_ns = st.cpu_ns;
     out.capped_periods = st.capped_periods;
+    out.disk_read_bytes = st.disk_read_bytes;
+    out.disk_written_bytes = st.disk_written_bytes;
     strlcpy(out.name, g->name, sizeof out.name);
     kobject_put(object);
     return copy_to_user((void *)user_out, &out, sizeof out) < 0 ? -EFAULT : 0;
