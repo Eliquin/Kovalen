@@ -1697,6 +1697,27 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   QEMU): 0 better, 0 worse, 8 the same; the stages' own times within
   the boot-to-boot noise (whole kernel 1395 -> 1441 ms). Left: K371
   (the chipset's TCO watchdog, option 3A, in G6)
+  Third part, `src/arch` (14 December 2026, from the outside review;
+  agreed with the owner). Benchmarks first: arch_bench.c (arch.irq: an
+  interrupt sent to this CPU and to another until its handler ran;
+  arch.tlb: invlpg, the whole local TLB, a kernel page invalidated
+  everywhere with the others asleep and busy; arch.fpu: save and
+  restore, the mode in use and FXSAVE). Fixed: a lazy CPU could lose a
+  TLB note - a second note wrote STALE over STALE during the waking
+  CPU's flush, and its swap after the flush succeeded; every note now
+  raises a count in the word (tlb_lazy_note, tlb_lazy_settle), and
+  KTEST tlb_lazy_note_during_the_wake_up_flush_is_not_lost fails on the
+  old protocol (checked) and passes. The TLB and idle statistics use
+  relaxed atomic loads and stores (one writer each); the idle tables
+  are installed at most twice a boot (CPUID's, then _CST), a third is
+  refused (KTEST); irq_vector_count reads a slot under the table lock.
+  Not changed: the review's "RSP/SS not pushed from the kernel" is the
+  32-bit rule - 64-bit mode always pushes SS:RSP (SDM 6.14.2), said in
+  idt.h. Tests: the arch KTESTs 36/36 (4 and 1 CPUs); the TLB tests 10
+  times on 4 CPUs, 30/30, 0 stale reads. Measured (5 boots each,
+  alternated, QEMU without XSAVE): 0 better, 0 worse, 8 the same. Not
+  measured here: XSAVE against FXSAVE and the idle states' residency
+  (need the Legion)
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
