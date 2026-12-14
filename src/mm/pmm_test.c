@@ -9,6 +9,8 @@
 #include "mm/memory.h"
 #include "lib/string.h"
 #include "test/ktest.h"
+#include "drivers/timer.h"
+#include "lib/kprintf.h"
 
 static uint64_t free_pages_now(void)
 {
@@ -339,4 +341,63 @@ KTEST(pmm_bitmap_matches_counters_through_alloc_and_free)
     pmm_get_stats(&stats);
     KCHECK_EQ(stats.waiting_pages, 0);
     KCHECK_EQ(stats.lost_pages, 0);
+}
+
+/*
+ * Runs of every length around a word's 64 pages, started from a word
+ * that is partly used: the whole-word fast path in alloc_pages_once must
+ * neither hand out a page twice nor stop a page short. Also times the
+ * search, so a change to it shows in the log.
+ */
+KTEST(pmm_runs_across_whole_free_words_are_exact)
+{
+    char problem[128];
+    uint64_t before = free_pages_now();
+
+    /* One page taken first, so the next run starts inside a word. */
+    phys_addr_t odd = pmm_alloc_page();
+    KCHECK(odd != PHYS_NULL);
+
+    static const size_t sizes[] = { 1, 2, 63, 64, 65, 127, 128, 129, 191, 256, 300 };
+    enum { N = sizeof sizes / sizeof sizes[0] };
+    phys_addr_t runs[N];
+    for (size_t i = 0; i < N; i++) {
+        runs[i] = pmm_alloc_pages(sizes[i]);
+        KCHECK(runs[i] != PHYS_NULL);
+        if (runs[i] == PHYS_NULL)
+            continue;
+        KCHECK_EQ(pmm_check_free(runs[i], sizes[i]), PMM_FREE_OK);
+        /* No run overlaps an earlier one, or the single page. */
+        phys_addr_t end = runs[i] + sizes[i] * PAGE_SIZE;
+        KCHECK(odd < runs[i] || odd >= end);
+        for (size_t j = 0; j < i; j++) {
+            if (runs[j] == PHYS_NULL)
+                continue;
+            phys_addr_t jend = runs[j] + sizes[j] * PAGE_SIZE;
+            KCHECK(end <= runs[j] || runs[i] >= jend);
+        }
+    }
+    KCHECK_EQ(free_pages_now(), before - 1 - (1 + 2 + 63 + 64 + 65 + 127 + 128 + 129 + 191 + 256 + 300));
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    for (size_t i = 0; i < N; i++)
+        if (runs[i] != PHYS_NULL)
+            pmm_free_pages(runs[i], sizes[i]);
+    pmm_free_page(odd);
+    KCHECK_EQ(free_pages_now(), before);
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    /* The time a 256-page search takes (allocated and freed again). */
+    enum { ROUNDS = 200 };
+    uint64_t start = timer_uptime_ns();
+    for (int i = 0; i < ROUNDS; i++) {
+        phys_addr_t r = pmm_alloc_pages(256);
+        KCHECK(r != PHYS_NULL);
+        if (r != PHYS_NULL)
+            pmm_free_pages(r, 256);
+    }
+    uint64_t took = timer_uptime_ns() - start;
+    kprintf("    pmm: a 256-page run found and freed in %lu ns on average\n",
+            took / ROUNDS);
+    KCHECK_EQ(free_pages_now(), before);
 }

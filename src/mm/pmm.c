@@ -432,16 +432,38 @@ static phys_addr_t alloc_pages_once(size_t count)
         return PHYS_NULL;
     }
 
-    /* Walk the bitmap looking for `count` free pages in a row. */
+    /* Walk the bitmap looking for `count` free pages in a row. This runs
+     * with interrupts off, so whole words are taken in one step: on a
+     * 16 GiB machine that is 65536 words instead of 4 million bits. */
     uint64_t run_start = 0;
     uint64_t run_length = 0;
     uint64_t page = 0;
     while (page < page_count) {
-        /* A full word breaks any run; skip all 64 pages at once. */
-        if (page % 64 == 0 && bitmap[page / 64] == WORD_FULL) {
-            run_length = 0;
-            page += 64;
-            continue;
+        if (page % 64 == 0) {
+            uint64_t word = bitmap[page / 64];
+            /* A full word breaks any run; skip all 64 pages at once. */
+            if (word == WORD_FULL) {
+                run_length = 0;
+                page += 64;
+                continue;
+            }
+            /* An empty word adds 64 pages to the run. (The bits past
+             * page_count are always set, so an empty word lies wholly
+             * inside the bitmap; the check costs nothing.) */
+            if (word == 0 && page + 64 <= page_count) {
+                if (run_length == 0)
+                    run_start = page;
+                if (count - run_length <= 64) {
+                    mark_pages(run_start, count, true);
+                    free_pages -= count;
+                    note_low_water();
+                    spin_unlock_irqrestore(&pmm_lock, flags);
+                    return run_start * PAGE_SIZE;
+                }
+                run_length += 64;
+                page += 64;
+                continue;
+            }
         }
         if (page_is_used(page)) {
             run_length = 0;

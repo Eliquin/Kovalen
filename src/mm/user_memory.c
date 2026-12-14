@@ -53,10 +53,25 @@ int user_memory_commit(size_t *committed, size_t limit, size_t pages)
         return 0;
     if (pages > limit || *committed > limit - pages)
         return -ENOMEM;
-    if (unbacked_pages() + (int64_t)pages > takeable_pages())
-        return -ENOMEM;
+    /* The check and the promise are one step: two programs mapping at
+     * the same moment on two processors must not both pass the check
+     * with room for only one of them (each would then meet a refused
+     * first touch later, the very thing the promise is for). A
+     * compare-and-swap on the total either adds our pages to the total
+     * we checked against, or sees that it moved and checks again. The
+     * free RAM itself may still change meanwhile (the page cache, the
+     * kernel), as it always could: what is promised never exceeds what
+     * was takeable at the moment of some check. */
+    int64_t takeable = takeable_pages();
+    uint64_t total = __atomic_load_n(&committed_total, __ATOMIC_RELAXED);
+    do {
+        int64_t backed = (int64_t)__atomic_load_n(&backed_total, __ATOMIC_RELAXED);
+        int64_t unbacked = (int64_t)total > backed ? (int64_t)total - backed : 0;
+        if (unbacked + (int64_t)pages > takeable)
+            return -ENOMEM;
+    } while (!__atomic_compare_exchange_n(&committed_total, &total, total + pages, false,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     *committed += pages;
-    __atomic_add_fetch(&committed_total, pages, __ATOMIC_RELAXED);
     return 0;
 }
 

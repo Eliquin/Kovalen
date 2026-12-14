@@ -159,6 +159,64 @@ KTEST(commit_accounting_refuses_more_than_the_machine_has)
 }
 
 /*
+ * Promises made at the same moment on several processors: the check and
+ * the promise are one step (G1, user_memory_commit), so with room for one
+ * promise of this size at a time, two never hold one together. Four
+ * threads try 2000 times each; on one processor this still checks the
+ * accounting comes back to where it started.
+ */
+struct commit_race {
+    size_t pages;
+    int holders;                /* threads holding a promise right now */
+    int most_holders;           /* the most ever seen at once          */
+    int granted;
+};
+
+static int commit_race_thread(void *argument)
+{
+    struct commit_race *race = argument;
+    for (int i = 0; i < 2000; i++) {
+        size_t mine = 0;
+        if (user_memory_commit(&mine, SIZE_MAX, race->pages) != 0)
+            continue;
+        int now = __atomic_add_fetch(&race->holders, 1, __ATOMIC_SEQ_CST);
+        int most = __atomic_load_n(&race->most_holders, __ATOMIC_RELAXED);
+        while (now > most &&
+               !__atomic_compare_exchange_n(&race->most_holders, &most, now, false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+        __atomic_add_fetch(&race->granted, 1, __ATOMIC_RELAXED);
+        for (volatile int spin = 0; spin < 200; spin++)
+            ;
+        __atomic_sub_fetch(&race->holders, 1, __ATOMIC_SEQ_CST);
+        user_memory_uncommit(&mine, race->pages);
+    }
+    return 0;
+}
+
+KTEST(commit_accounting_holds_when_promises_race)
+{
+    uint64_t promised_before = user_memory_promised_pages();
+    uint64_t takeable = free_pages() + page_cache_clean_pages();
+    KCHECK(takeable > USER_MEMORY_RESERVE_PAGES + promised_before + 64);
+    /* More than half of what can still be promised: one fits, two don't. */
+    struct commit_race race = {
+        .pages = (takeable - USER_MEMORY_RESERVE_PAGES - promised_before) / 2 + 16,
+    };
+    struct thread *threads[4];
+    for (int i = 0; i < 4; i++)
+        threads[i] = thread_create("commit race", commit_race_thread, &race);
+    for (int i = 0; i < 4; i++) {
+        KCHECK(threads[i] != NULL);
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+    }
+    KCHECK(race.granted > 0);
+    KCHECK_EQ(race.most_holders, 1);
+    KCHECK_EQ(user_memory_promised_pages(), promised_before);
+}
+
+/*
  * A program that was promised memory, when the RAM is gone by the time it
  * touches it, and it is the biggest program its account could end: only it
  * is ended (EXIT_OUT_OF_MEMORY). Another account's program is never chosen
