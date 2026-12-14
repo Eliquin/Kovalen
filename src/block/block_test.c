@@ -639,7 +639,7 @@ static uint64_t failed_of(const char *name)
  */
 KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
 {
-    struct block_device *dev = make_flaky("ktfail0", 4096);
+    struct block_device *dev = make_flaky("ktkeep0", 4096);
     KCHECK(dev != NULL);
     uint8_t *buffer = kmalloc(32 * SECTOR_SIZE);
     KCHECK(buffer != NULL);
@@ -657,7 +657,7 @@ KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
     __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
     KCHECK_EQ(block_sync(dev), -EIO);
     KCHECK_EQ(dev->failed_blocks, 4);
-    KCHECK_EQ(failed_of("ktfail0"), 4);
+    KCHECK_EQ(failed_of("ktkeep0"), 4);
     KCHECK(dev->read_only && dev->write_failed && dev->write_failed_ro);
     KCHECK(strstr(dev->read_only_reason, "unwritten data is kept") != NULL);
     KCHECK_EQ(dev->lost_writes, 0);
@@ -706,7 +706,7 @@ KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
     static char text[4096];
     size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
     text[n] = '\0';
-    KCHECK(strstr(text, "ktfail0: 8 sectors (4 KiB) that could not be written were discarded")
+    KCHECK(strstr(text, "ktkeep0: 8 sectors (4 KiB) that could not be written were discarded")
            != NULL);
     KCHECK_EQ(dev->failed_blocks, 0);
     KCHECK_EQ(dev->lost_writes, 1);
@@ -742,8 +742,8 @@ KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
  */
 KTEST(block_eviction_skips_failed_blocks_and_does_not_spin)
 {
-    struct block_device *dev = make_flaky("ktfail1", 2048);
-    struct block_device *other = make_disk("ktfail1b", 400 * 8);
+    struct block_device *dev = make_flaky("ktkeep1", 2048);
+    struct block_device *other = make_disk("ktkeep1b", 400 * 8);
     uint8_t *buffer = kmalloc(8 * SECTOR_SIZE);
     KCHECK(dev != NULL && other != NULL && buffer != NULL);
     if (dev == NULL || other == NULL || buffer == NULL) {
@@ -804,7 +804,7 @@ KTEST(block_unregister_with_failed_blocks_says_the_data_is_lost)
     block_cache_stats(&st0);
     struct mem_snapshot before, after;
     mem_snapshot_now(&before);
-    struct block_device *dev = make_flaky("ktfail2", 2048);
+    struct block_device *dev = make_flaky("ktkeep2", 2048);
     KCHECK(dev != NULL);
     if (dev == NULL)
         return;
@@ -822,7 +822,7 @@ KTEST(block_unregister_with_failed_blocks_says_the_data_is_lost)
     static char text[4096];
     size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
     text[n] = '\0';
-    KCHECK(strstr(text, "ktfail2: removed with 16 sectors (8 KiB) that could not be written")
+    KCHECK(strstr(text, "ktkeep2: removed with 16 sectors (8 KiB) that could not be written")
            != NULL);
     block_cache_stats(&st1);
     KCHECK_EQ(st1.failed, f0.failed - 2);

@@ -511,11 +511,16 @@ static bool devices_match_table(struct block_device *disk, struct ptable *t)
     return children == good;
 }
 
-/* Undo what the failed writes did to the RAM disk's state, to drop it. */
+/* Undo what the failed writes did to the RAM disk's state, to drop it:
+ * the blocks the cache kept unwritten (block.h, WHEN WRITES FAIL) are
+ * dropped, and the disk made writable again. */
 static void heal(struct block_device *disk, const struct block_ops *working)
 {
     disk->ops = working;
+    block_discard_failed(disk);
     disk->read_only = false;
+    disk->write_failed = false;
+    disk->write_failed_ro = false;
     disk->lost_writes = 0;
     disk->read_only_reason[0] = '\0';
 }
@@ -557,8 +562,8 @@ KTEST(partition_devices_match_the_disk_after_a_failed_table_write)
 
     /* Every write fails: the devices still match the table every reader
      * of the disk is given. (Which table that is belongs to the cache:
-     * block.c keeps a block it gave up writing, so it reads the new
-     * table back although the device kept the old one.) */
+     * block.c keeps a block it could not write (WHEN WRITES FAIL), so it
+     * reads the new table back although the device kept the old one.) */
     KCHECK_EQ(put_gpt(disk, DISK, 2, NULL), 0);
     KCHECK_EQ(block_sync(disk), 0);
     KCHECK_EQ(block_scan_partitions(disk), 2);
