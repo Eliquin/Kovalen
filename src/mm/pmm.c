@@ -34,6 +34,39 @@
  *    the same page to two users later (one of the nastiest bug types).
  *  - Page 0 is never handed out, so PHYS_NULL (0) can mean "failed".
  *  - All bitmap access happens under an interrupt-safe spinlock.
+ *
+ * PER-CPU PAGE CACHES (PLAN.md K356)
+ * With one lock for the whole bitmap, four CPUs taking single pages spent
+ * most of their time waiting for each other (QEMU, 4 CPUs: 4.6 million
+ * pages a second from one thread, 2.2 million from four). So each CPU
+ * keeps a small stash of free single pages (Linux's per-CPU page lists do
+ * the same): pmm_alloc_page and pmm_free_page use only the CPU's own
+ * stash, under its own lock, which no other CPU takes in the normal case.
+ * The stash is filled from the bitmap and emptied into it PCP_BATCH pages
+ * at a time, under pmm_lock - one global lock round trip per batch
+ * instead of per page. Runs (pmm_alloc_pages/pmm_free_pages of more than
+ * one page) still go to the bitmap directly.
+ *
+ *  - A page in a stash is "used" in the bitmap, and marked in a second
+ *    bitmap, `cached_map`. The free checks treat it as free: freeing it
+ *    again is a double free (PMM_FREE_NOT_ALLOCATED), even though the
+ *    page is still taken in the main bitmap. The marks change only with
+ *    atomic read-modify-write operations, so a double free of the same
+ *    page on two CPUs at once is still caught (see free_page_cached).
+ *  - free_pages counts the bitmap's free pages; a stash's pages count as
+ *    free in the statistics (pmm_get_stats adds them up), so the numbers
+ *    tests compare stay exact whatever the stashes hold.
+ *  - Running out: when the bitmap has no free page, every CPU's stash is
+ *    emptied into it before an allocation fails (pmm_drain_cpu_caches),
+ *    and a run that doesn't fit is retried after the same.
+ *  - Locks: a stash's lock is taken with interrupts off (allocations from
+ *    interrupt handlers stay safe) and always BEFORE pmm_lock; the
+ *    statistics and the consistency check take every stash's lock in CPU
+ *    order, then pmm_lock, so they see the stashes and the bitmap at one
+ *    moment.
+ *  - The stashes are static arrays indexed by CPU number: usable as soon
+ *    as the CPU has its per-CPU data (its GS base, set before it takes any
+ *    lock), on the boot CPU from the first allocation on.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -43,16 +76,21 @@
 #include "lib/panic.h"
 #include "lib/kprintf.h"
 #include "sync/spinlock.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
 
 /* Usable regions, after cleanup (pmm_layout_build): page aligned, sorted,
  * non-overlapping. `end` is EXCLUSIVE (the first byte after the region). */
 static struct pmm_layout layout;
 
 static uint64_t *bitmap;        /* virtual address of the bitmap           */
-static uint64_t  bitmap_words;  /* number of 64-bit words in it            */
+static uint64_t *cached_map;    /* 1 bit per page: in a CPU's stash. Right
+                                 * after `bitmap`, in the same pages; only
+                                 * changed with atomic operations         */
+static uint64_t  bitmap_words;  /* number of 64-bit words in each map      */
 static uint64_t  page_count;    /* pages covered by the bitmap             */
 static phys_addr_t bitmap_phys; /* physical location of the bitmap         */
-static uint64_t  bitmap_pages;  /* pages the bitmap occupies               */
+static uint64_t  bitmap_pages;  /* pages both maps occupy                  */
 
 static uint64_t  total_pages;   /* pages we hand out (excl. bitmap, page 0)*/
 static uint64_t  free_pages;
@@ -79,11 +117,50 @@ static struct spinlock pmm_lock = SPINLOCK_INIT("pmm");
 
 #define WORD_FULL (~0ull)
 
+/*
+ * One CPU's stash of free single pages (PER-CPU PAGE CACHES above).
+ * PCP_PAGES at most (256 KiB a CPU); when it is empty PCP_BATCH pages come
+ * from the bitmap, when it is full PCP_BATCH go back - half, so a CPU that
+ * alternates between taking and giving at the edge doesn't go to the
+ * bitmap every time. Own cache line: the CPUs don't share one.
+ */
+#define PCP_PAGES 64
+#define PCP_BATCH 32
+struct pcp {
+    struct spinlock lock;
+    uint32_t        count;
+    phys_addr_t     pages[PCP_PAGES];
+} __attribute__((aligned(64)));
+static struct pcp pcps[MAX_CPUS];
+
 /* ------------------------------------------------------- bitmap helpers -- */
 
 static inline bool page_is_used(uint64_t page)
 {
     return (bitmap[page / 64] >> (page % 64)) & 1;
+}
+
+/* The same, read once and whole: for the checks made without pmm_lock,
+ * while another CPU may change other bits of the word. */
+static inline bool page_is_used_unlocked(uint64_t page)
+{
+    return (__atomic_load_n(&bitmap[page / 64], __ATOMIC_SEQ_CST) >> (page % 64)) & 1;
+}
+
+static inline bool page_is_cached(uint64_t page)
+{
+    return (__atomic_load_n(&cached_map[page / 64], __ATOMIC_SEQ_CST) >> (page % 64)) & 1;
+}
+
+/* Set or clear a page's "in a stash" mark; returns whether it was set
+ * before. Atomic: other CPUs change other bits of the word without
+ * pmm_lock (SEQ_CST: also a full barrier, see free_page_cached). */
+static inline bool cached_mark(uint64_t page, bool set)
+{
+    uint64_t bit = 1ull << (page % 64);
+    uint64_t old = set ? __atomic_fetch_or(&cached_map[page / 64], bit, __ATOMIC_SEQ_CST)
+                       : __atomic_fetch_and(&cached_map[page / 64], ~bit, __ATOMIC_SEQ_CST);
+    return (old & bit) != 0;
 }
 
 /* Mark `count` pages starting at `first` as used (true) or free (false).
@@ -250,7 +327,8 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
      *    usable address. (Holes in between cost a few bits; that's fine.) */
     page_count = layout.regions[layout.count - 1].end / PAGE_SIZE;
     bitmap_words = (page_count + 63) / 64;
-    bitmap_pages = ALIGN_UP(bitmap_words * sizeof(uint64_t), PAGE_SIZE) / PAGE_SIZE;
+    /* Two maps of that size: "used" and "in a CPU's stash". */
+    bitmap_pages = ALIGN_UP(2 * bitmap_words * sizeof(uint64_t), PAGE_SIZE) / PAGE_SIZE;
 
     /* 3. Find a place for it: the first FREE region big enough. Never use
      *    physical page 0 (see PHYS_NULL in memory.h). */
@@ -273,6 +351,12 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
     /* 4. Start with EVERYTHING marked used, then free only what is usable.
      *    Anything we forget about stays "used" - the safe default. */
     memset(bitmap, 0xFF, bitmap_words * sizeof(uint64_t));
+    cached_map = bitmap + bitmap_words;
+    memset(cached_map, 0, bitmap_words * sizeof(uint64_t));
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        pcps[i].lock = (struct spinlock)SPINLOCK_INIT("pmm cpu cache");
+        pcps[i].count = 0;
+    }
 
     uint64_t usable_pages = 0;
     for (size_t i = 0; i < layout.count; i++) {
@@ -322,7 +406,9 @@ uint64_t pmm_reclaim(void)
             mark_pages(base / PAGE_SIZE, count, false);
             reclaimed += count;
         }
-        layout.regions[i].waiting = false;
+        /* Atomic: the free checks made without pmm_lock read it
+         * (page_status_unlocked). */
+        __atomic_store_n(&layout.regions[i].waiting, false, __ATOMIC_RELEASE);
     }
     total_pages += reclaimed;
     free_pages += reclaimed;
@@ -352,17 +438,12 @@ static bool relieve_shortage(size_t pages)
     return handler != NULL && handler(pages + SHORTAGE_BATCH) > 0;
 }
 
-static phys_addr_t alloc_page_once(void)
+/*
+ * Take one free page from the bitmap (page number). The caller holds
+ * pmm_lock and has checked free_pages > 0.
+ */
+static uint64_t take_page_locked(void)
 {
-    KASSERT(initialized);
-    uint64_t flags = spin_lock_irqsave(&pmm_lock);
-
-    if (free_pages == 0) {
-        failed_requests++;
-        spin_unlock_irqrestore(&pmm_lock, flags);
-        return PHYS_NULL;
-    }
-
     /* Look at every word once, starting at the hint and wrapping around. */
     uint64_t word = search_hint;
     for (uint64_t checked = 0; checked < bitmap_words; checked++) {
@@ -377,10 +458,8 @@ static phys_addr_t alloc_page_once(void)
 
             bitmap[word] |= 1ull << bit;
             free_pages--;
-            note_low_water();
             search_hint = word;
-            spin_unlock_irqrestore(&pmm_lock, flags);
-            return page * PAGE_SIZE;
+            return page;
         }
         if (++word == bitmap_words)
             word = 0;
@@ -391,8 +470,112 @@ static phys_addr_t alloc_page_once(void)
     panic("pmm: free page counter (%lu) disagrees with the bitmap", free_pages);
 }
 
+/* One page straight from the bitmap, past the stashes: used once they
+ * are empty (pmm_alloc_page), so it also counts the refusals. */
+static phys_addr_t alloc_page_once(void)
+{
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    if (free_pages == 0) {
+        failed_requests++;
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        return PHYS_NULL;
+    }
+    uint64_t page = take_page_locked();
+    note_low_water();
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return page * PAGE_SIZE;
+}
+
+/*
+ * Fill an empty stash with up to PCP_BATCH pages from the bitmap. The
+ * caller holds the stash's lock (interrupts off). The pages stay "used"
+ * in the bitmap and get their stash mark; for the peak, they count as in
+ * use from here on (an over-estimate by at most the stashes' pages).
+ */
+static void pcp_refill(struct pcp *c)
+{
+    spin_lock(&pmm_lock);
+    uint32_t want = free_pages < PCP_BATCH ? (uint32_t)free_pages : PCP_BATCH;
+    for (uint32_t i = 0; i < want; i++) {
+        uint64_t page = take_page_locked();
+        /* A page free in the bitmap can't be in a stash: if it is
+         * marked, a free of it raced with this (a double free) or the
+         * marks are damaged. */
+        if (cached_mark(page, true)) {
+            spin_unlock(&pmm_lock);
+            panic("pmm: page 0x%lx is free in the bitmap but marked as in a CPU's "
+                  "cache (double free?)", page * PAGE_SIZE);
+        }
+        c->pages[c->count++] = page * PAGE_SIZE;
+    }
+    if (want > 0)
+        note_low_water();
+    spin_unlock(&pmm_lock);
+}
+
+/* Give the stash's last `n` pages back to the bitmap. The caller holds
+ * the stash's lock and pmm_lock. */
+static void pcp_drain_locked(struct pcp *c, uint32_t n)
+{
+    KASSERT(n <= c->count);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t page = c->pages[--c->count] / PAGE_SIZE;
+        /* "used" off first, then the mark: a free of this page racing
+         * with us sees one or the other (free_page_cached). */
+        bitmap[page / 64] &= ~(1ull << (page % 64));
+        if (!cached_mark(page, false))
+            panic("pmm: page 0x%lx in a CPU's cache had lost its mark (damaged cache)",
+                  page * PAGE_SIZE);
+        free_pages++;
+        if (page / 64 < search_hint)
+            search_hint = page / 64;
+    }
+}
+
+void pmm_drain_cpu_caches(void)
+{
+    if (!initialized)
+        return;
+    uint32_t cpus = cpu_count();
+    for (uint32_t i = 0; i < cpus; i++) {
+        struct pcp *c = &pcps[i];
+        /* A plain look first: an empty stash needs no locks. (A page put
+         * into it just after the look stays there; the caller only asks
+         * for what the stashes held when it ran out.) */
+        if (__atomic_load_n(&c->count, __ATOMIC_RELAXED) == 0)
+            continue;
+        uint64_t flags = spin_lock_irqsave(&c->lock);
+        spin_lock(&pmm_lock);
+        pcp_drain_locked(c, c->count);
+        spin_unlock(&pmm_lock);
+        spin_unlock_irqrestore(&c->lock, flags);
+    }
+}
+
 phys_addr_t pmm_alloc_page(void)
 {
+    KASSERT(initialized);
+    /* Interrupts off BEFORE asking which CPU this is: from here on the
+     * thread can't move to another one. */
+    uint64_t flags = irq_save();
+    struct pcp *c = &pcps[this_cpu_index()];
+    spin_lock(&c->lock);
+    if (c->count == 0)
+        pcp_refill(c);
+    if (c->count > 0) {
+        phys_addr_t page = c->pages[--c->count];
+        if (!cached_mark(page / PAGE_SIZE, false)) {
+            spin_unlock_irqrestore(&c->lock, flags);
+            panic("pmm: page 0x%lx in this CPU's cache had lost its mark (damaged cache)",
+                  page);
+        }
+        spin_unlock_irqrestore(&c->lock, flags);
+        return page;
+    }
+    spin_unlock_irqrestore(&c->lock, flags);
+
+    /* The bitmap is empty - but other CPUs' stashes may hold pages. */
+    pmm_drain_cpu_caches();
     phys_addr_t page = alloc_page_once();
     if (page == PHYS_NULL && relieve_shortage(1))
         page = alloc_page_once();
@@ -407,7 +590,7 @@ phys_addr_t pmm_alloc_page_zeroed(void)
     return page;
 }
 
-static phys_addr_t alloc_pages_once(size_t count);
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure);
 
 phys_addr_t pmm_alloc_pages(size_t count)
 {
@@ -416,18 +599,26 @@ phys_addr_t pmm_alloc_pages(size_t count)
         return PHYS_NULL;
     if (count == 1)
         return pmm_alloc_page();
-    phys_addr_t first = alloc_pages_once(count);
+    /* The first try doesn't count as a refusal: the same request may
+     * still be met once the stashes are emptied. */
+    phys_addr_t first = alloc_pages_once(count, false);
+    if (first == PHYS_NULL) {
+        /* Pages in the CPUs' stashes may be what is missing - in number,
+         * or the ones that would join two free stretches into a run. */
+        pmm_drain_cpu_caches();
+        first = alloc_pages_once(count, true);
+    }
     if (first == PHYS_NULL && relieve_shortage(count))
-        first = alloc_pages_once(count);
+        first = alloc_pages_once(count, true);
     return first;
 }
 
-static phys_addr_t alloc_pages_once(size_t count)
+static phys_addr_t alloc_pages_once(size_t count, bool count_failure)
 {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     if (count > free_pages) {
-        failed_requests++;
+        failed_requests += count_failure;
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
@@ -485,7 +676,7 @@ static phys_addr_t alloc_pages_once(size_t count)
     }
 
     /* Enough free pages exist, but not next to each other ("fragmented"). */
-    failed_requests++;
+    failed_requests += count_failure;
     spin_unlock_irqrestore(&pmm_lock, flags);
     return PHYS_NULL;
 }
@@ -561,13 +752,56 @@ static enum pmm_free_status check_free_locked(phys_addr_t first, size_t count)
     if (first < bitmap_end && end > bitmap_phys)
         return PMM_FREE_NOT_MANAGED;
 
-    /* Every page must currently be allocated. */
+    /* Every page must currently be allocated - and not be waiting in a
+     * CPU's stash, which is free too (PER-CPU PAGE CACHES). */
     uint64_t first_page = first / PAGE_SIZE;
     for (uint64_t p = first_page; p < first_page + count; p++) {
-        if (!page_is_used(p))
+        if (!page_is_used(p) || page_is_cached(p))
             return PMM_FREE_NOT_ALLOCATED;
     }
     return PMM_FREE_OK;
+}
+
+/*
+ * The same check for ONE page, without pmm_lock: for the free into a
+ * stash, and for the heap's kfree (pmm_check_free_page_unlocked). What it
+ * reads is stable while the page is really allocated: the layout changes
+ * only once, when the bootloader's memory is reclaimed (before that, no
+ * page of it can have been handed out), and the page's own bits change
+ * only when it is allocated or freed - which its owner is doing now.
+ */
+static enum pmm_free_status page_status_unlocked(phys_addr_t addr)
+{
+    if (!IS_ALIGNED(addr, PAGE_SIZE))
+        return PMM_FREE_MISALIGNED;
+    uint64_t page = addr / PAGE_SIZE;
+    if (page == 0 || page >= page_count)
+        return PMM_FREE_NOT_MANAGED;
+    /* The region holding it: the last one starting at or below it
+     * (binary search; the regions are sorted and don't overlap). */
+    size_t lo = 0, hi = layout.count;
+    while (hi - lo > 1) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (layout.regions[mid].base <= addr)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const struct pmm_layout_region *r = &layout.regions[lo];
+    if (addr < r->base || addr >= r->end ||
+        __atomic_load_n(&r->waiting, __ATOMIC_ACQUIRE))
+        return PMM_FREE_NOT_MANAGED;
+    if (addr >= bitmap_phys && addr < bitmap_phys + bitmap_pages * PAGE_SIZE)
+        return PMM_FREE_NOT_MANAGED;
+    if (!page_is_used_unlocked(page) || page_is_cached(page))
+        return PMM_FREE_NOT_ALLOCATED;
+    return PMM_FREE_OK;
+}
+
+enum pmm_free_status pmm_check_free_page_unlocked(phys_addr_t page)
+{
+    KASSERT(initialized);
+    return page_status_unlocked(page);
 }
 
 enum pmm_free_status pmm_check_free(phys_addr_t first, size_t count)
@@ -591,9 +825,48 @@ const char *pmm_free_status_name(enum pmm_free_status status)
     return "unknown";
 }
 
+/*
+ * Free one page into this CPU's stash. The page is checked first, without
+ * pmm_lock (page_status_unlocked); then its stash mark is set with one
+ * atomic step that also says whether it was set already - a page already
+ * in some stash is a double free. Then "used" is read once more: a page
+ * given back to the bitmap meanwhile (by a stash being emptied, or by
+ * pmm_free_pages) has it off. Those paths clear "used" BEFORE they look
+ * at the mark, and this one sets the mark BEFORE it looks at "used"
+ * (both SEQ_CST): of two frees of one page at the same moment, at least
+ * one sees the other's step and panics, as with the single lock.
+ */
+static void free_page_cached(phys_addr_t page)
+{
+    uint64_t flags = irq_save();
+    struct pcp *c = &pcps[this_cpu_index()];
+    spin_lock(&c->lock);
+    enum pmm_free_status status = page_status_unlocked(page);
+    if (status == PMM_FREE_OK && cached_mark(page / PAGE_SIZE, true))
+        status = PMM_FREE_NOT_ALLOCATED;
+    else if (status == PMM_FREE_OK && !page_is_used_unlocked(page / PAGE_SIZE))
+        status = PMM_FREE_NOT_ALLOCATED;
+    if (status != PMM_FREE_OK) {
+        spin_unlock_irqrestore(&c->lock, flags);
+        panic("pmm: invalid free of 1 page at 0x%lx: %s", page,
+              pmm_free_status_name(status));
+    }
+    if (c->count == PCP_PAGES) {
+        spin_lock(&pmm_lock);
+        pcp_drain_locked(c, PCP_BATCH);
+        spin_unlock(&pmm_lock);
+    }
+    c->pages[c->count++] = page;
+    spin_unlock_irqrestore(&c->lock, flags);
+}
+
 void pmm_free_pages(phys_addr_t first, size_t count)
 {
     KASSERT(initialized);
+    if (count == 1) {
+        free_page_cached(first);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     enum pmm_free_status status = check_free_locked(first, count);
@@ -604,6 +877,16 @@ void pmm_free_pages(phys_addr_t first, size_t count)
     }
 
     mark_pages(first / PAGE_SIZE, count, false);
+    /* A free of one of these pages into a stash at this very moment (a
+     * double free) set its mark before it looked at "used": now that
+     * "used" is off, look at the marks (see free_page_cached). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint64_t p = first / PAGE_SIZE; p < first / PAGE_SIZE + count; p++) {
+        if (page_is_cached(p)) {
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            panic("pmm: page 0x%lx was freed twice at the same time", p * PAGE_SIZE);
+        }
+    }
     free_pages += count;
 
     /* Point the next search at the freed area: it's known to be free. */
@@ -621,6 +904,34 @@ void pmm_free_page(phys_addr_t page)
 
 /* ----------------------------------------------------------- statistics -- */
 
+/*
+ * Take every CPU's stash lock, in CPU order, then pmm_lock: the stashes
+ * and the bitmap at one moment (statistics, consistency check). Returns
+ * the interrupt state for unlock_everything; *cpus gets how many stashes
+ * were locked (a CPU started later has an empty one).
+ */
+static uint64_t lock_everything(uint32_t *cpus)
+{
+    uint64_t flags = irq_save();
+    *cpus = cpu_count();
+    for (uint32_t i = 0; i < *cpus; i++)
+        spin_lock(&pcps[i].lock);
+    spin_lock(&pmm_lock);
+    return flags;
+}
+
+static void unlock_everything(uint32_t cpus, uint64_t flags)
+{
+    raw_spin_unlock(&pmm_lock);
+    preempt_enable_no_resched();
+    for (uint32_t i = cpus; i-- > 0;) {
+        raw_spin_unlock(&pcps[i].lock);
+        preempt_enable_no_resched();
+    }
+    irq_restore(flags);
+    preempt_check_resched();
+}
+
 void pmm_get_stats(struct pmm_stats *stats)
 {
     /* All zeros before pmm_init: crash reports may ask that early. */
@@ -628,21 +939,30 @@ void pmm_get_stats(struct pmm_stats *stats)
         memset(stats, 0, sizeof *stats);
         return;
     }
-    /* During a panic, read without the lock: the crash may have happened
-     * while it was held, and a slightly stale number beats a hang. */
+    /* During a panic, read without the locks: the crash may have happened
+     * while one was held, and a slightly stale number beats a hang. */
     bool locked = !panic_in_progress();
-    uint64_t flags = locked ? spin_lock_irqsave(&pmm_lock) : 0;
+    uint32_t cpus = cpu_count();
+    uint64_t flags = locked ? lock_everything(&cpus) : 0;
+    uint64_t cached = 0;
+    for (uint32_t i = 0; i < cpus; i++)
+        cached += pcps[i].count;
     stats->total_pages = total_pages;
-    stats->free_pages = free_pages;
+    /* A page in a stash is free for everyone who asks (PER-CPU PAGE
+     * CACHES): counted as free, so the number doesn't depend on where
+     * the free pages sit. */
+    stats->free_pages = free_pages + cached;
+    stats->cpu_cached_pages = cached;
     stats->bitmap_pages = bitmap_pages;
     stats->region_count = layout.count;
     stats->lost_pages = lost_pages;
     stats->waiting_pages = waiting_pages;
+    /* The peak counts stashed pages as used (pcp_refill): >= the truth. */
     stats->peak_used_pages = peak_used_pages > total_pages - free_pages
                              ? peak_used_pages : total_pages - free_pages;
     stats->failed_requests = failed_requests;
     if (locked)
-        spin_unlock_irqrestore(&pmm_lock, flags);
+        unlock_everything(cpus, flags);
 }
 
 /* ------------------------------------------------------ self-check -- */
@@ -659,13 +979,83 @@ static unsigned count_ones(uint64_t x)
     return (unsigned)((x * 0x0101010101010101ull) >> 56);
 }
 
+/*
+ * The stashes against the marks (part 4 of the check below; everything
+ * locked). Every stashed page must be a managed page, "used" in the
+ * bitmap and marked; no page may be in two stashes or twice in one; and
+ * no page may be marked without being in a stash. To find duplicates
+ * without memory of its own, the check CLEARS each stashed page's mark
+ * as it goes (a page met again finds its mark gone), looks for marks
+ * left over, and then sets back every mark it cleared.
+ */
+static bool check_stashes_locked(uint32_t cpus, char *problem, size_t size)
+{
+    bool ok = true;
+    uint32_t cleared_cpu = 0, cleared_at = 0;   /* how far marks were cleared */
+    for (uint32_t i = 0; ok && i < cpus; i++) {
+        const struct pcp *c = &pcps[i];
+        if (c->count > PCP_PAGES) {
+            ksnprintf(problem, size, "CPU %u's page cache claims %u pages (at most %u)",
+                      i, c->count, PCP_PAGES);
+            ok = false;
+            break;
+        }
+        for (uint32_t k = 0; k < c->count; k++) {
+            phys_addr_t addr = c->pages[k];
+            uint64_t page = addr / PAGE_SIZE;
+            if (!IS_ALIGNED(addr, PAGE_SIZE) || page == 0 || page >= page_count ||
+                !pmm_layout_covers(&layout, addr, addr + PAGE_SIZE) ||
+                (addr >= bitmap_phys && addr < bitmap_phys + bitmap_pages * PAGE_SIZE)) {
+                ksnprintf(problem, size, "CPU %u's page cache holds 0x%lx, not a managed page",
+                          i, addr);
+                ok = false;
+            } else if (!page_is_used(page)) {
+                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache and free in "
+                          "the bitmap", addr, i);
+                ok = false;
+            } else if (!cached_mark(page, false)) {
+                ksnprintf(problem, size, "page 0x%lx is in CPU %u's cache without its mark, "
+                          "or in a cache twice", addr, i);
+                ok = false;
+            }
+            if (!ok)
+                break;
+            cleared_cpu = i;
+            cleared_at = k + 1;
+        }
+    }
+    if (ok) {
+        for (uint64_t w = 0; w < bitmap_words; w++) {
+            uint64_t left = __atomic_load_n(&cached_map[w], __ATOMIC_RELAXED);
+            if (left != 0) {
+                ksnprintf(problem, size, "page 0x%lx is marked as cached but is in no "
+                          "CPU's cache", (w * 64 + (uint64_t)__builtin_ctzll(left)) * PAGE_SIZE);
+                ok = false;
+                break;
+            }
+        }
+    }
+    /* Put back every mark cleared above: all of the stashes up to
+     * (cleared_cpu, cleared_at). A page met twice gets it back twice:
+     * harmless. */
+    for (uint32_t i = 0; i <= cleared_cpu && i < cpus; i++) {
+        uint32_t upto = i < cleared_cpu ? pcps[i].count : cleared_at;
+        if (upto > PCP_PAGES)
+            upto = PCP_PAGES;
+        for (uint32_t k = 0; k < upto; k++)
+            cached_mark(pcps[i].pages[k] / PAGE_SIZE, true);
+    }
+    return ok;
+}
+
 bool pmm_check_consistency(char *problem, size_t size)
 {
     if (!initialized) {
         ksnprintf(problem, size, "not initialised");
         return false;
     }
-    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint32_t cpus;
+    uint64_t flags = lock_everything(&cpus);
     bool ok = true;
 
     /* 1. Count every free (0) bit. */
@@ -703,7 +1093,10 @@ bool pmm_check_consistency(char *problem, size_t size)
             }
         }
     }
-    spin_unlock_irqrestore(&pmm_lock, flags);
+    /* 4. The CPUs' stashes against their marks. */
+    if (ok)
+        ok = check_stashes_locked(cpus, problem, size);
+    unlock_everything(cpus, flags);
     if (ok && size > 0)
         problem[0] = '\0';
     return ok;
