@@ -1618,7 +1618,18 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   alternated, QEMU): 2 better, 2 worse, 23 the same - the 2 worse
   (wake-to-run, round trips) come from the CPU 0 fix alone (checked
   with and without it): the bug had let the waker's CPU steal the thread
-  (K364). Left: K360-K364
+  (K364). Left: K360-K364.
+  Second pass (owner: "top performance, enterprise level"): mutex waiters
+  in their own FIFO list with Linux's handoff rule (a waiter beaten to
+  the mutex once is handed it next), so spinners may take a freed mutex
+  on several CPUs - 4 threads 86 000 -> 1 120 000 lock pairs a second,
+  2 threads 2.35 -> 1.90 million (still 48 times the start); with one
+  CPU unlock hands over as before (freeing it there let the unlocker
+  take it back again and again: threadtest hit its thread limit; found,
+  bisected and fixed). Sync wake-ups (K364, done): round trip 97 -> 3 us.
+  The profiler no longer frees its buffer while an interrupt may still
+  write it. The whole kernel suite (4 CPUs): 936 of 937, the one a Wi-Fi
+  race that fails 1 run in 10 before G2 too (K365)
 - [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
@@ -1944,7 +1955,8 @@ confirming.
 | K361 | Spinlocks are test-and-set: no order among waiters, so under heavy contention one CPU can be passed over again and again (measured: 1 thread 15 million lock-unlock pairs a second, 4 threads 8 million together, QEMU). The outside review of src/sync proposed a ticket lock; but a ticket lock stalls everyone when the next ticket's virtual CPU is not running (VMware, QEMU), which is why Linux moved to queued locks. An experiment with numbers from the Legion and from a virtual machine, not a change on principle | outside review (G2) | measured experiment |
 | K362 | No contention statistics per lock (acquisitions, contended ones, longest wait) and no lock-order checker ("lockdep": record which lock is taken while holding which, report a cycle before it deadlocks). Both proposed by the outside review of src/sync. Counters must cost nothing on the uncontended path and must not grow every structure that embeds a spinlock (a table by lock name, filled only on the slow path); the checker belongs behind a development build option | outside review (G2) | later |
 | K363 | Futexes: 64 hash buckets for every program, two buckets per cache line (false sharing between CPUs using different futexes), buckets set up on first use. The outside review asked for one bucket per cache line and more buckets; both need the futex benchmark with real programs (G4) before and after | outside review (G2) | G4 |
-| K364 | No "sync wake-up": a thread that wakes another and then waits at once (a request and its answer between two threads, a pipe) sends the woken thread to its previous CPU, which must leave its idle sleep (an IPI), instead of running it where the waker is about to stop. Measured (G2, QEMU, 5 boots each, alternated): once CPU 0 was really woken (the G2 fix), wake-to-run took 38 us instead of 23 us and 2 pairs of round trips ran 41 % slower - before, CPU 0 was never told and the waker's own CPU stole the thread by chance. Linux passes a "sync" hint with such wake-ups (WF_SYNC) and prefers the waker's CPU. Measure on the Legion, where leaving a C-state costs differently from QEMU | G2 benchmarks | after the Legion's numbers |
+| K364 | No "sync wake-up": a thread that wakes another and then waits at once (a request and its answer between two threads, a pipe) sends the woken thread to its previous CPU, which must leave its idle sleep (an IPI), instead of running it where the waker is about to stop. Measured (G2, QEMU, 5 boots each, alternated): once CPU 0 was really woken (the G2 fix), wake-to-run took 38 us instead of 23 us and 2 pairs of round trips ran 41 % slower - before, CPU 0 was never told and the waker's own CPU stole the thread by chance. Linux passes a "sync" hint with such wake-ups (WF_SYNC) and prefers the waker's CPU. Measure on the Legion, where leaving a C-state costs differently from QEMU | G2 benchmarks | **Done (G2, second pass):** `wait_queue_wake_one_sync` queues the woken thread on the waker's CPU; measured in sched.switch: a round trip between two threads 97 -> 3 us, wake-to-run 42 -> 1.2 us (QEMU, 5 boots). Callers adopt it where the pattern is (ports, pipes: G4) |
+| K365 | `wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password` fails 1 run in 10 (4 CPUs, QEMU; measured December 2026 the same before G2, after its first pass and after its second): when netk is killed in the middle of a handshake, the station sometimes reports "wrong password" instead of a time-out - the very thing the test guards against. A race in the station's handshake state against the service's end, not a timing limit | G2 full test run | G7 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
