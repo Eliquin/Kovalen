@@ -1755,7 +1755,8 @@ static int op_check(struct run *r)
         fat_unmount_private(fs);
     const struct fat_check_report *rep = &c->report;
     uint32_t problems = rep->lost_clusters + rep->bad_chains + rep->cross_links +
-                        rep->size_mismatches + (rep->free_count_wrong ? 1 : 0);
+                        rep->size_mismatches + rep->fat_copies_differ +
+                        (rep->free_count_wrong ? 1 : 0);
     if (err == -ECANCELED) {
         say(r, "The check of %s was stopped. Nothing was changed.", name);
     } else if (err == -EBUSY) {
@@ -1767,9 +1768,10 @@ static int op_check(struct run *r)
         say(r, "No problems found on %s: %u folders, %u files.", name, rep->directories,
             rep->files);
     } else {
-        say(r, "%s: %u lost clusters, %u broken chains, %u cross-links, %u wrong sizes%s. "
-            "%s", name, rep->lost_clusters, rep->bad_chains, rep->cross_links,
-            rep->size_mismatches, rep->free_count_wrong ? ", a wrong free count" : "",
+        say(r, "%s: %u lost clusters, %u broken chains, %u cross-links, %u wrong sizes, "
+            "%u FAT sectors whose copies differ%s. %s", name, rep->lost_clusters,
+            rep->bad_chains, rep->cross_links, rep->size_mismatches, rep->fat_copies_differ,
+            rep->free_count_wrong ? ", a wrong free count" : "",
             repair ? "Repaired what could be repaired." : "Repair to fix them.");
     }
     kfree(c);

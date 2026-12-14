@@ -473,6 +473,9 @@ KTEST(exfat_file_bigger_than_4_gib)
     struct file_info info;
     KCHECK_EQ(vfs_fstat(f, &info), 0);
     KCHECK_EQ(info.size, big);
+    /* The entry on the disk gets a grown file's new sizes and first
+     * cluster once its data is synced (exfat.c, step 2 at the top). */
+    KCHECK_EQ(vfs_file_sync(f), 0);
     KCHECK_EQ(raw_stream_flags("film.mkv"), 0x03);
     KCHECK_EQ(vfs_seek(f, (int64_t)big - 10, SEEK_SET), (int64_t)big - 10);
     uint8_t buf[16];

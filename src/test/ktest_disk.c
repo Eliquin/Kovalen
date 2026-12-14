@@ -4,10 +4,16 @@
  */
 #include "test/ktest_disk.h"
 #include "block/block.h"
+#include "fs/vfs.h"
+#include "fs/fat.h"
+#include "fs/exfat.h"
+#include "fs/ext4.h"
+#include "fs/storage.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/format.h"
 
 static void le16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void le32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -171,7 +177,10 @@ static struct {
     struct block_device *disk;
     const struct block_ops *driver;     /* the disk's own                  */
     struct block_ops ops;               /* the driver's, write wrapped     */
-    uint64_t budget, written;
+    uint64_t budget, written;           /* in sectors, or in requests      */
+    uint64_t requests;                  /* requests that reached the disk  */
+    bool by_requests;                   /* the budget counts requests      */
+    enum powercut_mode mode;
     bool dropped, marked;
     uint8_t *seen;                      /* a bit per sector: saved already */
     struct saved_chunk *saved;
@@ -214,11 +223,15 @@ static int cut_write(struct block_device *dev, uint64_t lba, size_t count, const
 {
     mutex_lock(&cut.lock);
     int err = 0;
-    if (cut.written + count > cut.budget) {
+    uint64_t cost = cut.by_requests ? 1 : count;
+    if (cut.written + cost > cut.budget) {
         cut.written = cut.budget;           /* the power is gone: nothing more */
         cut.dropped = true;
+        if (cut.mode == POWERCUT_FAIL)
+            err = -EIO;
     } else {
-        cut.written += count;
+        cut.written += cost;
+        cut.requests++;
         for (size_t i = 0; cut.marked && i < count && err == 0; i++)
             err = save_sector(dev, lba + i);
         if (err == 0)
@@ -240,6 +253,9 @@ int powercut_attach(struct block_device *disk)
     cut.ops.write = cut_write;
     cut.budget = UINT64_MAX;
     cut.written = 0;
+    cut.requests = 0;
+    cut.by_requests = false;
+    cut.mode = POWERCUT_DROP;
     cut.dropped = false;
     cut.marked = false;
     cut.saved = NULL;
@@ -263,8 +279,39 @@ void powercut_arm(uint64_t budget)
     mutex_lock(&cut.lock);
     cut.budget = budget;
     cut.written = 0;
+    cut.requests = 0;
+    cut.by_requests = false;
+    cut.mode = POWERCUT_DROP;
     cut.dropped = false;
     mutex_unlock(&cut.lock);
+}
+
+void powercut_arm_writes(uint64_t writes, enum powercut_mode mode)
+{
+    mutex_lock(&cut.lock);
+    cut.budget = writes;
+    cut.written = 0;
+    cut.requests = 0;
+    cut.by_requests = true;
+    cut.mode = mode;
+    cut.dropped = false;
+    mutex_unlock(&cut.lock);
+}
+
+uint64_t powercut_requests(void)
+{
+    return __atomic_load_n(&cut.requests, __ATOMIC_RELAXED);
+}
+
+void powercut_replug(struct block_device *disk)
+{
+    /* Unregistered: no cache block of it is left, nobody else looks. */
+    disk->write_failed = false;
+    disk->write_failed_ro = false;
+    disk->lost_writes = 0;
+    disk->failed_blocks = 0;
+    disk->read_only = false;
+    disk->read_only_reason[0] = '\0';
 }
 
 uint64_t powercut_written(void)
@@ -296,4 +343,206 @@ int powercut_rewind(void)
         forget_saved();
     mutex_unlock(&cut.lock);
     return err;
+}
+
+/* ----------------------------------------------- volumes on a RAM disk -- */
+
+const char *ktest_fs_name(enum ktest_fs kind)
+{
+    return kind == KTEST_FS_FAT32 ? "FAT32" : kind == KTEST_FS_EXFAT ? "exFAT" : "ext4";
+}
+
+int ktest_volume_make(struct ktest_volume *v, enum ktest_fs kind, const char *name,
+                      uint64_t sectors, const char *mount)
+{
+    memset(v, 0, sizeof *v);
+    v->kind = kind;
+    v->mount = mount;
+    v->disk = ramdisk_create(name, sectors);
+    if (v->disk == NULL)
+        return -ENOMEM;
+    /* "Ejected": a USB stick plugged in meanwhile makes the kernel mount
+     * every volume it finds; this one only by hand. */
+    v->disk->ejected = true;
+    int err = 0;
+    if (kind == KTEST_FS_EXFAT) {
+        struct ktest_exfat_layout layout;
+        err = ktest_make_exfat(v->disk, 12, "KTVOL", &layout);
+    }
+    bool registered = false;
+    if (err == 0) {
+        err = block_register(v->disk);
+        registered = err == 0;
+    }
+    if (err == 0 && kind == KTEST_FS_FAT32)
+        err = fat_format(v->disk, "KTVOL");
+    if (err == 0 && kind == KTEST_FS_EXT4)
+        err = ext4_format(v->disk, "KTVOL");
+    if (err == 0)
+        err = powercut_attach(v->disk);
+    if (err == 0)
+        return 0;
+    if (!registered || block_unregister(v->disk) == 0)
+        ramdisk_destroy(v->disk);           /* else in use: kept (a leak) */
+    v->disk = NULL;
+    return err;
+}
+
+void ktest_volume_drop(struct ktest_volume *v)
+{
+    if (v->disk == NULL)
+        return;
+    if (v->mounted)
+        ktest_volume_unmount(v);
+    vfs_rmdir(v->mount);
+    if (block_unregister(v->disk) < 0)
+        return;                             /* in use: kept (a leak) */
+    powercut_detach(v->disk);
+    ramdisk_destroy(v->disk);
+    v->disk = NULL;
+}
+
+int ktest_volume_mount(struct ktest_volume *v)
+{
+    int err = storage_mount(v->disk, v->mount, NULL);
+    v->mounted = err == 0;
+    return err;
+}
+
+int ktest_volume_unmount(struct ktest_volume *v)
+{
+    int err = storage_unmount(v->mount);
+    if (err == 0 || err == -EINVAL)
+        v->mounted = false;
+    return err;
+}
+
+int ktest_volume_reboot(struct ktest_volume *v)
+{
+    if (v->mounted && ktest_volume_unmount(v) < 0 && v->mounted)
+        return -EBUSY;                      /* a file left open: a test bug */
+    int err = block_unregister(v->disk);
+    if (err < 0)
+        return err;
+    powercut_replug(v->disk);
+    powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+    return block_register(v->disk);
+}
+
+int ktest_volume_rewind(struct ktest_volume *v)
+{
+    if (v->mounted && ktest_volume_unmount(v) < 0 && v->mounted)
+        return -EBUSY;
+    int err = block_unregister(v->disk);
+    if (err < 0)
+        return err;
+    powercut_replug(v->disk);
+    powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+    err = powercut_rewind();
+    int again = block_register(v->disk);
+    return err < 0 ? err : again;
+}
+
+static uint32_t fat_problem_count(const struct fat_check_report *r)
+{
+    return r->lost_clusters + r->bad_chains + r->cross_links + r->size_mismatches +
+           r->fat_copies_differ + (r->free_count_wrong ? 1 : 0);
+}
+
+static void fat_problem_words(const struct fat_check_report *r, char *out, size_t size)
+{
+    ksnprintf(out, size, "%u lost, %u bad chains, %u cross-links, %u wrong sizes, "
+              "%u FAT sectors unlike their copy%s", r->lost_clusters, r->bad_chains,
+              r->cross_links, r->size_mismatches, r->fat_copies_differ,
+              r->free_count_wrong ? ", a wrong free count" : "");
+}
+
+static int fat_fsck(struct ktest_volume *v, bool repair, struct ktest_fsck *out)
+{
+    struct filesystem *fs;
+    int err = fat_mount_private(v->disk, !repair, &fs);
+    if (err < 0)
+        return err;
+    struct fat_check_report r;
+    err = fat_check(fs, false, &r);
+    if (err == 0) {
+        out->problems = out->left = fat_problem_count(&r);
+        fat_problem_words(&r, out->what, sizeof out->what);
+    }
+    if (err == 0 && repair && out->problems > 0) {
+        out->repaired = true;
+        err = fat_check(fs, true, &r);
+        if (err == 0)
+            err = fat_check(fs, false, &r);
+        if (err == 0)
+            out->left = fat_problem_count(&r);
+    }
+    fat_unmount_private(fs);
+    /* The private mount's writes went through the cache: on the disk now. */
+    int sync = block_sync(v->disk);
+    return err < 0 ? err : sync;
+}
+
+static int exfat_fsck_count(struct ktest_volume *v, bool repair, struct ktest_fsck *out)
+{
+    struct exfat_fsck_report r;
+    int err = exfat_fsck_device(v->disk, false, &r, NULL, NULL);
+    if (err < 0)
+        return err;
+    out->problems = out->left = exfat_fsck_problems(&r);
+    ksnprintf(out->what, sizeof out->what,
+              "%u bad checksums, %u bad sizes, %u bad chains, %u cross-links, %u lost, "
+              "%u used but free, %u stray, %u not understood%s%s",
+              r.bad_checksums, r.bad_sizes, r.bad_chains, r.cross_links, r.lost_clusters,
+              r.used_but_free, r.stray_entries, r.not_understood,
+              r.percent_wrong ? ", PercentInUse wrong" : "", r.marked_dirty ? ", dirty" : "");
+    if (repair && (out->problems > 0 || r.marked_dirty)) {
+        out->repaired = true;
+        err = exfat_fsck_device(v->disk, true, &r, NULL, NULL);
+        if (err == 0 && r.refused[0] != '\0') {
+            size_t at = strlen(out->what);
+            ksnprintf(out->what + at, sizeof out->what - at, "; repair refused: %s", r.refused);
+        }
+        if (err == 0)
+            err = exfat_fsck_device(v->disk, false, &r, NULL, NULL);
+        if (err == 0)
+            out->left = exfat_fsck_problems(&r) + (r.marked_dirty ? 1 : 0);
+    }
+    return err;
+}
+
+static int ext4_check_fn(struct filesystem *fs, void *arg)
+{
+    return ext4_check(fs, arg);
+}
+
+static int ext4_fsck(struct ktest_volume *v, struct ktest_fsck *out)
+{
+    int err = ktest_volume_mount(v);
+    if (err < 0)
+        return err;
+    struct ext4_check_report r;
+    err = vfs_with_filesystem(v->mount, ext4_check_fn, &r);
+    if (err == 0) {
+        out->problems = out->left = r.problems;
+        ksnprintf(out->what, sizeof out->what,
+                  "%u bad inodes, %u bad blocks, %u claimed twice, %u used but free, %u lost, "
+                  "%u bad counts, %u bad links, %u bad entries%s",
+                  r.bad_inodes, r.bad_blocks, r.claimed_twice, r.used_but_free, r.lost_blocks,
+                  r.bad_counts, r.bad_links, r.bad_entries, r.has_errors ? ", has errors" : "");
+    }
+    int unmount = ktest_volume_unmount(v);
+    return err < 0 ? err : unmount;
+}
+
+int ktest_volume_fsck(struct ktest_volume *v, bool repair, struct ktest_fsck *out)
+{
+    memset(out, 0, sizeof *out);
+    if (v->mounted)
+        return -EBUSY;
+    if (v->kind == KTEST_FS_FAT32)
+        return fat_fsck(v, repair, out);
+    if (v->kind == KTEST_FS_EXFAT)
+        return exfat_fsck_count(v, repair, out);
+    return ext4_fsck(v, out);
 }

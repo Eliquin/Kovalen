@@ -60,4 +60,67 @@ void powercut_mark(void);
  * data. 0 or the driver's error. */
 int  powercut_rewind(void);
 
+/* What a write past the budget does. */
+enum powercut_mode {
+    POWERCUT_DROP,                      /* "succeeds", reaches nothing      */
+    POWERCUT_FAIL,                      /* -EIO                             */
+};
+/* From now on the first `writes` write requests reach the disk and every
+ * later one is dropped or fails (`mode`); UINT64_MAX: none. The counts
+ * start again at 0. */
+void powercut_arm_writes(uint64_t writes, enum powercut_mode mode);
+/* Write requests that reached the disk since the last arm. */
+uint64_t powercut_requests(void);
+/* The disk, out of the device list (block_unregister), as if unplugged
+ * and plugged in again: what the block layer remembers of failed writes
+ * (WHEN WRITES FAIL: read-only, lost and failed counts) is cleared, as a
+ * new device starts. A RAM disk can't be plugged in again; this is the
+ * same for the tests. */
+void powercut_replug(struct block_device *disk);
+
+/* ----------------------------------------------- volumes on a RAM disk -- */
+
+enum ktest_fs { KTEST_FS_FAT32, KTEST_FS_EXFAT, KTEST_FS_EXT4 };
+
+struct ktest_volume {
+    enum ktest_fs kind;
+    struct block_device *disk;
+    const char *mount;                  /* where ktest_volume_mount puts it */
+    bool mounted;
+};
+
+/* What the file system's own checker said about an unmounted volume. */
+struct ktest_fsck {
+    uint32_t problems;                  /* found by the first check          */
+    uint32_t left;                      /* still there after the repair      */
+    bool     repaired;                  /* a repair ran (problems > 0)       */
+    char     what[160];                 /* the problems, in words            */
+};
+
+const char *ktest_fs_name(enum ktest_fs kind);
+/* A RAM disk of `sectors` named `name` with a fresh volume of `kind`,
+ * registered (not mounted, "ejected": nothing mounts it on its own), its
+ * writes through the power-cut wrapper (not armed). 0 or an error; on an
+ * error nothing is left. */
+int  ktest_volume_make(struct ktest_volume *v, enum ktest_fs kind, const char *name,
+                       uint64_t sectors, const char *mount);
+/* Unmounted, unregistered, the wrapper off, the RAM disk freed. */
+void ktest_volume_drop(struct ktest_volume *v);
+int  ktest_volume_mount(struct ktest_volume *v);
+int  ktest_volume_unmount(struct ktest_volume *v);
+/* After a cut: unmounted (its error ignored: the power is gone), out of
+ * the device list (the cache's copies forgotten, kept failed writes lost),
+ * plugged in again (powercut_replug), back in the list; the power on
+ * (powercut_arm_writes(UINT64_MAX)). The disk holds what reached it. */
+int  ktest_volume_reboot(struct ktest_volume *v);
+/* ktest_volume_reboot, then the disk put back as it was at powercut_mark. */
+int  ktest_volume_rewind(struct ktest_volume *v);
+/* Check the unmounted volume with its own checker; with problems and
+ * `repair`, repair it and check again. FAT: fat_check (repair: lost
+ * clusters freed, chains cut, sizes and the free count corrected). exFAT:
+ * exfat_fsck_device. ext4: mounted (the journal replayed: ext4's repair)
+ * and ext4_check, which has no repair: `left` is `problems`. The volume
+ * is unmounted again after. 0 or an error from the checker. */
+int  ktest_volume_fsck(struct ktest_volume *v, bool repair, struct ktest_fsck *out);
+
 #endif
