@@ -1641,7 +1641,7 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   (4 CPUs): 939 of 941 - K365, and fpu_avxtest_passes, whose 4 threads on
   4 CPUs no longer had to move once CPU 0 could be woken (it now runs 8
   threads and up to 3 times: 20 of 20). Left: K366
-- [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
+- [x] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
   First part, `src/boot` (14 December 2026). Benchmarks first:
   boot_bench.c (each stage's length on this boot, BLAKE2B, the whole
   check of the loaded files rerun, the list read and a lookup,
