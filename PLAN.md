@@ -1629,7 +1629,18 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   bisected and fixed). Sync wake-ups (K364, done): round trip 97 -> 3 us.
   The profiler no longer frees its buffer while an interrupt may still
   write it. The whole kernel suite (4 CPUs): 936 of 937, the one a Wi-Fi
-  race that fails 1 run in 10 before G2 too (K365)
+  race that fails 1 run in 10 before G2 too (K365).
+  Resource groups (G1 + G2, for docs/AI.md; criteria agreed with the
+  owner): a memory limit over a group's processes, checked in one step
+  where memory is promised; a CPU cap per 100 ms period (300 permille
+  held at 310-316 on 4 CPUs, 301-307 on 1; a first version let a group
+  run 595 on 4 CPUs: busy members were charged only when they left their
+  CPU, now at every tick too); membership fixed at spawn, inherited; a
+  throttled member killed within 5 ms. Measured outside any group: 0
+  results worse, 64 the same (5 boots each, alternated). Full suite
+  (4 CPUs): 939 of 941 - K365, and fpu_avxtest_passes, whose 4 threads on
+  4 CPUs no longer had to move once CPU 0 could be woken (it now runs 8
+  threads and up to 3 times: 20 of 20). Left: K366
 - [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
@@ -1957,6 +1968,7 @@ confirming.
 | K363 | Futexes: 64 hash buckets for every program, two buckets per cache line (false sharing between CPUs using different futexes), buckets set up on first use. The outside review asked for one bucket per cache line and more buckets; both need the futex benchmark with real programs (G4) before and after | outside review (G2) | G4 |
 | K364 | No "sync wake-up": a thread that wakes another and then waits at once (a request and its answer between two threads, a pipe) sends the woken thread to its previous CPU, which must leave its idle sleep (an IPI), instead of running it where the waker is about to stop. Measured (G2, QEMU, 5 boots each, alternated): once CPU 0 was really woken (the G2 fix), wake-to-run took 38 us instead of 23 us and 2 pairs of round trips ran 41 % slower - before, CPU 0 was never told and the waker's own CPU stole the thread by chance. Linux passes a "sync" hint with such wake-ups (WF_SYNC) and prefers the waker's CPU. Measure on the Legion, where leaving a C-state costs differently from QEMU | G2 benchmarks | **Done (G2, second pass):** `wait_queue_wake_one_sync` queues the woken thread on the waker's CPU; measured in sched.switch: a round trip between two threads 97 -> 3 us, wake-to-run 42 -> 1.2 us (QEMU, 5 boots). Callers adopt it where the pattern is (ports, pipes: G4) |
 | K365 | `wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password` fails 1 run in 10 (4 CPUs, QEMU; measured December 2026 the same before G2, after its first pass and after its second): when netk is killed in the middle of a handshake, the station sometimes reports "wrong password" instead of a time-out - the very thing the test guards against. A race in the station's handshake state against the service's end, not a timing limit | G2 full test run | G7 |
+| K366 | Resource groups (`src/sched/rgroup.h`, December 2026: a memory limit and a CPU cap over a set of processes, docs/AI.md Stage 1) exist in the kernel only: no system call yet to make a group, set its limits, start a program in it or read its numbers (with the processes, G4); initk's service files can't name a group (G10); the Task Manager doesn't show groups (toolkit). Also left: an I/O share per group, and a cap that follows the power profile (battery saver) | resource groups | G4, G10, toolkit |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

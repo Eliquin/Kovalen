@@ -229,12 +229,20 @@ KTEST(fpu_a_bad_image_that_reaches_the_restore_does_not_crash_the_kernel)
 KTEST(fpu_avxtest_passes)
 {
     uint64_t migrated = fpu_migration_restores();
-    const char *argv[] = { "avxtest", mode_word(), "threads", "4", "rounds", "200" };
-    KCHECK_EQ(run_as_user(argv, 6), 0);
-    /* With several processors the threads really moved between them while
-     * their registers had to follow (the scheduler spreads and steals). */
-    if (online_count() > 1)
-        KCHECK(fpu_migration_restores() > migrated);
+    /* Eight threads (avxtest's most: two per processor on 4), more than
+     * the processors, so balancing and stealing move some of them while
+     * their registers must follow.
+     * (With 4 threads on 4 processors nothing ever has to move: once a
+     * woken thread stopped being stolen off CPU 0 by chance - the G2 fix
+     * that lets CPU 0 be woken - 2 runs in 10 saw no move at all.) A run
+     * without a move proves nothing either way, so up to three are made. */
+    const char *argv[] = { "avxtest", mode_word(), "threads", "8", "rounds", "200" };
+    bool moved = false;
+    for (int run = 0; run < 3 && !moved; run++) {
+        KCHECK_EQ(run_as_user(argv, 6), 0);
+        moved = online_count() <= 1 || fpu_migration_restores() > migrated;
+    }
+    KCHECK(moved);
 }
 
 KTEST(fpu_a_damaged_signal_frame_ends_only_its_program)
