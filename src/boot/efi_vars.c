@@ -16,7 +16,9 @@
  *      (so this code, its stack and the exception handlers stay where they
  *      are), and in the lower half exactly the regions the firmware's
  *      memory map marks EFI_MEMORY_RUNTIME, at their own addresses
- *      (supervisor only, device registers uncached);
+ *      (supervisor only, device registers uncached; runtime DATA and
+ *      device registers not executable - only the firmware's runtime CODE
+ *      regions, and types we can't place, may run, see region_flags);
  *   2. with interrupts off, CR3 is switched to it, GetVariable is called
  *      through efi_call.asm (the firmware's calling convention), and CR3
  *      is switched back at once;
@@ -40,6 +42,7 @@
 #include "arch/x86_64/idt.h"
 #include "mm/memory.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"            /* vmm_nx_supported */
 #include "lib/string.h"
 #include "lib/kprintf.h"
 
@@ -77,6 +80,7 @@ bool efi_call_recover(struct interrupt_frame *frame, uint64_t vector, uint64_t c
 #define EFI_NOT_FOUND                0x800000000000000Eull
 
 #define EFI_RUNTIME_SERVICES_CODE    5
+#define EFI_RUNTIME_SERVICES_DATA    6
 #define EFI_MEMORY_MAPPED_IO         11
 #define EFI_MEMORY_MAPPED_IO_PORT    12
 #define EFI_MEMORY_UC                0x1ull
@@ -136,21 +140,35 @@ static uint64_t *descend(uint64_t *table, unsigned e)
     return phys_to_virt(table[e] & PTE_ADDRESS_MASK);
 }
 
+/* A page two regions share (a firmware that reports them overlapping):
+ * executable if either region may run code there - a region kept
+ * executable must stay so, whatever the other says. */
+static void allow_exec_if(uint64_t *entry, uint64_t flags)
+{
+    if (!(flags & PTE_NX))
+        *entry &= ~PTE_NX;
+}
+
 /* Map physical page `pa` at the same virtual address. A page inside a
  * 2 MiB page mapped already (regions the firmware reports overlapping)
- * is mapped by that. */
+ * is mapped by that; a 4 KiB page mapped already keeps its mapping. */
 static bool map_identity(uint64_t *pml4, uint64_t pa, uint64_t flags)
 {
     uint64_t *pdpt = descend(pml4, pml4_index(pa));
     uint64_t *pd = pdpt != NULL ? descend(pdpt, pdpt_index(pa)) : NULL;
     if (pd == NULL)
         return false;
-    if (pd[pd_index(pa)] & PTE_HUGE)
+    if (pd[pd_index(pa)] & PTE_HUGE) {
+        allow_exec_if(&pd[pd_index(pa)], flags);
         return true;
+    }
     uint64_t *pt = descend(pd, pd_index(pa));
     if (pt == NULL)
         return false;
-    pt[pt_index(pa)] = pa | flags;
+    if (pt[pt_index(pa)] & PTE_PRESENT)
+        allow_exec_if(&pt[pt_index(pa)], flags);
+    else
+        pt[pt_index(pa)] = pa | flags;
     return true;
 }
 
@@ -165,8 +183,12 @@ static bool map_identity_large(uint64_t *pml4, uint64_t pa, uint64_t flags, bool
         *failed = true;
         return false;
     }
-    if (pd[pd_index(pa)] & PTE_PRESENT)
-        return (pd[pd_index(pa)] & PTE_HUGE) != 0;
+    if (pd[pd_index(pa)] & PTE_PRESENT) {
+        if (!(pd[pd_index(pa)] & PTE_HUGE))
+            return false;
+        allow_exec_if(&pd[pd_index(pa)], flags);
+        return true;
+    }
     pd[pd_index(pa)] = pa | flags | PTE_HUGE;
     return true;
 }
@@ -198,11 +220,38 @@ static bool in_runtime(const struct boot_info *boot, uint64_t address, uint64_t 
         const struct boot_efi_region *r = &boot->efi_runtime[i];
         if (type >= 0 && r->type != (uint32_t)type)
             continue;
+        /* boot_info kept only regions that pass this; checked again so
+         * the end below is never computed for one that would overflow. */
+        if (boot_efi_region_problem(r->physical, r->pages) != NULL)
+            continue;
         uint64_t end = r->physical + r->pages * PAGE_SIZE;
         if (address >= r->physical && address < end && size <= end - address)
             return true;
     }
     return false;
+}
+
+/*
+ * How a runtime region is mapped for the call. Device registers (and any
+ * region the firmware marks uncached) uncached. Runtime DATA and device
+ * registers not executable when the CPU has NX: nothing should run there,
+ * and a firmware bug that jumps there faults (and is recovered) instead of
+ * running whatever the bytes are. Runtime CODE stays writable and
+ * executable, as every other type does: real firmware writes inside its
+ * code regions (a variable cache, its own globals), and what a laptop's
+ * firmware does is not known until checked there (PLAN.md K366: the
+ * EFI_MEMORY_RO / EFI_MEMORY_XP attributes and the memory attributes
+ * table could narrow it).
+ */
+uint64_t efi_vars_region_flags(const struct boot_efi_region *r, bool nx)
+{
+    uint64_t flags = PTE_PRESENT | PTE_WRITABLE;
+    bool device = r->type == EFI_MEMORY_MAPPED_IO || r->type == EFI_MEMORY_MAPPED_IO_PORT;
+    if (device || (r->attribute & EFI_MEMORY_UC))
+        flags |= PTE_PCD | PTE_PWT;         /* PAT index 3: uncached */
+    if (nx && (device || r->type == EFI_RUNTIME_SERVICES_DATA))
+        flags |= PTE_NX;
+    return flags;
 }
 
 /* One GetVariable: 0 and the bytes, or the EFI status / EFI_CALL_FAULTED. */
@@ -217,18 +266,20 @@ static uint64_t get_variable(uint64_t function, const uint16_t *name, const stru
     return status;
 }
 
-enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
+/* The whole question, from the boot information `boot` (this boot's, or a
+ * test's made-up one). */
+static enum secure_boot_state read_secure_boot(const struct boot_info *boot,
+                                               struct efi_secure_boot *out)
 {
     memset(out, 0, sizeof *out);
     out->setup_mode = -1;
     out->shim_validation = -1;
-    const struct boot_info *boot = boot_info();
     if (boot->firmware != BOOT_FIRMWARE_UEFI64) {
         strlcpy(out->problem, "not started by UEFI firmware", sizeof out->problem);
         return out->state = SECURE_BOOT_NOT_UEFI;
     }
     out->state = SECURE_BOOT_UNKNOWN;
-    if (boot_cmdline_has("efivars=off")) {
+    if (boot_cmdline_contains(boot->cmdline, "efivars=off")) {
         strlcpy(out->problem, "not asked (boot option efivars=off)", sizeof out->problem);
         return out->state;
     }
@@ -243,15 +294,28 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
         return out->state;
     }
 
-    /* The temporary page tables. */
+    /* The temporary page tables. The total is added up without
+     * overflowing: each region was checked (it fits the physical address
+     * space), and the sum stops at MAX_PAGES. */
     uint64_t pages = 0;
-    for (size_t i = 0; i < boot->efi_runtime_count; i++)
-        pages += boot->efi_runtime[i].pages;
-    uint64_t *pml4 = pages <= MAX_PAGES ? new_table() : NULL;
+    bool too_large = false;
+    for (size_t i = 0; i < boot->efi_runtime_count && !too_large; i++) {
+        const struct boot_efi_region *r = &boot->efi_runtime[i];
+        if (boot_efi_region_problem(r->physical, r->pages) != NULL)
+            continue;                   /* never mapped (below) */
+        if (r->pages > MAX_PAGES - pages)
+            too_large = true;
+        else
+            pages += r->pages;
+    }
+    if (too_large) {
+        strlcpy(out->problem, "the firmware's memory is too large to map (over 64 GiB)",
+                sizeof out->problem);
+        return out->state;
+    }
+    uint64_t *pml4 = new_table();
     if (pml4 == NULL) {
-        ksnprintf(out->problem, sizeof out->problem,
-                  "the firmware's memory is too large to map (%lu MiB)",
-                  (unsigned long)(pages / 256));
+        strlcpy(out->problem, "no memory for the firmware's page tables", sizeof out->problem);
         return out->state;
     }
     const uint64_t *kernel_pml4 = phys_to_virt(read_cr3() & PTE_ADDRESS_MASK);
@@ -260,14 +324,12 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
     bool mapped = true;
     for (size_t i = 0; i < boot->efi_runtime_count && mapped; i++) {
         const struct boot_efi_region *r = &boot->efi_runtime[i];
-        if (r->physical % PAGE_SIZE != 0 || r->physical >= LOWER_HALF_LIMIT ||
+        if (boot_efi_region_problem(r->physical, r->pages) != NULL ||
+            r->physical >= LOWER_HALF_LIMIT ||
             r->pages > (LOWER_HALF_LIMIT - r->physical) / PAGE_SIZE)
             continue;                   /* can't be at its own address: left out */
-        uint64_t flags = PTE_PRESENT | PTE_WRITABLE;
-        if (r->type == EFI_MEMORY_MAPPED_IO || r->type == EFI_MEMORY_MAPPED_IO_PORT ||
-            (r->attribute & EFI_MEMORY_UC))
-            flags |= PTE_PCD | PTE_PWT;         /* PAT index 3: uncached */
-        mapped = map_region(pml4, r->physical, r->pages, flags);
+        mapped = map_region(pml4, r->physical, r->pages,
+                            efi_vars_region_flags(r, vmm_nx_supported()));
     }
     if (!mapped) {
         free_tables();
@@ -354,16 +416,32 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
     return out->state;
 }
 
-/* Tests: map one region as efi_read_secure_boot would; how many tables it
- * took, and the entry that maps `probe` (0 if none; its PTE_HUGE bit says
- * 2 MiB). Nothing stays. */
-size_t efi_vars_test_map(uint64_t physical, uint64_t pages, uint64_t probe, uint64_t *entry)
+enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
+{
+    return read_secure_boot(boot_info(), out);
+}
+
+enum secure_boot_state efi_vars_test_read(const struct boot_info *boot,
+                                          struct efi_secure_boot *out)
+{
+    return read_secure_boot(boot, out);
+}
+
+/* Tests: map `count` regions as efi_read_secure_boot would (each with
+ * efi_vars_region_flags under `nx`); how many tables it took, and the
+ * entry that maps `probe` (0 if none; its PTE_HUGE bit says 2 MiB).
+ * Nothing stays. */
+size_t efi_vars_test_map(const struct boot_efi_region *regions, size_t count, bool nx,
+                         uint64_t probe, uint64_t *entry)
 {
     *entry = 0;
     uint64_t *pml4 = new_table();
     if (pml4 == NULL)
         return 0;
-    bool mapped = map_region(pml4, physical, pages, PTE_PRESENT | PTE_WRITABLE);
+    bool mapped = true;
+    for (size_t i = 0; i < count && mapped; i++)
+        mapped = map_region(pml4, regions[i].physical, regions[i].pages,
+                            efi_vars_region_flags(&regions[i], nx));
     size_t used = mapped ? table_count : 0;
     if (mapped && (pml4[pml4_index(probe)] & PTE_PRESENT)) {
         uint64_t *pdpt = phys_to_virt(pml4[pml4_index(probe)] & PTE_ADDRESS_MASK);
