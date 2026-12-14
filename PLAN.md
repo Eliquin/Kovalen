@@ -1631,6 +1631,36 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   write it. The whole kernel suite (4 CPUs): 936 of 937, the one a Wi-Fi
   race that fails 1 run in 10 before G2 too (K365)
 - [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
+  First part, `src/boot` (14 December 2026). Benchmarks first:
+  boot_bench.c (each stage's length on this boot, BLAKE2B, the whole
+  check of the loaded files rerun, the list read and a lookup,
+  boot_module_add). Fixed: the bootloader's answers are checked before
+  use, in pure functions (boot_input.c, KTESTs and a host fuzzer):
+  module paths must be canonical (no `//`, `.`, `..`, control character
+  or trailing `/`; refused, counted and the first logged with its path);
+  a module or the kernel's own file below the direct map or past 2^52 is
+  dropped; memory map entries that wrap or run past 2^52 are cut short or
+  dropped; UEFI runtime descriptors not page aligned, of no pages or past
+  2^52 are left out and counted; a _Static_assert that the longest
+  module path (117) fits BOOT_PATH_MAX (128). efi_vars.c: the page total
+  can't overflow, runtime DATA and device regions are mapped NX (CODE
+  kept as it was, K366), an overlapping code page stays executable, and
+  a damaged map is tested to give "Secure Boot: unknown". securityk.conf
+  joins the required files, and the build refuses any stick that lacks a
+  required file or a `res/services/*.conf` (tools/secureboot/
+  check_required.sh reads boot_policy_required[] itself; host test on
+  made-up sticks). boot_stage.c: records marked under the lock, the
+  clock's rate published with release/acquire. Host fuzzers `boot-list`
+  and `boot-path`: 300 s each (1.7 and 141 million inputs), no crash.
+  Tests: the boot KTESTs 54/54 with 4 and 1 CPUs and under OVMF (UEFI:
+  GetVariable answered with the NX tables); the whole kernel suite (4
+  CPUs) 945/946, the one `watchdog_notices_a_hard_lockup_and_finds_where`
+  (the NMI found the CPU in post_and_wait, not the test's loop; no boot
+  code involved), then 946/946 on the rerun; make host-tests passed.
+  Not run: test-secureboot (no sbsign on this host). Measured (5 boots
+  each, alternated, QEMU): 6 the same, 2 worse - boot_module_add 133 ->
+  238 ns and 171 -> 383 ns, the canonical-path scan; 160 files a boot,
+  about 17 us in all under QEMU, kept. Left: K366, K367
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
 - [ ] G5 `src/block`, `src/fs` - block devices, the VFS, FAT, exFAT, ext4, NTFS, ramfs
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
@@ -1957,6 +1987,8 @@ confirming.
 | K363 | Futexes: 64 hash buckets for every program, two buckets per cache line (false sharing between CPUs using different futexes), buckets set up on first use. The outside review asked for one bucket per cache line and more buckets; both need the futex benchmark with real programs (G4) before and after | outside review (G2) | G4 |
 | K364 | No "sync wake-up": a thread that wakes another and then waits at once (a request and its answer between two threads, a pipe) sends the woken thread to its previous CPU, which must leave its idle sleep (an IPI), instead of running it where the waker is about to stop. Measured (G2, QEMU, 5 boots each, alternated): once CPU 0 was really woken (the G2 fix), wake-to-run took 38 us instead of 23 us and 2 pairs of round trips ran 41 % slower - before, CPU 0 was never told and the waker's own CPU stole the thread by chance. Linux passes a "sync" hint with such wake-ups (WF_SYNC) and prefers the waker's CPU. Measure on the Legion, where leaving a C-state costs differently from QEMU | G2 benchmarks | **Done (G2, second pass):** `wait_queue_wake_one_sync` queues the woken thread on the waker's CPU; measured in sched.switch: a round trip between two threads 97 -> 3 us, wake-to-run 42 -> 1.2 us (QEMU, 5 boots). Callers adopt it where the pattern is (ports, pipes: G4) |
 | K365 | `wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password` fails 1 run in 10 (4 CPUs, QEMU; measured December 2026 the same before G2, after its first pass and after its second): when netk is killed in the middle of a handshake, the station sometimes reports "wrong password" instead of a time-out - the very thing the test guards against. A race in the station's handshake state against the service's end, not a timing limit | G2 full test run | G7 |
+| K366 | While the firmware is asked about Secure Boot (src/boot/efi_vars.c), its runtime CODE regions - and runtime regions of types whose use isn't known - are mapped writable and executable, as before G3: real firmware writes inside its code regions, and what the Legion's firmware does there is not known. The descriptors' EFI_MEMORY_RO / EFI_MEMORY_XP attributes and the UEFI memory attributes table (EFI_MEMORY_ATTRIBUTES_TABLE, UEFI 2.6+) could map code read-only and executable and the rest NX; needs the table read through Limine (or the configuration table) and a check on the owner's Legion laptop that GetVariable still answers | G3 (boot) | when Secure Boot work resumes; needs the Legion |
+| K367 | `tools/fuzz/net/fuzz.mk` declares `.SECONDARY:` with a list of its objects; GNU make then treats only those as secondary, not every file as the GNUmakefile's bare `.SECONDARY:` asks, so every build deletes intermediate files (build/user/bin/*, build/user/programs/*.o: the "rm build/user/bin/beep ..." line at the end of a build) and relinks them the next time | G3 (boot), seen while building | G12 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
