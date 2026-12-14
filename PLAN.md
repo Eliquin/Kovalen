@@ -1590,7 +1590,17 @@ section 6. For every folder:
 Moving or rewriting working code for looks is not part of the pass.
 Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
 
-- [ ] G1 `src/mm` - physical pages, the heap, page tables, user memory, the page cache, DMA
+- [x] G1 `src/mm` - physical pages, the heap, page tables, user memory, the page cache, DMA
+  (14 December 2026). Benchmarks first: the kernel benchmark kit
+  (docs/BENCHMARKS.md) and the mm suites. Fixed: runs of pages searched a
+  word at a time (256 pages: 5.3 -> 3.7 us, QEMU); promises of memory made
+  in one atomic step (two CPUs could both pass the check); from an outside
+  review: DMA sizes capped before any arithmetic, the page cache's counter
+  written atomically, page_cache_read bounded by subtraction. New KTESTs
+  for each, and a 4-thread stress test of every kind of memory. Measured
+  after (5 boots each, alternated): 36 of 37 results the same, one heap
+  burst 7.5 % slower with no heap code changed (where its slabs land
+  moved); an A/A check of the same kernel: 37 of 37 the same. Left: K355-K359
 - [ ] G2 `src/sync`, `src/sched` - locks, wait queues, the scheduler, clocks and timers
 - [ ] G3 `src/arch`, `src/boot`, `src/kernel.c` - CPU set-up, interrupts, SMP start, the boot stages
 - [ ] G4 `src/proc`, `src/abi` - processes, threads, system calls, signals, handles, IPC
