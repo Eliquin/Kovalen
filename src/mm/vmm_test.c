@@ -13,7 +13,11 @@
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/paging.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/smp.h"
+#include "arch/x86_64/tlb_stats.h"
+#include "sched/preempt.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "test/ktest.h"
 
@@ -204,8 +208,14 @@ KTEST(vmm_alloc_gives_zeroed_guarded_memory)
     KCHECK_EQ(probe_write_u64(mem + 4 * PAGE_SIZE, 1), -EFAULT);
 
     vmm_free(second, 1);
+    /* Gone at once on the CPU that freed it (another CPU forgets it at
+     * the batched flush, vmm.c "DEFERRED FREES"): stay on this one. */
+    preempt_disable();
     vmm_free(mem, 4);
-    KCHECK_EQ(probe_read_u64(mem, &value), -EFAULT);   /* gone */
+    int gone = probe_read_u64(mem, &value);
+    preempt_enable();
+    KCHECK_EQ(gone, -EFAULT);
+    /* Its frames wait for the flush, but count as free already. */
     KCHECK_EQ(free_pages_now(), before);
 }
 
@@ -532,4 +542,269 @@ KTEST(vmm_query_is_exact_at_page_boundaries)
         checked++;
     }
     KCHECK(checked > 4);
+}
+
+/* ---------------------------------------- deferred frees (K355) -- */
+/*
+ * vmm_free holds a freed block's address and frames back until one
+ * batched TLB flush (vmm.c, "DEFERRED FREES"). These tests prove the
+ * ordering that makes that safe: nothing is reused before the flush,
+ * everything is given back by it, and memory pressure forces it. The
+ * first two pause the other CPUs, so nobody else frees or purges in
+ * between and the counts are exact. The proof that no other CPU reads
+ * through a stale translation is tlb_kernel_unmap_stress_with_readers_on_
+ * other_cpus (tlb_test.c).
+ */
+
+static uint64_t kernel_free_changes(enum tlb_cause cause)
+{
+    struct tlb_cause_counts all[TLB_CAUSES];
+    uint64_t lazy;
+    tlb_stats_total(all, &lazy);
+    return all[cause].changes;
+}
+
+KTEST(vmm_free_reuses_nothing_before_the_batched_flush)
+{
+    enum { PAGES = 4, OTHERS = 8 };
+    smp_pause_others();
+    vmm_kva_purge();                    /* an empty list: no purge is due */
+    struct vmm_stats s0, s1, s2;
+    vmm_get_stats(&s0);
+    uint64_t free_before = free_pages_now();
+
+    uint8_t *block = vmm_alloc(PAGES, VMM_WRITE);
+    phys_addr_t frames[PAGES] = { 0 };
+    bool mapped = block != NULL;
+    for (size_t i = 0; mapped && i < PAGES; i++)
+        mapped = vmm_query(vmm_kernel_space(), (uintptr_t)block + i * PAGE_SIZE,
+                           &frames[i], NULL);
+    if (block != NULL) {
+        memset(block, 0x3C, PAGES * PAGE_SIZE);
+        vmm_free(block, PAGES);
+    }
+    vmm_get_stats(&s1);
+    /* Deferred frames (and a page table only they used) count as free
+     * at once: exact, before any flush. */
+    uint64_t free_after_free = free_pages_now();
+
+    /* Deferred: on the list, not purged, gone for this CPU, its frames
+     * still allocated, and the block no longer freeable (double free). */
+    uint64_t value;
+    int gone = block != NULL ? probe_read_u64(block, &value) : 0;
+    bool frames_held = true;
+    for (size_t i = 0; i < PAGES; i++)
+        frames_held = frames_held && pmm_check_free(frames[i], 1) == PMM_FREE_OK;
+    enum vmm_free_status again = vmm_check_free(block, PAGES);
+
+    /* New blocks never get its address (or its guard page's). */
+    void *others[OTHERS] = { NULL };
+    bool reused = false;
+    for (size_t i = 0; i < OTHERS; i++) {
+        others[i] = vmm_alloc(PAGES, VMM_WRITE);
+        uintptr_t o = (uintptr_t)others[i];
+        if (o != 0 && o + PAGES * PAGE_SIZE > (uintptr_t)block - PAGE_SIZE &&
+            o - PAGE_SIZE < (uintptr_t)block + PAGES * PAGE_SIZE)
+            reused = true;
+    }
+    for (size_t i = 0; i < OTHERS; i++)
+        if (others[i] != NULL)
+            vmm_free(others[i], PAGES);
+
+    /* The flush: every frame free now, the list empty. */
+    size_t given_back = vmm_kva_purge();
+    bool frames_free = true;
+    for (size_t i = 0; i < PAGES; i++)
+        frames_free = frames_free && pmm_check_free(frames[i], 1) == PMM_FREE_NOT_ALLOCATED;
+    vmm_get_stats(&s2);
+    smp_resume_others();
+
+    KCHECK(block != NULL);
+    KCHECK(mapped);
+    KCHECK_EQ(s0.kva_deferred_blocks, 0);
+    KCHECK_EQ(s1.kva_deferred_blocks, 1);
+    KCHECK_EQ(s1.kva_deferred_pages, PAGES);
+    KCHECK_EQ(s1.kva_purges, s0.kva_purges);
+    KCHECK_EQ(gone, -EFAULT);
+    KCHECK(frames_held);
+    KCHECK_EQ(again, VMM_FREE_NOT_A_BLOCK);
+    KCHECK(!reused);
+    /* The blocks' frames, and the page tables only they used. */
+    KCHECK(given_back >= (size_t)PAGES * (OTHERS + 1));
+    KCHECK_EQ(free_after_free, free_before);
+    KCHECK(frames_free);
+    KCHECK_EQ(s2.kva_deferred_blocks, 0);
+    KCHECK_EQ(s2.kva_deferred_pages, 0);
+    KCHECK_EQ(s2.kva_purges, s0.kva_purges + 1);
+    KCHECK_EQ(s2.kva_used_pages, s0.kva_used_pages);
+}
+
+KTEST(vmm_free_batches_one_flush_for_many_blocks)
+{
+    /* 64 one-page blocks (vmm.c: DEFER_MAX_BLOCKS): the 64th free makes
+     * a purge due and runs it - one shootdown for all of them. */
+    enum { BLOCKS = 64 };
+    static void *blocks[BLOCKS];
+    smp_pause_others();
+    vmm_kva_purge();
+    struct vmm_stats s0, s1, s2;
+    vmm_get_stats(&s0);
+    uint64_t batch0 = kernel_free_changes(TLB_CAUSE_KERNEL_FREE);
+    uint64_t local0 = kernel_free_changes(TLB_CAUSE_KERNEL_FREE_LOCAL);
+    bool allocated = true;
+    for (size_t i = 0; i < BLOCKS; i++) {
+        blocks[i] = vmm_alloc(1, VMM_WRITE);
+        allocated = allocated && blocks[i] != NULL;
+    }
+    for (size_t i = 0; i + 1 < BLOCKS; i++)
+        if (blocks[i] != NULL)
+            vmm_free(blocks[i], 1);
+    vmm_get_stats(&s1);                 /* 63 waiting */
+    if (blocks[BLOCKS - 1] != NULL)
+        vmm_free(blocks[BLOCKS - 1], 1);
+    vmm_get_stats(&s2);
+    uint64_t batch = kernel_free_changes(TLB_CAUSE_KERNEL_FREE) - batch0;
+    uint64_t local = kernel_free_changes(TLB_CAUSE_KERNEL_FREE_LOCAL) - local0;
+    smp_resume_others();
+
+    kprintf("\n      %d frees: %lu local invalidations, %lu batched flush(es)\n      ",
+            BLOCKS, local, batch);
+    KCHECK(allocated);
+    KCHECK_EQ(s1.kva_deferred_blocks, BLOCKS - 1);
+    KCHECK_EQ(s1.kva_purges, s0.kva_purges);
+    KCHECK_EQ(s2.kva_deferred_blocks, 0);
+    KCHECK_EQ(s2.kva_purges, s0.kva_purges + 1);
+    KCHECK_EQ(s2.kva_deferred_frees, s0.kva_deferred_frees + BLOCKS);
+    KCHECK_EQ(local, BLOCKS);
+    KCHECK_EQ(batch, 1);
+    KCHECK_EQ(s2.kva_used_pages, s0.kva_used_pages);
+}
+
+KTEST(vmm_deferred_pages_are_given_out_when_memory_runs_out)
+{
+    /* Freed blocks' frames count as free (pmm.h, DEFERRED PAGES): so an
+     * allocator that has nothing else left must get them, by forcing the
+     * flush - every page the statistics call free can be allocated. */
+    vmm_kva_purge();
+    void *block = vmm_alloc(8, VMM_WRITE);
+    KCHECK(block != NULL);
+    if (block == NULL)
+        return;
+    /* Paused, so no other CPU's purge comes between the free and the
+     * count. */
+    struct pmm_stats p0;
+    smp_pause_others();
+    vmm_free(block, 8);
+    pmm_get_stats(&p0);
+    smp_resume_others();
+    pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);
+    phys_addr_t list = PHYS_NULL;
+    uint64_t taken = 0;
+    for (;;) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+        taken++;
+    }
+    struct pmm_stats p1;
+    struct vmm_stats v1;
+    pmm_get_stats(&p1);
+    vmm_get_stats(&v1);
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+    pmm_set_shortage_handler(saved);
+
+    kprintf("\n      %lu pages taken; %lu were deferred before\n      ", taken,
+            p0.deferred_pages);
+    KCHECK(p0.deferred_pages >= 8);     /* ours, at least, waited */
+    /* Nothing is left deferred when allocation fails (nor free at all). */
+    KCHECK_EQ(p1.deferred_pages, 0);
+    KCHECK_EQ(p1.free_pages, 0);
+    KCHECK_EQ(v1.kva_deferred_pages, 0);
+    KCHECK(taken > 0);
+}
+
+/* The kernel area, filled with mappings of one stretch of RAM. */
+#define FILL_MAX 2048
+static struct { void *address; size_t pages; } fill[FILL_MAX];
+static size_t fill_count;
+
+/* Map `ram` (FILL_RUN pages) again and again, largest pieces first,
+ * until not even one page fits. False if the table overflowed. */
+#define FILL_RUN 512
+static bool fill_kernel_area(phys_addr_t ram)
+{
+    for (size_t pages = FILL_RUN; pages >= 1; pages /= 2) {
+        for (;;) {
+            if (fill_count == FILL_MAX)
+                return false;
+            void *p = vmm_map_physical(ram, pages * PAGE_SIZE, 0);
+            if (p == NULL)
+                break;
+            fill[fill_count].address = p;
+            fill[fill_count].pages = pages;
+            fill_count++;
+        }
+    }
+    return true;
+}
+
+KTEST(vmm_full_kernel_area_reuses_deferred_blocks_after_a_flush)
+{
+    /* When the kernel area has no room left but freed blocks wait for
+     * their flush, vmm_alloc must flush and use their room. Fill the area
+     * (1 GiB of addresses: mappings of one 2 MiB stretch of RAM, so it
+     * costs page tables only), open one hole, put a block there and free
+     * it: the next vmm_alloc can only succeed through the purge. The
+     * area is full for about a second; nobody else should need it then. */
+    phys_addr_t ram = pmm_alloc_pages(FILL_RUN);
+    KCHECK(ram != PHYS_NULL);
+    if (ram == PHYS_NULL)
+        return;
+    vmm_kva_purge();
+    fill_count = 0;
+    bool fitted = fill_kernel_area(ram);
+    /* A hole: one of the biggest mappings goes (at once: device unmaps
+     * are never deferred), a block takes part of it, the rest is filled. */
+    bool holed = fill_count > 0 && fill[0].pages == FILL_RUN;
+    void *block = NULL;
+    if (holed) {
+        vmm_unmap_physical(fill[0].address, FILL_RUN * PAGE_SIZE);
+        fill[0].address = NULL;
+        block = vmm_alloc(4, VMM_WRITE);
+        fitted = fitted && fill_kernel_area(ram);
+    }
+    struct vmm_stats s0, s1;
+    vmm_get_stats(&s0);
+    void *full = vmm_alloc(1, VMM_WRITE);      /* must fail: really full */
+    if (full != NULL)
+        vmm_free(full, 1);
+    void *again = NULL;
+    if (block != NULL) {
+        vmm_free(block, 4);
+        again = vmm_alloc(4, VMM_WRITE);        /* only after a purge */
+    }
+    vmm_get_stats(&s1);
+
+    if (again != NULL)
+        vmm_free(again, 4);
+    for (size_t i = 0; i < fill_count; i++)
+        if (fill[i].address != NULL)
+            vmm_unmap_physical(fill[i].address, fill[i].pages * PAGE_SIZE);
+    vmm_kva_purge();
+    pmm_free_pages(ram, FILL_RUN);
+
+    kprintf("\n      %zu mappings filled the area; the freed block came back at %p "
+            "(was %p)\n      ", fill_count, again, block);
+    KCHECK(fitted);
+    KCHECK(holed);
+    KCHECK(block != NULL);
+    KCHECK(full == NULL);
+    KCHECK(again != NULL);
+    KCHECK(s1.kva_purges > s0.kva_purges);
 }

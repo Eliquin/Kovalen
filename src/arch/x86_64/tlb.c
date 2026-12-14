@@ -32,7 +32,8 @@ static uint64_t others;                 /* chains that found no free slot */
 static struct spinlock callers_lock = SPINLOCK_INIT("tlb callers");
 
 static const char *const cause_names[TLB_CAUSES] = {
-    [TLB_CAUSE_KERNEL_FREE]    = "kernel free",
+    [TLB_CAUSE_KERNEL_FREE]    = "kernel free (batch)",
+    [TLB_CAUSE_KERNEL_FREE_LOCAL] = "kernel free (local)",
     [TLB_CAUSE_KERNEL_DEVICE]  = "kernel device unmap",
     [TLB_CAUSE_KERNEL_OTHER]   = "kernel other",
     [TLB_CAUSE_USER_UNMAP]     = "user unmap",

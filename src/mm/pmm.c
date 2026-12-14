@@ -56,6 +56,11 @@ static uint64_t  bitmap_pages;  /* pages the bitmap occupies               */
 
 static uint64_t  total_pages;   /* pages we hand out (excl. bitmap, page 0)*/
 static uint64_t  free_pages;
+/* Allocated, but counted as free in the stats: frames of freed kernel
+ * blocks waiting for their batched TLB flush (pmm.h, DEFERRED PAGES).
+ * Written under pmm_lock (atomic stores: relieve_shortage peeks without
+ * it). */
+static uint64_t  deferred_pages;
 /* For the statistics (`mem`, crash reports): the most pages ever in use
  * at once since the boot, and how many requests could not be met. Both
  * under pmm_lock. (Counted as used pages, not as a low point of
@@ -339,15 +344,27 @@ uint64_t pmm_reclaim(void)
 #define SHORTAGE_BATCH 32
 
 static pmm_shortage_handler shortage_handler;
+static pmm_deferred_flush deferred_flush;
 
 pmm_shortage_handler pmm_set_shortage_handler(pmm_shortage_handler handler)
 {
     return __atomic_exchange_n(&shortage_handler, handler, __ATOMIC_ACQ_REL);
 }
 
-/* Memory is full: could the handler give some back? */
+void pmm_set_deferred_flush(pmm_deferred_flush flush)
+{
+    __atomic_store_n(&deferred_flush, flush, __ATOMIC_RELEASE);
+}
+
+/* Memory is full: could the deferred frames (pmm.h) or the handler give
+ * some back? The deferred ones first: they are free already in all but
+ * name, while the handler drops cached file data. */
 static bool relieve_shortage(size_t pages)
 {
+    pmm_deferred_flush flush = __atomic_load_n(&deferred_flush, __ATOMIC_ACQUIRE);
+    if (flush != NULL && __atomic_load_n(&deferred_pages, __ATOMIC_RELAXED) > 0 &&
+        flush() > 0)
+        return true;
     pmm_shortage_handler handler = __atomic_load_n(&shortage_handler, __ATOMIC_ACQUIRE);
     return handler != NULL && handler(pages + SHORTAGE_BATCH) > 0;
 }
@@ -619,6 +636,52 @@ void pmm_free_page(phys_addr_t page)
     pmm_free_pages(page, 1);
 }
 
+void pmm_note_deferred(size_t count)
+{
+    KASSERT(initialized);
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    /* Allocated pages only: more deferred than in use is corruption. */
+    KASSERT(count <= total_pages - free_pages - deferred_pages);
+    __atomic_store_n(&deferred_pages, deferred_pages + count, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+void pmm_undo_deferred(size_t count)
+{
+    KASSERT(initialized);
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    KASSERT(count <= deferred_pages);
+    __atomic_store_n(&deferred_pages, deferred_pages - count, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+void pmm_free_deferred(const phys_addr_t *frames, size_t count)
+{
+    KASSERT(initialized);
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    if (count > deferred_pages) {
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        panic("pmm: %zu deferred pages freed, only %lu were noted", count, deferred_pages);
+    }
+    for (size_t i = 0; i < count; i++) {
+        enum pmm_free_status status = check_free_locked(frames[i], 1);
+        if (status != PMM_FREE_OK) {
+            spin_unlock_irqrestore(&pmm_lock, flags);
+            panic("pmm: invalid free of deferred page 0x%lx: %s", frames[i],
+                  pmm_free_status_name(status));
+        }
+        mark_pages(frames[i] / PAGE_SIZE, 1, false);
+        uint64_t word = (frames[i] / PAGE_SIZE) / 64;
+        if (word < search_hint)
+            search_hint = word;
+    }
+    /* In one step under the lock: the stats never see a page twice or
+     * not at all (free + deferred is unchanged). */
+    free_pages += count;
+    __atomic_store_n(&deferred_pages, deferred_pages - count, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
 /* ----------------------------------------------------------- statistics -- */
 
 void pmm_get_stats(struct pmm_stats *stats)
@@ -633,7 +696,8 @@ void pmm_get_stats(struct pmm_stats *stats)
     bool locked = !panic_in_progress();
     uint64_t flags = locked ? spin_lock_irqsave(&pmm_lock) : 0;
     stats->total_pages = total_pages;
-    stats->free_pages = free_pages;
+    stats->free_pages = free_pages + deferred_pages;
+    stats->deferred_pages = deferred_pages;
     stats->bitmap_pages = bitmap_pages;
     stats->region_count = layout.count;
     stats->lost_pages = lost_pages;

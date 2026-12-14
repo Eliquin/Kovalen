@@ -10,7 +10,8 @@
  * written after being freed, shows as somebody else's pattern.
  *
  * Afterwards: every page and every heap block came back (exact counts
- * after kheap_trim), and the page allocator and the heap pass their own
+ * after kheap_trim and the batched flush; pages counted with the kernel
+ * area's page tables, as leakcheck.h explains), no empty table is kept, and the page allocator and the heap pass their own
  * consistency checks. With TEST_SMP=4 the threads really run at once.
  * `make test-one KTEST=mm_stress REPEAT=N` makes it a soak test.
  * (G1, from an outside review: "multi-CPU stress".)
@@ -177,11 +178,22 @@ static int stress_thread_main(void *argument)
 
 KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
 {
+    /* Pages are compared as leakcheck.h does it (3. and 8.): free pages
+     * plus the kernel area's page tables. How many tables exist depends
+     * on WHERE the live kernel blocks lie, and since freed blocks' addresses
+     * are reused only after their batched flush (vmm.c, "DEFERRED FREES",
+     * K355), a block someone else allocates meanwhile may land in a 2 MiB
+     * stretch that had no table before: memory in use, not lost. */
     kheap_trim();
+    vmm_kva_purge();
     struct pmm_stats before, after;
     struct kheap_stats heap_before, heap_after;
+    struct vmm_stats vmm_before, vmm_after;
+    uint64_t tables_before, tables_after, empty_tables_before, empty_tables_after;
     pmm_get_stats(&before);
+    vmm_kva_table_census(&tables_before, &empty_tables_before);
     kheap_get_stats(&heap_before);
+    vmm_get_stats(&vmm_before);
 
     struct stress_thread *threads = kzalloc(STRESS_THREADS * sizeof *threads);
     KCHECK(threads != NULL);
@@ -207,9 +219,12 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
      * blocks once boot timing moved; the kernel before G4 passed 20/20). */
     for (int tries = 0;; tries++) {
         kheap_trim();
+        vmm_kva_purge();
         pmm_get_stats(&after);
+        vmm_kva_table_census(&tables_after, &empty_tables_after);
         kheap_get_stats(&heap_after);
-        bool same = after.free_pages == before.free_pages &&
+        vmm_get_stats(&vmm_after);
+        bool same = after.free_pages + tables_after == before.free_pages + tables_before &&
                     heap_after.live_allocations == heap_before.live_allocations;
         if (same || tries == 40)
             break;
@@ -221,11 +236,27 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     /* 1 GiB or 256 MiB: nothing here should run out. */
     KCHECK_EQ(refused, 0);
     KCHECK_EQ(heap_after.live_allocations, heap_before.live_allocations);
-    if (after.free_pages != before.free_pages)
-        kprintf("\n    mm_stress: free pages %lu before, %lu after (%ld)\n    ",
-                (unsigned long)before.free_pages, (unsigned long)after.free_pages,
-                (long)after.free_pages - (long)before.free_pages);
-    KCHECK_EQ(after.free_pages, before.free_pages);
+    /* Where a difference may hide, to tell a leak from memory merely
+     * held elsewhere (deferred kernel frees, page tables, the heap's own
+     * pages). */
+    uint64_t comparable_before = before.free_pages + tables_before;
+    uint64_t comparable_after = after.free_pages + tables_after;
+    if (comparable_after != comparable_before)
+        kprintf("\n    mm_stress: free pages + kernel tables %lu before, %lu after (%ld); "
+                "deferred %lu/%lu, all page tables %lu/%lu, heap slab pages %lu/%lu, "
+                "register %lu/%lu, kept %lu/%lu\n    ",
+                (unsigned long)comparable_before, (unsigned long)comparable_after,
+                (long)comparable_after - (long)comparable_before,
+                (unsigned long)before.deferred_pages, (unsigned long)after.deferred_pages,
+                (unsigned long)vmm_before.table_pages, (unsigned long)vmm_after.table_pages,
+                (unsigned long)heap_before.slab_pages, (unsigned long)heap_after.slab_pages,
+                (unsigned long)heap_before.registry_pages,
+                (unsigned long)heap_after.registry_pages,
+                (unsigned long)heap_before.large_kept_pages,
+                (unsigned long)heap_after.large_kept_pages);
+    KCHECK_EQ(comparable_after, comparable_before);
+    KCHECK_EQ(empty_tables_before, 0);   /* no empty table kept linked */
+    KCHECK_EQ(empty_tables_after, 0);
     KCHECK(pmm_check_consistency(problem, sizeof problem));
     KCHECK(kheap_check_consistency(problem, sizeof problem));
 }

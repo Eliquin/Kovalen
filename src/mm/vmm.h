@@ -99,8 +99,19 @@ bool vmm_query(struct address_space *space, uintptr_t va,
 void *vmm_alloc(size_t pages, unsigned flags);
 
 /* Free memory from vmm_alloc. `pages` must be the same number. Anything
- * else (wrong size, double free, a vmm_map_physical address) panics. */
+ * else (wrong size, double free, a vmm_map_physical address) panics.
+ * From the moment it returns, touching the block faults on this CPU; on
+ * the others, once the batched TLB flush has run (vmm.c, "DEFERRED
+ * FREES": until then they may still read the old contents through a
+ * translation they cached). Its address and its pages are reused only
+ * after that flush. */
 void vmm_free(void *address, size_t pages);
+
+/* Run the batched flush of freed blocks now (vmm.c, "DEFERRED FREES"):
+ * afterwards no CPU can reach any block freed before the call. Returns
+ * the number of pages given back. For tests, and for code that must be
+ * sure (it costs one shootdown when anything was waiting). */
+size_t vmm_kva_purge(void);
 
 /*
  * Map `size` bytes of PHYSICAL address space starting at `pa` (device
@@ -251,6 +262,12 @@ struct vmm_stats {
     uint64_t kva_used_pages;        /* in use, including guard pages       */
     uint64_t kva_allocations;       /* blocks, device mappings included    */
     uint64_t kva_device_mappings;   /* of those: vmm_map_physical blocks   */
+    uint64_t kva_deferred_blocks;   /* freed, waiting for the batched TLB
+                                       flush (not in kva_allocations, still
+                                       in kva_used_pages)                  */
+    uint64_t kva_deferred_pages;    /* their pages                         */
+    uint64_t kva_deferred_frees;    /* blocks ever freed that way          */
+    uint64_t kva_purges;            /* batched flushes done                */
     uint64_t table_pages;           /* pages holding page tables, all spaces */
     bool     nx_supported;          /* does the CPU support "no execute"?  */
     bool     pat_supported;         /* own cache types (write-combining)?  */

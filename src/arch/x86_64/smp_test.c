@@ -196,7 +196,11 @@ KTEST(smp_freed_memory_is_gone_on_every_cpu)
         preempt_disable();
         uint32_t me = this_cpu_index();
         uint64_t before = shootdowns_elsewhere(me);
+        /* vmm_free alone only defers the other CPUs' part to a batched
+         * flush (vmm.c, "DEFERRED FREES"); the flush is what must reach
+         * them. */
         vmm_free(page, 1);
+        vmm_kva_purge();
         uint64_t after = shootdowns_elsewhere(me);
         preempt_enable();
         __atomic_store_n(&phase, 2, __ATOMIC_RELEASE);
