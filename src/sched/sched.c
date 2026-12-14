@@ -591,9 +591,28 @@ static void add_sleeper(struct thread *t, uint64_t deadline_ns)
  * The core: making threads ready, and switching
  * -------------------------------------------------------------------------- */
 
+/* SYNC WAKE-UPS (wait_queue_wake_one_sync, K364): where a thread woken by
+ * a waker that is about to wait itself goes - the waker's own CPU, which
+ * the waker is just leaving: no IPI, no CPU leaving its idle sleep, the
+ * caches warm with what the two share. A thread still leaving its old
+ * CPU (on_cpu) must still go back there (see above). */
+static uint32_t cpu_for_sync(const struct thread *t)
+{
+    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) && t->cpu >= 0)
+        return (uint32_t)t->cpu;
+    return this_cpu_index();
+}
+
 /* A blocked thread becomes ready (woken up, timed out or interrupted).
- * wait_lock held. */
+ * wait_lock held. `sync`: see SYNC WAKE-UPS. */
+static void make_ready_where(struct thread *t, int wait_result, bool sync);
+
 static void make_ready(struct thread *t, int wait_result)
+{
+    make_ready_where(t, wait_result, false);
+}
+
+static void make_ready_where(struct thread *t, int wait_result, bool sync)
 {
     KASSERT(spin_is_locked(&sched_wait_lock));
     check_thread(t);
@@ -607,7 +626,7 @@ static void make_ready(struct thread *t, int wait_result)
     }
     t->waiting_on = NULL;
     t->wait_result = wait_result;
-    enqueue_on(t, cpu_for_woken(t));
+    enqueue_on(t, sync ? cpu_for_sync(t) : cpu_for_woken(t));
 }
 
 static void free_descriptor(struct thread *t)
@@ -1227,14 +1246,19 @@ int wait_queue_wait_interruptible_ns(struct wait_queue *queue, struct spinlock *
     return block_current(queue, lock, deadline_ns, WAIT_SIGNALS);
 }
 
-static struct thread *wake_one_locked(struct wait_queue *queue)
+static struct thread *wake_one_where(struct wait_queue *queue, bool sync)
 {
     if (list_empty(&queue->waiters))
         return NULL;
     struct thread *t = list_entry(queue->waiters.next, struct thread, run_node);
     KASSERT(t->waiting_on == queue);
-    make_ready(t, 0);
+    make_ready_where(t, 0, sync);
     return t;
+}
+
+static struct thread *wake_one_locked(struct wait_queue *queue)
+{
+    return wake_one_where(queue, false);
 }
 
 static size_t wake_all_locked(struct wait_queue *queue)
@@ -1250,6 +1274,15 @@ struct thread *wait_queue_wake_one(struct wait_queue *queue)
     assert_irqs_off();
     raw_spin_lock(&sched_wait_lock);
     struct thread *t = wake_one_locked(queue);
+    raw_spin_unlock(&sched_wait_lock);
+    return t;
+}
+
+struct thread *wait_queue_wake_one_sync(struct wait_queue *queue)
+{
+    assert_irqs_off();
+    raw_spin_lock(&sched_wait_lock);
+    struct thread *t = wake_one_where(queue, true);
     raw_spin_unlock(&sched_wait_lock);
     return t;
 }

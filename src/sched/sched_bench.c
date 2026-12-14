@@ -5,7 +5,8 @@
  *   sched.switch   giving up the processor with nobody else to run; a
  *                  round trip between two threads through wait queues (a
  *                  wake and a switch each way, often across processors);
- *                  the latency from a wake to the woken thread running;
+ *                  the latency from a wake to the woken thread running -
+ *                  each with plain and with sync wake-ups (K364);
  *                  making and joining a thread.
  *   sched.sleep    how late a sleep of 100 us and of 1 ms ends (timer
  *                  precision: the one-shot timers of the tickless clock).
@@ -43,6 +44,7 @@
  * can also measure the latency from that wake to running again.
  */
 struct pingpong {
+    bool sync;                  /* wake with wait_queue_wake_one_sync    */
     struct spinlock lock;
     struct wait_queue main_queue, helper_queue;
     int turn;                   /* 0: main's, 1: the helper's (lock)     */
@@ -62,15 +64,19 @@ static int pingpong_helper(void *argument)
             break;
         pp->turn = 0;
         pp->woken_at = timer_uptime_ns();
-        wait_queue_wake_one(&pp->main_queue);
+        if (pp->sync)
+            wait_queue_wake_one_sync(&pp->main_queue);
+        else
+            wait_queue_wake_one(&pp->main_queue);
     }
     spin_unlock_irqrestore(&pp->lock, flags);
     return 0;
 }
 
-static bool pingpong_start(struct pingpong *pp)
+static bool pingpong_start(struct pingpong *pp, bool sync)
 {
     memset(pp, 0, sizeof *pp);
+    pp->sync = sync;
     pp->lock = (struct spinlock)SPINLOCK_INIT("bench pingpong");
     wait_queue_init(&pp->main_queue, "bench main");
     wait_queue_init(&pp->helper_queue, "bench helper");
@@ -92,7 +98,10 @@ static uint64_t pingpong_once(struct pingpong *pp)
 {
     uint64_t flags = spin_lock_irqsave(&pp->lock);
     pp->turn = 1;
-    wait_queue_wake_one(&pp->helper_queue);
+    if (pp->sync)
+        wait_queue_wake_one_sync(&pp->helper_queue);
+    else
+        wait_queue_wake_one(&pp->helper_queue);
     while (pp->turn != 0)
         wait_queue_wait(&pp->main_queue, &pp->lock, WAIT_FOREVER);
     uint64_t latency = timer_uptime_ns() - pp->woken_at;
@@ -132,19 +141,23 @@ static void create_join(void *arg, uint64_t n)
 KBENCH(sched_switch)
 {
     kbench_time(kb, "yield_alone", yields, NULL);
-    struct pingpong *pp = kmalloc(sizeof *pp);
-    if (pp == NULL || !pingpong_start(pp)) {
+    static const char *const trip[] = { "round_trip_two_threads", "round_trip_two_threads_sync" };
+    static const char *const wake[] = { "wake_to_run", "wake_to_run_sync" };
+    for (int sync = 0; sync < 2; sync++) {
+        struct pingpong *pp = kmalloc(sizeof *pp);
+        if (pp == NULL || !pingpong_start(pp, sync)) {
+            kfree(pp);
+            kbench_fail(kb, "no helper thread for the round trips");
+            return;
+        }
+        kbench_time(kb, trip[sync], round_trips, pp);
+        kbench_latency_begin(kb);
+        for (int i = 0; i < 4000; i++)
+            kbench_record(kb, pingpong_once(pp));
+        kbench_latency_end(kb, wake[sync]);
+        pingpong_stop(pp);
         kfree(pp);
-        kbench_fail(kb, "no helper thread for the round trips");
-        return;
     }
-    kbench_time(kb, "round_trip_two_threads", round_trips, pp);
-    kbench_latency_begin(kb);
-    for (int i = 0; i < 4000; i++)
-        kbench_record(kb, pingpong_once(pp));
-    kbench_latency_end(kb, "wake_to_run");
-    pingpong_stop(pp);
-    kfree(pp);
     kbench_time(kb, "thread_create_join", create_join, NULL);
 }
 
@@ -301,7 +314,7 @@ KBENCH(sched_parallel)
 
     struct pingpong *pairs = kzalloc(4 * sizeof *pairs);
     int started = 0;
-    while (pairs != NULL && started < 4 && pingpong_start(&pairs[started]))
+    while (pairs != NULL && started < 4 && pingpong_start(&pairs[started], false))
         started++;
     if (started == 4) {
         for (int i = 0; i < 3; i++)

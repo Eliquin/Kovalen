@@ -123,6 +123,17 @@ int wait_queue_wait_killable(struct wait_queue *queue, struct spinlock *lock,
  * queue was empty. Interrupts must be off. */
 struct thread *wait_queue_wake_one(struct wait_queue *queue);
 
+/*
+ * The same, for a waker that WAITS ITSELF right after (a request and its
+ * answer, a hand-over between two threads): the woken thread is queued on
+ * the waker's CPU, to run there as soon as the waker blocks - no
+ * inter-processor interrupt, no CPU woken from its idle sleep (Linux's
+ * WF_SYNC; PLAN.md K364). Only for that pattern: a waker that goes on
+ * running keeps it waiting for its time slice to end (or until an idle
+ * CPU is told at the next tick).
+ */
+struct thread *wait_queue_wake_one_sync(struct wait_queue *queue);
+
 /* Wake every waiting thread; returns how many. Interrupts must be off. */
 size_t wait_queue_wake_all(struct wait_queue *queue);
 

@@ -1,9 +1,19 @@
 /*
- * mutex.c - see mutex.h (including SPINNING FIRST).
+ * mutex.c - see mutex.h (HOW IT IS FAST, FAIRNESS).
  *
- * `owner`, `owner_cpu` and `queued` change only under m->lock, but
- * spinners read them without it, so every access to them is atomic (relaxed: the lock,
- * taken before a spinner acts on what it saw, orders everything else).
+ * THE WAITERS
+ * Each sleeping thread has a struct mutex_waiter on its own stack, in the
+ * mutex's list in arrival order, with a wait queue of its own to sleep on
+ * (as futex.c does). It stays in the list - in its place - until it owns
+ * the mutex, so being woken and finding the mutex taken again costs it
+ * nothing but another sleep. An unlock wakes only the first waiter.
+ *
+ * WHO READS WHAT WITHOUT THE LOCK
+ * `owner`, `owner_cpu` and `handoff` change only under m->lock; spinners
+ * read them without it (to decide whether to keep spinning, never to
+ * take the mutex: that is always done under the lock), so every access
+ * to them is atomic - relaxed, because the lock orders everything a
+ * decision rests on.
  */
 #include <stdint.h>
 #include "sync/mutex.h"
@@ -14,9 +24,21 @@
 #include "drivers/timer.h"
 #include "lib/panic.h"
 
+struct mutex_waiter {
+    struct list_node  node;         /* in m->waiters                      */
+    struct thread    *thread;
+    struct wait_queue queue;        /* only this waiter sleeps on it      */
+    bool              handed;       /* unlock made it the owner (handoff) */
+};
+
 static inline struct thread *owner_of(const struct mutex *m)
 {
     return __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+}
+
+static inline bool handoff_asked(const struct mutex *m)
+{
+    return __atomic_load_n(&m->handoff, __ATOMIC_RELAXED);
 }
 
 /* Make `t` the owner (m->lock held); `cpu` is where it runs, if known. */
@@ -31,8 +53,8 @@ void mutex_init(struct mutex *m, const char *name)
     m->lock = (struct spinlock)SPINLOCK_INIT(name);
     m->owner = NULL;
     m->owner_cpu = MUTEX_NO_CPU;
-    m->queued = 0;
-    wait_queue_init(&m->waiters, name);
+    m->handoff = false;
+    list_init(&m->waiters);
     m->name = name;
 }
 
@@ -51,9 +73,16 @@ static bool owner_running(const struct mutex *m, const struct thread *owner)
     return c != NULL && __atomic_load_n(&c->current, __ATOMIC_RELAXED) == owner;
 }
 
+/* May a thread that is not the first waiter take the free mutex now?
+ * (m->lock held.) Not while the first waiter asked for a handoff. */
+static inline bool free_for_anyone(const struct mutex *m)
+{
+    return m->owner == NULL && !m->handoff;
+}
+
 /*
- * SPINNING FIRST (mutex.h): while the owner runs elsewhere and nobody is
- * queued, watch for the mutex to come free, for at most MUTEX_SPIN_NS.
+ * SPINNING (mutex.h): while the owner runs elsewhere and nobody asked for
+ * a handoff, watch for the mutex to come free, for at most MUTEX_SPIN_NS.
  * True if we took it. Called without m->lock, interrupts on.
  */
 static bool spin_then_take(struct mutex *m, struct thread *self)
@@ -62,12 +91,12 @@ static bool spin_then_take(struct mutex *m, struct thread *self)
         return false;                   /* one processor: nobody else runs */
     uint64_t give_up = timer_uptime_ns() + MUTEX_SPIN_NS;
     for (unsigned i = 1;; i++) {
-        if (__atomic_load_n(&m->queued, __ATOMIC_RELAXED) != 0)
-            return false;               /* the hand-over goes to them */
+        if (handoff_asked(m))
+            return false;               /* a starved waiter is next */
         struct thread *owner = owner_of(m);
         if (owner == NULL) {
             uint64_t flags = spin_lock_irqsave(&m->lock);
-            bool taken = m->owner == NULL && wait_queue_empty(&m->waiters);
+            bool taken = free_for_anyone(m);
             if (taken)
                 set_owner(m, self, this_cpu_index());
             spin_unlock_irqrestore(&m->lock, flags);
@@ -92,8 +121,8 @@ void mutex_lock(struct mutex *m)
     if (m->owner == self)
         panic("mutex '%s' locked twice by thread '%s' (it would wait for itself forever)",
               m->name, self->name);
-    if (m->owner == NULL) {
-        set_owner(m, self, this_cpu_index());   /* free: take it */
+    if (free_for_anyone(m)) {
+        set_owner(m, self, this_cpu_index());
         spin_unlock_irqrestore(&m->lock, flags);
         return;
     }
@@ -102,19 +131,34 @@ void mutex_lock(struct mutex *m)
     if (spin_then_take(m, self))
         return;
 
+    /* Sleep in line. */
+    struct mutex_waiter w = { .thread = self, .handed = false };
+    list_node_init(&w.node);
+    wait_queue_init(&w.queue, m->name);
+    bool woken = false;
     flags = spin_lock_irqsave(&m->lock);
-    if (m->owner == NULL) {
-        set_owner(m, self, this_cpu_index());   /* freed meanwhile */
-    } else {
-        /* Taken: sleep. mutex_unlock() makes us the owner before waking
-         * us, so when the loop ends the mutex is already ours. */
-        __atomic_store_n(&m->queued, m->queued + 1, __ATOMIC_RELAXED);
-        while (m->owner != self)
-            wait_queue_wait(&m->waiters, &m->lock, WAIT_FOREVER);
-        __atomic_store_n(&m->queued, m->queued - 1, __ATOMIC_RELAXED);
-        /* Now we know where the owner runs: others may spin on us. */
-        __atomic_store_n(&m->owner_cpu, this_cpu_index(), __ATOMIC_RELAXED);
+    list_push_back(&m->waiters, &w.node);
+    for (;;) {
+        if (w.handed)
+            break;                      /* unlock made us the owner */
+        bool first = m->waiters.next == &w.node;
+        if (m->owner == NULL && (first || !m->handoff)) {
+            set_owner(m, self, this_cpu_index());
+            if (first)
+                __atomic_store_n(&m->handoff, false, __ATOMIC_RELAXED);
+            break;
+        }
+        /* The first waiter, woken and beaten to it once, asks to be next
+         * (see FAIRNESS). */
+        if (first && woken && !m->handoff)
+            __atomic_store_n(&m->handoff, true, __ATOMIC_RELAXED);
+        int result = wait_queue_wait(&w.queue, &m->lock, WAIT_FOREVER);
+        KASSERT(result == 0);           /* uninterruptible, no deadline */
+        woken = true;
     }
+    list_remove(&w.node);
+    /* Others may spin on us now that we know where we run. */
+    __atomic_store_n(&m->owner_cpu, this_cpu_index(), __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&m->lock, flags);
 }
 
@@ -122,7 +166,7 @@ bool mutex_trylock(struct mutex *m)
 {
     struct thread *self = thread_current();
     uint64_t flags = spin_lock_irqsave(&m->lock);
-    bool acquired = m->owner == NULL;
+    bool acquired = free_for_anyone(m) && m->owner != self;
     if (acquired)
         set_owner(m, self, this_cpu_index());
     spin_unlock_irqrestore(&m->lock, flags);
@@ -137,9 +181,26 @@ void mutex_unlock(struct mutex *m)
         panic("mutex '%s' unlocked by thread '%s', but %s", m->name, self->name,
               m->owner ? "another thread owns it" : "it isn't locked");
 
-    /* Hand it to the longest waiter (or nobody). The new owner hasn't run
-     * yet: where it will is unknown, so nobody spins on it until it does. */
-    set_owner(m, wait_queue_wake_one(&m->waiters), MUTEX_NO_CPU);
+    if (list_empty(&m->waiters)) {
+        set_owner(m, NULL, MUTEX_NO_CPU);
+    } else {
+        struct mutex_waiter *first = list_entry(m->waiters.next, struct mutex_waiter, node);
+        /* Straight to the first waiter if it asked (FAIRNESS), and always
+         * with one processor: there the woken waiter can't even try before
+         * this thread's time slice ends (a woken thread of the same level
+         * doesn't preempt), so freeing the mutex would only let this
+         * thread take it back again and again (mutex.h). */
+        if (m->handoff || !smp_active()) {
+            /* It hasn't run yet, so where it will is unknown: nobody spins
+             * meanwhile. */
+            first->handed = true;
+            set_owner(m, first->thread, MUTEX_NO_CPU);
+            __atomic_store_n(&m->handoff, false, __ATOMIC_RELAXED);
+        } else {
+            set_owner(m, NULL, MUTEX_NO_CPU);   /* free: first come... */
+        }
+        wait_queue_wake_all(&first->queue);
+    }
     spin_unlock_irqrestore(&m->lock, flags);
 }
 

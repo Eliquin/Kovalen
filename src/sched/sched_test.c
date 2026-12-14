@@ -18,6 +18,9 @@
 #include "lib/string.h"
 #include "test/ktest.h"
 #include "sched/clock.h"
+#include "arch/x86_64/percpu.h"
+#include "sync/spinlock.h"
+#include "lib/kprintf.h"
 
 static int return_double(void *argument)
 {
@@ -315,4 +318,64 @@ KTEST(realtime_clamp_keeps_the_wall_clock_inside_the_chips_second)
         last = t;
     }
     KCHECK(ok);
+}
+
+/*
+ * wait_queue_wake_one_sync (wait.h, K364): a thread woken by a waker that
+ * then waits itself runs on the waker's CPU. Twenty rounds: the helper
+ * sleeps; this thread wakes it with the sync call and waits; the helper
+ * notes the CPU it runs on and wakes us back. An idle CPU's tick may
+ * steal it now and then, so most rounds - not all - must stay put.
+ */
+static struct spinlock sync_lock = SPINLOCK_INIT("sync wake test");
+static struct wait_queue sync_helper_queue = WAIT_QUEUE_INIT(sync_helper_queue, "sync helper");
+static struct wait_queue sync_main_queue = WAIT_QUEUE_INIT(sync_main_queue, "sync main");
+static volatile int sync_turn, sync_helper_cpu;
+static volatile bool sync_quit;
+
+static int sync_helper(void *argument)
+{
+    (void)argument;
+    uint64_t flags = spin_lock_irqsave(&sync_lock);
+    for (;;) {
+        while (sync_turn != 1 && !sync_quit)
+            wait_queue_wait(&sync_helper_queue, &sync_lock, WAIT_FOREVER);
+        if (sync_quit)
+            break;
+        sync_helper_cpu = (int)this_cpu_index();
+        sync_turn = 0;
+        wait_queue_wake_one(&sync_main_queue);
+    }
+    spin_unlock_irqrestore(&sync_lock, flags);
+    return 0;
+}
+
+KTEST(a_sync_wakeup_runs_the_woken_thread_on_the_wakers_cpu)
+{
+    sync_turn = 0;
+    sync_quit = false;
+    struct thread *t = thread_create("sync helper", sync_helper, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    thread_sleep_ms(20);                /* it sleeps on its queue */
+    int same = 0;
+    for (int round = 0; round < 20; round++) {
+        uint64_t flags = spin_lock_irqsave(&sync_lock);
+        int mine = (int)this_cpu_index();
+        sync_turn = 1;
+        KCHECK(wait_queue_wake_one_sync(&sync_helper_queue) != NULL);
+        while (sync_turn != 0)
+            wait_queue_wait(&sync_main_queue, &sync_lock, WAIT_FOREVER);
+        same += sync_helper_cpu == mine;
+        spin_unlock_irqrestore(&sync_lock, flags);
+        thread_sleep_ms(2);             /* the helper is asleep again */
+    }
+    uint64_t flags = spin_lock_irqsave(&sync_lock);
+    sync_quit = true;
+    wait_queue_wake_all(&sync_helper_queue);
+    spin_unlock_irqrestore(&sync_lock, flags);
+    thread_join(t);
+    kprintf("(%d of 20 on the waker's CPU) ", same);
+    KCHECK(same >= 15);
 }

@@ -26,12 +26,30 @@ struct sample {
 static struct sample *samples;
 static uint64_t next_sample;            /* atomic: the next slot to fill  */
 static bool active;                     /* atomic                         */
+/* Interrupts inside profile_sample right now (atomic). Each counts itself
+ * in BEFORE it looks at `active`, so once profile_run has cleared
+ * `active` and then seen this reach 0, no sample can be written any more
+ * and the buffer may be freed. (It used to wait 3 ms and hope: an
+ * emulated CPU the host stops in the middle of an interrupt can take
+ * longer, and would then write into freed memory - G2.) */
+static uint32_t sampling;
 static struct mutex profile_lock = MUTEX_INIT(profile_lock, "profiler");
+
+static void sample_now(const struct interrupt_frame *frame);
 
 void profile_sample(const struct interrupt_frame *frame)
 {
+    /* The common case, not profiling: one load, no shared write. */
     if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE))
         return;
+    __atomic_add_fetch(&sampling, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&active, __ATOMIC_SEQ_CST))
+        sample_now(frame);
+    __atomic_sub_fetch(&sampling, 1, __ATOMIC_RELEASE);
+}
+
+static void sample_now(const struct interrupt_frame *frame)
+{
     struct cpu *c = this_cpu();
     struct thread *t = thread_current();
     /* Busy processors only: an idle one's tick is stopped (tickless
@@ -42,7 +60,10 @@ void profile_sample(const struct interrupt_frame *frame)
     uint64_t i = __atomic_fetch_add(&next_sample, 1, __ATOMIC_RELAXED);
     if (i >= SAMPLES_MAX)
         return;                         /* counted as dropped at the end  */
-    struct sample *s = &samples[i];
+    struct sample *buffer = __atomic_load_n(&samples, __ATOMIC_ACQUIRE);
+    if (buffer == NULL)
+        return;
+    struct sample *s = &buffer[i];
     s->rip = frame->rip;
     s->cpu = (uint16_t)this_cpu_index();
     s->user = (frame->cs & 3) == 3;
@@ -96,8 +117,9 @@ int profile_run(uint64_t ms, struct profile_result *out)
     if (!mutex_trylock(&profile_lock))
         return -EBUSY;
     int err = 0;
+    bool quiet = true;                  /* may the buffer be freed?      */
     struct profile_entry *names = NULL;
-    samples = kmalloc(SAMPLES_MAX * sizeof *samples);
+    __atomic_store_n(&samples, kmalloc(SAMPLES_MAX * sizeof *samples), __ATOMIC_RELEASE);
     names = kmalloc(2 * NAMES_MAX * sizeof *names);
     if (samples == NULL || names == NULL) {
         err = -ENOMEM;
@@ -113,8 +135,16 @@ int profile_run(uint64_t ms, struct profile_result *out)
     sched_get_stats(&after);
     uint64_t ran_ms = timer_uptime_ms() - start;
     /* A timer interrupt that saw `active` just before may still be
-     * writing its sample: wait out one tick on every processor. */
-    thread_sleep_ms(3);
+     * writing its sample: wait until none is inside (see `sampling`). A
+     * CPU can't be stuck in one for ever; if it seems to be (an emulated
+     * CPU the host stopped for over a second), the buffer is kept rather
+     * than freed under it. */
+    quiet = false;
+    for (int waited = 0; waited < 1000 && !quiet; waited++) {
+        quiet = __atomic_load_n(&sampling, __ATOMIC_ACQUIRE) == 0;
+        if (!quiet)
+            thread_sleep_ms(1);
+    }
 
     memset(out, 0, sizeof *out);
     out->ms = ran_ms;
@@ -155,8 +185,15 @@ int profile_run(uint64_t ms, struct profile_result *out)
     top(kernel, kernel_count, out->kernel_top, &out->kernel_count);
     top(user, user_count, out->user_top, &out->user_count);
 out:
-    kfree(samples);
-    samples = NULL;
+    if (quiet) {
+        kfree(samples);
+        __atomic_store_n(&samples, NULL, __ATOMIC_RELEASE);
+    } else {
+        /* Left as it is - allocated and still pointed at - for the
+         * sampler that is still inside; the next run replaces it. */
+        kprintf("profile: a processor is still inside the sampler after 1 s; "
+                "its buffer is left allocated rather than freed under it\n");
+    }
     kfree(names);
     mutex_unlock(&profile_lock);
     return err;
