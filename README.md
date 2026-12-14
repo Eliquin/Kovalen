@@ -1329,7 +1329,16 @@ written, it is unmounted and closed and its key wiped - so the next
 login needs a password again (a program of a service still holding a
 file there keeps it open until the next logout; the log says so). It
 is wiped at shutdown too. Without the recovery
-key and every password, the files are gone for good. Computers without
+key and every password, the files are gone for good. What the
+encryption gives is **confidentiality only**: AES-XTS does not
+authenticate the data, so someone who can write to the stick can change
+an encrypted sector, and it reads back as garbage that nothing notices
+(ext4 may, or may not), or put back an older copy of one. The header's
+checksum is a plain SHA-256 (torn writes and damage, not tampering);
+what is keyed are each key slot's check and the volume key's check, so
+an edited header never opens with a wrong key - it doesn't open. A
+header with anything Kovalen doesn't write itself is refused as "no
+volume" (src/block/crypt.h). Computers without
 an encrypted volume keep using the FAT32 disk or memory as before.
 Design and limits: PLAN.md, Stage F step 5 and K157-K163.
 

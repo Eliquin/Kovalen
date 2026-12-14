@@ -1,5 +1,7 @@
 /*
- * crypt.c - encrypted volumes. See crypt.h.
+ * crypt.c - encrypted volumes: the header and its key slots, the open
+ * volume's block device (AES-256-XTS on every sector), and the recovery
+ * key. See crypt.h for the format and what it protects against.
  */
 #include "block/crypt.h"
 #include "block/block.h"
@@ -11,6 +13,7 @@
 #include "lib/klog.h"
 #include "mm/kheap.h"
 #include "sync/mutex.h"
+#include "sync/semaphore.h"
 
 /* ------------------------------------------------------ the header -- */
 
@@ -63,20 +66,76 @@ static void seal(struct header *h)
     sha256(h, HEADER_BYTES - 32, h->checksum);
 }
 
-static bool header_valid(const struct header *h)
+static bool all_zero(const void *p, size_t size)
 {
-    uint8_t sum[32];
-    sha256(h, HEADER_BYTES - 32, sum);
-    return memcmp(h->magic, MAGIC, 8) == 0 && h->version == VERSION &&
-           h->header_bytes == HEADER_BYTES && h->sector_size == SECTOR_SIZE &&
-           h->slot_count == CRYPT_SLOTS && constant_time_equal(sum, h->checksum, 32) &&
-           memcmp(h->cipher, CIPHER_NAME, sizeof CIPHER_NAME) == 0 &&
-           h->data_offset >= CRYPT_HEADER_SECTORS;
+    const uint8_t *b = p;
+    uint8_t any = 0;
+    for (size_t i = 0; i < size; i++)
+        any |= b[i];
+    return any == 0;
+}
+
+/* A text field holding exactly `text`, the rest of it NUL bytes. */
+static bool field_is(const char *field, size_t size, const char *text)
+{
+    size_t n = strlen(text);
+    return n < size && memcmp(field, text, n) == 0 && all_zero(field + n, size - n);
+}
+
+/* One slot as this code writes it: all zeros, or a known kind with the
+ * known KDF, a bounded iteration count and its reserved bytes zero. */
+static bool slot_valid(const struct slot *s)
+{
+    if (s->kind == SLOT_EMPTY)
+        return all_zero(s, sizeof *s);
+    return (s->kind == SLOT_ACCOUNT || s->kind == SLOT_RECOVERY) &&
+           field_is(s->kdf, sizeof s->kdf, KDF_NAME) &&
+           s->iterations >= CRYPT_MIN_ITERATIONS && s->iterations <= CRYPT_MAX_ITERATIONS &&
+           all_zero(s->reserved, sizeof s->reserved);
 }
 
 /*
- * Read both copies; the valid one with the higher sequence goes to
- * *out. Which copy that was (0 or 1) goes to *current, and whether the
+ * Is `h` a whole, undamaged header copy of a volume on a device of
+ * `sectors` sectors - and nothing this code doesn't know? The disk is
+ * outside data: every field is checked here, once, before anything (a
+ * PBKDF2 run, a registration) is done with the header. Unknown flags,
+ * non-zero reserved bytes or a slot of an unknown kind are refused, not
+ * skipped: a later version that adds them adds its own version number.
+ */
+static bool header_valid(const struct header *h, uint64_t sectors)
+{
+    if (memcmp(h->magic, MAGIC, 8) != 0 || h->version != VERSION ||
+        h->header_bytes != HEADER_BYTES || h->sector_size != SECTOR_SIZE ||
+        h->slot_count != CRYPT_SLOTS || !field_is(h->cipher, sizeof h->cipher, CIPHER_NAME) ||
+        (h->flags & ~FLAG_READY) != 0 || h->reserved0 != 0 ||
+        !all_zero(h->reserved, sizeof h->reserved))
+        return false;
+    /* The data: where this code puts it, whole 4 KiB blocks (the cache's
+     * unit), inside the partition. By subtraction: no sum to overflow. */
+    if (h->data_offset != CRYPT_DATA_OFFSET || sectors < CRYPT_DATA_OFFSET ||
+        h->data_sectors == 0 || h->data_sectors % 8 != 0 ||
+        h->data_sectors > sectors - CRYPT_DATA_OFFSET)
+        return false;
+    /* At least one slot (this code never leaves a volume with none: it
+     * would open for no one), at most one recovery slot. */
+    int used = 0, recovery = 0;
+    for (int i = 0; i < CRYPT_SLOTS; i++) {
+        if (!slot_valid(&h->slots[i]))
+            return false;
+        used += h->slots[i].kind != SLOT_EMPTY;
+        recovery += h->slots[i].kind == SLOT_RECOVERY;
+    }
+    if (used == 0 || recovery > 1)
+        return false;
+    /* Last, as it costs the most: the checksum over all of it. */
+    uint8_t sum[32];
+    sha256(h, HEADER_BYTES - 32, sum);
+    return constant_time_equal(sum, h->checksum, 32);
+}
+
+/*
+ * Read both copies; the valid one (header_valid: every field checked)
+ * with the higher sequence goes to *out. Which copy that was (0 or 1) goes to *current, and whether the
  * other is valid and the same to *both_good. -ENOENT: neither is valid.
  */
 static int read_header(struct block_device *dev, struct header *out, int *current,
@@ -92,7 +151,7 @@ static int read_header(struct block_device *dev, struct header *out, int *curren
         kfree(h);
         return err;
     }
-    bool ok0 = header_valid(&h[0]), ok1 = header_valid(&h[1]);
+    bool ok0 = header_valid(&h[0], dev->sectors), ok1 = header_valid(&h[1], dev->sectors);
     int pick = -1;
     if (ok0 && ok1)
         pick = h[1].sequence > h[0].sequence ? 1 : 0;
@@ -109,8 +168,6 @@ static int read_header(struct block_device *dev, struct header *out, int *curren
     }
     secure_zero(h, 2 * HEADER_BYTES);
     kfree(h);
-    if (pick >= 0 && out->data_offset + out->data_sectors > dev->sectors)
-        return -EIO;                    /* longer than its partition */
     return pick >= 0 ? 0 : -ENOENT;
 }
 
@@ -214,39 +271,59 @@ static void key_check_of(const uint8_t key[VOLUME_KEY], const uint8_t volume_id[
     hmac_sha256(key, VOLUME_KEY, message, sizeof message, out);
 }
 
-/* Fill slot `index` for name / password, wrapping `key`. */
 /* How long making a key may wait for the random generator to be seeded
  * (lib/random.h) before it gives up with -EAGAIN. */
 #define CRYPT_RANDOM_WAIT_MS 5000
 
-static void fill_slot(struct header *h, int index, const char *name, const char *password,
-                      uint32_t iterations, const uint8_t key[VOLUME_KEY])
+/* The count a new slot gets: 0 means the default; outside the bounds,
+ * 0 (refused: -EINVAL). */
+static uint32_t new_slot_iterations(uint32_t iterations)
 {
-    struct slot *s = &h->slots[index];
-    memset(s, 0, sizeof *s);
-    s->kind = kind_for(name);
-    s->iterations = iterations != 0 ? iterations : CRYPT_ITERATIONS;
-    strlcpy(s->kdf, KDF_NAME, sizeof s->kdf);
-    random_bytes(s->salt, sizeof s->salt);
-    name_tag(s, name, s->tag);
-    struct slot_keys *k = kmalloc(sizeof *k);
-    if (k == NULL) {
-        /* (Can't happen with a heap at all; the slot stays unusable.) */
-        memset(s, 0, sizeof *s);
-        return;
-    }
-    derive(s, password, k);
+    if (iterations == 0)
+        return CRYPT_ITERATIONS;
+    if (iterations < CRYPT_MIN_ITERATIONS || iterations > CRYPT_MAX_ITERATIONS)
+        return 0;
+    return iterations;
+}
+
+/*
+ * Fill slot `index` for name / password, wrapping `key`, with a new salt
+ * from the seeded generator. 0, or -EAGAIN (not seeded) / -EINVAL (the
+ * count): then the slot is left as it was. The pad and the MAC key live
+ * on the stack for the moment it takes, and are wiped (as derive's KEK).
+ */
+static int fill_slot(struct header *h, int index, const char *name, const char *password,
+                     uint32_t iterations, const uint8_t key[VOLUME_KEY])
+{
+    uint32_t rounds = new_slot_iterations(iterations);
+    if (rounds == 0)
+        return -EINVAL;
+    struct slot s;
+    memset(&s, 0, sizeof s);
+    s.kind = kind_for(name);
+    s.iterations = rounds;
+    strlcpy(s.kdf, KDF_NAME, sizeof s.kdf);
+    int err = random_bytes_secure(s.salt, sizeof s.salt, CRYPT_RANDOM_WAIT_MS);
+    if (err < 0)
+        return err;
+    name_tag(&s, name, s.tag);
+    struct slot_keys k;
+    derive(&s, password, &k);
     for (int i = 0; i < VOLUME_KEY; i++)
-        s->wrapped[i] = key[i] ^ k->pad[i];
-    slot_check(h, index, s, k->mac_key, s->check);
-    secure_zero(k, sizeof *k);
-    kfree(k);
+        s.wrapped[i] = key[i] ^ k.pad[i];
+    slot_check(h, index, &s, k.mac_key, s.check);
+    secure_zero(&k, sizeof k);
+    h->slots[index] = s;
+    secure_zero(&s, sizeof s);
+    return 0;
 }
 
 /*
  * The volume key from `name`'s slot with `password`: 0, or -EACCES. With
  * no slot for the name, the same work is done on a slot of no one, so
- * the answer takes as long.
+ * the answer takes as long: at the iteration count of a used slot
+ * (header_valid saw to it that there is one, and that its count is
+ * within the bounds; the checks here only keep that true on their own).
  */
 static int unwrap(const struct header *h, const char *name, const char *password,
                   uint8_t key[VOLUME_KEY])
@@ -257,21 +334,21 @@ static int unwrap(const struct header *h, const char *name, const char *password
     if (index < 0) {
         memset(&dummy, 0, sizeof dummy);
         dummy.iterations = CRYPT_ITERATIONS;
-        for (int i = 0; i < CRYPT_SLOTS; i++)
-            if (h->slots[i].kind != SLOT_EMPTY)
-                dummy.iterations = h->slots[i].iterations;
+        for (int i = 0; i < CRYPT_SLOTS; i++) {
+            uint32_t n = h->slots[i].iterations;
+            if (h->slots[i].kind != SLOT_EMPTY && n >= CRYPT_MIN_ITERATIONS &&
+                n <= CRYPT_MAX_ITERATIONS)
+                dummy.iterations = n;
+        }
     }
-    struct slot_keys *k = kmalloc(sizeof *k);
-    if (k == NULL)
-        return -ENOMEM;
-    derive(s, password, k);
+    struct slot_keys k;
+    derive(s, password, &k);
     uint8_t check[32];
-    slot_check(h, index < 0 ? 0 : index, s, k->mac_key, check);
+    slot_check(h, index < 0 ? 0 : index, s, k.mac_key, check);
     bool right = index >= 0 && constant_time_equal(check, s->check, 32);
     for (int i = 0; i < VOLUME_KEY; i++)
-        key[i] = s->wrapped[i] ^ k->pad[i];
-    secure_zero(k, sizeof *k);
-    kfree(k);
+        key[i] = s->wrapped[i] ^ k.pad[i];
+    secure_zero(&k, sizeof k);
     if (right) {
         key_check_of(key, h->volume_id, check);
         right = constant_time_equal(check, h->key_check, 32);
@@ -295,41 +372,106 @@ struct crypt_volume {
     struct header        header;        /* as on the disk (the newest)    */
     int                  current;       /* which copy is the newest       */
     struct aes_xts       xts;           /* the key schedule               */
-    bool                 wiped;         /* crypt_wipe_all: no more I/O    */
     uint8_t             *bounce;        /* BOUNCE_SECTORS sectors         */
     struct crypt_volume *next;          /* all open volumes               */
+    /* I/O in flight (below): atomics, never under a lock. */
+    uint32_t             active;        /* reads, writes, flushes inside  */
+    bool                 wiped;         /* no more I/O: the keys go       */
+    struct mutex         drain_lock;    /* one stop_io waiter at a time   */
+    struct semaphore     drained;       /* up: `active` fell to 0, wiped  */
 };
 
 static struct mutex volumes_lock = MUTEX_INIT(volumes_lock, "crypt volumes");
 static struct crypt_volume *volumes;
 
+/*
+ * I/O IN FLIGHT
+ * Reads decrypt in parallel with no lock (a mutex across the decrypt
+ * would make every reader wait for the others), yet the key schedule
+ * must not be wiped while one of them uses it. So:
+ *   io_enter   counts the I/O in (`active` + 1), THEN looks at `wiped`:
+ *              set, it counts itself out again and the I/O fails -EIO;
+ *   io_leave   counts it out; if that made `active` 0 and `wiped` is
+ *              set, it wakes the waiter (semaphore_up);
+ *   stop_io    sets `wiped`, THEN waits until `active` is 0.
+ * All with sequentially consistent atomics: the increment and the store
+ * of `wiped` are in one order every CPU agrees on. Either the I/O counted
+ * itself in first - then stop_io sees it and waits - or `wiped` was set
+ * first - then the I/O sees it and backs out. (The same "store, then
+ * load the other's flag" handshake as Dekker's; on x86 the seq_cst store
+ * is an xchg, the increment a locked add, both full barriers.)
+ * No wake-up is lost: stop_io found `active` non-zero after setting
+ * `wiped`, so the I/O that later brings it to 0 does so after that store
+ * and sees it. Stray permits (two I/Os reaching 0 in turn) only make the
+ * waiter look again. The cost on the fast path: two uncontended atomics
+ * per request (block.crypt measures it).
+ */
+static bool io_enter(struct crypt_volume *v)
+{
+    __atomic_add_fetch(&v->active, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&v->wiped, __ATOMIC_SEQ_CST)) {
+        if (__atomic_sub_fetch(&v->active, 1, __ATOMIC_SEQ_CST) == 0)
+            semaphore_up(&v->drained);
+        return false;
+    }
+    return true;
+}
+
+static void io_leave(struct crypt_volume *v)
+{
+    if (__atomic_sub_fetch(&v->active, 1, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&v->wiped, __ATOMIC_SEQ_CST))
+        semaphore_up(&v->drained);
+}
+
+/* No more I/O: mark the volume, and wait for what is already inside. */
+static void stop_io(struct crypt_volume *v)
+{
+    __atomic_store_n(&v->wiped, true, __ATOMIC_SEQ_CST);
+    mutex_lock(&v->drain_lock);
+    while (__atomic_load_n(&v->active, __ATOMIC_SEQ_CST) != 0)
+        semaphore_down(&v->drained);
+    mutex_unlock(&v->drain_lock);
+}
+
+static bool io_stopped(struct crypt_volume *v)
+{
+    return __atomic_load_n(&v->wiped, __ATOMIC_SEQ_CST);
+}
+
 static int crypt_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
     struct crypt_volume *v = dev->driver_data;
-    if (v->wiped)
+    if (!io_enter(v))
         return -EIO;
-    int err = block_read(v->under, v->header.data_offset + lba, count, buffer);
-    if (err < 0)
-        return err;
-    aes_xts_decrypt(&v->xts, lba, SECTOR_SIZE, count, buffer, buffer);
-    return 0;
+    /* CRYPT_DATA_OFFSET, not v->header's copy: header_valid allows no
+     * other, and the header may be rewritten (under v->lock) meanwhile. */
+    int err = block_read(v->under, CRYPT_DATA_OFFSET + lba, count, buffer);
+    if (err == 0)
+        aes_xts_decrypt(&v->xts, lba, SECTOR_SIZE, count, buffer, buffer);
+    io_leave(v);
+    return err;
 }
 
 static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
 {
     struct crypt_volume *v = dev->driver_data;
     const uint8_t *in = buffer;
+    /* In before the lock: stop_io waits for us without holding it. */
+    if (!io_enter(v))
+        return -EIO;
     mutex_lock(&v->lock);
-    int err = v->wiped ? -EIO : 0;
+    int err = 0;
     while (err == 0 && count > 0) {
         size_t n = count < BOUNCE_SECTORS ? count : BOUNCE_SECTORS;
         aes_xts_encrypt(&v->xts, lba, SECTOR_SIZE, n, in, v->bounce);
-        err = block_write(v->under, v->header.data_offset + lba, n, v->bounce);
+        err = block_write(v->under, CRYPT_DATA_OFFSET + lba, n, v->bounce);
         lba += n;
         in += n * SECTOR_SIZE;
         count -= n;
     }
     mutex_unlock(&v->lock);
+    io_leave(v);
     return err;
 }
 
@@ -338,7 +480,11 @@ static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, con
 static int crypt_flush(struct block_device *dev)
 {
     struct crypt_volume *v = dev->driver_data;
-    return v->wiped ? -EIO : block_sync(v->under);
+    if (!io_enter(v))
+        return -EIO;
+    int err = block_sync(v->under);
+    io_leave(v);
+    return err;
 }
 
 static const struct block_ops crypt_ops = {
@@ -364,6 +510,8 @@ static int open_with(struct block_device *under, const struct header *h, int cur
     v->header = *h;
     v->current = current;
     mutex_init(&v->lock, "crypt volume");
+    mutex_init(&v->drain_lock, "crypt volume drain");
+    semaphore_init(&v->drained, 0, "crypt volume drained");
     aes_xts_init(&v->xts, key);
     struct block_device *disk = under->parent != NULL ? under->parent : under;
     strlcpy(v->dev.name, device_name, sizeof v->dev.name);
@@ -430,6 +578,8 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
         return -EBUSY;
     if (dev->sectors < CRYPT_MIN_SECTORS)
         return -ENOSPC;
+    if (new_slot_iterations(iterations) == 0)
+        return -EINVAL;
     struct header *h = kzalloc(sizeof *h);
     uint8_t *key = kmalloc(VOLUME_KEY);
     uint8_t *zeros = kzalloc(BOUNCE_SECTORS * SECTOR_SIZE);
@@ -446,14 +596,18 @@ int crypt_create(struct block_device *dev, const char *name, const char *passwor
         h->data_sectors = (dev->sectors - CRYPT_DATA_OFFSET) & ~7ull;
         h->slot_count = CRYPT_SLOTS;
         /* The key that guards everything: only from a seeded generator
-         * (lib/random.h); the slot's salt below then is too. */
+         * (lib/random.h), as the slot's salt (fill_slot). */
         err = random_bytes_secure(h->volume_id, sizeof h->volume_id, CRYPT_RANDOM_WAIT_MS);
         if (err == 0)
             err = random_bytes_secure(key, VOLUME_KEY, CRYPT_RANDOM_WAIT_MS);
     }
     if (err == 0) {
         key_check_of(key, h->volume_id, h->key_check);
-        fill_slot(h, 0, name, password, iterations, key);
+        /* A volume with no usable slot would open for no one: a failure
+         * here (-EAGAIN) stops it before anything is written. */
+        err = fill_slot(h, 0, name, password, iterations, key);
+    }
+    if (err == 0) {
         /* Whatever was in the header area and the first and last MiB of
          * the data (where file systems keep their signatures) goes. */
         for (uint64_t s = 0; err == 0 && s < CRYPT_DATA_OFFSET + 2048; s += BOUNCE_SECTORS)
@@ -543,7 +697,7 @@ static int change_header(struct crypt_volume *v,
         return -ENOMEM;
     mutex_lock(&v->lock);
     *h = v->header;
-    int err = v->wiped ? -EIO : change(v, h, arg);
+    int err = io_stopped(v) ? -EIO : change(v, h, arg);
     if (err == 0) {
         h->sequence++;
         err = write_header(v->under, h, v->current);
@@ -593,13 +747,8 @@ static int set_slot(struct crypt_volume *v, struct header *h, void *arg)
     if (key == NULL)
         return -ENOMEM;
     int err = key_of(v, key);
-    /* The new slot's salt (fill_slot): only from a seeded generator. */
     if (err == 0)
-        err = random_bytes_secure(NULL, 0, CRYPT_RANDOM_WAIT_MS);
-    if (err == 0)
-        fill_slot(h, index, c->name, c->password, c->iterations, key);
-    if (err == 0 && h->slots[index].kind == SLOT_EMPTY)
-        err = -ENOMEM;
+        err = fill_slot(h, index, c->name, c->password, c->iterations, key);
     secure_zero(key, VOLUME_KEY);
     kfree(key);
     return err;
@@ -608,6 +757,8 @@ static int set_slot(struct crypt_volume *v, struct header *h, void *arg)
 int crypt_slot_set(struct crypt_volume *v, const char *name, const char *password,
                    uint32_t iterations)
 {
+    if (new_slot_iterations(iterations) == 0)
+        return -EINVAL;
     struct slot_change c = { name, password, iterations };
     return change_header(v, set_slot, &c);
 }
@@ -689,6 +840,9 @@ int crypt_close(struct crypt_volume *v)
             break;
         }
     mutex_unlock(&volumes_lock);
+    /* Unregistered: no new user finds it; one that held a pointer from
+     * before may still be inside a read. Let it finish, then wipe. */
+    stop_io(v);
     block_put_user(v->under);
     block_put(v->under);
     aes_xts_wipe(&v->xts);
@@ -699,15 +853,22 @@ int crypt_close(struct crypt_volume *v)
     return 0;
 }
 
+void crypt_wipe(struct crypt_volume *v)
+{
+    /* First no I/O (and none in flight), then the keys - under the lock,
+     * so a header change (change_header, key_of) that is under way ends
+     * before; one that starts after sees `wiped` and fails -EIO. */
+    stop_io(v);
+    mutex_lock(&v->lock);
+    aes_xts_wipe(&v->xts);
+    mutex_unlock(&v->lock);
+}
+
 void crypt_wipe_all(void)
 {
     mutex_lock(&volumes_lock);
-    for (struct crypt_volume *v = volumes; v != NULL; v = v->next) {
-        mutex_lock(&v->lock);
-        v->wiped = true;
-        aes_xts_wipe(&v->xts);
-        mutex_unlock(&v->lock);
-    }
+    for (struct crypt_volume *v = volumes; v != NULL; v = v->next)
+        crypt_wipe(v);
     mutex_unlock(&volumes_lock);
 }
 

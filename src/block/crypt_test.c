@@ -4,7 +4,11 @@
  * the disk under it, slots added, changed and removed, the recovery key,
  * a damaged header copy, and the power cut at every sector of a key
  * slot's change (torn writes included): the volume must always open,
- * with the old password or the new one.
+ * with the old password or the new one. Since G5 also: a header with
+ * anything this code doesn't write (correctly checksummed, so only the
+ * field checks can refuse it) is no volume; iteration counts outside the
+ * bounds are refused; and reads and writes racing the key's wipe never
+ * use a half-wiped key, nor hang.
  */
 #include "test/ktest.h"
 #include "block/crypt.h"
@@ -20,6 +24,7 @@
 #include "lib/klog.h"
 #include "lib/format.h"
 #include "drivers/timer.h"
+#include "sched/thread.h"
 
 #define SECTORS   (12u * 2048)          /* 12 MiB */
 #define MOUNT     "/tmp/ktcrypt"
@@ -330,6 +335,278 @@ KTEST(crypt_key_slot_changes_survive_power_cuts)
               old_ones, new_ones);
     KCHECK(old_ones > 0 && new_ones > 0);
     kfree(base);
+}
+
+/* ------------------------------------------------ strict header -- */
+
+/* The header's layout (crypt.c, struct header), for editing it here. */
+#define H_CIPHER        24
+#define H_FLAGS         52
+#define H_DATA_OFFSET   56
+#define H_DATA_SECTORS  64
+#define H_RESERVED0     124
+#define H_SLOTS         128
+#define H_SLOT          192
+#define S_KIND          0
+#define S_ITERATIONS    4
+#define S_KDF           8
+#define S_RESERVED      168
+#define H_RESERVED      (H_SLOTS + 16 * H_SLOT)
+#define H_CHECKSUM      4064
+
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+/* Both copies := `h`, checksummed right: only the field checks remain. */
+static int put_header(uint8_t *h)
+{
+    sha256(h, H_CHECKSUM, h + H_CHECKSUM);
+    int err = block_write(disk, 0, 8, h);
+    if (err == 0)
+        err = block_write(disk, 8, 8, h);
+    return err;
+}
+
+KTEST(crypt_header_with_unknown_metadata_is_no_volume)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    char recovery[CRYPT_RECOVERY_TEXT], plain[40];
+    KCHECK_EQ(crypt_recovery_make(recovery), 0);
+    KCHECK(crypt_recovery_normalize(recovery, plain, sizeof plain));
+    KCHECK_EQ(crypt_slot_set(v, CRYPT_RECOVERY, plain, ROUNDS), 0);
+    KCHECK_EQ(crypt_close(v), 0);
+    uint8_t *good = kmalloc(4096), *h = kmalloc(4096);
+    KCHECK(good != NULL && h != NULL);
+    if (good == NULL || h == NULL) {
+        kfree(good);
+        kfree(h);
+        drop_disk();
+        return;
+    }
+    KCHECK_EQ(block_read(disk, 0, 8, good), 0);
+    /* Which slot is which (the account's is 0, the recovery's 1). */
+    KCHECK_EQ(get32(good + H_SLOTS + S_KIND), 1);
+    KCHECK_EQ(get32(good + H_SLOTS + H_SLOT + S_KIND), 2);
+
+    /* The header as written, re-sealed: still a volume. */
+    memcpy(h, good, 4096);
+    KCHECK_EQ(put_header(h), 0);
+    KCHECK(crypt_probe(disk, NULL, NULL));
+    KCHECK_EQ(crypt_check(disk, "root", "pw"), 0);
+
+    uint8_t *slot0 = h + H_SLOTS, *slot1 = h + H_SLOTS + H_SLOT, *slot2 = slot1 + H_SLOT;
+    const uint64_t data = CRYPT_MIN_SECTORS - CRYPT_DATA_OFFSET;
+    for (int c = 0; c < 23 && !ktest_ctx->failed; c++) {
+        memcpy(h, good, 4096);
+        switch (c) {
+        case 0:  put64(h + H_DATA_OFFSET, CRYPT_DATA_OFFSET + 8); break;
+        case 1:  put64(h + H_DATA_OFFSET, CRYPT_HEADER_SECTORS); break;
+        case 2:  put64(h + H_DATA_SECTORS, 0); break;
+        case 3:  put64(h + H_DATA_SECTORS, data - 4); break;      /* not 4 KiB blocks */
+        case 4:  put64(h + H_DATA_SECTORS, data + 8); break;      /* past the end */
+        case 5:  put64(h + H_DATA_SECTORS, UINT64_MAX & ~7ull); break;  /* the sum wraps */
+        case 6:  put32(h + H_FLAGS, 1u << 1); break;              /* unknown flag */
+        case 7:  put32(h + H_RESERVED0, 1); break;
+        case 8:  h[H_RESERVED + 100] = 1; break;
+        case 9:  h[H_CIPHER + 22] = 'x'; break;                   /* after the NUL */
+        case 10: put32(slot0 + S_KIND, 3); break;                 /* unknown kind */
+        case 11: slot2[40] = 1; break;                            /* an "empty" slot */
+        case 12: put32(slot2 + S_ITERATIONS, ROUNDS); break;      /* empty, with a count */
+        case 13: memcpy(slot0 + S_KDF, "pbkdf2-sha512", 13); break;
+        case 14: slot0[S_KDF + 15] = 'x'; break;                  /* after the NUL */
+        case 15: put32(slot0 + S_ITERATIONS, CRYPT_MIN_ITERATIONS - 1); break;
+        case 16: put32(slot0 + S_ITERATIONS, CRYPT_MAX_ITERATIONS + 1); break;
+        case 17: put32(slot0 + S_ITERATIONS, UINT32_MAX); break;
+        case 18: slot0[S_RESERVED + 23] = 1; break;
+        case 19: put32(slot0 + S_KIND, 2); break;                 /* two recovery slots */
+        case 20: memcpy(slot2, slot1, H_SLOT); break;             /* the same, copied */
+        case 21: h[0] = 'k'; break;                               /* the magic */
+        case 22: memset(slot0, 0, 2 * H_SLOT); break;             /* no slot at all */
+        }
+        KCHECK_EQ(put_header(h), 0);
+        bool found = crypt_probe(disk, NULL, NULL);
+        int checked = crypt_check(disk, "root", "pw");
+        int opened = crypt_open(disk, "root", "pw", "ktcrypt0", &v);
+        int probed = crypt_probe_slot(disk, "root");
+        if (opened == 0)
+            crypt_close(v);
+        if (found || checked != -ENOENT || opened != -ENOENT || probed != -ENOENT)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__,
+                       "change %d: probe %d check %d open %d slot %d", c, found, checked,
+                       opened, probed);
+    }
+
+    /* One copy damaged that way, the other good: the good one is used
+     * (and the volume opens; the repair writes it back over the bad). */
+    memcpy(h, good, 4096);
+    put64(h + H_DATA_SECTORS, data + 8);
+    sha256(h, H_CHECKSUM, h + H_CHECKSUM);
+    KCHECK_EQ(block_write(disk, 0, 8, good), 0);
+    KCHECK_EQ(block_write(disk, 8, 8, h), 0);
+    KCHECK_EQ(crypt_check(disk, "root", "pw"), 0);
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
+    KCHECK_EQ(crypt_close(v), 0);
+    KCHECK_EQ(block_read(disk, 8, 8, h), 0);
+    uint64_t sectors;
+    memcpy(&sectors, h + H_DATA_SECTORS, 8);
+    KCHECK_EQ(sectors, data);
+    kfree(good);
+    kfree(h);
+    drop_disk();
+}
+
+KTEST(crypt_refuses_iteration_counts_outside_the_bounds)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", CRYPT_MIN_ITERATIONS - 1, "ktcrypt0", &v),
+              -EINVAL);
+    KCHECK_EQ(crypt_create(disk, "root", "pw", CRYPT_MAX_ITERATIONS + 1, "ktcrypt0", &v),
+              -EINVAL);
+    KCHECK(!crypt_probe(disk, NULL, NULL));             /* nothing was written */
+    KCHECK_EQ(crypt_create(disk, "root", "pw", CRYPT_MIN_ITERATIONS, "ktcrypt0", &v), 0);
+    KCHECK_EQ(crypt_slot_set(v, "bob", "x", 1), -EINVAL);
+    KCHECK_EQ(crypt_slot_set(v, "bob", "x", UINT32_MAX), -EINVAL);
+    KCHECK(!crypt_slot_has(v, "bob"));
+    KCHECK_EQ(crypt_close(v), 0);
+    drop_disk();
+}
+
+/* ------------------------------------------- reads racing the wipe -- */
+
+/*
+ * Reader and writer threads use the volume's own read and write (under
+ * the cache, so every call decrypts or encrypts) while another thread
+ * wipes the key: each call must give the right data or -EIO - never
+ * sectors decrypted with a half-wiped key - and everything must end.
+ */
+#define RACE_SECTORS    256u
+#define RACE_READERS    4
+
+struct race {
+    struct crypt_volume *v;
+    uint32_t ok_reads, eio, bad, other;     /* atomics */
+};
+
+static void race_fill(uint8_t *buffer, uint64_t lba, size_t count)
+{
+    for (size_t s = 0; s < count; s++)
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            buffer[s * SECTOR_SIZE + i] = (uint8_t)((lba + s) * 131 + i * 7 + (i >> 8));
+}
+
+static int race_reader(void *arg)
+{
+    struct race *r = arg;
+    struct block_device *dev = crypt_device(r->v);
+    uint8_t *got = kmalloc(8 * SECTOR_SIZE), *want = kmalloc(8 * SECTOR_SIZE);
+    if (got == NULL || want == NULL) {
+        __atomic_add_fetch(&r->other, 1, __ATOMIC_RELAXED);
+        kfree(got);
+        kfree(want);
+        return -ENOMEM;
+    }
+    uint64_t lba = (uint64_t)(uintptr_t)got % RACE_SECTORS;
+    for (uint32_t n = 0; n < 1000000; n++) {
+        lba = (lba + 8 * 7) % (RACE_SECTORS - 8);
+        int err = dev->ops->read(dev, lba, 8, got);
+        if (err == -EIO) {
+            __atomic_add_fetch(&r->eio, 1, __ATOMIC_RELAXED);
+            break;                          /* wiped: it stays so */
+        }
+        if (err != 0) {
+            __atomic_add_fetch(&r->other, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        race_fill(want, lba, 8);
+        if (memcmp(got, want, 8 * SECTOR_SIZE) != 0) {
+            __atomic_add_fetch(&r->bad, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        __atomic_add_fetch(&r->ok_reads, 1, __ATOMIC_RELAXED);
+    }
+    kfree(got);
+    kfree(want);
+    return 0;
+}
+
+/* Writes the same contents back, so the readers' check still holds. */
+static int race_writer(void *arg)
+{
+    struct race *r = arg;
+    struct block_device *dev = crypt_device(r->v);
+    uint8_t *data = kmalloc(8 * SECTOR_SIZE);
+    if (data == NULL) {
+        __atomic_add_fetch(&r->other, 1, __ATOMIC_RELAXED);
+        return -ENOMEM;
+    }
+    for (uint32_t n = 0; n < 1000000; n++) {
+        uint64_t lba = (n * 8u) % RACE_SECTORS;
+        race_fill(data, lba, 8);
+        int err = dev->ops->write(dev, lba, 8, data);
+        if (err == 0 && n % 16 == 0)
+            err = dev->ops->flush(dev);
+        if (err == -EIO) {
+            __atomic_add_fetch(&r->eio, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        if (err != 0) {
+            __atomic_add_fetch(&r->other, 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    kfree(data);
+    return 0;
+}
+
+KTEST(crypt_reads_racing_the_key_wipe_never_use_a_wiped_key)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct race r = { 0 };
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &r.v), 0);
+    if (r.v == NULL) {
+        drop_disk();
+        return;
+    }
+    struct block_device *dev = crypt_device(r.v);
+    uint8_t *data = kmalloc(RACE_SECTORS * SECTOR_SIZE);
+    KCHECK(data != NULL);
+    if (data != NULL) {
+        race_fill(data, 0, RACE_SECTORS);
+        KCHECK_EQ(dev->ops->write(dev, 0, RACE_SECTORS, data), 0);
+        kfree(data);
+    }
+    struct thread *t[RACE_READERS + 1];
+    int started = 0;
+    for (int i = 0; i < RACE_READERS + 1; i++) {
+        t[i] = thread_create(i < RACE_READERS ? "ktcrypt read" : "ktcrypt write",
+                             i < RACE_READERS ? race_reader : race_writer, &r);
+        started += t[i] != NULL;
+    }
+    KCHECK_EQ(started, RACE_READERS + 1);
+    /* Let them run a while (and overlap), then wipe under them. */
+    uint64_t until = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&r.ok_reads, __ATOMIC_RELAXED) < 200 && timer_uptime_ms() < until)
+        thread_yield();
+    crypt_wipe(r.v);
+    for (int i = 0; i < RACE_READERS + 1; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    klog_info("crypt test: %u good reads, then %u threads stopped with -EIO", r.ok_reads, r.eio);
+    KCHECK_EQ(r.bad, 0);
+    KCHECK_EQ(r.other, 0);
+    KCHECK(r.ok_reads > 0);
+    KCHECK_EQ(r.eio, (uint32_t)started);
+    /* Wiped: no I/O, no header change; and it still closes. */
+    uint8_t sector[SECTOR_SIZE];
+    KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), -EIO);
+    KCHECK_EQ(dev->ops->flush(dev), -EIO);
+    KCHECK_EQ(crypt_slot_set(r.v, "bob", "x", ROUNDS), -EIO);
+    KCHECK_EQ(crypt_close(r.v), 0);
+    drop_disk();
 }
 
 /* What PBKDF2 costs here, for the record (CRYPT_ITERATIONS per login). */

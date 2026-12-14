@@ -22,6 +22,30 @@
  *   fully set up), a check of the volume key (HMAC-SHA-256 of the volume
  *   id under the key) and 16 KEY SLOTS. Its last 32 bytes are a SHA-256
  *   of the rest: a torn or damaged copy is noticed and the other used.
+ *   A header is read from a disk anyone may have written, so a copy is
+ *   taken only if ALL of it is exactly what this code writes (G5): the
+ *   data at sector 2048 and no further than the partition's end, whole
+ *   4 KiB blocks of it, no flag but READY, every reserved byte zero,
+ *   every slot either all zeros or a known kind with the known KDF and
+ *   an iteration count within [CRYPT_MIN_ITERATIONS,
+ *   CRYPT_MAX_ITERATIONS], and at most one recovery slot. Anything else
+ *   is unknown metadata: refused (-ENOENT, "no volume here"), never
+ *   guessed at. tools/fuzz/storage/fuzz_crypt.c fuzzes that reader.
+ *
+ * WHAT THE ENCRYPTION GIVES, AND WHAT IT DOESN'T
+ *   AES-XTS gives CONFIDENTIALITY only. The data is not authenticated:
+ *   someone who can write to the disk can change a ciphertext sector,
+ *   and it decrypts to 512 bytes of garbage that nothing here notices
+ *   (the file system may, or may not); they can also put back an older
+ *   copy of a sector, and see which sectors changed between two looks
+ *   at the disk (lib/aes_xts.h). The HEADER's checksum is a plain
+ *   SHA-256, not keyed: it finds torn writes and damage, not tampering.
+ *   What is keyed are each slot's check (HMAC under the password's key,
+ *   binding the slot's every field to the volume id and slot number) and
+ *   the volume key's check: an edited slot or header never yields a
+ *   wrong key, it only fails to open. Disk encryption that also
+ *   authenticates (dm-integrity's way, an AEAD and a tag per sector)
+ *   costs space and a second write per sector; it is not done here.
  *
  * KEY SLOTS
  * The data is encrypted with a random 512-bit VOLUME KEY that is never
@@ -40,7 +64,11 @@
  * of a name). One slot may be the RECOVERY slot: a random key shown
  * once to the owner, with the same wrapping.
  * The iterations are recorded in each slot (CRYPT_ITERATIONS for new
- * ones: OWASP's 2023 figure for PBKDF2-HMAC-SHA-256).
+ * ones: OWASP's 2023 figure for PBKDF2-HMAC-SHA-256), and bounded: a
+ * slot asking for fewer than CRYPT_MIN_ITERATIONS would be a weak lock
+ * someone put there, one asking for more than CRYPT_MAX_ITERATIONS a
+ * way to make every login (and the same-time answer for a name with no
+ * slot) hang for minutes. Both are refused, on the disk and when made.
  *
  * CHANGING THE HEADER SAFELY
  * Every change writes both copies, the older one first, each followed by
@@ -51,8 +79,20 @@
  * THE KEYS IN MEMORY
  * While a volume is open its key schedule lives in the kernel's heap and
  * nowhere else; crypt_close overwrites it (secure_zero), and so does
- * crypt_close_all at shutdown. Nothing here logs a key, a password or a
- * slot's secret parts.
+ * crypt_wipe_all at shutdown. Nothing here logs a key, a password or a
+ * slot's secret parts. Reads run in parallel without a lock, so the
+ * wipe can't simply take one: every read, write and flush ENTERS the
+ * volume (a counter of I/O in flight, refused once the volume is marked
+ * wiped) and LEAVES it after; the wipe marks the volume, waits until
+ * nothing is in flight, and only then overwrites the keys. No sector is
+ * ever encrypted or decrypted with a half-wiped key (crypt.c, "I/O in
+ * flight").
+ *
+ * RANDOM NUMBERS
+ * The volume key, the volume id, every slot's salt and the recovery key
+ * come only from a seeded generator (random_bytes_secure): an unseeded
+ * one makes crypt_create, crypt_slot_set and crypt_recovery_make fail
+ * with -EAGAIN instead.
  */
 #ifndef BLOCK_CRYPT_H
 #define BLOCK_CRYPT_H
@@ -66,7 +106,14 @@ struct crypt_volume;
 
 #define CRYPT_SLOTS             16
 #define CRYPT_ITERATIONS        600000u     /* PBKDF2 rounds for new slots  */
-#define CRYPT_MIN_ITERATIONS    1000u       /* (the kernel's tests use this) */
+/* The bounds on a slot's PBKDF2 rounds (see KEY SLOTS). The low one is
+ * what the kernel's tests use (vault.c in test mode, crypt_test.c): 1000
+ * is still NIST SP 800-132's floor. The high one is about 17 times the
+ * default, so about 17 times its wait at every login (crypt_test.c's
+ * crypt_pbkdf2_cost logs what the default costs on the machine): beyond
+ * it a slot is an attack on the login, not a choice. */
+#define CRYPT_MIN_ITERATIONS    1000u
+#define CRYPT_MAX_ITERATIONS    10000000u
 #define CRYPT_HEADER_SECTORS    16          /* both copies                  */
 #define CRYPT_DATA_OFFSET       2048        /* sectors: 1 MiB               */
 #define CRYPT_MIN_SECTORS       (CRYPT_DATA_OFFSET + 8192)   /* 4 MiB of data */
@@ -83,7 +130,9 @@ bool crypt_probe(struct block_device *dev, bool *ready, uint8_t volume_id[16]);
  * NOT ready (crypt_set_ready, once it is set up), and the data area
  * wiped of what was there before (its first and last MiB: old file
  * systems' signatures). Opened, as by crypt_open. `iterations`: 0 for
- * CRYPT_ITERATIONS. -EROFS, -EBUSY (in use), -ENOSPC (too small).
+ * CRYPT_ITERATIONS. -EROFS, -EBUSY (in use), -ENOSPC (too small),
+ * -EINVAL (`iterations` outside [CRYPT_MIN_ITERATIONS,
+ * CRYPT_MAX_ITERATIONS]), -EAGAIN (the random generator is not seeded).
  */
 int  crypt_create(struct block_device *dev, const char *name, const char *password,
                   uint32_t iterations, const char *device_name, struct crypt_volume **out);
@@ -106,7 +155,9 @@ struct block_device *crypt_under(struct crypt_volume *v);
 /* Mark the volume set up (its header's READY). */
 int  crypt_set_ready(struct crypt_volume *v);
 /* Add or replace `name`'s slot (CRYPT_RECOVERY: the recovery slot).
- * `iterations` 0: CRYPT_ITERATIONS. -ENOSPC when every slot is taken. */
+ * `iterations` 0: CRYPT_ITERATIONS. -ENOSPC when every slot is taken,
+ * -EINVAL for a count outside the bounds, -EAGAIN (random generator not
+ * seeded), -EIO once the volume's keys are wiped. */
 int  crypt_slot_set(struct crypt_volume *v, const char *name, const char *password,
                     uint32_t iterations);
 /* Remove it: 0, or -ENOENT if it has none. The last slot can't go
@@ -135,8 +186,12 @@ void crypt_get_info(struct crypt_volume *v, struct crypt_info *out);
  * mounted (in use). */
 int  crypt_close(struct crypt_volume *v);
 /* At power-off, after everything is unmounted and synced: wipe every
- * open volume's keys (they stay registered, unusable: reads fail). */
+ * open volume's keys (they stay registered, unusable: reads fail with
+ * -EIO). Waits for the I/O already in flight to finish first. */
 void crypt_wipe_all(void);
+/* The same for one volume (crypt_wipe_all's step; the tests use it, so
+ * as not to touch volumes other code has open). */
+void crypt_wipe(struct crypt_volume *v);
 
 /* A recovery key for people: 32 random letters and digits in groups of
  * four ("K7QM-..."), `out` at least CRYPT_RECOVERY_TEXT bytes. Typed
