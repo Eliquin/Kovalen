@@ -182,6 +182,20 @@ In short:
 
 ## Where things stand (December 2026)
 
+- **The gardening pass** (PLAN.md G1-G12, owner, 14 December 2026) runs
+  before the toolkit: each folder gets a benchmark suite first
+  (docs/BENCHMARKS.md: `make bench`, `tools/bench_ab.sh`,
+  `tools/bench_compare.py`), then a read, its outside review's agreed
+  items, fixes with tests, and a before/after measurement. Done and on
+  `Development` (ac0d24d, full `make test` passed: 950/950, IOMMU
+  362/362, every end-to-end test; Secure Boot skipped, no sbsign on the
+  host): G1 (mm), G2 (sched, sync, two passes), resource groups
+  (docs/AI.md Stage 1), G3's boot part. Next: G3's `kernel.c` part,
+  including contained device stages and a release's answer to a hung
+  stage (agreed with the owner), then `src/arch`.
+- docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
+  assessment is filled in folder by folder during the pass.
+
 - Kovalen `Development`: K353 moved TinyCC out to Kovalen-apps (`tcc/`).
   A full `make test` passed on ad9f695 (11 December 2026): 928/928,
   362/362, Secure Boot 156/156, every end-to-end test. One earlier run
