@@ -109,6 +109,7 @@
 #include "fs/diskman.h"
 #include "proc/signal.h"
 #include "test/ktest.h"
+#include "test/kbench.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/lapic.h"
@@ -819,7 +820,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         if (uid != UID_USER)
             klog_warn("Tests: ktuser is uid %u, not %u", uid, UID_USER);
         storage_automount();            /* no disk service: every volume */
-        ktest_run_all();
+        /* "kbench": the benchmarks instead of the tests (src/test/kbench.h,
+         * `make bench`). Same set-up, so they measure the same kernel. */
+        if (boot_cmdline_has("kbench"))
+            kbench_run_all();
+        else
+            ktest_run_all();
         kprintf("Test run finished. You can turn off the machine.\n");
         cpu_halt_forever();
     }

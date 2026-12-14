@@ -91,7 +91,7 @@ static void check_left_clean(struct ktest_context *ctx)
  * file starts with one of those (comma-separated) paths: `make test-iommu`
  * runs the tests of the code that reaches devices this way.
  */
-static bool option_value(const char *cmdline, const char *key, char *out, size_t size)
+bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size)
 {
     size_t key_len = strlen(key);
     for (const char *p = cmdline; *p != '\0';) {
@@ -149,7 +149,7 @@ static bool in_dirs(const char *file, const char *dirs)
 
 /* Does `name` contain one of the comma-separated words of `only`? ("":
  * every name does.) */
-static bool name_matches(const char *name, const char *only)
+bool ktest_name_matches(const char *name, const char *only)
 {
     if (only[0] == '\0')
         return true;
@@ -176,9 +176,9 @@ bool ktest_run_all(void)
     const char *cmdline = boot_info()->cmdline;
     char only[160] = "", dirs[160] = "", repeat_text[8];
     unsigned repeat = 1;
-    option_value(cmdline, "ktest", only, sizeof only);
-    option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
-    if (option_value(cmdline, "ktest.repeat", repeat_text, sizeof repeat_text)) {
+    ktest_option_value(cmdline, "ktest", only, sizeof only);
+    ktest_option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
+    if (ktest_option_value(cmdline, "ktest.repeat", repeat_text, sizeof repeat_text)) {
         unsigned n = 0;
         for (const char *c = repeat_text; *c >= '0' && *c <= '9' && n < 100000; c++)
             n = n * 10 + (unsigned)(*c - '0');
@@ -187,7 +187,7 @@ bool ktest_run_all(void)
     if (only[0] != '\0' || dirs[0] != '\0') {
         count = 0;
         for (size_t i = 0; i < total; i++)
-            if (name_matches(__kernel_tests_start[i]->name, only) &&
+            if (ktest_name_matches(__kernel_tests_start[i]->name, only) &&
                 in_dirs(__kernel_tests_start[i]->file, dirs))
                 count++;
     }
@@ -209,7 +209,7 @@ bool ktest_run_all(void)
     for (size_t round = 0; round < repeat; round++)
     for (size_t i = 0; i < all; i++) {
         const struct ktest *test = __kernel_tests_start[i];
-        if (!name_matches(test->name, only) ||
+        if (!ktest_name_matches(test->name, only) ||
             !in_dirs(test->file, dirs))
             continue;
         struct ktest_context ctx = { .failed = false };
@@ -266,8 +266,18 @@ bool ktest_run_all(void)
     screen_set_color(COLOR_GRAY);
 
     tests_running = false;
-    outb(QEMU_EXIT_PORT, all_passed ? QEMU_EXIT_SUCCESS : QEMU_EXIT_FAILURE);
+    ktest_exit_qemu(all_passed);
     return all_passed;
+}
+
+void ktest_mark_running(bool running)
+{
+    tests_running = running;
+}
+
+void ktest_exit_qemu(bool success)
+{
+    outb(QEMU_EXIT_PORT, success ? QEMU_EXIT_SUCCESS : QEMU_EXIT_FAILURE);
 }
 
 void ktest_report_panic(void)

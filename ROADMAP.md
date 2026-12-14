@@ -1221,7 +1221,7 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        reasons); Lua 5.4.7 built unchanged; benchmarks, a host fuzzer
        (docs/MUSL.md; debts K229-K249)
 3. [ ] **The gardening pass** - NOW (owner, 14 December 2026; PLAN.md
-       "The gardening pass (G0-G12)"): the whole source tree read folder
+       "The gardening pass (G1-G12)"): the whole source tree read folder
        by folder; bugs, unchecked errors, slow paths and unfinished
        features fixed, each with a test; what is left written down as
        debt. The foundation everything later builds on

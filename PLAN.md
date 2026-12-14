@@ -1565,7 +1565,7 @@ measurement's noise (0.1-0.6 s either way). Notepad's own Mono
 12/20/24 are in the file too (`gfx_font_exact`); `gfx_font_get` still
 chooses among the same sizes as before. Debt K216-K219.
 
-### The gardening pass (G0-G12)
+### The gardening pass (G1-G12)
 
 Before the toolkit (owner, 14 December 2026): one careful pass over the
 whole source tree, folder by folder, so that everything later - the
@@ -1573,13 +1573,15 @@ toolkit, Rust, the AI environment (docs/AI.md) - stands on a foundation
 that is rock solid. The rules are `engineering_directive.md` and
 section 6. For every folder:
 
+0. build its benchmark suite first (docs/BENCHMARKS.md, `make bench`;
+   owner, 14 December 2026) and record the numbers before any change;
 1. read every file in it, whole, with the code it calls;
 2. list what is found: bugs, unchecked errors, races, leaks, unbounded
    work, integer overflow, slow paths, missing tests, unfinished
    features;
 3. fix it, each fix with a test (a KTEST, a host test or a fuzzer seed)
    that fails before and passes after; a speed change measured before
-   and after;
+   and after with the folder's suite (`tools/bench_compare.py`);
 4. write what is left (too large for the pass, or needing the owner) as
    a debt row (K-number) and what was fixed in the step's line below;
 5. the folder's tests pass; a full `make test` before the work reaches

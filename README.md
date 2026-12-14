@@ -1736,6 +1736,9 @@ in QEMU (`sudo apt install qemu-system-x86`) - handy for quick tests.
 make test
 ```
 
+(Speed is measured the same way, in the booted kernel: `make bench`,
+docs/BENCHMARKS.md.)
+
 This builds a special test ISO, boots it in QEMU without a window, runs
 every kernel test and prints `ALL KERNEL TESTS PASSED` (or what failed, with
 file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI

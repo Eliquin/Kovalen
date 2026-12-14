@@ -1006,6 +1006,29 @@ test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
 fuzz: fuzz-net
 
+# --- benchmarks --------------------------------------------------------------
+# The kernel's benchmarks (src/test/kbench.h): booted in QEMU like the
+# tests, with "selftest kbench"; results in build/bench/NAME.txt.
+#   make bench KBENCH=mm BENCH_NAME=before
+#   make bench KBENCH=mm BENCH_NAME=after
+#   tools/bench_compare.py build/bench/before.txt build/bench/after.txt
+# KBENCH picks suites by name (as KTEST does tests; empty: all),
+# BENCH_REPEAT runs them N times over, BENCH_SMP / BENCH_MEM change the
+# machine (default 4 processors, 1 GiB). BENCH_NAME defaults to the
+# commit and the suites.
+KBENCH ?=
+BENCH_REPEAT ?= 1
+BENCH_NAME ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(if $(shell git status --porcelain --untracked-files=no 2>/dev/null),-dirty)$(if $(KBENCH),-$(subst $(COMMA),+,$(KBENCH)))
+COMMA := ,
+build/limine-bench.conf: build/limine-test.conf FORCE
+	@sed 's|^\( *cmdline: selftest\)|\1 kbench$(if $(KBENCH), kbench.only=$(KBENCH)) kbench.repeat=$(BENCH_REPEAT)|' $< > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+build/kovalen-bench.iso: build/limine-bench.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-bench.conf,$@,test)
+bench: build/kovalen-bench.iso
+	flock /tmp/kovalen-qemu.lock tests/run-bench.sh build/kovalen-bench.iso $(BENCH_NAME)
+.PHONY: bench
+
 # --- the hardware matrix -----------------------------------------------------
 # Boots the NORMAL kernel (desktop session and all) on many virtual machines
 # - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd

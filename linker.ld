@@ -75,6 +75,13 @@ SECTIONS
         __kernel_tests_end = .;
     } :rodata
 
+    /* The list of benchmarks, the same way (src/test/kbench.h). */
+    .kernel_benches : {
+        __kernel_benches_start = .;
+        KEEP(*(.kernel_benches))
+        __kernel_benches_end = .;
+    } :rodata
+
     /* The exception table: instructions allowed to fault (see probe.asm). */
     .extable : ALIGN(8) {
         __extable_start = .;

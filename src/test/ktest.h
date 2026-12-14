@@ -26,6 +26,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 struct ktest_context {
     bool failed;
@@ -98,6 +99,17 @@ void ktest_fail(struct ktest_context *ctx, const char *file, int line,
  * result. Returns true if all passed (when not running under QEMU).
  */
 bool ktest_run_all(void);
+
+/* Shared with the benchmark runner (kbench.c). The value of `key=VALUE`
+ * on the command line into out[size] (false if absent, empty or too
+ * long); whether `name` contains one of the comma-separated words of
+ * `only` ("" matches every name); and the exit through QEMU's
+ * isa-debug-exit device (nothing on real hardware). */
+bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size);
+bool ktest_name_matches(const char *name, const char *only);
+void ktest_exit_qemu(bool success);
+/* A panic from now on (until false) ends QEMU with a failure. */
+void ktest_mark_running(bool running);
 
 /* Called by panic(): if tests are running, report failure to QEMU. */
 void ktest_report_panic(void);
