@@ -8,6 +8,7 @@
  */
 #include "test/ktest.h"
 #include "boot/boot_info.h"
+#include "boot/boot_policy.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "mm/kheap.h"
@@ -141,15 +142,15 @@ KTEST(boot_modules_fit_up_to_the_limit_and_more_are_dropped_and_counted)
     char path[64];
     for (size_t i = 0; i < BOOT_MAX_MODULES; i++) {
         ksnprintf(path, sizeof path, "/boot/bin/p%lu", (uint64_t)i);
-        KCHECK(boot_module_add(list, &count, &dropped, path, 0x1000 * i, i + 1));
+        KCHECK(boot_module_add(list, &count, &dropped, path, 0x1000 * i, i + 1, NULL));
     }
     KCHECK_EQ(count, BOOT_MAX_MODULES);
     KCHECK_EQ(dropped, 0);
     KCHECK_STR_EQ(list[BOOT_MAX_MODULES - 1].folder, "bin");
     KCHECK_EQ(list[BOOT_MAX_MODULES - 1].size, BOOT_MAX_MODULES);
     /* Past the limit: refused and counted, twice. */
-    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/bin/onemore", 0, 1));
-    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/res/another.bmp", 0, 1));
+    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/bin/onemore", 0, 1, NULL));
+    KCHECK(!boot_module_add(list, &count, &dropped, "/boot/res/another.bmp", 0, 1, NULL));
     KCHECK_EQ(count, BOOT_MAX_MODULES);
     KCHECK_EQ(dropped, 2);
     const uint8_t *guard = (const uint8_t *)&list[BOOT_MAX_MODULES];
@@ -164,9 +165,246 @@ KTEST(boot_modules_fit_up_to_the_limit_and_more_are_dropped_and_counted)
     char longname[BOOT_MODULE_NAME_MAX + 16];
     memset(longname, 'a', sizeof longname - 1);
     longname[sizeof longname - 1] = '\0';
-    KCHECK(!boot_module_add(list, &count, &dropped, longname, 0, 1));
-    KCHECK(!boot_module_add(list, &count, &dropped, NULL, 0, 1));
+    KCHECK(!boot_module_add(list, &count, &dropped, longname, 0, 1, NULL));
+    KCHECK(!boot_module_add(list, &count, &dropped, NULL, 0, 1, NULL));
     KCHECK_EQ(count, 0);
     KCHECK_EQ(dropped, 2);
     kfree(list);
+}
+
+/* ------------------------------------------ the bootloader's answers -- */
+
+/* boot_module_add keeps only canonical paths: each other form is refused,
+ * counted, and said why - never stored under a folder bootfs would show
+ * as "..", "." or a nameless directory. */
+KTEST(boot_module_paths_must_be_canonical)
+{
+    static const char *const refused[] = {
+        "", "/", "//", "/boot//bin/x", "//boot/bin/x", "/boot/bin//x",
+        "/boot/./bin/x", "/boot/bin/.", "/boot/../x", "/boot/bin/..", "../x", "./x",
+        "/boot/bin/x/", "/boot/res/defaults/",
+        "/boot/bin/a\x01" "b", "/boot/bin/\x1b[2Jx", "/boot/bin/x\n", "/boot/bin/\tx",
+        "/boot/bin/a\x7f",
+    };
+    static const char *const accepted[][3] = {     /* path, folder, name */
+        { "/boot/bin/initk", "bin", "initk" },
+        { "/boot/res/defaults/desktop.conf", "res/defaults", "desktop.conf" },
+        { "/boot/kernel.elf", "", "kernel.elf" },
+        { "/boot/bin/.hidden", "bin", ".hidden" },
+        { "/boot/bin/a..b", "bin", "a..b" },
+        { "/boot/bin/...", "bin", "..." },
+        { "/boot/bin/..x", "bin", "..x" },
+        { "/other/x", "other", "x" },
+        { "bin/relative", "bin", "relative" },
+        { "/boot/res/caf\xc3\xa9.png", "res", "caf\xc3\xa9.png" },   /* UTF-8 */
+    };
+    struct boot_module m[2];
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        size_t count = 0;
+        uint64_t dropped = 0;
+        const char *why = NULL;
+        KCHECK(boot_module_path_problem(refused[i]) != NULL);
+        KCHECK(!boot_module_add(m, &count, &dropped, refused[i], 0x1000, 1, &why));
+        KCHECK_EQ(count, 0u);
+        KCHECK_EQ(dropped, 1u);
+        KCHECK(why != NULL && why[0] != '\0');
+    }
+    for (size_t i = 0; i < sizeof accepted / sizeof accepted[0]; i++) {
+        size_t count = 0;
+        uint64_t dropped = 0;
+        const char *why = NULL;
+        KCHECK(boot_module_path_problem(accepted[i][0]) == NULL);
+        KCHECK(boot_module_add(m, &count, &dropped, accepted[i][0], 0x1000, 1, &why));
+        KCHECK_EQ(count, 1u);
+        KCHECK_EQ(dropped, 0u);
+        KCHECK(why == NULL);
+        KCHECK_STR_EQ(m[0].folder, accepted[i][1]);
+        KCHECK_STR_EQ(m[0].name, accepted[i][2]);
+    }
+    KCHECK(boot_module_path_problem(NULL) != NULL);
+    /* The reasons tell the kinds apart (the boot log shows the first). */
+    KCHECK(strstr(boot_module_path_problem("/boot//x"), "empty") != NULL);
+    KCHECK(strstr(boot_module_path_problem("/boot/../x"), "..") != NULL);
+    KCHECK(strstr(boot_module_path_problem("/boot/x/"), "folder") != NULL);
+    KCHECK(strstr(boot_module_path_problem("/boot/\x01"), "control") != NULL);
+}
+
+/* The longest folder and name boot_info keeps make a path that fits
+ * verified_boot.c's BOOT_PATH_MAX buffers whole (also a _Static_assert). */
+KTEST(the_longest_module_path_fits_the_hash_check)
+{
+    char path[6 + BOOT_MODULE_FOLDER_MAX + BOOT_MODULE_NAME_MAX + 1];
+    char folder[BOOT_MODULE_FOLDER_MAX], name[BOOT_MODULE_NAME_MAX];
+    memset(folder, 'f', sizeof folder - 1);
+    folder[sizeof folder - 1] = '\0';
+    memset(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    ksnprintf(path, sizeof path, "/boot/%s/%s", folder, name);
+    struct boot_module m;
+    size_t count = 0;
+    uint64_t dropped = 0;
+    KCHECK(boot_module_add(&m, &count, &dropped, path, 0, 1, NULL));
+    KCHECK(strlen(path) <= BOOT_PATH_MAX);
+    /* One character more in either: refused, never cut. */
+    char longer[sizeof path + 1];
+    ksnprintf(longer, sizeof longer, "/boot/%sx/%s", folder, name);
+    KCHECK(!boot_module_add(&m, &count, &dropped, longer, 0, 1, NULL));
+    ksnprintf(longer, sizeof longer, "/boot/%s/%sx", folder, name);
+    KCHECK(!boot_module_add(&m, &count, &dropped, longer, 0, 1, NULL));
+    KCHECK_EQ(count, 1u);
+    KCHECK_EQ(dropped, 2u);
+}
+
+/* Where a loaded file is: below the direct map, or reaching past the
+ * physical address space (by size or by wrapping), it is refused. */
+KTEST(boot_module_addresses_are_checked)
+{
+    const uint64_t hhdm = 0xffff800000000000ull;
+    uint64_t physical = 1;
+    KCHECK(boot_module_location(hhdm + 0x100000, 4096, hhdm, &physical) == NULL);
+    KCHECK_EQ(physical, 0x100000u);
+    KCHECK(boot_module_location(hhdm, 0, hhdm, &physical) == NULL);   /* empty file at 0 */
+    KCHECK_EQ(physical, 0u);
+    /* Below the direct map: the old subtraction wrapped. */
+    KCHECK(boot_module_location(0x100000, 4096, hhdm, &physical) != NULL);
+    KCHECK_EQ(physical, 0u);
+    /* Past 2^52, by start or by size; sizes that would wrap. (A direct
+     * map at 0 here: with the real offset the high addresses would wrap
+     * first, and be refused for that instead.) */
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT, 1, 0, &physical) != NULL);
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4097, 0, &physical) != NULL);
+    KCHECK(boot_module_location(hhdm + 0x1000, UINT64_MAX, hhdm, &physical) != NULL);
+    KCHECK(boot_module_location(UINT64_MAX, 2, 0, &physical) != NULL);
+    /* Up to the limit exactly: fine. */
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4096, 0, &physical) == NULL);
+    KCHECK_EQ(physical, BOOT_PHYSICAL_LIMIT - 4096);
+    /* This boot's files all passed. */
+    for (size_t i = 0; i < boot_info()->module_count; i++) {
+        const struct boot_module *mod = &boot_info()->modules[i];
+        KCHECK(mod->physical < BOOT_PHYSICAL_LIMIT &&
+               mod->size <= BOOT_PHYSICAL_LIMIT - mod->physical);
+    }
+}
+
+/* Memory map entries: kept, cut to end at the physical limit, or dropped -
+ * so every kept base + length is a real address. */
+KTEST(boot_memory_map_entries_never_overflow)
+{
+    uint64_t length = 0x1000;
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_KEPT);
+    KCHECK_EQ(length, 0x1000u);
+    length = 0;
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_DROPPED);
+    length = 0x1000;
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT, &length), BOOT_REGION_DROPPED);
+    length = 0x1000;
+    KCHECK_EQ(boot_memory_region_fix(UINT64_MAX - 0xfff, &length), BOOT_REGION_DROPPED);
+    /* Wraps past 2^64: cut at the limit. */
+    length = UINT64_MAX;
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_CLAMPED);
+    KCHECK_EQ(0x100000 + length, BOOT_PHYSICAL_LIMIT);
+    /* Runs past the limit: cut; ends at it exactly: kept. */
+    length = 0x3000;
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length),
+              BOOT_REGION_CLAMPED);
+    KCHECK_EQ(length, 0x1000u);
+    length = 0x1000;
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length), BOOT_REGION_KEPT);
+    /* This boot's map: every entry kept ends inside the limit. */
+    const struct boot_info *b = boot_info();
+    for (size_t i = 0; i < b->memory_count; i++)
+        KCHECK(b->memory[i].length > 0 && b->memory[i].base < BOOT_PHYSICAL_LIMIT &&
+               b->memory[i].length <= BOOT_PHYSICAL_LIMIT - b->memory[i].base);
+    KCHECK_EQ(b->memory_invalid, 0u);
+}
+
+/* --- made-up UEFI memory maps (boot_efi_map_read) --- */
+
+#define DESC 48                         /* OVMF's and most firmware's size */
+
+static void put_desc(uint8_t *map, size_t index, uint32_t type, uint64_t physical,
+                     uint64_t pages, uint64_t attribute)
+{
+    uint8_t *d = map + index * DESC;
+    memset(d, 0, DESC);
+    memcpy(d, &type, 4);
+    memcpy(d + 8, &physical, 8);
+    memcpy(d + 16, &physical, 8);       /* VirtualStart: not read */
+    memcpy(d + 24, &pages, 8);
+    memcpy(d + 32, &attribute, 8);
+}
+
+KTEST(efi_map_descriptors_are_checked_when_read)
+{
+    const uint64_t rt = 1ull << 63;
+    uint8_t *map = kzalloc(80 * DESC);
+    struct boot_info *b = kzalloc(sizeof *b);
+    KCHECK(map != NULL && b != NULL);
+    if (map == NULL || b == NULL) {
+        kfree(map);
+        kfree(b);
+        return;
+    }
+    put_desc(map, 0, 5, 0x80000000, 16, rt);                 /* code: kept */
+    put_desc(map, 1, 7, 0x100000, 1ull << 62, 0);           /* not runtime: ignored */
+    put_desc(map, 2, 6, 0x80010000, 0, rt);                  /* zero pages */
+    put_desc(map, 3, 6, 0x80020800, 4, rt);                  /* not page aligned */
+    put_desc(map, 4, 6, 0x80030000, 1ull << 52, rt);         /* pages * 4096 overflows */
+    put_desc(map, 5, 11, UINT64_MAX & ~0xfffull, 1, rt);     /* physical + length wraps */
+    put_desc(map, 6, 11, BOOT_PHYSICAL_LIMIT - 0x1000, 2, rt);   /* past 52 bits */
+    put_desc(map, 7, 6, 0x80040000, 8, rt);                  /* data: kept */
+    KCHECK(boot_efi_map_read(b, map, 8 * DESC, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 2u);
+    KCHECK_EQ(b->efi_runtime_invalid, 5u);
+    KCHECK_EQ(b->efi_runtime_dropped, 0u);
+    KCHECK_EQ(b->efi_runtime[0].physical, 0x80000000u);
+    KCHECK_EQ(b->efi_runtime[1].type, 6u);
+    KCHECK(strstr(b->efi_runtime_invalid_first, "no pages") != NULL);
+    for (size_t i = 0; i < b->efi_runtime_count; i++)
+        KCHECK(boot_efi_region_problem(b->efi_runtime[i].physical, b->efi_runtime[i].pages)
+               == NULL);
+
+    /* Too many: the first BOOT_MAX_EFI_RUNTIME kept, the rest counted. */
+    for (size_t i = 0; i < 80; i++)
+        put_desc(map, i, 6, 0x90000000ull + i * 0x10000, 1, rt);
+    KCHECK(boot_efi_map_read(b, map, 80 * DESC, DESC));
+    KCHECK_EQ(b->efi_runtime_count, (size_t)BOOT_MAX_EFI_RUNTIME);
+    KCHECK_EQ(b->efi_runtime_dropped, 80u - BOOT_MAX_EFI_RUNTIME);
+    KCHECK_EQ(b->efi_runtime_invalid, 0u);
+
+    /* A partial last descriptor is not read; a descriptor size too small
+     * for the fields is refused, and nothing is kept from before. */
+    KCHECK(boot_efi_map_read(b, map, 2 * DESC + DESC / 2, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 2u);
+    KCHECK(!boot_efi_map_read(b, map, 80 * DESC, 32));
+    KCHECK_EQ(b->efi_runtime_count, 0u);
+    /* An empty map; one a single descriptor long. */
+    KCHECK(boot_efi_map_read(b, map, 0, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 0u);
+    KCHECK(boot_efi_map_read(b, map, DESC, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 1u);
+    /* A map that can't be read (an address nothing maps): false, nothing
+     * kept, no crash. */
+    KCHECK(!boot_efi_map_read(b, (const uint8_t *)0x10, 4 * DESC, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 0u);
+    kfree(map);
+    kfree(b);
+}
+
+/* The descriptor check itself, at its edges. */
+KTEST(efi_runtime_region_checks_at_the_edges)
+{
+    KCHECK(boot_efi_region_problem(0x1000, 1) == NULL);
+    KCHECK(boot_efi_region_problem(0, 1) == NULL);
+    KCHECK(boot_efi_region_problem(0x1000, 0) != NULL);
+    KCHECK(boot_efi_region_problem(0x1001, 1) != NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 1) == NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 2) != NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT, 1) != NULL);
+    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096) == NULL);
+    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096 + 1) != NULL);
+    KCHECK(boot_efi_region_problem(0, UINT64_MAX) != NULL);
+    KCHECK(boot_efi_region_problem(UINT64_MAX & ~0xfffull, 1) != NULL);
+    /* This boot's regions (UEFI in QEMU): none was refused. */
+    KCHECK_EQ(boot_info()->efi_runtime_invalid, 0u);
 }

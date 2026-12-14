@@ -203,7 +203,8 @@ static void add_module(void *arg, uint64_t n)
     for (uint64_t i = 0; i < n; i++) {
         size_t count = 0;
         uint64_t dropped = 0;
-        if (!boot_module_add(job->list, &count, &dropped, job->path, 0x100000, 4096))
+        if (!boot_module_add(job->list, &count, &dropped, job->path, 0x100000, 4096,
+                             NULL))
             job->failed = true;
     }
 }

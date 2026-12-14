@@ -1,0 +1,199 @@
+/*
+ * boot_input.c - the checks of what the bootloader tells the kernel
+ * (boot_info.h), as pure functions.
+ *
+ * WHY A FILE OF ITS OWN
+ * Limine's answers - the memory map, the files it loaded, the UEFI memory
+ * map, the command line - are input like any other: a bootloader bug, a
+ * firmware bug or a changed limine.conf can hand the kernel a path with
+ * "..", a region whose end wraps past 2^64, a descriptor that isn't page
+ * aligned. Everything that reads them once (boot_info.c) trusts what
+ * these functions let through. Kept apart from boot_info.c, which owns
+ * Limine's requests and the kernel's memory, they need nothing of the
+ * kernel: the kernel tests call them with made-up answers, and the host
+ * fuzzer (tools/fuzz/boot) runs them under AddressSanitizer.
+ *
+ * Nothing here allocates, logs or keeps state; each function says what
+ * it refused and why, and its caller counts and logs it.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "boot/boot_info.h"
+#include "lib/string.h"
+
+/* "/boot/" + the longest folder + "/" + the longest name: the path
+ * verified_boot.c rebuilds for each module must fit its BOOT_PATH_MAX
+ * (boot_policy.h, 128) buffers, or a file would be checked under a path
+ * cut short. 6 + 47 + 1 + 63 = 117. boot_policy.h isn't included here
+ * (it is the list's header); verified_boot.c asserts the same against it. */
+_Static_assert(6 + (BOOT_MODULE_FOLDER_MAX - 1) + 1 + (BOOT_MODULE_NAME_MAX - 1) <= 128,
+               "a module's full path would not fit BOOT_PATH_MAX");
+
+/* ------------------------------------------------------------ modules -- */
+
+const char *boot_module_path_problem(const char *path)
+{
+    if (path == NULL)
+        return "no path";
+    if (path[0] == '\0')
+        return "an empty path";
+    for (const char *c = path; *c; c++)
+        if ((unsigned char)*c < 0x20 || *c == 0x7F)
+            return "a control character in the path";
+    /* Every part between slashes (after one leading slash): not empty -
+     * "a//b", or a trailing slash - and not "." or "..". bootfs shows the
+     * folders as directories: a ".." part would name a folder outside
+     * /boot, an empty one a nameless directory, and either could make two
+     * different paths the same file (and the hash list's lookup, which
+     * compares bytes, miss it). */
+    const char *part = path[0] == '/' ? path + 1 : path;
+    for (;;) {
+        const char *end = part;
+        while (*end != '\0' && *end != '/')
+            end++;
+        size_t length = (size_t)(end - part);
+        if (length == 0)
+            return *end == '\0' ? "the path names a folder (it ends in '/')"
+                                : "an empty part in the path ('//')";
+        if ((length == 1 && part[0] == '.') || (length == 2 && part[0] == '.' && part[1] == '.'))
+            return "a '.' or '..' part in the path";
+        if (*end == '\0')
+            return NULL;
+        part = end + 1;
+    }
+}
+
+bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropped,
+                     const char *path, uint64_t physical, uint64_t size, const char **why)
+{
+    const char *problem = NULL;
+    if (*count >= BOOT_MAX_MODULES)
+        problem = "more files than the kernel keeps (BOOT_MAX_MODULES)";
+    else
+        problem = boot_module_path_problem(path);
+    if (problem != NULL) {
+        (*dropped)++;
+        if (why != NULL)
+            *why = problem;
+        return false;
+    }
+    /* Split "/boot/res/defaults/desktop.conf" into the name
+     * "desktop.conf" and the folder below /boot, "res/defaults"
+     * (bootfs shows deeper folders as subdirectories). A path
+     * outside /boot keeps everything before the name. */
+    if (strncmp(path, "/boot/", 6) == 0)
+        path += 6;
+    else if (path[0] == '/')
+        path++;
+    const char *name = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '/')
+            name = c + 1;
+    struct boot_module *m = &modules[*count];
+    size_t folder_length = name > path ? (size_t)(name - 1 - path) : 0;
+    if (folder_length >= sizeof m->folder || strlen(name) >= sizeof m->name) {
+        (*dropped)++;                   /* never cut a name short */
+        if (why != NULL)
+            *why = folder_length >= sizeof m->folder ? "the folder's name is too long"
+                                                     : "the file's name is too long";
+        return false;
+    }
+    (*count)++;
+    strlcpy(m->name, name, sizeof m->name);
+    memcpy(m->folder, path, folder_length);
+    m->folder[folder_length] = '\0';
+    m->physical = physical;
+    m->size = size;
+    return true;
+}
+
+const char *boot_module_location(uint64_t address, uint64_t size, uint64_t hhdm_offset,
+                                 uint64_t *physical)
+{
+    *physical = 0;
+    /* Limine gives a file's address in the direct map: below it, the
+     * subtraction would wrap to a huge "physical" address. */
+    if (address < hhdm_offset)
+        return "its address is outside the direct map";
+    uint64_t p = address - hhdm_offset;
+    if (p >= BOOT_PHYSICAL_LIMIT || size > BOOT_PHYSICAL_LIMIT - p)
+        return "it lies (partly) beyond physical memory";
+    *physical = p;
+    return NULL;
+}
+
+/* -------------------------------------------------------- memory map -- */
+
+enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length)
+{
+    if (*length == 0 || base >= BOOT_PHYSICAL_LIMIT)
+        return BOOT_REGION_DROPPED;
+    /* Ends past the 52-bit physical space (or past 2^64, wrapping): kept up
+     * to the limit, so every later base + length is a real address and
+     * never overflows (reserve_range, pmm_setup, the log). */
+    if (*length > BOOT_PHYSICAL_LIMIT - base) {
+        *length = BOOT_PHYSICAL_LIMIT - base;
+        return BOOT_REGION_CLAMPED;
+    }
+    return BOOT_REGION_KEPT;
+}
+
+/* ---------------------------------------------------------- EFI map -- */
+
+const char *boot_efi_region_problem(uint64_t physical, uint64_t pages)
+{
+    if (pages == 0)
+        return "a runtime region of no pages";
+    if (physical % BOOT_EFI_PAGE != 0)
+        return "a runtime region not page aligned";
+    /* Both checks by division and subtraction: pages * 4096 and
+     * physical + length are never computed before they are known to fit. */
+    if (physical >= BOOT_PHYSICAL_LIMIT ||
+        pages > (BOOT_PHYSICAL_LIMIT - physical) / BOOT_EFI_PAGE)
+        return "a runtime region beyond physical memory";
+    return NULL;
+}
+
+/* ------------------------------------------------------ command line -- */
+
+/*
+ * Options switch protections OFF ("nvme=rw" lets the kernel write to the
+ * SSD), so a command line too long for our copy must not be cut in the
+ * middle of a word: "nvme=rwx" cut after seven characters would read as
+ * "nvme=rw". The cut word is dropped instead - an option lost is the safe
+ * direction.
+ */
+size_t boot_cmdline_copy(char *out, size_t size, const char *in)
+{
+    if (size == 0)
+        return 0;
+    size_t length = strlcpy(out, in, size);
+    if (length < size)
+        return length;                      /* it all fitted */
+    size_t kept = size - 1;
+    if (in[kept] != ' ') {                  /* the cut is inside a word */
+        while (kept > 0 && out[kept - 1] != ' ')
+            kept--;
+    }
+    out[kept] = '\0';
+    return kept;
+}
+
+bool boot_cmdline_contains(const char *cmdline, const char *word)
+{
+    const char *p = cmdline;
+    size_t word_len = strlen(word);
+
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        const char *start = p;
+        while (*p && *p != ' ')
+            p++;
+        if ((size_t)(p - start) == word_len && word_len > 0 &&
+            strncmp(start, word, word_len) == 0)
+            return true;
+    }
+    return false;
+}
