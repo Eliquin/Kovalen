@@ -4,10 +4,11 @@
  * THE CPU CAP
  * A capped group's budget for one period is cap/1000 of RGROUP_PERIOD_NS
  * on every online processor (300 permille on 4 processors: 120 ms of CPU
- * time per 100 ms period). Time comes in two ways: the scheduler charges
- * a member's thread when it leaves a processor (rgroup_charge), and the
- * tick looks at a member running right now (rgroup_tick) - a thread that
- * never leaves its processor must be stopped too. Once the budget is used
+ * time per 100 ms period). The scheduler charges a member's thread at
+ * every switch and at every tick (rgroup_charge; sched.c, charge_rgroup):
+ * a thread that never leaves its processor must be counted too - before
+ * the tick charged, a cap on 4 processors let a group run twice its share
+ * (measured, G2). Once the budget is used
  * the group is THROTTLED: each member thread, on its next way back to user
  * mode (the tick's own interrupt, at the latest one tick later), waits in
  * rgroup_wait_for_period until the period is over. The period moves on
@@ -187,20 +188,6 @@ void rgroup_charge(struct rgroup *g, uint64_t ns, uint64_t now)
     use_up(g, cap, 0);
     raw_spin_unlock(&g->lock);
     irq_restore(flags);
-}
-
-bool rgroup_tick(struct rgroup *g, uint64_t running_ns, uint64_t now)
-{
-    uint32_t cap = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_ACQUIRE);
-    if (cap == 0)
-        return false;
-    uint64_t flags = irq_save();
-    raw_spin_lock(&g->lock);
-    roll_period(g, now);
-    bool out = use_up(g, cap, running_ns);
-    raw_spin_unlock(&g->lock);
-    irq_restore(flags);
-    return out;
 }
 
 void rgroup_wait_for_period(struct rgroup *g)

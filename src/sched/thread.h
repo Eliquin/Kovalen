@@ -120,6 +120,10 @@ struct thread {
     /* CPU time used, in nanoseconds of the clock, charged at every switch
      * (sched.c, "CPU TIME"); thread_cpu_time_ns() adds the running part. */
     uint64_t           cpu_ns;
+    /* Its resource group (sched/rgroup.h) has been charged for its CPU
+     * time up to here (ns of the clock): the tick charges a member that
+     * never leaves its CPU, the switch charges the rest. Its own CPU only. */
+    uint64_t           rgroup_charged_ns;
     /* READY: the CPU whose run queue holds it. RUNNING: the CPU it runs
      * on. BLOCKED, DEAD: the CPU it last ran on (whose timer list holds
      * its deadline). -1 before it was first queued. */

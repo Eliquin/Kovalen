@@ -97,16 +97,11 @@ void rgroup_uncommit(struct rgroup *g, uint64_t pages);
 void rgroup_member_join(struct rgroup *g);
 void rgroup_member_leave(struct rgroup *g);
 
-/* The scheduler: `ns` of CPU time a member's thread just ran, at `now`
- * (its run queue lock may be held: this takes only the group's leaf
- * lock, and only for a capped group). */
+/* The scheduler: `ns` of CPU time a member's thread ran, at `now` - at
+ * every switch and every tick (its run queue lock may be held: this takes
+ * only the group's leaf lock, and only for a capped group). A capped
+ * group whose share for the period is used up is marked throttled. */
 void rgroup_charge(struct rgroup *g, uint64_t ns, uint64_t now);
-/* The scheduler's tick, for the thread running now in a capped group,
- * running for `running_ns` since it was last charged: true if the group
- * has used its share (the thread should stop on its way back to user
- * mode). */
-bool rgroup_tick(struct rgroup *g, uint64_t running_ns, uint64_t now);
-
 /* Has the group used its share for this period? (One atomic load.) */
 static inline bool rgroup_throttled(const struct rgroup *g)
 {

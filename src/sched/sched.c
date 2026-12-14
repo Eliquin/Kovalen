@@ -782,6 +782,21 @@ static struct thread *steal_work(struct run_queue *mine)
     return NULL;
 }
 
+/* Charge `t`, running on rq's CPU, to its resource group for the time
+ * since the later of its turn's start and its last charge (rq's CPU, with
+ * interrupts off: the switch or the tick). Charging at the tick too keeps
+ * a group's count at most a tick behind on every CPU: a busy member that
+ * never leaves its CPU would otherwise not be charged at all, and a cap
+ * on several CPUs let the group run twice its share (measured, G2). */
+static void charge_rgroup(struct run_queue *rq, struct thread *t, uint64_t now)
+{
+    uint64_t from = rq->switched_at_ns > t->rgroup_charged_ns ? rq->switched_at_ns
+                                                              : t->rgroup_charged_ns;
+    if (now > from)
+        rgroup_charge(t->process->rgroup, now - from, now);
+    t->rgroup_charged_ns = now;
+}
+
 /* Charge the time since the last switch on this CPU to the thread that
  * ran, to the CPU's busy or idle time and to the thread's level's pass
  * (rq locked; see "CPU TIME"). */
@@ -800,11 +815,12 @@ static void account_previous(struct run_queue *rq, struct cpu *c, struct thread 
     } else {
         rq->busy_ns += delta;
         charge_level(rq, previous, delta);
-        /* Its resource group (sched/rgroup.h): one atomic add, plus the
-         * cap's period for a capped group (its leaf lock). The group
-         * outlives every thread of its members. */
+        /* Its resource group (sched/rgroup.h): what the tick has not
+         * charged yet - one atomic add, plus the cap's period for a capped
+         * group (its leaf lock). The group outlives every thread of its
+         * members. */
         if (previous->process != NULL && previous->process->rgroup != NULL)
-            rgroup_charge(previous->process->rgroup, delta, now);
+            charge_rgroup(rq, previous, now);
     }
     rq->switched_at_ns = now > rq->switched_at_ns ? now : rq->switched_at_ns;
     __atomic_store_n(&rq->acct_seq, rq->acct_seq + 1, __ATOMIC_RELEASE);    /* even */
@@ -1055,13 +1071,13 @@ void sched_local_tick(void)
             this_cpu_set_need_resched(true);
         return;
     }
-    /* A member of a CPU-capped resource group that has run its group out
-     * of its share: rgroup_tick marks the group, and this tick's way back
+    /* A member of a resource group is charged now (charge_rgroup); if
+     * that runs a capped group out of its share, the group is marked, and
+     * this tick's way back
      * to user mode (process_return_to_user_check) makes the thread wait
      * for the next period - and every other member at its own next tick. */
     if (t->process != NULL && t->process->rgroup != NULL)
-        rgroup_tick(t->process->rgroup,
-                    now > rq->switched_at_ns ? now - rq->switched_at_ns : 0, now);
+        charge_rgroup(rq, t, now);
     if (t->slice_left > 0 && --t->slice_left == 0) {
         if (__atomic_load_n(&rq->ready, __ATOMIC_RELAXED) > 0)
             this_cpu_set_need_resched(true);
