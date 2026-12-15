@@ -472,6 +472,10 @@ struct ramfs_limits {
     uint64_t max_inodes;            /* files, folders and links         */
     uint32_t max_entries;           /* names in one folder              */
 };
+/* RAM a ramfs never takes: whatever its limits, a file system in RAM
+ * leaves the last 4 MiB to the kernel (a test that starves the RAM on
+ * purpose and still needs to create a file leaves at least this). */
+#define RAMFS_RESERVE_PAGES 1024
 int  ramfs_set_limits(struct filesystem *fs, const struct ramfs_limits *limits);
 /* What a ramfs holds now: data pages, inodes (counting nameless open ones). */
 void ramfs_usage(struct filesystem *fs, uint64_t *pages, uint64_t *inodes);

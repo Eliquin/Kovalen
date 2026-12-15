@@ -70,7 +70,7 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 
-#define RESERVE_PAGES  1024          /* never use the last 4 MiB of RAM */
+#define RESERVE_PAGES  RAMFS_RESERVE_PAGES  /* never the last 4 MiB (vfs.h) */
 #define MAX_FILE_SIZE  (1ull << 32)  /* like FAT32: up to 4 GiB        */
 #define MAX_LINKS      65000         /* names one file may have        */
 #define MAX_FILE_PAGES (MAX_FILE_SIZE / PAGE_SIZE)

@@ -246,7 +246,11 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
      * no page cache to drop. */
     page_cache_reclaim(SIZE_MAX);
     struct grab held = { PHYS_NULL, 0 };
-    grab_until(&held, USER_MEMORY_RESERVE_PAGES + 8);
+    /* Down to the reserves: still far too little for the program's
+     * promised pages, but /tmp (a ramfs, which keeps its own larger
+     * reserve) can still make the file that tells it to go. */
+    grab_until(&held, (USER_MEMORY_RESERVE_PAGES > RAMFS_RESERVE_PAGES ? USER_MEMORY_RESERVE_PAGES
+                                                                       : RAMFS_RESERVE_PAGES) + 8);
     struct vfs_file *f = NULL;
     int opened = vfs_open(go, FILE_WRITE | FILE_CREATE, &f);
     if (opened == 0)
@@ -302,7 +306,11 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
 
     page_cache_reclaim(SIZE_MAX);
     struct grab held = { PHYS_NULL, 0 };
-    grab_until(&held, USER_MEMORY_RESERVE_PAGES + 8);
+    /* Down to the reserves: still far too little for the program's
+     * promised pages, but /tmp (a ramfs, which keeps its own larger
+     * reserve) can still make the file that tells it to go. */
+    grab_until(&held, (USER_MEMORY_RESERVE_PAGES > RAMFS_RESERVE_PAGES ? USER_MEMORY_RESERVE_PAGES
+                                                                       : RAMFS_RESERVE_PAGES) + 8);
     struct vfs_file *f = NULL;
     int opened = vfs_open(go, FILE_WRITE | FILE_CREATE, &f);
     if (opened == 0)
