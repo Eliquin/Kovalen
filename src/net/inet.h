@@ -24,6 +24,7 @@
 #ifndef NET_INET_H
 #define NET_INET_H
 
+#include "net/netlog.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -96,7 +97,7 @@ void tcp_timer_hint(uint64_t when);
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
  * this fragment completed one, else NULL. */
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length);
-void     ip_reassembly_expire(uint64_t now_ms);
+uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);
 #define IP_REASSEMBLY_SLOTS     4
@@ -241,6 +242,8 @@ struct sock {
     /* Connections or datagrams from the network the firewall kept from
      * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
     uint32_t firewall_drops;
+    /* Whose it is, for the connection log (netlog.h; G7). */
+    struct netlog_tag log;
     struct tcp_conn tcp;
 };
 

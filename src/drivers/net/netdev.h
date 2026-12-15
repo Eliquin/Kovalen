@@ -21,10 +21,13 @@
  *     address, and two functions - transmit a frame, and poll (collect
  *     received frames, notice link changes);
  *   - one kernel thread, "net", calls every adapter's poll: woken by the
- *     adapters' interrupts, and in any case at least every 100 ms (every
- *     10 ms while an adapter's interrupts have not been seen working) - so
- *     a pulled cable is noticed within a fraction of a second, even on
- *     a machine whose interrupt routing is broken;
+ *     adapters' interrupts and by the stack's next deadline, never by a
+ *     fixed tick (G7: it woke 91 times a second on an idle Legion). Each
+ *     adapter adds what it needs (netdev.c, THE NET THREAD'S SLEEP):
+ *     nothing for one whose producer kicks for every event (Wi-Fi's
+ *     wlan0), a safety look every NETDEV_SAFETY_MS (link up) or
+ *     NETDEV_SAFETY_IDLE_MS (no link) for one with working interrupts,
+ *     and every 10 ms for one whose interrupts were never seen;
  *   - received frames go to ONE receiver (the network stack), on that
  *     thread; counters (packets, bytes, drops) are kept here for all.
  *
@@ -84,6 +87,10 @@ struct netdev {
     uint8_t  mac[ETH_ALEN];
     bool     has_irq;                   /* an interrupt handler is installed  */
     bool     wireless;                  /* Wi-Fi: named "wlanN", not "ethN"   */
+    /* A software adapter whose producer calls netdev_kick for every frame
+     * it queues and every link change (wlan0: the wifi thread): it is
+     * never polled on a timer, as nothing can arrive unannounced. */
+    bool     event_driven;
     const struct netdev_ops *ops;
     void    *driver_data;
 
@@ -148,16 +155,20 @@ struct netdev_restarts {
 bool netdev_restart_allowed(struct netdev_restarts *log, uint64_t now_ms);
 
 /* The transmit watchdog: when the card last made progress (a frame
- * sent, or nothing to send). */
+ * sent), or when frames were first seen waiting. */
 struct netdev_tx_watch {
     uint64_t progress_ms;
+    bool     waiting;               /* frames were waiting at the last look */
 };
 
 /* Note progress (a descriptor done) at `now_ms`. */
 void netdev_tx_progress(struct netdev_tx_watch *w, uint64_t now_ms);
 /* Is the transmitter hung: frames `pending`, the link up, and no progress
- * for NETDEV_TX_TIMEOUT_MS? Without pending frames or without a link the
- * clock starts over (a card can't send without a link). */
+ * for NETDEV_TX_TIMEOUT_MS since the first look that saw them waiting?
+ * Without pending frames or without a link the clock starts over (a card
+ * can't send without a link). Counting from the first look, not from the
+ * last idle one, keeps a card from being reset early when the looks are
+ * NETDEV_SAFETY_MS apart: it is found 2-3 s after it stopped. */
 bool netdev_tx_hung(struct netdev_tx_watch *w, bool pending, bool link_up, uint64_t now_ms);
 
 /* For everyone: send a frame (counts it), and look at the adapters. */
@@ -165,10 +176,39 @@ int  netdev_transmit(struct netdev *dev, const void *frame, size_t length);
 size_t         netdev_count(void);
 struct netdev *netdev_at(size_t index);
 
-/* The network stack: who gets the received frames, and a function called
- * on the "net" thread about every 100 ms (for timers: DHCP, ARP). */
+/* The network stack: who gets the received frames, and its timers (a
+ * DHCP lease's end, ARP's questions, fragments), run on the "net" thread
+ * when the deadline the last run returned comes, when an adapter changed
+ * (netdev_generation), or sooner when netdev_stack_timer asks. The tick
+ * returns its next deadline (uptime ms; UINT64_MAX: none). */
 typedef void (*netdev_receiver_t)(struct netdev *dev, const uint8_t *frame, size_t length);
-void netdev_set_receiver(netdev_receiver_t receiver, void (*tick)(uint64_t now_ms));
+typedef uint64_t (*netdev_tick_t)(uint64_t now_ms);
+void netdev_set_receiver(netdev_receiver_t receiver, netdev_tick_t tick);
+/* Any thread, any lock but the kick lock: the stack has a deadline at
+ * `when_ms` (uptime) - a frame waiting for ARP, a fragment, a lease. The
+ * net thread runs the tick then at the latest, waking for it if it was
+ * asleep past it. Earlier deadlines win; nothing is ever cancelled (a
+ * tick with nothing to do costs only the look). */
+void netdev_stack_timer(uint64_t when_ms);
+
+/* The safety looks at an adapter with working interrupts: a lost
+ * interrupt, or a transmitter that hangs (NETDEV_TX_TIMEOUT_MS), is
+ * found within this long. Without a link nothing is sent or received, so
+ * the look is rarer: a cable plugged in announces itself by interrupt. */
+#define NETDEV_SAFETY_MS        1000
+#define NETDEV_SAFETY_IDLE_MS   5000
+/* Polling only (no interrupt seen yet): how often. */
+#define NETDEV_POLL_NO_IRQ_MS   10
+
+/* The network-off switch (net/netaccess.h, docs/AI.md P5): while on,
+ * nothing is sent (-ENETDOWN) and what arrives is dropped (rx_dropped),
+ * on every adapter. Set by netaccess.c only. */
+void netdev_set_offline(bool offline);
+bool netdev_offline(void);
+
+/* Tests and the benchmark: how many laps the net thread has made, and
+ * how many ran the stack's timers. */
+void netdev_thread_stats(uint64_t *laps, uint64_t *stack_ticks);
 
 /* Grows whenever an adapter's link or address changes (NET_STATUS). */
 uint64_t netdev_generation(void);

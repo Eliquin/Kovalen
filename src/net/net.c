@@ -28,6 +28,7 @@
 #include "net/inet.h"                 /* ip_init: the layers above */
 #include "net/firewall.h"
 #include "net/service.h"
+#include "net/netaccess.h"
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -123,6 +124,10 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *in)
                  memcmp(ip->dns_servers, in->dns_servers, sizeof ip->dns_servers) != 0 ||
                  strcmp(ip->domain, in->domain) != 0;
     *ip = *in;
+    /* A lease's end is the net thread's deadline (net_tick): it may be
+     * asleep with nothing else to wake for. */
+    if (address != 0 && from_dhcp && in->lease_end_ms != 0)
+        netdev_stack_timer(in->lease_end_ms);
     if (!changed) {
         if (names)
             netdev_changed();
@@ -418,11 +423,15 @@ void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
-/* About every 100 ms (the "net" thread): addresses whose lease ended or
- * whose link went down, ARP waits. Renewing a lease is netk's; giving
- * one up in time is the kernel's, so it happens with netk gone too. */
-static void net_tick(uint64_t now_ms)
+/* The stack's timers, on the "net" thread (netdev.c, THE NET THREAD'S
+ * SLEEP): when the deadline this returned last comes, and whenever an
+ * adapter changed. Addresses whose lease ended or whose link went down,
+ * ARP waits, fragments. Renewing a lease is netk's; giving one up in
+ * time is the kernel's, so it happens with netk gone too. Returns the
+ * next deadline (uptime ms), UINT64_MAX for none. */
+static uint64_t net_tick(uint64_t now_ms)
 {
+    uint64_t next = UINT64_MAX;
     uint64_t flags = spin_lock_irqsave(&net_lock);
     for (size_t i = 0; i < netdev_count(); i++) {
         struct netdev *dev = netdev_at(i);
@@ -433,10 +442,13 @@ static void net_tick(uint64_t now_ms)
         } else if (dev->ip.lease_end_ms != 0 && now_ms >= dev->ip.lease_end_ms) {
             klog_info("%s: the DHCP lease ran out", dev->ifname);
             net_set_address(dev, NULL);
+        } else if (dev->ip.lease_end_ms != 0 && dev->ip.lease_end_ms < next) {
+            next = dev->ip.lease_end_ms;
         }
     }
-    ip_tick(now_ms);
+    uint64_t ip_next = ip_tick(now_ms);
     spin_unlock_irqrestore(&net_lock, flags);
+    return ip_next < next ? ip_next : next;
 }
 
 void net_init(void)
@@ -455,6 +467,10 @@ static int route(uint32_t destination, struct netdev **dev_out, uint32_t *next_h
     size_t n = netdev_count();
     if (n == 0)
         return -ENODEV;
+    /* The network-off switch (netaccess.h, P5): no way out but loopback,
+     * which never comes here (ip.c, ip_is_local). */
+    if (netaccess_is_off())
+        return -ENETDOWN;
     bool any_link = false;
     for (size_t i = 0; i < n; i++) {
         struct netdev *dev = netdev_at(i);
@@ -663,7 +679,10 @@ bool net_get_adapter(size_t index, struct net_adapter_info *out)
                  (dev->full_duplex ? NET_ADAPTER_FULL_DUPLEX : 0) |
                  (dev->ip.address ? NET_ADAPTER_IPV4 : 0) |
                  (dev->ip.from_dhcp ? NET_ADAPTER_DHCP : 0) |
-                 (dev->has_irq && dev->interrupts ? NET_ADAPTER_INTERRUPTS : 0) |
+                 /* wlan0 is told of every frame (netdev.h, event_driven): not
+                  * polled, as a card with interrupts isn't. */
+                 ((dev->has_irq && dev->interrupts) || dev->event_driven
+                      ? NET_ADAPTER_INTERRUPTS : 0) |
                  (dev->wireless ? NET_ADAPTER_WIRELESS : 0);
     out->speed_mbps = dev->speed_mbps;
     out->ipv4 = dev->ip.address;
@@ -711,6 +730,11 @@ static bool may_change_wifi(void)
 
 static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
+    /* The network-off switch (netaccess.h): nothing joined, looked for or
+     * switched on until the network is on again. */
+    if (netaccess_is_off() &&
+        (op == NET_WIFI_SCAN || op == NET_WIFI_CONNECT || (op == NET_WIFI_ENABLE && a1 == 1)))
+        return -ENETDOWN;
     switch (op) {
     case NET_WIFI_STATUS: {
         struct net_wifi_status status;
@@ -851,6 +875,13 @@ static void net_get_dns(struct net_dns_info *out)
     }
 }
 
+void net_get_dns_info(struct net_dns_info *out)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    net_get_dns(out);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
     if (op >= NET_SVC_FIRST && op <= NET_SVC_LAST)
@@ -859,6 +890,8 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);
+    if (op >= NET_REPORT && op <= NET_CONN_LOG)
+        return netaccess_syscall(op, a1, a2);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;
@@ -898,6 +931,9 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     case NET_PING: {
         if (a1 > 0xFFFFFFFFu)
             return -EINVAL;
+        int refused = netaccess_check("a ping");     /* FR-05 (netaccess.h) */
+        if (refused < 0)
+            return refused;
         /* Zeros first: proves `out` is writable before anything is sent. */
         struct net_ping_result result;
         memset(&result, 0, sizeof result);

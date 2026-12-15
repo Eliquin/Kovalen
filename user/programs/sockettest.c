@@ -7,6 +7,17 @@
  *   sockettest hold PORT   (for the cleanup test) connect to 127.0.0.1
  *                          PORT, say "hi", then wait forever - until the
  *                          kernel test kills this program mid-connection
+ *   sockettest net         (for the network permission tests,
+ *                          src/net/netaccess_test.c) try what an app's
+ *                          `network` line decides: a TCP and a UDP socket
+ *                          and a ping; and NET_OFF, which only root may.
+ *                          Exit code: 0 all allowed, 10 all refused with
+ *                          -EACCES, 20 and more: something else
+ *   sockettest net-child   the same, in a child it starts (/bin/sockettest
+ *                          net): its exit code, or 30 if it can't start it
+ *   sockettest loopback    only the TCP stream and UDP checks, all over
+ *                          127.0.0.1: what must keep working with the
+ *                          network switched off (netaccess_test.c)
  *
  * The checks: hostile arguments (bad handles, pointers, options), TCP
  * through a listening socket with data both ways and a clean close, a
@@ -432,10 +443,53 @@ static int hold(const char *port_text)
     return 4;
 }
 
+static int net_permission(void)
+{
+    int tcp = socket_create(SOCKET_STREAM, 0);
+    int udp = socket_create(SOCKET_DATAGRAM, 0);
+    struct net_ping_result r;
+    int ping = net_ping(LOOPBACK, 100, &r);
+    int off = net_set_off(true);
+    if (tcp >= 0)
+        handle_close(tcp);
+    if (udp >= 0)
+        handle_close(udp);
+    printf("sockettest net: tcp %d, udp %d, ping %d, network off %d\n", tcp, udp, ping, off);
+    if (off != -EPERM)
+        return 21;                              /* only root may */
+    if (tcp >= 0 && udp >= 0 && ping != -EACCES)
+        return 0;
+    if (tcp == -EACCES && udp == -EACCES && ping == -EACCES)
+        return 10;
+    return 20;
+}
+
+static int net_permission_child(void)
+{
+    const char *argv[] = { "sockettest", "net" };
+    int64_t pid = spawn("sockettest", argv, 2);
+    if (pid < 0)
+        return 30;
+    int code = 30;
+    if (wait_child(pid, &code) < 0)
+        return 30;
+    return code;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "hold") == 0)
         return hold(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "net") == 0)
+        return net_permission();
+    if (argc == 2 && strcmp(argv[1], "net-child") == 0)
+        return net_permission_child();
+    if (argc == 2 && strcmp(argv[1], "loopback") == 0) {
+        test_tcp_stream();
+        test_udp();
+        printf("sockettest loopback: %d failure(s)\n", failures);
+        return failures;
+    }
     test_arguments();
     test_tcp_stream();
     test_tcp_errors();

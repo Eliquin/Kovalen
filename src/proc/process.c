@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "net/netaccess.h"
 #include "proc/pipe.h"
 #include "sched/rgroup.h"
 #include "fs/diskservice.h"
@@ -598,6 +599,10 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
         terminal_get(p->terminal);
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
+    /* May it use the network (net/netaccess.h, FR-05): its app's
+     * `network` line, read from the folder the hash rule just checked,
+     * and its parent's refusal, which its children keep. */
+    netaccess_spawn(p, parent, image);
     /* ASLR (process.h): where its stack and its mapped memory go. */
     uint64_t random[2];
     random_bytes(random, sizeof random);

@@ -32,6 +32,7 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_RECOVERY:         return "recovery";
     case SECURITY_EVENT_REPORTED:         return "reported";
     case SECURITY_EVENT_ACCOUNT:          return "account";
+    case SECURITY_EVENT_NETWORK_REFUSED:  return "network refused";
     default:                              return "event";
     }
 }

@@ -149,15 +149,22 @@ KTEST(netdev_restart_limit_and_tx_watchdog)
     KCHECK(!log.given_up);
 
     struct netdev_tx_watch w = { .progress_ms = 0 };
+    const uint64_t T = NETDEV_TX_TIMEOUT_MS;
     KCHECK(!netdev_tx_hung(&w, false, true, t));                /* nothing waits */
-    KCHECK(!netdev_tx_hung(&w, true, true, t + NETDEV_TX_TIMEOUT_MS - 1));
-    KCHECK(netdev_tx_hung(&w, true, true, t + NETDEV_TX_TIMEOUT_MS));
-    netdev_tx_progress(&w, t + NETDEV_TX_TIMEOUT_MS);         /* a frame went */
-    KCHECK(!netdev_tx_hung(&w, true, true, t + 2 * NETDEV_TX_TIMEOUT_MS - 1));
+    /* The clock starts at the first look that sees frames waiting: the
+     * looks are NETDEV_SAFETY_MS apart, and the frames may have been
+     * queued just before it (G7: the net thread sleeps to its deadline). */
+    KCHECK(!netdev_tx_hung(&w, true, true, t + NETDEV_SAFETY_MS));
+    KCHECK(!netdev_tx_hung(&w, true, true, t + NETDEV_SAFETY_MS + T - 1));
+    KCHECK(netdev_tx_hung(&w, true, true, t + NETDEV_SAFETY_MS + T));
+    netdev_tx_progress(&w, t + NETDEV_SAFETY_MS + T);         /* a frame went */
+    KCHECK(!netdev_tx_hung(&w, true, true, t + NETDEV_SAFETY_MS + 2 * T - 1));
+    KCHECK(netdev_tx_hung(&w, true, true, t + NETDEV_SAFETY_MS + 2 * T));
     /* No link: a card can't send; the clock starts over when it comes. */
-    KCHECK(!netdev_tx_hung(&w, true, false, t + 10 * NETDEV_TX_TIMEOUT_MS));
-    KCHECK(!netdev_tx_hung(&w, true, true, t + 11 * NETDEV_TX_TIMEOUT_MS - 1));
-    KCHECK(netdev_tx_hung(&w, true, true, t + 11 * NETDEV_TX_TIMEOUT_MS));
+    KCHECK(!netdev_tx_hung(&w, true, false, t + 10 * T));
+    KCHECK(!netdev_tx_hung(&w, true, true, t + 11 * T));       /* the first look */
+    KCHECK(!netdev_tx_hung(&w, true, true, t + 12 * T - 1));
+    KCHECK(netdev_tx_hung(&w, true, true, t + 12 * T));
 }
 
 KTEST(rtl8168_restart_gives_up_a_chip_stuck_in_reset)

@@ -177,6 +177,8 @@ enum security_event_kind {
     SECURITY_EVENT_RECOVERY,            /* a recovery boot option was used */
     SECURITY_EVENT_REPORTED,            /* SECURITY_REPORT from a program  */
     SECURITY_EVENT_ACCOUNT,             /* an account created or deleted   */
+    SECURITY_EVENT_NETWORK_REFUSED,     /* an app saying `network = no` asked
+                                         * for a socket (net/netaccess.h)  */
 };
 
 struct security_event {

@@ -203,7 +203,12 @@ def appconf_seeds():
     return {"good": good.encode(),
             "least": b"name=a\nversion=1\nprogram=bin/a\n",
             "slip": b"name = a\nversion = 1\nprogram = ../../bin/sh\n",
-            "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n"}
+            "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n",
+            # The network line (G7): the kernel reads it on its own too.
+            "net-yes": b"name = a\nversion = 1\nprogram = a\nnetwork = yes\n",
+            "net-no": b'name = a\nversion = 1\nprogram = a\nnetwork = "no"\n',
+            "net-bad": b"name = a\nversion = 1\nprogram = a\nnetwork = maybe\n",
+            "net-twice": b"name = a\nnetwork = no\nversion = 1\nprogram = a\nnetwork = yes\n"}
 
 
 def musl_seeds():

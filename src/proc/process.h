@@ -291,6 +291,13 @@ struct process {
     struct list_node   children;
     uint32_t           child_count;     /* entries in `children`            */
     bool               system_program;  /* loaded from /bin (boot image)    */
+    /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
+     * never changed - an enum net_access, from its installed app's
+     * `network` line or its parent's refusal; `net_app` names the app
+     * whose rule it follows ("" for none). */
+    uint8_t            net_access;
+    bool               net_logged;      /* said once in the log (netaccess.c) */
+    char               net_app[33];         /* APPS_NAME_MAX + 1             */
     /* Who it runs as (proc/cred.h): set at spawn, never changed. */
     struct cred        cred;
     struct list_node   sibling_node;

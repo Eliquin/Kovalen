@@ -552,6 +552,13 @@ service attaches or ends (`net_service_generation`).
 A restarted `netk` attaches, hears every adapter's state and asks for
 addresses again where there are none.
 
+**When the network is switched off** (`net off`, `NET_OFF`; G7,
+`src/net/netaccess.h`): the kernel gives up every DHCP address itself and
+reports every adapter to `netk` as having no link, so `netk` stops asking;
+`NET_SVC_ADDRESS` and `NET_SVC_DHCP_SEND` are refused (`-ENETDOWN`) while
+it lasts. `net on` reports the links again, and `netk` asks for addresses
+from the start, as after a cable was plugged in.
+
 **As whom.** `netk` runs as the service account `netk` (uid 100,
 section 13; debt K141): it needs nothing of root's - its channel comes
 from the spawn flag - so a bug in its DHCP or EAPOL parsing hands out

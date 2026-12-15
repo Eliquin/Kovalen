@@ -1,0 +1,332 @@
+/*
+ * netaccess_test.c - G7's network items for the battery and for people
+ * (docs/AI.md): the net thread sleeping to its next deadline while the
+ * stack's timers still run, the network-off switch, and the connection
+ * log. The per-app network line is tested with the installed apps
+ * (security/apps_test.c), where an app can be installed.
+ *
+ * On QEMU's e1000 with netk for DHCP (KTEST_WITH_NETK): 10.0.2.15, the
+ * gateway 10.0.2.2. Without the card the hardware parts say "skipped".
+ */
+#include "test/ktest.h"
+#include "net/netk_ktest.h"
+#include "net/netaccess.h"
+#include "net/netlog.h"
+#include "net/inet.h"
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define WAIT_UNTIL(condition, ms) ({                                         \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(10);                                                 \
+    (condition);                                                             \
+})
+
+static struct netdev *e1000(const char *test)
+{
+    for (size_t i = 0; i < netdev_count(); i++)
+        if (strcmp(netdev_at(i)->driver, "e1000") == 0)
+            return netdev_at(i);
+    kprintf("      (%s: skipped - no e1000 network card in this machine)\n", test);
+    return NULL;
+}
+
+static uint64_t thread_wakeups(const char *name)
+{
+    struct kernel_thread_wakeups *list = kcalloc(128, sizeof *list);
+    if (list == NULL)
+        return 0;
+    size_t n = thread_kernel_wakeups(list, 128, NULL);
+    uint64_t w = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(list[i].name, name) == 0)
+            w = list[i].wakeups;
+    kfree(list);
+    return w;
+}
+
+/* A UDP datagram from a kernel socket (the kernel may always). */
+static long send_udp(uint32_t to, uint16_t port)
+{
+    struct sock *s;
+    int err = sock_create(SOCKET_DATAGRAM, &s);
+    if (err < 0)
+        return err;
+    long n = sock_sendto(s, "x", 1, to, port);
+    sock_close(s);
+    return n;
+}
+
+/* ------------------------------------------------------- the net thread -- */
+
+KTEST_WITH_NETK(net_thread_sleeps_to_its_next_deadline_and_its_timers_run)
+{
+    struct netdev *dev = e1000("net thread");
+    if (dev == NULL)
+        return;
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
+    thread_sleep_ms(500);                       /* DHCP's last frames */
+
+    /* Idle with an address and a lease: the e1000's safety look once a
+     * second (its link is up), nothing else. It was about 91 a second
+     * before G7 (net.power benchmark). */
+    uint64_t laps0, ticks0, laps1, ticks1;
+    netdev_thread_stats(&laps0, &ticks0);
+    uint64_t net0 = thread_wakeups("net"), inet0 = thread_wakeups("inet");
+    thread_sleep_ms(3000);
+    uint64_t net1 = thread_wakeups("net"), inet1 = thread_wakeups("inet");
+    netdev_thread_stats(&laps1, &ticks1);
+    kprintf("      net thread: %lu wake-ups, %lu laps, %lu timer runs in 3 s; inet: %lu\n",
+            net1 - net0, laps1 - laps0, ticks1 - ticks0, inet1 - inet0);
+    KCHECK(net1 - net0 <= 3 * (1000 / NETDEV_SAFETY_MS) + 3);
+    KCHECK(inet1 - inet0 <= 2);
+
+    /* ARP: a datagram to a machine nobody answers for waits, is asked
+     * about once a second, and is dropped after 3 s - the stack's timers,
+     * run at their deadline (netdev_stack_timer), with no tick behind. */
+    struct ip_stats before, after;
+    ip_get_stats(&before);
+    KCHECK_EQ(send_udp(NET_IPV4(10, 0, 2, 77), 9), 1);
+    ip_get_stats(&after);
+    KCHECK_EQ(after.arp_queued, before.arp_queued + 1);
+    uint64_t start = timer_uptime_ms();
+    KCHECK(WAIT_UNTIL((ip_get_stats(&after), after.arp_dropped > before.arp_dropped), 5000));
+    uint64_t took = timer_uptime_ms() - start;
+    KCHECK(took >= 2800 && took <= 4000);
+
+    /* A lease's end, an hour away for the stack: brought to 300 ms, it is
+     * enforced then (the thread had nothing else to wake for), and netk
+     * asks for a new address. */
+    struct netdev_ipv4 shorter;
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    shorter = dev->ip;
+    shorter.lease_end_ms = timer_uptime_ms() + 300;
+    net_set_address(dev, &shorter);
+    spin_unlock_irqrestore(&net_lock, flags);
+    start = timer_uptime_ms();
+    KCHECK(WAIT_UNTIL(dev->ip.address == 0, 2000));
+    took = timer_uptime_ms() - start;
+    KCHECK(took >= 250 && took <= 1000);
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
+}
+
+/* ------------------------------------------------------ the off switch -- */
+
+/* A loopback TCP connection carries a few bytes both ways. */
+static bool loopback_works(void)
+{
+    struct sock *l = NULL, *c = NULL, *a = NULL;
+    bool ok = false;
+    if (sock_create(SOCKET_STREAM, &l) < 0)
+        return false;
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    if (sock_bind(l, INET_LOOPBACK, 0) < 0 || sock_listen(l, 2) < 0 ||
+        sock_create(SOCKET_STREAM, &c) < 0)
+        goto out;
+    int err = sock_connect(c, INET_LOOPBACK, l->local_port);
+    if (err < 0)
+        goto out;
+    uint64_t end = timer_uptime_ms() + 3000;
+    while (sock_accept(l, &a) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    if (a == NULL || sock_send(c, "abc", 3) != 3)
+        goto out;
+    char b[4];
+    sock_setopt(a, SOCKET_OPT_NONBLOCK, 1);
+    long got = -EAGAIN;
+    end = timer_uptime_ms() + 2000;
+    while ((got = sock_recv(a, b, sizeof b)) == -EAGAIN && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    ok = got == 3 && memcmp(b, "abc", 3) == 0;
+out:
+    if (a != NULL)
+        sock_close(a);
+    if (c != NULL)
+        sock_close(c);
+    sock_close(l);
+    return ok;
+}
+
+/* Run /bin/PROGRAM ARG as an ordinary user: its exit code. */
+static int run_user(const char *program, const char *arg)
+{
+    const char *argv[] = { program, arg };
+    struct cred user = CRED_USER;
+    struct process *p;
+    int err = process_spawn_as(program, argv, 2, NULL, "/", 0, &user, &p);
+    if (err < 0)
+        return err;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/* With the network off (the caller switches it back on, whatever
+ * happens here: a failed check returns at once). */
+static void while_off(struct ktest_context *ktest_ctx, struct netdev *dev)
+{
+    KCHECK(netaccess_is_off());
+    KCHECK_EQ(dev->ip.address, 0u);                 /* the DHCP address given up */
+    uint32_t source, mtu;
+    KCHECK_EQ(ip_route(NET_IPV4(10, 0, 2, 2), &source, &mtu), -ENETDOWN);
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 500, &r), -ENETDOWN);
+    static uint8_t frame[ETH_FRAME_MIN];
+    memset(frame, 0xFF, 12);
+    frame[12] = 0x88; frame[13] = 0xB5;
+    KCHECK_EQ(netdev_transmit(dev, frame, sizeof frame), -ENETDOWN);
+    /* Loopback keeps working - local programs talk as before. */
+    KCHECK(loopback_works());
+    /* netk sees no link and asks for nothing; the address stays gone. */
+    thread_sleep_ms(2000);
+    KCHECK_EQ(dev->ip.address, 0u);
+    /* The tools, as an ordinary user: the record says off; `net off` is
+     * root's; the user's own programs (sockettest over loopback) work. */
+    KCHECK_EQ(run_user("ifconfig", "status"), 0);
+    KCHECK_EQ(run_user("ifconfig", "off"), 1);
+    KCHECK_EQ(run_user("sockettest", "loopback"), 0);
+}
+
+KTEST_WITH_NETK(network_off_takes_every_adapter_down_and_keeps_loopback)
+{
+    struct netdev *dev = e1000("network off");
+    if (dev == NULL)
+        return;
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 3000, &r), 0);
+
+    /* Not root: no. */
+    struct cred old = cred_set_current(CRED_USER);
+    int as_user = netaccess_set_off(true);
+    cred_set_current(old);
+    KCHECK_EQ(as_user, -EPERM);
+    KCHECK(!netaccess_is_off());
+
+    KCHECK_EQ(netaccess_set_off(true), 0);
+    while_off(ktest_ctx, dev);
+    /* On again (also after a failed check): DHCP from the start, the
+     * gateway answers. */
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    KCHECK(!netaccess_is_off());
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
+    KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 3000, &r), 0);
+}
+
+/* ------------------------------------------------- the connection log -- */
+
+static struct net_conn_record *find(struct net_conn_record *list, long n, int64_t pid,
+                                    uint32_t protocol, bool live)
+{
+    for (long i = 0; i < n; i++)
+        if (list[i].pid == pid && list[i].protocol == protocol &&
+            ((list[i].flags & NET_CONN_LIVE) != 0) == live)
+            return &list[i];
+    return NULL;
+}
+
+/* The checks, with `l` listening for sockettest; the caller cleans up. */
+static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
+                       struct net_conn_record *list, struct process **pp, struct sock **ap)
+{
+    char port[8];
+    ksnprintf(port, sizeof port, "%u", l->local_port);
+    /* sockettest hold: connects, sends "hi", then waits on a UDP socket. */
+    const char *argv[] = { "sockettest", "hold", port };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(process_spawn_as("sockettest", argv, 3, NULL, "/", 0, &user, pp), 0);
+    int64_t pid = process_pid(*pp);
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (sock_accept(l, ap) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    KCHECK(*ap != NULL);
+    struct sock *a = *ap;
+    char b[4];
+    long got = -EAGAIN;
+    sock_setopt(a, SOCKET_OPT_NONBLOCK, 1);
+    end = timer_uptime_ms() + 2000;
+    while ((got = sock_recv(a, b, sizeof b)) == -EAGAIN && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    KCHECK_EQ(got, 2);
+    thread_sleep_ms(50);                        /* its UDP socket made, too */
+
+    /* Open: its TCP connection (2 bytes out), named and counted. */
+    const size_t max = NET_CONN_LOG_MAX + SOCKETS_MAX;
+    long n = netlog_collect(list, max);
+    KCHECK(n > 0);
+    struct net_conn_record *tcp = find(list, n, pid, NET_FW_PROTO_TCP, true);
+    KCHECK(tcp != NULL);
+    KCHECK_EQ(tcp->bytes_out, 2u);
+    KCHECK_EQ(tcp->remote_address, INET_LOOPBACK);
+    KCHECK_EQ(tcp->remote_port, l->local_port);
+    KCHECK_EQ(tcp->uid, UID_USER);
+    KCHECK(tcp->flags & NET_CONN_LOOPBACK);
+    KCHECK_EQ(strcmp(tcp->program, "sockettest"), 0);
+    KCHECK(tcp->start_ms != 0 && tcp->end_ms == 0);
+    /* Another account sees none of it; its own does. */
+    struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS });
+    long other = netlog_collect(list, max);
+    bool leaked = false;
+    for (long i = 0; i < other && (size_t)i < max; i++)
+        leaked |= list[i].pid == pid;
+    cred_set_current(CRED_USER);
+    long mine = netlog_collect(list, max);
+    cred_set_current(old);
+    KCHECK(!leaked);
+    KCHECK(find(list, mine, pid, NET_FW_PROTO_TCP, true) != NULL);
+
+    /* Ended: the program killed (its UDP socket goes at once); our end
+     * closed too, so its TCP socket ends after a short TIME_WAIT. Each
+     * stays in the log with the bytes and an end. */
+    uint64_t written = netlog_test_written();
+    process_kill(*pp);
+    process_wait(*pp, NULL, false, WAIT_FOREVER);
+    process_release(*pp);
+    *pp = NULL;
+    sock_close(a);
+    *ap = NULL;
+    KCHECK(WAIT_UNTIL(netlog_test_written() >= written + 2, 5000));
+    n = netlog_collect(list, max);
+    tcp = find(list, n, pid, NET_FW_PROTO_TCP, false);
+    KCHECK(tcp != NULL);
+    KCHECK_EQ(tcp->bytes_out, 2u);
+    KCHECK(tcp->end_ms >= tcp->start_ms);
+    KCHECK(find(list, n, pid, NET_FW_PROTO_UDP, false) != NULL);
+}
+
+KTEST(connection_log_shows_a_programs_connections_to_its_account)
+{
+    struct sock *l;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_listen(l, 2), 0);
+    struct net_conn_record *list = kcalloc(NET_CONN_LOG_MAX + SOCKETS_MAX, sizeof *list);
+    uint32_t saved_msl = tcp_msl_ms;
+    tcp_msl_ms = 200;                           /* TIME_WAIT: shortened for the test */
+    struct process *p = NULL;
+    struct sock *a = NULL;
+    if (list != NULL)
+        log_checks(ktest_ctx, l, list, &p, &a);
+    tcp_msl_ms = saved_msl;
+    kfree(list);
+    if (p != NULL) {
+        process_kill(p);
+        process_wait(p, NULL, false, WAIT_FOREVER);
+        process_release(p);
+    }
+    if (a != NULL)
+        sock_close(a);
+    sock_close(l);
+    KCHECK(list != NULL);
+}

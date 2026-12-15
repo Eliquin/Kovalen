@@ -15,6 +15,7 @@
 #include "test/ktest.h"
 #include "security/security.h"
 #include "security/apps.h"
+#include "net/netaccess.h"
 #include "abi/security.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -772,4 +773,140 @@ KTEST(apps_verdict_cache_on_ext4_sees_every_change_and_remount)
     KCHECK_EQ(run_counted(PROG, &hashed), 0);
     KCHECK_EQ(hashed, 0);
     tear_down_ext4(&saved);
+}
+
+/* ------------------------------------------- the network line (FR-05, G7) -- */
+
+/* Install kthello with /bin/sockettest as its program and app.conf's
+ * `network` line `line` ("network = no\n"; NULL: none). */
+static int install_net(const char *line)
+{
+    char staging[FILE_PATH_MAX], path[FILE_PATH_MAX], conf[160];
+    int err = apps_begin("kthello", staging);
+    if (err < 0)
+        return err;
+    ksnprintf(path, sizeof path, "%s/kthello", staging);
+    err = copy_program("/bin/sockettest", path);
+    ksnprintf(path, sizeof path, "%s/app.conf", staging);
+    ksnprintf(conf, sizeof conf, "name = kthello\nversion = 1.0\nprogram = kthello\n%s",
+              line != NULL ? line : "");
+    if (err == 0)
+        err = put_text(path, conf);
+    if (err < 0) {
+        apps_abort(staging);
+        return err;
+    }
+    return apps_commit("kthello", staging, "kthello");
+}
+
+/* Run `program` with one argument as an ordinary account: its exit code
+ * or the spawn error. */
+static int run_with(const char *program, const char *argument)
+{
+    struct cred cred = CRED_USER;
+    const char *argv[] = { program, argument };
+    struct process *p;
+    int err = process_spawn_as(program, argv, 2, NULL, "/", 0, &cred, &p);
+    if (err < 0)
+        return err;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(20000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+    }
+    process_release(p);
+    return code;
+}
+
+static bool network_refusal_logged(uint64_t after)
+{
+    static struct security_event events[128];
+    size_t n = security_events_copy(events, 128, after);
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_NETWORK_REFUSED &&
+            strstr(events[i].detail, "kthello") != NULL)
+            return true;
+    return false;
+}
+
+/* `sockettest net` exits 0 when it got its sockets and ping, 10 when all
+ * three were refused with -EACCES (user/programs/sockettest.c). The
+ * caller sets up and tears down (a failed check returns at once). */
+static void network_line_checks(struct ktest_context *ktest_ctx)
+{
+    uint64_t refused, undeclared;
+
+    /* No line: allowed for now, logged once per app however often. */
+    KCHECK_EQ(install_net(NULL), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 0);
+    netaccess_counts(&refused, &undeclared);
+    KCHECK_EQ(refused, 0u);
+    KCHECK_EQ(undeclared, 1u);
+
+    /* `network = yes`: allowed, nothing to say. */
+    KCHECK_EQ(install_net("network = yes\n"), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 0);
+    netaccess_counts(&refused, &undeclared);
+    KCHECK_EQ(undeclared, 1u);
+
+    /* `network = no`: refused, in the security log too. */
+    uint64_t before = security_events_last();
+    KCHECK_EQ(install_net("network = \"no\"\n"), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 10);
+    netaccess_counts(&refused, &undeclared);
+    KCHECK_EQ(refused, 3u);                     /* TCP, UDP, the ping */
+    KCHECK(network_refusal_logged(before));
+    /* ...and so is a system program it starts (/bin/sockettest). */
+    KCHECK_EQ(run_with("kthello", "net-child"), 10);
+    /* The same /bin/sockettest started by anyone else keeps the network. */
+    KCHECK_EQ(run_with("sockettest", "net"), 0);
+
+    /* A line the kernel can't read refuses: when in doubt, no network
+     * (the installer would have refused it; the kernel doesn't count on
+     * that). */
+    KCHECK_EQ(install_net("network = maybe\n"), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 10);
+    KCHECK_EQ(install_net("network = yes\nnetwork = yes\n"), 0);
+    KCHECK_EQ(run_with("kthello", "net"), 10);
+    KCHECK_EQ(apps_remove("kthello"), 0);
+}
+
+KTEST(apps_network_line_decides_who_gets_sockets)
+{
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    netaccess_test_reset();
+    network_line_checks(ktest_ctx);
+    tear_down(&saved);
+    netaccess_test_reset();
+}
+
+KTEST(apps_conf_network_reads_only_well_formed_lines)
+{
+    static const struct { const char *text; int want; } cases[] = {
+        { "name = a\nversion = 1\nprogram = a\n", APPS_NETWORK_UNDECLARED },
+        { "network = yes\n", APPS_NETWORK_YES },
+        { "  network\t=\tno  \n", APPS_NETWORK_NO },
+        { "network = \"yes\"", APPS_NETWORK_YES },            /* no last newline */
+        { "# network = no\nname = a\n", APPS_NETWORK_UNDECLARED },
+        { "network = Yes\n", -EINVAL },
+        { "network = yes no\n", -EINVAL },
+        { "network = \"yes\n", -EINVAL },
+        { "network =\n", -EINVAL },
+        { "network = yes\nnetwork = no\n", -EINVAL },
+        { "network = yes\r\n", -EINVAL },
+        { "just words\nnetwork = yes\n", -EINVAL },
+        { "network yes\n", -EINVAL },
+        { "networks = no\n", APPS_NETWORK_UNDECLARED },        /* another key */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        KCHECK_EQ(apps_conf_network(cases[i].text, strlen(cases[i].text)), cases[i].want);
+    static char big[APPS_CONF_MAX + 2];
+    memset(big, '#', sizeof big);
+    KCHECK_EQ(apps_conf_network(big, APPS_CONF_MAX + 1), -EINVAL);
+    KCHECK_EQ(apps_conf_network(big, APPS_CONF_MAX), APPS_NETWORK_UNDECLARED);
 }

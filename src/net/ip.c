@@ -52,7 +52,6 @@
 #define ARP_GIVE_UP_MS      3000
 #define LOOPBACK_QUEUE_MAX  (8u * 1024 * 1024)  /* bytes waiting */
 #define ICMP_ERRORS_PER_S   20
-#define INET_IDLE_MS        1000        /* the thread's longest sleep */
 
 static struct ip_stats stats;
 #define COUNT(field) __atomic_fetch_add(&stats.field, 1, __ATOMIC_RELAXED)
@@ -215,6 +214,9 @@ static int arp_wait_queue(struct netdev *dev, uint32_t hop, const uint8_t *frame
     COUNT(arp_queued);
     if (!asked)
         net_arp_request(dev, hop);
+    /* Asked again or dropped by the net thread's timers (ip_tick): it may
+     * be asleep with nothing else to wake for. */
+    netdev_stack_timer(w->asked_ms + ARP_ASK_MS);
     return 0;
 }
 
@@ -231,7 +233,7 @@ void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac)
     }
 }
 
-void ip_tick(uint64_t now_ms)
+uint64_t ip_tick(uint64_t now_ms)
 {
     /* Ask again once a second (one request per machine), give up after
      * a few seconds. */
@@ -249,7 +251,18 @@ void ip_tick(uint64_t now_ms)
             }
         }
     }
-    ip_reassembly_expire(now_ms);
+    /* The next deadline: the earliest question or giving up of what is
+     * still waiting (the net thread sleeps until then; G7). */
+    uint64_t next = UINT64_MAX;
+    list_for_each(node, &arp_waiting) {
+        struct arp_wait *w = list_entry(node, struct arp_wait, node);
+        uint64_t ask = w->asked_ms + ARP_ASK_MS, give_up = w->queued_ms + ARP_GIVE_UP_MS;
+        uint64_t due = ask < give_up ? ask : give_up;
+        if (due < next)
+            next = due;
+    }
+    uint64_t fragments = ip_reassembly_expire(now_ms);
+    return fragments < next ? fragments : next;
 }
 
 /* ------------------------------------------------------------- loopback -- */
@@ -318,7 +331,20 @@ static struct loop_packet *loopback_take(void)
 
 /* The inet thread: delivers packets to ourselves and runs TCP's timers.
  * It sleeps until the next timer is due, a packet is queued, or a timer
- * is set sooner than it planned (ip_kick). */
+ * is set sooner than it planned (tcp_timer_hint) - with no timer running
+ * (no connection, or idle ones without keep-alive), until something
+ * happens: no wake-up a second just to look (G7).
+ *
+ * A timer set while it looks: tcp_timer_hint lowers `hinted` to the
+ * timer's time and then reads planned_wake_ms; the thread stores its plan
+ * and then reads `hinted`, both in that order (sequentially consistent).
+ * So either the hint sees the plan (and kicks if it is too late), or the
+ * thread sees the earlier time and sleeps only until then. With no
+ * longest sleep left, a missed timer would otherwise wait for the next
+ * packet. Per segment the hint stays two loads (and rarely a compare-
+ * and-swap): busy connections don't make the thread look again. */
+static uint64_t hinted = UINT64_MAX;    /* earliest timer set since the look */
+
 static int inet_thread(void *unused)
 {
     (void)unused;
@@ -330,17 +356,23 @@ static int inet_thread(void *unused)
             ip_input_packet(p->data, p->length);
             kfree(p);
         }
+        __atomic_store_n(&hinted, UINT64_MAX, __ATOMIC_SEQ_CST);
         uint64_t now = timer_uptime_ms();
         uint64_t next = tcp_timers(now);
-        uint64_t wake = now + INET_IDLE_MS;
-        if (next < wake)
-            wake = next > now ? next : now + 1;
         uint64_t flags = spin_lock_irqsave(&loop_lock);
-        __atomic_store_n(&planned_wake_ms, wake, __ATOMIC_RELAXED);
-        if (!kicked && list_empty(&loop_queue))
-            wait_queue_wait(&loop_wake, &loop_lock, timer_deadline_ms(wake - now));
+        if (!kicked && list_empty(&loop_queue)) {
+            uint64_t wake = next > now ? next : now + 1;
+            __atomic_store_n(&planned_wake_ms, wake, __ATOMIC_SEQ_CST);
+            uint64_t sooner = __atomic_load_n(&hinted, __ATOMIC_SEQ_CST);
+            if (sooner < wake) {
+                wake = sooner > now ? sooner : now + 1;
+                __atomic_store_n(&planned_wake_ms, wake, __ATOMIC_SEQ_CST);
+            }
+            wait_queue_wait(&loop_wake, &loop_lock,
+                            wake == UINT64_MAX ? WAIT_FOREVER : timer_deadline_ms(wake - now));
+        }
         kicked = false;
-        __atomic_store_n(&planned_wake_ms, 0, __ATOMIC_RELAXED);   /* awake */
+        __atomic_store_n(&planned_wake_ms, 0, __ATOMIC_SEQ_CST);   /* awake */
         spin_unlock_irqrestore(&loop_lock, flags);
     }
     return 0;
@@ -348,7 +380,12 @@ static int inet_thread(void *unused)
 
 void tcp_timer_hint(uint64_t when)
 {
-    uint64_t planned = __atomic_load_n(&planned_wake_ms, __ATOMIC_RELAXED);
+    uint64_t seen = __atomic_load_n(&hinted, __ATOMIC_SEQ_CST);
+    while (when < seen &&
+           !__atomic_compare_exchange_n(&hinted, &seen, when, false, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST))
+        ;
+    uint64_t planned = __atomic_load_n(&planned_wake_ms, __ATOMIC_SEQ_CST);
     if (planned != 0 && when < planned)
         ip_kick();
 }
@@ -763,22 +800,36 @@ fail:
     slot_free(r);
 out:
     spin_unlock_irqrestore(&reassembly_lock, flags);
+    /* A datagram still incomplete is forgotten by the net thread's timers
+     * (ip_tick): the earliest such deadline wins, so a later piece of the
+     * same datagram changes nothing (G7). */
+    if (whole == NULL)
+        netdev_stack_timer(now_ms + IP_REASSEMBLY_TIMEOUT);
     return whole;
 }
 
-void ip_reassembly_expire(uint64_t now_ms)
+uint64_t ip_reassembly_expire(uint64_t now_ms)
 {
+    uint64_t next = UINT64_MAX;
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
+        if (!slots[i].used)
+            continue;
         /* A start "after" now counts as just started, not as ages ago
          * (unsigned wrap-around): never expire what hasn't begun. */
-        if (slots[i].used && now_ms >= slots[i].started_ms &&
+        if (now_ms >= slots[i].started_ms &&
             now_ms - slots[i].started_ms >= IP_REASSEMBLY_TIMEOUT) {
             COUNT(reassembly_failed);
             slot_free(&slots[i]);
+            continue;
         }
+        uint64_t due = (now_ms >= slots[i].started_ms ? slots[i].started_ms : now_ms) +
+                       IP_REASSEMBLY_TIMEOUT;
+        if (due < next)
+            next = due;
     }
     spin_unlock_irqrestore(&reassembly_lock, flags);
+    return next;
 }
 
 size_t ip_reassembly_pending(void)

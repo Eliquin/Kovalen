@@ -100,6 +100,37 @@
  *   written to the kernel log and to root's /config/firewall.conf, which
  *   is read again at boot.
  *
+ * THE NETWORK AS ONE RECORD, THE SWITCH, THE CONNECTION LOG (80-87; G7,
+ * docs/AI.md FR-05, FR-08, P5 and "no hidden network transfers"; the
+ * kernel side is src/net/netaccess.c and src/net/netlog.c):
+ *
+ *   SYS_NET(NET_REPORT, struct net_report *out, size_t size)     -> 0
+ *       Everything about the network a program (System Monitor, an
+ *       assistant) needs, in one record: each adapter's link and address,
+ *       the gateway and DNS, Wi-Fi's network and signal, the firewall's
+ *       drop counts, the network-off switch. `size` is the caller's
+ *       sizeof(struct net_report): at least NET_REPORT_SIZE_V1 (else
+ *       -EINVAL); the kernel writes min(size, its own) bytes, and
+ *       `version`/`size` say what it wrote. Fields are only ever added at
+ *       the end (a newer version), so an old program keeps working. MAC
+ *       addresses are never in it; the Wi-Fi network's name only for root
+ *       and the person logged in (NET_REPORT_SSID_HIDDEN otherwise).
+ *   SYS_NET(NET_OFF, on_off)                                     -> 0
+ *       1: the network off (P5, offline first) - every adapter down in
+ *       one step: nothing sent or received, DHCP addresses given up,
+ *       Wi-Fi's radio off (its saved switch unchanged), connections to
+ *       other machines reset (-ENETDOWN), new ones refused (-ENETDOWN);
+ *       loopback (127.x, this machine's own addresses) keeps working.
+ *       0: on again - Wi-Fi as it was, DHCP asked again. Root only
+ *       (-EPERM). Not kept across a restart: the network is on at boot.
+ *   SYS_NET(NET_CONN_LOG, struct net_conn_record *out, size_t max) -> n
+ *       Every program's connections, so nothing goes over the network
+ *       unseen: the last NET_CONN_LOG_MAX that ended (oldest first), then
+ *       those still open. Protocol, both ends, bytes each way, start and
+ *       end, the program and its app. Root sees every account's; others
+ *       only their own account's (as the power kit's per-program energy).
+ *       Writes up to `max`; returns how many there are to see.
+ *
  * Errors common to all: -EINVAL for an unknown operation.
  *
  * IPv4 ADDRESSES are plain numbers in the usual reading order: 10.0.2.15
@@ -137,6 +168,11 @@
 #define NET_FW_DROPS        53u
 #define NET_FW_CHECK        54u
 #define NET_FW_CLEAR        55u
+
+/* (64-70 are the network service's, abi/netservice.h.) */
+#define NET_REPORT          80u
+#define NET_OFF             81u
+#define NET_CONN_LOG        82u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */
@@ -586,5 +622,82 @@ static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, si
     }
     *p = '\0';
 }
+
+/* ---- the network as one record (NET_REPORT) ----------------------------- */
+
+#define NET_REPORT_VERSION      1u
+
+#define NET_REPORT_OFF          (1u << 0)   /* the network-off switch is on    */
+#define NET_REPORT_WIFI_PRESENT (1u << 1)   /* a Wi-Fi adapter (driven or not) */
+#define NET_REPORT_SSID_HIDDEN  (1u << 2)   /* not root, not the person logged
+                                               in: wifi_ssid left empty        */
+#define NET_REPORT_FIREWALL_ON  (1u << 3)   /* the firewall is filtering       */
+
+/* One adapter (NET_INFO has the rest: names, MAC for root, more counters). */
+struct net_report_adapter {
+    char     ifname[8];         /* "eth0", "wlan0"                            */
+    uint32_t flags;             /* NET_ADAPTER_* (never MAC_HIDDEN: no MAC)   */
+    uint32_t speed_mbps;        /* 0 without a link                           */
+    uint32_t ipv4, netmask, gateway;        /* 0 = none                       */
+    uint32_t lease_seconds;     /* DHCP lease left (0 = none or for ever)     */
+    uint64_t rx_bytes, tx_bytes;
+    uint64_t rx_dropped, tx_dropped;
+};
+_Static_assert(sizeof(struct net_report_adapter) == 64, "struct net_report_adapter is ABI");
+
+struct net_report {
+    uint32_t version;           /* NET_REPORT_VERSION of what was written     */
+    uint32_t size;              /* bytes written                              */
+    uint32_t flags;             /* NET_REPORT_*                               */
+    uint32_t state;             /* NET_STATE_* (as NET_STATUS)                */
+    uint32_t adapter_count;     /* adapters[0..adapter_count) are valid       */
+    uint32_t primary;           /* index of the one in use, or NET_NONE       */
+    struct net_report_adapter adapters[NET_ADAPTERS_MAX];
+    uint32_t dns_count;
+    uint32_t dns_servers[NET_DNS_SERVERS_MAX];
+    char     domain[NET_DOMAIN_MAX];
+    uint32_t wifi_state;        /* NET_WIFI_*                                 */
+    int32_t  wifi_signal_dbm;   /* connected: the signal                      */
+    uint32_t wifi_quality;      /* 0..100                                     */
+    uint32_t wifi_channel;
+    uint32_t wifi_ssid_len;
+    char     wifi_ssid[44];     /* '\0'-terminated; "" if hidden or none      */
+    uint32_t firewall_rules;
+    uint32_t reserved;          /* 0                                          */
+    uint64_t firewall_dropped_tcp, firewall_dropped_udp, firewall_dropped_icmp;
+    uint64_t off_since_ms;      /* uptime when switched off; 0 = on           */
+    uint64_t sockets_refused;   /* by an app's `network = no`, since boot     */
+    uint64_t apps_undeclared;   /* apps that used the network without a
+                                   `network` line, since boot                 */
+    uint64_t generation;        /* changes when an adapter changes            */
+    uint64_t uptime_ms;         /* when this record was taken                 */
+    uint8_t  reserved2[64];     /* 0                                          */
+};
+#define NET_REPORT_SIZE_V1      560u
+_Static_assert(sizeof(struct net_report) == NET_REPORT_SIZE_V1, "struct net_report is ABI");
+
+/* ---- the connection log (NET_CONN_LOG) ---------------------------------- */
+
+#define NET_CONN_LOG_MAX        256     /* ended connections kept             */
+#define NET_CONN_LIVE           (1u << 0)   /* still open (end_ms is 0)        */
+#define NET_CONN_LISTEN         (1u << 1)   /* a TCP server's listening socket */
+#define NET_CONN_UNCONNECTED    (1u << 2)   /* UDP without a fixed peer: the
+                                               remote end is the last it sent to */
+#define NET_CONN_LOOPBACK       (1u << 3)   /* to this machine itself          */
+
+struct net_conn_record {
+    int64_t  pid;               /* the program that had it                    */
+    uint32_t uid;               /* its account                                */
+    uint32_t flags;             /* NET_CONN_*                                 */
+    uint32_t protocol;          /* NET_FW_PROTO_TCP / NET_FW_PROTO_UDP        */
+    uint32_t local_address, remote_address;     /* 0 = any / none             */
+    uint16_t local_port, remote_port;
+    uint32_t reserved[2];       /* 0                                          */
+    uint64_t bytes_in, bytes_out;               /* data, as the program saw it */
+    uint64_t start_ms, end_ms;  /* uptime; end_ms 0 while open                */
+    char     program[32];       /* its name, '\0'-terminated                  */
+    char     app[40];           /* its installed app, "" for a system program */
+};
+_Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is ABI");
 
 #endif

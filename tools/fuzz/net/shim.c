@@ -21,6 +21,7 @@
 #include "net/net.h"
 #include "net/inet.h"
 #include "drivers/net/netdev.h"
+#include "net/netaccess.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/random.h"
@@ -225,7 +226,7 @@ bool homes_where(char *out, size_t size) { if (size) out[0] = '\0'; return false
 static struct netdev eth0;
 static bool eth0_ready;
 static netdev_receiver_t receiver;
-static void (*ticker)(uint64_t);
+static netdev_tick_t ticker;
 
 struct netdev *fuzz_eth0(void)
 {
@@ -241,13 +242,24 @@ struct netdev *fuzz_eth0(void)
     return &eth0;
 }
 
-void netdev_set_receiver(netdev_receiver_t r, void (*tick)(uint64_t)) { receiver = r; ticker = tick; }
+void netdev_set_receiver(netdev_receiver_t r, netdev_tick_t tick) { receiver = r; ticker = tick; }
+/* The stack's deadlines: the fuzzer runs the timers itself (fuzz_tick). */
+void netdev_stack_timer(uint64_t when_ms) { (void)when_ms; }
+bool netdev_offline(void) { return false; }
+/* The network permission, the switch and the connection log (G7,
+ * netaccess.c, netlog.c): the fuzzer is the kernel itself - allowed,
+ * on, nothing logged. */
+int netaccess_check(const char *what) { (void)what; return 0; }
+bool netaccess_is_off(void) { return false; }
+int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2) { (void)op; (void)a1; (void)a2; return -EINVAL; }
+void netlog_socket_owned(struct sock *s) { (void)s; }
+void netlog_socket_gone(struct sock *s) { (void)s; }
 void fuzz_receive(const uint8_t *frame, size_t length)
 {
     if (receiver && length >= ETH_HEADER && length <= ETH_FRAME_MAX)
         receiver(fuzz_eth0(), frame, length);   /* netdev.c's checks first */
 }
-void fuzz_tick(void) { if (ticker) ticker(fuzz_now_ms); }
+void fuzz_tick(void) { if (ticker) (void)ticker(fuzz_now_ms); }
 
 size_t netdev_count(void) { return 1; }
 struct netdev *netdev_at(size_t index) { return index == 0 ? fuzz_eth0() : NULL; }

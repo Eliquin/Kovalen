@@ -33,6 +33,7 @@
  * tcp.c, WHAT A CHILD COSTS).
  */
 #include "net/inet.h"
+#include "net/netaccess.h"
 #include "net/net.h"
 #include "net/firewall.h"
 #include "proc/object.h"
@@ -113,6 +114,7 @@ static void sock_destroy(struct kobject *object)
 {
     struct sock *s = to_sock(object);
     KASSERT(!s->in_table);
+    netlog_socket_gone(s);              /* G7: the connection log (netlog.h) */
     udp_release(s);
     sock_free_buffers(s);
     if (s->uid_charged)
@@ -428,6 +430,11 @@ int sock_create(uint32_t type, struct sock **out)
 {
     if (type != SOCKET_STREAM && type != SOCKET_DATAGRAM)
         return -EINVAL;
+    /* G7, FR-05: an app whose app.conf says `network = no` gets no socket
+     * (net/netaccess.h says why here, once, and not at each send). */
+    int refused = netaccess_check("a socket");
+    if (refused < 0)
+        return refused;
     struct cred me = cred_current();
     struct sock *s = sock_alloc(type, me.uid, true);
     if (s == NULL)
@@ -1055,6 +1062,8 @@ static int write_address(uint64_t user, uint32_t address, uint16_t port)
 static int64_t install(struct sock *s)
 {
     int h = handle_install(&process_current()->handles, &s->object, RIGHT_READ | RIGHT_WRITE);
+    if (h >= 0)
+        netlog_socket_owned(s);         /* G7: the connection log (netlog.h) */
     return h;
 }
 
