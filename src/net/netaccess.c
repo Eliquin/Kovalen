@@ -346,9 +346,63 @@ static int build_report(struct net_report *r)
 
 /* ----------------------------------------------------------- the calls -- */
 
-int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2)
+/* NET_APP_CAP: the app's name from the program (a1, a2 bytes, no '\0'
+ * needed). 0, -EINVAL, -EFAULT. */
+static int read_app_name(uint64_t address, uint64_t length, char *out, size_t size)
+{
+    if (length == 0 || length >= size)
+        return -EINVAL;
+    if (copy_from_user(out, (const void *)address, (size_t)length) < 0)
+        return -EFAULT;
+    out[length] = '\0';
+    if (strlen(out) != length)
+        return -EINVAL;                         /* a '\0' inside the name */
+    return 0;
+}
+
+int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     switch (op) {
+    case NET_APP_USAGE: {
+        /* Which apps an account runs, and how much they talk: root and the
+         * person logged in, as the Wi-Fi network's name (NET_REPORT). */
+        if (!may_see_ssid())
+            return -EPERM;
+        uint64_t max = a2 > NETLOG_APPS + 2 ? NETLOG_APPS + 2 : a2;
+        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_app_usage)))
+            return -EFAULT;
+        struct net_app_usage *list = max > 0 ? kcalloc(max, sizeof *list) : NULL;
+        if (max > 0 && list == NULL)
+            return -ENOMEM;
+        size_t total = netlog_app_usage(list, max);
+        int64_t result = (int64_t)total;
+        size_t written = total < max ? total : (size_t)max;
+        if (written > 0 && copy_to_user((void *)a1, list, written * sizeof *list) < 0)
+            result = -EFAULT;
+        kfree(list);
+        return result;
+    }
+    case NET_APP_CAP: {
+        struct cred me = cred_current();
+        if (!cred_is_root(&me))
+            return -EPERM;
+        char app[NET_APP_NAME_MAX];
+        int err = read_app_name(a1, a2, app, sizeof app);
+        if (err == 0)
+            err = netlog_app_cap(app, a3);
+        if (err < 0)
+            return err;
+        /* Who changed what, for the person and an agent alike (FR-12). */
+        struct process *p = process_current();
+        if (a3 != 0)
+            security_event(SECURITY_EVENT_NETWORK_CAPPED, me.uid, p ? process_pid(p) : 0,
+                           p ? p->name : "kernel", "capped app %s at %lu bytes an hour",
+                           app, (unsigned long)a3);
+        else
+            security_event(SECURITY_EVENT_NETWORK_CAPPED, me.uid, p ? process_pid(p) : 0,
+                           p ? p->name : "kernel", "took away app %s's network cap", app);
+        return 0;
+    }
     case NET_REPORT: {
         if (a2 < NET_REPORT_SIZE_V1)
             return -EINVAL;

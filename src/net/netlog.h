@@ -22,6 +22,47 @@
  * COST: at a socket's start, copying two names into it; at its end, one
  * record into the ring under a spinlock. Nothing per packet: the byte
  * counts are the socket's own (bytes_sent, bytes_received).
+ *
+ * EACH APP'S USE AND ITS CAP (G7b; docs/AI.md FR-13, P8; abi/net.h
+ * NET_APP_USAGE, NET_APP_CAP)
+ * Every byte a socket's bytes_sent and bytes_received count is also
+ * counted for the app of the program that holds it - its installed app
+ * (the name the kernel checked against the app's hash, process.net_app),
+ * or "the system's programs" - summed over all the app's processes, for
+ * the whole boot. A system program an app starts counts for the app
+ * (netaccess_spawn passes the name on): an app can't hide its traffic in
+ * /bin/fetch. Traffic to other machines and loopback are counted apart:
+ * a cap is about the network, and an app talking to a local service (an
+ * AI model on 127.0.0.1) must not use it up.
+ *   The table holds NETLOG_APPS apps; apps beyond that are counted
+ * together as "(others)". An app is never pushed out (apps are installed
+ * by root, so the table can't be flooded), and an app root caps always
+ * has its own entry (NET_APP_CAP says -ENOSPC otherwise).
+ *   Where: at the same places as the socket's own counts (udp.c, tcp.c,
+ * socket.c), all under inet_lock - so the adds need no atomic operation,
+ * only a store a reader may see without the lock (one aligned word). A
+ * socket finds its app's entry once, when a program first holds it; per
+ * byte counted that is one branch and two adds.
+ *
+ * THE CAP (root's, NET_APP_CAP): bytes per hour to and from other
+ * machines, in and out together. The hour starts when the cap is set and
+ * starts over every hour after (a fixed window, checked when the app
+ * sends). Over the cap:
+ *   - its SENDS fail with -EDQUOT, "over its quota" (EDQUOT is the
+ *     error for a used-up quota; -ENOBUFS or -EAGAIN would say "try again
+ *     soon", which a program would do in a loop). Checked for every
+ *     piece SOCKET_SEND copies (64 KiB at most), so a send can go at most
+ *     one piece past the cap. The first refusal in each hour is a
+ *     security event and a log line; every refusal is counted.
+ *   - what it RECEIVES is not dropped: those bytes have already crossed
+ *     the link, so dropping them saves nothing - TCP would only send them
+ *     again (costing more), and the app's protocol would break instead of
+ *     pausing. Without sending, an app can't ask for more, so its use
+ *     stops growing. A download already under way still finishes; closing
+ *     the TCP window for an app over its cap is written down as debt
+ *     (PLAN.md G7b).
+ * The caps are root's settings for this boot (NET_APP_CAP); keeping them
+ * across a restart, with the firewall's settings, is G7b's merge.
  */
 #ifndef NET_NETLOG_H
 #define NET_NETLOG_H
@@ -35,12 +76,17 @@ struct net_conn_record;
 #define NETLOG_PROGRAM_MAX  32
 #define NETLOG_APP_MAX      33
 
+#define NETLOG_APPS         64      /* apps with an entry of their own   */
+
+struct net_app_usage;
+
 /* In every struct sock (inet.h): whose it is. born_ms 0: no program's. */
 struct netlog_tag {
     uint64_t born_ms;
     int64_t  pid;
     char     program[NETLOG_PROGRAM_MAX];
     char     app[NETLOG_APP_MAX];
+    uint16_t app_slot;          /* its app's entry (when born_ms isn't 0)  */
 };
 
 /* socket.c: the calling process holds `s` now (its handle was just
@@ -57,5 +103,34 @@ long netlog_collect(struct net_conn_record *out, size_t max);
 
 /* Tests: how many records have been written to the ring since boot. */
 uint64_t netlog_test_written(void);
+
+/* ---- each app's use (G7b) ---------------------------------------------- */
+
+/* tcp.c, udp.c, socket.c, next to the socket's own counts (inet_lock
+ * held): `n` bytes in or out of `s`, to or from `peer` (loopback or one
+ * of ours is counted apart). Nothing for the kernel's own sockets. */
+void netlog_count_in(struct sock *s, size_t n, uint32_t peer);
+void netlog_count_out(struct sock *s, size_t n, uint32_t peer);
+/* socket.c, before each piece a program sends to `address` (0: the
+ * socket's peer) with no lock held: 0, or -EDQUOT when its app is over
+ * its cap (counted; the first time in an hour also a security event and a
+ * log line). Sends to this machine itself are never refused. */
+int  netlog_may_send(struct sock *s, uint32_t address);
+
+/* NET_APP_USAGE: one record per app with an entry, into `out` (kernel
+ * memory, up to `max`); returns how many there are. */
+size_t netlog_app_usage(struct net_app_usage *out, size_t max);
+/* NET_APP_CAP (the caller checked root): `app` (NET_APP_SYSTEM_NAME for
+ * the system's programs) at `bytes` per hour, 0: no cap. 0, -EINVAL (a
+ * name no app can have, or a cap below NET_APP_CAP_MIN), -ENOSPC, -ENOENT
+ * (0 for an app that never had an entry). */
+int  netlog_app_cap(const char *app, uint64_t bytes);
+
+/* Tests and benchmarks: hold `s` as if a program of `app` ("" for the
+ * system's) had just been given it; forget every app's counts and caps. */
+void netlog_test_tag(struct sock *s, const char *app);
+void netlog_test_apps_reset(void);
+/* The test clock for the caps' hours (0: uptime). */
+void netlog_test_clock(uint64_t ms);
 
 #endif

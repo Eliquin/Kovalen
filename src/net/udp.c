@@ -33,6 +33,7 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -95,7 +96,19 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
                      ((s->connected && s->remote_address == source &&
                        s->remote_port == source_port) ||
                       sent_to_lately(s, source, source_port, timer_uptime_ms()));
-        if (!reply && !firewall_allows(FIREWALL_UDP, source, destination_port)) {
+        /* G7b: the scan and flood guard (fwguard.h), for what is not a
+         * reply: a blocked source first, then probes and new datagrams. */
+        if (!reply && fwguard_refuses(source)) {
+            spin_unlock_irqrestore(&inet_lock, flags);
+            return;
+        }
+        bool allowed = reply || firewall_allows(FIREWALL_UDP, source, destination_port);
+        if (!reply && fwguard_udp(source, destination, destination_port,
+                                  allowed && s != NULL && !s->shut_read)) {
+            spin_unlock_irqrestore(&inet_lock, flags);
+            return;
+        }
+        if (!allowed) {
             if (s != NULL)
                 s->firewall_drops++;
             spin_unlock_irqrestore(&inet_lock, flags);
@@ -128,6 +141,7 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
         s->udp_count++;
         s->udp_charged += cost;
         s->bytes_received += data_length;
+        netlog_count_in(s, data_length, source);        /* G7b: per app (netlog.h) */
         sock_wake(s);
     }
     spin_unlock_irqrestore(&inet_lock, flags);
@@ -177,6 +191,7 @@ long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, u
     if (err < 0)
         return err;
     s->bytes_sent += size;
+    netlog_count_out(s, size, address);                 /* G7b: per app (netlog.h) */
     return (long)size;
 }
 

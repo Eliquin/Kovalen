@@ -48,6 +48,7 @@
  */
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/fwguard.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -373,6 +374,7 @@ static int inet_thread(void *unused)
         __atomic_store_n(&hinted, UINT64_MAX, __ATOMIC_SEQ_CST);
         uint64_t now = timer_uptime_ms();
         uint64_t next = tcp_timers(now);
+        fwguard_flush_audit();          /* G7b: the guard's block records (fwguard.h) */
         uint64_t flags = spin_lock_irqsave(&loop_lock);
         if (!kicked && list_empty(&loop_queue)) {
             uint64_t wake = next > now ? next : now + 1;

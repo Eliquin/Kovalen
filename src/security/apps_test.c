@@ -16,6 +16,8 @@
 #include "security/security.h"
 #include "security/apps.h"
 #include "net/netaccess.h"
+#include "net/netlog.h"
+#include "net/inet.h"
 #include "abi/security.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -883,6 +885,111 @@ KTEST(apps_network_line_decides_who_gets_sockets)
     network_line_checks(ktest_ctx);
     tear_down(&saved);
     netaccess_test_reset();
+}
+
+/* ------------------------------- each app's network use and cap (G7b) -- */
+
+/* Run argv as `cred`: its exit code or the spawn error. */
+static int run_as(const char *const *argv, size_t argc, struct cred cred)
+{
+    struct process *p;
+    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &cred, &p);
+    if (err < 0)
+        return err;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(20000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+    }
+    process_release(p);
+    return code;
+}
+
+/* kthello (sockettest) sends `count` datagrams of 1000 bytes to the test
+ * network (ip.c's tap takes them), and one byte over loopback. */
+static int app_sends(int count)
+{
+    char address[16], n[8];
+    ksnprintf(address, sizeof address, "%u", TEST_NET_B);
+    ksnprintf(n, sizeof n, "%d", count);
+    const char *argv[] = { "kthello", "udp-send", address, "9", n, "1000" };
+    return run_as(argv, 6, CRED_USER);
+}
+
+static const struct net_app_usage *app_usage(struct net_app_usage *list, const char *app)
+{
+    size_t n = netlog_app_usage(list, NETLOG_APPS + 2);
+    for (size_t i = 0; i < n && i < NETLOG_APPS + 2; i++)
+        if (strcmp(list[i].app, app) == 0)
+            return &list[i];
+    return NULL;
+}
+
+static void tap_drop(const uint8_t *ip, size_t length)
+{
+    (void)ip;
+    (void)length;
+}
+
+static void app_bytes_checks(struct ktest_context *ktest_ctx, struct net_app_usage *list)
+{
+    KCHECK_EQ(install_net("network = yes\n"), 0);
+    /* Two processes of the app: one record, both counted. */
+    KCHECK_EQ(app_sends(3), 0);
+    KCHECK_EQ(app_sends(2), 0);
+    const struct net_app_usage *u = app_usage(list, "kthello");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->bytes_out, 5000u);
+    KCHECK_EQ(u->local_out, 2u);                    /* loopback, apart */
+    KCHECK_EQ(u->flags, 0u);
+    /* The cap, through the system call (`net cap`): root's only. */
+    const char *cap[] = { "ifconfig", "cap", "kthello", "6000" };
+    KCHECK_EQ(run_as(cap, 4, CRED_USER), 1);
+    KCHECK_EQ(run_as(cap, 4, CRED_ROOT), 0);
+    /* 6000 bytes this hour: six sends, the seventh fails with -EDQUOT
+     * (exit 40) - the loopback byte after it still goes. A new process
+     * of the same app is over the same cap. */
+    KCHECK_EQ(app_sends(10), 40);
+    KCHECK_EQ(app_sends(1), 40);
+    u = app_usage(list, "kthello");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->bytes_out, 11000u);
+    KCHECK_EQ(u->local_out, 4u);
+    KCHECK_EQ(u->cap_bytes, 6000u);
+    KCHECK_EQ(u->hour_used, 6000u);
+    KCHECK_EQ(u->sends_refused, 2u);
+    KCHECK_EQ(u->flags, NET_APP_CAPPED | NET_APP_OVER_CAP);
+    /* Another program (the system's sockettest) is not this app. */
+    const char *system[] = { "sockettest", "udp-send", "3221225986", "9", "1", "1000" };
+    KCHECK_EQ(run_as(system, 6, CRED_USER), 0);
+    /* Each app's use is root's and the logged-in person's to see. */
+    const char *apps[] = { "ifconfig", "apps" };
+    KCHECK_EQ(run_as(apps, 2, CRED_ROOT), 0);
+    const char *off[] = { "ifconfig", "cap", "kthello", "off" };
+    KCHECK_EQ(run_as(off, 4, CRED_ROOT), 0);
+    KCHECK_EQ(app_sends(1), 0);
+    KCHECK_EQ(apps_remove("kthello"), 0);
+}
+
+KTEST(apps_network_bytes_are_counted_per_app_and_capped_across_processes)
+{
+    _Static_assert(TEST_NET_B == 3221225986u, "the address the test passes as text");
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    struct net_app_usage *list = kcalloc(NETLOG_APPS + 2, sizeof *list);
+    netlog_test_apps_reset();
+    ip_set_test_tap(tap_drop, 1500);
+    if (list != NULL)
+        app_bytes_checks(ktest_ctx, list);
+    netlog_app_cap("kthello", 0);
+    ip_set_test_tap(NULL, 0);
+    netlog_test_apps_reset();
+    kfree(list);
+    tear_down(&saved);
+    KCHECK(list != NULL);
 }
 
 KTEST(apps_conf_network_reads_only_well_formed_lines)

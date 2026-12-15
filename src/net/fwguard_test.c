@@ -1,0 +1,737 @@
+/*
+ * fwguard_test.c - the firewall's scan and flood guard (fwguard.h) and
+ * each app's byte counters and cap (netlog.h), G7b.
+ *
+ *   - scans: twenty closed ports in ten seconds block a source, nineteen
+ *     don't; nmap's -T2 is caught in the fast window, -T1 in the slow one,
+ *     a slower scan and a client knocking on one port never; each repeat
+ *     doubles the block, up to an hour; past blocks are forgotten later;
+ *   - the table under a flood of spoofed sources: a running block is never
+ *     given up, a scan in progress outlives one-packet sources, a source
+ *     pushed out comes back with its past blocks (the buckets), and a set
+ *     whose every entry is blocked tracks no one new;
+ *   - the token buckets on the guard's clock, a flood becoming a block,
+ *     the gateway never limited (but blocked when it scans), loopback and
+ *     our own address never blocked;
+ *   - the whole path through udp.c and tcp.c (a blocked source's datagram
+ *     and SYN go nowhere, another source's still do), the audit records
+ *     and their rate, the list, lifting a block, root only;
+ *   - blocks kept across the network-off switch and a netk restart;
+ *   - each app's counts (network and loopback apart) over several
+ *     sockets, the cap with its hour, and loopback never capped.
+ * The installed-app side (several processes of one app; the cap through
+ * the system call) is in security/apps_test.c, where an app can be
+ * installed.
+ *
+ * Sources are in 203.0.113.0/24 (TEST-NET-3) for the guard's own checks,
+ * and in 198.51.100.0/24 for the end-to-end ones, where ip.c's test tap
+ * takes our answers (tcp_test.c's harness). The guard's clock is the
+ * test's (fwguard_test_clock), so nothing here waits for minutes.
+ */
+#include "test/ktest.h"
+#include "net/fwguard.h"
+#include "net/netlog.h"
+#include "net/netaccess.h"
+#include "net/netk_ktest.h"
+#include "net/firewall.h"
+#include "net/inet.h"
+#include "net/net.h"
+#include "net/service.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "security/security.h"
+#include "proc/cred.h"
+#include "proc/process.h"
+#include "sched/thread.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define T0          10000000ull                 /* the guard's clock at the start */
+#define ME          TEST_NET_A                  /* 198.51.100.1 */
+#define SCANNER     NET_IPV4(203, 0, 113, 7)
+#define CLIENT      NET_IPV4(203, 0, 113, 8)
+
+#define WAIT_UNTIL(condition, ms) ({                                         \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(10);                                                 \
+    (condition);                                                             \
+})
+
+static uint64_t clock_now;
+
+static void clock_set(uint64_t ms)
+{
+    clock_now = ms;
+    fwguard_test_clock(ms);
+}
+
+static void clock_step(uint64_t ms)
+{
+    clock_set(clock_now + ms);
+}
+
+static void begin(void)
+{
+    fwguard_test_reset();
+    clock_set(T0);
+}
+
+static void end(void)
+{
+    fwguard_test_reset();
+    fwguard_test_clock(0);
+}
+
+/* A closed-port probe (UDP) from `source` to `port`; true: dropped (the
+ * probe that got its source blocked). */
+static bool probe(uint32_t source, uint16_t port)
+{
+    return fwguard_udp(source, ME, port, false);
+}
+
+static uint64_t block_length(uint32_t source)
+{
+    uint64_t until = 0;
+    if (!fwguard_blocked(source, &until, NULL))
+        return 0;
+    return until - clock_now;
+}
+
+/* ---------------------------------------------------------------- scans -- */
+
+static void scan_checks(struct ktest_context *ktest_ctx)
+{
+    /* Nineteen different ports in ten seconds: not yet. The twentieth: a
+     * block of FWGUARD_BLOCK_FIRST_MS, a scan, and that probe dropped. */
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS - 1; p++) {
+        KCHECK(!probe(SCANNER, (uint16_t)(1000 + p)));
+        clock_step(100);
+    }
+    KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(!fwguard_refuses(SCANNER));
+    KCHECK(probe(SCANNER, 2000));
+    uint64_t until = 0;
+    uint32_t reason = 0;
+    KCHECK(fwguard_blocked(SCANNER, &until, &reason));
+    KCHECK_EQ(reason, NET_GUARD_SCAN);
+    KCHECK_EQ(until, clock_now + FWGUARD_BLOCK_FIRST_MS);
+    KCHECK(fwguard_refuses(SCANNER));
+    KCHECK(!fwguard_refuses(CLIENT));
+    struct net_guard_entry list[4];
+    KCHECK_EQ(fwguard_list(list, 4), 1);
+    KCHECK_EQ(list[0].address, SCANNER);
+    KCHECK_EQ(list[0].ports, FWGUARD_SCAN_PORTS);
+    KCHECK_EQ(list[0].strikes, 1u);
+    KCHECK_EQ(list[0].left_ms, FWGUARD_BLOCK_FIRST_MS);
+    KCHECK_EQ(list[0].dropped, 1u);                 /* fwguard_refuses' packet */
+
+    /* The block ends by itself; the next scan blocks twice as long, and so
+     * on, up to the most. */
+    uint64_t expect = FWGUARD_BLOCK_FIRST_MS;
+    for (int round = 2; round <= 9; round++) {
+        clock_step(block_length(SCANNER));
+        KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+        for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+            probe(SCANNER, (uint16_t)(3000 + p));
+        expect = expect * 2 > FWGUARD_BLOCK_MAX_MS ? FWGUARD_BLOCK_MAX_MS : expect * 2;
+        KCHECK_EQ(block_length(SCANNER), expect);
+    }
+    KCHECK_EQ(expect, FWGUARD_BLOCK_MAX_MS);
+    /* Quiet for FWGUARD_FORGET_MS after the last block: forgotten, back
+     * to the first length. */
+    clock_step(block_length(SCANNER) + FWGUARD_FORGET_MS);
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        probe(SCANNER, (uint16_t)(4000 + p));
+    KCHECK_EQ(block_length(SCANNER), FWGUARD_BLOCK_FIRST_MS);
+
+    /* A client knocking on one closed port for a long time: one port. */
+    for (int i = 0; i < 2000; i++) {
+        KCHECK(!probe(CLIENT, 8080));
+        clock_step(5);
+    }
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+}
+
+/* nmap's timing templates (fwguard.h): -T2 waits 0.4 s between probes,
+ * -T1 15 s; a scan slower than both windows is not seen. */
+static void timing_checks(struct ktest_context *ktest_ctx)
+{
+    const uint32_t polite = NET_IPV4(203, 0, 113, 20);
+    const uint32_t sneaky = NET_IPV4(203, 0, 113, 21);
+    const uint32_t slower = NET_IPV4(203, 0, 113, 22);
+    uint16_t p = 0;
+    uint64_t start = clock_now;
+    while (!fwguard_blocked(polite, NULL, NULL) && p < 100) {
+        probe(polite, (uint16_t)(100 + p++));
+        clock_step(400);
+    }
+    KCHECK(fwguard_blocked(polite, NULL, NULL));
+    KCHECK(clock_now - start <= FWGUARD_SCAN_WINDOW_MS);        /* in the first window */
+
+    p = 0;
+    start = clock_now;
+    while (!fwguard_blocked(sneaky, NULL, NULL) && p < 200) {
+        probe(sneaky, (uint16_t)(100 + p++));
+        clock_step(15000);
+    }
+    KCHECK(fwguard_blocked(sneaky, NULL, NULL));
+    KCHECK_EQ(p, FWGUARD_SLOW_PORTS);                           /* the slow window */
+    KCHECK(clock_now - start <= FWGUARD_SLOW_WINDOW_MS);
+
+    /* One a minute: 15 in each 15-minute window. Four hours of it. */
+    for (p = 0; p < 240; p++) {
+        KCHECK(!probe(slower, (uint16_t)(100 + p)));
+        clock_step(60000);
+    }
+    KCHECK(!fwguard_blocked(slower, NULL, NULL));
+}
+
+KTEST(fwguard_blocks_scans_by_their_speed_and_doubles_each_block)
+{
+    begin();
+    scan_checks(ktest_ctx);
+    fwguard_test_reset();
+    timing_checks(ktest_ctx);
+    end();
+}
+
+/* ------------------------------------------------- the table, flooded -- */
+
+/* Addresses in 203.0.113.0/16-ish space that fall in `set`, from `next`. */
+static uint32_t in_set(unsigned set, uint32_t *next)
+{
+    for (;;) {
+        uint32_t a = (*next)++;
+        if (fwguard_test_set_of(a) == set)
+            return a;
+    }
+}
+
+static void block_by_scan(uint32_t source)
+{
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        probe(source, (uint16_t)(5000 + p));
+}
+
+static void flood_checks(struct ktest_context *ktest_ctx)
+{
+    /* A real scanner, blocked; then a scan in progress (half way) from
+     * another. Then 200,000 spoofed sources, one probe each - many times
+     * the table, so every set is churned through again and again. */
+    const uint32_t other = NET_IPV4(203, 0, 113, 9);
+    block_by_scan(SCANNER);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS / 2; p++)
+        probe(other, (uint16_t)(6000 + p));
+    for (uint32_t i = 0; i < 200000; i++)
+        probe(NET_IPV4(100, 64, 0, 0) + i, 7);     /* (100.64/10: not the scanner's) */
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(fwguard_refuses(SCANNER));
+    /* The half-done scan was not pushed out: the rest of it blocks. */
+    for (uint16_t p = FWGUARD_SCAN_PORTS / 2; p < FWGUARD_SCAN_PORTS; p++)
+        probe(other, (uint16_t)(6000 + p));
+    KCHECK(fwguard_blocked(other, NULL, NULL));
+}
+
+/* A set's every entry blocked: a ninth source is not tracked, nobody is
+ * pushed out. Then a source pushed out keeps its past blocks. */
+static void set_checks(struct ktest_context *ktest_ctx)
+{
+    const unsigned set = fwguard_test_set_of(SCANNER);
+    uint32_t next = NET_IPV4(198, 18, 0, 1);       /* 198.18/15: benchmarking */
+    /* The scanner blocked once, its block run out. */
+    block_by_scan(SCANNER);
+    clock_step(block_length(SCANNER));
+    KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+    /* Eight others of its set scan and are blocked: the eighth needs the
+     * scanner's entry (the one not blocked) - its past block goes to its
+     * bucket. */
+    uint32_t mates[FWGUARD_WAYS];
+    for (int i = 0; i < FWGUARD_WAYS; i++) {
+        mates[i] = in_set(set, &next);
+        block_by_scan(mates[i]);
+        KCHECK(fwguard_blocked(mates[i], NULL, NULL));
+    }
+    /* A ninth of the set: no room, not tracked, the eight stay blocked. */
+    struct net_guard_status before, after;
+    fwguard_get_status(&before);
+    uint32_t ninth = in_set(set, &next);
+    block_by_scan(ninth);
+    KCHECK(!fwguard_blocked(ninth, NULL, NULL));
+    fwguard_get_status(&after);
+    KCHECK(after.untracked >= before.untracked + FWGUARD_SCAN_PORTS);
+    for (int i = 0; i < FWGUARD_WAYS; i++)
+        KCHECK(fwguard_blocked(mates[i], NULL, NULL));
+    /* Their blocks run out; the scanner comes back: its second block is
+     * twice the first, though its entry was given up meanwhile. */
+    clock_step(FWGUARD_BLOCK_FIRST_MS);
+    block_by_scan(SCANNER);
+    KCHECK_EQ(block_length(SCANNER), 2ull * FWGUARD_BLOCK_FIRST_MS);
+}
+
+KTEST(fwguard_table_under_a_spoofed_flood_keeps_real_scanners_blocked)
+{
+    begin();
+    flood_checks(ktest_ctx);
+    fwguard_test_reset();
+    set_checks(ktest_ctx);
+    end();
+}
+
+/* ----------------------------------------------------------- the buckets -- */
+
+static void bucket_checks(struct ktest_context *ktest_ctx)
+{
+    /* TCP: a burst of FWGUARD_TCP_BURST new connections at once, then one
+     * per 1000 / FWGUARD_TCP_PER_S ms. */
+    for (uint32_t i = 0; i < FWGUARD_TCP_BURST; i++)
+        KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
+    KCHECK(fwguard_tcp(CLIENT, 80, 0x02, true));               /* over: dropped */
+    clock_step(1000 / FWGUARD_TCP_PER_S);
+    KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
+    KCHECK(fwguard_tcp(CLIENT, 80, 0x02, true));
+    /* Segments that are not a new connection never take a token. */
+    for (int i = 0; i < 100; i++) {
+        KCHECK(!fwguard_tcp(CLIENT, 80, 0x10, true));          /* an ACK  */
+        KCHECK(!fwguard_tcp(CLIENT, 80, 0x04, false));         /* a reset */
+    }
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+    /* A second at the rate: all pass, nothing blocked. */
+    clock_step(5000);
+    for (uint32_t i = 0; i < FWGUARD_TCP_PER_S * 10; i++) {
+        KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
+        clock_step(1000 / FWGUARD_TCP_PER_S);
+    }
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+    /* Flooding on: once a burst's worth was dropped before the bucket
+     * filled again, a block for a flood. */
+    uint32_t dropped = 0;
+    for (uint32_t i = 0; i < 1000 && !fwguard_blocked(CLIENT, NULL, NULL); i++)
+        dropped += fwguard_tcp(CLIENT, 80, 0x02, true);
+    uint32_t reason = 0;
+    KCHECK(fwguard_blocked(CLIENT, NULL, &reason));
+    KCHECK_EQ(reason, NET_GUARD_FLOOD);
+    KCHECK_EQ(dropped, FWGUARD_TCP_BURST);
+    KCHECK_EQ(block_length(CLIENT), FWGUARD_BLOCK_FIRST_MS);
+
+    /* UDP has its own bucket, larger. */
+    const uint32_t udp = NET_IPV4(203, 0, 113, 30);
+    for (uint32_t i = 0; i < FWGUARD_UDP_BURST; i++)
+        KCHECK(!fwguard_udp(udp, ME, 53, true));
+    KCHECK(fwguard_udp(udp, ME, 53, true));
+    clock_step(1000);
+    for (uint32_t i = 0; i < FWGUARD_UDP_PER_S; i++)
+        KCHECK(!fwguard_udp(udp, ME, 53, true));
+    KCHECK(!fwguard_blocked(udp, NULL, NULL));
+    /* Broadcasts are neither limited nor probes. */
+    for (uint32_t i = 0; i < 5000; i++)
+        KCHECK(!fwguard_udp(udp, IPV4_BROADCAST, (uint16_t)(i % 3000 + 1), i & 1));
+    KCHECK(!fwguard_blocked(udp, NULL, NULL));
+
+    /* Loopback and our own addresses: never, whatever they do. */
+    block_by_scan(INET_LOOPBACK);
+    for (uint32_t i = 0; i < 3 * FWGUARD_TCP_BURST; i++)
+        fwguard_tcp(INET_LOOPBACK, 80, 0x02, true);
+    KCHECK(!fwguard_blocked(INET_LOOPBACK, NULL, NULL));
+    for (size_t i = 0; i < netdev_count(); i++) {
+        uint32_t mine = netdev_at(i)->ip.address;
+        if (mine == 0)
+            continue;
+        block_by_scan(mine);
+        KCHECK(!fwguard_blocked(mine, NULL, NULL));
+    }
+}
+
+KTEST(fwguard_token_buckets_on_the_test_clock)
+{
+    begin();
+    bucket_checks(ktest_ctx);
+    end();
+}
+
+/* The gateway (from DHCP, 10.0.2.2 on QEMU): never limited, blocked when
+ * it scans (fwguard.h, WHO IS NEVER BLOCKED). */
+static void gateway_checks(struct ktest_context *ktest_ctx, uint32_t gateway)
+{
+    for (uint32_t i = 0; i < 20 * FWGUARD_TCP_BURST; i++)
+        KCHECK(!fwguard_tcp(gateway, 80, 0x02, true));
+    for (uint32_t i = 0; i < 3 * FWGUARD_UDP_BURST; i++)
+        KCHECK(!fwguard_udp(gateway, ME, 53, true));
+    KCHECK(!fwguard_blocked(gateway, NULL, NULL));
+    block_by_scan(gateway);
+    uint32_t reason = 0;
+    KCHECK(fwguard_blocked(gateway, NULL, &reason));
+    KCHECK_EQ(reason, NET_GUARD_SCAN);
+}
+
+KTEST_WITH_NETK(fwguard_never_limits_the_gateway_but_blocks_it_when_it_scans)
+{
+    struct netdev *dev = NULL;
+    for (size_t i = 0; i < netdev_count() && dev == NULL; i++)
+        if (strcmp(netdev_at(i)->driver, "e1000") == 0)
+            dev = netdev_at(i);
+    if (dev == NULL) {
+        kprintf("      (skipped - no e1000 network card in this machine)\n");
+        return;
+    }
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0 && dev->ip.gateway != 0, 15000));
+    begin();
+    gateway_checks(ktest_ctx, dev->ip.gateway);
+    end();
+}
+
+/* -------------------------------------------------- the whole path -- */
+
+static int tap_seen;                            /* SYN-ACKs to 198.51.100.x */
+
+static void count_tap(const uint8_t *ip, size_t length)
+{
+    if (length >= 40 && ip[9] == IP_PROTO_TCP && (ip[20 + 13] & 0x12) == 0x12)
+        __atomic_fetch_add(&tap_seen, 1, __ATOMIC_RELAXED);
+}
+
+static void inject_udp(uint32_t from, uint16_t port)
+{
+    uint8_t p[20 + UDP_HEADER + 4];
+    memset(p, 0, sizeof p);
+    p[0] = 0x45;
+    put_be16(p + 2, sizeof p);
+    p[8] = 64;
+    p[9] = IP_PROTO_UDP;
+    put_be32(p + 12, from);
+    put_be32(p + 16, ME);
+    put_be16(p + 10, net_checksum(p, 20));
+    put_be16(p + 20, 40000);
+    put_be16(p + 22, port);
+    put_be16(p + 24, UDP_HEADER + 4);           /* checksum 0: none */
+    memcpy(p + 28, "ping", 4);
+    ip_input_packet(p, sizeof p);
+}
+
+static void inject_syn(uint32_t from, uint16_t source_port, uint16_t port)
+{
+    uint8_t p[40];
+    memset(p, 0, sizeof p);
+    p[0] = 0x45;
+    put_be16(p + 2, sizeof p);
+    p[8] = 64;
+    p[9] = IP_PROTO_TCP;
+    put_be32(p + 12, from);
+    put_be32(p + 16, ME);
+    put_be16(p + 10, net_checksum(p, 20));
+    uint8_t *t = p + 20;
+    put_be16(t, source_port);
+    put_be16(t + 2, port);
+    put_be32(t + 4, 1000);
+    t[12] = 5 << 4;
+    t[13] = 0x02;
+    put_be16(t + 14, 8192);
+    put_be16(t + 16, inet_checksum(from, ME, IP_PROTO_TCP, t, 20));
+    ip_input_packet(p, sizeof p);
+}
+
+static bool blocked_event_after(uint64_t after, const char *address)
+{
+    static struct security_event events[128];
+    size_t n = security_events_copy(events, 128, after);
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_NETWORK_BLOCKED &&
+            strstr(events[i].detail, address) != NULL &&
+            strstr(events[i].detail, "scan") != NULL)
+            return true;
+    return false;
+}
+
+#define OPEN_UDP    7801
+#define OPEN_TCP    7802
+
+static void path_checks(struct ktest_context *ktest_ctx, struct sock *u, struct sock *l)
+{
+    const uint32_t scanner = NET_IPV4(198, 51, 100, 77);
+    const uint32_t client = NET_IPV4(198, 51, 100, 78);
+    uint64_t events = security_events_last();
+    /* A scan of closed UDP ports through udp.c (nobody there, no rule). */
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        inject_udp(scanner, (uint16_t)(9100 + p));
+    KCHECK(fwguard_blocked(scanner, NULL, NULL));
+    /* Its datagram to the open port: dropped; the client's: delivered. */
+    char b[8];
+    uint32_t from;
+    uint16_t from_port;
+    inject_udp(scanner, OPEN_UDP);
+    KCHECK_EQ(sock_recvfrom(u, b, sizeof b, &from, &from_port), -EAGAIN);
+    inject_udp(client, OPEN_UDP);
+    KCHECK_EQ(sock_recvfrom(u, b, sizeof b, &from, &from_port), 4);
+    KCHECK_EQ(from, client);
+    /* Its SYN to the listener: nothing comes back; the client's: SYN-ACK. */
+    __atomic_store_n(&tap_seen, 0, __ATOMIC_RELAXED);
+    inject_syn(scanner, 41000, OPEN_TCP);
+    thread_sleep_ms(20);
+    KCHECK_EQ(__atomic_load_n(&tap_seen, __ATOMIC_RELAXED), 0);
+    inject_syn(client, 41001, OPEN_TCP);
+    KCHECK(WAIT_UNTIL(__atomic_load_n(&tap_seen, __ATOMIC_RELAXED) == 1, 2000));
+    KCHECK_EQ(l->tcp.half_open_count, 1u);
+    /* The record reaches the security log from the inet thread. */
+    KCHECK(WAIT_UNTIL(blocked_event_after(events, "198.51.100.77"), 2000));
+    KCHECK_EQ(fwguard_test_audit_queued(), 0u);
+    /* A TCP scan through tcp.c, from yet another source. */
+    const uint32_t tcp_scanner = NET_IPV4(198, 51, 100, 79);
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        inject_syn(tcp_scanner, 42000, (uint16_t)(9300 + p));
+    KCHECK(fwguard_blocked(tcp_scanner, NULL, NULL));
+}
+
+KTEST(fwguard_drops_a_blocked_source_on_the_udp_and_tcp_paths)
+{
+    begin();
+    firewall_allow_temporary(FIREWALL_UDP, OPEN_UDP, OPEN_UDP);
+    firewall_allow_temporary(FIREWALL_TCP, OPEN_TCP, OPEN_TCP);
+    ip_set_test_tap(count_tap, 1500);
+    struct sock *u = NULL, *l = NULL;
+    bool ready = sock_create(SOCKET_DATAGRAM, &u) == 0 && sock_create(SOCKET_STREAM, &l) == 0;
+    if (ready) {
+        sock_setopt(u, SOCKET_OPT_NONBLOCK, 1);
+        sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+        ready = sock_bind(u, 0, OPEN_UDP) == 0 && sock_bind(l, 0, OPEN_TCP) == 0 &&
+                sock_listen(l, 4) == 0;
+    }
+    KCHECK(ready);
+    if (ready)
+        path_checks(ktest_ctx, u, l);
+    if (l != NULL)
+        sock_close(l);                          /* (resets the half-open one) */
+    if (u != NULL)
+        sock_close(u);
+    ip_set_test_tap(NULL, 0);
+    thread_sleep_ms(5);
+    firewall_remove_temporary(FIREWALL_UDP, OPEN_UDP, OPEN_UDP);
+    firewall_remove_temporary(FIREWALL_TCP, OPEN_TCP, OPEN_TCP);
+    end();
+}
+
+/* ------------------------------------------- audit, list, lifting -- */
+
+/* Block records since `after` naming `address` (a prefix of the text);
+ * *more: one of them said some were not written. */
+static size_t blocked_events(uint64_t after, const char *address, bool *more)
+{
+    static struct security_event events[128];
+    size_t n = security_events_copy(events, 128, after), found = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (events[i].kind != SECURITY_EVENT_NETWORK_BLOCKED ||
+            strstr(events[i].detail, address) == NULL)
+            continue;
+        found++;
+        if (more != NULL && strstr(events[i].detail, "unrecorded") != NULL)
+            *more = true;
+    }
+    return found;
+}
+
+static void audit_checks(struct ktest_context *ktest_ctx)
+{
+    /* Fifteen scanners in a minute: ten records, the rest counted - and
+     * the next record, a minute later, says how many were not written. */
+    uint64_t events = security_events_last();
+    for (uint32_t i = 0; i < 15; i++)
+        block_by_scan(NET_IPV4(203, 0, 113, 100) + i);
+    struct net_guard_status st;
+    fwguard_get_status(&st);
+    KCHECK_EQ(st.blocks_started, 15u);
+    KCHECK_EQ(st.scans, 15u);
+    KCHECK_EQ(st.blocked_now, 15u);
+    KCHECK_EQ(st.audit_suppressed, (uint64_t)(15 - FWGUARD_AUDIT_PER_MINUTE));
+    /* (The inet thread may be writing them already: it was kicked.) */
+    fwguard_flush_audit();
+    KCHECK(WAIT_UNTIL(fwguard_test_audit_queued() == 0, 2000));
+    KCHECK_EQ(blocked_events(events, "203.0.113.1", NULL), (size_t)FWGUARD_AUDIT_PER_MINUTE);
+
+    /* The list: newest first, with the time left. The next minute's first
+     * record says how many were not written. */
+    uint64_t step = 60000 - clock_now % 60000;
+    clock_step(step);
+    events = security_events_last();
+    block_by_scan(NET_IPV4(203, 0, 113, 200));
+    struct net_guard_entry list[20];
+    KCHECK_EQ(fwguard_list(list, 20), 16);
+    KCHECK_EQ(list[0].address, NET_IPV4(203, 0, 113, 200));
+    KCHECK_EQ(list[1].left_ms, FWGUARD_BLOCK_FIRST_MS - step);
+    KCHECK_EQ(fwguard_list(list, 2), 16);       /* only 2 written, 16 there */
+    fwguard_flush_audit();
+    KCHECK(WAIT_UNTIL(fwguard_test_audit_queued() == 0, 2000));
+    bool told = false;
+    KCHECK_EQ(blocked_events(events, "203.0.113.200", &told), 1u);
+    KCHECK(told);
+
+    /* Lifting: root's, through the system call; the kernel's directly. */
+    struct cred old = cred_set_current(CRED_USER);
+    int64_t as_user = fwguard_syscall(NET_GUARD_UNBLOCK, NET_IPV4(203, 0, 113, 200), 0);
+    cred_set_current(old);
+    KCHECK_EQ(as_user, -EPERM);
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_UNBLOCK, NET_IPV4(203, 0, 113, 200), 0), 0);
+    KCHECK(!fwguard_blocked(NET_IPV4(203, 0, 113, 200), NULL, NULL));
+    KCHECK_EQ(fwguard_unblock(NET_IPV4(203, 0, 113, 200)), -ENOENT);
+    /* Lifted means its repeats are forgotten too: a first block again. */
+    block_by_scan(NET_IPV4(203, 0, 113, 200));
+    KCHECK_EQ(block_length(NET_IPV4(203, 0, 113, 200)), FWGUARD_BLOCK_FIRST_MS);
+    KCHECK_EQ(fwguard_unblock(0), 0);
+    KCHECK_EQ(fwguard_list(list, 20), 0);
+    KCHECK(!fwguard_refuses(NET_IPV4(203, 0, 113, 100)));
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_UNBLOCK, 1ull << 32, 0), -EINVAL);
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_STATUS, 0, 8), -EINVAL);
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_LIST + 3, 0, 0), -EINVAL);
+}
+
+KTEST(fwguard_audit_records_are_rate_limited_and_blocks_can_be_listed_and_lifted)
+{
+    begin();
+    audit_checks(ktest_ctx);
+    fwguard_flush_audit();
+    end();
+}
+
+/* ------------------------------------- kept across off and a restart -- */
+
+KTEST_WITH_NETK(fwguard_blocks_outlive_the_network_switch_and_a_netk_restart)
+{
+    begin();
+    block_by_scan(SCANNER);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK_EQ(netaccess_set_off(true), 0);
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    struct process *netk = net_service_process();
+    KCHECK(netk != NULL);
+    if (netk != NULL) {
+        KCHECK_EQ(process_kill(netk), 0);
+        process_put(netk);
+        KCHECK(WAIT_UNTIL(!net_service_attached(), 2000));
+        KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+        KCHECK_EQ(net_service_test_begin(), 0);
+        KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    }
+    end();
+}
+
+/* ------------------------------------------------- each app's use -- */
+
+static void tap_drop(const uint8_t *ip, size_t length)
+{
+    (void)ip;
+    (void)length;
+}
+
+static const struct net_app_usage *usage_of(const struct net_app_usage *list, size_t n,
+                                            const char *app)
+{
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(list[i].app, app) == 0)
+            return &list[i];
+    return NULL;
+}
+
+static void app_checks(struct ktest_context *ktest_ctx, struct sock *a, struct sock *b,
+                       struct sock *c)
+{
+    /* Two sockets of the same app ("ktapp"), one of another: counted by
+     * app, the network and loopback apart. */
+    netlog_test_tag(a, "ktapp");
+    netlog_test_tag(b, "ktapp");
+    netlog_test_tag(c, "ktother");
+    KCHECK_EQ(sock_sendto(a, "12345", 5, TEST_NET_B, 9), 5);
+    KCHECK_EQ(sock_sendto(b, "123", 3, TEST_NET_B, 9), 3);
+    KCHECK_EQ(sock_bind(c, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_sendto(a, "xy", 2, INET_LOOPBACK, c->local_port), 2);
+    char buf[8];
+    uint32_t from;
+    uint16_t port;
+    sock_setopt(c, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    KCHECK_EQ(sock_recvfrom(c, buf, sizeof buf, &from, &port), 2);
+    struct net_app_usage list[NETLOG_APPS + 2];
+    size_t n = netlog_app_usage(list, NETLOG_APPS + 2);
+    const struct net_app_usage *u = usage_of(list, n, "ktapp");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->bytes_out, 8u);
+    KCHECK_EQ(u->local_out, 2u);
+    KCHECK_EQ(u->bytes_in, 0u);
+    KCHECK_EQ(u->flags, 0u);
+    const struct net_app_usage *o = usage_of(list, n, "ktother");
+    KCHECK(o != NULL);
+    KCHECK_EQ(o->local_in, 2u);
+    KCHECK_EQ(o->bytes_in + o->bytes_out + o->local_out, 0u);
+
+    /* The cap: checked before each send; the kernel's own sockets are
+     * never capped. Below 4096, or a nonsense name: refused. */
+    netlog_test_clock(T0);
+    KCHECK_EQ(netlog_app_cap("ktapp", 100), -EINVAL);
+    KCHECK_EQ(netlog_app_cap("bad/name", 10000), -EINVAL);
+    KCHECK_EQ(netlog_app_cap("", 10000), -EINVAL);
+    KCHECK_EQ(netlog_app_cap("never-seen", 0), -ENOENT);
+    KCHECK_EQ(netlog_app_cap("ktapp", NET_APP_CAP_MIN), 0);
+    KCHECK_EQ(netlog_may_send(a, TEST_NET_B), 0);
+    static char big[1400];
+    uint64_t sent = 0;
+    while (sent < NET_APP_CAP_MIN) {
+        KCHECK_EQ(sock_sendto(a, big, sizeof big, TEST_NET_B, 9), (long)sizeof big);
+        sent += sizeof big;
+    }
+    uint64_t events = security_events_last();
+    KCHECK_EQ(netlog_may_send(a, TEST_NET_B), -EDQUOT);
+    KCHECK_EQ(netlog_may_send(b, TEST_NET_B), -EDQUOT);        /* the app, not the socket */
+    KCHECK_EQ(netlog_may_send(a, INET_LOOPBACK), 0);           /* loopback: never */
+    KCHECK_EQ(netlog_may_send(c, TEST_NET_B), 0);              /* another app */
+    KCHECK_EQ(security_events_last() - events, 1u);            /* once an hour */
+    n = netlog_app_usage(list, NETLOG_APPS + 2);
+    u = usage_of(list, n, "ktapp");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->flags, NET_APP_CAPPED | NET_APP_OVER_CAP);
+    KCHECK_EQ(u->cap_bytes, NET_APP_CAP_MIN);
+    KCHECK_EQ(u->hour_used, sent);
+    KCHECK_EQ(u->hour_left_ms, NET_APP_HOUR_MS);
+    KCHECK_EQ(u->sends_refused, 2u);
+    /* Receiving goes on (never dropped), and is counted. */
+    netlog_count_in(a, 100, TEST_NET_B);
+    /* The hour starts over: allowed again. */
+    netlog_test_clock(T0 + NET_APP_HOUR_MS);
+    KCHECK_EQ(netlog_may_send(a, TEST_NET_B), 0);
+    n = netlog_app_usage(list, NETLOG_APPS + 2);
+    u = usage_of(list, n, "ktapp");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->hour_used, 0u);
+    KCHECK_EQ(u->bytes_in, 100u);
+    KCHECK_EQ(u->flags, NET_APP_CAPPED);
+    /* Taken away. */
+    KCHECK_EQ(netlog_app_cap("ktapp", 0), 0);
+    n = netlog_app_usage(list, NETLOG_APPS + 2);
+    u = usage_of(list, n, "ktapp");
+    KCHECK(u != NULL);
+    KCHECK_EQ(u->flags, 0u);
+    /* The system's programs have an entry of their own, by its name. */
+    KCHECK_EQ(netlog_app_cap(NET_APP_SYSTEM_NAME, 1000000), 0);
+    KCHECK_EQ(netlog_app_cap(NET_APP_SYSTEM_NAME, 0), 0);
+}
+
+KTEST(app_bytes_are_counted_per_app_and_the_cap_stops_sends)
+{
+    netlog_test_apps_reset();
+    ip_set_test_tap(tap_drop, 1500);
+    struct sock *a = NULL, *b = NULL, *c = NULL;
+    bool ready = sock_create(SOCKET_DATAGRAM, &a) == 0 &&
+                 sock_create(SOCKET_DATAGRAM, &b) == 0 &&
+                 sock_create(SOCKET_DATAGRAM, &c) == 0;
+    KCHECK(ready);
+    if (ready)
+        app_checks(ktest_ctx, a, b, c);
+    if (a != NULL)
+        sock_close(a);
+    if (b != NULL)
+        sock_close(b);
+    if (c != NULL)
+        sock_close(c);
+    ip_set_test_tap(NULL, 0);
+    netlog_test_clock(0);
+    netlog_test_apps_reset();
+}

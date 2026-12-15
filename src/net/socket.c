@@ -772,6 +772,7 @@ static long send_tcp(struct sock *s, const uint8_t *data, size_t size)
         c->sbuf_len += n;
         done += n;
         s->bytes_sent += n;
+        netlog_count_out(s, n, s->remote_address);      /* G7b: per app (netlog.h) */
         tcp_output(s);
     }
     return done > 0 ? (long)done : err;
@@ -1157,6 +1158,8 @@ static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t a
     int64_t result = 0;
     do {
         size_t n = size - done < chunk ? (size_t)(size - done) : chunk;
+        if ((result = netlog_may_send(s, address)) < 0)    /* G7b: its app's cap (netlog.h) */
+            break;
         if (copy_from_user(bounce, (const void *)(data + done), n) < 0) {
             result = -EFAULT;
             break;

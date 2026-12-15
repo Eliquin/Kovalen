@@ -72,6 +72,7 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/sha256.h"
@@ -899,6 +900,7 @@ static bool ooo_take(struct sock *s)
             uint32_t grow = r->end - c->rcv_nxt;
             c->rbuf_len += grow;
             s->bytes_received += grow;
+            netlog_count_in(s, grow, s->remote_address);    /* G7b: per app (netlog.h) */
             c->rcv_nxt = r->end;
             filled = true;
         }
@@ -975,6 +977,7 @@ static bool receive_data(struct sock *s, const struct segment *seg)
             c->rcv_nxt += length;
             c->rbuf_len += length;
             s->bytes_received += length;
+            netlog_count_in(s, length, s->remote_address);  /* G7b: per app (netlog.h) */
             bool filled = ooo_take(s);
             if (filled || ++c->delack_segments >= 2)
                 c->ack_now = true;
@@ -1143,8 +1146,19 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
     /* THE FIREWALL (firewall.h): a segment of an existing connection
      * passes; one for a listener, or for nobody, only to an allowed port.
      * The rest is dropped without a word - not even a reset. */
-    if ((s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) && from_network &&
-        !firewall_allows(FIREWALL_TCP, source, seg.destination_port)) {
+    bool fresh = (s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) && from_network;
+    /* G7b: the scan and flood guard (fwguard.h), on this path only - a
+     * blocked source first (before the rules), then probes and new SYNs. */
+    if (fresh && fwguard_refuses(source)) {
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;
+    }
+    bool allowed = !fresh || firewall_allows(FIREWALL_TCP, source, seg.destination_port);
+    if (fresh && fwguard_tcp(source, seg.destination_port, seg.flags, allowed && s != NULL)) {
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;
+    }
+    if (!allowed) {
         if (s != NULL && (seg.flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN)
             s->firewall_drops++;                /* SOCKET_OPT_FIREWALL_DROPS */
         spin_unlock_irqrestore(&inet_lock, flags);

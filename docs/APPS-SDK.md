@@ -178,6 +178,16 @@ from the folder the hash rule has just checked
 
 The check is made once per socket, when it is made: the answer cannot
 change while the program runs, so nothing is checked per packet.
+
+**What an app uses is counted, and root may cap it** (G7b;
+`src/net/netlog.h`): every byte an app's programs send and receive is
+counted for the app - all its processes together, and programs it starts
+from `/bin` too - and shown by `net apps`. Root may cap an app at so many
+bytes an hour to and from other machines (`net cap APP SIZE`). Over the
+cap the app's sends fail with `-EDQUOT` ("over its quota") until the hour
+starts over: a program should report it and wait, not retry in a loop.
+What it receives is never dropped, and talking to this machine itself
+(127.0.0.1) is never capped.
 Programs in `/bin` are the system's and keep the network. An older
 Kovalen's installer does not know the line and refuses the package
 ("an unknown key"); install it on this version or later.

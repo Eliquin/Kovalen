@@ -179,6 +179,11 @@ enum security_event_kind {
     SECURITY_EVENT_ACCOUNT,             /* an account created or deleted   */
     SECURITY_EVENT_NETWORK_REFUSED,     /* an app saying `network = no` asked
                                          * for a socket (net/netaccess.h)  */
+    SECURITY_EVENT_NETWORK_BLOCKED,     /* the guard blocked a scanning or
+                                         * flooding source, or root lifted
+                                         * a block (net/fwguard.h)         */
+    SECURITY_EVENT_NETWORK_CAPPED,      /* an app reached its network cap,
+                                         * or root set one (net/netlog.h)  */
 };
 
 struct security_event {
