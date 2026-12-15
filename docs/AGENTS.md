@@ -142,11 +142,14 @@ are saved with the firewall's rules (`agent NAME` in firewall.conf).
 Taking a grant back (`agents revoke`, a timed grant ending, `agents
 remove`) is **final at once for every new operation**: the next check no
 longer finds the grant. Then the kernel **closes** what the agent's
-programs hold that the remaining grants no longer cover: open files
-beneath the folder (judged by where they are now; a file whose place
-can't be told any more is closed), and sockets to destinations no grant
-or rule allows (`close_uncovered`). The program's next use of the handle
-gets `-EBADF`. Each closing is a record.
+programs hold that the grant taken back covered and the remaining grants
+don't: open files beneath the folder (judged by where they are now; a
+file whose place can't be told any more is closed; one open for writing
+needs a write grant left), and sockets to destinations no grant or rule
+allows any more (`close_uncovered`). A handle the taken grant never
+covered - a file the person handed the agent, its output redirected to a
+file - stays: that was the person's choice. The program's next use of a
+closed handle gets `-EBADF`. Each closing is a record.
 
 Honest limits: an operation already inside the kernel on that handle
 finishes; a socket closed this way ends with a normal close (data already
