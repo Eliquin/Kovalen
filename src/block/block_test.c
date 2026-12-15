@@ -165,6 +165,28 @@ KTEST(block_names_are_unique_and_read_only_is_enforced)
     KCHECK(!block_exists("ktram1"));
 }
 
+/* A disk written through the cache but never registered (a format that
+ * failed) is freed with nothing of it left in the cache: its blocks would
+ * point into freed memory, and a new disk at the same address would get
+ * their data. */
+KTEST(block_unregistered_disk_leaves_no_block_behind)
+{
+    struct block_device *dev = ramdisk_create("ktnoreg", 64);
+    KCHECK(dev != NULL);
+    if (dev == NULL)
+        return;
+    uint8_t sector[SECTOR_SIZE];
+    memset(sector, 0x5a, sizeof sector);
+    KCHECK_EQ(block_write(dev, 0, 1, sector), 0);       /* dirty, cached */
+    KCHECK_EQ(block_write(dev, 16, 1, sector), 0);
+    uint8_t back[SECTOR_SIZE];
+    KCHECK_EQ(block_read(dev, 40, 1, back), 0);          /* clean, cached */
+    KCHECK(block_cache_blocks_of(dev) >= 3);
+    ramdisk_destroy(dev);
+    /* (Only compared with the blocks' disk pointers: never followed.) */
+    KCHECK_EQ(block_cache_blocks_of(dev), 0);
+}
+
 /* Write far more than the cache holds, so dirty blocks must be written
  * back to make room, then check every byte. */
 KTEST(block_cache_survives_eviction)

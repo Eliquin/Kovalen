@@ -39,7 +39,10 @@
  *      write_cluster (with trylock) and block_write_own_table.
  *   3. a staging buffer's mutex (CLUSTERED I/O): only ever TRIED.
  *   4. devices_lock: the device list, references, users, claims. Taken
- *      with no block mutex held, except by block_sync's flush list.
+ *      with no block mutex held, except by block_sync's flush list and
+ *      by a stacked disk's writeback (an upper block's mutex held, then
+ *      crypt_write -> direct_write_allowed -> block_own_space). Nothing
+ *      waits for a block mutex while holding it, so this cannot loop.
  *   5. cache_lock (a mutex): the LRU and failed lists, the disks' dirty
  *      lists, a block joining or leaving the hash table, every block's
  *      dirty / failed / write_failures, the counters below it, a disk's
@@ -607,6 +610,9 @@ static bool quarantine_locked(struct cache_block *b)
     bool first = hold_read_only_locked(disk, FAILED_REASON);
     /* What bounds the quarantine: nothing new is dirtied on this disk. */
     KASSERT(disk->read_only && disk->write_failed);
+    /* Failed blocks are outside the hard cap's count: a thread waiting at
+     * the cap may go on now (room_lock nests inside cache_lock). */
+    room_made();
     return first;
 }
 
@@ -1420,6 +1426,8 @@ uint64_t block_cache_set_limit(uint64_t max)
     return old;
 }
 
+static void forget_locked(struct cache_block *b);
+
 size_t block_cache_drop_clean(void)
 {
     size_t freed = 0;
@@ -1429,7 +1437,7 @@ size_t block_cache_drop_clean(void)
         if (b->dirty || !unhash_if_unused_locked(b))
             continue;
         list_remove(&b->lru_node);
-        free_block(b);
+        forget_locked(b);               /* no plain text left in free memory */
         freed++;
     }
     mutex_unlock(&cache_lock);
@@ -1515,6 +1523,35 @@ static void discard_disk_blocks(struct block_device *disk)
     if (lost > 0)
         klog_fail("%s: removed with %lu sectors (%lu KiB) that could not be written - that "
                   "data is lost", disk->name, lost, lost / 2);
+}
+
+/* A disk that was never registered (made, written through the cache,
+ * then given up - a format that failed) is about to be freed: nothing
+ * else will ever throw its blocks out, and they point at it. See
+ * block.h. */
+void block_cache_forget_disk(struct block_device *dev)
+{
+    sched_assert_may_block();
+    struct block_device *disk = disk_of(dev);
+    if (!__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return;                         /* never went through the cache */
+    discard_disk_blocks(disk);
+}
+
+size_t block_cache_blocks_of(const struct block_device *disk)
+{
+    size_t count = 0;
+    mutex_lock(&cache_lock);
+    list_for_each(node, &lru) {
+        if (list_entry(node, struct cache_block, lru_node)->disk == disk)
+            count++;
+    }
+    list_for_each(node, &failed_blocks) {
+        if (list_entry(node, struct cache_block, dirty_node)->disk == disk)
+            count++;
+    }
+    mutex_unlock(&cache_lock);
+    return count;
 }
 
 /* ------------------------------------------- retrying, discarding (G5) -- */
@@ -2127,6 +2164,12 @@ int block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
     }
     if (n == last - first + 1) {
         err = driver_write(disk, lba, count, buffer);
+        /* The disk changed (or may have, in part): a read-ahead that read
+         * these sectors before must not cache its copy once our blocks are
+         * thrown out (read_cluster), as for direct writes. */
+        mutex_lock(&cache_lock);
+        __atomic_store_n(&disk->cache_written, disk->cache_written + 1, __ATOMIC_RELEASE);
+        mutex_unlock(&cache_lock);
         if (err < 0)
             err = err == -EROFS ? -EROFS : -EIO;
         else if (disk->ops->flush != NULL && disk->ops->flush(disk) < 0)

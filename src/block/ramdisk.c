@@ -132,6 +132,10 @@ void ramdisk_destroy(struct block_device *dev)
     if (dev->node.next != NULL && !dev->unregistered)
         panic("ramdisk_destroy: %s is still registered - block_unregister failed or was "
               "not called", dev->name);
+    /* Never registered but written through the cache (made and
+     * formatted, then given up): its cached blocks point at it. */
+    if (dev->node.next == NULL)
+        block_cache_forget_disk(dev);
     for (size_t i = 0; i < r->page_count; i++)
         if (r->pages[i] != PHYS_NULL)
             pmm_free_page(r->pages[i]);

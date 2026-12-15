@@ -1817,7 +1817,7 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   read-ahead now checks the disk's writeback count (direct writes count
   too). Also fixed: a block's mutex was unlocked after its user was
   dropped (use-after-free); wrap-around checks on sector math;
-  ramdisk_destroy refuses a registered disk. K376, K377 and K379 done.
+  ramdisk_destroy refuses a registered disk and throws out the cached blocks of one never registered (block_cache_forget_disk). From the review: block_write_own_table counts as a write for read-ahead, a quarantine wakes threads at the hard cap, dropped clean blocks are wiped. K376, K377 and K379 done; K388 left.
   G5 part 2, `src/fs` (outside review agreed with the owner, 14-15
   December 2026; merged into wip/g5-block). Benchmarks first: suites
   `fs` (create, rename, unlink, write+fsync, stat, 64 MiB sequential
@@ -2201,6 +2201,7 @@ confirming.
 | K385 | FAT32 delete writes a barrier between removing the entry and freeing its clusters; deferring the frees to the next sync would remove the barrier's cost | G5 power-cut harness | later |
 | K386 | exFAT fsck refuses to repair a volume with an entry set it doesn't understand (wrong SecondaryCount, missing name entry) and writes nothing; Windows chkdsk deletes such a set. Owner to decide | G5 FAT/exFAT pass | owner |
 | K387 | `rgroup_cpu_cap_holds_the_group_to_its_share` allows 30% +-2 points; under host load (QEMU, agents building) it measured 32.3% once | G5 combined run | G6 or a debt pass |
+| K388 | Overlapping writers on one 4 KiB block, one past the cache (block_write_direct) and one through it, can leave the other sectors of the direct write at their older contents: the cached writer read the block before the direct write landed, and the late pass skips dirty blocks. Not reachable today (only crypt uses the direct path, for whole blocks it owns); fix by merging per-sector or refusing a direct write over a dirty block | G5 round 2 review | later |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

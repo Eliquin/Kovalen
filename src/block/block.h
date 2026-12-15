@@ -476,6 +476,17 @@ uint64_t block_cache_set_limit(uint64_t max);
  * before and after disk work: the cache otherwise keeps what it read. */
 size_t block_cache_drop_clean(void);
 
+/* Throw out every cached block of a disk that was never registered and
+ * is about to be freed by its driver (a disk made and formatted, then
+ * given up). Its dirty blocks are dropped unwritten: the disk itself is
+ * going away. block_unregister does this for a registered disk. May
+ * sleep (waits for a writeback in flight). */
+void block_cache_forget_disk(struct block_device *dev);
+/* How many cached blocks (failed ones included) belong to the whole disk
+ * `disk` - for tests and diagnostics. `disk` is only compared, never
+ * followed, so it may be a disk already freed. */
+size_t block_cache_blocks_of(const struct block_device *disk);
+
 /* Ramdisks (ramdisk.c): memory pages are only taken when written. */
 struct block_device *ramdisk_create(const char *name, uint64_t sectors);
 void ramdisk_destroy(struct block_device *dev);   /* after block_unregister */
