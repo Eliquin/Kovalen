@@ -518,8 +518,10 @@ static int make_partition(const struct plan *p, uint64_t sectors, char *device_o
      * /disk); the disk manager makes a partition only on a disk with
      * nothing mounted. In the FREE state nothing lies after the boot
      * partitions, so all that is unmounted here is a boot partition,
-     * which only ever is read. */
-    r->flags = DISK_REQ_UNMOUNT_FIRST;
+     * which only ever is read - and UNMOUNT_BOOT_ONLY makes the disk
+     * manager hold to that: anything else mounted refuses the job before
+     * anything is unmounted (keepfiles_test.c). */
+    r->flags = DISK_REQ_UNMOUNT_FIRST | DISK_REQ_UNMOUNT_BOOT_ONLY;
     strlcpy(r->disk, p->disk->name, sizeof r->disk);
     r->start = p->free_start;
     r->sectors = sectors;

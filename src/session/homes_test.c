@@ -13,6 +13,7 @@
 #include "proc/accounts.h"
 #include "session/homes.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
 #include "block/block.h"
@@ -425,4 +426,40 @@ KTEST(a_closed_folder_closes_everything_under_it)
     KCHECK_EQ(vfs_unlink("/tmp/kttr/inner/f"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/kttr/inner"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/kttr"), 0);
+}
+
+/* ------------------------------------------- /config not shown (G8) -- */
+
+/*
+ * A session whose Settings can't be shown as /config (here: "Settings" is
+ * a file in the home, so it can't be made a folder): /config is an empty
+ * read-only folder - settings are refused, never saved somewhere else -
+ * and homes_config_missing() says so (LOGIN_INFO's LOGIN_FLAG_NO_SETTINGS,
+ * which the desktop shows as a notification). The next session that can
+ * show its Settings has them again.
+ */
+KTEST(config_not_shown_is_read_only_and_said)
+{
+    char home[FILE_PATH_MAX];
+    tree_delete(HOME_PATH "/ktcfg", NULL);
+    KCHECK_EQ(vfs_mkdir(HOME_PATH "/ktcfg"), 0);
+    KCHECK_EQ(put(HOME_PATH "/ktcfg/" HOME_SETTINGS, "not a folder"), 0);
+    KCHECK_EQ(homes_session_begin("ktcfg", UID_USER, home), 0);   /* logging in works */
+    KCHECK_STR_EQ(home, HOME_PATH "/ktcfg");
+    bool missing = homes_config_missing();
+    int written = put(CONFIG_PATH "/ktcfg-test", "x");
+    int made = vfs_mkdir(CONFIG_PATH "/ktcfg-dir");
+    char text[64];
+    int listed = list(CONFIG_PATH, text, sizeof text);
+    /* The tests' own session again (as the other tests that log in do). */
+    homes_session_begin("root", UID_ROOT, home);
+    KCHECK(missing);
+    KCHECK_EQ(written, -EROFS);
+    KCHECK_EQ(made, -EROFS);
+    KCHECK_EQ(listed, 0);
+    KCHECK_STR_EQ(text, "");
+    KCHECK(!homes_config_missing());
+    KCHECK_EQ(put(CONFIG_PATH "/ktcfg-test", "x"), 0);
+    KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktcfg-test"), 0);
+    KCHECK_EQ(tree_delete(HOME_PATH "/ktcfg", NULL), 0);
 }

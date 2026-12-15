@@ -93,11 +93,17 @@ static int join(char *out, const char *a, const char *b)
 }
 
 /* Delete `path` and everything in it, never following a link (a link is
- * removed as itself; fs/tree.h). As the kernel. */
+ * removed as itself; fs/tree.h). As the kernel. A failure is logged here
+ * for every caller - most are clean-ups whose leftovers the next start's
+ * recover() takes away - and returned. */
 static int delete_tree(const char *path)
 {
     struct tree_delete how = { APPS_DEPTH_MAX + 2, NULL, NULL, false };
-    return tree_delete(path, &how);
+    int err = tree_delete(path, &how);
+    if (err < 0 && err != -ENOENT)
+        klog_warn("Apps: %s could not be deleted completely (%s); what is left goes at the "
+                  "next start", path, error_name(err));
+    return err;
 }
 
 static bool exists(const char *path)
@@ -1295,14 +1301,26 @@ int apps_commit(const char *name, const char *staging, const char *program)
         return -EINVAL;
     char staged_name[APPS_NAME_MAX + 1], gen[APPS_GEN_DIGITS + 1];
     mutex_lock(&apps_mutex);
-    if (apps_fs == NULL || !store_is_ours()) {
+    struct filesystem *fs = apps_fs;
+    if (fs == NULL || !store_is_ours()) {
         mutex_unlock(&apps_mutex);
         return -ENODEV;
     }
-    cache_drop(name);                   /* an update: hashed again */
     struct cred saved = cred_begin_system_work();
     /* (Only a folder apps_begin made for this NAME is ever deleted.) */
     bool staged = staging_ok(staging, staged_name, gen) && strcmp(staged_name, name) == 0;
+    mutex_unlock(&apps_mutex);
+    /*
+     * The hash - the whole app read, every file made root's, synced - runs
+     * WITHOUT the lock (G8 item 7, measured with session.tree: a 16 MiB
+     * install held it 283 ms on QEMU, and an app may be 512 MiB; every
+     * app starting meanwhile waited for it in apps_check_image). The
+     * staging folder is root's alone (0700, made by apps_begin for this
+     * NAME), so only the installer writes there; and whatever changes in
+     * it after the hash makes the program fail its check when it starts
+     * (the list holds this hash). A commit or abort of the same folder
+     * meanwhile is seen below: it is no longer staged, and this one fails.
+     */
     int err = staged ? 0 : -EINVAL;
     uint8_t digest[64];
     bool has_program = false;
@@ -1317,6 +1335,19 @@ int apps_commit(const char *name, const char *staging, const char *program)
     }
     if (err == 0)
         err = vfs_sync_path(staging);
+    mutex_lock(&apps_mutex);
+    /* Still the same place for apps, still staged for this NAME? */
+    if (apps_fs != fs || !store_is_ours()) {
+        err = err == 0 ? -ENODEV : err;
+        staged = false;                 /* (not this place's to delete now) */
+    } else if (staged) {
+        char again[APPS_NAME_MAX + 1], gen_again[APPS_GEN_DIGITS + 1];
+        staged = staging_ok(staging, again, gen_again) && strcmp(again, name) == 0 &&
+                 strcmp(gen_again, gen) == 0;
+        if (!staged && err == 0)
+            err = -EINVAL;              /* committed or aborted meanwhile */
+    }
+    cache_drop(name);                   /* an update: hashed again */
     struct app_entry *next = err == 0 ? kmalloc(sizeof table) : NULL;
     size_t count = table_count;
     if (err == 0 && next == NULL)
