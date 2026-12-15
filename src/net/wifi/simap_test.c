@@ -30,6 +30,7 @@
 #include "net/netk_ktest.h"
 #include "net/service.h"
 #include "net/wifi/wifi.h"
+#include "net/wifi/simap.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
 #include "net/wifi/wpa_crypto.h"
@@ -106,6 +107,10 @@ static struct sim {
     uint8_t (*flood)[1600];
     size_t flood_length, flood_count, flood_next, flood_per_poll;
     unsigned junk_per_poll;
+    /* The benchmarks (simap.h): protected data from the station is only
+     * counted, not decrypted - the AP's work is not the station's. */
+    bool bench_tx_count_only;
+    unsigned bench_tx_seen;
     uint16_t sequence;
     uint64_t next_beacon_ms, scan_done_at;
     bool scanning;
@@ -655,6 +660,10 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
         uint8_t plain[1600];
         const uint8_t *body = f + h;
         size_t body_length = length - h;
+        if ((f[1] & WLAN_FC1_PROTECTED) && sim.bench_tx_count_only) {
+            __atomic_fetch_add(&sim.bench_tx_seen, 1, __ATOMIC_RELEASE);
+            return 0;
+        }
         if (f[1] & WLAN_FC1_PROTECTED) {
             uint64_t pn;
             if (!sim.keys_ready || length < h + 16 ||
@@ -681,7 +690,8 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
 
 static void sim_flood(struct wifi_hw *hw)
 {
-    for (size_t n = 0; n < sim.flood_per_poll && sim.flood_next < sim.flood_count; n++)
+    size_t count = __atomic_load_n(&sim.flood_count, __ATOMIC_ACQUIRE);
+    for (size_t n = 0; n < sim.flood_per_poll && sim.flood_next < count; n++)
         wifi_hw_rx(hw, sim.flood[sim.flood_next++], sim.flood_length, -40, ap_channel[0]);
     if (sim.junk_per_poll > 0) {
         uint8_t f[WLAN_HDR_LEN + 8 + 64];
@@ -1626,4 +1636,161 @@ KTEST_WITH_NETK(wifi_sim_ap_load_keeps_rounds_short_and_beacons_in)
     vfs_unlink(SIM_STORE);
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);
+}
+
+/* ------------------------------------------------- for the benchmarks -- */
+
+/* simap.h. One benchmark at a time, on a kernel thread; the state below
+ * is the benchmark's own. */
+static struct {
+    struct cred old_cred;
+    bool begun;
+    uint8_t (*pool)[1600];              /* prepared frames from the AP     */
+    size_t pool_count, pool_length, pool_next;
+    uint8_t *eth;                       /* one frame to send, reused       */
+} bench;
+
+#define BENCH_WAIT_NS   1000000000ull   /* a batch that takes longer: failed */
+#define ETHERTYPE_BENCH 0x88B5          /* "local experimental": nobody reads it */
+
+int simap_bench_begin(void)
+{
+    if (wifi_present())
+        return -EBUSY;
+    bench.old_cred = cred_set_current(CRED_ROOT);
+    bench.begun = true;
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    if (!sim_attach(false))
+        return -ENODEV;
+    if (!WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000) ||
+        !connect_by_name(ap_ssid[0], SIM_PASSPHRASE, false) ||
+        !WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000))
+        return -ETIMEDOUT;
+    int index = wifi_netdev_index();
+    if (index < 0)
+        return -ENODEV;
+    struct netdev *dev = netdev_at((size_t)index);
+    if (!WAIT_UNTIL(dev->link_up && dev->ip.address == SIM_CLIENT, 10000))
+        return -ETIMEDOUT;
+    return 0;
+}
+
+int simap_bench_rx_prepare(size_t count, size_t payload)
+{
+    if (count == 0 || payload < 8 || payload > 1500 || !sim.keys_ready)
+        return -EINVAL;
+    kfree(bench.pool);
+    bench.pool = kcalloc(count, sizeof *bench.pool);
+    if (bench.pool == NULL)
+        return -ENOMEM;
+    uint8_t *plain = kmalloc(1600);
+    if (plain == NULL) {
+        kfree(bench.pool);
+        bench.pool = NULL;
+        return -ENOMEM;
+    }
+    static const uint8_t snap[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00,
+                                     ETHERTYPE_BENCH >> 8, ETHERTYPE_BENCH & 0xFF };
+    memcpy(plain, snap, 8);
+    for (size_t i = 8; i < payload + 8; i++)
+        plain[i] = (uint8_t)i;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t *f = bench.pool[i];
+        header(f, WLAN_DATA, WLAN_FC1_FROM_DS | WLAN_FC1_PROTECTED, sim.sta_mac, ap_bssid[0],
+               router_mac);
+        ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, WLAN_HDR_LEN, plain, payload + 8,
+                     f + WLAN_HDR_LEN);
+    }
+    kfree(plain);
+    bench.pool_count = count;
+    bench.pool_length = WLAN_HDR_LEN + payload + 8 + CCMP_HDR_LEN + CCMP_MIC_LEN;
+    bench.pool_next = 0;
+    /* The flood mechanism of the load test hands them over. */
+    sim.flood = bench.pool;
+    sim.flood_length = bench.pool_length;
+    sim.flood_next = 0;
+    __atomic_store_n(&sim.flood_count, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+uint64_t simap_bench_rx_batch(size_t n)
+{
+    if (bench.pool == NULL || n == 0 || bench.pool_next + n > bench.pool_count)
+        return 0;
+    struct netdev *dev = netdev_at((size_t)wifi_netdev_index());
+    uint64_t target = __atomic_load_n(&dev->rx_packets, __ATOMIC_ACQUIRE) + n;
+    sim.flood_per_poll = n;
+    uint64_t start = timer_uptime_ns();
+    bench.pool_next += n;
+    __atomic_store_n(&sim.flood_count, bench.pool_next, __ATOMIC_RELEASE);
+    wifi_hw_kick(&sim.hw);
+    while (__atomic_load_n(&dev->rx_packets, __ATOMIC_ACQUIRE) < target) {
+        if (timer_uptime_ns() - start > BENCH_WAIT_NS)
+            return 0;
+        thread_yield();
+    }
+    return timer_uptime_ns() - start;
+}
+
+uint64_t simap_bench_tx_batch(size_t n, size_t length)
+{
+    if (n == 0 || length < ETH_HEADER || length > ETH_FRAME_MAX)
+        return 0;
+    if (bench.eth == NULL && (bench.eth = kmalloc(ETH_FRAME_MAX)) == NULL)
+        return 0;
+    int index = wifi_netdev_index();
+    if (index < 0)
+        return 0;
+    struct netdev *dev = netdev_at((size_t)index);
+    memcpy(bench.eth, router_mac, 6);
+    memcpy(bench.eth + 6, dev->mac, 6);
+    put_be16(bench.eth + 12, ETHERTYPE_BENCH);
+    for (size_t i = ETH_HEADER; i < length; i++)
+        bench.eth[i] = (uint8_t)i;
+    sim.bench_tx_count_only = true;
+    unsigned target = __atomic_load_n(&sim.bench_tx_seen, __ATOMIC_ACQUIRE) + (unsigned)n;
+    uint64_t start = timer_uptime_ns();
+    for (size_t sent = 0; sent < n;) {
+        int err = netdev_transmit(dev, bench.eth, length);
+        if (err == 0) {
+            sent++;
+        } else if (err != -EAGAIN || timer_uptime_ns() - start > BENCH_WAIT_NS) {
+            sim.bench_tx_count_only = false;
+            return 0;                   /* (-EAGAIN: the ring is full for now) */
+        } else {
+            thread_yield();
+        }
+    }
+    while (__atomic_load_n(&sim.bench_tx_seen, __ATOMIC_ACQUIRE) < target) {
+        if (timer_uptime_ns() - start > BENCH_WAIT_NS) {
+            sim.bench_tx_count_only = false;
+            return 0;
+        }
+        thread_yield();
+    }
+    sim.bench_tx_count_only = false;
+    return timer_uptime_ns() - start;
+}
+
+void simap_bench_end(void)
+{
+    if (!bench.begun)
+        return;
+    if (wifi_present()) {               /* (only ours: begin checked) */
+        (void)wifi_disconnect();
+        WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+        wifi_detach(&sim.hw);
+    }
+    sim.flood = NULL;
+    sim.flood_count = sim.flood_next = sim.flood_per_poll = 0;
+    kfree(bench.pool);
+    kfree(bench.eth);
+    bench.pool = NULL;
+    bench.eth = NULL;
+    bench.pool_count = bench.pool_next = 0;
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(bench.old_cred);
+    bench.begun = false;
 }
