@@ -1,14 +1,19 @@
 # Kovalen
 
-A small 64-bit operating system, written in C (plus a little assembly)
-**for learning**. Every file is heavily commented to explain not just *what*
-the code does, but *why*.
+A 64-bit operating system written from scratch in C (plus a little
+assembly), built to become a full operating system for the future: a home
+where **people and AI work together as partners** - secure, robust,
+resilient and fast, with AI in mind from the start rather than added
+later ([docs/AI.md](docs/AI.md), section 3.1). The name comes from the
+covalent bond: two partners share, neither owns the other. Every file is
+commented to explain not just *what* the code does, but *why*.
 
 It runs in virtual machines (QEMU, VMware) and on one real laptop, a Lenovo
 Legion 5 15IMH6: started from a USB stick with Secure Boot on, it shows a
 desktop, joins Wi-Fi on the Intel AX201, plays sound, sets the screen's
-brightness and reads (never writes) the Windows disk. It does not try to
-support every PC - only enough to understand all of it.
+brightness and reads (never writes) the Windows disk. Hardware support
+grows deliberately, one well-tested driver at a time, starting from that
+laptop.
 
 > **Status: in development (v0.3, December 2026).** Each build is named
 > after its place in the history (*Helium-633*, for example, is the 633rd

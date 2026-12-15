@@ -44,7 +44,7 @@ These are what "production quality" means for this project:
    kernel in QEMU (`make test`). A stage is done only when all tests pass.
 5. **Warnings are errors.** The code compiles with `-Wall -Wextra -Werror`.
 6. **Explained.** Every file starts with what it does and why; tricky lines
-   get comments. It is a learning OS first.
+   get comments, so people and AI agents alike can read and trust it.
 
 7. **Professional quality only** (the owner's standard, December 2026):
    crash-resilient, secure by default, measured and fast. Nothing is
@@ -53,7 +53,8 @@ These are what "production quality" means for this project:
 
 Honest limits: Kovalen targets x86_64 (up to 64 CPU cores, each with its
 own run queue), tested in QEMU and on the owner's Lenovo Legion 5. It
-started as a learning OS and is becoming a full one. "Robust" means
+started as a learning OS; it is now built to become a full operating
+system, a home for people and AI working together (docs/AI.md 3.1). "Robust" means
 correct and defensive on that hardware, not certified for every machine.
 
 ---

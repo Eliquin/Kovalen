@@ -7,7 +7,10 @@ the owner and where the project stands. The project's own record is
 
 ## The project
 
-Kovalen is an x86-64 operating system written from scratch: its own kernel,
+Kovalen is not a learning project any more (owner, 15 December 2026): it
+is meant to become a full operating system for the future, built for a
+partnership between people and AI. It is an x86-64 operating system
+written from scratch: its own kernel,
 services (initk, securityk, sessionk, netk, accountk, diskk), desktop and
 apps, Secure Boot signed release sticks. The target machine is the owner's
 **Lenovo Legion 5 15IMH6** (Secure Boot on). Apps built outside this repo
