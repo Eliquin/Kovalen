@@ -226,16 +226,30 @@ static int write_atomic_locked(const char *path, const void *data, size_t size)
     return err < 0 ? err : synced;
 }
 
+/* Old copy `n` of log `path`: 1 is PATH.old, n > 1 PATH.old.N (abi/
+ * security.h, APPEND; securityk does the same). */
+static bool old_copy(const char *path, unsigned n, char *out)
+{
+    size_t len = n == 1 ? (size_t)ksnprintf(out, FILE_PATH_MAX, "%s.old", path)
+                        : (size_t)ksnprintf(out, FILE_PATH_MAX, "%s.old.%u", path, n);
+    return len < FILE_PATH_MAX;
+}
+
 /* writer_mutex held, as root: add `data` to the end of `path`, after
- * moving a file that has grown too big to path.old. */
+ * rotating a file that has grown too big: SECURITY_LOG_KEEP old copies,
+ * each step one rename (a power cut loses no line). */
 static int append_locked(const char *path, const void *data, size_t size)
 {
     struct file_info info;
     if (vfs_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE) {
-        char old[FILE_PATH_MAX];
-        if ((size_t)ksnprintf(old, sizeof old, "%s.old", path) < sizeof old) {
-            vfs_unlink(old);
-            vfs_rename(path, old);
+        char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+        if (old_copy(path, SECURITY_LOG_KEEP, to)) {
+            vfs_unlink(to);
+            for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--)
+                if (old_copy(path, n - 1, from) && old_copy(path, n, to))
+                    vfs_rename(from, to);       /* -ENOENT: not that many yet */
+            if (old_copy(path, 1, to))
+                vfs_rename(path, to);
         }
     }
     struct vfs_file *file;

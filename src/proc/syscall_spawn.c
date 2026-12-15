@@ -21,11 +21,34 @@ int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
     return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL, NULL, NULL);
 }
 
+static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
+                          const struct spawn_std *std, const char *cwd_in,
+                          const struct cred *cred, unsigned flags,
+                          const struct spawn_env *env, struct rgroup *group, uint32_t agent,
+                          struct process **held);
+
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd_in,
                              const struct cred *cred, unsigned flags,
                              const struct spawn_env *env, struct rgroup *group,
                              struct process **held)
+{
+    return spawn_core(program, argv, argc, std, cwd_in, cred, flags, env, group, AGENT_INHERIT,
+                      held);
+}
+
+int64_t spawn_from_user_agent(uint64_t program, uint64_t argv, uint64_t argc, const char *cwd,
+                              const struct cred *cred, unsigned flags, uint32_t agent,
+                              struct process **held)
+{
+    return spawn_core(program, argv, argc, NULL, cwd, cred, flags, NULL, NULL, agent, held);
+}
+
+static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
+                          const struct spawn_std *std, const char *cwd_in,
+                          const struct cred *cred, unsigned flags,
+                          const struct spawn_env *env, struct rgroup *group, uint32_t agent,
+                          struct process **held)
 {
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
@@ -72,8 +95,8 @@ int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
             strlcpy(cwd, cwd_in, sizeof cwd);
         else
             process_get_cwd(me, cwd);
-        result = process_spawn_grouped(name, pointers, argc, me, cwd, flags, cred, std, env,
-                                       group, &child);
+        result = process_spawn_agent(name, pointers, argc, me, cwd, flags, cred, std, env,
+                                     group, agent, &child);
         if (result == 0) {
             result = child->pid;     /* the reference lives in our child list */
             if (held != NULL)

@@ -212,7 +212,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))

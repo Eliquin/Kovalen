@@ -82,7 +82,7 @@ static struct file_info info_of(const char *path)
 KTEST(cred_check_uses_the_owner_group_or_others_bits)
 {
     struct file_info f = { .type = FILE_TYPE_FILE, .mode = 0640, .uid = 1000, .gid = 100 };
-    struct cred owner = { 1000, 100 }, member = { 2000, 100 }, other = { 2000, 200 };
+    struct cred owner = { 1000, 100, 0 }, member = { 2000, 100, 0 }, other = { 2000, 200, 0 };
     struct cred root = CRED_ROOT;
 
     KCHECK_EQ(cred_check(&owner, &f, ACCESS_READ | ACCESS_WRITE), 0);

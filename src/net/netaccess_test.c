@@ -274,7 +274,7 @@ static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
     KCHECK_EQ(strcmp(tcp->program, "sockettest"), 0);
     KCHECK(tcp->start_ms != 0 && tcp->end_ms == 0);
     /* Another account sees none of it; its own does. */
-    struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS });
+    struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS, 0 });
     long other = netlog_collect(list, max);
     bool leaked = false;
     for (long i = 0; i < other && (size_t)i < max; i++)

@@ -244,8 +244,8 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK(!vault_scan());
     KCHECK_EQ(account_create("ktvalice", "alice pw", &alice), 0);
     KCHECK_EQ(account_create("ktvbob", "bob pw", &bob), 0);
-    as_alice = (struct cred){ alice, alice };
-    as_bob = (struct cred){ bob, bob };
+    as_alice = (struct cred){ alice, alice, 0 };
+    as_bob = (struct cred){ bob, bob, 0 };
     KCHECK_EQ(homes_create("ktvalice", alice), 0);
     KCHECK_EQ(homes_create("ktvbob", bob), 0);
     KCHECK_EQ(put(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"), 0);

@@ -53,7 +53,7 @@ KTEST(accounts_names_are_checked)
 KTEST(accounts_root_has_the_built_in_password)
 {
     accounts_test_mode(true);
-    struct cred c = { 99, 99 };
+    struct cred c = { 99, 99, 0 };
     KCHECK_EQ(account_check_password("root", "toor", &c), 0);
     KCHECK_EQ(c.uid, UID_ROOT);
     KCHECK_EQ(account_check_password("root", "toorx", NULL), -EACCES);
@@ -105,7 +105,7 @@ KTEST(accounts_create_check_change_delete)
 
     /* The calls check who asks, not only the shell: another account
      * makes and deletes nothing, and sets only its own password. */
-    struct cred before_cred = cred_set_current((struct cred){ alice, alice });
+    struct cred before_cred = cred_set_current((struct cred){ alice, alice, 0 });
     KCHECK_EQ(account_create("ktmallory", "x", NULL), -EPERM);
     KCHECK_EQ(account_delete("ktbob"), -EPERM);
     KCHECK_EQ(account_set_password("ktbob", "stolen"), -EPERM);

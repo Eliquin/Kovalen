@@ -274,7 +274,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
             err = 0;                    /* the owner must never be locked out */
         struct account_entry a;
         if (err == 0 && account_by_name(user, &a))
-            who = (struct cred){ a.uid, a.gid };
+            who = (struct cred){ a.uid, a.gid, 0 };
         else if (err == 0)
             err = -ENOENT;
     } else {

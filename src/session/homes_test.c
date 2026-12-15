@@ -112,9 +112,9 @@ static int volume_up(void)
         account_create("ktbob", "b", &bob) < 0 ||
         account_create("ktalexandra", "c", &alexandra) < 0)
         return -EIO;
-    as_alice = (struct cred){ alice, alice };
-    as_bob = (struct cred){ bob, bob };
-    as_alexandra = (struct cred){ alexandra, alexandra };
+    as_alice = (struct cred){ alice, alice, 0 };
+    as_bob = (struct cred){ bob, bob, 0 };
+    as_alexandra = (struct cred){ alexandra, alexandra, 0 };
 
     disk = ramdisk_create("kthome", 40u * 2048);
     if (disk == NULL)

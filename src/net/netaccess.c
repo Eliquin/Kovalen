@@ -31,6 +31,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "security/agents.h"
 
 /* Apps logged as using the network without a `network` line: each once
  * per boot. More distinct apps than this in one boot: the rest are
@@ -114,6 +115,15 @@ static void log_undeclared(const struct process *p)
 
 int netaccess_check(const char *what)
 {
+    /* An AGENT (G8, security/agents.h): no network grant, no socket at
+     * all - not even a loopback one (recorded in its own log). Then, as
+     * for any program, its app's line. */
+    uint32_t agent = agent_current();
+    if (agent != 0) {
+        int refused = agent_net_socket(agent, what);
+        if (refused < 0)
+            return refused;
+    }
     struct process *p = process_current();
     if (p == NULL)
         return 0;                               /* the kernel's own */

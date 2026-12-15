@@ -261,6 +261,7 @@ static void run_named(const char *program, const char *args)
 
 void cmd_firewall(const char *args) { run_named("firewall", args); }
 void cmd_security(const char *args) { run_named("security", args); }
+void cmd_agents(const char *args)   { run_named("agents", args); }
 void cmd_volume(const char *args)   { run_named("volume", args); }
 void cmd_startup(const char *args)  { run_named("startup", args); }
 void cmd_kondensar(const char *args) { run_named("kondensar", args); }

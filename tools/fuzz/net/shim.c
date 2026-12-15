@@ -43,6 +43,7 @@
 #include "net/wifi/wifi_log.h"
 #include "net/firewall.h"
 #include "security/security.h"
+#include "security/agents.h"
 #include "lib/format.h"
 #include "abi/net.h"
 
@@ -209,7 +210,7 @@ int handle_install(struct handle_table *t, struct kobject *o, uint32_t rights)
 
 /* ------------------------------------------------- who, user memory -- */
 
-static struct cred current_cred = { 0, 0 };
+static struct cred current_cred = { 0, 0, 0 };
 struct cred cred_current(void) { return current_cred; }
 struct cred cred_set_current(struct cred c) { struct cred old = current_cred; current_cred = c; return old; }
 bool cred_can_switch(void) { return true; }
@@ -279,7 +280,17 @@ bool netdev_offline(void) { return false; }
  * on, nothing logged. */
 int netaccess_check(const char *what) { (void)what; return 0; }
 bool netaccess_is_off(void) { return false; }
-int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2) { (void)op; (void)a1; (void)a2; return -EINVAL; }
+int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
+{ (void)op; (void)a1; (void)a2; (void)a3; return -EINVAL; }
+/* Agents (security/agents.c, G8): the fuzzer's threads are no agent, so
+ * the firewall's agent path is never taken; these only link. */
+uint32_t agent_current(void) { return 0; }
+bool agent_name_of(uint32_t agent, char out[AGENT_NAME_MAX]) { (void)agent; out[0] = '\0'; return false; }
+bool agent_net_granted(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port)
+{ (void)agent; (void)protocol; (void)destination; (void)port; return false; }
+void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port,
+                       const char *why)
+{ (void)agent; (void)protocol; (void)destination; (void)port; (void)why; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
 void netlog_socket_gone(struct sock *s) { (void)s; }
 void fuzz_receive(const uint8_t *frame, size_t length)

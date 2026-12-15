@@ -28,6 +28,13 @@
 struct cred {
     uint32_t uid;
     uint32_t gid;
+    /* The AGENT the thread acts for (security/agents.h, docs/AGENTS.md;
+     * 0: none). Set only by the kernel when a program is started as an
+     * agent, and inherited by everything it starts: no system call
+     * changes it. Every permission check that sees it non-zero also asks
+     * the agent's grants. An agent never has root's uid. The kernel's own
+     * work (cred_begin_system_work: CRED_ROOT) runs without it. */
+    uint32_t agent;
 };
 
 #define UID_ROOT    0u
@@ -37,8 +44,8 @@ struct cred {
 #define UID_USER    1000u
 #define GID_USERS   1000u
 
-#define CRED_ROOT   ((struct cred){ UID_ROOT, GID_ROOT })
-#define CRED_USER   ((struct cred){ UID_USER, GID_USERS })
+#define CRED_ROOT   ((struct cred){ UID_ROOT, GID_ROOT, 0 })
+#define CRED_USER   ((struct cred){ UID_USER, GID_USERS, 0 })
 
 static inline bool cred_is_root(const struct cred *c)
 {

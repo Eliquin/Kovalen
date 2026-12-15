@@ -954,3 +954,20 @@ volumes stay, a new stick waits, the restarted `diskk` mounts it.
 `servicetest`: an ordinary program gets `-EPERM` from every
 `DISK_SVC_*` operation and from the spawn flag.
 `tests/hw-fault-test.sh` still pulls a stick mounted by `diskk`.
+
+## 16. The security service's logs (G8)
+
+`securityk` appends to more than one log now; the kernel hands it each
+batch with the file's name (`security_logs_pending`, `src/security/
+events.c`), and the kernel's own writer does the same while it is down:
+
+| File in `Kovalen/System` | What | Rotated |
+|---|---|---|
+| `security.log` | the security events (logins, refusals, policy, agents' changes) | at 256 KiB, 4 old copies |
+| `reports.log` | `SECURITY_REPORT`s from programs, kept apart (a budget per account) | the same, on its own |
+| `agent-UID-NAME.log` | one agent's action records (docs/AGENTS.md section 3) | the same, on its own |
+
+Old copies are `NAME.old` (the newest, as before G8), `NAME.old.2`,
+`.old.3`, `.old.4`: each step one rename, so a power cut loses no line.
+One log's flood can't rotate another away.
+

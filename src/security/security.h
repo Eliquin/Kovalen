@@ -19,7 +19,14 @@
  *   events.c    THE SECURITY LOG: failed logins, waits, exec refusals,
  *               policy and password changes, the service's life. Kept in
  *               a bounded ring in memory (SECURITY_EVENTS, root only) and
- *               appended to Kovalen/System/security.log by the service.
+ *               appended to Kovalen/System/security.log by the service;
+ *               programs' reports in a ring and a file of their own
+ *               (reports.log), with a budget per account (G8).
+ *   agents.c    AGENTS (G8, security/agents.h, docs/AGENTS.md): an
+ *               identity separate from accounts that every program started
+ *               as it carries, its grants (folders, network destinations)
+ *               checked by the VFS, the firewall and the system call gate,
+ *               and its action records, in a log file of its own.
  *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityk`, a
  *               program from the boot image that the session starts and
  *               restarts, that nobody - root included - can end, and the
@@ -152,11 +159,32 @@ uint64_t security_events_last(void);
  * Returns the bytes (0: nothing new). */
 size_t security_events_pending_text(char *out, size_t size, uint64_t *last_out);
 void   security_events_written(uint64_t last);
-/* SECURITY_REPORT, rate-limited. 0 or -EAGAIN. */
+/* SECURITY_REPORT: a budget per account and a limit over all (abi/
+ * security.h). 0 or -EAGAIN. */
 int    security_events_report(uint32_t uid, int64_t pid, const char *program,
                               const char *text);
 
-#define SECURITY_LOG_FILE  "security.log"
+#define SECURITY_LOG_FILE      "security.log"
+#define SECURITY_REPORTS_FILE  "reports.log"
+
+/*
+ * The writers of the store's logs (the service, and the kernel's own
+ * writer while it is down) take the next lines of whichever log has some
+ * - security.log, reports.log, an agent's agent-UID-NAME.log - with
+ * security_logs_pending: the bytes (0: nothing waiting), and in *b which
+ * file and how far; once they are on the disk, security_logs_written(b).
+ */
+#define SECURITY_LOG_EVENTS   1u
+#define SECURITY_LOG_REPORTS  2u
+#define SECURITY_LOG_AGENT    3u
+struct security_log_batch {
+    uint32_t source;                    /* SECURITY_LOG_*                  */
+    uint32_t agent;                     /* _AGENT: which                   */
+    uint64_t last;                      /* how far (the source's own mark) */
+    char     name[64];                  /* the file in the store folder    */
+};
+size_t security_logs_pending(char *out, size_t size, struct security_log_batch *b);
+void   security_logs_written(const struct security_log_batch *b);
 
 /* -------------------------------------------------------- service.c -- */
 
@@ -179,7 +207,7 @@ void security_service_ended(struct process *p, int exit_code); /* at exit */
 /* The account it runs as (K142): the store folder is its own, 0700, so it
  * needs nothing of root's. */
 #define SECURITY_SERVICE_UID          ACCOUNT_SVC_UID_SECURITYK
-#define SECURITY_SERVICE_CRED         ((struct cred){ SECURITY_SERVICE_UID, SECURITY_SERVICE_UID })
+#define SECURITY_SERVICE_CRED         ((struct cred){ SECURITY_SERVICE_UID, SECURITY_SERVICE_UID, 0 })
 
 /*
  * THE PROTECTED PROCESS. The kernel marks one process, the security

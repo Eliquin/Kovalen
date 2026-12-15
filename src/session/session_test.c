@@ -88,7 +88,7 @@ static struct run run_manager(bool logged_in, const char *const *desktop, size_t
     console_calls = 0;
     session_test_forget();
     if (logged_in)
-        session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+        session_test_login("ktuser", (struct cred){ UID_USER, UID_USER, 0 });
     session_test_desktop(desktop, desktop_argc);
     session_test_login_program(login, login_argc);
     session_test_console_runner(record_console);

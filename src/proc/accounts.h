@@ -63,7 +63,7 @@ struct process;
 
 #define UID_NOBODY             65534u
 #define GID_NOBODY             65534u
-#define CRED_NOBODY            ((struct cred){ UID_NOBODY, GID_NOBODY })
+#define CRED_NOBODY            ((struct cred){ UID_NOBODY, GID_NOBODY, 0 })
 #define ACCOUNT_FIRST_UID      ACCOUNT_SVC_PEOPLE_FIRST
 #define ACCOUNT_PASSWORD_MAX   128          /* bytes, without the '\0'  */
 #define ACCOUNT_DEFAULT_ROOT_PASSWORD "toor"
