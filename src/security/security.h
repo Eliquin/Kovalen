@@ -19,7 +19,14 @@
  *   events.c    THE SECURITY LOG: failed logins, waits, exec refusals,
  *               policy and password changes, the service's life. Kept in
  *               a bounded ring in memory (SECURITY_EVENTS, root only) and
- *               appended to Kovalen/System/security.log by the service.
+ *               appended to Kovalen/System/security.log by the service;
+ *               programs' reports in a ring and a file of their own
+ *               (reports.log), with a budget per account (G8).
+ *   agents.c    AGENTS (G8, security/agents.h, docs/AGENTS.md): an
+ *               identity separate from accounts that every program started
+ *               as it carries, its grants (folders, network destinations)
+ *               checked by the VFS, the firewall and the system call gate,
+ *               and its action records, in a log file of its own.
  *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityk`, a
  *               program from the boot image that the session starts and
  *               restarts, that nobody - root included - can end, and the
