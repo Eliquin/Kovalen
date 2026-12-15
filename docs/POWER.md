@@ -144,10 +144,10 @@ kit"). The kernel side is `src/drivers/power/`.
 
   A link that supports ASPM but has it off draws more at idle.
 
-  With the boot option `dgpu=off`, every NVIDIA function is left alone:
-  its configuration space is not read, and the row says why. The hook is
-  in `power_devices.c` (`dgpu_left_alone`); when the platform part of G6
-  lands, it asks that code instead of the boot option.
+  The NVIDIA GPU is powered off by default (the boot option `dgpu=on`
+  keeps it): every NVIDIA function is then left alone, its configuration
+  space is not read, and the row says why (`power_devices.c`,
+  `dgpu_left_alone`, asking `dgpu.c`).
 - **The display, Wi-Fi and sound** (`HWINFO_ENERGY`):
   - the backlight's way (the Intel PWM, ACPI, or software), the last level
     set, and for the Intel PWM the live duty, frequency and panel power;
@@ -244,9 +244,10 @@ another run made the same way.
    Run `power report 60 idle-bl50.txt` and `power report 60
    idle-blfloor.txt`. The difference in system power between the three is
    the panel's backlight. The package should not change.
-4. **dGPU off.** Boot with `dgpu=off` once that option lands. Run the
-   same three runs again. The difference in the rest of the platform is
-   the NVIDIA GPU's idle draw.
+4. **dGPU on.** Boot the "NVIDIA graphics on" entry (`dgpu=on`; every
+   other entry powers it off). Run the same three runs again. The
+   difference in the rest of the platform is the NVIDIA GPU's idle draw
+   (on the Legion, 15 December 2026: 23.8 W on, 11.3 W off).
 5. **Wi-Fi off** (Settings → Network, or `wifi off`). Run once at
    backlight 50 %.
 6. **A video.** Play the same clip in the video player for 60 s, at

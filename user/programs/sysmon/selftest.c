@@ -1384,14 +1384,14 @@ static void test_power_kit(void)
     f = &hand.devpower[1];
     f->bus = 1; f->vendor = 0x10DE; f->device = 0x1F95;
     f->status = HWINFO_DEVPOWER_SKIPPED; f->d_state = 0xFF;
-    strlcpy(f->why, "dgpu=off: powered off, not read", sizeof f->why);
+    strlcpy(f->why, "dGPU off: powered off, not read", sizeof f->why);
     f = &hand.devpower[2];
     f->bus = 4; f->d_state = 3; f->pm_flags = HWINFO_PM_CAP;
     n = power_device_rows(&hand, rows, 40);
     CHECK(row_has(rows, n, "PCI functions", "1 awake (D0), 1 asleep (D3)"), "device counts");
     CHECK(row_has(rows, n, "PCIe links", "1 could save power"), "ASPM off counted");
     CHECK(row_has(rows, n, "00:1d.0", "ASPM off (supports L1)"), "the link named");
-    CHECK(row_has(rows, n, "01:00.0", "unavailable \xC2\xB7 dgpu=off"), "the dGPU left alone");
+    CHECK(row_has(rows, n, "01:00.0", "unavailable \xC2\xB7 dGPU off"), "the dGPU left alone");
 
     n = power_app_rows(&hand, rows, 40);
     CHECK(n == 1 && strstr(rows[0].value, "unavailable") != NULL, "no estimate answer: said");

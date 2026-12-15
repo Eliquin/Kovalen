@@ -369,7 +369,9 @@ support every PC - only enough to understand all of it.
   that stops answering stops its devices' DMA instead of letting them
   through untranslated, and a device whose bus mastering is off at boot
   starts blocked
-- **`dgpu=off`** (off by default until checked on the Legion): the NVIDIA
+- **The NVIDIA GPU powered off by default** (`dgpu=on`, the boot menu's
+  "NVIDIA graphics on" entry, keeps it; on the Legion it saved 12 W at
+  idle): the NVIDIA
   GPU's functions are kept from every driver, put in D3hot, and the
   firmware's power resources of its PCI Express root port (`_PR3`)
   switched off - D3cold, as Windows and Linux leave an unused dGPU
@@ -478,9 +480,8 @@ support every PC - only enough to understand all of it.
   interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
   the boot entry "Kovalen (power management off)" writes none and keeps
-  the tick (`idle=halt nohwp nohz=off`). The boot entry "Kovalen
-  (NVIDIA graphics off - power test)" powers the discrete GPU off
-  (`dgpu=off`, with USB disks writable for `power report`). An NVMe SSD that can drop to
+  the tick (`idle=halt nohwp nohz=off`). Every boot entry but
+  "Kovalen (NVIDIA graphics on)" (`dgpu=on`) powers the discrete GPU off. An NVMe SSD that can drop to
   its idle power states by itself (APST) is given a table built from its
   own states: the deepest one it can leave within 100 ms, after 50 times
   that latency idle (`src/drivers/nvme.c`, POWER; boot option

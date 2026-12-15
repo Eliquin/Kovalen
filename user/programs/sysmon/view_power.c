@@ -365,7 +365,7 @@ size_t power_device_rows(const struct snapshot *snap, struct info_row *rows, siz
         }
     }
     if (snap->devpower_flags & HWINFO_DEVPOWER_DGPU_OFF)
-        ROW(rows, n, max, "Discrete GPU", LOOK_TEXT_2, "dgpu=off: powered off, its configuration "
+        ROW(rows, n, max, "Discrete GPU", LOOK_TEXT_2, "powered off (the default; dgpu=on keeps it), its configuration "
             "space is not read");
     else
         ROW(rows, n, max, "Discrete GPU", LOOK_TEXT_2, "its power: the D-state only (no NVIDIA "

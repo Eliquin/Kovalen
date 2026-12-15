@@ -8,8 +8,8 @@
  *       off: _OFF runs once and _STA reads 0; off again: nothing runs;
  *       on: _ON runs and _STA reads 1. A device without _PR3, an unknown
  *       path: refused.
- *   dgpu_without_the_option_touches_nothing
- *       no `dgpu=off` on the test command line: nothing is held off, no
+ *   dgpu_without_an_nvidia_function_touches_nothing
+ *       the test VM has no NVIDIA function (or `dgpu=on`): nothing is held off, no
  *       report.
  * The PCI half (PMCSR to D3hot, the root port's _ADR) needs an NVIDIA GPU:
  * the owner's Legion checks it (PLAN.md G6).
@@ -54,9 +54,14 @@ KTEST(dgpu_port_power_switches_the_pr3_resources_off_and_on)
     KCHECK_EQ(dgpu_port_power("\\_SB.NONE", false), (uint64_t)-ENOENT);
 }
 
-KTEST(dgpu_without_the_option_touches_nothing)
+KTEST(dgpu_without_an_nvidia_function_touches_nothing)
 {
-    if (dgpu_off_requested())
+    /* Off is the default now, so this holds whenever the GPU is not
+     * there (every test VM) or `dgpu=on` was given. */
+    bool nvidia = false;
+    for (size_t i = 0; i < pci_device_count(); i++)
+        nvidia |= pci_device_at(i)->vendor_id == DGPU_VENDOR_NVIDIA;
+    if (nvidia && dgpu_off_requested())
         return;
     for (size_t i = 0; i < pci_device_count(); i++) {
         KCHECK(!pci_held_off(pci_device_at(i)));

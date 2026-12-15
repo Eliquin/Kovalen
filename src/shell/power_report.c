@@ -23,7 +23,7 @@
  *                                   CPU time)
  *
  * So the owner can compare runs: idle with the backlight at 100/50/the
- * floor, dgpu=off or not, Wi-Fi on or off.
+ * floor, dGPU on or off, Wi-Fi on or off.
  *
  * COST OF MEASURING. The recorder itself wakes once a second (a sleep in
  * this shell thread) and reads the meters then: a few MSR reads, no IPI.

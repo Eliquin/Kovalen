@@ -1,7 +1,14 @@
 /*
- * dgpu.h - switching the discrete NVIDIA GPU off (boot option `dgpu=off`,
- * PLAN.md G6 and K381; off by default until the owner checks it on the
- * Legion 5).
+ * dgpu.h - switching the discrete NVIDIA GPU off (PLAN.md G6 and K381).
+ *
+ * DEFAULT
+ * Off on every boot; the boot option `dgpu=on` (the boot menu's "NVIDIA
+ * graphics on" entry) leaves it powered. The owner's Legion 5 measured
+ * 23.8 W idle on battery with the GPU on and 11.3 W with it off (15
+ * December 2026), and Kovalen has no NVIDIA driver, so the GPU only cost
+ * power. When an NVIDIA driver comes, it will need `dgpu=on` or a change
+ * here. Note: on many Legion 5 boards the HDMI port is wired to the NVIDIA
+ * GPU, so an HDMI monitor needs `dgpu=on` (and that driver).
  *
  * WHY
  * The Legion 5 15IMH6 has an NVIDIA GPU beside the Intel one. Kovalen has
@@ -13,7 +20,7 @@
  * Express root port above it (its _PR3) switched off, which cuts the
  * GPU's power rails.
  *
- * WHAT `dgpu=off` DOES
+ * WHAT POWERING IT OFF DOES
  *   - at the PCI scan (pci_init -> dgpu_hold_off): every function of
  *     vendor 0x10DE (NVIDIA) is held off - no Kovalen driver may take it
  *     (pci_enable refuses, pci_find_class skips it; hda.c checks it too,
@@ -30,7 +37,7 @@
  * Anything unexpected stops the sequence where it is, with a log line;
  * what was done stays done (a function in D3hot is harmless).
  *
- * Without the option nothing here touches anything.
+ * With `dgpu=on` nothing here touches anything.
  */
 #ifndef DRIVERS_ACPI_DGPU_H
 #define DRIVERS_ACPI_DGPU_H
@@ -41,7 +48,7 @@
 
 #define DGPU_VENDOR_NVIDIA 0x10DE
 
-/* `dgpu=off` on the command line. */
+/* True unless `dgpu=on` is on the command line. */
 bool dgpu_off_requested(void);
 
 /* pci_init, after the scan: with dgpu=off, hold off every NVIDIA
