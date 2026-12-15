@@ -48,6 +48,11 @@ done"). In practice:
   `-Wall -Wextra -Werror` and ASan/UBSan. `make test` passes, twice for
   layer 0/1 changes. Nothing is "done" on QEMU alone when the hardware
   matters: the owner checks it on the Legion.
+- **Reuse well-made libraries.** Above the OS's own layers, port a
+  maintained library with a fitting licence instead of writing it again
+  (PLAN.md section 7: MIT/BSD/ISC/zlib/Apache, fetched by SHA-256, never
+  GPL in what ships, maintained with advisories for anything security-
+  critical; owner, 15 December 2026).
 - **Security first.** Read PLAN.md section 5 (the threat model). Least
   privilege, W^X, no new kernel attack surface without a reason, and
   permission checks on every system call. Never weaken a gate to make

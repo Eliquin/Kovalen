@@ -2089,6 +2089,23 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   connection), then the work with KTESTs, a fuzzer for the new rule
   syntax and the file, power-cut tests for the saved settings, a
   before/after measurement and a full `make test`.
+- [ ] G7c TLS - Kovalen reaches the encrypted web (owner, 15 December 2026)
+  Today `fetch` refuses every https:// address: there is no TLS, so
+  most of the web, and every online AI service, is out of reach. Port
+  **Mbed TLS** (Apache-2.0; TLS 1.2 and 1.3; maintained by Trusted
+  Firmware, with security advisories; made for systems without an OS:
+  its own memory and entropy hooks) - chosen over BearSSL, which stops
+  at TLS 1.2 and has had no release since 2018 (section 7 rule 6).
+  Fetched at a fixed version, SHA-256 checked, never committed. Entropy
+  from the kernel's READY generator (random_bytes_secure, G4) only.
+  Certificates: a root store shipped on the boot image (hash-checked
+  like every boot file), full chain and host name checks, no way to
+  turn checking off from an app, dates from the RTC with a clear error
+  when the clock is wrong. TLS runs in the program (a user-space
+  library through musl), never in the kernel. `fetch https://`, then a
+  small `kv_tls` API for apps; fuzzers on the record and handshake
+  parsers (Mbed TLS's own plus ours), tests against a local TLS server
+  in QEMU, and the cost measured (handshake time, MB/s).
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
@@ -2718,8 +2735,10 @@ commits in the repository: **`Helium-166`**.
 
 Kovalen writes its own **layers 0-2**: the kernel, the drivers, the
 window system and desktop, the security service. That is the operating
-system, and the part worth learning from. **Above that, reuse is the
-default.** Codecs, picture formats, compression, cryptography, text
+system, the part that makes Kovalen what it is. **Above that, reuse is
+the default** (the owner, again on 15 December 2026: "we don't have to
+reinvent the wheel" - where a well-made library with a fitting licence
+exists, port it). Codecs, picture formats, compression, cryptography, text
 shaping, HTML and CSS, databases and mail protocols took others years
 and are better tested than a fresh rewrite would be. Our apps still own
 their windows and controls, so they look and behave like Kovalen; what
@@ -2746,3 +2765,8 @@ Rules for every reused library:
    What a port needs that the kernel lacks (pipes, files mapped into
    memory, a BSD socket API, `posix_spawn`) becomes a kernel item or a
    debt row first (section 6), not a private workaround.
+6. **Maintained, for anything security-critical.** Cryptography, TLS,
+   parsers of network data: only a library that is actively maintained
+   and publishes security advisories, and Kovalen follows them (a debt
+   row when a fix is out and not yet taken). Small and auditable is
+   preferred over feature-rich.
