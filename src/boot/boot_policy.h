@@ -94,7 +94,7 @@ const char *boot_policy_name(enum boot_policy policy);   /* "development", "rele
  * typed at the boot menu by whoever sits at the laptop, none should turn
  * a protection off. A development kernel takes them as before.
  *
- * The gates nvme=rw and usbdisk=rw are NOT here: they let the owner write
+ * The gates nvme=rw, sata=rw and usbdisk=rw are NOT here: they let the owner write
  * to a disk on purpose, and work the same on both builds.
  */
 extern const char *const boot_policy_weakening[];

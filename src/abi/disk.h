@@ -77,7 +77,7 @@
  * for.
  *
  * SAFETY RULES (fs/diskman.c enforces them; the app only mirrors them)
- *  - A read-only disk (nvme=rw / usbdisk=rw missing, write-protected) is
+ *  - A read-only disk (nvme=rw / sata=rw / usbdisk=rw missing, write-protected) is
  *    never written: -EROFS.
  *  - The partition table is only changed while NOTHING on the disk is
  *    mounted or in use; a partition is only formatted, checked with

@@ -771,17 +771,25 @@ test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-gpt-s
 test: test-secure-screen
 .PHONY: test-secure-screen
 
+# The development stick with SATA disks writable: its first entry with
+# "sata=rw" (G6: SATA disks are read-only without it, like NVMe and USB
+# disks). For the end-to-end tests whose SATA disk is the system disk.
+build/limine-satarw.conf: build/limine.conf
+	@awk '{ print } !done && /^    protocol: limine$$/ { print "    cmdline: sata=rw"; done = 1 }' $< > $@
+build/kovalen-satarw.iso: build/limine-satarw.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-satarw.conf,$@)
+
 # Hardware that fails while Kovalen runs (tests/hw-fault-test.sh, boot
 # hardening item 10): unreadable disks, a disk that dies, pulled devices.
-test-hw-faults: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
-	tests/hw-fault-test.sh
+test-hw-faults: build/kovalen-satarw.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
+	ISO=build/kovalen-satarw.iso tests/hw-fault-test.sh
 test: test-hw-faults
 
 # Foundation 2's exit check (tests/service-kill-test.sh): services killed
 # from a Terminal on the desktop are started again by initk, and the
 # desktop keeps working.
-test-service-kill: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-faults)
-	tests/service-kill-test.sh
+test-service-kill: build/kovalen-satarw.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-faults)
+	ISO=build/kovalen-satarw.iso tests/service-kill-test.sh
 test: test-service-kill
 .PHONY: test-service-kill
 

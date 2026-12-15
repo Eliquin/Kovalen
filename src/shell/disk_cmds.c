@@ -8,7 +8,7 @@
  * as it is at that moment (fs/diskman.c, the rules in abi/disk.h). The
  * checks here are for clear words before anything is asked or started -
  * never the protection. A disk the boot options keep read-only
- * (nvme=rw / usbdisk=rw missing) is refused here with the reason, and
+ * (nvme=rw / sata=rw / usbdisk=rw missing) is refused here with the reason, and
  * would be refused by the kernel anyway.
  *
  * CONFIRMING

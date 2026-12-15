@@ -50,4 +50,48 @@ struct xhci_interrupt_info {
 };
 void xhci_test_interrupt_info(struct xhci_interrupt_info *out);
 
+/*
+ * Pretend hardware (xhci_test.c): a controller whose registers are `size`
+ * bytes of RAM at `regs`, played by a thread of the test, brought up as a
+ * real one is; command and abort time limits `timeout_ms`. NULL if it did
+ * not start. Then one device on port 1, slot 1 (a disk: bulk endpoints at
+ * context indexes 3 and 4; or a boot keyboard: interrupt IN at 3), and
+ * the driver's own recovery code run on it. xhci_test_fake_stop frees
+ * everything, kept pages included (pretend hardware never writes them).
+ */
+#include <stdbool.h>
+struct xhci;
+struct mutex;
+struct xhci_fake_status {
+    bool     device;                    /* the device is still there      */
+    bool     broken;                    /* ...and marked broken           */
+    bool     storage_gone;              /* its disk was told it is gone   */
+    bool     hid_active;                /* its keyboard endpoint is read  */
+    uint32_t hid_pending;               /* report TRBs queued             */
+    bool     failed, gone;              /* the controller                 */
+    uint32_t resets;
+    uint64_t kept_pages;                /* never reused                   */
+};
+struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
+int  xhci_test_fake_device(struct xhci *x, bool keyboard);
+/* Write the device's endpoint `dci` state (1 running, 2 halted, 3
+ * stopped) into its output context, as the controller would. */
+void xhci_test_fake_set_endpoint(struct xhci *x, uint32_t dci, uint32_t state);
+bool xhci_test_fake_recover(struct xhci *x, uint32_t dci);         /* recover_endpoint */
+uint32_t xhci_test_fake_command(struct xhci *x, uint32_t trb_type); /* its code    */
+void xhci_test_fake_hid_event(struct xhci *x, uint32_t code);      /* a report ended */
+void xhci_test_fake_turn(struct xhci *x);       /* one turn of the controller's thread */
+void xhci_test_fake_status(struct xhci *x, struct xhci_fake_status *out);
+struct mutex *xhci_test_fake_lock(struct xhci *x);
+struct hwinfo_usb;
+void xhci_test_fake_describe(struct xhci *x, struct hwinfo_usb *out);
+void xhci_test_fake_stop(struct xhci *x);
+
+/* For the benchmarks (storage_bench.c): SCSI commands sent to USB disks
+ * so far, on every controller; and one No Op command's round trip on the
+ * first controller (*ns: from the ring to its completion event). 0,
+ * -ENODEV (no controller yet) or -EIO (it did not succeed). */
+uint64_t xhci_storage_commands(void);
+int xhci_bench_noop(uint64_t *ns);
+
 #endif

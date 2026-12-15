@@ -40,6 +40,38 @@
  *    for it through the "USB legacy support" capability.
  *  - The controller may want "scratchpad" pages of RAM for itself.
  *  - The 64-byte context format (HCCPARAMS1.CSZ).
+ *
+ * WHEN THINGS GO WRONG (G6)
+ *  - An endpoint that stalled or timed out is stopped or reset and its
+ *    ring moved past the failed transfer (recover_endpoint), and every one
+ *    of those commands must succeed. If one does not, the controller may
+ *    still be working on the old transfer and write its data later - into
+ *    pages we would hand to the next transfer. So the device is BROKEN: no
+ *    command reaches it again, a USB disk on it is reported gone (its
+ *    files are unmounted), and at the next turn of the controller's thread
+ *    it is forgotten with its pages KEPT, never reused (as a slot that
+ *    would not disable; K19 / K67 / NVMe's "dead" rule).
+ *  - A command that gets no completion event within its time limit is
+ *    aborted (CRCR.CA, xHCI 4.6.1.2) after being turned into a No Op in
+ *    the ring - so that a ring restarted at it never runs a command we
+ *    gave up on (Linux's xhci-ring.c does the same with cancelled
+ *    commands). A ring that will not stop means the controller is broken.
+ *  - The controller itself reports its failures in USBSTS: Host System
+ *    Error (HSE: it could not reach memory) and Host Controller Error
+ *    (HCE: an internal error); a status of all ones means it is gone from
+ *    the bus. Every wait looks. A failed controller is RESET by its
+ *    thread: every device forgotten with its pages kept, the controller's
+ *    own rings and arrays kept too (it had their addresses), then set up
+ *    again with new ones as at boot, and its ports scanned: keyboards,
+ *    mice and disks come back by themselves. At most three resets; then,
+ *    or when it is gone, the controller is left alone.
+ *  - A keyboard or mouse report that ends in an error (a STALL, a
+ *    transaction error) gets its endpoint recovered and the next report
+ *    queued again; more than ten errors in a second and the endpoint is
+ *    given up (before G6, the first error stopped it for good).
+ *  - xhci_describe (the System Monitor) reads a copy of the device list
+ *    kept under a spinlock: a disk command holds the controller's lock
+ *    for up to 20 s, and the System Monitor must not wait for it.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -65,6 +97,8 @@
 #include "lib/klog.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "lib/panic.h"
+#include "sync/spinlock.h"
 #include "abi/hwinfo.h"
 
 /* ------------------------------------------------------- registers -- */
@@ -90,8 +124,13 @@
 #define CMD_RESET       (1u << 1)
 #define CMD_INTE        (1u << 2)                       /* interrupter interrupts on */
 #define STS_HALTED      (1u << 0)
+#define STS_HSE         (1u << 2)                       /* host system error          */
 #define STS_EINT        (1u << 3)                       /* "an interrupter fired", RW1C */
 #define STS_NOT_READY   (1u << 11)
+#define STS_HCE         (1u << 12)                      /* host controller error      */
+#define STS_GONE        0xFFFFFFFFu                     /* all ones: not on the bus   */
+#define CRCR_CA         (1u << 2)                       /* command abort              */
+#define CRCR_CRR        (1u << 3)                       /* command ring running       */
 
 /* Interrupter 0, in the runtime registers. */
 #define IR0_IMAN        0x20
@@ -151,9 +190,29 @@ enum {
 
 /* Completion codes (event TRB status bits 24-31). */
 #define CC_SUCCESS      1
+#define CC_TRANSACTION  4
 #define CC_STALL        6
 #define CC_SHORT        13
+#define CC_CONTEXT_STATE 19             /* the endpoint was not in the state
+                                           the command needs              */
+#define CC_RING_STOPPED 24              /* the command ring stopped (abort) */
 #define CC_TIMEOUT      0x100           /* ours: no event came */
+#define CC_BROKEN       0x101           /* ours: device or controller broken,
+                                           nothing was sent                */
+
+/* Endpoint context states (its dword 0, bits 0-2). */
+#define EP_DISABLED     0
+#define EP_RUNNING      1
+#define EP_HALTED       2
+#define EP_STOPPED      3
+#define EP_ERROR        4
+
+/* Time limits (ms). Tests may shorten the first two (xhci_test_fake_*). */
+#define COMMAND_TIMEOUT_MS  2000
+#define ABORT_TIMEOUT_MS    5000        /* xHCI 4.6.1.2: the ring must stop */
+#define CONTROLLER_RESETS_MAX 3
+#define HID_ERRORS_PER_SECOND 10
+#define KEPT_LIST_MAX   256             /* pages we remember keeping       */
 
 #define RING_TRBS       256             /* one page */
 
@@ -162,6 +221,11 @@ struct ring {
     phys_addr_t phys;
     uint32_t enqueue;
     uint32_t cycle;
+    /* TRBs handed over since the controller was last known to have caught
+     * up (ring_settled): never a whole ring's worth, or the newest would
+     * overwrite ones it has not read. Every user here waits for its
+     * transfer (or recovers the ring) before queueing more. */
+    uint32_t pending;
 };
 
 /* --------------------------------------------------- driver state -- */
@@ -172,6 +236,10 @@ struct ring {
 
 struct hid_endpoint {
     bool        active;
+    bool        needs_recovery;         /* a report ended in an error      */
+    uint32_t    error_code;             /* ...this completion code         */
+    uint32_t    errors;                 /* in the current second           */
+    uint64_t    error_window_ms;        /* when that second began          */
     uint8_t     interface;
     uint8_t     address;                /* endpoint number | 0x80 */
     uint8_t     dci;                    /* device context index = number * 2 + 1 (IN) */
@@ -223,6 +291,10 @@ struct usb_device {
     uint8_t    *pages[MSC_PAGES];       /* data, a page per TRB */
     phys_addr_t pages_phys[MSC_PAGES];
     struct usb_storage *storage;
+    /* An endpoint could not be recovered (see WHEN THINGS GO WRONG): no
+     * command goes to the device again; its thread forgets it, keeping
+     * its pages. */
+    bool        broken;
 };
 
 struct xhci {
@@ -257,9 +329,29 @@ struct xhci {
     struct semaphore wake;
     uint64_t wakeups;                   /* the serving thread's loop turns */
     uint64_t interrupts;                /* counted by the handler          */
+    /* Trouble (see WHEN THINGS GO WRONG). */
+    bool     failed;                    /* HSE/HCE, or a ring that won't
+                                           stop: to be reset              */
+    bool     gone;                      /* off the bus, or past its resets:
+                                           its registers are not touched  */
+    uint32_t resets;
+    uint32_t command_timeout_ms, abort_timeout_ms;
+    /* Pages the controller may still write, kept for good: remembered
+     * (up to KEPT_LIST_MAX; the rest only counted) so the tests' pretend
+     * hardware can have them back. */
+    void    *kept[KEPT_LIST_MAX];
+    uint32_t kept_count;
+    uint64_t kept_total;
+    struct usb_storage *test_storage;   /* pretend hardware: its disk's   */
     /* Everything above is used by the controller's thread and, for USB
      * disks, by the threads reading them: one at a time. */
     struct mutex lock;
+    /* What xhci_describe shows: a copy of the device list, made under
+     * `lock` whenever it changes (publish_devices), read under this
+     * spinlock alone. */
+    struct spinlock summary_lock;
+    uint32_t summary_count;
+    struct hwinfo_usb_device summary[MAX_DEVICES];
 };
 
 static struct xhci *first_controller;  /* for the tests */
@@ -338,6 +430,7 @@ static bool ring_init(struct xhci *x, struct ring *r)
     r->trbs = page;
     r->enqueue = 0;
     r->cycle = 1;
+    r->pending = 0;
     volatile struct trb *link = &r->trbs[RING_TRBS - 1];
     link->param = r->phys;
     link->status = 0;
@@ -348,6 +441,12 @@ static bool ring_init(struct xhci *x, struct ring *r)
 /* Put one TRB on a ring; returns its physical address. */
 static phys_addr_t ring_push(struct ring *r, uint64_t param, uint32_t status, uint32_t control)
 {
+    /* Room: the ring holds RING_TRBS - 1 TRBs and a link. Handing over
+     * more than that before the controller caught up would overwrite a
+     * TRB it has not read yet - a driver bug, never the device's doing. */
+    KASSERT(r->trbs != NULL && r->enqueue < RING_TRBS - 1);
+    KASSERT(r->pending < RING_TRBS - 2);
+    r->pending++;
     volatile struct trb *t = &r->trbs[r->enqueue];
     phys_addr_t at = r->phys + (phys_addr_t)r->enqueue * sizeof(struct trb);
     t->param = param;
@@ -370,8 +469,16 @@ static phys_addr_t ring_push(struct ring *r, uint64_t param, uint32_t status, ui
  * never wraps (a wrapped one would need the chain bit on the link). */
 static void ring_reserve(struct ring *r, uint32_t count)
 {
+    KASSERT(count <= RING_TRBS / 2);
     while (r->enqueue + count > RING_TRBS - 1)
         ring_push(r, 0, 0, TRB_TYPE(TRB_NOOP));
+}
+
+/* The controller has read everything on the ring (its transfer or command
+ * completed, or the ring was moved past it). */
+static void ring_settled(struct ring *r)
+{
+    r->pending = 0;
 }
 
 static void ring_free(struct ring *r)
@@ -441,7 +548,9 @@ static void queue_report(struct xhci *x, struct usb_device *d, struct hid_endpoi
     doorbell(x, d->slot, e->dci);
 }
 
-/* An event nobody is waiting for: a report arrived, or a port changed. */
+/* An event nobody is waiting for: a report arrived, or a port changed.
+ * May run inside any wait (wait_event), so it only notes what needs
+ * commands - the controller's thread does those (recover_hid). */
 static void handle_event(struct xhci *x, const struct trb *ev)
 {
     if (TRB_GET_TYPE(ev->control) != TRB_EV_TRANSFER)
@@ -450,21 +559,22 @@ static void handle_event(struct xhci *x, const struct trb *ev)
     uint32_t dci = (ev->control >> 16) & 0x1F;
     uint32_t code = ev->status >> 24;
     struct usb_device *d = device_by_slot(x, slot);
-    if (d == NULL)
+    if (d == NULL || d->broken)
         return;
     for (size_t i = 0; i < d->hid_count; i++) {
         struct hid_endpoint *e = &d->hid[i];
-        if (!e->active || e->dci != dci)
+        if (!e->active || e->dci != dci || e->needs_recovery)
             continue;
+        ring_settled(&e->ring);         /* its one transfer is over */
         if (code == CC_SUCCESS || code == CC_SHORT) {
             uint32_t left = ev->status & 0xFFFFFF;
             uint32_t got = left <= e->max_packet ? e->max_packet - left : 0;
             hid_decode(&e->layout, &e->state, e->buffer, got);
             queue_report(x, d, e);
         } else {
-            klog_warn("USB: device on port %u: reports stopped (error %u)", d->port, code);
-            hid_release_all(&e->state);
-            e->active = false;
+            /* The endpoint is halted now: recovered by the thread. */
+            e->needs_recovery = true;
+            e->error_code = code;
         }
         return;
     }
@@ -478,10 +588,38 @@ static void tick_keyboards(struct xhci *x)
             hid_tick(&x->devices[i].hid[j].state);
 }
 
-/* Wait for one particular event, handling the others meanwhile. */
+/*
+ * Is the controller still well (see WHEN THINGS GO WRONG)? Reads USBSTS:
+ * all ones - gone; HSE or HCE - failed, to be reset by its thread. False
+ * (and logged once) when it is not. Lock held.
+ */
+static bool controller_check(struct xhci *x)
+{
+    if (x->failed || x->gone)
+        return false;
+    uint32_t sts = rd32(x->op, OP_USBSTS);
+    if (sts == STS_GONE) {
+        x->failed = x->gone = true;
+        klog_fail("USB: the controller is gone from the bus (its registers read all ones)");
+        return false;
+    }
+    if (sts & (STS_HSE | STS_HCE)) {
+        x->failed = true;
+        klog_warn("USB: the controller reports a %s; it will be reset",
+                  (sts & STS_HSE) ? "host system error (it could not reach memory)"
+                                  : "host controller error");
+        return false;
+    }
+    return true;
+}
+
+/* Wait for one particular event, handling the others meanwhile. False
+ * after `ms`, or at once when the controller failed. */
 static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dci,
                        uint64_t trb, struct trb *out, uint32_t ms)
 {
+    if (x->failed)
+        return false;
     uint64_t deadline = timer_deadline_ms(ms);
     /* Most transfers finish in microseconds: look again at once for a
      * little while, then once a millisecond (a disk read of 64 KiB would
@@ -507,6 +645,10 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
             cpu_relax();
             continue;
         }
+        /* About to sleep: is the controller still there and well? (Once
+         * per sleep: a register read is a round trip over PCIe.) */
+        if (!controller_check(x))
+            return false;
         tick_keyboards(x);
         /* Without interrupts: look again in 1 ms. With them: when one
          * comes, or after 5 ms (a lost one costs no more). */
@@ -516,14 +658,78 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
 
 /* ------------------------------------------------------- commands -- */
 
-/* Run a command; returns its completion code (CC_TIMEOUT if none). */
+/*
+ * A command got no completion event in time: stop the command ring
+ * (CRCR.CA, xHCI 4.6.1.2). The command is first made a No Op in place -
+ * if the controller never fetched it, the ring restarts AT it with our
+ * next doorbell, and must not run what we gave up on. The controller
+ * then reports the aborted command (Command Aborted) and the ring's stop
+ * (Command Ring Stopped); we wait for that event. A ring that won't stop
+ * (no event, CRCR.CRR still set when the time is up): the controller is
+ * failed (reset by its thread).
+ */
+static void abort_command(struct xhci *x, phys_addr_t at)
+{
+    volatile struct trb *t = &x->cmd.trbs[(at - x->cmd.phys) / sizeof(struct trb)];
+    uint32_t cycle = t->control & TRB_CYCLE;
+    t->param = 0;
+    t->status = 0;
+    barrier();
+    t->control = TRB_TYPE(TRB_NOOP_COMMAND) | cycle;
+    barrier();
+    /* Not running (the doorbell never got through): nothing to stop; the
+     * No Op is what runs at the next doorbell. */
+    if (!(rd32(x->op, OP_CRCR) & CRCR_CRR))
+        return;
+    wr32(x->op, OP_CRCR, CRCR_CA);      /* the pointer is ignored while it runs */
+    wr32(x->op, OP_CRCR + 4, 0);
+    /* The stop is reported by a Command Ring Stopped completion (Linux
+     * waits for the same event); a controller that cleared CRR without
+     * one is believed too, once the time is up. */
+    uint64_t deadline = timer_deadline_ms(x->abort_timeout_ms);
+    for (;;) {
+        struct trb ev;
+        bool stopped = false;
+        while (next_event(x, &ev)) {
+            if (TRB_GET_TYPE(ev.control) == TRB_EV_COMMAND &&
+                (ev.status >> 24) == CC_RING_STOPPED)
+                stopped = true;
+            else
+                handle_event(x, &ev);
+        }
+        if (stopped)
+            break;
+        if (!controller_check(x))
+            return;
+        if (timer_ticks() >= deadline) {
+            if (rd32(x->op, OP_CRCR) & CRCR_CRR) {
+                x->failed = true;
+                klog_warn("USB: the command ring did not stop after a command timed out; "
+                          "the controller will be reset");
+                return;
+            }
+            break;
+        }
+        thread_sleep_ms(1);
+    }
+    ring_settled(&x->cmd);
+}
+
+/* Run a command; returns its completion code (CC_TIMEOUT if none came,
+ * CC_BROKEN if the controller failed before). */
 static uint32_t command(struct xhci *x, uint64_t param, uint32_t control, uint32_t *slot)
 {
+    if (x->failed)
+        return CC_BROKEN;
     phys_addr_t at = ring_push(&x->cmd, param, 0, control);
     doorbell(x, 0, 0);
     struct trb ev;
-    if (!wait_event(x, TRB_EV_COMMAND, 0, 0, at, &ev, 2000))
+    if (!wait_event(x, TRB_EV_COMMAND, 0, 0, at, &ev, x->command_timeout_ms)) {
+        if (!x->failed)
+            abort_command(x, at);
         return CC_TIMEOUT;
+    }
+    ring_settled(&x->cmd);
     if (slot != NULL)
         *slot = ev.control >> 24;
     return ev.status >> 24;
@@ -534,20 +740,66 @@ static volatile uint32_t *in_ctx(struct xhci *x, struct usb_device *d, uint32_t 
     return (volatile uint32_t *)((uint8_t *)d->in_ctx + index * x->ctx_size);
 }
 
-/* After an error (e.g. a STALL), an endpoint is "halted": reset it and
- * move its ring past the failed transfer. After a timeout it is still
- * running, waiting for the device: stop it first. */
-static void recover_endpoint(struct xhci *x, struct usb_device *d, uint32_t dci, struct ring *r)
+/* A device's endpoint could not be brought back: see WHEN THINGS GO WRONG.
+ * A disk on it is told at once (its reads fail from now on). */
+static void device_broken(struct usb_device *d, uint32_t dci, const char *what, uint32_t code)
 {
+    if (!d->broken)
+        klog_warn("USB: device %04x:%04x on port %u: %s of endpoint %u failed (code %u); "
+                  "the device is no longer used", d->vendor, d->product, d->port, what, dci,
+                  code);
+    d->broken = true;
+    if (d->storage != NULL)
+        d->storage->gone = true;
+}
+
+/*
+ * After an error (e.g. a STALL), an endpoint is "halted": reset it and
+ * move its ring past the failed transfer. After a timeout it is still
+ * running, waiting for the device: stop it first. Every command must
+ * succeed; a CONTEXT STATE error means the endpoint changed state under
+ * us (a late completion halted it while we stopped it), so its state is
+ * read again - a few times at most. True when the ring is safe to use
+ * again; false: the device is broken (device_broken).
+ */
+static bool recover_endpoint(struct xhci *x, struct usb_device *d, uint32_t dci, struct ring *r)
+{
+    if (d->broken)
+        return false;
     volatile uint32_t *ep = (volatile uint32_t *)((uint8_t *)d->out_ctx + dci * x->ctx_size);
-    uint32_t state = ep[0] & 7;                 /* 1 running, 2 halted, 3 stopped */
-    if (state == 2)
-        command(x, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
-    else if (state == 1)
-        command(x, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
+    uint32_t target = dci << 16 | (uint32_t)d->slot << 24;
+    uint32_t state = ep[0] & 7;
+    for (int look = 0; look < 4 && state != EP_STOPPED && state != EP_ERROR; look++) {
+        uint32_t code;
+        const char *what;
+        if (state == EP_HALTED) {
+            what = "a reset";
+            code = command(x, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | target, NULL);
+        } else if (state == EP_RUNNING) {
+            what = "a stop";
+            code = command(x, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | target, NULL);
+        } else {
+            device_broken(d, dci, "the recovery (endpoint disabled)", state);
+            return false;
+        }
+        if (code != CC_SUCCESS && code != CC_CONTEXT_STATE) {
+            device_broken(d, dci, what, code);
+            return false;
+        }
+        state = ep[0] & 7;
+    }
+    if (state != EP_STOPPED && state != EP_ERROR) {
+        device_broken(d, dci, "the recovery (the endpoint did not stop)", state);
+        return false;
+    }
     phys_addr_t next = r->phys + (phys_addr_t)r->enqueue * sizeof(struct trb);
-    command(x, next | r->cycle, TRB_TYPE(TRB_SET_DEQUEUE) | dci << 16 | (uint32_t)d->slot << 24,
-            NULL);
+    uint32_t code = command(x, next | r->cycle, TRB_TYPE(TRB_SET_DEQUEUE) | target, NULL);
+    if (code != CC_SUCCESS) {
+        device_broken(d, dci, "moving the ring", code);
+        return false;
+    }
+    ring_settled(r);
+    return true;
 }
 
 /* A control transfer on endpoint 0, data in/out of d->buf. Returns the
@@ -555,6 +807,8 @@ static void recover_endpoint(struct xhci *x, struct usb_device *d, uint32_t dci,
 static uint32_t control(struct xhci *x, struct usb_device *d, uint8_t type, uint8_t request,
                         uint16_t value, uint16_t index, uint16_t length)
 {
+    if (d->broken || x->failed)
+        return CC_BROKEN;
     bool in = (type & 0x80) != 0;
     uint64_t setup = type | (uint64_t)request << 8 | (uint64_t)value << 16 |
                      (uint64_t)index << 32 | (uint64_t)length << 48;
@@ -572,19 +826,21 @@ static uint32_t control(struct xhci *x, struct usb_device *d, uint8_t type, uint
     if (!wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 1000)) {
         /* Not left queued: a late answer would be taken for the next
          * request's, and its data stage would land in d->buf (audit 2). */
-        recover_endpoint(x, d, 1, &d->ep0);
-        while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
-            ;
+        if (recover_endpoint(x, d, 1, &d->ep0))
+            while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
+                ;
         return CC_TIMEOUT;
     }
     uint32_t code = ev.status >> 24;
     if (code == CC_SHORT)
         code = CC_SUCCESS;
     if (code != CC_SUCCESS) {
-        recover_endpoint(x, d, 1, &d->ep0);
         /* The transfer's other TRBs may still report: drain them. */
-        while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
-            ;
+        if (recover_endpoint(x, d, 1, &d->ep0))
+            while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
+                ;
+    } else {
+        ring_settled(&d->ep0);
     }
     return code;
 }
@@ -633,20 +889,42 @@ static bool port_reset(struct xhci *x, uint32_t port)
 
 static uint64_t devices_leaked;         /* slots that wouldn't disable: pages kept */
 
-/* A device whose slot the controller would not disable may still write
- * its rings, buffers and output context: those pages are kept, never
- * reused (as K19/K67 for a controller; audit 2). The rest is let go. */
-static void device_forget_keeping_pages(struct xhci *x, struct usb_device *d)
+/* Remember a page the controller may still write (see xhci.kept). */
+static void keep_page(struct xhci *x, const volatile void *page)
 {
-    for (size_t i = 0; i < d->hid_count; i++)
+    if (page == NULL)
+        return;
+    x->kept_total++;
+    if (x->kept_count < KEPT_LIST_MAX)
+        x->kept[x->kept_count++] = (void *)page;
+}
+
+/* A device whose slot the controller would not disable - or whose
+ * endpoint could not be recovered, or on a controller being reset - may
+ * still write its rings, buffers and output context: those pages are
+ * kept, never reused (as K19/K67 for a controller; audit 2). The rest is
+ * let go. `why` ends the log line. */
+static void device_forget_keeping_pages(struct xhci *x, struct usb_device *d, const char *why)
+{
+    for (size_t i = 0; i < d->hid_count; i++) {
         hid_release_all(&d->hid[i].state);
+        keep_page(x, d->hid[i].ring.trbs);
+        keep_page(x, d->hid[i].buffer);
+    }
+    keep_page(x, d->bulk_in.ring.trbs);
+    keep_page(x, d->bulk_out.ring.trbs);
+    for (size_t i = 0; i < MSC_PAGES; i++)
+        keep_page(x, d->pages[i]);
+    keep_page(x, d->ep0.trbs);
+    keep_page(x, d->buf);
+    keep_page(x, d->in_ctx);
+    keep_page(x, d->out_ctx);
     if (d->storage != NULL) {
         d->storage->d = NULL;
         d->storage->gone = true;
     }
     __atomic_add_fetch(&devices_leaked, 1, __ATOMIC_RELAXED);
-    klog_warn("USB: slot %u did not disable; its memory is kept, never reused", d->slot);
-    (void)x;
+    klog_warn("USB: slot %u %s; its memory is kept, never reused", d->slot, why);
     memset(d, 0, sizeof *d);
 }
 
@@ -834,6 +1112,8 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
     *actual = 0;
     if (count == 0 || count > MSC_PAGES)
         return CC_TIMEOUT;
+    if (d->broken || x->failed)
+        return CC_BROKEN;
     ring_reserve(&e->ring, count);
     uint32_t mps = e->max_packet ? e->max_packet : 512;
     for (uint32_t i = 0; i < count; i++) {
@@ -849,9 +1129,9 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
 
     struct trb ev;
     if (!wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 20000)) {
-        recover_endpoint(x, d, e->dci, &e->ring);
-        while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
-            ;
+        if (recover_endpoint(x, d, e->dci, &e->ring))
+            while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
+                ;
         return CC_TIMEOUT;
     }
     uint32_t code = ev.status >> 24, residual = ev.status & 0xFFFFFF;
@@ -866,10 +1146,11 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
         while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 2))
             ;
     }
-    if (code == CC_SUCCESS || code == CC_SHORT)
+    if (code == CC_SUCCESS || code == CC_SHORT) {
+        ring_settled(&e->ring);
         return CC_SUCCESS;
-    recover_endpoint(x, d, e->dci, &e->ring);
-    if (code == CC_STALL)
+    }
+    if (recover_endpoint(x, d, e->dci, &e->ring) && code == CC_STALL)
         control(x, d, 0x02, 1, 0, e->address, 0);   /* CLEAR_FEATURE(ENDPOINT_HALT) */
     return code;
 }
@@ -895,6 +1176,8 @@ static void reset_recovery(struct xhci *x, struct usb_device *d)
  * "command status wrapper" (CSW) comes IN: passed, failed, or "phase
  * error" (we disagreed about the data).
  */
+static uint64_t storage_commands;       /* SCSI commands sent (atomic)    */
+
 static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length, bool in,
                            void *data, uint32_t length, uint32_t *actual)
 {
@@ -903,9 +1186,10 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
     *actual = 0;
     if (length > MSC_PAGES * PAGE_SIZE || cdb_length > 16)
         return -EIO;
+    __atomic_add_fetch(&storage_commands, 1, __ATOMIC_RELAXED);
     mutex_lock(&x->lock);
     struct usb_device *d = s->d;
-    if (d == NULL) {
+    if (d == NULL || d->broken) {
         mutex_unlock(&x->lock);
         return -ENODEV;
     }
@@ -956,8 +1240,11 @@ static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length
 
 reset:
     reset_recovery(x, d);
+    /* A device whose endpoints could not be recovered, or on a controller
+     * that failed: as if unplugged (s->gone is set; msc.c unmounts). */
+    bool lost = d->broken || x->failed;
     mutex_unlock(&x->lock);
-    return -EIO;
+    return lost ? -ENODEV : -EIO;
 }
 
 static int storage_thread(void *argument)
@@ -1205,9 +1492,17 @@ static bool attach(struct xhci *x, uint32_t port)
     return true;
 
 fail:
+    if (d->broken) {
+        /* An endpoint could not be recovered: whatever DISABLE SLOT says,
+         * a transfer may still be pending into these pages. */
+        if (!x->failed)
+            command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+        device_forget_keeping_pages(x, d, "could not be recovered");
+        return false;
+    }
     if (d->slot != 0 &&
         command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL) != CC_SUCCESS) {
-        device_forget_keeping_pages(x, d);
+        device_forget_keeping_pages(x, d, "did not disable");
         return false;
     }
     device_free(x, d);
@@ -1226,8 +1521,10 @@ static void detach(struct xhci *x, uint32_t port)
         ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
         driver_detach(DRIVER_USB_HID, id);
     }
-    if (command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL) != CC_SUCCESS) {
-        device_forget_keeping_pages(x, d);
+    uint32_t code = command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+    if (code != CC_SUCCESS || d->broken) {
+        device_forget_keeping_pages(x, d, d->broken ? "could not be recovered"
+                                                    : "did not disable");
         return;
     }
     device_free(x, d);
@@ -1235,9 +1532,11 @@ static void detach(struct xhci *x, uint32_t port)
 
 #define ATTACH_TRIES    3
 
+static void publish_devices(struct xhci *x);
+
 static void scan_ports(struct xhci *x)
 {
-    for (uint32_t port = 1; port <= x->max_ports; port++) {
+    for (uint32_t port = 1; port <= x->max_ports && !x->failed; port++) {
         uint32_t v = port_read(x, port);
         bool changed = (v & PORT_CHANGES) != 0;
         port_clear_changes(x, port);
@@ -1260,6 +1559,133 @@ static void scan_ports(struct xhci *x)
                           "plug it in again to retry)", port);
         }
     }
+    publish_devices(x);
+}
+
+static void hex2(char *out, uint8_t v)
+{
+    static const char digits[] = "0123456789abcdef";
+    out[0] = digits[v >> 4];
+    out[1] = digits[v & 15];
+}
+
+/* Copy the device list for xhci_describe (see WHEN THINGS GO WRONG).
+ * Lock held. */
+static void publish_devices(struct xhci *x)
+{
+    struct hwinfo_usb_device list[MAX_DEVICES];
+    uint32_t count = 0;
+    for (size_t i = 0; i < MAX_DEVICES; i++) {
+        const struct usb_device *d = &x->devices[i];
+        if (!d->used || d->slot == 0 || d->broken)
+            continue;
+        struct hwinfo_usb_device *u = &list[count++];
+        memset(u, 0, sizeof *u);
+        u->port = d->port;
+        u->speed = d->speed;
+        u->slot = d->slot;
+        u->device_class = d->device_class;
+        u->device_subclass = d->device_subclass;
+        u->device_protocol = d->device_protocol;
+        u->vendor = d->vendor;
+        u->product = d->product;
+        u->usb_version = d->bcd_usb;
+        u->device_version = d->bcd_device;
+        for (size_t h = 0; h < d->hid_count; h++) {
+            if (!d->hid[h].active)
+                continue;
+            if (d->hid[h].layout.keyboard)
+                u->kinds |= HWINFO_USB_KEYBOARD;
+            if (d->hid[h].layout.mouse)
+                u->kinds |= HWINFO_USB_MOUSE;
+            if (!d->hid[h].layout.keyboard && !d->hid[h].layout.mouse)
+                u->kinds |= HWINFO_USB_HID_OTHER;
+        }
+        if (d->msc)
+            u->kinds |= HWINFO_USB_STORAGE;
+        if (x->pci != NULL) {
+            char *p = u->controller_pci;            /* "00:14.0" */
+            hex2(p, x->pci->bus);
+            p[2] = ':';
+            hex2(p + 3, x->pci->slot);
+            p[5] = '.';
+            p[6] = (char)('0' + (x->pci->function & 7));
+            p[7] = '\0';
+        }
+    }
+    uint64_t flags = spin_lock_irqsave(&x->summary_lock);
+    memcpy(x->summary, list, count * sizeof list[0]);
+    x->summary_count = count;
+    spin_unlock_irqrestore(&x->summary_lock, flags);
+}
+
+/* Devices marked broken (recover_endpoint): forgotten, pages kept; the
+ * port is not tried again until the device is plugged in again. Lock
+ * held, controller not failed (its reset forgets every device anyway). */
+static void retire_broken(struct xhci *x)
+{
+    bool any = false;
+    for (uint32_t port = 1; port <= x->max_ports; port++) {
+        struct usb_device *d = x->port_device[port];
+        if (d == NULL || !d->broken)
+            continue;
+        x->port_device[port] = NULL;
+        x->port_failed[port] = ATTACH_TRIES;
+        if (d->hid_count > 0) {
+            char id[16];
+            ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
+            driver_detach(DRIVER_USB_HID, id);
+        }
+        /* The slot is disabled (stopping all its endpoints) if the
+         * controller will; the pages stay either way. */
+        command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+        device_forget_keeping_pages(x, d, "could not be recovered");
+        any = true;
+    }
+    if (any)
+        publish_devices(x);
+}
+
+/* Keyboard and mouse endpoints whose report ended in an error (noted by
+ * handle_event): recover each and queue the next report; more than
+ * HID_ERRORS_PER_SECOND in a second and it is given up. Lock held; from
+ * the controller's thread only (the recovery runs commands). */
+static void recover_hid(struct xhci *x)
+{
+    uint64_t now = timer_uptime_ms();
+    bool changed = false;
+    for (size_t i = 0; i < MAX_DEVICES && !x->failed; i++) {
+        struct usb_device *d = &x->devices[i];
+        for (size_t j = 0; d->used && !d->broken && j < d->hid_count; j++) {
+            struct hid_endpoint *e = &d->hid[j];
+            if (!e->active || !e->needs_recovery)
+                continue;
+            e->needs_recovery = false;
+            /* A report lost: no key stays pressed by it. */
+            hid_release_all(&e->state);
+            if (e->errors == 0 || now - e->error_window_ms >= 1000) {
+                e->error_window_ms = now;
+                e->errors = 0;
+            }
+            if (++e->errors > HID_ERRORS_PER_SECOND) {
+                klog_warn("USB: device %04x:%04x on port %u: more than %u report errors in "
+                          "a second (last code %u); its reports are no longer read",
+                          d->vendor, d->product, d->port, HID_ERRORS_PER_SECOND,
+                          e->error_code);
+                e->active = false;
+                changed = true;
+                continue;
+            }
+            if (!recover_endpoint(x, d, e->dci, &e->ring))
+                break;                  /* broken: retire_broken forgets it */
+            if (e->error_code == CC_STALL)
+                control(x, d, 0x02, 1, 0, e->address, 0);  /* CLEAR_FEATURE(HALT) */
+            if (!d->broken)
+                queue_report(x, d, e);
+        }
+    }
+    if (changed)
+        publish_devices(x);
 }
 
 /* ---------------------------------------------------- controller -- */
@@ -1299,6 +1725,14 @@ static void take_from_bios(struct xhci *x)
         uint32_t next = (v >> 8) & 0xFF;
         offset = next ? offset + next * 4 : 0;
     }
+}
+
+/* A new controller structure's settings (zeroed memory before). */
+static void xhci_defaults(struct xhci *x)
+{
+    x->command_timeout_ms = COMMAND_TIMEOUT_MS;
+    x->abort_timeout_ms = ABORT_TIMEOUT_MS;
+    x->summary_lock = (struct spinlock)SPINLOCK_INIT("usb summary");
 }
 
 /*
@@ -1528,6 +1962,8 @@ static void interrupts_setup(struct xhci *x)
     x->irq = true;
 }
 
+static void power_ports(struct xhci *x);
+
 static bool start(struct xhci *x)
 {
     const struct pci_bar *bar = &x->pci->bars[0];
@@ -1547,17 +1983,7 @@ static bool start(struct xhci *x)
         return false;
     }
 
-    /* Power the ports that are off (most come up powered). */
-    bool powered = false;
-    for (uint32_t port = 1; port <= x->max_ports; port++) {
-        uint32_t v = port_read(x, port);
-        if (!(v & PORT_POWER)) {
-            port_write(x, port, (v & (PORT_KEEP)) | PORT_POWER);
-            powered = true;
-        }
-    }
-    if (powered)
-        thread_sleep_ms(100);
+    power_ports(x);
     interrupts_setup(x);
     char irqs[96] = "polled";
     if (x->irq) {
@@ -1581,6 +2007,7 @@ int xhci_start_fake(volatile uint8_t *regs, size_t size, struct xhci_fake_pages 
     struct xhci *x = kzalloc(sizeof *x);
     if (x == NULL)
         return -ENOMEM;
+    xhci_defaults(x);
     mutex_init(&x->lock, "usb test");
     x->cap = regs;
     x->cap_size = size;
@@ -1607,6 +2034,121 @@ int xhci_start_fake(volatile uint8_t *regs, size_t size, struct xhci_fake_pages 
     }
     kfree(x);
     return result;
+}
+
+/* Power the ports that are off (most come up powered). */
+static void power_ports(struct xhci *x)
+{
+    bool powered = false;
+    for (uint32_t port = 1; port <= x->max_ports; port++) {
+        uint32_t v = port_read(x, port);
+        if (!(v & PORT_POWER)) {
+            port_write(x, port, (v & (PORT_KEEP)) | PORT_POWER);
+            powered = true;
+        }
+    }
+    if (powered)
+        thread_sleep_ms(100);
+}
+
+/* Keep every page set up for the controller itself (it had their
+ * addresses) and forget our pointers to them. */
+static void keep_controller_pages(struct xhci *x)
+{
+    for (uint32_t i = 0; i < x->scratch_count; i++)
+        keep_page(x, x->scratch_pages[i]);
+    kfree(x->scratch_pages);            /* our list of them, not the pages */
+    x->scratch_pages = NULL;
+    x->scratch_count = 0;
+    keep_page(x, x->scratch_array);
+    keep_page(x, x->dcbaa);
+    keep_page(x, x->erst);
+    keep_page(x, x->events);
+    keep_page(x, x->cmd.trbs);
+    x->scratch_array = NULL;
+    x->dcbaa = NULL;
+    x->erst = NULL;
+    x->events = NULL;
+    x->cmd.trbs = NULL;
+}
+
+/*
+ * The controller failed (HSE, HCE, a command ring that would not stop):
+ * forget every device keeping its pages, keep the controller's own pages,
+ * reset it and set it up again with new ones (bring_up, as at boot). Its
+ * ports are scanned by the caller's next turn. Interrupts: the message
+ * vector is still set up (the PCI function was not reset); the
+ * interrupter is programmed again and must prove itself with a No Op,
+ * else the controller is polled from now on. False: it could not be
+ * started again, or it failed too often - it is left alone for good.
+ * Lock held, from the controller's thread.
+ */
+static bool controller_restart(struct xhci *x)
+{
+    /* Its devices first, whatever comes next: a disk on it reads as
+     * unplugged (unmounted), no key stays pressed. */
+    for (uint32_t port = 1; port <= x->max_ports; port++) {
+        struct usb_device *d = x->port_device[port];
+        x->port_device[port] = NULL;
+        x->port_failed[port] = 0;
+        if (d != NULL && d->hid_count > 0) {
+            char id[16];
+            ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
+            driver_detach(DRIVER_USB_HID, id);
+        }
+    }
+    for (size_t i = 0; i < MAX_DEVICES; i++)
+        if (x->devices[i].used)
+            device_forget_keeping_pages(x, &x->devices[i],
+                                        x->gone ? "was on a controller that is gone"
+                                                : "was on a controller being reset");
+    publish_devices(x);
+    if (x->gone)
+        return false;
+    if (x->resets >= CONTROLLER_RESETS_MAX) {
+        x->gone = true;
+        klog_fail("USB: the controller failed again after %u resets; it is no longer used",
+                  x->resets);
+        return false;
+    }
+    x->resets++;
+    klog_warn("USB: resetting the controller (reset %u); its devices start again", x->resets);
+    keep_controller_pages(x);
+    __atomic_add_fetch(&controllers_leaked, 1, __ATOMIC_RELAXED);
+    x->failed = false;
+
+    enum bring_up how = bring_up(x);
+    if (how != BRING_UP_RUNNING) {
+        if (how == BRING_UP_FAILED)
+            free_controller_pages(x);   /* it never had these */
+        else
+            keep_controller_pages(x);
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_RUN);
+        x->gone = true;
+        klog_fail("USB: the controller did not start again; it is no longer used");
+        return false;
+    }
+    power_ports(x);
+    if (x->irq) {
+        uint64_t before = __atomic_load_n(&x->interrupts, __ATOMIC_RELAXED);
+        wr32(x->rt, IR0_IMOD, IMOD_40US);
+        wr32(x->rt, IR0_IMAN, IMAN_IE | IMAN_IP);
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) | CMD_INTE);
+        bool answered = command(x, 0, TRB_TYPE(TRB_NOOP_COMMAND), NULL) == CC_SUCCESS;
+        uint64_t deadline = timer_deadline_ms(100);
+        while (__atomic_load_n(&x->interrupts, __ATOMIC_RELAXED) == before &&
+               timer_ticks() < deadline)
+            thread_sleep_ms(1);
+        if (!answered || __atomic_load_n(&x->interrupts, __ATOMIC_RELAXED) == before) {
+            x->irq = false;
+            wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_INTE);
+            wr32(x->rt, IR0_IMAN, IMAN_IP);
+            klog_warn("USB: no interrupt after the reset; the controller is polled");
+        }
+        interrupt_ack(x);
+    }
+    klog_ok("USB: the controller runs again after the reset");
+    return true;
 }
 
 /* The running controllers, for xhci_describe (a running controller is
@@ -1641,11 +2183,21 @@ static int xhci_thread(void *argument)
     for (;;) {
         mutex_lock(&x->lock);
         x->wakeups++;
+        if (x->gone) {
+            /* Given up: its registers are never touched again. */
+            mutex_unlock(&x->lock);
+            thread_sleep_ms(1000);
+            continue;
+        }
         struct trb ev;
         while (next_event(x, &ev))
             handle_event(x, &ev);
-        if (timer_ticks() >= next_scan) {
-            scan_ports(x);
+        recover_hid(x);
+        if (!x->failed)
+            retire_broken(x);
+        if (timer_ticks() >= next_scan || x->failed) {
+            if (controller_check(x) || (controller_restart(x) && !x->failed))
+                scan_ports(x);
             next_scan = timer_deadline_ms(250);
         }
         tick_keyboards(x);
@@ -1665,6 +2217,24 @@ static int xhci_thread(void *argument)
         wait_for_events(x, sleep_ms);
     }
     return 0;
+}
+
+uint64_t xhci_storage_commands(void)
+{
+    return __atomic_load_n(&storage_commands, __ATOMIC_RELAXED);
+}
+
+int xhci_bench_noop(uint64_t *ns)
+{
+    struct xhci *x = __atomic_load_n(&first_controller, __ATOMIC_ACQUIRE);
+    if (x == NULL)
+        return -ENODEV;
+    mutex_lock(&x->lock);
+    uint64_t start = timer_uptime_ns();
+    uint32_t code = command(x, 0, TRB_TYPE(TRB_NOOP_COMMAND), NULL);
+    *ns = timer_uptime_ns() - start;
+    mutex_unlock(&x->lock);
+    return code == CC_SUCCESS ? 0 : -EIO;
 }
 
 void xhci_test_interrupt_info(struct xhci_interrupt_info *out)
@@ -1694,6 +2264,7 @@ size_t xhci_init(void)
             break;
         memset(x, 0, sizeof *x);
         x->pci = pci;
+        xhci_defaults(x);
         mutex_init(&x->lock, "usb");
         struct thread *t = thread_create("usb", xhci_thread, x);
         if (t == NULL) {
@@ -1706,19 +2277,28 @@ size_t xhci_init(void)
     return started;
 }
 
-static void hex2(char *out, uint8_t v)
-{
-    static const char digits[] = "0123456789abcdef";
-    out[0] = digits[v >> 4];
-    out[1] = digits[v & 15];
-}
-
 /*
  * For the System Monitor (SYS_HWINFO): every device the controllers set
  * up, from what attach() already learned - no request goes to a device.
- * Each controller's lock is taken briefly (its thread lets go of it
- * between polls, every 2 ms).
+ * Read from each controller's copy of its list (publish_devices) under a
+ * spinlock: never behind the controller's lock, which a disk command may
+ * hold for 20 s.
  */
+static void describe_controller(struct xhci *x, uint8_t index, struct hwinfo_usb *out)
+{
+    uint64_t flags = spin_lock_irqsave(&x->summary_lock);
+    for (uint32_t i = 0; i < x->summary_count; i++) {
+        if (out->count >= HWINFO_USB_MAX) {
+            out->h.flags |= HWINFO_FLAG_TRUNCATED;
+            break;
+        }
+        out->devices[out->count] = x->summary[i];
+        out->devices[out->count].controller = index;
+        out->count++;
+    }
+    spin_unlock_irqrestore(&x->summary_lock, flags);
+}
+
 void xhci_describe(struct hwinfo_usb *out)
 {
     out->count = 0;
@@ -1728,52 +2308,185 @@ void xhci_describe(struct hwinfo_usb *out)
     out->controllers = controllers;
     for (uint32_t c = 0; c < controllers; c++) {
         struct xhci *x = __atomic_load_n(&running[c], __ATOMIC_ACQUIRE);
-        if (x == NULL)
-            continue;
-        mutex_lock(&x->lock);
-        for (size_t i = 0; i < MAX_DEVICES; i++) {
-            const struct usb_device *d = &x->devices[i];
-            if (!d->used || d->slot == 0)
-                continue;
-            if (out->count >= HWINFO_USB_MAX) {
-                out->h.flags |= HWINFO_FLAG_TRUNCATED;
-                break;
-            }
-            struct hwinfo_usb_device *u = &out->devices[out->count++];
-            memset(u, 0, sizeof *u);
-            u->controller = (uint8_t)c;
-            u->port = d->port;
-            u->speed = d->speed;
-            u->slot = d->slot;
-            u->device_class = d->device_class;
-            u->device_subclass = d->device_subclass;
-            u->device_protocol = d->device_protocol;
-            u->vendor = d->vendor;
-            u->product = d->product;
-            u->usb_version = d->bcd_usb;
-            u->device_version = d->bcd_device;
-            for (size_t h = 0; h < d->hid_count; h++) {
-                if (!d->hid[h].active)
-                    continue;
-                if (d->hid[h].layout.keyboard)
-                    u->kinds |= HWINFO_USB_KEYBOARD;
-                if (d->hid[h].layout.mouse)
-                    u->kinds |= HWINFO_USB_MOUSE;
-                if (!d->hid[h].layout.keyboard && !d->hid[h].layout.mouse)
-                    u->kinds |= HWINFO_USB_HID_OTHER;
-            }
-            if (d->msc)
-                u->kinds |= HWINFO_USB_STORAGE;
-            if (x->pci != NULL) {
-                char *p = u->controller_pci;            /* "00:14.0" */
-                hex2(p, x->pci->bus);
-                p[2] = ':';
-                hex2(p + 3, x->pci->slot);
-                p[5] = '.';
-                p[6] = (char)('0' + (x->pci->function & 7));
-                p[7] = '\0';
-            }
-        }
-        mutex_unlock(&x->lock);
+        if (x != NULL)
+            describe_controller(x, (uint8_t)c, out);
     }
+}
+
+/* ---- pretend hardware, for the kernel tests (xhci.h) ------------------ */
+
+struct xhci *xhci_test_fake_running(volatile uint8_t *regs, size_t size, uint32_t timeout_ms)
+{
+    struct xhci *x = kzalloc(sizeof *x);
+    if (x == NULL)
+        return NULL;
+    xhci_defaults(x);
+    x->command_timeout_ms = x->abort_timeout_ms = timeout_ms;
+    mutex_init(&x->lock, "usb test");
+    x->cap = regs;
+    x->cap_size = size;
+    enum bring_up how = bring_up(x);
+    if (how != BRING_UP_RUNNING) {
+        free_controller_pages(x);
+        kfree(x);
+        return NULL;
+    }
+    return x;
+}
+
+/* A device on port 1, slot 1, as attach() leaves one: a disk (bulk IN
+ * at index 3, OUT at 4) or a boot keyboard (interrupt IN at index 3). */
+int xhci_test_fake_device(struct xhci *x, bool keyboard)
+{
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    memset(d, 0, sizeof *d);
+    d->used = true;
+    d->slot = 1;
+    d->port = 1;
+    d->speed = SPEED_HIGH;
+    d->vendor = 0x1234;
+    d->product = keyboard ? 0x0001 : 0x0002;
+    d->out_ctx = dma_page(x, &d->out_phys);
+    d->in_ctx = dma_page(x, &d->in_phys);
+    d->buf = dma_page(x, &d->buf_phys);
+    bool ok = d->out_ctx != NULL && d->in_ctx != NULL && d->buf != NULL &&
+              ring_init(x, &d->ep0);
+    if (keyboard) {
+        struct hid_endpoint *e = &d->hid[0];
+        d->hid_count = 1;
+        e->address = 0x81;
+        e->dci = 3;
+        e->max_packet = 8;
+        hid_boot_keyboard(&e->layout);
+        ok = ok && ring_init(x, &e->ring) && (e->buffer = dma_page(x, &e->buffer_phys)) != NULL;
+        e->active = ok;
+    } else {
+        d->msc = true;
+        d->bulk_in = (struct bulk_endpoint){ .address = 0x81, .dci = 3, .max_packet = 512 };
+        d->bulk_out = (struct bulk_endpoint){ .address = 0x02, .dci = 4, .max_packet = 512 };
+        ok = ok && ring_init(x, &d->bulk_in.ring) && ring_init(x, &d->bulk_out.ring);
+        for (size_t i = 0; ok && i < MSC_PAGES; i++)
+            ok = (d->pages[i] = dma_page(x, &d->pages_phys[i])) != NULL;
+        struct usb_storage *s = ok ? kzalloc(sizeof *s) : NULL;
+        if (s != NULL) {
+            s->x = x;
+            s->d = d;
+            d->storage = s;
+            x->test_storage = s;
+        }
+        ok = ok && s != NULL;
+    }
+    if (ok) {
+        x->dcbaa[1] = d->out_phys;
+        x->port_device[1] = d;
+        publish_devices(x);
+    }
+    mutex_unlock(&x->lock);
+    return ok ? 0 : -ENOMEM;
+}
+
+void xhci_test_fake_set_endpoint(struct xhci *x, uint32_t dci, uint32_t state)
+{
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    if (d->used) {
+        volatile uint32_t *ep = (volatile uint32_t *)((uint8_t *)d->out_ctx + dci * x->ctx_size);
+        ep[0] = (ep[0] & ~7u) | (state & 7);
+    }
+    mutex_unlock(&x->lock);
+}
+
+bool xhci_test_fake_recover(struct xhci *x, uint32_t dci)
+{
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    struct ring *r = dci == 1 ? &d->ep0 : dci == d->bulk_out.dci && d->msc ? &d->bulk_out.ring
+                   : d->msc ? &d->bulk_in.ring : &d->hid[0].ring;
+    bool ok = d->used && recover_endpoint(x, d, dci, r);
+    mutex_unlock(&x->lock);
+    return ok;
+}
+
+uint32_t xhci_test_fake_command(struct xhci *x, uint32_t type)
+{
+    mutex_lock(&x->lock);
+    uint32_t code = command(x, 0, TRB_TYPE(type), NULL);
+    mutex_unlock(&x->lock);
+    return code;
+}
+
+void xhci_test_fake_hid_event(struct xhci *x, uint32_t code)
+{
+    mutex_lock(&x->lock);
+    struct trb ev = {
+        .param = 0, .status = code << 24,
+        .control = TRB_TYPE(TRB_EV_TRANSFER) | 3u << 16 | 1u << 24,
+    };
+    handle_event(x, &ev);
+    mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_turn(struct xhci *x)
+{
+    mutex_lock(&x->lock);
+    struct trb ev;
+    while (!x->gone && next_event(x, &ev))
+        handle_event(x, &ev);
+    if (!x->gone) {
+        recover_hid(x);
+        if (!x->failed)
+            retire_broken(x);
+        if (!controller_check(x) && controller_restart(x))
+            publish_devices(x);
+    }
+    mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_status(struct xhci *x, struct xhci_fake_status *out)
+{
+    memset(out, 0, sizeof *out);
+    mutex_lock(&x->lock);
+    const struct usb_device *d = &x->devices[0];
+    out->device = d->used;
+    out->broken = d->broken;
+    out->storage_gone = d->storage != NULL && d->storage->gone;
+    out->hid_active = d->used && d->hid_count > 0 && d->hid[0].active;
+    out->hid_pending = d->used && d->hid_count > 0 ? d->hid[0].ring.pending : 0;
+    out->failed = x->failed;
+    out->gone = x->gone;
+    out->resets = x->resets;
+    out->kept_pages = x->kept_total;
+    mutex_unlock(&x->lock);
+}
+
+struct mutex *xhci_test_fake_lock(struct xhci *x)
+{
+    return &x->lock;
+}
+
+void xhci_test_fake_describe(struct xhci *x, struct hwinfo_usb *out)
+{
+    out->count = 0;
+    describe_controller(x, 0, out);
+}
+
+void xhci_test_fake_stop(struct xhci *x)
+{
+    mutex_lock(&x->lock);
+    for (size_t i = 0; i < MAX_DEVICES; i++)
+        if (x->devices[i].used)
+            device_free(x, &x->devices[i]);
+    /* A disk's storage structure: msc.c's thread would free it; there is
+     * none here. */
+    kfree(x->test_storage);
+    if (!x->gone)
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_RUN);
+    /* Pretend hardware never writes anything: kept pages go back too. */
+    KASSERT(x->kept_count == x->kept_total);
+    for (uint32_t i = 0; i < x->kept_count; i++)
+        dma_free_coherent(x->kept[i], PAGE_SIZE);
+    free_controller_pages(x);
+    mutex_unlock(&x->lock);
+    kfree(x);
 }
