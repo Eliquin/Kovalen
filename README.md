@@ -1268,7 +1268,11 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Logging in.** Kovalen starts at a login screen. The first time there is
+**Logging in.** Kovalen starts at a login screen in the lock screen's
+style: one field that asks for the name (Enter or the arrow), then the
+password. A wrong name and a wrong password get the same answer ("Can't
+log in. Check the user name and password.") and the field shakes; no name
+is filled in, and Caps Lock is pointed out. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging
 in with it, the screen asks at once for a new password of your own (at
 least 4 characters, not `toor`), twice, and only then goes on to the
@@ -1319,8 +1323,8 @@ then 30 seconds at most, and after 15 quiet minutes it is forgotten. The
 kernel keeps the count, so it holds for the login screen, `su`, `sudo`
 and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
-name waits and takes as long as a wrong password, so neither tells a
-guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
+name waits and takes as long as a wrong password, and the screen answers
+both alike, so neither tells a guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
 owner comes from where a file is (in `Kovalen/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows

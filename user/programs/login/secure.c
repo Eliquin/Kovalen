@@ -45,12 +45,14 @@
 #define FIELD_W         300
 #define FIELD_H         36
 #define AVATAR_R        48.0f
-#define CLOCK_SCALE     3
+#define CLOCK_SCALE     3       /* the fallback clock: Sans Bold 28 scaled up */
+#define CLOCK_DISPLAY_MIN 100   /* a clock font this big is drawn as it is  */
 #define MENU_W          260
 #define MENU_H          40
 #define MENU_GAP        10
 #define SIGN_IN_IDLE_MS 30000
 #define TICK_MS         1000
+#define SHAKE_FRAME_MS  40      /* the field's shake after a wrong password */
 
 #define TEXT            gfx_rgb(0xFF, 0xFF, 0xFF)
 #define TEXT_DIM        gfx_rgb(0xC5, 0xC5, 0xC5)
@@ -67,7 +69,7 @@ static struct {
     struct gfx_surface sharp;           /* the wallpaper, as it is          */
     struct gfx_surface blurred;         /* the same, blurred and darkened   */
     bool               have_sharp, have_blurred;
-    const struct gfx_font *font, *font_large, *font_huge, *font_clock;
+    const struct gfx_font *font, *font_hint, *font_large, *font_huge, *font_clock;
     enum stage         stage;
     int                selected;        /* MENU: the item under the keys    */
     int                hover;           /* MENU: the item under the pointer */
@@ -79,7 +81,25 @@ static struct {
     uint64_t           wait_until;      /* uptime: the next try is looked at */
     uint64_t           last_input;
     uint32_t           minute;
+    uint64_t           shake_start;     /* uptime of a wrong password; 0: still */
+    bool               caps_lock;       /* as the last key event said         */
 } sc;
+
+/* A wrong password shakes the field a few pixels left and right, dying
+ * down over 0.4 s - as the login screen does (main.c). */
+static const int8_t shake_steps[] = { -9, 9, -7, 7, -5, 5, -3, 3, -1, 0 };
+
+static int32_t shake_offset(void)
+{
+    if (sc.shake_start == 0)
+        return 0;
+    uint64_t frame = (uptime_ms() - sc.shake_start) / SHAKE_FRAME_MS;
+    if (frame >= sizeof shake_steps) {
+        sc.shake_start = 0;
+        return 0;
+    }
+    return shake_steps[frame];
+}
 
 /* ----------------------------------------------------------- helpers -- */
 
@@ -186,7 +206,8 @@ static int32_t centre_y(void)
 
 static struct gfx_rect field_rect(void)
 {
-    return gfx_rect_make((surface()->width - FIELD_W) / 2, centre_y() + 40, FIELD_W, FIELD_H);
+    return gfx_rect_make((surface()->width - FIELD_W) / 2 + shake_offset(), centre_y() + 40,
+                         FIELD_W, FIELD_H);
 }
 
 static struct gfx_rect go_rect(void)
@@ -238,21 +259,39 @@ static void draw_curtain(struct gfx_surface *s)
     draw_background(s, false);
     struct date_time dt;
     now(&dt);
-    /* The clock, big: drawn small, then scaled up smoothly. */
-    enum { CW = 160, CH = 36 };
-    static uint32_t pixels[CW * CH];
-    struct gfx_surface c;
-    gfx_surface_init(&c, pixels, CW, CH, CW);
-    gfx_fill_rect(&c, gfx_surface_rect(&c), 0);
     char text[16];
     snprintf(text, sizeof text, "%02u:%02u", dt.hour, dt.minute);
-    gfx_draw_text_in(&c, sc.font_clock, gfx_rect_make(0, 1, CW, CH), text, GFX_ALIGN_CENTER,
-                     gfx_rgba(0, 0, 0, 0x50));
-    gfx_draw_text_in(&c, sc.font_clock, gfx_surface_rect(&c), text, GFX_ALIGN_CENTER, TEXT);
-    int32_t top = s->height / 22;
-    int32_t w = CW * CLOCK_SCALE, h = CH * CLOCK_SCALE;
-    gfx_blit_scaled(s, gfx_rect_make((s->width - w) / 2, top, w, h), &c, gfx_surface_rect(&c),
-                    GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+    int32_t top = s->height / 22, h;
+    if (sc.font_clock->size >= CLOCK_DISPLAY_MIN) {
+        /* The clock font (Inter Display Regular, 120 px: the owner's
+         * choice, December 2026), drawn at its own size with a soft
+         * shadow: sharp, unlike the old small font scaled up 3 times. */
+        /* Placed by the digits, not the line: the font's line box has
+         * room for accents above and descenders below that the digits
+         * never use, which would push the date down onto the wallpaper's
+         * logo on a short screen. */
+        const struct gfx_glyph *zero = gfx_font_glyph(sc.font_clock, '0');
+        int32_t above = zero->top, digits = zero->height;
+        draw_shadowed(s, sc.font_clock, gfx_rect_make(0, top - above, s->width,
+                                                      sc.font_clock->line_height),
+                      text, TEXT);
+        h = digits + 8;
+    } else {
+        /* No clock font in the font file: the largest text font, drawn
+         * small, then scaled up smoothly (blurry, but readable). */
+        enum { CW = 160, CH = 36 };
+        static uint32_t pixels[CW * CH];
+        struct gfx_surface c;
+        gfx_surface_init(&c, pixels, CW, CH, CW);
+        gfx_fill_rect(&c, gfx_surface_rect(&c), 0);
+        gfx_draw_text_in(&c, sc.font_clock, gfx_rect_make(0, 1, CW, CH), text,
+                         GFX_ALIGN_CENTER, gfx_rgba(0, 0, 0, 0x50));
+        gfx_draw_text_in(&c, sc.font_clock, gfx_surface_rect(&c), text, GFX_ALIGN_CENTER, TEXT);
+        int32_t w = CW * CLOCK_SCALE;
+        h = CH * CLOCK_SCALE;
+        gfx_blit_scaled(s, gfx_rect_make((s->width - w) / 2, top, w, h), &c,
+                        gfx_surface_rect(&c), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+    }
     static const char *const days[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
                                         "Thursday", "Friday", "Saturday" };
     static const char *const months[] = { "January", "February", "March", "April", "May",
@@ -319,7 +358,15 @@ static void draw_sign_in(struct gfx_surface *s)
     char line[96];
     const char *hint = sc.message[0] != '\0' ? sc.message : "Locked - type your password";
     bool alarm = sc.message[0] != '\0';
-    if (wait > 0) {
+    if (sc.caps_lock && !sc.checking) {
+        /* First: it is why a right password fails (as at login, main.c). */
+        if (sc.message[0] != '\0')
+            snprintf(line, sizeof line, "Caps Lock is on. %s", sc.message);
+        else
+            strlcpy(line, "Caps Lock is on", sizeof line);
+        hint = line;
+        alarm = true;
+    } else if (wait > 0) {
         if (sc.message[0] != '\0')
             snprintf(line, sizeof line, "%s - try again in %lu s", sc.message,
                      (unsigned long)wait);
@@ -329,8 +376,9 @@ static void draw_sign_in(struct gfx_surface *s)
         hint = line;
         alarm = true;
     }
-    gfx_draw_text_in(s, sc.font, gfx_rect_make(0, f.y + f.h + 14, s->width, 20), hint,
-                     GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
+    gfx_draw_text_in(s, sc.font_hint, gfx_rect_make(0, f.y + f.h + 14, s->width,
+                                                     sc.font_hint->line_height),
+                     hint, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
     login_draw_version(s, s->width - 18, s->height - 14);
 }
 
@@ -406,8 +454,10 @@ static void try_unlock(void)
     if (r == 0)
         leave(0);                       /* the kernel uncovers the desktop */
     learn_wait();
-    if (r == -EACCES)
+    if (r == -EACCES) {
         strlcpy(sc.message, "Wrong password", sizeof sc.message);
+        sc.shake_start = uptime_ms();
+    }
     else if (r == -EAGAIN)
         sc.message[0] = '\0';
     else
@@ -468,6 +518,12 @@ static void erase_last(char *field)
 
 static void key(const struct input_event *e)
 {
+    bool caps = (e->modifiers & MOD_CAPS_LOCK) != 0;
+    if (caps != sc.caps_lock) {
+        sc.caps_lock = caps;
+        if (sc.stage == SIGN_IN && (e->action == KEY_ACTION_RELEASE || sc.checking))
+            draw();                     /* the warning comes or goes */
+    }
     if (e->action == KEY_ACTION_RELEASE || sc.checking)
         return;
     sc.last_input = uptime_ms();
@@ -595,9 +651,10 @@ int secure_main(void)
         return 1;
     }
     sc.font = gfx_font_get(GFX_FONT_SANS, 13);
+    sc.font_hint = gfx_font_get(GFX_FONT_SANS, 16);    /* the line under the field */
     sc.font_large = gfx_font_get(GFX_FONT_SANS, 20);
     sc.font_huge = gfx_font_get(GFX_FONT_SANS, 28);
-    sc.font_clock = gfx_font_get(GFX_FONT_SANS_BOLD, 28);
+    sc.font_clock = gfx_font_get(GFX_FONT_DISPLAY, 120);
     sc.hover = -1;
     make_backgrounds();
     go_to(mode == LOGIN_SECURE_LOCKED ? CURTAIN : MENU);
@@ -608,9 +665,17 @@ int secure_main(void)
     for (;;) {
         uint64_t t = uptime_ms();
         struct wm_event e;
-        int r = wm_wait_event(&e, next_tick > t ? next_tick - t : 0);
+        uint64_t until = next_tick > t ? next_tick - t : 0;
+        if (sc.shake_start != 0 && until > SHAKE_FRAME_MS)
+            until = SHAKE_FRAME_MS;     /* the shake's next frame */
+        int r = wm_wait_event(&e, until);
         if (r < 0)
             break;
+        if (r == 0 && sc.shake_start != 0) {
+            draw();
+            if (uptime_ms() < next_tick)
+                continue;
+        }
         if (uptime_ms() >= next_tick) {
             tick();
             next_tick = uptime_ms() + TICK_MS;

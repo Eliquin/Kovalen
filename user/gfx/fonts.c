@@ -47,6 +47,7 @@ extern const struct gfx_font gfx_font_sans_13, gfx_font_mono_14;
 static const int16_t sans_sizes[] = { 11, 13, 16, 20, 28 };
 static const int16_t sans_bold_sizes[] = { 13, 16, 20, 28 };
 static const int16_t mono_sizes[] = { 14, 16 };
+static const int16_t display_sizes[] = { 120 };
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -173,6 +174,11 @@ const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size)
     } else if (style == GFX_FONT_MONO) {
         list = mono_sizes;
         count = COUNT(mono_sizes);
+    } else if (style == GFX_FONT_DISPLAY) {
+        /* Digits only, so never the built-in Sans 13 in its place: without
+         * it in the file, the largest Sans Bold (font.h). */
+        const struct gfx_font *font = find(GFX_FONT_DISPLAY, display_sizes[0]);
+        return font != NULL ? font : gfx_font_get(GFX_FONT_SANS_BOLD, 28);
     } else {
         style = GFX_FONT_SANS;
     }
@@ -193,7 +199,7 @@ const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size)
 
 const struct gfx_font *gfx_font_exact(enum gfx_font_style style, int32_t size)
 {
-    if (style != GFX_FONT_SANS_BOLD && style != GFX_FONT_MONO)
+    if (style != GFX_FONT_SANS_BOLD && style != GFX_FONT_MONO && style != GFX_FONT_DISPLAY)
         style = GFX_FONT_SANS;
     const struct gfx_font *font = find(style, size);
     return font != NULL ? font : gfx_font_get(style, size);

@@ -21,8 +21,13 @@ you run it to add a size or a font:
 
     python3 tools/make_font.py pack OUT.kfp FONTS_DIR
         every font of the standard list (FONTS below) into one font file;
-        FONTS_DIR holds Inter-Regular.otf, Inter-SemiBold.otf and
-        JetBrainsMono-Regular.ttf
+        FONTS_DIR holds Inter-Regular.otf, Inter-SemiBold.otf,
+        InterDisplay-Regular.otf and JetBrainsMono-Regular.ttf
+    python3 tools/make_font.py add PACK.kfp FONTS_DIR STYLE SIZE
+        one font of the standard list drawn and put into an existing font
+        file (replacing that style and size if there), the others kept
+        byte for byte: for adding a font without drawing the others again
+        with this machine's FreeType (which would change their pictures)
     python3 tools/make_font.py c FONT_FILE NAME SIZE OUT.c [--mono]
         one font as C source, e.g.
         python3 tools/make_font.py c Inter-Regular.otf sans 13 user/gfx/fonts/sans_13.c
@@ -69,8 +74,13 @@ MONO_EXTRA = list(range(0x2500, 0x2580)) + list(range(0x2580, 0x25A0))
 
 MISSING_PROBE = 0x0378      # unassigned in Unicode: never a real glyph
 
-STYLES = {"sans": 0, "sans_bold": 1, "mono": 2}       # enum gfx_font_style
-FAMILIES = {"sans": "Sans", "sans_bold": "Sans Bold", "mono": "Mono"}
+STYLES = {"sans": 0, "sans_bold": 1, "mono": 2, "display": 3}   # enum gfx_font_style
+FAMILIES = {"sans": "Sans", "sans_bold": "Sans Bold", "mono": "Mono", "display": "Display"}
+
+# Display: big digits for clocks (the lock screen's): the digits, the
+# colon, a space and '?' (every font's fallback) - nothing else, so a
+# 120-pixel font costs a few KB.
+DISPLAY_CODEPOINTS = [0x20, 0x3A, 0x3F] + list(range(0x30, 0x3A))
 
 # The font file's fonts: (style, source file, sizes). Mono 12, 20 and 24
 # are Notepad's zoom steps (gfx_font_exact).
@@ -78,6 +88,7 @@ FONTS = [
     ("sans", "Inter-Regular.otf", [11, 13, 16, 20, 28]),
     ("sans_bold", "Inter-SemiBold.otf", [13, 16, 20, 28]),
     ("mono", "JetBrainsMono-Regular.ttf", [12, 14, 16, 20, 24]),
+    ("display", "InterDisplay-Regular.otf", [120]),     # the lock screen's clock
 ]
 
 # The font file (user/gfx/fontpack.h).
@@ -103,7 +114,10 @@ def draw_font(path, name, size, mono):
     ascent, descent = font.getmetrics()
 
     missing = render(font, MISSING_PROBE)
-    codepoints = sorted(set(UI_CODEPOINTS + (MONO_EXTRA if mono else [])))
+    if name == "display":
+        codepoints = sorted(DISPLAY_CODEPOINTS)
+    else:
+        codepoints = sorted(set(UI_CODEPOINTS + (MONO_EXTRA if mono else [])))
     glyphs = []
     data = bytearray()
     for cp in codepoints:
@@ -268,6 +282,17 @@ def main():
         f = draw_font(path, name, size, "--mono" in sys.argv)
         write_c(f, f"gfx_font_{name}_{size}", out)
         print(f"{out}: {describe(f)}")
+    elif command == "add" and len(args) == 4:
+        out, folder, name, size = args[0], args[1], args[2], int(args[3])
+        source = next((src for n, src, sizes in FONTS if n == name and size in sizes), None)
+        if source is None:
+            sys.exit(f"{name} {size} is not in the standard list (FONTS)")
+        fonts = [f for f in read_pack(out) if not (f["name"] == name and f["size"] == size)]
+        new = draw_font(os.path.join(folder, source), name, size, name == "mono")
+        fonts.append(new)
+        fonts.sort(key=lambda f: (f["style"], f["size"]))
+        print(describe(new))
+        print(f"{out}: {len(fonts)} fonts, {write_pack(fonts, out)} bytes")
     elif command == "dump" and len(args) == 1:
         for f in read_pack(args[0]):
             print(describe(f))
