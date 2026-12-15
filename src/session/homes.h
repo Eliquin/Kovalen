@@ -81,6 +81,17 @@ void homes_session_end(void);
  * whether they are kept on a disk. */
 bool homes_where(char *out, size_t size);
 
+/* In this session /config is not the person's Settings (their home or
+ * Settings folder could not be made or shown): it is an empty read-only
+ * folder, so settings are refused rather than saved elsewhere, and
+ * LOGIN_INFO says LOGIN_FLAG_NO_SETTINGS for the desktop to tell them. */
+bool homes_config_missing(void);
+
+/* The programs with a file open on `fs` (or started from a file there),
+ * as "notepad (12), files (14)" into `out` (cut to `size`); how many.
+ * `homes release` and the logout name them; one pass over every process. */
+size_t homes_holders(struct filesystem *fs, char *out, size_t size);
+
 /* Delete a folder and everything in it (as the caller). 0 or the first
  * error. */
 int  homes_delete_tree(const char *path);

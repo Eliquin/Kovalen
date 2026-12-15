@@ -41,6 +41,7 @@
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "security/security.h"
 
 #define DESKTOP_PROGRAM "desktop"
@@ -169,7 +170,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
                     (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
                     (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0) |
-                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0);
+                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
+                    (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
         out.accounts = (uint32_t)account_people_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
@@ -485,17 +487,21 @@ static bool stays(struct process *p)
     return process_unstoppable(p) || process_is_service(p) || p->session_manager;
 }
 
-/* Stop every program of the person's, and wait for them to be gone. */
-static void end_all_programs(void)
+/* Stop every program of the person's, and wait for them to be gone. True
+ * when they are; false when some still run after END_WAIT_MS (or the
+ * list could not even be read): `left` says how many (0 if unknown). */
+static bool end_all_programs(size_t *left)
 {
+    *left = 0;
     struct process_entry *list = kmalloc(sizeof *list * 64);
     if (list == NULL)
-        return;
+        return false;
     uint64_t start = timer_uptime_ms();
+    size_t running;
     for (;;) {
         /* Page by pid: a person with more than 64 programs mustn't keep
          * the rest past the logout (audit 2). */
-        size_t running = 0;
+        running = 0;
         int64_t after = 0;
         for (;;) {
             size_t count = process_list(list, 64, after);
@@ -520,25 +526,25 @@ static void end_all_programs(void)
         thread_sleep_ms(20);
     }
     kfree(list);
+    *left = running;
+    return running == 0;
 }
 
-/* Empty /tmp: the next person mustn't find this one's files. */
-static void empty_tmp(void)
+/* Empty /tmp: the next person mustn't find this one's files. In batches,
+ * never following a link (fs/tree.h); /tmp itself stays. Only once every
+ * program of the session is gone: one still running could keep adding
+ * files, or hold one open, and the next person would find the rest. */
+static void empty_tmp(bool programs_gone, size_t left)
 {
-    struct vfs_file *dir;
-    struct file_entry entry;
-    char path[FILE_PATH_MAX];
-    for (int i = 0; i < 4096; i++) {
-        if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
-            return;
-        int r = vfs_readdir(dir, &entry);
-        vfs_close(dir);
-        if (r <= 0)
-            return;
-        ksnprintf(path, sizeof path, "/tmp/%s", entry.name);
-        if (homes_delete_tree(path) < 0)
-            return;                     /* (in use: leave the rest) */
+    if (!programs_gone) {
+        klog_warn("Session: /tmp was not emptied: %lu of the session's programs still run "
+                  "after the logout (they did not end when told to)", (uint64_t)left);
+        return;
     }
+    struct tree_delete how = { TREE_DEPTH_MAX, NULL, NULL, true };
+    int err = tree_delete("/tmp", &how);
+    if (err < 0)
+        klog_warn("Session: /tmp was not emptied completely (%s)", error_name(err));
 }
 
 /* The end of a session, from the console thread or a SYS_SESSION call:
@@ -547,10 +553,11 @@ static void logout(void)
 {
     char name[ACCOUNT_NAME_MAX];
     bool someone = session_user(name, sizeof name, NULL);
-    end_all_programs();
+    size_t left;
+    bool gone = end_all_programs(&left);
     jobs_release_all();
     clipboard_clear(0);
-    empty_tmp();
+    empty_tmp(gone, left);
     if (someone)
         homes_session_end();
     account_session_set(UID_ROOT);
@@ -733,10 +740,12 @@ static void rescue_without_accounts(void)
  * as the computer runs. Whoever's session there was ends first. */
 __attribute__((noreturn)) static void rescue_forever(void)
 {
+    size_t left;
     if (session_user(NULL, 0, NULL))
         logout();
-    else
-        end_all_programs();
+    else if (!end_all_programs(&left))
+        klog_warn("Session: %lu program(s) did not end for the rescue console",
+                  (uint64_t)left);
     for (;;) {
         rescue_banner();
         if (!rescue_accounts_ready() || !login_console())

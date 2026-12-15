@@ -905,6 +905,7 @@ Read the files in the order the computer runs them:
 | 77 | `src/shell/users.c` | `su`, `sudo` and their passwords, `users`, `passwd`, `chmod u+x` parsing |
 | 77a | `src/lib/sha256.c`, `src/proc/accounts.c`, `src/session/session.c` | **Logging in:** PBKDF2, the accounts file, the login screen loop and what logging out cleans up |
 | 77b | `src/fs/fat.c` (`owner_below`, `hidden_from_caller`), `src/session/homes_test.c` | **Private homes:** why another user's home is "not found" by any path, and the tests that try |
+| 77c | `src/fs/tree.h`, `tree.c` (and `vfs_unlink_beneath` in `vfs.c`), `src/lib/path_join.h` | **Deleting a whole folder:** in batches read from the folder's start, never following a link (every name removed through a confined lookup), stopping when a folder keeps growing; and why a path that doesn't fit is refused, never cut |
 | 78 | `src/proc/clipboard.h`, `clipboard.c`, `user/include/clipboard.h` | **The clipboard:** why in the kernel, formats, sequence numbers, and copying out without holding a lock |
 | 79 | `src/drivers/nvme.c` | **NVMe SSDs:** submission and completion queues, phase bits, PRP lists |
 | 80 | `src/drivers/usb/xhci.c` (bulk, `storage_command`), `msc.c` | **USB disks:** bulk-only transport, SCSI commands, a thread per disk, unplugging while mounted |

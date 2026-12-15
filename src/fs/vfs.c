@@ -2609,6 +2609,80 @@ int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
     return err;
 }
 
+/*
+ * A name below `base` removed (a file or link with `dir` false, an empty
+ * folder with it): the confined walk decides the place, its last part
+ * never followed - a link is removed as itself - and the removal runs on
+ * exactly that place under the file system's lock, after the same check
+ * as an open (beneath_check_locked). So a folder swapped for a link to
+ * somewhere else meanwhile makes it fail instead of removing what the
+ * link leads to (src/fs/tree.c deletes whole trees with these). The base
+ * itself is never removed here (-EBUSY: it is open).
+ */
+static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir,
+                               bool *busy_retry)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    if (err == 0 && strcmp(b->inside, b->base_inside) == 0)
+        err = -EBUSY;                           /* the base: open */
+    if (err == 0)
+        drop_cached(global, dir);   /* (idle page caches only; see vfs_unlink) */
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0)
+                err = security_store_guard(fs, relative);
+            if (err == 0 && *relative == '\0')
+                err = dir ? -EBUSY : -EISDIR;
+            if (err == 0 && dir &&
+                (holds_bind_root(fs, relative) || holds_mount_point_dir(fs, relative)))
+                err = -EBUSY;
+            if (err == 0)
+                err = CALLER_MAY(check_remove(fs, relative, &cred));
+            if (err == 0)
+                err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+        /* Busy: perhaps an idle cache of the same file by another name
+         * (vfs_unlink's retry); the caller tries once more. */
+        if (err == -EBUSY && busy_retry != NULL)
+            *busy_retry = drop_cached_volume(global);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+static int remove_beneath(struct vfs_file *base, const char *path, bool dir)
+{
+    bool again = false;
+    int err = remove_beneath_once(base, path, dir, &again);
+    if (err == -EBUSY && again)
+        err = remove_beneath_once(base, path, dir, NULL);
+    return err;
+}
+
+int vfs_unlink_beneath(struct vfs_file *base, const char *path)
+{
+    return remove_beneath(base, path, false);
+}
+
+int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
+{
+    return remove_beneath(base, path, true);
+}
+
 /* --------------------------------------------------------------- setup -- */
 
 /* ------------------------------------------------------------- places -- */

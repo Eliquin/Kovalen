@@ -277,6 +277,13 @@ int  vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
 int  vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
                uint64_t *serial_out, char *relative_out, bool *ignore_case_out);
 int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out);
+
+/* A file or link (vfs_unlink_beneath) or an empty folder
+ * (vfs_rmdir_beneath) below `base` removed, as vfs_unlink and vfs_rmdir
+ * do, the place decided as for vfs_open_beneath and the last part never
+ * followed (a link goes itself). The base itself: -EBUSY. */
+int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
+int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);

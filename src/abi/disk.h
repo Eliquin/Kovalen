@@ -285,6 +285,11 @@ struct disk_status {
 #define DISK_REQ_SET_NAME       (1u << 4)   /* SET: the GPT name             */
 #define DISK_REQ_SET_TYPE       (1u << 5)   /* SET: the type                 */
 #define DISK_REQ_SET_LABEL      (1u << 6)   /* SET: the FAT32 label          */
+/* With UNMOUNT_FIRST: only the boot stick's own boot partitions (wholly
+ * below its boot_end, block.h) may be unmounted; anything else mounted on
+ * the disk refuses the job (-EBUSY) before anything is unmounted. The
+ * "keep your files" setup (session/keepfiles.c) asks for this. */
+#define DISK_REQ_UNMOUNT_BOOT_ONLY (1u << 7)
 
 struct disk_request {
     uint32_t op;                    /* DISK_OP_*                             */

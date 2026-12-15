@@ -302,6 +302,10 @@ enum syscall_number {
 #define LOGIN_FLAG_RECOVERY_KEY 8u      /* root's password is still the
                                          * encrypted homes' recovery key (a
                                          * login used it): change it      */
+#define LOGIN_FLAG_NO_SETTINGS  16u     /* this session's /config is not the
+                                         * person's Settings (they could not
+                                         * be made or shown): read-only, so
+                                         * settings are not kept - say so */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */
