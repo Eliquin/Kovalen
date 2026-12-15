@@ -449,3 +449,44 @@ int64_t net_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, 
     (void)op; (void)a1; (void)a2; (void)a3; (void)a4;
     return -ENOSYS;
 }
+
+/* ---- G7b: the scan and flood guard, the per-app byte counters ----------
+ * The fuzzers drive the stack's parsers; the guard and the byte counts are
+ * tested by their own KTESTs (fwguard_test.c, apps_test.c). Here the guard
+ * blocks nothing and every byte may be sent - so every input reaches the
+ * code under test, as before G7b. */
+#include "net/fwguard.h"
+#include "net/netlog.h"
+
+bool fwguard_refuses(uint32_t source) { (void)source; return false; }
+bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open)
+{
+    (void)source; (void)port; (void)flags; (void)open;
+    return false;
+}
+bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open)
+{
+    (void)source; (void)destination; (void)port; (void)open;
+    return false;
+}
+void fwguard_flush_audit(void) {}
+bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
+{
+    (void)address; (void)until_ms; (void)reason;
+    return false;
+}
+int fwguard_unblock(uint32_t address) { (void)address; return -ENOENT; }
+int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
+{
+    (void)op; (void)a1; (void)a2;
+    return -EINVAL;
+}
+void netlog_count_in(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n; (void)peer; }
+void netlog_count_out(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n; (void)peer; }
+int netlog_may_send(struct sock *s, uint32_t address) { (void)s; (void)address; return 0; }
+
+/* An idle wait (K126) is, for the fuzzers, an ordinary one. */
+int wait_queue_wait_idle(struct wait_queue *q, struct spinlock *lock, uint64_t deadline)
+{
+    return wait_queue_wait(q, lock, deadline);
+}
