@@ -184,6 +184,12 @@ enum security_event_kind {
                                          * a block (net/fwguard.h)         */
     SECURITY_EVENT_NETWORK_CAPPED,      /* an app reached its network cap,
                                          * or root set one (net/netlog.h)  */
+    SECURITY_EVENT_FIREWALL,            /* the firewall changed: a rule, an
+                                         * option, a network, the profile
+                                         * (net/firewall.h, AUDIT)         */
+    SECURITY_EVENT_FIREWALL_REFUSED,    /* the firewall refused: an app's
+                                         * connection, packets a block rule
+                                         * stopped, a change by non-root   */
 };
 
 struct security_event {

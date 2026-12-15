@@ -1,24 +1,37 @@
 /*
- * firewall_test.c - the firewall's rules on disk, under faults (G7).
+ * firewall_test.c - firewall.conf (G7, version 2 in G7b): its text, and
+ * the file on disk under faults. (The rule model itself, profiles,
+ * outgoing rules, timed rules, explain and the record: firewall_rules_test.c.)
  *
  * The rules in memory filter; firewall.conf only carries them across a
- * reboot. What these tests prove is the promise of firewall.c FAILING
- * SAFE: whatever happens to the file - cut short, damaged, a save cut by
- * a power failure at any write, a disk that turns read-only in the middle
- * of a save - the firewall read back from it is never more open than the
- * valid rules: the old rules or the new ones exactly, or fewer, never a
- * rule nobody wrote, never "off" or "pings on" from a damaged file.
+ * reboot. What these tests prove is the promise of firewall_conf.c
+ * FAILING SAFE: whatever happens to the file - cut short, damaged, a save
+ * cut by a power failure at any write, a disk that turns read-only in the
+ * middle of a save - the firewall read back from it is never more open
+ * than the valid rules: the old rules or the new ones exactly, or fewer
+ * (and then, if a rule may be lost, apps strict), never a rule nobody
+ * wrote, never "off" or "pings on" from a damaged file.
  *
  *  firewall_conf_cut_short_anywhere_is_never_more_open
- *      the text the kernel writes, cut after every byte and parsed
- *  firewall_conf_keeps_64_of_the_longest_rules
- *      the old writer put every rule on one line, longer than the reader
- *      took (1,024 bytes): 30 or more long rules were all lost at the next
- *      boot. Now: 16 per line, and long lines of old files read again
+ *      the text the kernel writes, cut after every byte and parsed: never
+ *      a rule not written, never off or pings; a prefix that lost a rule
+ *      knows it (a rule problem)
+ *  firewall_conf_keeps_256_of_the_longest_rules
+ *      every rule and Home network that fits, each line within the
+ *      settings format's 1,024 bytes (a G7 build once wrote one long line
+ *      and lost every rule at the next boot)
+ *  firewall_conf_reads_a_g7_file_as_home_rules
+ *      migration: G7's "allow" lines (one of them 2,700 bytes long) become
+ *      "allow in ... profile home", and are written back as version 2
+ *  firewall_rule_text_reads_back_what_it_writes
+ *      the rule text of abi/net.h: canonical forms, and what it refuses
  *  firewall_store_read_fails_safe
- *      on the RAM file system: a damaged file (forced on, no pings, the
- *      valid rules), a key twice, root's clean "off", the leftovers of a
- *      cut save (.new, .old), a file too big
+ *      on the RAM file system: damaged files (forced on, no pings, strict
+ *      when a rule may be lost: a damaged entry, a wrong count, a damaged
+ *      key, a version from the future, a timed rule), a key twice, root's
+ *      clean "off", damaged networks
+ *  firewall_store_read_finishes_or_undoes_a_cut_save
+ *      the leftovers of a cut save (.new, .old), a file too big
  *  firewall_save_survives_power_cuts_{fat32,exfat,ext4}
  *      firewall_store_write (vfs_save_atomic: write, sync, rename) with
  *      the disk's writes cut after request 0, 1, 2, ... until one run
@@ -29,7 +42,7 @@
  *      and repaired by its own checker, mounted again, and
  *      firewall_store_read must give the old rules or the new ones,
  *      exactly. Over an old file, and as the first save (no file before:
- *      none, or the new one).
+ *      none, or the new one). The rules are of every kind.
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -51,36 +64,56 @@
 /* ------------------------------------------------------------ helpers -- */
 
 /* `n` different rules; set `seed` 1 or 2 gives two sets with nothing in
- * common. Every fourth from a network (the longest text). */
-static size_t make_rules(struct net_fw_rule *rules, size_t n, unsigned seed)
+ * common. Every kind: allow in, allow out for an app, block both; every
+ * fourth from a network, every eighth for a Public network only. */
+static size_t make_rules(struct net_fw_rule2 *rules, size_t n, unsigned seed)
 {
     memset(rules, 0, n * sizeof *rules);
     for (size_t i = 0; i < n; i++) {
-        rules[i].protocol = i % 2 ? NET_FW_PROTO_UDP : NET_FW_PROTO_TCP;
-        rules[i].port_first = (uint16_t)(1000 * seed + 10 * i);
-        rules[i].port_last = (uint16_t)(rules[i].port_first + i % 3);
+        struct net_fw_rule2 *r = &rules[i];
+        r->action = i % 5 == 4 ? NET_FW_BLOCK : NET_FW_ALLOW;
+        r->direction = r->action == NET_FW_BLOCK ? NET_FW_BOTH : i % 3 == 2 ? NET_FW_OUT
+                                                                            : NET_FW_IN;
+        r->protocol = i % 2 ? NET_FW_PROTO_UDP : NET_FW_PROTO_TCP;
+        r->port_first = (uint16_t)(1000 * seed + 10 * i);
+        r->port_last = (uint16_t)(r->port_first + i % 3);
+        r->profiles = i % 8 == 7 ? NET_FW_PROFILE_PUBLIC
+                    : net_fw_default_profiles(r->action, r->direction);
         if (i % 4 == 0) {
-            rules[i].prefix = 24;
-            rules[i].source = 0x0A000000u | (uint32_t)(seed << 16) | (uint32_t)(i << 8);
+            r->prefix = 24;
+            r->peer = 0x0A000000u | (uint32_t)(seed << 16) | (uint32_t)(i << 8);
+        }
+        if (r->direction == NET_FW_OUT) {
+            r->subject_kind = NET_FW_SUBJECT_APP;
+            ksnprintf(r->subject, sizeof r->subject, "app-%u-%lu", seed, (unsigned long)i);
         }
     }
     return n;
 }
 
-static bool rule_in(const struct net_fw_rule *r, const struct net_fw_rule *set, size_t count)
+static bool rule_in(const struct net_fw_rule2 *r, const struct net_fw_rule2 *set, size_t count)
 {
     for (size_t i = 0; i < count; i++)
-        if (memcmp(r, &set[i], sizeof *r) == 0)
+        if (net_fw_rule2_same(r, &set[i]))
             return true;
     return false;
 }
 
+static bool same_rules(const struct net_fw_rule2 *a, const struct net_fw_rule2 *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (!net_fw_rule2_same(&a[i], &b[i]))
+            return false;
+    return true;
+}
+
 /* Does `got` say exactly enabled/ping/rules? */
 static bool same_state(const struct firewall_saved *got, bool enabled, bool ping,
-                       const struct net_fw_rule *rules, size_t count)
+                       const struct net_fw_rule2 *rules, size_t count)
 {
-    return got->problems == 0 && got->enabled == enabled && got->ping == ping &&
-           got->count == count && memcmp(got->rules, rules, count * sizeof *rules) == 0;
+    return got->problems == 0 && got->conf.enabled == enabled && got->conf.ping == ping &&
+           !got->conf.strict && got->conf.count == count &&
+           same_rules(got->conf.rules, rules, count);
 }
 
 static int write_text(const char *path, const char *text, size_t length)
@@ -102,65 +135,100 @@ static bool exists(const char *path)
 
 /* ------------------------------------------------------- the text -- */
 
+static struct firewall_conf conf_a, conf_b;
+
 KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
 {
-    static struct net_fw_rule rules[NET_FW_RULES_MAX], back[NET_FW_RULES_MAX];
-    size_t count = make_rules(rules, 40, 1);
-    char *text = kmalloc(16384);
+    memset(&conf_a, 0, sizeof conf_a);
+    conf_a.count = make_rules(conf_a.rules, 40, 1);
+    conf_a.enabled = true;
+    char *text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
-    size_t n = firewall_format(text, 16384, true, false, rules, count);
-    KCHECK(n < 16384);
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
+    KCHECK(n < FIREWALL_STORE_MAX);
+    const char *version = strstr(text, "version = 2\n");
+    KCHECK(version != NULL);
+    size_t version_end = (size_t)(version - text) + 12;
     bool bad = false;
-    size_t last = 0;
+    size_t last = 0, problems_at_end = 1;
     for (size_t cut = 0; cut <= n && !bad; cut++) {
-        bool enabled = true, ping = false;
-        size_t got = 0;
-        firewall_parse(text, cut, &enabled, &ping, back, NET_FW_RULES_MAX, &got);
+        conf_b.enabled = true;
+        conf_b.ping = false;
+        conf_b.strict = false;
+        struct firewall_parse_info info;
+        size_t problems = firewall_parse(text, cut, &conf_b, &info);
         /* The text says "on, no pings": no prefix of it says otherwise,
-         * and every rule read is one of the rules written. */
-        bad = !enabled || ping || got > count;
-        for (size_t i = 0; i < got && !bad; i++)
-            bad = !rule_in(&back[i], rules, count);
+         * every rule read is one of the rules written, and a prefix that
+         * lost a rule knows it (a rule problem: strict when loaded). */
+        bad = !conf_b.enabled || conf_b.ping || conf_b.count > conf_a.count;
+        for (size_t i = 0; i < conf_b.count && !bad; i++)
+            bad = !rule_in(&conf_b.rules[i], conf_a.rules, conf_a.count);
+        if (!bad && conf_b.count < conf_a.count && cut >= version_end &&
+            info.rule_problems == 0)
+            bad = true;
         if (bad)
-            kprintf("\n      cut at %lu: more open than the text", (unsigned long)cut);
-        last = got;
+            kprintf("\n      cut at %lu: more open than the text (%lu rules, %lu problems)",
+                    (unsigned long)cut, (unsigned long)conf_b.count, (unsigned long)problems);
+        last = conf_b.count;
+        problems_at_end = problems;
     }
     kfree(text);
     KCHECK(!bad);
-    KCHECK_EQ(last, count);                     /* the whole text: every rule */
+    KCHECK_EQ(last, conf_a.count);              /* the whole text: every rule */
+    KCHECK_EQ(problems_at_end, 0);
 
     /* The same with "off, pings on" written: a prefix may say "on" (the
      * line not there yet) - never anything not written. */
-    text = kmalloc(16384);
+    conf_a.enabled = false;
+    conf_a.ping = true;
+    text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
-    n = firewall_format(text, 16384, false, true, rules, count);
+    n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
     for (size_t cut = 0; cut <= n && !bad; cut++) {
-        bool enabled = true, ping = false;
-        size_t got = 0;
-        firewall_parse(text, cut, &enabled, &ping, back, NET_FW_RULES_MAX, &got);
-        for (size_t i = 0; i < got; i++)
-            bad |= !rule_in(&back[i], rules, count);
+        firewall_parse(text, cut, &conf_b, NULL);
+        for (size_t i = 0; i < conf_b.count; i++)
+            bad |= !rule_in(&conf_b.rules[i], conf_a.rules, conf_a.count);
     }
     kfree(text);
     KCHECK(!bad);
 }
 
-KTEST(firewall_conf_keeps_64_of_the_longest_rules)
+KTEST(firewall_conf_keeps_256_of_the_longest_rules)
 {
-    /* "udp 65000-65535 from 192.168.200.0/24": as long as rules get. */
-    static struct net_fw_rule rules[NET_FW_RULES_MAX], back[NET_FW_RULES_MAX];
-    memset(rules, 0, sizeof rules);
-    for (size_t i = 0; i < NET_FW_RULES_MAX; i++) {
-        rules[i].protocol = NET_FW_PROTO_UDP;
-        rules[i].port_first = (uint16_t)(65000 + i);
-        rules[i].port_last = 65535;
-        rules[i].prefix = 24;
-        rules[i].source = 0xC0A8C800u;          /* 192.168.200.0 */
+    /* "allow out udp 65000-65535 to 192.168.200.100/24 app <32 letters>
+     * profile public": as long as rules get (the file has no timed ones). */
+    memset(&conf_a, 0, sizeof conf_a);
+    for (size_t i = 0; i < NET_FW_RULES2_MAX; i++) {
+        struct net_fw_rule2 *r = &conf_a.rules[i];
+        r->action = NET_FW_ALLOW;
+        r->direction = NET_FW_OUT;
+        r->protocol = NET_FW_PROTO_UDP;
+        r->port_first = (uint16_t)(65000 + i);
+        r->port_last = 65535;
+        r->prefix = 24;
+        r->peer = 0xC0A8C800u;                  /* 192.168.200.0 */
+        r->profiles = NET_FW_PROFILE_PUBLIC;
+        r->subject_kind = NET_FW_SUBJECT_APP;
+        memset(r->subject, 'a', NET_FW_APP_NAME_MAX - 3);
+        ksnprintf(r->subject + NET_FW_APP_NAME_MAX - 3, 4, "%03lu", (unsigned long)i);
     }
-    char *text = kmalloc(16384);
+    conf_a.count = NET_FW_RULES2_MAX;
+    conf_a.enabled = true;
+    conf_a.network_count = NET_FW_NETWORKS_MAX;
+    for (size_t i = 0; i < NET_FW_NETWORKS_MAX; i++) {
+        struct net_fw_network *nw = &conf_a.networks[i];
+        memset(nw, 0, sizeof *nw);
+        nw->gateway_mac[0] = 0x52;
+        nw->gateway_mac[5] = (uint8_t)(i + 1);
+        nw->ssid_len = 32;
+        memset(nw->ssid, i % 2 ? '"' : '\n', 32); /* any bytes */
+        nw->flags = NET_FW_NETWORK_WIRELESS;
+        nw->profile = NET_FW_PROFILE_HOME;
+    }
+    char *text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
-    size_t n = firewall_format(text, 16384, true, false, rules, NET_FW_RULES_MAX);
-    bool fits = n < 16384;
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
+    bool fits = n < FIREWALL_STORE_MAX;
     /* No line longer than the settings format's 1,024 bytes. */
     size_t longest = 0, line = 0;
     for (size_t i = 0; i < n; i++) {
@@ -168,40 +236,129 @@ KTEST(firewall_conf_keeps_64_of_the_longest_rules)
         if (line > longest)
             longest = line;
     }
-    bool enabled = false, ping = true;
-    size_t count = 0;
-    size_t problems = firewall_parse(text, n, &enabled, &ping, back, NET_FW_RULES_MAX, &count);
+    conf_b.enabled = false;
+    conf_b.ping = true;
+    struct firewall_parse_info info;
+    size_t problems = firewall_parse(text, n, &conf_b, &info);
     kfree(text);
     KCHECK(fits);
     KCHECK(longest <= 1024);
     KCHECK_EQ(problems, 0);
-    KCHECK(enabled && !ping);
-    KCHECK_EQ(count, NET_FW_RULES_MAX);
-    KCHECK_EQ(memcmp(back, rules, sizeof rules), 0);
+    KCHECK(!info.migrated);
+    KCHECK(conf_b.enabled && !conf_b.ping);
+    KCHECK_EQ(conf_b.count, NET_FW_RULES2_MAX);
+    KCHECK(same_rules(conf_b.rules, conf_a.rules, NET_FW_RULES2_MAX));
+    KCHECK_EQ(conf_b.network_count, NET_FW_NETWORKS_MAX);
+    KCHECK_EQ(memcmp(conf_b.networks, conf_a.networks, sizeof conf_a.networks), 0);
+}
 
-    /* A file an older build wrote: all 64 on one line of about 2,700
-     * bytes. Read again now. */
-    char *old = kmalloc(16384);
+KTEST(firewall_conf_reads_a_g7_file_as_home_rules)
+{
+    /* A file G7 wrote: no version, "allow" lines (one of them long, as
+     * the oldest builds wrote it), an unknown key (G7's leniency). */
+    char *old = kmalloc(8192);
     KCHECK(old != NULL);
-    size_t o = (size_t)ksnprintf(old, 16384, "[firewall]\nenabled = true\nping = false\nallow = [");
-    for (size_t i = 0; i < NET_FW_RULES_MAX; i++) {
-        char rule[NET_FW_RULE_TEXT_MAX];
-        net_fw_rule_format(&rules[i], rule, sizeof rule);
-        o += (size_t)ksnprintf(old + o, 16384 - o, "%s\"%s\"", i ? ", " : "", rule);
-    }
-    o += (size_t)ksnprintf(old + o, 16384 - o, "]\n");
-    problems = firewall_parse(old, o, &enabled, &ping, back, NET_FW_RULES_MAX, &count);
+    size_t o = (size_t)ksnprintf(old, 8192, "[firewall]\nenabled = true\nping = true\n"
+                                 "colour = blue\nallow = [");
+    for (size_t i = 0; i < NET_FW_RULES_MAX; i++)
+        o += (size_t)ksnprintf(old + o, 8192 - o, "%s\"udp %lu-65535 from 192.168.200.0/24\"",
+                               i ? ", " : "", (unsigned long)(65000 + i));
+    o += (size_t)ksnprintf(old + o, 8192 - o, "]\nallow = [\"tcp 22\"]\n");
+    struct firewall_parse_info info;
+    conf_b.enabled = false;
+    conf_b.ping = false;
+    size_t problems = firewall_parse(old, o, &conf_b, &info);
     kfree(old);
     KCHECK(o > 2048);
     KCHECK_EQ(problems, 0);
-    KCHECK_EQ(count, NET_FW_RULES_MAX);
+    KCHECK(info.migrated);
+    KCHECK(conf_b.enabled && conf_b.ping);
+    KCHECK_EQ(conf_b.count, NET_FW_RULES_MAX + 1);
+    struct net_fw_rule2 want;
+    KCHECK(net_fw_rule2_parse("allow in tcp 22 profile home", &want));
+    KCHECK(net_fw_rule2_same(&conf_b.rules[NET_FW_RULES_MAX], &want));
+    KCHECK(net_fw_rule2_parse("allow in udp 65000-65535 from 192.168.200.0/24 profile home",
+                              &want));
+    KCHECK(net_fw_rule2_same(&conf_b.rules[0], &want));
+    /* Written again, it is a version 2 file that reads back the same. */
+    char *text = kmalloc(FIREWALL_STORE_MAX);
+    KCHECK(text != NULL);
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_b);
+    problems = firewall_parse(text, n, &conf_a, &info);
+    kfree(text);
+    KCHECK_EQ(problems, 0);
+    KCHECK(!info.migrated);
+    KCHECK_EQ(conf_a.count, conf_b.count);
+    KCHECK(same_rules(conf_a.rules, conf_b.rules, conf_b.count));
+}
+
+KTEST(firewall_rule_text_reads_back_what_it_writes)
+{
+    static const char *const good[][2] = {
+        { "allow tcp 80", "allow in tcp 80 profile home" },
+        { "allow in tcp 22 from 192.168.1.7/24", "allow in tcp 22 from 192.168.1.0/24 profile home" },
+        { "allow out tcp 443 to 1.2.3.0/24 app mail", "allow out tcp 443 to 1.2.3.0/24 app mail profile all" },
+        { "block both with 10.0.0.5", "block both with 10.0.0.5 profile all" },
+        { "block with 10.0.0.0/8 profile public", "block both with 10.0.0.0/8 profile public" },
+        { "block in udp", "block in udp profile all" },
+        { "block out any app game", "block out app game profile all" },
+        { "allow in tcp 8080 app httpd for 30m", "allow in tcp 8080 app httpd profile home for 30m" },
+        { "allow in udp 5000-5010 profile all for 90s", "allow in udp 5000-5010 profile all for 90s" },
+        { "allow in tcp 1-65535 for 2h", "allow in tcp profile home for 2h" },
+        { "block in tcp 22 for 7d", "block in tcp 22 profile all for 7d" },
+        { "allow in any from 192.168.1.5 profile all", "allow in any from 192.168.1.5 profile all" },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        struct net_fw_rule2 r, back;
+        char text[NET_FW_RULE2_TEXT_MAX];
+        bool parsed = net_fw_rule2_parse(good[i][0], &r);
+        if (parsed)
+            net_fw_rule2_format(&r, text, sizeof text);
+        bool same = parsed && strcmp(text, good[i][1]) == 0 &&
+                    net_fw_rule2_parse(text, &back) && net_fw_rule2_same(&r, &back) &&
+                    r.duration_s == back.duration_s;
+        if (!same)
+            kprintf("\n      \"%s\" -> \"%s\"", good[i][0], parsed ? text : "(refused)");
+        ok &= same;
+    }
+    KCHECK(ok);
+    static const char *const bad[] = {
+        "", "allow", "deny tcp 80", "allow both tcp 80",     /* allow both: no */
+        "allow out tcp 443",                                  /* out needs an app */
+        "allow in tcp 0", "allow in tcp 80-79", "allow in tcp 65536",
+        "allow in any 80", "allow in tcp 80 to 1.2.3.4",      /* `to` is for out */
+        "block both from 1.2.3.4", "allow in tcp 80 from 1.2.3.4/33",
+        "allow in tcp 80 app Mail", "allow in tcp 80 app -x",
+        "allow in tcp 80 app aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", /* 33 letters */
+        "allow in tcp 80 profile office", "allow in tcp 80 for 0m",
+        "allow in tcp 80 for 8d", "allow in tcp 80 for 5", "allow in tcp 80 for 5w",
+        "allow in tcp 80 profile home app x",                 /* order */
+        "allow in tcp 80 extra", "block both with 1.2.3.4 1.2.3.5",
+        "allow in from 1.2.3.4",                              /* no protocol */
+        "block in any with 1.2.3.4",                          /* `with` is for both */
+    };
+    bool refused = true;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        struct net_fw_rule2 r;
+        if (net_fw_rule2_parse(bad[i], &r)) {
+            kprintf("\n      \"%s\" was taken", bad[i]);
+            refused = false;
+        }
+    }
+    KCHECK(refused);
 }
 
 /* ------------------------------------------- reading the file, failing -- */
 
+static int write_text_all(const char *path, const char *text)
+{
+    return write_text(path, text, strlen(text));
+}
+
 static int read_text(const char *text, struct firewall_saved *out)
 {
-    int err = write_text(RAM_CONF, text, strlen(text));
+    int err = write_text_all(RAM_CONF, text);
     return err < 0 ? err : firewall_store_read(RAM_CONF, out);
 }
 
@@ -211,25 +368,63 @@ KTEST(firewall_store_read_fails_safe)
     KCHECK(got != NULL);
     int err;
 
-    /* Damaged: "off" and "pings" are not believed; the valid rule stays. */
+    /* A G7 file, damaged: "off" and "pings" are not believed; the valid
+     * rules stay (Home only); its allow rules can't be an app's, so apps
+     * are not made strict. */
     err = read_text("[firewall]\nenabled = false\nping = true\n"
                     "allow = [\"tcp 80\", \"bogus\", \"udp 53\"]\n", got);
-    bool damaged_ok = err == 0 && got->problems == 1 && got->enabled && !got->ping &&
-                      got->forced_on && got->count == 2 && got->rules[0].port_first == 80;
+    bool damaged_ok = err == 0 && got->problems == 1 && got->conf.enabled && !got->conf.ping &&
+                      !got->conf.strict && got->forced && got->conf.count == 2 &&
+                      got->conf.rules[0].port_first == 80 && got->migrated &&
+                      got->conf.rules[0].profiles == NET_FW_PROFILE_HOME;
     /* Cut in the middle of a rule: that rule is lost, not widened. */
     err = read_text("[firewall]\nenabled = true\nallow = [\"tcp 22\", \"tcp 23 from 10.1", got);
-    bool cut_ok = err == 0 && got->problems == 1 && got->enabled && got->count == 1 &&
-                  got->rules[0].port_first == 22 && got->rules[0].prefix == 0;
+    bool cut_ok = err == 0 && got->problems == 1 && got->conf.enabled &&
+                  got->conf.count == 1 && got->conf.rules[0].port_first == 22 &&
+                  got->conf.rules[0].prefix == 0;
     /* A key twice: which one did root mean? Neither "off" is taken. */
-    err = read_text("[firewall]\nenabled = true\nenabled = false\n", got);
-    bool twice_ok = err == 0 && got->problems == 1 && got->enabled;
+    err = read_text("[firewall]\nenabled = true\nenabled = false\nallow = []\n", got);
+    bool twice_ok = err == 0 && got->problems == 1 && got->conf.enabled;
     /* Root's own clean "off" (with its rules) is root's choice. */
-    err = read_text("[firewall]\nenabled = false\nping = true\nallow = [\"tcp 80\"]\n", got);
-    bool off_ok = err == 0 && got->problems == 0 && !got->enabled && got->ping &&
-                  !got->forced_on && got->count == 1;
-    /* An empty file (damage that left nothing): on, no rules. */
+    err = read_text("[firewall]\nversion = 2\nenabled = false\nping = true\nstrict = false\n"
+                    "rules = 1\nrule = [\"allow in tcp 80 profile all\"]\nnetwork = []\n", got);
+    bool off_ok = err == 0 && got->problems == 0 && !got->conf.enabled && got->conf.ping &&
+                  !got->forced && got->conf.count == 1 && !got->migrated;
+    /* An empty file (damage that left nothing): on, no rules, strict. */
     err = read_text("", got);
-    bool empty_ok = err == 0 && got->enabled && !got->ping && got->count == 0;
+    bool empty_ok = err == 0 && got->conf.enabled && !got->conf.ping && got->conf.count == 0 &&
+                    got->conf.strict && got->problems == 1;
+    /* Version 2, a rule entry damaged: it may have been an app's last
+     * outgoing allow rule - strict, so no app gets out without one. */
+    err = read_text("[firewall]\nversion = 2\nstrict = false\nrules = 2\n"
+                    "rule = [\"allow out tcp 443 app mail profile all\", \"allow out tc\"]\n",
+                    got);
+    bool strict_ok = err == 0 && got->problems == 2 && got->conf.strict && got->forced &&
+                     got->conf.count == 1;
+    /* Version 2, every entry whole but a line gone (the count says 2): a
+     * rule was lost - strict. */
+    err = read_text("[firewall]\nversion = 2\nrules = 2\n"
+                    "rule = [\"block both with 10.0.0.5 profile all\"]\n", got);
+    bool count_ok = err == 0 && got->problems == 1 && got->conf.strict && got->conf.count == 1;
+    /* Version 2, a `rule` key damaged into another word: not ignored. */
+    err = read_text("[firewall]\nversion = 2\nrules = 1\n"
+                    "rulf = [\"block both with 10.0.0.5 profile all\"]\n", got);
+    bool key_ok = err == 0 && got->problems == 2 && got->conf.strict && got->conf.count == 0;
+    /* A version from the future: damage, as far as this kernel can tell. */
+    err = read_text("[firewall]\nversion = 3\nrules = 0\n", got);
+    bool future_ok = err == 0 && got->problems == 1 && got->conf.strict;
+    /* A timed rule is never written: in the file it is damage. */
+    err = read_text("[firewall]\nversion = 2\nrules = 1\n"
+                    "rule = [\"allow in tcp 80 profile home for 30m\"]\n", got);
+    bool timed_ok = err == 0 && got->problems >= 1 && got->conf.count == 0;
+    /* Networks: a damaged entry is skipped (a network forgotten is
+     * Public: narrower), others stay; no strict for that alone. */
+    err = read_text("[firewall]\nversion = 2\nrules = 0\nrule = []\n"
+                    "network = [\"home 525400123456 4b6f76\", \"home 52540012\", "
+                    "\"home 000000000000\", \"office 525400123457\"]\n", got);
+    bool networks_ok = err == 0 && got->problems == 3 && !got->conf.strict &&
+                       got->conf.network_count == 1 && got->conf.networks[0].ssid_len == 3 &&
+                       got->conf.networks[0].gateway_mac[5] == 0x56;
     kfree(got);
     vfs_unlink(RAM_CONF);
     KCHECK(damaged_ok);
@@ -237,6 +432,12 @@ KTEST(firewall_store_read_fails_safe)
     KCHECK(twice_ok);
     KCHECK(off_ok);
     KCHECK(empty_ok);
+    KCHECK(strict_ok);
+    KCHECK(count_ok);
+    KCHECK(key_ok);
+    KCHECK(future_ok);
+    KCHECK(timed_ok);
+    KCHECK(networks_ok);
 }
 
 KTEST(firewall_store_read_finishes_or_undoes_a_cut_save)
@@ -250,8 +451,9 @@ KTEST(firewall_store_read_finishes_or_undoes_a_cut_save)
     KCHECK_EQ(write_text(RAM_CONF ".new", junk, sizeof junk - 1), 0);
     int err = firewall_store_read(RAM_CONF, got);
     bool new_gone = !exists(RAM_CONF ".new");
-    bool file_ok = err == 0 && got->problems == 0 && got->enabled && got->count == 1 &&
-                   got->rules[0].port_first == 80 && got->rules[0].port_last == 80;
+    bool file_ok = err == 0 && got->problems == 0 && got->conf.enabled &&
+                   got->conf.count == 1 && got->conf.rules[0].port_first == 80 &&
+                   got->conf.rules[0].port_last == 80;
     /* Only a .new (the first save, cut before its rename): it may be
      * half written - not believed, deleted; no file. */
     vfs_unlink(RAM_CONF);
@@ -261,13 +463,14 @@ KTEST(firewall_store_read_finishes_or_undoes_a_cut_save)
     /* An older build's swap cut between its two renames: .old is put back. */
     KCHECK_EQ(write_text(RAM_CONF ".old", good, sizeof good - 1), 0);
     int from_old = firewall_store_read(RAM_CONF, got);
-    bool old_ok = from_old == 0 && got->count == 1 && !exists(RAM_CONF ".old");
+    bool old_ok = from_old == 0 && got->conf.count == 1 && !exists(RAM_CONF ".old");
     /* A file too big to be firewall.conf: an error, and the caller keeps
      * the firewall as it is (store_load). */
-    char *big = kmalloc(17 * 1024);
+    size_t big_size = FIREWALL_STORE_MAX + 1024;
+    char *big = kmalloc(big_size);
     KCHECK(big != NULL);
-    memset(big, '#', 17 * 1024);
-    KCHECK_EQ(write_text(RAM_CONF, big, 17 * 1024), 0);
+    memset(big, '#', big_size);
+    KCHECK_EQ(write_text(RAM_CONF, big, big_size), 0);
     kfree(big);
     int too_big = firewall_store_read(RAM_CONF, got);
     kfree(got);
@@ -288,7 +491,9 @@ KTEST(firewall_store_read_finishes_or_undoes_a_cut_save)
 #define OLD_RULES 20
 #define NEW_RULES 40
 
-static struct net_fw_rule old_rules[NET_FW_RULES_MAX], new_rules[NET_FW_RULES_MAX];
+static struct firewall_conf old_conf, new_conf;
+#define old_rules old_conf.rules
+#define new_rules new_conf.rules
 
 /* What the file on the volume says: 0 the old state, 1 the new one, 2 no
  * file, -1 anything else (printed). */
@@ -302,8 +507,8 @@ static int judge(struct firewall_saved *got, bool first_save, const char *when)
     if (err == 0 && same_state(got, true, true, new_rules, NEW_RULES))
         return 1;
     kprintf("\n      %s: read %s, %lu rules, %lu problems, enabled %d, ping %d", when,
-            error_name(err), (unsigned long)got->count, (unsigned long)got->problems,
-            got->enabled, got->ping);
+            error_name(err), (unsigned long)got->conf.count, (unsigned long)got->problems,
+            got->conf.enabled, got->conf.ping);
     return -1;
 }
 
@@ -322,7 +527,7 @@ static void cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v, bool f
             powercut_arm_writes(cut, (enum powercut_mode)mode);
             int result = ktest_volume_mount(v);
             if (result == 0)
-                result = firewall_store_write(CONF, true, true, new_rules, NEW_RULES);
+                result = firewall_store_write(CONF, &new_conf);
             bool lost = powercut_dropped();
             /* A disk that failed: the rules read back from it as it is
              * now, read-only, before anything is repaired. */
@@ -366,8 +571,11 @@ static void cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v, bool f
 
 static void power_cuts(struct ktest_context *ktest_ctx, enum ktest_fs kind)
 {
-    make_rules(old_rules, OLD_RULES, 1);
-    make_rules(new_rules, NEW_RULES, 2);
+    memset(&old_conf, 0, sizeof old_conf);
+    memset(&new_conf, 0, sizeof new_conf);
+    old_conf.count = make_rules(old_rules, OLD_RULES, 1);
+    new_conf.count = make_rules(new_rules, NEW_RULES, 2);
+    old_conf.enabled = new_conf.enabled = new_conf.ping = true;
     struct firewall_saved *got = kmalloc(sizeof *got);
     KCHECK(got != NULL);
     bool set_up = true;
@@ -381,7 +589,7 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum ktest_fs kind)
         }
         err = ktest_volume_mount(&v);
         if (err == 0 && !first_save)
-            err = firewall_store_write(CONF, true, false, old_rules, OLD_RULES);
+            err = firewall_store_write(CONF, &old_conf);
         int unmount = ktest_volume_unmount(&v);
         if (err == 0 && unmount == 0) {
             powercut_mark();

@@ -100,6 +100,55 @@
  *   written to the kernel log and to root's /config/firewall.conf, which
  *   is read again at boot.
  *
+ *   The operations above are G7's: they see and change "allow in" rules
+ *   for any program (struct net_fw_rule). A rule NET_FW_ADD makes holds
+ *   on Home networks only (G7b: an unknown network is Public, nothing
+ *   in); NET_FW_RULES lists the rules that are of that kind, NET_FW_STATUS
+ *   counts every rule.
+ *
+ * THE RULE MODEL (G7b, 56-61; src/net/firewall.h says how a packet is
+ * decided): rules that allow or block, in, out or both, for any program
+ * or for one installed app, on Home networks, Public ones or both, for
+ * good or for a while - each with a hit counter and its last use.
+ *
+ *   SYS_NET(NET_FW_RULE_ADD, const struct net_fw_rule2 *rule)    -> id
+ *       Add a rule (net_fw_rule2_valid; `id`, counters and times are
+ *       the kernel's and ignored). Returns its id (1, 2, ...; never
+ *       reused in one boot). -EEXIST the same rule is there (same
+ *       definition), -ENOSPC NET_FW_RULES2_MAX reached, -EINVAL not a
+ *       valid rule, -ENOSYS an agent as the subject (not yet).
+ *       A rule with `duration_s` ends by itself then, and is never
+ *       saved: it lasts until then or the next start, whichever is first.
+ *   SYS_NET(NET_FW_RULE_REMOVE, uint32_t id)                     -> 0
+ *       -ENOENT no such rule (or it has ended).
+ *   SYS_NET(NET_FW_REPORT, void *out, size_t size)               -> 0
+ *       The firewall as one versioned record: a struct net_fw_report,
+ *       then as many struct net_fw_rule2 (with their counters) as fit
+ *       in `size`, from `rule_offset` on, each `rule_size` bytes. `size`
+ *       at least NET_FW_REPORT_SIZE_V1 (else -EINVAL). Fields are only
+ *       ever added at the end. Anyone may read it; what is private is
+ *       left out for those who may not see it (NET_FW_REPORT_REDACTED):
+ *       the gateway's MAC address for anyone but root, the Wi-Fi name for
+ *       anyone but root and the person logged in, and the counters of
+ *       rules about an app (when it was last used) for anyone but root.
+ *   SYS_NET(NET_FW_EXPLAIN, struct net_fw_explain *io)           -> 0
+ *       Which rule decides a packet or a connection, and why, in which
+ *       profile (docs/AI.md 3.1, P6): the question in the first fields,
+ *       the answer written to the rest. Only asks: nothing is counted.
+ *   SYS_NET(NET_FW_NETWORK_SET, const struct net_fw_network *n)  -> 0
+ *       Root: mark a network Home (`profile` NET_FW_PROFILE_HOME) or
+ *       forget it (NET_FW_PROFILE_PUBLIC: unknown networks are Public).
+ *       With NET_FW_NETWORK_CURRENT in `flags` it is every network this
+ *       machine is on now (-ENOENT none, or one that can't be known yet:
+ *       no gateway, its MAC address not learned, Wi-Fi not connected);
+ *       else the one named by `gateway_mac` and the Wi-Fi name. Saved in
+ *       firewall.conf. -ENOSPC NET_FW_NETWORKS_MAX known already; -EEXIST
+ *       already Home; -ENOENT (forgetting) not Home.
+ *   SYS_NET(NET_FW_NETWORKS, struct net_fw_network *out, size_t max) -> n
+ *       The networks marked Home. Root and the person logged in only
+ *       (-EPERM): where this machine is at home is private; the MAC
+ *       addresses for root only (zeros and NET_FW_NETWORK_MAC_HIDDEN).
+ *
  * THE NETWORK AS ONE RECORD, THE SWITCH, THE CONNECTION LOG (80-87; G7,
  * docs/AI.md FR-05, FR-08, P5 and "no hidden network transfers"; the
  * kernel side is src/net/netaccess.c and src/net/netlog.c):
@@ -168,7 +217,7 @@
  * person logged in. NET_WIFI_FLAG_POWER_SAVE(_OFF) in the status say
  * what is in effect. */
 #define NET_WIFI_POWER_SAVE 42u
-/* The firewall: 48-63 (48-55 used so far). */
+/* The firewall: 48-63 (48-61 used so far; 62-63 free). */
 #define NET_FW_STATUS       48u
 #define NET_FW_RULES        49u
 #define NET_FW_ADD          50u
@@ -177,6 +226,12 @@
 #define NET_FW_DROPS        53u
 #define NET_FW_CHECK        54u
 #define NET_FW_CLEAR        55u
+#define NET_FW_RULE_ADD     56u
+#define NET_FW_RULE_REMOVE  57u
+#define NET_FW_REPORT       58u
+#define NET_FW_EXPLAIN      59u
+#define NET_FW_NETWORK_SET  60u
+#define NET_FW_NETWORKS     61u
 
 /* (64-70 are the network service's, abi/netservice.h.) */
 #define NET_REPORT          80u
@@ -631,6 +686,534 @@ static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, si
             p = net_fw_put_text(p, end, "/");
             p = net_fw_put_number(p, end, r->prefix);
         }
+    }
+    *p = '\0';
+}
+
+/* ---- the firewall's rule model (G7b) ------------------------------------ */
+
+#define NET_FW_RULES2_MAX       256     /* rules of every kind, at most       */
+#define NET_FW_NETWORKS_MAX     16      /* networks marked Home, at most      */
+#define NET_FW_SUBJECT_MAX      40      /* an app's name and its '\0' (32 + 1) */
+#define NET_FW_APP_NAME_MAX     32      /* = APPS_NAME_MAX (security/apps.h)  */
+#define NET_FW_DURATION_MAX     (7u * 24 * 3600)    /* a timed rule: a week at most */
+#define NET_FW_RULE2_TEXT_MAX   128     /* net_fw_rule2_format: always enough */
+
+/* `action` */
+#define NET_FW_ALLOW            1u
+#define NET_FW_BLOCK            2u
+/* `direction`: what comes in (a new connection or datagram from the
+ * network), what goes out (a connection or datagram a program here
+ * starts), or both (a block rule only). */
+#define NET_FW_IN               1u
+#define NET_FW_OUT              2u
+#define NET_FW_BOTH             3u
+/* `protocol`: NET_FW_PROTO_TCP, NET_FW_PROTO_UDP, or any (pings too). */
+#define NET_FW_PROTO_ANY        0u
+/* `profiles`: on which networks the rule holds. A network root marked
+ * Home is Home; every other one is Public (firewall.h, PROFILES). */
+#define NET_FW_PROFILE_HOME     1u
+#define NET_FW_PROFILE_PUBLIC   2u
+#define NET_FW_PROFILE_ALL      3u
+/* `subject_kind`: whose traffic. An app is named by its installed name,
+ * which the kernel gives a program only after the app passed the hash
+ * rule (security/apps.h) - so a rule about an app can't be claimed by a
+ * program that merely calls itself that. Agents (docs/AI.md FR-04) will
+ * be subjects of their own kind; refused until they exist. */
+#define NET_FW_SUBJECT_ANY      0u
+#define NET_FW_SUBJECT_APP      1u
+#define NET_FW_SUBJECT_AGENT    2u      /* reserved: -ENOSYS today       */
+/* `flags` (the kernel's; 0 when adding) */
+#define NET_FW_RULE_TEMPORARY   (1u << 0)   /* the kernel's own, never saved */
+#define NET_FW_RULE_TIMED       (1u << 1)   /* ends at `expires_ms`          */
+
+/* NET_FW_STATUS / NET_FW_REPORT flags added by G7b. */
+#define NET_FW_STRICT           (1u << 4)   /* every app needs an outgoing
+                                               allow rule (NET_FW_OPT_STRICT) */
+#define NET_FW_FORCED           (1u << 5)   /* firewall.conf was damaged: on,
+                                               no pings, strict - whatever it
+                                               said (firewall.c FAILING SAFE) */
+#define NET_FW_NETWORK_PENDING  (1u << 6)   /* a network is up whose gateway
+                                               isn't known yet: Public       */
+#define NET_FW_REPORT_REDACTED  (1u << 7)   /* NET_FW_REPORT: parts left out
+                                               for this caller               */
+/* NET_FW_SET: 1 makes every installed app need an outgoing allow rule
+ * (apps without one get nothing out); 0, the default, lets an app without
+ * outgoing rules use the network as its `network` line says (G7). */
+#define NET_FW_OPT_STRICT       3u
+
+/*
+ * A rule. What decides a packet (firewall.h, HOW A PACKET IS DECIDED):
+ * a matching block rule wins over every allow rule; replies to what this
+ * machine started always pass in, unless a block rule names their peer.
+ */
+struct net_fw_rule2 {
+    uint32_t id;                /* the kernel's (0 when adding)               */
+    uint8_t  action;            /* NET_FW_ALLOW / NET_FW_BLOCK                */
+    uint8_t  direction;         /* NET_FW_IN / _OUT / _BOTH                   */
+    uint8_t  protocol;          /* NET_FW_PROTO_TCP / _UDP / _ANY             */
+    uint8_t  prefix;            /* 0 = any peer, else bits of `peer` (1-32)   */
+    uint16_t port_first;        /* TCP/UDP: 1..65535; ANY: 0                  */
+    uint16_t port_last;         /* port_first..65535; ANY: 0                  */
+    uint32_t peer;              /* the other end's network (prefix > 0)       */
+    uint8_t  profiles;          /* NET_FW_PROFILE_*                           */
+    uint8_t  subject_kind;      /* NET_FW_SUBJECT_*                           */
+    uint16_t flags;             /* NET_FW_RULE_*                              */
+    uint32_t duration_s;        /* 0 for good, else 1..NET_FW_DURATION_MAX    */
+    uint64_t expires_ms;        /* uptime when it ends (0: never)             */
+    uint64_t created_ms;        /* uptime when it was added (or read)         */
+    uint64_t hits;              /* packets / connections it decided           */
+    uint64_t last_used_ms;      /* uptime of the last (0: never)              */
+    char     subject[NET_FW_SUBJECT_MAX];   /* the app; '\0'-padded           */
+    uint8_t  reserved[16];      /* 0                                          */
+};
+_Static_assert(sizeof(struct net_fw_rule2) == 112, "struct net_fw_rule2 is ABI");
+
+/* A network, as the firewall knows it: the gateway's MAC address and, on
+ * Wi-Fi, the network's name. Both must match for a network to be one
+ * root marked Home - a stranger's access point with the same name has
+ * another gateway. Ethernet has no name (ssid_len 0). */
+#define NET_FW_NETWORK_CURRENT  (1u << 0)   /* SET: the network now          */
+#define NET_FW_NETWORK_WIRELESS (1u << 1)   /* it is a Wi-Fi network         */
+#define NET_FW_NETWORK_MAC_HIDDEN (1u << 2) /* not root: gateway_mac zeros   */
+#define NET_FW_NETWORK_SSID_HIDDEN (1u << 3) /* not root nor the person
+                                               logged in: no name            */
+#define NET_FW_NETWORK_UNKNOWN  (1u << 4)   /* the gateway's MAC isn't known
+                                               yet (or there is no gateway)  */
+struct net_fw_network {
+    uint8_t  gateway_mac[6];
+    uint8_t  ssid_len;          /* 0..NET_WIFI_SSID_MAX; 0 = wired            */
+    uint8_t  profile;           /* NET_FW_PROFILE_HOME / _PUBLIC              */
+    uint8_t  ssid[32];          /* the name's bytes (any bytes)               */
+    uint32_t flags;             /* NET_FW_NETWORK_*                           */
+    uint32_t gateway;           /* NET_FW_REPORT: its IPv4 address            */
+    uint8_t  reserved[8];       /* 0                                          */
+};
+_Static_assert(sizeof(struct net_fw_network) == 56, "struct net_fw_network is ABI");
+
+/* NET_FW_REPORT: the header; the rules follow at `rule_offset`. */
+#define NET_FW_REPORT_VERSION   1u
+struct net_fw_report {
+    uint32_t version;           /* NET_FW_REPORT_VERSION of what was written  */
+    uint32_t size;              /* bytes written, rules included              */
+    uint32_t flags;             /* NET_FW_ENABLED, _PING, _LOADED, _UNSAVED,
+                                   _STRICT, _FORCED, _NETWORK_PENDING,
+                                   _REPORT_REDACTED                           */
+    uint32_t profile;           /* NET_FW_PROFILE_HOME / _PUBLIC, now         */
+    uint32_t rule_count;        /* rules there are                            */
+    uint32_t rules_written;     /* of them, after the header                  */
+    uint32_t rule_size;         /* sizeof(struct net_fw_rule2) of the kernel  */
+    uint32_t rule_offset;       /* where the first rule is                    */
+    uint32_t networks_known;    /* networks marked Home                       */
+    uint32_t networks_up;       /* networks this machine is on now            */
+    uint64_t generation;        /* changes with every change of the rules     */
+    uint64_t profile_since_ms;  /* uptime when the profile last changed       */
+    uint64_t profile_changes;   /* since boot                                 */
+    struct net_fw_network network;  /* the network now (the first if more)    */
+    uint64_t dropped_tcp, dropped_udp, dropped_icmp;  /* as NET_FW_STATUS     */
+    uint64_t allowed;           /* new connections / datagrams let in         */
+    uint64_t blocked_in;        /* packets a block rule stopped coming in     */
+    uint64_t blocked_out;       /* connections / datagrams a block rule
+                                   stopped going out                          */
+    uint64_t app_refused;       /* an app's outgoing rules (or strict) said no */
+    uint64_t rules_ended;       /* timed rules that ran out, since boot       */
+    uint64_t uptime_ms;         /* when this record was taken                 */
+    uint8_t  reserved[64];      /* 0                                          */
+};
+#define NET_FW_REPORT_SIZE_V1   256u
+_Static_assert(sizeof(struct net_fw_report) == NET_FW_REPORT_SIZE_V1,
+               "struct net_fw_report is ABI");
+
+/* NET_FW_EXPLAIN. The question: */
+struct net_fw_explain {
+    uint8_t  direction;         /* NET_FW_IN or NET_FW_OUT                    */
+    uint8_t  protocol;          /* NET_FW_PROTO_TCP / _UDP / _ICMP (a ping)   */
+    uint16_t port;              /* ours (in) or theirs (out); 0 for ICMP      */
+    uint32_t peer;              /* the other machine                          */
+    uint32_t flags;             /* NET_FW_EXPLAIN_REPLY: a reply to traffic
+                                   this machine started (in)                  */
+    uint32_t reserved;          /* 0                                          */
+    char     app[NET_FW_SUBJECT_MAX];   /* the app ("": a system program; in:
+                                   the listening program's app)               */
+    /* The answer (written by the kernel): */
+    uint32_t verdict;           /* NET_FW_VERDICT_*                           */
+    uint32_t reason;            /* NET_FW_REASON_*                            */
+    uint32_t profile;           /* the profile it was decided in              */
+    uint32_t rule_id;           /* the rule that decided (0: no rule)         */
+    struct net_fw_rule2 rule;   /* that rule (zeros: none)                    */
+    char     text[192];         /* the answer in words, '\0'-terminated       */
+};
+_Static_assert(sizeof(struct net_fw_explain) == 376, "struct net_fw_explain is ABI");
+
+#define NET_FW_EXPLAIN_REPLY    (1u << 0)
+
+#define NET_FW_VERDICT_ALLOW    1u
+#define NET_FW_VERDICT_BLOCK    2u
+
+#define NET_FW_REASON_BLOCK_RULE    1u  /* a block rule names it              */
+#define NET_FW_REASON_ALLOW_RULE    2u  /* an allow rule lets it              */
+#define NET_FW_REASON_DEFAULT_IN    3u  /* nothing allows it in: default deny */
+#define NET_FW_REASON_OFF           4u  /* the firewall is off                */
+#define NET_FW_REASON_REPLY         5u  /* a reply to our own traffic         */
+#define NET_FW_REASON_PING_PUBLIC   6u  /* a Public network: no pings         */
+#define NET_FW_REASON_PING_OFF      7u  /* pings are switched off             */
+#define NET_FW_REASON_PING_ON       8u  /* pings are switched on (Home)       */
+#define NET_FW_REASON_SYSTEM        9u  /* out: a system program, no rule
+                                           limits it                          */
+#define NET_FW_REASON_APP_NO_RULES  10u /* out: the app has no outgoing rules:
+                                           its `network` line decides (G7)    */
+#define NET_FW_REASON_APP_NOT_LISTED 11u /* out: the app's outgoing rules
+                                           don't name this                    */
+#define NET_FW_REASON_STRICT        12u /* out: strict, and the app has no
+                                           outgoing rule                      */
+#define NET_FW_REASON_GUARD         13u /* in: the scan and flood guard blocked
+                                           the address (fwguard.h), before any
+                                           rule                               */
+
+/*
+ * Rules as text: the same for the kernel (firewall.conf), the `firewall`
+ * program and the fuzzer. Words in this order, those in [] optional:
+ *
+ *   allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]
+ *         [from|to|with ADDRESS[/BITS]] [app NAME]
+ *         [profile home|public|all] [for N(s|m|h|d)]
+ *
+ *   allow in tcp 22 from 192.168.1.0/24       ssh from the LAN, Home only
+ *   allow tcp 80                              the same as "allow in tcp 80"
+ *   allow out tcp 443 to 1.2.3.0/24 app mail  the app "mail" may reach that
+ *   block both with 10.0.0.5                  nothing to or from 10.0.0.5
+ *   allow in tcp 8080 app httpd for 30m       for half an hour
+ *
+ * An allow rule names its protocol (`any` included), so that a word lost
+ * or mistyped can't make one allow everything. Defaults: `in` for allow,
+ * `both` for block; for a block rule, any protocol; every port;
+ * any peer; any program; `profile home` for "allow in" (an unknown
+ * network gets nothing in), `profile all` otherwise. The peer's word
+ * goes with the direction: `from` (in), `to` (out), `with` (both).
+ * "allow out" needs an app (a program's outgoing traffic is allowed
+ * unless something limits it). net_fw_rule2_format writes the canonical
+ * form (every word but a block rule's "any" and every port's range),
+ * which parses back to the same rule.
+ */
+static inline bool net_fw_app_name_ok(const char *name)
+{
+    size_t n = 0;
+    for (; name[n] != '\0'; n++) {
+        char c = name[n];
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if ((!alnum && !(n > 0 && (c == '-' || c == '_'))) || n == NET_FW_APP_NAME_MAX)
+            return false;
+    }
+    return n > 0;
+}
+
+static inline uint8_t net_fw_default_profiles(uint8_t action, uint8_t direction)
+{
+    return action == NET_FW_ALLOW && direction == NET_FW_IN ? NET_FW_PROFILE_HOME
+                                                            : NET_FW_PROFILE_ALL;
+}
+
+/* A rule as NET_FW_RULE_ADD takes it (kernel-only flags aside: `flags`
+ * must be 0 or NET_FW_RULE_TEMPORARY when `kernel`). */
+static inline bool net_fw_rule2_valid(const struct net_fw_rule2 *r, bool kernel)
+{
+    if (r->action != NET_FW_ALLOW && r->action != NET_FW_BLOCK)
+        return false;
+    if (r->direction < NET_FW_IN || r->direction > NET_FW_BOTH ||
+        (r->action == NET_FW_ALLOW && r->direction == NET_FW_BOTH))
+        return false;
+    if (r->protocol == NET_FW_PROTO_ANY) {
+        if (r->port_first != 0 || r->port_last != 0)
+            return false;
+    } else if (r->protocol == NET_FW_PROTO_TCP || r->protocol == NET_FW_PROTO_UDP) {
+        if (r->port_first == 0 || r->port_last < r->port_first)
+            return false;
+    } else {
+        return false;
+    }
+    if (r->prefix > 32)
+        return false;
+    uint32_t mask = r->prefix == 0 ? 0 : r->prefix == 32 ? 0xFFFFFFFFu
+                                                         : ~(0xFFFFFFFFu >> r->prefix);
+    if ((r->peer & ~mask) != 0)
+        return false;
+    if (r->profiles < NET_FW_PROFILE_HOME || r->profiles > NET_FW_PROFILE_ALL)
+        return false;
+    if (r->flags & ~(kernel ? NET_FW_RULE_TEMPORARY : 0u))
+        return false;
+    if (r->duration_s > NET_FW_DURATION_MAX)
+        return false;
+    /* The subject: '\0'-terminated, nothing after the end (so two rules
+     * are the same rule exactly when their bytes say so). */
+    size_t len = 0;
+    while (len < NET_FW_SUBJECT_MAX && r->subject[len] != '\0')
+        len++;
+    if (len == NET_FW_SUBJECT_MAX)
+        return false;
+    for (size_t i = len; i < NET_FW_SUBJECT_MAX; i++)
+        if (r->subject[i] != '\0')
+            return false;
+    if (r->subject_kind == NET_FW_SUBJECT_ANY) {
+        if (len != 0)
+            return false;
+    } else if (r->subject_kind == NET_FW_SUBJECT_APP || r->subject_kind == NET_FW_SUBJECT_AGENT) {
+        if (!net_fw_app_name_ok(r->subject))
+            return false;
+    } else {
+        return false;
+    }
+    /* "allow out" for every program says nothing (out is allowed unless
+     * limited): only for an app, where it makes a list. */
+    if (r->action == NET_FW_ALLOW && r->direction == NET_FW_OUT &&
+        r->subject_kind == NET_FW_SUBJECT_ANY)
+        return false;
+    for (size_t i = 0; i < sizeof r->reserved; i++)
+        if (r->reserved[i] != 0)
+            return false;
+    return true;
+}
+
+/* The same rule (what it says, not its id, counters or time)? */
+static inline bool net_fw_rule2_same(const struct net_fw_rule2 *a, const struct net_fw_rule2 *b)
+{
+    if (a->action != b->action || a->direction != b->direction ||
+        a->protocol != b->protocol || a->prefix != b->prefix ||
+        a->port_first != b->port_first || a->port_last != b->port_last ||
+        a->peer != b->peer || a->profiles != b->profiles ||
+        a->subject_kind != b->subject_kind)
+        return false;
+    for (size_t i = 0; i < NET_FW_SUBJECT_MAX; i++) {
+        if (a->subject[i] != b->subject[i])
+            return false;
+        if (a->subject[i] == '\0')
+            break;
+    }
+    return true;
+}
+
+/* A G7 rule as a rule of the model: allow in, any program, Home. */
+static inline void net_fw_rule2_from_v1(const struct net_fw_rule *v1, struct net_fw_rule2 *out)
+{
+    for (size_t i = 0; i < sizeof *out; i++)
+        ((uint8_t *)out)[i] = 0;
+    out->action = NET_FW_ALLOW;
+    out->direction = NET_FW_IN;
+    out->protocol = v1->protocol;
+    out->prefix = v1->prefix;
+    out->port_first = v1->port_first;
+    out->port_last = v1->port_last;
+    out->peer = v1->source;
+    out->profiles = NET_FW_PROFILE_HOME;
+}
+
+/* `p` starts with `word`, then a blank or the end: past it and the blanks. */
+static inline bool net_fw_take_word(const char **p, const char *word)
+{
+    const char *q = *p;
+    while (*word != '\0') {
+        if (*q != *word)
+            return false;
+        q++;
+        word++;
+    }
+    if (*q != '\0' && *q != ' ' && *q != '\t')
+        return false;
+    *p = net_fw_skip_spaces(q);
+    return true;
+}
+
+/* "ADDRESS[/BITS]" then a blank or the end: the network, host bits cleared. */
+static inline bool net_fw_take_network(const char **p, uint32_t *peer, uint8_t *prefix)
+{
+    const char *q = *p;
+    char address[16];
+    int n = 0;
+    while (((*q >= '0' && *q <= '9') || *q == '.') && n < 15)
+        address[n++] = *q++;
+    address[n] = '\0';
+    uint32_t value, bits = 32;
+    if (!net_parse_ipv4(address, &value))
+        return false;
+    if (*q == '/') {
+        q++;
+        if (!net_fw_number(&q, 32, &bits))
+            return false;
+    }
+    if (*q != '\0' && *q != ' ' && *q != '\t')
+        return false;
+    uint32_t mask = bits == 0 ? 0 : bits == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> bits);
+    *peer = value & mask;
+    *prefix = (uint8_t)bits;
+    *p = net_fw_skip_spaces(q);
+    return true;
+}
+
+static inline bool net_fw_rule2_parse(const char *text, struct net_fw_rule2 *out)
+{
+    struct net_fw_rule2 r;
+    for (size_t i = 0; i < sizeof r; i++)
+        ((uint8_t *)&r)[i] = 0;
+    const char *p = net_fw_skip_spaces(text);
+    if (net_fw_take_word(&p, "allow"))
+        r.action = NET_FW_ALLOW;
+    else if (net_fw_take_word(&p, "block"))
+        r.action = NET_FW_BLOCK;
+    else
+        return false;
+    if (net_fw_take_word(&p, "in"))
+        r.direction = NET_FW_IN;
+    else if (net_fw_take_word(&p, "out"))
+        r.direction = NET_FW_OUT;
+    else if (net_fw_take_word(&p, "both"))
+        r.direction = NET_FW_BOTH;
+    else
+        r.direction = r.action == NET_FW_ALLOW ? NET_FW_IN : NET_FW_BOTH;
+    bool ports = false;
+    if (net_fw_take_word(&p, "tcp")) {
+        r.protocol = NET_FW_PROTO_TCP;
+        ports = true;
+    } else if (net_fw_take_word(&p, "udp")) {
+        r.protocol = NET_FW_PROTO_UDP;
+        ports = true;
+    } else if (!net_fw_take_word(&p, "any") && r.action == NET_FW_ALLOW) {
+        return false;           /* an allow rule says what it allows */
+    }
+    if (ports) {
+        uint32_t first = 1, last = 65535;
+        if (*p >= '0' && *p <= '9') {
+            if (!net_fw_number(&p, 65535, &first) || first == 0)
+                return false;
+            last = first;
+            if (*p == '-') {
+                p++;
+                if (!net_fw_number(&p, 65535, &last) || last < first)
+                    return false;
+            }
+            if (*p != '\0' && *p != ' ' && *p != '\t')
+                return false;
+            p = net_fw_skip_spaces(p);
+        }
+        r.port_first = (uint16_t)first;
+        r.port_last = (uint16_t)last;
+    }
+    const char *peer_word = r.direction == NET_FW_IN ? "from"
+                          : r.direction == NET_FW_OUT ? "to" : "with";
+    if (net_fw_take_word(&p, peer_word) && !net_fw_take_network(&p, &r.peer, &r.prefix))
+        return false;
+    if (net_fw_take_word(&p, "app")) {
+        size_t n = 0;
+        while (p[n] != '\0' && p[n] != ' ' && p[n] != '\t') {
+            if (n + 1 >= NET_FW_SUBJECT_MAX)
+                return false;
+            r.subject[n] = p[n];
+            n++;
+        }
+        r.subject[n] = '\0';
+        if (!net_fw_app_name_ok(r.subject))
+            return false;
+        r.subject_kind = NET_FW_SUBJECT_APP;
+        p = net_fw_skip_spaces(p + n);
+    }
+    r.profiles = net_fw_default_profiles(r.action, r.direction);
+    if (net_fw_take_word(&p, "profile")) {
+        if (net_fw_take_word(&p, "home"))
+            r.profiles = NET_FW_PROFILE_HOME;
+        else if (net_fw_take_word(&p, "public"))
+            r.profiles = NET_FW_PROFILE_PUBLIC;
+        else if (net_fw_take_word(&p, "all"))
+            r.profiles = NET_FW_PROFILE_ALL;
+        else
+            return false;
+    }
+    if (net_fw_take_word(&p, "for")) {
+        uint32_t amount, unit;
+        if (!net_fw_number(&p, 999999, &amount) || amount == 0)
+            return false;
+        if (*p == 's')
+            unit = 1;
+        else if (*p == 'm')
+            unit = 60;
+        else if (*p == 'h')
+            unit = 3600;
+        else if (*p == 'd')
+            unit = 86400;
+        else
+            return false;
+        p++;
+        if ((*p != '\0' && *p != ' ' && *p != '\t') ||
+            (uint64_t)amount * unit > NET_FW_DURATION_MAX)
+            return false;
+        r.duration_s = amount * unit;
+        p = net_fw_skip_spaces(p);
+    }
+    if (*p != '\0' || !net_fw_rule2_valid(&r, false))
+        return false;
+    *out = r;
+    return true;
+}
+
+static inline void net_fw_rule2_format(const struct net_fw_rule2 *r, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    char *p = out, *end = out + size - 1;
+    p = net_fw_put_text(p, end, r->action == NET_FW_ALLOW ? "allow" : "block");
+    p = net_fw_put_text(p, end, r->direction == NET_FW_IN ? " in" :
+                                r->direction == NET_FW_OUT ? " out" : " both");
+    if (r->protocol == NET_FW_PROTO_TCP || r->protocol == NET_FW_PROTO_UDP) {
+        p = net_fw_put_text(p, end, r->protocol == NET_FW_PROTO_TCP ? " tcp" : " udp");
+        if (r->port_first != 1 || r->port_last != 65535) {
+            p = net_fw_put_text(p, end, " ");
+            p = net_fw_put_number(p, end, r->port_first);
+            if (r->port_last != r->port_first) {
+                p = net_fw_put_text(p, end, "-");
+                p = net_fw_put_number(p, end, r->port_last);
+            }
+        }
+    } else if (r->action == NET_FW_ALLOW) {
+        p = net_fw_put_text(p, end, " any");
+    }
+    if (r->prefix > 0) {
+        p = net_fw_put_text(p, end, r->direction == NET_FW_IN ? " from " :
+                                    r->direction == NET_FW_OUT ? " to " : " with ");
+        for (int i = 0; i < 4; i++) {
+            if (i > 0)
+                p = net_fw_put_text(p, end, ".");
+            p = net_fw_put_number(p, end, (r->peer >> (24 - 8 * i)) & 0xFF);
+        }
+        if (r->prefix != 32) {
+            p = net_fw_put_text(p, end, "/");
+            p = net_fw_put_number(p, end, r->prefix);
+        }
+    }
+    if (r->subject_kind == NET_FW_SUBJECT_APP) {
+        char name[NET_FW_SUBJECT_MAX];
+        size_t n = 0;
+        for (; n + 1 < sizeof name && r->subject[n] != '\0'; n++)
+            name[n] = r->subject[n];
+        name[n] = '\0';
+        p = net_fw_put_text(p, end, " app ");
+        p = net_fw_put_text(p, end, name);
+    }
+    p = net_fw_put_text(p, end, r->profiles == NET_FW_PROFILE_HOME ? " profile home" :
+                                r->profiles == NET_FW_PROFILE_PUBLIC ? " profile public"
+                                                                     : " profile all");
+    if (r->duration_s != 0) {
+        uint32_t d = r->duration_s;
+        const char *unit = "s";
+        if (d % 86400 == 0) {
+            d /= 86400;
+            unit = "d";
+        } else if (d % 3600 == 0) {
+            d /= 3600;
+            unit = "h";
+        } else if (d % 60 == 0) {
+            d /= 60;
+            unit = "m";
+        }
+        p = net_fw_put_text(p, end, " for ");
+        p = net_fw_put_number(p, end, d);
+        p = net_fw_put_text(p, end, unit);
     }
     *p = '\0';
 }

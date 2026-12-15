@@ -735,3 +735,64 @@ KTEST(app_bytes_are_counted_per_app_and_the_cap_stops_sends)
     netlog_test_clock(0);
     netlog_test_apps_reset();
 }
+
+/* ------------------------------------- the guard in `firewall explain` -- */
+
+/* G7b's two halves joined: an address the guard blocked is explained as
+ * the guard's block (before any rule, even an allow rule for it), and
+ * once root lifts it the rules answer again. */
+KTEST(fwguard_block_is_what_firewall_explain_names)
+{
+    begin();
+    const uint32_t scanner = NET_IPV4(198, 51, 100, 77);
+    block_by_scan(scanner);
+    KCHECK(fwguard_blocked(scanner, NULL, NULL));
+    struct net_fw_explain *e = kzalloc(sizeof *e);
+    KCHECK(e != NULL);
+    if (e != NULL) {
+        e->direction = NET_FW_IN;
+        e->protocol = NET_FW_PROTO_TCP;
+        e->port = 22;
+        e->peer = scanner;
+        KCHECK_EQ(firewall_explain(e), 0);
+        KCHECK_EQ(e->verdict, NET_FW_VERDICT_BLOCK);
+        KCHECK_EQ(e->reason, NET_FW_REASON_GUARD);
+        KCHECK_EQ(e->rule_id, 0);
+        KCHECK(strstr(e->text, "port scan") != NULL);
+        KCHECK(strstr(e->text, "net unblock 198.51.100.77") != NULL);
+        /* A reply to our own traffic is not the guard's business. */
+        e->flags = NET_FW_EXPLAIN_REPLY;
+        KCHECK_EQ(firewall_explain(e), 0);
+        KCHECK(e->reason != NET_FW_REASON_GUARD);
+        e->flags = 0;
+        KCHECK_EQ(fwguard_unblock(scanner), 0);
+        KCHECK_EQ(firewall_explain(e), 0);
+        KCHECK(e->reason != NET_FW_REASON_GUARD);
+        kfree(e);
+    }
+    end();
+}
+
+/* "Another network" (which forgets the guard's blocks) is by identity: a
+ * different gateway MAC or Wi-Fi name; the same network whose name is
+ * learned a moment later is not another one. */
+KTEST(firewall_another_network_is_told_by_gateway_and_name)
+{
+    struct net_fw_network a[1], b[1];
+    memset(a, 0, sizeof a);
+    a[0].gateway_mac[5] = 0x11;
+    a[0].ssid_len = 4;
+    memcpy(a[0].ssid, "home", 4);
+    memcpy(b, a, sizeof b);
+    KCHECK(firewall_test_same_networks(a, 1, b, 1));
+    b[0].flags = NET_FW_NETWORK_UNKNOWN;            /* name not learned yet */
+    b[0].ssid_len = 0;
+    KCHECK(firewall_test_same_networks(a, 1, b, 1));
+    memcpy(b, a, sizeof b);
+    memcpy(b[0].ssid, "cafe", 4);                  /* another Wi-Fi name */
+    KCHECK(!firewall_test_same_networks(a, 1, b, 1));
+    memcpy(b, a, sizeof b);
+    b[0].gateway_mac[5] = 0x12;                    /* another router */
+    KCHECK(!firewall_test_same_networks(a, 1, b, 1));
+    KCHECK(!firewall_test_same_networks(a, 1, b, 0));
+}

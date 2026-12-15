@@ -18,6 +18,7 @@
 #include "net/netaccess.h"
 #include "net/netlog.h"
 #include "net/inet.h"
+#include "net/firewall.h"
 #include "abi/security.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -851,6 +852,24 @@ static void network_line_checks(struct ktest_context *ktest_ctx)
     KCHECK_EQ(run_with("kthello", "net"), 0);
     netaccess_counts(&refused, &undeclared);
     KCHECK_EQ(undeclared, 1u);
+
+    /* The firewall's outgoing rules for the app (G7b, net/firewall.h):
+     * none - everywhere; a list - only there; strict and no list -
+     * nowhere. The same program started as a system program keeps its
+     * way out. The app's name is the one the hash rule checked. */
+    KCHECK_EQ(run_with("kthello", "out"), 1);
+    struct net_fw_rule2 rule;
+    KCHECK(net_fw_rule2_parse("allow out udp 9 to 127.0.0.1 app kthello", &rule));
+    int64_t id = firewall_rule_add(&rule, false);
+    KCHECK(id > 0);
+    KCHECK_EQ(run_with("kthello", "out"), 0);
+    KCHECK_EQ(run_with("sockettest", "out"), 1);
+    KCHECK_EQ(firewall_rule_remove((uint32_t)id), 0);
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, true, false), 0);
+    KCHECK_EQ(run_with("kthello", "out"), 2);
+    KCHECK_EQ(run_with("sockettest", "out"), 1);
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, false), 0);
+    KCHECK_EQ(run_with("kthello", "out"), 1);
 
     /* `network = no`: refused, in the security log too. */
     uint64_t before = security_events_last();

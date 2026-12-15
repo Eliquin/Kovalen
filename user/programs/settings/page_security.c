@@ -96,6 +96,8 @@ static const char *event_name(uint32_t kind)
     case SECURITY_EVENT_NETWORK_REFUSED:  return "Network refused";
     case SECURITY_EVENT_NETWORK_BLOCKED:  return "Network blocked";
     case SECURITY_EVENT_NETWORK_CAPPED:   return "Network cap";
+    case SECURITY_EVENT_FIREWALL:         return "Firewall";
+    case SECURITY_EVENT_FIREWALL_REFUSED: return "Firewall refused";
     default:                              return "Event";
     }
 }

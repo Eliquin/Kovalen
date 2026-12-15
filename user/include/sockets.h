@@ -67,6 +67,21 @@ static inline int firewall_check(uint32_t protocol, uint16_t port)
 { return (int)syscall3(SYS_NET, NET_FW_CHECK, protocol, port); }
 static inline int firewall_clear(void)
 { return (int)syscall1(SYS_NET, NET_FW_CLEAR); }
+/* G7b's rule model (abi/net.h, THE RULE MODEL). add: the new id, or an
+ * error; root only for add, remove and networks set. */
+static inline int64_t firewall_rule_add(const struct net_fw_rule2 *rule)
+{ return syscall2(SYS_NET, NET_FW_RULE_ADD, rule); }
+static inline int firewall_rule_remove(uint32_t id)
+{ return (int)syscall2(SYS_NET, NET_FW_RULE_REMOVE, id); }
+/* The record: a struct net_fw_report, then the rules, in `size` bytes. */
+static inline int firewall_report(void *out, size_t size)
+{ return (int)syscall3(SYS_NET, NET_FW_REPORT, out, size); }
+static inline int firewall_explain(struct net_fw_explain *io)
+{ return (int)syscall2(SYS_NET, NET_FW_EXPLAIN, io); }
+static inline int firewall_network_set(const struct net_fw_network *n)
+{ return (int)syscall2(SYS_NET, NET_FW_NETWORK_SET, n); }
+static inline int firewall_networks(struct net_fw_network *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_FW_NETWORKS, out, max); }
 
 /* For a server that just bound or started listening on socket `s`: if
  * the firewall keeps the network from reaching it, print why and how to

@@ -688,6 +688,13 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
 {
     if (address == 0 || port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
         return -EINVAL;
+    /* THE FIREWALL, what goes out (firewall.h; G7b): checked once per
+     * connection, here, never per packet. -EACCES: a block rule, or the
+     * app's outgoing rules, refused it (audited). */
+    int refused = firewall_outgoing(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
+                                    address, port, true);
+    if (refused < 0)
+        return refused;
     /* TCP: the ISN key, from a READY generator - up to a second's wait,
      * once, before the lock (tcp_out.c). Non-blocking sockets wait too:
      * the wait can only come in the first moments after boot, and
@@ -794,6 +801,20 @@ long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address
 {
     if (s->type == SOCKET_STREAM)
         return address == 0 ? sock_send(s, data, size) : -EISCONN;
+    /* THE FIREWALL, what goes out (firewall.h; G7b), before the lock (a
+     * refusal is audited): a datagram to an address given with it is a
+     * new conversation, checked in full; on a connected socket (checked
+     * at its connect) only a block rule added since can stop it - one
+     * load while there are none. The peer is read without the lock: a
+     * connect racing this send was itself checked. */
+    uint32_t peer = address != 0 ? address
+                  : __atomic_load_n(&s->remote_address, __ATOMIC_RELAXED);
+    uint16_t peer_port = address != 0 ? port
+                       : __atomic_load_n(&s->remote_port, __ATOMIC_RELAXED);
+    int refused = peer != 0 ? firewall_outgoing(FIREWALL_UDP, peer, peer_port, address != 0)
+                            : 0;                /* (not connected: said below) */
+    if (refused < 0)
+        return refused;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     long result;
     if (s->shut_write) {

@@ -1,24 +1,28 @@
 /*
  * fuzz_fwconf.c - firewall.conf and the rule text people type
- * (tools/fuzz/net).
+ * (tools/fuzz/net; version 2 and the rule model in G7b).
  *
  * The file lives in root's home, so only root can write it - but it can
  * be damaged (a crash mid-write, a full disk, an edit by hand), and the
  * kernel reads it at every boot, so a bad file must never do more than
- * cost its bad lines. The rule parser in abi/net.h is the same code the
+ * cost its bad lines. The rule parsers in abi/net.h are the same code the
  * firewall program and Settings run on what a user types.
  *
- * Input: the text of a firewall.conf. Checked:
- *   - firewall_parse never takes more rules than it has room for;
- *   - format then parse gives back exactly the same rules and settings,
- *     with no problem lines (the file the kernel writes it can read);
- *   - each line through net_fw_rule_parse, and what it accepts formats
- *     to text that parses to the same rule;
- *   - (G7) the written text cut short anywhere is never more open than
- *     the whole: off only if the whole says off, pings only if it says
- *     so, and no rule that isn't one of the whole's - a file cut by a
- *     crash can close ports, never open them. Every line written stays
- *     within the settings format's 1,024 bytes.
+ * Input: the text of a firewall.conf (G7's or version 2). Checked:
+ *   - firewall_parse never takes more rules or networks than it has room
+ *     for, and every rule it takes is valid (net_fw_rule2_valid) and not
+ *     timed; a G7 file's rules are all "allow in ... profile home";
+ *   - format then parse gives back exactly the same rules, networks and
+ *     settings, with no problem at all (the file the kernel writes it can
+ *     read), and the text written is within the size the kernel allows;
+ *   - the written text cut short anywhere is never more open than the
+ *     whole: off only if the whole says off, pings only if it says so, no
+ *     rule or network that isn't one of the whole's - and a cut that lost
+ *     a rule says so (a rule problem: the loader then makes apps strict);
+ *   - every line written stays within the settings format's 1,024 bytes;
+ *   - each line of the input through both rule parsers (G7's and the
+ *     model's), and what they accept formats to text that parses to the
+ *     same rule (the model's: the canonical text formats to itself).
  */
 #include <string.h>
 #include <stdlib.h>
@@ -31,6 +35,51 @@ const char *fuzz_target_name = "fwconf";
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "fwconf: broken promise: %s\n", #c); abort(); } } while (0)
 
+static struct firewall_conf conf, again, cut_conf;
+static char out[FIREWALL_STORE_MAX];
+
+static bool rule_known(const struct net_fw_rule2 *r, const struct firewall_conf *whole)
+{
+    for (size_t j = 0; j < whole->count; j++)
+        if (net_fw_rule2_same(r, &whole->rules[j]))
+            return true;
+    return false;
+}
+
+static bool network_known(const struct net_fw_network *n, const struct firewall_conf *whole)
+{
+    for (size_t j = 0; j < whole->network_count; j++)
+        if (memcmp(n, &whole->networks[j], sizeof *n) == 0)
+            return true;
+    return false;
+}
+
+static void check_line_parsers(char *line)
+{
+    struct net_fw_rule r;
+    if (net_fw_rule_parse(line, &r)) {
+        char back[NET_FW_RULE_TEXT_MAX];
+        net_fw_rule_format(&r, back, sizeof back);
+        CHECK(strlen(back) < sizeof back);
+        struct net_fw_rule r2;
+        CHECK(net_fw_rule_parse(back, &r2));
+        CHECK(memcmp(&r, &r2, sizeof r) == 0);
+    }
+    struct net_fw_rule2 m;
+    if (net_fw_rule2_parse(line, &m)) {
+        CHECK(net_fw_rule2_valid(&m, false));
+        char back[NET_FW_RULE2_TEXT_MAX];
+        net_fw_rule2_format(&m, back, sizeof back);
+        CHECK(strlen(back) + 1 < sizeof back);
+        struct net_fw_rule2 m2;
+        CHECK(net_fw_rule2_parse(back, &m2));
+        CHECK(net_fw_rule2_same(&m, &m2) && m.duration_s == m2.duration_s);
+        char twice[NET_FW_RULE2_TEXT_MAX];
+        net_fw_rule2_format(&m2, twice, sizeof twice);
+        CHECK(strcmp(back, twice) == 0);
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     char *text = malloc(size + 1);
@@ -39,61 +88,72 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     memcpy(text, data, size);
     text[size] = '\0';
 
-    bool enabled = true, ping = false;
-    struct net_fw_rule rules[NET_FW_RULES_MAX];
-    size_t count = 99999;
-    firewall_parse(text, size, &enabled, &ping, rules, NET_FW_RULES_MAX, &count);
-    CHECK(count <= NET_FW_RULES_MAX);
+    memset(&conf, 0, sizeof conf);
+    conf.enabled = true;
+    conf.count = 99999;
+    conf.network_count = 99999;
+    struct firewall_parse_info info;
+    firewall_parse(text, size, &conf, &info);
+    CHECK(conf.count <= NET_FW_RULES2_MAX);
+    CHECK(conf.network_count <= NET_FW_NETWORKS_MAX);
+    for (size_t i = 0; i < conf.count; i++) {
+        CHECK(net_fw_rule2_valid(&conf.rules[i], false));
+        CHECK(conf.rules[i].duration_s == 0);
+    }
+    for (size_t i = 0; i < conf.network_count; i++)
+        CHECK(conf.networks[i].profile == NET_FW_PROFILE_HOME &&
+              conf.networks[i].ssid_len <= sizeof conf.networks[i].ssid);
 
-    static char out[16384];
-    size_t n = firewall_format(out, sizeof out, enabled, ping, rules, count);
+    size_t n = firewall_format(out, sizeof out, &conf);
     CHECK(n < sizeof out);
-    bool enabled2 = !enabled, ping2 = !ping;
-    struct net_fw_rule rules2[NET_FW_RULES_MAX];
-    size_t count2 = 0;
-    size_t problems = firewall_parse(out, n, &enabled2, &ping2, rules2, NET_FW_RULES_MAX, &count2);
-    CHECK(problems == 0);
-    CHECK(enabled2 == enabled && ping2 == ping);
-    CHECK(count2 == count);
-    CHECK(memcmp(rules, rules2, count * sizeof rules[0]) == 0);
+    memset(&again, 0, sizeof again);
+    again.enabled = !conf.enabled;
+    again.ping = !conf.ping;
+    again.strict = !conf.strict;
+    size_t problems = firewall_parse(out, n, &again, &info);
+    CHECK(problems == 0 && info.rule_problems == 0 && !info.migrated);
+    CHECK(again.enabled == conf.enabled && again.ping == conf.ping &&
+          again.strict == conf.strict);
+    CHECK(again.count == conf.count);
+    for (size_t i = 0; i < conf.count; i++)
+        CHECK(net_fw_rule2_same(&again.rules[i], &conf.rules[i]));
+    CHECK(again.network_count == conf.network_count);
+    CHECK(memcmp(again.networks, conf.networks,
+                 conf.network_count * sizeof conf.networks[0]) == 0);
 
     size_t line = 0;
     for (size_t i = 0; i < n; i++) {
         line = out[i] == '\n' ? 0 : line + 1;
         CHECK(line <= 1024);
     }
-    /* Cuts: a few places the input picks, and the end of every line. */
+    /* Cuts: a few places the input picks. Past the version line, a cut
+     * that lost a rule must say so. */
+    const char *version = strstr(out, "version = 2\n");
+    CHECK(version != NULL);
+    size_t version_end = (size_t)(version - out) + 12;
     for (size_t k = 0; k < 8 && n > 0; k++) {
         size_t cut = (size_t)(size > k ? data[k] * 131u + k * 977u : k * 4099u) % (n + 1);
-        bool enabled3 = true, ping3 = false;
-        struct net_fw_rule rules3[NET_FW_RULES_MAX];
-        size_t count3 = 0;
-        firewall_parse(out, cut, &enabled3, &ping3, rules3, NET_FW_RULES_MAX, &count3);
-        CHECK(enabled3 || !enabled);
-        CHECK(!ping3 || ping);
-        for (size_t i = 0; i < count3; i++) {
-            bool known = false;
-            for (size_t j = 0; j < count && !known; j++)
-                known = memcmp(&rules3[i], &rules[j], sizeof rules3[i]) == 0;
-            CHECK(known);
-        }
+        memset(&cut_conf, 0, sizeof cut_conf);
+        cut_conf.enabled = true;
+        firewall_parse(out, cut, &cut_conf, &info);
+        CHECK(cut_conf.enabled || !conf.enabled);
+        CHECK(!cut_conf.ping || conf.ping);
+        CHECK(cut_conf.strict || !conf.strict || info.rule_problems > 0);
+        for (size_t i = 0; i < cut_conf.count; i++)
+            CHECK(rule_known(&cut_conf.rules[i], &conf));
+        for (size_t i = 0; i < cut_conf.network_count; i++)
+            CHECK(network_known(&cut_conf.networks[i], &conf));
+        if (cut >= version_end && cut_conf.count < conf.count)
+            CHECK(info.rule_problems > 0);
     }
 
     /* Each line as a rule typed at the firewall program. */
-    for (char *line = text; line != NULL && *line != '\0';) {
-        char *end = strchr(line, '\n');
+    for (char *p = text; p != NULL && *p != '\0';) {
+        char *end = strchr(p, '\n');
         if (end)
             *end = '\0';
-        struct net_fw_rule r;
-        if (net_fw_rule_parse(line, &r)) {
-            char back[NET_FW_RULE_TEXT_MAX];
-            net_fw_rule_format(&r, back, sizeof back);
-            CHECK(strlen(back) < sizeof back);
-            struct net_fw_rule r2;
-            CHECK(net_fw_rule_parse(back, &r2));
-            CHECK(memcmp(&r, &r2, sizeof r) == 0);
-        }
-        line = end ? end + 1 : NULL;
+        check_line_parsers(p);
+        p = end ? end + 1 : NULL;
     }
     free(text);
     return 0;

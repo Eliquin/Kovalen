@@ -97,12 +97,16 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
                        s->remote_port == source_port) ||
                       sent_to_lately(s, source, source_port, timer_uptime_ms()));
         /* G7b: the scan and flood guard (fwguard.h), for what is not a
-         * reply: a blocked source first, then probes and new datagrams. */
+         * reply: a blocked source first, then probes and new datagrams. A
+         * reply passes unless root blocked its peer; anything else only
+         * as the rules say - perhaps for this socket's app. */
         if (!reply && fwguard_refuses(source)) {
             spin_unlock_irqrestore(&inet_lock, flags);
             return;
         }
-        bool allowed = reply || firewall_allows(FIREWALL_UDP, source, destination_port);
+        bool allowed = reply ? !firewall_peer_blocked(source)
+                             : firewall_allows_in(FIREWALL_UDP, source, destination_port,
+                                                  s != NULL ? s->log.app : NULL);
         if (!reply && fwguard_udp(source, destination, destination_port,
                                   allowed && s != NULL && !s->shut_read)) {
             spin_unlock_irqrestore(&inet_lock, flags);
