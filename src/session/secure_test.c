@@ -25,6 +25,7 @@
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "proc/process.h"
+#include "lib/panic.h"
 
 static int attentions;
 static input_attention_fn saved_handler;
@@ -330,14 +331,37 @@ static void crashing_secure_screen_body(struct ktest_context *ktest_ctx, struct 
     KCHECK_EQ(take(c->desktop, c->ev, 32), 2);
 }
 
+/* How many processes named `name` are listed (zombies included). */
+static size_t listed_named(const char *name)
+{
+    enum { MAX = 256 };
+    struct process_info *info = kcalloc(MAX, sizeof *info);   /* too big for the stack */
+    KASSERT(info != NULL);
+    size_t n = process_snapshot(info, MAX);
+    size_t found = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(info[i].name, name) == 0)
+            found++;
+    kfree(info);
+    return found;
+}
+
 KTEST(locked_session_stays_covered_while_its_secure_screen_crashes)
 {
     /* A secure screen that crashes at once, again and again: each time
      * the kernel starts another, the desktop's input stays held, and the
      * third crash within a minute ends the session rather than show it. */
+    size_t crashme_before = listed_named("crashme");
     with_clients(ktest_ctx, crashing_secure_screen_body);
     session_secure_test_program(NULL, 0);
     session_test_forget();
+    /* Each ended secure screen is collected, not left listed as a zombie
+     * (it once was: the creator's reference was never dropped). The
+     * thread collects the last one within a look or two. */
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (listed_named("crashme") > crashme_before && timer_uptime_ms() < end)
+        thread_sleep_ms(20);
+    KCHECK_EQ(listed_named("crashme"), crashme_before);
 }
 
 /* ktuser logged in with no desktop, the thread started and kept from

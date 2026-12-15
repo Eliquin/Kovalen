@@ -213,6 +213,10 @@ static void tick(void)
         bool still_locked = locked;
         bool unlocked = unlocked_by_it;
         spin_unlock_irqrestore(&secure_lock, f);
+        /* Two references to drop: the creator's (it has no parent, so we
+         * are the one who collects it - without this every secure screen
+         * stayed listed as a zombie) and SPAWN_HOLD's. */
+        process_release(p);
         process_put(p);
         if (EXIT_IS_CRASH(code))
             klog_warn("Session: the secure screen crashed (%s)%s",
