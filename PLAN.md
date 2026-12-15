@@ -1801,6 +1801,23 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   wiped; bootdisk_end ignores entries outside the disk. Measured: random
   4 KiB reads through a volume +34% (1 thread) and +53% (4), the rest
   the same; fuzz_crypt 114k runs, 0 crashes.
+  The cache, G5 round 2 (wip/g5-cache2): a hit takes no global lock -
+  per-bucket spinlocks for the hash table, a CLOCK "referenced" flag
+  instead of moving the block to the LRU head on every hit, per-CPU
+  hit/miss counters, the hard cap's wake-up as an atomic handshake; the
+  lock order is in block.c's header (K376: cached 4 KiB reads on 4
+  threads 163k -> 1.61M/s, random 54k -> 161k/s). Staging buffers per
+  nesting level, 2 x 4 (K377 for stacked disks that still read through
+  the cache). A dirty list and a sync lock per disk: a sync that meets
+  another waits, then writes the rest still clustered (K379: 4 syncs at
+  once write 2 MiB in 32 commands). Found by a new SMP stress test with
+  failing writes (exact data and leak check): read-ahead could cache
+  data older than the disk when a block was written back and thrown out
+  during its read (the single-lock cache had the same window);
+  read-ahead now checks the disk's writeback count (direct writes count
+  too). Also fixed: a block's mutex was unlocked after its user was
+  dropped (use-after-free); wrap-around checks on sector math;
+  ramdisk_destroy refuses a registered disk. K376, K377 and K379 done.
   G5 part 2, `src/fs` (outside review agreed with the owner, 14-15
   December 2026; merged into wip/g5-block). Benchmarks first: suites
   `fs` (create, rename, unlink, write+fsync, stat, 64 MiB sequential
@@ -2172,10 +2189,10 @@ confirming.
 | K373 | A process's mappings are a linear list (up to 8192): every page fault, overlap check and free-range search walks it (`process_memory.c`). A program that maps a lot (musl's malloc) pays O(n) per fault. A sorted array or a tree, measured first (proc.syscall map_touch_unmap, a many-mappings benchmark). **Fixed (debt pass after G4):** regions are also in an AVL tree keyed by start, links inside each region (no allocation, can't fail), with the largest free gap per subtree (`proc/region_tree.c`). Faults, overlap checks and the free-range search are O(log n); range operations start at the first region they touch; a whole-mapping unmap looks only inside its original range. `fault_advise_1000_maps` 72.8k -> 12.8k ns, `map_touch_unmap_1000_maps` 64.2k -> 20.2k ns. A region now takes a 256-byte slab slot (at most 2 MiB a process). Also fixed: unmapping whole regions no longer fails with -ENOMEM at the region cap | G4 review | fixed |
 | K374 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed once in 20 (4 CPUs, QEMU): 3 heap blocks more live after the test than before - something in the background allocated meanwhile (the test compares whole-kernel counts). See the G4 line for the A/B against the kernel before G4. **Cause found (debt pass after G4):** background AML, mostly "acpi thermal" (its 2 s poll, up to +3 live blocks), running across the stress window; also "acpi power", "firewall", "disk flusher". Both readings are now taken at rest (two readings agree before; up to 2 s to return after); leak checks unchanged. Why it began with G4 is not proven (85 runs without a failure) | G4 test runs | fixed |
 | K375 | `finished_processes_give_back_all_their_memory` failed once (1 CPU, QEMU, 14 December 2026, the combined test after the debt merges: K355, K356, K373, K363): 3 heap blocks more live after the workload than before (1244 vs 1241), still so after the 10 s settle (mem_settle_like), so not a moment's allocation. Not reproduced: the test alone 15/15, its group (memory, maptest, musl, futex, thread, mutex, proc, signal) 3 times over 372/372, the same set on 4 CPUs 406/406. Same +3 as K374 but persistent: suspect a kernel structure grown once by an earlier test or a block a per-CPU heap cache (K356) holds outside the live count. Catch it with a caller ring (as K374) on the next failure | debt pass, December 2026 | open |
-| K376 | The block cache has one global `cache_lock`, taken at least twice per 4 KiB read (get_block, put_block): cached reads go from ~400k/s on 1 thread to ~170k/s on 4, random reads ~110k/s to ~48k/s (QEMU, block bench, G5). Per-bucket locks for the hash, a per-CPU or batched LRU update | G5 benchmarks | G5 round 2 |
-| K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) **Fixed for encrypted volumes by K378's direct I/O (G5 round 2); plain disks still share the one staging buffer.** | G5 benchmarks | G5 round 2 |
+| K376 | The block cache has one global `cache_lock`, taken at least twice per 4 KiB read (get_block, put_block): cached reads go from ~400k/s on 1 thread to ~170k/s on 4, random reads ~110k/s to ~48k/s (QEMU, block bench, G5). Per-bucket locks for the hash, a per-CPU or batched LRU update **Done (G5 round 2, wip/g5-cache2).** | G5 benchmarks | G5 round 2 |
+| K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) **Fixed for encrypted volumes by K378's direct I/O (G5 round 2); plain disks still share the one staging buffer.** **Done (G5 round 2, wip/g5-cache2).** | G5 benchmarks | G5 round 2 |
 | K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache **Done (G5 round 2, wip/g5-crypt2).** | G5 benchmarks | G5 round 2 |
-| K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) | G5 benchmarks | G5 round 2 |
+| K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) **Done (G5 round 2, wip/g5-cache2).** | G5 benchmarks | G5 round 2 |
 | K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
 | K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6 (drivers, power) |
 | K382 | FAT32 sequential write is ~5x slower than exFAT (54 vs 278 MiB/s, 64 MiB in 64 KiB calls, QEMU RAM disk, fs bench) | G5 fs benchmarks | G5 round 2 or later |
