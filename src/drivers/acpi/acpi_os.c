@@ -448,22 +448,29 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
     uint64_t first = ALIGN_DOWN(Where, PAGE_SIZE);
     uint64_t pages = (ALIGN_UP(Where + Length, PAGE_SIZE) - first) / PAGE_SIZE;
     unsigned cached = VMM_WRITE, uncached = VMM_WRITE | VMM_UNCACHED;
-    bool memory = range_is_memory(Where, Length);
-    const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
 
-    /* A kept mapping of these pages first. Both cache types are looked
-     * for: the second is only ever kept when the first could not be made
-     * (the direct map knows better, below) - and still could not be. */
+    /* A kept mapping of these pages first - before anything walks the
+     * memory map (hundreds of entries on a machine with many boot files:
+     * a reuse must stay cheap). Both cache types are looked for: the
+     * second is only ever kept when the first could not be made (the
+     * direct map knows better, below) - and still could not be. A kept
+     * mapping was keepable when it was made, and a range's type never
+     * changes. */
     uintptr_t base = 0;
-    unsigned type = types[0];
+    unsigned type = cached;
+    const unsigned either[2] = { cached, uncached };
     uint64_t flags = spin_lock_irqsave(&mappings_lock);
     for (int i = 0; i < 2 && base == 0; i++)
-        if ((base = kept_take(first, pages, types[i])) != 0)
-            type = types[i];
+        if ((base = kept_take(first, pages, either[i])) != 0)
+            type = either[i];
     spin_unlock_irqrestore(&mappings_lock, flags);
+    bool keepable = true;
     if (base != 0) {
         __atomic_add_fetch(&aml_counters.maps_reused, 1, __ATOMIC_RELAXED);
     } else {
+        bool memory = range_is_memory(Where, Length);
+        const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
+        type = types[0];
         void *address = vmm_map_physical(Where, Length, types[0]);
         if (address == NULL) {          /* the direct map knows better */
             type = types[1];
@@ -475,6 +482,7 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
         }
         base = ALIGN_DOWN((uintptr_t)address, PAGE_SIZE);
         __atomic_add_fetch(&aml_counters.maps_made, 1, __ATOMIC_RELAXED);
+        keepable = range_stays_put(first, pages);
     }
     m->address = (void *)(base + (Where - first));
     m->size = Length;
@@ -482,7 +490,7 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
     m->first = first;
     m->pages = pages;
     m->flags = type;
-    m->keepable = range_stays_put(first, pages);
+    m->keepable = keepable;
     flags = spin_lock_irqsave(&mappings_lock);
     m->next = mappings;
     mappings = m;
