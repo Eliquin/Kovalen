@@ -72,8 +72,11 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     EXPECT(try_open(other, FILE_READ), -EACCES);
     EXPECT(file_stat(other, &info), -EACCES);
     EXPECT(try_open(outside, FILE_READ | FILE_DIRECTORY), -EACCES);
-    snprintf(other, sizeof other, "%s/../%s/x", folder, outside + 1);
-    EXPECT(try_open(other, FILE_READ) < 0, 1);
+    /* FOLDER/../NAME/x, NAME being OUTSIDE's last part (the two are
+     * side by side in the test). */
+    const char *last = strrchr(outside, '/');
+    snprintf(other, sizeof other, "%s/..%s/x", folder, last != NULL ? last : "/");
+    EXPECT(try_open(other, FILE_READ), -EACCES);
     snprintf(other, sizeof other, "%s/new", outside);
     EXPECT(try_open(other, FILE_WRITE | FILE_CREATE), -EACCES);
     snprintf(other, sizeof other, "%s/moved", outside);

@@ -635,7 +635,13 @@ KTEST(security_logs_rotate_keeping_old_copies)
         security_store_attach(saved_fs, saved_mount, saved_folder);
     else
         security_store_detach();
-    KCHECK_EQ(vfs_unmount("/tmp/ktrotate"), 0);
+    /* (The service may be finishing a write into the store it had.) */
+    int unmounted = vfs_unmount("/tmp/ktrotate");
+    for (int i = 0; i < 50 && unmounted == -EBUSY; i++) {
+        thread_sleep_ms(100);
+        unmounted = vfs_unmount("/tmp/ktrotate");
+    }
+    KCHECK_EQ(unmounted, 0);
     vfs_rmdir("/tmp/ktrotate");
     kfree(saved_mount);
 }

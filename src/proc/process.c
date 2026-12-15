@@ -2106,6 +2106,8 @@ size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64
                 continue;
             if (!cred_is_root(who) && p->cred.uid != who->uid)
                 continue;
+            if (!agent_may_touch(who, &p->cred))
+                continue;                       /* an agent: its own only */
             p->references++;
             members[n++] = p;
             if (n == PIECE)
