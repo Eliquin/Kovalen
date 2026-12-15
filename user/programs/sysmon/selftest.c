@@ -1341,7 +1341,7 @@ static void test_power_kit(void)
                   "energy"), "energy since boot");
     CHECK(row_has(rows, n, "Battery readings", "21 since boot, every 30 s; the last 10 s ago"),
           "sampling quality");
-    CHECK(row_has(rows, n, "C-state limit", "down to PC6, locked by the firmware"), "0xE2 limit");
+    CHECK(row_has(rows, n, "C-state limit", "down to PC3, locked by the firmware"), "0xE2 limit");
     /* Never a sum: no row shows the package plus its parts. */
     CHECK(!row_has(rows, n, NULL, "14.60 W") && !row_has(rows, n, NULL, "13.30 W"), "never summed");
     char text[96];
