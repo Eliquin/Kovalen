@@ -1784,6 +1784,23 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   and block_crypt the same within noise (no regression); the 128-entry
   GPT scan unchanged (~1.3-1.6 ms). Found by the benchmarks, for G5's
   second round: K376-K379.
+  G5 round 2, crypt (wip/g5-crypt2): an encrypted volume's data goes
+  past the cache of the disk under it (block_read_direct /
+  block_write_direct: whole 4 KiB blocks straight to the driver, up to
+  64 KiB a command, coherent with blocks the cache does hold, no copy
+  left; write gates and flush order as block_write / block_sync), so a
+  volume's block is cached once, plain (K378); reads decrypt in place,
+  and a volume reads and writes 16 commands per MiB (was 256 and 22-43).
+  Writes a disk refuses are kept in the volume's cache: crypt_close says
+  -EIO until they are retried or discarded (vault's undo of a failed
+  homes setup discards them). Hardening: crypt_open/crypt_create take
+  the device before reading the header (two at once could make two
+  volumes on one disk); a header at its last sequence number opens but
+  takes no change (-ERANGE); the volume's ops check their range; slot
+  tags compared in constant time; headers and refused recovery keys
+  wiped; bootdisk_end ignores entries outside the disk. Measured: random
+  4 KiB reads through a volume +34% (1 thread) and +53% (4), the rest
+  the same; fuzz_crypt 114k runs, 0 crashes.
   G5 part 2, `src/fs` (outside review agreed with the owner, 14-15
   December 2026; merged into wip/g5-block). Benchmarks first: suites
   `fs` (create, rename, unlink, write+fsync, stat, 64 MiB sequential
@@ -2156,8 +2173,8 @@ confirming.
 | K374 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed once in 20 (4 CPUs, QEMU): 3 heap blocks more live after the test than before - something in the background allocated meanwhile (the test compares whole-kernel counts). See the G4 line for the A/B against the kernel before G4. **Cause found (debt pass after G4):** background AML, mostly "acpi thermal" (its 2 s poll, up to +3 live blocks), running across the stress window; also "acpi power", "firewall", "disk flusher". Both readings are now taken at rest (two readings agree before; up to 2 s to return after); leak checks unchanged. Why it began with G4 is not proven (85 runs without a failure) | G4 test runs | fixed |
 | K375 | `finished_processes_give_back_all_their_memory` failed once (1 CPU, QEMU, 14 December 2026, the combined test after the debt merges: K355, K356, K373, K363): 3 heap blocks more live after the workload than before (1244 vs 1241), still so after the 10 s settle (mem_settle_like), so not a moment's allocation. Not reproduced: the test alone 15/15, its group (memory, maptest, musl, futex, thread, mutex, proc, signal) 3 times over 372/372, the same set on 4 CPUs 406/406. Same +3 as K374 but persistent: suspect a kernel structure grown once by an earlier test or a block a per-CPU heap cache (K356) holds outside the live count. Catch it with a caller ring (as K374) on the next failure | debt pass, December 2026 | open |
 | K376 | The block cache has one global `cache_lock`, taken at least twice per 4 KiB read (get_block, put_block): cached reads go from ~400k/s on 1 thread to ~170k/s on 4, random reads ~110k/s to ~48k/s (QEMU, block bench, G5). Per-bucket locks for the hash, a per-CPU or batched LRU update | G5 benchmarks | G5 round 2 |
-| K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) | G5 benchmarks | G5 round 2 |
-| K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache | G5 benchmarks | G5 round 2 |
+| K377 | An encrypted volume reads the disk under it 4 KiB at a time (256 commands per MiB instead of 16): the volume's read-ahead holds the single global staging buffer while crypt_read -> block_read(under) runs, so the inner read-ahead's trylock always fails. Free on a RAM disk, costly on NVMe/USB. A staging buffer per disk (or per nesting level) **Fixed for encrypted volumes by K378's direct I/O (G5 round 2); plain disks still share the one staging buffer.** | G5 benchmarks | G5 round 2 |
+| K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache **Done (G5 round 2, wip/g5-crypt2).** | G5 benchmarks | G5 round 2 |
 | K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) | G5 benchmarks | G5 round 2 |
 | K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
 | K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6 (drivers, power) |
