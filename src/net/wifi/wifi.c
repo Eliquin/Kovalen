@@ -118,6 +118,11 @@ enum service_kind { SVC_EAPOL = 1, SVC_KEYS, SVC_FAILED };
 struct service_command {
     enum service_kind kind;
     uint32_t handshake;
+    /* The service's generation when netk sent it (net_service_generation,
+     * read on netk's own thread): which netk answered. Read later, on the
+     * station's thread, a netk killed in between would already count as
+     * the next one - and its silence would read as a wrong password. */
+    uint32_t generation;
     size_t   length;                    /* SVC_EAPOL                       */
     uint8_t  frame[NET_SVC_EAPOL_MAX];
     struct net_svc_keys keys;           /* SVC_KEYS                        */
@@ -1367,7 +1372,7 @@ static void service_eapol(const struct service_command *c)
         /* netk answered a message 1 (or sent message 4): the AP has our
          * nonce now, so silence from here on means a wrong password. */
         sta.msg2_sent = true;
-        sta.msg2_generation = net_service_generation();
+        sta.msg2_generation = c->generation;
         sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
     }
 }
@@ -1497,6 +1502,7 @@ int wifi_service_eapol_send(uint32_t handshake, const uint8_t *frame, size_t siz
     memset(&c, 0, sizeof c);
     c.kind = SVC_EAPOL;
     c.handshake = handshake;
+    c.generation = net_service_generation();
     c.length = size;
     memcpy(c.frame, frame, size);
     int err = service_queue(&c);

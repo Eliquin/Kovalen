@@ -33,14 +33,14 @@ int simap_bench_rx_prepare(size_t count, size_t payload);
 /* Hand the next `n` prepared frames to the station (all at the card's
  * next poll) and wait until the network stack has received every one.
  * Returns the time that took in ns, 0 when the frames are used up or
- * they did not all arrive within a second. */
+ * they did not all arrive within 10 s. */
 uint64_t simap_bench_rx_batch(size_t n);
 
 /* Send `n` Ethernet frames of `length` bytes (header included) from the
  * station's network device and wait until the AP has received every one,
  * encrypted (the AP counts them without decrypting: its own work is not
  * the station's). Returns the time in ns, 0 on a failure or a time-out
- * of a second. */
+ * of 10 s. */
 uint64_t simap_bench_tx_batch(size_t n, size_t length);
 
 /* Disconnect, detach the card, free what the benchmarks used, and put

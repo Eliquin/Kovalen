@@ -2054,7 +2054,9 @@ static struct {
     uint8_t *eth;                       /* one frame to send, reused       */
 } bench;
 
-#define BENCH_WAIT_NS   1000000000ull   /* a batch that takes longer: failed */
+#define BENCH_WAIT_NS   10000000000ull  /* a batch that takes longer: failed (16 frames
+                                         * take ~0.4 s under QEMU without AES-NI, more
+                                         * on a loaded host) */
 #define ETHERTYPE_BENCH 0x88B5          /* "local experimental": nobody reads it */
 
 int simap_bench_begin(void)
