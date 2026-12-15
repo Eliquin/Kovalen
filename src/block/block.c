@@ -1796,6 +1796,239 @@ int block_read_uncached(struct block_device *dev, uint64_t lba, size_t count, vo
     return driver_read(disk, sector, count, buffer) < 0 ? -EIO : 0;
 }
 
+/* -------------------------------------------------- past the cache -- */
+
+/*
+ * PAST THE CACHE (block.h: block_read_direct, block_write_direct; K378)
+ * An encrypted volume's data is cached once already - as plain text, in
+ * the volume's own blocks. Its encrypted copy in the cache of the disk
+ * under it only took the room of other data (half the cache, for data
+ * read through a volume). So the volume reads and writes its data area
+ * through these: whole cache blocks go straight between the caller's
+ * buffer and the driver, in commands of up to CLUSTER_BLOCKS blocks, and
+ * no clean block of the range stays in the cache.
+ *
+ * Coherent with the cache all the same - other code may read the
+ * partition through it (a probe, a scan), and a cached copy must never
+ * be older than the disk, nor an older copy be written over newer data:
+ *  - the blocks of the range that ARE cached are pinned and locked before
+ *    the command (in ascending order, as block_write_own_table does; the
+ *    only other code holding several block mutexes takes them with
+ *    trylock, write_cluster) and held across it: no writeback of one of
+ *    them can reach the disk while the command runs;
+ *  - a read takes their data over the driver's: a cached block is never
+ *    older than the disk (a dirty one is newer);
+ *  - a write puts the new data into them, and one that was dirty is clean
+ *    now (the disk holds exactly what it holds). If the write fails, the
+ *    disk may hold part of it: clean ones are marked invalid (read again
+ *    by their next user), dirty ones stay dirty;
+ *  - a block cached by someone else while a write ran may hold what the
+ *    disk had before it: after the command the range is looked up again,
+ *    and such a block - clean - gets the new data too;
+ *  - afterwards, clean blocks of the range that nobody else uses are
+ *    dropped (wiped first, as every dropped block of a disk: forget_locked).
+ * A range that isn't whole cache blocks of the disk (a partition not on a
+ * 4 KiB boundary) goes through the cache instead, exactly as block_read /
+ * block_write: part of a block can't go to a driver of 4 KiB sectors on
+ * its own, and the cache's copy of the rest of the block would go stale.
+ * Writes pass the same gates as block_write (read-only, the boot stick's
+ * own space and its boot partitions) and set the disk's `unflushed`: the
+ * next block_sync of the disk flushes the disk's own write cache. So the
+ * crash safety is block_sync's, as before: nothing is promised before it
+ * returns, and it returns after the flush.
+ */
+
+/* May [sector, sector + count) of `disk` be written through `dev`? The
+ * gates of transfer (block_write): 0 or -EROFS. */
+static int direct_write_allowed(struct block_device *dev, struct block_device *disk,
+                                uint64_t sector, size_t count)
+{
+    if ((dev != disk && is_read_only(dev)) ||
+        (is_read_only(disk) && !block_own_space(disk, sector, count)))
+        return -EROFS;
+    if (sector < disk->boot_end && !disk->table_write_open)
+        return -EROFS;
+    return 0;
+}
+
+/* Pin (users + 1) each cached block of [index, index + blocks) of `disk`
+ * that is not among skip[0, skipped), into out[] in ascending order.
+ * Returns how many. */
+static size_t direct_pin(struct block_device *disk, uint64_t index, size_t blocks,
+                         struct cache_block **out, struct cache_block *const *skip,
+                         size_t skipped)
+{
+    size_t n = 0;
+    /* Each under its bucket's lock (THE LOCKS): a block found is pinned
+     * before it can be reused. */
+    for (size_t i = 0; i < blocks; i++) {
+        struct hash_bucket *hb = bucket(disk, index + i);
+        spin_lock(&hb->lock);
+        struct cache_block *b = lookup_locked(hb, disk, index + i);
+        bool seen = false;
+        for (size_t j = 0; b != NULL && j < skipped; j++)
+            seen = seen || skip[j] == b;
+        if (b != NULL && !seen) {
+            b->users++;
+            out[n++] = b;
+        }
+        spin_unlock(&hb->lock);
+    }
+    return n;
+}
+
+/* Give back pinned blocks (unlocked already); a clean one nobody else
+ * uses is dropped. `written`: the disk got a write (unflushed). */
+static void direct_unpin(struct block_device *disk, struct cache_block **pinned, size_t n,
+                         bool written)
+{
+    bool room = false;
+    mutex_lock(&cache_lock);
+    if (written)
+        disk->unflushed = true;
+    for (size_t i = 0; i < n; i++) {
+        struct cache_block *b = pinned[i];
+        /* Our user goes, under its bucket's lock; with cache_lock held
+         * (dirty and failed stable, nobody else can unhash it) a clean
+         * block left without users leaves the table at once. */
+        struct hash_bucket *hb = bucket(b->disk, b->index);
+        spin_lock(&hb->lock);
+        KASSERT(b->users > 0);
+        bool last = --b->users == 0;
+        bool drop = last && !b->dirty && !b->failed;
+        if (drop)
+            list_remove(&b->hash_node);
+        spin_unlock(&hb->lock);
+        room = room || last;
+        if (drop) {
+            list_remove(&b->lru_node);
+            forget_locked(b);
+        }
+    }
+    mutex_unlock(&cache_lock);
+    if (room)
+        room_made();
+}
+
+/* One command: blocks [index, index + blocks) of `disk`, whole, between
+ * the driver and `buffer` (see PAST THE CACHE). 0, -EIO or -EROFS (the
+ * driver's own gate). */
+static int direct_chunk(struct block_device *disk, uint64_t index, size_t blocks,
+                        uint8_t *read_buffer, const uint8_t *write_buffer)
+{
+    struct cache_block *held[CLUSTER_BLOCKS], *late[CLUSTER_BLOCKS];
+    KASSERT(blocks >= 1 && blocks <= CLUSTER_BLOCKS);
+    size_t n = direct_pin(disk, index, blocks, held, NULL, 0);
+    for (size_t i = 0; i < n; i++)
+        mutex_lock(&held[i]->lock);
+    uint64_t sectors = (blocks - 1) * SECTORS_PER_BLOCK +
+                       sectors_in_block(disk, index + blocks - 1);
+    int err = write_buffer != NULL
+              ? driver_write(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, write_buffer)
+              : driver_read(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, read_buffer);
+    if (write_buffer != NULL) {
+        /* The disk changed (or may have, in part): a read-ahead that read
+         * these blocks before must not cache its copy (read_cluster). */
+        mutex_lock(&cache_lock);
+        __atomic_store_n(&disk->cache_written, disk->cache_written + 1, __ATOMIC_RELEASE);
+        mutex_unlock(&cache_lock);
+    }
+    if (err < 0) {
+        klog_warn("%s: %s error at sector %lu: %s", disk->name,
+                  write_buffer != NULL ? "write" : "read", index * SECTORS_PER_BLOCK,
+                  error_name(err));
+        err = err == -EROFS ? -EROFS : -EIO;
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct cache_block *b = held[i];
+        size_t at = (size_t)(b->index - index) * BLOCK_BYTES;
+        size_t bytes = sectors_in_block(disk, b->index) * SECTOR_SIZE;
+        if (write_buffer == NULL) {
+            if (err == 0 && b->valid)
+                memcpy(read_buffer + at, b->data, bytes);   /* never older */
+        } else if (err == 0) {
+            memcpy(b->data, write_buffer + at, bytes);
+            b->valid = true;
+            mutex_lock(&cache_lock);
+            if (b->dirty && !b->failed)
+                mark_clean_locked(b);   /* the disk holds what it holds */
+            mutex_unlock(&cache_lock);
+        } else if (!b->dirty) {
+            b->valid = false;           /* the disk may hold part of the write */
+        }
+        mutex_unlock(&b->lock);
+    }
+    size_t m = 0;
+    if (write_buffer != NULL && err == 0) {
+        /* Cached meanwhile by someone else: maybe from before the write.
+         * One at a time (no order to keep), each after its fill. */
+        m = direct_pin(disk, index, blocks, late, held, n);
+        for (size_t i = 0; i < m; i++) {
+            struct cache_block *b = late[i];
+            mutex_lock(&b->lock);
+            if (b->valid && !b->dirty)
+                memcpy(b->data, write_buffer + (size_t)(b->index - index) * BLOCK_BYTES,
+                       sectors_in_block(disk, b->index) * SECTOR_SIZE);
+            mutex_unlock(&b->lock);
+        }
+    }
+    direct_unpin(disk, held, n, write_buffer != NULL && err == 0);
+    direct_unpin(disk, late, m, false);
+    return err;
+}
+
+/* Is [sector, sector + count) whole cache blocks of `disk`? */
+static bool whole_blocks(const struct block_device *disk, uint64_t sector, size_t count)
+{
+    return sector % SECTORS_PER_BLOCK == 0 &&
+           (count % SECTORS_PER_BLOCK == 0 || sector + count == disk->sectors);
+}
+
+static int direct(struct block_device *dev, uint64_t lba, size_t count, void *read_buffer,
+                  const void *write_buffer)
+{
+    sched_assert_may_block();
+    int err = check_range(dev, lba, count);
+    if (err < 0 || count == 0)
+        return err;
+    struct block_device *disk = disk_of(dev);
+    uint64_t sector = lba + (dev->parent ? dev->start : 0);
+    if (!whole_blocks(disk, sector, count))
+        return transfer(dev, lba, count, read_buffer, write_buffer);
+    if (write_buffer != NULL) {
+        err = direct_write_allowed(dev, disk, sector, count);
+        if (err < 0)
+            return err;
+    }
+    size_t done = 0;
+    while (err == 0 && done < count) {
+        size_t chunk = count - done;
+        if (chunk > CLUSTER_BLOCKS * SECTORS_PER_BLOCK)
+            chunk = CLUSTER_BLOCKS * SECTORS_PER_BLOCK;
+        size_t blocks = (chunk + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
+        size_t at = done * SECTOR_SIZE;
+        err = direct_chunk(disk, (sector + done) / SECTORS_PER_BLOCK, blocks,
+                           read_buffer != NULL ? (uint8_t *)read_buffer + at : NULL,
+                           write_buffer != NULL ? (const uint8_t *)write_buffer + at : NULL);
+        if (err == 0)
+            done += chunk;
+    }
+    if (write_buffer != NULL && done > 0)
+        charge_write(done);             /* as block_write: what was handed over */
+    return err;
+}
+
+int block_read_direct(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    return direct(dev, lba, count, buffer, NULL);
+}
+
+int block_write_direct(struct block_device *dev, uint64_t lba, size_t count,
+                       const void *buffer)
+{
+    return direct(dev, lba, count, NULL, buffer);
+}
+
 /* ------------------------------------------ the boot stick's own space -- */
 
 bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_t count)

@@ -1036,12 +1036,13 @@ KTEST(rgroup_is_charged_for_the_block_reads_and_writes_of_its_process)
 /* ------------------------------------ clustering under pressure (G5) -- */
 
 /*
- * K377: an encrypted volume's read-ahead reads the disk under it in
- * clustered commands too. The volume's own read-ahead holds a staging
- * buffer while its driver reads the disk under it (crypt_read ->
- * block_read); that inner read takes a buffer of the next nesting level.
- * With one buffer for everyone it read the disk 4 KiB at a time: 256
- * commands for a MiB, against 16 now (a few more for the header).
+ * K377: an encrypted volume's read-ahead reaches the disk under it in
+ * clustered commands. Until G5 round 2 the volume's read-ahead held the
+ * one staging buffer while its driver read the disk under it through the
+ * cache, so that inner read went 4 KiB at a time: 256 commands for a MiB.
+ * Now the volume reads its data past the cache (K378, block_read_direct)
+ * and a stacked disk's inner cached reads take a staging buffer of their
+ * own nesting level; either way about 16 commands a MiB.
  */
 KTEST(block_volume_reads_cluster_on_the_disk_under_it)
 {
@@ -1418,4 +1419,122 @@ KTEST(block_cache_smp_stress_with_failing_writes)
     mem_settle_like(&before, 2000, &after);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+}
+
+/* ------------------------------------------------- past the cache -- */
+
+/* How many blocks the cache holds now (after block_cache_drop_clean, a
+ * test's own reads are what it gains: nothing else runs meanwhile). */
+static uint64_t cached_blocks(void)
+{
+    struct block_cache_stats s;
+    block_cache_stats(&s);
+    return s.blocks;
+}
+
+/*
+ * block_read_direct / block_write_direct (K378, for encrypted volumes):
+ * whole blocks go to the driver and no copy stays cached; a block the
+ * cache does hold is kept coherent - a dirty one is read over the disk's
+ * data and never written back over newer data, a clean one never stays
+ * older than the disk; a failed write leaves no cached block claiming
+ * what the disk may not hold; ranges that aren't whole blocks (and the
+ * short last block of a disk) are still exact; the gates are
+ * block_write's.
+ */
+KTEST(block_direct_io_leaves_no_copy_and_stays_coherent)
+{
+    const uint64_t sectors = 4093;          /* the last block: 5 sectors */
+    struct block_device *dev = make_flaky("ktdirect0", sectors);
+    uint8_t *buffer = kmalloc(256 * SECTOR_SIZE), *back = kmalloc(256 * SECTOR_SIZE);
+    KCHECK(dev != NULL && buffer != NULL && back != NULL);
+    if (dev == NULL || buffer == NULL || back == NULL) {
+        kfree(buffer);
+        kfree(back);
+        drop_flaky(dev);
+        return;
+    }
+
+    /* 256 sectors (two commands): on the disk, nothing cached. */
+    block_cache_drop_clean();
+    uint64_t before = cached_blocks();
+    fill(buffer, 256, 0x11);
+    KCHECK_EQ(block_write_direct(dev, 64, 256, buffer), 0);
+    KCHECK_EQ(ram_ops->read(dev, 64, 256, back), 0);
+    KCHECK(same_as(back, 256, 0x11));
+    memset(back, 0, 256 * SECTOR_SIZE);
+    KCHECK_EQ(block_read_direct(dev, 64, 256, back), 0);
+    KCHECK(same_as(back, 256, 0x11));
+    KCHECK(cached_blocks() <= before + 1);  /* (32 if they were cached) */
+
+    /* A dirty cached block wins a read; a direct write over it leaves it
+     * clean with the new data - a sync doesn't put the old one back. */
+    fill(buffer, 8, 0x22);
+    KCHECK_EQ(block_write(dev, 64, 8, buffer), 0);      /* dirty, cached */
+    KCHECK_EQ(block_read_direct(dev, 64, 16, back), 0);
+    KCHECK(same_as(back, 8, 0x22));
+    fill(buffer, 16, 0x11);             /* the next block: the disk's */
+    KCHECK(memcmp(back + 8 * SECTOR_SIZE, buffer + 8 * SECTOR_SIZE, 8 * SECTOR_SIZE) == 0);
+    fill(buffer, 8, 0x33);
+    KCHECK_EQ(block_write_direct(dev, 64, 8, buffer), 0);
+    KCHECK_EQ(block_sync(dev), 0);
+    KCHECK_EQ(ram_ops->read(dev, 64, 8, back), 0);
+    KCHECK(same_as(back, 8, 0x33));
+    KCHECK_EQ(block_read(dev, 64, 8, back), 0);
+    KCHECK(same_as(back, 8, 0x33));
+
+    /* A clean cached block is never left older than the disk. */
+    KCHECK_EQ(block_read(dev, 128, 8, back), 0);        /* cached: 0x11's */
+    fill(buffer, 8, 0x44);
+    KCHECK_EQ(block_write_direct(dev, 128, 8, buffer), 0);
+    KCHECK_EQ(block_read(dev, 128, 8, back), 0);
+    KCHECK(same_as(back, 8, 0x44));
+
+    /* A failed write: the cached clean copy isn't taken for the disk's. */
+    KCHECK_EQ(block_read(dev, 256, 8, back), 0);
+    fill(buffer, 8, 0x55);
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_write_direct(dev, 256, 8, buffer), -EIO);
+    __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_read(dev, 256, 8, back), 0);
+    KCHECK_EQ(ram_ops->read(dev, 256, 8, buffer), 0);
+    KCHECK(memcmp(back, buffer, 8 * SECTOR_SIZE) == 0);
+    KCHECK(!dev->read_only);            /* one failed command isn't WHEN WRITES FAIL */
+
+    /* Not whole blocks: through the cache, exact all the same. */
+    fill(buffer, 5, 0x66);
+    KCHECK_EQ(block_write_direct(dev, 3, 5, buffer), 0);
+    KCHECK_EQ(block_read_direct(dev, 3, 5, back), 0);
+    KCHECK(same_as(back, 5, 0x66));
+    KCHECK_EQ(block_sync(dev), 0);
+    KCHECK_EQ(ram_ops->read(dev, 3, 5, back), 0);
+    KCHECK(same_as(back, 5, 0x66));
+
+    /* The disk's short last block, whole: past the cache. */
+    fill(buffer, 13, 0x77);
+    KCHECK_EQ(block_write_direct(dev, sectors - 13, 13, buffer), 0);
+    KCHECK_EQ(ram_ops->read(dev, sectors - 13, 13, back), 0);
+    KCHECK(same_as(back, 13, 0x77));
+    memset(back, 0, 13 * SECTOR_SIZE);
+    KCHECK_EQ(block_read_direct(dev, sectors - 13, 13, back), 0);
+    KCHECK(same_as(back, 13, 0x77));
+
+    /* The contract's errors. */
+    KCHECK_EQ(block_read_direct(dev, sectors, 1, back), -EINVAL);
+    KCHECK_EQ(block_write_direct(dev, sectors - 8, 16, buffer), -EINVAL);
+    KCHECK_EQ(block_write_direct(dev, UINT64_MAX - 7, 8, buffer), -EINVAL);
+    KCHECK_EQ(block_read_direct(dev, 0, 0, back), 0);
+    dev->read_only = true;
+    KCHECK_EQ(block_write_direct(dev, 64, 8, buffer), -EROFS);
+    KCHECK_EQ(block_write_direct(dev, 3, 5, buffer), -EROFS);
+    dev->read_only = false;
+    dev->boot_end = 72;                 /* the boot stick's boot partitions */
+    KCHECK_EQ(block_write_direct(dev, 64, 8, buffer), -EROFS);
+    dev->boot_end = 0;
+    KCHECK_EQ(ram_ops->read(dev, 64, 8, back), 0);
+    KCHECK(same_as(back, 8, 0x33));     /* none of them wrote */
+
+    kfree(buffer);
+    kfree(back);
+    drop_flaky(dev);
 }

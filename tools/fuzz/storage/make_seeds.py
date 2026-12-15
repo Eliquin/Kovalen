@@ -1704,12 +1704,16 @@ def crypt_seeds(out):
     one = crypt_header(1, data, 0, [root], key, volume_id)
     ready = crypt_header(4, data, 1, [root, alice, recovery], key, volume_id)
     older = crypt_header(3, data, 1, [root, alice], key, volume_id)
+    last = crypt_header(0xFFFFFFFFFFFFFFFF, data, 1, [root, alice, recovery], key, volume_id)
     seeds = {
         "new": bytes([0]) + one + one,
         "ready": bytes([3 | 16]) + ready + ready,
         "torn": bytes([0]) + ready + older,             # B older: repaired
         "b-only": bytes([2]) + bytes(4096) + ready,
         "bigger-disk": bytes([3 | 4]) + ready + ready,
+        # The sequence number at its end: opens, takes no change (-ERANGE).
+        "last-sequence": bytes([3 | 16 | 32]) + last + last,
+        "last-sequence-torn": bytes([3 | 32]) + last + older,
     }
     for name, seed in seeds.items():
         write(out, "seed-" + name, seed)

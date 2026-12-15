@@ -185,9 +185,10 @@ struct bench {
     uint64_t stride_block;              /* read_miss's next              */
     uint64_t write_block;               /* the writes' next              */
     unsigned copies;                    /* cache blocks per block read:
-                                         * 2 through a volume (its plain
+                                         * 1 (through a volume too, since
+                                         * K378: before, 2 - its plain
                                          * copy and the disk's encrypted
-                                         * one), else 1                  */
+                                         * one)                          */
     uint8_t *buffer;                    /* 1 MiB                         */
     struct per_thread thread[THREADS];
     int error;                          /* the first failure (atomic)    */
@@ -256,9 +257,9 @@ static int write_and_sync(struct bench *b, uint64_t mib, size_t call)
     return block_sync(b->dev);
 }
 
-/* Read one cache's worth sequentially (half that through a volume, whose
- * blocks are cached twice): the cache then holds that range alone, and
- * the stream goes on past it into blocks it doesn't hold. */
+/* Read one cache's worth sequentially (divided by `copies`): the cache
+ * then holds that range alone, and the stream goes on past it into blocks
+ * it doesn't hold. */
 static bool fill_cache(struct bench *b, const char *label)
 {
     struct block_cache_stats cache;
@@ -516,9 +517,9 @@ KBENCH(block_crypt)
 {
     struct block_cache_stats cache;
     block_cache_stats(&cache);
-    /* Each block read through the volume is cached twice (the volume's
-     * plain copy, the disk's encrypted one): the volume must be the
-     * cache's size at least for a cycle over it to miss. */
+    /* A block read through the volume is cached once, plain (its
+     * encrypted copy goes past the disk's cache since K378): the volume
+     * must be larger than the cache for a cycle over it to miss. */
     if (cache.max_blocks * BLOCK_BYTES > (uint64_t)VOLUME_MIB << 20) {
         kbench_fail(kb, "the cache (%lu blocks) is over the %u MiB volume: reads would hit",
                     cache.max_blocks, VOLUME_MIB);
@@ -553,7 +554,7 @@ KBENCH(block_crypt)
     b.dev = crypt_device(v);
     b.blocks = b.dev->sectors / BLOCK_SECTORS;
     b.write_span = b.blocks;
-    b.copies = 2;
+    b.copies = 1;                       /* K378: was 2 */
 
     /* Without AES-NI (QEMU's default processor) AES runs in software at
      * a few MiB/s: passes of 8 and 16 MiB keep the suite near a minute. */

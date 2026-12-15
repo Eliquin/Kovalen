@@ -762,3 +762,42 @@ KTEST(bootdisk_own_table_write_is_not_undone_by_a_concurrent_block_sync)
     kfree(got);
     drop(stick);
 }
+
+/*
+ * bootdisk_end is a pure function: a table handed to it may hold entries
+ * ptable_read would have marked bad - ones past the disk, ones whose end
+ * doesn't fit in 64 bits. They are ignored, never summed into a wrapped
+ * end that would shrink (or move) what is kept.
+ */
+KTEST(bootdisk_end_ignores_entries_outside_the_disk)
+{
+    struct ptable *t = kzalloc(sizeof *t);
+    uint8_t *mbr = kzalloc(512);
+    KCHECK(t != NULL && mbr != NULL);
+    if (t == NULL || mbr == NULL) {
+        kfree(t);
+        kfree(mbr);
+        return;
+    }
+    iso_like_mbr(mbr);
+    t->kind = PT_MBR;
+    t->disk_sectors = 8192;
+    memcpy(t->mbr, mbr, 512);
+    /* 1: the partition booted from, its end past 2^64; 2: an ESP running
+     * off the disk; 3: the ESP for real. */
+    t->e[0] = (struct pt_entry){ .number = 1, .start = UINT64_MAX - 10, .sectors = 100,
+                                 .mbr_type = 0x07 };
+    t->e[1] = (struct pt_entry){ .number = 2, .start = 100, .sectors = UINT64_MAX,
+                                 .mbr_type = 0xEF };
+    t->e[2] = (struct pt_entry){ .number = 3, .start = 264, .sectors = 300,
+                                 .mbr_type = 0xEF };
+    t->count = 3;
+    struct bootdisk_media m = { .mbr_disk_id = ID, .partition_index = 1 };
+    KCHECK_EQ(bootdisk_end(&m, mbr, NULL, NULL, t, 8192), 564);
+    t->count = 2;                       /* only the ones outside: nothing */
+    KCHECK_EQ(bootdisk_end(&m, mbr, NULL, NULL, t, 8192), 0);
+    m.partition_index = 0;              /* the whole disk: all of it */
+    KCHECK_EQ(bootdisk_end(&m, mbr, NULL, NULL, t, 8192), 8192);
+    kfree(t);
+    kfree(mbr);
+}
