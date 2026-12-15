@@ -2068,6 +2068,27 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   and a large `fetch` (faster than ~1 MB/s); ARP "not believed" or
   "gateway moved" lines; DHCP with no address yet (WIFI_TESTING.md
   section 6).
+- [ ] G7b `src/net/firewall` - a mature firewall, with the AI parts
+  Agreed with the owner, 15 December 2026, after G7. Firewall: network
+  PROFILES (Home / Public; a network is known by its Wi-Fi name and its
+  gateway's MAC; a new one starts Public: nothing in, no pings); rules
+  TIED TO A PROGRAM (app identity, not only a port); OUTGOING rules per
+  app (hosts, networks, ports; beyond G7's yes/no); SCAN AND FLOOD
+  protection (a source probing many closed ports is blocked for a while;
+  new connections per source rate-limited); BLOCK rules (an address or
+  network, both directions); TIMED rules, a hit counter and the last use
+  per rule. AI (docs/AI.md 3.1): rules keyed by the hash-checked app
+  identity, so an agent identity can be a rule subject later (FR-04,
+  FR-05); structured audit records for every rule change, app refusal
+  and block (FR-12, FR-18); `firewall explain` - which rule decides and
+  why (P6); a machine-readable, versioned firewall record (profile,
+  rules, counters); per-app byte counters and an optional cap (FR-13,
+  P8); the firewall stays root-only, with no way for an app or agent to
+  change it. Left for the toolkit (owner): "ask" approvals and the
+  Settings page. Benchmarks first (cost per packet, per rule, per
+  connection), then the work with KTESTs, a fuzzer for the new rule
+  syntax and the file, power-cut tests for the saved settings, a
+  before/after measurement and a full `make test`.
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
