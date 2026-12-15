@@ -204,7 +204,9 @@ static void sensor_row(struct info_row *rows, size_t *n, size_t max, const struc
     const struct sensor *sen = sensor_of(snap, key);
     char v[32], a[32];
     if (sen == NULL) {
-        ROW(rows, *n, max, label, COLOR_NONE, "unavailable" DOT "not reported by this kernel");
+        /* sample.c leaves out a RAPL part the processor refused (graphics
+         * and DRAM often are), and an older kernel has no kit sensors. */
+        ROW(rows, *n, max, label, COLOR_NONE, "unavailable" DOT "not reported on this machine");
     } else if (!sen->valid) {
         ROW(rows, *n, max, label, COLOR_NONE, "unavailable" DOT "%s", sen->reason);
     } else {
