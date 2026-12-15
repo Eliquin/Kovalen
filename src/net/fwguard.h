@@ -1,0 +1,196 @@
+/*
+ * fwguard.h - the firewall's scan and flood guard (G7b; PLAN.md "G7b",
+ * docs/AI.md FR-12 and FR-18 for its audit records; abi/net.h 96-99).
+ *
+ * WHAT IT DOES
+ * The firewall (firewall.h) decides port by port. The guard looks at WHO
+ * knocks: a machine that probes many closed or firewalled ports in a short
+ * time is scanning us, and one that opens new connections or sends new
+ * datagrams far faster than any client needs is flooding us. Either is
+ * BLOCKED for a while: everything new it sends is dropped without an
+ * answer, before the firewall's rules are even looked at. Each new block
+ * of the same source lasts twice as long, up to an hour.
+ *
+ * WHAT COUNTS (only packets from the network: loopback never reaches it)
+ *   a PROBE    a TCP segment (any but a reset) to a port with no listener
+ *              or one the firewall drops; a unicast UDP datagram nobody
+ *              asked for to such a port. Broadcasts are not probes: they
+ *              are not aimed at us (a LAN's NetBIOS, SSDP ...), and a reset
+ *              may be the back-scatter of someone else's spoofed traffic.
+ *   NEW        a SYN to a port root allowed with a listener there; a UDP
+ *              datagram nobody asked for to an allowed port with a socket.
+ * Replies - segments of an existing connection, datagrams from someone a
+ * socket sent to (udp.c) - never meet the guard: it can't break what this
+ * machine asked for, and an established flow pays nothing for it.
+ *
+ * SCANS (the thresholds, from what real scanners do; nmap's timing
+ * templates: -T5/-T4/-T3 probe as fast as answers come, hundreds to
+ * thousands of ports a second; -T2 "polite" waits 0.4 s between probes;
+ * -T1 "sneaky" 15 s; -T0 "paranoid" 5 minutes; masscan's default is 100
+ * packets a second):
+ *   FAST   FWGUARD_SCAN_PORTS different closed ports within
+ *          FWGUARD_SCAN_WINDOW_MS (20 in 10 s): -T2 is caught after 8 s,
+ *          anything faster at once;
+ *   SLOW   FWGUARD_SLOW_PORTS within FWGUARD_SLOW_WINDOW_MS (30 in 15
+ *          minutes): -T1 is caught after about 7.5 minutes.
+ * -T0 (one probe every 5 minutes; 1000 ports take three and a half days)
+ * is not: catching it would mean remembering every source for hours, and
+ * the default deny already tells it nothing. The windows are fixed (they
+ * start at a source's first probe and start over when they run out), and
+ * the ports in each are counted exactly - a short list per source, which
+ * is full exactly when the block starts. A port probed again adds
+ * nothing: a normal client trying a closed port again and again probes
+ * ONE port.
+ *
+ * FLOODS. Each source has a token bucket per protocol for NEW packets:
+ * FWGUARD_TCP_PER_S new connections a second (bursts of FWGUARD_TCP_BURST)
+ * and FWGUARD_UDP_PER_S datagrams (bursts of FWGUARD_UDP_BURST). Over it,
+ * the packet is dropped (counted); a source whose drops reach a burst's
+ * worth before its bucket has filled up again is BLOCKED as a flood. This
+ * adds to the SYN cookies in tcp.c: they keep a flood of fake SYNs from
+ * using up the listeners' queues (and need no state for spoofed sources);
+ * the bucket stops ONE real source from opening connections as fast as it
+ * can, which cookies do not.
+ *
+ * WHO IS NEVER BLOCKED
+ *   - loopback and this machine's own addresses: never seen here (tcp.c
+ *     and udp.c only ask for packets from the network), and refused again
+ *     in start_block, so no path can block them;
+ *   - the gateway and the DNS servers (the adapters' settings from DHCP)
+ *     are never rate-limited or blocked as a FLOOD: they are the machines
+ *     we depend on, a router may well send bursts (SSDP, mDNS answers),
+ *     and a flood "from" them is more likely spoofed than real;
+ *   - but they ARE blocked when they SCAN. A router probing twenty closed
+ *     ports of ours has been taken over, or someone on the LAN uses its
+ *     address. A block only drops what is NEW from that address: our own
+ *     traffic through the router, DNS answers and DHCP are replies (or
+ *     handled before the firewall, net.c), so the block can't cut us off;
+ *     and exempting it would give a spoofer on the LAN a free address.
+ *     The DHCP server's address is not kept by the kernel; its answers go
+ *     to net.c before any of this, and at home it is the gateway.
+ *
+ * SPOOFED SOURCES. A probe needs no handshake, so a scan can be "from"
+ * any address, and blocking it is what a scan-blocker does: the harm is
+ * bounded (only NEW traffic from that address, for at most an hour, root
+ * can lift it, NET_GUARD_UNBLOCK). What a spoofer must NOT be able to do
+ * is to un-block a real scanner by filling the table. So (the design of
+ * accountk's throttle.c, which faced the same problem):
+ *   - the table is fixed (FWGUARD_SETS x FWGUARD_WAYS), found by a keyed
+ *     hash of the address (a key chosen at boot: which sources share a set
+ *     can't be planned);
+ *   - an entry whose block is running is NEVER given up for another;
+ *   - otherwise the one given up has the fewest past blocks, then the
+ *     least scan progress, then is the longest quiet - so a flood of
+ *     one-packet sources gives up its own entries, not a scan in
+ *     progress; and its past blocks are kept in a keyed bucket (the larger
+ *     count wins), which a new entry for that address starts from, so a
+ *     scanner pushed out comes back with its growing block time;
+ *   - when every entry of a set is blocked, a new source of that set is
+ *     not tracked (NET_GUARD_STATUS counts it): never an eviction of a
+ *     block. The firewall's default deny still applies to it.
+ * Sharing a bucket can only make a future block longer, never start one.
+ *
+ * COST. fwguard_refuses is one atomic load while nothing is blocked; else
+ * a hash and a look at one set's 8 addresses (one cache line). The probe
+ * and bucket work is the same lookup plus a look through at most 50 ports
+ * (two short lists) or a few words. Both run only on
+ * the "new" path above, never for an established connection's segments
+ * (measured: suite net.guard, fwguard_bench.c).
+ *
+ * KEPT ACROSS: the guard lives in the kernel, so killing or restarting
+ * netk changes nothing, nor does the network-off switch (netaccess.h):
+ * a scanner blocked before is blocked after, and switching the network
+ * off and on, or crashing netk with a bad frame, is no way to clear it.
+ * Times are uptime. A restart of the machine forgets everything - it
+ * takes longer than the first block lasts. When a network PROFILE changes
+ * (another network, other addresses; the rules' part of G7b), the
+ * firewall may forget the old network's blocks with fwguard_unblock(0).
+ *
+ * LOCKING. One spinlock, taken under inet_lock (tcp.c, udp.c) or nothing.
+ * Inside it nothing else is taken except the random generator's, once, for
+ * the key. The audit records (security/events.c) are written by
+ * fwguard_flush_audit on the inet thread, with no lock held: a block is
+ * queued, and the thread kicked.
+ */
+#ifndef NET_FWGUARD_H
+#define NET_FWGUARD_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/net.h"
+
+/* Scans. */
+#define FWGUARD_SCAN_PORTS          20
+#define FWGUARD_SCAN_WINDOW_MS      10000u
+#define FWGUARD_SLOW_PORTS          30
+#define FWGUARD_SLOW_WINDOW_MS      (15u * 60 * 1000)
+/* Blocks: the first, doubled for each repeat, at most; and how long after
+ * a block's end its count is forgotten. */
+#define FWGUARD_BLOCK_FIRST_MS      60000u
+#define FWGUARD_BLOCK_MAX_MS        3600000u
+#define FWGUARD_FORGET_MS           (6u * 3600 * 1000)
+/* Floods: new things per second, and bursts, per source. */
+#define FWGUARD_TCP_PER_S           20u
+#define FWGUARD_TCP_BURST           50u
+#define FWGUARD_UDP_PER_S           500u
+#define FWGUARD_UDP_BURST           1000u
+/* The table. */
+#define FWGUARD_SETS                64
+#define FWGUARD_WAYS                8
+#define FWGUARD_BUCKETS             64
+/* Audit records of blocks: at most this many a minute (the rest counted,
+ * and the next record says how many were not written). */
+#define FWGUARD_AUDIT_PER_MINUTE    10
+
+/* ---- on the packet path (caller: inet_lock held, packet from the network) */
+
+/* Is `source` blocked? Then the caller drops the packet without a word.
+ * Called first on the NEW path (tcp.c, udp.c; net.c for pings): before the
+ * firewall's rules, so a blocked source costs one lookup. */
+bool fwguard_refuses(uint32_t source);
+
+/* A TCP segment that is not part of a connection: to a listener (`open`:
+ * the firewall allowed it and a listener is there) or to a closed or
+ * firewalled port. `flags`: its TCP flags. True: drop it silently - a SYN
+ * over its source's rate, or a probe that has just got its source blocked. */
+bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open);
+/* The same for a UDP datagram that is not a reply. `destination` tells a
+ * broadcast (never a probe, never limited) from one to us. */
+bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open);
+
+/* The inet thread, each round, with no lock held: write the queued
+ * audit records of blocks (security/events.c). */
+void fwguard_flush_audit(void);
+
+/* ---- for the firewall (`firewall explain`) and the tools -------------- */
+
+/* Is `address` blocked now? If so *until_ms (uptime it ends) and *reason
+ * (NET_GUARD_SCAN / NET_GUARD_FLOOD) say how; either may be NULL. */
+bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason);
+/* The sources blocked now, the newest block first, into `out` (kernel
+ * memory; up to `max`). Returns how many there are, or -ENOMEM. */
+long fwguard_list(struct net_guard_entry *out, size_t max);
+/* Counters and thresholds (NET_GUARD_STATUS). */
+void fwguard_get_status(struct net_guard_status *out);
+/* Lift the block on `address` and forget its repeats; 0: every source,
+ * and the buckets too. 0, or -ENOENT (`address` was not blocked). No
+ * permission check (the system call checks): the kernel's own use. */
+int  fwguard_unblock(uint32_t address);
+
+/* SYS_NET 96-99 (net.c passes them on). */
+int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2);
+
+/* ---- for the tests and benchmarks -------------------------------------- */
+
+/* Forget every source and bucket and zero the counters (the key stays). */
+void fwguard_test_reset(void);
+/* The guard's clock: `ms` from now on (0: uptime again). */
+void fwguard_test_clock(uint64_t ms);
+/* How many audit records are queued and not written yet. */
+size_t fwguard_test_audit_queued(void);
+/* Which set `address` falls in (the table's hash; the key made if need
+ * be): for tests that fill one set on purpose. */
+unsigned fwguard_test_set_of(uint32_t address);
+
+#endif

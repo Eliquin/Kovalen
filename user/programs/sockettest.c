@@ -19,6 +19,16 @@
  *                          127.0.0.1: what must keep working with the
  *                          network switched off (netaccess_test.c)
  *
+ *   sockettest udp-send ADDRESS PORT COUNT SIZE
+ *                          (for the per-app counters and cap, G7b:
+ *                          src/net/fwguard_test.c) send COUNT datagrams of
+ *                          SIZE bytes to ADDRESS (a number, as abi/net.h
+ *                          writes addresses) PORT, then one to 127.0.0.1.
+ *                          Exit code: 0 all sent, 40 a send failed with
+ *                          -EDQUOT (the app's cap) after the loopback one
+ *                          still went, 41 any other failure, 2 bad
+ *                          arguments. Prints how many were sent
+ *
  * The checks: hostile arguments (bad handles, pointers, options), TCP
  * through a listening socket with data both ways and a clean close, a
  * megabyte with a checksum, refused connections, timeouts and
@@ -476,8 +486,40 @@ static int net_permission_child(void)
     return code;
 }
 
+/* For the cap test: COUNT datagrams to ADDRESS:PORT, then one over
+ * loopback, which a cap never stops. */
+static int udp_send_many(char **argv)
+{
+    int64_t address, port, count, size;
+    if (!parse_int(argv[2], &address) || !parse_int(argv[3], &port) ||
+        !parse_int(argv[4], &count) || !parse_int(argv[5], &size) || address <= 0 ||
+        address > 0xFFFFFFFFll || port <= 0 || port > 65535 || count < 0 || size < 1 ||
+        size > 1400)
+        return 2;
+    int u = udp_open(0);
+    if (u < 0)
+        return 41;
+    static char data[1400];
+    int64_t sent = 0;
+    long err = 0;
+    for (; sent < count; sent++) {
+        err = socket_sendto(u, data, (size_t)size, (uint32_t)address, (uint16_t)port);
+        if (err != size)
+            break;
+    }
+    long local = socket_sendto(u, data, 1, LOOPBACK, 9);
+    handle_close(u);
+    printf("sockettest udp-send: %ld of %ld sent (%ld), loopback %ld\n", (long)sent,
+           (long)count, sent < count ? err : 0, local);
+    if (sent == count)
+        return local == 1 ? 0 : 41;
+    return err == -EDQUOT && local == 1 ? 40 : 41;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 6 && strcmp(argv[1], "udp-send") == 0)
+        return udp_send_many(argv);
     if (argc == 3 && strcmp(argv[1], "hold") == 0)
         return hold(argv[2]);
     if (argc == 2 && strcmp(argv[1], "net") == 0)

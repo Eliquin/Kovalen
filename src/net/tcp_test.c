@@ -19,6 +19,7 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -102,6 +103,10 @@ static void harness_start(uint32_t mtu)
     abort_leftovers();
     tap_clear();
     tcp_reset_rate_limits();
+    /* The pretend peer's SYNs all come from a few addresses: each test
+     * starts with the guard's buckets full (fwguard.h; its own tests are
+     * in fwguard_test.c). */
+    fwguard_test_reset();
     for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
         firewall_allow_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
     ip_set_test_tap(tap, mtu);

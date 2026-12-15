@@ -131,6 +131,9 @@
  *       only their own account's (as the power kit's per-program energy).
  *       Writes up to `max`; returns how many there are to see.
  *
+ * THE GUARD AND EACH APP'S USE (96-103; G7b): the firewall's scan and
+ * flood guard, each app's bytes and its cap - at the end of this file.
+ *
  * Errors common to all: -EINVAL for an unknown operation.
  *
  * IPv4 ADDRESSES are plain numbers in the usual reading order: 10.0.2.15
@@ -708,5 +711,132 @@ struct net_conn_record {
     char     app[40];           /* its installed app, "" for a system program */
 };
 _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is ABI");
+
+/* ---- G7b: the scan and flood guard, and each app's network use ----------
+ *
+ * Numbers 96-103, a block of their own (src/net/fwguard.h, netlog.h,
+ * netaccess.h), apart from the firewall's rules (48-63).
+ *
+ * THE GUARD (96-99; src/net/fwguard.h). A machine on the network that
+ * probes many closed or firewalled ports in a short time (a port scan),
+ * or sends new connections or datagrams faster than any client needs (a
+ * flood), is blocked for a while: everything new it sends is dropped
+ * without an answer. The block grows on each repeat (1 minute, then 2,
+ * 4 ... at most 1 hour). Loopback is never blocked; nor, for floods,
+ * the gateway and the DNS servers (fwguard.h says why, and why they are
+ * when they scan).
+ *
+ *   SYS_NET(NET_GUARD_LIST, struct net_guard_entry *out, size_t max) -> n
+ *       The sources blocked now, the newest block first: who, why, since
+ *       when and for how long still. Writes up to `max`; returns how many
+ *       there are. Anyone may read it, as the firewall's drop list.
+ *   SYS_NET(NET_GUARD_STATUS, struct net_guard_status *out, size_t size) -> 0
+ *       Its counters and thresholds. `size` is the caller's sizeof (at
+ *       least NET_GUARD_STATUS_SIZE_V1); fields are only added at the end.
+ *   SYS_NET(NET_GUARD_UNBLOCK, uint32_t address)                    -> 0
+ *       Root: lift the block on `address` and forget its repeats (0: every
+ *       source). -ENOENT it was not blocked; -EPERM not root. Logged, and
+ *       a security event.
+ *
+ * EACH APP'S NETWORK USE (100-103; src/net/netlog.h, FR-13, P8). Every
+ * byte a program sends or receives through its sockets is counted for its
+ * installed app ("" for the system's own programs), summed over all its
+ * processes, for the whole boot. Root may cap an app: bytes per hour, to
+ * and from other machines (loopback is never counted against a cap).
+ * Over the cap the app's sends fail with -EDQUOT ("quota exceeded") until
+ * the hour starts over; what it receives is never dropped (netlog.h says
+ * why).
+ *
+ *   SYS_NET(NET_APP_USAGE, struct net_app_usage *out, size_t max)   -> n
+ *       One record per app that used the network this boot (and each app
+ *       with a cap). Writes up to `max`; returns how many there are. Root
+ *       and the person logged in only (-EPERM): which apps an account runs
+ *       is as private as NET_CONN_LOG.
+ *   SYS_NET(NET_APP_CAP, const char *app, size_t length, uint64_t bytes) -> 0
+ *       Root: cap `app` (its name, as in app.conf; NET_APP_SYSTEM_NAME for
+ *       the system's programs) at `bytes` per hour; 0 takes the cap away.
+ *       For this boot (kept with the firewall's settings later: PLAN.md).
+ *       -EINVAL a bad name or a cap below NET_APP_CAP_MIN, -ENOSPC no room
+ *       for another app, -ENOENT no cap to take away, -EPERM not root,
+ *       -EFAULT.
+ */
+#define NET_GUARD_LIST          96u
+#define NET_GUARD_STATUS        97u
+#define NET_GUARD_UNBLOCK       98u
+#define NET_GUARD_FIRST         NET_GUARD_LIST
+#define NET_GUARD_LAST          99u     /* 99: free, for the guard        */
+#define NET_APP_USAGE           100u
+#define NET_APP_CAP             101u
+#define NET_APP_FIRST           NET_APP_USAGE
+#define NET_APP_LAST            103u    /* 102-103: free, for app use     */
+
+#define NET_GUARD_SCAN          1u      /* probed many closed ports        */
+#define NET_GUARD_FLOOD         2u      /* new connections or datagrams far
+                                           over the rate allowed            */
+
+struct net_guard_entry {
+    uint32_t address;           /* the source (IPv4, as everywhere here)      */
+    uint32_t reason;            /* NET_GUARD_*                                */
+    uint32_t strikes;           /* its blocks, this one included (the time
+                                   doubles with each)                         */
+    uint32_t ports;             /* SCAN: the different closed ports it probed
+                                   in the window that started it; FLOOD: 0    */
+    uint64_t since_ms;          /* uptime the block began                     */
+    uint64_t until_ms;          /* uptime it ends                             */
+    uint64_t left_ms;           /* until_ms - now, when the list was taken    */
+    uint64_t dropped;           /* its packets dropped since it began         */
+};
+_Static_assert(sizeof(struct net_guard_entry) == 48, "struct net_guard_entry is ABI");
+
+#define NET_GUARD_STATUS_VERSION 1u
+struct net_guard_status {
+    uint32_t version;           /* NET_GUARD_STATUS_VERSION of what was written */
+    uint32_t size;              /* bytes written                              */
+    uint32_t blocked_now;       /* sources blocked at this moment             */
+    uint32_t tracked;           /* sources the guard remembers now            */
+    uint32_t table_size;        /* how many it can remember                   */
+    uint32_t reserved;          /* 0                                          */
+    uint64_t blocks_started;    /* since boot, both kinds                     */
+    uint64_t scans, floods;     /* ...of which scans, floods                  */
+    uint64_t dropped_blocked;   /* packets from blocked sources, dropped      */
+    uint64_t dropped_limited;   /* over a source's rate, dropped (no block yet) */
+    uint64_t untracked;         /* sources it had no room for (all blocked)   */
+    uint64_t audit_suppressed;  /* block records not written: over the rate   */
+    /* The thresholds (fwguard.h explains each). */
+    uint32_t scan_ports, scan_window_ms;
+    uint32_t block_first_ms, block_max_ms;
+    uint32_t tcp_per_s, tcp_burst;
+    uint32_t udp_per_s, udp_burst;
+    uint64_t uptime_ms;         /* when this was taken                        */
+    uint8_t  reserved2[8];      /* 0                                          */
+};
+#define NET_GUARD_STATUS_SIZE_V1 128u
+_Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V1,
+               "struct net_guard_status is ABI");
+
+#define NET_APP_NAME_MAX        40      /* with its '\0' (app names: 32)   */
+#define NET_APP_SYSTEM_NAME     "(system)"  /* NET_APP_CAP: the system's own */
+#define NET_APP_CAP_MIN         4096u   /* bytes per hour, at the least     */
+#define NET_APP_HOUR_MS         3600000u
+
+#define NET_APP_SYSTEM          (1u << 0)   /* the system's programs, not an app */
+#define NET_APP_OTHERS          (1u << 1)   /* every app there was no room for */
+#define NET_APP_CAPPED          (1u << 2)   /* root set a cap                  */
+#define NET_APP_OVER_CAP        (1u << 3)   /* over it now: sends fail         */
+
+struct net_app_usage {
+    char     app[NET_APP_NAME_MAX];     /* its name; NET_APP_SYSTEM_NAME or
+                                           "(others)" for those two          */
+    uint32_t flags;             /* NET_APP_*                                  */
+    uint32_t reserved;          /* 0                                          */
+    uint64_t bytes_in, bytes_out;       /* to and from other machines         */
+    uint64_t local_in, local_out;       /* over loopback (never capped)       */
+    uint64_t cap_bytes;         /* per hour; 0 = no cap                       */
+    uint64_t hour_used;         /* bytes to and from other machines this hour
+                                   of its cap (0 without a cap)               */
+    uint64_t hour_left_ms;      /* until that hour starts over                */
+    uint64_t sends_refused;     /* sends that failed with -EDQUOT, this boot  */
+};
+_Static_assert(sizeof(struct net_app_usage) == 112, "struct net_app_usage is ABI");
 
 #endif

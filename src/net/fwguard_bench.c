@@ -33,6 +33,21 @@
  *                            and read back: the counters on both the
  *                            sending and the receiving side
  *
+ * Added with the guard (no "before" for them):
+ *   refuses_nothing_blocked  fwguard_refuses while no source is blocked:
+ *                            what every new packet pays then (one load)
+ *   refuses_miss_full_table  the same with every set of the table holding
+ *                            blocked sources, for a source not blocked
+ *   refuses_hit_full_table   ...and for a blocked one (its packet dropped)
+ *   cap_check_no_cap         netlog_may_send for an app without a cap: what
+ *                            each piece a program sends pays
+ *   cap_check_under_cap      ...for an app with a cap it is under
+ *
+ * The first four labels' sockets are the kernel's in the "before" build
+ * and an app's (netlog_test_tag) after it, so the after numbers include
+ * the per-app counting. The suite leaves the guard as it found it (every
+ * source forgotten) and the apps' counts zeroed.
+ *
  * The adapter is a struct netdev that is never registered (as in
  * ip_bench.c): its transmit throws frames away and nothing else sees it.
  * Its address is in 10.98.0.0/24; the "sources" are in 172.20.0.0/16,
@@ -43,6 +58,8 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
+#include "net/netlog.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -216,6 +233,57 @@ static int loopback_pair(struct loop_arg *a, struct sock **listener)
     return 0;
 }
 
+/* ------------------------------------------------- the guard itself -- */
+
+static void cap_check(void *arg, uint64_t n)
+{
+    struct sock *s = arg;
+    for (uint64_t i = 0; i < n; i++)
+        if (netlog_may_send(s, TEST_NET_B) != 0)
+            __builtin_trap();                   /* a cap of 2^62 bytes: never */
+}
+
+static void refuses(void *arg, uint64_t n)
+{
+    uint32_t source = *(const uint32_t *)arg;
+    for (uint64_t i = 0; i < n; i++)
+        (void)fwguard_refuses(source);
+}
+
+/* Block sources until every set holds some: each scans 20 closed ports
+ * (fwguard.h); 4 per set on average leaves room. Returns one blocked. */
+static uint32_t fill_table(void)
+{
+    uint32_t blocked = 0;
+    for (uint32_t i = 0; i < 4u * FWGUARD_SETS; i++) {
+        uint32_t source = SOURCES_BASE + 0x8000 + i;
+        for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+            fwguard_udp(source, BENCH_ADDRESS, (uint16_t)(20000 + p), false);
+        if (fwguard_blocked(source, NULL, NULL))
+            blocked = source;
+    }
+    return blocked;
+}
+
+static void guard(struct kbench_context *kb)
+{
+    fwguard_test_reset();
+    static uint32_t peer = BENCH_PEER;
+    kbench_time(kb, "refuses_nothing_blocked", refuses, &peer);
+    static uint32_t hit;
+    hit = fill_table();
+    if (hit == 0) {
+        kbench_fail(kb, "no source got blocked filling the table");
+        return;
+    }
+    struct net_guard_status st;
+    fwguard_get_status(&st);
+    kbench_value(kb, "full_table_blocked", "sources", st.blocked_now);
+    kbench_time(kb, "refuses_miss_full_table", refuses, &peer);
+    kbench_time(kb, "refuses_hit_full_table", refuses, &hit);
+    fwguard_test_reset();
+}
+
 /* ------------------------------------------------------------ suite -- */
 
 static void packets(struct kbench_context *kb)
@@ -282,8 +350,17 @@ static void sending(struct kbench_context *kb)
         kbench_fail(kb, "a UDP socket: %s", error_name(err));
         return;
     }
+    netlog_test_tag(s.s, "kbench");             /* counted for an app */
     ip_set_test_tap(tap_discard, 1500);
     kbench_time(kb, "udp_send_64", send_udp, &s);
+    /* The cap's check, without and with a cap (never reached). */
+    kbench_time(kb, "cap_check_no_cap", cap_check, s.s);
+    if (netlog_app_cap("kbench", 1ull << 62) < 0) {
+        kbench_fail(kb, "no cap for the benchmark's app");
+    } else {
+        kbench_time(kb, "cap_check_under_cap", cap_check, s.s);
+        netlog_app_cap("kbench", 0);
+    }
     ip_set_test_tap(NULL, 0);
     sock_close(s.s);
     if (s.failed)
@@ -293,10 +370,13 @@ static void sending(struct kbench_context *kb)
     struct loop_arg a = { 0 };
     struct sock *listener = NULL;
     err = loopback_pair(&a, &listener);
-    if (err < 0)
+    if (err < 0) {
         kbench_fail(kb, "a loopback connection: %s", error_name(err));
-    else
+    } else {
+        netlog_test_tag(a.client, "kbench");
+        netlog_test_tag(a.server, "kbench");
         kbench_time(kb, "tcp_loopback_1k", loopback_1k, &a);
+    }
     if (a.failed)
         kbench_fail(kb, "1 KiB didn't come back through loopback");
     if (a.server != NULL)
@@ -311,6 +391,10 @@ KBENCH(net_guard)
 {
     bench_dev.ip = (struct netdev_ipv4){ .address = BENCH_ADDRESS,
                                          .netmask = NET_IPV4(255, 255, 255, 0) };
+    fwguard_test_reset();
     packets(kb);
+    guard(kb);
     sending(kb);
+    fwguard_test_reset();                       /* as found: nobody remembered */
+    netlog_test_apps_reset();
 }
