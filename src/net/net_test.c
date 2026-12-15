@@ -7,6 +7,12 @@
  * gateway at 10.0.2.2 that answers pings, all inside QEMU. On a machine
  * without that card the hardware tests say "skipped" and pass; the
  * argument checks run everywhere.
+ *
+ * ARP's rules (G7) are tested on an adapter of the tests' own that is
+ * never registered (its frames go nowhere), fed ARP packets through
+ * net_test_arp_input: a fresh entry is not overwritten by another MAC,
+ * a stale one is, the gateway's change is logged, odd packets are
+ * ignored and the cache stays bounded with the gateway kept.
  */
 #include "test/ktest.h"
 #include "net/netk_ktest.h"
@@ -180,4 +186,202 @@ KTEST_WITH_NETK(dhcp_gives_an_address_and_the_gateway_answers_ping)
     process_wait(p, &code, false, WAIT_FOREVER);
     process_release(p);
     KCHECK_EQ(code, 0);
+}
+
+/* ------------------------------------------------- ARP's rules (G7) -- */
+
+#define ARP_ME      NET_IPV4(10, 98, 0, 1)
+#define ARP_GATEWAY NET_IPV4(10, 98, 0, 254)
+
+static int arp_discard(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev;
+    (void)frame;
+    (void)length;
+    return 0;
+}
+
+static const struct netdev_ops arp_ops = { .transmit = arp_discard };
+static struct netdev arp_dev = {
+    .name = "ARP test adapter", .driver = "arptest", .ifname = "arpt0",
+    .mac = { 0x02, 0x00, 0x00, 0xA4, 0x00, 0x01 }, .ops = &arp_ops,
+};
+
+static const uint8_t mac_a[ETH_ALEN] = { 0x02, 0, 0, 0xAA, 0xAA, 0xAA };
+static const uint8_t mac_b[ETH_ALEN] = { 0x02, 0, 0, 0xBB, 0xBB, 0xBB };
+
+/* An ARP packet: `operation` 1 or 2, from sender/mac about target. */
+static void arp_send_in(uint16_t operation, const uint8_t *mac, uint32_t sender, uint32_t target)
+{
+    uint8_t arp[28];
+    put_be16(arp, 1);
+    put_be16(arp + 2, ETHERTYPE_IPV4);
+    arp[4] = ETH_ALEN;
+    arp[5] = 4;
+    put_be16(arp + 6, operation);
+    memcpy(arp + 8, mac, ETH_ALEN);
+    put_be32(arp + 14, sender);
+    memcpy(arp + 18, operation == 2 ? arp_dev.mac : (const uint8_t[ETH_ALEN]){ 0 }, ETH_ALEN);
+    put_be32(arp + 24, target);
+    net_test_arp_input(&arp_dev, arp, sizeof arp);
+}
+
+/* The MAC ARP holds for `address` on the test adapter, or NULL. */
+static bool arp_holds(uint32_t address, const uint8_t *mac)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    const uint8_t *now = net_arp_lookup(&arp_dev, address);
+    bool same = mac == NULL ? now == NULL : now != NULL && memcmp(now, mac, ETH_ALEN) == 0;
+    spin_unlock_irqrestore(&net_lock, flags);
+    return same;
+}
+
+static void arp_setup(void)
+{
+    net_test_arp_forget(&arp_dev);
+    arp_dev.ip = (struct netdev_ipv4){ .address = ARP_ME, .netmask = NET_IPV4(255, 255, 255, 0),
+                                       .gateway = ARP_GATEWAY };
+}
+
+KTEST(arp_keeps_a_fresh_entry_against_another_mac)
+{
+    arp_setup();
+    /* The gateway answers us: learned. */
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    KCHECK(arp_holds(ARP_GATEWAY, mac_a));
+    uint64_t refused = net_test_arp_refused();
+    /* Someone else answers for it, unasked, a moment later: kept. */
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);
+    bool after_reply = arp_holds(ARP_GATEWAY, mac_a);
+    /* A "gratuitous" request (sender = target) for it: kept too. */
+    arp_send_in(1, mac_b, ARP_GATEWAY, ARP_GATEWAY);
+    bool after_gratuitous = arp_holds(ARP_GATEWAY, mac_a);
+    /* The real one again: still a, and confirmed. */
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    bool still = arp_holds(ARP_GATEWAY, mac_a);
+    uint64_t refusals = net_test_arp_refused() - refused;
+    net_test_arp_forget(&arp_dev);
+    KCHECK(after_reply);
+    KCHECK(after_gratuitous);
+    KCHECK(still);
+    KCHECK_EQ(refusals, 2);
+}
+
+KTEST(arp_takes_a_new_mac_once_the_entry_is_not_fresh)
+{
+    /* Entries are made older by moving the time they were confirmed
+     * back (net_test_arp_age), even to before the boot. */
+    arp_setup();
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    KCHECK(arp_holds(ARP_GATEWAY, mac_a));
+    /* Confirmed just under the limit ago: still fresh, still kept. */
+    net_test_arp_age(&arp_dev, NET_ARP_FRESH_MS - 1000);
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);
+    bool kept = arp_holds(ARP_GATEWAY, mac_a);
+    /* Past it: a router's failover, a replaced card - taken (and the
+     * log says the gateway moved). */
+    net_test_arp_age(&arp_dev, 2000);
+    uint64_t refused = net_test_arp_refused();
+    arp_send_in(2, mac_b, ARP_GATEWAY, ARP_ME);
+    bool moved = arp_holds(ARP_GATEWAY, mac_b);
+    bool not_refused = net_test_arp_refused() == refused;
+    /* Past its lifetime it isn't used to send - but a machine's packet
+     * still brings it back, without being asked. */
+    net_test_arp_age(&arp_dev, NET_ARP_LIFETIME_MS + 1000);
+    bool expired = arp_holds(ARP_GATEWAY, NULL);
+    arp_send_in(1, mac_a, ARP_GATEWAY, NET_IPV4(10, 98, 0, 77));     /* not asking us */
+    bool back = arp_holds(ARP_GATEWAY, mac_a);
+    net_test_arp_forget(&arp_dev);
+    KCHECK(kept);
+    KCHECK(moved);
+    KCHECK(not_refused);
+    KCHECK(expired);
+    KCHECK(back);
+}
+
+KTEST(arp_ignores_odd_packets)
+{
+    arp_setup();
+    static const uint8_t zero[ETH_ALEN], multicast[ETH_ALEN] = { 0x01, 0, 0x5E, 0, 0, 1 };
+    uint32_t peer = NET_IPV4(10, 98, 0, 5);
+    uint8_t arp[28];
+    put_be16(arp, 1);
+    put_be16(arp + 2, ETHERTYPE_IPV4);
+    arp[4] = ETH_ALEN;
+    arp[5] = 4;
+    put_be16(arp + 6, 2);
+    memcpy(arp + 8, mac_a, ETH_ALEN);
+    put_be32(arp + 14, peer);
+    memcpy(arp + 18, arp_dev.mac, ETH_ALEN);
+    put_be32(arp + 24, ARP_ME);
+    /* Every byte short of a whole packet: nothing learned. */
+    for (size_t length = 0; length < sizeof arp; length++)
+        net_test_arp_input(&arp_dev, arp, length);
+    bool short_ok = arp_holds(peer, NULL);
+    /* Not Ethernet/IPv4, odd lengths, an operation that isn't ARP's. */
+    arp[4] = 8;
+    net_test_arp_input(&arp_dev, arp, sizeof arp);
+    arp[4] = ETH_ALEN;
+    arp[5] = 16;
+    net_test_arp_input(&arp_dev, arp, sizeof arp);
+    arp[5] = 4;
+    put_be16(arp + 6, 3);                               /* RARP request */
+    net_test_arp_input(&arp_dev, arp, sizeof arp);
+    put_be16(arp + 2, 0x86DD);
+    put_be16(arp + 6, 2);
+    net_test_arp_input(&arp_dev, arp, sizeof arp);
+    bool odd_ok = arp_holds(peer, NULL);
+    /* Senders nobody can be. */
+    arp_send_in(2, zero, peer, ARP_ME);
+    arp_send_in(2, multicast, peer, ARP_ME);
+    arp_send_in(2, mac_a, 0, ARP_ME);
+    arp_send_in(2, mac_a, NET_IPV4(10, 98, 0, 255), ARP_ME);       /* the broadcast */
+    arp_send_in(2, mac_a, NET_IPV4(224, 0, 0, 1), ARP_ME);
+    arp_send_in(2, mac_a, NET_IPV4(127, 0, 0, 1), ARP_ME);
+    arp_send_in(2, mac_b, ARP_ME, ARP_ME);                         /* "I am you" */
+    bool senders_ok = arp_holds(peer, NULL) && arp_holds(0, NULL) &&
+                      arp_holds(NET_IPV4(10, 98, 0, 255), NULL) &&
+                      arp_holds(NET_IPV4(224, 0, 0, 1), NULL) &&
+                      arp_holds(NET_IPV4(127, 0, 0, 1), NULL) && arp_holds(ARP_ME, NULL);
+    /* Not about us: not learned (a busy network doesn't fill the cache). */
+    arp_send_in(2, mac_a, peer, NET_IPV4(10, 98, 0, 6));
+    bool others_ok = arp_holds(peer, NULL);
+    /* And the same packet, whole and right, is learned. */
+    arp_send_in(2, mac_a, peer, ARP_ME);
+    bool good_ok = arp_holds(peer, mac_a);
+    net_test_arp_forget(&arp_dev);
+    KCHECK(short_ok);
+    KCHECK(odd_ok);
+    KCHECK(senders_ok);
+    KCHECK(others_ok);
+    KCHECK(good_ok);
+}
+
+KTEST(arp_cache_is_bounded_and_keeps_the_gateway)
+{
+    arp_setup();
+    arp_send_in(2, mac_a, ARP_GATEWAY, ARP_ME);
+    /* A flood of requests to us from made-up machines, three times what
+     * the cache holds: each is learned (they asked us), the oldest go,
+     * the gateway stays. */
+    size_t flood = 3 * NET_ARP_ENTRIES;
+    for (size_t i = 0; i < flood; i++) {
+        uint8_t mac[ETH_ALEN] = { 0x02, 0, 0, 0x11, 0, (uint8_t)i };
+        arp_send_in(1, mac, NET_IPV4(10, 98, 0, 10 + i), ARP_ME);
+    }
+    size_t known = 0;
+    for (size_t i = 0; i < flood; i++) {
+        uint64_t flags = spin_lock_irqsave(&net_lock);
+        known += net_arp_lookup(&arp_dev, NET_IPV4(10, 98, 0, 10 + i)) != NULL;
+        spin_unlock_irqrestore(&net_lock, flags);
+    }
+    /* The newest ones are there, never more than fit. */
+    uint8_t last_mac[ETH_ALEN] = { 0x02, 0, 0, 0x11, 0, (uint8_t)(flood - 1) };
+    bool newest = arp_holds(NET_IPV4(10, 98, 0, 10 + flood - 1), last_mac);
+    bool gateway = arp_holds(ARP_GATEWAY, mac_a);
+    net_test_arp_forget(&arp_dev);
+    KCHECK(known < NET_ARP_ENTRIES);            /* (the gateway has one) */
+    KCHECK(known >= 1);
+    KCHECK(newest);
+    KCHECK(gateway);
 }

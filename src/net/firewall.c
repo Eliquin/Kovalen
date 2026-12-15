@@ -20,12 +20,29 @@
  *     memory at boot, then a disk is found: homes_where() changes), the
  *     file is read again from the new place.
  *   - SAVING: a change marks the rules "unsaved" and wakes the thread,
- *     which writes the file the way the settings library does (settings.c
- *     SAVING): firewall.conf.new completely and flushed, then
- *     .conf -> .conf.old, .new -> .conf, delete .old. A crash at any
- *     moment leaves the old rules or the new ones; the next load finishes
- *     or undoes a half-done swap. A failed save is retried every
- *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile.
+ *     which writes the file with vfs_save_atomic (docs/SAFE_SAVING.md):
+ *     firewall.conf.new completely and synced, then renamed over
+ *     firewall.conf in one step. A power cut at any moment leaves the old
+ *     file or the new one; a .new left behind is deleted at the next load
+ *     (and the .old of a swap an older build began is finished or undone).
+ *     A failed save - a full or read-only disk - is retried every
+ *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile. The
+ *     rules in memory, the ones that filter, never depend on a save.
+ *
+ * FAILING SAFE (G7). Whatever happens to the file, the firewall that
+ * comes out of reading it is never more open than its valid rules:
+ *   - a file that can't be read (an I/O error, too big) is tried again
+ *     later; until then the firewall stays as it is (at boot: on, no
+ *     rules);
+ *   - a file with ANY line that doesn't make sense (cut short, damaged,
+ *     a key twice) keeps its valid rules, but the firewall is on and pings
+ *     are off whatever it says: a damaged file may close ports, never
+ *     switch the filter off;
+ *   - a rule is taken only from a whole, quoted entry: a list cut short
+ *     loses the rule it was cut in, never widens it.
+ * Fault-injection tests (firewall_test.c) cut the power after every write
+ * of a save and make the disk fail (read-only) at each, on FAT32, exFAT
+ * and ext4, and read the rules back after each.
  *
  * THE FILE (the settings format, user/include/settings.h; only the
  * [firewall] section counts, other lines are ignored):
@@ -34,6 +51,13 @@
  *   enabled = true
  *   ping = false
  *   allow = ["tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24"]
+ *
+ * Several "allow" lines add up: the kernel writes at most
+ * FIREWALL_RULES_PER_LINE rules on each, so that every line stays within
+ * the settings format's SETTINGS_LINE_MAX (64 of the longest rules on one
+ * line would not; the old code wrote them so and could not read them
+ * back - every rule was lost at the next boot). Reading takes lines up to
+ * the file's own limit, so such a file is read again now.
  *
  * A line that can't be understood is skipped and logged - and since the
  * defaults are "on, no pings, no rules", a damaged file can only close
@@ -57,7 +81,9 @@
 #include "lib/errno.h"
 
 #define STORE_MAX       (16u * 1024)    /* firewall.conf is never bigger      */
-#define LINE_MAX        1024            /* as the settings library            */
+/* Rules per "allow" line written: 16 of the longest (47 bytes, quoted and
+ * a ", " each: 51) and the key make 826 bytes, within SETTINGS_LINE_MAX. */
+#define FIREWALL_RULES_PER_LINE 16
 
 static struct spinlock fw_lock = SPINLOCK_INIT("firewall");
 static struct wait_queue fw_wake = WAIT_QUEUE_INIT(fw_wake, "firewall");
@@ -390,15 +416,20 @@ size_t firewall_format(char *out, size_t size, bool enabled, bool ping,
         "[firewall]\n");
     put(out, size, &n, enabled ? "enabled = true\n" : "enabled = false\n");
     put(out, size, &n, ping ? "ping = true\n" : "ping = false\n");
-    put(out, size, &n, "allow = [");
-    for (size_t i = 0; i < count; i++) {
-        char text[NET_FW_RULE_TEXT_MAX];
-        net_fw_rule_format(&rules[i], text, sizeof text);
-        put(out, size, &n, i > 0 ? ", \"" : "\"");
-        put(out, size, &n, text);
-        put(out, size, &n, "\"");
-    }
-    put(out, size, &n, "]\n");
+    /* "allow = []" when there are none: the file says so, rather than
+     * leaving the reader to guess. */
+    size_t i = 0;
+    do {
+        put(out, size, &n, "allow = [");
+        for (size_t k = 0; k < FIREWALL_RULES_PER_LINE && i < count; k++, i++) {
+            char text[NET_FW_RULE_TEXT_MAX];
+            net_fw_rule_format(&rules[i], text, sizeof text);
+            put(out, size, &n, k > 0 ? ", \"" : "\"");
+            put(out, size, &n, text);
+            put(out, size, &n, "\"");
+        }
+        put(out, size, &n, "]\n");
+    } while (i < count);
     return n;
 }
 
@@ -482,8 +513,11 @@ size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping
                       struct net_fw_rule *rules, size_t max, size_t *count)
 {
     size_t problems = 0;
-    bool in_section = false;
+    bool in_section = false, seen_enabled = false, seen_ping = false;
     *count = 0;
+    /* Lines may be as long as the file (bounded by the caller: STORE_MAX
+     * on disk); an "allow" line of an older build is longer than
+     * SETTINGS_LINE_MAX. */
     const char *p = text, *end = text + length;
     while (p < end) {
         const char *line = p;
@@ -492,10 +526,6 @@ size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping
         const char *line_end = p;
         if (p < end)
             p++;                                /* the '\n' */
-        if ((size_t)(line_end - line) > LINE_MAX) {
-            problems++;
-            continue;
-        }
         /* A comment runs from '#' or ';' outside quotes to the end. */
         bool quoted = false;
         for (const char *q = line; q < line_end; q++) {
@@ -528,14 +558,19 @@ size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping
         }
         q = skip_blanks(q + 1, line_end);
         bool ok;
-        if (key_length == 7 && memcmp(key, "enabled", 7) == 0)
-            ok = parse_bool(q, line_end, enabled);
-        else if (key_length == 4 && memcmp(key, "ping", 4) == 0)
-            ok = parse_bool(q, line_end, ping);
-        else if (key_length == 5 && memcmp(key, "allow", 5) == 0)
+        /* "enabled" or "ping" twice: which one did root mean? A problem
+         * (the caller then fails safe); the later one is not taken. */
+        if (key_length == 7 && memcmp(key, "enabled", 7) == 0) {
+            ok = !seen_enabled && parse_bool(q, line_end, enabled);
+            seen_enabled = true;
+        } else if (key_length == 4 && memcmp(key, "ping", 4) == 0) {
+            ok = !seen_ping && parse_bool(q, line_end, ping);
+            seen_ping = true;
+        } else if (key_length == 5 && memcmp(key, "allow", 5) == 0) {
             ok = parse_allow(q, line_end, rules, max, count);
-        else
+        } else {
             ok = true;                          /* a key we don't know: kept, ignored */
+        }
         if (!ok)
             problems++;
     }
@@ -566,11 +601,17 @@ static bool store_folder_ready(void)
     return exists("/home/root") && vfs_mkdir("/home/root/Settings") == 0;
 }
 
-/* A save interrupted by a crash (the header): finish or undo it. */
-static void store_recover(void)
+/* A save interrupted by a crash (the header): finish or undo it. With
+ * vfs_save_atomic only a .new can be left (deleted: the file itself is
+ * whole, old or new); a .old is from an older build's swap. On a disk
+ * that takes no writes nothing here succeeds, and nothing needs to: the
+ * file is read as it is. */
+static void store_recover(const char *conf)
 {
-    const char *conf = FIREWALL_STORE_PATH, *fresh = FIREWALL_STORE_PATH ".new",
-               *old = FIREWALL_STORE_PATH ".old";
+    char fresh[FILE_PATH_MAX], old[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(fresh, sizeof fresh, "%s.new", conf) >= sizeof fresh ||
+        (size_t)ksnprintf(old, sizeof old, "%s.old", conf) >= sizeof old)
+        return;                                 /* (no such names can exist) */
     if (exists(conf)) {
         vfs_unlink(fresh);
         vfs_unlink(old);
@@ -584,34 +625,46 @@ static void store_recover(void)
     }
 }
 
+int firewall_store_read(const char *path, struct firewall_saved *out)
+{
+    memset(out, 0, sizeof *out);
+    out->enabled = true;                        /* what no file means */
+    store_recover(path);
+    void *data = NULL;
+    size_t size = 0;
+    int err = vfs_read_whole(path, STORE_MAX, &data, &size);
+    if (err < 0)
+        return err;
+    out->problems = firewall_parse(data, size, &out->enabled, &out->ping, out->rules,
+                                   NET_FW_RULES_MAX, &out->count);
+    kfree(data);
+    if (out->problems > 0) {
+        /* Fail safe (the header): the valid rules, but on and no pings. */
+        out->forced_on = !out->enabled || out->ping;
+        out->enabled = true;
+        out->ping = false;
+    }
+    return 0;
+}
+
 /* Read the file (as root; firewall thread). 0, or an error: try later. */
 static int store_load(void)
 {
+    struct firewall_saved *file = kmalloc(sizeof *file);
+    if (file == NULL)
+        return -ENOMEM;
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
-    void *data = NULL;
-    size_t size = 0;
-    if (err == 0) {
-        store_recover();
-        err = vfs_read_whole(FIREWALL_STORE_PATH, STORE_MAX, &data, &size);
-    }
+    if (err == 0)
+        err = firewall_store_read(FIREWALL_STORE_PATH, file);
     cred_end_system_work(saved);
-    if (err == -ENOENT && exists("/home/root/Settings"))
+    bool had_file = err == 0;
+    if (err == -ENOENT && exists("/home/root/Settings")) {
         err = 0;                                /* no file yet: nothing saved */
-    else if (err < 0)
+    } else if (err < 0) {
+        kfree(file);                            /* the firewall stays as it is */
         return err;
-
-    struct net_fw_rule *rules = kcalloc(NET_FW_RULES_MAX, sizeof *rules);
-    if (rules == NULL) {
-        kfree(data);
-        return -ENOMEM;
     }
-    bool enabled = true, ping = false;
-    size_t count = 0, problems = 0;
-    bool had_file = data != NULL;
-    if (had_file)
-        problems = firewall_parse(data, size, &enabled, &ping, rules, NET_FW_RULES_MAX, &count);
-    kfree(data);
 
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     if (had_file && !fw.changed_before_load) {
@@ -622,16 +675,16 @@ static int store_load(void)
             if (fw.temporary[i])
                 keep[kept++] = fw.rules[i];
         fw.count = 0;
-        for (size_t i = 0; i < count && fw.count < NET_FW_RULES_MAX; i++) {
-            fw.rules[fw.count] = rules[i];
+        for (size_t i = 0; i < file->count && fw.count < NET_FW_RULES_MAX; i++) {
+            fw.rules[fw.count] = file->rules[i];
             fw.temporary[fw.count++] = false;
         }
         for (size_t i = 0; i < kept && fw.count < NET_FW_RULES_MAX; i++) {
             fw.rules[fw.count] = keep[i];
             fw.temporary[fw.count++] = true;
         }
-        fw.enabled = enabled;
-        fw.ping = ping;
+        fw.enabled = file->enabled;
+        fw.ping = file->ping;
         fw.unsaved = false;
         fw.generation++;
     } else if (fw.changed_before_load) {
@@ -642,11 +695,13 @@ static int store_load(void)
     bool now_enabled = fw.enabled;
     size_t now_count = fw.count;
     spin_unlock_irqrestore(&fw_lock, flags);
-    kfree(rules);
 
-    if (problems > 0)
-        klog_warn("Firewall: %s has %lu line(s) that don't make sense; skipped them",
-                  FIREWALL_STORE_PATH, (uint64_t)problems);
+    if (had_file && file->problems > 0)
+        klog_warn("Firewall: %s has %lu line(s) that don't make sense; skipped them%s",
+                  FIREWALL_STORE_PATH, (uint64_t)file->problems,
+                  file->forced_on ? " - and kept the firewall on, pings blocked, whatever "
+                                    "the damaged file says" : "");
+    kfree(file);
     if (!now_enabled)
         klog_warn("Firewall: OFF (as saved) - every port is open to the network");
     else
@@ -688,7 +743,7 @@ static int store_save(void)
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
     if (err == 0) {
-        store_recover();                        /* what an older build left */
+        store_recover(FIREWALL_STORE_PATH);     /* what an older build left */
         err = firewall_store_write(FIREWALL_STORE_PATH, enabled, ping, rules, count);
     }
     cred_end_system_work(saved);

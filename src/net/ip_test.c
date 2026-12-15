@@ -5,6 +5,11 @@
  *
  * Packets are made here and fed to ip_input_packet() - the receive path
  * of the loopback interface and the test tap - so no network is needed.
+ * The checks only a frame from the wire gets (who may send: 0.0.0.0 only
+ * for a DHCP answer, G7) go through ip_receive() on an adapter of the
+ * tests' own that is never registered. G7 also added: a first piece with
+ * options refuses its datagram; a 64 KiB datagram from 45 pieces, last
+ * first, comes out whole in the reassembly's own buffer.
  * What the stack sends to the documentation networks is caught by the
  * test tap (see tcp_test.c for the idea).
  */
@@ -342,4 +347,175 @@ KTEST(ip_survives_garbage_packets)
     firewall_remove_temporary(FIREWALL_TCP, 7004, 7004);
     ip_set_test_tap(NULL, 0);
     thread_sleep_ms(5);
+}
+
+/* --------------------------------------------- who may send (G7) -- */
+
+static int zero_discard(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev;
+    (void)frame;
+    (void)length;
+    return 0;
+}
+
+static const struct netdev_ops zero_ops = { .transmit = zero_discard };
+static struct netdev zero_dev = {
+    .name = "IP test adapter", .driver = "iptest", .ifname = "ipt0",
+    .mac = { 0x02, 0x00, 0x00, 0x1B, 0x00, 0x01 }, .ops = &zero_ops,
+};
+
+/* A frame from `source` to `destination`: UDP from port `from` to `to`
+ * (protocol UDP) or 8 bytes of anything else. The UDP length field says
+ * 0, so a datagram ip.c lets through goes no further than net.c's own
+ * check: nothing reaches netk. Was it dropped by ip_receive? */
+static bool dropped(uint32_t source, uint32_t destination, uint8_t protocol, uint16_t from,
+                    uint16_t to, bool fragment)
+{
+    static uint8_t frame[ETH_HEADER + IP_HEADER + 16];
+    memset(frame, 0, sizeof frame);
+    memcpy(frame, zero_dev.mac, ETH_ALEN);
+    put_be16(frame + 12, ETHERTYPE_IPV4);
+    uint8_t *ip = frame + ETH_HEADER;
+    header(ip, IP_HEADER + 16, 9, 0, fragment, protocol, source, destination);
+    put_be16(ip + IP_HEADER, from);
+    put_be16(ip + IP_HEADER + 2, to);
+    uint64_t before = __atomic_load_n(&zero_dev.rx_dropped, __ATOMIC_RELAXED);
+    ip_receive(&zero_dev, frame, sizeof frame);
+    ip_reassembly_flush();                      /* (a fragment would wait) */
+    return __atomic_load_n(&zero_dev.rx_dropped, __ATOMIC_RELAXED) == before + 1;
+}
+
+KTEST(ip_refuses_source_zero_but_for_a_dhcp_answer)
+{
+    struct ip_stats before, after;
+    ip_get_stats(&before);
+    /* With an address: 0.0.0.0 is nobody, whatever it sends. */
+    zero_dev.ip = (struct netdev_ipv4){ .address = NET_IPV4(10, 97, 0, 1),
+                                        .netmask = NET_IPV4(255, 255, 255, 0) };
+    uint32_t me = zero_dev.ip.address;
+    bool to_us_udp = dropped(0, me, IP_PROTO_UDP, 68, 67, false);
+    bool to_us_dhcp_ports = dropped(0, me, IP_PROTO_UDP, 67, 68, false);
+    bool to_us_tcp = dropped(0, me, IP_PROTO_TCP, 1000, 80, false);
+    bool to_us_icmp = dropped(0, me, IP_PROTO_ICMP, 0x0800, 0, false);
+    bool broadcast = dropped(0, IPV4_BROADCAST, IP_PROTO_UDP, 68, 67, false);
+    /* A real sender gets through (to a protocol nobody speaks). */
+    bool real = !dropped(NET_IPV4(10, 97, 0, 2), me, 253, 0, 0, false);
+    /* Without an address: only UDP 67 -> 68, the server's answer. */
+    zero_dev.ip = (struct netdev_ipv4){ 0 };
+    bool answer = !dropped(0, IPV4_BROADCAST, IP_PROTO_UDP, 67, 68, false);
+    bool answer_to_offer = !dropped(0, NET_IPV4(10, 97, 0, 50), IP_PROTO_UDP, 67, 68, false);
+    bool wrong_port = dropped(0, IPV4_BROADCAST, IP_PROTO_UDP, 67, 69, false);
+    bool from_client = dropped(0, IPV4_BROADCAST, IP_PROTO_UDP, 68, 67, false);
+    bool not_udp = dropped(0, IPV4_BROADCAST, IP_PROTO_TCP, 67, 68, false);
+    bool in_pieces = dropped(0, IPV4_BROADCAST, IP_PROTO_UDP, 67, 68, true);
+    ip_get_stats(&after);
+    KCHECK(to_us_udp);
+    KCHECK(to_us_dhcp_ports);
+    KCHECK(to_us_tcp);
+    KCHECK(to_us_icmp);
+    KCHECK(broadcast);
+    KCHECK(real);
+    KCHECK(answer);
+    KCHECK(answer_to_offer);
+    KCHECK(wrong_port);
+    KCHECK(from_client);
+    KCHECK(not_udp);
+    KCHECK(in_pieces);
+    KCHECK(after.zero_source >= before.zero_source + 9);
+}
+
+/* --------------------------------------------- reassembly (G7) -- */
+
+/* A piece whose header carries 4 bytes of options (four NOPs). */
+static uint8_t *fragment_with_options(uint16_t id, size_t offset, size_t size, bool more,
+                                      size_t *length)
+{
+    *length = IP_HEADER + 4 + size;
+    uint8_t *p = kmalloc(*length);
+    if (p == NULL)
+        return NULL;
+    header(p, *length, id, offset, more, IP_PROTO_UDP, PEER, ME);
+    p[0] = 0x46;
+    memset(p + IP_HEADER, 1, 4);                /* NOP, NOP, NOP, NOP */
+    put_be16(p + 10, 0);
+    put_be16(p + 10, net_checksum(p, IP_HEADER + 4));
+    memcpy(p + IP_HEADER + 4, data + offset, size);
+    return p;
+}
+
+KTEST(ip_reassembly_refuses_a_first_piece_with_options)
+{
+    fill();
+    ip_reassembly_flush();
+    struct ip_stats before, after;
+    ip_get_stats(&before);
+    size_t length, plength;
+    /* The first piece last: the pieces before it go with it. */
+    KCHECK(feed(40, data, 800, 200, false, now_ms(), &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1);
+    uint8_t *p = fragment_with_options(40, 0, 800, true, &plength);
+    KCHECK(p != NULL);
+    uint8_t *whole = ip_reassemble(p, plength, now_ms(), &length);
+    kfree(p);
+    KCHECK(whole == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    /* The first piece first: nothing is kept for it. */
+    p = fragment_with_options(41, 0, 800, true, &plength);
+    KCHECK(p != NULL);
+    whole = ip_reassemble(p, plength, now_ms(), &length);
+    kfree(p);
+    KCHECK(whole == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    ip_get_stats(&after);
+    KCHECK(after.reassembly_options >= before.reassembly_options + 2);
+    /* Options on a later piece don't matter (its header is not used):
+     * the datagram comes out whole, with the first piece's plain header. */
+    KCHECK(feed(42, data, 0, 800, true, now_ms(), &length) == NULL);
+    p = fragment_with_options(42, 800, 200, false, &plength);
+    KCHECK(p != NULL);
+    whole = ip_reassemble(p, plength, now_ms(), &length);
+    kfree(p);
+    KCHECK(whole != NULL);
+    KCHECK_EQ(length, IP_HEADER + 1000);
+    KCHECK_EQ(whole[0], 0x45);
+    KCHECK_EQ(net_checksum(whole, IP_HEADER), 0);
+    KCHECK_EQ(memcmp(whole + IP_HEADER, data, 1000), 0);
+    kfree(whole);
+}
+
+KTEST(ip_reassembles_a_64k_datagram_last_piece_first)
+{
+    ip_reassembly_flush();
+    const size_t total = IP_DATAGRAM_MAX - IP_HEADER, piece = 1480;
+    const size_t pieces = (total + piece - 1) / piece;
+    uint8_t *source = kmalloc(total);
+    KCHECK(source != NULL);
+    for (size_t i = 0; i < total; i++)
+        source[i] = (uint8_t)(i * 7 + i / 251);
+    uint8_t *whole = NULL;
+    size_t length = 0;
+    bool early = false;
+    for (size_t k = pieces; k-- > 0;) {
+        size_t offset = k * piece, size = total - offset < piece ? total - offset : piece;
+        size_t plength = IP_HEADER + size;
+        uint8_t *p = kmalloc(plength);
+        if (p == NULL)
+            break;
+        header(p, plength, 50, offset, k + 1 < pieces, IP_PROTO_UDP, PEER, ME);
+        memcpy(p + IP_HEADER, source + offset, size);
+        whole = ip_reassemble(p, plength, now_ms(), &length);
+        kfree(p);
+        early |= whole != NULL && k > 0;
+    }
+    bool same = whole != NULL && length == IP_DATAGRAM_MAX &&
+                memcmp(whole + IP_HEADER, source, total) == 0;
+    bool header_ok = whole != NULL && be16(whole + 2) == IP_DATAGRAM_MAX &&
+                     be16(whole + 6) == 0 && net_checksum(whole, IP_HEADER) == 0;
+    kfree(whole);
+    kfree(source);
+    KCHECK(!early);
+    KCHECK(same);
+    KCHECK(header_ok);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
 }

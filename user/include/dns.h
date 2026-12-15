@@ -44,7 +44,9 @@ size_t dns_custom_servers(uint32_t *out, size_t max);
 /* Errors besides the usual: -ENOENT (no such name), -ENODATA (the name
  * exists but has no address of that kind), -ETIMEDOUT (no server
  * answered), -ENETDOWN (no DNS server known: no network?), -EINVAL (not a
- * valid name), -EIO (the servers failed or answered nonsense). */
+ * valid name), -EIO (the servers failed or answered nonsense), -EAGAIN
+ * (the kernel's random generator wasn't ready within a second: a question
+ * with a guessable ID is never sent). */
 
 /* The first IPv4 address of `host`. 0 or a negative error. */
 int dns_resolve(const char *host, uint32_t *address, uint64_t timeout_ms);
