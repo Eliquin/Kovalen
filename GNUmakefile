@@ -889,6 +889,22 @@ app-interface-host-test:
 	@tests/host/app-interface-test.sh build/host/app-interface
 host-tests: app-interface-host-test
 
+# The power kit's model (src/drivers/power/power_model.c): known answers
+# and a million random inputs through the fuzzer's checks, strict warnings
+# and the sanitizers (G6).
+build/host/power_model_test: tests/host/power_model_test.c tools/fuzz/storage/fuzz_power.c \
+                             src/drivers/power/power_model.c src/drivers/power/power_model.h \
+                             src/abi/hwinfo.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all tests/host/power_model_test.c \
+	    tools/fuzz/storage/fuzz_power.c src/drivers/power/power_model.c -o $@
+.PHONY: power-model-host-test
+power-model-host-test: build/host/power_model_test
+	@printf '==> host check: '; build/host/power_model_test
+host-tests: power-model-host-test
+
 # The font file and its reader (tests/host/font_test.c): every font the
 # same, pixel for pixel, as when the fonts were compiled into the
 # programs; each kind of damage refused; random damage never read past.

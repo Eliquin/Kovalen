@@ -3,7 +3,8 @@
 #
 # The real kernel sources (file systems, partition tables, encrypted
 # volume headers, USB descriptor, HID and SCSI parsers, the ELF loader,
-# the ACPI table walkers, the SMBIOS parser and the shell's line editor)
+# the ACPI table walkers, the SMBIOS parser, the shell's line editor and
+# the power kit's model: PCI configuration space, battery readings)
 # are compiled for the host with
 # AddressSanitizer and UndefinedBehaviorSanitizer, and linked with
 # shim.c (the few kernel services they call) and tools/fuzz/driver.c (a
@@ -41,6 +42,11 @@ FUZZ_HAVE    := $(shell printf 'int main(void){return 0;}' | \
                   $(FUZZ_CC) $(FUZZ_SAN) -x c - -o /dev/null 2>/dev/null && echo yes)
 
 FUZZ_TARGETS := fat exfat ntfs ext4 ptable crypt hid usb elf acpi line_edit smbios
+# G6 power kit: configuration space, battery readings, RAPL registers.
+FUZZ_TARGETS += power
+FUZZ_SRCS_power := drivers/power/power_model.c
+FUZZ_HARNESS_power := fuzz_power.c
+FUZZ_MAXLEN_power := 4096
 
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c

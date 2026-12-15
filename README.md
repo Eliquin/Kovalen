@@ -238,7 +238,12 @@ support every PC - only enough to understand all of it.
   coloured by level, the firmware's own ACPI sensors among them, with
   their history), a Power page (the battery in detail, a graph of the
   power drawn and the time left at that rate, the charger, the lid, the
-  backlight's levels), a read-only Firmware page (ACPI's interpreter, its
+  backlight's levels, and the power kit: where the power goes - battery,
+  package, cores, graphics, DRAM, platform side by side and never added,
+  the rest of the platform as an estimate - the busiest wake-up sources,
+  the devices' power states, an energy estimate per program, every value
+  labelled measured, estimate, activity only or unavailable; docs/POWER.md),
+  a read-only Firmware page (ACPI's interpreter, its
   devices, the firmware's recent events), a Drivers page - every driver built into the
   kernel, what it is for, the devices it runs or why it could not start
   one, as the drivers reported it themselves - the services, and a text
@@ -564,7 +569,10 @@ support every PC - only enough to understand all of it.
     each boot step's time; both print `sysmon --print PART`
   - `power` shows the processor's power profile, Speed Shift, idle
     states and clocks; `power saver|balanced|performance` and `power
-    battery-saver on|off` change them (root or the person logged in)
+    battery-saver on|off` change them (root or the person logged in);
+    `power report [seconds] [file]` records where the power goes for a
+    minute (or what you ask) into a text file and prints the summary
+    (docs/POWER.md: how to measure on the Legion)
   - `sensors` prints every temperature: the firmware's own sensors
     (ACPI thermal zones, Intel INT3403) with their since-boot range and
     critical level, the processor's package and cores, and the fans
@@ -963,6 +971,7 @@ Read the files in the order the computer runs them:
 | 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
 | 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
+| 175f | `docs/POWER.md`, `src/drivers/power/` (`power_model.c`, `power_meter.c`, `power_devices.c`, `power_activity.h`, `power_test.c`), `src/proc/process.c` (`process_energy_round`), `src/shell/power_report.c`, `user/programs/sysmon/view_power.c` | **Finding where the power goes:** a 32-bit energy register turned into a 64-bit count without missing a wrap, the battery as a meter (only discharging stretches, a stale 0 W treated as unknown), never adding a whole to its parts, an estimate that says it is one and conserves what it shares out, wake-ups counted where a thread is made ready, a driver's counter as one atomic add in its own cache line, configuration space read as hostile data, and a measurement that costs no wake-up of its own |
 | 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `places.c`, `jobs.c`, `selftest.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; icons in grid cells saved by name in a settings file (a hash for the key, the name in the value), arranged by pure functions a self-test can check; copies on threads of their own, a few at once and the rest in a queue, so the screen never stops |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |

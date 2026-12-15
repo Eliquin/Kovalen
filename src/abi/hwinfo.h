@@ -57,6 +57,21 @@
  *                                                           firmware's recent events, the
  *                                                           display backlight's levels (read
  *                                                           only; see "firmware" below)
+ *   HWINFO_ENERGY       struct hwinfo_energy       0        the power kit's meters: RAPL
+ *                                                           energy (package, cores,
+ *                                                           graphics, DRAM, platform),
+ *                                                           the battery's energy counted
+ *                                                           since boot, the package C-state
+ *                                                           limit, device activity (see
+ *                                                           "the power kit" below)
+ *   HWINFO_DEVICE_POWER struct hwinfo_device_power 0        each PCI function's D-state and
+ *                                                           its PCIe link's ASPM state
+ *   HWINFO_WAKEUPS      struct hwinfo_wakeups      0        IPIs by kind per CPU, wake-ups
+ *                                                           per thread (timer or event)
+ *   HWINFO_APP_ENERGY   struct hwinfo_app_energy   0        per program and resource group:
+ *                                                           CPU time, wake-ups and an
+ *                                                           ESTIMATE of the energy (the
+ *                                                           package's, split by CPU time)
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -120,6 +135,13 @@
  * they are empty and header.flags has HWINFO_FLAG_MASKED. The kernel log
  * (HWINFO_LOG) only root: it tells a lot about the machine.
  *
+ * The power kit (HWINFO_ENERGY .. HWINFO_APP_ENERGY): whole-system
+ * figures for anyone, the energy counters coarse for anyone but root (as
+ * HWINFO_CPU's: CVE-2020-8694); per-thread and per-program figures only
+ * of the caller's own account's programs unless root (the others summed
+ * into one "other accounts" line); kernel threads' wake-up counts coarse
+ * for anyone but root (as SYS_STATS's CPU times).
+ *
  * Errors: -EINVAL unknown op, size below the header, a non-zero unused
  * argument or index; -EFAULT a bad pointer; -ENODEV no such NVMe disk;
  * -EPERM HWINFO_LOG for someone other than root; -ENOMEM.
@@ -148,7 +170,11 @@
 #define HWINFO_POWER        11u
 #define HWINFO_THERMAL      12u
 #define HWINFO_FIRMWARE     13u
-#define HWINFO_OP_COUNT     14u
+#define HWINFO_ENERGY       14u     /* the power kit (docs/POWER.md): meters */
+#define HWINFO_DEVICE_POWER 15u     /* ... each PCI function's power state   */
+#define HWINFO_WAKEUPS      16u     /* ... what wakes the processors         */
+#define HWINFO_APP_ENERGY   17u     /* ... estimated energy per program      */
+#define HWINFO_OP_COUNT     18u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -192,6 +218,9 @@ _Static_assert(sizeof(struct hwinfo_header) == 16, "struct hwinfo_header is ABI"
 #define HWINFO_MSR_CORE_CSTATES     (1ull << 16)    /* 0x3FC-0x3FE per CPU         */
 #define HWINFO_MSR_PERF_LIMITS      (1ull << 17)    /* 0x64F core perf limit reasons */
 #define HWINFO_MSR_MISC_ENABLE      (1ull << 18)    /* 0x1A0 (turbo disabled bit)  */
+/* Read by the power kit (HWINFO_ENERGY), planned here with the rest: */
+#define HWINFO_MSR_PSYS_ENERGY      (1ull << 19)    /* 0x64D platform energy (PSys) */
+#define HWINFO_MSR_PKG_CST_CONFIG   (1ull << 20)    /* 0xE2 package C-state limit   */
 
 /* hwinfo_core.valid: what this processor could read (on its last answer). */
 #define HWINFO_CORE_THERM       (1u << 0)
@@ -1289,5 +1318,343 @@ _Static_assert(sizeof(struct hwinfo_firmware) ==
                280 + 64 * HWINFO_FW_DEVICES_MAX + 72 * HWINFO_FW_EVENTS_MAX + 80 +
                2 * HWINFO_BACKLIGHT_LEVELS_MAX, "struct hwinfo_firmware is ABI");
 
+/* ------------------------------------------------------------ the power kit --
+ *
+ * docs/POWER.md explains every number here, how exact it is and how to
+ * measure with it. In short, each value is one of:
+ *   MEASURED POWER/ENERGY  a counter the hardware or firmware keeps: RAPL
+ *                          (the processor's own energy counters), the
+ *                          battery's rate and its remaining capacity
+ *   ESTIMATE               worked out from measured numbers with an
+ *                          assumption that is said (per-program energy:
+ *                          the package's energy split by CPU time)
+ *   ACTIVITY ONLY          a count of work done (commands, frames, bytes)
+ *                          with no energy behind it
+ *   UNAVAILABLE            not readable here, with the reason
+ * Every counter is cumulative since boot: a program that wants "since I
+ * started" keeps the first answer and subtracts (no reset operation: this
+ * call never changes anything).
+ */
+
+/* hwinfo_energy.domains[] (RAPL energy domains, Intel SDM vol. 3B 15.10) */
+#define HWINFO_EDOM_PKG         0u      /* MSR 0x611: the whole processor package */
+#define HWINFO_EDOM_CORES       1u      /* 0x639 (PP0): the cores - PART of PKG   */
+#define HWINFO_EDOM_GFX         2u      /* 0x641 (PP1): integrated graphics - PART
+                                           of PKG                                */
+#define HWINFO_EDOM_DRAM        3u      /* 0x619: the memory (when the platform
+                                           reports it)                           */
+#define HWINFO_EDOM_PSYS        4u      /* 0x64D: the platform (PSys) - everything
+                                           the processor's power delivery feeds,
+                                           when the firmware enabled it          */
+#define HWINFO_EDOMS            5u
+
+/* hwinfo_energy_domain.flags */
+#define HWINFO_EDOM_TRIED       (1u << 0)   /* CPUID/the model list say it exists */
+#define HWINFO_EDOM_VALID       (1u << 1)   /* it was read                       */
+#define HWINFO_EDOM_ZERO        (1u << 2)   /* it reads 0 and never moved: not
+                                               enabled (PSys needs the firmware) */
+#define HWINFO_EDOM_GAP         (1u << 3)   /* two reads were further apart than
+                                               the counter takes to wrap at the
+                                               package's limit: a wrap may be
+                                               missing (energy_uj too low)       */
+
+struct hwinfo_energy_domain {
+    uint64_t energy_uj;                     /* counted since boot, wraps added  */
+    uint64_t raw;                           /* the 32-bit register, last read    */
+    uint32_t flags;                         /* HWINFO_EDOM_*                    */
+    uint32_t wraps;                         /* times the register wrapped        */
+    uint64_t read_ms;                       /* uptime of the last read           */
+};
+_Static_assert(sizeof(struct hwinfo_energy_domain) == 32, "hwinfo_energy_domain is ABI");
+
+/* hwinfo_battery_meter.flags */
+#define HWINFO_BMETER_PRESENT       (1u << 0)   /* a battery reports to the service */
+#define HWINFO_BMETER_DISCHARGING   (1u << 1)   /* the last reading: discharging   */
+#define HWINFO_BMETER_RATE          (1u << 2)   /* the last reading had a rate     */
+#define HWINFO_BMETER_CAPACITY      (1u << 3)   /* ... and a remaining capacity    */
+
+/*
+ * The battery as an energy meter (src/drivers/power/power_model.c). The
+ * firmware's _BST gives a rate (mW, often the embedded controller's own
+ * average) and the remaining capacity (mWh); the kernel reads it every
+ * 30 s while discharging (faster while `power report` runs). Two
+ * independent measures of the energy drawn, both only over stretches
+ * where two readings in a row were discharging:
+ *   integrated_uwh / integrated_ms   the rate integrated over time
+ *                                    (trapezoids between readings)
+ *   capacity_drop_mwh / capacity_ms  what the fuel gauge's remaining
+ *                                    capacity fell by (coarse: whole mWh,
+ *                                    and some gauges step in 10s of mWh)
+ * Their averages (energy / time) are the system's power from the
+ * battery - everything: processor, screen, Wi-Fi, disks, the NVIDIA GPU,
+ * the fans, the charger's own losses excluded.
+ */
+struct hwinfo_battery_meter {
+    uint32_t flags;                         /* HWINFO_BMETER_*                  */
+    uint32_t rate_mw;                       /* the last reading (or UNKNOWN)    */
+    uint64_t sample_ms;                     /* uptime of the last _BST used     */
+    uint64_t samples;                       /* distinct readings since boot     */
+    uint64_t integrated_uwh;                /* the rate, integrated             */
+    uint64_t integrated_ms;                 /* ... over this much time          */
+    uint64_t capacity_drop_mwh;             /* the remaining capacity's drops   */
+    uint64_t capacity_ms;                   /* ... over this much time          */
+    uint32_t rate_min_mw, rate_max_mw;      /* over discharging readings (UNKNOWN
+                                               before the first)                */
+    uint32_t remaining_mwh;                 /* the last reading (or UNKNOWN)    */
+    uint32_t poll_ms;                       /* the service reads this often now */
+};
+_Static_assert(sizeof(struct hwinfo_battery_meter) == 72, "hwinfo_battery_meter is ABI");
+
+/* hwinfo_energy.activity[]: counts the drivers keep (power_activity.h).
+ * ACTIVITY ONLY: work done, no energy behind it. */
+#define HWINFO_ACT_NVME_COMMANDS    0u      /* I/O commands completed           */
+#define HWINFO_ACT_NVME_BYTES       1u
+#define HWINFO_ACT_AHCI_COMMANDS    2u
+#define HWINFO_ACT_AHCI_BYTES       3u
+#define HWINFO_ACT_USB_TRANSFERS    4u      /* bulk/interrupt/control, completed */
+#define HWINFO_ACT_USB_BYTES        5u
+#define HWINFO_ACT_WIFI_TX          6u      /* frames handed to the firmware    */
+#define HWINFO_ACT_WIFI_RX          7u      /* frames the firmware gave us      */
+#define HWINFO_ACT_AUDIO_PERIODS    8u      /* the mixer's 5 ms passes while sound plays */
+#define HWINFO_ACT_KINDS            9u
+#define HWINFO_ACT_MAX              16u
+
+/* hwinfo_energy.flags */
+#define HWINFO_ENERGY_RAPL          (1u << 0)   /* the RAPL unit register was read  */
+#define HWINFO_ENERGY_COARSE        (1u << 1)   /* not root: energies in 1/16 J steps,
+                                                   at most twice a second           */
+#define HWINFO_ENERGY_CST_CONFIG    (1u << 2)   /* pkg_cst_config is valid          */
+#define HWINFO_ENERGY_ATTRIBUTION   (1u << 3)   /* the per-program estimate runs    */
+#define HWINFO_ENERGY_HYPERVISOR    (1u << 4)   /* a virtual machine: no RAPL       */
+#define HWINFO_ENERGY_DECODED_CST   (1u << 5)   /* cst_limit is decoded (a model whose
+                                                   encoding the kernel knows)       */
+
+/* hwinfo_energy.backlight_way */
+#define HWINFO_BL_UNDECIDED     0u      /* the slider has not moved yet           */
+#define HWINFO_BL_NONE          1u      /* dimmed in software only               */
+#define HWINFO_BL_INTEL         2u      /* the Intel GPU's PWM                   */
+#define HWINFO_BL_ACPI          3u      /* the firmware's _BCM                   */
+/* hwinfo_energy.backlight_flags */
+#define HWINFO_BL_READ          (1u << 0)   /* the PWM registers were read        */
+#define HWINFO_BL_PANEL_ON      (1u << 1)   /* PP_STATUS bit 31                   */
+#define HWINFO_BL_PWM_ON        (1u << 2)   /* PWM_CTL bit 31                     */
+#define HWINFO_BL_SET           (1u << 3)   /* backlight_percent was set by Kovalen */
+
+/* hwinfo_energy.wifi_power_save */
+#define HWINFO_WIFI_PS_UNKNOWN  0u      /* no Wi-Fi driver said                   */
+#define HWINFO_WIFI_PS_OFF      1u      /* always awake (CAM)                     */
+#define HWINFO_WIFI_PS_ON       2u      /* the firmware's power save              */
+
+/* hwinfo_energy.cst_limit: the deepest package C-state MSR 0xE2 allows
+ * (decoded for Skylake and later client models, SDM vol. 4 table 2-39). */
+#define HWINFO_PC_LIMIT_UNKNOWN 0xFFu
+
+struct hwinfo_energy {
+    struct hwinfo_header h;
+    uint64_t now_ms;                        /* uptime of this answer              */
+    uint64_t polls;                         /* times the meters were read         */
+    uint64_t max_gap_ms;                    /* longest time between two reads     */
+    uint32_t flags;                         /* HWINFO_ENERGY_*                    */
+    uint32_t energy_unit_shift;             /* RAPL: one count = 1/2^n J          */
+    struct hwinfo_energy_domain domains[HWINFO_EDOMS];
+    struct hwinfo_battery_meter battery;
+    /* MSR_PKG_CST_CONFIG_CONTROL (0xE2), read on one processor (it is per
+     * core on these models; the firmware sets them alike): bits 3:0 the
+     * package C-state limit, bit 15 the lock (CFG Lock: nobody can change
+     * it until reset), bits 25-30 auto-demotion. */
+    uint64_t pkg_cst_config;
+    uint32_t cst_limit;                     /* 2 = PC2 ... 10 = PC10, 0 = none,
+                                               HWINFO_PC_LIMIT_UNKNOWN           */
+    uint32_t cst_locked;                    /* bit 15 (1: locked)                 */
+    /* The per-program estimate (HWINFO_APP_ENERGY), summed: the package
+     * energy shared out so far, to programs, to the kernel's threads,
+     * and what could not be (programs that ended between two rounds). */
+    uint64_t attributed_apps_uj, attributed_kernel_uj, unattributed_uj;
+    uint64_t attribution_rounds;
+    /* Device activity (HWINFO_ACT_*). */
+    uint32_t activity_kinds;                /* entries of activity[] in use       */
+    uint32_t wifi_power_save;               /* HWINFO_WIFI_PS_*                   */
+    uint64_t activity[HWINFO_ACT_MAX];
+    /* The display. */
+    uint32_t backlight_way;                 /* HWINFO_BL_*                        */
+    uint32_t backlight_flags;
+    uint32_t backlight_percent;             /* last set, or HWINFO_POWER_UNKNOWN  */
+    uint32_t backlight_duty;                /* INTEL: the PWM's duty ...          */
+    uint32_t backlight_frequency;           /* ... out of this                    */
+    /* Sound. */
+    uint32_t audio_streams;                 /* open streams                       */
+    uint32_t audio_flags;                   /* bit 0: a sound device; bit 1: the
+                                               null output (no device)            */
+    uint32_t reserved32;
+    uint64_t reserved[8];
+};
+_Static_assert(sizeof(struct hwinfo_energy) == 16 + 32 + 160 + 72 + 16 + 32 + 8 + 128 + 32 + 64,
+               "struct hwinfo_energy is ABI");
+
+/* hwinfo_devpower_fn.status */
+#define HWINFO_DEVPOWER_READ        0u      /* the fields below were read          */
+#define HWINFO_DEVPOWER_SKIPPED     1u      /* not touched on purpose (`why`): the
+                                               discrete GPU powered off by dgpu=off */
+#define HWINFO_DEVPOWER_GONE        2u      /* it read all ones: off or removed    */
+
+/* hwinfo_devpower_fn.pm_flags (the PM capability, PCI PM 1.2) */
+#define HWINFO_PM_CAP           (1u << 0)   /* it has one                         */
+#define HWINFO_PM_D1            (1u << 1)   /* supports D1                        */
+#define HWINFO_PM_D2            (1u << 2)   /* supports D2                        */
+#define HWINFO_PM_PME_D3COLD    (1u << 3)   /* can wake the system from D3cold    */
+#define HWINFO_PM_NO_SOFT_RESET (1u << 4)   /* keeps its state through D3hot->D0  */
+#define HWINFO_PM_PME_ENABLED   (1u << 5)   /* PMCSR: PME_En                      */
+#define HWINFO_PM_PME_STATUS    (1u << 6)   /* PMCSR: PME_Status (it asked to wake) */
+
+/* hwinfo_devpower_fn.link_flags (the PCI Express capability) */
+#define HWINFO_LINK_PCIE        (1u << 0)   /* it has one (the fields below)      */
+#define HWINFO_LINK_CLKPM_CAP   (1u << 1)   /* LNKCAP: clock power management     */
+#define HWINFO_LINK_CLKPM_ON    (1u << 2)   /* LNKCTL: enabled                    */
+#define HWINFO_LINK_ACTIVE      (1u << 3)   /* LNKSTS: data link layer active
+                                               (reported by ports that can)      */
+#define HWINFO_LINK_ACTIVE_CAP  (1u << 4)   /* ... and this one can               */
+
+/* ASPM bits (aspm_support from LNKCAP 11:10, aspm_control from LNKCTL 1:0) */
+#define HWINFO_ASPM_L0S         (1u << 0)
+#define HWINFO_ASPM_L1          (1u << 1)
+
+struct hwinfo_devpower_fn {
+    uint8_t  bus, slot, function, status;   /* HWINFO_DEVPOWER_*                  */
+    uint16_t vendor, device;
+    uint8_t  class_code, subclass;
+    uint8_t  d_state;                       /* 0-3 (D3hot), 0xFF: no PM capability */
+    uint8_t  pm_flags;                      /* HWINFO_PM_*                        */
+    uint8_t  link_flags;                    /* HWINFO_LINK_*                      */
+    uint8_t  pcie_type;                     /* the capability's device/port type  */
+    uint8_t  aspm_support, aspm_control;    /* HWINFO_ASPM_*                      */
+    uint8_t  link_speed, link_width;        /* LNKSTS: generation 1.., lanes      */
+    uint8_t  max_speed, max_width;          /* LNKCAP                             */
+    char     driver[16];                    /* "nvme", "" none                    */
+    char     why[32];                       /* SKIPPED: why                       */
+};
+_Static_assert(sizeof(struct hwinfo_devpower_fn) == 68, "struct hwinfo_devpower_fn is ABI");
+
+/* hwinfo_device_power.flags */
+#define HWINFO_DEVPOWER_DGPU_OFF    (1u << 0)   /* booted with dgpu=off           */
+
+struct hwinfo_device_power {
+    struct hwinfo_header h;
+    uint32_t count;
+    uint32_t flags;
+    struct hwinfo_devpower_fn fns[HWINFO_PCI_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_device_power) == 24 + 68 * HWINFO_PCI_MAX,
+               "struct hwinfo_device_power is ABI");
+
+/* One processor's wake-ups by kind. There is no "call a function" IPI in
+ * Kovalen: a processor is interrupted by another only to reschedule (or
+ * to be paused, the same vector) and for TLB shootdowns. */
+struct hwinfo_wakeup_cpu {
+    uint32_t index;
+    uint32_t reserved;
+    uint64_t timer_interrupts;              /* its local APIC timer's             */
+    uint64_t resched_ipis;                  /* reschedule (and pause) IPIs         */
+    uint64_t tlb_ipis;                      /* TLB shootdown IPIs                  */
+    uint64_t shootdowns;                    /* requests it served (several may come
+                                               with one IPI)                       */
+    uint64_t lazy_tlb_flushes;              /* whole flushes on waking (no IPI)    */
+    uint64_t idle_sleeps;                   /* times it went to sleep idle         */
+};
+_Static_assert(sizeof(struct hwinfo_wakeup_cpu) == 56, "struct hwinfo_wakeup_cpu is ABI");
+
+/* hwinfo_wakeup_thread.flags */
+#define HWINFO_WAKE_KERNEL      (1u << 0)   /* a kernel thread (pid 0)            */
+#define HWINFO_WAKE_COARSE      (1u << 1)   /* counts rounded down to 16 (not root) */
+
+struct hwinfo_wakeup_thread {
+    uint64_t tid;
+    int64_t  pid;                           /* 0: a kernel thread                 */
+    uint32_t uid;
+    uint32_t flags;                         /* HWINFO_WAKE_*                      */
+    uint64_t wakeups;                       /* made ready after a wait, since it
+                                               started (every kind)               */
+    uint64_t timer_wakeups;                 /* ... of them, because its time-out
+                                               or sleep ran out                   */
+    char     name[32];
+};
+_Static_assert(sizeof(struct hwinfo_wakeup_thread) == 72, "struct hwinfo_wakeup_thread is ABI");
+
+#define HWINFO_WAKEUP_THREADS_MAX 256
+
+struct hwinfo_wakeups {
+    struct hwinfo_header h;
+    uint32_t cpu_count;
+    uint32_t thread_count;                  /* entries in threads[]                */
+    uint32_t thread_total;                  /* threads there are (more: TRUNCATED) */
+    uint32_t reserved;
+    uint64_t hidden_wakeups;                /* other accounts' threads, summed     */
+    uint64_t hidden_timer_wakeups;
+    struct hwinfo_wakeup_cpu cpus[HWINFO_CPUS_MAX];
+    struct hwinfo_wakeup_thread threads[HWINFO_WAKEUP_THREADS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_wakeups) ==
+               48 + 56 * HWINFO_CPUS_MAX + 72 * HWINFO_WAKEUP_THREADS_MAX,
+               "struct hwinfo_wakeups is ABI");
+
+/* hwinfo_app_energy.flags (without HWINFO_APP_ENERGY_ON, `why` says why) */
+#define HWINFO_APP_ENERGY_ON        (1u << 0)   /* the estimate runs              */
+
+/*
+ * The per-program ESTIMATE. Once a second (the kernel watchdog's round),
+ * the package energy RAPL counted since the last round is shared out by
+ * CPU time: each program gets energy x (its CPU time in the round) /
+ * (all processors' busy time in the round); the kernel's own threads get
+ * the busy time no program had. It is an estimate: the package's idle
+ * power is charged to whoever ran, interrupts count for the program they
+ * interrupted, the cores' clocks are not weighed, and the screen, Wi-Fi,
+ * disks and the rest of the platform are not in it at all. It is the
+ * basis of docs/AI.md FR-13's energy budgets (per resource group).
+ */
+struct hwinfo_app_energy_entry {
+    int64_t  pid;
+    uint32_t uid;
+    uint32_t threads;
+    uint64_t group_id;                      /* its resource group, 0 none          */
+    char     name[32];
+    char     group[32];                     /* the group's name                    */
+    uint64_t cpu_ns;                        /* CPU time since it started           */
+    uint64_t energy_uj;                     /* ESTIMATE since it started           */
+    uint64_t wakeups;                       /* its threads', live and ended        */
+    uint64_t timer_wakeups;
+};
+_Static_assert(sizeof(struct hwinfo_app_energy_entry) == 120, "hwinfo_app_energy_entry is ABI");
+
+struct hwinfo_group_energy {
+    uint64_t id;
+    char     name[32];
+    uint64_t energy_uj;                     /* ESTIMATE, members past and present  */
+    uint64_t cpu_ns;
+    uint32_t members;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct hwinfo_group_energy) == 64, "struct hwinfo_group_energy is ABI");
+
+#define HWINFO_APPS_MAX     128
+#define HWINFO_GROUPS_MAX   32
+
+struct hwinfo_app_energy {
+    struct hwinfo_header h;
+    uint32_t flags;                         /* HWINFO_APP_ENERGY_*                 */
+    uint32_t count;                         /* entries in apps[]                   */
+    uint32_t total;                         /* programs listed and not (others' too) */
+    uint32_t group_count;
+    uint64_t rounds;                        /* estimate rounds so far              */
+    uint64_t kernel_uj;                     /* the kernel's threads                */
+    uint64_t unattributed_uj;               /* programs that ended mid-round       */
+    uint64_t others_uj;                     /* other accounts' programs, summed    */
+    uint64_t others_cpu_ns;
+    uint64_t others_wakeups;
+    char     why[64];                       /* no estimate: why                    */
+    struct hwinfo_app_energy_entry apps[HWINFO_APPS_MAX];
+    struct hwinfo_group_energy groups[HWINFO_GROUPS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_app_energy) ==
+               144 + 120 * HWINFO_APPS_MAX + 64 * HWINFO_GROUPS_MAX,
+               "struct hwinfo_app_energy is ABI");
 
 #endif

@@ -9,12 +9,15 @@
  *   power saver|balanced|performance the profile (root, or the person
  *                                    logged in - as SYS_POWER_POLICY)
  *   power battery-saver on|off       Power saver while on battery
+ *   power report [seconds] [file]    record the power kit's figures
+ *                                    (power_report.c, docs/POWER.md)
  *
  * A profile set here holds until it is set again; the desktop hands the
  * one in Settings > Power ([power] profile) to the kernel at each login.
  * Only a profile goes in: no register can be named (cpu_power.h).
  */
 #include "shell/power_cmds.h"
+#include "shell/power_report.h"
 #include "arch/x86_64/cpu_power.h"
 #include "arch/x86_64/cpu_idle.h"
 #include "drivers/sensors/sensors.h"
@@ -221,10 +224,15 @@ void cmd_power(const char *args)
         set(1, 1);
     } else if (strcmp(args, "battery-saver off") == 0) {
         set(1, 0);
+    } else if (strncmp(args, "report", 6) == 0 && (args[6] == '\0' || args[6] == ' ')) {
+        power_report(args + 6);
+        return;
     } else if (args[0] != '\0') {
         kprintf("Usage: power                       profile, Speed Shift, idle states, clocks\n"
                 "       power saver|balanced|performance\n"
-                "       power battery-saver on|off  Power saver while on battery\n");
+                "       power battery-saver on|off  Power saver while on battery\n"
+                "       power report [seconds] [file]  record where the power goes "
+                "(docs/POWER.md)\n");
         return;
     }
     struct hwinfo_cpu_power p;

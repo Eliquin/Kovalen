@@ -24,6 +24,8 @@ static enum backlight_way way;
 static volatile uint8_t *regs;          /* the two pages, mapped for INTEL    */
 static uint32_t frequency;
 static bool inverted;
+static bool level_set;                  /* backlight_report: the last level   */
+static uint32_t level_percent;
 
 uint32_t backlight_intel_duty(uint32_t freq, uint32_t percent, bool invert)
 {
@@ -142,6 +144,32 @@ int backlight_set(uint32_t percent)
     default:
         break;
     }
+    if (rc == 0) {
+        level_set = true;
+        level_percent = percent;
+    }
     mutex_unlock(&lock);
     return rc;
+}
+
+void backlight_report(struct backlight_report *out)
+{
+    *out = (struct backlight_report){ 0 };
+    mutex_lock(&lock);
+    out->way = way;
+    out->set = level_set;
+    out->percent = level_percent;
+    if (way == BACKLIGHT_INTEL && regs != NULL) {
+        uint32_t panel = reg(PP_STATUS), ctl = reg(PWM_CTL1);
+        uint32_t freq = reg(PWM_FREQ1), duty = reg(PWM_DUTY1);
+        /* All ones: the device stopped answering; say nothing. */
+        if (panel != 0xFFFFFFFFu && ctl != 0xFFFFFFFFu) {
+            out->read = true;
+            out->panel_on = (panel & (1u << 31)) != 0;
+            out->pwm_on = (ctl & (1u << 31)) != 0;
+            out->frequency = freq;
+            out->duty = (ctl & (1u << 29)) && duty <= freq ? freq - duty : duty;
+        }
+    }
+    mutex_unlock(&lock);
 }

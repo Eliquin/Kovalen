@@ -29,6 +29,7 @@
 #include "lib/format.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "drivers/power/power_meter.h"
 
 #define UNKNOWN HWINFO_POWER_UNKNOWN
 
@@ -558,6 +559,7 @@ static uint64_t refresh(bool read_firmware)
         if (in.discharging && in.known && p.percent <= BATTERY_WARN_VERY_LOW + 20)
             every = 10000;                       /* near the end: closer */
         next_poll = now + every;
+        power_meter_battery(&p, (uint32_t)every);    /* the power kit's meter */
     }
     uint64_t next = next_poll;
     uint64_t lid_at = lid_check(now);

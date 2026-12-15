@@ -37,6 +37,21 @@ int backlight_set(uint32_t percent);
 /* The way chosen (deciding it if not yet). */
 enum backlight_way backlight_way(void);
 
+/* What the backlight is doing, for the power kit (HWINFO_ENERGY): read
+ * only - the way is NOT decided here (that maps registers; the first
+ * slider move does it). For the Intel PWM the registers are read again
+ * now: the panel's power, the PWM's enable, its duty and frequency (the
+ * duty already turned the right way up when the polarity is inverted). */
+struct backlight_report {
+    enum backlight_way way;
+    bool     set;                   /* Kovalen set a level since boot        */
+    uint32_t percent;               /* that level (valid when `set`)         */
+    bool     read;                  /* INTEL: the registers below were read  */
+    bool     panel_on, pwm_on;
+    uint32_t duty, frequency;
+};
+void backlight_report(struct backlight_report *out);
+
 /* The duty for `percent` of a PWM with this frequency, the floor and the
  * polarity applied (pure, for the KTESTs). */
 uint32_t backlight_intel_duty(uint32_t frequency, uint32_t percent, bool inverted);

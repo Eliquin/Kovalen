@@ -227,6 +227,13 @@ void rgroup_charge_io(struct rgroup *g, uint64_t read_bytes, uint64_t written_by
         __atomic_add_fetch(&g->disk_written_bytes, written_bytes, __ATOMIC_RELAXED);
 }
 
+void rgroup_charge_energy(struct rgroup *g, uint64_t energy_uj)
+{
+    check(g);
+    if (energy_uj != 0)
+        __atomic_add_fetch(&g->energy_uj, energy_uj, __ATOMIC_RELAXED);
+}
+
 void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out)
 {
     check(g);
@@ -240,4 +247,5 @@ void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out)
     out->capped_periods = __atomic_load_n(&g->capped_periods, __ATOMIC_RELAXED);
     out->disk_read_bytes = __atomic_load_n(&g->disk_read_bytes, __ATOMIC_RELAXED);
     out->disk_written_bytes = __atomic_load_n(&g->disk_written_bytes, __ATOMIC_RELAXED);
+    out->energy_uj = __atomic_load_n(&g->energy_uj, __ATOMIC_RELAXED);
 }

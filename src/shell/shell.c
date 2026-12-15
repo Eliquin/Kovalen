@@ -674,7 +674,8 @@ static const struct command commands[] = {
       "the battery, the charger and the lid: charge, time left, wear, cycles", NULL },
     { "power",    cmd_power,    CAT_POWER,    0,
       "the processor's power: profile, Speed Shift, idle states, clocks; "
-      "'power saver|balanced|performance', 'power battery-saver on|off'", NULL },
+      "'power saver|balanced|performance', 'power battery-saver on|off', "
+      "'power report [seconds] [file]'", NULL },
     { "sensors",  cmd_sensors,  CAT_POWER,    0,
       "every temperature: the firmware's sensors (ACPI), the processor's; the fans", NULL },
     { "reboot",   cmd_reboot,   CAT_POWER,    0,

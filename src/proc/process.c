@@ -42,6 +42,8 @@
 #include "sched/poll.h"
 #include "proc/signal.h"
 #include "net/service.h"          /* the network service ending */
+#include "drivers/power/power_model.h" /* power_share: the energy estimate */
+#include "abi/hwinfo.h"
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -97,6 +99,12 @@ static bool visible(const struct process *p)
     return !(p->state == PROCESS_ZOMBIE && p->handle_released);
 }
 
+static uint64_t process_cpu_time_locked(const struct process *p);
+
+/* The power kit: CPU time of programs freed since the last estimate
+ * round that no round has counted yet (process lock). */
+static uint64_t energy_ended_ns;
+
 static bool put_locked(struct process *p)
 {
     KASSERT(p->references > 0);
@@ -105,6 +113,11 @@ static bool put_locked(struct process *p)
     if (list_node_linked(&p->all_node)) {
         list_remove(&p->all_node);
         total_processes--;
+        /* Its last stretch of CPU time leaves the estimate's view here:
+         * counted, so its share is not handed to the others. */
+        uint64_t cpu = process_cpu_time_locked(p);
+        if (cpu > p->energy_mark_ns)
+            energy_ended_ns += cpu - p->energy_mark_ns;
     }
     return true;
 }
@@ -859,6 +872,8 @@ static void leave_locked(struct process *p, struct thread *t, int exit_code)
     p->thread_count--;
     total_threads--;
     p->ended_threads_ns += thread_cpu_time_ns(t);
+    p->ended_wakeups += __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+    p->ended_timer_wakeups += __atomic_load_n(&t->timer_wakeups, __ATOMIC_RELAXED);
     t->exit_code = exit_code;
     __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
     wait_queue_wake_all(&p->threads_changed);
@@ -1529,6 +1544,162 @@ uint64_t process_cpu_time_ns(struct process *p)
     uint64_t ns = process_cpu_time_locked(p);
     spin_unlock_irqrestore(&process_lock, flags);
     return ns;
+}
+
+/* ------------------------------------------------------ the power kit -- */
+
+uint64_t process_energy_round(uint64_t energy_uj, uint64_t busy_ns, uint64_t *programs_ns,
+                              uint64_t *ended_ns, uint64_t *whole_ns)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    /* Pass 1: each program's CPU time since the last round. Zombies too:
+     * their time is final, and a last stretch may be in it. */
+    uint64_t sum = 0;
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        uint64_t cpu = process_cpu_time_locked(p);
+        uint64_t d = cpu > p->energy_mark_ns ? cpu - p->energy_mark_ns : 0;
+        p->energy_round_ns = d;
+        if (cpu > p->energy_mark_ns)
+            p->energy_mark_ns = cpu;
+        sum += d;
+    }
+    uint64_t ended = energy_ended_ns;
+    energy_ended_ns = 0;
+    uint64_t whole = busy_ns > sum + ended ? busy_ns : sum + ended;
+    /* Pass 2: the shares. */
+    uint64_t given = 0;
+    if (energy_uj != 0 && whole != 0) {
+        list_for_each(node, &all_processes) {
+            struct process *p = list_entry(node, struct process, all_node);
+            uint64_t share = power_share(energy_uj, p->energy_round_ns, whole);
+            p->energy_uj += share;
+            if (p->rgroup != NULL)
+                rgroup_charge_energy(p->rgroup, share);
+            given += share;
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    *programs_ns = sum;
+    *ended_ns = ended;
+    *whole_ns = whole;
+    return given;
+}
+
+/* A process's threads' wake-ups, those that left included (lock held). */
+static void wakeups_locked(const struct process *p, uint64_t *all, uint64_t *timer)
+{
+    uint64_t w = p->ended_wakeups, tw = p->ended_timer_wakeups;
+    list_for_each(tnode, &p->threads) {
+        const struct thread *t = list_entry(tnode, struct thread, process_node);
+        w += __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+        tw += __atomic_load_n(&t->timer_wakeups, __ATOMIC_RELAXED);
+    }
+    *all = w;
+    *timer = tw;
+}
+
+void process_energy_snapshot(struct hwinfo_app_energy *out, uint32_t uid, bool all)
+{
+    /* The groups of the listed programs, by pointer while the lock is
+     * held (each member holds a reference to its group). */
+    struct rgroup *groups[HWINFO_GROUPS_MAX];
+    uint32_t group_count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (!visible(p))
+            continue;
+        out->total++;
+        uint64_t cpu = process_cpu_time_locked(p), w, tw;
+        wakeups_locked(p, &w, &tw);
+        if (!all && p->cred.uid != uid) {
+            out->others_uj += p->energy_uj;
+            out->others_cpu_ns += cpu;
+            out->others_wakeups += w;
+            continue;
+        }
+        if (out->count == HWINFO_APPS_MAX) {
+            out->h.flags |= HWINFO_FLAG_TRUNCATED;
+            continue;
+        }
+        struct hwinfo_app_energy_entry *e = &out->apps[out->count++];
+        e->pid = p->pid;
+        e->uid = p->cred.uid;
+        e->threads = p->thread_count;
+        memcpy(e->name, p->name, sizeof e->name < sizeof p->name ? sizeof e->name : sizeof p->name);
+        e->name[sizeof e->name - 1] = '\0';
+        e->cpu_ns = cpu;
+        e->energy_uj = p->energy_uj;
+        e->wakeups = w;
+        e->timer_wakeups = tw;
+        if (p->rgroup != NULL) {
+            e->group_id = p->rgroup->id;
+            strlcpy(e->group, p->rgroup->name, sizeof e->group);
+            uint32_t g = 0;
+            while (g < group_count && groups[g] != p->rgroup)
+                g++;
+            if (g == group_count && group_count < HWINFO_GROUPS_MAX)
+                groups[group_count++] = p->rgroup;
+        }
+    }
+    for (uint32_t g = 0; g < group_count; g++) {
+        struct rgroup_stats st;
+        rgroup_get_stats(groups[g], &st);      /* atomic loads, no lock */
+        struct hwinfo_group_energy *ge = &out->groups[g];
+        ge->id = st.id;
+        strlcpy(ge->name, groups[g]->name, sizeof ge->name);
+        ge->energy_uj = st.energy_uj;
+        ge->cpu_ns = st.cpu_ns;
+        ge->members = st.members;
+    }
+    out->group_count = group_count;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+size_t process_wakeup_threads(struct hwinfo_wakeup_thread *out, size_t max, uint32_t uid,
+                              bool all, size_t *total, uint64_t *hidden,
+                              uint64_t *hidden_timer)
+{
+    size_t count = 0, seen = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (!visible(p))
+            continue;
+        bool mine = all || p->cred.uid == uid;
+        list_for_each(tnode, &p->threads) {
+            const struct thread *t = list_entry(tnode, struct thread, process_node);
+            uint64_t w = __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+            uint64_t tw = __atomic_load_n(&t->timer_wakeups, __ATOMIC_RELAXED);
+            seen++;
+            if (!mine) {
+                *hidden += w;
+                *hidden_timer += tw;
+                continue;
+            }
+            if (count == max)
+                continue;
+            struct hwinfo_wakeup_thread *e = &out[count++];
+            e->tid = t->id;
+            e->pid = p->pid;
+            e->uid = p->cred.uid;
+            e->flags = 0;
+            e->wakeups = w;
+            e->timer_wakeups = tw;
+            /* "program: thread" - the thread's own name is often the
+             * program's anyway. */
+            ksnprintf(e->name, sizeof e->name, "%s", p->name);
+            if (strcmp(t->name, p->name) != 0 && t->name[0] != '\0') {
+                size_t n = strlen(e->name);
+                if (n + 2 < sizeof e->name)
+                    ksnprintf(e->name + n, sizeof e->name - n, ": %s", t->name);
+            }
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    *total = seen;
+    return count;
 }
 
 size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)

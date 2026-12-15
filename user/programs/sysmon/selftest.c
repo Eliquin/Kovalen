@@ -1263,6 +1263,158 @@ static void test_firmware(void)
           thermal_sensor_of(&hand, "cpu.pkg.temp") == NULL, "anything else: none");
 }
 
+/* A sensor added to the hand-made snapshot. */
+static void add_sensor(const char *key, const char *name, enum unit u, bool valid, int64_t value,
+                       const char *reason)
+{
+    if (hand.sensor_count == SENSORS_MAX)
+        return;
+    struct sensor *x = &hand.sensors[hand.sensor_count++];
+    memset(x, 0, sizeof *x);
+    strlcpy(x->key, key, sizeof x->key);
+    strlcpy(x->name, name, sizeof x->name);
+    x->unit = (uint8_t)u;
+    x->valid = valid;
+    x->value = value;
+    if (reason != NULL)
+        strlcpy(x->reason, reason, sizeof x->reason);
+}
+
+static bool row_has(const struct info_row *rows, size_t n, const char *label, const char *text)
+{
+    for (size_t i = 0; i < n; i++)
+        if ((label == NULL || strcmp(rows[i].label, label) == 0) &&
+            strstr(rows[i].value, text) != NULL)
+            return true;
+    return false;
+}
+
+/* The power kit's cards (docs/POWER.md), from a snapshot made by hand
+ * with the Legion's numbers (K381: 25.6 W on battery): every value says
+ * what it is, the package's parts are never added to it, what is missing
+ * says why - and the owner's card lists the CPU energy and idle rows. */
+static void test_power_kit(void)
+{
+    struct info_row rows[40];
+    make_snapshot(&hand);
+    size_t n = power_where_rows(&hand, rows, 40);
+    CHECK(n == 1 && strstr(rows[0].value, "unavailable") != NULL, "an older kernel: said");
+    n = power_cpu_energy_rows(&hand, rows, 40);
+    CHECK(n == 1 && strstr(rows[0].value, "No CPU power sensors") != NULL, "no CPU sensors: said");
+
+    hand.kit_valid = true;
+    memset(&hand.energy, 0, sizeof hand.energy);
+    hand.energy.flags = HWINFO_ENERGY_RAPL | HWINFO_ENERGY_CST_CONFIG | HWINFO_ENERGY_DECODED_CST |
+                        HWINFO_ENERGY_ATTRIBUTION;
+    hand.energy.cst_limit = 3;
+    hand.energy.cst_locked = 1;
+    hand.energy.pkg_cst_config = 0x8002;
+    hand.energy.now_ms = 600000;
+    struct hwinfo_battery_meter *b = &hand.energy.battery;
+    b->flags = HWINFO_BMETER_PRESENT | HWINFO_BMETER_DISCHARGING | HWINFO_BMETER_RATE;
+    b->rate_mw = 25600;
+    b->samples = 21;
+    b->sample_ms = 590000;
+    b->poll_ms = 30000;
+    b->integrated_uwh = 2133333;                /* 25.6 W for 5 minutes */
+    b->integrated_ms = 300000;
+    add_sensor("power.system", "System power (battery)", UNIT_WATT, true, 25600, NULL);
+    add_sensor("cpu.power.pkg", "Package power", UNIT_WATT, true, 9100, NULL);
+    add_sensor("cpu.power.cores", "Cores power", UNIT_WATT, true, 4200, NULL);
+    add_sensor("cpu.power.gfx", "Graphics power", UNIT_WATT, true, 1300, NULL);
+    add_sensor("cpu.power.psys", "Platform power (PSys)", UNIT_WATT, false, 0,
+               "reads 0: the platform did not enable PSys");
+    add_sensor("power.rest", "Rest of the platform (estimate)", UNIT_WATT, true, 16500, NULL);
+    add_sensor("cpu.pc2", "Package C2 residency", UNIT_PERCENT, true, 41000, NULL);
+    add_sensor("cpu.idle.0", "Time in C1 (1 us to wake)", UNIT_PERCENT, true, 12000, NULL);
+    hand.sensors[hand.sensor_count - 1].has_stats = true;
+    hand.sensors[hand.sensor_count - 1].avg = 15000;
+
+    n = power_where_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "System (battery)", "25.60 W \xC2\xB7 measured power"), "system row");
+    CHECK(row_has(rows, n, "Package", "9.10 W \xC2\xB7 measured power"), "package row");
+    CHECK(row_has(rows, n, "  of it: cores", "4.20 W"), "cores beside the package");
+    CHECK(row_has(rows, n, "Platform (PSys)", "unavailable \xC2\xB7 reads 0"), "PSys: why not");
+    CHECK(row_has(rows, n, "Rest of platform", "16.50 W \xC2\xB7 estimate"), "rest: an estimate");
+    CHECK(row_has(rows, n, "Memory (DRAM)", "unavailable"), "DRAM: not reported, said");
+    CHECK(row_has(rows, n, "Drawn since boot", "2.133 Wh over 5 min on battery \xC2\xB7 measured "
+                  "energy"), "energy since boot");
+    CHECK(row_has(rows, n, "Battery readings", "21 since boot, every 30 s; the last 10 s ago"),
+          "sampling quality");
+    CHECK(row_has(rows, n, "C-state limit", "down to PC3, locked by the firmware"), "0xE2 limit");
+    /* Never a sum: no row shows the package plus its parts. */
+    CHECK(!row_has(rows, n, NULL, "14.60 W") && !row_has(rows, n, NULL, "13.30 W"), "never summed");
+    char text[96];
+    hand.energy.cst_limit = HWINFO_PC_LIMIT_UNKNOWN;
+    power_cst_limit_text(&hand.energy, text, sizeof text);
+    CHECK(strstr(text, "raw 0x8002") != NULL, "an unknown encoding: raw");
+
+    n = power_cpu_energy_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "Package power", "measured power"), "the owner's card: package");
+    CHECK(row_has(rows, n, "Platform power (PSys)", "unavailable"), "the owner's card: n/a");
+    CHECK(row_has(rows, n, "Package C2 residency", "41.0 % \xC2\xB7 measured residency"),
+          "the owner's card: package C-state");
+    CHECK(row_has(rows, n, "Time in C1 (1 us to wake)", "(since start: avg 15.0 %)"),
+          "the owner's card: average since start");
+
+    n = power_wakeup_rows(&hand, rows, 40);
+    CHECK(n == 1 && strstr(rows[0].value, "second sample") != NULL, "wake-ups: one sample");
+    hand.wake_valid = true;
+    hand.wake_total_milli = 1234000;
+    hand.wake_count = 2;
+    strlcpy(hand.wake[0].kind, "timer", sizeof hand.wake[0].kind);
+    strlcpy(hand.wake[0].name, "CPU 0: its timer", sizeof hand.wake[0].name);
+    hand.wake[0].per_s_milli = 1000000;
+    strlcpy(hand.wake[1].kind, "thread", sizeof hand.wake[1].kind);
+    strlcpy(hand.wake[1].name, "kernel: audio", sizeof hand.wake[1].name);
+    hand.wake[1].per_s_milli = 10000;
+    n = power_wakeup_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "All sources", "1,234 /s \xC2\xB7 activity only"), "wake-ups total");
+    CHECK(row_has(rows, n, "timer", "1,000 /s \xC2\xB7 CPU 0: its timer") &&
+          row_has(rows, n, "thread", "10 /s \xC2\xB7 kernel: audio"), "wake-up rows");
+
+    hand.devpower_valid = true;
+    hand.devpower_count = 3;
+    hand.devpower_flags = HWINFO_DEVPOWER_DGPU_OFF;
+    memset(hand.devpower, 0, sizeof hand.devpower[0] * 3);
+    struct hwinfo_devpower_fn *f = &hand.devpower[0];
+    f->bus = 0; f->slot = 0x1D; f->function = 0; f->vendor = 0x8086; f->device = 0x06B0;
+    f->d_state = 0; f->pm_flags = HWINFO_PM_CAP; f->link_flags = HWINFO_LINK_PCIE;
+    f->aspm_support = HWINFO_ASPM_L1; f->aspm_control = 0;
+    f = &hand.devpower[1];
+    f->bus = 1; f->vendor = 0x10DE; f->device = 0x1F95;
+    f->status = HWINFO_DEVPOWER_SKIPPED; f->d_state = 0xFF;
+    strlcpy(f->why, "dgpu=off: powered off, not read", sizeof f->why);
+    f = &hand.devpower[2];
+    f->bus = 4; f->d_state = 3; f->pm_flags = HWINFO_PM_CAP;
+    n = power_device_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "PCI functions", "1 awake (D0), 1 asleep (D3)"), "device counts");
+    CHECK(row_has(rows, n, "PCIe links", "1 could save power"), "ASPM off counted");
+    CHECK(row_has(rows, n, "00:1d.0", "ASPM off (supports L1)"), "the link named");
+    CHECK(row_has(rows, n, "01:00.0", "unavailable \xC2\xB7 dgpu=off"), "the dGPU left alone");
+
+    n = power_app_rows(&hand, rows, 40);
+    CHECK(n == 1 && strstr(rows[0].value, "unavailable") != NULL, "no estimate answer: said");
+    hand.apps_valid = true;
+    hand.apps_flags = 0;
+    strlcpy(hand.apps_why, "a virtual machine: no RAPL energy counter", sizeof hand.apps_why);
+    n = power_app_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "Programs", "a virtual machine"), "no RAPL: why");
+    hand.apps_flags = HWINFO_APP_ENERGY_ON;
+    hand.apps_kernel_mw = 800;
+    hand.apps_others_mw = 0;
+    hand.app_count = 1;
+    hand.apps[0].pid = 42;
+    strlcpy(hand.apps[0].name, "videoplayer", sizeof hand.apps[0].name);
+    hand.apps[0].mw = 5250;
+    hand.apps[0].energy_uj = 1575000000;
+    n = power_app_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "videoplayer", "5.25 W now, 1575.000 J since it started \xC2\xB7 "
+                  "estimate"), "a program's estimate");
+    CHECK(row_has(rows, n, "The kernel", "0.80 W now \xC2\xB7 estimate"), "the kernel's share");
+    CHECK(!row_has(rows, n, "Other accounts", "W"), "no other accounts: no row");
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1271,7 +1423,7 @@ int selftest_run(void)
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
-        { "firmware", test_firmware },
+        { "firmware", test_firmware }, { "power kit", test_power_kit },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

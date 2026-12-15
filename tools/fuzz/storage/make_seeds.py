@@ -5,7 +5,7 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,crypt,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,crypt,hid,usb,elf,acpi,line_edit,smbios,power}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32, FAT16, FAT12
@@ -1721,6 +1721,41 @@ def crypt_seeds(out):
             write(out, "seed-" + name + "-open", bytes([seed[0] | 32]) + seed[1:])
 
 
+def power_seeds(out):
+    """The power kit's model (fuzz_power.c): a PCI Express endpoint's
+    configuration space with PM and PCIe capabilities, a battery
+    discharging for a few minutes, a RAPL register that wraps, numbers."""
+    os.makedirs(out, exist_ok=True)
+    cfg = bytearray(256)
+    struct.pack_into("<I", cfg, 0, 0x15B78086)            # vendor, device
+    struct.pack_into("<I", cfg, 4, (1 << 20) | 0x6)        # capability list
+    cfg[0x34] = 0x40
+    struct.pack_into("<I", cfg, 0x40, 0x01 | (0x50 << 8) | ((1 << 9) << 16))
+    struct.pack_into("<I", cfg, 0x44, 0x0)                 # D0
+    struct.pack_into("<I", cfg, 0x50, 0x10 | (0x00 << 8) | (4 << 20))   # root port
+    struct.pack_into("<I", cfg, 0x5C, 0x3 | (4 << 4) | (3 << 10) | (1 << 18) | (1 << 20))
+    struct.pack_into("<I", cfg, 0x60, 0x2 | ((0x3 | (4 << 4) | (1 << 13)) << 16))
+    write(out, "seed-config", bytes([0]) + bytes(cfg))
+    loop = bytearray(cfg)
+    loop[0x51] = 0x40                                       # PCIe -> PM -> PCIe ...
+    write(out, "seed-config-loop", bytes([0]) + bytes(loop))
+    bat = b""
+    left = 60000
+    for i in range(12):
+        rate = 9000 + (i * 1700) % 7000
+        left -= rate * 5 // 3600
+        bat += bytes([1 | 2]) + struct.pack("<II", rate, left) + (5000 // 7).to_bytes(3, "little")
+    bat += bytes([1]) + struct.pack("<II", 30000, left) + (5000 // 7).to_bytes(3, "little")
+    write(out, "seed-battery", bytes([1]) + bat)
+    rapl = b""
+    raw = 0xFFFF0000
+    for i in range(16):
+        raw = (raw + 0x3000) & 0xFFFFFFFF
+        rapl += struct.pack("<IH", raw, 1000)
+    write(out, "seed-rapl", bytes([2]) + rapl)
+    write(out, "seed-numbers", bytes([3]) + struct.pack("<QQQ", 1000000, 250, 1000) + bytes([14]))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
@@ -1738,6 +1773,7 @@ def main():
     acpi_seeds(os.path.join(out, "acpi"))
     line_edit_seeds(os.path.join(out, "line_edit"))
     smbios_seeds(os.path.join(out, "smbios"))
+    power_seeds(os.path.join(out, "power"))
     return 0
 
 

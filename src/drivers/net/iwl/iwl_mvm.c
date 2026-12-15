@@ -49,6 +49,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/format.h"
+#include "drivers/power/power_activity.h"
 
 /* Command groups and ids. */
 #define GRP_LEGACY      0x0
@@ -174,6 +175,7 @@ static void rx_mpdu(struct iwl *d, const uint8_t *p, size_t n)
     int energy = ea && eb ? (ea < eb ? ea : eb) : (ea ? ea : eb);
     int signal = energy ? -energy : -100;
     d->rx_frames++;
+    power_activity(HWINFO_ACT_WIFI_RX, 1);
     wifi_hw_rx(&d->hw, f, len, signal, channel);
 }
 
@@ -469,6 +471,7 @@ int iwl_mvm_init(struct iwl *d, char *why, size_t why_size)
     memset(buf, 0, 4);                          /* CAM: no power saving */
     if (cmd(d, GRP_LONG, CMD_POWER_TABLE, 0, buf, 4, "DEVICE_POWER") < 0)
         goto fail;
+    power_note_wifi_power_save(HWINFO_WIFI_PS_OFF);     /* the power kit shows it */
 
     /* The regulatory domain: ask the firmware what it uses ("ZZ" = world). */
     memset(buf, 0, 28);
@@ -1125,6 +1128,8 @@ static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
         iwl_rx_poll(d);                         /* reclaim and try once more */
         err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate | ant, flags);
     }
+    if (err == 0)
+        power_activity(HWINFO_ACT_WIFI_TX, 1);
     return err;
 }
 

@@ -1,0 +1,307 @@
+# The power kit: what draws the battery, and where
+
+The owner's Legion 5 15IMH6 draws about 25.6 W on battery under Kovalen
+(a video playing, the backlight at 100 %), against 10-15 W idle under
+Windows (PLAN.md K381). The power kit (G6) finds out where that power
+goes. It measures what the hardware can measure, estimates what it
+can't, and says which is which. It never changes a setting to measure:
+it only reads.
+
+This page covers what each number means, how exact it is, and how to
+measure on the Legion.
+
+## The four kinds of value
+
+Every number the kit shows is labelled as one of these:
+
+| Label | Means | Examples |
+|---|---|---|
+| **measured power / measured energy** | a counter the hardware or firmware keeps | the battery's rate and remaining capacity; RAPL package, cores, graphics, DRAM and platform (PSys) energy; package and core C-state residency |
+| **estimate** | worked out from measured numbers, with a stated assumption | the rest of the platform (battery minus package); energy per program and per resource group (package energy split by CPU time) |
+| **activity only** | a count of work done, with no energy known behind it | NVMe/AHCI commands and bytes, USB transfers, Wi-Fi frames, sound periods, wake-ups |
+| **unavailable** | not readable here, always with the reason | PSys "reads 0: the platform did not enable it"; anything in a virtual machine; the NVIDIA GPU's power without a driver |
+
+Nothing is ever summed across a whole and its parts. Cores and graphics
+are **parts** of the package. They are shown beside it and never added
+to it. Battery and package come from different meters, so "rest of the
+platform" is an estimate and is labelled as one.
+
+## Where the numbers come from
+
+All of it is read through `SYS_HWINFO` (`src/abi/hwinfo.h`, "the power
+kit"). The kernel side is `src/drivers/power/`.
+
+### Measured
+
+- **The battery** (`HWINFO_ENERGY.battery`, `power_model.c`). The
+  firmware's `_BST` gives a rate (mW) and the remaining capacity (mWh).
+  The battery service reads it every 30 s while discharging. The kit keeps
+  two independent measures of the energy drawn, both counted only over
+  stretches where two readings in a row were discharging:
+  - the **rate, integrated** with trapezoids between readings
+    (`integrated_uwh` / `integrated_ms`);
+  - the **fuel gauge's drop** (`capacity_drop_mwh` / `capacity_ms`). This
+    is coarse: whole mWh, and some gauges step in tens of mWh.
+
+  A rate of 0 while discharging is treated as "not updated" (K381's stale
+  samples), not as 0 W. Values over 500 W or 10 kWh are the firmware's
+  nonsense and are treated as unknown. A gap of over 10 minutes is not
+  bridged.
+
+  **Accuracy.** This is the only meter that covers the whole system:
+  screen, Wi-Fi, disks, dGPU, fans and voltage-regulator losses. The
+  Legion's embedded controller averages the rate itself, over a few
+  seconds. With 30 s readings, short spikes are smoothed away. Averages
+  over a minute or more are good to a few per cent. `power report` reads
+  every 5 s.
+- **RAPL** (`HWINFO_ENERGY.domains[]`; Intel SDM vol. 3B 15.10). These are
+  the processor's own energy counters, MSRs 0x611 (package), 0x639 (cores),
+  0x641 (graphics), 0x619 (DRAM) and 0x64D (platform/PSys), in units of
+  1/2^ESU J (MSR 0x606: 61 µJ on the Legion). The 32-bit registers wrap
+  in about 44 minutes at 100 W. The kernel keeps 64-bit totals and reads
+  them every second, on the kernel watchdog's existing wake-up, so no wrap
+  is missed (`HWINFO_EDOM_GAP` would say if one could have been).
+  **Accuracy:** Intel models the energy rather than measuring it with a
+  shunt. It is close for the package; the parts are approximate. DRAM is
+  often absent on laptops. PSys needs the board and firmware to enable it,
+  and reads 0 otherwise; the kit says so and never shows "0 W".
+  Programs that are not root get the energies in 1/16 J steps, refreshed
+  at most twice a second. This is the same rule as `HWINFO_CPU`
+  (Platypus, CVE-2020-8694).
+- **Package C-state residency** (`cpu.pc2` .. `cpu.pc10`) and **per-core
+  C-states** (HWINFO_CPU). These say how much of the time the whole
+  processor slept, and how deeply. Deep package states (PC8-PC10) are
+  where a laptop's idle power is won.
+- **The package C-state limit** (MSR 0xE2, `HWINFO_ENERGY.cst_limit`).
+  Bits 3:0 cap the deepest package state. Bit 15 (CFG Lock) means no OS
+  can change it before a reset. The kit decodes it for Skylake and later
+  client models (SDM vol. 4, table 2-39) and shows the raw value for
+  others. A cap at PC2/PC3 keeps the package out of its deep idle states,
+  whatever Kovalen does. This is the first thing to check when idle power
+  is high.
+
+### Estimated
+
+- **Rest of the platform** = battery − package, from the two meters over
+  the same interval. It covers the screen, Wi-Fi, disks, the NVIDIA GPU,
+  fans, memory not counted by RAPL, and regulator losses. The two meters
+  sample at different moments, so a single reading can be off by a watt.
+  Use averages over a minute.
+- **Energy per program and per resource group** (`HWINFO_APP_ENERGY`). Once
+  a second, the package energy RAPL counted since the last round is
+  shared out by CPU time. Each program gets energy × (its CPU time in the
+  round) / (all processors' busy time in the round). The kernel's threads
+  get the busy time no program had. Programs that ended during the round
+  leave their share "unattributed". The rounds conserve energy: programs
+  + kernel + unattributed = the package's energy (a KTEST checks this).
+
+  What the estimate leaves out:
+  - the package's idle power is charged to whoever ran;
+  - an interrupt counts for the program it interrupted;
+  - clock speed is not weighed;
+  - the screen, Wi-Fi, disks and the rest of the platform are not in it
+    at all.
+
+  Treat it as a ranking, not a bill. Each program's share is also added
+  to its **resource group** (`rgroup.energy_uj`, `rgroup_get_stats`).
+  That counter is what docs/AI.md FR-13's **energy budgets** will be built
+  on: a group's energy is counted the way its CPU time and disk bytes
+  already are.
+
+### Activity only
+
+- **Wake-ups.** Every wake-up costs power: the processor leaves its idle
+  state, and the package often leaves its deep one. The kit counts:
+  - **interrupts** per source (`HWINFO_INTERRUPTS`);
+  - each processor's **local timer** interrupts;
+  - **IPIs** by kind (`HWINFO_WAKEUPS.cpus[]`): reschedule (pauses use the
+    same vector) and TLB shootdown. Kovalen has no "call a function" IPI;
+  - every **thread's wake-ups**, and those of them caused by its own timer
+    (`HWINFO_WAKEUPS.threads[]`; `wakeups` and `timer_wakeups` in
+    `struct thread`, counted in `make_ready_where` under the wait lock).
+
+  Interrupts and thread wake-ups overlap, because an interrupt often wakes
+  a thread. The top list is a guide to who wakes the machine, not a
+  partition of the wake-ups. Kernel threads' counts are coarse (multiples
+  of 16) for anyone but root, as their CPU times are in SYS_STATS. Other
+  accounts' threads are only summed.
+- **Device activity** (`HWINFO_ENERGY.activity[]`;
+  `src/drivers/power/power_activity.h`). Each driver adds one line where
+  the work completes:
+  - NVMe and AHCI: commands and bytes;
+  - xHCI: transfers and bytes (bulk storage and HID reports);
+  - iwl: Wi-Fi frames sent and received;
+  - the sound mixer: its 5 ms passes while sound plays.
+
+  Each line is one relaxed atomic add into the processor's own cache line.
+  `drivers.power` measures its cost.
+- **Device power states** (`HWINFO_DEVICE_POWER`). These are read from
+  configuration space:
+  - each PCI function's **D-state** (PMCSR) and PME bits;
+  - for PCI Express functions, the link's **ASPM** (L0s/L1 supported in
+    LNKCAP, enabled in LNKCTL), clock power management, and speed and
+    width.
+
+  A link that supports ASPM but has it off draws more at idle.
+
+  With the boot option `dgpu=off`, every NVIDIA function is left alone:
+  its configuration space is not read, and the row says why. The hook is
+  in `power_devices.c` (`dgpu_left_alone`); when the platform part of G6
+  lands, it asks that code instead of the boot option.
+- **The display, Wi-Fi and sound** (`HWINFO_ENERGY`):
+  - the backlight's way (the Intel PWM, ACPI, or software), the last level
+    set, and for the Intel PWM the live duty, frequency and panel power;
+  - Wi-Fi power save, as the driver chose it;
+  - the number of open sound streams.
+
+## What the code already shows
+
+These come from reading the code while building the kit. Each is to be
+confirmed by measuring on the Legion:
+
+- **Wi-Fi never saves power.** `iwl_mvm.c` sends DEVICE_POWER with CAM
+  (constantly awake mode), and the kit shows "power save: off". The AX201
+  in power-save mode sleeps between beacons; in CAM its receiver stays on.
+- **Wi-Fi sends data at a fixed 12 Mb/s** (`op_tx`). The radio is on air
+  longer for every frame than at a negotiated rate.
+- **The sound thread wakes 10 times a second even when nothing plays**
+  (IDLE_WAKE_MS 100, to watch the headphone jack), and 200 times a
+  second while sound plays (5 ms periods, polled LPIB).
+- **The kernel watchdog wakes once a second.** The kit uses that wake-up
+  rather than adding one of its own.
+
+## Where to see it
+
+- **System Monitor → Power** (Ctrl+4). Its cards:
+  - **Where the power goes**: the battery, the package with its parts
+    beside it, DRAM, PSys, the rest of the platform as an estimate, the
+    energy drawn on battery since boot, the battery's sampling (readings,
+    period, age), and the package C-state limit;
+  - **CPU energy and idle states**: every `cpu.power.*`, `cpu.idle.*` and
+    `cpu.pc*` sensor with its average since the monitor started;
+  - **Wake-ups**: the busiest sources per second;
+  - **Energy per program**: the estimate, now and since each program
+    started;
+  - **Devices**: D-states, links with ASPM off, and the dGPU's row.
+
+  The monitor's text report (Save report) has the same rows.
+- **`power report [seconds] [file]`** in the terminal (the kernel shell).
+  It records `seconds` (default 60, at most 600) into a text file, by
+  default `power-report-<uptime>.txt` in the current folder. The file has
+  one CSV row a second (battery rate and the reading's age, the RAPL
+  domains in mW, activity), then sections for:
+  - the summary;
+  - package C-state residency;
+  - the top wake-up sources per second;
+  - every PCI function's power state;
+  - energy per program.
+
+  The same summary is printed to the terminal. Ctrl+C ends a run early,
+  and what was recorded is still written.
+
+  **Cost:** the recorder wakes once a second and reads the meters (a few
+  MSRs, no IPI). It interrupts every processor only at the start and the
+  end (C-state counters). It asks for a battery reading every 5 s instead
+  of every 30 s (one AML method through the embedded controller). The
+  recorder itself shows up in the wake-up list, as the shell thread, at
+  about 1/s.
+
+## Measuring on the Legion
+
+Repeat each measurement at least twice. A run is only comparable with
+another run made the same way.
+
+1. **Prepare.**
+   - Unplug the charger. Let the machine reach 90-50 % charge: near full,
+     the battery reports little, and near empty the voltage sags.
+   - Close every program but the terminal.
+   - Wait 2 minutes after login, so start-up work is over.
+   - Keep Wi-Fi in one state for the whole session (connected and idle,
+     or off), and note which.
+2. **Idle, backlight 100 %.** Set the brightness slider to 100 %. Run
+   `power report 60 idle-bl100.txt` and touch nothing for the minute.
+3. **Backlight 50 %**, then **at the floor** (the slider's lowest, 5 %).
+   Run `power report 60 idle-bl50.txt` and `power report 60
+   idle-blfloor.txt`. The difference in system power between the three is
+   the panel's backlight. The package should not change.
+4. **dGPU off.** Boot with `dgpu=off` once that option lands. Run the
+   same three runs again. The difference in the rest of the platform is
+   the NVIDIA GPU's idle draw.
+5. **Wi-Fi off** (Settings → Network, or `wifi off`). Run once at
+   backlight 50 %.
+6. **A video.** Play the same clip in the video player for 60 s, at
+   backlight 50 %.
+
+For each run, read off:
+- system W (the battery);
+- package W and its parts;
+- the rest of the platform;
+- package C-state residency, and the PC limit from MSR 0xE2;
+- the top wake-up sources;
+- links with ASPM off.
+
+Send the report files to the developer. They are plain text.
+
+### The Windows comparison
+
+Compare idle with idle at the same brightness, on battery, on the same
+charge range:
+- Windows: battery saver off, "Best power efficiency" or balanced, no
+  programs open, 2 minutes after login.
+- Measure with `powercfg /batteryreport` (rates over time) or a tool that
+  reads the battery's discharge rate, averaged over the same 60 s.
+- If the Windows tool reads RAPL (HWiNFO's "CPU Package Power", Intel's
+  Power Gadget), compare package with package too.
+- Compare battery with battery and package with package. Never compare
+  Windows' battery figure with Kovalen's package figure.
+
+The interesting differences are:
+- **package power** (C-state residency explains most of it);
+- **the rest of the platform** (Wi-Fi power save, the dGPU, ASPM, the
+  panel);
+- **wake-ups per second.**
+
+## Not covered yet (and why)
+
+These are debt rows proposed for PLAN.md. Each is shown as "unavailable"
+with its reason where the page has a row for it.
+
+- **NVMe power state and idle residency.** The current power state needs
+  an admin Get Features (FID 0x02) in the NVMe driver. APST is the G6
+  ACPI/power part's work, and the state should be read where APST is set
+  up.
+- **D-state transition counts and residency.** Kovalen puts no device
+  into D3 at run time yet, so there are no transitions to count. They
+  come with runtime power management.
+- **PCIe L1 substates (L1.1/L1.2)** live in extended configuration space
+  (above 256 bytes). The kernel reaches only the legacy 0xCF8 window here.
+- **The NVIDIA GPU's power, clocks and load** need a driver. Without one,
+  its D-state is all there is.
+- **Bluetooth.** There is no Bluetooth driver, so the controller is
+  neither managed nor reported. On the Legion it sits on the AX201's USB
+  function.
+- **Fan speeds.** The Legion's embedded controller has no documented RPM
+  register, and Kovalen never drives the fans (K105).
+- **USB device suspend.** USB devices are never suspended, so there is no
+  state to show. The controller's D-state is in the device table.
+- **Audio codec power state.** The HDA codec's power state (D0-D3 per
+  node) is not read. The kit shows the open streams and the mixer's
+  passes.
+- **A resource group's energy for programs.** The counter is in the
+  kernel (`rgroup_get_stats`). `PROCESS_RGROUP_STATS` is part of the
+  frozen app interface v1, and a new field needs a v2 layout or a new
+  operation.
+
+## The code
+
+| File | What |
+|---|---|
+| `src/drivers/power/power_model.c` | the arithmetic, pure: RAPL wraps, the battery integrator, shares, MSR 0xE2, the configuration space decoder (host-tested: `make host-tests`; fuzzed: `fuzz-storage-power`) |
+| `src/drivers/power/power_meter.c` | the meters, the estimate's rounds, HWINFO_ENERGY, _WAKEUPS, _APP_ENERGY |
+| `src/drivers/power/power_devices.c` | HWINFO_DEVICE_POWER |
+| `src/drivers/power/power_activity.h` | the drivers' one-line counters |
+| `src/drivers/power/power_test.c` | KTESTs (`make test-one KTEST=power_`) |
+| `src/drivers/power/power_bench.c` | `drivers.power` (docs/BENCHMARKS.md) |
+| `src/proc/process.c` | `process_energy_round`, the per-program lists |
+| `src/shell/power_report.c` | `power report` |
+| `user/programs/sysmon/view_power.c`, `sample.c` (`build_power_kit`) | the Power page |
