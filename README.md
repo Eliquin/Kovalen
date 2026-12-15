@@ -358,7 +358,21 @@ support every PC - only enough to understand all of it.
   is over. The boot menu's *DMA isolation off* entry (`iommu=off`) leaves
   the IOMMU untouched (on a development stick: a release kernel ignores
   `iommu=off`, `iommu=lax` and `intremap=off` and says so in the log). The IOMMU also **remaps interrupts**: a device's
-  interrupt message must name an entry made for that device
+  interrupt message must name an entry made for that device. It **fails
+  closed**: a device that makes more than 32 refused accesses in a second
+  is quarantined (its DMA stopped for the boot, its driver told), a unit
+  that stops answering stops its devices' DMA instead of letting them
+  through untranslated, and a device whose bus mastering is off at boot
+  starts blocked
+- **`dgpu=off`** (off by default until checked on the Legion): the NVIDIA
+  GPU's functions are kept from every driver, put in D3hot, and the
+  firmware's power resources of its PCI Express root port (`_PR3`)
+  switched off - D3cold, as Windows and Linux leave an unused dGPU
+- **A hardware watchdog for hangs nothing else sees:** an HPET comparator
+  sends the boot CPU an NMI every second, which checks that every CPU
+  ticks, the watchdog thread runs and the boot is not hung; a release
+  kernel resets a machine that stops for a minute (`nmiwd=off` leaves the
+  HPET alone). The chipset's TCO watchdog is only looked at, and logged
 - **Interrupts by message** (MSI/MSI-X) for the NVMe disk (one vector per
   queue), USB, sound and the wired network: each device proves its first
   interrupt or keeps polling as before. Boot options `intremap=off`
@@ -969,6 +983,9 @@ Read the files in the order the computer runs them:
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
 | 175d | `src/drivers/acpi/thermal.h`, `thermal.c`, `thermal_test.c`, `user/programs/sysmon/view_thermal.c`, `view_power.c`, `view_firmware.c` | **Reading the firmware's thermometers:** ACPI thermal zones and Intel's INT3403 sensors, tenths of a kelvin, refusing a value that is no temperature, backing off a method that fails, and answering programs from a kept copy so no system call ever runs the firmware's code |
 | 175e | `src/arch/x86_64/cpu_power.c`, `cpu_power_msr.asm`, `cpu_idle.c`, `src/drivers/acpi/cstate.c`, `src/sched/sched.c` (`idle_loop`) | **Using less power:** MWAIT hints and C-states, telling the firmware with `_OSC`/`_PDC` and reading `_CST`, why deep states need ARAT, a menu governor from the next timer event and recent sleeps; Speed Shift's capabilities and request, EPP and EPB; writing model-specific registers through one allowlist that checks CPUID, masks reserved bits and survives a #GP |
+| 175f | `src/drivers/acpi/ec.c` (the circuit breaker), `acpi_os.c` (AML KEPT OFF THE KERNEL'S MEMORY), `aml.c` (GPE storms), `thermal.c` (CRITICAL AND HOT), `src/drivers/rtc.c` (WAKING UP LESS), `src/drivers/platform_bench.c` | **Firmware that misbehaves (G6):** an embedded controller that hangs costs three timeouts, not one per access; AML that may not write the kernel's RAM; a GPE storm switched off and on again with backoff; a thermal zone at its critical point shuts the machine down cleanly; a clock chip read with a deadline under a spinlock, and a thread that sleeps to the second boundary instead of polling it |
+| 175g | `src/drivers/iommu/iommu.c` (FAIL SAFE, quarantine), `src/drivers/pci.c` (DEVICES KEPT OUT, SIZING A BAR), `src/drivers/acpi/dgpu.h`, `dgpu.c`, `dgpu_test.c` | **Failing closed, and switching hardware off:** a device that faults too often and a unit that stops answering both lose their DMA rather than the isolation; a device the kernel must never touch again; a GPU powered down through PCI power states and the firmware's power resources |
+| 175h | `src/drivers/sensors/hpet_nmi.h`, `hpet_nmi.c`, `tco.h`, `tco.c`, `hpet_nmi_test.c` | **A watchdog the kernel can't stop:** an HPET comparator's message delivered as an NMI, re-armed from its own handler with no lock and no clock read that could deadlock; through an interrupt remapping entry when remapping is on; a reset only on a release kernel; the chipset's TCO watchdog read, never written |
 
 ## Run it in VMware Workstation (Windows)
 

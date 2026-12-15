@@ -89,6 +89,7 @@ static void scope(struct table *t, uint8_t type, uint8_t bus, const uint8_t *pat
     size_t at = t->length;
     t->bytes[at] = type;
     t->bytes[at + 1] = (uint8_t)(6 + 2 * pairs);
+    t->bytes[at + 4] = type == DMAR_SCOPE_HPET ? 3 : 0;    /* enumeration id */
     t->bytes[at + 5] = bus;
     memcpy(t->bytes + at + 6, path, 2 * pairs);
     t->length += 6 + 2 * pairs;
@@ -137,7 +138,12 @@ KTEST(dmar_reads_a_laptop_like_table)
     KCHECK_EQ(info.units[0].scope_count, 1);
     KCHECK_EQ(info.units[0].scopes[0].path[0].device, 2);
     KCHECK(info.units[1].include_all);
-    KCHECK_EQ(info.units[1].scope_count, 0);    /* IOAPIC and HPET: skipped */
+    KCHECK_EQ(info.units[1].scope_count, 0);    /* IOAPIC and HPET: not PCI scopes */
+    /* The HPET's source id for its remapping entry (K371): 00:1e.6. */
+    KCHECK(!info.units[0].has_hpet);
+    KCHECK(info.units[1].has_hpet);
+    KCHECK_EQ(info.units[1].hpet_id, 3);
+    KCHECK_EQ(info.units[1].hpet_source, 0x1e << 3 | 6);
     KCHECK_EQ(info.rmrr_count, 2);
     KCHECK_EQ(info.rmrrs[0].base, 0x7c000000);
     KCHECK_EQ(info.rmrrs[0].limit, 0x7c01ffff);
@@ -772,6 +778,14 @@ KTEST(iommu_remapping_entries_and_messages_are_encoded_bit_by_bit)
     uint16_t h;
     KCHECK(!iommu_ir_handle_of(0xFEE01000ull, &h));
     KCHECK(!iommu_ir_handle_of(0xFED00010ull, &h));
+}
+
+/* K371: the HPET's NMI through a remapping entry - delivery mode NMI
+ * (100b in bits 7:5), no vector, the destination as for any entry. */
+KTEST(iommu_remapping_entry_for_an_nmi)
+{
+    KCHECK_EQ(iommu_irte_low_nmi(3, false), 0x0000030000000081ull);
+    KCHECK_EQ(iommu_irte_low_nmi(0x12345, true), 0x0001234500000081ull);
 }
 
 KTEST(iommu_remapping_table_allocator_never_gives_entry_0)

@@ -489,19 +489,24 @@ bool watchdog_nmi(uint64_t rip)
     /* Which CPU are we? By the local APIC, not GS: an NMI can come at
      * any instruction, even between the two halves of a swapgs. */
     uint32_t id = lapic_id();
+    bool asked = false;
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
         struct cpu *c = cpu_at(i);
         if (c == NULL || c->apic_id != id)
             continue;
         struct cpu_watch *w = &watch[i];
-        if (!__atomic_exchange_n(&w->nmi_asked, false, __ATOMIC_ACQ_REL))
-            break;                      /* not the buddy's question */
-        w->nmi_rip = rip;
-        __atomic_store_n(&w->nmi_answered, true, __ATOMIC_RELEASE);
-        return true;
+        if (__atomic_exchange_n(&w->nmi_asked, false, __ATOMIC_ACQ_REL)) {
+            w->nmi_rip = rip;
+            __atomic_store_n(&w->nmi_answered, true, __ATOMIC_RELEASE);
+            asked = true;
+        }
+        break;
     }
-    /* The HPET's NMI (K371)? Its handler says whether it was. */
-    return hpet_nmi_handle(rip);
+    /* The HPET's NMI (K371) too - always asked: two NMIs that come
+     * together are delivered as one, and the HPET's comparator is
+     * re-armed only by its handler. */
+    bool hpet = hpet_nmi_handle(rip);
+    return asked || hpet;
 }
 
 uint64_t watchdog_cpu_beats(uint32_t index)

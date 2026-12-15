@@ -148,9 +148,10 @@ static void rearm(uint32_t now)
 
 static uint64_t ticks_to_ms(uint64_t ticks)
 {
-    /* fs per tick: at most 1e8; ticks below 2^40 in any boot's lifetime
-     * of interest - 2^40 x 1e8 overflows, so in two steps. */
-    return ticks / 1000000 * period_fs / 1000000000 +
+    /* ms = ticks x fs-per-tick / 1e12. fs per tick is at most 1e8, and
+     * ticks x 1e8 overflows 64 bits after 2^37 ticks (a few hours at the
+     * slowest HPET): so in two parts, millions of ticks and the rest. */
+    return ticks / 1000000 * period_fs / 1000000 +
            (ticks % 1000000) * period_fs / 1000000000000ull;
 }
 
