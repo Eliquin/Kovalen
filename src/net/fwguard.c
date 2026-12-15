@@ -407,7 +407,7 @@ static void kick_if(bool queued)
 
 bool fwguard_refuses(uint32_t source)
 {
-    if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0)
+    if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0 || source == 0)
         return false;
     uint64_t now = now_ms();
     uint64_t flags = spin_lock_irqsave(&guard_lock);
@@ -428,8 +428,10 @@ bool fwguard_refuses(uint32_t source)
 /* A probe or a new packet from `source` (lock taken here). */
 static bool inbound(uint32_t source, uint16_t port, int bucket, bool open)
 {
-    if ((source >> 24) == 127)
-        return false;                           /* loopback: never (callers too) */
+    /* Loopback: never (callers don't ask either). 0.0.0.0 never gets
+     * here (ip.c drops it as a martian), and 0 marks a free way. */
+    if ((source >> 24) == 127 || source == 0)
+        return false;
     uint64_t now = now_ms();
     bool queued = false, drop = false;
     uint64_t flags = spin_lock_irqsave(&guard_lock);
@@ -512,7 +514,7 @@ void fwguard_flush_audit(void)
 
 bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
 {
-    if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0)
+    if (address == 0 || __atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0)
         return false;
     uint64_t now = now_ms();
     uint64_t flags = spin_lock_irqsave(&guard_lock);
