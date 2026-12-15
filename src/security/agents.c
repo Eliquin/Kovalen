@@ -601,21 +601,54 @@ static void kill_one(struct process *p, void *arg)
 
 /*
  * REVOCATION's second half (the top): close what the agent's programs
- * hold that its grants no longer cover - files by where they are (the
- * folder grants), sockets by where they lead (the network grants and
- * root's rules for it). Each closing is a record.
+ * hold that a grant just taken back covered and the grants left don't -
+ * files by where they are (the folder grants), sockets by where they
+ * lead (the network grants and root's rules for it). A handle the taken
+ * grant never covered - a file the person handed the agent, its output
+ * redirected to a file - stays: that was the person's choice, not the
+ * grant's. Each closing is a record.
  */
 struct close_pass {
     uint32_t id;
     char     name[AGENT_NAME_MAX];
     size_t   closed;
+    size_t   count;                         /* the grants taken back */
+    struct kgrant taken[AGENT_GRANTS_MAX];
 };
+
+/* Did a grant taken back cover the file (fs, serial, relative)? */
+static bool taken_file(const struct close_pass *pass, const struct filesystem *fs,
+                       uint64_t serial, const char *relative)
+{
+    for (size_t i = 0; i < pass->count; i++) {
+        const struct kgrant *k = &pass->taken[i];
+        if (k->g.kind == AGENT_GRANT_FOLDER && k->fs == fs && k->serial == serial &&
+            within(relative, k->relative, k->ignore_case))
+            return true;
+    }
+    return false;
+}
+
+/* Did a network grant taken back cover this socket (unconnected: any)? */
+static bool taken_net(const struct close_pass *pass, uint8_t protocol, uint32_t peer,
+                      uint16_t port, bool connected)
+{
+    for (size_t i = 0; i < pass->count; i++) {
+        const struct kgrant *k = &pass->taken[i];
+        if (k->g.kind == AGENT_GRANT_NET &&
+            (!connected || agent_grant_net_fits(&k->g, protocol, peer, port)))
+            return true;
+    }
+    return false;
+}
 
 static bool socket_covered(const struct close_pass *pass, struct sock *s, bool any_network)
 {
     uint32_t remote = __atomic_load_n(&s->remote_address, __ATOMIC_RELAXED);
     uint16_t port = __atomic_load_n(&s->remote_port, __ATOMIC_RELAXED);
     uint8_t protocol = s->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
+    if (!taken_net(pass, protocol, remote, port, remote != 0))
+        return true;                    /* not the taken grant's doing */
     if (remote == 0)
         return any_network;             /* unconnected: each send is checked */
     return net_granted(pass->id, protocol, remote, port, false) ||
@@ -649,7 +682,7 @@ static void close_in(struct process *p, void *arg)
              * volume gone or mounted over) is closed: fail closed. */
             if (vfs_file_place(f, relative, &serial) < 0) {
                 keep = false;
-            } else {
+            } else if (taken_file(pass, f->fs, serial, relative)) {
                 flags = spin_lock_irqsave(&agents_lock);
                 a = lookup_locked(pass->id);
                 keep = a != NULL && file_covered_locked(a, f->fs, serial, relative, write, now);
@@ -673,13 +706,15 @@ static void close_in(struct process *p, void *arg)
     }
 }
 
-static size_t close_uncovered(uint32_t id)
+/* `pass` holds the grants taken back (pass->count of them). */
+static size_t close_uncovered(uint32_t id, struct close_pass *pass)
 {
-    struct close_pass pass = { .id = id, .closed = 0 };
-    if (!agent_name_of(id, pass.name))
+    pass->id = id;
+    pass->closed = 0;
+    if (pass->count == 0 || !agent_name_of(id, pass->name))
         return 0;
-    for_each_program(id, close_in, &pass);
-    return pass.closed;
+    for_each_program(id, close_in, pass);
+    return pass->closed;
 }
 
 /* --------------------------------------------------------- the registry -- */
@@ -934,6 +969,9 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
     uint64_t up;
     int64_t when = clock_now(&up);
     char text[AGENT_GRANT_TEXT_MAX] = "", name[AGENT_NAME_MAX] = "";
+    struct close_pass *pass = kzalloc(sizeof *pass);
+    if (pass == NULL)
+        return -ENOMEM;
     mutex_lock(&control_mutex);
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
@@ -942,6 +980,7 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
         if (a->grants[i].g.id != grant_id)
             continue;
         agent_grant_format(&a->grants[i].g, text, sizeof text);
+        pass->taken[pass->count++] = a->grants[i];
         drop_grant_locked(a, i);
         strlcpy(name, a->name, sizeof name);
         record_locked(a, AGENT_RECORD_REVOKED, AGENT_RIGHT_CONTROL, 0, grant_id, current_pid(),
@@ -951,8 +990,9 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
     }
     spin_unlock_irqrestore(&agents_lock, flags);
     /* From here on no check finds it; now what is still open. */
-    size_t closed = err == 0 ? close_uncovered(id) : 0;
+    size_t closed = err == 0 ? close_uncovered(id, pass) : 0;
     mutex_unlock(&control_mutex);
+    kfree(pass);
     if (err == 0)
         security_event(SECURITY_EVENT_AGENT, by, current_pid(), name,
                        "grant #%u taken back (%lu open closed): %s", grant_id,
@@ -1097,11 +1137,19 @@ static void end_grants(uint64_t now)
 {
     uint64_t up;
     int64_t when = clock_now(&up);
+    struct close_pass *pass = kzalloc(sizeof *pass);
+    if (pass == NULL) {
+        /* They allow nothing already (the checks compare the time); the
+         * closing waits for the next round. */
+        klog_warn("Agents: no memory to end timed grants now; trying again");
+        return;
+    }
     mutex_lock(&control_mutex);
     for (int i = 0; i < AGENTS_MAX; i++) {
         uint32_t id = 0;
         size_t ended = 0;
         char name[AGENT_NAME_MAX] = "";
+        pass->count = 0;
         uint64_t flags = spin_lock_irqsave(&agents_lock);
         struct agent *a = slots[i];
         if (a != NULL && !a->removed && a->timed > 0) {
@@ -1115,6 +1163,7 @@ static void end_grants(uint64_t now)
                 agent_grant_format(&k->g, text, sizeof text);
                 record_locked(a, AGENT_RECORD_EXPIRED, AGENT_RIGHT_CONTROL, 0, k->g.id, 0, 0,
                               text, "its time ended", when, up);
+                pass->taken[pass->count++] = *k;
                 drop_grant_locked(a, j);
                 ended++;
             }
@@ -1123,13 +1172,14 @@ static void end_grants(uint64_t now)
         }
         spin_unlock_irqrestore(&agents_lock, flags);
         if (ended > 0) {
-            size_t closed = close_uncovered(id);
+            size_t closed = close_uncovered(id, pass);
             security_event(SECURITY_EVENT_AGENT, UID_ROOT, 0, name,
                            "%lu timed grant(s) ended (%lu open closed)", (unsigned long)ended,
                            (unsigned long)closed);
         }
     }
     mutex_unlock(&control_mutex);
+    kfree(pass);
     security_service_kick();
 }
 
