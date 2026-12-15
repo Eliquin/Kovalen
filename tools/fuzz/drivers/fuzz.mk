@@ -29,7 +29,7 @@ FUZZ_DRV_SRC     := tools/fuzz/drivers
 FUZZ_DRV_TARGETS := iwl_fw iwl_rx mouse scancode screen hda_codec
 
 FUZZ_DRV_SRCS_iwl_fw    := drivers/net/iwl/iwl_fw.c lib/format.c
-FUZZ_DRV_SRCS_iwl_rx    := drivers/net/iwl/iwl_trans.c drivers/net/iwl/iwl_mvm.c \
+FUZZ_DRV_SRCS_iwl_rx    := drivers/net/iwl/iwl_trans.c drivers/net/iwl/iwl_mvm.c drivers/power/power_activity.c \
                            drivers/net/iwl/iwl_fw.c lib/format.c
 FUZZ_DRV_SRCS_mouse     := drivers/mouse_parser.c
 FUZZ_DRV_SRCS_scancode  := input/scancode.c

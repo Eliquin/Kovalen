@@ -34,7 +34,11 @@ static inline void power_activity(unsigned kind, uint64_t amount)
 {
     if (kind >= HWINFO_ACT_KINDS)
         return;
+#ifdef KOVALEN_HOST_FUZZ
+    uint32_t cpu = 0;           /* the host fuzzers: no kernel per-CPU block (%gs) */
+#else
     uint32_t cpu = this_cpu_index();
+#endif
     if (cpu >= MAX_CPUS)
         cpu = 0;
     __atomic_fetch_add(&power_activity_slots[cpu].count[kind], amount, __ATOMIC_RELAXED);
