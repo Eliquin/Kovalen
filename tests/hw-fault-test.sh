@@ -14,10 +14,11 @@
 #                  and the boot reaches the login screen.
 #   2. dying       a SATA disk (FAT32, the security store) that fails every
 #                  read and write after its first cache flush. The block
-#                  cache gives up, says so loudly and makes the disk
-#                  read-only; root then chooses a new password at the login
-#                  screen, and that change must be REFUSED as not saved -
-#                  never reported as done while the disk lost it.
+#                  cache keeps what it couldn't write (quarantined, G5),
+#                  says so loudly and makes the disk read-only; root then
+#                  chooses a new password at the login screen, and that
+#                  change must be REFUSED as not saved - never reported as
+#                  done while the disk can't take it.
 #   3. unplugged   a USB stick is pulled out (unmounted cleanly), the USB
 #                  keyboard is pulled and plugged back (found again), the
 #                  network cable is pulled and plugged back (address given
@@ -138,7 +139,7 @@ report unreadable
 fat_disk "$W/dying.img" DYING
 cat > "$W/dying.steps" <<'EOF'
 expect mounted at /disk
-expect writes keep failing - data was lost
+expect writes keep failing - the disk is read-only now
 expect screen lent to 'login'
 sleep 4
 type root
@@ -153,7 +154,7 @@ run dying "$W/dying.steps" -nic none \
     -drive "$(broken "$W/dying.img" "$W/dying.conf" d0)" \
     -device ahci,id=ahci -device ide-hd,drive=d0,bus=ahci.0
 if [ -z "$VERDICT" ] && grep -q "password: root: password changed" <<<"$TEXT"; then
-    VERDICT="FAIL: the password change was reported as saved on a disk that lost it"
+    VERDICT="FAIL: the password change was reported as saved on a disk that refused it"
 fi
 report dying
 
