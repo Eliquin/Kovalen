@@ -26,6 +26,8 @@
 #include "lib/string.h"
 #include "lib/kprintf.h"
 #include "lib/bits.h"
+#include "fs/vfs.h"
+#include "shell/power_report.h"
 
 #define UNKNOWN HWINFO_POWER_UNKNOWN
 
@@ -463,4 +465,42 @@ out:
     kfree(a);
     kfree(e0);
     kfree(e1);
+}
+
+/* ------------------------------------------------------ power report -- */
+
+/* `power report 2 FILE`: two rows, every section, what QEMU lacks said
+ * as unavailable; refused arguments refused. */
+KTEST(power_report_records_into_a_file)
+{
+    static const char *const path = "/tmp/power-report-ktest.txt";
+    vfs_unlink(path);
+    power_report("2 /tmp/power-report-ktest.txt");
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(path, 256 * 1024, &data, &size), 0);
+    if (data == NULL)
+        return;
+    char *text = kmalloc(size + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        memcpy(text, data, size);
+        text[size] = '\0';
+        KCHECK(strstr(text, "t_s,battery_mw,battery_age_s,package_mw") != NULL);
+        KCHECK(strstr(text, "\n1.") != NULL && strstr(text, "\n2.") != NULL);      /* two rows */
+        KCHECK(strstr(text, "# Summary over") != NULL);
+        KCHECK(strstr(text, "package_cstate_limit,") != NULL);
+        KCHECK(strstr(text, "# Top wake-up sources") != NULL);
+        KCHECK(strstr(text, "# PCI functions") != NULL);
+        KCHECK(strstr(text, "# Energy per program") != NULL);
+        KCHECK(strstr(text, "rest_of_platform_mw,unavailable") != NULL);    /* no battery */
+        kfree(text);
+    }
+    kfree(data);
+    vfs_unlink(path);
+    /* Refused: 0 s, too long, junk after the file name. Nothing written. */
+    power_report("0");
+    power_report("601");
+    power_report("2 a b");
+    KCHECK(vfs_read_whole(path, 1024, &data, &size) < 0);
 }
