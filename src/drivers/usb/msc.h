@@ -31,4 +31,15 @@ struct msc_transport {
  */
 void msc_run(const struct msc_transport *t);
 
+/* REQUEST SENSE's reply (`got` bytes of it) in either format, fixed
+ * (0x70/0x71) or descriptor (0x72/0x73): the sense key (0-15) and *asc,
+ * or -1 if it is too short or neither. Pure: for the tests and fuzzers. */
+int msc_parse_sense(const uint8_t *sense, uint32_t got, uint8_t *asc);
+
+/* For the kernel tests (msc_test.c): flush a disk reached through `t`
+ * the way block_sync does (SYNCHRONIZE CACHE, msc.c). *no_cache_sync:
+ * in, whether the bridge was known not to have the command; out, whether
+ * it is now. Returns what the driver's flush returns. */
+int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync);
+
 #endif

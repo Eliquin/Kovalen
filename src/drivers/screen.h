@@ -119,7 +119,8 @@ struct sb_cell;
 uint64_t screen_scrollback_count(void);
 const struct sb_cell *screen_scrollback_line(uint64_t back);
 /* For a panic: the live screen, and no scrollback from now on (nothing
- * more is recorded, the history is never read again). */
+ * more is recorded, the history is never read again); an update the
+ * panic interrupted is ended, so everything printed shows at once. */
 void   screen_scrollback_stop(void);
 
 /*
@@ -140,5 +141,9 @@ uint32_t *screen_framebuffer_row(uint64_t y);
 
 uint64_t screen_width(void);
 uint64_t screen_height(void);
+
+#ifdef KOVALEN_HOST_FUZZ
+void screen_fuzz_forget(void);      /* tools/fuzz/drivers: a fresh screen */
+#endif
 
 #endif

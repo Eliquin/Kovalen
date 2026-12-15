@@ -115,8 +115,11 @@ static uint32_t positive_rate(uint32_t rate)
 {
     if (!known(rate))
         return UNKNOWN;
+    /* Unsigned arithmetic: negating 0x80000000 as an int32_t overflows
+     * (undefined behaviour, G6); 0u - rate is the same magnitude for
+     * every other value, and 0x80000000 for that one. */
     if (rate & 0x80000000u)
-        return (uint32_t)(-(int32_t)rate);
+        return 0u - rate;
     return rate;
 }
 

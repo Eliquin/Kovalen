@@ -124,6 +124,12 @@ struct thread {
      * time up to here (ns of the clock): the tick charges a member that
      * never leaves its CPU, the switch charges the rest. Its own CPU only. */
     uint64_t           rgroup_charged_ns;
+    /* Wake-ups (the power kit, docs/POWER.md): times it was made ready
+     * after a wait, and of them those its time-out or sleep ended
+     * (sched.c, make_ready_where; under the wait lock, read without). A
+     * program's ended threads are added to their process (process.c). */
+    uint64_t           wakeups;
+    uint64_t           timer_wakeups;
     /* READY: the CPU whose run queue holds it. RUNNING: the CPU it runs
      * on. BLOCKED, DEAD: the CPU it last ran on (whose timer list holds
      * its deadline). -1 before it was first queued. */
@@ -372,6 +378,21 @@ struct kernel_thread_info {
 /* Copy up to `max` of them (in the order they were made); returns how
  * many were copied. *total (may be NULL) gets how many there are. */
 size_t thread_kernel_snapshot(struct kernel_thread_info *out, size_t max, size_t *total);
+
+/* The kernel's own threads' wake-ups (the power kit, HWINFO_WAKEUPS):
+ * the same threads as thread_kernel_snapshot. Copies up to `max`;
+ * returns how many; *total (may be NULL) how many there are. */
+struct kernel_thread_wakeups {
+    uint64_t id;
+    char     name[THREAD_NAME_MAX];
+    uint64_t wakeups, timer_wakeups;
+};
+size_t thread_kernel_wakeups(struct kernel_thread_wakeups *out, size_t max, size_t *total);
+
+/* The busy time of every scheduling CPU together (ns, its idle thread's
+ * time left out), as sched_get_stats counts it - for the power kit's
+ * per-program estimate. */
+uint64_t sched_busy_ns(void);
 
 /* The threads that wait right now, for the kernel watchdog
  * (drivers/sensors/watchdog.c): which wait, of which kind. Cheap enough

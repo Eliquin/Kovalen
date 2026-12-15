@@ -5,7 +5,7 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,crypt,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,crypt,hid,usb,elf,acpi,line_edit,smbios,power,nvme,ahci}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32, FAT16, FAT12
@@ -1721,6 +1721,103 @@ def crypt_seeds(out):
             write(out, "seed-" + name + "-open", bytes([seed[0] | 32]) + seed[1:])
 
 
+def power_seeds(out):
+    """The power kit's model (fuzz_power.c): a PCI Express endpoint's
+    configuration space with PM and PCIe capabilities, a battery
+    discharging for a few minutes, a RAPL register that wraps, numbers."""
+    os.makedirs(out, exist_ok=True)
+    cfg = bytearray(256)
+    struct.pack_into("<I", cfg, 0, 0x15B78086)            # vendor, device
+    struct.pack_into("<I", cfg, 4, (1 << 20) | 0x6)        # capability list
+    cfg[0x34] = 0x40
+    struct.pack_into("<I", cfg, 0x40, 0x01 | (0x50 << 8) | ((1 << 9) << 16))
+    struct.pack_into("<I", cfg, 0x44, 0x0)                 # D0
+    struct.pack_into("<I", cfg, 0x50, 0x10 | (0x00 << 8) | (4 << 20))   # root port
+    struct.pack_into("<I", cfg, 0x5C, 0x3 | (4 << 4) | (3 << 10) | (1 << 18) | (1 << 20))
+    struct.pack_into("<I", cfg, 0x60, 0x2 | ((0x3 | (4 << 4) | (1 << 13)) << 16))
+    write(out, "seed-config", bytes([0]) + bytes(cfg))
+    loop = bytearray(cfg)
+    loop[0x51] = 0x40                                       # PCIe -> PM -> PCIe ...
+    write(out, "seed-config-loop", bytes([0]) + bytes(loop))
+    bat = b""
+    left = 60000
+    for i in range(12):
+        rate = 9000 + (i * 1700) % 7000
+        left -= rate * 5 // 3600
+        bat += bytes([1 | 2]) + struct.pack("<II", rate, left) + (5000 // 7).to_bytes(3, "little")
+    bat += bytes([1]) + struct.pack("<II", 30000, left) + (5000 // 7).to_bytes(3, "little")
+    write(out, "seed-battery", bytes([1]) + bat)
+    rapl = b""
+    raw = 0xFFFF0000
+    for i in range(16):
+        raw = (raw + 0x3000) & 0xFFFFFFFF
+        rapl += struct.pack("<IH", raw, 1000)
+    write(out, "seed-rapl", bytes([2]) + rapl)
+    write(out, "seed-numbers", bytes([3]) + struct.pack("<QQQ", 1000000, 250, 1000) + bytes([14]))
+
+
+# ------------------------------------------------ NVMe and SATA identify --
+
+def nvme_seeds(out):
+    """fuzz_nvme.c: u8 selector (0 controller, 1 namespace, 2 SMART),
+    u32 max latency (us), then the page."""
+    ctrl = bytearray(4096)
+    struct.pack_into("<HH", ctrl, 0, 0x144D, 0x144D)
+    ctrl[4:24] = b"S4EWNX0R123456      "
+    ctrl[24:64] = b"Samsung SSD 980 1TB".ljust(40)
+    ctrl[64:72] = b"1B4QFXO7"
+    ctrl[77] = 9                                   # MDTS
+    ctrl[263] = 4                                  # NPSS: five states
+    ctrl[265] = 1                                  # APSTA
+    struct.pack_into("<HH", ctrl, 266, 357, 358)   # WCTEMP, CCTEMP
+    states = [(800, 0, 0, 0), (630, 0, 0, 0), (520, 0, 0, 0),
+              (7, 3, 1200, 1200), (5, 3, 2000, 8000)]
+    for i, (power, flags, entry, exit_) in enumerate(states):
+        struct.pack_into("<HxBII", ctrl, 2048 + 32 * i, power, flags, entry, exit_)
+    limit = struct.pack("<I", 100000)
+    write(out, "seed-controller", bytes([0]) + limit + bytes(ctrl))
+    plain = bytearray(ctrl)
+    plain[263] = 0
+    plain[265] = 0
+    write(out, "seed-controller-no-apst", bytes([3]) + limit + bytes(plain))
+    ns = bytearray(4096)
+    struct.pack_into("<QQQ", ns, 0, 1953525168, 1953525168, 1953525168)
+    ns[25] = 1                                     # NLBAF: two formats
+    ns[26] = 0
+    struct.pack_into("<I", ns, 128, 9 << 16)
+    struct.pack_into("<I", ns, 132, 12 << 16 | 1 << 24)
+    write(out, "seed-namespace", bytes([1]) + limit + bytes(ns))
+    ns4k = bytearray(ns)
+    ns4k[26] = 1
+    write(out, "seed-namespace-4k", bytes([4]) + limit + bytes(ns4k))
+    smart = bytearray(512)
+    smart[0] = 0
+    struct.pack_into("<HBBB", smart, 1, 310, 100, 10, 3)
+    for i, value in enumerate((123456, 654321, 1000, 2000, 50, 300, 4000, 12, 0, 7)):
+        struct.pack_into("<QQ", smart, 32 + 16 * i, value, 0)
+    write(out, "seed-smart", bytes([2]) + limit + bytes(smart))
+
+
+def ahci_seeds(out):
+    """fuzz_ahci.c: the 512 bytes of IDENTIFY DEVICE (256 words)."""
+    def swapped(text, words):
+        raw = text.ljust(words * 2)[:words * 2]
+        return b"".join(bytes([raw[i + 1], raw[i]]) for i in range(0, len(raw), 2))
+    ident = bytearray(512)
+    ident[20:40] = swapped(b"WD-WCC4N1234567", 10)
+    ident[54:94] = swapped(b"WDC WD10EZEX-08WN4A0", 20)
+    struct.pack_into("<H", ident, 83 * 2, 1 << 10 | 1 << 14)
+    struct.pack_into("<Q", ident, 100 * 2, 1953525168)
+    struct.pack_into("<H", ident, 106 * 2, 0x4000 | 1 << 13)
+    write(out, "seed-disk", bytes(ident))
+    big = bytearray(ident)
+    struct.pack_into("<H", big, 106 * 2, 0x4000 | 1 << 12)
+    write(out, "seed-4k-sectors", bytes(big))
+    huge = bytearray(ident)
+    struct.pack_into("<Q", huge, 100 * 2, (1 << 64) - 1)
+    write(out, "seed-huge", bytes(huge))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
@@ -1738,6 +1835,9 @@ def main():
     acpi_seeds(os.path.join(out, "acpi"))
     line_edit_seeds(os.path.join(out, "line_edit"))
     smbios_seeds(os.path.join(out, "smbios"))
+    power_seeds(os.path.join(out, "power"))
+    nvme_seeds(os.path.join(out, "nvme"))
+    ahci_seeds(os.path.join(out, "ahci"))
     return 0
 
 

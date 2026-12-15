@@ -761,6 +761,10 @@ static const struct {
 } option_meanings[] = {
     { "usbdisk=rw",      "writing to USB disks" },
     { "nvme=rw",         "writing to NVMe disks" },
+    { "sata=rw",         "writing to SATA disks" },
+    { "nvme.apst=off",   "the NVMe SSD kept out of its idle power states" },
+    { "dgpu=off",        "the NVIDIA graphics card powered off" },
+    { "nmiwd=off",       "no HPET NMI watchdog" },
     { "console",         "console only (no desktop)" },
     { "rescue",          "the rescue console" },
     { "initk=off",       "no services (rescue console)" },

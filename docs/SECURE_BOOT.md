@@ -364,7 +364,7 @@ boot options that weaken a protection (PLAN.md K155): `iommu=off`,
 gives one line, `Boot: '<option>' ignored - a release build takes no boot
 option that weakens security`, and none is shown to initk or the System
 Monitor as in effect. A development kernel takes them all. The disk
-gates `nvme=rw` and `usbdisk=rw` work the same on both builds.
+gates `nvme=rw`, `sata=rw` and `usbdisk=rw` work the same on both builds.
 
 What it can't do: without Secure Boot, someone with the stick can
 replace the kernel itself, and a changed kernel can do anything. The

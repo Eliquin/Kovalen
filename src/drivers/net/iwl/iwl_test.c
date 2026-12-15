@@ -785,3 +785,247 @@ KTEST(iwl_scan_while_connected_returns_to_the_channel)
     KCHECK_EQ(le32_get(c + 8 + 16), 0);             /* LMAC 1: none (no CDB) */
     KCHECK_EQ(le32_get(c + 8 + 28), 6);             /* priority still where it was */
 }
+
+/* ------------------------------- what the firmware writes is not trusted -- */
+
+/* One packet into an RX buffer at `at` (64-byte aligned): the length word,
+ * command, group, sequence, then `payload` zero bytes. Returns the next. */
+static size_t put_packet(uint8_t *buf, size_t at, uint8_t group, uint8_t cmd, uint16_t seq,
+                         size_t payload)
+{
+    memset(buf + at, 0, 8 + payload);
+    le32_put(buf + at, (uint32_t)(4 + payload));
+    buf[at + 4] = cmd;
+    buf[at + 5] = group;
+    le16_put(buf + at + 6, seq);
+    return at + ((8 + payload + 63) & ~(size_t)63);
+}
+
+static struct iwl *fault_setup(uint8_t *regs)
+{
+    struct iwl *d = kzalloc(sizeof *d);
+    if (d == NULL)
+        return NULL;
+    memset(regs, 0, FAKE_SIZE);
+    d->regs = regs;
+    d->regs_size = FAKE_SIZE;
+    d->test = true;
+    d->hw.priv = d;
+    d->hw.ops = &iwl_wifi_ops;
+    d->alive = true;
+    return d;
+}
+
+/*
+ * The command queue's read pointer moves only for an answer naming a slot
+ * in flight - between read and write, across the wrap at 256 too. An
+ * answer for any other slot (one already answered, one never sent) is a
+ * firmware error: the device is marked for the restart, the pointer
+ * stays, and nothing more of that buffer is believed.
+ */
+KTEST(iwl_command_answers_only_free_slots_in_flight)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    static uint8_t buf[IWL_RX_BUFFER_SIZE];
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK_EQ(iwl_txq_alloc(d, &d->cmdq, IWL_CMD_SLOTS, "test command queue"), 0);
+    d->cmdq.id = IWL_CMD_QUEUE;
+
+    /* In flight: [read, write), wrapping. */
+    d->cmdq.read = 5;
+    d->cmdq.write = 8;
+    KCHECK(!iwl_txq_in_flight(&d->cmdq, 4));
+    KCHECK(iwl_txq_in_flight(&d->cmdq, 5));
+    KCHECK(iwl_txq_in_flight(&d->cmdq, 7));
+    KCHECK(!iwl_txq_in_flight(&d->cmdq, 8));
+    d->cmdq.read = 254;
+    d->cmdq.write = 2;
+    KCHECK(iwl_txq_in_flight(&d->cmdq, 255));
+    KCHECK(iwl_txq_in_flight(&d->cmdq, 0));
+    KCHECK(!iwl_txq_in_flight(&d->cmdq, 2));
+    KCHECK(!iwl_txq_in_flight(&d->cmdq, 253));
+
+    /* An answer for slot 0 (in flight across the wrap): read moves to 1. */
+    memset(buf, 0, sizeof buf);
+    put_packet(buf, 0, 0, 0x88, (uint16_t)(IWL_CMD_QUEUE << 8 | 0), 8);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK_EQ(d->cmdq.read, 1u);
+    KCHECK(!d->dead && !d->fw_error);
+
+    /* Slot 0 again: already answered. A firmware error; read stays, and
+     * the good-looking answer after it in the same buffer is not taken. */
+    memset(buf, 0, sizeof buf);
+    size_t at = put_packet(buf, 0, 0, 0x88, (uint16_t)(IWL_CMD_QUEUE << 8 | 0), 8);
+    put_packet(buf, at, 0, 0x88, (uint16_t)(IWL_CMD_QUEUE << 8 | 1), 8);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->cmdq.read, 1u);
+    KCHECK_EQ(iwl_send_cmd(d, 0, 0x88, 0, NULL, 0, true, 10), -EIO);   /* refused at once */
+
+    /* A slot never sent (past write) is the same. */
+    d->dead = d->fw_error = false;
+    memset(buf, 0, sizeof buf);
+    put_packet(buf, 0, 0, 0x88, (uint16_t)(IWL_CMD_QUEUE << 8 | 40), 8);
+    iwl_rx_buffer(d, buf, sizeof buf);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->cmdq.read, 1u);
+
+    /* The next poll restarts the device (here: the start fails, the
+     * registers being RAM, and everything is given back). */
+    iwl_wifi_ops.poll(&d->hw);
+    KCHECK(!d->fw_error);
+    KCHECK_EQ(d->restarts.count, 1u);
+    KCHECK_EQ(d->dma_pages, 0);
+    kfree(d);
+    kfree(regs);
+}
+
+/* Give buffer ids out of the used list: `count` descriptors, then the
+ * status index the card would write. */
+static void card_returns(struct iwl *d, const uint16_t *ids, unsigned count)
+{
+    uint32_t *used = d->rx_used.virt;
+    volatile uint16_t *status = d->rx_status.virt;
+    unsigned at = *status & (IWL_RX_BUFFERS - 1);
+    for (unsigned i = 0; i < count; i++)
+        used[(at + i) & (IWL_RX_BUFFERS - 1)] = ids[i];
+    *status = (uint16_t)((at + count) & 0xFFF);
+}
+
+static bool rx_setup(struct iwl *d)
+{
+    if (!iwl_dma_alloc(d, &d->rx_free, IWL_RX_BUFFERS * 8, "test RX free") ||
+        !iwl_dma_alloc(d, &d->rx_used, IWL_RX_BUFFERS * 4, "test RX used") ||
+        !iwl_dma_alloc(d, &d->rx_status, 16, "test RX status") ||
+        !iwl_dma_alloc(d, &d->rx_buffers, (size_t)IWL_RX_BUFFERS * IWL_RX_BUFFER_SIZE,
+                       "test RX buffers"))
+        return false;
+    memset(d->rx_buffers.virt, 0, (size_t)IWL_RX_BUFFERS * IWL_RX_BUFFER_SIZE);
+    iwl_rx_init_state(d);
+    return true;
+}
+
+/*
+ * The card owns the buffers it was told of (the free index, in steps of
+ * 8) until a used descriptor gives one back. A buffer it does not own -
+ * returned twice before the driver handed it back, one never given (the
+ * last 8 never are), id 0 or past the last - is a firmware error, and the
+ * buffer is not read.
+ */
+KTEST(iwl_rx_buffers_the_card_does_not_own_are_a_firmware_error)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    KCHECK(rx_setup(d));
+    KCHECK_EQ(le32_get(regs + RFH_Q0_FRBDCB_WIDX_TRG), IWL_RX_BUFFERS - 8);
+
+    /* Buffers 1..8 come back: each is read and listed again; the card is
+     * told (and owns them again) once 8 are listed. */
+    uint16_t first[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    card_returns(d, first, 1);
+    iwl_rx_poll(d);
+    KCHECK(!d->dead);
+    /* Buffer 1 is listed but not announced: back again now is a fault. */
+    card_returns(d, first, 1);
+    iwl_rx_poll(d);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(d->rx_read, 1u);                      /* the bad one was not taken */
+
+    /* Fresh state: the normal cycle, 8 at a time, wrapping many times. */
+    d->dead = d->fw_error = false;
+    iwl_trans_free(d);
+    KCHECK(rx_setup(d));
+    unsigned card_at = 0;               /* the card takes free descriptors in order */
+    for (unsigned round = 0; round < 3 * IWL_RX_BUFFERS / 8; round++) {
+        uint16_t ids[8];
+        for (unsigned i = 0; i < 8; i++)
+            ids[i] = d->rx_free_id[card_at++ & (IWL_RX_BUFFERS - 1)];
+        card_returns(d, ids, 8);
+        iwl_rx_poll(d);
+        if (d->dead)
+            break;
+    }
+    KCHECK(!d->dead);
+
+    /* Never given (the last 8 ids are never listed), id 0, past the end. */
+    static const uint16_t bad[3] = { IWL_RX_BUFFERS, 0, IWL_RX_BUFFERS + 1 };
+    for (unsigned i = 0; i < 3; i++) {
+        iwl_trans_free(d);
+        d->dead = d->fw_error = false;
+        KCHECK(rx_setup(d));
+        card_returns(d, &bad[i], 1);
+        iwl_rx_poll(d);
+        KCHECK(d->dead && d->fw_error);
+        KCHECK_EQ(d->rx_read, 0u);
+    }
+    iwl_trans_free(d);
+    KCHECK_EQ(d->dma_pages, 0);
+    kfree(d);
+    kfree(regs);
+}
+
+/* EAPOL frames go first (TX_FLAG_HIGH_PRI) whatever the header length:
+ * 24 bytes, 26 with QoS (what WPA2 on a QoS network sends), 30 with four
+ * addresses. */
+KTEST(iwl_eapol_found_after_any_header)
+{
+    static const uint8_t snap[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E };
+    uint8_t f[64];
+    for (int kind = 0; kind < 3; kind++) {
+        memset(f, 0, sizeof f);
+        f[0] = WLAN_FC_TYPE_DATA | (kind == 1 ? WLAN_SUBTYPE_QOS : 0);
+        f[1] = kind == 2 ? (WLAN_FC1_TO_DS | WLAN_FC1_FROM_DS) : WLAN_FC1_TO_DS;
+        size_t hdr = kind == 0 ? 24 : kind == 1 ? 26 : 30;
+        KCHECK_EQ(wlan_header_length(f), hdr);
+        memcpy(f + hdr, snap, sizeof snap);
+        KCHECK(iwl_frame_is_eapol(f, hdr + 8 + 4));
+        KCHECK(iwl_frame_is_eapol(f, hdr + 8));
+        KCHECK(!iwl_frame_is_eapol(f, hdr + 7));        /* cut short */
+        f[hdr + 7] = 0x00;                              /* 0x8800: not EAPOL */
+        KCHECK(!iwl_frame_is_eapol(f, hdr + 12));
+        f[hdr + 6] = 0x08;                              /* IPv4 */
+        KCHECK(!iwl_frame_is_eapol(f, hdr + 12));
+    }
+    KCHECK(!iwl_frame_is_eapol(f, 10));
+}
+
+/* The interrupt mask is armed only when messages proved themselves and
+ * the firmware runs; a cause already waiting kicks the thread at once. */
+KTEST(iwl_interrupt_mask_armed_only_when_proven_and_running)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = regs != NULL ? fault_setup(regs) : NULL;
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        kfree(regs);
+        return;
+    }
+    iwl_irq_rearm(d);                                   /* no MSI: polled */
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
+    d->irq = true;
+    iwl_irq_rearm(d);                                   /* not proven yet */
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
+    d->irq_proven = true;
+    d->dead = true;
+    iwl_irq_rearm(d);                                   /* a firmware error */
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), 0u);
+    d->dead = false;
+    iwl_irq_rearm(d);
+    KCHECK_EQ(le32_get(regs + CSR_INT_MASK), (uint32_t)IWL_INT_WANTED);
+    /* The poll's first step reads CSR_INT; errors are left for the log. */
+    le32_put(regs + CSR_INT, CSR_INT_FH_RX | CSR_INT_SW_ERR);
+    KCHECK_EQ(iwl_irq_ack(d), CSR_INT_FH_RX | CSR_INT_SW_ERR);
+    KCHECK_EQ(le32_get(regs + CSR_INT), CSR_INT_FH_RX);    /* what was acknowledged */
+    kfree(d);
+    kfree(regs);
+}

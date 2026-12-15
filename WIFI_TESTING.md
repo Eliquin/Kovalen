@@ -176,5 +176,13 @@ what you did and what you saw.
 - 802.11n/ac/ax rates: data goes at a fixed 802.11a/g rate (12 Mbit/s).
   It works, but slowly. Encryption is done by the processor, not the card.
 - Power saving: the radio stays fully on.
-- Interrupts (PLAN.md K111): the driver doesn't use the card's interrupts. It polls the
-  card every 2-50 ms, more often while busy.
+- Interrupts (PLAN.md K111, written December 2026, not yet seen on the Legion): the
+  driver asks for one message interrupt (MSI) and keeps it only if the firmware's
+  ALIVE arrives through it at start-up; `wifi log` then says "iwl: interrupts by MSI"
+  (or why the card is polled, as before: every 2-50 ms). With interrupts the wifi
+  thread wakes when the card has something, plus a safety poll every 100 ms (20 ms
+  while joining). Once a minute `wifi log` has a line "wifi thread: N wake-ups in
+  60 s (X a second), driver interrupts on/off": connected and idle, X was 200
+  polled; with interrupts it should be about 10 plus the card's interrupts (its
+  beacons). Worth checking on the Legion: that line, a download (no stalls, no
+  "firmware error" lines), and a suspend-free hour connected.

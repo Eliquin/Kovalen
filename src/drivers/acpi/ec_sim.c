@@ -22,6 +22,7 @@ static struct {
     uint8_t out;
     uint8_t pending_query;
     bool    attached;
+    bool    stalled;            /* ec_sim_stall: IBF stuck on, nothing taken */
 } sim = { .lock = SPINLOCK_INIT("ec sim") };
 
 static uint8_t sim_read(void *context, uint16_t port)
@@ -30,7 +31,8 @@ static uint8_t sim_read(void *context, uint16_t port)
     uint64_t flags = spin_lock_irqsave(&sim.lock);
     uint8_t value;
     if (port == 0x66) {
-        value = sim.status;
+        /* A stalled EC: busy forever (IBF), as a hung controller is. */
+        value = sim.stalled ? (uint8_t)(sim.status | 0x02) : sim.status;
     } else {
         value = sim.out;
         sim.status &= (uint8_t)~0x01;
@@ -43,6 +45,10 @@ static void sim_write(void *context, uint16_t port, uint8_t value)
 {
     (void)context;
     uint64_t flags = spin_lock_irqsave(&sim.lock);
+    if (sim.stalled) {
+        spin_unlock_irqrestore(&sim.lock, flags);
+        return;                         /* a hung EC takes nothing */
+    }
     if (port == 0x66) {
         if (value == 0x80) {
             sim.state = READ_ADDRESS;
@@ -102,6 +108,7 @@ int ec_sim_attach(void)
     sim.status = 0;
     sim.state = IDLE;
     sim.pending_query = 0;
+    sim.stalled = false;
     sim.ram[EC_SIM_BSTS] = 1;
     sim.ram[EC_SIM_LIDS] = 1;
     spin_unlock_irqrestore(&sim.lock, flags);
@@ -128,6 +135,14 @@ void ec_sim_detach(void)
         return;
     acpi_ec_test_detach();
     sim.attached = false;
+}
+
+void ec_sim_stall(bool stalled)
+{
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    sim.stalled = stalled;
+    sim.state = IDLE;
+    spin_unlock_irqrestore(&sim.lock, flags);
 }
 
 bool ec_sim_attached(void)

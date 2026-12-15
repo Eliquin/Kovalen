@@ -89,6 +89,7 @@ static void scope(struct table *t, uint8_t type, uint8_t bus, const uint8_t *pat
     size_t at = t->length;
     t->bytes[at] = type;
     t->bytes[at + 1] = (uint8_t)(6 + 2 * pairs);
+    t->bytes[at + 4] = type == DMAR_SCOPE_HPET ? 3 : 0;    /* enumeration id */
     t->bytes[at + 5] = bus;
     memcpy(t->bytes + at + 6, path, 2 * pairs);
     t->length += 6 + 2 * pairs;
@@ -137,7 +138,12 @@ KTEST(dmar_reads_a_laptop_like_table)
     KCHECK_EQ(info.units[0].scope_count, 1);
     KCHECK_EQ(info.units[0].scopes[0].path[0].device, 2);
     KCHECK(info.units[1].include_all);
-    KCHECK_EQ(info.units[1].scope_count, 0);    /* IOAPIC and HPET: skipped */
+    KCHECK_EQ(info.units[1].scope_count, 0);    /* IOAPIC and HPET: not PCI scopes */
+    /* The HPET's source id for its remapping entry (K371): 00:1e.6. */
+    KCHECK(!info.units[0].has_hpet);
+    KCHECK(info.units[1].has_hpet);
+    KCHECK_EQ(info.units[1].hpet_id, 3);
+    KCHECK_EQ(info.units[1].hpet_source, 0x1e << 3 | 6);
     KCHECK_EQ(info.rmrr_count, 2);
     KCHECK_EQ(info.rmrrs[0].base, 0x7c000000);
     KCHECK_EQ(info.rmrrs[0].limit, 0x7c01ffff);
@@ -345,11 +351,15 @@ KTEST(iommu_page_tables_map_check_and_unmap)
     KCHECK(!iommu_pt_lookup(&pt, iova - PAGE_SIZE, &found, &access));
     KCHECK(!iommu_pt_lookup(&pt, iova + 4 * PAGE_SIZE, &found, &access));
 
-    /* The same mapping again is fine; a different one in the way is not,
-     * and changes nothing (all or nothing). */
-    KCHECK_EQ(iommu_pt_map(&pt, iova, phys, 4, IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12), 0);
+    /* The same mapping again is refused (G6: one owner per leaf, or the
+     * first unmap would take it from the other); a different one in the
+     * way too; either changes nothing (all or nothing). */
+    KCHECK_EQ(iommu_pt_map(&pt, iova, phys, 4, IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12),
+              -EEXIST);
     KCHECK_EQ(iommu_pt_map(&pt, iova + 3 * PAGE_SIZE, 0x9990000, 2, IOMMU_ACCESS_READ, 12),
               -EBUSY);
+    KCHECK_EQ(iommu_pt_map(&pt, iova + 3 * PAGE_SIZE, phys + 3 * PAGE_SIZE, 2,
+                           IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12), -EEXIST);
     KCHECK(!iommu_pt_lookup(&pt, iova + 4 * PAGE_SIZE, &found, &access));
     KCHECK_EQ(pt.mapped_pages, 4);
 
@@ -526,6 +536,10 @@ static uint64_t faults_now(void)
     return s.faults - s.interrupt_faults;
 }
 
+/* Faults these tests made on purpose (another may run first, or this one
+ * again with ktest.repeat). */
+static uint64_t faults_by_tests;
+
 KTEST(iommu_stops_a_device_writing_outside_its_memory)
 {
     const struct pci_device *edu = NULL;
@@ -537,10 +551,15 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     if (edu == NULL || !iommu_active())
         return;                         /* the plain run: nothing to stop it with */
     /* Nothing went wrong so far: no driver's DMA was refused while the
-     * machine booted and the earlier tests ran. */
-    KCHECK_EQ(faults_now(), 0);
-    /* edu has no driver: the boot blocked it. */
-    KCHECK_EQ(iommu_device_state(edu), IOMMU_DEVICE_BLOCKED);
+     * machine booted and the earlier tests ran (but for the faults the
+     * quarantine test provoked on purpose, if it ran first). */
+    KCHECK_EQ(faults_now(), faults_by_tests);
+    /* edu has no driver: the boot blocked it - or, when this test runs
+     * again (ktest.repeat), the first run gave it its own, now empty,
+     * domain. */
+    enum iommu_device_state state = iommu_device_state(edu);
+    KCHECK(state == IOMMU_DEVICE_BLOCKED ||
+           (faults_by_tests != 0 && state == IOMMU_DEVICE_PRIVATE));
     KCHECK(edu->bars[0].address != 0 && !edu->bars[0].is_io);
     volatile uint8_t *regs = vmm_map_physical(edu->bars[0].address, PAGE_SIZE,
                                               VMM_WRITE | VMM_UNCACHED);
@@ -622,7 +641,112 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     KCHECK(fault_is(edu, before, victim));
 
     dma_free_coherent(buffer, PAGE_SIZE);
+    faults_by_tests = faults_now();               /* ours, on purpose (a repeat) */
     pci_write16(edu, 0x04, command | 0x0400);     /* as it was, INTx kept off (K66) */
+    vmm_unmap_physical((void *)regs, PAGE_SIZE);
+    pmm_free_page(victim);
+}
+
+/* ---- stopped devices: quarantine and a failed unit (G6) ---------------------------- */
+
+static uint32_t stop_calls;
+static enum iommu_stop_reason stop_why;
+
+static void stop_hook(const struct pci_device *dev, enum iommu_stop_reason why, void *context)
+{
+    (void)dev;
+    (void)context;
+    stop_calls++;
+    stop_why = why;
+}
+
+/* After a stop: no bus mastering, and none to be had; nothing reaches
+ * memory any more, not even a fault; no new mapping. */
+static void stopped_checks(struct ktest_context *ktest_ctx, const struct pci_device *edu,
+                           volatile uint8_t *regs, phys_addr_t victim)
+{
+    KCHECK(iommu_device_stopped(edu));
+    KCHECK_EQ(iommu_device_state(edu), IOMMU_DEVICE_BLOCKED);
+    KCHECK(!pci_bus_master(edu));
+    KCHECK(pci_dma_forbidden(edu));
+    pci_enable(edu, true);                      /* a driver trying again */
+    KCHECK(!pci_bus_master(edu));
+    uint64_t before = faults_now();
+    KCHECK(edu_copy(regs, victim, 64, true));
+    KCHECK(all_bytes(phys_to_virt(victim), PAGE_SIZE, 0xA5));
+    KCHECK_EQ(faults_now(), before);            /* it did not even try */
+    dma_addr_t address;
+    void *p = dma_alloc_coherent(edu, PAGE_SIZE, 0, &address);
+    KCHECK(p == NULL);
+    if (p != NULL)
+        dma_free_coherent(p, PAGE_SIZE);
+}
+
+static void quarantine_checks(struct ktest_context *ktest_ctx, const struct pci_device *edu,
+                              volatile uint8_t *regs, phys_addr_t victim)
+{
+    KCHECK_EQ(iommu_on_stop(edu, stop_hook, NULL), 0);
+    pci_enable(edu, true);
+    KCHECK(pci_bus_master(edu));
+    /* A device writing where it may not, again and again: above the
+     * limit (3 here) within a second, it is quarantined. */
+    for (int i = 0; i < 6 && !iommu_device_stopped(edu); i++) {
+        KCHECK(edu_copy(regs, victim, 64, true));
+        iommu_poll_faults();
+    }
+    KCHECK(all_bytes(phys_to_virt(victim), PAGE_SIZE, 0xA5));
+    KCHECK_EQ(stop_calls, 1);
+    KCHECK_EQ(stop_why, IOMMU_STOP_QUARANTINE);
+    stopped_checks(ktest_ctx, edu, regs, victim);
+    struct iommu_stats stats;
+    iommu_get_stats(&stats);
+    KCHECK(stats.devices_stopped >= 1);
+    /* Lifted (only tests can): it works again inside its own memory. */
+    KCHECK_EQ(iommu_test_release(edu), 0);
+    KCHECK(!iommu_device_stopped(edu));
+    pci_enable(edu, true);
+    KCHECK(pci_bus_master(edu));
+
+    /* Its unit failing stops it the same way (fail closed: translation
+     * is not switched off), and its driver hears why. */
+    KCHECK_EQ(iommu_test_fail_closed(edu), 0);
+    KCHECK_EQ(stop_calls, 2);
+    KCHECK_EQ(stop_why, IOMMU_STOP_UNIT_FAILED);
+    stopped_checks(ktest_ctx, edu, regs, victim);
+    KCHECK(iommu_active());
+}
+
+KTEST(iommu_quarantines_a_device_that_keeps_faulting)
+{
+    const struct pci_device *edu = NULL;
+    for (size_t i = 0; i < pci_device_count() && edu == NULL; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->vendor_id == EDU_VENDOR && d->device_id == EDU_DEVICE)
+            edu = d;
+    }
+    if (edu == NULL || !iommu_active())
+        return;
+    volatile uint8_t *regs = vmm_map_physical(edu->bars[0].address, PAGE_SIZE,
+                                              VMM_WRITE | VMM_UNCACHED);
+    phys_addr_t victim = pmm_alloc_page();
+    KCHECK(regs != NULL && victim != PHYS_NULL);
+    if (regs == NULL || victim == PHYS_NULL) {
+        if (regs != NULL)
+            vmm_unmap_physical((void *)regs, PAGE_SIZE);
+        if (victim != PHYS_NULL)
+            pmm_free_page(victim);
+        return;
+    }
+    memset(phys_to_virt(victim), 0xA5, PAGE_SIZE);
+    uint16_t command = pci_read16(edu, 0x04);
+    stop_calls = 0;
+    uint32_t limit = iommu_test_quarantine_limit(3);
+    quarantine_checks(ktest_ctx, edu, regs, victim);
+    faults_by_tests = faults_now();
+    iommu_test_quarantine_limit(limit);
+    iommu_test_release(edu);                    /* (-EINVAL if it was not stopped) */
+    iommu_on_stop(edu, NULL, NULL);
+    pci_write16(edu, 0x04, command | 0x0400);   /* as it was, INTx kept off (K66) */
     vmm_unmap_physical((void *)regs, PAGE_SIZE);
     pmm_free_page(victim);
 }
@@ -665,6 +789,14 @@ KTEST(iommu_remapping_entries_and_messages_are_encoded_bit_by_bit)
     uint16_t h;
     KCHECK(!iommu_ir_handle_of(0xFEE01000ull, &h));
     KCHECK(!iommu_ir_handle_of(0xFED00010ull, &h));
+}
+
+/* K371: the HPET's NMI through a remapping entry - delivery mode NMI
+ * (100b in bits 7:5), no vector, the destination as for any entry. */
+KTEST(iommu_remapping_entry_for_an_nmi)
+{
+    KCHECK_EQ(iommu_irte_low_nmi(3, false), 0x0000030000000081ull);
+    KCHECK_EQ(iommu_irte_low_nmi(0x12345, true), 0x0001234500000081ull);
 }
 
 KTEST(iommu_remapping_table_allocator_never_gives_entry_0)

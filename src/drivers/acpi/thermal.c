@@ -15,6 +15,7 @@
  */
 #include "drivers/acpi/thermal.h"
 #include "drivers/acpi/aml_internal.h"
+#include "drivers/acpi/battery.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
@@ -48,7 +49,24 @@ struct sensor_dev {
     char     path[PATH_MAX_AML];        /* full, for evaluating               */
     uint32_t fails_in_row;
     uint64_t next_try;                  /* uptime: not before (0: now)        */
+    uint32_t hot_dk;                    /* a zone's _HOT; 0 none              */
+    uint32_t critical_readings;         /* good readings at or above _CRT, in a row */
 };
+
+/*
+ * CRITICAL AND HOT (ACPI 6.5 section 11.4.4 _CRT, 11.4.6 _HOT; G6).
+ * At _CRT "OSPM must perform an emergency shutdown": a zone that reads at
+ * or above its _CRT CRITICAL_READINGS times in a row (2 polls, about 2 s
+ * apart - one bad reading must not switch a laptop off) starts the clean
+ * shutdown through the power service (battery_shutdown_for, reason
+ * THERMAL: the programs are asked to save, as for a low battery). At
+ * _HOT the firmware asks for S4 (hibernation), which Kovalen does not
+ * do: the zone is flagged HOT and one warning is logged per crossing.
+ * Only readings that are temperatures count (thermal_value_ok: at most
+ * 125 C), so a _CRT above 125 C is never reached by a believed reading.
+ */
+#define CRITICAL_READINGS 2
+static bool shutdown_due;               /* read_lock: start it after the pass */
 
 static bool running;
 
@@ -194,6 +212,10 @@ static void add_sensor(ACPI_HANDLE handle, uint32_t kind, uint32_t number)
         s->critical_dk = (uint32_t)scratch.value.integer;
         s->flags |= HWINFO_THERMAL_HAS_CRT;
     }
+    if (kind == HWINFO_THERMAL_ZONE && child_exists(d->path, "_HOT") &&
+        eval_child(d->path, "_HOT", &scratch) == 0 && scratch.value.type == AML_INTEGER &&
+        scratch.value.integer > 2732 && scratch.value.integer <= 4732)
+        d->hot_dk = (uint32_t)scratch.value.integer;
     dev_count++;
 }
 
@@ -216,6 +238,38 @@ static ACPI_STATUS dptf_found(ACPI_HANDLE handle, UINT32 level, void *context, v
     if (dev_count > before)
         ++*sensors;
     return AE_OK;
+}
+
+/* A good reading of a zone against its _HOT and _CRT (read_lock held). */
+static void check_trip_points(struct sensor_dev *d, struct hwinfo_thermal_sensor *s, uint32_t v)
+{
+    if (d->hot_dk != 0) {
+        bool hot = v >= d->hot_dk;
+        if (hot && !(s->flags & HWINFO_THERMAL_HOT))
+            klog_warn("ACPI thermal: %s at %u.%u C, at or above its _HOT (%u.%u C): the "
+                      "firmware asks to hibernate, which Kovalen can't; at _CRT it shuts down",
+                      s->path, (v - 2732) / 10, (v - 2732) % 10, (d->hot_dk - 2732) / 10,
+                      (d->hot_dk - 2732) % 10);
+        else if (!hot && (s->flags & HWINFO_THERMAL_HOT))
+            klog_info("ACPI thermal: %s is below its _HOT again", s->path);
+        s->flags = hot ? s->flags | HWINFO_THERMAL_HOT : s->flags & ~HWINFO_THERMAL_HOT;
+    }
+    if (!(s->flags & HWINFO_THERMAL_HAS_CRT) || s->critical_dk == 0)
+        return;
+    if (v < s->critical_dk) {
+        if (d->critical_readings > 0)
+            klog_info("ACPI thermal: %s is below its _CRT again", s->path);
+        d->critical_readings = 0;
+        s->flags &= ~HWINFO_THERMAL_CRITICAL;
+        return;
+    }
+    s->flags |= HWINFO_THERMAL_CRITICAL;
+    if (++d->critical_readings == 1)
+        klog_warn("ACPI thermal: %s at %u.%u C, at or above its _CRT (%u.%u C): a clean "
+                  "shutdown if the next reading says so too", s->path, (v - 2732) / 10,
+                  (v - 2732) % 10, (s->critical_dk - 2732) / 10, (s->critical_dk - 2732) % 10);
+    if (d->critical_readings == CRITICAL_READINGS)
+        shutdown_due = true;
 }
 
 /* One sensor's _TMP (read_lock held). */
@@ -261,6 +315,7 @@ static void read_sensor(uint32_t i, uint64_t now, bool force)
         s->max_dk = (uint32_t)v;
     s->reads++;
     s->updated_ms = now;
+    check_trip_points(d, s, (uint32_t)v);
 }
 
 /* The device list, as `acpi devices` (it runs _STA). */
@@ -375,24 +430,40 @@ static bool bcm_usable;                 /* _BCM there and the levels read       
 static bool bcm_failed;                 /* it did not take: the caller dims     */
 static int32_t bcm_pending = -1;        /* the level to set, -1 none (atomic)   */
 
-/* The firmware's level for `percent` (state_lock held): the nearest of its
- * list, never 0 when there is a level above it - the screen stays lit. */
-static uint32_t bcm_level_for(uint32_t percent)
+uint32_t thermal_bcl_level_for(const uint16_t *levels, uint32_t count, uint32_t percent)
 {
-    uint32_t count = fw.backlight_count < HWINFO_BACKLIGHT_LEVELS_MAX ?
-                     fw.backlight_count : HWINFO_BACKLIGHT_LEVELS_MAX;
-    uint32_t best = fw.backlight_max, best_distance = 0xFFFFFFFFu;
+    if (count == 0)
+        return 0;
+    if (percent > 100)
+        percent = 100;
+    uint32_t hi = 0;
+    for (uint32_t i = 0; i < count; i++)
+        hi = levels[i] > hi ? levels[i] : hi;
+    /* ACPI says the levels are percentages (6.5 B.6.2), but firmware that
+     * lists its hardware's own steps (0-255, 0-1023...) is common: above
+     * 100, `percent` is taken as a share of the highest level instead. */
+    uint32_t target = hi > 100 ? (uint32_t)((uint64_t)percent * hi / 100) : percent;
+    uint32_t best = hi, best_distance = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t v = fw.backlight_levels[i];
-        if (v == 0 && fw.backlight_max > 0)
-            continue;
-        uint32_t distance = v > percent ? v - percent : percent - v;
+        uint32_t v = levels[i];
+        if (v == 0 && hi > 0)
+            continue;                   /* never 0 when a level above it exists */
+        uint32_t distance = v > target ? v - target : target - v;
         if (distance < best_distance) {
             best = v;
             best_distance = distance;
         }
     }
     return best;
+}
+
+/* The firmware's level for `percent` (state_lock held): the nearest of its
+ * list, never 0 when there is a level above it - the screen stays lit. */
+static uint32_t bcm_level_for(uint32_t percent)
+{
+    uint32_t count = fw.backlight_count < HWINFO_BACKLIGHT_LEVELS_MAX ?
+                     fw.backlight_count : HWINFO_BACKLIGHT_LEVELS_MAX;
+    return thermal_bcl_level_for(fw.backlight_levels, count, percent);
 }
 
 bool thermal_backlight_settable(void)
@@ -471,7 +542,16 @@ static void pass(bool force)
     if (changed)
         published.generation++;
     spin_unlock_irqrestore(&state_lock, flags);
+    bool shut_down = shutdown_due;
+    shutdown_due = false;
     mutex_unlock(&read_lock);
+    /* Outside the lock: the shutdown asks the session, which may read
+     * the temperatures (thermal_read) on its way. */
+    if (shut_down) {
+        klog_warn("ACPI thermal: a zone stayed at or above its critical temperature: "
+                  "shutting down");
+        battery_shutdown_for(HWINFO_POWER_REASON_THERMAL);
+    }
 }
 
 static int thermal_thread(void *argument)

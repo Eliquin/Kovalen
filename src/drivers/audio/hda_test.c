@@ -503,3 +503,78 @@ KTEST(audio_programs_volume_beep_and_play)
     vfs_unlink("/tmp/audio-test.wav");
     vfs_unlink("/tmp/not-a-wav.wav");
 }
+
+/* ------------------------------------------- answers matched to verbs -- */
+
+/*
+ * A verb that times out, then its answer arrives late: it must never be
+ * taken for the answer to the next verb - to another codec (the address
+ * in the RIRB entry tells them apart) or to the same one (it still owes
+ * an answer to the verb that timed out). Answers from a codec nobody
+ * asked, and unsolicited ones, are ignored.
+ */
+KTEST(hda_late_answer_after_a_verb_timeout_is_not_the_next_answer)
+{
+    struct hda_controller *c = hda_test_controller_new();
+    KCHECK(c != NULL);
+    if (c == NULL)
+        return;
+    uint32_t response = 0;
+    /* Codec 0 doesn't answer in time. */
+    uint64_t start = timer_uptime_ms();
+    KCHECK(!hda_test_ring_command(c, 0x0F0000u, &response));
+    KCHECK(timer_uptime_ms() - start < 500);
+    /* ... its answer comes late; then a verb to codec 2 and its answer. */
+    hda_test_rirb_push(c, 0x10EC0257, 0);
+    hda_test_rirb_push(c, 0x11112222, 2);
+    KCHECK(hda_test_ring_command(c, 2u << 28 | 0x0F0000u, &response));
+    KCHECK_EQ(response, 0x11112222u);
+
+    /* The same codec: verb A times out, then A's late answer and B's. */
+    KCHECK(!hda_test_ring_command(c, 0x1F0000u, &response));
+    hda_test_rirb_push(c, 0xAAAAAAAA, 0);
+    hda_test_rirb_push(c, 0xBBBBBBBB, 0);
+    KCHECK(hda_test_ring_command(c, 0x2F0000u, &response));
+    KCHECK_EQ(response, 0xBBBBBBBBu);
+
+    /* Nobody asked codec 5; an unsolicited answer; then the real one. */
+    uint64_t stray = hda_test_stray_answers(c);
+    hda_test_rirb_push(c, 0x55555555, 5);
+    hda_test_rirb_push(c, 0x66666666, 1u << 4);     /* unsolicited */
+    hda_test_rirb_push(c, 0x77777777, 0);
+    KCHECK(hda_test_ring_command(c, 0x0F0004u, &response));
+    KCHECK_EQ(response, 0x77777777u);
+    KCHECK_EQ(hda_test_stray_answers(c), stray + 1);
+
+    /* No answer at all, twice: each times out, nothing is invented. */
+    KCHECK(!hda_test_ring_command(c, 0x0F0000u, &response));
+    KCHECK(!hda_test_ring_command(c, 0x0F0000u, &response));
+    hda_test_controller_free(c);
+}
+
+/* The stream's health (hda.h): errors in its status, LPIB standing still
+ * for 50 ms while it runs - but not a look so late that standing still
+ * can't be told from a lap. */
+KTEST(hda_stream_errors_and_stalls_are_seen)
+{
+    struct hda_stream_watch w;
+    const uint64_t ms = 1000000;
+    uint64_t t = 1000 * ms;
+    hda_stream_watch_start(&w, t);
+    KCHECK_EQ(hda_stream_check(&w, 0, 0, t + 1 * ms), HDA_STREAM_OK);
+    KCHECK_EQ(hda_stream_check(&w, 0, 4096, t + 6 * ms), HDA_STREAM_OK);
+    KCHECK_EQ(hda_stream_check(&w, 0, 4096, t + 11 * ms), HDA_STREAM_OK);
+    KCHECK_EQ(hda_stream_check(&w, 0, 4096, t + 50 * ms), HDA_STREAM_OK);   /* 44 ms */
+    KCHECK_EQ(hda_stream_check(&w, 0, 4096, t + 56 * ms), HDA_STREAM_STALLED);
+    KCHECK_EQ(hda_stream_check(&w, 0, 8192, t + 60 * ms), HDA_STREAM_OK);   /* moving */
+    /* Not looked at for 600 ms: can't tell; the clock starts again. */
+    KCHECK_EQ(hda_stream_check(&w, 0, 8192, t + 660 * ms), HDA_STREAM_OK);
+    KCHECK_EQ(hda_stream_check(&w, 0, 8192, t + 700 * ms), HDA_STREAM_OK);
+    KCHECK_EQ(hda_stream_check(&w, 0, 8192, t + 710 * ms), HDA_STREAM_STALLED);
+    /* Errors win at once, whatever the position does. */
+    hda_stream_watch_start(&w, t);
+    KCHECK_EQ(hda_stream_check(&w, HDA_SD_STS_FIFOE, 64, t + ms), HDA_STREAM_FIFO_ERROR);
+    KCHECK_EQ(hda_stream_check(&w, HDA_SD_STS_DESE | HDA_SD_STS_FIFOE, 128, t + 2 * ms),
+              HDA_STREAM_DESCRIPTOR_ERROR);
+    KCHECK_EQ(hda_stream_check(&w, 0x04, 256, t + 3 * ms), HDA_STREAM_OK);   /* BCIS only */
+}

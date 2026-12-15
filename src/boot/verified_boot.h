@@ -97,7 +97,7 @@ bool verified_boot_signed_chain(const struct efi_secure_boot *sb);
  * kernel (said in the log, once per option): typed at the boot menu by
  * whoever sits at the laptop, each would turn a protection off - or be a
  * way to root - without any password. A development kernel takes them as
- * before. The gates nvme=rw and usbdisk=rw are not such options.
+ * before. The gates nvme=rw, sata=rw and usbdisk=rw are not such options.
  */
 bool boot_weakening_option(const char *word);
 

@@ -51,8 +51,9 @@ LOG="build/test-serial.log"
 # A hang guard, not a time budget: the plain pass (757 tests without KVM)
 # takes about 320 s, so 300 s cut a healthy run off (December 2026). With
 # 834 tests a quiet run takes 407 s and one beside busy builds passed 442 s,
-# so 450 s cut it off again: 700 s keeps a hang guard with room to spare.
-TIMEOUT_SECONDS="${TEST_TIMEOUT:-700}"   # TEST_TIMEOUT=900 for slow runs (TEST_SMP=4)
+# so 450 s cut it off again: 700 s kept a hang guard with room to spare.
+# After G6 (1121 tests) a full pass passed 700 s at test 1109: 900 s.
+TIMEOUT_SECONDS="${TEST_TIMEOUT:-900}"   # TEST_TIMEOUT=1200 for slow runs (TEST_SMP=4)
 HOST_DISK="build/test-disk.img"
 SCRATCH_DISK="build/test-scratch.img"
 PART_START=2048                     # sectors: the partition starts at 1 MiB
@@ -418,10 +419,14 @@ fi
 # battery, AC adapter, lid and EC for src/drivers/acpi/aml_test.c. QEMU
 # adds it to the firmware's tables, under SeaBIOS and OVMF alike.
 ACPI_TABLE_ARGS=(-acpitable file=tests/acpi/ktest-ssdt.aml)
+# The HPET's comparators may send messages (FSB delivery), as a real
+# chipset's do: the HPET NMI watchdog needs it (K371,
+# src/drivers/sensors/hpet_nmi.c). QEMU's default is off.
+HPET_ARGS=(-global hpet.msi=on)
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M "${MACHINE}" -m "${TEST_MEM:-256M}" "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
-    "${ACPI_TABLE_ARGS[@]}" \
+    "${ACPI_TABLE_ARGS[@]}" "${HPET_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \
     -display none \

@@ -283,6 +283,8 @@ build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt build/k
 # stubs' unused parameters are ACPICA's style, not our warnings.)
 ACPICA_INCLUDES := -Isrc/drivers/acpi/include -Isrc/drivers/acpica/source/include
 build/obj/drivers/acpi/%.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
+# The platform drivers' benchmarks (G6) evaluate AML through ACPICA too.
+build/obj/drivers/platform_bench.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
 build/obj/drivers/acpica/%.o: CFLAGS += $(ACPICA_INCLUDES) -Wno-unused-parameter \
     -Wno-implicit-fallthrough -Wno-sign-compare -Wno-missing-field-initializers
 
@@ -771,17 +773,25 @@ test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-gpt-s
 test: test-secure-screen
 .PHONY: test-secure-screen
 
+# The development stick with SATA disks writable: its first entry with
+# "sata=rw" (G6: SATA disks are read-only without it, like NVMe and USB
+# disks). For the end-to-end tests whose SATA disk is the system disk.
+build/limine-satarw.conf: build/limine.conf
+	@awk '{ print } !done && /^    protocol: limine$$/ { print "    cmdline: sata=rw"; done = 1 }' $< > $@
+build/kovalen-satarw.iso: build/limine-satarw.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-satarw.conf,$@)
+
 # Hardware that fails while Kovalen runs (tests/hw-fault-test.sh, boot
 # hardening item 10): unreadable disks, a disk that dies, pulled devices.
-test-hw-faults: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
-	tests/hw-fault-test.sh
+test-hw-faults: build/kovalen-satarw.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
+	ISO=build/kovalen-satarw.iso tests/hw-fault-test.sh
 test: test-hw-faults
 
 # Foundation 2's exit check (tests/service-kill-test.sh): services killed
 # from a Terminal on the desktop are started again by initk, and the
 # desktop keeps working.
-test-service-kill: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-faults)
-	tests/service-kill-test.sh
+test-service-kill: build/kovalen-satarw.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-faults)
+	ISO=build/kovalen-satarw.iso tests/service-kill-test.sh
 test: test-service-kill
 .PHONY: test-service-kill
 
@@ -808,6 +818,9 @@ test: test-battery
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk
+# ... and of what the network, sound, input and console drivers read
+# (G6); adds fuzz-check-drivers to `make test` and fuzz-drivers to `make fuzz`.
+include tools/fuzz/drivers/fuzz.mk
 # ... and of Kondensar's zip, tar, gzip and inflate readers; adds
 # fuzz-archive-quick to `make test`.
 include tools/fuzz/archive/fuzz.mk
@@ -885,6 +898,22 @@ app-interface-host-test:
 	@echo "==> host check: the frozen app interface catches breaks"
 	@tests/host/app-interface-test.sh build/host/app-interface
 host-tests: app-interface-host-test
+
+# The power kit's model (src/drivers/power/power_model.c): known answers
+# and a million random inputs through the fuzzer's checks, strict warnings
+# and the sanitizers (G6).
+build/host/power_model_test: tests/host/power_model_test.c tools/fuzz/storage/fuzz_power.c \
+                             src/drivers/power/power_model.c src/drivers/power/power_model.h \
+                             src/abi/hwinfo.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all tests/host/power_model_test.c \
+	    tools/fuzz/storage/fuzz_power.c src/drivers/power/power_model.c -o $@
+.PHONY: power-model-host-test
+power-model-host-test: build/host/power_model_test
+	@printf '==> host check: '; build/host/power_model_test
+host-tests: power-model-host-test
 
 # The font file and its reader (tests/host/font_test.c): every font the
 # same, pixel for pixel, as when the fonts were compiled into the

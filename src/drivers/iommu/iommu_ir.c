@@ -13,6 +13,13 @@ uint64_t iommu_irte_low(uint8_t vector, uint32_t apic_id, bool x2apic_mode)
     return IRTE_PRESENT | IRTE_VECTOR(vector) | destination;
 }
 
+uint64_t iommu_irte_low_nmi(uint32_t apic_id, bool x2apic_mode)
+{
+    uint64_t destination = x2apic_mode ? (uint64_t)apic_id << 32
+                                       : (uint64_t)(apic_id & 0xFF) << 40;
+    return IRTE_PRESENT | 4ull << 5 | destination;
+}
+
 uint64_t iommu_irte_high(uint16_t source_id)
 {
     return (uint64_t)source_id | IRTE_SVT_VERIFY;   /* SQ 0: all 16 bits must match */

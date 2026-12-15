@@ -4,7 +4,10 @@
  * Every table starts with the same 36-byte header (signature, length,
  * checksum...). All the bytes of a table add up to 0 (mod 256): we check
  * that before believing anything in it. Tables are in physical memory that
- * isn't ours, so each is mapped (read-only) just while we read it.
+ * isn't ours, so each is mapped (read-only) just while we read it - and
+ * only if the memory map says it is not ours (acpi_table_place_ok, G6): a
+ * root table entry that points into RAM the kernel hands out is refused
+ * before anything there is mapped or read.
  */
 #include "drivers/acpi.h"
 #include "drivers/acpi/aml.h"
@@ -69,6 +72,43 @@ static struct {
 #define FADT_RESET_VALUE     128
 #define FADT_FLAG_RESET_REG  (1u << 10) /* the reset register is valid     */
 
+static uint64_t places_refused;
+
+bool acpi_table_place_ok(uint64_t physical, uint64_t length)
+{
+    if (length == 0 || physical + length < physical)
+        return false;
+    const struct boot_info *boot = boot_info();
+    uint64_t end = physical + length;
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        uint64_t r_end = r->length > UINT64_MAX - r->base ? UINT64_MAX : r->base + r->length;
+        if (r->length == 0 || physical >= r_end || end <= r->base)
+            continue;
+        switch (r->type) {
+        case BOOT_MEMORY_RESERVED:
+        case BOOT_MEMORY_ACPI_RECLAIMABLE:
+        case BOOT_MEMORY_ACPI_NVS:
+        case BOOT_MEMORY_UNKNOWN:
+            break;
+        default:                        /* RAM we use, the kernel, the screen, bad RAM */
+            return false;
+        }
+    }
+    return true;
+}
+
+/* acpi_table_place_ok, with a log line for the first few refusals. */
+static bool place_ok(uint64_t physical, uint64_t length)
+{
+    if (acpi_table_place_ok(physical, length))
+        return true;
+    if (++places_refused <= 4)
+        klog_warn("ACPI: a table at %#lx (%lu bytes) would lie in the kernel's memory; "
+                  "not read", (unsigned long)physical, (unsigned long)length);
+    return false;
+}
+
 static bool checksum_ok(const void *data, size_t length)
 {
     const uint8_t *bytes = data;
@@ -88,14 +128,15 @@ static bool checksum_ok(const void *data, size_t length)
 static struct acpi_header *map_table(uint64_t physical, uint32_t *length_out)
 {
     *length_out = 0;
-    if (physical == 0 || physical > UINT64_MAX - MAX_TABLE_SIZE)
+    if (physical == 0 || physical > UINT64_MAX - MAX_TABLE_SIZE ||
+        !place_ok(physical, sizeof(struct acpi_header)))
         return NULL;
     struct acpi_header *h = vmm_map_physical(physical, sizeof *h, 0);
     if (h == NULL)
         return NULL;
     uint32_t length = h->length;
     vmm_unmap_physical(h, sizeof *h);
-    if (length < sizeof *h || length > MAX_TABLE_SIZE)
+    if (length < sizeof *h || length > MAX_TABLE_SIZE || !place_ok(physical, length))
         return NULL;
     h = vmm_map_physical(physical, length, 0);
     if (h == NULL)
@@ -165,7 +206,7 @@ static uint64_t find_table(const struct acpi_rsdp *rsdp, const char *signature)
     uint64_t found = 0;
     for (size_t i = 0; i < count && found == 0; i++) {
         uint64_t address = root_entry(root, entry_size, i);
-        if (address == 0)
+        if (address == 0 || !place_ok(address, sizeof(struct acpi_header)))
             continue;
         struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
         if (h == NULL)
@@ -194,7 +235,7 @@ static void list_tables(const struct acpi_rsdp *rsdp, char *out, size_t size)
     size_t length = 0;
     for (size_t i = 0; i < count && length + 6 <= size; i++) {
         uint64_t address = root_entry(root, entry_size, i);
-        if (address == 0)
+        if (address == 0 || !place_ok(address, sizeof(struct acpi_header)))
             continue;
         struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
         if (h == NULL)
@@ -351,6 +392,8 @@ static void describe_table(uint64_t address, struct hwinfo_acpi_table *t)
 {
     memset(t, 0, sizeof *t);
     t->address = address;
+    if (!place_ok(address, sizeof(struct acpi_header)))
+        return;
     struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
     if (h == NULL)
         return;
@@ -366,7 +409,7 @@ static void describe_table(uint64_t address, struct hwinfo_acpi_table *t)
     /* The sum over the whole table, if its length is believable (mapped
      * here directly: map_table would warn about a bad sum every time). */
     if (t->length >= sizeof *h && t->length <= MAX_TABLE_SIZE &&
-        address <= UINT64_MAX - MAX_TABLE_SIZE) {
+        address <= UINT64_MAX - MAX_TABLE_SIZE && place_ok(address, t->length)) {
         struct acpi_header *whole = vmm_map_physical(address, t->length, 0);
         if (whole != NULL) {
             uint32_t length = t->length;

@@ -13,9 +13,28 @@
  * keeps the low bits that can't be changed at zero, and the size can be
  * read from the lowest bit that stuck. Then the original value is put
  * back. While doing this, the device's decoding is switched off, so the
- * temporary bogus address can't clash with anything.
+ * temporary bogus address can't clash with anything - except on the
+ * device that shows the boot picture (G6): switching its memory decoding
+ * off, even for microseconds, is the one change to the display hardware
+ * the firmware's framebuffer can't be sure to survive (some GPUs stop
+ * their scan-out or hang on it). Its BARs are sized with decoding left
+ * on and interrupts off on this CPU, each BAR put back at once; nothing
+ * on this CPU touches its memory meanwhile, and the screen code only
+ * writes through the framebuffer, which the sizing never moves for longer
+ * than the few configuration cycles it takes.
+ *
+ * DEVICES KEPT OUT (G6)
+ * pci_forbid_dma(d): the device may not master the bus again - the IOMMU
+ * stopped it (a fault storm, its unit failing) - and pci_enable leaves
+ * bus mastering off for it. pci_hold_off(d): no driver may take the
+ * device (dgpu=off, drivers/dgpu.c): pci_enable refuses it and
+ * pci_find_class skips it. pci_set_powered_off(d): it is powered off;
+ * its configuration space is never touched again through this file
+ * (reads give all ones, writes are dropped) until it is powered on.
  */
 #include "drivers/pci.h"
+#include "boot/boot_info.h"
+#include "drivers/acpi/dgpu.h"
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/cpu.h"
 #include "sync/spinlock.h"
@@ -34,6 +53,15 @@
 static struct pci_device devices[PCI_MAX_DEVICES];
 static size_t device_count;
 static size_t devices_dropped;
+
+/* DEVICES KEPT OUT (above), by index in devices[]; written by the boot
+ * and the IOMMU, read on every configuration access (bytes: no tearing). */
+static bool dma_forbidden[PCI_MAX_DEVICES];
+static bool held_off[PCI_MAX_DEVICES];
+static bool powered_off[PCI_MAX_DEVICES];
+static const struct pci_device *picture_device;     /* the boot framebuffer's */
+
+static size_t index_of(const struct pci_device *d);
 
 /* The address/data port pair is one shared resource. */
 static struct spinlock config_lock = SPINLOCK_INIT("pci config");
@@ -62,8 +90,17 @@ static void raw_write32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t off
     spin_unlock_irqrestore(&config_lock, flags);
 }
 
+/* Is d powered off (no configuration access through this file)? */
+static bool is_off(const struct pci_device *d)
+{
+    size_t i = index_of(d);
+    return i < PCI_MAX_DEVICES && __atomic_load_n(&powered_off[i], __ATOMIC_ACQUIRE);
+}
+
 uint32_t pci_read32(const struct pci_device *d, uint8_t offset)
 {
+    if (is_off(d))
+        return 0xFFFFFFFFu;             /* what a device that is not there reads */
     return raw_read32(d->bus, d->slot, d->function, offset);
 }
 
@@ -74,6 +111,8 @@ uint16_t pci_read16(const struct pci_device *d, uint8_t offset)
 
 void pci_write32(const struct pci_device *d, uint8_t offset, uint32_t value)
 {
+    if (is_off(d))
+        return;
     raw_write32(d->bus, d->slot, d->function, offset, value);
 }
 
@@ -81,6 +120,8 @@ void pci_write16(const struct pci_device *d, uint8_t offset, uint16_t value)
 {
     /* Configuration space is accessed in 32-bit units: read, modify the
      * half we want, write back. */
+    if (is_off(d))
+        return;
     uint8_t aligned = offset & 0xFC;
     unsigned shift = (offset & 2) * 8;
     uint64_t flags = spin_lock_irqsave(&config_lock);
@@ -132,21 +173,28 @@ bool pci_config_write(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offs
     return true;
 }
 
-/* Read the BARs of a normal (header type 0) device, sizing each one. */
-static void read_bars(struct pci_device *d)
+/* Read the BARs of a normal (header type 0) device, sizing each one.
+ * `keep_decoding`: the boot picture's device (see SIZING A BAR). */
+static void read_bars(struct pci_device *d, bool keep_decoding)
 {
     uint16_t command = pci_read16(d, PCI_COMMAND);
-    pci_write16(d, PCI_COMMAND, command & ~(COMMAND_IO | COMMAND_MEMORY));
+    if (!keep_decoding)
+        pci_write16(d, PCI_COMMAND, command & ~(COMMAND_IO | COMMAND_MEMORY));
 
     for (int i = 0; i < 6; i++) {
         uint8_t offset = (uint8_t)(0x10 + i * 4);
         uint32_t original = pci_read32(d, offset);
         struct pci_bar *bar = &d->bars[i];
+        /* Decoding on: the moments the BAR holds all ones must be as few
+         * as can be, with nothing on this CPU in between. */
+        uint64_t irq = keep_decoding ? irq_save() : 0;
 
         if (original & 1) {                         /* I/O ports */
             pci_write32(d, offset, 0xFFFFFFFF);
             uint32_t mask = pci_read32(d, offset) & 0xFFFFFFFC;
             pci_write32(d, offset, original);
+            if (keep_decoding)
+                irq_restore(irq);
             bar->is_io = true;
             bar->address = original & 0xFFFFFFFC;
             bar->size = mask ? (~mask & 0xFFFF) + 1 : 0;
@@ -169,6 +217,8 @@ static void read_bars(struct pci_device *d)
             mask |= 0xFFFFFFFF00000000ull;          /* 32-bit: upper bits fixed */
         }
         pci_write32(d, offset, original);
+        if (keep_decoding)
+            irq_restore(irq);
 
         bar->is_64bit = is_64;
         bar->prefetchable = (original & 8) != 0;
@@ -180,7 +230,48 @@ static void read_bars(struct pci_device *d)
             i++;                                    /* the next BAR was the high half */
     }
 
-    pci_write16(d, PCI_COMMAND, command);
+    if (!keep_decoding)
+        pci_write16(d, PCI_COMMAND, command);
+}
+
+/*
+ * Which device shows the boot picture? Before any BAR is sized: the
+ * display device (class 3) with memory decoding on that has a memory BAR
+ * whose base is the closest at or below the framebuffer's address. BARs
+ * never overlap, so if the framebuffer is in any display device's BAR, it
+ * is in that one (checked after sizing, pci_init). NULL without a
+ * framebuffer or a candidate.
+ */
+static struct pci_device *find_picture_device(void)
+{
+    const struct boot_info *boot = boot_info();
+    if (!boot->framebuffer_present || boot->framebuffer_physical == 0)
+        return NULL;
+    uint64_t fb = boot->framebuffer_physical;
+    struct pci_device *best = NULL;
+    uint64_t best_base = 0;
+    for (size_t k = 0; k < device_count; k++) {
+        struct pci_device *d = &devices[k];
+        if (d->class_code != 0x03 || d->header_type != 0 ||
+            !(pci_read16(d, PCI_COMMAND) & COMMAND_MEMORY))
+            continue;
+        for (int i = 0; i < 6; i++) {
+            uint8_t offset = (uint8_t)(0x10 + i * 4);
+            uint32_t low = pci_read32(d, offset);
+            if (low & 1)
+                continue;                           /* I/O */
+            bool is_64 = ((low >> 1) & 3) == 2 && i < 5;
+            uint64_t base = (low & 0xFFFFFFF0) |
+                            (is_64 ? (uint64_t)pci_read32(d, (uint8_t)(offset + 4)) << 32 : 0);
+            if (base != 0 && base <= fb && (best == NULL || base > best_base)) {
+                best = d;
+                best_base = base;
+            }
+            if (is_64)
+                i++;
+        }
+    }
+    return best;
 }
 
 static void add_device(uint8_t bus, uint8_t slot, uint8_t function)
@@ -206,8 +297,6 @@ static void add_device(uint8_t bus, uint8_t slot, uint8_t function)
     d->irq_pin = (interrupt >> 8) & 0xFF;
     if (d->irq_pin == 0 || d->irq_line > 15)
         d->irq_line = 0xFF;                         /* no usable legacy IRQ */
-    if (d->header_type == 0)
-        read_bars(d);
 }
 
 size_t pci_init(void)
@@ -230,7 +319,34 @@ size_t pci_init(void)
     if (devices_dropped > 0)
         klog_warn("PCI: %lu devices ignored (more than %d)",
                 (uint64_t)devices_dropped, PCI_MAX_DEVICES);
+    /* The BARs, once every device is known: the boot picture's device
+     * keeps its decoding on while they are sized (SIZING A BAR). */
+    struct pci_device *picture = find_picture_device();
+    for (size_t k = 0; k < device_count; k++)
+        if (devices[k].header_type == 0)
+            read_bars(&devices[k], &devices[k] == picture);
+    if (picture != NULL) {
+        uint64_t fb = boot_info()->framebuffer_physical;
+        bool holds = false;
+        for (int b = 0; b < 6; b++) {
+            const struct pci_bar *bar = &picture->bars[b];
+            holds |= !bar->is_io && bar->size != 0 && fb >= bar->address &&
+                     fb - bar->address < bar->size;
+        }
+        if (holds)
+            picture_device = picture;
+        klog_detail("PCI: %02x:%02x.%u shows the boot picture%s; its decoding stayed on "
+                    "while its BARs were sized", picture->bus, picture->slot, picture->function,
+                    holds ? "" : " (the framebuffer is in none of its BARs, though)");
+    }
+    /* dgpu=off: the NVIDIA GPU's functions are nobody's (drivers/acpi/dgpu.h). */
+    dgpu_hold_off();
     return device_count;
+}
+
+const struct pci_device *pci_picture_device(void)
+{
+    return picture_device;
 }
 
 size_t pci_device_count(void)
@@ -248,6 +364,8 @@ const struct pci_device *pci_find_class(uint8_t class_code, uint8_t subclass,
 {
     for (size_t i = 0; i < device_count; i++) {
         const struct pci_device *d = &devices[i];
+        if (held_off[i])
+            continue;                               /* no driver takes it (dgpu=off) */
         if (d->class_code == class_code && d->subclass == subclass &&
             (prog_if == 0xFF || d->prog_if == prog_if) && n-- == 0)
             return d;
@@ -296,11 +414,21 @@ static void set_command_bits(const struct pci_device *d, uint16_t set, uint16_t 
  */
 void pci_enable(const struct pci_device *d, bool bus_master)
 {
+    size_t i = index_of(d);
+    if (i < device_count && held_off[i]) {
+        klog_warn("PCI: %02x:%02x.%u is kept from every driver (dgpu=off); not enabled",
+                  d->bus, d->slot, d->function);
+        return;
+    }
     uint16_t set = COMMAND_MEMORY | COMMAND_IO | COMMAND_INTX_DISABLE;
+    if (bus_master && i < device_count && dma_forbidden[i]) {
+        klog_warn("PCI: %02x:%02x.%u may not do DMA any more (its IOMMU stopped it); "
+                  "bus mastering stays off", d->bus, d->slot, d->function);
+        bus_master = false;
+    }
     if (bus_master)
         set |= COMMAND_BUS_MASTER;
     set_command_bits(d, set, 0);
-    size_t i = index_of(d);
     if (i < device_count && intx_state[i] == PCI_INTX_NOT_ENABLED)
         intx_state[i] = PCI_INTX_OFF;
     if (i < device_count && enabled_by[i] == 0)
@@ -330,6 +458,46 @@ void pci_stop_dma(const struct pci_device *d)
     size_t i = index_of(d);
     if (i < device_count)
         intx_state[i] = PCI_INTX_OFF;
+}
+
+void pci_forbid_dma(const struct pci_device *d, bool forbidden)
+{
+    size_t i = index_of(d);
+    if (i < device_count)
+        __atomic_store_n(&dma_forbidden[i], forbidden, __ATOMIC_RELEASE);
+    if (forbidden)
+        pci_stop_dma(d);
+}
+
+bool pci_dma_forbidden(const struct pci_device *d)
+{
+    size_t i = index_of(d);
+    return i < device_count && __atomic_load_n(&dma_forbidden[i], __ATOMIC_ACQUIRE);
+}
+
+void pci_hold_off(const struct pci_device *d, bool held)
+{
+    size_t i = index_of(d);
+    if (i < device_count)
+        __atomic_store_n(&held_off[i], held, __ATOMIC_RELEASE);
+}
+
+bool pci_held_off(const struct pci_device *d)
+{
+    size_t i = index_of(d);
+    return i < device_count && __atomic_load_n(&held_off[i], __ATOMIC_ACQUIRE);
+}
+
+void pci_set_powered_off(const struct pci_device *d, bool off)
+{
+    size_t i = index_of(d);
+    if (i < device_count)
+        __atomic_store_n(&powered_off[i], off, __ATOMIC_RELEASE);
+}
+
+bool pci_powered_off(const struct pci_device *d)
+{
+    return is_off(d);
 }
 
 enum pci_intx_state pci_intx_state(const struct pci_device *d)

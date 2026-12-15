@@ -124,6 +124,10 @@ struct wifi_hw {
     char     location[16];              /* "00:14.3"                           */
     uint8_t  mac[6];                    /* may be set later: wifi_hw_set_mac   */
     bool     reports_beacons;           /* beacons of our AP arrive while connected */
+    bool     interrupts;                /* its interrupts call wifi_hw_kick: the
+                                         * thread's own polls can be slow (a
+                                         * safety net), set and cleared as the
+                                         * driver proves or loses them */
     const struct wifi_hw_ops *ops;
     void    *priv;
 
@@ -141,6 +145,9 @@ void wifi_hw_rx(struct wifi_hw *hw, const uint8_t *frame, size_t length, int sig
 void wifi_hw_scan_done(struct wifi_hw *hw, bool aborted);
 void wifi_hw_lost(struct wifi_hw *hw);              /* the AP is not heard any more */
 void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6]);
+/* From the driver's interrupt handler (any context): "look at the
+ * hardware now" - the wifi thread runs a round at once. */
+void wifi_hw_kick(struct wifi_hw *hw);
 /* What the device is doing now, in words ("Loading the firmware"). With
  * `problem`, the device is unusable and this says why. */
 void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,

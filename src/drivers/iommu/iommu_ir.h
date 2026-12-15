@@ -28,7 +28,7 @@
  *   bit 2       destination mode (0: physical APIC id)
  *   bit 3       redirection hint (0: exactly that CPU)
  *   bit 4       trigger mode (0: edge)
- *   bits 5-7    delivery mode (0: fixed)
+ *   bits 5-7    delivery mode (0: fixed; 4: NMI, the HPET watchdog's)
  *   bit 15      0: remapped (1 would be "posted", for virtual machines)
  *   bits 16-23  vector
  *   bits 32-63  destination: x2APIC mode the whole 32-bit APIC id; xAPIC
@@ -54,6 +54,10 @@
 /* The lower half of an entry: present, fixed, edge, physical, `vector`
  * to the CPU with `apic_id`. */
 uint64_t iommu_irte_low(uint8_t vector, uint32_t apic_id, bool x2apic_mode);
+
+/* The lower half for an NMI (delivery mode 100b in bits 7:5; the vector
+ * is ignored) to the CPU with `apic_id` (K371: the HPET NMI watchdog). */
+uint64_t iommu_irte_low_nmi(uint32_t apic_id, bool x2apic_mode);
 
 /* The upper half: only device `source_id` may use the entry. */
 uint64_t iommu_irte_high(uint16_t source_id);

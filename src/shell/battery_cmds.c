@@ -156,6 +156,7 @@ static void show(void)
         kprintf("Shutting down (%s)\n",
                 p.shutdown_reason == HWINFO_POWER_REASON_BATTERY ? "battery empty"
                 : p.shutdown_reason == HWINFO_POWER_REASON_LID   ? "lid closed"
+                : p.shutdown_reason == HWINFO_POWER_REASON_THERMAL ? "too hot"
                                                                  : "power button");
     kprintf("(%lu readings, %lu firmware events)\n", p.refreshes, p.events);
 }

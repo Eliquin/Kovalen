@@ -14,6 +14,8 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
+#include "sched/thread.h"
 
 const char *rtl8168_family_name(uint32_t xid);
 uint32_t rtl8168_link_speed(uint8_t phy_status);
@@ -93,7 +95,7 @@ static void fake_poll(struct netdev *dev)
 KTEST(netdev_counts_link_changes_and_packets)
 {
     static const struct netdev_ops ops = { fake_transmit, fake_poll };
-    struct netdev dev;
+    static struct netdev dev;           /* (its receive copy: not on the stack) */
     memset(&dev, 0, sizeof dev);
     dev.ops = &ops;
     strlcpy(dev.ifname, "test0", sizeof dev.ifname);
@@ -126,4 +128,139 @@ KTEST(netdev_counts_link_changes_and_packets)
     netdev_receive(&dev, frame, 5);                 /* shorter than a header */
     KCHECK_EQ(dev.rx_errors, 1);
     KCHECK_EQ(dev.rx_packets, 0);
+}
+
+/* ------------------------------------------------ stuck cards (RECOVERING) -- */
+
+KTEST(netdev_restart_limit_and_tx_watchdog)
+{
+    struct netdev_restarts log;
+    memset(&log, 0, sizeof log);
+    uint64_t t = 1000000;
+    for (unsigned i = 0; i < NETDEV_RESTART_MAX; i++)
+        KCHECK(netdev_restart_allowed(&log, t + i * 1000));
+    KCHECK(!netdev_restart_allowed(&log, t + 10000));          /* the 4th: given up */
+    KCHECK(log.given_up);
+    KCHECK(!netdev_restart_allowed(&log, t + 10 * NETDEV_RESTART_WINDOW_MS)); /* for good */
+    memset(&log, 0, sizeof log);
+    for (unsigned i = 0; i < 10; i++)                          /* spread out: always fine */
+        KCHECK(netdev_restart_allowed(&log, t + i * (NETDEV_RESTART_WINDOW_MS / 2)));
+    KCHECK_EQ(log.total, 10u);
+    KCHECK(!log.given_up);
+
+    struct netdev_tx_watch w = { .progress_ms = 0 };
+    KCHECK(!netdev_tx_hung(&w, false, true, t));                /* nothing waits */
+    KCHECK(!netdev_tx_hung(&w, true, true, t + NETDEV_TX_TIMEOUT_MS - 1));
+    KCHECK(netdev_tx_hung(&w, true, true, t + NETDEV_TX_TIMEOUT_MS));
+    netdev_tx_progress(&w, t + NETDEV_TX_TIMEOUT_MS);         /* a frame went */
+    KCHECK(!netdev_tx_hung(&w, true, true, t + 2 * NETDEV_TX_TIMEOUT_MS - 1));
+    /* No link: a card can't send; the clock starts over when it comes. */
+    KCHECK(!netdev_tx_hung(&w, true, false, t + 10 * NETDEV_TX_TIMEOUT_MS));
+    KCHECK(!netdev_tx_hung(&w, true, true, t + 11 * NETDEV_TX_TIMEOUT_MS - 1));
+    KCHECK(netdev_tx_hung(&w, true, true, t + 11 * NETDEV_TX_TIMEOUT_MS));
+}
+
+KTEST(rtl8168_restart_gives_up_a_chip_stuck_in_reset)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    KCHECK(regs != NULL);
+    if (regs == NULL)
+        return;
+    for (int fill = 0; fill < 2; fill++) {
+        memset(regs, fill ? 0xFF : 0x00, FAKE_SIZE);
+        const char *problem = rtl8168_test_restart_gives_up(regs);
+        if (problem != NULL)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s", problem);
+    }
+    kfree(regs);
+}
+
+static struct netdev *the_e1000(void)
+{
+    for (size_t i = 0; i < netdev_count(); i++)
+        if (strcmp(netdev_at(i)->driver, "e1000") == 0)
+            return netdev_at(i);
+    return NULL;
+}
+
+/* An ARP request for QEMU's gateway: it answers, so a received frame
+ * proves the card both sends and receives. */
+static bool e1000_talks(struct netdev *dev)
+{
+    static uint8_t frame[ETH_FRAME_MIN];
+    memset(frame, 0, sizeof frame);
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, dev->mac, 6);
+    frame[12] = 0x08; frame[13] = 0x06;
+    uint8_t *arp = frame + ETH_HEADER;
+    arp[1] = 1; arp[2] = 0x08; arp[4] = 6; arp[5] = 4; arp[7] = 1;
+    memcpy(arp + 8, dev->mac, 6);
+    arp[14] = 10; arp[15] = 0; arp[16] = 2; arp[17] = 15;
+    arp[24] = 10; arp[25] = 0; arp[26] = 2; arp[27] = 2;
+    uint64_t deadline = timer_deadline_ms(3000);
+    while (!dev->link_up && timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    for (int tries = 0; tries < 20 && timer_ticks() < deadline; tries++) {
+        uint64_t rx = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
+        if (netdev_transmit(dev, frame, sizeof frame) == 0) {
+            uint64_t wait = timer_deadline_ms(150);
+            while (timer_ticks() < wait) {
+                if (__atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED) != rx)
+                    return true;
+                thread_sleep_ms(2);
+            }
+        } else {
+            thread_sleep_ms(20);
+        }
+    }
+    return false;
+}
+
+/* The restart itself on QEMU's real e1000: reset, rings made again, and
+ * the card sends and receives after it. */
+KTEST(e1000_restart_brings_the_card_back)
+{
+    struct netdev *dev = the_e1000();
+    if (dev == NULL) {
+        klog_info("e1000 test: no e1000 in this machine; nothing to check");
+        return;
+    }
+    KCHECK(e1000_talks(dev));
+    uint32_t before = dev->restarts;
+    KCHECK_EQ(e1000_test_restart(dev, "test"), 0);
+    KCHECK_EQ(dev->restarts, before + 1);
+    KCHECK(e1000_talks(dev));
+}
+
+/* A card that stops sending (its transmitter switched off behind the
+ * driver's back) is found by the watchdog within about 2 s and reset;
+ * the frames that waited are dropped and counted, and it works again. */
+KTEST(e1000_tx_hang_is_found_and_reset)
+{
+    struct netdev *dev = the_e1000();
+    if (dev == NULL) {
+        klog_info("e1000 test: no e1000 in this machine; nothing to check");
+        return;
+    }
+    KCHECK(e1000_talks(dev));
+    uint32_t before = dev->restarts;
+    uint64_t dropped = dev->tx_dropped;
+    e1000_test_stop_sending(dev);
+    static uint8_t frame[ETH_FRAME_MIN];
+    memset(frame, 0xFF, 12);
+    frame[12] = 0x88; frame[13] = 0xB5;             /* a local experimental type */
+    for (int i = 0; i < 4; i++)
+        netdev_transmit(dev, frame, sizeof frame);
+    uint64_t start = timer_uptime_ms();
+    uint64_t deadline = timer_deadline_ms(NETDEV_TX_TIMEOUT_MS + 3000);
+    while (__atomic_load_n(&dev->restarts, __ATOMIC_ACQUIRE) == before &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(20);
+    uint64_t took = timer_uptime_ms() - start;
+    KCHECK_EQ(dev->restarts, before + 1);
+    KCHECK(took >= NETDEV_TX_TIMEOUT_MS - 200);     /* not before its time */
+    /* What waited was dropped and counted. The driver counts the restart
+     * only after the drops, so this read cannot fall between them. */
+    KCHECK(__atomic_load_n(&dev->tx_dropped, __ATOMIC_RELAXED) >= dropped + 4);
+    KCHECK(e1000_talks(dev));
 }

@@ -30,6 +30,11 @@
  *                                 0x3FC-0x3FE per core
  *   MSR_CORE_PERF_LIMIT_REASONS   why the clock is held below what was
  *   0x64F                         asked, now and since last cleared
+ *   MSR_PLATFORM_ENERGY_COUNTER   PSys: the whole platform's energy, and
+ *   0x64D                         MSR_PKG_CST_CONFIG_CONTROL 0xE2, the
+ *                                 package C-state limit - both only planned
+ *                                 here; the power kit reads them
+ *                                 (src/drivers/power/power_meter.c)
  *
  * WHICH ONES ARE READ (cpu_sensors_plan)
  * Only what CPUID promises: the thermal ones when CPUID 6 says "digital
@@ -156,11 +161,15 @@ uint64_t cpu_sensors_plan(const struct cpu_sensor_id *id)
     plan |= HWINFO_MSR_PLATFORM_INFO | HWINFO_MSR_TURBO_RATIOS | HWINFO_MSR_RAPL_UNIT |
             HWINFO_MSR_PKG_ENERGY | HWINFO_MSR_PP0_ENERGY | HWINFO_MSR_PP1_ENERGY |
             HWINFO_MSR_DRAM_ENERGY | HWINFO_MSR_PKG_POWER_LIMIT | HWINFO_MSR_PKG_POWER_INFO |
-            HWINFO_MSR_PKG_CSTATES | HWINFO_MSR_CORE_CSTATES;
+            HWINFO_MSR_PKG_CSTATES | HWINFO_MSR_CORE_CSTATES | HWINFO_MSR_PKG_CST_CONFIG;
     if (id->cpuid6_eax & (1u << 0))
         plan |= HWINFO_MSR_TEMP_TARGET;
+    /* MSR_PLATFORM_ENERGY_COUNTER (0x64D, PSys) is in the Skylake table
+     * (SDM vol. 4, table 2-39) and the later client tables that build on
+     * it; it reads 0 where the platform and firmware did not enable it
+     * (the power kit says so: HWINFO_EDOM_ZERO). */
     if (index >= FIRST_SKYLAKE_INDEX)
-        plan |= HWINFO_MSR_PERF_LIMITS;
+        plan |= HWINFO_MSR_PERF_LIMITS | HWINFO_MSR_PSYS_ENERGY;
     return plan;
 }
 

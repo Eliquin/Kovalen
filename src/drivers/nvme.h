@@ -22,8 +22,60 @@ struct hwinfo_nvme;
 int nvme_describe(size_t index, struct hwinfo_nvme *out);
 
 /* The SMART / Health page (512 bytes) into `out`'s health fields. Pure,
- * for the kernel tests. */
+ * for the kernel tests and the host fuzzer. */
 void nvme_parse_smart(const uint8_t page[512], struct hwinfo_nvme *out);
+
+/* ---- what Identify says (pure: kernel tests, tools/fuzz/storage) ------ */
+
+#include <stdbool.h>
+
+#define NVME_MAX_TRANSFER     (128u * 1024)  /* the driver's bounce buffer */
+#define NVME_POWER_STATES_MAX 32
+#define NVME_APST_ENTRIES     32
+
+/* One power state descriptor (Identify Controller, bytes 2048 + 32 i). */
+struct nvme_power_state {
+    uint16_t max_power;             /* units of 0.01 W, or 0.0001 W (scale) */
+    bool     max_power_scale;
+    bool     non_operational;       /* NOPS: no commands are run in it     */
+    uint32_t entry_latency_us, exit_latency_us;
+};
+
+struct nvme_controller_id {
+    uint16_t vendor, subsystem_vendor;
+    char     serial[21], model[41], firmware[9];    /* printable, trimmed  */
+    uint32_t max_transfer;          /* bytes per command: MDTS, at most the
+                                       driver's 128 KiB                    */
+    uint16_t warning_temp_k, critical_temp_k;       /* 0: not reported     */
+    bool     apst;                  /* autonomous power state transitions  */
+    uint32_t power_states;          /* 1..32 descriptors below             */
+    struct nvme_power_state states[NVME_POWER_STATES_MAX];
+};
+
+/* Identify Controller (CNS 1, 4096 bytes, the device's choice in every
+ * byte) into `out`, every field bounded. */
+void nvme_parse_identify_controller(const uint8_t page[4096], struct nvme_controller_id *out);
+
+struct nvme_namespace_id {
+    uint64_t    blocks;             /* at most 2^52                        */
+    uint32_t    block_shift;        /* 9..12                               */
+    uint32_t    metadata_bytes;
+    const char *why;                /* -ENODEV: the reason                */
+};
+
+/* Identify Namespace (CNS 0): its size and block format. 0, or -ENODEV
+ * with `why` for a namespace the driver does not use (metadata with each
+ * block, blocks not 512-4096 bytes, a format it doesn't list, size 0 or
+ * past 2^52 blocks). */
+int nvme_parse_identify_namespace(const uint8_t page[4096], struct nvme_namespace_id *out);
+
+/* The APST table the driver gives a controller (nvme.c, POWER): from
+ * each state, to the deepest non-operational state below it with entry +
+ * exit latency at most `max_latency_us`, after 50 times that latency idle
+ * (100 ms at least). Returns how many entries have a target (0: APST is
+ * not used). */
+uint32_t nvme_apst_table(const struct nvme_controller_id *c, uint32_t max_latency_us,
+                         uint64_t table[NVME_APST_ENTRIES]);
 
 /* ---- for the kernel tests (the first disk only) ----------------------- */
 
@@ -53,5 +105,28 @@ struct pci_msi;
 struct block_device;
 struct pci_msi *nvme_test_msi(void);
 struct block_device *nvme_test_block_device(void);
+
+/*
+ * Pretend hardware (nvme_test.c): a controller whose registers are `size`
+ * bytes of RAM at `regs` (at least 0x2000), answered by a thread of the
+ * test that plays the SSD. No PCI device (DMA addresses are physical), no
+ * interrupts (polled), command time limit `timeout_ms` instead of 30 s /
+ * 60 s; set up exactly as setup() does a real one (enable, Identify,
+ * queues, APST), but not registered as a block device. NULL if setting up
+ * failed. nvme_test_fake_stop switches it off and frees everything, what
+ * resets kept included (pretend hardware never writes it).
+ */
+struct nvme;
+struct nvme_fake_state {
+    bool     dead;
+    uint32_t resets;
+    uint32_t kept_allocations;      /* memory kept by resets (6 each)      */
+    bool     apst_on;
+    uint64_t apst[NVME_APST_ENTRIES];
+};
+struct nvme *nvme_test_fake_start(volatile uint8_t *regs, size_t size, uint32_t timeout_ms);
+struct block_device *nvme_test_fake_device(struct nvme *n);     /* its block ops */
+void nvme_test_fake_state(struct nvme *n, struct nvme_fake_state *out);
+void nvme_test_fake_stop(struct nvme *n);
 
 #endif

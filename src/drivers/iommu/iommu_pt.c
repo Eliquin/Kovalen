@@ -10,6 +10,7 @@
 #include "drivers/iommu/iommu_pt.h"
 #include "mm/pmm.h"
 #include "lib/errno.h"
+#include "lib/panic.h"
 #include "lib/string.h"
 
 #define ENTRIES 512
@@ -149,22 +150,18 @@ int iommu_pt_map(struct iommu_pagetable *pt, uint64_t iova, phys_addr_t phys, si
         if (entry == NULL || blocked)
             return -EBUSY;
         uint64_t value = *entry;
-        if ((value & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) != 0 &&
-            value != leaf_value(phys + i * size, access, level))
-            return -EBUSY;
+        if ((value & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) != 0)
+            return value == leaf_value(phys + i * size, access, level) ? -EEXIST : -EBUSY;
     }
     /* Pass 2: write the leaves. The tables exist now; nothing can fail. */
-    size_t added = 0;
     for (size_t i = 0; i < pages; i++) {
         bool blocked, oom;
         volatile uint64_t *entry = find_entry(pt, iova + i * size, level, false, &blocked, &oom);
-        if (entry == NULL)
-            return -EBUSY;          /* impossible after pass 1 */
-        if ((*entry & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) == 0)
-            added++;
+        /* Pass 1 found every leaf empty, and the caller's lock keeps it so. */
+        KASSERT(entry != NULL && (*entry & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) == 0);
         write_entry(pt, entry, leaf_value(phys + i * size, access, level));
     }
-    pt->mapped_pages += added * (size / PAGE_SIZE);
+    pt->mapped_pages += (uint64_t)pages * (size / PAGE_SIZE);
     return 0;
 }
 

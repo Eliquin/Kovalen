@@ -17,6 +17,27 @@ size_t ahci_init(void);
  * check that interrupts really arrive. */
 uint64_t ahci_interrupt_count(void);
 
+/*
+ * What a disk's IDENTIFY DEVICE answer (256 little-endian words, the
+ * disk's own choice in every bit) says, checked: model and serial number
+ * (printable ASCII only, trimmed) and the size in 512-byte sectors (at
+ * most 2^48, the largest a command can address). Returns 0, or -ENODEV
+ * with `why` set for a disk this driver does not use (no 48-bit
+ * addressing, sectors bigger than 512 bytes, size 0). Pure: the host
+ * fuzzer (tools/fuzz/storage/fuzz_ahci.c) runs it on any input.
+ */
+struct ahci_identity {
+    char        model[41];
+    char        serial[21];
+    uint64_t    sectors;
+    const char *why;                    /* -ENODEV: the reason         */
+};
+int ahci_parse_identify(const uint16_t words[256], struct ahci_identity *out);
+
+/* How many ATA commands were issued, on every port (the benchmarks'
+ * commands per MiB). */
+uint64_t ahci_commands_issued(void);
+
 /* How many ports were given up while their command engine would not
  * stop, so their DMA memory was kept for good (ahci.c, release_port). */
 uint64_t ahci_ports_leaked(void);

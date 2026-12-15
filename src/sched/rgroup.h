@@ -25,7 +25,10 @@
  *  - COUNTERS: CPU time, promised pages, members, periods spent capped,
  *    and the bytes its processes read from and wrote to disks (G5,
  *    rgroup_charge_io; what counts is said in block/block.c, "WHO THE
- *    DISK TRAFFIC IS CHARGED TO").
+ *    DISK TRAFFIC IS CHARGED TO"), and an ESTIMATE of the processor
+ *    package's energy its members used (G6, the power kit:
+ *    rgroup_charge_energy, once a second; docs/POWER.md) - what docs/AI.md
+ *    FR-13's energy budgets will be built on.
  *
  * MEMBERSHIP IS FIXED FOR A PROCESS'S LIFE
  * A process gets its group when it is made (its parent's, or one named at
@@ -71,6 +74,9 @@ struct rgroup {
     uint64_t        capped_periods;         /* periods it ran out of time */
     uint64_t        disk_read_bytes;        /* read from disks for it     */
     uint64_t        disk_written_bytes;     /* written to disks for it    */
+    uint64_t        energy_uj;              /* ESTIMATED package energy of
+                                               its members (the power kit,
+                                               docs/POWER.md; FR-13)      */
 
     /* The CPU cap's period (under lock). */
     uint64_t        period_start_ns;
@@ -122,6 +128,10 @@ void rgroup_wait_for_period(struct rgroup *g);
  * adds, no lock - callable from any thread context. */
 void rgroup_charge_io(struct rgroup *g, uint64_t read_bytes, uint64_t written_bytes);
 
+/* The power kit's estimate for a member (proc/process.c's round): one
+ * relaxed atomic add, no lock. */
+void rgroup_charge_energy(struct rgroup *g, uint64_t energy_uj);
+
 /* A consistent copy of the numbers, for statistics and tests. */
 struct rgroup_stats {
     uint64_t id;
@@ -129,6 +139,7 @@ struct rgroup_stats {
     uint32_t cpu_cap_permille, members;
     uint64_t cpu_ns, capped_periods;
     uint64_t disk_read_bytes, disk_written_bytes;
+    uint64_t energy_uj;                     /* ESTIMATE (the power kit)   */
 };
 void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out);
 

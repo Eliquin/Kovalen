@@ -1385,6 +1385,281 @@ static void build_thermal(struct snapshot *s)
     }
 }
 
+/* ------------------------------------------------------- the power kit -- */
+
+/* One wake-up source into the top list (the busiest WAKE_TOP kept). */
+static void wake_consider(struct snapshot *s, const char *kind, const char *name, uint64_t count,
+                          uint64_t ms)
+{
+    if (count == 0 || ms == 0)
+        return;
+    int64_t per_s = (int64_t)(count * 1000000 / ms);       /* x 1000 */
+    s->wake_total_milli += (uint64_t)per_s;
+    uint32_t at = s->wake_count;
+    if (at == WAKE_TOP) {
+        uint32_t low = 0;
+        for (uint32_t i = 1; i < WAKE_TOP; i++)
+            if (s->wake[i].per_s_milli < s->wake[low].per_s_milli)
+                low = i;
+        if (s->wake[low].per_s_milli >= per_s)
+            return;
+        at = low;
+    } else {
+        s->wake_count++;
+    }
+    strlcpy(s->wake[at].kind, kind, sizeof s->wake[at].kind);
+    strlcpy(s->wake[at].name, name, sizeof s->wake[at].name);
+    s->wake[at].per_s_milli = per_s;
+}
+
+static void wake_sort(struct snapshot *s)
+{
+    for (uint32_t i = 1; i < s->wake_count; i++)
+        for (uint32_t j = i; j > 0 && s->wake[j].per_s_milli > s->wake[j - 1].per_s_milli; j--) {
+            struct wake_source t = s->wake[j];
+            s->wake[j] = s->wake[j - 1];
+            s->wake[j - 1] = t;
+        }
+}
+
+/*
+ * The power kit (docs/POWER.md): HWINFO_ENERGY's meters, the busiest
+ * wake-up sources (interrupts from HWINFO_INTERRUPTS, the processors'
+ * timers and IPIs and the threads' wake-ups from HWINFO_WAKEUPS, all per
+ * second between two samples), the PCI functions' power states (every
+ * 5 s: configuration space reads), and the estimate per program. Three
+ * sensors: the system's power from the battery (measured), the platform
+ * (PSys, measured where enabled) and the rest of the platform (an
+ * estimate: battery - package).
+ */
+static void build_power_kit(struct snapshot *s, uint64_t now)
+{
+    static struct hwinfo_energy e_now, e_prev;
+    static bool e_valid, e_prev_valid;
+    static uint64_t e_ms, e_prev_ms;
+    static struct hwinfo_wakeups w_now, w_prev;
+    static bool w_valid, w_prev_valid;
+    static struct hwinfo_app_energy a_now, a_prev;
+    static bool a_valid, a_prev_valid;
+    static struct hwinfo_device_power dp;
+    static bool dp_valid;
+    static uint64_t dp_ms;
+    char why[96];
+
+    /* The last sample's answers (statics: the snapshot buffer `s` is one
+     * of three, so its own fields are from an older sample). */
+    e_prev = e_now;
+    e_prev_valid = e_valid;
+    e_prev_ms = e_ms;
+    long rc = hwinfo(HWINFO_ENERGY, &e_now, sizeof e_now, 0);
+    e_valid = answer_ok(rc, &e_now, sizeof e_now, why, sizeof why);
+    e_ms = now;
+    if (!e_valid) {
+        s->kit_valid = s->wake_valid = s->apps_valid = s->devpower_valid = false;
+        w_valid = a_valid = false;
+        return;
+    }
+    s->kit_valid = true;
+    s->energy = e_now;
+    if (s->energy.activity_kinds > HWINFO_ACT_MAX)
+        s->energy.activity_kinds = HWINFO_ACT_MAX;
+    uint64_t ms = e_prev_valid && e_ms > e_prev_ms ? e_ms - e_prev_ms : 0;
+    s->kit_ms = ms;
+
+    int g = group_add(s, "Where the power goes", "the power kit: measured, estimated, said which");
+    /* The system, from the battery: the rate integrated between this
+     * sample and the last if two readings fell in between, else the
+     * firmware's last rate. */
+    const struct hwinfo_battery_meter *b = &e_now.battery, *bp = &e_prev.battery;
+    struct sensor *sys = sensor_add(s, g, "power.system", "System power (battery)", UNIT_WATT);
+    int64_t system_mw = -1;
+    if (!(b->flags & HWINFO_BMETER_PRESENT)) {
+        sensor_na(sys, "no battery reported (needs the ACPI power service)");
+    } else if (!(b->flags & HWINFO_BMETER_DISCHARGING)) {
+        sensor_na(sys, "on the charger: the battery's rate is not the system's power");
+    } else if (e_prev_valid && b->integrated_ms > bp->integrated_ms) {
+        system_mw = (int64_t)((b->integrated_uwh - bp->integrated_uwh) * 3600 /
+                              (b->integrated_ms - bp->integrated_ms));
+        sensor_set(sys, system_mw);
+    } else if (b->flags & HWINFO_BMETER_RATE) {
+        system_mw = b->rate_mw;
+        sensor_set(sys, system_mw);
+    } else {
+        sensor_na(sys, "the battery reports no rate yet");
+    }
+    /* The platform (PSys) and the package, from the meters. */
+    const struct hwinfo_energy_domain *ps = &e_now.domains[HWINFO_EDOM_PSYS],
+                                      *ps0 = &e_prev.domains[HWINFO_EDOM_PSYS];
+    struct sensor *psys = sensor_add(s, g, "cpu.power.psys", "Platform power (PSys)", UNIT_WATT);
+    if (e_now.flags & HWINFO_ENERGY_HYPERVISOR)
+        sensor_na(psys, "a virtual machine has no RAPL");
+    else if (!(ps->flags & HWINFO_EDOM_TRIED))
+        sensor_na(psys, "not on this processor (PSys: Skylake and later)");
+    else if (!(ps->flags & HWINFO_EDOM_VALID))
+        sensor_na(psys, "the processor refused MSR 0x64D");
+    else if (ps->flags & HWINFO_EDOM_ZERO)
+        sensor_na(psys, "reads 0: the platform did not enable PSys");
+    else if (ms == 0 || !(ps0->flags & HWINFO_EDOM_VALID) || ps->energy_uj < ps0->energy_uj)
+        sensor_na(psys, "waiting for the second sample");
+    else
+        sensor_set(psys, (int64_t)((ps->energy_uj - ps0->energy_uj) / ms));
+    const struct hwinfo_energy_domain *pk = &e_now.domains[HWINFO_EDOM_PKG],
+                                      *pk0 = &e_prev.domains[HWINFO_EDOM_PKG];
+    struct sensor *rest = sensor_add(s, g, "power.rest", "Rest of the platform (estimate)",
+                                     UNIT_WATT);
+    if (system_mw < 0)
+        sensor_na(rest, "needs the system's power from the battery");
+    else if (!(pk->flags & HWINFO_EDOM_VALID) || ms == 0 || !(pk0->flags & HWINFO_EDOM_VALID) ||
+             pk->energy_uj < pk0->energy_uj)
+        sensor_na(rest, "needs the package's power (RAPL)");
+    else {
+        int64_t pkg_mw = (int64_t)((pk->energy_uj - pk0->energy_uj) / ms);
+        if (pkg_mw > system_mw)
+            sensor_na(rest, "the package read more than the battery (different moments)");
+        else
+            sensor_set(rest, system_mw - pkg_mw);
+    }
+
+    /* Wake-ups per second: interrupts by source, each processor's timer
+     * and IPIs, threads. Interrupts and thread wake-ups overlap (an
+     * interrupt often wakes a thread): the page says so. */
+    w_prev = w_now;
+    w_prev_valid = w_valid;
+    rc = hwinfo(HWINFO_WAKEUPS, &w_now, sizeof w_now, 0);
+    w_valid = answer_ok(rc, &w_now, sizeof w_now, why, sizeof why);
+    if (w_valid) {
+        if (w_now.cpu_count > HWINFO_CPUS_MAX)
+            w_now.cpu_count = HWINFO_CPUS_MAX;
+        if (w_now.thread_count > HWINFO_WAKEUP_THREADS_MAX)
+            w_now.thread_count = HWINFO_WAKEUP_THREADS_MAX;
+        for (uint32_t i = 0; i < w_now.thread_count; i++)
+            TERMINATE(w_now.threads[i].name);
+    }
+    s->wake_count = 0;
+    s->wake_total_milli = 0;
+    s->wake_valid = w_valid && w_prev_valid && ms > 0;
+    if (s->wake_valid) {
+        char name[48];
+        for (uint32_t i = 0; irq_valid && irq_prev_valid && i < irq_now.source_count; i++) {
+            const struct hwinfo_irq_source *n = &irq_now.sources[i];
+            for (uint32_t k = 0; k < irq_prev.source_count && k < HWINFO_IRQ_SOURCES_MAX; k++) {
+                const struct hwinfo_irq_source *o = &irq_prev.sources[k];
+                if (o->vector == n->vector && o->cpu == n->cpu && n->count >= o->count &&
+                    strcmp(o->name, n->name) == 0) {
+                    wake_consider(s, "interrupt", n->name, n->count - o->count, irq_ms - irq_prev_ms);
+                    break;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < w_now.cpu_count; i++) {
+            const struct hwinfo_wakeup_cpu *n = &w_now.cpus[i];
+            for (uint32_t k = 0; k < w_prev.cpu_count && k < HWINFO_CPUS_MAX; k++) {
+                const struct hwinfo_wakeup_cpu *o = &w_prev.cpus[k];
+                if (o->index != n->index)
+                    continue;
+                snprintf(name, sizeof name, "CPU %u: its timer", n->index);
+                if (n->timer_interrupts >= o->timer_interrupts)
+                    wake_consider(s, "timer", name, n->timer_interrupts - o->timer_interrupts, ms);
+                snprintf(name, sizeof name, "CPU %u: reschedule", n->index);
+                if (n->resched_ipis >= o->resched_ipis)
+                    wake_consider(s, "IPI", name, n->resched_ipis - o->resched_ipis, ms);
+                snprintf(name, sizeof name, "CPU %u: TLB shootdown", n->index);
+                if (n->tlb_ipis >= o->tlb_ipis)
+                    wake_consider(s, "IPI", name, n->tlb_ipis - o->tlb_ipis, ms);
+            }
+        }
+        for (uint32_t i = 0; i < w_now.thread_count; i++) {
+            const struct hwinfo_wakeup_thread *n = &w_now.threads[i];
+            for (uint32_t k = 0; k < w_prev.thread_count; k++) {
+                const struct hwinfo_wakeup_thread *o = &w_prev.threads[k];
+                if (o->tid != n->tid || n->wakeups < o->wakeups)
+                    continue;
+                snprintf(name, sizeof name, "%s%s", n->pid == 0 ? "kernel: " : "", n->name);
+                wake_consider(s, "thread", name, n->wakeups - o->wakeups, ms);
+                break;
+            }
+        }
+        wake_sort(s);
+    }
+
+    /* The estimate per program: mW over the last sample. */
+    a_prev = a_now;
+    a_prev_valid = a_valid;
+    rc = hwinfo(HWINFO_APP_ENERGY, &a_now, sizeof a_now, 0);
+    a_valid = answer_ok(rc, &a_now, sizeof a_now, why, sizeof why);
+    s->apps_valid = a_valid;
+    s->app_count = 0;
+    s->apps_kernel_mw = s->apps_others_mw = -1;
+    if (a_valid) {
+        if (a_now.count > HWINFO_APPS_MAX)
+            a_now.count = HWINFO_APPS_MAX;
+        if (a_now.group_count > HWINFO_GROUPS_MAX)
+            a_now.group_count = HWINFO_GROUPS_MAX;
+        TERMINATE(a_now.why);
+        for (uint32_t i = 0; i < a_now.count; i++) {
+            TERMINATE(a_now.apps[i].name);
+            TERMINATE(a_now.apps[i].group);
+        }
+        s->apps_flags = a_now.flags;
+        strlcpy(s->apps_why, a_now.why, sizeof s->apps_why);
+    }
+    if (a_valid && a_prev_valid && ms > 0 && (a_now.flags & HWINFO_APP_ENERGY_ON)) {
+        if (a_now.kernel_uj >= a_prev.kernel_uj)
+            s->apps_kernel_mw = (int64_t)((a_now.kernel_uj - a_prev.kernel_uj) / ms);
+        if (a_now.others_uj >= a_prev.others_uj)
+            s->apps_others_mw = (int64_t)((a_now.others_uj - a_prev.others_uj) / ms);
+        for (uint32_t i = 0; i < a_now.count; i++) {
+            const struct hwinfo_app_energy_entry *n = &a_now.apps[i];
+            uint64_t before = n->energy_uj;             /* new since the last: all of it */
+            for (uint32_t k = 0; k < a_prev.count && k < HWINFO_APPS_MAX; k++)
+                if (a_prev.apps[k].pid == n->pid)
+                    before = a_prev.apps[k].energy_uj;
+            int64_t mw = n->energy_uj >= before ? (int64_t)((n->energy_uj - before) / ms) : 0;
+            uint32_t at = s->app_count;
+            if (at == APP_TOP) {
+                uint32_t low = 0;
+                for (uint32_t j = 1; j < APP_TOP; j++)
+                    if (s->apps[j].energy_uj < s->apps[low].energy_uj)
+                        low = j;
+                if (s->apps[low].energy_uj >= n->energy_uj)
+                    continue;
+                at = low;
+            } else {
+                s->app_count++;
+            }
+            s->apps[at].pid = n->pid;
+            strlcpy(s->apps[at].name, n->name, sizeof s->apps[at].name);
+            s->apps[at].mw = mw;
+            s->apps[at].energy_uj = n->energy_uj;
+        }
+        /* Most energy since it started first. */
+        for (uint32_t i = 1; i < s->app_count; i++)
+            for (uint32_t j = i; j > 0 && s->apps[j].energy_uj > s->apps[j - 1].energy_uj; j--) {
+                struct app_power t = s->apps[j];
+                s->apps[j] = s->apps[j - 1];
+                s->apps[j - 1] = t;
+            }
+    }
+
+    /* The devices' power states: configuration space reads, every 5 s. */
+    if (!dp_valid || now - dp_ms >= 5000) {
+        rc = hwinfo(HWINFO_DEVICE_POWER, &dp, sizeof dp, 0);
+        dp_valid = answer_ok(rc, &dp, sizeof dp, why, sizeof why);
+        if (dp_valid && dp.count > HWINFO_PCI_MAX)
+            dp.count = HWINFO_PCI_MAX;
+        for (uint32_t i = 0; dp_valid && i < dp.count; i++) {
+            TERMINATE(dp.fns[i].driver);
+            TERMINATE(dp.fns[i].why);
+        }
+        dp_ms = now;
+    }
+    s->devpower_valid = dp_valid;
+    s->devpower_count = dp_valid ? dp.count : 0;
+    s->devpower_flags = dp_valid ? dp.flags : 0;
+    if (dp_valid)
+        memcpy(s->devpower, dp.fns, sizeof dp.fns[0] * dp.count);
+}
+
 static void build_unreadable(struct snapshot *s)
 {
     build_thermal(s);
@@ -1553,6 +1828,7 @@ static void take_sample(bool reset)
     build_watchdog(s);
     build_cpu_power(s, start);
     build_unreadable(s);
+    build_power_kit(s, start);
     copy_services(s);
     finalize(s, reset);
 

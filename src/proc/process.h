@@ -251,6 +251,14 @@ struct process {
     /* CPU time of threads that have left, in ns (process_cpu_time_ns adds
      * the live ones'). */
     uint64_t           ended_threads_ns;
+    /* The power kit (docs/POWER.md), under the process lock: wake-ups of
+     * threads that have left (live ones' are in their threads), the
+     * ESTIMATED package energy charged to it, and its CPU time at the
+     * last estimate round (process_energy_round). */
+    uint64_t           ended_wakeups, ended_timer_wakeups;
+    uint64_t           energy_uj;
+    uint64_t           energy_mark_ns;
+    uint64_t           energy_round_ns;     /* the round's share, between passes */
     /* The exit group (above): set by the first thread in process_exit. */
     bool               exiting;
     /* A thread left: THREAD_JOIN and the exiter wait here. */
@@ -785,6 +793,35 @@ size_t process_snapshot(struct process_info *out, size_t max);
  * kernel buffer is needed and the lock is held only briefly per piece.
  */
 size_t process_list(struct process_entry *out, size_t max, int64_t after_pid);
+
+/*
+ * The power kit (docs/POWER.md, src/drivers/power/): the per-program
+ * energy ESTIMATE. One round shares `energy_uj` (the package energy RAPL
+ * counted since the last round) among the programs by the CPU time each
+ * used since the last round, out of `busy_ns` (every CPU's busy time in
+ * the round; the larger of it and the programs' sum is the whole), and
+ * charges each share to the program and to its resource group. Returns
+ * what the programs got; *programs_ns their CPU time in the round,
+ * *ended_ns that of programs that were freed during it (their share is
+ * not given to anyone), *whole_ns the whole it was shared out of. With
+ * energy_uj 0 it only moves the marks (the first round). Process lock
+ * only, no sleeping: the kernel watchdog's thread calls it once a second.
+ */
+uint64_t process_energy_round(uint64_t energy_uj, uint64_t busy_ns, uint64_t *programs_ns,
+                              uint64_t *ended_ns, uint64_t *whole_ns);
+
+/* HWINFO_APP_ENERGY's program and group lists: every program (`all`) or
+ * only those of `uid` (the rest summed into others_*). */
+struct hwinfo_app_energy;
+void process_energy_snapshot(struct hwinfo_app_energy *out, uint32_t uid, bool all);
+
+/* HWINFO_WAKEUPS's program threads: every one (`all`) or only `uid`'s
+ * (the rest summed into *hidden, *hidden_timer). Copies up to `max`,
+ * returns how many; *total how many there are (listed or not). */
+struct hwinfo_wakeup_thread;
+size_t process_wakeup_threads(struct hwinfo_wakeup_thread *out, size_t max, uint32_t uid,
+                              bool all, size_t *total, uint64_t *hidden,
+                              uint64_t *hidden_timer);
 /*
  * For SYS_STATS (abi/stats.h): one program in detail, as `asker` may see
  * it (another account's working directory stays hidden unless the asker

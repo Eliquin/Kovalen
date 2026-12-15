@@ -30,11 +30,12 @@
 #                    locked, says why and tries again every 30 s - it
 #                    never asks for a login (docs/SERVICES.md section 13)
 #
-# Each boots the entry by its place in the menu (default_entry), with one
-# word added to it: test-keep-default-password, so the script can log in
-# as root with the built-in password without choosing a new one. A
-# release kernel ignores that word (it weakens security), so the release
-# case chooses a new password as an owner would.
+# Each boots the entry by its place in the menu (default_entry), with two
+# words added to it: test-keep-default-password, so the script can log in
+# as root with the built-in password without choosing a new one (a
+# release kernel ignores that word: it weakens security, so the release
+# case chooses a new password as an owner would), and sata=rw - the
+# system disk here is SATA, read-only without it (G6).
 # Options: TIMEOUT=s (seconds per step, default 150); ONLY=CASE runs one.
 # =============================================================================
 set -u
@@ -56,7 +57,7 @@ pick_rescue() {
     grep -qxF "    cmdline: $line" "$conf" ||
         { echo "pick_rescue: no entry with cmdline '$line'" >&2; return 1; }
     sed -i "s/^timeout: .*/timeout: 1\ndefault_entry: $n/" "$conf"
-    sed -i "s/^    cmdline: $line\$/    cmdline: $line test-keep-default-password/" "$conf"
+    sed -i "s/^    cmdline: $line\$/    cmdline: $line test-keep-default-password sata=rw/" "$conf"
 }
 
 # The steps typed at the console, per case.

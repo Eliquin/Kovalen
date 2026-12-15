@@ -163,17 +163,19 @@ static struct spinlock mappings_lock = SPINLOCK_INIT("acpi mappings");
  * acpikeep=off keeps none. `acpi` in the shell counts the mappings made,
  * reused and unmapped; `cpus tlb` names who still unmaps.
  *
- * ONLY WHAT NOBODY ELSE CAN GET. A mapping stays only if none of its
- * pages is memory the kernel hands out or maps another way: free RAM,
- * the bootloader's memory (the page allocator takes it after startup),
- * the kernel's own, the framebuffer (mapped write-combining). Those are
- * unmapped at once, as before: a page of RAM can be someone's page table
- * or an uncached buffer a moment later, and must not keep a second,
- * write-back way in. What remains - ACPI tables and NVS, reserved ranges
- * and device registers outside the memory map - never changes owner: the
- * tables and NVS are never given to the page allocator, and a register
- * keeps its address. A kept mapping of such a range is exactly the one a
- * new AcpiOsMapMemory would build.
+ * ONLY WHAT NOBODY ELSE CAN GET. A mapping stays only if every one of
+ * its pages lies in ACPI memory (the tables), ACPI NVS or a reserved
+ * range of the memory map. Memory the kernel hands out or maps another
+ * way - free RAM, the bootloader's memory (the page allocator takes it
+ * after startup), the kernel's own, the framebuffer (mapped write-
+ * combining) - is unmapped at once, as before: a page of RAM can be
+ * someone's page table or an uncached buffer a moment later, and must
+ * not keep a second, write-back way in. Device registers outside the
+ * memory map are unmapped at once too (G6): a PCI BAR may be moved and a
+ * hot-plugged device may appear at an address nobody owned before. What
+ * is kept never changes owner: tables, NVS and reserved ranges are never
+ * given to the page allocator. A kept mapping of such a range is exactly
+ * the one a new AcpiOsMapMemory would build.
  *
  * Who calls AcpiOsUnmapMemory: the table manager (tables, their headers,
  * the RSDP: ACPI memory or the BIOS area), the deactivation of a
@@ -194,52 +196,118 @@ static uint64_t kept_pages;             /* all of kept: mappings_lock      */
 static uint64_t kept_clock;
 static bool     keep_allowed = true;
 
-/* Is [pa, pa + length) RAM or firmware memory the direct map may cache
- * (so it must be mapped write-back too)? */
-static bool range_is_memory(uint64_t pa, uint64_t length)
+/* The end of a memory map entry, never wrapping (the map is the
+ * bootloader's; a bad entry must not make the checks below wrap). */
+static uint64_t region_end(const struct boot_memory_region *r)
+{
+    return r->length > UINT64_MAX - r->base ? UINT64_MAX : r->base + r->length;
+}
+
+/* Does [pa, pa + length) touch an entry of the map with type `type`?
+ * length > 0; pa + length must not wrap (the callers check). */
+static bool touches(uint64_t pa, uint64_t length, const bool *types)
 {
     const struct boot_info *boot = boot_info();
+    uint64_t end = pa + length;
     for (size_t i = 0; i < boot->memory_count; i++) {
         const struct boot_memory_region *r = &boot->memory[i];
-        if (pa >= r->base + r->length || pa + length <= r->base)
+        if (r->length == 0 || pa >= region_end(r) || end <= r->base)
             continue;
-        switch (r->type) {
-        case BOOT_MEMORY_USABLE:
-        case BOOT_MEMORY_ACPI_RECLAIMABLE:
-        case BOOT_MEMORY_ACPI_NVS:
-        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE:
-        case BOOT_MEMORY_KERNEL:
+        if ((unsigned)r->type <= BOOT_MEMORY_UNKNOWN && types[r->type])
             return true;
-        default:
-            break;
-        }
     }
     return false;
 }
 
+/* RAM or firmware memory the direct map may cache: mapped write-back. */
+static const bool cached_types[BOOT_MEMORY_UNKNOWN + 1] = {
+    [BOOT_MEMORY_USABLE] = true, [BOOT_MEMORY_ACPI_RECLAIMABLE] = true,
+    [BOOT_MEMORY_ACPI_NVS] = true, [BOOT_MEMORY_BOOTLOADER_RECLAIMABLE] = true,
+    [BOOT_MEMORY_KERNEL] = true,
+};
+
+/* Memory the kernel hands out or maps its own way (free RAM, the
+ * bootloader's - given to the page allocator after the boot -, the
+ * kernel's image, the screen, broken RAM): AML never reaches it. */
+static const bool os_types[BOOT_MEMORY_UNKNOWN + 1] = {
+    [BOOT_MEMORY_USABLE] = true, [BOOT_MEMORY_BOOTLOADER_RECLAIMABLE] = true,
+    [BOOT_MEMORY_KERNEL] = true, [BOOT_MEMORY_FRAMEBUFFER] = true, [BOOT_MEMORY_BAD] = true,
+};
+
+/* Is [pa, pa + length) RAM or firmware memory the direct map may cache
+ * (so it must be mapped write-back too)? */
+static bool range_is_memory(uint64_t pa, uint64_t length)
+{
+    return touches(pa, length, cached_types);
+}
+
+/* Is every page of [first, first + pages pages) inside one entry of the
+ * map that is ACPI memory, NVS or reserved? Device registers outside the
+ * map are NOT: a PCI BAR can be moved, a hot-plugged device can appear
+ * there (G6). */
+static bool range_is_firmware_owned(uint64_t first, uint64_t pages)
+{
+    const struct boot_info *boot = boot_info();
+    for (uint64_t p = 0; p < pages; p++) {
+        uint64_t page = first + p * PAGE_SIZE;
+        bool covered = false;
+        for (size_t i = 0; i < boot->memory_count && !covered; i++) {
+            const struct boot_memory_region *r = &boot->memory[i];
+            uint64_t size = region_end(r) - r->base;
+            covered = (r->type == BOOT_MEMORY_ACPI_RECLAIMABLE ||
+                       r->type == BOOT_MEMORY_ACPI_NVS || r->type == BOOT_MEMORY_RESERVED) &&
+                      size >= PAGE_SIZE && page >= r->base && page - r->base <= size - PAGE_SIZE;
+        }
+        if (!covered)
+            return false;
+    }
+    return true;
+}
+
 /* May a mapping of the pages [first, first + pages) stay once ACPICA is
- * done with it (MAPPINGS KEPT FOR REUSE: "only what nobody else can get")? */
+ * done with it (MAPPINGS KEPT FOR REUSE: "only what nobody else can get")?
+ * Only ACPI memory, NVS and reserved ranges, none of the kernel's. */
 static bool range_stays_put(uint64_t first, uint64_t pages)
 {
     if (pages > KEPT_MAX_PAGES)
         return false;
-    uint64_t end = first + pages * PAGE_SIZE;
-    const struct boot_info *boot = boot_info();
-    for (size_t i = 0; i < boot->memory_count; i++) {
-        const struct boot_memory_region *r = &boot->memory[i];
-        if (first >= r->base + r->length || end <= r->base)
-            continue;
-        switch (r->type) {
-        case BOOT_MEMORY_USABLE:
-        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE:
-        case BOOT_MEMORY_KERNEL:
-        case BOOT_MEMORY_FRAMEBUFFER:
-            return false;
-        default:
-            break;
-        }
-    }
-    return true;
+    return range_is_firmware_owned(first, pages) &&
+           !touches(first, pages * PAGE_SIZE, os_types);
+}
+
+/*
+ * AML KEPT OFF THE KERNEL'S MEMORY (G6). The firmware's AML may declare a
+ * SystemMemory operation region anywhere and write it, and so may a
+ * register block in a table (AcpiOsReadMemory/WriteMemory). Real firmware
+ * points them at its own memory (ACPI NVS, reserved ranges) and at device
+ * registers; a region over RAM the kernel hands out would let a firmware
+ * bug - or a planted SSDT - write page tables, a program's memory or the
+ * kernel itself through a write-back mapping of its own. So such a range
+ * is refused: the AML gets an error (AE_AML_ILLEGAL_ADDRESS), the kernel
+ * keeps running. The first refusal is logged with its address; later
+ * ones only counted (the `acpi` summary), as a GPE method can repeat.
+ */
+static uint64_t memory_refused;
+
+bool aml_os_memory_allowed(uint64_t pa, uint64_t length, const char *what)
+{
+    if (length == 0)
+        return true;
+    bool wraps = pa + length < pa;
+    if (!wraps && !touches(pa, length, os_types))
+        return true;
+    uint64_t n = __atomic_add_fetch(&memory_refused, 1, __ATOMIC_RELAXED);
+    aml_count_error();
+    if (n == 1)
+        klog_warn("ACPI: the firmware's %s at %#lx (%lu bytes) is the kernel's memory "
+                  "(RAM, the kernel, the screen): refused; later refusals are only counted",
+                  what, (unsigned long)pa, (unsigned long)length);
+    return false;
+}
+
+uint64_t aml_os_memory_refused(void)
+{
+    return __atomic_load_n(&memory_refused, __ATOMIC_RELAXED);
 }
 
 /* Take the kept mapping of exactly these pages with exactly this cache
@@ -380,22 +448,29 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
     uint64_t first = ALIGN_DOWN(Where, PAGE_SIZE);
     uint64_t pages = (ALIGN_UP(Where + Length, PAGE_SIZE) - first) / PAGE_SIZE;
     unsigned cached = VMM_WRITE, uncached = VMM_WRITE | VMM_UNCACHED;
-    bool memory = range_is_memory(Where, Length);
-    const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
 
-    /* A kept mapping of these pages first. Both cache types are looked
-     * for: the second is only ever kept when the first could not be made
-     * (the direct map knows better, below) - and still could not be. */
+    /* A kept mapping of these pages first - before anything walks the
+     * memory map (hundreds of entries on a machine with many boot files:
+     * a reuse must stay cheap). Both cache types are looked for: the
+     * second is only ever kept when the first could not be made (the
+     * direct map knows better, below) - and still could not be. A kept
+     * mapping was keepable when it was made, and a range's type never
+     * changes. */
     uintptr_t base = 0;
-    unsigned type = types[0];
+    unsigned type = cached;
+    const unsigned either[2] = { cached, uncached };
     uint64_t flags = spin_lock_irqsave(&mappings_lock);
     for (int i = 0; i < 2 && base == 0; i++)
-        if ((base = kept_take(first, pages, types[i])) != 0)
-            type = types[i];
+        if ((base = kept_take(first, pages, either[i])) != 0)
+            type = either[i];
     spin_unlock_irqrestore(&mappings_lock, flags);
+    bool keepable = true;
     if (base != 0) {
         __atomic_add_fetch(&aml_counters.maps_reused, 1, __ATOMIC_RELAXED);
     } else {
+        bool memory = range_is_memory(Where, Length);
+        const unsigned types[2] = { memory ? cached : uncached, memory ? uncached : cached };
+        type = types[0];
         void *address = vmm_map_physical(Where, Length, types[0]);
         if (address == NULL) {          /* the direct map knows better */
             type = types[1];
@@ -407,6 +482,7 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
         }
         base = ALIGN_DOWN((uintptr_t)address, PAGE_SIZE);
         __atomic_add_fetch(&aml_counters.maps_made, 1, __ATOMIC_RELAXED);
+        keepable = range_stays_put(first, pages);
     }
     m->address = (void *)(base + (Where - first));
     m->size = Length;
@@ -414,7 +490,7 @@ void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
     m->first = first;
     m->pages = pages;
     m->flags = type;
-    m->keepable = range_stays_put(first, pages);
+    m->keepable = keepable;
     flags = spin_lock_irqsave(&mappings_lock);
     m->next = mappings;
     mappings = m;
@@ -670,6 +746,8 @@ struct work_queue {
     struct work      slots[WORK_SLOTS];
     unsigned         head, count;
     unsigned         running;           /* a worker is inside a function */
+    struct thread   *worker;            /* the thread that serves it     */
+    bool             waiting;           /* that thread waits in AcpiOsWaitEventsComplete */
     struct semaphore ready;
     const char      *name;
 };
@@ -711,11 +789,20 @@ static int worker_main(void *argument)
 {
     struct work_queue *q = argument;
     bool events = q == &events_queue;
+    __atomic_store_n(&q->worker, thread_current(), __ATOMIC_RELEASE);
+    uint32_t ec_wait_ms = 500;
     for (;;) {
         if (events) {
-            /* Twice a second without work: look at the EC ourselves. */
-            if (semaphore_down_timeout(&q->ready, 500) != 0) {
-                aml_ec_poll();
+            /* Without work: look at the EC ourselves when ec.c says (twice
+             * a second, less while its GPE works), and switch GPEs back on
+             * when their storm pause ends (aml.c). */
+            uint64_t now = timer_uptime_ms();
+            uint64_t due = aml_gpe_poll(now);
+            uint64_t wait = ec_wait_ms;
+            if (due != 0 && (due <= now || due - now < wait))
+                wait = due > now ? due - now : 1;
+            if (semaphore_down_timeout(&q->ready, wait) != 0) {
+                ec_wait_ms = aml_ec_poll();
                 continue;
             }
         } else {
@@ -773,21 +860,80 @@ static bool queue_idle(struct work_queue *q)
     return idle;
 }
 
-/* Wait (at most AML_FOREVER_LIMIT_MS) until all deferred work is done.
- * A worker itself must not wait for its own queue. */
+/* Has the other queue's worker nothing left that we could wait for? Its
+ * work is done - or it is itself waiting in AcpiOsWaitEventsComplete,
+ * for us (each waiting for the other would last the whole limit). */
+static bool other_done(struct work_queue *q)
+{
+    return queue_idle(q) || __atomic_load_n(&q->waiting, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Wait (at most AML_FOREVER_LIMIT_MS) until all deferred work is done.
+ * ACPICA calls this when a handler is removed (a GPE's, a notify
+ * handler), to be sure no queued call to it is still to come. Called by
+ * one of the workers themselves - a GPE method or an EC query that ends
+ * up removing a handler - it must not wait for its own queue: the work it
+ * would wait for is behind the very call it is in, and it waited the full
+ * 30 s before G6. So a worker waits only for the OTHER queue, and not
+ * even that while the other worker is waiting too.
+ */
 void AcpiOsWaitEventsComplete(void)
 {
     if (in_interrupt())
         return;
+    struct thread *self = thread_current();
+    struct work_queue *mine = NULL, *other = NULL;
+    if (self != NULL && self == __atomic_load_n(&events_queue.worker, __ATOMIC_ACQUIRE)) {
+        mine = &events_queue;
+        other = &notify_queue;
+    } else if (self != NULL &&
+               self == __atomic_load_n(&notify_queue.worker, __ATOMIC_ACQUIRE)) {
+        mine = &notify_queue;
+        other = &events_queue;
+    }
+    if (mine != NULL)
+        __atomic_store_n(&mine->waiting, true, __ATOMIC_RELEASE);
     uint64_t deadline = timer_uptime_ms() + AML_FOREVER_LIMIT_MS;
-    while (!(queue_idle(&events_queue) && queue_idle(&notify_queue))) {
+    for (;;) {
+        bool done = mine != NULL ? other_done(other)
+                                 : queue_idle(&events_queue) && queue_idle(&notify_queue);
+        if (done)
+            break;
         if (timer_uptime_ms() >= deadline) {
             klog_warn("ACPI: deferred work still running after %u s; not waiting longer",
                       AML_FOREVER_LIMIT_MS / 1000);
-            return;
+            break;
         }
         thread_sleep_ms(1);
     }
+    if (mine != NULL)
+        __atomic_store_n(&mine->waiting, false, __ATOMIC_RELEASE);
+}
+
+/* Tests: AcpiOsWaitEventsComplete from inside the events worker; how long
+ * it took, in ms (-1: it could not be queued). */
+static volatile int64_t wait_from_worker_ms = -2;
+
+static void wait_from_worker(void *context)
+{
+    (void)context;
+    uint64_t start = timer_uptime_ms();
+    AcpiOsWaitEventsComplete();
+    __atomic_store_n(&wait_from_worker_ms, (int64_t)(timer_uptime_ms() - start),
+                     __ATOMIC_RELEASE);
+}
+
+int64_t aml_os_test_wait_from_worker(void)
+{
+    __atomic_store_n(&wait_from_worker_ms, -2, __ATOMIC_RELEASE);
+    if (ACPI_FAILURE(AcpiOsExecute(OSL_GPE_HANDLER, wait_from_worker, NULL)))
+        return -1;
+    uint64_t deadline = timer_uptime_ms() + AML_FOREVER_LIMIT_MS + 5000;
+    while (__atomic_load_n(&wait_from_worker_ms, __ATOMIC_ACQUIRE) == -2 &&
+           timer_uptime_ms() < deadline)
+        thread_sleep_ms(5);
+    return __atomic_load_n(&wait_from_worker_ms, __ATOMIC_ACQUIRE);
 }
 
 /* ---- time ------------------------------------------------------------------ */
@@ -847,6 +993,8 @@ ACPI_STATUS AcpiOsReadMemory(ACPI_PHYSICAL_ADDRESS Address, UINT64 *Value, UINT3
 {
     if (Width != 8 && Width != 16 && Width != 32 && Width != 64)
         return AE_BAD_PARAMETER;
+    if (!aml_os_memory_allowed(Address, Width / 8, "register"))
+        return AE_AML_ILLEGAL_ADDRESS;
     volatile void *p = AcpiOsMapMemory(Address, Width / 8);
     if (p == NULL)
         return AE_BAD_ADDRESS;
@@ -864,6 +1012,8 @@ ACPI_STATUS AcpiOsWriteMemory(ACPI_PHYSICAL_ADDRESS Address, UINT64 Value, UINT3
 {
     if (Width != 8 && Width != 16 && Width != 32 && Width != 64)
         return AE_BAD_PARAMETER;
+    if (!aml_os_memory_allowed(Address, Width / 8, "register"))
+        return AE_AML_ILLEGAL_ADDRESS;
     volatile void *p = AcpiOsMapMemory(Address, Width / 8);
     if (p == NULL)
         return AE_BAD_ADDRESS;

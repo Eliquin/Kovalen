@@ -283,6 +283,22 @@ struct group {
     char    detail[80];             /* "Intel(R) Core(TM) i7-10750H"         */
 };
 
+/* The power kit's lists on the Power page (view_power.c). */
+#define WAKE_TOP 10
+struct wake_source {
+    char     kind[12];              /* "interrupt", "timer", "IPI", "thread"  */
+    char     name[48];
+    int64_t  per_s_milli;           /* wake-ups a second x 1000              */
+};
+#define APP_TOP 10
+struct app_power {
+    int64_t  pid;
+    char     name[32];
+    int64_t  mw;                    /* ESTIMATE over the last sample, in mW
+                                       (UNIT_WATT's milli-units)             */
+    uint64_t energy_uj;             /* ESTIMATE since it started             */
+};
+
 /* A diagnostic finding. */
 enum severity { SEV_OK, SEV_INFO, SEV_ATTENTION, SEV_PROBLEM, SEV_UNCHECKED };
 #define FINDINGS_MAX 48
@@ -407,6 +423,27 @@ struct snapshot {
     /* The firmware view (HWINFO_FIRMWARE): false on a kernel without it. */
     bool     firmware_valid;
     struct hwinfo_firmware firmware;
+    /* The power kit (docs/POWER.md; sample.c, build_power_kit): false on
+     * a kernel without HWINFO_ENERGY. The meters as answered; what the
+     * Power page needs from the other three answers, worked out from two
+     * samples (rates per second, energy since the last sample). */
+    bool     kit_valid;
+    struct hwinfo_energy energy;
+    uint64_t kit_ms;                /* the sample time the rates span         */
+    bool     devpower_valid;        /* HWINFO_DEVICE_POWER (every 5 s)        */
+    uint32_t devpower_count, devpower_flags;
+    struct hwinfo_devpower_fn devpower[HWINFO_PCI_MAX];
+    bool     wake_valid;            /* HWINFO_WAKEUPS and two samples         */
+    uint32_t wake_count;            /* entries in wake[] (the busiest first)  */
+    uint64_t wake_total_milli;      /* every source together, per second x 1000 */
+    struct wake_source wake[WAKE_TOP];
+    bool     apps_valid;            /* HWINFO_APP_ENERGY answered             */
+    uint32_t apps_flags;            /* HWINFO_APP_ENERGY_*                    */
+    char     apps_why[64];
+    uint32_t app_count;             /* entries in apps[] (the most first)     */
+    struct app_power apps[APP_TOP];
+    int64_t  apps_kernel_mw;        /* the kernel's threads, ESTIMATE, mW     */
+    int64_t  apps_others_mw;        /* other accounts' programs, mW           */
 };
 
 /* The fans, in words: a short value ("controlled by the firmware") and
@@ -427,6 +464,16 @@ struct info_row {
 size_t power_battery_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
 size_t power_policy_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
 size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+/* The power kit's cards (view_power.c; docs/POWER.md). Every value ends
+ * in what it is: measured power, measured energy, estimate, activity only,
+ * or unavailable with the reason. */
+size_t power_where_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_cpu_energy_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_wakeup_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_device_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+size_t power_app_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
+/* MSR 0xE2's package C-state limit in words ("PC10, locked by the firmware"). */
+void power_cst_limit_text(const struct hwinfo_energy *e, char *out, size_t size);
 size_t firmware_summary_rows(const struct snapshot *snap, char rows[][2][120], size_t max);
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */

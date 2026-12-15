@@ -164,8 +164,11 @@ static void parse_bios(const struct record *r, struct hwinfo_smbios *out)
     if (rom == 0xFF) {
         /* SMBIOS 3.1: bits 13:0 the size, 15:14 the unit (MB, GB). */
         uint16_t ext = field16(r, 0x18, 0);
-        uint32_t units = ext & 0x3FFF;
-        out->bios_rom_kb = (ext >> 14) == 0 ? units * 1024 : (ext >> 14) == 1 ? units * 1024 * 1024 : 0;
+        uint64_t units = ext & 0x3FFF;
+        /* In 64 bits: 16383 GB is more KiB than 32 bits hold (G6: the
+         * product wrapped). Beyond 4 TiB of BIOS ROM the field saturates. */
+        uint64_t kb = (ext >> 14) == 0 ? units * 1024 : (ext >> 14) == 1 ? units * 1024 * 1024 : 0;
+        out->bios_rom_kb = kb > UINT32_MAX ? UINT32_MAX : (uint32_t)kb;
     } else if (r->length > 0x09) {
         out->bios_rom_kb = 64u * ((uint32_t)rom + 1);
     }

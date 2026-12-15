@@ -120,6 +120,33 @@ size_t thread_kernel_snapshot(struct kernel_thread_info *out, size_t max, size_t
     return count;
 }
 
+size_t thread_kernel_wakeups(struct kernel_thread_wakeups *out, size_t max, size_t *total)
+{
+    size_t count = 0, all = 0;
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_threads_lock);
+    list_for_each(node, &sched_all_threads) {
+        const struct thread *t = list_entry(node, struct thread, all_node);
+        /* The same threads as thread_kernel_snapshot. */
+        if (t->process != NULL || t->id == 0 || t->state == THREAD_DEAD)
+            continue;
+        all++;
+        if (count == max)
+            continue;
+        struct kernel_thread_wakeups *w = &out[count++];
+        w->id = t->id;
+        memcpy(w->name, t->name, THREAD_NAME_MAX);
+        w->name[THREAD_NAME_MAX - 1] = '\0';
+        w->wakeups = __atomic_load_n(&t->wakeups, __ATOMIC_RELAXED);
+        w->timer_wakeups = __atomic_load_n(&t->timer_wakeups, __ATOMIC_RELAXED);
+    }
+    raw_spin_unlock(&sched_threads_lock);
+    irq_restore(flags);
+    if (total != NULL)
+        *total = all;
+    return count;
+}
+
 size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max)
 {
     size_t count = 0;
@@ -202,6 +229,27 @@ void sched_get_stats(struct sched_stats *out)
     out->cpus = cpus;
     out->idle_ms = idle_ns / NS_PER_MS;
     out->total_ms = total_ns / NS_PER_MS;
+}
+
+uint64_t sched_busy_ns(void)
+{
+    uint64_t busy = 0;
+    uint64_t online = sched_running ? smp_online_cpus() : 0;
+    uint64_t flags = irq_save();
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL ||
+            __atomic_load_n(&c->current, __ATOMIC_RELAXED) == NULL)
+            continue;
+        struct run_queue *rq = rq_of(i);
+        raw_spin_lock(&rq->lock);
+        uint64_t total, idle;
+        cpu_times(rq, c, timer_uptime_ns(), &total, &idle);
+        raw_spin_unlock(&rq->lock);
+        busy += total > idle ? total - idle : 0;
+    }
+    irq_restore(flags);
+    return busy;
 }
 
 size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max)

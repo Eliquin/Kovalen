@@ -82,6 +82,14 @@
 #define POLL_BUSY_MS        2           /* while connecting / traffic    */
 #define POLL_CONNECTED_MS   5
 #define POLL_IDLE_MS        50
+/* With a driver whose interrupts kick the thread (hw->interrupts), the
+ * rounds come when something happened; the timed ones are only a safety
+ * net, and the protocol's own timers (400 ms and more) need no more than
+ * POLL_IRQ_BUSY_MS (K381: 200-500 wake-ups a second, polled, while
+ * connected; about 10 plus the card's interrupts with them). */
+#define POLL_IRQ_BUSY_MS    20
+#define POLL_IRQ_SAFETY_MS  100
+#define WAKEUPS_LOG_MS      60000       /* "wake-ups a second" in the log */
 #define LINK_MBPS           54          /* legacy OFDM rates only        */
 
 enum sta_state { ST_IDLE, ST_SEARCH, ST_AUTH, ST_ASSOC, ST_HANDSHAKE, ST_CONNECTED };
@@ -162,6 +170,9 @@ static struct {
     /* The thread's rounds (poll, frames each way, timers): the longest
      * since asked (tests), and when one was last said to be slow. */
     uint64_t round_max_ns, round_slow_logged_ms;
+    /* Wake-ups of the thread (each round), said in the log once a minute
+     * while a device is there: what the thread costs the battery. */
+    uint64_t wakeups, wakeups_since_ms;
     /* netk's commands, and the handshake they may be for (the thread's
      * `handshake`, copied here so a command can be refused at once). */
     struct service_command service[SERVICE_SLOTS];
@@ -1681,6 +1692,32 @@ void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6])
     }
 }
 
+void wifi_hw_kick(struct wifi_hw *hw)
+{
+    (void)hw;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+}
+
+/* Once a minute: how often the thread woke (the battery's view of it). */
+static void count_wakeup(uint64_t now)
+{
+    sta.wakeups++;
+    if (sta.wakeups_since_ms == 0)
+        sta.wakeups_since_ms = now;
+    uint64_t span = now - sta.wakeups_since_ms;
+    if (span < WAKEUPS_LOG_MS)
+        return;
+    wifi_trace("wifi thread: %lu wake-ups in %lu s (%lu a second), driver interrupts %s",
+               (unsigned long)sta.wakeups, (unsigned long)(span / 1000),
+               (unsigned long)(sta.wakeups * 1000 / span),
+               sta.hw != NULL && sta.hw->interrupts ? "on" : "off");
+    sta.wakeups = 0;
+    sta.wakeups_since_ms = now;
+}
+
 void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
                     const char *format, ...)
 {
@@ -2089,12 +2126,18 @@ static int wifi_thread(void *unused)
             handle_store(now);
         uint32_t interval = POLL_IDLE_MS;
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
-            if (sta.state != ST_IDLE && sta.state != ST_CONNECTED)
+            count_wakeup(now);
+            if (sta.hw->interrupts) {
+                /* The card says when something arrives: only the timers. */
+                interval = sta.state != ST_IDLE && sta.state != ST_CONNECTED
+                         ? POLL_IRQ_BUSY_MS : POLL_IRQ_SAFETY_MS;
+            } else if (sta.state != ST_IDLE && sta.state != ST_CONNECTED) {
                 interval = POLL_BUSY_MS;
-            else if (sta.state == ST_CONNECTED)
+            } else if (sta.state == ST_CONNECTED) {
                 interval = now - sta.last_traffic_ms < 1000 ? POLL_BUSY_MS : POLL_CONNECTED_MS;
-            else if (sta.scanning)
+            } else if (sta.scanning) {
                 interval = POLL_CONNECTED_MS;
+            }
         }
         if (more) {
             /* Frames left: the next round now, after letting others run. */

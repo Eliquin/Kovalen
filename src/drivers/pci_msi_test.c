@@ -48,6 +48,22 @@ static const struct pci_device *find_device(uint16_t vendor, uint16_t device)
     return NULL;
 }
 
+/* Interrupts on a vector, after reads. Not one per read: a read the
+ * driver finds done by polling does not wait for its interrupt, and
+ * messages for one vector that reach a CPU before its handler has run are
+ * merged by the local APIC (one IRR bit per vector - SDM vol. 3, 11.8.4).
+ * QEMU's trace shows one MSI-X message per completion; on a busy host the
+ * vector's CPU can count fewer (G6: seen on the pre-G6 base too). So the
+ * check is that they arrive on this vector at all, waiting up to 100 ms
+ * for the last one to be handled. */
+static uint64_t msi_count_after(const struct pci_msi *m, unsigned index, uint64_t before)
+{
+    uint64_t deadline = timer_deadline_ms(100);
+    while (pci_msi_count(m, index) <= before && timer_ticks() < deadline)
+        thread_sleep_ms(1);
+    return pci_msi_count(m, index);
+}
+
 static bool messages_possible(void)
 {
     const char *reason;
@@ -151,8 +167,10 @@ static bool message_is_right(const struct pci_msi *m, const struct pci_device *d
     if (!pci_msi_hw_message(m, i, &address, &data))
         return false;
     const struct pci_msi_vector *v = &m->vectors[i];
+    uint64_t plain;
     if (!v->remapped)
-        return address == pci_msi_plain_address(v->apic_id) && data == v->vector;
+        return pci_msi_plain_address(v->apic_id, &plain) && address == plain &&
+               data == v->vector;
     uint16_t handle;
     uint64_t low, high;
     if (!iommu_ir_handle_of(address, &handle) || handle != v->handle || data != 0)
@@ -162,6 +180,21 @@ static bool message_is_right(const struct pci_msi *m, const struct pci_device *d
     uint16_t source = (uint16_t)(d->bus << 8 | d->slot << 3 | d->function);
     return (low & IRTE_PRESENT) && ((low >> 16) & 0xFF) == v->vector &&
            (high & 0xFFFF) == source && (high & IRTE_SVT_VERIFY);
+}
+
+/* G6: a plain message names its CPU in 8 bits; an x2APIC id above 255 is
+ * refused, not cut to its low byte (which would name another CPU). */
+KTEST(pci_msi_plain_message_refuses_an_x2apic_id_above_255)
+{
+    uint64_t address = 0;
+    KCHECK(pci_msi_plain_address(0, &address));
+    KCHECK_EQ(address, 0xFEE00000ull);
+    KCHECK(pci_msi_plain_address(0xFF, &address));
+    KCHECK_EQ(address, 0xFEEFF000ull);
+    address = 0x1234;
+    KCHECK(!pci_msi_plain_address(0x100, &address));
+    KCHECK(!pci_msi_plain_address(0x1FF, &address));
+    KCHECK_EQ(address, 0x1234);                 /* untouched */
 }
 
 KTEST(pci_msi_on_the_edu_device_is_programmed_proven_and_given_back)
@@ -325,7 +358,7 @@ KTEST(nvme_waits_for_msix_interrupts_one_vector_per_queue)
     for (int i = 0; i < 20; i++)
         KCHECK_EQ(nvme_read((uint64_t)i * 64, 64), 0);
     nvme_test_interrupt_info(&info);
-    KCHECK(pci_msi_count(m, 1) >= before + 20);
+    KCHECK(msi_count_after(m, 1, before) > before);
     kprintf("(20 reads: %lu interrupts, %lu sleeps) ", pci_msi_count(m, 1) - before,
             info.sleeps - sleeps);
     KCHECK_EQ(info.commands, commands + 20);
@@ -380,7 +413,7 @@ KTEST(nvme_falls_back_to_polling_when_its_interrupt_does_not_come)
     for (int i = 0; i < 10; i++)
         KCHECK_EQ(nvme_read((uint64_t)i * 64, 64), 0);
     nvme_test_interrupt_info(&info);
-    KCHECK(pci_msi_count(nvme_test_msi(), 1) >= before + 10);
+    KCHECK(msi_count_after(nvme_test_msi(), 1, before) > before);
     kprintf("(10 reads polled: %lu sleeps of 1 ms; with interrupts: %lu waits) ",
             polled_sleeps, info.sleeps - sleeps);
     KCHECK(mem_settle_like(&mem_before, 5000, &mem_after));

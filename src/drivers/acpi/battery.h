@@ -18,7 +18,8 @@
  *   - when the firmware says something changed: a Notify 0x80 (status) or
  *     0x81 (information: _BIX again) on one of those devices, or any EC
  *     query (_Qxx) - aml.c's notify handler and ec.c call battery_notify /
- *     battery_poke;
+ *     battery_poke (a query reads at most once a second: the EC raises
+ *     them for keys and fans too);
  *   - and on its own: every 30 s while discharging, every 2 min otherwise,
  *     _BIX every 10 min.
  * Programs read the result with SYS_HWINFO's HWINFO_POWER (a copy, no AML).
@@ -144,8 +145,13 @@ bool battery_running(void);
  * it was one of ours (its work is queued; nothing is evaluated here). */
 bool battery_notify(void *device, uint32_t value);
 /* An EC query ran, or anything else that may have changed the battery:
- * read everything again soon. */
+ * read everything again soon - at most once a second, however often it is
+ * called (pokes in between are merged). */
 void battery_poke(void);
+/* Start the clean shutdown for `reason` (HWINFO_POWER_REASON_*), once -
+ * the policy's own way, recorded in hwinfo_power (thermal.c: a zone at
+ * its _CRT). A test's battery_test_hook sees it instead. */
+void battery_shutdown_for(uint32_t reason);
 /* The power button was pressed (the fixed event or a PNP0C0C Notify). */
 void battery_power_button(void);
 

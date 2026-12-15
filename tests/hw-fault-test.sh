@@ -4,11 +4,13 @@
 # item 10, PLAN.md; the boot-time half is tests/hw-matrix.sh).
 #
 #   tests/hw-fault-test.sh            (make test-hw-faults; after
-#                                      `make kovalen.iso`)
+#                                      `make build/kovalen-satarw.iso`)
 #
 # QEMU breaks the hardware on purpose: its blkdebug layer makes a disk's
 # reads or writes fail, and its monitor pulls devices out and the network
-# cable. Three boots of kovalen.iso:
+# cable. Three boots of the development stick with "sata=rw" on its first
+# entry (build/kovalen-satarw.iso: without it every SATA disk is
+# read-only, and the dying disk below would never be written):
 #   1. unreadable  a SATA disk, an NVMe SSD and a USB stick whose every read
 #                  fails: each is reported by its name, nothing is mounted,
 #                  and the boot reaches the login screen.
@@ -29,8 +31,8 @@
 set -u
 W=build/hw-fault-test
 TIMEOUT="${TIMEOUT:-120}"
-ISO="${ISO:-kovalen.iso}"
-[ -f "$ISO" ] || { echo "error: $ISO is missing (make kovalen.iso)" >&2; exit 2; }
+ISO="${ISO:-build/kovalen-satarw.iso}"
+[ -f "$ISO" ] || { echo "error: $ISO is missing (make $ISO)" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 not installed" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "error: python3 is not installed" >&2; exit 2; }
 MKFS="$(command -v mkfs.fat || command -v /sbin/mkfs.fat || command -v /usr/sbin/mkfs.fat || true)"

@@ -6,9 +6,9 @@
 
 /*
  * Read the current date and time from the clock chip.
- * Returns 0, or -EIO if the chip never gives a stable, valid reading.
- * Takes up to ~1 second in the worst case (it waits for the chip's update
- * cycle to finish), so don't call it often: time_now() is the cheap way.
+ * Returns 0, or -EIO if the chip never gives a stable, valid reading
+ * within 10 ms (it waits for the chip's update cycle, under 2 ms, to
+ * finish), so don't call it often: time_now() is the cheap way.
  */
 int  rtc_read(struct date_time *out);
 
@@ -26,5 +26,11 @@ void rtc_align_start(void);
  * would not take it. The wall clock may step back here, once. */
 int  rtc_set(int64_t unix_seconds);
 bool rtc_aligned(void);
+
+/* Tests: the chip says "update in progress" for ever (true) - rtc_read
+ * must give up within its 10 ms; and one alignment pass now, in the
+ * calling thread (*polls: how many 1 ms looks it took). */
+void rtc_test_stuck(bool stuck);
+bool rtc_test_align_once(uint64_t *polls);
 
 #endif

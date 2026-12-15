@@ -135,10 +135,14 @@ void netdev_receive(struct netdev *dev, const void *frame, size_t length)
     }
     count(&dev->rx_packets, 1);
     count(&dev->rx_bytes, length);
-    if (receiver != NULL)
-        receiver(dev, frame, length);
-    else
+    netdev_receiver_t r = __atomic_load_n(&receiver, __ATOMIC_ACQUIRE);
+    if (r == NULL) {
         count(&dev->rx_dropped, 1);
+        return;
+    }
+    /* Out of the card's memory before anyone looks at it (netdev.h). */
+    memcpy(dev->rx_bounce, frame, length);
+    r(dev, dev->rx_bounce, length);
 }
 
 void netdev_count_rx_error(struct netdev *dev)
@@ -189,6 +193,49 @@ void netdev_kick(void)
     kicked = true;
     wait_queue_wake_all(&kick_queue);
     spin_unlock_irqrestore(&kick_lock, flags);
+}
+
+void netdev_poll_again(void)
+{
+    /* The net thread itself asks: the flag alone keeps it from sleeping. */
+    uint64_t flags = spin_lock_irqsave(&kick_lock);
+    kicked = true;
+    spin_unlock_irqrestore(&kick_lock, flags);
+}
+
+/* ------------------------------------------------- stuck cards (restart) -- */
+
+bool netdev_restart_allowed(struct netdev_restarts *log, uint64_t now_ms)
+{
+    if (log->given_up)
+        return false;
+    /* Forget the restarts that left the window (at[] is oldest first). */
+    unsigned keep = 0;
+    for (unsigned i = 0; i < log->count && i < NETDEV_RESTART_MAX; i++)
+        if (now_ms < log->at[i] || now_ms - log->at[i] < NETDEV_RESTART_WINDOW_MS)
+            log->at[keep++] = log->at[i];
+    log->count = keep;
+    if (log->count >= NETDEV_RESTART_MAX) {
+        log->given_up = true;
+        return false;
+    }
+    log->at[log->count++] = now_ms;
+    log->total++;
+    return true;
+}
+
+void netdev_tx_progress(struct netdev_tx_watch *w, uint64_t now_ms)
+{
+    w->progress_ms = now_ms;
+}
+
+bool netdev_tx_hung(struct netdev_tx_watch *w, bool pending, bool link_up, uint64_t now_ms)
+{
+    if (!pending || !link_up || now_ms < w->progress_ms) {
+        w->progress_ms = now_ms;
+        return false;
+    }
+    return now_ms - w->progress_ms >= NETDEV_TX_TIMEOUT_MS;
 }
 
 static int net_thread(void *unused)
