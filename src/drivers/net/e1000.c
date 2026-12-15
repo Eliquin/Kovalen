@@ -35,6 +35,22 @@
  * whether it is up; a change raises the LSC interrupt - and the net thread
  * also reads STATUS on every poll.
  *
+ * One descriptor of each ring always stays empty: TAIL == HEAD means
+ * "nothing there", so a send ring filled to the last slot would look
+ * empty to the card and stop it (the frames never sent, the ring full
+ * for good). The driver keeps `tx_clean`, the oldest frame not yet sent,
+ * and refuses a frame that would make tail meet it.
+ *
+ * A STUCK CARD (netdev.h, RECOVERING): frames waiting, the link up, and
+ * none sent for 2 s - the card is reset and its rings made again (what
+ * was waiting is dropped and counted), at most 3 times in 5 minutes.
+ *
+ * RECEIVING is bounded per poll (one lap of the ring); when the lap ends
+ * with frames still waiting the net thread is asked to poll again at once
+ * (netdev_poll_again) rather than at the next interrupt or tick. The
+ * receive tail register is written once per poll, not once per frame
+ * (every register write is a trip across the bus).
+ *
  * MSI (the 82574 has it): used when its test interrupt arrives; else the
  * legacy line as before (pci_msi.h). Not used: MSI-X, checksum
  * offloading, interrupt moderation, VLANs,
@@ -170,7 +186,12 @@ struct e1000 {
     phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
     uint32_t rx_next;                   /* next descriptor to look at          */
     uint32_t tx_tail;                   /* next free descriptor                */
+    uint32_t tx_clean;                  /* oldest frame not yet sent           */
+    bool resetting;                     /* (tx_lock) the rings are being remade */
     struct spinlock tx_lock;
+    struct netdev_tx_watch tx_watch;    /* (net thread) the watchdog          */
+    struct netdev_restarts restarts;
+    bool test_restart;                  /* e1000_test_restart asks the poll    */
     int irq;
     struct pci_msi msi;                 /* MSI, if it proved itself            */
 };
@@ -246,6 +267,19 @@ static bool read_mac(struct e1000 *e)
 
 /* -------------------------------------------------------- send, receive -- */
 
+/* Move tx_clean past every frame the card has sent. tx_lock held.
+ * Returns how many it passed. */
+static uint32_t tx_reclaim_locked(struct e1000 *e)
+{
+    uint32_t done = 0;
+    while (e->tx_clean != e->tx_tail &&
+           (((volatile struct tx_desc *)&e->tx[e->tx_clean])->status & DESC_DD)) {
+        e->tx_clean = (e->tx_clean + 1) % TX_COUNT;
+        done++;
+    }
+    return done;
+}
+
 static int e1000_transmit(struct netdev *dev, const void *frame, size_t length)
 {
     struct e1000 *e = dev->driver_data;
@@ -254,12 +288,17 @@ static int e1000_transmit(struct netdev *dev, const void *frame, size_t length)
     if (!dev->link_up)
         return -ENETDOWN;
     uint64_t flags = spin_lock_irqsave(&e->tx_lock);
+    if (e->resetting) {
+        spin_unlock_irqrestore(&e->tx_lock, flags);
+        return -EAGAIN;                         /* back in a moment */
+    }
+    tx_reclaim_locked(e);
     uint32_t i = e->tx_tail;
-    volatile struct tx_desc *d = &e->tx[i];
-    if (!(d->status & DESC_DD)) {
+    if ((i + 1) % TX_COUNT == e->tx_clean) {
         spin_unlock_irqrestore(&e->tx_lock, flags);
         return -EAGAIN;                         /* all slots still being sent */
     }
+    volatile struct tx_desc *d = &e->tx[i];
     uint8_t *buffer = e->tx_buffers + (size_t)i * BUFFER_SIZE;
     memcpy(buffer, frame, length);
     if (length < ETH_FRAME_MIN) {
@@ -296,17 +335,44 @@ static void update_link(struct e1000 *e)
                     (status & STATUS_FD) != 0);
 }
 
+static void e1000_restart(struct e1000 *e, const char *why);
+
+/* The send side's health (A STUCK CARD above): what was sent since the
+ * last look, and whether frames wait with none sent for too long. */
+static bool tx_check(struct e1000 *e)
+{
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&e->tx_lock);
+    uint32_t done = tx_reclaim_locked(e);
+    bool pending = e->tx_clean != e->tx_tail;
+    spin_unlock_irqrestore(&e->tx_lock, flags);
+    if (done > 0)
+        netdev_tx_progress(&e->tx_watch, now);
+    if (__atomic_exchange_n(&e->test_restart, false, __ATOMIC_ACQ_REL)) {
+        e1000_restart(e, "asked to by a test");
+        return false;
+    }
+    if (netdev_tx_hung(&e->tx_watch, pending, e->dev.link_up, now)) {
+        e1000_restart(e, "frames waiting and none sent for 2 s");
+        return false;
+    }
+    return true;
+}
+
 static void e1000_poll(struct netdev *dev)
 {
     struct e1000 *e = dev->driver_data;
     if (e->dead)
         return;
     update_link(e);
-    if (e->dead)
+    if (e->dead || !tx_check(e) || e->dead)
         return;
     /* At most one lap of the ring per poll, so a flood can't keep the
-     * thread here forever. */
-    for (int n = 0; n < RX_COUNT; n++) {
+     * thread here forever; then the other adapters, and this one again
+     * at once if frames still wait. */
+    uint32_t last = RX_COUNT;                   /* none given back yet */
+    int n = 0;
+    for (; n < RX_COUNT; n++) {
         uint32_t i = e->rx_next;
         volatile struct rx_desc *d = &e->rx[i];
         uint8_t status = d->status;
@@ -321,9 +387,16 @@ static void e1000_poll(struct netdev *dev)
         d->status = 0;
         d->errors = 0;
         e->rx_next = (i + 1) % RX_COUNT;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        wr(e, REG_RDT, i);                      /* give the buffer back */
+        last = i;
     }
+    if (last != RX_COUNT) {
+        /* Give the buffers back, all at once: the card owns everything up
+         * to (not including) the last one taken. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        wr(e, REG_RDT, last);
+    }
+    if (n == RX_COUNT && (((volatile struct rx_desc *)&e->rx[e->rx_next])->status & DESC_DD))
+        netdev_poll_again();
 }
 
 static const struct netdev_ops e1000_ops = {
@@ -390,11 +463,11 @@ static bool e1000_msi_setup(struct e1000 *e)
 /* ----------------------------------------------------------- starting -- */
 
 /*
- * Reset the card and bring it up. `e->regs` may be a fake page of RAM in
- * the tests: whatever the "card" does, this returns within the time limits.
- * Returns NULL, or what went wrong.
+ * Reset the card: link, MAC address, no multicast. `e->regs` may be a
+ * fake page of RAM in the tests: whatever the "card" does, this returns
+ * within the time limits. Returns NULL, or what went wrong.
  */
-static const char *e1000_start(struct e1000 *e)
+static const char *e1000_reset_hw(struct e1000 *e)
 {
     if (rd(e, REG_STATUS) == 0xFFFFFFFFu)
         return "the card does not answer (registers read all ones)";
@@ -418,22 +491,20 @@ static const char *e1000_start(struct e1000 *e)
         return "no valid MAC address (EEPROM unreadable)";
     for (int i = 0; i < 128; i++)
         wr(e, REG_MTA + 4 * i, 0);              /* no multicast */
+    return NULL;
+}
 
-    /* DMA memory: the two rings (one page each) and their buffers. */
-    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.) */
-    e->rx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->rx_phys);
-    e->tx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->tx_phys);
-    e->rx_buffers = dma_alloc_coherent(e->pci, RX_COUNT * BUFFER_SIZE, 0,
-                                       &e->rx_buffers_phys);
-    e->tx_buffers = dma_alloc_coherent(e->pci, TX_COUNT * BUFFER_SIZE, 0,
-                                       &e->tx_buffers_phys);
-    if (!e->rx || !e->tx || !e->rx_buffers || !e->tx_buffers)
-        return "out of memory for the rings";
-
+/* Both rings empty and the card told where they are; receive and send on.
+ * After a start, or after a reset of a stuck card. */
+static void e1000_rings_init(struct e1000 *e)
+{
     /* Receive: every buffer to the card (HEAD 0, TAIL at the last one -
      * one slot always stays empty, so "full" and "empty" differ). */
-    for (uint32_t i = 0; i < RX_COUNT; i++)
+    for (uint32_t i = 0; i < RX_COUNT; i++) {
         e->rx[i].address = e->rx_buffers_phys + (uint64_t)i * BUFFER_SIZE;
+        e->rx[i].status = 0;
+        e->rx[i].errors = 0;
+    }
     wr(e, REG_RDBAL, (uint32_t)e->rx_phys);
     wr(e, REG_RDBAH, (uint32_t)(e->rx_phys >> 32));
     wr(e, REG_RDLEN, RX_COUNT * sizeof(struct rx_desc));
@@ -450,10 +521,94 @@ static const char *e1000_start(struct e1000 *e)
     wr(e, REG_TDLEN, TX_COUNT * sizeof(struct tx_desc));
     wr(e, REG_TDH, 0);
     wr(e, REG_TDT, 0);
-    e->tx_tail = 0;
+    e->tx_tail = e->tx_clean = 0;
     wr(e, REG_TIPG, 0x0060200A);                /* Intel's gaps between frames */
     wr(e, REG_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
+}
+
+/* Reset the card and bring it up; NULL, or what went wrong (see
+ * e1000_reset_hw about the time limits). */
+static const char *e1000_start(struct e1000 *e)
+{
+    const char *problem = e1000_reset_hw(e);
+    if (problem != NULL)
+        return problem;
+    /* DMA memory: the two rings (one page each) and their buffers. */
+    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.) */
+    e->rx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->rx_phys);
+    e->tx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->tx_phys);
+    e->rx_buffers = dma_alloc_coherent(e->pci, RX_COUNT * BUFFER_SIZE, 0,
+                                       &e->rx_buffers_phys);
+    e->tx_buffers = dma_alloc_coherent(e->pci, TX_COUNT * BUFFER_SIZE, 0,
+                                       &e->tx_buffers_phys);
+    if (!e->rx || !e->tx || !e->rx_buffers || !e->tx_buffers)
+        return "out of memory for the rings";
+    e1000_rings_init(e);
     return NULL;
+}
+
+/* The card can't be brought back: no more DMA, no more interrupts, its
+ * link down for good. Its rings stay allocated (the card is not trusted to
+ * have stopped reading them); bus mastering goes off. Net thread. */
+static void e1000_give_up(struct e1000 *e)
+{
+    uint64_t flags = spin_lock_irqsave(&e->tx_lock);
+    e->dead = true;
+    e->resetting = false;
+    spin_unlock_irqrestore(&e->tx_lock, flags);
+    if (rd(e, REG_STATUS) != 0xFFFFFFFFu) {
+        wr(e, REG_IMC, 0xFFFFFFFFu);
+        wr(e, REG_RCTL, 0);
+        wr(e, REG_TCTL, 0);
+    }
+    if (e->pci != NULL)
+        pci_stop_dma(e->pci);
+    netdev_set_link(&e->dev, false, 0, false);
+}
+
+/*
+ * A stuck card (A STUCK CARD above): reset it and make its rings again,
+ * on the net thread (the poll is the only other user of the receive ring;
+ * senders are held off with `resetting`). The frames that were waiting
+ * are dropped and counted. Within the restart limit, else given up.
+ */
+static void e1000_restart(struct e1000 *e, const char *why)
+{
+    struct netdev *dev = &e->dev;
+    if (!netdev_restart_allowed(&e->restarts, timer_uptime_ms())) {
+        klog_warn("%s: %s - %u restarts within %u minutes is the limit; the card is not used "
+                  "until the next boot", dev->ifname, why, NETDEV_RESTART_MAX,
+                  NETDEV_RESTART_WINDOW_MS / 60000);
+        e1000_give_up(e);
+        return;
+    }
+    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELAXED);
+    klog_warn("%s: %s: resetting the card (restart %u of %u allowed within %u minutes)",
+              dev->ifname, why, e->restarts.count, NETDEV_RESTART_MAX,
+              NETDEV_RESTART_WINDOW_MS / 60000);
+    uint64_t flags = spin_lock_irqsave(&e->tx_lock);
+    e->resetting = true;
+    uint32_t dropped = (e->tx_tail + TX_COUNT - e->tx_clean) % TX_COUNT;
+    spin_unlock_irqrestore(&e->tx_lock, flags);
+
+    const char *problem = e1000_reset_hw(e);
+    if (problem != NULL) {
+        klog_warn("%s: %s after a reset; the card is not used until the next boot",
+                  dev->ifname, problem);
+        e1000_give_up(e);
+        return;
+    }
+    e1000_rings_init(e);
+    __atomic_fetch_add(&dev->tx_dropped, dropped, __ATOMIC_RELAXED);
+    flags = spin_lock_irqsave(&e->tx_lock);
+    e->resetting = false;
+    spin_unlock_irqrestore(&e->tx_lock, flags);
+    netdev_tx_progress(&e->tx_watch, timer_uptime_ms());
+    if (dev->has_irq) {
+        (void)rd(e, REG_ICR);
+        wr(e, REG_IMS, INT_WANTED);
+    }
+    update_link(e);
 }
 
 /* Give the memory back after a failed start (the card is reset first, so
@@ -473,6 +628,33 @@ static void e1000_cleanup(struct e1000 *e)
     e->tx = NULL;
     e->rx_buffers = e->tx_buffers = NULL;
     e->rx_phys = e->tx_phys = e->rx_buffers_phys = e->tx_buffers_phys = 0;
+}
+
+int e1000_test_restart(struct netdev *dev, const char *why)
+{
+    if (dev->ops != &e1000_ops)
+        return -ENODEV;
+    struct e1000 *e = dev->driver_data;
+    (void)why;
+    memset(&e->restarts, 0, sizeof e->restarts);    /* tests repeat: a fresh allowance */
+    uint32_t before = __atomic_load_n(&dev->restarts, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->test_restart, true, __ATOMIC_RELEASE);
+    netdev_kick();                              /* done by its poll (net thread) */
+    uint64_t deadline = timer_deadline_ms(2000);
+    while (__atomic_load_n(&dev->restarts, __ATOMIC_RELAXED) == before && !e->dead &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(1);
+    return e->dead ? -EIO : __atomic_load_n(&dev->restarts, __ATOMIC_RELAXED) != before
+                            ? 0 : -ETIMEDOUT;
+}
+
+void e1000_test_stop_sending(struct netdev *dev)
+{
+    if (dev->ops != &e1000_ops)
+        return;
+    struct e1000 *e = dev->driver_data;
+    memset(&e->restarts, 0, sizeof e->restarts);    /* tests repeat: a fresh allowance */
+    wr(e, REG_TCTL, 0);
 }
 
 /* For the tests: start a "card" whose registers are `regs` (RAM). */

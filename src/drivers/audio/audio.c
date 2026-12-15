@@ -71,6 +71,16 @@
  * advance, nothing is heard. The old calls still say -ENODEV. If the
  * hardware breaks while playing, the null output takes over.
  *
+ * WHEN THE STREAM FAILS
+ * The driver's position() says AUDIO_POSITION_ERROR when its stream
+ * broke (HD Audio: a FIFO or descriptor error, or the position standing
+ * still while it should run - hda.h). The device is then stopped and
+ * started again from a clean ring, as after an idle stop: a click, no
+ * more. If it fails again within RECOVER_WINDOW_MS of that restart, it
+ * is not coming back: the null output takes over until the next boot
+ * (programs keep playing, unheard, their clocks right). A failure long
+ * after the last restart gets a restart of its own.
+ *
  * VOLUME
  * 0..100, and mute. With an amplifier on the path the codec does it
  * (hda_volume_to_gain maps the percentage onto its dB steps); without one
@@ -105,6 +115,7 @@
 #include "sync/spinlock.h"
 #include "mm/kheap.h"
 #include "lib/klog.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -120,6 +131,7 @@
 #define NULL_RING_FRAMES      16384     /* the null output's ring (0.34 s)       */
 #define FRAMES_PER_MS         (MIXER_RATE / 1000)
 #define OWN_STREAM_FRAMES     (AUDIO_DEFAULT_BUFFER_BYTES / AUDIO_FRAME_BYTES)
+#define RECOVER_WINDOW_MS     10000     /* a second failure this soon: broken */
 
 enum audio_state { STARTING, NONE, READY, BROKEN };
 
@@ -178,6 +190,9 @@ static struct {
     uint64_t underruns;
     uint64_t skipped;                   /* output frames underruns skipped  */
     uint64_t calm_since;                /* ms: last underrun or lead change */
+    uint64_t recoveries;                /* stream restarts (WHEN THE STREAM FAILS) */
+    uint64_t recovered_at;              /* ms: the last one (0: none yet)    */
+    unsigned inject_errors;             /* tests: position errors to pretend */
     uint64_t idle_since;                /* ms: when it went quiet (0: busy) */
     unsigned streams;                   /* audio_stream structs alive       */
     struct sound_program programs[AUDIO_PROGRAMS_MAX];
@@ -366,7 +381,8 @@ static void master_update(void)
 
 static void broken(const char *why)
 {
-    klog_warn("Sound: %s; no more sound until the next boot", why);
+    klog_warn("Sound: %s; no more sound until the next boot (programs play into nothing)",
+              why);
     if (audio.running)
         audio.dev->stop(audio.dev);
     audio.running = false;
@@ -375,14 +391,47 @@ static void broken(const char *why)
     master_update();
 }
 
+static void start_device(void);
+static void stop_device(void);
+
+/* The stream broke (WHEN THE STREAM FAILS): restart it, or give up. */
+static void stream_failed(const char *why)
+{
+    uint64_t now = timer_uptime_ms();
+    if (audio.recovered_at != 0 && now - audio.recovered_at < RECOVER_WINDOW_MS) {
+        char text[112];
+        ksnprintf(text, sizeof text, "%s again, %lu ms after it was restarted", why,
+                  (unsigned long)(now - audio.recovered_at));
+        broken(text);
+        return;
+    }
+    klog_warn("Sound: %s; restarting it", why);
+    audio.recoveries++;
+    audio.recovered_at = now;
+    stop_device();
+    start_device();                     /* (broken() if it doesn't start) */
+}
+
 /* Read where the hardware is: silence what it played, count it. False:
- * the device is gone (the null output takes over). */
+ * the device is gone or its stream failed (restarted, or the null output
+ * took over): nothing more in this pass. */
 static bool update_position(void)
 {
     struct audio_device *d = audio.dev;
     if (!audio.running)
         return true;
-    int64_t position = d->position(d);
+    int64_t position;
+    if (audio.inject_errors > 0 && !on_null_output()) {
+        audio.inject_errors--;
+        position = AUDIO_POSITION_ERROR;
+        d->fault = "the output stream failed (a test's injected error)";
+    } else {
+        position = d->position(d);
+    }
+    if (position == AUDIO_POSITION_ERROR) {
+        stream_failed(d->fault != NULL ? d->fault : "the output stream failed");
+        return false;
+    }
     if (position < 0) {
         broken("the device is gone");
         return false;
@@ -1220,6 +1269,43 @@ void audio_force_null_output(bool on)
     }
     mutex_unlock(&audio.lock);
     audio_refill_now();
+}
+
+void audio_test_inject_stream_errors(unsigned count)
+{
+    mutex_lock(&audio.lock);
+    audio.inject_errors = count;
+    mutex_unlock(&audio.lock);
+    audio_refill_now();
+}
+
+uint64_t audio_stream_recoveries(void)
+{
+    mutex_lock(&audio.lock);
+    uint64_t n = audio.recoveries;
+    mutex_unlock(&audio.lock);
+    return n;
+}
+
+bool audio_test_restore_hardware(void)
+{
+    if (started() < 0)
+        return false;
+    mutex_lock(&audio.lock);
+    bool ok = audio.hardware != NULL;
+    if (ok && state() == BROKEN) {
+        if (audio.running)
+            stop_device();
+        audio.dev = audio.hardware;
+        audio.recovered_at = 0;
+        audio.inject_errors = 0;
+        set_state(READY);
+        audio.dev->set_volume(audio.dev, audio.volume, audio.muted);
+        master_update();
+    }
+    mutex_unlock(&audio.lock);
+    audio_refill_now();
+    return ok;
 }
 
 void audio_hold_mixer_ms(unsigned ms)

@@ -17,6 +17,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#define AUDIO_POSITION_GONE   (-1)
+#define AUDIO_POSITION_ERROR  (-2)
+
 struct audio_device {
     char     name[48];              /* "Realtek ALC257"                       */
     uint8_t *ring;                  /* 48 kHz 16-bit stereo, played in a loop */
@@ -32,8 +35,13 @@ struct audio_device {
      * didn't start. */
     bool    (*start)(struct audio_device *d);
     void    (*stop)(struct audio_device *d);
-    /* The byte in the ring being played now; -1 if the device is gone. */
+    /* The byte in the ring being played now; AUDIO_POSITION_GONE if the
+     * device is gone, AUDIO_POSITION_ERROR if its stream failed (a DMA
+     * error, or no progress while it should run: `fault` says which) -
+     * the audio layer then stops and starts it once (audio.c, WHEN THE
+     * STREAM FAILS). */
     int64_t (*position)(struct audio_device *d);
+    const char *fault;
     void    (*set_volume)(struct audio_device *d, unsigned volume, bool muted);
     /* Headphones plugged in? (Switches the speakers off while they are.) */
     bool    (*check_jacks)(struct audio_device *d);

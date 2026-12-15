@@ -310,3 +310,62 @@ KTEST(audio_program_ending_mid_stream_frees_everything)
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
 }
+
+/*
+ * WHEN THE STREAM FAILS (audio.c): one failure restarts the device's
+ * stream and sound goes on from the hardware; a second one soon after
+ * hands over to the null output (programs keep playing, their clocks
+ * right). With QEMU's intel-hda the restart is the real one: the stream
+ * reset and programmed again.
+ */
+KTEST(audio_failed_stream_is_restarted_once_then_null_output)
+{
+    if (!audio_wait_ready(5000)) {
+        /* No sound device: nothing to restart (the null output plays). */
+        KCHECK(audio_uses_null_output());
+        return;
+    }
+    struct kobject *s = open_stream(AUDIO_FORMAT_S16, 2, 48000, 500, 0);
+    int16_t *quiet = kzalloc(9600 * 4);
+    KCHECK(s && quiet);
+    if (!s || !quiet)
+        goto done;
+    top_up(s, quiet, 9600 * 4);
+    thread_sleep_ms(50);
+    KCHECK(!audio_uses_null_output());
+
+    uint64_t before = audio_stream_recoveries();
+    audio_test_inject_stream_errors(1);
+    uint64_t deadline = timer_deadline_ms(1000);
+    while (audio_stream_recoveries() == before && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    KCHECK_EQ(audio_stream_recoveries(), before + 1);
+    KCHECK(!audio_uses_null_output());              /* restarted on the device */
+    /* The restarted stream moves: its clock goes on. */
+    top_up(s, quiet, 9600 * 4);
+    struct audio_stream_status a = status_of(s);
+    thread_sleep_ms(100);
+    struct audio_stream_status b = status_of(s);
+    KCHECK(b.played_frames > a.played_frames);
+
+    /* Fails again at once: the null output takes over. */
+    audio_test_inject_stream_errors(1);
+    deadline = timer_deadline_ms(1000);
+    while (!audio_uses_null_output() && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    KCHECK(audio_uses_null_output());
+    KCHECK_EQ(audio_stream_recoveries(), before + 1);
+    top_up(s, quiet, 9600 * 4);
+    a = status_of(s);
+    thread_sleep_ms(100);
+    b = status_of(s);
+    KCHECK(b.played_frames > a.played_frames);  /* still playing, unheard */
+done:
+    if (s) {
+        audio_stream_flush(s, 0);
+        kobject_put(s);
+    }
+    kfree(quiet);
+    KCHECK(audio_test_restore_hardware());          /* for the tests after this */
+    KCHECK(!audio_uses_null_output());
+}

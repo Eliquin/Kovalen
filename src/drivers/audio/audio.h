@@ -92,6 +92,13 @@ bool     audio_uses_null_output(void);
 void     audio_force_null_output(bool on);
 bool     audio_buffer_is_clean(void);
 void     audio_hold_mixer_ms(unsigned ms);
+/* Tests (audio.c, WHEN THE STREAM FAILS): the next `count` looks at the
+ * device's position report a failed stream; how many times the stream
+ * was restarted since boot; and the hardware back after the test broke
+ * it on purpose (false: there is no hardware). */
+void     audio_test_inject_stream_errors(unsigned count);
+uint64_t audio_stream_recoveries(void);
+bool     audio_test_restore_hardware(void);
 
 /* For benchmarks (netaudio_bench.c): record how late each timed pass of
  * the mixer thread woke past its 5 ms deadline (ns), while the device

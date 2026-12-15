@@ -30,6 +30,14 @@
  *
  * Nothing on the receive or send path allocates memory: the rings are
  * made once, when the adapter starts.
+ *
+ * The stack never reads a frame where the card put it: netdev_receive
+ * copies it out of the DMA buffer first (into the adapter's rx_bounce),
+ * so a card - broken, or hostile - that writes into the buffer again
+ * while the stack checks a length and then uses it can't change the
+ * frame between the two. The copy costs about 0.4 us for a full frame
+ * on QEMU (drivers.net/rx_copy_1514_bytes), a fraction of the stack's
+ * own work per frame.
  */
 #ifndef DRIVERS_NET_NETDEV_H
 #define DRIVERS_NET_NETDEV_H
@@ -90,8 +98,13 @@ struct netdev {
     /* Counters: only ever grow; updated with atomic adds. */
     uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
     uint64_t rx_dropped, tx_dropped, rx_errors, link_changes;
+    uint32_t restarts;                  /* the driver reset a stuck card (RECOVERING) */
 
     struct netdev_ipv4 ip;              /* the stack's, under its lock        */
+
+    /* netdev_receive's copy of the frame being handed to the stack: one
+     * per adapter, as each adapter receives on one thread at a time. */
+    uint8_t  rx_bounce[ETH_FRAME_MAX + 4];
 };
 
 /* Find the adapters on the PCI bus and start their drivers, and the "net"
@@ -106,6 +119,46 @@ void netdev_receive(struct netdev *dev, const void *frame, size_t length);
 void netdev_count_rx_error(struct netdev *dev);
 /* From an interrupt handler (or anywhere): "something happened, poll". */
 void netdev_kick(void);
+/* From a driver's poll that stopped at its budget with frames still
+ * waiting (a full ring): the net thread polls again at once, after the
+ * other adapters, instead of sleeping until the next interrupt or tick. */
+void netdev_poll_again(void);
+
+/*
+ * RECOVERING A STUCK CARD (e1000.c, rtl8168.c)
+ * A card that reports a system error (a PCI bus error on the Realtek), or
+ * that has frames to send and sends none for NETDEV_TX_TIMEOUT_MS while
+ * its link is up, is reset and started again by its driver - at most
+ * NETDEV_RESTART_MAX times within NETDEV_RESTART_WINDOW_MS (the same rule
+ * as the Wi-Fi firmware's, iwl.h). One more, and the card is given up
+ * until the next boot, its link down, said in the log.
+ */
+#define NETDEV_TX_TIMEOUT_MS     2000
+#define NETDEV_RESTART_MAX       3
+#define NETDEV_RESTART_WINDOW_MS (5u * 60u * 1000u)
+
+struct netdev_restarts {
+    uint64_t at[NETDEV_RESTART_MAX];    /* uptime (ms), oldest first        */
+    unsigned count;                     /* in the window                    */
+    unsigned total;                     /* since boot (the log)             */
+    bool     given_up;                  /* sticky                           */
+};
+
+/* May the card be restarted at `now_ms`? True records the restart. */
+bool netdev_restart_allowed(struct netdev_restarts *log, uint64_t now_ms);
+
+/* The transmit watchdog: when the card last made progress (a frame
+ * sent, or nothing to send). */
+struct netdev_tx_watch {
+    uint64_t progress_ms;
+};
+
+/* Note progress (a descriptor done) at `now_ms`. */
+void netdev_tx_progress(struct netdev_tx_watch *w, uint64_t now_ms);
+/* Is the transmitter hung: frames `pending`, the link up, and no progress
+ * for NETDEV_TX_TIMEOUT_MS? Without pending frames or without a link the
+ * clock starts over (a card can't send without a link). */
+bool netdev_tx_hung(struct netdev_tx_watch *w, bool pending, bool link_up, uint64_t now_ms);
 
 /* For everyone: send a frame (counts it), and look at the adapters. */
 int  netdev_transmit(struct netdev *dev, const void *frame, size_t length);
@@ -141,6 +194,16 @@ bool netdev_is_ax201(uint16_t device_id);
  * Must never hang, whatever the RAM holds. */
 const char *e1000_test_start(volatile uint8_t *regs, bool e1000e);
 const char *rtl8168_test_start(volatile uint8_t *regs);
+/* Tests: reset and restart a running e1000 adapter now, as its watchdog
+ * would (0, or -ENODEV: not an e1000; -EIO: it was given up). */
+int         e1000_test_restart(struct netdev *dev, const char *why);
+/* Tests: stop an e1000's transmitter (TCTL.EN off) behind the driver's
+ * back - a card that hangs - so its watchdog has something to find. */
+void        e1000_test_stop_sending(struct netdev *dev);
+/* Tests: the Realtek's restart on registers that are plain RAM (a chip
+ * that never leaves its reset): it must be given up within its time
+ * limits, its link down. Returns NULL or what went wrong. */
+const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs);
 const char *iwl_test_start(volatile uint8_t *regs);
 
 /* Wait for a 32-bit register to show `value` under `mask`, up to
