@@ -31,6 +31,9 @@
 #           decides what may run (fuzz_applist.c)
 #   appconf app.conf, from an app package, and the kernel's reader of its
 #           network line against it (fuzz_appconf.c)
+#   agentgrant an agent's grants as text and as the struct a program
+#           passes, and firewall rules naming an agent (fuzz_agentgrant.c;
+#           G8, abi/agent.h)
 #   musl    the musl translation layer's conversions both ways: paths,
 #           stat, dirent, socket addresses, signal frames, wait statuses,
 #           statfs, links (fuzz_musl.c; docs/MUSL.md section 8.4)
@@ -41,7 +44,7 @@ FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
 FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts searchidx fonts \
-                    applist appconf musl
+                    applist appconf musl agentgrant
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
 # interrupts and CPUs) and its kovalen.h the user library's (netk's code
@@ -96,7 +99,7 @@ FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*.h $
                          user/programs/netk/*.h user/programs/accountk/*.h \
                          src/abi/accountservice.h user/programs/search/search.h \
                          user/gfx/fontpack.h user/gfx/font.h user/gfx/gfx.h user/gfx/pixel.h \
-                         src/security/apps.h user/include/appconf.h)
+                         src/security/apps.h user/include/appconf.h src/abi/agent.h)
 
 $(FUZZ_NET_OUT)/src/%.o: src/%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
@@ -126,6 +129,11 @@ $(FUZZ_NET_DRIVER_OBJ): $(FUZZ_NET_DIR)/driver.c
 
 $(FUZZ_NET_OUT)/netfuzz-%: $(FUZZ_NET_OUT)/fuzz_%.o $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_SHIM_OBJ) \
                            $(FUZZ_NET_DRIVER_OBJ) $(FUZZ_NET_GLUE_OBJ)
+	$(FUZZ_NET_CC) -fsanitize=address,undefined $^ -o $@
+
+# The grants' and rules' text is header-only code (abi/agent.h, abi/net.h):
+# nothing of the stack to link.
+$(FUZZ_NET_OUT)/netfuzz-agentgrant: $(FUZZ_NET_OUT)/fuzz_agentgrant.o $(FUZZ_NET_DRIVER_OBJ)
 	$(FUZZ_NET_CC) -fsanitize=address,undefined $^ -o $@
 
 $(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)

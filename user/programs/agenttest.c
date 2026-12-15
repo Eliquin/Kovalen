@@ -1,0 +1,155 @@
+/*
+ * agenttest - what a program running AS AN AGENT gets from the system
+ * calls (the kernel test src/security/agents_test.c starts it with
+ * AGENT_SPAWN's path, process_spawn_agent; docs/AGENTS.md).
+ *
+ *   agenttest check FOLDER OUTSIDE PID    the whole lot (exit code =
+ *                                         failures): FOLDER is its read-
+ *                                         write grant, OUTSIDE a folder it
+ *                                         has none for (with a file x),
+ *                                         PID a program of the person's
+ *   agenttest child ID                    am I agent ID? (0 yes)
+ *   agenttest hold FILE                   open FILE, read it again and
+ *                                         again until the handle is taken
+ *                                         away (a revocation): 0, or 1
+ *                                         after 20 s
+ */
+#include "kovalen.h"
+#include "security.h"
+
+static int failures;
+
+#define EXPECT(call, expected)                                                 \
+    do {                                                                       \
+        int64_t got_ = (int64_t)(call);                                        \
+        if (got_ != (int64_t)(expected)) {                                     \
+            printf("agenttest: FAILED line %d: %s = %ld, expected %ld\n",      \
+                   __LINE__, #call, (long)got_, (long)(expected));             \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+/* A decimal number (no sign). */
+static int64_t number(const char *s)
+{
+    int64_t v = 0;
+    for (; *s >= '0' && *s <= '9'; s++)
+        v = v * 10 + (*s - '0');
+    return v;
+}
+
+static int try_open(const char *path, unsigned flags)
+{
+    int h = file_open(path, flags);
+    if (h < 0)
+        return h;
+    handle_close(h);
+    return 0;
+}
+
+static int check(const char *folder, const char *outside, int64_t person_pid)
+{
+    char path[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    struct file_info info;
+    struct agent_info me;
+    EXPECT(agent_self(&me), 0);
+    /* Its folder: everything. */
+    snprintf(path, sizeof path, "%s/made-by-agent", folder);
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    EXPECT(h >= 0, 1);
+    if (h >= 0) {
+        EXPECT(file_write(h, "hello", 5), 5);
+        handle_close(h);
+    }
+    EXPECT(try_open(path, FILE_READ), 0);
+    EXPECT(file_stat(folder, &info), 0);
+    EXPECT(try_open(folder, FILE_READ | FILE_DIRECTORY), 0);
+    /* The system's programs: readable, not writable. */
+    EXPECT(try_open("/bin/hello", FILE_READ), 0);
+    EXPECT(try_open("/bin/hello", FILE_WRITE) < 0, 1);
+    /* Outside: nothing, however spelled. */
+    snprintf(other, sizeof other, "%s/x", outside);
+    EXPECT(try_open(other, FILE_READ), -EACCES);
+    EXPECT(file_stat(other, &info), -EACCES);
+    EXPECT(try_open(outside, FILE_READ | FILE_DIRECTORY), -EACCES);
+    snprintf(other, sizeof other, "%s/../%s/x", folder, outside + 1);
+    EXPECT(try_open(other, FILE_READ) < 0, 1);
+    snprintf(other, sizeof other, "%s/new", outside);
+    EXPECT(try_open(other, FILE_WRITE | FILE_CREATE), -EACCES);
+    snprintf(other, sizeof other, "%s/moved", outside);
+    EXPECT(file_rename(path, other), -EACCES);
+    EXPECT(try_open("/tmp", FILE_READ | FILE_DIRECTORY), -EACCES);
+    /* Relative paths start from where it was started: its folder. */
+    EXPECT(try_open("made-by-agent", FILE_READ), 0);
+    EXPECT(chdir(outside), -EACCES);
+    EXPECT(file_delete(path), 0);
+    /* No lot outside its grants: the clipboard, the services, sockets. */
+    struct clipboard_info clip;
+    EXPECT(syscall1(SYS_CLIPBOARD_INFO, &clip), -EACCES);
+    EXPECT(port_lookup("init"), -EACCES);
+    EXPECT(socket_create(SOCKET_STREAM, 0), -EACCES);
+    /* It changes no agent, itself included. */
+    EXPECT(agent_create("agenttest-x", AGENT_OWNER_SELF), -EPERM);
+    EXPECT(agent_stop(me.id), -EPERM);
+    struct agent_grant g;
+    EXPECT(agent_grant_parse("read /", &g), true);
+    EXPECT(agent_grant(me.id, &g), -EPERM);
+    /* The person's other programs are not its to end. */
+    EXPECT(signal_send(person_pid, 0), -EPERM);
+    EXPECT(process_end(person_pid), -EACCES);   /* not in its lot at all */
+    /* Its children are it too, and can't be otherwise. */
+    char id_text[16];
+    snprintf(id_text, sizeof id_text, "%u", me.id);
+    const char *argv[] = { "agenttest", "child", id_text };
+    int64_t pid = spawn("/bin/agenttest", argv, 3);
+    EXPECT(pid > 0, 1);
+    if (pid > 0) {
+        int code = -1;
+        EXPECT(wait_child(pid, &code), pid);
+        EXPECT(code, 0);
+    }
+    /* Its records: what it was refused is there. */
+    static struct agent_record records[AGENT_RECORDS_KEPT];
+    long n = agent_records(me.id, records, AGENT_RECORDS_KEPT, 0);
+    bool refusal = false;
+    for (long i = 0; i < n; i++)
+        refusal |= records[i].kind == AGENT_RECORD_FILE && records[i].result == -EACCES;
+    EXPECT(refusal, true);
+    printf("agenttest: %d failure(s)\n", failures);
+    return failures;
+}
+
+static int hold(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest hold: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    char byte;
+    for (int i = 0; i < 2000; i++) {
+        long n = file_read(h, &byte, 1);
+        if (n == -EBADF)
+            return 0;                   /* taken away */
+        file_seek(h, 0, SEEK_SET);
+        sleep_ms(10);
+    }
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 5 && strcmp(argv[1], "check") == 0)
+        return check(argv[2], argv[3], number(argv[4]));
+    if (argc == 3 && strcmp(argv[1], "child") == 0) {
+        struct agent_info me;
+        if (agent_self(&me) < 0)
+            return 1;
+        /* Not an agent of its own choosing: the same one. */
+        return me.id == (uint32_t)number(argv[2]) ? 0 : 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "hold") == 0)
+        return hold(argv[2]);
+    printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE\n");
+    return 2;
+}

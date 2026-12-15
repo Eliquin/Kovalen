@@ -1,0 +1,641 @@
+/*
+ * agents_test.c - the agent identity, its grants, its records, and the
+ * security log's flood protection (G8; security/agents.h, docs/AGENTS.md).
+ *
+ * Most checks act AS the agent from this kernel thread: a thread's cred
+ * carries the agent like a program's (proc/cred.h), and the VFS, the
+ * network and the gate look only at that. What only a program can show -
+ * the system call gate, inheritance through SYS_SPAWN, a handle taken
+ * away - runs user/programs/agenttest.c as the agent.
+ *
+ *   agents_are_made_only_for_people_with_good_names
+ *   agent_identity_is_inherited_and_cannot_be_dropped_or_forged
+ *   agent_folder_grants_confine_every_spelling      .., links, rename out,
+ *                                                   hard links, binds,
+ *                                                   mounts, read-only
+ *   agent_program_gets_only_its_lot                 agenttest check
+ *   agent_revocation_closes_open_files              agenttest hold
+ *   agent_timed_grant_ends_by_itself
+ *   agent_network_needs_a_grant_or_a_rule
+ *   agent_calls_outside_its_lot_are_refused
+ *   agent_pause_resume_and_stop
+ *   agent_record_flood_stays_its_own                the quota per principal
+ *   security_reports_have_a_budget_per_account
+ *   security_logs_rotate_keeping_old_copies
+ */
+#include "test/ktest.h"
+#include "security/agents.h"
+#include "security/security.h"
+#include "proc/process.h"
+#include "proc/accounts.h"
+#include "proc/cred.h"
+#include "fs/vfs.h"
+#include "net/firewall.h"
+#include "net/netaccess.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/errno.h"
+#include "abi/syscall.h"
+#include "abi/clipboard.h"
+
+#define ROOT_DIR  "/tmp/ktag"
+#define IN        ROOT_DIR "/in"
+#define OUT       ROOT_DIR "/out"
+#define OWNER     "ktagentowner"
+
+struct fixture {
+    uint32_t uid, gid;
+    struct cred owner;
+};
+
+/* An account for the agents to act for, and the folders, made as it. */
+static bool setup(struct fixture *f)
+{
+    memset(f, 0, sizeof *f);
+    struct account_entry e;
+    if (account_by_name(OWNER, &e)) {
+        f->uid = e.uid;
+    } else if (account_create(OWNER, "agents test password 1", &f->uid) < 0) {
+        return false;
+    }
+    if (!account_by_uid(f->uid, &e))
+        return false;
+    f->gid = e.gid;
+    f->owner = (struct cred){ f->uid, f->gid, 0 };
+    vfs_mkdir(ROOT_DIR);
+    vfs_chown(ROOT_DIR, f->uid, f->gid);
+    struct cred saved = cred_set_current(f->owner);
+    vfs_mkdir(IN);
+    vfs_mkdir(OUT);
+    struct vfs_file *file;
+    bool ok = vfs_open(IN "/a", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file) == 0;
+    if (ok)
+        vfs_close(file);
+    ok = ok && vfs_open(OUT "/x", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file) == 0;
+    if (ok)
+        vfs_close(file);
+    cred_set_current(saved);
+    return ok;
+}
+
+/* Everything under ROOT_DIR, a few levels (what the tests make). */
+static void remove_tree(const char *path, int depth)
+{
+    struct vfs_file *dir;
+    if (depth > 4 || vfs_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir) < 0) {
+        vfs_unlink(path);
+        return;
+    }
+    /* (On the heap: the kernel stack can't hold a folder's names at
+     * every level.) */
+    struct file_entry *e = kmalloc(sizeof *e);
+    char (*names)[64] = kmalloc(16 * 64);
+    size_t n = 0;
+    while (e != NULL && names != NULL && n < 16 && vfs_readdir(dir, e) == 1)
+        strlcpy(names[n++], e->name, 64);
+    vfs_close(dir);
+    kfree(e);
+    for (size_t i = 0; i < n; i++) {
+        char child[FILE_PATH_MAX];
+        ksnprintf(child, sizeof child, "%s/%s", path, names[i]);
+        remove_tree(child, depth + 1);
+    }
+    kfree(names);
+    vfs_rmdir(path);
+}
+
+static void teardown(void)
+{
+    remove_tree(ROOT_DIR, 0);
+    account_delete(OWNER);
+}
+
+static int64_t grant_text(uint32_t id, const char *text)
+{
+    struct agent_grant g;
+    if (!agent_grant_parse(text, &g))
+        return -EINVAL;
+    return agent_grant_add(id, &g, UID_ROOT);
+}
+
+/* As agent `id` (the owner's account): an open's result. */
+static int open_as(const struct fixture *f, uint32_t id, const char *path, unsigned flags)
+{
+    struct cred saved = cred_set_current((struct cred){ f->uid, f->gid, id });
+    struct vfs_file *file;
+    int err = vfs_open(path, flags, &file);
+    if (err == 0)
+        vfs_close(file);
+    cred_set_current(saved);
+    return err;
+}
+
+/* Does agent `id` hold a record of `kind` (and result `result`)? */
+static bool has_record(uint32_t id, uint32_t kind, int32_t result)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n; i++)
+        found |= r[i].kind == kind && r[i].result == result;
+    kfree(r);
+    return found;
+}
+
+static int finish(struct process *p, uint64_t ms)
+{
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) != 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -ETIMEDOUT;
+    }
+    process_release(p);
+    return code;
+}
+
+/* ------------------------------------------------------------- identity -- */
+
+KTEST(agents_are_made_only_for_people_with_good_names)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0, id2 = 0, again = 0;
+    KCHECK_EQ(agent_create("Bad Name", f.uid, UID_ROOT, &id), -EINVAL);
+    KCHECK_EQ(agent_create("-dash", f.uid, UID_ROOT, &id), -EINVAL);
+    KCHECK_EQ(agent_create("ktag", UID_ROOT, UID_ROOT, &id), -EINVAL);       /* never root */
+    KCHECK_EQ(agent_create("ktag", ACCOUNT_SVC_UID_NETK, UID_ROOT, &id), -EINVAL);
+    KCHECK_EQ(agent_create("ktag", 64000, UID_ROOT, &id), -EINVAL);          /* no account */
+    KCHECK_EQ(agent_create("ktag", f.uid, UID_ROOT, &id), 0);
+    KCHECK(id != 0);
+    KCHECK_EQ(agent_create("ktag", f.uid, UID_ROOT, &id2), -EEXIST);
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(id, &info), 0);
+    KCHECK_EQ(info.version, AGENT_INFO_VERSION);
+    KCHECK_EQ(info.owner_uid, f.uid);
+    KCHECK_EQ(info.grants, 0u);                         /* nothing to start with */
+    KCHECK_EQ(info.state, AGENT_STATE_ACTIVE);
+    KCHECK(has_record(id, AGENT_RECORD_CREATED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    KCHECK_EQ(agent_info_get(id, &info), -ESRCH);
+    KCHECK_EQ(agent_create("ktag", f.uid, UID_ROOT, &again), 0);       /* name free again */
+    KCHECK(again != id);                                /* an id is never reused */
+    KCHECK_EQ(agent_remove(again, UID_ROOT), 0);
+    teardown();
+}
+
+KTEST(agent_identity_is_inherited_and_cannot_be_dropped_or_forged)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t a = 0, b = 0;
+    KCHECK_EQ(agent_create("ktag-a", f.uid, UID_ROOT, &a), 0);
+    KCHECK_EQ(agent_create("ktag-b", f.uid, UID_ROOT, &b), 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = NULL;
+    /* Started as A: its cred says A, with the owner's account. */
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, a, &p), 0);
+    if (p != NULL) {
+        KCHECK_EQ(process_cred(p).agent, a);
+        KCHECK_EQ(process_cred(p).uid, f.uid);
+        process_put(p);
+        process_kill(p);
+        finish(p, 5000);
+    }
+    /* Never as root, nor as another account: only the owner's. */
+    struct cred root = CRED_ROOT;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", 0, &root, NULL, NULL, NULL, a, &p),
+              -EPERM);
+    /* From A (this thread acting as it): its children are A, whatever
+     * the call asks - not B, not "nobody", not root. */
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, a });
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", 0, NULL, NULL, NULL, NULL, b, &p),
+              -EPERM);
+    p = NULL;
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, &p), 0);
+    if (p != NULL) {
+        KCHECK_EQ(process_cred(p).agent, a);            /* the cred asked had none */
+        process_put(p);
+        process_kill(p);
+        finish(p, 5000);
+    }
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", 0, &root, &p), -EPERM);
+    cred_set_current(saved);
+    KCHECK_EQ(agent_remove(a, UID_ROOT), 0);
+    KCHECK_EQ(agent_remove(b, UID_ROOT), 0);
+    /* A removed agent's id matches nothing: refused everything. */
+    KCHECK_EQ(open_as(&f, a, "/bin/hello", FILE_READ), 0);     /* the system's: always */
+    KCHECK_EQ(open_as(&f, a, IN "/a", FILE_READ), -EACCES);
+    teardown();
+}
+
+/* ------------------------------------------------------------- folders -- */
+
+KTEST(agent_folder_grants_confine_every_spelling)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-files", f.uid, UID_ROOT, &id), 0);
+    /* Nothing yet: not even its own owner's files. */
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);
+    int64_t read_grant = grant_text(id, "read " IN);
+    KCHECK(read_grant > 0);
+    KCHECK_EQ(grant_text(id, "read " IN), -EEXIST);
+    KCHECK_EQ(grant_text(id, "read " IN "/a"), -ENOTDIR);
+    KCHECK_EQ(grant_text(id, "read " ROOT_DIR "/missing"), -ENOENT);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);
+    KCHECK_EQ(open_as(&f, id, IN, FILE_READ | FILE_DIRECTORY), 0);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_WRITE), -EACCES);          /* read only */
+    KCHECK_EQ(open_as(&f, id, IN "/new", FILE_WRITE | FILE_CREATE), -EACCES);
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/../out/x", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, ROOT_DIR, FILE_READ | FILE_DIRECTORY), -EACCES);
+    KCHECK_EQ(open_as(&f, id, "/bin/hello", FILE_READ), 0);           /* the system's */
+    KCHECK(has_record(id, AGENT_RECORD_FILE, -EACCES));
+
+    /* Links the owner made inside, leading out: absolute and relative. */
+    struct cred saved = cred_set_current(f.owner);
+    KCHECK_EQ(vfs_symlink(OUT "/x", IN "/abs"), 0);
+    KCHECK_EQ(vfs_symlink("../out/x", IN "/rel"), 0);
+    KCHECK_EQ(vfs_symlink("../out", IN "/dir"), 0);
+    cred_set_current(saved);
+    KCHECK_EQ(open_as(&f, id, IN "/abs", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/rel", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/dir/x", FILE_READ), -EACCES);
+
+    /* Write: inside yes; out by rename or a hard link, no. */
+    int64_t write_grant = grant_text(id, "write " IN);
+    KCHECK(write_grant > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/new", FILE_WRITE | FILE_CREATE), 0);
+    saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(vfs_mkdir(IN "/d"), 0);
+    KCHECK_EQ(vfs_rename(IN "/new", OUT "/new"), -EACCES);
+    KCHECK_EQ(vfs_rename(OUT "/x", IN "/x"), -EACCES);
+    KCHECK_EQ(vfs_link(OUT "/x", IN "/hard"), -EACCES);
+    KCHECK_EQ(vfs_link(IN "/new", OUT "/hard"), -EACCES);
+    KCHECK_EQ(vfs_chmod(OUT "/x", 0777), -EACCES);
+    KCHECK_EQ(vfs_unlink(OUT "/x"), -EACCES);
+    KCHECK_EQ(vfs_symlink("/etc", OUT "/l"), -EACCES);
+    KCHECK_EQ(vfs_unlink(IN "/new"), 0);
+    cred_set_current(saved);
+
+    /* A bind mount inside showing the folder outside: its place is
+     * outside, whatever the path says. */
+    KCHECK_EQ(vfs_mkdir(IN "/b"), 0);
+    KCHECK_EQ(vfs_bind(IN "/b", OUT), 0);
+    KCHECK_EQ(open_as(&f, id, IN "/b/x", FILE_READ), -EACCES);
+    KCHECK_EQ(vfs_unmount(IN "/b"), 0);
+    /* Another file system mounted inside: not the granted one. */
+    struct filesystem *other = ramfs_create(f.uid, f.gid, 0755);
+    KCHECK(other != NULL);
+    KCHECK_EQ(vfs_mkdir(IN "/m"), 0);
+    if (other != NULL && vfs_mount(IN "/m", other) == 0) {
+        KCHECK_EQ(open_as(&f, id, IN "/m", FILE_READ | FILE_DIRECTORY), -EACCES);
+        KCHECK_EQ(open_as(&f, id, IN "/m/y", FILE_WRITE | FILE_CREATE), -EACCES);
+        KCHECK_EQ(vfs_unmount(IN "/m"), 0);
+    }
+    /* Taken back: at once. */
+    KCHECK_EQ(agent_revoke(id, (uint32_t)write_grant, UID_ROOT), 0);
+    KCHECK_EQ(agent_revoke(id, (uint32_t)write_grant, UID_ROOT), -ENOENT);
+    KCHECK_EQ(open_as(&f, id, IN "/new2", FILE_WRITE | FILE_CREATE), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);
+    KCHECK(has_record(id, AGENT_RECORD_REVOKED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* ------------------------------------------------------ from a program -- */
+
+KTEST(agent_program_gets_only_its_lot)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-prog", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "write " IN) > 0);
+    /* One of the person's programs, not the agent's. */
+    const char *sargv[] = { "spin", "sleep" };
+    struct process *person = NULL;
+    KCHECK_EQ(process_spawn_as("spin", sargv, 2, NULL, "/", SPAWN_HOLD, &f.owner, &person), 0);
+    char pid[24];
+    ksnprintf(pid, sizeof pid, "%ld", person != NULL ? (long)process_pid(person) : 1L);
+    const char *argv[] = { "agenttest", "check", IN, OUT, pid };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 5, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 30000), 0);
+    if (person != NULL) {
+        KCHECK(process_cred(person).agent == 0);
+        process_put(person);
+        process_kill(person);
+        finish(person, 5000);
+    }
+    KCHECK(has_record(id, AGENT_RECORD_CALL, -EACCES));
+    KCHECK(has_record(id, AGENT_RECORD_NET, -EACCES));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+KTEST(agent_revocation_closes_open_files)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-hold", f.uid, UID_ROOT, &id), 0);
+    int64_t g = grant_text(id, "read " IN);
+    KCHECK(g > 0);
+    const char *argv[] = { "agenttest", "hold", IN "/a" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    thread_sleep_ms(500);                       /* it has the file open by now */
+    KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);         /* 0: its handle was taken away */
+    KCHECK(has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+KTEST(agent_timed_grant_ends_by_itself)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-timed", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "read " IN " for 1s") > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);
+    thread_sleep_ms(1100);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);   /* the check knows */
+    struct agent_info info;
+    for (int i = 0; i < 40 && agent_info_get(id, &info) == 0 && info.grants > 0; i++)
+        thread_sleep_ms(50);
+    KCHECK_EQ(info.grants, 0u);                 /* and the thread took it out */
+    KCHECK(has_record(id, AGENT_RECORD_EXPIRED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* ------------------------------------------------------------- network -- */
+
+KTEST(agent_network_needs_a_grant_or_a_rule)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-net", f.uid, UID_ROOT, &id), 0);
+    uint32_t local = NET_IPV4(127, 0, 0, 1);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(netaccess_check("a socket"), -EACCES);           /* no grant: no network */
+    cred_set_current(saved);
+    KCHECK(grant_text(id, "net tcp to 127.0.0.1 port 7") > 0);
+    saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(netaccess_check("a socket"), 0);
+    KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, local, 7, true), 0);
+    KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, local, 8, true), -EACCES);
+    KCHECK_EQ(firewall_outgoing(FIREWALL_UDP, local, 7, true), -EACCES);
+    KCHECK_EQ(firewall_outgoing(FIREWALL_ICMP, local, 0, true), -EACCES);
+    cred_set_current(saved);
+    /* Root's rules about it: an allow adds, a block wins. */
+    struct net_fw_rule2 allow, block;
+    KCHECK(net_fw_rule2_parse("allow out tcp 9 to 127.0.0.1 agent ktag-net", &allow));
+    KCHECK_EQ(allow.subject_kind, NET_FW_SUBJECT_AGENT);
+    char text[NET_FW_RULE2_TEXT_MAX];
+    net_fw_rule2_format(&allow, text, sizeof text);
+    struct net_fw_rule2 back;
+    KCHECK(net_fw_rule2_parse(text, &back));
+    KCHECK(net_fw_rule2_same(&allow, &back));
+    KCHECK(!net_fw_rule2_parse("allow in tcp 9 agent ktag-net", &back));   /* out only */
+    KCHECK(net_fw_rule2_parse("block out tcp 7 to 127.0.0.1 agent ktag-net", &block));
+    int64_t allow_id = firewall_rule_add(&allow, false);
+    KCHECK(allow_id > 0);
+    saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, local, 9, true), 0);
+    cred_set_current(saved);
+    int64_t block_id = firewall_rule_add(&block, false);
+    KCHECK(block_id > 0);
+    saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, local, 7, true), -EACCES);
+    cred_set_current(saved);
+    /* Another program is not that agent: the block isn't about it. */
+    KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, local, 7, true), 0);
+    if (allow_id > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)allow_id), 0);
+    if (block_id > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)block_id), 0);
+    KCHECK(has_record(id, AGENT_RECORD_NET, -EACCES));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+KTEST(agent_calls_outside_its_lot_are_refused)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-calls", f.uid, UID_ROOT, &id), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_FILE_OPEN, 0), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SPAWN, 0), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, 0), 0);       /* decided at the socket */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_GET, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_LOOKUP, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SESSION, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_PROCESS_END, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_ALLOW), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, AGENT_SELF), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), -EACCES);   /* no network grant */
+    KCHECK(grant_text(id, "net udp to 10.0.2.3 port 53") > 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_OFF), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_COUNT + 5, 0), -EACCES);
+    KCHECK(has_record(id, AGENT_RECORD_CALL, -EACCES));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* ---------------------------------------------------------- the person -- */
+
+KTEST(agent_pause_resume_and_stop)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-life", f.uid, UID_ROOT, &id), 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *one = NULL, *two = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, id, &one), 0);
+    KCHECK_EQ(agent_set_paused(id, true, UID_ROOT), 0);
+    KCHECK_EQ(agent_set_paused(id, true, UID_ROOT), -EALREADY);
+    if (one != NULL)
+        KCHECK(process_is_suspended(one));
+    /* One started while it is paused starts held. */
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, id, &two), 0);
+    if (two != NULL)
+        KCHECK(process_is_suspended(two));
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(id, &info), 0);
+    KCHECK_EQ(info.state, AGENT_STATE_PAUSED);
+    KCHECK_EQ(info.processes, 2u);
+    KCHECK_EQ(agent_set_paused(id, false, UID_ROOT), 0);
+    if (one != NULL)
+        KCHECK(!process_is_suspended(one));
+    if (two != NULL)
+        KCHECK(!process_is_suspended(two));
+    /* Stop: both end, without asking them; nothing new starts. */
+    KCHECK_EQ(agent_stop(id, UID_ROOT), 2);
+    if (one != NULL) {
+        process_put(one);
+        KCHECK_EQ(finish(one, 5000), EXIT_KILLED);
+    }
+    if (two != NULL) {
+        process_put(two);
+        KCHECK_EQ(finish(two, 5000), EXIT_KILLED);
+    }
+    struct process *three = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", 0, &f.owner, NULL, NULL, NULL, id,
+                                  &three), -ECANCELED);
+    KCHECK(has_record(id, AGENT_RECORD_PAUSED, 0));
+    KCHECK(has_record(id, AGENT_RECORD_STOPPED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* ------------------------------------------------------- floods, logs -- */
+
+KTEST(agent_record_flood_stays_its_own)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t a = 0, b = 0;
+    KCHECK_EQ(agent_create("ktag-flood", f.uid, UID_ROOT, &a), 0);
+    KCHECK_EQ(agent_create("ktag-quiet", f.uid, UID_ROOT, &b), 0);
+    int64_t g = grant_text(b, "read " IN);
+    KCHECK(g > 0);
+    uint64_t mark = security_events_last();
+    security_event(SECURITY_EVENT_ACCOUNT, UID_ROOT, 0, "kttest", "before the flood");
+    /* Thousands of refusals from A. */
+    for (int i = 0; i < 3000; i++)
+        open_as(&f, a, OUT "/x", FILE_READ);
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(a, &info), 0);
+    KCHECK(info.records >= 3000);
+    KCHECK(info.refusals >= 3000);
+    /* B's records are untouched: its grant's record is still there. */
+    KCHECK(has_record(b, AGENT_RECORD_GRANTED, 0));
+    KCHECK_EQ(agent_info_get(b, &info), 0);
+    KCHECK_EQ(info.records_lost, 0u);
+    /* ...and the security log's events too: refusals go to A's own log. */
+    struct security_event *events = kmalloc(sizeof *events * 128);
+    KCHECK(events != NULL);
+    if (events != NULL) {
+        size_t n = security_events_copy(events, 128, mark);
+        bool found = false;
+        for (size_t i = 0; i < n; i++)
+            found |= strcmp(events[i].detail, "before the flood") == 0;
+        KCHECK(found);
+        kfree(events);
+    }
+    /* What the writer gets for A's file: versioned lines. */
+    struct agent_record one;
+    KCHECK(agent_records_copy(a, &one, 1, 0) == 1);
+    char line[512];
+    size_t len = agent_record_format(&one, "ktag-flood", line, sizeof line);
+    KCHECK(len > 0 && line[len - 1] == '\n');
+    KCHECK(strstr(line, " v1 seq=") != NULL);
+    KCHECK(strstr(line, "kind=file") != NULL);
+    KCHECK(strstr(line, "approval=none") != NULL);
+    KCHECK_EQ(agent_remove(a, UID_ROOT), 0);
+    KCHECK_EQ(agent_remove(b, UID_ROOT), 0);
+    teardown();
+}
+
+KTEST(security_reports_have_a_budget_per_account)
+{
+    /* A fresh second (the limit over all accounts is per second). */
+    thread_sleep_ms(1010 - timer_uptime_ms() % 1000);
+    const uint32_t flooder = 61001, other = 61002;
+    int accepted = 0;
+    for (int i = 0; i < 3 * SECURITY_REPORT_BURST; i++)
+        accepted += security_events_report(flooder, 0, "kttest", "kt report flood") == 0;
+    KCHECK(accepted <= SECURITY_REPORT_BURST);
+    KCHECK(accepted > 0);
+    thread_sleep_ms(1010 - timer_uptime_ms() % 1000);
+    /* Its budget is spent; another account's is not. */
+    KCHECK_EQ(security_events_report(flooder, 0, "kttest", "kt report flood"), -EAGAIN);
+    KCHECK_EQ(security_events_report(other, 0, "kttest", "kt report other"), 0);
+    /* Reports are not events: security.log's lines never hold them. */
+    char *text = kmalloc(SECURITY_REQUEST_DATA_MAX + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        uint64_t last;
+        size_t n = security_events_pending_text(text, SECURITY_REQUEST_DATA_MAX, &last);
+        text[n] = '\0';
+        KCHECK(strstr(text, "kt report") == NULL);
+        kfree(text);
+    }
+}
+
+/* The store on a RAM disk, as security_test.c does. */
+KTEST(security_logs_rotate_keeping_old_copies)
+{
+    struct filesystem *saved_fs;
+    char *saved_mount = kmalloc(2 * FILE_PATH_MAX);
+    KCHECK(saved_mount != NULL);
+    if (saved_mount == NULL)
+        return;
+    char *saved_folder = saved_mount + FILE_PATH_MAX;
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktrotate"), 0);
+    if (fs == NULL || vfs_mount("/tmp/ktrotate", fs) != 0) {
+        kfree(saved_mount);
+        return;
+    }
+    vfs_mkdir("/tmp/ktrotate/Kovalen");
+    vfs_mkdir("/tmp/ktrotate/Kovalen/System");
+    security_store_attach(fs, "/tmp/ktrotate", "Kovalen/System");
+    char *chunk = kmalloc(8192);
+    KCHECK(chunk != NULL);
+    if (chunk != NULL) {
+        memset(chunk, 'x', 8192);
+        chunk[8191] = '\n';
+        /* Enough for every old copy and one more rotation. */
+        size_t rounds = (SECURITY_LOG_KEEP + 2) * (SECURITY_LOG_ROTATE / 8192 + 1);
+        for (size_t i = 0; i < rounds; i++)
+            KCHECK_EQ(security_store_write_kernel(SECURITY_REQUEST_APPEND, "ktrot.log", chunk,
+                                                  8192), 0);
+        kfree(chunk);
+    }
+    struct file_info info;
+    KCHECK_EQ(vfs_stat("/tmp/ktrotate/Kovalen/System/ktrot.log", &info), 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktrotate/Kovalen/System/ktrot.log.old", &info), 0);
+    KCHECK(info.size >= SECURITY_LOG_ROTATE);
+    char name[FILE_PATH_MAX];
+    for (unsigned k = 2; k <= SECURITY_LOG_KEEP; k++) {
+        ksnprintf(name, sizeof name, "/tmp/ktrotate/Kovalen/System/ktrot.log.old.%u", k);
+        KCHECK_EQ(vfs_stat(name, &info), 0);
+    }
+    ksnprintf(name, sizeof name, "/tmp/ktrotate/Kovalen/System/ktrot.log.old.%u",
+              SECURITY_LOG_KEEP + 1);
+    KCHECK_EQ(vfs_stat(name, &info), -ENOENT);
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    KCHECK_EQ(vfs_unmount("/tmp/ktrotate"), 0);
+    vfs_rmdir("/tmp/ktrotate");
+    kfree(saved_mount);
+}

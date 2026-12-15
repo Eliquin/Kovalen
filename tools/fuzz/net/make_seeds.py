@@ -345,13 +345,26 @@ def font_seeds():
     return seeds
 
 
+def agentgrant_seeds():
+    # G8 (abi/agent.h): every kind of grant the `agents` program takes,
+    # and firewall rules naming an agent.
+    return {"read": b"read /home/alice/Documents",
+            "write": b"write \"/home/alice/My Files\" for 30m",
+            "net": b"net tcp to 10.0.0.0/8 port 443-444 for 2h",
+            "net-any": b"net any to any",
+            "udp": b"net udp to 10.0.2.3 port 53",
+            "rule": b"allow out tcp 443 to 1.2.3.4 agent helper profile all for 1d",
+            "block": b"block out any agent helper"}
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
                "searchidx": searchidx_seeds(), "fonts": font_seeds(),
-               "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds()}
+               "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds(),
+               "agentgrant": agentgrant_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

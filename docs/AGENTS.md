@@ -1,0 +1,303 @@
+# Agents: an identity, grants and a record for programs that act for a person
+
+G8 (owner, 15 December 2026; PLAN.md G8, "AI foundations"). docs/AI.md is
+the long-term plan; this file is what is built: the model, the contracts,
+and what a person sees. The kernel's half is `src/security/agents.c`
+(`agents.h` says how the checks hook in), the system call is in
+`src/abi/agent.h`, the program is `agents` (`user/programs/agents.c`).
+
+Nothing here knows about AI. An "agent" is any program a person wants to
+run on a short leash - an AI assistant first of all (docs/AI.md FR-04,
+FR-05, FR-12, FR-18), but also a script from the internet, a build tool,
+a helper someone else wrote. docs/AI.md section 3.1 is the standard: the
+agent's state can be read by a program, a refusal says which rule
+decided, the permissions are narrow and can be taken back, and the
+person can see, limit, pause and stop it without its cooperation.
+
+## 1. The model
+
+**An agent is a kernel principal, separate from accounts.** It is an
+entry in the kernel's registry: an id, a name, the person it acts for
+(its *owner*), who made it and when, its state (active, paused,
+stopped). At most `AGENTS_MAX` (32) at once; a name is unique on the
+machine (a-z, 0-9, `-`, `_`, up to 31 bytes - the same rule as an app's
+name, so a firewall rule can name either).
+
+**A program runs as an agent** when it is started that way
+(`AGENT_SPAWN`; the `agents start` command). From then on:
+
+- Its credentials carry the agent's id (`struct cred.agent`,
+  `src/proc/cred.h`), and so do those of **every program it starts**,
+  whatever the call asks: the kernel's one spawn path
+  (`process_spawn_agent`, `src/proc/process.c`) copies the parent's agent
+  into the child. A program of agent A asking to start one as agent B,
+  as root, or as another account, gets `-EPERM`. No system call sets or
+  clears the id. It can't be dropped, changed or forged from user space.
+- It runs with its **owner's account** (uid and group): files it makes
+  are the person's, as they would be if the person did it. An owner is
+  always a person's account (uid 1000 and up): never root, never a
+  service account - an agent never holds root's powers, and "agent" never
+  means "administrator".
+- Every permission check **also asks the agent's grants** (section 2).
+  The account's own rules (modes, owners, the private homes) apply as
+  before, on top: a grant never lets an agent do what its owner couldn't.
+
+**Who may make and start agents**: a person, for themselves; root, for
+any person. An agent may make, start or change no agent - not even
+itself. The kernel checks this, not the `agents` program.
+
+## 2. Grants: default nothing
+
+An agent starts with **no grant at all**. Each right is given separately,
+is narrow, can be taken back at any time, and may end by itself:
+
+| Grant (as text) | What it allows |
+|---|---|
+| `read PATH` | reading and listing the folder PATH and everything beneath it |
+| `write PATH` | the same, and changing it: create, write, delete, rename, chmod - inside |
+| `net tcp to ADDRESS[/BITS] port N[-M]` | TCP connections to there |
+| `net udp to ... port N[-M]` | UDP datagrams to there |
+| `net any to ADDRESS[/BITS]\|any` | every protocol (pings too) to there; `to any` is every address: a wide grant, to be given knowingly |
+| `... for N(s\|m\|h\|d)` | the grant ends by itself after that long (a week at most) |
+
+At most `AGENT_GRANTS_MAX` (16) per agent. The text is parsed by
+`agent_grant_parse` (`src/abi/agent.h`, fuzzed by `netfuzz-agentgrant`);
+the kernel takes a `struct agent_grant` and checks it again
+(`agent_grant_valid`).
+
+**Always allowed, without a grant**: reading the system's read-only boot
+image (`/bin`, `/res`: the programs it runs and their pictures - nobody's
+data); its own memory, threads, children and pipes; the console it was
+started on; the files and sockets handed to it as open handles (handles
+are capabilities: whoever gave it one chose to share it).
+
+**Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
+debt): the screen, the keyboard and mouse, the clipboard, sound, disks
+and volumes, the session, accounts, logging in, the machine's power and
+clock, the list of programs and their details, the services (a port
+looked up or published by name), the network's settings. And it may
+signal, suspend, re-prioritise or end only programs of the same agent.
+
+### 2.1 Folders
+
+A folder grant names a folder **where it really is**: when it is given,
+the path is resolved (links followed) and the kernel keeps the file
+system it is on, that file system's mount serial and the path inside it
+(`vfs_place`). The person (or root) giving it must be able to reach it.
+
+The check (`agent_file_check`) runs inside the VFS's permission checks
+(`src/fs/vfs.c`, `check_traverse` and the checks for creating, removing,
+opening for writing and chmod), on the place the VFS resolved for the
+operation: the file system, and the path inside it, with links already
+followed and `..` already taken. It must be the granted file system and
+lie inside the granted folder; a change needs the write right. So no
+spelling leads out:
+
+- `IN/../OUT/x`, `/./..//`: the path is normalised first; refused.
+- a link inside pointing out, absolute or relative, to a file or a
+  folder: followed, and its target judged; refused.
+- a rename or a hard link from inside to outside, or the other way:
+  both ends are checked; refused.
+- a bind mount inside showing a folder outside: the VFS resolves it to
+  that folder; refused.
+- another disk mounted inside the folder: another file system; refused.
+  (A grant covers one file system: `read /home` does not reach a disk
+  mounted at `/home/alice/usb`.)
+- the granted folder's disk unmounted and mounted again (or another disk
+  mounted there): a new mount serial; the grant allows nothing until it
+  is given again.
+
+This is the confinement G5 built for `vfs_open_beneath` (docs/AI.md 6.2),
+with the place, not the spelling, deciding: an agent needs no special
+"open beneath" call, because every path it uses is judged this way.
+Names on file systems that ignore case (FAT, exFAT, NTFS) are compared
+without case; another alias of a name (an 8.3 short name) is refused,
+never allowed.
+
+A refused file operation gets `-EACCES`, and the agent's record says why
+(section 3): "outside its folder grants", or "its grant here is
+read-only".
+
+### 2.2 The network
+
+An agent with **no network grant and no rule of root's naming it has no
+network at all**: no socket (not even a loopback one) and no name lookup
+(`src/net/netaccess.c`, the gate). With one, each new connection and each
+datagram to an address goes through the firewall (`src/net/firewall.c`):
+
+1. root's **block** rules - for any program, for its app, or for this
+   agent (`block out ... agent NAME`) - refuse;
+2. root's **allow** rules about this agent (`allow out tcp 443 to
+   1.2.3.4 agent NAME`) allow;
+3. the agent's own **network grants** allow;
+4. anything else is refused (`-EACCES`), whether or not the firewall has
+   other rules and whatever "strict" says.
+
+Root's rules about an agent are rules about what goes out only (an agent
+listening for the network gets nothing in by a rule of its own). They
+are saved with the firewall's rules (`agent NAME` in firewall.conf).
+
+### 2.3 Revocation
+
+Taking a grant back (`agents revoke`, a timed grant ending, `agents
+remove`) is **final at once for every new operation**: the next check no
+longer finds the grant. Then the kernel **closes** what the agent's
+programs hold that the remaining grants no longer cover: open files
+beneath the folder (judged by where they are now; a file whose place
+can't be told any more is closed), and sockets to destinations no grant
+or rule allows (`close_uncovered`). The program's next use of the handle
+gets `-EBADF`. Each closing is a record.
+
+Honest limits: an operation already inside the kernel on that handle
+finishes; a socket closed this way ends with a normal close (data already
+handed to it may still go out); a file the program **mapped into memory**
+stays mapped; root's block rule about an agent stops its next connection,
+not one already open (PLAN.md debt rows).
+
+## 3. Action records (FR-12, FR-18)
+
+Every agent has its own **action record**: what was done to it and by it,
+as typed records (`struct agent_record`, version 1):
+
+| Field | |
+|---|---|
+| `seq` | 1, 2, 3 ... over all agents since boot |
+| `time`, `uptime_ms` | when |
+| `agent`, `uid`, `pid` | the principal: the agent, the account it acted as (or who acted on it), the program |
+| `kind` | created, started, paused, resumed, stopped, removed, granted, revoked, expired, closed; file, net, call (refusals) |
+| `right` | read, write, net, call, control |
+| `target` | the path (as volume:path), the address, the call |
+| `result` | 0, or the error the program got |
+| `approval` | none (approval dialogs come with the toolkit: today every record says so) |
+| `grant`, `detail` | the grant it was about, and which rule decided, in words |
+
+**Every refusal by an agent's grants is recorded.** Successful operations
+are counted per grant (`uses`), not recorded one by one: a record per
+file read would cost every read and flood the log; FR-18's "every
+tool-mediated action" comes with tools.
+
+**Where they go.** Each agent's records have a ring of
+`AGENT_RECORDS_KEPT` (64) in memory (`agents records NAME`,
+`AGENT_RECORDS`) and their own file in the security store,
+`Kovalen/System/agent-UID-NAME.log`, appended by the security service
+(`securityk`) like the security log - one line per record:
+
+```
+2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt"
+```
+
+Append-only (the store's guard lets only the service change it), synced
+after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
+old copies (section 4).
+
+**The quota per principal.** An agent banging on a locked door fills
+only its own ring and its own file: it can't push another agent's
+records, or the security log's events, out of memory or off the disk.
+What its own flood pushed out of memory before it was written is counted
+(`records_lost`) and the file says so ("N record(s) of NAME were lost
+before they could be written: its own flood"). Changes to agents
+(made, started, paused, stopped, removed; a grant given, taken back or
+ended) are also security events (`SECURITY_EVENT_AGENT`), so root's
+security log shows them; refusals stay in the agent's own log.
+
+## 4. The security log can't be flooded away (PLAN.md G8 item 3)
+
+Before G8, any program could file 10 `SECURITY_REPORT`s a second into the
+same ring and the same file as the real events: real events were pushed
+out of memory, and the 256 KiB file rotated away - with its one old copy
+- in about five minutes. Now (`src/security/events.c`):
+
+- **Reports are kept apart**: their own ring in memory and their own
+  file, `reports.log`. They can't push a real event out of either.
+  `SECURITY_EVENTS` still shows both, merged in seq order, so readers of
+  the log see what they saw before.
+- **A budget per account**: `SECURITY_REPORT_BURST` (10) at once, then
+  one per `SECURITY_REPORT_REFILL_MS` (6 s), besides the old limit of 10
+  a second over all accounts. One account flooding uses up its own
+  budget only; its next accepted report says how many were refused. A
+  report from an agent's program says so ("agent NAME").
+- **More old copies**: every log of the store (security.log, reports.log,
+  each agent's) is rotated on its own at 256 KiB keeping 4 old copies:
+  `.old` (the newest, the name readers already know), `.old.2`, `.old.3`,
+  `.old.4`. Each step is one rename, so a power cut in the middle loses
+  no line (at worst one copy's name is free). The kernel's own writer
+  (`src/security/store.c`) and the service (`user/programs/securityk.c`)
+  rotate the same way.
+
+## 5. What a person sees and does
+
+The `agents` command (root, and each person for their own agents):
+
+```
+agents                              the agents you may see
+agents make helper                  a new agent acting for you, with no right
+agents grant helper read /home/alice/Documents
+agents grant helper write /home/alice/Drafts for 2h
+agents grant helper net tcp to 10.0.0.5 port 11434     a local model server
+agents grants helper                its grants, numbered, with their use counts
+agents start helper /bin/someprogram ARGS              starts in its first folder
+agents pause helper / agents resume helper
+agents stop helper                  ends every program it runs
+agents revoke helper 2              takes grant #2 back - at once
+agents records helper               what it did and was refused
+agents remove helper                stops it and forgets it (its log file stays)
+agents report                       the same as lines a program can read
+```
+
+`agents report` prints versioned `key=value` lines (`agents v1`, `agent
+v1 ...`, `grant v1 ...`; fields only ever added at the end): the
+machine-readable state of every agent the caller may see. The same comes
+as structures from `AGENT_LIST` and `AGENT_GRANTS` (each with a version
+and, for `agent_info`, its size).
+
+A program can ask whether it runs as an agent (`AGENT_SELF`, `agents
+self`) and read its own grants and records: an agent can explain to its
+person what it was refused, and why, instead of guessing.
+
+**Pause** holds every program of the agent (as `SCHED_SUSPEND`), and any
+it starts meanwhile starts held; **resume** lets them go on. **Stop**
+ends them all at once (SIGKILL: no cooperation asked); the agent stays,
+with its grants, and may be started again. **Remove** stops it, takes
+every grant back and frees its name; its log file stays. A person may
+also end an agent's program like any of their own (the Task Manager,
+`kill`).
+
+## 6. Contracts
+
+- `src/abi/agent.h`: the operations (SYS_SECURITY 64-79), the structures
+  (sizes asserted), the grant text, its parser and formatter. Records and
+  structures only grow at the end; `version` says which.
+- `src/security/agents.h`: how the kernel's checks call the registry, and
+  the lock order (`agents_lock` is a leaf).
+- `struct cred.agent` (`src/proc/cred.h`): set only by the kernel's spawn,
+  inherited, never root's.
+
+## 7. Cost
+
+The checks cost nothing for programs that are not agents: one load and a
+branch in the system call dispatcher, in the VFS's checks and at a new
+connection. For an agent's program, one spinlock and a walk over at most
+16 grants per check. The benchmark suite `security.records`
+(`src/security/records_bench.c`) measures a file opened and stat'ed and
+`/bin/hello` spawned without an agent and as an agent with 0, 1 and 16
+grants, an action record, an event and a report over budget; PLAN.md's G8
+entry has the numbers.
+
+## 8. Not yet (PLAN.md debt rows)
+
+- **Tools**: a named capability an agent may be granted (a service's port,
+  the clipboard for a moment, a screenshot) - FR-07, FR-14. Until then
+  all of those stay shut.
+- **Approvals**: asking the person before a sensitive operation (FR-06):
+  waits for the toolkit's dialogs; records already carry the field.
+- **Agents last the boot**: the registry is in memory; grants are given
+  again after a restart. Their log files are kept.
+- **Revocation and mappings**: a file an agent mapped into memory stays
+  mapped after its grant is taken back.
+- **Root's block of an agent**: stops its next connection, not one
+  already open (the connection log tags sockets by app, not by agent).
+- **Agents and incoming connections**: an agent may listen, but only
+  root's rules for any program let the network in.
+- **Energy, CPU and memory budgets per agent** (FR-13): resource groups
+  (G1, G2) can hold an agent's programs (`PROCESS_RGROUP_*` are in its
+  lot); a group per agent made by `agents start` is a next step.
