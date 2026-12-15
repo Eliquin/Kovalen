@@ -10,14 +10,35 @@
  * that person. The password never leaves this process except into that
  * one system call, and is wiped from memory right after.
  *
- *   Tab / Shift+Tab   next / previous field
- *   Enter             log in (in the name field: go to the password)
- *   Esc               clear the password
+ * THE LOOK (owner, December 2026): the lock screen's sign-in (secure.c)
+ * on the login wallpaper - a round picture, a line of text and ONE field
+ * with an arrow button, no card. The field asks in steps:
  *
- * A wrong password makes that name wait (1, 2, 4 ... 30 s), imposed by the
- * kernel (S10, src/security/throttle.c): a try during the wait is refused
- * at once. The screen asks the kernel how long (LOGIN_WAIT) and counts
- * down: "Try again in 8 s".
+ *   NAME       "User name". Enter or the arrow: the password step. The
+ *              name is not checked here: whether it exists is never
+ *              shown, before or after the password.
+ *   PASSWORD   the name above the field. Enter or the arrow: the kernel
+ *              is asked. Esc: clear the field, or (empty) back to NAME.
+ *              Refused: the message, and the field shakes a few pixels
+ *              left and right for 0.4 s (owner, December 2026).
+ *   NEW, AGAIN root's first login only (below): the new password twice.
+ *
+ * Nothing is filled in: the screen does not show the last name used,
+ * so nobody at the machine learns an account name from it. Before a name
+ * the round picture is the Kovalen K (/res/login-k.png, made by
+ * tools/make_login_wallpaper.py --avatar); then the name's first letter,
+ * as on the lock screen. While Caps Lock is on, a password step says so
+ * (every key's event carries the lock's state).
+ *
+ * WHAT A GUESSER LEARNS (S10; PLAN.md threat model): nothing about which
+ * names exist. accountk does the same work for an unknown name as for a
+ * real one, keeps the same growing wait for every name typed (1, 2, 4 ...
+ * 30 s, src/security/throttle.c's rules in accountk), and the kernel
+ * answers both with -EACCES; this screen shows both the same way: "Can't
+ * log in. Check the user name and password." A try during the wait is
+ * refused at once; the screen asks the kernel how long (LOGIN_WAIT) and
+ * counts down. After a wrong try the screen stays at PASSWORD with the
+ * same name, which tells nothing either.
  *
  * ROOT'S FIRST LOGIN (S10): while root still has its built-in password,
  * the kernel answers a right "root" / "toor" with LOGIN_CHANGE_REQUIRED
@@ -38,46 +59,63 @@
 #include "login.h"
 
 #define FIELD_MAX       128
-#define CARD_W          380
-#define CARD_H          332
+#define FIELD_W         300
 #define FIELD_H         36
+#define AVATAR_R        48.0f
 #define BUTTON_H        34
 #define POWER_W         112
+#define DOT_STEP        12      /* a password dot every 12 pixels */
+#define LOGIN_AVATAR    "/res/login-k.png"
+#define SHAKE_FRAME_MS  40      /* one step of the shake (shake_offset) */
 
-#define COLOR_TEXT      gfx_rgb(28, 31, 38)
-#define COLOR_DIM       gfx_rgb(96, 104, 118)
-#define COLOR_ERROR     gfx_rgb(196, 43, 28)
-#define COLOR_ACCENT    gfx_rgb(38, 110, 200)
-#define COLOR_FIELD     gfx_rgb(255, 255, 255)
-#define COLOR_BORDER    gfx_rgb(190, 198, 210)
+/* The lock screen's colours (secure.c). */
+#define TEXT            gfx_rgb(0xFF, 0xFF, 0xFF)
+#define TEXT_DIM        gfx_rgb(0xC5, 0xC5, 0xC5)
+#define ALARM           gfx_rgb(0xFF, 0x8A, 0x80)
+#define ACCENT          gfx_rgb(0x2D, 0x7D, 0xD2)
 
-/* In CHANGE mode (root's forced change) the two fields are the new
- * password and the same again; the name and old password are kept. */
-enum mode { MODE_LOGIN, MODE_CHANGE };
-enum focus { FOCUS_NAME, FOCUS_PASSWORD };
-enum target { T_NONE, T_NAME, T_PASSWORD, T_LOGIN, T_RESTART, T_SHUT_DOWN };
+enum step { STEP_NAME, STEP_PASSWORD, STEP_NEW, STEP_AGAIN };
+enum target { T_NONE, T_GO, T_RESTART, T_SHUT_DOWN };
 
 static struct wm_window *window;
 static struct gfx_surface background;   /* wallpaper, darkened: drawn once */
 static bool have_background;
-static const struct gfx_font *font_title, *font_body, *font_small, *font_bold;
-static struct gfx_surface user_icon;
-static bool have_icon;
+static const struct gfx_font *font_body, *font_small, *font_large, *font_huge, *font_bold;
+static struct gfx_surface k_picture;    /* the K in its circle             */
+static bool have_k_picture;
+static bool caps_lock;                  /* as the last key event said      */
 
+static enum step step = STEP_NAME;
 static char name[FIELD_MAX];
-static char password[FIELD_MAX];
-static enum mode mode = MODE_LOGIN;
-static char old_password[FIELD_MAX];    /* MODE_CHANGE: what was typed     */
-static char again[FIELD_MAX];           /* MODE_CHANGE: the second field   */
+static char password[FIELD_MAX];        /* PASSWORD; NEW: the new one       */
+static char old_password[FIELD_MAX];    /* NEW, AGAIN: the built-in one     */
+static char again[FIELD_MAX];           /* AGAIN                            */
 static uint64_t wait_until;             /* uptime: this name may be tried  */
-static enum focus focus = FOCUS_NAME;
 static enum target hover = T_NONE;
 static char message[160];
 static bool message_is_error;
 static bool busy;
 static struct login_info info;
+static uint64_t shake_start;            /* uptime of a refusal; 0: still */
 
 static uint64_t waiting_ms(void);
+
+/* THE SHAKE after a refusal: the field's sideways offset now, in pixels,
+ * from a short table that swings and dies down (10 steps of 40 ms); 0 once
+ * it is over. Only the field and its arrow move, not the text under it. */
+static const int8_t shake_steps[] = { -9, 9, -7, 7, -5, 5, -3, 3, -1, 0 };
+
+static int32_t shake_offset(void)
+{
+    if (shake_start == 0)
+        return 0;
+    uint64_t frame = (uptime_ms() - shake_start) / SHAKE_FRAME_MS;
+    if (frame >= sizeof shake_steps) {
+        shake_start = 0;
+        return 0;
+    }
+    return shake_steps[frame];
+}
 
 /* ------------------------------------------------------------ layout -- */
 
@@ -86,30 +124,22 @@ static struct gfx_surface *surface(void)
     return wm_window_surface(window);
 }
 
-static struct gfx_rect card_rect(void)
+static int32_t centre_y(void)
 {
-    struct gfx_surface *s = surface();
-    return gfx_rect_make((s->width - CARD_W) / 2, (s->height - CARD_H) / 2 - 20, CARD_W,
-                         CARD_H);
+    return surface()->height / 2;
 }
 
-static struct gfx_rect name_rect(void)
+/* The same place as the lock screen's field (secure.c). */
+static struct gfx_rect field_rect(void)
 {
-    struct gfx_rect c = card_rect();
-    return gfx_rect_make(c.x + 32, c.y + 152, c.w - 64, FIELD_H);
+    return gfx_rect_make((surface()->width - FIELD_W) / 2 + shake_offset(), centre_y() + 40,
+                         FIELD_W, FIELD_H);
 }
 
-static struct gfx_rect password_rect(void)
+static struct gfx_rect go_rect(void)
 {
-    struct gfx_rect r = name_rect();
-    r.y += FIELD_H + 32;
-    return r;
-}
-
-static struct gfx_rect login_rect(void)
-{
-    struct gfx_rect r = password_rect();
-    return gfx_rect_make(r.x, r.y + FIELD_H + 18, r.w, BUTTON_H);
+    struct gfx_rect f = field_rect();
+    return gfx_rect_make(f.x + f.w - FIELD_H, f.y, FIELD_H, FIELD_H);
 }
 
 static struct gfx_rect power_rect(int i)
@@ -121,12 +151,22 @@ static struct gfx_rect power_rect(int i)
 
 static enum target target_at(int32_t x, int32_t y)
 {
-    if (gfx_rect_contains(name_rect(), x, y)) return T_NAME;
-    if (gfx_rect_contains(password_rect(), x, y)) return T_PASSWORD;
-    if (gfx_rect_contains(login_rect(), x, y)) return T_LOGIN;
+    if (gfx_rect_contains(go_rect(), x, y)) return T_GO;
     if (gfx_rect_contains(power_rect(0), x, y)) return T_RESTART;
     if (gfx_rect_contains(power_rect(1), x, y)) return T_SHUT_DOWN;
     return T_NONE;
+}
+
+/* The field the keys go to in this step. */
+static char *field(void)
+{
+    switch (step) {
+    case STEP_NAME:     return name;
+    case STEP_PASSWORD: return password;
+    case STEP_NEW:      return password;
+    case STEP_AGAIN:    return again;
+    }
+    return name;
 }
 
 /* ---------------------------------------------------------- drawing -- */
@@ -173,51 +213,127 @@ static void paint_background(void)
                                            90);
 }
 
-static void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *text, bool primary,
-                        bool hot)
+static void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *text, bool hot)
 {
-    uint32_t fill = primary ? (hot ? gfx_rgb(52, 128, 220) : COLOR_ACCENT)
-                            : (hot ? gfx_rgba(255, 255, 255, 70) : gfx_rgba(255, 255, 255, 40));
-    gfx_fill_round_rect(s, r, 6, fill);
-    if (!primary)
-        gfx_draw_round_rect(s, r, 6, 1, gfx_rgba(255, 255, 255, 110));
-    gfx_draw_text_in(s, font_bold, r, text, GFX_ALIGN_CENTER, gfx_rgb(255, 255, 255));
+    gfx_fill_round_rect(s, r, 6, hot ? gfx_rgba(255, 255, 255, 70) : gfx_rgba(255, 255, 255, 40));
+    gfx_draw_round_rect(s, r, 6, 1, gfx_rgba(255, 255, 255, 110));
+    gfx_draw_text_in(s, font_bold, r, text, GFX_ALIGN_CENTER, TEXT);
 }
 
-static void draw_field(struct gfx_surface *s, struct gfx_rect r, const char *label,
-                       const char *text, bool secret, bool focused)
+/* The round picture: the name's first letter, or '?' before a name. */
+static void draw_avatar(struct gfx_surface *s, int32_t cy)
 {
-    gfx_draw_text_in(s, font_small, gfx_rect_make(r.x + 2, r.y - 21, r.w, 18), label,
-                     GFX_ALIGN_LEFT, COLOR_DIM);
-    gfx_fill_round_rect(s, r, 5, COLOR_FIELD);
-    gfx_draw_round_rect(s, r, 5, focused ? 2 : 1, focused ? COLOR_ACCENT : COLOR_BORDER);
-    char shown[FIELD_MAX * 3 + 1];
-    if (secret) {
-        /* A dot per character (the bullet, U+2022, if the font has it). */
-        bool bullet = gfx_font_has(font_body, 0x2022);
-        size_t n = 0, count = strlen(text);
-        for (size_t i = 0; i < count && n + 3 < sizeof shown; i++) {
-            if (bullet) {
-                n += gfx_utf8_encode(0x2022, shown + n);
-            } else {
-                shown[n++] = '*';
-            }
-        }
-        shown[n] = '\0';
-    } else {
-        strlcpy(shown, text, sizeof shown);
+    float cx = (float)s->width / 2.0f;
+    if (step == STEP_NAME && have_k_picture) {
+        int32_t d = (int32_t)(2.0f * AVATAR_R);
+        gfx_blit_scaled(s, gfx_rect_make((int32_t)cx - d / 2, cy - d / 2, d, d), &k_picture,
+                        gfx_surface_rect(&k_picture), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+        gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, gfx_rgba(255, 255, 255, 0x60));
+        return;
     }
-    int32_t top = r.y + (r.h - font_body->line_height) / 2;
-    int32_t room = r.w - 24;
-    /* Too long to fit: show the end (where the typing is). */
-    const char *start = shown;
-    while (*start && gfx_text_width(font_body, start) > room)
-        start++;
-    while ((*start & 0xC0) == 0x80)
-        start++;
-    int32_t end_x = gfx_draw_text(s, font_body, r.x + 12, top, start, COLOR_TEXT);
-    if (focused && !busy)
-        gfx_fill_rect(s, gfx_rect_make(end_x + 1, r.y + 9, 2, r.h - 18), COLOR_TEXT);
+    gfx_fill_circle(s, cx, (float)cy, AVATAR_R, ACCENT);
+    gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, gfx_rgba(255, 255, 255, 0x60));
+    char initial[2] = { step != STEP_NAME && name[0] != '\0' ? name[0] : '?', 0 };
+    if (initial[0] >= 'a' && initial[0] <= 'z')
+        initial[0] = (char)(initial[0] - 'a' + 'A');
+    else if ((unsigned char)initial[0] >= 0x80)
+        initial[0] = '?';               /* a name's first byte of UTF-8 */
+    gfx_draw_text_in(s, font_huge, gfx_rect_make((int32_t)cx - 40, cy - 20, 80, 40), initial,
+                     GFX_ALIGN_CENTER, TEXT);
+}
+
+/* The field: the name as text (its end, if too long), a password as dots -
+ * and not one dot per character beyond what fits. */
+static void draw_field(struct gfx_surface *s, bool can_go)
+{
+    struct gfx_rect f = field_rect();
+    gfx_fill_round_rect(s, f, FIELD_H / 2, gfx_rgba(255, 255, 255, 0x22));
+    gfx_draw_round_rect(s, f, FIELD_H / 2, 1, gfx_rgba(255, 255, 255, 0x50));
+    struct gfx_rect text = gfx_rect_make(f.x + 18, f.y, f.w - 18 - FIELD_H, f.h);
+    const char *typed = field();
+    size_t length = strlen(typed);
+    static const char *const placeholders[] = { "User name", "Password", "New password",
+                                                "The same again" };
+    if (busy) {
+        gfx_draw_text_in(s, font_body, text, "Checking...", GFX_ALIGN_LEFT, TEXT_DIM);
+    } else if (length == 0) {
+        gfx_draw_text_in(s, font_body, text, placeholders[step], GFX_ALIGN_LEFT, TEXT_DIM);
+        gfx_draw_vline(s, text.x, f.y + 10, f.h - 20, TEXT);
+    } else if (step == STEP_NAME) {
+        const char *start = typed;
+        while (*start && gfx_text_width(font_body, start) > text.w - 4)
+            start++;
+        while ((*start & 0xC0) == 0x80)
+            start++;
+        int32_t top = f.y + (f.h - font_body->line_height) / 2;
+        int32_t end_x = gfx_draw_text(s, font_body, text.x, top, start, TEXT);
+        gfx_draw_vline(s, end_x + 1, f.y + 10, f.h - 20, TEXT);
+    } else {
+        size_t n = 0;                   /* characters, not UTF-8 bytes */
+        for (size_t i = 0; i < length; i++)
+            n += ((unsigned char)typed[i] & 0xC0) != 0x80;
+        size_t max = (size_t)((text.w - 6) / DOT_STEP);
+        if (n > max)
+            n = max;
+        for (size_t i = 0; i < n; i++)
+            gfx_fill_circle(s, (float)text.x + 5.0f + (float)i * DOT_STEP,
+                            (float)f.y + (float)f.h / 2.0f, 4.0f, TEXT);
+        gfx_draw_vline(s, text.x + (int32_t)n * DOT_STEP + 2, f.y + 10, f.h - 20, TEXT);
+    }
+    struct gfx_rect g = go_rect();
+    float gx = (float)g.x + (float)g.w / 2.0f, gy = (float)g.y + (float)g.h / 2.0f;
+    uint32_t fill = can_go ? (hover == T_GO ? gfx_rgb(0x3A, 0x8C, 0xE0) : ACCENT)
+                           : gfx_rgba(255, 255, 255, 0x20);
+    gfx_fill_circle(s, gx, gy, 13.0f, fill);
+    gfx_draw_line_smooth(s, gx - 6.0f, gy, gx + 5.0f, gy, 1.9f, TEXT);
+    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy - 4.0f, 1.9f, TEXT);
+    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, TEXT);
+}
+
+/* The line under the field: a message, a wait, a first-boot hint, or
+ * what Enter and Esc do here. */
+static void draw_hint(struct gfx_surface *s)
+{
+    char line[200];
+    const char *text = message;
+    bool alarm = message_is_error;
+    uint64_t left = (waiting_ms() + 999) / 1000;
+    if (caps_lock && step != STEP_NAME && !busy) {
+        /* Before anything else: it is why a right password fails. */
+        if (message[0] != '\0')
+            snprintf(line, sizeof line, "Caps Lock is on. %s", message);
+        else
+            strlcpy(line, "Caps Lock is on", sizeof line);
+        text = line;
+        alarm = true;
+    } else if (left > 0 && step == STEP_PASSWORD) {
+        if (message[0] != '\0')
+            snprintf(line, sizeof line, "%s Try again in %lu s.", message, (unsigned long)left);
+        else
+            snprintf(line, sizeof line, "Too many tries. Try again in %lu s.",
+                     (unsigned long)left);
+        text = line;
+        alarm = true;
+    } else if (text[0] == '\0' && step == STEP_NAME && (info.flags & LOGIN_FLAG_MUST_CHANGE)) {
+        text = "First time? Log in as root with the password toor; you will choose a new one.";
+    } else if (text[0] == '\0' && step == STEP_NAME && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
+        text = "root still has its built-in password (test boot).";
+    } else if (text[0] == '\0' && step == STEP_NAME && (info.flags & LOGIN_FLAG_RECOVERY_KEY)) {
+        text = "root's password is still the recovery key: after logging in, choose a new one "
+               "(passwd, or Settings > Users).";
+    } else if (text[0] == '\0') {
+        static const char *const hints[] = {
+            "Type your user name, then Enter",
+            "Esc: another user",
+            "At least 4 characters, and not the built-in password",
+            "Type the new password again (Esc: start over)",
+        };
+        text = hints[step];
+    }
+    struct gfx_rect f = field_rect();
+    struct gfx_rect m = gfx_rect_make((s->width - FIELD_W) / 2 - 120, f.y + f.h + 14,
+                                      FIELD_W + 240, 2 * font_body->line_height);
+    gfx_draw_text_wrapped(s, font_body, m, text, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
 }
 
 static void draw(void)
@@ -228,66 +344,19 @@ static void draw(void)
     else
         gfx_clear(s, gfx_rgb(0x12, 0x3C, 0x6E));
 
-    struct gfx_rect c = card_rect();
-    gfx_draw_shadow(s, c, 12, 24, gfx_rgba(0, 0, 0, 120));
-    gfx_fill_round_rect(s, c, 12, gfx_rgba(246, 248, 251, 245));
-
-    /* The picture and the title. */
-    int32_t icon = 56;
-    struct gfx_rect pic = gfx_rect_make(c.x + (c.w - icon) / 2, c.y + 22, icon, icon);
-    gfx_fill_circle(s, pic.x + icon / 2.0f, pic.y + icon / 2.0f, icon / 2.0f + 4,
-                    gfx_rgb(222, 230, 242));
-    if (have_icon)
-        gfx_blit_scaled(s, pic, &user_icon, gfx_surface_rect(&user_icon),
-                        GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
-    char title[64], button[48];
-    uint64_t left = waiting_ms();
-    if (mode == MODE_CHANGE) {
-        snprintf(title, sizeof title, "New password for %s", name);
-        draw_field(s, name_rect(), "New password (at least 4 characters)", password, true,
-                   focus == FOCUS_NAME);
-        draw_field(s, password_rect(), "The same again", again, true, focus == FOCUS_PASSWORD);
-    } else {
-        strlcpy(title, "Welcome to Kovalen", sizeof title);
-        draw_field(s, name_rect(), "User name", name, false, focus == FOCUS_NAME);
-        draw_field(s, password_rect(), "Password", password, true, focus == FOCUS_PASSWORD);
-    }
-    gfx_draw_text_in(s, font_title, gfx_rect_make(c.x, c.y + 88, c.w, 32), title,
-                     GFX_ALIGN_CENTER, COLOR_TEXT);
-    if (busy)
-        strlcpy(button, "Checking...", sizeof button);
-    else if (left > 0)
-        snprintf(button, sizeof button, "Try again in %lu s", (unsigned long)((left + 999) / 1000));
+    draw_avatar(s, centre_y() - 72);
+    char title[96];
+    if (step == STEP_NAME)
+        strlcpy(title, "Log in to Kovalen", sizeof title);
+    else if (step == STEP_PASSWORD)
+        strlcpy(title, name, sizeof title);
     else
-        strlcpy(button, mode == MODE_CHANGE ? "Change and log in" : "Log in", sizeof button);
-    draw_button(s, login_rect(), button, true, hover == T_LOGIN && left == 0);
+        snprintf(title, sizeof title, "New password for %s", name);
+    gfx_draw_text_in(s, font_large, gfx_rect_make(0, centre_y() - 8, s->width, 28), title,
+                     GFX_ALIGN_CENTER, TEXT);
+    draw_field(s, !busy && field()[0] != '\0' && (step != STEP_PASSWORD || waiting_ms() == 0));
+    draw_hint(s);
 
-    /* The message under the card, or a hint. */
-    const char *text = message;
-    uint32_t color = message_is_error ? gfx_rgb(255, 170, 160) : gfx_rgb(235, 240, 248);
-    char hint[160];
-    if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_MUST_CHANGE)) {
-        strlcpy(hint, "First time? Log in as root with the password toor; you will "
-                      "choose a new one.", sizeof hint);
-        text = hint;
-    } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
-        strlcpy(hint, "root still has its built-in password (test boot).", sizeof hint);
-        text = hint;
-    } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_RECOVERY_KEY)) {
-        strlcpy(hint, "root's password is still the recovery key: after logging in, choose "
-                      "a new one (passwd, or Settings > Users).", sizeof hint);
-        text = hint;
-    }
-    if (text[0] == '\0' && left > 0) {
-        snprintf(hint, sizeof hint, "Too many wrong passwords. Try again in %lu s.",
-                 (unsigned long)((left + 999) / 1000));
-        text = hint;
-        color = gfx_rgb(255, 170, 160);
-    }
-    if (text[0] != '\0') {
-        struct gfx_rect m = gfx_rect_make(c.x - 60, c.y + c.h + 18, c.w + 120, 60);
-        gfx_draw_text_wrapped(s, font_body, m, text, GFX_ALIGN_CENTER, color);
-    }
     if (info.flags & LOGIN_FLAG_IN_MEMORY)
         gfx_draw_text_in(s, font_small, gfx_rect_make(16, s->height - 16 - BUTTON_H,
                                                        s->width / 2, BUTTON_H),
@@ -296,8 +365,8 @@ static void draw(void)
 
     /* Which build this is, above the power buttons (version.c). */
     login_draw_version(s, s->width - 16, power_rect(0).y - 12);
-    draw_button(s, power_rect(0), "Restart", false, hover == T_RESTART);
-    draw_button(s, power_rect(1), "Shut down", false, hover == T_SHUT_DOWN);
+    draw_button(s, power_rect(0), "Restart", hover == T_RESTART);
+    draw_button(s, power_rect(1), "Shut down", hover == T_SHUT_DOWN);
     wm_window_present(window, NULL, 0);
 }
 
@@ -309,9 +378,9 @@ static void say(const char *text, bool error)
     message_is_error = error;
 }
 
-static void wipe(char *field)
+static void wipe(char *buffer)
 {
-    volatile char *p = field;
+    volatile char *p = buffer;
     for (size_t i = 0; i < FIELD_MAX; i++)
         p[i] = 0;
 }
@@ -330,35 +399,42 @@ static uint64_t waiting_ms(void)
     return wait_until > now ? wait_until - now : 0;
 }
 
-/* Ask the kernel how long `name` must wait now. */
+/* Ask the kernel how long `name` must wait now. The same for every name
+ * typed, whether or not it is an account (accountk's throttle). */
 static void learn_wait(void)
 {
     int64_t ms = login_wait(name);
     wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
 }
 
-static void back_to_login(void)
+static void go_to(enum step to)
 {
-    mode = MODE_LOGIN;
-    wipe_password();
-    focus = FOCUS_PASSWORD;
+    if (to == STEP_NAME || to == STEP_PASSWORD)
+        wipe_password();
+    step = to;
 }
 
-/* MODE_CHANGE: the new password, twice. */
+/* The one message for a refused name or password: the same words for
+ * both, so the screen tells nobody which one was wrong. */
+#define CANNOT_LOG_IN "Can't log in. Check the user name and password."
+
+static void done(const char *welcome)
+{
+    wipe_password();
+    say(welcome, false);
+    draw();
+    wm_window_close(window);
+    exit(0);
+}
+
+/* AGAIN: the new password twice, then the kernel. */
 static void try_change(void)
 {
-    if (password[0] == '\0' || strcmp(password, again) != 0) {
-        wipe(again);
-        focus = password[0] == '\0' ? FOCUS_NAME : FOCUS_PASSWORD;
-        say(password[0] == '\0' ? "Type a new password." : "The two passwords don't match. "
-            "Type the new one again.", true);
-        return;
-    }
-    if (strlen(password) < LOGIN_NEW_PASSWORD_MIN || strcmp(password, "toor") == 0) {
+    if (strcmp(password, again) != 0) {
         wipe(password);
         wipe(again);
-        focus = FOCUS_NAME;
-        say("Choose another one: at least 4 characters, and not the built-in password.", true);
+        step = STEP_NEW;
+        say("The two passwords don't match. Type the new one again.", true);
         return;
     }
     busy = true;
@@ -366,77 +442,109 @@ static void try_change(void)
     draw();
     int err = login_change(name, old_password, password);
     busy = false;
-    if (err == 0) {
-        wipe_password();
-        say("Password changed. Welcome!", false);
-        draw();
-        wm_window_close(window);
-        exit(0);
-    }
+    if (err == 0)
+        done("Password changed. Welcome!");
     wipe(password);
     wipe(again);
-    focus = FOCUS_NAME;
     if (err == -EINVAL) {
-        say("Choose another one: at least 4 characters, no control characters, and not "
-            "the built-in password.", true);
-    } else {
-        /* The old password stopped being right (or a wait): start over. */
-        back_to_login();
-        learn_wait();
-        say(err == -EAGAIN ? "" : error_name(err), true);
+        step = STEP_NEW;
+        say("Choose another one: at least 4 characters, no control characters, and not the "
+            "built-in password.", true);
+        return;
     }
+    /* The old password stopped being right (or a wait): start over. */
+    go_to(STEP_PASSWORD);
+    learn_wait();
+    say(err == -EAGAIN || err == -EACCES ? CANNOT_LOG_IN : error_name(err), true);
+    if (err == -EAGAIN || err == -EACCES)
+        shake_start = uptime_ms();
 }
 
 static void try_login(void)
 {
     if (waiting_ms() > 0)
-        return;                         /* the button says how long */
-    if (mode == MODE_CHANGE) {
-        try_change();
-        return;
-    }
-    if (name[0] == '\0') {
-        focus = FOCUS_NAME;
-        say("Type your user name.", true);
-        return;
-    }
-    if (password[0] == '\0') {
-        focus = FOCUS_PASSWORD;
-        say("Type your password.", true);
-        return;
-    }
+        return;                         /* the line under the field counts down */
     busy = true;
     say("", false);
-    draw();
+    draw();                             /* a check takes a moment */
     int err = login_try(name, password);
     busy = false;
     if (err == LOGIN_CHANGE_REQUIRED) {
         /* Right, but root's built-in password: choose a new one first. */
         strlcpy(old_password, password, sizeof old_password);
         wipe(password);
-        mode = MODE_CHANGE;
-        focus = FOCUS_NAME;
+        step = STEP_NEW;
         say("This is the built-in password. Choose your own before you go on.", false);
         return;
     }
-    wipe_password();
-    if (err == 0) {
-        say("Welcome!", false);
-        draw();
-        wm_window_close(window);
-        exit(0);
-    }
-    focus = FOCUS_PASSWORD;
+    wipe(password);
+    if (err == 0)
+        done("Welcome!");
     learn_wait();
-    if (err == -EACCES)
-        say("The user name or password is not right.", true);
-    else if (err == -ENOKEY)
+    if (err == -EACCES || err == -EAGAIN) {
+        say(CANNOT_LOG_IN, true);
+        shake_start = uptime_ms();
+    }
+    else if (err == -ENOKEY)            /* only after a right password */
         say("Your account has no key to the encrypted homes yet. Ask root to set your "
             "password again ('passwd NAME').", true);
-    else if (err == -EAGAIN)
-        say("", true);                  /* the wait says it all */
     else
         say(error_name(err), true);
+}
+
+/* Enter, or the arrow. */
+static void go(void)
+{
+    if (busy)
+        return;
+    switch (step) {
+    case STEP_NAME:
+        if (name[0] == '\0') {
+            say("Type your user name.", true);
+            return;
+        }
+        say("", false);
+        go_to(STEP_PASSWORD);
+        learn_wait();
+        return;
+    case STEP_PASSWORD:
+        if (password[0] == '\0')
+            return;
+        try_login();
+        return;
+    case STEP_NEW:
+        if (strlen(password) < LOGIN_NEW_PASSWORD_MIN || strcmp(password, "toor") == 0) {
+            wipe(password);
+            say("Choose another one: at least 4 characters, and not the built-in password.",
+                true);
+            return;
+        }
+        say("", false);
+        step = STEP_AGAIN;
+        return;
+    case STEP_AGAIN:
+        if (again[0] == '\0')
+            return;
+        try_change();
+        return;
+    }
+}
+
+/* Esc: clear the field; an empty one goes a step back. */
+static void back(void)
+{
+    char *f = field();
+    say("", false);
+    if (f[0] != '\0') {
+        wipe(f);
+        return;
+    }
+    switch (step) {
+    case STEP_NAME:     break;
+    case STEP_PASSWORD: go_to(STEP_NAME); break;
+    case STEP_NEW:
+    case STEP_AGAIN:    go_to(STEP_PASSWORD); learn_wait(); break;
+    }
 }
 
 static void do_power(unsigned action)
@@ -455,69 +563,60 @@ static void do_power(unsigned action)
     say(text, true);
 }
 
-/* Add the UTF-8 of `codepoint` to `field`, if it fits. */
-static void type_into(char *field, uint32_t codepoint)
+/* Add the UTF-8 of `codepoint` to `buffer`, if it fits. */
+static void type_into(char *buffer, uint32_t codepoint)
 {
     char bytes[4];
     size_t n = gfx_utf8_encode(codepoint, bytes);
-    size_t length = strlen(field);
+    size_t length = strlen(buffer);
     if (length + n >= FIELD_MAX)
         return;
-    memcpy(field + length, bytes, n);
-    field[length + n] = '\0';
+    memcpy(buffer + length, bytes, n);
+    buffer[length + n] = '\0';
 }
 
 /* Remove the last character (all its UTF-8 bytes). */
-static void erase_last(char *field)
+static void erase_last(char *buffer)
 {
-    size_t length = strlen(field);
+    size_t length = strlen(buffer);
     while (length > 0) {
         length--;
-        if ((field[length] & 0xC0) != 0x80)
+        if ((buffer[length] & 0xC0) != 0x80)
             break;
     }
-    field[length] = '\0';
+    buffer[length] = '\0';
 }
 
 static void key(const struct input_event *e)
 {
+    bool caps = (e->modifiers & MOD_CAPS_LOCK) != 0;
+    if (caps != caps_lock) {
+        caps_lock = caps;
+        if (e->action == KEY_ACTION_RELEASE || busy)
+            draw();                     /* the warning comes or goes */
+    }
     if (e->action == KEY_ACTION_RELEASE || busy)
         return;
-    char *field = mode == MODE_CHANGE ? (focus == FOCUS_NAME ? password : again)
-                                      : (focus == FOCUS_NAME ? name : password);
     switch (e->key) {
-    case KEY_TAB:
-        focus = focus == FOCUS_NAME ? FOCUS_PASSWORD : FOCUS_NAME;
-        break;
-    case KEY_ENTER:
-        if (mode == MODE_LOGIN && focus == FOCUS_NAME && password[0] == '\0')
-            focus = FOCUS_PASSWORD;
-        else if (mode == MODE_CHANGE && focus == FOCUS_NAME && again[0] == '\0')
-            focus = FOCUS_PASSWORD;
-        else
-            try_login();
-        break;
-    case KEY_BACKSPACE:
-        erase_last(field);
+    case KEY_ENTER: case KEY_KP_ENTER:
+        go();
         break;
     case KEY_ESCAPE:
-        if (mode == MODE_CHANGE)
-            say("", false);
-        back_to_login();
+        back();
+        break;
+    case KEY_BACKSPACE:
+        erase_last(field());
         break;
     default:
-        if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
-            !(e->modifiers & (MOD_CTRL | MOD_ALT))) {
-            /* Names are lower case: type "Alice", get "alice". */
-            uint32_t c = e->codepoint;
-            if (field == name && c >= 'A' && c <= 'Z')
-                c += 32;
-            type_into(field, c);
-            if (field == name) {
-                say("", false);
-                wait_until = 0;         /* another name: its own wait */
-            }
-        }
+        if (e->codepoint < 0x20 || e->codepoint == 0x7F || (e->modifiers & (MOD_CTRL | MOD_ALT)))
+            return;
+        /* Names are lower case: type "Alice", get "alice". */
+        uint32_t c = e->codepoint;
+        if (step == STEP_NAME && c >= 'A' && c <= 'Z')
+            c += 32;
+        type_into(field(), c);
+        if (step != STEP_PASSWORD || waiting_ms() == 0)
+            say("", false);
         break;
     }
     draw();
@@ -531,9 +630,7 @@ static void pointer(const struct input_event *e)
     if ((e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT) && !busy) {
         redraw = true;
         switch (t) {
-        case T_NAME:      focus = FOCUS_NAME; break;
-        case T_PASSWORD:  focus = FOCUS_PASSWORD; break;
-        case T_LOGIN:     try_login(); break;
+        case T_GO:        go(); break;
         case T_RESTART:   do_power(POWER_RESTART); break;
         case T_SHUT_DOWN: do_power(POWER_OFF); break;
         default: break;
@@ -548,32 +645,31 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--secure") == 0)
         return secure_main();
     login_info(&info);
-    if (info.last_name[0] != '\0') {
-        strlcpy(name, info.last_name, sizeof name);
-        focus = FOCUS_PASSWORD;
-    }
+    /* info.last_name is not used: no name is filled in (see the top). */
     int err;
     window = wm_window_open("Log in", 800, 600, 0, "user", &err);
     if (window == NULL) {
         printf("login: can't open the screen: %s\n", error_name(err));
         return 1;
     }
-    font_title = gfx_font_get(GFX_FONT_SANS, 22);
-    font_body = gfx_font_get(GFX_FONT_SANS, 15);
     font_small = gfx_font_get(GFX_FONT_SANS, 13);
-    font_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 15);
-    have_icon = gfx_image_load("/res/user.bmp", &user_icon, NULL) == 0;
+    font_body = gfx_font_get(GFX_FONT_SANS, 16);
+    font_large = gfx_font_get(GFX_FONT_SANS, 20);
+    font_huge = gfx_font_get(GFX_FONT_SANS, 28);
+    font_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    have_k_picture = gfx_image_load(LOGIN_AVATAR, &k_picture, NULL) == 0;
     paint_background();
     draw();
     for (;;) {
         struct wm_event e;
-        /* While a wait runs, wake up to count it down. */
-        bool counting = waiting_ms() > 0;
-        int r = wm_wait_event(&e, counting ? 250 : TIMEOUT_FOREVER);
+        /* While the field shakes, a frame every step; while a wait runs,
+         * wake up to count it down. */
+        bool shaking = shake_start != 0, counting = waiting_ms() > 0;
+        int r = wm_wait_event(&e, shaking ? SHAKE_FRAME_MS : counting ? 250 : TIMEOUT_FOREVER);
         if (r < 0)
             break;
         if (r == 0) {
-            if (counting)
+            if (shaking || counting)
                 draw();
             continue;
         }

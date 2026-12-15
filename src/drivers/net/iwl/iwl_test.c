@@ -1029,3 +1029,203 @@ KTEST(iwl_interrupt_mask_armed_only_when_proven_and_running)
     kfree(d);
     kfree(regs);
 }
+
+/*
+ * K399: the power-saving and rate-scaling commands as sent - their
+ * layouts as Linux's iwlwifi writes them (fw/api/power.h, fw/api/rs.h),
+ * the rates the AP offers turned into the firmware's bitmap, the rate a
+ * TX command names, and the rates the firmware reports turned back.
+ */
+KTEST(iwl_power_and_rate_commands_layout)
+{
+    uint8_t c[64];
+    KCHECK_EQ(iwl_build_device_power(c, true), 4);
+    KCHECK_EQ(le16_get(c), 1);                          /* POWER_SAVE_ENA */
+    KCHECK_EQ(le16_get(c + 2), 0);
+    KCHECK_EQ(iwl_build_device_power(c, false), 4);
+    KCHECK_EQ(le16_get(c), 0);                          /* CAM */
+
+    struct wifi_bss bss;
+    memset(&bss, 0, sizeof bss);
+    bss.channel = 6;
+    bss.beacon_interval = 100;
+    bss.dtim_period = 3;
+    /* Version 3: 20 bytes. On: save + PM + SMPS, 100 ms timeouts, the
+     * keep-alive at its 25 s minimum (3 DTIMs are 0.92 s). */
+    KCHECK_EQ(iwl_build_mac_power(c, 3, 0, true, &bss), 20);
+    KCHECK_EQ(le32_get(c), 0);                          /* MAC id */
+    KCHECK_EQ(le16_get(c + 4), 0x4003);
+    KCHECK_EQ(le16_get(c + 6), 25);
+    KCHECK_EQ(le32_get(c + 8), 100000);
+    KCHECK_EQ(le32_get(c + 12), 100000);
+    KCHECK_EQ(c[16] | c[17] | c[18] | c[19], 0);        /* no LPRX, DTIM skip, U-APSD */
+    KCHECK_EQ(iwl_build_mac_power(c, 3, 0, false, &bss), 20);
+    KCHECK_EQ(le16_get(c + 4), 0);                      /* off: always awake */
+    KCHECK_EQ(le16_get(c + 6), 25);                     /* the keep-alive still set */
+    KCHECK_EQ(le32_get(c + 8), 0);
+    /* A long DTIM interval: 3 x 10 x 1000 TU = 30.72 s, rounded up. */
+    bss.dtim_period = 10;
+    bss.beacon_interval = 1000;
+    KCHECK_EQ(iwl_build_mac_power(c, 4, 1, true, &bss), 20);
+    KCHECK_EQ(le32_get(c), 1);
+    KCHECK_EQ(le16_get(c + 6), 31);
+    /* Versions below 3 (and none listed): the 40-byte layout. */
+    KCHECK_EQ(iwl_build_mac_power(c, 2, 0, true, &bss), 40);
+    KCHECK_EQ(le16_get(c + 4), 0x4003);
+    KCHECK_EQ(le32_get(c + 8), 100000);
+    KCHECK_EQ(le32_get(c + 16), 50000);
+    KCHECK_EQ(iwl_build_mac_power(c, 0, 0, true, NULL), 40);
+    KCHECK_EQ(le16_get(c + 6), 25);
+
+    /* The AP's rates (500 kb/s, bit 7 basic) as rate indices. */
+    static const uint8_t g[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+                                 0x30, 0x48, 0x60, 0x6c };
+    memcpy(bss.rates, g, sizeof g);
+    bss.rate_count = sizeof g;
+    bss.channel = 6;
+    KCHECK_EQ(iwl_legacy_rates(&bss), 0xFFF);
+    bss.channel = 36;                                   /* 5 GHz: no CCK */
+    KCHECK_EQ(iwl_legacy_rates(&bss), 0xFF0);
+    static const uint8_t a[] = { 0x8c, 0x12, 0x98, 0xFF, 0xFA, 0x7F };
+    memcpy(bss.rates, a, sizeof a);
+    bss.rate_count = sizeof a;                          /* + selectors, nonsense */
+    KCHECK_EQ(iwl_legacy_rates(&bss), 0x070);           /* 6, 9, 12 Mb/s */
+    bss.rate_count = 0;
+    KCHECK_EQ(iwl_legacy_rates(&bss), 0);
+
+    /* TLC_MNG_CONFIG per version: non-HT, 20 MHz, chains A+B, rates. */
+    KCHECK_EQ(iwl_build_tlc_config(c, 4, 0, 0, 0x3, 0x0FF0), 28);
+    KCHECK_EQ(c[0], 0);                                 /* sta_id */
+    KCHECK_EQ(c[4], 0);                                 /* 20 MHz */
+    KCHECK_EQ(c[5], 0);                                 /* non-HT */
+    KCHECK_EQ(c[6], 3);
+    KCHECK_EQ(le16_get(c + 10), 0x0FF0);
+    KCHECK_EQ(le16_get(c + 24), 0);                     /* no A-MSDU */
+    KCHECK_EQ(iwl_build_tlc_config(c, 3, 2, 0, 0x2, 0x00F), 28);
+    KCHECK_EQ(c[0], 2);
+    KCHECK_EQ(c[6], 2);
+    KCHECK_EQ(c[7], 0);                                 /* amsdu */
+    KCHECK_EQ(le16_get(c + 10), 0x00F);
+    KCHECK_EQ(iwl_build_tlc_config(c, 0, 0, 0, 0x1, 0x00F), 24);
+    KCHECK_EQ(iwl_build_tlc_config(c, 6, 0, 5, 0x1, 0x0FF0), 44);
+    KCHECK_EQ(le32_get(c), 1);                          /* station mask */
+    KCHECK_EQ(le32_get(c + 4), 5);                      /* PHY */
+    KCHECK_EQ(c[10], 1);
+    KCHECK_EQ(le16_get(c + 14), 0x0FF0);
+    KCHECK_EQ(iwl_build_tlc_config(c, 5, 0, 0, 0x3, 0xFFF), 0);     /* no layout known */
+    KCHECK_EQ(iwl_build_tlc_config(c, 7, 0, 0, 0x3, 0xFFF), 0);
+
+    /* Rates reported (format 2) back to Mb/s. */
+    KCHECK_EQ(iwl_rate_100kbps(0x000), 10);
+    KCHECK_EQ(iwl_rate_100kbps(0x003), 110);
+    KCHECK_EQ(iwl_rate_100kbps(0x100), 60);
+    KCHECK_EQ(iwl_rate_100kbps(0x4107), 540);
+    KCHECK_EQ(iwl_rate_100kbps(0x200), 0);              /* HT: not a legacy rate */
+
+    /* A TX command's rate: management fixed and lowest, EAPOL fixed 12
+     * Mb/s and urgent, data fixed 12 Mb/s - or the firmware's choice. */
+    uint8_t f[WLAN_HDR_LEN + 8];
+    memset(f, 0, sizeof f);
+    uint32_t rate, flags;
+    f[0] = WLAN_MGMT_AUTH;
+    iwl_tx_rate(f, sizeof f, true, 0x3, true, &rate, &flags);
+    KCHECK_EQ(rate, 2u << 14);                          /* CCK 1 Mb/s, antenna B */
+    KCHECK_EQ(flags, IWL_TX_FLAG_CMD_RATE | IWL_TX_FLAG_ENCRYPT_DIS);
+    iwl_tx_rate(f, sizeof f, false, 0x1, true, &rate, &flags);
+    KCHECK_EQ(rate, (1u << 14) | (1u << 8));            /* OFDM 6 Mb/s, antenna A */
+    f[0] = WLAN_DATA;
+    static const uint8_t eapol[8] = { 0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E };
+    memcpy(f + WLAN_HDR_LEN, eapol, 8);
+    iwl_tx_rate(f, sizeof f, true, 0x3, true, &rate, &flags);
+    KCHECK_EQ(rate, (2u << 14) | (1u << 8) | 2);        /* 12 Mb/s */
+    KCHECK_EQ(flags, IWL_TX_FLAG_CMD_RATE | IWL_TX_FLAG_ENCRYPT_DIS | IWL_TX_FLAG_HIGH_PRI);
+    f[WLAN_HDR_LEN + 7] = 0x00;                         /* IPv4: ordinary data */
+    iwl_tx_rate(f, sizeof f, true, 0x3, false, &rate, &flags);
+    KCHECK_EQ(rate, (2u << 14) | (1u << 8) | 2);
+    KCHECK_EQ(flags, IWL_TX_FLAG_CMD_RATE | IWL_TX_FLAG_ENCRYPT_DIS);
+    iwl_tx_rate(f, sizeof f, true, 0x3, true, &rate, &flags);
+    KCHECK_EQ(rate, 0u);                                /* the firmware's choice */
+    KCHECK_EQ(flags, IWL_TX_FLAG_ENCRYPT_DIS);
+}
+
+/*
+ * K399, the commands in order (the stand-in firmware of the leave test
+ * records them): power saving on sends DEVICE_POWER then the MAC's power
+ * table, off the other way round; never on without a station; leaving
+ * wakes the radio before anything else. Rate scaling is set up after
+ * association when the firmware has it (TLC offload), not otherwise.
+ */
+KTEST(iwl_power_save_and_rate_scaling_commands_in_order)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = kzalloc(sizeof *d);
+    KCHECK(regs != NULL && d != NULL);
+    if (regs == NULL || d == NULL) {
+        kfree(regs);
+        kfree(d);
+        return;
+    }
+    KCHECK(leave_setup(d, regs, 0));
+    d->bss.beacon_interval = 100;
+    d->bss.dtim_period = 1;
+    KCHECK_EQ(iwl_wifi_ops.power_save(&d->hw, true), 0);
+    KCHECK(d->ps_on);
+    int dev = find_cmd(0x1, 0x77), mac = find_cmd(0x1, 0xa9);
+    KCHECK(dev >= 0 && mac > dev);
+    KCHECK_EQ(leave_log.length[dev], 4);
+    KCHECK_EQ(le16_get(leave_log.data[dev]), 1);
+    KCHECK_EQ(leave_log.length[mac], 40);               /* no versions listed: v2 */
+    KCHECK_EQ(le16_get(leave_log.data[mac] + 4), 0x4003);
+
+    leave_log.count = 0;
+    KCHECK_EQ(iwl_wifi_ops.power_save(&d->hw, false), 0);
+    KCHECK(!d->ps_on);
+    dev = find_cmd(0x1, 0x77);
+    mac = find_cmd(0x1, 0xa9);
+    KCHECK(mac >= 0 && dev > mac);
+    KCHECK_EQ(le16_get(leave_log.data[mac] + 4), 0);
+    KCHECK_EQ(le16_get(leave_log.data[dev]), 0);
+
+    /* Leaving while dozing: awake first, then the leave's own steps. */
+    KCHECK_EQ(iwl_wifi_ops.power_save(&d->hw, true), 0);
+    leave_log.count = 0;
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(!d->ps_on && !d->tlc);
+    mac = find_cmd(0x1, 0xa9);
+    int session = find_cmd(0x3, 0x05);
+    KCHECK(mac >= 0 && session > mac);
+    /* No station: power saving can't be switched on. */
+    leave_log.count = 0;
+    KCHECK_EQ(iwl_wifi_ops.power_save(&d->hw, true), -ENOTCONN);
+    KCHECK_EQ(leave_log.count, 0u);
+    KCHECK(!d->ps_on);
+
+    /* Rate scaling after association: only with the firmware's TLC. */
+    struct wifi_bss bss;
+    memset(&bss, 0, sizeof bss);
+    bss.channel = 6;
+    static const uint8_t g[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
+    memcpy(bss.rates, g, sizeof g);
+    bss.rate_count = sizeof g;
+    KCHECK(leave_setup(d, regs, 0));
+    d->tx_ant = 0x2;
+    KCHECK_EQ(iwl_wifi_ops.associated(&d->hw, &bss, 1), 0);
+    KCHECK(find_cmd(0x5, 0x0f) < 0);
+    KCHECK(!d->tlc);
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(leave_setup(d, regs, 0));
+    d->tx_ant = 0x2;
+    d->fw.capa[IWL_CAPA_TLC_OFFLOAD / 32] |= 1u << (IWL_CAPA_TLC_OFFLOAD % 32);
+    KCHECK_EQ(iwl_wifi_ops.associated(&d->hw, &bss, 1), 0);
+    int tlc = find_cmd(0x5, 0x0f);
+    KCHECK(tlc >= 0);
+    KCHECK(d->tlc);
+    KCHECK_EQ(leave_log.length[tlc], 24);               /* no versions listed: v0-2 */
+    KCHECK_EQ(leave_log.data[tlc][6], 2);               /* chain B */
+    KCHECK_EQ(le16_get(leave_log.data[tlc] + 10), 0x0FF);
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(!d->tlc);
+    KCHECK_EQ(d->dma_pages, 0);
+    kfree(d);
+    kfree(regs);
+}

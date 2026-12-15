@@ -626,7 +626,8 @@ static const struct command commands[] = {
       NULL },
     /* CAT_NETWORK */
     { "ifconfig", cmd_ifconfig, CAT_NETWORK,  0,
-      "network adapters: link, MAC, IPv4 address, counters", NULL },
+      "network adapters: link, MAC, IPv4 address, counters; 'net status', 'net log' "
+      "(every program's connections), 'net off' / 'net on' (root)", NULL },
     { "net",      cmd_ifconfig, CAT_NETWORK,  ALIAS,
       "the same as ifconfig", NULL },
     { "ping",     cmd_ping,     CAT_NETWORK,  0,

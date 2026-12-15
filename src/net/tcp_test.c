@@ -255,7 +255,17 @@ struct conn {
     uint32_t our_seq;           /* next one we send (what the peer ACKs) */
 };
 
+static bool open_active_isn(struct conn *k, uint16_t window, int wscale, uint16_t mss,
+                            uint32_t peer_isn);
+
 static bool open_active(struct conn *k, uint16_t window, int wscale, uint16_t mss)
+{
+    return open_active_isn(k, window, wscale, mss, 1000000);
+}
+
+/* As open_active, the peer's initial sequence number `peer_isn`. */
+static bool open_active_isn(struct conn *k, uint16_t window, int wscale, uint16_t mss,
+                            uint32_t peer_isn)
 {
     if (sock_create(SOCKET_STREAM, &k->s) < 0)
         return false;
@@ -267,7 +277,7 @@ static bool open_active(struct conn *k, uint16_t window, int wscale, uint16_t ms
         return false;
     k->port = syn.source_port;
     k->our_seq = syn.seq + 1;
-    k->peer_seq = 1000000;
+    k->peer_seq = peer_isn;
     uint8_t options[8] = { 2, 4, (uint8_t)(mss >> 8), (uint8_t)mss, 1, 3, 3, 0 };
     options[7] = wscale < 0 ? 0 : (uint8_t)wscale;
     if (wscale < 0)
@@ -1691,4 +1701,614 @@ KTEST(tcp_child_buffers_are_small_until_accepted)
     sock_close(l);
     abort_leftovers();
     harness_stop();
+}
+
+/* ------------------------------------------- G7: keys and stress tests --
+ *
+ * TCP's keys from a READY generator only (tcp_out.c, SECRETS), and the
+ * stress cases of the G7 plan: sequence numbers wrapping around 2^32,
+ * ACKs arriving during retransmission, duplicate and overlapping pieces
+ * out of order, a window shut and reopened again and again, the peer
+ * gone while a program waits in a write, a listener closed with
+ * connections still pending, and a long connection retransmitting over
+ * and over without memory creeping up. Most run on the test clock
+ * (inet.h, K36): minutes of TCP timers in an instant, and deterministic.
+ */
+
+/* No socket and no socket memory more than at the start: what a test
+ * made is gone. (At most, not exactly: a socket an earlier test left in
+ * a short TIME_WAIT may be freed meanwhile, and the system's own sockets
+ * - netk's DHCP - may let go of a queued datagram.) */
+static bool settled(size_t sockets, uint32_t memory)
+{
+    uint64_t end = timer_uptime_ms() + 2000;
+    while ((sock_count() > sockets || sock_memory_used() > memory) && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    return sock_count() <= sockets && sock_memory_used() <= memory;
+}
+
+/* A generator that never becomes ready: what a machine without a CPU
+ * source looks like before the jitter or the keyboard has seeded it. */
+static uint64_t unready_wait_ms;
+static unsigned unready_calls;
+
+static int unready_secure(void *out, size_t size, uint64_t timeout_ms)
+{
+    (void)out;
+    (void)size;
+    unready_wait_ms = timeout_ms;
+    unready_calls++;
+    return -EAGAIN;
+}
+
+static bool unready(void)
+{
+    return false;
+}
+
+static void unready_body(struct ktest_context *ktest_ctx)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    struct sock *s;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &s), 0);
+    struct conn k = { .s = s };
+    sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+    /* No key yet, none to be had: connect waited its second (as the
+     * generator was asked to), then refused - and sent nothing. */
+    unready_wait_ms = 0;
+    KCHECK_EQ(sock_connect(s, PEER, 80), -EAGAIN);
+    KCHECK_EQ(unready_wait_ms, TCP_RANDOM_WAIT_MS);
+    KCHECK(quiet(30));
+    KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(s->remote_port, 0);
+    /* listen too. */
+    KCHECK_EQ(sock_listen(s, 4), -EAGAIN);
+    KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.random_not_ready, before.random_not_ready + 2);
+    /* UDP has no such key: it doesn't wait. */
+    struct sock *u;
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &u), 0);
+    unready_calls = 0;
+    KCHECK_EQ(sock_connect(u, PEER, 53), 0);
+    KCHECK_EQ(unready_calls, 0);
+    sock_close(u);
+    /* The generator is ready: the same socket connects. */
+    tcp_set_random_for_tests(NULL, NULL);
+    KCHECK_EQ(sock_connect(s, PEER, 80), -EINPROGRESS);
+    struct seen syn;
+    KCHECK(take(&syn, WAIT_MS));
+    KCHECK_EQ(syn.flags, F_SYN);
+    conn_drop(&k);
+}
+
+KTEST(tcp_keys_come_only_from_a_ready_generator)
+{
+    harness_start(1500);
+    tcp_set_random_for_tests(unready_secure, unready);
+    tcp_forget_secrets_for_tests();
+    unready_body(ktest_ctx);
+    tcp_set_random_for_tests(NULL, NULL);       /* (the next connect makes a key) */
+    abort_leftovers();
+    harness_stop();
+}
+
+static void cookies_unready_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    fill_half_open(l);
+    KCHECK_EQ(l->tcp.half_open_count, 4);
+    tap_clear();
+    /* The queue is full, and no cookie key can be made: the SYN is
+     * dropped (fail closed), nothing answered, nothing kept. */
+    tcp_set_random_for_tests(unready_secure, unready);
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    tcp_forget_cookie_keys();
+    spin_unlock_irqrestore(&inet_lock, flags);
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    uint32_t from = NET_IPV4(192, 0, 2, 90);
+    inject_from(from, 33000, 18080, 5, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    struct seen s;
+    KCHECK(!take_to(from, 33000, &s, 50));
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_unready, before.cookies_unready + 1);
+    KCHECK_EQ(after.cookies_sent, before.cookies_sent);
+    KCHECK_EQ(l->tcp.half_open_count, 4);
+    /* Ready again: the client's next SYN gets its cookie. */
+    tcp_set_random_for_tests(NULL, NULL);
+    inject_from(from, 33000, 18080, 5, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(from, 33000, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_SYN | F_ACK);
+    KCHECK_EQ(s.wscale, -1);                    /* (a cookie) */
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_sent, before.cookies_sent + 1);
+}
+
+KTEST(tcp_syn_cookies_fail_closed_without_a_ready_key)
+{
+    harness_start(1500);
+    struct sock *l = listener(4);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        cookies_unready_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    tcp_set_random_for_tests(NULL, NULL);
+    abort_leftovers();
+    harness_stop();
+}
+
+KTEST(tcp_sequence_numbers_wrap_around_2_32_on_a_lossy_link)
+{
+    harness_start(1500);
+    size_t sockets = sock_count();
+    /* Both ends start 40,000 bytes before the wrap; 200 KiB go over a
+     * link that drops, doubles and reorders - retransmissions, holes and
+     * duplicates on both sides of 2^32. */
+    const uint32_t isn = 0xFFFFFFFFu - 40000;
+    tcp_set_isn_for_tests(true, isn);
+    struct link l = { .random = 0xC0FFEE1234567ull, .drop = 5, .duplicate = 5, .reorder = 10 };
+    struct sock *client = NULL;
+    bool ok = transfer(&l, 200 * 1024, 60000, &client);
+    tcp_set_isn_for_tests(false, 0);
+    KCHECK(client != NULL);
+    if (client == NULL) {
+        harness_stop();
+        return;
+    }
+    uint32_t iss = client->tcp.iss, una = client->tcp.snd_una;
+    uint32_t retransmits = client->tcp.retransmits;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    if (client->tcp.state != SOCKET_STATE_CLOSED)
+        tcp_abort(client, 0);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    sock_close(client);
+    kprintf("(%lu dropped, %u retransmitted) ", l.dropped, retransmits);
+    KCHECK(ok);
+    KCHECK_EQ(iss, isn);
+    KCHECK(una < iss);                          /* it went round */
+    KCHECK(l.dropped > 0);
+    KCHECK(retransmits > 0);
+    harness_stop();
+    KCHECK(settled(sockets, UINT32_MAX));
+}
+
+KTEST(tcp_sequence_wrap_by_hand_both_ways_with_pieces_out_of_order)
+{
+    harness_start(1500);
+    /* Our ISN 16 bytes before the wrap, the peer's 255. */
+    tcp_set_isn_for_tests(true, 0xFFFFFFF0u);
+    struct conn k = { 0 };
+    bool opened = open_active_isn(&k, 65535, 0, 1460, 0xFFFFFF00u);
+    tcp_set_isn_for_tests(false, 0);
+    KCHECK(opened);
+    if (!opened) {
+        conn_drop(&k);
+        harness_stop();
+        return;
+    }
+    KCHECK_EQ(k.our_seq, 0xFFFFFFF1u);
+    /* We send 100 bytes across the wrap; the peer acknowledges them. */
+    static uint8_t out[100];
+    for (size_t i = 0; i < sizeof out; i++)
+        out[i] = (uint8_t)(i + 1);
+    KCHECK_EQ(sock_send(k.s, out, sizeof out), 100);
+    struct seen d;
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq);
+    KCHECK_EQ(d.length, 100);
+    inject(80, k.port, k.peer_seq, k.our_seq + 100, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK_EQ(k.s->tcp.snd_una, k.our_seq + 100);
+    KCHECK(k.s->tcp.snd_una < 100);             /* wrapped */
+    KCHECK_EQ(k.s->tcp.sbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.t_rexmt, 0);
+    k.our_seq += 100;
+
+    /* The peer sends 600 bytes across its wrap (after 255): the last
+     * piece first, then the middle one (which crosses), then the first. */
+    static uint8_t data[600];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 31 + 7);
+    uint32_t b = k.peer_seq;
+    struct seen ack;
+    inject(80, k.port, b + 400, k.our_seq, F_ACK, 65535, NULL, 0, data + 400, 200);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.ack, b);                      /* "hole here" */
+    inject(80, k.port, b + 200, k.our_seq, F_ACK, 65535, NULL, 0, data + 200, 200);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.ack, b);
+    KCHECK_EQ(k.s->tcp.ooo_count, 1);           /* the two touch: one piece */
+    inject(80, k.port, b, k.our_seq, F_ACK, 65535, NULL, 0, data, 200);
+    KCHECK(take(&ack, WAIT_MS));
+    KCHECK_EQ(ack.ack, b + 600);
+    KCHECK(b + 600 < b);                        /* wrapped */
+    static uint8_t got[700];
+    KCHECK_EQ(sock_recv(k.s, got, sizeof got), 600);
+    KCHECK_EQ(memcmp(got, data, 600), 0);
+    conn_drop(&k);
+    harness_stop();
+}
+
+static void rexmit_ack_body(struct ktest_context *ktest_ctx)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 0, 1000));
+    k.s->nodelay = true;
+    static uint8_t block[5000];
+    for (size_t i = 0; i < sizeof block; i++)
+        block[i] = (uint8_t)(i * 3);
+    KCHECK_EQ(sock_send(k.s, block, sizeof block), 5000);
+    /* The initial window (RFC 5681: 4000 bytes at MSS 1000): four. */
+    struct seen d;
+    unsigned segments = 0;
+    while (take(&d, 20))
+        segments += d.length == 1000;
+    KCHECK_EQ(segments, 4);
+    uint32_t srtt8 = k.s->tcp.srtt8;
+    /* Nothing acknowledged: the timer goes off, and only the first goes
+     * again (the loss window is one segment). */
+    tcp_test_clock_advance(k.s->tcp.rto);
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq);
+    KCHECK_EQ(d.length, 1000);
+    KCHECK(quiet(20));
+    KCHECK_EQ(k.s->tcp.backoff, 1);
+    /* The ACK for the first two arrives now (the originals got through,
+     * late). It counts: the back-off ends, but no RTT sample is taken
+     * from a range sent twice (Karn), and sending goes on from there. */
+    inject(80, k.port, k.peer_seq, k.our_seq + 2000, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK_EQ(k.s->tcp.snd_una, k.our_seq + 2000);
+    KCHECK_EQ(k.s->tcp.backoff, 0);
+    KCHECK_EQ(k.s->tcp.srtt8, srtt8);
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq + 2000);
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq + 3000);
+    KCHECK(quiet(20));
+    /* A stale ACK (behind what is acknowledged) changes nothing. */
+    inject(80, k.port, k.peer_seq, k.our_seq + 1000, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK_EQ(k.s->tcp.snd_una, k.our_seq + 2000);
+    KCHECK(quiet(20));
+    /* A second timeout, from the new snd_una. */
+    tcp_test_clock_advance(k.s->tcp.rto);
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq + 2000);
+    KCHECK_EQ(k.s->tcp.backoff, 1);
+    /* Everything sent is acknowledged; the last segment goes; that too. */
+    inject(80, k.port, k.peer_seq, k.our_seq + 4000, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&d, WAIT_MS));
+    KCHECK_EQ(d.seq, k.our_seq + 4000);
+    KCHECK_EQ(d.length, 1000);
+    inject(80, k.port, k.peer_seq, k.our_seq + 5000, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK_EQ(k.s->tcp.snd_una, k.our_seq + 5000);
+    KCHECK_EQ(k.s->tcp.sbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.t_rexmt, 0);
+    KCHECK_EQ(k.s->tcp.backoff, 0);
+    conn_drop(&k);
+}
+
+KTEST(tcp_acks_during_retransmission)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    rexmit_ack_body(ktest_ctx);
+    tcp_test_clock_stop();
+    abort_leftovers();
+    harness_stop();
+}
+
+KTEST(tcp_duplicate_and_overlapping_pieces_out_of_order)
+{
+    harness_start(1500);
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 0, 1460));
+    static uint8_t data[3000];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 13 + 5);
+    uint32_t b = k.peer_seq;
+#define PIECE(from, to) inject(80, k.port, b + (from), k.our_seq, F_ACK, 65535, NULL, 0,     \
+                               data + (from), (to) - (from))
+    /* Beyond the hole at 0: overlapping, repeated, nested pieces. */
+    PIECE(1000, 1200);
+    PIECE(1100, 1400);
+    PIECE(1000, 1200);
+    PIECE(2000, 2100);
+    PIECE(2050, 2060);
+    PIECE(1900, 2050);
+    PIECE(500, 1050);
+    KCHECK_EQ(k.s->tcp.rbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.ooo_count, 2);           /* [500, 1400) and [1900, 2100) */
+    /* The hole fills, overlapping the first piece: up to 1400 at once. */
+    PIECE(0, 600);
+    KCHECK_EQ(k.s->tcp.rcv_nxt, b + 1400);
+    PIECE(1300, 1950);
+    KCHECK_EQ(k.s->tcp.rcv_nxt, b + 2100);
+    KCHECK_EQ(k.s->tcp.ooo_count, 0);
+    /* More separate pieces than are remembered: at most TCP_OOO_MAX are,
+     * and the peer's sending it all again in order brings every byte. */
+    for (uint32_t i = 0; i < 12; i++)
+        PIECE(2200 + i * 60, 2230 + i * 60);
+    KCHECK(k.s->tcp.ooo_count <= TCP_OOO_MAX);
+    PIECE(2100, 2600);
+    PIECE(2600, 3000);
+#undef PIECE
+    KCHECK_EQ(k.s->tcp.rcv_nxt, b + 3000);
+    KCHECK_EQ(k.s->tcp.ooo_count, 0);
+    static uint8_t got[3100];
+    size_t have = 0;
+    long r;
+    while (have < sizeof got && (r = sock_recv(k.s, got + have, sizeof got - have)) > 0)
+        have += (size_t)r;
+    KCHECK_EQ(have, 3000);
+    KCHECK_EQ(memcmp(got, data, 3000), 0);
+    conn_drop(&k);
+    harness_stop();
+}
+
+static void window_body(struct ktest_context *ktest_ctx)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 500, 0, 1460));
+    k.s->nodelay = true;
+    static uint8_t data[10000];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 7 + i / 300);
+    KCHECK_EQ(sock_send(k.s, data, sizeof data), 10000);
+    uint32_t next = k.our_seq;
+    unsigned probes = 0;
+    for (int round = 0; round < 20; round++) {
+        /* The window is 500: exactly the next 500 bytes come, in order. */
+        struct seen d;
+        uint32_t got = 0;
+        while (take(&d, 20)) {
+            if (d.length == 0)
+                continue;
+            KCHECK_EQ(d.seq, next + got);
+            size_t at = next + got - k.our_seq;
+            KCHECK_EQ(memcmp(d.data, data + at, d.length < 64 ? d.length : 64), 0);
+            got += d.length;
+        }
+        KCHECK_EQ(got, 500);
+        next += got;
+        /* Acknowledged, with the window shut. */
+        inject(80, k.port, k.peer_seq, next, F_ACK, 0, NULL, 0, NULL, 0);
+        if (round == 19)
+            break;
+        /* Shut: only probes (an old sequence number, no data); the peer
+         * answers that it is still shut. */
+        tcp_test_clock_advance(1000);
+        unsigned these = 0;
+        while (take(&d, 20)) {
+            KCHECK_EQ(d.length, 0);
+            KCHECK_EQ(d.seq, next - 1);
+            these++;
+            inject(80, k.port, k.peer_seq, next, F_ACK, 0, NULL, 0, NULL, 0);
+        }
+        KCHECK(these >= 1);
+        probes += these;
+        /* It opens again: the probing stops, from scratch next time. */
+        inject(80, k.port, k.peer_seq, next, F_ACK, 500, NULL, 0, NULL, 0);
+        KCHECK_EQ(k.s->tcp.t_persist, 0);
+        KCHECK_EQ(k.s->tcp.persist_backoff, 0);
+    }
+    KCHECK_EQ(next, k.our_seq + 10000);
+    KCHECK_EQ(k.s->tcp.sbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.retransmits, 0);         /* probes only, no data twice */
+    KCHECK(probes >= 19);
+    conn_drop(&k);
+}
+
+KTEST(tcp_window_shut_and_reopened_again_and_again)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    window_body(ktest_ctx);
+    tcp_test_clock_stop();
+    abort_leftovers();
+    harness_stop();
+}
+
+/* A program's write that waits for room - while the peer is gone. */
+struct writer {
+    struct sock *s;
+    const uint8_t *data;
+    size_t size;
+    long first, second, third;
+};
+
+static int writer_main(void *argument)
+{
+    struct writer *w = argument;
+    w->first = sock_send(w->s, w->data, w->size);
+    w->second = sock_send(w->s, w->data, 1);
+    w->third = sock_send(w->s, w->data, 1);
+    return 0;
+}
+
+static struct thread *writer_thread;
+
+static void peer_gone_body(struct ktest_context *ktest_ctx, struct writer *w)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 0, 1460));
+    if (k.s == NULL)
+        return;
+    sock_setopt(k.s, SOCKET_OPT_NONBLOCK, 0);   /* the writer waits */
+    w->s = k.s;
+    writer_thread = thread_create("kt tcp writer", writer_main, w);
+    KCHECK(writer_thread != NULL);
+    if (writer_thread == NULL)
+        return;
+    /* It fills the send buffer and waits for room. */
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (k.s->tcp.sbuf_len < k.s->tcp.sbuf_size && timer_uptime_ms() < end)
+        thread_sleep_ms(2);
+    KCHECK_EQ(k.s->tcp.sbuf_len, k.s->tcp.sbuf_size);
+    uint32_t buffered = k.s->tcp.sbuf_size;
+    /* The peer never answers again: the retransmissions back off to
+     * TCP_DATA_RETRIES, then the connection is reset and the writer
+     * woken. */
+    tap_clear();
+    for (int i = 0; i < 40 && state_of(k.s) != SOCKET_STATE_CLOSED; i++) {
+        tcp_test_clock_advance(TCP_RTO_MAX);
+        tap_clear();
+    }
+    KCHECK_EQ(state_of(k.s), SOCKET_STATE_CLOSED);
+    KCHECK(k.s->tcp.retransmits >= TCP_DATA_RETRIES);
+    thread_join(writer_thread);
+    writer_thread = NULL;
+    /* What it had taken is its answer; the reason comes next, once. */
+    KCHECK_EQ(w->first, (long)buffered);
+    KCHECK_EQ(w->second, -ETIMEDOUT);
+    KCHECK_EQ(w->third, -EPIPE);
+    KCHECK(sock_poll(k.s) & HANDLE_HUNG_UP);
+    conn_drop(&k);
+}
+
+KTEST(tcp_peer_gone_while_a_program_waits_in_a_write)
+{
+    harness_start(1500);
+    size_t sockets = sock_count();
+    uint32_t memory = sock_memory_used();
+    struct writer w = { .size = 300 * 1024, .first = 1, .second = 1, .third = 1 };
+    uint8_t *data = kzalloc(w.size);
+    KCHECK(data != NULL);
+    if (data == NULL) {
+        harness_stop();
+        return;
+    }
+    w.data = data;
+    tcp_test_clock_start();
+    peer_gone_body(ktest_ctx, &w);
+    tcp_test_clock_stop();
+    abort_leftovers();                          /* (wakes a writer a failed check left) */
+    if (writer_thread != NULL) {
+        thread_join(writer_thread);
+        writer_thread = NULL;
+    }
+    kfree(data);
+    harness_stop();
+    KCHECK(settled(sockets, memory));
+}
+
+static void listener_close_body(struct ktest_context *ktest_ctx, struct sock *l,
+                                size_t sockets)
+{
+    /* Three half-open... */
+    for (uint32_t i = 0; i < 3; i++)
+        inject_from(NET_IPV4(192, 0, 2, 40 + i), (uint16_t)(26000 + i), 18080, 100 * i, 0,
+                    F_SYN, 8192, NULL, 0, NULL, 0);
+    /* ...and three established nobody accepted, one with data waiting. */
+    struct seen synack;
+    for (uint32_t i = 0; i < 3; i++)
+        KCHECK(connect_from(NET_IPV4(192, 0, 2, 50 + i), (uint16_t)(26100 + i), 1000 * i,
+                            &synack, i == 0 ? "unread" : NULL, i == 0 ? 6 : 0));
+    KCHECK_EQ(l->tcp.half_open_count, 3);
+    KCHECK_EQ(l->tcp.ready_count, 3);
+    KCHECK(sock_count() >= sockets + 7);
+    /* The program closes the listener: each of the six is reset - the
+     * peers must not wait for a server that is gone - and freed. */
+    tap_clear();
+    sock_close(l);
+    unsigned resets = 0;
+    struct seen s;
+    while (take(&s, 50)) {
+        uint32_t host = s.destination & 0xFF;
+        if ((s.flags & F_RST) && s.source_port == 18080 &&
+            ((host >= 40 && host < 43) || (host >= 50 && host < 53)))
+            resets++;
+    }
+    KCHECK_EQ(resets, 6);
+    KCHECK(settled(sockets, UINT32_MAX));
+    /* Late segments for them, and a new SYN, find nobody: resets. */
+    inject_from(NET_IPV4(192, 0, 2, 40), 26000, 18080, 1, 12345, F_ACK, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(NET_IPV4(192, 0, 2, 40), 26000, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_RST);
+    inject_from(NET_IPV4(192, 0, 2, 51), 26200, 18080, 7, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(NET_IPV4(192, 0, 2, 51), 26200, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_RST | F_ACK);
+}
+
+KTEST(tcp_listener_closed_with_half_open_and_unaccepted_connections)
+{
+    harness_start(1500);
+    size_t sockets = sock_count();
+    uint32_t memory = sock_memory_used();
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    if (l != NULL)
+        listener_close_body(ktest_ctx, l, sockets);
+    abort_leftovers();
+    harness_stop();
+    KCHECK(settled(sockets, memory));
+}
+
+static void long_body(struct ktest_context *ktest_ctx)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 0, 1460));
+    if (k.s == NULL)
+        return;
+    k.s->nodelay = true;
+    uint32_t memory = sock_memory_used();
+    static uint8_t out[1000], in[100];
+    for (size_t i = 0; i < sizeof in; i++)
+        in[i] = (uint8_t)(i + 9);
+    tap_clear();
+    struct kheap_stats h0, h1;
+    kheap_get_stats(&h0);
+    const int rounds = 300;
+    for (int round = 0; round < rounds; round++) {
+        /* 1000 bytes out; the first copy is "lost"; the timer sends it
+         * again. */
+        KCHECK_EQ(sock_send(k.s, out, sizeof out), 1000);
+        struct seen d;
+        KCHECK(take(&d, WAIT_MS));
+        KCHECK_EQ(d.seq, k.our_seq);
+        tcp_test_clock_advance(k.s->tcp.rto);
+        KCHECK(take(&d, WAIT_MS));
+        KCHECK_EQ(d.seq, k.our_seq);
+        KCHECK_EQ(d.length, 1000);
+        /* The peer's 100 bytes come back to front, then its ACK. */
+        inject(80, k.port, k.peer_seq + 50, k.our_seq, F_ACK, 65535, NULL, 0, in + 50, 50);
+        inject(80, k.port, k.peer_seq, k.our_seq, F_ACK, 65535, NULL, 0, in, 50);
+        inject(80, k.port, k.peer_seq + 100, k.our_seq + 1000, F_ACK, 65535, NULL, 0, NULL, 0);
+        k.our_seq += 1000;
+        k.peer_seq += 100;
+        uint8_t got[128];
+        KCHECK_EQ(sock_recv(k.s, got, sizeof got), 100);
+        KCHECK_EQ(memcmp(got, in, 100), 0);
+        tap_clear();
+        if (ktest_ctx->failed)
+            break;
+    }
+    KCHECK(k.s->tcp.retransmits >= (uint32_t)rounds);
+    KCHECK_EQ(k.s->tcp.backoff, 0);
+    KCHECK_EQ(k.s->tcp.t_rexmt, 0);
+    KCHECK_EQ(k.s->tcp.sbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.rbuf_len, 0);
+    KCHECK_EQ(k.s->tcp.ooo_count, 0);
+    /* Memory settled: the socket memory no more than it was, and the
+     * heap holds no more than it did (a little slack for the rest of the
+     * machine, which allocates meanwhile; a leak per round would be
+     * hundreds). */
+    KCHECK(sock_memory_used() <= memory);
+    tap_clear();
+    kheap_get_stats(&h1);
+    KCHECK(h1.live_allocations <= h0.live_allocations + 64);
+    conn_drop(&k);
+}
+
+KTEST(tcp_long_connection_retransmitting_again_and_again_leaks_nothing)
+{
+    harness_start(1500);
+    size_t sockets = sock_count();
+    uint32_t memory = sock_memory_used();
+    tcp_test_clock_start();
+    long_body(ktest_ctx);
+    tcp_test_clock_stop();
+    abort_leftovers();
+    harness_stop();
+    KCHECK(settled(sockets, memory));
 }

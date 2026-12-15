@@ -142,7 +142,7 @@ void inventory_pci(struct hwinfo_pci *out)
         strlcpy(p->vendor_name, vendor != NULL ? vendor : "", sizeof p->vendor_name);
         uintptr_t by = pci_enabled_by(d);
         if (off)
-            strlcpy(p->driver, "off: dgpu=off", sizeof p->driver);
+            strlcpy(p->driver, "off: dGPU off", sizeof p->driver);
         if (by != 0) {
             strlcpy(p->driver, inventory_driver_for(d->vendor_id, d->device_id, d->class_code,
                                                     d->subclass, d->prog_if),

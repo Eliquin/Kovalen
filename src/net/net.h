@@ -85,17 +85,39 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *ip);
 
 /* --- for the layers above (ip.c; inet.h explains the lock order) --- */
 extern struct spinlock net_lock;
+/* NET_DNS's answer (takes the net lock): the name servers and domain of
+ * the first adapter online whose address came with them. */
+struct net_dns_info;
+void net_get_dns_info(struct net_dns_info *out);
 /* Net lock held: which adapter and next machine for `destination`; the
  * MAC address ARP knows for `address` (NULL: not known); ask for it. */
 int  net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop);
 const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address);
 void net_arp_request(struct netdev *dev, uint32_t address);
 /* ip.c: every IPv4 frame (net lock NOT held); a MAC became known and the
- * ~100 ms tick (net lock held). */
+ * stack's timers (net lock held; returns the next deadline, uptime ms,
+ * UINT64_MAX for none - netdev.h, netdev_set_receiver). */
 void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length);
 void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac);
-void ip_tick(uint64_t now_ms);
+uint64_t ip_tick(uint64_t now_ms);
 /* What ip.c hands back to this file: ICMP echo and DHCP (takes the lock). */
 void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length);
+
+/* For the kernel's tests and benchmarks (net_test.c, ip_bench.c), on an
+ * adapter of their own that was never registered: an ARP packet (`arp`,
+ * without the Ethernet header) as if `dev` had received it, and every ARP
+ * entry of `dev` forgotten - the test's adapter must leave nothing behind
+ * that points at it. Both take the net lock. */
+void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length);
+void net_test_arp_forget(struct netdev *dev);
+/* How many times a fresh ARP entry was kept against another MAC. */
+uint64_t net_test_arp_refused(void);
+/* Make `dev`'s ARP entries look `ms` older (confirmed that much earlier). */
+void net_test_arp_age(struct netdev *dev, uint64_t ms);
+/* ARP's limits (net.c): entries, how long one is used, and how long one
+ * just confirmed can't be changed to another MAC. */
+#define NET_ARP_ENTRIES       16
+#define NET_ARP_LIFETIME_MS   (5 * 60 * 1000)
+#define NET_ARP_FRESH_MS      30000
 
 #endif

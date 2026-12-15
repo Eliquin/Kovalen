@@ -29,7 +29,8 @@
 #           holds (fuzz_fonts.c; seeds cut from the real file)
 #   applist the list of installed apps in the security store, which
 #           decides what may run (fuzz_applist.c)
-#   appconf app.conf, from an app package (fuzz_appconf.c)
+#   appconf app.conf, from an app package, and the kernel's reader of its
+#           network line against it (fuzz_appconf.c)
 #   musl    the musl translation layer's conversions both ways: paths,
 #           stat, dirent, socket addresses, signal frames, wait statuses,
 #           statfs, links (fuzz_musl.c; docs/MUSL.md section 8.4)
@@ -131,7 +132,7 @@ $(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-searchidx: $(FUZZ_NET_SEARCH_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-fonts: $(FUZZ_NET_FONTS_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-applist: $(FUZZ_NET_APPLIST_OBJS)
-$(FUZZ_NET_OUT)/netfuzz-appconf: $(FUZZ_NET_APPCONF_OBJS)
+$(FUZZ_NET_OUT)/netfuzz-appconf: $(FUZZ_NET_APPCONF_OBJS) $(FUZZ_NET_APPLIST_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-musl: $(FUZZ_NET_MUSL_OBJS)
 # The layer's files: its own headers (not the shim's, not the kernel's
 # sync/), Kovalen's ABI headers after everything else, as in musl's build.

@@ -14,6 +14,12 @@
  *      else the gateway (the router) passes it on.
  *   2. ARP: the MAC address of that machine. Asked by a broadcast, cached
  *      (16 entries, 5 minutes): "Who has 10.0.2.2? Tell 10.0.2.15."
+ *      ARP has no proof of anything: whoever answers first is believed.
+ *      So a pair confirmed in the last ARP_FRESH_MS is not overwritten by
+ *      another MAC (someone answering for a machine that just answered
+ *      for itself: spoofing, or two machines with one address); once it
+ *      is older, a new MAC is taken - a replaced card, a router's failover
+ *      - and a change of the gateway's MAC is logged each time it happens.
  *   3. The echo request; then wait until the receiving side marks our
  *      "ping slot" as answered, or the time is up.
  * The waits sleep on one wait queue, woken by every ARP answer and every
@@ -28,6 +34,7 @@
 #include "net/inet.h"                 /* ip_init: the layers above */
 #include "net/firewall.h"
 #include "net/service.h"
+#include "net/netaccess.h"
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -43,8 +50,13 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 
-#define ARP_ENTRIES         16
-#define ARP_LIFETIME_MS     (5 * 60 * 1000)
+#define ARP_ENTRIES         NET_ARP_ENTRIES
+#define ARP_LIFETIME_MS     NET_ARP_LIFETIME_MS
+/* A pair confirmed this recently can't be changed to another MAC. Long
+ * enough to outlast the race of a forged answer against the real one
+ * (Linux's "locktime" is 1 s for that alone); short enough that a machine
+ * that really changed its card is reachable again within half a minute. */
+#define ARP_FRESH_MS        NET_ARP_FRESH_MS
 #define ARP_RETRY_MS        1000
 #define PING_SLOTS          8
 #define IP_TTL              64
@@ -61,12 +73,18 @@ static uint16_t ip_identification;
 
 static const uint8_t broadcast_mac[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
+/* An entry past ARP_LIFETIME_MS is not used for sending any more but is
+ * kept (until its place is needed) so that the gateway's old MAC can be
+ * compared with a new one: "the gateway moved" is said even after a
+ * quiet five minutes. */
 struct arp_entry {
     bool used;
     struct netdev *dev;
     uint32_t address;
     uint8_t mac[ETH_ALEN];
-    uint64_t updated_ms;
+    int64_t updated_ms;                 /* last confirmed (uptime): an ARP packet
+                                           said so. Signed: the tests age an
+                                           entry to before the boot */
 };
 static struct arp_entry arp_cache[ARP_ENTRIES];
 
@@ -82,6 +100,7 @@ static uint16_t ping_sequence;
 static uint64_t echo_window_start;      /* ECHO_REPLIES_PER_S (net lock)     */
 static uint32_t echo_window_count;
 static uint64_t arp_warned_ms;          /* ARP_WARN_MS (net lock)            */
+static uint64_t arp_refused;            /* fresh entries kept (net lock)     */
 
 /* ------------------------------------------------------------- helpers -- */
 
@@ -123,6 +142,10 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *in)
                  memcmp(ip->dns_servers, in->dns_servers, sizeof ip->dns_servers) != 0 ||
                  strcmp(ip->domain, in->domain) != 0;
     *ip = *in;
+    /* A lease's end is the net thread's deadline (net_tick): it may be
+     * asleep with nothing else to wake for. */
+    if (address != 0 && from_dhcp && in->lease_end_ms != 0)
+        netdev_stack_timer(in->lease_end_ms);
     if (!changed) {
         if (names)
             netdev_changed();
@@ -208,20 +231,33 @@ int net_send_udp(struct netdev *dev, uint32_t source, uint32_t destination,
 
 /* ----------------------------------------------------------------- ARP -- */
 
-static struct arp_entry *arp_find(struct netdev *dev, uint32_t address)
+/* Milliseconds since `e` was confirmed. */
+static int64_t arp_age(const struct arp_entry *e, uint64_t now)
 {
-    uint64_t now = timer_uptime_ms();
+    return (int64_t)now - e->updated_ms;
+}
+
+static bool arp_expired(const struct arp_entry *e, uint64_t now)
+{
+    return arp_age(e, now) > ARP_LIFETIME_MS;
+}
+
+/* The entry for `address` on `dev`, expired or not (NULL: none). */
+static struct arp_entry *arp_slot(struct netdev *dev, uint32_t address)
+{
     for (size_t i = 0; i < ARP_ENTRIES; i++) {
         struct arp_entry *e = &arp_cache[i];
-        if (e->used && e->dev == dev && e->address == address) {
-            if (now - e->updated_ms > ARP_LIFETIME_MS) {
-                e->used = false;
-                return NULL;
-            }
+        if (e->used && e->dev == dev && e->address == address)
             return e;
-        }
     }
     return NULL;
+}
+
+/* The entry to send with: known and not expired. */
+static struct arp_entry *arp_find(struct netdev *dev, uint32_t address)
+{
+    struct arp_entry *e = arp_slot(dev, address);
+    return e != NULL && !arp_expired(e, timer_uptime_ms()) ? e : NULL;
 }
 
 /* An ARP warning, at most every ARP_WARN_MS (net lock held). */
@@ -237,33 +273,51 @@ static bool arp_may_warn(void)
 #define MAC_FORMAT "%02x:%02x:%02x:%02x:%02x:%02x"
 #define MAC_ARGS(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
 
+/* A place for a new pair: a free entry, else an expired one, else the
+ * oldest - but never a gateway's while there is another: a flood of ARP
+ * requests from made-up addresses must not push out the entry every
+ * packet to the Internet needs. The cache never grows: ARP_ENTRIES. */
+static struct arp_entry *arp_victim(uint64_t now)
+{
+    struct arp_entry *e = NULL;
+    for (size_t i = 0; i < ARP_ENTRIES; i++) {
+        struct arp_entry *c = &arp_cache[i];
+        if (!c->used)
+            return c;
+        if (c->address == c->dev->ip.gateway)
+            continue;
+        if (e == NULL || (arp_expired(c, now) && !arp_expired(e, now)) ||
+            (arp_expired(c, now) == arp_expired(e, now) && c->updated_ms < e->updated_ms))
+            e = c;
+    }
+    return e != NULL ? e : &arp_cache[0];       /* (all gateways: can't happen) */
+}
+
 static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, bool create)
 {
-    struct arp_entry *e = arp_find(dev, address);
+    uint64_t now = timer_uptime_ms();
+    struct arp_entry *e = arp_slot(dev, address);
     if (e == NULL) {
         if (!create)
             return;
-        /* A free entry, or the oldest - but never the gateway's while
-         * there is another: a flood of ARP requests from made-up addresses
-         * must not push out the entry every packet to the Internet needs. */
-        e = NULL;
-        for (size_t i = 0; i < ARP_ENTRIES; i++) {
-            struct arp_entry *c = &arp_cache[i];
-            if (!c->used) {
-                e = c;
-                break;
-            }
-            if (c->address == c->dev->ip.gateway)
-                continue;
-            if (e == NULL || c->updated_ms < e->updated_ms)
-                e = c;
+        e = arp_victim(now);
+    } else if (memcmp(e->mac, mac, ETH_ALEN) != 0) {
+        if (arp_age(e, now) < ARP_FRESH_MS) {
+            /* Another MAC for a machine that confirmed its own moments
+             * ago: kept. RFC 826 would take the newer; that is exactly
+             * what ARP spoofing relies on. */
+            arp_refused++;
+            if (arp_may_warn())
+                klog_warn("%s: " MAC_FORMAT " claims %u.%u.%u.%u, which " MAC_FORMAT
+                          " confirmed %ld ms ago; not believed (two machines with one "
+                          "address, or someone pretending)", dev->ifname, MAC_ARGS(mac),
+                          IP_ARGS(address), MAC_ARGS(e->mac), arp_age(e, now));
+            return;
         }
-        if (e == NULL)
-            e = &arp_cache[0];                  /* (all gateways: can't happen) */
-    } else if (address == dev->ip.gateway && memcmp(e->mac, mac, ETH_ALEN) != 0) {
         /* The router's MAC address changed. That happens (a new router, a
-         * failover) - and it is also what ARP spoofing looks like. */
-        if (arp_may_warn())
+         * failover) - and it is also what ARP spoofing looks like: said
+         * every time, not rate limited (at most once per ARP_FRESH_MS). */
+        if (address == dev->ip.gateway)
             klog_warn("%s: the gateway %u.%u.%u.%u moved from " MAC_FORMAT " to " MAC_FORMAT
                       " (a new router, or someone pretending to be it)", dev->ifname,
                       IP_ARGS(address), MAC_ARGS(e->mac), MAC_ARGS(mac));
@@ -272,21 +326,26 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
     e->dev = dev;
     e->address = address;
     memcpy(e->mac, mac, ETH_ALEN);
-    e->updated_ms = timer_uptime_ms();
+    e->updated_ms = (int64_t)now;
     wait_queue_wake_all(&net_events);
     ip_arp_learned(dev, address, mac);          /* packets waiting for it go */
 }
 
+/* One ARP packet (Ethernet header off; `length` what the frame held
+ * after it - padding included, so at least 28 is all that is asked). */
 static void arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
 {
     if (length < 28 || be16(arp) != 1 || be16(arp + 2) != ETHERTYPE_IPV4 ||
         arp[4] != ETH_ALEN || arp[5] != 4)
         return;
     uint16_t operation = be16(arp + 6);
+    if (operation != 1 && operation != 2)
+        return;                                 /* RARP and the rest: not ours */
     const uint8_t *sender_mac = arp + 8;
     uint32_t sender = be32(arp + 14);
     uint32_t target = be32(arp + 24);
-    if (sender == 0 || (sender_mac[0] & 1))
+    static const uint8_t zero_mac[ETH_ALEN];
+    if (sender == 0 || (sender_mac[0] & 1) || memcmp(sender_mac, zero_mac, ETH_ALEN) == 0)
         return;                                 /* a probe, or nonsense */
     /* Nobody is 127.x, multicast or a broadcast address. */
     if ((sender >> 24) == 127 || (sender >> 28) >= 0xE || sender == IPV4_BROADCAST ||
@@ -418,11 +477,15 @@ void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
-/* About every 100 ms (the "net" thread): addresses whose lease ended or
- * whose link went down, ARP waits. Renewing a lease is netk's; giving
- * one up in time is the kernel's, so it happens with netk gone too. */
-static void net_tick(uint64_t now_ms)
+/* The stack's timers, on the "net" thread (netdev.c, THE NET THREAD'S
+ * SLEEP): when the deadline this returned last comes, and whenever an
+ * adapter changed. Addresses whose lease ended or whose link went down,
+ * ARP waits, fragments. Renewing a lease is netk's; giving one up in
+ * time is the kernel's, so it happens with netk gone too. Returns the
+ * next deadline (uptime ms), UINT64_MAX for none. */
+static uint64_t net_tick(uint64_t now_ms)
 {
+    uint64_t next = UINT64_MAX;
     uint64_t flags = spin_lock_irqsave(&net_lock);
     for (size_t i = 0; i < netdev_count(); i++) {
         struct netdev *dev = netdev_at(i);
@@ -433,10 +496,18 @@ static void net_tick(uint64_t now_ms)
         } else if (dev->ip.lease_end_ms != 0 && now_ms >= dev->ip.lease_end_ms) {
             klog_info("%s: the DHCP lease ran out", dev->ifname);
             net_set_address(dev, NULL);
+        } else if (dev->ip.lease_end_ms != 0 && dev->ip.lease_end_ms < next) {
+            next = dev->ip.lease_end_ms;
         }
     }
-    ip_tick(now_ms);
+    uint64_t ip_next = ip_tick(now_ms);
     spin_unlock_irqrestore(&net_lock, flags);
+    /* Outside net_lock: it takes its own lock and frees expired 64 KiB
+     * reassembly buffers with interrupts on (G7). */
+    uint64_t fragments = ip_reassembly_expire(now_ms);
+    if (fragments < ip_next)
+        ip_next = fragments;
+    return ip_next < next ? ip_next : next;
 }
 
 void net_init(void)
@@ -455,6 +526,10 @@ static int route(uint32_t destination, struct netdev **dev_out, uint32_t *next_h
     size_t n = netdev_count();
     if (n == 0)
         return -ENODEV;
+    /* The network-off switch (netaccess.h, P5): no way out but loopback,
+     * which never comes here (ip.c, ip_is_local). */
+    if (netaccess_is_off())
+        return -ENETDOWN;
     bool any_link = false;
     for (size_t i = 0; i < n; i++) {
         struct netdev *dev = netdev_at(i);
@@ -617,6 +692,39 @@ void net_arp_request(struct netdev *dev, uint32_t address)
     send_arp(dev, 1, unknown, address, broadcast_mac);
 }
 
+void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    arp_input(dev, arp, length);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+void net_test_arp_age(struct netdev *dev, uint64_t ms)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    for (size_t i = 0; i < ARP_ENTRIES; i++)
+        if (arp_cache[i].used && arp_cache[i].dev == dev)
+            arp_cache[i].updated_ms -= (int64_t)ms;
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+uint64_t net_test_arp_refused(void)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    uint64_t n = arp_refused;
+    spin_unlock_irqrestore(&net_lock, flags);
+    return n;
+}
+
+void net_test_arp_forget(struct netdev *dev)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    for (size_t i = 0; i < ARP_ENTRIES; i++)
+        if (arp_cache[i].dev == dev)
+            arp_cache[i].used = false;
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
 /* -------------------------------------------------------------- status -- */
 
 void net_get_status(struct net_status *out)
@@ -663,7 +771,10 @@ bool net_get_adapter(size_t index, struct net_adapter_info *out)
                  (dev->full_duplex ? NET_ADAPTER_FULL_DUPLEX : 0) |
                  (dev->ip.address ? NET_ADAPTER_IPV4 : 0) |
                  (dev->ip.from_dhcp ? NET_ADAPTER_DHCP : 0) |
-                 (dev->has_irq && dev->interrupts ? NET_ADAPTER_INTERRUPTS : 0) |
+                 /* wlan0 is told of every frame (netdev.h, event_driven): not
+                  * polled, as a card with interrupts isn't. */
+                 ((dev->has_irq && dev->interrupts) || dev->event_driven
+                      ? NET_ADAPTER_INTERRUPTS : 0) |
                  (dev->wireless ? NET_ADAPTER_WIRELESS : 0);
     out->speed_mbps = dev->speed_mbps;
     out->ipv4 = dev->ip.address;
@@ -711,6 +822,11 @@ static bool may_change_wifi(void)
 
 static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
+    /* The network-off switch (netaccess.h): nothing joined, looked for or
+     * switched on until the network is on again. */
+    if (netaccess_is_off() &&
+        (op == NET_WIFI_SCAN || op == NET_WIFI_CONNECT || (op == NET_WIFI_ENABLE && a1 == 1)))
+        return -ENETDOWN;
     switch (op) {
     case NET_WIFI_STATUS: {
         struct net_wifi_status status;
@@ -791,6 +907,12 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         if (a1 > 1)
             return -EINVAL;
         return wifi_enable(a1 == 1);
+    case NET_WIFI_POWER_SAVE:
+        if (!may_change_wifi())
+            return -EPERM;
+        if (a1 > 1)
+            return -EINVAL;
+        return wifi_set_power_save(a1 == 1);
     case NET_WIFI_LOG: {
         /* a3 = NET_WIFI_LOG_WITH_KERNEL: the kernel log follows (for a
          * bug report saved to a file by `wifi log save`). */
@@ -851,14 +973,23 @@ static void net_get_dns(struct net_dns_info *out)
     }
 }
 
+void net_get_dns_info(struct net_dns_info *out)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    net_get_dns(out);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
     if (op >= NET_SVC_FIRST && op <= NET_SVC_LAST)
         return net_service_syscall(op, a1, a2, a3, a4);
-    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_KNOWN_SET)
+    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_POWER_SAVE)
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);
+    if (op >= NET_REPORT && op <= NET_CONN_LOG)
+        return netaccess_syscall(op, a1, a2);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;
@@ -898,6 +1029,9 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     case NET_PING: {
         if (a1 > 0xFFFFFFFFu)
             return -EINVAL;
+        int refused = netaccess_check("a ping");     /* FR-05 (netaccess.h) */
+        if (refused < 0)
+            return refused;
         /* Zeros first: proves `out` is writable before anything is sent. */
         struct net_ping_result result;
         memset(&result, 0, sizeof result);

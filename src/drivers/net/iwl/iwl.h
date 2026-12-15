@@ -285,6 +285,12 @@ struct iwl {
     /* the radio's contexts in the firmware */
     bool        mac_added, link_added, phy_added, sta_added;
     bool        link_active;
+    /* K399: the firmware chooses the data frames' rate (TLC_MNG_CONFIG
+     * accepted after association), and the radio may doze (power save
+     * on: DEVICE_POWER and MAC_PM_POWER_TABLE). Both forgotten with the
+     * station (op_leave) and with the firmware (iwl_forget_contexts). */
+    bool        tlc;
+    bool        ps_on;
     unsigned    phy_channel;
     bool        scanning;
     struct wifi_bss bss;            /* the network joined               */
@@ -431,6 +437,49 @@ size_t   iwl_build_link_config(uint8_t *out, uint32_t action, uint32_t modify, b
 struct iwl_link_step { uint32_t modify; bool active; };
 #define IWL_JOIN_LINK_STEPS 3
 extern const struct iwl_link_step iwl_join_link_steps[IWL_JOIN_LINK_STEPS];
+/*
+ * Power saving (K399; iwl_mvm.c, POWER SAVING). DEVICE_POWER (0x77,
+ * version 7: 4 bytes) and MAC_PM_POWER_TABLE (0xA9: version 3 is 20
+ * bytes, versions 1-2 are 40) as sent: `ps` on lets the radio doze
+ * between beacons while associated with `bss` (its beacon interval and
+ * DTIM period set the keep-alive). Builders, tested in iwl_test.c.
+ */
+#define IWL_DEVICE_POWER_SIZE     4
+#define IWL_MAC_POWER_SIZE_V3     20
+#define IWL_MAC_POWER_SIZE_V2     40
+#define IWL_POWER_FLAGS_SAVE_ENA  (1u << 0)
+#define IWL_POWER_FLAGS_PM_ENA    (1u << 1)
+#define IWL_POWER_FLAGS_SMPS_ENA  (1u << 14)
+#define IWL_PS_DATA_TIMEOUT_US    100000u   /* awake this long after traffic   */
+#define IWL_PS_KEEP_ALIVE_MIN_S   25u
+size_t   iwl_build_device_power(uint8_t *out, bool ps);
+/* 0 for a version Kovalen has no layout for. */
+size_t   iwl_build_mac_power(uint8_t *out, unsigned version, unsigned mac_id, bool ps,
+                             const struct wifi_bss *bss);
+/*
+ * Rate selection (K399): TLC_MNG_CONFIG (data path group, 0x0F) hands the
+ * choice of the data frames' rate to the firmware's rate scaling, for the
+ * legacy (802.11a/b/g) rates the AP offers. Versions 0-2 (24 bytes), 3
+ * (28), 4 (28, another layout) and 6 (44) are written; 0 for any other.
+ * iwl_legacy_rates: the firmware's bitmap of the AP's rates (bit i: rate
+ * index i of 1, 2, 5.5, 11, 6, 9, 12, 18, 24, 36, 48, 54 Mb/s), CCK left
+ * out on 5 GHz; 0 when the AP named none Kovalen knows.
+ */
+#define IWL_TLC_SIZE_MAX          44
+uint16_t iwl_legacy_rates(const struct wifi_bss *bss);
+size_t   iwl_build_tlc_config(uint8_t *out, unsigned version, unsigned sta_id, unsigned phy_id,
+                              uint32_t tx_ant, uint16_t rates);
+/* One frame's TX rate and flags (op_tx): `tlc` when the firmware's rate
+ * scaling is set up. The frame is at least WLAN_HDR_LEN bytes. */
+#define IWL_TX_FLAG_CMD_RATE      (1u << 0)
+#define IWL_TX_FLAG_ENCRYPT_DIS   (1u << 1)
+#define IWL_TX_FLAG_HIGH_PRI      (1u << 2)
+void     iwl_tx_rate(const uint8_t *frame, size_t length, bool b24, uint32_t tx_ant, bool tlc,
+                     uint32_t *rate_n_flags, uint32_t *tx_flags);
+/* A legacy rate_n_flags (format 2: TX command and TLC notification from
+ * version 3) in units of 100 kb/s; 0 for one that is not a legacy rate. */
+unsigned iwl_rate_100kbps(uint32_t rate_n_flags);
+
 /* Restart limit (iwl_pcie.c): may the firmware be restarted at `now_ms`?
  * True records the restart; false (IWL_RESTART_MAX restarts already in
  * the window, or given up before) sets given_up. */

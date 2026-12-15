@@ -30,6 +30,7 @@
 #include "net/netk_ktest.h"
 #include "net/service.h"
 #include "net/wifi/wifi.h"
+#include "net/wifi/simap.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
 #include "net/wifi/wpa_crypto.h"
@@ -42,6 +43,7 @@
 #include "sched/thread.h"
 #include "sync/spinlock.h"
 #include "mm/kheap.h"
+#include "mm/leakcheck.h"
 #include "lib/aes.h"
 #include "lib/sha1.h"
 #include "lib/sha256.h"
@@ -49,6 +51,7 @@
 #include "lib/random.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "boot/boot_info.h"             /* boot_cmdline_has */
 
 #define SIM_PASSPHRASE  "correct horse battery"
 #define SIM_GATEWAY     NET_IPV4(192, 168, 77, 1)
@@ -95,6 +98,8 @@ static struct sim {
     unsigned gtk_id;
     uint64_t replay, tx_pn, group_pn, rx_pn;
     uint64_t last_sta_pn;               /* of the station's latest protected frame */
+    uint64_t max_sta_pn;                /* the highest it ever used (tests reset it) */
+    unsigned sta_pn_replays;            /* its frames whose PN did not go up        */
     bool ignore_eapol;                  /* a test plays the attacker: the AP doesn't hear */
     bool forge_before_msg3;             /* an attacker's message 1 just before message 3 */
     unsigned ignore_eapol_count;        /* ... and the AP doesn't hear the answer to it */
@@ -106,11 +111,20 @@ static struct sim {
     uint8_t (*flood)[1600];
     size_t flood_length, flood_count, flood_next, flood_per_poll;
     unsigned junk_per_poll;
+    /* The benchmarks (simap.h): protected data from the station is only
+     * counted, not decrypted - the AP's work is not the station's. */
+    bool bench_tx_count_only;
+    unsigned bench_tx_seen;
     uint16_t sequence;
     uint64_t next_beacon_ms, scan_done_at;
     bool scanning;
     unsigned msg1_sent, eapol_tx, auth_rx, assoc_rx, deauth_rx, data_rx, mic_failures;
     unsigned dhcp_acks, pings, group_msg2_rx, arp_replies_seen;
+    bool ps_on, ps_fail;                /* power saving: as the station set it;
+                                         * ps_fail: the "driver" refuses       */
+    unsigned ps_calls, ps_leave_dozing;
+    bool dhcp_hold;                     /* the router keeps DHCP unanswered ...  */
+    unsigned dhcp_held;                 /* ... and counts what it kept           */
     uint8_t assoc_rsn[64];
     size_t assoc_rsn_len;
     uint32_t sta_ip;
@@ -238,11 +252,13 @@ static void ap_data(const uint8_t *dest, const uint8_t *source, uint16_t type,
     memcpy(plain + 8, payload, length);
     size_t body = length + 8;
     if (protect) {
-        if (group)
-            ccmp_encrypt(sim.gtk, ++sim.group_pn, sim.gtk_id, f, h, plain, body, f + h);
-        else
-            ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, h, plain, body, f + h);
-        body += 16;
+        int sealed = group ? ccmp_encrypt(sim.gtk, ++sim.group_pn, sim.gtk_id, f, h, plain, body,
+                                          f + h, sizeof f - h)
+                           : ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, h, plain, body, f + h,
+                                          sizeof f - h);
+        if (sealed < 0)
+            return;                     /* (a test's own mistake: nothing sent) */
+        body = (size_t)sealed;
     } else {
         memcpy(f + h, plain, body);
     }
@@ -457,6 +473,10 @@ static void router_dhcp(const uint8_t *m, size_t length)
     }
     if (type != 1 && type != 3)
         return;
+    if (sim.dhcp_hold) {
+        sim.dhcp_held++;                /* a renewal "in flight": no answer yet */
+        return;
+    }
     uint8_t udp[8 + 300];
     uint8_t *r = udp + 8;
     memset(r, 0, 300);
@@ -587,6 +607,8 @@ static int sim_associated(struct wifi_hw *hw, const struct wifi_bss *bss, uint16
 static void sim_leave(struct wifi_hw *hw)
 {
     (void)hw;
+    if (sim.ps_on)
+        sim.ps_leave_dozing++;          /* the station must wake it first */
     sim.joined = -1;
     sim.associated = false;
     sim.keys_ready = false;
@@ -655,13 +677,23 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
         uint8_t plain[1600];
         const uint8_t *body = f + h;
         size_t body_length = length - h;
+        if ((f[1] & WLAN_FC1_PROTECTED) && sim.bench_tx_count_only) {
+            __atomic_fetch_add(&sim.bench_tx_seen, 1, __ATOMIC_RELEASE);
+            return 0;
+        }
         if (f[1] & WLAN_FC1_PROTECTED) {
             uint64_t pn;
             if (!sim.keys_ready || length < h + 16 ||
-                !ccmp_decrypt(sim.ptk.tk, f, h, f + h, length - h, plain, &pn) || pn <= sim.rx_pn)
+                !ccmp_decrypt(sim.ptk.tk, f, h, f + h, length - h, plain, sizeof plain, &pn))
                 return 0;
+            if (pn <= sim.rx_pn) {
+                sim.sta_pn_replays++;   /* a PN the station used before: never right */
+                return 0;
+            }
             sim.rx_pn = pn;
             sim.last_sta_pn = pn;
+            if (pn > sim.max_sta_pn)
+                sim.max_sta_pn = pn;
             body = plain;
             body_length = length - h - 16;
         } else if (sim.keys_ready) {
@@ -681,7 +713,8 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
 
 static void sim_flood(struct wifi_hw *hw)
 {
-    for (size_t n = 0; n < sim.flood_per_poll && sim.flood_next < sim.flood_count; n++)
+    size_t count = __atomic_load_n(&sim.flood_count, __ATOMIC_ACQUIRE);
+    for (size_t n = 0; n < sim.flood_per_poll && sim.flood_next < count; n++)
         wifi_hw_rx(hw, sim.flood[sim.flood_next++], sim.flood_length, -40, ap_channel[0]);
     if (sim.junk_per_poll > 0) {
         uint8_t f[WLAN_HDR_LEN + 8 + 64];
@@ -731,10 +764,23 @@ static void sim_poll(struct wifi_hw *hw)
     }
 }
 
+/* Power saving (K399): a real driver tells its firmware; this one
+ * remembers what it was told, and may refuse (ps_fail). Only while
+ * associated may it be switched on. */
+static int sim_power_save(struct wifi_hw *hw, bool on)
+{
+    (void)hw;
+    sim.ps_calls++;
+    if (on && (!sim.associated || sim.ps_fail))
+        return sim.ps_fail ? -EIO : -ENOTCONN;
+    sim.ps_on = on;
+    return 0;
+}
+
 static const struct wifi_hw_ops sim_ops = {
     .start = sim_start, .stop = sim_stop, .scan = sim_scan, .scan_abort = sim_scan_abort,
     .join = sim_join, .associated = sim_associated, .leave = sim_leave, .tx = sim_tx,
-    .poll = sim_poll,
+    .poll = sim_poll, .power_save = sim_power_save,
 };
 
 /* ------------------------------------------------------------- helpers -- */
@@ -766,6 +812,7 @@ static bool sim_attach(bool fail_start)
     sim.associated = sim.keys_ready = false;
     sim.flood_count = sim.flood_next = sim.flood_per_poll = 0;
     sim.junk_per_poll = 0;
+    sim.ps_on = sim.ps_fail = false;
     memset(&sim.hw, 0, sizeof sim.hw);
     strlcpy(sim.hw.name, "Simulated Wi-Fi (tests)", sizeof sim.hw.name);
     strlcpy(sim.hw.driver, "simap", sizeof sim.hw.driver);
@@ -1330,6 +1377,324 @@ KTEST_WITH_NETK(wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password)
     cred_set_current(old);
 }
 
+/*
+ * CCMP's packet number never wraps (wpa_crypto.h; wifi.c, renew_keys).
+ * The station's last numbers under a key are 2^48 - 2 and 2^48 - 1, with
+ * new keys fetched (by connecting again) as soon as the end is near; a
+ * frame past the end is never sent - it would go out as PN 0, reusing
+ * CCM's key stream. The AP checks that every PN it gets goes up.
+ */
+KTEST_WITH_NETK(wifi_sim_ap_packet_numbers_end_in_new_keys)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    sim.sta_pn_replays = 0;
+
+    /* Near the end: 2^48 - 3 used. The next frames get 2^48 - 2 (and
+     * maybe 2^48 - 1); the station then joins again for new keys. */
+    unsigned assocs = sim.assoc_rx;
+    sim.max_sta_pn = 0;
+    wifi_test_set_tx_pn(CCMP_PN_MAX - 2);
+    thread_sleep_ms(50);                /* (the wifi thread takes it) */
+    (void)net_ping(SIM_GATEWAY, 1000, &r);      /* may be cut short by the rejoin */
+    KCHECK(WAIT_UNTIL(sim.assoc_rx > assocs && status_now().state == NET_WIFI_CONNECTED &&
+                      sim.keys_ready, 10000));
+    KCHECK(sim.max_sta_pn >= CCMP_PN_MAX - 1);  /* the high numbers did go out */
+    KCHECK(sim.max_sta_pn <= CCMP_PN_MAX);
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    KCHECK(sim.last_sta_pn < 1000);             /* new keys, counting from 1 */
+    KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_NONE);     /* not a failure */
+
+    /* At the end itself: 2^48 - 1 used. Nothing more is sent under the
+     * key - the next frame is dropped, not sent as PN 2^48 (that is, 0) -
+     * and the station joins again. */
+    assocs = sim.assoc_rx;
+    sim.max_sta_pn = 0;
+    uint64_t dropped = dev->tx_dropped;
+    wifi_test_set_tx_pn(CCMP_PN_MAX);
+    thread_sleep_ms(50);
+    (void)net_ping(SIM_GATEWAY, 1000, &r);
+    KCHECK(WAIT_UNTIL(sim.assoc_rx > assocs && status_now().state == NET_WIFI_CONNECTED &&
+                      sim.keys_ready, 10000));
+    KCHECK(dev->tx_dropped > dropped);
+    KCHECK(sim.max_sta_pn < 1000);              /* nothing under the old key */
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    KCHECK_EQ(sim.sta_pn_replays, 0u);          /* every PN the AP saw went up */
+
+    char *text = kmalloc(WIFI_LOG_SIZE + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE + 1);
+        KCHECK(strstr(text, "packet numbers are nearly used up") != NULL);
+        kfree(text);
+    }
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/*
+ * netk killed again and again while Wi-Fi is connected - and in the
+ * middle of a DHCP renewal (the router holds netk's request unanswered,
+ * netk is killed, then the answer is let through with nobody to take
+ * it). Each time: the connection stays up with the kernel's keys (a ping
+ * goes through while no netk runs), the new netk takes over the address
+ * (same address, renewed lease) and the keys (it answers a group key
+ * handshake with the KCK and KEK the kernel kept, and a broadcast under
+ * the new group key reaches the stack). Afterwards the kernel has every
+ * page and heap object back: nothing leaks per netk.
+ */
+static bool group_key_works(void)
+{
+    unsigned group = sim.group_msg2_rx, replies = sim.arp_replies_seen;
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    ap_rekey();
+    spin_unlock_irqrestore(&sim.lock, flags);
+    if (!WAIT_UNTIL(sim.group_msg2_rx > group, 3000))
+        return false;
+    uint8_t arp[28];
+    put_be16(arp, 1);
+    put_be16(arp + 2, ETHERTYPE_IPV4);
+    arp[4] = 6;
+    arp[5] = 4;
+    put_be16(arp + 6, 1);
+    memcpy(arp + 8, router_mac, 6);
+    put_be32(arp + 14, SIM_GATEWAY);
+    memset(arp + 18, 0, 6);
+    put_be32(arp + 24, SIM_CLIENT);
+    static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    flags = spin_lock_irqsave(&sim.lock);
+    ap_data(broadcast, router_mac, ETHERTYPE_ARP, arp, 28, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    return WAIT_UNTIL(sim.arp_replies_seen > replies, 3000);
+}
+
+static bool kill_netk(void)
+{
+    struct process *netk = net_service_process();
+    if (netk == NULL)
+        return false;
+    int err = process_kill(netk);
+    process_put(netk);
+    return err == 0 && WAIT_UNTIL(!net_service_attached(), 3000);
+}
+
+/* One round: netk killed (twice, the second time mid-renewal, when
+ * `mid_renewal`), then running again with the address and keys right. */
+static void netk_round(struct ktest_context *ktest_ctx, struct netdev *dev, bool mid_renewal)
+{
+    uint64_t lease_end = dev->ip.lease_end_ms;
+    struct net_ping_result r;
+    KCHECK(kill_netk());
+    /* No netk: the connection and the address stay; the keys are the
+     * kernel's, so traffic flows. */
+    thread_sleep_ms(100);
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+    KCHECK_EQ(dev->ip.address, SIM_CLIENT);
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    if (mid_renewal) {
+        /* The next netk asks for its address again; the request is held
+         * "in flight" and netk is killed before the answer. */
+        unsigned held = sim.dhcp_held;
+        sim.dhcp_hold = true;
+        KCHECK_EQ(net_service_test_begin(), 0);
+        KCHECK(WAIT_UNTIL(sim.dhcp_held > held, 10000));
+        KCHECK(kill_netk());
+        sim.dhcp_hold = false;
+        /* The held request is never answered (the router dropped it);
+         * the half-done renewal leaves the address and lease as they were. */
+        KCHECK_EQ(dev->ip.address, SIM_CLIENT);
+        KCHECK_EQ(dev->ip.lease_end_ms, lease_end);
+        KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    }
+    KCHECK_EQ(net_service_test_begin(), 0);
+    /* The new netk renews: the same address, a new lease. */
+    KCHECK(WAIT_UNTIL(dev->ip.lease_end_ms != lease_end, 15000));
+    KCHECK_EQ(dev->ip.address, SIM_CLIENT);
+    KCHECK_EQ(dev->ip.gateway, SIM_GATEWAY);
+    /* ... and has the keys: the pairwise one (a ping), and the group
+     * key handshake answered with the kept KCK/KEK. */
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    KCHECK(group_key_works());
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+}
+
+KTEST_WITH_NETK(wifi_sim_ap_netk_killed_while_connected_and_renewing)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    sim.dhcp_hold = false;
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    unsigned assocs = sim.assoc_rx;
+
+    /* A first round: what any netk restart leaves behind for good (first
+     * use of a path) is in the "before". */
+    netk_round(ktest_ctx, dev, true);
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+
+    for (int round = 0; round < 4; round++)
+        netk_round(ktest_ctx, dev, round % 2 == 1);
+
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK(after.threads <= before.threads);
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(sim.assoc_rx, assocs);    /* never disconnected meanwhile */
+
+    sim.dhcp_hold = false;
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/*
+ * Power saving while connected (K399): switched on once the connection
+ * is up (keys in), off before leaving; the setting (NET_WIFI_POWER_SAVE)
+ * switches it at once, is kept in the file ("powersave off") and read
+ * back; a driver that refuses leaves the radio awake and the connection
+ * working. With the boot option wifips=off it is never switched on, and
+ * asking for it is refused. Traffic flows either way.
+ */
+static bool store_contains(const char *text);
+
+KTEST_WITH_NETK(wifi_sim_ap_power_save_follows_connection_and_setting)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    sim.ps_leave_dozing = 0;
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    struct net_ping_result r;
+
+    if (boot_cmdline_has("wifips=off")) {
+        kprintf("      (wifips=off: checking that power saving stays off)\n");
+        KCHECK(!sim.ps_on);
+        KCHECK(status_now().flags & NET_WIFI_FLAG_POWER_SAVE_OFF);
+        KCHECK(!(status_now().flags & NET_WIFI_FLAG_POWER_SAVE));
+        KCHECK_EQ(wifi_set_power_save(true), -EBUSY);
+        KCHECK_EQ(wifi_set_power_save(false), 0);
+        thread_sleep_ms(200);
+        KCHECK(!sim.ps_on);
+        KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+        goto out;
+    }
+
+    /* Connected: dozing allowed, and said in the status. */
+    KCHECK(WAIT_UNTIL(sim.ps_on && (status_now().flags & NET_WIFI_FLAG_POWER_SAVE), 2000));
+    KCHECK(!(status_now().flags & NET_WIFI_FLAG_POWER_SAVE_OFF));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+
+    /* Switched off: at once, written down. */
+    KCHECK_EQ(wifi_set_power_save(false), 0);
+    KCHECK(WAIT_UNTIL(!sim.ps_on && (status_now().flags & NET_WIFI_FLAG_POWER_SAVE_OFF) &&
+                      !(status_now().flags & NET_WIFI_FLAG_POWER_SAVE), 2000));
+    KCHECK(WAIT_UNTIL(store_contains("\npowersave off\n"), 8000));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+
+    /* Read back after a "restart" (everything forgotten, the file read):
+     * still off, and a new connection does not switch it on. */
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_POWER_SAVE_OFF, 8000));
+    unsigned calls = sim.ps_calls;
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    thread_sleep_ms(200);
+    KCHECK(!sim.ps_on);
+    KCHECK_EQ(sim.ps_calls, calls);
+
+    /* On again: at once; the line goes from the file. */
+    KCHECK_EQ(wifi_set_power_save(true), 0);
+    KCHECK(WAIT_UNTIL(sim.ps_on && (status_now().flags & NET_WIFI_FLAG_POWER_SAVE), 2000));
+    KCHECK(WAIT_UNTIL(!store_contains("\npowersave off\n"), 8000));
+
+    /* Leaving wakes the radio first; the next connection dozes again. */
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(!sim.ps_on);
+    KCHECK_EQ(sim.ps_leave_dozing, 0u);
+    KCHECK(!(status_now().flags & NET_WIFI_FLAG_POWER_SAVE));
+
+    /* A driver that refuses: the connection works, awake, and says so. */
+    sim.ps_fail = true;
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    KCHECK(!sim.ps_on);
+    KCHECK(!(status_now().flags & NET_WIFI_FLAG_POWER_SAVE));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    char *text = kmalloc(WIFI_LOG_SIZE + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE + 1);
+        KCHECK(strstr(text, "could not switch power saving on") != NULL);
+        kfree(text);
+    }
+    sim.ps_fail = false;
+
+out:
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    KCHECK_EQ(wifi_set_power_save(true), -ENODEV);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
 /* Saved networks: which one is joined by itself (NET_WIFI_KNOWN_SET). Of
  * those in range the highest priority wins, the stronger signal between
  * equals; one marked "only when asked" is never joined by itself; a
@@ -1534,6 +1899,24 @@ KTEST_WITH_NETK(wifi_sim_ap_radio_off_is_kept_across_a_restart)
     cred_set_current(old);
 }
 
+/* Has the station handled the whole burst: a round with fewer than 16
+ * frames after the last full one (the ring was empty then)? Copies the
+ * rounds so far to `rounds`. */
+static bool burst_handled(struct wifi_test_round *rounds, size_t *count)
+{
+    *count = wifi_test_rounds(rounds, WIFI_TEST_ROUNDS, false);
+    bool full_seen = false, after = false;
+    for (size_t i = 0; i < *count; i++) {
+        if (rounds[i].rx == 16) {
+            full_seen = true;
+            after = false;
+        } else if (full_seen && rounds[i].rx < 16) {
+            after = true;
+        }
+    }
+    return full_seen && after;
+}
+
 /*
  * Under load (K170: the Legion lost its AP while httpd served a phone):
  * a burst of CCMP frames bigger than the station's ring, at every poll.
@@ -1574,34 +1957,65 @@ KTEST_WITH_NETK(wifi_sim_ap_load_keeps_rounds_short_and_beacons_in)
     memcpy(plain, snap, 8);
     for (size_t i = 8; i < PAYLOAD + 8; i++)
         plain[i] = (uint8_t)i;
-    uint64_t one = 0;
     for (int i = 0; i < FLOOD; i++) {
         uint8_t *f = flood[i];
         header(f, WLAN_DATA, WLAN_FC1_FROM_DS | WLAN_FC1_PROTECTED, sim.sta_mac, ap_bssid[0],
                router_mac);
-        ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, WLAN_HDR_LEN, plain, PAYLOAD + 8,
-                     f + WLAN_HDR_LEN);
+        KCHECK(ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, WLAN_HDR_LEN, plain, PAYLOAD + 8,
+                            f + WLAN_HDR_LEN, 1600 - WLAN_HDR_LEN) > 0);
     }
-    /* What one decryption costs here (an emulated processor is slow). */
-    uint64_t t = timer_uptime_ns();
-    KCHECK(ccmp_decrypt(sim.ptk.tk, flood[0], WLAN_HDR_LEN, flood[0] + WLAN_HDR_LEN,
-                        PAYLOAD + 8 + 16, plain, NULL));
-    one = timer_uptime_ns() - t;
     uint64_t dropped = wifi_test_rx_dropped();
     wifi_test_round_max_ns(true);
+    (void)wifi_test_rounds(NULL, 0, true);
     sim.flood = flood;
     sim.flood_length = WLAN_HDR_LEN + PAYLOAD + 8 + 16;
     sim.flood_per_poll = 80;               /* more than the 64 slots */
     sim.flood_next = 0;
-    sim.flood_count = FLOOD;
+    __atomic_store_n(&sim.flood_count, FLOOD, __ATOMIC_RELEASE);
     KCHECK(WAIT_UNTIL(sim.flood_next == FLOOD, 10000));
-    thread_sleep_ms(300);                   /* the last rounds */
-    uint64_t round = wifi_test_round_max_ns(true);
+    /* Until the ring is empty: a round that found fewer than 16 frames
+     * after the last full one. */
+    static struct wifi_test_round rounds[WIFI_TEST_ROUNDS];
+    size_t count = 0;
+    KCHECK(WAIT_UNTIL(burst_handled(rounds, &count), 20000));
+    uint64_t round_max = wifi_test_round_max_ns(true);
     uint64_t lost = wifi_test_rx_dropped() - dropped;
-    kprintf("      longest round under the burst: %lu us (one frame's decryption %lu us); %lu of "
-            "%u frames dropped for room\n", round / 1000, one / 1000, lost, (unsigned)FLOOD);
-    /* 16 decryptions and the rest of a round; never the whole ring's 64. */
-    KCHECK(round < 20 * one + 50000000ull);
+
+    /* The exact check: no round took more than FRAMES_PER_ROUND (16)
+     * frames either way - never the whole ring's work (K170). */
+    size_t full = 0;
+    const struct wifi_test_round *longest = NULL;
+    for (size_t i = 0; i < count; i++) {
+        KCHECK(rounds[i].rx <= 16 && rounds[i].tx <= 16);
+        if (rounds[i].rx == 16)
+            full++;
+        if (longest == NULL || rounds[i].ns > longest->ns)
+            longest = &rounds[i];
+    }
+    KCHECK(full >= 3);                      /* 72 frames came in rounds of 16 */
+    /*
+     * The time: each round against the CCMP work measured IN that round
+     * (the round's own record), at most twice it and 50 ms - the rest of
+     * the round (the driver's poll, copies, the stack's hand-off) must
+     * not outweigh the cryptography. K354: this compared the longest
+     * round with ONE decryption timed earlier on the test's thread (20 of
+     * them + 50 ms); QEMU's pace follows the host's load, and a loaded
+     * host made the same 16 decryptions take 292 ms in one round and 194
+     * in the one before (the thread's own CPU time equal to the clock's:
+     * no other thread ran, the virtual processor itself was slowed) - so
+     * a round measured at a slow moment failed against a decryption
+     * measured at a fast one. Both sides of the comparison now come from
+     * the same moment.
+     */
+    for (size_t i = 0; i < count; i++)
+        if (rounds[i].rx == 16)
+            KCHECK(rounds[i].ns <= 2 * rounds[i].crypto_ns + 50000000ull);
+    kprintf("      %lu rounds with frames, %lu full; longest %lu us (%lu us of it CCMP, %lu "
+            "us the thread's own CPU, %u frames in); %lu of %u frames dropped for room\n",
+            (unsigned long)count, (unsigned long)full, round_max / 1000,
+            longest != NULL ? longest->crypto_ns / 1000 : 0,
+            longest != NULL ? longest->cpu_ns / 1000 : 0, longest != NULL ? longest->rx : 0,
+            lost, (unsigned)FLOOD);
     KCHECK(lost > 0);                       /* bounded: the ring did not grow */
     KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
 
@@ -1626,4 +2040,166 @@ KTEST_WITH_NETK(wifi_sim_ap_load_keeps_rounds_short_and_beacons_in)
     vfs_unlink(SIM_STORE);
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);
+}
+
+/* ------------------------------------------------- for the benchmarks -- */
+
+/* simap.h. One benchmark at a time, on a kernel thread; the state below
+ * is the benchmark's own. */
+static struct {
+    struct cred old_cred;
+    bool begun;
+    uint8_t (*pool)[1600];              /* prepared frames from the AP     */
+    size_t pool_count, pool_length, pool_next;
+    uint8_t *eth;                       /* one frame to send, reused       */
+} bench;
+
+#define BENCH_WAIT_NS   10000000000ull  /* a batch that takes longer: failed (16 frames
+                                         * take ~0.4 s under QEMU without AES-NI, more
+                                         * on a loaded host) */
+#define ETHERTYPE_BENCH 0x88B5          /* "local experimental": nobody reads it */
+
+int simap_bench_begin(void)
+{
+    if (wifi_present())
+        return -EBUSY;
+    bench.old_cred = cred_set_current(CRED_ROOT);
+    bench.begun = true;
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    if (!sim_attach(false))
+        return -ENODEV;
+    if (!WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000) ||
+        !connect_by_name(ap_ssid[0], SIM_PASSPHRASE, false) ||
+        !WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000))
+        return -ETIMEDOUT;
+    int index = wifi_netdev_index();
+    if (index < 0)
+        return -ENODEV;
+    struct netdev *dev = netdev_at((size_t)index);
+    if (!WAIT_UNTIL(dev->link_up && dev->ip.address == SIM_CLIENT, 10000))
+        return -ETIMEDOUT;
+    return 0;
+}
+
+int simap_bench_rx_prepare(size_t count, size_t payload)
+{
+    if (count == 0 || payload < 8 || payload > 1500 || !sim.keys_ready)
+        return -EINVAL;
+    kfree(bench.pool);
+    bench.pool = kcalloc(count, sizeof *bench.pool);
+    if (bench.pool == NULL)
+        return -ENOMEM;
+    uint8_t *plain = kmalloc(1600);
+    if (plain == NULL) {
+        kfree(bench.pool);
+        bench.pool = NULL;
+        return -ENOMEM;
+    }
+    static const uint8_t snap[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00,
+                                     ETHERTYPE_BENCH >> 8, ETHERTYPE_BENCH & 0xFF };
+    memcpy(plain, snap, 8);
+    for (size_t i = 8; i < payload + 8; i++)
+        plain[i] = (uint8_t)i;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t *f = bench.pool[i];
+        header(f, WLAN_DATA, WLAN_FC1_FROM_DS | WLAN_FC1_PROTECTED, sim.sta_mac, ap_bssid[0],
+               router_mac);
+        if (ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, WLAN_HDR_LEN, plain, payload + 8,
+                         f + WLAN_HDR_LEN, sizeof bench.pool[0] - WLAN_HDR_LEN) < 0) {
+            kfree(plain);
+            return -EINVAL;
+        }
+    }
+    kfree(plain);
+    bench.pool_count = count;
+    bench.pool_length = WLAN_HDR_LEN + payload + 8 + CCMP_HDR_LEN + CCMP_MIC_LEN;
+    bench.pool_next = 0;
+    /* The flood mechanism of the load test hands them over. */
+    sim.flood = bench.pool;
+    sim.flood_length = bench.pool_length;
+    sim.flood_next = 0;
+    __atomic_store_n(&sim.flood_count, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+uint64_t simap_bench_rx_batch(size_t n)
+{
+    if (bench.pool == NULL || n == 0 || bench.pool_next + n > bench.pool_count)
+        return 0;
+    struct netdev *dev = netdev_at((size_t)wifi_netdev_index());
+    uint64_t target = __atomic_load_n(&dev->rx_packets, __ATOMIC_ACQUIRE) + n;
+    sim.flood_per_poll = n;
+    uint64_t start = timer_uptime_ns();
+    bench.pool_next += n;
+    __atomic_store_n(&sim.flood_count, bench.pool_next, __ATOMIC_RELEASE);
+    wifi_hw_kick(&sim.hw);
+    while (__atomic_load_n(&dev->rx_packets, __ATOMIC_ACQUIRE) < target) {
+        if (timer_uptime_ns() - start > BENCH_WAIT_NS)
+            return 0;
+        thread_yield();
+    }
+    return timer_uptime_ns() - start;
+}
+
+uint64_t simap_bench_tx_batch(size_t n, size_t length)
+{
+    if (n == 0 || length < ETH_HEADER || length > ETH_FRAME_MAX)
+        return 0;
+    if (bench.eth == NULL && (bench.eth = kmalloc(ETH_FRAME_MAX)) == NULL)
+        return 0;
+    int index = wifi_netdev_index();
+    if (index < 0)
+        return 0;
+    struct netdev *dev = netdev_at((size_t)index);
+    memcpy(bench.eth, router_mac, 6);
+    memcpy(bench.eth + 6, dev->mac, 6);
+    put_be16(bench.eth + 12, ETHERTYPE_BENCH);
+    for (size_t i = ETH_HEADER; i < length; i++)
+        bench.eth[i] = (uint8_t)i;
+    sim.bench_tx_count_only = true;
+    unsigned target = __atomic_load_n(&sim.bench_tx_seen, __ATOMIC_ACQUIRE) + (unsigned)n;
+    uint64_t start = timer_uptime_ns();
+    for (size_t sent = 0; sent < n;) {
+        int err = netdev_transmit(dev, bench.eth, length);
+        if (err == 0) {
+            sent++;
+        } else if (err != -EAGAIN || timer_uptime_ns() - start > BENCH_WAIT_NS) {
+            sim.bench_tx_count_only = false;
+            return 0;                   /* (-EAGAIN: the ring is full for now) */
+        } else {
+            thread_yield();
+        }
+    }
+    while (__atomic_load_n(&sim.bench_tx_seen, __ATOMIC_ACQUIRE) < target) {
+        if (timer_uptime_ns() - start > BENCH_WAIT_NS) {
+            sim.bench_tx_count_only = false;
+            return 0;
+        }
+        thread_yield();
+    }
+    sim.bench_tx_count_only = false;
+    return timer_uptime_ns() - start;
+}
+
+void simap_bench_end(void)
+{
+    if (!bench.begun)
+        return;
+    if (wifi_present()) {               /* (only ours: begin checked) */
+        (void)wifi_disconnect();
+        WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000);
+        wifi_detach(&sim.hw);
+    }
+    sim.flood = NULL;
+    sim.flood_count = sim.flood_next = sim.flood_per_poll = 0;
+    kfree(bench.pool);
+    kfree(bench.eth);
+    bench.pool = NULL;
+    bench.eth = NULL;
+    bench.pool_count = bench.pool_next = 0;
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(bench.old_cred);
+    bench.begun = false;
 }

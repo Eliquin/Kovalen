@@ -510,3 +510,32 @@ And two requirements the owner added:
 6. **Let developers restyle everything** for their own apps, and keep
    the door open for a Visual-Studio-like IDE for Kovalen (sections 6b
    and 6c).
+7. **A design direction: Argus** (owner, 15 December 2026). The owner
+   likes the look of Argus (github.com/Ray-lea/Argus, a task manager for
+   Windows in Rust), close to where Kovalen already is, and wants its
+   spirit in the toolkit, and Task Manager redesigned in that spirit
+   (in English). Argus is **AGPL-3.0** and Kovalen is MIT, so **nothing
+   of it is copied**: no code, icons, SVG pictures, layouts as files or
+   screenshots; and its fonts (Segoe UI Variable, Microsoft YaHei UI)
+   are Microsoft's, not ours to ship. Kovalen keeps Inter. What is taken
+   are the design ideas, made again in our own code:
+   - **one colour per resource**, chosen to work for red-green colour
+     blindness (Argus: CPU cyan, memory purple, disk amber, network
+     green, GPU rose, battery yellow-green), as theme tokens every app
+     uses, not Task Manager's own;
+   - **large numbers** for the overall load; **tabular (fixed-width)
+     digits** in tables and readouts, so columns don't jitter;
+   - live readouts and specs first, the rest of the space for **smooth
+     curves** that scroll with time;
+   - a **grid of cards**, one per metric, with gentle motion when a
+     section opens or the page changes (motion tokens; off with the
+     accessibility setting);
+   - **history**: which processes were busy, going back days;
+   - a **read-only view for AI agents**, off by default (Argus has one):
+     for Kovalen, through its own versioned records and permissions
+     (docs/AI.md 3.1).
+   How: when Task Manager moves to the toolkit (TK5-TK7), mock-ups of
+   the redesign are rendered next to today's Task Manager and the owner
+   chooses; the agreed colours, numbers, curves, cards and motion become
+   theme tokens (section 6b) for every app. This amends point 5 for Task
+   Manager: its look will change, by the owner's choice.

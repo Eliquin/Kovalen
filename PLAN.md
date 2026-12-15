@@ -1964,6 +1964,110 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   `power report` idle at backlight 100/50/floor (docs/POWER.md), and the
   RTL8168 and HDA recovery paths if they ever trigger.
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
+  G7 plan (an outside review checked against the code, plus our own
+  items; agreed with the owner, 15 December 2026). Owner's decisions:
+  TCP's sequence secret and SYN-cookie key come only from a READY
+  generator - a connect or listen waits up to 1 s for it, then fails
+  with -EAGAIN (the boot is not held); UDP truncation is reported by a
+  new receive operation, the old one unchanged (frozen interface); a
+  per-app network permission in G7, in the kernel (apps without the
+  manifest line keep the network for now); Wi-Fi power save and rate
+  selection in G7. Work: a `net` benchmark suite first (TCP/UDP
+  throughput and latency, firewall cost per rule, reassembly, ARP);
+  IPv4 source 0.0.0.0 refused but for the DHCP answer; the CCMP packet
+  number never wraps (a rekey or disconnect before 2^48); reassembly
+  allocates outside its interrupts-off lock, and a fragmented datagram
+  with options is refused (not silently changed); DHCP lease arithmetic
+  saturates; TCP stress (sequence wrap, ACKs during retransmission,
+  overlapping out-of-order data, window close and reopen, peer gone
+  mid-write, listener closed with pending connections), RFC 5961
+  challenge ACKs, timestamps/PAWS checked; ARP: unsolicited replies
+  don't overwrite a fresh entry, a changed gateway MAC is logged; DNS
+  ID, port and question matching; firewall persistence under power
+  cuts and a read-only disk (never broader than the valid rules);
+  netk killed while Wi-Fi is up and DHCP renews; K354; the net thread
+  sleeps to its next deadline (91 wake-ups a second idle on the
+  Legion); Wi-Fi power save and rate selection (K399). AI (docs/AI.md):
+  FR-05 per-app network permission, a per-program connection log
+  (no hidden transfers), one machine-readable network status record,
+  and a "network off" switch (P5, offline-first).
+  Done, on Development (four parts merged, 15 December 2026; full
+  `make test` with the login redesign: 1160/1160, IOMMU 537/537, no-AML
+  223/223, every end-to-end test, all 36 fuzzers; run once, the owner
+  waived the second run):
+  - TCP and sockets: `net.tcp` bench (loopback stream, round trip,
+    connect/accept/close, UDP 64 B, socket create/close). The ISN and
+    SYN-cookie keys come only from a READY generator: connect/listen
+    wait up to 1 s, then -EAGAIN; a cookie period without a ready key
+    drops the SYN (fails closed). RFC 5961: a SYN on a synchronized
+    connection gets a challenge ACK whatever its sequence number;
+    challenge ACKs limited per connection only (a global counter is
+    CVE-2016-5696's side channel). UDP truncation: the kernel's
+    `SOCKET_RECV_DATAGRAM` (G4) already reported it, so no new op;
+    musl now uses it (MSG_TRUNC in `msg_flags`, MSG_TRUNC returns the
+    whole length, EOPNOTSUPP on TCP). A partial write no longer
+    swallows the connection's error. Stress KTESTs on the test clock:
+    sequence wrap, ACKs during retransmission, overlapping and
+    duplicate out-of-order pieces, window shut and reopened 20 times,
+    peer gone mid-write, listener closed with pending children, 300
+    retransmission rounds without leaks. A/B: the same within noise.
+    PAWS: the stack never negotiates timestamps (K401).
+  - IPv4, ARP, DNS, firewall: `net.ip` bench. 0.0.0.0 refused but for
+    a DHCP answer to an adapter without an address (decided off the
+    common path: a first version cost +47% per packet). Reassembly
+    allocates outside its lock and hands out its own buffer (64 KiB
+    datagram 227 -> 136 us, -40%); expired buffers are freed outside
+    `net_lock` too; a first piece with options refuses its datagram.
+    ARP: an entry confirmed in the last 30 s is never overwritten by
+    another MAC (refusals counted, logged once a minute); a gateway
+    MAC change is logged; expired entries kept for comparison; a miss
+    524 -> 120 ns. DNS: no guessable ID when the generator is not
+    ready (-EAGAIN); port, server and question matching were already
+    in. firewall.conf fails safe (a damaged file keeps its valid
+    rules, firewall on, pings off); fixed a real loss: 64 long rules
+    made one line over the reader's limit, so every rule was lost at
+    the next boot (now 16 rules a line, long lines read). Power cuts
+    after every write of a save, plain and with the disk turning
+    read-only, on FAT32, exFAT and ext4 (`firewall_test.c`).
+  - Wi-Fi and netk: `net.wifi` bench. CCMP's contract checked (header
+    length, Protected bit, PN 1..2^48-1, key id, sizes, no overlap)
+    and every failed decrypt wipes the output. The PN never wraps:
+    from 2^48-1-65536 the station joins again for new keys; past the
+    limit a frame is dropped, never sent with PN 0. The lease end
+    saturates. netk killed 5 times while connected and mid-renewal
+    with no leak (found and fixed a race: a netk killed right after
+    message 1 could read as "wrong password"). K354 fixed. K399's
+    Wi-Fi part: firmware power save while connected (`wifi
+    powersave on|off`, kept; boot option `wifips=off`, also on the
+    "power management off" entry) and firmware rate selection (TLC,
+    with the AP's legacy rates; 12 Mb/s when TLC is missing or
+    refused).
+  - Power and AI: the net thread sleeps to its next deadline (`wlan0`
+    driven by events only; a card with working interrupts gets a
+    safety look every 1 s with a link, 5 s without): `net.power`, net
+    thread idle 90 -> 1 wake-ups a second, with a TCP connection
+    55 -> 1, with a lease 10 -> 1 (QEMU, 5 boots a side). FR-05: the
+    `app.conf` line `network = yes|no`, read by the kernel from the
+    hash-checked folder; a `network = no` app and its children (even
+    `/bin` programs it starts) get -EACCES at socket creation and for
+    ping; an unreadable or damaged line refuses; undeclared apps keep
+    the network, logged once a boot. Connection log (`NET_CONN_LOG`,
+    `net log`; root sees all, others their own), one status record
+    (`NET_REPORT`, `net status`; no MAC addresses), and the root-only
+    switch `net off` / `net on` (TCP reset, routing refuses all but
+    loopback, DHCP released, the radio held off; not kept across a
+    restart).
+  - Also in this branch: the G6 Legion diagnostics (MSI read-back when
+    a test interrupt is lost), and the NVIDIA GPU powered off by
+    default (the owner's Legion: 23.8 W idle on battery with it on,
+    11.3 W off; the boot entry "NVIDIA graphics on", `dgpu=on`, keeps
+    it).
+  For the Legion: `power report` with the net thread near 0-1 wake-ups
+  a second; `wifi log` shows "the firmware chooses the data rate" and
+  no refused command; `wifi` shows power saving on; pings after idling
+  and a large `fetch` (faster than ~1 MB/s); ARP "not believed" or
+  "gateway moved" lines; DHCP with no address yet (WIFI_TESTING.md
+  section 6).
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
@@ -2274,7 +2378,7 @@ confirming.
 | K351 | Which build a machine runs was not plain: a stick flashed with an older build looked like a Wi-Fi bug (firmware missing) until the owner noticed. **Done:** the build is stamped with its commit (`tools/build_commit.sh`: the short hash, `+` after it when built with uncommitted changes) next to the kernel's name and build date. The login screen (above Restart / Shut down) and the lock screen show it in their bottom right corner, the way Windows shows its build in test mode: "Kovalen · Release" (or Development), "Kernel Helium-608", "Build 15b621f · 10 Dec 2026, 14:18 UTC" (`user/programs/login/version.c`, text from `src/lib/version_text.c`). The boot log's first line says the same ("Kovalen release, kernel Helium-608, commit 15b621f, built ..."), `info` and Settings > About show the commit, and `HWINFO_SYSTEM` version 5 carries it (`build_commit`). KTEST `version_text_lines_as_the_login_screen_shows_them`; tests/secure-screen-test.sh photographs the login and lock screens and checks the corner (`tests/host/version_corner_check.py`) and the boot log's first line | owner, Legion wrong-stick boot | done |
 | K352 | The login screen's card covered the Kovalen logo in Glass Waves (it is in the picture, a quarter of the way down), and it showed faintly through the card. **Done:** the login screen has its own picture, `res/login.png` - Glass Waves with the logo moved up above the card, the sky behind it rebuilt (`tools/make_login_wallpaper.py`, run on res/wallpaper.png); the desktop and the lock screen keep Glass Waves, and Settings > Wallpaper does not offer it. Approved by the owner from a preview | owner | done |
 | K353 | TinyCC (`tcc.kapp`) was built by Kovalen's own make rules (user/musl/musl.mk, tools/fetch_tcc.sh, apps/tcc/) although nothing of the OS uses it: it is not on the stick, and like the Video Player it is an app a user installs | Apps | **Done (December 2026):** TinyCC moved to Kovalen-apps (`tcc/`: its fetch script, Kovalen's start code and SOURCE.txt, built with `make app-sdk`'s musl, a self-test that compiles a C file). Kovalen keeps the KTEST tcc_installed_as_an_app_compiles_c_on_kovalen (exec policy on compiled programs, W^X refusing `tcc -run`), which now looks in Kovalen/extapps and runs when Kovalen-apps' `make test-tcc` brings the kapp; the licence index keeps TinyCC as a "not on the stick" entry, like FFmpeg; `licenses_check.py` no longer reads a tcc.kapp |
-| K354 | `wifi_sim_ap_load_keeps_rounds_short_and_beacons_in` failed once in a full `make test` (11 December 2026): the longest Wi-Fi round under the burst took 277 ms against its limit of 20 frames' decryption + 50 ms (about 270 ms); three runs alone and the next full run gave 170-185 ms. A timing limit measured in QEMU without KVM, where the host's load stretches a round. Make it robust without hiding a real slowdown: compare rounds with the measured per-frame cost and the host's own pace (e.g. count frames handled per round, or repeat the burst and take the best round) | full test, 11 December 2026 | open |
+| K354 | `wifi_sim_ap_load_keeps_rounds_short_and_beacons_in` failed once in a full `make test` (11 December 2026): the longest Wi-Fi round under the burst took 277 ms against its limit of 20 frames' decryption + 50 ms (about 270 ms); three runs alone and the next full run gave 170-185 ms. A timing limit measured in QEMU without KVM, where the host's load stretches a round. Make it robust without hiding a real slowdown: compare rounds with the measured per-frame cost and the host's own pace (e.g. count frames handled per round, or repeat the burst and take the best round) | full test, 11 December 2026 | fixed (G7): the cause is the emulated processor's pace changing with host load (the same 16 decryptions took 194 then 292 ms); the test counts frames per round exactly and judges each round against the CCMP time measured in it; 3/3 under a load script |
 | K355 | Kernel blocks (`vmm_alloc`/`vmm_free`: thread stacks, large heap blocks) don't scale across processors: every free unmaps at once and interrupts every other processor for its TLB. Measured (`mm.parallel/kernel_block_*`, QEMU without KVM, 4 CPUs): 280 000 a second from one thread, 17 000 from four together. Linux frees such areas lazily and flushes in batches (vmalloc's lazy purge); the kept large heap blocks (K254) already avoid most of it for the heap. Measure on the Legion first. **Fixed (debt pass after G4):** `vmm_free` marks a block's entries deferred (frame kept, not present) and invalidates only its own CPU's TLB; one purge per 64 blocks or 768 pages does a single shootdown, then frees frames and tables and reuses the addresses (vmm.c, "DEFERRED FREES"; Linux's lazy vmalloc purge does the same). Blocks over 256 pages and device unmaps stay immediate. Running out of address space or pages forces a purge (`vmm_alloc`, `vmm_map_physical`, `pmm_set_deferred_flush`); deferred frames count as free (`pmm_get_stats` `deferred_pages`). `mm.parallel/kernel_block_4_threads` 14.3k -> 132.1k ops/s, 2 threads 54.8k -> 222.9k (QEMU, 4 CPUs); 4 better, 0 worse, 33 same. Still to measure on the Legion | G1 benchmarks, December 2026 | fixed |
 | K356 | The kernel heap and the page allocator each have one lock: from one thread to four, 64-byte allocations went from 1.16 to 0.73 million a second and single pages from 4.6 to 2.2 million (QEMU, 4 CPUs). Per-CPU caches (as Linux's SLUB and per-CPU page lists) would remove most of it. The outside review of src/mm (December 2026) asked for them; the owner's decision: measure on the Legion before changing the design. The poison checks stay on in every build. **Fixed (debt pass after G4):** per-CPU caches. Pages: 64 single pages a CPU, batches of 32; a second bitmap (`cached_map`, atomics only) marks a cached page so a double free is still caught on any CPU. Heap: per class up to 8 KiB of free slots (at most 32); a cached slot keeps `requested[]`=0 and is poisoned whole; `kfree` swaps `requested[]` atomically. Cached pages count as free, cached blocks as not live; both consistency checks walk every cache; running out empties every CPU's cache before an allocation fails. QEMU, 4 CPUs, 5+5 boots: kmalloc(64) from 4 threads 0.75 -> 4.59 M/s, pages from 4 threads 1.52 -> 6.56 M/s; 4 better, 0 worse, 33 same. Multi-page runs had higher medians (judged same): watch on the Legion. KTESTs `mm_cpu_cache_*` | G1 benchmarks, outside review | fixed |
 | K357 | The page allocator is a bitmap, not a buddy allocator, and has no zones: a DMA_32BIT buffer relies on low memory being handed out first (dma.c checks and refuses otherwise). A run of pages is searched word by word with interrupts off: in 32 MiB of single-page holes, a 256-page search took 45 us typically and up to 130 us (QEMU; `mm.pmm/run_256_search_fragmented`). Runs are rare at run time (DMA set-up, symbol tables). The outside review asked for a buddy allocator; decided with the owner: only if measurements show the need | G1, outside review | when measured to matter |
@@ -2300,7 +2404,7 @@ confirming.
 | K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache **Done (G5 round 2, wip/g5-crypt2).** | G5 benchmarks | G5 round 2 |
 | K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) **Done (G5 round 2, wip/g5-cache2).** | G5 benchmarks | G5 round 2 |
 | K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
-| K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6: the power kit (`power report`, the Power page), `dgpu=off` and NVMe APST are in; waiting for the Legion's measurements (docs/POWER.md) |
+| K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6: the power kit (`power report`, the Power page), `dgpu=off` and NVMe APST are in. Legion, 15 December 2026: 23.8 W idle with the NVIDIA GPU on, 11.3 W off, so it is off by default since G7 (`dgpu=on` keeps it). Still open: the package stays in PC2 (PC3-PC10 0%) and draws 4.4 W |
 | K382 | FAT32 sequential write is ~5x slower than exFAT (54 vs 278 MiB/s, 64 MiB in 64 KiB calls, QEMU RAM disk, fs bench) | G5 fs benchmarks | G5 round 2 or later |
 | K383 | Creating and looking up names on FAT and exFAT gets linearly slower as the folder grows (a create in a 10,000-entry exFAT folder takes 12 ms, a stat 4.1 ms): every lookup reads the whole folder. A per-folder name index (hash) kept while the folder is open | G5 fs benchmarks | later |
 | K384 | ext4 stat costs ~17x ramfs even in a small folder (252 vs 14 us) | G5 fs benchmarks | later |
@@ -2318,7 +2422,17 @@ confirming.
 | K396 | The console flushes the screen once per kprintf: a burst of log lines still costs a full-screen copy per line (10k lines 46 -> 40 s); rate-limit the flush across calls | G6 netaudio | a debt pass |
 | K397 | A lost PS/2 E0 prefix or E1 (Pause) byte still gives the plain twin key or a phantom Left Ctrl/Num Lock: inherent to PS/2, documented in keyboard.c and ps2_test.c | G6 netaudio | accepted |
 | K398 | Power kit gaps: NVMe power state and idle residency (Get Features 0x02), PCIe L1 substates (extended config space; the kernel uses the 0xCF8 window), D-state residency (nothing enters D3 at run time but `dgpu=off`), dGPU power and load (no driver), Bluetooth (no driver), fan speed (K105), USB suspend and HDA node power states; group energy not visible to programs (PROCESS_RGROUP_STATS is frozen in v1) | G6 power | with each driver |
-| K399 | Wi-Fi runs in CAM (no power save) and sends at a fixed 12 Mb/s; the sound thread wakes 10 times a second while idle (could be event-driven) | G6 power | G7 (Wi-Fi), a debt pass |
+| K399 | Wi-Fi runs in CAM (no power save) and sends at a fixed 12 Mb/s; the sound thread wakes 10 times a second while idle (could be event-driven) | G6 power | Wi-Fi part done in G7 (power save, TLC rates; K406, K407; Legion check open); the sound thread open |
+| K401 | TCP never negotiates RFC 7323 timestamps, so there is no PAWS: old duplicates from the previous turn of the sequence space are possible above about 70 MB/s with our 30 s MSL; RTT is sampled once a window | G7 | open |
+| K402 | `net.tcp` has no measurement over a real NIC (QEMU's user network has no TCP peer in the bench boots): add a host-side peer or measure on the Legion | G7 | open |
+| K403 | `net_tools_end_to_end_with_the_host` can't repeat in one boot (its control port is in TIME_WAIT: -EADDRINUSE), and leaves its temporary firewall rules behind when that check fails | G7 | open |
+| K404 | firewall.conf has no checksum: syntax damage fails safe, but bit rot that still forms a valid rule can't be told apart | G7 | open |
+| K405 | Later pieces of a datagram refused for its options start a new slot and wait out the 30 s timeout (bounded; could be remembered) | G7 | open |
+| K406 | Wi-Fi power save is the basic mode only: no beacon filtering (the card still wakes the host about 10 times a second), no U-APSD, no low-power receive; the `wifi` thread wakes about 10/s while connected | G7 | open |
+| K407 | Wi-Fi has no 802.11n/ac/ax (HT/VHT/HE) rates (54 Mb/s at most); TLC versions 5 and 7+ fall back to 12 Mb/s; the link speed reported is a constant 54 | G7 | open |
+| K408 | Undeclared apps keep the network (owner, G7): decide when they are refused; Kovalen-apps' apps need `network =` lines (games, tcc, video player) | G7 | open |
+| K409 | The connection log keeps one record per socket (an unconnected UDP socket names only its last peer), no DNS names, and TCP's end time includes TIME_WAIT; `net status`, the log and the off switch have no System Monitor, Settings or tray UI yet (toolkit); the off switch is not kept across a restart | G7 | open |
+| K410 | `SOCKET_LIST` (netstat) shows every account's sockets to anyone, unlike the connection log; and no host check that `SYS_NET` op numbers in `abi/net.h` and `abi/netservice.h` never collide (G7 found a near miss) | G7 | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to

@@ -172,6 +172,7 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
     /* Asked, and not answered yes: nothing. */
     KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp"), 1);
     KCHECK(said("Version: 1.0") && said("Hello Window") && said("Not installed"));
+    KCHECK(said("Network: never"));             /* its `network = no` (G7) */
     KCHECK_EQ(entries(), 0);
 
     /* Installed: it runs - by its name, as anyone - reads its own file

@@ -68,6 +68,17 @@ bool net_service_check_address(const struct net_svc_address *a, uint64_t now_ms,
     out->dns = a->dns_count > 0 ? a->dns[0] : 0;
     memcpy(out->domain, a->domain, sizeof out->domain);
     out->from_dhcp = true;
-    out->lease_end_ms = a->lease_s == 0xFFFFFFFFu ? 0 : now_ms + (uint64_t)a->lease_s * 1000;
+    /* 0xFFFFFFFF is "forever" (RFC 2131 3.3), kept as 0. Otherwise the
+     * end saturates: lease_s * 1000 fits (< 2^42), but now_ms is the
+     * caller's and a sum past 2^64 would wrap to a lease that ended long
+     * ago - or to 0, "forever". UINT64_MAX - 1 is "never, in practice"
+     * without meaning "forever". */
+    if (a->lease_s == 0xFFFFFFFFu) {
+        out->lease_end_ms = 0;
+    } else {
+        uint64_t length_ms = (uint64_t)a->lease_s * 1000;
+        out->lease_end_ms = now_ms > UINT64_MAX - 1 - length_ms ? UINT64_MAX - 1
+                                                                 : now_ms + length_ms;
+    }
     return true;
 }

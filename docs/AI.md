@@ -78,6 +78,19 @@ The design should accommodate:
 
 **P12** Secure failure If an AI process crashes, hangs, loses network access, produces invalid output or exceeds a resource limit, the OS must remain stable and the user must retain control.
 
+### 3.1 The working standard: a home for both (owner, 15 December 2026)
+
+Kovalen is named after the covalent bond: two partners share, neither owns the other, and the bond can be seen and broken. The owner set this as the standard for ALL future work, not only the AI layer. Every interface, service and app is built so that it serves a person and an AI agent equally well:
+
+- **Honest, machine-readable state.** What runs, what is connected, what changed and why can be read by a program in a versioned record, not only by a person on a screen (the G7 network status record is the model).
+- **Clear refusals.** An error says which rule and which right refused it, so an agent can explain it to the person instead of guessing (`firewall explain` is the model).
+- **Stable, documented contracts.** Interfaces are frozen and checked; behaviour is written down next to the code.
+- **Narrow, explicit permissions.** Every right is granted for a purpose and can be seen and taken back; identity is checked by the kernel, not claimed.
+- **Undo and recovery.** Saves survive power cuts, services restart, the network can be switched off: mistakes, a person's or an agent's, cost little.
+- **The person keeps a real view and a real hand.** Whatever an agent does can be seen, limited, paused, stopped and undone without its cooperation. Trust is built in small, checked steps, both ways; this does not weaken as agents grow more capable - it matters more.
+
+A design that is good for the agent at the person's expense, or the reverse, is wrong. This is built in from the start because retrofitting it into a system not designed for it is far harder.
+
 ## 4. Architectural overview
 
 The proposed architecture has several logical layers. These are conceptual boundaries, not a final implementation design.
@@ -437,6 +450,11 @@ section 11).
 | Section 8: AI never on the boot path; recovery without AI | Boot, kernel start (G3) | **Exists, strengthened** | The kernel's start is named stages with deadlines; storage and network devices are contained (a stuck controller costs its deadline, not the boot), and a release acts on a hung stage (the rescue console, or a report). The rescue console needs no service at all, so it stays usable whatever an AI service does. AI services start after login, through initk, like any other (G10 to keep it so) |
 | Section 7: CPU as the baseline accelerator, capability discovery | Processor (G3) | **Exists** | The vector state of AVX, AVX2 and AVX-512 is saved per thread (XSAVE/XSAVEOPT, FXSAVE fallback), so inference code may use them; programs discover them with CPUID and XGETBV, both unprivileged - no new interface needed. Intel AMX (tile registers, 8 KiB more per thread, per-process permission) is deferred: the Legion's Comet Lake CPU has neither AMX nor AVX-512 |
 | Section 7: battery, heat, power profiles | Processor power (G3) | **Exists** | Speed Shift profiles (SYS_POWER_POLICY) and idle states; a background job's power is bounded by its resource group's CPU cap (G2). Measuring the cost of AVX state on context switches is a Legion task (arch.fpu benchmark) |
+| FR-05 scoped permissions (network) | Network (G7) | **Implemented, tested** | An installed app's app.conf says `network = yes` or `network = no`; the kernel reads the line from the folder the hash rule just checked and refuses a `no` app (and every program it starts, /bin's included) IP sockets and pings with -EACCES, logged once per process in the kernel and security logs. Without the line: allowed for now, logged once per app (owner, G7). Checked when the socket is made, never per packet (`src/net/netaccess.h`; docs/APPS-SDK.md section 2) |
+| Section 9 "no hidden network transfers", FR-08 inspection | Network (G7) | **Implemented, tested** | The connection log: every program's sockets - protocol, both ends, bytes each way, start and end, program and app - the last 256 that ended and those open (`NET_CONN_LOG`, `net log`; `src/net/netlog.h`). Root sees all accounts', others their own. Nothing per packet: the counts are the sockets' own |
+| FR-08, an assistant reading the machine | Network (G7) | **Implemented, tested** | One versioned record of the network (`NET_REPORT`, `net status`): each adapter's link, address, gateway, lease and counters, DNS, Wi-Fi's state, signal and network (the name for root and the person logged in), the firewall's drops, the off switch, apps refused or undeclared. Fields are only ever added at the end |
+| P5 offline first | Network (G7) | **Implemented, tested** | The network-off switch (`NET_OFF`, `net off`/`net on`, root): every adapter's gate shut, DHCP addresses given up, Wi-Fi's radio held off (its saved switch unchanged), connections to other machines reset, routing refuses all but this machine; loopback keeps working. The desktop and every app package pass their self-tests with the network off (`app_packages_and_the_desktop_work_with_the_network_off`). Not kept across a restart |
+| Section 7: battery (the network) | Network (G7) | **Implemented, measured on QEMU** | The `net` thread sleeps to its next deadline: 90 -> 1 wake-ups a second idle (QEMU's e1000, `net.power`; the Legion's idle 91 came from polling `wlan0`); the `inet` thread 1 -> 0 (docs/POWER.md). To be confirmed on the Legion with `power report` |
 
 Still to do for resource groups: initk service files naming a group's
 limits (G10); the Task Manager showing groups (with the toolkit).

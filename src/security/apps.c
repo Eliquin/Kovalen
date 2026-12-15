@@ -1175,6 +1175,84 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
     return err;
 }
 
+int apps_network_of(const struct vfs_file *image, char *app_out, int *network_out)
+{
+    app_out[0] = '\0';
+    /* Most programs are not apps' (every /bin program): no allocation for
+     * them, only the look at where the file is. */
+    if (!apps_in_place(image))
+        return -ENOENT;
+    char *path = kmalloc(FILE_PATH_MAX);
+    if (path == NULL)
+        return -ENOMEM;
+    mutex_lock(&apps_mutex);
+    const char *rest = apps_fs != NULL && image->fs == apps_fs ? inside(image->path) : NULL;
+    const char *slash = rest != NULL ? strchr(rest, '/') : NULL;
+    int err = 0;
+    if (rest == NULL || slash == NULL || (size_t)(slash - rest) > APPS_NAME_MAX) {
+        err = -ENOENT;                          /* not in an app's folder */
+    } else {
+        memcpy(app_out, rest, (size_t)(slash - rest));
+        app_out[slash - rest] = '\0';
+        if (!apps_name_ok(app_out) ||
+            (size_t)ksnprintf(path, FILE_PATH_MAX, "%s/%s/%s", apps_dir, app_out,
+                              APPS_CONF_FILE) >= FILE_PATH_MAX)
+            err = -ENOENT;
+    }
+    mutex_unlock(&apps_mutex);
+    if (err < 0) {
+        app_out[0] = '\0';
+        kfree(path);
+        return err;
+    }
+    /* Read as the kernel (the folder is root's, the app.conf 0444) and
+     * never through a link: the hash rule (apps_check_image) has just
+     * found the folder as installed, app.conf included; only root could
+     * change it since, and root can install anyway (THE HASH RULE). */
+    char *text = kmalloc(APPS_CONF_MAX + 1);
+    struct cred saved = cred_begin_system_work();
+    struct vfs_file *file = NULL;
+    long got = 0;
+    if (text == NULL) {
+        err = -ENOMEM;
+    } else {
+        err = vfs_open(path, FILE_READ | FILE_NOFOLLOW, &file);
+        if (err == -ENOENT) {
+            *network_out = APPS_NETWORK_UNDECLARED;     /* no app.conf: no line */
+            err = 0;
+            file = NULL;
+            got = -1;
+        }
+    }
+    if (err == 0 && file != NULL) {
+        /* One byte more than allowed: a longer file is refused. */
+        size_t have = 0;
+        while (have <= APPS_CONF_MAX) {
+            long n = vfs_read(file, text + have, APPS_CONF_MAX + 1 - have);
+            if (n < 0) {
+                err = (int)n;
+                break;
+            }
+            if (n == 0)
+                break;
+            have += (size_t)n;
+        }
+        got = (long)have;
+        vfs_close(file);
+    }
+    cred_end_system_work(saved);
+    if (err == 0 && got >= 0) {
+        int network = apps_conf_network(text, (size_t)got);
+        if (network < 0)
+            err = network;
+        else
+            *network_out = network;
+    }
+    kfree(text);
+    kfree(path);
+    return err;
+}
+
 bool apps_program_path(const char *name, char *out)
 {
     if (!apps_name_ok(name))

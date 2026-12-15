@@ -185,6 +185,15 @@ gap around the write where the name changes. After each cut the volume
 is mounted from what reached the disk and the name must hold the whole
 old file or the whole new one.
 
+- `src/net/firewall_test.c` (G7) goes further for the firewall: its save
+  is cut after every write request (not a sample), both silently and with
+  the disk failing (turning read-only: the rules are also read back from
+  the read-only volume before the "reboot"), over an old file and as the
+  first save; after each cut the volume's own checker repairs it and
+  `firewall_store_read` - the loader, leftovers cleaned up - must give
+  the old rules or the new ones exactly. A damaged file keeps only its
+  valid rules with the firewall on and pings off (firewall.c FAILING
+  SAFE).
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

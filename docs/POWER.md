@@ -144,10 +144,10 @@ kit"). The kernel side is `src/drivers/power/`.
 
   A link that supports ASPM but has it off draws more at idle.
 
-  With the boot option `dgpu=off`, every NVIDIA function is left alone:
-  its configuration space is not read, and the row says why. The hook is
-  in `power_devices.c` (`dgpu_left_alone`); when the platform part of G6
-  lands, it asks that code instead of the boot option.
+  The NVIDIA GPU is powered off by default (the boot option `dgpu=on`
+  keeps it): every NVIDIA function is then left alone, its configuration
+  space is not read, and the row says why (`power_devices.c`,
+  `dgpu_left_alone`, asking `dgpu.c`).
 - **The display, Wi-Fi and sound** (`HWINFO_ENERGY`):
   - the backlight's way (the Intel PWM, ACPI, or software), the last level
     set, and for the Intel PWM the live duty, frequency and panel power;
@@ -169,6 +169,26 @@ confirmed by measuring on the Legion:
   second while sound plays (5 ms periods, polled LPIB).
 - **The kernel watchdog wakes once a second.** The kit uses that wake-up
   rather than adding one of its own.
+- **The `net` thread woke 91 times a second on an idle Legion** (measured
+  with this kit). It polled every adapter every 10 ms while any adapter's
+  interrupts had not been seen - always, because Wi-Fi's adapter (`wlan0`)
+  has no interrupt of its own: the `wifi` thread feeds it - and ran the
+  stack's timers every 100 ms. G7 made it sleep until its next real
+  deadline (`src/drivers/net/netdev.c`, THE NET THREAD'S SLEEP): `wlan0`
+  is event-driven (the `wifi` thread kicks for every frame and link
+  change), a card with working interrupts gets one safety look a second
+  with its link up and one every 5 s without, and the stack's timers (a
+  DHCP lease's end, ARP's questions, a fragment's 30 s) set the deadline
+  themselves. The `inet` thread (TCP's timers) no longer wakes once a
+  second with no timer running. On QEMU's e1000 (benchmark `net.power`,
+  medians of 5 boots): 90 -> 1 a second idle, 55 -> 1 with an idle TCP
+  connection, 10 -> 1 with a DHCP lease; `inet` 1 -> 0.
+  **On the Legion, `power report` should show the `net` thread at about
+  0-1 wake-ups a second while idle** (0.2 from the Realtek's safety look
+  with no cable; none from Wi-Fi), plus one per burst of received frames
+  while traffic flows. The `wifi` thread is separate: about 10 a second
+  while connected (its own safety interval, `POLL_IRQ_SAFETY_MS`; K399's
+  power save work is where that changes).
 
 ## Where to see it
 
@@ -224,9 +244,10 @@ another run made the same way.
    Run `power report 60 idle-bl50.txt` and `power report 60
    idle-blfloor.txt`. The difference in system power between the three is
    the panel's backlight. The package should not change.
-4. **dGPU off.** Boot with `dgpu=off` once that option lands. Run the
-   same three runs again. The difference in the rest of the platform is
-   the NVIDIA GPU's idle draw.
+4. **dGPU on.** Boot the "NVIDIA graphics on" entry (`dgpu=on`; every
+   other entry powers it off). Run the same three runs again. The
+   difference in the rest of the platform is the NVIDIA GPU's idle draw
+   (on the Legion, 15 December 2026: 23.8 W on, 11.3 W off).
 5. **Wi-Fi off** (Settings → Network, or `wifi off`). Run once at
    backlight 50 %.
 6. **A video.** Play the same clip in the video player for 60 s, at

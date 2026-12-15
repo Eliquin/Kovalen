@@ -85,7 +85,7 @@ static bool parse_font(const uint8_t *file, size_t size, uint32_t data_start, in
     uint32_t glyphs_at = u32_at(e + 40), latin1_at = u32_at(e + 44);
     uint32_t bitmaps_at = u32_at(e + 48), bitmaps_size = u32_at(e + 52);
 
-    if (style > GFX_FONT_MONO)
+    if (style > GFX_FONT_DISPLAY)
         return refuse(problem, "a font has an unknown style", index, -1);
     if (flags & ~1u)
         return refuse(problem, "a font has unknown flags", index, -1);

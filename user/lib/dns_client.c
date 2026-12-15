@@ -88,6 +88,7 @@ const char *dns_error_text(int error)
     case ENETDOWN:  return "no DNS server known (no network address yet?)";
     case EINVAL:    return "that is not a valid host name";
     case EIO:       return "the DNS servers failed to answer properly";
+    case EAGAIN:    return "no secure random numbers yet to ask with (try again)";
     default:        return error_name(-error);
     }
 }
@@ -158,12 +159,16 @@ static bool hosts_lookup(const char *host, uint32_t *out)
 
 /* ------------------------------------------------------ asking servers -- */
 
-static uint16_t random_id(void)
+/* A question's ID: from the kernel's secure generator, or an error. The
+ * old code fell back to a number made from the uptime when the generator
+ * wasn't ready - an ID an attacker can guess, which is the one thing the
+ * ID is there to prevent (G7). SOCKET_RANDOM waits up to a second for
+ * the generator (on the Legion it is ready at once: RDSEED); after that
+ * the lookup fails with -EAGAIN rather than ask a guessable question. */
+static int random_id(uint16_t *id)
 {
-    uint16_t id = 0;
-    if (socket_random(&id, sizeof id) < 0)
-        id = (uint16_t)(uptime_ms() * 2654435761u);
-    return id;
+    int err = socket_random(id, sizeof *id);
+    return err < 0 ? err : 0;
 }
 
 /* Ask `server` over UDP; 0 with *answer filled in when an answer to
@@ -172,7 +177,10 @@ static int ask_udp(uint32_t server, uint16_t port, const char *name, uint16_t ty
                    uint64_t wait_ms, struct dns_answer *answer)
 {
     uint8_t query[DNS_UDP_MAX];
-    uint16_t id = random_id();
+    uint16_t id;
+    int id_err = random_id(&id);
+    if (id_err < 0)
+        return id_err;
     size_t length = dns_build_query(query, sizeof query, id, name, type);
     if (length == 0)
         return -EINVAL;
@@ -234,7 +242,10 @@ static int ask_tcp(uint32_t server, uint16_t port, const char *name, uint16_t ty
                    uint64_t wait_ms, struct dns_answer *answer)
 {
     uint8_t query[2 + DNS_UDP_MAX];
-    uint16_t id = random_id();
+    uint16_t id;
+    int id_err = random_id(&id);
+    if (id_err < 0)
+        return id_err;
     size_t length = dns_build_query(query + 2, sizeof query - 2, id, name, type);
     if (length == 0)
         return -EINVAL;

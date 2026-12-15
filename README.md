@@ -1,14 +1,19 @@
 # Kovalen
 
-A small 64-bit operating system, written in C (plus a little assembly)
-**for learning**. Every file is heavily commented to explain not just *what*
-the code does, but *why*.
+A 64-bit operating system written from scratch in C (plus a little
+assembly), built to become a full operating system for the future: a home
+where **people and AI work together as partners** - secure, robust,
+resilient and fast, with AI in mind from the start rather than added
+later ([docs/AI.md](docs/AI.md), section 3.1). The name comes from the
+covalent bond: two partners share, neither owns the other. Every file is
+commented to explain not just *what* the code does, but *why*.
 
 It runs in virtual machines (QEMU, VMware) and on one real laptop, a Lenovo
 Legion 5 15IMH6: started from a USB stick with Secure Boot on, it shows a
 desktop, joins Wi-Fi on the Intel AX201, plays sound, sets the screen's
-brightness and reads (never writes) the Windows disk. It does not try to
-support every PC - only enough to understand all of it.
+brightness and reads (never writes) the Windows disk. Hardware support
+grows deliberately, one well-tested driver at a time, starting from that
+laptop.
 
 > **Status: in development (v0.3, December 2026).** Each build is named
 > after its place in the history (*Helium-633*, for example, is the 633rd
@@ -369,7 +374,9 @@ support every PC - only enough to understand all of it.
   that stops answering stops its devices' DMA instead of letting them
   through untranslated, and a device whose bus mastering is off at boot
   starts blocked
-- **`dgpu=off`** (off by default until checked on the Legion): the NVIDIA
+- **The NVIDIA GPU powered off by default** (`dgpu=on`, the boot menu's
+  "NVIDIA graphics on" entry, keeps it; on the Legion it saved 12 W at
+  idle): the NVIDIA
   GPU's functions are kept from every driver, put in D3hot, and the
   firmware's power resources of its PCI Express root port (`_PR3`)
   switched off - D3cold, as Windows and Linux leave an unused dGPU
@@ -477,8 +484,10 @@ support every PC - only enough to understand all of it.
   idle states with their share of the time, each processor's timer
   interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
-  the boot entry "Kovalen (power management off)" writes none and keeps
-  the tick (`idle=halt nohwp nohz=off`). An NVMe SSD that can drop to
+  the boot entry "Kovalen (power management off)" writes none, keeps
+  the tick and keeps the Wi-Fi radio awake (`idle=halt nohwp nohz=off
+  wifips=off`). Every boot entry but "Kovalen (NVIDIA graphics on)"
+  (`dgpu=on`) powers the discrete GPU off. An NVMe SSD that can drop to
   its idle power states by itself (APST) is given a table built from its
   own states: the deepest one it can leave within 100 ms, after 50 times
   that latency idle (`src/drivers/nvme.c`, POWER; boot option
@@ -905,7 +914,7 @@ Read the files in the order the computer runs them:
 | 89 | `src/drivers/net/netdev.h`, `netdev.c` | **Network cards:** what every driver provides; one thread for all receiving, woken by interrupts but never trusting them; noticing a pulled cable |
 | 90 | `src/drivers/net/e1000.c` | **A network driver:** descriptor rings and the DD bit, HEAD and TAIL, the EEPROM, link status |
 | 91 | `src/drivers/net/rtl8168.c` | The same idea with an OWN bit; one PCI id, dozens of chip versions; a driver written for hardware it was never tested on, so it gives up instead of guessing |
-| 92 | `src/net/net.h`, `net.c` | **The network stack:** Ethernet, ARP, IPv4 and ICMP; checksums; routing to the gateway; how `ping` waits for its answer |
+| 92 | `src/net/net.h`, `net.c` | **The network stack:** Ethernet, ARP, IPv4 and ICMP; checksums; routing to the gateway; how `ping` waits for its answer; why an ARP entry confirmed in the last 30 s is not overwritten by another MAC, and the gateway's move is logged |
 | 93 | `user/programs/netk/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal (in the network service, `netk`); the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
 | 94 | `src/drivers/audio/hda.h`, `hda.c`, `hda_codec.c` | **Sound:** HD Audio's controller (link reset, CORB/RIRB, stream descriptors and buffer descriptor lists) and its codecs (verbs, a graph of widgets, finding a path from a pin back to a DAC) |
 | 95 | `src/drivers/audio/audio.c`, `src/proc/syscall_audio.c`, `user/lib/audio.c` | Playing without interrupts: a ring the hardware loops over, silence behind it; the volume rule; making a chime from sine waves |
@@ -928,11 +937,11 @@ Read the files in the order the computer runs them:
 | 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
 | 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
 | 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
-| 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded and refuses overlaps, rate-limited ICMP errors; loopback and the "inet" thread; the lock order |
+| 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded, refuses overlaps and options, and allocates outside its interrupts-off lock (handing out its own buffer: no copy), 0.0.0.0 refused but for a DHCP answer, rate-limited ICMP errors; loopback and the "inet" thread; the lock order. `ip_bench.c`: what each costs |
 | 116 | `src/abi/socket.h`, `src/net/socket.c` | **Sockets:** one system call, handles that `handle_wait` understands, two lifetimes (the program's handle and TCP's own), ports and who may bind them, timeouts and non-blocking mode, never trusting a user pointer |
 | 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, the windows we advertise, Nagle, the congestion window, retransmission timing |
 | 118 | `src/net/tcp.c` | **TCP's receiving half:** the RFC 9293 state machine segment by segment, acceptable segments, RFC 5961 against blind resets, NewReno fast recovery, the out-of-order queue, the listen backlog, timers |
-| 119 | `src/net/tcp_test.c`, `ip_test.c` | Testing a protocol: a fake peer that answers segment by segment through a test tap, and a lossy link that drops, doubles and reorders |
+| 119 | `src/net/tcp_test.c`, `ip_test.c`, `tcp_bench.c` | Testing a protocol: a fake peer that answers segment by segment through a test tap, and a lossy link that drops, doubles and reorders; stress on the test clock (sequence numbers wrapping round 2^32, ACKs during retransmission, a window shut and reopened, the peer gone mid-write, a listener closed with connections pending); its benchmarks over loopback |
 | 120 | `src/lib/dns.h`, `dns.c`, `user/lib/dns_client.c` | **DNS:** names with compression pointers that may only point backwards, CNAME chains, ignoring records nobody asked about, the TTL cache; the resolver's random IDs and ports, retries and TCP fallback |
 | 121 | `user/include/sockets.h`, `user/programs/fetch.c`, `nc.c`, `httpd.c` | **Network programs:** HTTP/1.1 by hand (lengths, chunks, redirects, bounded headers), watching the keyboard and a socket in one loop, a server that a silent client can't stop |
 | 122 | `user/programs/music/core.h`, `io.c`, `wav.c`, `flac.c`, `md5.c` | **Music's decoders:** one interface for every format, a buffered reader that treats files as hostile; FLAC's frames, rice codes, LPC and stereo decorrelation, checked against the stream's MD5 |
@@ -945,9 +954,9 @@ Read the files in the order the computer runs them:
 | 129 | `user/programs/imgview/photos.h`, `folder.c`, `view.c`, `render.c` | **Photos:** zoom and pan as arithmetic tested without a window; one affine map for all 8 orientations; mipmaps against shimmering, bilinear filtering with two channels per multiply |
 | 130 | `user/programs/imgview/worker.c`, `loader.c`, `selftest.c` | **Decoding in helper processes:** the window owns the shared memory and checks everything the helper says; cancelling, killing a stuck helper, a cache with a memory budget that preloads the neighbours |
 | 131 | `src/net/wifi/ieee80211.h`, `bss.c` | **802.11 frames:** frame control and the three addresses, information elements read without trusting a length, beacons into a scan list, the RSN element that tells WPA2 from WPA3 |
-| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `user/programs/netk/wpa_keys.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, AES key wrap, CCMP (AES-CCM) in the kernel; the 802.11 PRF and the MIC in `netk` - each checked against the standards' test vectors |
+| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `user/programs/netk/wpa_keys.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, AES key wrap, CCMP (AES-CCM) in the kernel, its whole contract checked (header length, packet number, key id, sizes; a refused frame leaves no plaintext); the 802.11 PRF and the MIC in `netk` - each checked against the standards' test vectors |
 | 133 | `user/programs/netk/eapol.h`, `eapol.c`, `wpa.c` | **The 4-way handshake:** nonces, the MIC that proves both sides know the password, the replay counter, unwrapping the group key; why a forged message 1 changes nothing and a repeated message 3 installs nothing (KRACK) |
-| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c`, `src/net/service.c` | **The station:** scan, authenticate, associate, hand the handshake to `netk` and install its keys, as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; testing it all against a simulated access point |
+| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c`, `simap.h`, `src/net/service.c`, `src/net/wifi_bench.c` | **The station:** scan, authenticate, associate, hand the handshake to `netk` and install its keys, as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; packet numbers that never wrap (new keys by joining again before 2^48); power saving while connected (`wifi powersave`, boot option `wifips=off`); testing it all against a simulated access point, and measuring CCMP and the station's path through it (`net.wifi`) |
 | 135 | `src/drivers/net/iwl/iwl_fw.h`, `iwl_fw.c` | **Firmware files:** a TLV container read with every length checked; choosing the file from the card's own revision registers |
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
@@ -967,7 +976,7 @@ Read the files in the order the computer runs them:
 | 151 | `src/sched/sched.c` (run queues), `src/proc/thread_test.c` | **Priorities without starvation:** stride scheduling across four levels; measuring the shares in a test |
 | 152 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
 | 153 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
-| 154 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back safely; silent drops; root-only changes checked before a pointer is touched |
+| 154 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c`, `src/net/firewall_test.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back failing safe (a damaged file can close ports, never open them), proved with a power cut at every write of a save; silent drops; root-only changes checked before a pointer is touched |
 | 155 | `src/net/udp.c`, `tcp.c` (SYN cookies, per-address shares, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit, buffers grown at accept) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, SYN cookies instead of refusing everyone when the queue is full, and nothing big kept for a stranger until a program accepts it |
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 | 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |
@@ -1002,6 +1011,7 @@ Read the files in the order the computer runs them:
 | 175i | `src/drivers/iommu/iommu.c` (FAIL SAFE, quarantine), `src/drivers/pci.c` (DEVICES KEPT OUT, SIZING A BAR), `src/drivers/acpi/dgpu.h`, `dgpu.c`, `dgpu_test.c` | **Failing closed, and switching hardware off:** a device that faults too often and a unit that stops answering both lose their DMA rather than the isolation; a device the kernel must never touch again; a GPU powered down through PCI power states and the firmware's power resources |
 | 175j | `src/drivers/sensors/hpet_nmi.h`, `hpet_nmi.c`, `tco.h`, `tco.c`, `hpet_nmi_test.c` | **A watchdog the kernel can't stop:** an HPET comparator's message delivered as an NMI, re-armed from its own handler with no lock and no clock read that could deadlock; through an interrupt remapping entry when remapping is on; a reset only on a release kernel; the chipset's TCO watchdog read, never written |
 | 175k | `docs/POWER.md`, `src/drivers/power/` (`power_model.c`, `power_meter.c`, `power_devices.c`, `power_activity.h`, `power_test.c`), `src/proc/process.c` (`process_energy_round`), `src/shell/power_report.c`, `user/programs/sysmon/view_power.c` | **Finding where the power goes:** a 32-bit energy register turned into a 64-bit count without missing a wrap, the battery as a meter (only discharging stretches, a stale 0 W treated as unknown), never adding a whole to its parts, an estimate that says it is one and conserves what it shares out, wake-ups counted where a thread is made ready, a driver's counter as one atomic add in its own cache line, configuration space read as hostile data, and a measurement that costs no wake-up of its own |
+| 175l | `src/drivers/net/netdev.c` (THE NET THREAD'S SLEEP), `src/net/ip.c` (the inet thread, `tcp_timer_hint`), `src/net/netaccess.h`, `netaccess.c`, `netlog.h`, `netlog.c`, `src/security/apps.h` (THE NETWORK LINE), `src/net/netaccess_test.c`, `src/net/netpower_bench.c` | **A network that sleeps, asks and tells:** a thread that wakes for deadlines and events instead of a tick (and the race a deadline set from another thread must not lose); a per-app permission read from a hashed manifest and inherited by children; a connection log that costs nothing per packet; one versioned status record; an off switch that leaves loopback working |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -1263,7 +1273,11 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Logging in.** Kovalen starts at a login screen. The first time there is
+**Logging in.** Kovalen starts at a login screen in the lock screen's
+style: one field that asks for the name (Enter or the arrow), then the
+password. A wrong name and a wrong password get the same answer ("Can't
+log in. Check the user name and password.") and the field shakes; no name
+is filled in, and Caps Lock is pointed out. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging
 in with it, the screen asks at once for a new password of your own (at
 least 4 characters, not `toor`), twice, and only then goes on to the
@@ -1314,8 +1328,8 @@ then 30 seconds at most, and after 15 quiet minutes it is forgotten. The
 kernel keeps the count, so it holds for the login screen, `su`, `sudo`
 and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
-name waits and takes as long as a wrong password, so neither tells a
-guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
+name waits and takes as long as a wrong password, and the screen answers
+both alike, so neither tells a guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
 owner comes from where a file is (in `Kovalen/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows

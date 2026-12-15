@@ -763,7 +763,7 @@ static const struct {
     { "nvme=rw",         "writing to NVMe disks" },
     { "sata=rw",         "writing to SATA disks" },
     { "nvme.apst=off",   "the NVMe SSD kept out of its idle power states" },
-    { "dgpu=off",        "the NVIDIA graphics card powered off" },
+    { "dgpu=on",         "the NVIDIA graphics card left powered" },
     { "nmiwd=off",       "no HPET NMI watchdog" },
     { "console",         "console only (no desktop)" },
     { "rescue",          "the rescue console" },

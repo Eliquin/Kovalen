@@ -24,6 +24,7 @@
 #ifndef NET_INET_H
 #define NET_INET_H
 
+#include "net/netlog.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -96,7 +97,7 @@ void tcp_timer_hint(uint64_t when);
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
  * this fragment completed one, else NULL. */
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length);
-void     ip_reassembly_expire(uint64_t now_ms);
+uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);
 #define IP_REASSEMBLY_SLOTS     4
@@ -116,6 +117,8 @@ struct ip_stats {
     uint64_t received, delivered, bad_header, not_ours, fragments, reassembled,
              reassembly_failed, sent, send_failed, arp_queued, arp_dropped,
              loopback, loopback_dropped;
+    uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
+    uint64_t reassembly_options;        /* first pieces with options refused */
 };
 void ip_get_stats(struct ip_stats *out);
 
@@ -241,6 +244,8 @@ struct sock {
     /* Connections or datagrams from the network the firewall kept from
      * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
     uint32_t firewall_drops;
+    /* Whose it is, for the connection log (netlog.h; G7). */
+    struct netlog_tag log;
     struct tcp_conn tcp;
 };
 
@@ -296,6 +301,7 @@ size_t sock_count(void);
  * sock_alloc_buffers does it for TCP). False: the limit is reached. */
 bool sock_charge(uint32_t bytes);
 void sock_uncharge(uint32_t bytes);
+uint32_t sock_memory_used(void);       /* buffer bytes charged now (the tests) */
 #define SOCKETS_MAX             512
 #define SOCKETS_PER_USER        256     /* one account: half the system's; root
                                          * is limited by SOCKETS_MAX only   */
@@ -354,7 +360,8 @@ void tcp_reset_rate_limits(void);
 void tcp_send_ack(struct sock *s);
 void tcp_send_probe(struct sock *s);            /* old seq, no data: "your window?" */
 void tcp_send_rst_for(struct sock *s);
-void tcp_prepare(struct sock *s);               /* ISN, MSS, scale: both opens */
+int  tcp_prepare(struct sock *s);               /* ISN, MSS, scale: both opens;
+                                                 * -EAGAIN without the ISN key */
 void tcp_established(struct sock *s);           /* the handshake completed */
 void tcp_send_syn(struct sock *s);
 /* A SYN-ACK for a listener with no connection behind it (a SYN cookie:
@@ -365,7 +372,25 @@ void tcp_send_syn_cookie(uint32_t local, uint16_t local_port, uint32_t remote,
 void tcp_retransmit_first(struct sock *s);
 void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms);
 uint32_t tcp_receive_window(struct sock *s);
-uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port);
+int  tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port,
+             uint32_t *isn);
+
+/* TCP's secrets (tcp_out.c, SECRETS): only from a READY generator.
+ * tcp_secrets_prepare makes the ISN key if it isn't made yet, waiting up
+ * to TCP_RANDOM_WAIT_MS for the generator (may sleep: no lock held), and
+ * says -EAGAIN when it stays unready; connect and listen call it first.
+ * tcp_random_key fills a key without waiting (inet_lock may be held):
+ * false, and nothing written, when the generator isn't ready. */
+#define TCP_RANDOM_WAIT_MS  1000
+int  tcp_secrets_prepare(void);
+bool tcp_random_key(uint8_t *key, size_t size);
+void tcp_forget_cookie_keys(void);              /* inet_lock; tcp.c */
+/* The tests: swap the generator (NULL, NULL: the real one again), forget
+ * both secrets so the next connect or listen must make them anew, and
+ * give every new connection the ISN `isn` (sequence wrap). */
+void tcp_set_random_for_tests(int (*secure)(void *, size_t, uint64_t), bool (*ready)(void));
+void tcp_forget_secrets_for_tests(void);
+void tcp_set_isn_for_tests(bool on, uint32_t isn);
 void tcp_enter_closed(struct sock *s, int error);
 void tcp_enter_time_wait(struct sock *s);
 /* The tests: end every TIME_WAIT connection now (K84; takes inet_lock). */
@@ -409,7 +434,8 @@ struct tcp_stats {
              resets_in, resets_out, challenge_acks, bad_checksum, dropped,
              syn_dropped, active_opens, passive_opens, ooo_segments,
              resets_limited, acks_limited, orphans_given_up, cookies_sent,
-             cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts;
+             cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
+             random_not_ready, cookies_unready;
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

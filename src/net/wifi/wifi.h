@@ -115,6 +115,14 @@ struct wifi_hw_ops {
     int  (*tx)(struct wifi_hw *hw, const uint8_t *frame, size_t length);
     /* Look at the hardware: deliver what arrived (wifi_hw_rx ...). */
     void (*poll)(struct wifi_hw *hw);
+    /* Power saving while connected (may be NULL: the device always stays
+     * awake). on: the radio may doze between the AP's beacons - the AP
+     * keeps our frames meanwhile and says so in its beacons - and the
+     * device decides when, by its traffic; off: always awake. Called
+     * once the connection is up (keys in), when it ends (off, before
+     * leave), and when the setting changes (wifi_set_power_save). 0 or
+     * an error: the station then stays awake and says so in the log. */
+    int  (*power_save)(struct wifi_hw *hw, bool on);
 };
 
 struct wifi_hw {
@@ -177,6 +185,18 @@ static inline bool wifi_auto_better(unsigned p, int dbm, unsigned best_p, int be
     return p != best_p ? p > best_p : dbm > best_dbm;
 }
 int      wifi_enable(bool on);
+/* The network-off switch (net/netaccess.c): hold the radio off (true), or
+ * let it be as the saved switch says (false). The saved switch is not
+ * changed; while held, wifi_enable(true) is remembered but the radio
+ * stays off. 0, or -ENODEV without a Wi-Fi device (nothing to hold). */
+int      wifi_hold_off(bool off);
+
+/* Power saving while connected (struct wifi_hw_ops.power_save): on by
+ * default, kept in the saved-networks file ("powersave off") from one
+ * start to the next, and off for the whole boot with the boot option
+ * wifips=off (then turning it on is refused: -EBUSY). -ENODEV without a
+ * device. */
+int      wifi_set_power_save(bool on);
 
 /* Where saved networks (and the radio switch, K151) live: root's settings folder (root's /config),
  * which only root can read. Settable for the tests. */
@@ -191,5 +211,20 @@ void     wifi_detach(struct wifi_hw *hw);
  * when asked), and the frames from the driver dropped for want of room. */
 uint64_t wifi_test_round_max_ns(bool reset);
 uint64_t wifi_test_rx_dropped(void);
+/* Tests (K354): the last WIFI_TEST_ROUNDS rounds that handled frames,
+ * oldest first - each one's length on the clock, the thread's own CPU
+ * time in it (the clock minus the time other threads ran on its CPU),
+ * the time of it spent in CCMP, and the frames it handled each way.
+ * Returns how many were copied; `reset` forgets them. */
+#define WIFI_TEST_ROUNDS 256
+struct wifi_test_round {
+    uint64_t ns, cpu_ns, crypto_ns;
+    uint16_t rx, tx;
+};
+size_t   wifi_test_rounds(struct wifi_test_round *out, size_t max, bool reset);
+/* Tests: make `last` the last packet number used under the pairwise key
+ * in use (nothing happens without one), as if that many frames had gone
+ * out: the CCMP limit's tests start near 2^48 this way. */
+void     wifi_test_set_tx_pn(uint64_t last);
 
 #endif

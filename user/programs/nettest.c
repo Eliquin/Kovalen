@@ -177,6 +177,8 @@ static void test_wifi(void)
     EXPECT(wifi_disconnect(), -EPERM);
     EXPECT(wifi_forget("Kovalen-Open", 12), -EPERM);
     EXPECT(wifi_enable(0), -EPERM);
+    EXPECT(wifi_power_save(0), -EPERM);
+    EXPECT((int)syscall2(SYS_NET, NET_WIFI_POWER_SAVE, 2), -EPERM);
     EXPECT(wifi_connect(NULL), -EPERM);
     struct net_wifi_known change;
     memset(&change, 0, sizeof change);
@@ -189,7 +191,7 @@ static void test_wifi(void)
 
     /* Unknown operations around the Wi-Fi ones. */
     EXPECT(syscall2(SYS_NET, 31, &s), -EINVAL);
-    EXPECT(syscall2(SYS_NET, 42, &s), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 43, &s), -EINVAL);
 }
 
 /* The firewall's operations (48-63), as an ordinary user: may look,

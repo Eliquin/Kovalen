@@ -101,3 +101,38 @@ KTEST_WITH_NETK(killing_netk_keeps_the_address_and_a_new_netk_takes_over)
     KCHECK_EQ(dev->ip.dns_servers[0], NET_IPV4(10, 0, 2, 3));
     KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 3000, &r), 0);
 }
+
+/* NET_SVC_ADDRESS's lease arithmetic (service_check.c) saturates: a lease
+ * added to a clock near its end never wraps to a time long past - which
+ * would drop the address at once - nor to 0, which means "forever". */
+KTEST(net_service_address_lease_end_saturates)
+{
+    struct net_svc_address a;
+    memset(&a, 0, sizeof a);
+    a.address = NET_IPV4(10, 0, 2, 15);
+    a.netmask = NET_IPV4(255, 255, 255, 0);
+    a.gateway = NET_IPV4(10, 0, 2, 2);
+    a.lease_s = 3600;
+    struct netdev_ipv4 out;
+    KCHECK(net_service_check_address(&a, 1000, &out));
+    KCHECK_EQ(out.lease_end_ms, 1000 + 3600000ull);
+    /* Near the end of the clock: the end saturates, never wraps. */
+    KCHECK(net_service_check_address(&a, UINT64_MAX - 1000, &out));
+    KCHECK_EQ(out.lease_end_ms, UINT64_MAX - 1);
+    KCHECK(net_service_check_address(&a, UINT64_MAX, &out));
+    KCHECK_EQ(out.lease_end_ms, UINT64_MAX - 1);
+    KCHECK(net_service_check_address(&a, UINT64_MAX - 1 - 3600000ull, &out));
+    KCHECK_EQ(out.lease_end_ms, UINT64_MAX - 1);            /* exactly at the line */
+    KCHECK(net_service_check_address(&a, UINT64_MAX - 2 - 3600000ull, &out));
+    KCHECK_EQ(out.lease_end_ms, UINT64_MAX - 2);
+    /* The longest finite lease (0xFFFFFFFE s) at a late clock. */
+    a.lease_s = 0xFFFFFFFEu;
+    KCHECK(net_service_check_address(&a, UINT64_MAX / 2, &out));
+    KCHECK_EQ(out.lease_end_ms, UINT64_MAX / 2 + 0xFFFFFFFEull * 1000);
+    /* "Forever" stays 0; a lease under a second is refused. */
+    a.lease_s = 0xFFFFFFFFu;
+    KCHECK(net_service_check_address(&a, UINT64_MAX, &out));
+    KCHECK_EQ(out.lease_end_ms, 0u);
+    a.lease_s = 0;
+    KCHECK(!net_service_check_address(&a, 1000, &out));
+}

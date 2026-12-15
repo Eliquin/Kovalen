@@ -225,3 +225,98 @@ size_t apps_list_format(char *out, size_t size, const struct app_entry *entries,
     }
     return at >= size ? 0 : at;
 }
+
+/* ------------------------------------------------- the network line -- */
+
+/* As appconf.c's take_value: the value of `key = value` in [p, end),
+ * unquoted (trimmed) or in double quotes with \" and \\. False if it is
+ * not well formed or longer than `size` - 1. */
+static bool conf_value(const char *p, const char *end, char *out, size_t size)
+{
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+    size_t n = 0;
+    if (p < end && *p == '"') {
+        p++;
+        bool closed = false;
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') {
+                closed = true;
+                break;
+            }
+            if (c == '\\') {
+                if (p == end || (*p != '"' && *p != '\\'))
+                    return false;
+                c = *p++;
+            }
+            if (n + 1 >= size)
+                return false;
+            out[n++] = c;
+        }
+        if (!closed || p != end)
+            return false;
+    } else {
+        for (; p < end; p++) {
+            if (*p == '"' || n + 1 >= size)
+                return false;
+            out[n++] = *p;
+        }
+    }
+    out[n] = '\0';
+    return true;
+}
+
+int apps_conf_network(const char *text, size_t size)
+{
+    if (size > APPS_CONF_MAX)
+        return -EINVAL;
+    int answer = APPS_NETWORK_UNDECLARED;
+    bool seen = false;
+    size_t i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n')
+            end++;
+        const char *line = text + i, *line_end = text + end;
+        i = end + 1;
+        for (const char *c = line; c < line_end; c++) {
+            unsigned char b = (unsigned char)*c;
+            if ((b < 0x20 && b != '\t') || b == 0x7f)
+                return -EINVAL;
+        }
+        const char *p = line;
+        while (p < line_end && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p == line_end || *p == '#')
+            continue;
+        const char *key = p;
+        while (p < line_end && ((*p >= 'a' && *p <= 'z') || *p == '_'))
+            p++;
+        size_t key_length = (size_t)(p - key);
+        while (p < line_end && (*p == ' ' || *p == '\t'))
+            p++;
+        if (key_length == 0 || p == line_end || *p != '=')
+            return -EINVAL;
+        p++;
+        /* Only this line is the kernel's business; the installer checked
+         * the others (and the hash rule that they are as installed). */
+        if (key_length != 7 || memcmp(key, "network", 7) != 0)
+            continue;
+        if (seen)
+            return -EINVAL;
+        seen = true;
+        char value[8];
+        if (!conf_value(p, line_end, value, sizeof value))
+            return -EINVAL;
+        if (strcmp(value, "yes") == 0)
+            answer = APPS_NETWORK_YES;
+        else if (strcmp(value, "no") == 0)
+            answer = APPS_NETWORK_NO;
+        else
+            return -EINVAL;
+    }
+    return answer;
+}

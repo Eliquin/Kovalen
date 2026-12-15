@@ -1,6 +1,7 @@
 /*
- * dgpu.c - switching the discrete NVIDIA GPU off with `dgpu=off`. See
- * dgpu.h for why and what; here is how.
+ * dgpu.c - switching the discrete NVIDIA GPU off, the default since the
+ * owner's Legion measurement (`dgpu=on` keeps it powered). See dgpu.h for
+ * why and what; here is how.
  *
  * THE SEQUENCE (PCI Bus Power Management 1.2 section 5; ACPI 6.5 sections
  * 7.2 and 7.3; Linux does the same in drivers/pci/pci.c, pci_set_power_state
@@ -51,7 +52,9 @@ static struct dgpu_report report;
 
 bool dgpu_off_requested(void)
 {
-    return boot_cmdline_has("dgpu=off");
+    /* Off unless the command line says `dgpu=on` (dgpu.h, DEFAULT). The
+     * old `dgpu=off` is still accepted and changes nothing. */
+    return !boot_cmdline_has("dgpu=on");
 }
 
 void dgpu_last_report(struct dgpu_report *out)
@@ -72,11 +75,11 @@ size_t dgpu_hold_off(void)
             continue;
         pci_hold_off(d, true);
         held++;
-        klog_info("dGPU: %02x:%02x.%u (NVIDIA %04x, %s) is kept from every driver (dgpu=off)",
+        klog_info("dGPU: %02x:%02x.%u (NVIDIA %04x, %s) is kept from every driver (dgpu=on keeps it)",
                   d->bus, d->slot, d->function, d->device_id, pci_class_name(d));
     }
-    if (held == 0)
-        klog_info("dGPU: dgpu=off, but there is no NVIDIA function on the PCI bus");
+    if (held == 0)                      /* most machines, and every VM */
+        klog_detail("dGPU: no NVIDIA function on the PCI bus: nothing to power off");
     return held;
 }
 

@@ -26,7 +26,8 @@
  *
  *   one entry per font, 64 bytes
  *     0  family         24 bytes: printable ASCII, '\0'-ended and padded
- *    24  style          u8: 0 Sans, 1 Sans Bold, 2 Mono (enum gfx_font_style)
+ *    24  style          u8: 0 Sans, 1 Sans Bold, 2 Mono, 3 Display (enum
+ *                       gfx_font_style)
  *    25  flags          u8: bit 0 = monospace; the others 0
  *    26  size           u16, 1..1024: nominal size in pixels
  *    28  ascent         i16, 0..1024: top of the line to the baseline

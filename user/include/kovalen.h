@@ -566,6 +566,15 @@ static inline int net_ping(uint32_t address, uint64_t timeout_ms, struct net_pin
 /* The DNS servers and domain name DHCP gave us (count 0: none). */
 static inline int net_dns(struct net_dns_info *out)
 { return (int)syscall2(SYS_NET, NET_DNS, out); }
+/* Everything about the network in one record (struct net_report). 0. */
+static inline int net_report(struct net_report *out)
+{ return (int)syscall3(SYS_NET, NET_REPORT, out, sizeof *out); }
+/* The network-off switch (root): true off, false on again. 0, -EPERM. */
+static inline int net_set_off(bool off)
+{ return (int)syscall2(SYS_NET, NET_OFF, off ? 1 : 0); }
+/* The connection log: up to `max` records; how many there are to see. */
+static inline int net_conn_log(struct net_conn_record *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_CONN_LOG, out, max); }
 
 /* ---------------------------------------------------------------------------
  * Sockets (abi/socket.h explains every operation and error). Each returns
@@ -653,6 +662,9 @@ static inline int wifi_known_set(const struct net_wifi_known *in)
 { return (int)syscall2(SYS_NET, NET_WIFI_KNOWN_SET, in); }
 static inline int wifi_enable(int on)
 { return (int)syscall2(SYS_NET, NET_WIFI_ENABLE, on ? 1 : 0); }
+/* Power saving while connected, on or off (kept across restarts). */
+static inline int wifi_power_save(int on)
+{ return (int)syscall2(SYS_NET, NET_WIFI_POWER_SAVE, on ? 1 : 0); }
 /* The driver's log as text; returns its length. */
 static inline long wifi_log(char *buffer, size_t size)
 { return syscall3(SYS_NET, NET_WIFI_LOG, buffer, size); }

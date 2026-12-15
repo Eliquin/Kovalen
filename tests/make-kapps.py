@@ -54,7 +54,7 @@ def conf(version="1.0", extra="", name="hello-window", program="hello-window", r
             "name = %s\nversion = %s\nprogram = %s\ntitle = Hello Window\n"
             "icon = icon.bmp\n"
             "description = A tiny window from an installed app\n"
-            "requires = %s\nselftest = hello-window --selftest\n%s"
+            "requires = %s\nselftest = hello-window --selftest\nnetwork = no\n%s"
             % (name, version, program, requires, extra)).encode()
 
 

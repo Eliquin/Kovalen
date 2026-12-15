@@ -287,6 +287,10 @@ static int cmd_install(int argc, char **argv)
            files == 1 ? "" : "s");
     if (conf.description[0])
         printf("         %s\n", conf.description);
+    /* What the kernel will hold it to (net/netaccess.h, G7). */
+    printf("Network: %s\n", conf.network == APPCONF_NETWORK_YES ? "uses the network"
+                           : conf.network == APPCONF_NETWORK_NO ? "never (refused by the system)"
+                           : "not declared (allowed for now)");
     if (!yes && !ask(old[0] ? "Update it?" : "Install it?")) {
         printf("Not installed.\n");
         kz_close(archive);

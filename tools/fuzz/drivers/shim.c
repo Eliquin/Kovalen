@@ -83,6 +83,11 @@ void pci_msi_describe(const struct pci_msi *m, char *out, size_t size)
     (void)m;
     snprintf(out, size, "nothing");
 }
+void pci_msi_explain(const struct pci_msi *m, char *out, size_t size)
+{
+    (void)m;
+    snprintf(out, size, "nothing");     /* no device to read back here */
+}
 
 bool netdev_wait_reg32(volatile void *reg, uint32_t mask, uint32_t value, uint32_t timeout_ms)
 {

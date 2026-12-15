@@ -37,8 +37,9 @@
  * firewall.conf (root's /config/firewall.conf, the settings format of
  * user/include/settings.h), which the "firewall" thread reads at boot and
  * again whenever /home moves to a disk. Until the file has been read the
- * firewall denies (no rules yet) - fail safe: a damaged or unreadable file
- * leaves new connections blocked, never open.
+ * firewall denies (no rules yet) - fail safe: an unreadable file leaves
+ * new connections blocked, and a damaged one keeps only its valid rules,
+ * the firewall on and pings off (firewall.c FAILING SAFE), never open.
  *
  * LOCKING. One spinlock, a leaf: nothing is called with it held, so it can
  * be taken under inet_lock and net_lock alike.
@@ -105,5 +106,22 @@ size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping
  * drives. As the caller (the thread works as root). */
 int firewall_store_write(const char *path, bool enabled, bool ping,
                          const struct net_fw_rule *rules, size_t count);
+
+/* What reading firewall.conf at `path` gave (firewall_store_read). */
+struct firewall_saved {
+    bool enabled, ping;                 /* as the file says - or, when it has
+                                           problems, on and off (fail safe) */
+    bool forced_on;                     /* a damaged file said otherwise     */
+    size_t count, problems;             /* valid rules; lines not understood */
+    struct net_fw_rule rules[NET_FW_RULES_MAX];
+};
+/* Read the rules from firewall.conf at `path` - what the firewall thread
+ * loads at boot, and what the fault-injection tests check after every
+ * cut (firewall_test.c): a save a crash left half done is finished or
+ * undone first (best effort: a read-only disk is read as it is), then the
+ * file is read and parsed, failing safe (firewall.c FAILING SAFE). 0 and
+ * *out filled in; -ENOENT no file; or the error reading it (then the
+ * firewall must stay as it is). As the caller. */
+int firewall_store_read(const char *path, struct firewall_saved *out);
 
 #endif

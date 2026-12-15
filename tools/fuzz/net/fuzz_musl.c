@@ -21,7 +21,9 @@
  *   2 dirent    getdents64 with any buffer size -> linux_dirent64 records
  *   3 to-kernel bind / connect / sendto with any sockaddr and length
  *   4 from-kern accept4 / getsockname / recvfrom (MSG_WAITALL too) into
- *               an address buffer of any length
+ *               an address buffer of any length; on a UDP descriptor
+ *               recvfrom and recvmsg (one piece or several) with and
+ *               without MSG_TRUNC, the kernel's datagram any length
  *   5 signals   sigaction, then the kernel's frame (signal_info and
  *               signal_context) through the trampoline -> Linux siginfo_t
  *               and ucontext_t, which the handler changes, back
@@ -58,6 +60,9 @@ static uint64_t kernel_handler;         /* the last SIGNAL_ACTION's handler */
 static struct socket_address sent_to;   /* the last address given to the kernel */
 static int sent_count;
 static int dir_entries_left;
+static uint32_t datagram_length;        /* the last SOCKET_RECV_DATAGRAM's answer */
+static long datagram_copied;
+static int datagram_cut;
 
 /* A NUL-terminated string of at most max - 1 bytes from the input. */
 static void fuzz_string(char *out, size_t max)
@@ -186,6 +191,29 @@ long __kv_raw5(long n, long a1, long a2, long a3, long a4, long a5)
             }
             return (long)got;
         }
+        case SOCKET_RECV_DATAGRAM: {
+            /* The kernel's promises: at most what was asked is copied,
+             * the length is the datagram's whole one, TRUNCATED exactly
+             * when it is longer than what was copied. */
+            long e = fuzz_error();
+            if (e < 0)
+                return e;
+            size_t want = (size_t)a4, got = fuzz_u16(&in);
+            if (got > want)
+                got = want;
+            memset((void *)a3, 0x5a, got);
+            struct socket_datagram *d = (struct socket_datagram *)a5;
+            memset(d, 0, sizeof *d);
+            d->from.address = fuzz_u32(&in);
+            d->from.port = fuzz_u16(&in);
+            uint32_t more = fuzz_u8(&in) & 1 ? fuzz_u16(&in) : 0;
+            d->length = (uint32_t)got + more;
+            d->flags = more ? SOCKET_DATAGRAM_TRUNCATED : 0;
+            datagram_length = d->length;
+            datagram_copied = (long)got;
+            datagram_cut = more != 0;
+            return (long)got;
+        }
         case SOCKET_GETOPT:
             return fuzz_u8(&in) & 1;
         default:
@@ -261,10 +289,12 @@ struct l_sockaddr_in {
 #define FD_SOCKET   5
 #define FD_PIPE     6
 #define FD_CONSOLE  7
+#define FD_DGRAM    8
 #define H_DIR       20
 #define H_FILE      21
 #define H_SOCKET    22
 #define H_PIPE      23
+#define H_DGRAM     24
 #define L_AT_FDCWD  (-100)
 
 static void set_fds(void)
@@ -278,6 +308,7 @@ static void set_fds(void)
     __kv_fds[FD_SOCKET] = kv_fd_entry(H_SOCKET, KV_FD_SOCKET, 0);
     __kv_fds[FD_PIPE] = kv_fd_entry(H_PIPE, KV_FD_PIPE, 0);
     __kv_fds[FD_CONSOLE] = kv_fd_entry(0, KV_FD_CONSOLE, 0);
+    __kv_fds[FD_DGRAM] = kv_fd_entry(H_DGRAM, KV_FD_SOCKET, KV_FDF_DATAGRAM);
 }
 
 /* A folder descriptor's path: absolute and normalised (the layer keeps
@@ -428,14 +459,88 @@ static void to_kernel(void)
     free(addr);
 }
 
+#define L_MSG_TRUNC 0x20
+
+/* recvfrom on a UDP descriptor: without MSG_TRUNC what was copied (never
+ * more than the buffer); with it the datagram's whole length; a stream
+ * descriptor refuses MSG_TRUNC. */
+static void datagram_receive(void)
+{
+    size_t size = fuzz_u16(&in) % 3000;
+    char *buffer = malloc(size ? size : 1);
+    long flags = (fuzz_u8(&in) & 1 ? L_MSG_TRUNC : 0) | (fuzz_u8(&in) & 1 ? 0x100 : 0);
+    struct l_sockaddr_in from;
+    unsigned alen = sizeof from;
+    datagram_copied = -1;
+    long r = __kv_recvfrom(FD_DGRAM, buffer, (long)size, flags, &from, &alen);
+    if (r >= 0) {
+        CHECK(datagram_copied >= 0 && (size_t)datagram_copied <= size);
+        CHECK(r == ((flags & L_MSG_TRUNC) ? (long)datagram_length : datagram_copied));
+        CHECK(alen == sizeof from);
+    }
+    if (flags & L_MSG_TRUNC)
+        CHECK(__kv_recvfrom(FD_SOCKET, buffer, (long)size, flags, NULL, NULL) == -KE_OPNOTSUPP);
+    free(buffer);
+}
+
+/* The layer's struct msghdr: socket.c's kv_msghdr (Linux's layout),
+ * declared in kovalen_impl.h only by name. */
+struct kv_iovec { void *base; unsigned long length; };
+struct kv_msghdr {
+    void *name;
+    unsigned namelen;
+    struct kv_iovec *iov;
+    int iovlen, pad1;
+    void *control;
+    unsigned controllen, pad2;
+    int flags;
+};
+
+/* recvmsg on a UDP descriptor into 1-4 pieces: MSG_TRUNC in msg_flags
+ * exactly when the datagram was cut; the pieces get the bytes copied and
+ * nothing past their lengths (ASan's redzones see that). */
+static void datagram_receive_msg(void)
+{
+    struct kv_iovec iov[4];
+    char *pieces[4];
+    int count = 1 + fuzz_u8(&in) % 4;
+    for (int i = 0; i < count; i++) {
+        size_t n = fuzz_u16(&in) % 1500;
+        pieces[i] = malloc(n ? n : 1);
+        iov[i] = (struct kv_iovec){ pieces[i], n };
+    }
+    struct l_sockaddr_in from;
+    struct kv_msghdr m = { .name = &from, .namelen = sizeof from, .iov = iov, .iovlen = count };
+    long flags = fuzz_u8(&in) & 1 ? L_MSG_TRUNC : 0;
+    datagram_copied = -1;
+    long r = __kv_recvmsg(FD_DGRAM, &m, flags);
+    if (r >= 0) {
+        CHECK(datagram_copied >= 0);
+        CHECK(r == ((flags & L_MSG_TRUNC) ? (long)datagram_length : datagram_copied));
+        CHECK(((m.flags & L_MSG_TRUNC) != 0) == datagram_cut);
+    }
+    for (int i = 0; i < count; i++)
+        free(pieces[i]);
+}
+
 static void from_kernel(void)
 {
     unsigned len = fuzz_u8(&in) % 40;
     uint8_t *addr = malloc(len ? len : 1);
     memset(addr, 0xee, len);
     unsigned alen = len;
-    uint8_t which = fuzz_u8(&in) % 3;
+    uint8_t which = fuzz_u8(&in) % 5;
     long r;
+    if (which == 3) {
+        free(addr);
+        datagram_receive();
+        return;
+    }
+    if (which == 4) {
+        free(addr);
+        datagram_receive_msg();
+        return;
+    }
     if (which == 0) {
         long flags = (long)fuzz_u8(&in) << 11;    /* SOCK_NONBLOCK 0x800, SOCK_CLOEXEC 0x80000 */
         r = __kv_accept4(FD_SOCKET, addr, &alen, flags);

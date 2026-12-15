@@ -1505,7 +1505,7 @@ _Static_assert(sizeof(struct hwinfo_energy) == 16 + 32 + 160 + 72 + 16 + 32 + 8 
 /* hwinfo_devpower_fn.status */
 #define HWINFO_DEVPOWER_READ        0u      /* the fields below were read          */
 #define HWINFO_DEVPOWER_SKIPPED     1u      /* not touched on purpose (`why`): the
-                                               discrete GPU powered off by dgpu=off */
+                                               discrete GPU powered off (default)  */
 #define HWINFO_DEVPOWER_GONE        2u      /* it read all ones: off or removed    */
 
 /* hwinfo_devpower_fn.pm_flags (the PM capability, PCI PM 1.2) */
@@ -1546,7 +1546,7 @@ struct hwinfo_devpower_fn {
 _Static_assert(sizeof(struct hwinfo_devpower_fn) == 68, "struct hwinfo_devpower_fn is ABI");
 
 /* hwinfo_device_power.flags */
-#define HWINFO_DEVPOWER_DGPU_OFF    (1u << 0)   /* booted with dgpu=off           */
+#define HWINFO_DEVPOWER_DGPU_OFF    (1u << 0)   /* dGPU powered off (default)     */
 
 struct hwinfo_device_power {
     struct hwinfo_header h;

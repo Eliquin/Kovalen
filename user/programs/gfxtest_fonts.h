@@ -48,6 +48,9 @@ static const struct font_golden font_golden[] = {
     { 2, 16, 0x7f22ac855aeb84d4ull, 0x658c68a021bf509bull },
     { 2, 20, 0x83afc0232e13e76bull, 0x2465036c03dfc1deull },
     { 2, 24, 0x2d40fdddbf784538ull, 0x30176e66b8d7db58ull },
+    /* Added in December 2026 (tools/make_font.py add): the lock screen's
+     * clock, Inter Display Regular, digits only. */
+    { 3, 120, 0x57f8ecb35e521764ull, 0x7b623f03ff8585faull },
 };
 #define FONT_GOLDEN_COUNT (sizeof font_golden / sizeof font_golden[0])
 #endif

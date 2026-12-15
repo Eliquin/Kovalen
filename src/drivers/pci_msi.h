@@ -165,6 +165,14 @@ uint64_t pci_msi_count(const struct pci_msi *m, unsigned index);
 /* For a driver's log line: "MSI-X, 2 vectors on CPU 1, 2, remapped". */
 void pci_msi_describe(const struct pci_msi *m, char *out, size_t size);
 
+/* When a device's interrupt did not come (a failed proof, a driver's own
+ * check): what the device's registers say, for one log line - the PCI
+ * command and status (bus master on? INTx pending instead?), the MSI
+ * capability as read back (enable, address, data, mask and pending bits)
+ * or MSI-X's control and first entry, the vector and its count. Reads
+ * configuration space only; safe while messages are on. */
+void pci_msi_explain(const struct pci_msi *m, char *out, size_t size);
+
 /* "MSI-X", "MSI" or "off", for log lines. */
 const char *pci_msi_mode_name(enum pci_msi_mode mode);
 

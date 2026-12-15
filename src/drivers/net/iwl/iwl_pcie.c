@@ -61,6 +61,7 @@ void iwl_forget_contexts(struct iwl *d)
 {
     d->mac_added = d->link_added = d->phy_added = d->sta_added = false;
     d->link_active = false;
+    d->tlc = d->ps_on = false;
     d->phy_channel = 0;
     d->scanning = false;
     d->missed_beacons = 0;

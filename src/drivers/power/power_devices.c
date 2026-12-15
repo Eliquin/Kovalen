@@ -7,14 +7,13 @@
  * states mean for the battery.
  *
  * WHAT IS NOT TOUCHED
- * With the boot option dgpu=off the discrete GPU (NVIDIA, the Legion's
+ * By default (unless `dgpu=on`) the discrete GPU (NVIDIA, the Legion's
  * RTX) is powered off through the firmware: its configuration space is
  * not read at all (a read could wake its link, or stall on a function
  * that is gone) - its row says so (HWINFO_DEVPOWER_SKIPPED). Every NVIDIA
  * function is left alone, the GPU's HD Audio function included: it shares
- * the GPU's power. THE HOOK: today this follows the boot option itself;
- * when the platform part of G6 adds its own "is the dGPU off" call (the
- * work behind dgpu=off), dgpu_left_alone() below asks that instead.
+ * the GPU's power. dgpu_left_alone() below asks dgpu.c
+ * (dgpu_off_requested) and pci.c (pci_powered_off).
  *
  * Everything read is hostile (a broken or absent device answers all ones
  * or loops its capability list): power_model.c's decoder bounds it.
@@ -71,7 +70,7 @@ void power_devices_read(struct hwinfo_device_power *out)
             f->status = HWINFO_DEVPOWER_SKIPPED;
             f->d_state = 0xFF;
             f->pcie_type = 0xFF;
-            strlcpy(f->why, "dgpu=off: powered off, not read", sizeof f->why);
+            strlcpy(f->why, "dGPU off: powered off, not read", sizeof f->why);
             continue;
         }
         power_decode_function(cfg_read, (void *)d, f);

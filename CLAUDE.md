@@ -7,7 +7,10 @@ the owner and where the project stands. The project's own record is
 
 ## The project
 
-Kovalen is an x86-64 operating system written from scratch: its own kernel,
+Kovalen is not a learning project any more (owner, 15 December 2026): it
+is meant to become a full operating system for the future, built for a
+partnership between people and AI. It is an x86-64 operating system
+written from scratch: its own kernel,
 services (initk, securityk, sessionk, netk, accountk, diskk), desktop and
 apps, Secure Boot signed release sticks. The target machine is the owner's
 **Lenovo Legion 5 15IMH6** (Secure Boot on). Apps built outside this repo
@@ -58,6 +61,17 @@ done"). In practice:
 - **Review before merging.** For larger work, review the diff for
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
+
+## The standard for all work: a home for people and AI
+
+Kovalen is meant as a partnership between people and AI (the name comes
+from the covalent bond). The owner made docs/AI.md section 3.1 the
+standard for every change, not only AI work: honest machine-readable
+state, clear refusals that say which rule decided, stable documented
+contracts, narrow explicit permissions, undo and recovery, and the person
+always able to see, limit, pause and stop what an agent does. When a
+folder is reviewed (G1-G12) or a feature is planned, include what it
+needs for this, and say so in the plan.
 
 ## What to read, and the knowledge this project needs
 
@@ -210,7 +224,16 @@ In short:
   (a container restart loses them; without exfat-fuse the test disk's
   exFAT is silently empty). Open from G6: K389-K400. The Legion checks
   in PLAN.md's G6 entry (Wi-Fi MSI, APST, `dgpu=off`, `power report`)
-  are open. Next: G7 (`src/net`). The K355/K356 and G5 speed-ups still
+  are open. G7 (`src/net`: TCP and sockets; IPv4, ARP, DNS and the
+  firewall file; Wi-Fi and netk; the net thread's sleep and the AI
+  parts) is on `Development` too, with the login screen redesign (one
+  field, the lock screen's style), the lock clock font and the NVIDIA
+  GPU off by default: full `make test` 1160/1160, IOMMU 537/537, no-AML
+  223/223, every end-to-end test and all 36 fuzzers; run once, the owner
+  waived the second run. Open from G7: K401-K410. Next: G7b, the
+  firewall (profiles, rules per program, outgoing rules per app, scan
+  and flood protection, block rules, timed rules and counters, plus the
+  AI parts; "ask" approvals and the Settings page wait for the toolkit). The K355/K356 and G5 speed-ups still
   need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.

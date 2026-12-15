@@ -158,8 +158,13 @@ def eapol_seeds():
 
 
 def ccmp_seeds():
+    # fuzz_ccmp.c's three choice bytes: the header length (20 + n % 14:
+    # 4 = 24, 6 = 26), the output's capacity (n * 16: 0x80 = 2048), the
+    # key id (and bit 3: a packet number at the 48-bit end); then the frame.
     frame = bytes([0x88, 0x41]) + bytes(22) + bytes([0, 0]) + bytes([1, 0, 0, 0x20, 0, 0, 0, 0]) + bytes(40)
-    return {"qos-data": b"\x02" + frame, "data": b"\x00" + frame[:24] + frame[26:]}
+    return {"qos-data": b"\x06\x80\x00" + frame,
+            "data": b"\x04\x80\x01" + frame[:24] + frame[26:],
+            "small-output": b"\x06\x01\x0b" + frame}
 
 
 def netsvc_seeds():
@@ -203,7 +208,12 @@ def appconf_seeds():
     return {"good": good.encode(),
             "least": b"name=a\nversion=1\nprogram=bin/a\n",
             "slip": b"name = a\nversion = 1\nprogram = ../../bin/sh\n",
-            "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n"}
+            "twice": b"name = a\nname = b\nversion = 1\nprogram = a\n",
+            # The network line (G7): the kernel reads it on its own too.
+            "net-yes": b"name = a\nversion = 1\nprogram = a\nnetwork = yes\n",
+            "net-no": b'name = a\nversion = 1\nprogram = a\nnetwork = "no"\n',
+            "net-bad": b"name = a\nversion = 1\nprogram = a\nnetwork = maybe\n",
+            "net-twice": b"name = a\nnetwork = no\nversion = 1\nprogram = a\nnetwork = yes\n"}
 
 
 def musl_seeds():
@@ -218,6 +228,12 @@ def musl_seeds():
             "dirent": s(2, b"\x01/\x10\x00\x05\x01" + b"\x00\x03abc\x01" * 5),
             "bind": s(3, b"\x10\x02\x00\x00\x50\x0a\x00\x02\x0f" + bytes(8) + b"\x00"),
             "recvfrom": s(4, b"\x10\x02\x01\x00\x01\x00\x00\x10\x00\x0a\x00\x02\x02\x00\x35"),
+            # (G7) a UDP descriptor: recvfrom with MSG_TRUNC, a cut datagram;
+            # recvmsg into three pieces.
+            "recv-datagram": s(4, b"\x10\x03\x40\x00\x01\x00\x00\x20\x00\x0a\x00\x02\x02"
+                                  b"\x00\x35\x01\x00\x02"),
+            "recvmsg-datagram": s(4, b"\x10\x04\x02\x10\x00\x08\x00\x20\x00\x01\x00\x00\x30"
+                                     b"\x00\x0a\x00\x02\x02\x00\x35\x01\x00\x04"),
             "signal": s(5, b"\x0a\x00\x00\x00\x00\x00" + bytes(200)),
             "wait": s(6, b"\x01\x00\x00\x00\x01\x00\x05"),
             "statfs": s(7, b"\x00\x01\x01\x00\x02/a\x00" + b"fat32" + bytes(100))}

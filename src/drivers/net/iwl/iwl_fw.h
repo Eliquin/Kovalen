@@ -61,6 +61,7 @@
 /* Capability bits Kovalen looks at (Linux's numbering). */
 #define IWL_CAPA_LAR_SUPPORT    1
 #define IWL_CAPA_UMAC_SCAN      2
+#define IWL_CAPA_TLC_OFFLOAD    43      /* the firmware does rate scaling   */
 #define IWL_CAPA_ULTRA_HB       48      /* 6 GHz channel lists              */
 #define IWL_CAPA_LAR_MULTI_MCC  29
 #define IWL_CAPA_MCC_11AX       89      /* MCC_UPDATE answers in version 4  */
