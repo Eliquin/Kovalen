@@ -92,8 +92,32 @@ fail:
 
 /* ------------------------------------------------------------ stream -- */
 
+/* Where a stalled connection stands: both ends' sequence numbers,
+ * windows, buffers and timers, and the loopback's drops - so a failure
+ * says why, not only that it waited too long. */
+static void describe_stall(struct kbench_context *kb, const char *what, struct pair *p,
+                           int err)
+{
+    struct ip_stats ip;
+    ip_get_stats(&ip);
+    uint64_t now = tcp_now();
+    const struct tcp_conn *a = &p->client->tcp, *b = &p->server->tcp;
+    kbench_fail(kb, "%s: %d; client: state %u una %u nxt %u max %u wnd %u cwnd %u sbuf %u "
+                "rexmt %ld persist %ld backoff %u/%u; server: rcv_nxt %u adv %u rbuf %u/%u "
+                "delack %ld; loopback dropped %lu",
+                what, err, a->state, a->snd_una - a->iss, a->snd_nxt - a->iss,
+                a->snd_max - a->iss, a->snd_wnd, a->cwnd, a->sbuf_len,
+                a->t_rexmt ? (long)(a->t_rexmt - now) : -1L,
+                a->t_persist ? (long)(a->t_persist - now) : -1L, a->backoff,
+                a->persist_backoff, b->rcv_nxt - b->irs, b->rcv_adv - b->irs, b->rbuf_len,
+                b->rbuf_size, b->t_delack ? (long)(b->t_delack - now) : -1L,
+                ip.loopback_dropped);
+}
+
 /* `bytes` from client to server; the client sends without waiting, the
- * server waits for what comes (so both directions of the pipe run). */
+ * server waits for what comes (so both directions of the pipe run) -
+ * unless the server has read everything sent, when the client waits for
+ * room instead (else both would wait for each other). */
 static int stream(struct pair *p, uint8_t *buffer, size_t bytes)
 {
     size_t sent = 0, received = 0;
@@ -102,6 +126,14 @@ static int stream(struct pair *p, uint8_t *buffer, size_t bytes)
         if (sent < bytes) {
             size_t n = bytes - sent < STREAM_CALL ? bytes - sent : STREAM_CALL;
             long r = sock_send(p->client, buffer, n);
+            if (r == -EAGAIN && sent == received) {
+                /* The buffer is full of bytes the server has already
+                 * read, their ACKs not yet taken in: nothing will come
+                 * for the server to wait for, so wait for room here. */
+                sock_setopt(p->client, SOCKET_OPT_NONBLOCK, 0);
+                r = sock_send(p->client, buffer, n);
+                sock_setopt(p->client, SOCKET_OPT_NONBLOCK, 1);
+            }
             if (r > 0)
                 sent += (size_t)r;
             else if (r != -EAGAIN)
@@ -132,7 +164,7 @@ static void bench_stream(struct kbench_context *kb)
     }
     memset(buffer, 0x5A, STREAM_CALL);
     if ((err = stream(&p, buffer, 1u << 20)) < 0) {        /* warm up: cwnd, caches */
-        kbench_fail(kb, "stream: warming up: %d", err);
+        describe_stall(kb, "stream: warming up", &p, err);
         goto out;
     }
     struct tcp_stats before, after;
@@ -143,7 +175,7 @@ static void bench_stream(struct kbench_context *kb)
         err = stream(&p, buffer, (size_t)STREAM_MIB << 20);
         uint64_t took = kbench_now_ns() - start;
         if (err < 0) {
-            kbench_fail(kb, "stream: %d", err);
+            describe_stall(kb, "stream", &p, err);
             goto out;
         }
         ps[s] = took * 1000 / STREAM_MIB;
