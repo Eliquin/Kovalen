@@ -395,3 +395,16 @@ int volume_holding(const struct volume *list, int count, const char *path)
             return i;
     return -1;
 }
+
+/* The drive a partition device is on: "usb1p2" -> "usb1"; a device with
+ * no partition suffix is its own drive. */
+void volume_drive_of(const char *device, char *out, size_t size)
+{
+    strlcpy(out, device, size);
+    size_t n = strlen(out);
+    size_t k = n;
+    while (k > 0 && out[k - 1] >= '0' && out[k - 1] <= '9')
+        k--;
+    if (k < n && k >= 2 && out[k - 1] == 'p' && out[k - 2] >= '0' && out[k - 2] <= '9')
+        out[k - 1] = '\0';
+}

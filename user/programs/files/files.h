@@ -275,6 +275,10 @@ struct volume {
 };
 #define MAX_VOLUMES 12
 
+/* The drive a partition device is on: "usb1p2" -> "usb1", "nvme0p3" ->
+ * "nvme0"; a device with no partition suffix ("usb1") is its own drive. */
+void volume_drive_of(const char *device, char *out, size_t size);
+
 /* What kind of drive a volume is on (from its file system and disk). */
 enum volume_kind volume_kind_of(const struct fs_info *fs);
 /* "Local disk", "USB drive", "NVMe drive", "Memory", "System volume". */
