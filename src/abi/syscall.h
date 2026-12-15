@@ -302,6 +302,12 @@ enum syscall_number {
 #define LOGIN_FLAG_RECOVERY_KEY 8u      /* root's password is still the
                                          * encrypted homes' recovery key (a
                                          * login used it): change it      */
+#define LOGIN_FLAG_ACCOUNTS_DAMAGED 16u /* the accounts file is damaged (kept
+                                         * aside): nobody can log in; root
+                                         * gets back in with the recovery key
+                                         * or at the rescue console (G8)    */
+#define LOGIN_FLAG_ACCOUNTS_UNREADABLE 32u /* the accounts file can't be read:
+                                         * the same, until it can be       */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */

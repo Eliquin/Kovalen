@@ -290,6 +290,19 @@ static void draw_field(struct gfx_surface *s, bool can_go)
     gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, TEXT);
 }
 
+#define ACCOUNTS_LOCKED (LOGIN_FLAG_ACCOUNTS_DAMAGED | LOGIN_FLAG_ACCOUNTS_UNREADABLE)
+
+/* Why nobody can log in while the accounts file is damaged or unreadable
+ * (the kernel's LOGIN_INFO says which; proc/accounts.h, FAIL CLOSED). */
+static const char *accounts_locked_text(void)
+{
+    return info.flags & LOGIN_FLAG_ACCOUNTS_DAMAGED
+        ? "The accounts file is damaged: recover with the recovery key (log in as root "
+          "with it) or the rescue console."
+        : "The accounts file can't be read: recover with the recovery key (log in as root "
+          "with it) or the rescue console.";
+}
+
 /* The line under the field: a message, a wait, a first-boot hint, or
  * what Enter and Esc do here. */
 static void draw_hint(struct gfx_surface *s)
@@ -313,6 +326,11 @@ static void draw_hint(struct gfx_surface *s)
             snprintf(line, sizeof line, "Too many tries. Try again in %lu s.",
                      (unsigned long)left);
         text = line;
+        alarm = true;
+    } else if (text[0] == '\0' && step != STEP_NEW && (info.flags & ACCOUNTS_LOCKED)) {
+        /* FAIL CLOSED (G8): before any other hint - it is why every
+         * password is refused. */
+        text = accounts_locked_text();
         alarm = true;
     } else if (text[0] == '\0' && step == STEP_NAME && (info.flags & LOGIN_FLAG_MUST_CHANGE)) {
         text = "First time? Log in as root with the password toor; you will choose a new one.";
@@ -481,7 +499,11 @@ static void try_login(void)
     if (err == 0)
         done("Welcome!");
     learn_wait();
-    if (err == -EACCES || err == -EAGAIN) {
+    login_info(&info);                  /* (the accounts may have locked meanwhile) */
+    if (err == -EACCES && (info.flags & ACCOUNTS_LOCKED)) {
+        say(accounts_locked_text(), true);
+        shake_start = uptime_ms();
+    } else if (err == -EACCES || err == -EAGAIN) {
         say(CANNOT_LOG_IN, true);
         shake_start = uptime_ms();
     }

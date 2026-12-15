@@ -165,6 +165,7 @@ Every program that saves a file now goes through this path:
 | The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
+| The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there, and becomes `NAME` when it is not (the only copy: an older build's save cut between its two steps, or a first save cut before its rename - then it may be short, and the file's reader judges it: the accounts FAIL CLOSED, PLAN.md G8) |
 | The firewall's rules (`net/firewall_conf.c`) | `vfs_save_atomic` (0600) |
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
@@ -201,6 +202,16 @@ old file or the whole new one.
   its shape shows) also turns "strict" on, so that no app is let out by
   the loss of its outgoing rules. A damaged block rule can't be given
   back: the record says the file was damaged (`NET_FW_FORCED`).
+- `src/security/store_test.c` (G8) does the same for the kernel's own
+  store write (`security_store_write_survives_power_cuts_{fat32,exfat,ext4}`):
+  a cut after every write request, dropped and failing, over an old file
+  and as the first save; after each, the volume's repair and the attach's
+  tidy, the file is the old one or the new one - or, for a first save,
+  none, or a prefix of the new bytes (a `NAME.new` cut before its rename,
+  made `NAME`). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
+  (`src/proc/accounts_store_test.c`) cuts an account change after every
+  write and checks the real accountk afterwards: the accounts are never
+  locked, and the change is there whole or not at all.
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

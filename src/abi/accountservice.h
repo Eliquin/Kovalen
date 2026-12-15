@@ -32,8 +32,10 @@
  *   ACCOUNT_SVC_STORE_READ (void *out, size)
  *       The accounts file's bytes (or, after a crash between the two
  *       steps of a save, accounts.new's): the size, -ENOENT without a
- *       file, -ENODEV without a system disk (accounts in memory only),
- *       -EFBIG if it doesn't fit in `size`.
+ *       file, -ESTALE without one but with a damaged one kept aside
+ *       (STORE_SET_ASIDE: the accounts are still damaged - not a new
+ *       disk), -ENODEV without a system disk (accounts in memory only),
+ *       -EFBIG if it doesn't fit in `size`, or the disk's error.
  *   ACCOUNT_SVC_STORE_REPLACE (const void *data, size)
  *       Write the whole file (through the security service, as every
  *       store file). -ENODEV without a system disk.
@@ -48,6 +50,10 @@
  *   ACCOUNT_SVC_RECALL (void *out, size)
  *       What was last kept: its size, 0 if nothing, -EFBIG if it doesn't
  *       fit in `size`.
+ *   ACCOUNT_SVC_STORE_SET_ASIDE ()
+ *       The accounts file is damaged: the kernel renames it to
+ *       accounts.damaged-N in the store (never written over; G8 FAIL
+ *       CLOSED). N (1..16), or an error (then it stays where it is).
  */
 #ifndef ABI_ACCOUNTSERVICE_H
 #define ABI_ACCOUNTSERVICE_H
@@ -66,8 +72,9 @@
                                              * next account service this boot */
 #define ACCOUNT_SVC_RECALL          40u     /* (buffer, size): what the last one
                                              * kept; returns its size (0: none) */
+#define ACCOUNT_SVC_STORE_SET_ASIDE 41u     /* (): accounts -> accounts.damaged-N */
 #define ACCOUNT_SVC_FIRST           ACCOUNT_SVC_ATTACH
-#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_RECALL
+#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_STORE_SET_ASIDE
 #define ACCOUNT_SVC_KEEP_MAX        16384   /* KEEP's most bytes                */
 
 #define ACCOUNT_SVC_SECRET_MAX      136     /* a password (128) and its '\0' */
@@ -104,9 +111,18 @@ struct account_svc_boot {
 #define ACCOUNT_REQ_CREATE      5u      /* name, secret                         */
 #define ACCOUNT_REQ_DELETE      6u      /* name                                 */
 #define ACCOUNT_REQ_RELOAD      7u      /* the store came or went: read it again */
+#define ACCOUNT_REQ_RECOVER     8u      /* name "root", secret (new): the accounts
+                                         * file is damaged or can't be read, and
+                                         * the kernel has established who asks
+                                         * (flags: how). Only then: -EALREADY
+                                         * when the accounts are whole */
 
 /* account_svc_request.flags */
 #define ACCOUNT_REQ_STORE       (1u << 0)   /* RELOAD: a system disk keeps them now */
+#define ACCOUNT_REQ_BY_RECOVERY_KEY (1u << 1) /* RECOVER: the encrypted homes'
+                                               * recovery key was given          */
+#define ACCOUNT_REQ_BY_RESCUE   (1u << 2)   /* RECOVER: at the rescue console, on
+                                             * a computer without encrypted homes */
 
 struct account_svc_request {
     uint64_t id;
@@ -136,6 +152,12 @@ struct account_svc_answer {
                                                      * the next login           */
 #define ACCOUNT_ENTRY_SERVICE           (1u << 2)   /* a service account: no
                                                      * password, no login       */
+/* Root only, and never with the two password flags: the accounts file is
+ * damaged (kept aside) or can't be read, so accountk holds root alone,
+ * LOCKED - no password opens it - until a recovery (ACCOUNT_REQ_RECOVER;
+ * G8, FAIL CLOSED). */
+#define ACCOUNT_ENTRY_STORE_DAMAGED     (1u << 3)
+#define ACCOUNT_ENTRY_STORE_UNREADABLE  (1u << 4)
 
 struct account_svc_entry {
     char     name[ACCOUNT_NAME_MAX];

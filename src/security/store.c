@@ -196,34 +196,17 @@ int security_store_guard(struct filesystem *fs, const char *relative)
 
 /* ---------------------------------------------------- the kernel writes -- */
 
-/* writer_mutex held, as root: `data` to `path` whole and atomically. */
+/* writer_mutex held, as root: `data` to `path` whole and atomically
+ * (G8): path.new written and synced, then put in path's place in one
+ * step (vfs_save_atomic, docs/SAFE_SAVING.md). A power cut at any moment
+ * leaves the whole old file or the whole new one; what it may leave
+ * besides is path.new, which store_tidy_locked deals with at the next
+ * attach. (Until G8 the old file was deleted first and path.new renamed
+ * after, unsynced: a cut between left no file, a cut after the rename
+ * could leave a short one.) Returns once the file is on the disk. */
 static int write_atomic_locked(const char *path, const void *data, size_t size)
 {
-    char temporary[FILE_PATH_MAX];
-    if ((size_t)ksnprintf(temporary, sizeof temporary, "%s.new", path) >= sizeof temporary)
-        return -ENAMETOOLONG;
-    struct vfs_file *file;
-    int err = vfs_open(temporary, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
-    if (err < 0)
-        return err;
-    long n = vfs_write(file, data, size);
-    vfs_close(file);
-    err = n < 0 ? (int)n : (size_t)n != size ? -ENOSPC : 0;
-    if (err == 0) {
-        /* FAT can't rename over a file: remove the old one first. A crash
-         * right here leaves "NAME.new", which readers take instead. */
-        int gone = vfs_unlink(path);
-        if (gone < 0 && gone != -ENOENT)
-            err = gone;
-    }
-    if (err == 0)
-        err = vfs_rename(temporary, path);
-    if (err < 0)
-        vfs_unlink(temporary);
-    /* Only now is it saved - or not: a disk that lost the writes makes
-     * the change fail, rather than one that is gone at the next boot. */
-    int synced = vfs_sync_path(path);
-    return err < 0 ? err : synced;
+    return vfs_save_atomic(path, data, size, 0);
 }
 
 /* writer_mutex held, as root: add `data` to the end of `path`, after
@@ -248,18 +231,39 @@ static int append_locked(const char *path, const void *data, size_t size)
     return n < 0 ? (int)n : (size_t)n != size ? -ENOSPC : synced;
 }
 
-/* Do one store write as the kernel itself. */
-static int kernel_write(uint32_t kind, const char *path, const void *data, size_t size)
+/* Run fn(arg) as the kernel writing the store itself: one at a time
+ * (writer_mutex), as root, and let through by the guard. */
+static int as_writer(int (*fn)(void *arg), void *arg)
 {
     mutex_lock(&writer_mutex);
     __atomic_store_n(&kernel_writer, thread_current(), __ATOMIC_RELEASE);
     struct cred saved = cred_begin_system_work();
-    int err = kind == SECURITY_REQUEST_APPEND ? append_locked(path, data, size)
-                                              : write_atomic_locked(path, data, size);
+    int err = fn(arg);
     cred_end_system_work(saved);
     __atomic_store_n(&kernel_writer, NULL, __ATOMIC_RELEASE);
     mutex_unlock(&writer_mutex);
     return err;
+}
+
+struct write_order {
+    uint32_t kind;
+    const char *path;
+    const void *data;
+    size_t size;
+};
+
+static int write_now(void *arg)
+{
+    const struct write_order *w = arg;
+    return w->kind == SECURITY_REQUEST_APPEND ? append_locked(w->path, w->data, w->size)
+                                              : write_atomic_locked(w->path, w->data, w->size);
+}
+
+/* Do one store write as the kernel itself. */
+static int kernel_write(uint32_t kind, const char *path, const void *data, size_t size)
+{
+    struct write_order w = { kind, path, data, size };
+    return as_writer(write_now, &w);
 }
 
 /* The kernel's own write of a store file by name (service.c's fallback
@@ -301,6 +305,34 @@ int security_store_replace(const char *name, const void *data, size_t size)
     return err;
 }
 
+/* For tests (security_store_test_fail_reads): the next `count` reads of
+ * `name` fail with `err` - a disk that can't be read, without one. */
+static struct spinlock fault_lock = SPINLOCK_INIT("security store faults");
+static char     fault_name[64];
+static int      fault_err;
+static uint32_t fault_count;
+
+void security_store_test_fail_reads(const char *name, int err, uint32_t count)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    strlcpy(fault_name, name != NULL ? name : "", sizeof fault_name);
+    fault_err = err;
+    fault_count = name != NULL && err < 0 ? count : 0;
+    spin_unlock_irqrestore(&fault_lock, flags);
+}
+
+static int injected_fault(const char *name)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    int err = 0;
+    if (fault_count > 0 && strcmp(fault_name, name) == 0) {
+        fault_count--;
+        err = fault_err;
+    }
+    spin_unlock_irqrestore(&fault_lock, flags);
+    return err;
+}
+
 int security_store_read(const char *name, size_t max, void **data_out, size_t *size_out)
 {
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
@@ -308,16 +340,211 @@ int security_store_read(const char *name, size_t max, void **data_out, size_t *s
         return -ENOENT;
     if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
         return -ENAMETOOLONG;
+    int fault = injected_fault(name);
+    if (fault < 0)
+        return fault;
     struct cred saved = cred_begin_system_work();
     int err = vfs_read_whole(path, max, data_out, size_out);
     if (err == -ENOENT) {
-        /* A crash between writing NAME.new and renaming it: take that. */
+        /* NAME.new without NAME: what an older build's save could leave
+         * (it deleted NAME before the rename), or the first save of a
+         * file cut before its rename. store_tidy_locked makes it NAME at
+         * the attach; on a volume that took no writes then, it is read
+         * here as it is. */
         char temporary[FILE_PATH_MAX];
         if ((size_t)ksnprintf(temporary, sizeof temporary, "%s.new", path) < sizeof temporary)
             err = vfs_read_whole(temporary, max, data_out, size_out);
     }
     cred_end_system_work(saved);
     return err;
+}
+
+/* ------------------------------------------- files kept aside (G8) -- */
+
+/* `path` + ".damaged-N" (FILE_PATH_MAX): false if it doesn't fit. */
+static bool aside_name(char *out, const char *path, unsigned n)
+{
+    return (size_t)ksnprintf(out, FILE_PATH_MAX, "%s.damaged-%u", path, n) < FILE_PATH_MAX;
+}
+
+static bool exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+struct aside_order {
+    const char *path;
+    unsigned number;
+};
+
+static int set_aside_now(void *arg)
+{
+    struct aside_order *o = arg;
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    strlcpy(from, o->path, sizeof from);
+    if (!exists(from)) {
+        /* Only NAME.new: that is what the readers took. */
+        if ((size_t)ksnprintf(from, sizeof from, "%s.new", o->path) >= sizeof from ||
+            !exists(from))
+            return -ENOENT;
+    }
+    for (unsigned n = 1; n <= SECURITY_STORE_ASIDE_MAX; n++) {
+        if (!aside_name(to, o->path, n))
+            return -ENAMETOOLONG;
+        if (exists(to))
+            continue;
+        int err = vfs_rename(from, to);
+        if (err == 0)
+            err = vfs_sync_path(to);
+        if (err == 0)
+            o->number = n;
+        return err;
+    }
+    return -ENOSPC;                     /* every place taken: left where it is */
+}
+
+int security_store_set_aside(const char *name, unsigned *number_out)
+{
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return -ENOENT;
+    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+        return -ENAMETOOLONG;
+    struct aside_order o = { path, 0 };
+    int err = as_writer(set_aside_now, &o);
+    if (err == 0) {
+        if (number_out != NULL)
+            *number_out = o.number;
+        klog_warn("Security: %s kept aside as %s.damaged-%u", path, name, o.number);
+    } else {
+        klog_fail("Security: can't keep %s aside (%s): it stays where it is, untouched",
+                  path, error_name(err));
+    }
+    return err;
+}
+
+bool security_store_has_aside(const char *name)
+{
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX], aside[FILE_PATH_MAX];
+    if (!security_store_path(folder) ||
+        (size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+        return false;
+    struct cred saved = cred_begin_system_work();
+    bool found = false;
+    for (unsigned n = 1; n <= SECURITY_STORE_ASIDE_MAX && !found; n++)
+        found = aside_name(aside, path, n) && exists(aside);
+    cred_end_system_work(saved);
+    return found;
+}
+
+/* -------------------------------------- what a power cut left (G8) -- */
+
+/*
+ * At every attach: NAME.new files a save left behind (docs/SAFE_SAVING.md
+ * section 1: a temporary file is the only thing a cut may leave).
+ *   NAME there too: the save never reached its replace, and NAME is
+ *     whole (old or new): NAME.new is deleted.
+ *   NAME missing: NAME.new is all there is - what an older build's save
+ *     left between deleting NAME and the rename (then it is whole), or a
+ *     first save cut before its rename (then it may be short). It becomes
+ *     NAME, and the file's reader judges it as any file: a short one is
+ *     damaged, and each reader's rule for damage applies (the accounts:
+ *     kept aside, nobody in; the policy and the apps list: refused whole).
+ *     Deleting it instead would throw away the only copy of what may be
+ *     a whole file.
+ * On a volume that takes no writes nothing here succeeds, and nothing
+ * needs to: the readers still take NAME.new when NAME is missing.
+ */
+#define TIDY_MAX 32
+
+struct tidy_order {
+    const char *folder;
+    unsigned promoted, removed, failed;
+};
+
+static bool ends_with_new(const char *name, size_t *base_length)
+{
+    size_t n = strlen(name);
+    if (n <= 4 || strcmp(name + n - 4, ".new") != 0)
+        return false;
+    *base_length = n - 4;
+    return true;
+}
+
+static int tidy_now(void *arg)
+{
+    struct tidy_order *o = arg;
+    struct vfs_file *dir;
+    int err = vfs_open(o->folder, FILE_READ | FILE_DIRECTORY, &dir);
+    if (err < 0)
+        return err;
+    /* The names first, then the changes: never while listing. */
+    static char names[TIDY_MAX][FILE_NAME_MAX + 1];
+    size_t count = 0;
+    struct file_entry e;
+    while (count < TIDY_MAX && vfs_readdir(dir, &e) == 1) {
+        size_t base = 0;
+        if (e.type == FILE_TYPE_FILE && ends_with_new(e.name, &base))
+            strlcpy(names[count++], e.name, sizeof names[0]);
+    }
+    vfs_close(dir);
+    for (size_t i = 0; i < count; i++) {
+        char fresh[FILE_PATH_MAX], target[FILE_PATH_MAX];
+        size_t base = 0;
+        if (!ends_with_new(names[i], &base))
+            continue;                   /* (listed only if it does) */
+        if ((size_t)ksnprintf(fresh, sizeof fresh, "%s/%s", o->folder, names[i]) >=
+                sizeof fresh ||
+            (size_t)ksnprintf(target, sizeof target, "%s/%.*s", o->folder, (int)base,
+                              names[i]) >= sizeof target) {
+            o->failed++;
+            continue;
+        }
+        if (exists(target)) {
+            if (vfs_unlink(fresh) == 0)
+                o->removed++;
+            else
+                o->failed++;
+        } else if (vfs_rename(fresh, target) == 0) {
+            o->promoted++;
+            klog_warn("Security: %s was missing; %s (left by a save a power cut or crash "
+                      "stopped) takes its place", target, names[i]);
+        } else {
+            o->failed++;
+        }
+    }
+    memset(names, 0, sizeof names);
+    return o->promoted + o->removed > 0 ? vfs_sync_path(o->folder) : 0;
+}
+
+static void store_tidy(void)
+{
+    char folder[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return;
+    struct tidy_order o = { folder, 0, 0, 0 };
+    int err = as_writer(tidy_now, &o);
+    if (o.removed > 0)
+        klog_info("Security: removed %u unfinished save(s) from %s", o.removed, folder);
+    if (err < 0 || o.failed > 0)
+        klog_warn("Security: can't tidy what a power cut left in %s (%s, %u not done): the "
+                  "readers take it as it is", folder, error_name(err < 0 ? err : -EIO),
+                  o.failed);
+}
+
+int security_store_test_tidy(const char *folder, unsigned *promoted, unsigned *removed)
+{
+    struct tidy_order o = { folder, 0, 0, 0 };
+    int err = as_writer(tidy_now, &o);
+    *promoted = o.promoted;
+    *removed = o.removed;
+    return err < 0 ? err : o.failed > 0 ? -EIO : 0;
+}
+
+int security_store_test_write(const char *path, const void *data, size_t size)
+{
+    return kernel_write(SECURITY_REQUEST_REPLACE, path, data, size);
 }
 
 /* ------------------------------------------------ attach and detach -- */
@@ -354,6 +581,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
             klog_fail("Security: can't mark %s/%s as the security store (%s): it is not "
                       "protected from root's programs", mount, folder, error_name(err));
     }
+    store_tidy();
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
     apps_load_store();                  /* the installed apps (apps.c) */

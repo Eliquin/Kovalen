@@ -15,8 +15,11 @@
  *           twice;
  *         - format then parse gives back exactly the same accounts, and
  *           formatting again gives the same bytes;
- *         - read through accountk's reload, a refused file changes
- *           nothing: root's built-in password still works.
+ *         - accounts_salvage keeps only lines that keep every rule,
+ *           never root's, never a name or number twice;
+ *         - read through accountk's start, a refused file FAILS CLOSED
+ *           (G8): it is kept aside, root is locked (not even the built-in
+ *           password opens it) and listed as such, nothing is written.
  *   odd   a request as the kernel would copy it in (any bytes): accountk
  *         answers, never with an identity for a wrong password.
  */
@@ -37,6 +40,8 @@ static struct account_svc_entry published[ACCOUNT_SVC_DIRECTORY_MAX];
 static size_t published_count;
 static uint64_t fake_now = 1000000;
 
+static int f_asides, f_writes;
+
 static int64_t f_store_read(void *out, size_t size)
 {
     if (store_data == NULL)
@@ -51,7 +56,20 @@ static int f_store_replace(const void *data, size_t size)
 {
     (void)data;
     (void)size;
+    f_writes++;
     return 0;
+}
+
+static int f_store_set_aside(void)
+{
+    if (store_data == NULL)
+        return -ENOENT;
+    return ++f_asides;
+}
+
+static void f_pause_ms(uint64_t ms)
+{
+    fake_now += ms;
 }
 
 static int f_publish(const struct account_svc_entry *list, size_t count)
@@ -100,7 +118,8 @@ static int64_t f_recall(void *out, size_t size)
 }
 
 static const struct accountk_io fuzz_io = {
-    .store_read = f_store_read, .store_replace = f_store_replace, .publish = f_publish,
+    .store_read = f_store_read, .store_replace = f_store_replace,
+    .store_set_aside = f_store_set_aside, .pause_ms = f_pause_ms, .publish = f_publish,
     .event = f_event, .random = f_random, .now_ms = f_now_ms,
     .keep = f_keep, .recall = f_recall,
 };
@@ -168,18 +187,41 @@ static void fuzz_file(const uint8_t *data, size_t size)
         CHECK(n2 == n && memcmp(text, text2, n) == 0);
     }
 
-    /* Through a start of accountk: a refused file leaves root alone with
-     * its built-in password (the accounts in memory). */
+    /* Its whole lines, as a recovery would keep them. */
+    size_t kept = accounts_salvage((const char *)data, size, list);
+    CHECK(kept <= ACCOUNT_LIST_MAX);
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
+        CHECK(list[i].used == (i < kept));
+        if (i >= kept)
+            continue;
+        CHECK(list[i].uid != 0 && accounts_name_valid(list[i].name));
+        CHECK(list[i].uid >= ACCOUNT_SVC_PEOPLE_FIRST && list[i].uid <= ACCOUNT_SVC_PEOPLE_LAST);
+        CHECK(list[i].gid == list[i].uid && !list[i].default_password);
+        for (size_t k = 0; k < i; k++)
+            CHECK(list[k].uid != list[i].uid && strcmp(list[k].name, list[i].name) != 0);
+    }
+
+    /* Through a start of accountk: a refused file fails closed. */
     store_data = data;
     store_size = size;
     published_count = 0;
     f_kept_len = 0;                     /* each input: a new boot */
+    f_asides = f_writes = 0;
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK(published_count >= 1);
-    if (err != 0 || size > ACCOUNT_SVC_FILE_MAX)
-        CHECK(check_root_password("toor") == 0);
-    CHECK(check_root_password("not the password, surely") != 0 ||
-          (err == 0 && size <= ACCOUNT_SVC_FILE_MAX));
+    bool refused = err != 0 || size > ACCOUNT_SVC_FILE_MAX;
+    if (refused) {
+        CHECK(f_asides == 1 && f_writes == 0);
+        CHECK(check_root_password("toor") == -EACCES);
+        CHECK(strcmp(published[0].name, "root") == 0 &&
+              published[0].flags == ACCOUNT_ENTRY_STORE_DAMAGED);
+        for (size_t i = 0; i < published_count; i++)
+            CHECK(strcmp(published[i].name, "root") == 0 ||
+                  (published[i].flags & ACCOUNT_ENTRY_SERVICE));
+    } else {
+        CHECK(f_asides == 0);
+    }
+    CHECK(check_root_password("not the password, surely") != 0 || !refused);
     store_data = NULL;
 }
 

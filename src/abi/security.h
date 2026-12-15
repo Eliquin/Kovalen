@@ -27,7 +27,9 @@
  *   SECURITY_CHECK_EXEC  (const char *path)                     anyone
  *                        -> 0 if a program there may run, -EUNTRUSTED
  *                        if not (or the error finding it); for
- *                        programs that want to explain before trying
+ *                        programs that want to explain before trying.
+ *                        -EAGAIN: asked too often (G8: 32 at once, then
+ *                        10 a second per account; root unlimited)
  *   SECURITY_EVENTS      (struct security_event *out, size_t max,
  *                         uint64_t after_seq)                   root
  *                        -> events with seq > after_seq still in the
@@ -75,7 +77,9 @@
  *                        installed is missing or old: which file can't
  *                        be told). -ENOENT: no such app; -ENODEV: no
  *                        persistent partition; -EFBIG: more than an app
- *                        may hold (security/apps.c, THE RECORD)
+ *                        may hold (security/apps.c, THE RECORD);
+ *                        -EAGAIN: asked too often (G8: 4 at once, then
+ *                        one per 2 s per account; root unlimited)
  *   SECURITY_SERVICE_WAIT (struct security_request *out,
  *                          uint64_t timeout_ms)   the protected service only
  *                        -> 1 with a request in *out, 0 = timed out
@@ -215,7 +219,8 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
  */
 #define SECURITY_REQUEST_REPLACE   1u
 #define SECURITY_REQUEST_APPEND    2u
-#define SECURITY_REQUEST_DATA_MAX  8192
+#define SECURITY_REQUEST_DATA_MAX  16384   /* the largest store file: the apps
+                                           * list of APPS_MAX apps (G8) */
 #define SECURITY_LOG_ROTATE        (256u * 1024u)
 struct security_request {
     uint64_t id;

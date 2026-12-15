@@ -220,6 +220,14 @@ void cmd_su(const char *args)
     }
     /* Root may become anyone; anyone else needs that account's password. */
     if (!shell_is_root()) {
+        /* Not while it still has the built-in password (G8): that change
+         * is forced at the login, and `su` must not be the way around it
+         * - "toor" would give root to anyone who knows Kovalen. */
+        if (account_must_change_password(a.name)) {
+            kprintf("su: %s still has the built-in password; log in as %s (the login screen "
+                    "or the console) and choose a new one first\n", a.name, a.name);
+            return;
+        }
         char prompt[ACCOUNT_NAME_MAX + 32];
         ksnprintf(prompt, sizeof prompt, "%s's password: ", a.name);
         if (!ask_password(prompt, a.name))
@@ -264,6 +272,12 @@ void cmd_sudo(const char *args)
                     refused[i]);
             return;
         }
+    }
+    if (!shell_is_root() && account_must_change_password("root")) {
+        /* As su (G8): not with the built-in password. */
+        kprintf("sudo: root still has the built-in password; log in as root (the login "
+                "screen or the console) and choose a new one first\n");
+        return;
     }
     if (!shell_is_root() && !ask_password("root's password: ", "root"))
         return;

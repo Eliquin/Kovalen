@@ -634,13 +634,53 @@ for the rescue console). `-EPERM` for everyone else, root included.
 | `ACCOUNT_SVC_WAIT` | the next request: a number, its kind, who asked (uid, pid), a name, up to two passwords (copied in, wiped from the kernel at once) |
 | `ACCOUNT_SVC_ANSWER` | the result of request N, and for a password check the account's uid and gid; the kernel wakes the thread that asked. An answer to a request no one waits for is dropped |
 | `ACCOUNT_SVC_PUBLISH` | replaces the directory, after checking it as from any program: valid names, no repeats, `root` with uid 0, service accounts 100-999, people 1000-65533, gid = uid |
-| `ACCOUNT_SVC_STORE_READ` / `_REPLACE` | the accounts file's bytes, and a new whole file (through `securityk`, as today) |
+| `ACCOUNT_SVC_STORE_READ` / `_REPLACE` | the accounts file's bytes (`-ESTALE`: none, but a damaged one kept aside), and a new whole file (through `securityk`, as today) |
+| `ACCOUNT_SVC_STORE_SET_ASIDE` | G8: the damaged accounts file renamed to `accounts.damaged-N` in the store (N 1-16), never written over |
 | `ACCOUNT_SVC_EVENT` | a line for the security log (login failed, account created ...), with the asking uid and pid of the request it is about |
 
 Requests: `CHECK` (name, password -> yes with uid and gid, no, or wait),
 `WAIT_MS` (how long a name must still wait), `CHANGE` (name, old, new),
 `SET` (root, or the console's recovery), `CREATE`, `DELETE`, `RELOAD`
-(the store came or went: a system disk was found or removed). The
+(the store came or went: a system disk was found or removed), `RECOVER`
+(G8, below).
+
+**FAIL CLOSED (G8, the owner's decision, 15 December 2026).** Until G8
+an accounts file that could not be read or parsed left the accounts in
+memory - at a start, root alone with `toor` - and the next change wrote
+that over the file: whoever came next had root, and every account was
+lost. Now a **damaged** file (it breaks a rule, is too big, is not a
+file) is kept aside as `accounts.damaged-N` (`STORE_SET_ASIDE`) and
+never written over; an **unreadable** one (the disk's error, after a few
+tries 100-400 ms apart for errors that may pass) is not touched and is
+read again at the next `RELOAD` and at a login try at most every 5 s. In
+both, accountk holds root alone, LOCKED: no password opens it, `toor`
+neither; nobody else can log in; every change is refused (`-EROFS`);
+`reset-root-password` does nothing. The directory says it (root's
+`ACCOUNT_ENTRY_STORE_DAMAGED` / `_UNREADABLE`), so `LOGIN_INFO` gives
+`LOGIN_FLAG_ACCOUNTS_DAMAGED` / `_UNREADABLE` and the login screen shows
+under the field "The accounts file is damaged: recover with the recovery
+key (log in as root with it) or the rescue console"; the console says
+the same before `login:`. A restart of accountk or of the computer
+changes nothing: with the file aside and none in its place the kernel
+answers `-ESTALE`, not "no file" (which still means a new system disk).
+No system disk, or one that comes later, is not damage.
+
+The way back is `RECOVER` (root's new password), which only the kernel
+sends, once it knows who asks: the encrypted homes' **recovery key**
+typed as root's password (at the login screen or the console: the
+volume's own check, with its wait after wrong tries; it becomes root's
+password, as when the key opens a locked volume), or the **rescue
+console** of a computer *without* encrypted homes - root, an empty
+password, then the new one twice: there whoever holds the computer
+could take the disk out and delete the file anyway (README.md). With
+encrypted homes the accounts are inside the volume, and only the key
+gets root back. The people whose lines in the damaged file were whole
+come back with their own passwords (a name or number twice: neither);
+after a restart that list is gone (the lines are still in the file
+aside, which root can read). The new file is never written over the
+damaged one: if that can't be moved aside, or the new file can't be
+written, the recovery holds in memory only until the restart (root can
+repair the disk) and says so. The
 kernel functions keep their names (`account_check_password` ...), so
 the console, the session's `SYS_LOGIN` and the shell's `su`, `sudo`,
 `passwd` and `users` do not change: they now wait for `accountk`.
@@ -735,6 +775,8 @@ files as a warning when no account service is configured to publish
 it, and checks again at the start.
 
 **Tests.** `accountk --selftest`: the file parser against damaged files,
+FAIL CLOSED (damaged, unreadable, an error that passes, kept aside or
+not, a restart, the recovery and what it keeps),
 PBKDF2 test vectors, the wait rules (S10, from `security_test.c`), the
 built-in root password, names and passwords. The kernel tests run with
 `accountk` started for the whole run, as the accounts are needed
@@ -742,8 +784,13 @@ throughout; `src/proc/accounts_test.c` checks the channel (only the
 service may attach, answers to unknown requests dropped, a directory
 that gives `alice` uid 0 refused, a request with no service is
 `-EHOSTDOWN`, killing `accountk` mid-check fails that check and the next
-one works once it is back). `servicetest` checks `-EPERM` for an
-ordinary program. A host fuzzer runs `accountk`'s file parser.
+one works once it is back); `src/proc/accounts_store_test.c` FAIL CLOSED
+with the real accountk on a FAT32 RAM disk (a damaged file, an
+unreadable one by fault injection, a restart, both recoveries, a power
+cut after every write of an account change: never locked after it).
+`servicetest` checks `-EPERM` for an ordinary program. A host fuzzer
+runs `accountk`'s file parser, its salvage of whole lines, and checks
+that every refused file fails closed.
 `tests/recovery-test.sh` adds a stick without `/bin/accountk`: the
 rescue console opens without a password and says why.
 

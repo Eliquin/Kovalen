@@ -12,6 +12,7 @@
  */
 #include "security/apps.h"
 #include "abi/errno.h"
+#include "abi/security.h"           /* SECURITY_REQUEST_DATA_MAX */
 #include "lib/string.h"
 
 static bool lower_hex(char c)
@@ -181,12 +182,20 @@ static const char list_comment[] =
     "# the security service when root installs or uninstalls an app; see\n"
     "# src/security/apps.h. A changed line stops every installed app.\n";
 
+/* The longest list there can be: the comment, the header line, APPS_MAX
+ * lines at their longest, the '\0'. It is written whole in ONE store
+ * write (security_store_replace: at most SECURITY_REQUEST_DATA_MAX bytes)
+ * - so the limit APPS_MAX promises must fit, or the 26th app's install
+ * would fail at the save (G8: with 8192 bytes only 25 longest lines fit,
+ * and APPS_MAX said 32; the request now holds 16384). */
+#define APPS_LIST_WORST (sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + \
+                         (size_t)APPS_MAX * APPS_LIST_LINE_MAX + 1)
+_Static_assert(APPS_LIST_WORST <= SECURITY_REQUEST_DATA_MAX,
+               "the longest list of APPS_MAX apps must fit one store write");
+
 size_t apps_list_size(size_t count)
 {
-    /* "app" TAB name TAB gen TAB program TAB hash NL */
-    size_t line = 3 + 1 + APPS_NAME_MAX + 1 + APPS_GEN_DIGITS + 1 + APPS_PROGRAM_MAX + 1 +
-                  APPS_HASH_HEX + 1;
-    return sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + count * line + 1;
+    return sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + count * APPS_LIST_LINE_MAX + 1;
 }
 
 static size_t put(char *out, size_t size, size_t at, const char *text)
