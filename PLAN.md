@@ -1884,6 +1884,84 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   Monitor that says what is measured, estimated, activity only or
   unavailable, and a recorded power report to compare runs. Later,
   measured: NVMe queue depth > 1 without the bounce copy (model load).
+  Done on wip/g6-drivers (four parts, merged and tested together; the
+  Legion checks below are still open):
+  - Storage and USB: drivers.nvme/ahci/usb benchmarks; a USB flush counts
+    as done only when the drive confirms it (ILLEGAL REQUEST alone is
+    success, remembered), fixed and descriptor sense; xHCI endpoint
+    recovery checks every command (a broken device is forgotten with its
+    pages kept), a timed-out command becomes a No Op and the ring is
+    aborted (CRCR.CA), HSE/HCE/all-ones found at every wait and the
+    controller reset (pages kept, at most 3), HID errors recovered (more
+    than 10 a second drop the endpoint), `xhci_describe` from a snapshot;
+    NVMe fixed limits (30 s I/O, 60 s admin), CSTS at every wait, a
+    controller reset with the old memory kept (3 a minute, 16 in all,
+    then dead), APST from the SSD's own table (`nvme.apst=off`); the
+    `sata=rw` gate (the test ISO, `kovalen-satarw.iso` for hw-fault and
+    service-kill, the rescue entry); AHCI FLUSH CACHE EXT and STANDBY
+    IMMEDIATE at power-off, IDENTIFY filtered; pretend NVMe and xHCI
+    controllers in KTESTs; fuzz_nvme, fuzz_ahci. Bench: the same within
+    noise (QEMU: NVMe 431 -> 453, AHCI 515 -> 546, USB 127 -> 127 MiB/s).
+  - Wi-Fi, NICs, audio, input: drivers.audio/input/screen/net benchmarks;
+    iwl answers move the command queue only for a slot in flight, RX
+    buffer ownership kept by the driver, a duplicate or unknown buffer, a
+    full queue or an unanswered command restarts the firmware; MSI with
+    the ALIVE as proof and a kick (K111 in code), the Wi-Fi safety poll
+    20 ms joining / 100 ms otherwise (was 2-5 ms) with wake-ups logged;
+    the NICs' transmit watchdog and SYSERR reset (3 in 5 minutes, then
+    given up with bus mastering off), the e1000 last-slot TX hang, RX
+    copied out of DMA memory, the poll budget, RDT once per poll; a
+    restart counted only after its dropped frames (a test race); HDA
+    answers matched by codec address, a stream error or a 50 ms stall
+    restarts it once, a second within 10 s switches to the null output;
+    PS/2 byte loss found by timing, a mouse reset only after 50 ms of
+    silence, a stuck controller masked; scrolling deferred within one
+    screen update (100 lines 177 -> 6.4 ms); e1000 interrupts per 1000
+    frames 155 -> 21. Fuzzers iwl_fw, iwl_rx, mouse, scancode, screen,
+    hda_codec in make test.
+  - Platform: drivers.acpi/iommu/pci/irq benchmarks; the EC circuit
+    breaker (3 time-outs: 30 s of failing at once, then a probe);
+    `rtc_read` gives up after 10 ms and rtc-align sleeps to the second;
+    AML SystemMemory regions over the kernel's RAM, the screen or bad RAM
+    refused; kept ACPI mappings only for ACPI, NVS and reserved memory;
+    `_CRT` twice shuts down cleanly (reason THERMAL), `_HOT` warns; the
+    battery rate UB; a GPE storm is retried after 10 s, doubling to 10
+    min; AcpiOsWaitEventsComplete from a worker; the EC poll backs off to
+    8 s; SMBIOS overflows; `_BCL` above 100. The IOMMU fails closed: a
+    unit that stops answering keeps translating and stops its devices'
+    DMA (bus mastering off and kept off); a device with more than 32
+    refused accesses in a second is quarantined; devices with bus
+    mastering off at boot start blocked; one owner per page-table leaf;
+    plain MSI refuses an x2APIC id above 255; the boot picture's device
+    keeps decoding while its BARs are sized. `dgpu=off` (off by default):
+    NVIDIA functions held off, D3hot, the root port's D3hot, `_PS3` and
+    `_PR3` off, then never touched (KTEST on a fake `_PR3`; the PCI half
+    needs the Legion). K371: an HPET comparator sends the boot CPU an NMI
+    every second (FSB, remapped when remapping is on) and checks every
+    CPU, the watchdog thread and the boot stage; a release resets after
+    60 s; `nmiwd=off`; a read-only TCO probe at boot. Bench: one better
+    (a kept table mapping 3.40 -> 1.06 us), one worse on purpose (MMIO
+    outside the map is no longer kept: 3.4 -> 10.1 us).
+  - The power kit (owner's request; docs/POWER.md): measured energy
+    (battery integration, RAPL package/cores/graphics/DRAM/PSys, never
+    summed), MSR 0xE2's package C-state limit (read only), wake-ups per
+    source (interrupts, timers, IPIs, per thread), device power states
+    (PCI D-state, ASPM, link), driver activity counters, per-program and
+    per-group energy estimates (the base of FR-13 budgets), `power report
+    [seconds] [file]`, the System Monitor's Power page (each number says
+    measured, estimate, activity only or unavailable). Costs: an activity
+    count 15.9 ns, the meter's 1 Hz poll ~1 us (on the watchdog's own
+    wake-up). Host check, fuzz target `power`, the drivers.power bench.
+  - Also: the NVMe interrupt tests counted one interrupt per read; the
+    local APIC merges messages for one vector, so they failed about 1
+    run in 2 on 4 CPUs (the pre-G6 base too); they now check that
+    interrupts arrive. System Monitor names `sata=rw`, `nvme.apst=off`,
+    `dgpu=off`, `nmiwd=off`.
+  For the Legion: Wi-Fi by MSI and its wake-ups (`wifi log`), APST on
+  the SSD, `dgpu=off` (the boot log's dGPU lines, then the battery draw),
+  the HPET NMI and TCO lines, any "is the kernel's memory: refused" line,
+  `power report` idle at backlight 100/50/floor (docs/POWER.md), and the
+  RTL8168 and HDA recovery paths if they ever trigger.
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
@@ -2019,7 +2097,7 @@ confirming.
 | K108 | ~~Per-core rows are per logical processor: the two hyper-threads of a core repeat the same core temperature and C-state counters, and hybrid (P/E core) parts are not told apart~~ **Done (December 2026):** every processor finds its place with CPUID 0x1F, then 0x0B, then the legacy leaves 1 and 4 (`arch/x86_64/topology.c`), and its core type on hybrid parts (leaf 0x1A); the kernel logs "Processor layout: 4 cores in 1 package, 8 threads (CPUID leaf 0x0B)"; `HWINFO_CPU` gives each processor's package/core/thread and the counts of cores, packages and P-/E-cores (in reserved space: the size is the same); the System Monitor shows a Cores row and one temperature per physical core ("Core 2 temperature", P-/E-core); KTESTs in `topology_test.c` | System Monitor | v0.3 |
 | K109 | ~~`SYS_NET` (net info) gives MAC addresses to every user~~ **Done:** the kernel blanks them for anyone but root (`NET_ADAPTER_MAC_HIDDEN`), as SYS_HWINFO does for serials; the Wi-Fi access point's BSSID is still shown to all (it names the network, not this machine). Still open: there is no light theme in the look library, so the System Monitor is dark only | System Monitor | v0.3 |
 | K110 | Old-format ("compatibility") interrupts pass the IOMMU unchecked (CFI 1) on a machine whose 8259 PIC does not come in through the boot CPU's LINT0 (it would then come through the I/O APIC, whose messages pass the IOMMU and would be refused): there a device could still forge an old-format MSI. Logged at boot ("old-format interrupts passed"). Kovalen has no I/O APIC driver; with one, its entries would be remapped too and CFI could always be 0 | K60 (v0.3) | with an I/O APIC driver |
-| K111 | The Intel Wi-Fi driver (iwl) still polls: its interrupt needs the card's interrupt cause table (ICT) or MSI-X causes (IVAR), a self-test the card can trigger, and a wake hook in wifi.c; `pci_msi_enable` already returns -EAGAIN for a device that can't prove an interrupt while remapping is undecided | v0.3 MSI work | with the Legion's card in hand |
+| K111 | The Intel Wi-Fi driver (iwl) still polls: its interrupt needs the card's interrupt cause table (ICT) or MSI-X causes (IVAR), a self-test the card can trigger, and a wake hook in wifi.c; `pci_msi_enable` already returns -EAGAIN for a device that can't prove an interrupt while remapping is undecided | v0.3 MSI work | **Done in code (G6):** MSI with the firmware's ALIVE as proof, polled otherwise; the safety poll 20/100 ms. The Legion check (`wifi log`: "iwl: interrupts by MSI") is open |
 | K112 | Message interrupts use one vector per queue at most (NVMe: admin + one I/O queue; xHCI: interrupter 0; HDA, e1000e, RTL8168: one MSI) and MSI with several vectors is never used (it needs an aligned block). All vectors land on the least-loaded online CPU when allocated; no rebalancing, no affinity, and a vector stays on its CPU if that CPU is ever taken offline (Kovalen never does) | v0.3 MSI work | with multi-queue drivers |
 | K113 | The audio layer still polls the stream position (LPIB) every few ms; only the HD Audio controller's command answers come by MSI. A buffer-completion interrupt (BDL IOC) belongs to audio.c's mixer (the same work as K118) | v0.3 MSI work | with the mixer (K8) |
 | K114 | e1000e uses MSI, not MSI-X (82574 IVAR not programmed); the RTL8168's MSI is tested only by its own software interrupt (QEMU has no RTL8168): Legion confirmation pending ("Interrupts by MSI" under the Realtek line) | v0.3 MSI work | Legion confirmation pending |
@@ -2211,7 +2289,7 @@ confirming.
 | K368 | While the firmware is asked about Secure Boot (src/boot/efi_vars.c), its runtime CODE regions - and runtime regions of types whose use isn't known - are mapped writable and executable, as before G3: real firmware writes inside its code regions, and what the Legion's firmware does there is not known. The descriptors' EFI_MEMORY_RO / EFI_MEMORY_XP attributes and the UEFI memory attributes table (EFI_MEMORY_ATTRIBUTES_TABLE, UEFI 2.6+) could map code read-only and executable and the rest NX; needs the table read through Limine (or the configuration table) and a check on the owner's Legion laptop that GetVariable still answers | G3 (boot) | when Secure Boot work resumes; needs the Legion |
 | K369 | `tools/fuzz/net/fuzz.mk` declares `.SECONDARY:` with a list of its objects; GNU make then treats only those as secondary, not every file as the GNUmakefile's bare `.SECONDARY:` asks, so every build deletes intermediate files (build/user/bin/*, build/user/programs/*.o: the "rm build/user/bin/beep ..." line at the end of a build) and relinks them the next time. **Fixed (debt pass after G4):** a bare `.SECONDARY:`; a second `make` rebuilds nothing | G3 (boot), seen while building | fixed |
 | K370 | `watchdog_notices_a_hard_lockup_and_finds_where` failed once in a full run (4 CPUs, QEMU, December 2026; the rerun and later runs passed): the NMI found the locked-up CPU in `post_and_wait` (waiting for a TLB shootdown) instead of the test's own loop. The test makes a CPU spin with interrupts off; a shootdown asked of it meanwhile is waited for by another CPU, which the hard-lockup NMI may then catch. Make the test tell the two apart, or keep shootdowns off the spinning CPU. **Fixed (debt pass after G4):** the spin with interrupts off did not answer other CPUs' TLB shootdowns: a real hang, and a third CPU waiting on the page-table lock could panic. The spin now answers them by polling (`smp_service_requests`). The test checks its own CPU's report, retries up to 3 times, and lifts the 10-a-minute log limit while it runs (repeats had matched an old event). Forced shootdown 6/6, 30 repeats passed | G3 full run | fixed |
-| K371 | A boot or a kernel that hangs with interrupts off, or the watchdog thread itself stuck, is caught by nothing: boot stages are acted on (G3: contained device stages, a release's answer to a hung stage) only from the watchdog thread, which needs the scheduler and the timer. The chipset's TCO hardware watchdog (Intel PCH, the Legion's Comet Lake PCH-H) resets the machine when not fed: armed early in the boot with a long period, fed by the watchdog thread, the reset recorded so the next boot says why (and a boot option to keep it off). Agreed with the owner as option 3A of the boot watchdog | G3 (kernel.c), agreed | G6 (watchdog); needs the Legion |
+| K371 | A boot or a kernel that hangs with interrupts off, or the watchdog thread itself stuck, is caught by nothing: boot stages are acted on (G3: contained device stages, a release's answer to a hung stage) only from the watchdog thread, which needs the scheduler and the timer. The chipset's TCO hardware watchdog (Intel PCH, the Legion's Comet Lake PCH-H) resets the machine when not fed: armed early in the boot with a long period, fed by the watchdog thread, the reset recorded so the next boot says why (and a boot option to keep it off). Agreed with the owner as option 3A of the boot watchdog | G3 (kernel.c), agreed | **Done in code (G6):** an HPET comparator's NMI every second checks every CPU, the watchdog thread and the boot stage; a release resets after 60 s; `nmiwd=off`; the TCO is probed read-only (arming it needs no new MSR, but stays for after the Legion's report); K390 for the rest. Needs the Legion |
 | K372 | A shared file mapping whose write-back fails keeps its changed pages in the file's cache, retried by every sync, and the next MEMORY_SYNC or file sync reports -EIO (G4) - but when the file's last user is gone the cache is destroyed and pages that still can't be written are logged as lost. Keep such a cache (bounded, oldest first; refused unmount says so) until the disk takes them, and report at close too | G4 (abi review: unmap failure semantics) | **Resolved in G5:** page_cache_put keeps such a cache on a kept list (32 MiB system-wide, oldest dropped first, loudly), retried by every sync, -EIO from file sync and MEMORY_SYNC, its volume stays mounted (unmount -EBUSY, logged); dropped with file, KiB and reason only past the budget, at unplug or at power-off. KTESTs in src/fs/vfs_test.c |
 | K373 | A process's mappings are a linear list (up to 8192): every page fault, overlap check and free-range search walks it (`process_memory.c`). A program that maps a lot (musl's malloc) pays O(n) per fault. A sorted array or a tree, measured first (proc.syscall map_touch_unmap, a many-mappings benchmark). **Fixed (debt pass after G4):** regions are also in an AVL tree keyed by start, links inside each region (no allocation, can't fail), with the largest free gap per subtree (`proc/region_tree.c`). Faults, overlap checks and the free-range search are O(log n); range operations start at the first region they touch; a whole-mapping unmap looks only inside its original range. `fault_advise_1000_maps` 72.8k -> 12.8k ns, `map_touch_unmap_1000_maps` 64.2k -> 20.2k ns. A region now takes a 256-byte slab slot (at most 2 MiB a process). Also fixed: unmapping whole regions no longer fails with -ENOMEM at the region cap | G4 review | fixed |
 | K374 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed once in 20 (4 CPUs, QEMU): 3 heap blocks more live after the test than before - something in the background allocated meanwhile (the test compares whole-kernel counts). See the G4 line for the A/B against the kernel before G4. **Cause found (debt pass after G4):** background AML, mostly "acpi thermal" (its 2 s poll, up to +3 live blocks), running across the stress window; also "acpi power", "firewall", "disk flusher". Both readings are now taken at rest (two readings agree before; up to 2 s to return after); leak checks unchanged. Why it began with G4 is not proven (85 runs without a failure) | G4 test runs | fixed |
@@ -2221,7 +2299,7 @@ confirming.
 | K378 | Encrypted data is cached twice: each block read through a volume is kept plain (the volume's block) and encrypted (the disk's block under it), so the cache holds half as much for volumes. Read the data area of the disk under a volume past the cache **Done (G5 round 2, wip/g5-crypt2).** | G5 benchmarks | G5 round 2 |
 | K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) **Done (G5 round 2, wip/g5-cache2).** | G5 benchmarks | G5 round 2 |
 | K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
-| K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6 (drivers, power) |
+| K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6: the power kit (`power report`, the Power page), `dgpu=off` and NVMe APST are in; waiting for the Legion's measurements (docs/POWER.md) |
 | K382 | FAT32 sequential write is ~5x slower than exFAT (54 vs 278 MiB/s, 64 MiB in 64 KiB calls, QEMU RAM disk, fs bench) | G5 fs benchmarks | G5 round 2 or later |
 | K383 | Creating and looking up names on FAT and exFAT gets linearly slower as the folder grows (a create in a 10,000-entry exFAT folder takes 12 ms, a stat 4.1 ms): every lookup reads the whole folder. A per-folder name index (hash) kept while the folder is open | G5 fs benchmarks | later |
 | K384 | ext4 stat costs ~17x ramfs even in a small folder (252 vs 14 us) | G5 fs benchmarks | later |
@@ -2229,6 +2307,18 @@ confirming.
 | K386 | exFAT fsck refuses to repair a volume with an entry set it doesn't understand (wrong SecondaryCount, missing name entry) and writes nothing; Windows chkdsk deletes such a set. Owner to decide | G5 FAT/exFAT pass | owner |
 | K387 | `rgroup_cpu_cap_holds_the_group_to_its_share` allows 30% +-2 points; under host load (QEMU, agents building) it measured 32.3% once | G5 combined run | G6 or a debt pass |
 | K388 | Overlapping writers on one 4 KiB block, one past the cache (block_write_direct) and one through it, can leave the other sectors of the direct write at their older contents: the cached writer read the block before the direct write landed, and the late pass skips dirty blocks. Not reachable today (only crypt uses the direct path, for whole blocks it owns); fix by merging per-sector or refusing a direct write over a dirty block | G5 round 2 review | later |
+| K389 | No driver registers `iommu_on_stop` yet: a quarantined device's driver, or one behind a failed unit, is not told; it finds its DMA failing (time-outs, -EIO). Each DMA driver (NVMe, AHCI, xHCI, HDA, e1000, RTL8168, iwlwifi) should give up its device when told | G6 platform | a debt pass |
+| K390 | The HPET NMI watchdog sends only by FSB (a chipset without FSB delivery would need an I/O APIC entry, K110); the reason for a watchdog reset reaches the serial port only, so the next boot can't say why (needs CMOS or the TCO's status once armed) | G6 platform (K371) | after the Legion's report |
+| K391 | AML SystemMemory regions over the kernel's RAM are refused: if the Legion's firmware has one (an "is the kernel's memory" line), which method and address, and whether it needs an exception | G6 platform | the Legion |
+| K392 | ACPI mappings of MMIO outside the memory map are no longer kept: firmware that polls such registers maps and unmaps each time (a TLB shootdown, K281). Measure on the Legion (`acpi` map counts) | G6 platform | the Legion |
+| K393 | NVMe and AHCI run one command at a time through a 128 KiB bounce copy (~450 MiB/s on QEMU): queue depth above 1 and PRPs into page-cache pages without the copy, measured with drivers.nvme and an AI model load; AHCI: NCQ | G6 storage | measured, later |
+| K394 | A USB disk command holds the xHCI lock for up to 20 s (keys still work; port scans and attach wait): per-device locking. `nvme_describe` can wait up to 60 s behind an admin command: a snapshot like xHCI's | G6 storage | a debt pass |
+| K395 | `sata=rw` and `nvme.apst=off` have no boot menu entry (K132); AHCI recovers a port but not the whole controller (an HBA reset stops the boot disk) | G6 storage | owner to decide |
+| K396 | The console flushes the screen once per kprintf: a burst of log lines still costs a full-screen copy per line (10k lines 46 -> 40 s); rate-limit the flush across calls | G6 netaudio | a debt pass |
+| K397 | A lost PS/2 E0 prefix or E1 (Pause) byte still gives the plain twin key or a phantom Left Ctrl/Num Lock: inherent to PS/2, documented in keyboard.c and ps2_test.c | G6 netaudio | accepted |
+| K398 | Power kit gaps: NVMe power state and idle residency (Get Features 0x02), PCIe L1 substates (extended config space; the kernel uses the 0xCF8 window), D-state residency (nothing enters D3 at run time but `dgpu=off`), dGPU power and load (no driver), Bluetooth (no driver), fan speed (K105), USB suspend and HDA node power states; group energy not visible to programs (PROCESS_RGROUP_STATS is frozen in v1) | G6 power | with each driver |
+| K399 | Wi-Fi runs in CAM (no power save) and sends at a fixed 12 Mb/s; the sound thread wakes 10 times a second while idle (could be event-driven) | G6 power | G7 (Wi-Fi), a debt pass |
+| K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -2286,9 +2376,15 @@ In order of importance for one person's laptop:
    any byte, the kernel included. With the IOMMU (S5) each device with a
    driver reaches only the buffers its driver gave it (`mm/dma.h`), and a
    device without a driver reaches nothing once the boot is over. What
-   remains: the graphics devices are not isolated (K64), old-format
-   interrupts pass where the PIC is not on LINT0 (K110), devices behind a unit Kovalen leaves off (K63), and
-   machines without an IOMMU (VMware, plain QEMU) have no protection.
+   IOMMU fails closed (G6): a device with more than 32 refused accesses in
+   a second is quarantined (bus mastering off for the rest of the boot),
+   a unit that stops answering stops the DMA of every device behind it
+   instead of switching translation off, and a device whose bus mastering
+   is off at boot starts blocked. What remains: the graphics devices are
+   not isolated (K64), old-format interrupts pass where the PIC is not on
+   LINT0 (K110), devices behind a unit Kovalen leaves off (K63), drivers
+   are not yet told when their device is stopped (K389), and machines
+   without an IOMMU (VMware, plain QEMU) have no protection.
 6. **The other operating system on the same laptop.** The Kovalen stick
    is also plugged into Windows, where malware could change the kernel
    or boot files on it, or copy the homes. Windows malware can't *run*
