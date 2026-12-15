@@ -98,4 +98,12 @@ void ip_tick(uint64_t now_ms);
 /* What ip.c hands back to this file: ICMP echo and DHCP (takes the lock). */
 void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length);
 
+/* For the kernel's tests and benchmarks (net_test.c, ip_bench.c), on an
+ * adapter of their own that was never registered: an ARP packet (`arp`,
+ * without the Ethernet header) as if `dev` had received it, and every ARP
+ * entry of `dev` forgotten - the test's adapter must leave nothing behind
+ * that points at it. Both take the net lock. */
+void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length);
+void net_test_arp_forget(struct netdev *dev);
+
 #endif

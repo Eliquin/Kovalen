@@ -617,6 +617,22 @@ void net_arp_request(struct netdev *dev, uint32_t address)
     send_arp(dev, 1, unknown, address, broadcast_mac);
 }
 
+void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    arp_input(dev, arp, length);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+void net_test_arp_forget(struct netdev *dev)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    for (size_t i = 0; i < ARP_ENTRIES; i++)
+        if (arp_cache[i].dev == dev)
+            arp_cache[i].used = false;
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
 /* -------------------------------------------------------------- status -- */
 
 void net_get_status(struct net_status *out)
