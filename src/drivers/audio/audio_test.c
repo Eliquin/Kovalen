@@ -325,6 +325,7 @@ KTEST(audio_failed_stream_is_restarted_once_then_null_output)
         KCHECK(audio_uses_null_output());
         return;
     }
+    unsigned streams_before = audio_stream_count();
     struct kobject *s = open_stream(AUDIO_FORMAT_S16, 2, 48000, 500, 0);
     int16_t *quiet = kzalloc(9600 * 4);
     KCHECK(s && quiet);
@@ -368,4 +369,10 @@ done:
     kfree(quiet);
     KCHECK(audio_test_restore_hardware());          /* for the tests after this */
     KCHECK(!audio_uses_null_output());
+    /* The mixer frees a closed stream on its next pass: wait for it, so the
+     * next test's starting count is not ours (seen on 1 CPU). */
+    deadline = timer_deadline_ms(2000);
+    while (audio_stream_count() > streams_before && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    KCHECK(audio_stream_count() <= streams_before);
 }
