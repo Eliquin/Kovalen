@@ -614,6 +614,10 @@ and `process/posix_spawn{,p}.c`.
   when mixed with handles, its read-ahead kept for the next `read` (K239).
 * **Sockets** (`socket.c`): TCP and UDP over IPv4 on `SYS_SOCKET`,
   addresses and options translated; IPv6 and AF_UNIX are EAFNOSUPPORT.
+  A UDP descriptor is marked (`KV_FDF_DATAGRAM`) and receives with
+  `SOCKET_RECV_DATAGRAM`, so a datagram cut to fit the buffer is reported
+  as Linux reports it (G7): `MSG_TRUNC` in recvmsg's `msg_flags`, and
+  with `MSG_TRUNC` as a flag the datagram's whole length is returned.
 * **The console** (`console.c`): `TIOCGWINSZ` from `SYS_CONSOLE_INFO`;
   termios on the console's mode (section 4.5). `TCSETS`, `TCSETSW` (the
   same: output is never queued) and `TCSETSF` (with a flush) map
@@ -843,9 +847,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `readahead` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
 | `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
-| `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP |
+| `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
 | `recvmmsg` | **2 (done)** | one recvmsg after another |
-| `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data) |
+| `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `rename` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
 | `renameat` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
 | `renameat2` | **2 (done)** | as renameat; RENAME_NOREPLACE EEXIST if the name is there (looked at first, not atomic); RENAME_EXCHANGE/RENAME_WHITEOUT EINVAL |
@@ -868,7 +872,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `select` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
 | `sendfile` | **2 (done)** | read and write through a 4 KiB buffer (pread with an offset) |
 | `sendmmsg` | **2 (done)** | one sendmsg after another |
-| `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data) |
+| `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `set_robust_list` | **2 (done)** | accepted, not kept: a thread that dies holding a robust mutex ends the program on Kovalen (K234) |
 | `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |

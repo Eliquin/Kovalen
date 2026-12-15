@@ -463,6 +463,20 @@ static void check_udp(void)
 	struct iovec in[2] = { { p1, 4 }, { p2, sizeof p2 } };
 	struct msghdr r = { .msg_iov = in, .msg_iovlen = 2 };
 	CHECK(recvmsg(b, &r, 0) == 9 && memcmp(p1, "two ", 4) == 0 && strcmp(p2, "parts") == 0);
+	CHECK(!(r.msg_flags & MSG_TRUNC));
+	/* A datagram longer than the buffer (G7): the rest is gone, and
+	 * that is said - recvmsg's MSG_TRUNC, and with MSG_TRUNC as a flag
+	 * the datagram's whole length; never passed off as a whole one. */
+	CHECK(sendto(a, "0123456789", 10, 0, (struct sockaddr *)&sa, sizeof sa) == 10);
+	char small[4] = { 0 };
+	struct iovec one = { small, sizeof small };
+	struct msghdr t = { .msg_iov = &one, .msg_iovlen = 1 };
+	CHECK(recvmsg(b, &t, 0) == 4 && memcmp(small, "0123", 4) == 0 && (t.msg_flags & MSG_TRUNC));
+	CHECK(sendto(a, "abcdefgh", 8, 0, (struct sockaddr *)&sa, sizeof sa) == 8);
+	CHECK(recvfrom(b, small, sizeof small, MSG_TRUNC, NULL, NULL) == 8);
+	CHECK(memcmp(small, "abcd", 4) == 0);
+	CHECK(sendto(a, "xy", 2, 0, (struct sockaddr *)&sa, sizeof sa) == 2);
+	CHECK(recvfrom(b, small, sizeof small, MSG_TRUNC, NULL, NULL) == 2);   /* not cut */
 	close(a);
 	close(b);
 }

@@ -109,6 +109,8 @@ static __inline long __kv_rw_err(long r)
 #define KV_FDF_APPEND   4u      /* O_APPEND                          */
 #define KV_FDF_RDONLY   8u      /* opened for reading only           */
 #define KV_FDF_WRONLY   16u     /* opened for writing only           */
+#define KV_FDF_DATAGRAM 32u     /* a socket: UDP (socket.c receives
+                                 * with SOCKET_RECV_DATAGRAM)        */
 
 extern unsigned long long __kv_fds[KV_FD_MAX] __attribute__((__visibility__("hidden")));
 

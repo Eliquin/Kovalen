@@ -263,7 +263,14 @@ static bool tuple_taken(const struct sock *self, uint32_t local, uint16_t port, 
 }
 
 /* RFC 6056 "simple random": start anywhere in the range, take the first
- * free port. Guessing the next port then tells an attacker nothing. */
+ * free port. Guessing the next port then tells an attacker nothing.
+ *
+ * random_bytes, not a READY-only key as TCP's secrets (tcp_out.c): a
+ * port is no secret that guards anything by itself - a blind attacker
+ * must still guess TCP's sequence numbers (keyed, READY only) or a DNS
+ * query's ID (SOCKET_RANDOM, READY only) - and bind/sendto must not wait
+ * a second, or fail, at boot for it. An early port is "the best there
+ * is so far", and random_bytes logs that such bytes were used. */
 uint16_t sock_ephemeral_port(uint32_t type)
 {
     uint32_t range = 65536 - SOCKET_EPHEMERAL_FIRST;
@@ -292,6 +299,11 @@ bool sock_charge(uint32_t bytes)
 void sock_uncharge(uint32_t bytes)
 {
     __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
+}
+
+uint32_t sock_memory_used(void)
+{
+    return __atomic_load_n(&memory_used, __ATOMIC_RELAXED);
 }
 
 int sock_alloc_buffers_sized(struct sock *s, uint32_t send, uint32_t receive)
@@ -542,6 +554,11 @@ int sock_listen(struct sock *s, uint32_t backlog)
 {
     if (s->type != SOCKET_STREAM)
         return -EINVAL;
+    /* Its children's sequence numbers and SYN cookies need TCP's keys,
+     * from a READY generator: up to a second's wait, once (tcp_out.c). */
+    int prepared = tcp_secrets_prepare();
+    if (prepared < 0)
+        return prepared;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     int err = 0;
     struct tcp_conn *c = &s->tcp;
@@ -649,13 +666,30 @@ static int connect_tcp_start(struct sock *s, uint32_t address, uint16_t port)
     s->remote_port = port;
     s->mtu = mtu;
     s->error = 0;
-    return tcp_connect(s);
+    if ((err = tcp_connect(s)) < 0) {
+        /* (Only without the ISN key, which a test can take away between
+         * tcp_secrets_prepare and here.) As if never asked: the socket
+         * can try again. */
+        s->remote_address = 0;
+        s->remote_port = 0;
+        sock_free_buffers(s);
+    }
+    return err;
 }
 
 int sock_connect(struct sock *s, uint32_t address, uint16_t port)
 {
     if (address == 0 || port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
         return -EINVAL;
+    /* TCP: the ISN key, from a READY generator - up to a second's wait,
+     * once, before the lock (tcp_out.c). Non-blocking sockets wait too:
+     * the wait can only come in the first moments after boot, and
+     * -EAGAIN then says "try again" as everywhere else. */
+    if (s->type == SOCKET_STREAM) {
+        int prepared = tcp_secrets_prepare();
+        if (prepared < 0)
+            return prepared;
+    }
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     int err;
     if (s->user_closed) {
@@ -699,7 +733,12 @@ static long send_tcp(struct sock *s, const uint8_t *data, size_t size)
     long err = 0;
     while (done < size) {
         if (s->error != 0 && c->state == SOCKET_STATE_CLOSED) {
-            err = take_error(s);
+            /* After a partial write the count is the answer, and the
+             * error stays for the next call - else the program would
+             * never learn why its connection ended (it would only see
+             * -EPIPE next). Found by the G7 stress tests. */
+            if (done == 0)
+                err = take_error(s);
             break;
         }
         if (c->state == SOCKET_STATE_SYN_SENT || c->state == SOCKET_STATE_SYN_RECEIVED) {

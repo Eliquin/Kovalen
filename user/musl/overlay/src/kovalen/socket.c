@@ -5,7 +5,10 @@
  * translated one by one. What Kovalen has no equivalent for answers as a
  * Linux kernel without that feature would: AF_INET6 and AF_UNIX
  * (EAFNOSUPPORT), MSG_PEEK and MSG_OOB (EOPNOTSUPP), unknown options
- * (ENOPROTOOPT).
+ * (ENOPROTOOPT). A UDP socket's descriptor is marked KV_FDF_DATAGRAM, and
+ * receives with SOCKET_RECV_DATAGRAM: a datagram cut short to fit the
+ * buffer is reported as Linux does (MSG_TRUNC, G7), never passed off as
+ * a whole one.
  */
 #include "kovalen_impl.h"
 
@@ -86,10 +89,11 @@ static long socket_handle(long fd, int *h)
 	return 0;
 }
 
-static long install(long h, long type_flags)
+static long install(long h, long type_flags, int datagram)
 {
 	unsigned f = ((type_flags & L_SOCK_CLOEXEC) ? KV_FDF_CLOEXEC : 0) |
-	             ((type_flags & L_SOCK_NONBLOCK) ? KV_FDF_NONBLOCK : 0);
+	             ((type_flags & L_SOCK_NONBLOCK) ? KV_FDF_NONBLOCK : 0) |
+	             (datagram ? KV_FDF_DATAGRAM : 0);
 	__kv_set_handle_path((int)h, "");
 	return __kv_fd_install(kv_fd_entry((int)h, KV_FD_SOCKET, f), 0);
 }
@@ -112,7 +116,7 @@ hidden long __kv_socket(long domain, long type, long protocol)
 	long h = KV3(SYS_SOCKET, SOCKET_CREATE, kt, (type & L_SOCK_NONBLOCK) ? SOCKET_NONBLOCK : 0);
 	if (h < 0)
 		return __kv_err(h);
-	return install(h, type);
+	return install(h, type, kt == SOCKET_DATAGRAM);
 }
 
 hidden long __kv_socketpair(long domain, long type, long protocol, int *fds)
@@ -168,7 +172,7 @@ hidden long __kv_accept4(long fd, void *addr, unsigned *lenp, long flags)
 	if (flags & L_SOCK_NONBLOCK)
 		KV4(SYS_SOCKET, SOCKET_SETOPT, n, SOCKET_OPT_NONBLOCK, 1);
 	to_linux(&peer, addr, lenp);
-	return install(n, flags);
+	return install(n, flags, 0);                  /* (always a stream) */
 }
 
 hidden long __kv_shutdown(long fd, long how)
@@ -252,14 +256,59 @@ hidden long __kv_sendto(long fd, const void *data, long size, long flags, const 
 	return sock_err(r);
 }
 
+/* One datagram (a UDP socket), by SOCKET_RECV_DATAGRAM, which also says
+ * how long the datagram really was. Linux's MSG_TRUNC rules: the bytes
+ * that fit are copied and the rest of the datagram is gone; with
+ * MSG_TRUNC in `flags` the answer is the datagram's whole length, not
+ * what was copied (so a program can see what it missed); *truncated
+ * (recvmsg's msg_flags) says whether it was cut. MSG_WAITALL means
+ * nothing for datagrams, as on Linux: one is received. */
+static long recv_datagram(int h, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp, int *truncated)
+{
+	struct socket_datagram info;
+	int dw = dontwait_begin(h, flags);
+	long r = KVB5(SYS_SOCKET, SOCKET_RECV_DATAGRAM, h, buffer, size, &info);
+	dontwait_end(h, dw);
+	if (r < 0)
+		return sock_err(r);
+	if (addr && alenp)
+		to_linux(&info.from, addr, alenp);
+	int cut = (info.flags & SOCKET_DATAGRAM_TRUNCATED) != 0;
+	if (truncated)
+		*truncated = cut;
+	if ((flags & L_MSG_TRUNC) && info.length > (unsigned long)r)
+		return (long)info.length;
+	return r;
+}
+
+static long recvfrom_flags(long fd, void *buffer, long size, long flags, void *addr,
+                           unsigned *alenp, int *truncated);
+
 hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *addr,
                           unsigned *alenp)
 {
+	return recvfrom_flags(fd, buffer, size, flags, addr, alenp, 0);
+}
+
+static long recvfrom_flags(long fd, void *buffer, long size, long flags, void *addr,
+                           unsigned *alenp, int *truncated)
+{
+	if (truncated)
+		*truncated = 0;
+	unsigned long long e = __kv_fd_get(fd);
 	int h;
 	long r = socket_handle(fd, &h);
 	if (r < 0)
 		return r;
 	if (flags & (L_MSG_PEEK | L_MSG_OOB))
+		return -KE_OPNOTSUPP;
+	if (KV_FD_FLAGS(e) & KV_FDF_DATAGRAM)
+		return recv_datagram(h, buffer, size, flags, addr, alenp, truncated);
+	/* On a stream Linux's MSG_TRUNC throws the bytes away unread; nothing
+	 * here does that: refused, like MSG_PEEK, rather than taken as a
+	 * plain receive that would hand over the bytes after all. */
+	if (flags & L_MSG_TRUNC)
 		return -KE_OPNOTSUPP;
 	/* The address buffer's size as the program gave it: with MSG_WAITALL
 	 * the address may be written more than once, and *alenp already says
@@ -337,12 +386,15 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 		return -KE_INVAL;
 	m->controllen = 0;
 	m->flags = 0;
+	int truncated = 0;
 	if (m->iovlen == 1) {
 		unsigned len = m->namelen;
-		long r = __kv_recvfrom(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
-		                       m->name ? &len : 0);
+		long r = recvfrom_flags(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
+		                        m->name ? &len : 0, &truncated);
 		if (r >= 0 && m->name)
 			m->namelen = len;
+		if (r >= 0 && truncated)
+			m->flags |= L_MSG_TRUNC;
 		return r;
 	}
 	unsigned long total = 0;
@@ -352,16 +404,22 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 		total = GATHER_MAX;
 	char *buffer = __builtin_alloca(total ? total : 1);
 	unsigned len = m->namelen;
-	long r = __kv_recvfrom(fd, buffer, (long)total, flags, m->name, m->name ? &len : 0);
+	long r = recvfrom_flags(fd, buffer, (long)total, flags, m->name, m->name ? &len : 0,
+	                        &truncated);
 	if (r < 0)
 		return r;
 	if (m->name)
 		m->namelen = len;
+	if (truncated)
+		m->flags |= L_MSG_TRUNC;
+	/* What was copied: with MSG_TRUNC, r may be the datagram's whole
+	 * length, more than the gather buffer holds. */
+	unsigned long copied = (unsigned long)r < total ? (unsigned long)r : total;
 	unsigned long at = 0;
-	for (int i = 0; i < m->iovlen && at < (unsigned long)r; i++) {
+	for (int i = 0; i < m->iovlen && at < copied; i++) {
 		unsigned long n = m->iov[i].length;
-		if (n > (unsigned long)r - at)
-			n = (unsigned long)r - at;
+		if (n > copied - at)
+			n = copied - at;
 		__builtin_memcpy(m->iov[i].base, buffer + at, n);
 		at += n;
 	}
