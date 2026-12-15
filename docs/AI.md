@@ -287,17 +287,19 @@ the resolved text under the file system's lock, after checking under the
 same lock that the folder is still the folder the handle was opened on
 (otherwise -ESTALE). The usual owner and mode checks still apply on top.
 
-How G8 will expose it (a plan, not built): a **folder handle with
-confined rights**. A process gets it from whoever grants the folder (the
-user through the file chooser, or a service starting the agent), as a
-handle like any other (transferable, revocable by closing). Its rights
-say what may be done beneath it: list, read, create, write, delete. A
-system call opening "relative to this handle" always uses the confined
-lookup - there is no flag to turn confinement off - and checks the
-handle's rights before the owner and mode checks. A process started with
-only such handles (no path-based file access) is confined to them.
-Revocation, auditing (FR-12/18) and expiring grants belong to the same
-G8 step.
+What G8 built instead (docs/AGENTS.md section 2.1): a FOLDER GRANT given
+to an agent, checked on the PLACE the VFS resolved for every operation
+(the file system and the path inside it, links followed and ".." taken,
+binds seen through), not on a handle the program passes. The planned
+handle would have confined only the calls made "relative to" it; the
+place check confines every path call an agent's program makes, with no
+call to forget, and keeps the same semantics: another file system
+(a mount) is outside, a link leading out is outside, a rename racing the
+lookup leaves the operation on the place that was checked (the check
+runs under the file system's lock). Rights (read, read-write), expiry,
+revocation that closes open files, and an action record for every
+refusal came in the same step. `vfs_open_beneath` itself stays
+kernel-internal.
 
 ### 6.3 Prompt injection and malicious content
 

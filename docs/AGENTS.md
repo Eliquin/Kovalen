@@ -106,6 +106,15 @@ spelling leads out:
 - the granted folder's disk unmounted and mounted again (or another disk
   mounted there): a new mount serial; the grant allows nothing until it
   is given again.
+- a rename racing the operation: the check and the operation run on the
+  same path under the file system's lock, so what is changed is what was
+  judged; a link put in place meanwhile is not followed (the VFS fails
+  the operation instead).
+
+The grant names the folder's PATH on its file system: if the person
+renames the granted folder, the grant goes on naming the old path (what
+is there now, if anything), not the folder under its new name - as a
+firewall rule names an address, not a machine.
 
 This is the confinement G5 built for `vfs_open_beneath` (docs/AI.md 6.2),
 with the place, not the spelling, deciding: an agent needs no special
