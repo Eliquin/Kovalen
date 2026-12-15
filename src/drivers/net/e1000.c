@@ -582,7 +582,6 @@ static void e1000_restart(struct e1000 *e, const char *why)
         e1000_give_up(e);
         return;
     }
-    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELAXED);
     klog_warn("%s: %s: resetting the card (restart %u of %u allowed within %u minutes)",
               dev->ifname, why, e->restarts.count, NETDEV_RESTART_MAX,
               NETDEV_RESTART_WINDOW_MS / 60000);
@@ -603,6 +602,9 @@ static void e1000_restart(struct e1000 *e, const char *why)
     flags = spin_lock_irqsave(&e->tx_lock);
     e->resetting = false;
     spin_unlock_irqrestore(&e->tx_lock, flags);
+    /* Counted only now, once the reset is over and its dropped frames are
+     * counted: a reader that sees the new count (acquire) also sees those. */
+    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELEASE);
     netdev_tx_progress(&e->tx_watch, timer_uptime_ms());
     if (dev->has_irq) {
         (void)rd(e, REG_ICR);
@@ -637,14 +639,14 @@ int e1000_test_restart(struct netdev *dev, const char *why)
     struct e1000 *e = dev->driver_data;
     (void)why;
     memset(&e->restarts, 0, sizeof e->restarts);    /* tests repeat: a fresh allowance */
-    uint32_t before = __atomic_load_n(&dev->restarts, __ATOMIC_RELAXED);
+    uint32_t before = __atomic_load_n(&dev->restarts, __ATOMIC_ACQUIRE);
     __atomic_store_n(&e->test_restart, true, __ATOMIC_RELEASE);
     netdev_kick();                              /* done by its poll (net thread) */
     uint64_t deadline = timer_deadline_ms(2000);
-    while (__atomic_load_n(&dev->restarts, __ATOMIC_RELAXED) == before && !e->dead &&
+    while (__atomic_load_n(&dev->restarts, __ATOMIC_ACQUIRE) == before && !e->dead &&
            timer_ticks() < deadline)
         thread_sleep_ms(1);
-    return e->dead ? -EIO : __atomic_load_n(&dev->restarts, __ATOMIC_RELAXED) != before
+    return e->dead ? -EIO : __atomic_load_n(&dev->restarts, __ATOMIC_ACQUIRE) != before
                             ? 0 : -ETIMEDOUT;
 }
 

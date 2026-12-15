@@ -643,7 +643,6 @@ static void rtl_restart(struct rtl *r, const char *why)
         rtl_give_up(r);
         return;
     }
-    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELAXED);
     klog_warn("%s: %s: resetting the chip (restart %u of %u allowed within %u minutes)",
               dev->ifname, why, r->restarts.count, NETDEV_RESTART_MAX,
               NETDEV_RESTART_WINDOW_MS / 60000);
@@ -667,6 +666,9 @@ static void rtl_restart(struct rtl *r, const char *why)
     flags = spin_lock_irqsave(&r->tx_lock);
     r->resetting = false;
     spin_unlock_irqrestore(&r->tx_lock, flags);
+    /* Counted only now, once the reset is over and its dropped frames are
+     * counted: a reader that sees the new count (acquire) also sees those. */
+    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELEASE);
     netdev_tx_progress(&r->tx_watch, timer_uptime_ms());
     if (dev->has_irq) {
         w16(r, REG_INTRSTATUS, 0xFFFF);

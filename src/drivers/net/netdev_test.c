@@ -253,14 +253,14 @@ KTEST(e1000_tx_hang_is_found_and_reset)
         netdev_transmit(dev, frame, sizeof frame);
     uint64_t start = timer_uptime_ms();
     uint64_t deadline = timer_deadline_ms(NETDEV_TX_TIMEOUT_MS + 3000);
-    while (dev->restarts == before && timer_ticks() < deadline)
+    while (__atomic_load_n(&dev->restarts, __ATOMIC_ACQUIRE) == before &&
+           timer_ticks() < deadline)
         thread_sleep_ms(20);
     uint64_t took = timer_uptime_ms() - start;
     KCHECK_EQ(dev->restarts, before + 1);
     KCHECK(took >= NETDEV_TX_TIMEOUT_MS - 200);     /* not before its time */
-    /* What waited was dropped and counted (at least one: with netk up,
-     * once in a 4-CPU run fewer than our 4 were counted - see the
-     * report: the reason is not known yet). */
-    KCHECK(dev->tx_dropped > dropped);
+    /* What waited was dropped and counted. The driver counts the restart
+     * only after the drops, so this read cannot fall between them. */
+    KCHECK(__atomic_load_n(&dev->tx_dropped, __ATOMIC_RELAXED) >= dropped + 4);
     KCHECK(e1000_talks(dev));
 }
