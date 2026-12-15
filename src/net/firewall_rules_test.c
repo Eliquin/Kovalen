@@ -743,11 +743,14 @@ KTEST(firewall_changes_and_refusals_are_audited)
     KCHECK_EQ(firewall_rule_add(&r, true), -EEXIST);
     KCHECK_EQ(events_since(seq, SECURITY_EVENT_FIREWALL, "rule-add failed"), 1);
 
-    /* Packets a block rule stops: summed up, on the clock. */
+    /* Packets a block rule stops: summed up, on the clock. (First the
+     * window earlier tests' hits may have opened is closed.) */
     firewall_test_clock_start();
+    firewall_test_clock_advance(FIREWALL_AUDIT_MS + 1);
     for (int i = 0; i < 20; i++)
         KCHECK(!firewall_allows(FIREWALL_UDP, X, 47124));
-    KCHECK_EQ(events_since(seq, SECURITY_EVENT_FIREWALL_REFUSED, "stopped"), 0);
+    ksnprintf(want, sizeof want, "rule #%u stopped", (uint32_t)id);
+    KCHECK_EQ(events_since(seq, SECURITY_EVENT_FIREWALL_REFUSED, want), 0);
     firewall_test_clock_advance(FIREWALL_AUDIT_MS + 1);
     ksnprintf(want, sizeof want, "rule #%u stopped 20", (uint32_t)id);
     KCHECK_EQ(events_since(seq, SECURITY_EVENT_FIREWALL_REFUSED, want), 1);

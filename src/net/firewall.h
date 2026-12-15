@@ -77,7 +77,12 @@
  * what (the operation and the rule's id and text), the result. Records
  * driven by packets are summed up: block rules' new hits at most every
  * FIREWALL_AUDIT_MS, refusals of apps at most FIREWALL_AUDIT_BURST per
- * FIREWALL_AUDIT_MS (the rest counted in the next record).
+ * FIREWALL_AUDIT_MS (the rest counted in the next record). For the same
+ * reason a rule's hits are exact but its last use, when packets drive it,
+ * is read from the clock only at its first use and the first hit of such
+ * a window - the rest are noted at the window's end, at most
+ * FIREWALL_AUDIT_MS late (firewall.c, hit_packet_locked: a clock read
+ * costs more than the whole check).
  *
  * WHO MAY DO WHAT. Changing anything is root's only (-EPERM), checked
  * before a pointer is touched; no app or agent has a way to change a rule.
@@ -147,17 +152,35 @@ void firewall_init(void);
 bool firewall_allows_in(uint8_t protocol, uint32_t source, uint16_t port, const char *app);
 bool firewall_allows(uint8_t protocol, uint32_t source, uint16_t port);
 /* Is `peer` a blocked address (the header: replies from it are dropped)?
- * One load when there are no such rules: the cost per packet of an
- * established flow is unchanged then. */
-bool firewall_peer_blocked(uint32_t peer);
+ * One load, inline, while there are no such rules: the cost per packet of
+ * an established flow is unchanged then. */
+extern uint32_t firewall_blocked_count; /* firewall.c's, read-only here */
+bool firewall_peer_blocked_check(uint32_t peer);
+static inline bool firewall_peer_blocked(uint32_t peer)
+{
+    if (__atomic_load_n(&firewall_blocked_count, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    return firewall_peer_blocked_check(peer);
+}
 /* Is a ping from `source` answered? */
 bool firewall_allows_ping(uint32_t source);
 /* May the calling program start this (the header, "out")? `first`: a new
  * connection or a datagram to an address given with it; false for a
  * datagram on a connected socket, which only block rules can stop now
- * (its connect was checked). 0, or -EACCES (counted, audited). Programs
- * with no app and no block rules: one load, no lock. */
-int  firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port, bool first);
+ * (its connect was checked). 0, or -EACCES (counted, audited). While no
+ * rule is about what goes out and strict is off: one load, inline, no
+ * call - so a datagram's cost is unchanged. */
+#define FIREWALL_OUT_RULES   (1u << 0)
+#define FIREWALL_OUT_STRICT  (1u << 1)
+extern uint32_t firewall_out_active;    /* firewall.c's, read-only here */
+int  firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t port, bool first);
+static inline int firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port,
+                                    bool first)
+{
+    if (__atomic_load_n(&firewall_out_active, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    return firewall_outgoing_check(protocol, destination, port, first);
+}
 /* The same for the app named (NULL: a system program), without counting or
  * auditing - the outgoing check's core, for the tests and the benchmark. */
 bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,

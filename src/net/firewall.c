@@ -12,7 +12,8 @@
  * running maximum of the last port stops the walk: rules that end before
  * the port are never looked at). So 256 rules on 256 different ports cost
  * about what 16 do; rules over wide port ranges are still walked
- * (benchmark: net.fw). A reply (a segment of an established connection)
+ * (benchmark: net.fw). The clock is not read unless a timed rule exists
+ * or a rule is used for the first time in a while (hit_packet_locked). A reply (a segment of an established connection)
  * costs one load while there are no blocked addresses; with them, a
  * binary search per distinct prefix length in the sorted list of blocked
  * networks. An outgoing check (at connect, never per packet) is one load
@@ -81,8 +82,9 @@
 struct fw_rule {
     struct net_fw_rule2 r;              /* id, counters and times included   */
     uint32_t mask;                      /* of r.prefix                       */
-    uint64_t audited_hits;              /* block rules: hits already audited */
+    uint64_t noted_hits;                /* hits whose time and audit are done */
     uint32_t last_peer;                 /* block rules: the last one stopped */
+    uint32_t subject_hash;              /* of an app's name: a quick compare  */
 };
 
 /* The index for what comes in: one per protocol (TCP, UDP), sorted by
@@ -106,9 +108,12 @@ static struct spinlock fw_lock = SPINLOCK_INIT("firewall");
 static struct wait_queue fw_wake = WAIT_QUEUE_INIT(fw_wake, "firewall");
 
 /* Read without the lock on the hot paths (atomics; written under it). */
-static uint32_t blocked_count;          /* fw.blocked entries                */
+uint32_t firewall_blocked_count;        /* fw.blocked entries (firewall.h)   */
 static uint32_t out_count;              /* fw.out entries                    */
-static bool strict_on;                  /* fw.strict                         */
+static uint32_t out_block_count;        /* of them, block rules              */
+/* firewall.h's inline fast path: nonzero while anything out is decided
+ * (FIREWALL_OUT_RULES, FIREWALL_OUT_STRICT). */
+uint32_t firewall_out_active;
 static int64_t test_offset;             /* the tests' clock, minus uptime    */
 /* The tests' app for the kernel's own threads (firewall_test_app). */
 static char test_app[NET_FW_SUBJECT_MAX];
@@ -149,8 +154,9 @@ static struct {
     /* The drop list: a ring, drops[newest] the latest. */
     struct net_fw_drop drops[NET_FW_DROPS_MAX];
     size_t drop_newest, drop_count;
-    /* Audit of what packets drive (firewall.h, AUDIT). */
-    uint64_t audit_due;                 /* block summaries due (fw clock)    */
+    /* What packets drive (firewall.h, AUDIT): rules' last use and block
+     * summaries are noted when this comes (fw clock; 0: nothing waits). */
+    uint64_t usage_due;
     uint64_t refusal_window;            /* start of the burst's window       */
     uint32_t refusals_in_window;
     uint64_t refusals_unsaid;           /* not audited (over the burst)      */
@@ -198,6 +204,15 @@ static bool ended(const struct fw_rule *f, uint64_t now)
     return f->r.expires_ms != 0 && now >= f->r.expires_ms;
 }
 
+/* FNV-1a over an app's name: rules compare it before the name. */
+static uint32_t name_hash(const char *name)
+{
+    uint32_t h = 2166136261u;
+    for (; *name != '\0'; name++)
+        h = (h ^ (uint8_t)*name) * 16777619u;
+    return h;
+}
+
 static bool subject_fits(const struct fw_rule *f, const char *app)
 {
     if (f->r.subject_kind == NET_FW_SUBJECT_ANY)
@@ -222,7 +237,9 @@ static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint1
  * net thread has not looked at it yet. */
 static uint32_t profile_locked(void)
 {
-    if (fw.test_network)
+    /* Public is the floor: nothing to check (the common case on the
+     * packet path of a machine away from home, and of the tests). */
+    if (fw.profile == NET_FW_PROFILE_PUBLIC || fw.test_network)
         return fw.profile;
     if (!fw.looked || netdev_generation() != fw.net_generation)
         return NET_FW_PROFILE_PUBLIC;
@@ -282,7 +299,7 @@ static int blocked_locked(uint32_t peer, uint32_t profile, uint64_t now)
         uint8_t prefix = fw.blocked_prefixes[k];
         uint32_t key = peer & prefix_mask(prefix);
         /* The first entry of this prefix with peer >= key. */
-        size_t total = __atomic_load_n(&blocked_count, __ATOMIC_RELAXED);
+        size_t total = __atomic_load_n(&firewall_blocked_count, __ATOMIC_RELAXED);
         size_t lo = 0, hi = total;
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
@@ -322,6 +339,7 @@ static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination,
     int allow = -1;
     if (app != NULL && app[0] == '\0')
         app = NULL;
+    uint32_t app_hash = app != NULL ? name_hash(app) : 0;
     for (size_t i = 0; i < out_count; i++) {
         const struct fw_rule *f = &fw.rules[fw.out[i]];
         if (f->r.action == NET_FW_BLOCK) {
@@ -332,7 +350,7 @@ static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination,
             continue;
         }
         if (!first || app == NULL || f->r.subject_kind != NET_FW_SUBJECT_APP ||
-            strcmp(f->r.subject, app) != 0 || ended(f, now))
+            f->subject_hash != app_hash || strcmp(f->r.subject, app) != 0 || ended(f, now))
             continue;
         listed = true;                          /* in any profile: a list */
         if (fits(f, protocol, destination, port, app, profile, now) &&
@@ -350,13 +368,46 @@ static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination,
     return fw.strict ? OUT_STRICT : OUT_NO_RULES;
 }
 
+/* A hit from a system call (a connection being made): the exact time. */
 static void hit_locked(int index, uint64_t now)
 {
     if (index < 0)
         return;
     struct fw_rule *f = &fw.rules[index];
     f->r.hits++;
+    f->noted_hits = f->r.hits;
     f->r.last_used_ms = now;
+}
+
+/* A hit from a packet. Reading the clock costs more than the rest of the
+ * check together (under emulation ten times more), and a flood would pay
+ * it for every packet: so the time is read only for a rule's first use
+ * and the first hit of a FIREWALL_AUDIT_MS window; the net thread notes
+ * the rest at the window's end (note_usage): a rule's last use is then
+ * at most FIREWALL_AUDIT_MS late, its hits always exact. *now: the time
+ * if already read (0: not yet). True: the caller must ask the net thread
+ * for the window's end (netdev_stack_timer(fw.usage_due)). */
+static bool hit_packet_locked(int index, uint64_t *now)
+{
+    struct fw_rule *f = &fw.rules[index];
+    f->r.hits++;
+    bool window = fw.usage_due == 0;
+    if (!window && f->r.last_used_ms != 0)
+        return false;
+    if (*now == 0)
+        *now = firewall_now();
+    f->r.last_used_ms = *now;
+    if (!window)
+        return false;
+    fw.usage_due = *now + FIREWALL_AUDIT_MS;
+    return true;
+}
+
+/* The time when a timed rule is there to end (lock held), else 0: what
+ * the packet path needs, without a clock read in the common case. */
+static uint64_t clock_if_timed_locked(void)
+{
+    return fw.next_end != UINT64_MAX ? firewall_now() : 0;
 }
 
 /* ---------------------------------------------------------- the index -- */
@@ -374,6 +425,7 @@ static void rebuild_locked(void)
     for (size_t i = 0; i < fw.count; i++) {
         struct fw_rule *f = &fw.rules[i];
         f->mask = prefix_mask(f->r.prefix);
+        f->subject_hash = f->r.subject_kind != NET_FW_SUBJECT_ANY ? name_hash(f->r.subject) : 0;
         if (f->r.expires_ms != 0 && f->r.expires_ms < next_end)
             next_end = f->r.expires_ms;
         if (f->r.direction == NET_FW_OUT || f->r.direction == NET_FW_BOTH)
@@ -432,9 +484,15 @@ static void rebuild_locked(void)
             fw.blocked_prefixes[fw.blocked_prefix_count - 1] != fw.blocked[i].prefix)
             fw.blocked_prefixes[fw.blocked_prefix_count++] = fw.blocked[i].prefix;
     fw.next_end = next_end;
-    __atomic_store_n(&blocked_count, (uint32_t)blocked_n, __ATOMIC_RELEASE);
+    __atomic_store_n(&firewall_blocked_count, (uint32_t)blocked_n, __ATOMIC_RELEASE);
+    size_t out_blocks = 0;
+    for (size_t i = 0; i < out_n; i++)
+        out_blocks += fw.rules[fw.out[i]].r.action == NET_FW_BLOCK;
     __atomic_store_n(&out_count, (uint32_t)out_n, __ATOMIC_RELEASE);
-    __atomic_store_n(&strict_on, fw.strict, __ATOMIC_RELEASE);
+    __atomic_store_n(&out_block_count, (uint32_t)out_blocks, __ATOMIC_RELEASE);
+    __atomic_store_n(&firewall_out_active, (out_n > 0 ? FIREWALL_OUT_RULES : 0u) |
+                                           (fw.strict ? FIREWALL_OUT_STRICT : 0u),
+                     __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------- audit and log -- */
@@ -519,31 +577,32 @@ static const char *profile_name(uint32_t profile)
 
 bool firewall_allows_in(uint8_t protocol, uint32_t source, uint16_t port, const char *app)
 {
-    uint64_t now = firewall_now();
     bool timer = false;
     uint64_t flags = spin_lock_irqsave(&fw_lock);
+    if (fw.count == 0) {                        /* no rules: as the switch says */
+        bool open = !fw.enabled;
+        spin_unlock_irqrestore(&fw_lock, flags);
+        return open;
+    }
+    uint64_t now = clock_if_timed_locked();
     int allow;
     int block = decide_in_locked(protocol, source, port, app, profile_locked(), now, &allow);
     bool allowed;
     if (block >= 0) {
-        hit_locked(block, now);
+        timer = hit_packet_locked(block, &now);
         fw.rules[block].last_peer = source;
         fw.blocked_in++;
-        if (fw.audit_due == 0) {
-            fw.audit_due = now + FIREWALL_AUDIT_MS;
-            timer = true;
-        }
         allowed = false;
     } else if (!fw.enabled) {
         allowed = true;
     } else {
         allowed = allow >= 0;
         if (allowed) {
-            hit_locked(allow, now);
+            timer = hit_packet_locked(allow, &now);
             fw.allowed++;
         }
     }
-    uint64_t due = fw.audit_due;
+    uint64_t due = fw.usage_due;
     spin_unlock_irqrestore(&fw_lock, flags);
     if (timer)
         netdev_stack_timer(to_uptime(due));
@@ -555,24 +614,18 @@ bool firewall_allows(uint8_t protocol, uint32_t source, uint16_t port)
     return firewall_allows_in(protocol, source, port, NULL);
 }
 
-bool firewall_peer_blocked(uint32_t peer)
+bool firewall_peer_blocked_check(uint32_t peer)
 {
-    if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0)
-        return false;
-    uint64_t now = firewall_now();
     bool timer = false;
     uint64_t flags = spin_lock_irqsave(&fw_lock);
+    uint64_t now = clock_if_timed_locked();
     int rule = blocked_locked(peer, profile_locked(), now);
     if (rule >= 0) {
-        hit_locked(rule, now);
+        timer = hit_packet_locked(rule, &now);
         fw.rules[rule].last_peer = peer;
         fw.blocked_in++;
-        if (fw.audit_due == 0) {
-            fw.audit_due = now + FIREWALL_AUDIT_MS;
-            timer = true;
-        }
     }
-    uint64_t due = fw.audit_due;
+    uint64_t due = fw.usage_due;
     spin_unlock_irqrestore(&fw_lock, flags);
     if (timer)
         netdev_stack_timer(to_uptime(due));
@@ -583,8 +636,8 @@ bool firewall_allows_ping(uint32_t source)
 {
     if (firewall_peer_blocked(source))
         return false;
-    uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
+    uint64_t now = clock_if_timed_locked();
     uint32_t profile = profile_locked();
     int allow;
     int block = decide_in_locked(NET_FW_PROTO_ICMP, source, 0, NULL, profile, now, &allow);
@@ -592,11 +645,15 @@ bool firewall_allows_ping(uint32_t source)
      * for any protocol from that peer allows it. */
     bool allowed = block < 0 && (!fw.enabled || allow >= 0 ||
                                  (profile == NET_FW_PROFILE_HOME && fw.ping));
+    bool timer = false;
     if (block >= 0)
-        hit_locked(block, now);
+        timer = hit_packet_locked(block, &now);
     else if (allowed && fw.enabled && allow >= 0)
-        hit_locked(allow, now);
+        timer = hit_packet_locked(allow, &now);
+    uint64_t due = fw.usage_due;
     spin_unlock_irqrestore(&fw_lock, flags);
+    if (timer)
+        netdev_stack_timer(to_uptime(due));
     return allowed;
 }
 
@@ -612,13 +669,13 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
     return why == OUT_ALLOWED || why == OUT_SYSTEM || why == OUT_NO_RULES;
 }
 
-int firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port, bool first)
+int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t port, bool first)
 {
-    /* Nothing to decide: no rule is about what goes out, and strict is off
-     * (or not even an app asks). One load or two, no lock. */
-    bool rules = __atomic_load_n(&out_count, __ATOMIC_ACQUIRE) != 0;
-    bool strict = __atomic_load_n(&strict_on, __ATOMIC_ACQUIRE);
-    if (!rules && !strict)
+    /* (firewall.h's inline part saw something to decide.) A datagram on a
+     * connected socket: only a block rule can stop it - none, no lock. */
+    uint32_t active = __atomic_load_n(&firewall_out_active, __ATOMIC_ACQUIRE);
+    bool rules = (active & FIREWALL_OUT_RULES) != 0;
+    if (!first && __atomic_load_n(&out_block_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
     struct process *p = process_current();
     const char *app = p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
@@ -1109,7 +1166,7 @@ int firewall_set(uint32_t option, bool on, bool persist)
     bool was = *field;
     *field = on;
     if (was != on) {
-        rebuild_locked();                       /* strict_on */
+        rebuild_locked();                       /* firewall_out_active */
         changed_locked(persist);
     }
     spin_unlock_irqrestore(&fw_lock, flags);
@@ -1209,7 +1266,7 @@ void firewall_clear_counters(void)
     fw.drop_count = 0;
     fw.drop_newest = 0;
     for (size_t i = 0; i < fw.count; i++) {
-        fw.rules[i].r.hits = fw.rules[i].audited_hits = 0;
+        fw.rules[i].r.hits = fw.rules[i].noted_hits = 0;
         fw.rules[i].r.last_used_ms = 0;
     }
     spin_unlock_irqrestore(&fw_lock, flags);
@@ -1560,28 +1617,32 @@ static uint64_t end_rules(uint64_t now)
     return next;
 }
 
-/* Audit the block rules' new hits, one record per rule (packets drove
- * them: firewall.h, AUDIT). */
-static void audit_blocks(uint64_t now)
+/* The end of a usage window (hit_packet_locked): every rule with new hits
+ * was last used about now; block rules' new hits are audited, one record
+ * per rule (packets drove them: firewall.h, AUDIT). */
+static void note_usage(uint64_t now)
 {
     struct { uint32_t id; uint64_t hits; uint32_t peer; } said[8];
-    size_t n = 0;
+    size_t n = 0, more = 0;
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    if (fw.audit_due == 0 || now < fw.audit_due) {
+    if (fw.usage_due == 0 || now < fw.usage_due) {
         spin_unlock_irqrestore(&fw_lock, flags);
         return;
     }
-    fw.audit_due = 0;
-    size_t more = 0;
+    fw.usage_due = 0;
     for (size_t i = 0; i < fw.count; i++) {
         struct fw_rule *f = &fw.rules[i];
-        if (f->r.action != NET_FW_BLOCK || f->r.hits == f->audited_hits)
+        if (f->r.hits == f->noted_hits)
             continue;
-        if (n < sizeof said / sizeof said[0])
-            said[n++] = (typeof(said[0])){ f->r.id, f->r.hits - f->audited_hits, f->last_peer };
-        else
-            more++;
-        f->audited_hits = f->r.hits;
+        f->r.last_used_ms = now;
+        if (f->r.action == NET_FW_BLOCK) {
+            if (n < sizeof said / sizeof said[0])
+                said[n++] = (typeof(said[0])){ f->r.id, f->r.hits - f->noted_hits,
+                                               f->last_peer };
+            else
+                more++;
+        }
+        f->noted_hits = f->r.hits;
     }
     spin_unlock_irqrestore(&fw_lock, flags);
     for (size_t i = 0; i < n; i++)
@@ -1601,12 +1662,12 @@ uint64_t firewall_tick(uint64_t now_ms)
                 (!fw.looked || netdev_generation() != fw.net_generation ||
                  (fw.pending && now >= fw.next_look));
     uint64_t look_next = fw.pending ? fw.next_look : UINT64_MAX;
-    uint64_t audit = fw.audit_due != 0 ? fw.audit_due : UINT64_MAX;
+    uint64_t audit = fw.usage_due != 0 ? fw.usage_due : UINT64_MAX;
     spin_unlock_irqrestore(&fw_lock, flags);
     if (look)
         look_next = look_at_network(now);
     if (audit <= now) {
-        audit_blocks(now);
+        note_usage(now);
         audit = UINT64_MAX;
     }
     if (look_next < next)
@@ -1913,9 +1974,12 @@ static int64_t report_syscall(uint64_t user, uint64_t size)
     bool redacted = false;
     if (!root) {
         bool hide_name = !caller_sees_names();
-        if (header.network.ssid_len > 0 || !(header.network.flags & NET_FW_NETWORK_UNKNOWN))
-            redacted = true;
-        hide_network(&header.network, true, hide_name);
+        if (header.networks_up > 0) {
+            /* (A MAC not learned yet is all zeros anyway.) */
+            redacted |= !(header.network.flags & NET_FW_NETWORK_UNKNOWN) ||
+                        (hide_name && header.network.ssid_len > 0);
+            hide_network(&header.network, true, hide_name);
+        }
         for (size_t i = 0; i < written; i++) {
             if (rules[i].subject_kind != NET_FW_SUBJECT_ANY) {
                 rules[i].hits = 0;
