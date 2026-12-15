@@ -3,10 +3,18 @@
  * counters. (Also `net`: the same.)
  *
  *   ifconfig          every adapter, and network cards without a driver
+ *   net status        the network as one record (NET_REPORT), one
+ *                     `name=value` per line - for scripts and assistants
+ *   net log           every program's connections (NET_CONN_LOG): what
+ *                     went where, how much, when. Root sees every
+ *                     account's, others their own (G7, "no hidden network
+ *                     transfers")
+ *   net off / net on  the network-off switch (root): every adapter and
+ *                     Wi-Fi down in one step; loopback keeps working
  *
- * It only looks: the addresses come from DHCP by themselves (src/net/).
- * Everything comes from one system call, SYS_NET (abi/net.h):
- * NET_STATUS for the summary, NET_INFO for each adapter.
+ * The addresses come from DHCP by themselves (src/net/). Everything comes
+ * from one system call, SYS_NET (abi/net.h): NET_STATUS for the summary,
+ * NET_INFO for each adapter, NET_REPORT, NET_CONN_LOG and NET_OFF.
  */
 #include "kovalen.h"
 
@@ -95,9 +103,163 @@ static void print_dns(void)
     printf("\n");
 }
 
+static void ipv4_text(uint32_t a, char *out, size_t size)
+{
+    snprintf(out, size, "%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
+}
+
+/* `net status`: NET_REPORT, one `name=value` a line. The names are kept
+ * from one version to the next (new ones are only added). */
+static int show_report(void)
+{
+    struct net_report r;
+    int err = net_report(&r);
+    if (err < 0) {
+        printf("net: no network record (%s)\n", error_name(-err));
+        return 1;
+    }
+    static const char *const states[] = { "no-adapter", "unplugged", "link-up", "online" };
+    char a[16], b[16], c[16];
+    printf("version=%u\n", r.version);
+    printf("network=%s\n", (r.flags & NET_REPORT_OFF) ? "off" : "on");
+    if (r.flags & NET_REPORT_OFF)
+        printf("off_for_s=%lu\n", (unsigned long)((r.uptime_ms - r.off_since_ms) / 1000));
+    printf("state=%s\n", r.state <= NET_STATE_ONLINE ? states[r.state] : "?");
+    printf("adapters=%u\n", r.adapter_count);
+    for (uint32_t i = 0; i < r.adapter_count && i < NET_ADAPTERS_MAX; i++) {
+        const struct net_report_adapter *d = &r.adapters[i];
+        ipv4_text(d->ipv4, a, sizeof a);
+        ipv4_text(d->gateway, b, sizeof b);
+        printf("%s.link=%s\n", d->ifname, (d->flags & NET_ADAPTER_LINK_UP) ? "up" : "down");
+        printf("%s.speed_mbps=%u\n", d->ifname, d->speed_mbps);
+        printf("%s.ipv4=%s/%d\n", d->ifname, a, prefix(d->netmask));
+        printf("%s.gateway=%s\n", d->ifname, b);
+        printf("%s.dhcp=%s\n", d->ifname, (d->flags & NET_ADAPTER_DHCP) ? "yes" : "no");
+        printf("%s.lease_s=%u\n", d->ifname, d->lease_seconds);
+        printf("%s.rx_bytes=%lu\n%s.tx_bytes=%lu\n", d->ifname, (unsigned long)d->rx_bytes,
+               d->ifname, (unsigned long)d->tx_bytes);
+        printf("%s.rx_dropped=%lu\n%s.tx_dropped=%lu\n", d->ifname,
+               (unsigned long)d->rx_dropped, d->ifname, (unsigned long)d->tx_dropped);
+    }
+    printf("primary=%s\n", r.primary < r.adapter_count ? r.adapters[r.primary].ifname : "none");
+    printf("dns=");
+    for (uint32_t i = 0; i < r.dns_count && i < NET_DNS_SERVERS_MAX; i++) {
+        ipv4_text(r.dns_servers[i], c, sizeof c);
+        printf("%s%s", i ? "," : "", c);
+    }
+    printf("\ndomain=%s\n", r.domain);
+    static const char *const wifi[] = { "none", "unavailable", "starting", "off",
+                                        "disconnected", "connecting", "handshake", "connected" };
+    printf("wifi=%s\n", r.wifi_state <= NET_WIFI_CONNECTED ? wifi[r.wifi_state] : "?");
+    if (r.wifi_state == NET_WIFI_CONNECTED) {
+        printf("wifi.ssid=%s\n", (r.flags & NET_REPORT_SSID_HIDDEN) ? "(hidden: root or the "
+               "person logged in)" : r.wifi_ssid);
+        printf("wifi.signal_dbm=%d\nwifi.quality=%u\nwifi.channel=%u\n", r.wifi_signal_dbm,
+               r.wifi_quality, r.wifi_channel);
+    }
+    printf("firewall=%s\nfirewall.rules=%u\n", (r.flags & NET_REPORT_FIREWALL_ON) ? "on" : "off",
+           r.firewall_rules);
+    printf("firewall.dropped_tcp=%lu\nfirewall.dropped_udp=%lu\nfirewall.dropped_icmp=%lu\n",
+           (unsigned long)r.firewall_dropped_tcp, (unsigned long)r.firewall_dropped_udp,
+           (unsigned long)r.firewall_dropped_icmp);
+    printf("apps.sockets_refused=%lu\napps.undeclared=%lu\n", (unsigned long)r.sockets_refused,
+           (unsigned long)r.apps_undeclared);
+    return 0;
+}
+
+static void print_duration(uint64_t ms)
+{
+    if (ms < 10000)
+        printf("%lu.%lus", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000 / 100));
+    else if (ms < 3600000)
+        printf("%lum%02lus", (unsigned long)(ms / 60000), (unsigned long)(ms % 60000 / 1000));
+    else
+        printf("%luh%02lum", (unsigned long)(ms / 3600000), (unsigned long)(ms % 3600000 / 60000));
+}
+
+/* `net log`: NET_CONN_LOG, the ended ones first, then those open. */
+static int show_log(void)
+{
+    enum { MAX = NET_CONN_LOG_MAX + 512 };
+    struct net_conn_record *list = malloc(MAX * sizeof *list);
+    if (list == NULL) {
+        printf("net: out of memory\n");
+        return 1;
+    }
+    int n = net_conn_log(list, MAX);
+    if (n < 0) {
+        printf("net: no connection log (%s)\n", error_name(-n));
+        free(list);
+        return 1;
+    }
+    struct net_report r;
+    uint64_t now = net_report(&r) == 0 ? r.uptime_ms : 0;
+    printf("%-4s %-21s %-21s %9s %9s %8s %8s %6s  %s\n", "", "local", "remote", "in", "out",
+           "started", "lasted", "pid", "program (app)");
+    for (int i = 0; i < n && i < MAX; i++) {
+        const struct net_conn_record *c = &list[i];
+        char ip[16], local[24], remote[24];
+        ipv4_text(c->local_address, ip, sizeof ip);
+        snprintf(local, sizeof local, "%s:%u", c->local_address ? ip : "*", c->local_port);
+        ipv4_text(c->remote_address, ip, sizeof ip);
+        if (c->flags & NET_CONN_LISTEN)
+            snprintf(remote, sizeof remote, "(listening)");
+        else if (c->remote_address == 0)
+            snprintf(remote, sizeof remote, "-");
+        else
+            snprintf(remote, sizeof remote, "%s:%u%s", ip, c->remote_port,
+                     (c->flags & NET_CONN_UNCONNECTED) ? "~" : "");
+        printf("%-4s %-21s %-21s %9lu %9lu ", c->protocol == NET_FW_PROTO_TCP ? "tcp" : "udp",
+               local, remote, (unsigned long)c->bytes_in, (unsigned long)c->bytes_out);
+        printf("%7lus ", (unsigned long)(c->start_ms / 1000));
+        uint64_t end = c->end_ms ? c->end_ms : now;
+        if (end >= c->start_ms) {
+            print_duration(end - c->start_ms);
+            printf("%s", (c->flags & NET_CONN_LIVE) ? "+" : "");
+        } else {
+            printf("?");
+        }
+        printf(" %6ld  %s", (long)c->pid, c->program);
+        if (c->app[0])
+            printf(" (%s)", c->app);
+        printf("\n");
+    }
+    printf("%d connection(s): the last %d that ended, then those open ('+'). "
+           "Times are since boot; '~' a UDP socket's last peer.\n", n, NET_CONN_LOG_MAX);
+    free(list);
+    return 0;
+}
+
+static int switch_network(bool off)
+{
+    int err = net_set_off(off);
+    if (err == -EPERM) {
+        printf("net: only root may switch the network %s\n", off ? "off" : "on");
+        return 1;
+    }
+    if (err < 0) {
+        printf("net: could not switch the network %s (%s)\n", off ? "off" : "on",
+               error_name(-err));
+        return 1;
+    }
+    printf(off ? "The network is off: every adapter and Wi-Fi are down. Programs on this "
+                 "machine still reach each other (127.0.0.1). 'net on' turns it on.\n"
+               : "The network is on again; addresses come from DHCP in a moment.\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc == 2 && strcmp(argv[1], "status") == 0)
+        return show_report();
+    if (argc == 2 && strcmp(argv[1], "log") == 0)
+        return show_log();
+    if (argc == 2 && (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "on") == 0))
+        return switch_network(strcmp(argv[1], "off") == 0);
+    if (argc > 1) {
+        printf("usage: net [status | log | off | on]\n");
+        return 2;
+    }
     struct net_status status;
     if (net_status(&status) < 0) {
         printf("ifconfig: the kernel has no networking\n");
@@ -107,6 +269,9 @@ int main(int argc, char **argv)
         "no network adapter", "cable unplugged", "connected, no address yet", "online",
     };
     printf("Network: %s\n", status.state <= NET_STATE_ONLINE ? states[status.state] : "?");
+    struct net_report report;
+    if (net_report(&report) == 0 && (report.flags & NET_REPORT_OFF))
+        printf("The network is switched off ('net on' as root turns it on).\n");
 
     struct net_adapter_info adapters[NET_ADAPTERS_MAX];
     int count = net_info(adapters, NET_ADAPTERS_MAX);

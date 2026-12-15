@@ -11,9 +11,8 @@
  * runs the stack's timers.
  *
  * The thread doesn't TRUST the interrupts either (as the disk drivers
- * don't): it wakes at least every 100 ms anyway - every 10 ms for an
- * adapter whose interrupts have never arrived, so a machine with broken
- * interrupt routing still gets its packets in good time.
+ * don't), but it doesn't keep a fixed tick for that: see THE NET
+ * THREAD'S SLEEP below.
  */
 #include "drivers/net/netdev.h"
 #include "drivers/driver_list.h"
@@ -29,10 +28,11 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 
-#define POLL_MS_IRQ     100         /* interrupts seen working             */
-#define POLL_MS_NO_IRQ  10          /* polling only                        */
-#define TICK_MS         100         /* the stack's timers                  */
 #define UNSUPPORTED_MAX 4
+/* A frame found by a look no interrupt announced: the adapter's
+ * interrupts are suspect, and it is polled every NETDEV_POLL_NO_IRQ_MS
+ * for this long after the last such frame (THE NET THREAD'S SLEEP). */
+#define SUSPECT_MS      10000
 
 static struct netdev *adapters[NET_ADAPTERS_MAX];
 static size_t adapter_count;
@@ -45,13 +45,19 @@ static bool wifi_present;
 static bool init_done, thread_started;
 
 static netdev_receiver_t receiver;
-static void (*stack_tick)(uint64_t now_ms);
+static netdev_tick_t stack_tick;
+static bool offline;                    /* the network-off switch (atomic) */
 
 /* The kick: a flag and a wait queue, under one lock (wait.h explains why
- * the flag must be checked and slept on in one step). */
+ * the flag must be checked and slept on in one step). The stack's next
+ * deadline is kept under the same lock, so a deadline set by another
+ * thread (netdev_stack_timer) can't fall between the thread's last look
+ * and its sleep. */
 static struct spinlock kick_lock = SPINLOCK_INIT("net kick");
 static struct wait_queue kick_queue = WAIT_QUEUE_INIT(kick_queue, "net kick");
 static bool kicked;
+static uint64_t stack_due;              /* uptime ms; 0 = at once          */
+static uint64_t thread_laps, thread_ticks;  /* netdev_thread_stats (atomic) */
 
 /* ------------------------------------------------------------- adapters -- */
 
@@ -140,6 +146,11 @@ void netdev_receive(struct netdev *dev, const void *frame, size_t length)
         count(&dev->rx_dropped, 1);
         return;
     }
+    /* The network-off switch: what arrives goes no further. */
+    if (__atomic_load_n(&offline, __ATOMIC_ACQUIRE)) {
+        count(&dev->rx_dropped, 1);
+        return;
+    }
     /* Out of the card's memory before anyone looks at it (netdev.h). */
     memcpy(dev->rx_bounce, frame, length);
     r(dev, dev->rx_bounce, length);
@@ -154,6 +165,12 @@ int netdev_transmit(struct netdev *dev, const void *frame, size_t length)
 {
     if (length < ETH_HEADER || length > ETH_FRAME_MAX)
         return -EMSGSIZE;
+    /* The network-off switch: nothing leaves, whoever asks (ARP, DHCP,
+     * IP, a ping) - the one gate every frame passes. */
+    if (__atomic_load_n(&offline, __ATOMIC_ACQUIRE)) {
+        count(&dev->tx_dropped, 1);
+        return -ENETDOWN;
+    }
     int err = dev->ops->transmit(dev, frame, length);
     if (err < 0) {
         count(&dev->tx_dropped, 1);
@@ -164,7 +181,7 @@ int netdev_transmit(struct netdev *dev, const void *frame, size_t length)
     return 0;
 }
 
-void netdev_set_receiver(netdev_receiver_t r, void (*tick)(uint64_t now_ms))
+void netdev_set_receiver(netdev_receiver_t r, netdev_tick_t tick)
 {
     stack_tick = tick;
     __atomic_store_n(&receiver, r, __ATOMIC_RELEASE);
@@ -233,33 +250,151 @@ bool netdev_tx_hung(struct netdev_tx_watch *w, bool pending, bool link_up, uint6
 {
     if (!pending || !link_up || now_ms < w->progress_ms) {
         w->progress_ms = now_ms;
+        w->waiting = false;
+        return false;
+    }
+    if (!w->waiting) {                  /* the first look that sees them */
+        w->waiting = true;
+        w->progress_ms = now_ms;
         return false;
     }
     return now_ms - w->progress_ms >= NETDEV_TX_TIMEOUT_MS;
 }
 
+void netdev_stack_timer(uint64_t when_ms)
+{
+    uint64_t flags = spin_lock_irqsave(&kick_lock);
+    if (when_ms < stack_due) {
+        stack_due = when_ms;
+        /* Asleep or not, it looks again before it sleeps next. */
+        kicked = true;
+        wait_queue_wake_all(&kick_queue);
+    }
+    spin_unlock_irqrestore(&kick_lock, flags);
+}
+
+void netdev_set_offline(bool off)
+{
+    __atomic_store_n(&offline, off, __ATOMIC_RELEASE);
+    netdev_changed();
+    netdev_kick();
+}
+
+bool netdev_offline(void)
+{
+    return __atomic_load_n(&offline, __ATOMIC_ACQUIRE);
+}
+
+void netdev_thread_stats(uint64_t *laps, uint64_t *stack_ticks)
+{
+    *laps = __atomic_load_n(&thread_laps, __ATOMIC_RELAXED);
+    *stack_ticks = __atomic_load_n(&thread_ticks, __ATOMIC_RELAXED);
+}
+
+/*
+ * THE NET THREAD'S SLEEP (G7)
+ * The thread used to wake every 100 ms for the stack's timers, and every
+ * 10 ms while any adapter's interrupts had not been seen - which, for the
+ * Wi-Fi adapter (no interrupt of its own: the wifi thread feeds it) and
+ * for a card with nothing to say yet, was always: 91 wake-ups a second
+ * on an idle Legion, measured. Now it sleeps until the earliest of:
+ *   - a kick: an adapter's interrupt, the wifi thread's frame or link
+ *     change, the stack asking (netdev_poll_again, netdev_stack_timer);
+ *   - the stack's next deadline: its tick returns it (a lease's end, an
+ *     ARP question, a fragment's 30 s), and an adapter change runs the
+ *     tick at once (a link that went down releases a DHCP address);
+ *   - each adapter's own need: nothing for an event-driven one (wlan0);
+ *     a safety look after NETDEV_SAFETY_MS without a lap for one whose
+ *     interrupts work (NETDEV_SAFETY_IDLE_MS without a link: a cable
+ *     plugged in interrupts) - it finds a lost interrupt or a hung
+ *     transmitter (netdev_tx_hung) within a second or two; and every
+ *     NETDEV_POLL_NO_IRQ_MS for one without a handler, or whose
+ *     interrupts are SUSPECT: a look found frames that no interrupt
+ *     announced. That lasts SUSPECT_MS after the last such frame, so a
+ *     machine with broken interrupt routing still gets its packets in
+ *     good time once traffic flows, and an idle one stops polling.
+ * An adapter whose interrupts were never seen is not suspect just for
+ * that: QEMU's e1000 (INTx, not proven) and an unplugged card have
+ * nothing to interrupt about. Until it says something it gets the safety
+ * looks; its first frame without an interrupt makes it suspect.
+ */
+struct poll_state {
+    uint64_t interrupts;                /* the adapter's count at the last lap */
+    uint64_t rx_packets;
+    uint64_t suspect_until;             /* uptime ms; 0 = not suspect        */
+};
+
+/* After polling `dev`: when must it be polled next, at the latest? */
+static uint64_t adapter_deadline(struct netdev *dev, struct poll_state *st, uint64_t now,
+                                 uint64_t irq_before, uint64_t rx_before)
+{
+    if (dev->event_driven)
+        return UINT64_MAX;
+    if (!dev->has_irq)
+        return now + NETDEV_POLL_NO_IRQ_MS;
+    uint64_t irq_now = __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED);
+    uint64_t rx_now = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
+    /* Frames this lap, and not one interrupt since the lap before: they
+     * came unannounced. (A frame and its interrupt racing the lap can
+     * make a working card look suspect for SUSPECT_MS: a few hundred
+     * extra looks, never a lost frame.) */
+    if (rx_now != rx_before && irq_now == st->interrupts && irq_before == st->interrupts)
+        st->suspect_until = now + SUSPECT_MS;
+    st->interrupts = irq_now;
+    st->rx_packets = rx_now;
+    if (st->suspect_until > now)
+        return now + NETDEV_POLL_NO_IRQ_MS;
+    st->suspect_until = 0;
+    return now + (dev->link_up ? NETDEV_SAFETY_MS : NETDEV_SAFETY_IDLE_MS);
+}
+
 static int net_thread(void *unused)
 {
     (void)unused;
-    uint64_t next_tick = 0;
+    static struct poll_state state[NET_ADAPTERS_MAX];
+    uint64_t seen_generation = 0;
     for (;;) {
-        uint32_t interval = POLL_MS_IRQ;
+        __atomic_fetch_add(&thread_laps, 1, __ATOMIC_RELAXED);
+        uint64_t wake = UINT64_MAX;
         size_t n = netdev_count();
         for (size_t i = 0; i < n; i++) {
             struct netdev *dev = adapters[i];
+            uint64_t irq_before = __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED);
+            uint64_t rx_before = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
             dev->ops->poll(dev);
-            if (!dev->has_irq || __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED) == 0)
-                interval = POLL_MS_NO_IRQ;
+            uint64_t due = adapter_deadline(dev, &state[i], timer_uptime_ms(), irq_before,
+                                            rx_before);
+            if (due < wake)
+                wake = due;
         }
+        /* The stack's timers: due, or an adapter changed (its link, its
+         * address). The deadline is taken (set to "none") before the tick
+         * runs, so one set meanwhile by another thread is kept. */
         uint64_t now = timer_uptime_ms();
-        if (now >= next_tick) {
-            next_tick = now + TICK_MS;
-            if (stack_tick != NULL)
-                stack_tick(now);
-        }
+        uint64_t generation_now = netdev_generation();
         uint64_t flags = spin_lock_irqsave(&kick_lock);
-        if (!kicked)
-            wait_queue_wait(&kick_queue, &kick_lock, timer_deadline_ms(interval));
+        bool run = stack_tick != NULL && (now >= stack_due || generation_now != seen_generation);
+        if (run)
+            stack_due = UINT64_MAX;
+        spin_unlock_irqrestore(&kick_lock, flags);
+        if (run) {
+            seen_generation = generation_now;
+            __atomic_fetch_add(&thread_ticks, 1, __ATOMIC_RELAXED);
+            uint64_t next = stack_tick(now);
+            flags = spin_lock_irqsave(&kick_lock);
+            if (next < stack_due)
+                stack_due = next;
+            spin_unlock_irqrestore(&kick_lock, flags);
+        }
+        flags = spin_lock_irqsave(&kick_lock);
+        if (stack_due < wake)
+            wake = stack_due;
+        if (!kicked) {
+            now = timer_uptime_ms();
+            if (wake > now)
+                wait_queue_wait(&kick_queue, &kick_lock,
+                                wake == UINT64_MAX ? WAIT_FOREVER : timer_deadline_ms(wake - now));
+        }
         kicked = false;
         spin_unlock_irqrestore(&kick_lock, flags);
     }

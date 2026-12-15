@@ -23,6 +23,7 @@
  */
 #include "net/service.h"
 #include "net/net.h"
+#include "net/netaccess.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "proc/process.h"
@@ -294,7 +295,9 @@ static void adapter_state(uint32_t index, struct net_svc_adapter *out)
     struct netdev *dev = netdev_at(index);
     if (dev != NULL) {
         memcpy(out->mac, dev->mac, sizeof out->mac);
-        out->flags = (dev->link_up ? NET_SVC_ADAPTER_LINK : 0) |
+        /* The network-off switch (netaccess.h): no link as far as netk is
+         * concerned, so it stops DHCP and asks again when it is on. */
+        out->flags = (dev->link_up && !netaccess_is_off() ? NET_SVC_ADAPTER_LINK : 0) |
                      (dev->wireless ? NET_SVC_ADAPTER_WIRELESS : 0) |
                      (dev->ip.from_dhcp ? NET_SVC_ADAPTER_FROM_DHCP : 0);
         out->address = dev->ip.address;
@@ -446,7 +449,7 @@ static int64_t set_address(uint64_t user_in)
     struct netdev *dev = netdev_at(a.adapter);
     if (dev == NULL)
         result = -ENODEV;
-    else if (a.address != 0 && !dev->link_up)
+    else if (a.address != 0 && (!dev->link_up || netaccess_is_off()))
         result = -ENETDOWN;
     else if (a.address == 0 && !dev->ip.from_dhcp)
         result = 0;                     /* not netk's to release              */

@@ -169,6 +169,25 @@ confirmed by measuring on the Legion:
   second while sound plays (5 ms periods, polled LPIB).
 - **The kernel watchdog wakes once a second.** The kit uses that wake-up
   rather than adding one of its own.
+- **The `net` thread woke 91 times a second on an idle Legion** (measured
+  with this kit). It polled every adapter every 10 ms while any adapter's
+  interrupts had not been seen - always, because Wi-Fi's adapter (`wlan0`)
+  has no interrupt of its own: the `wifi` thread feeds it - and ran the
+  stack's timers every 100 ms. G7 made it sleep until its next real
+  deadline (`src/drivers/net/netdev.c`, THE NET THREAD'S SLEEP): `wlan0`
+  is event-driven (the `wifi` thread kicks for every frame and link
+  change), a card with working interrupts gets one safety look a second
+  with its link up and one every 5 s without, and the stack's timers (a
+  DHCP lease's end, ARP's questions, a fragment's 30 s) set the deadline
+  themselves. The `inet` thread (TCP's timers) no longer wakes once a
+  second with no timer running. On QEMU's e1000 (benchmark `net.power`):
+  91 -> 1 a second idle, 76 -> 1 with an idle TCP connection.
+  **On the Legion, `power report` should show the `net` thread at about
+  0-1 wake-ups a second while idle** (0.2 from the Realtek's safety look
+  with no cable; none from Wi-Fi), plus one per burst of received frames
+  while traffic flows. The `wifi` thread is separate: about 10 a second
+  while connected (its own safety interval, `POLL_IRQ_SAFETY_MS`; K399's
+  power save work is where that changes).
 
 ## Where to see it
 

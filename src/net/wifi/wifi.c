@@ -164,6 +164,9 @@ static struct {
      * one start to the next. `radio_chosen`: switched since the file was
      * last read, so what the file says when it is read doesn't win. */
     bool radio_off_saved, radio_chosen;
+    /* The network-off switch (net/netaccess.c, P5): the radio is held off
+     * whatever the saved switch says, which stays as it was. */
+    bool held_off;
     struct ring rx, to_air, to_stack;
     bool link_wanted;
     uint64_t rx_dropped;
@@ -1785,9 +1788,12 @@ static void apply_saved_radio(void)
 {
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     bool off = sta.saved_loaded && sta.radio_off_saved;
+    bool held = sta.held_off;
     spin_unlock_irqrestore(&sta.lock, flags);
     if (off && sta.device_ok && sta.radio_on)
         radio_off(" (it was left off)");
+    else if (held && sta.device_ok && sta.radio_on)
+        radio_off(" (the network is off)");
 }
 
 static void start_device(void)
@@ -1863,9 +1869,12 @@ static void handle_requests(void)
         secure_zero(pmk, sizeof pmk);
         return;
     }
+    flags = spin_lock_irqsave(&sta.lock);
+    bool held = sta.held_off;
+    spin_unlock_irqrestore(&sta.lock, flags);
     if (r & REQ_RADIO_OFF && sta.radio_on)
-        radio_off("");
-    if (r & REQ_RADIO_ON && !sta.radio_on) {
+        radio_off(held ? " (the network is off)" : "");
+    if (r & REQ_RADIO_ON && !sta.radio_on && !held) {
         wifi_log(KLOG_INFO, "radio switching on");
         int err = sta.hw->ops->start(sta.hw);
         if (err < 0) {
@@ -2176,6 +2185,12 @@ int wifi_attach(struct wifi_hw *hw)
         dev->ops = &wlan_ops;
         dev->wireless = true;
         dev->has_irq = false;
+        /* No interrupt of its own, but nothing arrives unannounced: the
+         * wifi thread kicks the net thread for every frame it queues for
+         * the stack and every link change (handle_data, set_link). So it
+         * is never polled on a timer (netdev.c, THE NET THREAD'S SLEEP;
+         * G7: 91 wake-ups a second on an idle Legion before). */
+        dev->event_driven = true;
         int err = netdev_register(dev);
         if (err < 0)
             return err;
@@ -2458,6 +2473,22 @@ int wifi_enable(bool on)
     if (changed)
         sta.next_store_try = 0;
     return 0;
+}
+
+int wifi_hold_off(bool off)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.held_off = off;
+    /* Off: down now. On: back as the saved switch says (on unless it was
+     * switched off). Nothing is saved: the switch itself is not changed. */
+    if (off)
+        sta.requests |= REQ_RADIO_OFF;
+    else if (!sta.radio_off_saved)
+        sta.requests |= REQ_RADIO_ON;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return wifi_present() ? 0 : -ENODEV;
 }
 
 void wifi_set_store_path(const char *path)

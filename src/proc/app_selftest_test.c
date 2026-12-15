@@ -39,6 +39,7 @@
 #include "lib/string.h"
 #include "test/ktest.h"
 #include "test/app_install.h"
+#include "net/netaccess.h"
 
 #define INSTALLED       "/InstalledApps"
 #define OUT             "/tmp/app-selftest.out"
@@ -378,12 +379,14 @@ static bool test_package(const char *path)
     return ok;
 }
 
-KTEST(app_packages_install_selftest_and_uninstall)
+/* Every package on the test disk through test_package: how many failed,
+ * -1 when there are none (TEST_KAPPS). */
+static int test_every_package(void)
 {
     struct vfs_file *dir;
     if (vfs_open(KTEST_APPS_DIR, FILE_READ | FILE_DIRECTORY, &dir) < 0) {
         kprintf("app selftest: no packages (TEST_KAPPS): nothing to test\n");
-        return;
+        return -1;
     }
     static char paths[8][FILE_PATH_MAX];
     size_t count = 0;
@@ -400,5 +403,22 @@ KTEST(app_packages_install_selftest_and_uninstall)
             failed++;
     kprintf("app selftest: %d of %d package%s passed\n", (int)count - failed, (int)count,
             count == 1 ? "" : "s");
-    KCHECK_EQ(failed, 0);
+    return failed;
+}
+
+KTEST(app_packages_install_selftest_and_uninstall)
+{
+    int failed = test_every_package();
+    KCHECK(failed <= 0);
+}
+
+/* Offline first (docs/AI.md P5; G7): with the network switched off
+ * (net/netaccess.h) the desktop starts and every app installs, passes its
+ * self-test and uninstalls, as with it on. */
+KTEST(app_packages_and_the_desktop_work_with_the_network_off)
+{
+    KCHECK_EQ(netaccess_set_off(true), 0);
+    int failed = test_every_package();
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    KCHECK(failed <= 0);
 }

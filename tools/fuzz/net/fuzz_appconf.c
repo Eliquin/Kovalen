@@ -13,13 +13,21 @@
  *   - what it accepts obeys the rules: a good name (no '/', no leading
  *     '.'), a program path inside the folder (no "..", not absolute), an
  *     icon that is such a path too, no control characters in any field;
- *   - the same text parses the same way again (no hidden state).
+ *   - the same text parses the same way again (no hidden state);
+ *   - the kernel's own reader of the `network` line (src/security/
+ *     apps_list.c, apps_conf_network: it decides whether the app gets
+ *     sockets) never fails on, and agrees with, every file this parser
+ *     accepts - a file the installer let in can't mean one thing to the
+ *     installer and another to the kernel; on any other input it answers
+ *     a known value or -EINVAL, and never reads out of bounds.
  */
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include "fuzz_net.h"
 #include "appconf.h"
+#include "security/apps.h"
+#include "abi/errno.h"
 
 const char *fuzz_target_name = "appconf";
 
@@ -82,6 +90,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
               strcmp(conf.title, again.title) == 0 && strcmp(conf.icon, again.icon) == 0 &&
               strcmp(conf.version, again.version) == 0 &&
               strcmp(conf.description, again.description) == 0);
+    int network = apps_conf_network(text, size);
+    CHECK(network == -EINVAL || network == APPS_NETWORK_UNDECLARED ||
+          network == APPS_NETWORK_YES || network == APPS_NETWORK_NO);
+    if (r == 0) {
+        CHECK(conf.network <= APPCONF_NETWORK_NO);
+        CHECK(network == (int)conf.network);
+    }
     free(text);
     return 0;
 }

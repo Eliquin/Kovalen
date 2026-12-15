@@ -135,7 +135,7 @@ An app is a folder:
 
 * `app.conf` (strict; `user/include/appconf.h`): `name`, `version`,
   `program`, `title`, `icon`, `description`, optionally `terminal`,
-  `requires` (section 1) and `selftest` (section 3).
+  `requires` (section 1), `selftest` (section 3) and `network` (below).
 * The program.
 * Anything else it needs, such as its icon, `defaults/` and `licenses/`.
 
@@ -148,6 +148,39 @@ An installed app runs by its name: for a bare name, `process.c` looks in
 `/bin` first, then in the installed apps. So Files, Search and drag and
 drop start it just as they start a system program. An app's name must
 not be a program in `/bin`.
+
+**The network line (G7, docs/AI.md FR-05).** An app says whether it
+uses the network:
+
+```
+network = yes        # it does
+network = no         # it never does
+```
+
+The kernel reads this line itself, at every start of the app's program,
+from the folder the hash rule has just checked
+(`src/security/apps.h`, THE NETWORK LINE; `src/net/netaccess.h`):
+
+* `network = no`: the app gets no IP socket (`SOCKET_CREATE`, TCP and
+  UDP, loopback included) and no ping (`NET_PING`): `-EACCES`. The
+  first refusal of each process is written to the kernel log and the
+  security log; `net status` counts them all. A program the app starts
+  is refused too, even one from `/bin`: otherwise the app would only have
+  to start `/bin/fetch`. A socket handle given to it by a program that
+  has the network still works (that program chose to share it).
+* `network = yes`: the network as usual.
+* No line: the network as usual **for now** (the owner's decision, G7:
+  nothing that works today breaks). The kernel log says once per app
+  per boot that the app should declare it. A later version may refuse
+  undeclared apps, so every app should have the line.
+* A line the kernel can't read (twice, another word, a damaged file):
+  no network. The installer refuses such a file anyway.
+
+The check is made once per socket, when it is made: the answer cannot
+change while the program runs, so nothing is checked per packet.
+Programs in `/bin` are the system's and keep the network. An older
+Kovalen's installer does not know the line and refuses the package
+("an unknown key"); install it on this version or later.
 
 A settings default under `/res/defaults` is part of the image, so an app
 does not get one. It has its defaults built in, as settings already

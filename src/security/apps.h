@@ -93,7 +93,35 @@ struct app_entry {
     uint8_t hash[64];
 };
 
+/*
+ * THE NETWORK LINE (docs/AI.md FR-05; G7). An app's app.conf may say
+ *   network = yes        it needs the network
+ *   network = no         it never uses it: the kernel refuses it sockets
+ * (user/include/appconf.h has the whole file). The kernel reads only this
+ * line, at every start of the app's program, from the app's folder - the
+ * same folder the hash rule has just checked (app.conf is in the
+ * manifest), so the line is the one that was installed. Without the line
+ * the app keeps the network for now (the owner's decision, G7), and the
+ * log says so once per app per boot. Programs in /bin are the system's
+ * and keep it. net/netaccess.c applies the answer.
+ */
+#define APPS_CONF_FILE        "app.conf"
+#define APPS_CONF_MAX         4096        /* = APPCONF_MAX (appconf.h)       */
+enum apps_network {
+    APPS_NETWORK_UNDECLARED = 0,          /* no `network` line               */
+    APPS_NETWORK_YES        = 1,
+    APPS_NETWORK_NO         = 2,
+};
+
 /* ------------------------------------------- apps_list.c (no kernel) -- */
+
+/* The `network` line of an app.conf's text: an enum apps_network, or
+ * -EINVAL when the file is not one the installer could have accepted
+ * around that line (longer than APPS_CONF_MAX, a control character, a
+ * line that is not `key = value`, the line twice, a value other than
+ * yes or no). For every file appconf_parse accepts, the answer is its
+ * `network` field (the fuzzer checks both against each other). */
+int    apps_conf_network(const char *text, size_t size);
 
 bool apps_name_ok(const char *name);
 bool apps_program_ok(const char *program);
@@ -145,6 +173,15 @@ int  apps_check_image(struct vfs_file *image, char *why, size_t why_size);
 uint64_t apps_test_hashes(void);
 /* The last reason the app NAME was refused, for `run` (false: none). */
 bool apps_refusal(const char *name, char *why, size_t why_size);
+
+/* The installed app whose folder holds the open file `image` (a program
+ * the hash rule let run): its name to `app_out` (APPS_NAME_MAX + 1) and
+ * its network line (enum apps_network). 0; -ENOENT if `image` is not in
+ * an app's folder (a system program); another error if app.conf could
+ * not be read or is damaged (-EINVAL) - the caller then refuses the
+ * network, as for "no" (net/netaccess.c). A missing app.conf is
+ * APPS_NETWORK_UNDECLARED. */
+int  apps_network_of(const struct vfs_file *image, char *app_out, int *network_out);
 
 /* spawn's "NAME": the program of the installed app NAME
  * ("/InstalledApps/NAME/PROGRAM", FILE_PATH_MAX), if there is one. */

@@ -85,16 +85,21 @@ void net_set_address(struct netdev *dev, const struct netdev_ipv4 *ip);
 
 /* --- for the layers above (ip.c; inet.h explains the lock order) --- */
 extern struct spinlock net_lock;
+/* NET_DNS's answer (takes the net lock): the name servers and domain of
+ * the first adapter online whose address came with them. */
+struct net_dns_info;
+void net_get_dns_info(struct net_dns_info *out);
 /* Net lock held: which adapter and next machine for `destination`; the
  * MAC address ARP knows for `address` (NULL: not known); ask for it. */
 int  net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop);
 const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address);
 void net_arp_request(struct netdev *dev, uint32_t address);
 /* ip.c: every IPv4 frame (net lock NOT held); a MAC became known and the
- * ~100 ms tick (net lock held). */
+ * stack's timers (net lock held; returns the next deadline, uptime ms,
+ * UINT64_MAX for none - netdev.h, netdev_set_receiver). */
 void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length);
 void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac);
-void ip_tick(uint64_t now_ms);
+uint64_t ip_tick(uint64_t now_ms);
 /* What ip.c hands back to this file: ICMP echo and DHCP (takes the lock). */
 void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length);
 

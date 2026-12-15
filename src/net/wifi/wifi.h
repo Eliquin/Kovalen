@@ -177,6 +177,11 @@ static inline bool wifi_auto_better(unsigned p, int dbm, unsigned best_p, int be
     return p != best_p ? p > best_p : dbm > best_dbm;
 }
 int      wifi_enable(bool on);
+/* The network-off switch (net/netaccess.c): hold the radio off (true), or
+ * let it be as the saved switch says (false). The saved switch is not
+ * changed; while held, wifi_enable(true) is remembered but the radio
+ * stays off. 0, or -ENODEV without a Wi-Fi device (nothing to hold). */
+int      wifi_hold_off(bool off);
 
 /* Where saved networks (and the radio switch, K151) live: root's settings folder (root's /config),
  * which only root can read. Settable for the tests. */

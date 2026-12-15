@@ -33,6 +33,16 @@
  *                                    tests run it, installed, on the
  *                                    desktop; it passes with exit code 0
  *                                    (docs/APPS-SDK.md section 3)
+ *   network     = yes                (optional) yes: the app uses the
+ *                                    network; no: it never does, and the
+ *                                    kernel refuses it (and every program
+ *                                    it starts) IP sockets and pings
+ *                                    with -EACCES. Not given: it keeps
+ *                                    the network for now, and the kernel
+ *                                    log says it should say (docs/APPS-
+ *                                    SDK.md section 2, G7). The kernel
+ *                                    reads this line itself
+ *                                    (security/apps.h, THE NETWORK LINE)
  *
  * The look of the settings files (settings.h: `key = value`, a value may
  * be in double quotes with \" and \\), but STRICT, as the list of
@@ -62,6 +72,10 @@
 #define APPCONF_TERMINAL_MAX 64
 #define APPCONF_SELFTEST_MAX 64
 #define APPCONF_REQUIRES_MAX 9999       /* a sane bound, not a version */
+/* `network`: the same numbers as the kernel's enum apps_network. */
+#define APPCONF_NETWORK_UNDECLARED 0
+#define APPCONF_NETWORK_YES        1
+#define APPCONF_NETWORK_NO         2
 
 struct appconf {
     char name[APPCONF_NAME_MAX + 1];
@@ -73,6 +87,7 @@ struct appconf {
     char terminal[APPCONF_TERMINAL_MAX + 1];    /* "" if a window app */
     char selftest[APPCONF_SELFTEST_MAX + 1];    /* "" if none */
     unsigned requires;                          /* 1 if not given */
+    unsigned network;                           /* APPCONF_NETWORK_* */
 };
 
 /* 0, or -1 with `why` (may be NULL) saying which line and why. */
