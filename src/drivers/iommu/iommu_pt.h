@@ -57,10 +57,14 @@ int  iommu_pt_init(struct iommu_pagetable *pt, unsigned levels, bool coherent);
 /*
  * Map `pages` pages of size 2^page_shift (12, 21 or 30) at iova to phys,
  * with access IOMMU_ACCESS_*. All or nothing: on an error nothing new is
- * mapped (the tables it grew stay, empty). Mapping an address that is
- * already mapped to the SAME place with the same rights is allowed (two
- * firmware regions may overlap); to anywhere else it is -EBUSY.
- * -EINVAL for misaligned or out-of-range addresses, -ENOMEM.
+ * mapped (the tables it grew stay, empty). An address that is already
+ * mapped is refused, even to the same place (G6): two owners of one leaf
+ * would mean the first unmap takes it from the other while it still
+ * uses it, and mapped_pages would count it once. -EEXIST for the same
+ * place, -EBUSY for somewhere else (or a large page in the way); callers
+ * that may overlap themselves (two firmware regions) map only what
+ * iommu_pt_lookup says is not mapped yet. -EINVAL for misaligned or
+ * out-of-range addresses, -ENOMEM.
  */
 int  iommu_pt_map(struct iommu_pagetable *pt, uint64_t iova, phys_addr_t phys, size_t pages,
                   unsigned access, unsigned page_shift);

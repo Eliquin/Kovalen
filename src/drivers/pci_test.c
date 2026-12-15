@@ -16,6 +16,7 @@
  */
 #include "test/ktest.h"
 #include "drivers/pci.h"
+#include "boot/boot_info.h"
 #include "arch/x86_64/cpu.h"
 
 KTEST(pci_polled_devices_keep_intx_off)
@@ -68,4 +69,77 @@ KTEST(pci_untracked_device_reads_as_not_enabled)
         return;
     struct pci_device copy = *pci_device_at(0);
     KCHECK_EQ(pci_intx_state(&copy), PCI_INTX_NOT_ENABLED);
+}
+
+/* G6: the device that shows the boot picture had its decoding left on
+ * while its BARs were sized, and the framebuffer is inside one of them. */
+KTEST(pci_boot_picture_device_is_found_and_kept_decoding)
+{
+    const struct boot_info *boot = boot_info();
+    bool display = false;
+    for (size_t i = 0; i < pci_device_count(); i++)
+        display |= pci_device_at(i)->class_code == 0x03;
+    const struct pci_device *d = pci_picture_device();
+    if (!boot->framebuffer_present || !display) {
+        KCHECK(d == NULL);
+        return;
+    }
+    KCHECK(d != NULL);
+    KCHECK_EQ(d->class_code, 0x03);
+    KCHECK(pci_read16(d, 0x04) & 0x2);                  /* memory decoding on */
+    bool inside = false;
+    for (int b = 0; b < 6; b++) {
+        const struct pci_bar *bar = &d->bars[b];
+        inside |= !bar->is_io && bar->size != 0 && boot->framebuffer_physical >= bar->address &&
+                  boot->framebuffer_physical - bar->address < bar->size;
+    }
+    KCHECK(inside);
+}
+
+/* G6: devices kept out. A device the IOMMU stopped gets no bus mastering
+ * from pci_enable; a held-off one is not enabled at all and pci_find_class
+ * skips it; a powered-off one's configuration space is not touched. */
+KTEST(pci_forbidden_held_and_powered_off_devices)
+{
+    const struct pci_device *d = NULL;
+    for (size_t i = 0; i < pci_device_count() && d == NULL; i++) {
+        const struct pci_device *p = pci_device_at(i);
+        if (p->vendor_id == 0x1234 && p->device_id == 0x11E8)    /* QEMU's edu: no driver */
+            d = p;
+    }
+    if (d == NULL)
+        return;
+    /* As it was, with INTx kept off: pci_enable below marks it enabled
+     * and polled (K66). */
+    uint16_t command = (uint16_t)(pci_read16(d, 0x04) | 0x0400);
+    pci_forbid_dma(d, true);
+    pci_enable(d, true);
+    bool forbidden_ok = !(pci_read16(d, 0x04) & 0x4) && (pci_read16(d, 0x04) & 0x2);
+    pci_forbid_dma(d, false);
+    pci_enable(d, true);
+    bool allowed_ok = (pci_read16(d, 0x04) & 0x4) != 0;
+    pci_write16(d, 0x04, command);
+
+    pci_hold_off(d, true);
+    const struct pci_device *found = NULL;
+    for (size_t n = 0; (found = pci_find_class(d->class_code, d->subclass, 0xFF, n)) != NULL;
+         n++)
+        if (found == d)
+            break;
+    pci_enable(d, true);
+    bool held_ok = found == NULL && pci_read16(d, 0x04) == command && pci_held_off(d);
+    pci_hold_off(d, false);
+
+    uint32_t id = pci_read32(d, 0x00);
+    pci_set_powered_off(d, true);
+    bool off_ok = pci_read32(d, 0x00) == 0xFFFFFFFFu && pci_powered_off(d);
+    pci_write16(d, 0x04, 0x0007);               /* dropped */
+    pci_set_powered_off(d, false);
+    off_ok &= pci_read16(d, 0x04) == command && pci_read32(d, 0x00) == id;
+    pci_write16(d, 0x04, command);
+
+    KCHECK(forbidden_ok);
+    KCHECK(allowed_ok);
+    KCHECK(held_ok);
+    KCHECK(off_ok);
 }

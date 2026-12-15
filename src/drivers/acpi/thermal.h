@@ -4,7 +4,10 @@
  *
  * WHAT IT READS (through the firmware's AML, aml.h; methods of the
  * read-only list only, acpi_aml_eval_safe)
- *   - every ACPI thermal zone (ThermalZone objects): _TMP, _CRT, _STR;
+ *   - every ACPI thermal zone (ThermalZone objects): _TMP, _CRT, _HOT, _STR;
+ *     a zone at or above _CRT for two readings in a row shuts the machine
+ *     down cleanly; at _HOT it is flagged and logged (thermal.c, CRITICAL
+ *     AND HOT);
  *   - every present Intel DPTF sensor (INT3403, and the newer platforms'
  *     INTC1043/INTC1046/INTC1062/INTC10A1 of the same driver): _TMP,
  *     _STR. The Legion 5 15IMH6 has seven (\_SB.PCI0.LPCB.EC0.SEN1-SEN7)
@@ -60,6 +63,12 @@ void thermal_firmware_read(struct hwinfo_firmware *out);
 bool thermal_backlight_settable(void);
 int  thermal_backlight_set(uint32_t percent);
 
+/* The _BCL level to ask _BCM for, for `percent` (0-100) of brightness:
+ * the nearest of `levels` (the list after _BCL's two AC/battery entries),
+ * never 0 when a higher level exists. Levels up to 100 are percentages,
+ * as ACPI says; a list that goes higher is the hardware's own steps, and
+ * `percent` is a share of its highest. (pure) */
+uint32_t thermal_bcl_level_for(const uint16_t *levels, uint32_t count, uint32_t percent);
 /* Is this _TMP answer (tenths of a kelvin) a temperature? (pure) */
 bool thermal_value_ok(uint64_t decikelvin);
 /* An _STR answer (a Unicode buffer, as ACPI says, or a string) as

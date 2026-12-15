@@ -95,6 +95,29 @@ void pci_intx(const struct pci_device *d, bool enabled);
  * for a driver giving up a whole device before freeing its buffers. */
 void pci_stop_dma(const struct pci_device *d);
 
+/*
+ * Devices kept out (pci.c, DEVICES KEPT OUT; G6).
+ *   pci_forbid_dma(d, true): stop its DMA now (pci_stop_dma) and for good:
+ *       pci_enable leaves bus mastering off. The IOMMU uses it for a
+ *       device it quarantined or whose unit failed; false lifts it (tests).
+ *   pci_hold_off(d, true): no driver may take it - pci_enable refuses,
+ *       pci_find_class skips it (dgpu=off: the NVIDIA GPU's functions).
+ *       A driver that walks pci_device_at itself must check pci_held_off.
+ *   pci_set_powered_off(d, true): it is powered off; its configuration
+ *       space is not touched through this file (reads give all ones,
+ *       writes are dropped) until set false again.
+ */
+void pci_forbid_dma(const struct pci_device *d, bool forbidden);
+bool pci_dma_forbidden(const struct pci_device *d);
+void pci_hold_off(const struct pci_device *d, bool held);
+bool pci_held_off(const struct pci_device *d);
+void pci_set_powered_off(const struct pci_device *d, bool off);
+bool pci_powered_off(const struct pci_device *d);
+
+/* The device that shows the boot picture (the framebuffer is in one of
+ * its BARs), whose decoding pci_init never switched off; NULL if none. */
+const struct pci_device *pci_picture_device(void);
+
 /* What the device's driver asked for (for the kernel tests). */
 enum pci_intx_state {
     PCI_INTX_NOT_ENABLED,           /* no driver called pci_enable           */

@@ -16,6 +16,14 @@
  *               or fails (a division by zero) when they ask it to
  *   \_SB.KTS2   another INT3403 without a _TMP (a charger participant)
  *   \_TZ.KTZ0   an ACPI thermal zone: _TMP 45.0 C, _CRT 100.0 C
+ *   \_TZ.KTZ1   a thermal zone whose _TMP the tests set (KTST.ZTMP, 40.0 C
+ *               until then), _HOT 90.0 C and _CRT 95.0 C: the critical
+ *               shutdown and the _HOT warning (thermal.c, thermal_test.c)
+ *   \_SB.KPEG   a PCI Express root port's power for D3cold, as the
+ *               Legion's \_SB.PCI0.PEG0 has it for the NVIDIA GPU: _PR3
+ *               names the power resource \_SB.KPG0, whose _ON/_OFF the
+ *               tests count (KTST.PGON/PGOF) and whose _STA follows them
+ *               (src/drivers/dgpu.c, dgpu_test.c)
  *   \_SB.KGFX.KLCD  a display with a backlight: _BCL (AC 80, battery 50,
  *               levels 0-100 by 10), _BQC (KTST.BQCV)
  *               (src/drivers/acpi/thermal.c reads these four, read only)
@@ -24,7 +32,8 @@
  *               the loop limit must stop it), STMP (KTS1's temperature
  *               and whether its _TMP fails), MRD4/MWR4 (a dword of
  *               physical memory through a region declared inside the
- *               method: acpi_os.c's kept mappings)
+ *               method: acpi_os.c's kept mappings), LOOP (a While loop
+ *               of Arg0 rounds: the interpreter's speed, platform_bench.c)
  *   \_SB.KCPU   a processor's idle states for src/arch/x86_64/
  *               cpu_power_test.c: _OSC (keeps the capabilities it was
  *               given in OSCC) and a _CST as a Comet Lake laptop's
@@ -387,6 +396,26 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
             Name (TMPV, 0x0C3C)         /* KTS1's _TMP: 40.0 C, as the Legion's SEN1 */
             Name (TFAL, Zero)           /* 1: KTS1's _TMP fails */
             Name (BQCV, 70)             /* the backlight's level now */
+            Name (ZTMP, 0x0C3C)         /* KTZ1's _TMP: 40.0 C until a test sets it */
+            Name (PGST, One)            /* KPG0 is on (as firmware leaves a dGPU) */
+            Name (PGON, Zero)           /* how often KPG0._ON ran */
+            Name (PGOF, Zero)           /* how often KPG0._OFF ran */
+            Method (SZTM, 1, NotSerialized)
+            {
+                ZTMP = Arg0
+            }
+
+            /* Arg0 rounds of a While loop: what the interpreter costs. */
+            Method (LOOP, 1, NotSerialized)
+            {
+                Local0 = Zero
+                While ((Local0 < Arg0))
+                {
+                    Local0++
+                }
+
+                Return (Local0)
+            }
             Method (STMP, 2, NotSerialized)
             {
                 TMPV = Arg0
@@ -454,8 +483,57 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
         }
     }
 
+    Scope (\_SB)
+    {
+        /* The power resource of a root port's D3cold (_PR3). */
+        PowerResource (KPG0, 0x00, 0x0000)
+        {
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (\_SB.KTST.PGST)
+            }
+
+            Method (_ON, 0, NotSerialized)
+            {
+                \_SB.KTST.PGST = One
+                \_SB.KTST.PGON++
+            }
+
+            Method (_OFF, 0, NotSerialized)
+            {
+                \_SB.KTST.PGST = Zero
+                \_SB.KTST.PGOF++
+            }
+        }
+
+        Device (KPEG)
+        {
+            Name (_HID, "KOV0003")
+            Name (_PR0, Package (0x01) { \_SB.KPG0 })
+            Name (_PR3, Package (0x01) { \_SB.KPG0 })
+        }
+    }
+
     Scope (\_TZ)
     {
+        ThermalZone (KTZ1)
+        {
+            Method (_TMP, 0, NotSerialized)
+            {
+                Return (\_SB.KTST.ZTMP)
+            }
+
+            Method (_HOT, 0, NotSerialized)
+            {
+                Return (0x0E30)         /* 3632: 90.0 C */
+            }
+
+            Method (_CRT, 0, NotSerialized)
+            {
+                Return (0x0E62)         /* 3682: 95.0 C */
+            }
+        }
+
         ThermalZone (KTZ0)
         {
             Method (_TMP, 0, NotSerialized)

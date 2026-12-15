@@ -45,6 +45,14 @@ bool acpi_pm_timer(uint16_t *port, bool *wide);
  * "DMAR". NULL if there is none or it is damaged; else its whole length in
  * *length. Unmap it with acpi_table_unmap and that length. Needs the VMM. */
 const void *acpi_table_map(const char *signature, uint32_t *length);
+
+/* May an ACPI table lie at [physical, physical + length)? Not in memory
+ * the kernel hands out or maps its own way (free RAM, the bootloader's,
+ * the kernel, the screen, broken RAM): a root table entry pointing there
+ * is wrong or stale, and reading it would show whatever is there now
+ * (G6). Reserved, ACPI and NVS memory, and addresses outside the memory
+ * map, are allowed. False for a range that is empty or wraps. */
+bool acpi_table_place_ok(uint64_t physical, uint64_t length);
 void acpi_table_unmap(const void *table, uint32_t length);
 
 /* Every table's header (the root table's tables and the DSDT), for the

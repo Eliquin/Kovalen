@@ -1022,6 +1022,7 @@ _Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is A
 #define HWINFO_POWER_REASON_BATTERY 1u
 #define HWINFO_POWER_REASON_LID     2u
 #define HWINFO_POWER_REASON_BUTTON  3u
+#define HWINFO_POWER_REASON_THERMAL 4u      /* a thermal zone reached its _CRT  */
 
 /*
  * hwinfo_power.cpu (HWINFO_POWER version 2): the processor's own power
@@ -1164,6 +1165,13 @@ _Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V1_SIZE + HWINFO_CPU_
  * HWINFO_THERMAL_POLL_MS and keeps the answer: asking costs a copy, no
  * AML. Nothing is ever written: no trip point, no fan, no _SCP.
  *
+ * ACTED ON (G6): a zone that reads at or above its _CRT twice in a row
+ * (two polls, ~2 s apart) makes the kernel shut down cleanly, as ACPI
+ * asks ("the OS must shut down immediately"): flag CRITICAL, and
+ * hwinfo_power's shutdown_reason THERMAL. At or above its _HOT the
+ * firmware asks for hibernation (S4), which Kovalen does not have: flag
+ * HOT and a warning in the log, nothing else.
+ *
  * UNITS. Temperatures in tenths of a kelvin, as ACPI gives them;
  * programs show (dk - 2732) / 10 degrees Celsius (ACPI's and Linux's
  * convention: 3132 is 40.0 C). 0 means "not known". A _TMP answer
@@ -1198,6 +1206,9 @@ _Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V1_SIZE + HWINFO_CPU_
 #define HWINFO_THERMAL_BAD_VALUE    (1u << 3)   /* the latest _TMP was out of bounds  */
 #define HWINFO_THERMAL_NAMED        (1u << 4)   /* `name` is the firmware's (_STR)    */
 #define HWINFO_THERMAL_HAS_CRT      (1u << 5)   /* critical_dk is the zone's _CRT     */
+#define HWINFO_THERMAL_HOT          (1u << 6)   /* the zone is at or above its _HOT   */
+#define HWINFO_THERMAL_CRITICAL     (1u << 7)   /* ... at or above _CRT: the kernel
+                                                   shuts down after two readings */
 
 struct hwinfo_thermal_sensor {
     uint32_t flags;                         /* HWINFO_THERMAL_VALID, ...        */

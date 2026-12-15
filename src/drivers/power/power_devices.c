@@ -23,7 +23,7 @@
 #include "drivers/power/power_model.h"
 #include "drivers/sensors/sensors.h"
 #include "drivers/pci.h"
-#include "boot/boot_info.h"
+#include "drivers/acpi/dgpu.h"
 #include "lib/string.h"
 
 #define VENDOR_NVIDIA 0x10DE
@@ -39,12 +39,12 @@ static bool cfg_read(void *ctx, uint8_t offset, uint32_t *value)
 /* See WHAT IS NOT TOUCHED. */
 static bool dgpu_left_alone(const struct pci_device *d, bool dgpu_off)
 {
-    return dgpu_off && d->vendor_id == VENDOR_NVIDIA;
+    return pci_powered_off(d) || (dgpu_off && d->vendor_id == VENDOR_NVIDIA);
 }
 
 void power_devices_read(struct hwinfo_device_power *out)
 {
-    bool dgpu_off = boot_cmdline_has("dgpu=off");
+    bool dgpu_off = dgpu_off_requested();
     if (dgpu_off)
         out->flags |= HWINFO_DEVPOWER_DGPU_OFF;
     size_t count = pci_device_count();

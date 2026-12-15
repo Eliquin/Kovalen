@@ -299,6 +299,38 @@ KTEST(smbios_reads_a_laptop_like_table)
     kfree(s);
 }
 
+/* SMBIOS 3.1's extended ROM size in GB (G6): 16383 GB is more KiB than
+ * 32 bits hold - saturated, not wrapped; and a memory range that wraps is
+ * never "firmware memory". */
+KTEST(smbios_big_rom_size_and_wrapping_ranges)
+{
+    static struct table t;
+    memset(&t, 0, sizeof t);
+    uint8_t bios[0x1A - 4] = { 1, 2, 0, 0xF0, 3, 0xFF };
+    bios[0x18 - 4] = 0xFF;
+    bios[0x19 - 4] = 0x7F;              /* 0x7FFF: unit 1 (GB), 16383 of them */
+    const char *bios_s[] = { "V", "1", "D" };
+    structure(&t, 0, bios, sizeof bios, bios_s, 3);
+    structure(&t, 127, NULL, 0, NULL, 0);
+    struct hwinfo_smbios *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    if (s == NULL)
+        return;
+    smbios_parse_table(t.bytes, t.length, 0, s);
+    KCHECK_EQ(s->bios_rom_kb, UINT32_MAX);
+    /* 3 GB: 3 x 1024 x 1024 KiB, exactly. */
+    memset(&t, 0, sizeof t);
+    bios[0x18 - 4] = 0x03;
+    bios[0x19 - 4] = 0x40;
+    structure(&t, 0, bios, sizeof bios, bios_s, 3);
+    structure(&t, 127, NULL, 0, NULL, 0);
+    smbios_parse_table(t.bytes, t.length, 0, s);
+    KCHECK_EQ(s->bios_rom_kb, 3u * 1024 * 1024);
+    kfree(s);
+    KCHECK(!smbios_firmware_memory(UINT64_MAX - 15, 32));
+    KCHECK(!smbios_firmware_memory(0x1000, 0));
+}
+
 KTEST(smbios_refuses_damaged_tables)
 {
     static struct table t;

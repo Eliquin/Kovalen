@@ -418,10 +418,14 @@ fi
 # battery, AC adapter, lid and EC for src/drivers/acpi/aml_test.c. QEMU
 # adds it to the firmware's tables, under SeaBIOS and OVMF alike.
 ACPI_TABLE_ARGS=(-acpitable file=tests/acpi/ktest-ssdt.aml)
+# The HPET's comparators may send messages (FSB delivery), as a real
+# chipset's do: the HPET NMI watchdog needs it (K371,
+# src/drivers/sensors/hpet_nmi.c). QEMU's default is off.
+HPET_ARGS=(-global hpet.msi=on)
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M "${MACHINE}" -m "${TEST_MEM:-256M}" "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
-    "${ACPI_TABLE_ARGS[@]}" \
+    "${ACPI_TABLE_ARGS[@]}" "${HPET_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \
     -display none \

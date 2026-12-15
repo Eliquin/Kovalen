@@ -92,6 +92,11 @@
  *                   second between two rounds. Reported when it starts;
  *                   its end is a line in the log.
  *
+ *   HPET NMI        (K371) What the HPET NMI watchdog (hpet_nmi.c) found
+ *                   since the last round: a CPU or this very thread
+ *                   that stopped - seen from an NMI, which needs neither.
+ *                   An event of kind LOCKUP.
+ *
  *   NVMe            The SMART critical_warning byte of each NVMe disk,
  *                   through nvme_describe() (read-only Get Log Page, kept
  *                   for a second), every nvme_period_s: reported when it
@@ -132,6 +137,8 @@
 #include "lib/string.h"
 #include "lib/elf_symbols.h"
 #include "arch/x86_64/lapic.h"
+#include "drivers/sensors/hpet_nmi.h"
+#include "drivers/sensors/tco.h"
 
 #define MSR_MCG_CAP                 0x179
 #define MSR_MC0_STATUS              0x401   /* bank i: 0x401 + 4 * i      */
@@ -174,6 +181,7 @@ static struct watchdog_limits limits = {
 /* --------------------------------------------------------------- state -- */
 
 static bool started;
+static bool thread_running;             /* the watchdog thread exists (K371) */
 static struct mutex round_lock = MUTEX_INIT(round_lock, "watchdog round");
 
 /* The ring and the counts: under ring_lock (interrupt-safe). */
@@ -482,18 +490,63 @@ bool watchdog_nmi(uint64_t rip)
     /* Which CPU are we? By the local APIC, not GS: an NMI can come at
      * any instruction, even between the two halves of a swapgs. */
     uint32_t id = lapic_id();
+    bool asked = false;
     for (uint32_t i = 0; i < MAX_CPUS; i++) {
         struct cpu *c = cpu_at(i);
         if (c == NULL || c->apic_id != id)
             continue;
         struct cpu_watch *w = &watch[i];
-        if (!__atomic_exchange_n(&w->nmi_asked, false, __ATOMIC_ACQ_REL))
-            return false;               /* not ours: someone else's NMI */
-        w->nmi_rip = rip;
-        __atomic_store_n(&w->nmi_answered, true, __ATOMIC_RELEASE);
-        return true;
+        if (__atomic_exchange_n(&w->nmi_asked, false, __ATOMIC_ACQ_REL)) {
+            w->nmi_rip = rip;
+            __atomic_store_n(&w->nmi_answered, true, __ATOMIC_RELEASE);
+            asked = true;
+        }
+        break;
     }
-    return false;
+    /* The HPET's NMI (K371) too - always asked: two NMIs that come
+     * together are delivered as one, and the HPET's comparator is
+     * re-armed only by its handler. */
+    bool hpet = hpet_nmi_handle(rip);
+    return asked || hpet;
+}
+
+uint64_t watchdog_cpu_beats(uint32_t index)
+{
+    return index < MAX_CPUS ? watch[index].beats : 0;
+}
+
+uint64_t watchdog_rounds(void)
+{
+    return __atomic_load_n(&rounds, __ATOMIC_RELAXED);
+}
+
+bool watchdog_running(void)
+{
+    return __atomic_load_n(&thread_running, __ATOMIC_ACQUIRE);
+}
+
+/* What the HPET NMI watchdog found since the last round (K371): an event
+ * (round_lock held). */
+static void check_hpet_nmi(void)
+{
+    struct hpet_nmi_finding f;
+    if (!hpet_nmi_take_finding(&f))
+        return;
+    struct elf_symbol sym;
+    char where[64];
+    if (kernel_symbol_lookup(f.rip, &sym))
+        ksnprintf(where, sizeof where, "%.*s+%#lx",
+                  (int)(sym.name_length < 40 ? sym.name_length : 40), sym.name, sym.offset);
+    else
+        ksnprintf(where, sizeof where, "%#lx", f.rip);
+    if (f.kind == HPET_NMI_FOUND_CPU)
+        record(HWINFO_WD_LOCKUP, f.cpu, f.seconds, 1,
+               "HPET NMI: cpu%u has not ticked for %lus (cpu0 was at %s)", f.cpu, f.seconds,
+               where);
+    else
+        record(HWINFO_WD_LOCKUP, HWINFO_WD_NO_CPU, f.seconds, 1,
+               "HPET NMI: the watchdog thread did not run for %lus%s (cpu0 was at %s)",
+               f.seconds, f.kind == HPET_NMI_FOUND_BOOT ? ", the boot stage hung" : "", where);
 }
 
 void watchdog_tick(uint64_t now_ns)
@@ -871,7 +924,8 @@ static void round_locked(void)
     check_boot_stage(now_ms);
     check_storms(now_ms);
     check_nvme(now_ms);
-    rounds++;
+    check_hpet_nmi();
+    __atomic_add_fetch(&rounds, 1, __ATOMIC_RELAXED);
     log_new_events();
 }
 
@@ -929,6 +983,11 @@ void watchdog_start(void)
         return;
     }
     thread_detach(t);
+    __atomic_store_n(&thread_running, true, __ATOMIC_RELEASE);
+    /* K371: the HPET's NMI watches what this thread can't (it needs the
+     * scheduler); the chipset's TCO watchdog is only looked at. */
+    hpet_nmi_start();
+    tco_probe();
     klog_ok("Watchdog: looking once a second (throttling: %s, machine checks: %u bank(s), "
             "lockups after %us (interrupts off: %us), hung threads after %us, storms over %u/s, "
             "NVMe)",

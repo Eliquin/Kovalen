@@ -37,6 +37,10 @@
 int  ec_sim_attach(void);
 void ec_sim_detach(void);
 bool ec_sim_attached(void);
+/* A hung EC (true): its status says busy (IBF) forever and it takes no
+ * byte, so every transaction times out - the EC circuit breaker's test
+ * (ec.c). false: it answers again. */
+void ec_sim_stall(bool stalled);
 
 void ec_sim_set8(uint8_t offset, uint8_t value);
 void ec_sim_set16(uint8_t offset, uint16_t value);

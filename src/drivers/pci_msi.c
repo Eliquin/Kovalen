@@ -83,9 +83,31 @@ const char *pci_msi_mode_name(enum pci_msi_mode mode)
     }
 }
 
-uint64_t pci_msi_plain_address(uint32_t apic_id)
+/*
+ * A plain (not remapped) message names its CPU in address bits 19:12:
+ * eight bits. An x2APIC id above 255 does not fit - `apic_id & 0xFF`
+ * would quietly send the interrupt to another CPU, or to none (G6). Such
+ * a CPU can only be reached through interrupt remapping; without it the
+ * caller picks another CPU or does without messages.
+ */
+bool pci_msi_plain_address(uint32_t apic_id, uint64_t *address)
 {
-    return 0xFEE00000ull | (uint64_t)(apic_id & 0xFF) << 12;
+    if (apic_id > 0xFF)
+        return false;
+    *address = 0xFEE00000ull | (uint64_t)apic_id << 12;
+    return true;
+}
+
+/* The first online CPU a plain message can name (APIC id 0-255), as an
+ * index for irq_vector_alloc; -1 if none. */
+static int cpu_for_plain_messages(void)
+{
+    for (uint32_t i = 0; i < cpu_count(); i++) {
+        const struct cpu *c = cpu_at(i);
+        if (c != NULL && c->online && c->apic_id <= 0xFF)
+            return (int)i;
+    }
+    return -1;
 }
 
 /* ---- configuration space ---------------------------------------------------- */
@@ -178,6 +200,22 @@ static int take_vectors(struct pci_msi *m, const struct pci_msi_request *r, unsi
         if (err < 0)
             return err;
         v->remapped = err == 1;
+        if (v->remapped || v->apic_id <= 0xFF)
+            continue;
+        /* A plain message can't name this CPU (x2APIC id above 255): the
+         * vector moves to one it can name, or the request fails. */
+        int cpu = cpu_for_plain_messages();
+        irq_vector_free(v->vector);
+        m->count = i;
+        if (cpu < 0)
+            return -ERANGE;
+        err = irq_vector_alloc(name, kind, r->handlers[i], r->contexts[i], cpu, &v->vector,
+                               &v->cpu, &v->apic_id);
+        if (err < 0)
+            return err;
+        m->count = i + 1;
+        if (v->apic_id > 0xFF)
+            return -ERANGE;
     }
     return 0;
 }
@@ -189,7 +227,9 @@ static void message_for(const struct pci_msi *m, unsigned index, uint64_t *addre
     if (v->remapped) {
         iommu_ir_message(v->handle, address, data);
     } else {
-        *address = pci_msi_plain_address(v->apic_id);
+        /* take_vectors only keeps plain vectors on CPUs a message can name. */
+        if (!pci_msi_plain_address(v->apic_id, address))
+            *address = 0;
         *data = v->vector;
     }
 }

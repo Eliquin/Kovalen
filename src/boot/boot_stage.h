@@ -195,6 +195,12 @@ struct boot_stage_contained {
 bool boot_stage_contain(struct boot_stage_contained *run, const char *name,
                         uint32_t deadline_ms);
 
+/* The stage running now and its start (uptime ms), without a lock - for
+ * the HPET NMI watchdog (drivers/sensors/hpet_nmi.c, K371), which may
+ * run while any lock is held. False once the boot's stages are over, or
+ * before the clock knows its rate. */
+bool boot_stage_now(enum boot_stage *stage, uint64_t *start_ms);
+
 /* Tests: a copy of a stage's record. */
 void boot_stage_record_get(enum boot_stage stage, struct boot_stage_record *out);
 

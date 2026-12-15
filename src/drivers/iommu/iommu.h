@@ -15,9 +15,10 @@
  * HOW KOVALEN USES IT (see iommu.c for the details and the reasons)
  *   - At boot (iommu_init, after the PCI scan, before the drivers) every
  *     IOMMU unit the DMAR table lists is checked and switched on, with
- *     every device it guards in PASSTHROUGH: DMA works as before, so a
- *     device the firmware left running does not fault while its driver
- *     takes it over.
+ *     every device it guards whose bus mastering is on in PASSTHROUGH:
+ *     DMA works as before, so a device the firmware left running does not
+ *     fault while its driver takes it over. A device whose bus mastering
+ *     is off does no DMA: it starts BLOCKED (G6).
  *   - When a driver first allocates DMA memory for a device (mm/dma.h),
  *     the device moves into a PRIVATE domain: page tables that map only
  *     what the driver gave it, plus the firmware's reserved regions
@@ -31,7 +32,8 @@
  *     on at all, for the same reason.
  *   - Faults (a device touching what it may not) are read by a small
  *     thread, logged with the device, the address and the reason, and
- *     rate-limited. The unit's fault interrupt wakes the thread at once
+ *     rate-limited. A device with more than 32 in a second is stopped
+ *     (STOPPED DEVICES below); so are a failed unit's devices. The unit's fault interrupt wakes the thread at once
  *     (K65); without it (no local APIC, "msi=off") it looks every 100 ms,
  *     with it every second as a safety net - and if that net ever finds
  *     faults the interrupt did not announce, twice, the interrupt is
@@ -102,6 +104,38 @@ int  iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, si
  * mapped. */
 int  iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages);
 
+/*
+ * STOPPED DEVICES (G6). The IOMMU stops a device's DMA for the rest of the
+ * boot - bus mastering off and kept off (pci_forbid_dma), its context
+ * blocked - when it makes more than 32 refused accesses within a second
+ * (QUARANTINE), or when the unit that guards it stops answering
+ * (UNIT_FAILED: the unit fails closed, translation stays on). Display
+ * devices are never stopped (the screen is scanned out by them). Its
+ * driver is told through the function it registered, from the IOMMU's
+ * thread, without the IOMMU's lock: it should give up the device (free
+ * its DMA memory, report the device as failed). New DMA mappings for a
+ * stopped device fail with -EIO.
+ */
+enum iommu_stop_reason {
+    IOMMU_STOP_QUARANTINE = 1,  /* too many refused accesses in a second    */
+    IOMMU_STOP_UNIT_FAILED,     /* its IOMMU unit stopped answering          */
+};
+typedef void (*iommu_stop_fn)(const struct pci_device *dev, enum iommu_stop_reason why,
+                              void *context);
+/* A driver asks to be told (one function per device; NULL stops it).
+ * 0, or -ENODEV for a device the IOMMU does not know. */
+int  iommu_on_stop(const struct pci_device *dev, iommu_stop_fn fn, void *context);
+bool iommu_device_stopped(const struct pci_device *dev);
+
+/* Tests: the quarantine's limit per second (0: the default 32), returns
+ * the old one; stop dev as a failed unit stops its devices (0, -ENODEV
+ * if no translating unit guards it, -EBUSY already stopped or a display);
+ * lift a stop (0, -EINVAL if it was not stopped) - the caller switches
+ * bus mastering on again. */
+uint32_t iommu_test_quarantine_limit(uint32_t per_second);
+int  iommu_test_fail_closed(const struct pci_device *dev);
+int  iommu_test_release(const struct pci_device *dev);
+
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */
 struct iommu_fault {
     uint8_t  bus, devfn;        /* the device (its requester id)            */
@@ -141,6 +175,8 @@ struct iommu_stats {
     size_t   remap_entries;     /* remapping table entries in use           */
     bool     fault_interrupt;   /* faults arrive by interrupt (K65)         */
     uint64_t fault_interrupts;  /* how many came                            */
+    size_t   devices_stopped;   /* DMA stopped: quarantine, failed unit     */
+    size_t   units_failed;      /* stopped answering: failed closed         */
 };
 void iommu_get_stats(struct iommu_stats *out);
 
@@ -173,6 +209,16 @@ void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result
  */
 int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
                   uint16_t *handle);
+/*
+ * K371: an entry for the HPET's NMI (the HPET NMI watchdog,
+ * drivers/sensors/hpet_nmi.c) to the CPU with `apic_id`, usable only by
+ * the HPET's source id from the DMAR table. 1: made (*handle; one at a
+ * time, a new one replaces the old); 0: no remapping in the HPET's way,
+ * use a plain message; -ENODEV: plain messages are refused and the DMAR
+ * names no HPET, so no entry can be made; -ENOSPC.
+ */
+int  iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle);
+
 /* Empty the entry again (the device must not use it any more). */
 void iommu_ir_unmap(const struct pci_device *dev, uint16_t handle);
 

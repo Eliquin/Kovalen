@@ -27,7 +27,10 @@
  *   - a While loop stops after AML_LOOP_LIMIT_S seconds, a wait that
  *     would last forever after AML_FOREVER_LIMIT_MS, Sleep at 2 s and
  *     Stall at 255 us (ACPICA's own limits), an EC step after 500 ms;
- *   - a GPE that fires more than 500 times a second is switched off;
+ *   - a GPE that fires more than 500 times a second is switched off, and
+ *     switched on again later, later each time it storms again;
+ *   - AML never reaches RAM the kernel hands out, the kernel or the screen:
+ *     a SystemMemory region (or a register block) there is refused;
  *   - no sleep method is run (_PTS, _WAK, S1-S4: Kovalen never sleeps);
  *     fans and thermal trip points are never written by Kovalen;
  *   - the kernel never touches an EC offset itself: only AML does.
@@ -65,6 +68,7 @@ struct aml_summary {
     uint64_t maps_reused;       /* ...a kept mapping reused instead           */
     uint64_t maps_unmapped;     /* mappings unmapped (each a TLB shootdown)   */
     uint64_t maps_kept;         /* kept for reuse now                         */
+    uint64_t memory_refused;    /* AML ranges refused: the kernel's memory    */
 };
 void acpi_aml_summary(struct aml_summary *out);
 bool acpi_aml_running(void);
@@ -127,7 +131,7 @@ int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
 
 /* Only a read-only method of a fixed list, with no arguments (aml.c's
  * allowlist: _STA _BST _BIF _BIX _PSR _LID _BCL _BQC _TMP _HID _UID _ADR
- * _CRS _STR _CRT). -EPERM for anything else. */
+ * _CRS _STR _CRT _HOT). -EPERM for anything else. */
 int  acpi_aml_eval_safe(const char *path, struct aml_result *out);
 /* The same, for a method that answers integers - a package of them (all
  * its elements, e.g. a _BCL of 103 levels) or one: up to `max` into out,
@@ -205,5 +209,15 @@ void acpi_ec_test_poll(void);
 void acpi_ec_test_detach(void);
 /* EC transactions that timed out, since boot. */
 uint64_t acpi_ec_timeouts(void);
+/* The EC circuit breaker (ec.c): how often it took the EC for hung, and
+ * how many accesses failed at once while it was paused. */
+void acpi_ec_breaker_stats(uint64_t *trips, uint64_t *failed_fast);
+/* How long the event worker sleeps before it looks at the EC again, after
+ * a look that took `current_ms`: EC_POLL_MIN_MS (500) without a GPE or
+ * when the look found an event the GPE had not announced (`missed`),
+ * else twice as long, up to EC_POLL_MAX_MS (8000). Pure. */
+uint32_t acpi_ec_poll_interval(uint32_t current_ms, bool has_gpe, bool missed);
+/* Tests: the breaker's pause (0: the default, 30 s); returns the old. */
+uint64_t acpi_ec_test_breaker_ms(uint64_t ms);
 
 #endif
