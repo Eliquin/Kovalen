@@ -409,13 +409,14 @@ bool fwguard_refuses(uint32_t source)
 {
     if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0 || source == 0)
         return false;
-    uint64_t now = now_ms();
     uint64_t flags = spin_lock_irqsave(&guard_lock);
     bool blocked = false;
     if (have_key) {
         struct guard_set *set = set_of(source);
         int w = find(set, source);
-        if (w >= 0 && settle(&set->e[w], now)) {
+        /* The clock only for a source with a block: on QEMU a reading is
+         * an emulated HPET access (K81), the dearest step here. */
+        if (w >= 0 && set->e[w].until_ms != 0 && settle(&set->e[w], now_ms())) {
             blocked = true;
             set->e[w].dropped++;
             stats.dropped_blocked++;
