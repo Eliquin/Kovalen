@@ -1138,7 +1138,8 @@ void iwl_trans_free(struct iwl *d)
     iwl_txq_free(d, &d->cmdq);
     iwl_txq_free(d, &d->mgmtq);
     iwl_txq_free(d, &d->dataq);
-    d->rx_read = d->rx_write = 0;
+    d->rx_read = d->rx_write = d->rx_visible = 0;
+    memset(d->rx_owned, 0, sizeof d->rx_owned);
     d->dead = false;
 }
 

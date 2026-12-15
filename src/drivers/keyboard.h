@@ -23,4 +23,10 @@ uint8_t keyboard_typematic_byte(uint32_t delay_ms, uint32_t rate);
  * key change was handed to the input hub, and how many changes so far. */
 uint64_t keyboard_last_report_ns(uint64_t *count);
 
+/* The driver's decoding of one byte (keyboard.c, A LOST BYTE): the
+ * scancode decoder, with a prefix dropped when its code is late. */
+#include "input/scancode.h"
+int keyboard_decode(struct scancode_decoder *d, uint64_t *last_ms, uint8_t byte,
+                    uint64_t now_ms, struct key_change out[2]);
+
 #endif

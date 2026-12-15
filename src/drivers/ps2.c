@@ -32,6 +32,15 @@
  * sits in the controller, which then sends NOTHING more (it only has room
  * for one byte). ps2_start() therefore checks for such a byte after
  * enabling the interrupts and hands it over itself.
+ *
+ * A STUCK CONTROLLER. Reading the data port empties the controller's
+ * buffer. One that keeps "output full" set with the same byte read after
+ * read (broken firmware emulation, a dying chip) raises its interrupt
+ * for ever, and every read hands the keyboard the same phantom key. After
+ * STUCK_READS such reads in a row the controller is declared stuck: both
+ * its interrupts are masked, the log says so once, and its bytes are no
+ * longer passed on. (A real stream never comes close: QEMU's queue holds
+ * 16 bytes, a mouse packet repeats a byte three times at most.)
  */
 #include "drivers/ps2.h"
 #include "drivers/timer.h"
@@ -86,6 +95,15 @@
 #define COMMAND_DEADLINE_MS   1000
 #define CONFIG_RESERVED    0x88     /* bits 3 and 7: always 0 */
 
+#define STUCK_READS        64
+
+/* The two I/O ports, through functions the tests can replace
+ * (ps2_test_use_ports): a stuck controller can't be made in QEMU. */
+static uint8_t real_in(uint16_t port) { return inb(port); }
+static void real_out(uint16_t port, uint8_t value) { outb(port, value); }
+static uint8_t (*port_in)(uint16_t port) = real_in;
+static void (*port_out)(uint16_t port, uint8_t value) = real_out;
+
 static bool controller_ok;
 static bool port_present[3];
 static bool port_on[3];
@@ -101,7 +119,7 @@ static bool wait_input_empty(void)
 {
     uint64_t deadline = timer_uptime_ms() + CONTROLLER_TIMEOUT_MS;
     for (uint32_t spins = 0;; spins++) {
-        if ((inb(STATUS_PORT) & STATUS_INPUT_FULL) == 0)
+        if ((port_in(STATUS_PORT) & STATUS_INPUT_FULL) == 0)
             return true;
         /* Before the timer runs, or with interrupts off, the clock
          * doesn't move; the spin count still ends the wait. */
@@ -118,7 +136,7 @@ static bool wait_output_full(uint32_t timeout_ms)
      * still and the deadline alone would never pass. */
     uint64_t spin_limit = (uint64_t)SPIN_LIMIT * (timeout_ms / CONTROLLER_TIMEOUT_MS + 1);
     for (uint64_t spins = 0;; spins++) {
-        if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
+        if (port_in(STATUS_PORT) & STATUS_OUTPUT_FULL)
             return true;
         if (timer_uptime_ms() > deadline || spins > spin_limit)
             return false;
@@ -130,7 +148,7 @@ static bool controller_command(uint8_t command)
 {
     if (!wait_input_empty())
         return false;
-    outb(COMMAND_PORT, command);
+    port_out(COMMAND_PORT, command);
     return true;
 }
 
@@ -138,7 +156,7 @@ static bool controller_write_data(uint8_t value)
 {
     if (!wait_input_empty())
         return false;
-    outb(DATA_PORT, value);
+    port_out(DATA_PORT, value);
     return true;
 }
 
@@ -149,13 +167,13 @@ static int controller_query(uint8_t command)
         return -1;
     if (!wait_output_full(CONTROLLER_TIMEOUT_MS))
         return -1;
-    return inb(DATA_PORT);
+    return port_in(DATA_PORT);
 }
 
 static void drain_output(void)
 {
-    for (int i = 0; i < 64 && (inb(STATUS_PORT) & STATUS_OUTPUT_FULL); i++)
-        (void)inb(DATA_PORT);
+    for (int i = 0; i < 64 && (port_in(STATUS_PORT) & STATUS_OUTPUT_FULL); i++)
+        (void)port_in(DATA_PORT);
 }
 
 static int read_config(void)
@@ -173,7 +191,7 @@ static bool write_config(uint8_t config)
 bool ps2_init(void)
 {
     /* With no controller, the ports read as all ones ("floating bus"). */
-    if (inb(STATUS_PORT) == 0xFF)
+    if (port_in(STATUS_PORT) == 0xFF)
         return false;                   /* the caller reports it */
 
     /* 1. Silence both devices and throw away anything already waiting. */
@@ -273,9 +291,9 @@ int ps2_receive(int port, uint32_t timeout_ms)
     for (uint64_t spins = 0;; spins++) {
         if (timer_uptime_ms() > deadline || spins > spin_limit)
             return -ETIMEDOUT;
-        uint8_t status = inb(STATUS_PORT);
+        uint8_t status = port_in(STATUS_PORT);
         if (status & STATUS_OUTPUT_FULL) {
-            uint8_t byte = inb(DATA_PORT);
+            uint8_t byte = port_in(DATA_PORT);
             /* With both ports on, a byte from the other device (a key
              * pressed while the mouse starts up) is not our answer.
              * Bit 5 tells them apart. */
@@ -341,13 +359,39 @@ static void dispatch(int port, uint8_t byte)
  * a mouse byte fed to the keyboard decoder becomes a phantom keypress,
  * and a lost one desynchronises the mouse's 3-byte packets.
  */
+static bool stuck;                  /* A STUCK CONTROLLER: given up      */
+static unsigned stuck_reads;        /* same byte, still full, in a row   */
+static uint8_t last_byte;
+
+/* A STUCK CONTROLLER (the top): mask both interrupts, say it once.
+ * Interrupt context. */
+static void controller_stuck(uint8_t byte)
+{
+    stuck = true;
+    pic_mask(1);
+    pic_mask(12);
+    klog_warn("PS/2: the controller keeps reporting byte 0x%02x without end; its interrupts "
+              "are off (keyboard and mouse on PS/2 stop working)", byte);
+}
+
 static void irq_read(void)
 {
-    uint8_t status = inb(STATUS_PORT);
-    if (status & STATUS_OUTPUT_FULL) {
-        uint8_t byte = inb(DATA_PORT);
-        dispatch((status & STATUS_AUX_DATA) ? PS2_MOUSE : PS2_KEYBOARD, byte);
+    if (stuck)
+        return;
+    uint8_t status = port_in(STATUS_PORT);
+    if (!(status & STATUS_OUTPUT_FULL))
+        return;
+    uint8_t byte = port_in(DATA_PORT);
+    if ((port_in(STATUS_PORT) & STATUS_OUTPUT_FULL) && byte == last_byte) {
+        if (++stuck_reads >= STUCK_READS) {
+            controller_stuck(byte);
+            return;
+        }
+    } else {
+        stuck_reads = 0;
     }
+    last_byte = byte;
+    dispatch((status & STATUS_AUX_DATA) ? PS2_MOUSE : PS2_KEYBOARD, byte);
 }
 
 static void irq1(struct interrupt_frame *frame)
@@ -418,10 +462,10 @@ void ps2_start(void)
     /* The trap described at the top: a byte that arrived in between.
      * Hand it over after dropping the lock (the handler may send), but
      * still with interrupts off, as a real interrupt would. */
-    uint8_t status = inb(STATUS_PORT);
+    uint8_t status = port_in(STATUS_PORT);
     spin_unlock(&ps2_lock);
     if (status & STATUS_OUTPUT_FULL) {
-        uint8_t byte = inb(DATA_PORT);
+        uint8_t byte = port_in(DATA_PORT);
         dispatch((status & STATUS_AUX_DATA) ? PS2_MOUSE : PS2_KEYBOARD, byte);
     }
     irq_restore(flags);
@@ -459,4 +503,45 @@ bool ps2_inject(int port, uint8_t byte)
               controller_write_data(byte);
     spin_unlock_irqrestore(&ps2_lock, flags);
     return ok;
+}
+
+/* ------------------------------------------------------------- tests -- */
+
+void ps2_test_use_ports(uint8_t (*in)(uint16_t port), void (*out)(uint16_t port, uint8_t value))
+{
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    port_in = in != NULL ? in : real_in;
+    port_out = out != NULL ? out : real_out;
+    spin_unlock_irqrestore(&ps2_lock, flags);
+}
+
+void ps2_test_interrupt(void)
+{
+    uint64_t flags = irq_save();        /* as a real interrupt runs */
+    irq_read();
+    irq_restore(flags);
+}
+
+bool ps2_test_stuck(void)
+{
+    return stuck;
+}
+
+void ps2_test_unstick(void)
+{
+    uint64_t flags = irq_save();
+    bool was = stuck;
+    stuck = false;
+    stuck_reads = 0;
+    last_byte = 0;
+    irq_restore(flags);
+    if (was && handlers[PS2_KEYBOARD] != NULL && port_present[PS2_KEYBOARD])
+        pic_unmask(1);
+    if (was && handlers[PS2_MOUSE] != NULL && port_present[PS2_MOUSE])
+        pic_unmask(12);
+}
+
+void (*ps2_handler(int port))(uint8_t byte)
+{
+    return port == PS2_KEYBOARD || port == PS2_MOUSE ? handlers[port] : NULL;
 }
