@@ -160,6 +160,41 @@ void hda_codec_name(uint32_t vendor_id, char *out, size_t size);
 /* "Speaker", "Headphones", "Line out". */
 const char *hda_device_name(unsigned device);
 
+/* ---- hda.c: is the output stream healthy? (pure; tested) ---------------- */
+
+/*
+ * The stream's status register and its position, looked at on every pass
+ * of the mixer (every ~5 ms while it plays): a FIFO error (FIFOE: the
+ * controller could not fetch samples in time), a descriptor error (DESE:
+ * it could not read the buffer list), or LPIB standing still for
+ * HDA_STALL_MS while the stream should run, mean the stream is broken.
+ * A look more than HDA_STALL_UNSURE_MS after the last change can't judge
+ * a still LPIB (it may have gone round the whole ring meanwhile): it only
+ * starts the clock again.
+ */
+#define HDA_SD_STS_FIFOE     (1u << 3)
+#define HDA_SD_STS_DESE      (1u << 4)
+#define HDA_STALL_MS         50
+#define HDA_STALL_UNSURE_MS  500
+
+struct hda_stream_watch {
+    uint32_t last_lpib;
+    uint64_t changed_ns;            /* when last_lpib was first seen          */
+    uint64_t looked_ns;             /* the previous look                      */
+};
+
+enum hda_stream_health {
+    HDA_STREAM_OK,
+    HDA_STREAM_FIFO_ERROR,
+    HDA_STREAM_DESCRIPTOR_ERROR,
+    HDA_STREAM_STALLED,
+};
+
+/* Start watching (the stream was just started). */
+void hda_stream_watch_start(struct hda_stream_watch *w, uint64_t now_ns);
+enum hda_stream_health hda_stream_check(struct hda_stream_watch *w, uint8_t status,
+                                        uint32_t lpib, uint64_t now_ns);
+
 /* ---- hda_codec.c: talking to a codec (through hda.c's command path) ---- */
 
 struct hda_controller;
@@ -178,6 +213,17 @@ struct hda_interrupt_info {
     uint64_t waits;             /* times a verb's answer was slept for       */
 };
 void hda_test_interrupt_info(struct hda_interrupt_info *out);
+
+/* Tests (hda_test.c): a controller whose registers and command rings are
+ * plain RAM, the test playing the codecs - to check how answers are
+ * matched to verbs. new: NULL without memory. push: an answer `value`
+ * with `extra` (bits 3:0 the codec's address, bit 4 unsolicited) lands
+ * in the RIRB, as the controller would write it. */
+struct hda_controller *hda_test_controller_new(void);
+void hda_test_controller_free(struct hda_controller *c);
+bool hda_test_ring_command(struct hda_controller *c, uint32_t command, uint32_t *response);
+void hda_test_rirb_push(struct hda_controller *c, uint32_t value, uint32_t extra);
+uint64_t hda_test_stray_answers(const struct hda_controller *c);
 
 /* Read the codec's widget graph (and name). False: not an audio codec, or
  * it stopped answering. */

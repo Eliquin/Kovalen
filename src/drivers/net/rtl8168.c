@@ -33,6 +33,20 @@
  * newer ones (RTL8168G and later, 2012 on - the Legion's included) can't
  * receive without: the "RXDV gate" opened, and their own way of reaching
  * the PHY (through "OCP" registers).
+ *
+ * WHEN THE CHIP GETS STUCK (netdev.h, RECOVERING)
+ *   - A SYSTEM ERROR (INT_SYSTEM_ERR: the chip saw a PCI bus error, its
+ *     DMA is not to be trusted): the PCI status's error bits are cleared
+ *     and the chip is reset and started again - as Linux's r8169 does
+ *     (rtl8169_pcierr_interrupt, then a reset).
+ *   - Frames waiting to be sent, the link up, and none sent for 2 s: the
+ *     same reset.
+ *   - RX FIFO overflow: frames were lost because the ring was full. Not
+ *     an error of the chip (Linux resets only one old version for it):
+ *     counted as dropped, and the receive ring is emptied at once.
+ * At most 3 restarts in 5 minutes; then the chip is given up until the
+ * next boot. The interrupt handler only remembers these causes for the
+ * net thread (`causes`), which acts on them in its poll.
  */
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
@@ -167,7 +181,13 @@ struct rtl {
     phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
     const struct pci_device *pci;       /* whose DMA memory (NULL in the tests) */
     uint32_t rx_next, tx_next;
+    uint32_t tx_clean;                  /* oldest frame not yet sent           */
+    bool resetting;                     /* (tx_lock) the rings are being remade */
     struct spinlock tx_lock;
+    uint16_t causes;                    /* (atomic) SYSERR / FIFO seen by the
+                                         * interrupt, for the net thread       */
+    struct netdev_tx_watch tx_watch;
+    struct netdev_restarts restarts;
     int irq;
     struct pci_msi msi;                 /* MSI, if it proved itself            */
     const char *phy_note;               /* what phy_power_up did, or NULL      */
@@ -290,6 +310,10 @@ static int rtl_transmit(struct netdev *dev, const void *frame, size_t length)
     if (!dev->link_up)
         return -ENETDOWN;
     uint64_t flags = spin_lock_irqsave(&r->tx_lock);
+    if (r->resetting) {
+        spin_unlock_irqrestore(&r->tx_lock, flags);
+        return -EAGAIN;                         /* back in a moment */
+    }
     uint32_t i = r->tx_next;
     volatile struct desc *d = &r->tx[i];
     if (d->opts1 & DESC_OWN) {
@@ -336,15 +360,70 @@ static void give_rx(struct rtl *r, uint32_t i)
     r->rx[i].opts1 = DESC_OWN | (i == RX_COUNT - 1 ? DESC_EOR : 0) | BUFFER_SIZE;
 }
 
+/* Move tx_clean past every frame the chip has sent (OWN given back).
+ * tx_lock held. Returns how many. */
+static uint32_t tx_reclaim_locked(struct rtl *r)
+{
+    uint32_t done = 0;
+    while (r->tx_clean != r->tx_next &&
+           !(((volatile struct desc *)&r->tx[r->tx_clean])->opts1 & DESC_OWN)) {
+        r->tx_clean = (r->tx_clean + 1) % TX_COUNT;
+        done++;
+    }
+    return done;
+}
+
+static void rtl_restart(struct rtl *r, const char *why);
+
+/* The causes the interrupt handler kept, or - without an interrupt - read
+ * here; then what they and the send side's progress say (WHEN THE CHIP
+ * GETS STUCK). False: the chip was reset or given up (nothing more now). */
+static bool rtl_check(struct rtl *r)
+{
+    uint16_t causes = __atomic_exchange_n(&r->causes, 0, __ATOMIC_ACQ_REL);
+    if (!r->dev.has_irq) {
+        uint16_t status = r16(r, REG_INTRSTATUS);
+        if (status != 0xFFFF && (status & (INT_SYSTEM_ERR | INT_RX_FIFO))) {
+            w16(r, REG_INTRSTATUS, status & (INT_SYSTEM_ERR | INT_RX_FIFO));
+            causes |= status;
+        }
+    }
+    if (causes & INT_RX_FIFO)
+        __atomic_fetch_add(&r->dev.rx_dropped, 1, __ATOMIC_RELAXED);
+    if (causes & INT_SYSTEM_ERR) {
+        if (r->pci != NULL) {
+            /* The bus error's bits in the PCI status (write 1 to clear):
+             * parity, system error, master/target aborts. */
+            uint16_t pci_status = pci_read16(r->pci, 0x06);
+            pci_write16(r->pci, 0x06, pci_status & 0xF900);
+        }
+        rtl_restart(r, "a PCI system error");
+        return false;
+    }
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&r->tx_lock);
+    uint32_t done = tx_reclaim_locked(r);
+    bool pending = r->tx_clean != r->tx_next;
+    spin_unlock_irqrestore(&r->tx_lock, flags);
+    if (done > 0)
+        netdev_tx_progress(&r->tx_watch, now);
+    if (netdev_tx_hung(&r->tx_watch, pending, r->dev.link_up, now)) {
+        rtl_restart(r, "frames waiting and none sent for 2 s");
+        return false;
+    }
+    return true;
+}
+
 static void rtl_poll(struct netdev *dev)
 {
     struct rtl *r = dev->driver_data;
     if (r->dead)
         return;
     update_link(r);
-    if (r->dead)
+    if (r->dead || !rtl_check(r) || r->dead)
         return;
-    for (int n = 0; n < RX_COUNT; n++) {
+    int n = 0;
+    for (; n < RX_COUNT; n++) {
         uint32_t i = r->rx_next;
         uint32_t status = ((volatile struct desc *)&r->rx[i])->opts1;
         if (status & DESC_OWN)
@@ -359,6 +438,9 @@ static void rtl_poll(struct netdev *dev)
         give_rx(r, i);
         r->rx_next = (i + 1) % RX_COUNT;
     }
+    /* A full lap and more waiting: again at once, after the others. */
+    if (n == RX_COUNT && !(((volatile struct desc *)&r->rx[r->rx_next])->opts1 & DESC_OWN))
+        netdev_poll_again();
 }
 
 static const struct netdev_ops rtl_ops = {
@@ -373,6 +455,8 @@ static bool rtl_irq(void *context)
     if (status == 0xFFFF || !(status & INT_WANTED))
         return false;
     w16(r, REG_INTRSTATUS, status);             /* acknowledge */
+    if (status & (INT_SYSTEM_ERR | INT_RX_FIFO))
+        __atomic_fetch_or(&r->causes, status & (INT_SYSTEM_ERR | INT_RX_FIFO), __ATOMIC_RELEASE);
     __atomic_fetch_add(&r->dev.interrupts, 1, __ATOMIC_RELAXED);
     netdev_kick();
     return true;
@@ -383,8 +467,12 @@ static void rtl_msi_interrupt(void *context)
 {
     struct rtl *r = context;
     uint16_t status = r16(r, REG_INTRSTATUS);
-    if (status != 0xFFFF)
+    if (status != 0xFFFF) {
         w16(r, REG_INTRSTATUS, status);         /* acknowledge: the next edge */
+        if (status & (INT_SYSTEM_ERR | INT_RX_FIFO))
+            __atomic_fetch_or(&r->causes, status & (INT_SYSTEM_ERR | INT_RX_FIFO),
+                              __ATOMIC_RELEASE);
+    }
     __atomic_fetch_add(&r->dev.interrupts, 1, __ATOMIC_RELAXED);
     netdev_kick();
 }
@@ -447,6 +535,8 @@ static bool mac_valid(const uint8_t mac[6])
     return memcmp(mac, zero, 6) != 0 && memcmp(mac, ones, 6) != 0 && !(mac[0] & 1);
 }
 
+static void rtl_hw_init(struct rtl *r);
+
 /* Bring the chip up; NULL, or what went wrong. `r->regs` may be RAM in the
  * tests: this must return within its time limits whatever it reads. */
 static const char *rtl_start(struct rtl *r)
@@ -478,10 +568,20 @@ static const char *rtl_start(struct rtl *r)
                                        &r->tx_buffers_phys);
     if (!r->rx || !r->tx || !r->rx_buffers || !r->tx_buffers)
         return "out of memory for the rings";
+    rtl_hw_init(r);
+    r->phy_note = phy_power_up(r);              /* logged by the caller */
+    return NULL;
+}
+
+/* Both rings empty, the chip told where they are, receive and send on.
+ * After a start, and after a reset of a stuck chip. */
+static void rtl_hw_init(struct rtl *r)
+{
     for (uint32_t i = 0; i < RX_COUNT; i++)
         give_rx(r, i);
-    r->tx[TX_COUNT - 1].opts1 = DESC_EOR;       /* the others: 0, ours */
-    r->rx_next = r->tx_next = 0;
+    for (uint32_t i = 0; i < TX_COUNT; i++)     /* all ours, the last marked */
+        r->tx[i].opts1 = i == TX_COUNT - 1 ? DESC_EOR : 0;
+    r->rx_next = r->tx_next = r->tx_clean = 0;
 
     /* The order follows Linux's rtl_hw_start(): configuration while
      * unlocked, then switch on, then the receive and send settings. */
@@ -507,9 +607,72 @@ static const char *rtl_start(struct rtl *r)
     /* Send: DMA bursts unlimited, the standard gap between frames (and
      * the newer chips' automatic FIFO). */
     w32(r, REG_TXCONFIG, 7u << 8 | 3u << 24 | (generation(r) >= 1 ? 1u << 7 : 0));
+}
 
-    r->phy_note = phy_power_up(r);              /* logged by the caller */
-    return NULL;
+/* The chip can't be brought back: no more DMA, no interrupts, its link
+ * down for good. Its rings stay allocated (it is not trusted to have
+ * stopped reading them); bus mastering goes off. */
+static void rtl_give_up(struct rtl *r)
+{
+    uint64_t flags = spin_lock_irqsave(&r->tx_lock);
+    r->dead = true;
+    r->resetting = false;
+    spin_unlock_irqrestore(&r->tx_lock, flags);
+    if (r32(r, REG_TXCONFIG) != 0xFFFFFFFFu) {
+        w16(r, REG_INTRMASK, 0);
+        w8(r, REG_CHIPCMD, 0);                  /* receive and send off */
+    }
+    if (r->pci != NULL)
+        pci_stop_dma(r->pci);
+    netdev_set_link(&r->dev, false, 0, false);
+}
+
+/*
+ * A stuck chip (WHEN THE CHIP GETS STUCK above): reset it and make its
+ * rings again, on the net thread; senders are held off with `resetting`.
+ * The frames that were waiting are dropped and counted. Within the
+ * restart limit, else given up.
+ */
+static void rtl_restart(struct rtl *r, const char *why)
+{
+    struct netdev *dev = &r->dev;
+    if (!netdev_restart_allowed(&r->restarts, timer_uptime_ms())) {
+        klog_warn("%s: %s - %u restarts within %u minutes is the limit; the chip is not used "
+                  "until the next boot", dev->ifname, why, NETDEV_RESTART_MAX,
+                  NETDEV_RESTART_WINDOW_MS / 60000);
+        rtl_give_up(r);
+        return;
+    }
+    __atomic_fetch_add(&dev->restarts, 1, __ATOMIC_RELAXED);
+    klog_warn("%s: %s: resetting the chip (restart %u of %u allowed within %u minutes)",
+              dev->ifname, why, r->restarts.count, NETDEV_RESTART_MAX,
+              NETDEV_RESTART_WINDOW_MS / 60000);
+    uint64_t flags = spin_lock_irqsave(&r->tx_lock);
+    r->resetting = true;
+    uint32_t dropped = (r->tx_next + TX_COUNT - r->tx_clean) % TX_COUNT;
+    spin_unlock_irqrestore(&r->tx_lock, flags);
+
+    w16(r, REG_INTRMASK, 0);
+    w16(r, REG_INTRSTATUS, 0xFFFF);
+    w8(r, REG_CHIPCMD, CMD_RESET);
+    if (!wait_reset(r)) {
+        klog_warn("%s: the chip does not come out of reset; it is not used until the next "
+                  "boot", dev->ifname);
+        rtl_give_up(r);
+        return;
+    }
+    rtl_hw_init(r);
+    __atomic_fetch_add(&dev->tx_dropped, dropped, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->causes, 0, __ATOMIC_RELEASE);
+    flags = spin_lock_irqsave(&r->tx_lock);
+    r->resetting = false;
+    spin_unlock_irqrestore(&r->tx_lock, flags);
+    netdev_tx_progress(&r->tx_watch, timer_uptime_ms());
+    if (dev->has_irq) {
+        w16(r, REG_INTRSTATUS, 0xFFFF);
+        w16(r, REG_INTRMASK, INT_WANTED);
+    }
+    update_link(r);
 }
 
 static void rtl_cleanup(struct rtl *r)
@@ -535,6 +698,33 @@ const char *rtl8168_test_start(volatile uint8_t *regs)
     r.regs = regs;
     const char *problem = rtl_start(&r);
     rtl_cleanup(&r);
+    return problem;
+}
+
+/* For the tests: a chip whose registers are RAM never leaves its reset
+ * (the bit written stays): its restart must give it up, link down,
+ * within the reset's time limit. */
+const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs)
+{
+    struct rtl *r = kzalloc(sizeof *r);
+    if (r == NULL)
+        return "no memory";
+    r->regs = regs;
+    r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 test");
+    strlcpy(r->dev.ifname, "rtltest", sizeof r->dev.ifname);
+    const char *problem = NULL;
+    uint64_t start = timer_uptime_ms();
+    rtl_restart(r, "a test");
+    if (!r->dead)
+        problem = "the chip was not given up";
+    else if (r->dev.link_up)
+        problem = "the link stayed up";
+    else if (timer_uptime_ms() - start > RESET_TIMEOUT_MS + 200)
+        problem = "the restart took too long";
+    else if (r->restarts.count != 1)
+        problem = "the restart was not counted";
+    rtl_cleanup(r);
+    kfree(r);
     return problem;
 }
 

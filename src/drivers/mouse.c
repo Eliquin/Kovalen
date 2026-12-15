@@ -20,12 +20,30 @@
  * STAYING IN STEP
  * Nothing in the bytes says "a packet starts here". If one byte is lost
  * (or we start listening mid-packet), every later packet would be read
- * shifted by one - the pointer would jump around wildly. Two defences:
+ * shifted by one - the pointer would jump around wildly, and a movement
+ * byte read as a first byte clicks buttons nobody pressed. Two defences:
  *   - bit 3 of byte 0 is always 1: a "first byte" without it is not one,
  *     so we skip bytes until we find a plausible start;
- *   - a packet's bytes arrive within a millisecond or so. If more than
- *     40 ms pass in the middle of a packet, we start over.
+ *   - TIMING. A byte takes about 1.1 ms on the wire (11 bits at 10 kHz)
+ *     and a packet's bytes follow each other at once, while packets come
+ *     every 10 ms (100 reports a second, set below): about 6.7 ms of
+ *     silence between two 3-byte packets. So a gap of more than
+ *     MOUSE_PACKET_GAP_MS (5 ms) in the middle of a packet means the packet
+ *     lost a byte: its start is thrown away and the byte after the gap
+ *     starts afresh - in step again at the very next packet. (QEMU
+ *     delivers a packet's bytes back to back, so the rule holds there
+ *     too; a machine that keeps interrupts off for more than 5 ms in the
+ *     middle of a packet only costs that packet.)
  * Packets with an overflow bit are dropped (their movement is garbage).
+ *
+ * WAS THE MOUSE RESET? A mouse that was reset (unplugged, or by the VM)
+ * sends 0xAA 0x00 and then stays silent until told to report again. But
+ * 0xAA, 0x00 can also start a real packet (0xAA: bit 3 set, right button,
+ * Y negative and overflowed). The difference is the silence: a real
+ * packet's third byte follows within milliseconds. So 0xAA 0x00 at a
+ * packet's start only marks a SUSPECT; the mouse's thread waits
+ * MOUSE_RESET_SILENCE_MS, and only if no byte came meanwhile is it a reset (the
+ * driver then switches reporting on again, as a plain 3-byte mouse).
  *
  * IN VMWARE (and QEMU), the mouse can work in ABSOLUTE mode instead
  * (vmmouse.c): the pointer then follows the host's mouse exactly and you
@@ -37,8 +55,12 @@
 #include "drivers/ps2.h"
 #include "drivers/timer.h"
 #include "input/input.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "sync/spinlock.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
+#include "lib/string.h"
 
 #define CMD_SET_RESOLUTION   0xE8
 #define CMD_SET_SCALING_1_1  0xE6
@@ -49,122 +71,104 @@
 #define CMD_RESET            0xFF
 
 #define RESOLUTION_8_PER_MM  3
-#define PACKET_GAP_MS        40
 
 static int device_id = -1;
 static struct mouse_parser parser;
-
-/* Reconnect detection: a mouse that was reset (unplugged, or by the VM)
- * sends 0xAA 0x00 and then sits silent until told to report again. */
-static bool saw_reset_byte;
 static bool expect_ack;
 
-/* ---------------------------------------------------------- parser -- */
-
-void mouse_parser_init(struct mouse_parser *p, uint8_t id)
-{
-    p->count = 0;
-    p->id = id;
-    p->size = (id == MOUSE_ID_WHEEL || id == MOUSE_ID_5BUTTONS) ? 4 : 3;
-    p->last_byte_ms = 0;
-    p->resyncs = 0;
-}
-
-bool mouse_parser_feed(struct mouse_parser *p, uint8_t byte, uint64_t now_ms,
-                       struct mouse_packet *out)
-{
-    if (p->count > 0 && now_ms - p->last_byte_ms > PACKET_GAP_MS) {
-        p->count = 0;                   /* a stale half packet */
-        p->resyncs++;
-    }
-    p->last_byte_ms = now_ms;
-
-    if (p->count == 0 && (byte & 0x08) == 0) {
-        p->resyncs++;                   /* can't be a first byte */
-        return false;
-    }
-    p->bytes[p->count++] = byte;
-    if (p->count < p->size)
-        return false;
-    p->count = 0;
-
-    uint8_t flags = p->bytes[0];
-    if (flags & 0xC0)
-        return false;                   /* overflow: movement is garbage */
-
-    /* 9-bit two's complement: the sign is in byte 0. */
-    int32_t dx = p->bytes[1] - ((flags & 0x10) ? 256 : 0);
-    int32_t dy = p->bytes[2] - ((flags & 0x20) ? 256 : 0);
-    uint32_t buttons = 0;
-    if (flags & 0x01) buttons |= BUTTON_LEFT;
-    if (flags & 0x02) buttons |= BUTTON_RIGHT;
-    if (flags & 0x04) buttons |= BUTTON_MIDDLE;
-
-    /* The wheel byte counts DOWNWARD scrolling as positive; we report
-     * "up" as positive (like most systems), hence the minus signs. */
-    int32_t wheel = 0;
-    if (p->id == MOUSE_ID_WHEEL) {
-        wheel = -(int32_t)(int8_t)p->bytes[3];
-    } else if (p->id == MOUSE_ID_5BUTTONS) {
-        int32_t z = p->bytes[3] & 0x0F;
-        if (z & 0x08)
-            z -= 16;                    /* 4-bit two's complement */
-        wheel = -z;
-        if (p->bytes[3] & 0x10) buttons |= BUTTON_BACK;
-        if (p->bytes[3] & 0x20) buttons |= BUTTON_FORWARD;
-    }
-
-    out->dx = dx;
-    out->dy = dy;
-    out->wheel = wheel;
-    out->buttons = buttons;
-    return true;
-}
+/* WAS THE MOUSE RESET: the interrupt handler marks a suspect; the mouse's
+ * thread decides after MOUSE_RESET_SILENCE_MS. Under mouse_lock (the handler
+ * runs with interrupts off already). */
+static struct spinlock mouse_lock = SPINLOCK_INIT("mouse");
+static struct wait_queue reset_queue = WAIT_QUEUE_INIT(reset_queue, "mouse reset");
+static struct mouse_reset_watch reset_watch;
+static uint64_t resets_seen;
 
 /* --------------------------------------------------------- driver -- */
 
 /* Every byte the mouse sends (interrupt context). */
 static void mouse_byte(uint8_t byte)
 {
+    spin_lock(&mouse_lock);             /* interrupts are off already */
     if (expect_ack && byte == PS2_ACK) {
         expect_ack = false;
+        spin_unlock(&mouse_lock);
         return;
     }
+    uint64_t now = timer_uptime_ms();
+    /* The byte is a packet's as always; it may also make (or clear) a
+     * suspected reset, which the thread decides on. After a gap the
+     * parser starts afresh, so the byte is a packet's start then. */
+    uint8_t count = parser.count > 0 && now - parser.last_byte_ms > MOUSE_PACKET_GAP_MS ? 0
+                                                                                  : parser.count;
+    mouse_reset_watch_byte(&reset_watch, byte, count, now);
+    bool suspect = reset_watch.state == RESET_SUSPECT;
 
-    /* 0xAA 0x00 at a packet boundary: the mouse was reset. It is now a
-     * plain 3-byte mouse with reporting off. Turn reporting back on. */
-    if (parser.count == 0 && !saw_reset_byte && byte == PS2_SELF_TEST_PASSED) {
-        saw_reset_byte = true;
-        return;
-    }
-    if (saw_reset_byte) {
-        saw_reset_byte = false;
-        if (byte == 0x00) {
-            device_id = MOUSE_ID_STANDARD;
-            mouse_parser_init(&parser, MOUSE_ID_STANDARD);
-            input_devices_remove(INPUT_DEVICE_WHEEL | INPUT_DEVICE_5BUTTONS);
-            expect_ack = true;
-            ps2_send_async(PS2_MOUSE, CMD_ENABLE_REPORTING);
-            klog_info("Mouse was reset; it works again (without the wheel)");
-            return;
-        }
-        /* It was a real packet's first byte after all. */
-        struct mouse_packet ignored;
-        mouse_parser_feed(&parser, PS2_SELF_TEST_PASSED, timer_uptime_ms(), &ignored);
-    }
+    struct mouse_packet packet;
+    bool complete = mouse_parser_feed(&parser, byte, now, &packet);
+    spin_unlock(&mouse_lock);
+    if (suspect)
+        wait_queue_wake_all(&reset_queue);
 
     if (vmmouse_active()) {
-        /* The PS/2 bytes are only a doorbell. Keep the parser in step
-         * anyway, in case VMware switches us back to relative mode. */
-        struct mouse_packet ignored;
-        mouse_parser_feed(&parser, byte, timer_uptime_ms(), &ignored);
+        /* The PS/2 bytes are only a doorbell (the parser is kept in step
+         * anyway, in case VMware switches us back to relative mode). */
         vmmouse_poll();
         return;
     }
-
-    struct mouse_packet packet;
-    if (mouse_parser_feed(&parser, byte, timer_uptime_ms(), &packet))
+    if (complete)
         input_report_motion(packet.dx, -packet.dy, packet.wheel, 0, packet.buttons);
+}
+
+/* The mouse's thread: decides on suspected resets (WAS THE MOUSE RESET?).
+ * Asleep unless 0xAA 0x00 started a packet. */
+static int reset_thread(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&mouse_lock);
+        while (reset_watch.state != RESET_SUSPECT)
+            wait_queue_wait(&reset_queue, &mouse_lock, WAIT_FOREVER);
+        spin_unlock_irqrestore(&mouse_lock, flags);
+        thread_sleep_ms(MOUSE_RESET_SILENCE_MS + 2);
+        flags = spin_lock_irqsave(&mouse_lock);
+        bool reset = mouse_reset_watch_decide(&reset_watch, timer_uptime_ms());
+        if (reset) {
+            /* It is now a plain 3-byte mouse with reporting off. */
+            device_id = MOUSE_ID_STANDARD;
+            mouse_parser_init(&parser, MOUSE_ID_STANDARD);
+            expect_ack = true;
+            resets_seen++;
+        }
+        spin_unlock_irqrestore(&mouse_lock, flags);
+        if (reset) {
+            input_devices_remove(INPUT_DEVICE_WHEEL | INPUT_DEVICE_5BUTTONS);
+            ps2_send_async(PS2_MOUSE, CMD_ENABLE_REPORTING);
+            klog_info("Mouse was reset; it works again (without the wheel)");
+        }
+    }
+    return 0;
+}
+
+void mouse_test_restore(int id)
+{
+    uint64_t flags = spin_lock_irqsave(&mouse_lock);
+    device_id = id;
+    mouse_parser_init(&parser, (uint8_t)id);
+    memset(&reset_watch, 0, sizeof reset_watch);
+    expect_ack = false;
+    spin_unlock_irqrestore(&mouse_lock, flags);
+    uint32_t devices = INPUT_DEVICE_MOUSE;
+    if (id >= MOUSE_ID_WHEEL)
+        devices |= INPUT_DEVICE_WHEEL;
+    if (id == MOUSE_ID_5BUTTONS)
+        devices |= INPUT_DEVICE_5BUTTONS;
+    input_devices_add(devices);
+}
+
+uint64_t mouse_resets_seen(void)
+{
+    return __atomic_load_n(&resets_seen, __ATOMIC_RELAXED);
 }
 
 static bool set_rate(uint8_t rate)
@@ -212,6 +216,12 @@ bool mouse_init(void)
 
     device_id = id;
     mouse_parser_init(&parser, (uint8_t)id);
+    memset(&reset_watch, 0, sizeof reset_watch);
+    struct thread *t = thread_create("mouse", reset_thread, NULL);
+    if (t != NULL)
+        thread_detach(t);
+    else
+        klog_warn("PS/2 mouse: no thread to notice a reset; unplugging it may stop it");
     uint32_t devices = INPUT_DEVICE_MOUSE;
     if (id >= MOUSE_ID_WHEEL)
         devices |= INPUT_DEVICE_WHEEL;

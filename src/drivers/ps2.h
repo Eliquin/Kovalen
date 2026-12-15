@@ -59,4 +59,18 @@ void ps2_start(void);
  * busy. */
 bool ps2_send_async(int port, uint8_t byte);
 
+/* Tests and benchmarks: the controller delivers `byte` as if the device
+ * on `port` had sent it (its interrupt included). false: busy/absent. */
+bool ps2_inject(int port, uint8_t byte);
+
+/* Tests (ps2.c, A STUCK CONTROLLER): replace the I/O port accesses (NULL,
+ * NULL: the real ones again), run the interrupt handler once, see whether
+ * the controller was declared stuck, and undo that (its interrupts on
+ * again). And a port's byte handler, to put it back after a test. */
+void ps2_test_use_ports(uint8_t (*in)(uint16_t port), void (*out)(uint16_t port, uint8_t value));
+void ps2_test_interrupt(void);
+bool ps2_test_stuck(void);
+void ps2_test_unstick(void);
+void (*ps2_handler(int port))(uint8_t byte);
+
 #endif

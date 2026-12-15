@@ -28,6 +28,15 @@
  * two-byte conversation, so it goes through the same state machine: a
  * conversation is about the LEDs or about the repeat (`conv_command`),
  * and whenever one ends the next wish, if any, starts.
+ *
+ * A LOST BYTE. A multi-byte scancode (E0 48, the Up arrow) is sent all at
+ * once, about a millisecond a byte; separate key changes come much later.
+ * So a prefix still waiting for its code after PREFIX_GAP_MS lost its
+ * code on the way: it is dropped, and the next byte is read as the start
+ * of a new scancode - instead of turning the next key into its E0 twin
+ * (Enter into keypad Enter, Left Ctrl into Right Ctrl). A lost E0 itself
+ * can't be noticed: its code then reads as the plain key of the same
+ * place (Up as keypad 8), as on any PS/2 system.
  */
 #include <stdint.h>
 #include "drivers/keyboard.h"
@@ -75,7 +84,20 @@ uint8_t keyboard_typematic_byte(uint32_t delay_ms, uint32_t rate)
 
 #define LED_TIMEOUT_MS 250
 
+#define PREFIX_GAP_MS 10                /* A LOST BYTE                       */
+
 static struct scancode_decoder decoder;
+static uint64_t last_byte_ms;           /* when the decoder got its last byte */
+static uint64_t reported_ns, reported_count;    /* keyboard_last_report_ns */
+
+int keyboard_decode(struct scancode_decoder *d, uint64_t *last_ms, uint8_t byte,
+                    uint64_t now_ms, struct key_change out[2])
+{
+    if ((d->prefix != 0) && now_ms - *last_ms > PREFIX_GAP_MS)
+        scancode_decoder_reset(d);      /* its code was lost: A LOST BYTE */
+    *last_ms = now_ms;
+    return scancode_decode(d, byte, out);
+}
 
 enum led_step { LED_IDLE, LED_WAIT_COMMAND_ACK, LED_WAIT_VALUE_ACK };
 
@@ -208,9 +230,21 @@ static void keyboard_byte(uint8_t byte)
         return;                         /* a late answer: not a key */
 
     struct key_change changes[2];
-    int count = scancode_decode(&decoder, byte, changes);
+    int count = keyboard_decode(&decoder, &last_byte_ms, byte, timer_uptime_ms(), changes);
     for (int i = 0; i < count; i++)
         input_report_key(changes[i].key, changes[i].pressed);
+    if (count > 0) {
+        /* For the benchmark (drivers.input): when a key last reached the
+         * hub's queue. Two stores of a cached clock: no measurable cost. */
+        __atomic_store_n(&reported_ns, timer_uptime_ns(), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&reported_count, 1, __ATOMIC_RELEASE);
+    }
+}
+
+uint64_t keyboard_last_report_ns(uint64_t *count)
+{
+    *count = __atomic_load_n(&reported_count, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&reported_ns, __ATOMIC_RELAXED);
 }
 
 bool keyboard_init(void)

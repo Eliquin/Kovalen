@@ -346,8 +346,11 @@ int iwl_probe(const struct pci_device *pci)
     uint32_t v = pci_read32(pci, 0x40);
     pci_write32(pci, 0x40, v & ~0x0000FF00u);
     pci_enable(pci, true);
-    /* No interrupts: the driver polls (iwl.h). Disable INTx. */
+    /* Never the shared legacy line: INTx off. Messages (MSI) if the
+     * machine gives them; proven by the firmware's ALIVE at each start,
+     * else the driver polls (iwl.h, INTERRUPTS). */
     pci_write16(pci, 0x04, (uint16_t)(pci_read16(pci, 0x04) | 0x0400));
+    iwl_irq_setup(d);
 
     uint32_t rev = iwl_read32(d, CSR_HW_REV);
     klog_info("Intel Wi-Fi 6 AX201 [8086:%04x] at %02x:%02x.%u: registers at %#lx (%lu KB), "
@@ -366,6 +369,7 @@ int iwl_probe(const struct pci_device *pci)
     d->hw.priv = d;
     if (wifi_attach(&d->hw) < 0) {
         klog_warn("Intel Wi-Fi: a Wi-Fi device is already attached; this one stays unused");
+        pci_msi_disable(&d->msi);       /* its handler points into d */
         pci_write16(pci, 0x04, (uint16_t)(pci_read16(pci, 0x04) & ~0x0004));   /* no DMA */
         vmm_unmap_physical((void *)d->regs, d->regs_size);
         kfree(d);

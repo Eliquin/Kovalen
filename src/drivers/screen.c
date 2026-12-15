@@ -28,6 +28,18 @@
  * (fast) and writes them to the framebuffer (fast). Before that - early in
  * the boot - drawing works the same, only scrolling is slower.
  *
+ * SCROLLING MANY LINES AT ONCE (with the back buffer and the text cells,
+ * inside an update: screen_update_begin/end). Moving the window's pixels
+ * up costs a copy of the whole window - megabytes - per line. So inside
+ * an update a scroll moves only the text cells (the grid, below) and
+ * counts how many lines the pixels are behind (`lag`); text drawn
+ * meanwhile goes into the cells, its rows marked to be painted. When the
+ * update ends (or anything else needs the pixels: a picture, the
+ * pointer, lending the screen) the pixels catch up in one step: one move
+ * by `lag` lines, the rows that came in and the rows written painted from
+ * the cells, then one copy to the framebuffer. A program writing 100 lines
+ * at once pays for one move, not 100 (drivers.screen/lines_100_one_update).
+ *
  * The mouse pointer is drawn only on the framebuffer, never into the back
  * buffer: the back buffer always holds the picture WITHOUT the arrow, so
  * removing the arrow is just copying those pixels back.
@@ -154,6 +166,15 @@ static uint64_t  win_top, win_bottom, win_left, win_right;
 static struct sb_cell   *grid;
 static struct scrollback history;
 static uint64_t          view_offset;
+
+/* SCROLLING MANY LINES AT ONCE (the top): the window's pixels in the back
+ * buffer are `lag` lines behind the cells; `dirty` marks the rows whose
+ * cells changed meanwhile (bit r: grid row r); `cursor_owed`: the cursor
+ * bar is to be drawn when they catch up. */
+#define LAG_ROWS_MAX 256
+static uint64_t lag;
+static uint64_t dirty[LAG_ROWS_MAX / 64];
+static bool     cursor_owed;
 
 #define SCROLLBACK_LINES     2000                   /* we aim for this ...   */
 #define SCROLLBACK_MAX_BYTES (4ull * 1024 * 1024)   /* ... but no more RAM   */
@@ -289,6 +310,23 @@ static inline struct sb_cell *grid_at(uint64_t col, uint64_t row)
     return grid != NULL ? grid + row * columns + col : NULL;
 }
 
+static void settle(void);
+
+/* While the pixels lag (SCROLLING MANY LINES AT ONCE), a row inside the
+ * window is only marked; its pixels come from its cells when they catch
+ * up. True: marked (nothing to paint now). */
+static bool defer_row(uint64_t row)
+{
+    if (lag == 0)
+        return false;
+    if (row < win_top || row >= win_bottom) {
+        settle();                       /* (outside the window: never, but safe) */
+        return false;
+    }
+    dirty[row / 64] |= 1ull << (row % 64);
+    return true;
+}
+
 /* Draw one character into text cell (col, row), in the current colours:
  * on the screen, in the back buffer, and in the grid. */
 static void draw_char(uint32_t c, uint64_t col, uint64_t row)
@@ -296,6 +334,8 @@ static void draw_char(uint32_t c, uint64_t col, uint64_t row)
     struct sb_cell *cell = grid_at(col, row);
     if (cell != NULL)
         *cell = sb_cell_make(c, fg_color, bg_color);
+    if (defer_row(row))
+        return;
     paint_cell(front, front_pitch, c, col, row, fg_color, bg_color);
     if (back != NULL && !detached)          /* (detached: front IS back) */
         paint_cell((uint8_t *)back, fb_width * 4, c, col, row, fg_color, bg_color);
@@ -310,6 +350,8 @@ static void clear_cells(uint64_t row, uint64_t from, uint64_t to)
     if (cell != NULL)
         for (uint64_t i = 0; i < to - from; i++)
             cell[i] = sb_cell_make(' ', fg_color, bg_color);
+    if (defer_row(row))
+        return;
     fill_rect(from * CHAR_W, row * CHAR_H, (to - from) * CHAR_W, CHAR_H, bg_color);
 }
 
@@ -335,9 +377,11 @@ static void mark_stale(uint64_t top, uint64_t bottom)
         stale_bottom = bottom;
 }
 
-/* Copy the stale rows from the back buffer to the framebuffer. */
+/* Copy the stale rows from the back buffer to the framebuffer (the
+ * lagging pixels caught up first). */
 static void flush_stale(void)
 {
+    settle();
     if (stale_top >= stale_bottom)
         return;
     if (back != NULL && !detached)
@@ -347,13 +391,6 @@ static void flush_stale(void)
     stale_bottom = 0;
 }
 
-/*
- * The cursor reached the bottom of the window: move the window's lines up
- * by one. We copy the pixel rows of lines 2..n up by CHAR_H rows (whole
- * pixel rows, which is one fast memmove; outside the window's columns
- * there is only background, so copying it too changes nothing), then
- * clear the window's last line.
- */
 /* What a never-written part of a history line holds. */
 static struct sb_cell blank_cell(void)
 {
@@ -368,6 +405,75 @@ static void remember_line(uint64_t row)
                         blank_cell());
 }
 
+/* Move the window's pixel rows [src, src + count) up to dst, in a picture
+ * at `base` with `pitch` bytes a row. Only the window's columns move: the
+ * boot screen's pictures beside a narrowed window stay where they are. A
+ * window as wide as the screen is one memmove of whole rows. */
+static void move_window_rows(uint8_t *base, uint64_t pitch, uint64_t dst, uint64_t src,
+                             uint64_t count)
+{
+    if (win_left == 0 && win_right == columns && pitch == fb_width * 4) {
+        memmove(base + dst * pitch, base + src * pitch, count * pitch);
+        return;
+    }
+    uint64_t x = win_left * CHAR_W * 4, bytes = (win_right - win_left) * CHAR_W * 4;
+    for (uint64_t y = 0; y < count; y++)
+        memmove(base + (dst + y) * pitch + x, base + (src + y) * pitch + x, bytes);
+}
+
+/* Paint text row `row` of the window from its cells, into the back buffer
+ * (which is also `front` while the console is lent). */
+static void paint_row_from_cells(uint64_t row)
+{
+    const struct sb_cell *cell = grid_at(win_left, row);
+    for (uint64_t c = 0; c < win_right - win_left; c++)
+        paint_cell((uint8_t *)back, fb_width * 4, sb_cell_char(cell[c]), win_left + c, row,
+                   sb_cell_fg(cell[c]), sb_cell_bg(cell[c]));
+}
+
+static void draw_cursor(bool shown);
+
+/* The lagging pixels catch up (SCROLLING MANY LINES AT ONCE): one move by
+ * `lag` lines, the rows that came in and the rows written painted from
+ * their cells, all of the window then stale (one copy to the screen). */
+static void settle(void)
+{
+    if (lag == 0)
+        return;
+    uint64_t height = win_bottom - win_top;
+    uint64_t shift = lag;
+    lag = 0;
+    if (shift < height)
+        move_window_rows((uint8_t *)back, fb_width * 4, win_top * CHAR_H,
+                         (win_top + shift) * CHAR_H, (height - shift) * CHAR_H);
+    for (uint64_t r = win_top; r < win_bottom; r++)
+        if (r >= win_bottom - shift || (dirty[r / 64] >> (r % 64) & 1))
+            paint_row_from_cells(r);
+    memset(dirty, 0, sizeof dirty);
+    if (!detached)
+        mark_stale(win_top * CHAR_H, win_bottom * CHAR_H);
+    if (cursor_owed) {
+        cursor_owed = false;
+        draw_cursor(true);
+    }
+}
+
+/* May this scroll leave the pixels behind (SCROLLING MANY LINES AT
+ * ONCE)? Inside an update, with the back buffer and the cells. */
+static bool can_lag(void)
+{
+    return hide_depth > 0 && back != NULL && grid != NULL && view_offset == 0 &&
+           rows <= LAG_ROWS_MAX;
+}
+
+/*
+ * The cursor reached the bottom of the window: move the window's lines up
+ * by one - its cells, its pixels (only the window's columns, see
+ * move_window_rows) - and clear its last line. Inside an update the
+ * pixels may lag (settle); else, with a back buffer, the lines move in
+ * RAM and the framebuffer is written (never read); without one, early in
+ * the boot, they move in the framebuffer itself.
+ */
 static void scroll(void)
 {
     remember_line(win_top);
@@ -376,10 +482,20 @@ static void scroll(void)
                 (win_bottom - win_top - 1) * columns * sizeof *grid);
     uint64_t first = win_top * CHAR_H;                     /* pixel rows */
     uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
-    if (back != NULL) {
+    if (can_lag()) {
+        uint64_t height = win_bottom - win_top;
+        if (lag < height)
+            lag++;
+        /* The marks move up with their cells (bit r+1 to bit r). */
+        for (uint64_t r = win_top; r + 1 < win_bottom; r++) {
+            uint64_t below = dirty[(r + 1) / 64] >> ((r + 1) % 64) & 1;
+            dirty[r / 64] = (dirty[r / 64] & ~(1ull << (r % 64))) | below << (r % 64);
+        }
+        dirty[(win_bottom - 1) / 64] &= ~(1ull << ((win_bottom - 1) % 64));
+    } else if (back != NULL) {
         /* Move the lines in RAM, then write the result to the screen:
          * no slow framebuffer reads at all. */
-        memmove(back_at(0, first), back_at(0, first + CHAR_H), count * fb_width * 4);
+        move_window_rows((uint8_t *)back, fb_width * 4, first, first + CHAR_H, count);
         if (!detached) {
             mark_stale(first, first + count);
             /* Outside an update (nobody will call screen_update_end):
@@ -388,7 +504,7 @@ static void scroll(void)
                 flush_stale();
         }
     } else {
-        memmove(pixel_at(0, first), pixel_at(0, first + CHAR_H), count * fb_pitch);
+        move_window_rows(fb, fb_pitch, first, first + CHAR_H, count);
     }
     clear_cells(win_bottom - 1, win_left, win_right);
     cursor_row = win_bottom - 1;
@@ -398,6 +514,10 @@ static void scroll(void)
  * will go. */
 static void draw_cursor(bool shown)
 {
+    if (lag > 0) {
+        cursor_owed = shown;            /* the repaint erases; settle draws */
+        return;
+    }
     uint32_t color = shown ? fg_color : bg_color;
     /* Erasing: the cell's own background, as a redraw from the grid
      * would paint it (the current colour may have changed since). */
@@ -426,6 +546,7 @@ static void pointer_restore(void)
 {
     if (!pointer_drawn || detached)
         return;
+    settle();                           /* the pixels under it, current */
     for (int y = 0; y < POINTER_H; y++) {
         int64_t sy = pointer_y + y;
         if (sy < 0 || (uint64_t)sy >= fb_height)
@@ -619,8 +740,16 @@ const struct sb_cell *screen_scrollback_line(uint64_t back_lines)
 
 void screen_scrollback_stop(void)
 {
+    settle();                           /* (from the cells, before they go) */
     show_live();
     grid = NULL;                        /* nothing is recorded or shown now */
+    /* A panic may have struck in the middle of an update, which nobody
+     * will end now: from here every character shows (and every scroll is
+     * copied to the screen) at once, the pointer hidden for good. */
+    pointer_restore();
+    pointer_enabled = false;
+    hide_depth = 0;
+    flush_stale();
 }
 
 /* How many lines the history gets: SCROLLBACK_LINES, unless that is more
@@ -701,6 +830,7 @@ void screen_clear(void)
 {
     if (fb == NULL)
         return;
+    settle();
     show_live();
     remember_window();
     if (win_top == 0 && win_bottom == rows && win_left == 0 && win_right == columns) {
@@ -729,6 +859,7 @@ bool screen_set_text_window(uint64_t top, uint64_t bottom, uint64_t left, uint64
 {
     if (fb == NULL || top >= bottom || bottom > rows || left >= right || right > columns)
         return false;
+    settle();                           /* the old window's pixels first */
     show_live();
     win_top = top;
     win_bottom = bottom;
@@ -745,6 +876,7 @@ void screen_use_whole_screen(void)
 {
     if (fb == NULL)
         return;
+    settle();
     show_live();
     win_top = 0;
     win_bottom = rows;
@@ -758,6 +890,7 @@ void screen_reset(void)
 {
     if (fb == NULL)
         return;
+    settle();
     show_live();
     remember_window();                  /* (e.g. the boot screen's log) */
     win_top = 0;
@@ -805,6 +938,7 @@ bool screen_console_detach(void)
         return false;
     if (detached)
         return true;
+    flush_stale();              /* the screen as it is, before the program's */
     pointer_restore();          /* the program draws its own pointer */
     view_offset = 0;            /* (the screen is the program's now) */
     detached = true;
@@ -817,6 +951,7 @@ void screen_console_attach(void)
 {
     if (fb == NULL || !detached)
         return;
+    settle();                   /* into the back buffer, then all of it shown */
     detached = false;
     front = fb;
     front_pitch = fb_pitch;
@@ -870,6 +1005,7 @@ void screen_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t color
 {
     if (fb == NULL || !clip(&x, &y, &w, &h))
         return;
+    settle();                   /* a picture is drawn over current pixels */
     show_live();
     fill_rect((uint64_t)x, (uint64_t)y, (uint64_t)w, (uint64_t)h, color);
 }
@@ -936,6 +1072,7 @@ int64_t screen_draw_text(int64_t x, int64_t y, const char *text,
     int64_t height = 8 * s;
     unsigned gap = style->gap < style->scale ? style->gap : 0;
     uint32_t bottom = style->color_bottom != 0 ? style->color_bottom : style->color;
+    settle();
     show_live();
 
     while (*text != '\0') {
@@ -1228,3 +1365,34 @@ void screen_putc(char c)
 
 uint64_t screen_width(void)  { return fb_width; }
 uint64_t screen_height(void) { return fb_height; }
+
+#ifdef KOVALEN_HOST_FUZZ
+/*
+ * The host fuzzer (tools/fuzz/drivers/fuzz_screen.c) gives every input a
+ * new framebuffer: everything here goes back to how it was at boot.
+ * Never in the kernel: a screen is set up once there.
+ */
+void screen_fuzz_forget(void)
+{
+    fb = front = NULL;
+    back = NULL;
+    grid = NULL;
+    memset(&history, 0, sizeof history);
+    fb_width = fb_height = fb_pitch = front_pitch = 0;
+    detached = quiet = false;
+    view_offset = 0;
+    lag = 0;
+    memset(dirty, 0, sizeof dirty);
+    cursor_owed = false;
+    stale_top = UINT64_MAX;
+    stale_bottom = 0;
+    pointer_enabled = pointer_drawn = false;
+    hide_depth = 0;
+    parse_state = TEXT;
+    csi_count = 0;
+    utf8_remaining = 0;
+    fg_color = default_fg = COLOR_GRAY;
+    bg_color = default_bg = COLOR_BLUE;
+    cursor_col = cursor_row = saved_col = saved_row = 0;
+}
+#endif

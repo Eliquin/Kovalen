@@ -36,10 +36,40 @@
  *   ("TBs") of DMA memory. Queue 0 carries host commands; two more carry
  *   management and data frames once connected. The card is told how far
  *   the driver has filled a ring through HBUS_TARG_WRPTR.
+ *
+ * THE FIRMWARE IS NOT TRUSTED WITH OUR BOOKKEEPING
+ * What the card writes into RAM - an answer's sequence number, the id of
+ * a used RX buffer - only ever SELECTS among things the driver itself
+ * knows to be valid. An answer must name a command slot that is in
+ * flight (between the queue's read and write pointers): only then does
+ * the read pointer move. A used RX buffer must be one the card owns (a
+ * bitmap, set when the card is told of a free descriptor and cleared when
+ * the buffer comes back): a buffer returned twice, or never given, would
+ * otherwise be read while the card fills it again. Anything else is a
+ * firmware error: the device is restarted (iwl_restart_device), as after
+ * a crash. So is a host command that gets no answer in its time: the
+ * slot would otherwise stay "in flight" for ever and fill the queue.
+ *
+ * INTERRUPTS
+ * The card has one MSI vector (in "MSI mode", UREG_CHICK_MSI_ENABLE; not
+ * MSI-X, whose causes go through a separate table). It sends a message
+ * when a cause in CSR_INT is set and also set in CSR_INT_MASK. The
+ * handler (iwl_interrupt) only clears the mask - the card stays quiet -
+ * and kicks the wifi thread. The thread's poll (op_poll in iwl_mvm.c)
+ * reads and acknowledges CSR_INT and the DMA causes (iwl_irq_ack) BEFORE
+ * it looks at the RX queue, so a frame that lands meanwhile sets its
+ * cause again, and arms the mask once it is done (iwl_irq_rearm); a
+ * cause that came in between kicks the thread once more there, so none
+ * waits for the safety poll. As Linux's iwlwifi does for its non-MSI-X
+ * interrupts (pcie/rx.c, iwl_pcie_isr and iwl_pcie_irq_handler).
+ * pci_msi_enable cannot make this card interrupt on demand, so the proof
+ * is the firmware's own ALIVE: it must arrive as a message, or the card
+ * goes back to being polled.
  */
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/dma.h"
@@ -65,6 +95,13 @@ void iwl_write32(struct iwl *d, uint32_t reg, uint32_t value)
         return;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* RAM before the doorbell */
     *(volatile uint32_t *)(d->regs + reg) = value;
+}
+
+static void iwl_write8(struct iwl *d, uint32_t reg, uint8_t value)
+{
+    if (reg + 1 > d->regs_size)
+        return;
+    *(volatile uint8_t *)(d->regs + reg) = value;
 }
 
 void iwl_set_bits(struct iwl *d, uint32_t reg, uint32_t bits)
@@ -398,6 +435,12 @@ static unsigned txq_in_use(const struct iwl_txq *q)
     return (q->write - q->read) & (IWL_TFD_QUEUE_MAX - 1);
 }
 
+bool iwl_txq_in_flight(const struct iwl_txq *q, unsigned idx)
+{
+    const unsigned wrap = IWL_TFD_QUEUE_MAX - 1;
+    return ((idx - q->read) & wrap) < ((q->write - q->read) & wrap);
+}
+
 void iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn)
 {
     unsigned mask = q->slots - 1;
@@ -476,14 +519,26 @@ unsigned iwl_rx_walk(const uint8_t *buffer, size_t size,
 static void rx_one(void *ctx, const uint8_t *pkt, size_t length)
 {
     struct iwl *d = ctx;
+    if (d->dead)
+        return;                 /* a firmware error was seen: the rest is not trusted */
     uint16_t seq = le16_get(pkt + 6);
     uint8_t cmd = pkt[4], group = pkt[5];
     size_t payload = length - 8;
     if (!(seq & 0x8000)) {
-        /* An answer to something we sent: frees its slot. */
+        /* An answer to something we sent: frees its slot - if that slot
+         * is one we are waiting on (THE FIRMWARE IS NOT TRUSTED above). */
         unsigned queue = (seq >> 8) & 0x1F;
         if (queue == IWL_CMD_QUEUE && d->cmdq.used) {
-            d->cmdq.read = ((seq & 0xFF) + 1) & (IWL_TFD_QUEUE_MAX - 1);
+            unsigned idx = seq & 0xFF;
+            if (!iwl_txq_in_flight(&d->cmdq, idx)) {
+                char what[112];
+                ksnprintf(what, sizeof what, "answer %02x.%02x for command slot %u, which is "
+                          "not in flight (read %u, write %u)", group, cmd, idx, d->cmdq.read,
+                          d->cmdq.write);
+                iwl_trans_firmware_fault(d, what);
+                return;
+            }
+            d->cmdq.read = (idx + 1) & (IWL_TFD_QUEUE_MAX - 1);
             if (d->waiting && seq == d->wait_seq) {
                 size_t n = payload < IWL_RESP_MAX ? payload : IWL_RESP_MAX;
                 memcpy(d->answer, pkt + 8, n);
@@ -504,9 +559,40 @@ static void rx_one(void *ctx, const uint8_t *pkt, size_t length)
     iwl_rx_packet(d, pkt, length);
 }
 
+void iwl_rx_buffer(struct iwl *d, const uint8_t *buffer, size_t size)
+{
+    iwl_rx_walk(buffer, size, rx_one, d);
+}
+
+static bool rx_owned(const struct iwl *d, unsigned b)
+{
+    return (d->rx_owned[b / 64] >> (b % 64)) & 1;
+}
+
+static void rx_set_owned(struct iwl *d, unsigned b, bool owned)
+{
+    if (owned)
+        d->rx_owned[b / 64] |= 1ull << (b % 64);
+    else
+        d->rx_owned[b / 64] &= ~(1ull << (b % 64));
+}
+
+/* Tell the card how far the free list is filled - in steps of 8, which
+ * is how the hardware takes the index - and note the buffers it owns
+ * from now on. */
+static void rx_publish(struct iwl *d)
+{
+    const unsigned mask = IWL_RX_BUFFERS - 1;
+    unsigned target = d->rx_write & ~7u;
+    for (unsigned i = d->rx_visible; i != target; i = (i + 1) & mask)
+        rx_set_owned(d, d->rx_free_id[i] - 1u, true);
+    d->rx_visible = target;
+    iwl_write32(d, RFH_Q0_FRBDCB_WIDX_TRG, target);
+}
+
 void iwl_rx_poll(struct iwl *d)
 {
-    if (d->rx_status.size == 0)
+    if (d->rx_status.size == 0 || d->dead)
         return;
     const unsigned mask = IWL_RX_BUFFERS - 1;
     volatile uint16_t *status = d->rx_status.virt;
@@ -517,21 +603,50 @@ void iwl_rx_poll(struct iwl *d)
     for (unsigned n = 0; n < IWL_RX_BUFFERS && d->rx_read != closed; n++) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t vid = ((volatile uint32_t *)used)[d->rx_read] & 0xFFF;
-        if (vid == 0 || vid > IWL_RX_BUFFERS) {
-            wifi_trace("iwl: RX descriptor %u names buffer %u: ignored", d->rx_read, vid);
-        } else {
-            unsigned b = vid - 1;
-            const uint8_t *buf = (const uint8_t *)d->rx_buffers.virt + (size_t)b * IWL_RX_BUFFER_SIZE;
-            iwl_rx_walk(buf, IWL_RX_BUFFER_SIZE, rx_one, d);
-            /* Back to the card at once (everything was copied out). */
-            free_bd[d->rx_write] = (d->rx_buffers.phys + (uint64_t)b * IWL_RX_BUFFER_SIZE) | vid;
-            d->rx_write = (d->rx_write + 1) & mask;
-            moved = true;
+        if (vid == 0 || vid > IWL_RX_BUFFERS || !rx_owned(d, vid - 1)) {
+            char what[96];
+            ksnprintf(what, sizeof what, "used RX descriptor %u names buffer %u, which the "
+                      "card does not own", d->rx_read, vid);
+            iwl_trans_firmware_fault(d, what);
+            return;             /* nothing more is read: the restart rebuilds it all */
         }
+        unsigned b = vid - 1;
+        rx_set_owned(d, b, false);
+        const uint8_t *buf = (const uint8_t *)d->rx_buffers.virt + (size_t)b * IWL_RX_BUFFER_SIZE;
+        iwl_rx_buffer(d, buf, IWL_RX_BUFFER_SIZE);
+        /* Back to the card (everything was copied out); it owns it again
+         * once rx_publish has told it. */
+        free_bd[d->rx_write] = (d->rx_buffers.phys + (uint64_t)b * IWL_RX_BUFFER_SIZE) | vid;
+        d->rx_free_id[d->rx_write] = (uint16_t)vid;
+        d->rx_write = (d->rx_write + 1) & mask;
+        moved = true;
         d->rx_read = (d->rx_read + 1) & mask;
+        if (d->dead)
+            return;             /* a packet in it was a firmware error */
     }
     if (moved)
-        iwl_write32(d, RFH_Q0_FRBDCB_WIDX_TRG, d->rx_write & ~7u);
+        rx_publish(d);
+}
+
+/* The free list as it starts: all but the last 8 buffers listed (they
+ * cycle from then on), none announced to the card yet. */
+static void rx_fill_initial(struct iwl *d)
+{
+    uint64_t *free_bd = d->rx_free.virt;
+    for (unsigned i = 0; i < IWL_RX_BUFFERS - 8; i++) {
+        free_bd[i] = (d->rx_buffers.phys + (uint64_t)i * IWL_RX_BUFFER_SIZE) | (i + 1);
+        d->rx_free_id[i] = (uint16_t)(i + 1);
+    }
+    d->rx_write = IWL_RX_BUFFERS - 8;
+    d->rx_read = 0;
+    d->rx_visible = 0;
+    memset(d->rx_owned, 0, sizeof d->rx_owned);
+}
+
+void iwl_rx_init_state(struct iwl *d)
+{
+    rx_fill_initial(d);
+    rx_publish(d);
 }
 
 static int rx_alloc(struct iwl *d)
@@ -542,12 +657,7 @@ static int rx_alloc(struct iwl *d)
         !iwl_dma_alloc(d, &d->rx_buffers, (size_t)IWL_RX_BUFFERS * IWL_RX_BUFFER_SIZE,
                        "the RX buffers"))
         return -ENOMEM;
-    uint64_t *free_bd = d->rx_free.virt;
-    /* All but the last 8 go to the card; they cycle from then on. */
-    for (unsigned i = 0; i < IWL_RX_BUFFERS - 8; i++)
-        free_bd[i] = (d->rx_buffers.phys + (uint64_t)i * IWL_RX_BUFFER_SIZE) | (i + 1);
-    d->rx_write = IWL_RX_BUFFERS - 8;
-    d->rx_read = 0;
+    rx_fill_initial(d);
     return 0;
 }
 
@@ -563,9 +673,14 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
         return -E2BIG;
     if (txq_in_use(q) >= q->slots - 2) {
         iwl_rx_poll(d);
+        if (d->dead)
+            return -EIO;
         if (txq_in_use(q) >= q->slots - 2) {
-            wifi_log(KLOG_FAIL, "iwl: the command queue is full (firmware not answering)");
-            return -EBUSY;
+            /* Every command is waited for, and a lost answer is already a
+             * firmware error: a full queue means the firmware broke. */
+            iwl_trans_firmware_fault(d, "the command queue is full (the firmware stopped "
+                                        "answering)");
+            return -EIO;
         }
     }
     unsigned idx = q->write & (q->slots - 1);
@@ -600,6 +715,10 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
         iwl_rx_poll(d);
         if (d->got_answer)
             break;
+        if (d->dead) {
+            d->waiting = false;
+            return -EIO;                /* the RX queue showed a firmware error */
+        }
         uint32_t inta = iwl_read32(d, CSR_INT);
         if (inta == 0xFFFFFFFFu) {
             d->waiting = false;
@@ -615,9 +734,13 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
             return -EIO;
         }
         if (timer_uptime_ms() >= deadline) {
+            /* Its slot would stay in flight for ever: like Linux, a
+             * command without an answer is a firmware error. */
             d->waiting = false;
-            wifi_log(KLOG_FAIL, "iwl: no answer to command %02x.%02x within %u ms", group, id,
-                     timeout_ms);
+            char what[64];
+            ksnprintf(what, sizeof what, "no answer to command %02x.%02x within %u ms", group,
+                      id, timeout_ms);
+            iwl_trans_firmware_fault(d, what);
             return -ETIMEDOUT;
         }
         thread_sleep_ms(1);
@@ -629,9 +752,8 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
 
 int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms)
 {
-    if (d->got_notif && d->wait_notif == 0 && d->notif_len != (size_t)-1) {
-        /* nothing pending from an earlier wait */
-    }
+    /* A notification that arrived before this wait (got_notif from an
+     * earlier one) is not the one waited for: start clean. */
     d->got_notif = false;
     d->wait_notif = (uint16_t)group << 8 | id;
     uint64_t deadline = timer_uptime_ms() + timeout_ms;
@@ -639,6 +761,10 @@ int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms
         iwl_rx_poll(d);
         if (d->got_notif)
             return 0;
+        if (d->dead) {
+            d->wait_notif = 0;
+            return -EIO;
+        }
         uint32_t inta = iwl_read32(d, CSR_INT);
         if (inta == 0xFFFFFFFFu) {
             d->wait_notif = 0;
@@ -712,6 +838,8 @@ int iwl_tx_frame(struct iwl *d, struct iwl_txq *q, const uint8_t *frame, size_t 
 }
 
 /* -------------------------------------------------- loading the firmware -- */
+
+static void irq_check_proof(struct iwl *d, uint64_t before);
 
 static void free_fw_sections(struct iwl *d, bool paging_too)
 {
@@ -848,7 +976,10 @@ int iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size)
         return err;
     }
     iwl_write32(d, CSR_INT, 0xFFFFFFFFu);
-    iwl_write32(d, CSR_INT_MASK, 0);            /* polled: see iwl.h */
+    /* With MSI on, ALIVE (and an early crash) interrupts: the proof that
+     * messages work (INTERRUPTS above). Polled otherwise: see iwl.h. */
+    iwl_write32(d, CSR_INT_MASK, d->irq ? IWL_INT_WANTED : 0);
+    iwl_write8(d, CSR_INT_COALESCING, IWL_INT_COALESCING_DEFAULT);
     uint32_t gp = iwl_read32(d, CSR_GP_CNTRL);
     if (!(gp & GP_CNTRL_HW_RF_KILL_SW)) {
         ksnprintf(why, why_size, "the radio is switched off (the Wi-Fi key or switch)");
@@ -890,6 +1021,7 @@ int iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size)
     iwl_release_nic(d);
 
     /* The boot ROM copies the firmware in and starts it: ALIVE. */
+    uint64_t irq_before = d->irq ? pci_msi_count(&d->msi, 0) : 0;
     uint64_t start = timer_uptime_ms();
     uint32_t inta = 0;
     for (;;) {
@@ -917,8 +1049,10 @@ int iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size)
     }
     wifi_trace("iwl: ALIVE interrupt after %lu ms (CSR_INT %08x)",
                (unsigned long)(timer_uptime_ms() - start), inta);
+    if (d->irq)
+        irq_check_proof(d, irq_before);
     /* Now the RX DMA is set up: give it the buffers. */
-    iwl_write32(d, RFH_Q0_FRBDCB_WIDX_TRG, d->rx_write & ~7u);
+    rx_publish(d);
     err = iwl_wait_notif(d, 0, 0x01, 1000);
     if (err < 0) {
         ksnprintf(why, why_size, "no ALIVE message from the firmware");
@@ -959,7 +1093,8 @@ static void abandon_dma(struct iwl *d)
     memset(&d->mgmtq, 0, sizeof d->mgmtq);
     memset(&d->dataq, 0, sizeof d->dataq);
     d->dma_pages = 0;
-    d->rx_read = d->rx_write = 0;
+    d->rx_read = d->rx_write = d->rx_visible = 0;
+    memset(d->rx_owned, 0, sizeof d->rx_owned);
     d->dead = false;
 }
 
@@ -1003,7 +1138,8 @@ void iwl_trans_free(struct iwl *d)
     iwl_txq_free(d, &d->cmdq);
     iwl_txq_free(d, &d->mgmtq);
     iwl_txq_free(d, &d->dataq);
-    d->rx_read = d->rx_write = 0;
+    d->rx_read = d->rx_write = d->rx_visible = 0;
+    memset(d->rx_owned, 0, sizeof d->rx_owned);
     d->dead = false;
 }
 
@@ -1036,13 +1172,123 @@ void iwl_trans_dump_error(struct iwl *d)
     dump_table(d, "UMAC", d->umac_error_table, 16);
 }
 
+static void mark_for_restart(struct iwl *d)
+{
+    d->waiting = false;
+    d->wait_notif = 0;
+    d->dead = true;
+    d->fw_error = true;
+}
+
 void iwl_trans_fw_error(struct iwl *d, uint32_t inta, const char *during)
 {
     iwl_write32(d, CSR_INT, inta);
     wifi_log(KLOG_FAIL, "iwl: firmware error %s (CSR_INT %08x)", during, inta);
     iwl_trans_dump_error(d);
-    d->waiting = false;
-    d->wait_notif = 0;
-    d->dead = true;
-    d->fw_error = true;
+    mark_for_restart(d);
+}
+
+void iwl_trans_firmware_fault(struct iwl *d, const char *what)
+{
+    if (d->dead)
+        return;
+    wifi_log(KLOG_FAIL, "iwl: firmware error: %s", what);
+    iwl_trans_dump_error(d);
+    mark_for_restart(d);
+}
+
+
+/* ------------------------------------------------------- interrupts -- */
+
+/* The message: keep the card quiet until the thread has looked
+ * (INTERRUPTS above). Interrupt context: one register write, a kick. */
+static void iwl_interrupt(void *context)
+{
+    struct iwl *d = context;
+    iwl_write32(d, CSR_INT_MASK, 0);
+    __atomic_fetch_add(&d->irq_count, 1, __ATOMIC_RELAXED);
+    wifi_hw_kick(&d->hw);
+}
+
+static void irq_off(struct iwl *d)
+{
+    iwl_write32(d, CSR_INT_MASK, 0);
+    if (d->pci != NULL)
+        pci_msi_disable(&d->msi);
+    d->irq = false;
+    d->irq_proven = false;
+    d->hw.interrupts = false;
+}
+
+bool iwl_irq_setup(struct iwl *d)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "Wi-Fi %02x:%02x.%u", d->pci->bus, d->pci->slot,
+              d->pci->function);
+    struct pci_msi_request r = {
+        .name = name, .vectors = 1, .min_vectors = 1,
+        .allow_msi = true, .allow_msix = false,         /* MSI mode: UREG_CHICK */
+        .handlers = { iwl_interrupt }, .contexts = { d },
+        .cpu = -1,
+        .prove = NULL,          /* proven by the firmware's ALIVE (irq_check_proof) */
+    };
+    iwl_write32(d, CSR_INT_MASK, 0);
+    const char *why;
+    int err = pci_msi_enable(&d->msi, d->pci, &r, &why);
+    if (err < 0) {
+        wifi_log(KLOG_INFO, "iwl: no message interrupts (%s): the card is polled", why);
+        return false;
+    }
+    d->irq = true;
+    return true;
+}
+
+/* Right after ALIVE was seen in CSR_INT: did it come as a message too
+ * (the vector's count moved past `before`, read just before the start)?
+ * Give the message a few ms (it is a write on its way); without one,
+ * messages don't work on this machine and the card is polled. */
+static void irq_check_proof(struct iwl *d, uint64_t before)
+{
+    for (int i = 0; i < 10 && pci_msi_count(&d->msi, 0) == before; i++)
+        thread_sleep_ms(1);
+    if (pci_msi_count(&d->msi, 0) == before) {
+        wifi_log(KLOG_WARN, "iwl: the firmware's ALIVE did not arrive as an interrupt: the card "
+                 "is polled");
+        irq_off(d);
+        return;
+    }
+    if (!d->irq_proven) {
+        char how[80];
+        pci_msi_describe(&d->msi, how, sizeof how);
+        wifi_log(KLOG_OK, "iwl: interrupts by %s", how);
+    }
+    d->irq_proven = true;
+    d->hw.interrupts = true;
+}
+
+uint32_t iwl_irq_ack(struct iwl *d)
+{
+    uint32_t inta = iwl_read32(d, CSR_INT);
+    if (inta == 0xFFFFFFFFu)
+        return inta;
+    /* The error causes stay for iwl_trans_fw_error, which logs them. */
+    uint32_t ack = inta & ~(CSR_INT_SW_ERR | CSR_INT_HW_ERR);
+    if (ack != 0)
+        iwl_write32(d, CSR_INT, ack);
+    uint32_t fh = iwl_read32(d, CSR_FH_INT_STATUS);
+    if (fh != 0 && fh != 0xFFFFFFFFu)
+        iwl_write32(d, CSR_FH_INT_STATUS, fh & (CSR_FH_INT_RX_MASK | CSR_FH_INT_TX_MASK));
+    return inta;
+}
+
+void iwl_irq_rearm(struct iwl *d)
+{
+    if (!d->irq || !d->irq_proven || !d->alive || d->dead)
+        return;
+    iwl_write32(d, CSR_INT_MASK, IWL_INT_WANTED);
+    /* A cause that came after iwl_irq_ack: its message may never be sent
+     * (the mask was clear when it arrived). Look once more. */
+    uint32_t pending = iwl_read32(d, CSR_INT);
+    if (pending != 0xFFFFFFFFu && (pending & IWL_INT_WANTED))
+        wifi_hw_kick(&d->hw);
 }

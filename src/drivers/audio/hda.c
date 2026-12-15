@@ -37,6 +37,20 @@
  * command ring's "a response came" (INTERRUPTS below), by MSI when it
  * proves itself; without it a verb's answer is polled as before.
  *
+ * WHICH ANSWER IS WHOSE. A RIRB entry carries the answering codec's
+ * address (bits 3:0 of its second word). Like Linux (hda_controller.c,
+ * azx_update_rirb: a count of commands sent per address), we count the
+ * verbs each codec has not answered yet: an answer is ours only when it
+ * comes from the codec we asked and is its last outstanding one. An
+ * answer that comes after its verb timed out (a slow codec) is then
+ * swallowed as that codec's late answer - never taken for the answer to
+ * the next verb - and one from a codec nobody asked is ignored.
+ *
+ * A BROKEN STREAM (hda.h, hda_stream_check): the stream's status register
+ * reporting a FIFO or descriptor error, or LPIB not moving for 50 ms while
+ * the stream runs, makes dev_position say AUDIO_POSITION_ERROR; the audio
+ * layer then restarts the stream once (audio.c).
+ *
  * ROBUSTNESS: every wait has a time limit; a codec that stops answering is
  * marked dead and never asked again; a controller that doesn't come out of
  * reset is left alone. Nothing here can stop the boot (and it runs in its
@@ -161,6 +175,8 @@ struct hda_controller {
     unsigned corb_entries, rirb_entries;
     uint8_t  corb_size_code, rirb_size_code;
     unsigned rirb_read;             /* the last answer we took               */
+    uint32_t outstanding[16];       /* verbs sent, not yet answered, by codec */
+    uint64_t stray;                 /* answers from codecs nobody asked       */
     bool     immediate;             /* the rings don't work: IC/IR/ICS       */
 
     /* "A response came" by interrupt (INTERRUPTS below). */
@@ -181,6 +197,7 @@ struct hda_controller {
     phys_addr_t bdl_phys;
     uint8_t *ring;
     phys_addr_t ring_phys;
+    struct hda_stream_watch watch;  /* is the stream healthy (A BROKEN STREAM) */
 
     struct audio_device device;
 };
@@ -251,6 +268,7 @@ static void rings_start(struct hda_controller *c)
     wr16(c, REG_RIRBWP, RIRBWP_RESET);
     wr16(c, REG_RINTCNT, 1);                /* 0 confuses some controllers */
     c->rirb_read = 0;
+    memset(c->outstanding, 0, sizeof c->outstanding);   /* a fresh start */
     wr8(c, REG_RIRBSTS, 0x05);              /* clear "response" and "overrun" */
     wr8(c, REG_CORBCTL, CORBCTL_RUN);
     /* RIRBCTL_STATUS only makes the controller SET its status bit (no
@@ -285,10 +303,12 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
     if (c->irq)
         while (semaphore_trydown(&c->answered)) {}      /* earlier answers' */
     c->verbs++;
+    unsigned address = command >> 28;
     unsigned wp = (rd16(c, REG_CORBWP) & 0xFF) % c->corb_entries;
     wp = (wp + 1) % c->corb_entries;
     c->corb[wp] = command;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    c->outstanding[address]++;
     wr16(c, REG_CORBWP, (uint16_t)wp);
 
     uint64_t deadline = timer_deadline_ms(VERB_TIMEOUT_MS);
@@ -301,6 +321,14 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
             uint32_t extra = c->rirb[c->rirb_read * 2 + 1];
             if (extra & RIRB_UNSOLICITED)
                 continue;                   /* (we never ask for those) */
+            /* WHICH ANSWER IS WHOSE (the top). */
+            unsigned from = extra & 0xF;
+            if (c->outstanding[from] == 0) {
+                c->stray++;                 /* nobody asked that codec */
+                continue;
+            }
+            if (--c->outstanding[from] != 0 || from != address)
+                continue;                   /* a late answer, or another codec's */
             *response = value;
             return true;
         }
@@ -688,6 +716,7 @@ static bool dev_start(struct audio_device *d)
     d->margin = ((fifo + 256) + 127) & ~(size_t)127;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     sd[SD_CTL] = SD_CTL_RUN;
+    hda_stream_watch_start(&c->watch, timer_uptime_ns());
     return true;
 }
 
@@ -701,9 +730,55 @@ static int64_t dev_position(struct audio_device *d)
 {
     struct hda_controller *c = controller_of(d);
     uint32_t lpib = *(volatile uint32_t *)(c->sd + SD_LPIB);
+    uint8_t status = c->sd[SD_STS];
     if (lpib == 0xFFFFFFFFu && rd32(c, REG_GCTL) == 0xFFFFFFFFu)
-        return -1;                                  /* the device is gone */
+        return AUDIO_POSITION_GONE;
+    switch (hda_stream_check(&c->watch, status, lpib, timer_uptime_ns())) {
+    case HDA_STREAM_OK:
+        break;
+    case HDA_STREAM_FIFO_ERROR:
+        c->sd[SD_STS] = HDA_SD_STS_FIFOE;           /* (write 1 to clear) */
+        d->fault = "the output stream reported a FIFO error";
+        return AUDIO_POSITION_ERROR;
+    case HDA_STREAM_DESCRIPTOR_ERROR:
+        c->sd[SD_STS] = HDA_SD_STS_DESE;
+        d->fault = "the output stream could not read its buffer list";
+        return AUDIO_POSITION_ERROR;
+    case HDA_STREAM_STALLED:
+        d->fault = "the output stream stopped moving";
+        return AUDIO_POSITION_ERROR;
+    }
     return lpib < RING_BYTES ? (int64_t)lpib : (int64_t)(lpib % RING_BYTES);
+}
+
+/* ------------------------------------------- A BROKEN STREAM (hda.h) -- */
+
+void hda_stream_watch_start(struct hda_stream_watch *w, uint64_t now_ns)
+{
+    w->last_lpib = 0xFFFFFFFFu;                     /* the first look is a change */
+    w->changed_ns = now_ns;
+    w->looked_ns = now_ns;
+}
+
+enum hda_stream_health hda_stream_check(struct hda_stream_watch *w, uint8_t status,
+                                        uint32_t lpib, uint64_t now_ns)
+{
+    uint64_t since_look = now_ns >= w->looked_ns ? now_ns - w->looked_ns : 0;
+    w->looked_ns = now_ns;
+    if (status & HDA_SD_STS_DESE)
+        return HDA_STREAM_DESCRIPTOR_ERROR;
+    if (status & HDA_SD_STS_FIFOE)
+        return HDA_STREAM_FIFO_ERROR;
+    if (lpib != w->last_lpib || since_look >= HDA_STALL_UNSURE_MS * 1000000ull ||
+        now_ns < w->changed_ns) {
+        /* It moved - or we didn't look for so long that standing still
+         * can't be told from a whole lap: the clock starts again. */
+        w->last_lpib = lpib;
+        w->changed_ns = now_ns;
+        return HDA_STREAM_OK;
+    }
+    return now_ns - w->changed_ns >= HDA_STALL_MS * 1000000ull ? HDA_STREAM_STALLED
+                                                               : HDA_STREAM_OK;
 }
 
 static void dev_set_volume(struct audio_device *d, unsigned volume, bool muted)
@@ -864,4 +939,56 @@ struct audio_device *hda_probe(void)
             best->device.hw_volume ? "hardware" : "software",
             best->immediate ? ", immediate commands" : "", irqs);
     return &best->device;
+}
+
+/* ------------------------------------------------------------ tests -- */
+
+/* A controller on RAM (hda.h): 0x100 bytes of "registers", and the rings
+ * in ordinary memory - ring_command only ever reads and writes them
+ * through the CPU. */
+#define TEST_REGS_SIZE 0x100
+
+struct hda_controller *hda_test_controller_new(void)
+{
+    struct hda_controller *c = kzalloc(sizeof *c);
+    if (c == NULL)
+        return NULL;
+    c->regs = kzalloc(TEST_REGS_SIZE);
+    c->corb = kzalloc(PAGE_SIZE);
+    if (c->regs == NULL || c->corb == NULL) {
+        hda_test_controller_free(c);
+        return NULL;
+    }
+    c->regs_size = TEST_REGS_SIZE;
+    c->rirb = (volatile uint32_t *)((volatile uint8_t *)c->corb + 2048);
+    c->corb_entries = c->rirb_entries = 256;
+    return c;
+}
+
+void hda_test_controller_free(struct hda_controller *c)
+{
+    if (c == NULL)
+        return;
+    kfree((void *)c->regs);
+    kfree((void *)c->corb);
+    kfree(c);
+}
+
+bool hda_test_ring_command(struct hda_controller *c, uint32_t command, uint32_t *response)
+{
+    return ring_command(c, command, response);
+}
+
+void hda_test_rirb_push(struct hda_controller *c, uint32_t value, uint32_t extra)
+{
+    unsigned wp = ((rd16(c, REG_RIRBWP) & 0xFF) + 1) % c->rirb_entries;
+    c->rirb[wp * 2] = value;
+    c->rirb[wp * 2 + 1] = extra;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    wr16(c, REG_RIRBWP, (uint16_t)wp);
+}
+
+uint64_t hda_test_stray_answers(const struct hda_controller *c)
+{
+    return c->stray;
 }
