@@ -225,7 +225,7 @@ KTEST(clipboard_belongs_to_the_person_logged_in)
     KCHECK(clipboard_may_use(UID_USER));
     KCHECK(!clipboard_may_use(UID_ROOT));
     KCHECK_EQ(run_cliptest_as(CRED_ROOT, "refused"), 0);
-    KCHECK_EQ(run_cliptest_as((struct cred){ 1001, 1001 }, "refused"), 0);
+    KCHECK_EQ(run_cliptest_as((struct cred){ 1001, 1001, 0 }, "refused"), 0);
     KCHECK_EQ(run_cliptest_as(CRED_USER, NULL), 0);     /* theirs: all of it works */
     account_session_set(UID_ROOT);                      /* nobody logged in */
     KCHECK(clipboard_may_use(UID_ROOT));

@@ -501,7 +501,7 @@ KTEST(beneath_keeps_the_permission_checks)
         return;
     }
     KCHECK_EQ(vfs_chmod(BOX "/sub", 0700), 0);
-    struct cred old = cred_set_current((struct cred){ 1234, 1234 });
+    struct cred old = cred_set_current((struct cred){ 1234, 1234, 0 });
     as_other(ktest_ctx, base);
     cred_set_current(old);
     teardown(base);

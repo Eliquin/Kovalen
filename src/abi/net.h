@@ -116,7 +116,8 @@
  *       the kernel's and ignored). Returns its id (1, 2, ...; never
  *       reused in one boot). -EEXIST the same rule is there (same
  *       definition), -ENOSPC NET_FW_RULES2_MAX reached, -EINVAL not a
- *       valid rule, -ENOSYS an agent as the subject (not yet).
+ *       valid rule. An agent as the subject (G8): rules about what goes
+ *       out only (-EINVAL otherwise); see abi/agent.h.
  *       A rule with `duration_s` ends by itself then, and is never
  *       saved: it lasts until then or the next start, whichever is first.
  *   SYS_NET(NET_FW_RULE_REMOVE, uint32_t id)                     -> 0
@@ -722,7 +723,9 @@ static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, si
  * be subjects of their own kind; refused until they exist. */
 #define NET_FW_SUBJECT_ANY      0u
 #define NET_FW_SUBJECT_APP      1u
-#define NET_FW_SUBJECT_AGENT    2u      /* reserved: -ENOSYS today       */
+#define NET_FW_SUBJECT_AGENT    2u      /* an agent (abi/agent.h), by its
+                                           name; rules about what goes out
+                                           only (G8)                       */
 /* `flags` (the kernel's; 0 when adding) */
 #define NET_FW_RULE_TEMPORARY   (1u << 0)   /* the kernel's own, never saved */
 #define NET_FW_RULE_TIMED       (1u << 1)   /* ends at `expires_ms`          */
@@ -869,13 +872,16 @@ _Static_assert(sizeof(struct net_fw_explain) == 376, "struct net_fw_explain is A
 #define NET_FW_REASON_GUARD         13u /* in: the scan and flood guard blocked
                                            the address (fwguard.h), before any
                                            rule                               */
+#define NET_FW_REASON_AGENT         14u /* out: an agent, no rule of root's
+                                           about it: its own network grants
+                                           decide (G8, abi/agent.h)           */
 
 /*
  * Rules as text: the same for the kernel (firewall.conf), the `firewall`
  * program and the fuzzer. Words in this order, those in [] optional:
  *
  *   allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]
- *         [from|to|with ADDRESS[/BITS]] [app NAME]
+ *         [from|to|with ADDRESS[/BITS]] [app NAME|agent NAME]
  *         [profile home|public|all] [for N(s|m|h|d)]
  *
  *   allow in tcp 22 from 192.168.1.0/24       ssh from the LAN, Home only
@@ -883,6 +889,7 @@ _Static_assert(sizeof(struct net_fw_explain) == 376, "struct net_fw_explain is A
  *   allow out tcp 443 to 1.2.3.0/24 app mail  the app "mail" may reach that
  *   block both with 10.0.0.5                  nothing to or from 10.0.0.5
  *   allow in tcp 8080 app httpd for 30m       for half an hour
+ *   allow out tcp 443 to 1.2.3.4 agent helper the agent "helper" may (G8)
  *
  * An allow rule names its protocol (`any` included), so that a word lost
  * or mistyped can't make one allow everything. Defaults: `in` for allow,
@@ -890,7 +897,7 @@ _Static_assert(sizeof(struct net_fw_explain) == 376, "struct net_fw_explain is A
  * any peer; any program; `profile home` for "allow in" (an unknown
  * network gets nothing in), `profile all` otherwise. The peer's word
  * goes with the direction: `from` (in), `to` (out), `with` (both).
- * "allow out" needs an app (a program's outgoing traffic is allowed
+ * "allow out" needs an app or an agent (a program's outgoing traffic is allowed
  * unless something limits it). net_fw_rule2_format writes the canonical
  * form (every word but a block rule's "any" and every port's range),
  * which parses back to the same rule.
@@ -958,6 +965,9 @@ static inline bool net_fw_rule2_valid(const struct net_fw_rule2 *r, bool kernel)
             return false;
     } else if (r->subject_kind == NET_FW_SUBJECT_APP || r->subject_kind == NET_FW_SUBJECT_AGENT) {
         if (!net_fw_app_name_ok(r->subject))
+            return false;
+        /* An agent: rules about what goes out only (G8). */
+        if (r->subject_kind == NET_FW_SUBJECT_AGENT && r->direction != NET_FW_OUT)
             return false;
     } else {
         return false;
@@ -1100,7 +1110,8 @@ static inline bool net_fw_rule2_parse(const char *text, struct net_fw_rule2 *out
                           : r.direction == NET_FW_OUT ? "to" : "with";
     if (net_fw_take_word(&p, peer_word) && !net_fw_take_network(&p, &r.peer, &r.prefix))
         return false;
-    if (net_fw_take_word(&p, "app")) {
+    bool app_word = net_fw_take_word(&p, "app");
+    if (app_word || net_fw_take_word(&p, "agent")) {
         size_t n = 0;
         while (p[n] != '\0' && p[n] != ' ' && p[n] != '\t') {
             if (n + 1 >= NET_FW_SUBJECT_MAX)
@@ -1111,7 +1122,7 @@ static inline bool net_fw_rule2_parse(const char *text, struct net_fw_rule2 *out
         r.subject[n] = '\0';
         if (!net_fw_app_name_ok(r.subject))
             return false;
-        r.subject_kind = NET_FW_SUBJECT_APP;
+        r.subject_kind = app_word ? NET_FW_SUBJECT_APP : NET_FW_SUBJECT_AGENT;
         p = net_fw_skip_spaces(p + n);
     }
     r.profiles = net_fw_default_profiles(r.action, r.direction);
@@ -1186,13 +1197,13 @@ static inline void net_fw_rule2_format(const struct net_fw_rule2 *r, char *out, 
             p = net_fw_put_number(p, end, r->prefix);
         }
     }
-    if (r->subject_kind == NET_FW_SUBJECT_APP) {
+    if (r->subject_kind == NET_FW_SUBJECT_APP || r->subject_kind == NET_FW_SUBJECT_AGENT) {
         char name[NET_FW_SUBJECT_MAX];
         size_t n = 0;
         for (; n + 1 < sizeof name && r->subject[n] != '\0'; n++)
             name[n] = r->subject[n];
         name[n] = '\0';
-        p = net_fw_put_text(p, end, " app ");
+        p = net_fw_put_text(p, end, r->subject_kind == NET_FW_SUBJECT_APP ? " app " : " agent ");
         p = net_fw_put_text(p, end, name);
     }
     p = net_fw_put_text(p, end, r->profiles == NET_FW_PROFILE_HOME ? " profile home" :

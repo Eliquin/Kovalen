@@ -14,7 +14,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 
-#define CRED_OTHER ((struct cred){ 1234, 1234 })
+#define CRED_OTHER ((struct cred){ 1234, 1234, 0 })
 
 static void null_and_zero(struct ktest_context *ktest_ctx)
 {

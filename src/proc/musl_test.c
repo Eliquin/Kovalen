@@ -239,8 +239,8 @@ KTEST(musl_sigtimedwait_sleeps_once_until_its_deadline)
  */
 KTEST(musl_kill_reaches_the_group_and_everyone_it_may)
 {
-    struct cred own = { UID_USER + 7, GID_USERS };
-    struct cred other = { UID_USER + 8, GID_USERS };
+    struct cred own = { UID_USER + 7, GID_USERS, 0 };
+    struct cred other = { UID_USER + 8, GID_USERS, 0 };
     const char *spin[] = { "spin", "sleep" };
     struct process *same = NULL, *stranger = NULL;
     KCHECK_EQ(process_spawn_as(spin[0], spin, 2, NULL, "/", 0, &own, &same), 0);

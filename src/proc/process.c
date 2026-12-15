@@ -45,6 +45,7 @@
 #include "net/service.h"          /* the network service ending */
 #include "drivers/power/power_model.h" /* power_share: the energy estimate */
 #include "abi/hwinfo.h"
+#include "security/agents.h"
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -502,7 +503,34 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
                           const struct spawn_env *env, struct rgroup *group,
                           struct process **out)
 {
+    return process_spawn_agent(program, argv, argc, parent, cwd, flags_in, cred_in, std, env,
+                               group, AGENT_INHERIT, out);
+}
+
+int process_spawn_agent(const char *program, const char *const *argv, size_t argc,
+                        struct process *parent, const char *cwd, unsigned flags_in,
+                        const struct cred *cred_in, const struct spawn_std *std,
+                        const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
+                        struct process **out)
+{
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
+    /*
+     * ITS AGENT (security/agents.h, FR-04). Whatever the caller's cred
+     * says, a program is its parent's agent (or the starting kernel
+     * thread's): it can't be dropped by starting something, nor changed
+     * by starting it "as" someone else. Only a caller that is no agent
+     * may name one (AGENT_SPAWN; the kernel's tests); an agent's program
+     * naming another is refused. The agent's program runs as its owner.
+     */
+    uint32_t inherited = parent != NULL ? parent->cred.agent : cred_current().agent;
+    if (agent_in != AGENT_INHERIT && inherited != 0 && agent_in != inherited)
+        return -EPERM;
+    cred.agent = agent_in != AGENT_INHERIT ? agent_in : inherited;
+    if (cred.agent != 0) {
+        int refused = agent_spawn_check(&cred);
+        if (refused < 0)
+            return refused;
+    }
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
                       SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE)) != 0)
@@ -659,6 +687,13 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;
+    /* Its agent stopped or removed meanwhile: not started. Paused: it
+     * starts held. Read here, under the process lock, because the agent's
+     * pause and stop change its state first and then walk the processes
+     * under this lock (security/agents.c): either this one is in the list
+     * by then, or it sees the new state. */
+    else if (cred.agent != 0 && (err = agent_spawn_check(&cred)) == 0 && agent_paused(cred.agent))
+        p->suspended = true;
     if (err < 0) {
         spin_unlock_irqrestore(&process_lock, flags);
         thread_discard_prepared(t);     /* drops its reference to p */
@@ -837,6 +872,8 @@ int process_end(struct process *caller, int64_t pid)
     else if (caller != NULL && !cred_is_root(&caller->cred) &&
              caller->cred.uid != target->cred.uid)
         result = -EPERM;                /* another user's program */
+    else if (caller != NULL && !agent_may_touch(&caller->cred, &target->cred))
+        result = -EPERM;                /* an agent: only its own programs */
     else if (caller != NULL && target->parent != caller && !in_foreground_locked(caller))
         result = -EPERM;
     else if (target == init_process || (caller != NULL && security_process_protected(target)))
@@ -2090,6 +2127,24 @@ size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64
             break;
     }
     return killed;
+}
+
+size_t process_agent_hold(uint32_t agent, int64_t after, struct process **out, size_t max)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (n == max)
+            break;
+        if (p->pid <= after || p->cred.agent != agent || p->state != PROCESS_ALIVE ||
+            p->thread == NULL)
+            continue;
+        p->references++;
+        out[n++] = p;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return n;
 }
 
 void process_status_get(struct process *p, struct process_status *out)

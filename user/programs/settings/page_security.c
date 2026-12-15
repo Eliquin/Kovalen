@@ -92,6 +92,7 @@ static const char *event_name(uint32_t kind)
     case SECURITY_EVENT_SERVICE:          return "Security service";
     case SECURITY_EVENT_RECOVERY:         return "Recovery start";
     case SECURITY_EVENT_REPORTED:         return "Reported";
+    case SECURITY_EVENT_AGENT:            return "Agent";
     case SECURITY_EVENT_ACCOUNT:          return "Account";
     case SECURITY_EVENT_NETWORK_REFUSED:  return "Network refused";
     case SECURITY_EVENT_NETWORK_BLOCKED:  return "Network blocked";

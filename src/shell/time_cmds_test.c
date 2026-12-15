@@ -78,7 +78,7 @@ KTEST(shell_date_and_timezone_set_are_roots)
 KTEST(shell_lock_is_for_the_person_logged_in)
 {
     session_test_forget();
-    struct cred user = CRED_USER, other = { 1001, 1001 };
+    struct cred user = CRED_USER, other = { 1001, 1001, 0 };
     KCHECK_EQ(session_lock_for(&user), -ENOENT);                  /* nobody */
     session_test_login("ktuser", user);
     KCHECK_EQ(session_lock_for(&other), -EPERM);                  /* not theirs */

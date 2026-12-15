@@ -565,7 +565,7 @@ int account_check_password(const char *name, const char *password, struct cred *
         return -EACCES;
     }
     if (out != NULL)
-        *out = (struct cred){ e.uid, e.gid };
+        *out = (struct cred){ e.uid, e.gid, 0 };
     vault_password_known(name, password);   /* its key slot, the first time */
     return 0;
 }
@@ -1074,7 +1074,7 @@ int accounts_service_start(bool rescue, uint64_t wait_ms)
         return 0;
     const char *argv[] = { ACCOUNTS_SERVICE_PROGRAM };
     /* As its own service account, as initk starts it (K142). */
-    struct cred own = { ACCOUNT_SVC_UID_ACCOUNTK, ACCOUNT_SVC_UID_ACCOUNTK };
+    struct cred own = { ACCOUNT_SVC_UID_ACCOUNTK, ACCOUNT_SVC_UID_ACCOUNTK, 0 };
     struct process *p;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     rescue_pending = rescue;

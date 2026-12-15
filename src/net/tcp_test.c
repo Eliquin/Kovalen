@@ -1239,7 +1239,7 @@ KTEST(sockets_per_account_are_limited)
     static struct sock *list[SOCKETS_PER_USER + 1];
     /* An account of its own: CRED_USER's may still have sockets in
      * TIME_WAIT from the tests before. */
-    const struct cred lonely = { 4242, 4242 };
+    const struct cred lonely = { 4242, 4242, 0 };
     struct cred old = cred_set_current(lonely);
     size_t n = 0;
     int err = 0;

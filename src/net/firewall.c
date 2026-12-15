@@ -72,6 +72,7 @@
 #include "lib/errno.h"
 #include "abi/security.h"
 #include <stdarg.h>
+#include "security/agents.h"
 
 #define IPV4_ARGS(a) (a) >> 24, ((a) >> 16) & 0xFF, ((a) >> 8) & 0xFF, (a) & 0xFF
 /* Escalating looks at a gateway whose MAC isn't known: every
@@ -218,7 +219,9 @@ static bool subject_fits(const struct fw_rule *f, const char *app)
 {
     if (f->r.subject_kind == NET_FW_SUBJECT_ANY)
         return true;
-    return app != NULL && app[0] != '\0' && strcmp(f->r.subject, app) == 0;
+    /* A rule about an agent is matched only by agent_fits (G8). */
+    return f->r.subject_kind == NET_FW_SUBJECT_APP && app != NULL && app[0] != '\0' &&
+           strcmp(f->r.subject, app) == 0;
 }
 
 /* Does rule `f` hold for this, apart from its direction (the caller's
@@ -232,6 +235,24 @@ static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint1
         (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
         return false;
     return (peer & f->mask) == f->r.peer && subject_fits(f, app);
+}
+
+/* Does rule `f`, about an AGENT, hold for agent `agent`'s connection
+ * (G8, docs/AGENTS.md)? As fits(), the subject being the agent's name -
+ * the kernel's registry's, from the program's credentials, never a name
+ * the program gives. */
+static bool agent_fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
+                       const char *agent, uint32_t profile, uint64_t now)
+{
+    if (agent == NULL || f->r.subject_kind != NET_FW_SUBJECT_AGENT ||
+        strcmp(f->r.subject, agent) != 0)
+        return false;
+    if (!(f->r.profiles & profile) || ended(f, now))
+        return false;
+    if (f->r.protocol != NET_FW_PROTO_ANY &&
+        (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
+        return false;
+    return (peer & f->mask) == f->r.peer;
 }
 
 /* The profile now (lock held): Public while the network changed and the
@@ -327,13 +348,15 @@ enum out_reason {
     OUT_NO_RULES = NET_FW_REASON_APP_NO_RULES,
     OUT_NOT_LISTED = NET_FW_REASON_APP_NOT_LISTED,
     OUT_STRICT = NET_FW_REASON_STRICT,
+    OUT_AGENT = NET_FW_REASON_AGENT,    /* no rule of root's for the agent:
+                                           its own grants decide (G8)     */
 };
 
 /* What goes out (lock held): the reason (firewall.h, "out") and in *rule
  * the deciding rule's index, or -1. */
 static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination, uint16_t port,
-                                         const char *app, bool first, uint32_t profile,
-                                         uint64_t now, int *rule)
+                                         const char *app, const char *agent, bool first,
+                                         uint32_t profile, uint64_t now, int *rule)
 {
     *rule = -1;
     bool listed = false;
@@ -344,10 +367,20 @@ static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination,
     for (size_t i = 0; i < out_count; i++) {
         const struct fw_rule *f = &fw.rules[fw.out[i]];
         if (f->r.action == NET_FW_BLOCK) {
-            if (fits(f, protocol, destination, port, app, profile, now)) {
+            if (fits(f, protocol, destination, port, app, profile, now) ||
+                agent_fits(f, protocol, destination, port, agent, profile, now)) {
                 *rule = fw.out[i];
                 return OUT_BLOCKED;
             }
+            continue;
+        }
+        /* An agent (G8): only root's allow rules about it count here; an
+         * app's list is not an agent's (it is stricter: nothing without a
+         * rule or a grant). */
+        if (agent != NULL) {
+            if (first && agent_fits(f, protocol, destination, port, agent, profile, now) &&
+                (allow < 0 || fw.out[i] < allow))
+                allow = fw.out[i];
             continue;
         }
         if (!first || app == NULL || f->r.subject_kind != NET_FW_SUBJECT_APP ||
@@ -360,6 +393,10 @@ static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination,
     }
     if (!first)
         return OUT_ALLOWED;
+    if (agent != NULL) {
+        *rule = allow;
+        return allow >= 0 ? OUT_ALLOWED : OUT_AGENT;
+    }
     if (app == NULL)
         return OUT_SYSTEM;
     if (listed) {
@@ -664,10 +701,36 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     int rule;
-    enum out_reason why = decide_out_locked(protocol, destination, port, app, true,
+    enum out_reason why = decide_out_locked(protocol, destination, port, app, NULL, true,
                                             profile_locked(), now, &rule);
     spin_unlock_irqrestore(&fw_lock, flags);
     return why == OUT_ALLOWED || why == OUT_SYSTEM || why == OUT_NO_RULES;
+}
+
+bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destination,
+                            uint16_t port)
+{
+    uint64_t now = firewall_now();
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int rule;
+    enum out_reason why = decide_out_locked(protocol, destination, port, NULL, agent, true,
+                                            profile_locked(), now, &rule);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return why == OUT_ALLOWED;
+}
+
+bool firewall_agent_has_rules(const char *agent)
+{
+    uint64_t now = firewall_now();
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    for (size_t i = 0; i < fw.count && !found; i++) {
+        const struct fw_rule *f = &fw.rules[i];
+        found = f->r.action == NET_FW_ALLOW && f->r.subject_kind == NET_FW_SUBJECT_AGENT &&
+                !ended(f, now) && strcmp(f->r.subject, agent) == 0;
+    }
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return found;
 }
 
 int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t port, bool first)
@@ -681,22 +744,37 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     struct process *p = process_current();
     const char *app = p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
                     : test_app[0] != '\0' ? test_app : NULL;
-    if (!rules && app == NULL)
+    /* An agent's program (G8): its name from the kernel's registry. One
+     * removed meanwhile has none, matches no rule and holds no grant. */
+    uint32_t agent_id = agent_current();
+    char agent_name[AGENT_NAME_MAX];
+    const char *agent = NULL;
+    if (agent_id != 0)
+        agent = agent_name_of(agent_id, agent_name) ? agent_name : "";
+    if (!rules && app == NULL && agent == NULL)
         return 0;
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     uint32_t profile = profile_locked();
     int rule;
-    enum out_reason why = decide_out_locked(protocol, destination, port, app, first, profile,
-                                            now, &rule);
+    enum out_reason why = decide_out_locked(protocol, destination, port, app, agent, first,
+                                            profile, now, &rule);
     bool allowed = why == OUT_ALLOWED || why == OUT_SYSTEM || why == OUT_NO_RULES;
     hit_locked(rule, now);
     if (why == OUT_BLOCKED)
         fw.blocked_out++;
-    else if (!allowed)
-        fw.app_refused++;
     uint32_t id = rule >= 0 ? fw.rules[rule].r.id : 0;
     spin_unlock_irqrestore(&fw_lock, flags);
+    /* No rule of root's for the agent: its own network grants decide
+     * (security/agents.c; outside fw_lock, which is a leaf). */
+    if (why == OUT_AGENT)
+        allowed = agent_net_granted(agent_id, protocol, destination, port);
+    if (!allowed) {
+        flags = spin_lock_irqsave(&fw_lock);
+        if (why != OUT_BLOCKED)
+            fw.app_refused++;
+        spin_unlock_irqrestore(&fw_lock, flags);
+    }
     if (allowed)
         return 0;
     /* The record says which rule, and whose: an agent or a person can
@@ -707,10 +785,23 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
                         protocol == NET_FW_PROTO_UDP ? "udp" : "icmp";
     /* Short and in one shape (the detail holds 96 bytes): what, whose,
      * why, where. */
+    if (agent != NULL) {
+        /* The agent's own record says it too (its log, docs/AGENTS.md). */
+        char why_text[64];
+        if (why == OUT_BLOCKED)
+            ksnprintf(why_text, sizeof why_text, "refused: block rule #%u", id);
+        else
+            ksnprintf(why_text, sizeof why_text, "refused: no grant or rule for it");
+        agent_net_refused(agent_id, protocol, destination, port, why_text);
+    }
     if (why == OUT_BLOCKED)
         audit_refusal(&w, "out %s %u.%u.%u.%u:%u%s%s: refused by rule #%u (%s)", proto,
-                      IPV4_ARGS(destination), port, app ? " app " : "", app ? app : "", id,
-                      profile_name(profile));
+                      IPV4_ARGS(destination), port,
+                      agent ? " agent " : app ? " app " : "", agent ? agent : app ? app : "",
+                      id, profile_name(profile));
+    else if (why == OUT_AGENT)
+        audit_refusal(&w, "out %s %u.%u.%u.%u:%u agent %s: refused, no grant or rule", proto,
+                      IPV4_ARGS(destination), port, agent);
     else if (why == OUT_STRICT)
         audit_refusal(&w, "out %s %u.%u.%u.%u:%u app %s: refused, strict and no rule", proto,
                       IPV4_ARGS(destination), port, app);
@@ -883,7 +974,7 @@ int firewall_explain(struct net_fw_explain *io)
             reason = NET_FW_REASON_DEFAULT_IN;
         }
     } else {
-        reason = decide_out_locked(io->protocol, io->peer, io->port, app, true, profile, now,
+        reason = decide_out_locked(io->protocol, io->peer, io->port, app, NULL, true, profile, now,
                                    &rule);
         verdict = reason == OUT_ALLOWED || reason == OUT_SYSTEM || reason == OUT_NO_RULES
                 ? NET_FW_VERDICT_ALLOW : NET_FW_VERDICT_BLOCK;
@@ -996,6 +1087,11 @@ static void wake_thread(void)
  * firewall has nothing to say there). Takes inet_lock; fw_lock not held. */
 static size_t end_blocked_connections(const struct net_fw_rule2 *r)
 {
+    /* A block of an agent: its connections can't be told from a socket
+     * here (the connection log names apps, not agents); its next
+     * connection is refused (PLAN.md debt, docs/AGENTS.md). */
+    if (r->subject_kind == NET_FW_SUBJECT_AGENT)
+        return 0;
     if (r->action != NET_FW_BLOCK ||
         (r->protocol != NET_FW_PROTO_ANY && r->protocol != NET_FW_PROTO_TCP) ||
         !(r->profiles & firewall_profile()))
@@ -1032,8 +1128,6 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
     r.expires_ms = r.created_ms = r.hits = r.last_used_ms = 0;
     if (!net_fw_rule2_valid(&r, true))
         return -EINVAL;
-    if (r.subject_kind == NET_FW_SUBJECT_AGENT)
-        return -ENOSYS;                     /* FR-04: not yet */
     uint64_t now = firewall_now();
     r.created_ms = now;
     if (r.duration_s != 0) {

@@ -28,7 +28,8 @@
  * allow or block; in, out or both; a protocol and ports; a peer network;
  * a SUBJECT - any program, or one installed app, named by the identity
  * the hash rule checked (security/apps.h; process->net_app) and so not
- * something a program can claim; a PROFILE (Home, Public or both); and
+ * something a program can claim, or (G8, what goes out only) one AGENT,
+ * by its name in the kernel's registry (security/agents.h); a PROFILE (Home, Public or both); and
  * perhaps an end ("for 30 minutes"). Each counts its hits and remembers
  * its last use.
  *
@@ -47,6 +48,11 @@
  *                what one of them allows in the profile now - its list;
  *             4. an app without: allowed (its `network` line decided at
  *                the socket, G7) - unless STRICT is on: refused.
+ *             An AGENT's program (G8, security/agents.h) instead: after
+ *             the block rules (any program's, its app's, its own), only
+ *             root's allow rules about it ("agent NAME") and then its own
+ *             network grants; nothing else - with rules or none, strict
+ *             or not.
  * "Matches" means: the rule holds in the profile now, has not ended, and
  * its protocol, ports, peer and subject fit (a rule about an app matches
  * only that app's socket - for what comes in, the listening socket's).
@@ -174,13 +180,25 @@ bool firewall_allows_ping(uint32_t source);
 #define FIREWALL_OUT_STRICT  (1u << 1)
 extern uint32_t firewall_out_active;    /* firewall.c's, read-only here */
 int  firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t port, bool first);
+/* A program running as an AGENT (security/agents.h, G8) is always
+ * checked at a new connection: it may reach only what root's rules about
+ * it ("allow out ... agent NAME") or its own network grants allow, rules
+ * or none. */
+uint32_t agent_current(void);
 static inline int firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port,
                                     bool first)
 {
-    if (__atomic_load_n(&firewall_out_active, __ATOMIC_ACQUIRE) == 0)
+    if (__atomic_load_n(&firewall_out_active, __ATOMIC_ACQUIRE) == 0 &&
+        (!first || agent_current() == 0))
         return 0;
     return firewall_outgoing_check(protocol, destination, port, first);
 }
+/* G8, for security/agents.c: would root's rules let agent `agent` reach
+ * this (an allow rule about it, no block)? Nothing counted. Does any
+ * allow rule name it (then it has a network, as with a grant)? */
+bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destination,
+                            uint16_t port);
+bool firewall_agent_has_rules(const char *agent);
 /* The same for the app named (NULL: a system program), without counting or
  * auditing - the outgoing check's core, for the tests and the benchmark. */
 bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,

@@ -793,8 +793,8 @@ KTEST(firewall_rule_model_limits)
 {
     struct net_fw_rule2 r;
     KCHECK(net_fw_rule2_parse("allow in tcp 80 app someone", &r));
-    r.subject_kind = NET_FW_SUBJECT_AGENT;      /* FR-04: not yet */
-    KCHECK_EQ(firewall_rule_add(&r, false), -ENOSYS);
+    r.subject_kind = NET_FW_SUBJECT_AGENT;      /* G8: agents only go out */
+    KCHECK_EQ(firewall_rule_add(&r, false), -EINVAL);
     KCHECK(net_fw_rule2_parse("allow in tcp 80", &r));
     r.reserved[3] = 1;
     KCHECK_EQ(firewall_rule_add(&r, false), -EINVAL);

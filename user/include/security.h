@@ -23,6 +23,7 @@
 
 #include "kovalen.h"
 #include "abi/security.h"
+#include "abi/agent.h"
 
 static inline int security_status(struct security_status *out)
 { return (int)syscall2(SYS_SECURITY, SECURITY_STATUS, out); }
@@ -56,6 +57,33 @@ static inline long security_service_wait(struct security_request *out, uint64_t 
 { return (long)syscall3(SYS_SECURITY, SECURITY_SERVICE_WAIT, out, timeout_ms); }
 static inline int security_service_done(uint64_t id, int64_t result)
 { return (int)syscall3(SYS_SECURITY, SECURITY_SERVICE_DONE, id, result); }
+
+/* Agents (abi/agent.h, docs/AGENTS.md; the program is `agents`). */
+static inline int64_t agent_create(const char *name, uint32_t owner_uid)
+{ return syscall3(SYS_SECURITY, AGENT_CREATE, name, owner_uid); }
+static inline int agent_remove(uint32_t id)
+{ return (int)syscall2(SYS_SECURITY, AGENT_REMOVE, id); }
+static inline int64_t agent_grant(uint32_t id, const struct agent_grant *grant)
+{ return syscall3(SYS_SECURITY, AGENT_GRANT, id, grant); }
+static inline int agent_revoke(uint32_t id, uint32_t grant_id)
+{ return (int)syscall3(SYS_SECURITY, AGENT_REVOKE, id, grant_id); }
+static inline int64_t agent_spawn(uint32_t id, const struct agent_spawn *spawn)
+{ return syscall3(SYS_SECURITY, AGENT_SPAWN, id, spawn); }
+static inline int agent_pause(uint32_t id)
+{ return (int)syscall2(SYS_SECURITY, AGENT_PAUSE, id); }
+static inline int agent_resume(uint32_t id)
+{ return (int)syscall2(SYS_SECURITY, AGENT_RESUME, id); }
+static inline long agent_stop(uint32_t id)
+{ return (long)syscall2(SYS_SECURITY, AGENT_STOP, id); }
+static inline long agent_list(struct agent_info *out, size_t max)
+{ return (long)syscall3(SYS_SECURITY, AGENT_LIST, out, max); }
+static inline long agent_grants(uint32_t id, struct agent_grant *out, size_t max)
+{ return (long)syscall4(SYS_SECURITY, AGENT_GRANTS, id, out, max); }
+static inline long agent_records(uint32_t id, struct agent_record *out, size_t max,
+                                 uint64_t after)
+{ return (long)syscall5(SYS_SECURITY, AGENT_RECORDS, id, (uint64_t)(uintptr_t)out, max, after); }
+static inline int agent_self(struct agent_info *out)
+{ return (int)syscall2(SYS_SECURITY, AGENT_SELF, out); }
 
 static inline int login_change(const char *name, const char *old_password,
                                const char *new_password)

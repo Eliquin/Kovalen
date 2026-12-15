@@ -225,7 +225,7 @@ void cmd_su(const char *args)
         if (!ask_password(prompt, a.name))
             return;
     }
-    session->su_stack[session->su_depth++] = cred_set_current((struct cred){ a.uid, a.gid });
+    session->su_stack[session->su_depth++] = cred_set_current((struct cred){ a.uid, a.gid, 0 });
     kprintf("You are %s now; 'exit' goes back.\n", a.name);
 }
 

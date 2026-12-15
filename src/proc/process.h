@@ -480,6 +480,25 @@ int  process_spawn_grouped(const char *program, const char *const *argv, size_t 
                            const struct cred *cred, const struct spawn_std *std,
                            const struct spawn_env *env, struct rgroup *group,
                            struct process **out);
+/*
+ * The same, AS AN AGENT (security/agents.h, docs/AGENTS.md): the new
+ * program's cred carries `agent` - or with AGENT_INHERIT, as every other
+ * spawn does, its parent's (the calling kernel thread's without a
+ * parent). An agent is never dropped: a program of agent A starting one
+ * "as" another agent, or as nobody, gets -EPERM / A. -ESRCH: no such
+ * agent; -EPERM: `cred` is not its owner's account; -ECANCELED: it was
+ * stopped. A paused agent's new program starts suspended.
+ */
+#define AGENT_INHERIT 0u
+int  process_spawn_agent(const char *program, const char *const *argv, size_t argc,
+                         struct process *parent, const char *cwd, unsigned flags,
+                         const struct cred *cred, const struct spawn_std *std,
+                         const struct spawn_env *env, struct rgroup *group, uint32_t agent,
+                         struct process **out);
+/* Up to `max` running programs of agent `agent` with a pid above `after`,
+ * in pid order, each with a reference (process_put): for walking all of
+ * them in pieces without the process lock. */
+size_t process_agent_hold(uint32_t agent, int64_t after, struct process **out, size_t max);
 /* Who `p` runs as. */
 struct cred process_cred(const struct process *p);
 /* A consistent copy of p's working directory, and changing it (see

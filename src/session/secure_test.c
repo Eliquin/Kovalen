@@ -294,7 +294,7 @@ static void crashing_secure_screen_body(struct ktest_context *ktest_ctx, struct 
 {
     static const char *const crash[] = { "crashme", "ud2" };
     session_test_forget();
-    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER, 0 });
     session_secure_test_program(crash, 2);
     /* The secure screen's thread (the test kernel doesn't start it); it
      * takes Ctrl+Alt+Del - kept for after this test. */
@@ -371,7 +371,7 @@ KTEST(locked_session_stays_covered_while_its_secure_screen_crashes)
 static void attention_paused(struct ktest_context *ktest_ctx, struct clients *c)
 {
     session_test_forget();
-    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER, 0 });
     session_secure_start();             /* the thread (kept from before) */
     session_secure_test_pause(true);
     c->paused = true;

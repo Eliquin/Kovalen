@@ -22,6 +22,7 @@
 #include "lib/klog.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "security/agents.h"
 
 /* user_entry.asm marks a system call's frame with this "vector". */
 #define SYSCALL_FRAME_VECTOR  0x80
@@ -452,6 +453,8 @@ static int may_send(struct process *caller, struct process *target, uint64_t sig
     struct cred me = process_cred(caller), them = process_cred(target);
     if (!cred_is_root(&me) && me.uid != them.uid)
         return -EPERM;                          /* another user's program */
+    if (!agent_may_touch(&me, &them))
+        return -EPERM;                          /* an agent: its own programs only */
     if (security_process_protected(target))
         return -EPERM;                          /* S4: not even root */
     /* Process 1: send() refuses every signal that would end it. */

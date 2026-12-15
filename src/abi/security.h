@@ -33,10 +33,20 @@
  *                        -> events with seq > after_seq still in the
  *                        kernel's memory, oldest first
  *   SECURITY_REPORT      (const char *text)                     anyone
- *                        append one line to the security log. The
- *                        kernel records WHO wrote it (account, program,
- *                        pid), so nobody can pass for the kernel; at
- *                        most SECURITY_REPORTS_PER_SECOND in all
+ *                        append one line to the REPORTS log. The kernel
+ *                        records WHO wrote it (account, program, pid,
+ *                        agent), so nobody can pass for the kernel.
+ *                        Reports are kept apart from the real events
+ *                        (their own ring in memory and their own file,
+ *                        reports.log; SECURITY_EVENTS still shows them,
+ *                        in seq order, kind SECURITY_EVENT_REPORTED), so
+ *                        a program filing reports can't push real events
+ *                        out of memory or rotate security.log away. A
+ *                        budget per account (G8): SECURITY_REPORT_BURST
+ *                        at once, then one per SECURITY_REPORT_REFILL_MS;
+ *                        and SECURITY_REPORTS_PER_SECOND over all
+ *                        accounts. Over either: -EAGAIN, counted, and
+ *                        the account's next report says how many
  *
  * INSTALLED APPS (src/security/apps.h: the list, the hash rule, what a
  * power cut leaves; the installer is `install`, user/programs/kondensar)
@@ -115,6 +125,8 @@
 
 #define SECURITY_PLACES_MAX       16
 #define SECURITY_REPORTS_PER_SECOND 10
+#define SECURITY_REPORT_BURST     10             /* per account, at once     */
+#define SECURITY_REPORT_REFILL_MS 6000           /* then one per 6 s (10/min) */
 #define SECURITY_REPORT_MAX       96             /* bytes, with the '\0'    */
 
 /* One allowed place. /bin is not in the list: it is always trusted. */
@@ -190,6 +202,10 @@ enum security_event_kind {
     SECURITY_EVENT_FIREWALL_REFUSED,    /* the firewall refused: an app's
                                          * connection, packets a block rule
                                          * stopped, a change by non-root   */
+    SECURITY_EVENT_AGENT,               /* an agent made, started, paused,
+                                         * stopped, removed; a grant given,
+                                         * taken back or ended (abi/agent.h;
+                                         * its refusals go to its own log) */
 };
 
 struct security_event {
@@ -209,14 +225,23 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
  * 0, or the negative error.
  *   REPLACE  write `data` to `path` atomically: all of it to path.new,
  *            then that renamed over path - never half a file
- *   APPEND   add `data` to the end of `path` (the log); when the file
+ *   APPEND   add `data` to the end of `path` (a log); when the file
  *            has grown past SECURITY_LOG_ROTATE bytes, it is first
- *            renamed to path.old (replacing an older one)
+ *            ROTATED: path.old.(KEEP-1) becomes path.old.KEEP (the
+ *            oldest copy goes), ... path.old.2 -> .old.3, path.old ->
+ *            path.old.2, path -> path.old. SECURITY_LOG_KEEP old copies
+ *            (G8: one before; the newest keeps the name .old, so
+ *            readers of the one old copy still find it). A power cut
+ *            in the middle loses no line: each step is one rename.
+ * The logs in the store: security.log (the events), reports.log
+ * (SECURITY_REPORT's), agent-UID-NAME.log (an agent's action records,
+ * abi/agent.h) - each rotated on its own, so one can't push another away.
  */
 #define SECURITY_REQUEST_REPLACE   1u
 #define SECURITY_REQUEST_APPEND    2u
 #define SECURITY_REQUEST_DATA_MAX  8192
 #define SECURITY_LOG_ROTATE        (256u * 1024u)
+#define SECURITY_LOG_KEEP          4u
 struct security_request {
     uint64_t id;
     uint32_t kind;                  /* SECURITY_REQUEST_*               */

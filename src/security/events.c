@@ -20,10 +20,28 @@
  * still change the file, and only file permissions keep others out.)
  * Programs may ADD a line
  * (SECURITY_REPORT), but the kernel writes who they are in front of it,
- * and limits how many per second, so a program can neither pass for the
- * kernel nor flood real events out of the ring.
+ * so a program can't pass for the kernel.
+ *
+ * REPORTS ARE KEPT APART (G8, PLAN.md G8 item 3). Before, any program
+ * could file 10 reports a second into the same ring and the same file:
+ * real events were pushed out of memory and the 256 KiB file rotated
+ * away in about five minutes, the one old copy with it. Now:
+ *   - reports have their own ring (REPORT_RING) and their own file,
+ *     reports.log, rotated on its own: they can't push a real event out
+ *     of either. SECURITY_EVENTS still shows both, in seq order;
+ *   - each ACCOUNT has a budget (SECURITY_REPORT_BURST at once, then one
+ *     per SECURITY_REPORT_REFILL_MS), besides the old limit over all of
+ *     them: one account flooding uses up its own budget only, and its
+ *     next accepted report says how many were refused;
+ *   - every log of the store keeps SECURITY_LOG_KEEP old copies, not one
+ *     (abi/security.h, APPEND).
+ * An agent's action records have a ring and a file of their own too
+ * (security/agents.c): security_logs_pending hands the writers (the
+ * service, the kernel's fallback) the next lines of whichever log has
+ * some.
  */
 #include "security/security.h"
+#include "security/agents.h"
 #include "sync/spinlock.h"
 #include "drivers/timer.h"
 #include "lib/time.h"
@@ -31,15 +49,42 @@
 #include "lib/format.h"
 #include "lib/string.h"
 
-#define EVENT_RING  128
+#define EVENT_RING   128
+#define REPORT_RING  64
+#define REPORT_ACCOUNTS 64          /* accounts with a report budget at once */
+
+/*
+ * A ring of events, indexed by how many were ever made: ring[n % size]
+ * is the n-th. `written` counts those the log file has (all before it).
+ * The real events and the programs' reports have a ring each (G8: a
+ * flood of reports must not push real events out), and share one seq
+ * counter, so SECURITY_EVENTS still shows them in the order they came.
+ */
+struct event_ring {
+    struct security_event *e;
+    uint32_t size;
+    uint64_t made, written;
+};
 
 static struct spinlock events_lock = SPINLOCK_INIT("security events");
-static struct security_event ring[EVENT_RING];
+static struct security_event event_slots[EVENT_RING], report_slots[REPORT_RING];
+static struct event_ring events = { event_slots, EVENT_RING, 0, 0 };
+static struct event_ring reports = { report_slots, REPORT_RING, 0, 0 };
 static uint64_t next_seq = 1;           /* the seq the next event gets       */
-static uint64_t written_seq;            /* the service wrote up to here      */
-/* SECURITY_REPORT rate limit: reports in the current second. */
+/* SECURITY_REPORT: all accounts together at most
+ * SECURITY_REPORTS_PER_SECOND in the current second; and each account a
+ * bucket of SECURITY_REPORT_BURST, one back per SECURITY_REPORT_REFILL_MS
+ * (so one account at its limit can't use up everyone's second). */
 static uint64_t report_second;
 static uint32_t report_count;
+struct report_budget {
+    uint32_t uid;
+    bool     used;
+    uint32_t tokens;
+    uint64_t refilled_ms;           /* uptime the bucket was last topped up */
+    uint32_t refused;               /* since its last accepted report       */
+};
+static struct report_budget budgets[REPORT_ACCOUNTS];
 
 static const char *kind_name(uint32_t kind)
 {
@@ -94,9 +139,11 @@ static void add(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
     for (char *c = e.detail; *c != '\0'; c++)
         if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7F)
             *c = '?';
+    struct event_ring *r = kind == SECURITY_EVENT_REPORTED ? &reports : &events;
     uint64_t flags = spin_lock_irqsave(&events_lock);
     e.seq = next_seq++;
-    ring[e.seq % EVENT_RING] = e;
+    r->e[r->made % r->size] = e;
+    r->made++;
     spin_unlock_irqrestore(&events_lock, flags);
 
     if (is_problem(kind))
@@ -127,23 +174,35 @@ uint64_t security_events_last(void)
     return last;
 }
 
-/* Lock held: the oldest seq still in the ring. */
-static uint64_t oldest_locked(void)
+/* Lock held: the index of the oldest event still in `r`. */
+static uint64_t oldest_locked(const struct event_ring *r)
 {
-    return next_seq > EVENT_RING ? next_seq - EVENT_RING : 1;
+    return r->made > r->size ? r->made - r->size : 0;
+}
+
+/* Lock held: the index of the first event in `r` with seq > after. */
+static uint64_t first_after_locked(const struct event_ring *r, uint64_t after)
+{
+    uint64_t i = oldest_locked(r);
+    while (i < r->made && r->e[i % r->size].seq <= after)
+        i++;
+    return i;
 }
 
 size_t security_events_copy(struct security_event *out, size_t max, uint64_t after)
 {
     size_t n = 0;
     if (after == UINT64_MAX)
-        return 0;                       /* (after + 1 would wrap to the oldest) */
+        return 0;
     uint64_t flags = spin_lock_irqsave(&events_lock);
-    uint64_t seq = after + 1;
-    if (seq < oldest_locked())
-        seq = oldest_locked();
-    for (; seq < next_seq && n < max; seq++)
-        out[n++] = ring[seq % EVENT_RING];
+    /* The two rings merged by seq (each is in seq order already). */
+    uint64_t i = first_after_locked(&events, after), j = first_after_locked(&reports, after);
+    while (n < max && (i < events.made || j < reports.made)) {
+        bool take_event = j >= reports.made ||
+                          (i < events.made &&
+                           events.e[i % events.size].seq < reports.e[j % reports.size].seq);
+        out[n++] = take_event ? events.e[i++ % events.size] : reports.e[j++ % reports.size];
+    }
     spin_unlock_irqrestore(&events_lock, flags);
     return n;
 }
@@ -163,67 +222,170 @@ static size_t format_line(const struct security_event *e, char *out, size_t size
     return n;
 }
 
-size_t security_events_pending_text(char *out, size_t size, uint64_t *last_out)
+/* The lines of `r` not yet in its file (whole lines, at most `size`
+ * bytes); *last_out = the seq of the last one in it. */
+static size_t pending_text(struct event_ring *r, const char *what, char *out, size_t size,
+                           uint64_t *last_out)
 {
     size_t used = 0;
     char line[320];
     uint64_t flags = spin_lock_irqsave(&events_lock);
-    uint64_t seq = written_seq + 1;
-    uint64_t lost = 0;
-    if (seq < oldest_locked()) {
-        lost = oldest_locked() - seq;
-        seq = oldest_locked();
+    uint64_t i = r->written;
+    uint64_t last = i > 0 && i - 1 >= oldest_locked(r) ? r->e[(i - 1) % r->size].seq : 0;
+    if (i < oldest_locked(r)) {
+        uint64_t lost = oldest_locked(r) - i;
+        i = oldest_locked(r);
+        if (size > 80) {
+            used += (size_t)ksnprintf(out, size, "(%lu %s were lost before they could be "
+                                      "written: the ring was full)\n", lost, what);
+            /* (written up to just before the oldest kept one) */
+            last = r->e[i % r->size].seq - 1;
+        }
     }
-    uint64_t last = written_seq;
-    if (lost > 0 && size > 80) {
-        used += (size_t)ksnprintf(out, size, "(%lu event(s) were lost before they could be "
-                                  "written: the ring was full)\n", lost);
-        last = seq - 1;
-    }
-    for (; seq < next_seq; seq++) {
-        size_t n = format_line(&ring[seq % EVENT_RING], line, sizeof line);
+    for (; i < r->made; i++) {
+        size_t n = format_line(&r->e[i % r->size], line, sizeof line);
         if (n >= sizeof line)
             n = sizeof line - 1;
         if (used + n > size)
             break;
         memcpy(out + used, line, n);
         used += n;
-        last = seq;
+        last = r->e[i % r->size].seq;
     }
     spin_unlock_irqrestore(&events_lock, flags);
     *last_out = last;
     return used;
 }
 
-void security_events_written(uint64_t last)
+/* Everything in `r` up to seq `last` is in the file. */
+static void ring_written(struct event_ring *r, uint64_t last)
 {
     uint64_t flags = spin_lock_irqsave(&events_lock);
-    if (last > written_seq && last < next_seq)
-        written_seq = last;
+    if (last < next_seq) {
+        uint64_t i = r->written < oldest_locked(r) ? oldest_locked(r) : r->written;
+        while (i < r->made && r->e[i % r->size].seq <= last)
+            i++;
+        if (i > r->written)
+            r->written = i;
+    }
     spin_unlock_irqrestore(&events_lock, flags);
+}
+
+size_t security_events_pending_text(char *out, size_t size, uint64_t *last_out)
+{
+    return pending_text(&events, "event(s)", out, size, last_out);
+}
+
+void security_events_written(uint64_t last)
+{
+    ring_written(&events, last);
+}
+
+size_t security_logs_pending(char *out, size_t size, struct security_log_batch *b)
+{
+    memset(b, 0, sizeof *b);
+    size_t n = pending_text(&events, "event(s)", out, size, &b->last);
+    if (n > 0) {
+        b->source = SECURITY_LOG_EVENTS;
+        strlcpy(b->name, SECURITY_LOG_FILE, sizeof b->name);
+        return n;
+    }
+    n = pending_text(&reports, "report(s)", out, size, &b->last);
+    if (n > 0) {
+        b->source = SECURITY_LOG_REPORTS;
+        strlcpy(b->name, SECURITY_REPORTS_FILE, sizeof b->name);
+        return n;
+    }
+    n = agents_records_pending(out, size, b->name, sizeof b->name, &b->agent, &b->last);
+    if (n > 0)
+        b->source = SECURITY_LOG_AGENT;
+    return n;
+}
+
+void security_logs_written(const struct security_log_batch *b)
+{
+    if (b->source == SECURITY_LOG_EVENTS)
+        ring_written(&events, b->last);
+    else if (b->source == SECURITY_LOG_REPORTS)
+        ring_written(&reports, b->last);
+    else if (b->source == SECURITY_LOG_AGENT)
+        agents_records_written(b->agent, b->last);
+}
+
+/* Lock held: account `uid`'s budget, topped up for the time passed; NULL
+ * when every entry is busy with an account that used its budget lately
+ * (REPORT_ACCOUNTS of them: then the report waits like any over budget). */
+static struct report_budget *budget_locked(uint32_t uid, uint64_t now)
+{
+    struct report_budget *b = NULL, *idle = NULL;
+    for (size_t i = 0; i < REPORT_ACCOUNTS && b == NULL; i++) {
+        struct report_budget *x = &budgets[i];
+        if (x->used && x->uid == uid)
+            b = x;
+        else if (!x->used && idle == NULL)
+            idle = x;
+    }
+    if (b == NULL) {
+        /* A new account: a free entry, or one whose bucket is full again
+         * (nothing to remember about it). */
+        for (size_t i = 0; i < REPORT_ACCOUNTS && idle == NULL; i++) {
+            struct report_budget *x = &budgets[i];
+            uint64_t back = (now - x->refilled_ms) / SECURITY_REPORT_REFILL_MS;
+            if (x->tokens + back >= SECURITY_REPORT_BURST && x->refused == 0)
+                idle = x;
+        }
+        if (idle == NULL)
+            return NULL;
+        b = idle;
+        b->used = true;
+        b->uid = uid;
+        b->tokens = SECURITY_REPORT_BURST;
+        b->refilled_ms = now;
+        b->refused = 0;
+        return b;
+    }
+    uint64_t back = (now - b->refilled_ms) / SECURITY_REPORT_REFILL_MS;
+    if (back > 0) {
+        b->tokens = b->tokens + back >= SECURITY_REPORT_BURST ? SECURITY_REPORT_BURST
+                                                               : b->tokens + (uint32_t)back;
+        b->refilled_ms += back * SECURITY_REPORT_REFILL_MS;
+    }
+    return b;
 }
 
 int security_events_report(uint32_t uid, int64_t pid, const char *program, const char *text)
 {
-    uint64_t second = timer_uptime_ms() / 1000;
+    uint64_t now = timer_uptime_ms();
+    uint64_t second = now / 1000;
+    uint32_t refused_before = 0;
     uint64_t flags = spin_lock_irqsave(&events_lock);
     if (second != report_second) {
         report_second = second;
         report_count = 0;
     }
-    bool allowed = report_count < SECURITY_REPORTS_PER_SECOND;
-    if (allowed)
+    struct report_budget *b = budget_locked(uid, now);
+    bool allowed = report_count < SECURITY_REPORTS_PER_SECOND && b != NULL && b->tokens > 0;
+    if (allowed) {
         report_count++;
+        b->tokens--;
+        refused_before = b->refused;
+        b->refused = 0;
+    } else if (b != NULL && b->refused < UINT32_MAX) {
+        b->refused++;
+    }
     spin_unlock_irqrestore(&events_lock, flags);
     if (!allowed)
         return -EAGAIN;
     /* Control characters would let a report fake extra lines in the
      * file: they become '?'. */
-    char clean[SECURITY_REPORT_MAX];
+    char clean[SECURITY_REPORT_MAX + 48];
     size_t i = 0;
-    for (; text[i] != '\0' && i + 1 < sizeof clean; i++)
+    for (; text[i] != '\0' && i + 1 < SECURITY_REPORT_MAX; i++)
         clean[i] = (unsigned char)text[i] < 0x20 || text[i] == 0x7f ? '?' : text[i];
     clean[i] = '\0';
+    if (refused_before > 0)
+        ksnprintf(clean + i, sizeof clean - i, " (%u refused before: over budget)",
+                  refused_before);
     add(SECURITY_EVENT_REPORTED, uid, pid, program, clean);
     return 0;
 }
