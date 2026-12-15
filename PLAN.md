@@ -1884,8 +1884,9 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   Monitor that says what is measured, estimated, activity only or
   unavailable, and a recorded power report to compare runs. Later,
   measured: NVMe queue depth > 1 without the bounce copy (model load).
-  Done on wip/g6-drivers (four parts, merged and tested together; the
-  Legion checks below are still open):
+  Done, on Development (four parts, merged and tested together; full
+  `make test` on 7a82bfc, run once, the owner waived the second run;
+  the Legion checks below are still open):
   - Storage and USB: drivers.nvme/ahci/usb benchmarks; a USB flush counts
     as done only when the drive confirms it (ILLEGAL REQUEST alone is
     success, remembered), fixed and descriptor sense; xHCI endpoint

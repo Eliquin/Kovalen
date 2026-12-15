@@ -200,9 +200,18 @@ In short:
   too: full `make test` on a37b946/376625e: 1056/1056, IOMMU 436/436,
   one-CPU 156/156, every end-to-end test (the hw-fault script was updated
   for G5's kept writes and rerun with the parts after it); run once, the
-  owner waived the second run. Open from G5: K382-K388. Next: G6
-  (`src/drivers`) when the owner sends its review. The K355/K356 and G5
-  speed-ups still need measuring on the Legion.
+  owner waived the second run. Open from G5: K382-K388. G6
+  (`src/drivers`: storage/USB, Wi-Fi/NICs/audio/input, ACPI/IOMMU/PCI
+  with `dgpu=off` and the HPET NMI watchdog (K371), and the power kit,
+  docs/POWER.md) is on `Development` too: full `make test` on
+  7a82bfc: 1121/1121, IOMMU 501/501, no-AML 221/221, every end-to-end
+  test and all 21 fuzzers; run once, the owner waived the second run.
+  The test host needs exfatprogs, exfat-fuse, ntfs-3g, gdisk and attr
+  (a container restart loses them; without exfat-fuse the test disk's
+  exFAT is silently empty). Open from G6: K389-K400. The Legion checks
+  in PLAN.md's G6 entry (Wi-Fi MSI, APST, `dgpu=off`, `power report`)
+  are open. Next: G7 (`src/net`). The K355/K356 and G5 speed-ups still
+  need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 
