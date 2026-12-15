@@ -5,48 +5,85 @@
  * The cache holds BLOCKS of 4 KiB (8 sectors) of a whole disk; block n
  * holds sectors 8n .. 8n+7. Each cached block has:
  *   - a place in a HASH TABLE (find "disk X, block n" quickly)
- *   - a place in the LRU list ("least recently used" at the tail: the
- *     first candidate to be thrown out when the cache is full)
- *   - if dirty, a place in the DIRTY list (what the flusher must write) -
- *     or, if its writes failed, in the FAILED list instead (below)
+ *   - a place in the LRU list, the order in which blocks are considered
+ *     for reuse when the cache is full (REUSING BLOCKS, below)
+ *   - if dirty, a place in its DISK's dirty list (what a sync of that disk
+ *     must write) - or, if its writes failed, in the FAILED list instead
  *   - a MUTEX: whoever uses the block's data holds it, so a block is
  *     never read from disk twice at once, or changed while being written.
  *   - `users`: how many threads are using or waiting for it. A block with
  *     users is never thrown out.
  *
- * The global `cache_lock` protects the tables, lists and counters, but is
- * never held during disk I/O - only the block's own mutex is. So a slow
- * disk read of one block doesn't stop other threads using other blocks.
+ * No lock is held during disk I/O but the block's own mutex (and, for a
+ * sync, its disk's sync lock). So a slow disk read of one block doesn't
+ * stop other threads using other blocks.
  *
  * This is the same design as the "buffer cache" of the classic Unix
  * kernels (and of xv6, the teaching OS), with write-back added.
  *
- * WHICH FIELD IS GUARDED HOW (G5: one method per field)
- *   cache_lock     the hash table, the LRU, dirty and failed lists, every
- *                  cache_block's users / dirty / failed / write_failures,
- *                  the cache counters (block_count, dirty_count, hits, ...),
- *                  a disk's `unflushed`, and the changes of failed_blocks,
- *                  write_failed, write_failed_ro and write_retrying.
- *   block's mutex  its data and `valid`.
- *   atomics        a disk's traffic counters (sectors_read, sectors_written,
- *                  io_errors: atomic adds, read by block_io_snapshot), the
- *                  fields read with no lock by drivers and by transfer
- *                  (lost_writes, failed_blocks, write_failed, read_only as
- *                  this file changes it), the two hooks (release /
- *                  acquire), and
- *                  read_ahead_next (relaxed: only a hint, see transfer).
- *   devices_lock   the device list, references, users, claims.
- *   room_lock      the hard cap's wait queue (THE HARD CAP).
+ * THE LOCKS, AND THEIR ORDER (G5 round 2, K376, K379)
+ * Until G5 one mutex, cache_lock, guarded everything and every read took
+ * it twice: cached 4 KiB reads went from ~400k/s on one thread to ~170k/s
+ * on four. Now a read that finds its block (a HIT) takes no global lock:
+ * only its hash bucket's spinlock (twice, for a few instructions) and the
+ * block's mutex. Outer to inner - a thread holding one of these takes only
+ * ones further down the list:
+ *   1. a disk's sync lock (block_device.cache_sync): one writeback pass
+ *      of that disk at a time (block_sync, K379). Held while that disk's
+ *      driver writes. A stacked disk's driver (crypt.c) may sync the disk
+ *      under it (its header writes do); nothing under a disk ever syncs
+ *      the disk above it - so the order is "stacked disk, then the disk
+ *      under it", and it cannot loop.
+ *   2. block mutexes (cache_block.lock): its data and `valid`. More than
+ *      one is held only on ONE disk in ascending block order:
+ *      write_cluster (with trylock) and block_write_own_table.
+ *   3. a staging buffer's mutex (CLUSTERED I/O): only ever TRIED.
+ *   4. devices_lock: the device list, references, users, claims. Taken
+ *      with no block mutex held, except by block_sync's flush list.
+ *   5. cache_lock (a mutex): the LRU and failed lists, the disks' dirty
+ *      lists, a block joining or leaving the hash table, every block's
+ *      dirty / failed / write_failures, the counters below it, a disk's
+ *      `unflushed` and cache_dirty_blocks, and the changes of
+ *      failed_blocks, write_failed, write_failed_ro and write_retrying.
+ *   6. a hash bucket's spinlock (struct hash_bucket): its chain, and the
+ *      `users` of every block in it. A block's disk and index change only
+ *      while it is in no bucket and nobody uses it (with cache_lock).
+ *   7. room_lock (a spinlock, interrupts off): the hard cap's wait queue.
+ * Lock-free: a block's `referenced` (a relaxed atomic hint), the hit and
+ * miss counters (per processor, atomic adds), clustered_reads / _writes,
+ * room_waiters / room_events / cap_waits (atomics, THE HARD CAP), a
+ * disk's traffic counters (sectors_read, sectors_written, io_errors:
+ * atomic adds, read by block_io_snapshot), the fields read with no lock
+ * by drivers and by transfer (lost_writes, failed_blocks, write_failed,
+ * read_only as this file changes it), the two hooks (release / acquire),
+ * and read_ahead_next (relaxed: only a hint, see transfer).
+ * `dirty` and `failed` change only with BOTH cache_lock and the block's
+ * mutex held (or while nobody can reach the block), so either one is
+ * enough to read them.
+ *
+ * REUSING BLOCKS ("CLOCK", K376)
+ * A hit used to move its block to the head of the LRU list - a write to
+ * shared memory under the global lock on every read. Now a hit only sets
+ * the block's `referenced` flag (if not set already: no cache line is
+ * dirtied by a block read again and again). The search for a block to
+ * reuse walks from the tail: a referenced block gets a second chance
+ * (flag cleared, moved to the head), the first one that is neither
+ * referenced nor in use is taken. This is the "second chance" or CLOCK
+ * approximation of LRU that most kernels use for their page caches (it
+ * is how Linux's "referenced" bit works for pages, mm/swap.c and
+ * mm/vmscan.c); each flag cleared was set by a hit, so the walk costs
+ * O(1) per hit, amortized. A block read only once (read-ahead, a stream)
+ * is never referenced: a stream does not push out what is used again.
  *
  * WHEN WRITES FAIL (block.h). A block that failed MAX_WRITE_FAILURES
- * times is moved from the dirty list to the FAILED list and off the LRU:
- * no writeback finds it and it is never a victim, yet a lookup still finds
- * it (it stays in the hash table) so its newer data is what is read. Its
- * disk is read-only from then on, so nothing new is dirtied there: the
- * quarantine holds at most what was dirty when the disk failed (plus, at
- * most, one block per writer that was past transfer's check at that
- * moment) - bounded memory without a limit of its own. Failed blocks are
- * outside the cache's budget (max_blocks and the hard cap count the
+ * times is moved from its disk's dirty list to the FAILED list and off
+ * the LRU: no writeback finds it and it is never a victim, yet a lookup
+ * still finds it (it stays in the hash table) so its newer data is what
+ * is read. Its disk is read-only from then on, so nothing new is dirtied
+ * there: the quarantine holds at most what was dirty when the disk failed
+ * (plus, at most, one block per writer that was past transfer's check at
+ * that moment) - bounded memory without a limit of its own. Failed blocks
+ * are outside the cache's budget (max_blocks and the hard cap count the
  * others): otherwise a failed disk with a cache full of its data would
  * stop every other disk.
  *
@@ -64,6 +101,14 @@
  * request made from inside a stacked disk's driver (thread->block_nesting)
  * is never held at the cap: it pins one block at a time too, so it can add
  * at most one block per such thread.
+ * Giving a block back takes no cache_lock any more, so the wake-up is a
+ * handshake of atomics: a thread at the cap first counts itself in
+ * room_waiters and notes room_events, THEN looks for a block once more;
+ * whoever drops a block's users to 0 does so, then (after a full fence)
+ * reads room_waiters and, if anyone waits, moves room_events and wakes the
+ * queue. Either the looker sees the block free, or the giver sees the
+ * waiter - never neither (the two fences order each side's write before
+ * its read). ROOM_WAIT_MS is only a safety net.
  *
  * WHO THE DISK TRAFFIC IS CHARGED TO (G5; docs/AI.md FR-08, FR-13)
  * A process's resource group (sched/rgroup.h) is charged as Linux's
@@ -115,38 +160,60 @@
 #define LOST_REASON         "writes failed; unwritten data was lost"
 
 struct cache_block {
-    struct list_node     hash_node;
+    struct list_node     hash_node;      /* its bucket's chain            */
     struct list_node     lru_node;       /* unlinked while failed         */
-    struct list_node     dirty_node;     /* in dirty_blocks or failed_blocks */
+    struct list_node     dirty_node;     /* its disk's dirty list, or failed_blocks */
     struct block_device *disk;
     uint64_t             index;          /* block number on the disk      */
     uint8_t             *data;           /* one page of RAM               */
     struct mutex         lock;
-    uint32_t             users;          /* protected by cache_lock       */
+    uint32_t             users;          /* its hash bucket's lock        */
     bool                 valid;          /* data matches the disk (or newer) */
     bool                 dirty;          /* newer than the disk           */
     bool                 failed;         /* quarantined (WHEN WRITES FAIL) */
+    bool                 referenced;     /* hit since the CLOCK last passed
+                                          * (relaxed atomic; REUSING BLOCKS) */
     uint8_t              write_failures;
 };
 
-static struct mutex     cache_lock = MUTEX_INIT(cache_lock, "block cache");
-static struct list_node hash_table[HASH_BUCKETS];
-static struct list_node lru = LIST_INIT(lru);        /* head = most recent */
-static struct list_node dirty_blocks = LIST_INIT(dirty_blocks);
-static struct list_node failed_blocks = LIST_INIT(failed_blocks);
+/* One chain of the hash table with its own lock (THE LOCKS, 6.). Each on
+ * a cache line of its own: two processors reading blocks of different
+ * buckets never touch the same line. */
+struct hash_bucket {
+    struct spinlock  lock;
+    struct list_node chain;
+} __attribute__((aligned(64)));
+
+static struct mutex       cache_lock = MUTEX_INIT(cache_lock, "block cache");
+static struct hash_bucket hash_table[HASH_BUCKETS];
+static struct list_node   lru = LIST_INIT(lru);      /* head = most recent */
+static struct list_node   failed_blocks = LIST_INIT(failed_blocks);
 static uint64_t block_count, max_blocks, dirty_count, failed_count;
+static uint64_t writebacks;
 #define FLUSH_BATCH 32                  /* disks flushed by one block_sync */
 static void hold_locked(struct block_device *dev);
-static uint64_t hits, misses, writebacks;
 
-/* THE HARD CAP: threads waiting for room. `room_events` moves (under
- * cache_lock) whenever a block is given back or freed while someone
- * waits; a waiter sleeps until it moved from what it saw. */
+/* Hits and misses, counted per processor (an atomic add to a line that
+ * stays in that processor's cache), summed by block_cache_stats. A thread
+ * moved to another processor between reading its index and adding still
+ * adds to a valid slot: the sum is exact either way. */
+static struct {
+    uint64_t hits, misses;
+} __attribute__((aligned(64))) cpu_counts[MAX_CPUS];
+
+static void count_lookup(bool hit)
+{
+    uint32_t cpu = this_cpu_index() % MAX_CPUS;
+    __atomic_add_fetch(hit ? &cpu_counts[cpu].hits : &cpu_counts[cpu].misses, 1,
+                       __ATOMIC_RELAXED);
+}
+
+/* THE HARD CAP: threads waiting for room (see there for the handshake). */
 static struct spinlock   room_lock = SPINLOCK_INIT("block cache room");
 static struct wait_queue room = WAIT_QUEUE_INIT(room, "block cache room");
-static uint64_t          room_events;       /* written under cache_lock, read atomically */
-static uint64_t          room_waiters;      /* cache_lock */
-static uint64_t          cap_waits;         /* cache_lock */
+static uint64_t          room_events;       /* atomic */
+static uint64_t          room_waiters;      /* atomic */
+static uint64_t          cap_waits;         /* atomic */
 
 /*
  * CLUSTERED I/O
@@ -157,13 +224,26 @@ static uint64_t          cap_waits;         /* cache_lock */
  *    file being read front to back - become ONE command (read-ahead);
  *  - WRITES of consecutive dirty blocks (the sync writes in disk order,
  *    so they are adjacent in the list) become one command too.
- * Both go through one staging buffer. It is only ever TRIED (trylock): a
- * thread that finds it busy just does the ordinary block-at-a-time I/O,
+ * Both go through a STAGING buffer. One is only ever TRIED (trylock): a
+ * thread that finds none free just does the ordinary block-at-a-time I/O,
  * so clustering can never make anyone wait or deadlock.
+ * There are STAGING_PER_LEVEL buffers for each NESTING LEVEL (K377). An
+ * encrypted volume's read-ahead holds a buffer while its driver reads the
+ * disk under it (crypt_read -> block_read -> here, one level deeper):
+ * with one buffer for everyone, that inner read always found it taken and
+ * read the disk 4 KiB at a time - 256 commands a MiB instead of 16. The
+ * inner read now takes a buffer of its own level, which an outer request
+ * never holds. Deeper than STAGING_LEVELS (a volume on a volume) the
+ * cache works block by block.
  */
-static struct mutex staging_lock = MUTEX_INIT(staging_lock, "block staging");
-static uint8_t     *staging;        /* CLUSTER_BLOCKS * BLOCK_BYTES, or NULL */
-static uint64_t     clustered_reads, clustered_writes;
+#define STAGING_LEVELS      2
+#define STAGING_PER_LEVEL   4
+struct staging {
+    struct mutex lock;
+    uint8_t     *buffer;            /* CLUSTER_BLOCKS * BLOCK_BYTES, or NULL */
+};
+static struct staging staging[STAGING_LEVELS][STAGING_PER_LEVEL];
+static uint64_t       clustered_reads, clustered_writes;   /* atomic */
 
 /* Called by the flusher before its own block_sync (see block.h). Set and
  * read with release / acquire: the function's setup is seen before it. */
@@ -179,7 +259,7 @@ static struct block_device *disk_of(struct block_device *dev)
     return dev->parent ? dev->parent : dev;
 }
 
-static struct list_node *bucket(struct block_device *disk, uint64_t index)
+static struct hash_bucket *bucket(const struct block_device *disk, uint64_t index)
 {
     uint64_t h = ((uintptr_t)disk >> 4) * 0x9E3779B97F4A7C15ull ^ index * 0xBF58476D1CE4E5B9ull;
     return &hash_table[(h >> 32) % HASH_BUCKETS];
@@ -188,6 +268,26 @@ static struct list_node *bucket(struct block_device *disk, uint64_t index)
 static bool is_read_only(const struct block_device *dev)
 {
     return __atomic_load_n(&dev->read_only, __ATOMIC_ACQUIRE);
+}
+
+/* The disk's part of the cache (its dirty list and sync lock), set up the
+ * first time the disk is used - by block_register, or by a block_read or
+ * block_write before that (a disk made and formatted before it is
+ * registered, so nothing mounts it half made) - and kept for the disk's
+ * life: registering it again later keeps what is there. Drivers allocate
+ * their disks zeroed, so `cache_ready` starts false. */
+static void cache_part(struct block_device *disk)
+{
+    if (__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return;
+    mutex_lock(&cache_lock);
+    if (!disk->cache_ready) {
+        list_init(&disk->cache_dirty);
+        disk->cache_dirty_blocks = 0;
+        mutex_init(&disk->cache_sync, "block sync");
+        __atomic_store_n(&disk->cache_ready, true, __ATOMIC_RELEASE);
+    }
+    mutex_unlock(&cache_lock);
 }
 
 /* ------------------------------------------------- charging, nesting -- */
@@ -201,10 +301,15 @@ static struct rgroup *current_rgroup(void)
     return self != NULL && self->process != NULL ? self->process->rgroup : NULL;
 }
 
-static bool nested(void)
+static uint32_t nesting(void)
 {
     struct thread *self = thread_current();
-    return self != NULL && self->block_nesting > 0;
+    return self != NULL ? self->block_nesting : 0;
+}
+
+static bool nested(void)
+{
+    return nesting() > 0;
 }
 
 /* Sectors read from a disk's driver for this thread (see WHO THE DISK
@@ -261,18 +366,22 @@ static int driver_write(struct block_device *disk, uint64_t lba, size_t count,
     return 0;
 }
 
-/* ------------------------------------------------------------ the room -- */
-
-/* A block was given back or freed (cache_lock held): if anyone waits at
- * the hard cap, say so. True when room_wake must be called (after the
- * lock is dropped - waking needs interrupts off, not a mutex held). */
-static bool room_made_locked(void)
+/* A free staging buffer of this thread's nesting level, locked; NULL if
+ * none (CLUSTERED I/O: the caller then works block by block). */
+static struct staging *staging_try(void)
 {
-    if (room_waiters == 0)
-        return false;
-    __atomic_store_n(&room_events, room_events + 1, __ATOMIC_RELEASE);
-    return true;
+    uint32_t level = nesting();
+    if (level >= STAGING_LEVELS)
+        return NULL;
+    for (int i = 0; i < STAGING_PER_LEVEL; i++) {
+        struct staging *s = &staging[level][i];
+        if (s->buffer != NULL && mutex_trylock(&s->lock))
+            return s;
+    }
+    return NULL;
 }
+
+/* ------------------------------------------------------------ the room -- */
 
 static void room_wake(void)
 {
@@ -281,50 +390,123 @@ static void room_wake(void)
     spin_unlock_irqrestore(&room_lock, flags);
 }
 
-/* Drop a user of `b` (cache_lock held); true if room_wake is due. */
-static bool unuse_locked(struct cache_block *b)
+/* A block was given back or freed, or the cap went up: if anyone waits at
+ * the hard cap, say so. Called with no cache lock held. The fence orders
+ * what made the room (a users count dropped, a block freed) before the
+ * read of room_waiters - the giver's half of the handshake (THE HARD CAP). */
+static void room_made(void)
 {
-    KASSERT(b->users > 0);
-    return --b->users == 0 && room_made_locked();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&room_waiters, __ATOMIC_RELAXED) == 0)
+        return;
+    __atomic_add_fetch(&room_events, 1, __ATOMIC_RELEASE);
+    room_wake();
 }
 
-/* The same, taking the lock. */
-static void unuse(struct cache_block *b)
+/* At the hard cap: sleep until room_events moved from `seen` (noted
+ * after counting in, before the last look), or ROOM_WAIT_MS passed. The
+ * caller looks again either way. room_made moves it before taking
+ * room_lock, and it is checked under room_lock: no wake-up is lost. */
+static void sleep_for_room(uint64_t seen)
 {
-    mutex_lock(&cache_lock);
-    bool wake = unuse_locked(b);
-    mutex_unlock(&cache_lock);
-    if (wake)
-        room_wake();
-}
-
-/* At the hard cap (cache_lock held, given up here): sleep until a block
- * is given back or freed, or ROOM_WAIT_MS passed. The caller looks again. */
-static void wait_for_room(void)
-{
-    room_waiters++;
-    cap_waits++;
-    uint64_t seen = room_events;
-    mutex_unlock(&cache_lock);
     uint64_t deadline = timer_deadline_ms(ROOM_WAIT_MS);
     uint64_t flags = spin_lock_irqsave(&room_lock);
     while (__atomic_load_n(&room_events, __ATOMIC_ACQUIRE) == seen &&
            wait_queue_wait(&room, &room_lock, deadline) == 0)
         ;
     spin_unlock_irqrestore(&room_lock, flags);
-    mutex_lock(&cache_lock);
-    room_waiters--;
-    mutex_unlock(&cache_lock);
+}
+
+/* ------------------------------------------------------ users, buckets -- */
+
+static struct cache_block *lookup_locked(struct hash_bucket *hb, const struct block_device *disk,
+                                         uint64_t index)
+{
+    list_for_each(node, &hb->chain) {
+        struct cache_block *b = list_entry(node, struct cache_block, hash_node);
+        if (b->disk == disk && b->index == index)
+            return b;
+    }
+    return NULL;
+}
+
+/* Block `index` of `disk` with a user counted, or NULL if it is not
+ * cached. Only the bucket's lock: THE HIT PATH. */
+static struct cache_block *find_and_use(struct block_device *disk, uint64_t index)
+{
+    struct hash_bucket *hb = bucket(disk, index);
+    spin_lock(&hb->lock);
+    struct cache_block *b = lookup_locked(hb, disk, index);
+    if (b != NULL)
+        b->users++;
+    spin_unlock(&hb->lock);
+    return b;
+}
+
+/* Is it cached? A hint (it may come or go the moment after). */
+static bool is_cached(struct block_device *disk, uint64_t index)
+{
+    struct hash_bucket *hb = bucket(disk, index);
+    spin_lock(&hb->lock);
+    bool found = lookup_locked(hb, disk, index) != NULL;
+    spin_unlock(&hb->lock);
+    return found;
+}
+
+/* Count a user of `b`, found on a list (cache_lock held: it can't leave
+ * the hash table meanwhile, so its bucket is the one of its disk and
+ * index). */
+static void use_locked(struct cache_block *b)
+{
+    struct hash_bucket *hb = bucket(b->disk, b->index);
+    spin_lock(&hb->lock);
+    b->users++;
+    spin_unlock(&hb->lock);
+}
+
+/* Give a user back. The block may be reused or freed by someone else the
+ * moment its count reaches 0, so it is not touched after that - and its
+ * mutex must already be unlocked (unlocking it later would write to a
+ * block that may be freed). */
+static void unuse(struct cache_block *b)
+{
+    struct hash_bucket *hb = bucket(b->disk, b->index);
+    spin_lock(&hb->lock);
+    KASSERT(b->users > 0);
+    bool last = --b->users == 0;
+    spin_unlock(&hb->lock);
+    if (last)
+        room_made();
+}
+
+/* Take `b` out of the hash table if nobody uses it (cache_lock held): from
+ * then on nobody can find it. False (nothing changed) if it has users. */
+static bool unhash_if_unused_locked(struct cache_block *b)
+{
+    struct hash_bucket *hb = bucket(b->disk, b->index);
+    spin_lock(&hb->lock);
+    bool unused = b->users == 0;
+    if (unused)
+        list_remove(&b->hash_node);
+    spin_unlock(&hb->lock);
+    return unused;
 }
 
 /* --------------------------------------------------- talking to drivers -- */
 
+/* Blocks on a disk (the last may be partial). */
+static uint64_t blocks_of(const struct block_device *disk)
+{
+    return disk->sectors / SECTORS_PER_BLOCK + (disk->sectors % SECTORS_PER_BLOCK != 0);
+}
+
 /* How many sectors of block `index` exist (the last block of a disk can be
- * shorter than 8). */
+ * shorter than 8). `index` must lie on the disk: a block past its end
+ * would make the subtraction wrap into a huge count. */
 static size_t sectors_in_block(struct block_device *disk, uint64_t index)
 {
-    uint64_t first = index * SECTORS_PER_BLOCK;
-    uint64_t left = disk->sectors - first;
+    KASSERT(index < blocks_of(disk));
+    uint64_t left = disk->sectors - index * SECTORS_PER_BLOCK;
     return left < SECTORS_PER_BLOCK ? (size_t)left : SECTORS_PER_BLOCK;
 }
 
@@ -353,9 +535,22 @@ static int write_once(struct cache_block *b)
     return 0;
 }
 
-/* A written block is clean (cache_lock held; it was on a list). */
+/* Newly dirty block `b` (its lock and cache_lock held) joins its disk's
+ * dirty list. */
+static void mark_dirty_locked(struct cache_block *b)
+{
+    KASSERT(!b->dirty && !b->failed);
+    b->dirty = true;
+    list_push_back(&b->disk->cache_dirty, &b->dirty_node);
+    b->disk->cache_dirty_blocks++;
+    dirty_count++;
+}
+
+/* A written block is clean (cache_lock and its lock held; it was on a
+ * list). */
 static void mark_clean_locked(struct cache_block *b)
 {
+    KASSERT(b->dirty);
     b->dirty = false;
     b->write_failures = 0;
     list_remove(&b->dirty_node);
@@ -366,9 +561,14 @@ static void mark_clean_locked(struct cache_block *b)
                          __ATOMIC_RELAXED);
         list_push_front(&lru, &b->lru_node);    /* in the budget again */
     } else {
+        KASSERT(dirty_count > 0 && b->disk->cache_dirty_blocks > 0);
         dirty_count--;
+        b->disk->cache_dirty_blocks--;
     }
     b->disk->unflushed = true;
+    /* After the write reached the driver, under cache_lock: read_cluster
+     * compares it (its copy is older than this write). */
+    __atomic_store_n(&b->disk->cache_written, b->disk->cache_written + 1, __ATOMIC_RELEASE);
     writebacks++;
 }
 
@@ -389,17 +589,20 @@ static bool hold_read_only_locked(struct block_device *disk, const char *reason)
     return true;
 }
 
-/* Quarantine dirty block `b` (cache_lock held; see WHEN WRITES FAIL). */
+/* Quarantine dirty block `b` (cache_lock and its lock held; see WHEN
+ * WRITES FAIL). */
 static bool quarantine_locked(struct cache_block *b)
 {
     KASSERT(b->dirty && !b->failed);
+    struct block_device *disk = b->disk;
     list_remove(&b->dirty_node);
+    KASSERT(dirty_count > 0 && disk->cache_dirty_blocks > 0);
     dirty_count--;
+    disk->cache_dirty_blocks--;
     list_push_back(&failed_blocks, &b->dirty_node);
     list_remove(&b->lru_node);              /* never a victim */
     b->failed = true;
     failed_count++;
-    struct block_device *disk = b->disk;
     __atomic_store_n(&disk->failed_blocks, disk->failed_blocks + 1, __ATOMIC_RELAXED);
     bool first = hold_read_only_locked(disk, FAILED_REASON);
     /* What bounds the quarantine: nothing new is dirtied on this disk. */
@@ -440,17 +643,7 @@ static int write_to_disk(struct cache_block *b)
 
 /* ------------------------------------------------------ getting blocks -- */
 
-static struct cache_block *lookup(struct block_device *disk, uint64_t index)
-{
-    struct list_node *head = bucket(disk, index);
-    list_for_each(node, head) {
-        struct cache_block *b = list_entry(node, struct cache_block, hash_node);
-        if (b->disk == disk && b->index == index)
-            return b;
-    }
-    return NULL;
-}
-
+/* A new block, counted (cache_lock held), or NULL without memory. */
 static struct cache_block *new_block(void)
 {
     struct cache_block *b = kzalloc(sizeof *b);
@@ -470,72 +663,133 @@ static struct cache_block *new_block(void)
     return b;
 }
 
+/* Free a block that is on no list and in no bucket (cache_lock held). */
 static void free_block(struct cache_block *b)
 {
+    KASSERT(b->users == 0 && !list_node_linked(&b->hash_node) &&
+            !list_node_linked(&b->lru_node) && !list_node_linked(&b->dirty_node));
     pmm_free_page((phys_addr_t)((uintptr_t)b->data - (uintptr_t)phys_to_virt(0)));
     kfree(b);
     block_count--;
 }
 
 /*
+ * A block to reuse for one of `disk` (cache_lock held): REUSING BLOCKS.
+ * Returned with its bucket's lock HELD (*held) and no users, so nobody can
+ * find and use it before the caller has moved it; NULL if every block is
+ * in use. Each block is looked at at most twice (once more after its
+ * second chance); the bound on the walk only guards that.
+ * Not a dirty block of an encrypted volume for a plain disk's room: that
+ * disk may be the one under the volume, asked from inside the volume's
+ * own write (crypt_write -> block_write -> here), and writing it back
+ * would enter that write again.
+ */
+static struct cache_block *pick_victim_locked(struct block_device *disk,
+                                              struct hash_bucket **held)
+{
+    uint64_t budget = 2 * (block_count - failed_count) + 2;
+    struct list_node *n = lru.prev;
+    while (n != &lru && budget-- > 0) {
+        struct cache_block *c = list_entry(n, struct cache_block, lru_node);
+        struct list_node *previous = n->prev;
+        if (c->dirty && c->disk->stacked && !disk->stacked) {
+            n = previous;
+            continue;
+        }
+        if (__atomic_load_n(&c->referenced, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&c->referenced, false, __ATOMIC_RELAXED);
+            list_remove(&c->lru_node);          /* a second chance */
+            list_push_front(&lru, &c->lru_node);
+            n = previous;
+            continue;
+        }
+        struct hash_bucket *hb = bucket(c->disk, c->index);
+        spin_lock(&hb->lock);
+        if (c->users == 0) {
+            *held = hb;
+            return c;
+        }
+        spin_unlock(&hb->lock);
+        n = previous;
+    }
+    return NULL;
+}
+
+/*
  * Get block `index` of `disk`, locked, with users counted. With
  * `will_overwrite` the caller replaces all its data, so it isn't read from
  * disk first. Returns NULL with *error set on failure.
+ * `staged` (read_cluster only, with will_overwrite): the caller holds the
+ * block's data as the disk had it when disk->cache_written was *staged.
+ * A block that has to be filled is then filled (*filled) only if no
+ * writeback of the disk finished since - otherwise it is returned still
+ * invalid, for the next user to read from the disk (see read_cluster).
  */
 static struct cache_block *get_block(struct block_device *disk, uint64_t index,
-                                     bool will_overwrite, int *error, bool *filled)
+                                     bool will_overwrite, int *error, bool *filled,
+                                     const uint64_t *staged)
 {
     struct cache_block *b;
-    bool counted = false;
+    bool missed = false, waiting = false, counted_wait = false;
+    uint64_t seen = 0;
     if (filled != NULL)
         *filled = false;
+    cache_part(disk);
     for (;;) {
-        mutex_lock(&cache_lock);
-        b = lookup(disk, index);
-        if (b != NULL) {
-            if (!counted)
-                hits++;
-            b->users++;
-            mutex_unlock(&cache_lock);
+        /* At the cap: noted before the look that may find nothing (THE
+         * HARD CAP, the waiter's half of the handshake). */
+        if (waiting)
+            seen = __atomic_load_n(&room_events, __ATOMIC_ACQUIRE);
+        b = find_and_use(disk, index);
+        if (b != NULL)
             break;
-        }
-        if (!counted)
-            misses++;
-        counted = true;
 
-        /* Not cached: take a new block, or reuse the least recently used
-         * one that nobody is using. Failed blocks are not in the budget
-         * (and not on the LRU list). */
+        mutex_lock(&cache_lock);
+        /* Again, now under cache_lock: blocks join and leave the hash
+         * table only under it, so a miss now stays one until we let go. */
+        b = find_and_use(disk, index);
+        if (b != NULL) {
+            mutex_unlock(&cache_lock);
+            break;                      /* someone else just brought it in */
+        }
+        if (!missed)
+            count_lookup(false);
+        missed = true;
+
+        /* Not cached: take a new block, or reuse one nobody is using.
+         * Failed blocks are not in the budget (and not on the LRU list). */
         uint64_t live = block_count - failed_count;
+        struct hash_bucket *victim_bucket = NULL;
         struct cache_block *victim = NULL;
         if (live < max_blocks)
             victim = new_block();
-        if (victim == NULL) {
-            /* Not a dirty block of an encrypted volume for a plain disk's
-             * room: that disk may be the one under the volume, asked from
-             * inside the volume's own write (crypt_write -> block_write ->
-             * here), and writing it back would enter that write again. */
-            for (struct list_node *n = lru.prev; n != &lru; n = n->prev) {
-                struct cache_block *c = list_entry(n, struct cache_block, lru_node);
-                if (c->users == 0 && !(c->dirty && c->disk->stacked && !disk->stacked)) {
-                    victim = c;
-                    break;
-                }
-            }
-        }
+        if (victim == NULL)
+            victim = pick_victim_locked(disk, &victim_bucket);
         if (victim == NULL) {
             /* All in use: grow past max_blocks, up to THE HARD CAP - past
              * it wait, unless asked from inside a stacked disk's driver. */
             if (live >= 2 * max_blocks && !nested()) {
-                wait_for_room();
+                mutex_unlock(&cache_lock);
+                if (!waiting) {
+                    /* Count in, then look once more before sleeping. */
+                    __atomic_add_fetch(&room_waiters, 1, __ATOMIC_SEQ_CST);
+                    waiting = true;
+                } else {
+                    if (!counted_wait)
+                        __atomic_add_fetch(&cap_waits, 1, __ATOMIC_RELAXED);
+                    counted_wait = true;
+                    sleep_for_room(seen);
+                }
                 continue;
             }
             victim = new_block();
-        }
-        if (victim == NULL) {
-            mutex_unlock(&cache_lock);
-            *error = -ENOMEM;
-            return NULL;
+            if (victim == NULL) {
+                mutex_unlock(&cache_lock);
+                if (waiting)
+                    __atomic_sub_fetch(&room_waiters, 1, __ATOMIC_RELAXED);
+                *error = -ENOMEM;
+                return NULL;
+            }
         }
 
         /* A dirty victim must reach the disk before its page is reused.
@@ -545,7 +799,9 @@ static struct cache_block *get_block(struct block_device *disk, uint64_t index,
          * so this loop moves on to another victim - it never spins on
          * one that can't be written. */
         if (victim->dirty) {
+            KASSERT(victim_bucket != NULL);
             victim->users++;
+            spin_unlock(&victim_bucket->lock);
             mutex_unlock(&cache_lock);
             mutex_lock(&victim->lock);
             if (victim->dirty && !victim->failed)
@@ -555,25 +811,48 @@ static struct cache_block *get_block(struct block_device *disk, uint64_t index,
             continue;
         }
 
-        /* Reuse it for the new block. */
-        if (list_node_linked(&victim->hash_node))
+        /* Reuse it for the new block: out of its old bucket (still
+         * locked since the pick: nobody found it meanwhile), into the new
+         * one with ourselves as its user. */
+        if (victim_bucket != NULL) {
             list_remove(&victim->hash_node);
-        if (list_node_linked(&victim->lru_node))
+            spin_unlock(&victim_bucket->lock);
             list_remove(&victim->lru_node);
+        }
         victim->disk = disk;
         victim->index = index;
         victim->valid = false;
+        __atomic_store_n(&victim->referenced, false, __ATOMIC_RELAXED);
+        struct hash_bucket *hb = bucket(disk, index);
+        spin_lock(&hb->lock);
         victim->users = 1;
-        list_push_back(bucket(disk, index), &victim->hash_node);
+        list_push_back(&hb->chain, &victim->hash_node);
+        spin_unlock(&hb->lock);
         list_push_front(&lru, &victim->lru_node);
         mutex_unlock(&cache_lock);
         b = victim;
         break;
     }
+    if (waiting)
+        __atomic_sub_fetch(&room_waiters, 1, __ATOMIC_RELAXED);
+    /* Found without a miss (one made new is not): a hit. REUSING BLOCKS:
+     * the flag is written only when it changes. */
+    if (!missed) {
+        count_lookup(true);
+        if (!__atomic_load_n(&b->referenced, __ATOMIC_RELAXED))
+            __atomic_store_n(&b->referenced, true, __ATOMIC_RELAXED);
+    }
 
     /* We are a user; now get exclusive access. Whoever is first to lock a
      * new block fills it. */
     mutex_lock(&b->lock);
+    /* Under its lock an invalid block cannot be written back (it is not
+     * dirty), and every writeback that came before - of it, before it was
+     * thrown out, or of any other block - is counted already: the locks
+     * order them before this load. */
+    if (!b->valid && staged != NULL &&
+        __atomic_load_n(&disk->cache_written, __ATOMIC_ACQUIRE) != *staged)
+        return b;                       /* the staged copy may be stale */
     if (!b->valid) {
         int err = will_overwrite ? 0 : read_from_disk(b);
         if (err < 0) {
@@ -591,25 +870,19 @@ static struct cache_block *get_block(struct block_device *disk, uint64_t index,
     return b;
 }
 
+/* Done with `b` (its lock held, a user counted). No cache_lock unless it
+ * became dirty just now (REUSING BLOCKS: a hit was already marked). */
 static void put_block(struct cache_block *b, bool made_dirty)
 {
-    mutex_lock(&cache_lock);
+    /* `dirty` is stable while we hold its lock (THE LOCKS). A failed
+     * block is dirty already: it stays on the failed list. */
     if (made_dirty && !b->dirty) {
-        b->dirty = true;
-        list_push_back(&dirty_blocks, &b->dirty_node);
-        dirty_count++;
+        mutex_lock(&cache_lock);
+        mark_dirty_locked(b);
+        mutex_unlock(&cache_lock);
     }
-    /* Most recently used: to the front of the LRU list (a failed block is
-     * on none: see WHEN WRITES FAIL). */
-    if (!b->failed) {
-        list_remove(&b->lru_node);
-        list_push_front(&lru, &b->lru_node);
-    }
-    bool wake = unuse_locked(b);
-    mutex_unlock(&cache_lock);
     mutex_unlock(&b->lock);
-    if (wake)
-        room_wake();
+    unuse(b);
 }
 
 /* ------------------------------------------------------- reading/writing -- */
@@ -627,34 +900,48 @@ static int check_range(struct block_device *dev, uint64_t lba, size_t count)
  * Read-ahead: if block `index` of `disk` is not cached, read it and up to
  * `want - 1` following blocks that are not cached either, with one disk
  * command, and put them in the cache. Best effort: on any obstacle
- * (staging buffer busy, out of memory, a read error) it does nothing, and
- * the caller's ordinary path reads - and reports errors for - the block.
+ * (no staging buffer free, out of memory, a read error) it does nothing,
+ * and the caller's ordinary path reads - and reports errors for - the
+ * block.
  */
 static void read_cluster(struct block_device *disk, uint64_t index, uint64_t want)
 {
-    uint64_t disk_blocks = (disk->sectors + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
+    uint64_t disk_blocks = blocks_of(disk);
+    if (index >= disk_blocks)
+        return;
     if (want > CLUSTER_BLOCKS)
         want = CLUSTER_BLOCKS;
     if (want > disk_blocks - index)
         want = disk_blocks - index;
-    if (want < 2 || staging == NULL)
+    if (want < 2)
         return;
 
-    /* How many of them are missing, in a row? */
+    /* How many of them are missing, in a row? (A hint: rechecked below,
+     * block by block.) */
     uint64_t run = 0;
-    mutex_lock(&cache_lock);
-    while (run < want && lookup(disk, index + run) == NULL)
+    while (run < want && !is_cached(disk, index + run))
         run++;
-    mutex_unlock(&cache_lock);
-    if (run < 2 || !mutex_trylock(&staging_lock))
+    if (run < 2)
+        return;
+    struct staging *s = staging_try();
+    if (s == NULL)
         return;
 
+    /* What the disk holds can change while we read it: a block that is
+     * not cached now may be cached, written, written back and thrown out
+     * again before we put our copy in (another thread writing the blocks
+     * next to its own, read ahead of by this one). Our copy of it is then
+     * older than the disk. So the disk's writeback count is noted BEFORE
+     * the read, and a block is filled from our copy only while it is
+     * unchanged (get_block, `staged`). Any writeback of the disk counts,
+     * not only of these blocks: rarely a wasted read-ahead, never stale
+     * data. (Found by block_cache_smp_stress_with_failing_writes; the
+     * single-lock cache had the same window.) */
+    uint64_t written = __atomic_load_n(&disk->cache_written, __ATOMIC_ACQUIRE);
     uint64_t sectors = (run - 1) * SECTORS_PER_BLOCK + sectors_in_block(disk, index + run - 1);
-    int err = driver_read(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, staging);
+    int err = driver_read(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, s->buffer);
     if (err == 0) {
-        mutex_lock(&cache_lock);
-        clustered_reads++;
-        mutex_unlock(&cache_lock);
+        __atomic_add_fetch(&clustered_reads, 1, __ATOMIC_RELAXED);
         for (uint64_t i = 0; i < run; i++) {
             bool filled;
             int ignored;
@@ -662,15 +949,20 @@ static void read_cluster(struct block_device *disk, uint64_t index, uint64_t wan
              * disk - we have its data. One that was cached meanwhile (by
              * another thread, possibly with newer, dirty data) is left
              * exactly as it is. */
-            struct cache_block *b = get_block(disk, index + i, true, &ignored, &filled);
+            struct cache_block *b = get_block(disk, index + i, true, &ignored, &filled,
+                                                 &written);
             if (b == NULL)
                 break;
             if (filled)
-                memcpy(b->data, staging + i * BLOCK_BYTES, BLOCK_BYTES);
+                memcpy(b->data, s->buffer + i * BLOCK_BYTES,
+                       sectors_in_block(disk, index + i) * SECTOR_SIZE);
+            bool stale = !b->valid;     /* refused: the disk changed */
             put_block(b, false);
+            if (stale)
+                break;
         }
     }
-    mutex_unlock(&staging_lock);
+    mutex_unlock(&s->lock);
 }
 
 /* The one loop behind block_read and block_write: walk the range block by
@@ -683,7 +975,13 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
     if (err < 0)
         return err;
     struct block_device *disk = disk_of(dev);
-    uint64_t sector = lba + (dev->parent ? dev->start : 0);
+    /* A partition lies inside its disk (partition.c checks the table):
+     * still, never trust a sum that could wrap. */
+    uint64_t base = dev->parent ? dev->start : 0;
+    if (count > 0 && (base > disk->sectors || lba > disk->sectors - base ||
+                      count > disk->sectors - base - lba))
+        return -EINVAL;
+    uint64_t sector = lba + base;
     /* A read-only disk is written only in the boot stick's own space
      * (block_own_space: the one exception, K171). */
     if (write_buffer != NULL &&
@@ -695,6 +993,8 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
      * partition table checked to keep them may be written there. */
     if (write_buffer != NULL && sector < disk->boot_end && !disk->table_write_open)
         return -EROFS;
+    if (count == 0)
+        return 0;
     size_t done = 0;
 
     /* Reading where the previous read of this disk ended: a file being
@@ -725,7 +1025,7 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
         bool whole = write_buffer != NULL && offset == 0 &&
                      chunk == sectors_in_block(disk, index);
 
-        struct cache_block *b = get_block(disk, index, whole, &err, NULL);
+        struct cache_block *b = get_block(disk, index, whole, &err, NULL, NULL);
         if (b == NULL) {
             if (write_buffer != NULL && done > 0)
                 charge_write(done);     /* what was handed over before it */
@@ -742,7 +1042,7 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
         done += chunk;
         sector += chunk;
     }
-    if (write_buffer != NULL && count > 0)
+    if (write_buffer != NULL)
         charge_write(count);
     return 0;
 }
@@ -762,8 +1062,8 @@ int block_write(struct block_device *dev, uint64_t lba, size_t count, const void
  * Write dirty block `first` (locked, dirty, a user counted) together with
  * the dirty blocks directly after it on the disk, in ONE command. True if
  * that was done (all of them are clean now). False - nothing changed - if
- * there is no dirty neighbour, a neighbour is busy, the staging buffer is
- * busy, or the write failed; the caller then writes `first` alone, which
+ * there is no dirty neighbour, a neighbour is busy, no staging buffer is
+ * free, or the write failed; the caller then writes `first` alone, which
  * also takes care of retries and error reports.
  *
  * Neighbours are locked with trylock only, in ascending order: whoever
@@ -775,18 +1075,16 @@ static bool write_cluster(struct cache_block *first)
     struct cache_block *run[CLUSTER_BLOCKS];
     size_t count = 1;
     run[0] = first;
-    if (staging == NULL || !mutex_trylock(&staging_lock))
+    struct staging *s = staging_try();
+    if (s == NULL)
         return false;
 
-    /* Collect: each must be cached, dirty, and lockable right now. */
+    /* Collect: each must be cached, dirty (not failed), and lockable right
+     * now. `dirty` and `failed` are read under the block's lock (THE
+     * LOCKS). The last block of the disk ends the run by itself: no block
+     * after it is ever cached. */
     while (count < CLUSTER_BLOCKS) {
-        mutex_lock(&cache_lock);
-        struct cache_block *next = lookup(disk, first->index + count);
-        if (next != NULL && next->dirty && !next->failed)
-            next->users++;
-        else
-            next = NULL;
-        mutex_unlock(&cache_lock);
+        struct cache_block *next = find_and_use(disk, first->index + count);
         if (next == NULL)
             break;
         bool locked = mutex_trylock(&next->lock);
@@ -802,18 +1100,18 @@ static bool write_cluster(struct cache_block *first)
     bool written = false;
     if (count > 1) {
         for (size_t i = 0; i < count; i++)
-            memcpy(staging + i * BLOCK_BYTES, run[i]->data, BLOCK_BYTES);
+            memcpy(s->buffer + i * BLOCK_BYTES, run[i]->data, BLOCK_BYTES);
         uint64_t sectors = (count - 1) * SECTORS_PER_BLOCK +
                            sectors_in_block(disk, first->index + count - 1);
         written = driver_write(disk, first->index * SECTORS_PER_BLOCK, (size_t)sectors,
-                               staging) == 0;
-        mutex_lock(&cache_lock);
+                               s->buffer) == 0;
         if (written) {
-            clustered_writes++;
+            __atomic_add_fetch(&clustered_writes, 1, __ATOMIC_RELAXED);
+            mutex_lock(&cache_lock);
             for (size_t i = 0; i < count; i++)
                 mark_clean_locked(run[i]);
+            mutex_unlock(&cache_lock);
         }
-        mutex_unlock(&cache_lock);
         /* On failure the blocks stay dirty; the caller retries one at a
          * time, which pins the error to the block that has it. */
     }
@@ -823,27 +1121,20 @@ static bool write_cluster(struct cache_block *first)
         mutex_unlock(&run[i]->lock);
         unuse(run[i]);
     }
-    mutex_unlock(&staging_lock);
+    mutex_unlock(&s->lock);
     return written;
 }
 
-/* Disk order: by disk, then by block number. */
-static bool dirty_before(const struct cache_block *a, const struct cache_block *b)
-{
-    if (a->disk != b->disk)
-        return (uintptr_t)a->disk < (uintptr_t)b->disk;
-    return a->index < b->index;
-}
-
 /*
- * Sort the dirty list into disk order (cache_lock held). A bottom-up merge
- * sort on the `next` links - O(n log n), no extra memory, stable - after
- * which the `prev` links are rebuilt.
+ * Sort `disk`'s dirty list into block order (cache_lock held). A bottom-up
+ * merge sort on the `next` links - O(n log n), no extra memory, stable -
+ * after which the `prev` links are rebuilt.
  *
  * WHY THE ORDER MATTERS
  *  - Speed: sequential writes are what disks (and SSD controllers, and
  *    VMware's virtual disks) are fastest at; random order costs a seek or
- *    a read-modify-write per block.
+ *    a read-modify-write per block. Adjacent blocks next to each other in
+ *    the list are what write_cluster joins into one command.
  *  - Safety: a FAT volume keeps its allocation table BEFORE the data area.
  *    Writing in ascending order puts the FAT sectors that make a new
  *    cluster chain valid on disk before the directory entry that points at
@@ -851,13 +1142,14 @@ static bool dirty_before(const struct cache_block *a, const struct cache_block *
  *    (harmless, reclaimed by a check) instead of an entry pointing into
  *    free space (data corruption).
  */
-static void sort_dirty_list(void)
+static void sort_dirty_list(struct block_device *disk)
 {
-    if (dirty_count < 2)
+    struct list_node *head = &disk->cache_dirty;
+    if (disk->cache_dirty_blocks < 2)
         return;
     /* Unlink into a NULL-terminated singly linked chain. */
-    struct list_node *chain = dirty_blocks.next;
-    dirty_blocks.prev->next = NULL;
+    struct list_node *chain = head->next;
+    head->prev->next = NULL;
 
     for (size_t run = 1;; run *= 2) {
         struct list_node *result = NULL, **tail = &result;
@@ -875,8 +1167,8 @@ static void sort_dirty_list(void)
                 if (p_size == 0) {
                     take = q; q = q->next; q_size--;
                 } else if (q_size == 0 || q == NULL ||
-                           !dirty_before(list_entry(q, struct cache_block, dirty_node),
-                                         list_entry(p, struct cache_block, dirty_node))) {
+                           list_entry(q, struct cache_block, dirty_node)->index >=
+                           list_entry(p, struct cache_block, dirty_node)->index) {
                     take = p; p = p->next; p_size--;
                 } else {
                     take = q; q = q->next; q_size--;
@@ -893,57 +1185,62 @@ static void sort_dirty_list(void)
     }
 
     /* Rebuild the circular doubly linked list. */
-    struct list_node *prev = &dirty_blocks;
+    struct list_node *prev = head;
     for (struct list_node *n = chain; n != NULL; n = n->next) {
         n->prev = prev;
         prev->next = n;
         prev = n;
     }
-    prev->next = &dirty_blocks;
-    dirty_blocks.prev = prev;
+    prev->next = head;
+    head->prev = prev;
 }
 
-int block_sync(struct block_device *dev)
+/*
+ * One writeback pass over `disk`'s dirty blocks (a whole disk the caller
+ * holds a reference to, or is the driver of). One pass per disk at a time
+ * (its sync lock, K379): two syncs at once - the flusher and a file's
+ * fsync - used to take turns block by block, each finding the next block
+ * locked by the other, and clustering fell apart (a crypt pass went from
+ * 128 commands to 1216). Now the second waits for the first and then
+ * writes whatever is left or new, in clustered runs again. Different
+ * disks still sync at the same time. 0 or -EIO.
+ */
+static int write_back_disk(struct block_device *disk)
 {
-    sched_assert_may_block();
-    struct block_device *disk = dev ? disk_of(dev) : NULL;
+    cache_part(disk);
     int result = 0;
+    mutex_lock(&disk->cache_sync);
 
-    /* In disk order (see sort_dirty_list). Blocks dirtied while we work
-     * join at the back, and failed ones are moved there: the bulk of the
-     * work still goes out sorted. */
+    /* In block order (see sort_dirty_list). Blocks dirtied while we work
+     * join at the back, and ones that fail are moved there: the bulk of
+     * the work still goes out sorted. */
     mutex_lock(&cache_lock);
-    sort_dirty_list();
+    sort_dirty_list(disk);
     mutex_unlock(&cache_lock);
 
-    /* Write dirty blocks one at a time. Each pass takes the first matching
-     * dirty block; a block that fails is moved to the back (or, failing
-     * for good, to the failed list: WHEN WRITES FAIL). */
+    /* Each round takes the first dirty block; a block that fails is moved
+     * to the back (or, failing for good, to the failed list: WHEN WRITES
+     * FAIL). */
     uint64_t attempts = 0;
     for (;;) {
         mutex_lock(&cache_lock);
-        struct cache_block *b = NULL;
-        list_for_each(node, &dirty_blocks) {
-            struct cache_block *c = list_entry(node, struct cache_block, dirty_node);
-            if (disk == NULL || c->disk == disk) {
-                b = c;
-                break;
-            }
-        }
         /* (The bound: each block is tried at most MAX_WRITE_FAILURES
          * times before it is kept aside; it only guards against a writer
          * dirtying blocks as fast as we write them.) */
-        if (b == NULL || attempts > (dirty_count + block_count) * MAX_WRITE_FAILURES) {
+        if (list_empty(&disk->cache_dirty) ||
+            attempts > (disk->cache_dirty_blocks + block_count) * MAX_WRITE_FAILURES) {
             mutex_unlock(&cache_lock);
             break;
         }
+        struct cache_block *b = list_entry(disk->cache_dirty.next, struct cache_block,
+                                           dirty_node);
         attempts++;
-        b->users++;
+        use_locked(b);
         mutex_unlock(&cache_lock);
 
         mutex_lock(&b->lock);
-        /* (Another sync may have written it, or given up on it, while we
-         * waited for its lock.) */
+        /* (A writeback making room may have written it, or given up on
+         * it, while we waited for its lock.) */
         bool pending = b->dirty && !b->failed;
         if (pending && write_cluster(b)) {
             /* Written together with the dirty blocks that follow it. */
@@ -952,12 +1249,54 @@ int block_sync(struct block_device *dev)
             mutex_lock(&cache_lock);
             if (b->dirty && !b->failed) {   /* retry later: to the back */
                 list_remove(&b->dirty_node);
-                list_push_back(&dirty_blocks, &b->dirty_node);
+                list_push_back(&disk->cache_dirty, &b->dirty_node);
             }
             mutex_unlock(&cache_lock);
         }
         mutex_unlock(&b->lock);
         unuse(b);
+    }
+    mutex_unlock(&disk->cache_sync);
+    return result;
+}
+
+int block_sync(struct block_device *dev)
+{
+    sched_assert_may_block();
+    struct block_device *disk = dev ? disk_of(dev) : NULL;
+    int result = 0;
+
+    if (disk != NULL) {
+        result = write_back_disk(disk);
+    } else {
+        /* Every registered whole disk in turn, each held by a reference
+         * while its pass runs (it may be unplugged meanwhile: its writes
+         * then fail, and unregistering waits for the reference). Whole
+         * disks are in the list in the order of their `plug` numbers, so
+         * "the first one after the last done" walks it without holding
+         * the list's lock during the writes. A disk unregistered already
+         * is skipped: its cached blocks are being thrown away. */
+        uint64_t after = 0;
+        for (;;) {
+            struct block_device *d = NULL;
+            mutex_lock(&devices_lock);
+            list_for_each(node, &devices) {
+                struct block_device *c = list_entry(node, struct block_device, node);
+                if (c->parent == NULL && c->plug > after) {
+                    d = c;
+                    break;
+                }
+            }
+            if (d != NULL)
+                hold_locked(d);
+            mutex_unlock(&devices_lock);
+            if (d == NULL)
+                break;
+            after = d->plug;
+            if (write_back_disk(d) < 0)
+                result = -EIO;
+            block_put(d);
+        }
     }
 
     /* Then make the disks' own caches permanent - only where something
@@ -1003,7 +1342,6 @@ int block_sync(struct block_device *dev)
     }
     return result;
 }
-
 int block_shutdown_all(void)
 {
     sched_assert_may_block();
@@ -1050,19 +1388,24 @@ static int flusher_main(void *argument)
 
 void block_cache_stats(struct block_cache_stats *out)
 {
+    uint64_t hits = 0, misses = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        hits += __atomic_load_n(&cpu_counts[i].hits, __ATOMIC_RELAXED);
+        misses += __atomic_load_n(&cpu_counts[i].misses, __ATOMIC_RELAXED);
+    }
     mutex_lock(&cache_lock);
     out->blocks = block_count;
     out->max_blocks = max_blocks;
     out->dirty = dirty_count;
+    out->writebacks = writebacks;
+    out->failed = failed_count;
+    mutex_unlock(&cache_lock);
     out->hits = hits;
     out->misses = misses;
-    out->writebacks = writebacks;
-    out->clustered_reads = clustered_reads;
-    out->clustered_writes = clustered_writes;
-    out->failed = failed_count;
-    out->cap_waits = cap_waits;
-    out->waiting = room_waiters;
-    mutex_unlock(&cache_lock);
+    out->clustered_reads = __atomic_load_n(&clustered_reads, __ATOMIC_RELAXED);
+    out->clustered_writes = __atomic_load_n(&clustered_writes, __ATOMIC_RELAXED);
+    out->cap_waits = __atomic_load_n(&cap_waits, __ATOMIC_RELAXED);
+    out->waiting = __atomic_load_n(&room_waiters, __ATOMIC_RELAXED);
 }
 
 uint64_t block_cache_set_limit(uint64_t max)
@@ -1072,10 +1415,8 @@ uint64_t block_cache_set_limit(uint64_t max)
     mutex_lock(&cache_lock);
     uint64_t old = max_blocks;
     max_blocks = max;
-    bool wake = room_made_locked();     /* a higher cap: room for waiters */
     mutex_unlock(&cache_lock);
-    if (wake)
-        room_wake();
+    room_made();                        /* a higher cap: room for waiters */
     return old;
 }
 
@@ -1085,33 +1426,29 @@ size_t block_cache_drop_clean(void)
     mutex_lock(&cache_lock);
     list_for_each_safe(node, &lru) {
         struct cache_block *b = list_entry(node, struct cache_block, lru_node);
-        if (b->users > 0 || b->dirty)
+        if (b->dirty || !unhash_if_unused_locked(b))
             continue;
         list_remove(&b->lru_node);
-        list_remove(&b->hash_node);
         free_block(b);
         freed++;
     }
-    bool wake = freed > 0 && room_made_locked();
     mutex_unlock(&cache_lock);
-    if (wake)
-        room_wake();
+    if (freed > 0)
+        room_made();
     return freed;
 }
 
-/* Free a block nobody uses that is off the LRU and dirty lists already
- * (cache_lock held). What it held leaves no copy in free memory: an
- * encrypted volume's cache is its plain text. */
+/* Free a block that is out of the hash table and off the LRU and dirty
+ * lists already (cache_lock held). What it held leaves no copy in free
+ * memory: an encrypted volume's cache is its plain text. */
 static void forget_locked(struct cache_block *b)
 {
-    KASSERT(b->users == 0);
-    list_remove(&b->hash_node);
     secure_zero(b->data, BLOCK_BYTES);
     free_block(b);
 }
 
-/* Drop failed block `b` (cache_lock held, no users): its data is lost.
- * Returns its sectors. */
+/* Drop failed block `b` (cache_lock held, out of the hash table already):
+ * its data is lost. Returns its sectors. */
 static uint64_t drop_failed_locked(struct cache_block *b)
 {
     KASSERT(b->failed && b->users == 0);
@@ -1144,14 +1481,16 @@ static void discard_disk_blocks(struct block_device *disk)
             struct cache_block *b = list_entry(node, struct cache_block, lru_node);
             if (b->disk != disk)
                 continue;
-            if (b->users > 0) {
+            if (!unhash_if_unused_locked(b)) {
                 busy = true;            /* being written back: later */
                 continue;
             }
             list_remove(&b->lru_node);
             if (b->dirty) {
                 list_remove(&b->dirty_node);
+                KASSERT(dirty_count > 0 && disk->cache_dirty_blocks > 0);
                 dirty_count--;
+                disk->cache_dirty_blocks--;
             }
             forget_locked(b);
         }
@@ -1159,16 +1498,16 @@ static void discard_disk_blocks(struct block_device *disk)
             struct cache_block *b = list_entry(node, struct cache_block, dirty_node);
             if (b->disk != disk)
                 continue;
-            if (b->users > 0) {
+            if (!unhash_if_unused_locked(b)) {
                 busy = true;            /* being read right now: later */
                 continue;
             }
             lost += drop_failed_locked(b);
         }
-        bool wake = room_made_locked();
+        /* Every block of it is gone now, or busy and looked at again. */
+        KASSERT(busy || (disk->cache_dirty_blocks == 0 && list_empty(&disk->cache_dirty)));
         mutex_unlock(&cache_lock);
-        if (wake)
-            room_wake();
+        room_made();
         if (!busy)
             break;
         thread_sleep_ms(1);
@@ -1227,7 +1566,7 @@ int block_retry_failed(struct block_device *dev)
         struct cache_block *b = list_entry(todo.next, struct cache_block, dirty_node);
         list_remove(&b->dirty_node);
         list_push_back(&failed_blocks, &b->dirty_node);     /* where it stays if it fails */
-        b->users++;
+        use_locked(b);
         mutex_unlock(&cache_lock);
         mutex_lock(&b->lock);
         int err = write_once(b);
@@ -1238,11 +1577,10 @@ int block_retry_failed(struct block_device *dev)
         } else {
             failed++;
         }
-        bool wake = unuse_locked(b);
         mutex_unlock(&cache_lock);
+        /* The block's lock before its user: see unuse. */
         mutex_unlock(&b->lock);
-        if (wake)
-            room_wake();
+        unuse(b);
     }
 
     mutex_lock(&cache_lock);
@@ -1289,7 +1627,7 @@ int64_t block_discard_failed(struct block_device *dev)
             struct cache_block *b = list_entry(node, struct cache_block, dirty_node);
             if (b->disk != disk)
                 continue;
-            if (b->users > 0) {
+            if (!unhash_if_unused_locked(b)) {
                 busy = true;            /* being read right now: later */
                 continue;
             }
@@ -1297,10 +1635,9 @@ int64_t block_discard_failed(struct block_device *dev)
         }
         if (!busy && lost > 0 && disk->write_failed_ro)
             strlcpy(disk->read_only_reason, LOST_REASON, sizeof disk->read_only_reason);
-        bool wake = lost > 0 && room_made_locked();
         mutex_unlock(&cache_lock);
-        if (wake)
-            room_wake();
+        if (lost > 0)
+            room_made();
         if (!busy)
             break;
         thread_sleep_ms(1);
@@ -1318,8 +1655,10 @@ int64_t block_discard_failed(struct block_device *dev)
 
 void block_init(void)
 {
-    for (int i = 0; i < HASH_BUCKETS; i++)
-        list_init(&hash_table[i]);
+    for (int i = 0; i < HASH_BUCKETS; i++) {
+        hash_table[i].lock = (struct spinlock)SPINLOCK_INIT("block cache bucket");
+        list_init(&hash_table[i].chain);
+    }
     /* Up to 1/8 of the free RAM, between 1 MiB and 64 MiB. */
     struct pmm_stats stats;
     pmm_get_stats(&stats);
@@ -1328,11 +1667,19 @@ void block_init(void)
         max_blocks = 256;
     if (max_blocks > 16384)
         max_blocks = 16384;
-    /* The staging buffer for clustered I/O. Without it (no memory) the
-     * cache simply works block by block. */
-    staging = kmalloc(CLUSTER_BLOCKS * BLOCK_BYTES);
-    if (staging == NULL)
-        klog_warn("block cache: no memory for clustered I/O; using single blocks");
+    /* The staging buffers for clustered I/O. Without them (no memory)
+     * the cache simply works block by block. */
+    int missing = 0;
+    for (int level = 0; level < STAGING_LEVELS; level++)
+        for (int i = 0; i < STAGING_PER_LEVEL; i++) {
+            struct staging *s = &staging[level][i];
+            mutex_init(&s->lock, "block staging");
+            s->buffer = kmalloc(CLUSTER_BLOCKS * BLOCK_BYTES);
+            missing += s->buffer == NULL;
+        }
+    if (missing > 0)
+        klog_warn("block cache: no memory for %d of %d clustered I/O buffers", missing,
+                  STAGING_LEVELS * STAGING_PER_LEVEL);
     struct thread *t = thread_create("disk flusher", flusher_main, NULL);
     if (t == NULL)
         panic("block_init: can't start the flusher thread");
@@ -1540,7 +1887,7 @@ int block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
     if (last - first + 1 > CLUSTER_BLOCKS)
         return -EINVAL;
     for (uint64_t index = first; index <= last; index++) {
-        struct cache_block *b = get_block(disk, index, false, &err, NULL);
+        struct cache_block *b = get_block(disk, index, false, &err, NULL, NULL);
         if (b == NULL)
             break;
         held[n++] = b;
@@ -1587,6 +1934,8 @@ static struct block_device *find_locked(const char *name)
 int block_register(struct block_device *dev)
 {
     KASSERT(dev->parent != NULL || dev->ops != NULL);
+    if (dev->parent == NULL)
+        cache_part(dev);                /* before devices_lock: THE LOCKS */
     mutex_lock(&devices_lock);
     int result = 0;
     if (find_locked(dev->name) != NULL) {

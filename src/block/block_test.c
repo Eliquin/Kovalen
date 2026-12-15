@@ -4,6 +4,8 @@
  */
 #include "test/ktest.h"
 #include "block/block.h"
+#include "block/crypt.h"
+#include "arch/x86_64/cpu.h"
 #include "lib/crc32.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -552,6 +554,7 @@ static bool flaky_fail;                 /* __atomic */
 static uint64_t flaky_attempts;         /* __atomic: write calls */
 static bool gate_closed;                /* __atomic: reads wait while set */
 static uint32_t gate_waiting;           /* __atomic: reads waiting */
+static uint64_t flaky_reads;            /* __atomic: read calls */
 
 static int flaky_write(struct block_device *dev, uint64_t lba, size_t count,
                        const void *buffer)
@@ -564,6 +567,7 @@ static int flaky_write(struct block_device *dev, uint64_t lba, size_t count,
 
 static int gated_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
+    __atomic_add_fetch(&flaky_reads, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&gate_closed, __ATOMIC_ACQUIRE)) {
         __atomic_add_fetch(&gate_waiting, 1, __ATOMIC_RELAXED);
         for (int i = 0; i < 20000 && __atomic_load_n(&gate_closed, __ATOMIC_ACQUIRE); i++)
@@ -771,6 +775,11 @@ KTEST(block_eviction_skips_failed_blocks_and_does_not_spin)
     for (uint64_t b = 0; b < 400; b++)
         read_all = read_all && block_read(other, b * 8, 1, buffer) == 0;
     KCHECK(read_all);
+    /* The flusher may be writing one of them back right now (its users
+     * keep it from being a victim meanwhile): it quarantines it too,
+     * within its three tries. */
+    for (int i = 0; i < 1000 && __atomic_load_n(&dev->failed_blocks, __ATOMIC_RELAXED) < 8; i++)
+        thread_sleep_ms(1);
     KCHECK_EQ(dev->failed_blocks, 8);
     KCHECK(__atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED) - attempts <= 8 * 3);
     /* Blocks were reused, not added: the cache stayed at its size (or
@@ -989,6 +998,11 @@ KTEST(rgroup_is_charged_for_the_block_reads_and_writes_of_its_process)
         quiet = b.disk_read_bytes == a.disk_read_bytes ? quiet + 1 : 0;
         a = b;
     }
+    /* Uncached, as said: the disk watcher reads the first block of a new
+     * disk (and the 64 KiB read-ahead after it) to describe it - charged
+     * to nobody, but cached, and a hit costs the reader nothing. */
+    diskman_settle(2000);
+    block_cache_drop_clean();
     struct reader_job job = { dev, 2048, 1 };
     struct thread *t = thread_create_for_process("kt reader", reader_main, &job, p);
     KCHECK(t != NULL);
@@ -1017,4 +1031,391 @@ KTEST(rgroup_is_charged_for_the_block_reads_and_writes_of_its_process)
     process_release(p);
     drop_disk(dev);
     rgroup_put(g);
+}
+
+/* ------------------------------------ clustering under pressure (G5) -- */
+
+/*
+ * K377: an encrypted volume's read-ahead reads the disk under it in
+ * clustered commands too. The volume's own read-ahead holds a staging
+ * buffer while its driver reads the disk under it (crypt_read ->
+ * block_read); that inner read takes a buffer of the next nesting level.
+ * With one buffer for everyone it read the disk 4 KiB at a time: 256
+ * commands for a MiB, against 16 now (a few more for the header).
+ */
+KTEST(block_volume_reads_cluster_on_the_disk_under_it)
+{
+    enum { MIB_SECTORS = 2048, CALL = 128 };
+    struct block_device *under = make_flaky("ktk377", 8 * MIB_SECTORS);
+    uint8_t *buffer = kmalloc(MIB_SECTORS * SECTOR_SIZE);
+    KCHECK(under != NULL && buffer != NULL);
+    if (under == NULL || buffer == NULL) {
+        kfree(buffer);
+        drop_flaky(under);
+        return;
+    }
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(under, "root", "pw", CRYPT_MIN_ITERATIONS, "ktk377v", &v), 0);
+    if (v == NULL) {
+        kfree(buffer);
+        drop_flaky(under);
+        return;
+    }
+    struct block_device *vol = crypt_device(v);
+    fill(buffer, MIB_SECTORS, 0x5A);
+    bool read = block_write(vol, 4 * MIB_SECTORS, MIB_SECTORS, buffer) == 0;
+    int synced = block_sync(vol);
+    block_cache_drop_clean();
+
+    /* Front to back in 64 KiB calls, nothing cached. */
+    uint64_t reads0 = __atomic_load_n(&flaky_reads, __ATOMIC_RELAXED);
+    memset(buffer, 0, MIB_SECTORS * SECTOR_SIZE);
+    for (uint64_t at = 0; at < MIB_SECTORS; at += CALL)
+        read = read && block_read(vol, 4 * MIB_SECTORS + at, CALL,
+                                  buffer + at * SECTOR_SIZE) == 0;
+    uint64_t commands = __atomic_load_n(&flaky_reads, __ATOMIC_RELAXED) - reads0;
+    read = read && synced == 0;
+    kprintf("      (1 MiB through the volume: %lu read commands to the disk under it)\n",
+            commands);
+    bool right = read && same_as(buffer, MIB_SECTORS, 0x5A);
+    int closed = crypt_close(v);
+    kfree(buffer);
+    if (closed == 0)
+        drop_flaky(under);              /* (else in use: left, reported) */
+    KCHECK_EQ(closed, 0);
+    KCHECK(right);
+    KCHECK(commands <= 2 * (MIB_SECTORS / CALL));       /* 4 KiB each: 256 */
+}
+
+struct sync_job {
+    struct block_device *dev;
+    uint32_t            *start;         /* __atomic: go when it reaches 0 */
+    int                  result;
+};
+
+static int sync_main(void *argument)
+{
+    struct sync_job *job = argument;
+    __atomic_sub_fetch(job->start, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(job->start, __ATOMIC_ACQUIRE) != 0)
+        cpu_relax();
+    job->result = block_sync(job->dev);
+    return 0;
+}
+
+/*
+ * K379: syncs that meet keep the writes clustered. Before, two syncs of
+ * one disk at once took turns block by block (each found the next block
+ * locked by the other, or the one staging buffer busy) and a pass of a
+ * MiB became hundreds of commands. Now one pass runs at a time per disk;
+ * the other waits, then writes what is left. Four syncs start together
+ * on 2 MiB of dirty blocks: 32 commands of 64 KiB, a few more at most.
+ */
+KTEST(block_concurrent_syncs_keep_writes_clustered)
+{
+    enum { SECTORS = 4096, SYNCS = 4 };
+    struct block_device *dev = make_flaky("ktk379", SECTORS);
+    uint8_t *buffer = kmalloc(SECTORS * SECTOR_SIZE);
+    KCHECK(dev != NULL && buffer != NULL);
+    if (dev == NULL || buffer == NULL) {
+        kfree(buffer);
+        drop_flaky(dev);
+        return;
+    }
+    bool written = true, clustered = true, right = true;
+    for (int round = 0; round < 3; round++) {
+        fill(buffer, SECTORS, (uint8_t)(0x20 + round));
+        written = written && block_write(dev, 0, SECTORS, buffer) == 0;
+        uint64_t writes0 = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED);
+        static struct sync_job jobs[SYNCS];
+        struct thread *threads[SYNCS];
+        uint32_t start = SYNCS;
+        for (int i = 0; i < SYNCS; i++) {
+            jobs[i] = (struct sync_job){ dev, &start, 1 };
+            threads[i] = thread_create("kt sync", sync_main, &jobs[i]);
+            written = written && threads[i] != NULL;
+            if (threads[i] == NULL)
+                __atomic_sub_fetch(&start, 1, __ATOMIC_ACQ_REL);
+        }
+        bool all = true;
+        for (int i = 0; i < SYNCS; i++)
+            if (threads[i] != NULL) {
+                thread_join(threads[i]);
+                all = all && jobs[i].result == 0;
+            }
+        uint64_t commands = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED) - writes0;
+        kprintf("      (round %d: 2 MiB written by %d syncs at once in %lu commands)\n",
+                round, SYNCS, commands);
+        written = written && all;
+        clustered = clustered && commands <= SECTORS / 128 + 8;
+        memset(buffer, 0, SECTORS * SECTOR_SIZE);
+        right = right && block_read_device(dev, 0, SECTORS, buffer) == 0 &&
+                same_as(buffer, SECTORS, (uint8_t)(0x20 + round));
+    }
+    kfree(buffer);
+    drop_flaky(dev);
+    KCHECK(written);
+    KCHECK(clustered);
+    KCHECK(right);
+}
+
+/* --------------------------------------------------- SMP stress (G5) -- */
+
+/*
+ * Several threads hammer one disk through a cache of 16 blocks (a hard
+ * cap of 32) while its writes fail now and then: reads, writes of any
+ * sector range (partial blocks too), syncs of the disk and of all disks,
+ * emptying the cache - the eviction, writeback, quarantine, retry and
+ * hard-cap paths all at once, on every processor. Each thread owns a
+ * range of the disk and remembers what each of its sectors must hold,
+ * so every read is checked exactly; at the end the disk itself must hold
+ * it all, and the memory must be back where it was: cache blocks, pages
+ * and heap objects, exactly.
+ */
+#define STRESS_THREADS          4
+#define STRESS_SECTORS          (48 * 8)        /* each thread's range   */
+#define STRESS_ROUNDS           160             /* fault injection rounds */
+
+struct stress_worker {
+    struct block_device *dev;
+    uint64_t             first;                 /* its first sector      */
+    uint8_t              version[STRESS_SECTORS];
+    uint64_t             random;
+    bool                *stop;                  /* __atomic              */
+    uint64_t             reads, writes, refused, syncs, drops;
+    int                  problem;               /* 0, or the error       */
+    bool                 wrong_data;            /* a read gave other data */
+    uint64_t             problem_sector;
+};
+
+static uint8_t stress_byte(uint64_t sector, size_t offset, uint8_t version)
+{
+    return (uint8_t)(sector * 31 + offset * 7 + version * 101 + 1);
+}
+
+static uint64_t stress_next(uint64_t *state)
+{
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return *state = x;
+}
+
+/* Does `buffer` hold sectors [at, at + count) of `w`'s range as they must
+ * be? Notes the first wrong one. */
+static bool stress_check(struct stress_worker *w, uint64_t at, uint64_t count,
+                         const uint8_t *buffer)
+{
+    for (uint64_t s = 0; s < count; s++) {
+        uint8_t v = w->version[at + s];
+        uint64_t sector = w->first + at + s;
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            if (buffer[s * SECTOR_SIZE + i] != stress_byte(sector, i, v)) {
+                w->problem_sector = sector;
+                return false;
+            }
+    }
+    return true;
+}
+
+static int stress_main(void *argument)
+{
+    struct stress_worker *w = argument;
+    uint8_t *buffer = kmalloc(32 * SECTOR_SIZE);
+    if (buffer == NULL) {
+        w->problem = -ENOMEM;
+        return 0;
+    }
+    while (w->problem == 0 && !w->wrong_data && !__atomic_load_n(w->stop, __ATOMIC_ACQUIRE)) {
+        uint64_t r = stress_next(&w->random);
+        unsigned what = (unsigned)(r % 100);
+        uint64_t count = 1 + (r >> 8) % 32;
+        uint64_t at = (r >> 16) % STRESS_SECTORS;
+        if (at + count > STRESS_SECTORS)
+            count = STRESS_SECTORS - at;
+        if (what < 40) {
+            /* A write of any range: partial blocks are read first. */
+            uint8_t v = (uint8_t)(r >> 40);
+            for (uint64_t s = 0; s < count; s++)
+                for (size_t i = 0; i < SECTOR_SIZE; i++)
+                    buffer[s * SECTOR_SIZE + i] = stress_byte(w->first + at + s, i, v);
+            int err = block_write(w->dev, w->first + at, count, buffer);
+            if (err == 0) {
+                memset(w->version + at, v, count);
+                w->writes++;
+            } else if (err == -EROFS) {
+                w->refused++;           /* held read-only: nothing changed */
+            } else {
+                w->problem = err;
+            }
+        } else if (what < 92) {
+            int err = block_read(w->dev, w->first + at, count, buffer);
+            if (err < 0)
+                w->problem = err;
+            else if (!stress_check(w, at, count, buffer))
+                w->wrong_data = true;
+            w->reads++;
+        } else if (what < 96) {
+            int err = block_sync(w->dev);
+            if (err < 0 && err != -EIO)
+                w->problem = err;
+            w->syncs++;
+        } else if (what < 98) {
+            int err = block_sync(NULL);
+            if (err < 0 && err != -EIO)
+                w->problem = err;
+            w->syncs++;
+        } else {
+            block_cache_drop_clean();
+            w->drops++;
+        }
+    }
+    kfree(buffer);
+    return 0;
+}
+
+/* Every block written, nothing failed: retry until the disk took it all. */
+static bool stress_settle(struct block_device *dev)
+{
+    for (int i = 0; i < 20; i++) {
+        if (__atomic_load_n(&dev->failed_blocks, __ATOMIC_RELAXED) == 0 &&
+            block_sync(dev) == 0)
+            return true;
+        block_retry_failed(dev);
+    }
+    return false;
+}
+
+KTEST(block_cache_smp_stress_with_failing_writes)
+{
+    /* A quiet start: earlier tests' disks described, the cache empty of
+     * everything clean, so the counts below compare exactly. */
+    diskman_settle(2000);
+    block_sync(NULL);
+    block_cache_drop_clean();
+    struct block_cache_stats st0, st;
+    block_cache_stats(&st0);
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+
+    struct block_device *dev = make_flaky("ktstress", STRESS_THREADS * STRESS_SECTORS);
+    uint8_t *buffer = kmalloc(STRESS_SECTORS * SECTOR_SIZE);
+    KCHECK(dev != NULL && buffer != NULL);
+    if (dev == NULL || buffer == NULL) {
+        kfree(buffer);
+        drop_flaky(dev);
+        return;
+    }
+    /* Every sector starts known: version 0, written around the cache.
+     * From here on every result is noted and checked only after the
+     * clean-up, so a failure leaves no disk, thread or cache limit behind
+     * for the tests after it. */
+    static struct stress_worker workers[STRESS_THREADS];
+    bool stop = false, setup = true;
+    for (int t = 0; t < STRESS_THREADS; t++) {
+        struct stress_worker *w = &workers[t];
+        memset(w, 0, sizeof *w);
+        w->dev = dev;
+        w->first = (uint64_t)t * STRESS_SECTORS;
+        w->random = 0x9E3779B97F4A7C15ull * (uint64_t)(t + 1);
+        w->stop = &stop;
+        for (uint64_t s = 0; s < STRESS_SECTORS; s++)
+            for (size_t i = 0; i < SECTOR_SIZE; i++)
+                buffer[s * SECTOR_SIZE + i] = stress_byte(w->first + s, i, 0);
+        setup = setup && ram_ops->write(dev, w->first, STRESS_SECTORS, buffer) == 0;
+    }
+    uint64_t old = block_cache_set_limit(16);
+
+    struct thread *threads[STRESS_THREADS];
+    bool started = true;
+    for (int t = 0; t < STRESS_THREADS; t++) {
+        threads[t] = setup ? thread_create("kt stress", stress_main, &workers[t]) : NULL;
+        started = started && threads[t] != NULL;
+    }
+    /* Meanwhile, the disk fails for a few milliseconds now and then; a
+     * person retries what was kept each time (WHEN WRITES FAIL). */
+    uint64_t random = 0xD1B54A32D192ED03ull, kept_rounds = 0;
+    bool retries = true;
+    for (int round = 0; started && round < STRESS_ROUNDS; round++) {
+        thread_sleep_ms(2 + stress_next(&random) % 8);
+        __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+        thread_sleep_ms(1 + stress_next(&random) % 3);
+        __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&dev->failed_blocks, __ATOMIC_RELAXED) > 0) {
+            kept_rounds++;
+            int err = block_retry_failed(dev);
+            retries = retries && (err == 0 || err == -EIO);  /* -EIO: failed in the window */
+        }
+    }
+    __atomic_store_n(&stop, true, __ATOMIC_RELEASE);
+    for (int t = 0; t < STRESS_THREADS; t++)
+        if (threads[t] != NULL)
+            thread_join(threads[t]);
+    block_cache_set_limit(old);
+
+    uint64_t reads = 0, writes = 0, refused = 0, syncs = 0;
+    bool fine = true;
+    for (int t = 0; t < STRESS_THREADS; t++) {
+        struct stress_worker *w = &workers[t];
+        reads += w->reads;
+        writes += w->writes;
+        refused += w->refused;
+        syncs += w->syncs;
+        if (w->problem != 0) {
+            kprintf("      (thread %d: %s)\n", t, error_name(w->problem));
+            fine = false;
+        }
+        if (w->wrong_data) {
+            kprintf("      (thread %d: wrong data read at sector %lu)\n", t, w->problem_sector);
+            fine = false;
+        }
+    }
+    block_cache_stats(&st);
+    kprintf("      (%lu reads, %lu writes, %lu refused, %lu syncs; %lu rounds kept data; "
+            "%lu waits at the cap)\n", reads, writes, refused, syncs, kept_rounds,
+            st.cap_waits - st0.cap_waits);
+    bool nobody_waits = st.waiting == 0;
+
+    /* Everything reaches the disk, and the disk holds exactly what each
+     * thread last wrote; read back through the cache too. */
+    bool settled = stress_settle(dev);
+    bool writable = !dev->read_only && !dev->write_failed;
+    bool clean = dev->cache_dirty_blocks == 0;
+    bool on_disk = true, in_cache = true;
+    for (int t = 0; t < STRESS_THREADS; t++) {
+        struct stress_worker *w = &workers[t];
+        on_disk = on_disk && block_read_device(dev, w->first, STRESS_SECTORS, buffer) == 0 &&
+                  stress_check(w, 0, STRESS_SECTORS, buffer);
+        in_cache = in_cache && block_read(dev, w->first, STRESS_SECTORS, buffer) == 0 &&
+                   stress_check(w, 0, STRESS_SECTORS, buffer);
+    }
+    kfree(buffer);
+    drop_flaky(dev);
+    diskman_settle(2000);               /* the disk watcher saw it go */
+
+    KCHECK(setup && started && retries);
+    KCHECK(fine);
+    KCHECK(writes > 0 && reads > 0);
+    KCHECK(nobody_waits);
+    KCHECK(settled && writable && clean);
+    KCHECK(on_disk);
+    KCHECK(in_cache);
+
+    /* Back to where it was: the cache's blocks (after the same emptying
+     * as at the start), its failed and dirty counts, pages and heap. */
+    for (int i = 0; i < 200; i++) {
+        block_sync(NULL);
+        block_cache_drop_clean();
+        block_cache_stats(&st);
+        if (st.blocks == st0.blocks)
+            break;
+        thread_sleep_ms(10);
+    }
+    KCHECK_EQ(st.blocks, st0.blocks);
+    KCHECK_EQ(st.failed, st0.failed);
+    KCHECK_EQ(st.dirty, st0.dirty);
+    mem_settle_like(&before, 2000, &after);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
 }

@@ -813,7 +813,7 @@ Read the files in the order the computer runs them:
 | 31 | `user/programs/*.c` | Programs! Start with `hello.c` and `crashme.c` |
 | 32 | `src/drivers/pci.c` | Finding the devices: the PCI bus, configuration space, BARs |
 | 33 | `src/drivers/ahci.c` | **A real disk driver:** command lists, DMA, interrupts, error recovery |
-| 34 | `src/block/block.h`, `block.c` | Block devices; a write-back cache with an LRU list and a flusher thread |
+| 34 | `src/block/block.h`, `block.c` | Block devices; a write-back cache (per-bucket locks, CLOCK reuse, clustered I/O) and a flusher thread |
 | 35 | `src/block/partition.c` | MBR and GPT partition tables (and their checksums) |
 | 36 | `src/fs/vfs.h`, `vfs.c` | **The VFS:** paths, mount points, open files as handles |
 | 37 | `src/fs/ramfs.c`, `bootfs.c` | Two simple filesystems: one in RAM, one for the boot programs |

@@ -11,7 +11,7 @@
  *                write and block_sync (a small save); 1 MiB written in
  *                4 KiB calls, then one block_sync (clustered write-back);
  *                cached and random 4 KiB reads from 1 and 4 threads at
- *                once (the cache lock); and the "model load": the whole
+ *                once (the cache's locks, K376); and the "model load": the whole
  *                256 MiB disk read in 1 MiB calls, as a large file (an AI
  *                model, docs/AI.md) is streamed.
  *   block.crypt  the same through an encrypted volume (block/crypt.c):
@@ -25,10 +25,12 @@
  * code a real disk goes through, minus the hardware.
  *
  * HOW A READ IS MADE TO MISS
- * The cache is a least-recently-used list of up to 64 MiB (block.c,
- * block_init: an eighth of the free RAM). Reading forward in a cycle over
- * a disk larger than the cache misses every time: each block was pushed
- * out long before the cycle comes back to it. So every case that wants
+ * The cache reuses its least recently used blocks first (block.c,
+ * REUSING BLOCKS: a CLOCK, where a block read only once is never given a
+ * second chance) and holds up to 64 MiB (block_init: an eighth of the free
+ * RAM). Reading forward in a cycle over a disk larger than the cache
+ * misses every time: each block was pushed out long before the cycle
+ * comes back to it. So every case that wants
  * misses first reads one cache's worth sequentially (fill_cache: the cache
  * then holds exactly that range and nothing else) and then reads forward
  * from where that ended. No case empties the cache (block_cache_drop_clean)

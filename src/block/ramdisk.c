@@ -123,6 +123,15 @@ void ramdisk_destroy(struct block_device *dev)
 {
     struct ramdisk *r = ramdisk_of(dev);
     KASSERT(dev->ops == &ramdisk_ops);
+    /* Still in the device list (a caller that went on after
+     * block_unregister refused, -EBUSY): freeing it would leave the list
+     * pointing into freed memory, found much later by whoever walks it.
+     * Stop here, where the mistake is. (block_register links `node`;
+     * block_unregister sets `unregistered`; a disk never registered has
+     * a zeroed node.) */
+    if (dev->node.next != NULL && !dev->unregistered)
+        panic("ramdisk_destroy: %s is still registered - block_unregister failed or was "
+              "not called", dev->name);
     for (size_t i = 0; i < r->page_count; i++)
         if (r->pages[i] != PHYS_NULL)
             pmm_free_page(r->pages[i]);

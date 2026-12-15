@@ -59,6 +59,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "lib/list.h"
+#include "sync/mutex.h"
 
 #define SECTOR_SIZE         512
 #define BLOCK_NAME_MAX      16
@@ -154,6 +155,17 @@ struct block_device {
                                          * relaxed atomic, see transfer)   */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
+    /* Whole disks, the cache's part (block.c; set up at its first use or
+     * block_register, whichever comes first - drivers allocate disks
+     * zeroed): */
+    bool     cache_ready;               /* set up (release / acquire)      */
+    struct list_node cache_dirty;       /* its dirty blocks (cache_lock)   */
+    uint64_t cache_dirty_blocks;        /* how many (cache_lock)           */
+    uint64_t cache_written;             /* writebacks done: changed under
+                                         * cache_lock, read atomically by
+                                         * read-ahead (block.c)            */
+    struct mutex cache_sync;            /* one writeback pass at a time
+                                         * (block_sync; K379)              */
     bool     said_bitlocker;            /* storage logged it once (storage.c) */
     bool     ejected;                   /* unmounted by the person: not
                                          * mounted again by itself (storage.c) */
@@ -357,8 +369,10 @@ bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_
 int  block_write_own_table(struct block_device *disk, uint64_t lba, size_t count,
                            const void *buffer);
 
-/* Write every dirty block of `dev`'s disk (NULL: of all disks) and flush
- * the disks' own caches. 0 or -EIO if anything could not be written - or
+/* Write every dirty block of `dev`'s disk (NULL: of all registered disks)
+ * and flush the disks' own caches. One writeback pass of a disk runs at a
+ * time: a sync that meets another one of the same disk waits for it, then
+ * writes what is left - so both still write in clustered runs (K379). 0 or -EIO if anything could not be written - or
  * was not written before and is still kept (WHEN WRITES FAIL), or was
  * lost. A stacked disk (an encrypted volume) is always flushed: its flush
  * syncs the disk under it, so its sync also says when that one failed. */

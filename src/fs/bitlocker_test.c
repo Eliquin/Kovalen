@@ -6,6 +6,7 @@
 #include "test/ktest.h"
 #include "fs/storage.h"
 #include "fs/vfs.h"
+#include "fs/diskman.h"
 #include "block/block.h"
 #include "shell/files.h"
 #include "mm/kheap.h"
@@ -47,6 +48,10 @@ KTEST(storage_says_a_bitlocker_volume_is_bitlocker_protected)
     block_write(dev, 0, 1, boot);
     KCHECK(!storage_is_bitlocker(dev));
     kfree(boot);
-    block_unregister(dev);
+    KCHECK_EQ(block_unregister(dev), 0);
     ramdisk_destroy(dev);
+    /* The disk watcher describes the disk's going on its own thread: let
+     * it finish here, or the memory it gives back lands in whatever test
+     * comes next (a leak test saw one heap block too few). */
+    diskman_settle(2000);
 }
