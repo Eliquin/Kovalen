@@ -342,6 +342,7 @@ int wifi_known_set(const uint8_t *ssid, size_t len, uint32_t flags)
     return -ENOENT;
 }
 int wifi_enable(bool on) { (void)on; return -ENODEV; }
+int wifi_set_power_save(bool on) { (void)on; return -ENODEV; }
 size_t wifi_log_text(char *out, size_t size) { if (size) out[0] = '\0'; return 0; }
 
 /* ------------------------------------------------- the stack, running -- */

@@ -18,6 +18,10 @@
  *                           range the highest is joined by itself
  *   wifi on | off           switch the radio on or off (kept: off stays
  *                           off from one start to the next)
+ *   wifi powersave on|off   let the radio doze between the AP's beacons
+ *                           while connected (on: the default), or keep it
+ *                           awake; kept from one start to the next. The
+ *                           boot option wifips=off keeps it off for a boot
  *   wifi log                the driver's detailed log
  *   wifi log save FILE      write it, followed by the kernel log, to FILE
  *                           (e.g. /usb/wifi-log.txt - mount the stick with
@@ -98,6 +102,12 @@ static int show_status(void)
     if (s.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
         printf("  The firmware file is not on the boot medium: run tools/fetch_firmware.sh\n"
                "  on the build machine and rebuild the ISO.\n");
+    if (s.flags & NET_WIFI_FLAG_POWER_SAVE_OFF)
+        printf("  power saving off (wifi powersave on; the boot option wifips=off keeps it off)\n");
+    else if (s.state == NET_WIFI_CONNECTED)
+        printf("  power saving %s\n", (s.flags & NET_WIFI_FLAG_POWER_SAVE)
+                                         ? "on (the radio dozes between beacons)"
+                                         : "not in use (the adapter stays awake)");
     printf("  %u network%s in the list (wifi list)\n", s.results, s.results == 1 ? "" : "s");
     return 0;
 }
@@ -391,10 +401,18 @@ int main(int argc, char **argv)
         err = wifi_forget(argv[2], strlen(argv[2]));
     } else if (strcmp(what, "on") == 0 || strcmp(what, "off") == 0) {
         err = wifi_enable(strcmp(what, "on") == 0);
+    } else if (strcmp(what, "powersave") == 0 && argc == 3 &&
+               (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0)) {
+        err = wifi_power_save(strcmp(argv[2], "on") == 0);
+        if (err == -EBUSY) {
+            printf("wifi: power saving is off for this boot (the boot option wifips=off)\n");
+            return 1;
+        }
     } else {
         printf("usage: wifi [status | scan | list | connect NAME [PASSWORD] [--once] |\n"
                "             disconnect | known | forget NAME | auto NAME on|off |\n"
-               "             priority NAME 0-15 | on | off | log [save FILE]]\n");
+               "             priority NAME 0-15 | on | off | powersave on|off |\n"
+               "             log [save FILE]]\n");
         return 2;
     }
     if (err < 0) {
@@ -405,6 +423,8 @@ int main(int argc, char **argv)
         printf("Disconnected from Wi-Fi.\n");
     else if (strcmp(what, "forget") == 0)
         printf("%s is forgotten: it is no longer joined by itself.\n", argv[2]);
+    else if (strcmp(what, "powersave") == 0)
+        printf("Power saving while connected is %s.\n", argv[2]);
     else
         printf("Wi-Fi is %s.\n", what);
     return 0;

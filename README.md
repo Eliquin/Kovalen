@@ -477,8 +477,9 @@ support every PC - only enough to understand all of it.
   idle states with their share of the time, each processor's timer
   interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
-  the boot entry "Kovalen (power management off)" writes none and keeps
-  the tick (`idle=halt nohwp nohz=off`). An NVMe SSD that can drop to
+  the boot entry "Kovalen (power management off)" writes none, keeps
+  the tick and keeps the Wi-Fi radio awake (`idle=halt nohwp nohz=off
+  wifips=off`). An NVMe SSD that can drop to
   its idle power states by itself (APST) is given a table built from its
   own states: the deepest one it can leave within 100 ms, after 50 times
   that latency idle (`src/drivers/nvme.c`, POWER; boot option
@@ -945,9 +946,9 @@ Read the files in the order the computer runs them:
 | 129 | `user/programs/imgview/photos.h`, `folder.c`, `view.c`, `render.c` | **Photos:** zoom and pan as arithmetic tested without a window; one affine map for all 8 orientations; mipmaps against shimmering, bilinear filtering with two channels per multiply |
 | 130 | `user/programs/imgview/worker.c`, `loader.c`, `selftest.c` | **Decoding in helper processes:** the window owns the shared memory and checks everything the helper says; cancelling, killing a stuck helper, a cache with a memory budget that preloads the neighbours |
 | 131 | `src/net/wifi/ieee80211.h`, `bss.c` | **802.11 frames:** frame control and the three addresses, information elements read without trusting a length, beacons into a scan list, the RSN element that tells WPA2 from WPA3 |
-| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `user/programs/netk/wpa_keys.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, AES key wrap, CCMP (AES-CCM) in the kernel; the 802.11 PRF and the MIC in `netk` - each checked against the standards' test vectors |
+| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `user/programs/netk/wpa_keys.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, AES key wrap, CCMP (AES-CCM) in the kernel, its whole contract checked (header length, packet number, key id, sizes; a refused frame leaves no plaintext); the 802.11 PRF and the MIC in `netk` - each checked against the standards' test vectors |
 | 133 | `user/programs/netk/eapol.h`, `eapol.c`, `wpa.c` | **The 4-way handshake:** nonces, the MIC that proves both sides know the password, the replay counter, unwrapping the group key; why a forged message 1 changes nothing and a repeated message 3 installs nothing (KRACK) |
-| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c`, `src/net/service.c` | **The station:** scan, authenticate, associate, hand the handshake to `netk` and install its keys, as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; testing it all against a simulated access point |
+| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c`, `simap.h`, `src/net/service.c`, `src/net/wifi_bench.c` | **The station:** scan, authenticate, associate, hand the handshake to `netk` and install its keys, as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; packet numbers that never wrap (new keys by joining again before 2^48); power saving while connected (`wifi powersave`, boot option `wifips=off`); testing it all against a simulated access point, and measuring CCMP and the station's path through it (`net.wifi`) |
 | 135 | `src/drivers/net/iwl/iwl_fw.h`, `iwl_fw.c` | **Firmware files:** a TLV container read with every length checked; choosing the file from the card's own revision registers |
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |

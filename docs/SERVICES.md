@@ -572,6 +572,14 @@ gets -EPERM, a second one -EBUSY), and kills netk while it holds an
 address: the address stays, and a new netk attaches and takes it over.
 `wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password` kills it
 after message 2: a time-out, then connected once netk is back.
+`wifi_sim_ap_netk_killed_while_connected_and_renewing` kills it again
+and again while Wi-Fi is connected, every other time also in the middle
+of a DHCP renewal (the request held unanswered): traffic flows with the
+kernel's keys while no netk runs, each new netk renews the same address
+and answers a group key handshake with the kept KCK and KEK, and the
+kernel's pages and heap objects come back exactly (nothing per netk
+leaks). The lease arithmetic saturates (`service_check.c`, KTEST
+`net_service_address_lease_end_saturates`).
 `servicetest` checks that an ordinary program gets -EPERM from every
 `NET_SVC_*` operation and from the spawn flag. The host fuzzers
 (`make fuzz-net`, `tools/fuzz/net`) run netk's own `dhcp.c`, `wpa.c`,

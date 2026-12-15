@@ -43,6 +43,8 @@
 #define BATCH           16              /* one round of the wifi thread       */
 #define BATCHES         48              /* per direction, each one recorded    */
 #define PATH_PAYLOAD    1500            /* bytes of data in each frame        */
+#define PLAIN_CAPACITY  1600
+#define FRAME_CAPACITY  (PLAIN_CAPACITY + CCMP_HDR_LEN + CCMP_MIC_LEN)
 
 struct ccmp_case {
     uint8_t tk[WPA_TK_LEN];
@@ -55,7 +57,8 @@ static void encrypt_n(void *arg, uint64_t n)
 {
     struct ccmp_case *c = arg;
     for (uint64_t i = 0; i < n; i++)
-        ccmp_encrypt(c->tk, i + 1, 0, c->header, WLAN_HDR_LEN, c->plain, c->size, c->frame);
+        (void)ccmp_encrypt(c->tk, i + 1, 0, c->header, WLAN_HDR_LEN, c->plain, c->size,
+                           c->frame, FRAME_CAPACITY);
 }
 
 static void decrypt_n(void *arg, uint64_t n)
@@ -64,7 +67,7 @@ static void decrypt_n(void *arg, uint64_t n)
     uint64_t pn;
     for (uint64_t i = 0; i < n; i++)
         (void)ccmp_decrypt(c->tk, c->header, WLAN_HDR_LEN, c->frame,
-                           c->size + CCMP_HDR_LEN + CCMP_MIC_LEN, c->plain, &pn);
+                           c->size + CCMP_HDR_LEN + CCMP_MIC_LEN, c->plain, PLAIN_CAPACITY, &pn);
 }
 
 /* One size: encrypt, decrypt (good), decrypt (forged). */
@@ -77,10 +80,12 @@ static void ccmp_size(struct kbench_context *kb, struct ccmp_case *c, size_t siz
     ksnprintf(label, sizeof label, "ccmp_encrypt_%lu", (unsigned long)size);
     kbench_time(kb, label, encrypt_n, c);
     /* The frame the last encryption left is a good one. */
-    ccmp_encrypt(c->tk, 1, 0, c->header, WLAN_HDR_LEN, c->plain, size, c->frame);
     uint64_t pn;
-    if (!ccmp_decrypt(c->tk, c->header, WLAN_HDR_LEN, c->frame,
-                      size + CCMP_HDR_LEN + CCMP_MIC_LEN, c->plain, &pn) || pn != 1) {
+    if (ccmp_encrypt(c->tk, 1, 0, c->header, WLAN_HDR_LEN, c->plain, size, c->frame,
+                     FRAME_CAPACITY) < 0 ||
+        !ccmp_decrypt(c->tk, c->header, WLAN_HDR_LEN, c->frame,
+                      size + CCMP_HDR_LEN + CCMP_MIC_LEN, c->plain, PLAIN_CAPACITY, &pn) ||
+        pn != 1) {
         kbench_fail(kb, "a %lu-byte frame CCMP made did not decrypt", (unsigned long)size);
         return;
     }
@@ -152,8 +157,8 @@ KBENCH(net_wifi)
     c.header[1] = WLAN_FC1_TO_DS | WLAN_FC1_PROTECTED;
     for (int i = 4; i < WLAN_HDR_LEN - 2; i++)
         c.header[i] = (uint8_t)(0x10 + i);
-    c.plain = kmalloc(1600);
-    c.frame = kmalloc(1600 + CCMP_HDR_LEN + CCMP_MIC_LEN);
+    c.plain = kmalloc(PLAIN_CAPACITY);
+    c.frame = kmalloc(FRAME_CAPACITY);
     if (c.plain == NULL || c.frame == NULL) {
         kbench_fail(kb, "no memory for the frames");
     } else {

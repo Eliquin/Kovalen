@@ -61,6 +61,7 @@
 #include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "boot/boot_info.h"             /* boot_cmdline_has */
 
 #define RX_SLOTS            64          /* frames from the driver        */
 #define RX_MGMT_RESERVE     8           /* ... the last ones not for data */
@@ -106,6 +107,8 @@ static const char *const state_names[] = { "idle", "searching", "authenticating"
 #define REQ_STORE       (1u << 6)
 #define REQ_DETACH      (1u << 7)
 #define REQ_SERVICE     (1u << 8)       /* netk queued something           */
+#define REQ_TEST_PN     (1u << 9)       /* tests: wifi_test_set_tx_pn       */
+#define REQ_POWER_SAVE  (1u << 10)      /* the power-saving setting changed */
 
 /* What netk asked the station to do (net/service.h), queued for the
  * station's thread: an EAPOL frame to send, keys to install, a handshake
@@ -164,12 +167,18 @@ static struct {
      * one start to the next. `radio_chosen`: switched since the file was
      * last read, so what the file says when it is read doesn't win. */
     bool radio_off_saved, radio_chosen;
+    /* Power saving while connected (K399), kept in the same file as a
+     * line "powersave off"; `ps_chosen` as `radio_chosen`. */
+    bool ps_off_saved, ps_chosen;
     struct ring rx, to_air, to_stack;
     bool link_wanted;
     uint64_t rx_dropped;
     /* The thread's rounds (poll, frames each way, timers): the longest
      * since asked (tests), and when one was last said to be slow. */
     uint64_t round_max_ns, round_slow_logged_ms;
+    /* The current round's time in CCMP (the wifi thread's own): a slow
+     * round says how much of it was the cryptography (K354). */
+    uint64_t round_crypto_ns;
     /* Wake-ups of the thread (each round), said in the log once a minute
      * while a device is there: what the thread costs the battery. */
     uint64_t wakeups, wakeups_since_ms;
@@ -178,6 +187,11 @@ static struct {
     struct service_command service[SERVICE_SLOTS];
     size_t service_head, service_count;
     uint32_t handshake_current;
+    uint64_t test_tx_pn;                /* REQ_TEST_PN's value              */
+    /* Tests (K354): the last rounds that handled frames, oldest first
+     * from round_head; wifi_test_rounds reads them. */
+    struct wifi_test_round rounds[WIFI_TEST_ROUNDS];
+    size_t round_head, round_count;
 
     /* --- set once --- */
     bool created;
@@ -218,6 +232,9 @@ static struct {
     size_t gtk_len;
     unsigned gtk_id;
     uint64_t replay, tx_pn;             /* replay: netk's, for a restart  */
+    /* The pairwise key's packet numbers are (nearly) used up: the thread
+     * connects again for new keys (renew_keys) before it waits again. */
+    bool renew_keys;
     uint64_t rx_pn[17];                 /* per TID; [16] = non-QoS       */
     uint64_t rx_pn_group[4];
     /* status the thread publishes */
@@ -227,6 +244,7 @@ static struct {
     char device_message[80];
     bool device_problem, firmware_missing, starting;
     bool driver_failed;             /* told the driver list (driver_list.h) */
+    bool ps_active;                 /* the driver dozes (ops->power_save on) */
 } sta = {
     .lock = SPINLOCK_INIT("wifi"),
     .wake = WAIT_QUEUE_INIT(sta.wake, "wifi"),
@@ -315,6 +333,20 @@ static const char *target_name(void)
 
 /* --------------------------------------------------------------- status -- */
 
+/* The boot option wifips=off: no power saving at all this boot, whatever
+ * the file or a later NET_WIFI_POWER_SAVE says - the way out when a
+ * card or an AP misbehaves while the radio dozes. Read once. */
+static bool power_save_boot_off(void)
+{
+    static int off = -1;                /* (two threads may both look: same answer) */
+    int v = __atomic_load_n(&off, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = boot_cmdline_has("wifips=off") ? 1 : 0;
+        __atomic_store_n(&off, v, __ATOMIC_RELAXED);
+    }
+    return v == 1;
+}
+
 /* Build the status the system call shows from the thread's state. */
 static void publish(void)
 {
@@ -382,15 +414,20 @@ static void publish(void)
         s.flags |= NET_WIFI_FLAG_FAILED;
     if (sta.firmware_missing)
         s.flags |= NET_WIFI_FLAG_FIRMWARE_MISSING;
+    if (sta.ps_active)
+        s.flags |= NET_WIFI_FLAG_POWER_SAVE;
     s.reason = sta.fail_reason;
     if (hw != NULL)
         strlcpy(s.device, hw->name, sizeof s.device);
 
+    bool ps_boot_off = power_save_boot_off();
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     for (size_t i = 0; i < sta.saved_count; i++)
         if (sta.saved[i].ssid_len == s.ssid_len && s.ssid_len > 0 &&
             memcmp(sta.saved[i].ssid, s.ssid, s.ssid_len) == 0)
             s.flags |= NET_WIFI_FLAG_SAVED;
+    if (sta.ps_off_saved || ps_boot_off)
+        s.flags |= NET_WIFI_FLAG_POWER_SAVE_OFF;
     s.generation = sta.status.generation;
     if (memcmp(&s, &sta.status, sizeof s) != 0) {
         s.generation++;
@@ -504,7 +541,7 @@ static void store_load(void)
     }
     struct saved_network list[NET_WIFI_KNOWN_MAX];
     size_t count = 0;
-    bool radio_off = false;
+    bool radio_off = false, ps_off = false;
     const char *p = data, *end = (const char *)data + size;
     while (p != NULL && p < end && count < NET_WIFI_KNOWN_MAX) {
         char line[256];
@@ -527,6 +564,7 @@ static void store_load(void)
             s.open = true;
         } else {
             radio_off |= strcmp(line, "radio off") == 0;
+            ps_off |= strcmp(line, "powersave off") == 0;
             continue;
         }
         /* The options after it (written since NET_WIFI_KNOWN_SET; older
@@ -568,6 +606,10 @@ static void store_load(void)
         /* The switch as it was left, unless it was switched since. */
         if (!sta.radio_chosen)
             sta.radio_off_saved = radio_off;
+        if (!sta.ps_chosen && sta.ps_off_saved != ps_off) {
+            sta.ps_off_saved = ps_off;
+            sta.requests |= REQ_POWER_SAVE;     /* (applied on this thread, next) */
+        }
         sta.saved_loaded = true;
     }
     size_t total = sta.saved_count;
@@ -589,10 +631,13 @@ static void store_save(void)
                                  "open <network name in hex>,\n"
                                  "# then perhaps: noauto (not joined by itself), "
                                  "prio=0..15 (default 8)\n"
-                                 "# radio off: the Wi-Fi switch was left off\n");
+                                 "# radio off: the Wi-Fi switch was left off\n"
+                                 "# powersave off: no power saving while connected\n");
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     if (sta.radio_off_saved)
         n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "radio off\n");
+    if (sta.ps_off_saved)
+        n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "powersave off\n");
     for (size_t i = 0; i < sta.saved_count; i++) {
         char ssid[2 * NET_WIFI_SSID_MAX + 1], pmk[2 * WPA_PMK_LEN + 1];
         write_hex(ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
@@ -870,7 +915,8 @@ static void send_assoc(void)
 static int send_data(const uint8_t *dest, uint16_t type, const uint8_t *payload, size_t length)
 {
     static uint8_t plain[WLAN_FRAME_MAX], frame[WLAN_FRAME_MAX];
-    if (length + 8 + WLAN_HDR_LEN + CCMP_HDR_LEN + CCMP_MIC_LEN > sizeof frame)
+    if (length + 8 > CCMP_PLAIN_MAX ||
+        length + 8 + WLAN_HDR_LEN + CCMP_HDR_LEN + CCMP_MIC_LEN > sizeof frame)
         return -EMSGSIZE;
     uint8_t *h = frame;
     memset(h, 0, WLAN_HDR_LEN);
@@ -887,9 +933,29 @@ static int send_data(const uint8_t *dest, uint16_t type, const uint8_t *payload,
     memcpy(plain + 8, payload, length);
     size_t body = length + 8;
     if (sta.ptk_installed) {
-        ccmp_encrypt(sta.ptk.tk, ++sta.tx_pn, 0, h, WLAN_HDR_LEN, plain, body,
-                     frame + WLAN_HDR_LEN);
-        body += CCMP_HDR_LEN + CCMP_MIC_LEN;
+        /* The key's packet numbers never wrap (wpa_crypto.h): close to
+         * the end the thread fetches new keys (renew_keys), and past it
+         * nothing more goes out under this key. */
+        uint64_t pn;
+        enum ccmp_pn_step step = ccmp_next_pn(&sta.tx_pn, &pn);
+        if (step == CCMP_PN_EXHAUSTED) {
+            sta.renew_keys = true;
+            __atomic_fetch_add(&sta.dev.tx_dropped, 1, __ATOMIC_RELAXED);
+            return -ENOKEY;
+        }
+        if (step == CCMP_PN_RENEW)
+            sta.renew_keys = true;
+        uint64_t t = timer_uptime_ns();
+        int sealed = ccmp_encrypt(sta.ptk.tk, pn, 0, h, WLAN_HDR_LEN, plain, body,
+                                  frame + WLAN_HDR_LEN, sizeof frame - WLAN_HDR_LEN);
+        sta.round_crypto_ns += timer_uptime_ns() - t;
+        if (sealed < 0) {
+            /* Every argument is ours and was checked above: a bug. */
+            wifi_log(KLOG_FAIL, "CCMP refused a %lu-byte frame (%s): not sent",
+                     (uint64_t)body, error_name(sealed));
+            return sealed;
+        }
+        body = (size_t)sealed;
     } else {
         memcpy(frame + WLAN_HDR_LEN, plain, body);
     }
@@ -913,6 +979,7 @@ static void forget_keys(void)
     sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
     sta.replay = 0;
     sta.tx_pn = 0;
+    sta.renew_keys = false;
     if (sta.handshake != 0) {
         net_service_handshake_end(sta.handshake);
         sta.handshake = 0;
@@ -924,14 +991,52 @@ static void forget_keys(void)
     memset(sta.rx_pn_group, 0, sizeof sta.rx_pn_group);
 }
 
+/*
+ * Power saving while connected (K399). The decision about WHEN to doze is
+ * the device's (its firmware watches the traffic and the AP's beacons);
+ * the station only says whether it may: when connected with the keys in
+ * (never during the handshake, whose frames must not wait for a beacon),
+ * unless the setting or the boot option says no. A driver that refuses
+ * leaves the radio awake - slower to drain the battery, never wrong.
+ */
+static bool power_save_wanted(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool off = sta.ps_off_saved;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return !off && !power_save_boot_off() && sta.state == ST_CONNECTED &&
+           sta.hw != NULL && sta.device_ok && sta.hw->ops->power_save != NULL;
+}
+
+static void apply_power_save(void)
+{
+    bool want = power_save_wanted();
+    if (want == sta.ps_active)
+        return;
+    int err = sta.hw->ops->power_save(sta.hw, want);
+    if (err < 0) {
+        wifi_log(KLOG_WARN, "the adapter could not switch power saving %s (%s): it stays "
+                 "awake", want ? "on" : "off", error_name(err));
+        sta.ps_active = false;
+    } else {
+        sta.ps_active = want;
+        wifi_log(KLOG_INFO, "power saving %s", want ? "on: the radio may doze between "
+                 "beacons" : "off: the radio stays awake");
+    }
+    publish();
+}
+
 /* Leave the AP: tell it (if it knows us), undo the driver's state. */
 static void leave(uint16_t reason, bool tell_ap)
 {
     if (sta.state >= ST_AUTH && sta.hw != NULL && sta.device_ok) {
         if (tell_ap)
             send_deauth(reason);
+        if (sta.ps_active && sta.hw->ops->power_save != NULL)
+            (void)sta.hw->ops->power_save(sta.hw, false);   /* awake to leave */
         sta.hw->ops->leave(sta.hw);
     }
+    sta.ps_active = false;
     bool was_up = sta.state == ST_CONNECTED;
     sta.state = ST_IDLE;
     forget_keys();
@@ -1027,6 +1132,7 @@ static void connected(void)
              wifi_security_name(sta.ap.security),
              !sta.secure ? "" : aes_hardware() ? ", CCMP with AES-NI" : ", CCMP in software");
     set_link(true);
+    apply_power_save();
     publish();
 }
 
@@ -1091,6 +1197,35 @@ static void begin_connect(void)
     if (!sta.scanning)
         start_scan(sta.target_ssid, sta.target_ssid_len);
     publish();
+}
+
+/*
+ * The pairwise key's packet numbers are nearly used up (send_data,
+ * ccmp_next_pn): connect again, which makes new keys with a fresh count.
+ * A packet number past 2^48 - 1 would wrap the 48-bit field to a small
+ * one used long ago under the same key: CCM's key stream would repeat,
+ * which gives away the plaintext of both frames. 2^48 frames take years
+ * even at full speed, so this is rare; it must still be right.
+ *
+ * Why connect again rather than ask the access point for a new pairwise
+ * key (an EAPOL-Key request, 802.11-2020 12.7.2): an AP may ignore such a
+ * request, and the request would be one more frame netk builds and the
+ * AP must answer correctly. Leaving and joining again works with every
+ * AP, and the gap - a second or so - comes once in years. It is not a
+ * failure: no message for the person, the connection simply comes back.
+ */
+static void renew_keys(void)
+{
+    sta.renew_keys = false;
+    if (sta.state < ST_HANDSHAKE || !sta.ptk_installed)
+        return;
+    wifi_log(KLOG_INFO, "the pairwise key's packet numbers are nearly used up (%llu): "
+             "connecting to %s again for new keys", (unsigned long long)sta.tx_pn,
+             target_name());
+    leave(WLAN_REASON_DEAUTH_LEAVING, true);
+    sta.want_connected = true;
+    sta.reconnects = 0;
+    begin_connect();
 }
 
 static void scan_finished(bool aborted)
@@ -1272,6 +1407,7 @@ static void service_keys(const struct net_svc_keys *k)
         memcpy(sta.ptk.tk, k->tk, WPA_TK_LEN);
         sta.ptk_installed = true;
         sta.tx_pn = 0;
+        sta.renew_keys = false;         /* (the AP renewed them first)  */
         memset(sta.rx_pn, 0, sizeof sta.rx_pn);
     }
     if (k->what & NET_SVC_KEYS_GROUP)
@@ -1566,8 +1702,11 @@ static void handle_data(const uint8_t *f, size_t length)
             key = sta.gtk;
             last = &sta.rx_pn_group[key_id];
         }
-        uint64_t pn;
-        if (!ccmp_decrypt(key, f, header, f + header, length - header, plain, &pn)) {
+        uint64_t pn, t = timer_uptime_ns();
+        bool opened = ccmp_decrypt(key, f, header, f + header, length - header, plain,
+                                   sizeof plain, &pn);
+        sta.round_crypto_ns += timer_uptime_ns() - t;
+        if (!opened) {
             netdev_count_rx_error(&sta.dev);
             wifi_trace("rx data frame failed the CCMP check (%s key)", group ? "group" : "pairwise");
             return;
@@ -1664,6 +1803,26 @@ uint64_t wifi_test_round_max_ns(bool reset)
 uint64_t wifi_test_rx_dropped(void)
 {
     return __atomic_load_n(&sta.rx_dropped, __ATOMIC_RELAXED);
+}
+
+size_t wifi_test_rounds(struct wifi_test_round *out, size_t max, bool reset)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    size_t n = sta.round_count < max ? sta.round_count : max;
+    for (size_t i = 0; i < n; i++)
+        out[i] = sta.rounds[(sta.round_head + i) % WIFI_TEST_ROUNDS];
+    if (reset)
+        sta.round_head = sta.round_count = 0;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return n;
+}
+
+void wifi_test_set_tx_pn(uint64_t last)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.test_tx_pn = last;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    request(REQ_TEST_PN);
 }
 
 /* Scan ends and losses are flags the thread looks at after the poll. */
@@ -1857,6 +2016,17 @@ static void handle_requests(void)
     }
     spin_unlock_irqrestore(&sta.lock, flags);
 
+    if (r & REQ_POWER_SAVE && sta.hw != NULL && sta.device_ok) {
+        apply_power_save();
+        publish();                      /* the setting is in the status too */
+    }
+    if (r & REQ_TEST_PN) {
+        flags = spin_lock_irqsave(&sta.lock);
+        uint64_t pn = sta.test_tx_pn;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (sta.ptk_installed)
+            sta.tx_pn = pn;
+    }
     if (r & REQ_START)
         start_device();
     if (!sta.device_ok) {
@@ -1920,16 +2090,31 @@ static void handle_requests(void)
 /* How long the round took (K170): kept for the tests, said in the log
  * when it is long enough to matter to the card (its RX ring of 256
  * buffers lasts some 50 ms at full speed). */
-static void round_done(uint64_t start_ns, unsigned rx, unsigned tx)
+static void round_done(uint64_t start_ns, uint64_t start_cpu_ns, unsigned rx, unsigned tx)
 {
     uint64_t ns = timer_uptime_ns() - start_ns;
+    uint64_t crypto_ns = sta.round_crypto_ns;
+    sta.round_crypto_ns = 0;
+    if (rx + tx > 0) {
+        struct wifi_test_round r = {
+            .ns = ns, .cpu_ns = thread_cpu_time_ns(thread_current()) - start_cpu_ns,
+            .crypto_ns = crypto_ns, .rx = (uint16_t)rx, .tx = (uint16_t)tx,
+        };
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        sta.rounds[(sta.round_head + sta.round_count) % WIFI_TEST_ROUNDS] = r;
+        if (sta.round_count < WIFI_TEST_ROUNDS)
+            sta.round_count++;
+        else
+            sta.round_head = (sta.round_head + 1) % WIFI_TEST_ROUNDS;
+        spin_unlock_irqrestore(&sta.lock, flags);
+    }
     if (ns > __atomic_load_n(&sta.round_max_ns, __ATOMIC_RELAXED))
         __atomic_store_n(&sta.round_max_ns, ns, __ATOMIC_RELAXED);
     uint64_t now = timer_uptime_ms();
     if (ns >= (uint64_t)ROUND_SLOW_MS * 1000000 && now - sta.round_slow_logged_ms >= 10000) {
         sta.round_slow_logged_ms = now;
-        wifi_log(KLOG_WARN, "one round of the Wi-Fi thread took %lu ms (%u frames in, %u out)",
-                 ns / 1000000, rx, tx);
+        wifi_log(KLOG_WARN, "one round of the Wi-Fi thread took %lu ms (%u frames in, %u out; "
+                 "%lu ms of it CCMP)", ns / 1000000, rx, tx, crypto_ns / 1000000);
     }
 }
 
@@ -2060,6 +2245,7 @@ static int wifi_thread(void *unused)
             sta.want_connected = false;
             sta.state = ST_IDLE;
             forget_keys();          /* and the handshake, for netk */
+            sta.ps_active = false;
             sta.failed = false;
             set_link(false);
             flags = spin_lock_irqsave(&sta.lock);
@@ -2074,6 +2260,8 @@ static int wifi_thread(void *unused)
 
         handle_requests();
         handle_service();
+        if (sta.renew_keys)                 /* (netk's frames use the key too) */
+            renew_keys();
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
             /* At most FRAMES_PER_ROUND frames each way, then round again
              * at once (K170): the driver's poll - which gives the card
@@ -2082,6 +2270,7 @@ static int wifi_thread(void *unused)
              * ring of CCMP work (64 frames: 85 ms on a processor without
              * AES-NI, more than the card's 256 buffers last). */
             uint64_t round_start = timer_uptime_ns();
+            uint64_t round_cpu = thread_cpu_time_ns(thread_current());
             unsigned round_rx = 0, round_tx = 0;
             sta.hw->ops->poll(sta.hw);
             while (round_rx < FRAMES_PER_ROUND) {
@@ -2116,8 +2305,10 @@ static int wifi_thread(void *unused)
                           length - ETH_HEADER);
                 round_tx++;
             }
+            if (sta.renew_keys)
+                renew_keys();
             handle_timers(timer_uptime_ms());
-            round_done(round_start, round_rx, round_tx);
+            round_done(round_start, round_cpu, round_rx, round_tx);
             more = round_rx == FRAMES_PER_ROUND || round_tx == FRAMES_PER_ROUND;
         }
 
@@ -2460,6 +2651,29 @@ int wifi_enable(bool on)
     return 0;
 }
 
+int wifi_set_power_save(bool on)
+{
+    if (!wifi_present())
+        return -ENODEV;
+    if (on && power_save_boot_off())
+        return -EBUSY;
+    /* Kept for the next start, like the radio switch (the caller was
+     * checked: net.c, may_change_wifi). */
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool changed = sta.ps_off_saved != !on;
+    sta.ps_off_saved = !on;
+    sta.ps_chosen = true;
+    if (changed)
+        sta.saved_dirty = true;
+    sta.requests |= REQ_POWER_SAVE;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (changed)
+        sta.next_store_try = 0;
+    return 0;
+}
+
 void wifi_set_store_path(const char *path)
 {
     strlcpy(store_path, path, sizeof store_path);
@@ -2469,6 +2683,8 @@ void wifi_set_store_path(const char *path)
     sta.saved_loaded = false;
     sta.saved_dirty = false;
     sta.radio_off_saved = sta.radio_chosen = false;
+    sta.ps_off_saved = sta.ps_chosen = false;
+    sta.requests |= REQ_POWER_SAVE;
     spin_unlock_irqrestore(&sta.lock, flags);
     sta.next_store_try = 0;
 }

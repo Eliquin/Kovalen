@@ -158,8 +158,13 @@ def eapol_seeds():
 
 
 def ccmp_seeds():
+    # fuzz_ccmp.c's three choice bytes: the header length (20 + n % 14:
+    # 4 = 24, 6 = 26), the output's capacity (n * 16: 0x80 = 2048), the
+    # key id (and bit 3: a packet number at the 48-bit end); then the frame.
     frame = bytes([0x88, 0x41]) + bytes(22) + bytes([0, 0]) + bytes([1, 0, 0, 0x20, 0, 0, 0, 0]) + bytes(40)
-    return {"qos-data": b"\x02" + frame, "data": b"\x00" + frame[:24] + frame[26:]}
+    return {"qos-data": b"\x06\x80\x00" + frame,
+            "data": b"\x04\x80\x01" + frame[:24] + frame[26:],
+            "small-output": b"\x06\x01\x0b" + frame}
 
 
 def netsvc_seeds():

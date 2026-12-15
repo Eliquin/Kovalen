@@ -155,7 +155,51 @@ Then try:
 In Settings > Network, the Wi-Fi card switches the radio on and off and
 lists the saved networks with a **Forget** button each.
 
-## 6. Save the log and send it back
+## 6. Power saving and the data rate (PLAN.md K399, December 2026)
+
+Two changes that QEMU can only partly test (its simulated access point
+has no radio): checked there are the commands' layouts, their order,
+and that the station switches power saving on and off at the right
+moments; NOT checked is what the AX201's firmware does with them.
+
+**The data rate.** After connecting, the firmware's own rate scaling
+chooses the rate of data frames from the rates the access point offers
+(before, every data frame went at 12 Mbit/s). Management frames and the
+key handshake still go at a fixed low rate. In `wifi log` look for:
+
+- `iwl: the firmware chooses the data rate (rates 0x..., TLC v...)` just
+  after `iwl: associated`. If instead it says `rate scaling not set up`
+  or `rate scaling refused`, data stays at 12 Mbit/s: send the log (the
+  TLC version in it is what is needed).
+- `iwl: the firmware's rate scaling sends data at N Mb/s` lines while
+  traffic flows: close to the router N should climb to 54 (2.4 GHz
+  with a good signal: 36-54); further away it should drop.
+- **Check**: `fetch` a large file (`fetch http://speedtest.tele2.net/10MB.zip
+  /disk1/x.zip`, for example) and note the time; before this change it
+  could not beat about 1 MB/s. Then watch for `firmware error` lines
+  (there should be none) and that the connection stays.
+
+**Power saving.** Once connected (keys in), the radio may doze between
+the access point's beacons: `wifi` shows `power saving on (the radio
+dozes between beacons)`, and `wifi log` has `power saving on: the radio
+may doze between beacons`. `power` (the power report) shows Wi-Fi power
+save "on".
+
+- **Check**: connected and idle for a few minutes, `ping 192.168.x.1`
+  (your router) a few times: the first reply may take up to ~100-300 ms
+  (the card wakes at the next beacon), later ones are quick. A download
+  must run as fast as with power saving off.
+- **Compare**: `wifi powersave off`, then the same; `wifi` says `power
+  saving off`. Note the battery drain in System Monitor with each, idle
+  and connected, for ten minutes or so. `wifi powersave on` switches it
+  back (both are kept across restarts).
+- **If Wi-Fi misbehaves with power saving** (drops, `firmware error`,
+  very slow pings): `wifi powersave off`, and if it still does, boot the
+  menu entry **Kovalen (power management off)**, which now also has
+  `wifips=off` (no Wi-Fi power saving for that boot at all). Send the
+  log either way.
+
+## 7. Save the log and send it back
 
 ```
 wifi log save /disk1/wifi-log.txt
@@ -173,9 +217,12 @@ what you did and what you saw.
 - WPA3 (SAE), enterprise (802.1X) and WEP networks: listed, not joined.
 - Hidden networks are not listed in the flyout. `wifi connect NAME`
   looks for one by name (untested).
-- 802.11n/ac/ax rates: data goes at a fixed 802.11a/g rate (12 Mbit/s).
-  It works, but slowly. Encryption is done by the processor, not the card.
-- Power saving: the radio stays fully on.
+- 802.11n/ac/ax rates: data goes at 802.11a/b/g rates only (at most 54
+  Mbit/s), chosen by the firmware (section 6). Encryption is done by the
+  processor, not the card.
+- Power saving is the firmware's basic one (section 6): no U-APSD, no
+  beacon filtering (the card still passes every beacon up, about ten a
+  second), no low-power receive.
 - Interrupts (PLAN.md K111, written December 2026, not yet seen on the Legion): the
   driver asks for one message interrupt (MSI) and keeps it only if the firmware's
   ALIVE arrives through it at start-up; `wifi log` then says "iwl: interrupts by MSI"

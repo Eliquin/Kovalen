@@ -791,6 +791,12 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         if (a1 > 1)
             return -EINVAL;
         return wifi_enable(a1 == 1);
+    case NET_WIFI_POWER_SAVE:
+        if (!may_change_wifi())
+            return -EPERM;
+        if (a1 > 1)
+            return -EINVAL;
+        return wifi_set_power_save(a1 == 1);
     case NET_WIFI_LOG: {
         /* a3 = NET_WIFI_LOG_WITH_KERNEL: the kernel log follows (for a
          * bug report saved to a file by `wifi log save`). */
@@ -855,7 +861,7 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 {
     if (op >= NET_SVC_FIRST && op <= NET_SVC_LAST)
         return net_service_syscall(op, a1, a2, a3, a4);
-    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_KNOWN_SET)
+    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_POWER_SAVE)
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);
