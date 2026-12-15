@@ -87,6 +87,9 @@ int random_bytes_secure(void *out, size_t size, uint64_t timeout_ms)
     return 0;
 }
 
+/* Always seeded here (see random_bytes_secure). */
+bool random_ready(void) { return true; }
+
 /* ------------------------------------------------------------------ log -- */
 
 void klog(enum klog_level level, const char *format, ...)

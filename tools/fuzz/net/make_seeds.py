@@ -223,6 +223,12 @@ def musl_seeds():
             "dirent": s(2, b"\x01/\x10\x00\x05\x01" + b"\x00\x03abc\x01" * 5),
             "bind": s(3, b"\x10\x02\x00\x00\x50\x0a\x00\x02\x0f" + bytes(8) + b"\x00"),
             "recvfrom": s(4, b"\x10\x02\x01\x00\x01\x00\x00\x10\x00\x0a\x00\x02\x02\x00\x35"),
+            # (G7) a UDP descriptor: recvfrom with MSG_TRUNC, a cut datagram;
+            # recvmsg into three pieces.
+            "recv-datagram": s(4, b"\x10\x03\x40\x00\x01\x00\x00\x20\x00\x0a\x00\x02\x02"
+                                  b"\x00\x35\x01\x00\x02"),
+            "recvmsg-datagram": s(4, b"\x10\x04\x02\x10\x00\x08\x00\x20\x00\x01\x00\x00\x30"
+                                     b"\x00\x0a\x00\x02\x02\x00\x35\x01\x00\x04"),
             "signal": s(5, b"\x0a\x00\x00\x00\x00\x00" + bytes(200)),
             "wait": s(6, b"\x01\x00\x00\x00\x01\x00\x05"),
             "statfs": s(7, b"\x00\x01\x01\x00\x02/a\x00" + b"fat32" + bytes(100))}

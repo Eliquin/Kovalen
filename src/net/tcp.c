@@ -20,7 +20,10 @@
  *      window but elsewhere, a "challenge ACK" asks the sender to prove
  *      it (RFC 5961): a blind attacker who guesses a sequence number
  *      somewhere in the window can't kill the connection;
- *   3. SYN in a synchronized state: also a challenge ACK (RFC 5961 4);
+ *   3. SYN in a synchronized state, in the window or not: also a
+ *      challenge ACK (RFC 5961 4) - checked before step 1, as RFC 5961
+ *      4.2 says; challenge ACKs are limited per connection (see
+ *      challenge_allowed for why not system-wide);
  *   4. ACK: frees acknowledged data, measures the round trip, grows the
  *      congestion window - or counts duplicates (3 = a segment was
  *      lost: fast retransmit, NewReno fast recovery, RFC 6582); an ACK
@@ -29,6 +32,18 @@
  *      place (out-of-order queue, bounded) and are taken in when the
  *      hole fills; an immediate ACK for anything out of order;
  *   6. FIN: the stream from the other side ends.
+ *
+ * NO TIMESTAMPS (RFC 7323 3-5). The stack never offers the timestamp
+ * option, so no connection uses it (RFC 7323 3.2: only when both SYNs
+ * carry it) and PAWS does not apply: a peer's timestamp options are
+ * skipped by parse_options, as RFC 7323 3.2 asks of a host that did not
+ * agree to them. What PAWS would add is protection against an old
+ * duplicate from the previous turn of the 2^32 sequence space, which
+ * needs a connection to send 2 GiB within the time a segment can linger
+ * in the network (its MSL): from about 70 MB/s with our 30 s MSL, a
+ * gigabit link. Below that the window checks keep old duplicates out;
+ * above it the risk is a segment held in the network for tens of
+ * seconds landing in the window. Not done; written down as debt (G7).
  *
  * TIMERS (about every 10 ms, on the inet thread): retransmission (RFC
  * 6298: RTO from the smoothed RTT, doubling on every expiry; Karn: no
@@ -349,7 +364,16 @@ static struct cookie_key {
 static uint64_t cookie_sent_ms;                 /* the last one; 0: never */
 
 /* The key of `period`: NULL if it is gone or was never made (made now
- * if `make`). */
+ * if `make`).
+ *
+ * A key comes only from a READY generator (tcp_random_key; tcp_out.c,
+ * SECRETS). When it can't be had, the period gets no key, and no cookies
+ * go out (FAIL CLOSED: send_cookie drops the SYN). Not "keep the old
+ * key": readiness never goes back, so a period without a key can only
+ * come before the generator was first ready - when no older key exists
+ * either - and a key made from an unseeded generator would let anyone
+ * who can predict it forge connections past every limit above. Dropping
+ * the SYN is what a full queue does anyway: the client sends it again. */
 static const uint8_t *cookie_key(uint64_t period, bool make)
 {
     struct cookie_key *k = &cookie_keys[period & 1];
@@ -357,10 +381,20 @@ static const uint8_t *cookie_key(uint64_t period, bool make)
         return k->key;
     if (!make)
         return NULL;
-    random_bytes(k->key, sizeof k->key);
+    if (!tcp_random_key(k->key, sizeof k->key))
+        return NULL;                            /* (k unchanged: its old period stays) */
     k->period = period;
     k->set = true;
     return k->key;
+}
+
+void tcp_forget_cookie_keys(void)
+{
+    for (size_t i = 0; i < sizeof cookie_keys / sizeof cookie_keys[0]; i++) {
+        secure_zero(cookie_keys[i].key, sizeof cookie_keys[i].key);
+        cookie_keys[i].set = false;
+    }
+    cookie_sent_ms = 0;
 }
 
 static uint32_t cookie_hash(const uint8_t *key, const struct segment *seg, uint32_t irs,
@@ -386,8 +420,14 @@ static void send_cookie(struct sock *l, const struct segment *seg, uint32_t mtu)
     uint32_t index = 0;
     while (index < 7 && cookie_mss[index + 1] <= mss)
         index++;
+    const uint8_t *key = cookie_key(period, true);
+    if (key == NULL) {
+        tcp_stats.syn_dropped++;                /* fail closed: see cookie_key */
+        tcp_stats.cookies_unready++;
+        return;
+    }
     uint32_t cookie = (uint32_t)(period & 31) << 27 | index << 24 |
-                      cookie_hash(cookie_key(period, true), seg, seg->seq, period);
+                      cookie_hash(key, seg, seg->seq, period);
     tcp_send_syn_cookie(seg->destination, seg->destination_port, seg->source,
                         seg->source_port, cookie, seg->seq + 1,
                         (uint16_t)min32(l->rcvbuf_size, TCP_UNACCEPTED_BUFFER),
@@ -467,7 +507,11 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
     child->remote_address = seg->source;
     child->remote_port = seg->source_port;
     child->mtu = mtu;
-    tcp_prepare(child);
+    if (tcp_prepare(child) < 0) {               /* (no ISN key: never, past listen) */
+        tcp_stats.syn_dropped++;
+        kobject_put(&child->object);            /* not in the table: freed */
+        return true;
+    }
     /* As if its SYN had made it and our SYN-ACK had just gone out. */
     c->iss = c->snd_una = c->recover = cookie;
     c->snd_nxt = c->snd_max = c->sbuf_seq = cookie + 1;
@@ -539,7 +583,11 @@ static void listen_input(struct sock *l, const struct segment *seg)
     child->remote_address = seg->source;
     child->remote_port = seg->source_port;
     child->mtu = mtu;
-    tcp_prepare(child);
+    if (tcp_prepare(child) < 0) {               /* (no ISN key: never, past listen) */
+        tcp_stats.syn_dropped++;
+        kobject_put(&child->object);
+        return;
+    }
     c->irs = seg->seq;
     c->rcv_nxt = seg->seq + 1;
     c->peer_mss = seg->mss != 0 ? seg->mss : TCP_DEFAULT_MSS;
@@ -634,6 +682,14 @@ static void rtt_sample(struct tcp_conn *c, uint32_t r)
     c->rto = rto < TCP_RTO_MIN ? TCP_RTO_MIN : rto > TCP_RTO_MAX ? TCP_RTO_MAX : rto;
 }
 
+/* Challenge ACKs (RFC 5961 3.2, 4.2, 5.2) at most CHALLENGES_PER_SECOND
+ * a second PER CONNECTION. RFC 5961 section 7 also suggests a limit for
+ * the whole system; none is kept, on purpose: a shared counter is a side
+ * channel - an off-path attacker who fills it and counts the challenge
+ * ACKs it still gets learns whether a guessed connection exists and
+ * where its window is (CVE-2016-5696, against exactly such a global
+ * limit). Per connection, each limit only ever answers that
+ * connection's own peer. */
 static bool challenge_allowed(struct tcp_conn *c)
 {
     uint64_t now = tcp_now();
@@ -1009,6 +1065,16 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
         tcp_send_syn(s);
         return;
     }
+    /* Any other SYN on a synchronized connection, wherever its sequence
+     * number falls (RFC 5961 4.2: "irrespective of the sequence number"):
+     * a challenge ACK, and the SYN is dropped. A real peer that lost the
+     * connection answers it with a reset at exactly rcv_nxt; a blind
+     * attacker learns nothing and kills nothing. (With RST also set, the
+     * RST rules below decide.) */
+    if ((seg->flags & (TCP_SYN | TCP_RST)) == TCP_SYN) {
+        challenge_ack(s);
+        return;
+    }
     uint32_t window = SEQ_GT(c->rcv_adv, c->rcv_nxt) ? c->rcv_adv - c->rcv_nxt : 0;
     struct segment trimmed = *seg;
     if (!acceptable(c, seg, window)) {
@@ -1040,7 +1106,7 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
         return;
     }
     if (seg->flags & TCP_SYN) {
-        challenge_ack(s);                       /* RFC 5961 4.2 */
+        challenge_ack(s);                       /* RFC 5961 4.2 (RST+SYN, not exact) */
         return;
     }
     if (!(seg->flags & TCP_ACK))

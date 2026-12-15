@@ -23,6 +23,7 @@
  *                    address 0 = any of ours; port 0 = pick one. Ports
  *                    below 1024 only for root (-EACCES); -EADDRINUSE.
  *   SOCKET_LISTEN    (h, backlog)                        -> 0   (TCP)
+ *                    -EAGAIN: see TCP'S KEYS below.
  *   SOCKET_ACCEPT    (h, struct socket_address *peer)    -> new handle
  *                    peer may be NULL. Waits (receive timeout).
  *   SOCKET_CONNECT   (h, const struct socket_address *)  -> 0
@@ -30,6 +31,7 @@
  *                    timeout (non-blocking: -EINPROGRESS; then wait for
  *                    WRITABLE and ask SOCKET_OPT_ERROR). UDP: just sets
  *                    the default destination and filters what comes in.
+ *                    TCP -EAGAIN: see TCP'S KEYS below.
  *   SOCKET_SEND      (h, const void *data, size)         -> bytes taken
  *                    TCP: waits for room (send timeout), may take fewer
  *                    than size. UDP: one datagram to the connected peer.
@@ -63,6 +65,13 @@
  *                    timing jitter): until then the call waits up to a
  *                    second, then fails with -EAGAIN and writes nothing -
  *                    try again later. -EINVAL above SOCKET_RANDOM_MAX.
+ *
+ * TCP'S KEYS. TCP's sequence numbers and SYN cookies are keyed by
+ * secrets made only once the kernel's generator is seeded (as for
+ * SOCKET_RANDOM). The first TCP connect or listen after boot that finds
+ * them not made yet waits up to a second for the generator (non-blocking
+ * sockets too), then fails with -EAGAIN - try again later. On a machine
+ * with a CPU source this never happens; nothing at boot waits for it.
  *
  * TIMEOUTS are options (SOCKET_OPT_RECV_TIMEOUT, _SEND_TIMEOUT, in ms,
  * default TIMEOUT_FOREVER); in non-blocking mode nothing waits and

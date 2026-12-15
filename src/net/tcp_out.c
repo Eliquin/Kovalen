@@ -70,25 +70,114 @@ static uint32_t current_rto(const struct tcp_conn *c)
     return rto > TCP_RTO_MAX ? TCP_RTO_MAX : (uint32_t)rto;
 }
 
+/* ------------------------------------------------------------ secrets --
+ *
+ * TCP's two secrets - the ISN key below and the SYN-cookie keys (tcp.c)
+ * - are made only by a READY generator (lib/random.h: 256 bits of
+ * entropy credited). Owner's decision (G7, 15 December 2026): a connect
+ * or listen that finds the ISN key not made yet waits up to
+ * TCP_RANDOM_WAIT_MS for the generator, then fails with -EAGAIN; nothing
+ * at boot waits for it, so the boot is never held. Readiness never goes
+ * back, so this wait can only happen in the first moments after boot, on
+ * a machine with no CPU source (the Legion's RDSEED makes it ready at
+ * once). Before G7 the key came from random_bytes, which never waits: on
+ * a machine with nothing seeded, sequence numbers an attacker might
+ * predict.
+ *
+ * The tests swap the generator (tcp_set_random_for_tests) to see the
+ * refusals without an unseeded machine. */
+static int (*secure_bytes)(void *, size_t, uint64_t) = random_bytes_secure;
+static bool (*generator_ready)(void) = random_ready;
+
+static uint8_t isn_secret[32];          /* inet_lock                       */
+static bool have_isn_secret;            /* inet_lock to set; atomic to peek */
+
+/* Fills `key` from the ready generator - never from an unseeded one -
+ * without waiting (inet_lock may be held). False: not ready, nothing
+ * written. */
+bool tcp_random_key(uint8_t *key, size_t size)
+{
+    if (!generator_ready())
+        return false;
+    /* READY: random_bytes now gives what random_bytes_secure would, and
+     * returns at once (it waits only before READY). */
+    if (secure_bytes(key, size, 0) < 0)
+        return false;
+    return true;
+}
+
+int tcp_secrets_prepare(void)
+{
+    if (__atomic_load_n(&have_isn_secret, __ATOMIC_ACQUIRE))
+        return 0;
+    uint8_t key[32];
+    /* May sleep: the caller holds no lock. */
+    int err = secure_bytes(key, sizeof key, TCP_RANDOM_WAIT_MS);
+    if (err < 0) {
+        __atomic_fetch_add(&tcp_stats.random_not_ready, 1, __ATOMIC_RELAXED);
+        return -EAGAIN;
+    }
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    if (!have_isn_secret) {                     /* (another caller may have won) */
+        memcpy(isn_secret, key, sizeof key);
+        __atomic_store_n(&have_isn_secret, true, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    secure_zero(key, sizeof key);
+    return 0;
+}
+
+void tcp_set_random_for_tests(int (*secure)(void *, size_t, uint64_t), bool (*ready)(void))
+{
+    secure_bytes = secure != NULL ? secure : random_bytes_secure;
+    generator_ready = ready != NULL ? ready : random_ready;
+}
+
+void tcp_forget_secrets_for_tests(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    secure_zero(isn_secret, sizeof isn_secret);
+    __atomic_store_n(&have_isn_secret, false, __ATOMIC_RELEASE);
+    tcp_forget_cookie_keys();
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
+/* The tests: every new connection's ISN is this (tcp_set_isn_for_tests),
+ * so sequence numbers can be made to wrap around 2^32 mid-transfer. */
+static bool isn_override_set;
+static uint32_t isn_override;
+
+void tcp_set_isn_for_tests(bool on, uint32_t isn)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    isn_override_set = on;
+    isn_override = isn;
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
 /* RFC 6528: ISN = a clock ticking every 4 us + a keyed hash of the
  * connection's addresses and ports. The clock keeps successive
  * connections between the same ends apart; the secret key makes the
- * numbers unguessable from outside (no blind injection). */
-uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port)
+ * numbers unguessable from outside (no blind injection). -EAGAIN when
+ * the key isn't made (tcp_secrets_prepare never succeeded): a connection
+ * is then refused, never given a number made without it. inet_lock. */
+int tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port,
+            uint32_t *isn)
 {
-    static uint8_t secret[32];
-    static bool have_secret;
-    if (!have_secret) {
-        random_bytes(secret, sizeof secret);
-        have_secret = true;
+    if (!have_isn_secret)
+        return -EAGAIN;
+    if (isn_override_set) {                     /* the tests: sequence wrap */
+        *isn = isn_override;
+        return 0;
     }
     uint8_t tuple[12], hash[SHA256_SIZE];
     put_be32(tuple, local);
     put_be16(tuple + 4, local_port);
     put_be32(tuple + 6, remote);
     put_be16(tuple + 10, remote_port);
-    hmac_sha256(secret, sizeof secret, tuple, sizeof tuple, hash);
-    return (uint32_t)(tcp_now() * 250) + be32(hash);
+    hmac_sha256(isn_secret, sizeof isn_secret, tuple, sizeof tuple, hash);
+    *isn = (uint32_t)(tcp_now() * 250) + be32(hash);
+    return 0;
 }
 
 /* ------------------------------------------------------------ windows -- */
@@ -465,10 +554,13 @@ void tcp_init_conn(struct sock *s)
 
 /* Sequence numbers, MSS and windows for a new connection to/from
  * `s->remote_*` (both opens). */
-void tcp_prepare(struct sock *s)
+int tcp_prepare(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
-    c->iss = tcp_isn(s->local_address, s->local_port, s->remote_address, s->remote_port);
+    int err = tcp_isn(s->local_address, s->local_port, s->remote_address, s->remote_port,
+                      &c->iss);
+    if (err < 0)
+        return err;
     c->snd_una = c->snd_nxt = c->snd_max = c->iss;
     c->sbuf_seq = c->iss + 1;
     c->recover = c->iss;
@@ -479,12 +571,15 @@ void tcp_prepare(struct sock *s)
     c->rto = TCP_RTO_INITIAL;
     c->backoff = 0;
     c->ssthresh = UINT32_MAX / 2;
+    return 0;
 }
 
 int tcp_connect(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
-    tcp_prepare(s);
+    int err = tcp_prepare(s);
+    if (err < 0)
+        return err;
     c->state = SOCKET_STATE_SYN_SENT;
     tcp_stats.active_opens++;
     tcp_send_syn(s);
