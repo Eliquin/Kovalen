@@ -583,28 +583,33 @@ void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length)
     bool to_us = me != 0 && destination == me;
     bool broadcast = destination == IPV4_BROADCAST ||
                      (me != 0 && netmask != 0 && destination == (me | ~netmask));
-    /* Martians: from loopback, multicast or broadcast, or "from" us -
-     * any of our addresses, not just this adapter's: a packet that claims
-     * to come from this machine would pass the firewall as loopback. */
-    bool bad_source = (source >> 24) == 127 || (source >> 28) >= 0xE ||
+    /* Martians: from 0.0.0.0 ("nobody yet"), loopback, multicast or
+     * broadcast, or "from" us - any of our addresses, not just this
+     * adapter's: a packet that claims to come from this machine would
+     * pass the firewall as loopback. */
+    bool bad_source = source == 0 || (source >> 24) == 127 || (source >> 28) >= 0xE ||
                       source == IPV4_BROADCAST || (me != 0 && source == me) ||
                       ip_is_local(source) || ip_is_broadcast(source);
-    /* Before it has an address, an adapter takes DHCP answers sent to the
-     * address being offered (net.c checks the rest). Only the first piece
-     * of a fragmented datagram has the UDP header: a DHCP answer is never
-     * fragmented (576 bytes at most unless asked, RFC 2131 2). */
-    bool dhcp = me == 0 && ip[9] == IP_PROTO_UDP && (be16(ip + 6) & 0x3FFF) == 0 &&
-                total >= header + UDP_HEADER &&
-                be16(ip + header) == 67 && be16(ip + header + 2) == 68;
-    /* 0.0.0.0: "nobody yet". Only for that DHCP answer (the top). */
-    if (source == 0 && !dhcp) {
-        COUNT(zero_source);
-        bad_source = true;
-    }
-    if (bad_source || !(to_us || broadcast || dhcp)) {
-        COUNT(not_ours);
-        __atomic_fetch_add(&dev->rx_dropped, 1, __ATOMIC_RELAXED);
-        return;
+    if (bad_source || !(to_us || broadcast)) {
+        /* The one exception, kept off the common path (measured on QEMU:
+         * deciding it for every packet made a packet's way through here
+         * 47 % slower, net.ip/receive_to_no_protocol 255 -> 376 ns; here it
+         * costs nothing measurable): before it has an address, an
+         * adapter takes DHCP answers - sent to the address being offered,
+         * and maybe from 0.0.0.0 (the top) - and nothing else from 0.0.0.0.
+         * net.c checks the rest. Only the first piece of a fragmented
+         * datagram has the UDP header: a DHCP answer is never fragmented
+         * (576 bytes at most unless asked, RFC 2131 2). */
+        bool dhcp = me == 0 && (!bad_source || source == 0) && ip[9] == IP_PROTO_UDP &&
+                    (be16(ip + 6) & 0x3FFF) == 0 && total >= header + UDP_HEADER &&
+                    be16(ip + header) == 67 && be16(ip + header + 2) == 68;
+        if (!dhcp) {
+            if (source == 0)
+                COUNT(zero_source);
+            COUNT(not_ours);
+            __atomic_fetch_add(&dev->rx_dropped, 1, __ATOMIC_RELAXED);
+            return;
+        }
     }
     if (broadcast && ip[9] == IP_PROTO_TCP)
         return;                                 /* TCP is one to one */
