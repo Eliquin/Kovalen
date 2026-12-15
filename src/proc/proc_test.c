@@ -18,8 +18,10 @@
 #include "drivers/timer.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
+#include "mm/kheap_track.h"
 #include "mm/leakcheck.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "abi/exceptions.h"
 #include "drivers/screen.h"
@@ -539,19 +541,42 @@ KTEST(finished_processes_give_back_all_their_memory)
 {
     /* Measured the way fuzz_test does (mm/leakcheck.h): a fixed sleep
      * after the warm-up let a dying thread's pages land in the "before"
-     * now and then, so the check failed with one page too many free. */
+     * now and then, so the check failed with one page too many free.
+     * The block cache is left out (leakcheck.h, 9.: K375): the programs'
+     * crash reports go to the kernel log, which the log keeper writes to
+     * the system disk, and a sync then may leave a block cached. */
     struct mem_snapshot idle, before, after;
     mem_snapshot_now(&idle);
     workload();                       /* warm up the kernel heap's caches */
+    /* Record who allocates (kheap_track.h), to name the callers of any
+     * block left over. Its table is made before the "before" count. */
+    int tracking = kheap_track_start(8192);
     KCHECK(mem_settle(idle.threads, 10000, &before));
+    kheap_track_reset();
 
     for (int i = 0; i < 3; i++)
         workload();
 
-    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    uint64_t heap_before = mem_heap_apart_from_disk_cache(&before);
+    uint64_t heap_after = mem_heap_apart_from_disk_cache(&after);
+    if (tracking == 0) {
+        if (heap_after != heap_before) {
+            kprintf("heap objects: %lu before, %lu after (disk cache blocks %lu, %lu); "
+                    "pages %lu, %lu\n",
+                    (unsigned long)before.heap_allocations,
+                    (unsigned long)after.heap_allocations,
+                    (unsigned long)before.disk_cache_blocks,
+                    (unsigned long)after.disk_cache_blocks,
+                    (unsigned long)before.comparable_pages,
+                    (unsigned long)after.comparable_pages);
+            kheap_track_report(16);
+        }
+        kheap_track_stop();
+    }
+    KCHECK_EQ(heap_after, heap_before);
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(after.empty_kernel_tables, 0);
     struct process_info info[4];
     KCHECK_EQ(process_snapshot(info, 4), STAYING);    /* no leftover processes */

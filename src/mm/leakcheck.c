@@ -6,6 +6,7 @@
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/page_cache.h"
+#include "block/block.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 
@@ -48,16 +49,22 @@ void mem_snapshot_now(struct mem_snapshot *out)
      * counts, and again if it moved, so a page is not left out of one
      * count and kept in another. (A page half made or half freed at that
      * moment can still be; mem_settle_like measures again.) */
+    /* The block cache's count the same way (leakcheck.h, 9.). */
     struct pmm_stats pages;
     struct kheap_stats heap;
+    struct block_cache_stats blocks, blocks_again;
     uint64_t cached;
     for (int attempt = 0;; attempt++) {
         cached = page_cache_pages();
+        block_cache_stats(&blocks);
         pmm_get_stats(&pages);
         kheap_get_stats(&heap);
-        if (page_cache_pages() == cached || attempt == 9)
+        block_cache_stats(&blocks_again);
+        if ((page_cache_pages() == cached && blocks_again.blocks == blocks.blocks) ||
+            attempt == 9)
             break;
     }
+    out->disk_cache_blocks = blocks.blocks;
     out->free_pages = pages.free_pages;
     out->cache_pages = cached;
     vmm_kva_table_census(&out->kernel_tables, &out->empty_kernel_tables);
@@ -76,16 +83,40 @@ bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out)
     return settled;
 }
 
-bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
-                     struct mem_snapshot *out)
+/* Do `a` and `b` agree, in the counts mem_settle_like compares? With
+ * `apart_from_disk_cache`, the block cache's blocks are left out of both
+ * (leakcheck.h, 9.). */
+static bool alike(const struct mem_snapshot *a, const struct mem_snapshot *b,
+                  bool apart_from_disk_cache)
+{
+    if (!apart_from_disk_cache)
+        return a->comparable_pages == b->comparable_pages &&
+               a->heap_allocations == b->heap_allocations;
+    return mem_pages_apart_from_disk_cache(a) == mem_pages_apart_from_disk_cache(b) &&
+           mem_heap_apart_from_disk_cache(a) == mem_heap_apart_from_disk_cache(b);
+}
+
+static bool settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
+                        struct mem_snapshot *out, bool apart_from_disk_cache)
 {
     uint64_t deadline = timer_deadline_ms(timeout_ms);
     bool settled = mem_settle(before->threads, timeout_ms, out);
     while (settled && timer_ticks() < deadline &&
-           (out->comparable_pages != before->comparable_pages ||
-            out->heap_allocations != before->heap_allocations)) {
+           !alike(out, before, apart_from_disk_cache)) {
         thread_sleep_ms(20);
         mem_snapshot_now(out);
     }
     return settled;
+}
+
+bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
+                     struct mem_snapshot *out)
+{
+    return settle_like(before, timeout_ms, out, false);
+}
+
+bool mem_settle_like_apart_from_disk_cache(const struct mem_snapshot *before,
+                                           uint64_t timeout_ms, struct mem_snapshot *out)
+{
+    return settle_like(before, timeout_ms, out, true);
 }
