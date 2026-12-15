@@ -808,6 +808,9 @@ test: test-battery
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk
+# ... and of what the network, sound, input and console drivers read
+# (G6); adds fuzz-check-drivers to `make test` and fuzz-drivers to `make fuzz`.
+include tools/fuzz/drivers/fuzz.mk
 # ... and of Kondensar's zip, tar, gzip and inflate readers; adds
 # fuzz-archive-quick to `make test`.
 include tools/fuzz/archive/fuzz.mk
