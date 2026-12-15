@@ -1783,7 +1783,45 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   Fuzzers: ptable 1.5M runs, crypt 150k runs, 0 crashes. Measured: block
   and block_crypt the same within noise (no regression); the 128-entry
   GPT scan unchanged (~1.3-1.6 ms). Found by the benchmarks, for G5's
-  second round: K376-K379. Next: `src/fs`.
+  second round: K376-K379.
+  G5 part 2, `src/fs` (outside review agreed with the owner, 14-15
+  December 2026; merged into wip/g5-block). Benchmarks first: suites
+  `fs` (create, rename, unlink, write+fsync, stat, 64 MiB sequential
+  write and cold read, a 256 MiB model load; ramfs, FAT32, exFAT, ext4
+  on RAM disks) and `folders` (10,000 and 100,000 entries); A/A noise up
+  to 23%, so `--floor 24`. ext4 journal (P1): replay goes up to the first
+  damaged committed transaction and replays each transaction whole or
+  not at all (passes SCAN, REVOKE, VERIFY, REPLAY); a damaged journal is
+  kept as found and the volume mounts read-only with "journal
+  transaction N is damaged (block B): replayed up to N-1"; the revoke
+  table is capped at 2^18 blocks; async-commit journals without
+  checksums are not replayed; fsck reports a pending journal. VFS (P1):
+  a truncating open empties the file under the page cache's lock (as
+  vfs_truncate does), so no sync can write a mapping's old pages back
+  after it (K20 kept through VFS_OPEN_EMPTYING); vfs_seek refuses sizes
+  and positions beyond INT64_MAX; vfs_read_whole's contract for a file
+  that changes while read is written down; vfs_save_atomic checks its
+  arguments; a mount point is checked and recorded under its file
+  system's lock, so it can't be removed, renamed or mounted twice, even
+  through a bind. K372 resolved (below). Confined lookups:
+  vfs_open_beneath/vfs_stat_beneath (RESOLVE_BENEATH and NO_XDEV
+  semantics, kernel-internal; the base for G8's folder handles and
+  docs/AI.md 6.2). ramfs: limits on pages, inodes and names per folder
+  (-ENOSPC). NTFS (read-only): strict fixups, no zero-length or
+  overlapping runs, compression units at most 64 KiB, reparse points
+  never followed. A power-cut harness (src/fs/powercut_test.c) cuts
+  every write of create, replace, rename, grow, delete, mkdir and save
+  on FAT32, exFAT and ext4, dropped or failing, then checks or repairs
+  the volume and the files. It found that on FAT32 and exFAT a grown
+  size could reach the disk before its data, and that FAT32's delete
+  could free clusters before its entry was gone: sizes are now written
+  after a data sync and a delete has a barrier (one sync per close of a
+  grown file: FAT create+4K+close +57%, exFAT +14%). fat_check finds FAT
+  copies that differ and repairs them; exFAT names with unpaired
+  surrogates can be opened and deleted. Fuzzers: NTFS 1.24M runs, ext4
+  255k, FAT 375k, exFAT 411k, 0 crashes. Also found by the combined run:
+  the secure screen was never collected after it ended (a zombie per
+  Ctrl+Alt+Del or lock screen); fixed. New debt: K382-K387.
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
@@ -2113,7 +2151,7 @@ confirming.
 | K369 | `tools/fuzz/net/fuzz.mk` declares `.SECONDARY:` with a list of its objects; GNU make then treats only those as secondary, not every file as the GNUmakefile's bare `.SECONDARY:` asks, so every build deletes intermediate files (build/user/bin/*, build/user/programs/*.o: the "rm build/user/bin/beep ..." line at the end of a build) and relinks them the next time. **Fixed (debt pass after G4):** a bare `.SECONDARY:`; a second `make` rebuilds nothing | G3 (boot), seen while building | fixed |
 | K370 | `watchdog_notices_a_hard_lockup_and_finds_where` failed once in a full run (4 CPUs, QEMU, December 2026; the rerun and later runs passed): the NMI found the locked-up CPU in `post_and_wait` (waiting for a TLB shootdown) instead of the test's own loop. The test makes a CPU spin with interrupts off; a shootdown asked of it meanwhile is waited for by another CPU, which the hard-lockup NMI may then catch. Make the test tell the two apart, or keep shootdowns off the spinning CPU. **Fixed (debt pass after G4):** the spin with interrupts off did not answer other CPUs' TLB shootdowns: a real hang, and a third CPU waiting on the page-table lock could panic. The spin now answers them by polling (`smp_service_requests`). The test checks its own CPU's report, retries up to 3 times, and lifts the 10-a-minute log limit while it runs (repeats had matched an old event). Forced shootdown 6/6, 30 repeats passed | G3 full run | fixed |
 | K371 | A boot or a kernel that hangs with interrupts off, or the watchdog thread itself stuck, is caught by nothing: boot stages are acted on (G3: contained device stages, a release's answer to a hung stage) only from the watchdog thread, which needs the scheduler and the timer. The chipset's TCO hardware watchdog (Intel PCH, the Legion's Comet Lake PCH-H) resets the machine when not fed: armed early in the boot with a long period, fed by the watchdog thread, the reset recorded so the next boot says why (and a boot option to keep it off). Agreed with the owner as option 3A of the boot watchdog | G3 (kernel.c), agreed | G6 (watchdog); needs the Legion |
-| K372 | A shared file mapping whose write-back fails keeps its changed pages in the file's cache, retried by every sync, and the next MEMORY_SYNC or file sync reports -EIO (G4) - but when the file's last user is gone the cache is destroyed and pages that still can't be written are logged as lost. Keep such a cache (bounded, oldest first; refused unmount says so) until the disk takes them, and report at close too | G4 (abi review: unmap failure semantics) | G5 (page cache, file systems) |
+| K372 | A shared file mapping whose write-back fails keeps its changed pages in the file's cache, retried by every sync, and the next MEMORY_SYNC or file sync reports -EIO (G4) - but when the file's last user is gone the cache is destroyed and pages that still can't be written are logged as lost. Keep such a cache (bounded, oldest first; refused unmount says so) until the disk takes them, and report at close too | G4 (abi review: unmap failure semantics) | **Resolved in G5:** page_cache_put keeps such a cache on a kept list (32 MiB system-wide, oldest dropped first, loudly), retried by every sync, -EIO from file sync and MEMORY_SYNC, its volume stays mounted (unmount -EBUSY, logged); dropped with file, KiB and reason only past the budget, at unplug or at power-off. KTESTs in src/fs/vfs_test.c |
 | K373 | A process's mappings are a linear list (up to 8192): every page fault, overlap check and free-range search walks it (`process_memory.c`). A program that maps a lot (musl's malloc) pays O(n) per fault. A sorted array or a tree, measured first (proc.syscall map_touch_unmap, a many-mappings benchmark). **Fixed (debt pass after G4):** regions are also in an AVL tree keyed by start, links inside each region (no allocation, can't fail), with the largest free gap per subtree (`proc/region_tree.c`). Faults, overlap checks and the free-range search are O(log n); range operations start at the first region they touch; a whole-mapping unmap looks only inside its original range. `fault_advise_1000_maps` 72.8k -> 12.8k ns, `map_touch_unmap_1000_maps` 64.2k -> 20.2k ns. A region now takes a 256-byte slab slot (at most 2 MiB a process). Also fixed: unmapping whole regions no longer fails with -ENOMEM at the region cap | G4 review | fixed |
 | K374 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed once in 20 (4 CPUs, QEMU): 3 heap blocks more live after the test than before - something in the background allocated meanwhile (the test compares whole-kernel counts). See the G4 line for the A/B against the kernel before G4. **Cause found (debt pass after G4):** background AML, mostly "acpi thermal" (its 2 s poll, up to +3 live blocks), running across the stress window; also "acpi power", "firewall", "disk flusher". Both readings are now taken at rest (two readings agree before; up to 2 s to return after); leak checks unchanged. Why it began with G4 is not proven (85 runs without a failure) | G4 test runs | fixed |
 | K375 | `finished_processes_give_back_all_their_memory` failed once (1 CPU, QEMU, 14 December 2026, the combined test after the debt merges: K355, K356, K373, K363): 3 heap blocks more live after the workload than before (1244 vs 1241), still so after the 10 s settle (mem_settle_like), so not a moment's allocation. Not reproduced: the test alone 15/15, its group (memory, maptest, musl, futex, thread, mutex, proc, signal) 3 times over 372/372, the same set on 4 CPUs 406/406. Same +3 as K374 but persistent: suspect a kernel structure grown once by an earlier test or a block a per-CPU heap cache (K356) holds outside the live count. Catch it with a caller ring (as K374) on the next failure | debt pass, December 2026 | open |
@@ -2123,6 +2161,12 @@ confirming.
 | K379 | Two syncs at once lose clustering: the 5 s flusher and another block_sync meet at the single staging buffer and one writes block by block (a crypt write pass went from 128 to 1216 commands; 18-75 commands/MiB between boots) | G5 benchmarks | G5 round 2 |
 | K380 | System Monitor's battery power graph scales from its lowest to its highest sample: a steady 25.4-25.8 W fills the whole height, and samples at the minimum are drawn at zero height (look like no data). Floor a little below the minimum and a minimum span (e.g. 2 W) | Legion, 15 December 2026 (release ISO 11c8e3a) | small, System Monitor |
 | K381 | On battery the Legion draws ~25.6 W with 6 apps and a video open (backlight 100%); Windows idles at ~10-15 W. Likely the discrete NVIDIA GPU left powered (no runtime power-off) and package C-states not reached; measure per part (backlight, dGPU, CPU idle residency) | Legion, 15 December 2026 | G6 (drivers, power) |
+| K382 | FAT32 sequential write is ~5x slower than exFAT (54 vs 278 MiB/s, 64 MiB in 64 KiB calls, QEMU RAM disk, fs bench) | G5 fs benchmarks | G5 round 2 or later |
+| K383 | Creating and looking up names on FAT and exFAT gets linearly slower as the folder grows (a create in a 10,000-entry exFAT folder takes 12 ms, a stat 4.1 ms): every lookup reads the whole folder. A per-folder name index (hash) kept while the folder is open | G5 fs benchmarks | later |
+| K384 | ext4 stat costs ~17x ramfs even in a small folder (252 vs 14 us) | G5 fs benchmarks | later |
+| K385 | FAT32 delete writes a barrier between removing the entry and freeing its clusters; deferring the frees to the next sync would remove the barrier's cost | G5 power-cut harness | later |
+| K386 | exFAT fsck refuses to repair a volume with an entry set it doesn't understand (wrong SecondaryCount, missing name entry) and writes nothing; Windows chkdsk deletes such a set. Owner to decide | G5 FAT/exFAT pass | owner |
+| K387 | `rgroup_cpu_cap_holds_the_group_to_its_share` allows 30% +-2 points; under host load (QEMU, agents building) it measured 32.3% once | G5 combined run | G6 or a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
