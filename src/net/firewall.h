@@ -216,6 +216,12 @@ void firewall_test_clock_start(void);
 void firewall_test_clock_advance(uint64_t ms);
 void firewall_test_clock_stop(void);
 void firewall_test_network(const struct net_fw_network *n);
+/* Tests: the kernel's own threads (no process) count as the app `app`
+ * for firewall_outgoing (NULL: as system programs again) - so a kernel
+ * test can drive sock_connect, sock_sendto and NET_PING as an app would.
+ * An app's real identity is the one its process carries (apps_test.c
+ * runs an installed app). */
+void firewall_test_app(const char *app);
 
 /*
  * firewall.conf as text, and back (firewall_conf.c; exposed for the tests

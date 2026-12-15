@@ -22,8 +22,8 @@
  *  firewall_outgoing_rules_per_app
  *      an app without rules, with a list, a list for Home only on a
  *      Public network, strict, a block over the list; system programs
- *      unchanged; through sock_connect and sock_sendto when the test's
- *      own process can carry an app's name
+ *      unchanged; through sock_connect, sock_sendto and NET_PING as the
+ *      app (an installed app's real process: security/apps_test.c)
  *  firewall_timed_rules_end_on_the_test_clock
  *      allow and block rules for 30 minutes end at their time, counted,
  *      audited, never saved
@@ -384,16 +384,21 @@ KTEST_WITH_NETK(firewall_knows_the_real_network_by_its_gateway)
 
 /* ---------------------------------------------------------- outgoing -- */
 
-/* The test's own process, made to carry an app's name (restored by the
- * caller), or NULL when it has none to carry it. */
-static struct process *as_app(const char *app, char *saved)
+/* Make the test count as the app `app`: its process carries the name,
+ * or - a kernel thread has none - the firewall's test hook does. NULL:
+ * back to what it was. */
+static char saved_app[33];
+static void as_app(const char *app)
 {
     struct process *p = process_current();
-    if (p == NULL)
-        return NULL;
-    strlcpy(saved, p->net_app, sizeof p->net_app);
-    strlcpy(p->net_app, app, sizeof p->net_app);
-    return p;
+    if (p == NULL) {
+        firewall_test_app(app);
+    } else if (app != NULL) {
+        strlcpy(saved_app, p->net_app, sizeof saved_app);
+        strlcpy(p->net_app, app, sizeof p->net_app);
+    } else {
+        strlcpy(p->net_app, saved_app, sizeof p->net_app);
+    }
 }
 
 KTEST(firewall_outgoing_rules_per_app)
@@ -435,48 +440,43 @@ KTEST(firewall_outgoing_rules_per_app)
     KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "other"));   /* fwtest's only */
 
     /* Through the socket calls, as a program of the app would. */
-    char saved[33];
-    struct process *p = as_app("fwtest", saved);
-    if (p == NULL) {
-        kprintf("(the socket part skipped: the test thread has no process) ");
-    } else {
-        struct net_fw_report before, after;
-        firewall_get_report(&before);
-        uint64_t seq = security_events_last();
-        struct sock *s;
-        int err = sock_create(SOCKET_DATAGRAM, &s);
-        int refused_connect = -1, loop_connect = -1;
-        long refused_send = -1, refused_ping = 0;
-        int64_t loop = -1;
-        if (err == 0) {
-            refused_connect = sock_connect(s, other_net, 9);
-            refused_send = sock_sendto(s, "x", 1, mail, 53);
-            loop = add("allow out udp 9 to 127.0.0.1 app fwtest");
-            loop_connect = sock_connect(s, INET_LOOPBACK, 9);
-            sock_close(s);
-            struct net_ping_result pr;
-            refused_ping = net_ping(other_net, 0, &pr);
-        }
-        strlcpy(p->net_app, saved, sizeof p->net_app);
-        firewall_get_report(&after);
-        struct security_event *events = kcalloc(16, sizeof *events);
-        size_t n = events != NULL ? security_events_copy(events, 16, seq) : 0;
-        bool recorded = false;
-        for (size_t i = 0; i < n; i++)
-            recorded |= events[i].kind == SECURITY_EVENT_FIREWALL_REFUSED &&
-                        strstr(events[i].detail, "app fwtest") != NULL;
-        kfree(events);
-        KCHECK_EQ(err, 0);
-        KCHECK_EQ(refused_connect, -EACCES);
-        KCHECK_EQ(refused_send, -EACCES);
-        KCHECK(loop > 0);
-        KCHECK_EQ(loop_connect, 0);
-        KCHECK_EQ(refused_ping, -EACCES);
-        KCHECK(after.app_refused >= before.app_refused + 3);
-        KCHECK(recorded);
-        if (loop > 0)
-            KCHECK_EQ(firewall_rule_remove((uint32_t)loop), 0);
+    as_app("fwtest");
+    struct net_fw_report before, after;
+    firewall_get_report(&before);
+    uint64_t seq = security_events_last();
+    struct sock *s;
+    int err = sock_create(SOCKET_DATAGRAM, &s);
+    int refused_connect = -1, loop_connect = -1;
+    long refused_send = -1, refused_ping = 0;
+    int64_t loop = -1;
+    if (err == 0) {
+        refused_connect = sock_connect(s, other_net, 9);
+        refused_send = sock_sendto(s, "x", 1, mail, 53);
+        loop = add("allow out udp 9 to 127.0.0.1 app fwtest");
+        loop_connect = sock_connect(s, INET_LOOPBACK, 9);
+        sock_close(s);
+        struct net_ping_result pr;
+        refused_ping = net_ping(other_net, 0, &pr);
     }
+    as_app(NULL);
+    firewall_get_report(&after);
+    struct security_event *events = kcalloc(16, sizeof *events);
+    size_t n = events != NULL ? security_events_copy(events, 16, seq) : 0;
+    bool recorded = false;
+    for (size_t i = 0; i < n; i++)
+        recorded |= events[i].kind == SECURITY_EVENT_FIREWALL_REFUSED &&
+                    strstr(events[i].detail, "app fwtest") != NULL;
+    kfree(events);
+    KCHECK_EQ(err, 0);
+    KCHECK_EQ(refused_connect, -EACCES);
+    KCHECK_EQ(refused_send, -EACCES);
+    KCHECK(loop > 0);
+    KCHECK_EQ(loop_connect, 0);
+    KCHECK_EQ(refused_ping, -EACCES);
+    KCHECK(after.app_refused >= before.app_refused + 3);
+    KCHECK(recorded);
+    if (loop > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)loop), 0);
     KCHECK_EQ(firewall_rule_remove((uint32_t)block), 0);
     KCHECK_EQ(firewall_rule_remove((uint32_t)home_only), 0);
     KCHECK_EQ(firewall_rule_remove((uint32_t)list), 0);
@@ -763,12 +763,7 @@ KTEST(firewall_changes_and_refusals_are_audited)
     /* An app's refusals: at most FIREWALL_AUDIT_BURST records a window,
      * the rest counted - a program that asks in a loop can't flood the
      * security log. */
-    char saved[33];
-    struct process *p = as_app("fwflood", saved);
-    if (p == NULL) {
-        kprintf("(the refusal part skipped: the test thread has no process) ");
-        return;
-    }
+    as_app("fwflood");
     int64_t list = add("allow out tcp 1 to 10.9.9.9 app fwflood");
     KCHECK(list > 0);
     firewall_test_clock_start();
@@ -779,7 +774,7 @@ KTEST(firewall_changes_and_refusals_are_audited)
         refused += firewall_outgoing(FIREWALL_TCP, Y, 80, true) == -EACCES;
     firewall_test_clock_advance(FIREWALL_AUDIT_MS + 1);
     int again = firewall_outgoing(FIREWALL_TCP, Y, 80, true);
-    strlcpy(p->net_app, saved, sizeof p->net_app);
+    as_app(NULL);
     firewall_test_clock_stop();
     KCHECK_EQ(refused, 40);
     KCHECK_EQ(again, -EACCES);

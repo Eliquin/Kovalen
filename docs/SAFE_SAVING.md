@@ -165,7 +165,7 @@ Every program that saves a file now goes through this path:
 | The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
-| The firewall's rules (`net/firewall.c`) | `vfs_save_atomic` (0600) |
+| The firewall's rules (`net/firewall_conf.c`) | `vfs_save_atomic` (0600) |
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
 
@@ -192,8 +192,15 @@ old file or the whole new one.
   first save; after each cut the volume's own checker repairs it and
   `firewall_store_read` - the loader, leftovers cleaned up - must give
   the old rules or the new ones exactly. A damaged file keeps only its
-  valid rules with the firewall on and pings off (firewall.c FAILING
-  SAFE).
+  valid rules with the firewall on and pings off (firewall_conf.c FAILING
+  SAFE). Since G7b the file is version 2 (rules of every kind - allow and
+  block, in and out, for an app, per profile - and the Home networks);
+  the saved rules in these tests are of every kind, a G7 file is read
+  and saved again as version 2, and a damaged file that may have lost a
+  rule (a damaged entry or key, a wrong count of rules, a file cut before
+  its shape shows) also turns "strict" on, so that no app is let out by
+  the loss of its outgoing rules. A damaged block rule can't be given
+  back: the record says the file was damaged (`NET_FW_FORCED`).
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

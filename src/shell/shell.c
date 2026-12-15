@@ -652,7 +652,8 @@ static const struct command commands[] = {
       "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'", NULL },
     { "firewall", cmd_firewall, CAT_NETWORK,  0,
       "the firewall's rules and what it dropped: 'firewall', 'firewall drops'",
-      "; 'firewall allow tcp 80', 'firewall on|off', 'firewall ping on|off'" },
+      "; 'firewall allow tcp 80', 'firewall block both with ADDRESS', "
+      "'firewall explain tcp ADDRESS:PORT', 'firewall network home', 'firewall on|off'" },
     /* CAT_DEVICES */
     { "hw",       cmd_hw,       CAT_DEVICES,  0,
       "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw disks' (health), "

@@ -561,7 +561,18 @@ laptop.
   blocks the port they listen on. The rules are kept in
   `/home/root/Settings/firewall.conf`. Every table someone on the
   network could fill has a limit (PLAN.md, "The network against
-  threat 1")
+  threat 1"). Since G7b: network **profiles** - a network root marks
+  with `firewall network home` is Home (known by its gateway's MAC and
+  its Wi-Fi name); every other one is Public: nothing in, no pings.
+  Rules that **block** (`firewall block both with 10.0.0.5`), rules for
+  **one app** and for what it may **reach** (`firewall allow out tcp
+  443 to 1.2.3.0/24 app mail`: an app with outgoing rules gets only
+  those; `firewall strict on`: every app needs one), rules **for a
+  while** (`... for 30m`), each with a hit counter and its last use
+  (`firewall rules`). `firewall explain tcp 10.0.0.7:22` says which rule
+  decides and why; `firewall report` gives the whole record as lines a
+  script or an agent can read (SYS_NET's NET_FW_REPORT, versioned).
+  Every change, profile change and refusal is in the security log
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -976,7 +987,7 @@ Read the files in the order the computer runs them:
 | 151 | `src/sched/sched.c` (run queues), `src/proc/thread_test.c` | **Priorities without starvation:** stride scheduling across four levels; measuring the shares in a test |
 | 152 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
 | 153 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
-| 154 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c`, `src/net/firewall_test.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back failing safe (a damaged file can close ports, never open them), proved with a power cut at every write of a save; silent drops; root-only changes checked before a pointer is touched |
+| 154 | `src/net/firewall.h`, `firewall.c`, `firewall_conf.c`, `src/abi/net.h` (THE FIREWALL, THE RULE MODEL), `user/programs/firewall.c`, `src/net/firewall_test.c`, `firewall_rules_test.c`, `firewall_bench.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back failing safe (a damaged file can close ports, never open them), proved with a power cut at every write of a save; silent drops; root-only changes checked before a pointer is touched. G7b: a rule model where block wins over allow, rules tied to the hash-checked app identity (and, later, an agent's), Home and Public profiles known by the gateway's MAC, outgoing lists per app checked once per connection, timed rules ended on the net thread's deadline, an index that keeps 256 rules as cheap as 16, `explain` and a versioned record for people and agents, and audit records summed up where packets drive them |
 | 155 | `src/net/udp.c`, `tcp.c` (SYN cookies, per-address shares, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit, buffers grown at accept) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, SYN cookies instead of refusing everyone when the queue is full, and nothing big kept for a stranger until a program accepts it |
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 | 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |

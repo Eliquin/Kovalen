@@ -306,6 +306,7 @@ KTEST(firewall_rule_text_reads_back_what_it_writes)
         { "allow in udp 5000-5010 profile all for 90s", "allow in udp 5000-5010 profile all for 90s" },
         { "allow in tcp 1-65535 for 2h", "allow in tcp profile home for 2h" },
         { "block in tcp 22 for 7d", "block in tcp 22 profile all for 7d" },
+        { "allow in any from 192.168.1.5 profile all", "allow in any from 192.168.1.5 profile all" },
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
@@ -334,6 +335,8 @@ KTEST(firewall_rule_text_reads_back_what_it_writes)
         "allow in tcp 80 for 8d", "allow in tcp 80 for 5", "allow in tcp 80 for 5w",
         "allow in tcp 80 profile home app x",                 /* order */
         "allow in tcp 80 extra", "block both with 1.2.3.4 1.2.3.5",
+        "allow in from 1.2.3.4",                              /* no protocol */
+        "block in any with 1.2.3.4",                          /* `with` is for both */
     };
     bool refused = true;
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {

@@ -110,6 +110,8 @@ static uint32_t blocked_count;          /* fw.blocked entries                */
 static uint32_t out_count;              /* fw.out entries                    */
 static bool strict_on;                  /* fw.strict                         */
 static int64_t test_offset;             /* the tests' clock, minus uptime    */
+/* The tests' app for the kernel's own threads (firewall_test_app). */
+static char test_app[NET_FW_SUBJECT_MAX];
 
 /* Everything below: fw_lock. */
 static struct {
@@ -619,7 +621,8 @@ int firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port, boo
     if (!rules && !strict)
         return 0;
     struct process *p = process_current();
-    const char *app = p != NULL && p->net_app[0] != '\0' ? p->net_app : NULL;
+    const char *app = p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
+                    : test_app[0] != '\0' ? test_app : NULL;
     if (!rules && app == NULL)
         return 0;
     uint64_t now = firewall_now();
@@ -971,6 +974,8 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
         result = -ENOSPC;
     if (result == 0) {
         r.id = fw.next_id++;
+        if (fw.next_id == 0)
+            fw.next_id = 1;                     /* (after 4 billion adds) */
         fw.rules[fw.count] = (struct fw_rule){ .r = r };
         fw.count++;
         rebuild_locked();
@@ -1135,10 +1140,13 @@ static uint32_t status_flags_locked(void)
 void firewall_get_status(struct net_fw_status *out)
 {
     memset(out, 0, sizeof *out);
+    uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    /* (G7's structure: the flags it knows, and all rules counted.) */
+    /* (G7's structure: the flags it knows, and every rule counted - those
+     * a timed rule's end already took away are not.) */
     out->flags = status_flags_locked();
-    out->rules = (uint32_t)fw.count;
+    for (size_t i = 0; i < fw.count; i++)
+        out->rules += !ended(&fw.rules[i], now);
     out->generation = fw.generation;
     out->dropped_tcp = fw.dropped_tcp;
     out->dropped_udp = fw.dropped_udp;
@@ -1524,7 +1532,10 @@ static uint64_t end_rules(uint64_t now)
     do {
         n_gone = 0;
         uint64_t flags = spin_lock_irqsave(&fw_lock);
-        for (size_t i = 0; i < fw.count && n_gone < sizeof gone / sizeof gone[0];) {
+        /* (Nothing due: no walk - this runs at every tick of the net
+         * thread.) */
+        for (size_t i = 0; fw.next_end <= now && i < fw.count &&
+                           n_gone < sizeof gone / sizeof gone[0];) {
             if (ended(&fw.rules[i], now)) {
                 gone[n_gone++] = fw.rules[i].r;
                 remove_at_locked(i);
@@ -1607,6 +1618,11 @@ uint64_t firewall_tick(uint64_t now_ms)
 
 /* The tests' clock: uptime plus an offset that only advancing moves; the
  * offset goes back to 0 at stop (a test's rules are gone by then). */
+void firewall_test_app(const char *app)
+{
+    strlcpy(test_app, app != NULL ? app : "", sizeof test_app);
+}
+
 void firewall_test_clock_start(void)
 {
     __atomic_store_n(&test_offset, 0, __ATOMIC_RELEASE);
@@ -1684,6 +1700,8 @@ static int store_load(void)
             }
             struct net_fw_rule2 r = file->conf.rules[i];
             r.id = fw.next_id++;
+            if (fw.next_id == 0)
+                fw.next_id = 1;
             r.created_ms = now;
             fw.rules[fw.count++] = (struct fw_rule){ .r = r };
         }

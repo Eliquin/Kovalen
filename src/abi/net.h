@@ -878,14 +878,16 @@ _Static_assert(sizeof(struct net_fw_explain) == 376, "struct net_fw_explain is A
  *   block both with 10.0.0.5                  nothing to or from 10.0.0.5
  *   allow in tcp 8080 app httpd for 30m       for half an hour
  *
- * Defaults: `in` for allow, `both` for block; any protocol; every port;
+ * An allow rule names its protocol (`any` included), so that a word lost
+ * or mistyped can't make one allow everything. Defaults: `in` for allow,
+ * `both` for block; for a block rule, any protocol; every port;
  * any peer; any program; `profile home` for "allow in" (an unknown
  * network gets nothing in), `profile all` otherwise. The peer's word
  * goes with the direction: `from` (in), `to` (out), `with` (both).
  * "allow out" needs an app (a program's outgoing traffic is allowed
  * unless something limits it). net_fw_rule2_format writes the canonical
- * form (every word but the defaults of protocol and ports), which parses
- * back to the same rule.
+ * form (every word but a block rule's "any" and every port's range),
+ * which parses back to the same rule.
  */
 static inline bool net_fw_app_name_ok(const char *name)
 {
@@ -1067,8 +1069,8 @@ static inline bool net_fw_rule2_parse(const char *text, struct net_fw_rule2 *out
     } else if (net_fw_take_word(&p, "udp")) {
         r.protocol = NET_FW_PROTO_UDP;
         ports = true;
-    } else {
-        (void)net_fw_take_word(&p, "any");
+    } else if (!net_fw_take_word(&p, "any") && r.action == NET_FW_ALLOW) {
+        return false;           /* an allow rule says what it allows */
     }
     if (ports) {
         uint32_t first = 1, last = 65535;
@@ -1162,6 +1164,8 @@ static inline void net_fw_rule2_format(const struct net_fw_rule2 *r, char *out, 
                 p = net_fw_put_number(p, end, r->port_last);
             }
         }
+    } else if (r->action == NET_FW_ALLOW) {
+        p = net_fw_put_text(p, end, " any");
     }
     if (r->prefix > 0) {
         p = net_fw_put_text(p, end, r->direction == NET_FW_IN ? " from " :
