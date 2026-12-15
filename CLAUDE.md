@@ -192,10 +192,14 @@ In short:
   once, the owner waived the second run): G1 (mm), G2 (sched, sync),
   resource groups, G3 (boot, kernel.c with contained stages and the hang
   answer, arch), G4 (abi, proc; new random generator), and a debt pass
-  (K355, K356, K359, K360, K363, K369, K370, K373, K374). Open from it:
-  K375 (a one-off +3 heap blocks, not reproduced). Next: G5 (`src/block`,
-  `src/fs`) when the owner sends its review. The K355/K356 speed-ups
-  still need measuring on the Legion.
+  (K355, K356, K359, K360, K363, K369, K370, K373, K374). G5 (`src/block`
+  and `src/fs`, two rounds; K372, K375-K379 fixed) is on `Development`
+  too: full `make test` on a37b946/376625e: 1056/1056, IOMMU 436/436,
+  one-CPU 156/156, every end-to-end test (the hw-fault script was updated
+  for G5's kept writes and rerun with the parts after it); run once, the
+  owner waived the second run. Open from G5: K382-K388. Next: G6
+  (`src/drivers`) when the owner sends its review. The K355/K356 and G5
+  speed-ups still need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 
