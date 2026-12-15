@@ -309,10 +309,14 @@ void netdev_thread_stats(uint64_t *laps, uint64_t *stack_ticks)
  *     plugged in interrupts) - it finds a lost interrupt or a hung
  *     transmitter (netdev_tx_hung) within a second or two; and every
  *     NETDEV_POLL_NO_IRQ_MS for one without a handler, or whose
- *     interrupts are SUSPECT: a look found frames that no interrupt
- *     announced. That lasts SUSPECT_MS after the last such frame, so a
- *     machine with broken interrupt routing still gets its packets in
- *     good time once traffic flows, and an idle one stops polling.
+ *     interrupts are SUSPECT: a timed look (the thread woke at its
+ *     deadline, not by a kick) found frames, and no interrupt had come
+ *     since the lap before. Only timed looks judge: a lap a kick started
+ *     often finds frames whose interrupt the card is still holding back
+ *     (interrupt moderation: the e1000's ITR), which says nothing. It
+ *     lasts SUSPECT_MS after the last such frame, so a machine with
+ *     broken interrupt routing still gets its packets in good time once
+ *     traffic flows, and an idle one stops polling.
  * An adapter whose interrupts were never seen is not suspect just for
  * that: QEMU's e1000 (INTx, not proven) and an unplugged card have
  * nothing to interrupt about. Until it says something it gets the safety
@@ -324,9 +328,10 @@ struct poll_state {
     uint64_t suspect_until;             /* uptime ms; 0 = not suspect        */
 };
 
-/* After polling `dev`: when must it be polled next, at the latest? */
+/* After polling `dev`: when must it be polled next, at the latest?
+ * `timed`: this lap began because the thread's deadline came. */
 static uint64_t adapter_deadline(struct netdev *dev, struct poll_state *st, uint64_t now,
-                                 uint64_t irq_before, uint64_t rx_before)
+                                 uint64_t irq_before, uint64_t rx_before, bool timed)
 {
     if (dev->event_driven)
         return UINT64_MAX;
@@ -334,11 +339,12 @@ static uint64_t adapter_deadline(struct netdev *dev, struct poll_state *st, uint
         return now + NETDEV_POLL_NO_IRQ_MS;
     uint64_t irq_now = __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED);
     uint64_t rx_now = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
-    /* Frames this lap, and not one interrupt since the lap before: they
-     * came unannounced. (A frame and its interrupt racing the lap can
-     * make a working card look suspect for SUSPECT_MS: a few hundred
-     * extra looks, never a lost frame.) */
-    if (rx_now != rx_before && irq_now == st->interrupts && irq_before == st->interrupts)
+    /* A timed look found frames, and not one interrupt since the lap
+     * before: they came unannounced. (A frame arriving just before the
+     * look, its interrupt still held back, makes a working card suspect
+     * for SUSPECT_MS: some extra looks, never a lost frame.) */
+    if (timed && rx_now != rx_before && irq_now == st->interrupts &&
+        irq_before == st->interrupts)
         st->suspect_until = now + SUSPECT_MS;
     st->interrupts = irq_now;
     st->rx_packets = rx_now;
@@ -353,6 +359,7 @@ static int net_thread(void *unused)
     (void)unused;
     static struct poll_state state[NET_ADAPTERS_MAX];
     uint64_t seen_generation = 0;
+    bool timed = false;                 /* this lap: the deadline woke it */
     for (;;) {
         __atomic_fetch_add(&thread_laps, 1, __ATOMIC_RELAXED);
         uint64_t wake = UINT64_MAX;
@@ -363,7 +370,7 @@ static int net_thread(void *unused)
             uint64_t rx_before = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
             dev->ops->poll(dev);
             uint64_t due = adapter_deadline(dev, &state[i], timer_uptime_ms(), irq_before,
-                                            rx_before);
+                                            rx_before, timed);
             if (due < wake)
                 wake = due;
         }
@@ -389,11 +396,16 @@ static int net_thread(void *unused)
         flags = spin_lock_irqsave(&kick_lock);
         if (stack_due < wake)
             wake = stack_due;
+        timed = false;
         if (!kicked) {
             now = timer_uptime_ms();
             if (wake > now)
-                wait_queue_wait(&kick_queue, &kick_lock,
-                                wake == UINT64_MAX ? WAIT_FOREVER : timer_deadline_ms(wake - now));
+                timed = wait_queue_wait(&kick_queue, &kick_lock,
+                                        wake == UINT64_MAX ? WAIT_FOREVER
+                                                           : timer_deadline_ms(wake - now))
+                        == -ETIMEDOUT && !kicked;
+            else
+                timed = true;
         }
         kicked = false;
         spin_unlock_irqrestore(&kick_lock, flags);

@@ -180,8 +180,9 @@ confirmed by measuring on the Legion:
   with its link up and one every 5 s without, and the stack's timers (a
   DHCP lease's end, ARP's questions, a fragment's 30 s) set the deadline
   themselves. The `inet` thread (TCP's timers) no longer wakes once a
-  second with no timer running. On QEMU's e1000 (benchmark `net.power`):
-  91 -> 1 a second idle, 76 -> 1 with an idle TCP connection.
+  second with no timer running. On QEMU's e1000 (benchmark `net.power`,
+  medians of 5 boots): 90 -> 1 a second idle, 55 -> 1 with an idle TCP
+  connection, 10 -> 1 with a DHCP lease; `inet` 1 -> 0.
   **On the Legion, `power report` should show the `net` thread at about
   0-1 wake-ups a second while idle** (0.2 from the Realtek's safety look
   with no cable; none from Wi-Fi), plus one per burst of received frames
