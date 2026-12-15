@@ -59,6 +59,17 @@ done"). In practice:
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
 
+## The standard for all work: a home for people and AI
+
+Kovalen is meant as a partnership between people and AI (the name comes
+from the covalent bond). The owner made docs/AI.md section 3.1 the
+standard for every change, not only AI work: honest machine-readable
+state, clear refusals that say which rule decided, stable documented
+contracts, narrow explicit permissions, undo and recovery, and the person
+always able to see, limit, pause and stop what an agent does. When a
+folder is reviewed (G1-G12) or a feature is planned, include what it
+needs for this, and say so in the plan.
+
 ## What to read, and the knowledge this project needs
 
 In the repo, in this order: `README.md` (reading order of the code),

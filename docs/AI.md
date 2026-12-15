@@ -78,6 +78,19 @@ The design should accommodate:
 
 **P12** Secure failure If an AI process crashes, hangs, loses network access, produces invalid output or exceeds a resource limit, the OS must remain stable and the user must retain control.
 
+### 3.1 The working standard: a home for both (owner, 15 December 2026)
+
+Kovalen is named after the covalent bond: two partners share, neither owns the other, and the bond can be seen and broken. The owner set this as the standard for ALL future work, not only the AI layer. Every interface, service and app is built so that it serves a person and an AI agent equally well:
+
+- **Honest, machine-readable state.** What runs, what is connected, what changed and why can be read by a program in a versioned record, not only by a person on a screen (the G7 network status record is the model).
+- **Clear refusals.** An error says which rule and which right refused it, so an agent can explain it to the person instead of guessing (`firewall explain` is the model).
+- **Stable, documented contracts.** Interfaces are frozen and checked; behaviour is written down next to the code.
+- **Narrow, explicit permissions.** Every right is granted for a purpose and can be seen and taken back; identity is checked by the kernel, not claimed.
+- **Undo and recovery.** Saves survive power cuts, services restart, the network can be switched off: mistakes, a person's or an agent's, cost little.
+- **The person keeps a real view and a real hand.** Whatever an agent does can be seen, limited, paused, stopped and undone without its cooperation. Trust is built in small, checked steps, both ways; this does not weaken as agents grow more capable - it matters more.
+
+A design that is good for the agent at the person's expense, or the reverse, is wrong. This is built in from the start because retrofitting it into a system not designed for it is far harder.
+
 ## 4. Architectural overview
 
 The proposed architecture has several logical layers. These are conceptual boundaries, not a final implementation design.
