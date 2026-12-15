@@ -46,6 +46,7 @@
 #define SCSI_READ_CAPACITY_16   0x9E
 
 #define SENSE_NOT_READY         0x2
+#define SENSE_ILLEGAL_REQUEST   0x5
 #define SENSE_UNIT_ATTENTION    0x6
 #define ASC_NO_MEDIUM           0x3A
 
@@ -56,6 +57,8 @@ struct msc_disk {
     const struct msc_transport *t;
     uint32_t block_size;
     uint64_t blocks;
+    bool     no_cache_sync;             /* the bridge refused SYNCHRONIZE
+                                           CACHE as unknown (msc_flush)  */
 };
 
 static void put_be32(uint8_t *p, uint32_t v)
@@ -75,6 +78,39 @@ static int run(const struct msc_transport *t, const uint8_t *cdb, uint8_t length
     return t->command(t->context, cdb, length, in, data, size, actual ? actual : &ignored);
 }
 
+/*
+ * The sense data of REQUEST SENSE, in either of its two formats (SPC-4,
+ * 4.5): "fixed" (response code 0x70 current, 0x71 deferred; the key in
+ * byte 2, the additional sense code in byte 12) or "descriptor" (0x72,
+ * 0x73; the key in byte 1, the code in byte 2). Most USB bridges answer
+ * in the fixed format, which is what we ask for (DESC = 0), but a device
+ * may use the descriptor format anyway - and then byte 2 of the reply is
+ * NOT its sense key. `got` is how many bytes the device really sent:
+ * fields it did not send are not read. Returns the key (0-15) and sets
+ * *asc, or -1 for a reply that is too short or of an unknown format.
+ */
+int msc_parse_sense(const uint8_t *sense, uint32_t got, uint8_t *asc)
+{
+    if (got < 1)
+        return -1;
+    switch (sense[0] & 0x7F) {
+    case 0x70:
+    case 0x71:
+        if (got < 13)
+            return -1;
+        *asc = sense[12];
+        return sense[2] & 0xF;
+    case 0x72:
+    case 0x73:
+        if (got < 3)
+            return -1;
+        *asc = sense[2];
+        return sense[1] & 0xF;
+    default:
+        return -1;
+    }
+}
+
 /* Why did the last command fail? Returns the sense key (0-15) and sets
  * *asc ("additional sense code"), or -1. */
 static int request_sense(const struct msc_transport *t, uint8_t *asc)
@@ -83,10 +119,11 @@ static int request_sense(const struct msc_transport *t, uint8_t *asc)
     uint8_t sense[18];
     memset(sense, 0, sizeof sense);
     uint32_t got;
-    if (run(t, cdb, 6, true, sense, sizeof sense, &got) != 0 || got < 14)
+    if (run(t, cdb, 6, true, sense, sizeof sense, &got) != 0)
         return -1;
-    *asc = sense[12];
-    return sense[2] & 0xF;
+    if (got > sizeof sense)
+        got = sizeof sense;             /* the transport's claim, bounded */
+    return msc_parse_sense(sense, got, asc);
 }
 
 /* A command that may fail once because the disk was just reset or had a
@@ -172,36 +209,96 @@ static int msc_write(struct block_device *dev, uint64_t lba, size_t count, const
     return transfer(dev, lba, count, (void *)buffer, true);
 }
 
+/*
+ * Empty the drive's write cache (SYNCHRONIZE CACHE (10)): what block_sync
+ * relies on to say "it is on the disk". So it counts as done only when
+ * the drive says so (G6): a transport that broke, an unplugged disk, or a
+ * drive that answers CHECK CONDITION for any other reason (NOT READY, a
+ * MEDIUM ERROR while writing its cache back) is -EIO - the block layer
+ * then keeps the disk "unflushed" and tries again, and a save that waited
+ * for this hears that it failed. The one exception: many USB bridges do
+ * not implement the command at all and answer ILLEGAL REQUEST ("invalid
+ * command operation code"). Such a bridge has nothing we could ask to
+ * flush - it writes through, or keeps its cache to itself - so that is
+ * not an error; it is remembered, and the command is not sent again. A
+ * UNIT ATTENTION (the drive was reset, or its medium changed) means the
+ * command was not run: it is sent again, up to three times in all, as is
+ * one that met a transport reset.
+ */
+static int flush_disk(struct msc_disk *d)
+{
+    const struct msc_transport *t = d->t;
+    if (d->no_cache_sync)
+        return 0;
+    uint8_t cdb[10] = { SCSI_SYNCHRONIZE_CACHE };
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (*t->gone)
+            return -EIO;
+        int result = run(t, cdb, 10, false, NULL, 0, NULL);
+        if (result == 0)
+            return 0;
+        if (result == -ENODEV)
+            return -EIO;
+        if (result < 0)
+            continue;                   /* the transport was reset: again */
+        uint8_t asc = 0;
+        int key = request_sense(t, &asc);   /* also clears the condition */
+        if (key == SENSE_ILLEGAL_REQUEST) {
+            d->no_cache_sync = true;
+            klog_detail("%s: the drive has no SYNCHRONIZE CACHE; its writes are not "
+                        "flushed by command", d->dev.name);
+            return 0;
+        }
+        if (key == SENSE_UNIT_ATTENTION)
+            continue;
+        klog_warn("%s: the drive could not empty its write cache (%s %d/%02x)",
+                  d->dev.name, key < 0 ? "no sense data," : "sense", key, asc);
+        return -EIO;
+    }
+    klog_warn("%s: the drive did not empty its write cache (three tries)", d->dev.name);
+    return -EIO;
+}
+
 static int msc_flush(struct block_device *dev)
 {
-    struct msc_disk *d = dev->driver_data;
-    uint8_t cdb[10] = { SCSI_SYNCHRONIZE_CACHE };
-    /* Many USB bridges don't know the command: that's not an error - but
-     * the disk keeps the failure's details until asked; ask, to clear. */
-    int result = run(d->t, cdb, 10, false, NULL, 0, NULL);
-    if (result == 1) {
-        uint8_t asc;
-        request_sense(d->t, &asc);
-    }
-    return result == -ENODEV ? -EIO : 0;
+    return flush_disk(dev->driver_data);
 }
 
 /* The power is about to go: empty the drive's cache, then STOP it (a
  * hard disk parks its heads instead of an emergency retract; flash
- * drives finish their housekeeping). Neither writes the media. */
+ * drives finish their housekeeping). Neither writes the media. The
+ * drive is stopped even when the flush failed (its own cache is then its
+ * last chance), and the first failure is what is returned. */
 static int msc_shutdown(struct block_device *dev)
 {
     struct msc_disk *d = dev->driver_data;
     if (*d->t->gone)
         return -ENODEV;
-    msc_flush(dev);
+    int flushed = flush_disk(d);
     uint8_t cdb[6] = { SCSI_START_STOP_UNIT, 0, 0, 0, 0, 0 };  /* START = 0 */
     int result = run(d->t, cdb, 6, false, NULL, 0, NULL);
     if (result == 1) {
         uint8_t asc;
         request_sense(d->t, &asc);
     }
+    if (flushed < 0)
+        return flushed;
     return result == 0 ? 0 : -EIO;
+}
+
+int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync)
+{
+    struct msc_disk *d = kzalloc(sizeof *d);
+    if (d == NULL)
+        return -ENOMEM;
+    d->t = t;
+    d->no_cache_sync = *no_cache_sync;
+    strlcpy(d->dev.name, "usbtest", sizeof d->dev.name);
+    d->dev.driver_data = d;
+    int result = msc_flush(&d->dev);
+    *no_cache_sync = d->no_cache_sync;
+    kfree(d);
+    return result;
 }
 
 static const struct block_ops msc_ops = {

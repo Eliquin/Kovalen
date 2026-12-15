@@ -30,6 +30,43 @@
  * the driver polls as before: spinning, then a 1 ms sleep per look. A
  * command takes from tens of microseconds to a few milliseconds.
  *
+ * WHEN THE SSD DOES NOT ANSWER (G6)
+ * Every command has a fixed time limit: 30 s for reads, writes and
+ * flushes, 60 s for admin commands (the same limits other systems use; an
+ * SSD busy with its own garbage collection can take seconds, never tens).
+ * Before G6 the limit was the controller's CAP.TO, up to 127.5 s - which
+ * is the time the controller may take to become READY, not to answer a
+ * command - with the disk's lock held all along. While waiting, the
+ * driver also reads the status register (CSTS) at every sleep: all ones
+ * means the SSD is gone from the bus (unplugged, or its link died), and
+ * CSTS.CFS means the controller itself failed. Either ends the wait at
+ * once instead of after the limit.
+ *   - Gone: the disk is "dead" - every later command fails with -EIO.
+ *   - A command that never answered, or a failed controller: the
+ *     controller is RESET (controller_reset): CC.EN off, wait until it is
+ *     not ready, then set up again exactly as at boot - new admin and I/O
+ *     queues, a new bounce buffer and PRP list - and the command is tried
+ *     once more. The old queues and buffers are KEPT, never reused (as K19
+ *     and K67 do for USB and SATA): a controller that missed its time
+ *     limit may still finish the old command later, writing into what was
+ *     its memory. Each reset keeps 37 pages (148 KiB). More than three
+ *     resets within a minute, or sixteen in all, and the disk is dead
+ *     instead: an SSD that keeps failing is not used any more.
+ * Before G6 a single time-out made the disk dead until the next boot.
+ *
+ * POWER (G6, K381): if the controller supports Autonomous Power State
+ * Transitions (Identify: APSTA), the driver gives it a table built from
+ * its own power states (nvme_apst_table): after a while idle it drops by
+ * itself to its deepest non-operational state whose entry and exit
+ * latency together stay under 100 ms. That is where a laptop SSD saves
+ * most of its power; without it, it stays in its highest state. The boot
+ * option "nvme.apst=off" leaves APST as the firmware set it.
+ *
+ * WHAT THE SSD SAYS IS HOSTILE: Identify (controller and namespace) and
+ * the SMART page are read by pure functions (nvme_identify.c) that check
+ * every field against the buffer and the driver's limits, and are fuzzed
+ * on the host (tools/fuzz/storage/fuzz_nvme.c).
+ *
  * SAFETY: NVMe disks are READ-ONLY unless the boot command line says
  * "nvme=rw". The SSD of a laptop holds its real operating system: Kovalen
  * should look, not touch.
@@ -57,6 +94,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "drivers/power/power_activity.h"
+#include "lib/panic.h"
 
 /* Controller registers. */
 #define REG_CAP     0x00
@@ -72,7 +110,8 @@
 #define CC_ENABLE   (1u << 0)
 #define CC_QUEUE_ENTRY_SIZES (6u << 16 | 4u << 20)  /* 64-byte commands, 16-byte answers */
 #define CSTS_READY  (1u << 0)
-#define CSTS_FATAL  (1u << 1)
+#define CSTS_FATAL  (1u << 1)                       /* CFS: controller fatal status */
+#define CSTS_GONE   0xFFFFFFFFu                     /* all ones: not on the bus     */
 /* Shutdown notification (NVMe 1.4, 3.6.2): CC.SHN = 01b "normal", then
  * CSTS.SHST reads 10b once the controller has finished. */
 #define CC_SHN_MASK      (3u << 14)
@@ -86,13 +125,37 @@
 #define ADMIN_CREATE_CQ   0x05
 #define ADMIN_GET_LOG     0x02              /* read-only: SMART, error log */
 #define ADMIN_IDENTIFY    0x06
+#define ADMIN_SET_FEATURES 0x09
+#define FEATURE_APST      0x0C
 #define IO_FLUSH          0x00
 #define IO_WRITE          0x01
 #define IO_READ           0x02
 
 #define QUEUE_ENTRIES     64
-#define BOUNCE_PAGES      32                /* 128 KiB per command at most */
-#define BOUNCE_BYTES      (BOUNCE_PAGES * PAGE_SIZE)
+#define BOUNCE_BYTES      NVME_MAX_TRANSFER /* 128 KiB per command at most */
+#define BOUNCE_PAGES      (BOUNCE_BYTES / PAGE_SIZE)
+
+/* Time limits (see WHEN THE SSD DOES NOT ANSWER). */
+#define IO_TIMEOUT_MS     30000
+#define ADMIN_TIMEOUT_MS  60000
+#define READY_TIMEOUT_MIN_MS 1000           /* CAP.TO, at least this        */
+#define RESETS_PER_WINDOW 3
+#define RESET_WINDOW_MS   60000
+#define RESETS_MAX        16                /* in all, then dead            */
+/* What each reset keeps: admin and I/O queues (4 pages), the bounce
+ * buffer, the PRP list - six allocations. */
+#define KEPT_PER_RESET    6
+#define KEPT_MAX          (KEPT_PER_RESET * RESETS_MAX)
+#define APST_MAX_LATENCY_US 100000
+
+/* submit()'s answers besides an NVMe status (>= 0). */
+#define SUBMIT_TIMEOUT    (-1)              /* no answer within the limit   */
+#define SUBMIT_FAILED     (-2)              /* CSTS.CFS: the controller failed */
+#define SUBMIT_GONE       (-3)              /* CSTS all ones: not on the bus */
+
+/* An I/O helper's answer: the controller was reset, the command was not
+ * done - do the whole transfer again (its data is in a new bounce buffer). */
+#define AGAIN             1
 
 struct command {
     uint8_t  opcode, flags;
@@ -124,14 +187,23 @@ struct queue {
     struct semaphore done;                  /* its interrupt came         */
 };
 
+struct kept {
+    void  *virt;
+    size_t bytes;
+};
+
 struct nvme {
-    const struct pci_device *pci;
+    const struct pci_device *pci;           /* NULL: pretend hardware (tests) */
+    char     label[24];                     /* "NVMe 02:00.0", for the log  */
     volatile uint8_t *regs;
     uint64_t regs_size;
-    uint32_t timeout_ms;
+    uint32_t ready_timeout_ms;              /* CAP.TO: becoming (not) ready */
+    uint32_t io_timeout_ms, admin_timeout_ms;
     struct queue admin, io;
-    struct mutex lock;                      /* one command at a time */
-    bool     dead;                          /* a command never answered */
+    /* One command at a time. Taken by every block operation, by
+     * nvme_describe (a health query) and for good by nvme_shutdown. */
+    struct mutex lock;
+    bool     dead;                          /* no more commands (see top)  */
     uint8_t    *bounce;                     /* BOUNCE_BYTES, physically contiguous */
     phys_addr_t bounce_phys;
     uint64_t   *prp_list;                   /* one page */
@@ -139,11 +211,24 @@ struct nvme {
     uint32_t block_shift;                   /* 9 (512) or 12 (4096) */
     uint32_t max_blocks;                    /* per command */
     struct pci_msi msi;                     /* interrupts (pci_msi.h)     */
+    bool     interrupts;                    /* messages on (else polled, every
+                                               vector masked by INTMS)    */
     unsigned io_vector;                     /* the I/O queue's: 0 or 1    */
     unsigned io_cq_vectors;                 /* vectors when its completion
                                                queue was made with one; 0:
                                                made without interrupts    */
+    uint32_t io_cq_flags;                   /* CREATE CQ's CDW11, kept for a
+                                               reset to make it the same  */
     uint64_t commands, sleeps;              /* for the tests' figures     */
+    /* Resets (see WHEN THE SSD DOES NOT ANSWER). */
+    uint32_t resets;                        /* in all                     */
+    uint32_t resets_in_window;
+    uint64_t window_start_ms;
+    struct kept kept[KEPT_MAX];             /* memory a reset kept        */
+    uint32_t kept_count;
+    /* Autonomous power state transitions, as set (nvme_apst_table). */
+    bool     apst_on;
+    uint64_t apst[NVME_APST_ENTRIES];
     struct block_device device;
     /* What Identify said, kept for the System Monitor (nvme_describe). */
     char     serial[21];
@@ -191,10 +276,10 @@ static inline void wr64(struct nvme *n, uint32_t offset, uint64_t value)
 
 static bool wait_ready(struct nvme *n, bool ready)
 {
-    uint64_t deadline = timer_deadline_ms(n->timeout_ms);
+    uint64_t deadline = timer_deadline_ms(n->ready_timeout_ms);
     for (;;) {
         uint32_t csts = rd32(n, REG_CSTS);
-        if (csts == 0xFFFFFFFFu)
+        if (csts == CSTS_GONE)
             return false;                   /* the device is gone */
         if (((csts & CSTS_READY) != 0) == ready)
             return true;
@@ -204,28 +289,48 @@ static bool wait_ready(struct nvme *n, bool ready)
     }
 }
 
-static bool queue_init(struct nvme *n, struct queue *q, uint16_t id)
+/* Give a queue new memory (both halves: a page each) and start it empty.
+ * (sq_phys and cq_phys are the addresses the CONTROLLER uses: mm/dma.h.)
+ * Its semaphore and `irq` are set up once, in setup: an interrupt handler
+ * may name the queue at any moment. */
+static bool queue_memory(struct nvme *n, struct queue *q, uint16_t id)
 {
-    /* (sq_phys and cq_phys are the addresses the CONTROLLER uses: mm/dma.h.) */
     q->sq = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &q->sq_phys);
     q->cq = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &q->cq_phys);
-    if (q->sq == NULL || q->cq == NULL)
+    if (q->sq == NULL || q->cq == NULL) {
+        dma_free_coherent((void *)q->sq, PAGE_SIZE);
+        dma_free_coherent((void *)q->cq, PAGE_SIZE);
+        q->sq = NULL;
+        q->cq = NULL;
         return false;
+    }
     q->tail = q->head = 0;
     q->phase = 1;
     q->id = id;
-    q->irq = false;
-    semaphore_init(&q->done, 0, "nvme queue");
     uint32_t stride = 4u << ((rd64(n, REG_CAP) >> 32) & 0xF);
     q->sq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id) * stride);
     q->cq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id + 1) * stride);
     return true;
 }
 
+/* Has the controller failed or left the bus? SUBMIT_GONE, SUBMIT_FAILED
+ * or 0. */
+static int controller_trouble(struct nvme *n)
+{
+    uint32_t csts = rd32(n, REG_CSTS);
+    if (csts == CSTS_GONE)
+        return SUBMIT_GONE;
+    if (csts & CSTS_FATAL)
+        return SUBMIT_FAILED;
+    return 0;
+}
+
 /* Submit one command and wait for its answer. Returns the status (0 =
- * success), or -1 if no answer came in time. Lock held (or setup). */
+ * success), or SUBMIT_TIMEOUT / SUBMIT_FAILED / SUBMIT_GONE. Lock held
+ * (or setup). */
 static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *result)
 {
+    uint32_t limit_ms = q == &n->admin ? n->admin_timeout_ms : n->io_timeout_ms;
     c->id = ++q->next_command;
     volatile struct command *slot = &q->sq[q->tail];
     memcpy((void *)slot, c, sizeof *c);
@@ -238,7 +343,7 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
     *q->sq_doorbell = q->tail;
     n->commands++;
 
-    uint64_t deadline = timer_deadline_ms(n->timeout_ms);
+    uint64_t deadline = timer_deadline_ms(limit_ms);
     uint32_t spins = 0;
     for (;;) {
         volatile struct completion *e = &q->cq[q->head];
@@ -255,16 +360,17 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
             *q->cq_doorbell = q->head;
             if (id == c->id)
                 return status >> 1;
-            /* A stale answer (after a timeout): skip it - but within the
+            /* A stale answer (a command of before a reset cannot answer
+             * here: its queue was replaced): skip it - but within the
              * same time limit, or a device that keeps posting answers to
              * other commands would hold us here for ever. */
             if (timer_ticks() >= deadline)
-                return -1;
+                return SUBMIT_TIMEOUT;
             continue;
         }
         uint64_t now = timer_ticks();
         if (now >= deadline)
-            return -1;
+            return SUBMIT_TIMEOUT;
         if (q->irq) {
             /* A short spin for the quick ones, then sleep until the
              * interrupt (10 ms at most: a lost one only costs time). */
@@ -272,17 +378,24 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
                 cpu_relax();
                 continue;
             }
-            n->sleeps++;
-            uint64_t wait = deadline - now < 10 ? deadline - now : 10;
-            (void)semaphore_down_timeout(&q->done, wait);
+        } else if (++spins < 50000) {
+            /* Most commands finish within microseconds, a big read in a
+             * few hundred: spin first (a sleep costs a whole millisecond). */
+            cpu_relax();
             continue;
         }
-        /* Most commands finish within microseconds, a big read in a few
-         * hundred: spin first (a sleep costs a whole millisecond). */
-        if (++spins < 50000) {
-            cpu_relax();
+        /* About to sleep: is the controller still there and well? A
+         * failed one never answers; waiting out the limit would only hold
+         * the lock. (Once per sleep: a register read is a round trip over
+         * PCIe, too slow for every spin.) */
+        int trouble = controller_trouble(n);
+        if (trouble < 0)
+            return trouble;
+        n->sleeps++;
+        if (q->irq) {
+            uint64_t wait = deadline - now < 10 ? deadline - now : 10;
+            (void)semaphore_down_timeout(&q->done, wait);
         } else {
-            n->sleeps++;
             thread_sleep_ms(1);
         }
     }
@@ -317,8 +430,8 @@ static bool prove_admin(void *context)
         wr32(n, REG_INTMC, 0xFFFFFFFFu);
     int status = admin_identify(n, 1, 0);
     /* No answer at all: the Identify may still finish later, into the
-     * bounce buffer the next command uses - as every other timeout, the
-     * disk is not used (audit 2). */
+     * bounce buffer the next command uses - during setup the disk is
+     * simply not used (audit 2). */
     if (status < 0)
         n->dead = true;
     return status == 0;
@@ -329,11 +442,8 @@ static bool prove_admin(void *context)
  * exists, the I/O queue may. Lock held or setup. True: interrupts on. */
 static bool interrupts_setup(struct nvme *n)
 {
-    char name[24];
-    ksnprintf(name, sizeof name, "NVMe %02x:%02x.%u", n->pci->bus, n->pci->slot,
-              n->pci->function);
     struct pci_msi_request r = {
-        .name = name, .vectors = 2, .min_vectors = 1,
+        .name = n->label, .vectors = 2, .min_vectors = 1,
         .allow_msix = true, .allow_msi = true,
         .handlers = { queue_interrupt, queue_interrupt },
         .contexts = { &n->admin, &n->io },
@@ -353,13 +463,15 @@ static bool interrupts_setup(struct nvme *n)
     int err = pci_msi_enable(&n->msi, n->pci, &r, &why);
     if (err < 0) {
         wr32(n, REG_INTMS, 0xFFFFFFFFu);
+        n->interrupts = false;
         if (err == -ENODEV)
-            klog_detail("%s: polled (%s)", name, why);
+            klog_detail("%s: polled (%s)", n->label, why);
         else
-            klog_warn("%s: no interrupts (%s); polled as before", name, why);
+            klog_warn("%s: no interrupts (%s); polled as before", n->label, why);
         return false;
     }
     n->admin.irq = true;
+    n->interrupts = true;
     return true;
 }
 
@@ -367,6 +479,7 @@ static bool interrupts_setup(struct nvme *n)
 static void set_data(struct nvme *n, struct command *c, size_t bytes)
 {
     size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    KASSERT(pages <= BOUNCE_PAGES);
     c->prp1 = n->bounce_phys;
     if (pages <= 1)
         c->prp2 = 0;
@@ -390,9 +503,166 @@ static int admin_identify(struct nvme *n, uint32_t cns, uint32_t nsid)
     return submit(n, &n->admin, &c, NULL);
 }
 
-/* Read or write whole device blocks through the bounce buffer. */
+/* ---- starting the controller, and starting it again ------------------- */
+
+/*
+ * CC.EN off, wait until it is not ready; new admin queues (in n->admin),
+ * CC.EN on, wait until ready and not failed; then a new bounce buffer, PRP
+ * list and I/O queue memory. Whatever these pointed to before is the
+ * caller's (setup: nothing; a reset: kept). Lock held or setup.
+ */
+static bool controller_enable(struct nvme *n)
+{
+    wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
+    if (!wait_ready(n, false))
+        return false;
+    if (!queue_memory(n, &n->admin, 0))
+        return false;
+    wr32(n, REG_AQA, (QUEUE_ENTRIES - 1) << 16 | (QUEUE_ENTRIES - 1));
+    wr64(n, REG_ASQ, n->admin.sq_phys);
+    wr64(n, REG_ACQ, n->admin.cq_phys);
+    wr32(n, REG_CC, CC_QUEUE_ENTRY_SIZES | CC_ENABLE);
+    if (!wait_ready(n, true) || (rd32(n, REG_CSTS) & CSTS_FATAL)) {
+        klog_warn("%s: the controller didn't start", n->label);
+        return false;
+    }
+    n->bounce = dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
+    n->prp_list = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->prp_list_phys);
+    if (n->bounce == NULL || n->prp_list == NULL)
+        return false;
+    return queue_memory(n, &n->io, 1);
+}
+
+/* The I/O queue pair: completion queue first, then submission. */
+static bool create_io_queues(struct nvme *n)
+{
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_CREATE_CQ;
+    c.prp1 = n->io.cq_phys;
+    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
+    c.cdw11 = n->io_cq_flags;
+    if (submit(n, &n->admin, &c, NULL) != 0)
+        return false;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_CREATE_SQ;
+    c.prp1 = n->io.sq_phys;
+    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
+    c.cdw11 = 1u << 16 | 1;                 /* completion queue 1, contiguous */
+    return submit(n, &n->admin, &c, NULL) == 0;
+}
+
+/* Hand the controller n->apst (Set Features, APST enabled). Lock held or
+ * setup. 0, an NVMe status, or a SUBMIT_* failure. */
+static int apst_send(struct nvme *n)
+{
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_SET_FEATURES;
+    c.cdw10 = FEATURE_APST;
+    c.cdw11 = 1;                            /* APSTE */
+    memset(n->bounce, 0, PAGE_SIZE);
+    memcpy(n->bounce, n->apst, sizeof n->apst);
+    set_data(n, &c, sizeof n->apst);
+    return submit(n, &n->admin, &c, NULL);
+}
+
+/* Remember an allocation a reset leaves to the controller (see top). */
+static void keep(struct nvme *n, void *virt, size_t bytes)
+{
+    if (virt == NULL)
+        return;
+    KASSERT(n->kept_count < KEPT_MAX);      /* RESETS_MAX bounds the resets */
+    n->kept[n->kept_count].virt = virt;
+    n->kept[n->kept_count].bytes = bytes;
+    n->kept_count++;
+}
+
+/*
+ * The controller did not answer in time, or failed (CSTS.CFS): reset it
+ * and set it up again as at boot (see WHEN THE SSD DOES NOT ANSWER).
+ * Lock held. True if it works again; false: the disk is dead now.
+ */
+static bool controller_reset(struct nvme *n, const char *why)
+{
+    uint64_t now = timer_uptime_ms();
+    if (n->resets_in_window == 0 || now - n->window_start_ms > RESET_WINDOW_MS) {
+        n->window_start_ms = now;
+        n->resets_in_window = 0;
+    }
+    if (n->resets >= RESETS_MAX || n->resets_in_window >= RESETS_PER_WINDOW) {
+        n->dead = true;
+        klog_fail("%s: %s again (%u resets so far); the SSD is no longer used",
+                  n->device.name, why, n->resets);
+        return false;
+    }
+    n->resets++;
+    n->resets_in_window++;
+    klog_warn("%s: %s; resetting the controller (reset %u)", n->device.name, why, n->resets);
+    keep(n, (void *)n->admin.sq, PAGE_SIZE);
+    keep(n, (void *)n->admin.cq, PAGE_SIZE);
+    keep(n, (void *)n->io.sq, PAGE_SIZE);
+    keep(n, (void *)n->io.cq, PAGE_SIZE);
+    keep(n, n->bounce, BOUNCE_BYTES);
+    keep(n, n->prp_list, PAGE_SIZE);
+    n->admin.sq = n->io.sq = NULL;
+    n->admin.cq = n->io.cq = NULL;
+    n->bounce = NULL;
+    n->prp_list = NULL;
+
+    bool ok = controller_enable(n);
+    /* A reset clears INTMS: polled, every vector is masked again (with
+     * plain MSI they stay unmasked, as prove_admin left them; MSI-X must
+     * not be sent INTMS at all). */
+    if (ok && !n->interrupts)
+        wr32(n, REG_INTMS, 0xFFFFFFFFu);
+    ok = ok && create_io_queues(n);
+    if (ok && n->apst_on) {
+        /* Features are not kept across a reset: power states again. */
+        int status = apst_send(n);
+        if (status != 0) {
+            n->apst_on = false;
+            klog_warn("%s: power state table refused after the reset (status %d)",
+                      n->device.name, status);
+            ok = status >= 0;
+        }
+    }
+    if (!ok) {
+        n->dead = true;
+        klog_fail("%s: the controller did not start again; the SSD is no longer used",
+                  n->device.name);
+        return false;
+    }
+    klog_ok("%s: the controller works again after the reset", n->device.name);
+    return true;
+}
+
+/*
+ * submit() said SUBMIT_*: decide. Gone: dead. Otherwise reset; AGAIN if
+ * that worked (the caller does its whole transfer again), -EIO if not.
+ */
+static int command_trouble(struct nvme *n, int failure, const char *what)
+{
+    if (failure == SUBMIT_GONE) {
+        n->dead = true;
+        klog_fail("%s: the SSD is gone from the bus (its registers read all ones); "
+                  "it is no longer used", n->device.name);
+        return -EIO;
+    }
+    char why[64];
+    ksnprintf(why, sizeof why, failure == SUBMIT_FAILED ? "the controller failed during %s"
+              : "no answer to %s", what);
+    return controller_reset(n, why) ? AGAIN : -EIO;
+}
+
+/* ---- block I/O -------------------------------------------------------- */
+
+/* Read or write whole device blocks through the bounce buffer. 0, -EIO,
+ * or AGAIN (the controller was reset: nothing was done). Lock held. */
 static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
 {
+    if (n->dead)
+        return -EIO;
     struct command c;
     memset(&c, 0, sizeof c);
     c.opcode = write ? IO_WRITE : IO_READ;
@@ -401,17 +671,9 @@ static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
     c.cdw11 = (uint32_t)(block >> 32);
     c.cdw12 = count - 1;
     set_data(n, &c, (size_t)count << n->block_shift);
-    if (n->dead)
-        return -EIO;
     int status = submit(n, &n->io, &c, NULL);
-    if (status < 0) {
-        /* The command may still be running, and finish later by writing
-         * into the bounce buffer - in the middle of the next command's
-         * data. So no more commands to this disk. */
-        n->dead = true;
-        klog_warn("%s: the SSD stopped answering; it is no longer used", n->device.name);
-        return -EIO;
-    }
+    if (status < 0)
+        return command_trouble(n, status, write ? "a write" : "a read");
     if (status != 0) {
         klog_warn("%s: %s at block %lu failed (status 0x%x)", n->device.name,
                   write ? "write" : "read", block, status);
@@ -419,6 +681,31 @@ static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
     }
     power_activity_io(HWINFO_ACT_NVME_COMMANDS, HWINFO_ACT_NVME_BYTES, (uint64_t)count << n->block_shift);
     return 0;
+}
+
+/* One command's worth of a transfer: `blocks` device blocks from `block`,
+ * `sectors` of them the caller's (from `skip` sectors in). A partial
+ * block written is read first (read-modify-write). 0, -EIO or AGAIN. */
+static int transfer_piece(struct nvme *n, bool write, uint64_t block, uint32_t blocks,
+                          uint32_t skip, size_t sectors, void *read_buffer,
+                          const void *write_buffer)
+{
+    uint32_t per_block = 1u << (n->block_shift - 9);
+    size_t bytes = sectors * SECTOR_SIZE;
+    int err;
+    if (write) {
+        if (skip != 0 || (skip + sectors) % per_block != 0) {
+            err = io_blocks(n, false, block, blocks);
+            if (err != 0)
+                return err;
+        }
+        memcpy(n->bounce + skip * SECTOR_SIZE, write_buffer, bytes);
+        return io_blocks(n, true, block, blocks);
+    }
+    err = io_blocks(n, false, block, blocks);
+    if (err == 0)
+        memcpy(read_buffer, n->bounce + skip * SECTOR_SIZE, bytes);
+    return err;
 }
 
 /* The block layer's 512-byte sectors -> device blocks. */
@@ -439,22 +726,21 @@ static int nvme_transfer(struct block_device *dev, uint64_t lba, size_t count,
         size_t sectors = (size_t)blocks * per_block - skip;
         if (sectors > count)
             sectors = count;
+        /* After a reset the piece is done once more, from the start: its
+         * data was in the old bounce buffer. Once: controller_reset
+         * itself gives up on an SSD that keeps failing. */
+        err = transfer_piece(n, write, block, (uint32_t)blocks, skip, sectors,
+                             read_buffer, write_buffer);
+        if (err == AGAIN)
+            err = transfer_piece(n, write, block, (uint32_t)blocks, skip, sectors,
+                                 read_buffer, write_buffer);
+        if (err == AGAIN)
+            err = -EIO;
         size_t bytes = sectors * SECTOR_SIZE;
-        if (write) {
-            /* Partial blocks: read them first (read-modify-write). */
-            if (skip != 0 || (skip + sectors) % per_block != 0)
-                err = io_blocks(n, false, block, (uint32_t)blocks);
-            if (err == 0) {
-                memcpy(n->bounce + skip * SECTOR_SIZE, write_buffer, bytes);
-                err = io_blocks(n, true, block, (uint32_t)blocks);
-            }
+        if (write)
             write_buffer = (const uint8_t *)write_buffer + bytes;
-        } else {
-            err = io_blocks(n, false, block, (uint32_t)blocks);
-            if (err == 0)
-                memcpy(read_buffer, n->bounce + skip * SECTOR_SIZE, bytes);
+        else
             read_buffer = (uint8_t *)read_buffer + bytes;
-        }
         lba += sectors;
         count -= sectors;
     }
@@ -481,31 +767,40 @@ static int nvme_write(struct block_device *dev, uint64_t lba, size_t count, cons
 static int nvme_flush(struct block_device *dev)
 {
     struct nvme *n = dev->driver_data;
-    struct command c;
-    memset(&c, 0, sizeof c);
-    c.opcode = IO_FLUSH;
-    c.nsid = 1;
     mutex_lock(&n->lock);
-    /* A disk that stopped answering gets no more commands (io_blocks). */
-    if (n->dead) {
-        mutex_unlock(&n->lock);
-        return -EIO;
-    }
-    int status = submit(n, &n->io, &c, NULL);
-    if (status < 0) {
-        n->dead = true;                 /* as in io_blocks: it may finish later */
-        klog_warn("%s: the SSD stopped answering; it is no longer used", n->device.name);
+    int result = -EIO;
+    for (int attempt = 0; attempt < 2 && !n->dead; attempt++) {
+        struct command c;
+        memset(&c, 0, sizeof c);
+        c.opcode = IO_FLUSH;
+        c.nsid = 1;
+        int status = submit(n, &n->io, &c, NULL);
+        if (status >= 0) {
+            result = status == 0 ? 0 : -EIO;
+            break;
+        }
+        /* Reset: the flush is sent again (to the new queues). */
+        if (command_trouble(n, status, "a cache flush") != AGAIN)
+            break;
     }
     mutex_unlock(&n->lock);
-    return status == 0 ? 0 : -EIO;
+    return result;
 }
 
 /*
  * The power is about to go: the "normal shutdown" notification. This is
  * a controller register, not a write to the media: the drive finishes its
  * own housekeeping and records a clean power-off instead of an "unsafe
- * shutdown". The lock is taken and kept and the disk marked dead, so
- * nothing reaches it after.
+ * shutdown".
+ *
+ * The lock is taken and NEVER given back, and the disk marked dead. That
+ * is on purpose: after CC.SHN the controller must not be sent commands
+ * (NVMe 1.4, 7.6.2), and block_shutdown_all is the last thing before the
+ * power goes. A thread that still tried a read - a program not yet
+ * stopped, a late writeback - waits on the lock until the power is gone
+ * instead of reaching a controller that is shutting down. (The block
+ * layer calls this once per disk, from one thread; nothing here waits for
+ * anything that needs this lock.)
  */
 static int nvme_shutdown(struct block_device *dev)
 {
@@ -519,7 +814,7 @@ static int nvme_shutdown(struct block_device *dev)
     uint64_t deadline = timer_deadline_ms(SHUTDOWN_WAIT_MS);
     for (;;) {
         uint32_t csts = rd32(n, REG_CSTS);
-        if (csts == 0xFFFFFFFFu)
+        if (csts == CSTS_GONE)
             return -EIO;
         if ((csts & CSTS_SHST_MASK) == CSTS_SHST_DONE)
             return 0;
@@ -538,18 +833,6 @@ static const struct block_ops nvme_ops = {
     .shutdown = nvme_shutdown,
 };
 
-/* Identify strings: ASCII padded with spaces. */
-static void copy_trimmed(char *out, size_t size, const uint8_t *in, size_t length)
-{
-    size_t end = length;
-    while (end > 0 && (in[end - 1] == ' ' || in[end - 1] == 0))
-        end--;
-    size_t i = 0;
-    for (; i < end && i + 1 < size; i++)
-        out[i] = in[i] >= 0x20 && in[i] < 0x7F ? (char)in[i] : '?';
-    out[i] = '\0';
-}
-
 /* "512 GB"-style sizes for the log: GiB, or MiB below 1 GiB. */
 static void format_size(uint64_t bytes, char *out, size_t size)
 {
@@ -559,67 +842,153 @@ static void format_size(uint64_t bytes, char *out, size_t size)
         ksnprintf(out, size, "%lu MiB", bytes >> 20);
 }
 
-static bool setup(const struct pci_device *pci)
+/* ---- setting a controller up ------------------------------------------ */
+
+/* Allocate a disk for registers at `regs` (pci: NULL for pretend
+ * hardware), with its locks and queue semaphores; check CAP. NULL with
+ * a log line if the controller can't be used. */
+static struct nvme *nvme_new(const struct pci_device *pci, volatile uint8_t *regs,
+                             uint64_t regs_size, const char *label)
 {
-    const struct pci_bar *bar = &pci->bars[0];
-    if (bar->is_io || bar->address == 0 || bar->size < 0x2000)
-        return false;
     struct nvme *n = kzalloc(sizeof *n);
     if (n == NULL)
-        return false;
+        return NULL;
     n->pci = pci;
-    n->regs_size = bar->size;
-    n->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
-    if (n->regs == NULL)
-        goto fail;
-    pci_enable(pci, true);
+    n->regs = regs;
+    n->regs_size = regs_size;
+    strlcpy(n->label, label, sizeof n->label);
+    strlcpy(n->device.name, label, sizeof n->device.name);
     mutex_init(&n->lock, "nvme");
+    semaphore_init(&n->admin.done, 0, "nvme queue");
+    semaphore_init(&n->io.done, 0, "nvme queue");
+    n->io_timeout_ms = IO_TIMEOUT_MS;
+    n->admin_timeout_ms = ADMIN_TIMEOUT_MS;
 
     uint64_t cap = rd64(n, REG_CAP);
-    n->timeout_ms = (uint32_t)((cap >> 24) & 0xFF) * 500;
-    if (n->timeout_ms < 1000)
-        n->timeout_ms = 1000;
+    /* CAP.TO (500 ms units, up to 127.5 s): how long the controller may
+     * take to become ready or not ready - for those waits only. */
+    n->ready_timeout_ms = (uint32_t)((cap >> 24) & 0xFF) * 500;
+    if (n->ready_timeout_ms < READY_TIMEOUT_MIN_MS)
+        n->ready_timeout_ms = READY_TIMEOUT_MIN_MS;
     if (((cap >> 48) & 0xF) != 0) {
-        klog_warn("NVMe %02x:%02x.%u: needs pages bigger than 4 KiB", pci->bus, pci->slot,
-                  pci->function);
-        goto fail;
+        klog_warn("%s: needs pages bigger than 4 KiB", label);
+        kfree(n);
+        return NULL;
     }
     uint32_t max_entries = (uint32_t)(cap & 0xFFFF) + 1;
+    if (max_entries < QUEUE_ENTRIES) {
+        klog_warn("%s: queues of %u entries at most", label, max_entries);
+        kfree(n);
+        return NULL;
+    }
     /* The doorbells are at 0x1000 + k * stride, and we ring four of them
      * (admin and I/O queue, each a submission and a completion doorbell).
      * The stride comes from the device (up to 128 KiB): every doorbell
      * must lie inside the registers we mapped. */
     uint64_t stride = 4ull << ((cap >> 32) & 0xF);
-    if (0x1000 + 3 * stride + 4 > n->regs_size) {
-        klog_warn("NVMe %02x:%02x.%u: doorbells (stride %lu) outside its registers",
-                  pci->bus, pci->slot, pci->function, stride);
-        goto fail;
+    if (0x1000 + 3 * stride + 4 > regs_size) {
+        klog_warn("%s: doorbells (stride %lu) outside its registers", label, stride);
+        kfree(n);
+        return NULL;
     }
+    return n;
+}
+
+/* Identify the controller and namespace 1 (into n), after
+ * controller_enable. False with a log line if the disk can't be used. */
+static bool identify(struct nvme *n, struct nvme_controller_id *id)
+{
+    if (admin_identify(n, 1, 0) != 0)
+        return false;
+    nvme_parse_identify_controller(n->bounce, id);
+    strlcpy(n->serial, id->serial, sizeof n->serial);
+    strlcpy(n->firmware, id->firmware, sizeof n->firmware);
+    strlcpy(n->device.model, id->model, sizeof n->device.model);
+    n->vendor = id->vendor;
+    n->subsystem_vendor = id->subsystem_vendor;
+    n->warning_temp_k = id->warning_temp_k;
+    n->critical_temp_k = id->critical_temp_k;
+
+    if (admin_identify(n, 0, 1) != 0)
+        return false;
+    struct nvme_namespace_id ns;
+    if (nvme_parse_identify_namespace(n->bounce, &ns) < 0) {
+        klog_warn("%s: namespace 1 is not used: %s", n->label, ns.why);
+        return false;
+    }
+    n->block_shift = ns.block_shift;
+    n->max_blocks = id->max_transfer >> n->block_shift;
+    n->device.sectors = ns.blocks << (n->block_shift - 9);
+    return true;
+}
+
+/* Power states (see POWER at the top). Lock held or setup. */
+static void apst_setup(struct nvme *n, const struct nvme_controller_id *id)
+{
+    if (!id->apst)
+        return;
+    if (boot_cmdline_has("nvme.apst=off")) {
+        klog_detail("%s: power state transitions left as they were (nvme.apst=off)",
+                    n->device.name);
+        return;
+    }
+    uint32_t used = nvme_apst_table(id, APST_MAX_LATENCY_US, n->apst);
+    if (used == 0) {
+        klog_detail("%s: no power state worth entering by itself", n->device.name);
+        return;
+    }
+    int status = apst_send(n);
+    if (status < 0) {
+        (void)command_trouble(n, status, "the power state table");
+        return;
+    }
+    if (status != 0) {
+        klog_warn("%s: power state table refused (status 0x%x)", n->device.name, status);
+        return;
+    }
+    n->apst_on = true;
+    uint32_t deepest = (uint32_t)(n->apst[0] >> 3) & 0x1F;
+    klog_detail("%s: idle power states on (deepest PS%u after %lu ms idle)", n->device.name,
+                deepest, (unsigned long)(n->apst[0] >> 8));
+}
+
+/* Give back what a setup that failed allocated: the controller is off
+ * (CC.EN 0 and not ready) or never had their addresses. */
+static void free_memory(struct nvme *n)
+{
+    dma_free_coherent((void *)n->admin.sq, PAGE_SIZE);
+    dma_free_coherent((void *)n->admin.cq, PAGE_SIZE);
+    dma_free_coherent((void *)n->io.sq, PAGE_SIZE);
+    dma_free_coherent((void *)n->io.cq, PAGE_SIZE);
+    dma_free_coherent(n->bounce, BOUNCE_BYTES);
+    dma_free_coherent(n->prp_list, PAGE_SIZE);
+    n->admin.sq = n->io.sq = NULL;
+    n->admin.cq = n->io.cq = NULL;
+    n->bounce = NULL;
+    n->prp_list = NULL;
+}
+
+static bool setup(const struct pci_device *pci)
+{
+    const struct pci_bar *bar = &pci->bars[0];
+    if (bar->is_io || bar->address == 0 || bar->size < 0x2000)
+        return false;
+    char label[24];
+    ksnprintf(label, sizeof label, "NVMe %02x:%02x.%u", pci->bus, pci->slot, pci->function);
+    volatile uint8_t *regs = vmm_map_physical(bar->address, bar->size,
+                                              VMM_WRITE | VMM_UNCACHED);
+    if (regs == NULL)
+        return false;
+    pci_enable(pci, true);
+    struct nvme *n = nvme_new(pci, regs, bar->size, label);
+    if (n == NULL)
+        return false;                       /* (the mapping stays: a few pages) */
 
     /* Turn it off, give it the admin queues, turn it on. (MSI-X on but
      * held back first: see pci_msi_prepare.) */
-    wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
-    if (!wait_ready(n, false))
-        goto fail;
     pci_msi_prepare(pci);
-    if (!queue_init(n, &n->admin, 0))
-        goto fail;
-    wr32(n, REG_AQA, (QUEUE_ENTRIES - 1) << 16 | (QUEUE_ENTRIES - 1));
-    wr64(n, REG_ASQ, n->admin.sq_phys);
-    wr64(n, REG_ACQ, n->admin.cq_phys);
-    wr32(n, REG_CC, CC_QUEUE_ENTRY_SIZES | CC_ENABLE);
-    if (!wait_ready(n, true) || (rd32(n, REG_CSTS) & CSTS_FATAL)) {
-        klog_warn("NVMe %02x:%02x.%u: the controller didn't start", pci->bus, pci->slot,
-                  pci->function);
-        goto fail;
-    }
-    n->bounce =dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
-    n->prp_list = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->prp_list_phys);
-    if (n->bounce == NULL || n->prp_list == NULL)
-        goto fail;
-    /* The I/O queue's doorbells and semaphore, before an interrupt can
-     * name it (its vector's handler is given &n->io). */
-    if (!queue_init(n, &n->io, 1))
+    struct nvme_controller_id *id = kmalloc(sizeof *id);
+    if (id == NULL || !controller_enable(n))
         goto fail;
 
     /* Interrupts, if they prove themselves; else polling (pci_enable
@@ -629,71 +998,11 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     n->io_vector = interrupts && n->msi.count >= 2 ? 1 : 0;
 
-    /* Who are you? (model, largest transfer) */
-    if (admin_identify(n, 1, 0) != 0)
+    if (!identify(n, id))
         goto fail;
-    char model[BLOCK_MODEL_MAX];
-    copy_trimmed(model, sizeof model, n->bounce + 24, 40);
-    /* For the System Monitor: serial number, firmware revision, PCI ids,
-     * the warning and critical temperatures (WCTEMP, CCTEMP, in kelvin;
-     * 0 = the controller names none). */
-    copy_trimmed(n->serial, sizeof n->serial, n->bounce + 4, 20);
-    copy_trimmed(n->firmware, sizeof n->firmware, n->bounce + 64, 8);
-    memcpy(&n->vendor, n->bounce + 0, 2);
-    memcpy(&n->subsystem_vendor, n->bounce + 2, 2);
-    memcpy(&n->warning_temp_k, n->bounce + 266, 2);
-    memcpy(&n->critical_temp_k, n->bounce + 268, 2);
-    uint8_t mdts = n->bounce[77];
-    uint32_t max_bytes = BOUNCE_BYTES;
-    if (mdts != 0 && mdts < 20 && (PAGE_SIZE << mdts) < max_bytes)
-        max_bytes = (uint32_t)(PAGE_SIZE << mdts);
-
-    /* Namespace 1: its size and block size. */
-    if (admin_identify(n, 0, 1) != 0)
-        goto fail;
-    uint64_t blocks;
-    memcpy(&blocks, n->bounce, 8);
-    uint8_t format = n->bounce[26] & 0xF;
-    uint32_t lbaf;
-    memcpy(&lbaf, n->bounce + 128 + 4 * format, 4);
-    n->block_shift = (lbaf >> 16) & 0xFF;
-    /* Metadata with each block (LBAF.MS): separate metadata would be
-     * written by the device to an address we never gave it (MPTR 0), and
-     * an extended block wouldn't match our transfers. Not used (audit 2). */
-    if ((lbaf & 0xFFFF) != 0) {
-        klog_warn("NVMe %02x:%02x.%u: namespace 1 keeps %u bytes of metadata per block; "
-                  "not used", pci->bus, pci->slot, pci->function, lbaf & 0xFFFF);
-        goto fail;
-    }
-    /* blocks: from the device. Bounded so that sectors and bytes (blocks
-     * << 3, then << 9) can't overflow below. */
-    if (blocks == 0 || blocks > (UINT64_MAX >> 12) || n->block_shift < 9 ||
-        n->block_shift > 12) {
-        klog_warn("NVMe %02x:%02x.%u: namespace 1 is empty or has %u-byte blocks",
-                  pci->bus, pci->slot, pci->function, 1u << n->block_shift);
-        goto fail;
-    }
-    n->max_blocks = max_bytes >> n->block_shift;
-
-    /* One I/O queue pair: completion queue first, then submission. */
-    uint32_t entries = QUEUE_ENTRIES <= max_entries ? QUEUE_ENTRIES : max_entries;
-    if (entries != QUEUE_ENTRIES)
-        goto fail;
-    struct command c;
-    memset(&c, 0, sizeof c);
-    c.opcode = ADMIN_CREATE_CQ;
-    c.prp1 = n->io.cq_phys;
-    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
     /* Physically contiguous; with interrupts: enabled, on io_vector. */
-    c.cdw11 = 1u | (interrupts ? 2u | n->io_vector << 16 : 0);
-    if (submit(n, &n->admin, &c, NULL) != 0)
-        goto fail;
-    memset(&c, 0, sizeof c);
-    c.opcode = ADMIN_CREATE_SQ;
-    c.prp1 = n->io.sq_phys;
-    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
-    c.cdw11 = 1u << 16 | 1;                 /* completion queue 1, contiguous */
-    if (submit(n, &n->admin, &c, NULL) != 0)
+    n->io_cq_flags = 1u | (interrupts ? 2u | n->io_vector << 16 : 0);
+    if (!create_io_queues(n))
         goto fail;
 
     /* Named before the first read below, so its warnings say which disk. */
@@ -713,13 +1022,16 @@ static bool setup(const struct pci_device *pci)
         if (n->io.irq)
             n->io_cq_vectors = n->msi.count;
         if (!n->io.irq)
-            klog_warn("NVMe %02x:%02x.%u: the I/O queue's interrupt did not arrive; that "
-                      "queue is polled", pci->bus, pci->slot, pci->function);
+            klog_warn("%s: the I/O queue's interrupt did not arrive; that queue is polled",
+                      label);
     }
+    if (n->dead)
+        goto fail;
+    apst_setup(n, id);
+    if (n->dead)
+        goto fail;
 
     struct block_device *d = &n->device;
-    strlcpy(d->model, model, sizeof d->model);
-    d->sectors = blocks << (n->block_shift - 9);
     d->read_only = !boot_cmdline_has("nvme=rw");
     if (d->read_only)
         strlcpy(d->read_only_reason, "started without the boot option nvme=rw",
@@ -729,6 +1041,7 @@ static bool setup(const struct pci_device *pci)
     d->driver_data = n;
     if (block_register(d) < 0)
         goto fail;
+    kfree(id);
     disk_count++;
     uint32_t version = rd32(n, REG_VS);
     n->version = version;
@@ -758,56 +1071,24 @@ static bool setup(const struct pci_device *pci)
     return true;
 
 fail:
-    /* Leave the controller off; the memory is a few pages, kept. The
+    /* Leave the controller off; the memory is a few pages, kept (the
+     * controller had their addresses and may not have stopped). The
      * interrupts go first: the vectors' handlers point into n. */
+    kfree(id);
     n->admin.irq = n->io.irq = false;
     pci_msi_disable(&n->msi);
     pci_msi_unprepare(pci);
-    if (n->regs != NULL)
-        wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
+    wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
     return false;
 }
 
 /* ----------------------------------------------------- health (read) -- */
 
-static uint64_t le64_saturated(const uint8_t *p)
-{
-    /* A 128-bit little-endian counter: the low half, or "very many" if
-     * the high half is in use (no laptop disk gets there). */
-    uint64_t low, high;
-    memcpy(&low, p, 8);
-    memcpy(&high, p + 8, 8);
-    return high != 0 ? UINT64_MAX : low;
-}
-
-void nvme_parse_smart(const uint8_t page[512], struct hwinfo_nvme *out)
-{
-    out->critical_warning = page[0];
-    memcpy(&out->composite_temp_k, page + 1, 2);
-    out->available_spare = page[3];
-    out->spare_threshold = page[4];
-    out->percentage_used = page[5];
-    out->data_units_read = le64_saturated(page + 32);
-    out->data_units_written = le64_saturated(page + 48);
-    out->host_reads = le64_saturated(page + 64);
-    out->host_writes = le64_saturated(page + 80);
-    out->busy_minutes = le64_saturated(page + 96);
-    out->power_cycles = le64_saturated(page + 112);
-    out->power_on_hours = le64_saturated(page + 128);
-    out->unsafe_shutdowns = le64_saturated(page + 144);
-    out->media_errors = le64_saturated(page + 160);
-    out->error_log_entries = le64_saturated(page + 176);
-    memcpy(&out->warning_temp_minutes, page + 192, 4);
-    memcpy(&out->critical_temp_minutes, page + 196, 4);
-    for (int i = 0; i < 8; i++)
-        memcpy(&out->temp_sensor_k[i], page + 200 + 2 * i, 2);
-}
-
 /*
  * GET LOG PAGE (admin opcode 0x02): read-only by definition - it changes
  * nothing on the disk (the "retain asynchronous event" bit is left 0,
  * which only matters for event logs we never read). `dwords` - 1 goes in
- * NUMDL. Lock held. Returns 0, an NVMe status, or -1 for no answer.
+ * NUMDL. Lock held. Returns 0, an NVMe status, or a SUBMIT_* failure.
  */
 static int admin_get_log(struct nvme *n, uint8_t page, uint32_t bytes)
 {
@@ -833,13 +1114,11 @@ static void refresh_health(struct nvme *n)
     }
     int status = admin_get_log(n, 0x02, 512);
     if (status < 0) {
-        /* As in io_blocks: the command may still finish later and write
-         * into the bounce buffer during another command. */
-        n->dead = true;
+        /* As for any command: the controller is reset (or the disk is
+         * dead); this reading is lost, the next one may work. */
         n->smart_valid = n->errlog_valid = false;
         n->health_status = -ETIMEDOUT;
-        klog_warn("%s: the SSD did not answer a health query; it is no longer used",
-                  n->device.name);
+        (void)command_trouble(n, status, "a health query");
         return;
     }
     n->health_status = status;
@@ -849,10 +1128,8 @@ static void refresh_health(struct nvme *n)
     /* The newest error log entry: its first 8 bytes are the error count. */
     status = admin_get_log(n, 0x01, 64);
     if (status < 0) {
-        n->dead = true;
         n->errlog_valid = false;
-        klog_warn("%s: the SSD did not answer a health query; it is no longer used",
-                  n->device.name);
+        (void)command_trouble(n, status, "a health query");
         return;
     }
     n->errlog_valid = status == 0;
@@ -943,6 +1220,62 @@ int nvme_test_redo_interrupts(bool lose_proof)
     n->io.irq = interrupts && n->io_cq_vectors != 0 && n->msi.count == n->io_cq_vectors;
     mutex_unlock(&n->lock);
     return 0;
+}
+
+/* ---- pretend hardware, for the kernel tests (nvme.h) ------------------ */
+
+struct nvme *nvme_test_fake_start(volatile uint8_t *regs, size_t size, uint32_t timeout_ms)
+{
+    struct nvme *n = nvme_new(NULL, regs, size, "nvme-fake");
+    if (n == NULL)
+        return NULL;
+    n->io_timeout_ms = n->admin_timeout_ms = timeout_ms;
+    wr32(n, REG_INTMS, 0xFFFFFFFFu);        /* polled, as with msi=off */
+    struct nvme_controller_id *id = kmalloc(sizeof *id);
+    n->io_cq_flags = 1;
+    bool ok = id != NULL && controller_enable(n);
+    if (ok)
+        wr32(n, REG_INTMS, 0xFFFFFFFFu);
+    ok = ok && identify(n, id) && create_io_queues(n);
+    if (ok)
+        apst_setup(n, id);
+    kfree(id);
+    if (!ok || n->dead) {
+        nvme_test_fake_stop(n);
+        return NULL;
+    }
+    n->device.ops = &nvme_ops;
+    n->device.driver_data = n;
+    n->device.read_only = false;            /* pretend hardware: writable */
+    return n;
+}
+
+struct block_device *nvme_test_fake_device(struct nvme *n)
+{
+    return &n->device;
+}
+
+void nvme_test_fake_state(struct nvme *n, struct nvme_fake_state *out)
+{
+    mutex_lock(&n->lock);
+    out->dead = n->dead;
+    out->resets = n->resets;
+    out->kept_allocations = n->kept_count;
+    out->apst_on = n->apst_on;
+    memcpy(out->apst, n->apst, sizeof out->apst);
+    mutex_unlock(&n->lock);
+}
+
+void nvme_test_fake_stop(struct nvme *n)
+{
+    /* Pretend hardware never writes anything: what a reset kept may go
+     * back too. The controller is switched off first, as setup's failure
+     * path does. */
+    wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
+    for (uint32_t i = 0; i < n->kept_count; i++)
+        dma_free_coherent(n->kept[i].virt, n->kept[i].bytes);
+    free_memory(n);
+    kfree(n);
 }
 
 size_t nvme_init(void)

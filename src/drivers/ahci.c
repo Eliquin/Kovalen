@@ -36,6 +36,20 @@
  *   - Data goes through a "bounce buffer" owned by the driver. It is
  *     physically contiguous and (if the controller can't address more)
  *     below 4 GiB, whatever memory the caller passed in.
+ *   - IDENTIFY's answer is the disk's to choose: it is read by a pure
+ *     function (ahci_parse_identify, in ahci_identify.c) that checks
+ *     every field and is fuzzed on the host (tools/fuzz/storage/fuzz_ahci.c).
+ *
+ * SAFETY: SATA disks are READ-ONLY unless the boot command line says
+ * "sata=rw" (owner's decision, G6, December 2026), like NVMe ("nvme=rw")
+ * and USB disks ("usbdisk=rw"): a SATA disk in a desktop holds another
+ * system's data, and Kovalen should look, not touch. The block layer
+ * refuses writes to a read-only disk; this driver refuses them again.
+ *
+ * POWER-OFF: block_shutdown_all calls ahci_shutdown: FLUSH CACHE EXT,
+ * then STANDBY IMMEDIATE, so a hard disk parks its heads and a solid
+ * state disk records a clean power-off instead of an emergency one.
+ * Neither command writes the media.
  */
 #include "drivers/ahci.h"
 #include "drivers/driver_list.h"
@@ -57,6 +71,7 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "drivers/power/power_activity.h"
+#include "boot/boot_info.h"
 
 /* ---- global HBA registers ---- */
 #define HBA_CAP        0x00
@@ -115,6 +130,7 @@
 #define ATA_WRITE_DMA_EXT    0x35
 #define ATA_FLUSH_CACHE_EXT  0xEA
 #define ATA_IDENTIFY         0xEC
+#define ATA_STANDBY_IMMEDIATE 0xE0
 
 #define FIS_TYPE_H2D   0x27
 
@@ -172,6 +188,10 @@ static int disk_counter;
 /* Ports whose memory was deliberately kept because they would not stop
  * (release_port). */
 static volatile uint64_t ports_leaked;
+
+/* Commands issued to every port (atomic): for the benchmarks' "commands
+ * per MiB" (storage_bench.c). */
+static volatile uint64_t commands_issued;
 
 /* ------------------------------------------------------ register access -- */
 
@@ -374,6 +394,7 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     /* Everything above must be in memory before the controller looks. */
     __asm__ volatile ("mfence" ::: "memory");
     port_write(p, PORT_CI, 1);
+    __atomic_fetch_add(&commands_issued, 1, __ATOMIC_RELAXED);
 
     /* Wait for the slot to clear, an error, or the timeout. */
     uint64_t give_up = timer_deadline_ms(COMMAND_TIMEOUT_MS);
@@ -464,6 +485,12 @@ static int ahci_read(struct block_device *dev, uint64_t lba, size_t count, void 
 static int ahci_write(struct block_device *dev, uint64_t lba, size_t count,
                       const void *buffer)
 {
+    /* Without "sata=rw" no SATA disk is written. The block layer refuses
+     * already; refusing here too means no bug above the driver - a cache
+     * writeback, a file system writing around the cache - can get a write
+     * to the hardware (as nvme.c and msc.c do). */
+    if (dev->read_only)
+        return -EROFS;
     return ahci_transfer(dev, lba, count, NULL, buffer);
 }
 
@@ -476,32 +503,37 @@ static int ahci_flush(struct block_device *dev)
     return err;
 }
 
+/*
+ * The power is about to go: empty the disk's write cache (FLUSH CACHE
+ * EXT), then STANDBY IMMEDIATE - a hard disk parks its heads (an
+ * emergency retract at power loss wears it; SMART counts those), a solid
+ * state disk finishes its housekeeping. Neither writes the media. The
+ * port's lock is taken and KEPT, and the port disabled: the disk is not
+ * used after this (the block layer's contract), and anything that still
+ * tried would wait or fail instead of waking the disk again. 0 when the
+ * disk confirmed both.
+ */
+static int ahci_shutdown(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    mutex_lock(&p->lock);
+    int flushed = run_command(p, ATA_FLUSH_CACHE_EXT, 0, 0, 0, false);
+    int standby = run_command(p, ATA_STANDBY_IMMEDIATE, 0, 0, 0, false);
+    p->disabled = true;                     /* no more commands; lock kept */
+    if (flushed < 0 || standby < 0)
+        kprintf("[warn] %s: the disk did not confirm the power-off (%s)\n", dev->name,
+                flushed < 0 ? "cache flush" : "standby");
+    return flushed < 0 ? flushed : standby;
+}
+
 static const struct block_ops ahci_ops = {
     .read = ahci_read,
     .write = ahci_write,
     .flush = ahci_flush,
+    .shutdown = ahci_shutdown,
 };
 
 /* ------------------------------------------------------ setting up a disk -- */
-
-/* IDENTIFY strings are stored with the two bytes of each word swapped,
- * padded with spaces. */
-static void identify_string(const uint16_t *words, int first, int count, char *out,
-                            size_t size)
-{
-    size_t n = 0;
-    for (int i = 0; i < count && n + 2 < size; i++) {
-        out[n++] = (char)(words[first + i] >> 8);
-        out[n++] = (char)(words[first + i] & 0xFF);
-    }
-    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\0'))
-        n--;
-    out[n] = '\0';
-    size_t start = 0;
-    while (out[start] == ' ')
-        start++;
-    memmove(out, out + start, n - start + 1);
-}
 
 /*
  * Give back the memory of a port whose engine we started (K67).
@@ -553,6 +585,11 @@ static void drop_port(struct ahci_controller *h, struct ahci_port *p)
     spin_unlock_irqrestore(&h->ports_lock, flags);
     release_port(p);
     kfree(p);
+}
+
+uint64_t ahci_commands_issued(void)
+{
+    return __atomic_load_n(&commands_issued, __ATOMIC_RELAXED);
 }
 
 uint64_t ahci_ports_leaked(void)
@@ -661,26 +698,24 @@ static void setup_port(struct ahci_controller *h, int index)
     mutex_lock(&p->lock);
     int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
     mutex_unlock(&p->lock);
-    const uint16_t *id = (const uint16_t *)p->dma;
-    bool lba48 = id[83] & (1u << 10);
-    bool big_sectors = (id[106] & 0xC000) == 0x4000 && (id[106] & (1u << 12));
-    uint64_t sectors = (uint64_t)id[100] | (uint64_t)id[101] << 16 |
-                       (uint64_t)id[102] << 32 | (uint64_t)id[103] << 48;
-    /* A command carries 48 bits of address: a larger size would wrap
-     * (audit 2); the size math below assumes it too. */
-    if (err == 0 && sectors > (1ull << 48))
-        sectors = 1ull << 48;
-    if (err < 0 || !lba48 || big_sectors || sectors == 0) {
+    struct ahci_identity identity;
+    if (err == 0)
+        err = ahci_parse_identify((const uint16_t *)p->dma, &identity);
+    if (err < 0) {
         klog_warn("AHCI port %d: %s; ignoring the disk", index,
-                err < 0 ? "IDENTIFY failed" : !lba48 ? "no 48-bit addressing"
-                : big_sectors ? "sector size isn't 512 bytes" : "size 0");
+                  err == -ENODEV ? identity.why : "IDENTIFY failed");
         drop_port(h, p);
         return;
     }
-    identify_string(id, 27, 20, p->device.model, sizeof p->device.model);
-    identify_string(id, 10, 10, p->serial, sizeof p->serial);
+    strlcpy(p->device.model, identity.model, sizeof p->device.model);
+    strlcpy(p->serial, identity.serial, sizeof p->serial);
     ksnprintf(p->device.name, sizeof p->device.name, "sata%d", disk_counter++);
-    p->device.sectors = sectors;
+    p->device.sectors = identity.sectors;
+    /* The boot gate (see SAFETY at the top). */
+    p->device.read_only = !boot_cmdline_has("sata=rw");
+    if (p->device.read_only)
+        strlcpy(p->device.read_only_reason, "started without the boot option sata=rw",
+                sizeof p->device.read_only_reason);
     p->device.ops = &ahci_ops;
     p->device.bus = BLOCK_BUS_SATA;
     p->device.driver_data = p;
@@ -689,8 +724,9 @@ static void setup_port(struct ahci_controller *h, int index)
         drop_port(h, p);
         return;
     }
-    klog_detail("Port %d: %s \"%s\", %lu MiB", index, p->device.name, p->device.model,
-                sectors / 2048);
+    klog_detail("Port %d: %s \"%s\", %lu MiB%s", index, p->device.name, p->device.model,
+                identity.sectors / 2048,
+                p->device.read_only ? ", read-only (boot option sata=rw to write)" : "");
     int partitions = block_scan_partitions(&p->device);
     if (partitions > 0)
         block_log_partitions(&p->device);

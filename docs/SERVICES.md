@@ -704,7 +704,7 @@ each would be root, a way around the execution control, or a protection
 switched off, without any password. initk and the System Monitor are
 shown the boot options without them (`boot_options_in_effect`), so on a
 release stick initk never turns securityk off. A development kernel
-takes them as before. The disk gates `nvme=rw` and `usbdisk=rw` are not
+takes them as before. The disk gates `nvme=rw`, `sata=rw` and `usbdisk=rw` are not
 on the list.
 
 **Starting order.** `accountk.conf` says `ready = "notify"`: accountk

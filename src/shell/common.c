@@ -311,14 +311,18 @@ static void read_only_why(const char *path, char *out, size_t size)
             strlcpy(reason, dev->read_only_reason, sizeof reason);
         block_put(dev);
         if (device_read_only) {
-            /* The boot's write gates (drivers/usb/msc.c, drivers/nvme.c):
-             * only a boot menu entry chosen at the keyboard opens them. */
+            /* The boot's write gates (drivers/usb/msc.c, drivers/nvme.c,
+             * drivers/ahci.c): only boot options chosen at the keyboard
+             * open them. */
             if (strstr(reason, "usbdisk=rw") != NULL)
                 strlcpy(out, "USB disks are read-only in this boot; to write to them, start "
                              "Kovalen with a boot menu entry that writes to USB disks", size);
             else if (strstr(reason, "nvme=rw") != NULL)
                 strlcpy(out, "the NVMe SSD is read-only: Kovalen leaves the computer's own "
                              "disk (Windows') as it is", size);
+            else if (strstr(reason, "sata=rw") != NULL)
+                strlcpy(out, "SATA disks are read-only in this boot (they may hold another "
+                             "system); the boot option sata=rw writes to them", size);
             else if (reason[0] != '\0')
                 ksnprintf(out, size, "the disk is read-only (%s)", reason);
             else

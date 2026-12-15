@@ -92,6 +92,25 @@ bool block_driver_may_write(const struct block_device *disk, uint64_t lba, size_
     return !disk->read_only;
 }
 size_t ksnprintf(char *out, size_t size, const char *format, ...);
+/* Reached only from the controller's thread, the kernel tests' pretend
+ * controller and the benchmarks (xhci.c's non-static functions keep them
+ * linked), never from the parsers fuzzed here. */
+#include "sync/semaphore.h"
+#include "sync/spinlock.h"
+#include "drivers/usb/hid.h"
+int semaphore_down_timeout(struct semaphore *s, uint64_t ms) { (void)s; ticks += ms; return -1; }
+uint64_t timer_uptime_ns(void) { return ticks * 1000000; }
+void spin_lock_contended(struct spinlock *lock) { (void)lock; abort(); }
+void preempt_count_underflow(void) { abort(); }
+void sched_preempt(void) {}
+void hid_boot_keyboard(struct hid_layout *out) { memset(out, 0, sizeof *out); }
+void hid_decode(const struct hid_layout *layout, struct hid_state *state,
+                const uint8_t *report, size_t length)
+{
+    (void)layout; (void)state; (void)report; (void)length;
+}
+void hid_tick(struct hid_state *state) { (void)state; }
+void hid_release_all(struct hid_state *state) { (void)state; }
 
 #include "drivers/usb/xhci.c"
 #include "drivers/usb/msc.c"

@@ -138,3 +138,82 @@ KTEST(ahci_released_port_frees_memory_only_when_stopped)
     KCHECK_EQ(after.buffers, before.buffers);
     kfree((void *)regs);
 }
+
+/*
+ * G6: the driver refuses a write to a read-only SATA disk itself - not
+ * only the block layer - so the "sata=rw" gate does not rest on one check
+ * far from the hardware. (The test boot has sata=rw, so the scratch disk
+ * is writable: it is made read-only for the check, as a boot without the
+ * option would leave it.)
+ */
+KTEST(ahci_driver_refuses_writes_to_a_read_only_disk)
+{
+    struct block_device *dev = scratch_disk();
+    if (dev == NULL)
+        return;
+    uint8_t *sector = kzalloc(SECTOR_SIZE);
+    KCHECK(sector != NULL);
+    KCHECK_EQ(dev->ops->read(dev, 2000, 1, sector), 0);
+    bool was = dev->read_only;
+    dev->read_only = true;
+    KCHECK_EQ(dev->ops->write(dev, 2000, 1, sector), -EROFS);
+    dev->read_only = was;
+    KCHECK(!was);                           /* the test boot has sata=rw */
+    kfree(sector);
+    block_put(dev);
+}
+
+/* IDENTIFY's answer is the disk's: strings come out printable, the size
+ * bounded, a disk the driver can't use refused with the reason. */
+static void put_string(uint16_t *words, int first, int count, const char *text)
+{
+    size_t n = strlen(text);
+    for (int i = 0; i < count; i++) {
+        uint8_t hi = (size_t)(2 * i) < n ? (uint8_t)text[2 * i] : ' ';
+        uint8_t lo = (size_t)(2 * i + 1) < n ? (uint8_t)text[2 * i + 1] : ' ';
+        words[first + i] = (uint16_t)(hi << 8 | lo);
+    }
+}
+
+KTEST(ahci_identify_is_read_with_every_field_checked)
+{
+    uint16_t *id = kzalloc(512);
+    KCHECK(id != NULL);
+    struct ahci_identity out;
+    put_string(id, 27, 20, "  QEMU HARDDISK");
+    put_string(id, 10, 10, "QM00005");
+    id[83] = 1u << 10;                      /* 48-bit addressing */
+    id[100] = 0x0000;
+    id[101] = 0x0010;                       /* 0x100000 sectors: 512 MiB */
+    KCHECK_EQ(ahci_parse_identify(id, &out), 0);
+    KCHECK_EQ(strcmp(out.model, "QEMU HARDDISK"), 0);
+    KCHECK_EQ(strcmp(out.serial, "QM00005"), 0);
+    KCHECK_EQ(out.sectors, 0x100000u);
+
+    /* Control characters and bytes past ASCII become '?' (before G6 they
+     * went to the log and the Disks app as they were); a NUL inside is a
+     * space, not the end. */
+    id[27] = (uint16_t)('A' << 8 | 0x1B);   /* "A", ESC */
+    id[28] = (uint16_t)(0xFF << 8 | 0x00);
+    id[29] = (uint16_t)('B' << 8 | 'C');
+    KCHECK_EQ(ahci_parse_identify(id, &out), 0);
+    KCHECK_EQ(strncmp(out.model, "A?? BC", 6), 0);
+    for (size_t i = 0; out.model[i] != '\0'; i++)
+        KCHECK(out.model[i] >= 0x20 && out.model[i] < 0x7F);
+
+    /* Sizes past 2^48 sectors (what a command can address): capped. */
+    id[100] = id[101] = id[102] = id[103] = 0xFFFF;
+    KCHECK_EQ(ahci_parse_identify(id, &out), 0);
+    KCHECK_EQ(out.sectors, 1ull << 48);
+    /* Size 0, no 48-bit addressing, 4 KiB sectors: refused, with why. */
+    id[100] = id[101] = id[102] = id[103] = 0;
+    KCHECK_EQ(ahci_parse_identify(id, &out), -ENODEV);
+    KCHECK(out.why != NULL);
+    id[100] = 8;
+    id[83] = 0;
+    KCHECK_EQ(ahci_parse_identify(id, &out), -ENODEV);
+    id[83] = 1u << 10;
+    id[106] = 0x4000 | 1u << 12;
+    KCHECK_EQ(ahci_parse_identify(id, &out), -ENODEV);
+    kfree(id);
+}

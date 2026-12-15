@@ -5,9 +5,11 @@
 # working meanwhile.
 #
 #   tests/service-kill-test.sh        (make test-service-kill; after
-#                                      `make kovalen.iso`)
+#                                      `make build/kovalen-satarw.iso`)
 #
-# kovalen.iso boots in QEMU with a network card and a FAT32 disk; keys go
+# The development stick with "sata=rw" (build/kovalen-satarw.iso: the
+# FAT32 disk below is SATA, read-only without it, and root's new password
+# is saved there) boots in QEMU with a network card and that disk; keys go
 # in through QEMU's monitor, the kernel log is read from the serial line
 # (tests/console-drive.py). It logs in as root, opens a Terminal with
 # Win+R, and there kills each service by name, one after another:
@@ -25,8 +27,8 @@
 set -u
 W=build/service-kill-test
 TIMEOUT="${TIMEOUT:-120}"
-ISO="${ISO:-kovalen.iso}"
-[ -f "$ISO" ] || { echo "error: $ISO is missing (make kovalen.iso)" >&2; exit 2; }
+ISO="${ISO:-build/kovalen-satarw.iso}"
+[ -f "$ISO" ] || { echo "error: $ISO is missing (make $ISO)" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 not installed" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "error: python3 is not installed" >&2; exit 2; }
 MKFS="$(command -v mkfs.fat || command -v /sbin/mkfs.fat || command -v /usr/sbin/mkfs.fat || true)"

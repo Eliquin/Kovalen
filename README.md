@@ -319,12 +319,12 @@ support every PC - only enough to understand all of it.
   clusters, as on Windows (formatting and resizing stay FAT32). A VFS puts it
   all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs),
   `/res` (pictures).
-  **Other systems' disks, read-only**: NVMe SSDs and USB disks (external
+  **Other systems' disks, read-only**: NVMe SSDs, SATA disks and USB disks (external
   hard disks, sticks, card readers - plugged in and out while running),
   with Windows' **NTFS** (compressed, sparse and fragmented files, big
   folders) and **exFAT**: a laptop's Windows partitions and an external
   drive show up as `/disk1`, `/disk2`, ... and nothing on them can be
-  changed. (Boot options `nvme=rw` and `usbdisk=rw` allow writing FAT32
+  changed. (Boot options `nvme=rw`, `sata=rw` and `usbdisk=rw` allow writing FAT32
   (FAT16, FAT12) and exFAT volumes there - exFAT with files bigger than 4 GB, so a
   film fits; NTFS is never written. An exFAT volume that uses TexFAT,
   has unknown flags or a bad checksum, or was not unmounted cleanly
@@ -380,8 +380,8 @@ support every PC - only enough to understand all of it.
   rename it, change a partition's type, mount and unmount, and repair a
   GPT whose first copy is damaged from its backup. Every change runs as a
   kernel job with progress and **Cancel**; the window never waits for the
-  disk. **Safety first**: a read-only disk (an NVMe or USB disk without
-  `nvme=rw` / `usbdisk=rw`) shows why and offers no change; another
+  disk. **Safety first**: a read-only disk (an NVMe, SATA or USB disk without
+  `nvme=rw` / `sata=rw` / `usbdisk=rw`) shows why and offers no change; another
   system's partitions - EFI, Microsoft reserved, NTFS/BitLocker, Windows
   recovery, Linux - are marked with a shield and need their name typed
   before they can be deleted or formatted; every dialog says what will be
@@ -464,7 +464,11 @@ support every PC - only enough to understand all of it.
   interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
   the boot entry "Kovalen (power management off)" writes none and keeps
-  the tick (`idle=halt nohwp nohz=off`)
+  the tick (`idle=halt nohwp nohz=off`). An NVMe SSD that can drop to
+  its idle power states by itself (APST) is given a table built from its
+  own states: the deepest one it can leave within 100 ms, after 50 times
+  that latency idle (`src/drivers/nvme.c`, POWER; boot option
+  `nvme.apst=off` leaves it as the firmware set it)
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the
@@ -973,6 +977,7 @@ Read the files in the order the computer runs them:
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
 | 175f | `docs/POWER.md`, `src/drivers/power/` (`power_model.c`, `power_meter.c`, `power_devices.c`, `power_activity.h`, `power_test.c`), `src/proc/process.c` (`process_energy_round`), `src/shell/power_report.c`, `user/programs/sysmon/view_power.c` | **Finding where the power goes:** a 32-bit energy register turned into a 64-bit count without missing a wrap, the battery as a meter (only discharging stretches, a stale 0 W treated as unknown), never adding a whole to its parts, an estimate that says it is one and conserves what it shares out, wake-ups counted where a thread is made ready, a driver's counter as one atomic add in its own cache line, configuration space read as hostile data, and a measurement that costs no wake-up of its own |
 | 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `places.c`, `jobs.c`, `selftest.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; icons in grid cells saved by name in a settings file (a hash for the key, the name in the value), arranged by pure functions a self-test can check; copies on threads of their own, a few at once and the rest in a queue, so the screen never stops |
+| 177 | `src/drivers/nvme.c` (WHEN THE SSD DOES NOT ANSWER, POWER), `nvme_identify.c`, `nvme_test.c`, `src/drivers/usb/xhci.c` (WHEN THINGS GO WRONG), `xhci_test.c`, `msc.c` (`flush_disk`, `msc_parse_sense`), `msc_test.c`, `ahci_identify.c`, `src/drivers/storage_bench.c`, `tools/fuzz/storage/fuzz_nvme.c`, `fuzz_ahci.c` | **Disks and USB when they fail (G6):** fixed time limits and a status register read at every wait; resetting an SSD or a USB controller and keeping every page it may still write; aborting a lost command after making it a No Op; a cache flush that counts only when the drive confirms it; both formats of SCSI sense data; autonomous power states from the SSD's own table; pretend controllers played by a test thread, so the driver's real recovery code runs; the parsers split out pure and fuzzed |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
@@ -1418,7 +1423,7 @@ and `iommu=off`, `iommu=lax` and `intremap=off` too (PLAN.md K155) - with
 a line in the log for each (`Boot: 'iommu=off' ignored - a release build
 takes no boot option that weakens security`): on a release stick, whoever
 holds the laptop must not get root or switch a protection off by typing a
-word. The disk gates `nvme=rw` and `usbdisk=rw` work on both builds. There, a forgotten root
+word. The disk gates `nvme=rw`, `sata=rw` and `usbdisk=rw` work on both builds. There, a forgotten root
 password can only be undone from another computer: deleting
 `Kovalen/System/accounts` on the system disk brings back root with `toor`
 (and no other accounts; the homes stay). That anyone with the disk in
@@ -1551,7 +1556,9 @@ its GPT disk GUID, only while no other disk looks like it, never sector 0
 or the boot partitions; the one table change allowed is adding that
 partition (the main GPT, sectors 1-14, and the backup at the stick's
 end). Every other USB disk stays read-only without `usbdisk=rw`, the
-NVMe SSD without `nvme=rw`, in release builds too.
+NVMe SSD without `nvme=rw`, a SATA disk without `sata=rw` (G6, December
+2026: a desktop's SATA disk holds another system's data too), in release
+builds too.
 
 **Installing apps.** Once your files are kept on the stick, root can
 install apps there. An app is one folder - `app.conf` (its name,

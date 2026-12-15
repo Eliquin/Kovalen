@@ -162,6 +162,8 @@ static void say_refusal(const char *name, const char *refusal, bool found)
     if (found && strncmp(name, "usb", 3) == 0)
         kprintf("  (USB drives are written only with the boot option usbdisk=rw: the boot "
                 "menu entry \"rescue console, writing to USB disks\")\n");
+    else if (found && strncmp(name, "sata", 4) == 0)
+        kprintf("  (SATA disks are written only with the boot option sata=rw)\n");
 }
 
 /* Unmount, claim, repair, give back, mount again. */
