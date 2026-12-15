@@ -554,8 +554,12 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
      * machine booted and the earlier tests ran (but for the faults the
      * quarantine test provoked on purpose, if it ran first). */
     KCHECK_EQ(faults_now(), faults_by_tests);
-    /* edu has no driver: the boot blocked it. */
-    KCHECK_EQ(iommu_device_state(edu), IOMMU_DEVICE_BLOCKED);
+    /* edu has no driver: the boot blocked it - or, when this test runs
+     * again (ktest.repeat), the first run gave it its own, now empty,
+     * domain. */
+    enum iommu_device_state state = iommu_device_state(edu);
+    KCHECK(state == IOMMU_DEVICE_BLOCKED ||
+           (faults_by_tests != 0 && state == IOMMU_DEVICE_PRIVATE));
     KCHECK(edu->bars[0].address != 0 && !edu->bars[0].is_io);
     volatile uint8_t *regs = vmm_map_physical(edu->bars[0].address, PAGE_SIZE,
                                               VMM_WRITE | VMM_UNCACHED);
