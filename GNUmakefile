@@ -283,6 +283,8 @@ build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt build/k
 # stubs' unused parameters are ACPICA's style, not our warnings.)
 ACPICA_INCLUDES := -Isrc/drivers/acpi/include -Isrc/drivers/acpica/source/include
 build/obj/drivers/acpi/%.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
+# The platform drivers' benchmarks (G6) evaluate AML through ACPICA too.
+build/obj/drivers/platform_bench.o: CFLAGS += -Isrc/drivers/acpi/include -isystem src/drivers/acpica/source/include
 build/obj/drivers/acpica/%.o: CFLAGS += $(ACPICA_INCLUDES) -Wno-unused-parameter \
     -Wno-implicit-fallthrough -Wno-sign-compare -Wno-missing-field-initializers
 
