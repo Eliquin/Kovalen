@@ -56,6 +56,8 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_REPORTED:         return "reported";
     case SECURITY_EVENT_ACCOUNT:          return "account";
     case SECURITY_EVENT_NETWORK_REFUSED:  return "network refused";
+    case SECURITY_EVENT_FIREWALL:         return "firewall";
+    case SECURITY_EVENT_FIREWALL_REFUSED: return "firewall refused";
     default:                              return "event";
     }
 }
@@ -65,7 +67,7 @@ static bool is_problem(uint32_t kind)
 {
     return kind == SECURITY_EVENT_LOGIN_FAILED || kind == SECURITY_EVENT_EXEC_REFUSED ||
            kind == SECURITY_EVENT_STORE_REFUSED || kind == SECURITY_EVENT_RECOVERY ||
-           kind == SECURITY_EVENT_LOGIN_DELAYED;
+           kind == SECURITY_EVENT_LOGIN_DELAYED || kind == SECURITY_EVENT_FIREWALL_REFUSED;
 }
 
 static void add(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,

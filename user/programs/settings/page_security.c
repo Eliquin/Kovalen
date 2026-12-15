@@ -94,6 +94,8 @@ static const char *event_name(uint32_t kind)
     case SECURITY_EVENT_REPORTED:         return "Reported";
     case SECURITY_EVENT_ACCOUNT:          return "Account";
     case SECURITY_EVENT_NETWORK_REFUSED:  return "Network refused";
+    case SECURITY_EVENT_FIREWALL:         return "Firewall";
+    case SECURITY_EVENT_FIREWALL_REFUSED: return "Firewall refused";
     default:                              return "Event";
     }
 }

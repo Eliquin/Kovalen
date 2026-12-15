@@ -179,6 +179,12 @@ enum security_event_kind {
     SECURITY_EVENT_ACCOUNT,             /* an account created or deleted   */
     SECURITY_EVENT_NETWORK_REFUSED,     /* an app saying `network = no` asked
                                          * for a socket (net/netaccess.h)  */
+    SECURITY_EVENT_FIREWALL,            /* the firewall changed: a rule, an
+                                         * option, a network, the profile
+                                         * (net/firewall.h, AUDIT)         */
+    SECURITY_EVENT_FIREWALL_REFUSED,    /* the firewall refused: an app's
+                                         * connection, packets a block rule
+                                         * stopped, a change by non-root   */
 };
 
 struct security_event {

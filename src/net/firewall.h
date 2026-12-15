@@ -1,5 +1,6 @@
 /*
- * firewall.h - what may reach this machine from the network.
+ * firewall.h - what may reach this machine from the network, and what
+ * its apps may reach (G7; the rule model, profiles and the AI parts G7b).
  *
  * THE RULE: DEFAULT DENY FOR WHAT COMES IN.
  * A machine on the same network (PLAN.md threat 1) must not be able to
@@ -10,39 +11,107 @@
  *     TCP connection (one we opened, or one a rule let in), a datagram to
  *     a connected UDP socket from its peer, or a datagram from someone an
  *     unconnected UDP socket sent to in the last UDP_PEER_MS (a DNS
- *     answer). These "replies" always pass - the firewall never breaks
- *     what the machine itself asked for;
- *   - a new TCP connection or a UDP datagram to a port root ALLOWED with
- *     a rule ("tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24").
+ *     answer). These "replies" pass - the firewall never breaks what the
+ *     machine itself asked for - unless root BLOCKED their peer;
+ *   - a new TCP connection or a UDP datagram an ALLOW rule lets in, and no
+ *     BLOCK rule stops.
  *
  * Always allowed, whatever the rules: loopback (this machine talking to
  * itself), DHCP answers (net.c checks those against its own request) and
  * ICMP errors about our own packets (ip.c matches them to a socket).
- * Pings (ICMP echo requests) are answered only when root switched that
- * on. What is dropped gets no answer at all - no TCP reset, no ICMP "port
- * unreachable" - so a scan learns nothing, not even that we are here.
+ * Pings (ICMP echo requests) are answered only on a Home network, when
+ * root switched that on, and never from a blocked peer. What is dropped
+ * gets no answer at all - no TCP reset, no ICMP "port unreachable" - so a
+ * scan learns nothing, not even that we are here.
  *
- * Who does what:
- *   udp.c    datagrams that are not replies -> firewall_allows()
- *   tcp.c    segments to a listener or to no socket -> firewall_allows();
- *            segments of an existing connection pass
- *   net.c    echo requests -> firewall_allows_ping()
+ * THE RULES (struct net_fw_rule2, abi/net.h; at most NET_FW_RULES2_MAX):
+ * allow or block; in, out or both; a protocol and ports; a peer network;
+ * a SUBJECT - any program, or one installed app, named by the identity
+ * the hash rule checked (security/apps.h; process->net_app) and so not
+ * something a program can claim; a PROFILE (Home, Public or both); and
+ * perhaps an end ("for 30 minutes"). Each counts its hits and remembers
+ * its last use.
+ *
+ * HOW A PACKET IS DECIDED (firewall_explain says the same in words):
+ *   in, new   1. a block rule (in/both) that matches: dropped;
+ *             2. the firewall off: let in;
+ *             3. an allow rule (in) that matches: let in;
+ *             4. nothing: dropped (default deny).
+ *   in, reply passes, unless a block rule (in/both, any protocol) names
+ *             its peer's address ("a blocked address").
+ *   out       at connect, at a UDP datagram to an address given with it,
+ *             at a ping - never per packet of an established flow:
+ *             1. a block rule (out/both) that matches: refused (-EACCES);
+ *             2. a system program (not an installed app): allowed;
+ *             3. an app with outgoing allow rules (in any profile): only
+ *                what one of them allows in the profile now - its list;
+ *             4. an app without: allowed (its `network` line decided at
+ *                the socket, G7) - unless STRICT is on: refused.
+ * "Matches" means: the rule holds in the profile now, has not ended, and
+ * its protocol, ports, peer and subject fit (a rule about an app matches
+ * only that app's socket - for what comes in, the listening socket's).
+ * Block rules win over allow rules. The firewall switched off stops only
+ * the default deny for what comes in: blocks and the apps' lists stay.
+ *
+ * PROFILES. A network is known by its gateway's MAC address and, on
+ * Wi-Fi, its name (both must match: a stranger's access point with the
+ * same name has another gateway). Root marks the network the machine is
+ * on Home (`firewall network home`); every other network is Public:
+ * nothing in but what a rule for Public allows, and no pings. The profile
+ * is Home only while every adapter with an address is on a Home network;
+ * while the network changes, or its gateway's MAC isn't learned yet, it
+ * is Public. A change is logged and audited. The net thread finds it
+ * (firewall_tick, from net.c's tick, which runs whenever an adapter
+ * changes); until it has looked, a packet sees the network has changed
+ * (netdev_generation) and gets Public.
+ *
+ * TIMED RULES end by themselves: a packet never matches an ended rule (the
+ * check compares the time), and firewall_tick - on the net thread's
+ * deadline, netdev_stack_timer, no thread of its own - takes them out and
+ * audits it. A timed rule is never saved: it lasts until its end or the
+ * next start, whichever comes first.
+ *
+ * AUDIT (docs/AI.md FR-12, FR-18): every rule change, profile change,
+ * option change and refusal of an app goes to the security log
+ * (security/events.c) as a structured record - who (uid, pid, program),
+ * what (the operation and the rule's id and text), the result. Records
+ * driven by packets are summed up: block rules' new hits at most every
+ * FIREWALL_AUDIT_MS, refusals of apps at most FIREWALL_AUDIT_BURST per
+ * FIREWALL_AUDIT_MS (the rest counted in the next record).
+ *
+ * WHO MAY DO WHAT. Changing anything is root's only (-EPERM), checked
+ * before a pointer is touched; no app or agent has a way to change a rule.
+ * Reading: anyone may read the rules and ask `explain` - a refusal must be
+ * explainable to whoever got it. What is private is left out for those
+ * who may not see it (NET_FW_REPORT_REDACTED): the gateway's MAC address
+ * (root only, as NET_INFO's), the Wi-Fi network's name (root and the
+ * person logged in, as NET_REPORT's), the list of Home networks (the
+ * same), and the counters of rules about an app - when an app last
+ * connected says when someone used it (root only, as the connection log
+ * shows only one's own). Rules are root's for the whole machine (apps are
+ * installed for everyone), so there are no "other accounts' rules" to
+ * hide.
+ *
+ * Who calls what:
+ *   udp.c    datagrams that are not replies -> firewall_allows_in();
+ *            replies -> firewall_peer_blocked()
+ *   tcp.c    segments to a listener or to no socket -> firewall_allows_in();
+ *            segments of an existing connection -> firewall_peer_blocked()
+ *   net.c    echo requests -> firewall_allows_ping(); its tick ->
+ *            firewall_tick(); NET_PING -> firewall_outgoing()
+ *   socket.c connect and sendto -> firewall_outgoing()
  * and each of them calls firewall_dropped() for what it drops: counters
  * plus a list of the last NET_FW_DROPS_MAX drops (repeats folded into one
  * entry), so `firewall drops` shows who knocked.
  *
- * THE RULES are root's: SYS_NET operations 48-55 (abi/net.h) read them
- * for anyone and change them for root only. Every change goes to the
- * kernel log (who, what) and to root's settings, /home/root/Settings/
- * firewall.conf (root's /config/firewall.conf, the settings format of
- * user/include/settings.h), which the "firewall" thread reads at boot and
- * again whenever /home moves to a disk. Until the file has been read the
- * firewall denies (no rules yet) - fail safe: an unreadable file leaves
- * new connections blocked, and a damaged one keeps only its valid rules,
- * the firewall on and pings off (firewall.c FAILING SAFE), never open.
+ * KEEPING THE RULES: root's settings, /home/root/Settings/firewall.conf,
+ * which the "firewall" thread reads at boot and again whenever /home moves
+ * to a disk (firewall.c, KEEPING THE RULES and FAILING SAFE). Until the
+ * file has been read the firewall denies (no rules yet).
  *
  * LOCKING. One spinlock, a leaf: nothing is called with it held, so it can
- * be taken under inet_lock and net_lock alike.
+ * be taken under inet_lock and net_lock alike. firewall_tick and the
+ * changes take net_lock / inet_lock themselves, never with it held.
  */
 #ifndef NET_FIREWALL_H
 #define NET_FIREWALL_H
@@ -59,68 +128,142 @@
 /* Where the rules are kept, and the settings "domain" they belong to. */
 #define FIREWALL_STORE_PATH "/home/root/Settings/firewall.conf"
 #define FIREWALL_RETRY_MS   5000        /* how often the thread looks at /home */
+#define FIREWALL_STORE_MAX  (64u * 1024)    /* firewall.conf is never bigger  */
+/* Audit records driven by packets (the header, AUDIT). */
+#define FIREWALL_AUDIT_MS     10000
+#define FIREWALL_AUDIT_BURST  5
+/* While a network's gateway MAC is not known: look again this often
+ * (asking ARP each time). */
+#define FIREWALL_NETWORK_RETRY_MS 1000
 
 /* Start the firewall thread (net_init). The filtering itself works from
  * the first packet, with no rules: it denies. */
 void firewall_init(void);
 
 /* May a new connection / datagram of `protocol` from `source` reach
- * `port`? True when the firewall is off or a rule allows it. */
+ * `port`, whose socket belongs to `app` (its installed app's name; NULL
+ * or "" for a system program or no socket)? Counts the deciding rule's
+ * hit. firewall_allows is the same for no app. */
+bool firewall_allows_in(uint8_t protocol, uint32_t source, uint16_t port, const char *app);
 bool firewall_allows(uint8_t protocol, uint32_t source, uint16_t port);
-/* Are pings answered? */
-bool firewall_allows_ping(void);
+/* Is `peer` a blocked address (the header: replies from it are dropped)?
+ * One load when there are no such rules: the cost per packet of an
+ * established flow is unchanged then. */
+bool firewall_peer_blocked(uint32_t peer);
+/* Is a ping from `source` answered? */
+bool firewall_allows_ping(uint32_t source);
+/* May the calling program start this (the header, "out")? `first`: a new
+ * connection or a datagram to an address given with it; false for a
+ * datagram on a connected socket, which only block rules can stop now
+ * (its connect was checked). 0, or -EACCES (counted, audited). Programs
+ * with no app and no block rules: one load, no lock. */
+int  firewall_outgoing(uint8_t protocol, uint32_t destination, uint16_t port, bool first);
+/* The same for the app named (NULL: a system program), without counting or
+ * auditing - the outgoing check's core, for the tests and the benchmark. */
+bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,
+                               const char *app);
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);
-/* NET_FW_CHECK: would anyone on the network reach `port`? */
+/* NET_FW_CHECK: would anyone on the network reach `port`, now? */
 int  firewall_check(uint8_t protocol, uint16_t port);
+/* NET_FW_EXPLAIN: answer the question in `io` (abi/net.h). 0 or -EINVAL. */
+int  firewall_explain(struct net_fw_explain *io);
+
+/* The net thread (net.c's tick, no lock held): timed rules that ended,
+ * the network and its profile, audit summaries. Returns the next deadline
+ * (uptime ms, UINT64_MAX none). */
+uint64_t firewall_tick(uint64_t now_ms);
 
 /* SYS_NET operations 48-63 (net.c passes them on). */
 int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3);
 
-/* For the kernel's tests: allow / stop allowing a port without saving it
- * (a temporary rule is never written to firewall.conf), and switch the
- * filtering itself. 0 or the errors of NET_FW_ADD / NET_FW_REMOVE. */
-int  firewall_allow_temporary(uint8_t protocol, uint16_t first, uint16_t last);
-int  firewall_remove_temporary(uint8_t protocol, uint16_t first, uint16_t last);
-/* The kernel's own changes (tests, the shell): the same checks and log as
- * the system call, without asking who the caller is. */
+/* Rules. The kernel's own changes (tests, the shell) make the same checks
+ * and log and audit as the system call, without asking who the caller is;
+ * `persist` false: never saved (the tests'; NET_FW_RULE_TEMPORARY).
+ * add: the new id (> 0) or the errors of NET_FW_RULE_ADD. */
+int64_t firewall_rule_add(const struct net_fw_rule2 *rule, bool persist);
+int  firewall_rule_remove(uint32_t id);
+/* G7's allow-in rules (struct net_fw_rule): a rule added with persist
+ * holds on Home networks (as NET_FW_ADD's), a temporary one on both. */
 int  firewall_add(const struct net_fw_rule *rule, bool persist);
 int  firewall_remove(const struct net_fw_rule *rule);
+int  firewall_allow_temporary(uint8_t protocol, uint16_t first, uint16_t last);
+int  firewall_remove_temporary(uint8_t protocol, uint16_t first, uint16_t last);
 int  firewall_set(uint32_t option, bool on, bool persist);
 void firewall_get_status(struct net_fw_status *out);
-size_t firewall_get_rules(struct net_fw_rule *out, size_t max);
+size_t firewall_get_rules(struct net_fw_rule *out, size_t max);     /* G7's view */
+size_t firewall_get_rules2(struct net_fw_rule2 *out, size_t max);   /* all */
 size_t firewall_get_drops(struct net_fw_drop *out, size_t max);
 void firewall_clear_counters(void);
+/* The record (NET_FW_REPORT) as root sees it, header only. */
+void firewall_get_report(struct net_fw_report *out);
 
-/* The rules as firewall.conf text, and back (exposed for the tests and
- * the fuzzer; no locks, no files). parse: how many lines it could not
- * understand; *enabled / *ping keep their value unless the text sets them. */
-size_t firewall_format(char *out, size_t size, bool enabled, bool ping,
-                       const struct net_fw_rule *rules, size_t count);
-size_t firewall_parse(const char *text, size_t length, bool *enabled, bool *ping,
-                      struct net_fw_rule *rules, size_t max, size_t *count);
-/* The rules as firewall.conf at `path`, saved safely (vfs_save_atomic: the
- * whole old file or the whole new one after a power cut; owner-only) -
- * what the firewall thread saves with, and what the power-cut test
- * drives. As the caller (the thread works as root). */
-int firewall_store_write(const char *path, bool enabled, bool ping,
-                         const struct net_fw_rule *rules, size_t count);
+/* Networks. Mark `n` (or with NET_FW_NETWORK_CURRENT the network now)
+ * Home, or forget it (profile PUBLIC); the errors of NET_FW_NETWORK_SET. */
+int  firewall_network_set(const struct net_fw_network *n, bool persist);
+size_t firewall_get_networks(struct net_fw_network *out, size_t max);
+/* The profile now (NET_FW_PROFILE_HOME / _PUBLIC). */
+uint32_t firewall_profile(void);
+
+/* The firewall's clock: uptime - plus, for the tests, an offset. A test
+ * starts it (offset 0), advances it (the offset grows, and firewall_tick
+ * runs at the new time, so timed rules end as they would), and stops it
+ * (offset 0 again). And the network as if it were `n` (NULL: as it is -
+ * the next tick looks again). */
+uint64_t firewall_now(void);
+void firewall_test_clock_start(void);
+void firewall_test_clock_advance(uint64_t ms);
+void firewall_test_clock_stop(void);
+void firewall_test_network(const struct net_fw_network *n);
+
+/*
+ * firewall.conf as text, and back (firewall_conf.c; exposed for the tests
+ * and the fuzzer: no locks, no files).
+ */
+struct firewall_conf {
+    bool enabled, ping, strict;
+    size_t count;                       /* rules                             */
+    struct net_fw_rule2 rules[NET_FW_RULES2_MAX];
+    size_t network_count;               /* Home networks                     */
+    struct net_fw_network networks[NET_FW_NETWORKS_MAX];
+};
+/* format: the bytes wanted (>= size: cut off; always '\0'-terminated). Only
+ * rules that may be saved (not timed, not temporary) - the caller's job. */
+size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf);
+/* parse: how many lines (or list entries) it could not understand. The
+ * rules and networks are replaced; enabled / ping / strict keep their
+ * value unless the text sets them. `info` (may be NULL): `migrated`, a G7
+ * file ("allow" lines) - its rules became "allow in ... profile home";
+ * `rule_problems`, how many of the problems may have cost a rule
+ * (firewall_conf.c FAILING SAFE). */
+struct firewall_parse_info {
+    bool migrated;
+    size_t rule_problems;
+};
+size_t firewall_parse(const char *text, size_t length, struct firewall_conf *conf,
+                      struct firewall_parse_info *info);
+/* The rules as firewall.conf at `path`, saved safely (vfs_save_atomic:
+ * the whole old file or the whole new one after a power cut; owner-only)
+ * - what the firewall thread saves with, and what the power-cut tests
+ * drive. As the caller (the thread works as root). */
+int firewall_store_write(const char *path, const struct firewall_conf *conf);
 
 /* What reading firewall.conf at `path` gave (firewall_store_read). */
 struct firewall_saved {
-    bool enabled, ping;                 /* as the file says - or, when it has
-                                           problems, on and off (fail safe) */
-    bool forced_on;                     /* a damaged file said otherwise     */
-    size_t count, problems;             /* valid rules; lines not understood */
-    struct net_fw_rule rules[NET_FW_RULES_MAX];
+    struct firewall_conf conf;          /* as the file says - or, when it has
+                                           problems, on, no pings, strict
+                                           (fail safe)                       */
+    bool forced;                        /* a damaged file said otherwise     */
+    bool migrated;                      /* a G7 file                         */
+    size_t problems;                    /* lines not understood              */
 };
 /* Read the rules from firewall.conf at `path` - what the firewall thread
  * loads at boot, and what the fault-injection tests check after every
  * cut (firewall_test.c): a save a crash left half done is finished or
  * undone first (best effort: a read-only disk is read as it is), then the
- * file is read and parsed, failing safe (firewall.c FAILING SAFE). 0 and
- * *out filled in; -ENOENT no file; or the error reading it (then the
+ * file is read and parsed, failing safe (firewall_conf.c FAILING SAFE). 0
+ * and *out filled in; -ENOENT no file; or the error reading it (then the
  * firewall must stay as it is). As the caller. */
 int firewall_store_read(const char *path, struct firewall_saved *out);
 

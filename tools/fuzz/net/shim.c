@@ -42,6 +42,8 @@
 #include "net/service.h"
 #include "net/wifi/wifi_log.h"
 #include "net/firewall.h"
+#include "security/security.h"
+#include "lib/format.h"
 #include "abi/net.h"
 
 uint64_t fuzz_now_ms = 1000;
@@ -107,6 +109,28 @@ size_t ksnprintf(char *buffer, size_t size, const char *format, ...)
     int n = vsnprintf(buffer, size, format, args);
     va_end(args);
     return n < 0 ? 0 : (size_t)n;
+}
+
+size_t kvsnprintf(char *buffer, size_t size, const char *format, va_list args)
+{
+    int n = vsnprintf(buffer, size, format, args);
+    return n < 0 ? 0 : (size_t)n;
+}
+
+/* The security log (the firewall's audit records): formatted, then
+ * dropped - so a bad format or argument is still found by the sanitizers. */
+void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                    const char *format, ...)
+{
+    (void)kind;
+    (void)uid;
+    (void)pid;
+    (void)subject;
+    char detail[96];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(detail, sizeof detail, format, args);
+    va_end(args);
 }
 
 size_t klog_history_text(char *out, size_t size)
@@ -193,6 +217,7 @@ struct cred cred_begin_system_work(void) { return cred_set_current(CRED_ROOT); }
 void cred_end_system_work(struct cred saved) { current_cred = saved; }
 uint32_t account_session_uid(void) { return 1000; }
 struct process *process_current(void) { return NULL; }
+int64_t process_pid(const struct process *p) { (void)p; return 0; }
 void process_count_io(unsigned kind, int64_t bytes) { (void)kind; (void)bytes; }
 
 bool user_range_ok(uintptr_t address, size_t size) { (void)address; (void)size; return true; }
@@ -388,6 +413,11 @@ void fuzz_stack_up(void)
     firewall_allow_temporary(NET_FW_PROTO_TCP, FUZZ_TCP_PORT, FUZZ_TCP_PORT);
     firewall_allow_temporary(NET_FW_PROTO_UDP, FUZZ_UDP_PORT, FUZZ_UDP_PORT);
     firewall_set(NET_FW_OPT_PING, true, false);
+    /* Pings are answered on a Home network only (G7b): this one is. */
+    struct net_fw_network home = { .profile = NET_FW_PROFILE_HOME };
+    memcpy(home.gateway_mac, fuzz_peer_mac, 6);
+    firewall_test_network(&home);
+    firewall_network_set(&home, false);
 }
 
 /* ------------------------------------- the network service, as net.c sees it -- */

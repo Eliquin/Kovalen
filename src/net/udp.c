@@ -95,7 +95,11 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
                      ((s->connected && s->remote_address == source &&
                        s->remote_port == source_port) ||
                       sent_to_lately(s, source, source_port, timer_uptime_ms()));
-        if (!reply && !firewall_allows(FIREWALL_UDP, source, destination_port)) {
+        /* A reply passes unless root blocked its peer; anything else only
+         * as the rules say - perhaps for this socket's app (G7b). */
+        if (reply ? firewall_peer_blocked(source)
+                  : !firewall_allows_in(FIREWALL_UDP, source, destination_port,
+                                        s != NULL ? s->log.app : NULL)) {
             if (s != NULL)
                 s->firewall_drops++;
             spin_unlock_irqrestore(&inet_lock, flags);

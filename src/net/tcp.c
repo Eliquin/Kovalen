@@ -1141,10 +1141,15 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
     struct sock *s = sock_lookup_tcp(destination, seg.destination_port, source,
                                      seg.source_port);
     /* THE FIREWALL (firewall.h): a segment of an existing connection
-     * passes; one for a listener, or for nobody, only to an allowed port.
-     * The rest is dropped without a word - not even a reset. */
-    if ((s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) && from_network &&
-        !firewall_allows(FIREWALL_TCP, source, seg.destination_port)) {
+     * passes, unless root blocked its peer (G7b: one load while nobody
+     * is); one for a listener, or for nobody, only as the rules say -
+     * which may name the listening program's app. The rest is dropped
+     * without a word - not even a reset. */
+    bool new_one = s == NULL || s->tcp.state == SOCKET_STATE_LISTEN;
+    if (from_network &&
+        (new_one ? !firewall_allows_in(FIREWALL_TCP, source, seg.destination_port,
+                                       s != NULL ? s->log.app : NULL)
+                 : firewall_peer_blocked(source))) {
         if (s != NULL && (seg.flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN)
             s->firewall_drops++;                /* SOCKET_OPT_FIREWALL_DROPS */
         spin_unlock_irqrestore(&inet_lock, flags);

@@ -57,7 +57,7 @@ FUZZ_NET_COVER  := -fsanitize-coverage=trace-pc
 # The code under test (with coverage, so the driver can see what's new).
 FUZZ_NET_STACK := src/net/net.c src/net/ip.c src/net/udp.c src/net/tcp.c \
                   src/net/tcp_out.c src/net/socket.c src/net/service_check.c \
-                  src/net/firewall.c src/lib/dns.c src/net/wifi/bss.c \
+                  src/net/firewall.c src/net/firewall_conf.c src/lib/dns.c src/net/wifi/bss.c \
                   src/net/wifi/wpa_crypto.c \
                   src/lib/sha256.c src/lib/sha1.c src/lib/aes.c \
                   user/programs/netk/dhcp.c user/programs/netk/wpa.c \

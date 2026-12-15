@@ -678,22 +678,37 @@ static int calendar_new(void) { return RUN("calendar", "--selftest", "save", tar
 static int securityk_old(void) { return RUN("securityk", "--selftest", "save", target, "1"); }
 static int securityk_new(void) { return RUN("securityk", "--selftest", "save", target, "2"); }
 
-/* The firewall's rules: n * 20 of them, as firewall.conf. */
+/* The firewall's rules: n * 20 of them (allow in and out, block), as
+ * firewall.conf (G7b's version 2). */
 static int firewall_save(unsigned n)
 {
-    struct net_fw_rule rules[64];
-    memset(rules, 0, sizeof rules);
-    size_t count = n * 20;
-    for (size_t i = 0; i < count; i++) {
-        rules[i].protocol = i % 2 ? NET_FW_PROTO_UDP : NET_FW_PROTO_TCP;
-        rules[i].port_first = (uint16_t)(1000 + 10 * i + n);
-        rules[i].port_last = (uint16_t)(rules[i].port_first + i % 3);
+    struct firewall_conf *conf = kzalloc(sizeof *conf);
+    if (conf == NULL)
+        return -ENOMEM;
+    conf->count = n * 20;
+    for (size_t i = 0; i < conf->count; i++) {
+        struct net_fw_rule2 *r = &conf->rules[i];
+        r->action = i % 5 == 4 ? NET_FW_BLOCK : NET_FW_ALLOW;
+        r->direction = r->action == NET_FW_BLOCK ? NET_FW_BOTH : i % 3 == 2 ? NET_FW_OUT
+                                                                            : NET_FW_IN;
+        r->protocol = i % 2 ? NET_FW_PROTO_UDP : NET_FW_PROTO_TCP;
+        r->port_first = (uint16_t)(1000 + 10 * i + n);
+        r->port_last = (uint16_t)(r->port_first + i % 3);
+        r->profiles = NET_FW_PROFILE_ALL;
         if (i % 4 == 0) {
-            rules[i].prefix = 24;
-            rules[i].source = 0x0A000000u | (uint32_t)(i << 8);
+            r->prefix = 24;
+            r->peer = 0x0A000000u | (uint32_t)(i << 8);
+        }
+        if (r->direction == NET_FW_OUT) {
+            r->subject_kind = NET_FW_SUBJECT_APP;
+            strlcpy(r->subject, "mail", sizeof r->subject);
         }
     }
-    return firewall_store_write(target, n % 2 == 1, n > 1, rules, count);
+    conf->enabled = n % 2 == 1;
+    conf->ping = n > 1;
+    int err = firewall_store_write(target, conf);
+    kfree(conf);
+    return err;
 }
 static int firewall_old(void) { return firewall_save(1); }
 static int firewall_new(void) { return firewall_save(2); }

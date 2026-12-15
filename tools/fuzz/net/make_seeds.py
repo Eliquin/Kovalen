@@ -184,8 +184,22 @@ def netsvc_seeds():
 def fwconf_seeds():
     conf = ('# comment\n[firewall]\nenabled = true\nping = false\n'
             'allow = ["tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24", "icmp"]\n')
+    # Version 2 (G7b), as src/net/firewall_conf.c writes it: every kind of
+    # rule, Home networks (a Wi-Fi name in hex), the count of rules.
+    v2 = ('[firewall]\nversion = 2\nenabled = true\nping = false\nstrict = false\n'
+          'rules = 5\n'
+          'rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", '
+          '"allow out tcp 443 to 1.2.3.0/24 app mail profile all", '
+          '"block both with 10.0.0.5 profile all", "block in udp 5000-5010 profile public", '
+          '"allow in tcp 8080 app httpd profile home"]\n'
+          'network = ["home 525400123456 4b6f76616c656e", "home 0a1b2c3d4e5f"]\n')
+    rules2 = (b"allow tcp 80\nallow in tcp 8080 app httpd for 30m\n"
+              b"block both with 10.0.0.0/8 profile public\nblock out any app game\n"
+              b"allow out udp 53 to 10.0.2.3 app mail profile all for 7d\n")
     return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
-            "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n"}
+            "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n",
+            "v2": v2.encode(), "rules2": rules2,
+            "v2strict": b"[firewall]\nversion = 2\nstrict = true\nrules = 0\nrule = []\n"}
 
 
 def applist_seeds():
