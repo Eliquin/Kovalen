@@ -148,7 +148,7 @@
 #define NET_INFO        1u
 #define NET_PING        2u
 #define NET_DNS         16u
-/* Wi-Fi: 32-41 (16 is NET_DNS, 17-31 left for the IP stack). */
+/* Wi-Fi: 32-42 (16 is NET_DNS, 17-31 left for the IP stack). */
 #define NET_WIFI_STATUS     32u
 #define NET_WIFI_SCAN       33u
 #define NET_WIFI_RESULTS    34u
@@ -159,6 +159,12 @@
 #define NET_WIFI_ENABLE     39u
 #define NET_WIFI_LOG        40u
 #define NET_WIFI_KNOWN_SET  41u
+/* Power saving while connected: a1 = 1 on (the default), 0 off. Kept
+ * from one start to the next; the boot option wifips=off keeps it off
+ * for the boot (on is then -EBUSY). Like NET_WIFI_ENABLE: root or the
+ * person logged in. NET_WIFI_FLAG_POWER_SAVE(_OFF) in the status say
+ * what is in effect. */
+#define NET_WIFI_POWER_SAVE 42u
 /* The firewall: 48-63 (48-55 used so far). */
 #define NET_FW_STATUS       48u
 #define NET_FW_RULES        49u
@@ -299,6 +305,9 @@ _Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 #define NET_WIFI_FLAG_ONLINE    (1u << 3)   /* connected and has an IPv4 address */
 #define NET_WIFI_FLAG_FIRMWARE_MISSING (1u << 4)
 #define NET_WIFI_FLAG_RFKILL    (1u << 5)   /* the radio is off by switch/key   */
+#define NET_WIFI_FLAG_POWER_SAVE (1u << 6)  /* connected, the radio may doze    */
+#define NET_WIFI_FLAG_POWER_SAVE_OFF (1u << 7) /* power saving switched off
+                                             * (NET_WIFI_POWER_SAVE, wifips=off) */
 
 /* Why the last attempt failed (`reason`), for programs; `message` says
  * it in words. */

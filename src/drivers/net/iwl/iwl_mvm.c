@@ -18,7 +18,8 @@
  *   INIT_COMPLETE  -> NVM_GET_INFO (bands, antennas, channel list; the
  *   MAC address is in CSR registers)  -> TX_ANT_CONFIGURATION ->
  *   BT_CONFIG (coexistence with the Bluetooth half of the card) ->
- *   DEVICE_POWER (no power saving: simpler) -> MCC_UPDATE (the
+ *   DEVICE_POWER (awake: power saving starts once connected, see
+ *   POWER SAVING below) -> MCC_UPDATE (the
  *   regulatory domain: which channels may be used, which only listened
  *   on) -> SCAN_CFG -> MAC_CONFIG + LINK_CONFIG: our "interface" in the
  *   firmware (this firmware speaks the newer "MLD" API).
@@ -36,10 +37,23 @@
  *   SESSION_PROTECTION (stay on the channel while we authenticate and
  *   associate). After association MAC_CONFIG says "associated, AID n".
  *
- * FRAMES go out as TX_CMD on that queue, at a fixed basic rate, marked
- * "don't encrypt": the station layer encrypts in software (CCMP), the
- * firmware has no keys. Received frames (REPLY_RX_MPDU) are passed up
- * as they are; protected ones are decrypted by the station layer.
+ * FRAMES go out as TX_CMD on that queue, marked "don't encrypt": the
+ * station layer encrypts in software (CCMP), the firmware has no keys.
+ * Management frames and EAPOL go at a fixed low rate every AP takes;
+ * data frames at the rate the firmware's own rate scaling picks (TLC,
+ * set up after association, K399), or at a fixed 12 Mb/s when the
+ * firmware has none Kovalen can set up. Received frames (REPLY_RX_MPDU)
+ * are passed up as they are; protected ones are decrypted by the
+ * station layer.
+ *
+ * POWER SAVING (K399), as Linux's iwlwifi does it (mld/power.c and
+ * mvm/power.c, read to learn the commands; nothing copied): once the
+ * station layer says the connection is up (op_power_save), DEVICE_POWER
+ * allows the device to save power and MAC_PM_POWER_TABLE turns on power
+ * management for our MAC: the firmware tells the AP we doze (the PM bit),
+ * wakes for the beacons (DTIM) that say frames wait for us, and stays
+ * awake IWL_PS_DATA_TIMEOUT_US after any traffic. Off again before
+ * leaving, and whenever the setting says so.
  */
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/timer.h"
@@ -71,6 +85,7 @@
 #define CMD_TX                  0x1c
 #define CMD_TXPATH_FLUSH        0x1e
 #define CMD_POWER_TABLE         0x77
+#define CMD_MAC_PM_POWER_TABLE  0xa9
 #define CMD_TX_ANT_CONFIG       0x98
 #define CMD_BT_CONFIG           0x9b
 #define CMD_MISSED_BEACONS      0xa2
@@ -86,6 +101,8 @@
 #define CMD_SESSION_PROT_NOTIF  0xfb
 #define CMD_RLC_CONFIG          0x08    /* DATA_PATH group  */
 #define CMD_SCD_QUEUE_CONFIG    0x17
+#define CMD_TLC_MNG_CONFIG      0x0f
+#define CMD_TLC_MNG_UPDATE      0xf7    /* notification     */
 
 #define ACTION_ADD      1
 #define ACTION_MODIFY   2
@@ -244,6 +261,29 @@ static void missed_beacons(struct iwl *d, uint32_t in_row, uint32_t since_rx)
     }
 }
 
+/* The firmware's rate scaling chose a new rate for our data frames
+ * (TLC_MNG_UPDATE_NOTIF: station, flags, rate, A-MSDU size and TIDs).
+ * Said in the log when it changes - what the owner checks on a real AP. */
+static void tlc_update(struct iwl *d, const uint8_t *p, size_t n)
+{
+    if (n < 12 || !(le32_get(p + 4) & 1))           /* IWL_TLC_NOTIF_FLAG_RATE */
+        return;
+    uint32_t rate = le32_get(p + 8);
+    static uint32_t last = 0xFFFFFFFFu;
+    if (rate == last)
+        return;
+    last = rate;
+    /* Version 3 of the notification and later carry rate format 2. */
+    unsigned v = iwl_fw_notif_version(&d->fw, GRP_DATA_PATH, CMD_TLC_MNG_UPDATE, 0);
+    unsigned r = v >= 3 ? iwl_rate_100kbps(rate) : 0;
+    if (r != 0)
+        wifi_trace("iwl: the firmware's rate scaling sends data at %u.%u Mb/s (0x%08x)",
+                   r / 10, r % 10, rate);
+    else
+        wifi_trace("iwl: the firmware's rate scaling picked rate 0x%08x (notification v%u)",
+                   rate, v);
+}
+
 static bool init_complete;
 
 void iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length)
@@ -267,6 +307,8 @@ void iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length)
     } else if (is_cmd(pkt, GRP_LONG, CMD_MISSED_BEACONS)) {
         if (n >= 12)
             missed_beacons(d, le32_get(p + 8), le32_get(p + 4));
+    } else if (is_cmd(pkt, GRP_DATA_PATH, CMD_TLC_MNG_UPDATE)) {
+        tlc_update(d, p, n);
     } else if (is_cmd(pkt, GRP_MAC_CONF, CMD_SESSION_PROT_NOTIF)) {
         if (n >= 16)
             wifi_trace("iwl: session protection %s (status %u)",
@@ -773,6 +815,192 @@ static void op_scan_abort(struct wifi_hw *hw)
     }
 }
 
+/* ------------------------------------------- power saving and rates -- */
+
+size_t iwl_build_device_power(uint8_t *c, bool ps)
+{
+    memset(c, 0, IWL_DEVICE_POWER_SIZE);
+    le16_put(c, ps ? IWL_POWER_FLAGS_SAVE_ENA : 0);    /* DEVICE_POWER_FLAGS_POWER_SAVE_ENA */
+    return IWL_DEVICE_POWER_SIZE;
+}
+
+/*
+ * MAC_PM_POWER_TABLE. The keep-alive period is set whatever the mode
+ * (the firmware sends its keep-alive frames by it even when awake): at
+ * least three DTIM intervals and at least 25 s, as Linux. With `ps`:
+ * power management on, SMPS allowed (Linux sets it; it matters only to
+ * 802.11n, which Kovalen doesn't speak yet), awake 100 ms after the last
+ * frame either way (Linux's default for a normal connection). No U-APSD
+ * (Kovalen doesn't negotiate it with the AP), no low-power receive (that
+ * needs the AP's beacon rate, not known here), no DTIM skipping (that is
+ * for suspend).
+ */
+size_t iwl_build_mac_power(uint8_t *c, unsigned version, unsigned mac_id, bool ps,
+                           const struct wifi_bss *bss)
+{
+    size_t size = version >= 3 ? IWL_MAC_POWER_SIZE_V3 : IWL_MAC_POWER_SIZE_V2;
+    memset(c, 0, size);
+    unsigned dtim = bss != NULL && bss->dtim_period ? bss->dtim_period : 1;
+    unsigned bi = bss != NULL && bss->beacon_interval ? bss->beacon_interval : 100;
+    /* 3 DTIM intervals in TU (1024 us), rounded up to seconds. */
+    uint64_t keep_alive = ((uint64_t)3 * dtim * bi * 1024 + 999999) / 1000000;
+    if (keep_alive < IWL_PS_KEEP_ALIVE_MIN_S)
+        keep_alive = IWL_PS_KEEP_ALIVE_MIN_S;
+    if (keep_alive > 0xFFFF)
+        keep_alive = 0xFFFF;
+    uint16_t flags = ps ? IWL_POWER_FLAGS_SAVE_ENA | IWL_POWER_FLAGS_PM_ENA |
+                          IWL_POWER_FLAGS_SMPS_ENA : 0;
+    le32_put(c + 0, mac_id);                    /* id_and_color: the MLD API's MAC id */
+    le16_put(c + 4, flags);
+    le16_put(c + 6, (uint16_t)keep_alive);
+    if (ps) {
+        le32_put(c + 8, IWL_PS_DATA_TIMEOUT_US);        /* after receiving */
+        le32_put(c + 12, IWL_PS_DATA_TIMEOUT_US);       /* after sending   */
+        if (size == IWL_MAC_POWER_SIZE_V2) {
+            /* The U-APSD timeouts that version carries (unused here). */
+            le32_put(c + 16, 50000);
+            le32_put(c + 20, 50000);
+        }
+    }
+    return size;
+}
+
+/* The AP's rates (500 kb/s units, bit 7 "basic") as the firmware's
+ * legacy rate indices. */
+uint16_t iwl_legacy_rates(const struct wifi_bss *bss)
+{
+    static const uint8_t rate_500k[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+    bool five_ghz = bss->channel > 14;
+    uint16_t bits = 0;
+    for (size_t i = 0; i < bss->rate_count && i < WIFI_RATES_MAX; i++)
+        for (unsigned r = five_ghz ? 4 : 0; r < 12; r++)
+            if ((bss->rates[i] & 0x7F) == rate_500k[r])
+                bits |= (uint16_t)(1u << r);
+    return bits;
+}
+
+/*
+ * TLC_MNG_CONFIG for a legacy (non-HT) station on 20 MHz: no HT rates,
+ * no A-MSDU (max_mpdu_len 0, as Linux sends when it offers none), no
+ * TXOP limit. The layouts by version (Linux: mvm/rs-fw.c for 3 and 4,
+ * mld/tlc.c for 6; read to learn them):
+ *   0-2  sta_id, 3 reserved, width, mode, chains, amsdu, flags (16),
+ *        non_ht_rates (16), ht_rates[2][2] (16 each), max_mpdu_len (16),
+ *        sgi, reserved - 24 bytes; 3 adds max_tx_op (32) - 28
+ *   4    sta_id, 3 reserved, width, mode, chains, sgi, flags, non_ht,
+ *        ht_rates[2][3] (16 each), max_mpdu_len, max_tx_op (16) - 28
+ *   6    sta_mask (32), phy_id (32), width, mode, chains, sgi, flags,
+ *        non_ht, ht_rates[2][3] (32 each), max_mpdu_len, max_tx_op - 44
+ * Mode 0 is "non-HT", width 0 is 20 MHz; chains: bit 0 A, bit 1 B.
+ */
+size_t iwl_build_tlc_config(uint8_t *c, unsigned version, unsigned sta_id, unsigned phy_id,
+                            uint32_t tx_ant, uint16_t rates)
+{
+    memset(c, 0, IWL_TLC_SIZE_MAX);
+    uint8_t chains = (uint8_t)(tx_ant & 0x3);
+    switch (version) {
+    case 0: case 1: case 2: case 3:
+        c[0] = (uint8_t)sta_id;
+        c[4] = 0;                               /* 20 MHz */
+        c[5] = 0;                               /* non-HT */
+        c[6] = chains;
+        c[7] = 0;                               /* no A-MSDU */
+        le16_put(c + 10, rates);
+        return version == 3 ? 28 : 24;
+    case 4:
+        c[0] = (uint8_t)sta_id;
+        c[6] = chains;
+        le16_put(c + 10, rates);
+        return 28;
+    case 6:
+        le32_put(c + 0, sta_id < 32 ? 1u << sta_id : 0);   /* station mask */
+        le32_put(c + 4, phy_id);
+        c[10] = chains;
+        le16_put(c + 14, rates);
+        return 44;
+    default:
+        return 0;
+    }
+}
+
+unsigned iwl_rate_100kbps(uint32_t rate_n_flags)
+{
+    static const uint16_t cck[4] = { 10, 20, 55, 110 };
+    static const uint16_t ofdm[8] = { 60, 90, 120, 180, 240, 360, 480, 540 };
+    switch ((rate_n_flags >> 8) & 0x7) {        /* modulation type */
+    case 0:
+        return cck[rate_n_flags & 0x3];
+    case 1:
+        return ofdm[rate_n_flags & 0x7];
+    default:
+        return 0;                               /* HT and later: not legacy */
+    }
+}
+
+/* After association: let the firmware choose the data rate. False (and
+ * the fixed 12 Mb/s stays) when it can't: no rate scaling in this
+ * firmware, a command version Kovalen has no layout for, no rate of the
+ * AP's it knows, or the firmware refused. */
+static bool start_rate_scaling(struct iwl *d)
+{
+    if (!iwl_fw_has_capa(&d->fw, IWL_CAPA_TLC_OFFLOAD)) {
+        wifi_log(KLOG_INFO, "iwl: this firmware has no rate scaling: data at 12 Mb/s");
+        return false;
+    }
+    uint16_t rates = iwl_legacy_rates(&d->bss);
+    unsigned version = iwl_fw_cmd_version(&d->fw, GRP_DATA_PATH, CMD_TLC_MNG_CONFIG, 0);
+    uint8_t c[IWL_TLC_SIZE_MAX];
+    size_t size = iwl_build_tlc_config(c, version, STA_ID, PHY_ID, d->tx_ant, rates);
+    if (size == 0 || rates == 0) {
+        wifi_log(KLOG_WARN, "iwl: rate scaling not set up (%s): data at 12 Mb/s",
+                 size == 0 ? "a TLC_MNG_CONFIG version Kovalen can't write" : "no known rates");
+        return false;
+    }
+    if (cmd(d, GRP_DATA_PATH, CMD_TLC_MNG_CONFIG, 0, c, size, "TLC_MNG_CONFIG") < 0) {
+        wifi_log(KLOG_WARN, "iwl: rate scaling refused: data at 12 Mb/s");
+        return false;
+    }
+    wifi_log(KLOG_INFO, "iwl: the firmware chooses the data rate (rates 0x%03x, TLC v%u)",
+             rates, version);
+    return true;
+}
+
+/*
+ * The station layer's power_save op (POWER SAVING at the top). On: the
+ * device first, then our MAC; off: the MAC first, then the device - the
+ * order Linux keeps (device power is set before any MAC's). A failure
+ * part way puts back "awake" and is reported.
+ */
+static int send_power(struct iwl *d, bool on)
+{
+    uint8_t dev[IWL_DEVICE_POWER_SIZE], mac[IWL_MAC_POWER_SIZE_V2];
+    iwl_build_device_power(dev, on);
+    unsigned version = iwl_fw_cmd_version(&d->fw, GRP_LONG, CMD_MAC_PM_POWER_TABLE, 0);
+    size_t mac_size = iwl_build_mac_power(mac, version, MAC_ID, on, &d->bss);
+    if (on)
+        return cmd(d, GRP_LONG, CMD_POWER_TABLE, 0, dev, sizeof dev, "DEVICE_POWER") < 0 ||
+               cmd(d, GRP_LONG, CMD_MAC_PM_POWER_TABLE, 0, mac, mac_size,
+                   "MAC_PM_POWER_TABLE") < 0 ? -EIO : 0;
+    int a = cmd(d, GRP_LONG, CMD_MAC_PM_POWER_TABLE, 0, mac, mac_size, "MAC_PM_POWER_TABLE");
+    int b = cmd(d, GRP_LONG, CMD_POWER_TABLE, 0, dev, sizeof dev, "DEVICE_POWER");
+    return a < 0 || b < 0 ? -EIO : 0;
+}
+
+static int op_power_save(struct wifi_hw *hw, bool on)
+{
+    struct iwl *d = dev_of(hw);
+    if (d->dead || !d->alive)
+        return -EIO;
+    if (on && !d->sta_added)
+        return -ENOTCONN;
+    int err = send_power(d, on);
+    if (err < 0 && on && !d->dead)
+        (void)send_power(d, false);             /* back to awake, both of them */
+    d->ps_on = on && err == 0;
+    power_note_wifi_power_save(d->ps_on ? HWINFO_WIFI_PS_ON : HWINFO_WIFI_PS_OFF);
+    return err;
+}
+
 /* ---------------------------------------------------------- joining -- */
 
 static int send_phy_context(struct iwl *d, uint32_t action, unsigned channel)
@@ -1049,6 +1277,7 @@ static int op_associated(struct wifi_hw *hw, const struct wifi_bss *bss, uint16_
         send_link_config(d, ACTION_MODIFY, IWL_LINK_MODIFY_BEACON, true, true) < 0)
         return -EIO;
     (void)session_protection(d, ACTION_REMOVE, 0);
+    d->tlc = start_rate_scaling(d);
     wifi_log(KLOG_OK, "iwl: associated (AID %u)", aid);
     return 0;
 }
@@ -1058,6 +1287,9 @@ static void op_leave(struct wifi_hw *hw)
     struct iwl *d = dev_of(hw);
     if (!d->alive)
         return;
+    d->tlc = false;                             /* the next station is set up anew */
+    if (d->ps_on && !d->dead)
+        (void)op_power_save(hw, false);         /* (the station layer does it first) */
     if (!d->dead && (d->sta_added || d->phy_added))
         (void)session_protection(d, ACTION_REMOVE, 0);
     /* The queue empty first (LEAVING above). If it won't empty, the
@@ -1105,6 +1337,31 @@ bool iwl_frame_is_eapol(const uint8_t *frame, size_t length)
     return length >= hdr + sizeof snap && memcmp(frame + hdr, snap, sizeof snap) == 0;
 }
 
+/*
+ * The rate and flags of one frame's TX command. Management at the lowest
+ * rate (1 Mb/s on 2.4 GHz, 6 on 5 GHz); data at the rate the firmware's
+ * rate scaling picks (`tlc`: no rate in the command), or at 12 Mb/s OFDM
+ * without it - slow, but every AP takes it. EAPOL - the key handshake -
+ * always at the fixed rate, high priority: it must get through even
+ * where the chosen rate fails. Without TX_FLAG_CMD_RATE the firmware
+ * takes no rate from the command: 0 there, as Linux sends.
+ */
+void iwl_tx_rate(const uint8_t *frame, size_t length, bool b24, uint32_t tx_ant, bool tlc,
+                 uint32_t *rate_n_flags, uint32_t *tx_flags)
+{
+    bool data = (frame[0] & WLAN_FC_TYPE_MASK) == WLAN_FC_TYPE_DATA;
+    bool eapol = data && iwl_frame_is_eapol(frame, length);
+    uint32_t ant = (tx_ant & 2) ? RATE_ANT_B : RATE_ANT_A;
+    uint32_t rate = data ? (RATE_OFDM | 2) : b24 ? 0 : RATE_OFDM;
+    uint32_t flags = TX_FLAG_CMD_RATE | TX_FLAG_ENCRYPT_DIS;
+    if (eapol)
+        flags |= TX_FLAG_HIGH_PRI;
+    else if (data && tlc)
+        flags &= ~TX_FLAG_CMD_RATE;
+    *rate_n_flags = (flags & TX_FLAG_CMD_RATE) ? rate | ant : 0;
+    *tx_flags = flags;
+}
+
 static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
 {
     struct iwl *d = dev_of(hw);
@@ -1114,19 +1371,13 @@ static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
         return -ENETDOWN;
     if (length < WLAN_HDR_LEN)
         return -EINVAL;
-    bool b24 = channel_is_24(d->phy_channel);
-    bool data = (frame[0] & WLAN_FC_TYPE_MASK) == WLAN_FC_TYPE_DATA;
-    uint32_t ant = (d->tx_ant & 2) ? RATE_ANT_B : RATE_ANT_A;
-    /* Management at the lowest rate (1 Mb/s on 2.4 GHz, 6 on 5 GHz),
-     * data at 12 Mb/s OFDM: slow, but every AP takes it. */
-    uint32_t rate = data ? (RATE_OFDM | 2) : b24 ? 0 : RATE_OFDM;
-    uint32_t flags = TX_FLAG_CMD_RATE | TX_FLAG_ENCRYPT_DIS;
-    if (data && iwl_frame_is_eapol(frame, length))
-        flags |= TX_FLAG_HIGH_PRI;              /* EAPOL: the key handshake */
-    int err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate | ant, flags);
+    uint32_t rate_n_flags, flags;
+    iwl_tx_rate(frame, length, channel_is_24(d->phy_channel), d->tx_ant, d->tlc,
+                &rate_n_flags, &flags);
+    int err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate_n_flags, flags);
     if (err == -EAGAIN) {
         iwl_rx_poll(d);                         /* reclaim and try once more */
-        err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate | ant, flags);
+        err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate_n_flags, flags);
     }
     if (err == 0)
         power_activity(HWINFO_ACT_WIFI_TX, 1);
@@ -1213,4 +1464,5 @@ const struct wifi_hw_ops iwl_wifi_ops = {
     .leave = op_leave,
     .tx = op_tx,
     .poll = op_poll,
+    .power_save = op_power_save,
 };

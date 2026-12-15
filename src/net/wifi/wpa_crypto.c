@@ -10,6 +10,8 @@
 #include "lib/sha1.h"
 #include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
 #include "lib/string.h"
+#include "lib/errno.h"
+#include "net/wifi/ieee80211.h"         /* the header's layout */
 
 static int hex_value(char c)
 {
@@ -157,10 +159,42 @@ uint64_t ccmp_header_pn(const uint8_t c[CCMP_HDR_LEN])
            (uint64_t)c[5] << 24 | (uint64_t)c[6] << 32 | (uint64_t)c[7] << 40;
 }
 
-void ccmp_encrypt(const uint8_t tk[WPA_TK_LEN], uint64_t pn, unsigned key_id,
-                  const uint8_t *header, size_t header_size, const uint8_t *plain,
-                  size_t plain_size, uint8_t *out)
+enum ccmp_pn_step ccmp_next_pn(uint64_t *last, uint64_t *next)
 {
+    if (*last >= CCMP_PN_MAX)
+        return CCMP_PN_EXHAUSTED;
+    *next = ++*last;
+    return *next >= CCMP_PN_RENEW_AT ? CCMP_PN_RENEW : CCMP_PN_OK;
+}
+
+/* Is this a header CCMP can protect: as long as its frame control says,
+ * Protected set? (Read only after its length is known to be >= 24.) */
+static bool header_ok(const uint8_t *header, size_t header_size)
+{
+    return header != NULL && header_size >= WLAN_HDR_LEN && header_size <= 32 &&
+           wlan_header_length(header) == header_size && (header[1] & WLAN_FC1_PROTECTED);
+}
+
+/* Do [a, a + a_size) and [b, b + b_size) share a byte? */
+static bool overlap(const uint8_t *a, size_t a_size, const uint8_t *b, size_t b_size)
+{
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return a_size != 0 && b_size != 0 && x < y + b_size && y < x + a_size;
+}
+
+int ccmp_encrypt(const uint8_t tk[WPA_TK_LEN], uint64_t pn, unsigned key_id,
+                 const uint8_t *header, size_t header_size, const uint8_t *plain,
+                 size_t plain_size, uint8_t *out, size_t out_capacity)
+{
+    if (tk == NULL || out == NULL || (plain == NULL && plain_size != 0) ||
+        !header_ok(header, header_size) || pn == 0 || pn > CCMP_PN_MAX ||
+        key_id > CCMP_KEY_ID_MAX || plain_size > CCMP_PLAIN_MAX)
+        return -EINVAL;
+    size_t total = plain_size + CCMP_HDR_LEN + CCMP_MIC_LEN;
+    if (out_capacity < total)
+        return -ENOSPC;
+    if (overlap(out, total, plain, plain_size) || overlap(out, total, header, header_size))
+        return -EINVAL;
     uint8_t p[6];
     for (int i = 0; i < 6; i++)
         p[i] = (uint8_t)(pn >> (8 * i));
@@ -168,7 +202,7 @@ void ccmp_encrypt(const uint8_t tk[WPA_TK_LEN], uint64_t pn, unsigned key_id,
     out[0] = p[0];
     out[1] = p[1];
     out[2] = 0;
-    out[3] = (uint8_t)(0x20 | (key_id & 3) << 6);
+    out[3] = (uint8_t)(0x20 | key_id << 6);
     out[4] = p[2];
     out[5] = p[3];
     out[6] = p[4];
@@ -191,13 +225,28 @@ void ccmp_encrypt(const uint8_t tk[WPA_TK_LEN], uint64_t pn, unsigned key_id,
     secure_zero(&aes, sizeof aes);
     secure_zero(mac, sizeof mac);
     secure_zero(s0, sizeof s0);
+    return (int)total;
 }
 
 bool ccmp_decrypt(const uint8_t tk[WPA_TK_LEN], const uint8_t *header, size_t header_size,
-                  const uint8_t *data, size_t size, uint8_t *plain, uint64_t *pn)
+                  const uint8_t *data, size_t size, uint8_t *plain, size_t plain_capacity,
+                  uint64_t *pn)
 {
-    if (size < CCMP_HDR_LEN + CCMP_MIC_LEN || !(data[3] & 0x20))
+    if (plain == NULL)
         return false;
+    /* Every refusal below wipes the whole output first: no byte of this
+     * frame, nor of the last one decrypted into the same buffer, stays. */
+    if (tk == NULL || data == NULL || !header_ok(header, header_size) ||
+        size < CCMP_HDR_LEN + CCMP_MIC_LEN ||
+        size - CCMP_HDR_LEN - CCMP_MIC_LEN > CCMP_PLAIN_MAX ||
+        plain_capacity < size - CCMP_HDR_LEN - CCMP_MIC_LEN ||
+        overlap(plain, plain_capacity, data, size) ||
+        overlap(plain, plain_capacity, header, header_size) || !(data[3] & 0x20)) {
+        if (!overlap(plain, plain_capacity, data, size) &&
+            !overlap(plain, plain_capacity, header, header_size))
+            secure_zero(plain, plain_capacity);
+        return false;
+    }
     size_t plain_size = size - CCMP_HDR_LEN - CCMP_MIC_LEN;
     uint64_t number = ccmp_header_pn(data);
     uint8_t p[6];
@@ -220,11 +269,12 @@ bool ccmp_decrypt(const uint8_t tk[WPA_TK_LEN], const uint8_t *header, size_t he
         mic[i] = mac[i] ^ s0[i];
     bool ok = constant_time_equal(mic, data + CCMP_HDR_LEN + plain_size, CCMP_MIC_LEN);
     if (!ok)
-        secure_zero(plain, plain_size);
+        secure_zero(plain, plain_capacity);
     else if (pn)
         *pn = number;
     secure_zero(&aes, sizeof aes);
     secure_zero(mac, sizeof mac);
     secure_zero(s0, sizeof s0);
+    secure_zero(mic, sizeof mic);
     return ok;
 }
