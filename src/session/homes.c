@@ -570,6 +570,11 @@ static size_t holders(struct filesystem *fs, char *out, size_t size)
 
 /* -------------------------------------------------------------- API -- */
 
+size_t homes_holders(struct filesystem *fs, char *out, size_t size)
+{
+    return holders(fs, out, size);
+}
+
 int homes_to_memory(void)
 {
     bool switched;
