@@ -384,8 +384,13 @@ static int inet_thread(void *unused)
                 wake = sooner > now ? sooner : now + 1;
                 __atomic_store_n(&planned_wake_ms, wake, __ATOMIC_SEQ_CST);
             }
-            wait_queue_wait(&loop_wake, &loop_lock,
-                            wake == UINT64_MAX ? WAIT_FOREVER : timer_deadline_ms(wake - now));
+            /* IDLE (K126): with no TCP timer due it sleeps until there
+             * is work, which on an idle machine is minutes - not hung.
+             * (Since G7 it has no 1 s longest sleep; the Legion's
+             * watchdog took the plain wait for a hang, 15 December 2026.) */
+            wait_queue_wait_idle(&loop_wake, &loop_lock,
+                                 wake == UINT64_MAX ? WAIT_FOREVER
+                                                    : timer_deadline_ms(wake - now));
         }
         kicked = false;
         __atomic_store_n(&planned_wake_ms, 0, __ATOMIC_SEQ_CST);   /* awake */

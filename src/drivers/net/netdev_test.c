@@ -271,3 +271,28 @@ KTEST(e1000_tx_hang_is_found_and_reset)
     KCHECK(__atomic_load_n(&dev->tx_dropped, __ATOMIC_RELAXED) >= dropped + 4);
     KCHECK(e1000_talks(dev));
 }
+
+/* A card without a working interrupt is polled every 10 ms while it has a
+ * link, but only once a second without one: the Legion's RTL8168 (K114)
+ * cost 91 wake-ups a second idle with no cable (15 December 2026). An
+ * event-driven adapter (wlan0) is never looked at on a timer. */
+KTEST(netdev_card_without_interrupts_is_polled_slowly_without_a_link)
+{
+    struct netdev *dev = kzalloc(sizeof *dev);
+    KCHECK(dev != NULL);
+    if (dev == NULL)
+        return;
+    const uint64_t now = 1000000;
+    dev->has_irq = false;
+    dev->link_up = false;
+    KCHECK_EQ(netdev_test_adapter_deadline(dev, now), now + NETDEV_POLL_NO_IRQ_IDLE_MS);
+    dev->link_up = true;
+    KCHECK_EQ(netdev_test_adapter_deadline(dev, now), now + NETDEV_POLL_NO_IRQ_MS);
+    dev->has_irq = true;
+    KCHECK_EQ(netdev_test_adapter_deadline(dev, now), now + NETDEV_SAFETY_MS);
+    dev->link_up = false;
+    KCHECK_EQ(netdev_test_adapter_deadline(dev, now), now + NETDEV_SAFETY_IDLE_MS);
+    dev->event_driven = true;
+    KCHECK_EQ(netdev_test_adapter_deadline(dev, now), UINT64_MAX);
+    kfree(dev);
+}

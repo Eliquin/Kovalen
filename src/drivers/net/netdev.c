@@ -308,7 +308,8 @@ void netdev_thread_stats(uint64_t *laps, uint64_t *stack_ticks)
  *     interrupts work (NETDEV_SAFETY_IDLE_MS without a link: a cable
  *     plugged in interrupts) - it finds a lost interrupt or a hung
  *     transmitter (netdev_tx_hung) within a second or two; and every
- *     NETDEV_POLL_NO_IRQ_MS for one without a handler, or whose
+ *     NETDEV_POLL_NO_IRQ_MS for one without a handler (every
+ *     NETDEV_POLL_NO_IRQ_IDLE_MS while it has no link), or whose
  *     interrupts are SUSPECT: a timed look (the thread woke at its
  *     deadline, not by a kick) found frames, and no interrupt had come
  *     since the lap before. Only timed looks judge: a lap a kick started
@@ -336,7 +337,7 @@ static uint64_t adapter_deadline(struct netdev *dev, struct poll_state *st, uint
     if (dev->event_driven)
         return UINT64_MAX;
     if (!dev->has_irq)
-        return now + NETDEV_POLL_NO_IRQ_MS;
+        return now + (dev->link_up ? NETDEV_POLL_NO_IRQ_MS : NETDEV_POLL_NO_IRQ_IDLE_MS);
     uint64_t irq_now = __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED);
     uint64_t rx_now = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
     /* A timed look found frames, and not one interrupt since the lap
@@ -352,6 +353,13 @@ static uint64_t adapter_deadline(struct netdev *dev, struct poll_state *st, uint
         return now + NETDEV_POLL_NO_IRQ_MS;
     st->suspect_until = 0;
     return now + (dev->link_up ? NETDEV_SAFETY_MS : NETDEV_SAFETY_IDLE_MS);
+}
+
+uint64_t netdev_test_adapter_deadline(struct netdev *dev, uint64_t now)
+{
+    struct poll_state st;
+    memset(&st, 0, sizeof st);
+    return adapter_deadline(dev, &st, now, 0, 0, false);
 }
 
 static int net_thread(void *unused)
@@ -400,9 +408,11 @@ static int net_thread(void *unused)
         if (!kicked) {
             now = timer_uptime_ms();
             if (wake > now)
-                timed = wait_queue_wait(&kick_queue, &kick_lock,
-                                        wake == UINT64_MAX ? WAIT_FOREVER
-                                                           : timer_deadline_ms(wake - now))
+                /* IDLE (K126): with only event-driven adapters and no
+                 * stack deadline it sleeps until a kick - not hung. */
+                timed = wait_queue_wait_idle(&kick_queue, &kick_lock,
+                                             wake == UINT64_MAX ? WAIT_FOREVER
+                                                                : timer_deadline_ms(wake - now))
                         == -ETIMEDOUT && !kicked;
             else
                 timed = true;
