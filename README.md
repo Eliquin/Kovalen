@@ -1012,6 +1012,7 @@ Read the files in the order the computer runs them:
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
 | 176 | `user/wm/protocol.h` (DRAG AND DROP), `user/wm/drag.c`, `user/programs/desktop/dnd.c`, `icons.c`, `places.c`, `jobs.c`, `selftest.c`, `user/fileops/drop.c`, `src/proc/desktop_dnd_test.c` | **Drag and drop, and files on the desktop:** only paths travel, and only from a drag the person really made; the window manager checks the list and who may see it, the program that takes the drop does the work with its own rights; Windows' copy-or-move rules; a folder shown as icons on the wallpaper, kept up to date by one stat every two seconds; icons in grid cells saved by name in a settings file (a hash for the key, the name in the value), arranged by pure functions a self-test can check; copies on threads of their own, a few at once and the rest in a queue, so the screen never stops |
 | 177 | `src/drivers/nvme.c` (WHEN THE SSD DOES NOT ANSWER, POWER), `nvme_identify.c`, `nvme_test.c`, `src/drivers/usb/xhci.c` (WHEN THINGS GO WRONG), `xhci_test.c`, `msc.c` (`flush_disk`, `msc_parse_sense`), `msc_test.c`, `ahci_identify.c`, `src/drivers/storage_bench.c`, `tools/fuzz/storage/fuzz_nvme.c`, `fuzz_ahci.c` | **Disks and USB when they fail (G6):** fixed time limits and a status register read at every wait; resetting an SSD or a USB controller and keeping every page it may still write; aborting a lost command after making it a No Op; a cache flush that counts only when the drive confirms it; both formats of SCSI sense data; autonomous power states from the SSD's own table; pretend controllers played by a test thread, so the driver's real recovery code runs; the parsers split out pure and fuzzed |
+| 178 | `user/programs/accountk/accounts.c` (FAIL CLOSED, `recover`), `src/proc/accounts.c` (`account_recover_root`, `recover_with_key`), `src/security/store.c` (`write_atomic_locked`, what a power cut left, files kept aside), `check_budget.c`, `src/security/store_test.c`, `src/proc/accounts_store_test.c`, `store_bench.c` | **Failing closed (G8):** a damaged accounts file kept aside and never written over, root locked instead of falling back to a built-in password, and a way back only for whoever the kernel can name (the recovery key, the rescue console where the disk is in reach anyway); a save that a power cut at any write leaves whole, and its leftovers finished or undone at the next attach; a guard that knows the store by a marker under any spelling, mounts included; a token bucket per account for work anyone may ask for |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 | 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
@@ -1470,8 +1471,19 @@ takes no boot option that weakens security`): on a release stick, whoever
 holds the laptop must not get root or switch a protection off by typing a
 word. The disk gates `nvme=rw`, `sata=rw` and `usbdisk=rw` work on both builds. There, a forgotten root
 password can only be undone from another computer: deleting
-`Kovalen/System/accounts` on the system disk brings back root with `toor`
-(and no other accounts; the homes stay). That anyone with the disk in
+`Kovalen/System/accounts` on the system disk (and any
+`accounts.damaged-N` beside it) brings back root with `toor` (and no
+other accounts; the homes stay).
+
+**If the accounts file is damaged** (PLAN.md G8, FAIL CLOSED): it is
+kept aside as `accounts.damaged-N`, never written over, and nobody can
+log in - root neither, with any password; the login screen and the
+console say so. With encrypted homes, log in as root with the recovery
+key as the password. Without them, start *Kovalen (rescue console)*,
+log in as `root` with an empty password and choose root's new password.
+Either way the people whose lines in the file were whole keep their
+accounts, and a new file is written. A file that can't be read (a disk
+error) locks the same way, untouched, until it reads again. That anyone with the disk in
 hand can do the same is why the encryption work (S8) matters: with
 encrypted homes (`homes setup`) the accounts file is inside the volume,
 and a forgotten root password is undone with the recovery key instead.

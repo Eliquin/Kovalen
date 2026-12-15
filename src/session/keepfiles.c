@@ -784,8 +784,31 @@ int keepfiles_status(struct disk_keep_status *out, const struct cred *who)
         return -EPERM;
     mutex_lock(&lock);
     *out = status;
-    /* The recovery key is handed over once. */
-    secure_zero(status.recovery_key, sizeof status.recovery_key);
     mutex_unlock(&lock);
     return 0;
+}
+
+/*
+ * The recovery key is handed over once - but only once it HAS been
+ * (G8): until then a status whose copy to the program failed (a bad
+ * pointer, a page that couldn't be mapped) wiped the only copy, and the
+ * key, shown nowhere else, was lost. Wiped only if it is still the key
+ * that was handed over (a newer setup's key stays).
+ */
+void keepfiles_test_set_recovery_key(const char *key)
+{
+    mutex_lock(&lock);
+    strlcpy(status.recovery_key, key != NULL ? key : "", sizeof status.recovery_key);
+    mutex_unlock(&lock);
+}
+
+void keepfiles_recovery_key_delivered(const struct disk_keep_status *given)
+{
+    if (given->recovery_key[0] == '\0')
+        return;
+    mutex_lock(&lock);
+    if (constant_time_equal(status.recovery_key, given->recovery_key,
+                            sizeof status.recovery_key))
+        secure_zero(status.recovery_key, sizeof status.recovery_key);
+    mutex_unlock(&lock);
 }

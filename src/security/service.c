@@ -591,6 +591,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
     case SECURITY_CHECK_EXEC:
         if ((err = user_path(a, path)) < 0)
             return err;
+        if ((err = security_check_budget(me.uid, SECURITY_BUDGET_CHECK_EXEC)) < 0)
+            return err;                 /* (check_budget.c, G8) */
         return exec_policy_check(path);
     case SECURITY_EVENTS: {
         if (!cred_is_root(&me))
@@ -657,6 +659,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         size_t size = c > SECURITY_APP_CHECK_MAX ? SECURITY_APP_CHECK_MAX : (size_t)c;
         if (size > 0 && !user_range_ok(b, size))
             return -EFAULT;
+        if ((err = security_check_budget(me.uid, SECURITY_BUDGET_APP_CHECK)) < 0)
+            return err;                 /* (check_budget.c, G8) */
         char *text = kmalloc(size > 0 ? size : 1);
         if (text == NULL)
             return -ENOMEM;

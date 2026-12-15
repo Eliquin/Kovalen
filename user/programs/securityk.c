@@ -13,10 +13,10 @@
  * Its job is small on purpose - a service that is hard to get wrong:
  * it asks the kernel for work (SECURITY_SERVICE_WAIT) and does it.
  *   REPLACE  write a whole file atomically: NAME.new, synced to the disk,
- *            then renamed over NAME, so a crash leaves the old file or
- *            the new one, never half of one. (FAT can't rename over a
- *            file: NAME goes first; a crash right then leaves NAME.new,
- *            which the kernel reads.)
+ *            then put in NAME's place in one step (file_replace), so a
+ *            crash leaves the old file or the new one, never half of one.
+ *            A NAME.new a crash leaves is dealt with by the kernel at the
+ *            next attach of the store (security/store.c, G8).
  *   APPEND   add lines to one of the store's logs (security.log,
  *            reports.log, an agent's agent-UID-NAME.log); at
  *            SECURITY_LOG_ROTATE bytes the log is rotated first, keeping

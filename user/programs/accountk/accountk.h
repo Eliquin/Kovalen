@@ -28,9 +28,14 @@
 /* What accountk does to the world: the kernel (main.c), or the
  * self-test's stand-in (selftest.c). */
 struct accountk_io {
-    /* The file's bytes: the size, -ENOENT, -ENODEV (no system disk). */
+    /* The file's bytes: the size, -ENOENT, -ESTALE (none, but a damaged
+     * one kept aside), -ENODEV (no system disk), or the disk's error. */
     int64_t  (*store_read)(void *out, size_t size);
     int      (*store_replace)(const void *data, size_t size);
+    /* The damaged file to accounts.damaged-N: N (> 0), or an error. */
+    int      (*store_set_aside)(void);
+    /* Wait a moment (a read error that may pass is tried again). */
+    void     (*pause_ms)(uint64_t ms);
     int      (*publish)(const struct account_svc_entry *list, size_t count);
     /* A line for the security log, about request `request` (0: none). */
     void     (*event)(uint64_t request, uint32_t type, const char *who, const char *text);
@@ -72,6 +77,10 @@ struct accountk_account {
     uint8_t  hash[ACCOUNTK_HASH];
 };
 int    accounts_parse(const char *text, size_t size, struct accountk_account *out);
+/* A damaged file's whole lines (G8): every line that keeps the rules on
+ * its own, root's left out, a name or number twice left out both times.
+ * `out` holds ACCOUNT_LIST_MAX; returns how many. */
+size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out);
 size_t accounts_format(const struct accountk_account *list, char *out, size_t size);
 
 #define ACCOUNTK_DEFAULT_ROOT_PASSWORD  "toor"

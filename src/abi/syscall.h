@@ -306,6 +306,12 @@ enum syscall_number {
                                          * person's Settings (they could not
                                          * be made or shown): read-only, so
                                          * settings are not kept - say so */
+#define LOGIN_FLAG_ACCOUNTS_DAMAGED 32u /* the accounts file is damaged (kept
+                                         * aside): nobody can log in; root
+                                         * gets back in with the recovery key
+                                         * or at the rescue console (G8)    */
+#define LOGIN_FLAG_ACCOUNTS_UNREADABLE 64u /* the accounts file can't be read:
+                                         * the same, until it can be       */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */

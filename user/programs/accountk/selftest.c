@@ -45,10 +45,23 @@ static size_t   events;
 static uint64_t clock_ms = 1000000;
 static uint64_t random_state = 0x9E3779B97F4A7C15ull;
 
+/* The kept-aside copies (STORE_SET_ASIDE), and errors a read gives first. */
+static char     aside[ACCOUNT_SVC_FILE_MAX];
+static int64_t  aside_size;
+static int      asides;                 /* how many were kept aside       */
+static int      aside_answer;           /* < 0: keeping aside fails       */
+static int      read_errors;            /* this many reads fail first...  */
+static int64_t  read_error;             /* ...with this                   */
+static uint64_t paused_ms;
+
 static int64_t t_store_read(void *out, size_t size)
 {
+    if (read_errors > 0) {
+        read_errors--;
+        return read_error;
+    }
     if (store_size < 0)
-        return store_size;
+        return store_size == -ENOENT && asides > 0 ? -ESTALE : store_size;
     if ((size_t)store_size > size)
         return -EFBIG;
     memcpy(out, store, (size_t)store_size);
@@ -67,6 +80,26 @@ static int t_store_replace(const void *data, size_t size)
     store_size = (int64_t)size;
     store_writes++;
     return 0;
+}
+
+static int t_store_set_aside(void)
+{
+    if (aside_answer < 0)
+        return aside_answer;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (store_size < 0)
+        return -ENOENT;
+    memcpy(aside, store, (size_t)store_size);
+    aside_size = store_size;
+    store_size = -ENOENT;
+    return ++asides;
+}
+
+static void t_pause_ms(uint64_t ms)
+{
+    paused_ms += ms;
+    clock_ms += ms;
 }
 
 static int t_publish(const struct account_svc_entry *list, size_t count)
@@ -130,6 +163,8 @@ static int64_t t_recall(void *out, size_t size)
 static const struct accountk_io test_io = {
     .store_read = t_store_read,
     .store_replace = t_store_replace,
+    .store_set_aside = t_store_set_aside,
+    .pause_ms = t_pause_ms,
     .publish = t_publish,
     .event = t_event,
     .random = t_random,
@@ -189,6 +224,9 @@ static void start(uint32_t extra)
     store_size = -ENOENT;
     store_replace_answer = 0;
     store_writes = 0;
+    asides = 0;
+    aside_answer = 0;
+    read_errors = 0;
     kept_len = 0;                       /* a new boot: nothing kept */
     keeps = 0;
     throttle_reset();
@@ -363,21 +401,8 @@ static void test_the_store(void)
     CHECK_EQ(check("ktcarol", "persist me"), 0);
     CHECK(listed("ktdave") == NULL && listed("ktcarol") != NULL, "nothing changed");
 
-    /* A damaged file: the accounts in memory stay, and the log says so. */
-    char saved[ACCOUNT_SVC_FILE_MAX];
-    int64_t saved_size = store_size;
-    memcpy(saved, store, (size_t)saved_size);
-    strlcpy(store, "root:0:0:default::\nroot:0:0:default::\n", sizeof store);
-    store_size = (int64_t)strlen(store);
-    size_t events_before = events;
-    accounts_reload(true);
-    CHECK(events == events_before + 1 && last_event_type == SECURITY_EVENT_RECOVERY,
-          "a damaged file is in the security log");
-    CHECK_EQ(check("ktcarol", "persist me"), 0);
-    memcpy(store, saved, (size_t)saved_size);
-    store_size = saved_size;
-
-    /* The disk goes: memory only, and changes still work. */
+    /* (A damaged file: test_fail_closed.) The disk goes: memory only,
+     * and changes still work. */
     store_size = -ENODEV;
     accounts_reload(true);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);
@@ -635,6 +660,207 @@ static void test_a_flood_of_names_does_not_reset_a_wait(void)
     CHECK(throttle_failed(victim) >= 16000, "its count went to its bucket");
 }
 
+/* ------------------------------------------------- fail closed (G8) -- */
+
+static const struct account_svc_entry *root_entry(void)
+{
+    return listed("root");
+}
+
+static int recover_as(const char *password, uint32_t how)
+{
+    struct account_svc_request r;
+    memset(&r, 0, sizeof r);
+    r.id = next_id++;
+    r.kind = ACCOUNT_REQ_RECOVER;
+    r.flags = how;
+    strlcpy(r.name, "root", sizeof r.name);
+    strlcpy(r.secret, password, sizeof r.secret);
+    accounts_handle(&r, &answer);
+    return (int)answer.result;
+}
+
+/* Root locked, nobody else in, nothing written: what every damaged or
+ * unreadable case must look like. */
+static void check_locked(uint32_t why, size_t writes_before, const char *what)
+{
+    const struct account_svc_entry *root = root_entry();
+    CHECK(root != NULL && (root->flags & (ACCOUNT_ENTRY_STORE_DAMAGED |
+                                          ACCOUNT_ENTRY_STORE_UNREADABLE)) == why,
+          "%s: root is listed as locked (flags %x)", what, root != NULL ? root->flags : 0);
+    CHECK(root == NULL || !(root->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD |
+                                           ACCOUNT_ENTRY_MUST_CHANGE)),
+          "%s: no password flags on a locked root", what);
+    CHECK(listed("ktcarol") == NULL, "%s: only root is listed", what);
+    CHECK_EQ(check("root", "toor"), -EACCES);
+    CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EROFS);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "root", "anything", NULL), -EROFS);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "new one"), -EACCES);
+    CHECK(store_writes == writes_before, "%s: nothing written", what);
+}
+
+static void test_fail_closed(void)
+{
+    /* A good file with root and carol, then damaged on the disk. */
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "root pw"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdan", "dan pw", NULL), 0);
+    /* Damage: a broken root line; carol's line whole, dan's twice. */
+    char good[ACCOUNT_SVC_FILE_MAX];
+    int64_t good_size = store_size;
+    memcpy(good, store, (size_t)good_size);
+    char *root_line = strstr(store, "root:0:0:");
+    CHECK(root_line != NULL, "root's line is there");
+    if (root_line == NULL)
+        return;
+    root_line[5] = 'X';                 /* "root:X:0:..." */
+    char *dan = strstr(store, "ktdan:");
+    char *dan_end = dan != NULL ? strchr(dan, '\n') : NULL;
+    if (dan != NULL && dan_end != NULL && store_size + (dan_end - dan + 1) < (int64_t)sizeof store) {
+        size_t n = (size_t)(dan_end - dan + 1);
+        memcpy(store + store_size, dan, n);
+        store_size += (int64_t)n;
+    }
+    size_t writes = store_writes, events_before = events;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(asides, 1);
+    CHECK(aside_size > 0 && memcmp(aside, good, 5) == 0, "the damaged bytes kept aside");
+    CHECK(events > events_before && last_event_type == SECURITY_EVENT_RECOVERY,
+          "the damage is in the security log");
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "damaged");
+    /* The boot option can't undo it either. */
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | ACCOUNT_SVC_BOOT_RESET_ROOT);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "reset-root-password");
+    /* A restart of accountk (or of the computer): the file is aside and
+     * no new one exists (-ESTALE): still damaged, not a new disk. */
+    CHECK_EQ(asides, 1);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "after a restart");
+    accounts_reload(true);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "after a reload");
+    /* The disk goes and comes: still locked. */
+    accounts_reload(false);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "memory only");
+    accounts_reload(true);
+
+    /* Recovery: only RECOVER, only with an acceptable password. */
+    CHECK_EQ(recover_as("toor", ACCOUNT_REQ_BY_RESCUE), -EINVAL);
+    CHECK_EQ(recover_as("new root", 0), -EINVAL);
+    CHECK_EQ(recover_as("new root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK_EQ(check("root", "new root"), 0);
+    CHECK(store_has("root:0:0:"), "a new file is written");
+    /* After a restart (salvage lost: its lines are in the file aside),
+     * root only. */
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(check("root", "new root"), 0);
+    CHECK_EQ(recover_as("again", ACCOUNT_REQ_BY_RESCUE), -EALREADY);
+
+    /* Salvage within one run: damaged, then recovered - carol (whole)
+     * comes back with her password, dan (twice) does not. */
+    memcpy(store, good, (size_t)good_size);
+    store_size = good_size;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    dan = strstr(store, "ktdan:");
+    dan_end = dan != NULL ? strchr(dan, '\n') : NULL;
+    if (dan != NULL && dan_end != NULL) {
+        size_t n = (size_t)(dan_end - dan + 1);
+        memcpy(store + store_size, dan, n);
+        store_size += (int64_t)n;
+    }
+    asides = 0;
+    accounts_reload(true);
+    CHECK_EQ(asides, 1);
+    CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
+    CHECK_EQ(recover_as("key-like recovery", ACCOUNT_REQ_BY_RECOVERY_KEY), 0);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
+    CHECK(listed("ktdan") == NULL, "a line twice is kept neither time");
+    CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "the new file has carol, not dan");
+
+    /* Too big, or not a file: damaged too. */
+    start(0);
+    store_size = 0;
+    read_errors = 1;
+    read_error = -EFBIG;
+    accounts_reload(true);
+    CHECK_EQ(root_entry() != NULL ? root_entry()->flags : 0, ACCOUNT_ENTRY_STORE_DAMAGED);
+
+    /* The aside fails: the file stays in place, never written over, and a
+     * recovery holds in memory only. */
+    start(0);
+    strlcpy(store, "garbage\n", sizeof store);
+    store_size = (int64_t)strlen(store);
+    aside_answer = -EIO;
+    writes = store_writes;
+    accounts_reload(true);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "can't keep aside");
+    CHECK_EQ(recover_as("rescued", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK_EQ(check("root", "rescued"), 0);
+    CHECK(store_writes == writes && memcmp(store, "garbage\n", 8) == 0,
+          "the damaged file is not written over");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);   /* memory only */
+    CHECK(store_writes == writes, "memory only after it");
+}
+
+static void test_unreadable(void)
+{
+    /* A read error that passes: tried again, nothing locked. */
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
+    read_errors = 2;
+    read_error = -EBUSY;
+    paused_ms = 0;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK(paused_ms > 0, "waited between the tries");
+    /* A disk that can't be read: locked, not kept aside, not written. */
+    size_t writes = store_writes;
+    read_errors = 1000;
+    read_error = -EIO;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(asides, 0);
+    check_locked(ACCOUNT_ENTRY_STORE_UNREADABLE, writes, "unreadable");
+    /* It reads again: unlocked, at the next login try after the pause. */
+    read_errors = 0;
+    clock_ms += 6000;
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK(root_entry() != NULL && !(root_entry()->flags & (ACCOUNT_ENTRY_STORE_DAMAGED |
+                                                            ACCOUNT_ENTRY_STORE_UNREADABLE)),
+          "unlocked once it reads");
+    /* Unreadable, then recovered: the file is kept aside first. */
+    read_errors = 1000;
+    accounts_reload(true);
+    read_errors = 0;
+    CHECK_EQ(recover_as("after io", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK_EQ(asides, 1);
+    CHECK_EQ(check("root", "after io"), 0);
+    CHECK(store_has("root:0:0:"), "a new file");
+    /* A new disk with no file at all is not damage. */
+    start(0);
+    CHECK_EQ(check("root", "toor"), 0);
+}
+
+static void test_salvage(void)
+{
+    static struct accountk_account list[ACCOUNT_LIST_MAX];
+    static const char text[] =
+        "# comment\n"
+        "root:0:0:garbage\n"
+        "alice:1000:1000:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n"
+        "bad line\n"
+        "bob:1001:1001:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n"
+        "carl:1001:1001:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n";
+    CHECK_EQ(accounts_salvage(text, sizeof text - 1, list), 1);
+    CHECK(strcmp(list[0].name, "alice") == 0, "alice kept; bob and carl share 1001");
+    CHECK_EQ(accounts_salvage("", 0, list), 0);
+}
+
 int accountk_selftest(void)
 {
     accountk_io = &test_io;
@@ -646,6 +872,9 @@ int accountk_selftest(void)
     test_reset_root();
     test_the_file_is_read_strictly();
     test_requests_from_a_broken_kernel();
+    test_fail_closed();
+    test_unreadable();
+    test_salvage();
     test_waits_grow_up_to_30_s();
     test_the_check_keeps_the_wait();
     test_names_in_one_bucket_keep_separate_waits();

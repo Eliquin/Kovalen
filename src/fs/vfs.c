@@ -649,6 +649,13 @@ static int mount_on_folder(const char *normal, struct filesystem *fs, const char
     err = stat_locked(under_fs, under, &cred, &info);
     if (err == 0 && info.type != FILE_TYPE_DIR)
         err = -ENOTDIR;
+    /* Never over the security store, a folder in it, or one that holds
+     * it (G8): a mount there would hide the real store behind another
+     * file system's folder, where the guard's marker isn't - and root's
+     * programs could write "the accounts" there. The guard knows the
+     * store by its marker, however the path is spelled. */
+    if (err == 0)
+        err = security_store_guard(under_fs, under);
     if (err == 0)
         err = add_mount(normal, fs, root, bind, under_fs, under);
     mutex_unlock(&under_fs->lock);

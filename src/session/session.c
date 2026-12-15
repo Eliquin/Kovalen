@@ -172,6 +172,11 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
                     (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0) |
                     (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
                     (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
+        uint32_t locked = account_store_locked();
+        if (locked & ACCOUNT_ENTRY_STORE_DAMAGED)
+            out.flags |= LOGIN_FLAG_ACCOUNTS_DAMAGED;
+        if (locked & ACCOUNT_ENTRY_STORE_UNREADABLE)
+            out.flags |= LOGIN_FLAG_ACCOUNTS_UNREADABLE;
         out.accounts = (uint32_t)account_people_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
@@ -417,6 +422,77 @@ static void console_logged_in(const char *name, struct cred who)
     spin_unlock_irqrestore(&state_lock, flags);
 }
 
+/*
+ * FAIL CLOSED (G8; proc/accounts.h): the accounts file is damaged or
+ * can't be read, so nobody can log in. Said before every "login:".
+ */
+static void say_accounts_locked(uint32_t locked)
+{
+    shell_color(SHELL_RED);
+    kprintf("THE ACCOUNTS FILE %s: nobody can log in, root neither.\n",
+            locked & ACCOUNT_ENTRY_STORE_DAMAGED ? "IS DAMAGED (kept aside, not written over)"
+                                                 : "CAN'T BE READ");
+    shell_color(SHELL_GRAY);
+    if (vault_present())
+        kprintf("Log in as root with the encrypted homes' recovery key as the password: it\n"
+                "becomes root's password, and the accounts are written again.\n");
+    else if (session_rescue_active())
+        kprintf("This computer has no encrypted homes: here, at the rescue console, root may\n"
+                "be given a new password - log in as root and leave the password empty.\n");
+    else
+        kprintf("Start the boot menu's entry \"Kovalen (rescue console)\" to give root a new\n"
+                "password (or log in as root with the recovery key, if the homes are\n"
+                "encrypted).\n");
+}
+
+/*
+ * The rescue console's recovery (G8): root, an empty password, a locked
+ * accounts file, NO encrypted homes. Whoever sits here could take the
+ * disk out and delete the file on another computer (README.md, "If you
+ * lock yourself out"), so this gives nobody more than they have; with
+ * encrypted homes the accounts are inside the volume and only the
+ * recovery key gets root back. A new password twice, then RECOVER.
+ */
+static bool rescue_recovery(struct cred *who)
+{
+    if (!session_rescue_active() || vault_present() || account_store_locked() == 0)
+        return false;
+    char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
+            "built-in one). The people whose lines in the damaged file are whole get their\n"
+            "accounts back; a new accounts file is written.\n", LOGIN_NEW_PASSWORD_MIN);
+    for (int tries = 0; tries < 5; tries++) {
+        kprintf("New password for root: ");
+        shell_read_secret(fresh, sizeof fresh);
+        kprintf("The same again: ");
+        shell_read_secret(again, sizeof again);
+        bool same = strcmp(fresh, again) == 0;
+        secure_zero(again, sizeof again);
+        if (!same) {
+            kprintf("The two don't match.\n");
+        } else if (!account_new_password_acceptable(fresh)) {
+            kprintf("Not that one: at least %d characters, no control characters, and not "
+                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+        } else {
+            int err = account_recover_root(fresh, ACCOUNT_REQ_BY_RESCUE);
+            int checked = err == 0 ? account_check_password("root", fresh, who) : err;
+            secure_zero(fresh, sizeof fresh);
+            security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                           "rescue console: the accounts were recovered (%s)",
+                           checked == 0 ? "root has a new password" : error_name(checked));
+            if (checked == 0) {
+                kprintf("Recovered: root has the new password. The damaged file is in the "
+                        "store\nas accounts.damaged-N.\n");
+                return true;
+            }
+            kprintf("The recovery failed: %s\n", error_name(checked));
+            return false;
+        }
+        secure_zero(fresh, sizeof fresh);
+    }
+    return false;
+}
+
 /* "login:" until someone gets in (true) - or, in the rescue console,
  * until it turns out the account service isn't running (false: the
  * rescue decides what then). */
@@ -424,7 +500,10 @@ static bool login_console(void)
 {
     char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n");
-    if (vault_present() && !vault_is_open())
+    uint32_t locked = account_store_locked();
+    if (locked != 0)
+        say_accounts_locked(locked);
+    else if (vault_present() && !vault_is_open())
         kprintf("(the homes are encrypted: the first login opens them; if every password "
                 "is forgotten, log in as root with the recovery key)\n");
     else if (account_must_change_password("root"))
@@ -442,7 +521,12 @@ static bool login_console(void)
         kprintf("Password: ");
         shell_read_secret(secret, sizeof secret);
         struct cred who;
-        int err = account_check_password(name, secret, &who);
+        int err;
+        if (secret[0] == '\0' && strcmp(name, "root") == 0 && session_rescue_active() &&
+            !vault_present() && account_store_locked() != 0)
+            err = rescue_recovery(&who) ? 0 : -EACCES;
+        else
+            err = account_check_password(name, secret, &who);
         if (err == -EAGAIN) {
             /* Someone else tried this name meanwhile: wait, then once more. */
             console_wait(name);
@@ -466,7 +550,9 @@ static bool login_console(void)
             kprintf("It is started again by itself; try again in a moment.\n\n");
             continue;
         }
-        if (err == -EAGAIN)
+        if (account_store_locked() != 0 && err != -EAGAIN)
+            say_accounts_locked(account_store_locked());
+        else if (err == -EAGAIN)
             kprintf("Too many wrong passwords; wait and try again.\n\n");
         else if (err == -ENOKEY)
             kprintf("Your account has no key to the encrypted homes yet. Ask root to set "

@@ -5,8 +5,8 @@
  *   found     the partition with a READY header (referenced), or NULL
  *   found_id  its volume id
  *   volume    the open volume, or NULL
- *   failures  wrong passwords since the last right one; the next try is
- *             allowed at next_try_ms
+ *   failures  wrong passwords since the volume last opened (for
+ *             `homes status`); the WAITS are per name (below)
  * `state_lock` guards these and is never held while calling out (storage,
  * homes, the accounts); `work_lock` serialises the long operations
  * (opening, slot changes, setup) and is taken first.
@@ -32,6 +32,7 @@
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/sha256.h"
+#include "lib/random.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/path_join.h"
@@ -49,7 +50,6 @@ static struct block_device *found;
 static uint8_t found_id[16];
 static struct crypt_volume *volume;
 static uint32_t failures;
-static uint64_t next_try_ms;
 static bool hidden;                     /* vault_test_forget, vault_lock(forget):
                                          * not looked for */
 static bool closing;                    /* vault_lock: not /home's place now */
@@ -200,29 +200,167 @@ static int mount_volume(struct crypt_volume *v)
     return err;
 }
 
-uint64_t vault_wait_ms(void)
+/*
+ * THE WAIT AFTER WRONG PASSWORDS, PER NAME (G8; as accountk's throttle,
+ * user/programs/accountk/throttle.c). Until G8 there was one count for
+ * the whole volume: anyone typing wrong passwords for a made-up name made
+ * everyone - the owner too - wait. Now each name has its own record,
+ * found by a keyed digest of the name (HMAC-SHA-256, a key chosen at the
+ * first use), never the name itself: what is typed as a name is often a
+ * password typed into the wrong field.
+ *   - none for the first three wrong ones, then 1, 2, 4 ... s, at most a
+ *     minute; forgotten after FORGET_MS without a wrong one, and when the
+ *     name opens the volume;
+ *   - the table can fill up with made-up names. A record whose wait still
+ *     runs is never taken; otherwise the one that failed longest ago is,
+ *     but its count goes into one of WAIT_BUCKETS records (by its digest:
+ *     the larger count and the later time win), and a name that gets a
+ *     new record starts from its bucket - so pushing "root" out gives it
+ *     back no free tries. When every record is in a running wait, a new
+ *     name uses its bucket directly. Sharing a bucket only ever slows a
+ *     guesser down.
+ * The same record counts a recovery key tried for root while the volume
+ * is open (vault_recovery_key_check).
+ */
+#define WAIT_NAMES      32
+#define WAIT_BUCKETS    16
+#define WAIT_FREE       3
+#define WAIT_MAX_MS     60000
+#define FORGET_MS       (15ull * 60 * 1000)
+
+struct wait_record {
+    uint32_t failures;
+    uint64_t next_try_ms;
+    uint64_t last_ms;                   /* the last wrong one             */
+};
+
+struct name_wait {
+    bool    used;
+    uint8_t id[SHA256_SIZE];
+    struct wait_record r;
+};
+
+/* --- under state_lock --- */
+static struct name_wait   waits[WAIT_NAMES];
+static struct wait_record buckets[WAIT_BUCKETS];
+static uint8_t            wait_key[32];
+static bool               have_wait_key;
+
+static void name_id(const char *name, uint8_t id[SHA256_SIZE])
 {
+    if (!have_wait_key) {
+        random_bytes(wait_key, sizeof wait_key);
+        have_wait_key = true;
+    }
+    hmac_sha256(wait_key, sizeof wait_key, name, strnlen(name, 256), id);
+}
+
+/* A record nobody needs any more counts as nothing. */
+static void forget_if_old(struct wait_record *r, uint64_t now)
+{
+    if (r->failures > 0 && now >= r->last_ms + FORGET_MS && now >= r->next_try_ms)
+        memset(r, 0, sizeof *r);
+}
+
+static void fold(struct wait_record *into, const struct wait_record *r)
+{
+    if (r->failures > into->failures)
+        into->failures = r->failures;
+    if (r->next_try_ms > into->next_try_ms)
+        into->next_try_ms = r->next_try_ms;
+    if (r->last_ms > into->last_ms)
+        into->last_ms = r->last_ms;
+}
+
+/* state_lock held: `name`'s record; with `make`, one is found for it (see
+ * above), else NULL when it has none. */
+static struct wait_record *wait_of_locked(const char *name, bool make, uint64_t now)
+{
+    uint8_t id[SHA256_SIZE];
+    name_id(name, id);
+    struct wait_record *bucket = &buckets[id[0] % WAIT_BUCKETS];
+    forget_if_old(bucket, now);
+    struct name_wait *free_one = NULL, *oldest = NULL;
+    for (size_t i = 0; i < WAIT_NAMES; i++) {
+        struct name_wait *w = &waits[i];
+        if (w->used) {
+            forget_if_old(&w->r, now);
+            if (memcmp(w->id, id, sizeof id) == 0)
+                return &w->r;
+            if (w->r.next_try_ms <= now && (oldest == NULL || w->r.last_ms < oldest->r.last_ms))
+                oldest = w;
+        } else if (free_one == NULL) {
+            free_one = w;
+        }
+    }
+    if (!make)
+        return bucket->failures > 0 ? bucket : NULL;
+    struct name_wait *w = free_one != NULL ? free_one : oldest;
+    if (w == NULL)
+        return bucket;                  /* every record in a running wait */
+    if (w->used)
+        fold(&buckets[w->id[0] % WAIT_BUCKETS], &w->r);
+    w->used = true;
+    memcpy(w->id, id, sizeof id);
+    w->r = *bucket;                     /* starts where its bucket is */
+    return &w->r;
+}
+
+static void forget_all_waits_locked(void)
+{
+    memset(waits, 0, sizeof waits);
+    memset(buckets, 0, sizeof buckets);
+}
+
+/* state_lock held: how long `name` must still wait. */
+static uint64_t wait_ms_locked(const char *name, uint64_t now)
+{
+    struct wait_record *r = wait_of_locked(name, false, now);
+    return r != NULL && r->next_try_ms > now ? r->next_try_ms - now : 0;
+}
+
+uint64_t vault_wait_ms(const char *name)
+{
+    if (name == NULL)
+        return 0;
     mutex_lock(&state_lock);
-    uint64_t now = timer_uptime_ms();
-    uint64_t wait = next_try_ms > now ? next_try_ms - now : 0;
+    uint64_t wait = wait_ms_locked(name, timer_uptime_ms());
     mutex_unlock(&state_lock);
     return wait;
 }
 
-/* The wait after a wrong password: none for the first three, then 1, 2,
- * 4 ... seconds, at most a minute. */
+/* The wait after a wrong password for `name`. */
 static void wrong_password(const char *name)
 {
     mutex_lock(&state_lock);
+    uint64_t now = timer_uptime_ms();
+    struct wait_record *r = wait_of_locked(name, true, now);
+    r->failures++;
+    uint32_t over = r->failures > WAIT_FREE ? r->failures - WAIT_FREE - 1 : 0;
+    uint64_t wait = r->failures <= WAIT_FREE ? 0 : 1000ull << (over < 6 ? over : 6);
+    if (wait > WAIT_MAX_MS)
+        wait = WAIT_MAX_MS;
+    r->next_try_ms = now + wait;
+    r->last_ms = now;
+    uint32_t count = r->failures;
     failures++;
-    uint64_t wait = failures <= 3 ? 0 : 1000ull << (failures - 4 < 6 ? failures - 4 : 6);
-    if (wait > 60000)
-        wait = 60000;
-    next_try_ms = timer_uptime_ms() + wait;
-    uint32_t count = failures;
     mutex_unlock(&state_lock);
     security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
                    "a wrong password for the encrypted homes (%u in a row)", count);
+}
+
+/* `name` was right: its record goes. */
+static void right_password(const char *name)
+{
+    mutex_lock(&state_lock);
+    uint64_t now = timer_uptime_ms();
+    struct wait_record *r = wait_of_locked(name, false, now);
+    bool own = false;
+    for (size_t i = 0; i < WAIT_NAMES && r != NULL && !own; i++)
+        own = &waits[i].r == r;
+    if (own)
+        memset(r, 0, sizeof *r);        /* (a shared bucket stays) */
+    mutex_unlock(&state_lock);
 }
 
 int vault_before_password_check(const char *name, const char *password)
@@ -236,8 +374,7 @@ int vault_before_password_check(const char *name, const char *password)
     struct block_device *dev = volume == NULL ? found : NULL;
     if (dev != NULL)
         block_hold(dev);
-    uint64_t now = timer_uptime_ms();
-    bool wait = next_try_ms > now;
+    bool wait = dev != NULL && wait_ms_locked(name, timer_uptime_ms()) > 0;
     mutex_unlock(&state_lock);
     if (dev == NULL) {
         mutex_unlock(&work_lock);
@@ -277,8 +414,8 @@ int vault_before_password_check(const char *name, const char *password)
     mutex_lock(&state_lock);
     volume = v;
     failures = 0;
-    next_try_ms = 0;
     mutex_unlock(&state_lock);
+    right_password(recovered ? "root" : name);
     klog_ok("Homes: the encrypted homes are open (by %s's %s)", name,
             recovered ? "recovery key" : "password");
     int mounted = mount_volume(v);
@@ -292,7 +429,7 @@ int vault_before_password_check(const char *name, const char *password)
         /* Root's password is forgotten: the recovery key is root's
          * password now (and so wraps root's slot too). */
         struct cred saved = cred_begin_system_work();
-        int set = account_set_password("root", password);
+        int set = account_root_recovery_key_used(password);
         cred_end_system_work(saved);
         if (set == 0) {
             mutex_lock(&state_lock);
@@ -344,6 +481,33 @@ static void note_root_password(const char *password)
     mutex_lock(&state_lock);
     root_has_recovery_key = is_key;
     mutex_unlock(&state_lock);
+}
+
+int vault_recovery_key_check(const char *password)
+{
+    if (password == NULL)
+        return -EINVAL;
+    mutex_lock(&state_lock);
+    bool wait = wait_ms_locked("root", timer_uptime_ms()) > 0;
+    mutex_unlock(&state_lock);
+    if (wait)
+        return -EAGAIN;
+    char key[40];
+    bool shaped = crypt_recovery_normalize(password, key, sizeof key);
+    int err = -EACCES;
+    mutex_lock(&work_lock);
+    struct crypt_volume *v = volume;
+    if (v == NULL)
+        err = -ENOENT;
+    else if (shaped)
+        err = crypt_check(crypt_under(v), CRYPT_RECOVERY, key) == 0 ? 0 : -EACCES;
+    mutex_unlock(&work_lock);
+    secure_zero(key, sizeof key);
+    if (err == -EACCES)
+        wrong_password("root");
+    else if (err == 0)
+        right_password("root");
+    return err;
 }
 
 bool vault_root_password_is_recovery_key(void)
@@ -1123,7 +1287,7 @@ int vault_test_forget(void)
         volume = NULL;
         found = NULL;
         failures = 0;
-        next_try_ms = 0;
+        forget_all_waits_locked();
         root_has_recovery_key = false;  /* (not known after a restart) */
         memset(found_id, 0, sizeof found_id);
         mutex_unlock(&state_lock);

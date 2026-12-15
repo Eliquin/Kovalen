@@ -67,11 +67,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define APPS_MAX              32          /* the list fits SECURITY_REQUEST_DATA_MAX */
+#define APPS_MAX              32          /* the list fits SECURITY_REQUEST_DATA_MAX:
+                                           * apps_list.c checks it at compile time */
 #define APPS_NAME_MAX         32          /* bytes, without the '\0'           */
 #define APPS_PROGRAM_MAX      127
 #define APPS_GEN_DIGITS       16
 #define APPS_HASH_HEX         128
+/* One line of the list at its longest: "app" TAB NAME TAB GEN TAB
+ * PROGRAM TAB B2 NL. */
+#define APPS_LIST_LINE_MAX    (3 + 1 + APPS_NAME_MAX + 1 + APPS_GEN_DIGITS + 1 + \
+                               APPS_PROGRAM_MAX + 1 + APPS_HASH_HEX + 1)
 #define APPS_LIST_FILE        "installed-apps"   /* in the security store     */
 #define APPS_LIST_HEADER      "kovalen-installed-apps 1"
 #define APPS_MANIFEST_HEADER  "kovalen-app-manifest 1"
