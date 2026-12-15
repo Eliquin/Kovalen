@@ -803,6 +803,16 @@ static void part_power(struct writer *w, const struct snapshot *snap,
     put_rows(w, rows, power_policy_rows(snap, rows, 16));
     put(w, "Display backlight:\n");
     put_rows(w, rows, power_backlight_rows(snap, rows, 16));
+    /* The power kit (docs/POWER.md): each value says what it is. */
+    static struct info_row kit[40];
+    put(w, "Where the power goes:\n");
+    put_rows(w, kit, power_where_rows(snap, kit, 40));
+    put(w, "Wake-ups (per second):\n");
+    put_rows(w, kit, power_wakeup_rows(snap, kit, 40));
+    put(w, "Energy per program:\n");
+    put_rows(w, kit, power_app_rows(snap, kit, 40));
+    put(w, "Devices:\n");
+    put_rows(w, kit, power_device_rows(snap, kit, 40));
 }
 
 /* What the firmware's ACPI code describes and says (read only). */

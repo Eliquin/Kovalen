@@ -4,9 +4,18 @@
  * levels the kernel acts on, the display backlight as the firmware sees it,
  * and the fans (the firmware's).
  *
+ * The power kit's cards (docs/POWER.md): where the power goes (the
+ * battery, the package and its parts side by side - never added - the
+ * platform, the rest as an estimate), the processor's energy and idle
+ * states (the owner's card: every cpu.power.* and idle sensor), the
+ * busiest wake-up sources, the estimate per program, and the devices'
+ * power states. Every value says what it is: measured power, measured
+ * energy, estimate, activity only, or unavailable with the reason.
+ *
  * Everything comes from the kernel's kept answers - HWINFO_POWER (the
- * power service: _BST, _BIX, _PSR, _LID) and HWINFO_FIRMWARE (the
- * backlight's _BCL and _BQC) - through the snapshot; the graph is the
+ * power service: _BST, _BIX, _PSR, _LID), HWINFO_FIRMWARE (the
+ * backlight's _BCL and _BQC) and the power kit's (HWINFO_ENERGY and the
+ * rest, sample.c's build_power_kit) - through the snapshot; the graph is the
  * battery rate sensor's history (sample.c keeps it, one value a sample).
  * Nothing here changes anything: the lid's setting is in Settings >
  * Power, and the brightness slider (the panel's pop-over, Settings >
@@ -175,6 +184,246 @@ size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, 
     return n;
 }
 
+/* ------------------------------------------------------- the power kit -- */
+
+#define DOT " \xC2\xB7 "
+
+static const struct sensor *sensor_of(const struct snapshot *snap, const char *key)
+{
+    for (uint32_t i = 0; i < snap->sensor_count; i++)
+        if (strcmp(snap->sensors[i].key, key) == 0)
+            return &snap->sensors[i];
+    return NULL;
+}
+
+/* A sensor's value and what it is ("measured power", "estimate"), or
+ * "unavailable - why". Never adds two sensors together. */
+static void sensor_row(struct info_row *rows, size_t *n, size_t max, const struct snapshot *snap,
+                       const char *key, const char *label, const char *kind)
+{
+    const struct sensor *sen = sensor_of(snap, key);
+    char v[32], a[32];
+    if (sen == NULL) {
+        ROW(rows, *n, max, label, COLOR_NONE, "unavailable" DOT "not reported by this kernel");
+    } else if (!sen->valid) {
+        ROW(rows, *n, max, label, COLOR_NONE, "unavailable" DOT "%s", sen->reason);
+    } else {
+        format_value((enum unit)sen->unit, sen->value, v, sizeof v);
+        if (sen->has_stats) {
+            format_value((enum unit)sen->unit, sen->avg, a, sizeof a);
+            ROW(rows, *n, max, label, LOOK_TEXT, "%s" DOT "%s (since start: avg %s)", v, kind, a);
+        } else {
+            ROW(rows, *n, max, label, LOOK_TEXT, "%s" DOT "%s", v, kind);
+        }
+    }
+}
+
+void power_cst_limit_text(const struct hwinfo_energy *e, char *out, size_t size)
+{
+    const char *lock = e->cst_locked ? ", locked by the firmware" : ", not locked";
+    if (!(e->flags & HWINFO_ENERGY_CST_CONFIG))
+        snprintf(out, size, "unavailable" DOT "%s",
+                 (e->flags & HWINFO_ENERGY_HYPERVISOR) ? "a virtual machine"
+                                                       : "MSR 0xE2 not read on this processor");
+    else if (e->cst_limit == HWINFO_PC_LIMIT_UNKNOWN)
+        snprintf(out, size, "raw 0x%llx%s (encoding not known for this model)",
+                 (unsigned long long)e->pkg_cst_config, lock);
+    else if (e->cst_limit == 0)
+        snprintf(out, size, "no package C-state allowed%s", lock);
+    else
+        snprintf(out, size, "down to PC%u%s", e->cst_limit, lock);
+}
+
+/* "Where the power goes": the battery (the whole system), the package
+ * and its parts side by side, the platform, the rest as an estimate. */
+size_t power_where_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
+{
+    size_t n = 0;
+    if (!snap->kit_valid) {
+        ROW(rows, n, max, "Power kit", COLOR_NONE,
+            "unavailable" DOT "this kernel has no HWINFO_ENERGY");
+        return n;
+    }
+    sensor_row(rows, &n, max, snap, "power.system", "System (battery)", "measured power");
+    sensor_row(rows, &n, max, snap, "cpu.power.pkg", "Package", "measured power");
+    sensor_row(rows, &n, max, snap, "cpu.power.cores", "  of it: cores", "measured power");
+    sensor_row(rows, &n, max, snap, "cpu.power.gfx", "  of it: graphics", "measured power");
+    sensor_row(rows, &n, max, snap, "cpu.power.dram", "Memory (DRAM)", "measured power");
+    sensor_row(rows, &n, max, snap, "cpu.power.psys", "Platform (PSys)", "measured power");
+    sensor_row(rows, &n, max, snap, "power.rest", "Rest of platform", "estimate: battery - package");
+    const struct hwinfo_battery_meter *b = &snap->energy.battery;
+    if (b->flags & HWINFO_BMETER_PRESENT) {
+        char e[32] = "";
+        if (b->integrated_ms > 0)
+            snprintf(e, sizeof e, "%llu.%03llu Wh", (unsigned long long)(b->integrated_uwh / 1000000),
+                     (unsigned long long)(b->integrated_uwh / 1000 % 1000));
+        uint64_t age = snap->energy.now_ms > b->sample_ms ? snap->energy.now_ms - b->sample_ms : 0;
+        if (b->integrated_ms > 0)
+            ROW(rows, n, max, "Drawn since boot", LOOK_TEXT,
+                "%s over %llu min on battery" DOT "measured energy", e,
+                (unsigned long long)(b->integrated_ms / 60000));
+        ROW(rows, n, max, "Battery readings", LOOK_TEXT_2,
+            "%llu since boot, every %u s; the last %llu s ago", (unsigned long long)b->samples,
+            b->poll_ms / 1000, (unsigned long long)(age / 1000));
+    }
+    char cst[96];
+    power_cst_limit_text(&snap->energy, cst, sizeof cst);
+    ROW(rows, n, max, "C-state limit", (snap->energy.flags & HWINFO_ENERGY_DECODED_CST) &&
+                                           snap->energy.cst_limit < 8 ? LOOK_WARNING : LOOK_TEXT,
+        "%s (MSR 0xE2)", cst);
+    return n;
+}
+
+/* The owner's card: every "cpu.power." and "cpu.idle." / "cpu.pc" sensor
+ * as the kernel reported it - RAPL is measured energy turned into watts,
+ * the idle rows the share of time asleep. From the snapshot only. */
+size_t power_cpu_energy_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
+{
+    size_t n = 0;
+    for (uint32_t i = 0; i < snap->sensor_count; i++) {
+        const struct sensor *sen = &snap->sensors[i];
+        bool power = strncmp(sen->key, "cpu.power.", 10) == 0;
+        if (!power && strncmp(sen->key, "cpu.idle.", 9) != 0 && strncmp(sen->key, "cpu.pc", 6) != 0)
+            continue;
+        char label[32];
+        strlcpy(label, sen->name, sizeof label);
+        sensor_row(rows, &n, max, snap, sen->key, label,
+                   power ? "measured power"
+                   : sen->unit == UNIT_PERCENT ? "measured residency" : "measured");
+    }
+    if (n == 0)
+        ROW(rows, n, max, "Processor", COLOR_NONE, "No CPU power sensors were reported by the kernel.");
+    return n;
+}
+
+size_t power_wakeup_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
+{
+    size_t n = 0;
+    if (!snap->kit_valid) {
+        ROW(rows, n, max, "Wake-ups", COLOR_NONE, "unavailable" DOT "this kernel does not count them");
+        return n;
+    }
+    if (!snap->wake_valid) {
+        ROW(rows, n, max, "Wake-ups", COLOR_NONE, "waiting for the second sample");
+        return n;
+    }
+    char v[32];
+    format_value(UNIT_PER_SECOND, (int64_t)snap->wake_total_milli, v, sizeof v);
+    ROW(rows, n, max, "All sources", LOOK_TEXT_2, "%s" DOT "activity only (they overlap: an "
+        "interrupt often wakes a thread)", v);
+    for (uint32_t i = 0; i < snap->wake_count && i < WAKE_TOP; i++) {
+        const struct wake_source *w = &snap->wake[i];
+        format_value(UNIT_PER_SECOND, w->per_s_milli, v, sizeof v);
+        ROW(rows, n, max, w->kind, LOOK_TEXT, "%s" DOT "%s", v, w->name);
+    }
+    return n;
+}
+
+/* The PCI functions that keep power: awake (D0), links that could save
+ * power (ASPM) but don't, functions left alone. */
+size_t power_device_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
+{
+    size_t n = 0;
+    if (!snap->devpower_valid) {
+        ROW(rows, n, max, "Devices", COLOR_NONE, "unavailable" DOT "this kernel does not report them");
+        return n;
+    }
+    uint32_t awake = 0, d3 = 0, no_pm = 0, aspm_off = 0;
+    for (uint32_t i = 0; i < snap->devpower_count; i++) {
+        const struct hwinfo_devpower_fn *f = &snap->devpower[i];
+        if (f->status != HWINFO_DEVPOWER_READ)
+            continue;
+        if (f->d_state == 0)
+            awake++;
+        else if (f->d_state == 3)
+            d3++;
+        else if (f->d_state == 0xFF)
+            no_pm++;
+        if ((f->link_flags & HWINFO_LINK_PCIE) && f->aspm_support && !f->aspm_control)
+            aspm_off++;
+    }
+    ROW(rows, n, max, "PCI functions", LOOK_TEXT,
+        "%u awake (D0), %u asleep (D3), %u without power management" DOT "state", awake, d3,
+        no_pm);
+    ROW(rows, n, max, "PCIe links", aspm_off ? LOOK_WARNING : LOOK_TEXT,
+        "%u could save power (ASPM) but have it off" DOT "state", aspm_off);
+    for (uint32_t i = 0; i < snap->devpower_count; i++) {
+        const struct hwinfo_devpower_fn *f = &snap->devpower[i];
+        char label[32];
+        snprintf(label, sizeof label, "%02x:%02x.%u", f->bus, f->slot, f->function);
+        if (f->status == HWINFO_DEVPOWER_SKIPPED) {
+            ROW(rows, n, max, label, COLOR_NONE, "%04x:%04x" DOT "unavailable" DOT "%s", f->vendor,
+                f->device, f->why);
+        } else if ((f->link_flags & HWINFO_LINK_PCIE) && f->aspm_support && !f->aspm_control) {
+            ROW(rows, n, max, label, LOOK_TEXT, "%04x:%04x %s" DOT "D%u, ASPM off (supports%s%s)",
+                f->vendor, f->device, f->driver[0] ? f->driver : "(no driver)",
+                f->d_state == 0xFF ? 0 : f->d_state,
+                (f->aspm_support & HWINFO_ASPM_L0S) ? " L0s" : "",
+                (f->aspm_support & HWINFO_ASPM_L1) ? " L1" : "");
+        }
+    }
+    if (snap->devpower_flags & HWINFO_DEVPOWER_DGPU_OFF)
+        ROW(rows, n, max, "Discrete GPU", LOOK_TEXT_2, "dgpu=off: powered off, its configuration "
+            "space is not read");
+    else
+        ROW(rows, n, max, "Discrete GPU", LOOK_TEXT_2, "its power: the D-state only (no NVIDIA "
+            "driver: no energy, clock or load readings)");
+    ROW(rows, n, max, "Not covered", LOOK_TEXT_3, "NVMe power states (APST), Bluetooth, fan "
+        "speeds: unavailable (docs/POWER.md)");
+    return n;
+}
+
+size_t power_app_rows(const struct snapshot *snap, struct info_row *rows, size_t max)
+{
+    size_t n = 0;
+    if (!snap->apps_valid) {
+        ROW(rows, n, max, "Programs", COLOR_NONE, "unavailable" DOT "this kernel does not estimate it");
+        return n;
+    }
+    if (!(snap->apps_flags & HWINFO_APP_ENERGY_ON)) {
+        ROW(rows, n, max, "Programs", COLOR_NONE, "unavailable" DOT "%s", snap->apps_why);
+        return n;
+    }
+    if (snap->apps_kernel_mw < 0) {
+        ROW(rows, n, max, "Programs", COLOR_NONE, "waiting for the second sample");
+        return n;
+    }
+    char v[32];
+    for (uint32_t i = 0; i < snap->app_count && i < APP_TOP; i++) {
+        const struct app_power *a = &snap->apps[i];
+        format_value(UNIT_WATT, a->mw, v, sizeof v);
+        ROW(rows, n, max, a->name, LOOK_TEXT, "%s now, %llu.%03llu J since it started" DOT
+            "estimate", v, (unsigned long long)(a->energy_uj / 1000000),
+            (unsigned long long)(a->energy_uj / 1000 % 1000));
+    }
+    format_value(UNIT_WATT, snap->apps_kernel_mw, v, sizeof v);
+    ROW(rows, n, max, "The kernel", LOOK_TEXT_2, "%s now" DOT "estimate", v);
+    if (snap->apps_others_mw > 0) {
+        format_value(UNIT_WATT, snap->apps_others_mw, v, sizeof v);
+        ROW(rows, n, max, "Other accounts", LOOK_TEXT_2, "%s now" DOT "estimate", v);
+    }
+    return n;
+}
+
+/* A card with a line under its title saying what its numbers are. */
+static int32_t kit_card(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *title,
+                        const char *subtitle, const struct info_row *rows, size_t n, bool draw)
+{
+    int32_t sub_h = text_height(fonts.normal, w - 32, subtitle);
+    int32_t h = 48 + sub_h + 6 + (int32_t)n * ROW_H + 8;
+    if (!draw)
+        return h;
+    look_card(s, gfx_rect_make(x, y, w, h));
+    gfx_draw_text(s, fonts.medium, x + 16, y + 14, title, LOOK_TEXT);
+    gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x + 16, y + 42, w - 32, sub_h), subtitle,
+                          GFX_ALIGN_LEFT, LOOK_TEXT_3);
+    int32_t label_w = w > 520 ? 140 : 118;
+    for (size_t i = 0; i < n; i++)
+        draw_key_value(s, x + 16, y + 48 + sub_h + 6 + (int32_t)i * ROW_H, label_w, w - 32,
+                       rows[i].label, rows[i].value, rows[i].color);
+    return h;
+}
+
 static int32_t kv_card(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *title,
                        const struct info_row *rows, size_t n, bool draw)
 {
@@ -250,10 +499,27 @@ static int32_t draw_fans_card(struct gfx_surface *s, int32_t x, int32_t y, int32
 
 static int32_t layout(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
 {
-    static struct info_row battery[16], policy[10], light[8];
+    static struct info_row battery[16], policy[10], light[8], where[16], cpu[40], wake[16],
+                           dev[24], apps[16];
     size_t nb = power_battery_rows(app.snap, battery, 16);
     size_t np = power_policy_rows(app.snap, policy, 10);
     size_t nl = power_backlight_rows(app.snap, light, 8);
+    size_t nw = power_where_rows(app.snap, where, 16);
+    size_t nc = power_cpu_energy_rows(app.snap, cpu, 40);
+    size_t nk = power_wakeup_rows(app.snap, wake, 16);
+    size_t nd = power_device_rows(app.snap, dev, 24);
+    size_t na = power_app_rows(app.snap, apps, 16);
+    static const char *const where_sub = "Measured power comes from the battery and the "
+        "processor's own counters; the package's parts are shown beside it, never added. "
+        "The rest of the platform is an estimate.";
+    static const char *const cpu_sub = "RAPL power is measured energy; idle rows show time "
+        "spent asleep.";
+    static const char *const wake_sub = "Every wake-up costs power: the busiest sources, per "
+        "second (activity only).";
+    static const char *const dev_sub = "What each PCI function and PCIe link is set to save "
+        "(state, from configuration space).";
+    static const char *const apps_sub = "An estimate: the package's energy shared by CPU time. "
+        "The screen, Wi-Fi and disks are not in it.";
     bool wide = w >= 900;
     int32_t lw = wide ? (w - 12) / 2 : w, rw = wide ? w - lw - 12 : w;
     int32_t rx = wide ? x + lw + 12 : x;
@@ -262,11 +528,21 @@ static int32_t layout(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bo
     ry = wide ? y : ly;
     ry += draw_graph(s, rx, ry, rw, draw) + 12;
     if (wide) {
+        ly += kit_card(s, x, ly, lw, "Where the power goes", where_sub, where, nw, draw) + 12;
+        ry += kit_card(s, rx, ry, rw, "CPU energy and idle states", cpu_sub, cpu, nc, draw) + 12;
+        ly += kit_card(s, x, ly, lw, "Wake-ups", wake_sub, wake, nk, draw) + 12;
+        ry += kit_card(s, rx, ry, rw, "Energy per program", apps_sub, apps, na, draw) + 12;
+        ly += kit_card(s, x, ly, lw, "Devices", dev_sub, dev, nd, draw) + 12;
         ly += kv_card(s, x, ly, lw, "Charger, lid and the kernel's policy", policy, np, draw) + 12;
         ry += kv_card(s, rx, ry, rw, "Display backlight", light, nl, draw) + 12;
         ry += draw_fans_card(s, rx, ry, rw, draw) + 12;
         return (ly > ry ? ly : ry) - y;
     }
+    ry += kit_card(s, x, ry, w, "Where the power goes", where_sub, where, nw, draw) + 12;
+    ry += kit_card(s, x, ry, w, "CPU energy and idle states", cpu_sub, cpu, nc, draw) + 12;
+    ry += kit_card(s, x, ry, w, "Wake-ups", wake_sub, wake, nk, draw) + 12;
+    ry += kit_card(s, x, ry, w, "Energy per program", apps_sub, apps, na, draw) + 12;
+    ry += kit_card(s, x, ry, w, "Devices", dev_sub, dev, nd, draw) + 12;
     ry += kv_card(s, x, ry, w, "Charger, lid and the kernel's policy", policy, np, draw) + 12;
     ry += kv_card(s, x, ry, w, "Display backlight", light, nl, draw) + 12;
     ry += draw_fans_card(s, x, ry, w, draw) + 12;

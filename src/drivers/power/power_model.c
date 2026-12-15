@@ -70,7 +70,8 @@ uint64_t power_wrap_ms(uint32_t shift, uint64_t max_mw)
         max_mw = 1000000000ull;         /* 1 MW: keeps the shift below in range */
     /* 2^32 counts of 1/2^shift J at max_mw / 1000 W, in ms:
      * 2^32 / 2^shift J / (max_mw / 1000) W * 1000 = 2^32 * 1e6 / (2^shift * max_mw). */
-    return (1000000ull << 32) / (max_mw << shift);
+    uint64_t ms = (1000000ull << 32) / (max_mw << shift);
+    return ms != 0 ? ms : 1;            /* 0 would turn the gap check off */
 }
 
 /* ------------------------------------------------------------ battery -- */
