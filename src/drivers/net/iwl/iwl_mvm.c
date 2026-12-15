@@ -357,7 +357,7 @@ static void read_mac(struct iwl *d)
 
 /* NVM_GET_INFO, answer version 4: general (8), MAC SKU (4), PHY SKU (8),
  * regulatory: lar_enabled, n_channels, le32 flags per channel. */
-static int parse_nvm(struct iwl *d, const uint8_t *p, size_t n)
+int iwl_parse_nvm(struct iwl *d, const uint8_t *p, size_t n)
 {
     if (n < 28)
         return -EINVAL;
@@ -392,7 +392,7 @@ static int parse_nvm(struct iwl *d, const uint8_t *p, size_t n)
 
 /* MCC_UPDATE answer: the regulatory domain the firmware chose and the
  * channel flags under it. Version 4 (the 11ax capability) or 3. */
-static void parse_mcc(struct iwl *d, const uint8_t *p, size_t n)
+void iwl_parse_mcc(struct iwl *d, const uint8_t *p, size_t n)
 {
     bool v4 = iwl_fw_has_capa(&d->fw, IWL_CAPA_MCC_11AX);
     size_t head = v4 ? 20 : 16;
@@ -450,7 +450,7 @@ int iwl_mvm_init(struct iwl *d, char *why, size_t why_size)
         d->rx_ant = 0x3;
     memset(buf, 0, 4);
     if (cmd(d, GRP_NVM, CMD_NVM_GET_INFO, 0, buf, 4, "NVM_GET_INFO") < 0 ||
-        parse_nvm(d, d->answer, d->answer_len) < 0) {
+        iwl_parse_nvm(d, d->answer, d->answer_len) < 0) {
         ksnprintf(why, why_size, "could not read the card's NVM");
         return -EIO;
     }
@@ -475,7 +475,7 @@ int iwl_mvm_init(struct iwl *d, char *why, size_t why_size)
     le16_put(buf, (uint16_t)('Z' << 8 | 'Z'));
     buf[2] = 0x10;                              /* MCC_SOURCE_GET_CURRENT */
     if (cmd(d, GRP_LONG, CMD_MCC_UPDATE, 0, buf, 28, "MCC_UPDATE") == 0)
-        parse_mcc(d, d->answer, d->answer_len);
+        iwl_parse_mcc(d, d->answer, d->answer_len);
     else
         wifi_log(KLOG_WARN, "iwl: no regulatory answer; using the NVM's channel list");
 
@@ -858,7 +858,6 @@ static int add_queue(struct iwl *d, struct iwl_txq *q, unsigned tid)
 #define LEAVE_FLUSH_MS  500     /* after TXPATH_FLUSH                        */
 #define FLUSH_ALL_TIDS  0xFFFF
 
-static void check_errors(struct iwl *d);
 
 /* TXPATH_FLUSH version 2 (8 bytes): station, TID mask, reserved. */
 size_t iwl_build_flush(uint8_t *c, unsigned sta_id, uint16_t tid_mask)
@@ -884,6 +883,18 @@ size_t iwl_build_queue_remove(uint8_t *c, unsigned sta_id, unsigned tid)
 static unsigned queued(const struct iwl_txq *q)
 {
     return q->used ? (q->write - q->read) & (IWL_TFD_QUEUE_MAX - 1) : 0;
+}
+
+static void card_gone(struct iwl *d);
+
+/* A crash or a card gone, seen while waiting on the firmware. */
+static void check_errors(struct iwl *d)
+{
+    uint32_t inta = iwl_read32(d, CSR_INT);
+    if (inta == 0xFFFFFFFFu)
+        card_gone(d);
+    else if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR))
+        iwl_trans_fw_error(d, inta, "while emptying a queue");
 }
 
 /* Poll for TX responses until `q` is empty, the firmware died, or the
@@ -1079,6 +1090,18 @@ static void op_leave(struct wifi_hw *hw)
 
 /* ------------------------------------------------------------ frames -- */
 
+/* An EAPOL frame: after the 802.11 header (24 bytes, 26 with QoS - what
+ * a WPA2 handshake on a QoS network sends - 30/32 with four addresses),
+ * the LLC/SNAP header AA AA 03 00 00 00 and the type 88 8E. */
+bool iwl_frame_is_eapol(const uint8_t *frame, size_t length)
+{
+    if (length < WLAN_HDR_LEN)
+        return false;
+    size_t hdr = wlan_header_length(frame);
+    static const uint8_t snap[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E };
+    return length >= hdr + sizeof snap && memcmp(frame + hdr, snap, sizeof snap) == 0;
+}
+
 static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
 {
     struct iwl *d = dev_of(hw);
@@ -1086,6 +1109,8 @@ static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
         return -EIO;
     if (!d->mgmtq.used)
         return -ENETDOWN;
+    if (length < WLAN_HDR_LEN)
+        return -EINVAL;
     bool b24 = channel_is_24(d->phy_channel);
     bool data = (frame[0] & WLAN_FC_TYPE_MASK) == WLAN_FC_TYPE_DATA;
     uint32_t ant = (d->tx_ant & 2) ? RATE_ANT_B : RATE_ANT_A;
@@ -1093,7 +1118,7 @@ static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
      * data at 12 Mb/s OFDM: slow, but every AP takes it. */
     uint32_t rate = data ? (RATE_OFDM | 2) : b24 ? 0 : RATE_OFDM;
     uint32_t flags = TX_FLAG_CMD_RATE | TX_FLAG_ENCRYPT_DIS;
-    if (data && length > 32 && frame[24 + 6] == 0x88 && frame[24 + 7] == 0x8e)
+    if (data && iwl_frame_is_eapol(frame, length))
         flags |= TX_FLAG_HIGH_PRI;              /* EAPOL: the key handshake */
     int err = iwl_tx_frame(d, &d->mgmtq, frame, length, rate | ant, flags);
     if (err == -EAGAIN) {
@@ -1103,25 +1128,9 @@ static int op_tx(struct wifi_hw *hw, const uint8_t *frame, size_t length)
     return err;
 }
 
-static void check_errors(struct iwl *d)
+/* The card fell off the bus: no restart can help. */
+static void card_gone(struct iwl *d)
 {
-    uint32_t inta = iwl_read32(d, CSR_INT);
-    if (inta == 0 || d->dead)
-        return;
-    if (inta != 0xFFFFFFFFu) {
-        if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)) {
-            /* The firmware crashed: restarted on the next poll. */
-            iwl_trans_fw_error(d, inta, "while running");
-            return;
-        }
-        iwl_write32(d, CSR_INT, inta);
-        if (inta & CSR_INT_RF_KILL) {
-            bool off = !(iwl_read32(d, CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW);
-            wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
-        }
-        return;
-    }
-    /* Off the bus: no restart can help. */
     d->dead = true;
     wifi_log(KLOG_FAIL, "iwl: the card no longer answers");
     wifi_hw_status(&d->hw, true, false,
@@ -1133,6 +1142,13 @@ static void check_errors(struct iwl *d)
     wifi_hw_lost(&d->hw);
 }
 
+/*
+ * One look at the card, on the wifi thread: after an interrupt's kick or
+ * the timed poll. The causes are read and acknowledged FIRST, then the RX
+ * queue is emptied, then the interrupt mask is armed again (iwl_trans.c,
+ * INTERRUPTS) - a frame that lands while the queue is read raises its
+ * cause anew instead of being acknowledged unseen.
+ */
 static void op_poll(struct wifi_hw *hw)
 {
     struct iwl *d = dev_of(hw);
@@ -1145,8 +1161,22 @@ static void op_poll(struct wifi_hw *hw)
     }
     if (!d->alive || d->dead)
         return;
+    uint32_t inta = iwl_irq_ack(d);
+    if (inta == 0xFFFFFFFFu) {
+        card_gone(d);
+        return;
+    }
+    if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)) {
+        /* The firmware crashed: restarted on the next poll. */
+        iwl_trans_fw_error(d, inta, "while running");
+        return;
+    }
+    if (inta & CSR_INT_RF_KILL) {
+        bool off = !(iwl_read32(d, CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW);
+        wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
+    }
     iwl_rx_poll(d);
-    check_errors(d);
+    iwl_irq_rearm(d);
 }
 
 /* --------------------------------------------------------- start / stop -- */

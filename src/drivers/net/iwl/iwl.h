@@ -36,11 +36,16 @@
  * The driver touches no other device: only its own BAR and its own PCI
  * configuration space.
  *
- * INTERRUPTS
- * Kovalen has no MSI/MSI-X support yet, and the card's legacy interrupt
- * is not wired up either: the driver POLLS - the wifi thread calls
- * ops->poll every few milliseconds while busy, and waits for answers by
- * polling CSR_INT and the RX queue with time limits.
+ * INTERRUPTS (iwl_trans.c, INTERRUPTS)
+ * By message (MSI, pci_msi.h) when the card proves it: its ALIVE at
+ * start-up must arrive as an interrupt. The interrupt handler only masks
+ * the card's causes (CSR_INT_MASK 0) and kicks the wifi thread, whose
+ * poll acknowledges, empties the RX queue and arms the mask again. The
+ * thread then polls only slowly, as a safety net (net/wifi/wifi.c).
+ * Without a working MSI everything is polled as before: the wifi thread
+ * calls ops->poll every few milliseconds while busy. Answers to host
+ * commands are always waited for by polling CSR_INT and the RX queue,
+ * with time limits.
  */
 #ifndef DRIVERS_NET_IWL_IWL_H
 #define DRIVERS_NET_IWL_IWL_H
@@ -50,6 +55,7 @@
 #include <stdbool.h>
 #include "mm/memory.h"
 #include "drivers/net/iwl/iwl_fw.h"
+#include "drivers/pci_msi.h"
 #include "net/wifi/wifi.h"
 
 /* ---- registers (offsets into BAR 0) ----------------------------------- */
@@ -69,6 +75,14 @@
 #define   CSR_INT_FH_RX                 (1u << 31)
 #define CSR_INT_MASK            0x00c
 #define CSR_FH_INT_STATUS       0x010
+#define   CSR_FH_INT_RX_MASK            0x00030000      /* RX channels 0, 1  */
+#define   CSR_FH_INT_TX_MASK            0x00000003      /* TX channels 0, 1  */
+/* The causes that interrupt (by message) while the firmware runs. */
+#define IWL_INT_WANTED  (CSR_INT_ALIVE | CSR_INT_SW_RX | CSR_INT_RF_KILL | CSR_INT_SW_ERR | \
+                         CSR_INT_HW_ERR | CSR_INT_FH_TX | CSR_INT_FH_RX)
+/* Interrupt coalescing, in units of 32 us: 0x40 = 2 ms (Intel's default,
+ * IWL_HOST_INT_TIMEOUT_DEF in Linux): one interrupt for a burst. */
+#define IWL_INT_COALESCING_DEFAULT 0x40
 #define CSR_RESET               0x020
 #define   CSR_RESET_SW_RESET            0x00000080
 #define   CSR_RESET_MASTER_DISABLED     0x00000100
@@ -219,6 +233,15 @@ struct iwl {
     struct iwl_dma rx_buffers;  /* IWL_RX_BUFFERS * 4 KB                 */
     unsigned    rx_read;        /* next used descriptor to look at       */
     unsigned    rx_write;       /* next free descriptor to fill          */
+    unsigned    rx_visible;     /* free descriptors before this one have
+                                 * been announced to the card (its index) */
+    /* Which buffers the card owns (bit b: buffer b, id b + 1): set when
+     * the card is told of a free descriptor naming it, cleared when a
+     * used descriptor gives it back. The firmware's own word is never
+     * trusted for this: a used descriptor naming a buffer the card does
+     * not own (twice, or never given) is a firmware error. */
+    uint64_t    rx_owned[IWL_RX_BUFFERS / 64];
+    uint16_t    rx_free_id[IWL_RX_BUFFERS];     /* our copy of each free descriptor's id */
 
     /* TX */
     struct iwl_txq cmdq;
@@ -235,6 +258,12 @@ struct iwl {
     bool        got_notif;
     uint8_t     notif[IWL_RESP_MAX];
     size_t      notif_len;
+
+    /* interrupts (iwl_trans.c, INTERRUPTS) */
+    struct pci_msi msi;
+    bool        irq;            /* MSI is on: the mask is armed while running */
+    bool        irq_proven;     /* the ALIVE came by message              */
+    uint64_t    irq_count;      /* interrupts handled (the log)           */
 
     /* state */
     bool        alive;
@@ -302,6 +331,18 @@ void     iwl_trans_dump_error(struct iwl *d);
  * runs from the wifi thread's next poll (iwl_restart_device), never inside
  * the command or wait that saw the error. */
 void     iwl_trans_fw_error(struct iwl *d, uint32_t inta, const char *during);
+/* The firmware broke the transport's rules (an answer for a command slot
+ * not in flight, a used RX buffer the card did not own, a command never
+ * answered): the same as a firmware error - logged with `what`, the
+ * device marked dead, a restart asked for. Does nothing if already dead. */
+void     iwl_trans_firmware_fault(struct iwl *d, const char *what);
+/* Interrupts: set up MSI for the card (probe; false: polled), arm the
+ * mask after a poll (and kick again if a cause is already waiting), and
+ * the poll's first step - read CSR_INT, acknowledge it and the DMA
+ * causes; returns what was read (0xFFFFFFFF: the card is gone). */
+bool     iwl_irq_setup(struct iwl *d);
+void     iwl_irq_rearm(struct iwl *d);
+uint32_t iwl_irq_ack(struct iwl *d);
 
 /* Send a host command; with `answer`, wait for its answer (up to
  * `timeout_ms`) and leave it in d->answer. 0 or an error. */
@@ -339,6 +380,21 @@ uint16_t iwl_bc_entry(size_t length, unsigned num_tbs);
 /* Walk the packets in one RX buffer, calling fn for each; returns how many. */
 unsigned iwl_rx_walk(const uint8_t *buffer, size_t size,
                      void (*fn)(void *ctx, const uint8_t *pkt, size_t length), void *ctx);
+/* Hand every packet of one received buffer to the transport (answers to
+ * commands, waited-for notifications) and to iwl_rx_packet: what
+ * iwl_rx_poll does with each buffer. Exposed for the tests and fuzzer. */
+void     iwl_rx_buffer(struct iwl *d, const uint8_t *buffer, size_t size);
+/* Is command slot `idx` (0..255) in flight on `q`: in [read, write)? */
+bool     iwl_txq_in_flight(const struct iwl_txq *q, unsigned idx);
+/* Tests and the fuzzer (iwl_trans.c): set up the RX bookkeeping on
+ * memory the caller owns, as rx_alloc does for DMA memory. */
+void     iwl_rx_init_state(struct iwl *d);
+/* Is this 802.11 data frame EAPOL (the key handshake), whatever its
+ * header's length (QoS, four addresses)? */
+bool     iwl_frame_is_eapol(const uint8_t *frame, size_t length);
+/* NVM_GET_INFO and MCC_UPDATE answers (iwl_mvm.c); exposed for the fuzzer. */
+int      iwl_parse_nvm(struct iwl *d, const uint8_t *p, size_t n);
+void     iwl_parse_mcc(struct iwl *d, const uint8_t *p, size_t n);
 /* The UMAC scan request (version 15, 1940 bytes): ssid NULL/empty for
  * any network; passive = listen only. Returns its length. */
 size_t   iwl_build_scan(uint8_t *out, const uint8_t mac[6], const uint32_t *channel_flags,
