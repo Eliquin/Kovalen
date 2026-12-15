@@ -2182,6 +2182,52 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   the person can list, pause and stop any agent. Approval dialogs wait
   for the toolkit. Benchmarks first, KTESTs, fuzzers for anything
   parsed, power-cut tests, then one full `make test` with G7b.
+  Done on `wip/g7b-firewall` (three parts merged, 16 December 2026):
+  - Accounts and store: accounts FAIL CLOSED - a damaged file is kept
+    aside (accounts.damaged-N, never written over), an unreadable one
+    left alone and read again; root locked meanwhile (no password opens
+    it, toor included), the login screen and the console say so; back in
+    with the recovery key, or - without encrypted homes only - at the
+    rescue console (physical access; owner to confirm), whole lines of
+    the old file kept. The kernel's store write is vfs_save_atomic, and
+    a leftover NAME.new is tidied at attach. su/sudo refuse the built-in
+    password. APP_CHECK / CHECK_EXEC budgets per account; the apps list
+    fits (16 KiB requests); no mount on, in or over the store; the
+    keep-files key wiped only once delivered; no account delete while
+    the homes are locked; vault waits per name. Every spelling of a path
+    into the store tried (8.3, case, `..`, renames, mounts).
+    security.store: replace_256 463 -> 355 us, the rest the same.
+  - Session: one tree deletion (fs/tree.c): batches of 64 names, every
+    name through vfs_*_beneath (never a link; a mount inside is -EXDEV),
+    depth 32, -EBUSY when a folder keeps growing; used by homes.c,
+    vault.c's shred, apps.c and the logout's /tmp (kept, and logged,
+    while programs of the session still run). ext4 5,000 files 847 -> 356
+    us a file; FAT32 unchanged (K431). /config not shown: a read-only
+    empty folder, LOGIN_FLAG_NO_SETTINGS and a desktop notice. Keep-files
+    unmounts only the stick's boot partitions (DISK_REQ_UNMOUNT_BOOT_ONLY).
+    lib/path_join for every path built in session/ and apps.c.
+    apps_mutex was held 264 ms during a 16 MiB install: apps_commit now
+    hashes without it (2.8 ms); holders() fine (~200 us, 64 programs).
+  - Agents (docs/AGENTS.md): an agent is a kernel principal (cred.agent,
+    stamped at spawn, inherited, never root, never dropped or forged).
+    Grants start at nothing: folders (read / write), judged on the VFS's
+    resolved place, so `..`, links, renames, hard links, binds and mounts
+    can't escape; network destinations through G7b's agent subject (no
+    grant, no socket); timed grants; revocation at once, closing the
+    files and sockets the grant covered. A system call gate keeps agents
+    off the screen, input, clipboard, services, disks, session, accounts
+    and power. Typed action records in a ring and a log per agent (each
+    principal its own quota). `agents` list / make / grant / revoke /
+    start / pause / resume / stop / remove / records. Item 3: reports in
+    their own ring and file, budget per account; 4 old copies of every
+    store log. security.records: no cost for programs that aren't agents.
+  - Also: the Display font in its own file (older apps refused
+    fonts.kfp); the net/inet threads' idle waits (the Legion's false
+    "hung thread"); the RTL8168 without interrupts polled once a second
+    without a link (it was 91 wake-ups a second); Files offers to eject
+    a whole stick; the network fuzzers link again (shim behind G7b).
+  Tests: each part's own runs on 4 and 1 CPU (158/158, 162/162,
+  256/256, REPEAT=2), all 16 network fuzzers, agentgrant 10 minutes.
 - [ ] G8b `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
@@ -2562,6 +2608,14 @@ confirming.
 | K423 | NET_FW_CHECK / SOCKET_OPT_FIREWALL answer SOME for rules about an app, whatever the asking socket's app | G7b rules | open |
 | K424 | NET_FW_SUBJECT_AGENT gives -ENOSYS until G8's agent identities exist | G7b rules | open (G8) |
 | K425 | The firewall thread still wakes every 5 s when idle | G7b rules | open |
+| K426 | A first save of a store file cut before its rename can leave a short NAME.new, which is promoted at the next attach; for accounts that locks root until a recovery | G8 accounts | open |
+| K427 | A recovery after an accountk restart keeps only root: the whole lines are still in accounts.damaged-N (read them back) | G8 accounts | open |
+| K428 | Without encrypted homes the rescue console resets root's password with no proof (physical access, as deleting the file elsewhere): owner to confirm | G8 accounts | open (owner) |
+| K429 | Agents: no named tool capabilities yet (ports, clipboard, screenshots; FR-07, FR-14); approval dialogs wait for the toolkit (FR-06) | G8 agents | open (toolkit) |
+| K430 | Agents last only the boot (registry and grants not saved; their logs are); revocation leaves memory-mapped files mapped; a block rule about an agent doesn't end its open connections; no in-rules for agents; no per-agent CPU/memory/energy budget (FR-13); SYS_FS_INFO shows any volume's free space; a folder grant names a path (a renamed folder loses it); no power-cut test of log rotation | G8 agents | open |
+| K431 | FAT32's name lookup reads a folder from its start (dir_lookup_named): deleting or creating n names in one folder costs n^2 entry reads (5,000 files ~5.5 s in QEMU); a per-volume hint would fix it | G8 session | open |
+| K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST | G8 session | open |
+| K433 | RTL8168H and AX201 don't send MSI on the Legion (K114): MSI-X for both, tried on the Legion | Legion | open (Legion) |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
