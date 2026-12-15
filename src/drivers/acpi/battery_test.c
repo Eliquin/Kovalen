@@ -144,6 +144,12 @@ KTEST(battery_model_handles_unknown_values_and_a_rate_of_zero)
     battery_compute(&r, false, &b);
     KCHECK_EQ(b.rate_mw, 3000);
     KCHECK_EQ(b.minutes, 600);
+    /* The most negative 32-bit rate: no overflow (it was undefined
+     * behaviour before G6), a magnitude of 2^31 mW - no time believed. */
+    r = raw_mw(1, 0x80000000u, 30000);
+    battery_compute(&r, false, &b);
+    KCHECK_EQ(b.rate_mw, 0x80000000u);
+    KCHECK_EQ(b.minutes, UNKNOWN);
     /* 0x9C40 mW is a real 40 W, not a negative 16-bit number. */
     r = raw_mw(1, 40000, 40000);
     battery_compute(&r, false, &b);
@@ -583,6 +589,28 @@ KTEST(battery_notify_wakes_the_service)
     cleanup();
     KCHECK(seen);
     KCHECK(ac);
+}
+
+/* EC queries (battery_poke) read the battery at most once a second,
+ * however many come (G6): a burst of 40 in 0.4 s costs one or two
+ * readings, not 40. */
+KTEST(battery_pokes_are_rate_limited)
+{
+    if (!setup(false))
+        return;
+    thread_sleep_ms(1100);                      /* past the last reading's second */
+    struct hwinfo_power before = now_state();
+    for (int i = 0; i < 40; i++) {
+        battery_poke();
+        thread_sleep_ms(10);
+    }
+    thread_sleep_ms(1300);                      /* the merged reading is due by now */
+    struct hwinfo_power after = now_state();
+    cleanup();                                  /* before any KCHECK can return */
+    uint64_t readings = after.refreshes - before.refreshes;
+    KCHECK(readings >= 1);
+    KCHECK(readings <= 3);
+    KCHECK(after.events >= before.events + 40);
 }
 
 KTEST(battery_lid_closed_briefly_does_nothing_held_shuts_down)

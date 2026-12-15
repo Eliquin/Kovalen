@@ -151,8 +151,10 @@ static bool message_is_right(const struct pci_msi *m, const struct pci_device *d
     if (!pci_msi_hw_message(m, i, &address, &data))
         return false;
     const struct pci_msi_vector *v = &m->vectors[i];
+    uint64_t plain;
     if (!v->remapped)
-        return address == pci_msi_plain_address(v->apic_id) && data == v->vector;
+        return pci_msi_plain_address(v->apic_id, &plain) && address == plain &&
+               data == v->vector;
     uint16_t handle;
     uint64_t low, high;
     if (!iommu_ir_handle_of(address, &handle) || handle != v->handle || data != 0)
@@ -162,6 +164,21 @@ static bool message_is_right(const struct pci_msi *m, const struct pci_device *d
     uint16_t source = (uint16_t)(d->bus << 8 | d->slot << 3 | d->function);
     return (low & IRTE_PRESENT) && ((low >> 16) & 0xFF) == v->vector &&
            (high & 0xFFFF) == source && (high & IRTE_SVT_VERIFY);
+}
+
+/* G6: a plain message names its CPU in 8 bits; an x2APIC id above 255 is
+ * refused, not cut to its low byte (which would name another CPU). */
+KTEST(pci_msi_plain_message_refuses_an_x2apic_id_above_255)
+{
+    uint64_t address = 0;
+    KCHECK(pci_msi_plain_address(0, &address));
+    KCHECK_EQ(address, 0xFEE00000ull);
+    KCHECK(pci_msi_plain_address(0xFF, &address));
+    KCHECK_EQ(address, 0xFEEFF000ull);
+    address = 0x1234;
+    KCHECK(!pci_msi_plain_address(0x100, &address));
+    KCHECK(!pci_msi_plain_address(0x1FF, &address));
+    KCHECK_EQ(address, 0x1234);                 /* untouched */
 }
 
 KTEST(pci_msi_on_the_edu_device_is_programmed_proven_and_given_back)

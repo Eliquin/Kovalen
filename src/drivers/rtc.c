@@ -40,7 +40,9 @@
  * the wall clock (sched/clock.c) step by up to a second every 10 s. A
  * kernel thread ("rtc-align") watches the chip, a millisecond at a time,
  * until its second changes, and anchors our count at that moment; it
- * does this again every minute, so the timer's drift never adds up.
+ * does this again every minute, so the timer's drift never adds up -
+ * then sleeping until just before the boundary the anchor predicts, and
+ * watching only a short window around it ("WAKING UP LESS" below).
  * Once aligned, a re-read only corrects whole seconds the timer lost
  * (two or more off: one off is the few milliseconds the boundary can be
  * seen late) and keeps the anchor.
@@ -78,11 +80,17 @@
 #define HOUR_PM            0x80
 
 /*
- * The update cycle takes under 2 ms and happens once per second. We give
- * up after this many reads (far more than a second's worth): a chip that
- * is "updating" forever is broken, and we must not hang the boot on it.
+ * The update cycle takes under 2 ms and happens once per second (the
+ * "update in progress" bit goes on 244 us before it). A whole reading -
+ * waiting for the update, then reading until two readings agree - gets
+ * READ_DEADLINE_NS: five times the longest normal wait. A chip that is
+ * "updating" for longer is broken or gone, and rtc_read says -EIO instead
+ * of spinning: it runs with resync_lock held (a spinlock, from time_now()
+ * on any CPU), so a stuck chip must cost milliseconds, not a second (G6).
+ * MAX_POLLS is the backstop if the clock itself did not move.
  */
-#define MAX_POLLS 1000000
+#define READ_DEADLINE_NS (10ull * 1000 * 1000)
+#define MAX_POLLS 20000
 #define MAX_ATTEMPTS 10
 
 /* Port 0x70 selects a register for the NEXT access of port 0x71: two
@@ -113,11 +121,21 @@ struct raw_clock {
     uint8_t second, minute, hour, day, month, year, century;
 };
 
-/* Wait until the chip isn't updating, then copy all registers. */
-static bool read_raw(struct raw_clock *raw)
+/* Tests: the chip says "updating" for ever (rtc_test_stuck). */
+static bool stuck_for_test;
+
+static bool updating(void)
 {
-    for (int i = 0; cmos_read(REG_STATUS_A) & STATUS_A_UPDATING; i++)
-        if (i == MAX_POLLS)
+    return __atomic_load_n(&stuck_for_test, __ATOMIC_RELAXED) ||
+           (cmos_read(REG_STATUS_A) & STATUS_A_UPDATING);
+}
+
+/* Wait until the chip isn't updating (at most until `deadline_ns`), then
+ * copy all registers. */
+static bool read_raw(struct raw_clock *raw, uint64_t deadline_ns)
+{
+    for (int i = 0; updating(); i++)
+        if (i == MAX_POLLS || timer_uptime_ns() >= deadline_ns)
             return false;
     raw->second  = cmos_read(REG_SECONDS);
     raw->minute  = cmos_read(REG_MINUTES);
@@ -141,13 +159,14 @@ static uint8_t bcd_to_binary(uint8_t value)
 int rtc_read(struct date_time *out)
 {
     struct raw_clock first, second;
+    uint64_t deadline = timer_uptime_ns() + READ_DEADLINE_NS;
 
     /* Trap 1: read until two consecutive readings agree. */
     bool stable = false;
-    if (!read_raw(&first))
+    if (!read_raw(&first, deadline))
         return -EIO;
     for (int attempt = 0; attempt < MAX_ATTEMPTS && !stable; attempt++) {
-        if (!read_raw(&second))
+        if (!read_raw(&second, deadline))
             return -EIO;
         stable = memcmp(&first, &second, sizeof first) == 0;
         first = second;
@@ -210,8 +229,13 @@ static struct spinlock resync_lock = SPINLOCK_INIT("clock-resync");
 
 void rtc_init(void)
 {
+    /* A few tries: a reading that met a slow update (or an emulator that
+     * paused us) gets another chance, 10 ms each at most. */
     struct date_time dt;
-    if (rtc_read(&dt) != 0) {
+    int err = -EIO;
+    for (int i = 0; i < 3 && err != 0; i++)
+        err = rtc_read(&dt);
+    if (err != 0) {
         klog_warn("Real-time clock unreadable; the date is unknown");
         driver_fail(DRIVER_RTC, "CMOS clock", "unreadable; the date is unknown");
         return;
@@ -296,18 +320,35 @@ bool time_now(int64_t *unix_seconds)
 
 /* --------------------------------------------------------- ALIGNMENT -- */
 
-/* Watch the chip until its second changes (at most ~1.2 s), and anchor
- * there. False if the chip can't be read or never changed. */
-static bool align_once(void)
+/*
+ * WAKING UP LESS (G6). Watching the chip a millisecond at a time for a
+ * whole second is 1,200 wake-ups a minute for one thread - each one an
+ * idle CPU leaving its sleep state. Once aligned, we know where the next
+ * boundary will be (our anchor plus whole seconds; the timer drifts by
+ * microseconds a minute), so the thread sleeps until ALIGN_EARLY_MS
+ * before it and watches only a window of ALIGN_WINDOW_MS around it: a
+ * few dozen wake-ups a minute. If the boundary is not in the window (the
+ * timer lost ticks, the chip was set), the full watch runs as before.
+ */
+#define ALIGN_FULL_POLLS 1200           /* 1 ms each: more than a second     */
+#define ALIGN_EARLY_MS   30
+#define ALIGN_WINDOW_MS  80
+static uint64_t align_polls_last;       /* the last align_once's look count  */
+
+/* Watch the chip, a millisecond at a time, at most `polls` times, until
+ * its second changes; anchor there. 1: anchored; 0: no change seen;
+ * -1: the chip can't be read. */
+static int watch_for_boundary(int polls)
 {
     struct date_time dt;
     if (rtc_read(&dt) != 0)
-        return false;
+        return -1;
     int64_t first = time_to_unix(&dt);
-    for (int i = 0; i < 1200; i++) {
+    for (int i = 0; i < polls; i++) {
         thread_sleep_ms(1);
+        align_polls_last++;
         if (rtc_read(&dt) != 0)
-            return false;
+            return -1;
         int64_t now = time_to_unix(&dt);
         if (now != first) {
             uint64_t ticks = timer_ticks();
@@ -316,10 +357,34 @@ static bool align_once(void)
             clock_ticks_at_read = ticks;
             clock_aligned = true;
             spin_unlock_irqrestore(&clock_lock, flags);
-            return true;
+            return 1;
         }
     }
-    return false;
+    return 0;
+}
+
+/* Find the chip's second boundary and anchor there: near where the anchor
+ * says it is, if it says; else by watching a whole second (at most ~1.2
+ * s). False if the chip can't be read or never changed. */
+static bool align_once(void)
+{
+    align_polls_last = 0;
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
+    bool aligned = clock_aligned;
+    uint64_t since = timer_ticks_to_ms(timer_ticks() - clock_ticks_at_read);
+    spin_unlock_irqrestore(&clock_lock, flags);
+    if (aligned) {
+        uint64_t phase = since % 1000;      /* ms into the chip's second */
+        uint64_t until = 1000 - phase;      /* to the next boundary      */
+        if (until > ALIGN_EARLY_MS)
+            thread_sleep_ms(until - ALIGN_EARLY_MS);
+        else
+            thread_sleep_ms(until + 1000 - ALIGN_EARLY_MS);  /* too close: the next one */
+        int found = watch_for_boundary(ALIGN_WINDOW_MS);
+        if (found != 0)
+            return found > 0;
+    }
+    return watch_for_boundary(ALIGN_FULL_POLLS) > 0;
 }
 
 static int align_thread(void *argument)
@@ -401,6 +466,18 @@ int rtc_set(int64_t unix_seconds)
         return -EIO;
     int64_t diff = time_to_unix(&back) - unix_seconds;
     return diff >= -2 && diff <= 2 ? 0 : -EIO;
+}
+
+void rtc_test_stuck(bool stuck)
+{
+    __atomic_store_n(&stuck_for_test, stuck, __ATOMIC_RELAXED);
+}
+
+bool rtc_test_align_once(uint64_t *polls)
+{
+    bool ok = align_once();
+    *polls = align_polls_last;
+    return ok;
 }
 
 bool rtc_aligned(void)

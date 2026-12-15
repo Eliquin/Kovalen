@@ -22,10 +22,15 @@
  *     the firmware left switched on: that unit stays OFF, with a log line
  *     saying why. "Off" is how Kovalen always ran.
  *   - Every register wait has a time limit. A unit that stops answering
- *     after translation is on is switched off again (best effort), and its
- *     devices carry on untranslated. That never breaks a driver, because
- *     a DMA buffer's device address is its physical address (iommu.h):
- *     with translation off it is still right.
+ *     after translation is on FAILS CLOSED (G6, the owner's decision):
+ *     translation is NOT switched off - that would let every device it
+ *     guards reach all of memory - but every device behind it has its DMA
+ *     stopped (bus mastering off, and kept off: pci_forbid_dma), except
+ *     the display devices, whose scan-out the screen needs; their drivers
+ *     are told (iommu_on_stop), new mappings for them fail with -EIO, and
+ *     the log and the driver list say so. A machine whose disks and
+ *     network stop is a bad day; one whose devices may write anywhere is
+ *     a compromised one.
  *   - The unit that guards only the integrated graphics is never switched
  *     on: the firmware's screen (Limine's framebuffer, and the GPU's own
  *     "stolen" memory) is scanned out by it, and Kovalen has no graphics
@@ -40,14 +45,25 @@
  *     off) keep passthrough for the same reason.
  *
  * WHEN DEVICES CHANGE DOMAIN
- *   enable:   every device of the unit -> passthrough (firmware's leftovers
- *             keep working: the xHCI's BIOS hand-off, a NIC's ring)
+ *   enable:   every device of the unit whose bus mastering is on ->
+ *             passthrough (firmware's leftovers keep working: the xHCI's
+ *             BIOS hand-off, a NIC's ring); one whose bus mastering is OFF
+ *             -> blocked at once (G6): it is doing no DMA, so nothing
+ *             breaks, and if a driver later switches bus mastering on it
+ *             reaches nothing until that driver's first DMA allocation
+ *             gives it its own domain. Display devices: passthrough, always
  *   claim:    the driver's first DMA allocation -> its private domain, with
  *             the firmware's RMRR regions for it identity-mapped. Drivers
  *             allocate after resetting their device, so it is quiet.
  *   lockdown: end of boot: every device still in passthrough and not a
  *             display -> blocked (an empty domain, or one with only its
  *             RMRRs). A device without a driver has no reason to do DMA.
+ *   quarantine (G6): a device that makes more than QUARANTINE_FAULTS
+ *             refused accesses within a second is not mistaken any more -
+ *             it is broken or hostile: its DMA is stopped (bus mastering
+ *             off and kept off), its context entry blocked, its driver
+ *             told (iommu_on_stop), and the log says so. Display devices
+ *             only get the log line (the screen is scanned out by them).
  *
  * LOCKING
  * `lock` (a mutex: the waits sleep) serialises all table changes and
@@ -60,6 +76,7 @@
 #include "drivers/iommu/iommu_pt.h"
 #include "drivers/iommu/iommu_ir.h"
 #include "drivers/pci_msi.h"
+#include "drivers/sensors/hpet_nmi.h"
 #include "arch/x86_64/irq_vector.h"
 #include "arch/x86_64/lapic.h"
 #include "sync/semaphore.h"
@@ -162,6 +179,11 @@
 #define DID_BLOCKED     2
 #define DID_FIRST_OWN   3
 
+/* A device with more refused accesses than this in one second is stopped
+ * (quarantine, above). A driver's honest mistake is one or two faults;
+ * dozens a second is a device writing wherever it likes. */
+#define QUARANTINE_FAULTS   32
+
 /* The fault log's rate limit: lines per window. */
 #define FAULT_LOG_LINES     8
 #define FAULT_LOG_WINDOW_MS 10000
@@ -200,6 +222,7 @@ struct unit {
     bool     coherent;
     bool     pass_through;          /* ECAP.PT: context entries can pass      */
     bool     translating;
+    bool     failed;                /* stopped answering: its devices stopped  */
     bool     graphics_only;
     bool     refused;               /* left off for a reason found at init    */
     uint32_t domains;               /* how many domain ids it has             */
@@ -238,6 +261,16 @@ struct device {
     bool     has_rmrr;
     uint32_t did;                   /* own domain id; 0 = none yet            */
     struct iommu_pagetable pt;      /* own domain (root PHYS_NULL = none)     */
+    /* Faults in the current one-second window (fault_lock), and whether
+     * its DMA was stopped (quarantine or a failed unit: lock). */
+    uint64_t fault_window_start;
+    uint32_t fault_window_count;
+    bool     quarantine_due;        /* the poll stops it next (atomic)        */
+    bool     stopped;
+    bool     told;                  /* its driver heard of the stop           */
+    enum iommu_stop_reason stop_reason;
+    iommu_stop_fn on_stop;          /* the driver's: told when it is stopped  */
+    void    *on_stop_context;
 };
 
 static struct dmar_info dmar;       /* big (RMRR scopes): not on a stack      */
@@ -249,6 +282,10 @@ static bool active;
 static uint64_t highest_address;    /* end of the highest RAM or RMRR byte    */
 
 static struct mutex lock = MUTEX_INIT(lock, "iommu");
+static uint16_t hpet_nmi_entry;         /* the HPET NMI watchdog's IRTE (K371) */
+static bool hpet_nmi_handle_valid;
+static uint32_t quarantine_faults = QUARANTINE_FAULTS;  /* iommu_test_quarantine_limit */
+static size_t devices_stopped;
 static struct spinlock fault_lock = SPINLOCK_INIT("iommu faults");
 static uint64_t fault_total, faults_unlogged;
 static uint64_t interrupt_fault_total;  /* of those: remapping refused an interrupt */
@@ -259,6 +296,9 @@ static unsigned log_window_lines;
 
 /* The fault interrupt (K65): one vector for every unit's fault event. */
 static struct semaphore fault_wake = SEMAPHORE_INIT(fault_wake, 0, "iommu faults");
+/* Devices were stopped (a failed unit, a quarantine) whose drivers have
+ * not been told yet: the fault thread's next look tells them. */
+static bool tell_pending;
 static bool fault_irq_on;
 static uint8_t fault_vector;
 
@@ -438,22 +478,62 @@ static bool invalidate_iotlb(struct unit *u)
     return IOTLB_IAIG(rd64(u, u->iotlb_offset + 8)) != 0;   /* 0: refused */
 }
 
-/* A unit that stopped answering while translating: switch translation off
- * (best effort) so its devices keep working, untranslated. */
+/*
+ * Stop one device's DMA for good (lock held): bus mastering off and kept
+ * off (pci_forbid_dma), state blocked; its driver is told later, outside
+ * the lock (tell_drivers). Display devices are left running (the screen
+ * is scanned out by them) - the caller says so in the log. True if it was
+ * stopped now.
+ */
+static bool stop_device(struct device *d, enum iommu_stop_reason why)
+{
+    if (d->display || d->stopped)
+        return false;
+    pci_forbid_dma(d->pci, true);
+    d->stopped = true;
+    d->told = false;
+    d->stop_reason = why;
+    d->state = IOMMU_DEVICE_BLOCKED;
+    devices_stopped++;
+    return true;
+}
+
+/*
+ * A unit stopped answering while translating (a register or queue wait
+ * timed out): FAIL CLOSED (see the top). Translation stays on - its
+ * tables are still ours, and whatever the unit still does, it does with
+ * them - and every device it guards has its DMA stopped. Lock held; the
+ * drivers are told after it is let go (iommu_poll_faults' pattern: they
+ * may call back into the DMA layer).
+ */
 static void unit_fail(struct unit *u, const char *what)
 {
-    klog_fail("IOMMU %s: %s timed out; translation switched off, its devices are not "
-              "isolated any more", u->name, what);
-    if (rd32(u, REG_GSTS) != 0xFFFFFFFFu)
-        (void)global_command(u, GCMD_TE, false);
-    u->translating = false;
-    for (size_t i = 0; i < device_count; i++)
-        if (devices[i].unit == u)
-            devices[i].state = IOMMU_DEVICE_UNTRANSLATED;
-    bool any = false;
-    for (size_t i = 0; i < unit_count; i++)
-        any |= units[i].translating;
-    active = any;
+    if (u->failed)
+        return;
+    u->failed = true;
+    size_t stopped = 0, displays = 0;
+    for (size_t i = 0; i < device_count; i++) {
+        struct device *d = &devices[i];
+        if (d->unit != u)
+            continue;
+        if (stop_device(d, IOMMU_STOP_UNIT_FAILED)) {
+            __atomic_store_n(&d->quarantine_due, false, __ATOMIC_RELAXED);
+            stopped++;
+        } else if (d->display) {
+            displays++;
+        }
+    }
+    klog_fail("IOMMU %s: %s timed out; it is taken for failed: the DMA of its %zu device(s) "
+              "is stopped (bus mastering off), translation stays on - nothing is let through "
+              "untranslated", u->name, what, stopped);
+    if (displays > 0)
+        klog_warn("IOMMU %s: %zu display device(s) behind it keep running (the screen is "
+                  "scanned out by them)", u->name, displays);
+    driver_fail(DRIVER_IOMMU, u->name, "stopped answering: its devices' DMA is stopped");
+    /* Told outside the lock: iommu_poll_faults' loop does it for every
+     * device that is stopped and not yet told. */
+    __atomic_store_n(&tell_pending, true, __ATOMIC_RELEASE);
+    semaphore_up(&fault_wake);
 }
 
 /* ---- context entries ------------------------------------------------------ */
@@ -536,11 +616,19 @@ static int map_rmrrs(struct device *d)
         }
         if (!mine)
             continue;
+        /* Page by page: two RMRRs of a device may overlap, and a page is
+         * mapped once (iommu_pt_map refuses a second owner). */
         size_t pages = (size_t)((rm->limit - rm->base + 1) / PAGE_SIZE);
-        int err = iommu_pt_map(&d->pt, rm->base, rm->base, pages,
-                               IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12);
-        if (err < 0)
-            return err;
+        for (size_t p = 0; p < pages; p++) {
+            uint64_t at = rm->base + p * PAGE_SIZE;
+            phys_addr_t already;
+            unsigned rights;
+            if (iommu_pt_lookup(&d->pt, at, &already, &rights))
+                continue;
+            int err = iommu_pt_map(&d->pt, at, at, 1, IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12);
+            if (err < 0)
+                return err;
+        }
     }
     return 0;
 }
@@ -586,6 +674,11 @@ int iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, siz
     int err = 0;
     if (d == NULL || d->unit == NULL || !d->unit->translating)
         goto out;
+    /* Stopped (a failed unit, a quarantine): no new DMA for it. */
+    if (d->stopped || d->unit->failed) {
+        err = -EIO;
+        goto out;
+    }
     if (d->state != IOMMU_DEVICE_PRIVATE) {
         err = own_domain(d);
         if (err < 0) {
@@ -593,13 +686,18 @@ int iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, siz
                       d->devfn >> 3, d->devfn & 7, error_name(err));
             goto out;
         }
-        if (!d->unit->translating)
-            goto out;                       /* the unit failed meanwhile */
+        if (d->unit->failed) {
+            err = -EIO;                     /* the unit failed meanwhile */
+            goto out;
+        }
         d->state = IOMMU_DEVICE_PRIVATE;
         klog_detail("IOMMU: %02x:%02x.%u %s now reaches only its own memory", d->bus,
                     d->devfn >> 3, d->devfn & 7, pci_class_name(d->pci));
     }
     err = iommu_pt_map(&d->pt, iova, phys, pages, access, 12);
+    if (err == -EEXIST)
+        klog_warn("IOMMU: %02x:%02x.%u: %#lx mapped twice; refused (one owner per page)",
+                  d->bus, d->devfn >> 3, d->devfn & 7, (unsigned long)iova);
     /* A unit in caching mode may have cached the "not present" entries:
      * those must go too. Others only need their write buffer flushed. */
     if (err == 0 && (d->unit->cap & CAP_CM) && !invalidate_iotlb(d->unit))
@@ -618,8 +716,10 @@ int iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages)
     mutex_lock(&lock);
     struct device *d = find_device(dev);
     int err = 0;
-    if (d != NULL && d->unit != NULL && d->unit->translating &&
-        d->state == IOMMU_DEVICE_PRIVATE) {
+    if (d != NULL && d->unit != NULL && d->unit->translating && !d->unit->failed &&
+        d->pt.root != PHYS_NULL && (d->state == IOMMU_DEVICE_PRIVATE || d->stopped)) {
+        /* (A stopped device's bus mastering is off: its memory may be
+         * reused once the tables no longer name it either.) */
         err = iommu_pt_unmap(&d->pt, iova, pages);
         /* Only when the unit has dropped its cached copy may the memory be
          * handed to someone else. */
@@ -707,6 +807,78 @@ static void log_fault(const struct iommu_fault *f)
               no_mapping ? "not its memory" : iommu_fault_reason_name(f->reason));
 }
 
+/* One more refused DMA access of bus/devfn, in its one-second window
+ * (fault_lock held): over the limit, it is due for quarantine. */
+static void count_device_fault(uint8_t bus, uint8_t devfn, uint64_t now)
+{
+    for (size_t i = 0; i < device_count; i++) {
+        struct device *d = &devices[i];
+        if (d->bus != bus || d->devfn != devfn)
+            continue;
+        if (now - d->fault_window_start >= 1000) {
+            d->fault_window_start = now;
+            d->fault_window_count = 0;
+        }
+        if (++d->fault_window_count > quarantine_faults && !d->stopped) {
+            __atomic_store_n(&d->quarantine_due, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&tell_pending, true, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+}
+
+/*
+ * Quarantine the devices that are due, then tell the drivers of every
+ * device stopped since the last time (a quarantine, a failed unit) -
+ * outside the lock, as a driver's answer may well be to free its DMA
+ * memory (dma.h -> iommu_unmap, which takes the lock).
+ */
+static void stop_and_tell(void)
+{
+    if (!__atomic_exchange_n(&tell_pending, false, __ATOMIC_ACQ_REL))
+        return;
+    struct {
+        const struct pci_device *pci;
+        iommu_stop_fn fn;
+        void *context;
+        enum iommu_stop_reason why;
+    } tell[PCI_MAX_DEVICES];
+    size_t n = 0;
+    mutex_lock(&lock);
+    for (size_t i = 0; i < device_count; i++) {
+        struct device *d = &devices[i];
+        if (__atomic_exchange_n(&d->quarantine_due, false, __ATOMIC_ACQ_REL)) {
+            uint32_t seen = d->fault_window_count;
+            if (d->display) {
+                klog_warn("IOMMU: display %02x:%02x.%u made %u refused accesses in a second; "
+                          "it keeps running (the screen is scanned out by it)", d->bus,
+                          d->devfn >> 3, d->devfn & 7, seen);
+            } else if (stop_device(d, IOMMU_STOP_QUARANTINE)) {
+                /* Its context entry too: nothing it sends is translated now.
+                 * (Bus mastering off already stops it; this is the second
+                 * wall, for a device that ignores the command register.) */
+                if (d->unit != NULL && d->unit->translating && !d->unit->failed)
+                    (void)set_context(d->unit, d, d->unit->blocked.root, DID_BLOCKED);
+                klog_fail("IOMMU: %02x:%02x.%u (%s) made %u refused DMA accesses in a second: "
+                          "quarantined - its DMA is stopped for this boot and its driver told",
+                          d->bus, d->devfn >> 3, d->devfn & 7, pci_class_name(d->pci), seen);
+            }
+        }
+        if (d->stopped && !d->told) {
+            d->told = true;
+            if (d->on_stop != NULL && n < PCI_MAX_DEVICES)
+                tell[n++] = (typeof(tell[0])){ d->pci, d->on_stop, d->on_stop_context,
+                                               d->stop_reason };
+            else if (d->on_stop == NULL)
+                klog_detail("IOMMU: %02x:%02x.%u has no driver that asked to hear of it",
+                            d->bus, d->devfn >> 3, d->devfn & 7);
+        }
+    }
+    mutex_unlock(&lock);
+    for (size_t i = 0; i < n; i++)
+        tell[i].fn(tell[i].pci, tell[i].why, tell[i].context);
+}
+
 size_t iommu_poll_faults(void)
 {
     enum { BATCH = 16 };
@@ -746,6 +918,8 @@ size_t iommu_poll_faults(void)
             wr32(u, at + 12, 1u << 31);     /* F is write-1-to-clear */
             found++;
             fault_total++;
+            if (!f.interrupt)
+                count_device_fault(f.bus, f.devfn, now);
             last_fault = f;
             have_last_fault = true;
             if (now - log_window_start >= FAULT_LOG_WINDOW_MS) {
@@ -772,7 +946,79 @@ size_t iommu_poll_faults(void)
     if (batch_count > 0 && log_window_lines >= FAULT_LOG_LINES)
         klog_warn("IOMMU: more faults are counted but not logged for %d s (%lu so far)",
                   FAULT_LOG_WINDOW_MS / 1000, (unsigned long)unlogged);
+    stop_and_tell();
     return found;
+}
+
+int iommu_on_stop(const struct pci_device *dev, iommu_stop_fn fn, void *context)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    int err = d != NULL ? 0 : -ENODEV;
+    if (d != NULL) {
+        d->on_stop = fn;
+        d->on_stop_context = context;
+    }
+    mutex_unlock(&lock);
+    return err;
+}
+
+bool iommu_device_stopped(const struct pci_device *dev)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    bool stopped = d != NULL && d->stopped;
+    mutex_unlock(&lock);
+    return stopped;
+}
+
+uint32_t iommu_test_quarantine_limit(uint32_t per_second)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    uint32_t was = quarantine_faults;
+    quarantine_faults = per_second != 0 ? per_second : QUARANTINE_FAULTS;
+    spin_unlock_irqrestore(&fault_lock, flags);
+    return was;
+}
+
+int iommu_test_fail_closed(const struct pci_device *dev)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    int err = d == NULL || d->unit == NULL || !d->unit->translating ? -ENODEV
+            : stop_device(d, IOMMU_STOP_UNIT_FAILED) ? 0 : -EBUSY;
+    if (err == 0)
+        klog_info("IOMMU: %02x:%02x.%u stopped as its failed unit's devices are (test)",
+                  d->bus, d->devfn >> 3, d->devfn & 7);
+    mutex_unlock(&lock);
+    if (err == 0) {
+        __atomic_store_n(&tell_pending, true, __ATOMIC_RELEASE);
+        stop_and_tell();
+    }
+    return err;
+}
+
+int iommu_test_release(const struct pci_device *dev)
+{
+    mutex_lock(&lock);
+    struct device *d = find_device(dev);
+    int err = d == NULL || !d->stopped ? -EINVAL : 0;
+    if (err == 0) {
+        d->stopped = false;
+        d->told = false;
+        if (devices_stopped > 0)
+            devices_stopped--;
+        uint64_t flags = spin_lock_irqsave(&fault_lock);
+        d->fault_window_count = 0;
+        spin_unlock_irqrestore(&fault_lock, flags);
+        /* Back to its own domain if it had one, else blocked; DMA allowed
+         * again (the caller switches bus mastering on). */
+        if (d->pt.root != PHYS_NULL && set_context(d->unit, d, d->pt.root, d->did) == 0)
+            d->state = IOMMU_DEVICE_PRIVATE;
+        pci_forbid_dma(d->pci, false);
+    }
+    mutex_unlock(&lock);
+    return err;
 }
 
 bool iommu_last_fault(struct iommu_fault *out)
@@ -817,6 +1063,7 @@ static int fault_thread(void *argument)
         int woken = semaphore_down_timeout(&fault_wake, irq ? FAULT_SAFETY_MS : FAULT_THREAD_MS);
         if (!active)
             continue;
+        stop_and_tell();            /* a unit failed under the lock meanwhile */
         size_t found = iommu_poll_faults();
         if (!irq)
             continue;
@@ -859,6 +1106,9 @@ void iommu_get_stats(struct iommu_stats *out)
         out->mapped_pages += d->pt.mapped_pages;
         out->table_pages += d->pt.table_pages;
     }
+    out->devices_stopped = devices_stopped;
+    for (size_t i = 0; i < unit_count; i++)
+        out->units_failed += units[i].failed;
     for (size_t i = 0; i < unit_count; i++) {
         if (units[i].ir == IR_ON || units[i].ir == IR_TRIAL)
             out->units_remapping++;
@@ -1065,17 +1315,29 @@ static const char *unit_start(struct unit *u)
         klog_detail("IOMMU %s has no pass-through: \"all memory\" is an identity map with "
                     "%s pages", u->name, (u->cap & CAP_SLLPS_1G) ? "1 GiB" : "2 MiB");
 
-    /* Every device it guards: pass-through for now. */
+    /* Every device it guards: pass-through if its bus mastering is on (it
+     * may be doing DMA the firmware started), blocked if it is off (G6: it
+     * does none, so it needs none - until a driver's first allocation
+     * gives it its own domain). Display devices: pass-through always. */
+    size_t quiet = 0;
     for (size_t i = 0; i < device_count; i++) {
         struct device *d = &devices[i];
         if (d->unit != u)
             continue;
-        if (set_context(u, d, PHYS_NULL, DID_PASSTHROUGH) < 0) {
+        bool blocked = !d->display && !pci_bus_master(d->pci);
+        int err = !blocked ? set_context(u, d, PHYS_NULL, DID_PASSTHROUGH)
+                : d->has_rmrr ? own_domain(d)
+                              : set_context(u, d, u->blocked.root, DID_BLOCKED);
+        if (err < 0) {
             unit_release(u);
             return "out of memory for its context tables";
         }
-        d->state = IOMMU_DEVICE_PASSTHROUGH;
+        d->state = blocked ? IOMMU_DEVICE_BLOCKED : IOMMU_DEVICE_PASSTHROUGH;
+        quiet += blocked;
     }
+    if (quiet > 0)
+        klog_detail("IOMMU %s: %zu device(s) with bus mastering off start blocked", u->name,
+                    quiet);
 
     wr64(u, REG_RTADDR, u->root);
     if (!global_oneshot(u, GCMD_SRTP, true)) {
@@ -1364,6 +1626,8 @@ void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result
         mutex_unlock(&lock);
         klog_ok("Interrupt remapping: on - %s's test interrupt came through IOMMU %s; every "
                 "device interrupt must use an entry made for that device", who, u->name);
+        /* The HPET NMI watchdog's plain message would be refused now. */
+        hpet_nmi_remapping_on();
         if (u->ir_compat)
             klog_warn("Interrupt remapping: old-format interrupts still pass (the 8259 PIC "
                       "may reach the processor through the I/O APIC here)");
@@ -1401,6 +1665,49 @@ int iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
             *handle = (uint16_t)index;
             result = 1;
         }
+    }
+    mutex_unlock(&lock);
+    return result;
+}
+
+int iommu_ir_map_hpet_nmi(uint32_t apic_id, uint16_t *handle)
+{
+    if (!active)
+        return 0;
+    mutex_lock(&lock);
+    /* The unit that lists the HPET; and is plain format blocked anywhere
+     * (remapping on and old-format messages refused)? */
+    struct unit *hpet_unit = NULL;
+    bool blocked = false;
+    for (size_t i = 0; i < unit_count; i++) {
+        struct unit *u = &units[i];
+        if (u->desc->has_hpet && !u->refused)
+            hpet_unit = u;
+        if ((u->ir == IR_ON || u->ir == IR_TRIAL) && !u->ir_compat)
+            blocked = true;
+    }
+    int result = 0;
+    if (hpet_unit != NULL && (hpet_unit->ir == IR_ON || hpet_unit->ir == IR_TRIAL)) {
+        if (hpet_nmi_handle_valid)
+            iommu_irt_free(&hpet_unit->irt_used, hpet_nmi_entry);
+        int index = iommu_irt_alloc(&hpet_unit->irt_used);
+        if (index < 0) {
+            result = -ENOSPC;
+        } else {
+            volatile uint64_t *e = &hpet_unit->irt[index * 2];
+            e[1] = iommu_irte_high(hpet_unit->desc->hpet_source);
+            e[0] = iommu_irte_low_nmi(apic_id, hpet_unit->ir_x2apic);
+            flush_if_needed(hpet_unit, e, 16);
+            if (!invalidate_iec(hpet_unit, index))
+                klog_warn("IOMMU %s: flushing remapping entry %d timed out", hpet_unit->name,
+                          index);
+            hpet_nmi_entry = (uint16_t)index;
+            hpet_nmi_handle_valid = true;
+            *handle = (uint16_t)index;
+            result = 1;
+        }
+    } else if (blocked && hpet_unit == NULL) {
+        result = -ENODEV;               /* refused, and no entry can be made */
     }
     mutex_unlock(&lock);
     return result;
@@ -1474,9 +1781,23 @@ static void fault_interrupt_setup(void)
     uint32_t cpu, apic_id;
     int err = irq_vector_alloc("IOMMU faults", IRQ_KIND_OTHER, fault_interrupt, NULL, -1,
                                &vector, &cpu, &apic_id);
+    uint64_t fault_address = 0;
+    if (err == 0 && !pci_msi_plain_address(apic_id, &fault_address)) {
+        /* That CPU's x2APIC id does not fit the plain message (these are
+         * never remapped): the boot CPU's, then. */
+        irq_vector_free(vector);
+        err = irq_vector_alloc("IOMMU faults", IRQ_KIND_OTHER, fault_interrupt, NULL, 0,
+                               &vector, &cpu, &apic_id);
+    }
     if (err < 0) {
         klog_detail("IOMMU faults: no interrupt (%s); looked for every %d ms",
                     error_name(err), FAULT_THREAD_MS);
+        return;
+    }
+    if (!pci_msi_plain_address(apic_id, &fault_address)) {
+        irq_vector_free(vector);
+        klog_detail("IOMMU faults: processor %u's APIC id %u does not fit a plain message; "
+                    "looked for every %d ms", cpu, apic_id, FAULT_THREAD_MS);
         return;
     }
     fault_vector = vector;
@@ -1486,7 +1807,7 @@ static void fault_interrupt_setup(void)
         if (u->regs == NULL || !u->translating)
             continue;
         wr32(u, REG_FEDATA, vector);
-        wr32(u, REG_FEADDR, (uint32_t)pci_msi_plain_address(apic_id));
+        wr32(u, REG_FEADDR, (uint32_t)fault_address);
         wr32(u, REG_FEUADDR, 0);
         wr32(u, REG_FECTL, 0);                  /* unmasked */
     }
@@ -1605,7 +1926,8 @@ void iommu_lockdown(void)
     size_t blocked = 0, kept = 0, failed = 0;
     for (size_t i = 0; i < device_count; i++) {
         struct device *d = &devices[i];
-        if (d->unit == NULL || !d->unit->translating || d->state != IOMMU_DEVICE_PASSTHROUGH)
+        if (d->unit == NULL || !d->unit->translating || d->unit->failed ||
+            d->state != IOMMU_DEVICE_PASSTHROUGH)
             continue;
         if (d->display) {
             kept++;

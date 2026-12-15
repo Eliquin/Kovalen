@@ -22,11 +22,23 @@
  *   - polled, never interrupt-driven transactions: each step waits at
  *     most EC_STEP_TIMEOUT_MS, then the access fails with AE_TIME (the
  *     AML method gets an error; nothing hangs);
+ *   - a CIRCUIT BREAKER (G6): an EC that times out EC_BREAKER_TIMEOUTS
+ *     transactions in a row is taken for hung. For EC_BREAKER_MS every
+ *     access then fails at once with AE_TIME, without touching the ports
+ *     - a battery method reading twenty EC fields would otherwise cost
+ *     20 x 0.5 s on every poll, holding the EC's lock and the AML
+ *     interpreter all that time. After the pause the next transaction is
+ *     a probe: if it works the EC is back (logged), if it times out the
+ *     pause starts again (logged only the first time). Events are not
+ *     polled while it is paused;
  *   - burst mode is never used (command 0x82): plain byte transactions;
  *   - the Global Lock around each transaction when the EC's _GLK says so;
  *   - the EC's GPE only queues a query (interrupt context does nothing
- *     else); the event worker also looks at SCI_EVT twice a second, in
- *     case the GPE never arrives;
+ *     else); the event worker also looks at SCI_EVT, in case the GPE never
+ *     arrives: twice a second at first, then less and less often (up to
+ *     every EC_POLL_MAX_MS) while every event comes by its GPE - each look
+ *     is a wake-up of an idle CPU (G6). An event the GPE did not announce
+ *     brings it back to twice a second; without a GPE it stays there;
  *   - Kovalen itself never reads or writes an EC register: only AML does,
  *     through this handler.
  *
@@ -57,6 +69,10 @@
 #define EC_STEP_TIMEOUT_MS  500
 #define EC_GLK_TIMEOUT_MS   1000
 #define EC_QUERIES_AT_ONCE  8
+#define EC_POLL_MIN_MS      500         /* the event poll, at its most often  */
+#define EC_POLL_MAX_MS      8000        /* ... and its least, the GPE working  */
+#define EC_BREAKER_TIMEOUTS 3           /* timeouts in a row: the EC is hung  */
+#define EC_BREAKER_MS       30000       /* then fail at once this long        */
 
 struct ec {
     bool        present;
@@ -72,15 +88,28 @@ struct ec {
     struct mutex lock;              /* one transaction at a time                */
     volatile bool query_queued;
     char        path[48];
+    /* The circuit breaker (under `lock`; `paused_until` also read without
+     * it by the event poll, a hint only). */
+    uint32_t    timeouts_in_row;
+    uint64_t    paused_until;       /* uptime ms; 0: not paused              */
+    bool        pause_logged;       /* this outage's line is in the log      */
 };
 
 static struct ec boot_ec = { .lock = MUTEX_INIT(boot_ec.lock, "acpi ec") };
 static struct ec test_ec = { .lock = MUTEX_INIT(test_ec.lock, "acpi test ec") };
 static uint64_t timeouts;
+static uint64_t breaker_trips, fast_failures;
+static uint64_t breaker_ms = EC_BREAKER_MS;     /* acpi_ec_test_breaker_ms */
 
 uint64_t acpi_ec_timeouts(void)
 {
     return __atomic_load_n(&timeouts, __ATOMIC_RELAXED);
+}
+
+void acpi_ec_breaker_stats(uint64_t *trips, uint64_t *failed_fast)
+{
+    *trips = __atomic_load_n(&breaker_trips, __ATOMIC_RELAXED);
+    *failed_fast = __atomic_load_n(&fast_failures, __ATOMIC_RELAXED);
 }
 
 /* ---- the ports ---------------------------------------------------------------- */
@@ -132,6 +161,14 @@ static ACPI_STATUS ec_transaction(struct ec *ec, uint8_t command, const uint8_t 
     if (!ec->present || in_interrupt())
         return AE_NOT_EXIST;
     mutex_lock(&ec->lock);
+    /* Paused by the breaker: fail now, without the ports. */
+    uint64_t now = timer_uptime_ms();
+    if (ec->paused_until != 0 && now < ec->paused_until) {
+        mutex_unlock(&ec->lock);
+        __atomic_add_fetch(&fast_failures, 1, __ATOMIC_RELAXED);
+        return AE_TIME;
+    }
+    bool probe = ec->paused_until != 0;     /* the first try after a pause */
     UINT32 glk = 0;
     if (ec->global_lock && ACPI_FAILURE(AcpiAcquireGlobalLock(EC_GLK_TIMEOUT_MS, &glk))) {
         mutex_unlock(&ec->lock);
@@ -168,14 +205,39 @@ static ACPI_STATUS ec_transaction(struct ec *ec, uint8_t command, const uint8_t 
 done:
     if (ec->global_lock)
         AcpiReleaseGlobalLock(glk);
+    /* The breaker, still under the EC's lock (one transaction at a time
+     * decides). */
+    bool tripped = false, recovered = false, log_trip = false;
+    if (status == AE_TIME) {
+        if (++ec->timeouts_in_row >= EC_BREAKER_TIMEOUTS || probe) {
+            ec->paused_until = timer_uptime_ms() + breaker_ms;
+            tripped = true;
+            log_trip = !ec->pause_logged;
+            ec->pause_logged = true;
+        }
+    } else {
+        recovered = probe;
+        ec->timeouts_in_row = 0;
+        ec->paused_until = 0;
+        ec->pause_logged = false;
+    }
+    uint32_t in_row = ec->timeouts_in_row;
     mutex_unlock(&ec->lock);
     if (status == AE_TIME) {
         uint64_t n = __atomic_add_fetch(&timeouts, 1, __ATOMIC_RELAXED);
         aml_count_error();
-        if (n <= 10)
+        if (n <= 10 && !probe)
             klog_warn("ACPI EC %s: command 0x%x timed out (status 0x%x)", ec->path, command,
                       ec_status(ec));
     }
+    if (tripped)
+        __atomic_add_fetch(&breaker_trips, 1, __ATOMIC_RELAXED);
+    if (log_trip)
+        klog_warn("ACPI EC %s: %u transactions in a row timed out - taken for hung: for %lu s "
+                  "every access fails at once, then it is tried again", ec->path, in_row,
+                  breaker_ms / 1000);
+    if (recovered)
+        klog_info("ACPI EC %s: it answers again; transactions as before", ec->path);
     return status;
 }
 
@@ -215,6 +277,10 @@ static ACPI_STATUS ec_space_handler(UINT32 Function, ACPI_PHYSICAL_ADDRESS Addre
 /* Ask the EC what happened, and run its _Qxx for each answer. */
 static void ec_run_queries(struct ec *ec)
 {
+    /* Paused (the breaker): the query would fail at once anyway. */
+    uint64_t paused = __atomic_load_n(&ec->paused_until, __ATOMIC_RELAXED);
+    if (paused != 0 && timer_uptime_ms() < paused)
+        return;
     for (int round = 0; round < EC_QUERIES_AT_ONCE; round++) {
         if (!(ec_status(ec) & EC_STATUS_SCI_EVT))
             break;
@@ -256,13 +322,28 @@ static UINT32 ec_gpe_handler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Cont
     return ACPI_INTERRUPT_HANDLED | ACPI_REENABLE_GPE;
 }
 
-void aml_ec_poll(void)
+uint32_t acpi_ec_poll_interval(uint32_t current_ms, bool has_gpe, bool missed)
+{
+    if (!has_gpe || missed || current_ms < EC_POLL_MIN_MS)
+        return EC_POLL_MIN_MS;
+    uint32_t next = current_ms * 2;
+    return next > EC_POLL_MAX_MS ? EC_POLL_MAX_MS : next;
+}
+
+static uint32_t poll_ms = EC_POLL_MIN_MS;   /* the event worker's only */
+
+uint32_t aml_ec_poll(void)
 {
     struct ec *ec = &boot_ec;
-    if (!ec->present || __atomic_load_n(&ec->query_queued, __ATOMIC_ACQUIRE))
-        return;
-    if (ec_status(ec) & EC_STATUS_SCI_EVT)
+    if (!ec->present)
+        return EC_POLL_MAX_MS;              /* nothing to look at: the worker's other work */
+    if (__atomic_load_n(&ec->query_queued, __ATOMIC_ACQUIRE))
+        return poll_ms;                     /* the GPE's query is on its way */
+    bool missed = (ec_status(ec) & EC_STATUS_SCI_EVT) != 0;
+    poll_ms = acpi_ec_poll_interval(poll_ms, ec->has_gpe, missed);
+    if (missed)
         ec_run_queries(ec);
+    return poll_ms;
 }
 
 /* ---- finding it ---------------------------------------------------------------------- */
@@ -481,6 +562,9 @@ int acpi_ec_test_attach(const char *path, const struct acpi_ec_io *io)
     ec->command_port = 0x66;
     ec->global_lock = false;
     ec->has_gpe = false;
+    ec->timeouts_in_row = 0;
+    ec->paused_until = 0;
+    ec->pause_logged = false;
     strlcpy(ec->path, path, sizeof ec->path);
     ec->present = true;
     if (!install_handler(ec, device)) {
@@ -488,6 +572,13 @@ int acpi_ec_test_attach(const char *path, const struct acpi_ec_io *io)
         return -EIO;
     }
     return 0;
+}
+
+uint64_t acpi_ec_test_breaker_ms(uint64_t ms)
+{
+    uint64_t was = breaker_ms;
+    breaker_ms = ms != 0 ? ms : EC_BREAKER_MS;
+    return was;
 }
 
 void acpi_ec_test_poll(void)

@@ -345,11 +345,15 @@ KTEST(iommu_page_tables_map_check_and_unmap)
     KCHECK(!iommu_pt_lookup(&pt, iova - PAGE_SIZE, &found, &access));
     KCHECK(!iommu_pt_lookup(&pt, iova + 4 * PAGE_SIZE, &found, &access));
 
-    /* The same mapping again is fine; a different one in the way is not,
-     * and changes nothing (all or nothing). */
-    KCHECK_EQ(iommu_pt_map(&pt, iova, phys, 4, IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12), 0);
+    /* The same mapping again is refused (G6: one owner per leaf, or the
+     * first unmap would take it from the other); a different one in the
+     * way too; either changes nothing (all or nothing). */
+    KCHECK_EQ(iommu_pt_map(&pt, iova, phys, 4, IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12),
+              -EEXIST);
     KCHECK_EQ(iommu_pt_map(&pt, iova + 3 * PAGE_SIZE, 0x9990000, 2, IOMMU_ACCESS_READ, 12),
               -EBUSY);
+    KCHECK_EQ(iommu_pt_map(&pt, iova + 3 * PAGE_SIZE, phys + 3 * PAGE_SIZE, 2,
+                           IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE, 12), -EEXIST);
     KCHECK(!iommu_pt_lookup(&pt, iova + 4 * PAGE_SIZE, &found, &access));
     KCHECK_EQ(pt.mapped_pages, 4);
 
@@ -623,6 +627,109 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
 
     dma_free_coherent(buffer, PAGE_SIZE);
     pci_write16(edu, 0x04, command | 0x0400);     /* as it was, INTx kept off (K66) */
+    vmm_unmap_physical((void *)regs, PAGE_SIZE);
+    pmm_free_page(victim);
+}
+
+/* ---- stopped devices: quarantine and a failed unit (G6) ---------------------------- */
+
+static uint32_t stop_calls;
+static enum iommu_stop_reason stop_why;
+
+static void stop_hook(const struct pci_device *dev, enum iommu_stop_reason why, void *context)
+{
+    (void)dev;
+    (void)context;
+    stop_calls++;
+    stop_why = why;
+}
+
+/* After a stop: no bus mastering, and none to be had; nothing reaches
+ * memory any more, not even a fault; no new mapping. */
+static void stopped_checks(struct ktest_context *ktest_ctx, const struct pci_device *edu,
+                           volatile uint8_t *regs, phys_addr_t victim)
+{
+    KCHECK(iommu_device_stopped(edu));
+    KCHECK_EQ(iommu_device_state(edu), IOMMU_DEVICE_BLOCKED);
+    KCHECK(!pci_bus_master(edu));
+    KCHECK(pci_dma_forbidden(edu));
+    pci_enable(edu, true);                      /* a driver trying again */
+    KCHECK(!pci_bus_master(edu));
+    uint64_t before = faults_now();
+    KCHECK(edu_copy(regs, victim, 64, true));
+    KCHECK(all_bytes(phys_to_virt(victim), PAGE_SIZE, 0xA5));
+    KCHECK_EQ(faults_now(), before);            /* it did not even try */
+    dma_addr_t address;
+    void *p = dma_alloc_coherent(edu, PAGE_SIZE, 0, &address);
+    KCHECK(p == NULL);
+    if (p != NULL)
+        dma_free_coherent(p, PAGE_SIZE);
+}
+
+static void quarantine_checks(struct ktest_context *ktest_ctx, const struct pci_device *edu,
+                              volatile uint8_t *regs, phys_addr_t victim)
+{
+    KCHECK_EQ(iommu_on_stop(edu, stop_hook, NULL), 0);
+    pci_enable(edu, true);
+    KCHECK(pci_bus_master(edu));
+    /* A device writing where it may not, again and again: above the
+     * limit (3 here) within a second, it is quarantined. */
+    for (int i = 0; i < 6 && !iommu_device_stopped(edu); i++) {
+        KCHECK(edu_copy(regs, victim, 64, true));
+        iommu_poll_faults();
+    }
+    KCHECK(all_bytes(phys_to_virt(victim), PAGE_SIZE, 0xA5));
+    KCHECK_EQ(stop_calls, 1);
+    KCHECK_EQ(stop_why, IOMMU_STOP_QUARANTINE);
+    stopped_checks(ktest_ctx, edu, regs, victim);
+    struct iommu_stats stats;
+    iommu_get_stats(&stats);
+    KCHECK(stats.devices_stopped >= 1);
+    /* Lifted (only tests can): it works again inside its own memory. */
+    KCHECK_EQ(iommu_test_release(edu), 0);
+    KCHECK(!iommu_device_stopped(edu));
+    pci_enable(edu, true);
+    KCHECK(pci_bus_master(edu));
+
+    /* Its unit failing stops it the same way (fail closed: translation
+     * is not switched off), and its driver hears why. */
+    KCHECK_EQ(iommu_test_fail_closed(edu), 0);
+    KCHECK_EQ(stop_calls, 2);
+    KCHECK_EQ(stop_why, IOMMU_STOP_UNIT_FAILED);
+    stopped_checks(ktest_ctx, edu, regs, victim);
+    KCHECK(iommu_active());
+}
+
+KTEST(iommu_quarantines_a_device_that_keeps_faulting)
+{
+    const struct pci_device *edu = NULL;
+    for (size_t i = 0; i < pci_device_count() && edu == NULL; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->vendor_id == EDU_VENDOR && d->device_id == EDU_DEVICE)
+            edu = d;
+    }
+    if (edu == NULL || !iommu_active())
+        return;
+    volatile uint8_t *regs = vmm_map_physical(edu->bars[0].address, PAGE_SIZE,
+                                              VMM_WRITE | VMM_UNCACHED);
+    phys_addr_t victim = pmm_alloc_page();
+    KCHECK(regs != NULL && victim != PHYS_NULL);
+    if (regs == NULL || victim == PHYS_NULL) {
+        if (regs != NULL)
+            vmm_unmap_physical((void *)regs, PAGE_SIZE);
+        if (victim != PHYS_NULL)
+            pmm_free_page(victim);
+        return;
+    }
+    memset(phys_to_virt(victim), 0xA5, PAGE_SIZE);
+    uint16_t command = pci_read16(edu, 0x04);
+    stop_calls = 0;
+    uint32_t limit = iommu_test_quarantine_limit(3);
+    quarantine_checks(ktest_ctx, edu, regs, victim);
+    iommu_test_quarantine_limit(limit);
+    iommu_test_release(edu);                    /* (-EINVAL if it was not stopped) */
+    iommu_on_stop(edu, NULL, NULL);
+    pci_write16(edu, 0x04, command | 0x0400);   /* as it was, INTx kept off (K66) */
     vmm_unmap_physical((void *)regs, PAGE_SIZE);
     pmm_free_page(victim);
 }

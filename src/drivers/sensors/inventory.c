@@ -115,7 +115,9 @@ void inventory_pci(struct hwinfo_pci *out)
         p->header_type = d->header_type;
         p->vendor = d->vendor_id;
         p->device = d->device_id;
-        if ((d->header_type & 0x7F) == 0) {
+        /* Powered off (dgpu=off): its configuration space is not read. */
+        bool off = pci_powered_off(d);
+        if ((d->header_type & 0x7F) == 0 && !off) {
             /* Subsystem ids (offset 0x2C of a normal device): a READ of
              * configuration space, which changes nothing. */
             uint32_t sub = pci_read32(d, 0x2C);
@@ -133,12 +135,14 @@ void inventory_pci(struct hwinfo_pci *out)
         case PCI_INTX_OFF:         p->intx = HWINFO_INTX_POLLED; break;
         case PCI_INTX_ON:          p->intx = HWINFO_INTX_ON; break;
         }
-        p->bus_master = pci_bus_master(d);
+        p->bus_master = !off && pci_bus_master(d);
         p->iommu = iommu_code(d);
         strlcpy(p->class_name, pci_class_name(d), sizeof p->class_name);
         const char *vendor = pci_vendor_name(d->vendor_id);
         strlcpy(p->vendor_name, vendor != NULL ? vendor : "", sizeof p->vendor_name);
         uintptr_t by = pci_enabled_by(d);
+        if (off)
+            strlcpy(p->driver, "off: dgpu=off", sizeof p->driver);
         if (by != 0) {
             strlcpy(p->driver, inventory_driver_for(d->vendor_id, d->device_id, d->class_code,
                                                     d->subclass, d->prog_if),

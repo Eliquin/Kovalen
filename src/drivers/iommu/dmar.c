@@ -38,12 +38,16 @@ static uint64_t get64(const uint8_t *p)
 }
 
 /*
- * Read the device scopes in [p, end) into scopes[]. IOAPIC, HPET and ACPI
- * namespace scopes matter only for interrupt remapping, which Kovalen
- * leaves off: they are checked like the others, then skipped.
+ * Read the device scopes in [p, end) into scopes[]. IOAPIC and ACPI
+ * namespace scopes are checked like the others, then skipped. An HPET
+ * scope (K371: the HPET NMI watchdog's message must name a remapping
+ * entry with the HPET's source id) is kept in *unit when `unit` is given
+ * (a DRHD): its enumeration id and its source id, from a one-entry path -
+ * the HPET is a chipset function on the start bus, never behind a bridge.
  */
 static const char *parse_scopes(const uint8_t *p, const uint8_t *end,
-                                struct dmar_scope *scopes, size_t *count)
+                                struct dmar_scope *scopes, size_t *count,
+                                struct dmar_unit *unit)
 {
     *count = 0;
     while (p < end) {
@@ -78,6 +82,14 @@ static const char *parse_scopes(const uint8_t *p, const uint8_t *end,
             }
         } else if (type < DMAR_SCOPE_ENDPOINT || type > DMAR_SCOPE_ACPI) {
             return "a device scope of an unknown type";
+        } else if (type == DMAR_SCOPE_HPET && unit != NULL && !unit->has_hpet &&
+                   path_length == 1) {
+            uint8_t device = p[6], function = p[7];
+            if (device > 31 || function > 7)
+                return "a device scope names an impossible device";
+            unit->has_hpet = true;
+            unit->hpet_id = p[4];
+            unit->hpet_source = (uint16_t)(p[5] << 8 | device << 3 | function);
         }
         p += length;
     }
@@ -105,7 +117,7 @@ static const char *parse_drhd(const uint8_t *s, size_t length, struct dmar_info 
             return "two \"include all\" IOMMU units for one PCI segment";
     }
     const char *problem = parse_scopes(s + DRHD_MIN_LENGTH, s + length, u->scopes,
-                                       &u->scope_count);
+                                       &u->scope_count, u);
     if (problem != NULL)
         return problem;
     out->unit_count++;
@@ -131,7 +143,7 @@ static const char *parse_rmrr(const uint8_t *s, size_t length, struct dmar_info 
     if (r->limit >= (1ull << 52))
         return "a reserved memory region lies beyond any physical address";
     const char *problem = parse_scopes(s + RMRR_MIN_LENGTH, s + length, r->scopes,
-                                       &r->scope_count);
+                                       &r->scope_count, NULL);
     if (problem != NULL)
         return problem;
     out->rmrr_count++;

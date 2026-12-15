@@ -78,6 +78,20 @@ static uint64_t refresh_count, event_count;
 
 #define WANT_INFO   (1u << 0)           /* _BIX again (a Notify 0x81)           */
 #define WANT_ALL    (1u << 1)           /* everything else                      */
+#define WANT_POKE   (1u << 2)           /* an EC query: everything, rate-limited */
+
+/*
+ * An EC query (battery_poke) is not a Notify to one of our devices: the
+ * EC raises queries for keys, fans and sensors too, some of them many
+ * times a second, and each would read every battery method (each a few
+ * EC transactions). So a poke reads at most once per POKE_MIN_MS; pokes
+ * in between are merged into one reading at the end of the interval
+ * (G6). A Notify to a battery, the adapter or the lid is still read at
+ * once.
+ */
+#define POKE_MIN_MS 1000
+static bool poke_pending;               /* refresh_lock                         */
+static uint64_t poke_read_at;           /* the last reading a poke asked for    */
 static uint32_t wanted;
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "acpi power");
 static bool held;                       /* battery_test_hold                    */
@@ -106,6 +120,7 @@ static const char *reason_text(uint32_t reason)
     case HWINFO_POWER_REASON_BATTERY: return "the battery is empty";
     case HWINFO_POWER_REASON_LID:     return "the lid was closed";
     case HWINFO_POWER_REASON_BUTTON:  return "the power button was pressed";
+    case HWINFO_POWER_REASON_THERMAL: return "a thermal zone reached its critical temperature";
     default:                          return "?";
     }
 }
@@ -134,10 +149,16 @@ static void fire(uint32_t reason)
     klog_info("ACPI power: %s: shutting down cleanly", reason_text(reason));
     const char *screen = reason == HWINFO_POWER_REASON_BATTERY ? "Battery empty: shutting down..."
                        : reason == HWINFO_POWER_REASON_LID     ? "Lid closed: shutting down..."
+                       : reason == HWINFO_POWER_REASON_THERMAL ? "Too hot: shutting down..."
                                                                : NULL;
     int err = power_request_clean(POWER_OFF, screen);
     if (err != 0 && err != -EBUSY)
         klog_warn("ACPI power: the shutdown could not be started (%d)", err);
+}
+
+void battery_shutdown_for(uint32_t reason)
+{
+    fire(reason);
 }
 
 /* ---- the lid setting ---------------------------------------------------------------- */
@@ -285,7 +306,7 @@ void battery_poke(void)
 {
     if (running) {
         __atomic_add_fetch(&event_count, 1, __ATOMIC_RELAXED);
-        want(WANT_ALL);
+        want(WANT_POKE);
     }
 }
 
@@ -449,7 +470,16 @@ static uint64_t refresh(bool read_firmware)
      * is due when the confirmation time is up. */
     uint64_t confirm_ms = policy.confirm_ms ? policy.confirm_ms : BATTERY_CONFIRM_MS;
     bool confirm_due = policy.empty_since != 0 && now >= policy.empty_since + confirm_ms;
-    bool reading = read_firmware || bits != 0 || now >= next_poll || confirm_due;
+    /* Pokes: at most one reading per POKE_MIN_MS (see WANT_POKE). */
+    if (bits & WANT_POKE)
+        poke_pending = true;
+    bool poke_due = poke_pending && (poke_read_at == 0 || now - poke_read_at >= POKE_MIN_MS);
+    bool reading = read_firmware || (bits & ~WANT_POKE) != 0 || poke_due || now >= next_poll ||
+                   confirm_due;
+    if (reading) {                      /* any reading answers the pokes so far */
+        poke_pending = false;
+        poke_read_at = now;
+    }
     if (reading) {
         for (uint32_t i = 0; i < battery_count; i++)
             read_battery(i, now, (bits & WANT_INFO) != 0);
@@ -560,6 +590,8 @@ static uint64_t refresh(bool read_firmware)
         next_poll = now + every;
     }
     uint64_t next = next_poll;
+    if (poke_pending && poke_read_at + POKE_MIN_MS < next)
+        next = poke_read_at + POKE_MIN_MS;
     uint64_t lid_at = lid_check(now);
     if (lid_at != 0 && lid_at < next)
         next = lid_at;

@@ -9,6 +9,7 @@
 #include "drivers/acpi/battery.h"
 #include "drivers/acpi/cstate.h"
 #include "drivers/acpi/thermal.h"
+#include "drivers/acpi/dgpu.h"
 #include "abi/syscall.h"
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
@@ -18,6 +19,8 @@
 #include "lib/errno.h"
 #include "accommon.h"
 #include "acnamesp.h"
+#include "acevents.h"
+#include "acinterp.h"
 
 static enum aml_state state;
 static char failed_step[64];
@@ -168,20 +171,78 @@ static UINT32 power_button_event(void *context)
  * lock held: only counting and queueing). One of the FADT's GPEs firing
  * more than GPE_STORM_PER_SECOND times in a second is switched off from
  * the event thread, with a warning: a firmware bug must not take a CPU.
+ *
+ * Not for good (G6): a storm is often a passing state (a lid switch that
+ * bounces, an EC that floods while a charger is plugged in), and a GPE
+ * left off for the rest of the boot is a battery or a lid that is never
+ * heard of again. So it is switched on again after GPE_BACKOFF_FIRST_MS,
+ * and each time it storms again the pause doubles, up to
+ * GPE_BACKOFF_MAX_MS: a GPE that storms all the time costs a burst of
+ * 500 interrupts every 10 minutes, a passing storm costs 10 seconds of
+ * events. The event thread (acpi_os.c's worker) asks aml_gpe_poll when
+ * one is due.
  */
 #define GPE_STORM_PER_SECOND 500
+#define GPE_BACKOFF_FIRST_MS 10000ull
+#define GPE_BACKOFF_MAX_MS   600000ull
 static uint64_t gpe_window_start[256];
 static uint32_t gpe_window_count[256];
-static bool gpe_switched_off[256];
+static bool gpe_switched_off[256];      /* set in interrupt context, cleared by the thread */
+static uint32_t gpe_storms[256];        /* how often each stormed (the thread's)           */
+static uint64_t gpe_back_at[256];       /* uptime ms: switch it on again (0: not off)      */
+static uint64_t gpe_next_due;           /* the earliest gpe_back_at, 0 none (the thread's) */
+static uint64_t gpe_backoff_first_ms = GPE_BACKOFF_FIRST_MS;    /* tests shorten it */
+
+static uint64_t gpe_backoff(uint32_t storms)
+{
+    uint64_t ms = gpe_backoff_first_ms;
+    for (uint32_t i = 1; i < storms && ms < GPE_BACKOFF_MAX_MS; i++)
+        ms *= 2;
+    return ms < GPE_BACKOFF_MAX_MS ? ms : GPE_BACKOFF_MAX_MS;
+}
 
 static void gpe_off_work(void *context)
 {
     uint32_t gpe = (uint32_t)(uintptr_t)context;
     AcpiSetGpe(NULL, gpe, ACPI_GPE_DISABLE);
     aml_count_error();
-    klog_warn("ACPI: GPE 0x%x fired more than %u times in a second; switched off", gpe,
-              GPE_STORM_PER_SECOND);
+    uint32_t storms = ++gpe_storms[gpe];
+    uint64_t pause = gpe_backoff(storms);
+    gpe_back_at[gpe] = timer_uptime_ms() + pause;
+    if (gpe_next_due == 0 || gpe_back_at[gpe] < gpe_next_due)
+        gpe_next_due = gpe_back_at[gpe];
+    klog_warn("ACPI: GPE 0x%x fired more than %u times in a second; switched off for %lu s "
+              "(storm %u)", gpe, GPE_STORM_PER_SECOND, pause / 1000, storms);
     aml_event_record(AML_EVENT_GPE_OFF, gpe, "");
+}
+
+uint64_t aml_gpe_poll(uint64_t now)
+{
+    if (gpe_next_due == 0 || now < gpe_next_due)
+        return gpe_next_due;
+    uint64_t next = 0;
+    for (uint32_t gpe = 0; gpe < 256; gpe++) {
+        if (gpe_back_at[gpe] == 0)
+            continue;
+        if (now < gpe_back_at[gpe]) {
+            if (next == 0 || gpe_back_at[gpe] < next)
+                next = gpe_back_at[gpe];
+            continue;
+        }
+        gpe_back_at[gpe] = 0;
+        /* A fresh window, then let the interrupt handler count again. */
+        gpe_window_count[gpe] = 0;
+        gpe_window_start[gpe] = now;
+        __atomic_store_n(&gpe_switched_off[gpe], false, __ATOMIC_RELEASE);
+        ACPI_STATUS status = AcpiSetGpe(NULL, gpe, ACPI_GPE_ENABLE);
+        if (ACPI_FAILURE(status))
+            klog_warn("ACPI: GPE 0x%x could not be switched on again (%s)", gpe,
+                      AcpiFormatException(status));
+        else
+            klog_info("ACPI: GPE 0x%x switched on again after its storm", gpe);
+    }
+    gpe_next_due = next;
+    return next;
 }
 
 static void global_event(UINT32 type, ACPI_HANDLE device, UINT32 number, void *context)
@@ -190,7 +251,8 @@ static void global_event(UINT32 type, ACPI_HANDLE device, UINT32 number, void *c
     if (type != ACPI_EVENT_TYPE_GPE)
         return;
     __atomic_add_fetch(&gpe_count, 1, __ATOMIC_RELAXED);
-    if (device != NULL || number >= 256 || gpe_switched_off[number])
+    if (device != NULL || number >= 256 ||
+        __atomic_load_n(&gpe_switched_off[number], __ATOMIC_ACQUIRE))
         return;
     uint64_t now = timer_uptime_ms();
     if (now - gpe_window_start[number] >= 1000) {
@@ -198,9 +260,27 @@ static void global_event(UINT32 type, ACPI_HANDLE device, UINT32 number, void *c
         gpe_window_count[number] = 0;
     }
     if (++gpe_window_count[number] > GPE_STORM_PER_SECOND) {
-        gpe_switched_off[number] = true;
-        AcpiOsExecute(OSL_GPE_HANDLER, gpe_off_work, (void *)(uintptr_t)number);
+        __atomic_store_n(&gpe_switched_off[number], true, __ATOMIC_RELEASE);
+        if (ACPI_FAILURE(AcpiOsExecute(OSL_GPE_HANDLER, gpe_off_work,
+                                       (void *)(uintptr_t)number)))
+            __atomic_store_n(&gpe_switched_off[number], false, __ATOMIC_RELEASE);
     }
+}
+
+void aml_gpe_test_storm(uint32_t gpe, uint32_t events, uint64_t first_backoff_ms)
+{
+    gpe_backoff_first_ms = first_backoff_ms != 0 ? first_backoff_ms : GPE_BACKOFF_FIRST_MS;
+    for (uint32_t i = 0; i < events; i++)
+        global_event(ACPI_EVENT_TYPE_GPE, NULL, gpe, NULL);
+}
+
+bool aml_gpe_test_state(uint32_t gpe, uint32_t *storms, uint64_t *back_at)
+{
+    if (gpe >= 256)
+        return false;
+    *storms = gpe_storms[gpe];
+    *back_at = gpe_back_at[gpe];
+    return __atomic_load_n(&gpe_switched_off[gpe], __ATOMIC_ACQUIRE);
 }
 
 /* ---- counting the namespace ------------------------------------------------------ */
@@ -215,6 +295,30 @@ static ACPI_STATUS count_object(ACPI_HANDLE handle, UINT32 level, void *context,
     if (ACPI_SUCCESS(AcpiGetType(handle, &type)) && type == ACPI_TYPE_METHOD)
         method_count++;
     return AE_OK;
+}
+
+/* ---- SystemMemory regions -------------------------------------------------------------- */
+
+/*
+ * ACPICA's own SystemMemory handler, with one check in front of it: when
+ * a region is first used (ACPI_REGION_ACTIVATE), its whole range must be
+ * memory the AML may reach (acpi_os.c, "AML KEPT OFF THE KERNEL'S
+ * MEMORY"); otherwise the region is refused and the method that uses it
+ * fails. Installed before the tables are loaded, so it is the root's
+ * handler from the first line of AML on (ACPICA keeps an OS's handler
+ * there instead of its default one).
+ */
+static ACPI_STATUS memory_region_setup(ACPI_HANDLE handle, UINT32 function, void *context,
+                                       void **region_context)
+{
+    if (function == ACPI_REGION_ACTIVATE) {
+        const ACPI_OPERAND_OBJECT *region = (const ACPI_OPERAND_OBJECT *)handle;
+        if (region == NULL ||
+            !aml_os_memory_allowed(region->Region.Address, region->Region.Length,
+                                   "SystemMemory region"))
+            return AE_AML_ILLEGAL_ADDRESS;
+    }
+    return AcpiEvSystemMemoryRegionSetup(handle, function, context, region_context);
 }
 
 /* ---- boot ------------------------------------------------------------------------------ */
@@ -238,7 +342,17 @@ static const char *const osi_features[] = {
     "Module Device", "Processor Device", "3.0 _SCP Extensions", "Processor Aggregator Device",
 };
 
+static void aml_start(void);
+
 void acpi_aml_init(void)
+{
+    aml_start();
+    /* dgpu=off (dgpu.h): the NVIDIA GPU's power, with the AML if it runs
+     * (its root port's _PR3), in D3hot only without it. */
+    dgpu_power_off();
+}
+
+static void aml_start(void)
 {
     if (boot_cmdline_has("acpi=noaml")) {
         state = AML_OFF;
@@ -263,6 +377,11 @@ void acpi_aml_init(void)
         return;
     for (size_t i = 0; i < sizeof osi_features / sizeof osi_features[0]; i++)
         AcpiInstallInterface((char *)osi_features[i]);
+    if (!step(AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_MEMORY,
+                                             AcpiExSystemMemorySpaceHandler,
+                                             memory_region_setup, NULL),
+              "checking SystemMemory regions"))
+        return;
     if (!step(AcpiLoadTables(), "loading the DSDT and SSDTs"))
         return;
     if (!aml_os_start_workers()) {
@@ -333,6 +452,7 @@ void acpi_aml_summary(struct aml_summary *out)
     out->maps_reused = __atomic_load_n(&aml_counters.maps_reused, __ATOMIC_RELAXED);
     out->maps_unmapped = __atomic_load_n(&aml_counters.maps_unmapped, __ATOMIC_RELAXED);
     out->maps_kept = acpi_os_kept_mappings();
+    out->memory_refused = aml_os_memory_refused();
     strlcpy(out->why, failed_step, sizeof out->why);
     if (state == AML_RUNNING)
         aml_ec_describe(out->ec, sizeof out->ec);
@@ -370,7 +490,7 @@ void acpi_aml_power_off(void)
 
 static const char *const safe_methods[] = {
     "_STA", "_BST", "_BIF", "_BIX", "_PSR", "_LID", "_BCL", "_BQC", "_TMP", "_HID", "_UID",
-    "_ADR", "_CRS", "_STR", "_CRT",
+    "_ADR", "_CRS", "_STR", "_CRT", "_HOT",
 };
 
 bool acpi_aml_exists(const char *path)

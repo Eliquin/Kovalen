@@ -103,6 +103,11 @@ void smbios_parse_table(const uint8_t *table, size_t length, uint16_t max_struct
  * out->problem when there is none. May sleep. */
 void smbios_read(struct hwinfo_smbios *out);
 
+/* Does [base, base + length) lie only in memory the kernel never hands
+ * out (reserved, ACPI, or outside the memory map)? False for an empty
+ * range or one that wraps (smbios_source.c). */
+bool smbios_firmware_memory(uint64_t base, uint64_t length);
+
 /* For non-root callers: blank the serial numbers and the UUID. */
 void smbios_mask(struct hwinfo_smbios *out);
 

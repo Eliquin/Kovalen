@@ -11,6 +11,7 @@
  * empty, and the system call still checks its arguments.
  */
 #include "test/ktest.h"
+#include "drivers/acpi/battery.h"
 #include "drivers/acpi/thermal.h"
 #include "drivers/acpi/aml.h"
 #include "proc/syscall_hwinfo.h"
@@ -21,6 +22,7 @@
 #define KTS1 "\\_SB.KTS1"
 #define KTS2 "\\_SB.KTS2"
 #define KTZ0 "\\_TZ.KTZ0"
+#define KTZ1 "\\_TZ.KTZ1"
 
 /* KTS1's _TMP answers `decikelvin`, or fails. */
 static bool set_sensor(uint64_t decikelvin, bool fail)
@@ -227,7 +229,7 @@ KTEST(thermal_hwinfo_answers_for_everyone)
         KCHECK_EQ(f->backlight_flags, 0);
     } else {
         KCHECK(t->flags & HWINFO_THERMAL_SERVICE);
-        KCHECK_EQ(t->count, 3);                         /* KTZ0, KTS1, KTS2 */
+        KCHECK_EQ(t->count, 4);                         /* KTZ1, KTZ0, KTS1, KTS2 */
         KCHECK_EQ(t->poll_ms, HWINFO_THERMAL_POLL_MS);
         KCHECK(t->passes >= 1);
         KCHECK_EQ(f->aml_state, HWINFO_AML_RUNNING);
@@ -240,6 +242,7 @@ KTEST(thermal_hwinfo_answers_for_everyone)
         KCHECK(find_device(f, "Intel thermal sensor", KTS1) != NULL);
         KCHECK(find_device(f, "Intel thermal sensor", KTS2) != NULL);
         KCHECK(find_device(f, "thermal zone", KTZ0) != NULL);
+        KCHECK(find_device(f, "thermal zone", KTZ1) != NULL);
         KCHECK(find_device(f, "display backlight", "\\_SB.KGFX.KLCD") != NULL);
         /* The backlight: read, never set. */
         KCHECK_EQ(f->backlight_flags, HWINFO_BACKLIGHT_PRESENT | HWINFO_BACKLIGHT_LEVELS |
@@ -273,4 +276,104 @@ KTEST(thermal_hwinfo_answers_for_everyone)
     KCHECK_EQ(sys_hwinfo(HWINFO_FIRMWARE, 0x1000, sizeof h, 0, 1), (uint64_t)-EINVAL);
     KCHECK_EQ(sys_hwinfo(HWINFO_FIRMWARE, 0x1000, sizeof h - 1, 0, 0), (uint64_t)-EINVAL);
     KCHECK_EQ(sys_hwinfo(HWINFO_OP_COUNT, 0x1000, sizeof h, 0, 0), (uint64_t)-EINVAL);
+}
+
+/* ---- _CRT and _HOT (G6) ------------------------------------------------------- */
+
+static uint32_t shutdown_calls, shutdown_reason;
+
+static void shutdown_hook(uint32_t reason)
+{
+    shutdown_calls++;
+    shutdown_reason = reason;
+}
+
+static bool set_zone(uint64_t decikelvin)
+{
+    struct aml_result r;
+    return acpi_aml_evaluate("\\_SB.KTST.SZTM", &decikelvin, 1, &r) == 0;
+}
+
+/* Set KTZ1's temperature, read it once (this thread), give its entry. */
+static struct hwinfo_thermal_sensor read_ktz1(uint64_t decikelvin)
+{
+    struct hwinfo_thermal_sensor s;
+    memset(&s, 0, sizeof s);
+    if (set_zone(decikelvin)) {
+        thermal_test_refresh();
+        thermal_test_sensor(KTZ1, &s);
+    }
+    return s;
+}
+
+/* The checks (a KCHECK that fails returns from here; the caller cleans up). */
+static void critical_zone_checks(struct ktest_context *ktest_ctx)
+{
+    struct hwinfo_thermal_sensor s = read_ktz1(3132);          /* 40.0 C */
+    KCHECK(s.flags & HWINFO_THERMAL_VALID);
+    KCHECK(s.flags & HWINFO_THERMAL_HAS_CRT);
+    KCHECK_EQ(s.critical_dk, 3682);
+    KCHECK(!(s.flags & (HWINFO_THERMAL_HOT | HWINFO_THERMAL_CRITICAL)));
+    /* _HOT (90 C): flagged, nothing else. */
+    s = read_ktz1(3640);
+    KCHECK(s.flags & HWINFO_THERMAL_HOT);
+    KCHECK(!(s.flags & HWINFO_THERMAL_CRITICAL));
+    KCHECK_EQ(shutdown_calls, 0);
+    /* _CRT (95 C) once, then below: no shutdown, the count starts over. */
+    s = read_ktz1(3690);
+    KCHECK(s.flags & HWINFO_THERMAL_CRITICAL);
+    KCHECK_EQ(shutdown_calls, 0);
+    s = read_ktz1(3600);
+    KCHECK(!(s.flags & HWINFO_THERMAL_CRITICAL));
+    KCHECK(!(s.flags & HWINFO_THERMAL_HOT));
+    s = read_ktz1(3690);
+    KCHECK_EQ(shutdown_calls, 0);
+    /* Twice in a row: the clean shutdown, once, for the right reason. */
+    s = read_ktz1(3700);
+    KCHECK_EQ(shutdown_calls, 1);
+    KCHECK_EQ(shutdown_reason, HWINFO_POWER_REASON_THERMAL);
+    struct hwinfo_power p;
+    battery_read(&p, true);
+    KCHECK(p.flags & HWINFO_POWER_SHUTTING_DOWN);
+    KCHECK_EQ(p.shutdown_reason, HWINFO_POWER_REASON_THERMAL);
+    /* A reading that is no temperature (over 125 C) is not counted. */
+    s = read_ktz1(4500);
+    KCHECK(s.flags & HWINFO_THERMAL_BAD_VALUE);
+}
+
+/* A zone at its _CRT: one reading warns, the second in a row shuts the
+ * machine down (through the power service's hook here); one reading below
+ * in between starts the count again. _HOT only flags. */
+KTEST(thermal_critical_zone_shuts_down_after_two_readings)
+{
+    if (!thermal_running() || !battery_running())
+        return;
+    thermal_test_hold(true);
+    battery_test_reset();
+    battery_test_hook(shutdown_hook);
+    shutdown_calls = 0;
+    shutdown_reason = 0;
+    critical_zone_checks(ktest_ctx);
+    read_ktz1(3132);
+    battery_test_reset();
+    battery_test_hook(NULL);
+    thermal_test_hold(false);
+}
+
+KTEST(thermal_bcl_levels_as_percent_or_hardware_steps)
+{
+    /* Percentages, as ACPI says: the nearest; never 0 with a level above. */
+    static const uint16_t percent[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    KCHECK_EQ(thermal_bcl_level_for(percent, 11, 50), 50);
+    KCHECK_EQ(thermal_bcl_level_for(percent, 11, 54), 50);
+    KCHECK_EQ(thermal_bcl_level_for(percent, 11, 0), 10);
+    KCHECK_EQ(thermal_bcl_level_for(percent, 11, 100), 100);
+    KCHECK_EQ(thermal_bcl_level_for(percent, 11, 250), 100);
+    /* The hardware's own steps (0-255): a share of the highest. */
+    static const uint16_t raw[] = { 0, 25, 51, 76, 102, 127, 153, 178, 204, 229, 255 };
+    KCHECK_EQ(thermal_bcl_level_for(raw, 11, 50), 127);
+    KCHECK_EQ(thermal_bcl_level_for(raw, 11, 100), 255);
+    KCHECK_EQ(thermal_bcl_level_for(raw, 11, 10), 25);
+    KCHECK_EQ(thermal_bcl_level_for(raw, 11, 0), 25);
+    KCHECK_EQ(thermal_bcl_level_for(raw, 0, 50), 0);
 }

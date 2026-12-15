@@ -36,12 +36,17 @@ static bool kept_ready;
 
 /* Does [base, base + length) lie only in memory the kernel never hands
  * out? */
-static bool firmware_memory(uint64_t base, uint64_t length)
+bool smbios_firmware_memory(uint64_t base, uint64_t length)
 {
+    /* A range that wraps is no range (G6: base + length could overflow
+     * and look like it overlaps nothing). */
+    if (length == 0 || base + length < base)
+        return false;
     const struct boot_info *info = boot_info();
     for (size_t i = 0; i < info->memory_count; i++) {
         const struct boot_memory_region *r = &info->memory[i];
-        if (base >= r->base + r->length || base + length <= r->base)
+        uint64_t r_end = r->length > UINT64_MAX - r->base ? UINT64_MAX : r->base + r->length;
+        if (base >= r_end || base + length <= r->base)
             continue;                   /* no overlap */
         switch (r->type) {
         case BOOT_MEMORY_RESERVED:
@@ -58,7 +63,7 @@ static bool firmware_memory(uint64_t base, uint64_t length)
 /* Read and check one entry point; true and *entry if it is sound. */
 static bool read_entry(uint64_t physical, struct smbios_entry *entry)
 {
-    if (physical == 0 || !firmware_memory(physical, 32))
+    if (physical == 0 || !smbios_firmware_memory(physical, 32))
         return false;
     const void *e = vmm_map_physical(physical, 32, 0);
     if (e == NULL)
@@ -86,7 +91,7 @@ static void parse_machine(struct hwinfo_smbios *out)
     uint32_t length = entry.table_length;
     if (length > TABLE_MAX)
         length = TABLE_MAX;             /* SMBIOS 3 gives only a maximum */
-    if (!firmware_memory(entry.table_address, length)) {
+    if (!smbios_firmware_memory(entry.table_address, length)) {
         memset((uint8_t *)out + sizeof out->h, 0, sizeof *out - sizeof out->h);
         strlcpy(out->problem, "the SMBIOS table would lie in memory the kernel uses; not read",
                 sizeof out->problem);

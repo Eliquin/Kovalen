@@ -15,6 +15,7 @@
 #include "test/ktest.h"
 #include "drivers/acpi/aml.h"
 #include "drivers/acpi/battery.h"
+#include "drivers/acpi/ec_sim.h"
 #include "drivers/acpi.h"
 #include "boot/boot_info.h"
 #include "sched/thread.h"
@@ -413,6 +414,68 @@ KTEST(aml_ec_that_never_answers_fails_the_method_not_the_kernel)
     /* And the interpreter carries on. */
     KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), 0);
     KCHECK_EQ(v, 0);
+}
+
+/* The EC circuit breaker (ec.c, G6): an EC that keeps timing out is
+ * taken for hung after 3 timeouts in a row; then every access fails at
+ * once (no 500 ms wait), until the pause is over and a probe finds it
+ * answering again. */
+static void breaker_checks(struct ktest_context *ktest_ctx)
+{
+    uint64_t trips0, fast0, trips1, fast1;
+    acpi_ec_breaker_stats(&trips0, &fast0);
+    uint64_t v;
+    KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), 0);           /* works */
+
+    /* Hung: the first three accesses wait out their 500 ms step each. */
+    ec_sim_stall(true);
+    uint64_t start = timer_uptime_ms();
+    for (int i = 0; i < 3; i++)
+        KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), (uint64_t)-EIO);
+    KCHECK(timer_uptime_ms() - start >= 1200);
+    acpi_ec_breaker_stats(&trips1, &fast1);
+    KCHECK_EQ(trips1, trips0 + 1);
+    /* Paused: at once, and the ports are not touched. */
+    start = timer_uptime_ms();
+    for (int i = 0; i < 20; i++)
+        KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), (uint64_t)-EIO);
+    KCHECK(timer_uptime_ms() - start < 300);   /* 20 x 500 ms without it */
+    acpi_ec_breaker_stats(&trips1, &fast1);
+    KCHECK(fast1 >= fast0 + 20);
+
+    /* Still hung after the pause: the probe times out once and the pause
+     * starts again (one more trip, after one step - not three). */
+    thread_sleep_ms(450);
+    start = timer_uptime_ms();
+    KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), (uint64_t)-EIO);
+    KCHECK(timer_uptime_ms() - start < 1200);
+    acpi_ec_breaker_stats(&trips1, &fast1);
+    KCHECK_EQ(trips1, trips0 + 2);
+
+    /* It answers again: after the pause the probe works, and so does all. */
+    ec_sim_stall(false);
+    ec_sim_set8(EC_SIM_ACIN, 1);
+    thread_sleep_ms(450);
+    KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), 0);
+    KCHECK_EQ(v, 1);
+    KCHECK_EQ(eval_integer("\\_SB.KAC0._PSR", &v), 0);
+}
+
+KTEST(aml_ec_circuit_breaker_fails_fast_then_recovers)
+{
+    if (aml_off_by_option())
+        return;
+    battery_test_hold(true);
+    int err = ec_sim_attach();
+    if (err == 0) {
+        uint64_t old_pause = acpi_ec_test_breaker_ms(400);
+        breaker_checks(ktest_ctx);
+        acpi_ec_test_breaker_ms(old_pause);
+        ec_sim_stall(false);
+        ec_sim_detach();
+    }
+    battery_test_hold(false);
+    KCHECK_EQ(err, 0);
 }
 
 KTEST(aml_endless_loop_is_stopped_by_the_limit)

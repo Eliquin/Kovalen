@@ -3,9 +3,10 @@
  * (acpi_os.c, "MAPPINGS KEPT FOR REUSE"; PLAN.md K281).
  *
  *   acpi_kept_mappings_keep_their_cache_type
- *       a device register block (the HPET) is mapped uncached, given back,
+ *       a reserved range of the memory map is mapped uncached, given back,
  *       and mapped again: the same mapping, still uncached; RAM is mapped
- *       write-back and never kept;
+ *       write-back and never kept; device registers outside the memory
+ *       map (the HPET) are not kept either (G6: a BAR can move);
  *   acpi_methods_run_repeatedly_unmap_a_bounded_number_of_times
  *       the measurement for the record: AML methods that declare a
  *       SystemMemory region inside the method (as laptop firmware's
@@ -13,7 +14,11 @@
  *       over - first with nothing kept (as before K281), then kept: how
  *       many unmaps and kernel-half TLB invalidations each way, that
  *       "kept" stays under a bound, and that every reading is right
- *       (tables, the HPET, a page of RAM that changes between reads).
+ *       (tables, the HPET);
+ *   acpi_aml_never_reaches_the_kernels_memory (G6)
+ *       a SystemMemory region over a page of RAM is refused - reading and
+ *       writing - and the page is untouched; ACPI memory still works;
+ *       AcpiOsReadMemory refuses RAM too; acpi_table_place_ok agrees.
  *
  * Run with TEST_SMP=4 to see the shootdown interrupts too; on one CPU
  * there is nobody to tell, and the unmaps are what counts.
@@ -27,6 +32,9 @@
 #include "mm/memory.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "drivers/acpi.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
 
 #define SIG_RSDP  0x20445352u           /* "RSD " (of "RSD PTR ")          */
 #define SIG_RSDT  0x54445352u           /* "RSDT"                          */
@@ -78,44 +86,81 @@ static unsigned flags_of(const void *address)
     return flags;
 }
 
+/* A reserved range of the memory map, one page at least, touching no RAM
+ * (QEMU's BIOS area at the top of 4 GiB): its first page, or 0. */
+static uint64_t reserved_page(void)
+{
+    const struct boot_info *boot = boot_info();
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        uint64_t first = ALIGN_UP(r->base, PAGE_SIZE);
+        if (r->type != BOOT_MEMORY_RESERVED || r->base < 0x100000 ||
+            first + PAGE_SIZE > r->base + r->length)
+            continue;
+        bool clash = false;
+        for (size_t k = 0; k < boot->memory_count && !clash; k++) {
+            const struct boot_memory_region *o = &boot->memory[k];
+            clash = o->type != BOOT_MEMORY_RESERVED && first < o->base + o->length &&
+                    o->base < first + PAGE_SIZE;
+        }
+        if (!clash)
+            return first;
+    }
+    return 0;
+}
+
 KTEST(acpi_kept_mappings_keep_their_cache_type)
 {
     if (!aml_running())
         return;
     uint64_t hpet = hpet_physical();
+    uint64_t reserved = reserved_page();
     KCHECK(hpet != 0);
+    KCHECK(reserved != 0);
     uint64_t ram_pa = 0;
     volatile uint32_t *ram = ram_page(&ram_pa);
     KCHECK(ram != NULL);
-    if (hpet == 0 || ram == NULL)
+    if (hpet == 0 || reserved == 0 || ram == NULL)
         return;
     bool was = acpi_os_keep_mappings(true);
     acpi_os_release_kept_mappings();
 
-    /* Device registers: uncached; given back, kept; asked again, the same
-     * mapping comes back - still uncached, with the right value. */
-    uint32_t want = hpet_reference(hpet);
-    volatile uint32_t *a = AcpiOsMapMemory(hpet, 8);
+    /* A reserved range: uncached; given back, kept; asked again, the same
+     * mapping comes back - still uncached, with the same contents. */
+    volatile uint32_t *a = AcpiOsMapMemory(reserved, 8);
     KCHECK(a != NULL);
     KCHECK(flags_of((const void *)a) & VMM_UNCACHED);
-    KCHECK_EQ(a[0], want);
+    uint32_t want = a[1];
     AcpiOsUnmapMemory((void *)a, 8);
     KCHECK_EQ(acpi_os_kept_mappings(), 1);
-    volatile uint32_t *b = AcpiOsMapMemory(hpet + 4, 4);      /* same page */
+    volatile uint32_t *b = AcpiOsMapMemory(reserved + 4, 4);    /* same page */
     KCHECK_EQ((uintptr_t)b, (uintptr_t)a + 4);
     KCHECK(flags_of((const void *)b) & VMM_UNCACHED);
-    KCHECK_EQ(acpi_os_kept_mappings(), 0);                    /* taken     */
+    KCHECK_EQ(b[0], want);
+    KCHECK_EQ(acpi_os_kept_mappings(), 0);                      /* taken     */
     /* While it is held, another request for that page gets its own. */
-    volatile uint32_t *c = AcpiOsMapMemory(hpet, 4);
+    volatile uint32_t *c = AcpiOsMapMemory(reserved, 4);
     KCHECK(c != NULL && ALIGN_DOWN((uintptr_t)c, PAGE_SIZE) != ALIGN_DOWN((uintptr_t)b, PAGE_SIZE));
-    KCHECK_EQ(c[0], want);
     AcpiOsUnmapMemory((void *)c, 4);
     AcpiOsUnmapMemory((void *)b, 4);
     KCHECK_EQ(acpi_os_kept_mappings(), 2);
 
+    /* Device registers outside the memory map (the HPET): uncached, right,
+     * and unmapped at once - not kept (G6). */
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+    uint32_t hpet_want = hpet_reference(hpet);
+    volatile uint32_t *h = AcpiOsMapMemory(hpet, 8);
+    KCHECK(h != NULL);
+    KCHECK(flags_of((const void *)h) & VMM_UNCACHED);
+    KCHECK_EQ(h[0], hpet_want);
+    AcpiOsUnmapMemory((void *)h, 8);
+    acpi_aml_summary(&after);
+    KCHECK_EQ(after.maps_unmapped - before.maps_unmapped, 1);
+    KCHECK_EQ(acpi_os_kept_mappings(), 2);
+
     /* RAM: write-back, and unmapped at once - the page goes back to the
      * page allocator below, and nothing of ACPI's may still reach it. */
-    struct aml_summary before, after;
     acpi_aml_summary(&before);
     volatile uint32_t *r = AcpiOsMapMemory(ram_pa, 4);
     KCHECK(r != NULL);
@@ -185,15 +230,13 @@ static bool mwr4(uint64_t pa, uint32_t value)
 }
 
 struct places {
-    uint64_t rsdp, sdt, hpet, ram_pa;
+    uint64_t rsdp, sdt, hpet;
     uint32_t sdt_signature, hpet_value;
-    volatile uint32_t *ram;
 };
 
 /* ROUNDS times: the RSDP's and the RSDT's (or XSDT's) signature, the
- * HPET's capabilities through AML and through AcpiOsReadMemory; with
- * `ram`, a page of RAM written by AML and read back, and the other way. */
-static void run(const struct places *p, bool keep, bool ram, struct map_result *out)
+ * HPET's capabilities through AML and through AcpiOsReadMemory. */
+static void run(const struct places *p, bool keep, struct map_result *out)
 {
     acpi_os_keep_mappings(keep);
     acpi_os_release_kept_mappings();
@@ -206,12 +249,6 @@ static void run(const struct places *p, bool keep, bool ram, struct map_result *
         wrong += !mrd4(p->hpet, &v) || v != p->hpet_value;
         UINT64 direct = 0;
         wrong += ACPI_FAILURE(AcpiOsReadMemory(p->hpet, &direct, 32)) || direct != p->hpet_value;
-        if (ram) {
-            uint32_t mark = 0x4B320000u + i;
-            wrong += !mwr4(p->ram_pa, mark) || p->ram[0] != mark;
-            p->ram[0] = ~mark;
-            wrong += !mrd4(p->ram_pa, &v) || v != (uint32_t)~mark;
-        }
     }
     sample(&b);
     out->made = b.aml.maps_made - a.aml.maps_made;
@@ -239,9 +276,7 @@ KTEST(acpi_methods_run_repeatedly_unmap_a_bounded_number_of_times)
     struct places p = { .rsdp = boot_info()->acpi_rsdp_physical, .hpet = hpet_physical() };
     KCHECK(p.rsdp != 0);
     KCHECK(p.hpet != 0);
-    p.ram = ram_page(&p.ram_pa);
-    KCHECK(p.ram != NULL);
-    if (p.rsdp == 0 || p.hpet == 0 || p.ram == NULL)
+    if (p.rsdp == 0 || p.hpet == 0)
         return;
     /* The RSDT, or the XSDT when there is no RSDT (each below 4 GiB on
      * the test machine), and what is in it - read through AML too. */
@@ -255,39 +290,138 @@ KTEST(acpi_methods_run_repeatedly_unmap_a_bounded_number_of_times)
     KCHECK(p.hpet_value != 0 && p.hpet_value != 0xFFFFFFFFu);
 
     bool was = acpi_os_keep_mappings(true);
-    struct map_result before, after, with_ram;
-    run(&p, false, false, &before);     /* as before K281 */
-    run(&p, true, false, &after);
-    run(&p, true, true, &with_ram);
+    struct map_result before, after;
+    run(&p, false, &before);            /* as before K281 */
+    run(&p, true, &after);
     acpi_os_keep_mappings(was);
-    vmm_free((void *)p.ram, 1);
 
     kprintf("\n      %u rounds of 3 AML methods and 1 AcpiOsReadMemory", ROUNDS);
     report("nothing kept (before K281)", &before);
     report("kept                      ", &after);
-    report("kept, and a page of RAM   ", &with_ram);
     kprintf("\n      ");
 
     /* Every reading right, every way. */
     KCHECK_EQ(before.wrong, 0);
     KCHECK_EQ(after.wrong, 0);
-    KCHECK_EQ(with_ram.wrong, 0);
     /* Before: each access mapped and unmapped (4 a round; the EC's polls
      * and events may add a few). */
     KCHECK(before.unmapped >= 4 * ROUNDS);
     KCHECK(before.invalidations >= 4 * ROUNDS);
-    /* Kept: the first round maps the three pages (two, if the RSDP and
-     * the RSDT share one), every other access reuses them. At most a slot
-     * table's worth is ever unmapped, whatever else ACPI does meanwhile,
+    /* Kept: the first round maps the tables' pages (one, if the RSDP and
+     * the RSDT share one), every other access to them reuses it. The
+     * HPET, device memory outside the memory map, is not kept (G6): its
+     * two accesses a round are made and unmapped each time. The rest is
+     * bounded by a slot table's worth, whatever else ACPI does meanwhile,
      * and the kernel-half invalidations follow (a little slack for other
      * drivers' device unmaps). */
-    KCHECK(after.made <= 8);
-    KCHECK(after.reused >= 4 * ROUNDS - 8);
-    KCHECK(after.unmapped <= 8);
+    KCHECK(after.reused >= 2 * ROUNDS - 8);
+    KCHECK(after.made <= 2 * ROUNDS + 8);
+    KCHECK(after.unmapped >= 2 * ROUNDS);
+    KCHECK(after.unmapped <= 2 * ROUNDS + 8);
     KCHECK(after.invalidations <= after.unmapped + 8);
     KCHECK(after.remote <= after.unmapped + 8);
-    /* RAM is never kept: its two accesses a round are unmapped each time;
-     * the rest still is not. */
-    KCHECK(with_ram.unmapped >= 2 * ROUNDS);
-    KCHECK(with_ram.unmapped <= 2 * ROUNDS + 8);
+}
+
+/* G6: the firmware's AML never reaches memory the kernel hands out. */
+KTEST(acpi_aml_never_reaches_the_kernels_memory)
+{
+    if (!aml_running())
+        return;
+    uint64_t ram_pa = 0;
+    volatile uint32_t *ram = ram_page(&ram_pa);
+    KCHECK(ram != NULL);
+    if (ram == NULL)
+        return;
+    ram[0] = 0x600DF00D;
+    struct aml_summary before, after;
+    acpi_aml_summary(&before);
+    uint64_t v = 0;
+    KCHECK(!mrd4(ram_pa, &v));                  /* read: refused   */
+    KCHECK(!mwr4(ram_pa, 0xBAD0BAD0));          /* write: refused  */
+    KCHECK_EQ(ram[0], 0x600DF00D);              /* untouched       */
+    UINT64 direct = 0;
+    KCHECK_EQ(AcpiOsReadMemory(ram_pa, &direct, 32), AE_AML_ILLEGAL_ADDRESS);
+    KCHECK_EQ(AcpiOsWriteMemory(ram_pa, 0xBAD0BAD0, 32), AE_AML_ILLEGAL_ADDRESS);
+    KCHECK_EQ(ram[0], 0x600DF00D);
+    acpi_aml_summary(&after);
+    KCHECK(after.memory_refused >= before.memory_refused + 4);
+    KCHECK(after.errors > before.errors);
+    /* ACPI's own memory and device registers still work. */
+    uint64_t rsdp = boot_info()->acpi_rsdp_physical;
+    KCHECK(mrd4(rsdp, &v));
+    KCHECK_EQ(v, SIG_RSDP);
+    KCHECK(acpi_table_place_ok(rsdp, 20));
+    KCHECK(!acpi_table_place_ok(ram_pa, 36));
+    KCHECK(!acpi_table_place_ok(UINT64_MAX - 8, 36));
+    KCHECK(!acpi_table_place_ok(rsdp, 0));
+    vmm_free((void *)ram, 1);
+}
+
+/* G6: AcpiOsWaitEventsComplete from inside a worker (a GPE method that
+ * removes a handler) does not wait for itself: it took the whole 30 s
+ * limit before. */
+KTEST(acpi_wait_for_events_from_a_worker_does_not_wait_for_itself)
+{
+    if (!aml_running())
+        return;
+    int64_t ms = aml_os_test_wait_from_worker();
+    KCHECK(ms >= 0);
+    KCHECK(ms < 2000);
+}
+
+/* G6: a GPE that storms is switched off, then on again after a pause that
+ * doubles with each storm. (The GPE number may not exist on the test
+ * machine: the bookkeeping is what is checked; AcpiSetGpe's answer is
+ * only logged.) */
+static void gpe_storm_checks(struct ktest_context *ktest_ctx, uint32_t gpe)
+{
+    uint32_t storms = 0;
+    uint64_t back_at = 0;
+    aml_gpe_test_storm(gpe, 501, 300);
+    uint64_t deadline = timer_uptime_ms() + 2000;
+    while (aml_gpe_test_state(gpe, &storms, &back_at) && back_at == 0 &&
+           timer_uptime_ms() < deadline)
+        thread_sleep_ms(5);
+    KCHECK(aml_gpe_test_state(gpe, &storms, &back_at));
+    KCHECK_EQ(storms, 1);
+    KCHECK(back_at != 0);
+    /* The events worker switches it on again after ~300 ms. */
+    deadline = timer_uptime_ms() + 3000;
+    while (aml_gpe_test_state(gpe, &storms, &back_at) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(!aml_gpe_test_state(gpe, &storms, &back_at));
+    KCHECK_EQ(back_at, 0);
+    /* A second storm: off again, now for twice as long. */
+    aml_gpe_test_storm(gpe, 501, 300);
+    deadline = timer_uptime_ms() + 2000;
+    while (back_at == 0 && timer_uptime_ms() < deadline) {
+        aml_gpe_test_state(gpe, &storms, &back_at);
+        thread_sleep_ms(5);
+    }
+    uint64_t now = timer_uptime_ms();
+    KCHECK_EQ(storms, 2);
+    KCHECK(back_at > now + 300 && back_at <= now + 600);
+    deadline = timer_uptime_ms() + 3000;
+    while (aml_gpe_test_state(gpe, &storms, &back_at) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(!aml_gpe_test_state(gpe, &storms, &back_at));
+}
+
+KTEST(acpi_gpe_storm_switches_off_then_on_with_backoff)
+{
+    if (!aml_running())
+        return;
+    gpe_storm_checks(ktest_ctx, 0xFE);
+    aml_gpe_test_storm(0xFE, 0, 0);             /* the default pause again */
+}
+
+/* G6: the EC event poll backs off while the GPE does its work. (pure) */
+KTEST(acpi_ec_poll_backs_off_while_its_gpe_works)
+{
+    KCHECK_EQ(acpi_ec_poll_interval(500, false, false), 500);   /* no GPE: always */
+    KCHECK_EQ(acpi_ec_poll_interval(500, true, false), 1000);
+    KCHECK_EQ(acpi_ec_poll_interval(4000, true, false), 8000);
+    KCHECK_EQ(acpi_ec_poll_interval(8000, true, false), 8000);  /* the most */
+    KCHECK_EQ(acpi_ec_poll_interval(8000, true, true), 500);    /* missed: back */
+    KCHECK_EQ(acpi_ec_poll_interval(0, true, false), 500);
 }

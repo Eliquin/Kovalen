@@ -36,11 +36,17 @@ void watchdog_start(void);
 void watchdog_tick(uint64_t now_ns);
 
 /* From the NMI handler: true if this NMI was the hard-lockup check
- * asking where this CPU is (it noted `rip`); false for any other NMI.
- * No locks. */
+ * asking where this CPU is (it noted `rip`), or the HPET NMI watchdog's
+ * (hpet_nmi.h, K371); false for any other NMI. No locks. */
 bool watchdog_nmi(uint64_t rip);
 
 void watchdog_read(struct hwinfo_watchdog *out);
+
+/* For the HPET NMI watchdog (K371), without locks: CPU `index`'s tick
+ * count; the rounds the watchdog thread has run; does that thread exist. */
+uint64_t watchdog_cpu_beats(uint32_t index);
+uint64_t watchdog_rounds(void);
+bool watchdog_running(void);
 
 /* No locks, no allocation: for panic() and the exception handler. */
 void watchdog_crash_report(void);

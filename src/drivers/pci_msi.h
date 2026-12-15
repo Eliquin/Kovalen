@@ -183,7 +183,9 @@ bool pci_msi_hw_enabled(const struct pci_device *d, enum pci_msi_mode mode);
 bool pci_msi_hw_message(const struct pci_msi *m, unsigned index, uint64_t *address,
                         uint32_t *data);
 
-/* The plain (not remapped) message for a vector on a CPU. */
-uint64_t pci_msi_plain_address(uint32_t apic_id);
+/* The plain (not remapped) message's address for a CPU: false if its
+ * APIC id does not fit the message's 8 bits (an x2APIC id above 255),
+ * which only interrupt remapping can reach. */
+bool pci_msi_plain_address(uint32_t apic_id, uint64_t *address);
 
 #endif

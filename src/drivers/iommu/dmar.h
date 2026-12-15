@@ -45,7 +45,7 @@
 #define DMAR_SCOPE_ENDPOINT 1       /* one PCI device                        */
 #define DMAR_SCOPE_BRIDGE   2       /* a bridge and everything behind it     */
 #define DMAR_SCOPE_IOAPIC   3       /* interrupt controllers: for interrupt  */
-#define DMAR_SCOPE_HPET     4       /*   remapping only, ignored here        */
+#define DMAR_SCOPE_HPET     4       /*   remapping only (the HPET's: K371)    */
 #define DMAR_SCOPE_ACPI     5
 
 struct dmar_scope {
@@ -62,6 +62,9 @@ struct dmar_unit {
     uint8_t  size_pages_log2;       /* register area: 2^n pages (0 = 4 KiB)   */
     size_t   scope_count;
     struct dmar_scope scopes[DMAR_MAX_SCOPES];
+    bool     has_hpet;              /* an HPET scope (the first one)          */
+    uint8_t  hpet_id;               /* its enumeration id (the HPET's number) */
+    uint16_t hpet_source;           /* its source id: bus << 8 | dev << 3 | fn */
 };
 
 struct dmar_rmrr {

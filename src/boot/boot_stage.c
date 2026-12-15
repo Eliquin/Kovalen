@@ -123,6 +123,19 @@ enum boot_stage boot_stage_from_option(const char *cmdline, const char *what)
     return BOOT_STAGES;
 }
 
+bool boot_stage_now(enum boot_stage *stage, uint64_t *start_ms)
+{
+    /* No lock (an NMI may ask): two loads; a stage that changed in
+     * between gives the new stage with the old start, harmless for a
+     * watcher that counts in tens of seconds. */
+    enum boot_stage s = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
+    if (s >= BOOT_STAGES || !__atomic_load_n(&clock_known, __ATOMIC_ACQUIRE))
+        return false;
+    *stage = s;
+    *start_ms = __atomic_load_n(&records[s].start_ms, __ATOMIC_RELAXED);
+    return true;
+}
+
 void boot_stage_record_get(enum boot_stage stage, struct boot_stage_record *out)
 {
     if ((unsigned)stage >= BOOT_STAGES) {

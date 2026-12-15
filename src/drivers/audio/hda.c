@@ -816,7 +816,8 @@ struct audio_device *hda_probe(void)
     struct hda_controller *best = NULL;
     for (size_t i = 0; i < pci_device_count(); i++) {
         const struct pci_device *pci = pci_device_at(i);
-        if (pci == NULL || !is_candidate(pci))
+        /* Held off: the NVIDIA GPU's HDMI audio with dgpu=off (G6). */
+        if (pci == NULL || !is_candidate(pci) || pci_held_off(pci))
             continue;
         struct hda_controller *c = controller_probe(pci);
         if (c == NULL) {
