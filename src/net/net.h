@@ -105,5 +105,14 @@ void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
  * that points at it. Both take the net lock. */
 void net_test_arp_input(struct netdev *dev, const uint8_t *arp, size_t length);
 void net_test_arp_forget(struct netdev *dev);
+/* How many times a fresh ARP entry was kept against another MAC. */
+uint64_t net_test_arp_refused(void);
+/* Make `dev`'s ARP entries look `ms` older (confirmed that much earlier). */
+void net_test_arp_age(struct netdev *dev, uint64_t ms);
+/* ARP's limits (net.c): entries, how long one is used, and how long one
+ * just confirmed can't be changed to another MAC. */
+#define NET_ARP_ENTRIES       16
+#define NET_ARP_LIFETIME_MS   (5 * 60 * 1000)
+#define NET_ARP_FRESH_MS      30000
 
 #endif

@@ -116,6 +116,8 @@ struct ip_stats {
     uint64_t received, delivered, bad_header, not_ours, fragments, reassembled,
              reassembly_failed, sent, send_failed, arp_queued, arp_dropped,
              loopback, loopback_dropped;
+    uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
+    uint64_t reassembly_options;        /* first pieces with options refused */
 };
 void ip_get_stats(struct ip_stats *out);
 

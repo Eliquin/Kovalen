@@ -31,8 +31,20 @@
  * datagrams at once (the oldest gives way), each forgotten after 30 s,
  * and a piece that overlaps another with different bytes throws the
  * whole datagram away (as RFC 5722 does for IPv6). Exact repeats are
- * harmless and ignored. We never fragment what we send: TCP's segments
+ * harmless and ignored. A datagram whose first piece carries IP options
+ * is refused, not delivered without them (see "reassembly" below). The
+ * buffers are allocated and freed outside the reassembly lock, which
+ * keeps interrupts off. We never fragment what we send: TCP's segments
  * fit the route (MSS), and UDP refuses datagrams that don't (-EMSGSIZE).
+ *
+ * WHO MAY SEND. A packet from the wire must come from an address a
+ * machine can have: not loopback, multicast, a broadcast, one of ours -
+ * and not 0.0.0.0, "nobody yet" (RFC 1122 3.2.1.3: only a machine asking
+ * for its address uses it, and only as a source of broadcasts we don't
+ * answer). The one exception is narrow: while this adapter has no address
+ * itself, a UDP datagram from port 67 to port 68 - a DHCP server's answer
+ * (some send it from 0.0.0.0 before their own address is set up); net.c
+ * and netk check the rest of it.
  */
 #include "net/inet.h"
 #include "net/net.h"
@@ -578,9 +590,17 @@ void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length)
                       source == IPV4_BROADCAST || (me != 0 && source == me) ||
                       ip_is_local(source) || ip_is_broadcast(source);
     /* Before it has an address, an adapter takes DHCP answers sent to the
-     * address being offered (net.c checks the rest). */
-    bool dhcp = me == 0 && ip[9] == IP_PROTO_UDP && total >= header + UDP_HEADER &&
+     * address being offered (net.c checks the rest). Only the first piece
+     * of a fragmented datagram has the UDP header: a DHCP answer is never
+     * fragmented (576 bytes at most unless asked, RFC 2131 2). */
+    bool dhcp = me == 0 && ip[9] == IP_PROTO_UDP && (be16(ip + 6) & 0x3FFF) == 0 &&
+                total >= header + UDP_HEADER &&
                 be16(ip + header) == 67 && be16(ip + header + 2) == 68;
+    /* 0.0.0.0: "nobody yet". Only for that DHCP answer (the top). */
+    if (source == 0 && !dhcp) {
+        COUNT(zero_source);
+        bad_source = true;
+    }
     if (bad_source || !(to_us || broadcast || dhcp)) {
         COUNT(not_ours);
         __atomic_fetch_add(&dev->rx_dropped, 1, __ATOMIC_RELAXED);
@@ -609,27 +629,56 @@ void ip_get_stats(struct ip_stats *out)
 
 /* ---------------------------------------------------------- reassembly -- */
 
+/*
+ * Each datagram being put together has a slot and one buffer of
+ * IP_DATAGRAM_MAX bytes: the first IP_HEADER bytes are the whole
+ * datagram's header (the first piece's), the data follows at its own
+ * offset. When the last hole closes, the header is fixed up in place and
+ * the buffer itself is handed out - no second 64 KiB allocation and no
+ * copy of the data (G7; before, the data was copied into a new block,
+ * allocated with the lock held).
+ *
+ * MEMORY AND THE LOCK. The lock keeps interrupts off, so nothing big
+ * happens under it: a new datagram's buffer is allocated with the lock
+ * let go, and a slot is only chosen once the buffer is there, after
+ * looking again whether another processor started the same datagram
+ * meanwhile (then the spare buffer is freed). No slot is ever "reserved
+ * but empty", so a failed allocation leaves nothing to undo. Buffers of
+ * datagrams that fail, are pushed out or time out are freed after the
+ * lock too.
+ *
+ * OPTIONS. A first piece whose header carries IP options refuses the
+ * whole datagram (counted as reassembly_options). The old code silently
+ * dropped the options and delivered the rest - changing the datagram on
+ * the way up. Nothing Kovalen speaks needs options on a fragmented
+ * datagram (RFC 7126 recommends dropping most of them anyway), so
+ * refusing it is honest and costs nothing real.
+ */
 #define BLOCKS  (65536 / 8)                     /* 8-byte blocks in 64 KiB */
 
 struct reassembly {
     bool     used;
+    bool     have_first;                        /* the piece at offset 0  */
     uint32_t source, destination;
     uint16_t id;
     uint8_t  protocol;
     uint64_t started_ms;
-    uint8_t  header[60];                        /* from the first piece    */
-    size_t   header_length;                     /* 0: first piece not here */
     uint32_t total;                             /* data bytes; 0: unknown  */
-    uint8_t *data;                              /* 64 KiB                  */
+    uint32_t highest;                           /* the furthest end stored */
+    uint32_t blocks_have;                       /* bits set in the bitmap  */
+    uint8_t *buffer;                            /* IP_DATAGRAM_MAX bytes   */
     uint8_t  bitmap[BLOCKS / 8];
 };
 static struct reassembly slots[IP_REASSEMBLY_SLOTS];
 static struct spinlock reassembly_lock = SPINLOCK_INIT("ip reassembly");
 
-static void slot_free(struct reassembly *r)
+/* Lock held: empty the slot; its buffer is the caller's to free (after
+ * the lock). */
+static uint8_t *slot_clear(struct reassembly *r)
 {
-    kfree(r->data);
+    uint8_t *buffer = r->buffer;
     memset(r, 0, sizeof *r);
+    return buffer;
 }
 
 static bool block_set(const struct reassembly *r, size_t b)
@@ -637,72 +686,101 @@ static bool block_set(const struct reassembly *r, size_t b)
     return r->bitmap[b / 8] & (1u << (b % 8));
 }
 
-/* The slot for this datagram: an existing one, a free one, or the oldest
- * (which is thrown away: a flood of pieces can't lock others out). */
-static struct reassembly *slot_for(const uint8_t *ip, uint64_t now_ms)
+/* Lock held: the slot of the datagram `ip` is a piece of, or NULL. */
+static struct reassembly *slot_find(const uint8_t *ip)
 {
     uint32_t source = be32(ip + 12), destination = be32(ip + 16);
     uint16_t id = be16(ip + 4);
-    struct reassembly *free_slot = NULL, *oldest = &slots[0];
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
         struct reassembly *r = &slots[i];
-        if (!r->used) {
-            if (free_slot == NULL)
-                free_slot = r;
-            continue;
-        }
-        if (r->source == source && r->destination == destination && r->id == id &&
+        if (r->used && r->source == source && r->destination == destination && r->id == id &&
             r->protocol == ip[9])
             return r;
-        if (oldest->used && r->started_ms < oldest->started_ms)
-            oldest = r;
     }
-    struct reassembly *r = free_slot;
-    if (r == NULL) {
+    return NULL;
+}
+
+/* Lock held: a slot for a new datagram, with `buffer` (allocated by the
+ * caller, without the lock): a free one, or the oldest - thrown away, so
+ * a flood of first pieces can't lock others out; its buffer goes to
+ * *evicted for the caller to free. */
+static struct reassembly *slot_start(const uint8_t *ip, uint8_t *buffer, uint64_t now_ms,
+                                     uint8_t **evicted)
+{
+    struct reassembly *r = NULL;
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS && (r == NULL || r->used); i++) {
+        struct reassembly *s = &slots[i];
+        if (!s->used || r == NULL || s->started_ms < r->started_ms)
+            r = s;
+    }
+    if (r->used) {
         COUNT(reassembly_failed);
-        slot_free(oldest);
-        r = oldest;
+        *evicted = slot_clear(r);
     }
-    r->data = kmalloc(65536);
-    if (r->data == NULL)
-        return NULL;
     r->used = true;
-    r->source = source;
-    r->destination = destination;
-    r->id = id;
+    r->source = be32(ip + 12);
+    r->destination = be32(ip + 16);
+    r->id = be16(ip + 4);
     r->protocol = ip[9];
     r->started_ms = now_ms;
+    r->buffer = buffer;
     return r;
 }
 
-static bool complete(const struct reassembly *r)
-{
-    if (r->total == 0 || r->header_length == 0)
-        return false;
-    for (size_t b = 0; b < (r->total + 7) / 8; b++)
-        if (!block_set(r, b))
-            return false;
-    return true;
-}
-
-/* The whole datagram as one packet: the first piece's header with the
- * fragment fields cleared, then the data. */
+/* Lock held: the whole datagram, as one packet in the slot's own buffer:
+ * the first piece's header with the length, fragment fields and checksum
+ * made right. The slot is emptied; the buffer is the caller's. */
 static uint8_t *assemble(struct reassembly *r, size_t *out_length)
 {
     size_t length = IP_HEADER + r->total;
-    uint8_t *whole = length <= IP_DATAGRAM_MAX ? kmalloc(length) : NULL;
-    if (whole != NULL) {
-        memcpy(whole, r->header, IP_HEADER);    /* options are dropped */
-        whole[0] = 0x45;
-        put_be16(whole + 2, (uint16_t)length);
-        put_be16(whole + 6, 0);
-        put_be16(whole + 10, 0);
-        put_be16(whole + 10, net_checksum(whole, IP_HEADER));
-        memcpy(whole + IP_HEADER, r->data, r->total);
-        *out_length = length;
-    }
-    slot_free(r);
+    uint8_t *whole = slot_clear(r);
+    put_be16(whole + 2, (uint16_t)length);
+    put_be16(whole + 6, 0);
+    put_be16(whole + 10, 0);
+    put_be16(whole + 10, net_checksum(whole, IP_HEADER));
+    *out_length = length;
     return whole;
+}
+
+/* Lock held: store one checked piece (a first piece without options:
+ * ip_reassemble refused the others). False: the datagram is to be thrown
+ * away. */
+static bool store_piece(struct reassembly *r, const uint8_t *ip, size_t header, size_t offset,
+                        size_t piece, bool more)
+{
+    size_t end = offset + piece;
+    if (!more) {
+        if (r->total != 0 && r->total != end)
+            return false;                       /* two different ends */
+        if (r->highest > end)
+            return false;                       /* data beyond the end */
+        r->total = (uint32_t)end;
+    } else if (r->total != 0 && end > r->total) {
+        return false;
+    }
+    size_t first = offset / 8, last = (end + 7) / 8;
+    size_t seen = 0;
+    for (size_t b = first; b < last; b++)
+        seen += block_set(r, b);
+    if (seen == last - first && piece > 0) {
+        /* A repeat: harmless if it says the same, an attack if not. */
+        if (memcmp(r->buffer + IP_HEADER + offset, ip + header, piece) != 0)
+            return false;
+    } else if (seen != 0) {
+        return false;                           /* overlaps: RFC 5722 */
+    } else {
+        memcpy(r->buffer + IP_HEADER + offset, ip + header, piece);
+        for (size_t b = first; b < last; b++)
+            r->bitmap[b / 8] |= (uint8_t)(1u << (b % 8));
+        r->blocks_have += (uint32_t)(last - first);
+        if (end > r->highest)
+            r->highest = (uint32_t)end;
+    }
+    if (offset == 0) {
+        memcpy(r->buffer, ip, IP_HEADER);       /* no options: checked before */
+        r->have_first = true;
+    }
+    return true;
 }
 
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length)
@@ -719,55 +797,55 @@ uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t
      * past what an IPv4 datagram can hold. */
     if ((more && (piece == 0 || piece % 8 != 0)) || offset + piece > IP_DATAGRAM_MAX - IP_HEADER)
         return NULL;
+    /* A first piece with options is refused before any memory is spent
+     * on its datagram; pieces of it already here go too. */
+    if (offset == 0 && header != IP_HEADER) {
+        COUNT(reassembly_options);
+        uint64_t flags = spin_lock_irqsave(&reassembly_lock);
+        struct reassembly *r = slot_find(ip);
+        uint8_t *dropped = r != NULL ? slot_clear(r) : NULL;
+        spin_unlock_irqrestore(&reassembly_lock, flags);
+        if (dropped != NULL)
+            COUNT(reassembly_failed);
+        kfree(dropped);
+        return NULL;
+    }
 
-    uint8_t *whole = NULL;
+    uint8_t *spare = NULL, *evicted = NULL, *dropped = NULL, *whole = NULL;
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
-    struct reassembly *r = slot_for(ip, now_ms);
-    if (r == NULL)
-        goto out;
-    size_t end = offset + piece;
-    if (!more) {
-        if (r->total != 0 && r->total != end)
-            goto fail;                          /* two different ends */
-        r->total = (uint32_t)end;
-        for (size_t b = (end + 7) / 8; b < BLOCKS; b++)
-            if (block_set(r, b))
-                goto fail;                      /* data beyond the end */
-    } else if (r->total != 0 && end > r->total) {
-        goto fail;
+    struct reassembly *r = slot_find(ip);
+    if (r == NULL) {
+        /* A new datagram: its buffer is allocated without the lock, then
+         * looked for again (another processor may have started it). */
+        spin_unlock_irqrestore(&reassembly_lock, flags);
+        spare = kmalloc(IP_DATAGRAM_MAX);
+        if (spare == NULL) {
+            COUNT(reassembly_failed);
+            return NULL;
+        }
+        flags = spin_lock_irqsave(&reassembly_lock);
+        r = slot_find(ip);
+        if (r == NULL) {
+            r = slot_start(ip, spare, now_ms, &evicted);
+            spare = NULL;                       /* the slot's now */
+        }
     }
-    size_t first = offset / 8, last = (end + 7) / 8;
-    size_t seen = 0;
-    for (size_t b = first; b < last; b++)
-        seen += block_set(r, b);
-    if (seen == last - first && piece > 0) {
-        /* A repeat: harmless if it says the same, an attack if not. */
-        if (memcmp(r->data + offset, ip + header, piece) != 0)
-            goto fail;
-    } else if (seen != 0) {
-        goto fail;                              /* overlaps: RFC 5722 */
-    } else {
-        memcpy(r->data + offset, ip + header, piece);
-        for (size_t b = first; b < last; b++)
-            r->bitmap[b / 8] |= (uint8_t)(1u << (b % 8));
-    }
-    if (offset == 0) {
-        memcpy(r->header, ip, header);
-        r->header_length = header;
-    }
-    if (complete(r))
+    if (!store_piece(r, ip, header, offset, piece, more)) {
+        COUNT(reassembly_failed);
+        dropped = slot_clear(r);
+    } else if (r->have_first && r->total != 0 && r->blocks_have == (r->total + 7) / 8) {
         whole = assemble(r, out_length);
-    goto out;
-fail:
-    COUNT(reassembly_failed);
-    slot_free(r);
-out:
+    }
     spin_unlock_irqrestore(&reassembly_lock, flags);
+    kfree(spare);
+    kfree(evicted);
+    kfree(dropped);
     return whole;
 }
 
 void ip_reassembly_expire(uint64_t now_ms)
 {
+    uint8_t *expired[IP_REASSEMBLY_SLOTS] = { 0 };
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
         /* A start "after" now counts as just started, not as ages ago
@@ -775,10 +853,12 @@ void ip_reassembly_expire(uint64_t now_ms)
         if (slots[i].used && now_ms >= slots[i].started_ms &&
             now_ms - slots[i].started_ms >= IP_REASSEMBLY_TIMEOUT) {
             COUNT(reassembly_failed);
-            slot_free(&slots[i]);
+            expired[i] = slot_clear(&slots[i]);
         }
     }
     spin_unlock_irqrestore(&reassembly_lock, flags);
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
+        kfree(expired[i]);
 }
 
 size_t ip_reassembly_pending(void)
@@ -793,9 +873,12 @@ size_t ip_reassembly_pending(void)
 
 void ip_reassembly_flush(void)
 {
+    uint8_t *buffers[IP_REASSEMBLY_SLOTS] = { 0 };
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
         if (slots[i].used)
-            slot_free(&slots[i]);
+            buffers[i] = slot_clear(&slots[i]);
     spin_unlock_irqrestore(&reassembly_lock, flags);
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
+        kfree(buffers[i]);
 }
