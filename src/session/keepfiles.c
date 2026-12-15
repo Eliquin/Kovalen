@@ -22,6 +22,7 @@
 #include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include <stdarg.h>
@@ -297,7 +298,12 @@ static void plan_make(struct plan *p)
         p->existing_number = after->number;
         p->existing_start = after->start;
         p->existing_sectors = after->sectors;
-        ksnprintf(p->device, sizeof p->device, "%sp%u", p->disk->name, after->number);
+        /* A device name, checked like a path: a cut one could name
+         * another partition. */
+        if (path_join(p->device, sizeof p->device, "%sp%u", p->disk->name, after->number) < 0) {
+            why(p, "The stick's partition has too long a name.");
+            return;
+        }
         struct block_device *dev = block_get(p->device);
         bool ready = false;
         uint8_t id[16];

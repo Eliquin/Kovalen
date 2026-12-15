@@ -45,6 +45,7 @@
 #include "security/security.h"
 #include "abi/security.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "fs/lock.h"
 #include "proc/process.h"
 #include "proc/programs.h"
@@ -56,6 +57,7 @@
 #include "lib/random.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 
@@ -87,48 +89,15 @@ bool apps_available(void)
 
 static int join(char *out, const char *a, const char *b)
 {
-    return (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s", a, b) >= FILE_PATH_MAX
-           ? -ENAMETOOLONG : 0;
+    return path_join(out, FILE_PATH_MAX, "%s/%s", a, b);
 }
 
 /* Delete `path` and everything in it, never following a link (a link is
- * removed as itself). As the kernel. */
-static int delete_tree(const char *path, int depth)
+ * removed as itself; fs/tree.h). As the kernel. */
+static int delete_tree(const char *path)
 {
-    if (depth > APPS_DEPTH_MAX + 2)
-        return -ENAMETOOLONG;
-    struct file_info info;
-    int err = vfs_lstat(path, &info);
-    if (err < 0)
-        return err;
-    if (info.type != FILE_TYPE_DIR)
-        return vfs_unlink(path);
-    struct file_entry *entry = kmalloc(sizeof *entry);
-    char *child = kmalloc(FILE_PATH_MAX);
-    if (entry == NULL || child == NULL) {
-        kfree(entry);
-        kfree(child);
-        return -ENOMEM;
-    }
-    for (;;) {
-        struct vfs_file *dir;
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
-        if (err < 0)
-            break;
-        int r = vfs_readdir(dir, entry);
-        vfs_close(dir);
-        if (r <= 0) {
-            err = r;
-            break;
-        }
-        if ((err = join(child, path, entry->name)) < 0)
-            break;
-        if ((err = delete_tree(child, depth + 1)) < 0)
-            break;
-    }
-    kfree(entry);
-    kfree(child);
-    return err < 0 ? err : vfs_rmdir(path);
+    struct tree_delete how = { APPS_DEPTH_MAX + 2, NULL, NULL, false };
+    return tree_delete(path, &how);
 }
 
 static bool exists(const char *path)
@@ -251,9 +220,11 @@ static int walk_dir(struct walk *w, const char *rel, int depth)
             err = -EINVAL;
             break;
         }
-        size_t n = rel[0] ? (size_t)ksnprintf(child_rel, FILE_PATH_MAX, "%s/%s", rel, entry->name)
-                          : strlcpy(child_rel, entry->name, FILE_PATH_MAX);
-        if (n > APPS_ENTRY_PATH_MAX || (err = join(child_abs, w->root, child_rel)) < 0) {
+        /* (APPS_ENTRY_PATH_MAX + 1 < FILE_PATH_MAX: a manifest's path.) */
+        int made = rel[0] ? path_join(child_rel, APPS_ENTRY_PATH_MAX + 1, "%s/%s", rel,
+                                      entry->name)
+                          : path_join(child_rel, APPS_ENTRY_PATH_MAX + 1, "%s", entry->name);
+        if (made < 0 || (err = join(child_abs, w->root, child_rel)) < 0) {
             ksnprintf(w->why, sizeof w->why, "a path longer than %d bytes", APPS_ENTRY_PATH_MAX);
             err = -ENAMETOOLONG;
             break;
@@ -545,11 +516,9 @@ static long find(const struct app_entry *entries, size_t count, const char *name
  * (`suffix` after it, may be ""). */
 static int record_path(char *out, const char *name, const char *suffix)
 {
-    size_t n = name == NULL
-               ? (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s", apps_dir, APPS_RECORDS)
-               : (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s/%s%s", apps_dir, APPS_RECORDS,
-                                   name, suffix);
-    return n >= FILE_PATH_MAX ? -ENAMETOOLONG : 0;
+    return name == NULL
+           ? path_join(out, FILE_PATH_MAX, "%s/%s", apps_dir, APPS_RECORDS)
+           : path_join(out, FILE_PATH_MAX, "%s/%s/%s%s", apps_dir, APPS_RECORDS, name, suffix);
 }
 
 /* apps_mutex held, as the kernel: keep `text` as NAME's record (written
@@ -633,7 +602,7 @@ static void prune_records(void)
     vfs_close(folder);
     for (size_t i = 0; i < count; i++)
         if (join(path, dir, stale[i]) == 0)
-            delete_tree(path, 0);
+            delete_tree(path);
     kfree(stale);
     kfree(dir);
     kfree(path);
@@ -679,21 +648,19 @@ static int finish_install(const char *name, const char *gen)
          *old = kmalloc(FILE_PATH_MAX);
     int err = app && staging && old ? 0 : -ENOMEM;
     if (err == 0 &&
-        ((size_t)ksnprintf(app, FILE_PATH_MAX, "%s/%s", apps_dir, name) >= FILE_PATH_MAX ||
-         (size_t)ksnprintf(staging, FILE_PATH_MAX, "%s/.install-%s-%s", apps_dir, name, gen) >=
-             FILE_PATH_MAX ||
-         (size_t)ksnprintf(old, FILE_PATH_MAX, "%s/.old-%s-%s", apps_dir, name, gen) >=
-             FILE_PATH_MAX))
+        (path_join(app, FILE_PATH_MAX, "%s/%s", apps_dir, name) < 0 ||
+         path_join(staging, FILE_PATH_MAX, "%s/.install-%s-%s", apps_dir, name, gen) < 0 ||
+         path_join(old, FILE_PATH_MAX, "%s/.old-%s-%s", apps_dir, name, gen) < 0))
         err = -ENAMETOOLONG;
     if (err == 0 && exists(app)) {
         if (exists(old))
-            delete_tree(old, 0);
+            delete_tree(old);
         err = vfs_rename(app, old);
     }
     if (err == 0)
         err = vfs_rename(staging, app);
     if (err == 0 && exists(old))
-        delete_tree(old, 0);
+        delete_tree(old);
     if (err == 0)
         err = vfs_sync_path(app);
     kfree(app);
@@ -735,7 +702,7 @@ static void recover(void)
                               err < 0 ? error_name(err) : "done");
                 } else {
                     klog_info("Apps: an unfinished install of %s removed", name);
-                    delete_tree(path, 0);
+                    delete_tree(path);
                 }
             } else if (pass == 0 && split_hidden(hidden[i], ".remove-", name, gen)) {
                 at = find(table, table_count, name);
@@ -744,12 +711,12 @@ static void recover(void)
                     klog_warn("Apps: an uninstall of %s cut short: it stays installed", name);
                     vfs_rename(path, app);
                 } else {
-                    delete_tree(path, 0);
+                    delete_tree(path);
                 }
             } else if (pass == 1 && (strncmp(hidden[i], ".old-", 5) == 0 ||
                                      strncmp(hidden[i], ".install-", 9) == 0 ||
                                      strncmp(hidden[i], ".remove-", 8) == 0)) {
-                delete_tree(path, 0);
+                delete_tree(path);
             }
         }
     }
@@ -1127,7 +1094,10 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
                 ksnprintf(reason, sizeof reason, "only %s's program %s may run", name, e.program);
                 err = -EUNTRUSTED;
             }
-            ksnprintf(root, FILE_PATH_MAX, "%s/%s", apps_dir, name);
+            if (err == 0 && path_join(root, FILE_PATH_MAX, "%s/%s", apps_dir, name) < 0) {
+                ksnprintf(reason, sizeof reason, "%s's folder has too long a path", name);
+                err = -EUNTRUSTED;
+            }
         }
     }
     /* The same install, unchanged since a check said yes: yes (THE
@@ -1195,8 +1165,8 @@ int apps_network_of(const struct vfs_file *image, char *app_out, int *network_ou
         memcpy(app_out, rest, (size_t)(slash - rest));
         app_out[slash - rest] = '\0';
         if (!apps_name_ok(app_out) ||
-            (size_t)ksnprintf(path, FILE_PATH_MAX, "%s/%s/%s", apps_dir, app_out,
-                              APPS_CONF_FILE) >= FILE_PATH_MAX)
+            path_join(path, FILE_PATH_MAX, "%s/%s/%s", apps_dir, app_out,
+                              APPS_CONF_FILE) < 0)
             err = -ENOENT;
     }
     mutex_unlock(&apps_mutex);
@@ -1259,8 +1229,8 @@ bool apps_program_path(const char *name, char *out)
         return false;
     mutex_lock(&apps_mutex);
     long at = apps_fs != NULL ? find(table, table_count, name) : -1;
-    bool have = at >= 0 && (size_t)ksnprintf(out, FILE_PATH_MAX, "%s/%s/%s", apps_dir, name,
-                                             table[at].program) < FILE_PATH_MAX;
+    bool have = at >= 0 && path_join(out, FILE_PATH_MAX, "%s/%s/%s", apps_dir, name,
+                                     table[at].program) == 0;
     mutex_unlock(&apps_mutex);
     return have;
 }
@@ -1294,8 +1264,8 @@ int apps_begin(const char *name, char *staging_out)
     gen[APPS_GEN_DIGITS] = '\0';
     mutex_lock(&apps_mutex);
     int err = apps_fs == NULL ? -ENODEV : !store_is_ours() ? -ENODEV : 0;
-    if (err == 0 && (size_t)ksnprintf(staging_out, FILE_PATH_MAX, "%s/.install-%s-%s", apps_dir,
-                                      name, gen) >= FILE_PATH_MAX)
+    if (err == 0 && path_join(staging_out, FILE_PATH_MAX, "%s/.install-%s-%s", apps_dir,
+                                      name, gen) < 0)
         err = -ENAMETOOLONG;
     if (err == 0) {
         struct cred saved = cred_begin_system_work();
@@ -1397,7 +1367,7 @@ int apps_commit(const char *name, const char *staging, const char *program)
         if (why[0] != '\0')
             klog_warn("Apps: %s not installed: %s", name, why);
         if (staged)
-            delete_tree(staging, 0);
+            delete_tree(staging);
     }
 out:
     cred_end_system_work(saved);
@@ -1420,7 +1390,7 @@ int apps_abort(const char *staging)
     struct cred saved = cred_begin_system_work();
     int err = apps_fs == NULL ? -ENODEV : staging_ok(staging, name, gen) ? 0 : -EINVAL;
     if (err == 0)
-        err = delete_tree(staging, 0);
+        err = delete_tree(staging);
     cred_end_system_work(saved);
     mutex_unlock(&apps_mutex);
     return err;
@@ -1453,11 +1423,10 @@ int apps_remove(const char *name)
         char gen[APPS_GEN_DIGITS + 1] = "0000000000000000";
         if (at >= 0)
             strlcpy(gen, table[at].gen, sizeof gen);
-        if ((size_t)ksnprintf(aside, FILE_PATH_MAX, "%s/.remove-%s-%s", apps_dir, name, gen) >=
-            FILE_PATH_MAX)
+        if (path_join(aside, FILE_PATH_MAX, "%s/.remove-%s-%s", apps_dir, name, gen) < 0)
             err = -ENAMETOOLONG;
         if (err == 0 && exists(aside))
-            delete_tree(aside, 0);
+            delete_tree(aside);
         if (err == 0)
             err = vfs_rename(app, aside);
     }
@@ -1475,7 +1444,7 @@ int apps_remove(const char *name)
         }
     }
     if (err == 0 && folder)
-        delete_tree(aside, 0);
+        delete_tree(aside);
     if (err == 0) {
         drop_record(name);
         vfs_sync_path(apps_dir);
@@ -1501,7 +1470,9 @@ long apps_list(struct security_app *out, size_t max)
         strlcpy(out[i].name, table[i].name, sizeof out[i].name);
         strlcpy(out[i].gen, table[i].gen, sizeof out[i].gen);
         strlcpy(out[i].program, table[i].program, sizeof out[i].program);
-        ksnprintf(out[i].path, sizeof out[i].path, "%s/%s", apps_dir, table[i].name);
+        /* (Too long a path - never with APPS_PATH and a valid name -
+         * shows as an empty one, never a cut one.) */
+        path_join(out[i].path, sizeof out[i].path, "%s/%s", apps_dir, table[i].name);
     }
     mutex_unlock(&apps_mutex);
     return total;
@@ -1607,11 +1578,12 @@ static int scan_dir(struct scan *s, const char *rel, int depth)
             break;
         }
         size_t length = strlen(entry->name);
-        size_t n = 0;
+        int made = -EINVAL;
         if (apps_part_ok(entry->name, length))
-            n = rel[0] ? (size_t)ksnprintf(child_rel, FILE_PATH_MAX, "%s/%s", rel, entry->name)
-                       : strlcpy(child_rel, entry->name, FILE_PATH_MAX);
-        if (n == 0 || n > APPS_ENTRY_PATH_MAX || join(child_abs, s->root, child_rel) < 0) {
+            made = rel[0] ? path_join(child_rel, APPS_ENTRY_PATH_MAX + 1, "%s/%s", rel,
+                                      entry->name)
+                          : path_join(child_rel, APPS_ENTRY_PATH_MAX + 1, "%s", entry->name);
+        if (made < 0 || join(child_abs, s->root, child_rel) < 0) {
             /* Not a name a manifest can hold: said with its folder. */
             s->bad_names = true;
             scan_say(s, "badname", rel[0] ? rel : ".");

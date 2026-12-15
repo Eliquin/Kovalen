@@ -20,6 +20,7 @@
 #include "block/crypt.h"
 #include "block/block.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
 #include "proc/accounts.h"
@@ -33,6 +34,7 @@
 #include "lib/sha256.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include <stdarg.h>
@@ -469,67 +471,28 @@ void vault_get_status(struct vault_status *out)
 
 /* --------------------------------------------- the old FAT32 disk -- */
 
-/* Overwrite a file with zeros (synced), then delete it. As root. */
-static int shred_file(const char *path, uint64_t size, uint8_t *zeros)
+/* tree_delete's look at each file before it goes (fs/tree.h): its bytes
+ * overwritten with zeros and synced. As root. */
+static int shred_file(struct vfs_file *f, const struct file_info *info, void *arg)
 {
-    struct vfs_file *f;
-    int err = vfs_open(path, FILE_WRITE, &f);
-    if (err == 0) {
-        for (uint64_t at = 0; at < size && err == 0;) {
-            size_t n = size - at < COPY_CHUNK ? (size_t)(size - at) : COPY_CHUNK;
-            long w = vfs_write(f, zeros, n);
-            err = w < 0 ? (int)w : 0;
-            at += n;
-        }
-        vfs_close(f);
-        if (err == 0)
-            err = vfs_sync_path(path);
+    const uint8_t *zeros = arg;
+    int err = 0;
+    for (uint64_t at = 0; at < info->size && err == 0;) {
+        size_t n = info->size - at < COPY_CHUNK ? (size_t)(info->size - at) : COPY_CHUNK;
+        long w = vfs_write(f, zeros, n);
+        err = w < 0 ? (int)w : (size_t)w == n ? 0 : -EIO;
+        at += n;
     }
-    int gone = vfs_unlink(path);
-    return err < 0 ? err : gone;
+    return err == 0 ? vfs_file_sync(f) : err;
 }
 
-static int shred_tree(const char *path, int depth, uint8_t *zeros)
+/* `path` and everything in it overwritten and deleted (never following a
+ * link: a link is deleted itself). Nothing there: 0. */
+static int shred_tree(const char *path, uint8_t *zeros)
 {
-    if (depth > MAX_DEPTH)
-        return -ENAMETOOLONG;
-    struct file_info info;
-    int err = vfs_stat(path, &info);
-    if (err < 0)
-        return err == -ENOENT ? 0 : err;
-    if (info.type != FILE_TYPE_DIR)
-        return shred_file(path, info.size, zeros);
-    struct file_entry *entry = kmalloc(sizeof *entry);
-    char *child = kmalloc(FILE_PATH_MAX);
-    if (entry == NULL || child == NULL) {
-        kfree(entry);
-        kfree(child);
-        return -ENOMEM;
-    }
-    /* One at a time from the start, until empty (as homes.c deletes). */
-    for (;;) {
-        struct vfs_file *dir;
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
-        if (err < 0)
-            break;
-        int r = vfs_readdir(dir, entry);
-        vfs_close(dir);
-        if (r <= 0) {
-            err = r;
-            break;
-        }
-        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) >=
-            FILE_PATH_MAX) {
-            err = -ENAMETOOLONG;
-            break;
-        }
-        err = shred_tree(child, depth + 1, zeros);
-        if (err < 0)
-            break;
-    }
-    kfree(entry);
-    kfree(child);
-    return err < 0 ? err : vfs_rmdir(path);
+    struct tree_delete how = { TREE_DEPTH_MAX, shred_file, zeros, false };
+    int err = tree_delete(path, &how);
+    return err == -ENOENT ? 0 : err;
 }
 
 static const char *const moved_folders[] = { "Home", "System", "Logs" };
@@ -542,11 +505,11 @@ static void wipe_old_folders(const char *mount)
         return;
     for (size_t i = 0; i < sizeof moved_folders / sizeof moved_folders[0]; i++) {
         char path[FILE_PATH_MAX];
-        ksnprintf(path, sizeof path, "%s/Kovalen/%s", mount, moved_folders[i]);
         struct file_info info;
-        if (vfs_stat(path, &info) < 0)
+        if (path_join(path, sizeof path, "%s/Kovalen/%s", mount, moved_folders[i]) < 0 ||
+            vfs_stat(path, &info) < 0)
             continue;
-        int err = shred_tree(path, 0, zeros);
+        int err = shred_tree(path, zeros);
         if (err == 0)
             klog_info("Homes: %s was overwritten and deleted (it is in the encrypted homes)",
                       path);
@@ -563,10 +526,12 @@ static void wipe_old_folders(const char *mount)
 static int read_note(const char *mount, uint8_t id[16])
 {
     char path[FILE_PATH_MAX];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
     void *data = NULL;
     size_t size = 0;
-    int err = vfs_read_whole(path, 1024, &data, &size);
+    int err = path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (err < 0)
+        return -1;                      /* (a mount path that long: unreadable) */
+    err = vfs_read_whole(path, 1024, &data, &size);
     if (err < 0)
         return err == -ENOENT ? 0 : -1;
     const char *text = data;
@@ -592,7 +557,9 @@ static int read_note(const char *mount, uint8_t id[16])
 static int write_note(const char *mount, const uint8_t id[16])
 {
     char path[FILE_PATH_MAX], text[400], hex[33];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    int made = path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (made < 0)
+        return made;
     id_text(id, hex);
     int n = ksnprintf(text, sizeof text,
                       "Kovalen keeps the homes, the accounts and the settings that were\n"
@@ -635,7 +602,8 @@ bool vault_fat_usable(const char *mount)
         return false;
     }
     char path[FILE_PATH_MAX];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount) < 0)
+        return false;
     saved = cred_begin_system_work();
     vfs_unlink(path);
     vfs_sync_path(mount);
@@ -665,8 +633,8 @@ static void finish_move(void)
         bool left = false;
         for (size_t j = 0; j < sizeof moved_folders / sizeof moved_folders[0]; j++) {
             struct file_info info;
-            ksnprintf(old, sizeof old, "%s/Kovalen/%s", path, moved_folders[j]);
-            left |= vfs_stat(old, &info) == 0;
+            left |= path_join(old, sizeof old, "%s/Kovalen/%s", path, moved_folders[j]) == 0 &&
+                    vfs_stat(old, &info) == 0;
         }
         if (left)
             wipe_old_folders(path);
@@ -794,8 +762,8 @@ static int copy_tree(struct copy_state *c, const char *from, const char *to, int
         while (err == 0 && (r = vfs_readdir(dir, entry)) == 1) {
             if (strcmp(entry->name, ".") == 0 || strcmp(entry->name, "..") == 0)
                 continue;
-            if ((size_t)ksnprintf(a, FILE_PATH_MAX, "%s/%s", from, entry->name) >= FILE_PATH_MAX ||
-                (size_t)ksnprintf(b, FILE_PATH_MAX, "%s/%s", to, entry->name) >= FILE_PATH_MAX)
+            if (path_join(a, FILE_PATH_MAX, "%s/%s", from, entry->name) < 0 ||
+                path_join(b, FILE_PATH_MAX, "%s/%s", to, entry->name) < 0)
                 err = -ENAMETOOLONG;
             else
                 err = copy_tree(c, a, b, depth + 1);
@@ -832,7 +800,7 @@ static uint64_t tree_size(const char *path, int depth)
     struct file_entry *entry = kmalloc(sizeof *entry);
     char *child = kmalloc(FILE_PATH_MAX);
     while (entry != NULL && child != NULL && vfs_readdir(dir, entry) == 1) {
-        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) < FILE_PATH_MAX)
+        if (path_join(child, FILE_PATH_MAX, "%s/%s", path, entry->name) == 0)
             total += tree_size(child, depth + 1);
     }
     vfs_close(dir);
@@ -890,8 +858,8 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     uint64_t needed = 0;
     if (on_fat) {
         for (size_t i = 0; i < sizeof moved_folders / sizeof moved_folders[0]; i++) {
-            ksnprintf(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
-            needed += tree_size(from, 0);
+            if (path_join(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]) == 0)
+                needed += tree_size(from, 0);
         }
     } else {
         needed = tree_size(HOME_PATH, 0);
@@ -943,9 +911,10 @@ static int setup(const char *device, const char *root_password, bool allow_whole
                  i++) {
                 char to[FILE_PATH_MAX];
                 struct file_info info;
-                ksnprintf(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
-                ksnprintf(to, sizeof to, VAULT_PATH "/Kovalen/%s", moved_folders[i]);
-                if (vfs_stat(from, &info) == 0)
+                err = path_join(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
+                if (err == 0)
+                    err = path_join(to, sizeof to, VAULT_PATH "/Kovalen/%s", moved_folders[i]);
+                if (err == 0 && vfs_stat(from, &info) == 0)
                     err = copy_tree(&c, from, to, 0);
             }
         } else {
@@ -999,9 +968,9 @@ static int setup(const char *device, const char *root_password, bool allow_whole
         }
         if (on_fat) {
             char note[FILE_PATH_MAX];
-            ksnprintf(note, sizeof note, "%s/" VAULT_FAT_NOTE, fat);
             saved = cred_begin_system_work();
-            vfs_unlink(note);
+            if (path_join(note, sizeof note, "%s/" VAULT_FAT_NOTE, fat) == 0)
+                vfs_unlink(note);
             cred_end_system_work(saved);
         }
         kfree(c.buffer);

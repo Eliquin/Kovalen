@@ -23,14 +23,15 @@
 #include "proc/accounts.h"
 #include "proc/process.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/klog.h"
 
-#define MAX_DEPTH  32
 #define MAX_MOVED  256                  /* loose entries moved at setup */
 
 static struct mutex homes_lock = MUTEX_INIT(homes_lock, "/home");
@@ -39,7 +40,9 @@ static struct filesystem *disk;
 static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
 static bool in_session;
 static bool ready;                      /* homes_init() ran           */
-static bool config_bound;
+static bool config_bound;               /* something is mounted at /config */
+static bool config_unavailable;         /* ... the read-only stand-in: the
+                                         * person's Settings can't be shown */
 static bool apps_bound;                 /* /InstalledApps shows the vault's apps */
 static bool owned;                      /* `disk` keeps owners (ext4: the
                                          * encrypted homes): homes are
@@ -105,8 +108,8 @@ static struct filesystem *find_disk(char *path_out)
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
         if (disk_path && rescue()) {
-            ksnprintf(home, sizeof home, "%s/" HOMES_DISK_FOLDER, path);
-            if (!exists(home))
+            if (path_join(home, sizeof home, "%s/" HOMES_DISK_FOLDER, path) < 0 ||
+                !exists(home))
                 continue;
         }
         if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0 &&
@@ -118,52 +121,9 @@ static struct filesystem *find_disk(char *path_out)
     return NULL;
 }
 
-static int delete_tree(const char *path, int depth)
-{
-    if (depth > MAX_DEPTH)
-        return -ENAMETOOLONG;
-    struct file_info info;
-    int err = vfs_stat(path, &info);
-    if (err < 0)
-        return err;
-    if (info.type != FILE_TYPE_DIR)
-        return vfs_unlink(path);
-    /* Names first, deleting after: deleting while reading a directory
-     * could skip entries. One at a time, from the start, until empty. */
-    struct file_entry *entry = kmalloc(sizeof *entry);
-    char *child = kmalloc(FILE_PATH_MAX);
-    if (entry == NULL || child == NULL) {
-        kfree(entry);
-        kfree(child);
-        return -ENOMEM;
-    }
-    for (;;) {
-        struct vfs_file *dir;
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
-        if (err < 0)
-            break;
-        int r = vfs_readdir(dir, entry);
-        vfs_close(dir);
-        if (r <= 0) {
-            err = r;
-            break;
-        }
-        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) >= FILE_PATH_MAX) {
-            err = -ENAMETOOLONG;
-            break;
-        }
-        err = entry->type == FILE_TYPE_DIR ? delete_tree(child, depth + 1) : vfs_unlink(child);
-        if (err < 0)
-            break;
-    }
-    kfree(entry);
-    kfree(child);
-    return err < 0 ? err : vfs_rmdir(path);
-}
-
 int homes_delete_tree(const char *path)
 {
-    return delete_tree(path, 0);
+    return tree_delete(path, NULL);     /* (fs/tree.h: batches, no links) */
 }
 
 /* Give a folder in a RAM /home to its account (a FAT disk needs nothing:
@@ -182,9 +142,8 @@ static void homes_create_locked_name(const char *name)
     char path[FILE_PATH_MAX], settings[FILE_PATH_MAX];
     struct account_entry who;
     if (!account_by_name(name, &who) ||
-        (size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path ||
-        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, path) >=
-            sizeof settings)
+        path_join(path, sizeof path, HOME_PATH "/%s", name) < 0 ||
+        path_join(settings, sizeof settings, "%s/" HOME_SETTINGS, path) < 0)
         return;
     if (ensure_dir(path) == 0 && ensure_dir(settings) == 0) {
         give(path, who.uid);
@@ -203,8 +162,7 @@ static bool looks_bootable(const char *mount)
     };
     char path[FILE_PATH_MAX];
     for (size_t i = 0; i < sizeof markers / sizeof markers[0]; i++) {
-        ksnprintf(path, sizeof path, "%s/%s", mount, markers[i]);
-        if (exists(path))
+        if (path_join(path, sizeof path, "%s/%s", mount, markers[i]) == 0 && exists(path))
             return true;
     }
     return false;
@@ -255,8 +213,8 @@ static void move_loose_files(const char *mount, const char *root_home)
     size_t moved = 0;
     for (size_t i = 0; i < count; i++) {
         char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
-        if ((size_t)ksnprintf(from, sizeof from, "%s/%s", mount, names[i]) >= sizeof from ||
-            (size_t)ksnprintf(to, sizeof to, "%s/%s", root_home, names[i]) >= sizeof to)
+        if (path_join(from, sizeof from, "%s/%s", mount, names[i]) < 0 ||
+            path_join(to, sizeof to, "%s/%s", root_home, names[i]) < 0)
             continue;
         int err = vfs_rename(from, to);
         if (err == 0)
@@ -279,15 +237,24 @@ static int set_up_disk(const char *mount)
 {
     char kovalen[FILE_PATH_MAX], home[FILE_PATH_MAX], system[FILE_PATH_MAX];
     char root_home[FILE_PATH_MAX], old_config[FILE_PATH_MAX], root_settings[FILE_PATH_MAX];
-    ksnprintf(kovalen, sizeof kovalen, "%s/Kovalen", mount);
-    ksnprintf(home, sizeof home, "%s/" HOMES_DISK_FOLDER, mount);
-    ksnprintf(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
-    ksnprintf(root_home, sizeof root_home, "%s/root", home);
-    ksnprintf(old_config, sizeof old_config, "%s/Config", kovalen);
-    ksnprintf(root_settings, sizeof root_settings, "%s/" HOME_SETTINGS, root_home);
+    int err = path_join(kovalen, sizeof kovalen, "%s/Kovalen", mount);
+    if (err == 0)
+        err = path_join(home, sizeof home, "%s/" HOMES_DISK_FOLDER, mount);
+    if (err == 0)
+        err = path_join(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
+    if (err == 0)
+        err = path_join(root_home, sizeof root_home, "%s/root", home);
+    if (err == 0)
+        err = path_join(old_config, sizeof old_config, "%s/Config", kovalen);
+    if (err == 0)
+        err = path_join(root_settings, sizeof root_settings, "%s/" HOME_SETTINGS, root_home);
+    if (err < 0) {
+        klog_fail("Homes: can't set up %s (%s)", mount, error_name(err));
+        return err;
+    }
 
     bool first_time = !exists(home);
-    int err = ensure_dir(kovalen);
+    err = ensure_dir(kovalen);
     if (err == 0)
         err = ensure_dir(system);
     if (err == 0)
@@ -328,8 +295,9 @@ static int set_up_disk(const char *mount)
 static void attach_apps(struct filesystem *fs, const char *mount)
 {
     char folder[FILE_PATH_MAX];
-    ksnprintf(folder, sizeof folder, "%s/" APPS_DISK_FOLDER, mount);
-    int err = ensure_dir(folder);
+    int err = path_join(folder, sizeof folder, "%s/" APPS_DISK_FOLDER, mount);
+    if (err == 0)
+        err = ensure_dir(folder);
     if (err == 0 && (err = vfs_chown(folder, UID_ROOT, GID_ROOT)) == 0)
         err = vfs_chmod(folder, 0755);
     if (err == 0)
@@ -362,9 +330,11 @@ static int use_disk(struct filesystem *fs, const char *mount)
 {
     owned = strcmp(fs->type, "ext4") == 0;
     int err = set_up_disk(mount);
-    char folder[FILE_PATH_MAX], system[FILE_PATH_MAX];
-    ksnprintf(folder, sizeof folder, "%s/" HOMES_DISK_FOLDER, mount);
-    ksnprintf(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
+    char folder[FILE_PATH_MAX] = "", system[FILE_PATH_MAX] = "";
+    if (err == 0)
+        err = path_join(folder, sizeof folder, "%s/" HOMES_DISK_FOLDER, mount);
+    if (err == 0)
+        err = path_join(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
     if (err == 0 && ram != NULL) {
         err = vfs_unmount(HOME_PATH);
         if (err == 0)
@@ -375,7 +345,8 @@ static int use_disk(struct filesystem *fs, const char *mount)
     if (err == 0)
         err = vfs_bind(HOME_PATH, folder);
     if (err < 0) {
-        klog_warn("Homes: can't show %s as /home (%s)", folder, error_name(err));
+        klog_warn("Homes: can't show %s as /home (%s)", folder[0] ? folder : mount,
+                  error_name(err));
         return err;
     }
     disk = fs;
@@ -492,16 +463,78 @@ static int leave_locked(void)
     return 0;
 }
 
+/*
+ * homes_lock held: /config is NOT the person's Settings - their home or
+ * its Settings folder could not be made, or the bind was refused. Then
+ * /config is an empty READ-ONLY folder (a RAM file system marked so) for
+ * the rest of the session, never a writable stray folder: a program
+ * saving its settings gets -EROFS and can say so, instead of "saving"
+ * them somewhere that is gone at the next login. The person is told:
+ * LOGIN_FLAG_NO_SETTINGS (abi/syscall.h), which the desktop shows as a
+ * notification, and the log. 0, or why not even that (then there is no
+ * /config: writes there fail all the same).
+ */
+static int config_stand_in_locked(void)
+{
+    config_unavailable = true;
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0555);
+    if (fs == NULL)
+        return -ENOMEM;
+    fs->read_only = true;
+    int err = ensure_dir(CONFIG_PATH);
+    if (err == 0)
+        err = vfs_mount(CONFIG_PATH, fs);
+    if (err < 0) {
+        mutex_lock(&fs->lock);
+        fs->ops->unmount(fs);
+        mutex_unlock(&fs->lock);
+        kfree(fs);
+        return err;
+    }
+    config_bound = true;                /* (unmounted like the bind) */
+    return 0;
+}
+
+/* homes_lock held, in a session: /config shows `name`'s Settings - or,
+ * when that can't be (`home_ok` false: the home couldn't be made), the
+ * read-only stand-in above. What was at /config goes first. 0, or why
+ * the Settings are not shown. */
+static int show_config_locked(const char *name, bool home_ok)
+{
+    if (config_bound) {
+        int err = vfs_unmount(CONFIG_PATH);
+        if (err < 0)
+            return err;                 /* (in use: it stays as it is) */
+        config_bound = false;
+    }
+    config_unavailable = false;
+    char settings[FILE_PATH_MAX];
+    int err = home_ok ? path_join(settings, sizeof settings, HOME_PATH "/%s/" HOME_SETTINGS,
+                                  name)
+                      : -ENOENT;
+    if (err == 0)
+        err = ensure_dir(CONFIG_PATH);
+    if (err == 0)
+        err = vfs_bind(CONFIG_PATH, settings);
+    if (err == 0) {
+        config_bound = true;
+        return 0;
+    }
+    int stand_in = config_stand_in_locked();
+    klog_warn("Homes: %s's Settings can't be shown as /config (%s); settings can't be "
+              "saved in this session (%s)", name, error_name(err),
+              stand_in == 0 ? "/config is read-only" : "there is no /config");
+    return err;
+}
+
 /* homes_lock held, after a forced move: /config shows the logged-in
- * person's Settings again. */
+ * person's Settings again (also when it was the read-only stand-in: the
+ * new place may have them). */
 static void rebind_config_locked(void)
 {
-    if (!in_session || config_bound || session_name[0] == '\0')
+    if (!in_session || (config_bound && !config_unavailable) || session_name[0] == '\0')
         return;
-    char settings[FILE_PATH_MAX];
-    ksnprintf(settings, sizeof settings, HOME_PATH "/%s/" HOME_SETTINGS, session_name);
-    if (ensure_dir(CONFIG_PATH) == 0 && vfs_bind(CONFIG_PATH, settings) == 0)
-        config_bound = true;
+    show_config_locked(session_name, true);
 }
 
 /* homes_lock held: /home (and /config) leave the disk for RAM, whatever
@@ -774,8 +807,8 @@ int homes_detach(struct filesystem *fs)
 int homes_create(const char *name, uint32_t uid)
 {
     char path[FILE_PATH_MAX], settings[FILE_PATH_MAX];
-    if ((size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path ||
-        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, path) >= sizeof settings)
+    if (path_join(path, sizeof path, HOME_PATH "/%s", name) < 0 ||
+        path_join(settings, sizeof settings, "%s/" HOME_SETTINGS, path) < 0)
         return -ENAMETOOLONG;
     bool switched;
     struct cred old = become_root(&switched);
@@ -795,7 +828,7 @@ int homes_create(const char *name, uint32_t uid)
 int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size)
 {
     char path[FILE_PATH_MAX];
-    if ((size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path)
+    if (path_join(path, sizeof path, HOME_PATH "/%s", name) < 0)
         return -ENAMETOOLONG;
     if (kept_as != NULL && size > 0)
         kept_as[0] = '\0';
@@ -806,18 +839,16 @@ int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size
     if (!exists(path)) {
         err = 0;
     } else if (delete_files) {
-        err = delete_tree(path, 0);
+        err = tree_delete(path, NULL);
     } else {
         /* "NAME.old" can never be an account's name ('.' isn't allowed),
          * so the files stay root's - even if NAME is made again later. */
         char new_path[FILE_PATH_MAX];
         err = -EEXIST;
         for (int n = 1; n < 100 && err == -EEXIST; n++) {
-            if (n == 1)
-                ksnprintf(new_path, sizeof new_path, "%s.old", path);
-            else
-                ksnprintf(new_path, sizeof new_path, "%s.old%d", path, n);
-            err = exists(new_path) ? -EEXIST : vfs_rename(path, new_path);
+            int made = n == 1 ? path_join(new_path, sizeof new_path, "%s.old", path)
+                              : path_join(new_path, sizeof new_path, "%s.old%d", path, n);
+            err = made < 0 ? made : exists(new_path) ? -EEXIST : vfs_rename(path, new_path);
         }
         if (err == 0) {
             give(new_path, UID_ROOT);
@@ -834,31 +865,23 @@ int homes_session_begin(const char *name, uint32_t uid, char *home_out)
 {
     strlcpy(session_name, name, sizeof session_name);
     char settings[FILE_PATH_MAX];
-    if ((size_t)ksnprintf(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) >= FILE_PATH_MAX ||
-        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) >= sizeof settings)
+    if (path_join(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) < 0 ||
+        path_join(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) < 0)
         return -ENAMETOOLONG;
     homes_refresh();
-    int err = homes_create(name, uid);
+    int made = homes_create(name, uid);
     bool switched;
     struct cred old = become_root(&switched);
     mutex_lock(&homes_lock);
-    if (err == 0 && config_bound) {
-        vfs_unmount(CONFIG_PATH);
-        config_bound = false;
-    }
-    if (err == 0)
-        err = ensure_dir(CONFIG_PATH);
-    if (err == 0)
-        err = vfs_bind(CONFIG_PATH, settings);
-    if (err == 0) {
-        config_bound = true;
-        in_session = true;
-    } else {
-        klog_warn("Homes: can't show %s as /config (%s)", settings, error_name(err));
-        in_session = true;              /* logging in still works */
-        err = 0;
-    }
+    if (made < 0)
+        klog_warn("Homes: %s's home or Settings folder can't be made (%s)", name,
+                  error_name(made));
+    /* Logging in still works without them: /config is then read-only
+     * and the person is told (show_config_locked). */
+    show_config_locked(name, made == 0);
+    in_session = true;
     mutex_unlock(&homes_lock);
+    int err = 0;
     restore(switched, old);
     return err;
 }
@@ -876,6 +899,7 @@ void homes_session_end(void)
             klog_warn("Homes: /config is still in use (%s)", error_name(err));
     }
     in_session = false;
+    config_unavailable = false;
     session_name[0] = '\0';
     bool was_released = released;
     released = false;
@@ -897,12 +921,20 @@ void homes_session_end(void)
     restore(switched, old);
 }
 
+bool homes_config_missing(void)
+{
+    mutex_lock(&homes_lock);
+    bool missing = in_session && config_unavailable;
+    mutex_unlock(&homes_lock);
+    return missing;
+}
+
 bool homes_where(char *out, size_t size)
 {
     mutex_lock(&homes_lock);
     bool kept = disk != NULL;
     if (kept)
-        ksnprintf(out, size, "%s/" HOMES_DISK_FOLDER, disk_mount);
+        kept = path_join(out, size, "%s/" HOMES_DISK_FOLDER, disk_mount) == 0;
     else if (size > 0)
         out[0] = '\0';
     mutex_unlock(&homes_lock);
