@@ -1252,8 +1252,25 @@ static void irq_check_proof(struct iwl *d, uint64_t before)
     for (int i = 0; i < 10 && pci_msi_count(&d->msi, 0) == before; i++)
         thread_sleep_ms(1);
     if (pci_msi_count(&d->msi, 0) == before) {
+        /* What the card and its MSI registers say (K114: the Legion's
+         * AX201 never sent one), and whether the message only came late. */
+        char explain[256];
+        pci_msi_explain(&d->msi, explain, sizeof explain);
+        uint32_t chick = 0;
+        bool grabbed = iwl_grab_nic(d);
+        if (grabbed) {
+            chick = iwl_read_prph(d, PRPH_UREG_CHICK);
+            iwl_release_nic(d);
+        }
         wifi_log(KLOG_WARN, "iwl: the firmware's ALIVE did not arrive as an interrupt: the card "
                  "is polled");
+        wifi_log(KLOG_INFO, "iwl: CSR_INT %08x, CSR_INT_MASK %08x, UREG_CHICK %s%08x; %s",
+                 iwl_read32(d, CSR_INT), iwl_read32(d, CSR_INT_MASK), grabbed ? "" : "(no access) ",
+                 chick, explain);
+        for (int i = 0; i < 500 && pci_msi_count(&d->msi, 0) == before; i++)
+            thread_sleep_ms(1);
+        if (pci_msi_count(&d->msi, 0) != before)
+            wifi_log(KLOG_INFO, "iwl: the message did come, late (within 0.5 s)");
         irq_off(d);
         return;
     }

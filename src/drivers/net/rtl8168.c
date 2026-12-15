@@ -501,11 +501,16 @@ static bool rtl_msi_setup(struct rtl *r)
     const char *why;
     int err = pci_msi_enable(&r->msi, r->pci, &req, &why);
     if (err < 0) {
+        /* Did the chip raise its software interrupt at all (K114)? */
+        uint16_t status = r16(r, REG_INTRSTATUS), mask = r16(r, REG_INTRMASK);
         w16(r, REG_INTRMASK, 0);
         w16(r, REG_INTRSTATUS, 0xFFFF);
-        if (err != -ENODEV)
+        if (err != -ENODEV) {
             klog_warn("%s: no message interrupts (%s); its interrupt line as before", name,
                       why);
+            klog_detail("%s: IntrStatus %04x (software interrupt %s), IntrMask %04x", name,
+                        status, status & INT_SOFTWARE ? "raised" : "NOT raised", mask);
+        }
         return false;
     }
     w16(r, REG_INTRMASK, INT_WANTED);
