@@ -300,13 +300,19 @@ static ACPI_STATUS count_object(ACPI_HANDLE handle, UINT32 level, void *context,
 /* ---- SystemMemory regions -------------------------------------------------------------- */
 
 /*
- * ACPICA's own SystemMemory handler, with one check in front of it: when
- * a region is first used (ACPI_REGION_ACTIVATE), its whole range must be
- * memory the AML may reach (acpi_os.c, "AML KEPT OFF THE KERNEL'S
+ * ACPICA's own SystemMemory handler, with one check in front of its setup:
+ * when a region is first used (ACPI_REGION_ACTIVATE), its whole range must
+ * be memory the AML may reach (acpi_os.c, "AML KEPT OFF THE KERNEL'S
  * MEMORY"); otherwise the region is refused and the method that uses it
- * fails. Installed before the tables are loaded, so it is the root's
- * handler from the first line of AML on (ACPICA keeps an OS's handler
- * there instead of its default one).
+ * fails.
+ *
+ * HOW IT IS PUT IN FRONT. Not as an OS handler of our own: ACPICA calls a
+ * handler's DEACTIVATE (which unmaps the region's windows) on a deleted
+ * region only for the DEFAULT handlers (utdelete.c) - every method-local
+ * region would leak its mappings. So ACPICA's default handlers are
+ * installed early (AcpiEvInstallRegionHandlers, which AcpiLoadTables calls
+ * again harmlessly), before any AML runs, and only the setup function of
+ * the root's SystemMemory handler object is replaced by this wrapper.
  */
 static ACPI_STATUS memory_region_setup(ACPI_HANDLE handle, UINT32 function, void *context,
                                        void **region_context)
@@ -319,6 +325,21 @@ static ACPI_STATUS memory_region_setup(ACPI_HANDLE handle, UINT32 function, void
             return AE_AML_ILLEGAL_ADDRESS;
     }
     return AcpiEvSystemMemoryRegionSetup(handle, function, context, region_context);
+}
+
+static ACPI_STATUS guard_system_memory(void)
+{
+    ACPI_STATUS status = AcpiEvInstallRegionHandlers();
+    if (ACPI_FAILURE(status))
+        return status;
+    ACPI_OPERAND_OBJECT *root = AcpiNsGetAttachedObject(AcpiGbl_RootNode);
+    ACPI_OPERAND_OBJECT *handler = root != NULL
+        ? AcpiEvFindRegionHandler(ACPI_ADR_SPACE_SYSTEM_MEMORY, root->CommonNotify.Handler)
+        : NULL;
+    if (handler == NULL || handler->AddressSpace.Setup != AcpiEvSystemMemoryRegionSetup)
+        return AE_NOT_EXIST;            /* not ACPICA's default: refuse to guess */
+    handler->AddressSpace.Setup = memory_region_setup;
+    return AE_OK;
 }
 
 /* ---- boot ------------------------------------------------------------------------------ */
@@ -377,10 +398,7 @@ static void aml_start(void)
         return;
     for (size_t i = 0; i < sizeof osi_features / sizeof osi_features[0]; i++)
         AcpiInstallInterface((char *)osi_features[i]);
-    if (!step(AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_MEMORY,
-                                             AcpiExSystemMemorySpaceHandler,
-                                             memory_region_setup, NULL),
-              "checking SystemMemory regions"))
+    if (!step(guard_system_memory(), "checking SystemMemory regions"))
         return;
     if (!step(AcpiLoadTables(), "loading the DSDT and SSDTs"))
         return;

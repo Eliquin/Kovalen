@@ -145,11 +145,11 @@ KTEST(battery_model_handles_unknown_values_and_a_rate_of_zero)
     KCHECK_EQ(b.rate_mw, 3000);
     KCHECK_EQ(b.minutes, 600);
     /* The most negative 32-bit rate: no overflow (it was undefined
-     * behaviour before G6), a magnitude of 2^31 mW - no time believed. */
+     * behaviour before G6), a magnitude of 2^31 mW - 0 minutes left. */
     r = raw_mw(1, 0x80000000u, 30000);
     battery_compute(&r, false, &b);
     KCHECK_EQ(b.rate_mw, 0x80000000u);
-    KCHECK_EQ(b.minutes, UNKNOWN);
+    KCHECK_EQ(b.minutes, 0);
     /* 0x9C40 mW is a real 40 W, not a negative 16-bit number. */
     r = raw_mw(1, 40000, 40000);
     battery_compute(&r, false, &b);

@@ -30,7 +30,8 @@
  * an MSI, sent by the chipset itself. The data's delivery mode is NMI
  * (bits 10:8 = 100b); the address names the boot CPU (an APIC id of 255 or
  * less: a plain message has 8 bits for it). One-shot, re-armed from the
- * handler: periodic mode is optional per comparator, one-shot is not. The
+ * handler: periodic mode is optional per comparator, one-shot is not;
+ * 64 bits wide where the comparator can be (see rearm). The
  * highest comparator that can do FSB is taken: timers 0 and 1 are the
  * ones "legacy replacement" would take, which Kovalen never switches on.
  * The HPET's own registers are written here (MMIO); no MSR, no I/O APIC.
@@ -79,6 +80,7 @@
 #define TN_INT_TYPE_LEVEL   (1ull << 1)
 #define TN_INT_ENABLE       (1ull << 2)
 #define TN_PERIODIC         (1ull << 3)
+#define TN_SIZE_64          (1ull << 5)     /* the comparator has 64 bits */
 #define TN_32BIT_MODE       (1ull << 8)
 #define TN_FSB_ENABLE       (1ull << 14)
 #define TN_FSB_CAPABLE      (1ull << 15)
@@ -95,7 +97,8 @@ static bool remapped;                   /* the message names an IRTE          */
 static char why_not[96] = "not started";
 
 /* The NMI handler's own state: only it writes these (one CPU). */
-static uint32_t last_counter;           /* the low 32 bits at the last NMI    */
+static uint64_t last_counter;           /* the counter at the last NMI         */
+static bool wide;                       /* 64-bit counter and comparator       */
 static uint64_t elapsed_ms_base;        /* uptime (ms) at arming              */
 static uint64_t elapsed_ticks;          /* HPET ticks since arming            */
 static uint64_t cpu_beats[MAX_CPUS];
@@ -120,9 +123,24 @@ static uint32_t thread_stall_s = HPET_NMI_THREAD_STALL_S;
 static volatile bool test_freeze_rounds;
 static uint64_t frozen_rounds;
 
-static uint32_t rd_counter32(void)
+static uint32_t rd32(size_t offset)
 {
-    return *(volatile uint32_t *)((volatile uint8_t *)regs + HPET_COUNTER);
+    return *(volatile uint32_t *)((volatile uint8_t *)regs + offset);
+}
+
+/* The main counter: all 64 bits read as two halves, again if the high
+ * half moved in between (a 64-bit read is two bus cycles on some
+ * chipsets); in 32-bit mode the low half. */
+static uint64_t rd_counter(void)
+{
+    if (!wide)
+        return rd32(HPET_COUNTER);
+    for (;;) {
+        uint32_t high = rd32(HPET_COUNTER + 4);
+        uint32_t low = rd32(HPET_COUNTER);
+        if (rd32(HPET_COUNTER + 4) == high)
+            return (uint64_t)high << 32 | low;
+    }
 }
 
 static uint64_t rd64(size_t offset)
@@ -140,10 +158,25 @@ static void wr32(size_t offset, uint32_t value)
     *(volatile uint32_t *)((volatile uint8_t *)regs + offset) = value;
 }
 
-/* The comparator, `period_ticks` from now (32-bit mode: low half only). */
-static void rearm(uint32_t now)
+/* The comparator, `period_ticks` from now. In 64-bit mode (where the
+ * HPET has it), so the comparator is never behind a wrapped counter: in
+ * 32-bit mode QEMU, at least, also interrupts at every wrap of the low
+ * half (every 43 s at 100 MHz), an NMI nobody could tell apart from an
+ * unknown one. */
+static void rearm(uint64_t now)
 {
-    wr32(HPET_TIMER_COMPARE(timer), now + (uint32_t)period_ticks);
+    if (wide)
+        wr64(HPET_TIMER_COMPARE(timer), now + period_ticks);
+    else
+        wr32(HPET_TIMER_COMPARE(timer), (uint32_t)(now + period_ticks));
+}
+
+/* Has the counter reached the comparator? */
+static bool due(uint64_t now)
+{
+    uint64_t compare = rd64(HPET_TIMER_COMPARE(timer));
+    return wide ? (int64_t)(now - compare) >= 0
+                : (int32_t)((uint32_t)now - (uint32_t)compare) >= 0;
 }
 
 static uint64_t ticks_to_ms(uint64_t ticks)
@@ -217,14 +250,13 @@ bool hpet_nmi_handle(uint64_t rip)
     /* Ours? The counter has reached the comparator (32-bit arithmetic:
      * the comparator is in 32-bit mode). Another NMI that comes while ours
      * is not due is not taken. */
-    uint32_t now = rd_counter32();
-    uint32_t compare = (uint32_t)rd64(HPET_TIMER_COMPARE(timer));
-    if ((int32_t)(now - compare) < 0)
+    uint64_t now = rd_counter();
+    if (!due(now))
         return false;
     rearm(now);
     __atomic_add_fetch(&nmis, 1, __ATOMIC_RELAXED);
 
-    elapsed_ticks += (uint32_t)(now - last_counter);
+    elapsed_ticks += wide ? now - last_counter : (uint32_t)(now - last_counter);
     last_counter = now;
     uint64_t now_ms = elapsed_ms_base + ticks_to_ms(elapsed_ticks);
 
@@ -383,7 +415,11 @@ void hpet_nmi_start(void)
     /* The comparator: edge, one-shot, 32-bit, FSB, enabled last. */
     uint64_t tconfig = rd64(HPET_TIMER_CONFIG(timer));
     tconfig &= ~(TN_INT_TYPE_LEVEL | TN_INT_ENABLE | TN_PERIODIC | TN_FSB_ENABLE);
-    tconfig |= TN_32BIT_MODE;
+    wide = (caps & (1ull << 13)) && (tconfig & TN_SIZE_64);    /* COUNT_SIZE_CAP too */
+    if (wide)
+        tconfig &= ~TN_32BIT_MODE;
+    else
+        tconfig |= TN_32BIT_MODE;
     wr64(HPET_TIMER_CONFIG(timer), tconfig);
     if (!program_message()) {
         vmm_unmap_physical((void *)r, HPET_MAP_SIZE);
@@ -392,7 +428,7 @@ void hpet_nmi_start(void)
         return;
     }
     elapsed_ms_base = timer_uptime_ms();
-    last_counter = rd_counter32();
+    last_counter = rd_counter();
     __atomic_store_n(&armed, true, __ATOMIC_RELEASE);
     rearm(last_counter);
     wr64(HPET_TIMER_CONFIG(timer), tconfig | TN_FSB_ENABLE | TN_INT_ENABLE);

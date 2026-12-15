@@ -536,6 +536,10 @@ static uint64_t faults_now(void)
     return s.faults - s.interrupt_faults;
 }
 
+/* Faults these tests made on purpose (another may run first, or this one
+ * again with ktest.repeat). */
+static uint64_t faults_by_tests;
+
 KTEST(iommu_stops_a_device_writing_outside_its_memory)
 {
     const struct pci_device *edu = NULL;
@@ -547,8 +551,9 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     if (edu == NULL || !iommu_active())
         return;                         /* the plain run: nothing to stop it with */
     /* Nothing went wrong so far: no driver's DMA was refused while the
-     * machine booted and the earlier tests ran. */
-    KCHECK_EQ(faults_now(), 0);
+     * machine booted and the earlier tests ran (but for the faults the
+     * quarantine test provoked on purpose, if it ran first). */
+    KCHECK_EQ(faults_now(), faults_by_tests);
     /* edu has no driver: the boot blocked it. */
     KCHECK_EQ(iommu_device_state(edu), IOMMU_DEVICE_BLOCKED);
     KCHECK(edu->bars[0].address != 0 && !edu->bars[0].is_io);
@@ -632,6 +637,7 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     KCHECK(fault_is(edu, before, victim));
 
     dma_free_coherent(buffer, PAGE_SIZE);
+    faults_by_tests = faults_now();               /* ours, on purpose (a repeat) */
     pci_write16(edu, 0x04, command | 0x0400);     /* as it was, INTx kept off (K66) */
     vmm_unmap_physical((void *)regs, PAGE_SIZE);
     pmm_free_page(victim);
@@ -732,6 +738,7 @@ KTEST(iommu_quarantines_a_device_that_keeps_faulting)
     stop_calls = 0;
     uint32_t limit = iommu_test_quarantine_limit(3);
     quarantine_checks(ktest_ctx, edu, regs, victim);
+    faults_by_tests = faults_now();
     iommu_test_quarantine_limit(limit);
     iommu_test_release(edu);                    /* (-EINVAL if it was not stopped) */
     iommu_on_stop(edu, NULL, NULL);

@@ -375,15 +375,17 @@ KTEST(acpi_wait_for_events_from_a_worker_does_not_wait_for_itself)
  * only logged.) */
 static void gpe_storm_checks(struct ktest_context *ktest_ctx, uint32_t gpe)
 {
-    uint32_t storms = 0;
+    uint32_t storms = 0, storms0 = 0;
     uint64_t back_at = 0;
+    aml_gpe_test_state(gpe, &storms0, &back_at);    /* (a repeat starts higher) */
+    KCHECK_EQ(back_at, 0);
     aml_gpe_test_storm(gpe, 501, 300);
     uint64_t deadline = timer_uptime_ms() + 2000;
     while (aml_gpe_test_state(gpe, &storms, &back_at) && back_at == 0 &&
            timer_uptime_ms() < deadline)
         thread_sleep_ms(5);
     KCHECK(aml_gpe_test_state(gpe, &storms, &back_at));
-    KCHECK_EQ(storms, 1);
+    KCHECK_EQ(storms, storms0 + 1);
     KCHECK(back_at != 0);
     /* The events worker switches it on again after ~300 ms. */
     deadline = timer_uptime_ms() + 3000;
@@ -399,8 +401,10 @@ static void gpe_storm_checks(struct ktest_context *ktest_ctx, uint32_t gpe)
         thread_sleep_ms(5);
     }
     uint64_t now = timer_uptime_ms();
-    KCHECK_EQ(storms, 2);
-    KCHECK(back_at > now + 300 && back_at <= now + 600);
+    KCHECK_EQ(storms, storms0 + 2);
+    /* Twice the last pause (the first doubles from storm 1 on). */
+    uint64_t pause = 300ull << storms0;
+    KCHECK(back_at > now + pause && back_at <= now + 2 * pause);
     deadline = timer_uptime_ms() + 3000;
     while (aml_gpe_test_state(gpe, &storms, &back_at) && timer_uptime_ms() < deadline)
         thread_sleep_ms(10);
