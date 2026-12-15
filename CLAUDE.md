@@ -224,7 +224,16 @@ In short:
   (a container restart loses them; without exfat-fuse the test disk's
   exFAT is silently empty). Open from G6: K389-K400. The Legion checks
   in PLAN.md's G6 entry (Wi-Fi MSI, APST, `dgpu=off`, `power report`)
-  are open. Next: G7 (`src/net`). The K355/K356 and G5 speed-ups still
+  are open. G7 (`src/net`: TCP and sockets; IPv4, ARP, DNS and the
+  firewall file; Wi-Fi and netk; the net thread's sleep and the AI
+  parts) is on `Development` too, with the login screen redesign (one
+  field, the lock screen's style), the lock clock font and the NVIDIA
+  GPU off by default: full `make test` 1160/1160, IOMMU 537/537, no-AML
+  223/223, every end-to-end test and all 36 fuzzers; run once, the owner
+  waived the second run. Open from G7: K401-K410. Next: G7b, the
+  firewall (profiles, rules per program, outgoing rules per app, scan
+  and flood protection, block rules, timed rules and counters, plus the
+  AI parts; "ask" approvals and the Settings page wait for the toolkit). The K355/K356 and G5 speed-ups still
   need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.

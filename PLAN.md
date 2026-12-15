@@ -1991,7 +1991,10 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   FR-05 per-app network permission, a per-program connection log
   (no hidden transfers), one machine-readable network status record,
   and a "network off" switch (P5, offline-first).
-  Done on `wip/g7-net` (four parts merged, 15 December 2026):
+  Done, on Development (four parts merged, 15 December 2026; full
+  `make test` with the login redesign: 1160/1160, IOMMU 537/537, no-AML
+  223/223, every end-to-end test, all 36 fuzzers; run once, the owner
+  waived the second run):
   - TCP and sockets: `net.tcp` bench (loopback stream, round trip,
     connect/accept/close, UDP 64 B, socket create/close). The ISN and
     SYN-cookie keys come only from a READY generator: connect/listen
