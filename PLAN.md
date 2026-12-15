@@ -2089,6 +2089,40 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   connection), then the work with KTESTs, a fuzzer for the new rule
   syntax and the file, power-cut tests for the saved settings, a
   before/after measurement and a full `make test`.
+  Done on `wip/g7b-firewall` (two parts merged and joined, 15 December
+  2026; its full `make test` runs together with G8's, owner):
+  - Rule model: rules v2 (allow / block; in, out or both; protocol and
+    ports; peer address or network; subject any or the hash-checked app,
+    an agent reserved for FR-04; profile Home, Public or both; timed; a
+    hit count and the last use each). Block rules win; replies pass
+    unless their peer is blocked. Profiles: a network is known by its
+    gateway's MAC and its Wi-Fi name (`firewall network home`); an
+    unknown one is Public (nothing in, no pings); G7's rules become
+    Home-only. Outgoing lists per app, checked at connect and the first
+    datagram (`strict` refuses an app without one); timed rules end on
+    the net thread's deadline; `firewall explain` (which rule, why, in
+    which profile); NET_FW_REPORT (versioned); audit records FIREWALL and
+    FIREWALL_REFUSED. firewall.conf v2 reads v1, fails safe (and turns
+    `strict` on when a rule may be lost). Indexed by protocol and port:
+    64 rules 373 -> 142 ns, 256 rules 208 ns (net.fw).
+  - Guard: scans (20 closed ports in 10 s, or 30 in 15 minutes: nmap
+    -T2 and -T1) and floods (token buckets per source: TCP 20/s burst
+    50, UDP 500/s burst 1000) block a source for 1 minute, doubling to
+    1 hour; loopback never, the gateway and DNS never rate-limited; a
+    fixed keyed table in which a running block is never evicted (as
+    accountk's throttle). Per-app bytes (network and loopback apart) and
+    a root cap per hour: sends fail with -EDQUOT, receives never
+    dropped. `net guard`, `net unblock`, `net apps`, `net cap`.
+  - Joined: `firewall explain` names a guard block (reason GUARD, with
+    the time left and how to lift it); moving to another network (by
+    gateway MAC and Wi-Fi name; "no network" in between changes
+    nothing) forgets the guard's blocks.
+  Tests: the guard and firewall tests 70/70 on 4 and 1 CPUs (REPEAT=2);
+  each part's own runs 212/212 + 76/76 and 120/120 + 146/146 on 4 and 1
+  CPUs; power cuts on FAT32, exFAT and ext4; fwconf fuzzed 10 minutes.
+  For the Legion: the profile on real Wi-Fi, `firewall network home`,
+  an nmap scan from another machine against `net guard`, `net apps`,
+  and the guard's cost per new packet with the TSC clock (K416).
 - [ ] G7c TLS - Kovalen reaches the encrypted web (owner, 15 December 2026)
   Today `fetch` refuses every https:// address: there is no TLS, so
   most of the web, and every online AI service, is out of reach. Port
@@ -2106,7 +2140,49 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   small `kv_tls` API for apps; fuzzers on the record and handshake
   parsers (Mbed TLS's own plus ours), tests against a local TLS server
   in QEMU, and the cost measured (handshake time, MB/s).
-- [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
+- [ ] G8 `src/security` and `src/session` (owner, 15 December 2026: these
+  two now; `src/shell`, `src/input`, `src/lib`, `src/test` are G8b)
+  Plan agreed with the owner (two outside reviews checked against the
+  code, and our own independent review). Fixes:
+  1. Accounts FAIL CLOSED (owner): a damaged or unreadable accounts file
+     never falls back to root's built-in password and is never written
+     over; it is kept aside, root is locked, recovery is the recovery
+     key or the rescue console. (Today accountk keeps a table with only
+     root/toor, and the next change overwrites the file.)
+  2. The kernel's own store write (store.c) is power-cut safe
+     (vfs_save_atomic); a leftover NAME.new is promoted or removed when
+     the store is attached.
+  3. The security log can't be flooded away: SECURITY_REPORT has a
+     budget per account, reports are kept apart from real events, more
+     old copies are kept (today any program rotates it away in ~5 min).
+  4. `su` and `sudo` refuse while root must change its built-in password.
+  5. Tree deletion in batches of names, never following links, with a
+     limit while the folder keeps growing: homes.c, vault.c's shred,
+     three places in apps.c; the logout's cleanup stops if programs are
+     still running.
+  6. SECURITY_APP_CHECK / CHECK_EXEC rate-limited (or root only); the
+     installed-apps list limit made true (APPS_MAX vs the request size);
+     no mount may cover the security store; the recovery key wiped only
+     after it reached the caller; a deleted account loses its vault key
+     slot even while the vault is locked; the vault's wrong-password
+     wait counted per name.
+  7. From the outside reviews: /config not shown is told to the person
+     and settings writes refused, not saved elsewhere; a KTEST that the
+     keep-files partition unmounts only boot partitions; one checked
+     path_join for every path built; apps_mutex and holders() measured,
+     split only if they stall; every spelling of a path into the store
+     tried (8.3, case, `..`, renames).
+  AI foundations (docs/AI.md 3.1; FR-04, FR-05, FR-12, FR-18): an AGENT
+  identity in every process (inherited, can't be dropped or forged; a
+  kernel registry); GRANTS - an agent's rights as revocable, expiring
+  grants (a folder, through the kernel's open-beneath confinement made
+  available to programs; network destinations, through G7b's agent
+  subject; tools later); typed ACTION RECORDS (agent, right, target,
+  result, approval) in an append-only store with quotas per principal;
+  the person can list, pause and stop any agent. Approval dialogs wait
+  for the toolkit. Benchmarks first, KTESTs, fuzzers for anything
+  parsed, power-cut tests, then one full `make test` with G7b.
+- [ ] G8b `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
@@ -2471,6 +2547,21 @@ confirming.
 | K408 | Undeclared apps keep the network (owner, G7): decide when they are refused; Kovalen-apps' apps need `network =` lines (games, tcc, video player) | G7 | open |
 | K409 | The connection log keeps one record per socket (an unconnected UDP socket names only its last peer), no DNS names, and TCP's end time includes TIME_WAIT; `net status`, the log and the off switch have no System Monitor, Settings or tray UI yet (toolkit); the off switch is not kept across a restart | G7 | open |
 | K410 | `SOCKET_LIST` (netstat) shows every account's sockets to anyone, unlike the connection log; and no host check that `SYS_NET` op numbers in `abi/net.h` and `abi/netservice.h` never collide (G7 found a near miss) | G7 | open |
+| K411 | Over its cap an app's TCP download already under way goes on (receives are never dropped); closing its receive window would pause it without losing data | G7b guard | open |
+| K412 | Per-app network caps last only for the boot: keep them in firewall.conf | G7b guard | open |
+| K413 | The guard has no root switch and no allow-list (a monitoring host that scans on purpose); its thresholds are fixed at build time | G7b guard | open |
+| K414 | Spoofed probes can get an address blocked (inherent to scan blocking; new traffic only, at most 1 hour) | G7b guard | accepted |
+| K415 | nmap -T0 (one probe every 5 minutes) is not detected | G7b guard | accepted |
+| K416 | The guard reads the clock once per new packet (~1 us on QEMU's HPET): measure on the Legion's TSC | G7b guard | open (Legion) |
+| K417 | NET_REPORT does not carry the guard's counters (NET_GUARD_STATUS does): a NET_REPORT v2 if wanted | G7b guard | open |
+| K418 | The Settings Network page knows only G7's allow-in rules: no profiles, blocks, app rules or explain (toolkit) | G7b rules | open (toolkit) |
+| K419 | A damaged firewall.conf can lose block rules: flagged (FORCED, audit, strict on) but not recovered; a last-good copy could restore them | G7b rules | open |
+| K420 | Changing an app's outgoing list doesn't cut its existing flows (block rules do end TCP connections) | G7b rules | open |
+| K421 | The outgoing check walks every outgoing rule (~11.6 us at 256 under QEMU, per connect): index by app | G7b rules | open |
+| K422 | The profile is per machine, not per adapter (Home only when every network is Home) | G7b rules | open |
+| K423 | NET_FW_CHECK / SOCKET_OPT_FIREWALL answer SOME for rules about an app, whatever the asking socket's app | G7b rules | open |
+| K424 | NET_FW_SUBJECT_AGENT gives -ENOSYS until G8's agent identities exist | G7b rules | open (G8) |
+| K425 | The firewall thread still wakes every 5 s when idle | G7b rules | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
