@@ -51,6 +51,7 @@
 #include "sync/mutex.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/panic.h"
 
@@ -461,6 +462,13 @@ int pci_msi_enable(struct pci_msi *m, const struct pci_device *d,
                 iommu_ir_trial_end(d, IOMMU_IR_TRIAL_PROVEN, r->name);
             break;
         }
+        if (p == PROOF_SILENT) {
+            /* What the device says, for the log (once per failed proof):
+             * K114 - the Legion's RTL8168 and AX201 never interrupted. */
+            char explain[256];
+            pci_msi_explain(m, explain, sizeof explain);
+            klog_detail("%s: its test interrupt did not come: %s", r->name, explain);
+        }
         undo(m);
         if (p == PROOF_COMMAND_FAILED) {
             if (trial)
@@ -542,6 +550,50 @@ void pci_msi_describe(const struct pci_msi *m, char *out, size_t size)
     if (used < size && m->count > 0)
         ksnprintf(out + used, size - used, "%s",
                   m->vectors[0].remapped ? ", through interrupt remapping" : "");
+}
+
+void pci_msi_explain(const struct pci_msi *m, char *out, size_t size)
+{
+    const struct pci_device *d = m->pci;
+    if (d == NULL || size == 0) {
+        if (size > 0)
+            out[0] = '\0';
+        return;
+    }
+    uint16_t command = pci_read16(d, 0x04), status = pci_read16(d, 0x06);
+    size_t used = (size_t)ksnprintf(out, size, "PCI command %04x (bus master %s), status %04x "
+                                    "(INTx %s)", command, command & 0x4 ? "on" : "OFF",
+                                    status, status & 0x8 ? "PENDING" : "quiet");
+    if (m->mode == PCI_MSI_MSI && m->caps.msi_at != 0 && used < size) {
+        uint8_t at = m->caps.msi_at;
+        uint16_t control = pci_read16(d, (uint8_t)(at + 2));
+        uint32_t lo = pci_read32(d, (uint8_t)(at + 4));
+        uint32_t hi = m->caps.msi_64bit ? pci_read32(d, (uint8_t)(at + 8)) : 0;
+        uint16_t data = pci_read16(d, msi_data_offset(m));
+        used += (size_t)ksnprintf(out + used, size - used,
+                                  "; MSI control %04x (%s), address %08x%08x, data %04x",
+                                  control, control & MSI_CTRL_ENABLE ? "on" : "OFF", hi, lo,
+                                  data);
+        if (m->caps.msi_maskable && used < size) {
+            uint32_t mask = pci_read32(d, msi_mask_offset(m));
+            uint32_t pending = pci_read32(d, (uint8_t)(msi_mask_offset(m) + 4));
+            used += (size_t)ksnprintf(out + used, size - used, ", mask %x, pending %x", mask,
+                                      pending);
+        }
+    } else if (m->mode == PCI_MSI_MSIX && m->caps.msix_at != 0 && used < size) {
+        uint16_t control = pci_read16(d, (uint8_t)(m->caps.msix_at + 2));
+        used += (size_t)ksnprintf(out + used, size - used, "; MSI-X control %04x", control);
+        if (m->table != NULL && used < size)
+            used += (size_t)ksnprintf(out + used, size - used,
+                                      ", entry 0 address %08x%08x data %08x control %08x",
+                                      entry(m, 0)[1], entry(m, 0)[0], entry(m, 0)[2],
+                                      entry(m, 0)[3]);
+    }
+    if (m->count > 0 && used < size)
+        ksnprintf(out + used, size - used, "; vector %u on CPU %u%s, count %lu",
+                  m->vectors[0].vector, m->vectors[0].cpu,
+                  m->vectors[0].remapped ? " (remapped)" : "",
+                  (unsigned long)irq_vector_count(m->vectors[0].vector));
 }
 
 /* ---- for the tests ---------------------------------------------------------------- */

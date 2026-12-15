@@ -478,7 +478,9 @@ support every PC - only enough to understand all of it.
   interrupts a second and average sleep, and each processor's clock.
   Kovalen writes only three of the processor's power registers, and
   the boot entry "Kovalen (power management off)" writes none and keeps
-  the tick (`idle=halt nohwp nohz=off`). An NVMe SSD that can drop to
+  the tick (`idle=halt nohwp nohz=off`). The boot entry "Kovalen
+  (NVIDIA graphics off - power test)" powers the discrete GPU off
+  (`dgpu=off`, with USB disks writable for `power report`). An NVMe SSD that can drop to
   its idle power states by itself (APST) is given a table built from its
   own states: the deepest one it can leave within 100 ms, after 50 times
   that latency idle (`src/drivers/nvme.c`, POWER; boot option
