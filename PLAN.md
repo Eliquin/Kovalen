@@ -1964,6 +1964,33 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   `power report` idle at backlight 100/50/floor (docs/POWER.md), and the
   RTL8168 and HDA recovery paths if they ever trigger.
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
+  G7 plan (an outside review checked against the code, plus our own
+  items; agreed with the owner, 15 December 2026). Owner's decisions:
+  TCP's sequence secret and SYN-cookie key come only from a READY
+  generator - a connect or listen waits up to 1 s for it, then fails
+  with -EAGAIN (the boot is not held); UDP truncation is reported by a
+  new receive operation, the old one unchanged (frozen interface); a
+  per-app network permission in G7, in the kernel (apps without the
+  manifest line keep the network for now); Wi-Fi power save and rate
+  selection in G7. Work: a `net` benchmark suite first (TCP/UDP
+  throughput and latency, firewall cost per rule, reassembly, ARP);
+  IPv4 source 0.0.0.0 refused but for the DHCP answer; the CCMP packet
+  number never wraps (a rekey or disconnect before 2^48); reassembly
+  allocates outside its interrupts-off lock, and a fragmented datagram
+  with options is refused (not silently changed); DHCP lease arithmetic
+  saturates; TCP stress (sequence wrap, ACKs during retransmission,
+  overlapping out-of-order data, window close and reopen, peer gone
+  mid-write, listener closed with pending connections), RFC 5961
+  challenge ACKs, timestamps/PAWS checked; ARP: unsolicited replies
+  don't overwrite a fresh entry, a changed gateway MAC is logged; DNS
+  ID, port and question matching; firewall persistence under power
+  cuts and a read-only disk (never broader than the valid rules);
+  netk killed while Wi-Fi is up and DHCP renews; K354; the net thread
+  sleeps to its next deadline (91 wake-ups a second idle on the
+  Legion); Wi-Fi power save and rate selection (K399). AI (docs/AI.md):
+  FR-05 per-app network permission, a per-program connection log
+  (no hidden transfers), one machine-readable network status record,
+  and a "network off" switch (P5, offline-first).
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
