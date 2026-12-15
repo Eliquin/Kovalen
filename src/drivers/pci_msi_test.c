@@ -48,6 +48,17 @@ static const struct pci_device *find_device(uint16_t vendor, uint16_t device)
     return NULL;
 }
 
+/* A read can finish by polling (the driver looks before it sleeps) while
+ * its interrupt is still on its way to another CPU: wait up to 100 ms for
+ * the count to catch up instead of reading it once. */
+static uint64_t msi_count_reaching(const struct pci_msi *m, unsigned index, uint64_t want)
+{
+    uint64_t deadline = timer_deadline_ms(100);
+    while (pci_msi_count(m, index) < want && timer_ticks() < deadline)
+        thread_sleep_ms(1);
+    return pci_msi_count(m, index);
+}
+
 static bool messages_possible(void)
 {
     const char *reason;
@@ -325,7 +336,7 @@ KTEST(nvme_waits_for_msix_interrupts_one_vector_per_queue)
     for (int i = 0; i < 20; i++)
         KCHECK_EQ(nvme_read((uint64_t)i * 64, 64), 0);
     nvme_test_interrupt_info(&info);
-    KCHECK(pci_msi_count(m, 1) >= before + 20);
+    KCHECK(msi_count_reaching(m, 1, before + 20) >= before + 20);
     kprintf("(20 reads: %lu interrupts, %lu sleeps) ", pci_msi_count(m, 1) - before,
             info.sleeps - sleeps);
     KCHECK_EQ(info.commands, commands + 20);
@@ -380,7 +391,7 @@ KTEST(nvme_falls_back_to_polling_when_its_interrupt_does_not_come)
     for (int i = 0; i < 10; i++)
         KCHECK_EQ(nvme_read((uint64_t)i * 64, 64), 0);
     nvme_test_interrupt_info(&info);
-    KCHECK(pci_msi_count(nvme_test_msi(), 1) >= before + 10);
+    KCHECK(msi_count_reaching(nvme_test_msi(), 1, before + 10) >= before + 10);
     kprintf("(10 reads polled: %lu sleeps of 1 ms; with interrupts: %lu waits) ",
             polled_sleeps, info.sleeps - sleeps);
     KCHECK(mem_settle_like(&mem_before, 5000, &mem_after));
