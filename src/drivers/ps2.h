@@ -59,4 +59,8 @@ void ps2_start(void);
  * busy. */
 bool ps2_send_async(int port, uint8_t byte);
 
+/* Tests and benchmarks: the controller delivers `byte` as if the device
+ * on `port` had sent it (its interrupt included). false: busy/absent. */
+bool ps2_inject(int port, uint8_t byte);
+
 #endif

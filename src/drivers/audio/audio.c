@@ -1229,6 +1229,40 @@ void audio_hold_mixer_ms(unsigned ms)
     mutex_unlock(&audio.lock);
 }
 
+/* ------------------------------------------------------ for benchmarks -- */
+
+/*
+ * How late the mixer thread woke for its timed passes (netaudio_bench.c,
+ * drivers.audio): the 5 ms period is a deadline, and the lateness of each
+ * wake-up past it is the jitter the lead (TIMING) has to cover. Only
+ * passes with the device running and a wait that ran to its deadline (not
+ * woken early by a write) count. Under wake_lock.
+ */
+static struct {
+    bool     on;
+    uint32_t count;
+    uint32_t late_ns[AUDIO_BENCH_SAMPLES];
+} bench;
+
+void audio_bench_lateness_start(void)
+{
+    uint64_t flags = spin_lock_irqsave(&wake_lock);
+    bench.count = 0;
+    bench.on = true;
+    spin_unlock_irqrestore(&wake_lock, flags);
+}
+
+size_t audio_bench_lateness_take(uint64_t *out, size_t max)
+{
+    uint64_t flags = spin_lock_irqsave(&wake_lock);
+    bench.on = false;
+    size_t n = bench.count < max ? bench.count : max;
+    for (size_t i = 0; i < n; i++)
+        out[i] = bench.late_ns[i];
+    spin_unlock_irqrestore(&wake_lock, flags);
+    return n;
+}
+
 /* ---------------------------------------------------------- the thread -- */
 
 static int audio_thread(void *argument)
@@ -1276,10 +1310,18 @@ static int audio_thread(void *argument)
         passes++;
         if (!wait_queue_empty(&progress_queue))
             wait_queue_wake_all(&progress_queue);
+        bool timed_out = false;
         while (!wake_pending)
-            if (wait_queue_wait_ns(&wake_queue, &wake_lock, deadline) == -ETIMEDOUT)
+            if (wait_queue_wait_ns(&wake_queue, &wake_lock, deadline) == -ETIMEDOUT) {
+                timed_out = true;
                 break;
+            }
         wake_pending = false;
+        if (bench.on && running && timed_out && bench.count < AUDIO_BENCH_SAMPLES) {
+            uint64_t now_ns = timer_uptime_ns();
+            uint64_t late = now_ns > deadline ? now_ns - deadline : 0;
+            bench.late_ns[bench.count++] = late > UINT32_MAX ? UINT32_MAX : (uint32_t)late;
+        }
         spin_unlock_irqrestore(&wake_lock, flags);
     }
     return 0;

@@ -19,4 +19,8 @@ bool keyboard_init(void);
  * ms and a rate in repeats per second (input_set_repeat_handler). */
 uint8_t keyboard_typematic_byte(uint32_t delay_ms, uint32_t rate);
 
+/* For the benchmark (netaudio_bench.c): when (timer_uptime_ns) the last
+ * key change was handed to the input hub, and how many changes so far. */
+uint64_t keyboard_last_report_ns(uint64_t *count);
+
 #endif

@@ -76,6 +76,7 @@ uint8_t keyboard_typematic_byte(uint32_t delay_ms, uint32_t rate)
 #define LED_TIMEOUT_MS 250
 
 static struct scancode_decoder decoder;
+static uint64_t reported_ns, reported_count;    /* keyboard_last_report_ns */
 
 enum led_step { LED_IDLE, LED_WAIT_COMMAND_ACK, LED_WAIT_VALUE_ACK };
 
@@ -211,6 +212,18 @@ static void keyboard_byte(uint8_t byte)
     int count = scancode_decode(&decoder, byte, changes);
     for (int i = 0; i < count; i++)
         input_report_key(changes[i].key, changes[i].pressed);
+    if (count > 0) {
+        /* For the benchmark (drivers.input): when a key last reached the
+         * hub's queue. Two stores of a cached clock: no measurable cost. */
+        __atomic_store_n(&reported_ns, timer_uptime_ns(), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&reported_count, 1, __ATOMIC_RELEASE);
+    }
+}
+
+uint64_t keyboard_last_report_ns(uint64_t *count)
+{
+    *count = __atomic_load_n(&reported_count, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&reported_ns, __ATOMIC_RELAXED);
 }
 
 bool keyboard_init(void)

@@ -61,6 +61,8 @@
 #define CMD_TEST_PORT1     0xAB
 #define CMD_DISABLE_PORT1  0xAD
 #define CMD_ENABLE_PORT1   0xAE
+#define CMD_WRITE_PORT1_OUTPUT 0xD2   /* the next byte "came from" port 1 */
+#define CMD_WRITE_PORT2_OUTPUT 0xD3   /* ... from port 2                   */
 #define CMD_WRITE_PORT2    0xD4
 
 #define CONFIG_IRQ1        0x01
@@ -436,6 +438,25 @@ bool ps2_send_async(int port, uint8_t byte)
         return false;
     uint64_t flags = spin_lock_irqsave(&ps2_lock);
     bool ok = send_locked(port, byte);
+    spin_unlock_irqrestore(&ps2_lock, flags);
+    return ok;
+}
+
+/*
+ * Tests and benchmarks: make the controller deliver `byte` as if the
+ * device on `port` had sent it - commands 0xD2 and 0xD3 put it in the
+ * output buffer and raise the port's interrupt, so it takes exactly the
+ * path a real key or mouse byte takes (QEMU's 8042 and real ones both
+ * have them). false if the controller stayed busy.
+ */
+bool ps2_inject(int port, uint8_t byte)
+{
+    if (!ps2_port_exists(port))
+        return false;
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    bool ok = controller_command(port == PS2_KEYBOARD ? CMD_WRITE_PORT1_OUTPUT
+                                                      : CMD_WRITE_PORT2_OUTPUT) &&
+              controller_write_data(byte);
     spin_unlock_irqrestore(&ps2_lock, flags);
     return ok;
 }

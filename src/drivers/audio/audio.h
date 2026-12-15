@@ -93,4 +93,11 @@ void     audio_force_null_output(bool on);
 bool     audio_buffer_is_clean(void);
 void     audio_hold_mixer_ms(unsigned ms);
 
+/* For benchmarks (netaudio_bench.c): record how late each timed pass of
+ * the mixer thread woke past its 5 ms deadline (ns), while the device
+ * runs, up to AUDIO_BENCH_SAMPLES of them; take stops and copies them. */
+#define AUDIO_BENCH_SAMPLES 2048
+void     audio_bench_lateness_start(void);
+size_t   audio_bench_lateness_take(uint64_t *out, size_t max);
+
 #endif
