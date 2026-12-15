@@ -930,6 +930,7 @@ build/host/font_test: $(FONT_HOST_SOURCES) user/gfx/fontpack.h user/gfx/font.h u
 font-host-test: build/host/font_test $(FONTS)
 	@echo '==> host check (fonts):'
 	@build/host/font_test res/fonts/fonts.kfp
+	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).

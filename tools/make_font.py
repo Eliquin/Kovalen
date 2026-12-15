@@ -23,6 +23,8 @@ you run it to add a size or a font:
         every font of the standard list (FONTS below) into one font file;
         FONTS_DIR holds Inter-Regular.otf, Inter-SemiBold.otf,
         InterDisplay-Regular.otf and JetBrainsMono-Regular.ttf
+    python3 tools/make_font.py display OUT.kfp FONTS_DIR
+        the Display file (DISPLAY_FONTS): res/fonts/display.kfp
     python3 tools/make_font.py add PACK.kfp FONTS_DIR STYLE SIZE
         one font of the standard list drawn and put into an existing font
         file (replacing that style and size if there), the others kept
@@ -88,6 +90,12 @@ FONTS = [
     ("sans", "Inter-Regular.otf", [11, 13, 16, 20, 28]),
     ("sans_bold", "Inter-SemiBold.otf", [13, 16, 20, 28]),
     ("mono", "JetBrainsMono-Regular.ttf", [12, 14, 16, 20, 24]),
+]
+
+# The Display file, res/fonts/display.kfp (its own file: a reader from
+# before the Display style refuses a whole file holding a style it doesn't
+# know - user/gfx/fontpack.h).
+DISPLAY_FONTS = [
     ("display", "InterDisplay-Regular.otf", [120]),     # the lock screen's clock
 ]
 
@@ -282,9 +290,17 @@ def main():
         f = draw_font(path, name, size, "--mono" in sys.argv)
         write_c(f, f"gfx_font_{name}_{size}", out)
         print(f"{out}: {describe(f)}")
+    elif command == "display" and len(args) == 2:
+        out, folder = args
+        fonts = [draw_font(os.path.join(folder, source), name, size, False)
+                 for name, source, sizes in DISPLAY_FONTS for size in sizes]
+        for f in fonts:
+            print(describe(f))
+        print(f"{out}: {len(fonts)} fonts, {write_pack(fonts, out)} bytes")
     elif command == "add" and len(args) == 4:
         out, folder, name, size = args[0], args[1], args[2], int(args[3])
-        source = next((src for n, src, sizes in FONTS if n == name and size in sizes), None)
+        source = next((src for n, src, sizes in FONTS + DISPLAY_FONTS
+                       if n == name and size in sizes), None)
         if source is None:
             sys.exit(f"{name} {size} is not in the standard list (FONTS)")
         fonts = [f for f in read_pack(out) if not (f["name"] == name and f["size"] == size)]

@@ -96,6 +96,12 @@
 
 /* The file the library loads its fonts from. */
 #define GFX_FONT_PACK_PATH "/res/fonts/fonts.kfp"
+/* The Display style (big clock digits) lives in a file of its own, so
+ * fonts.kfp stays what every older reader accepts: a program built with
+ * an SDK from before the Display style refuses a whole file with a style
+ * it doesn't know (Legion, 15 December 2026: the video app fell back to
+ * the built-in fonts). Only a program asking for Display opens this. */
+#define GFX_FONT_DISPLAY_PACK_PATH "/res/fonts/display.kfp"
 
 /* One font read from a pack: a struct gfx_font whose tables point into
  * the file's bytes, and what the file says about it. */
