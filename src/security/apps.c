@@ -1178,6 +1178,10 @@ int apps_check_image(struct vfs_file *image, char *why, size_t why_size)
 int apps_network_of(const struct vfs_file *image, char *app_out, int *network_out)
 {
     app_out[0] = '\0';
+    /* Most programs are not apps' (every /bin program): no allocation for
+     * them, only the look at where the file is. */
+    if (!apps_in_place(image))
+        return -ENOENT;
     char *path = kmalloc(FILE_PATH_MAX);
     if (path == NULL)
         return -ENOMEM;

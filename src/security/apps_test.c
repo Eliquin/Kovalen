@@ -830,15 +830,10 @@ static bool network_refusal_logged(uint64_t after)
 }
 
 /* `sockettest net` exits 0 when it got its sockets and ping, 10 when all
- * three were refused with -EACCES (user/programs/sockettest.c). */
-KTEST(apps_network_line_decides_who_gets_sockets)
+ * three were refused with -EACCES (user/programs/sockettest.c). The
+ * caller sets up and tears down (a failed check returns at once). */
+static void network_line_checks(struct ktest_context *ktest_ctx)
 {
-    struct saved saved;
-    struct filesystem *fs = setup(&saved);
-    KCHECK(fs != NULL);
-    if (fs == NULL)
-        return;
-    netaccess_test_reset();
     uint64_t refused, undeclared;
 
     /* No line: allowed for now, logged once per app however often. */
@@ -874,8 +869,18 @@ KTEST(apps_network_line_decides_who_gets_sockets)
     KCHECK_EQ(run_with("kthello", "net"), 10);
     KCHECK_EQ(install_net("network = yes\nnetwork = yes\n"), 0);
     KCHECK_EQ(run_with("kthello", "net"), 10);
-
     KCHECK_EQ(apps_remove("kthello"), 0);
+}
+
+KTEST(apps_network_line_decides_who_gets_sockets)
+{
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    netaccess_test_reset();
+    network_line_checks(ktest_ctx);
     tear_down(&saved);
     netaccess_test_reset();
 }

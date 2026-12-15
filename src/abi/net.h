@@ -100,7 +100,7 @@
  *   written to the kernel log and to root's /config/firewall.conf, which
  *   is read again at boot.
  *
- * THE NETWORK AS ONE RECORD, THE SWITCH, THE CONNECTION LOG (64-71; G7,
+ * THE NETWORK AS ONE RECORD, THE SWITCH, THE CONNECTION LOG (80-87; G7,
  * docs/AI.md FR-05, FR-08, P5 and "no hidden network transfers"; the
  * kernel side is src/net/netaccess.c and src/net/netlog.c):
  *
@@ -169,9 +169,10 @@
 #define NET_FW_CHECK        54u
 #define NET_FW_CLEAR        55u
 
-#define NET_REPORT          64u
-#define NET_OFF             65u
-#define NET_CONN_LOG        66u
+/* (64-70 are the network service's, abi/netservice.h.) */
+#define NET_REPORT          80u
+#define NET_OFF             81u
+#define NET_CONN_LOG        82u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */

@@ -3,10 +3,11 @@
  * (P5), and the network as one record (NET_REPORT). netaccess.h says
  * what each means and why; this file is how.
  *
- * LOCKS: `lock` keeps the apps already logged as undeclared, the
- * counters and each process's net_refusal_logged. The switch takes
- * net_lock (addresses) and inet_lock (connections) one after the other,
- * never nested, and nothing here is called with either held.
+ * LOCKS: `lock` (a leaf) keeps the apps already logged as undeclared,
+ * the counters and when the network was switched off. `switch_mutex`
+ * makes one switch at a time; it takes inet_lock (connections) and
+ * net_lock (addresses) one after the other, never nested, and nothing
+ * here is called with either held.
  */
 #include "net/netaccess.h"
 #include "net/netlog.h"
@@ -25,6 +26,7 @@
 #include "abi/security.h"
 #include "drivers/timer.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -46,7 +48,7 @@ static uint64_t refused_total, undeclared_total;
 
 static bool off;                        /* the switch (atomic)             */
 static uint64_t off_since_ms;           /* under `lock`                    */
-static struct spinlock switch_lock = SPINLOCK_INIT("network switch");
+static struct mutex switch_mutex = MUTEX_INIT(switch_mutex, "network switch");
 
 /* --------------------------------------------------- at a program's start -- */
 
@@ -119,15 +121,20 @@ int netaccess_check(const char *what)
     case NET_ACCESS_APP_NO:
         break;
     case NET_ACCESS_APP_UNDECLARED:
-        log_undeclared(p);
+        /* Once this process has been through it, its app is in the list
+         * (or the list was full): nothing more to look up. */
+        if (!__atomic_load_n(&p->net_logged, __ATOMIC_ACQUIRE)) {
+            log_undeclared(p);
+            __atomic_store_n(&p->net_logged, true, __ATOMIC_RELEASE);
+        }
         return 0;
     default:
         return 0;
     }
     uint64_t flags = spin_lock_irqsave(&lock);
     refused_total++;
-    bool first = !p->net_refusal_logged;
-    p->net_refusal_logged = true;
+    bool first = !p->net_logged;
+    __atomic_store_n(&p->net_logged, true, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&lock, flags);
     /* Once per process: an app that asks in a loop can't flood the logs;
      * NET_REPORT counts every refusal. */
@@ -205,45 +212,45 @@ int netaccess_set_off(bool want_off)
     struct cred me = cred_current();
     if (!cred_is_root(&me))
         return -EPERM;
-    /* One change at a time: two roots switching at once must not leave
-     * the gate open with the flag saying off. */
-    uint64_t flags = spin_lock_irqsave(&switch_lock);
-    bool was = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
-    if (was == want_off) {
-        spin_unlock_irqrestore(&switch_lock, flags);
+    /* One switch at a time, start to end: two roots switching at once
+     * must not leave the gate open with the flag saying off. */
+    mutex_lock(&switch_mutex);
+    if (__atomic_load_n(&off, __ATOMIC_ACQUIRE) == want_off) {
+        mutex_unlock(&switch_mutex);
         return 0;
     }
-    /* First the flag: routing refuses new connections from here on
-     * (net.c, route). */
-    __atomic_store_n(&off, want_off, __ATOMIC_RELEASE);
-    uint64_t now = timer_uptime_ms();
-    spin_unlock_irqrestore(&switch_lock, flags);
     struct process *p = process_current();
+    const char *who = p != NULL ? p->name : "the kernel";
     if (want_off) {
-        /* Then the connections, while their resets can still go out; then
+        /* First the connections, while their resets can still go out (the
+         * peers learn at once, rather than after their time-outs); then
+         * the flag (routing refuses all but this machine: net.c, route),
          * the gate, the addresses, the radio. */
         size_t reset = reset_remote_connections();
+        __atomic_store_n(&off, true, __ATOMIC_RELEASE);
         netdev_set_offline(true);
         release_dhcp_addresses();
         int wifi = wifi_hold_off(true);
-        uint64_t lf = spin_lock_irqsave(&lock);
-        off_since_ms = now | 1;
-        spin_unlock_irqrestore(&lock, lf);
+        uint64_t flags = spin_lock_irqsave(&lock);
+        off_since_ms = timer_uptime_ms() | 1;
+        spin_unlock_irqrestore(&lock, flags);
         klog_info("the network is off (asked by %s): %lu connection(s) reset, every adapter "
-                  "down%s; loopback still works", p != NULL ? p->name : "the kernel",
-                  (unsigned long)reset, wifi == 0 ? ", Wi-Fi's radio off" : "");
+                  "down%s; loopback still works", who, (unsigned long)reset,
+                  wifi == 0 ? ", Wi-Fi's radio off" : "");
     } else {
         netdev_set_offline(false);
+        __atomic_store_n(&off, false, __ATOMIC_RELEASE);
         int wifi = wifi_hold_off(false);
-        uint64_t lf = spin_lock_irqsave(&lock);
+        uint64_t flags = spin_lock_irqsave(&lock);
         off_since_ms = 0;
-        spin_unlock_irqrestore(&lock, lf);
-        klog_info("the network is on again (asked by %s)%s", p != NULL ? p->name : "the kernel",
+        spin_unlock_irqrestore(&lock, flags);
+        klog_info("the network is on again (asked by %s)%s", who,
                   wifi == 0 ? "; Wi-Fi as its switch says" : "");
     }
     /* netk hears every adapter again: no link while off, and a link (so
      * DHCP) when on (net/service.c). */
     netdev_changed();
+    mutex_unlock(&switch_mutex);
     return 0;
 }
 
@@ -258,7 +265,8 @@ static bool may_see_ssid(void)
     return c.uid == UID_ROOT || c.uid == account_session_uid();
 }
 
-static void build_report(struct net_report *r)
+/* 0, or -ENOMEM (a part could not be read: no half record). */
+static int build_report(struct net_report *r)
 {
     memset(r, 0, sizeof *r);
     r->version = NET_REPORT_VERSION;
@@ -271,8 +279,16 @@ static void build_report(struct net_report *r)
     if (status.flags & NET_STATUS_WIFI_PRESENT)
         r->flags |= NET_REPORT_WIFI_PRESENT;
     struct net_adapter_info *info = kmalloc(sizeof *info);
+    struct net_wifi_status *wifi = kmalloc(sizeof *wifi);
+    struct net_fw_status *fw = kmalloc(sizeof *fw);
+    if (info == NULL || wifi == NULL || fw == NULL) {
+        kfree(info);
+        kfree(wifi);
+        kfree(fw);
+        return -ENOMEM;
+    }
     size_t n = netdev_count();
-    for (size_t i = 0; info != NULL && i < n && i < NET_ADAPTERS_MAX; i++) {
+    for (size_t i = 0; i < n && i < NET_ADAPTERS_MAX; i++) {
         if (!net_get_adapter(i, info))
             break;
         struct net_report_adapter *a = &r->adapters[r->adapter_count++];
@@ -295,34 +311,28 @@ static void build_report(struct net_report *r)
     memcpy(r->dns_servers, dns.servers, sizeof r->dns_servers);
     memcpy(r->domain, dns.domain, sizeof r->domain);
     r->domain[sizeof r->domain - 1] = '\0';
-    struct net_wifi_status *wifi = kmalloc(sizeof *wifi);
-    if (wifi != NULL) {
-        wifi_get_status(wifi);
-        r->wifi_state = wifi->state;
-        r->wifi_signal_dbm = wifi->signal_dbm;
-        r->wifi_quality = wifi->quality;
-        r->wifi_channel = wifi->channel;
-        if (may_see_ssid()) {
-            size_t len = wifi->ssid_len <= NET_WIFI_SSID_MAX ? wifi->ssid_len : NET_WIFI_SSID_MAX;
-            r->wifi_ssid_len = (uint32_t)len;
-            memcpy(r->wifi_ssid, wifi->ssid, len);
-            r->wifi_ssid[len] = '\0';
-        } else if (wifi->ssid_len != 0) {
-            r->flags |= NET_REPORT_SSID_HIDDEN;
-        }
-        kfree(wifi);
+    wifi_get_status(wifi);
+    r->wifi_state = wifi->state;
+    r->wifi_signal_dbm = wifi->signal_dbm;
+    r->wifi_quality = wifi->quality;
+    r->wifi_channel = wifi->channel;
+    if (may_see_ssid()) {
+        size_t len = wifi->ssid_len <= NET_WIFI_SSID_MAX ? wifi->ssid_len : NET_WIFI_SSID_MAX;
+        r->wifi_ssid_len = (uint32_t)len;
+        memcpy(r->wifi_ssid, wifi->ssid, len);
+        r->wifi_ssid[len] = '\0';
+    } else if (wifi->ssid_len != 0) {
+        r->flags |= NET_REPORT_SSID_HIDDEN;
     }
-    struct net_fw_status *fw = kmalloc(sizeof *fw);
-    if (fw != NULL) {
-        firewall_get_status(fw);
-        if (fw->flags & NET_FW_ENABLED)
-            r->flags |= NET_REPORT_FIREWALL_ON;
-        r->firewall_rules = fw->rules;
-        r->firewall_dropped_tcp = fw->dropped_tcp;
-        r->firewall_dropped_udp = fw->dropped_udp;
-        r->firewall_dropped_icmp = fw->dropped_icmp;
-        kfree(fw);
-    }
+    kfree(wifi);
+    firewall_get_status(fw);
+    if (fw->flags & NET_FW_ENABLED)
+        r->flags |= NET_REPORT_FIREWALL_ON;
+    r->firewall_rules = fw->rules;
+    r->firewall_dropped_tcp = fw->dropped_tcp;
+    r->firewall_dropped_udp = fw->dropped_udp;
+    r->firewall_dropped_icmp = fw->dropped_icmp;
+    kfree(fw);
     uint64_t flags = spin_lock_irqsave(&lock);
     r->sockets_refused = refused_total;
     r->apps_undeclared = undeclared_total;
@@ -331,6 +341,7 @@ static void build_report(struct net_report *r)
     if (netaccess_is_off())
         r->flags |= NET_REPORT_OFF;
     r->uptime_ms = timer_uptime_ms();
+    return 0;
 }
 
 /* ----------------------------------------------------------- the calls -- */
@@ -347,9 +358,10 @@ int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2)
         struct net_report *r = kmalloc(sizeof *r);
         if (r == NULL)
             return -ENOMEM;
-        build_report(r);
+        int64_t result = build_report(r);
         r->size = (uint32_t)size;
-        int64_t result = copy_to_user((void *)a1, r, size) < 0 ? -EFAULT : 0;
+        if (result == 0 && copy_to_user((void *)a1, r, size) < 0)
+            result = -EFAULT;
         kfree(r);
         return result;
     }
