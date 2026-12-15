@@ -108,6 +108,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "drivers/power/power_activity.h"
 
 #define AUDIO_DEFAULT_VOLUME  60
 #define IDLE_STOP_MS          250       /* stop the device after this much silence */
@@ -1270,6 +1271,8 @@ static int audio_thread(void *argument)
         }
         bool running = audio.running;
         mutex_unlock(&audio.lock);
+        if (running)
+            power_activity(HWINFO_ACT_AUDIO_PERIODS, 1);    /* the power kit */
 
         uint64_t deadline = start_ns + (running ? AUDIO_PERIOD_MS : IDLE_WAKE_MS) * 1000000ull;
         uint64_t flags = spin_lock_irqsave(&wake_lock);

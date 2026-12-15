@@ -30,6 +30,7 @@
 #include "drivers/acpi/thermal.h"
 #include "proc/syscall_audio.h"
 #include "abi/syscall.h"
+#include "drivers/power/power_meter.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -48,6 +49,10 @@ static size_t answer_size(uint64_t op)
     case HWINFO_POWER:      return sizeof(struct hwinfo_power);
     case HWINFO_THERMAL:    return sizeof(struct hwinfo_thermal);
     case HWINFO_FIRMWARE:   return sizeof(struct hwinfo_firmware);
+    case HWINFO_ENERGY:     return sizeof(struct hwinfo_energy);
+    case HWINFO_DEVICE_POWER: return sizeof(struct hwinfo_device_power);
+    case HWINFO_WAKEUPS:    return sizeof(struct hwinfo_wakeups);
+    case HWINFO_APP_ENERGY: return sizeof(struct hwinfo_app_energy);
     }
     return 0;
 }
@@ -186,6 +191,13 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
      * abi/hwinfo.h says why nothing in them is root's. */
     case HWINFO_THERMAL:    thermal_read(answer); break;
     case HWINFO_FIRMWARE:   thermal_firmware_read(answer); break;
+    /* The power kit (drivers/power/power_meter.h): whole-system figures
+     * for anyone (energies coarse unless root); per-thread and
+     * per-program ones only of the caller's account unless root. */
+    case HWINFO_ENERGY:       power_meter_read(answer, root); break;
+    case HWINFO_DEVICE_POWER: power_devices_read(answer); break;
+    case HWINFO_WAKEUPS:      power_wakeups_read(answer, cred_current().uid, root); break;
+    case HWINFO_APP_ENERGY:   power_app_energy_read(answer, cred_current().uid, root); break;
     }
     if (rc < 0)
         return rc;

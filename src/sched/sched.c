@@ -627,6 +627,11 @@ static void make_ready_where(struct thread *t, int wait_result, bool sync)
     }
     t->waiting_on = NULL;
     t->wait_result = wait_result;
+    /* The power kit's wake-up counts (thread.h): the wait lock is held,
+     * readers load them without it. */
+    __atomic_store_n(&t->wakeups, t->wakeups + 1, __ATOMIC_RELAXED);
+    if (wait_result == -ETIMEDOUT)
+        __atomic_store_n(&t->timer_wakeups, t->timer_wakeups + 1, __ATOMIC_RELAXED);
     enqueue_on(t, sync ? cpu_for_sync(t) : cpu_for_woken(t));
 }
 

@@ -66,6 +66,7 @@
 #include "boot/boot_info.h"
 #include "lib/string.h"
 #include "abi/hwinfo.h"
+#include "drivers/power/power_activity.h"
 
 /* ------------------------------------------------------- registers -- */
 
@@ -460,6 +461,7 @@ static void handle_event(struct xhci *x, const struct trb *ev)
             uint32_t left = ev->status & 0xFFFFFF;
             uint32_t got = left <= e->max_packet ? e->max_packet - left : 0;
             hid_decode(&e->layout, &e->state, e->buffer, got);
+            power_activity_io(HWINFO_ACT_USB_TRANSFERS, HWINFO_ACT_USB_BYTES, got);
             queue_report(x, d, e);
         } else {
             klog_warn("USB: device on port %u: reports stopped (error %u)", d->port, code);
@@ -866,8 +868,10 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
         while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 2))
             ;
     }
-    if (code == CC_SUCCESS || code == CC_SHORT)
+    if (code == CC_SUCCESS || code == CC_SHORT) {
+        power_activity_io(HWINFO_ACT_USB_TRANSFERS, HWINFO_ACT_USB_BYTES, *actual);
         return CC_SUCCESS;
+    }
     recover_endpoint(x, d, e->dci, &e->ring);
     if (code == CC_STALL)
         control(x, d, 0x02, 1, 0, e->address, 0);   /* CLEAR_FEATURE(ENDPOINT_HALT) */

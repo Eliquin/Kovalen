@@ -117,6 +117,7 @@
 #include "boot/boot_stage.h"
 #include "drivers/sensors/sensors.h"
 #include "drivers/nvme.h"
+#include "drivers/power/power_meter.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -889,6 +890,9 @@ static int watchdog_main(void *argument)
     for (;;) {
         thread_sleep_ms(limits.period_ms);
         watchdog_check_now();
+        /* The power kit's meters and per-program estimate ride on this
+         * once-a-second wake-up instead of one of their own. */
+        power_meter_poll(true);
     }
     return 0;
 }

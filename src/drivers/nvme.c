@@ -56,6 +56,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "drivers/power/power_activity.h"
 
 /* Controller registers. */
 #define REG_CAP     0x00
@@ -416,6 +417,7 @@ static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
                   write ? "write" : "read", block, status);
         return -EIO;
     }
+    power_activity_io(HWINFO_ACT_NVME_COMMANDS, HWINFO_ACT_NVME_BYTES, (uint64_t)count << n->block_shift);
     return 0;
 }
 

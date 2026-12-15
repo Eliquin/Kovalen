@@ -56,6 +56,7 @@
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
+#include "drivers/power/power_activity.h"
 
 /* ---- global HBA registers ---- */
 #define HBA_CAP        0x00
@@ -447,6 +448,8 @@ static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
         }
         if (err == 0 && !write)
             memcpy((uint8_t *)read_buffer + done * SECTOR_SIZE, p->dma, bytes);
+        if (err == 0)
+            power_activity_io(HWINFO_ACT_AHCI_COMMANDS, HWINFO_ACT_AHCI_BYTES, bytes);
         done += chunk;
     }
     mutex_unlock(&p->lock);

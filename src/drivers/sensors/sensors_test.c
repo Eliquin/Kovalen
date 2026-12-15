@@ -45,6 +45,8 @@ KTEST(sensors_plan_reads_everything_on_a_comet_lake_laptop)
     KCHECK(p & HWINFO_MSR_PKG_ENERGY);
     KCHECK(p & HWINFO_MSR_PKG_POWER_LIMIT);
     KCHECK(p & HWINFO_MSR_PERF_LIMITS);
+    KCHECK(p & HWINFO_MSR_PSYS_ENERGY);           /* the power kit's two */
+    KCHECK(p & HWINFO_MSR_PKG_CST_CONFIG);
 }
 
 KTEST(sensors_plan_follows_cpuid_not_the_model_alone)
@@ -74,6 +76,8 @@ KTEST(sensors_plan_skips_model_registers_in_a_virtual_machine)
     KCHECK(!(p & HWINFO_MSR_RAPL_UNIT));
     KCHECK(!(p & HWINFO_MSR_PKG_ENERGY));
     KCHECK(!(p & HWINFO_MSR_PERF_LIMITS));
+    KCHECK(!(p & HWINFO_MSR_PSYS_ENERGY));
+    KCHECK(!(p & HWINFO_MSR_PKG_CST_CONFIG));
 }
 
 KTEST(sensors_plan_reads_nothing_on_amd_or_unknown_models)
@@ -94,6 +98,8 @@ KTEST(sensors_plan_reads_nothing_on_amd_or_unknown_models)
     KCHECK(cpu_sensors_plan(&id) & HWINFO_MSR_PERF_LIMITS);
     id.model = 0x3C;                    /* Haswell: no perf limit reasons */
     KCHECK(!(cpu_sensors_plan(&id) & HWINFO_MSR_PERF_LIMITS));
+    KCHECK(!(cpu_sensors_plan(&id) & HWINFO_MSR_PSYS_ENERGY));     /* Skylake on */
+    KCHECK(cpu_sensors_plan(&id) & HWINFO_MSR_PKG_CST_CONFIG);     /* every listed model */
 }
 
 /* The labels inside msr_safe.asm. */
