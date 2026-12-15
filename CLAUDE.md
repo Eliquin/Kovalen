@@ -161,9 +161,12 @@ In short:
 - No `rm -rf` (use `find ... -delete`). Don't grep the whole tree (narrow
   the paths). No foreground `sleep`.
 - **Never write to NVMe media.** Never weaken the `nvme=rw` / `usbdisk=rw`
-  gates. NTFS stays read-only.
-- MSR writes only to 0x770, 0x774 and 0x1B0. Service names end in `k`. No
-  Linux ABI in the kernel.
+  / `sata=rw` gates (SATA gated in G6). NTFS stays read-only.
+- Power and platform MSR writes only to 0x770, 0x774 and 0x1B0. The
+  architectural timer and interrupt-controller MSRs the kernel already
+  writes (TSC deadline 0x6E0, x2APIC 0x800-0x8FF) are allowed (owner, 15
+  December 2026); no others (no performance counters). Service names end
+  in `k`. No Linux ABI in the kernel.
 - If a permission check refuses something, ask the owner. Don't route
   around it.
 

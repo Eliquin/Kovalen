@@ -1857,6 +1857,33 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   the secure screen was never collected after it ended (a zombie per
   Ctrl+Alt+Del or lock screen); fixed. New debt: K382-K387.
 - [ ] G6 `src/drivers` - PCI, IOMMU, storage, USB, input, audio, ACPI glue, sensors, display
+  G6 plan (our own review, three readers; agreed with the owner, 15
+  December 2026). Owner's decisions: SATA disks get a `sata=rw` gate like
+  NVMe and USB; a failing IOMMU stops DMA (fails closed) instead of
+  turning translation off; the MSR rule is worded as power/platform MSRs
+  (0x770, 0x774, 0x1B0) with the architectural TSC-deadline (0x6E0) and
+  x2APIC (0x800-0x8FF) writes the kernel already does allowed, no
+  performance counters; the discrete GPU's power-off comes behind
+  `dgpu=off`, off by default until checked on the Legion. Work: a
+  `drivers` benchmark suite first; storage and USB (P1: a failed USB
+  flush reported as done; a late USB transfer into a reused buffer;
+  NVMe fixed timeouts, CSTS checks and controller reset; xHCI HCE/HSE
+  detection, command abort and reset; HID error recovery; descriptor
+  sense; AHCI names and standby at power-off; fuzzers for NVMe/AHCI
+  identify); IOMMU and PCI (fault quarantine, fail closed, MSI x2APIC
+  check, double map); Wi-Fi, NICs, audio, input (iwl command index and RX
+  ownership, HDA stall recovery, NIC reset on SYSERR/TX hang, RX copied
+  out of DMA memory, poll budget, mouse reset detection, screen scroll;
+  fuzzers for iwl firmware/RX, mouse, scancodes, the screen's parser;
+  Wi-Fi interrupts); ACPI and power (EC circuit breaker, RTC deadline,
+  AML kept off OS RAM, _CRT shutdown, battery UB, GPE re-enable, wakeup
+  cuts, NVMe APST, `dgpu=off`, K371 with an HPET NMI and a read-only TCO
+  probe); and a power kit (the owner's request): measured energy (battery,
+  RAPL, PSYS), idle residency, wakeups per source, device power states
+  and activity, per-app energy estimates, a power page in System
+  Monitor that says what is measured, estimated, activity only or
+  unavailable, and a recorded power report to compare runs. Later,
+  measured: NVMe queue depth > 1 without the bounce copy (model load).
 - [ ] G7 `src/net` - the stack, TCP, Wi-Fi, the firewall
 - [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
