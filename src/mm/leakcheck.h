@@ -3,8 +3,9 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Eight things used to
- * make it wobble even when nothing leaked (debt K11; 6 and 7: K222; 8: K355):
+ * only works if "every page back" is a stable number. Nine things used to
+ * make it wobble even when nothing leaked (debt K11; 6 and 7: K222; 8: K355;
+ * 9: K375):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
  *      descriptor are freed by the next thread on its CPU; a terminal's
@@ -69,6 +70,24 @@
  *      flush, which may come at any moment. Each snapshot runs that
  *      flush first.
  *
+ *   9. The block cache (block/block.h): every disk block read or written
+ *      stays cached, one heap block and one page each, until the cache
+ *      (bounded: max_blocks, twice that at most) reuses it. The kernel's
+ *      own disk work goes on during any test: the log keeper
+ *      (fs/logkeep.h) writes the kernel log to the system disk every
+ *      2 s, the disk flusher syncs every 5 s, and a FAT volume's sync
+ *      reads its FSInfo sector. So a test whose programs merely LOG
+ *      something (a crash report: crashme, ipcchild) can end with one
+ *      more block cached than it began with, for good - K375, found with
+ *      the heap's allocation record (kheap_track.h): +1 to 3 blocks from
+ *      flusher_main -> vfs_sync_all -> fat_sync -> block_read -> new_block.
+ *      The cache's block count is read with the other counts
+ *      (`disk_cache_blocks`); a test that does no disk work of its own
+ *      compares the counts apart from it (mem_heap_apart_from_disk_cache,
+ *      mem_pages_apart_from_disk_cache, mem_settle_like_apart_from_disk_cache).
+ *      The plain counts still include it: a test of the block layer
+ *      itself sees a cache block it failed to free.
+ *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a
  * process, a thread, a heap block or a user page table really lost still
@@ -91,7 +110,22 @@ struct mem_snapshot {
                                        records of cache_pages (above)         */
     uint64_t cache_pages;           /* pages of page caches in use (6.)      */
     uint64_t threads;               /* thread descriptors that exist         */
+    uint64_t disk_cache_blocks;     /* block cache blocks (9.): one heap
+                                       object and one page each, both
+                                       counted in the numbers above          */
 };
+
+/* The heap objects and comparable pages, the block cache left out (9.):
+ * for tests that do no disk work themselves. */
+static inline uint64_t mem_heap_apart_from_disk_cache(const struct mem_snapshot *s)
+{
+    return s->heap_allocations - s->disk_cache_blocks;
+}
+
+static inline uint64_t mem_pages_apart_from_disk_cache(const struct mem_snapshot *s)
+{
+    return s->comparable_pages + s->disk_cache_blocks;
+}
 
 /*
  * Wait until exactly `threads` thread descriptors exist (at most
@@ -115,6 +149,11 @@ bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out)
  */
 bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
                      struct mem_snapshot *out);
+
+/* mem_settle_like, but comparing the counts apart from the block cache
+ * (9.): mem_heap_apart_from_disk_cache, mem_pages_apart_from_disk_cache. */
+bool mem_settle_like_apart_from_disk_cache(const struct mem_snapshot *before,
+                                           uint64_t timeout_ms, struct mem_snapshot *out);
 
 /* The snapshot as it is now, after trimming the caches (no waiting): the
  * starting point, before the work. */

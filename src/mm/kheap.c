@@ -53,6 +53,11 @@
  *  - kheap_check_consistency() walks EVERYTHING: every slab, every free
  *    list, every poison byte, every large block against the registry.
  *
+ * ALLOCATION RECORD (kheap_track.h, PLAN.md K375)
+ * For leak tests: while switched on, kmalloc and kfree tell kheap_track.c
+ * about each block (with kmalloc's callers), so a test can name what was
+ * left over. Off, it is one predictable branch in each.
+ *
  * PER-CPU CACHES (PLAN.md K356)
  * With one lock for everything, four CPUs allocating 64-byte blocks got
  * fewer done than one (QEMU, 4 CPUs: 1.16 million a second from one
@@ -104,6 +109,7 @@
 #include <stdbool.h>
 #include "mm/kheap.h"
 #include "mm/kheap_internal.h"
+#include "mm/kheap_track.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
@@ -1034,7 +1040,7 @@ size_t kheap_drain_cpu_caches(void)
     return drained;
 }
 
-void *kmalloc(size_t size)
+static void *kmalloc_untracked(size_t size)
 {
     if (!initialized)
         panic("kmalloc(%zu): called before kheap_init() (boot order bug)", size);
@@ -1095,6 +1101,15 @@ void *kmalloc(size_t size)
     c->requested += (int64_t)size;
     spin_unlock_irqrestore(&c->lock, flags);
     return slot;
+}
+
+void *kmalloc(size_t size)
+{
+    void *p = kmalloc_untracked(size);
+    /* A leak test's allocation record (kheap_track.h): one branch when off. */
+    if (__builtin_expect(__atomic_load_n(&kheap_tracking, __ATOMIC_RELAXED), 0))
+        kheap_track_note_alloc(p, size, (uint64_t)__builtin_frame_address(0));
+    return p;
 }
 
 void *kzalloc(size_t size)
@@ -1166,6 +1181,9 @@ void kfree(void *ptr)
         return;
     if (!initialized)
         panic("kfree(%p): called before kheap_init() (boot order bug)", ptr);
+    /* Dropped from the record first, before the address can be reused. */
+    if (__builtin_expect(__atomic_load_n(&kheap_tracking, __ATOMIC_RELAXED), 0))
+        kheap_track_note_free(ptr);
 
     /* Large blocks live in the VMM's kernel area, slabs in the direct map. */
     if (!vmm_in_kernel_area((uintptr_t)ptr)) {
