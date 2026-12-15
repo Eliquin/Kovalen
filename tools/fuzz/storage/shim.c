@@ -268,6 +268,18 @@ int block_read_device(struct block_device *disk, uint64_t lba, size_t count, voi
     return block_read(disk, lba, count, buffer);
 }
 
+/* Past the cache: the shim has none, so the same as block_read / write
+ * (same checks, the same write hook: a torn write tears these too). */
+int block_read_direct(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    return block_read(dev, lba, count, buffer);
+}
+
+int block_write_direct(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
+{
+    return block_write(dev, lba, count, buffer);
+}
+
 int block_sync(struct block_device *dev)
 {
     if (fuzz_sync_hook != NULL)

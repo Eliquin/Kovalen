@@ -989,7 +989,13 @@ static int setup(const char *device, const char *root_password, bool allow_whole
             mutex_lock(&state_lock);
             volume = NULL;
             mutex_unlock(&state_lock);
-            crypt_close(v);
+            /* Writes its disk refused stay in the volume (crypt_close
+             * -EIO: block.h, WHEN WRITES FAIL); here they are a setup that
+             * is being undone, worth nothing - dropped, then closed, so
+             * no volume is left open with nobody holding it. */
+            if (crypt_close(v) == -EIO &&
+                block_discard_failed(crypt_device(v)) >= 0)
+                crypt_close(v);
         }
         if (on_fat) {
             char note[FILE_PATH_MAX];

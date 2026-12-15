@@ -41,6 +41,17 @@ static bool all_zero(const uint8_t *p, size_t n)
     return true;
 }
 
+/*
+ * Does entry `e` lie inside a disk of `disk_sectors`? ptable_read marks
+ * every entry that doesn't `bad`, but bootdisk_end is a pure function a
+ * test (or a caller with a table of its own) may hand anything: its sums
+ * must not wrap. By subtraction, as ptable.c checks.
+ */
+static bool inside(const struct pt_entry *e, uint64_t disk_sectors)
+{
+    return e->start < disk_sectors && e->sectors <= disk_sectors - e->start;
+}
+
 static bool is_esp(const struct ptable *t, const struct pt_entry *e)
 {
     char name[32];
@@ -72,7 +83,7 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
     /* The partition the kernel came from, and the EFI system partitions. */
     for (size_t i = 0; t != NULL && i < t->count; i++) {
         const struct pt_entry *e = &t->e[i];
-        if (e->bad || e->extended)
+        if (e->bad || e->extended || !inside(e, disk_sectors))
             continue;
         if ((m->partition_index != 0 && e->number == m->partition_index) || is_esp(t, e))
             if (e->start + e->sectors > end)
@@ -83,7 +94,8 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
         grew = false;
         for (size_t i = 0; i < t->count; i++) {
             const struct pt_entry *e = &t->e[i];
-            if (!e->bad && !e->extended && e->start < end && e->start + e->sectors > end) {
+            if (!e->bad && !e->extended && inside(e, disk_sectors) && e->start < end &&
+                e->start + e->sectors > end) {
                 end = e->start + e->sectors;
                 grew = true;
             }
@@ -305,7 +317,8 @@ int bootdisk_check_own_table(struct block_device *disk, const struct ptable *t,
         if (added != 1 || e == NULL || e->bad || t->count != now->count + 1)
             why = "the table would change more than one new partition";
         else if (e->start < disk->own_start || e->sectors == 0 ||
-                 e->start + e->sectors > disk->sectors - 1 - array)
+                 e->start >= disk->sectors - 1 - array ||
+                 e->sectors > disk->sectors - 1 - array - e->start)   /* (no sum to wrap) */
             why = "the new partition would not lie in the stick's own space";
     }
     ptable_free(now);

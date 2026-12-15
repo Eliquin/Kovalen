@@ -262,6 +262,24 @@ int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, vo
 int  block_read_uncached(struct block_device *dev, uint64_t lba, size_t count, void *buffer);
 
 /*
+ * Read or write `count` sectors of a disk or a partition PAST THE CACHE
+ * (block.c), and leave no clean cached copy of them behind - for data
+ * that is cached elsewhere already: an encrypted volume's data area
+ * (block/crypt.c), whose plain text the volume's own blocks hold (K378).
+ * Same contract as block_read / block_write: any range inside the device,
+ * the same write gates, the same errors, charged the same way. Coherent
+ * with the cache: a cached block of the range is never older than the
+ * disk afterwards, and a dirty one never goes out over newer data. Whole
+ * 4 KiB blocks of the disk go straight to the driver, up to 64 KiB per
+ * command; a range that isn't whole blocks goes through the cache. A
+ * write reaches the disk before this returns; block_sync of the disk
+ * then flushes the disk's own write cache. Thread context.
+ */
+int  block_read_direct(struct block_device *dev, uint64_t lba, size_t count, void *buffer);
+int  block_write_direct(struct block_device *dev, uint64_t lba, size_t count,
+                        const void *buffer);
+
+/*
  * For a task manager (SYS_DISK's DISK_IO): every WHOLE disk's traffic
  * counters, copied while the device list is locked - so a disk that is
  * unplugged meanwhile is either fully in the copy or not at all, never a
