@@ -41,6 +41,7 @@
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "security/security.h"
 
 #define DESKTOP_PROGRAM "desktop"
@@ -169,7 +170,13 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
                     (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
                     (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0) |
-                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0);
+                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
+                    (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
+        uint32_t locked = account_store_locked();
+        if (locked & ACCOUNT_ENTRY_STORE_DAMAGED)
+            out.flags |= LOGIN_FLAG_ACCOUNTS_DAMAGED;
+        if (locked & ACCOUNT_ENTRY_STORE_UNREADABLE)
+            out.flags |= LOGIN_FLAG_ACCOUNTS_UNREADABLE;
         out.accounts = (uint32_t)account_people_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
@@ -274,7 +281,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
             err = 0;                    /* the owner must never be locked out */
         struct account_entry a;
         if (err == 0 && account_by_name(user, &a))
-            who = (struct cred){ a.uid, a.gid };
+            who = (struct cred){ a.uid, a.gid, 0 };
         else if (err == 0)
             err = -ENOENT;
     } else {
@@ -415,6 +422,77 @@ static void console_logged_in(const char *name, struct cred who)
     spin_unlock_irqrestore(&state_lock, flags);
 }
 
+/*
+ * FAIL CLOSED (G8; proc/accounts.h): the accounts file is damaged or
+ * can't be read, so nobody can log in. Said before every "login:".
+ */
+static void say_accounts_locked(uint32_t locked)
+{
+    shell_color(SHELL_RED);
+    kprintf("THE ACCOUNTS FILE %s: nobody can log in, root neither.\n",
+            locked & ACCOUNT_ENTRY_STORE_DAMAGED ? "IS DAMAGED (kept aside, not written over)"
+                                                 : "CAN'T BE READ");
+    shell_color(SHELL_GRAY);
+    if (vault_present())
+        kprintf("Log in as root with the encrypted homes' recovery key as the password: it\n"
+                "becomes root's password, and the accounts are written again.\n");
+    else if (session_rescue_active())
+        kprintf("This computer has no encrypted homes: here, at the rescue console, root may\n"
+                "be given a new password - log in as root and leave the password empty.\n");
+    else
+        kprintf("Start the boot menu's entry \"Kovalen (rescue console)\" to give root a new\n"
+                "password (or log in as root with the recovery key, if the homes are\n"
+                "encrypted).\n");
+}
+
+/*
+ * The rescue console's recovery (G8): root, an empty password, a locked
+ * accounts file, NO encrypted homes. Whoever sits here could take the
+ * disk out and delete the file on another computer (README.md, "If you
+ * lock yourself out"), so this gives nobody more than they have; with
+ * encrypted homes the accounts are inside the volume and only the
+ * recovery key gets root back. A new password twice, then RECOVER.
+ */
+static bool rescue_recovery(struct cred *who)
+{
+    if (!session_rescue_active() || vault_present() || account_store_locked() == 0)
+        return false;
+    char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
+            "built-in one). The people whose lines in the damaged file are whole get their\n"
+            "accounts back; a new accounts file is written.\n", LOGIN_NEW_PASSWORD_MIN);
+    for (int tries = 0; tries < 5; tries++) {
+        kprintf("New password for root: ");
+        shell_read_secret(fresh, sizeof fresh);
+        kprintf("The same again: ");
+        shell_read_secret(again, sizeof again);
+        bool same = strcmp(fresh, again) == 0;
+        secure_zero(again, sizeof again);
+        if (!same) {
+            kprintf("The two don't match.\n");
+        } else if (!account_new_password_acceptable(fresh)) {
+            kprintf("Not that one: at least %d characters, no control characters, and not "
+                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+        } else {
+            int err = account_recover_root(fresh, ACCOUNT_REQ_BY_RESCUE);
+            int checked = err == 0 ? account_check_password("root", fresh, who) : err;
+            secure_zero(fresh, sizeof fresh);
+            security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                           "rescue console: the accounts were recovered (%s)",
+                           checked == 0 ? "root has a new password" : error_name(checked));
+            if (checked == 0) {
+                kprintf("Recovered: root has the new password. The damaged file is in the "
+                        "store\nas accounts.damaged-N.\n");
+                return true;
+            }
+            kprintf("The recovery failed: %s\n", error_name(checked));
+            return false;
+        }
+        secure_zero(fresh, sizeof fresh);
+    }
+    return false;
+}
+
 /* "login:" until someone gets in (true) - or, in the rescue console,
  * until it turns out the account service isn't running (false: the
  * rescue decides what then). */
@@ -422,7 +500,10 @@ static bool login_console(void)
 {
     char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n");
-    if (vault_present() && !vault_is_open())
+    uint32_t locked = account_store_locked();
+    if (locked != 0)
+        say_accounts_locked(locked);
+    else if (vault_present() && !vault_is_open())
         kprintf("(the homes are encrypted: the first login opens them; if every password "
                 "is forgotten, log in as root with the recovery key)\n");
     else if (account_must_change_password("root"))
@@ -440,7 +521,12 @@ static bool login_console(void)
         kprintf("Password: ");
         shell_read_secret(secret, sizeof secret);
         struct cred who;
-        int err = account_check_password(name, secret, &who);
+        int err;
+        if (secret[0] == '\0' && strcmp(name, "root") == 0 && session_rescue_active() &&
+            !vault_present() && account_store_locked() != 0)
+            err = rescue_recovery(&who) ? 0 : -EACCES;
+        else
+            err = account_check_password(name, secret, &who);
         if (err == -EAGAIN) {
             /* Someone else tried this name meanwhile: wait, then once more. */
             console_wait(name);
@@ -464,7 +550,9 @@ static bool login_console(void)
             kprintf("It is started again by itself; try again in a moment.\n\n");
             continue;
         }
-        if (err == -EAGAIN)
+        if (account_store_locked() != 0 && err != -EAGAIN)
+            say_accounts_locked(account_store_locked());
+        else if (err == -EAGAIN)
             kprintf("Too many wrong passwords; wait and try again.\n\n");
         else if (err == -ENOKEY)
             kprintf("Your account has no key to the encrypted homes yet. Ask root to set "
@@ -485,17 +573,21 @@ static bool stays(struct process *p)
     return process_unstoppable(p) || process_is_service(p) || p->session_manager;
 }
 
-/* Stop every program of the person's, and wait for them to be gone. */
-static void end_all_programs(void)
+/* Stop every program of the person's, and wait for them to be gone. True
+ * when they are; false when some still run after END_WAIT_MS (or the
+ * list could not even be read): `left` says how many (0 if unknown). */
+static bool end_all_programs(size_t *left)
 {
+    *left = 0;
     struct process_entry *list = kmalloc(sizeof *list * 64);
     if (list == NULL)
-        return;
+        return false;
     uint64_t start = timer_uptime_ms();
+    size_t running;
     for (;;) {
         /* Page by pid: a person with more than 64 programs mustn't keep
          * the rest past the logout (audit 2). */
-        size_t running = 0;
+        running = 0;
         int64_t after = 0;
         for (;;) {
             size_t count = process_list(list, 64, after);
@@ -520,25 +612,25 @@ static void end_all_programs(void)
         thread_sleep_ms(20);
     }
     kfree(list);
+    *left = running;
+    return running == 0;
 }
 
-/* Empty /tmp: the next person mustn't find this one's files. */
-static void empty_tmp(void)
+/* Empty /tmp: the next person mustn't find this one's files. In batches,
+ * never following a link (fs/tree.h); /tmp itself stays. Only once every
+ * program of the session is gone: one still running could keep adding
+ * files, or hold one open, and the next person would find the rest. */
+static void empty_tmp(bool programs_gone, size_t left)
 {
-    struct vfs_file *dir;
-    struct file_entry entry;
-    char path[FILE_PATH_MAX];
-    for (int i = 0; i < 4096; i++) {
-        if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
-            return;
-        int r = vfs_readdir(dir, &entry);
-        vfs_close(dir);
-        if (r <= 0)
-            return;
-        ksnprintf(path, sizeof path, "/tmp/%s", entry.name);
-        if (homes_delete_tree(path) < 0)
-            return;                     /* (in use: leave the rest) */
+    if (!programs_gone) {
+        klog_warn("Session: /tmp was not emptied: %lu of the session's programs still run "
+                  "after the logout (they did not end when told to)", (uint64_t)left);
+        return;
     }
+    struct tree_delete how = { TREE_DEPTH_MAX, NULL, NULL, true };
+    int err = tree_delete("/tmp", &how);
+    if (err < 0)
+        klog_warn("Session: /tmp was not emptied completely (%s)", error_name(err));
 }
 
 /* The end of a session, from the console thread or a SYS_SESSION call:
@@ -547,10 +639,11 @@ static void logout(void)
 {
     char name[ACCOUNT_NAME_MAX];
     bool someone = session_user(name, sizeof name, NULL);
-    end_all_programs();
+    size_t left;
+    bool gone = end_all_programs(&left);
     jobs_release_all();
     clipboard_clear(0);
-    empty_tmp();
+    empty_tmp(gone, left);
     if (someone)
         homes_session_end();
     account_session_set(UID_ROOT);
@@ -733,10 +826,12 @@ static void rescue_without_accounts(void)
  * as the computer runs. Whoever's session there was ends first. */
 __attribute__((noreturn)) static void rescue_forever(void)
 {
+    size_t left;
     if (session_user(NULL, 0, NULL))
         logout();
-    else
-        end_all_programs();
+    else if (!end_all_programs(&left))
+        klog_warn("Session: %lu program(s) did not end for the rescue console",
+                  (uint64_t)left);
     for (;;) {
         rescue_banner();
         if (!rescue_accounts_ready() || !login_console())

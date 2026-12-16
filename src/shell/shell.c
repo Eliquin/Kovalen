@@ -592,6 +592,9 @@ static const struct command commands[] = {
     { "security", cmd_security, CAT_SYSTEM,   0,
       "what may run, and the service: 'security', 'security check PATH'",
       "; 'security allow|disallow PATH', 'security log'" },
+    { "agents",   cmd_agents,   CAT_SYSTEM,   0,
+      "see, limit, pause and stop agents: 'agents', 'agents grant NAME read PATH'",
+      "; 'agents make|start|pause|resume|stop|remove|records NAME', 'agents report'" },
     { "boot",     cmd_boot,     CAT_SYSTEM,   0,
       "Secure Boot, the boot check and policy, the boot options and steps' times", NULL },
     { "bootcheck",cmd_bootcheck,CAT_SYSTEM,   0,
@@ -652,7 +655,8 @@ static const struct command commands[] = {
       "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'", NULL },
     { "firewall", cmd_firewall, CAT_NETWORK,  0,
       "the firewall's rules and what it dropped: 'firewall', 'firewall drops'",
-      "; 'firewall allow tcp 80', 'firewall on|off', 'firewall ping on|off'" },
+      "; 'firewall allow tcp 80', 'firewall block both with ADDRESS', "
+      "'firewall explain tcp ADDRESS:PORT', 'firewall network home', 'firewall on|off'" },
     /* CAT_DEVICES */
     { "hw",       cmd_hw,       CAT_DEVICES,  0,
       "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw disks' (health), "

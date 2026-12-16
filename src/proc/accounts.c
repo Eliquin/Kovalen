@@ -54,6 +54,8 @@
 
 #define REQUEST_SLOTS   16
 #define STOP_WAIT_MS    2000
+/* Root's flags while the accounts file is damaged or can't be read. */
+#define STORE_LOCKED    (ACCOUNT_ENTRY_STORE_DAMAGED | ACCOUNT_ENTRY_STORE_UNREADABLE)
 
 /* ---------------------------------------------------------- directory -- */
 
@@ -525,6 +527,68 @@ static int64_t ask_simple(uint32_t kind, const char *name, const char *secret,
 
 /* ------------------------------------------------- the functions -- */
 
+uint32_t account_store_locked(void)
+{
+    struct account_svc_entry e;
+    return directory_get("root", &e) ? e.flags & STORE_LOCKED : 0;
+}
+
+int account_recover_root(const char *password, uint32_t how)
+{
+    if (how != ACCOUNT_REQ_BY_RECOVERY_KEY && how != ACCOUNT_REQ_BY_RESCUE)
+        return -EINVAL;
+    if (!account_new_password_acceptable(password))
+        return -EINVAL;
+    int err;
+    struct account_svc_request *r = new_request(ACCOUNT_REQ_RECOVER, "root", password, NULL,
+                                                &err);
+    if (r == NULL)
+        return err;
+    r->flags = how;
+    struct account_svc_answer a;
+    int64_t result = ask(r, &a);
+    if (result == 0) {
+        /* Root's key slot to the encrypted homes follows, as after any
+         * new password of root's. */
+        vault_password_changed("root", password);
+        klog_warn("Accounts: recovered (%s): root has a new password; the damaged accounts "
+                  "file stays kept aside", how == ACCOUNT_REQ_BY_RESCUE
+                                            ? "at the rescue console" : "with the recovery key");
+    }
+    return (int)result;
+}
+
+int account_root_recovery_key_used(const char *key)
+{
+    if (account_store_locked() != 0)
+        return account_recover_root(key, ACCOUNT_REQ_BY_RECOVERY_KEY);
+    return account_set_password("root", key);
+}
+
+/*
+ * The accounts are locked (the file damaged or unreadable; G8) and root's
+ * "password" was refused: is it the encrypted homes' recovery key? Then
+ * that is root's way back - as when the key opens a locked volume
+ * (vault_before_password_check, which also ends in a recovery). 0 once
+ * recovered; else the refusal to give.
+ */
+static int recover_with_key(const char *password)
+{
+    if (!vault_is_open())
+        return -EACCES;                 /* (a locked volume was tried first) */
+    int key = vault_recovery_key_check(password);
+    if (key < 0)
+        return key == -EAGAIN ? -EAGAIN : -EACCES;
+    int err = account_recover_root(password, ACCOUNT_REQ_BY_RECOVERY_KEY);
+    security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                   "the accounts file is damaged: recovered with the recovery key%s",
+                   err == 0 ? "; root's password is now that key" : " - failed");
+    if (err < 0)
+        klog_fail("Accounts: the recovery key was right, but the recovery failed (%s)",
+                  error_name(err));
+    return err < 0 ? -EACCES : 0;
+}
+
 int account_check_password(const char *name, const char *password, struct cred *out)
 {
     /* Encrypted homes not open yet: this password opens them first (the
@@ -547,6 +611,13 @@ int account_check_password(const char *name, const char *password, struct cred *
         return locked == -EAGAIN ? -EAGAIN : -EACCES;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_CHECK, name, password, NULL, &a);
+    if (result == -EACCES && account_store_locked() != 0 && strcmp(name, "root") == 0) {
+        /* Locked (G8): only the recovery key gets root back. */
+        int recovered = recover_with_key(password);
+        if (recovered < 0)
+            return recovered;
+        result = ask_simple(ACCOUNT_REQ_CHECK, name, password, NULL, &a);
+    }
     if (result == -ENAMETOOLONG || result == -EINVAL)
         return -EACCES;                 /* no account has that name or password */
     if (result < 0)
@@ -565,14 +636,14 @@ int account_check_password(const char *name, const char *password, struct cred *
         return -EACCES;
     }
     if (out != NULL)
-        *out = (struct cred){ e.uid, e.gid };
+        *out = (struct cred){ e.uid, e.gid, 0 };
     vault_password_known(name, password);   /* its key slot, the first time */
     return 0;
 }
 
 uint64_t account_wait_ms(const char *name)
 {
-    uint64_t locked = vault_wait_ms();
+    uint64_t locked = vault_wait_ms(name);
     struct account_svc_answer a;
     if (ask_simple(ACCOUNT_REQ_WAIT_MS, name, NULL, NULL, &a) < 0)
         return locked;
@@ -629,6 +700,13 @@ int account_delete(const char *name)
         return -EPERM;
     if (strcmp(name, "root") == 0)
         return -EPERM;
+    /* The accounts file is inside the encrypted homes: while they are
+     * locked, accountk has them in memory only, so a delete now would
+     * not reach the file - the account would be back at the next login,
+     * with its key slot (which only an open volume can remove). Refused
+     * instead (G8): open the homes (log in), then delete. */
+    if (vault_scan() && !vault_is_open())
+        return -EBUSY;
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_DELETE, name, NULL, NULL, &a);
     if (result == 0)
@@ -856,16 +934,22 @@ static bool publish_check(const struct account_svc_entry *list, size_t count)
         const struct account_svc_entry *e = &list[i];
         if (memchr(e->name, '\0', sizeof e->name) == NULL || e->reserved != 0 ||
             (e->flags & ~(ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE |
-                          ACCOUNT_ENTRY_SERVICE)) != 0)
+                          ACCOUNT_ENTRY_SERVICE | STORE_LOCKED)) != 0)
             return false;
         bool root = strcmp(e->name, "root") == 0;
         if (root) {
             if (e->uid != UID_ROOT || e->gid != GID_ROOT || (e->flags & ACCOUNT_ENTRY_SERVICE))
                 return false;
+            /* Locked (G8): one reason, and no password to be changed. */
+            if ((e->flags & STORE_LOCKED) == STORE_LOCKED ||
+                ((e->flags & STORE_LOCKED) &&
+                 (e->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE))))
+                return false;
             have_root = true;
         } else {
             if (!account_name_valid(e->name) || e->gid != e->uid ||
-                (e->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE)))
+                (e->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE |
+                             STORE_LOCKED)))
                 return false;
             bool svc = (e->flags & ACCOUNT_ENTRY_SERVICE) != 0;
             if (svc) {
@@ -930,8 +1014,15 @@ static int64_t store_read(uint64_t user_out, uint64_t size)
     void *data = NULL;
     size_t length = 0;
     int err = security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &data, &length);
+    if (err == -ENOENT && !accounts_persistent())
+        return -ENODEV;
+    /* No file, but a damaged one kept aside: still damaged, not a new
+     * disk - accountk must not start again from root's built-in
+     * password (G8, FAIL CLOSED). */
+    if (err == -ENOENT && security_store_has_aside(ACCOUNTS_FILE))
+        return -ESTALE;
     if (err < 0)
-        return err == -ENOENT && !accounts_persistent() ? -ENODEV : err;
+        return err;
     int64_t result = (int64_t)length;
     if (length > size)
         result = -EFBIG;
@@ -962,6 +1053,24 @@ static int64_t store_replace(uint64_t user_data, uint64_t size)
     secure_zero(text, size);
     kfree(text);
     return result;
+}
+
+/* ACCOUNT_SVC_STORE_SET_ASIDE: the accounts file is damaged; it goes to
+ * accounts.damaged-N, never written over (G8). */
+static int64_t store_set_aside(void)
+{
+    if (!accounts_persistent())
+        return -ENODEV;
+    unsigned number = 0;
+    int err = security_store_set_aside(ACCOUNTS_FILE, &number);
+    if (err == -ENOENT && !accounts_persistent())
+        return -ENODEV;
+    if (err < 0)
+        return err;
+    security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "accounts",
+                   "the accounts file is damaged: kept aside as %s.damaged-%u",
+                   ACCOUNTS_FILE, number);
+    return number;
 }
 
 static int64_t event(struct process *me, uint64_t user_in)
@@ -1062,6 +1171,7 @@ int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t
     case ACCOUNT_SVC_EVENT:         return event(me, a1);
     case ACCOUNT_SVC_KEEP:          return keep(a1, a2);
     case ACCOUNT_SVC_RECALL:        return recall(a1, a2);
+    case ACCOUNT_SVC_STORE_SET_ASIDE: return store_set_aside();
     default:                        return -EINVAL;
     }
 }
@@ -1074,7 +1184,7 @@ int accounts_service_start(bool rescue, uint64_t wait_ms)
         return 0;
     const char *argv[] = { ACCOUNTS_SERVICE_PROGRAM };
     /* As its own service account, as initk starts it (K142). */
-    struct cred own = { ACCOUNT_SVC_UID_ACCOUNTK, ACCOUNT_SVC_UID_ACCOUNTK };
+    struct cred own = { ACCOUNT_SVC_UID_ACCOUNTK, ACCOUNT_SVC_UID_ACCOUNTK, 0 };
     struct process *p;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     rescue_pending = rescue;

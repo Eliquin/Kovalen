@@ -274,7 +274,7 @@ static void every_operation(struct ktest_context *ktest_ctx, uint8_t *buf)
     KCHECK_EQ(vfs_stat(MOUNT "/hard", &info), 0);
     KCHECK(info.mode == 0600 && info.uid == UID_USER && info.gid == GID_USERS);
     KCHECK_EQ(vfs_chmod(MOUNT "/f", 0777), 0);
-    struct cred saved = cred_set_current((struct cred){ UID_USER, GID_USERS });
+    struct cred saved = cred_set_current((struct cred){ UID_USER, GID_USERS, 0 });
     long mine = write_path(MOUNT "/f/mine", "mine", 4);
     long theirs = write_path(MOUNT "/not-mine", "no", 2);
     int chmod_theirs = vfs_chmod(MOUNT "/empty", 0666);

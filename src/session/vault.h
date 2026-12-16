@@ -98,14 +98,24 @@ void vault_homes_switched(void);
  * -EACCES: no; -EAGAIN: wait (vault_wait_ms) first.
  */
 int  vault_before_password_check(const char *name, const char *password);
-uint64_t vault_wait_ms(void);
+/* How long `name` must wait before its next try (0: now). Per name since
+ * G8 (vault.c, THE WAIT AFTER WRONG PASSWORDS): one name's wrong
+ * passwords make nobody else wait. */
+uint64_t vault_wait_ms(const char *name);
+/* The volume is open and the accounts are locked (proc/accounts.h,
+ * FAIL CLOSED): is `password` the recovery key? 0, -EACCES (counted as a
+ * wrong password for root), -EAGAIN (root must wait first), -ENOENT
+ * (not open). */
+int  vault_recovery_key_check(const char *password);
 /* After a right password: the account's slot, if it has none yet. */
 void vault_password_known(const char *name, const char *password);
 /* After a password change, or a new account: its slot re-wrapped (or
  * made). 0 or why not (then the volume doesn't know the new password:
  * logged). */
 int  vault_password_changed(const char *name, const char *password);
-/* After an account is deleted: its slot goes. */
+/* After an account is deleted: its slot goes. (account_delete refuses
+ * while the volume is locked: the accounts file is inside, so the delete
+ * could not be kept there either; G8.) */
 void vault_account_deleted(const char *name);
 
 /*

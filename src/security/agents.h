@@ -1,0 +1,132 @@
+/*
+ * agents.h - AGENTS in the kernel: an identity separate from accounts,
+ * its grants, its action records (G8; docs/AGENTS.md has the model, the
+ * contracts and what a person sees; abi/agent.h the system call).
+ *
+ * THE IDENTITY. An agent is an entry in the kernel's registry (agents.c):
+ * an id, a name, the person it acts for (its owner), when and by whom it
+ * was made, its state. A program started as an agent (AGENT_SPAWN, or a
+ * kernel caller of process_spawn_agent) carries the id in its credentials
+ * (struct cred.agent, proc/cred.h), and so does every program it starts
+ * (process.c, spawn: inherited whatever the call asks, and a program of
+ * one agent can't start another's: -EPERM). No system call sets or
+ * clears it. The program keeps the owner's uid - files it makes are the
+ * owner's - but every check below asks the agent's grants as well. An
+ * agent's owner is always a person (never root, never a service): an
+ * agent can never hold root's powers.
+ *
+ * THE CHECKS (each one load and branch when cred.agent is 0, the common
+ * case - measured by the security.records benchmark):
+ *   files    fs/vfs.c's permission checks call agent_file_check(): the
+ *            resolved place (the file system and the path inside it,
+ *            links already followed, ".." already taken) must lie beneath
+ *            a folder grant ON THE SAME FILE SYSTEM - so a link, a "..",
+ *            a bind or a mount leading out is refused, whatever its
+ *            spelling - with the write right for any change. Reading the
+ *            boot image (/bin, /res) is always allowed: the programs.
+ *   network  net/netaccess.c refuses a socket to an agent without a
+ *            network grant; the firewall (net/firewall.c) decides each
+ *            connection and datagram to an address: root's block rules,
+ *            root's "allow out ... agent NAME" rules, then the agent's
+ *            own network grants (agent_net_granted). Nothing else.
+ *   calls    syscall.c asks agent_syscall_gate() before every system call
+ *            of an agent's program: those outside an agent's lot (the
+ *            screen, input, services, disks, sessions...) are -EACCES.
+ *   others   a program of an agent may signal, suspend or end only
+ *            programs of the same agent (agent_may_touch).
+ * Every refusal is an action record (below).
+ *
+ * LOCKING. One spinlock, agents_lock: a leaf (nothing is called with it
+ * held but the record ring's own code), so the checks may run under a
+ * file system's lock, the firewall's or the process lock.
+ */
+#ifndef SECURITY_AGENTS_H
+#define SECURITY_AGENTS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/agent.h"
+#include "proc/cred.h"
+
+struct filesystem;
+struct process;
+
+/* The calling thread's agent (0: none). */
+uint32_t agent_current(void);
+
+/* May a program acting as `caller` signal, suspend or end one acting as
+ * `target`? Not an agent: as before (its own rules decide). An agent:
+ * only programs of the same agent. */
+static inline bool agent_may_touch(const struct cred *caller, const struct cred *target)
+{
+    return caller->agent == 0 || caller->agent == target->agent;
+}
+
+/* fs/vfs.c, lock held: may `c` (c->agent != 0) read, or with `write`
+ * change, `relative` on `fs`? 0, or -EACCES (recorded). */
+int  agent_file_check(const struct cred *c, struct filesystem *fs, const char *relative,
+                      bool write);
+
+/* net/netaccess.c, at a socket or a ping: 0, or -EACCES when agent
+ * `agent` holds no network grant and no rule of root's names it
+ * (recorded, with `what`). */
+int  agent_net_socket(uint32_t agent, const char *what);
+/* net/firewall.c, after root's rules for the agent said nothing: does a
+ * network grant of `agent` allow it? Counted as the grant's use.
+ * `name_out` (AGENT_NAME_MAX, may be NULL): the agent's name, for the
+ * firewall's own rules. */
+bool agent_net_granted(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port);
+/* Its name (false: no such agent). For the firewall's agent rules. */
+bool agent_name_of(uint32_t agent, char out[AGENT_NAME_MAX]);
+/* The firewall refused it: an action record. */
+void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port,
+                       const char *why);
+
+/* proc/syscall.c, before every system call of a program whose cred has
+ * an agent: 0, or -EACCES (recorded). `a1`: the call's first argument
+ * (the operation, for calls that have them). */
+int  agent_syscall_gate(uint32_t agent, uint64_t number, uint64_t a1);
+
+/* proc/process.c, spawning a program as `cred` (cred->agent != 0):
+ * 0, -ESRCH (no such agent: it was removed), -EPERM (cred is not its
+ * owner's account), -ECANCELED (stopped). And, under the process lock,
+ * whether its programs are paused now (a new one starts suspended). */
+int  agent_spawn_check(const struct cred *cred);
+bool agent_paused(uint32_t agent);
+
+/* SYS_SECURITY's AGENT_* operations (security/service.c passes them on). */
+int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+/* ---- the kernel's own interface (the system call, the tests, the bench) --
+ * `by`: the uid acting (the checks of who may are the system call's). */
+int     agent_create(const char *name, uint32_t owner, uint32_t by, uint32_t *id_out);
+int     agent_remove(uint32_t id, uint32_t by);
+int64_t agent_grant_add(uint32_t id, const struct agent_grant *grant, uint32_t by);
+int     agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by);
+int     agent_set_paused(uint32_t id, bool pause, uint32_t by);
+long    agent_stop(uint32_t id, uint32_t by);
+/* Note a program started as it (AGENT_SPAWN's record). */
+void    agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by);
+int     agent_info_get(uint32_t id, struct agent_info *out);
+/* Its grants, its records with seq > after: how many there are / were
+ * copied. -ESRCH: no such agent. */
+long    agent_grants_copy(uint32_t id, struct agent_grant *out, size_t max);
+long    agent_records_copy(uint32_t id, struct agent_record *out, size_t max, uint64_t after);
+/* The owner of `id` (false: none). */
+bool    agent_owner(uint32_t id, uint32_t *owner_out);
+
+/* ---- writing the records to the security store (service.c, events.c) --
+ * The next lines of one agent's records not yet in its log file (whole
+ * lines, at most `size` bytes): the bytes, and the file's name in
+ * `name` (agent-UID-NAME.log), the agent in *agent_out and the seq of the
+ * last record in *last_out. 0: nothing waiting. */
+size_t agents_records_pending(char *out, size_t size, char *name, size_t name_size,
+                              uint32_t *agent_out, uint64_t *last_out);
+void   agents_records_written(uint32_t agent, uint64_t last);
+
+/* For tests: the records' lines exactly as the log file gets them. */
+size_t agent_record_format(const struct agent_record *r, const char *name, char *out,
+                           size_t size);
+
+#endif

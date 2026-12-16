@@ -68,6 +68,7 @@
 #define EHOSTUNREACH 113 /* nobody answers to that address                  */
 #define EALREADY 114    /* already in progress                              */
 #define EINPROGRESS 115 /* started; it completes later (non-blocking)       */
+#define EDQUOT   122    /* over a quota: an app's network cap (abi/net.h)   */
 #define ESTALE   116    /* what was asked about changed meanwhile (look again) */
 #define ECANCELED 125   /* stopped because someone asked                    */
 #define ENOKEY   126    /* no key: the account can't open the encrypted homes yet */

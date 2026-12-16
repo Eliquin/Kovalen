@@ -212,7 +212,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -930,6 +930,7 @@ build/host/font_test: $(FONT_HOST_SOURCES) user/gfx/fontpack.h user/gfx/font.h u
 font-host-test: build/host/font_test $(FONTS)
 	@echo '==> host check (fonts):'
 	@build/host/font_test res/fonts/fonts.kfp
+	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).

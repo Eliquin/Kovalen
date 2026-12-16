@@ -35,6 +35,12 @@ int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_env *env, struct rgroup *group,
                              struct process **child);
 
+/* The same, as agent `agent` (security/agents.c, AGENT_SPAWN): the
+ * caller's own redirections, the account's environment. */
+int64_t spawn_from_user_agent(uint64_t program, uint64_t argv, uint64_t argc, const char *cwd,
+                              const struct cred *cred, unsigned flags, uint32_t agent,
+                              struct process **held);
+
 int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc, uint64_t a4, uint64_t a5);
 
 #endif

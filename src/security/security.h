@@ -19,7 +19,14 @@
  *   events.c    THE SECURITY LOG: failed logins, waits, exec refusals,
  *               policy and password changes, the service's life. Kept in
  *               a bounded ring in memory (SECURITY_EVENTS, root only) and
- *               appended to Kovalen/System/security.log by the service.
+ *               appended to Kovalen/System/security.log by the service;
+ *               programs' reports in a ring and a file of their own
+ *               (reports.log), with a budget per account (G8).
+ *   agents.c    AGENTS (G8, security/agents.h, docs/AGENTS.md): an
+ *               identity separate from accounts that every program started
+ *               as it carries, its grants (folders, network destinations)
+ *               checked by the VFS, the firewall and the system call gate,
+ *               and its action records, in a log file of its own.
  *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityk`, a
  *               program from the boot image that the session starts and
  *               restarts, that nobody - root included - can end, and the
@@ -129,10 +136,46 @@ int  security_store_replace(const char *name, const void *data, size_t size);
 /* The kernel's own write (REPLACE or APPEND), not asking the service:
  * for the marker, and the log when there is no service. */
 int  security_store_write_kernel(uint32_t kind, const char *name, const void *data, size_t size);
-/* For load functions: read a whole store file (as the kernel). */
+/* For load functions: read a whole store file (as the kernel). NAME.new
+ * is read when NAME is missing (what a cut save can leave; normally made
+ * NAME at the attach, store.c "what a power cut left"). */
 int  security_store_read(const char *name, size_t max, void **data_out, size_t *size_out);
 
+/*
+ * A store file found damaged is KEPT ASIDE, never written over (G8, the
+ * accounts' FAIL CLOSED): NAME (or, without it, NAME.new) is renamed to
+ * NAME.damaged-N, the first N of 1..SECURITY_STORE_ASIDE_MAX not taken,
+ * as the kernel itself, and synced. 0 and *number_out, or an error and
+ * the file stays where it is (-ENOSPC: every N is taken; -ENOENT: no such
+ * file). security_store_has_aside: is any NAME.damaged-N there?
+ */
+#define SECURITY_STORE_ASIDE_MAX 16
+int  security_store_set_aside(const char *name, unsigned *number_out);
+bool security_store_has_aside(const char *name);
+
+/* For tests: the next `count` security_store_read()s of `name` fail with
+ * `err` (a disk that can't be read); NULL or count 0 ends it. */
+void security_store_test_fail_reads(const char *name, int err, uint32_t count);
+/* For tests, on any folder (no store attached): what an attach does with
+ * leftover NAME.new files (0, or the first error; how many were made
+ * NAME and how many deleted), and the kernel's own whole-file write. */
+int  security_store_test_tidy(const char *folder, unsigned *promoted, unsigned *removed);
+int  security_store_test_write(const char *path, const void *data, size_t size);
+
 #define SECURITY_STORE_MARKER ".kovalen-security-store"
+
+/* ---------------------------------------------------- check_budget.c -- */
+
+/* How often an account (not root) may make the kernel hash an app: a
+ * burst, then a steady rate, per kind (check_budget.c says why). 0, or
+ * -EAGAIN: none left now (nothing was done). */
+enum security_budget_kind {
+    SECURITY_BUDGET_APP_CHECK = 0,      /* SECURITY_APP_CHECK              */
+    SECURITY_BUDGET_CHECK_EXEC = 1,     /* SECURITY_CHECK_EXEC             */
+};
+#define SECURITY_BUDGET_KINDS 2
+int  security_check_budget(uint32_t uid, enum security_budget_kind kind);
+void security_check_budget_test_reset(void);
 
 /* --------------------------------------------------------- events.c -- */
 
@@ -152,11 +195,32 @@ uint64_t security_events_last(void);
  * Returns the bytes (0: nothing new). */
 size_t security_events_pending_text(char *out, size_t size, uint64_t *last_out);
 void   security_events_written(uint64_t last);
-/* SECURITY_REPORT, rate-limited. 0 or -EAGAIN. */
+/* SECURITY_REPORT: a budget per account and a limit over all (abi/
+ * security.h). 0 or -EAGAIN. */
 int    security_events_report(uint32_t uid, int64_t pid, const char *program,
                               const char *text);
 
-#define SECURITY_LOG_FILE  "security.log"
+#define SECURITY_LOG_FILE      "security.log"
+#define SECURITY_REPORTS_FILE  "reports.log"
+
+/*
+ * The writers of the store's logs (the service, and the kernel's own
+ * writer while it is down) take the next lines of whichever log has some
+ * - security.log, reports.log, an agent's agent-UID-NAME.log - with
+ * security_logs_pending: the bytes (0: nothing waiting), and in *b which
+ * file and how far; once they are on the disk, security_logs_written(b).
+ */
+#define SECURITY_LOG_EVENTS   1u
+#define SECURITY_LOG_REPORTS  2u
+#define SECURITY_LOG_AGENT    3u
+struct security_log_batch {
+    uint32_t source;                    /* SECURITY_LOG_*                  */
+    uint32_t agent;                     /* _AGENT: which                   */
+    uint64_t last;                      /* how far (the source's own mark) */
+    char     name[64];                  /* the file in the store folder    */
+};
+size_t security_logs_pending(char *out, size_t size, struct security_log_batch *b);
+void   security_logs_written(const struct security_log_batch *b);
 
 /* -------------------------------------------------------- service.c -- */
 
@@ -179,7 +243,7 @@ void security_service_ended(struct process *p, int exit_code); /* at exit */
 /* The account it runs as (K142): the store folder is its own, 0700, so it
  * needs nothing of root's. */
 #define SECURITY_SERVICE_UID          ACCOUNT_SVC_UID_SECURITYK
-#define SECURITY_SERVICE_CRED         ((struct cred){ SECURITY_SERVICE_UID, SECURITY_SERVICE_UID })
+#define SECURITY_SERVICE_CRED         ((struct cred){ SECURITY_SERVICE_UID, SECURITY_SERVICE_UID, 0 })
 
 /*
  * THE PROTECTED PROCESS. The kernel marks one process, the security

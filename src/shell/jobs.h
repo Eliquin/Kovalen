@@ -10,6 +10,7 @@ void cmd_resume(const char *args);
 void cmd_service(const char *args);
 void cmd_firewall(const char *args);
 void cmd_security(const char *args);
+void cmd_agents(const char *args);
 void cmd_volume(const char *args);
 void cmd_startup(const char *args);
 void cmd_kondensar(const char *args);

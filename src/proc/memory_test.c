@@ -51,7 +51,7 @@ static int finish(struct process *p, uint64_t ms)
 /* The same, as another ordinary account. */
 static struct process *start_other(const char *const *argv, size_t argc)
 {
-    struct cred other = { UID_USER + 1, GID_USERS };
+    struct cred other = { UID_USER + 1, GID_USERS, 0 };
     struct process *p;
     if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &other, &p) < 0)
         return NULL;

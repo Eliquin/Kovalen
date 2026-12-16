@@ -184,8 +184,22 @@ def netsvc_seeds():
 def fwconf_seeds():
     conf = ('# comment\n[firewall]\nenabled = true\nping = false\n'
             'allow = ["tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24", "icmp"]\n')
+    # Version 2 (G7b), as src/net/firewall_conf.c writes it: every kind of
+    # rule, Home networks (a Wi-Fi name in hex), the count of rules.
+    v2 = ('[firewall]\nversion = 2\nenabled = true\nping = false\nstrict = false\n'
+          'rules = 5\n'
+          'rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", '
+          '"allow out tcp 443 to 1.2.3.0/24 app mail profile all", '
+          '"block both with 10.0.0.5 profile all", "block in udp 5000-5010 profile public", '
+          '"allow in tcp 8080 app httpd profile home"]\n'
+          'network = ["home 525400123456 4b6f76616c656e", "home 0a1b2c3d4e5f"]\n')
+    rules2 = (b"allow tcp 80\nallow in tcp 8080 app httpd for 30m\n"
+              b"block both with 10.0.0.0/8 profile public\nblock out any app game\n"
+              b"allow out udp 53 to 10.0.2.3 app mail profile all for 7d\n")
     return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
-            "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n"}
+            "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n",
+            "v2": v2.encode(), "rules2": rules2,
+            "v2strict": b"[firewall]\nversion = 2\nstrict = true\nrules = 0\nrule = []\n"}
 
 
 def applist_seeds():
@@ -331,13 +345,26 @@ def font_seeds():
     return seeds
 
 
+def agentgrant_seeds():
+    # G8 (abi/agent.h): every kind of grant the `agents` program takes,
+    # and firewall rules naming an agent.
+    return {"read": b"read /home/alice/Documents",
+            "write": b"write \"/home/alice/My Files\" for 30m",
+            "net": b"net tcp to 10.0.0.0/8 port 443-444 for 2h",
+            "net-any": b"net any to any",
+            "udp": b"net udp to 10.0.2.3 port 53",
+            "rule": b"allow out tcp 443 to 1.2.3.4 agent helper profile all for 1d",
+            "block": b"block out any agent helper"}
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
                "searchidx": searchidx_seeds(), "fonts": font_seeds(),
-               "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds()}
+               "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds(),
+               "agentgrant": agentgrant_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

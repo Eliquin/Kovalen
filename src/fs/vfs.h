@@ -262,6 +262,28 @@ int  vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
                       struct vfs_file **out);
 int  vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
                       struct file_info *out);
+/*
+ * PLACES, for an agent's folder grants (security/agents.c): where a path
+ * really is - the file system and the path inside it, links followed,
+ * bind mounts seen through - with that file system's mount serial (a new
+ * one after every mount, so a grant can tell "the same folder" from
+ * "another disk mounted there since"). vfs_place: `path` must be a folder
+ * the caller may reach (x on the folders above it); its resolved absolute
+ * path goes to real_out, the path inside the file system to relative_out
+ * (both FILE_PATH_MAX). 0, -ENOTDIR, -ENOENT, -EACCES. vfs_file_place:
+ * the same for an open file (its path inside its file system now);
+ * -ESTALE if another file system is mounted over it since.
+ */
+int  vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
+               uint64_t *serial_out, char *relative_out, bool *ignore_case_out);
+int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out);
+
+/* A file or link (vfs_unlink_beneath) or an empty folder
+ * (vfs_rmdir_beneath) below `base` removed, as vfs_unlink and vfs_rmdir
+ * do, the place decided as for vfs_open_beneath and the last part never
+ * followed (a link goes itself). The base itself: -EBUSY. */
+int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
+int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);

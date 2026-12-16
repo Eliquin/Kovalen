@@ -50,7 +50,7 @@
     } while (0)
 
 /* Someone who is neither root nor `user`. */
-#define CRED_OTHER ((struct cred){ 1234, 1234 })
+#define CRED_OTHER ((struct cred){ 1234, 1234, 0 })
 
 static int put(const char *path, const char *text)
 {

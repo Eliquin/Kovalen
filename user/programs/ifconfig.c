@@ -11,10 +11,21 @@
  *                     transfers")
  *   net off / net on  the network-off switch (root): every adapter and
  *                     Wi-Fi down in one step; loopback keeps working
+ *   net guard         the firewall's scan and flood guard (G7b): who is
+ *                     blocked, why, for how long still; its counters
+ *   net unblock ADDR  lift the guard's block on ADDR ("all": every
+ *                     source) - root
+ *   net apps          each app's network use since boot, and its cap
+ *                     (root and the person logged in)
+ *   net cap APP SIZE  cap APP at SIZE bytes an hour (1500000, 500k, 20m,
+ *                     2g; "off" takes it away; APP "(system)" is the
+ *                     system's own programs) - root. Over it the app's
+ *                     sends fail; it gets what it already asked for
  *
  * The addresses come from DHCP by themselves (src/net/). Everything comes
  * from one system call, SYS_NET (abi/net.h): NET_STATUS for the summary,
- * NET_INFO for each adapter, NET_REPORT, NET_CONN_LOG and NET_OFF.
+ * NET_INFO for each adapter, NET_REPORT, NET_CONN_LOG and NET_OFF, and
+ * G7b's NET_GUARD_* and NET_APP_*.
  */
 #include "kovalen.h"
 
@@ -248,8 +259,214 @@ static int switch_network(bool off)
     return 0;
 }
 
+/* ------------------------------------------------- the guard (G7b) -- */
+
+/* "a.b.c.d" -> *out; false for anything else. */
+static bool parse_ipv4(const char *text, uint32_t *out)
+{
+    uint32_t a = 0;
+    for (int part = 0; part < 4; part++) {
+        if (*text < '0' || *text > '9')
+            return false;
+        uint32_t v = 0;
+        int digits = 0;
+        while (*text >= '0' && *text <= '9' && digits < 4) {
+            v = v * 10 + (uint32_t)(*text++ - '0');
+            digits++;
+        }
+        if (v > 255 || (*text != (part < 3 ? '.' : '\0')))
+            return false;
+        if (part < 3)
+            text++;
+        a = a << 8 | v;
+    }
+    *out = a;
+    return true;
+}
+
+static int show_guard(void)
+{
+    struct net_guard_status st;
+    int err = net_guard_status(&st);
+    if (err < 0) {
+        printf("net: no guard status (%s)\n", error_name(-err));
+        return 1;
+    }
+    enum { MAX = 512 };
+    struct net_guard_entry *list = malloc(MAX * sizeof *list);
+    if (list == NULL) {
+        printf("net: out of memory\n");
+        return 1;
+    }
+    int n = net_guard_list(list, MAX);
+    if (n < 0) {
+        printf("net: no guard list (%s)\n", error_name(-n));
+        free(list);
+        return 1;
+    }
+    printf("The firewall's guard blocks a machine that probes %u closed ports in %u s, or "
+           "opens connections faster than %u a second (UDP: %u datagrams) - %u s at "
+           "first, twice as long each time after, at most %u min.\n", st.scan_ports,
+           st.scan_window_ms / 1000, st.tcp_per_s, st.udp_per_s, st.block_first_ms / 1000,
+           st.block_max_ms / 60000);
+    if (n == 0)
+        printf("Nobody is blocked now.\n");
+    else
+        printf("\n%-16s %-6s %8s %8s %6s %9s\n", "source", "why", "left", "since", "block",
+               "dropped");
+    for (int i = 0; i < n && i < MAX; i++) {
+        const struct net_guard_entry *e = &list[i];
+        char who[16];
+        ipv4_text(e->address, who, sizeof who);
+        printf("%-16s %-6s ", who, e->reason == NET_GUARD_SCAN ? "scan" : "flood");
+        print_duration(e->left_ms);
+        printf(" %7lus %6u %9lu\n", (unsigned long)(e->since_ms / 1000), e->strikes,
+               (unsigned long)e->dropped);
+    }
+    printf("\nSince boot: %lu block(s) (%lu scan(s), %lu flood(s)); %lu packet(s) from "
+           "blocked sources and %lu over a source's rate dropped. %u of %u sources "
+           "remembered.\n", (unsigned long)st.blocks_started, (unsigned long)st.scans,
+           (unsigned long)st.floods, (unsigned long)st.dropped_blocked,
+           (unsigned long)st.dropped_limited, st.tracked, st.table_size);
+    free(list);
+    return 0;
+}
+
+static int unblock(const char *text)
+{
+    uint32_t address = 0;
+    if (strcmp(text, "all") != 0 && (!parse_ipv4(text, &address) || address == 0)) {
+        printf("net: '%s' is not an address (a.b.c.d, or all)\n", text);
+        return 2;
+    }
+    int err = net_guard_unblock(address);
+    if (err == -EPERM) {
+        printf("net: only root may lift a block\n");
+        return 1;
+    }
+    if (err == -ENOENT) {
+        printf("net: %s is not blocked\n", text);
+        return 1;
+    }
+    if (err < 0) {
+        printf("net: could not lift the block (%s)\n", error_name(-err));
+        return 1;
+    }
+    printf(address ? "The block on %s is lifted, and its earlier blocks forgotten.\n"
+                   : "Every block is lifted%s.\n", address ? text : "");
+    return 0;
+}
+
+/* ------------------------------------------- each app's use (G7b) -- */
+
+static int show_apps(void)
+{
+    enum { MAX = 80 };
+    struct net_app_usage list[MAX];
+    int n = net_app_usage(list, MAX);
+    if (n == -EPERM) {
+        printf("net: only root and the person logged in see each app's network use\n");
+        return 1;
+    }
+    if (n < 0) {
+        printf("net: no app usage (%s)\n", error_name(-n));
+        return 1;
+    }
+    printf("%-32s %10s %10s %10s %10s  %s\n", "app", "in", "out", "local in", "local out",
+           "cap (this hour)");
+    for (int i = 0; i < n && i < MAX; i++) {
+        const struct net_app_usage *u = &list[i];
+        printf("%-32s %10lu %10lu %10lu %10lu  ", u->app, (unsigned long)u->bytes_in,
+               (unsigned long)u->bytes_out, (unsigned long)u->local_in,
+               (unsigned long)u->local_out);
+        if (u->flags & NET_APP_CAPPED) {
+            print_bytes(u->hour_used);
+            printf(" of ");
+            print_bytes(u->cap_bytes);
+            printf(", ");
+            print_duration(u->hour_left_ms);
+            printf(" left%s", (u->flags & NET_APP_OVER_CAP) ? ": OVER, sends fail" : "");
+            if (u->sends_refused)
+                printf(" (%lu refused)", (unsigned long)u->sends_refused);
+        } else {
+            printf("-");
+        }
+        printf("\n");
+    }
+    printf("Bytes since boot, every process of each app together; 'local' is loopback "
+           "(never capped).\n");
+    return 0;
+}
+
+/* "1500000", "500k", "20m", "2g" (powers of 1000) -> *out. */
+static bool parse_size(const char *text, uint64_t *out)
+{
+    uint64_t v = 0;
+    const char *p = text;
+    if (*p < '0' || *p > '9')
+        return false;
+    while (*p >= '0' && *p <= '9') {
+        if (v > (UINT64_MAX - 9) / 10)
+            return false;
+        v = v * 10 + (uint64_t)(*p++ - '0');
+    }
+    uint64_t unit = 1;
+    if (*p == 'k' || *p == 'K')
+        unit = 1000;
+    else if (*p == 'm' || *p == 'M')
+        unit = 1000000;
+    else if (*p == 'g' || *p == 'G')
+        unit = 1000000000;
+    if (unit != 1)
+        p++;
+    if (*p != '\0' || v > UINT64_MAX / unit)
+        return false;
+    *out = v * unit;
+    return true;
+}
+
+static int set_cap(const char *app, const char *size)
+{
+    uint64_t bytes = 0;
+    if (strcmp(size, "off") != 0 && (!parse_size(size, &bytes) || bytes == 0)) {
+        printf("net: '%s' is not a size (1500000, 500k, 20m, 2g, or off)\n", size);
+        return 2;
+    }
+    int err = net_app_cap(app, bytes);
+    if (err == -EPERM)
+        printf("net: only root may cap an app\n");
+    else if (err == -EINVAL)
+        printf("net: '%s' can't be capped at that: an app's name, and at least %u bytes "
+               "an hour\n", app, NET_APP_CAP_MIN);
+    else if (err == -ENOSPC)
+        printf("net: no room for another app's cap\n");
+    else if (err == -ENOENT)
+        printf("net: %s has no cap\n", app);
+    else if (err < 0)
+        printf("net: could not cap %s (%s)\n", app, error_name(-err));
+    if (err < 0)
+        return 1;
+    if (bytes == 0) {
+        printf("%s has no network cap now.\n", app);
+    } else {
+        printf("%s may now send and receive ", app);
+        print_bytes(bytes);
+        printf(" an hour to and from other machines; over it, its sends fail until the "
+               "hour starts over. For this boot.\n");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "guard") == 0)
+        return show_guard();
+    if (argc == 3 && strcmp(argv[1], "unblock") == 0)
+        return unblock(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "apps") == 0)
+        return show_apps();
+    if (argc == 4 && strcmp(argv[1], "cap") == 0)
+        return set_cap(argv[2], argv[3]);
     if (argc == 2 && strcmp(argv[1], "status") == 0)
         return show_report();
     if (argc == 2 && strcmp(argv[1], "log") == 0)
@@ -257,7 +474,8 @@ int main(int argc, char **argv)
     if (argc == 2 && (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "on") == 0))
         return switch_network(strcmp(argv[1], "off") == 0);
     if (argc > 1) {
-        printf("usage: net [status | log | off | on]\n");
+        printf("usage: net [status | log | off | on | guard | unblock ADDRESS|all | apps |\n"
+               "            cap APP SIZE|off]\n");
         return 2;
     }
     struct net_status status;

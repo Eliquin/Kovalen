@@ -230,8 +230,56 @@ static void test_firewall(void)
     EXPECT(firewall_check(NET_FW_PROTO_ICMP, 80), -EINVAL);
     EXPECT(syscall3(SYS_NET, NET_FW_CHECK, NET_FW_PROTO_UDP, 65536), -EINVAL);
     EXPECT(syscall3(SYS_NET, NET_FW_CHECK, NET_FW_PROTO_UDP | 0x100000000ull, 53), -EINVAL);
+    /* The rule model (G7b): changes are root's, checked before the
+     * pointer is read; the record and `explain` are anyone's. */
+    struct net_fw_rule2 rule2;
+    EXPECT(net_fw_rule2_parse("block both with 10.0.0.5", &rule2), 1);
+    EXPECT(firewall_rule_add(&rule2), -EPERM);
+    EXPECT(firewall_rule_add((struct net_fw_rule2 *)KERNEL_ADDRESS), -EPERM);
+    EXPECT(firewall_rule_remove(1), -EPERM);
+    EXPECT(firewall_set(NET_FW_OPT_STRICT, 1), -EPERM);
+    struct net_fw_network home = { .flags = NET_FW_NETWORK_CURRENT,
+                                   .profile = NET_FW_PROFILE_HOME };
+    EXPECT(firewall_network_set(&home), -EPERM);
+    static uint8_t record[sizeof(struct net_fw_report) + 4 * sizeof(struct net_fw_rule2)];
+    const struct net_fw_report *r = (const struct net_fw_report *)record;
+    EXPECT(firewall_report(record, sizeof record), 0);
+    EXPECT(r->version, NET_FW_REPORT_VERSION);
+    EXPECT(r->rule_size, sizeof(struct net_fw_rule2));
+    EXPECT(r->rule_offset, sizeof(struct net_fw_report));
+    EXPECT(r->rules_written <= 4 && r->rules_written <= r->rule_count, 1);
+    EXPECT(r->size, r->rule_offset + r->rules_written * r->rule_size);
+    /* Not root: the gateway's MAC address is never in it. */
+    EXPECT(r->network.gateway_mac[0] | r->network.gateway_mac[1] | r->network.gateway_mac[2] |
+           r->network.gateway_mac[3] | r->network.gateway_mac[4] | r->network.gateway_mac[5], 0);
+    EXPECT(firewall_report(record, NET_FW_REPORT_SIZE_V1 - 1), -EINVAL);
+    EXPECT(firewall_report((void *)KERNEL_ADDRESS, sizeof record), -EFAULT);
+    EXPECT(firewall_report((void *)CODE, NET_FW_REPORT_SIZE_V1), -EFAULT);
+    EXPECT(firewall_report(record, NET_FW_REPORT_SIZE_V1), 0);
+    EXPECT(r->rules_written, 0);
+    static struct net_fw_explain e;
+    memset(&e, 0, sizeof e);
+    e.direction = NET_FW_IN;
+    e.protocol = NET_FW_PROTO_TCP;
+    e.port = 8080;
+    e.peer = NET_IPV4(192, 0, 2, 7);
+    EXPECT(firewall_explain(&e), 0);
+    EXPECT(e.verdict == NET_FW_VERDICT_ALLOW || e.verdict == NET_FW_VERDICT_BLOCK, 1);
+    EXPECT(e.text[0] != '\0', 1);
+    e.port = 0;
+    EXPECT(firewall_explain(&e), -EINVAL);
+    EXPECT(firewall_explain((struct net_fw_explain *)KERNEL_ADDRESS), -EFAULT);
+    /* Read-only memory: read (code is no question: -EINVAL), never
+     * written. */
+    int code = firewall_explain((struct net_fw_explain *)CODE);
+    EXPECT(code == -EFAULT || code == -EINVAL, 1);
+    static struct net_fw_network homes[NET_FW_NETWORKS_MAX];
+    int known = firewall_networks(homes, NET_FW_NETWORKS_MAX);
+    EXPECT(known == -EPERM || known >= 0, 1);
+    if (known >= 0)
+        EXPECT(firewall_networks((struct net_fw_network *)KERNEL_ADDRESS, 2), -EFAULT);
     /* Unused numbers of the firewall's range. */
-    EXPECT(syscall2(SYS_NET, 56, &st), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 62, &st), -EINVAL);
     EXPECT(syscall2(SYS_NET, 63, &st), -EINVAL);
     EXPECT(syscall2(SYS_NET, 47, &st), -EINVAL);
 

@@ -143,6 +143,8 @@ static int64_t keep_status(uint64_t a, const struct cred *who)
     int err = keepfiles_status(out, who);
     if (err == 0 && copy_to_user((void *)a, out, sizeof *out) < 0)
         err = -EFAULT;
+    if (err == 0)
+        keepfiles_recovery_key_delivered(out);  /* only now (G8) */
     secure_zero(out, sizeof *out);
     kfree(out);
     return err;

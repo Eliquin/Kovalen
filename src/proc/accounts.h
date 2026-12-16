@@ -63,7 +63,7 @@ struct process;
 
 #define UID_NOBODY             65534u
 #define GID_NOBODY             65534u
-#define CRED_NOBODY            ((struct cred){ UID_NOBODY, GID_NOBODY })
+#define CRED_NOBODY            ((struct cred){ UID_NOBODY, GID_NOBODY, 0 })
 #define ACCOUNT_FIRST_UID      ACCOUNT_SVC_PEOPLE_FIRST
 #define ACCOUNT_PASSWORD_MAX   128          /* bytes, without the '\0'  */
 #define ACCOUNT_DEFAULT_ROOT_PASSWORD "toor"
@@ -124,6 +124,32 @@ int  account_set_password(const char *name, const char *password);
 
 /* Does root still have the built-in password? (The directory.) */
 bool account_root_password_is_default(void);
+
+/*
+ * FAIL CLOSED (G8, the owner's decision): when the accounts file is
+ * damaged (kept aside as accounts.damaged-N, never written over) or
+ * can't be read, accountk holds root alone, LOCKED: no password opens
+ * anything, nobody else can log in, no account changes. From the
+ * directory: 0, ACCOUNT_ENTRY_STORE_DAMAGED or _UNREADABLE.
+ */
+uint32_t account_store_locked(void);
+/*
+ * The way back, only once the kernel knows who asks (`how`):
+ *   ACCOUNT_REQ_BY_RECOVERY_KEY  the encrypted homes' recovery key was
+ *       given as root's password (account_check_password does it, and a
+ *       locked volume opened with the key: vault.c);
+ *   ACCOUNT_REQ_BY_RESCUE  at the rescue console of a computer without
+ *       encrypted homes (session.c), where whoever holds the computer
+ *       could already take the disk out and delete the file.
+ * Root gets `password` (account_new_password_acceptable, else -EINVAL),
+ * the people whose lines in the damaged file are whole come back with
+ * their own passwords, and a new accounts file is written. -EALREADY
+ * when the accounts are not locked.
+ */
+int  account_recover_root(const char *password, uint32_t how);
+/* vault.c: the recovery key opened the homes for root - it becomes
+ * root's password (a recovery when the accounts are locked). */
+int  account_root_recovery_key_used(const char *key);
 
 /* The owner of a home folder called `name` (any case): the person of
  * that name, or root. For the FAT driver: never blocks for long. */

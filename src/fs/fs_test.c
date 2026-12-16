@@ -850,10 +850,10 @@ KTEST(only_root_ejects_a_fixed_disk)
     KCHECK_EQ(storage_eject(MOUNT, true), -EPERM);          /* "ktfat": not USB */
     KCHECK(!fat_disk->ejected);
     KCHECK_EQ(storage_mount_named("ktfat", true, NULL), -EPERM);
-    struct cred root = { 0, 0 };
+    struct cred root = { 0, 0, 0 };
     KCHECK_EQ(volume_rights(&root), VOLUME_RIGHTS_ALL);
     /* Nobody is logged in during the tests: anyone, removable drives only. */
-    struct cred someone = { 1234, 1234 };
+    struct cred someone = { 1234, 1234, 0 };
     KCHECK_EQ(volume_rights(&someone), VOLUME_RIGHTS_REMOVABLE);
     fat_teardown();
 }

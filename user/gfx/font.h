@@ -19,8 +19,9 @@
  *   GFX_FONT_MONO       JetBrains Mono,     14 16 pixels (with box drawing)
  *                       and, with gfx_font_exact only, 12 20 24 (Notepad's zoom)
  *   GFX_FONT_DISPLAY    Inter Display Regular, 120 pixels: the digits, ':'
- *                       and a space only - a clock (the lock screen's). If
- *                       the font file lacks it, Sans Bold 28 is given: a
+ *                       and a space only - a clock (the lock screen's), in
+ *                       its own file /res/fonts/display.kfp (fontpack.h
+ *                       says why). Without it, Sans Bold 28 is given: a
  *                       caller that wants it big checks font->size.
  * Both are free fonts: Inter under the SIL Open Font License 1.1, JetBrains
  * Mono under the Apache License 2.0 (see fonts/LICENSE-*.txt).

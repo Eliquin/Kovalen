@@ -40,6 +40,7 @@
  */
 #include "security/security.h"
 #include "security/apps.h"
+#include "security/agents.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "proc/accounts.h"
@@ -91,7 +92,7 @@ static uint64_t next_id = 1;
  * failed (a full disk must not make the service spin). */
 static bool     log_in_flight;
 static uint64_t log_request_id;
-static uint64_t log_request_last;
+static struct security_log_batch log_request_batch;
 static uint64_t log_retry_after;
 
 static struct wait_queue work_queue = WAIT_QUEUE_INIT(work_queue, "security service work");
@@ -239,19 +240,21 @@ static bool make_log_request(struct security_request *out)
     spin_unlock_irqrestore(&service_lock, flags);
     if (busy)
         return false;
-    uint64_t last;
-    size_t n = security_events_pending_text((char *)out->data, sizeof out->data, &last);
+    /* The next lines of whichever log has some: the events, the
+     * reports, an agent's records (security_logs_pending). */
+    struct security_log_batch batch;
+    size_t n = security_logs_pending((char *)out->data, sizeof out->data, &batch);
     if (n == 0)
         return false;
     flags = spin_lock_irqsave(&service_lock);
     out->id = next_id++;
     log_in_flight = true;
     log_request_id = out->id;
-    log_request_last = last;
+    log_request_batch = batch;
     spin_unlock_irqrestore(&service_lock, flags);
     out->kind = SECURITY_REQUEST_APPEND;
     out->size = (uint32_t)n;
-    ksnprintf(out->path, sizeof out->path, "%s/%s", folder, SECURITY_LOG_FILE);
+    ksnprintf(out->path, sizeof out->path, "%s/%s", folder, batch.name);
     return true;
 }
 
@@ -330,7 +333,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
         return -EINVAL;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     int64_t err = -EINVAL;
-    uint64_t written = 0;
+    struct security_log_batch written = { 0 };
     if (slot.active && slot.taken && !slot.completed && slot.id == id) {
         slot.result = result;
         slot.completed = true;
@@ -339,14 +342,14 @@ int64_t security_service_done(uint64_t id, int64_t result)
     } else if (log_in_flight && log_request_id == id) {
         log_in_flight = false;
         if (result == 0)
-            written = log_request_last;
+            written = log_request_batch;
         else
             log_retry_after = timer_uptime_ms() + LOG_RETRY_MS;
         err = 0;
     }
     spin_unlock_irqrestore(&service_lock, flags);
-    if (written != 0)
-        security_events_written(written);
+    if (written.source != 0)
+        security_logs_written(&written);
     return err;
 }
 
@@ -436,11 +439,12 @@ __attribute__((noreturn)) static int log_writer(void *argument)
         char folder[FILE_PATH_MAX];
         if (!security_store_path(folder))
             continue;
-        uint64_t last;
-        size_t n = security_events_pending_text(text, SECURITY_REQUEST_DATA_MAX, &last);
-        if (n > 0 && security_store_write_kernel(SECURITY_REQUEST_APPEND, SECURITY_LOG_FILE,
-                                                 text, n) == 0)
-            security_events_written(last);
+        /* Every log with lines waiting, one batch at a time. */
+        struct security_log_batch batch;
+        size_t n;
+        while ((n = security_logs_pending(text, SECURITY_REQUEST_DATA_MAX, &batch)) > 0 &&
+               security_store_write_kernel(SECURITY_REQUEST_APPEND, batch.name, text, n) == 0)
+            security_logs_written(&batch);
     }
 }
 
@@ -553,7 +557,6 @@ static int64_t app_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c)
 
 int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
-    (void)d;
     struct cred me = caller_cred();
     char path[FILE_PATH_MAX];
     int err;
@@ -588,6 +591,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
     case SECURITY_CHECK_EXEC:
         if ((err = user_path(a, path)) < 0)
             return err;
+        if ((err = security_check_budget(me.uid, SECURITY_BUDGET_CHECK_EXEC)) < 0)
+            return err;                 /* (check_budget.c, G8) */
         return exec_policy_check(path);
     case SECURITY_EVENTS: {
         if (!cred_is_root(&me))
@@ -613,8 +618,15 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         if (n == 0)
             return -EINVAL;
         struct process *p = process_current();
-        return security_events_report(me.uid, p != NULL ? process_pid(p) : 0,
-                                      p != NULL ? p->name : thread_current_name(), text);
+        const char *program = p != NULL ? p->name : thread_current_name();
+        /* An agent's report says so (the account alone would make it
+         * the person's words). */
+        char agent_name[AGENT_NAME_MAX], who[sizeof ((struct security_event *)0)->subject];
+        if (me.agent != 0 && agent_name_of(me.agent, agent_name)) {
+            ksnprintf(who, sizeof who, "agent %s", agent_name);
+            program = who;
+        }
+        return security_events_report(me.uid, p != NULL ? process_pid(p) : 0, program, text);
     }
     case SECURITY_APP_BEGIN:
     case SECURITY_APP_COMMIT:
@@ -647,6 +659,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         size_t size = c > SECURITY_APP_CHECK_MAX ? SECURITY_APP_CHECK_MAX : (size_t)c;
         if (size > 0 && !user_range_ok(b, size))
             return -EFAULT;
+        if ((err = security_check_budget(me.uid, SECURITY_BUDGET_APP_CHECK)) < 0)
+            return err;                 /* (check_budget.c, G8) */
         char *text = kmalloc(size > 0 ? size : 1);
         if (text == NULL)
             return -ENOMEM;
@@ -662,6 +676,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return security_service_done(a, (int64_t)b);
     case ACCOUNT_SVC_FIRST ... ACCOUNT_SVC_LAST:
         return accounts_service_syscall(op, a, b, c);
+    case AGENT_FIRST ... AGENT_LAST:
+        return agent_syscall(op, a, b, c, d);   /* security/agents.c */
     default:
         return -EINVAL;
     }

@@ -199,6 +199,11 @@ void netdev_stack_timer(uint64_t when_ms);
 #define NETDEV_SAFETY_IDLE_MS   5000
 /* Polling only (no interrupt seen yet): how often. */
 #define NETDEV_POLL_NO_IRQ_MS   10
+/* The same card with no link (no cable): a cable plugged in is noticed
+ * within a second, and nothing can arrive meanwhile. On the Legion the
+ * RTL8168, whose interrupts don't arrive (K114), cost 91 wake-ups a
+ * second idle at 10 ms (power report, 15 December 2026). */
+#define NETDEV_POLL_NO_IRQ_IDLE_MS 1000
 
 /* The network-off switch (net/netaccess.h, docs/AI.md P5): while on,
  * nothing is sent (-ENETDOWN) and what arrives is dropped (rx_dropped),
@@ -209,6 +214,9 @@ bool netdev_offline(void);
 /* Tests and the benchmark: how many laps the net thread has made, and
  * how many ran the stack's timers. */
 void netdev_thread_stats(uint64_t *laps, uint64_t *stack_ticks);
+/* Tests: when the net thread must next look at `dev` after a lap at
+ * `now` (no frames, no interrupts in that lap). */
+uint64_t netdev_test_adapter_deadline(struct netdev *dev, uint64_t now);
 
 /* Grows whenever an adapter's link or address changes (NET_STATUS). */
 uint64_t netdev_generation(void);

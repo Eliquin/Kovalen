@@ -274,7 +274,7 @@ static void log_checks(struct ktest_context *ktest_ctx, struct sock *l,
     KCHECK_EQ(strcmp(tcp->program, "sockettest"), 0);
     KCHECK(tcp->start_ms != 0 && tcp->end_ms == 0);
     /* Another account sees none of it; its own does. */
-    struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS });
+    struct cred old = cred_set_current((struct cred){ UID_USER + 1, GID_USERS, 0 });
     long other = netlog_collect(list, max);
     bool leaked = false;
     for (long i = 0; i < other && (size_t)i < max; i++)
@@ -329,4 +329,37 @@ KTEST(connection_log_shows_a_programs_connections_to_its_account)
         sock_close(a);
     sock_close(l);
     KCHECK(list != NULL);
+}
+
+/* The network's service threads sleep until there is work - since G7 for
+ * minutes on an idle machine - and say so (an IDLE wait, K126), so the
+ * hang watchdog never takes them for hung. On the Legion it once did:
+ * "hung thread: 'inet' waits for 'inet' for 120 s" (15 December 2026).
+ * Whenever one of them is seen in a wait no deadline ends and nothing
+ * interrupts, that wait must be idle. */
+KTEST(net_threads_sleeping_without_end_say_they_are_idle)
+{
+    struct thread_wait_info *waits = kcalloc(256, sizeof *waits);
+    KCHECK(waits != NULL);
+    if (waits == NULL)
+        return;
+    static const char *const names[] = { "net", "inet" };
+    unsigned seen = 0;
+    for (int round = 0; round < 20; round++) {
+        size_t n = thread_wait_snapshot(waits, 256);
+        for (size_t i = 0; i < n; i++) {
+            for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+                if (strcmp(waits[i].name, names[k]) != 0 || !waits[i].kernel)
+                    continue;
+                if (waits[i].interruptible == 0 && !waits[i].has_deadline &&
+                    waits[i].queue != 0) {
+                    seen++;
+                    KCHECK(waits[i].idle);
+                }
+            }
+        }
+        thread_sleep_ms(100);
+    }
+    kprintf("      %u endless sleeps of the net threads seen, all idle\n", seen);
+    kfree(waits);
 }

@@ -70,8 +70,10 @@ int  netaccess_check(const char *what);
 int  netaccess_set_off(bool off);
 bool netaccess_is_off(void);
 
-/* SYS_NET's NET_REPORT, NET_OFF and NET_CONN_LOG (net.c passes them on). */
-int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2);
+/* SYS_NET's NET_REPORT, NET_OFF and NET_CONN_LOG, and G7b's NET_APP_USAGE
+ * and NET_APP_CAP (each app's network use and its cap: netlog.h) - net.c
+ * passes them on. */
+int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3);
 
 /* Tests: forget which apps were already logged as undeclared, and the
  * counters (so a test sees its own log lines). */

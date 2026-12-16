@@ -13,12 +13,14 @@
  * Its job is small on purpose - a service that is hard to get wrong:
  * it asks the kernel for work (SECURITY_SERVICE_WAIT) and does it.
  *   REPLACE  write a whole file atomically: NAME.new, synced to the disk,
- *            then renamed over NAME, so a crash leaves the old file or
- *            the new one, never half of one. (FAT can't rename over a
- *            file: NAME goes first; a crash right then leaves NAME.new,
- *            which the kernel reads.)
- *   APPEND   add lines to the security log; at SECURITY_LOG_ROTATE
- *            bytes the log becomes security.log.old first.
+ *            then put in NAME's place in one step (file_replace), so a
+ *            crash leaves the old file or the new one, never half of one.
+ *            A NAME.new a crash leaves is dealt with by the kernel at the
+ *            next attach of the store (security/store.c, G8).
+ *   APPEND   add lines to one of the store's logs (security.log,
+ *            reports.log, an agent's agent-UID-NAME.log); at
+ *            SECURITY_LOG_ROTATE bytes the log is rotated first, keeping
+ *            SECURITY_LOG_KEEP old copies (.old, .old.2, ...).
  * Every request is answered (SECURITY_SERVICE_DONE) with 0 or the error.
  *
  * Started by hand (`run securityk`) it is not the protected service: the
@@ -109,16 +111,39 @@ static int save_only(const char *path, const char *number)
     return err < 0 ? 1 : 0;
 }
 
+/* The name of old copy `n` of `path`: 1 is PATH.old, n > 1 PATH.old.N
+ * (abi/security.h, APPEND). False if it doesn't fit. */
+static bool old_copy(const char *path, unsigned n, char *out)
+{
+    size_t len = n == 1 ? (size_t)snprintf(out, FILE_PATH_MAX, "%s.old", path)
+                        : (size_t)snprintf(out, FILE_PATH_MAX, "%s.old.%u", path, n);
+    return len < FILE_PATH_MAX;
+}
+
+/* PATH grown past SECURITY_LOG_ROTATE: each old copy one older (the
+ * oldest goes), PATH the newest old copy. Each step one rename, so a
+ * power cut in between loses no line (at worst a copy's name is free).
+ * Errors are not fatal: the append goes on, into PATH as it is. */
+static void rotate(const char *path)
+{
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    if (!old_copy(path, SECURITY_LOG_KEEP, to))
+        return;
+    file_delete(to);
+    for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--) {
+        if (!old_copy(path, n - 1, from) || !old_copy(path, n, to))
+            return;
+        file_rename(from, to);          /* -ENOENT: not that many yet */
+    }
+    if (old_copy(path, 1, to))
+        file_rename(path, to);
+}
+
 static int append(const char *path, const void *data, size_t size)
 {
     struct file_info info;
-    if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE) {
-        char old[FILE_PATH_MAX];
-        if ((size_t)snprintf(old, sizeof old, "%s.old", path) < sizeof old) {
-            file_delete(old);
-            file_rename(path, old);
-        }
-    }
+    if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE)
+        rotate(path);
     int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_APPEND);
     if (h < 0)
         return h;

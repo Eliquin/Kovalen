@@ -39,6 +39,16 @@ static int k_store_replace(const void *data, size_t size)
     return (int)syscall3(SYS_SECURITY, ACCOUNT_SVC_STORE_REPLACE, data, size);
 }
 
+static int k_store_set_aside(void)
+{
+    return (int)syscall1(SYS_SECURITY, ACCOUNT_SVC_STORE_SET_ASIDE);
+}
+
+static void k_pause_ms(uint64_t ms)
+{
+    sleep_ms(ms);
+}
+
 static int k_publish(const struct account_svc_entry *list, size_t count)
 {
     return (int)syscall3(SYS_SECURITY, ACCOUNT_SVC_PUBLISH, list, count);
@@ -84,6 +94,8 @@ static int64_t k_recall(void *out, size_t size)
 static const struct accountk_io kernel_io = {
     .store_read = k_store_read,
     .store_replace = k_store_replace,
+    .store_set_aside = k_store_set_aside,
+    .pause_ms = k_pause_ms,
     .publish = k_publish,
     .event = k_event,
     .random = k_random,

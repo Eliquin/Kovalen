@@ -12,7 +12,8 @@
  * Secure Boot off by design (only release sticks are signed).
  *
  * Also once per login: root's password is still the recovery key of the
- * encrypted homes (session/vault.h) - change it.
+ * encrypted homes (session/vault.h) - change it; and this session's
+ * Settings can't be saved (/config is read-only: session/homes.c).
  *
  * And at root's first desktop of a login: "Keep your files on this
  * stick?" (keep_files_offer): `keepfiles --login` asks the kernel whether
@@ -61,10 +62,16 @@ void boot_warning_once(void)
      * root's password): at every login until root chooses another. */
     struct login_info login;
     struct account_entry me;
-    if (login_info(&login) == 0 && (login.flags & LOGIN_FLAG_RECOVERY_KEY) &&
-        identity(&me) == 0 && me.uid == 0)
+    bool have_login = login_info(&login) == 0;
+    if (have_login && (login.flags & LOGIN_FLAG_RECOVERY_KEY) && identity(&me) == 0 &&
+        me.uid == 0)
         notify("Change root's password", "It is still the recovery key. Settings > Users > "
                "Change Password, or passwd.", "info");
+    /* The kernel could not show this person's Settings as /config: it is
+     * read-only this session (session/homes.c, show_config_locked). */
+    if (have_login && (login.flags & LOGIN_FLAG_NO_SETTINGS))
+        notify("Settings can't be saved", "Your Settings folder could not be opened, so "
+               "changes are not kept this session. See the log.", "info");
 }
 
 void keep_files_offer(void)

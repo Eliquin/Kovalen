@@ -261,7 +261,7 @@ KTEST(largest_free_run_is_a_real_contiguous_block)
 KTEST(process_details_count_file_traffic_for_its_own_account)
 {
     const char *argv[] = { "filetest" };
-    struct cred user = CRED_USER, root = CRED_ROOT, other = { UID_USER + 1, GID_USERS };
+    struct cred user = CRED_USER, root = CRED_ROOT, other = { UID_USER + 1, GID_USERS, 0 };
     struct process *p;
     KCHECK_EQ(process_spawn_as("filetest", argv, 1, NULL, "/", 0, &user, &p), 0);
     int code = -1;

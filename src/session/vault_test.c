@@ -244,8 +244,8 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK(!vault_scan());
     KCHECK_EQ(account_create("ktvalice", "alice pw", &alice), 0);
     KCHECK_EQ(account_create("ktvbob", "bob pw", &bob), 0);
-    as_alice = (struct cred){ alice, alice };
-    as_bob = (struct cred){ bob, bob };
+    as_alice = (struct cred){ alice, alice, 0 };
+    as_bob = (struct cred){ bob, bob, 0 };
     KCHECK_EQ(homes_create("ktvalice", alice), 0);
     KCHECK_EQ(homes_create("ktvbob", bob), 0);
     KCHECK_EQ(put(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"), 0);
@@ -343,6 +343,9 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK_EQ(account_delete("ktvbob"), 0);
     KCHECK(!vault_has_slot("ktvbob"));
     KCHECK_EQ(restart(), 0);
+    /* Locked: no account can be deleted (the file is inside; G8). */
+    KCHECK(vault_scan() && !vault_is_open());
+    KCHECK_EQ(account_delete("ktvalice"), -EBUSY);
     /* (-ENOKEY when the "restart" put /home back on a FAT32 disk whose
      * accounts file still has him: no key, and his password - true.) */
     int bob_err = account_check_password("ktvbob", "bob pw", NULL);
@@ -353,14 +356,17 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK_EQ(restart(), 0);                  /* (bob's try forgotten) */
     for (int i = 0; i < 3; i++)
         account_check_password("ktvalice", "guess", NULL);
-    KCHECK_EQ(vault_wait_ms(), 0u);
+    KCHECK_EQ(vault_wait_ms("ktvalice"), 0u);
     for (int i = 0; i < 1; i++)
         account_check_password("ktvalice", "guess", NULL);
-    KCHECK(vault_wait_ms() > 0);
+    KCHECK(vault_wait_ms("ktvalice") > 0);
+    /* Per name (G8): another name is not kept waiting by alice's. */
+    KCHECK_EQ(vault_wait_ms("ktvbob"), 0u);
+    KCHECK_EQ(account_check_password("ktvbob", "guess", NULL), -EACCES);
     KCHECK_EQ(account_check_password("ktvalice", "alice pw 2", NULL), -EAGAIN);
     KCHECK(!vault_is_open());
     vault_get_status(&st);
-    KCHECK_EQ(st.failures, 4u);
+    KCHECK_EQ(st.failures, 5u);
     KCHECK_EQ(restart(), 0);                  /* (the wait forgotten) */
 
     /* Root's password forgotten: the recovery key (spelled loosely) opens

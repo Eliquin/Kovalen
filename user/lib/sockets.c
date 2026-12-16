@@ -115,8 +115,10 @@ int socket_firewall_warning(int s, const char *program)
     const char *proto = type == SOCKET_STREAM ? "tcp" : "udp";
     if (answer == NET_FW_CHECK_BLOCKED)
         printf("%s: the firewall blocks %s port %u: other machines can't reach it, only this "
-               "one. To allow it (as root): firewall allow %s %u\n", program,
-               type == SOCKET_STREAM ? "TCP" : "UDP", local.port, proto, local.port);
+               "one. To allow it (as root): firewall allow %s %u (on Home networks; add "
+               "'profile all' for every network). Why: firewall explain %s 1.2.3.4:%u\n",
+               program, type == SOCKET_STREAM ? "TCP" : "UDP", local.port, proto, local.port,
+               proto, local.port);
     else if (answer == NET_FW_CHECK_SOME)
         printf("%s: the firewall lets only some networks reach %s port %u "
                "(see: firewall status)\n", program, type == SOCKET_STREAM ? "TCP" : "UDP",

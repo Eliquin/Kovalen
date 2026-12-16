@@ -51,7 +51,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             CHECK(apps_gen_ok(entries[i].gen));
             CHECK(apps_program_ok(entries[i].program));
             CHECK(strchr(entries[i].name, '/') == NULL);
-            CHECK(strstr(entries[i].program, "..") == NULL);
+            /* Never a path step "." or "..": no part of the program's
+             * path starts with a dot ("bin/paint..lf" is only a name). */
+            CHECK(strstr(entries[i].program, "/.") == NULL);
             CHECK(entries[i].program[0] != '/' && entries[i].program[0] != '.');
             for (size_t k = 0; k < i; k++)
                 CHECK(strcmp(entries[k].name, entries[i].name) != 0);

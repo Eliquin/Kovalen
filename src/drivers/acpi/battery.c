@@ -185,7 +185,7 @@ int battery_set_lid_action(uint32_t action)
         return -EINVAL;
     if (!running)
         return -ENODEV;
-    struct cred who = { 0, 0 };
+    struct cred who = { 0, 0, 0 };
     bool logged_in = session_user(NULL, 0, &who);
     uint64_t flags = spin_lock_irqsave(&state_lock);
     bool changed = lid_action != action;

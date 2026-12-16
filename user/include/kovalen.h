@@ -575,6 +575,22 @@ static inline int net_set_off(bool off)
 /* The connection log: up to `max` records; how many there are to see. */
 static inline int net_conn_log(struct net_conn_record *out, size_t max)
 { return (int)syscall3(SYS_NET, NET_CONN_LOG, out, max); }
+/* G7b, the firewall's guard: the sources blocked now (newest first; up to
+ * `max`; how many there are), its counters, and lifting a block (root;
+ * address 0: all). */
+static inline int net_guard_list(struct net_guard_entry *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_GUARD_LIST, out, max); }
+static inline int net_guard_status(struct net_guard_status *out)
+{ return (int)syscall3(SYS_NET, NET_GUARD_STATUS, out, sizeof *out); }
+static inline int net_guard_unblock(uint32_t address)
+{ return (int)syscall2(SYS_NET, NET_GUARD_UNBLOCK, address); }
+/* G7b, each app's network use (root and the person logged in), and root's
+ * cap on an app in bytes per hour (0: none; NET_APP_SYSTEM_NAME for the
+ * system's programs). Over its cap an app's sends fail with -EDQUOT. */
+static inline int net_app_usage(struct net_app_usage *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_APP_USAGE, out, max); }
+static inline int net_app_cap(const char *app, uint64_t bytes_per_hour)
+{ return (int)syscall4(SYS_NET, NET_APP_CAP, app, strlen(app), bytes_per_hour); }
 
 /* ---------------------------------------------------------------------------
  * Sockets (abi/socket.h explains every operation and error). Each returns

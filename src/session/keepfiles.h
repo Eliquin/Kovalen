@@ -78,6 +78,11 @@ int  keepfiles_choose(uint32_t choice, const struct cred *who);
 int  keepfiles_start(const struct disk_keep_request *req, const struct cred *who);
 /* How it goes; the recovery key is given once (then wiped). */
 int  keepfiles_status(struct disk_keep_status *out, const struct cred *who);
+/* The status (with its recovery key) reached the program: the key is
+ * wiped from the kernel now, never before (G8). */
+void keepfiles_recovery_key_delivered(const struct disk_keep_status *given);
+/* For tests: the status's recovery key ("" or NULL: none). */
+void keepfiles_test_set_recovery_key(const char *key);
 
 /*
  * The setup itself, synchronously (the background thread, `homes stick

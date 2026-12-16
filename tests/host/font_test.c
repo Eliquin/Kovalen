@@ -273,7 +273,25 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* 1. The same fonts as when they were compiled in. */
+    if (argc > 2 && strcmp(argv[2], "--display") == 0) {
+        /* The Display file: its one font, as drawn in December 2026. */
+        CHECK(count == 1);
+        if (count == 1) {
+            CHECK((int)fonts[0].style == font_golden_display.style &&
+                  fonts[0].font.size == font_golden_display.size);
+            CHECK(font_golden_content(&fonts[0].font) == font_golden_display.content);
+            CHECK(font_golden_drawn(&fonts[0].font, pixels) == font_golden_display.drawn);
+        }
+        if (failures == 0)
+            printf("    the Display file: 1 font, %zu bytes, as drawn\n", file_size);
+        return failures != 0;
+    }
+
+    /* 1. The same fonts as when they were compiled in - and no style an
+     * older reader refuses (fontpack.h: Display has a file of its own,
+     * because a program built before it refused the whole file). */
+    for (size_t i = 0; i < count; i++)
+        CHECK(fonts[i].style <= GFX_FONT_MONO);
     CHECK(count == FONT_GOLDEN_COUNT);
     for (size_t g = 0; g < FONT_GOLDEN_COUNT; g++) {
         const struct gfx_font *font = NULL;

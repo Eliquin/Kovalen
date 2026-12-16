@@ -13,6 +13,8 @@
  *     the boot area and the other disks are byte for byte as before. A
  *     setup cut between the partition and a READY volume is offered again
  *     and finished on the same partition.
+ *
+ * keepfiles_unmounts_only_the_sticks_boot_partitions: see at its body.
  */
 #include "test/ktest.h"
 #include "session/keepfiles.h"
@@ -23,6 +25,9 @@
 #include "block/bootdisk.h"
 #include "block/ptable.h"
 #include "block/crypt.h"
+#include "fs/fat.h"
+#include "fs/storage.h"
+#include "fs/vfs.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
@@ -441,6 +446,111 @@ KTEST(keepfiles_sets_up_the_boot_stick_without_usbdisk_rw)
     drop_disk(&twin);
     drop_disk(&stick);
     drop_disk(&nvme);
+    drop_disk(&other);
+    bootdisk_pretend(NULL);
+    keepfiles_test_mode(false);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
+/*
+ * keepfiles_unmounts_only_the_sticks_boot_partitions (G8 item 7)
+ *     The partition step asks the disk manager to unmount what is in the
+ *     way (DISK_REQ_UNMOUNT_FIRST), and only the stick's boot partitions
+ *     may be (DISK_REQ_UNMOUNT_BOOT_ONLY). A stick whose EFI partition
+ *     holds a FAT32 volume, mounted as the desktop mounts it, next to
+ *     another disk with a mounted volume: the setup unmounts the EFI
+ *     partition and nothing else - the other disk's volume stays mounted,
+ *     its file readable. And the flag itself: a job with it on the other
+ *     disk (its volume is not a boot partition) is refused before
+ *     anything is unmounted.
+ */
+#define BIG_STICK (192u * 2048)
+#define BIG_IMAGE (72u * 2048 + 100)   /* the EFI partition: ~36 MiB, FAT32's minimum is 33 */
+
+static void boot_only_body(struct ktest_context *ktest_ctx)
+{
+    struct cred root = CRED_ROOT;
+    uint8_t guid[16];
+    char device[BLOCK_NAME_MAX], key[CRYPT_RECOVERY_TEXT], reply[160];
+    KCHECK(stick != NULL && other != NULL);
+    KCHECK_EQ(bootdisk_test_write_iso_stick(stick, BIG_IMAGE, guid), 0);
+    /* The EFI partition formatted before the stick is the boot medium
+     * (its boot area is never written after that). */
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    struct block_device *esp = block_get("ktkbigp2");
+    KCHECK(esp != NULL);
+    int formatted = fat_format(esp, "KTBOOT");
+    block_put(esp);
+    KCHECK_EQ(formatted, 0);
+    memcpy(media.gpt_disk_uuid, guid, 16);
+    bootdisk_pretend(&media);
+    KCHECK_EQ(block_scan_partitions(stick), 3);
+    KCHECK_EQ(stick->boot_end, BIG_IMAGE);
+    esp = block_get("ktkbigp2");
+    KCHECK(esp != NULL);
+    int mounted = storage_mount(esp, "/tmp/ktkboot", NULL);
+    block_put(esp);
+    KCHECK_EQ(mounted, 0);
+
+    /* The other disk: a FAT32 volume, mounted, with a file. */
+    KCHECK_EQ(fat_format(other, "KTOTHER"), 0);
+    KCHECK_EQ(storage_mount(other, "/tmp/ktkother", NULL), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/ktkother/keep.txt", FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, "keep", 4), 4);
+    vfs_close(f);
+
+    /* The flag on its own: the other disk's volume is no boot partition. */
+    struct disk_request *r = kzalloc(sizeof *r);
+    KCHECK(r != NULL);
+    r->op = DISK_OP_NEW_TABLE;
+    r->table = DISK_TABLE_GPT;
+    r->flags = DISK_REQ_UNMOUNT_FIRST | DISK_REQ_UNMOUNT_BOOT_ONLY;
+    strlcpy(r->disk, other->name, sizeof r->disk);
+    strlcpy(r->confirm, other->name, sizeof r->confirm);
+    uint64_t id = 0;
+    int started = diskman_start(r, &root, &id, reply, sizeof reply);
+    kfree(r);
+    KCHECK_EQ(started, 0);
+    struct disk_job job;
+    KCHECK_EQ(diskman_wait(id, 60000, &job), 0);
+    KCHECK(job.state != DISK_JOB_DONE);
+    KCHECK_EQ(job.result, -EBUSY);
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_point(other, where), 0);
+
+    /* The setup: the EFI partition unmounted, the other disk not. */
+    KCHECK_EQ(keepfiles_run(0, false, ROOT_PW, 0, device, key, NULL, NULL), 0);
+    secure_zero(key, sizeof key);
+    KCHECK_STR_EQ(device, "ktkbigp4");
+    esp = block_get("ktkbigp2");
+    KCHECK(esp != NULL);
+    int esp_mounted = storage_mount_point(esp, where);
+    block_put(esp);
+    KCHECK_EQ(esp_mounted, -ENOENT);
+    KCHECK_EQ(storage_mount_point(other, where), 0);
+    KCHECK_STR_EQ(where, "/tmp/ktkother");
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole("/tmp/ktkother/keep.txt", 64, &data, &size), 0);
+    KCHECK(size == 4 && memcmp(data, "keep", 4) == 0);
+    kfree(data);
+}
+
+KTEST(keepfiles_unmounts_only_the_sticks_boot_partitions)
+{
+    accounts_test_mode(true);
+    keepfiles_test_mode(true);
+    KCHECK(!vault_scan());
+    memset(&media, 0, sizeof media);
+    stick = new_disk("ktkbig", BIG_STICK);
+    other = new_disk("ktkother", 40u * 2048);
+    boot_only_body(ktest_ctx);
+    vault_test_forget();
+    storage_unmount("/tmp/ktkother");
+    storage_unmount("/tmp/ktkboot");
+    drop_disk(&stick);
     drop_disk(&other);
     bootdisk_pretend(NULL);
     keepfiles_test_mode(false);

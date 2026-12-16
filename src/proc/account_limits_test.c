@@ -32,7 +32,7 @@ static struct process *start_as(uint32_t uid, const char *kind, const char *max,
                                 const char *how)
 {
     const char *argv[] = { "syscalltest", "hold", kind, max, how };
-    struct cred cred = uid == UID_ROOT ? CRED_ROOT : (struct cred){ uid, GID_USERS };
+    struct cred cred = uid == UID_ROOT ? CRED_ROOT : (struct cred){ uid, GID_USERS, 0 };
     struct process *p;
     if (process_spawn_as(argv[0], argv, 5, NULL, "/", 0, &cred, &p) < 0)
         return NULL;
@@ -135,7 +135,7 @@ KTEST(shared_memory_one_account_takes_only_its_share)
     KCHECK(held != NULL);
     if (held == NULL)
         return;
-    struct cred saved = cred_set_current((struct cred){ A, GID_USERS });
+    struct cred saved = cred_set_current((struct cred){ A, GID_USERS, 0 });
     size_t n = 0;
     uint64_t used = 0;
     int err = 0;
@@ -153,7 +153,7 @@ KTEST(shared_memory_one_account_takes_only_its_share)
     KCHECK(one == NULL);
     KCHECK_EQ(err, -ENOMEM);                    /* the system-wide cap's error */
 
-    cred_set_current((struct cred){ B, GID_USERS });
+    cred_set_current((struct cred){ B, GID_USERS, 0 });
     one = shm_create(PAGE_SIZE, &err);          /* someone else: fine */
     KCHECK(one != NULL);
     KCHECK_EQ(account_usage(B, ACCOUNT_SHM_PAGES), 1);

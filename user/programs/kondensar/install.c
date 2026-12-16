@@ -466,6 +466,12 @@ static int cmd_apps_check(const char *name)
                "not as installed. Install it again, as root: install FILE.kapp\n", name);
         return EXIT_CHANGED;
     }
+    if (n == -EAGAIN) {
+        /* Each account may have apps checked a few times, then one every
+         * 2 s (the kernel's budget: security/check_budget.c). */
+        printf("apps check: checked too often just now; try again in a few seconds\n");
+        return EXIT_FAILED;
+    }
     if (n < 0) {
         printf("apps check: %s\n", error_name((int)n));
         return EXIT_FAILED;

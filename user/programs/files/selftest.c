@@ -811,6 +811,21 @@ static void test_drives(void)
     deep.kind = VOLUME_USB;
     CHECK(drive_action_for(&deep, true) == DRIVE_KEEP, "not a mount point: kept");
 
+    /* The drive a partition is on - what "eject the whole drive" groups
+     * by (the Legion lost 8 KiB when one partition of three stayed
+     * mounted, December 2026). */
+    static const char *const drives[][2] = {
+        { "usb1p2", "usb1" }, { "usb1", "usb1" }, { "usb12p10", "usb12" },
+        { "nvme0p3", "nvme0" }, { "sata0p1", "sata0" }, { "ram0", "ram0" },
+        { "usbp1", "usbp1" }, { "", "" },
+    };
+    for (size_t k = 0; k < sizeof drives / sizeof drives[0]; k++) {
+        char d[16];
+        volume_drive_of(drives[k][0], d, sizeof d);
+        CHECK(strcmp(d, drives[k][1]) == 0, "the drive of '%s': '%s', not '%s'", drives[k][0],
+              d, drives[k][1]);
+    }
+
     /* What volume_list says: usb0p1 mounted (already listed), usb1p1
      * ejected, sata1 never mounted, a second stick of the same model. */
     struct volume_device devices[] = {

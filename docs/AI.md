@@ -287,17 +287,19 @@ the resolved text under the file system's lock, after checking under the
 same lock that the folder is still the folder the handle was opened on
 (otherwise -ESTALE). The usual owner and mode checks still apply on top.
 
-How G8 will expose it (a plan, not built): a **folder handle with
-confined rights**. A process gets it from whoever grants the folder (the
-user through the file chooser, or a service starting the agent), as a
-handle like any other (transferable, revocable by closing). Its rights
-say what may be done beneath it: list, read, create, write, delete. A
-system call opening "relative to this handle" always uses the confined
-lookup - there is no flag to turn confinement off - and checks the
-handle's rights before the owner and mode checks. A process started with
-only such handles (no path-based file access) is confined to them.
-Revocation, auditing (FR-12/18) and expiring grants belong to the same
-G8 step.
+What G8 built instead (docs/AGENTS.md section 2.1): a FOLDER GRANT given
+to an agent, checked on the PLACE the VFS resolved for every operation
+(the file system and the path inside it, links followed and ".." taken,
+binds seen through), not on a handle the program passes. The planned
+handle would have confined only the calls made "relative to" it; the
+place check confines every path call an agent's program makes, with no
+call to forget, and keeps the same semantics: another file system
+(a mount) is outside, a link leading out is outside, a rename racing the
+lookup leaves the operation on the place that was checked (the check
+runs under the file system's lock). Rights (read, read-write), expiry,
+revocation that closes open files, and an action record for every
+refusal came in the same step. `vfs_open_beneath` itself stays
+kernel-internal.
 
 ### 6.3 Prompt injection and malicious content
 
@@ -440,7 +442,10 @@ section 11).
 | FR-13 resource controls, for programs | Processes (G4) | **Implemented, tested** | PROCESS_RGROUP_CREATE / _LIMITS / _STATS / _SPAWN / _KILL (abi/process.h): any program may make a group (limits only restrict), start programs in it (children stay in it) and read its numbers; a handle, transferable like any other |
 | FR-13 energy budgets, section 7 (battery) | Drivers (G6, the power kit) | **Basis implemented, tested** | Each resource group now counts an ESTIMATE of the processor package's energy its members used (`rgroup.energy_uj`, `rgroup_get_stats`): once a second the RAPL package energy is shared out by CPU time (`process_energy_round`), and a round conserves it (programs + kernel + unattributed = the package's). It leaves out the screen, Wi-Fi and disks and is labelled an estimate (docs/POWER.md). An energy budget for a group of agent processes can be built on it, as the CPU cap was on CPU time. Not exposed to programs yet: PROCESS_RGROUP_STATS is in the frozen app interface v1 |
 | FR-01 service lifecycle, FR-15 degraded operation | Services (G10) | Exists | initk starts, restarts and gives up on services; a service ending does not stop the system |
-| FR-04 agent identity, FR-05 scoped permissions, FR-12/18 audit | Security (G8), services (G10) | To assess in G8/G10 | Per-user credentials and per-app hashes today; no per-process identity separate from its user yet |
+| FR-04 agent identity | Security (G8) | **Implemented, tested** | An agent is a kernel principal separate from accounts (docs/AGENTS.md): an entry in a registry (name, owner, created, state), its id in every program started as it (`struct cred.agent`) and in everything those start - no call drops, changes or forges it; it runs with its owner's account (never root's). Root makes agents for anyone, a person for themselves; an agent for no one. Agents last the boot (debt) |
+| FR-05 scoped permissions (files, network) | Security, files, network (G8) | **Implemented, tested** | Default nothing; explicit, revocable, optionally timed grants: a folder (read or read-write), judged on the place the VFS resolved (one file system; `..`, links, binds, mounts can't lead out); network destinations, through the firewall (root's rules may name an agent, `agent NAME`; its own grants otherwise; no grant, no socket). A gate refuses every system call outside an agent's lot (screen, input, clipboard, services, disks, sessions...). Taken back: at once, and its open files and sockets no grant covers are closed. Tools: later (debt) |
+| FR-08 task inspection, FR-09 cancellation (agents) | Security (G8) | **Implemented, tested** | `agents` / `AGENT_LIST`, `AGENT_GRANTS`: every agent the caller may see, its state, programs, grants with their use counts, records - also as versioned lines (`agents report`). Pause (its programs held, new ones start held), resume, stop (SIGKILL to all), remove - by root or its owner, never by an agent |
+| FR-12 audit, FR-18 action records | Security (G8) | **Implemented, tested** | Typed records (seq, time, agent, account, program, kind, right, target, result, approval - "none" until the toolkit's dialogs) in a ring per agent and an append-only file per agent in the security store (`agent-UID-NAME.log`): every refusal of a grant, every change. One agent's flood fills only its own (the quota per principal). Security reports have a budget per account and their own ring and file; every store log keeps 4 old copies |
 | FR-13 storage controls, FR-08 inspection | Block layer (G5) | Partly | A group's disk traffic is counted (PROCESS_RGROUP_STATS: disk_read_bytes, disk_written_bytes, as Linux's read_bytes/write_bytes), so a task's storage use can be inspected per group. No storage limit or throttle yet: the counters are what one would be built on |
 | Section 7 (large model files), section 9 | Block layer (G5) | Measured | The block bench's `model_load_1m` reads 256 MiB in 1 MiB calls, as a model file is streamed: ~190 MiB/s under QEMU on a RAM disk, read-ahead combining 16 commands per MiB. The Legion's NVMe numbers and K376-K379 decide what to tune |
 | FR-11 memory controls (deleting for good) | Encrypted volumes (G5) | Basis exists | An encrypted volume is erased for good by destroying its key (the header's slots): no overwriting of the data needed. A per-agent or per-store encrypted volume would make "delete this memory" final; the volume layer is ready, the policy comes with Stage 4 |
@@ -454,7 +459,11 @@ section 11).
 | Section 9 "no hidden network transfers", FR-08 inspection | Network (G7) | **Implemented, tested** | The connection log: every program's sockets - protocol, both ends, bytes each way, start and end, program and app - the last 256 that ended and those open (`NET_CONN_LOG`, `net log`; `src/net/netlog.h`). Root sees all accounts', others their own. Nothing per packet: the counts are the sockets' own |
 | FR-08, an assistant reading the machine | Network (G7) | **Implemented, tested** | One versioned record of the network (`NET_REPORT`, `net status`): each adapter's link, address, gateway, lease and counters, DNS, Wi-Fi's state, signal and network (the name for root and the person logged in), the firewall's drops, the off switch, apps refused or undeclared. Fields are only ever added at the end |
 | P5 offline first | Network (G7) | **Implemented, tested** | The network-off switch (`NET_OFF`, `net off`/`net on`, root): every adapter's gate shut, DHCP addresses given up, Wi-Fi's radio held off (its saved switch unchanged), connections to other machines reset, routing refuses all but this machine; loopback keeps working. The desktop and every app package pass their self-tests with the network off (`app_packages_and_the_desktop_work_with_the_network_off`). Not kept across a restart |
+| FR-05 scoped permissions (where an app may go), FR-04 (a subject for agents) | Firewall (G7b) | **Implemented, tested** | Firewall rules name a SUBJECT: any program, or an installed app by the identity the hash rule checked (`process->net_app`), so a program can't claim one; NET_FW_SUBJECT_AGENT is reserved for agents' identities (refused with -ENOSYS until they exist). An app with outgoing allow rules gets only those (hosts, networks, ports, per profile), checked at connect and at a datagram to an address, never per packet; `strict` makes every app need one. Root only, no app or agent path to change a rule (`src/net/firewall.h`) |
+| FR-12/18 audit, P6 transparency | Firewall (G7b) | **Implemented, tested** | Every rule change, option, Home network, profile change and refusal of an app is a structured security-log record (who, what, which rule, result); packet-driven ones summed up per rule every 10 s or rate-limited. `NET_FW_EXPLAIN` / `firewall explain` says which rule decides a packet or a connection and why, in which profile; `NET_FW_REPORT` is the firewall as one versioned record (profile, network, rules with hits and last use, counters) - for people and agents alike |
 | Section 7: battery (the network) | Network (G7) | **Implemented, measured on QEMU** | The `net` thread sleeps to its next deadline: 90 -> 1 wake-ups a second idle (QEMU's e1000, `net.power`; the Legion's idle 91 came from polling `wlan0`); the `inet` thread 1 -> 0 (docs/POWER.md). To be confirmed on the Legion with `power report` |
+| FR-13 resource controls (network), P8 | Network (G7b) | **Implemented, tested** | Each app's network use: bytes in and out to other machines and over loopback, summed over all the app's processes for the boot, counted where the sockets count theirs (one branch and an add per piece, `src/net/netlog.h`). Root may cap an app in bytes per hour (`NET_APP_CAP`, `net cap APP SIZE`); over it the app's sends fail with -EDQUOT until the hour starts over, receives are never dropped, loopback is never capped (a local model server stays reachable). Read with `NET_APP_USAGE` / `net apps` (root and the person logged in). Caps last the boot; kept with the firewall's settings at G7b's merge |
+| FR-12/FR-18 audit, P6 explainability (the network) | Network (G7b) | **Implemented, tested** | The firewall's scan and flood guard (`src/net/fwguard.h`) blocks a source that probes many closed ports or floods new connections, for a time that doubles with each repeat (1 min to 1 h); every block start, every lifted block and every cap reached or set is a structured security event (rate-limited: 10 blocks a minute, the rest counted and said). Blocks are readable by a program (`NET_GUARD_LIST`: who, why, since when, time left; `NET_GUARD_STATUS`), so an agent can explain why a machine can't connect; `fwguard_blocked()` is what `firewall explain` asks. Root lifts a block (`NET_GUARD_UNBLOCK`, `net unblock`) |
 
 Still to do for resource groups: initk service files naming a group's
 limits (G10); the Task Manager showing groups (with the toolkit).

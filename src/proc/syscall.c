@@ -63,6 +63,7 @@
 #include "mm/pmm.h"
 #include "arch/x86_64/percpu.h"
 #include "lib/panic.h"
+#include "security/agents.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
                                     uint64_t a4, uint64_t a5);
@@ -890,11 +891,16 @@ void syscall_dispatch(struct interrupt_frame *frame)
     uint64_t number = frame->rax;
     int64_t result;
     signal_syscall_enter(frame);        /* which call, for restarting it */
-    if (number < SYS_COUNT && syscall_table[number] != NULL)
+    /* A program running as an AGENT (security/agents.h): only the calls
+     * in an agent's lot (one load and a branch for every other program). */
+    uint32_t agent = thread_current()->cred.agent;
+    if (number >= SYS_COUNT || syscall_table[number] == NULL)
+        result = -ENOSYS;
+    else if (agent != 0 && (result = agent_syscall_gate(agent, number, frame->rdi)) < 0)
+        ;                               /* refused, and recorded */
+    else
         result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx,
                                        frame->r10, frame->r8);
-    else
-        result = -ENOSYS;
     frame->rax = (uint64_t)result;
 
     /* Killed while in the kernel? Then don't go back to the program. A

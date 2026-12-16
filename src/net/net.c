@@ -33,6 +33,7 @@
 #include "net/wifi/wifi_log.h"
 #include "net/inet.h"                 /* ip_init: the layers above */
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "net/service.h"
 #include "net/netaccess.h"
 #include "drivers/net/netdev.h"
@@ -382,7 +383,9 @@ static void icmp_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip
         size_t room = ETH_FRAME_MAX - ETH_HEADER - 20;
         if (length > room)
             return;
-        if (!firewall_allows_ping()) {
+        if (fwguard_refuses(source))
+            return;                             /* G7b: a blocked source (fwguard.h) */
+        if (!firewall_allows_ping(source)) {
             firewall_dropped(FIREWALL_ICMP, source, 0, destination, 0);
             return;
         }
@@ -507,6 +510,11 @@ static uint64_t net_tick(uint64_t now_ms)
     uint64_t fragments = ip_reassembly_expire(now_ms);
     if (fragments < ip_next)
         ip_next = fragments;
+    /* The firewall (G7b): timed rules that ended, the network's profile
+     * when an adapter changed, audit summaries. Outside the locks. */
+    uint64_t firewall_next = firewall_tick(now_ms);
+    if (firewall_next < ip_next)
+        ip_next = firewall_next;
     return ip_next < next ? ip_next : next;
 }
 
@@ -593,6 +601,11 @@ int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
         return -EINVAL;                         /* nobody, everybody, multicast */
     if (timeout_ms > NET_PING_TIMEOUT_MAX)
         timeout_ms = NET_PING_TIMEOUT_MAX;
+    /* The firewall's rules for what goes out (G7b): a block rule, or an
+     * app's list, may refuse it (-EACCES). Before any lock. */
+    int refused = firewall_outgoing(FIREWALL_ICMP, address, 0, true);
+    if (refused < 0)
+        return refused;
     uint64_t deadline = timer_deadline_ms(timeout_ms);
 
     uint64_t flags = spin_lock_irqsave(&net_lock);
@@ -989,7 +1002,11 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);
     if (op >= NET_REPORT && op <= NET_CONN_LOG)
-        return netaccess_syscall(op, a1, a2);
+        return netaccess_syscall(op, a1, a2, a3);
+    if (op >= NET_GUARD_FIRST && op <= NET_GUARD_LAST)     /* G7b (fwguard.h) */
+        return fwguard_syscall(op, a1, a2);
+    if (op >= NET_APP_FIRST && op <= NET_APP_LAST)         /* G7b (netlog.h) */
+        return netaccess_syscall(op, a1, a2, a3);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;

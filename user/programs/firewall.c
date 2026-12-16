@@ -1,66 +1,58 @@
 /*
- * firewall - what may reach this machine from the network.
+ * firewall - what may reach this machine from the network, and what its
+ * apps may reach (src/net/firewall.h; the rule model G7b).
  *
- *   firewall                     on or off, pings, the rules, the counters
- *                                (= firewall status)
- *   firewall allow RULE          let new connections / datagrams in:
- *       firewall allow tcp 80
- *       firewall allow udp 5000-5010
- *       firewall allow tcp 22 from 192.168.1.0/24
- *   firewall remove RULE         take that rule away again (also: deny)
- *   firewall ping on | off       answer pings from other machines, or not
- *   firewall on | off            filter, or let everything in (not wise)
+ *   firewall                     on or off, the profile, the network, the
+ *                                rules, the counters (= firewall status)
+ *   firewall allow RULE          add a rule (root):
+ *   firewall block RULE
+ *       firewall allow tcp 80                       in, Home networks
+ *       firewall allow in tcp 22 from 192.168.1.0/24 profile all
+ *       firewall allow out tcp 443 to 1.2.3.0/24 app mail
+ *       firewall block both with 10.0.0.5
+ *       firewall allow in tcp 8080 app httpd for 30m
+ *   firewall remove ID | RULE    take a rule away (also: deny)
+ *   firewall rules               every rule: id, hits, last use, end
+ *   firewall explain PROTO ADDRESS[:PORT] [in|out] [app NAME] [reply]
+ *                                which rule decides, and why
+ *   firewall network             the network now, its profile, the Home ones
+ *   firewall network home|public mark the network now Home, or forget it
+ *   firewall ping on | off       answer pings on Home networks, or not
+ *   firewall strict on | off     every app needs an outgoing allow rule
+ *   firewall on | off            filter what comes in, or let it all in
+ *   firewall report              the record, as key=value lines (agents)
  *   firewall drops               the last packets it dropped, newest first
  *   firewall check tcp|udp PORT  could another machine reach that port?
  *   firewall clear               zero the counters, forget the drops
  *
- * How it decides (src/net/firewall.h): replies to this machine's own
- * traffic always come in; new connections and datagrams only to ports
- * allowed here; everything else is dropped without an answer. Anyone may
- * look; changing it is for root. The kernel logs every change and keeps
- * the rules in root's settings (/config/firewall.conf), read at boot.
+ * Anyone may look and ask; changing it is root's. The kernel logs and
+ * audits every change and keeps the rules in root's settings
+ * (/home/root/Settings/firewall.conf), read at boot.
  */
 #include "kovalen.h"
 #include "sockets.h"
+
+/* The record and every rule (NET_FW_REPORT). */
+static uint8_t record[sizeof(struct net_fw_report) +
+                      NET_FW_RULES2_MAX * sizeof(struct net_fw_rule2)];
 
 static void print_address(uint32_t a)
 {
     printf("%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
 }
 
-static int status(void)
+/* "12s", "5m", "3h", "2d": a duration in ms, roughly. */
+static void print_span(uint64_t ms)
 {
-    struct net_fw_status st;
-    int err = firewall_status(&st);
-    if (err < 0) {
-        printf("firewall: %s\n", error_name(-err));
-        return 1;
-    }
-    if (st.flags & NET_FW_ENABLED)
-        printf("The firewall is ON: other machines reach only the ports allowed below.\n");
+    uint64_t s = ms / 1000;
+    if (s < 120)
+        printf("%lus", (unsigned long)s);
+    else if (s < 2 * 3600)
+        printf("%lum", (unsigned long)(s / 60));
+    else if (s < 2 * 86400)
+        printf("%luh", (unsigned long)(s / 3600));
     else
-        printf("The firewall is OFF: every port is open to the network.\n");
-    printf("Pings from other machines: %s\n",
-           (st.flags & NET_FW_PING) || !(st.flags & NET_FW_ENABLED) ? "answered" : "not answered");
-    static struct net_fw_rule rules[NET_FW_RULES_MAX];
-    int n = firewall_rules(rules, NET_FW_RULES_MAX);
-    if (n <= 0) {
-        printf("Allowed: nothing (replies to this machine's own traffic always come in)\n");
-    } else {
-        printf("Allowed:\n");
-        for (int i = 0; i < n && i < NET_FW_RULES_MAX; i++) {
-            char text[NET_FW_RULE_TEXT_MAX];
-            net_fw_rule_format(&rules[i], text, sizeof text);
-            printf("  %s\n", text);
-        }
-    }
-    printf("Dropped: %lu TCP, %lu UDP, %lu ping(s); let in by a rule: %lu\n",
-           (unsigned long)st.dropped_tcp, (unsigned long)st.dropped_udp,
-           (unsigned long)st.dropped_icmp, (unsigned long)st.allowed);
-    printf("Rules kept in: %s%s%s\n", st.store,
-           (st.flags & NET_FW_LOADED) ? "" : " (not read yet)",
-           (st.flags & NET_FW_UNSAVED) ? " (a change is not saved yet)" : "");
-    return 0;
+        printf("%lud", (unsigned long)(s / 86400));
 }
 
 static int complain(int err, const char *what)
@@ -68,19 +60,164 @@ static int complain(int err, const char *what)
     if (err == -EPERM)
         printf("firewall: only root may change the firewall (try: sudo firewall %s)\n", what);
     else if (err == -EEXIST)
-        printf("firewall: that rule is there already\n");
+        printf("firewall: that is there already\n");
     else if (err == -ENOENT)
-        printf("firewall: there is no such rule (see: firewall status)\n");
+        printf("firewall: there is no such rule or network (see: firewall rules, "
+               "firewall network)\n");
     else if (err == -ENOSPC)
-        printf("firewall: too many rules (at most %d)\n", NET_FW_RULES_MAX);
+        printf("firewall: too many (at most %d rules, %d Home networks)\n", NET_FW_RULES2_MAX,
+               NET_FW_NETWORKS_MAX);
+    else if (err == -ENOSYS)
+        printf("firewall: agents can't be named in rules yet\n");
     else
         printf("firewall: %s\n", error_name(-err));
     return 1;
 }
 
-/* The words from argv[first] on, as one rule. */
-static bool rule_from(int argc, char **argv, int first, struct net_fw_rule *out, char *text,
-                      size_t size)
+static const struct net_fw_report *read_record(int *err)
+{
+    *err = firewall_report(record, sizeof record);
+    return *err < 0 ? NULL : (const struct net_fw_report *)record;
+}
+
+static const struct net_fw_rule2 *record_rule(const struct net_fw_report *r, uint32_t i)
+{
+    return (const struct net_fw_rule2 *)(record + r->rule_offset + (size_t)i * r->rule_size);
+}
+
+static void print_ssid(const struct net_fw_network *n)
+{
+    putchar('"');
+    for (size_t i = 0; i < n->ssid_len && i < sizeof n->ssid; i++) {
+        uint8_t c = n->ssid[i];
+        if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\')
+            putchar(c);
+        else
+            printf("\\x%02x", c);
+    }
+    putchar('"');
+}
+
+static void print_network(const struct net_fw_network *n)
+{
+    if (n->flags & NET_FW_NETWORK_WIRELESS) {
+        printf("Wi-Fi ");
+        if (n->flags & NET_FW_NETWORK_SSID_HIDDEN)
+            printf("(name hidden)");
+        else
+            print_ssid(n);
+    } else {
+        printf("wired");
+    }
+    if (n->gateway != 0) {
+        printf(", gateway ");
+        print_address(n->gateway);
+    }
+    if (n->flags & NET_FW_NETWORK_UNKNOWN)
+        printf(" (its MAC address isn't known yet)");
+    else if (!(n->flags & NET_FW_NETWORK_MAC_HIDDEN))
+        printf(" (%02x:%02x:%02x:%02x:%02x:%02x)", n->gateway_mac[0], n->gateway_mac[1],
+               n->gateway_mac[2], n->gateway_mac[3], n->gateway_mac[4], n->gateway_mac[5]);
+}
+
+static void print_rule(const struct net_fw_rule2 *r, uint64_t now, bool counters_hidden)
+{
+    char text[NET_FW_RULE2_TEXT_MAX];
+    struct net_fw_rule2 shown = *r;
+    shown.duration_s = 0;                       /* the end is said below */
+    net_fw_rule2_format(&shown, text, sizeof text);
+    printf("  #%-4u %s", r->id, text);
+    if (r->expires_ms != 0) {
+        printf("  (ends in ");
+        print_span(r->expires_ms > now ? r->expires_ms - now : 0);
+        printf(")");
+    }
+    if (r->flags & NET_FW_RULE_TEMPORARY)
+        printf("  (the kernel's, not saved)");
+    if (counters_hidden && r->subject_kind != NET_FW_SUBJECT_ANY) {
+        printf("  [counters: root only]\n");
+        return;
+    }
+    printf("  [%lu hit%s", (unsigned long)r->hits, r->hits == 1 ? "" : "s");
+    if (r->last_used_ms != 0 && r->last_used_ms <= now) {
+        printf(", last ");
+        print_span(now - r->last_used_ms);
+        printf(" ago");
+    }
+    printf("]\n");
+}
+
+static int rules(void)
+{
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "rules");
+    uint64_t now = uptime_ms();
+    if (r->rules_written == 0) {
+        printf("No rules. Replies to this machine's own traffic always come in; nothing "
+               "else does.\n");
+        return 0;
+    }
+    printf("Rules (block rules win; firewall explain says which one decides):\n");
+    for (uint32_t i = 0; i < r->rules_written; i++)
+        print_rule(record_rule(r, i), now, (r->flags & NET_FW_REPORT_REDACTED) != 0);
+    if (r->rule_count > r->rules_written)
+        printf("  ... and %u more\n", r->rule_count - r->rules_written);
+    return 0;
+}
+
+static int status(void)
+{
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "status");
+    bool home = r->profile == NET_FW_PROFILE_HOME;
+    if (r->flags & NET_FW_ENABLED)
+        printf("The firewall is ON: other machines reach only what the rules allow.\n");
+    else
+        printf("The firewall is OFF: every port is open (block rules still hold).\n");
+    printf("Profile: %s", home ? "Home" : "Public");
+    if (r->networks_up == 0)
+        printf(" (no network)");
+    else {
+        printf(" - ");
+        print_network(&r->network);
+        if (r->networks_up > 1)
+            printf(" and %u more", r->networks_up - 1);
+    }
+    printf("\n");
+    if (!home)
+        printf("  A Public network gets nothing in but what a rule for Public allows, and no "
+               "pings.\n  At home? As root: firewall network home\n");
+    printf("Pings from other machines: %s\n",
+           !(r->flags & NET_FW_ENABLED) ? "answered (the firewall is off)"
+           : !home ? "not answered (Public)"
+           : (r->flags & NET_FW_PING) ? "answered" : "not answered");
+    if (r->flags & NET_FW_STRICT)
+        printf("Strict: every app needs an outgoing allow rule.\n");
+    if (r->flags & NET_FW_FORCED)
+        printf("NOTE: firewall.conf was damaged; the firewall failed safe (on, no pings, "
+               "strict as needed). Check the rules: a damaged block rule can't be given "
+               "back.\n");
+    rules();
+    printf("Dropped: %lu TCP, %lu UDP, %lu ping(s); let in by a rule: %lu; stopped by block "
+           "rules: %lu in, %lu out; apps refused: %lu\n",
+           (unsigned long)r->dropped_tcp, (unsigned long)r->dropped_udp,
+           (unsigned long)r->dropped_icmp, (unsigned long)r->allowed,
+           (unsigned long)r->blocked_in, (unsigned long)r->blocked_out,
+           (unsigned long)r->app_refused);
+    struct net_fw_status st;
+    if (firewall_status(&st) == 0)
+        printf("Rules kept in: %s%s%s\n", st.store,
+               (st.flags & NET_FW_LOADED) ? "" : " (not read yet)",
+               (st.flags & NET_FW_UNSAVED) ? " (a change is not saved yet)" : "");
+    return 0;
+}
+
+/* The words from argv[first] on, as one line of text. */
+static bool join(int argc, char **argv, int first, char *text, size_t size)
 {
     size_t n = 0;
     text[0] = '\0';
@@ -93,24 +230,76 @@ static bool rule_from(int argc, char **argv, int first, struct net_fw_rule *out,
         memcpy(text + n, argv[i], len + 1);
         n += len;
     }
-    return net_fw_rule_parse(text, out);
+    return true;
 }
 
-static int change_rule(int argc, char **argv, bool add)
+static int add_rule(int argc, char **argv)
 {
-    struct net_fw_rule rule;
-    char text[128];
-    if (argc < 3 || !rule_from(argc, argv, 2, &rule, text, sizeof text)) {
-        printf("firewall: a rule is \"tcp PORT\", \"udp FIRST-LAST\" or "
-               "\"tcp PORT from NETWORK/BITS\", e.g. firewall %s tcp 8080\n", argv[1]);
+    char text[256];
+    struct net_fw_rule2 rule;
+    /* argv[1] is "allow" or "block": the rule's own first word. */
+    if (argc < 3 || !join(argc, argv, 1, text, sizeof text) ||
+        !net_fw_rule2_parse(text, &rule)) {
+        printf("firewall: a rule is\n"
+               "  allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]\n"
+               "        [from|to|with ADDRESS[/BITS]] [app NAME] [profile home|public|all]\n"
+               "        [for N(s|m|h|d)]\n"
+               "e.g. firewall allow tcp 8080, firewall block both with 10.0.0.5,\n"
+               "     firewall allow out tcp 443 app mail (an app with outgoing rules gets\n"
+               "     only those: remember its DNS, e.g. allow out udp 53 app mail)\n");
         return 1;
     }
-    int err = add ? firewall_add(&rule) : firewall_remove(&rule);
-    if (err < 0)
-        return complain(err, add ? "allow ..." : "remove ...");
-    net_fw_rule_format(&rule, text, sizeof text);
-    printf(add ? "Allowed: %s\n" : "No longer allowed: %s\n", text);
+    int64_t id = firewall_rule_add(&rule);
+    if (id < 0)
+        return complain((int)id, argv[1]);
+    net_fw_rule2_format(&rule, text, sizeof text);
+    printf("Rule #%ld: %s\n", (long)id, text);
     return 0;
+}
+
+static int remove_rule(int argc, char **argv)
+{
+    uint32_t id = 0;
+    const char *p = argc == 3 ? argv[2] : "";
+    if (argc == 3 && net_fw_number(&p, 0xFFFFFFFu, &id) && *p == '\0' && id != 0) {
+        int err = firewall_rule_remove(id);
+        if (err < 0)
+            return complain(err, "remove ID");
+        printf("Rule #%u is gone.\n", id);
+        return 0;
+    }
+    /* A rule's text: the one rule that says exactly that. "tcp 80" is
+     * G7's way to say "allow in tcp 80". */
+    char text[256];
+    struct net_fw_rule2 want;
+    if (argc < 3 || !join(argc, argv, 2, text, sizeof text)) {
+        printf("usage: firewall remove ID | RULE (see: firewall rules)\n");
+        return 1;
+    }
+    if (!net_fw_rule2_parse(text, &want)) {
+        char longer[264];
+        snprintf(longer, sizeof longer, "allow %s", text);
+        if (!net_fw_rule2_parse(longer, &want)) {
+            printf("firewall: not a rule: %s (see: firewall rules)\n", text);
+            return 1;
+        }
+    }
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "remove");
+    for (uint32_t i = 0; i < r->rules_written; i++) {
+        const struct net_fw_rule2 *have = record_rule(r, i);
+        if (net_fw_rule2_same(have, &want)) {
+            err = firewall_rule_remove(have->id);
+            if (err < 0)
+                return complain(err, "remove RULE");
+            net_fw_rule2_format(&want, text, sizeof text);
+            printf("Rule #%u is gone: %s\n", have->id, text);
+            return 0;
+        }
+    }
+    return complain(-ENOENT, "remove");
 }
 
 static int on_off(const char *word, int *out)
@@ -171,17 +360,196 @@ static int check(int argc, char **argv)
     static const char *const words[] = {
         "blocked: other machines can't reach it",
         "allowed: any machine on the network can reach it",
-        "allowed from some networks only (see: firewall status)",
+        "allowed from some networks or for some programs only (see: firewall rules)",
     };
     printf("%s port %u: %s\n", argv[2], port, answer <= 2 ? words[answer] : "?");
     return 0;
 }
 
+static int explain(int argc, char **argv)
+{
+    static struct net_fw_explain e;
+    memset(&e, 0, sizeof e);
+    e.direction = NET_FW_IN;
+    int i = 2;
+    const char *proto = argc > i ? argv[i++] : "";
+    if (strcmp(proto, "tcp") == 0)
+        e.protocol = NET_FW_PROTO_TCP;
+    else if (strcmp(proto, "udp") == 0)
+        e.protocol = NET_FW_PROTO_UDP;
+    else if (strcmp(proto, "ping") == 0 || strcmp(proto, "icmp") == 0)
+        e.protocol = NET_FW_PROTO_ICMP;
+    /* ADDRESS[:PORT] */
+    char address[32];
+    const char *where = argc > i ? argv[i++] : "";
+    size_t len = 0;
+    while (where[len] != '\0' && where[len] != ':' && len + 1 < sizeof address) {
+        address[len] = where[len];
+        len++;
+    }
+    address[len] = '\0';
+    bool ok = e.protocol != 0 && net_parse_ipv4(address, &e.peer);
+    uint32_t port = 0;
+    if (ok && where[len] == ':') {
+        const char *p = where + len + 1;
+        ok = net_fw_number(&p, 65535, &port) && *p == '\0' && port != 0 &&
+             e.protocol != NET_FW_PROTO_ICMP;
+    } else if (ok) {
+        ok = where[len] == '\0' && e.protocol == NET_FW_PROTO_ICMP;
+    }
+    e.port = (uint16_t)port;
+    for (; ok && i < argc; i++) {
+        if (strcmp(argv[i], "in") == 0)
+            e.direction = NET_FW_IN;
+        else if (strcmp(argv[i], "out") == 0)
+            e.direction = NET_FW_OUT;
+        else if (strcmp(argv[i], "reply") == 0)
+            e.flags |= NET_FW_EXPLAIN_REPLY;
+        else if (strcmp(argv[i], "app") == 0 && i + 1 < argc &&
+                 strlen(argv[i + 1]) < sizeof e.app)
+            strlcpy(e.app, argv[++i], sizeof e.app);
+        else
+            ok = false;
+    }
+    if (!ok) {
+        printf("usage: firewall explain tcp|udp ADDRESS:PORT [in|out] [app NAME] [reply]\n"
+               "       firewall explain ping ADDRESS [in|out]\n"
+               "  in (the default): ADDRESS is the other machine, PORT ours;\n"
+               "  out: ADDRESS:PORT is where a program here connects to.\n");
+        return 1;
+    }
+    int err = firewall_explain(&e);
+    if (err < 0)
+        return complain(err, "explain");
+    printf("%s\n", e.text);
+    return 0;
+}
+
+static int network(int argc, char **argv)
+{
+    if (argc == 3) {
+        struct net_fw_network n;
+        memset(&n, 0, sizeof n);
+        n.flags = NET_FW_NETWORK_CURRENT;
+        if (strcmp(argv[2], "home") == 0)
+            n.profile = NET_FW_PROFILE_HOME;
+        else if (strcmp(argv[2], "public") == 0 || strcmp(argv[2], "forget") == 0)
+            n.profile = NET_FW_PROFILE_PUBLIC;
+        else {
+            printf("usage: firewall network [home | public]\n");
+            return 1;
+        }
+        int err = firewall_network_set(&n);
+        if (err == -ENOENT && n.profile == NET_FW_PROFILE_HOME) {
+            printf("firewall: no network that can be known yet (no gateway, or its MAC "
+                   "address isn't learned yet: try again in a moment)\n");
+            return 1;
+        }
+        if (err < 0)
+            return complain(err, "network home|public");
+        printf(n.profile == NET_FW_PROFILE_HOME
+               ? "This network is Home now: Home rules hold here, pings as `firewall ping` says.\n"
+               : "This network is forgotten: Public (nothing in, no pings).\n");
+        return 0;
+    }
+    if (argc != 2) {
+        printf("usage: firewall network [home | public]\n");
+        return 1;
+    }
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "network");
+    printf("Profile: %s\n", r->profile == NET_FW_PROFILE_HOME ? "Home" : "Public");
+    if (r->networks_up == 0) {
+        printf("No network.\n");
+    } else {
+        printf("The network now: ");
+        print_network(&r->network);
+        printf("\n");
+    }
+    static struct net_fw_network homes[NET_FW_NETWORKS_MAX];
+    int n = firewall_networks(homes, NET_FW_NETWORKS_MAX);
+    if (n == -EPERM) {
+        printf("Home networks: %u (their names: root and the person logged in)\n",
+               r->networks_known);
+        return 0;
+    }
+    if (n < 0)
+        return complain(n, "network");
+    printf("Home networks: %d\n", n);
+    for (int i = 0; i < n && i < NET_FW_NETWORKS_MAX; i++) {
+        printf("  ");
+        print_network(&homes[i]);
+        printf("\n");
+    }
+    return 0;
+}
+
+/* The record as key=value lines: one fact per line, stable names, for
+ * scripts and agents (the binary record is NET_FW_REPORT). */
+static int report(void)
+{
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "report");
+    printf("version=%u\n", r->version);
+    printf("enabled=%d\nping=%d\nstrict=%d\nforced=%d\nloaded=%d\nunsaved=%d\nredacted=%d\n",
+           !!(r->flags & NET_FW_ENABLED), !!(r->flags & NET_FW_PING),
+           !!(r->flags & NET_FW_STRICT), !!(r->flags & NET_FW_FORCED),
+           !!(r->flags & NET_FW_LOADED), !!(r->flags & NET_FW_UNSAVED),
+           !!(r->flags & NET_FW_REPORT_REDACTED));
+    printf("profile=%s\nprofile_since_ms=%lu\nprofile_changes=%lu\n",
+           r->profile == NET_FW_PROFILE_HOME ? "home" : "public",
+           (unsigned long)r->profile_since_ms, (unsigned long)r->profile_changes);
+    printf("networks_up=%u\nnetworks_known=%u\nnetwork_pending=%d\n", r->networks_up,
+           r->networks_known, !!(r->flags & NET_FW_NETWORK_PENDING));
+    if (r->networks_up > 0) {
+        printf("network.wireless=%d\nnetwork.gateway=",
+               !!(r->network.flags & NET_FW_NETWORK_WIRELESS));
+        print_address(r->network.gateway);
+        printf("\n");
+        if (!(r->network.flags & (NET_FW_NETWORK_MAC_HIDDEN | NET_FW_NETWORK_UNKNOWN)))
+            printf("network.gateway_mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   r->network.gateway_mac[0], r->network.gateway_mac[1],
+                   r->network.gateway_mac[2], r->network.gateway_mac[3],
+                   r->network.gateway_mac[4], r->network.gateway_mac[5]);
+        if (r->network.ssid_len > 0) {
+            printf("network.ssid=");
+            print_ssid(&r->network);
+            printf("\n");
+        }
+    }
+    printf("dropped_tcp=%lu\ndropped_udp=%lu\ndropped_icmp=%lu\nallowed=%lu\n",
+           (unsigned long)r->dropped_tcp, (unsigned long)r->dropped_udp,
+           (unsigned long)r->dropped_icmp, (unsigned long)r->allowed);
+    printf("blocked_in=%lu\nblocked_out=%lu\napp_refused=%lu\nrules_ended=%lu\n",
+           (unsigned long)r->blocked_in, (unsigned long)r->blocked_out,
+           (unsigned long)r->app_refused, (unsigned long)r->rules_ended);
+    printf("uptime_ms=%lu\nrules=%u\n", (unsigned long)r->uptime_ms, r->rule_count);
+    for (uint32_t i = 0; i < r->rules_written; i++) {
+        const struct net_fw_rule2 *rule = record_rule(r, i);
+        char text[NET_FW_RULE2_TEXT_MAX];
+        struct net_fw_rule2 shown = *rule;
+        shown.duration_s = 0;
+        net_fw_rule2_format(&shown, text, sizeof text);
+        printf("rule.%u=id=%u hits=%lu last_used_ms=%lu expires_ms=%lu temporary=%d text=\"%s\"\n",
+               i, rule->id, (unsigned long)rule->hits, (unsigned long)rule->last_used_ms,
+               (unsigned long)rule->expires_ms, !!(rule->flags & NET_FW_RULE_TEMPORARY), text);
+    }
+    return 0;
+}
+
 static int usage(void)
 {
-    printf("usage: firewall [status | allow RULE | remove RULE | ping on|off | on | off |\n"
-           "                 drops | check tcp|udp PORT | clear]\n"
-           "  RULE: tcp 80 | udp 5000-5010 | tcp 22 from 192.168.1.0/24\n");
+    printf("usage: firewall [status | rules | allow RULE | block RULE | remove ID|RULE |\n"
+           "                 explain PROTO ADDRESS[:PORT] [in|out] [app NAME] [reply] |\n"
+           "                 network [home|public] | ping on|off | strict on|off | on | off |\n"
+           "                 report | drops | check tcp|udp PORT | clear]\n"
+           "  RULE: allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]\n"
+           "        [from|to|with ADDRESS[/BITS]] [app NAME] [profile home|public|all]\n"
+           "        [for N(s|m|h|d)]\n");
     return 1;
 }
 
@@ -190,10 +558,18 @@ int main(int argc, char **argv)
     if (argc < 2 || strcmp(argv[1], "status") == 0)
         return status();
     const char *cmd = argv[1];
-    if (strcmp(cmd, "allow") == 0)
-        return change_rule(argc, argv, true);
+    if (strcmp(cmd, "allow") == 0 || strcmp(cmd, "block") == 0)
+        return add_rule(argc, argv);
     if (strcmp(cmd, "remove") == 0 || strcmp(cmd, "deny") == 0)
-        return change_rule(argc, argv, false);
+        return remove_rule(argc, argv);
+    if (strcmp(cmd, "rules") == 0)
+        return rules();
+    if (strcmp(cmd, "explain") == 0)
+        return explain(argc, argv);
+    if (strcmp(cmd, "network") == 0)
+        return network(argc, argv);
+    if (strcmp(cmd, "report") == 0)
+        return report();
     if (strcmp(cmd, "drops") == 0)
         return drops();
     if (strcmp(cmd, "check") == 0)
@@ -206,13 +582,20 @@ int main(int argc, char **argv)
         return 0;
     }
     int on;
-    if (strcmp(cmd, "ping") == 0) {
+    if (strcmp(cmd, "ping") == 0 || strcmp(cmd, "strict") == 0) {
         if (argc != 3 || on_off(argv[2], &on) < 0)
             return usage();
-        int err = firewall_set(NET_FW_OPT_PING, on);
+        bool ping = cmd[0] == 'p';
+        int err = firewall_set(ping ? NET_FW_OPT_PING : NET_FW_OPT_STRICT, on);
         if (err < 0)
-            return complain(err, "ping on|off");
-        printf(on ? "Pings are answered now.\n" : "Pings are not answered now.\n");
+            return complain(err, ping ? "ping on|off" : "strict on|off");
+        if (ping)
+            printf(on ? "Pings are answered now on Home networks (never on Public ones).\n"
+                      : "Pings are not answered now.\n");
+        else
+            printf(on ? "Strict: every app needs an outgoing allow rule now.\n"
+                      : "Not strict: an app without outgoing rules may connect (as its "
+                        "app.conf says).\n");
         return 0;
     }
     if (argc == 2 && on_off(cmd, &on) == 0) {
@@ -220,7 +603,8 @@ int main(int argc, char **argv)
         if (err < 0)
             return complain(err, cmd);
         printf(on ? "The firewall is on.\n"
-                  : "The firewall is OFF: every port is open to the network.\n");
+                  : "The firewall is OFF: every port is open to the network (block rules "
+                    "still hold).\n");
         return 0;
     }
     return usage();

@@ -5,8 +5,8 @@
  *   found     the partition with a READY header (referenced), or NULL
  *   found_id  its volume id
  *   volume    the open volume, or NULL
- *   failures  wrong passwords since the last right one; the next try is
- *             allowed at next_try_ms
+ *   failures  wrong passwords since the volume last opened (for
+ *             `homes status`); the WAITS are per name (below)
  * `state_lock` guards these and is never held while calling out (storage,
  * homes, the accounts); `work_lock` serialises the long operations
  * (opening, slot changes, setup) and is taken first.
@@ -20,6 +20,7 @@
 #include "block/crypt.h"
 #include "block/block.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
 #include "proc/accounts.h"
@@ -31,8 +32,10 @@
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/sha256.h"
+#include "lib/random.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include <stdarg.h>
@@ -47,7 +50,6 @@ static struct block_device *found;
 static uint8_t found_id[16];
 static struct crypt_volume *volume;
 static uint32_t failures;
-static uint64_t next_try_ms;
 static bool hidden;                     /* vault_test_forget, vault_lock(forget):
                                          * not looked for */
 static bool closing;                    /* vault_lock: not /home's place now */
@@ -198,29 +200,167 @@ static int mount_volume(struct crypt_volume *v)
     return err;
 }
 
-uint64_t vault_wait_ms(void)
+/*
+ * THE WAIT AFTER WRONG PASSWORDS, PER NAME (G8; as accountk's throttle,
+ * user/programs/accountk/throttle.c). Until G8 there was one count for
+ * the whole volume: anyone typing wrong passwords for a made-up name made
+ * everyone - the owner too - wait. Now each name has its own record,
+ * found by a keyed digest of the name (HMAC-SHA-256, a key chosen at the
+ * first use), never the name itself: what is typed as a name is often a
+ * password typed into the wrong field.
+ *   - none for the first three wrong ones, then 1, 2, 4 ... s, at most a
+ *     minute; forgotten after FORGET_MS without a wrong one, and when the
+ *     name opens the volume;
+ *   - the table can fill up with made-up names. A record whose wait still
+ *     runs is never taken; otherwise the one that failed longest ago is,
+ *     but its count goes into one of WAIT_BUCKETS records (by its digest:
+ *     the larger count and the later time win), and a name that gets a
+ *     new record starts from its bucket - so pushing "root" out gives it
+ *     back no free tries. When every record is in a running wait, a new
+ *     name uses its bucket directly. Sharing a bucket only ever slows a
+ *     guesser down.
+ * The same record counts a recovery key tried for root while the volume
+ * is open (vault_recovery_key_check).
+ */
+#define WAIT_NAMES      32
+#define WAIT_BUCKETS    16
+#define WAIT_FREE       3
+#define WAIT_MAX_MS     60000
+#define FORGET_MS       (15ull * 60 * 1000)
+
+struct wait_record {
+    uint32_t failures;
+    uint64_t next_try_ms;
+    uint64_t last_ms;                   /* the last wrong one             */
+};
+
+struct name_wait {
+    bool    used;
+    uint8_t id[SHA256_SIZE];
+    struct wait_record r;
+};
+
+/* --- under state_lock --- */
+static struct name_wait   waits[WAIT_NAMES];
+static struct wait_record buckets[WAIT_BUCKETS];
+static uint8_t            wait_key[32];
+static bool               have_wait_key;
+
+static void name_id(const char *name, uint8_t id[SHA256_SIZE])
 {
+    if (!have_wait_key) {
+        random_bytes(wait_key, sizeof wait_key);
+        have_wait_key = true;
+    }
+    hmac_sha256(wait_key, sizeof wait_key, name, strnlen(name, 256), id);
+}
+
+/* A record nobody needs any more counts as nothing. */
+static void forget_if_old(struct wait_record *r, uint64_t now)
+{
+    if (r->failures > 0 && now >= r->last_ms + FORGET_MS && now >= r->next_try_ms)
+        memset(r, 0, sizeof *r);
+}
+
+static void fold(struct wait_record *into, const struct wait_record *r)
+{
+    if (r->failures > into->failures)
+        into->failures = r->failures;
+    if (r->next_try_ms > into->next_try_ms)
+        into->next_try_ms = r->next_try_ms;
+    if (r->last_ms > into->last_ms)
+        into->last_ms = r->last_ms;
+}
+
+/* state_lock held: `name`'s record; with `make`, one is found for it (see
+ * above), else NULL when it has none. */
+static struct wait_record *wait_of_locked(const char *name, bool make, uint64_t now)
+{
+    uint8_t id[SHA256_SIZE];
+    name_id(name, id);
+    struct wait_record *bucket = &buckets[id[0] % WAIT_BUCKETS];
+    forget_if_old(bucket, now);
+    struct name_wait *free_one = NULL, *oldest = NULL;
+    for (size_t i = 0; i < WAIT_NAMES; i++) {
+        struct name_wait *w = &waits[i];
+        if (w->used) {
+            forget_if_old(&w->r, now);
+            if (memcmp(w->id, id, sizeof id) == 0)
+                return &w->r;
+            if (w->r.next_try_ms <= now && (oldest == NULL || w->r.last_ms < oldest->r.last_ms))
+                oldest = w;
+        } else if (free_one == NULL) {
+            free_one = w;
+        }
+    }
+    if (!make)
+        return bucket->failures > 0 ? bucket : NULL;
+    struct name_wait *w = free_one != NULL ? free_one : oldest;
+    if (w == NULL)
+        return bucket;                  /* every record in a running wait */
+    if (w->used)
+        fold(&buckets[w->id[0] % WAIT_BUCKETS], &w->r);
+    w->used = true;
+    memcpy(w->id, id, sizeof id);
+    w->r = *bucket;                     /* starts where its bucket is */
+    return &w->r;
+}
+
+static void forget_all_waits_locked(void)
+{
+    memset(waits, 0, sizeof waits);
+    memset(buckets, 0, sizeof buckets);
+}
+
+/* state_lock held: how long `name` must still wait. */
+static uint64_t wait_ms_locked(const char *name, uint64_t now)
+{
+    struct wait_record *r = wait_of_locked(name, false, now);
+    return r != NULL && r->next_try_ms > now ? r->next_try_ms - now : 0;
+}
+
+uint64_t vault_wait_ms(const char *name)
+{
+    if (name == NULL)
+        return 0;
     mutex_lock(&state_lock);
-    uint64_t now = timer_uptime_ms();
-    uint64_t wait = next_try_ms > now ? next_try_ms - now : 0;
+    uint64_t wait = wait_ms_locked(name, timer_uptime_ms());
     mutex_unlock(&state_lock);
     return wait;
 }
 
-/* The wait after a wrong password: none for the first three, then 1, 2,
- * 4 ... seconds, at most a minute. */
+/* The wait after a wrong password for `name`. */
 static void wrong_password(const char *name)
 {
     mutex_lock(&state_lock);
+    uint64_t now = timer_uptime_ms();
+    struct wait_record *r = wait_of_locked(name, true, now);
+    r->failures++;
+    uint32_t over = r->failures > WAIT_FREE ? r->failures - WAIT_FREE - 1 : 0;
+    uint64_t wait = r->failures <= WAIT_FREE ? 0 : 1000ull << (over < 6 ? over : 6);
+    if (wait > WAIT_MAX_MS)
+        wait = WAIT_MAX_MS;
+    r->next_try_ms = now + wait;
+    r->last_ms = now;
+    uint32_t count = r->failures;
     failures++;
-    uint64_t wait = failures <= 3 ? 0 : 1000ull << (failures - 4 < 6 ? failures - 4 : 6);
-    if (wait > 60000)
-        wait = 60000;
-    next_try_ms = timer_uptime_ms() + wait;
-    uint32_t count = failures;
     mutex_unlock(&state_lock);
     security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
                    "a wrong password for the encrypted homes (%u in a row)", count);
+}
+
+/* `name` was right: its record goes. */
+static void right_password(const char *name)
+{
+    mutex_lock(&state_lock);
+    uint64_t now = timer_uptime_ms();
+    struct wait_record *r = wait_of_locked(name, false, now);
+    bool own = false;
+    for (size_t i = 0; i < WAIT_NAMES && r != NULL && !own; i++)
+        own = &waits[i].r == r;
+    if (own)
+        memset(r, 0, sizeof *r);        /* (a shared bucket stays) */
+    mutex_unlock(&state_lock);
 }
 
 int vault_before_password_check(const char *name, const char *password)
@@ -234,8 +374,7 @@ int vault_before_password_check(const char *name, const char *password)
     struct block_device *dev = volume == NULL ? found : NULL;
     if (dev != NULL)
         block_hold(dev);
-    uint64_t now = timer_uptime_ms();
-    bool wait = next_try_ms > now;
+    bool wait = dev != NULL && wait_ms_locked(name, timer_uptime_ms()) > 0;
     mutex_unlock(&state_lock);
     if (dev == NULL) {
         mutex_unlock(&work_lock);
@@ -275,8 +414,8 @@ int vault_before_password_check(const char *name, const char *password)
     mutex_lock(&state_lock);
     volume = v;
     failures = 0;
-    next_try_ms = 0;
     mutex_unlock(&state_lock);
+    right_password(recovered ? "root" : name);
     klog_ok("Homes: the encrypted homes are open (by %s's %s)", name,
             recovered ? "recovery key" : "password");
     int mounted = mount_volume(v);
@@ -290,7 +429,7 @@ int vault_before_password_check(const char *name, const char *password)
         /* Root's password is forgotten: the recovery key is root's
          * password now (and so wraps root's slot too). */
         struct cred saved = cred_begin_system_work();
-        int set = account_set_password("root", password);
+        int set = account_root_recovery_key_used(password);
         cred_end_system_work(saved);
         if (set == 0) {
             mutex_lock(&state_lock);
@@ -342,6 +481,33 @@ static void note_root_password(const char *password)
     mutex_lock(&state_lock);
     root_has_recovery_key = is_key;
     mutex_unlock(&state_lock);
+}
+
+int vault_recovery_key_check(const char *password)
+{
+    if (password == NULL)
+        return -EINVAL;
+    mutex_lock(&state_lock);
+    bool wait = wait_ms_locked("root", timer_uptime_ms()) > 0;
+    mutex_unlock(&state_lock);
+    if (wait)
+        return -EAGAIN;
+    char key[40];
+    bool shaped = crypt_recovery_normalize(password, key, sizeof key);
+    int err = -EACCES;
+    mutex_lock(&work_lock);
+    struct crypt_volume *v = volume;
+    if (v == NULL)
+        err = -ENOENT;
+    else if (shaped)
+        err = crypt_check(crypt_under(v), CRYPT_RECOVERY, key) == 0 ? 0 : -EACCES;
+    mutex_unlock(&work_lock);
+    secure_zero(key, sizeof key);
+    if (err == -EACCES)
+        wrong_password("root");
+    else if (err == 0)
+        right_password("root");
+    return err;
 }
 
 bool vault_root_password_is_recovery_key(void)
@@ -469,67 +635,28 @@ void vault_get_status(struct vault_status *out)
 
 /* --------------------------------------------- the old FAT32 disk -- */
 
-/* Overwrite a file with zeros (synced), then delete it. As root. */
-static int shred_file(const char *path, uint64_t size, uint8_t *zeros)
+/* tree_delete's look at each file before it goes (fs/tree.h): its bytes
+ * overwritten with zeros and synced. As root. */
+static int shred_file(struct vfs_file *f, const struct file_info *info, void *arg)
 {
-    struct vfs_file *f;
-    int err = vfs_open(path, FILE_WRITE, &f);
-    if (err == 0) {
-        for (uint64_t at = 0; at < size && err == 0;) {
-            size_t n = size - at < COPY_CHUNK ? (size_t)(size - at) : COPY_CHUNK;
-            long w = vfs_write(f, zeros, n);
-            err = w < 0 ? (int)w : 0;
-            at += n;
-        }
-        vfs_close(f);
-        if (err == 0)
-            err = vfs_sync_path(path);
+    const uint8_t *zeros = arg;
+    int err = 0;
+    for (uint64_t at = 0; at < info->size && err == 0;) {
+        size_t n = info->size - at < COPY_CHUNK ? (size_t)(info->size - at) : COPY_CHUNK;
+        long w = vfs_write(f, zeros, n);
+        err = w < 0 ? (int)w : (size_t)w == n ? 0 : -EIO;
+        at += n;
     }
-    int gone = vfs_unlink(path);
-    return err < 0 ? err : gone;
+    return err == 0 ? vfs_file_sync(f) : err;
 }
 
-static int shred_tree(const char *path, int depth, uint8_t *zeros)
+/* `path` and everything in it overwritten and deleted (never following a
+ * link: a link is deleted itself). Nothing there: 0. */
+static int shred_tree(const char *path, uint8_t *zeros)
 {
-    if (depth > MAX_DEPTH)
-        return -ENAMETOOLONG;
-    struct file_info info;
-    int err = vfs_stat(path, &info);
-    if (err < 0)
-        return err == -ENOENT ? 0 : err;
-    if (info.type != FILE_TYPE_DIR)
-        return shred_file(path, info.size, zeros);
-    struct file_entry *entry = kmalloc(sizeof *entry);
-    char *child = kmalloc(FILE_PATH_MAX);
-    if (entry == NULL || child == NULL) {
-        kfree(entry);
-        kfree(child);
-        return -ENOMEM;
-    }
-    /* One at a time from the start, until empty (as homes.c deletes). */
-    for (;;) {
-        struct vfs_file *dir;
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
-        if (err < 0)
-            break;
-        int r = vfs_readdir(dir, entry);
-        vfs_close(dir);
-        if (r <= 0) {
-            err = r;
-            break;
-        }
-        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) >=
-            FILE_PATH_MAX) {
-            err = -ENAMETOOLONG;
-            break;
-        }
-        err = shred_tree(child, depth + 1, zeros);
-        if (err < 0)
-            break;
-    }
-    kfree(entry);
-    kfree(child);
-    return err < 0 ? err : vfs_rmdir(path);
+    struct tree_delete how = { TREE_DEPTH_MAX, shred_file, zeros, false };
+    int err = tree_delete(path, &how);
+    return err == -ENOENT ? 0 : err;
 }
 
 static const char *const moved_folders[] = { "Home", "System", "Logs" };
@@ -542,11 +669,11 @@ static void wipe_old_folders(const char *mount)
         return;
     for (size_t i = 0; i < sizeof moved_folders / sizeof moved_folders[0]; i++) {
         char path[FILE_PATH_MAX];
-        ksnprintf(path, sizeof path, "%s/Kovalen/%s", mount, moved_folders[i]);
         struct file_info info;
-        if (vfs_stat(path, &info) < 0)
+        if (path_join(path, sizeof path, "%s/Kovalen/%s", mount, moved_folders[i]) < 0 ||
+            vfs_stat(path, &info) < 0)
             continue;
-        int err = shred_tree(path, 0, zeros);
+        int err = shred_tree(path, zeros);
         if (err == 0)
             klog_info("Homes: %s was overwritten and deleted (it is in the encrypted homes)",
                       path);
@@ -563,10 +690,12 @@ static void wipe_old_folders(const char *mount)
 static int read_note(const char *mount, uint8_t id[16])
 {
     char path[FILE_PATH_MAX];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
     void *data = NULL;
     size_t size = 0;
-    int err = vfs_read_whole(path, 1024, &data, &size);
+    int err = path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (err < 0)
+        return -1;                      /* (a mount path that long: unreadable) */
+    err = vfs_read_whole(path, 1024, &data, &size);
     if (err < 0)
         return err == -ENOENT ? 0 : -1;
     const char *text = data;
@@ -592,7 +721,9 @@ static int read_note(const char *mount, uint8_t id[16])
 static int write_note(const char *mount, const uint8_t id[16])
 {
     char path[FILE_PATH_MAX], text[400], hex[33];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    int made = path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (made < 0)
+        return made;
     id_text(id, hex);
     int n = ksnprintf(text, sizeof text,
                       "Kovalen keeps the homes, the accounts and the settings that were\n"
@@ -635,7 +766,8 @@ bool vault_fat_usable(const char *mount)
         return false;
     }
     char path[FILE_PATH_MAX];
-    ksnprintf(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount);
+    if (path_join(path, sizeof path, "%s/" VAULT_FAT_NOTE, mount) < 0)
+        return false;
     saved = cred_begin_system_work();
     vfs_unlink(path);
     vfs_sync_path(mount);
@@ -665,8 +797,8 @@ static void finish_move(void)
         bool left = false;
         for (size_t j = 0; j < sizeof moved_folders / sizeof moved_folders[0]; j++) {
             struct file_info info;
-            ksnprintf(old, sizeof old, "%s/Kovalen/%s", path, moved_folders[j]);
-            left |= vfs_stat(old, &info) == 0;
+            left |= path_join(old, sizeof old, "%s/Kovalen/%s", path, moved_folders[j]) == 0 &&
+                    vfs_stat(old, &info) == 0;
         }
         if (left)
             wipe_old_folders(path);
@@ -794,8 +926,8 @@ static int copy_tree(struct copy_state *c, const char *from, const char *to, int
         while (err == 0 && (r = vfs_readdir(dir, entry)) == 1) {
             if (strcmp(entry->name, ".") == 0 || strcmp(entry->name, "..") == 0)
                 continue;
-            if ((size_t)ksnprintf(a, FILE_PATH_MAX, "%s/%s", from, entry->name) >= FILE_PATH_MAX ||
-                (size_t)ksnprintf(b, FILE_PATH_MAX, "%s/%s", to, entry->name) >= FILE_PATH_MAX)
+            if (path_join(a, FILE_PATH_MAX, "%s/%s", from, entry->name) < 0 ||
+                path_join(b, FILE_PATH_MAX, "%s/%s", to, entry->name) < 0)
                 err = -ENAMETOOLONG;
             else
                 err = copy_tree(c, a, b, depth + 1);
@@ -832,7 +964,7 @@ static uint64_t tree_size(const char *path, int depth)
     struct file_entry *entry = kmalloc(sizeof *entry);
     char *child = kmalloc(FILE_PATH_MAX);
     while (entry != NULL && child != NULL && vfs_readdir(dir, entry) == 1) {
-        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) < FILE_PATH_MAX)
+        if (path_join(child, FILE_PATH_MAX, "%s/%s", path, entry->name) == 0)
             total += tree_size(child, depth + 1);
     }
     vfs_close(dir);
@@ -890,8 +1022,8 @@ static int setup(const char *device, const char *root_password, bool allow_whole
     uint64_t needed = 0;
     if (on_fat) {
         for (size_t i = 0; i < sizeof moved_folders / sizeof moved_folders[0]; i++) {
-            ksnprintf(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
-            needed += tree_size(from, 0);
+            if (path_join(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]) == 0)
+                needed += tree_size(from, 0);
         }
     } else {
         needed = tree_size(HOME_PATH, 0);
@@ -943,9 +1075,10 @@ static int setup(const char *device, const char *root_password, bool allow_whole
                  i++) {
                 char to[FILE_PATH_MAX];
                 struct file_info info;
-                ksnprintf(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
-                ksnprintf(to, sizeof to, VAULT_PATH "/Kovalen/%s", moved_folders[i]);
-                if (vfs_stat(from, &info) == 0)
+                err = path_join(from, sizeof from, "%s/Kovalen/%s", fat, moved_folders[i]);
+                if (err == 0)
+                    err = path_join(to, sizeof to, VAULT_PATH "/Kovalen/%s", moved_folders[i]);
+                if (err == 0 && vfs_stat(from, &info) == 0)
                     err = copy_tree(&c, from, to, 0);
             }
         } else {
@@ -999,9 +1132,9 @@ static int setup(const char *device, const char *root_password, bool allow_whole
         }
         if (on_fat) {
             char note[FILE_PATH_MAX];
-            ksnprintf(note, sizeof note, "%s/" VAULT_FAT_NOTE, fat);
             saved = cred_begin_system_work();
-            vfs_unlink(note);
+            if (path_join(note, sizeof note, "%s/" VAULT_FAT_NOTE, fat) == 0)
+                vfs_unlink(note);
             cred_end_system_work(saved);
         }
         kfree(c.buffer);
@@ -1154,7 +1287,7 @@ int vault_test_forget(void)
         volume = NULL;
         found = NULL;
         failures = 0;
-        next_try_ms = 0;
+        forget_all_waits_locked();
         root_has_recovery_key = false;  /* (not known after a restart) */
         memset(found_id, 0, sizeof found_id);
         mutex_unlock(&state_lock);

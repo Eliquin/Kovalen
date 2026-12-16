@@ -144,8 +144,46 @@ static void load(void)
         yield();
 }
 
+/* The Display file (GFX_FONT_DISPLAY_PACK_PATH): loaded on the first
+ * request for that style, the same way, kept for the program's life. */
+#define DISPLAY_FONTS_MAX 4
+static uint32_t display_state = UNLOADED;
+static struct gfx_font_pack_font display_pack[DISPLAY_FONTS_MAX];
+static size_t display_count;
+
+static const struct gfx_font *find_display(int32_t size)
+{
+    uint32_t expected = UNLOADED;
+    if (__atomic_compare_exchange_n(&display_state, &expected, LOADING, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+        void *mapping;
+        size_t bytes;
+        char why[96];
+        size_t n = gfx_font_pack_open(GFX_FONT_DISPLAY_PACK_PATH, display_pack,
+                                      DISPLAY_FONTS_MAX, &mapping, &bytes, why, sizeof why);
+        /* Only Display fonts count from this file, whatever else is in it. */
+        size_t kept = 0;
+        for (size_t i = 0; i < n; i++)
+            if (display_pack[i].style == GFX_FONT_DISPLAY)
+                display_pack[kept++] = display_pack[i];
+        display_count = kept;
+        if (n == 0)
+            program_log(LOG_WARNING, "fonts: %s: %s; the clock is drawn with Sans Bold",
+                        GFX_FONT_DISPLAY_PACK_PATH, why);
+        __atomic_store_n(&display_state, DONE, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&display_state, __ATOMIC_ACQUIRE) != DONE)
+        yield();
+    for (size_t i = 0; i < display_count; i++)
+        if (display_pack[i].font.size == size)
+            return &display_pack[i].font;
+    return NULL;
+}
+
 static const struct gfx_font *find(enum gfx_font_style style, int32_t size)
 {
+    if (style == GFX_FONT_DISPLAY)
+        return find_display(size);
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != DONE)
         load();
     for (size_t i = 0; i < pack_count; i++)

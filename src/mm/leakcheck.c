@@ -9,6 +9,7 @@
 #include "block/block.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
+#include "net/firewall.h"
 
 /* How long a snapshot waits for ended threads to be cleaned up. */
 #define DEAD_THREADS_WAIT_MS 3000
@@ -16,6 +17,11 @@
 
 void mem_snapshot_now(struct mem_snapshot *out)
 {
+    /* Background work an earlier test started and that allocates on its
+     * own time: the firewall writes a saved rule in its thread after the
+     * test that added it has returned (G7b; it moved the system-wide
+     * counts of the memory tests, 16 December 2026). Waited for first. */
+    firewall_test_settle(5000);
     /* Ended threads still being cleaned up hold their stacks, FPU areas
      * and descriptors, and their programs' memory: a count taken then
      * includes memory that is about to come back, and a later count can

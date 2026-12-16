@@ -17,6 +17,7 @@
 #include "sched/thread.h"
 #include "proc/programs.h"
 #include "security/security.h"
+#include "security/agents.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -338,8 +339,24 @@ static bool hidden_private(struct filesystem *fs, const char *relative, const st
     return info.uid != c->uid;
 }
 
+/*
+ * Lock held. AGENTS (security/agents.h, docs/AGENTS.md): a thread acting
+ * for an agent may reach only what its grants cover - checked here, on
+ * the place itself (this file system, this path inside it: links
+ * followed, ".." taken, bind mounts seen through), so no spelling of a
+ * path can lead out. One compare when there is no agent.
+ */
+static int agent_check(struct filesystem *fs, const char *relative, const struct cred *c,
+                       bool write)
+{
+    return c->agent == 0 ? 0 : agent_file_check(c, fs, relative, write);
+}
+
 static int check_traverse(struct filesystem *fs, const char *relative, const struct cred *c)
 {
+    int refused = agent_check(fs, relative, c, false);
+    if (refused < 0)
+        return refused;
     if (hidden_private(fs, relative, c))
         return -ENOENT;
     char prefix[FILE_PATH_MAX];
@@ -375,7 +392,9 @@ static int check_create(struct filesystem *fs, const char *relative, const struc
 {
     char parent[FILE_PATH_MAX];
     parent_of(relative, parent);
-    int err = check_traverse(fs, relative, c);
+    int err = agent_check(fs, relative, c, true);
+    if (err == 0)
+        err = check_traverse(fs, relative, c);
     return err < 0 ? err : check_path(fs, parent, c, ACCESS_WRITE);
 }
 
@@ -386,7 +405,9 @@ static int check_remove(struct filesystem *fs, const char *relative, const struc
     char parent[FILE_PATH_MAX];
     parent_of(relative, parent);
     struct file_info dir, entry;
-    int err = check_traverse(fs, relative, c);
+    int err = agent_check(fs, relative, c, true);
+    if (err == 0)
+        err = check_traverse(fs, relative, c);
     if (err == 0)
         err = fs->ops->stat(fs, parent, &dir);
     if (err == 0)
@@ -406,7 +427,9 @@ static int check_open(struct filesystem *fs, const char *relative, unsigned flag
                       const struct cred *c)
 {
     struct file_info info;
-    int err = check_traverse(fs, relative, c);
+    int err = writes(flags) ? agent_check(fs, relative, c, true) : 0;
+    if (err == 0)
+        err = check_traverse(fs, relative, c);
     if (err < 0)
         return err;
     err = fs->ops->stat(fs, relative, &info);
@@ -626,6 +649,13 @@ static int mount_on_folder(const char *normal, struct filesystem *fs, const char
     err = stat_locked(under_fs, under, &cred, &info);
     if (err == 0 && info.type != FILE_TYPE_DIR)
         err = -ENOTDIR;
+    /* Never over the security store, a folder in it, or one that holds
+     * it (G8): a mount there would hide the real store behind another
+     * file system's folder, where the guard's marker isn't - and root's
+     * programs could write "the accounts" there. The guard knows the
+     * store by its marker, however the path is spelled. */
+    if (err == 0)
+        err = security_store_guard(under_fs, under);
     if (err == 0)
         err = add_mount(normal, fs, root, bind, under_fs, under);
     mutex_unlock(&under_fs->lock);
@@ -1789,7 +1819,9 @@ static int chmod_locked(struct filesystem *fs, const char *relative, uint32_t mo
                         const struct cred *c)
 {
     struct file_info info;
-    int err = cred_is_root(c) ? 0 : check_traverse(fs, relative, c);
+    int err = agent_check(fs, relative, c, true);
+    if (err == 0 && !cred_is_root(c))
+        err = check_traverse(fs, relative, c);
     if (err == 0)
         err = fs->ops->stat(fs, relative, &info);
     if (err < 0)
@@ -2584,7 +2616,139 @@ int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
     return err;
 }
 
+/*
+ * A name below `base` removed (a file or link with `dir` false, an empty
+ * folder with it): the confined walk decides the place, its last part
+ * never followed - a link is removed as itself - and the removal runs on
+ * exactly that place under the file system's lock, after the same check
+ * as an open (beneath_check_locked). So a folder swapped for a link to
+ * somewhere else meanwhile makes it fail instead of removing what the
+ * link leads to (src/fs/tree.c deletes whole trees with these). The base
+ * itself is never removed here (-EBUSY: it is open).
+ */
+static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir,
+                               bool *busy_retry)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    if (err == 0 && strcmp(b->inside, b->base_inside) == 0)
+        err = -EBUSY;                           /* the base: open */
+    if (err == 0)
+        drop_cached(global, dir);   /* (idle page caches only; see vfs_unlink) */
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0)
+                err = security_store_guard(fs, relative);
+            if (err == 0 && *relative == '\0')
+                err = dir ? -EBUSY : -EISDIR;
+            if (err == 0 && dir &&
+                (holds_bind_root(fs, relative) || holds_mount_point_dir(fs, relative)))
+                err = -EBUSY;
+            if (err == 0)
+                err = CALLER_MAY(check_remove(fs, relative, &cred));
+            if (err == 0)
+                err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+        /* Busy: perhaps an idle cache of the same file by another name
+         * (vfs_unlink's retry); the caller tries once more. */
+        if (err == -EBUSY && busy_retry != NULL)
+            *busy_retry = drop_cached_volume(global);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+static int remove_beneath(struct vfs_file *base, const char *path, bool dir)
+{
+    bool again = false;
+    int err = remove_beneath_once(base, path, dir, &again);
+    if (err == -EBUSY && again)
+        err = remove_beneath_once(base, path, dir, NULL);
+    return err;
+}
+
+int vfs_unlink_beneath(struct vfs_file *base, const char *path)
+{
+    return remove_beneath(base, path, false);
+}
+
+int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
+{
+    return remove_beneath(base, path, true);
+}
+
 /* --------------------------------------------------------------- setup -- */
+
+/* ------------------------------------------------------------- places -- */
+
+int vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
+              uint64_t *serial_out, char *relative_out, bool *ignore_case_out)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_realpath(path, true, normal);
+    if (err < 0)
+        return err;
+    strlcpy(real_out, normal, FILE_PATH_MAX);
+    struct filesystem *fs;
+    const char *relative;
+    err = resolve(normal, &fs, &relative);
+    if (err < 0)
+        return err;
+    struct cred cred = cred_current();
+    struct file_info info;
+    mutex_lock(&fs->lock);
+    err = cred_is_root(&cred) ? 0 : check_traverse(fs, relative, &cred);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err == 0) {
+        *fs_out = fs;
+        *serial_out = fs->serial;
+        *ignore_case_out = fs->ignore_case;
+        strlcpy(relative_out, relative, FILE_PATH_MAX);
+    }
+    mutex_unlock(&fs->lock);
+    release(fs);
+    return err;
+}
+
+int vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out)
+{
+    if (file->path == NULL)
+        return -EINVAL;
+    char normal[FILE_PATH_MAX];
+    if (strlcpy(normal, file->path, sizeof normal) >= sizeof normal)
+        return -ENAMETOOLONG;
+    struct filesystem *fs;
+    const char *relative;
+    int err = resolve(normal, &fs, &relative);
+    if (err < 0)
+        return err;
+    if (fs != file->fs) {
+        err = -ESTALE;                  /* mounted over since */
+    } else {
+        mutex_lock(&fs->lock);
+        *serial_out = fs->serial;
+        mutex_unlock(&fs->lock);
+        strlcpy(relative_out, relative, FILE_PATH_MAX);
+    }
+    release(fs);
+    return err;
+}
 
 void vfs_init(void)
 {

@@ -409,7 +409,7 @@ KTEST(only_the_same_user_or_root_may_signal_a_program)
     if (target == NULL)
         return;
     int64_t pid = process_pid(target);
-    struct cred other = { UID_USER + 1, GID_USERS };
+    struct cred other = { UID_USER + 1, GID_USERS, 0 };
     /* Another user: not even "may I" (signal 0). */
     KCHECK_EQ(signal_from(other, pid, 0, true), EPERM);
     KCHECK_EQ(signal_from(other, pid, SIGUSR1, true), EPERM);

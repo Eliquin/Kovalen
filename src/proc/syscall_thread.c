@@ -39,6 +39,7 @@
 #include "security/security.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "security/agents.h"
 
 STATIC_ASSERT(PRIORITY_IDLE == SCHED_PRIORITY_IDLE && PRIORITY_LOW == SCHED_PRIORITY_LOW &&
               PRIORITY_NORMAL == SCHED_PRIORITY_NORMAL && PRIORITY_HIGH == SCHED_PRIORITY_HIGH,
@@ -349,6 +350,8 @@ static bool may_control(const struct cred *caller, struct process *target)
     if (process_unstoppable(target))
         return false;
     struct cred cred = process_cred(target);
+    if (!agent_may_touch(caller, &cred))
+        return false;                   /* an agent: its own programs only */
     return cred_is_root(caller) || caller->uid == cred.uid;
 }
 

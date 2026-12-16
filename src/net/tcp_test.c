@@ -19,6 +19,7 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -102,6 +103,10 @@ static void harness_start(uint32_t mtu)
     abort_leftovers();
     tap_clear();
     tcp_reset_rate_limits();
+    /* The pretend peer's SYNs all come from a few addresses: each test
+     * starts with the guard's buckets full (fwguard.h; its own tests are
+     * in fwguard_test.c). */
+    fwguard_test_reset();
     for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
         firewall_allow_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
     ip_set_test_tap(tap, mtu);
@@ -1125,6 +1130,55 @@ KTEST(firewall_lets_replies_to_our_own_traffic_in)
     harness_stop();
 }
 
+/* G7b: a blocked address. Its connections end when the rule comes, its
+ * segments and datagrams - replies included - are dropped, nothing goes
+ * out to it; when the rule goes, replies pass again. */
+KTEST(firewall_blocked_address_stops_replies_and_its_connections)
+{
+    harness_start(1500);
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 3, 1460));
+    struct sock *u;
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &u), 0);
+    sock_setopt(u, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(u, 0, 7202), 0);
+    KCHECK_EQ(sock_connect(u, PEER, 123), 0);
+    inject_udp(123, 7202, "time", 4);
+    char b[8];
+    KCHECK_EQ(sock_recv(u, b, sizeof b), 4);
+
+    struct net_fw_rule2 r;
+    KCHECK(net_fw_rule2_parse("block both with 192.0.2.0/24", &r));
+    int64_t id = firewall_rule_add(&r, false);
+    KCHECK(id > 0);
+    /* The connection ended (a reset went out), with -EACCES. */
+    KCHECK_EQ(k.s->tcp.state, SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(k.s, SOCKET_OPT_ERROR), EACCES);
+    /* A reply from it: dropped, counted. */
+    uint64_t dropped_before;
+    struct net_fw_status st;
+    firewall_get_status(&st);
+    dropped_before = st.dropped_udp;
+    inject_udp(123, 7202, "time", 4);
+    KCHECK_EQ(sock_recv(u, b, sizeof b), -EAGAIN);
+    firewall_get_status(&st);
+    KCHECK_EQ(st.dropped_udp, dropped_before + 1);
+    /* Nothing goes out to it: not on the connected socket, not a new
+     * connection. */
+    KCHECK_EQ(sock_send(u, "q", 1), -EACCES);
+    struct sock *t;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &t), 0);
+    KCHECK_EQ(sock_connect(t, PEER, 80), -EACCES);
+    sock_close(t);
+
+    KCHECK_EQ(firewall_rule_remove((uint32_t)id), 0);
+    inject_udp(123, 7202, "time", 4);
+    KCHECK_EQ(sock_recv(u, b, sizeof b), 4);
+    sock_close(u);
+    conn_drop(&k);
+    harness_stop();
+}
+
 KTEST(udp_queue_is_bounded_even_for_empty_datagrams)
 {
     harness_start(1500);
@@ -1163,10 +1217,10 @@ KTEST(firewall_rule_checks_and_limits)
     KCHECK(!firewall_allows(FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
     KCHECK_EQ(firewall_remove(&r), 0);
     KCHECK_EQ(firewall_remove(&r), -ENOENT);
-    /* At most NET_FW_RULES_MAX. */
+    /* At most NET_FW_RULES2_MAX (G7b; there may be others' rules). */
     size_t added = 0;
     int err = 0;
-    for (uint16_t p = 60000; err == 0 && added <= NET_FW_RULES_MAX; p++) {
+    for (uint16_t p = 60000; err == 0 && added <= NET_FW_RULES2_MAX; p++) {
         err = firewall_allow_temporary(FIREWALL_TCP, p, p);
         if (err == 0)
             added++;
@@ -1178,62 +1232,14 @@ KTEST(firewall_rule_checks_and_limits)
     KCHECK_EQ(firewall_set(99, true, false), -EINVAL);
 }
 
-KTEST(firewall_conf_reads_back_what_it_writes_and_survives_damage)
-{
-    struct net_fw_rule rules[3], back[NET_FW_RULES_MAX];
-    KCHECK(net_fw_rule_parse("tcp 80", &rules[0]));
-    KCHECK(net_fw_rule_parse("udp 5000-5010", &rules[1]));
-    KCHECK(net_fw_rule_parse("tcp 22 from 192.168.1.7/24", &rules[2]));
-    char text[2048];
-    size_t n = firewall_format(text, sizeof text, true, true, rules, 3);
-    KCHECK(n < sizeof text);
-    KCHECK(strstr(text, "allow = [\"tcp 80\", \"udp 5000-5010\", "
-                        "\"tcp 22 from 192.168.1.0/24\"]") != NULL);
-    bool enabled = false, ping = false;
-    size_t count;
-    KCHECK_EQ(firewall_parse(text, n, &enabled, &ping, back, NET_FW_RULES_MAX, &count), 0);
-    KCHECK(enabled && ping);
-    KCHECK_EQ(count, 3);
-    KCHECK_EQ(memcmp(back, rules, sizeof rules), 0);
-    /* Cut short: never more than what fits, always terminated. */
-    char small[40];
-    KCHECK(firewall_format(small, sizeof small, true, false, rules, 3) >= sizeof small);
-    KCHECK_EQ(strlen(small), sizeof small - 1);
-
-    /* Damage: bad lines are counted and skipped; nothing opens up. */
-    static const char damaged[] =
-        "[other]\nenabled = false\nallow = [\"tcp 1\"]\n"
-        "[firewall]\n"
-        "enabled = maybe\n"                     /* not a boolean: stays on */
-        "ping\n"                                /* no '=' */
-        "allow = [\"tcp 443\", \"tcp 0\", \"bogus\", \"udp 53\"]\n"
-        "allow = [\"tcp 8080\"\n"               /* unterminated list */
-        "colour = \"blue\"  # unknown keys are fine\n"
-        "\xff\xfe junk = [\n";
-    enabled = true;
-    ping = false;
-    size_t problems = firewall_parse(damaged, sizeof damaged - 1, &enabled, &ping, back,
-                                     NET_FW_RULES_MAX, &count);
-    KCHECK_EQ(problems, 5);
-    KCHECK(enabled);
-    KCHECK(!ping);
-    KCHECK(count >= 2);                         /* tcp 443 and udp 53 (+ 8080) */
-    KCHECK_EQ(back[0].port_first, 443);
-    KCHECK_EQ(back[1].protocol, NET_FW_PROTO_UDP);
-    /* Explicitly off is honoured (root's choice), comments and all. */
-    static const char off[] = "; root's choice\n[firewall]\nenabled = off # really\n";
-    KCHECK_EQ(firewall_parse(off, sizeof off - 1, &enabled, &ping, back, NET_FW_RULES_MAX,
-                             &count), 0);
-    KCHECK(!enabled);
-    KCHECK_EQ(count, 0);
-}
+/* (firewall.conf's text: firewall_test.c.) */
 
 KTEST(sockets_per_account_are_limited)
 {
     static struct sock *list[SOCKETS_PER_USER + 1];
     /* An account of its own: CRED_USER's may still have sockets in
      * TIME_WAIT from the tests before. */
-    const struct cred lonely = { 4242, 4242 };
+    const struct cred lonely = { 4242, 4242, 0 };
     struct cred old = cred_set_current(lonely);
     size_t n = 0;
     int err = 0;

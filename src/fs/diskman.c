@@ -634,7 +634,7 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
         return refuse(reply, reply_size, -EPERM, "Only root can change disks.");
     const uint32_t known = DISK_REQ_FORMAT | DISK_REQ_MOUNT | DISK_REQ_REPAIR |
                            DISK_REQ_UNMOUNT_FIRST | DISK_REQ_SET_NAME | DISK_REQ_SET_TYPE |
-                           DISK_REQ_SET_LABEL;
+                           DISK_REQ_SET_LABEL | DISK_REQ_UNMOUNT_BOOT_ONLY;
     if (req->op < DISK_OP_NEW_TABLE || req->op > DISK_OP_DISCARD_WRITES ||
         (req->flags & ~known))
         return refuse(reply, reply_size, -EINVAL, "Unknown operation.");
@@ -947,6 +947,25 @@ static int clear_the_way(struct run *r, struct block_device *dev)
     struct block_device *devices[64];
     size_t count = block_get_all(devices, 64);
     int err = 0;
+    /* UNMOUNT_BOOT_ONLY: first make sure everything mounted that would be
+     * unmounted is one of the stick's boot partitions - before any is. */
+    for (size_t i = 0; i < count && (r->rq->flags & DISK_REQ_UNMOUNT_BOOT_ONLY); i++) {
+        struct block_device *d = devices[i];
+        bool concerned = dev != NULL ? d == dev
+                                     : d == r->disk || d->parent == r->disk;
+        char path[FILE_PATH_MAX];
+        if (!concerned || storage_mount_point(d, path) < 0)
+            continue;
+        bool boot_partition = d->parent == r->disk && r->disk->boot_end > 0 &&
+                              d->start < r->disk->boot_end &&
+                              d->sectors <= r->disk->boot_end - d->start;
+        if (!boot_partition) {
+            say(r, "%s is mounted at %s and is not one of the boot partitions. Nothing was "
+                "changed.", d->name, path);
+            err = -EBUSY;
+            break;
+        }
+    }
     for (size_t i = 0; i < count && err == 0; i++) {
         struct block_device *d = devices[i];
         bool concerned = dev != NULL ? d == dev

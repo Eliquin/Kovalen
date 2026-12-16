@@ -42,6 +42,9 @@
 #include "net/service.h"
 #include "net/wifi/wifi_log.h"
 #include "net/firewall.h"
+#include "security/security.h"
+#include "security/agents.h"
+#include "lib/format.h"
 #include "abi/net.h"
 
 uint64_t fuzz_now_ms = 1000;
@@ -107,6 +110,28 @@ size_t ksnprintf(char *buffer, size_t size, const char *format, ...)
     int n = vsnprintf(buffer, size, format, args);
     va_end(args);
     return n < 0 ? 0 : (size_t)n;
+}
+
+size_t kvsnprintf(char *buffer, size_t size, const char *format, va_list args)
+{
+    int n = vsnprintf(buffer, size, format, args);
+    return n < 0 ? 0 : (size_t)n;
+}
+
+/* The security log (the firewall's audit records): formatted, then
+ * dropped - so a bad format or argument is still found by the sanitizers. */
+void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                    const char *format, ...)
+{
+    (void)kind;
+    (void)uid;
+    (void)pid;
+    (void)subject;
+    char detail[96];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(detail, sizeof detail, format, args);
+    va_end(args);
 }
 
 size_t klog_history_text(char *out, size_t size)
@@ -185,7 +210,7 @@ int handle_install(struct handle_table *t, struct kobject *o, uint32_t rights)
 
 /* ------------------------------------------------- who, user memory -- */
 
-static struct cred current_cred = { 0, 0 };
+static struct cred current_cred = { 0, 0, 0 };
 struct cred cred_current(void) { return current_cred; }
 struct cred cred_set_current(struct cred c) { struct cred old = current_cred; current_cred = c; return old; }
 bool cred_can_switch(void) { return true; }
@@ -193,6 +218,7 @@ struct cred cred_begin_system_work(void) { return cred_set_current(CRED_ROOT); }
 void cred_end_system_work(struct cred saved) { current_cred = saved; }
 uint32_t account_session_uid(void) { return 1000; }
 struct process *process_current(void) { return NULL; }
+int64_t process_pid(const struct process *p) { (void)p; return 0; }
 void process_count_io(unsigned kind, int64_t bytes) { (void)kind; (void)bytes; }
 
 bool user_range_ok(uintptr_t address, size_t size) { (void)address; (void)size; return true; }
@@ -254,7 +280,17 @@ bool netdev_offline(void) { return false; }
  * on, nothing logged. */
 int netaccess_check(const char *what) { (void)what; return 0; }
 bool netaccess_is_off(void) { return false; }
-int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2) { (void)op; (void)a1; (void)a2; return -EINVAL; }
+int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
+{ (void)op; (void)a1; (void)a2; (void)a3; return -EINVAL; }
+/* Agents (security/agents.c, G8): the fuzzer's threads are no agent, so
+ * the firewall's agent path is never taken; these only link. */
+uint32_t agent_current(void) { return 0; }
+bool agent_name_of(uint32_t agent, char out[AGENT_NAME_MAX]) { (void)agent; out[0] = '\0'; return false; }
+bool agent_net_granted(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port)
+{ (void)agent; (void)protocol; (void)destination; (void)port; return false; }
+void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, uint16_t port,
+                       const char *why)
+{ (void)agent; (void)protocol; (void)destination; (void)port; (void)why; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
 void netlog_socket_gone(struct sock *s) { (void)s; }
 void fuzz_receive(const uint8_t *frame, size_t length)
@@ -388,6 +424,11 @@ void fuzz_stack_up(void)
     firewall_allow_temporary(NET_FW_PROTO_TCP, FUZZ_TCP_PORT, FUZZ_TCP_PORT);
     firewall_allow_temporary(NET_FW_PROTO_UDP, FUZZ_UDP_PORT, FUZZ_UDP_PORT);
     firewall_set(NET_FW_OPT_PING, true, false);
+    /* Pings are answered on a Home network only (G7b): this one is. */
+    struct net_fw_network home = { .profile = NET_FW_PROFILE_HOME };
+    memcpy(home.gateway_mac, fuzz_peer_mac, 6);
+    firewall_test_network(&home);
+    firewall_network_set(&home, false);
 }
 
 /* ------------------------------------- the network service, as net.c sees it -- */
@@ -407,4 +448,45 @@ int64_t net_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, 
 {
     (void)op; (void)a1; (void)a2; (void)a3; (void)a4;
     return -ENOSYS;
+}
+
+/* ---- G7b: the scan and flood guard, the per-app byte counters ----------
+ * The fuzzers drive the stack's parsers; the guard and the byte counts are
+ * tested by their own KTESTs (fwguard_test.c, apps_test.c). Here the guard
+ * blocks nothing and every byte may be sent - so every input reaches the
+ * code under test, as before G7b. */
+#include "net/fwguard.h"
+#include "net/netlog.h"
+
+bool fwguard_refuses(uint32_t source) { (void)source; return false; }
+bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open)
+{
+    (void)source; (void)port; (void)flags; (void)open;
+    return false;
+}
+bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open)
+{
+    (void)source; (void)destination; (void)port; (void)open;
+    return false;
+}
+void fwguard_flush_audit(void) {}
+bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
+{
+    (void)address; (void)until_ms; (void)reason;
+    return false;
+}
+int fwguard_unblock(uint32_t address) { (void)address; return -ENOENT; }
+int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
+{
+    (void)op; (void)a1; (void)a2;
+    return -EINVAL;
+}
+void netlog_count_in(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n; (void)peer; }
+void netlog_count_out(struct sock *s, size_t n, uint32_t peer) { (void)s; (void)n; (void)peer; }
+int netlog_may_send(struct sock *s, uint32_t address) { (void)s; (void)address; return 0; }
+
+/* An idle wait (K126) is, for the fuzzers, an ordinary one. */
+int wait_queue_wait_idle(struct wait_queue *q, struct spinlock *lock, uint64_t deadline)
+{
+    return wait_queue_wait(q, lock, deadline);
 }

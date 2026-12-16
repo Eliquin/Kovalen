@@ -2366,6 +2366,9 @@ static void run_paste(void)
 
 /* Work that starts after a dialog has closed (the question's box, or a
  * message about the drop). */
+static void run_eject(void);
+static int eject_choice;                /* defined with the eject code      */
+
 static void run_pending(void)
 {
     if (pending_confirmed && !dialog_open()) {
@@ -2375,6 +2378,8 @@ static void run_pending(void)
         else if (pending_work == PENDING_EMPTY_TRASH)
             run_empty_trash();
     }
+    if (eject_choice >= 0 && !dialog_open())
+        run_eject();
     if (pending_paste && !dialog_open()) {
         pending_paste = false;
         run_paste();
@@ -2923,12 +2928,14 @@ static int volume_at(const char *path)
     return -1;
 }
 
-static void eject_drive(const char *path)
+/* Eject one volume; `announce`: say it is safe to remove (the last of a
+ * whole drive, or a single one). 0, or the error (already shown). */
+static int eject_one(const char *path, bool announce)
 {
     int i = volume_at(path);
     if (i < 0) {
         load_places();                  /* gone already: just show that */
-        return;
+        return 0;
     }
     char name[sizeof ui.volumes[i].name], mount[FILE_PATH_MAX];
     strlcpy(name, ui.volumes[i].name, sizeof name);
@@ -2945,7 +2952,7 @@ static void eject_drive(const char *path)
         files_log("can't %s %s (%s): %s", unmount ? "unmount" : "eject", name, mount,
                   error_name(err));
         dialog_message(unmount ? "Unmount" : "Eject", message);
-        return;
+        return err;
     }
     char device[sizeof ui.volumes[i].fs.device];
     strlcpy(device, ui.volumes[i].fs.device, sizeof device);
@@ -2958,6 +2965,8 @@ static void eject_drive(const char *path)
     for (int k = 0; k < ui.volume_count; k++)
         if (ui.volumes[k].offline && strcmp(ui.volumes[k].device, device) == 0)
             ui.card_focus = k;
+    if (!announce)
+        return 0;
     if (unmount)
         snprintf(message, sizeof message, "%s is no longer mounted.", name);
     else
@@ -2967,6 +2976,94 @@ static void eject_drive(const char *path)
         set_status(message, false);
     else
         set_status(unmount ? "Unmounted." : "Ejected.", false);
+    return 0;
+}
+
+/*
+ * THE WHOLE STICK (owner, December 2026). A USB stick with several
+ * partitions mounts each one; ejecting one leaves the others mounted, and
+ * pulling the stick out then loses what they still hold (the Legion lost
+ * 8 KiB that way). So ejecting one partition of a stick whose other
+ * partitions are mounted asks first: all of them, or only this one.
+ */
+static char eject_path[FILE_PATH_MAX];  /* the partition asked about        */
+static char eject_disk[16];             /* its drive: "usb1"                */
+static int  eject_choice = -1;          /* 0 all, 1 only this, -1 none      */
+
+/* The mounted volumes on drive `disk` other than `except`: their paths
+ * into `paths` (up to max), their names joined into `names`. */
+static int others_on_drive(const char *disk, const char *except,
+                           char (*paths)[FILE_PATH_MAX], int max, char *names, size_t size)
+{
+    int n = 0;
+    names[0] = '\0';
+    for (int i = 0; i < ui.volume_count && n < max; i++) {
+        const struct volume *v = &ui.volumes[i];
+        if (v->offline || v->fs.device[0] == '\0' || strcmp(v->path, except) == 0 ||
+            drive_action_for(v, ui.is_root) != DRIVE_EJECT)
+            continue;
+        char d[sizeof eject_disk];
+        volume_drive_of(v->fs.device, d, sizeof d);
+        if (strcmp(d, disk) != 0)
+            continue;
+        strlcpy(paths[n++], v->path, FILE_PATH_MAX);
+        size_t used = strlen(names);
+        if (used < size)
+            snprintf(names + used, size - used, "%s%s", used > 0 ? ", " : "", v->name);
+    }
+    return n;
+}
+
+static bool eject_answer(int button, const char *text)
+{
+    (void)text;
+    eject_choice = button == 0 ? 0 : button == 1 ? 1 : -1;
+    return true;
+}
+
+static void eject_drive(const char *path)
+{
+    int i = volume_at(path);
+    if (i < 0 || drive_action_for(&ui.volumes[i], ui.is_root) != DRIVE_EJECT) {
+        eject_one(path, true);
+        return;
+    }
+    static char others[MAX_VOLUMES][FILE_PATH_MAX];
+    char names[DIALOG_TEXT_MAX / 2];
+    volume_drive_of(ui.volumes[i].fs.device, eject_disk, sizeof eject_disk);
+    int n = others_on_drive(eject_disk, path, others, MAX_VOLUMES, names, sizeof names);
+    if (n == 0) {
+        eject_one(path, true);
+        return;
+    }
+    strlcpy(eject_path, path, sizeof eject_path);
+    char text[DIALOG_TEXT_MAX];
+    snprintf(text, sizeof text, "This drive has %d more partition%s mounted: %s. Unplugging it "
+             "with %s still mounted can lose what %s still hold%s. Eject the whole drive?",
+             n, n == 1 ? "" : "s", names, n == 1 ? "it" : "them", n == 1 ? "it" : "they",
+             n == 1 ? "s" : "");
+    dialog_ask("Eject the whole drive?", text, "Eject all", "Only this one", eject_answer);
+}
+
+/* After the question has closed (run_pending). */
+static void run_eject(void)
+{
+    int choice = eject_choice;
+    eject_choice = -1;
+    if (choice == 1) {
+        eject_one(eject_path, true);
+        return;
+    }
+    if (choice != 0)
+        return;
+    /* The list first: each eject reads the drives again. */
+    static char all[MAX_VOLUMES + 1][FILE_PATH_MAX];
+    char names[DIALOG_TEXT_MAX / 2];
+    int n = others_on_drive(eject_disk, eject_path, all, MAX_VOLUMES, names, sizeof names);
+    strlcpy(all[n++], eject_path, FILE_PATH_MAX);
+    for (int k = 0; k < n; k++)
+        if (eject_one(all[k], k == n - 1) < 0)
+            return;                     /* its message says why; the rest stay */
 }
 
 /* Mount a drive that is not mounted (ejected, say) and open it. */

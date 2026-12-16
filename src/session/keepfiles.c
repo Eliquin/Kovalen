@@ -22,6 +22,7 @@
 #include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include <stdarg.h>
@@ -297,7 +298,12 @@ static void plan_make(struct plan *p)
         p->existing_number = after->number;
         p->existing_start = after->start;
         p->existing_sectors = after->sectors;
-        ksnprintf(p->device, sizeof p->device, "%sp%u", p->disk->name, after->number);
+        /* A device name, checked like a path: a cut one could name
+         * another partition. */
+        if (path_join(p->device, sizeof p->device, "%sp%u", p->disk->name, after->number) < 0) {
+            why(p, "The stick's partition has too long a name.");
+            return;
+        }
         struct block_device *dev = block_get(p->device);
         bool ready = false;
         uint8_t id[16];
@@ -512,8 +518,10 @@ static int make_partition(const struct plan *p, uint64_t sectors, char *device_o
      * /disk); the disk manager makes a partition only on a disk with
      * nothing mounted. In the FREE state nothing lies after the boot
      * partitions, so all that is unmounted here is a boot partition,
-     * which only ever is read. */
-    r->flags = DISK_REQ_UNMOUNT_FIRST;
+     * which only ever is read - and UNMOUNT_BOOT_ONLY makes the disk
+     * manager hold to that: anything else mounted refuses the job before
+     * anything is unmounted (keepfiles_test.c). */
+    r->flags = DISK_REQ_UNMOUNT_FIRST | DISK_REQ_UNMOUNT_BOOT_ONLY;
     strlcpy(r->disk, p->disk->name, sizeof r->disk);
     r->start = p->free_start;
     r->sectors = sectors;
@@ -776,8 +784,31 @@ int keepfiles_status(struct disk_keep_status *out, const struct cred *who)
         return -EPERM;
     mutex_lock(&lock);
     *out = status;
-    /* The recovery key is handed over once. */
-    secure_zero(status.recovery_key, sizeof status.recovery_key);
     mutex_unlock(&lock);
     return 0;
+}
+
+/*
+ * The recovery key is handed over once - but only once it HAS been
+ * (G8): until then a status whose copy to the program failed (a bad
+ * pointer, a page that couldn't be mapped) wiped the only copy, and the
+ * key, shown nowhere else, was lost. Wiped only if it is still the key
+ * that was handed over (a newer setup's key stays).
+ */
+void keepfiles_test_set_recovery_key(const char *key)
+{
+    mutex_lock(&lock);
+    strlcpy(status.recovery_key, key != NULL ? key : "", sizeof status.recovery_key);
+    mutex_unlock(&lock);
+}
+
+void keepfiles_recovery_key_delivered(const struct disk_keep_status *given)
+{
+    if (given->recovery_key[0] == '\0')
+        return;
+    mutex_lock(&lock);
+    if (constant_time_equal(status.recovery_key, given->recovery_key,
+                            sizeof status.recovery_key))
+        secure_zero(status.recovery_key, sizeof status.recovery_key);
+    mutex_unlock(&lock);
 }

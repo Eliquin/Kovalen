@@ -2068,7 +2068,175 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   and a large `fetch` (faster than ~1 MB/s); ARP "not believed" or
   "gateway moved" lines; DHCP with no address yet (WIFI_TESTING.md
   section 6).
-- [ ] G8 `src/security`, `src/session`, `src/shell`, `src/input`, `src/lib`, `src/test`
+- [ ] G7b `src/net/firewall` - a mature firewall, with the AI parts
+  Agreed with the owner, 15 December 2026, after G7. Firewall: network
+  PROFILES (Home / Public; a network is known by its Wi-Fi name and its
+  gateway's MAC; a new one starts Public: nothing in, no pings); rules
+  TIED TO A PROGRAM (app identity, not only a port); OUTGOING rules per
+  app (hosts, networks, ports; beyond G7's yes/no); SCAN AND FLOOD
+  protection (a source probing many closed ports is blocked for a while;
+  new connections per source rate-limited); BLOCK rules (an address or
+  network, both directions); TIMED rules, a hit counter and the last use
+  per rule. AI (docs/AI.md 3.1): rules keyed by the hash-checked app
+  identity, so an agent identity can be a rule subject later (FR-04,
+  FR-05); structured audit records for every rule change, app refusal
+  and block (FR-12, FR-18); `firewall explain` - which rule decides and
+  why (P6); a machine-readable, versioned firewall record (profile,
+  rules, counters); per-app byte counters and an optional cap (FR-13,
+  P8); the firewall stays root-only, with no way for an app or agent to
+  change it. Left for the toolkit (owner): "ask" approvals and the
+  Settings page. Benchmarks first (cost per packet, per rule, per
+  connection), then the work with KTESTs, a fuzzer for the new rule
+  syntax and the file, power-cut tests for the saved settings, a
+  before/after measurement and a full `make test`.
+  Done, on Development with G8 (two parts merged and joined; full
+  `make test` 16 December 2026: 1215/1215, IOMMU 567/567, no-AML
+  224/224, every end-to-end test, all 43 fuzzers; run once, as the owner
+  asked - three earlier runs failed on test noise, fixed below):
+  - Rule model: rules v2 (allow / block; in, out or both; protocol and
+    ports; peer address or network; subject any or the hash-checked app,
+    an agent reserved for FR-04; profile Home, Public or both; timed; a
+    hit count and the last use each). Block rules win; replies pass
+    unless their peer is blocked. Profiles: a network is known by its
+    gateway's MAC and its Wi-Fi name (`firewall network home`); an
+    unknown one is Public (nothing in, no pings); G7's rules become
+    Home-only. Outgoing lists per app, checked at connect and the first
+    datagram (`strict` refuses an app without one); timed rules end on
+    the net thread's deadline; `firewall explain` (which rule, why, in
+    which profile); NET_FW_REPORT (versioned); audit records FIREWALL and
+    FIREWALL_REFUSED. firewall.conf v2 reads v1, fails safe (and turns
+    `strict` on when a rule may be lost). Indexed by protocol and port:
+    64 rules 373 -> 142 ns, 256 rules 208 ns (net.fw).
+  - Guard: scans (20 closed ports in 10 s, or 30 in 15 minutes: nmap
+    -T2 and -T1) and floods (token buckets per source: TCP 20/s burst
+    50, UDP 500/s burst 1000) block a source for 1 minute, doubling to
+    1 hour; loopback never, the gateway and DNS never rate-limited; a
+    fixed keyed table in which a running block is never evicted (as
+    accountk's throttle). Per-app bytes (network and loopback apart) and
+    a root cap per hour: sends fail with -EDQUOT, receives never
+    dropped. `net guard`, `net unblock`, `net apps`, `net cap`.
+  - Joined: `firewall explain` names a guard block (reason GUARD, with
+    the time left and how to lift it); moving to another network (by
+    gateway MAC and Wi-Fi name; "no network" in between changes
+    nothing) forgets the guard's blocks.
+  Tests: the guard and firewall tests 70/70 on 4 and 1 CPUs (REPEAT=2);
+  each part's own runs 212/212 + 76/76 and 120/120 + 146/146 on 4 and 1
+  CPUs; power cuts on FAT32, exFAT and ext4; fwconf fuzzed 10 minutes.
+  For the Legion: the profile on real Wi-Fi, `firewall network home`,
+  an nmap scan from another machine against `net guard`, `net apps`,
+  and the guard's cost per new packet with the TSC clock (K416).
+- [ ] G7c TLS - Kovalen reaches the encrypted web (owner, 15 December 2026)
+  Today `fetch` refuses every https:// address: there is no TLS, so
+  most of the web, and every online AI service, is out of reach. Port
+  **Mbed TLS** (Apache-2.0; TLS 1.2 and 1.3; maintained by Trusted
+  Firmware, with security advisories; made for systems without an OS:
+  its own memory and entropy hooks) - chosen over BearSSL, which stops
+  at TLS 1.2 and has had no release since 2018 (section 7 rule 6).
+  Fetched at a fixed version, SHA-256 checked, never committed. Entropy
+  from the kernel's READY generator (random_bytes_secure, G4) only.
+  Certificates: a root store shipped on the boot image (hash-checked
+  like every boot file), full chain and host name checks, no way to
+  turn checking off from an app, dates from the RTC with a clear error
+  when the clock is wrong. TLS runs in the program (a user-space
+  library through musl), never in the kernel. `fetch https://`, then a
+  small `kv_tls` API for apps; fuzzers on the record and handshake
+  parsers (Mbed TLS's own plus ours), tests against a local TLS server
+  in QEMU, and the cost measured (handshake time, MB/s).
+- [ ] G8 `src/security` and `src/session` (owner, 15 December 2026: these
+  two now; `src/shell`, `src/input`, `src/lib`, `src/test` are G8b)
+  Plan agreed with the owner (two outside reviews checked against the
+  code, and our own independent review). Fixes:
+  1. Accounts FAIL CLOSED (owner): a damaged or unreadable accounts file
+     never falls back to root's built-in password and is never written
+     over; it is kept aside, root is locked, recovery is the recovery
+     key or the rescue console. (Today accountk keeps a table with only
+     root/toor, and the next change overwrites the file.)
+  2. The kernel's own store write (store.c) is power-cut safe
+     (vfs_save_atomic); a leftover NAME.new is promoted or removed when
+     the store is attached.
+  3. The security log can't be flooded away: SECURITY_REPORT has a
+     budget per account, reports are kept apart from real events, more
+     old copies are kept (today any program rotates it away in ~5 min).
+  4. `su` and `sudo` refuse while root must change its built-in password.
+  5. Tree deletion in batches of names, never following links, with a
+     limit while the folder keeps growing: homes.c, vault.c's shred,
+     three places in apps.c; the logout's cleanup stops if programs are
+     still running.
+  6. SECURITY_APP_CHECK / CHECK_EXEC rate-limited (or root only); the
+     installed-apps list limit made true (APPS_MAX vs the request size);
+     no mount may cover the security store; the recovery key wiped only
+     after it reached the caller; a deleted account loses its vault key
+     slot even while the vault is locked; the vault's wrong-password
+     wait counted per name.
+  7. From the outside reviews: /config not shown is told to the person
+     and settings writes refused, not saved elsewhere; a KTEST that the
+     keep-files partition unmounts only boot partitions; one checked
+     path_join for every path built; apps_mutex and holders() measured,
+     split only if they stall; every spelling of a path into the store
+     tried (8.3, case, `..`, renames).
+  AI foundations (docs/AI.md 3.1; FR-04, FR-05, FR-12, FR-18): an AGENT
+  identity in every process (inherited, can't be dropped or forged; a
+  kernel registry); GRANTS - an agent's rights as revocable, expiring
+  grants (a folder, through the kernel's open-beneath confinement made
+  available to programs; network destinations, through G7b's agent
+  subject; tools later); typed ACTION RECORDS (agent, right, target,
+  result, approval) in an append-only store with quotas per principal;
+  the person can list, pause and stop any agent. Approval dialogs wait
+  for the toolkit. Benchmarks first, KTESTs, fuzzers for anything
+  parsed, power-cut tests, then one full `make test` with G7b.
+  Done, on Development (three parts merged, 16 December 2026; the full
+  `make test` with G7b, above). Before it passed, three full runs failed
+  on the tests' own noise, now fixed: the firewall writes a saved rule in
+  its thread after the test that added it, which moved the system-wide
+  counts of the memory tests (they and every leak test now wait for it:
+  firewall_test_settle); the firewall tests now pass run twice in one
+  boot (the audit window followed the test clock).
+  - Accounts and store: accounts FAIL CLOSED - a damaged file is kept
+    aside (accounts.damaged-N, never written over), an unreadable one
+    left alone and read again; root locked meanwhile (no password opens
+    it, toor included), the login screen and the console say so; back in
+    with the recovery key, or - without encrypted homes only - at the
+    rescue console (physical access; owner to confirm), whole lines of
+    the old file kept. The kernel's store write is vfs_save_atomic, and
+    a leftover NAME.new is tidied at attach. su/sudo refuse the built-in
+    password. APP_CHECK / CHECK_EXEC budgets per account; the apps list
+    fits (16 KiB requests); no mount on, in or over the store; the
+    keep-files key wiped only once delivered; no account delete while
+    the homes are locked; vault waits per name. Every spelling of a path
+    into the store tried (8.3, case, `..`, renames, mounts).
+    security.store: replace_256 463 -> 355 us, the rest the same.
+  - Session: one tree deletion (fs/tree.c): batches of 64 names, every
+    name through vfs_*_beneath (never a link; a mount inside is -EXDEV),
+    depth 32, -EBUSY when a folder keeps growing; used by homes.c,
+    vault.c's shred, apps.c and the logout's /tmp (kept, and logged,
+    while programs of the session still run). ext4 5,000 files 847 -> 356
+    us a file; FAT32 unchanged (K431). /config not shown: a read-only
+    empty folder, LOGIN_FLAG_NO_SETTINGS and a desktop notice. Keep-files
+    unmounts only the stick's boot partitions (DISK_REQ_UNMOUNT_BOOT_ONLY).
+    lib/path_join for every path built in session/ and apps.c.
+    apps_mutex was held 264 ms during a 16 MiB install: apps_commit now
+    hashes without it (2.8 ms); holders() fine (~200 us, 64 programs).
+  - Agents (docs/AGENTS.md): an agent is a kernel principal (cred.agent,
+    stamped at spawn, inherited, never root, never dropped or forged).
+    Grants start at nothing: folders (read / write), judged on the VFS's
+    resolved place, so `..`, links, renames, hard links, binds and mounts
+    can't escape; network destinations through G7b's agent subject (no
+    grant, no socket); timed grants; revocation at once, closing the
+    files and sockets the grant covered. A system call gate keeps agents
+    off the screen, input, clipboard, services, disks, session, accounts
+    and power. Typed action records in a ring and a log per agent (each
+    principal its own quota). `agents` list / make / grant / revoke /
+    start / pause / resume / stop / remove / records. Item 3: reports in
+    their own ring and file, budget per account; 4 old copies of every
+    store log. security.records: no cost for programs that aren't agents.
+  - Also: the Display font in its own file (older apps refused
+    fonts.kfp); the net/inet threads' idle waits (the Legion's false
+    "hung thread"); the RTL8168 without interrupts polled once a second
+    without a link (it was 91 wake-ups a second); Files offers to eject
+    a whole stick; the network fuzzers link again (shim behind G7b).
+  Tests: each part's own runs on 4 and 1 CPU (158/158, 162/162,
+  256/256, REPEAT=2), all 16 network fuzzers, agentgrant 10 minutes.
+- [ ] G8b `src/shell`, `src/input`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
@@ -2205,7 +2373,7 @@ confirming.
 | K111 | The Intel Wi-Fi driver (iwl) still polls: its interrupt needs the card's interrupt cause table (ICT) or MSI-X causes (IVAR), a self-test the card can trigger, and a wake hook in wifi.c; `pci_msi_enable` already returns -EAGAIN for a device that can't prove an interrupt while remapping is undecided | v0.3 MSI work | **Done in code (G6):** MSI with the firmware's ALIVE as proof, polled otherwise; the safety poll 20/100 ms. The Legion check (`wifi log`: "iwl: interrupts by MSI") is open |
 | K112 | Message interrupts use one vector per queue at most (NVMe: admin + one I/O queue; xHCI: interrupter 0; HDA, e1000e, RTL8168: one MSI) and MSI with several vectors is never used (it needs an aligned block). All vectors land on the least-loaded online CPU when allocated; no rebalancing, no affinity, and a vector stays on its CPU if that CPU is ever taken offline (Kovalen never does) | v0.3 MSI work | with multi-queue drivers |
 | K113 | The audio layer still polls the stream position (LPIB) every few ms; only the HD Audio controller's command answers come by MSI. A buffer-completion interrupt (BDL IOC) belongs to audio.c's mixer (the same work as K118) | v0.3 MSI work | with the mixer (K8) |
-| K114 | e1000e uses MSI, not MSI-X (82574 IVAR not programmed); the RTL8168's MSI is tested only by its own software interrupt (QEMU has no RTL8168): Legion confirmation pending ("Interrupts by MSI" under the Realtek line) | v0.3 MSI work | Legion confirmation pending |
+| K114 | e1000e uses MSI, not MSI-X (82574 IVAR not programmed); the RTL8168's MSI is tested only by its own software interrupt (QEMU has no RTL8168): Legion confirmation pending ("Interrupts by MSI" under the Realtek line) | v0.3 MSI work | **Legion, 15 December 2026 (the G6 diagnostics):** neither the RTL8168H nor the AX201 sends its MSI. Both capabilities read back right (enabled, bus master on, remappable address, INTx quiet) and the IOMMU records no blocked interrupt, so the devices never send the message; on the RTL8168H even the status bit of its software interrupt is not set (the proof itself may not work on that chip). The devices that work use MSI-X (NVMe) or MSI (xHCI, HDA); Linux prefers MSI-X for both cards. Next: MSI-X for both (the AX201's cause-to-vector tables, as Linux's iwl_pcie_conf_msix_hw; the RTL8168H's table in its BAR) and a proof for the RTL8168H from a documented event, each tried on the Legion. Meanwhile both are polled; without a cable the RTL8168 only once a second (NETDEV_POLL_NO_IRQ_IDLE_MS) | open (Legion) |
 | K115 | The mixer resamples by linear interpolation: exact in time (no drift) but with some aliasing and treble loss for 8-22 kHz sources; a short polyphase filter would sound cleaner | K8 work | acceptable; with a better resampler |
 | K116 | ~~Per-program volume is in the desktop's sound popup only, and a program's volume is forgotten when it ends~~ **Done:** the Settings Sound page has a "Programs" card (a slider and a mute switch per program making sound); the kernel remembers a volume set for a program by its name and account (up to 32, the least recently set goes first; setting 100 and not muted forgets it) and gives it to the next program of that name. Until restart: kept in kernel memory, not on disk (KTEST `audio_remembers_a_program_volume_by_name_and_account`) | K8 work | done |
 | K117 | The stream clock reads the HD Audio position register (LPIB), which some controllers update in FIFO-sized steps; the DMA position buffer would be finer. Legion check pending: Music's time display and `audiotest` clock checks on the real codec | K8 work | Legion confirmation pending |
@@ -2433,6 +2601,29 @@ confirming.
 | K408 | Undeclared apps keep the network (owner, G7): decide when they are refused; Kovalen-apps' apps need `network =` lines (games, tcc, video player) | G7 | open |
 | K409 | The connection log keeps one record per socket (an unconnected UDP socket names only its last peer), no DNS names, and TCP's end time includes TIME_WAIT; `net status`, the log and the off switch have no System Monitor, Settings or tray UI yet (toolkit); the off switch is not kept across a restart | G7 | open |
 | K410 | `SOCKET_LIST` (netstat) shows every account's sockets to anyone, unlike the connection log; and no host check that `SYS_NET` op numbers in `abi/net.h` and `abi/netservice.h` never collide (G7 found a near miss) | G7 | open |
+| K411 | Over its cap an app's TCP download already under way goes on (receives are never dropped); closing its receive window would pause it without losing data | G7b guard | open |
+| K412 | Per-app network caps last only for the boot: keep them in firewall.conf | G7b guard | open |
+| K413 | The guard has no root switch and no allow-list (a monitoring host that scans on purpose); its thresholds are fixed at build time | G7b guard | open |
+| K414 | Spoofed probes can get an address blocked (inherent to scan blocking; new traffic only, at most 1 hour) | G7b guard | accepted |
+| K415 | nmap -T0 (one probe every 5 minutes) is not detected | G7b guard | accepted |
+| K416 | The guard reads the clock once per new packet (~1 us on QEMU's HPET): measure on the Legion's TSC | G7b guard | open (Legion) |
+| K417 | NET_REPORT does not carry the guard's counters (NET_GUARD_STATUS does): a NET_REPORT v2 if wanted | G7b guard | open |
+| K418 | The Settings Network page knows only G7's allow-in rules: no profiles, blocks, app rules or explain (toolkit) | G7b rules | open (toolkit) |
+| K419 | A damaged firewall.conf can lose block rules: flagged (FORCED, audit, strict on) but not recovered; a last-good copy could restore them | G7b rules | open |
+| K420 | Changing an app's outgoing list doesn't cut its existing flows (block rules do end TCP connections) | G7b rules | open |
+| K421 | The outgoing check walks every outgoing rule (~11.6 us at 256 under QEMU, per connect): index by app | G7b rules | open |
+| K422 | The profile is per machine, not per adapter (Home only when every network is Home) | G7b rules | open |
+| K423 | NET_FW_CHECK / SOCKET_OPT_FIREWALL answer SOME for rules about an app, whatever the asking socket's app | G7b rules | open |
+| K424 | NET_FW_SUBJECT_AGENT gives -ENOSYS until G8's agent identities exist | G7b rules | open (G8) |
+| K425 | The firewall thread still wakes every 5 s when idle | G7b rules | open |
+| K426 | A first save of a store file cut before its rename can leave a short NAME.new, which is promoted at the next attach; for accounts that locks root until a recovery | G8 accounts | open |
+| K427 | A recovery after an accountk restart keeps only root: the whole lines are still in accounts.damaged-N (read them back) | G8 accounts | open |
+| K428 | Without encrypted homes the rescue console resets root's password with no proof (physical access, as deleting the file elsewhere): owner to confirm | G8 accounts | open (owner) |
+| K429 | Agents: no named tool capabilities yet (ports, clipboard, screenshots; FR-07, FR-14); approval dialogs wait for the toolkit (FR-06) | G8 agents | open (toolkit) |
+| K430 | Agents last only the boot (registry and grants not saved; their logs are); revocation leaves memory-mapped files mapped; a block rule about an agent doesn't end its open connections; no in-rules for agents; no per-agent CPU/memory/energy budget (FR-13); SYS_FS_INFO shows any volume's free space; a folder grant names a path (a renamed folder loses it); no power-cut test of log rotation | G8 agents | open |
+| K431 | FAT32's name lookup reads a folder from its start (dir_lookup_named): deleting or creating n names in one folder costs n^2 entry reads (5,000 files ~5.5 s in QEMU); a per-volume hint would fix it | G8 session | open |
+| K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST | G8 session | open |
+| K433 | RTL8168H and AX201 don't send MSI on the Legion (K114): MSI-X for both, tried on the Legion | Legion | open (Legion) |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
@@ -2697,8 +2888,10 @@ commits in the repository: **`Helium-166`**.
 
 Kovalen writes its own **layers 0-2**: the kernel, the drivers, the
 window system and desktop, the security service. That is the operating
-system, and the part worth learning from. **Above that, reuse is the
-default.** Codecs, picture formats, compression, cryptography, text
+system, the part that makes Kovalen what it is. **Above that, reuse is
+the default** (the owner, again on 15 December 2026: "we don't have to
+reinvent the wheel" - where a well-made library with a fitting licence
+exists, port it). Codecs, picture formats, compression, cryptography, text
 shaping, HTML and CSS, databases and mail protocols took others years
 and are better tested than a fresh rewrite would be. Our apps still own
 their windows and controls, so they look and behave like Kovalen; what
@@ -2725,3 +2918,8 @@ Rules for every reused library:
    What a port needs that the kernel lacks (pipes, files mapped into
    memory, a BSD socket API, `posix_spawn`) becomes a kernel item or a
    debt row first (section 6), not a private workaround.
+6. **Maintained, for anything security-critical.** Cryptography, TLS,
+   parsers of network data: only a library that is actively maintained
+   and publishes security advisories, and Kovalen follows them (a debt
+   row when a fix is out and not yet taken). Small and auditable is
+   preferred over feature-rich.

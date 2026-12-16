@@ -486,6 +486,15 @@ static void test_font_pack(void)
             failures++;
         }
     }
+    /* The Display file (fontpack.h): the clock's font, from its own file,
+     * as drawn; fonts.kfp itself has no Display font (older readers). */
+    const struct gfx_font *clock = gfx_font_get(GFX_FONT_DISPLAY, 120);
+    EXPECT(clock->size, 120);
+    if (pixels != NULL && (font_golden_content(clock) != font_golden_display.content ||
+                           font_golden_drawn(clock, pixels) != font_golden_display.drawn)) {
+        printf("gfxtest: FAILED: the Display font is not the one drawn in December 2026\n");
+        failures++;
+    }
     free(pixels);
 
     /* The loader on the real file, a missing one, a folder, damaged ones. */

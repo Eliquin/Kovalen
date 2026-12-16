@@ -1,0 +1,525 @@
+/*
+ * firewall_conf.c - firewall.conf: the rules, the options and the Home
+ * networks as text, and the file on the disk (G7; version 2 in G7b).
+ * firewall.c keeps the rules in memory and decides; this file only turns
+ * them into text and back and reads and writes the file. No locks here.
+ *
+ * THE FILE (the settings format, user/include/settings.h; only the
+ * [firewall] section counts, other sections and unknown keys are ignored):
+ *
+ *   [firewall]
+ *   version = 2
+ *   enabled = true
+ *   ping = false
+ *   strict = false
+ *   rules = 2
+ *   rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", ...]
+ *   network = ["home 525400123456 4b6f76616c656e"]
+ *
+ * `rule` entries are the rule text of abi/net.h (net_fw_rule2_parse); a
+ * `network` entry is "home", the gateway's MAC as 12 hex digits and, on
+ * Wi-Fi, the network's name as hex (a name may hold any byte, quotes and
+ * newlines included). `rules` is how many rules follow: a check that none
+ * was lost (FAILING SAFE). Several `rule` and `network` lines add up: the
+ * kernel writes at most FIREWALL_RULES_PER_LINE rules and
+ * FIREWALL_NETWORKS_PER_LINE networks on each, so that every line stays
+ * within the settings format's SETTINGS_LINE_MAX (1,024 bytes; a G7 build
+ * once wrote longer lines and could not read them back). Reading takes
+ * lines up to the file's own limit.
+ *
+ * A G7 FILE (no version line, `allow = ["tcp 80", ...]`) is read too: each
+ * of its rules becomes "allow in ... profile home" - Home only, because
+ * an unknown network gets nothing in (G7b), and a rule written before
+ * there were profiles was meant for the network the machine was on. The
+ * caller saves the file again as version 2.
+ *
+ * FAILING SAFE (G7, extended in G7b). Whatever happens to the file, the
+ * firewall that comes out of reading it is never more open than its valid
+ * content says (firewall_store_read):
+ *   - a file that can't be read (an I/O error, too big) is an error: the
+ *     firewall stays as it is (at boot: on, no rules);
+ *   - a file with ANY line or entry that doesn't make sense (cut short,
+ *     damaged, a key twice, a version from the future) keeps its valid
+ *     rules and networks, but the firewall is on and pings are off
+ *     whatever it says;
+ *   - if a damaged entry was a RULE, it may have been an app's outgoing
+ *     allow rule - and an app that loses its last one would be let out
+ *     everywhere. So then STRICT is on too: every app needs an outgoing
+ *     allow rule, until root looks and switches it off;
+ *   - a rule is taken only from a whole, quoted entry: a list cut short
+ *     loses the rule it was cut in, never widens it. Timed rules are
+ *     never written, so one in the file is damage;
+ *   - a file that is neither G7's (it always has an `allow` line) nor
+ *     version 2 (a version line, `rules`) was cut before its shape shows,
+ *     or damaged: a rule problem (an empty file too);
+ *   - a version 2 file holds only the keys firewall_format writes, and
+ *     says how many rules it holds: an unknown key (a `rule` key with a
+ *     damaged letter would be one) or a count that doesn't match is
+ *     damage to the rules. A G7 file keeps G7's leniency (unknown keys
+ *     ignored): it has only allow-in rules, whose loss closes ports.
+ * What failing safe cannot do: give back a BLOCK rule that was in a
+ * damaged entry. The log and the record say the file was damaged
+ * (NET_FW_FORCED), so root can look. vfs_save_atomic makes such damage a
+ * matter of a broken disk or a bad hand edit, never of a power cut
+ * (firewall_test.c proves the latter on FAT32, exFAT and ext4).
+ */
+#include "net/firewall.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* Rules per `rule` line: 6 of the longest (127 bytes, quoted and a ", "
+ * each: 131) and the key make 795 bytes, within SETTINGS_LINE_MAX. */
+#define FIREWALL_RULES_PER_LINE     6
+/* Networks per line: "home" + 12 + 64 hex digits and two blanks (82),
+ * quoted: 86 each, 8 make 698. */
+#define FIREWALL_NETWORKS_PER_LINE  8
+#define FIREWALL_CONF_VERSION       2
+#define NETWORK_TEXT_MAX            96
+
+/* Append to out[*n..size), always '\0'-terminated; *n counts what was
+ * wanted, so *n >= size means it was cut off. */
+static void put(char *out, size_t size, size_t *n, const char *text)
+{
+    for (; *text; text++, (*n)++)
+        if (*n + 1 < size)
+            out[*n] = *text;
+    if (size > 0)
+        out[*n < size ? *n : size - 1] = '\0';
+}
+
+static const char hex_digits[] = "0123456789abcdef";
+
+static void network_format(const struct net_fw_network *nw, char *out)
+{
+    char *p = out;
+    memcpy(p, "home ", 5);
+    p += 5;
+    for (int i = 0; i < 6; i++) {
+        *p++ = hex_digits[nw->gateway_mac[i] >> 4];
+        *p++ = hex_digits[nw->gateway_mac[i] & 15];
+    }
+    size_t len = nw->ssid_len <= sizeof nw->ssid ? nw->ssid_len : sizeof nw->ssid;
+    if (len > 0)
+        *p++ = ' ';
+    for (size_t i = 0; i < len; i++) {
+        *p++ = hex_digits[nw->ssid[i] >> 4];
+        *p++ = hex_digits[nw->ssid[i] & 15];
+    }
+    *p = '\0';
+}
+
+size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
+{
+    size_t n = 0;
+    if (size > 0)
+        out[0] = '\0';
+    put(out, size, &n,
+        "# The firewall: what may reach this machine from the network, and\n"
+        "# what its apps may reach. Written by the kernel whenever root\n"
+        "# changes it with the `firewall` program (or Settings > Network);\n"
+        "# read at boot. Rules: abi/net.h; this file: net/firewall_conf.c.\n"
+        "[firewall]\n"
+        "version = 2\n");
+    put(out, size, &n, conf->enabled ? "enabled = true\n" : "enabled = false\n");
+    put(out, size, &n, conf->ping ? "ping = true\n" : "ping = false\n");
+    put(out, size, &n, conf->strict ? "strict = true\n" : "strict = false\n");
+    char count[32];
+    ksnprintf(count, sizeof count, "rules = %lu\n", (unsigned long)conf->count);
+    put(out, size, &n, count);
+    /* "rule = []" when there are none: the file says so, rather than
+     * leaving the reader to guess. */
+    size_t i = 0;
+    do {
+        put(out, size, &n, "rule = [");
+        for (size_t k = 0; k < FIREWALL_RULES_PER_LINE && i < conf->count; k++, i++) {
+            char text[NET_FW_RULE2_TEXT_MAX];
+            net_fw_rule2_format(&conf->rules[i], text, sizeof text);
+            put(out, size, &n, k > 0 ? ", \"" : "\"");
+            put(out, size, &n, text);
+            put(out, size, &n, "\"");
+        }
+        put(out, size, &n, "]\n");
+    } while (i < conf->count);
+    i = 0;
+    do {
+        put(out, size, &n, "network = [");
+        for (size_t k = 0; k < FIREWALL_NETWORKS_PER_LINE && i < conf->network_count;
+             k++, i++) {
+            char text[NETWORK_TEXT_MAX];
+            network_format(&conf->networks[i], text);
+            put(out, size, &n, k > 0 ? ", \"" : "\"");
+            put(out, size, &n, text);
+            put(out, size, &n, "\"");
+        }
+        put(out, size, &n, "]\n");
+    } while (i < conf->network_count);
+    return n;
+}
+
+static bool blank(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+static const char *skip_blanks(const char *p, const char *end)
+{
+    while (p < end && blank(*p))
+        p++;
+    return p;
+}
+
+/* A boolean as the settings library writes and reads it. */
+static bool parse_bool(const char *p, const char *end, bool *out)
+{
+    size_t n = (size_t)(end - p);
+    static const struct { const char *word; bool value; } words[] = {
+        { "true", true }, { "yes", true }, { "on", true },
+        { "false", false }, { "no", false }, { "off", false },
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+        if (strlen(words[i].word) == n && memcmp(words[i].word, p, n) == 0) {
+            *out = words[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int hex_value(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* "home MAC12 [SSIDHEX]" (lowercase hex, exactly as network_format). */
+static bool network_parse(const char *text, struct net_fw_network *out)
+{
+    memset(out, 0, sizeof *out);
+    if (strncmp(text, "home ", 5) != 0)
+        return false;
+    const char *p = text + 5;
+    for (int i = 0; i < 6; i++) {
+        int hi = hex_value(p[0]), lo = hi < 0 ? -1 : hex_value(p[1]);
+        if (lo < 0)
+            return false;
+        out->gateway_mac[i] = (uint8_t)(hi << 4 | lo);
+        p += 2;
+    }
+    if (*p == ' ') {
+        p++;
+        size_t len = 0;
+        while (p[0] != '\0') {
+            int hi = hex_value(p[0]), lo = hi < 0 ? -1 : hex_value(p[1]);
+            if (lo < 0 || len == sizeof out->ssid)
+                return false;
+            out->ssid[len++] = (uint8_t)(hi << 4 | lo);
+            p += 2;
+        }
+        if (len == 0)
+            return false;
+        out->ssid_len = (uint8_t)len;
+        out->flags = NET_FW_NETWORK_WIRELESS;
+    }
+    /* A gateway's MAC is never all zeros (that is "not known"). */
+    bool any = false;
+    for (int i = 0; i < 6; i++)
+        any |= out->gateway_mac[i] != 0;
+    out->profile = NET_FW_PROFILE_HOME;
+    return *p == '\0' && any;
+}
+
+static bool same_network(const struct net_fw_network *a, const struct net_fw_network *b)
+{
+    return memcmp(a->gateway_mac, b->gateway_mac, 6) == 0 && a->ssid_len == b->ssid_len &&
+           memcmp(a->ssid, b->ssid, a->ssid_len <= sizeof a->ssid ? a->ssid_len : 0) == 0;
+}
+
+enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK };
+
+/* One entry of a list, as text: add it. False if it makes no sense. */
+static bool take_entry(enum list_kind kind, const char *text, struct firewall_conf *conf)
+{
+    if (kind == LIST_NETWORK) {
+        struct net_fw_network nw;
+        if (!network_parse(text, &nw))
+            return false;
+        for (size_t i = 0; i < conf->network_count; i++)
+            if (same_network(&conf->networks[i], &nw))
+                return true;                    /* twice: once is enough */
+        if (conf->network_count >= NET_FW_NETWORKS_MAX)
+            return false;
+        conf->networks[conf->network_count++] = nw;
+        return true;
+    }
+    struct net_fw_rule2 r;
+    if (kind == LIST_ALLOW) {
+        struct net_fw_rule v1;
+        if (!net_fw_rule_parse(text, &v1))
+            return false;
+        net_fw_rule2_from_v1(&v1, &r);
+    } else if (!net_fw_rule2_parse(text, &r) || r.duration_s != 0) {
+        return false;                           /* timed rules are never written */
+    }
+    for (size_t i = 0; i < conf->count; i++)
+        if (net_fw_rule2_same(&conf->rules[i], &r))
+            return true;
+    if (conf->count >= NET_FW_RULES2_MAX)
+        return false;                           /* more than fit */
+    conf->rules[conf->count++] = r;
+    return true;
+}
+
+/* A list: ["...", "..."]. Adds its entries; how many made no sense
+ * (an entry, or the list's own shape: then the rest of it is lost). */
+static size_t parse_list(enum list_kind kind, const char *p, const char *end,
+                         struct firewall_conf *conf)
+{
+    size_t problems = 0;
+    if (p >= end || *p != '[')
+        return 1;
+    p++;
+    for (;;) {
+        p = skip_blanks(p, end);
+        if (p < end && *p == ']')
+            return problems + (skip_blanks(p + 1, end) != end);
+        if (p >= end || *p != '"')
+            return problems + 1;
+        const char *start = ++p;
+        while (p < end && *p != '"' && *p != '\\')
+            p++;
+        if (p >= end || *p != '"')
+            return problems + 1;                /* unterminated, or an escape */
+        char text[NET_FW_RULE2_TEXT_MAX];
+        size_t n = (size_t)(p - start);
+        if (n < sizeof text) {
+            memcpy(text, start, n);
+            text[n] = '\0';
+        }
+        if (n >= sizeof text || !take_entry(kind, text, conf))
+            problems++;
+        p = skip_blanks(p + 1, end);
+        if (p < end && *p == ',')
+            p++;
+        else if (p >= end || *p != ']')
+            return problems + 1;
+    }
+}
+
+/* A version number: 1 or 2 (a later one is a file this kernel can't
+ * fully understand: damage, as far as it can tell). */
+static bool parse_version(const char *p, const char *end, unsigned *out)
+{
+    if (end - p != 1 || (*p != '1' && *p != '2'))
+        return false;
+    *out = (unsigned)(*p - '0');
+    return true;
+}
+
+/* The count of rules: a decimal number, at most NET_FW_RULES2_MAX. */
+static bool parse_count(const char *p, const char *end, uint32_t *out)
+{
+    uint32_t value = 0;
+    if (p >= end || end - p > 3)
+        return false;
+    for (; p < end; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        value = value * 10 + (uint32_t)(*p - '0');
+    }
+    if (value > NET_FW_RULES2_MAX)
+        return false;
+    *out = value;
+    return true;
+}
+
+size_t firewall_parse(const char *text, size_t length, struct firewall_conf *conf,
+                      struct firewall_parse_info *info)
+{
+    size_t problems = 0, rule_damage = 0, unknown = 0;
+    bool in_section = false, seen_enabled = false, seen_ping = false, seen_strict = false;
+    bool seen_version = false, saw_allow = false, seen_rules = false, saw_rule = false;
+    unsigned version = 1;
+    uint32_t rules_said = 0;
+    conf->count = 0;
+    conf->network_count = 0;
+    /* Lines may be as long as the file (bounded by the caller:
+     * FIREWALL_STORE_MAX on disk); a G7 build's "allow" line may be
+     * longer than SETTINGS_LINE_MAX. */
+    const char *p = text, *end = text + length;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n')
+            p++;
+        const char *line_end = p;
+        if (p < end)
+            p++;                                /* the '\n' */
+        /* A comment runs from '#' or ';' outside quotes to the end. */
+        bool quoted = false;
+        for (const char *q = line; q < line_end; q++) {
+            if (*q == '"')
+                quoted = !quoted;
+            else if (!quoted && (*q == '#' || *q == ';')) {
+                line_end = q;
+                break;
+            }
+        }
+        const char *q = skip_blanks(line, line_end);
+        while (line_end > q && blank(line_end[-1]))
+            line_end--;
+        if (q == line_end)
+            continue;
+        if (*q == '[') {
+            in_section = line_end - q == 10 && memcmp(q, "[firewall]", 10) == 0;
+            continue;
+        }
+        if (!in_section)
+            continue;
+        const char *key = q;
+        while (q < line_end && !blank(*q) && *q != '=')
+            q++;
+        size_t key_length = (size_t)(q - key);
+        q = skip_blanks(q, line_end);
+        if (q >= line_end || *q != '=') {
+            problems++;
+            continue;
+        }
+        q = skip_blanks(q + 1, line_end);
+#define KEY(word) (key_length == sizeof word - 1 && memcmp(key, word, sizeof word - 1) == 0)
+        /* A key twice: which one did root mean? A problem (the caller
+         * then fails safe); the later one is not taken. */
+        if (KEY("enabled")) {
+            problems += seen_enabled || !parse_bool(q, line_end, &conf->enabled);
+            seen_enabled = true;
+        } else if (KEY("ping")) {
+            problems += seen_ping || !parse_bool(q, line_end, &conf->ping);
+            seen_ping = true;
+        } else if (KEY("strict")) {
+            problems += seen_strict || !parse_bool(q, line_end, &conf->strict);
+            seen_strict = true;
+        } else if (KEY("version")) {
+            bool ok = !seen_version && parse_version(q, line_end, &version);
+            problems += !ok;
+            rule_damage += !ok;             /* a v2 file read as v1 loses its checks */
+            seen_version = true;
+        } else if (KEY("rules")) {
+            bool ok = !seen_rules && parse_count(q, line_end, &rules_said);
+            problems += !ok;
+            rule_damage += !ok;
+            seen_rules = true;
+        } else if (KEY("allow")) {
+            saw_allow = true;
+            problems += parse_list(LIST_ALLOW, q, line_end, conf);
+        } else if (KEY("rule")) {
+            saw_rule = true;
+            size_t bad = parse_list(LIST_RULE, q, line_end, conf);
+            problems += bad;
+            rule_damage += bad;
+        } else if (KEY("network")) {
+            problems += parse_list(LIST_NETWORK, q, line_end, conf);
+        } else {
+            unknown++;
+        }
+#undef KEY
+    }
+    /* A G7 file may hold keys of its own (kept, ignored). A version 2
+     * file holds only what firewall_format writes: an unknown key there is
+     * a damaged one - perhaps a `rule` line's - and the count of rules
+     * must be there and right, or a rule was lost on the way. A file
+     * with `rule` lines or a count is one, whatever its version line (that
+     * line may be the damaged one). */
+    if (version == FIREWALL_CONF_VERSION || seen_rules || saw_rule) {
+        problems += unknown;
+        rule_damage += unknown;
+        if (!seen_rules || rules_said != conf->count) {
+            problems++;
+            rule_damage++;
+        }
+    }
+    /* Neither a G7 file (G7 always wrote an `allow` line, "[]" when
+     * empty) nor a version 2 one: cut short before either shape shows,
+     * or damaged - its strict line may be the part that is gone. */
+    if (version != FIREWALL_CONF_VERSION && !seen_rules && !saw_rule && !saw_allow) {
+        problems++;
+        rule_damage++;
+    }
+    if (info != NULL) {
+        info->migrated = saw_allow;
+        info->rule_problems = rule_damage;
+    }
+    return problems;
+}
+
+/* --------------------------------------------------- the file, on disk -- */
+
+static bool exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+/* A save interrupted by a crash: finish or undo it. With vfs_save_atomic
+ * only a .new can be left (deleted: the file itself is whole, old or
+ * new); a .old is from an older build's swap. On a disk that takes no
+ * writes nothing here succeeds, and nothing needs to: the file is read as
+ * it is. */
+static void store_recover(const char *conf)
+{
+    char fresh[FILE_PATH_MAX], old[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(fresh, sizeof fresh, "%s.new", conf) >= sizeof fresh ||
+        (size_t)ksnprintf(old, sizeof old, "%s.old", conf) >= sizeof old)
+        return;                                 /* (no such names can exist) */
+    if (exists(conf)) {
+        vfs_unlink(fresh);
+        vfs_unlink(old);
+    } else if (exists(old) && exists(fresh)) {
+        if (vfs_rename(fresh, conf) == 0)
+            vfs_unlink(old);
+    } else if (exists(old)) {
+        vfs_rename(old, conf);
+    } else if (exists(fresh)) {
+        vfs_unlink(fresh);
+    }
+}
+
+int firewall_store_read(const char *path, struct firewall_saved *out)
+{
+    memset(out, 0, sizeof *out);
+    out->conf.enabled = true;                   /* what no file means */
+    store_recover(path);
+    void *data = NULL;
+    size_t size = 0;
+    int err = vfs_read_whole(path, FIREWALL_STORE_MAX, &data, &size);
+    if (err < 0)
+        return err;
+    struct firewall_parse_info info;
+    out->problems = firewall_parse(data, size, &out->conf, &info);
+    out->migrated = info.migrated;
+    size_t in_rules = info.rule_problems;
+    kfree(data);
+    if (out->problems > 0) {
+        /* Fail safe (the header): the valid rules, but on and no pings -
+         * and strict if a rule may be lost. */
+        bool want_strict = in_rules > 0 || out->conf.strict;
+        out->forced = !out->conf.enabled || out->conf.ping || want_strict != out->conf.strict;
+        out->conf.enabled = true;
+        out->conf.ping = false;
+        out->conf.strict = want_strict;
+    }
+    return 0;
+}
+
+int firewall_store_write(const char *path, const struct firewall_conf *conf)
+{
+    char *text = kmalloc(FIREWALL_STORE_MAX);
+    if (text == NULL)
+        return -ENOMEM;
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, conf);
+    /* path.new, synced, then in the old file's place in one step: a power
+     * cut leaves the old rules or the new ones, never none. */
+    int err = n >= FIREWALL_STORE_MAX ? -EFBIG  /* (256 of the longest fit) */
+            : vfs_save_atomic(path, text, n, FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+    kfree(text);
+    return err;
+}
