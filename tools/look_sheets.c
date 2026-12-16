@@ -530,10 +530,273 @@ static void sheet_decided(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 2 -- */
+
+/* Batch 2 is drawn in the decided colours (Kovalen's accent, look's focus
+ * ring); A rows are today's most common look (the theme survey of TK1),
+ * B rows Fluent/Argus shapes. */
+#define F_HOVER    gfx_rgba(0xFF, 0xFF, 0xFF, 0x0F)
+#define F_SELECT   gfx_rgba(0xFF, 0xFF, 0xFF, 0x18)
+#define F_PRESS    gfx_rgba(0xFF, 0xFF, 0xFF, 0x0A)
+
+enum row_state { R_NORMAL, R_HOVER, R_SELECTED, R_SELECTED_AWAY, R_CURSOR, ROW_STATES };
+
+static const char *const row_states[] = { "Normal", "Hover", "Selected", "Selected, window "
+                                          "not focused", "Keyboard cursor" };
+
+/* One list row: a name and a size, in r. */
+static void row_text(struct gfx_surface *s, struct gfx_rect r, bool on_accent)
+{
+    gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 60, r.h), "notes.txt",
+                     GFX_ALIGN_LEFT, LOOK_TEXT);
+    gfx_draw_text_in(s, f13, gfx_rect_make(r.x, r.y, r.w - 10, r.h), "4 KB", GFX_ALIGN_RIGHT,
+                     on_accent ? LOOK_TEXT : LOOK_TEXT_2);
+}
+
+/* A1: Task Manager, System Monitor, Disks - accent at 70/255, radius 5. */
+static void list_a1(struct gfx_surface *s, struct gfx_rect r, enum row_state st)
+{
+    if (st == R_HOVER)
+        look_hover(s, r, 5, LOOK_HOT);
+    if (st == R_SELECTED)
+        gfx_fill_round_rect(s, r, 5, gfx_rgba(0x2D, 0x7D, 0xD2, 0x70));
+    if (st == R_SELECTED_AWAY)
+        gfx_fill_round_rect(s, r, 5, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    if (st == R_CURSOR)
+        look_focus_ring(s, r, 5);
+    row_text(s, r, st == R_SELECTED);
+}
+
+/* A2: Search - the solid accent, square. */
+static void list_a2(struct gfx_surface *s, struct gfx_rect r, enum row_state st)
+{
+    if (st == R_HOVER)
+        gfx_fill_rect(s, r, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    if (st == R_SELECTED || st == R_SELECTED_AWAY)
+        gfx_fill_rect(s, r, st == R_SELECTED ? LOOK_ACCENT : gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
+    if (st == R_CURSOR)
+        gfx_draw_rect(s, r, 1, LOOK_ACCENT);
+    row_text(s, r, st == R_SELECTED);
+}
+
+/* B: Fluent - a quiet face and a short accent bar at the left. */
+static void list_b(struct gfx_surface *s, struct gfx_rect r, enum row_state st)
+{
+    if (st == R_HOVER)
+        gfx_fill_round_rect(s, r, 4, F_HOVER);
+    if (st == R_SELECTED || st == R_SELECTED_AWAY) {
+        gfx_fill_round_rect(s, r, 4, F_SELECT);
+        if (st == R_SELECTED)
+            gfx_fill_round_rect(s, gfx_rect_make(r.x + 1, r.y + r.h / 2 - 8, 3, 16), 1,
+                                LOOK_ACCENT);
+    }
+    if (st == R_CURSOR)
+        look_focus_ring(s, r, 4);
+    row_text(s, r, false);
+}
+
+typedef void (*row_painter)(struct gfx_surface *, struct gfx_rect, enum row_state);
+
+static void sheet_list(const char *out)
+{
+    struct sheet sh;
+    sheet_begin(&sh, "2-list", "List and table rows - the selected row (today's apps use 6 "
+                "different looks)", row_states, 5, 3);
+    static const char *const names[] = { "A1  today (most apps)", "A2  Search",
+                                         "B  Argus / Fluent" };
+    static const row_painter paint[] = { list_a1, list_a2, list_b };
+    static const int32_t heights[] = { 30, 30, 32 };
+    for (int row = 0; row < 3; row++) {
+        struct gfx_rect band = row_band(&sh, row, names[row], LOOK_WINDOW);
+        for (int c = 0; c < ROW_STATES; c++) {
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect r = gfx_rect_make(place.x + 6, place.y + (place.h - heights[row]) / 2,
+                                              place.w - 12, heights[row]);
+            paint[row](&sh.s, r, (enum row_state)c);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+/* Column headers. */
+enum head_state { H_NORMAL, H_HOVER, H_SORTED, H_PRESSED, HEAD_STATES };
+
+static void head_a(struct gfx_surface *s, struct gfx_rect r, enum head_state st)
+{
+    if (st == H_HOVER || st == H_PRESSED)
+        look_hover(s, r, 5, st == H_PRESSED ? (LOOK_HOT | LOOK_DOWN) : LOOK_HOT);
+    gfx_draw_text_in(s, f11, gfx_rect_make(r.x + 10, r.y, r.w - 30, r.h), "Size", GFX_ALIGN_LEFT,
+                     st == H_SORTED ? LOOK_TEXT : LOOK_TEXT_3);
+    if (st == H_SORTED)
+        look_chevron(s, (float)(r.x + r.w - 14), (float)r.y + (float)r.h / 2.0f, 1, LOOK_TEXT_2);
+    gfx_draw_hline(s, r.x, r.y + r.h - 1, r.w, LOOK_SEPARATOR);
+}
+
+static void head_b(struct gfx_surface *s, struct gfx_rect r, enum head_state st)
+{
+    if (st == H_HOVER || st == H_PRESSED)
+        gfx_fill_rect(s, r, st == H_PRESSED ? F_PRESS : F_HOVER);
+    gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 30, r.h), "Size", GFX_ALIGN_LEFT,
+                     st == H_SORTED ? LOOK_TEXT : LOOK_TEXT_2);
+    if (st == H_SORTED)
+        look_chevron(s, (float)(r.x + r.w - 14), (float)r.y + (float)r.h / 2.0f, 1, LOOK_TEXT_2);
+    gfx_draw_vline(s, r.x + r.w - 1, r.y + 6, r.h - 12, gfx_rgba(0xFF, 0xFF, 0xFF, 0x1F));
+    gfx_draw_hline(s, r.x, r.y + r.h - 1, r.w, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+}
+
+static void sheet_header(const char *out)
+{
+    static const char *const states[] = { "Normal", "Hover", "Sorted by it", "Pressed" };
+    struct sheet sh;
+    sheet_begin(&sh, "2-header", "Table column header", states, 4, 2);
+    for (int row = 0; row < 2; row++) {
+        struct gfx_rect band = row_band(&sh, row, row ? "B  Argus / Fluent" : "A  today",
+                                        LOOK_WINDOW);
+        for (int c = 0; c < HEAD_STATES; c++) {
+            struct gfx_rect place = cell(band, c);
+            int32_t h = row ? 32 : 28;
+            struct gfx_rect r = gfx_rect_make(place.x + 6, place.y + (place.h - h) / 2,
+                                              place.w - 12, h);
+            (row ? head_b : head_a)(&sh.s, r, (enum head_state)c);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+/* Scroll bars, vertical, beside a strip of list. */
+enum bar_state { S_IDLE, S_NEAR, S_THUMB, S_DRAG, BAR_STATES };
+
+static void bar_b(struct gfx_surface *s, struct gfx_rect r, enum bar_state st)
+{
+    /* Argus: an overlay bar, 4 px thin at rest, 6 px and a faint track
+     * when the pointer comes near; no arrows. */
+    bool near = st != S_IDLE;
+    if (near)
+        gfx_fill_round_rect(s, gfx_rect_make(r.x + r.w - 10, r.y, 10, r.h), 5,
+                            gfx_rgba(0xFF, 0xFF, 0xFF, 0x0A));
+    int32_t thick = near ? 6 : 4;
+    uint32_t color = st == S_DRAG ? gfx_rgba(0xFF, 0xFF, 0xFF, 0xA0) :
+                     st == S_THUMB ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x80) :
+                                     gfx_rgba(0xFF, 0xFF, 0xFF, 0x5C);
+    gfx_fill_round_rect(s, gfx_rect_make(r.x + r.w - 2 - thick, r.y + 12, thick, 22), thick / 2,
+                        color);
+}
+
+static void sheet_scroll(const char *out)
+{
+    static const char *const states[] = { "At rest", "Pointer near", "On the thumb",
+                                          "Dragging" };
+    struct sheet sh;
+    sheet_begin(&sh, "2-scrollbar", "Scroll bar", states, 4, 2);
+    for (int row = 0; row < 2; row++) {
+        struct gfx_rect band = row_band(&sh, row, row ? "B  Argus (thin)" : "A  today (look)",
+                                        LOOK_WINDOW);
+        for (int c = 0; c < BAR_STATES; c++) {
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect list = gfx_rect_make(place.x + 20, place.y + 2, 110, place.h - 4);
+            gfx_fill_rect(&sh.s, list, LOOK_EDITOR);
+            for (int i = 0; i < 3; i++)
+                gfx_draw_text(&sh.s, f11, list.x + 8, list.y + 4 + i * 17, "a line of text",
+                              LOOK_TEXT_2);
+            if (row == 0) {
+                struct look_scrollbar sb = { 0 };
+                sb.rect = gfx_rect_make(list.x + list.w - LOOK_SCROLLBAR_SIZE, list.y,
+                                        LOOK_SCROLLBAR_SIZE, list.h);
+                sb.vertical = true;
+                sb.total = 300;
+                sb.visible = 100;
+                sb.position = 60;
+                sb.hot = c == S_IDLE ? LOOK_SCROLL_NONE :
+                         c == S_NEAR ? LOOK_SCROLL_PAGE_FORWARD : LOOK_SCROLL_THUMB;
+                sb.pressed = c == S_DRAG;
+                look_scrollbar_draw(&sh.s, &sb);
+            } else {
+                bar_b(&sh.s, list, (enum bar_state)c);
+            }
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+/* Tabs. */
+static void tab_b(struct gfx_surface *s, struct gfx_rect r, enum state st, bool on)
+{
+    if (st == HOVER || st == PRESSED)
+        gfx_fill_round_rect(s, r, 4, st == PRESSED ? F_PRESS : F_HOVER);
+    uint32_t color = st == DISABLED ? LOOK_DISABLED : on ? LOOK_TEXT : LOOK_TEXT_2;
+    gfx_draw_text_in(s, on ? f13b : f13, r, "Details", GFX_ALIGN_CENTER, color);
+    if (on)                                         /* a short 2 px accent line under it */
+        gfx_fill_round_rect(s, gfx_rect_make(r.x + r.w / 2 - 8, r.y + r.h - 2, 16, 2), 1,
+                            LOOK_ACCENT);
+    if (st == FOCUSED)
+        look_focus_ring(s, r, 4);
+}
+
+static void sheet_tabs(const char *out)
+{
+    static const char *const states[] = { "Normal", "Hover", "Pressed", "Chosen", "Chosen, focused",
+                                          "Disabled" };
+    struct sheet sh;
+    sheet_begin(&sh, "2-tabs", "Tabs", states, 6, 2);
+    for (int row = 0; row < 2; row++) {
+        struct gfx_rect band = row_band(&sh, row, row ? "B  Argus / Fluent" : "A  today (look)",
+                                        LOOK_WINDOW);
+        for (int c = 0; c < 6; c++) {
+            static const enum state st[] = { NORMAL, HOVER, PRESSED, NORMAL, FOCUSED, DISABLED };
+            bool on = c == 3 || c == 4;
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect r = gfx_rect_make(place.x + 25, place.y + 14, 100, 32);
+            if (row)
+                tab_b(&sh.s, r, st[c], on);
+            else
+                look_tab(&sh.s, r, "Details", a_flags(st[c]) | (on ? LOOK_ON : 0));
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+/* Sidebar navigation. */
+static void nav_b(struct gfx_surface *s, struct gfx_rect r, enum state st, bool on)
+{
+    if (on)
+        gfx_fill_round_rect(s, r, 4, st == HOVER ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x20) : F_SELECT);
+    else if (st == HOVER || st == PRESSED)
+        gfx_fill_round_rect(s, r, 4, st == PRESSED ? F_PRESS : F_HOVER);
+    if (on)
+        gfx_fill_round_rect(s, gfx_rect_make(r.x + 1, r.y + r.h / 2 - 8, 3, 16), 1, LOOK_ACCENT);
+    if (st == FOCUSED)
+        look_focus_ring(s, r, 4);
+}
+
+static void sheet_nav(const char *out)
+{
+    static const char *const states[] = { "Normal", "Hover", "Here (chosen)", "Here, hover",
+                                          "Focused" };
+    struct sheet sh;
+    sheet_begin(&sh, "2-sidebar", "Sidebar navigation - \"you are here\"", states, 5, 2);
+    for (int row = 0; row < 2; row++) {
+        struct gfx_rect band = row_band(&sh, row, row ? "B  Argus / Fluent" : "A  today (look)",
+                                        LOOK_SIDEBAR);
+        for (int c = 0; c < 5; c++) {
+            static const enum state st[] = { NORMAL, HOVER, NORMAL, HOVER, FOCUSED };
+            bool on = c >= 2;
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect r = gfx_rect_make(place.x + 8, place.y + 12, place.w - 16, 36);
+            if (row)
+                nav_b(&sh.s, r, st[c], on);
+            else
+                look_nav_item(&sh.s, r, a_flags(st[c]) | (on ? LOOK_ON : 0));
+            gfx_draw_text_in(&sh.s, f13, gfx_rect_make(r.x + 14, r.y, r.w - 14, r.h), "Network",
+                             GFX_ALIGN_LEFT, LOOK_TEXT);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 4 || strcmp(argv[3], "1") != 0) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1\n");
+    if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -541,6 +804,14 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "2") == 0) {
+        sheet_list(argv[2]);
+        sheet_header(argv[2]);
+        sheet_scroll(argv[2]);
+        sheet_tabs(argv[2]);
+        sheet_nav(argv[2]);
+        return 0;
+    }
     sheet_buttons(argv[2]);
     sheet_fields(argv[2]);
     small_sheet(argv[2], "1-checkbox", "Check box", a_check, b_check, "Wrap lines", "Wrap lines");
