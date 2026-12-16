@@ -452,6 +452,8 @@ static void a_switch(struct gfx_surface *s, int32_t x, int32_t cy, bool on, enum
  * B, radio A, switch A. One window has one accent and one focus ring, so
  * the B text box and check box are drawn again in A's: the accent
  * LOOK_ACCENT (white marks on it) and look's focus ring. */
+static bool m_field_no_caret;          /* the caller draws the caret itself */
+
 static void m_field(struct gfx_surface *s, struct gfx_rect r, const char *text,
                     const char *placeholder, enum state st)
 {
@@ -468,7 +470,8 @@ static void m_field(struct gfx_surface *s, struct gfx_rect r, const char *text,
     if (st == FOCUSED) {
         gfx_fill_rect(s, gfx_rect_make(r.x + 1, r.y + r.h - 2, r.w - 2, 2), LOOK_ACCENT);
         int32_t cx = t.x + (text && text[0] ? gfx_text_width(f13, text) : 0) + 1;
-        gfx_draw_vline(s, cx, r.y + 8, r.h - 16, LOOK_TEXT);
+        if (!m_field_no_caret)
+            gfx_draw_vline(s, cx, r.y + 8, r.h - 16, LOOK_TEXT);
     } else if (st != DISABLED) {
         gfx_draw_hline(s, r.x + 2, r.y + r.h - 1, r.w - 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x8A));
     }
@@ -1569,13 +1572,251 @@ static void sheet_segmented(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 6 -- */
+
+/* Glyphs drawn with lines (no icon files are needed for the sheets). */
+static void glyph_search(struct gfx_surface *s, float cx, float cy, uint32_t c)
+{
+    gfx_draw_circle(s, cx - 1.5f, cy - 1.5f, 5.0f, 1.5f, c);
+    gfx_draw_line_smooth(s, cx + 2.2f, cy + 2.2f, cx + 6.0f, cy + 6.0f, 1.6f, c);
+}
+
+static void glyph_eye(struct gfx_surface *s, float cx, float cy, uint32_t c)
+{
+    gfx_draw_line_smooth(s, cx - 8, cy, cx - 3, cy - 4.5f, 1.4f, c);
+    gfx_draw_line_smooth(s, cx - 3, cy - 4.5f, cx + 3, cy - 4.5f, 1.4f, c);
+    gfx_draw_line_smooth(s, cx + 3, cy - 4.5f, cx + 8, cy, 1.4f, c);
+    gfx_draw_line_smooth(s, cx - 8, cy, cx - 3, cy + 4.5f, 1.4f, c);
+    gfx_draw_line_smooth(s, cx - 3, cy + 4.5f, cx + 3, cy + 4.5f, 1.4f, c);
+    gfx_draw_line_smooth(s, cx + 3, cy + 4.5f, cx + 8, cy, 1.4f, c);
+    gfx_fill_circle(s, cx, cy, 2.2f, c);
+}
+
+static void glyph_x(struct gfx_surface *s, float cx, float cy, uint32_t c)
+{
+    gfx_draw_line_smooth(s, cx - 4, cy - 4, cx + 4, cy + 4, 1.4f, c);
+    gfx_draw_line_smooth(s, cx - 4, cy + 4, cx + 4, cy - 4, 1.4f, c);
+}
+
+/* The decided text box (batch 1: B shape, Kovalen's colours): m_field.
+ * A multi-line box: A Notepad's editing area (LOOK_EDITOR, square, no
+ * edge); B the decided text box grown to several lines. */
+static void multiline(struct gfx_surface *s, struct gfx_rect r, bool b, bool focused)
+{
+    static const char *const lines[] = { "Shopping list:", "- bread", "- apples" };
+    if (!b) {
+        gfx_fill_rect(s, r, LOOK_EDITOR);
+        if (focused)
+            look_focus_ring(s, r, 0);
+    } else {
+        gfx_fill_round_rect(s, r, 4, focused ? gfx_rgb(0x22, 0x22, 0x22)
+                                             : gfx_rgba(0xFF, 0xFF, 0xFF, 0x0F));
+        gfx_draw_round_rect(s, r, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        if (focused)
+            gfx_fill_rect(s, gfx_rect_make(r.x + 1, r.y + r.h - 2, r.w - 2, 2), LOOK_ACCENT);
+        else
+            gfx_draw_hline(s, r.x + 2, r.y + r.h - 1, r.w - 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x8A));
+    }
+    for (int i = 0; i < 3; i++)
+        gfx_draw_text(s, f13, r.x + 11, r.y + 8 + i * 19, lines[i], LOOK_TEXT);
+    if (focused)
+        gfx_draw_vline(s, r.x + 12 + gfx_text_width(f13, lines[2]), r.y + 8 + 2 * 19, 16,
+                       LOOK_TEXT);
+}
+
+static void sheet_text(const char *out)
+{
+    static const char *const states[] = { "Normal", "Focused (typing)" };
+    struct sheet sh;
+    pair_begin(&sh, "6-multiline", "Multi-line text box", 120);
+    struct gfx_rect a = panel(&sh, 0, "A  Notepad's editing area (darker, square, no edge)", 120,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  the decided text box, grown to several lines", 120,
+                              LOOK_WINDOW);
+    for (int i = 0; i < 2; i++) {
+        multiline(&sh.s, gfx_rect_make(a.x + 20 + i * 225, a.y + 28, 205, 76), false, i == 1);
+        multiline(&sh.s, gfx_rect_make(b.x + 20 + i * 225, b.y + 28, 205, 76), true, i == 1);
+        gfx_draw_text(&sh.s, f11, a.x + 20 + i * 225, a.y + 8, states[i], LOOK_TEXT_3);
+        gfx_draw_text(&sh.s, f11, b.x + 20 + i * 225, b.y + 8, states[i], LOOK_TEXT_3);
+    }
+    sheet_end(&sh, out);
+}
+
+static void sheet_password_search(const char *out)
+{
+    static const char *const states[] = { "Empty", "Typed", "Focused", "Shown (eye held)" };
+    struct sheet sh;
+    sheet_begin(&sh, "6-password-search", "Password box (system-owned) and search box, both on "
+                "the decided text box", states, 4, 4);
+    static const char *const names[] = { "A  password: dots", "B  password: dots + eye",
+                                         "A  search: glass left", "B  search: glass right, x" };
+    for (int row = 0; row < 4; row++) {
+        struct gfx_rect band = row_band(&sh, row, names[row], LOOK_WINDOW);
+        for (int c = 0; c < 4; c++) {
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect r = gfx_rect_make(place.x + 8, place.y + (place.h - 32) / 2,
+                                              place.w - 16, 32);
+            enum state st = c == 2 ? FOCUSED : NORMAL;
+            if (row < 2) {
+                if (c == 3 && row == 0) {
+                    gfx_draw_text_in(&sh.s, f11, r, "(no eye)", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+                    continue;
+                }
+                const char *shown = c == 0 ? "" : c == 3 ? "hunter2" : " ";
+                m_field(&sh.s, r, shown, "Password", st);
+                if (c == 1 || c == 2) {                     /* dots over the field's text */
+                    gfx_fill_rect(&sh.s, gfx_rect_make(r.x + 8, r.y + 6, 60, r.h - 10),
+                                  st == FOCUSED ? gfx_rgb(0x22, 0x22, 0x22) : gfx_rgb(0x3A, 0x3A, 0x3A));
+                    for (int k = 0; k < 7; k++)
+                        gfx_fill_circle(&sh.s, (float)(r.x + 16 + k * 10), (float)r.y + 16.0f,
+                                        3.2f, LOOK_TEXT);
+                }
+                if (row == 1 && c > 0)
+                    glyph_eye(&sh.s, (float)(r.x + r.w - 18), (float)r.y + 16.0f,
+                              c == 3 ? LOOK_TEXT : LOOK_TEXT_2);
+            } else {
+                bool b = row == 3;
+                const char *typed = c == 0 ? "" : "notes";
+                struct gfx_rect t = r;
+                if (!b)
+                    t = gfx_rect_make(r.x, r.y, r.w, r.h);
+                m_field_no_caret = true;
+                m_field(&sh.s, t, "", "", st);
+                m_field_no_caret = false;
+                int32_t tx = b ? r.x + 11 : r.x + 30;
+                gfx_draw_text_in(&sh.s, f13, gfx_rect_make(tx, r.y, r.w - 60, r.h),
+                                 typed[0] ? typed : "Search", GFX_ALIGN_LEFT,
+                                 typed[0] ? LOOK_TEXT : LOOK_TEXT_3);
+                if (st == FOCUSED)
+                    gfx_draw_vline(&sh.s, tx + gfx_text_width(f13, typed) + 1, r.y + 8,
+                                   r.h - 16, LOOK_TEXT);
+                glyph_search(&sh.s, b ? (float)(r.x + r.w - 16) : (float)(r.x + 15),
+                             (float)r.y + 16.0f, LOOK_TEXT_2);
+                if (b && typed[0])
+                    glyph_x(&sh.s, (float)(r.x + r.w - 40), (float)r.y + 16.0f, LOOK_TEXT_2);
+            }
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+static void sheet_label_link_badge(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "6-label-link-badge", "Label, link and badge", 170);
+    struct gfx_rect a = panel(&sh, 0, "A  from today's palette", 170, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent", 170, LOOK_WINDOW);
+    for (int i = 0; i < 2; i++) {
+        struct gfx_rect p = i ? b : a;
+        gfx_draw_text(&sh.s, f13, p.x + 20, p.y + 16, "Label: plain text", LOOK_TEXT);
+        gfx_draw_text(&sh.s, f13, p.x + 200, p.y + 16, "secondary text", LOOK_TEXT_2);
+        /* Links: normal and under the pointer. */
+        if (i == 0) {
+            gfx_draw_text(&sh.s, f13, p.x + 20, p.y + 50, "Open settings", LOOK_ACCENT_HOVER);
+            int32_t w = gfx_draw_text(&sh.s, f13, p.x + 200, p.y + 50, "Open settings",
+                                      gfx_rgb(0x6A, 0xAE, 0xF0));
+            gfx_draw_hline(&sh.s, p.x + 200, p.y + 66, w - (p.x + 200), gfx_rgb(0x6A, 0xAE, 0xF0));
+        } else {
+            gfx_draw_text(&sh.s, f13, p.x + 26, p.y + 50, "Open settings", gfx_rgb(0x6A, 0xAE, 0xF0));
+            struct gfx_rect hb = gfx_rect_make(p.x + 194, p.y + 44, 104, 28);
+            gfx_fill_round_rect(&sh.s, hb, 4, F_HOVER);
+            gfx_draw_text(&sh.s, f13, p.x + 200, p.y + 50, "Open settings",
+                          gfx_rgb(0x6A, 0xAE, 0xF0));
+        }
+        gfx_draw_text(&sh.s, f11, p.x + 340, p.y + 52, "(hover)", LOOK_TEXT_3);
+        /* Badges: a count, a dot, a status. */
+        int32_t y = p.y + 100;
+        gfx_draw_text(&sh.s, f13, p.x + 20, y + 4, "Updates", LOOK_TEXT);
+        if (i == 0) {
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(p.x + 90, y + 3, 24, 18), 9, LOOK_ACCENT);
+            gfx_draw_text_in(&sh.s, f11, gfx_rect_make(p.x + 90, y + 3, 24, 18), "3",
+                             GFX_ALIGN_CENTER, LOOK_TEXT);
+            look_badge(&sh.s, p.x + 150, y + 2, 20, LOOK_BADGE_WARNING);
+            look_badge(&sh.s, p.x + 180, y + 2, 20, LOOK_BADGE_ERROR);
+            look_badge(&sh.s, p.x + 210, y + 2, 20, LOOK_BADGE_INFO);
+        } else {
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(p.x + 90, y + 5, 16, 16), 8, LOOK_ACCENT);
+            gfx_draw_text_in(&sh.s, f11, gfx_rect_make(p.x + 90, y + 5, 16, 16), "3",
+                             GFX_ALIGN_CENTER, LOOK_TEXT);
+            gfx_fill_circle(&sh.s, (float)(p.x + 160), (float)(y + 13), 4.0f, LOOK_DANGER);
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(p.x + 180, y + 4, 70, 20), 4,
+                                gfx_rgba(0xF0, 0xB4, 0x3C, 0x30));
+            gfx_draw_text_in(&sh.s, f11, gfx_rect_make(p.x + 180, y + 4, 70, 20), "Warning",
+                             GFX_ALIGN_CENTER, LOOK_WARNING);
+        }
+        gfx_draw_text(&sh.s, f11, p.x + 20, y + 40, i ? "a count, a dot, a status tag"
+                                                     : "a count, look's round status badges",
+                      LOOK_TEXT_3);
+    }
+    sheet_end(&sh, out);
+}
+
+/* An image (a little landscape) and the frame/group pieces. */
+static void picture_fill(struct gfx_surface *s, struct gfx_rect r)
+{
+    gfx_fill_gradient(s, r, gfx_rgb(0x3A, 0x6E, 0xA5), gfx_rgb(0x9C, 0xC9, 0xE8), true);
+    gfx_fill_circle(s, (float)(r.x + r.w - 24), (float)(r.y + 20), 9.0f, gfx_rgb(0xFF, 0xE0, 0x8A));
+    for (int x = 0; x < r.w; x++) {
+        int32_t h = 16 + (x * 7 % 23) / 2 + (x > r.w / 2 ? (x - r.w / 2) / 3 : (r.w / 2 - x) / 4);
+        if (h > r.h)
+            h = r.h;
+        gfx_draw_vline(s, r.x + x, r.y + r.h - h, h, gfx_rgb(0x2E, 0x6B, 0x3C));
+    }
+}
+
+static void sheet_image_group(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "6-image-separator-group", "Image box, separator, group box", 210);
+    struct gfx_rect a = panel(&sh, 0, "A  square image; look's separator; a card with a "
+                              "title above", 210, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  rounded image with an edge; a faint line; a titled "
+                              "frame", 210, LOOK_WINDOW);
+    struct gfx_rect ia = gfx_rect_make(a.x + 20, a.y + 20, 130, 90);
+    picture_fill(&sh.s, ia);
+    struct gfx_surface sub;
+    struct gfx_rect ib = gfx_rect_make(b.x + 20, b.y + 20, 130, 90);
+    gfx_surface_sub(&sh.s, ib, &sub);
+    picture_fill(&sub, gfx_rect_make(0, 0, ib.w, ib.h));
+    /* round the B corners by painting the panel colour outside an 8 px radius */
+    for (int k = 0; k < 4; k++) {
+        int32_t cx = k % 2 ? ib.x + ib.w - 8 : ib.x + 8, cy = k / 2 ? ib.y + ib.h - 8 : ib.y + 8;
+        for (int32_t yy = 0; yy < 8; yy++)
+            for (int32_t xx = 0; xx < 8; xx++) {
+                int32_t px = k % 2 ? cx + xx : cx - 1 - xx, py = k / 2 ? cy + yy : cy - 1 - yy;
+                float dx = (float)xx + 0.5f, dy = (float)yy + 0.5f;
+                if (dx * dx + dy * dy > 64.0f)
+                    gfx_put_pixel(&sh.s, px, py, LOOK_WINDOW);
+            }
+    }
+    gfx_draw_round_rect(&sh.s, ib, 8, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
+    /* Separators. */
+    look_separator(&sh.s, a.x + 20, a.y + 130, 180);
+    gfx_draw_hline(&sh.s, b.x + 20, b.y + 130, 180, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+    gfx_draw_text(&sh.s, f11, a.x + 20, a.y + 138, "separator", LOOK_TEXT_3);
+    gfx_draw_text(&sh.s, f11, b.x + 20, b.y + 138, "separator", LOOK_TEXT_3);
+    /* Group boxes. */
+    gfx_draw_text(&sh.s, f11, a.x + 230, a.y + 14, "DISPLAY", LOOK_TEXT_3);
+    look_card(&sh.s, gfx_rect_make(a.x + 230, a.y + 32, 220, 120));
+    gfx_draw_text(&sh.s, f13, a.x + 246, a.y + 48, "Brightness", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, a.x + 246, a.y + 80, "Night light", LOOK_TEXT);
+    struct gfx_rect fb = gfx_rect_make(b.x + 230, b.y + 24, 220, 128);
+    gfx_draw_round_rect(&sh.s, fb, 6, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    gfx_fill_rect(&sh.s, gfx_rect_make(fb.x + 10, fb.y - 8, 62, 16), LOOK_WINDOW);
+    gfx_draw_text(&sh.s, f13b, fb.x + 14, fb.y - 9, "Display", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, fb.x + 16, fb.y + 24, "Brightness", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, fb.x + 16, fb.y + 56, "Night light", LOOK_TEXT);
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
                       strcmp(argv[3], "3") != 0 &&
                       strcmp(argv[3], "4") != 0 &&
-                      strcmp(argv[3], "5") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5\n");
+                      strcmp(argv[3], "5") != 0 &&
+                      strcmp(argv[3], "6") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -1583,6 +1824,13 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "6") == 0) {
+        sheet_text(argv[2]);
+        sheet_password_search(argv[2]);
+        sheet_label_link_badge(argv[2]);
+        sheet_image_group(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "5") == 0) {
         sheet_combo_spin(argv[2]);
         sheet_calendar(argv[2]);
