@@ -59,7 +59,7 @@ bool kui__interactive(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return kui__is_control(n->kind) ||
+    return kui__takes_input(n->kind) ||
            (n->kind == KUI_CUSTOM && (n->p.msg != 0 || (n->p.flags & KUI_FOCUSABLE)));
 }
 
@@ -67,7 +67,7 @@ bool kui__focusable(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return kui__is_control(n->kind) || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
+    return kui__takes_input(n->kind) || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
 }
 
 /* splitmix64's finaliser: a good spread of every input bit. */
@@ -335,8 +335,9 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
-    if (n->p.variant > KUI_BUTTON_FLAT)
-        n->p.variant = KUI_BUTTON_NORMAL;
+    if (n->p.variant > 4)               /* the most any kind has (kui.h); each
+                                           kind's own range: kui_template_builtin */
+        n->p.variant = 0;
     if (n->p.font > KUI_FONT_COUNT)
         n->p.font = 0;
     if (n->p.mark >= KUI_MARK_COUNT)
@@ -491,6 +492,14 @@ static void expand(struct kui_ui *ui, int32_t c)
         if (part->kind == KUI_TEXT && part->source == KUI_SRC_LABEL) {
             n->text = ui->nodes[c].text;
             n->text_len = ui->nodes[c].text_len;
+        } else if (part->kind == KUI_TEXT && part->source == KUI_SRC_TEXT) {
+            keep_text(ui, part->text, strlen(part->text), &n->text, &n->text_len);
+        }
+        if (part->show & KUI_SHOW_MARK)
+            n->p.mark = ui->nodes[c].p.mark;
+        if (part->show & KUI_SHOW_IMAGE) {
+            n->p.image = ui->nodes[c].p.image;
+            n->p.image_version = ui->nodes[c].p.image_version;
         }
         if (part->flags & KUI_PART_RING)
             ui->nodes[c].ring = i;
@@ -526,6 +535,34 @@ void kui_box_p(kui_ui *ui, const struct kui_props *p)
 void kui_mark_p(kui_ui *ui, const struct kui_props *p)
 {
     leaf(ui, KUI_MARK, p, NULL, 0);
+}
+
+void kui_image_p(kui_ui *ui, const struct kui_props *p)
+{
+    leaf(ui, KUI_IMAGE, p, NULL, 0);
+}
+
+void kui_infobar(kui_ui *ui, uint64_t key, enum kui_color_token status, const char *message,
+                 uint32_t close_msg)
+{
+    if ((unsigned)status >= KUI_COLOR_COUNT) {
+        fail(ui, -EINVAL);
+        status = KUI_C_ACCENT;
+    }
+    /* the band: the status colour mixed into the window's, followed when
+     * the theme changes (a setter, not a colour fixed now) */
+    struct kui_setter band = KUI_SET(0, 0, KUI_PR_BACKGROUND, KUI_V_MIX,
+                                     (uint32_t)status | (uint32_t)KUI_C_WINDOW << 8 | 0x40u << 16);
+    kui_column(ui, .key = key, .width = KUI_GROW) {
+        kui_separator(ui);
+        kui_row(ui, KUI_KEY("band"), .width = KUI_GROW, .pad = KUI_EDGES_XY(12, 6), .gap = 8,
+                .align_y = KUI_CENTER, .setters = &band, .setter_count = 1) {
+            kui_text(ui, message, KUI_KEY("message"), .width = KUI_GROW, .flags = KUI_WRAP);
+            if (close_msg != 0)
+                kui_button(ui, "", KUI_KEY("close"), .variant = KUI_BUTTON_ICON,
+                           .mark = KUI_MARK_CROSS, .name = "Close", .msg = close_msg);
+        }
+    }
 }
 
 void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text)
@@ -738,9 +775,73 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
     }
     if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH)
         m.value = !n->p.checked;        /* what it is to become */
-    else if (n->kind == KUI_RADIO)
+    else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT)
         m.value = 1;
     return post(ui, &m);
+}
+
+/* ------------------------------------------------------------ sliders -- */
+
+static int64_t clamp_value(const struct kui_node *n, int64_t v)
+{
+    int64_t lo = n->p.min < n->p.max ? n->p.min : n->p.max;
+    int64_t hi = n->p.min < n->p.max ? n->p.max : n->p.min;
+    int64_t step = n->p.step > 0 ? n->p.step : 1;
+    v = v < lo ? lo : v > hi ? hi : v;
+    v = lo + (v - lo + step / 2) / step * step;   /* onto a step */
+    return v > hi ? hi : v;
+}
+
+/* The value a slider has with the pointer at x: along its track, which is
+ * the slider inset by the knob's radius (9 points) at each end. */
+static int64_t slider_value_at(const struct kui_ui *ui, const struct kui_node *n, int32_t x)
+{
+    int32_t inset = kui__px(ui, 9);
+    int64_t track = (int64_t)n->r.w - 2 * inset;
+    if (track <= 0 || n->p.max == n->p.min)
+        return n->p.min;
+    int64_t at = (int64_t)x - n->r.x - inset;
+    at = at < 0 ? 0 : at > track ? track : at;
+    int64_t span = (int64_t)n->p.max - n->p.min;
+    return clamp_value(n, n->p.min + (span * at + (span >= 0 ? track / 2 : -track / 2)) / track);
+}
+
+/* Send a slider's new value (once per change: dragging over one pixel
+ * that maps to the same value sends nothing). */
+static bool slide(struct kui_ui *ui, int32_t i, int64_t value, enum kui_source source,
+                  uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->p.msg == 0 || (value == ui->slid_value && n->id == ui->slid))
+        return false;
+    ui->slid = n->id;
+    ui->slid_value = value;
+    struct kui_msg m = {
+        .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
+        .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = value,
+    };
+    return post(ui, &m);
+}
+
+/* Arrow keys in a group of radios or segments: the previous or next one
+ * of the same kind under the same parent, or KUI_NONE. */
+static int32_t group_neighbour(const struct kui_ui *ui, int32_t i, bool back)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    int32_t found = KUI_NONE;
+    for (int32_t c = ui->nodes[n->parent].first; c != KUI_NONE; c = ui->nodes[c].next) {
+        if (c == i) {
+            if (back)
+                return found;
+            continue;
+        }
+        if (ui->nodes[c].kind != n->kind || !kui__focusable(&ui->nodes[c]))
+            continue;
+        if (!back && c > i)
+            return c;
+        found = c;
+    }
+    return back ? found : KUI_NONE;
 }
 
 /* Scroll node i by `by` pixels (clamped); true if it moved. */
@@ -797,6 +898,14 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
 
     switch (e->kind) {
     case KUI_EV_POINTER_MOVE: {
+        /* dragging a slider: it follows the pointer, wherever it is */
+        int32_t held = node_of(ui, ui->pressed);
+        if (held != KUI_NONE && ui->nodes[held].kind == KUI_SLIDER) {
+            ui->hot = ui->pressed;
+            slide(ui, held, slider_value_at(ui, &ui->nodes[held], e->x), KUI_SOURCE_PERSON, 0);
+            result |= KUI_HANDLED;
+            break;
+        }
         int32_t i = target_at(ui, e->x, e->y);
         ui->hot = i != KUI_NONE ? ui->nodes[i].id : 0;
         break;
@@ -814,6 +923,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->pressed = ui->nodes[i].id;
             if (kui__focusable(&ui->nodes[i]))
                 ui->focus = ui->nodes[i].id;
+            if (ui->nodes[i].kind == KUI_SLIDER) {
+                ui->slid = 0;           /* a new drag sends its first value */
+                slide(ui, i, slider_value_at(ui, &ui->nodes[i], e->x), KUI_SOURCE_PERSON, 0);
+            }
             result |= KUI_HANDLED;
         }
         break;
@@ -822,7 +935,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
-        if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed) {
+        if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
+            ui->nodes[i].kind != KUI_SLIDER) {   /* a slider sent while dragged */
             if (ui->nodes[i].p.msg != 0)
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
@@ -856,6 +970,38 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 moved = reveal(ui, to);
                 result |= KUI_HANDLED;
             }
+        } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_SLIDER && e->modifiers == 0 &&
+                   (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT || e->key == KUI_KEY_UP ||
+                    e->key == KUI_KEY_DOWN || e->key == KUI_KEY_PAGE_UP ||
+                    e->key == KUI_KEY_PAGE_DOWN || e->key == KUI_KEY_HOME ||
+                    e->key == KUI_KEY_END)) {
+            const struct kui_node *n = &ui->nodes[f];
+            int64_t step = n->p.step > 0 ? n->p.step : 1, v = n->p.value;
+            switch (e->key) {
+            case KUI_KEY_LEFT: case KUI_KEY_DOWN: v -= step; break;
+            case KUI_KEY_RIGHT: case KUI_KEY_UP: v += step; break;
+            case KUI_KEY_PAGE_DOWN: v -= 10 * step; break;
+            case KUI_KEY_PAGE_UP: v += 10 * step; break;
+            case KUI_KEY_HOME: v = n->p.min; break;
+            default: v = n->p.max; break;
+            }
+            ui->focus_visible = true;
+            ui->slid = 0;
+            slide(ui, f, clamp_value(n, v), KUI_SOURCE_PERSON, 0);
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && (ui->nodes[f].kind == KUI_RADIO ||
+                                     ui->nodes[f].kind == KUI_SEGMENT) && e->modifiers == 0 &&
+                   (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT || e->key == KUI_KEY_UP ||
+                    e->key == KUI_KEY_DOWN)) {
+            /* move along the group, choosing as the focus moves */
+            int32_t to = group_neighbour(ui, f, e->key == KUI_KEY_LEFT || e->key == KUI_KEY_UP);
+            if (to != KUI_NONE) {
+                ui->focus = ui->nodes[to].id;
+                ui->focus_visible = true;
+                if (ui->nodes[to].p.msg != 0)
+                    press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+            }
+            result |= KUI_HANDLED;
         } else if ((e->key == KUI_KEY_ENTER || e->key == KUI_KEY_SPACE) && f != KUI_NONE &&
                    e->modifiers == 0) {
             ui->focus_visible = true;
@@ -863,6 +1009,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);
             result |= KUI_HANDLED;
         } else if (e->key >= KUI_KEY_UP && e->key <= KUI_KEY_END && e->modifiers == 0) {
+            /* (a focused slider or radio took its arrows above) */
             int32_t s = scroll_above(ui, f != KUI_NONE ? f : KUI_NONE);
             if (s != KUI_NONE) {
                 struct kui_node *area = &ui->nodes[s];
@@ -927,7 +1074,7 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
         return -EPERM;
     switch (action) {
     case KUI_ACT_PRESS:
-        if (!kui__interactive(n) || n->p.msg == 0)
+        if (!kui__interactive(n) || n->p.msg == 0 || n->kind == KUI_SLIDER)
             return -ENOSYS;
         return press(ui, i, source, agent, 0, 0) ? 0 : -ENOSPC;
     case KUI_ACT_FOCUS:
@@ -964,4 +1111,22 @@ kui_id kui_focused(const kui_ui *ui)
 uint32_t kui_element_count(const kui_ui *ui)
 {
     return ui->ended ? ui->node_count : 0;
+}
+
+int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
+{
+    if (source > KUI_SOURCE_AGENT)
+        return -EINVAL;
+    int32_t i = node_of(ui, id);
+    if (i == KUI_NONE || ui->building)
+        return -ENOENT;
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->p.flags & KUI_DISABLED)
+        return -EPERM;
+    if (n->kind != KUI_SLIDER || n->p.msg == 0)
+        return -ENOSYS;
+    if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX)
+        return -ERANGE;
+    ui->slid = 0;
+    return slide(ui, i, clamp_value(n, value), source, agent) ? 0 : -ENOSPC;
 }

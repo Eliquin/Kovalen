@@ -86,7 +86,15 @@
     X(BUTTON_DANGER_PRESSED,"button-danger-pressed",0xFFA83030u)      \
     X(SWITCH_OFF,          "switch-off",          0x80787878u)      \
     X(SWITCH_KNOB,         "switch-knob",         0xFFFFFFFFu)      \
-    X(SWITCH_KNOB_OFF,     "switch-knob-off",     0xFFA0A0A0u)
+    X(SWITCH_KNOB_OFF,     "switch-knob-off",     0xFFA0A0A0u)      \
+    X(TRACK,               "track",               0x38000000u)      \
+    X(SLIDER_TRACK,        "slider-track",        0x30FFFFFFu)      \
+    X(PROGRESS_TRACK,      "progress-track",      0x18FFFFFFu)      \
+    X(KNOB,                "knob",                0xFFF4F4F4u)      \
+    X(KNOB_OFF,            "knob-off",            0xFF909090u)      \
+    X(KNOB_SHADOW,         "knob-shadow",         0x50000000u)      \
+    X(LINK,                "link",                0xFF3B8BE0u)      \
+    X(LINK_HOVER,          "link-hover",          0xFF6CA9ECu)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

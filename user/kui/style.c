@@ -33,15 +33,50 @@ int kui__fail(struct kui_ui *ui, int error)
     return error;
 }
 
+/* What each control kind is: drawn by a template; takes the pointer and
+ * keyboard; has an on/off state. */
+#define CONTROL    1u
+#define INPUT      2u
+#define CHECKABLE  4u
+static uint8_t kind_traits(uint8_t kind)
+{
+    switch (kind) {
+    case KUI_BUTTON:
+    case KUI_LINK:
+    case KUI_SLIDER:
+        return CONTROL | INPUT;
+    case KUI_CHECKBOX:
+    case KUI_SWITCH:
+    case KUI_RADIO:
+    case KUI_SEGMENT:
+        return CONTROL | INPUT | CHECKABLE;
+    case KUI_BADGE:
+    case KUI_PROGRESS:
+    case KUI_SPINNER:
+        return CONTROL;
+    default:
+        return 0;
+    }
+}
+
 bool kui__is_control(uint8_t kind)
 {
-    return kind == KUI_BUTTON || kind == KUI_CHECKBOX || kind == KUI_SWITCH ||
-           kind == KUI_RADIO;
+    return (kind_traits(kind) & CONTROL) != 0;
+}
+
+bool kui__takes_input(uint8_t kind)
+{
+    return (kind_traits(kind) & INPUT) != 0;
+}
+
+bool kui__checkable(uint8_t kind)
+{
+    return (kind_traits(kind) & CHECKABLE) != 0;
 }
 
 static bool checkable(uint8_t kind)
 {
-    return kind == KUI_CHECKBOX || kind == KUI_SWITCH || kind == KUI_RADIO;
+    return kui__checkable(kind);
 }
 
 uint32_t kui__state(const struct kui_ui *ui, int32_t i)
@@ -60,12 +95,19 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
         state |= KUI_ST_FOCUSED;
     if (checkable(n->kind) && n->p.checked)
         state |= KUI_ST_CHECKED;
+    if (n->kind == KUI_PROGRESS) {
+        if (n->p.warn_at != 0 && n->p.value >= n->p.warn_at)
+            state |= KUI_ST_WARNING;
+        if (n->p.danger_at != 0 && n->p.value >= n->p.danger_at)
+            state |= KUI_ST_DANGER;
+    }
     return state;
 }
 
 /* ------------------------------------------------------------ setters -- */
 
-#define STATE_BITS (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED | KUI_ST_DISABLED | KUI_ST_CHECKED)
+#define STATE_BITS (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED | KUI_ST_DISABLED | \
+                    KUI_ST_CHECKED | KUI_ST_WARNING | KUI_ST_DANGER)
 
 static bool is_color(uint8_t prop)
 {
@@ -96,6 +138,9 @@ static bool setter_valid(const struct kui_setter *s)
         return s->prop == KUI_PR_FONT && s->value < KUI_FONT_COUNT;
     case KUI_V_BOOL:
         return s->prop == KUI_PR_VISIBLE && s->value <= 1;
+    case KUI_V_MIX:
+        return is_color(s->prop) && (s->value & 0xFF) < KUI_COLOR_COUNT &&
+               ((s->value >> 8) & 0xFF) < KUI_COLOR_COUNT && (s->value >> 24) == 0;
     default:
         return false;
     }
@@ -132,6 +177,10 @@ static void apply(const struct kui_ui *ui, struct kui_visual *v, const struct ku
     case KUI_V_BOOL:
         v->visible = s->value != 0;
         return;
+    case KUI_V_MIX:
+        color = gfx_mix(ui->theme.color[s->value & 0xFF], ui->theme.color[(s->value >> 8) & 0xFF],
+                        (s->value >> 16) & 0xFF);
+        break;
     default:
         return;
     }
@@ -332,8 +381,10 @@ int kui_class_add(kui_ui *ui, const char *name, const struct kui_setter *setters
 static bool part_kind(uint8_t kind)
 {
     return kind == KUI_ROW || kind == KUI_COLUMN || kind == KUI_STACK || kind == KUI_GRID ||
-           kind == KUI_TEXT || kind == KUI_BOX || kind == KUI_MARK;
+           kind == KUI_TEXT || kind == KUI_BOX || kind == KUI_MARK || kind == KUI_IMAGE;
 }
+
+#define PART_TEXT_MAX 64                /* with the NUL                       */
 
 static bool container(uint8_t kind)
 {
@@ -362,9 +413,17 @@ static const char *template_problem(const struct kui_template *t)
         kinds[p->depth] = p->kind;
         if (p->props.size < sizeof p->props)
             return "a part's properties are too short";
-        if (p->source > KUI_SRC_LABEL || p->props.mark >= KUI_MARK_COUNT ||
-            (p->flags & ~KUI_PART_RING) != 0)
-            return "a part's source, mark or flags are out of range";
+        if (p->source > KUI_SRC_TEXT || p->props.mark >= KUI_MARK_COUNT ||
+            (p->flags & ~KUI_PART_RING) != 0 || p->fill > KUI_FILL_POSITION ||
+            (p->show & ~(KUI_SHOW_MARK | KUI_SHOW_IMAGE)) != 0)
+            return "a part's source, mark, fill or flags are out of range";
+        if (p->source == KUI_SRC_TEXT) {
+            size_t length = 0;
+            while (p->text != NULL && length < PART_TEXT_MAX && p->text[length] != '\0')
+                length++;
+            if (p->text == NULL || length == PART_TEXT_MAX)
+                return "a part's text is missing or longer than 63 bytes";
+        }
         if ((p->bind & ~(((1u << KUI_PROP_COUNT) - 1) & ~1u)) != 0)
             return "a part binds an unknown property";
         if (p->setter_count > KUI_TEMPLATE_SETTERS || (p->setter_count > 0 && p->setters == NULL))
@@ -391,7 +450,8 @@ int kui_template_add(kui_ui *ui, const struct kui_template *t, uint32_t *id)
     for (uint32_t i = 0; i < t->part_count; i++)
         setters += t->parts[i].setter_count;
     size_t bytes = sizeof(struct kui_template) + t->part_count * sizeof(struct kui_part) +
-                   setters * sizeof(struct kui_setter) + KUI_CLASS_NAME;
+                   setters * sizeof(struct kui_setter) + KUI_CLASS_NAME +
+                   t->part_count * PART_TEXT_MAX;
     uint8_t *block = malloc(bytes);
     if (block == NULL)
         return -ENOMEM;
@@ -399,6 +459,7 @@ int kui_template_add(kui_ui *ui, const struct kui_template *t, uint32_t *id)
     struct kui_part *parts = (struct kui_part *)(copy + 1);
     struct kui_setter *next = (struct kui_setter *)(parts + t->part_count);
     char *name = (char *)(next + setters);
+    char *texts = name + KUI_CLASS_NAME;    /* PART_TEXT_MAX per part */
     *copy = *t;
     copy->parts = parts;
     for (uint32_t i = 0; i < t->part_count; i++) {
@@ -408,6 +469,15 @@ int kui_template_add(kui_ui *ui, const struct kui_template *t, uint32_t *id)
         parts[i].props.setters = NULL;
         parts[i].props.setter_count = 0;
         parts[i].props.classes = NULL;
+        parts[i].props.image = NULL;
+        if (parts[i].source == KUI_SRC_TEXT) {
+            char *copy_text = texts + (size_t)i * PART_TEXT_MAX;
+            size_t length = strlen(t->parts[i].text);   /* checked: < 64 */
+            memcpy(copy_text, t->parts[i].text, length + 1);
+            parts[i].text = copy_text;
+        } else {
+            parts[i].text = NULL;
+        }
         if (parts[i].setter_count > 0) {
             memcpy(next, t->parts[i].setters, parts[i].setter_count * sizeof *next);
             parts[i].setters = next;

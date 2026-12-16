@@ -117,6 +117,18 @@ enum kui_kind {
     KUI_CHECKBOX,       /* .checked; pressing sends .msg with value !checked  */
     KUI_SWITCH,         /* the same, drawn as a switch                        */
     KUI_RADIO,          /* .checked; pressing sends .msg with value 1         */
+    /* TK2b */
+    KUI_IMAGE,          /* .image, scaled to fit, centred (a part may show the
+                           control's: source KUI_SRC_IMAGE)                    */
+    KUI_LINK,           /* text that acts: pressing sends .msg                */
+    KUI_BADGE,          /* a count (the label) or a status (.variant); no input */
+    KUI_PROGRESS,       /* .value of .min-.max; .warn_at, .danger_at levels   */
+    KUI_SLIDER,         /* .value of .min-.max in .step; sends .msg with the
+                           new value while dragged and for arrow keys         */
+    KUI_SEGMENT,        /* one part of a segmented control (kui_segmented):
+                           .checked; pressing sends .msg with value 1         */
+    KUI_SPINNER,        /* busy: an arc turned to .value thousandths of a turn
+                           (the program, or kui_run in TK3, moves it)         */
     KUI_KIND_COUNT
 };
 
@@ -158,11 +170,19 @@ enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
 /* A control's built-in variant (.variant): which built-in template it
  * gets. Buttons: */
+enum kui_badge_style {                  /* KUI_BADGE's .variant                */
+    KUI_BADGE_COUNT = 0,                /* the label in an accent pill        */
+    KUI_BADGE_INFO,                     /* round badges with a sign           */
+    KUI_BADGE_WARNING,
+    KUI_BADGE_ERROR,
+    KUI_BADGE_QUESTION,
+};
 enum kui_button_style {
     KUI_BUTTON_NORMAL = 0,
     KUI_BUTTON_PRIMARY,                 /* the accent: the window's main action */
     KUI_BUTTON_DANGER,                  /* red: deleting, erasing             */
     KUI_BUTTON_FLAT,                    /* no face until hovered (tool bars)  */
+    KUI_BUTTON_ICON,                    /* square and flat; shows .mark or .image */
 };
 
 /* Flags (.flags). */
@@ -180,6 +200,10 @@ enum kui_mark {
     KUI_MARK_CHEVRON_DOWN,
     KUI_MARK_CHEVRON_RIGHT,
     KUI_MARK_CROSS,                     /* an x (close)                       */
+    KUI_MARK_RING,                      /* a circle's outline                 */
+    KUI_MARK_ARC,                       /* a third of a ring, turned by the
+                                           control's .value (thousandths)     */
+    KUI_MARK_CHEVRON_UP,
     KUI_MARK_COUNT
 };
 
@@ -192,6 +216,8 @@ enum kui_mark {
 #define KUI_ST_FOCUSED   (1u << 2)      /* it has the keyboard                */
 #define KUI_ST_DISABLED  (1u << 3)
 #define KUI_ST_CHECKED   (1u << 4)      /* a check box, switch or radio: on   */
+#define KUI_ST_WARNING   (1u << 5)      /* a progress bar at .warn_at or more */
+#define KUI_ST_DANGER    (1u << 6)      /* ... at .danger_at or more          */
 
 /* What a setter sets. Only how things look, never where they are: a state
  * change redraws, it never moves anything. */
@@ -216,6 +242,9 @@ enum kui_value_kind {
     KUI_V_SIZE,                         /* a size token (KUI_S_...)           */
     KUI_V_FONT,                         /* a font token (KUI_F_...)           */
     KUI_V_BOOL,                         /* 0 or 1                             */
+    KUI_V_MIX,                          /* two colour tokens mixed: value = a |
+                                           b << 8 | amount << 16 (gfx_mix(a, b,
+                                           amount): 0 all a, 255 all b)       */
 };
 
 /* "In these states, this property is this value." Applies when the state
@@ -276,6 +305,14 @@ struct kui_props {
                                            later ones win (kui_class_add)     */
     uint32_t          template_id;      /* a control: kui_template_add's id;
                                            0: the built-in one                */
+    /* TK2b */
+    int32_t           value, min, max;  /* progress, slider, spinner          */
+    int32_t           step;             /* slider: 0 is 1                     */
+    int32_t           warn_at, danger_at; /* progress: levels; 0 none          */
+    const struct gfx_surface *image;    /* KUI_IMAGE, an icon button: kept by
+                                           the program until the next frame
+                                           is painted                         */
+    uint64_t          image_version;    /* change it when the pixels change   */
 };
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
 
@@ -285,6 +322,19 @@ struct kui_props {
 enum kui_text_source {
     KUI_SRC_NONE = 0,                   /* its own .text (none: empty)        */
     KUI_SRC_LABEL,                      /* the control's label                */
+    KUI_SRC_TEXT,                       /* the part's own .text               */
+};
+/* What a mark or image part shows (.show). */
+#define KUI_SHOW_MARK   (1u << 0)       /* a MARK part: the control's .mark   */
+#define KUI_SHOW_IMAGE  (1u << 1)       /* an IMAGE part: the control's .image */
+
+/* How a part follows the control's .value (.fill). */
+enum kui_fill {
+    KUI_FILL_NONE = 0,
+    KUI_FILL_VALUE,                     /* as wide as the value's share of its
+                                           parent (a progress bar's fill)    */
+    KUI_FILL_POSITION,                  /* placed along its parent by the value
+                                           (a slider's knob)                  */
 };
 
 /* Part flags. */
@@ -301,6 +351,9 @@ struct kui_part {
     uint8_t  flags;                     /* KUI_PART_...                       */
     uint32_t bind;                      /* KUI_PROP_BIT(...): properties the
                                            control's own style sets here      */
+    uint8_t  fill;                      /* enum kui_fill                      */
+    uint8_t  show;                      /* KUI_SHOW_...                       */
+    const char *text;                   /* KUI_SRC_TEXT: at most 63 bytes     */
     struct kui_props props;             /* layout and the look in no state;
                                            key, msg, name, painter, template
                                            and classes are not used           */
@@ -347,6 +400,13 @@ void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
                    const char *label, size_t length);
 void kui_box_p(kui_ui *ui, const struct kui_props *p);
 void kui_mark_p(kui_ui *ui, const struct kui_props *p);
+void kui_image_p(kui_ui *ui, const struct kui_props *p);
+/* An info bar (DEFAULT_LOOK batch 8: Calendar's banner): a band of the
+ * status colour mixed into the window's, a line above, the message, and a
+ * close button sending close_msg (none if 0). `status` is a colour token:
+ * KUI_C_WARNING, KUI_C_DANGER, KUI_C_GOOD or KUI_C_ACCENT (information). */
+void kui_infobar(kui_ui *ui, uint64_t key, enum kui_color_token status, const char *message,
+                 uint32_t close_msg);
 /* printf-style text (a C convenience over kui_text_n). */
 void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
@@ -386,6 +446,30 @@ int  kui_end(kui_ui *ui);
     kui_control_n((ui), KUI_SWITCH, KUI_P(__VA_ARGS__), (label), kui__len(label))
 #define kui_radio(ui, label, ...) \
     kui_control_n((ui), KUI_RADIO, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_link(ui, label, ...) \
+    kui_control_n((ui), KUI_LINK, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_badge(ui, label, ...) \
+    kui_control_n((ui), KUI_BADGE, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_segment(ui, label, ...) \
+    kui_control_n((ui), KUI_SEGMENT, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_progress(ui, ...) kui_control_n((ui), KUI_PROGRESS, KUI_P(__VA_ARGS__), NULL, 0)
+#define kui_slider(ui, ...)   kui_control_n((ui), KUI_SLIDER, KUI_P(__VA_ARGS__), NULL, 0)
+#define kui_spinner(ui, ...)  kui_control_n((ui), KUI_SPINNER, KUI_P(__VA_ARGS__), NULL, 0)
+#define kui_image(ui, ...)    kui_image_p((ui), KUI_P(__VA_ARGS__))
+/* A segmented control: a row holding kui_segment()s, on the decided track
+ * (DEFAULT_LOOK batch 5). Don't give it .background, .border, .radius or
+ * .pad: they are the track's. */
+#define kui_segmented(ui, ...)                                                 \
+    KUI__BLOCK(ui, KUI_ROW, .background = KUI_TOKEN(KUI_C_TRACK),               \
+               .border = KUI_TOKEN(KUI_C_FIELD_BORDER), .radius = 8,            \
+               .pad = KUI_EDGES(2), __VA_ARGS__)
+/* A 1-point line across (or, _v, down) its parent (look_separator). */
+#define kui_separator(ui) \
+    kui_box((ui), .width = KUI_GROW, .height = KUI_FIXED(1), \
+            .background = KUI_TOKEN(KUI_C_SEPARATOR))
+#define kui_separator_v(ui) \
+    kui_box((ui), .width = KUI_FIXED(1), .height = KUI_GROW, \
+            .background = KUI_TOKEN(KUI_C_SEPARATOR))
 static inline size_t kui__len(const char *s)
 {
     size_t n = 0;
@@ -435,7 +519,7 @@ enum kui_event_kind {
 enum kui_key {
     KUI_KEY_TAB = 1, KUI_KEY_ENTER, KUI_KEY_SPACE, KUI_KEY_ESCAPE,
     KUI_KEY_UP, KUI_KEY_DOWN, KUI_KEY_PAGE_UP, KUI_KEY_PAGE_DOWN,
-    KUI_KEY_HOME, KUI_KEY_END,
+    KUI_KEY_HOME, KUI_KEY_END, KUI_KEY_LEFT, KUI_KEY_RIGHT,
 };
 #define KUI_MOD_SHIFT (1u << 0)
 #define KUI_MOD_CTRL  (1u << 1)
@@ -499,6 +583,13 @@ enum kui_action {
  * element has no such action; -ENOSPC the message queue is full. */
 int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
             uint32_t agent);
+
+/* Set a slider (the one action with a value): as if the person moved it
+ * to `value` (clamped to its range and step). 0; -ENOENT; -EPERM
+ * disabled; -ENOSYS not a slider with a .msg; -ERANGE beyond 32 bits;
+ * -ENOSPC the queue is full. */
+int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
+                  uint32_t agent);
 
 /* The meaning tree of the last frame as versioned text (C1; "kui-meaning
  * 1"): one line per element - role, id, name, state, actions, rectangle -

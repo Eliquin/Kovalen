@@ -95,6 +95,10 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_TEXT:
         w = text_width(kui__font(ui, n), kui__text(ui, n), n->text_len);
         break;
+    case KUI_IMAGE:                 /* its pixels, as points */
+        if (n->p.image != NULL && n->p.image->width > 0)
+            w = kui__px(ui, n->p.image->width);
+        break;
     case KUI_CUSTOM:
     case KUI_BOX:
     case KUI_MARK:
@@ -139,6 +143,10 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
             : f->line_height;
         break;
     }
+    case KUI_IMAGE:
+        if (n->p.image != NULL && n->p.image->height > 0)
+            h = kui__px(ui, n->p.image->height);
+        break;
     case KUI_CUSTOM:
     case KUI_BOX:
     case KUI_MARK:
@@ -277,6 +285,24 @@ static int32_t grid_cell(const struct kui_ui *ui, const struct kui_node *n, int3
     return clamp_px(cell);
 }
 
+/* How far along its range the value of part n's control is, of `room`
+ * pixels (a progress bar's fill, a slider's knob). */
+static int32_t along(const struct kui_ui *ui, const struct kui_node *n, int32_t room)
+{
+    if (n->owner == KUI_NONE || room <= 0)
+        return 0;
+    const struct kui_props *c = &ui->nodes[n->owner].p;
+    int64_t span = (int64_t)c->max - c->min, at = (int64_t)c->value - c->min;
+    if (span == 0)
+        return 0;
+    if (span < 0) {
+        span = -span;
+        at = -at;
+    }
+    at = at < 0 ? 0 : at > span ? span : at;
+    return (int32_t)((int64_t)room * at / span);
+}
+
 static void hand_down_widths(struct kui_ui *ui)
 {
     for (uint32_t i = 0; i < ui->node_count; i++) {
@@ -293,6 +319,10 @@ static void hand_down_widths(struct kui_ui *ui)
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = cross(ui, &ui->nodes[c], room, true);
         }
+        /* a part as wide as its control's value */
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            if (ui->nodes[c].part != NULL && ui->nodes[c].part->fill == KUI_FILL_VALUE)
+                ui->nodes[c].r.w = along(ui, &ui->nodes[c], inner);
     }
 }
 
@@ -439,6 +469,8 @@ void kui__place(struct kui_ui *ui)
                 k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
                 break;
             }
+            if (k->part != NULL && k->part->fill == KUI_FILL_POSITION)   /* a knob */
+                k->r.x = offset((int64_t)x0 + along(ui, k, clamp_px((int64_t)inner_w - k->r.w)));
             k->clip = clip;
             k->vis = gfx_rect_intersect(k->r, clip);
         }

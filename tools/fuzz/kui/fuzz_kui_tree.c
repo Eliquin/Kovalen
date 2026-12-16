@@ -48,6 +48,14 @@ static void paint_box(void *user, struct gfx_surface *s, struct gfx_rect r,
 
 static const struct kui_painter painter = { paint_box, NULL, 1 };
 
+/* A small picture for images and icon buttons (premultiplied pixels). */
+static uint32_t picture_pixels[5 * 3] = {
+    0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0x80800000u, 0x00000000u,
+    0xFFFFFFFFu, 0x40404040u, 0xFF000000u, 0xFF123456u, 0x80008000u,
+    0x00000000u, 0xFFFFFF00u, 0xFF00FFFFu, 0xFFFF00FFu, 0x20202020u,
+};
+static struct gfx_surface picture;
+
 /* Styles for the controls: three good setters and a bad one. */
 static const struct kui_setter fuzz_setters[] = {
     KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_GOOD),
@@ -142,7 +150,8 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 {
     (void)argc;
     (void)argv;
-    if (!kui_host_fonts("res/fonts/fonts.kfp"))
+    if (!kui_host_fonts("res/fonts/fonts.kfp") ||
+        !gfx_surface_init(&picture, picture_pixels, 5, 3, 5))
         abort();
     return 0;
 }
@@ -209,13 +218,32 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.setters = fuzz_setters;
                 p.setter_count = byte(&r) % 5;  /* the last one is bad */
             }
-            switch (what % 6) {
+            /* the value fields, wild: ranges backwards, empty, huge */
+            p.value = (int32_t)(int8_t)byte(&r) * 1000;
+            p.min = (int32_t)(int8_t)byte(&r);
+            p.max = (int32_t)(int8_t)byte(&r) * ((what & 1) ? 1 : 100000);
+            p.step = (int32_t)(int8_t)byte(&r);
+            p.warn_at = byte(&r) % 64;
+            p.danger_at = byte(&r) % 128;
+            if (what & 0x04)
+                p.image = &picture;
+            switch (byte(&r) % 14) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
             case 3: kui_control_n(ui, KUI_CHECKBOX, &p, "Check", 5); break;
             case 4: kui_control_n(ui, KUI_SWITCH, &p, "Switch", 6); break;
-            default: kui_control_n(ui, KUI_RADIO, &p, "Radio", 5); break;
+            case 5: kui_control_n(ui, KUI_RADIO, &p, "Radio", 5); break;
+            case 6: kui_control_n(ui, KUI_LINK, &p, "Link", 4); break;
+            case 7: kui_control_n(ui, KUI_BADGE, &p, "12", 2); break;
+            case 8: kui_control_n(ui, KUI_PROGRESS, &p, NULL, 0); break;
+            case 9: kui_control_n(ui, KUI_SLIDER, &p, NULL, 0); break;
+            case 10: kui_control_n(ui, KUI_SEGMENT, &p, "Seg", 3); break;
+            case 11: kui_control_n(ui, KUI_SPINNER, &p, NULL, 0); break;
+            case 12: kui_image_p(ui, &p); break;
+            default:
+                kui_infobar(ui, p.key, (enum kui_color_token)(what % 80), "Note", p.msg);
+                break;
             }
             break;
         }
@@ -237,7 +265,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 .size = sizeof ev, .kind = byte(&r) % 9,
                 .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
                 .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
-                .key = byte(&r) % 12, .modifiers = byte(&r) % 8,
+                .key = byte(&r) % 14, .modifiers = byte(&r) % 8,
             };
             kui_event(ui, &ev);
             if (!building)
@@ -249,6 +277,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if (id == 0)
                 id = byte(&r);
             kui_act(ui, id, byte(&r) % 4, byte(&r) % 4, 1);
+            kui_act_value(ui, id, (int64_t)(int16_t)(byte(&r) << 8 | byte(&r)) * 99991,
+                          byte(&r) % 4, 1);
             struct kui_msg m;
             while (kui_message(ui, &m))
                 ;

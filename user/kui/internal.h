@@ -125,6 +125,8 @@ struct kui_ui {
 
     /* input */
     kui_id   hot, pressed, focus;
+    kui_id   slid;                      /* the slider that last sent a value  */
+    int64_t  slid_value;                /* ... and the value                  */
     bool     focus_visible;             /* the ring: keyboard use, not clicks */
     bool     window_active;
 
@@ -143,7 +145,9 @@ bool kui__interactive(const struct kui_node *n);
 bool kui__focusable(const struct kui_node *n);
 
 /* style.c */
-bool kui__is_control(uint8_t kind);
+bool kui__is_control(uint8_t kind);      /* drawn by a template            */
+bool kui__takes_input(uint8_t kind);     /* pointer and keyboard           */
+bool kui__checkable(uint8_t kind);       /* .checked means something       */
 /* The state bits (KUI_ST_...) a node is drawn in: a part takes its
  * control's. */
 uint32_t kui__state(const struct kui_ui *ui, int32_t i);

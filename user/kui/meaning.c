@@ -17,7 +17,10 @@
  * pressed, checked, comma-separated); actions= (press, focus);
  * scroll=Y/MAX (pixels); at=X,Y,W,H (pixels). Roles: group (row, column,
  * stack, grid), scroll, text, button, checkbox, switch, radio, custom,
- * decoration (a box or mark). A control's template parts are its look,
+ * decoration (a box or mark), image, link, badge, progress, slider,
+ * segment, busy. After at=, value=V/MIN-MAX for a progress bar or slider
+ * (the action "set" takes a value: kui_act_value). A control's template
+ * parts are its look,
  * not its meaning: they are not listed. Version 1 only ever gains roles,
  * and fields at the end of a line; a reader skips what it doesn't know.
  */
@@ -95,6 +98,13 @@ static const char *role(uint8_t kind)
     case KUI_RADIO:  return "radio";
     case KUI_BOX:
     case KUI_MARK:   return "decoration";
+    case KUI_IMAGE:  return "image";
+    case KUI_LINK:   return "link";
+    case KUI_BADGE:  return "badge";
+    case KUI_PROGRESS: return "progress";
+    case KUI_SLIDER: return "slider";
+    case KUI_SEGMENT: return "segment";
+    case KUI_SPINNER: return "busy";
     default:         return "group";
     }
 }
@@ -137,19 +147,22 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             item(&o, &first, " state=", "hot");
         if (n->id == ui->pressed)
             item(&o, &first, " state=", "pressed");
-        if ((n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_RADIO) &&
-            n->p.checked)
+        if ((n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_RADIO ||
+             n->kind == KUI_SEGMENT) && n->p.checked)
             item(&o, &first, " state=", "checked");
         first = true;
         if (kui__interactive(n) && n->p.msg != 0)
-            item(&o, &first, " actions=", "press");
+            item(&o, &first, " actions=", n->kind == KUI_SLIDER ? "set" : "press");
         if (kui__focusable(n))
             item(&o, &first, " actions=", "focus");
         if (n->kind == KUI_SCROLL) {
             const struct kui_record *r = &ui->records.slots[n->record];
             addf(&o, " scroll=%d/%d", (int)r->scroll_y, (int)r->scroll_max);
         }
-        addf(&o, " at=%d,%d,%d,%d\n", (int)n->r.x, (int)n->r.y, (int)n->r.w, (int)n->r.h);
+        addf(&o, " at=%d,%d,%d,%d", (int)n->r.x, (int)n->r.y, (int)n->r.w, (int)n->r.h);
+        if (n->kind == KUI_PROGRESS || n->kind == KUI_SLIDER)
+            addf(&o, " value=%d/%d-%d", (int)n->p.value, (int)n->p.min, (int)n->p.max);
+        adds(&o, "\n");
     }
     if (size > 0)
         buffer[o.length < size ? o.length : size - 1] = '\0';

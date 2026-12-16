@@ -291,4 +291,114 @@ static int sample_controls_scene(kui_ui *ui, const struct kui_theme *theme, uint
     return 0;
 }
 
+/* ------------------------------------------------- TK2b: simple controls -- */
+
+/* Links, badges, separators, progress bars, sliders, a segmented control,
+ * a busy spinner, icon buttons, an image and an info bar. */
+enum { SAMPLE_LINK = 40, SAMPLE_SLIDE, SAMPLE_VIEW, SAMPLE_ICON, SAMPLE_CLOSE };
+
+/* A 16 x 16 picture made here (no file): a diagonal blend in two corners'
+ * colours with a clear corner, to show scaling and transparency. */
+static uint32_t sample_picture_pixels[16 * 16];
+
+static void sample_picture(struct gfx_surface *out)
+{
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            uint32_t r = (uint32_t)(x * 15), g = (uint32_t)(0x60 + y * 8), b = 0xD0;
+            uint32_t a = x + y < 6 ? 0 : 0xFF;   /* premultiplied: clear is all 0 */
+            sample_picture_pixels[y * 16 + x] =
+                a == 0 ? 0 : 0xFF000000u | r << 16 | g << 8 | b;
+        }
+    gfx_surface_init(out, sample_picture_pixels, 16, 16, 16);
+}
+
+static void sample_widgets_view(kui_ui *ui, const struct gfx_surface *picture)
+{
+    kui_column(ui, KUI_KEY("widgets"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(16), .gap = 10) {
+        kui_row(ui, KUI_KEY("marks"), .gap = 12, .align_y = KUI_CENTER) {
+            kui_link(ui, "Open settings", KUI_KEY("link"), .msg = SAMPLE_LINK);
+            kui_badge(ui, "3", KUI_KEY("b3"));
+            kui_badge(ui, "128", KUI_KEY("b128"));
+            kui_badge(ui, "", KUI_KEY("bi"), .variant = KUI_BADGE_INFO, .name = "Information");
+            kui_badge(ui, "", KUI_KEY("bw"), .variant = KUI_BADGE_WARNING, .name = "Warning");
+            kui_badge(ui, "", KUI_KEY("be"), .variant = KUI_BADGE_ERROR, .name = "Error");
+            kui_badge(ui, "", KUI_KEY("bq"), .variant = KUI_BADGE_QUESTION, .name = "Question");
+        }
+        kui_separator(ui);
+        kui_column(ui, KUI_KEY("bars"), .width = KUI_FIXED(300), .gap = 8) {
+            kui_progress(ui, KUI_KEY("p40"), .width = KUI_GROW, .value = 40, .max = 100, .warn_at = 75,
+                         .danger_at = 90);
+            kui_progress(ui, KUI_KEY("p80"), .width = KUI_GROW, .value = 80, .max = 100, .warn_at = 75,
+                         .danger_at = 90);
+            kui_progress(ui, KUI_KEY("p95"), .width = KUI_GROW, .value = 95, .max = 100, .warn_at = 75,
+                         .danger_at = 90);
+            kui_slider(ui, KUI_KEY("slider"), .width = KUI_GROW, .value = 30, .max = 100, .step = 5,
+                       .msg = SAMPLE_SLIDE, .name = "Volume");
+            kui_slider(ui, KUI_KEY("slider-off"), .width = KUI_GROW, .value = 60, .max = 100,
+                       .flags = KUI_DISABLED, .msg = SAMPLE_SLIDE, .name = "Locked");
+        }
+        kui_segmented(ui, KUI_KEY("views")) {
+            kui_segment(ui, "Day", KUI_KEY("day"), .msg = SAMPLE_VIEW);
+            kui_segment(ui, "Week", KUI_KEY("week"), .checked = true, .msg = SAMPLE_VIEW);
+            kui_segment(ui, "Month", KUI_KEY("month"), .msg = SAMPLE_VIEW);
+        }
+        kui_row(ui, KUI_KEY("tools"), .gap = 8, .align_y = KUI_CENTER) {
+            kui_spinner(ui, KUI_KEY("busy"), .value = 125);
+            kui_text(ui, "Working...", .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_separator_v(ui);
+            kui_button(ui, "", KUI_KEY("i-close"), .variant = KUI_BUTTON_ICON,
+                       .mark = KUI_MARK_CROSS, .name = "Close", .msg = SAMPLE_ICON);
+            kui_button(ui, "", KUI_KEY("i-more"), .variant = KUI_BUTTON_ICON,
+                       .mark = KUI_MARK_CHEVRON_DOWN, .name = "More", .msg = SAMPLE_ICON);
+            kui_button(ui, "", KUI_KEY("i-pic"), .variant = KUI_BUTTON_ICON, .image = picture,
+                       .name = "Picture", .msg = SAMPLE_ICON);
+            kui_image(ui, KUI_KEY("picture"), .image = picture, .width = KUI_FIXED(32),
+                      .height = KUI_FIXED(32), .name = "A blend");
+        }
+        kui_infobar(ui, kui_key("note"), KUI_C_WARNING, "The disk is almost full.",
+                    SAMPLE_CLOSE);
+    }
+}
+
+static const struct sample_golden sample_widget_goldens[] = {
+    { "kui-widgets-dark-100",  false, 100, 0x4cb66bd788fb6556ull },
+    { "kui-widgets-light-100", true,  100, 0x84e0d083eb922751ull },
+    { "kui-widgets-dark-150",  false, 150, 0x16a7a15eb81735e9ull },
+};
+#define SAMPLE_WIDGET_GOLDENS (sizeof sample_widget_goldens / sizeof sample_widget_goldens[0])
+
+static kui_id sample_widget_id(const char *row, const char *key)
+{
+    kui_id id = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("widgets"));
+    return kui_child_id(kui_child_id(id, kui_key(row)), kui_key(key));
+}
+
+/* The scene as its reference pictures show it: the "Volume" slider
+ * focused from the keyboard, the pointer over the link. */
+static int sample_widgets_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                                const struct gfx_surface *picture, int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 520 * (int32_t)scale / 100;
+    *h = 400 * (int32_t)scale / 100;
+    kui_begin(ui, *w, *h);
+    sample_widgets_view(ui, picture);
+    int e = kui_end(ui);
+    if (e != 0)
+        return e;
+    e = kui_act(ui, sample_widget_id("bars", "slider"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    if (e != 0)
+        return e;
+    struct gfx_rect l;
+    if (!kui_rect_of(ui, sample_widget_id("marks", "link"), &l))
+        return -ENOENT;
+    struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                              .x = l.x + 4, .y = l.y + 4 };
+    kui_event(ui, &move);
+    return 0;
+}
+
 #endif

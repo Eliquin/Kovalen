@@ -634,9 +634,11 @@ static uint32_t pixel_at(struct canvas *c, struct gfx_rect r, int32_t dx, int32_
 static void test_controls(const struct kui_theme *dark, const struct kui_theme *light)
 {
     /* every built-in template is well formed */
-    static const enum kui_kind kinds[] = { KUI_BUTTON, KUI_CHECKBOX, KUI_SWITCH, KUI_RADIO };
-    for (size_t k = 0; k < 4; k++)
-        for (uint8_t v = 0; v < 4; v++) {
+    static const enum kui_kind kinds[] = { KUI_BUTTON, KUI_CHECKBOX, KUI_SWITCH, KUI_RADIO,
+                                           KUI_LINK, KUI_BADGE, KUI_PROGRESS, KUI_SLIDER,
+                                           KUI_SEGMENT, KUI_SPINNER };
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++)
+        for (uint8_t v = 0; v < 6; v++) {
             const struct kui_template *t = kui_template_builtin(kinds[k], v);
             const char *problem = kui__template_check(t);
             CHECK(t != NULL && problem == NULL, "built-in template %d/%d: %s", (int)kinds[k],
@@ -750,6 +752,120 @@ static void test_controls(const struct kui_theme *dark, const struct kui_theme *
     kui_event(ui, &e);
     check_incremental(ui, &inc, "after hover over the pill");
     CHECK(pixel_at(&inc, pill, 3, pill.h / 2) == dark->color[KUI_C_GOOD], "the pill on hover");
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
+static void test_widgets(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    struct gfx_surface picture;
+    sample_picture(&picture);
+    for (size_t g = 0; g < SAMPLE_WIDGET_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_widget_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_widgets_scene(ui, gold->light ? light : dark, gold->scale, &picture, &w,
+                                   &h) == 0, "the widgets scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    struct canvas inc;
+    canvas_init(&inc, 520, 400);
+    kui_begin(ui, 520, 400);
+    sample_widgets_view(ui, &picture);
+    CHECK(kui_end(ui) == 0, "widgets frame refused");
+    check_incremental(ui, &inc, "widgets");
+    struct kui_msg m;
+    /* the progress bar's fill follows the value: 40% of 300 points */
+    kui_id p40 = sample_widget_id("bars", "p40");
+    struct gfx_rect bar = rect_of(ui, p40);
+    CHECK(bar.w == 300, "progress width %d", (int)bar.w);
+    /* every variant keeps its own template (variants above 3 were once
+     * reset to the default): the question badge is round, the icon
+     * button square */
+    struct gfx_rect bq = rect_of(ui, sample_widget_id("marks", "bq"));
+    struct gfx_rect ic = rect_of(ui, sample_widget_id("tools", "i-close"));
+    CHECK(bq.w == 20 && bq.h == 20, "question badge " RECT_FMT, RECT_ARGS(bq));
+    CHECK(ic.w == 30 && ic.h == 30, "icon button " RECT_FMT, RECT_ARGS(ic));
+    /* the slider: a press at its middle sends 50 (step 5), dragging sends
+     * the values it passes, keys step, an agent sets */
+    kui_id sl = sample_widget_id("bars", "slider");
+    struct gfx_rect r = rect_of(ui, sl);
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                           .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SLIDE && m.value == 50, "press: %lld",
+          (long long)m.value);
+    e.kind = KUI_EV_POINTER_MOVE;
+    e.x = r.x + r.w + 40;               /* past the end: the most */
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.value == 100, "drag past the end: %lld", (long long)m.value);
+    kui_event(ui, &e);
+    CHECK(!kui_message(ui, &m), "the same value sent twice");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    CHECK(!kui_message(ui, &m), "a release sent a message");
+    CHECK(kui_focused(ui) == sl, "the slider didn't take the focus");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 35,
+          "Right: %lld", (long long)m.value);
+    CHECK((key(ui, KUI_KEY_END, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 100,
+          "End");
+    CHECK(kui_act_value(ui, sl, 62, KUI_SOURCE_AGENT, 4) == 0 && kui_message(ui, &m) &&
+          m.value == 60 && m.source == KUI_SOURCE_AGENT, "an agent's value: %lld",
+          (long long)m.value);
+    CHECK(kui_act_value(ui, sl, 1ll << 40, KUI_SOURCE_AGENT, 4) == -ERANGE, "a huge value");
+    CHECK(kui_act_value(ui, sample_widget_id("bars", "slider-off"), 10, KUI_SOURCE_AGENT, 4) ==
+          -EPERM, "a disabled slider set");
+    CHECK(kui_act_value(ui, p40, 10, KUI_SOURCE_AGENT, 4) == -ENOSYS, "a progress bar set");
+    CHECK(kui_act(ui, sl, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 4) == -ENOSYS, "a slider pressed");
+    check_incremental(ui, &inc, "after the slider");
+    /* segments: arrows move and choose */
+    kui_id day = sample_widget_id("widgets", "views");
+    (void)day;
+    kui_id week = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                            kui_key("widgets")), kui_key("views"));
+    week = kui_child_id(week, kui_key("week"));
+    CHECK(kui_act(ui, week, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus Week");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_VIEW && m.value == 1, "Right on a segment");
+    kui_id month = kui_child_id(kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                                          kui_key("widgets")), kui_key("views")),
+                                kui_key("month"));
+    CHECK(kui_focused(ui) == month && m.element == month, "Right didn't reach Month");
+    CHECK(!(key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE), "Right past the last segment");
+    check_incremental(ui, &inc, "after the segments");
+    /* the link and the icon button press; badges and bars take nothing */
+    click(ui, rect_of(ui, sample_widget_id("marks", "link")));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_LINK, "the link");
+    click(ui, rect_of(ui, sample_widget_id("tools", "i-close")));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_ICON, "the icon button");
+    click(ui, rect_of(ui, sample_widget_id("marks", "b3")));
+    click(ui, bar);
+    CHECK(!kui_message(ui, &m), "a badge or a bar sent a message");
+    check_incremental(ui, &inc, "after clicks");
+    static char text[16384];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "slider id=") && strstr(text, "name=\"Volume\" actions=set,focus") &&
+          strstr(text, "value=30/0-100") &&
+          strstr(text, "progress id=") && strstr(text, "value=95/0-100") &&
+          strstr(text, "badge id=") && strstr(text, "name=\"Warning\"") &&
+          strstr(text, "segment id=") && strstr(text, "busy id=") &&
+          strstr(text, "image id=") && strstr(text, "link id=") &&
+          strstr(text, "name=\"Close\" actions=press,focus"), "meaning:\n%s", text);
+    /* the image's version: a new version redraws it, the same doesn't */
+    kui_begin(ui, 520, 400);
+    sample_widgets_view(ui, &picture);
+    CHECK(kui_end(ui) == 0 && damage_area(ui) == 0, "an unchanged frame damaged %llu",
+          (unsigned long long)damage_area(ui));
     free(inc.pixels);
     kui_destroy(ui);
 }
@@ -876,6 +992,7 @@ int main(int argc, char **argv)
     test_meaning();
     test_golden(&dark, &light);
     test_controls(&dark, &light);
+    test_widgets(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

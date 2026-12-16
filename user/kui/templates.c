@@ -18,6 +18,22 @@
  *            before it (a settings row).
  *   radio    A: an 18-point circle with an outline; on the accent with a
  *            white dot.
+ * TK2b (DEFAULT_LOOK batches 3, 5, 6, 8):
+ *   icon button  a flat 30-point square showing the control's mark or image.
+ *   link     the light accent, underlined (and lighter) under the pointer.
+ *   badge    a count: an accent pill, 18 points tall, Sans 11 white; a
+ *            status: look_badge's round sign (i, !, x, ?) on its colour.
+ *   progress Settings' bar: 8 points, round ends, a faint track, the
+ *            accent fill (100 points wide unless given a width); the
+ *            warning or danger colours at the program's
+ *            levels (.warn_at, .danger_at).
+ *   slider   look_slider: a 6-point track, the accent fill, a near-white
+ *            knob with a soft shadow that grows under the pointer, the
+ *            focus ring round the knob.
+ *   segment  Settings' segmented control: the chosen part a solid accent
+ *            pill (6 points) with bold white text, the others grey with
+ *            look's pill on hover; the track is kui_segmented's.
+ *   spinner  a faint 3-point ring with a turning accent arc, 24 points.
  */
 #include "kui/internal.h"
 
@@ -208,6 +224,216 @@ static const struct kui_part radio_parts[] = {
       .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT), .props = PROPS(.width = KUI_GROW) },
 };
 
+/* ---------------------------------------------------------- icon button -- */
+
+static const struct kui_setter icon_ink[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_DISABLED),
+};
+static const struct kui_part button_icon_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_BORDER) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_SIZED(KUI_S_BUTTON_HEIGHT),
+                     .height = KUI_SIZED(KUI_S_BUTTON_HEIGHT), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER),
+      SETTERS(flat_face) },
+    { .kind = KUI_MARK, .depth = 1, .show = KUI_SHOW_MARK, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)), SETTERS(icon_ink) },
+    { .kind = KUI_IMAGE, .depth = 1, .show = KUI_SHOW_IMAGE,
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)) },
+};
+
+/* ----------------------------------------------------------------- link -- */
+
+static const struct kui_setter link_text[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_LINK),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_COLOR, KUI_C_LINK_HOVER),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_DISABLED),
+};
+static const struct kui_setter link_line[] = {
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_LINK_HOVER),
+    KUI_SET(0, KUI_ST_HOT, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter link_ring[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 3),
+};
+static const struct kui_part link_parts[] = {
+    { .kind = KUI_COLUMN, .depth = 0, .flags = KUI_PART_RING, .props = PROPS(.gap = 0),
+      SETTERS(link_ring) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+      .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT), .props = PROPS(.width = KUI_GROW),
+      SETTERS(link_text) },
+    { .kind = KUI_BOX, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(1)), SETTERS(link_line) },
+};
+
+/* ---------------------------------------------------------------- badge -- */
+
+static const struct kui_setter pill_radius[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 9),
+};
+static const struct kui_setter white_ink[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+};
+static const struct kui_part badge_count_parts[] = {
+    { .kind = KUI_STACK, .depth = 0,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.height = KUI_FIXED(18), .min_width = 18, .pad = { .left = 6, .right = 6 },
+                     .background = KUI_TOKEN(KUI_C_ACCENT)),
+      SETTERS(pill_radius) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .font = KUI_FONT(KUI_F_CAPTION)),
+      SETTERS(white_ink) },
+};
+
+static const struct kui_setter round_badge[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 10),
+};
+#define STATUS_BADGE(name, face, sign)                                               \
+    static const struct kui_part name[] = {                                          \
+        { .kind = KUI_STACK, .depth = 0, .bind = B(KUI_PR_BACKGROUND),               \
+          .props = PROPS(.width = KUI_FIXED(20), .height = KUI_FIXED(20),            \
+                         .background = KUI_TOKEN(face)),                             \
+          SETTERS(round_badge) },                                                    \
+        { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_TEXT, .text = (sign),      \
+          .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER, \
+                         .font = KUI_FONT(KUI_F_SUBTITLE)),                          \
+          SETTERS(white_ink) },                                                      \
+    }
+STATUS_BADGE(badge_info_parts, KUI_C_ACCENT, "i");
+STATUS_BADGE(badge_warning_parts, KUI_C_WARNING, "!");
+STATUS_BADGE(badge_error_parts, KUI_C_DANGER, "\xC3\x97");
+STATUS_BADGE(badge_question_parts, KUI_C_ACCENT, "?");
+
+/* ------------------------------------------------------------- progress -- */
+
+static const struct kui_setter bar_radius[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 4),
+};
+static const struct kui_setter bar_fill[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 4),
+    KUI_SET_TOKEN(KUI_ST_WARNING, KUI_PR_BACKGROUND, KUI_C_WARNING),
+    KUI_SET_TOKEN(KUI_ST_DANGER, KUI_PR_BACKGROUND, KUI_C_DANGER),
+};
+static const struct kui_part progress_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .bind = B(KUI_PR_BACKGROUND),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(8), .min_width = 100,
+                     .background = KUI_TOKEN(KUI_C_PROGRESS_TRACK)),
+      SETTERS(bar_radius) },
+    { .kind = KUI_BOX, .depth = 1, .fill = KUI_FILL_VALUE, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.height = KUI_GROW, .background = KUI_TOKEN(KUI_C_ACCENT)),
+      SETTERS(bar_fill) },
+};
+
+/* --------------------------------------------------------------- slider -- */
+
+static const struct kui_setter slider_track_look[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 3),
+};
+static const struct kui_setter slider_fill[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 3),
+    KUI_SET(KUI_ST_DISABLED, 0, KUI_PR_BACKGROUND, KUI_V_TOKEN_ALPHA, KUI_C_DISABLED | 0x80u << 16),
+};
+/* the knob: 16 points, 18 under the pointer; its shadow the same, a point
+ * lower (each in a row padded so its centre runs along the track) */
+static const struct kui_setter knob_small[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_KNOB),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_KNOB_OFF),
+    KUI_SET(KUI_ST_HOT, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter knob_big[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 9),
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_KNOB),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_KNOB_OFF),
+    KUI_SET(0, KUI_ST_HOT, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter shadow_small[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_KNOB_SHADOW),
+    KUI_SET(KUI_ST_HOT, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter shadow_big[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_KNOB_SHADOW),
+    KUI_SET(0, KUI_ST_HOT, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+#define KNOB_ROW(down, inset)                                                          \
+    { .kind = KUI_ROW, .depth = 1,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,   \
+                     .pad = { .left = (inset), .right = (inset), .top = (down) }) }
+#define KNOB(size, list, ring)                                                       \
+    { .kind = KUI_MARK, .depth = 2, .fill = KUI_FILL_POSITION, .flags = (ring),      \
+      .props = PROPS(.width = KUI_FIXED(size), .height = KUI_FIXED(size),            \
+                     .mark = KUI_MARK_DOT),                                          \
+      SETTERS(list) }
+static const struct kui_part slider_parts[] = {
+    { .kind = KUI_STACK, .depth = 0,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(22), .min_width = 100) },
+    { .kind = KUI_ROW, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                     .pad = { .left = 9, .right = 9 }) },
+    { .kind = KUI_STACK, .depth = 2, .bind = B(KUI_PR_BACKGROUND),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(6),
+                     .background = KUI_TOKEN(KUI_C_SLIDER_TRACK)),
+      SETTERS(slider_track_look) },
+    { .kind = KUI_BOX, .depth = 3, .fill = KUI_FILL_VALUE,
+      .props = PROPS(.height = KUI_GROW, .background = KUI_TOKEN(KUI_C_ACCENT)),
+      SETTERS(slider_fill) },
+    KNOB_ROW(2, 1), KNOB(16, shadow_small, 0),
+    KNOB_ROW(0, 1), KNOB(16, knob_small, 0),
+    KNOB_ROW(2, 0), KNOB(18, shadow_big, 0),
+    KNOB_ROW(0, 0), KNOB(18, knob_big, KUI_PART_RING),
+};
+
+/* -------------------------------------------------------------- segment -- */
+
+static const struct kui_setter segment_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 6),
+    KUI_SET(KUI_ST_HOT, KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_V_TOKEN, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_C_ACCENT),
+};
+static const struct kui_setter segment_plain[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_DISABLED),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter segment_chosen[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+    KUI_SET(0, KUI_ST_CHECKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_part segment_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.height = KUI_FIXED(28), .pad = { .left = 14, .right = 14 }),
+      SETTERS(segment_face) },
+    /* both labels take room, so choosing one doesn't move anything */
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER),
+      SETTERS(segment_plain) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .font = KUI_FONT(KUI_F_STRONG)),
+      SETTERS(segment_chosen) },
+};
+
+/* -------------------------------------------------------------- spinner -- */
+
+static const struct kui_setter spinner_ring[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_HOVER),
+};
+static const struct kui_setter spinner_arc[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ACCENT),
+};
+static const struct kui_part spinner_parts[] = {
+    { .kind = KUI_STACK, .depth = 0,
+      .props = PROPS(.width = KUI_FIXED(24), .height = KUI_FIXED(24)) },
+    { .kind = KUI_MARK, .depth = 1, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_RING),
+      SETTERS(spinner_ring) },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_ARC),
+      SETTERS(spinner_arc) },
+};
+
 /* ------------------------------------------------------------- the list -- */
 
 #define TEMPLATE(n, list) { .size = sizeof(struct kui_template), .name = (n), .parts = (list), \
@@ -221,13 +447,37 @@ static const struct kui_template builtin[] = {
     TEMPLATE("checkbox", checkbox_parts),
     TEMPLATE("switch", switch_parts),
     TEMPLATE("radio", radio_parts),
+    TEMPLATE("button-icon", button_icon_parts),        /* 7 */
+    TEMPLATE("link", link_parts),
+    TEMPLATE("badge", badge_count_parts),              /* 9 */
+    TEMPLATE("badge-info", badge_info_parts),
+    TEMPLATE("badge-warning", badge_warning_parts),
+    TEMPLATE("badge-error", badge_error_parts),
+    TEMPLATE("badge-question", badge_question_parts),
+    TEMPLATE("progress", progress_parts),              /* 14 */
+    TEMPLATE("slider", slider_parts),
+    TEMPLATE("segment", segment_parts),
+    TEMPLATE("spinner", spinner_parts),
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
 {
     switch (kind) {
     case KUI_BUTTON:
-        return &builtin[variant <= KUI_BUTTON_FLAT ? variant : 0];
+        return variant == KUI_BUTTON_ICON ? &builtin[7]
+                                          : &builtin[variant <= KUI_BUTTON_FLAT ? variant : 0];
+    case KUI_LINK:
+        return &builtin[8];
+    case KUI_BADGE:
+        return &builtin[9 + (variant <= KUI_BADGE_QUESTION ? variant : 0)];
+    case KUI_PROGRESS:
+        return &builtin[14];
+    case KUI_SLIDER:
+        return &builtin[15];
+    case KUI_SEGMENT:
+        return &builtin[16];
+    case KUI_SPINNER:
+        return &builtin[17];
     case KUI_CHECKBOX:
         return &builtin[4];
     case KUI_SWITCH:

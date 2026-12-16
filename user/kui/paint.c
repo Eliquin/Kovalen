@@ -104,6 +104,13 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put32(&k, (uint32_t)r->scroll_y);
         put32(&k, (uint32_t)n->content_h);
     }
+    if (n->kind == KUI_IMAGE) {
+        uintptr_t image = (uintptr_t)n->p.image;
+        put(&k, &image, sizeof image);
+        put(&k, &n->p.image_version, sizeof n->p.image_version);
+    }
+    if (n->kind == KUI_MARK && n->p.mark == KUI_MARK_ARC && n->owner != KUI_NONE)
+        put32(&k, (uint32_t)ui->nodes[n->owner].p.value);
     if (n->kind == KUI_CUSTOM) {
         uintptr_t fn = (uintptr_t)n->painter.paint, user = (uintptr_t)n->painter.user;
         put(&k, &fn, sizeof fn);
@@ -223,6 +230,37 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         gfx_draw_line_smooth(s, cx - 2.0f * k, cy - 4.0f * k, cx + 2.0f * k, cy, line, v->color);
         gfx_draw_line_smooth(s, cx + 2.0f * k, cy, cx - 2.0f * k, cy + 4.0f * k, line, v->color);
         break;
+    case KUI_MARK_CHEVRON_UP:
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 2.0f * k, cx, cy - 2.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx, cy - 2.0f * k, cx + 4.0f * k, cy + 2.0f * k, line, v->color);
+        break;
+    case KUI_MARK_RING:
+    case KUI_MARK_ARC: {
+        /* the busy spinner's: 3 pixels in 24, a ring or a third of it */
+        float width = side * 3.0f / 24.0f, radius = side / 2.0f - width / 2.0f;
+        if (radius <= 0.0f)
+            break;
+        if (n->p.mark == KUI_MARK_RING) {
+            gfx_draw_circle(s, cx, cy, radius, width, v->color);
+            break;
+        }
+        int32_t turn = n->owner != KUI_NONE ? ui->nodes[n->owner].p.value : n->p.value;
+        turn %= 1000;
+        if (turn < 0)
+            turn += 1000;
+        const float tau = 6.2831853f;
+        float from = (float)turn / 1000.0f * tau - tau / 4.0f;      /* 0: from the top */
+        enum { PIECES = 20 };                                        /* a third: 6 deg each */
+        float x0 = cx + radius * gfx_cos(from), y0 = cy + radius * gfx_sin(from);
+        for (int p = 1; p <= PIECES; p++) {
+            float a = from + tau / 3.0f * (float)p / PIECES;
+            float x1 = cx + radius * gfx_cos(a), y1 = cy + radius * gfx_sin(a);
+            gfx_draw_line_smooth(s, x0, y0, x1, y1, width, v->color);
+            x0 = x1;
+            y0 = y1;
+        }
+        break;
+    }
     case KUI_MARK_CROSS:
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 4.0f * k, cx + 4.0f * k, cy + 4.0f * k, line,
                              v->color);
@@ -292,6 +330,27 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         }
         break;
     }
+    case KUI_IMAGE:
+        if (n->p.image != NULL && n->p.image->width > 0 && n->p.image->height > 0 &&
+            !gfx_rect_empty(n->r)) {
+            /* scaled to fit, keeping its shape, centred */
+            const struct gfx_surface *img = n->p.image;
+            int64_t w = n->r.w, h = (int64_t)img->height * n->r.w / img->width;
+            if (h > n->r.h) {
+                h = n->r.h;
+                w = (int64_t)img->width * n->r.h / img->height;
+            }
+            struct gfx_rect to = gfx_rect_make(n->r.x + (int32_t)((n->r.w - w) / 2),
+                                               n->r.y + (int32_t)((n->r.h - h) / 2),
+                                               (int32_t)w, (int32_t)h);
+            struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
+            if (!gfx_rect_empty(to) && !gfx_rect_empty(inside)) {
+                gfx_set_clip(s, inside);
+                gfx_blit_scaled(s, to, img, gfx_surface_rect(img),
+                                GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+            }
+        }
+        break;
     case KUI_CUSTOM:
         if (n->painter.paint != NULL) {
             struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
