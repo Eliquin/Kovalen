@@ -67,6 +67,12 @@
  *  - The stashes are static arrays indexed by CPU number: usable as soon
  *    as the CPU has its per-CPU data (its GS base, set before it takes any
  *    lock), on the boot CPU from the first allocation on.
+ *  - Counters (G1b), to check the stash sizes with numbers: per stash,
+ *    under its lock (no atomics, no shared line), summed by
+ *    pmm_get_stats - single-page allocations served from the stash
+ *    (hits) or that found it empty (misses), batches taken from the
+ *    bitmap (refills) and given back to it (drains: a full stash on a
+ *    free, or one emptied by pmm_drain_cpu_caches).
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -134,6 +140,8 @@ static struct spinlock pmm_lock = SPINLOCK_INIT("pmm");
 struct pcp {
     struct spinlock lock;
     uint32_t        count;
+    /* The counters (above), under `lock`. */
+    uint64_t        hits, misses, refills, drains;
     phys_addr_t     pages[PCP_PAGES];
 } __attribute__((aligned(64)));
 static struct pcp pcps[MAX_CPUS];
@@ -525,8 +533,10 @@ static void pcp_refill(struct pcp *c)
         }
         c->pages[c->count++] = page * PAGE_SIZE;
     }
-    if (want > 0)
+    if (want > 0) {
         note_low_water();
+        c->refills++;
+    }
     spin_unlock(&pmm_lock);
 }
 
@@ -563,6 +573,8 @@ void pmm_drain_cpu_caches(void)
             continue;
         uint64_t flags = spin_lock_irqsave(&c->lock);
         spin_lock(&pmm_lock);
+        if (c->count > 0)
+            c->drains++;
         pcp_drain_locked(c, c->count);
         spin_unlock(&pmm_lock);
         spin_unlock_irqrestore(&c->lock, flags);
@@ -577,8 +589,12 @@ phys_addr_t pmm_alloc_page(void)
     uint64_t flags = irq_save();
     struct pcp *c = &pcps[this_cpu_index()];
     spin_lock(&c->lock);
-    if (c->count == 0)
+    if (c->count == 0) {
+        c->misses++;
         pcp_refill(c);
+    } else {
+        c->hits++;
+    }
     if (c->count > 0) {
         phys_addr_t page = c->pages[--c->count];
         if (!cached_mark(page / PAGE_SIZE, false)) {
@@ -872,6 +888,7 @@ static void free_page_cached(phys_addr_t page)
         spin_lock(&pmm_lock);
         pcp_drain_locked(c, PCP_BATCH);
         spin_unlock(&pmm_lock);
+        c->drains++;
     }
     c->pages[c->count++] = page;
     spin_unlock_irqrestore(&c->lock, flags);
@@ -1008,8 +1025,15 @@ void pmm_get_stats(struct pmm_stats *stats)
     uint32_t cpus = cpu_count();
     uint64_t flags = locked ? lock_everything(&cpus) : 0;
     uint64_t cached = 0;
-    for (uint32_t i = 0; i < cpus; i++)
+    stats->cpu_cache_hits = stats->cpu_cache_misses = 0;
+    stats->cpu_cache_refills = stats->cpu_cache_drains = 0;
+    for (uint32_t i = 0; i < cpus; i++) {
         cached += pcps[i].count;
+        stats->cpu_cache_hits += pcps[i].hits;
+        stats->cpu_cache_misses += pcps[i].misses;
+        stats->cpu_cache_refills += pcps[i].refills;
+        stats->cpu_cache_drains += pcps[i].drains;
+    }
     stats->total_pages = total_pages;
     /* A page in a stash is free for everyone who asks (PER-CPU PAGE
      * CACHES), and so is a deferred one (vmm's DEFERRED FREES): both

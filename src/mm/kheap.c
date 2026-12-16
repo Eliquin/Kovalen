@@ -85,6 +85,11 @@
  *  - Running out: when a class's slabs have no free slot and no page can
  *    be had, every CPU's stash is given back before kmalloc fails.
  *  - kheap_trim (leak tests) empties every stash first.
+ *  - Counters (G1b), to check the stash sizes with numbers: per CPU,
+ *    under its stash lock, summed by kheap_get_stats - small allocations
+ *    served from the stash (hits) or that found it empty (misses),
+ *    batches taken from the slabs (refills) and given back (drains: a
+ *    full stash on a kfree, or a class emptied by kheap_drain_cpu_caches).
  *
  * LOCKING AND CONTEXT
  *  - heap_lock covers the slabs, the lists, the registry and the global
@@ -183,6 +188,8 @@ static uint64_t registry_pages;
 struct cpu_cache {
     struct spinlock lock;
     int64_t         requested;
+    /* The counters (PER-CPU CACHES), all classes together, under `lock`. */
+    uint64_t        hits, misses, refills, drains;
     uint32_t        count[CLASS_COUNT];
     void           *objects[CLASS_COUNT][CACHE_MAX_OBJECTS];
 } __attribute__((aligned(64)));
@@ -916,6 +923,7 @@ static void cache_refill(struct cpu_cache *c, int ci)
 {
     struct size_class *cls = &classes[ci];
     uint32_t want = cache_limit(ci) / 2;
+    uint32_t had = c->count[ci];
     spin_lock(&heap_lock);
     while (c->count[ci] < want) {
         struct slab *s = cls->partial;
@@ -964,6 +972,8 @@ static void cache_refill(struct cpu_cache *c, int ci)
     }
     note_peak();
     spin_unlock(&heap_lock);
+    if (c->count[ci] > had)
+        c->refills++;
 }
 
 /*
@@ -1032,6 +1042,7 @@ size_t kheap_drain_cpu_caches(void)
         spin_lock(&heap_lock);
         for (int ci = 0; ci < CLASS_COUNT; ci++) {
             drained += c->count[ci];
+            c->drains += c->count[ci] > 0;
             cache_drain_locked(c, ci, c->count[ci]);
         }
         spin_unlock(&heap_lock);
@@ -1057,8 +1068,12 @@ static void *kmalloc_untracked(size_t size)
 
     uint64_t flags;
     struct cpu_cache *c = lock_my_cache(&flags);
-    if (c->count[ci] == 0)
+    if (c->count[ci] == 0) {
+        c->misses++;
         cache_refill(c, ci);
+    } else {
+        c->hits++;
+    }
     if (c->count[ci] == 0) {
         /* No free slot in the slabs and no page for a new one - but other
          * CPUs' stashes may hold free slots of this class. Give them all
@@ -1170,6 +1185,7 @@ static void free_small(void *ptr)
         spin_lock(&heap_lock);
         cache_drain_locked(c, ci, cache_limit(ci) / 2);
         spin_unlock(&heap_lock);
+        c->drains++;
     }
     c->objects[ci][c->count[ci]++] = ptr;
     spin_unlock_irqrestore(&c->lock, flags);
@@ -1612,8 +1628,16 @@ void kheap_get_stats(struct kheap_stats *stats)
         stats->live_bytes += live * class_sizes[i];
         cached_total += cached;
     }
-    for (uint32_t cpu = 0; cpu < cpus; cpu++)
-        small_requested += cpu_caches[cpu].requested;
+    stats->cpu_cache_hits = stats->cpu_cache_misses = 0;
+    stats->cpu_cache_refills = stats->cpu_cache_drains = 0;
+    for (uint32_t cpu = 0; cpu < cpus; cpu++) {
+        const struct cpu_cache *c = &cpu_caches[cpu];
+        small_requested += c->requested;
+        stats->cpu_cache_hits += c->hits;
+        stats->cpu_cache_misses += c->misses;
+        stats->cpu_cache_refills += c->refills;
+        stats->cpu_cache_drains += c->drains;
+    }
     stats->live_requested = large_requested + (small_requested > 0 ? (uint64_t)small_requested : 0);
     stats->cpu_cached_objects = cached_total;
     stats->slab_pages = slab_pages;
