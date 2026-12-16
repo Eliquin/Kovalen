@@ -63,6 +63,16 @@ done"). In practice:
 - **Honest reporting.** Say what was tested and what wasn't. Report a
   failing test with its output. Never claim something works without
   having run it.
+- **Two independent eyes per folder** (owner, 16 December 2026). Each
+  folder's review uses the owner's outside review AND an independent
+  review by a fresh agent that hasn't seen our plan (always for
+  security-sensitive or concurrency-heavy code; for the rest, our own
+  careful read may do - say which). Every claim from either is checked
+  against the code before anything changes, with a plain verdict: true,
+  true but harmless, already fixed, or wrong (reviews are right most of
+  the time, but about 1-2 points in 6-8 were wrong or stale). Every
+  confirmed fix gets a test that would have caught it. When an outside
+  review would help and none was given, ask the owner for one.
 - **Review before merging.** For larger work, review the diff for
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
