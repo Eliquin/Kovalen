@@ -624,11 +624,20 @@ static void sheet_list(const char *out)
 /* Column headers. */
 enum head_state { H_NORMAL, H_HOVER, H_SORTED, H_PRESSED, HEAD_STATES };
 
+static void head_a_label(struct gfx_surface *s, struct gfx_rect r, enum head_state st,
+                         const char *label);
+
 static void head_a(struct gfx_surface *s, struct gfx_rect r, enum head_state st)
+{
+    head_a_label(s, r, st, "Size");
+}
+
+static void head_a_label(struct gfx_surface *s, struct gfx_rect r, enum head_state st,
+                         const char *label)
 {
     if (st == H_HOVER || st == H_PRESSED)
         look_hover(s, r, 5, st == H_PRESSED ? (LOOK_HOT | LOOK_DOWN) : LOOK_HOT);
-    gfx_draw_text_in(s, f11, gfx_rect_make(r.x + 10, r.y, r.w - 30, r.h), "Size", GFX_ALIGN_LEFT,
+    gfx_draw_text_in(s, f11, gfx_rect_make(r.x + 10, r.y, r.w - 30, r.h), label, GFX_ALIGN_LEFT,
                      st == H_SORTED ? LOOK_TEXT : LOOK_TEXT_3);
     if (st == H_SORTED)
         look_chevron(s, (float)(r.x + r.w - 14), (float)r.y + (float)r.h / 2.0f, 1, LOOK_TEXT_2);
@@ -1809,14 +1818,331 @@ static void sheet_image_group(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 7 -- */
+
+/* A chevron that points right (closed) or down (open), System Monitor's
+ * way (sysmon/view_sensors.c). */
+static void tree_chevron(struct gfx_surface *s, float cx, float cy, bool open, uint32_t c)
+{
+    look_chevron(s, cx, cy, open ? 1 : 3, c);
+}
+
+static void folder_glyph(struct gfx_surface *s, int32_t x, int32_t cy, uint32_t c)
+{
+    gfx_fill_round_rect(s, gfx_rect_make(x, cy - 5, 16, 11), 2, c);
+    gfx_fill_round_rect(s, gfx_rect_make(x, cy - 7, 7, 4), 1, c);
+}
+
+/* A tree: A today's (rows of the decided list, a chevron, 16 px indent);
+ * B Fluent's (the same rows plus faint guide lines down each level). */
+static void tree(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    struct node { int level; bool folder, open; const char *name; } nodes[] = {
+        { 0, true, true, "Home" }, { 1, true, true, "Documents" }, { 2, false, false, "notes.txt" },
+        { 2, false, false, "plan.odt" }, { 1, true, false, "Music" }, { 1, true, false, "Photos" },
+        { 0, true, false, "Computer" } };
+    int32_t y = p.y + 12;
+    for (size_t i = 0; i < sizeof nodes / sizeof nodes[0]; i++, y += 28) {
+        struct gfx_rect row = gfx_rect_make(p.x + 12, y, p.w - 24, 28);
+        if (i == 2)
+            gfx_fill_round_rect(s, row, 5, gfx_rgba(0x2D, 0x7D, 0xD2, 0x70));
+        else if (i == 4)
+            look_hover(s, row, 5, LOOK_HOT);
+        int32_t x = row.x + 8 + nodes[i].level * 18;
+        if (b)
+            for (int l = 1; l <= nodes[i].level; l++)
+                gfx_draw_vline(s, row.x + 8 + (l - 1) * 18 + 6, y, 28,
+                               gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
+        if (nodes[i].folder)
+            tree_chevron(s, (float)x + 6.0f, (float)y + 14.0f, nodes[i].open, LOOK_TEXT_2);
+        x += 16;
+        if (nodes[i].folder)
+            folder_glyph(s, x, y + 14, gfx_rgb(0xE8, 0xB8, 0x4A));
+        else
+            gfx_draw_round_rect(s, gfx_rect_make(x + 2, y + 6, 12, 16), 2, 1, LOOK_TEXT_2);
+        gfx_draw_text_in(s, f13, gfx_rect_make(x + 24, y, row.w, 28), nodes[i].name,
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+    }
+}
+
+static void sheet_tree(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "7-tree", "Tree view (\"notes.txt\" chosen, the pointer on \"Music\")", 220);
+    struct gfx_rect a = panel(&sh, 0, "A  today's rows and chevrons (System Monitor's sensors)",
+                              220, LOOK_SIDEBAR);
+    struct gfx_rect b = panel(&sh, 1, "B  the same, with faint guide lines per level", 220,
+                              LOOK_SIDEBAR);
+    tree(&sh.s, a, false);
+    tree(&sh.s, b, true);
+    sheet_end(&sh, out);
+}
+
+/* An editable data grid: a header, rows, one cell being edited. A: the
+ * decided table (no grid lines), the edited cell a decided text box;
+ * B: grid lines between cells and a focused-cell outline. */
+static void grid(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    static const char *const heads[] = { "Name", "Quantity", "Price" };
+    static const char *const cells[4][3] = { { "Bread", "2", "1.90" }, { "Apples", "6", "3.20" },
+                                             { "Milk", "1", "0.99" }, { "Tea", "1", "4.50" } };
+    int32_t cw[] = { 180, 110, 110 }, x0 = p.x + 20, y = p.y + 14;
+    int32_t x = x0;
+    for (int c = 0; c < 3; c++) {
+        head_a_label(s, gfx_rect_make(x, y, cw[c], 28), c == 0 ? H_SORTED : H_NORMAL, heads[c]);
+        x += cw[c];
+    }
+    y += 28;
+    for (int r = 0; r < 4; r++, y += 28) {
+        struct gfx_rect row = gfx_rect_make(x0, y, cw[0] + cw[1] + cw[2], 28);
+        if (r == 1 && !b)
+            gfx_fill_round_rect(s, row, 5, gfx_rgba(0x2D, 0x7D, 0xD2, 0x70));
+        if (b && r == 1)
+            gfx_fill_rect(s, row, gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C));
+        x = x0;
+        for (int c = 0; c < 3; c++) {
+            struct gfx_rect cell_r = gfx_rect_make(x, y, cw[c], 28);
+            if (b)
+                gfx_draw_rect(s, cell_r, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+            bool editing = r == 2 && c == 1;
+            if (editing) {
+                m_field(s, gfx_rect_make(x + 2, y + 1, cw[c] - 4, 26), "1", "", FOCUSED);
+            } else {
+                gfx_draw_text_in(s, f13, gfx_rect_make(x + 10, y, cw[c] - 20, 28), cells[r][c],
+                                 c == 0 ? GFX_ALIGN_LEFT : GFX_ALIGN_RIGHT, LOOK_TEXT);
+            }
+            if (b && r == 1 && c == 2)
+                gfx_draw_rect(s, cell_r, 2, LOOK_ACCENT);
+            x += cw[c];
+        }
+    }
+}
+
+static void sheet_grid(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "7-data-grid", "Data grid with editable cells (row 2 chosen, a quantity "
+               "being typed)", 190);
+    struct gfx_rect a = panel(&sh, 0, "A  the decided table: rows, no grid lines", 190,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  grid lines, the current cell outlined", 190,
+                              LOOK_WINDOW);
+    grid(&sh.s, a, false);
+    grid(&sh.s, b, true);
+    sheet_end(&sh, out);
+}
+
+/* Tiles: A Files' icon view (selected accent at 0xB0, 8 px); B a card per
+ * tile with a faint face, the selected one ringed with the accent. */
+static void sheet_tiles(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "7-tiles", "Grid of icons or tiles (the 2nd chosen, the 3rd under the "
+               "pointer)", 150);
+    struct gfx_rect a = panel(&sh, 0, "A  Files' icon view", 150, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  tiles as faint cards, the chosen one ringed", 150,
+                              LOOK_WINDOW);
+    static const char *const names[] = { "Documents", "Music", "Photos", "notes.txt" };
+    for (int i = 0; i < 4; i++) {
+        struct gfx_rect ta = gfx_rect_make(a.x + 14 + i * 112, a.y + 20, 104, 100);
+        struct gfx_rect tb = gfx_rect_make(b.x + 14 + i * 112, b.y + 20, 104, 100);
+        if (i == 1)
+            gfx_fill_round_rect(&sh.s, ta, 8, gfx_rgba(0x2D, 0x7D, 0xD2, 0xB0));
+        else if (i == 2)
+            look_hover(&sh.s, ta, 8, LOOK_HOT);
+        gfx_fill_round_rect(&sh.s, tb, 6, i == 2 ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x14)
+                                                 : gfx_rgba(0xFF, 0xFF, 0xFF, 0x09));
+        gfx_draw_round_rect(&sh.s, tb, 6, i == 1 ? 2 : 1,
+                            i == 1 ? LOOK_ACCENT : gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        for (int k = 0; k < 2; k++) {
+            struct gfx_rect t = k ? tb : ta;
+            if (i < 3) {
+                gfx_fill_round_rect(&sh.s, gfx_rect_make(t.x + 30, t.y + 22, 44, 32), 4,
+                                    gfx_rgb(0xE8, 0xB8, 0x4A));
+                gfx_fill_round_rect(&sh.s, gfx_rect_make(t.x + 30, t.y + 17, 18, 8), 2,
+                                    gfx_rgb(0xE8, 0xB8, 0x4A));
+            } else {
+                gfx_fill_round_rect(&sh.s, gfx_rect_make(t.x + 36, t.y + 14, 32, 42), 3,
+                                    gfx_rgb(0xDD, 0xE6, 0xF2));
+            }
+            gfx_draw_text_in(&sh.s, f13, gfx_rect_make(t.x, t.y + 64, t.w, 22), names[i],
+                             GFX_ALIGN_CENTER, LOOK_TEXT);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+/* Calendar month cells and event chips: A the Calendar app's
+ * (calendar/views.c); B rounded cells with gaps, chips with a colour bar. */
+static void month_cells(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    const uint32_t ev[] = { gfx_rgb(0x36, 0x89, 0xE6), gfx_rgb(0x68, 0xB7, 0x23),
+                            gfx_rgb(0xF3, 0x73, 0x29), gfx_rgb(0xA5, 0x6D, 0xE2) };
+    int32_t cw = 62, ch = 78, gx = p.x + 12, gy = p.y + 26;
+    static const char *const wd[] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+    for (int i = 0; i < 7; i++)
+        gfx_draw_text_in(s, f11, gfx_rect_make(gx + i * cw, p.y + 4, cw, 20), wd[i],
+                         GFX_ALIGN_CENTER, i >= 5 ? LOOK_TEXT_3 : LOOK_TEXT_2);
+    for (int cell_i = 0; cell_i < 14; cell_i++) {
+        int day = 14 + cell_i;
+        struct gfx_rect r = gfx_rect_make(gx + (cell_i % 7) * cw, gy + (cell_i / 7) * ch, cw, ch);
+        bool we = cell_i % 7 >= 5, today = day == 16, sel = day == 22;
+        if (!b) {
+            if (we)
+                gfx_fill_rect(s, r, gfx_rgba(0, 0, 0, 0x22));
+            gfx_draw_rect(s, r, 1, gfx_rgba(0x80, 0x80, 0x80, 0x28));
+            if (sel) {
+                gfx_fill_round_rect(s, gfx_rect_inset(r, 2), 6, gfx_rgba(0xFF, 0xFF, 0xFF, 0x10));
+                gfx_draw_round_rect(s, gfx_rect_inset(r, 2), 6, 1, LOOK_ACCENT);
+            }
+        } else {
+            struct gfx_rect in = gfx_rect_inset(r, 2);
+            gfx_fill_round_rect(s, in, 6, we ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x05)
+                                             : gfx_rgba(0xFF, 0xFF, 0xFF, 0x0A));
+            if (sel)
+                gfx_draw_round_rect(s, in, 6, 2, LOOK_ACCENT);
+        }
+        char num[4];
+        snprintf(num, sizeof num, "%d", day);
+        struct gfx_rect nr = gfx_rect_make(r.x + 6, r.y + 5, 24, 22);
+        if (today) {
+            gfx_fill_circle(s, (float)nr.x + 12.0f, (float)nr.y + 11.0f, 11.0f, LOOK_ACCENT);
+            gfx_draw_text_in(s, f13b, nr, num, GFX_ALIGN_CENTER, LOOK_TEXT);
+        } else {
+            gfx_draw_text_in(s, f13, nr, num, GFX_ALIGN_CENTER, we ? LOOK_TEXT_2 : LOOK_TEXT);
+        }
+        /* Chips: an all-day one on the 16th, timed ones on the 17th and 22nd. */
+        struct chip { int day; bool all; int color; const char *text; } chips[] = {
+            { 16, true, 2, "Release" }, { 17, false, 0, "09:00 Plan" }, { 22, false, 1, "13:00 Ana" },
+            { 22, false, 3, "16:00 Rev" } };
+        int k = 0;
+        for (size_t j = 0; j < sizeof chips / sizeof chips[0]; j++) {
+            if (chips[j].day != day)
+                continue;
+            struct gfx_rect c = gfx_rect_make(r.x + 4, r.y + 30 + k * 20, r.w - 8, 18);
+            uint32_t col = ev[chips[j].color];
+            if (!b) {
+                if (chips[j].all) {
+                    gfx_fill_round_rect(s, c, 4, gfx_with_alpha(col, 0xD0));
+                    gfx_draw_text_in(s, f11, gfx_rect_make(c.x + 6, c.y, c.w - 8, c.h),
+                                     chips[j].text, GFX_ALIGN_LEFT, LOOK_TEXT);
+                } else {
+                    gfx_fill_circle(s, (float)c.x + 7.0f, (float)c.y + 9.0f, 3.5f, col);
+                    gfx_draw_text_in(s, f11, gfx_rect_make(c.x + 14, c.y, c.w - 14, c.h),
+                                     chips[j].text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
+                }
+            } else {
+                gfx_fill_round_rect(s, c, 4, gfx_with_alpha(col, chips[j].all ? 0x70 : 0x30));
+                gfx_fill_round_rect(s, gfx_rect_make(c.x, c.y, 3, c.h), 1, col);
+                gfx_draw_text_in(s, f11, gfx_rect_make(c.x + 7, c.y, c.w - 8, c.h),
+                                 chips[j].text, GFX_ALIGN_LEFT, LOOK_TEXT);
+            }
+            k++;
+        }
+    }
+}
+
+static void sheet_month_cells(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "7-calendar-cells", "Calendar app: month cells and event chips (today the "
+               "16th, the 22nd chosen)", 200);
+    struct gfx_rect a = panel(&sh, 0, "A  the Calendar app today", 200, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  rounded cells with gaps, chips with a colour bar", 200,
+                              LOOK_WINDOW);
+    month_cells(&sh.s, a, false);
+    month_cells(&sh.s, b, true);
+    sheet_end(&sh, out);
+}
+
+/* Breadcrumb: A Files' path bar (a field, 8 px, crumbs with chevrons,
+ * the last bold); B Fluent's BreadcrumbBar (no field, just the crumbs). */
+static void crumbs(struct gfx_surface *s, struct gfx_rect bar, bool b)
+{
+    static const char *const parts[] = { "Home", "Documents", "Letters" };
+    if (!b) {
+        gfx_fill_round_rect(s, bar, 8, LOOK_FIELD);
+        gfx_draw_round_rect(s, bar, 8, 1, LOOK_FIELD_BORDER);
+    }
+    int32_t x = bar.x + 4;
+    for (int i = 0; i < 3; i++) {
+        bool last = i == 2;
+        const struct gfx_font *f = last ? f13b : f13;
+        int32_t w = gfx_text_width(f, parts[i]) + 20;
+        struct gfx_rect c = gfx_rect_make(x, bar.y + 3, w, bar.h - 6);
+        if (i == 1)
+            gfx_fill_round_rect(s, c, b ? 4 : 6, b ? F_HOVER : LOOK_HOVER);
+        gfx_draw_text_in(s, f, c, parts[i], GFX_ALIGN_CENTER, last ? LOOK_TEXT : LOOK_TEXT_2);
+        x += w;
+        if (!last) {
+            look_chevron(s, (float)x + 7.0f, (float)bar.y + (float)bar.h / 2.0f, 3, LOOK_TEXT_3);
+            x += 14;
+        }
+    }
+}
+
+/* Expander: A a header row with a chevron at the left (System Monitor's
+ * groups), content indented under it; B Fluent's: a card header with the
+ * chevron at the right, the content in a panel joined below. */
+static void expander(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    if (!b) {
+        struct gfx_rect h = gfx_rect_make(p.x + 14, p.y, p.w - 28, 30);
+        tree_chevron(s, (float)h.x + 10.0f, (float)h.y + 15.0f, true, LOOK_TEXT_2);
+        gfx_draw_text_in(s, f13b, gfx_rect_make(h.x + 24, h.y, h.w, h.h), "Advanced",
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+        gfx_draw_text(s, f13, h.x + 24, h.y + 38, "Proxy server", LOOK_TEXT_2);
+        gfx_draw_text(s, f13, h.x + 24, h.y + 62, "MTU", LOOK_TEXT_2);
+        struct gfx_rect h2 = gfx_rect_make(p.x + 14, p.y + 90, p.w - 28, 30);
+        look_hover(s, h2, 5, LOOK_HOT);
+        tree_chevron(s, (float)h2.x + 10.0f, (float)h2.y + 15.0f, false, LOOK_TEXT_2);
+        gfx_draw_text_in(s, f13b, gfx_rect_make(h2.x + 24, h2.y, h2.w, h2.h), "Diagnostics",
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+    } else {
+        struct gfx_rect h = gfx_rect_make(p.x + 14, p.y, p.w - 28, 40);
+        gfx_fill_round_rect(s, gfx_rect_make(h.x, h.y, h.w, 112), 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x06));
+        gfx_fill_round_rect(s, h, 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x0F));
+        gfx_draw_round_rect(s, gfx_rect_make(h.x, h.y, h.w, 112), 4, 1,
+                            gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        gfx_draw_text_in(s, f13, gfx_rect_make(h.x + 14, h.y, h.w, h.h), "Advanced",
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+        look_chevron(s, (float)(h.x + h.w - 18), (float)h.y + 20.0f, 0, LOOK_TEXT_2);
+        gfx_draw_text(s, f13, h.x + 14, h.y + 52, "Proxy server", LOOK_TEXT_2);
+        gfx_draw_text(s, f13, h.x + 14, h.y + 78, "MTU", LOOK_TEXT_2);
+        struct gfx_rect h2 = gfx_rect_make(p.x + 14, p.y + 120, p.w - 28, 40);
+        gfx_fill_round_rect(s, h2, 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x16));
+        gfx_draw_round_rect(s, h2, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        gfx_draw_text_in(s, f13, gfx_rect_make(h2.x + 14, h2.y, h2.w, h2.h), "Diagnostics",
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+        look_chevron(s, (float)(h2.x + h2.w - 18), (float)h2.y + 20.0f, 1, LOOK_TEXT_2);
+    }
+}
+
+static void sheet_crumbs_expander(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "7-breadcrumb-expander", "Breadcrumb path (pointer on \"Documents\") and "
+               "expander (one open, one closed under the pointer)", 240);
+    struct gfx_rect a = panel(&sh, 0, "A  Files' path bar; System Monitor's groups", 240,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent: bare crumbs; card-style expanders", 240,
+                              LOOK_WINDOW);
+    crumbs(&sh.s, gfx_rect_make(a.x + 14, a.y + 14, 300, 32), false);
+    crumbs(&sh.s, gfx_rect_make(b.x + 14, b.y + 14, 300, 32), true);
+    expander(&sh.s, gfx_rect_make(a.x, a.y + 66, a.w, 170), false);
+    expander(&sh.s, gfx_rect_make(b.x, b.y + 62, b.w, 170), true);
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
                       strcmp(argv[3], "3") != 0 &&
                       strcmp(argv[3], "4") != 0 &&
                       strcmp(argv[3], "5") != 0 &&
-                      strcmp(argv[3], "6") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6\n");
+                      strcmp(argv[3], "6") != 0 &&
+                      strcmp(argv[3], "7") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6|7\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -1824,6 +2150,14 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "7") == 0) {
+        sheet_tree(argv[2]);
+        sheet_grid(argv[2]);
+        sheet_tiles(argv[2]);
+        sheet_month_cells(argv[2]);
+        sheet_crumbs_expander(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "6") == 0) {
         sheet_text(argv[2]);
         sheet_password_search(argv[2]);
