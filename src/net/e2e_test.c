@@ -273,7 +273,9 @@ static void tls_side(struct ktest_context *ktest_ctx, struct sock *control,
     tls_expect(ktest_ctx, t, "untrusted", "untrusted", true);
     tls_expect(ktest_ctx, t, "sha1", "certificate", true);
     tls_expect(ktest_ctx, t, "no-chain", "untrusted", true);
-    tls_expect(ktest_ctx, t, "tls11", "version", false);
+    /* An OpenSSL server limited to TLS 1.1 answers our ClientHello with a
+     * protocol_version alert (seen on the host with our configuration). */
+    tls_expect(ktest_ctx, t, "tls11", "alert", false);
     tls_expect(ktest_ctx, t, "cbc-only", "alert", true);
     /* Not TLS at all: the plain HTTP server. */
     const char *plain[] = { "tlstest", "expect", "10.0.2.2", plan->http_port, "handshake" };

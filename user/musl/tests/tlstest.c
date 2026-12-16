@@ -174,8 +174,10 @@ static bool parse_port(const char *text, uint16_t *out)
     return true;
 }
 
-/* GET path over t; the whole answer must end with TLS's close. Returns
- * the bytes of the body, or -1. */
+/* GET path over t. The body ends at its Content-Length (servers often just
+ * close after it, without TLS's close message - the length is what makes
+ * that safe), or, without a length, at TLS's close. Returns the bytes of
+ * the body, or -1. */
 static long get(struct kv_tls *t, const char *host, const char *path)
 {
     char request[256];
@@ -184,9 +186,11 @@ static long get(struct kv_tls *t, const char *host, const char *path)
     if (n < 0 || (size_t)n >= sizeof request || kv_tls_write_all(t, request, (size_t)n) != n)
         return -1;
     static char buffer[65536];
-    long total = 0, header_end = -1;
+    long total = 0, header_end = -1, length = -1;
     char head[16] = "";
     for (;;) {
+        if (length >= 0 && total >= header_end + length)
+            break;                                  /* the whole body */
         long got = kv_tls_read(t, buffer, sizeof buffer);
         if (got == 0)
             break;                                  /* close_notify */
@@ -198,12 +202,18 @@ static long get(struct kv_tls *t, const char *host, const char *path)
             memcpy(head, buffer, got < 15 ? (size_t)got : 15);
         if (header_end < 0) {
             char *e = memmem(buffer, (size_t)got, "\r\n\r\n", 4);
-            if (e)
+            if (e) {
                 header_end = total + (e - buffer) + 4;
+                /* The header is in this first piece (the helper's are short). */
+                char *cl = memmem(buffer, (size_t)(e - buffer), "Content-Length: ", 16);
+                if (cl)
+                    length = strtol(cl + 16, NULL, 10);
+            }
         }
         total += got;
     }
-    if (strncmp(head, "HTTP/1.", 7) != 0 || strncmp(head + 9, "200", 3) != 0 || header_end < 0)
+    if (strncmp(head, "HTTP/1.", 7) != 0 || strncmp(head + 9, "200", 3) != 0 || header_end < 0 ||
+        (length >= 0 && total != header_end + length))
         return -1;
     return total - header_end;
 }

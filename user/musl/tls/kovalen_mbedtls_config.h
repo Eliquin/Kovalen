@@ -87,6 +87,10 @@
 /* --- certificates --- */
 #define MBEDTLS_X509_USE_C
 #define MBEDTLS_X509_CRT_PARSE_C
+/* RSA-PSS signatures in certificates AND in the handshake: TLS 1.3 signs
+ * with PSS only, so without this no TLS 1.3 server with an RSA key would
+ * be reachable (the first QEMU run found it: the server's alert 40). */
+#define MBEDTLS_X509_RSASSA_PSS_SUPPORT
 
 /* --- PSA, which TLS 1.3 is built on --- */
 #define MBEDTLS_PSA_CRYPTO_C
