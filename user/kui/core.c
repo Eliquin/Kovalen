@@ -57,17 +57,17 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
 
 bool kui__interactive(const struct kui_node *n)
 {
-    if (n->p.flags & KUI_DISABLED)
+    if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return n->kind == KUI_BUTTON ||
+    return kui__is_control(n->kind) ||
            (n->kind == KUI_CUSTOM && (n->p.msg != 0 || (n->p.flags & KUI_FOCUSABLE)));
 }
 
 bool kui__focusable(const struct kui_node *n)
 {
-    if (n->p.flags & KUI_DISABLED)
+    if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return n->kind == KUI_BUTTON || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
+    return kui__is_control(n->kind) || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
 }
 
 /* splitmix64's finaliser: a good spread of every input bit. */
@@ -209,6 +209,7 @@ void kui_destroy(kui_ui *ui)
     free(ui->text);
     free(ui->records.slots);
     free(ui->old_records.slots);
+    kui__style_free(ui);
     free(ui);
 }
 
@@ -246,8 +247,7 @@ uint32_t kui_scale(const kui_ui *ui)
 
 static void fail(struct kui_ui *ui, int error)
 {
-    if (ui->error == 0)
-        ui->error = error;
+    kui__fail(ui, error);
 }
 
 /* Copy text into the frame's text space; its offset, or fail. */
@@ -288,6 +288,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     ui->open_depth = 0;
     ui->skipped_depth = 0;
     ui->error = 0;
+    ui->setter_used = 0;
     /* the root: a stack the size of the window, the window's colour */
     static const struct kui_props root_props = { .size = sizeof(struct kui_props) };
     if (ui->node_capacity == 0) {
@@ -307,6 +308,8 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     root->p = root_props;
     root->p.width = KUI_FIXED(0);
     root->p.height = KUI_FIXED(0);
+    root->owner = KUI_NONE;
+    root->ring = 0;
     ui->node_count = 1;
     ui->open[0] = 0;
 }
@@ -320,9 +323,11 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         given = &none;  /* a program built against an older, smaller header */
     n->p = *given;
     n->p.flags &= KUI_FLAG_MASK;
-    if (n->p.width.mode > KUI_SIZE_GROW)
+    if (n->p.width.mode > KUI_SIZE_TOKEN ||
+        (n->p.width.mode == KUI_SIZE_TOKEN && n->p.width.value >= KUI_SIZE_COUNT))
         n->p.width = KUI_FIT;
-    if (n->p.height.mode > KUI_SIZE_GROW)
+    if (n->p.height.mode > KUI_SIZE_TOKEN ||
+        (n->p.height.mode == KUI_SIZE_TOKEN && n->p.height.value >= KUI_SIZE_COUNT))
         n->p.height = KUI_FIT;
     if (n->p.align_x > KUI_END)
         n->p.align_x = KUI_START;
@@ -330,17 +335,26 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
-    if (n->p.style > KUI_BUTTON_FLAT)
-        n->p.style = KUI_BUTTON_NORMAL;
+    if (n->p.variant > KUI_BUTTON_FLAT)
+        n->p.variant = KUI_BUTTON_NORMAL;
     if (n->p.font > KUI_FONT_COUNT)
         n->p.font = 0;
+    if (n->p.mark >= KUI_MARK_COUNT)
+        n->p.mark = KUI_MARK_NONE;
+    n->p.checked = n->p.checked != false;
+    /* pointers into the program's memory: copied by add_node or not kept */
     n->p.name = NULL;
     n->p.painter = NULL;
+    n->p.setters = NULL;
+    n->p.setter_count = 0;
+    n->p.classes = NULL;
 }
 
-/* A new node under the innermost open container; its index, or KUI_NONE
+/* A new node under `parent` (KUI_NONE: the innermost open container),
+ * known by `key` (0: the props' key or its place); its index, or KUI_NONE
  * (left out: a limit, or not building). */
-static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
+static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
+                           int32_t parent, uint64_t part_key)
 {
     if (!ui->building) {
         fail(ui, -EINVAL);
@@ -364,17 +378,20 @@ static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_
         ui->nodes = nodes;
         ui->node_capacity = grown;
     }
-    int32_t parent = ui->open[ui->open_depth];
+    if (parent == KUI_NONE)
+        parent = ui->open[ui->open_depth];
     struct kui_node *up = &ui->nodes[parent];
     int32_t index = (int32_t)ui->node_count++;
     struct kui_node *n = &ui->nodes[index];
     memset(n, 0, sizeof *n);
     n->kind = (uint8_t)kind;
-    n->depth = (uint8_t)(ui->open_depth + 1);
+    n->depth = (uint8_t)(up->depth + 1);
     n->parent = parent;
     n->first = n->last = n->next = KUI_NONE;
+    n->owner = KUI_NONE;
+    n->ring = index;
     take_props(n, p);
-    uint64_t key = n->p.key;
+    uint64_t key = part_key != 0 ? part_key : n->p.key;
     if (key == 0)                       /* by kind and place among siblings */
         key = mix(POSITIONAL_TAG ^ ((uint64_t)kind << 32 | up->children));
     n->id = kui_child_id(up->id, key);
@@ -390,7 +407,14 @@ static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_
         if (p->painter != NULL && kind == KUI_CUSTOM)
             n->painter = *p->painter;
     }
+    if (part_key == 0)
+        kui__take_style(ui, index, p);  /* a part's style is its template's */
     return index;
+}
+
+static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
+{
+    return add_node_at(ui, kind, p, KUI_NONE, 0);
 }
 
 void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
@@ -443,9 +467,65 @@ void kui_text_n(kui_ui *ui, const struct kui_props *p, const char *text, size_t 
     leaf(ui, KUI_TEXT, p, text, length);
 }
 
+/* Add the parts of control c's template under it (the parts' ids are the
+ * control's mixed with their place in the template, so they stay the
+ * same frame after frame). */
+static void expand(struct kui_ui *ui, int32_t c)
+{
+    if (ui->nodes[c].p.template_id != 0 && ui->nodes[c].p.template_id > ui->template_count)
+        fail(ui, -ENOENT);              /* drawn with the built-in one */
+    const struct kui_template *t = kui__template_of(ui, c);
+    if (t == NULL)
+        return;
+    int32_t under[KUI_TEMPLATE_PARTS + 1];
+    under[0] = c;
+    for (uint32_t k = 0; k < t->part_count; k++) {
+        const struct kui_part *part = &t->parts[k];
+        int32_t i = add_node_at(ui, (enum kui_kind)part->kind, &part->props, under[part->depth],
+                                kui_key_n("kui-part", k));
+        if (i == KUI_NONE)
+            return;                     /* a limit: the frame says so */
+        struct kui_node *n = &ui->nodes[i];
+        n->owner = c;
+        n->part = part;
+        if (part->kind == KUI_TEXT && part->source == KUI_SRC_LABEL) {
+            n->text = ui->nodes[c].text;
+            n->text_len = ui->nodes[c].text_len;
+        }
+        if (part->flags & KUI_PART_RING)
+            ui->nodes[c].ring = i;
+        under[part->depth + 1] = i;
+    }
+}
+
+void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
+                   const char *label, size_t length)
+{
+    if (!kui__is_control((uint8_t)kind)) {
+        fail(ui, -EINVAL);
+        return;
+    }
+    int32_t index = add_node(ui, kind, p);
+    if (index == KUI_NONE)
+        return;
+    struct kui_node *n = &ui->nodes[index];
+    keep_text(ui, label, length, &n->text, &n->text_len);
+    expand(ui, index);
+}
+
 void kui_button_n(kui_ui *ui, const struct kui_props *p, const char *label, size_t length)
 {
-    leaf(ui, KUI_BUTTON, p, label, length);
+    kui_control_n(ui, KUI_BUTTON, p, label, length);
+}
+
+void kui_box_p(kui_ui *ui, const struct kui_props *p)
+{
+    leaf(ui, KUI_BOX, p, NULL, 0);
+}
+
+void kui_mark_p(kui_ui *ui, const struct kui_props *p)
+{
+    leaf(ui, KUI_MARK, p, NULL, 0);
 }
 
 void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text)
@@ -455,7 +535,7 @@ void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text)
 
 void kui_button_z(kui_ui *ui, const struct kui_props *p, const char *label)
 {
-    leaf(ui, KUI_BUTTON, p, label, label != NULL ? strlen(label) : 0);
+    kui_control_n(ui, KUI_BUTTON, p, label, label != NULL ? strlen(label) : 0);
 }
 
 void kui_custom_p(kui_ui *ui, const struct kui_props *p)
@@ -656,6 +736,10 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
         m.x = x;
         m.y = y;
     }
+    if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH)
+        m.value = !n->p.checked;        /* what it is to become */
+    else if (n->kind == KUI_RADIO)
+        m.value = 1;
     return post(ui, &m);
 }
 

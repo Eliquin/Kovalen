@@ -110,6 +110,13 @@ enum kui_kind {
     KUI_TEXT,           /* a line (or with KUI_WRAP, a paragraph) of text     */
     KUI_BUTTON,         /* a push button (look_button's look)                 */
     KUI_CUSTOM,         /* drawn by the program (struct kui_painter)          */
+    /* TK2: parts that templates are made of (they can be used anywhere) */
+    KUI_BOX,            /* a decorated box with no children (a knob, a swatch) */
+    KUI_MARK,           /* a small drawn sign: .mark (check, dot, chevron ...) */
+    /* TK2: controls - behaviour in the toolkit, look from a template */
+    KUI_CHECKBOX,       /* .checked; pressing sends .msg with value !checked  */
+    KUI_SWITCH,         /* the same, drawn as a switch                        */
+    KUI_RADIO,          /* .checked; pressing sends .msg with value 1         */
     KUI_KIND_COUNT
 };
 
@@ -126,6 +133,8 @@ enum kui_size_mode {
     KUI_SIZE_FIT = 0,   /* as big as the content (the default)                */
     KUI_SIZE_FIXED,     /* exactly .value points                              */
     KUI_SIZE_GROW,      /* a share of the space left, weight .value (0 = 1)   */
+    KUI_SIZE_TOKEN,     /* the theme's size token .value (KUI_S_...); like FIT,
+                           it gives way when its parent has less room        */
 };
 struct kui_length {
     uint8_t  mode;
@@ -135,6 +144,7 @@ struct kui_length {
 #define KUI_FIXED(pt)  ((struct kui_length){ .mode = KUI_SIZE_FIXED, .value = (uint16_t)(pt) })
 #define KUI_GROW       ((struct kui_length){ .mode = KUI_SIZE_GROW, .value = 1 })
 #define KUI_GROW_BY(w) ((struct kui_length){ .mode = KUI_SIZE_GROW, .value = (uint16_t)(w) })
+#define KUI_SIZED(t)   ((struct kui_length){ .mode = KUI_SIZE_TOKEN, .value = (uint16_t)(t) })
 
 /* Padding inside an element, in points. */
 struct kui_edges {
@@ -146,6 +156,8 @@ struct kui_edges {
 /* Where children sit when there is room left (.align_x, .align_y). */
 enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
+/* A control's built-in variant (.variant): which built-in template it
+ * gets. Buttons: */
 enum kui_button_style {
     KUI_BUTTON_NORMAL = 0,
     KUI_BUTTON_PRIMARY,                 /* the accent: the window's main action */
@@ -159,6 +171,65 @@ enum kui_button_style {
 #define KUI_CLIP       (1u << 2)        /* a container: cut children at its edge */
 #define KUI_FOCUSABLE  (1u << 3)        /* a custom element takes the keyboard */
 #define KUI_FLAG_MASK  0xFu
+
+/* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
+enum kui_mark {
+    KUI_MARK_NONE = 0,
+    KUI_MARK_CHECK,                     /* a check mark                       */
+    KUI_MARK_DOT,                       /* a filled circle, as big as fits    */
+    KUI_MARK_CHEVRON_DOWN,
+    KUI_MARK_CHEVRON_RIGHT,
+    KUI_MARK_CROSS,                     /* an x (close)                       */
+    KUI_MARK_COUNT
+};
+
+/* ------------------------------------------------- styles and states -- */
+
+/* The states a control is in. A style's setters and a template's parts
+ * say which states they apply in; the toolkit works out the state. */
+#define KUI_ST_HOT       (1u << 0)      /* the pointer is over it             */
+#define KUI_ST_PRESSED   (1u << 1)      /* held down, with the pointer on it  */
+#define KUI_ST_FOCUSED   (1u << 2)      /* it has the keyboard                */
+#define KUI_ST_DISABLED  (1u << 3)
+#define KUI_ST_CHECKED   (1u << 4)      /* a check box, switch or radio: on   */
+
+/* What a setter sets. Only how things look, never where they are: a state
+ * change redraws, it never moves anything. */
+enum kui_prop {
+    KUI_PR_BACKGROUND = 1,              /* a face (containers, boxes, custom) */
+    KUI_PR_BORDER,                      /* a 1-pixel edge                     */
+    KUI_PR_COLOR,                       /* text and marks                     */
+    KUI_PR_RADIUS,                      /* corners                            */
+    KUI_PR_FONT,                        /* text                               */
+    KUI_PR_VISIBLE,                     /* drawn or not (its room stays)      */
+    KUI_PROP_COUNT
+};
+#define KUI_PROP_BIT(p) (1u << (p))
+
+/* A setter's value. */
+enum kui_value_kind {
+    KUI_V_TOKEN = 1,                    /* a colour token (KUI_C_...)          */
+    KUI_V_TOKEN_ALPHA,                  /* a colour token with its opacity
+                                           replaced: value = token | alpha << 16 */
+    KUI_V_ARGB,                         /* a fixed colour, 0xAARRGGBB; 0 clears */
+    KUI_V_POINTS,                       /* a size in points                   */
+    KUI_V_SIZE,                         /* a size token (KUI_S_...)           */
+    KUI_V_FONT,                         /* a font token (KUI_F_...)           */
+    KUI_V_BOOL,                         /* 0 or 1                             */
+};
+
+/* "In these states, this property is this value." Applies when the state
+ * has every bit of `when` and none of `unless`; later setters win. */
+struct kui_setter {
+    uint16_t when, unless;              /* KUI_ST_...                         */
+    uint8_t  prop;                      /* enum kui_prop                      */
+    uint8_t  kind;                      /* enum kui_value_kind                */
+    uint32_t value;
+};
+#define KUI_SET(w, u, p, k, v) { .when = (w), .unless = (u), .prop = (p), .kind = (k), .value = (v) }
+#define KUI_SET_TOKEN(w, p, t)  KUI_SET((w), 0, (p), KUI_V_TOKEN, (t))
+#define KUI_SET_ARGB(w, p, c)   KUI_SET((w), 0, (p), KUI_V_ARGB, (c))
+
 
 /* A custom element's drawing: called with a surface clipped to the
  * element, its rectangle in that surface, and the theme. `version` is the
@@ -184,7 +255,8 @@ struct kui_props {
     uint16_t          gap;              /* points between children            */
     uint8_t           align_x, align_y; /* enum kui_align                     */
     uint8_t           columns;          /* KUI_GRID: 0 or 1 is one column     */
-    uint8_t           style;            /* KUI_BUTTON: enum kui_button_style  */
+    uint8_t           variant;          /* a control's built-in look: KUI_BUTTON
+                                           enum kui_button_style              */
     struct kui_color  background;       /* a container's or custom's face     */
     struct kui_color  border;           /* a 1-pixel edge                     */
     struct kui_color  color;            /* text colour (default: text token)  */
@@ -195,8 +267,63 @@ struct kui_props {
     const char       *name;             /* meaning tree name, when the text
                                            isn't one (an icon button)          */
     const struct kui_painter *painter;  /* KUI_CUSTOM                         */
+    /* TK2 */
+    bool              checked;          /* KUI_CHECKBOX, KUI_SWITCH, KUI_RADIO */
+    uint8_t           mark;             /* KUI_MARK: enum kui_mark            */
+    const struct kui_setter *setters;   /* this element's own style, by state */
+    uint32_t          setter_count;
+    const char       *classes;          /* style classes, space-separated,
+                                           later ones win (kui_class_add)     */
+    uint32_t          template_id;      /* a control: kui_template_add's id;
+                                           0: the built-in one                */
 };
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
+
+/* ---------------------------------------------------------- templates -- */
+
+/* What a template part's text shows. */
+enum kui_text_source {
+    KUI_SRC_NONE = 0,                   /* its own .text (none: empty)        */
+    KUI_SRC_LABEL,                      /* the control's label                */
+};
+
+/* Part flags. */
+#define KUI_PART_RING  (1u << 0)        /* the focus ring goes round this part
+                                           (none flagged: round the control)  */
+
+/* One part of a template: an element (ROW, COLUMN, STACK, GRID, TEXT, BOX,
+ * MARK) with its properties, in the tree's order; `depth` 0 is the root
+ * (exactly one), a child is one deeper than its parent. */
+struct kui_part {
+    uint8_t  kind;                      /* enum kui_kind                      */
+    uint8_t  depth;
+    uint8_t  source;                    /* KUI_TEXT: enum kui_text_source     */
+    uint8_t  flags;                     /* KUI_PART_...                       */
+    uint32_t bind;                      /* KUI_PROP_BIT(...): properties the
+                                           control's own style sets here      */
+    struct kui_props props;             /* layout and the look in no state;
+                                           key, msg, name, painter, template
+                                           and classes are not used           */
+    const struct kui_setter *setters;   /* the look by state                  */
+    uint32_t setter_count;
+};
+
+/* A template: the tree a control shows. The control keeps its behaviour
+ * (pointer, keys, messages, meaning tree, the focus ring); only the
+ * tree changes (TOOLKIT.md section 6b). */
+struct kui_template {
+    uint32_t size;                      /* sizeof(struct kui_template)        */
+    const char *name;                   /* for messages and the designer      */
+    const struct kui_part *parts;
+    uint32_t part_count;                /* 1 to KUI_TEMPLATE_PARTS            */
+};
+#define KUI_TEMPLATE_PARTS    64
+#define KUI_TEMPLATE_SETTERS  32        /* per part                           */
+#define KUI_MAX_TEMPLATES     256
+#define KUI_MAX_CLASSES       256
+#define KUI_CLASS_SETTERS     64
+#define KUI_ELEMENT_CLASSES   4         /* classes one element can list        */
+#define KUI_CLASS_NAME        32        /* bytes, with the NUL                 */
 
 /* A key from a name, and from a name and a number (rows of a list). */
 uint64_t kui_key(const char *name);
@@ -211,10 +338,15 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height);
 void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p);
 void kui_close(kui_ui *ui);
 /* A leaf: text (UTF-8, `length` bytes, copied), a button with a label, a
- * custom element. */
+ * custom element. A control (button, check box, switch, radio) is drawn
+ * by its template: the toolkit adds the template's parts under it. */
 void kui_text_n(kui_ui *ui, const struct kui_props *p, const char *text, size_t length);
 void kui_button_n(kui_ui *ui, const struct kui_props *p, const char *label, size_t length);
 void kui_custom_p(kui_ui *ui, const struct kui_props *p);
+void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
+                   const char *label, size_t length);
+void kui_box_p(kui_ui *ui, const struct kui_props *p);
+void kui_mark_p(kui_ui *ui, const struct kui_props *p);
 /* printf-style text (a C convenience over kui_text_n). */
 void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
@@ -222,7 +354,9 @@ void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
  * 0, or the first problem in the description: -E2BIG (too many elements
  * or too deep), -ENOSPC (text space), -EEXIST (an id twice), -EINVAL (a
  * close without an open, a leaf where a container was expected, a frame
- * not begun, an open left unclosed). The frame is usable either way. */
+ * not begun, an open left unclosed), -ENOENT (an unknown style class or
+ * template id: the element is drawn without it). The frame is usable
+ * either way. */
 int  kui_end(kui_ui *ui);
 
 /* The C conveniences: a block per container, props as designated fields.
@@ -244,9 +378,40 @@ int  kui_end(kui_ui *ui);
 #define kui_text(ui, text, ...)    kui_text_z((ui), KUI_P(__VA_ARGS__), (text))
 #define kui_button(ui, label, ...) kui_button_z((ui), KUI_P(__VA_ARGS__), (label))
 #define kui_custom(ui, ...)        kui_custom_p((ui), KUI_P(__VA_ARGS__))
+#define kui_box(ui, ...)           kui_box_p((ui), KUI_P(__VA_ARGS__))
+#define kui_mark(ui, ...)          kui_mark_p((ui), KUI_P(__VA_ARGS__))
+#define kui_checkbox(ui, label, ...) \
+    kui_control_n((ui), KUI_CHECKBOX, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_switch(ui, label, ...) \
+    kui_control_n((ui), KUI_SWITCH, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_radio(ui, label, ...) \
+    kui_control_n((ui), KUI_RADIO, KUI_P(__VA_ARGS__), (label), kui__len(label))
+static inline size_t kui__len(const char *s)
+{
+    size_t n = 0;
+    while (s != NULL && s[n] != '\0')
+        n++;
+    return n;
+}
 /* The same with NUL-terminated text (NULL is ""). */
 void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text);
 void kui_button_z(kui_ui *ui, const struct kui_props *p, const char *label);
+
+/* Style classes (TOOLKIT.md 6b): a named list of setters, defined once
+ * and listed by elements (.classes = "big danger"). The setters are
+ * copied. 0; -EINVAL (bad name: 1-31 bytes of letters, digits, '-' and
+ * '_'; too many setters; a setter out of range); -EEXIST (the name is
+ * taken); -E2BIG (KUI_MAX_CLASSES); -ENOMEM. */
+int kui_class_add(kui_ui *ui, const char *name, const struct kui_setter *setters,
+                  uint32_t count);
+/* A template of the program's own, checked and copied (kui.h's limits;
+ * parts of kinds ROW, COLUMN, STACK, GRID, TEXT, BOX, MARK only). Its id
+ * goes in .template_id. 0; -EINVAL with the first problem; -E2BIG
+ * (KUI_MAX_TEMPLATES); -ENOMEM. */
+int kui_template_add(kui_ui *ui, const struct kui_template *t, uint32_t *id);
+/* The built-in template of a control kind and variant (for a designer to
+ * show, or to start a new one from); NULL if the kind has none. */
+const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant);
 
 /* ---------------------------------------------------- drawing a frame -- */
 
@@ -310,6 +475,8 @@ struct kui_msg {
     kui_id   element;                   /* its id                             */
     uint32_t source;                    /* enum kui_source                    */
     uint32_t agent;                     /* KUI_SOURCE_AGENT: the agent's id   */
+    int64_t  value;                     /* check box, switch: the new state
+                                           (1 on, 0 off); radio: 1            */
     int32_t  x, y;                      /* custom elements: pointer, in the
                                            element; else 0                    */
 };
@@ -325,6 +492,7 @@ uint64_t kui_messages_lost(const kui_ui *ui);
 enum kui_action {
     KUI_ACT_PRESS = 1,                  /* a button or focusable custom       */
     KUI_ACT_FOCUS,                      /* give it the keyboard               */
+    /* (a check box, switch or radio's press is its toggle) */
 };
 /* Do `action` to the element `id` of the last frame, as `source` (and
  * `agent`). 0; -ENOENT no such element; -EPERM disabled; -ENOSYS the

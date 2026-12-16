@@ -83,7 +83,10 @@
     X(BUTTON_PRESSED,      "button-pressed",      0x30FFFFFFu)      \
     X(BUTTON_DANGER,       "button-danger",       0xFFC83C3Cu)      \
     X(BUTTON_DANGER_HOVER, "button-danger-hover", 0xFFD84848u)      \
-    X(BUTTON_DANGER_PRESSED,"button-danger-pressed",0xFFA83030u)
+    X(BUTTON_DANGER_PRESSED,"button-danger-pressed",0xFFA83030u)      \
+    X(SWITCH_OFF,          "switch-off",          0x80787878u)      \
+    X(SWITCH_KNOB,         "switch-knob",         0xFFFFFFFFu)      \
+    X(SWITCH_KNOB_OFF,     "switch-knob-off",     0xFFA0A0A0u)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

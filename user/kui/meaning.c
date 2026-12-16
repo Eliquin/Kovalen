@@ -14,10 +14,12 @@
  * order, each left out when empty: the role; id= (16 hex digits); name=
  * (quoted: \" \\ and bytes below 0x20 or 0x7F as \xNN; at most 200
  * bytes, then "..." after the quote); state= (disabled, focused, hot,
- * pressed, comma-separated); actions= (press, focus); scroll=Y/MAX
- * (pixels); at=X,Y,W,H (pixels). Roles: group (row, column, stack,
- * grid), scroll, text, button, custom. Version 1 only ever gains fields
- * at the end of a line; a reader skips names it doesn't know.
+ * pressed, checked, comma-separated); actions= (press, focus);
+ * scroll=Y/MAX (pixels); at=X,Y,W,H (pixels). Roles: group (row, column,
+ * stack, grid), scroll, text, button, checkbox, switch, radio, custom,
+ * decoration (a box or mark). A control's template parts are its look,
+ * not its meaning: they are not listed. Version 1 only ever gains roles,
+ * and fields at the end of a line; a reader skips what it doesn't know.
  */
 #include "kui/internal.h"
 
@@ -88,6 +90,11 @@ static const char *role(uint8_t kind)
     case KUI_TEXT:   return "text";
     case KUI_BUTTON: return "button";
     case KUI_CUSTOM: return "custom";
+    case KUI_CHECKBOX: return "checkbox";
+    case KUI_SWITCH: return "switch";
+    case KUI_RADIO:  return "radio";
+    case KUI_BOX:
+    case KUI_MARK:   return "decoration";
     default:         return "group";
     }
 }
@@ -103,11 +110,15 @@ static void item(struct out *o, bool *first, const char *field, const char *word
 size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
 {
     struct out o = { buffer, size > 0 ? size - 1 : 0, 0 };
-    uint32_t count = ui->ended ? ui->node_count : 0;
+    uint32_t total = ui->ended ? ui->node_count : 0, count = 0;
+    for (uint32_t i = 0; i < total; i++)
+        count += ui->nodes[i].part == NULL;
     addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u\n", (unsigned)count,
          (int)ui->width, (int)ui->height, (unsigned)ui->scale);
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < total; i++) {
         const struct kui_node *n = &ui->nodes[i];
+        if (n->part != NULL)
+            continue;
         for (uint32_t d = 0; d < n->depth; d++)
             adds(&o, "  ");
         addf(&o, "%s id=%016llx", role(n->kind), (unsigned long long)n->id);
@@ -126,6 +137,9 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             item(&o, &first, " state=", "hot");
         if (n->id == ui->pressed)
             item(&o, &first, " state=", "pressed");
+        if ((n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_RADIO) &&
+            n->p.checked)
+            item(&o, &first, " state=", "checked");
         first = true;
         if (kui__interactive(n) && n->p.msg != 0)
             item(&o, &first, " actions=", "press");

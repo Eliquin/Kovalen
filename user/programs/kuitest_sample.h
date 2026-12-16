@@ -44,8 +44,8 @@ static void sample_view(kui_ui *ui, struct sample *s)
                 .pad = KUI_EDGES_XY(12, 9), .gap = 4, .align_y = KUI_CENTER,
                 .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
             kui_text(ui, "Sample", .font = KUI_FONT(KUI_F_SUBTITLE), .width = KUI_GROW);
-            kui_button(ui, "Add", KUI_KEY("add"), .style = KUI_BUTTON_FLAT, .msg = SAMPLE_ADD);
-            kui_button(ui, "Reset", KUI_KEY("reset"), .style = KUI_BUTTON_FLAT,
+            kui_button(ui, "Add", KUI_KEY("add"), .variant = KUI_BUTTON_FLAT, .msg = SAMPLE_ADD);
+            kui_button(ui, "Reset", KUI_KEY("reset"), .variant = KUI_BUTTON_FLAT,
                        .msg = SAMPLE_RESET, .flags = s->count == 0 ? KUI_DISABLED : 0);
         }
         kui_custom(ui, .width = KUI_GROW, .height = KUI_FIXED(1),
@@ -69,12 +69,12 @@ static void sample_view(kui_ui *ui, struct sample *s)
                              : "A paragraph that wraps at the card's width.",
                              KUI_KEY("para"), .width = KUI_GROW, .flags = KUI_WRAP);
                     kui_row(ui, KUI_KEY("buttons"), .gap = 8) {
-                        kui_button(ui, "Save", KUI_KEY("save"), .style = KUI_BUTTON_PRIMARY,
+                        kui_button(ui, "Save", KUI_KEY("save"), .variant = KUI_BUTTON_PRIMARY,
                                    .msg = SAMPLE_SAVE);
                         kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = SAMPLE_RESET);
-                        kui_button(ui, "Delete", KUI_KEY("delete"), .style = KUI_BUTTON_DANGER,
+                        kui_button(ui, "Delete", KUI_KEY("delete"), .variant = KUI_BUTTON_DANGER,
                                    .msg = SAMPLE_DELETE);
-                        kui_button(ui, "Off", KUI_KEY("off"), .style = KUI_BUTTON_PRIMARY,
+                        kui_button(ui, "Off", KUI_KEY("off"), .variant = KUI_BUTTON_PRIMARY,
                                    .flags = KUI_DISABLED, .msg = SAMPLE_SAVE);
                     }
                 }
@@ -117,8 +117,8 @@ struct sample_golden {
 static const struct sample_golden sample_goldens[] = {
     { "kui-sample-dark-100",  false, 100, 0xfd7b47c55b5d89e7ull },
     { "kui-sample-light-100", true,  100, 0xca6a7bf55257942cull },
-    { "kui-sample-dark-150",  false, 150, 0xb95037234fb98465ull },
-    { "kui-sample-light-150", true,  150, 0xfa5f017bbf98990eull },
+    { "kui-sample-dark-150",  false, 150, 0xe9fac8359137e1fbull },
+    { "kui-sample-light-150", true,  150, 0xbb6aaabb16812debull },
 };
 #define SAMPLE_GOLDENS (sizeof sample_goldens / sizeof sample_goldens[0])
 
@@ -155,6 +155,138 @@ static int sample_golden_scene(kui_ui *ui, struct sample *state, const struct ku
         return -ENOENT;
     struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
                               .x = d.x + 3, .y = d.y + 3 };
+    kui_event(ui, &move);
+    return 0;
+}
+
+/* ----------------------------------------------- controls and styles -- */
+
+/* TK2a's scene: check boxes, radios and switches in every state, and a
+ * program restyling buttons three ways (TOOLKIT.md 6b): a style class
+ * ("pill"), its own setters (a colour by state), and a template of its own
+ * ("round": a circle with a mark, made of parts like the built-in ones). */
+enum { SAMPLE_TOGGLE = 20, SAMPLE_PICK, SAMPLE_WIFI, SAMPLE_PILL, SAMPLE_ROUND };
+
+static const struct kui_setter sample_pill[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 15),
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_RESOURCE_NETWORK),
+    KUI_SET_ARGB(0, KUI_PR_BORDER, 0),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_GOOD),
+    KUI_SET_ARGB(0, KUI_PR_COLOR, 0xFF10301Eu),
+};
+static const struct kui_setter sample_warm[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_WARNING),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_COLOR, KUI_C_DANGER),
+};
+static const struct kui_setter sample_round_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 18),
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_AGENT),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_SUGGESTION),
+};
+static const struct kui_setter sample_round_mark[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+};
+static const struct kui_part sample_round_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = KUI_PROP_BIT(KUI_PR_BACKGROUND),
+      .props = { .size = sizeof(struct kui_props), .width = { KUI_SIZE_FIXED, 36 },
+                 .height = { KUI_SIZE_FIXED, 36 } },
+      .setters = sample_round_face, .setter_count = 3 },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = { .size = sizeof(struct kui_props), .width = { KUI_SIZE_GROW, 1 },
+                 .height = { KUI_SIZE_GROW, 1 }, .mark = KUI_MARK_CHECK },
+      .setters = sample_round_mark, .setter_count = 1 },
+};
+static const struct kui_template sample_round = {
+    .size = sizeof(struct kui_template), .name = "round", .parts = sample_round_parts,
+    .part_count = 2,
+};
+
+/* Register the scene's class and template (once per kui_ui). */
+static int sample_controls_setup(kui_ui *ui, uint32_t *round)
+{
+    int e = kui_class_add(ui, "pill", sample_pill, sizeof sample_pill / sizeof sample_pill[0]);
+    if (e < 0)
+        return e;
+    return kui_template_add(ui, &sample_round, round);
+}
+
+static void sample_controls_view(kui_ui *ui, uint32_t round)
+{
+    kui_column(ui, KUI_KEY("controls"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(16), .gap = 12) {
+        kui_text(ui, "Controls", .font = KUI_FONT(KUI_F_SUBTITLE));
+        kui_row(ui, KUI_KEY("checks"), .gap = 20) {
+            kui_checkbox(ui, "Off", KUI_KEY("c-off"), .msg = SAMPLE_TOGGLE);
+            kui_checkbox(ui, "On", KUI_KEY("c-on"), .checked = true, .msg = SAMPLE_TOGGLE);
+            kui_checkbox(ui, "Disabled", KUI_KEY("c-dis"), .flags = KUI_DISABLED,
+                         .msg = SAMPLE_TOGGLE);
+            kui_checkbox(ui, "On, disabled", KUI_KEY("c-ondis"), .checked = true,
+                         .flags = KUI_DISABLED, .msg = SAMPLE_TOGGLE);
+        }
+        kui_row(ui, KUI_KEY("radios"), .gap = 20) {
+            kui_radio(ui, "Small", KUI_KEY("r-small"), .msg = SAMPLE_PICK);
+            kui_radio(ui, "Large", KUI_KEY("r-large"), .checked = true, .msg = SAMPLE_PICK);
+            kui_radio(ui, "Disabled", KUI_KEY("r-dis"), .flags = KUI_DISABLED, .msg = SAMPLE_PICK);
+        }
+        kui_column(ui, KUI_KEY("switches"), .width = KUI_FIXED(300), .gap = 8) {
+            kui_switch(ui, "Wi-Fi", KUI_KEY("s-wifi"), .width = KUI_GROW, .checked = true,
+                       .msg = SAMPLE_WIFI);
+            kui_switch(ui, "Bluetooth", KUI_KEY("s-bt"), .width = KUI_GROW, .msg = SAMPLE_WIFI);
+            kui_switch(ui, "Airplane mode (disabled)", KUI_KEY("s-dis"), .width = KUI_GROW,
+                       .checked = true, .flags = KUI_DISABLED, .msg = SAMPLE_WIFI);
+        }
+        kui_row(ui, KUI_KEY("styled"), .gap = 12, .align_y = KUI_CENTER) {
+            kui_button(ui, "Pill class", KUI_KEY("pill"), .classes = "pill", .msg = SAMPLE_PILL);
+            kui_button(ui, "Own colours", KUI_KEY("warm"), .setters = sample_warm,
+                       .setter_count = sizeof sample_warm / sizeof sample_warm[0],
+                       .msg = SAMPLE_PILL);
+            kui_button(ui, "", KUI_KEY("round"), .template_id = round, .name = "Agree",
+                       .msg = SAMPLE_ROUND);
+        }
+    }
+}
+
+static const struct sample_golden sample_control_goldens[] = {
+    { "kui-controls-dark-100",  false, 100, 0x84d161194d5bb983ull },
+    { "kui-controls-light-100", true,  100, 0x503e6b1840c38b75ull },
+    { "kui-controls-dark-150",  false, 150, 0xda48eb76dbb48f38ull },
+};
+#define SAMPLE_CONTROL_GOLDENS (sizeof sample_control_goldens / sizeof sample_control_goldens[0])
+
+/* An element of the controls scene, by its row's key and its own. */
+static kui_id sample_control_id(const char *row, const char *key)
+{
+    kui_id id = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("controls"));
+    return kui_child_id(kui_child_id(id, kui_key(row)), kui_key(key));
+}
+
+/* The controls scene as the reference pictures show it: the "On" check
+ * box focused from the keyboard, the pointer over "Bluetooth". */
+static int sample_controls_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                                 int32_t *w, int32_t *h)
+{
+    uint32_t round = 0;
+    int e = sample_controls_setup(ui, &round);
+    if (e < 0)
+        return e;
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 520 * (int32_t)scale / 100;
+    *h = 300 * (int32_t)scale / 100;
+    kui_begin(ui, *w, *h);
+    sample_controls_view(ui, round);
+    e = kui_end(ui);
+    if (e != 0)
+        return e;
+    e = kui_act(ui, sample_control_id("checks", "c-on"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    if (e != 0)
+        return e;
+    struct gfx_rect b;
+    if (!kui_rect_of(ui, sample_control_id("switches", "s-bt"), &b))
+        return -ENOENT;
+    struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                              .x = b.x + 5, .y = b.y + 5 };
     kui_event(ui, &move);
     return 0;
 }

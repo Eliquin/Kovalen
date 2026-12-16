@@ -48,6 +48,30 @@ static void paint_box(void *user, struct gfx_surface *s, struct gfx_rect r,
 
 static const struct kui_painter painter = { paint_box, NULL, 1 };
 
+/* Styles for the controls: three good setters and a bad one. */
+static const struct kui_setter fuzz_setters[] = {
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_GOOD),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 6),
+    KUI_SET(0, 0, KUI_PR_FONT, KUI_V_FONT, KUI_FONT_COUNT),
+};
+static const struct kui_setter fuzz_face[] = {
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_DANGER),
+};
+static const struct kui_part fuzz_parts[] = {
+    { .kind = KUI_ROW, .depth = 0, .flags = KUI_PART_RING, .bind = KUI_PROP_BIT(KUI_PR_BACKGROUND),
+      .props = { .size = sizeof(struct kui_props), .pad = { 3, 3, 3, 3 } },
+      .setters = fuzz_face, .setter_count = 1 },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = { .size = sizeof(struct kui_props), .width = { KUI_SIZE_FIXED, 12 },
+                 .height = { KUI_SIZE_FIXED, 12 }, .mark = KUI_MARK_CROSS } },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+      .props = { .size = sizeof(struct kui_props) } },
+};
+static const struct kui_template fuzz_template = {
+    .size = sizeof(struct kui_template), .name = "fz", .parts = fuzz_parts, .part_count = 3,
+};
+
 static struct kui_props props(struct reader *r)
 {
     struct kui_props p = { .size = sizeof p };
@@ -76,7 +100,7 @@ static struct kui_props props(struct reader *r)
         p.columns = byte(r);
     }
     if (has & 16) {
-        p.style = byte(r) % 5;
+        p.variant = byte(r) % 5;
         p.font = byte(r) % 9;
         p.text_align = byte(r) % 4;
         p.radius = byte(r);
@@ -131,6 +155,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     kui_ui *ui = NULL;
     if (kui_create(&config, &ui) != 0)
         abort();
+    uint32_t template_id = 0;
+    if (kui_class_add(ui, "fz", fuzz_setters, 3) != 0 ||
+        kui_template_add(ui, &fuzz_template, &template_id) != 0 || template_id != 1)
+        abort();
     static uint32_t inc_pixels[W * H];
     struct gfx_surface inc;
     memset(inc_pixels, 0, sizeof inc_pixels);
@@ -169,8 +197,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 4: {
             struct kui_props p = props(&r);
+            uint8_t what = byte(&r);
             p.painter = &painter;
-            kui_custom_p(ui, &p);
+            p.checked = what & 0x10;
+            p.mark = byte(&r) % 7;              /* one out of range */
+            if (what & 0x20)
+                p.classes = (what & 0x40) ? "fz nope" : "fz";
+            if (what & 0x80)
+                p.template_id = byte(&r) % 3;   /* 2: unknown */
+            if (what & 0x08) {
+                p.setters = fuzz_setters;
+                p.setter_count = byte(&r) % 5;  /* the last one is bad */
+            }
+            switch (what % 6) {
+            case 0: kui_custom_p(ui, &p); break;
+            case 1: kui_box_p(ui, &p); break;
+            case 2: kui_mark_p(ui, &p); break;
+            case 3: kui_control_n(ui, KUI_CHECKBOX, &p, "Check", 5); break;
+            case 4: kui_control_n(ui, KUI_SWITCH, &p, "Switch", 6); break;
+            default: kui_control_n(ui, KUI_RADIO, &p, "Radio", 5); break;
+            }
             break;
         }
         case 5: {                       /* end the frame */
@@ -178,7 +224,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 kui_begin(ui, W, H);
             building = false;
             int e = kui_end(ui);
-            if (e != 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL)
+            if (e != 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL &&
+                e != -ENOENT)
                 abort();
             check_paint(ui, &inc);
             check_meaning(ui);

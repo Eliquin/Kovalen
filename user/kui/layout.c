@@ -62,6 +62,15 @@ static uint32_t grid_columns(const struct kui_node *n)
     return n->p.columns > 1 ? n->p.columns : 1;
 }
 
+/* A fixed length: points, or the theme's size token (take_props and the
+ * template check keep the token in range). */
+static int32_t fixed(const struct kui_ui *ui, struct kui_length len)
+{
+    if (len.mode == KUI_SIZE_TOKEN)
+        return kui__px(ui, ui->theme.size[len.value < KUI_SIZE_COUNT ? len.value : 0]);
+    return kui__px(ui, len.value);
+}
+
 /* The widest line of text ('\n' starts a line). */
 static int32_t text_width(const struct gfx_font *f, const char *text, size_t length)
 {
@@ -86,10 +95,9 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_TEXT:
         w = text_width(kui__font(ui, n), kui__text(ui, n), n->text_len);
         break;
-    case KUI_BUTTON:
-        w = text_width(kui__font(ui, n), kui__text(ui, n), n->text_len) + kui__px(ui, 32);
-        break;
     case KUI_CUSTOM:
+    case KUI_BOX:
+    case KUI_MARK:
         break;
     case KUI_ROW:
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
@@ -112,10 +120,10 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
                 w = ui->nodes[c].nat_w;
         break;
     }
-    if (n->kind != KUI_BUTTON && n->kind != KUI_CUSTOM)   /* text has padding too */
+    if (n->kind != KUI_CUSTOM && n->kind != KUI_MARK)     /* text has padding too */
         w += pad_x(ui, n);
-    if (n->p.width.mode == KUI_SIZE_FIXED)
-        w = kui__px(ui, n->p.width.value);
+    if (n->p.width.mode == KUI_SIZE_FIXED || n->p.width.mode == KUI_SIZE_TOKEN)
+        w = fixed(ui, n->p.width);
     return limit(ui, w, n->p.min_width, n->p.max_width);
 }
 
@@ -131,10 +139,9 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
             : f->line_height;
         break;
     }
-    case KUI_BUTTON:
-        h = kui__px(ui, ui->theme.size[KUI_S_BUTTON_HEIGHT]);
-        break;
     case KUI_CUSTOM:
+    case KUI_BOX:
+    case KUI_MARK:
         break;
     case KUI_COLUMN:
     case KUI_SCROLL:
@@ -164,10 +171,10 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
                 h = ui->nodes[c].nat_h;
         break;
     }
-    if (n->kind != KUI_BUTTON && n->kind != KUI_CUSTOM)
+    if (n->kind != KUI_CUSTOM && n->kind != KUI_MARK)
         h += pad_y(ui, n);
-    if (n->p.height.mode == KUI_SIZE_FIXED)
-        h = kui__px(ui, n->p.height.value);
+    if (n->p.height.mode == KUI_SIZE_FIXED || n->p.height.mode == KUI_SIZE_TOKEN)
+        h = fixed(ui, n->p.height);
     return limit(ui, h, n->p.min_height, n->p.max_height);
 }
 
@@ -256,7 +263,7 @@ static int32_t cross(const struct kui_ui *ui, const struct kui_node *k, int32_t 
         return horizontal ? limit(ui, room, k->p.min_width, k->p.max_width)
                           : limit(ui, room, k->p.min_height, k->p.max_height);
     if (len->mode == KUI_SIZE_FIXED)
-        return natural;
+        return natural;                 /* a token size shrinks like FIT */
     if (natural <= room)
         return natural;
     return horizontal ? limit(ui, room, k->p.min_width, k->p.max_width)

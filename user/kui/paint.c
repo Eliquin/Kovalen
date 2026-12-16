@@ -2,11 +2,13 @@
  * paint.c - drawing a frame's elements from the theme's tokens, and the
  * hash of how each one looks (for the diff in core.c).
  *
- * The shapes are look.c's (docs/DEFAULT_LOOK.md decided them: look_button
- * for buttons, look_focus_ring for the ring, the thin overlay scroll bar),
- * with every colour and size taken from the theme instead of look.h's
- * constants, so the same code draws the dark and the light theme. Sizes
- * are points scaled with kui__px.
+ * What each element looks like in its state comes from style.c
+ * (kui__visual); controls are trees of parts from their templates
+ * (templates.c), so this file draws only a few kinds of thing: a face
+ * (fill, edge, corners), text, a mark, a program's custom drawing, the
+ * thin overlay scroll bar and the focus ring (look_focus_ring's shape).
+ * The ring is the toolkit's, not a template's: an app can't hide it
+ * (TOOLKIT.md 6b). Sizes are points scaled with kui__px.
  *
  * Painting an area: the area is cleared to the window colour, then every
  * element that shows in it is drawn in the tree's order (a parent before
@@ -17,11 +19,15 @@
 #include "kui/internal.h"
 #include "gfx/font.h"
 
+
 /* ------------------------------------------------------------ tokens -- */
 
 const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node *n)
 {
-    enum kui_font_token t = n->p.font != 0 ? (enum kui_font_token)(n->p.font - 1) : KUI_F_BODY;
+    struct kui_visual v;
+    kui__visual(ui, (int32_t)(n - ui->nodes), &v);
+    enum kui_font_token t = v.font != 0 && v.font <= KUI_FONT_COUNT
+                          ? (enum kui_font_token)(v.font - 1) : KUI_F_BODY;
     const struct kui_font_spec *spec = &ui->theme.font[t];
     enum gfx_font_style style = spec->style == KUI_FONT_SANS_BOLD ? GFX_FONT_SANS_BOLD
                               : spec->style == KUI_FONT_MONO ? GFX_FONT_MONO : GFX_FONT_SANS;
@@ -37,32 +43,16 @@ uint32_t kui__color(const struct kui_ui *ui, struct kui_color c, uint32_t fallba
     return fallback;
 }
 
-static uint32_t token(const struct kui_ui *ui, enum kui_color_token t)
-{
-    return ui->theme.color[t];
-}
-
 static int32_t size(const struct kui_ui *ui, enum kui_size_token t)
 {
     return kui__px(ui, ui->theme.size[t]);
 }
 
-/* ------------------------------------------------------------- state -- */
-
-#define STATE_HOT     (1u << 0)
-#define STATE_DOWN    (1u << 1)
-#define STATE_RING    (1u << 2)
-
-static uint32_t state_of(const struct kui_ui *ui, const struct kui_node *n)
+/* True if the focus ring is drawn round control i now. */
+static bool ring_on(const struct kui_ui *ui, int32_t i)
 {
-    uint32_t state = 0;
-    if (n->id == ui->hot)
-        state |= STATE_HOT;
-    if (n->id == ui->pressed && n->id == ui->hot)
-        state |= STATE_DOWN;
-    if (n->id == ui->focus && ui->focus_visible && ui->window_active)
-        state |= STATE_RING;
-    return state;
+    const struct kui_node *n = &ui->nodes[i];
+    return n->id == ui->focus && ui->focus_visible && ui->window_active && kui__focusable(n);
 }
 
 /* ------------------------------------------------------------ the hash -- */
@@ -88,19 +78,26 @@ static void put32(struct hasher *k, uint32_t v)
 uint64_t kui__look(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
+    struct kui_visual v;
+    kui__visual(ui, i, &v);
     struct hasher k = { 0xCBF29CE484222325ull };
     put32(&k, n->kind);
     put32(&k, n->p.flags);
-    put32(&k, n->p.style);
-    put32(&k, n->p.font);
+    put32(&k, n->p.mark);
     put32(&k, n->p.text_align);
-    put32(&k, n->p.radius);
-    put32(&k, kui__color(ui, n->p.background, 0));
-    put32(&k, kui__color(ui, n->p.border, 0));
-    put32(&k, kui__color(ui, n->p.color, 0));
+    put32(&k, v.background);
+    put32(&k, v.border);
+    put32(&k, v.color);
+    put32(&k, (uint32_t)v.radius);
+    put32(&k, v.font);
+    put32(&k, v.visible);
     put32(&k, (uint32_t)n->r.w);
     put32(&k, (uint32_t)n->r.h);
-    put32(&k, state_of(ui, n));
+    put32(&k, ring_on(ui, i));
+    if (ring_on(ui, i)) {                 /* where the ring goes */
+        const struct kui_node *r = &ui->nodes[n->ring];
+        put(&k, &r->r, sizeof r->r);
+    }
     put(&k, kui__text(ui, n), n->text_len);
     if (n->kind == KUI_SCROLL) {
         const struct kui_record *r = &ui->records.slots[n->record];
@@ -118,7 +115,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
 
 /* ------------------------------------------------------------ drawing -- */
 
-/* How far outside its element the focus ring reaches (pixels). */
+/* How far outside its part the focus ring reaches (pixels). */
 static int32_t ring_margin(const struct kui_ui *ui)
 {
     return kui__px(ui, 3) + size(ui, KUI_S_FOCUS_RING) + 1;
@@ -127,19 +124,24 @@ static int32_t ring_margin(const struct kui_ui *ui)
 struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
+    if (n->kind == KUI_TEXT) {
+        /* a line of text may draw its letters' soft edges a little past
+         * its box (text() below), so its area is that much wider */
+        int32_t m = kui__px(ui, 2);
+        struct gfx_rect wide = gfx_rect_make(n->r.x - m, n->r.y, n->r.w + 2 * m, n->r.h);
+        return gfx_rect_intersect(gfx_rect_intersect(wide, n->clip),
+                                  gfx_rect_make(0, 0, ui->width, ui->height));
+    }
     if (!kui__focusable(n))
         return n->vis;
+    /* a control's area includes the ring's margin round its ring part */
     int32_t m = ring_margin(ui);
-    struct gfx_rect r = gfx_rect_intersect(gfx_rect_inset(n->r, m), gfx_rect_inset(n->clip, m));
-    return gfx_rect_intersect(r, gfx_rect_make(0, 0, ui->width, ui->height));
-}
-
-static void focus_ring(const struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect r,
-                       int32_t radius)
-{
-    int32_t out = kui__px(ui, 3);
-    gfx_draw_round_rect(s, gfx_rect_inset(r, out), radius + out, size(ui, KUI_S_FOCUS_RING),
-                        token(ui, KUI_C_FOCUS_RING));
+    const struct kui_node *r = &ui->nodes[n->ring];
+    struct gfx_rect ring = gfx_rect_intersect(gfx_rect_inset(r->r, m), gfx_rect_inset(n->clip, m));
+    struct gfx_rect area = gfx_rect_empty(n->vis) ? ring : gfx_rect_union(n->vis, ring);
+    if (gfx_rect_empty(ring))
+        area = n->vis;
+    return gfx_rect_intersect(area, gfx_rect_make(0, 0, ui->width, ui->height));
 }
 
 static enum gfx_align text_align(uint8_t align)
@@ -148,52 +150,11 @@ static enum gfx_align text_align(uint8_t align)
                                                                      : GFX_ALIGN_LEFT;
 }
 
-static void button(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
-                   uint32_t state)
+static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
+                 const struct kui_visual *v)
 {
-    bool enabled = !(n->p.flags & KUI_DISABLED);
-    bool down = enabled && (state & STATE_DOWN), hot = enabled && (state & STATE_HOT);
-    uint32_t fill, text = enabled ? token(ui, KUI_C_TEXT) : token(ui, KUI_C_DISABLED);
-    switch (n->p.style) {
-    case KUI_BUTTON_PRIMARY:
-        fill = !enabled ? gfx_with_alpha(token(ui, KUI_C_ACCENT), 0x60)
-             : down ? token(ui, KUI_C_ACCENT_PRESSED)
-             : hot ? token(ui, KUI_C_ACCENT_HOVER) : token(ui, KUI_C_ACCENT);
-        text = enabled ? token(ui, KUI_C_ON_ACCENT)
-                       : gfx_with_alpha(token(ui, KUI_C_ON_ACCENT), 0x90);
-        break;
-    case KUI_BUTTON_DANGER:
-        fill = !enabled ? gfx_with_alpha(token(ui, KUI_C_BUTTON_DANGER), 0x50)
-             : down ? token(ui, KUI_C_BUTTON_DANGER_PRESSED)
-             : hot ? token(ui, KUI_C_BUTTON_DANGER_HOVER) : token(ui, KUI_C_BUTTON_DANGER);
-        text = enabled ? token(ui, KUI_C_ON_ACCENT)
-                       : gfx_with_alpha(token(ui, KUI_C_ON_ACCENT), 0x90);
-        break;
-    case KUI_BUTTON_FLAT:
-        fill = down ? token(ui, KUI_C_PRESSED) : hot ? token(ui, KUI_C_HOVER) : 0;
-        break;
-    default:
-        fill = down ? token(ui, KUI_C_BUTTON_PRESSED)
-             : hot ? token(ui, KUI_C_BUTTON_HOVER) : token(ui, KUI_C_BUTTON);
-        break;
-    }
-    if (n->p.color.kind != 0 && enabled)
-        text = kui__color(ui, n->p.color, text);
-    int32_t radius = size(ui, KUI_S_RADIUS);
-    if (fill != 0)
-        gfx_fill_round_rect(s, n->r, radius, fill);
-    if (n->p.style == KUI_BUTTON_NORMAL)
-        gfx_draw_round_rect(s, n->r, radius, 1, token(ui, KUI_C_SEPARATOR));
-    if (n->text_len > 0)
-        gfx_draw_text_in(s, kui__font(ui, n), n->r, kui__text(ui, n), GFX_ALIGN_CENTER, text);
-}
-
-static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n)
-{
-    if (n->text_len == 0)
+    if (n->text_len == 0 || v->color == 0)
         return;
-    uint32_t color = (n->p.flags & KUI_DISABLED) ? token(ui, KUI_C_DISABLED)
-                                                 : kui__color(ui, n->p.color, token(ui, KUI_C_TEXT));
     const struct gfx_font *f = kui__font(ui, n);
     int32_t left = kui__px(ui, n->p.pad.left), top = kui__px(ui, n->p.pad.top);
     struct gfx_rect inner = gfx_rect_make(n->r.x + left, n->r.y + top,
@@ -201,10 +162,76 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
                                           n->r.h - top - kui__px(ui, n->p.pad.bottom));
     if (gfx_rect_empty(inner))
         return;
-    if (n->p.flags & KUI_WRAP)
-        gfx_draw_text_wrapped(s, f, inner, kui__text(ui, n), text_align(n->p.text_align), color);
-    else
-        gfx_draw_text_in(s, f, inner, kui__text(ui, n), text_align(n->p.text_align), color);
+    if (n->p.flags & KUI_WRAP) {
+        gfx_draw_text_wrapped(s, f, inner, kui__text(ui, n), text_align(n->p.text_align), v->color);
+        return;
+    }
+    /* One line. When it fits, it is placed as gfx_draw_text_in places it,
+     * but a letter's soft edge may reach a pixel or two past the box (a
+     * box exactly as wide as its text is common: fit-sized text), so the
+     * clip is widened by a little instead of cut at the box. Text that
+     * doesn't fit is cut with "..." by gfx_draw_text_in. */
+    const char *t = kui__text(ui, n);
+    size_t line = 0;
+    while (line < n->text_len && t[line] != '\n')
+        line++;
+    int32_t width = gfx_text_width_n(f, t, line);
+    if (width > inner.w) {
+        gfx_draw_text_in(s, f, inner, t, text_align(n->p.text_align), v->color);
+        return;
+    }
+    int32_t x = inner.x;
+    if (n->p.text_align == KUI_CENTER)
+        x = inner.x + (inner.w - width) / 2;
+    else if (n->p.text_align == KUI_END)
+        x = inner.x + inner.w - width;
+    int32_t y = inner.y + (inner.h - f->line_height) / 2;
+    int32_t m = kui__px(ui, 2);
+    struct gfx_rect saved = s->clip;
+    gfx_set_clip(s, gfx_rect_intersect(saved, gfx_rect_make(inner.x - m, inner.y, inner.w + 2 * m,
+                                                            inner.h)));
+    gfx_draw_text_n(s, f, x, y, t, line, v->color);
+    gfx_set_clip(s, saved);
+}
+
+/* A mark, scaled to its rectangle (the check's and chevron's strokes are
+ * look_check's and look_chevron's, drawn for a 20-pixel box). */
+static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
+                 const struct kui_visual *v)
+{
+    if (v->color == 0 || gfx_rect_empty(n->r))
+        return;
+    float cx = (float)n->r.x + (float)n->r.w / 2.0f, cy = (float)n->r.y + (float)n->r.h / 2.0f;
+    float side = (float)(n->r.w < n->r.h ? n->r.w : n->r.h);
+    float k = side / 20.0f, line = 1.6f * (float)ui->scale / 100.0f;
+    switch (n->p.mark) {
+    case KUI_MARK_CHECK:
+        k = (float)ui->scale / 100.0f;      /* the check keeps its size in its box */
+        gfx_draw_line_smooth(s, cx - 4.5f * k, cy + 0.2f * k, cx - 1.5f * k, cy + 3.4f * k,
+                             line, v->color);
+        gfx_draw_line_smooth(s, cx - 1.5f * k, cy + 3.4f * k, cx + 4.5f * k, cy - 3.6f * k,
+                             line, v->color);
+        break;
+    case KUI_MARK_DOT:
+        gfx_fill_circle(s, cx, cy, side / 2.0f, v->color);
+        break;
+    case KUI_MARK_CHEVRON_DOWN:
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 2.0f * k, cx, cy + 2.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx, cy + 2.0f * k, cx + 4.0f * k, cy - 2.0f * k, line, v->color);
+        break;
+    case KUI_MARK_CHEVRON_RIGHT:
+        gfx_draw_line_smooth(s, cx - 2.0f * k, cy - 4.0f * k, cx + 2.0f * k, cy, line, v->color);
+        gfx_draw_line_smooth(s, cx + 2.0f * k, cy, cx - 2.0f * k, cy + 4.0f * k, line, v->color);
+        break;
+    case KUI_MARK_CROSS:
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 4.0f * k, cx + 4.0f * k, cy + 4.0f * k, line,
+                             v->color);
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 4.0f * k, cx + 4.0f * k, cy - 4.0f * k, line,
+                             v->color);
+        break;
+    default:
+        break;
+    }
 }
 
 /* The thin overlay scroll bar (DEFAULT_LOOK batch 2, B). */
@@ -225,39 +252,46 @@ static void scroll_bar(const struct kui_ui *ui, struct gfx_surface *s, const str
     int64_t y = n->r.y + inset + ((int64_t)track - th) * r->scroll_y / r->scroll_max;
     struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, (int32_t)y, w,
                                           (int32_t)th);
-    gfx_fill_round_rect(s, thumb, w / 2, token(ui, KUI_C_SCROLL_THUMB));
+    gfx_fill_round_rect(s, thumb, w / 2, ui->theme.color[KUI_C_SCROLL_THUMB]);
 }
 
 static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                        struct gfx_rect area)
 {
     const struct kui_node *n = &ui->nodes[i];
-    struct gfx_rect clip = gfx_rect_intersect(area, n->clip);
     /* a leaf away from the area has nothing to draw there - but its area
      * includes the focus ring's margin (kui__shown), or a ring next to a
      * repainted neighbour would be painted over and not drawn again */
     if (n->first == KUI_NONE && !gfx_rect_overlaps(area, kui__shown(ui, i)))
         return;
-    uint32_t state = state_of(ui, n);
+    struct kui_visual v;
+    kui__visual(ui, i, &v);
+    if (!v.visible)
+        return;                         /* and all inside it */
+    struct gfx_rect clip = gfx_rect_intersect(area, n->clip);
     gfx_set_clip(s, clip);
-    int32_t radius = kui__px(ui, n->p.radius);
-    if (n->kind != KUI_BUTTON) {        /* a button draws its own face */
-        uint32_t face = kui__color(ui, n->p.background, 0);
-        if (i == 0)
-            face = token(ui, KUI_C_WINDOW);
+    /* a face: a control draws none of its own (its template's parts do) */
+    if (!kui__is_control(n->kind)) {
+        uint32_t face = i == 0 ? ui->theme.color[KUI_C_WINDOW] : v.background;
         if (face != 0)
-            gfx_fill_round_rect(s, n->r, radius, face);
-        uint32_t edge = kui__color(ui, n->p.border, 0);
-        if (edge != 0)
-            gfx_draw_round_rect(s, n->r, radius, 1, edge);
+            gfx_fill_round_rect(s, n->r, v.radius, face);
+        if (v.border != 0)
+            gfx_draw_round_rect(s, n->r, v.radius, 1, v.border);
     }
     switch (n->kind) {
-    case KUI_BUTTON:
-        button(ui, s, n, state);
-        break;
     case KUI_TEXT:
-        text(ui, s, n);
+        text(ui, s, n, &v);
         break;
+    case KUI_MARK: {
+        /* a mark stays inside its box (the check keeps its size, so in a
+         * box smaller than it, it is cut rather than drawn outside) */
+        struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
+        if (!gfx_rect_empty(inside)) {
+            gfx_set_clip(s, inside);
+            mark(ui, s, n, &v);
+        }
+        break;
+    }
     case KUI_CUSTOM:
         if (n->painter.paint != NULL) {
             struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
@@ -275,10 +309,15 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     gfx_set_clip(s, clip);
     if (n->kind == KUI_SCROLL)
         scroll_bar(ui, s, n);
-    if (state & STATE_RING) {
-        /* the ring sits just outside the element (kui__shown says where) */
+    if (ring_on(ui, i)) {
+        /* round the ring part, just outside it (kui__shown says where) */
+        struct kui_visual rv;
+        kui__visual(ui, n->ring, &rv);
+        int32_t radius = n->ring == i ? size(ui, KUI_S_RADIUS) : rv.radius;
+        int32_t out = kui__px(ui, 3);
         gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
-        focus_ring(ui, s, n->r, n->kind == KUI_BUTTON ? size(ui, KUI_S_RADIUS) : radius);
+        gfx_draw_round_rect(s, gfx_rect_inset(ui->nodes[n->ring].r, out), radius + out,
+                            size(ui, KUI_S_FOCUS_RING), ui->theme.color[KUI_C_FOCUS_RING]);
     }
 }
 

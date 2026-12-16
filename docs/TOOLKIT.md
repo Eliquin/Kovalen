@@ -395,6 +395,18 @@ Templates are:
 - placed in an app theme (for every button in the app), a style class
   or a single element.
 
+**As built (TK2a, the owner chose templates as element trees):** a
+template is a list of parts in tree order (`struct kui_part`: a row,
+column, stack, grid, text, box or mark, with its properties, its setters
+by state, and which of the control's style properties it takes). The
+toolkit adds the parts under the control every frame; the control keeps
+its behaviour, its place in the meaning tree and the focus ring. A
+setter says "in these states, this property is this value" (background,
+border, colour, radius, font, visible); it changes looks, never places.
+A program styles with per-element setters, style classes
+(`kui_class_add`) and its own templates (`kui_template_add`), all checked
+when given. The built-in templates are in `user/kui/templates.c`.
+
 This is why the built-in controls are themselves built from templates
 from TK2 on: if the system's own controls use the mechanism, it is
 complete and tested, not an add-on.

@@ -7,6 +7,9 @@
  *   layout.c  sizes and places every element (six passes, below)
  *   paint.c   draws elements from the theme's tokens
  *   meaning.c the meaning tree as text
+ *   style.c   states, style classes, templates, and what a node looks like
+ *             in its state (kui__visual)
+ *   templates.c the built-in controls' templates (docs/DEFAULT_LOOK.md)
  *
  * THE TREE of one frame is an array of nodes in the order they were
  * described (pre-order: a parent before its children, siblings in order),
@@ -40,6 +43,14 @@ struct kui_node {
     uint32_t text, text_len;            /* offsets into the frame's text      */
     uint32_t name, name_len;
     uint32_t record;                    /* index in the current record table  */
+    /* styles and templates (TK2) */
+    int32_t  owner;                     /* a template part: its control       */
+    const struct kui_part *part;        /* ... and the part it was made from  */
+    int32_t  ring;                      /* a control: the node its focus ring
+                                           goes round (itself if none named)  */
+    uint32_t setters, setter_count;     /* its own setters, in ui->setters    */
+    uint16_t classes[KUI_ELEMENT_CLASSES];
+    uint8_t  class_count;
     /* layout */
     int32_t  nat_w, nat_h;              /* what the content asks for          */
     int32_t  content_h;                 /* KUI_SCROLL: its children's height  */
@@ -56,6 +67,21 @@ struct kui_record {
     uint64_t look;                      /* paint hash when last drawn         */
     bool     fresh;                     /* new this frame: nothing to compare */
     bool     matched;                   /* old table: found by the new frame  */
+};
+
+/* What a node looks like in its state (style.c). Colours are 0xAARRGGBB
+ * (0: none); radius in pixels. */
+struct kui_visual {
+    uint32_t background, border, color;
+    int32_t  radius;
+    uint8_t  font;                      /* KUI_F_... + 1; 0: the body font    */
+    bool     visible;
+};
+
+struct kui_class {
+    char     name[KUI_CLASS_NAME];
+    struct kui_setter *setters;
+    uint32_t count;
 };
 
 struct kui_table {
@@ -84,6 +110,15 @@ struct kui_ui {
 
     struct kui_table records, old_records;
 
+    /* the frame's own setters (elements' .setters, copied) */
+    struct kui_setter *setters;
+    uint32_t setter_used, setter_capacity;
+    /* style classes and the program's templates (kept until destroyed) */
+    struct kui_class classes[KUI_MAX_CLASSES];
+    uint32_t class_count;
+    struct kui_template *templates[KUI_MAX_TEMPLATES];
+    uint32_t template_count;
+
     /* drawing */
     struct gfx_damage damage;
     bool     everything;                /* theme, scale or size changed       */
@@ -106,6 +141,20 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
 struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n);
 bool kui__interactive(const struct kui_node *n);
 bool kui__focusable(const struct kui_node *n);
+
+/* style.c */
+bool kui__is_control(uint8_t kind);
+/* The state bits (KUI_ST_...) a node is drawn in: a part takes its
+ * control's. */
+uint32_t kui__state(const struct kui_ui *ui, int32_t i);
+void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v);
+/* Resolve `.classes` and copy `.setters` for node i (from props p as
+ * given); fails the frame with -ENOENT / -E2BIG as kui_end documents. */
+void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);
+/* The template control node i shows (built-in or the program's). */
+const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
+void kui__style_free(struct kui_ui *ui);
+int  kui__fail(struct kui_ui *ui, int error);
 
 /* layout.c: every pass, from the sizes to the clips */
 void kui__layout(struct kui_ui *ui);

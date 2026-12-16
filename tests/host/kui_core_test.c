@@ -621,6 +621,222 @@ static void test_golden(const struct kui_theme *dark, const struct kui_theme *li
     }
 }
 
+/* ----------------------------------------------- controls and styles -- */
+
+const char *kui__template_check(const struct kui_template *t);
+
+/* The colour at the middle of an element's rectangle, after painting. */
+static uint32_t pixel_at(struct canvas *c, struct gfx_rect r, int32_t dx, int32_t dy)
+{
+    return c->pixels[(r.y + dy) * c->s.width + r.x + dx];
+}
+
+static void test_controls(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    /* every built-in template is well formed */
+    static const enum kui_kind kinds[] = { KUI_BUTTON, KUI_CHECKBOX, KUI_SWITCH, KUI_RADIO };
+    for (size_t k = 0; k < 4; k++)
+        for (uint8_t v = 0; v < 4; v++) {
+            const struct kui_template *t = kui_template_builtin(kinds[k], v);
+            const char *problem = kui__template_check(t);
+            CHECK(t != NULL && problem == NULL, "built-in template %d/%d: %s", (int)kinds[k],
+                  (int)v, problem != NULL ? problem : "missing");
+        }
+    CHECK(kui_template_builtin(KUI_TEXT, 0) == NULL, "text has a template");
+
+    /* the goldens, with painting in steps checked too */
+    for (size_t g = 0; g < SAMPLE_CONTROL_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_control_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_controls_scene(ui, gold->light ? light : dark, gold->scale, &w, &h) == 0,
+              "the controls scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    /* behaviour: clicks send the new value; disabled ones send nothing */
+    kui_ui *ui = new_ui();
+    uint32_t round = 0;
+    CHECK(sample_controls_setup(ui, &round) == 0 && round == 1, "setup");
+    struct canvas inc;
+    canvas_init(&inc, 520, 300);
+    kui_begin(ui, 520, 300);
+    sample_controls_view(ui, round);
+    CHECK(kui_end(ui) == 0, "controls frame refused");
+    check_incremental(ui, &inc, "controls");
+    struct kui_msg m;
+    click(ui, rect_of(ui, sample_control_id("checks", "c-off")));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_TOGGLE && m.value == 1, "check box: on");
+    click(ui, rect_of(ui, sample_control_id("checks", "c-on")));
+    CHECK(kui_message(ui, &m) && m.value == 0, "check box: off");
+    click(ui, rect_of(ui, sample_control_id("checks", "c-dis")));
+    CHECK(!kui_message(ui, &m), "a disabled check box sent a message");
+    click(ui, rect_of(ui, sample_control_id("radios", "r-small")));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_PICK && m.value == 1, "radio");
+    click(ui, rect_of(ui, sample_control_id("switches", "s-wifi")));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_WIFI && m.value == 0, "switch: off");
+    check_incremental(ui, &inc, "after clicks");
+    /* the keyboard: Space toggles the focused one; an agent can press */
+    kui_id bt = sample_control_id("switches", "s-bt");
+    CHECK(kui_act(ui, bt, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus Bluetooth");
+    CHECK(key(ui, KUI_KEY_SPACE, 0) & KUI_MESSAGE, "Space did nothing");
+    CHECK(kui_message(ui, &m) && m.value == 1 && m.element == bt, "Space: wrong message");
+    CHECK(kui_act(ui, bt, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0 && kui_message(ui, &m) &&
+          m.source == KUI_SOURCE_AGENT && m.value == 1, "an agent's toggle");
+    CHECK(kui_act(ui, sample_control_id("switches", "s-dis"), KUI_ACT_PRESS, KUI_SOURCE_AGENT,
+                  3) == -EPERM, "a disabled switch was toggled");
+    check_incremental(ui, &inc, "after keys");
+    /* a line of text may draw its letters' soft edges past its box: a new
+     * one must damage that margin too (the fuzzer found it missing) */
+    {
+        kui_ui *t = new_ui();
+        struct canvas tc;
+        canvas_init(&tc, 96, 64);
+        kui_begin(t, 96, 64);
+        CHECK(kui_end(t) == 0, "empty frame");
+        check_incremental(t, &tc, "empty");
+        kui_begin(t, 96, 64);
+        kui_radio(t, "Radio", .flags = KUI_DISABLED);
+        CHECK(kui_end(t) == 0, "radio frame");
+        check_incremental(t, &tc, "a new radio's label edge");
+        /* every font, a few words, each shown and then taken away */
+        static const char *const words[] = { "Radio", "Reset", "Secondary text", "Wi-Fi",
+                                             "Off", "named", "Clicks: 3" };
+        for (int f = 0; f < KUI_FONT_COUNT; f++)
+            for (size_t w = 0; w < sizeof words / sizeof words[0]; w++) {
+                kui_begin(t, 96, 64);
+                kui_text(t, words[w], .font = KUI_FONT(f));
+                CHECK(kui_end(t) == 0, "text frame");
+                check_incremental(t, &tc, "a fit-sized text shown");
+                kui_begin(t, 96, 64);
+                CHECK(kui_end(t) == 0, "empty frame");
+                check_incremental(t, &tc, "a fit-sized text taken away");
+            }
+        /* a mark stays in its box, so taking it away leaves nothing */
+        kui_begin(t, 96, 64);
+        kui_mark(t, .width = KUI_FIXED(74), .height = KUI_FIXED(2), .mark = KUI_MARK_CHECK);
+        CHECK(kui_end(t) == 0, "mark frame");
+        check_incremental(t, &tc, "a check in a thin box");
+        kui_begin(t, 96, 64);
+        CHECK(kui_end(t) == 0, "empty frame");
+        check_incremental(t, &tc, "the thin check taken away");
+        free(tc.pixels);
+        kui_destroy(t);
+    }
+    /* the meaning tree lists controls, not their parts */
+    static char text[8192];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "checkbox id=") && strstr(text, "name=\"On\" state=checked") &&
+          strstr(text, "switch id=") && strstr(text, "radio id=") &&
+          strstr(text, "button id=") && strstr(text, "name=\"Agree\"") &&
+          !strstr(text, "decoration"), "meaning:\n%s", text);
+
+    /* the program's style reaches the bound part only: the pill's face is
+     * the network colour, its label stays where the template puts it */
+    struct gfx_rect pill = rect_of(ui, sample_control_id("styled", "pill"));
+    CHECK(pixel_at(&inc, pill, 3, pill.h / 2) == dark->color[KUI_C_RESOURCE_NETWORK],
+          "the pill class's face: %08x", pixel_at(&inc, pill, 3, pill.h / 2));
+    /* hover: the class's hover face */
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = pill.x + 3,
+                           .y = pill.y + pill.h / 2 };
+    kui_event(ui, &e);
+    check_incremental(ui, &inc, "after hover over the pill");
+    CHECK(pixel_at(&inc, pill, 3, pill.h / 2) == dark->color[KUI_C_GOOD], "the pill on hover");
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
+static void test_style_refusals(void)
+{
+    kui_ui *ui = new_ui();
+    struct kui_setter ok = KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_CARD);
+    struct kui_setter bad_token = KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_COLOR_COUNT);
+    struct kui_setter bad_kind = KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_TOKEN, KUI_C_CARD);
+    struct kui_setter bad_state = KUI_SET_TOKEN(0x100, KUI_PR_BACKGROUND, KUI_C_CARD);
+    struct kui_setter big = KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 513);
+    CHECK(kui_class_add(ui, "a", &ok, 1) == 0, "a good class refused");
+    CHECK(kui_class_add(ui, "a", &ok, 1) == -EEXIST, "a class twice");
+    CHECK(kui_class_add(ui, "", &ok, 1) == -EINVAL, "an empty name");
+    CHECK(kui_class_add(ui, "has space", &ok, 1) == -EINVAL, "a name with a space");
+    CHECK(kui_class_add(ui, "0123456789012345678901234567890123", &ok, 1) == -EINVAL,
+          "a long name");
+    CHECK(kui_class_add(ui, "b", &bad_token, 1) == -EINVAL, "a token out of range");
+    CHECK(kui_class_add(ui, "b", &bad_kind, 1) == -EINVAL, "a colour for the radius");
+    CHECK(kui_class_add(ui, "b", &bad_state, 1) == -EINVAL, "an unknown state");
+    CHECK(kui_class_add(ui, "b", &big, 1) == -EINVAL, "a radius out of range");
+    CHECK(kui_class_add(ui, "b", NULL, 1) == -EINVAL, "NULL setters");
+    CHECK(kui_class_add(ui, "b", &ok, KUI_CLASS_SETTERS + 1) == -EINVAL, "too many setters");
+    char name[16];
+    int added = 1;
+    for (int i = 0; i < KUI_MAX_CLASSES + 5; i++) {
+        snprintf(name, sizeof name, "c%d", i);
+        if (kui_class_add(ui, name, &ok, 1) == 0)
+            added++;
+    }
+    CHECK(added == KUI_MAX_CLASSES, "classes kept: %d", added);
+    CHECK(kui_class_add(ui, "more", &ok, 1) == -E2BIG, "past the class limit");
+
+    /* templates that aren't trees, or use what they may not */
+    struct kui_part parts[3] = {
+        { .kind = KUI_STACK, .depth = 0, .props = { .size = sizeof(struct kui_props) } },
+        { .kind = KUI_TEXT, .depth = 1, .props = { .size = sizeof(struct kui_props) } },
+        { .kind = KUI_MARK, .depth = 2, .props = { .size = sizeof(struct kui_props) } },
+    };
+    struct kui_template t = { .size = sizeof t, .name = "t", .parts = parts, .part_count = 2 };
+    uint32_t id = 0;
+    CHECK(kui_template_add(ui, &t, &id) == 0 && id == 1, "a good template refused");
+    t.part_count = 3;                   /* a mark inside a text */
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "a part inside a text");
+    parts[2].depth = 3;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "a depth skipped");
+    t.part_count = 1;
+    parts[0].depth = 1;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "a root at depth 1");
+    parts[0].depth = 0;
+    parts[0].kind = KUI_BUTTON;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "a control inside a template");
+    parts[0].kind = KUI_STACK;
+    parts[0].props.size = 8;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "short properties");
+    parts[0].props.size = sizeof(struct kui_props);
+    parts[0].setters = &bad_token;
+    parts[0].setter_count = 1;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "a bad setter in a part");
+    parts[0].setter_count = 0;
+    parts[0].bind = 1u << 20;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "an unknown bound property");
+    parts[0].bind = 0;
+    t.part_count = KUI_TEMPLATE_PARTS + 1;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "too many parts");
+    t.part_count = 0;
+    CHECK(kui_template_add(ui, &t, &id) == -EINVAL, "no parts");
+    CHECK(kui_template_add(ui, NULL, &id) == -EINVAL, "NULL template");
+
+    /* an unknown class or template id is reported, and the element drawn */
+    struct kui_setter bad[2] = { ok, bad_token };
+    kui_begin(ui, 200, 100);
+    kui_button(ui, "x", KUI_KEY("x"), .classes = "a nope");
+    CHECK(kui_end(ui) == -ENOENT, "an unknown class");
+    kui_begin(ui, 200, 100);
+    kui_button(ui, "x", KUI_KEY("x"), .template_id = 99);
+    CHECK(kui_end(ui) == -ENOENT, "an unknown template");
+    kui_begin(ui, 200, 100);
+    kui_button(ui, "x", KUI_KEY("x"), .setters = bad, .setter_count = 2);
+    CHECK(kui_end(ui) == -EINVAL, "a bad element setter");
+    kui_begin(ui, 200, 100);
+    kui_button(ui, "x", KUI_KEY("x"), .classes = "a a a a a");
+    CHECK(kui_end(ui) == -E2BIG, "too many classes on one element");
+    kui_destroy(ui);
+}
+
 static bool read_theme(const char *path, struct kui_theme *out)
 {
     FILE *f = fopen(path, "rb");
@@ -659,6 +875,8 @@ int main(int argc, char **argv)
     test_limits();
     test_meaning();
     test_golden(&dark, &light);
+    test_controls(&dark, &light);
+    test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;
