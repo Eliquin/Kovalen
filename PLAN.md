@@ -2236,7 +2236,35 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     a whole stick; the network fuzzers link again (shim behind G7b).
   Tests: each part's own runs on 4 and 1 CPU (158/158, 162/162,
   256/256, REPEAT=2), all 16 network fuzzers, agentgrant 10 minutes.
-- [ ] G8b `src/shell`, `src/input`, `src/lib`, `src/test`
+- [ ] G8b `src/input` (owner, 16 December 2026: input first; `src/shell`,
+  `src/lib`, `src/test` after). Agreed with the owner (an outside review
+  checked against the code, plus our own independent review):
+  1. Ctrl+Alt+Backspace really takes the input back: the program it was
+     taken from (and its children) can't grab it again until the person
+     hands the foreground over; the console's Ctrl+C counts meanwhile.
+  2. input_get_state_for: the snapshot and the owner check under one lock.
+  3. No use of the revoked client's name after the lock (copied first).
+  4. Pointer settings and the layout: not while the secure screen has the
+     keyboard, only the foreground program or root, repeat changes
+     rate-limited (the PS/2 keyboard loses keys on each command).
+  5. A pending dead key is forgotten when the input changes owner; held
+     keys' repeats are not delivered to a new owner (also Ctrl+Alt+
+     Backspace's own); EXPOSE documented as "resync your key state".
+  6. `secure` and `layout` read under the lock; tty's counter atomic.
+  7. Readers and pollers woken only when there is newly something to
+     read; poll_notify's cost per event measured, fixed if it shows;
+     the console's pointer work skipped while the screen is lent.
+  8. PS/2 Pause: only the true E1 1D 45 / E1 9D C5; anything else reset
+     and read afresh. The tty's dropped input counted and shown.
+  (The outside review's "screen scrolling in the interrupt" is not so:
+  console_scroll only records the request.) AI (docs/AI.md 3.1): who has
+  the keyboard as a machine-readable record (owner pid, agent, secure);
+  a chord no program can intercept that pauses every agent; agents kept
+  off the console's input and signal switch (or recorded). Tests: SMP
+  stress (several CPUs reporting while clients grab, release, read,
+  poll), owner switching while state is read, the scancode fuzzer for
+  broken sequences, queue and tty pressure; bench `input` first.
+- [ ] G8c `src/shell`, `src/lib`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
