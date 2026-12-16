@@ -235,10 +235,18 @@ In short:
   field, the lock screen's style), the lock clock font and the NVIDIA
   GPU off by default: full `make test` 1160/1160, IOMMU 537/537, no-AML
   223/223, every end-to-end test and all 36 fuzzers; run once, the owner
-  waived the second run. Open from G7: K401-K410. Next: G7b, the
-  firewall (profiles, rules per program, outgoing rules per app, scan
-  and flood protection, block rules, timed rules and counters, plus the
-  AI parts; "ask" approvals and the Settings page wait for the toolkit). The K355/K356 and G5 speed-ups still
+  waived the second run. Open from G7: K401-K410. G7b (the firewall:
+  profiles, rules per program and app, scan and flood guard, block and
+  timed rules, explain, audit) and G8 (`src/security` and `src/session`:
+  accounts fail closed, safe store writes, tree deletion, and the AI
+  foundations - agent identity, grants, action records, docs/AGENTS.md)
+  are on `Development` too: full `make test` on 16 December 2026,
+  1215/1215, IOMMU 567/567, no-AML 224/224, every end-to-end test, all
+  43 fuzzers; run once, as the owner asked. Open: K411-K433 (K428 needs
+  the owner: the rescue console's root reset without encrypted homes;
+  K433: the Legion's Wi-Fi/Ethernet MSI, MSI-X next). Next: G8b
+  (`src/shell`, `src/input`, `src/lib`, `src/test`), then G7c (TLS,
+  Mbed TLS). The K355/K356 and G5 speed-ups still
   need measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.

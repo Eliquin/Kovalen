@@ -2089,8 +2089,10 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   connection), then the work with KTESTs, a fuzzer for the new rule
   syntax and the file, power-cut tests for the saved settings, a
   before/after measurement and a full `make test`.
-  Done on `wip/g7b-firewall` (two parts merged and joined, 15 December
-  2026; its full `make test` runs together with G8's, owner):
+  Done, on Development with G8 (two parts merged and joined; full
+  `make test` 16 December 2026: 1215/1215, IOMMU 567/567, no-AML
+  224/224, every end-to-end test, all 43 fuzzers; run once, as the owner
+  asked - three earlier runs failed on test noise, fixed below):
   - Rule model: rules v2 (allow / block; in, out or both; protocol and
     ports; peer address or network; subject any or the hash-checked app,
     an agent reserved for FR-04; profile Home, Public or both; timed; a
@@ -2182,7 +2184,13 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   the person can list, pause and stop any agent. Approval dialogs wait
   for the toolkit. Benchmarks first, KTESTs, fuzzers for anything
   parsed, power-cut tests, then one full `make test` with G7b.
-  Done on `wip/g7b-firewall` (three parts merged, 16 December 2026):
+  Done, on Development (three parts merged, 16 December 2026; the full
+  `make test` with G7b, above). Before it passed, three full runs failed
+  on the tests' own noise, now fixed: the firewall writes a saved rule in
+  its thread after the test that added it, which moved the system-wide
+  counts of the memory tests (they and every leak test now wait for it:
+  firewall_test_settle); the firewall tests now pass run twice in one
+  boot (the audit window followed the test clock).
   - Accounts and store: accounts FAIL CLOSED - a damaged file is kept
     aside (accounts.damaged-N, never written over), an unreadable one
     left alone and read again; root locked meanwhile (no password opens
