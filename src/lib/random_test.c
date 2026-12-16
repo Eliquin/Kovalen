@@ -82,23 +82,32 @@ KTEST(random_events_earn_credit_only_when_irregular)
     kprintf("  burst of 20000 in %lu ms earned %lu/8 bits; refused %lu\n", burst_ms,
                earned, refused);
 
-    /* The same value again and again: nothing. */
+    /* The same value again and again: nothing (after the first, which
+     * differs from the burst's last and may rightly earn). */
+    random_note_event(RANDOM_SOURCE_POINTER, 0x77);
     uint64_t e0 = pointer_eighths();
     for (int i = 0; i < 2000; i++)
         random_note_event(RANDOM_SOURCE_POINTER, 0x77);
     KCHECK_EQ(pointer_eighths(), e0);
 
-    /* Irregular, person-like spacing (3-17 ms): most events earn. */
+    /* Irregular, person-like spacing (3-17 ms): most events pass the
+     * judge - earned, or held back only by the cap (8 bits a second: in
+     * the under-a-second these take, at most 16 events can earn). */
     uint64_t seed = 0x9E3779B97F4A7C15ull;
-    e0 = pointer_eighths();
+    random_get_stats(&before);
     for (int i = 0; i < 40; i++) {
         seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
         thread_sleep_ms(3 + seed % 15);
         random_note_event(RANDOM_SOURCE_POINTER, 0x6000000000ull + (uint64_t)i * 3);
     }
-    uint64_t human = pointer_eighths() - e0;
-    kprintf("  40 irregular events earned %lu/8 bits\n", human);
-    KCHECK(human >= 20 * ENTROPY_EVENT_CREDIT);
+    random_get_stats(&after);
+    b = &before.sources[RANDOM_SOURCE_POINTER];
+    a = &after.sources[RANDOM_SOURCE_POINTER];
+    uint64_t earned_events = a->verdicts[ENTROPY_CREDITED] - b->verdicts[ENTROPY_CREDITED];
+    uint64_t capped = a->verdicts[ENTROPY_RATE_CAPPED] - b->verdicts[ENTROPY_RATE_CAPPED];
+    kprintf("  40 irregular events: %lu earned, %lu over the cap\n", earned_events, capped);
+    KCHECK(earned_events >= 8);
+    KCHECK(earned_events + capped >= 30);
 
     /* A source number from a confused caller: mixed in, judged nowhere. */
     random_get_stats(&before);
