@@ -155,6 +155,19 @@ const char *boot_efi_region_problem(uint64_t physical, uint64_t pages)
     return NULL;
 }
 
+const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limit)
+{
+    if (limit == 0 || limit > BOOT_PHYSICAL_LIMIT)
+        limit = BOOT_PHYSICAL_LIMIT;
+    if (size == 0)
+        return "an empty map";
+    if (physical >= limit)
+        return "a map beyond the processor's physical addresses";
+    if (size > limit - physical)            /* never physical + size: it may wrap */
+        return "a map reaching past the processor's physical addresses";
+    return NULL;
+}
+
 /* ------------------------------------------------------ command line -- */
 
 /*

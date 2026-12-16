@@ -13,7 +13,8 @@
  *            (a file's address and size, the direct map's offset, a
  *            region's base) and then a file's path: boot_module_add and
  *            its checks, boot_module_location, boot_memory_region_fix,
- *            boot_efi_region_problem, the command line copy.
+ *            boot_efi_region_problem, boot_efi_map_problem, the command
+ *            line copy.
  *
  * Besides the sanitizers (any read past the input, any overflow the
  * compiler can see), each target checks the functions' promises and traps
@@ -179,6 +180,12 @@ static void fuzz_path(const uint8_t *data, size_t size)
     if (boot_efi_region_problem(base, file_size) == NULL &&
         (file_size == 0 || base % 4096 != 0 ||
          file_size > (BOOT_PHYSICAL_LIMIT - base) / 4096))
+        __builtin_trap();
+    /* The EFI map's own place (G3c), against a limit made of `hhdm`: a
+     * map passed is non-empty and ends at or below the limit in force. */
+    uint64_t limit = hhdm == 0 || hhdm > BOOT_PHYSICAL_LIMIT ? BOOT_PHYSICAL_LIMIT : hhdm;
+    if (boot_efi_map_problem(base, file_size, hhdm) == NULL &&
+        (file_size == 0 || base >= limit || file_size > limit - base))
         __builtin_trap();
 
     /* The path: as given (a C string ends at its first '\0'). */

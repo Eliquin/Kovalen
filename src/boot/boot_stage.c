@@ -27,6 +27,7 @@
 #include "arch/x86_64/cpu.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
+#include "mm/memory.h"          /* PAGE_SIZE */
 #include "sync/spinlock.h"
 #include "sync/semaphore.h"
 #include "lib/klog.h"
@@ -573,6 +574,12 @@ static uint32_t worker_stall_ms(const char *option, uint32_t deadline_ms)
     return boot_cmdline_contains(boot_info()->cmdline, word) ? deadline_ms + 3000 : 0;
 }
 
+bool boot_stage_on_stack(const void *argument, const void *stack, size_t bytes)
+{
+    uintptr_t a = (uintptr_t)argument, s = (uintptr_t)stack;
+    return stack != NULL && a >= s && a - s < bytes;    /* no s + bytes: it can't wrap */
+}
+
 size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
                               bool *finished)
 {
@@ -593,6 +600,13 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
     }
     KASSERT(count <= BOOT_STAGE_WORKERS_MAX - workers_used);
     struct boot_stage_contained *runs = &worker_runs[workers_used];
+    /* An argument must outlive the call (boot_stage.h): never one on the
+     * caller's own stack, which a worker abandoned here would go on
+     * reading after the caller returned (G3c). */
+    const struct thread *self = thread_current();
+    for (size_t i = 0; i < count; i++)
+        KASSERT(self == NULL || !boot_stage_on_stack(works[i].argument, self->stack,
+                                                     self->stack_pages * PAGE_SIZE));
     for (size_t i = 0; i < count; i++) {
         struct boot_stage_contained *run = &runs[i];
         uint32_t deadline = works[i].deadline_ms != 0 ? works[i].deadline_ms

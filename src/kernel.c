@@ -994,6 +994,9 @@ void kmain(void)
     if (boot->efi_runtime_invalid > 0)
         klog_warn("UEFI memory map: %lu runtime region(s) left out, the first: %s",
                   boot->efi_runtime_invalid, boot->efi_runtime_invalid_first);
+    if (boot->efi_map_leftover > 0)
+        klog_warn("UEFI memory map: %lu byte(s) after its last whole descriptor, not read",
+                  boot->efi_map_leftover);
 
     /*
      * 6. Our own stack. Limine's stack is in memory we want to reclaim, so

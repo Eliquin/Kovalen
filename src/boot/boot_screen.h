@@ -31,6 +31,7 @@
 #define BOOT_BOOT_SCREEN_H
 
 #include <stdbool.h>
+#include <stddef.h>         /* size_t (boot_pause_parse) */
 
 /* Draw the boot screen (right after the screen works). */
 void boot_screen_start(void);

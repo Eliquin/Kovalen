@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "limine.h"
+#include "arch/x86_64/cpu_info.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -175,6 +176,7 @@ static bool peek(const uint8_t *address, uint64_t *value)
 
 static void efi_map_forget(struct boot_info *into)
 {
+    into->efi_map_leftover = 0;
     into->efi_runtime_count = 0;
     into->efi_runtime_dropped = 0;
     into->efi_runtime_invalid = 0;
@@ -193,6 +195,10 @@ bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_
     efi_map_forget(into);
     if (desc_size < 40)
         return false;                   /* the fields read below: 40 bytes */
+    /* A size that is not a whole number of descriptors: the part after the
+     * last whole one is not a descriptor and is not read - but counted,
+     * and the boot log says so (G3c: it was skipped without a word). */
+    uint64_t leftover = map_size % desc_size;
     for (uint64_t offset = 0; offset <= map_size && desc_size <= map_size - offset;
          offset += desc_size) {
         const uint8_t *d = map + offset;
@@ -222,6 +228,7 @@ bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_
         r->attribute = attribute;
         r->type = (uint32_t)type;
     }
+    into->efi_map_leftover = leftover;
     return true;
 }
 
@@ -234,6 +241,15 @@ bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_
  * outside the direct map is mapped on its own; one we still can't read
  * becomes one warning and "Secure Boot: unknown".
  */
+/* The processor's physical address limit (CPUID 0x80000008, read by
+ * cpu_info_collect before this runs), never above BOOT_PHYSICAL_LIMIT;
+ * that limit when the processor did not say. */
+static uint64_t physical_limit(void)
+{
+    uint32_t bits = cpu_info()->physical_address_bits;
+    return bits >= 32 && bits < 52 ? 1ull << bits : BOOT_PHYSICAL_LIMIT;
+}
+
 void boot_info_collect_efi_runtime(void)
 {
     if (info.firmware != BOOT_FIRMWARE_UEFI64)
@@ -262,6 +278,14 @@ void boot_info_collect_efi_runtime(void)
     /* Limine gives a direct-map address; an old one gave a physical one. */
     uint64_t physical_map = map_address >= info.hhdm_offset ? map_address - info.hhdm_offset
                                                             : map_address;
+    /* Where it is, before the direct map is read there or a mapping made
+     * (G3c): wholly inside what this processor can address. */
+    const char *where = boot_efi_map_problem(physical_map, map_size, physical_limit());
+    if (where != NULL) {
+        ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
+                  "%s (%lu bytes at physical %#lx)", where, map_size, physical_map);
+        return;
+    }
     if (boot_efi_map_read(&info, (const uint8_t *)(physical_map + info.hhdm_offset), map_size,
                           desc_size))
         return;

@@ -10,6 +10,7 @@
 #include "proc/syscall_hwinfo.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
+#include "mm/memory.h"
 #include "lib/string.h"
 #include "sched/thread.h"
 
@@ -386,4 +387,38 @@ KTEST(boot_stage_slowest_names_the_stages_that_took_longest)
     boot_stage_slowest(0, text, sizeof text);
     KCHECK_EQ(text[0], '\0');
     boot_stage_slowest(3, text, 0);             /* no room: nothing written */
+}
+
+/*
+ * G3c: boot_stage_run_workers asserts that no worker's argument is on the
+ * calling thread's kernel stack (an abandoned worker would read it after
+ * the caller returned). The predicate it uses, at its edges, and on this
+ * very thread's stack: a local is on it, a static and a heap block not.
+ */
+KTEST(boot_stage_argument_on_a_kernel_stack_is_recognised)
+{
+    static uint8_t memory[512];
+    uint8_t *fake_stack = memory + 128;     /* a "stack" of 256 bytes inside it */
+    KCHECK(boot_stage_on_stack(fake_stack, fake_stack, 256));
+    KCHECK(boot_stage_on_stack(fake_stack + 255, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(fake_stack + 256, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(memory + 127, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(NULL, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(fake_stack, NULL, 256));                    /* no stack */
+    KCHECK(!boot_stage_on_stack(fake_stack, fake_stack, 0));
+    /* A stack at the top of the address space: no wrap. */
+    KCHECK(boot_stage_on_stack((void *)UINTPTR_MAX, (void *)(UINTPTR_MAX - 15), 16));
+    KCHECK(!boot_stage_on_stack((void *)0x10, (void *)(UINTPTR_MAX - 15), 32));
+
+    const struct thread *self = thread_current();
+    KCHECK(self != NULL && self->stack != NULL);
+    if (self == NULL || self->stack == NULL)
+        return;
+    size_t bytes = self->stack_pages * PAGE_SIZE;
+    int local = 0;
+    void *heap = kmalloc(16);
+    KCHECK(boot_stage_on_stack(&local, self->stack, bytes));
+    KCHECK(!boot_stage_on_stack(memory, self->stack, bytes));
+    KCHECK(heap == NULL || !boot_stage_on_stack(heap, self->stack, bytes));
+    kfree(heap);
 }

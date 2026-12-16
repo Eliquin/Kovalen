@@ -174,6 +174,13 @@ struct boot_stage_work {
 size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
                               bool *finished);
 
+/* Does `argument` lie inside the stack [stack, stack + bytes)? (G3c) The
+ * check boot_stage_run_workers asserts with the calling thread's own
+ * kernel stack: an argument there - a local variable of the caller - is
+ * gone, its bytes reused, while an abandoned worker still reads it. The
+ * rule "must outlive the call" made a check. Pure, for the tests. */
+bool boot_stage_on_stack(const void *argument, const void *stack, size_t bytes);
+
 /* How long past its deadline a stage may run before it counts as hung. */
 #define BOOT_STAGE_HANG_GRACE_MS 15000
 

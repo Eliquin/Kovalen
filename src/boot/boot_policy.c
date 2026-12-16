@@ -15,16 +15,24 @@
 
 /* ------------------------------------------------------- the policy -- */
 
+/* A built policy that is neither of the two (a damaged value, a bug):
+ * judged as release, the stricter one - it fails CLOSED (G3c; before,
+ * it was taken as development). Every function here that takes a policy
+ * goes through this first, so they agree. */
+static enum boot_policy known(enum boot_policy built)
+{
+    return built == BOOT_POLICY_DEVELOPMENT ? BOOT_POLICY_DEVELOPMENT : BOOT_POLICY_RELEASE;
+}
+
 const char *boot_policy_name(enum boot_policy policy)
 {
-    return policy == BOOT_POLICY_RELEASE ? "release" : "development";
+    return known(policy) == BOOT_POLICY_RELEASE ? "release" : "development";
 }
 
 enum boot_policy boot_policy_choose(enum boot_policy built, const char *cmdline, bool *ignored)
 {
     *ignored = false;
-    if (built != BOOT_POLICY_RELEASE)
-        built = BOOT_POLICY_DEVELOPMENT;        /* anything unknown: as built for development */
+    built = known(built);
     if (cmdline == NULL)
         return built;
     if (built == BOOT_POLICY_RELEASE) {
@@ -65,7 +73,7 @@ bool boot_policy_takes_weakening(enum boot_policy built, const char *cmdline, co
     *ignored = false;
     if (cmdline == NULL || !boot_cmdline_contains(cmdline, word))
         return false;
-    if (built == BOOT_POLICY_RELEASE) {
+    if (known(built) == BOOT_POLICY_RELEASE) {
         *ignored = true;
         return false;
     }
@@ -77,6 +85,7 @@ size_t boot_policy_options_in_effect(enum boot_policy built, const char *cmdline
 {
     if (size == 0)
         return 0;
+    built = known(built);
     size_t used = 0;
     const char *p = cmdline != NULL ? cmdline : "";
     while (*p) {
@@ -457,7 +466,7 @@ void boot_policy_judge(enum boot_policy policy, struct boot_list *list,
                        struct boot_file *files, size_t count, struct boot_policy_result *out)
 {
     memset(out, 0, sizeof *out);
-    out->policy = policy == BOOT_POLICY_RELEASE ? BOOT_POLICY_RELEASE : BOOT_POLICY_DEVELOPMENT;
+    out->policy = known(policy);
     out->list = list->state;
     out->list_entries = list->state == BOOT_LIST_VALID ? (uint32_t)list->count : 0;
 
