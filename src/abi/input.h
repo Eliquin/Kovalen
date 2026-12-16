@@ -99,10 +99,14 @@ enum input_event_type {
      * releases may be missing: ask SYS_INPUT_STATE which keys and buttons
      * are really down now. */
     INPUT_EVENT_OVERFLOW = 3,
-    /* The secure screen (docs/SERVICES.md section 14) had the screen and
-     * the input and has ended: draw EVERYTHING again - the frames sent
-     * meanwhile never reached the screen. Only to the program that has
-     * the input under it. */
+    /* "Resync": the program had the input all along but saw nothing for a
+     * while - the secure screen (docs/SERVICES.md section 14) or a locked
+     * session had it. Draw EVERYTHING again (frames sent meanwhile never
+     * reached the screen) AND forget what you believed about the keys:
+     * keys pressed or released meanwhile were not told, and keys still
+     * held from before send no repeats and no release (G8b). Ask
+     * SYS_INPUT_STATE which keys and buttons are down now. Only to the
+     * program that has the input under it. */
     INPUT_EVENT_EXPOSE   = 4,
     /* Ctrl+Alt+Del, the secure attention key: never delivered to any
      * program - only this note, and only to the secure screen. */
@@ -155,6 +159,7 @@ struct input_event {
                                                window freely */
 
 #define INPUT_LAYOUT_NAME_MAX   16
+#define INPUT_OWNER_NAME_MAX    64
 
 struct input_state {
     int32_t  x, y;              /* pointer position                         */
@@ -172,12 +177,55 @@ struct input_state {
 };
 
 /*
+ * WHO HAS THE KEYBOARD (G8b; docs/AI.md 3.1: honest, machine-readable
+ * state). SYS_INPUT_CONFIG(INPUT_CONFIG_GET_OWNER, struct input_owner *out)
+ * -> 0: a record any program may read, so a person's tools - and an
+ * agent explaining a refusal - can say who has the input and why a
+ * program can't take it. `version` and `size` say what this kernel
+ * filled in; fields are only ever added at the end.
+ *
+ *   flags            INPUT_OWNER_*
+ *   pid              the program the input goes to now (the secure
+ *                    screen's, the grabber's); 0: the console, or nobody
+ *                    (INPUT_OWNER_HOLD)
+ *   agent            the agent that program runs as (docs/AGENTS.md), 0
+ *   barred_pid       Ctrl+Alt+Backspace took the input from this program:
+ *                    it and its children get -EPERM from SYS_INPUT_OPEN
+ *                    until the person hands the foreground over; 0: none
+ *   console_dropped  key sequences the console's buffer had no room for,
+ *                    since boot (a whole sequence is dropped, never half)
+ *   name             the program's name - for root and the person logged
+ *                    in only ("" for anyone else)
+ *
+ * What is being typed is never in it (SYS_INPUT_STATE keeps that for the
+ * program that has the input).
+ */
+#define INPUT_OWNER_VERSION     1u
+#define INPUT_OWNER_GRAB        (1u << 0)   /* a program holds the input    */
+#define INPUT_OWNER_SECURE      (1u << 1)   /* the kernel's secure screen   */
+#define INPUT_OWNER_HOLD        (1u << 2)   /* locked: nobody gets input    */
+#define INPUT_OWNER_BARRED      (1u << 3)   /* barred_pid is set            */
+
+struct input_owner {
+    uint32_t version;           /* INPUT_OWNER_VERSION                      */
+    uint32_t size;              /* sizeof(struct input_owner) of the kernel */
+    uint32_t flags;             /* INPUT_OWNER_*                            */
+    uint32_t agent;
+    int64_t  pid;
+    int64_t  barred_pid;
+    uint64_t console_dropped;
+    char     name[INPUT_OWNER_NAME_MAX];
+};
+
+/*
  * SYS_INPUT_CONFIG: how the pointer behaves, for everyone (the hub
  * applies it before any program sees an event).
  *
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_GET, struct input_config *out)      -> 0
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET, const struct input_config *in) -> 0
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET_LAYOUT, const char *name)       -> 0
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_GET_OWNER, struct input_owner *out) -> 0
+ *                  who has the keyboard (above); anyone
  *
  *   pointer_speed  per cent, INPUT_SPEED_MIN..INPUT_SPEED_MAX: a relative
  *                  mouse's (PS/2) movements are multiplied by it (with
@@ -201,18 +249,33 @@ struct input_state {
  * the shell's `keymap` lists; at most INPUT_LAYOUT_NAME_MAX - 1 bytes),
  * as `keymap` does: -ENOENT for an unknown one.
  *
- * Anyone may GET. SET is for root and the programs of the person logged
- * in (with nobody logged in, anyone) - the same rule as the volume
- * (abi/audio.h): a background job of another account must not turn the
- * mouse of whoever sits at the computer upside down. Errors: -EINVAL (an
- * unknown op, a speed out of range, unknown flags, reserved not 0),
- * -EFAULT (a bad pointer), -EPERM. Nothing is kept on disk: the desktop
- * sets it from its settings ([mouse] and [keyboard] in desktop.conf) when
- * it starts.
+ * Anyone may GET. SET and SET_LAYOUT (G8b) are for root, and for the
+ * FOREGROUND program of the person logged in (the one they are looking
+ * at, or a program it started); with nobody logged in, for root only. A
+ * background job, or another account's, must not turn the mouse of
+ * whoever sits at the computer upside down or change what their keys
+ * type. Errors, each one rule:
+ *   -EINVAL   an unknown op, a speed out of range, unknown flags,
+ *             reserved not 0
+ *   -EFAULT   a bad pointer
+ *   -EBUSY    the secure screen has the keyboard, or the session is
+ *             locked: nothing about the keys changes under a password
+ *   -EPERM    not root, and not the foreground program of the person
+ *             logged in (or nobody is logged in)
+ *   -EAGAIN   the key repeat was changed too often: a PS/2 keyboard
+ *             loses the keys typed while it is told (0xF3), so a change
+ *             of the repeat is allowed INPUT_REPEAT_CHANGE_BURST times at
+ *             once, then one per INPUT_REPEAT_CHANGE_REFILL_MS (the
+ *             pointer and the layout are not limited)
+ * Nothing is kept on disk: the desktop sets it from its settings
+ * ([mouse] and [keyboard] in desktop.conf) when it starts.
  */
+#define INPUT_REPEAT_CHANGE_BURST       4u
+#define INPUT_REPEAT_CHANGE_REFILL_MS   1000u
 #define INPUT_CONFIG_GET            0u
 #define INPUT_CONFIG_SET            1u
 #define INPUT_CONFIG_SET_LAYOUT     2u
+#define INPUT_CONFIG_GET_OWNER      3u    /* struct input_owner *out (G8b) */
 
 #define INPUT_SPEED_MIN             25u     /* per cent                    */
 #define INPUT_SPEED_DEFAULT         100u
@@ -237,5 +300,6 @@ struct input_config {
     uint32_t reserved;          /* 0                                        */
 };
 _Static_assert(sizeof(struct input_config) == 16, "struct input_config is ABI");
+_Static_assert(sizeof(struct input_owner) == 104, "struct input_owner is ABI");
 
 #endif

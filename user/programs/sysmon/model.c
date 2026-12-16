@@ -27,6 +27,7 @@
  *   MSR_PLATFORM_INFO (0xCE): bits 15:8 base ratio, 47:40 lowest ratio.
  *   MSR_TURBO_RATIO_LIMIT (0x1AD): byte 0 = the 1-core turbo ratio.
  */
+#include <stdarg.h>
 #include "sysmon.h"
 
 /* ------------------------------------------------------------- units -- */
@@ -1014,6 +1015,102 @@ void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size)
             break;
         used += (size_t)n;
     }
+}
+
+/* ------------------------------------------------------- boot stages -- */
+
+const char *boot_outcome_text(uint32_t outcome)
+{
+    switch (outcome) {
+    case HWINFO_BOOT_OUTCOME_NOT_RUN:       return "not run";
+    case HWINFO_BOOT_OUTCOME_RUNNING:       return "running";
+    case HWINFO_BOOT_OUTCOME_IN_TIME:       return "in time";
+    case HWINFO_BOOT_OUTCOME_OVERRAN:       return "OVERRAN its deadline";
+    case HWINFO_BOOT_OUTCOME_ABANDONED:     return "ABANDONED (the boot went on without it)";
+    case HWINFO_BOOT_OUTCOME_FINISHED_LATE: return "finished LATE (after the boot went on)";
+    case HWINFO_BOOT_OUTCOME_RECOVERY:      return "HUNG: recovery (the hang answer)";
+    }
+    return "unknown";
+}
+
+void boot_stages_fix(struct hwinfo_boot_stages *b)
+{
+    if (b->stage_count > HWINFO_BOOT_STAGES_MAX)
+        b->stage_count = HWINFO_BOOT_STAGES_MAX;
+    if (b->worker_count > HWINFO_BOOT_WORKERS_MAX)
+        b->worker_count = HWINFO_BOOT_WORKERS_MAX;
+    for (unsigned i = 0; i < HWINFO_BOOT_STAGES_MAX; i++) {
+        TERMINATE(b->stages[i].name);
+        TERMINATE(b->stages[i].problem);
+    }
+    for (unsigned i = 0; i < HWINFO_BOOT_WORKERS_MAX; i++)
+        TERMINATE(b->workers[i].name);
+}
+
+/* Append to out[size] at *used, never past it (a cut line stays cut). */
+static void add(char *out, size_t size, size_t *used, const char *format, ...)
+    __attribute__((format(printf, 4, 5)));
+static void add(char *out, size_t size, size_t *used, const char *format, ...)
+{
+    if (*used >= size)
+        return;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(out + *used, size - *used, format, args);
+    va_end(args);
+    if (n < 0)
+        return;
+    *used = (size_t)n >= size - *used ? size - 1 : *used + (size_t)n;
+}
+
+static void span_text(uint64_t start, uint64_t end, char *out, size_t size)
+{
+    if (start == 0 && end == 0)
+        snprintf(out, size, "-");
+    else if (end == 0)
+        snprintf(out, size, "%lu -> ...", (unsigned long)start);
+    else
+        snprintf(out, size, "%lu -> %lu ms", (unsigned long)start, (unsigned long)end);
+}
+
+void boot_stages_report(const struct hwinfo_boot_stages *b, const char *error, char *out,
+                        size_t size)
+{
+    size_t used = 0;
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    if (error != NULL && error[0] != '\0') {
+        add(out, size, &used, "              not reported by this kernel (%s)\n", error);
+        return;
+    }
+    if (b->h.size == 0) {
+        add(out, size, &used, "              not reported by this kernel\n");
+        return;
+    }
+    if (!b->timed)
+        add(out, size, &used, "  (the clock's rate was not known: no times)\n");
+    char span[40];
+    for (uint32_t s = 0; s < b->stage_count && s < HWINFO_BOOT_STAGES_MAX; s++) {
+        const struct hwinfo_boot_stage *st = &b->stages[s];
+        span_text(st->start_ms, st->end_ms, span, sizeof span);
+        add(out, size, &used, "  %-13s %-18s deadline %5u ms  %s\n", st->name, span,
+            st->deadline_ms, boot_outcome_text(st->outcome));
+        if (st->flags & HWINFO_BOOT_STAGE_FAILED)
+            add(out, size, &used, "                problem: %s\n",
+                st->problem[0] != '\0' ? st->problem : "(only root sees what)");
+        for (uint32_t w = 0; w < b->worker_count && w < HWINFO_BOOT_WORKERS_MAX; w++) {
+            const struct hwinfo_boot_worker *wk = &b->workers[w];
+            if (wk->stage != s)
+                continue;
+            span_text(wk->start_ms, wk->end_ms, span, sizeof span);
+            add(out, size, &used, "    worker %-13s %-18s deadline %5u ms  %s\n", wk->name, span,
+                wk->deadline_ms, boot_outcome_text(wk->outcome));
+        }
+    }
+    if (b->total_ms > 0)
+        add(out, size, &used, "  %-13s %lu ms from the kernel's first instruction\n", "total",
+            (unsigned long)b->total_ms);
 }
 
 /* ---------------------------------- the firmware: sensors, power, events -- */

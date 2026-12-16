@@ -9,6 +9,9 @@
 #include "lib/string.h"
 #include "lib/bits.h"
 #include "lib/errno.h"
+#include "sched/thread.h"
+#include "lib/kprintf.h"
+#include "drivers/timer.h"
 
 KTEST(random_is_seeded_at_boot)
 {
@@ -34,6 +37,88 @@ KTEST(random_source_health_checks)
     /* The CPU's words: the same value twice in a row is a broken source. */
     KCHECK(random_cpu_value_repeats(0x1234, 0x1234));
     KCHECK(!random_cpu_value_repeats(0x1234, 0x1235));
+    /* All zeros or all ones: what a failing RDRAND gives with the carry
+     * set - mixed in, never counted. */
+    KCHECK(random_cpu_value_suspect(0));
+    KCHECK(random_cpu_value_suspect(UINT64_MAX));
+    KCHECK(!random_cpu_value_suspect(0x8000000000000000ull));
+    KCHECK(!random_cpu_value_suspect(1));
+}
+
+static uint64_t pointer_eighths(void)
+{
+    struct random_stats st;
+    random_get_stats(&st);
+    return st.sources[RANDOM_SOURCE_POINTER].credited_eighths;
+}
+
+/* The review's point (owner, 16 December 2026): events no longer earn
+ * credit by their number. A machine sending distinct events as fast as it
+ * can - here a tight loop, as a scripted device's reports through the
+ * real path - earns next to nothing, and never more than the source's
+ * cap; the same value over and over earns nothing at all; events spaced
+ * irregularly, as a person's, do earn. Every one is still mixed in. */
+KTEST(random_events_earn_credit_only_when_irregular)
+{
+    struct random_stats before, after;
+    random_get_stats(&before);
+    uint64_t t0 = timer_uptime_ms();
+    for (uint32_t i = 0; i < 20000; i++)
+        random_note_event(RANDOM_SOURCE_POINTER, 0x5000000000ull + i);
+    uint64_t burst_ms = timer_uptime_ms() - t0;
+    random_get_stats(&after);
+    const struct random_source_stats *b = &before.sources[RANDOM_SOURCE_POINTER];
+    const struct random_source_stats *a = &after.sources[RANDOM_SOURCE_POINTER];
+    uint64_t earned = a->credited_eighths - b->credited_eighths;
+    uint64_t refused = (a->verdicts[ENTROPY_STUCK] - b->verdicts[ENTROPY_STUCK]) +
+                       (a->verdicts[ENTROPY_REGULAR] - b->verdicts[ENTROPY_REGULAR]) +
+                       (a->verdicts[ENTROPY_UNHEALTHY] - b->verdicts[ENTROPY_UNHEALTHY]) +
+                       (a->verdicts[ENTROPY_RATE_CAPPED] - b->verdicts[ENTROPY_RATE_CAPPED]);
+    KCHECK_EQ(after.events - before.events, 20000);         /* all mixed in */
+    KCHECK_EQ(a->samples - b->samples, 20000);
+    /* The cap bounds it whatever the timing: 8 bits a second. */
+    KCHECK(earned <= (burst_ms / 1000 + 2) * 8 * 8);
+    KCHECK(refused >= 19000);
+    kprintf("  burst of 20000 in %lu ms earned %lu/8 bits; refused %lu\n", burst_ms,
+               earned, refused);
+
+    /* The same value again and again: nothing (after the first, which
+     * differs from the burst's last and may rightly earn). */
+    random_note_event(RANDOM_SOURCE_POINTER, 0x77);
+    uint64_t e0 = pointer_eighths();
+    for (int i = 0; i < 2000; i++)
+        random_note_event(RANDOM_SOURCE_POINTER, 0x77);
+    KCHECK_EQ(pointer_eighths(), e0);
+
+    /* Irregular, person-like spacing (3-17 ms): most events pass the
+     * judge - earned, or held back only by the cap (8 bits a second: in
+     * the under-a-second these take, at most 16 events can earn). A new
+     * cap period first: the burst above may have used this one's up. */
+    thread_sleep_ms(1100);
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    random_get_stats(&before);
+    for (int i = 0; i < 40; i++) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        thread_sleep_ms(3 + seed % 15);
+        random_note_event(RANDOM_SOURCE_POINTER, 0x6000000000ull + (uint64_t)i * 3);
+    }
+    random_get_stats(&after);
+    b = &before.sources[RANDOM_SOURCE_POINTER];
+    a = &after.sources[RANDOM_SOURCE_POINTER];
+    uint64_t earned_events = a->verdicts[ENTROPY_CREDITED] - b->verdicts[ENTROPY_CREDITED];
+    uint64_t capped = a->verdicts[ENTROPY_RATE_CAPPED] - b->verdicts[ENTROPY_RATE_CAPPED];
+    kprintf("  40 irregular events: %lu earned, %lu over the cap\n", earned_events, capped);
+    KCHECK(earned_events >= 8);
+    KCHECK(earned_events + capped >= 30);
+
+    /* A source number from a confused caller: mixed in, judged nowhere. */
+    random_get_stats(&before);
+    random_note_event(RANDOM_SOURCES, 1);
+    random_note_event((enum random_source)1000, 2);
+    random_get_stats(&after);
+    KCHECK_EQ(after.events - before.events, 2);
+    for (int i = 0; i < RANDOM_SOURCES; i++)
+        KCHECK_EQ(after.sources[i].samples, before.sources[i].samples);
 }
 
 KTEST(random_secure_requests_answer_once_seeded)

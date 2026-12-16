@@ -345,9 +345,16 @@ static struct report_budget *budget_locked(uint32_t uid, uint64_t now)
         return b;
     }
     uint64_t back = (now - b->refilled_ms) / SECURITY_REPORT_REFILL_MS;
-    if (back > 0) {
-        b->tokens = b->tokens + back >= SECURITY_REPORT_BURST ? SECURITY_REPORT_BURST
-                                                               : b->tokens + (uint32_t)back;
+    if (back > 0 && b->tokens + back >= SECURITY_REPORT_BURST) {
+        /* Full: the clock starts again now. (G8c: it moved on by whole
+         * periods only, so after a long pause the part of a period left
+         * over gave a full bucket one token more within the next
+         * period - a burst of BURST + 1. Found by agents_test's second
+         * repeat.) */
+        b->tokens = SECURITY_REPORT_BURST;
+        b->refilled_ms = now;
+    } else if (back > 0) {
+        b->tokens += (uint32_t)back;
         b->refilled_ms += back * SECURITY_REPORT_REFILL_MS;
     }
     return b;

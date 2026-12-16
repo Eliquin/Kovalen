@@ -11,6 +11,14 @@
  * The counter's rate is published once (boot_stage_clock_ready): tsc_hz
  * is written first, then clock_known with release order; a reader that
  * sees clock_known (acquire) sees tsc_hz and origin_tsc too.
+ *
+ * CONTAINED WORKERS (boot_stage_run_workers) write their own record when
+ * their work returns, under the same lock, and the boot thread marks the
+ * ones it stops waiting for under it: whichever comes first decides -
+ * a worker that finished before the boot gave up counts as in time, one
+ * the boot gave up on first is abandoned (and, if it ever returns,
+ * finished late). Their runs are static slots, handed out by the boot
+ * thread only (workers_used, published under the lock for the report).
  */
 #include "boot/boot_stage.h"
 #include "boot/boot_info.h"
@@ -19,12 +27,14 @@
 #include "arch/x86_64/cpu.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
+#include "mm/memory.h"          /* PAGE_SIZE */
 #include "sync/spinlock.h"
 #include "sync/semaphore.h"
 #include "lib/klog.h"
 #include "lib/format.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "abi/hwinfo.h"
 #include <stdarg.h>
 
 /* Deadlines: well above what any working machine takes - QEMU without
@@ -64,9 +74,13 @@ static bool hang_act_option;        /* bootstage.hang=act (development builds) *
 static boot_stage_hang_handler_t hang_handler;
 static bool hang_acted;             /* atomic */
 
-/* A contained stage's work (boot_stage_run_contained). Static, one per
- * stage: a worker that is left running still owns its slot. */
-static struct boot_stage_contained contained_runs[BOOT_STAGES];
+/* Contained stages' workers (boot_stage_run_workers). Static: a worker
+ * that is left running still owns its slot. */
+static struct boot_stage_contained worker_runs[BOOT_STAGE_WORKERS_MAX];
+static size_t workers_used;         /* written by the boot thread, under lock */
+static bool contained_ran[BOOT_STAGES];         /* the boot thread's */
+static uint32_t contained_stall_ms; /* bootstage.stall=<this contained stage> */
+static bool test_options;           /* bootstage.* honoured (not a release) */
 
 static char rescue_reason[160];
 
@@ -134,6 +148,33 @@ bool boot_stage_now(enum boot_stage *stage, uint64_t *start_ms)
     *stage = s;
     *start_ms = __atomic_load_n(&records[s].start_ms, __ATOMIC_RELAXED);
     return true;
+}
+
+enum boot_worker_outcome boot_stage_worker_outcome(const struct boot_stage_worker_record *r)
+{
+    if (r->abandoned)
+        return r->finished ? BOOT_WORKER_FINISHED_LATE : BOOT_WORKER_ABANDONED;
+    return r->finished ? BOOT_WORKER_IN_TIME : BOOT_WORKER_RUNNING;
+}
+
+enum boot_stage_outcome boot_stage_outcome_of(enum boot_stage stage,
+                                              const struct boot_stage_record *r,
+                                              uint64_t took_ms, bool workers_all_finished)
+{
+    if ((unsigned)stage >= BOOT_STAGES || r->start_tsc == 0)
+        return BOOT_STAGE_NOT_RUN;
+    /* The strongest first: a hang that was acted on says more than its
+     * lateness, and an abandoned worker more than the stage's time (the
+     * stage itself ended in time: it stopped waiting at the deadline). */
+    if (r->recovered)
+        return BOOT_STAGE_RECOVERY;
+    if (r->abandoned)
+        return workers_all_finished ? BOOT_STAGE_FINISHED_LATE : BOOT_STAGE_ABANDONED;
+    if (r->end_tsc == 0)
+        return BOOT_STAGE_RUNNING;
+    if (r->late || took_ms > stages[stage].deadline_ms)
+        return BOOT_STAGE_OVERRAN;
+    return BOOT_STAGE_IN_TIME;
 }
 
 void boot_stage_record_get(enum boot_stage stage, struct boot_stage_record *out)
@@ -220,8 +261,12 @@ static void read_options(void)
     fail_stage = boot_stage_from_option(cmdline, "fail");
     stall_stage = boot_stage_from_option(cmdline, "stall");
     hang_act_option = boot_cmdline_contains(cmdline, "bootstage.hang=act");
-    if ((fail_stage < BOOT_STAGES || stall_stage < BOOT_STAGES) &&
-        boot_policy_built() == BOOT_POLICY_RELEASE) {
+    test_options = boot_policy_built() != BOOT_POLICY_RELEASE;
+    /* Any bootstage.fail= or bootstage.stall= word - a stage's or a
+     * worker's (those are only looked up when the worker starts). */
+    bool asked = cmdline != NULL && (strstr(cmdline, "bootstage.fail=") != NULL ||
+                                     strstr(cmdline, "bootstage.stall=") != NULL);
+    if (asked && !test_options) {
         klog_warn("Boot stage: 'bootstage.fail' and 'bootstage.stall' ignored - a release "
                   "build does not test its boot");
         fail_stage = stall_stage = BOOT_STAGES;
@@ -271,7 +316,7 @@ void boot_stage_begin(enum boot_stage stage)
         if (clock_is_known() && stage >= BOOT_STAGE_PROCESSORS) {
             uint32_t ms = stall_ms_for(stage);
             if (stages[stage].contained) {
-                contained_runs[stage].stall_ms = ms;    /* in its worker */
+                contained_stall_ms = ms;                /* in its workers */
             } else {
                 klog_info("Boot stage: %s stalls for %u ms (bootstage.stall)",
                           stages[stage].name, ms);
@@ -408,55 +453,333 @@ bool boot_stage_watch(uint64_t now_ms, const char *boot_thread_wait, char *out, 
 
 /* -------------------------------------------------- contained stages -- */
 
+/* How long ago (ms) `tsc` was, by the stages' clock; 0 without a rate. */
+static uint64_t tsc_ms_since(uint64_t from_tsc, uint64_t to_tsc)
+{
+    if (!clock_is_known() || to_tsc <= from_tsc)
+        return 0;
+    return boot_stage_tsc_to_ms(from_tsc, to_tsc, tsc_hz);
+}
+
 static int contained_worker(void *argument)
 {
     struct boot_stage_contained *run = argument;
     if (run->stall_ms > 0) {
-        klog_info("Boot stage: its worker stalls for %u ms (bootstage.stall)", run->stall_ms);
+        /* (The words "its worker stalls" are what tests/boot-stage-test.sh
+         * looks for.) */
+        klog_info("Boot stage: its worker stalls for %u ms (bootstage.stall): %s", run->stall_ms,
+                  run->record.name);
         thread_sleep_ms(run->stall_ms);
     }
-    run->work(run->argument);
+    if (run->work != NULL)
+        run->work(run->argument);
+    uint64_t end = now_tsc();
+    uint64_t flags = spin_lock_irqsave(&lock);
+    run->record.end_tsc = end;
+    run->record.finished = true;
+    bool late = run->record.abandoned;
+    struct boot_stage_worker_record r = run->record;
+    spin_unlock_irqrestore(&lock, flags);
+    if (late)
+        /* Not a problem of its own: the stage's warning said the boot
+         * went on without it. Now what it started is there after all. */
+        klog_info("Boot stage: %s: worker '%s' finished late, %lu ms after it started "
+                  "(its deadline: %u ms); what it started is kept",
+                  (unsigned)r.stage < BOOT_STAGES ? stages[r.stage].name : "test", r.name,
+                  tsc_ms_since(r.start_tsc, r.end_tsc), r.deadline_ms);
     semaphore_up(&run->done);           /* static: fine even once abandoned */
     return 0;
+}
+
+size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count)
+{
+    /* Every worker first, so they run side by side; then the waits, each
+     * until its own deadline from this common start. */
+    uint64_t start_ms = timer_uptime_ms();
+    bool inline_run[BOOT_STAGE_WORKERS_MAX] = { false };
+    KASSERT(count <= BOOT_STAGE_WORKERS_MAX);
+    for (size_t i = 0; i < count; i++) {
+        struct boot_stage_contained *run = &runs[i];
+        semaphore_init(&run->done, 0, "boot stage worker");
+        uint64_t flags = spin_lock_irqsave(&lock);
+        run->record.deadline_ms = run->deadline_ms;
+        run->record.start_tsc = now_tsc();
+        run->record.end_tsc = 0;
+        run->record.finished = run->record.abandoned = false;
+        spin_unlock_irqrestore(&lock, flags);
+        char name[THREAD_NAME_MAX];
+        ksnprintf(name, sizeof name, "boot: %s", run->record.name);
+        struct thread *t = thread_create(name, contained_worker, run);
+        if (t == NULL) {
+            inline_run[i] = true;
+            continue;
+        }
+        thread_detach(t);
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!inline_run[i])
+            continue;
+        /* No memory for a thread: the work still has to happen. Here, as
+         * before stages were contained - only its time limit is lost (the
+         * others' are not: they already run). */
+        klog_warn("Boot stage: %s: no thread for its worker (out of memory); it runs in the "
+                  "boot thread, without a time limit", runs[i].record.name);
+        (void)contained_worker(&runs[i]);
+    }
+    size_t finished = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct boot_stage_contained *run = &runs[i];
+        uint64_t due = start_ms + run->deadline_ms, now = timer_uptime_ms();
+        if (due > now)
+            (void)semaphore_down_timeout(&run->done, due - now);
+        else
+            (void)semaphore_trydown(&run->done);
+        /* The record decides, not the semaphore: a worker that finished
+         * between the timeout and here still counts as in time. */
+        uint64_t flags = spin_lock_irqsave(&lock);
+        bool done = run->record.finished;
+        if (!done)
+            run->record.abandoned = true;
+        spin_unlock_irqrestore(&lock, flags);
+        finished += done;
+    }
+    return finished;
 }
 
 bool boot_stage_contain(struct boot_stage_contained *run, const char *name,
                         uint32_t deadline_ms)
 {
-    semaphore_init(&run->done, 0, "boot stage worker");
-    struct thread *t = thread_create(name, contained_worker, run);
-    if (t == NULL) {
-        /* No memory for a thread: the work still has to happen. Here, as
-         * before stages were contained - only the time limit is lost. */
-        klog_warn("Boot stage: %s: no thread for its worker (out of memory); it runs in the "
-                  "boot thread, without a time limit", name);
-        (void)contained_worker(run);
-        return true;
-    }
-    thread_detach(t);
-    return semaphore_down_timeout(&run->done, deadline_ms) == 0;
+    strlcpy(run->record.name, name, sizeof run->record.name);
+    run->record.stage = BOOT_STAGES;
+    run->deadline_ms = deadline_ms;
+    return boot_stage_contain_all(run, 1) == 1;
 }
 
-bool boot_stage_run_contained(void (*work)(void *argument), void *argument)
+void boot_stage_contained_record(const struct boot_stage_contained *run,
+                                 struct boot_stage_worker_record *out)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    *out = run->record;
+    spin_unlock_irqrestore(&lock, flags);
+}
+
+/* bootstage.stall=<option>: this worker stalls past its deadline, then
+ * finishes 3 s later (finished late). Development builds only. */
+static uint32_t worker_stall_ms(const char *option, uint32_t deadline_ms)
+{
+    if (!test_options || option == NULL || option[0] == '\0')
+        return 0;
+    char word[64];
+    ksnprintf(word, sizeof word, "bootstage.stall=%s", option);
+    return boot_cmdline_contains(boot_info()->cmdline, word) ? deadline_ms + 3000 : 0;
+}
+
+bool boot_stage_on_stack(const void *argument, const void *stack, size_t bytes)
+{
+    uintptr_t a = (uintptr_t)argument, s = (uintptr_t)stack;
+    return stack != NULL && a >= s && a - s < bytes;    /* no s + bytes: it can't wrap */
+}
+
+size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
+                              bool *finished)
 {
     enum boot_stage s = current;        /* the boot thread's own: no race */
     KASSERT((unsigned)s < BOOT_STAGES && stages[s].contained &&
             stages[s].class == BOOT_STAGE_OPTIONAL);
-    struct boot_stage_contained *run = &contained_runs[s];
-    KASSERT(!run->used);                /* once per stage per boot */
-    run->used = true;
-    run->work = work;
-    run->argument = argument;
-    char name[THREAD_NAME_MAX];
-    ksnprintf(name, sizeof name, "boot: %s", stages[s].name);
-    if (boot_stage_contain(run, name, stages[s].deadline_ms))
-        return true;
+    KASSERT(!contained_ran[s]);         /* once per stage per boot */
+    contained_ran[s] = true;
+    /* A stalled stage with nothing to start (no such device) still
+     * stalls, in one empty worker: its answer can be tested anywhere. */
+    static const struct boot_stage_work nothing = { NULL, NULL, NULL, NULL, 0 };
+    bool empty = count == 0;
+    if (empty) {
+        if (contained_stall_ms == 0)
+            return 0;
+        works = &nothing;
+        count = 1;
+    }
+    KASSERT(count <= BOOT_STAGE_WORKERS_MAX - workers_used);
+    struct boot_stage_contained *runs = &worker_runs[workers_used];
+    /* An argument must outlive the call (boot_stage.h): never one on the
+     * caller's own stack, which a worker abandoned here would go on
+     * reading after the caller returned (G3c). */
+    const struct thread *self = thread_current();
+    for (size_t i = 0; i < count; i++)
+        KASSERT(self == NULL || !boot_stage_on_stack(works[i].argument, self->stack,
+                                                     self->stack_pages * PAGE_SIZE));
+    for (size_t i = 0; i < count; i++) {
+        struct boot_stage_contained *run = &runs[i];
+        uint32_t deadline = works[i].deadline_ms != 0 ? works[i].deadline_ms
+                                                      : stages[s].deadline_ms;
+        KASSERT(deadline <= stages[s].deadline_ms);
+        run->work = works[i].work;
+        run->argument = works[i].argument;
+        run->deadline_ms = deadline;
+        run->stall_ms = contained_stall_ms != 0 ? contained_stall_ms
+                                                : worker_stall_ms(works[i].option, deadline);
+        uint64_t flags = spin_lock_irqsave(&lock);
+        memset(&run->record, 0, sizeof run->record);
+        strlcpy(run->record.name, empty ? stages[s].option : works[i].name,
+                sizeof run->record.name);
+        run->record.stage = s;
+        run->record.deadline_ms = deadline;
+        spin_unlock_irqrestore(&lock, flags);
+    }
     uint64_t flags = spin_lock_irqsave(&lock);
+    workers_used += count;              /* the report lists them from now */
+    spin_unlock_irqrestore(&lock, flags);
+
+    size_t in_time = boot_stage_contain_all(runs, count);
+
+    /* Who was left behind: each named in a warning, all in the stage's
+     * problem (short: the record keeps 96 characters). */
+    char names[64] = "";
+    uint32_t longest = 0;
+    size_t left = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct boot_stage_worker_record r;
+        boot_stage_contained_record(&runs[i], &r);
+        if (finished != NULL && !empty)
+            finished[i] = !r.abandoned;
+        if (!r.abandoned)
+            continue;
+        left++;
+        if (r.deadline_ms > longest)
+            longest = r.deadline_ms;
+        size_t at = strlen(names);
+        ksnprintf(names + at, sizeof names - at, "%s%s", at > 0 ? ", " : "", r.name);
+        klog_warn("Boot stage: %s: its worker '%s' did not finish within its deadline of %u ms; "
+                  "the boot goes on without it (its devices may still appear later)",
+                  stages[s].name, r.name, r.deadline_ms);
+    }
+    if (left == 0)
+        return in_time;
+    flags = spin_lock_irqsave(&lock);
     records[s].abandoned = true;
     spin_unlock_irqrestore(&lock, flags);
-    boot_stage_fail("did not finish within its deadline of %u ms; the boot goes on without it "
-                    "(its devices may still appear later)", stages[s].deadline_ms);
-    return false;
+    boot_stage_fail("did not finish within its deadline of %u ms (%s); the boot goes on "
+                    "without it", longest, names);
+    return in_time;
+}
+
+size_t boot_stage_worker_count(void)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    size_t n = workers_used;
+    spin_unlock_irqrestore(&lock, flags);
+    return n;
+}
+
+bool boot_stage_worker_get(size_t index, struct boot_stage_worker_record *out)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    bool there = index < workers_used;
+    if (there)
+        *out = worker_runs[index].record;
+    spin_unlock_irqrestore(&lock, flags);
+    if (!there)
+        memset(out, 0, sizeof *out);
+    return there;
+}
+
+/* ----------------------------------------------------- the boot report -- */
+
+static uint32_t abi_outcome_of_stage(enum boot_stage_outcome o)
+{
+    switch (o) {
+    case BOOT_STAGE_NOT_RUN:       return HWINFO_BOOT_OUTCOME_NOT_RUN;
+    case BOOT_STAGE_RUNNING:       return HWINFO_BOOT_OUTCOME_RUNNING;
+    case BOOT_STAGE_IN_TIME:       return HWINFO_BOOT_OUTCOME_IN_TIME;
+    case BOOT_STAGE_OVERRAN:       return HWINFO_BOOT_OUTCOME_OVERRAN;
+    case BOOT_STAGE_ABANDONED:     return HWINFO_BOOT_OUTCOME_ABANDONED;
+    case BOOT_STAGE_FINISHED_LATE: return HWINFO_BOOT_OUTCOME_FINISHED_LATE;
+    case BOOT_STAGE_RECOVERY:      return HWINFO_BOOT_OUTCOME_RECOVERY;
+    }
+    return HWINFO_BOOT_OUTCOME_NOT_RUN;
+}
+
+static uint32_t abi_outcome_of_worker(enum boot_worker_outcome o)
+{
+    switch (o) {
+    case BOOT_WORKER_RUNNING:       return HWINFO_BOOT_OUTCOME_RUNNING;
+    case BOOT_WORKER_IN_TIME:       return HWINFO_BOOT_OUTCOME_IN_TIME;
+    case BOOT_WORKER_ABANDONED:     return HWINFO_BOOT_OUTCOME_ABANDONED;
+    case BOOT_WORKER_FINISHED_LATE: return HWINFO_BOOT_OUTCOME_FINISHED_LATE;
+    }
+    return HWINFO_BOOT_OUTCOME_NOT_RUN;
+}
+
+_Static_assert(BOOT_STAGES <= HWINFO_BOOT_STAGES_MAX, "every stage fits the report");
+_Static_assert(BOOT_STAGE_WORKERS_MAX <= HWINFO_BOOT_WORKERS_MAX, "every worker fits");
+_Static_assert(BOOT_STAGE_WORKER_NAME <= HWINFO_BOOT_NAME, "a worker's name fits");
+_Static_assert(sizeof records[0].problem <= HWINFO_BOOT_PROBLEM, "a problem fits");
+_Static_assert((unsigned)BOOT_STAGE_FATAL == HWINFO_BOOT_CLASS_FATAL &&
+               (unsigned)BOOT_STAGE_RECOVERABLE == HWINFO_BOOT_CLASS_RECOVERABLE &&
+               (unsigned)BOOT_STAGE_OPTIONAL == HWINFO_BOOT_CLASS_OPTIONAL,
+               "the classes are the ABI's numbers");
+
+void boot_stage_report(struct hwinfo_boot_stages *out, bool root)
+{
+    /* One consistent copy under the lock (a few KiB of plain copies),
+     * then the arithmetic and the strings outside it. */
+    static struct boot_stage_record copy[BOOT_STAGES];
+    static struct boot_stage_worker_record workers[BOOT_STAGE_WORKERS_MAX];
+    static struct spinlock copy_lock = SPINLOCK_INIT("boot report");
+    uint64_t outer = spin_lock_irqsave(&copy_lock);     /* the copies are static */
+    bool timed = clock_is_known();
+    uint64_t flags = spin_lock_irqsave(&lock);
+    memcpy(copy, records, sizeof copy);
+    size_t nw = workers_used;
+    for (size_t i = 0; i < nw; i++)
+        workers[i] = worker_runs[i].record;
+    spin_unlock_irqrestore(&lock, flags);
+
+    out->stage_count = BOOT_STAGES;
+    out->worker_count = (uint32_t)nw;
+    out->timed = timed;
+    out->total_ms = boot_stage_total_ms();
+    bool masked = false;
+    for (unsigned s = 0; s < BOOT_STAGES; s++) {
+        const struct boot_stage_record *r = &copy[s];
+        struct hwinfo_boot_stage *o = &out->stages[s];
+        strlcpy(o->name, stages[s].name, sizeof o->name);
+        o->deadline_ms = stages[s].deadline_ms;
+        o->class = (uint32_t)stages[s].class;
+        if (timed && r->start_tsc != 0)
+            o->start_ms = boot_stage_tsc_to_ms(origin_tsc, r->start_tsc, tsc_hz);
+        if (timed && r->end_tsc != 0)
+            o->end_ms = boot_stage_tsc_to_ms(origin_tsc, r->end_tsc, tsc_hz);
+        uint64_t took = o->end_ms > o->start_ms ? o->end_ms - o->start_ms : 0;
+        bool all_finished = true;
+        for (size_t w = 0; w < nw; w++)
+            if (workers[w].stage == (enum boot_stage)s && workers[w].abandoned &&
+                !workers[w].finished)
+                all_finished = false;
+        o->outcome = abi_outcome_of_stage(
+            boot_stage_outcome_of((enum boot_stage)s, r, took, all_finished));
+        o->flags = (r->failed ? HWINFO_BOOT_STAGE_FAILED : 0) |
+                   (stages[s].contained ? HWINFO_BOOT_STAGE_CONTAINED : 0) |
+                   (r->overdue_reported ? HWINFO_BOOT_STAGE_WATCHDOG : 0);
+        if (root)
+            strlcpy(o->problem, r->problem, sizeof o->problem);
+        else
+            masked |= r->problem[0] != '\0';
+    }
+    for (size_t w = 0; w < nw; w++) {
+        const struct boot_stage_worker_record *r = &workers[w];
+        struct hwinfo_boot_worker *o = &out->workers[w];
+        strlcpy(o->name, r->name, sizeof o->name);
+        o->stage = (uint32_t)r->stage;
+        o->outcome = abi_outcome_of_worker(boot_stage_worker_outcome(r));
+        o->deadline_ms = r->deadline_ms;
+        if (timed && r->start_tsc != 0)
+            o->start_ms = boot_stage_tsc_to_ms(origin_tsc, r->start_tsc, tsc_hz);
+        if (timed && r->end_tsc != 0)
+            o->end_ms = boot_stage_tsc_to_ms(origin_tsc, r->end_tsc, tsc_hz);
+    }
+    spin_unlock_irqrestore(&copy_lock, outer);
+    if (masked)
+        out->h.flags |= HWINFO_FLAG_MASKED;
 }
 
 /* ------------------------------------------------------- hung stages -- */
@@ -483,6 +806,7 @@ void boot_stage_watch_hang(uint64_t now_ms, const char *boot_thread_wait)
     uint64_t ran_ms = hung ? now_ms - records[s].start_ms : 0;
     if (hung) {
         records[s].failed = true;
+        records[s].recovered = true;
         ksnprintf(records[s].problem, sizeof records[s].problem, "hung: %lu s", ran_ms / 1000);
     }
     spin_unlock_irqrestore(&lock, flags);

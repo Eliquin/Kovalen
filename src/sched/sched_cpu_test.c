@@ -426,6 +426,91 @@ KTEST(every_cpu_runs_threads_and_levels_share_by_weight)
     }
 }
 
+/*
+ * A newcomer after a long lone run (G2b, from an outside review). A LOW
+ * thread runs alone on each CPU for 1.5 s - never switched out for one of
+ * its own level, so charged only at the switches other work causes. Then
+ * an IDLE-level thread joins on each of those CPUs. Its level must join
+ * at the current time: from its first 200 ms on it gets its weight's
+ * share, 1 : 4 (a fifth), as in every later stretch. Before G2b it joined
+ * at the pass of the last turn given, which a lone run doesn't move:
+ * there it started the run's charge behind - up to a second at LOW's
+ * stride is 250 ms at IDLE's - and had the CPU to itself meanwhile.
+ * (LOW, not NORMAL, runs alone: the kernel's own NORMAL threads waking on
+ * that CPU would otherwise move the time on now and then, and hide it.)
+ * The thread that times it waits at HIGH, so its own wake-up (which
+ * switches the CPU it runs on) doesn't move that CPU's time either.
+ */
+/* The HIGH thread that times it (the test's own thread is a kernel
+ * thread without a process, whose priority is fixed). */
+static struct {
+    uint32_t newcomers;
+    struct thread *late[MAX_TEST_CPUS];
+    uint64_t got_ns, wall_ns;
+} joining;
+
+static int time_the_newcomers(void *argument)
+{
+    (void)argument;
+    thread_sleep_ms(1500);              /* each spinner runs alone, uncharged */
+    for (uint32_t i = 0; i < joining.newcomers; i++)
+        joining.late[i] = thread_create_at("newcomer", spin_until_stopped, NULL,
+                                           SCHED_PRIORITY_IDLE);
+    uint64_t start[MAX_TEST_CPUS] = { 0 };
+    for (uint32_t i = 0; i < joining.newcomers; i++)
+        start[i] = joining.late[i] != NULL ? thread_cpu_time_ns(joining.late[i]) : 0;
+    uint64_t wall0 = timer_uptime_ns();
+    thread_sleep_ms(200);
+    joining.got_ns = 0;
+    for (uint32_t i = 0; i < joining.newcomers; i++)
+        if (joining.late[i] != NULL)
+            joining.got_ns += thread_cpu_time_ns(joining.late[i]) - start[i];
+    joining.wall_ns = timer_uptime_ns() - wall0;
+    return 0;
+}
+
+KTEST(a_level_joining_after_a_long_lone_run_gets_its_share_at_once)
+{
+    uint32_t cpus = online_count();
+    if (cpus > MAX_TEST_CPUS)
+        cpus = MAX_TEST_CPUS;
+    /* With several CPUs the timing thread's CPU gets no newcomer (new
+     * threads go to the least loaded CPUs, not to one running HIGH). */
+    memset(&joining, 0, sizeof joining);
+    joining.newcomers = cpus > 1 ? cpus - 1 : 1;
+    static struct thread *lone[MAX_TEST_CPUS];
+    share_stop = false;
+    for (uint32_t i = 0; i < cpus; i++)
+        lone[i] = thread_create_at("lone spinner", spin_until_stopped, NULL,
+                                   SCHED_PRIORITY_LOW);
+    struct thread *timer = thread_create_at("newcomer timing", time_the_newcomers, NULL,
+                                            SCHED_PRIORITY_HIGH);
+    if (timer != NULL)
+        thread_join(timer);             /* (this thread sleeps meanwhile) */
+    __atomic_store_n(&share_stop, true, __ATOMIC_RELEASE);
+    bool made = timer != NULL;
+    for (uint32_t i = 0; i < cpus; i++) {
+        made &= lone[i] != NULL;
+        if (lone[i] != NULL)
+            thread_join(lone[i]);
+    }
+    for (uint32_t i = 0; i < joining.newcomers; i++) {
+        made &= joining.late[i] != NULL;
+        if (joining.late[i] != NULL)
+            thread_join(joining.late[i]);
+    }
+
+    /* Each newcomer's part of its CPU in its first ~200 ms, in percent:
+     * 20 by the weights; near 100 with the old burst. */
+    uint64_t span = joining.wall_ns * joining.newcomers;
+    uint64_t percent = joining.got_ns * 100 / (span > 0 ? span : 1);
+    kprintf("(%u CPU(s), %u newcomer(s): %lu%% of their CPUs in the first %lu ms) ", cpus,
+            joining.newcomers, percent, joining.wall_ns / NS_PER_MS);
+    KCHECK(made);
+    KCHECK(percent >= 5);               /* it runs: no starvation         */
+    KCHECK(percent <= 30);              /* and no burst (19-22 measured)  */
+}
+
 /* A stress of everything that moves threads around: ping-pong pairs that
  * wake each other through wait queues (with a timeout that would reveal a
  * lost wake-up), threads that yield and sleep for microseconds so they

@@ -703,13 +703,21 @@ static inline long input_read(int handle, struct input_event *out, size_t max,
 static inline int input_state(struct input_state *out)
 { return (int)syscall1(SYS_INPUT_STATE, out); }
 /* The pointer's speed, left-handed buttons, scroll direction (abi/input.h).
- * Setting it: root and the logged-in person (-EPERM), -EINVAL if invalid. */
+ * Setting it: root and the logged-in person's foreground program (-EPERM),
+ * not under the secure screen or a lock (-EBUSY), the key repeat not too
+ * often (-EAGAIN), -EINVAL if invalid. */
 static inline int input_config_get(struct input_config *out)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, out); }
 static inline int input_config_set(const struct input_config *config)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_SET, config); }
+/* Who has the keyboard (abi/input.h, struct input_owner): the program's
+ * pid, its agent, the secure screen or a lock, a program barred by
+ * Ctrl+Alt+Backspace. Anyone may ask. */
+static inline int input_owner_get(struct input_owner *out)
+{ return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER, out); }
 /* Switch the keyboard layout ("us", "de"...), as `keymap` does: -ENOENT
- * for an unknown one; root and the logged-in person (-EPERM). */
+ * for an unknown one; root and the logged-in person's foreground program
+ * (-EPERM), not under the secure screen or a lock (-EBUSY). */
 static inline int input_set_layout(const char *name)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_SET_LAYOUT, name); }
 

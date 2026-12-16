@@ -1262,3 +1262,72 @@ int licence_index_parse(const char *text, size_t length, struct licence_entry *o
         count++;
     return count;
 }
+
+/* ------------------------------------------------- your own randomness -- */
+
+uint32_t randomness_earned_bits(const struct hwinfo_random *start, const struct hwinfo_random *now,
+                                int source)
+{
+    uint32_t count = now->source_count < start->source_count ? now->source_count
+                                                             : start->source_count;
+    if (count > HWINFO_RANDOM_SOURCES_MAX)
+        count = HWINFO_RANDOM_SOURCES_MAX;
+    uint64_t eighths = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (source >= 0 && (uint32_t)source != i)
+            continue;
+        uint64_t a = start->sources[i].earned_eighths, b = now->sources[i].earned_eighths;
+        if (b > a)
+            eighths += b - a;
+    }
+    uint64_t bits = eighths / 8;
+    return bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
+}
+
+uint32_t randomness_seconds_left(uint32_t earned, uint32_t goal, uint32_t caps_per_s)
+{
+    if (earned >= goal || caps_per_s == 0)
+        return 0;
+    uint32_t rest = goal - earned;
+    return rest / caps_per_s + (rest % caps_per_s != 0);
+}
+
+const char *randomness_seed_text(uint32_t state)
+{
+    switch (state) {
+    case HWINFO_RANDOM_SEED_NOT_YET:       return "None: no system disk to keep one on";
+    case HWINFO_RANDOM_SEED_NONE:          return "None yet: one is kept from now on";
+    case HWINFO_RANDOM_SEED_COUNTED:       return "Fresh from the last shutdown: used and counted";
+    case HWINFO_RANDOM_SEED_NOT_CLEAN:     return "Mixed in, not counted: the last start "
+                                                  "ended without saving one";
+    case HWINFO_RANDOM_SEED_OTHER_MACHINE: return "Mixed in, not counted: it was written on "
+                                                  "another computer";
+    case HWINFO_RANDOM_SEED_SEEN_BEFORE:   return "Mixed in, not counted: it had been read "
+                                                  "before";
+    case HWINFO_RANDOM_SEED_NOT_REPLACED:  return "Mixed in, not counted: it could not be "
+                                                  "replaced first";
+    case HWINFO_RANDOM_SEED_DAMAGED:       return "Damaged: not used, and replaced";
+    case HWINFO_RANDOM_SEED_UNREADABLE:    return "The disk would not read it: not used";
+    case HWINFO_RANDOM_SEED_READ_ONLY:     return "None: the system disk takes no writes";
+    default:                               return "Unknown";
+    }
+}
+
+void randomness_status_text(const struct hwinfo_random *r, char *out, size_t size)
+{
+    bool ready = (r->flags & HWINFO_RANDOM_READY) != 0;
+    const char *cpu = r->cpu_source == HWINFO_RANDOM_CPU_RDSEED ? "RDSEED"
+                    : r->cpu_source == HWINFO_RANDOM_CPU_RDRAND ? "RDRAND" : NULL;
+    if (!ready) {
+        snprintf(out, size, "Not ready yet: %u of %u bits", r->credited_bits,
+                 r->ready_bits > 0 ? r->ready_bits : (uint32_t)RANDOMNESS_GOAL_BITS);
+    } else if ((r->flags & HWINFO_RANDOM_CPU_COUNTED) && cpu != NULL) {
+        snprintf(out, size, "Ready: the processor's generator (%s) seeded it at startup", cpu);
+    } else if (r->flags & HWINFO_RANDOM_SEED_TRUSTED) {
+        snprintf(out, size, "Ready: seeded by the seed saved at the last shutdown");
+    } else if (r->input_bits >= r->jitter_bits) {
+        snprintf(out, size, "Ready: seeded by your own typing and movements");
+    } else {
+        snprintf(out, size, "Ready: seeded by the processor's timing at startup");
+    }
+}

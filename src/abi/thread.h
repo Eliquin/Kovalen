@@ -54,6 +54,16 @@
  *                   thread has stopped using its stack, so a waiter may
  *                   free the stack once the word is 0. (Not when the
  *                   whole program ends: nobody is left to wait.)
+ *                   If the word can't be written then (unmapped, or
+ *                   made read-only, before the thread ended) it is left
+ *                   as it was, but one sleeper on that address is still
+ *                   woken, so a joiner never waits for good: it finds
+ *                   the word not 0 and must not take that to mean the
+ *                   thread still runs. The kernel log says so, once per
+ *                   program, with the program and the address (G4b). A
+ *                   sleeper on a word in SHARED memory that was unmapped
+ *                   is not reached that way (its futex was named by the
+ *                   object, see below): it waits for its timeout.
  *       This is what musl's pthread_create needs (Linux's clone with
  *       CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID). The same errors as
  *       THREAD_CREATE, -EFAULT for an unwritable set_id, -EINVAL for a
@@ -118,8 +128,13 @@
  *       has the ones to move woken instead (correct, only less
  *       efficient). Linux's FUTEX_REQUEUE and FUTEX_CMP_REQUEUE.
  *
- * A futex address is private to its program: the same shared memory
- * mapped by two programs gives two different futexes.
+ * WHICH FUTEX AN ADDRESS NAMES (K42): in private memory (the stack, the
+ * heap, a private mapping, a private file mapping) the futex is the
+ * program's own, named by its address space and the address. In shared
+ * memory or a SHARED file mapping (abi/memory.h) it is named by the
+ * object and the offset in it, so two programs that map the same object,
+ * at any address, wait on and wake the same futex. A shared mapping
+ * keeps the object alive while a futex on it is in use.
  *
  * PRIORITIES (SYS_SCHED)
  * Four levels. Every level gets a share of the processor while it has

@@ -18,7 +18,9 @@
  *   sched.parallel the same mutex and the same spinlock from 1, 2 and 4
  *                  threads; 1, 2 and 4 pairs of threads in round trips at
  *                  once (every block and wake takes the one wait_lock:
- *                  the outside review's likely bottleneck); yields.
+ *                  the outside review's likely bottleneck); yields. With
+ *                  the lock counters of the spinlock and mutex runs as
+ *                  values (sync/sync_stats.h, G2c: MUTEX_SPIN_NS).
  *
  *   sched.futex    the futex table (sync/futex.c, K363): FUTEX_WAKE of a
  *                  word nobody sleeps on - the hash, the bucket lock and
@@ -39,6 +41,7 @@
 #include "sync/mutex.h"
 #include "sync/semaphore.h"
 #include "sync/futex.h"
+#include "sync/sync_stats.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "abi/clock.h"
@@ -321,10 +324,38 @@ KBENCH(sched_parallel)
                                          "round_trips_4_pairs" };
     static const char *const yield[] = { "yield_1_thread", "yield_2_threads",
                                          "yield_4_threads" };
+    struct sync_stats s0, s1;
+    sync_stats_get(&s0);
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, spin[i], counts[i], par_spin, NULL);
+    sync_stats_get(&s1);
+    kbench_value(kb, "spinlock_runs_contended", "count",
+                 s1.total.spin_contended - s0.total.spin_contended);
+    uint64_t spins = s1.total.spin_timed - s0.total.spin_timed;
+    kbench_value(kb, "spinlock_runs_mean_wait", "ns",
+                 spins ? (s1.spin_wait_ns - s0.spin_wait_ns) / spins : 0);
+
+    /* What the mutex runs did (sync/sync_stats.h): how often a waiter
+     * got it by spinning, how long that took, how often MUTEX_SPIN_NS ran
+     * out first, and how often it slept - the numbers MUTEX_SPIN_NS is
+     * judged by (G2c). Values, not judged. */
+    sync_stats_get(&s0);
     for (int i = 0; i < 3; i++)
         kbench_parallel(kb, mutex[i], counts[i], par_mutex, NULL);
+    sync_stats_get(&s1);
+    uint64_t timed = s1.total.mutex_spin_timed - s0.total.mutex_spin_timed;
+    kbench_value(kb, "mutex_runs_spins", "count",
+                 s1.total.mutex_spins - s0.total.mutex_spins);
+    kbench_value(kb, "mutex_runs_spin_taken", "count",
+                 s1.total.mutex_spin_taken - s0.total.mutex_spin_taken);
+    kbench_value(kb, "mutex_runs_spin_mean", "ns",
+                 timed ? (s1.mutex_spin_ns - s0.mutex_spin_ns) / timed : 0);
+    kbench_value(kb, "mutex_runs_spin_budget_out", "count",
+                 s1.total.mutex_spin_budget_out - s0.total.mutex_spin_budget_out);
+    kbench_value(kb, "mutex_runs_sleeps", "count",
+                 s1.total.mutex_sleeps - s0.total.mutex_sleeps);
+    kbench_value(kb, "mutex_runs_handoffs", "count",
+                 s1.total.mutex_handoffs - s0.total.mutex_handoffs);
 
     struct pingpong *pairs = kzalloc(4 * sizeof *pairs);
     int started = 0;

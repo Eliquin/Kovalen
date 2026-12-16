@@ -91,7 +91,7 @@ static void out_padded(struct emitter *e, const struct format_spec *spec,
  */
 static void out_number(struct emitter *e, const struct format_spec *spec,
                        uint64_t value, unsigned base, bool uppercase,
-                       const char *prefix)
+                       const char *prefix, bool octal_alternate)
 {
     const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char buffer[24];        /* 2^64 has 22 octal digits: enough room */
@@ -107,6 +107,12 @@ static void out_number(struct emitter *e, const struct format_spec *spec,
 
     /* Precision = minimum number of digits (leading zeros). */
     size_t zeros = spec->has_precision && spec->precision > len ? spec->precision - len : 0;
+    /* '#' with %o: C asks for a first digit of 0, by raising the
+     * precision - not a "0" added in front of digits that already start
+     * with one (G8c: "%#.8o" of 0125406 gave "000125406", one 0 too
+     * many; the host test against the C library found it). */
+    if (octal_alternate && zeros == 0 && (len == 0 || buffer[len - 1] != '0'))
+        zeros = 1;
     size_t prefix_len = strlen(prefix);
     size_t total = prefix_len + zeros + len;
     size_t padding = spec->width > total ? spec->width - total : 0;
@@ -260,7 +266,7 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
              * so negate in unsigned math instead. */
             uint64_t magnitude = v < 0 ? -(uint64_t)v : (uint64_t)v;
             const char *sign = v < 0 ? "-" : spec.plus ? "+" : spec.space ? " " : "";
-            out_number(&e, &spec, magnitude, 10, false, sign);
+            out_number(&e, &spec, magnitude, 10, false, sign, false);
             break;
         }
         case 'u':
@@ -275,13 +281,14 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
             unsigned base = letter == 'u' ? 10 : letter == 'o' ? 8 : 16;
             const char *prefix = "";
             if (spec.alternate && v != 0)
-                prefix = letter == 'x' ? "0x" : letter == 'X' ? "0X" : letter == 'o' ? "0" : "";
-            out_number(&e, &spec, v, base, letter == 'X', prefix);
+                prefix = letter == 'x' ? "0x" : letter == 'X' ? "0X" : "";
+            out_number(&e, &spec, v, base, letter == 'X', prefix,
+                       spec.alternate && letter == 'o');
             break;
         }
         case 'p': {
             uintptr_t v = (uintptr_t)va_arg(ap, void *);
-            out_number(&e, &spec, v, 16, false, "0x");
+            out_number(&e, &spec, v, 16, false, "0x", false);
             break;
         }
         case '%':

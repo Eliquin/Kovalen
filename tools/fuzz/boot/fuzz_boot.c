@@ -13,7 +13,15 @@
  *            (a file's address and size, the direct map's offset, a
  *            region's base) and then a file's path: boot_module_add and
  *            its checks, boot_module_location, boot_memory_region_fix,
- *            boot_efi_region_problem, the command line copy.
+ *            boot_efi_region_problem, boot_efi_map_problem, the command
+ *            line copy.
+ *   2 seed   the input is the saved random seed's file, or its ledger, as
+ *            a damaged or hostile system volume could hold them (lib/
+ *            random_seed_file.h; not a boot file, but the same kind of
+ *            small pure reader of a disk's bytes, so it lives here): both
+ *            parsers, then the judge on what parsed. A file that parses
+ *            must be exactly what the encoder makes of what was read - no
+ *            two byte strings mean the same seed.
  *
  * Besides the sanitizers (any read past the input, any overflow the
  * compiler can see), each target checks the functions' promises and traps
@@ -28,6 +36,7 @@
 #include <string.h>
 #include "boot/boot_info.h"
 #include "boot/boot_policy.h"
+#include "lib/random_seed_file.h"
 
 #ifndef FUZZ_KIND
 #define FUZZ_KIND 0
@@ -180,6 +189,12 @@ static void fuzz_path(const uint8_t *data, size_t size)
         (file_size == 0 || base % 4096 != 0 ||
          file_size > (BOOT_PHYSICAL_LIMIT - base) / 4096))
         __builtin_trap();
+    /* The EFI map's own place (G3c), against a limit made of `hhdm`: a
+     * map passed is non-empty and ends at or below the limit in force. */
+    uint64_t limit = hhdm == 0 || hhdm > BOOT_PHYSICAL_LIMIT ? BOOT_PHYSICAL_LIMIT : hhdm;
+    if (boot_efi_map_problem(base, file_size, hhdm) == NULL &&
+        (file_size == 0 || base >= limit || file_size > limit - base))
+        __builtin_trap();
 
     /* The path: as given (a C string ends at its first '\0'). */
     char *path = string_copy(data, size);
@@ -219,12 +234,49 @@ static void fuzz_path(const uint8_t *data, size_t size)
     free(path);
 }
 
+static void fuzz_seed(const uint8_t *data, size_t size)
+{
+    struct random_seed_record r;
+    memset(&r, 0xEE, sizeof r);
+    enum random_seed_parse p = random_seed_parse(data, size, &r);
+    if (p > RANDOM_SEED_BAD_FIELD)
+        __builtin_trap();
+    if (p == RANDOM_SEED_PARSED) {
+        uint8_t again[RANDOM_SEED_FILE_SIZE];
+        random_seed_encode(&r, again);
+        if (size != sizeof again || memcmp(again, data, size) != 0)
+            __builtin_trap();
+        if (r.origin < RANDOM_SEED_ORIGIN_BOOT || r.origin > RANDOM_SEED_ORIGIN_SHUTDOWN ||
+            (r.flags & ~RANDOM_SEED_FLAGS) != 0 || r.generation == 0)
+            __builtin_trap();
+        /* The judge, with a ledger or without one (none: never new). */
+        bool with = (r.nonce[0] & 1) != 0;
+        struct random_seed_ledger l = { .consumed = r.nonce[1] };
+        enum random_seed_verdict v = random_seed_judge(&r, with ? &l : NULL, r.machine);
+        if (v > RANDOM_SEED_SEEN_BEFORE || (!with && v != RANDOM_SEED_SEEN_BEFORE) ||
+            (with && r.generation <= l.consumed && v != RANDOM_SEED_SEEN_BEFORE))
+            __builtin_trap();
+    }
+    struct random_seed_ledger l;
+    p = random_seed_ledger_parse(data, size, &l);
+    if (p > RANDOM_SEED_BAD_FIELD)
+        __builtin_trap();
+    if (p == RANDOM_SEED_PARSED) {
+        uint8_t again[RANDOM_SEED_LEDGER_SIZE];
+        random_seed_ledger_encode(&l, again);
+        if (size != sizeof again || memcmp(again, data, size) != 0)
+            __builtin_trap();
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
 #if FUZZ_KIND == 0
     fuzz_list(data, size);
-#else
+#elif FUZZ_KIND == 1
     fuzz_path(data, size);
+#else
+    fuzz_seed(data, size);
 #endif
     return 0;
 }

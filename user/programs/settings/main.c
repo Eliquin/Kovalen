@@ -975,6 +975,10 @@ static void on_pointer(const struct input_event *e)
         ui.dirty |= DIRTY_SIDEBAR;
     }
 
+    /* A page that follows the pointer (Security's training area). */
+    if (!sheet && current()->pointer != NULL && gfx_rect_contains(l.panel, e->x, e->y))
+        current()->pointer(e->x, e->y);
+
     /* The page's controls. */
     const struct control *c = control_at(e->x, e->y);
     int hid = c != NULL && c->enabled ? c->id : -1;

@@ -706,7 +706,8 @@ int keepfiles_start(const struct disk_keep_request *req, const struct cred *who)
 {
     if (!cred_is_root(who))
         return -EPERM;
-    if (req->sectors % PT_ALIGN != 0 || req->use_existing > 1)
+    /* reserved: 0 (APPS-SDK.md, "Reserved fields"; G4b: not looked at). */
+    if (req->sectors % PT_ALIGN != 0 || req->use_existing > 1 || req->reserved != 0)
         return -EINVAL;
     mutex_lock(&lock);
     bool busy = running;

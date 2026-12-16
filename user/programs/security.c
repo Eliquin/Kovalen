@@ -9,6 +9,10 @@
  *   security check PATH               would a program there run?
  *   security log [COUNT]              root: the newest security events
  *   security report TEXT...           add a line to the security log
+ *   security verify [--report]        root: check the store's logs' chains
+ *                                     (lib/log_chain.h): the first broken
+ *                                     link of each, cut lines, restarts;
+ *                                     --report: versioned key=value lines
  *
  * Programs run only from /bin (the boot image) and the places root
  * allowed; the kernel refuses everything else (src/security/policy.c).
@@ -17,6 +21,7 @@
 #include "kovalen.h"
 #include "security.h"
 #include "lib/time.h"
+#include "lib/log_chain.h"
 
 static const char *kind_name(uint32_t kind)
 {
@@ -133,10 +138,215 @@ static void explain(const char *what, int err)
         printf("%s: %s\n", what, error_name(err));
 }
 
+/* ------------------------------------------------------- security verify -- */
+
+/*
+ * Every log of the store (security.log, reports.log, agent-UID-NAME.log),
+ * each from its oldest copy (NAME.old.4) to NAME itself, line by line
+ * through log_chain_verify (G8c). What it finds is said in words, and
+ * with --report as one versioned line per log a program can read:
+ *
+ *   verify v1 log=security.log files=3 lines=812 linked=812 before_chain=0
+ *     cut=0 restarts=0 broken=0 started_mid_chain=1 cut_at_end=0
+ *     first_broken=- first_restart=- first_cut=- result=intact
+ *
+ * (one line; fields only ever added at the end). result: intact;
+ * broken (a link that doesn't check, or an unchained line nothing
+ * attests); or restarted (the chain starts again somewhere: a writer
+ * could not read the log's end - or someone made it look so, so the
+ * lines before can't be vouched for). Exit 1 unless every log is intact.
+ * Lines an interrupted write left, attested by the next write, are
+ * reported but break nothing.
+ */
+#define VERIFY_LOGS_MAX 128
+
+static char verify_line[LOG_CHAIN_LINE_MAX + 1];
+static char verify_chunk[4096];
+
+/* One file's lines into v; false (with a message) if it can't be read. */
+static bool verify_file(struct log_chain_verify *v, const char *path, const char *name,
+                        bool *exists)
+{
+    int h = file_open(path, FILE_READ);
+    *exists = h != -ENOENT;
+    if (h == -ENOENT)
+        return true;
+    if (h < 0) {
+        printf("security verify: can't read %s: %s\n", path, error_name(h));
+        return false;
+    }
+    size_t used = 0;
+    bool overlong = false;
+    uint64_t number = 0;
+    long n;
+    while ((n = file_read(h, verify_chunk, sizeof verify_chunk)) > 0) {
+        for (long i = 0; i < n; i++) {
+            char c = verify_chunk[i];
+            if (c != '\n') {
+                if (used < sizeof verify_line - 1)
+                    verify_line[used++] = c;
+                else
+                    overlong = true;    /* longer than any line of ours */
+                continue;
+            }
+            number++;
+            /* An overlong line is fed as itself cut short: no link. */
+            log_chain_verify_line(v, name, number, verify_line,
+                                  overlong ? 0 : used, true);
+            used = 0;
+            overlong = false;
+        }
+    }
+    handle_close(h);
+    if (n < 0) {
+        printf("security verify: reading %s failed: %s\n", path, error_name((int)n));
+        return false;
+    }
+    if (used > 0 || overlong)
+        log_chain_verify_line(v, name, ++number, verify_line, overlong ? 0 : used, false);
+    return true;
+}
+
+static void place_text(const struct log_chain_place *p, uint64_t count, char *out, size_t size)
+{
+    if (count == 0)
+        snprintf(out, size, "-");
+    else
+        snprintf(out, size, "%s:%lu", p->file, (unsigned long)p->line);
+}
+
+/* One log, all its copies. 1 if broken, 0 if not, -1 if unreadable. */
+static int verify_log(const char *store, const char *log, bool report)
+{
+    struct log_chain_verify v;
+    log_chain_verify_begin(&v);
+    unsigned files = 0;
+    for (unsigned copy = SECURITY_LOG_KEEP + 1; copy-- > 0;) {
+        char name[FILE_NAME_MAX], path[FILE_PATH_MAX];
+        if (copy == 0)
+            snprintf(name, sizeof name, "%s", log);
+        else if (copy == 1)
+            snprintf(name, sizeof name, "%s.old", log);
+        else
+            snprintf(name, sizeof name, "%s.old.%u", log, copy);
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", store, name) >= sizeof path)
+            return -1;
+        bool exists;
+        if (!verify_file(&v, path, name, &exists))
+            return -1;
+        files += exists ? 1 : 0;
+    }
+    log_chain_verify_end(&v);
+    bool broken = v.broken > 0;
+    const char *result = broken ? "broken" : v.restarts > 0 ? "restarted" : "intact";
+    char where_broken[LOG_CHAIN_PLACE + 24], where_restart[LOG_CHAIN_PLACE + 24];
+    char where_cut[LOG_CHAIN_PLACE + 24];
+    place_text(&v.first_broken, v.broken, where_broken, sizeof where_broken);
+    place_text(&v.first_restart, v.restarts, where_restart, sizeof where_restart);
+    place_text(&v.first_cut, v.cut, where_cut, sizeof where_cut);
+    if (report) {
+        printf("verify v1 log=%s files=%u lines=%lu linked=%lu before_chain=%lu cut=%lu "
+               "restarts=%lu broken=%lu started_mid_chain=%d cut_at_end=%d first_broken=%s "
+               "first_restart=%s first_cut=%s result=%s\n", log, files,
+               (unsigned long)v.lines, (unsigned long)v.linked, (unsigned long)v.before_chain,
+               (unsigned long)v.cut, (unsigned long)v.restarts, (unsigned long)v.broken,
+               v.started_mid_chain ? 1 : 0, v.cut_at_end ? 1 : 0, where_broken, where_restart,
+               where_cut, result);
+        return broken || v.restarts > 0 ? 1 : 0;
+    }
+    if (broken)
+        printf("%s: BROKEN - the first broken link is at %s: a line there was edited, "
+               "removed or put in (%lu broken link(s) in all)\n", log, where_broken,
+               (unsigned long)v.broken);
+    else if (v.restarts > 0)
+        printf("%s: restarted - %lu linked line(s) in %u file(s), but see below\n", log,
+               (unsigned long)v.linked, files);
+    else if (v.linked == 0)
+        printf("%s: no linked lines yet (%lu line(s) from before the chain began)\n", log,
+               (unsigned long)v.before_chain);
+    else
+        printf("%s: intact, %lu linked line(s) in %u file(s)%s\n", log,
+               (unsigned long)v.linked, files,
+               v.started_mid_chain ? " (its start was rotated away)" : "");
+    if (v.before_chain > 0 && v.linked > 0)
+        printf("  %lu line(s) from before the chain began (written before it existed)\n",
+               (unsigned long)v.before_chain);
+    if (v.restarts > 0)
+        printf("  NOT PROVEN: the chain starts again at %s (%lu time(s)): a writer could "
+               "not read where the log ended - or someone made it look so; the lines before "
+               "can't be vouched for\n", where_restart, (unsigned long)v.restarts);
+    if (v.cut > 0)
+        printf("  %lu cut line(s), the first at %s: a power cut while writing%s\n",
+               (unsigned long)v.cut, where_cut,
+               v.cut_at_end ? " (the last line)" : ", or a line added by hand");
+    return broken || v.restarts > 0 ? 1 : 0;
+}
+
+static int verify(bool report)
+{
+    struct security_status s;
+    int err = security_status(&s);
+    if (err < 0) {
+        printf("security verify: %s\n", error_name(err));
+        return 2;
+    }
+    if (!(s.flags & SECURITY_STATUS_STORE)) {
+        printf("security verify: there is no security store (no system disk): the logs "
+               "are only in memory ('security log')\n");
+        return 2;
+    }
+    int h = file_open(s.store, FILE_READ | FILE_DIRECTORY);
+    if (h == -EACCES || h == -EPERM) {
+        printf("security verify: only root may read the security store "
+               "('sudo security verify')\n");
+        return 2;
+    }
+    if (h < 0) {
+        printf("security verify: can't list %s: %s\n", s.store, error_name(h));
+        return 2;
+    }
+    /* The logs: every NAME.log (its copies are NAME.log.old...). */
+    static char logs[VERIFY_LOGS_MAX][FILE_NAME_MAX];
+    unsigned count = 0;
+    bool too_many = false;
+    struct file_entry e;
+    int r;
+    while ((r = dir_read(h, &e)) > 0) {
+        size_t len = strnlen(e.name, sizeof e.name);
+        if (e.type != FILE_TYPE_FILE || len < 5 || strcmp(e.name + len - 4, ".log") != 0)
+            continue;
+        if (count == VERIFY_LOGS_MAX) {
+            too_many = true;
+            continue;
+        }
+        memcpy(logs[count], e.name, len + 1);
+        count++;
+    }
+    handle_close(h);
+    if (r < 0) {
+        printf("security verify: listing %s failed: %s\n", s.store, error_name(r));
+        return 2;
+    }
+    int status = 0;
+    for (unsigned i = 0; i < count; i++) {
+        int result = verify_log(s.store, logs[i], report);
+        if (result < 0)
+            status = 2;
+        else if (result > 0 && status == 0)
+            status = 1;
+    }
+    if (count == 0)
+        printf("security verify: no logs in %s yet\n", s.store);
+    if (too_many)
+        printf("security verify: more than %d logs; the first %d were checked\n",
+               VERIFY_LOGS_MAX, VERIFY_LOGS_MAX);
+    return status;
+}
+
 static int usage(void)
 {
     printf("Usage: security [allow PATH [--removable] | disallow PATH | check PATH |\n"
-           "                log [COUNT] | report TEXT]\n");
+           "                log [COUNT] | report TEXT | verify [--report]]\n");
     return 2;
 }
 
@@ -193,6 +403,11 @@ int main(int argc, char **argv)
             }
         }
         return show_log(count > 128 ? 128 : count);
+    }
+    if (strcmp(what, "verify") == 0 && argc <= 3) {
+        if (argc == 3 && strcmp(argv[2], "--report") != 0)
+            return usage();
+        return verify(argc == 3);
     }
     if (strcmp(what, "report") == 0 && argc >= 3) {
         char text[SECURITY_REPORT_MAX];

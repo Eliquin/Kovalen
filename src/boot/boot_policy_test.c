@@ -145,7 +145,14 @@ KTEST(boot_policy_is_chosen_at_build_and_only_tightened_at_boot)
     KCHECK(ignored);                            /* said, never done */
     KCHECK_EQ(boot_policy_choose(BOOT_POLICY_RELEASE, NULL, &ignored), BOOT_POLICY_RELEASE);
     KCHECK(!ignored);
-    KCHECK_EQ(boot_policy_choose((enum boot_policy)0, NULL, &ignored), BOOT_POLICY_DEVELOPMENT);
+    /* G3c: a built policy that is neither fails CLOSED - release, with
+     * bootpolicy=development ignored, as for a release build. */
+    KCHECK_EQ(boot_policy_choose((enum boot_policy)0, NULL, &ignored), BOOT_POLICY_RELEASE);
+    KCHECK(!ignored);
+    KCHECK_EQ(boot_policy_choose((enum boot_policy)7, "bootpolicy=development", &ignored),
+              BOOT_POLICY_RELEASE);
+    KCHECK(ignored);
+    KCHECK(strcmp(boot_policy_name((enum boot_policy)7), "release") == 0);
     /* This kernel - the test ISO's - is a development build. */
     KCHECK_EQ(boot_policy_built(), BOOT_POLICY_DEVELOPMENT);
     KCHECK(strcmp(boot_policy_name(BOOT_POLICY_RELEASE), "release") == 0);
@@ -179,6 +186,12 @@ KTEST(boot_policy_release_ignores_the_options_that_weaken)
         KCHECK(!boot_policy_takes_weakening(BOOT_POLICY_DEVELOPMENT, NULL, w, &ignored));
         KCHECK(!ignored);
     }
+    /* G3c: a built policy that is neither takes none of them either (it
+     * counts as release), and shows none as in effect. */
+    KCHECK(!boot_policy_takes_weakening((enum boot_policy)0, "iommu=off", "iommu=off", &ignored));
+    KCHECK(ignored);
+    KCHECK(!boot_policy_takes_weakening((enum boot_policy)3, "iommu=off", "iommu=off", &ignored));
+    KCHECK(ignored);
     /* The gates are never in the list: they work on both builds. */
     for (size_t j = 0; boot_policy_weakening[j] != NULL; j++) {
         KCHECK(strcmp(boot_policy_weakening[j], "nvme=rw") != 0);
@@ -204,6 +217,8 @@ KTEST(boot_policy_release_ignores_the_options_that_weaken)
     KCHECK_EQ(boot_policy_options_in_effect(BOOT_POLICY_RELEASE, "nvme=rw usbdisk=rw", out, 12),
               7u);
     KCHECK_STR_EQ(out, "nvme=rw");
+    boot_policy_options_in_effect((enum boot_policy)0, "quiet iommu=off nvme=rw", out, sizeof out);
+    KCHECK_STR_EQ(out, "quiet nvme=rw");                    /* unknown: as release */
     KCHECK_EQ(boot_policy_options_in_effect(BOOT_POLICY_RELEASE, NULL, out, sizeof out), 0u);
     KCHECK(out[0] == '\0');
 
@@ -540,6 +555,11 @@ KTEST(boot_policy_a_changed_critical_file_fails_closed)
         KCHECK_EQ(r.verdict, BOOT_VERDICT_DEGRADED);
         KCHECK(r.fails_closed);
         KCHECK_EQ(outcome_of(&sc, critical[i]), BOOT_FILE_CHANGED);
+        /* G3c: a policy that is neither judges as release: closed. */
+        load(&sc, critical[i], NULL, NULL, false);
+        judge((enum boot_policy)0, true, &sc, &r);
+        KCHECK_EQ(r.verdict, BOOT_VERDICT_RESCUE);
+        KCHECK_EQ(r.policy, BOOT_POLICY_RELEASE);
     }
     /* The kernel: the reason says it is the kernel. */
     load(&sc, "/boot/kernel.elf", NULL, NULL, false);

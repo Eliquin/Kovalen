@@ -17,6 +17,8 @@
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/tlb_stats.h"
 #include "sched/preempt.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -809,4 +811,201 @@ KTEST(vmm_full_kernel_area_reuses_deferred_blocks_after_a_flush)
     KCHECK(full == NULL);
     KCHECK(again != NULL);
     KCHECK(s1.kva_purges > s0.kva_purges);
+}
+
+/*
+ * A stale translation after a deferred free (G1b, from an outside review):
+ * free, access, purge, allocate - with readers on the other CPUs.
+ *
+ * Readers keep reading the first word of a kernel block, so their CPUs
+ * hold its translation. The block is freed (deferred: not present, its
+ * frame still held), read on (a reader may still see the OLD bytes
+ * through its cached translation, or fault - nothing else), purged (from
+ * then on every read faults, on every CPU), and its frame allocated
+ * again and filled with new bytes: no reader may ever see those. The
+ * promise checked is the one DEFERRED FREES (vmm.c) makes: no frame is
+ * reused while any CPU may still translate to it. With TEST_SMP=1 the
+ * one reader shares the CPU (the freeing CPU's own invlpg is checked).
+ */
+#define STALE_OLD 0x01D0B1E55ED0C0DEull     /* the block's bytes            */
+#define STALE_NEW 0x2EE0FFEEDEADBEEFull     /* its frame's next owner's      */
+enum { STALE_READERS_MAX = 3 };
+enum stale_phase { STALE_MAPPED, STALE_FREED, STALE_PURGED, STALE_REUSED, STALE_STOP };
+
+static struct {
+    uint64_t *block;
+    uint32_t phase;                     /* enum stale_phase; atomic          */
+    struct {
+        uint64_t reads;                 /* atomic: the main side waits on it */
+        uint64_t old_after_purge;       /* the old bytes after the purge     */
+        uint64_t new_seen;              /* the next owner's bytes: a leak    */
+        uint64_t wrong;                 /* anything else, before the purge   */
+        uint64_t elsewhere;             /* after the purge: the ADDRESS was
+                                         * given to another allocation and
+                                         * shows its bytes - not our frame
+                                         * (it holds only OLD, then NEW)     */
+        uint64_t early_faults;          /* faults before the free            */
+        uint64_t faults_freed;          /* faults between free and purge     */
+        uint64_t old_freed;             /* old bytes between free and purge  */
+        uint64_t faults_after_purge;
+        uint64_t cpus_seen;             /* bit per CPU it read on            */
+    } reader[STALE_READERS_MAX];
+} stale;
+
+static int stale_reader(void *argument)
+{
+    uint32_t me = (uint32_t)(uintptr_t)argument;
+    for (;;) {
+        /* The phase BEFORE the read: a purge that returned before this
+         * load has removed every CPU's translation. */
+        uint32_t phase = __atomic_load_n(&stale.phase, __ATOMIC_ACQUIRE);
+        if (phase == STALE_STOP)
+            break;
+        uint64_t value = 0;
+        uint64_t flags = irq_save();    /* (the CPU it read on, exactly) */
+        int err = probe_read_u64(stale.block, &value);
+        uint32_t cpu = this_cpu_index();
+        irq_restore(flags);
+        stale.reader[me].cpus_seen |= 1ull << (cpu % 64);
+        if (err == 0 && value == STALE_NEW)
+            stale.reader[me].new_seen++;
+        else if (err == 0 && value != STALE_OLD && phase >= STALE_PURGED)
+            stale.reader[me].elsewhere++;
+        else if (err == 0 && value != STALE_OLD)
+            stale.reader[me].wrong++;
+        else if (err == 0 && phase >= STALE_PURGED)
+            stale.reader[me].old_after_purge++;
+        else if (err == 0 && phase == STALE_FREED)
+            stale.reader[me].old_freed++;
+        else if (err != 0 && phase == STALE_MAPPED)
+            stale.reader[me].early_faults++;
+        else if (err != 0 && phase == STALE_FREED)
+            stale.reader[me].faults_freed++;
+        else if (err != 0)
+            stale.reader[me].faults_after_purge++;
+        __atomic_add_fetch(&stale.reader[me].reads, 1, __ATOMIC_RELEASE);
+        /* A short pause: four CPUs probing without a break starve the
+         * emulator's timers (as sched_cpu_test.c's clock readers). */
+        for (int i = 0; i < 64; i++)
+            cpu_relax();
+    }
+    return 0;
+}
+
+/* Let every reader do `more` reads from now (up to 5 s). */
+static bool stale_let_readers_read(uint32_t readers, uint64_t more)
+{
+    uint64_t target[STALE_READERS_MAX];
+    for (uint32_t i = 0; i < readers; i++)
+        target[i] = __atomic_load_n(&stale.reader[i].reads, __ATOMIC_ACQUIRE) + more;
+    uint64_t deadline = timer_uptime_ns() + 5000000000ull;
+    for (uint32_t i = 0; i < readers; i++)
+        while (__atomic_load_n(&stale.reader[i].reads, __ATOMIC_ACQUIRE) < target[i]) {
+            if (timer_uptime_ns() > deadline)
+                return false;
+            thread_yield();
+        }
+    return true;
+}
+
+KTEST(vmm_no_cpu_sees_a_freed_frame_through_a_stale_translation)
+{
+    uint32_t cpus = 0;
+    for (uint64_t online = smp_online_cpus(); online != 0; online &= online - 1)
+        cpus++;
+    uint32_t readers = cpus > 1 ? cpus - 1 : 1;
+    if (readers > STALE_READERS_MAX)
+        readers = STALE_READERS_MAX;
+    memset(&stale, 0, sizeof stale);
+    vmm_kva_purge();                    /* an empty list: ours is the only block */
+    stale.block = vmm_alloc(1, VMM_WRITE);
+    KCHECK(stale.block != NULL);
+    phys_addr_t frame = PHYS_NULL;
+    KCHECK(vmm_query(vmm_kernel_space(), (uintptr_t)stale.block, &frame, NULL));
+    *stale.block = STALE_OLD;
+    __atomic_store_n(&stale.phase, STALE_MAPPED, __ATOMIC_RELEASE);
+
+    struct thread *t[STALE_READERS_MAX] = { NULL };
+    bool started = true;
+    for (uint32_t i = 0; i < readers; i++) {
+        t[i] = thread_create("stale reader", stale_reader, (void *)(uintptr_t)i);
+        started &= t[i] != NULL;
+    }
+    /* No KCHECK from here until the readers are joined. */
+    bool read_mapped = started && stale_let_readers_read(readers, 2000);
+
+    /* Free: deferred. The readers' CPUs may still translate. */
+    vmm_free(stale.block, 1);
+    __atomic_store_n(&stale.phase, STALE_FREED, __ATOMIC_RELEASE);
+    bool read_freed = started && stale_let_readers_read(readers, 2000);
+    bool held_before_purge = pmm_check_free(frame, 1) == PMM_FREE_OK;
+
+    /* Purge: from its return on, nobody translates to the frame. */
+    vmm_kva_purge();
+    __atomic_store_n(&stale.phase, STALE_PURGED, __ATOMIC_RELEASE);
+    bool free_after_purge = pmm_check_free(frame, 1) == PMM_FREE_NOT_ALLOCATED;
+    bool read_purged = started && stale_let_readers_read(readers, 2000);
+
+    /* Allocate: the frame gets a new owner and new bytes. */
+    phys_addr_t list = PHYS_NULL;
+    bool got_frame = false;
+    for (int i = 0; i < 65536 && !got_frame; i++) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        if (page == frame) {
+            got_frame = true;
+            break;
+        }
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+    }
+    if (got_frame)
+        *(uint64_t *)phys_to_virt(frame) = STALE_NEW;
+    __atomic_store_n(&stale.phase, STALE_REUSED, __ATOMIC_RELEASE);
+    bool read_reused = started && stale_let_readers_read(readers, 2000);
+
+    __atomic_store_n(&stale.phase, STALE_STOP, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < readers; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+    if (got_frame)
+        pmm_free_page(frame);
+
+    uint64_t cpus_seen = 0, old_freed = 0, faults_freed = 0;
+    kprintf("\n      %u reader(s):", readers);
+    for (uint32_t i = 0; i < readers; i++) {
+        cpus_seen |= stale.reader[i].cpus_seen;
+        old_freed += stale.reader[i].old_freed;
+        faults_freed += stale.reader[i].faults_freed;
+        kprintf(" [%lu reads; after the free %lu old, %lu faults; after the purge %lu faults,"
+                " %lu reused elsewhere]",
+                stale.reader[i].reads, stale.reader[i].old_freed, stale.reader[i].faults_freed,
+                stale.reader[i].faults_after_purge, stale.reader[i].elsewhere);
+    }
+    uint32_t on_cpus = 0;
+    for (uint64_t m = cpus_seen; m != 0; m &= m - 1)
+        on_cpus++;
+    kprintf("\n      on %u CPU(s); the frame came back: %s\n      ", on_cpus,
+            got_frame ? "yes" : "no");
+
+    KCHECK(started);
+    KCHECK(read_mapped && read_freed && read_purged && read_reused);
+    KCHECK(held_before_purge);          /* no reuse before the purge     */
+    KCHECK(free_after_purge);
+    KCHECK(got_frame);
+    for (uint32_t i = 0; i < readers; i++) {
+        KCHECK_EQ(stale.reader[i].early_faults, 0);
+        KCHECK_EQ(stale.reader[i].wrong, 0);
+        KCHECK_EQ(stale.reader[i].new_seen, 0);         /* never the new bytes */
+        KCHECK_EQ(stale.reader[i].old_after_purge, 0);  /* gone everywhere     */
+        KCHECK(stale.reader[i].faults_after_purge > 0);
+    }
+    if (cpus > 1)
+        KCHECK(on_cpus > 1);            /* it really ran on other CPUs   */
 }

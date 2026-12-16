@@ -148,9 +148,148 @@ bool elf_symbol_lookup(const void *image, size_t size, uint64_t address,
  * memory, which pmm_reclaim() hands out again early in the boot. So we
  * copy just the two parts we need - the symbol table and its names - into
  * pages of our own first, and only ever read that copy.
+ *
+ * SORTED ONCE (G8c). A lookup used to walk all of the kernel's ~7,000
+ * symbols - about 150 us under QEMU per address, paid by every frame of
+ * a crash report, every sample the profiler names and every watchdog
+ * report. Now, once the table is copied, the functions are also put in
+ * an array of their own sorted by start address (heap sort: in place,
+ * no recursion, no allocation besides the array's pages), and a lookup is
+ * a binary search plus a short walk back.
+ *
+ * The crash path stays as it was: no allocation, no lock, every index
+ * checked. The sorted array is published with a release store once it
+ * is complete, and a lookup that comes before that (a crash during the
+ * sort, or a lookup on another CPU meanwhile) uses the linear walk over
+ * the copied table, which is published first.
  */
 static struct symtab kernel_table;
 static size_t kernel_functions;
+
+struct sorted_symbol {
+    uint64_t start;
+    uint64_t size;                      /* 0: unknown                      */
+    uint32_t name;                      /* offset in kernel_table.strings  */
+    uint32_t order;                     /* its place in the ELF table      */
+};
+static struct sorted_symbol *sorted;   /* NULL until complete (atomic)    */
+static size_t sorted_count;            /* set before `sorted` is published */
+static uint64_t sorted_span;           /* the widest function, at least
+                                        * UNSIZED_FUNCTION_SPAN             */
+
+/* a before b: by start, then by place in the table (the linear walk's
+ * tie-break is the table's order). */
+static bool sorted_before(const struct sorted_symbol *a, const struct sorted_symbol *b)
+{
+    return a->start < b->start || (a->start == b->start && a->order < b->order);
+}
+
+static void sift_down(struct sorted_symbol *v, size_t root, size_t count)
+{
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= count)
+            return;
+        if (child + 1 < count && sorted_before(&v[child], &v[child + 1]))
+            child++;
+        if (!sorted_before(&v[root], &v[child]))
+            return;
+        struct sorted_symbol t = v[root];
+        v[root] = v[child];
+        v[child] = t;
+        root = child;
+    }
+}
+
+static void heap_sort(struct sorted_symbol *v, size_t count)
+{
+    if (count < 2)
+        return;
+    for (size_t i = count / 2; i-- > 0;)
+        sift_down(v, i, count);
+    for (size_t end = count - 1; end > 0; end--) {
+        struct sorted_symbol t = v[0];
+        v[0] = v[end];
+        v[end] = t;
+        sift_down(v, 0, end);
+    }
+}
+
+/* Build the sorted array from the copied table; false (and nothing
+ * published: lookups keep walking) if its pages can't be had. */
+static bool sort_kernel_table(size_t functions)
+{
+    if (functions == 0)
+        return false;
+    size_t pages = (functions * sizeof(struct sorted_symbol) + PAGE_SIZE - 1) / PAGE_SIZE;
+    phys_addr_t copy = pmm_alloc_pages(pages);
+    if (copy == PHYS_NULL)
+        return false;
+    struct sorted_symbol *v = phys_to_virt(copy);
+    size_t n = 0;
+    uint64_t span = UNSIZED_FUNCTION_SPAN;
+    for (size_t i = 0; i < kernel_table.count && n < functions; i++) {
+        struct elf64_symbol sym;
+        memcpy(&sym, kernel_table.symbols + i * sizeof sym, sizeof sym);
+        if (!names_code(&sym, kernel_table.strings_size) || i > UINT32_MAX)
+            continue;
+        v[n++] = (struct sorted_symbol){ sym.st_value, sym.st_size, sym.st_name, (uint32_t)i };
+        if (sym.st_size > span)
+            span = sym.st_size;
+    }
+    heap_sort(v, n);
+    sorted_count = n;
+    sorted_span = span;
+    __atomic_store_n(&sorted, v, __ATOMIC_RELEASE);
+    return true;
+}
+
+/*
+ * The same answer as table_lookup's walk, from the sorted array: the
+ * candidates are the functions starting at or below the address and
+ * holding it (a sized one within its size, an unsized one within
+ * UNSIZED_FUNCTION_SPAN); a sized one beats an unsized one, then the
+ * nearest start, then the earlier in the table. Every candidate starts
+ * within sorted_span below the address, so the walk back from the last
+ * start <= address stops there.
+ */
+static bool sorted_lookup(const struct sorted_symbol *v, size_t count, uint64_t address,
+                          struct elf_symbol *out)
+{
+    /* The first entry starting above the address. */
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (v[mid].start <= address)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    const struct sorted_symbol *best = NULL;
+    for (size_t i = low; i-- > 0;) {
+        const struct sorted_symbol *s = &v[i];
+        if (address - s->start >= sorted_span)
+            break;                      /* nothing further back can hold it */
+        uint64_t span = s->size != 0 ? s->size : UNSIZED_FUNCTION_SPAN;
+        if (address - s->start >= span)
+            continue;
+        /* Walking back: starts only fall, and among equal starts the
+         * earlier in the table comes later - so a later find wins ties. */
+        if (best == NULL || (s->size != 0 && best->size == 0) ||
+            ((s->size != 0) == (best->size != 0) && s->start == best->start))
+            best = s;
+    }
+    if (best == NULL || best->name >= kernel_table.strings_size)
+        return false;
+    out->name = kernel_table.strings + best->name;
+    size_t max = kernel_table.strings_size - best->name, length = 0;
+    while (length < max && out->name[length] != '\0')
+        length++;
+    out->name_length = length;
+    out->start = best->start;
+    out->offset = address - best->start;
+    return length > 0;
+}
 
 size_t elf_symbols_keep_kernel(void)
 {
@@ -176,22 +315,41 @@ size_t elf_symbols_keep_kernel(void)
         if (names_code(&s, t.strings_size))
             functions++;
     }
-    kernel_table.symbols = to;
     kernel_table.count = t.count;
     kernel_table.strings = (const char *)to + symbols_bytes;
     kernel_table.strings_size = t.strings_size;
     kernel_functions = functions;
+    /* The table complete before its pointer is seen: the linear walk. */
+    __atomic_store_n(&kernel_table.symbols, to, __ATOMIC_RELEASE);
+    if (!sort_kernel_table(functions))
+        kprintf("Symbols: no memory to sort them; crash reports look names up "
+                "the slow way\n");
     return functions;
 }
 
 bool kernel_symbol_lookup(uint64_t address, struct elf_symbol *out)
 {
-    return kernel_table.symbols != NULL && table_lookup(&kernel_table, address, out);
+    const struct sorted_symbol *v = __atomic_load_n(&sorted, __ATOMIC_ACQUIRE);
+    if (v != NULL)
+        return sorted_lookup(v, sorted_count, address, out);
+    const uint8_t *symbols = __atomic_load_n(&kernel_table.symbols, __ATOMIC_ACQUIRE);
+    return symbols != NULL && table_lookup(&kernel_table, address, out);
+}
+
+bool kernel_symbol_lookup_linear(uint64_t address, struct elf_symbol *out)
+{
+    const uint8_t *symbols = __atomic_load_n(&kernel_table.symbols, __ATOMIC_ACQUIRE);
+    return symbols != NULL && table_lookup(&kernel_table, address, out);
 }
 
 size_t kernel_symbol_count(void)
 {
     return kernel_functions;
+}
+
+bool kernel_symbols_sorted(void)
+{
+    return __atomic_load_n(&sorted, __ATOMIC_ACQUIRE) != NULL;
 }
 
 void elf_symbol_format(const void *image, size_t image_size, uint64_t address,

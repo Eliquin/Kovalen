@@ -14,12 +14,14 @@
 #include "proc/syscall_thread.h"
 #include "sched/thread.h"
 #include "sync/futex.h"
+#include "sync/sync_stats.h"
 #include "mm/leakcheck.h"
 #include "net/inet.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 
 /* Start `argv[0]` as `cred` (kernel parent); the new process, or NULL. */
@@ -73,6 +75,43 @@ KTEST(the_kernel_calls_pthreads_are_built_on_work)
     KCHECK_EQ(futex_waiters(), 0);
 }
 
+/* How many lines of the kernel log since `position` hold both texts. */
+static int log_lines_with(uint64_t position, const char *a, const char *b)
+{
+    static char text[KLOG_STREAM_SIZE + 1];
+    size_t n = klog_stream_read(&position, text, KLOG_STREAM_SIZE, NULL);
+    text[n] = '\0';
+    int count = 0;
+    for (char *line = text; *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end != NULL)
+            *end = '\0';
+        if (strstr(line, a) != NULL && strstr(line, b) != NULL)
+            count++;
+        if (end == NULL)
+            break;
+        line = end + 1;
+    }
+    return count;
+}
+
+/*
+ * G4b: a thread's clear-ID word (THREAD_CREATE_EX) that can't be written
+ * when the thread ends - unmapped, or made read-only - still wakes the
+ * joiner sleeping on it, and the log says so once for the program (two
+ * such endings, one line). The normal join is checked beside them
+ * (threadtest clearid has the details).
+ */
+KTEST(an_unwritable_clear_id_word_still_wakes_its_joiner)
+{
+    uint64_t position = klog_stream_position();
+    const char *argv[] = { "threadtest", "clearid" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+    KCHECK_EQ(log_lines_with(position, "threadtest", "clear-ID word"), 1);
+}
+
 /* K363: more futexes at once than the futex table has buckets for
  * without sharing - every wake reaches only its own futex's sleepers and
  * returns how many it woke (threadtest futexmany has the details). */
@@ -82,6 +121,31 @@ KTEST(futexes_sharing_buckets_wake_only_their_own_sleepers)
     struct cred user = CRED_USER;
     KCHECK_EQ(run_as(argv, 2, &user), 0);
     KCHECK_EQ(futex_waiters(), 0);
+}
+
+/*
+ * G2c: one sleeper moved from futex to futex - bucket to bucket - by
+ * FUTEX_REQUEUE from six threads at once (on every CPU there is), then
+ * woken: after the moves, and again in the middle of them. It must be
+ * woken exactly once and leave nothing behind (threadtest requeuestorm).
+ * From the kernel's side: the moves really crossed buckets, and no
+ * waiter is left in the table.
+ */
+KTEST(a_futex_sleeper_requeued_across_buckets_from_every_cpu_wakes_once)
+{
+    struct sync_stats s0, s1;
+    sync_stats_get(&s0);
+    uint32_t waiters = futex_waiters();
+    const char *argv[] = { "threadtest", "requeuestorm", "1500" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 3, &user), 0);
+    sync_stats_get(&s1);
+    uint64_t moves = s1.total.futex_requeue_moves - s0.total.futex_requeue_moves;
+    uint64_t cross = s1.total.futex_requeue_cross - s0.total.futex_requeue_cross;
+    kprintf("(%lu moves, %lu to another bucket) ", moves, cross);
+    KCHECK(moves > 0);
+    KCHECK(cross > 0);
+    KCHECK_EQ(futex_waiters(), waiters);
 }
 
 /*

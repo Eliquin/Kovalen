@@ -7,6 +7,26 @@
  * With an IOMMU, the mapping calls (iommu_map/unmap) wait for the
  * hardware under the IOMMU's own mutex, always OUTSIDE the spinlock.
  *
+ * A RECORD'S STATE (G1b, from an outside review)
+ * Because the IOMMU call runs outside the lock, a record has a state:
+ *
+ *   MAPPING    listed, its iommu_map not finished yet
+ *   ACTIVE     mapped: the caller has its device address
+ *   UNMAPPING  its iommu_unmap not finished yet
+ *
+ * A record is listed BEFORE its iommu_map and taken off only AFTER its
+ * iommu_unmap has returned, so the clash check of dma_map_phys sees the
+ * pages in every state. Before, dma_unmap_phys took its record off first:
+ * meanwhile a new mapping of the same pages for the same device passed
+ * the check, and its iommu_map ran beside (or before) the old unmap -
+ * which then took the new mapping away, or was refused and panicked. And
+ * only an ACTIVE record can be freed or unmapped: an unmap that finds its
+ * record still MAPPING (or already UNMAPPING) is a driver bug, and says
+ * so. An unmap matches its record by the exact device address the map
+ * returned (the offset into the first page included) and the size.
+ * The statistics count a record from the end of its iommu_map to the end
+ * of its iommu_unmap: as long as the device may reach the pages.
+ *
  * THE DEVICE ADDRESS
  * It is the physical address, mapped 1:1 in the device's IOMMU domain
  * (iommu.h explains why: translation can be switched off at any moment
@@ -29,14 +49,19 @@
 #include "test/ktest.h"
 
 enum record_kind { RECORD_BUFFER, RECORD_MAPPING };
+enum record_state { STATE_MAPPING, STATE_ACTIVE, STATE_UNMAPPING };  /* (above) */
 
 struct record {
     struct list_node node;
     enum record_kind kind;
+    enum record_state state;        /* under records_lock                  */
     const struct pci_device *dev;
     phys_addr_t first_page;         /* physical, page aligned               */
     size_t      pages;
-    size_t      bytes;              /* buffers: what was asked for          */
+    size_t      bytes;              /* what was asked for                   */
+    dma_addr_t  device_address;     /* what the caller was given: for a
+                                     * mapping, with the offset into its
+                                     * first page                          */
 };
 
 static struct list_node records = LIST_INIT(records);
@@ -71,6 +96,99 @@ static void count_failure(void)
     uint64_t flags = spin_lock_irqsave(&records_lock);
     stats.failures++;
     spin_unlock_irqrestore(&records_lock, flags);
+}
+
+/*
+ * The tests' pause (dma.h, dma_set_test_hook): called with no lock held
+ * just before each IOMMU call, while the record is MAPPING or UNMAPPING,
+ * so a test can hold one caller there and check what others see. Used
+ * only while the kernel tests run; one atomic load otherwise.
+ */
+static dma_test_hook test_hook;
+
+static void at_test_point(enum dma_test_point point, const struct pci_device *dev,
+                          dma_addr_t device_address)
+{
+    dma_test_hook hook = __atomic_load_n(&test_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL && ktest_is_running())
+        hook(point, dev, device_address);
+}
+
+dma_test_hook dma_set_test_hook(dma_test_hook hook)
+{
+    KASSERT(hook == NULL || ktest_is_running());
+    return __atomic_exchange_n(&test_hook, hook, __ATOMIC_ACQ_REL);
+}
+
+/* Do the pages [first, first + pages) overlap a record of `dev`, in any
+ * state? (records_lock held) */
+static bool clashes_locked(const struct pci_device *dev, phys_addr_t first, size_t pages)
+{
+    list_for_each(node, &records) {
+        struct record *o = list_entry(node, struct record, node);
+        if (o->dev == dev && o->first_page < first + pages * PAGE_SIZE &&
+            first < o->first_page + o->pages * PAGE_SIZE)
+            return true;
+    }
+    return false;
+}
+
+/* The mapping record of `dev` the caller was given `device_address` for,
+ * `bytes` long, in any state; NULL if none. (records_lock held) */
+static struct record *find_mapping_locked(const struct pci_device *dev,
+                                          dma_addr_t device_address, size_t bytes)
+{
+    list_for_each(node, &records) {
+        struct record *r = list_entry(node, struct record, node);
+        if (r->kind == RECORD_MAPPING && r->dev == dev &&
+            r->device_address == device_address && r->bytes == bytes)
+            return r;
+    }
+    return NULL;
+}
+
+static const char *state_name(enum record_state state)
+{
+    switch (state) {
+    case STATE_MAPPING:   return "still being mapped (its map has not returned)";
+    case STATE_ACTIVE:    return "mapped";
+    case STATE_UNMAPPING: return "already being unmapped";
+    }
+    return "?";
+}
+
+/* Take a record off the list once its iommu_unmap is done, or its
+ * iommu_map failed (counted as a failure). */
+static void unlist(struct record *r, bool was_active, bool failed)
+{
+    uint64_t irq = spin_lock_irqsave(&records_lock);
+    list_remove(&r->node);
+    if (was_active && r->kind == RECORD_BUFFER) {
+        stats.buffers--;
+        stats.buffer_pages -= r->pages;
+    } else if (was_active) {
+        stats.mappings--;
+        stats.mapped_pages -= r->pages;
+    }
+    if (failed)
+        stats.failures++;
+    spin_unlock_irqrestore(&records_lock, irq);
+}
+
+/* The record's iommu_map is done: ACTIVE and counted. */
+static void activate(struct record *r)
+{
+    uint64_t irq = spin_lock_irqsave(&records_lock);
+    KASSERT(r->state == STATE_MAPPING);
+    r->state = STATE_ACTIVE;
+    if (r->kind == RECORD_BUFFER) {
+        stats.buffers++;
+        stats.buffer_pages += r->pages;
+    } else {
+        stats.mappings++;
+        stats.mapped_pages += r->pages;
+    }
+    spin_unlock_irqrestore(&records_lock, irq);
 }
 
 /*
@@ -120,21 +238,29 @@ void *dma_alloc_coherent(const struct pci_device *dev, size_t bytes, unsigned fl
     if ((flags & DMA_32BIT) && phys + pages * PAGE_SIZE > (1ull << 32))
         goto fail;
     memset(phys_to_virt(phys), 0, pages * PAGE_SIZE);
-    if (iommu_map(dev, device_address_of(phys), phys, pages,
-                  IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE) < 0)
-        goto fail;
 
+    /* Listed (MAPPING) before the IOMMU call, as every record is. The
+     * pages are new from the page allocator, so nothing can clash. */
     r->kind = RECORD_BUFFER;
+    r->state = STATE_MAPPING;
     r->dev = dev;
     r->first_page = phys;
     r->pages = pages;
     r->bytes = bytes;
+    r->device_address = device_address_of(phys);
     uint64_t irq = spin_lock_irqsave(&records_lock);
     list_push_back(&records, &r->node);
-    stats.buffers++;
-    stats.buffer_pages += pages;
     spin_unlock_irqrestore(&records_lock, irq);
-    *device_address = device_address_of(phys);
+    at_test_point(DMA_TEST_BEFORE_MAP, dev, r->device_address);
+    if (iommu_map(dev, r->device_address, phys, pages,
+                  IOMMU_ACCESS_READ | IOMMU_ACCESS_WRITE) < 0) {
+        unlist(r, false, true);
+        pmm_free_pages(phys, pages);
+        kfree(r);
+        return NULL;
+    }
+    activate(r);
+    *device_address = r->device_address;
     return phys_to_virt(phys);
 
 fail:
@@ -151,6 +277,8 @@ void dma_free_coherent(void *virt, size_t bytes)
         return;
     phys_addr_t phys = virt_to_phys(virt);
     struct record *found = NULL;
+    enum record_state state = STATE_ACTIVE;
+    size_t found_bytes = 0;
     uint64_t irq = spin_lock_irqsave(&records_lock);
     list_for_each(node, &records) {
         struct record *r = list_entry(node, struct record, node);
@@ -159,20 +287,26 @@ void dma_free_coherent(void *virt, size_t bytes)
             break;
         }
     }
-    if (found != NULL && found->bytes == bytes) {
-        list_remove(&found->node);
-        stats.buffers--;
-        stats.buffer_pages -= found->pages;
+    if (found != NULL) {
+        state = found->state;
+        found_bytes = found->bytes;     /* (read here: a record that is not
+                                         * ours to free may go any moment) */
+        if (state == STATE_ACTIVE && found->bytes == bytes)
+            found->state = STATE_UNMAPPING;     /* stays listed (see the top) */
     }
     spin_unlock_irqrestore(&records_lock, irq);
     if (found == NULL)
         panic("dma_free_coherent: %p is not a DMA buffer", virt);
-    if (found->bytes != bytes)
-        panic("dma_free_coherent: %p has %zu bytes, not %zu", virt, found->bytes, bytes);
+    if (found_bytes != bytes)
+        panic("dma_free_coherent: %p has %zu bytes, not %zu", virt, found_bytes, bytes);
+    if (state != STATE_ACTIVE)
+        panic("dma_free_coherent: buffer %p is %s", virt, state_name(state));
     /* Out of the device's reach (and out of the IOMMU's caches) before
      * anyone else can get the pages. */
-    if (iommu_unmap(found->dev, device_address_of(phys), found->pages) < 0)
+    at_test_point(DMA_TEST_BEFORE_UNMAP, found->dev, found->device_address);
+    if (iommu_unmap(found->dev, found->device_address, found->pages) < 0)
         panic("dma_free_coherent: %p was not mapped for its device", virt);
+    unlist(found, true, false);
     pmm_free_pages(phys, found->pages);
     kfree(found);
 }
@@ -196,22 +330,19 @@ int dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
         return -ENOMEM;
     }
     r->kind = RECORD_MAPPING;
+    r->state = STATE_MAPPING;
     r->dev = dev;
     r->first_page = first;
     r->pages = pages;
     r->bytes = bytes;
+    r->device_address = device_address_of(first) + (phys - first);
 
     /* Refuse a second mapping of the same pages for the same device: the
-     * first unmap would take both away. The record goes in before the
-     * IOMMU call, so two callers can't race past this check. */
-    bool clash = false;
+     * first unmap would take both away. The record goes in (MAPPING)
+     * before the IOMMU call, and every record stays listed until its
+     * IOMMU call is done, so nobody can race past this check. */
     uint64_t irq = spin_lock_irqsave(&records_lock);
-    list_for_each(node, &records) {
-        struct record *o = list_entry(node, struct record, node);
-        if (o->dev == dev && o->first_page < first + pages * PAGE_SIZE &&
-            first < o->first_page + o->pages * PAGE_SIZE)
-            clash = true;
-    }
+    bool clash = clashes_locked(dev, first, pages);
     if (!clash)
         list_push_back(&records, &r->node);
     spin_unlock_irqrestore(&records_lock, irq);
@@ -224,49 +355,47 @@ int dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
     unsigned access = IOMMU_ACCESS_READ;
     if (direction & DMA_FROM_DEVICE)
         access |= IOMMU_ACCESS_WRITE;
+    at_test_point(DMA_TEST_BEFORE_MAP, dev, r->device_address);
     int err = iommu_map(dev, device_address_of(first), first, pages, access);
-    irq = spin_lock_irqsave(&records_lock);
     if (err < 0) {
-        list_remove(&r->node);
-        stats.failures++;
-    } else {
-        stats.mappings++;
-        stats.mapped_pages += pages;
-    }
-    spin_unlock_irqrestore(&records_lock, irq);
-    if (err < 0) {
+        unlist(r, false, true);
         kfree(r);
         return err;
     }
-    *device_address = device_address_of(phys);
+    *device_address = r->device_address;
+    activate(r);
     return 0;
 }
 
 void dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes)
 {
-    phys_addr_t first = ALIGN_DOWN(device_address, PAGE_SIZE);
-    struct record *found = NULL;
     uint64_t irq = spin_lock_irqsave(&records_lock);
-    list_for_each(node, &records) {
-        struct record *r = list_entry(node, struct record, node);
-        if (r->kind == RECORD_MAPPING && r->dev == dev && r->first_page == first &&
-            r->bytes == bytes) {
-            found = r;
-            break;
-        }
-    }
-    if (found != NULL) {
-        list_remove(&found->node);
-        stats.mappings--;
-        stats.mapped_pages -= found->pages;
-    }
+    struct record *found = find_mapping_locked(dev, device_address, bytes);
+    enum record_state state = found != NULL ? found->state : STATE_ACTIVE;
+    if (found != NULL && state == STATE_ACTIVE)
+        found->state = STATE_UNMAPPING;         /* stays listed (see the top) */
     spin_unlock_irqrestore(&records_lock, irq);
     if (found == NULL)
         panic("dma_unmap_phys: nothing mapped at %#lx (%zu bytes) for this device",
               (unsigned long)device_address, bytes);
-    if (iommu_unmap(dev, first, found->pages) < 0)
-        panic("dma_unmap_phys: the IOMMU had no mapping at %#lx", (unsigned long)first);
+    if (state != STATE_ACTIVE)
+        panic("dma_unmap_phys: the mapping at %#lx (%zu bytes) is %s",
+              (unsigned long)device_address, bytes, state_name(state));
+    at_test_point(DMA_TEST_BEFORE_UNMAP, dev, device_address);
+    if (iommu_unmap(dev, device_address_of(found->first_page), found->pages) < 0)
+        panic("dma_unmap_phys: the IOMMU had no mapping at %#lx",
+              (unsigned long)found->first_page);
+    unlist(found, true, false);
     kfree(found);
+}
+
+bool dma_is_mapped(const struct pci_device *dev, dma_addr_t device_address, size_t bytes)
+{
+    uint64_t irq = spin_lock_irqsave(&records_lock);
+    struct record *r = find_mapping_locked(dev, device_address, bytes);
+    bool mapped = r != NULL && r->state == STATE_ACTIVE;
+    spin_unlock_irqrestore(&records_lock, irq);
+    return mapped;
 }
 
 void dma_get_stats(struct dma_stats *out)

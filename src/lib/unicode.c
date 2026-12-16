@@ -6,6 +6,10 @@
 /* UTF-16 (from disk) to UTF-8. False if it doesn't fit (or is empty). */
 bool utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t size)
 {
+    /* No room even for the '\0': write nothing at all (G8c - before, an
+     * empty name still stored its terminator into a buffer of size 0). */
+    if (size == 0)
+        return false;
     size_t n = 0;
     for (size_t i = 0; i < units && in[i] != 0; i++) {
         uint32_t cp = in[i];

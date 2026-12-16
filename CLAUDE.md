@@ -63,6 +63,16 @@ done"). In practice:
 - **Honest reporting.** Say what was tested and what wasn't. Report a
   failing test with its output. Never claim something works without
   having run it.
+- **Two independent eyes per folder** (owner, 16 December 2026). Each
+  folder's review uses the owner's outside review AND an independent
+  review by a fresh agent that hasn't seen our plan (always for
+  security-sensitive or concurrency-heavy code; for the rest, our own
+  careful read may do - say which). Every claim from either is checked
+  against the code before anything changes, with a plain verdict: true,
+  true but harmless, already fixed, or wrong (reviews are right most of
+  the time, but about 1-2 points in 6-8 were wrong or stale). Every
+  confirmed fix gets a test that would have caught it. When an outside
+  review would help and none was given, ask the owner for one.
 - **Review before merging.** For larger work, review the diff for
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
@@ -161,6 +171,11 @@ In short:
   committed. The sources of musl, libc-test, Lua, zlib, SQLite, TinyCC,
   FFmpeg and dav1d are never committed either; fetch scripts check them by
   SHA-256.
+- **The kernel version** is the first line of `kernel-version.txt`
+  (PLAN.md "Versioning"). Every commit into `Development` raises its
+  number by 1, in that commit (for a merge, in the merge commit). The
+  element changes only when the owner says so: the old line moves down,
+  the new generation goes on top. The commit hash rules stay as they are.
 - No ISOs, firmware, large binaries or keys in git. ISOs and `.kapp` files
   go to the owner as files. Keep only `kovalen-release.iso` and delete
   older ISOs.
@@ -244,10 +259,24 @@ In short:
   1215/1215, IOMMU 567/567, no-AML 224/224, every end-to-end test, all
   43 fuzzers; run once, as the owner asked. Open: K411-K433 (K428 needs
   the owner: the rescue console's root reset without encrypted homes;
-  K433: the Legion's Wi-Fi/Ethernet MSI, MSI-X next). Next: G8b
-  (`src/shell`, `src/input`, `src/lib`, `src/test`), then G7c (TLS,
-  Mbed TLS). The K355/K356 and G5 speed-ups still
-  need measuring on the Legion.
+  K433: the Legion's Wi-Fi/Ethernet MSI, MSI-X next).
+- **Helium-831** (16 December 2026, merged to `Development`): G8b
+  (`src/input`), G8c (`src/lib`), the follow-ups from fresh outside
+  reviews G1b (mm), G2b (sched), G2c (sync), G3b and G3c (boot), G4b
+  (abi), G4c (random: input events earn credit, NIST health tests), "your
+  own randomness" (Settings > Security training, the login line while
+  not ready, the saved seed) and the kernel version file. Tests: the
+  full `make test` ran once on 0755a9c: the plain kernel tests 1274/1276
+  (a test flaw in the new stale-translation test, fixed in f35e058, and
+  the known mm_stress page count, K450; both passed 3/3 when rerun). The
+  run stopped there, so the IOMMU, no-AML, host and end-to-end parts did
+  NOT run in this round; the owner chose to rerun only the failed tests
+  and merge. Each part had targeted tests on 1 and 4 CPUs. The owner
+  booted the signed ISO (0755a9c) on the Legion: it boots; Settings shows
+  RDSEED. Open: K434-K476; the Legion checks in PLAN.md. Next (owner,
+  16 December 2026): G7c, TLS with Mbed TLS, in a new session. Then G8d
+  (`src/shell`, `src/test`). The K355/K356 and G5 speed-ups still need
+  measuring on the Legion.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 

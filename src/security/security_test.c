@@ -29,6 +29,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/log_chain.h"
 #include "abi/exceptions.h"
 
 static int put(const char *path, const void *data, size_t size)
@@ -517,9 +518,24 @@ KTEST(security_store_guard_keeps_roots_programs_out)
     kfree(data);
     KCHECK_EQ(security_store_write_kernel(SECURITY_REQUEST_APPEND, "ktlog", "a\n", 2), 0);
     KCHECK_EQ(security_store_write_kernel(SECURITY_REQUEST_APPEND, "ktlog", "b\n", 2), 0);
-    KCHECK_EQ(security_store_read("ktlog", 64, &data, &size), 0);
-    KCHECK(size == 4 && memcmp(data, "a\nb\n", 4) == 0);
+    /* Each line with its link in the log's chain (G8c, lib/log_chain.h):
+     * "a chain=<64 hex>\n", then b's, linked to a's. */
+    KCHECK_EQ(security_store_read("ktlog", 512, &data, &size), 0);
+    bool two_linked = size == 2 * (2 + LOG_CHAIN_SUFFIX) &&
+                      memcmp(data, "a" LOG_CHAIN_FIELD, 1 + LOG_CHAIN_FIELD_LEN) == 0 &&
+                      memcmp((char *)data + 1 + LOG_CHAIN_SUFFIX, "\nb" LOG_CHAIN_FIELD,
+                             2 + LOG_CHAIN_FIELD_LEN) == 0;
+    struct log_chain_verify v;
+    log_chain_verify_begin(&v);
+    if (two_linked) {
+        log_chain_verify_line(&v, "ktlog", 1, data, 1 + LOG_CHAIN_SUFFIX, true);
+        log_chain_verify_line(&v, "ktlog", 2, (char *)data + 2 + LOG_CHAIN_SUFFIX,
+                              1 + LOG_CHAIN_SUFFIX, true);
+    }
+    log_chain_verify_end(&v);
     kfree(data);
+    KCHECK(two_linked);
+    KCHECK(v.linked == 2 && v.broken == 0 && !v.started_mid_chain);
 
     restore_store(&saved);
     empty_and_unmount("/tmp/ktstore");

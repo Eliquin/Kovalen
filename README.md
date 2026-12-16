@@ -15,9 +15,11 @@ brightness and reads (never writes) the Windows disk. Hardware support
 grows deliberately, one well-tested driver at a time, starting from that
 laptop.
 
-> **Status: in development (v0.3, December 2026).** Each build is named
-> after its place in the history (*Helium-633*, for example, is the 633rd
-> commit) and shows that name and its commit on the login and lock
+> **Status: in development (v0.3, December 2026).** The kernel's version
+> is the first line of [kernel-version.txt](kernel-version.txt): an
+> element of the periodic table for the generation and a number that
+> rises by 1 with every commit into `Development` (*Helium-830*, for
+> example). Each build shows it and its commit on the login and lock
 > screens.
 > [PLAN.md](PLAN.md) says what comes next and what is still owed.
 
@@ -87,7 +89,8 @@ laptop.
   thread; cores wake each other, keep their TLBs consistent (shootdowns;
   a sleeping core is not woken for one but catches up as it wakes) and
   are all stopped when the kernel crashes. `cpus` shows each core,
-  `cpus tlb` where the shootdowns come from
+  `cpus tlb` where the shootdowns come from, `cpus locks` how often
+  locks were contended and how long they were waited for
 - **User programs** in ring 3, each in its own address space: a crashing
   program is ended and cleaned up, the rest of the system runs on.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory
@@ -434,7 +437,10 @@ laptop.
   captured. One input event system serves both: the console turns keys into
   text (UTF-8, terminal escape codes), and a program can take all keyboard
   and mouse events for itself (the window manager will). Ctrl+Alt+Backspace
-  takes them back from a program that hangs
+  takes them back from a program that hangs - and keeps them: that program
+  and its children can't take them again until you hand the foreground on
+  (the shell does when it ends or you start another). **Ctrl+Alt+Pause**
+  pauses every agent (docs/AGENTS.md); no program sees or can block it
 - The console understands UTF-8 (Latin-1 characters such as é ñ ü £) and the
   common terminal escape codes (cursor movement, erasing, 16 colours), and
   draws a mouse pointer; the shell's **line editor** has arrow keys,
@@ -1027,6 +1033,9 @@ Read the files in the order the computer runs them:
 | 175l | `src/drivers/net/netdev.c` (THE NET THREAD'S SLEEP), `src/net/ip.c` (the inet thread, `tcp_timer_hint`), `src/net/netaccess.h`, `netaccess.c`, `netlog.h`, `netlog.c`, `src/security/apps.h` (THE NETWORK LINE), `src/net/netaccess_test.c`, `src/net/netpower_bench.c` | **A network that sleeps, asks and tells:** a thread that wakes for deadlines and events instead of a tick (and the race a deadline set from another thread must not lose); a per-app permission read from a hashed manifest and inherited by children; a connection log that costs nothing per packet; one versioned status record; an off switch that leaves loopback working |
 | 175m | `src/net/fwguard.h`, `fwguard.c`, `fwguard_test.c`, `fwguard_bench.c`, `src/net/netlog.h` (EACH APP'S USE AND ITS CAP), `netlog.c` | **Who knocks, and how much each app uses (G7b):** telling a port scan from a client retrying (different ports in a window, from nmap's own timing), a token bucket per source next to SYN cookies, blocks that double and are forgotten, a fixed table that a flood of spoofed sources can't use to free a real scanner (a running block is never evicted; past blocks survive eviction in keyed buckets), audit records written off the packet path and rate-limited; bytes counted per app without an atomic on the hot path, and a cap that refuses sends but never drops what already arrived |
 | 175n | `docs/AGENTS.md`, `src/abi/agent.h`, `src/security/agents.h`, `agents.c`, `agents_test.c`, `records_bench.c`, `src/proc/cred.h` (`agent`), `src/proc/process.c` (`process_spawn_agent`), `src/fs/vfs.c` (`agent_check`, `vfs_place`), `src/security/events.c` (REPORTS ARE KEPT APART), `user/programs/agents.c`, `agenttest.c` | **A principal that is not an account (G8):** an identity the kernel stamps at spawn and every child inherits, which no call can drop or forge; rights given one at a time and taken back at once, open handles closed with them; confinement judged on the place the VFS resolved, not on the spelling (links, `..`, binds, mounts); a gate on system calls that fails closed; a record per principal so one flood can't rotate away another's, and reports kept apart from the events they could have pushed out |
+| 175o | `src/input/input.c` (THE BARRIER, A NEW OWNER STARTS CLEAN, WAKE-UPS, THE AGENTS' STOP), `src/proc/syscall_input.c` (`input_open_check`, `input_foreground_handed_over`, `input_may_configure`), `src/abi/input.h` (`struct input_owner`), `src/sched/poll.c` (THE COST OF A NOTIFY), `src/input/scancode.c` (Pause), `src/security/agents.c` (THE STOP KEY, THE CONSOLE), `src/input/input_owner_test.c`, `input_bench.c`, `tools/fuzz/drivers/fuzz_scancode.c` | **Taking the keyboard back for real (G8b):** an emergency key that bars the program and its children until the person hands the foreground over, with the shell's Ctrl+C kept working meanwhile; a new owner that never sees another's held keys or half-typed accent; one wake-up per burst, and a notify that costs nothing for sleepers on other objects; who has the keyboard as a record a program reads; a chord no program can see or block that pauses every agent; a fuzzer whose oracle says what a byte after E1 must decode to |
+| 175p | `src/lib/aes.c` (the bitsliced S-box), `aes_xts.c`, `aes_xts_test.c`, `src/lib/string.c` (memmove), `kprintf.c` (ATOMICS), `klog.c` (the stream), `elf_symbols.c` (SORTED ONCE), `time.c`, `unicode.c`, `format.c`, `lib_bench.c`, `tests/host/string_test.c`, `tests/host/lib_test.c` | **A library that holds under pressure (G8c):** AES computed instead of looked up - the S-box as GF(2^8) arithmetic on 64 bytes at once, squarings as plain XORs, so no secret picks a cache line; why `volatile` is not a way to share data between processors, and the store-buffer race a full fence closes; memmove deciding on integers, not on pointers C can't compare; a symbol table sorted once at boot that a crash during the sort can still read; sizes refused loudly instead of half done; testing against the C library and a naive loop with the sanitizers watching |
+| 175q | `src/lib/log_chain.h`, `log_chain.c`, `src/security/store.c` (`append_locked`), `user/programs/securityk.c`, `user/programs/security.c` (`security verify`), `src/security/log_chain_test.c`, `tools/fuzz/net/fuzz_logchain.c`, `src/lib/klog.h` (THE LOG AS RECORDS), `src/abi/hwinfo.h` (HWINFO_LOG_ENTRIES), `src/lib/errno.h` (`error_explain`) | **Logs a machine can trust and read (G8c):** a running SHA-256 chain through the security logs that rotation keeps and a power cut can't break - the next writer attests the remains of an interrupted write, so only a hand-made line breaks the chain - and what such a chain does not prove; the kernel log as numbered records with a source a program reads without parsing; an explanation for every error code that an agent can pass on to its person |
 
 ## Run it in VMware Workstation (Windows)
 

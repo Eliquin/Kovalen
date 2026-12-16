@@ -392,7 +392,7 @@ struct disk_keep_info {
 struct disk_keep_request {
     uint64_t sectors;               /* FREE: the size (whole MiB), 0 = all   */
     uint32_t use_existing;          /* 1: the EXISTING partition instead     */
-    uint32_t reserved;
+    uint32_t reserved;              /* 0 (-EINVAL otherwise)                 */
     char     password[132];         /* root's password (wiped by the kernel's
                                      * copy at once; wipe yours)            */
 };

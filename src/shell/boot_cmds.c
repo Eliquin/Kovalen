@@ -64,6 +64,8 @@ void cmd_bootcheck(const char *args)
 
     /* 2. The files the kernel kept, hashed again. */
     kprintf("Now: hashing the boot files in memory again...\n");
+    kprintf("  (Only the copies the kernel kept: the stick is not read again, and the "
+            "kernel's own image is not hashed again - the firmware and Limine checked it.)\n");
     struct shown shown = { 0 };
     struct verified_boot_recheck r;
     verified_boot_recheck(&r, report, &shown);

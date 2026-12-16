@@ -551,7 +551,8 @@ static size_t build_keyed(uint8_t *f, uint16_t info, const struct wpa_ptk *keys,
         while (n % 8 != 0)
             plain[n++] = 0;
     }
-    aes_key_wrap(keys->kek, plain, n, wrapped);
+    if (!aes_key_wrap(keys->kek, plain, n, wrapped))
+        return 0;                       /* can't happen: n is padded above */
     size_t len = eapol_build_key(f, info, 16, ++ap.replay, anonce, wrapped, n + 8, NULL);
     f[EAPOL_OFF_RSC] = 5;               /* the AP's group packet number */
     wpa_eapol_mic(keys->kck, f, len, f + EAPOL_OFF_MIC);

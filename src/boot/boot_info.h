@@ -129,6 +129,15 @@ enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length);
  * overflow for one that is kept). */
 const char *boot_efi_region_problem(uint64_t physical, uint64_t pages);
 
+/* NULL if the UEFI memory map itself - `size` bytes at `physical` - lies
+ * wholly below `limit` (the processor's physical address limit; 0 or
+ * anything above BOOT_PHYSICAL_LIMIT counts as BOOT_PHYSICAL_LIMIT), so
+ * that the direct map's physical + offset and a mapping of it are real
+ * addresses; else why not: empty, starting at or past the limit, or
+ * reaching past it (by subtraction: physical + size is never computed, so
+ * a size near UINT64_MAX can't wrap around to look small). G3c. */
+const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limit);
+
 struct boot_efi_region {
     uint64_t physical;
     uint64_t pages;                       /* 4 KiB pages                    */
@@ -215,6 +224,8 @@ struct boot_info {
     uint64_t efi_runtime_invalid;       /* runtime descriptors refused
                                          * (boot_efi_region_problem)       */
     char     efi_runtime_invalid_first[96]; /* the first one, and why      */
+    uint64_t efi_map_leftover;          /* bytes after the last whole
+                                         * descriptor: not read (G3c)      */
     char     efi_map_problem[96];       /* why the EFI map was not read    */
 };
 
@@ -256,6 +267,12 @@ bool boot_cmdline_has(const char *word);
 /* The same for any command line text (boot_cmdline_has uses it; the
  * tests try it on their own lines). */
 bool boot_cmdline_contains(const char *cmdline, const char *word);
+
+/* The value of the first "key=value" word on `cmdline`, into out[size]:
+ * true if the word is there ("key=" alone gives ""). A value too long is
+ * cut to size - 1 characters (still true): a caller that accepts only
+ * short values (a number) refuses it then by its length or form. */
+bool boot_cmdline_value(const char *cmdline, const char *key, char *out, size_t size);
 
 /* Copy a command line into out[size]. If it doesn't fit, the word that
  * would be cut is dropped whole: half an option could be a different one

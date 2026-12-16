@@ -95,6 +95,26 @@
  *                        -> 1 with a request in *out, 0 = timed out
  *   SECURITY_SERVICE_DONE (uint64_t request_id, int64_t result)  the service only
  *
+ * THE RANDOM GENERATOR (lib/random.h; what it is built on: HWINFO_RANDOM)
+ *   SECURITY_RANDOM_FOLD ()            root, or the person at the computer
+ *                        -> 0: the generator's pool - with every keyboard
+ *                        and mouse event mixed in so far - is folded into
+ *                        a new key NOW (a reseed), so what the person just
+ *                        typed and moved is in the next key made, not the
+ *                        one after the next periodic reseed (Settings >
+ *                        Security, "Add my randomness"). Harmless (more
+ *                        mixing never weakens it) but limited: once per
+ *                        RANDOM_FOLD_MIN_MS (1 s) over the whole system,
+ *                        else -EAGAIN and nothing is done - a fold again
+ *                        and again with little new input each time is
+ *                        what would let someone who once learnt the state
+ *                        keep up with it. Who: root, and programs of the
+ *                        logged-in account (nobody logged in: anyone), as
+ *                        for the volume (abi/audio.h); others -EPERM. An
+ *                        AGENT may not (docs/AGENTS.md: refused by its
+ *                        lot, -EACCES, with a record): it is the person's
+ *                        own act, never a loop's. a, b and c must be 0.
+ *
  * Errors: -EINVAL (unknown op, bad flags, bad path), -EFAULT, -EPERM
  * (not root / not the service), -ENOENT (no such place or file),
  * -ENOSPC (SECURITY_PLACES_MAX places already), -EEXIST (already
@@ -122,6 +142,7 @@
 #define SECURITY_APP_CHECK_MAX  (64u * 1024)    /* bytes of lines, at most */
 #define SECURITY_SERVICE_WAIT   16u
 #define SECURITY_SERVICE_DONE   17u
+#define SECURITY_RANDOM_FOLD    18u     /* the person's randomness, folded in now */
 
 /* SECURITY_ALLOW flags. */
 #define SECURITY_ALLOW_REMOVABLE  (1u << 0)     /* yes, it is a USB stick   */
@@ -240,6 +261,11 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
  * The logs in the store: security.log (the events), reports.log
  * (SECURITY_REPORT's), agent-UID-NAME.log (an agent's action records,
  * abi/agent.h) - each rotated on its own, so one can't push another away.
+ * G8c: the writer gives every appended line its link in the log's
+ * SHA-256 chain (" chain=" and 64 hex digits at its end, lib/
+ * log_chain.h), continuing from where the file - or its newest old copy
+ * - ends, and attests what an interrupted write left there first.
+ * `security verify` checks the chains.
  */
 #define SECURITY_REQUEST_REPLACE   1u
 #define SECURITY_REQUEST_APPEND    2u

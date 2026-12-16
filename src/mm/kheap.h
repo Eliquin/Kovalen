@@ -86,6 +86,14 @@ struct kheap_stats {
     uint64_t cpu_cached_objects;/* free small blocks waiting in the CPUs'
                                    own caches (kheap.c, PER-CPU CACHES):
                                    not in use, not in live_allocations     */
+    /* Those caches since the boot, all CPUs and classes together (kheap.c,
+     * PER-CPU CACHES): small allocations a CPU's cache served (hits) or
+     * found empty (misses), and the batches it took from (refills) and
+     * gave back to (drains) the slabs. */
+    uint64_t cpu_cache_hits;
+    uint64_t cpu_cache_misses;
+    uint64_t cpu_cache_refills;
+    uint64_t cpu_cache_drains;
     uint32_t class_size[KHEAP_CLASS_COUNT];   /* slot size of each class    */
     uint64_t class_live[KHEAP_CLASS_COUNT];   /* objects in use, per class  */
 };

@@ -143,7 +143,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
-                    build/user/lib/version_text.o \
+                    build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
@@ -169,7 +169,11 @@ MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcras
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
 MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes
-PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
+# The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
+# programs built from pinned sources that include nothing of today's tree
+# (tests/abi-v1/), at test time, never committed. Test ISO only.
+ABI_V1_PROGRAMS := abiv1basic abiv1threads
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -215,7 +219,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
-                      $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
+                      $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
@@ -239,19 +243,18 @@ build/obj/%.o: src/%.c GNUmakefile
 # reproducible build; otherwise it is the time of building.
 BUILD_DATE = $(shell date -u $(if $(SOURCE_DATE_EPOCH),-d @$(SOURCE_DATE_EPOCH)) '+%Y-%m-%d %H:%M UTC')
 #
-# The kernel's name (PLAN.md section 6, "Versioning"): an element of the
-# periodic table, then how many commits the repository has. The element
-# changes only when the owner decides (edit KERNEL_ELEMENT; American
-# spelling); the number rises by itself with every commit. Without git
-# (a copied tree) the number is 0. build/kernel_name.txt is rewritten only
-# when the name changes, so a new commit rebuilds build_info.o and nothing
-# else.
-KERNEL_ELEMENT := Helium
-KERNEL_COMMITS = $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
-KERNEL_NAME = $(KERNEL_ELEMENT)-$(KERNEL_COMMITS)
+# The kernel's name (PLAN.md section 6, "Versioning"): the first line of
+# kernel-version.txt in the repository's root, an element of the periodic
+# table and a number ("Helium-830"). Every commit into Development raises
+# the number by 1; a new element (generation) is the owner's decision
+# only, and the old generation's line moves down. tools/kernel_version.sh
+# checks the whole file and stops the build when it is missing or
+# damaged. build/kernel_name.txt is rewritten only when the name changes,
+# so a new version rebuilds build_info.o and nothing else.
 build/kernel_name.txt: FORCE
 	@mkdir -p build
-	@echo "$(KERNEL_NAME)" | cmp -s - $@ || echo "$(KERNEL_NAME)" > $@
+	@name=$$(tools/kernel_version.sh kernel-version.txt) || exit 1; \
+	 echo "$$name" | cmp -s - $@ || echo "$$name" > $@
 #
 # The commit it was built from (src/boot/build_info.h): the short hash,
 # with "+" after it if tracked files had changes not yet committed (so a
@@ -401,6 +404,16 @@ build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
+
+# The old v1 programs (tests/abi-v1/build.sh checks the pin, then builds
+# them with their own start code and linker script).
+build/abi-v1/.made: $(wildcard tests/abi-v1/*)
+	@echo "  V1   tests/abi-v1 (old version 1 programs, pinned sources)"
+	@tests/abi-v1/build.sh build/abi-v1
+	@touch $@
+$(addprefix build/user/bin/,$(ABI_V1_PROGRAMS)): build/user/bin/%: build/abi-v1/.made
+	@mkdir -p $(dir $@)
+	@cp build/abi-v1/$* $@
 
 # A folder program: every .c file in its folder, linked together.
 define folder_program
@@ -835,20 +848,53 @@ include tools/fuzz/boot/fuzz.mk
 # against byte loops, for both of string.c's paths: with SSE2 (as user
 # programs get it) and without (as the kernel does). Every symbol of the
 # library copy gets an lo_ prefix, so it can't clash with the host's libc.
-HOST_STRING_VARIANTS := sse2 nosse
+#
+# G8c: the -asan variants build the same two paths with AddressSanitizer
+# and UndefinedBehaviorSanitizer. objcopy can't rename their symbols (the
+# sanitizer's own would get the prefix too), so there string.c's functions
+# are renamed by -D instead; the test then runs random cases on blocks
+# allocated to exactly the bytes a call may touch.
+HOST_STRING_VARIANTS := sse2 nosse sse2-asan nosse-asan
+HOST_STRING_RENAMES := $(foreach f,memcpy memmove memset memcmp memchr strlen strnlen strcmp \
+                         strncmp strlcpy strchr strstr strrchr,-D$(f)=lo_$(f))
+HOST_SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all
 build/host/string-%.o: src/lib/string.c src/lib/string.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@gcc -std=gnu11 -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
 	    -fno-stack-protector -fno-PIC -Isrc \
-	    $(if $(filter nosse,$*),-mno-sse -mno-sse2,-msse2) -c $< -o $@.tmp
-	@objcopy --prefix-symbols=lo_ $@.tmp $@ && rm -f $@.tmp
+	    $(if $(filter nosse%,$*),-mno-sse -mno-sse2,-msse2) \
+	    $(if $(filter %-asan,$*),$(HOST_STRING_RENAMES) $(HOST_SANITIZE) -c $< -o $@,-c $< -o $@.tmp)
+	@$(if $(filter %-asan,$*),true,objcopy --prefix-symbols=lo_ $@.tmp $@ && rm -f $@.tmp)
 build/host/string_test-%: tests/host/string_test.c build/host/string-%.o
-	@gcc -std=gnu11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
+	@gcc -std=gnu11 -O2 -Wall -Wextra -Werror -no-pie \
+	    $(if $(filter %-asan,$*),$(HOST_SANITIZE)) $^ -o $@
 
 .PHONY: host-tests
 host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 	@for v in $(HOST_STRING_VARIANTS); do \
 	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
+
+# src/lib's pure code with the sanitizers (G8c): unicode, format, time,
+# dns, the log chain, the error explanations, the entropy judge and the
+# saved random seed's files (tests/host/lib_test.c).
+# The error codes' list is made from abi/errno.h itself, so a code added
+# there without a name and an explanation fails here.
+LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
+                    src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
+                    src/lib/random_seed_file.c src/lib/blake2b.c
+build/host/errno_codes.h: src/abi/errno.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
+build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_codes.h \
+                     $(wildcard src/lib/*.h) src/abi/errno.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
+.PHONY: lib-host-test
+lib-host-test: build/host/lib_test
+	@printf '==> host check: '; build/host/lib_test
+host-tests: lib-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
@@ -898,6 +944,14 @@ app-interface-host-test:
 	@echo "==> host check: the frozen app interface catches breaks"
 	@tests/host/app-interface-test.sh build/host/app-interface
 host-tests: app-interface-host-test
+
+# The kernel version file's reader (tools/kernel_version.sh): the real
+# kernel-version.txt reads cleanly; each kind of damaged file is refused.
+.PHONY: kernel-version-host-test
+kernel-version-host-test:
+	@echo "==> host check: the kernel version file"
+	@tests/host/kernel-version-test.sh build/host/kernel-version
+host-tests: kernel-version-host-test
 
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
@@ -1062,6 +1116,15 @@ build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-ktest.conf,$@,test)
 test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
+
+# The normal image with the random generator not counting the CPU or the
+# boot's timing jitter, so it starts NOT READY: tests/randomness-shots.sh
+# takes the login screen's randomness line and Settings' training from it.
+build/limine-random.conf: build/limine.conf
+	@awk '{ print } /path: boot\(\):\/boot\/kernel.elf/ && !done { \
+	    print "    cmdline: random.trust_cpu=off random.trust_jitter=off"; done = 1 }' $< > $@
+build/kovalen-random.iso: build/limine-random.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-random.conf,$@,)
 fuzz: fuzz-net
 
 # --- benchmarks --------------------------------------------------------------

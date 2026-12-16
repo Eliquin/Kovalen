@@ -312,19 +312,27 @@ void keymap_translate(const struct keymap *map, struct keymap_state *state,
 
     /* The keypad. Its operators always type; its digits only with Num
      * Lock (and Shift temporarily reverses Num Lock, as on Windows).
-     * Without, they are arrow keys etc. and type nothing. */
+     * Without, they are arrow keys etc. and type nothing. A pending dead
+     * accent composes with none of them: typed before the character, or
+     * forgotten by a key that types nothing (G8b L1, as below). */
+    uint32_t kp = 0;
     switch (key) {
-    case KEY_KP_SLASH: *codepoint = '/'; return;
-    case KEY_KP_STAR:  *codepoint = '*'; return;
-    case KEY_KP_MINUS: *codepoint = '-'; return;
-    case KEY_KP_PLUS:  *codepoint = '+'; return;
-    default: break;
+    case KEY_KP_SLASH: kp = '/'; break;
+    case KEY_KP_STAR:  kp = '*'; break;
+    case KEY_KP_MINUS: kp = '-'; break;
+    case KEY_KP_PLUS:  kp = '+'; break;
+    default:
+        kp = keypad_character(map, key);
+        if (kp != 0 && ((modifiers & MOD_NUM_LOCK) == 0 || shift)) {
+            state->dead = 0;            /* a navigation key: types nothing */
+            return;
+        }
+        break;
     }
-    uint32_t kp = keypad_character(map, key);
     if (kp != 0) {
-        bool num = (modifiers & MOD_NUM_LOCK) != 0;
-        if (num && !shift)
-            *codepoint = kp;
+        *accent = state->dead;
+        state->dead = 0;
+        *codepoint = kp;
         return;
     }
 
@@ -341,8 +349,15 @@ void keymap_translate(const struct keymap *map, struct keymap_state *state,
                     levels[1] != levels[0];
         c = levels[(shift != caps) ? 1 : 0];
     }
-    if (c == 0)
+    if (c == 0) {
+        /* A key that types nothing (an arrow, F1, Enter, Backspace, Esc)
+         * ends a composition: the accent is forgotten, not kept for the
+         * next letter typed somewhere else after it (G8b L1). Modifiers
+         * and lock keys never get here (the hub doesn't translate them),
+         * so Shift for a capital after ^ still works. */
+        state->dead = 0;
         return;
+    }
 
     /* Shortcuts: Ctrl or Alt (not AltGr) held. Dead keys give their plain
      * accent, and nothing composes. */

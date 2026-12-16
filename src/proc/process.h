@@ -297,6 +297,8 @@ struct process {
      * whose rule it follows ("" for none). */
     uint8_t            net_access;
     bool               net_logged;      /* said once in the log (netaccess.c) */
+    bool               clear_id_logged; /* an unwritable clear-ID word, said once
+                                         * in the log (syscall_thread.c, G4b)   */
     char               net_app[33];         /* APPS_NAME_MAX + 1             */
     /* Who it runs as (proc/cred.h): set at spawn, never changed. */
     struct cred        cred;

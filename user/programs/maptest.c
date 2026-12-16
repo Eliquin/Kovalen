@@ -26,6 +26,10 @@
  *   maptest touch-futex       FUTEX_WAIT on a page never touched (the
  *                             kernel reads it under a spinlock: the fault
  *                             is refused, retried without the lock)
+ *   maptest futex-gone-a PORT GO, futex-gone-b PORT GO
+ *                             a shared object destroyed while both
+ *                             programs' threads sleep on futexes in it
+ *                             (the kernel test drives it: memory_test.c)
  * The kernel tests that run it are in src/proc/memory_test.c.
  */
 #include "kovalen.h"
@@ -576,6 +580,109 @@ static int futex_shm_parent(void)
     return code;
 }
 
+/*
+ * A shared memory object that goes away while threads in two programs
+ * sleep on futexes in it (G2c). futex-gone-b makes the object and sends it
+ * to futex-gone-a; each starts GONE_SLEEPERS threads sleeping on two words
+ * of it, then waits for the kernel test's file GO (made once every sleeper
+ * is asleep), unmaps the object, closes its handle and says so with the
+ * file GO-a or GO-b. Then only the sleepers' futexes keep the object. A's
+ * sleepers end by their time-out (GONE_TIMEOUT_MS from when they began:
+ * -ETIMEDOUT, and a must not touch the unmapped word after); B is killed
+ * by the test while its own sleep. Nothing may be left behind.
+ */
+#define GONE_SLEEPERS   2
+#define GONE_TIMEOUT_MS 6000
+
+static volatile uint32_t *gone_word;
+static uint64_t gone_timeout_ms;
+
+static int gone_sleeper(void *argument)
+{
+    volatile uint32_t *word = gone_word + (uintptr_t)argument * 16;   /* 64 bytes apart */
+    return futex_wait(word, 0, gone_timeout_ms);
+}
+
+/* Wait for the file `path` (made by the kernel test), at most 60 s. */
+static bool wait_for_file(const char *path)
+{
+    uint64_t deadline = uptime_ms() + 60000;
+    struct file_info info;
+    while (file_stat(path, &info) != 0) {
+        if (uptime_ms() > deadline)
+            return false;
+        sleep_ms(5);
+    }
+    return true;
+}
+
+static int futex_gone(int shm, const char *go, const char *side, uint64_t timeout_ms)
+{
+    int err;
+    gone_word = shm_map(shm, MAP_READ | MAP_WRITE, &err);
+    if (gone_word == NULL)
+        return 50;
+    gone_timeout_ms = timeout_ms;
+    thread_t t[GONE_SLEEPERS];
+    int made = 0;
+    for (; made < GONE_SLEEPERS; made++)
+        if (thread_create(&t[made], gone_sleeper, (void *)(uintptr_t)(made % 2)) != 0)
+            break;
+    if (made != GONE_SLEEPERS)
+        return 51;
+    if (!wait_for_file(go))
+        return 52;
+    /* The object goes: our mapping, then our handle. */
+    if (memory_unmap_range((void *)gone_word, PAGE) != 0 || handle_close(shm) != 0)
+        return 53;
+    gone_word = NULL;
+    char done[96];
+    snprintf(done, sizeof done, "%s-%s", go, side);
+    int h = file_open(done, FILE_WRITE | FILE_CREATE);
+    if (h < 0)
+        return 54;
+    handle_close(h);
+    int code = 0;
+    for (int i = 0; i < made; i++) {
+        int result = 0;
+        if (thread_join(t[i], &result) != 0 || result != -ETIMEDOUT)
+            code = 55;
+    }
+    return code;
+}
+
+static int futex_gone_a(const char *port_name, const char *go)
+{
+    int port = port_create();
+    if (port < 0 || port_publish(port, port_name) < 0)
+        return 60;
+    char byte;
+    struct port_message_info info;
+    long got = port_receive(port, &byte, 1, &info, 30000);
+    if (got != 1 || info.handle < 0)
+        return 61;
+    handle_close(port);
+    return futex_gone(info.handle, go, "a", GONE_TIMEOUT_MS);
+}
+
+static int futex_gone_b(const char *port_name, const char *go)
+{
+    int server = -1;
+    uint64_t deadline = uptime_ms() + 30000;
+    while ((server = port_lookup(port_name)) < 0 && uptime_ms() < deadline)
+        sleep_ms(5);
+    if (server < 0)
+        return 70;
+    int shm = shm_create(PAGE);
+    if (shm < 0)
+        return 71;
+    if (port_send(server, "m", 1, shm, RIGHT_READ | RIGHT_WRITE) < 0)
+        return 72;
+    handle_close(server);
+    /* B's sleepers wait until the test kills it. */
+    return futex_gone(shm, go, "b", TIMEOUT_FOREVER);
+}
+
 /* FUTEX_WAIT on a page never touched: the kernel's read under the futex
  * spinlock can't fault it in, retries without the lock, and gets it. */
 static int touch_futex(void)
@@ -607,6 +714,10 @@ int main(int argc, char **argv)
         return futex_shm_child(argv[2]);
     if (strcmp(mode, "touch-futex") == 0)
         return touch_futex();
+    if (strcmp(mode, "futex-gone-a") == 0 && argc > 3)
+        return futex_gone_a(argv[2], argv[3]);
+    if (strcmp(mode, "futex-gone-b") == 0 && argc > 3)
+        return futex_gone_b(argv[2], argv[3]);
     if (argc > 2 && strncmp(mode, "futex-", 6) == 0) {
         volatile uint32_t *word = map_futex_file(argv[2]);
         if (word == NULL)
@@ -619,6 +730,7 @@ int main(int argc, char **argv)
             return futex_timeout(word);
     }
     printf("usage: maptest [write-readonly | past-end | oom MIB GO | hold MIB | futex-wait FILE |\n"
-           "               futex-wake FILE | futex-timeout FILE | futex-shm | touch-futex]\n");
+           "               futex-wake FILE | futex-timeout FILE | futex-shm | touch-futex |\n"
+           "               futex-gone-a PORT GO | futex-gone-b PORT GO]\n");
     return 99;
 }

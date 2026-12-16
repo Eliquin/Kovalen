@@ -11,7 +11,7 @@
 
 /* UTF-16 (stops at `units` or a 0) to UTF-8 in out[size], '\0'-terminated.
  * Broken surrogate pairs become U+FFFD. False if it doesn't fit, or the
- * name is empty. */
+ * name is empty; with size 0 nothing is written at all. */
 bool utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t size);
 
 /* Make a file name read from a disk usable as ONE path component: a '/'

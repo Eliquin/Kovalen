@@ -114,6 +114,12 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
 void security_store_detach(void);
 /* "/disk/Kovalen/System" (FILE_PATH_MAX), or false if there is none. */
 bool security_store_path(char *out);
+/* Is a store attached on a volume that takes writes? False with none, or
+ * on a read-only one (what the disk gates mount read-only is never the
+ * system volume; this is the check for everything else). *volume_out
+ * (may be NULL): the store's file system, to tell one volume from
+ * another - compared, never used. */
+bool security_store_writable(const void **volume_out);
 /* For tests: the attached store's parts (to attach it again after). */
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder);
 

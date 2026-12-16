@@ -376,6 +376,9 @@ KTEST(efi_map_descriptors_are_checked_when_read)
      * for the fields is refused, and nothing is kept from before. */
     KCHECK(boot_efi_map_read(b, map, 2 * DESC + DESC / 2, DESC));
     KCHECK_EQ(b->efi_runtime_count, 2u);
+    KCHECK_EQ(b->efi_map_leftover, (uint64_t)DESC / 2);     /* counted (G3c) */
+    KCHECK(boot_efi_map_read(b, map, 2 * DESC, DESC));
+    KCHECK_EQ(b->efi_map_leftover, 0u);
     KCHECK(!boot_efi_map_read(b, map, 80 * DESC, 32));
     KCHECK_EQ(b->efi_runtime_count, 0u);
     /* An empty map; one a single descriptor long. */
@@ -389,6 +392,37 @@ KTEST(efi_map_descriptors_are_checked_when_read)
     KCHECK_EQ(b->efi_runtime_count, 0u);
     kfree(map);
     kfree(b);
+}
+
+/*
+ * G3c: where the map itself lies is checked before the direct map is read
+ * there or a mapping is made: wholly below the processor's physical
+ * address limit, its end found by subtraction so nothing wraps.
+ */
+KTEST(efi_map_address_and_length_are_checked_against_the_physical_limit)
+{
+    const uint64_t limit = 1ull << 39;          /* the Legion's i7-10750H: 39 bits */
+    KCHECK(boot_efi_map_problem(0x7f000000, 0x3000, limit) == NULL);
+    KCHECK(boot_efi_map_problem(limit - 0x1000, 0x1000, limit) == NULL);  /* ends at it */
+    KCHECK(boot_efi_map_problem(0x1000, 0, limit) != NULL);                /* empty */
+    /* Above the limit, at it, and across it. */
+    KCHECK(boot_efi_map_problem(limit, 0x1000, limit) != NULL);
+    KCHECK(boot_efi_map_problem(limit + 0x1000, 0x1000, limit) != NULL);
+    KCHECK(boot_efi_map_problem(limit - 0x1000, 0x1001, limit) != NULL);
+    KCHECK(boot_efi_map_problem(limit - 1, 2, limit) != NULL);
+    /* Near UINT64_MAX: an address, a length, both - nothing wraps round to
+     * look small. */
+    KCHECK(boot_efi_map_problem(UINT64_MAX, 1, limit) != NULL);
+    KCHECK(boot_efi_map_problem(UINT64_MAX - 0xfff, 0x1000, limit) != NULL);
+    KCHECK(boot_efi_map_problem(0x1000, UINT64_MAX, limit) != NULL);
+    KCHECK(boot_efi_map_problem(0x1000, UINT64_MAX - 0xfff, limit) != NULL);
+    KCHECK(boot_efi_map_problem(UINT64_MAX, UINT64_MAX, limit) != NULL);
+    /* No limit given, or one past 52 bits: 52 bits. */
+    KCHECK(boot_efi_map_problem(limit, 0x1000, 0) == NULL);
+    KCHECK(boot_efi_map_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 0x1000, UINT64_MAX) == NULL);
+    KCHECK(boot_efi_map_problem(BOOT_PHYSICAL_LIMIT, 0x1000, UINT64_MAX) != NULL);
+    /* This boot's map (UEFI in QEMU) passed it: no problem recorded. */
+    KCHECK(boot_info()->efi_map_problem[0] == '\0');
 }
 
 /* The descriptor check itself, at its edges. */

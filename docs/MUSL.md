@@ -699,6 +699,47 @@ and `process/posix_spawn{,p}.c`.
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
 
+### 5.7 What a Kovalen answer means, next to Linux's (G4b)
+
+Kovalen's errors carry Linux's numbers (section 5.1), but not every
+answer means what the same number means on Linux. Each row is one of
+three kinds: **Linux's** (the same answer for the same reason: the layer
+passes it through), **Linux-like** (Linux's number with Kovalen's
+meaning: the layer turns it into Linux's answer where they differ), or
+**Kovalen's own** (no Linux call behaves so; the layer makes the Linux
+answer). Each row was checked against the code named, and most are
+checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
+
+| Behaviour | Kind | Kovalen (where) | What the layer does |
+|---|---|---|---|
+| A futex wait or a join that reaches its timeout: `-ETIMEDOUT` | Linux's | `FUTEX_WAIT(_NS)`, `THREAD_JOIN` (abi/thread.h) | passes it |
+| A port receive that finds nothing in time (timeout 0 just looks): `-ETIMEDOUT`, not `-EAGAIN` | Kovalen's own | `SYS_PORT_RECEIVE` (proc/port.c `port_receive`) | not used by musl |
+| A socket's receive or send timeout (`SOCKET_OPT_*_TIMEOUT`) runs out, or a non-blocking socket can't go on: `-EAGAIN` | Linux's (SO_RCVTIMEO) | net/socket.c `sock_wait` | passes it |
+| A TCP connect nobody answers: `-ETIMEDOUT` | Linux's | net/socket.c (connect) | passes it |
+| A file lock in the way: `FILE_LOCK_TRY` `-EAGAIN`; `FILE_LOCK_WAIT` with a timeout: `-ETIMEDOUT` | Linux-like: Linux's F_SETLKW has no timeout | proc/syscall_lock.c, abi/file.h | F_SETLK, F_OFD_SETLK, flock: `EAGAIN`/`EWOULDBLOCK` |
+| `SIGNAL_WAIT` at its deadline: `-EAGAIN` | Linux's (sigtimedwait) | proc/signal.c | passes it |
+| `SYS_WAIT` with `WAIT_NO_HANG` and the child still running: `-EAGAIN` | Kovalen's own (waitpid's WNOHANG returns 0) | proc/syscall.c `sys_wait` | `wait4`/`waitid`: 0 (process.c) |
+| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom`: `EAGAIN` (or the bytes already made), whatever its flags (time.c) |
+| `SYS_CONSOLE_READ` with `CONSOLE_READ_TIMEOUT` that times out: 0 bytes, no error | Kovalen's own | proc/syscall.c `sys_console_read` | `read` of a console with VMIN/VTIME: 0 |
+| `SYS_HANDLE_WAIT` timing out: 0 ready, no error | Linux's (poll) | proc/syscall.c | `poll`, `select`, `epoll_wait`: 0 |
+| A wait cut short by a signal: `-EINTR`; with `SIGNAL_RESTART` made again with the same arguments, a sleep or futex wait only until the first call's deadline; `SYS_HANDLE_WAIT`, `SIGNAL_SUSPEND`, `SIGNAL_WAIT` never | Linux-like (SA_RESTART; Linux's poll and sigsuspend aren't restarted either) | proc/signal.c `restartable_after_handler`, abi/signal.h | SA_RESTART is `SIGNAL_RESTART` |
+| `FUTEX_WAIT_NS` cut short by a handler: always `-EINTR`, never restarted | Kovalen's own | proc/syscall_thread.c | musl looks at its word again and waits again to its deadline |
+| A call that had done part of its work when a signal came (a pipe write): returns what it did | Linux's | abi/signal.h | passes it |
+| Writing to a pipe with no reader: SIGPIPE, which ends the program; ignored or blocked: `-EPIPE` | Linux's | proc/pipe.c | passes it |
+| Sending on a socket after shutdown or the peer's reset: `-EPIPE`, and no SIGPIPE | Linux-like: Linux also sends SIGPIPE (unless MSG_NOSIGNAL) | net/socket.c (no signal is raised there) | passes `EPIPE`; no signal |
+| Writing a handle opened for reading (or reading one opened for writing): `-EPERM` | Linux-like: Linux says `EBADF` | proc/syscall_file.c (handle rights) | `-EBADF` (fd.c, file.c) |
+| Mapping a shared memory handle without the right for it: `-EPERM` | Linux-like: mmap says `EACCES` | proc/syscall.c `sys_shm_map` | not reached by musl's mmap |
+| A program a place may not run: `-EUNTRUSTED` (140) | Kovalen's own | security/ (execution control) | `EACCES` (section 5.1) |
+| `SYS_KILL` of a process that is not the caller's child: `-ESRCH` (the others are ended through `SYS_PROCESS_END` or signals) | Kovalen's own | proc/syscall.c `sys_kill` | `kill` goes to `SIGNAL_SEND` |
+| Deleting a folder with `SYS_FILE_DELETE`: `-EISDIR`; a folder that isn't empty: `-ENOTEMPTY` | Linux's (unlink, rmdir) | fs/vfs.c | passes it |
+| Renaming a folder into itself: `-EINVAL`; across volumes: `-EXDEV` | Linux's | fs/vfs.c | passes it |
+| `SYS_RENAME` onto a name that exists: `-EEXIST` on FAT, exFAT and the RAM file system (ext4 replaces) | Linux-like: Linux's rename replaces | fs/ (each file system) | `rename`: a file over a file through `SYS_FILE_REPLACE`; folder over file `ENOTDIR`, file over folder `EISDIR` (file.c `rename_over`) |
+| `SYS_FILE_REPLACE` (a file takes another's place in one step) with a folder: `-EISDIR` | Kovalen's own (rename, files only, power-cut safe) | fs/vfs.c `vfs_replace` | `rename` over a file uses it |
+| `FILE_NOFOLLOW` on a link: `-ELOOP` | Linux's (O_NOFOLLOW) | fs/vfs.c | passes it |
+| pread/pwrite at an offset over INT64_MAX: `-EINVAL`; a file opened with `FILE_APPEND` is still written at its end | Linux's | proc/syscall_file.c | passes it |
+| A non-blocking pipe with nothing in it: `-EAGAIN`; a pipe whose writers are all gone: 0 (the end) | Linux's | proc/pipe.c | passes it |
+| A reserved field or an unused argument that isn't 0, an unknown flag bit: `-EINVAL` | Linux-like (Linux leaves some unchecked) | every call (APPS-SDK.md section 1) | passes 0s |
+
 ## 6. The system call table
 
 Every Linux system call musl 1.2.5 can make on x86_64 (those its source

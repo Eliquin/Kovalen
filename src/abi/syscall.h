@@ -78,6 +78,10 @@ enum syscall_number {
      * open the input; it then gets ALL events (the console gets none)
      * until it closes the handle or exits - or the user presses
      * Ctrl+Alt+Backspace, after which reads fail with -EPIPE. */
+    /* INPUT_OPEN: -EBUSY if taken; -EPERM if not the foreground program,
+     * or barred: the person took the input back from it (or a program it
+     * descends from) with Ctrl+Alt+Backspace, until they hand the
+     * foreground over (INPUT_CONFIG_GET_OWNER's barred_pid says which). */
     SYS_INPUT_OPEN    = 37, /* (unsigned flags = 0)                        -> handle (READ); -EBUSY if taken */
     SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout) */
     SYS_INPUT_STATE   = 39, /* (struct input_state *out)                   -> 0 */

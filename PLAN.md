@@ -2236,7 +2236,316 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     a whole stick; the network fuzzers link again (shim behind G7b).
   Tests: each part's own runs on 4 and 1 CPU (158/158, 162/162,
   256/256, REPEAT=2), all 16 network fuzzers, agentgrant 10 minutes.
-- [ ] G8b `src/shell`, `src/input`, `src/lib`, `src/test`
+- [ ] G8b `src/input` (owner, 16 December 2026: input first; `src/shell`,
+  `src/lib`, `src/test` after). Agreed with the owner (an outside review
+  checked against the code, plus our own independent review):
+  1. Ctrl+Alt+Backspace really takes the input back: the program it was
+     taken from (and its children) can't grab it again until the person
+     hands the foreground over; the console's Ctrl+C counts meanwhile.
+  2. input_get_state_for: the snapshot and the owner check under one lock.
+  3. No use of the revoked client's name after the lock (copied first).
+  4. Pointer settings and the layout: not while the secure screen has the
+     keyboard, only the foreground program or root, repeat changes
+     rate-limited (the PS/2 keyboard loses keys on each command).
+  5. A pending dead key is forgotten when the input changes owner; held
+     keys' repeats are not delivered to a new owner (also Ctrl+Alt+
+     Backspace's own); EXPOSE documented as "resync your key state".
+  6. `secure` and `layout` read under the lock; tty's counter atomic.
+  7. Readers and pollers woken only when there is newly something to
+     read; poll_notify's cost per event measured, fixed if it shows;
+     the console's pointer work skipped while the screen is lent.
+  8. PS/2 Pause: only the true E1 1D 45 / E1 9D C5; anything else reset
+     and read afresh. The tty's dropped input counted and shown.
+  (The outside review's "screen scrolling in the interrupt" is not so:
+  console_scroll only records the request.) AI (docs/AI.md 3.1): who has
+  the keyboard as a machine-readable record (owner pid, agent, secure);
+  a chord no program can intercept that pauses every agent; agents kept
+  off the console's input and signal switch (or recorded). Tests: SMP
+  stress (several CPUs reporting while clients grab, release, read,
+  poll), owner switching while state is read, the scancode fuzzer for
+  broken sequences, queue and tty pressure; bench `input` first.
+  Done on `wip/g8b-input` (16 December 2026): Ctrl+Alt+Backspace bars the
+  program and its children until a foreground hand-over (process_set_
+  foreground or SPAWN_FOREGROUND only - not a terminal's, which a program
+  can drive); Ctrl+C always interrupts meanwhile. One lock for
+  input_get_state_for; the revoked name copied under it; `secure` and
+  the layout read under it. SYS_INPUT_CONFIG: -EBUSY under the secure
+  screen or a lock, root or the session person's foreground program,
+  repeat changes rate-limited (-EAGAIN). A new owner starts clean (dead
+  key forgotten, held keys' repeats and releases hidden); EXPOSE means
+  resync. One wake-up per burst; poll_notify keeps per-bit sleeper
+  counts; the console pointer skipped while a program has the input.
+  PS/2 Pause only E1 1D 45 / E1 9D C5 (the fuzzer checks it; the old
+  decoder fails it in 30 s). The tty drop counter. AI: the owner record
+  (INPUT_CONFIG_GET_OWNER: pid, agent, secure/hold, barred);
+  Ctrl+Alt+Pause pauses every agent and no program sees it; agents kept
+  off console input, the console mode and terminals. Bench `input` (ns):
+  key to grabber 1598 -> 1444, with 64 pollers 2551 -> 1446, motion 5088
+  -> 930, state_for 183 -> 136, scancode 37.5 -> 19.0; nothing worse.
+  Tests: input/console/secure set 106/106 on 1 and 4 CPUs (REPEAT=2;
+  one rerun 105/106: K435, fails on the base too), agents/console/
+  terminal 56/56 on both, desktop set 44/44, host tests, scancode fuzzer
+  10 minutes. For the Legion: K438.
+- [x] G8c `src/lib` (owner, 16 December 2026; `src/shell` and `src/test`
+  are G8d). An outside review from before G1, checked against today's
+  code: the random generator is already done (G4: ChaCha20 DRBG, READY,
+  RDSEED, random_bytes_secure; G7 moved TCP and DNS onto it), the DNS
+  expiry can't overflow (64-bit); the rest holds. Agreed plan:
+  1. AES-256's software path made constant-time: the bitsliced S-box
+     aes.c already has for AES-128, no lookup tables (and with them the
+     table-building race); AES-NI stays the fast path.
+  2. Atomics where volatile or mixed access is used: klog's
+     stream_written, kprintf's pending pointer / scroll / parked flags.
+  3. memmove compares addresses as integers; utf16_to_utf8 with a zero
+     size writes nothing; DNS TTLs capped (RFC 2181: over 2^31 is 0;
+     at most a day cached); aes_key_wrap and XTS refuse bad sizes
+     loudly; time_from_unix clamps the year; the kernel's symbols sorted
+     once at boot for crash reports.
+  4. A short independent review of the rest of src/lib first.
+  5. Tests: host tests with ASan/UBSan for string, unicode, format, time
+     and dns; the kernel's and the programs' memcpy/memmove compared;
+     an SMP stress of the log; a `lib` bench suite (copies small, medium,
+     large, aligned and not; formatting; the log) before and after.
+  AI (docs/AI.md 3.1): tamper-evident records - each security and agent
+  action record carries a running SHA-256 chain, checked by `security
+  verify`; the kernel log machine-readable (time, level, source as
+  fields); every error code with a short plain explanation an agent can
+  pass on.
+  Done (wip/g8c-lib, merged with G8b and G3b): the fresh review's
+  confirmed points fixed too - `%#o` printed one 0 too many with a
+  precision or the 0 flag (found by the new host test against glibc);
+  BLAKE2b left its block and state on the stack (key material, as the
+  random generator hashes its key); XTS with AES-NI kept preemption off
+  for a whole request (now given back every 64 units); G8's report
+  budget kept a period's leftover after a refill (one extra report
+  after a long pause; failed on 1 CPU); console_catch_up's full fence;
+  the panic flag and the crash report's klog counters atomic. Items 1-3
+  as agreed (no S-box table left; XTS four blocks bitsliced; key wrap
+  and XTS refuse bad sizes with -EINVAL and the caller logged; crypt.c
+  checks them); DNS TTLs were already capped (host tests added). AI:
+  every security-store log line ends with a running SHA-256 link
+  (lib/log_chain.c), continued across rotation, an interrupted write
+  attested by the next writer; `security verify [--report]` says
+  intact, broken (first broken link) or restarted; HWINFO_LOG_ENTRIES
+  (op 19) gives the kernel log as records; error_explain() a sentence
+  per code. Bench `lib` (ns): symbol lookup 151,100 -> 180, software
+  AES-128 block 47,700 -> 36,200, software XTS 4 KiB 571k -> 2.76M
+  (the constant-time cost; the Legion uses AES-NI: K441); ksnprintf and
+  random bytes within QEMU layout noise (K445). Tests: 14 new KTESTs
+  (an SMP log-stream stress among them), the lib sets on 4 and 1 CPUs
+  (REPEAT=2), host tests under ASan/UBSan (string, unicode, format vs
+  glibc, time vs gmtime_r, dns, log_chain, the error codes), a new
+  fuzzer netfuzz-logchain and five more fuzzers 10 minutes each. For
+  the Legion: K446.
+- [x] G3b `src/boot` follow-up (owner's items 1-2 of a fresh boot
+  review, 16 December 2026): the contained stages start each disk
+  controller driver (ahci, nvme) and each network adapter in a worker
+  of its own, side by side, each with its own deadline
+  (boot_stage_run_workers). A hung controller holds up neither the boot
+  nor the others; one that ends late is recorded as finished late and
+  kept. Netdev registration, wifi_attach and the block list order (SATA
+  before NVMe, so /diskN names don't depend on who answers first) were
+  made safe for this. Every stage's and worker's start, end, deadline
+  and outcome (in time / overran / abandoned / finished late /
+  recovery) are a versioned record, SYS_HWINFO HWINFO_BOOT_STAGES (op
+  18, v1; the problem text root only), shown by `boot`. Tests: 4 new
+  KTESTs, a sysmon self-test group, boot-stage-test stall-ahci and
+  stall-net0 (13/13); boot/storage/net KTESTs 420/420 on 4 CPUs, 1 CPU
+  and with the IOMMU (REPEAT=2); early fault; host tests. NVMe ready
+  about 0.5 s sooner in QEMU; the total boot time unchanged within
+  noise. Debt K447-K449.
+- [x] G1b `src/mm` follow-up (owner, 16 December 2026): the outside
+  review checked against the code, all three points true. 1. DMA records
+  have a state (mapping / active / unmapping), stay listed until their
+  IOMMU call returns and clash in every state; an unmap matches the
+  exact device address and only an active record (dma_is_mapped;
+  dma_set_test_hook for the tests). 2. KTESTs:
+  dma_records_stay_listed_while_their_iommu_call_runs (fails on the old
+  order), vmm_no_cpu_sees_a_freed_frame_through_a_stale_translation
+  (free, access, purge, allocate on 4 CPUs),
+  page_cache_a_volume_unmounted_while_every_cache_syncs,
+  mm_cpu_cache_pressure_takes_deferred_frees_and_remote_caches_together.
+  3. Per-CPU cache counters (PMM and heap: hits, misses, refills,
+  drains) in pmm_stats/kheap_stats and `mem` (app interface unchanged),
+  with a KTEST. Targeted KTESTs 70/70 on 4 CPUs (REPEAT=2), IOMMU
+  100/100, host tests; on 1 CPU an existing cache test fails now and
+  then (K450). mm+sched bench (bench_ab, 5 boots each): 8 better, 0
+  worse, 67 same (the better ones most likely layout, K445). Debt
+  K450-K454.
+- [x] G2b `src/sched` follow-up (owner, 16 December 2026; with G1b): 1.
+  rgroup_commit re-reads the limit on every try; a limit binds commits
+  that start after it (rgroup.h). 2. rgroup_charge re-reads the cap
+  under g->lock (the old read throttled an uncapped group 11-19 times in
+  300 rounds of the new test). 3. Stride: a joining level joins at
+  rq_pass_now, the running thread's use counted up to its last tick, so
+  there is no newcomer burst (the review's ~1 s was the lone run times
+  w_new/w_run: up to 2 s for a HIGH newcomer). An IDLE newcomer beside a
+  lone LOW thread gets 19-23% in its first 200 ms; the old code gave 25%
+  to over 45%. Tests: rgroup_limits_changed_while_cpus_charge_and_commit,
+  a_level_joining_after_a_long_lone_run_gets_its_share_at_once. (The
+  review's "kernel-thread CPU time stale" is not so: that snapshot is of
+  blocked threads.)
+- [x] G2c `src/sync` follow-up (owner, 16 December 2026): a fresh
+  outside review ("harden, don't redesign"); every point checked against
+  the code, all true. 1. `spinlock_timeout=N` (whole seconds, 1-300; any
+  other value refused with a log line, 5 s kept; boot_cmdline_value in
+  boot_input.c); the deadlock report gives time waited, spins and holder
+  ("holder not recorded (changing hands)" for 0) and names one CPU, held
+  by this very CPU (now reported at once), multi-CPU timeout and stuck
+  clock apart (`spinlock_stuck_describe`, tested). 2. Semaphore fairness
+  documented (barging allowed; no FIFO; a fair one only when needed). 3.
+  Tests on 1, 2 and 4 CPUs: a requeue storm across buckets (woken exactly
+  once), a shared object destroyed under futex sleepers in two programs
+  (nothing leaked), mutex FIFO under newcomers, semaphore longest wait
+  (4-5 ms on 4 CPUs, 140-290 ms on 2, 320-400 ms on 1: K455), a 3 s SMP
+  stress of all four. 4. Per-CPU lock counters on slow paths only
+  (`sync/sync_stats.h`, `cpus locks`, sched.parallel values; waits timed
+  1 in 16). MUTEX_SPIN_NS kept: 96-98 % of spins take the mutex after
+  1.7-2.2 us on average, 0.06 % hit the 50 us budget. Already there: a
+  futex in shared memory between two programs at different addresses
+  (K42), the mutex FIFO handoff test, the sched_locks/sched_futex
+  benches. Bench `sched`, 5 boots a side: 0 better, 1 worse
+  (round_trip_two_threads, not on G2c's paths: K456), 35 same. Targeted
+  KTESTs 44/44 on 1, 2 and 4 CPUs (REPEAT=2), host tests. Debt
+  K455-K460.
+- [x] G4b `src/abi` follow-up (owner, 16 December 2026; after G2c): a
+  fresh outside review ("don't redesign"), checked against the code.
+  True and fixed at once: abi/thread.h still said a futex is private to
+  its program even in shared memory, which K42 changed (abi/memory.h
+  was right); the comment now says which futex an address names. True,
+  to do: 1. clear_id_at_exit (syscall_thread.c) skips the futex wake
+  silently when the clear-ID word can't be written (unmapped or made
+  read-only before the thread ends), so a joiner can wait for good:
+  wake the sleepers anyway, log it once per program, document it in
+  abi/thread.h, and test both cases plus the normal join. 2. The
+  reserved-fields rule (APPS-SDK.md "Reserved fields and unused
+  arguments") checked for every operation by a table-driven KTEST that
+  passes a non-zero unused argument or reserved field to each and wants
+  -EINVAL; unknown flag bits refused everywhere. 3. abi_probe_test grown
+  into a compatibility suite: every v1 system call and operation family,
+  their main error cases, reserved fields; and a few small v1 programs
+  kept as prebuilt test binaries (made by a script from a pinned source,
+  not committed as binaries) run on every new kernel. 4. APPS-SDK.md
+  section 1 says in words that a field's or call's meaning never
+  changes within a version, and gives hwinfo.h's "growing without
+  breaking" rule (header size and version, append only, smaller
+  structures get the start) as the rule for every structure that grows.
+  5. MUSL.md: a table of what is Linux behaviour, Linux-like with
+  Kovalen's meaning (EAGAIN/ETIMEDOUT, restarts, sockets, files), and
+  Kovalen's own. Already there (the review's own suggestions): the
+  version policy (APPS-SDK.md section 1: lock, N-1 kept until
+  KOVALEN_NOTE_ABI_MIN), hwinfo's size/version rule, the reserved-field
+  rule itself.
+  Done (wip/g4b-g3c): all five true. 1. An unwritable clear-ID word
+  (unmapped or read-only) still wakes its joiner, logged once per
+  program; threadtest clearid, KTEST
+  an_unwritable_clear_id_word_still_wakes_its_joiner (the old code slept
+  to the 5 s timeout). 2. `abiprobe reserved`: 89 rows, 79 with a
+  control call that must not be refused; it found two handlers that
+  didn't refuse: NET_WIFI_CONNECT's reserved[] and DISK_KEEP_START's
+  reserved (fixed). 3. abiprobe covers every v1 family and its main
+  errors; tests/abi-v1 holds two old-style programs from a hand-written
+  v1 header, pinned by SHA-256 and built at test time
+  (abi_v1_old_binaries_still_run). 4. APPS-SDK.md: meaning frozen within
+  a version; the growing rule for every structure. 5. MUSL.md 5.7: 28
+  rows, each checked in the code. Targeted KTESTs 26/26 on 1 and 4 CPUs
+  (REPEAT=2), host tests, fuzz-net. Debt K461-K466.
+- [x] G3c `src/boot` follow-up (owner, 16 December 2026; after G4b): a
+  fresh outside review of Development (before G3b), checked against
+  today's code ("don't rewrite"). 1. True: boot_info_collect_efi_runtime
+  checks the EFI map's size (at most 4096 entries of at most 4 KiB) but
+  not where it is: physical_map is not checked against the processor's
+  physical address limit, nor physical_map + map_size for wrapping,
+  before the direct-map read or vmm_map_physical. A pure helper checks
+  address and length first (tests near UINT64_MAX, above the limit,
+  across it). 2. Mostly done by G3b: boot_stage_run_workers' records say
+  the argument must outlive the call (static), and a hung worker that
+  finishes late is tested. Add: an assertion that refuses an argument
+  on a kernel stack. 3. True: boot_policy_takes_weakening does not
+  normalise `built` as boot_policy_choose does, and both treat an
+  unknown policy as development (fail open). Unknown becomes release in
+  both (fail closed), with a test; the `ignored` pointers documented as
+  required. 4. True: boot_screen.h needs <stddef.h> for size_t. 5.
+  bootcheck says "the boot files in memory" but not plainly that the
+  kernel's own image and the stick are not read again: one line says
+  so. 6. True: a map size that is not a whole number of descriptors is
+  read without a word: the leftover bytes counted and reported in the
+  EFI line. 7. Already so: pure tests (boot_input, boot_policy), QEMU
+  boot tests (boot-policy, boot-stages, recovery, early fault) and the
+  Legion checks are the three kinds the review asks for.
+  Done (wip/g4b-g3c): items 1-6 true. boot_efi_map_problem (the CPUID
+  physical limit, checked by subtraction; KTEST and the boot fuzzer); a
+  KASSERT refuses a worker argument on the caller's stack
+  (boot_stage_on_stack, tested); an unknown policy is release in every
+  policy function; <stddef.h>; the bootcheck line; efi_map_leftover
+  logged. docs/SECURE_BOOT.md updated. boot_/efi_ KTESTs 112/112 on 1
+  and 4 CPUs (REPEAT=2); boot-policy 18/18, boot-stage 13/13, early
+  fault, recovery, fuzz-boot. Legion: the boot log shows no new "UEFI
+  memory map" warning. Debt K467.
+- [x] G4c the random generator's event credit (owner, 16 December
+  2026: "a crucial feature for security"; a remark from the reviews).
+  True: keyboard and mouse events were credited one bit per four
+  whatever they looked like, so a held key, a steady slide or a scripted
+  USB device sending on a timer counted like a person typing - on a
+  machine without a CPU source it trusts, a device could make the
+  generator READY with nothing unpredictable in it. Now every event is
+  still mixed in, but credit is earned (lib/entropy_health.c, pure,
+  host-tested): a quarter bit only for an event that is not the same
+  value again, whose timing is not stuck (zero gap, same gap, same step)
+  and not regular (the smallest of the first three differences of the
+  arrival times under a microsecond, Linux's add_timer_randomness idea),
+  from a source passing NIST SP 800-90B's continuous health tests
+  (Repetition Count, cutoff 21; Adaptive Proportion, 311 in 512; both at
+  H = 1 bit, alpha 2^-20, on the low byte of each gap; a failure stops
+  the source's credit until a whole clean window has passed, logged up
+  to 8 times per source), within a per-source rate cap (keyboard 4,
+  pointer 8 bits a second). Each source has its own history, so one
+  can't vouch for another. The boot's jitter runs the same health tests.
+  CPU words of all zeros or all ones (a failing RDRAND with the carry
+  set) are mixed in, never counted. New `random` command: ready or not,
+  each source's events by verdict, health failures. Tests: host
+  (ASan/UBSan: a person typing earns, a held key, a timer, a drifting
+  timer, sub-microsecond jitter earn nothing, a 10 kHz flood stays
+  under its cap, both health tests trip at their cutoffs and recover
+  only after a clean window, random bytes pass 100 windows); KTEST
+  random_events_earn_credit_only_when_irregular through the real path.
+  Seeding on the Legion is unchanged (RDSEED); with
+  random.trust_cpu=off and no jitter, readiness from input alone now
+  takes at least 32 s of mouse use (21 s with the keyboard too: the
+  caps) instead of about 8 s of mouse movement - the price of not being
+  fooled.
+- [x] Your own randomness (owner, 16 December 2026: "I've never seen any
+  OS do this"; wip/random-training): people can see and add to their
+  keys' randomness. HWINFO_RANDOM (op 20: ready, bits by origin, each
+  input source's verdicts, health and cap, the seed's state; counts
+  only; exact for root and the person at the computer, at most 1 s old
+  for others and agents, so nobody times another's typing) and
+  SECURITY_RANDOM_FOLD (18: fold the pool into a new key at once; the
+  person at the computer or root, once a second for the system, never
+  an agent - refused with an action record). The login and lock screens
+  show a quiet line and bar to 256 bits only while the generator is not
+  ready. Settings > Security "Your own randomness": where readiness came
+  from, the saved seed, and "Add my randomness" - a training area (the
+  pointer's trail; keys swallowed, never kept) with bits earned, time
+  left from the caps and each source's health; Done or the goal folds in
+  ("A new key was made from your input"). A saved seed (random-seed and
+  its ledger random-seed.used in the security store, BLAKE2b-checked):
+  replaced before use, counted (256 bits) only when whole, from a clean
+  shutdown or periodic save while ready, from this machine, newer than
+  the ledger, and both replacements written; else mixed in only. Saved
+  every 30 minutes and at shutdown; never on a read-only volume. New
+  boot option random.trust_jitter=off. accountk asks again for random
+  bytes for up to 8 s instead of stopping (K470). Older lib review's
+  test ideas: a concurrency stress of the generator (1/2/4 CPUs) and
+  CPU-source failure injection (failing reads, all-zero/all-one words,
+  a repeated value, readiness and -EAGAIN). Tests: KTESTs for every seed
+  case, the fold, the agent rule, HWINFO_RANDOM; login and Settings
+  self-tests with golden images (pixel hashes); seed host tests; fuzz
+  target boot-seed. Targeted 56/56 on 1 and 4 CPUs (REPEAT=2). Legion:
+  train for real (QEMU's mouse earns only 1-1.5 bits/s; the 256-bit
+  auto-fold is untested there), Settings shows RDSEED, the seed counted
+  after a clean restart and not on another computer.
+- [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
@@ -2624,6 +2933,49 @@ confirming.
 | K431 | FAT32's name lookup reads a folder from its start (dir_lookup_named): deleting or creating n names in one folder costs n^2 entry reads (5,000 files ~5.5 s in QEMU); a per-volume hint would fix it | G8 session | open |
 | K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST | G8 session | open |
 | K433 | RTL8168H and AX201 don't send MSI on the Legion (K114): MSI-X for both, tried on the Legion | Legion | open (Legion) |
+| K434 | Ctrl+Alt+Pause leaves no notice on the desktop (kernel and security log only): the desktop should watch SECURITY_EVENT_AGENT | G8b | open |
+| K435 | mouse_reset_is_told_from_a_packet_by_the_silence_after_it fails repeated (REPEAT=10, 4 CPUs: 5/10 on the base): its restore after a detected reset depends on timing | G8b | open |
+| K436 | SYS_INPUT_OPEN / SYS_INPUT_CONFIG refusals carry only an error number: a reason in words, as `firewall explain` gives | G8b | open |
+| K437 | The input barrier follows parent links (a re-parented child is not recognised; it isn't in the foreground either); INPUT_CONFIG_GET_OWNER is outside an agent's allowed calls | G8b | open |
+| K438 | Legion: which Fn key gives Pause/Break; Ctrl+Alt+Pause pausing agents; the Ctrl+Alt+Backspace barrier with the desktop; Pause decoding; the repeat-rate limit from Settings | G8b | open (Legion) |
+| K439 | The security store's log chain has no anchor off the disk: someone who can write the disk and recomputes the links, cuts lines off the end or drops the oldest copy is not caught. Next: the kernel keeps each log's last link per boot and `security verify` compares; a TPM-sealed key across boots | G8c | open |
+| K440 | Up to 3 lines or 2 KiB added by hand at the very end of a log are attested by the next write as an interrupted write (verify names each such place). Tighten: attest only after an unclean shutdown | G8c | open |
+| K441 | Software AES-XTS is 2.9-4.8x slower (constant-time) under QEMU, so the crypt/vault tests run slower. Next: a smaller S-box circuit (Boyar-Peralta or Canright), or run those tests also with TEST_CPU=max | G8c | open |
+| K442 | The crc32 tables are built lazily: two first users can race (they write the same values). Build them at compile time or at boot | G8c | open |
+| K443 | kprintf_capture's state is unsynchronised | G8c | open |
+| K444 | Log records take their source from the message's "Name: " start; an explicit subsystem argument would be exact. The history holds 384 entries | G8c | open |
+| K445 | QEMU benchmarks are sensitive to code layout (kvformat crossing a page boundary moved ksnprintf by ~20%) | G8c | open |
+| K446 | Legion: AES-NI XTS speed; `security verify` on the real store after the first G8c boot; the console fence's cost | G8c | open (Legion) |
+| K447 | Network adapters started side by side are named in the order they register: two adapters of one kind can swap eth0/eth1 (or wlan0/wlan1) between boots. Name by PCI position among the adapters a driver claims | G3b | open |
+| K448 | A contained stage's warning repeats itself ("...; the boot goes on without it. The boot goes on (an optional stage)"), as before G3b; such a stage is also logged "over its deadline" by about 10 ms because the wait ends at the deadline | G3b | open |
+| K449 | Legion: the `boot` command's "Boot stages" section and the side-by-side start of the NVMe disk and the RTL8168/AX201 adapters | G3b | open (Legion) |
+| K450 | mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing fails now and then on 1 CPU in the G1b targeted set (second repeat): free pages end 38-48 above the start, with 52 deferred at the end and 0 at the start; not reproduced in subsets. Find what is counted free twice or released late | G1b | open |
+| K451 | page_cache_a_volume_unmounted_while_every_cache_syncs hits the busy window only with several CPUs (0 refusals on 1 CPU); a sync hook would make it certain | G1b | open |
+| K452 | Size the PMM (64/32) and heap (8 KiB per class) CPU caches from the new counters, on the Legion under a desktop load | G1b | open |
+| K453 | The newcomer-fairness test is probabilistic against the old code (the old code passed it 1 run in 3 at the 30% bound) | G2b | open |
+| K454 | Legion: the DMA record states behind the real VT-d (NVMe, AHCI, Wi-Fi), the `mem` "CPU caches" lines | G1b | open (Legion) |
+| K455 | Semaphore barging: longest wait 320-400 ms on 1 CPU and 140-290 ms on 2 (six threads, two permits, QEMU); turns per thread differ up to 7x on 1 CPU. Measure on the Legion; make a fair (handoff) semaphore if a user shows the need | G2c | open |
+| K456 | sched.switch round_trip_two_threads came out "worse" in the G2c A/B (53.8k -> 63.5k ns) with no G2c code on that path; run an A/A and measure again | G2c | open |
+| K457 | Legion: `cpus locks` under a desktop load, and MUTEX_SPIN_NS judged there (on QEMU spins succeed after about 2 us; 0.06 % hit the 50 us budget) | G2c | open (Legion) |
+| K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it | G2c | open |
+| K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them | G2c | open |
+| K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | open |
+| K461 | sys_hwinfo refuses a non-zero 5th register (a5), while APPS-SDK.md says registers past a call's arguments are ignored. Harmless (libraries pass 0); document it as an exception or ignore a5 | G4b | open |
+| K462 | Reserved-rule table gaps: 10 rows without a control call; not tested, read only: SYS_DISPLAY_PRESENT frame.reserved (needs the foreground display), agent grants, system-only calls (SYS_SESSION, SYS_INIT, service channels) | G4b | open |
+| K463 | The old-binary check builds from a hand-written v1 header; a stronger check also builds the v1-era abiprobe from the commit where v1 was frozen (needs full git history in the test environment) | G4b | open |
+| K464 | A clear-ID word in shared memory unmapped before its thread ends: the wake uses a private key and misses a sleeper keyed by the object, which waits for its timeout (documented). Remember the futex key at THREAD_SET_CLEAR_ID / CREATE_EX time | G4b | open |
+| K465 | A socket send after shutdown or reset gives -EPIPE but no SIGPIPE (Linux sends one unless MSG_NOSIGNAL); decide whether the musl layer matches Linux | G4b | open |
+| K466 | musl's getrandom returns EAGAIN while the generator is not yet seeded, even without GRND_NONBLOCK (Linux blocks) | G4b | open |
+| K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | open |
+| K468 | format.c sends characters to its emitter one at a time; a buffered emitter (chunks to the serial port and the screen) may speed heavy output - measure first (lib bench ksnprintf, kprintf to serial), mind stack use in interrupt context | G8c (older lib review) | open |
+| K469 | A long-running stress of src/lib together (formatting, log, string, crypto, random) for progressive degradation, as part of a soak run | G8c (older lib review) | open |
+| K470 | accountk can't finish a login while the generator is not ready for more than 8 s (the new password's salt): answer "not yet" so the login screen says so, instead of failing | Randomness | open |
+| K471 | The seed's freshness can't be proven against a restore of the whole disk image on the same machine (the ledger travels with it): an anchor off the disk (UEFI variable, TPM NV counter) | Randomness | open |
+| K472 | The seed's machine tie is weak where firmware gives no UUID or serials (QEMU, some boards): every such machine hashes the same | Randomness | open |
+| K473 | HWINFO_INTERRUPTS gives anyone per-line IRQ counts, which can time keystrokes; make it coarse for others as HWINFO_RANDOM is | Randomness | open |
+| K474 | QEMU's PS/2 and mouse timing earn far less than a person: measure both sources' real rates on the Legion and tune the caps | Randomness | open (Legion) |
+| K475 | The generator stress can't pin threads to CPUs (no affinity call): its spread is best-effort and printed | Randomness | open |
+| K476 | A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts | Randomness | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
@@ -2866,21 +3218,39 @@ stops them:
 
 ### Versioning
 
-The kernel's name is an element of the periodic table and the number of
-commits in the repository: **`Helium-166`**.
+The kernel's version is an element of the periodic table and a number:
+**`Helium-830`**. It lives in one file, `kernel-version.txt` in the
+repository's root (owner, 16 December 2026). It replaces the earlier
+name made from `git rev-list --count`, which differed between full and
+shallow clones.
 
-- **The element** names the current generation. It moves to the next
-  element in order of atomic number (Hydrogen, Helium, Lithium,
-  Beryllium, ...) only when the owner decides; nobody else bumps it.
-  American spelling (Aluminum, Cesium, Sulfur), capitalized, never the
-  chemical symbol. It is set in one place: `KERNEL_ELEMENT` in
-  GNUmakefile.
-- **The number** is `git rev-list --count HEAD` at build time (merge
-  commits included). It rises by itself with every commit and is the
-  same on every machine. A tree built without git says `Helium-0`.
+- **One line per generation, newest first.** The first line is the
+  kernel's version today. The lines below it are the generations before
+  it, each with the last number it reached, kept as a record.
+- **The number** rises by exactly 1 with every commit into `Development`
+  (a merge of a `wip/` branch is one commit into Development, and its
+  merge commit carries the bump). Work on `wip/` branches does not bump
+  it. Helium-830 is the start; the next commit into Development makes it
+  Helium-831.
+- **The element** names the generation. It moves to the next element in
+  order of atomic number (Hydrogen, Helium, Lithium, Beryllium, ...)
+  only when the owner says so; nobody else changes it. Then the current
+  line (say `Helium-912`) moves to the second row and the new generation
+  goes on top (`Lithium-...`, with the number the owner gives). American
+  spelling (Aluminum, Cesium, Sulfur), capitalized, never the chemical
+  symbol.
+- `tools/kernel_version.sh` reads the file for the build and refuses a
+  missing or damaged one (a line that is not Element-Number, a name
+  outside the 118 elements, a symbol, leading zeros, spaces, a Windows
+  line end, an element listed twice), so the build stops rather than
+  naming a kernel wrongly. `make host-tests` checks the reader on good
+  and damaged files (`tests/host/kernel-version-test.sh`).
 - One string, made by the build (`kovalen_kernel_name`,
   src/boot/build_info.c), is what the boot screen, the boot log, `info`,
   crash reports and Settings > About show.
+- **The commit** is separate and unchanged: the short hash of the commit
+  built from, with `+` when tracked files had uncommitted changes
+  (`tools/build_commit.sh`), shown next to the version.
 - The stage names (v0.2, v0.2.1, v0.3) stay the plan's milestones in this
   file and ROADMAP; they are not part of the kernel's name.
 

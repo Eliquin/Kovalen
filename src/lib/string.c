@@ -29,7 +29,9 @@
  * keeps it from turning these very loops back into calls to memcpy.
  * tests/host/string_test.c checks all three against simple byte loops
  * for every size and alignment up to a few hundred bytes, and overlaps
- * in both directions.
+ * in both directions; since G8c also random sizes up to 1 MiB, offsets
+ * and overlaps on exactly-sized blocks, with the address and undefined
+ * behaviour sanitizers watching every byte read and written.
  */
 #define LIB_STRING_IMPL     /* define the real functions, not the builtin aliases */
 #include "lib/string.h"
@@ -143,11 +145,21 @@ void *memmove(void *dest, const void *src, size_t n)
 {
     uint8_t *d = dest;
     const uint8_t *s = src;
-    if (d == s || n == 0)
+    /* Which way to copy is decided on the addresses as INTEGERS (G8c): C
+     * defines < between pointers only within one object, and the two
+     * areas of a memmove are often different ones - a compiler may assume
+     * the comparison it can't define never happens. (d - s) as an
+     * unsigned number is below n exactly when d lies inside [s, s + n):
+     * then the front of the source would be overwritten before it is
+     * read, so the copy goes back first; in every other case - d below
+     * s, or the two apart - front first is safe. One comparison, no
+     * s + n that could wrap. */
+    uintptr_t distance = (uintptr_t)d - (uintptr_t)s;
+    if (distance == 0 || n == 0)
         return dest;
     if (n <= 16)
         copy_small(d, s, n);            /* loads all before storing */
-    else if (d < s || d >= s + n)
+    else if (distance >= n)
         copy_forward(d, s, n);          /* dest below (or apart): front first */
     else
         copy_backward(d, s, n);         /* dest inside src: back first */

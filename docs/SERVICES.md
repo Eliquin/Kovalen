@@ -473,13 +473,27 @@ driver that hangs while it starts is seen, not just a frozen progress
 bar. A stage that ends late is logged as late.
 
 Two optional stages are **contained**: storage and network start their
-controllers (AHCI, NVMe; the network adapters) in a worker thread, and
-the boot waits for it only until the stage's deadline. A controller that
-never answers then costs the boot that deadline, not the boot: `Boot
-stage: storage had a problem - did not finish within its deadline of
-30000 ms; the boot goes on without it`. The worker is left to finish on
-its own; if it does after the DMA lockdown, its device is blocked
-already - the safe side.
+controllers in **worker threads, side by side** - one per disk
+controller driver (`ahci`, `nvme`), one per network adapter (`net0
+00:03.0`, `net1 ...`; past eight adapters some share one) - and the boot
+waits for each only until its deadline (`boot_stage_run_workers`). A
+controller that never answers then costs the boot that deadline, not the
+boot, and not the other controllers: they start next to it and what
+they found is kept. `Boot stage: storage: its worker 'ahci' did not
+finish within its deadline of 30000 ms; the boot goes on without it`,
+then `Boot stage: storage had a problem - did not finish within its
+deadline of 30000 ms (ahci); ...`. The worker is left to finish on its
+own; if it does, `Boot stage: storage: worker 'ahci' finished late, ...;
+what it started is kept` (its disks appear then). If it finishes after
+the DMA lockdown, its device is blocked already - the safe side. What
+the workers share is locked: PCI configuration space, the IOMMU, the
+interrupt vectors, the driver list, the block layer's device list (which
+keeps SATA disks before NVMe ones, so the system disk and the `/diskN`
+names don't depend on which controller answered first), the network
+adapter list and the Wi-Fi attach. Each disk driver names its own disks
+in its own worker (`sata0`, `nvme0`), as before; network adapters are
+named in the order they register, so two adapters of one kind can swap
+`eth0`/`eth1` between boots.
 
 A **hung** stage - any other, still running at its deadline plus 15 s -
 is acted on in a release build (a development build only reports it, so
@@ -494,13 +508,36 @@ When the kernel's part ends, one line says where the time went:
 `Boot complete in 854 ms from the kernel's first instruction (timer:
 294 ms); slowest: core drivers 310 ms, ...` (the three slowest stages).
 
+**The boot report.** Every stage's start and end, its deadline and its
+outcome - in time, overran its deadline, abandoned (a worker was left
+running), finished late (every worker left running finished after all),
+recovery (the hang answer acted) - and every worker's, with its name,
+are a machine-readable, versioned record: `SYS_HWINFO`'s
+`HWINFO_BOOT_STAGES` (`src/abi/hwinfo.h`; anyone may read it, the
+problem sentences only root). The shell's `boot` (`sysmon --print boot`)
+shows it under "Boot stages", a worker under its stage:
+
+```
+Boot stages (ms since the kernel started):
+  storage       790 -> 30801 ms    deadline 30000 ms  finished LATE (after the boot went on)
+                problem: did not finish within its deadline of 30000 ms (ahci); ...
+    worker ahci          790 -> 33802 ms    deadline 30000 ms  finished LATE (after the boot went on)
+    worker nvme          790 -> 812 ms      deadline 30000 ms  in time
+```
+
 `bootstage.fail=<stage>` and `bootstage.stall=<stage>` (the words are the
 names without spaces: `filesystems`, `coredrivers`, ...) make a stage
-fail or overrun its deadline (in its worker, for a contained one; long
-enough to be acted on with `bootstage.hang=act`), to test the answers; a
-release build ignores the first two. `make test-boot-stages` (`tests/boot-stage-test.sh`) boots
-each answer; the KTESTs in `src/boot/boot_stage_test.c` check the table,
-the arithmetic and this boot's stages.
+fail or overrun its deadline (in its workers, for a contained one; long
+enough to be acted on with `bootstage.hang=act`), to test the answers;
+`bootstage.stall=<worker>` (`ahci`, `nvme`, `net0`, ...) stalls one
+worker past its deadline and lets it finish 3 s later. A release build
+ignores them all. `make test-boot-stages` (`tests/boot-stage-test.sh`)
+boots each answer (`stall-ahci`: an AHCI worker hangs while the NVMe disk
+starts beside it; `stall-net0`: one adapter's while another registers);
+the KTESTs in `src/boot/boot_stage_test.c` check the table, the
+arithmetic, workers side by side, a hung worker holding up no other and
+finishing late, the outcomes, this boot's stages and workers, and the
+report's record.
 
 ## 12. The network service (`netk`, Foundation 2 item 2)
 
@@ -856,6 +893,29 @@ sees, and a screen only the kernel can call up.**
 | `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
 | `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |
 
+- **The keys under a password (G8b).** While the secure screen has the
+  keyboard or the session is locked, nobody changes what the keys do:
+  SYS_INPUT_CONFIG's SET and SET_LAYOUT get `-EBUSY` (a layout switched
+  under a password field would make the typed password another one).
+  Whoever gets the input next starts clean: keys still held from the
+  password field send no repeats or releases to the desktop, and an
+  accent typed but not yet used is forgotten; the desktop's one EXPOSE
+  means "draw everything again and forget what you believed about the
+  keys" (abi/input.h).
+- **Ctrl+Alt+Backspace sticks (G8b).** Outside the secure screen, the
+  emergency key takes the input from whoever grabbed it AND bars that
+  program and its children from taking it again (`-EPERM` from
+  SYS_INPUT_OPEN) until the person hands the foreground over: the shell
+  taking it back when the program ends or starting another one, or a
+  new session's desktop. A hung desktop whose grab was taken can't have
+  one of its own apps take the keyboard in its place. Meanwhile the
+  console's Ctrl+C interrupts whatever mode the barred program set, so
+  the shell's third Ctrl+C can still end it. `INPUT_CONFIG_GET_OWNER`
+  says who has the keyboard and who is barred (`inputtest state`, the
+  shell's `input`).
+- **Ctrl+Alt+Pause** (G8b), like Ctrl+Alt+Del, is never delivered to any
+  program, the secure screen included: it pauses every agent
+  (docs/AGENTS.md section 5).
 - **Where it doesn't apply.** At the login screen after the boot nobody
   is logged in and only the system's own programs run: Ctrl+Alt+Del does
   nothing there. At the text console and in the rescue console it does

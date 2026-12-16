@@ -72,6 +72,23 @@
  *                                                           CPU time, wake-ups and an
  *                                                           ESTIMATE of the energy (the
  *                                                           package's, split by CPU time)
+ *   HWINFO_BOOT_STAGES  struct hwinfo_boot_stages  0        the kernel's boot stages and
+ *                                                           their contained workers: each
+ *                                                           one's start, end, deadline and
+ *                                                           outcome (see "boot stages" below)
+ *   HWINFO_LOG_ENTRIES  struct hwinfo_log_entries  from     the kernel log as records (root
+ *                                                           only): sequence, time, level,
+ *                                                           source and text of up to 64
+ *                                                           messages with sequence >= index
+ *                                                           (0: from the oldest kept); see
+ *                                                           "the log as records" below
+ *   HWINFO_RANDOM       struct hwinfo_random       0        the kernel's random generator:
+ *                                                           ready or not, where its entropy
+ *                                                           came from, what each input
+ *                                                           source earned and its health,
+ *                                                           the saved seed (see "the random
+ *                                                           generator" below). Counts only,
+ *                                                           never its state
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -174,7 +191,10 @@
 #define HWINFO_DEVICE_POWER 15u     /* ... each PCI function's power state   */
 #define HWINFO_WAKEUPS      16u     /* ... what wakes the processors         */
 #define HWINFO_APP_ENERGY   17u     /* ... estimated energy per program      */
-#define HWINFO_OP_COUNT     18u
+#define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
+#define HWINFO_LOG_ENTRIES  19u     /* the kernel log as records (G8c)       */
+#define HWINFO_RANDOM       20u     /* the random generator (random training) */
+#define HWINFO_OP_COUNT     21u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -1667,5 +1687,274 @@ struct hwinfo_app_energy {
 _Static_assert(sizeof(struct hwinfo_app_energy) ==
                144 + 120 * HWINFO_APPS_MAX + 64 * HWINFO_GROUPS_MAX,
                "struct hwinfo_app_energy is ABI");
+
+/* ---------------------------------------------------------- boot stages -- */
+
+/*
+ * HWINFO_BOOT_STAGES: how this boot's kernel part went, stage by stage
+ * (src/boot/boot_stage.h): for every stage and every CONTAINED WORKER
+ * (the threads that start the disk controllers and the network adapters
+ * side by side) its start and end, its deadline and its outcome. Times
+ * are milliseconds since the kernel's first instruction - the same clock
+ * as the "Boot stage:" log lines - and 0 when not known (`timed` is 0: the
+ * counter's rate was never learnt; or the stage has not started/ended).
+ *
+ * A stage's outcome:
+ *   NOT_RUN        not reached (yet)
+ *   RUNNING        started, not ended (read during the boot)
+ *   IN_TIME        ended within its deadline
+ *   OVERRAN        ended, but after its deadline (the watchdog said so)
+ *   ABANDONED      contained: a worker was still running at its deadline,
+ *                  the boot went on without it, and it has not finished
+ *   FINISHED_LATE  contained: every worker the boot left running finished
+ *                  after all (what they started is there, late)
+ *   RECOVERY       hung past deadline and grace: the hang answer acted
+ *                  (the rescue console, or a stop with a report)
+ * A worker's: RUNNING, IN_TIME, ABANDONED or FINISHED_LATE, as above.
+ * HWINFO_BOOT_STAGE_FAILED adds that the stage reported a problem
+ * (`problem` says which; only root reads it, else HWINFO_FLAG_MASKED).
+ *
+ * Anyone may ask: the stages' names and times say no more than the
+ * boot's steps in HWINFO_SYSTEM. Version 1; grows only at the end.
+ */
+#define HWINFO_BOOT_STAGES_MAX        16
+#define HWINFO_BOOT_WORKERS_MAX       16
+#define HWINFO_BOOT_NAME              16
+#define HWINFO_BOOT_PROBLEM           96
+
+#define HWINFO_BOOT_OUTCOME_NOT_RUN       0u
+#define HWINFO_BOOT_OUTCOME_RUNNING       1u
+#define HWINFO_BOOT_OUTCOME_IN_TIME       2u
+#define HWINFO_BOOT_OUTCOME_OVERRAN       3u
+#define HWINFO_BOOT_OUTCOME_ABANDONED     4u
+#define HWINFO_BOOT_OUTCOME_FINISHED_LATE 5u
+#define HWINFO_BOOT_OUTCOME_RECOVERY      6u
+#define HWINFO_BOOT_OUTCOMES              7u
+
+/* hwinfo_boot_stage.class: what a failure of the stage means. */
+#define HWINFO_BOOT_CLASS_FATAL           1u    /* a stop with a report     */
+#define HWINFO_BOOT_CLASS_RECOVERABLE     2u    /* the rescue console       */
+#define HWINFO_BOOT_CLASS_OPTIONAL        3u    /* logged, the boot goes on */
+
+/* hwinfo_boot_stage.flags */
+#define HWINFO_BOOT_STAGE_FAILED          (1u << 0)   /* it reported a problem   */
+#define HWINFO_BOOT_STAGE_CONTAINED       (1u << 1)   /* its work runs in workers */
+#define HWINFO_BOOT_STAGE_WATCHDOG        (1u << 2)   /* reported late while running */
+
+struct hwinfo_boot_stage {
+    char     name[HWINFO_BOOT_NAME];        /* "storage", "file systems"      */
+    uint64_t start_ms, end_ms;              /* since the kernel started; 0    */
+    uint32_t deadline_ms;
+    uint32_t outcome;                       /* HWINFO_BOOT_OUTCOME_*          */
+    uint32_t class;                         /* HWINFO_BOOT_CLASS_*            */
+    uint32_t flags;                         /* HWINFO_BOOT_STAGE_*            */
+    char     problem[HWINFO_BOOT_PROBLEM];  /* "" none (or masked)            */
+};
+_Static_assert(sizeof(struct hwinfo_boot_stage) == 144, "struct hwinfo_boot_stage is ABI");
+
+struct hwinfo_boot_worker {
+    char     name[HWINFO_BOOT_NAME];        /* "nvme", "net0 00:03.0"         */
+    uint32_t stage;                         /* its index in stages[]          */
+    uint32_t outcome;                       /* HWINFO_BOOT_OUTCOME_*          */
+    uint32_t deadline_ms;                   /* from its start                 */
+    uint32_t reserved;                      /* 0                              */
+    uint64_t start_ms, end_ms;              /* end: its work returned; 0 not  */
+};
+_Static_assert(sizeof(struct hwinfo_boot_worker) == 48, "struct hwinfo_boot_worker is ABI");
+
+struct hwinfo_boot_stages {
+    struct hwinfo_header h;
+    uint32_t stage_count;                   /* entries in stages[]            */
+    uint32_t worker_count;                  /* entries in workers[]           */
+    uint64_t total_ms;                      /* to the end of the last stage   */
+    uint32_t timed;                         /* 1: the times above are known   */
+    uint32_t reserved;                      /* 0                              */
+    struct hwinfo_boot_stage  stages[HWINFO_BOOT_STAGES_MAX];
+    struct hwinfo_boot_worker workers[HWINFO_BOOT_WORKERS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_boot_stages) ==
+               40 + 144 * HWINFO_BOOT_STAGES_MAX + 48 * HWINFO_BOOT_WORKERS_MAX,
+               "struct hwinfo_boot_stages is ABI");
+
+/*
+ * THE LOG AS RECORDS (HWINFO_LOG_ENTRIES, G8c; docs/AI.md 3.1). The same
+ * history HWINFO_LOG gives as text (which stays as it was), as fields a
+ * program reads without parsing screen lines - what an agent passes on
+ * when it explains what went wrong. Root only (-EPERM), as HWINFO_LOG.
+ *
+ *   index      the first sequence wanted: entries[] holds up to
+ *              HWINFO_LOG_ENTRIES_MAX messages with sequence >= index,
+ *              oldest first (0: from the oldest still kept). To read on,
+ *              ask again with the last entry's sequence + 1; count 0 means
+ *              nothing newer yet.
+ *   sequence   1, 2, 3 ... over the boot, one per message, also for one
+ *              the history had no room for: a jump in the numbers is a
+ *              message that was not kept (first_kept and boot_lost say
+ *              how many), never a silent loss.
+ *   source     the subsystem or program it is about ("Timer", "Wi-Fi",
+ *              "files[12] uid 1000"), taken from the message's own
+ *              "source: " start; a detail line has its message's. Empty
+ *              when the message names none.
+ *   text       the message without "source: "; HWINFO_LOG_ENTRY_CUT when
+ *              it was longer than the history keeps.
+ * The boot's messages are kept for good; later ones take turns in the
+ * rest of the history (lib/klog.h).
+ */
+#define HWINFO_LOG_ENTRIES_MAX  64
+#define HWINFO_LOG_SOURCE       32          /* with its '\0'                     */
+#define HWINFO_LOG_TEXT         160         /* with its '\0'                     */
+
+/* hwinfo_log_entry.level */
+#define HWINFO_LOG_OK           0           /* [  OK  ] a step worked            */
+#define HWINFO_LOG_INFO         1           /* [ INFO ] worth knowing            */
+#define HWINFO_LOG_WARN         2           /* [ WARN ] missing or odd           */
+#define HWINFO_LOG_FAIL         3           /* [FAILED] should work and does not */
+#define HWINFO_LOG_DETAIL       4           /* more about the message before     */
+
+/* hwinfo_log_entry.flags */
+#define HWINFO_LOG_ENTRY_CUT    (1u << 0)   /* the text was cut to fit           */
+#define HWINFO_LOG_ENTRY_BOOT   (1u << 1)   /* logged during the boot            */
+
+struct hwinfo_log_entry {
+    uint64_t sequence;
+    uint64_t time_ms;                       /* uptime when it was logged          */
+    uint8_t  level;                         /* HWINFO_LOG_*                       */
+    uint8_t  flags;                         /* HWINFO_LOG_ENTRY_*                 */
+    uint8_t  reserved[6];
+    char     source[HWINFO_LOG_SOURCE];
+    char     text[HWINFO_LOG_TEXT];
+};
+_Static_assert(sizeof(struct hwinfo_log_entry) == 216, "struct hwinfo_log_entry is ABI");
+
+struct hwinfo_log_entries {
+    struct hwinfo_header h;
+    uint64_t first_kept;                    /* the oldest sequence still kept     */
+    uint64_t next;                          /* the sequence the next message gets */
+    uint64_t boot_lost;                     /* boot messages the history lost     */
+    uint32_t count;                         /* entries[0..count)                  */
+    uint32_t reserved;
+    struct hwinfo_log_entry entries[HWINFO_LOG_ENTRIES_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_log_entries) == 48 + 216 * HWINFO_LOG_ENTRIES_MAX,
+               "struct hwinfo_log_entries is ABI");
+
+/* ------------------------------------------------- the random generator -- */
+
+/*
+ * HWINFO_RANDOM: what the kernel's random generator (src/lib/random.h)
+ * is built on, for anyone - Settings > Security's "Your own randomness",
+ * the login screen's progress line, `random`. COUNTS ONLY: nothing here
+ * says anything about the generator's key or pool.
+ *
+ *   flags            HWINFO_RANDOM_*: READY; the CPU's generator counted
+ *                    (or not trusted: random.trust_cpu=off; or broken);
+ *                    the saved seed used / trusted (counted); COARSE (below)
+ *   credited_bits    entropy credited toward READY since the start (all
+ *                    sources; READY at ready_bits, 256), with what input
+ *                    earned but the generator has not folded in yet
+ *   cpu_bits, jitter_bits, input_bits, seed_bits
+ *                    of those, from each origin (a source's credit is
+ *                    counted as it is folded in)
+ *   ready_ms         uptime when it became ready; 0: not yet
+ *   folds            "fold in now"s a person asked for (SECURITY_RANDOM_FOLD)
+ *   sources[]        per input source ("keyboard", "pointer"): its events
+ *                    (every one mixed in), the credit it EARNED (eighths of
+ *                    a bit: a quarter for an irregular event of a healthy
+ *                    source, under its cap), how many earned nothing and
+ *                    why (index = HWINFO_RANDOM_VERDICT_*), its health
+ *                    (NIST SP 800-90B's continuous tests), its cap
+ *   seed_state       the saved seed this start (HWINFO_RANDOM_SEED_*), and
+ *                    the saves since (seed_saves, seed_saved_ms, the last
+ *                    error in seed_error)
+ *
+ * WHO SEES IT EXACTLY: root, and the programs of the person logged in
+ * (with nobody logged in: the login screen, anyone). For anyone else - a
+ * program of another account, an agent - the answer is the one made at
+ * most a second ago (HWINFO_RANDOM_COARSE): event counts read fast would
+ * tell another account when the person types (a password's rhythm).
+ * Version 1; grows only at the end.
+ */
+#define HWINFO_RANDOM_SOURCES_MAX   4
+#define HWINFO_RANDOM_VERDICTS      8
+#define HWINFO_RANDOM_READY_BITS    256
+
+/* hwinfo_random.flags */
+#define HWINFO_RANDOM_READY         (1u << 0)   /* keys can be made            */
+#define HWINFO_RANDOM_CPU_COUNTED   (1u << 1)   /* the CPU's generator counts  */
+#define HWINFO_RANDOM_CPU_UNTRUSTED (1u << 2)   /* random.trust_cpu=off        */
+#define HWINFO_RANDOM_CPU_BROKEN    (1u << 3)   /* it repeated a value: unused */
+#define HWINFO_RANDOM_SEED_USED     (1u << 4)   /* a saved seed was mixed in   */
+#define HWINFO_RANDOM_SEED_TRUSTED  (1u << 5)   /* ... and counted             */
+#define HWINFO_RANDOM_COARSE        (1u << 6)   /* as of up to a second ago    */
+#define HWINFO_RANDOM_JITTER_UNTRUSTED (1u << 7) /* random.trust_jitter=off    */
+
+/* hwinfo_random.cpu_source */
+#define HWINFO_RANDOM_CPU_NONE      0u
+#define HWINFO_RANDOM_CPU_RDSEED    1u
+#define HWINFO_RANDOM_CPU_RDRAND    2u
+
+/* hwinfo_random_source.health */
+#define HWINFO_RANDOM_HEALTH_GOOD   0u
+#define HWINFO_RANDOM_HEALTH_FAILED 1u          /* earns nothing until a clean
+                                                 * window of 512 events passed */
+
+/* hwinfo_random_source.verdicts[]: what each event came to. */
+#define HWINFO_RANDOM_VERDICT_EARNED      0u
+#define HWINFO_RANDOM_VERDICT_FIRST       1u    /* nothing to compare with     */
+#define HWINFO_RANDOM_VERDICT_SAME        2u    /* the same as the last        */
+#define HWINFO_RANDOM_VERDICT_STUCK       3u    /* its timing: stuck           */
+#define HWINFO_RANDOM_VERDICT_REGULAR     4u    /* its timing: too regular     */
+#define HWINFO_RANDOM_VERDICT_UNHEALTHY   5u    /* its source failed a test    */
+#define HWINFO_RANDOM_VERDICT_CAPPED      6u    /* over the source's cap       */
+
+/* hwinfo_random.seed_state: the saved seed at this start. */
+#define HWINFO_RANDOM_SEED_NOT_YET        0u    /* no system volume (yet)      */
+#define HWINFO_RANDOM_SEED_NONE           1u    /* none saved: a first start   */
+#define HWINFO_RANDOM_SEED_COUNTED        2u    /* fresh: mixed in and counted */
+#define HWINFO_RANDOM_SEED_NOT_CLEAN      3u    /* mixed in only: the last start
+                                                 * ended without a save        */
+#define HWINFO_RANDOM_SEED_OTHER_MACHINE  4u    /* mixed in only: written on
+                                                 * another computer            */
+#define HWINFO_RANDOM_SEED_SEEN_BEFORE    5u    /* mixed in only: read before  */
+#define HWINFO_RANDOM_SEED_NOT_REPLACED   6u    /* mixed in only: it could not
+                                                 * be replaced before use      */
+#define HWINFO_RANDOM_SEED_DAMAGED        7u    /* refused, not used           */
+#define HWINFO_RANDOM_SEED_UNREADABLE     8u    /* the disk would not read it  */
+#define HWINFO_RANDOM_SEED_READ_ONLY      9u    /* the system volume takes no
+                                                 * writes: no seed is kept     */
+#define HWINFO_RANDOM_SEED_STATES         10u
+
+struct hwinfo_random_source {
+    char     name[16];                      /* "keyboard", "pointer"          */
+    uint64_t events;                        /* since the start, all mixed in  */
+    uint64_t earned_eighths;                /* credit earned, 1/8 bit         */
+    uint64_t verdicts[HWINFO_RANDOM_VERDICTS];
+    uint64_t health_failures;               /* repetition + proportion tests  */
+    uint32_t health;                        /* HWINFO_RANDOM_HEALTH_*         */
+    uint32_t cap_bits_per_s;                /* the most it earns a second     */
+};
+_Static_assert(sizeof(struct hwinfo_random_source) == 112, "struct hwinfo_random_source is ABI");
+
+struct hwinfo_random {
+    struct hwinfo_header h;
+    uint32_t flags;                         /* HWINFO_RANDOM_*                */
+    uint32_t cpu_source;                    /* HWINFO_RANDOM_CPU_*            */
+    uint32_t credited_bits;                 /* toward READY (see above)       */
+    uint32_t ready_bits;                    /* 256                            */
+    uint64_t ready_ms;                      /* 0: not ready                   */
+    uint64_t reseeds;
+    uint32_t cpu_bits, jitter_bits;         /* credited from each origin      */
+    uint32_t input_bits, seed_bits;
+    uint64_t folds;                         /* asked for by a person          */
+    uint64_t last_fold_ms;                  /* uptime; 0: none                */
+    uint32_t seed_state;                    /* HWINFO_RANDOM_SEED_*           */
+    uint32_t seed_saves;                    /* written since the start        */
+    uint64_t seed_saved_ms;                 /* uptime of the last; 0: none    */
+    int32_t  seed_error;                    /* the last save's error; 0       */
+    uint32_t source_count;                  /* entries in sources[]           */
+    struct hwinfo_random_source sources[HWINFO_RANDOM_SOURCES_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_random) == 104 + 112 * HWINFO_RANDOM_SOURCES_MAX,
+               "struct hwinfo_random is ABI");
 
 #endif

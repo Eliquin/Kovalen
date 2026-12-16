@@ -33,6 +33,8 @@
  *   Kernel heap:   1.2 MiB in 3021 objects (peak 1.9 MiB), 0 failures
  *     by size:     16:812  32:401  64:977  128:301  256:44  512:12  1024:9  large:465
  *   Kernel space:  1203 of 262144 pages in 211 allocations
+ *   CPU caches:    pages 98.1% served (...hits, misses; refills, drains)
+ *                  heap 99.2% served (...)
  *
  * The numbers come from the boot memory map and from the allocators
  * themselves (pmm, kheap, vmm); each keeps its counters under its own lock
@@ -68,8 +70,8 @@ void mem_map_summarize(struct mem_map_summary *out);
 
 /*
  * Print the summary above, each line starting with `indent`. With
- * `with_map`, the memory-map lines too (crash reports leave them out:
- * they never change, and the report must stay short).
+ * `with_map`, the memory-map lines and the CPU caches' counters too
+ * (crash reports leave them out: they must stay short).
  */
 void mem_stats_print(mem_stats_printer print, const char *indent, bool with_map);
 

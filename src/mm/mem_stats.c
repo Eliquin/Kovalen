@@ -73,6 +73,33 @@ void mem_stats_summary(struct mem_summary *out)
     out->failed_allocations = p.failed_requests + h.failed_allocations;
 }
 
+/* "97.3" of hits out of hits + misses, into out (no floating point). */
+static void format_hit_rate(uint64_t hits, uint64_t misses, char *out, size_t size)
+{
+    uint64_t all = hits + misses;
+    uint64_t tenths = all != 0 ? (hits * 1000 + all / 2) / all : 0;
+    ksnprintf(out, size, "%lu.%lu%%", tenths / 10, tenths % 10);
+}
+
+/* The CPUs' own caches of the page allocator and the heap (pmm.c, kheap.c
+ * PER-CPU CACHES; G1b): how often they served an allocation alone, and
+ * how often they went to the shared allocator for a batch. For tuning
+ * the cache sizes; only in the full summary (`mem`), not in crash
+ * reports, which must stay short. */
+static void print_cpu_caches(mem_stats_printer print, const char *indent,
+                             const struct pmm_stats *p, const struct kheap_stats *h)
+{
+    char pages[16], heap[16];
+    format_hit_rate(p->cpu_cache_hits, p->cpu_cache_misses, pages, sizeof pages);
+    format_hit_rate(h->cpu_cache_hits, h->cpu_cache_misses, heap, sizeof heap);
+    print("%sCPU caches:    pages %s served (%lu hits, %lu misses; %lu refills, %lu drains)\n",
+          indent, pages, p->cpu_cache_hits, p->cpu_cache_misses, p->cpu_cache_refills,
+          p->cpu_cache_drains);
+    print("%s               heap %s served (%lu hits, %lu misses; %lu refills, %lu drains)\n",
+          indent, heap, h->cpu_cache_hits, h->cpu_cache_misses, h->cpu_cache_refills,
+          h->cpu_cache_drains);
+}
+
 /* The memory-map part of the summary. */
 static void print_map(mem_stats_printer print, const char *indent, const struct pmm_stats *p)
 {
@@ -143,4 +170,6 @@ void mem_stats_print(mem_stats_printer print, const char *indent, bool with_map)
 
     print("%sKernel space:  %lu of %lu pages in %lu allocations (with guard pages)\n",
           indent, v.kva_used_pages, v.kva_total_pages, v.kva_allocations);
+    if (with_map)
+        print_cpu_caches(print, indent, &p, &h);
 }

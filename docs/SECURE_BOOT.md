@@ -335,6 +335,12 @@ memory map entries that wrap or run past it are cut short or dropped;
 UEFI runtime regions that are not page aligned, have no pages or reach
 past it are left out (`UEFI memory map: N runtime region(s) left out`),
 and a map with nothing usable left makes Secure Boot read as unknown.
+The UEFI memory map itself must lie wholly below the processor's own
+physical address limit (CPUID; at most 52 bits) before it is read
+through the direct map or mapped (`boot_efi_map_problem`; otherwise
+`UEFI memory map: a map beyond ...`, Secure Boot unknown), and bytes
+after its last whole descriptor are counted and logged (`UEFI memory
+map: N byte(s) after its last whole descriptor, not read`). G3c.
 While the firmware is asked, its runtime DATA and device-register
 regions are mapped not executable; its runtime CODE regions stay
 writable and executable (PLAN.md K368).
@@ -365,6 +371,16 @@ gives one line, `Boot: '<option>' ignored - a release build takes no boot
 option that weakens security`, and none is shown to initk or the System
 Monitor as in effect. A development kernel takes them all. The disk
 gates `nvme=rw`, `sata=rw` and `usbdisk=rw` work the same on both builds.
+A built policy that is neither of the two (a damaged value, a bug) is
+never taken as development: choosing the boot's policy, judging the
+files, the weakening options and the options shown as in effect all
+treat it as **release** - an unknown policy fails closed (G3c).
+
+`bootcheck` (the rescue console, or the shell) shows the boot's verdict
+and then hashes the files again - only the copies the kernel kept in
+memory: the stick is not read again, and the kernel's own image is not
+hashed again (the firmware and Limine checked it). A file that changed
+since the boot therefore means memory that was overwritten.
 
 What it can't do: without Secure Boot, someone with the stick can
 replace the kernel itself, and a changed kernel can do anything. The

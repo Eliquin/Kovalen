@@ -24,13 +24,12 @@
  *             has them: fast, and constant-time by design. The kernel is
  *             compiled without SSE, so the registers are saved and put
  *             back around each use (fxsave/fxrstor, preemption off).
- *   software  byte-oriented AES with one 256-byte S-box (and its inverse)
- *             that is read whole into the cache before every block, and
- *             MixColumns computed without tables or branches. Not a
- *             strict constant-time implementation (a bitsliced one would
- *             be), but the table is 4 cache lines, all loaded each time,
- *             so the classic cache-timing attacks on T-table AES don't
- *             apply. Slower (some MB/s).
+ *   software  constant-time (G8c): the S-box computed by lib/aes.c's
+ *             bitsliced code, four blocks at a time, never looked up in
+ *             a table; MixColumns without tables or branches. No secret
+ *             picks an address or a branch. Slower than AES-NI by far
+ *             (QEMU's default processor has no AES-NI: the tests and
+ *             benchmarks there run this path).
  * Both are checked against FIPS 197 and IEEE 1619 vectors and against
  * each other (aes_xts_test.c).
  */
@@ -66,13 +65,18 @@ void aes_xts_wipe(struct aes_xts *x);
 
 /*
  * Encrypt / decrypt `count` data units of `unit_size` bytes (a multiple of
- * 16: 512 for a disk sector), the first being number `first`. `in` and
- * `out` may be the same buffer.
+ * 16, at most AES_XTS_UNIT_MAX: 512 for a disk sector), the first being
+ * number `first`. `in` and `out` may be the same buffer, but must not
+ * overlap otherwise. 0, or -EINVAL (nothing written, and a line in the
+ * kernel log naming the caller) for a unit size that isn't a multiple of
+ * 16 or is too big, a count * unit_size that overflows, unit numbers
+ * past 2^64, or buffers that overlap in part. count 0 does nothing.
  */
-void aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out);
-void aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out);
+#define AES_XTS_UNIT_MAX (1u << 24)     /* IEEE 1619: at most 2^20 blocks  */
+int aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out) __attribute__((warn_unused_result));
+int aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out) __attribute__((warn_unused_result));
 
 /*
  * The kernel doesn't use the SSE registers, so they hold some program's

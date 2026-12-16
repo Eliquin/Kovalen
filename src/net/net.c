@@ -871,8 +871,13 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
             return -EFAULT;
         int64_t result;
         request.passphrase[sizeof request.passphrase - 1] = '\0';
+        /* Reserved bytes must be 0 (APPS-SDK.md, "Reserved fields"; G4b:
+         * they were not looked at). */
+        bool reserved_clear = true;
+        for (size_t i = 0; i < sizeof request.reserved; i++)
+            reserved_clear &= request.reserved[i] == 0;
         if (request.ssid_len == 0 || request.ssid_len > NET_WIFI_SSID_MAX ||
-            (request.flags & ~NET_WIFI_CONNECT_SAVE) != 0)
+            (request.flags & ~NET_WIFI_CONNECT_SAVE) != 0 || !reserved_clear)
             result = -EINVAL;
         else
             result = wifi_connect((const uint8_t *)request.ssid, request.ssid_len,

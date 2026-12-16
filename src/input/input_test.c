@@ -71,6 +71,25 @@ KTEST(scancode_decoder_handles_prefixes_and_oddities)
     KCHECK_EQ(c[0].key, KEY_LEFT_CTRL);
     KCHECK_EQ(c[1].key, KEY_RIGHT_CTRL);
 
+    /* G8b: only E1 1D 45 is Pause. The "release" half, E1 9D C5, says
+     * nothing; anything else after E1 is no Pause, and the byte is read
+     * afresh (no phantom key, no key lost). */
+    static const uint8_t pause_release_half[] = { 0xE1, 0x9D, 0xC5 };
+    KCHECK_EQ(decode(pause_release_half, 3, c, 8), 0);
+    static const uint8_t e1_letters[] = { 0xE1, 0x1E, 0x9E };     /* E1, then A down/up */
+    KCHECK_EQ(decode(e1_letters, 3, c, 8), 2);
+    KCHECK(c[0].key == KEY_A && c[0].pressed);
+    KCHECK(c[1].key == KEY_A && !c[1].pressed);
+    static const uint8_t e1_half_then_b[] = { 0xE1, 0x1D, 0x30 };  /* E1 1D, then B */
+    KCHECK_EQ(decode(e1_half_then_b, 3, c, 8), 1);
+    KCHECK(c[0].key == KEY_B && c[0].pressed);
+    static const uint8_t e1_wrong_pair[] = { 0xE1, 0x9D, 0x45 };   /* mixed halves */
+    KCHECK_EQ(decode(e1_wrong_pair, 3, c, 8), 1);
+    KCHECK(c[0].key == KEY_NUM_LOCK && c[0].pressed);
+    static const uint8_t e1_e0[] = { 0xE1, 0xE0, 0x48 };          /* E1, then Up */
+    KCHECK_EQ(decode(e1_e0, 3, c, 8), 1);
+    KCHECK_EQ(c[0].key, KEY_UP);
+
     /* An error byte cancels a half-received prefix. */
     static const uint8_t broken[] = { 0xE0, 0xFF, 0x48 };
     KCHECK_EQ(decode(broken, 3, c, 8), 1);
@@ -170,6 +189,28 @@ KTEST(keymap_german_with_dead_keys)
     KCHECK_EQ(type_key(de, &st, KEY_GRAVE, MOD_LEFT_CTRL, NULL), '^');
     KCHECK_EQ(st.dead, 0);
     KCHECK_EQ(type_key(de, &st, KEY_E, 0, NULL), 'e');
+    /* G8b L1: a key that types nothing ends the composition - an arrow,
+     * F1, Enter, the keypad without Num Lock - ... */
+    static const uint16_t silent[] = { KEY_LEFT, KEY_F1, KEY_ENTER, KEY_ESCAPE, KEY_KP_8 };
+    for (size_t i = 0; i < sizeof silent / sizeof silent[0]; i++) {
+        type_key(de, &st, KEY_GRAVE, 0, NULL);
+        KCHECK(st.dead != 0);
+        KCHECK_EQ(type_key(de, &st, silent[i], 0, NULL), 0);
+        KCHECK_EQ(st.dead, 0);
+        KCHECK_EQ(type_key(de, &st, KEY_E, 0, &accent), 'e');
+        KCHECK_EQ(accent, 0);
+    }
+    /* ... a keypad character types the accent first, then itself ... */
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_KP_5, MOD_NUM_LOCK, &accent), '5');
+    KCHECK_EQ(accent, '^');
+    KCHECK_EQ(st.dead, 0);
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_KP_PLUS, 0, &accent), '+');
+    KCHECK_EQ(accent, '^');
+    /* ... and Shift (never translated: a modifier) keeps it for Ê. */
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_E, MOD_LEFT_SHIFT, NULL), 0xCA);
 }
 
 KTEST(keymap_french_and_spanish)
@@ -620,6 +661,7 @@ out:
 
 KTEST(input_key_repeat_and_layout_are_configurable)
 {
+    input_reset_state();                /* a full budget of repeat changes */
     config_reset();
     struct input_config c, now;
     input_get_config(&now);
@@ -666,12 +708,21 @@ KTEST(input_key_repeat_and_layout_are_configurable)
 KTEST(input_configuration_belongs_to_the_person_logged_in)
 {
     struct cred root = CRED_ROOT, user = CRED_USER;
-    KCHECK(input_may_configure(&root));
+    const char *why;
+    KCHECK_EQ(input_may_configure(&root, false, &why), 0);
     if (session_user(NULL, 0, NULL)) {
         /* Skipped: someone is logged in. */
         return;
     }
-    KCHECK(input_may_configure(&user));             /* nobody to protect */
+    /* G8b: with nobody logged in, root only - and it says so. */
+    KCHECK_EQ(input_may_configure(&user, true, &why), -EPERM);
+    KCHECK(strstr(why, "root") != NULL);
+    /* Nobody while the secure screen or a lock has the keyboard. */
+    input_secure_hold(true);
+    KCHECK_EQ(input_may_configure(&root, true, &why), -EBUSY);
+    KCHECK(strstr(why, "secure screen") != NULL);
+    input_secure_hold(false);
+    KCHECK_EQ(input_may_configure(&root, true, &why), 0);
 }
 
 /* -------------------------------------------------- mouse packets -- */

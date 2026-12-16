@@ -155,6 +155,19 @@ const char *boot_efi_region_problem(uint64_t physical, uint64_t pages)
     return NULL;
 }
 
+const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limit)
+{
+    if (limit == 0 || limit > BOOT_PHYSICAL_LIMIT)
+        limit = BOOT_PHYSICAL_LIMIT;
+    if (size == 0)
+        return "an empty map";
+    if (physical >= limit)
+        return "a map beyond the processor's physical addresses";
+    if (size > limit - physical)            /* never physical + size: it may wrap */
+        return "a map reaching past the processor's physical addresses";
+    return NULL;
+}
+
 /* ------------------------------------------------------ command line -- */
 
 /*
@@ -194,6 +207,31 @@ bool boot_cmdline_contains(const char *cmdline, const char *word)
         if ((size_t)(p - start) == word_len && word_len > 0 &&
             strncmp(start, word, word_len) == 0)
             return true;
+    }
+    return false;
+}
+
+bool boot_cmdline_value(const char *cmdline, const char *key, char *out, size_t size)
+{
+    if (cmdline == NULL || key == NULL || out == NULL || size == 0)
+        return false;
+    size_t key_len = strlen(key);
+    for (const char *p = cmdline; *p != '\0';) {
+        while (*p == ' ')
+            p++;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ')
+            p++;
+        size_t len = (size_t)(p - word);
+        if (key_len > 0 && len > key_len && strncmp(word, key, key_len) == 0 &&
+            word[key_len] == '=') {
+            size_t n = len - key_len - 1;
+            if (n >= size)
+                n = size - 1;               /* cut: see boot_info.h */
+            memcpy(out, word + key_len + 1, n);
+            out[n] = '\0';
+            return true;
+        }
     }
     return false;
 }

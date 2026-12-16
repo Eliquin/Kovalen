@@ -80,12 +80,20 @@ void dma_free_coherent(void *virt, size_t bytes);
 /*
  * Let `dev` reach memory the kernel already has (whole pages around
  * [phys, phys + bytes)). Stores the device's address of `phys`. 0, or
- * -EINVAL (bad arguments), -EBUSY (those pages are already mapped for
- * this device), -ENOMEM. Undo with dma_unmap_phys, same arguments.
+ * -EINVAL (bad arguments), -EBUSY (those pages are already mapped, or
+ * being mapped or unmapped, for this device), -ENOMEM. Undo with
+ * dma_unmap_phys: the device, the device address it stored (exactly, the
+ * offset into the first page included) and the same `bytes`. Unmapping
+ * what is not mapped that way, or a mapping whose dma_map_phys has not
+ * returned yet, or one being unmapped already, is a driver bug: a panic.
  */
 int  dma_map_phys(const struct pci_device *dev, phys_addr_t phys, size_t bytes,
                   unsigned direction, dma_addr_t *device_address);
 void dma_unmap_phys(const struct pci_device *dev, dma_addr_t device_address, size_t bytes);
+
+/* Is there a finished mapping for `dev` that dma_unmap_phys(dev,
+ * device_address, bytes) would undo? (For the tests and for checks.) */
+bool dma_is_mapped(const struct pci_device *dev, dma_addr_t device_address, size_t bytes);
 
 struct dma_stats {
     size_t   buffers;           /* dma_alloc_coherent buffers in use      */
@@ -95,5 +103,18 @@ struct dma_stats {
     uint64_t failures;          /* allocations or mappings refused        */
 };
 void dma_get_stats(struct dma_stats *out);
+
+/*
+ * For the kernel tests only: a function called, with no lock held, right
+ * before each IOMMU call - BEFORE_MAP while the new buffer or mapping is
+ * still "being mapped", BEFORE_UNMAP while it is "being unmapped" (dma.c,
+ * A RECORD'S STATE). A test holds a caller there to check what the
+ * others see meanwhile. Returns the hook it replaces; NULL removes it.
+ * Ignored (and refused by an assertion) outside the kernel tests.
+ */
+enum dma_test_point { DMA_TEST_BEFORE_MAP, DMA_TEST_BEFORE_UNMAP };
+typedef void (*dma_test_hook)(enum dma_test_point point, const struct pci_device *dev,
+                              dma_addr_t device_address);
+dma_test_hook dma_set_test_hook(dma_test_hook hook);
 
 #endif

@@ -5,9 +5,16 @@
  * it), and two more sectors computed with OpenSSL (a sector number past
  * 2^32 and two sectors in one call, checked by their SHA-256). Each runs
  * in software and, when the processor has AES-NI, with it too.
+ *
+ * G8c: the shared bitsliced S-box checked for all 256 bytes against the
+ * S-box computed from its definition, in groups of every size; the
+ * software path's four-blocks-at-once against block-by-block AES for
+ * units of 1 to 9 blocks; and every size XTS must refuse.
  */
 #include "test/ktest.h"
 #include "lib/aes_xts.h"
+#include "lib/aes.h"
+#include "lib/errno.h"
 #include "lib/sha256.h"
 #include "lib/string.h"
 #include "lib/klog.h"
@@ -78,6 +85,9 @@ static void hex(const uint8_t *bytes, size_t n, char *out)
     out[2 * n] = '\0';
 }
 
+/* Every aes_xts_ call of a test returned 0 (each test sets it first). */
+static bool calls_ok;
+
 static void fips197_c3(struct ktest_context *ktest_ctx)
 {
     uint8_t key[32], block[16], back[16];
@@ -109,9 +119,9 @@ static void ieee1619_vector10(struct ktest_context *ktest_ctx)
     for (int i = 0; i < 512; i++)
         plain[i] = (uint8_t)i;
     aes_xts_init(x, vector10_key);
-    aes_xts_encrypt(x, 0xff, 512, 1, plain, data);
+    calls_ok = aes_xts_encrypt(x, 0xff, 512, 1, plain, data) == 0 && calls_ok;
     bool encrypted = memcmp(data, vector10_cipher, 512) == 0;
-    aes_xts_decrypt(x, 0xff, 512, 1, data, data);
+    calls_ok = aes_xts_decrypt(x, 0xff, 512, 1, data, data) == 0 && calls_ok;
     bool decrypted = memcmp(data, plain, 512) == 0;
     aes_xts_wipe(x);
     kfree(x);
@@ -138,15 +148,15 @@ static void openssl_sectors(struct ktest_context *ktest_ctx)
     for (int i = 0; i < 512; i++)
         plain[i] = plain[512 + i] = (uint8_t)(i * 7 + 3);
     aes_xts_init(x, key);
-    aes_xts_encrypt(x, 0x123456789aull, 512, 1, plain, data);
+    calls_ok = aes_xts_encrypt(x, 0x123456789aull, 512, 1, plain, data) == 0 && calls_ok;
     sha256(data, 512, digest);
     hex(digest, 32, first);
     /* Sectors 6 and 7 in one call: the second is sector 7's alone. */
-    aes_xts_encrypt(x, 6, 512, 2, plain, data);
+    calls_ok = aes_xts_encrypt(x, 6, 512, 2, plain, data) == 0 && calls_ok;
     sha256(data + 512, 512, digest);
     hex(digest, 32, second);
     bool differ = memcmp(data, data + 512, 512) != 0;   /* same text, other sector */
-    aes_xts_decrypt(x, 6, 512, 2, data, data);
+    calls_ok = aes_xts_decrypt(x, 6, 512, 2, data, data) == 0 && calls_ok;
     bool back = memcmp(data, plain, 1024) == 0;
     aes_xts_wipe(x);
     kfree(x);
@@ -160,6 +170,7 @@ static void openssl_sectors(struct ktest_context *ktest_ctx)
 
 KTEST(aes_xts_known_answers_in_software)
 {
+    calls_ok = true;
     bool was = aes_hardware_test_use(false);
     fips197_c3(ktest_ctx);
     if (!ktest_ctx->failed)
@@ -167,10 +178,12 @@ KTEST(aes_xts_known_answers_in_software)
     if (!ktest_ctx->failed)
         openssl_sectors(ktest_ctx);
     aes_hardware_test_use(was);
+    KCHECK(calls_ok);
 }
 
 KTEST(aes_xts_known_answers_with_aes_ni)
 {
+    calls_ok = true;
     bool was = aes_hardware_test_use(true);
     if (!aes_hardware()) {
         klog_info("aes_xts test: this processor has no AES-NI; software only");
@@ -183,6 +196,7 @@ KTEST(aes_xts_known_answers_with_aes_ni)
     if (!ktest_ctx->failed)
         openssl_sectors(ktest_ctx);
     aes_hardware_test_use(was);
+    KCHECK(calls_ok);
 }
 
 /* Keys made in software, used with AES-NI and back: the same bytes. */
@@ -202,22 +216,23 @@ KTEST(aes_xts_software_and_aes_ni_agree)
     }
     for (int i = 0; i < 4096; i++)
         plain[i] = (uint8_t)(i ^ (i >> 8));
+    calls_ok = true;
     bool was = aes_hardware_test_use(false);
     aes_xts_init(x, key);
     uint64_t start = timer_uptime_ms();
     for (int round = 0; round < 64; round++)
-        aes_xts_encrypt(x, 1000, 512, 8, plain, a);
+        calls_ok = aes_xts_encrypt(x, 1000, 512, 8, plain, a) == 0 && calls_ok;
     uint64_t software_ms = timer_uptime_ms() - start;
     bool same = true, back = true;
     aes_hardware_test_use(true);
     if (aes_hardware()) {
         start = timer_uptime_ms();
         for (int round = 0; round < 64; round++)
-            aes_xts_encrypt(x, 1000, 512, 8, plain, b);
+            calls_ok = aes_xts_encrypt(x, 1000, 512, 8, plain, b) == 0 && calls_ok;
         klog_info("aes_xts test: 256 KiB in %lu ms in software, %lu ms with AES-NI",
                   software_ms, timer_uptime_ms() - start);
         same = memcmp(a, b, 4096) == 0;
-        aes_xts_decrypt(x, 1000, 512, 8, a, b);
+        calls_ok = aes_xts_decrypt(x, 1000, 512, 8, a, b) == 0 && calls_ok;
         back = memcmp(b, plain, 4096) == 0;
     } else {
         klog_info("aes_xts test: 256 KiB in %lu ms in software", software_ms);
@@ -228,6 +243,165 @@ KTEST(aes_xts_software_and_aes_ni_agree)
     kfree(plain);
     kfree(a);
     kfree(b);
+    KCHECK(calls_ok);
     KCHECK(same);
     KCHECK(back);
+}
+
+/* ---------------------------------------------------------------- G8c -- */
+
+/* The S-box from its definition, the slow way: the inverse in GF(2^8) by
+ * trying every byte, then the affine map. */
+static uint8_t gf_mul_slow(uint8_t a, uint8_t b)
+{
+    uint8_t r = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1)
+            r ^= a;
+        a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1b : 0));
+        b >>= 1;
+    }
+    return r;
+}
+
+static uint8_t sbox_slow(uint8_t a)
+{
+    uint8_t inv = 0;
+    for (int c = 1; c < 256 && a != 0; c++)
+        if (gf_mul_slow(a, (uint8_t)c) == 1)
+            inv = (uint8_t)c;
+    uint8_t s = 0x63;
+    for (int k = 0; k < 5; k++)
+        s ^= (uint8_t)((inv << k) | (inv >> ((8 - k) & 7)));
+    return s;
+}
+
+/* Every byte through the bitsliced S-box and back, in groups of every
+ * size from 1 to the 64 lanes (so every lane, and every partial group of
+ * 8, is used), against the definition. */
+KTEST(aes_bitsliced_sbox_matches_its_definition)
+{
+    uint8_t table[256];
+    for (int i = 0; i < 256; i++)
+        table[i] = sbox_slow((uint8_t)i);
+    /* Two published values (FIPS 197 figure 7), so the reference itself
+     * is checked too. */
+    KCHECK_EQ(table[0x00], 0x63);
+    KCHECK_EQ(table[0x53], 0xed);
+    bool forward = true, back = true;
+    for (size_t n = 1; n <= AES_SBOX_LANES; n++) {
+        for (size_t start = 0; start < 256; start += n) {
+            uint8_t x[AES_SBOX_LANES], y[AES_SBOX_LANES];
+            size_t count = 256 - start < n ? 256 - start : n;
+            for (size_t i = 0; i < count; i++)
+                x[i] = (uint8_t)(start + i);
+            memcpy(y, x, count);
+            aes_sbox_bitsliced(y, count, false);
+            for (size_t i = 0; i < count; i++)
+                forward = forward && y[i] == table[x[i]];
+            aes_sbox_bitsliced(y, count, true);
+            back = back && memcmp(x, y, count) == 0;
+        }
+    }
+    KCHECK(forward);
+    KCHECK(back);
+}
+
+/* XTS in software runs four blocks at a time: for units of 1 to 9
+ * blocks (the last group full or not) it must give what XTS computed
+ * block by block with aes256_encrypt gives (IEEE 1619 5.3.1). */
+KTEST(aes_xts_four_blocks_at_once_matches_one_at_a_time)
+{
+    bool was = aes_hardware_test_use(false);
+    uint8_t key[64];
+    for (int i = 0; i < 64; i++)
+        key[i] = (uint8_t)(i * 29 + 11);
+    struct aes_xts *x = kmalloc(sizeof *x);
+    uint8_t *plain = kmalloc(144), *fast = kmalloc(144), *slow = kmalloc(144);
+    bool same = true, back = true;
+    calls_ok = true;
+    if (x != NULL && plain != NULL && fast != NULL && slow != NULL) {
+        aes_xts_init(x, key);
+        for (size_t blocks = 1; blocks <= 9; blocks++) {
+            size_t unit = blocks * 16;
+            for (size_t i = 0; i < unit; i++)
+                plain[i] = (uint8_t)(i * 7 + blocks);
+            calls_ok = aes_xts_encrypt(x, 77 + blocks, unit, 1, plain, fast) == 0 && calls_ok;
+            /* The reference: T = E2(n); C_j = E1(P_j ^ T) ^ T; T *= a. */
+            uint8_t t[16] = { 0 };
+            t[0] = (uint8_t)(77 + blocks);
+            aes256_encrypt(&x->tweak, t, t);
+            for (size_t j = 0; j < blocks; j++) {
+                uint8_t b[16];
+                for (int k = 0; k < 16; k++)
+                    b[k] = plain[16 * j + (size_t)k] ^ t[k];
+                aes256_encrypt(&x->data, b, b);
+                for (int k = 0; k < 16; k++)
+                    slow[16 * j + (size_t)k] = b[k] ^ t[k];
+                uint8_t carry = 0;
+                for (int k = 0; k < 16; k++) {
+                    uint8_t next = t[k] >> 7;
+                    t[k] = (uint8_t)((t[k] << 1) | carry);
+                    carry = next;
+                }
+                if (carry)
+                    t[0] ^= 0x87;
+            }
+            same = same && memcmp(fast, slow, unit) == 0;
+            calls_ok = aes_xts_decrypt(x, 77 + blocks, unit, 1, fast, fast) == 0 && calls_ok;
+            back = back && memcmp(fast, plain, unit) == 0;
+        }
+        aes_xts_wipe(x);
+    }
+    aes_hardware_test_use(was);
+    bool allocated = x != NULL && plain != NULL && fast != NULL && slow != NULL;
+    kfree(x);
+    kfree(plain);
+    kfree(fast);
+    kfree(slow);
+    KCHECK(allocated);
+    KCHECK(calls_ok);
+    KCHECK(same);
+    KCHECK(back);
+}
+
+/* Sizes XTS can't do are refused with -EINVAL before a byte is written:
+ * a unit not a multiple of 16 (before G8c its last 16-byte copy ran past
+ * the unit), of 0 or over the limit, a count * unit that overflows, unit
+ * numbers past 2^64, buffers overlapping in part. count 0 does nothing. */
+KTEST(aes_xts_refuses_bad_sizes)
+{
+    uint8_t key[64] = { 1 };
+    struct aes_xts *x = kmalloc(sizeof *x);
+    uint8_t *buffer = kmalloc(2048);
+    if (x == NULL || buffer == NULL) {
+        kfree(x);
+        kfree(buffer);
+        KCHECK(false);
+    }
+    aes_xts_init(x, key);
+    memset(buffer, 0x5a, 2048);
+    int bad_unit = aes_xts_encrypt(x, 0, 500, 1, buffer, buffer);
+    int zero_unit = aes_xts_encrypt(x, 0, 0, 1, buffer, buffer);
+    int huge_unit = aes_xts_decrypt(x, 0, AES_XTS_UNIT_MAX + 16, 1, buffer, buffer);
+    int wraps = aes_xts_encrypt(x, 0, 512, SIZE_MAX / 512 + 1, buffer, buffer);
+    int past_end = aes_xts_encrypt(x, UINT64_MAX, 512, 2, buffer, buffer);
+    int overlap = aes_xts_encrypt(x, 0, 512, 2, buffer, buffer + 16);
+    bool untouched = true;
+    for (size_t i = 0; i < 2048; i++)
+        untouched = untouched && buffer[i] == 0x5a;
+    int nothing = aes_xts_encrypt(x, 0, 512, 0, buffer, buffer);
+    int last = aes_xts_encrypt(x, UINT64_MAX, 512, 1, buffer, buffer + 1024);
+    aes_xts_wipe(x);
+    kfree(x);
+    kfree(buffer);
+    KCHECK_EQ(bad_unit, -EINVAL);
+    KCHECK_EQ(zero_unit, -EINVAL);
+    KCHECK_EQ(huge_unit, -EINVAL);
+    KCHECK_EQ(wraps, -EINVAL);
+    KCHECK_EQ(past_end, -EINVAL);
+    KCHECK_EQ(overlap, -EINVAL);
+    KCHECK(untouched);
+    KCHECK_EQ(nothing, 0);
+    KCHECK_EQ(last, 0);                 /* the very last unit number is fine */
 }

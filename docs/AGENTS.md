@@ -67,15 +67,30 @@ the kernel takes a `struct agent_grant` and checks it again
 
 **Always allowed, without a grant**: reading the system's read-only boot
 image (`/bin`, `/res`: the programs it runs and their pictures - nobody's
-data); its own memory, threads, children and pipes; the console it was
-started on; the files and sockets handed to it as open handles (handles
-are capabilities: whoever gave it one chose to share it).
+data); its own memory, threads, children and pipes; writing to the
+console it was started on, and reading its input when that input was
+handed to it (a pipe or a file); the files and sockets handed to it as
+open handles (handles are capabilities: whoever gave it one chose to
+share it).
+
+**The console is the person's (G8b)**: an agent may not read what the
+person types at the console (`CONSOLE_READ` when its input is not
+redirected), change the console's mode (`CONSOLE_MODE_SET`,
+`_SET_FLUSH`: that would switch Ctrl+C - the person's way to stop it -
+or the echo off), or read from or type into a terminal window
+(`TERMINAL_READ`, `TERMINAL_WRITE`). Each is refused (`-EACCES`) and
+recorded with its reason ("refused: the console's typed input is the
+person's", "... mode (Ctrl+C, echo) is the person's", "a terminal window
+is the person's").
 
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
 debt): the screen, the keyboard and mouse, the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
 clock, the list of programs and their details, the services (a port
-looked up or published by name), the network's settings. And it may
+looked up or published by name), the network's settings, and folding
+the person's randomness into a new key (`SECURITY_RANDOM_FOLD`: the
+person's own act in Settings, never a loop's; what the generator is built
+on stays readable through `HWINFO_RANDOM`, as of up to a second ago). And it may
 signal, suspend, re-prioritise or end only programs of the same agent.
 
 ### 2.1 Folders
@@ -195,12 +210,26 @@ tool-mediated action" comes with tools.
 (`securityk`) like the security log - one line per record:
 
 ```
-2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt"
+2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt" chain=5c1e...a07b
 ```
 
 Append-only (the store's guard lets only the service change it), synced
 after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
 old copies (section 4).
+
+**Tamper-evident (G8c).** Each line ends with `chain=` and its link in a
+running SHA-256 chain: the hash of the line before's link and this
+line's text (`src/lib/log_chain.h`). The chain goes on across rotation
+and survives a power cut (the next write attests a half-written line).
+`security verify` (root) checks every log of the store - security.log,
+reports.log, every agent's - from its oldest copy and names the first
+broken link: a record edited, removed or put in, or a whole old copy
+taken away. `security verify --report` says the same as versioned lines
+(`verify v1 log=... result=intact|broken|restarted ...`; a chain that
+starts again mid-log is "restarted": not proven). What it does not catch:
+someone who can write the disk and recomputes every link after the
+change, or who cuts records off the end - the chain has no secret key
+(PLAN.md debt).
 
 **The quota per principal.** An agent banging on a locked door fills
 only its own ring and its own file: it can't push another agent's
@@ -254,6 +283,8 @@ agents revoke helper 2              takes grant #2 back - at once
 agents records helper               what it did and was refused
 agents remove helper                stops it and forgets it (its log file stays)
 agents report                       the same as lines a program can read
+security verify                     root: are the agents' logs (and the
+                                    security log) unbroken chains?
 ```
 
 `agents report` prints versioned `key=value` lines (`agents v1`, `agent
@@ -267,7 +298,20 @@ self`) and read its own grants and records: an agent can explain to its
 person what it was refused, and why, instead of guessing.
 
 **Pause** holds every program of the agent (as `SCHED_SUSPEND`), and any
-it starts meanwhile starts held; **resume** lets them go on. **Stop**
+it starts meanwhile starts held; **resume** lets them go on.
+
+**Ctrl+Alt+Pause pauses every agent at once (G8b)**, from the keyboard,
+whatever has the screen: the input hub catches the chord in the
+keyboard's interrupt before any program could see it (a program holding
+the keyboard, the secure screen, the console - none gets the key, its
+repeats or its release, and a full or stuck queue changes nothing), and
+wakes the kernel thread `agents-stop`, which pauses each active agent as
+`agents pause` would (each with a record: "paused by Ctrl+Alt+Pause (the
+person at the keyboard)"), then writes one kernel log line and one
+security event naming them. Resuming is the person's choice, agent by
+agent (`agents resume NAME`). On a laptop without a Pause key the
+keyboard's own Fn combination for Pause (or Break: Ctrl+Pause) is the
+same key code (which one the Legion 5 uses is a check on the machine). **Stop**
 ends them all at once (SIGKILL: no cooperation asked); the agent stays,
 with its grants, and may be started again. **Remove** stops it, takes
 every grant back and frees its name; its log file stays. A person may
@@ -297,6 +341,12 @@ entry has the numbers.
 
 ## 8. Not yet (PLAN.md debt rows)
 
+- **The stop key on the screen**: Ctrl+Alt+Pause is in the kernel log
+  and the security log; the desktop shows no notice of it yet.
+- **Who has the keyboard, for an agent**: `INPUT_CONFIG_GET_OWNER` is
+  outside an agent's lot like the rest of the input calls (it names the
+  foreground program: another program's details).
+
 - **Tools**: a named capability an agent may be granted (a service's port,
   the clipboard for a moment, a screenshot) - FR-07, FR-14. Until then
   all of those stay shut.
@@ -304,6 +354,11 @@ entry has the numbers.
   waits for the toolkit's dialogs; records already carry the field.
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
+- **The records' chain has no anchor off the disk** (G8c): someone who
+  can write the store's disk and recomputes every link after a change,
+  or cuts records off the end, is not caught by `security verify`; nor
+  are a few unchained lines added at the very end, which the next write
+  attests as an interrupted write's (verify names each such place).
 - **Revocation and mappings**: a file an agent mapped into memory stays
   mapped after its grant is taken back.
 - **Root's block of an agent**: stops its next connection, not one

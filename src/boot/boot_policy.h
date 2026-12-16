@@ -77,8 +77,11 @@ const char *boot_policy_built_list(void);
 
 /* The policy of this boot: the built one, made stricter by the boot
  * option bootpolicy=release. `cmdline` is the kernel command line
- * (NULL: none). *ignored is set when the command line asked to loosen a
- * release build (bootpolicy=development): that is never done. */
+ * (NULL: none). `ignored` is required (never NULL): *ignored is set when
+ * the command line asked to loosen a release build
+ * (bootpolicy=development), which is never done. A `built` that is
+ * neither policy counts as release: an unknown policy fails closed (G3c),
+ * here and in the two functions below. */
 enum boot_policy boot_policy_choose(enum boot_policy built, const char *cmdline, bool *ignored);
 
 const char *boot_policy_name(enum boot_policy policy);   /* "development", "release" */
@@ -100,8 +103,9 @@ const char *boot_policy_name(enum boot_policy policy);   /* "development", "rele
 extern const char *const boot_policy_weakening[];
 
 /* Is the weakening option `word` on `cmdline` (NULL: none) and taken
- * under `built`? *ignored is set when it is there but `built` is a
- * release build, which never takes it. */
+ * under `built`? `ignored` is required (never NULL): *ignored is set when
+ * it is there but `built` is a release build - or not a known policy,
+ * which counts as release - which never takes it. */
 bool boot_policy_takes_weakening(enum boot_policy built, const char *cmdline, const char *word,
                                  bool *ignored);
 

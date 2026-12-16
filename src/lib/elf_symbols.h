@@ -19,8 +19,10 @@
  * Lookups allocate nothing, take no locks and check every offset and size
  * against the file before reading it: a damaged or hostile file gives
  * "not found", never a fault. That makes them usable from panic() and the
- * exception handler. A lookup is a linear scan (a few thousand symbols:
- * microseconds), fine for the few lines of a report.
+ * exception handler. A lookup in a file is a linear scan (a few thousand
+ * symbols); the kernel's own are sorted once at boot (G8c) and found by
+ * binary search - elf_symbols.c says how a crash during the sort is
+ * still answered.
  */
 #ifndef LIB_ELF_SYMBOLS_H
 #define LIB_ELF_SYMBOLS_H
@@ -58,6 +60,11 @@ bool kernel_symbol_lookup(uint64_t address, struct elf_symbol *out);
 
 /* How many functions elf_symbols_keep_kernel() found. */
 size_t kernel_symbol_count(void);
+
+/* Is the kernel's sorted table in use (else lookups walk the table)?
+ * And the walk itself, for the tests that compare the two. */
+bool kernel_symbols_sorted(void);
+bool kernel_symbol_lookup_linear(uint64_t address, struct elf_symbol *out);
 
 /*
  * Write "name+0x1a" (or "?" if unknown) for `address` into out[size],

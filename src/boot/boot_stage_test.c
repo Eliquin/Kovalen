@@ -1,9 +1,16 @@
 /*
  * boot_stage_test.c - the boot stages (boot_stage.h): the table, the
- * arithmetic, the test options, and this boot's own stages.
+ * arithmetic, the test options, the contained workers (side by side, a
+ * hung one holding up no other, one finishing late), this boot's own
+ * stages and workers, and the boot report's record (HWINFO_BOOT_STAGES).
  */
 #include "test/ktest.h"
 #include "boot/boot_stage.h"
+#include "abi/hwinfo.h"
+#include "proc/syscall_hwinfo.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
 #include "lib/string.h"
 #include "sched/thread.h"
 
@@ -126,6 +133,182 @@ KTEST(boot_stage_contained_work_is_waited_for_until_its_deadline_only)
     KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1);
 }
 
+/* Two works of 300 ms each, side by side: both in time, in about 300 ms
+ * - not 600, as one after the other would take. */
+KTEST(boot_stage_workers_run_side_by_side)
+{
+    static struct boot_stage_contained runs[2];
+    static int done[2];
+    memset(runs, 0, sizeof runs);
+    for (int i = 0; i < 2; i++) {
+        done[i] = 0;
+        runs[i].work = slow_work;           /* 300 ms */
+        runs[i].argument = &done[i];
+        runs[i].deadline_ms = 5000;
+        strlcpy(runs[i].record.name, i == 0 ? "ktest: one" : "ktest: two",
+                sizeof runs[i].record.name);
+        runs[i].record.stage = BOOT_STAGES;
+    }
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(boot_stage_contain_all(runs, 2), 2u);
+    uint64_t took = timer_uptime_ms() - start;
+    /* Generous for a loaded host, still well below one after the other. */
+    KCHECK_SAYS(took < 550, "two 300 ms works took %lu ms: not side by side", took);
+    for (int i = 0; i < 2; i++) {
+        struct boot_stage_worker_record r;
+        boot_stage_contained_record(&runs[i], &r);
+        KCHECK(r.finished && !r.abandoned && r.start_tsc != 0 && r.end_tsc != 0);
+        KCHECK_EQ(boot_stage_worker_outcome(&r), BOOT_WORKER_IN_TIME);
+        KCHECK_EQ(__atomic_load_n(&done[i], __ATOMIC_ACQUIRE), 1);
+    }
+}
+
+static void hang_work(void *argument)
+{
+    thread_sleep_ms(600);                   /* a controller that won't answer */
+    __atomic_store_n((int *)argument, 1, __ATOMIC_RELEASE);
+}
+
+/* The fault the boot is built for: a disk controller's start that hangs
+ * ("ahci") and one that works ("nvme"). The working one finishes within
+ * its own deadline and its result is there; the boot stops waiting for
+ * the hung one at ITS deadline; later the hung one finishes and is
+ * recorded as finished late. */
+KTEST(boot_stage_hung_worker_holds_up_no_other)
+{
+    static struct boot_stage_contained runs[2];
+    static int done[2];
+    memset(runs, 0, sizeof runs);
+    done[0] = done[1] = 0;
+    runs[0].work = hang_work;
+    runs[0].argument = &done[0];
+    runs[0].deadline_ms = 150;
+    strlcpy(runs[0].record.name, "ktest: ahci", sizeof runs[0].record.name);
+    runs[0].record.stage = BOOT_STAGES;
+    runs[1].work = quick_work;
+    runs[1].argument = &done[1];
+    runs[1].deadline_ms = 3000;
+    strlcpy(runs[1].record.name, "ktest: nvme", sizeof runs[1].record.name);
+    runs[1].record.stage = BOOT_STAGES;
+
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(boot_stage_contain_all(runs, 2), 1u);
+    uint64_t took = timer_uptime_ms() - start;
+    KCHECK_SAYS(took < 500, "waited %lu ms for a 150 ms deadline", took);
+    struct boot_stage_worker_record hung, ok;
+    boot_stage_contained_record(&runs[0], &hung);
+    boot_stage_contained_record(&runs[1], &ok);
+    KCHECK_EQ(boot_stage_worker_outcome(&ok), BOOT_WORKER_IN_TIME);
+    KCHECK_EQ(__atomic_load_n(&done[1], __ATOMIC_ACQUIRE), 1);     /* its result: kept */
+    KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_ABANDONED);
+    KCHECK(hung.end_tsc == 0 && hung.deadline_ms == 150);
+    KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 0);
+
+    /* It finishes on its own: finished late, its end time recorded. */
+    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, 5000), 0);
+    boot_stage_contained_record(&runs[0], &hung);
+    KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_FINISHED_LATE);
+    KCHECK(hung.finished && hung.abandoned && hung.end_tsc > hung.start_tsc);
+    KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 1);
+}
+
+/* A stage's outcome from its record: the strongest fact wins. */
+KTEST(boot_stage_outcomes_follow_the_record)
+{
+    struct boot_stage_record r;
+    memset(&r, 0, sizeof r);
+    uint32_t d = boot_stage_info(BOOT_STAGE_STORAGE)->deadline_ms;
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, 0, true), BOOT_STAGE_NOT_RUN);
+    r.start_tsc = 100;
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, 0, true), BOOT_STAGE_RUNNING);
+    r.end_tsc = 200;
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, d, true), BOOT_STAGE_IN_TIME);
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, d + 1, true), BOOT_STAGE_OVERRAN);
+    r.abandoned = true;
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, d, false), BOOT_STAGE_ABANDONED);
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, d, true),
+              BOOT_STAGE_FINISHED_LATE);
+    r.recovered = true;
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGE_STORAGE, &r, d, true), BOOT_STAGE_RECOVERY);
+    KCHECK_EQ(boot_stage_outcome_of(BOOT_STAGES, &r, 0, true), BOOT_STAGE_NOT_RUN);
+    struct boot_stage_worker_record w;
+    memset(&w, 0, sizeof w);
+    KCHECK_EQ(boot_stage_worker_outcome(&w), BOOT_WORKER_RUNNING);
+    w.finished = true;
+    KCHECK_EQ(boot_stage_worker_outcome(&w), BOOT_WORKER_IN_TIME);
+    w.finished = false;
+    w.abandoned = true;
+    KCHECK_EQ(boot_stage_worker_outcome(&w), BOOT_WORKER_ABANDONED);
+    w.finished = true;
+    KCHECK_EQ(boot_stage_worker_outcome(&w), BOOT_WORKER_FINISHED_LATE);
+}
+
+/* The record programs read (HWINFO_BOOT_STAGES): its layout, and this
+ * boot as it went - every stage in order, in time, with its deadline;
+ * the disk controllers' and the network adapters' workers under their
+ * stages. */
+KTEST(boot_stage_report_record_has_every_stage_and_worker)
+{
+    KCHECK_EQ(sizeof(struct hwinfo_boot_stages), 3112u);
+    KCHECK_EQ(__builtin_offsetof(struct hwinfo_boot_stages, stages), 40u);
+    KCHECK_EQ(__builtin_offsetof(struct hwinfo_boot_stages, workers), 40u + 144u * 16u);
+    KCHECK_EQ(__builtin_offsetof(struct hwinfo_boot_stage, problem), 48u);
+    KCHECK_EQ(__builtin_offsetof(struct hwinfo_boot_worker, start_ms), 32u);
+
+    struct hwinfo_boot_stages *b = kmalloc(sizeof *b);
+    KCHECK(b != NULL);
+    KCHECK_EQ(hwinfo_fill(HWINFO_BOOT_STAGES, 0, true, b), 0);
+    KCHECK_EQ(b->h.size, (uint32_t)sizeof *b);
+    KCHECK_EQ(b->h.version, 1u);
+    KCHECK_EQ(b->stage_count, (uint32_t)BOOT_STAGES);
+    KCHECK(b->timed == 1 && b->total_ms > 0);
+    uint64_t last_end = 0;
+    bool ok = true;
+    for (unsigned s = 0; s < BOOT_STAGES && ok; s++) {
+        const struct hwinfo_boot_stage *st = &b->stages[s];
+        const struct boot_stage_info *i = boot_stage_info((enum boot_stage)s);
+        ok = strcmp(st->name, i->name) == 0 && st->deadline_ms == i->deadline_ms &&
+             st->class == (uint32_t)i->class &&
+             ((st->flags & HWINFO_BOOT_STAGE_CONTAINED) != 0) == i->contained &&
+             st->end_ms >= st->start_ms && st->end_ms <= b->total_ms &&
+             (st->outcome == HWINFO_BOOT_OUTCOME_IN_TIME);
+        /* (Ends compared loosely: the counters of two CPUs agree only to
+         * within their sync, and the boot thread moves between them.) */
+        if (st->end_ms > last_end)
+            last_end = st->end_ms;
+        KCHECK_SAYS(ok, "stage %s: '%s' %lu..%lu ms, deadline %u, outcome %u, flags %#x",
+                    i->name, st->name, st->start_ms, st->end_ms, st->deadline_ms, st->outcome,
+                    st->flags);
+    }
+    KCHECK_EQ(last_end, b->total_ms);
+    /* The test machine has an AHCI controller, an NVMe disk and an
+     * e1000: workers "ahci", "nvme" and "net0 ...", all in time. */
+    KCHECK_EQ(b->worker_count, (uint32_t)boot_stage_worker_count());
+    bool ahci = false, nvme = false, net = false;
+    for (uint32_t w = 0; w < b->worker_count; w++) {
+        const struct hwinfo_boot_worker *wk = &b->workers[w];
+        const struct hwinfo_boot_stage *st = &b->stages[wk->stage];
+        KCHECK_SAYS(wk->outcome == HWINFO_BOOT_OUTCOME_IN_TIME,
+                    "worker %s: outcome %u", wk->name, wk->outcome);
+        /* (1 ms of slack: the worker may run on a CPU whose counter is
+         * a little behind the boot thread's.) */
+        KCHECK_SAYS(wk->start_ms + 1 >= st->start_ms && wk->end_ms + 1 >= wk->start_ms &&
+                    wk->deadline_ms <= st->deadline_ms && wk->reserved == 0,
+                    "worker %s: %lu..%lu in stage %lu..%lu", wk->name, wk->start_ms,
+                    wk->end_ms, st->start_ms, st->end_ms);
+        ahci |= wk->stage == BOOT_STAGE_STORAGE && strcmp(wk->name, "ahci") == 0;
+        nvme |= wk->stage == BOOT_STAGE_STORAGE && strcmp(wk->name, "nvme") == 0;
+        net |= wk->stage == BOOT_STAGE_NETWORK && strncmp(wk->name, "net0 ", 5) == 0;
+    }
+    KCHECK_SAYS(ahci && nvme && net, "workers: ahci %d, nvme %d, net0 %d", ahci, nvme, net);
+    /* Not root: the same, the problems blanked (this boot may have one:
+     * a processor that did not come up on a slow host). */
+    KCHECK_EQ(hwinfo_fill(HWINFO_BOOT_STAGES, 0, false, b), 0);
+    for (unsigned s = 0; s < BOOT_STAGES; s++)
+        KCHECK_EQ(b->stages[s].problem[0], '\0');
+    kfree(b);
+}
+
 KTEST(boot_stage_test_options_name_one_stage)
 {
     KCHECK_EQ(boot_stage_from_option("quiet bootstage.fail=network", "fail"),
@@ -168,8 +351,21 @@ KTEST(boot_stages_of_this_boot_ran_in_order_and_on_time)
     for (unsigned s = 0; s < BOOT_STAGES; s++) {
         struct boot_stage_record r;
         boot_stage_record_get((enum boot_stage)s, &r);
-        KCHECK_SAYS(!r.abandoned, "stage %s was left behind", boot_stage_info(s)->name);
+        KCHECK_SAYS(!r.abandoned && !r.recovered, "stage %s was left behind",
+                    boot_stage_info(s)->name);
     }
+    /* Every contained worker of this boot finished in time. */
+    size_t workers = boot_stage_worker_count();
+    KCHECK(workers >= 2 && workers <= BOOT_STAGE_WORKERS_MAX);
+    for (size_t w = 0; w < workers; w++) {
+        struct boot_stage_worker_record r;
+        KCHECK(boot_stage_worker_get(w, &r));
+        KCHECK_SAYS(boot_stage_worker_outcome(&r) == BOOT_WORKER_IN_TIME,
+                    "worker %s: outcome %d", r.name, (int)boot_stage_worker_outcome(&r));
+        KCHECK(r.stage == BOOT_STAGE_STORAGE || r.stage == BOOT_STAGE_NETWORK);
+    }
+    struct boot_stage_worker_record none;
+    KCHECK(!boot_stage_worker_get(workers, &none));
 }
 
 KTEST(boot_stage_slowest_names_the_stages_that_took_longest)
@@ -191,4 +387,38 @@ KTEST(boot_stage_slowest_names_the_stages_that_took_longest)
     boot_stage_slowest(0, text, sizeof text);
     KCHECK_EQ(text[0], '\0');
     boot_stage_slowest(3, text, 0);             /* no room: nothing written */
+}
+
+/*
+ * G3c: boot_stage_run_workers asserts that no worker's argument is on the
+ * calling thread's kernel stack (an abandoned worker would read it after
+ * the caller returned). The predicate it uses, at its edges, and on this
+ * very thread's stack: a local is on it, a static and a heap block not.
+ */
+KTEST(boot_stage_argument_on_a_kernel_stack_is_recognised)
+{
+    static uint8_t memory[512];
+    uint8_t *fake_stack = memory + 128;     /* a "stack" of 256 bytes inside it */
+    KCHECK(boot_stage_on_stack(fake_stack, fake_stack, 256));
+    KCHECK(boot_stage_on_stack(fake_stack + 255, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(fake_stack + 256, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(memory + 127, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(NULL, fake_stack, 256));
+    KCHECK(!boot_stage_on_stack(fake_stack, NULL, 256));                    /* no stack */
+    KCHECK(!boot_stage_on_stack(fake_stack, fake_stack, 0));
+    /* A stack at the top of the address space: no wrap. */
+    KCHECK(boot_stage_on_stack((void *)UINTPTR_MAX, (void *)(UINTPTR_MAX - 15), 16));
+    KCHECK(!boot_stage_on_stack((void *)0x10, (void *)(UINTPTR_MAX - 15), 32));
+
+    const struct thread *self = thread_current();
+    KCHECK(self != NULL && self->stack != NULL);
+    if (self == NULL || self->stack == NULL)
+        return;
+    size_t bytes = self->stack_pages * PAGE_SIZE;
+    int local = 0;
+    void *heap = kmalloc(16);
+    KCHECK(boot_stage_on_stack(&local, self->stack, bytes));
+    KCHECK(!boot_stage_on_stack(memory, self->stack, bytes));
+    KCHECK(heap == NULL || !boot_stage_on_stack(heap, self->stack, bytes));
+    kfree(heap);
 }

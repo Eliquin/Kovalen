@@ -19,6 +19,9 @@
  *   agent_network_needs_a_grant_or_a_rule
  *   agent_calls_outside_its_lot_are_refused
  *   agent_pause_resume_and_stop
+ *   agent_console_input_and_mode_are_refused        G8b: the console is
+ *                                                   the person's
+ *   agent_stop_key_pauses_every_agent               G8b: Ctrl+Alt+Pause
  *   agent_record_flood_stays_its_own                the quota per principal
  *   security_reports_have_a_budget_per_account
  *   security_logs_rotate_keeping_old_copies
@@ -40,6 +43,9 @@
 #include "lib/errno.h"
 #include "abi/syscall.h"
 #include "abi/clipboard.h"
+#include "abi/hwinfo.h"
+#include "abi/input.h"
+#include "input/input.h"
 
 #define ROOT_DIR  "/tmp/ktag"
 #define IN        ROOT_DIR "/in"
@@ -453,12 +459,57 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_PROCESS_END, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_ALLOW), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, AGENT_SELF), 0);
+    /* The random generator: an agent may read what it is built on, never
+     * fold the person's input in (the person's own act, not a loop's). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HWINFO, HWINFO_RANDOM), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_RANDOM_FOLD), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), -EACCES);   /* no network grant */
     KCHECK(grant_text(id, "net udp to 10.0.2.3 port 53") > 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_OFF), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_COUNT + 5, 0), -EACCES);
     KCHECK(has_record(id, AGENT_RECORD_CALL, -EACCES));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* Does agent `id` hold a record whose detail contains `words`? */
+static bool has_detail(uint32_t id, const char *words)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n; i++)
+        found |= strstr(r[i].detail, words) != NULL;
+    kfree(r);
+    return found;
+}
+
+/* G8b: the console is the person's. An agent may write to it; it may not
+ * read what is typed there (only input handed to it: a pipe, a file),
+ * change its mode (which would switch Ctrl+C off), or read or type into a
+ * terminal window. Each refusal is recorded, saying why. */
+KTEST(agent_console_input_and_mode_are_refused)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-console", f.uid, UID_ROOT, &id), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_WRITE, 0), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_INFO, 0), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_READ, 0), -EACCES);
+    KCHECK(has_detail(id, "typed input"));
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_GET), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_GET_TERMINAL), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_SET), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_SET_FLUSH), -EACCES);
+    KCHECK(has_detail(id, "mode (Ctrl+C"));
+    KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_READ, 0), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_WRITE, 0), -EACCES);
+    KCHECK(has_detail(id, "terminal window"));
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER), -EACCES);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }
@@ -509,6 +560,64 @@ KTEST(agent_pause_resume_and_stop)
     KCHECK(has_record(id, AGENT_RECORD_PAUSED, 0));
     KCHECK(has_record(id, AGENT_RECORD_STOPPED, 0));
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* G8b: Ctrl+Alt+Pause pauses every agent, from the keyboard, without
+ * asking them - with a program grabbing the input or not. */
+KTEST(agent_stop_key_pauses_every_agent)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t a = 0, b = 0;
+    KCHECK_EQ(agent_create("ktag-stop-a", f.uid, UID_ROOT, &a), 0);
+    KCHECK_EQ(agent_create("ktag-stop-b", f.uid, UID_ROOT, &b), 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("spin", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL, NULL,
+                                  NULL, a, &p), 0);
+    KCHECK_EQ(agents_stop_key_start(), 0);
+    struct input_client *grabber = kzalloc(sizeof *grabber);
+    KCHECK(grabber != NULL);
+    input_reset_state();
+    input_client_init(grabber, "ktest grabber");
+    KCHECK_EQ(input_grab(grabber), 0);
+    uint64_t presses = agents_stop_key_presses();
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_PAUSE, true);
+    input_report_key(KEY_PAUSE, false);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    input_release(grabber);
+    kfree(grabber);
+    input_reset_state();
+    KCHECK_EQ(agents_stop_key_presses(), presses + 1);
+    /* The thread does it: wait for its round (at most 5 s). */
+    uint64_t until = timer_uptime_ms() + 5000;
+    while (agents_stop_key_rounds() < presses + 1 && timer_uptime_ms() < until)
+        thread_sleep_ms(5);
+    KCHECK(agents_stop_key_rounds() >= presses + 1);
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(a, &info), 0);
+    KCHECK_EQ(info.state, AGENT_STATE_PAUSED);
+    KCHECK_EQ(agent_info_get(b, &info), 0);
+    KCHECK_EQ(info.state, AGENT_STATE_PAUSED);
+    if (p != NULL)
+        KCHECK(process_is_suspended(p));
+    KCHECK(has_record(a, AGENT_RECORD_PAUSED, 0));
+    KCHECK(has_detail(a, "Ctrl+Alt+Pause"));
+    /* Resuming is the person's choice, agent by agent. */
+    KCHECK_EQ(agent_set_paused(a, false, UID_ROOT), 0);
+    if (p != NULL)
+        KCHECK(!process_is_suspended(p));
+    if (p != NULL) {
+        process_put(p);
+        process_kill(p);
+        finish(p, 5000);
+    }
+    KCHECK_EQ(agent_remove(a, UID_ROOT), 0);
+    KCHECK_EQ(agent_remove(b, UID_ROOT), 0);
     teardown();
 }
 

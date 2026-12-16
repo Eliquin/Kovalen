@@ -118,7 +118,7 @@ if [ -z "$verdict" ]; then
         verdict="FAIL: the secure screen crashed or didn't start"
     elif [ "$(grep -o "'root' unlocked the screen" <<<"$t" | wc -l)" != 1 ]; then
         verdict="FAIL: the wrong password unlocked, or the right one didn't"
-    elif ! grep -q "Kovalen development, kernel Helium-[0-9]*, commit [0-9a-f]\{7\}" <<<"$t"; then
+    elif ! grep -q "Kovalen development, kernel [A-Z][a-z]*-[0-9][0-9]*, commit [0-9a-f]\{7\}" <<<"$t"; then
         verdict="FAIL: the boot log does not start by saying which build this is"
     elif ! why=$(python3 tests/host/version_corner_check.py "$W/0-login.ppm" login \
                  "$W/5-sign-in.ppm" lock 2>&1); then

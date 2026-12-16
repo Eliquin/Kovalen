@@ -17,6 +17,7 @@
 #include "mm/kheap.h"
 #include "fs/vfs.h"
 #include "sync/futex.h"
+#include "proc/shm.h"
 #include "abi/memory.h"
 #include "abi/file.h"
 #include "drivers/timer.h"
@@ -380,6 +381,82 @@ KTEST(a_futex_in_shared_memory_works_between_programs)
     KCHECK_EQ(run(shm_argv, 2), 0);
     KCHECK_EQ(futex_waiters(), 0);
     KCHECK_EQ(vfs_unlink(path), 0);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/*
+ * G2c: a shared memory object unmapped and destroyed - every mapping and
+ * every handle gone - while threads in two programs sleep on futexes in
+ * it (maptest futex-gone-a/-b). The sleepers' futex keys alone keep the
+ * object (futex.c, THE KEY): it must still be there while they sleep, and
+ * go when the last one leaves - by its time-out (a) or killed (b). They
+ * end cleanly; no waiter, page or heap object is left.
+ */
+static bool file_exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+KTEST(a_shared_object_destroyed_under_its_futex_sleepers_frees_cleanly)
+{
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    const char *warm_argv[] = { "maptest", "futex-shm" };
+    KCHECK_EQ(run(warm_argv, 2), 0);
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    size_t shm_before = shm_total_pages();
+    uint32_t waiters_before = futex_waiters();
+
+    const char *go = "/tmp/maptest-gone";
+    const char *go_a = "/tmp/maptest-gone-a", *go_b = "/tmp/maptest-gone-b";
+    vfs_unlink(go);
+    vfs_unlink(go_a);
+    vfs_unlink(go_b);
+    const char *a_argv[] = { "maptest", "futex-gone-a", "maptest-gone", go };
+    const char *b_argv[] = { "maptest", "futex-gone-b", "maptest-gone", go };
+    struct process *a = start(a_argv, 4);
+    struct process *b = start(b_argv, 4);
+    KCHECK(a != NULL && b != NULL);
+
+    /* Every sleeper asleep (2 in each), then the object goes. */
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (futex_waiters() < waiters_before + 4 && timer_ticks() < deadline)
+        thread_sleep_ms(2);
+    uint32_t asleep = futex_waiters() - waiters_before;
+    size_t shm_with = shm_total_pages();
+    struct vfs_file *f = NULL;
+    if (vfs_open(go, FILE_WRITE | FILE_CREATE, &f) == 0)
+        vfs_close(f);
+    while ((!file_exists(go_a) || !file_exists(go_b)) && timer_ticks() < deadline)
+        thread_sleep_ms(2);
+    bool unmapped = file_exists(go_a) && file_exists(go_b);
+    /* No mapping and no handle left - only the sleepers' keys hold it. */
+    uint32_t still_asleep = futex_waiters() - waiters_before;
+    size_t shm_held = shm_total_pages();
+
+    int b_code = -1, a_code = -1;
+    if (b != NULL) {
+        KCHECK_EQ(process_kill(b), 0);
+        b_code = finish(b, 10000);
+    }
+    if (a != NULL)
+        a_code = finish(a, 30000);          /* its sleepers time out */
+    vfs_unlink(go);
+    vfs_unlink(go_a);
+    vfs_unlink(go_b);
+
+    KCHECK_EQ(asleep, 4);
+    KCHECK_EQ(shm_with, shm_before + 1);
+    KCHECK(unmapped);
+    KCHECK_EQ(still_asleep, 4);
+    KCHECK_EQ(shm_held, shm_before + 1);    /* kept by the futex keys alone */
+    KCHECK_EQ(b_code, EXIT_KILLED);
+    KCHECK_EQ(a_code, 0);                   /* each sleeper: -ETIMEDOUT */
+    KCHECK_EQ(futex_waiters(), waiters_before);
+    KCHECK_EQ(shm_total_pages(), shm_before);
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);

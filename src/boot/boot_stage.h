@@ -31,14 +31,25 @@
  *                    that did not start, no display, no network).
  *
  * CONTAINED stages (storage, network: optional ones whose work is a
- * device's start) run that work in a worker thread, and the boot thread
- * waits for it at most until the stage's deadline
- * (boot_stage_run_contained). A disk or network controller that never
- * answers then costs the boot its deadline, not the boot: the stage is
- * recorded as "did not finish", a warning says so, and the boot goes on.
- * The worker is left to finish, or not, on its own. If it finishes after
- * the DMA lockdown (security stage), its device has been blocked already:
- * the safe side - a late driver gets less, never more.
+ * device's start) run that work in WORKER threads, side by side - one
+ * per disk controller driver (AHCI, NVMe), one per network adapter - and
+ * the boot thread waits for each at most until its own deadline
+ * (boot_stage_run_workers). A disk or network controller that never
+ * answers then costs the boot that deadline, not the boot, and not the
+ * other controllers: they start next to it, and what they found is kept.
+ * The stage is recorded as "did not finish" naming the worker, a warning
+ * says so, and the boot goes on. The worker is left to finish, or not,
+ * on its own; if it does, that is recorded too ("finished late") and
+ * what it started is kept. If it finishes after the DMA lockdown
+ * (security stage), its device has been blocked already: the safe side -
+ * a late driver gets less, never more.
+ *
+ * THE BOOT REPORT. Every stage's start, end, deadline and OUTCOME - in
+ * time, over its deadline, abandoned (a worker was left running),
+ * finished late (every worker left running finished after all), or
+ * recovery (the hang answer) - and every worker's, are kept for the
+ * machine-readable report: SYS_HWINFO's HWINFO_BOOT_STAGES
+ * (abi/hwinfo.h, boot_stage_report), which the shell's `boot` shows.
  *
  * A HUNG STAGE - any other one still running at its deadline plus
  * BOOT_STAGE_HANG_GRACE_MS - is acted on, not only reported, in a release
@@ -56,8 +67,12 @@
  * make a stage fail, or take longer than its deadline (by sleeping, once
  * the scheduler runs; with bootstage.hang=act long enough to be acted
  * on), to test the answers (tests/boot-stage-test.sh). A contained stage
- * stalls in its worker. Every stage but "early" can be named (the options
- * are read inside it). A release build ignores them.
+ * stalls in its workers (in one empty worker if it has nothing to
+ * start). Every stage but "early" can be named (the options are read
+ * inside it). `bootstage.stall=<worker>` ("ahci", "nvme", "net0", ...)
+ * stalls one worker past its deadline and lets it finish 3 s later: the
+ * others must still start, and it must be recorded as finished late. A
+ * release build ignores them all.
  */
 #ifndef BOOT_BOOT_STAGE_H
 #define BOOT_BOOT_STAGE_H
@@ -131,13 +146,40 @@ const char *boot_stage_rescue_reason(void);
 bool boot_stage_watch(uint64_t now_ms, const char *boot_thread_wait, char *out, size_t size,
                       uint64_t *seconds);
 
-/* A contained stage (the current one): run `work(argument)` in a worker
- * thread and wait for it until the stage's deadline. True: it finished.
- * False: it did not, the stage is recorded as failed ("did not finish"),
- * and the worker goes on alone - so `argument` must outlive the call
- * (static), and the caller must not read what `work` writes. Without a
- * thread to spare it runs `work` here and returns true. */
-bool boot_stage_run_contained(void (*work)(void *argument), void *argument);
+/* One worker of a contained stage (boot_stage_run_workers). */
+struct boot_stage_work {
+    const char *name;           /* "nvme", "net0 00:03.0": in its thread's name
+                                 * ("boot: nvme"), the log and the report */
+    const char *option;         /* its word in bootstage.stall=: "nvme", "net0" */
+    void (*work)(void *argument);
+    void *argument;             /* must outlive the call (static) */
+    uint32_t deadline_ms;       /* 0: the stage's; never more than it */
+};
+
+/* Contained workers in one boot, every stage together. */
+#define BOOT_STAGE_WORKERS_MAX 16
+#define BOOT_STAGE_WORKER_NAME 16
+
+/* A contained stage (the current one, once per boot): run each of the
+ * `count` works in a worker thread of its own, all at once, and wait for
+ * each until its deadline (counted from their common start). Returns how
+ * many finished in time; `finished[i]` (if not NULL) says which. One that
+ * did not finish is ABANDONED: the stage is recorded as failed ("did not
+ * finish", naming it), and its worker goes on alone - so its argument
+ * must outlive the call (static), and the caller must not read what its
+ * work writes. The others' results are the caller's as usual. A work
+ * with no thread to spare runs in the boot thread, after the others
+ * started, without a time limit. At most BOOT_STAGE_WORKERS_MAX in a
+ * boot (an internal limit: the kernel's steps stay under it). */
+size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
+                              bool *finished);
+
+/* Does `argument` lie inside the stack [stack, stack + bytes)? (G3c) The
+ * check boot_stage_run_workers asserts with the calling thread's own
+ * kernel stack: an argument there - a local variable of the caller - is
+ * gone, its bytes reused, while an abandoned worker still reads it. The
+ * rule "must outlive the call" made a check. Pure, for the tests. */
+bool boot_stage_on_stack(const void *argument, const void *stack, size_t bytes);
 
 /* How long past its deadline a stage may run before it counts as hung. */
 #define BOOT_STAGE_HANG_GRACE_MS 15000
@@ -162,9 +204,43 @@ struct boot_stage_record {
     uint64_t start_tsc, end_tsc;        /* 0: not started / not ended */
     uint64_t start_ms;                  /* uptime at its start, once the timer ran */
     bool failed, late, overdue_reported, logged;
-    bool abandoned;                     /* contained: its worker was left running */
+    bool abandoned;                     /* contained: a worker was left running */
+    bool recovered;                     /* hung, and the hang answer acted on it */
     char problem[96];
 };
+
+/* A contained worker, as the report sees it. Written under the stages'
+ * lock (boot_stage.c); copied out with boot_stage_worker_get. */
+struct boot_stage_worker_record {
+    char name[BOOT_STAGE_WORKER_NAME];
+    enum boot_stage stage;              /* BOOT_STAGES: a test's own worker */
+    uint32_t deadline_ms;
+    uint64_t start_tsc, end_tsc;        /* end: its work returned (0: not yet) */
+    bool finished;                      /* its work returned */
+    bool abandoned;                     /* the boot stopped waiting for it first */
+};
+
+enum boot_worker_outcome {
+    BOOT_WORKER_RUNNING,                /* started; the boot still waits      */
+    BOOT_WORKER_IN_TIME,                /* finished before its deadline       */
+    BOOT_WORKER_ABANDONED,              /* left running; not finished (yet)   */
+    BOOT_WORKER_FINISHED_LATE,          /* left running, then finished after all */
+};
+enum boot_worker_outcome boot_stage_worker_outcome(const struct boot_stage_worker_record *r);
+
+/* A stage's outcome, from its record and its workers' (the report's). */
+enum boot_stage_outcome {
+    BOOT_STAGE_NOT_RUN,
+    BOOT_STAGE_RUNNING,
+    BOOT_STAGE_IN_TIME,
+    BOOT_STAGE_OVERRAN,                 /* ended, past its deadline           */
+    BOOT_STAGE_ABANDONED,               /* a worker left running, not finished */
+    BOOT_STAGE_FINISHED_LATE,           /* every worker left running finished  */
+    BOOT_STAGE_RECOVERY,                /* hung: the hang answer acted         */
+};
+enum boot_stage_outcome boot_stage_outcome_of(enum boot_stage stage,
+                                              const struct boot_stage_record *r,
+                                              uint64_t took_ms, bool workers_all_finished);
 
 /* Milliseconds from the kernel's first instruction to `tsc` at `hz`. */
 uint64_t boot_stage_tsc_to_ms(uint64_t origin_tsc, uint64_t tsc, uint64_t hz);
@@ -180,20 +256,34 @@ bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms);
  * `cmdline`, or BOOT_STAGES. */
 enum boot_stage boot_stage_from_option(const char *cmdline, const char *what);
 
-/* The worker-and-wait part of boot_stage_run_contained, on a run the
- * caller owns (static: a worker that is not waited for keeps using it).
- * Fill in work and argument (stall_ms, used: 0); true if the work
- * finished within `deadline_ms`. Then `done` is up once more whenever it
- * finishes. For boot_stage.c and the tests. */
+/* The worker-and-wait part of boot_stage_run_workers, on runs the
+ * caller owns (static: a worker that is not waited for keeps using its
+ * run). Fill in work and argument (work NULL: nothing but the stall),
+ * stall_ms, deadline_ms and record.name / record.stage; the rest is
+ * set here. All of them start at once; each is waited for until its
+ * deadline from that common start. Returns how many finished in time;
+ * each one's record says which (finished, or abandoned). `done` is up
+ * once more whenever a work finishes - also after it was abandoned. For
+ * boot_stage.c and the tests. */
 struct boot_stage_contained {
     void (*work)(void *argument);
     void *argument;
     uint32_t stall_ms;              /* bootstage.stall, applied in the worker */
-    bool used;
+    uint32_t deadline_ms;
     struct semaphore done;          /* up once the work has finished */
+    struct boot_stage_worker_record record;     /* under the stages' lock */
 };
+size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count);
+
+/* One run: the same, named `name`, with `deadline_ms`; true if it
+ * finished in time. */
 bool boot_stage_contain(struct boot_stage_contained *run, const char *name,
                         uint32_t deadline_ms);
+
+/* A copy of a run's record, under the stages' lock (a worker may write
+ * it at the same moment). */
+void boot_stage_contained_record(const struct boot_stage_contained *run,
+                                 struct boot_stage_worker_record *out);
 
 /* The stage running now and its start (uptime ms), without a lock - for
  * the HPET NMI watchdog (drivers/sensors/hpet_nmi.c, K371), which may
@@ -203,5 +293,17 @@ bool boot_stage_now(enum boot_stage *stage, uint64_t *start_ms);
 
 /* Tests: a copy of a stage's record. */
 void boot_stage_record_get(enum boot_stage stage, struct boot_stage_record *out);
+
+/* The boot's contained workers so far, and a copy of worker `index`'s
+ * record (false past the last). */
+size_t boot_stage_worker_count(void);
+bool boot_stage_worker_get(size_t index, struct boot_stage_worker_record *out);
+
+/* SYS_HWINFO's HWINFO_BOOT_STAGES (abi/hwinfo.h): every stage and worker
+ * of this boot, into `out` (zeroed by the caller; the header is the
+ * caller's). The problem sentences only for root (else
+ * HWINFO_FLAG_MASKED): like the log, they are the kernel's to tell. */
+struct hwinfo_boot_stages;
+void boot_stage_report(struct hwinfo_boot_stages *out, bool root);
 
 #endif

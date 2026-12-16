@@ -94,7 +94,10 @@ void rgroup_put(struct rgroup *g);
 
 /* Set the limits (0 = none). The memory limit may be set below what is
  * promised already: nothing is taken back, but nothing more is promised
- * until the group is below it again. -EINVAL for a cap above
+ * until the group is below it again. A new memory limit applies to every
+ * rgroup_commit that starts after this returns (one already checking may
+ * still land under the old one: rgroup.c); a new cap applies to every
+ * charge from this return on, in a new period. -EINVAL for a cap above
  * RGROUP_CPU_CAP_MAX. */
 int  rgroup_set_memory_limit(struct rgroup *g, uint64_t pages);
 int  rgroup_set_cpu_cap(struct rgroup *g, uint32_t permille);

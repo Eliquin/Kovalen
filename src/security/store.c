@@ -44,6 +44,7 @@
  */
 #include "security/security.h"
 #include "security/apps.h"
+#include "security/random_seed.h"
 #include "fs/vfs.h"
 #include "proc/process.h"
 #include "sched/thread.h"
@@ -54,6 +55,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/log_chain.h"
 #include "lib/klog.h"
 
 static struct spinlock store_lock = SPINLOCK_INIT("security store");
@@ -80,6 +82,17 @@ bool security_store_path(char *out)
         ksnprintf(out, FILE_PATH_MAX, "%s/%s", store_mount, store_folder);
     spin_unlock_irqrestore(&store_lock, flags);
     return have;
+}
+
+bool security_store_writable(const void **volume_out)
+{
+    uint64_t flags = spin_lock_irqsave(&store_lock);
+    struct filesystem *fs = store_fs;
+    bool writable = fs != NULL && !fs->read_only;
+    spin_unlock_irqrestore(&store_lock, flags);
+    if (volume_out != NULL)
+        *volume_out = fs;
+    return writable;
 }
 
 /* ------------------------------------------------------ the guard -- */
@@ -218,11 +231,65 @@ static bool old_copy(const char *path, unsigned n, char *out)
     return len < FILE_PATH_MAX;
 }
 
+/* writer_mutex held: the last LOG_CHAIN_TAIL bytes of `path` into
+ * tail[]; their number, 0 for a missing or empty file, or the error. */
+static long read_tail_locked(const char *path, char *tail, bool *whole)
+{
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == -ENOENT)
+        return 0;
+    if (err < 0)
+        return err;
+    uint64_t from = info.size > LOG_CHAIN_TAIL ? info.size - LOG_CHAIN_TAIL : 0;
+    *whole = from == 0;
+    if (info.size == 0)
+        return 0;
+    struct vfs_file *file;
+    err = vfs_open(path, FILE_READ, &file);
+    if (err < 0)
+        return err;
+    long n = vfs_pread(file, from, tail, (size_t)(info.size - from));
+    vfs_close(file);
+    return n;
+}
+
+/*
+ * writer_mutex held: where `path`'s chain ended (lib/log_chain.h) - its
+ * own last link, or, when it is missing or empty, its newest old copy's
+ * (a rotation just happened) - with any bytes an interrupted write left
+ * after it. Nothing readable: the next line starts the chain again, which
+ * `security verify` reports as a restart at that place.
+ */
+static void chain_end_locked(const char *path, struct log_chain_end *end)
+{
+    char *tail = kmalloc(LOG_CHAIN_TAIL);
+    memset(end, 0, sizeof *end);
+    if (tail == NULL)
+        return;
+    bool whole = true;
+    long n = read_tail_locked(path, tail, &whole);
+    if (n > 0) {
+        log_chain_scan_tail(tail, (size_t)n, whole, end);
+    } else if (n == 0) {
+        char old[FILE_PATH_MAX];
+        if (old_copy(path, 1, old) && (n = read_tail_locked(old, tail, &whole)) > 0) {
+            log_chain_scan_tail(tail, (size_t)n, whole, end);
+            end->ends_cut = false;      /* the cut line stays in the old copy */
+        }
+    }
+    kfree(tail);
+}
+
 /* writer_mutex held, as root: add `data` to the end of `path`, after
  * rotating a file that has grown too big: SECURITY_LOG_KEEP old copies,
- * each step one rename (a power cut loses no line). */
+ * each step one rename (a power cut loses no line). Each line gets its
+ * link in the log's chain on the way (G8c, lib/log_chain.h); the same as
+ * securityk does. */
 static int append_locked(const char *path, const void *data, size_t size)
 {
+    struct log_chain_end end;
+    chain_end_locked(path, &end);
     struct file_info info;
     if (vfs_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE) {
         char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
@@ -231,18 +298,27 @@ static int append_locked(const char *path, const void *data, size_t size)
             for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--)
                 if (old_copy(path, n - 1, from) && old_copy(path, n, to))
                     vfs_rename(from, to);       /* -ENOENT: not that many yet */
-            if (old_copy(path, 1, to))
-                vfs_rename(path, to);
+            if (old_copy(path, 1, to) && vfs_rename(path, to) == 0)
+                end.ends_cut = false;   /* a new file: its cut line stays behind */
         }
     }
+    size_t sealed_size = log_chain_sealed_size(data, size, &end);
+    char *sealed = kmalloc(sealed_size);
+    if (sealed == NULL)
+        return -ENOMEM;
+    struct log_chain chain = end.chain;
+    size_t n_sealed = log_chain_seal(&chain, &end, data, size, sealed, sealed_size);
     struct vfs_file *file;
     int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_APPEND, &file);
-    if (err < 0)
+    if (err < 0) {
+        kfree(sealed);
         return err;
-    long n = vfs_write(file, data, size);
+    }
+    long n = vfs_write(file, sealed, n_sealed);
     vfs_close(file);
+    kfree(sealed);
     int synced = vfs_sync_path(path);
-    return n < 0 ? (int)n : (size_t)n != size ? -ENOSPC : synced;
+    return n < 0 ? (int)n : (size_t)n != n_sealed ? -ENOSPC : synced;
 }
 
 /* Run fn(arg) as the kernel writing the store itself: one at a time
@@ -599,6 +675,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
     apps_load_store();                  /* the installed apps (apps.c) */
+    random_seed_store_attached();       /* the saved seed (random_seed.h) */
 }
 
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder)
