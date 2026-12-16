@@ -1051,9 +1051,27 @@ build/host/kui_core_test: $(KUI_CORE_HOST_SOURCES) $(wildcard user/kui/*.h) user
 	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
 	    $(KUI_CORE_HOST_SOURCES) -lm -pthread -o $@
+# ... and its catalogue and layout files (tests/host/kui_layout_test.c):
+# docs/KUI_CATALOG.md is what the catalogue generates, files round-trip,
+# the counter's file draws the C view's pixels, bad files are refused.
+build/host/kui_layout_test: tests/host/kui_layout_test.c $(KUI_CORE_HOST_SOURCES) \
+                            $(wildcard user/kui/*.h) user/programs/kui_examples.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    tests/host/kui_layout_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    -lm -pthread -o $@
+# The catalogue's documentation, written again from user/kui/catalog.c.
+.PHONY: kui-catalog-doc
+kui-catalog-doc: build/host/kui_layout_test
+	@build/host/kui_layout_test --catalog-doc docs/KUI_CATALOG.md
+	@echo "  GEN  docs/KUI_CATALOG.md"
 .PHONY: kui-host-test
-kui-host-test: build/host/kui_test build/host/kui_core_test $(FONTS)
+kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test $(FONTS)
 	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+	@printf '==> host check: '; build/host/kui_layout_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme docs/KUI_CATALOG.md
 	@mkdir -p build/golden
 	@printf '==> host check: '; build/host/kui_core_test res/fonts/fonts.kfp \
 	    res/themes/dark.theme res/themes/light.theme --out build/golden

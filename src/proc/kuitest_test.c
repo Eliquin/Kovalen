@@ -62,7 +62,9 @@ KTEST(the_toolkit_test_refuses_unknown_arguments)
 
 /* TK3: the declarative apps (user/programs/kui_examples.h) run on Kovalen
  * without a screen - state, view, update, timers and undo, the same code
- * kui_run drives in a window. */
+ * kui_run drives in a window. TK3b: the counter's self-test also loads its
+ * layout file, checks it is already in canonical form, and runs the same
+ * checks with the window described from the file. */
 KTEST(the_toolkit_counter_example_runs)
 {
     const void *image;

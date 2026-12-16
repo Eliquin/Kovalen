@@ -1157,4 +1157,178 @@ bool     kui_app_done(const kui_app *app, int *code);
  * platform loop wakes; the platform sets it. */
 void     kui_app_set_wake(kui_app *app, void (*wake)(void *user), void *user);
 
+/* ---------------------------------- the catalogue and layout files -- */
+/*
+ * TK3b (TOOLKIT.md section 6c). THE CATALOGUE lists every element a view
+ * can hold - each kind, and the conveniences built from them (a card, a
+ * group, a tool bar) - with its properties (type, range, default, whether
+ * a layout file may bind it to the program's state), its variants, what
+ * its message carries, its states and its meaning-tree role. The
+ * designer's panels, the documentation (docs/KUI_CATALOG.md, generated
+ * from it and checked against it by the host tests) and the language
+ * bindings read this one list, so they can't drift apart.
+ */
+enum kui_cat_type {
+    KUI_CAT_INT = 1,                    /* a whole number in [min, max]       */
+    KUI_CAT_BOOL,                       /* true or false                      */
+    KUI_CAT_LENGTH,                     /* auto, *, N* (a share), N points, or
+                                           a size token's name               */
+    KUI_CAT_EDGES,                      /* N; X,Y; or L,T,R,B points          */
+    KUI_CAT_COLOR,                      /* a colour token's name, #RRGGBB,
+                                           #AARRGGBB or none                  */
+    KUI_CAT_CHOICE,                     /* one of .choices                    */
+    KUI_CAT_WORDS,                      /* any of .choices, space-separated   */
+    KUI_CAT_TEXT,                       /* UTF-8 text                         */
+    KUI_CAT_NAME,                       /* 1-63 of letters, digits, - and _   */
+};
+/* A property's flags. */
+#define KUI_CAT_BINDABLE  (1u << 0)     /* a layout file may give "{name}":
+                                           the program's value, each frame   */
+#define KUI_CAT_IDENTITY  (1u << 1)     /* names the element (its key): change
+                                           it and the element is a new one   */
+#define KUI_CAT_PART      (1u << 2)     /* only in a template's parts         */
+
+struct kui_cat_prop {
+    const char *name;                   /* "background": a file's attribute   */
+    uint8_t     type;                   /* enum kui_cat_type                  */
+    uint8_t     flags;                  /* KUI_CAT_BINDABLE ...               */
+    int64_t     min, max;               /* KUI_CAT_INT                        */
+    const char *choices;                /* CHOICE, WORDS: space-separated; the
+                                           "variant" property's words are the
+                                           element's own (.variants)         */
+    const char *fallback;               /* the default, as a file writes it   */
+    const char *summary;
+};
+
+/* What an element holds. */
+enum kui_cat_content {
+    KUI_CAT_EMPTY = 0,                  /* nothing                            */
+    KUI_CAT_CHILDREN,                   /* other elements                     */
+    KUI_CAT_LABEL,                      /* text: its label (or a text's text) */
+};
+/* An element's flags. */
+#define KUI_CAT_CONTROL   (1u << 0)     /* drawn by a template: restylable    */
+#define KUI_CAT_INPUT     (1u << 1)     /* takes the pointer and the keyboard */
+#define KUI_CAT_CHECKABLE (1u << 2)     /* .checked means something           */
+#define KUI_CAT_IN_FILES  (1u << 3)     /* a layout file may hold it (the rest
+                                           need the program's data - pictures,
+                                           a list's rows, a painter - and go
+                                           in a <slot>)                       */
+#define KUI_CAT_IS_PART   (1u << 4)     /* a template may use it as a part    */
+
+struct kui_cat_element {
+    const char *name;                   /* "button": a file's element name    */
+    uint8_t     kind;                   /* enum kui_kind; 0: built from others */
+    uint8_t     content;                /* enum kui_cat_content               */
+    uint8_t     flags;                  /* KUI_CAT_CONTROL ...                */
+    const char *role;                   /* in the meaning tree                */
+    const char *variants;               /* .variant 0, 1, ... as words; NULL  */
+    const char *message;                /* what .msg sends; NULL: none        */
+    const char *summary;
+    uint64_t    props;                  /* bit i: kui_catalog_props()[i]      */
+    uint16_t    states;                 /* KUI_ST_... it is drawn in          */
+};
+
+/* The lists (static; *count gets their length). */
+const struct kui_cat_element *kui_catalog(uint32_t *count);
+const struct kui_cat_prop *kui_catalog_props(uint32_t *count);
+/* By name, or NULL. */
+const struct kui_cat_element *kui_catalog_find(const char *name);
+/* The names of the state bits (KUI_ST_...), in bit order, space-separated. */
+const char *kui_catalog_states(void);
+
+/*
+ * LAYOUT FILES: what a designer saves and an app loads - an XML file (the
+ * owner chose XAML's way) with the element tree of a view, and the style
+ * classes and templates it uses:
+ *
+ *     <?xml version="1.0" encoding="UTF-8"?>
+ *     <kui-layout version="1">
+ *       <class name="big">
+ *         <set when="hot" background="accent-hover"/>
+ *       </class>
+ *       <column key="main" pad="16" gap="8">
+ *         <text key="title" font="title">{title}</text>
+ *         <row gap="8">
+ *           <button key="add" msg="add" classes="big">Add one</button>
+ *           <button key="reset" msg="reset" disabled="{nothing}">Reset</button>
+ *         </row>
+ *         <slot key="rows" width="*" height="*"/>
+ *       </column>
+ *     </kui-layout>
+ *
+ * Attribute names are the catalogue's properties; values are written as
+ * kui_cat_type says. "{name}" binds a property to the program's value
+ * (struct kui_layout_binding; "{{" starts a literal "{"). A message is a
+ * name the program maps to its number. Whatever needs the program's data
+ * - a list's rows, a picture, a painter - goes in a <slot key="..."/>,
+ * which the program fills with code. Keys starting "kui-" are the
+ * toolkit's own. Text's white space at its ends is trimmed (write
+ * text="..." to keep it). A file is input like any other: it
+ * is checked completely when loaded (only a strict part of XML: no DTD,
+ * no entities but the five and &#N;, UTF-8 only), every refusal says the
+ * line and why, and a loaded layout can't make kui fail.
+ */
+typedef struct kui_layout kui_layout;
+#define KUI_LAYOUT_VERSION     1
+#define KUI_LAYOUT_FILE_MAX    (1024u * 1024u)
+#define KUI_LAYOUT_ELEMENTS    8192     /* in one file, every kind together   */
+#define KUI_LAYOUT_ATTRIBUTES  64       /* on one element                     */
+#define KUI_LAYOUT_VALUE_MAX   4096     /* bytes in one attribute's value     */
+#define KUI_LAYOUT_NAMES       256      /* different message names            */
+
+/* Where and why a file was refused. */
+struct kui_layout_error {
+    uint32_t line, column;              /* 1-based; 0: the file as a whole    */
+    char     message[128];
+};
+
+/* Read and check a file of `length` bytes. 0 and *out, or -EINVAL /
+ * -E2BIG (a limit) / -ENOMEM with *err (may be NULL) saying where. */
+int  kui_layout_load(const char *text, size_t length, kui_layout **out,
+                     struct kui_layout_error *err);
+void kui_layout_free(kui_layout *layout);
+/* The file again, in the one canonical form (two-space indents, the
+ * catalogue's order of attributes): loading it gives the same layout, and
+ * saving that gives the same bytes. *out is malloc'd and NUL-ended; 0 or
+ * -ENOMEM. */
+int  kui_layout_save(const kui_layout *layout, char **out, size_t *length);
+/* A file holding one template (a built-in one, for a designer to start
+ * from), in the same form. */
+int  kui_template_save(const struct kui_template *t, char **out, size_t *length);
+/* A template the file defines, by name (for kui_template_add), or NULL. */
+const struct kui_template *kui_layout_template(const kui_layout *layout, const char *name);
+
+/* What the file's names mean in the program. */
+struct kui_layout_msg {
+    const char *name;                   /* msg="add"                          */
+    uint32_t    msg;                    /* its number in update               */
+};
+struct kui_layout_binding {
+    uint32_t size;                      /* sizeof(struct kui_layout_binding)  */
+    const struct kui_layout_msg *msgs;
+    uint32_t msg_count;
+    void    *user;
+    /* "{name}" of a text property: the text (kept until the next frame is
+     * described), or NULL if the program has no such value */
+    const char *(*text)(void *user, const char *name);
+    /* ... of a number or true/false property: true and *value */
+    bool (*number)(void *user, const char *name, int64_t *value);
+    /* a <slot key="name">: describe its content (it is a column) */
+    void (*slot)(void *user, kui_ui *ui, const char *name);
+};
+
+/* Give ui the file's classes and templates (once per ui, before the first
+ * view). 0, or kui_class_add's or kui_template_add's error (-EEXIST: a
+ * class of that name is there already); after an error the ui keeps the
+ * classes added before it (kui removes none) and the layout stays not
+ * installed. A layout is installed in one ui. */
+int  kui_layout_install(kui_ui *ui, kui_layout *layout);
+/* Describe the file's view into the frame being built (between kui_begin
+ * and kui_end), where the program calls it. 0, or -ENOENT when a message,
+ * a bound value or a template wasn't there (the rest is described: the
+ * element sends nothing, the value is the file's or empty, the built-in
+ * look is used), -EINVAL (no binding where the file needs one). */
+int  kui_layout_view(kui_ui *ui, const kui_layout *layout, const struct kui_layout_binding *b);
+
 #endif

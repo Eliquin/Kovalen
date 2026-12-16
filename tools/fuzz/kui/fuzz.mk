@@ -12,12 +12,18 @@
 # tree:  the core (user/kui): random frames, events and actions; painting
 #        only the damage must equal painting everything (fuzz_kui_tree.c).
 #        Runs from the repository's top folder (it reads res/fonts).
+# layout: a layout file (user/kui/xml.c, layoutfile.c): refused cleanly,
+#        or saved to a fixed point and described and drawn without fault
+#        (fuzz_kui_layout.c). Seeds: the counter's file, the host test's
+#        file with every element, and every built-in template saved
+#        (kui_layout_test --seeds). Runs from the top folder too.
 
 FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
 FUZZ_KUI_DEPS := user/kui/theme.h user/kui/tokens.h user/kui/sys.h $(FUZZ_KUI_SRC)/fuzz.mk
 FUZZ_KUI_CORE := user/kui/core.c user/kui/layout.c user/kui/paint.c user/kui/meaning.c \
                  user/kui/style.c user/kui/templates.c user/kui/edit.c user/kui/date.c user/kui/app.c \
+                 user/kui/catalog.c user/kui/xml.c user/kui/layoutfile.c \
                  user/kui/theme.c tests/host/kui_host_fonts.c \
                  user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                  user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c
@@ -30,6 +36,13 @@ $(FUZZ_DIR)/fuzz-kui-tree: $(FUZZ_KUI_SRC)/fuzz_kui_tree.c $(FUZZ_KUI_CORE) $(FU
 	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser -Iuser/include \
 	    $(FUZZ_KUI_SRC)/fuzz_kui_tree.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o -lm -o $@
 
+$(FUZZ_DIR)/fuzz-kui-layout: $(FUZZ_KUI_SRC)/fuzz_kui_layout.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o \
+                             $(FUZZ_KUI_CORE_DEPS) user/kui/xml.h
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser -Iuser/include \
+	    $(FUZZ_KUI_SRC)/fuzz_kui_layout.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o -lm -o $@
+
 $(FUZZ_DIR)/fuzz-kui-theme: $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_DIR)/obj/driver.o \
                             $(FUZZ_KUI_DEPS)
 	@mkdir -p $(dir $@)
@@ -39,7 +52,8 @@ $(FUZZ_DIR)/fuzz-kui-theme: $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_D
 
 # The seeds: both shipped themes, then each cut in half and with one line
 # doubled (a "given twice" refusal), so the fuzzer starts deep in the file.
-$(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ_KUI_SRC)/fuzz.mk
+$(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ_KUI_SRC)/fuzz.mk \
+                              build/host/kui_layout_test
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/theme
 	@echo "  GEN  $(FUZZ_DIR)/seeds-kui"
 	@for t in dark light; do \
@@ -53,11 +67,14 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/tree
 	@printf '\000\377\000\002\001\012\003\377\005\003Add\002\000\005Hello\001\005\006\002\040\040\001\001\005' \
 	    > $(FUZZ_DIR)/seeds-kui/tree/frame
+	@mkdir -p $(FUZZ_DIR)/seeds-kui/layout
+	@build/host/kui_layout_test --seeds $(FUZZ_DIR)/seeds-kui/layout
 	@touch $@
 
-FUZZ_KUI_TARGETS := theme tree
+FUZZ_KUI_TARGETS := theme tree layout
 FUZZ_KUI_LEN_theme := 70000
 FUZZ_KUI_LEN_tree  := 8192
+FUZZ_KUI_LEN_layout := 16384
 
 .PHONY: fuzz-kui fuzz-kui-quick $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
 define fuzz_kui_target

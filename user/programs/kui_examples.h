@@ -87,6 +87,70 @@ static inline void counter_update(kui_app *app, void *state, const struct kui_ms
     }
 }
 
+/* The same window written as a layout file (TK3b; kui.h "layout files"):
+ * what a designer would save. The program binds the file's names to its
+ * state - {count}, {nothing}, {counting} and the messages - and the
+ * window it draws is the very one counter_view describes, pixel for pixel
+ * (the host tests check it). */
+static const char counter_layout_xml[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<kui-layout version=\"1\">\n"
+    "  <column key=\"counter\" width=\"*\" height=\"*\" pad=\"24\" gap=\"16\" align-x=\"center\" "
+    "align-y=\"center\">\n"
+    "    <text key=\"count\" font=\"display\">{count}</text>\n"
+    "    <row key=\"buttons\" gap=\"8\">\n"
+    "      <button key=\"add\" variant=\"primary\" msg=\"add\">Add one</button>\n"
+    "      <button key=\"reset\" disabled=\"{nothing}\" msg=\"reset\">Reset</button>\n"
+    "    </row>\n"
+    "    <row key=\"history\" gap=\"8\">\n"
+    "      <button key=\"undo\" variant=\"flat\" msg=\"undo\">Undo</button>\n"
+    "      <button key=\"redo\" variant=\"flat\" msg=\"redo\">Redo</button>\n"
+    "    </row>\n"
+    "    <switch key=\"auto\" checked=\"{counting}\" msg=\"auto\">Count by itself</switch>\n"
+    "  </column>\n"
+    "</kui-layout>\n";
+
+static const struct kui_layout_msg counter_msgs[] = {
+    { "add", COUNTER_ADD }, { "reset", COUNTER_RESET }, { "undo", COUNTER_UNDO },
+    { "redo", COUNTER_REDO }, { "auto", COUNTER_AUTO },
+};
+
+struct counter_values {
+    const struct counter *s;
+    char count[16];
+};
+
+static inline const char *counter_text(void *user, const char *name)
+{
+    struct counter_values *v = user;
+    return strcmp(name, "count") == 0 ? v->count : NULL;
+}
+
+static inline bool counter_number(void *user, const char *name, int64_t *value)
+{
+    struct counter_values *v = user;
+    if (strcmp(name, "nothing") == 0)
+        *value = v->s->count == 0;
+    else if (strcmp(name, "counting") == 0)
+        *value = v->s->timer != 0;
+    else
+        return false;
+    return true;
+}
+
+/* view, with `user` the loaded layout (kui_layout_load(counter_layout_xml)) */
+static inline void counter_layout_view(kui_ui *ui, const void *state, void *user)
+{
+    struct counter_values v = { .s = state };
+    snprintf(v.count, sizeof v.count, "%d", (int)v.s->count);
+    struct kui_layout_binding b = {
+        .size = sizeof b, .msgs = counter_msgs,
+        .msg_count = sizeof counter_msgs / sizeof counter_msgs[0], .user = &v,
+        .text = counter_text, .number = counter_number,
+    };
+    kui_layout_view(ui, (const kui_layout *)user, &b);
+}
+
 /* ------------------------------------------------------------- to-do -- */
 
 #define TODO_ITEMS 64
@@ -269,11 +333,11 @@ static inline kui_id example_id(const char *const *keys, int n)
                                    sizeof (const char *const[]){ __VA_ARGS__ } / sizeof(char *))
 
 /* Each returns 0, or the number of the first check that failed. */
-static inline int counter_selftest(void)
+static inline int counter_selftest_with(kui_view_fn view, void *user)
 {
     struct counter s = { 0 };
     struct kui_app_def def = { .size = sizeof def, .title = "Counter", .state = &s,
-                               .state_size = sizeof s, .view = counter_view,
+                               .state_size = sizeof s, .view = view, .user = user,
                                .update = counter_update };
     kui_app *app = NULL;
     if (kui_app_create(&def, &app) != 0)
@@ -302,6 +366,31 @@ static inline int counter_selftest(void)
             fail = 5;
     }
     kui_app_destroy(app);
+    return fail;
+}
+
+/* Both ways of writing the window: in C, and as the layout file (its
+ * checks are numbered from 10). */
+static inline int counter_selftest(void)
+{
+    int fail = counter_selftest_with(counter_view, NULL);
+    if (fail != 0)
+        return fail;
+    kui_layout *layout = NULL;
+    if (kui_layout_load(counter_layout_xml, sizeof counter_layout_xml - 1, &layout, NULL) != 0)
+        return 10;
+    char *saved = NULL;
+    size_t length = 0;
+    if (kui_layout_save(layout, &saved, &length) != 0 ||
+        length != sizeof counter_layout_xml - 1 || memcmp(saved, counter_layout_xml, length) != 0)
+        fail = 11;                      /* the file is already in canonical form */
+    free(saved);
+    if (fail == 0) {
+        fail = counter_selftest_with(counter_layout_view, layout);
+        if (fail != 0)
+            fail += 10;
+    }
+    kui_layout_free(layout);
     return fail;
 }
 

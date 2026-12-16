@@ -152,6 +152,11 @@ static const char *role(uint8_t kind)
     }
 }
 
+const char *kui__role(uint8_t kind, uint8_t variant)
+{
+    return kind == KUI_LAYER ? layer_role(variant) : role(kind);
+}
+
 /* A list item: "," before all but the first. */
 static void item(struct out *o, bool *first, const char *field, const char *word)
 {

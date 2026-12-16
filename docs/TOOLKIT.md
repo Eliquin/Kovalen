@@ -504,6 +504,57 @@ The IDE itself is a later project (ROADMAP). The toolkit's part is the
 catalogue, the layout files, the headless preview and the inspector:
 steps TK3b and TK8.
 
+**As built (TK3b).** The catalogue is `user/kui/catalog.c`
+(`kui_catalog`, `kui_catalog_props`): every kind and every convenience
+built from them (card, group, expander, tool bar ...), each with its
+properties (type, range, default, bindable or not), variants, message,
+states and meaning-tree role. `docs/KUI_CATALOG.md` is generated from it
+(`make kui-catalog-doc`) and the host tests fail when the two differ, or
+when the catalogue disagrees with the code (a kind's traits, its role,
+the number of each enum's words). The C header stays written by hand;
+the tests hold it to the catalogue. The Lua and C# bindings (TK6, TK10)
+will be generated from it.
+
+Layout files are XML, as the owner chose (XAML's way; the other options
+were a block format and an indented one):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<kui-layout version="1">
+  <column key="counter" width="*" height="*" pad="24" gap="16" align-x="center" align-y="center">
+    <text key="count" font="display">{count}</text>
+    <row key="buttons" gap="8">
+      <button key="add" variant="primary" msg="add">Add one</button>
+      <button key="reset" disabled="{nothing}" msg="reset">Reset</button>
+    </row>
+  </column>
+</kui-layout>
+```
+
+Attributes are the catalogue's properties. Sizes follow WPF: `auto`,
+`*`, `2*`, points, or a size token. Colours are `#AARRGGBB` or tokens.
+`{name}` binds a value to the program's state each frame. Messages are
+names the program maps to its numbers. Anything that needs the
+program's data (a list's rows, a picture, a painter) goes in a
+`<slot key="...">` that the program fills with code. A file also holds
+style classes (`<class>` with `<set when="hot" background="..."/>`) and
+templates in text form: `<template>` holds a tree of parts with their
+setters, the same parts as `struct kui_part`. Every built-in template
+can be saved this way (`kui_template_save`), so a designer starts from
+the real one. The host tests check that each built-in template survives
+being saved and loaded, field for field.
+
+`kui_layout_load` checks the whole file before any of it is used. It
+reads only a strict part of XML: UTF-8, no DTD, no entities but the five
+and `&#N;`, no CDATA, no namespaces. Every refusal gives the line and
+the reason. `kui_layout_save` writes the one canonical form, and saving
+a loaded file gives the same bytes back. `kui_layout_install` gives a
+ui the file's classes and templates. `kui_layout_view` describes the
+view into a frame, as a C view would. The counter's file draws exactly
+the pixels of its C view (checked at 100% and 150%), and `kuicounter
+--layout` runs it in a window. A parser of our own instead of expat:
+xml.c says why.
+
 ## 7. The C interface: rules that keep it stable and bindable
 
 These rules exist so the interface can stay compatible for years and

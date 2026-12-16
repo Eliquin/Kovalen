@@ -260,4 +260,37 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i);
 struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i);
 void kui__paint_area(struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect area);
 
+/* style.c: whether a setter is in range (kui_class_add's check), and the
+ * first problem with a template, or NULL (kui_template_add's check). */
+bool kui__setter_valid(const struct kui_setter *s);
+const char *kui__template_check(const struct kui_template *t);
+
+/* meaning.c: an element's role in the meaning tree. */
+const char *kui__role(uint8_t kind, uint8_t variant);
+
+/* catalog.c: the properties' numbers, in the catalogue's order (which is
+ * the order a saved layout file writes them in). */
+enum {
+    KUI__P_KEY, KUI__P_TEXT, KUI__P_TITLE, KUI__P_HINT, KUI__P_VARIANT, KUI__P_DISABLED,
+    KUI__P_CHECKED, KUI__P_OPEN, KUI__P_VALUE, KUI__P_MIN, KUI__P_MAX, KUI__P_STEP,
+    KUI__P_WARN_AT, KUI__P_DANGER_AT, KUI__P_MSG, KUI__P_PLACEHOLDER, KUI__P_MAX_LENGTH,
+    KUI__P_DETAIL, KUI__P_MARK, KUI__P_STATUS, KUI__P_NAME, KUI__P_CLASSES, KUI__P_TEMPLATE,
+    KUI__P_WIDTH, KUI__P_HEIGHT, KUI__P_MIN_WIDTH, KUI__P_MAX_WIDTH, KUI__P_MIN_HEIGHT,
+    KUI__P_MAX_HEIGHT, KUI__P_PAD, KUI__P_GAP, KUI__P_ALIGN_X, KUI__P_ALIGN_Y, KUI__P_COLUMNS,
+    KUI__P_BACKGROUND, KUI__P_BORDER, KUI__P_COLOR, KUI__P_RADIUS, KUI__P_FONT,
+    KUI__P_TEXT_ALIGN, KUI__P_WRAP, KUI__P_CLIP, KUI__P_FOCUSABLE, KUI__P_LEVEL,
+    KUI__P_PLACEMENT, KUI__P_ANCHOR, KUI__P_AT_X, KUI__P_AT_Y, KUI__P_COUNT,
+    KUI__P_ITEM_HEIGHT, KUI__P_ITEM_WIDTH,
+    /* a template's parts only */
+    KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
+    KUI__P_TOTAL
+};
+#define KUI__BIT(p) (1ull << (p))
+/* The colour tokens infobar's status may name, in its words' order. */
+extern const uint8_t kui__status_tokens[4];
+/* Word number `index` of a space-separated list (NULL if there are fewer),
+ * with its length; and the number of `word` in the list, or -1. */
+const char *kui__word(const char *words, uint32_t index, size_t *length);
+int32_t kui__word_index(const char *words, const char *word, size_t length);
+
 #endif

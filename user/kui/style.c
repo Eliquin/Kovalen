@@ -162,7 +162,7 @@ static bool is_color(uint8_t prop)
 
 /* True if a setter can be used: every field in range, value of the
  * property's kind. */
-static bool setter_valid(const struct kui_setter *s)
+bool kui__setter_valid(const struct kui_setter *s)
 {
     if ((s->when & ~STATE_BITS) != 0 || (s->unless & ~STATE_BITS) != 0)
         return false;
@@ -398,7 +398,7 @@ void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p)
     }
     n->setters = ui->setter_used;
     for (uint32_t k = 0; k < p->setter_count; k++) {
-        if (!setter_valid(&p->setters[k])) {
+        if (!kui__setter_valid(&p->setters[k])) {
             kui__fail(ui, -EINVAL);     /* left out; the rest still apply */
             continue;
         }
@@ -431,7 +431,7 @@ int kui_class_add(kui_ui *ui, const char *name, const struct kui_setter *setters
     if (!name_valid(name) || count > KUI_CLASS_SETTERS || (count > 0 && setters == NULL))
         return -EINVAL;
     for (uint32_t k = 0; k < count; k++)
-        if (!setter_valid(&setters[k]))
+        if (!kui__setter_valid(&setters[k]))
             return -EINVAL;
     if (find_class(ui, name, strlen(name)) >= 0)
         return -EEXIST;
@@ -508,7 +508,7 @@ static const char *template_problem(const struct kui_template *t)
         if (p->setter_count > KUI_TEMPLATE_SETTERS || (p->setter_count > 0 && p->setters == NULL))
             return "a part has too many setters";
         for (uint32_t k = 0; k < p->setter_count; k++)
-            if (!setter_valid(&p->setters[k]))
+            if (!kui__setter_valid(&p->setters[k]))
                 return "a setter is out of range";
         if (p->props.width.mode > KUI_SIZE_TOKEN || p->props.height.mode > KUI_SIZE_TOKEN ||
             (p->props.width.mode == KUI_SIZE_TOKEN && p->props.width.value >= KUI_SIZE_COUNT) ||
@@ -594,8 +594,8 @@ void kui__style_free(struct kui_ui *ui)
     free(ui->setters);
 }
 
-/* For the tests: the problem with a built-in template, or NULL. */
-const char *kui__template_check(const struct kui_template *t);
+/* The problem with a template, or NULL (internal.h: the tests and the
+ * layout files' templates). */
 const char *kui__template_check(const struct kui_template *t)
 {
     return template_problem(t);
