@@ -21,6 +21,11 @@
 #               crash:<text>     a kernel crash report with <text> in it
 #       also    (optional) more lines the log must hold, separated by " && "
 #   prepare NAME STICK-FOLDER    changes the copy for case NAME
+#   machine NAME                 (optional) prints more QEMU arguments for
+#                                case NAME, one per line: devices it needs
+#                                (a disk controller, network cards). With
+#                                a -nic among them, the machine's own
+#                                "-nic none" is left out.
 #
 # then call run_all. Options: ONLY=name,name (just those cases), JOBS=n
 # (machines at once, default CPU count, max 4), TIMEOUT=s (seconds per machine, default 150). A script
@@ -187,8 +192,14 @@ run_case() {
     fi
     rm -rf "${W:?}/$name"                       # the ISO holds it now
     local log="$W/$name.log"
+    local extra=() nic=(-nic none) a
+    if declare -F machine >/dev/null; then
+        while IFS= read -r a; do [ -n "$a" ] && extra+=("$a"); done < <(machine "$name")
+    fi
+    for a in "${extra[@]}"; do [ "$a" = -nic ] && nic=(); done
     qemu-system-x86_64 "${ACCEL[@]}" -m 1G -smp "${QEMU_SMP:-1}" -cdrom "$W/$name.iso" -boot d -display none \
-        -no-reboot -serial "file:$log" -monitor none -nic none >/dev/null 2>"$W/$name.qemu.txt" &
+        -no-reboot -serial "file:$log" -monitor none "${nic[@]}" "${extra[@]}" \
+        >/dev/null 2>"$W/$name.qemu.txt" &
     local qemu=$! verdict="" started=$SECONDS
     local kind="${expect%%:*}" text="${expect#*:}"
     while [ -z "$verdict" ]; do

@@ -1914,6 +1914,9 @@ static void read_inventory(void)
     READ(HWINFO_USB, usb, usb_error, 1);
     READ(HWINFO_SYSTEM, system, system_error, 5);
     READ(HWINFO_CPU, cpu, cpu_error, 1);
+    /* An older kernel has no such op (-EINVAL): the error says so. */
+    READ(HWINFO_BOOT_STAGES, boot_stages, boot_stages_error, 1);
+    boot_stages_fix(&inv->boot_stages);
 #undef READ
     /* Every string the kernel gave must end inside its field; counts
      * must stay inside their arrays. */

@@ -16,6 +16,14 @@
 #   stall-network        contained (its work in a worker): the boot stops
 #                        waiting at the deadline, the stage is recorded as
 #                        "did not finish", the boot goes on, login screen
+#   stall-ahci           one contained WORKER stalled (bootstage.stall=ahci,
+#                        an AHCI controller and an NVMe disk attached): the
+#                        boot stops waiting for it at its deadline, the NVMe
+#                        disk starts beside it all the same, and the worker
+#                        is recorded as finished late when it ends
+#   stall-net0           the same for network adapters: two e1000 cards, the
+#                        first one's worker stalled; the second registers
+#                        as eth0 during the stage, the first as eth1 late
 #   stall-devices        not contained: the watchdog reports it while it
 #                        runs, the stage is logged as late, login screen
 #   hang-security        stalled past deadline + grace with
@@ -44,6 +52,8 @@ CASES=(
 "fail-bootfiles   |dev    |rescue:boot stage 'boot files' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-memory      |dev    |crash:boot stage 'memory' failed: it was made to fail"
 "stall-network    |dev    |boot:Boot stage: network had a problem - did not finish within its deadline of 10000 ms|Boot stage: its worker stalls"
+"stall-ahci       |dev    |boot:Boot stage: storage: worker 'ahci' finished late|Boot stage: storage had a problem - did not finish within its deadline of 30000 ms (ahci) && SSD at && its worker 'ahci' did not finish within its deadline of 30000 ms"
+"stall-net0       |dev    |boot:Boot stage: network: worker 'net0|Boot stage: network had a problem - did not finish within its deadline of 10000 ms (net0 && eth0, MAC 52:54:00:12:34:57 && eth1, MAC 52:54:00:12:34:56"
 "stall-devices    |dev    |boot:Watchdog: boot stage 'devices' late|over its deadline of 10000 ms"
 "hang-security    |dev    |rescue:boot stage 'security' did not finish in|The rescue console opens; no services start"
 "hang-devices     |dev    |crash:boot stage 'devices' did not finish in"
@@ -60,12 +70,29 @@ prepare() {
     fail-bootfiles)   option "$s" bootstage.fail=bootfiles ;;
     fail-memory)      option "$s" bootstage.fail=memory ;;
     stall-network)    option "$s" bootstage.stall=network ;;
+    stall-ahci)       option "$s" bootstage.stall=ahci ;;
+    stall-net0)       option "$s" bootstage.stall=net0 ;;
     stall-devices)    option "$s" bootstage.stall=devices ;;
     hang-security)    option "$s" "bootstage.stall=security bootstage.hang=act" ;;
     hang-devices)     option "$s" "bootstage.stall=devices bootstage.hang=act" ;;
     stall-memory)     option "$s" bootstage.stall=memory ;;
     release-ignores)  option "$s" bootstage.fail=filesystems ;;
     *) echo "unknown case $name" >&2; return 1 ;;
+    esac
+}
+
+# The devices a case needs (stick-lib.sh: machine). The NVMe disk is an
+# empty image, attached read-only: only its start is looked at.
+machine() {
+    case "$1" in
+    stall-ahci)
+        [ -f "$W/nvme.img" ] || truncate -s 16M "$W/nvme.img"
+        printf '%s\n' -device ahci,id=ahci \
+            -drive "file=$W/nvme.img,if=none,id=nv,format=raw,readonly=on" \
+            -device nvme,drive=nv,serial=STAGETEST ;;
+    stall-net0)
+        printf '%s\n' -nic user,model=e1000,mac=52:54:00:12:34:56 \
+            -nic user,model=e1000,mac=52:54:00:12:34:57 ;;
     esac
 }
 

@@ -491,6 +491,8 @@ struct inventory {
     struct hwinfo_usb    usb;
     struct hwinfo_system system;
     struct hwinfo_cpu    cpu;
+    char     boot_stages_error[96];
+    struct hwinfo_boot_stages boot_stages;  /* HWINFO_BOOT_STAGES (zero: none) */
     uint32_t nvme_count;
     struct hwinfo_nvme   nvme[NVME_MAX];
     uint32_t disk_count;
@@ -622,6 +624,14 @@ void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size);
 void boot_time_text(const struct hwinfo_system *sy, char *out, size_t size);
 void desktop_time_text(const struct hwinfo_system *sy, char *out, size_t size);
 void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size);
+/* The kernel's boot stages and their workers (HWINFO_BOOT_STAGES), one per
+ * line: "storage  212 -> 253 ms  (deadline 30000)  in time", a worker
+ * under its stage. `error`: why the kernel gave none ("" if it did).
+ * boot_stages_fix: counts and strings made safe to read (any answer). */
+void boot_stages_report(const struct hwinfo_boot_stages *b, const char *error, char *out,
+                        size_t size);
+void boot_stages_fix(struct hwinfo_boot_stages *b);
+const char *boot_outcome_text(uint32_t outcome);
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
                             char *detail, size_t detail_size);
 /* The boot policy (src/boot/boot_policy.h): development or release, and

@@ -72,6 +72,10 @@
  *                                                           CPU time, wake-ups and an
  *                                                           ESTIMATE of the energy (the
  *                                                           package's, split by CPU time)
+ *   HWINFO_BOOT_STAGES  struct hwinfo_boot_stages  0        the kernel's boot stages and
+ *                                                           their contained workers: each
+ *                                                           one's start, end, deadline and
+ *                                                           outcome (see "boot stages" below)
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -174,7 +178,8 @@
 #define HWINFO_DEVICE_POWER 15u     /* ... each PCI function's power state   */
 #define HWINFO_WAKEUPS      16u     /* ... what wakes the processors         */
 #define HWINFO_APP_ENERGY   17u     /* ... estimated energy per program      */
-#define HWINFO_OP_COUNT     18u
+#define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
+#define HWINFO_OP_COUNT     19u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -1667,5 +1672,93 @@ struct hwinfo_app_energy {
 _Static_assert(sizeof(struct hwinfo_app_energy) ==
                144 + 120 * HWINFO_APPS_MAX + 64 * HWINFO_GROUPS_MAX,
                "struct hwinfo_app_energy is ABI");
+
+/* ---------------------------------------------------------- boot stages -- */
+
+/*
+ * HWINFO_BOOT_STAGES: how this boot's kernel part went, stage by stage
+ * (src/boot/boot_stage.h): for every stage and every CONTAINED WORKER
+ * (the threads that start the disk controllers and the network adapters
+ * side by side) its start and end, its deadline and its outcome. Times
+ * are milliseconds since the kernel's first instruction - the same clock
+ * as the "Boot stage:" log lines - and 0 when not known (`timed` is 0: the
+ * counter's rate was never learnt; or the stage has not started/ended).
+ *
+ * A stage's outcome:
+ *   NOT_RUN        not reached (yet)
+ *   RUNNING        started, not ended (read during the boot)
+ *   IN_TIME        ended within its deadline
+ *   OVERRAN        ended, but after its deadline (the watchdog said so)
+ *   ABANDONED      contained: a worker was still running at its deadline,
+ *                  the boot went on without it, and it has not finished
+ *   FINISHED_LATE  contained: every worker the boot left running finished
+ *                  after all (what they started is there, late)
+ *   RECOVERY       hung past deadline and grace: the hang answer acted
+ *                  (the rescue console, or a stop with a report)
+ * A worker's: RUNNING, IN_TIME, ABANDONED or FINISHED_LATE, as above.
+ * HWINFO_BOOT_STAGE_FAILED adds that the stage reported a problem
+ * (`problem` says which; only root reads it, else HWINFO_FLAG_MASKED).
+ *
+ * Anyone may ask: the stages' names and times say no more than the
+ * boot's steps in HWINFO_SYSTEM. Version 1; grows only at the end.
+ */
+#define HWINFO_BOOT_STAGES_MAX        16
+#define HWINFO_BOOT_WORKERS_MAX       16
+#define HWINFO_BOOT_NAME              16
+#define HWINFO_BOOT_PROBLEM           96
+
+#define HWINFO_BOOT_OUTCOME_NOT_RUN       0u
+#define HWINFO_BOOT_OUTCOME_RUNNING       1u
+#define HWINFO_BOOT_OUTCOME_IN_TIME       2u
+#define HWINFO_BOOT_OUTCOME_OVERRAN       3u
+#define HWINFO_BOOT_OUTCOME_ABANDONED     4u
+#define HWINFO_BOOT_OUTCOME_FINISHED_LATE 5u
+#define HWINFO_BOOT_OUTCOME_RECOVERY      6u
+#define HWINFO_BOOT_OUTCOMES              7u
+
+/* hwinfo_boot_stage.class: what a failure of the stage means. */
+#define HWINFO_BOOT_CLASS_FATAL           1u    /* a stop with a report     */
+#define HWINFO_BOOT_CLASS_RECOVERABLE     2u    /* the rescue console       */
+#define HWINFO_BOOT_CLASS_OPTIONAL        3u    /* logged, the boot goes on */
+
+/* hwinfo_boot_stage.flags */
+#define HWINFO_BOOT_STAGE_FAILED          (1u << 0)   /* it reported a problem   */
+#define HWINFO_BOOT_STAGE_CONTAINED       (1u << 1)   /* its work runs in workers */
+#define HWINFO_BOOT_STAGE_WATCHDOG        (1u << 2)   /* reported late while running */
+
+struct hwinfo_boot_stage {
+    char     name[HWINFO_BOOT_NAME];        /* "storage", "file systems"      */
+    uint64_t start_ms, end_ms;              /* since the kernel started; 0    */
+    uint32_t deadline_ms;
+    uint32_t outcome;                       /* HWINFO_BOOT_OUTCOME_*          */
+    uint32_t class;                         /* HWINFO_BOOT_CLASS_*            */
+    uint32_t flags;                         /* HWINFO_BOOT_STAGE_*            */
+    char     problem[HWINFO_BOOT_PROBLEM];  /* "" none (or masked)            */
+};
+_Static_assert(sizeof(struct hwinfo_boot_stage) == 144, "struct hwinfo_boot_stage is ABI");
+
+struct hwinfo_boot_worker {
+    char     name[HWINFO_BOOT_NAME];        /* "nvme", "net0 00:03.0"         */
+    uint32_t stage;                         /* its index in stages[]          */
+    uint32_t outcome;                       /* HWINFO_BOOT_OUTCOME_*          */
+    uint32_t deadline_ms;                   /* from its start                 */
+    uint32_t reserved;                      /* 0                              */
+    uint64_t start_ms, end_ms;              /* end: its work returned; 0 not  */
+};
+_Static_assert(sizeof(struct hwinfo_boot_worker) == 48, "struct hwinfo_boot_worker is ABI");
+
+struct hwinfo_boot_stages {
+    struct hwinfo_header h;
+    uint32_t stage_count;                   /* entries in stages[]            */
+    uint32_t worker_count;                  /* entries in workers[]           */
+    uint64_t total_ms;                      /* to the end of the last stage   */
+    uint32_t timed;                         /* 1: the times above are known   */
+    uint32_t reserved;                      /* 0                              */
+    struct hwinfo_boot_stage  stages[HWINFO_BOOT_STAGES_MAX];
+    struct hwinfo_boot_worker workers[HWINFO_BOOT_WORKERS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_boot_stages) ==
+               40 + 144 * HWINFO_BOOT_STAGES_MAX + 48 * HWINFO_BOOT_WORKERS_MAX,
+               "struct hwinfo_boot_stages is ABI");
 
 #endif

@@ -527,6 +527,9 @@ static void part_boot(struct writer *w, const struct snapshot *snap,
         char steps[512];
         boot_steps_report(sy, steps, sizeof steps);
         put(w, "Boot steps (ms since the kernel started):\n%s", steps);
+        char stages[4096];              /* every stage and worker: a few KiB */
+        boot_stages_report(&inv->boot_stages, inv->boot_stages_error, stages, sizeof stages);
+        put(w, "Boot stages (ms since the kernel started):\n%s", stages);
         put(w, "Clock:        %s; TSC %lu Hz (%s)\n", sy->clock, sy->tsc_hz, sy->tsc_source);
         put(w, "IOMMU:        %s, %u units, %lu faults\n", sy->iommu_active ? "on" : "off",
             sy->iommu_units, sy->iommu_faults);
