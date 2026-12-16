@@ -2442,6 +2442,29 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   version policy (APPS-SDK.md section 1: lock, N-1 kept until
   KOVALEN_NOTE_ABI_MIN), hwinfo's size/version rule, the reserved-field
   rule itself.
+- [ ] G3c `src/boot` follow-up (owner, 16 December 2026; after G4b): a
+  fresh outside review of Development (before G3b), checked against
+  today's code ("don't rewrite"). 1. True: boot_info_collect_efi_runtime
+  checks the EFI map's size (at most 4096 entries of at most 4 KiB) but
+  not where it is: physical_map is not checked against the processor's
+  physical address limit, nor physical_map + map_size for wrapping,
+  before the direct-map read or vmm_map_physical. A pure helper checks
+  address and length first (tests near UINT64_MAX, above the limit,
+  across it). 2. Mostly done by G3b: boot_stage_run_workers' records say
+  the argument must outlive the call (static), and a hung worker that
+  finishes late is tested. Add: an assertion that refuses an argument
+  on a kernel stack. 3. True: boot_policy_takes_weakening does not
+  normalise `built` as boot_policy_choose does, and both treat an
+  unknown policy as development (fail open). Unknown becomes release in
+  both (fail closed), with a test; the `ignored` pointers documented as
+  required. 4. True: boot_screen.h needs <stddef.h> for size_t. 5.
+  bootcheck says "the boot files in memory" but not plainly that the
+  kernel's own image and the stick are not read again: one line says
+  so. 6. True: a map size that is not a whole number of descriptors is
+  read without a word: the leftover bytes counted and reported in the
+  EFI line. 7. Already so: pure tests (boot_input, boot_policy), QEMU
+  boot tests (boot-policy, boot-stages, recovery, early fault) and the
+  Legion checks are the three kinds the review asks for.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
