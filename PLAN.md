@@ -2264,7 +2264,32 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   stress (several CPUs reporting while clients grab, release, read,
   poll), owner switching while state is read, the scancode fuzzer for
   broken sequences, queue and tty pressure; bench `input` first.
-- [ ] G8c `src/shell`, `src/lib`, `src/test`
+- [ ] G8c `src/lib` (owner, 16 December 2026; `src/shell` and `src/test`
+  are G8d). An outside review from before G1, checked against today's
+  code: the random generator is already done (G4: ChaCha20 DRBG, READY,
+  RDSEED, random_bytes_secure; G7 moved TCP and DNS onto it), the DNS
+  expiry can't overflow (64-bit); the rest holds. Agreed plan:
+  1. AES-256's software path made constant-time: the bitsliced S-box
+     aes.c already has for AES-128, no lookup tables (and with them the
+     table-building race); AES-NI stays the fast path.
+  2. Atomics where volatile or mixed access is used: klog's
+     stream_written, kprintf's pending pointer / scroll / parked flags.
+  3. memmove compares addresses as integers; utf16_to_utf8 with a zero
+     size writes nothing; DNS TTLs capped (RFC 2181: over 2^31 is 0;
+     at most a day cached); aes_key_wrap and XTS refuse bad sizes
+     loudly; time_from_unix clamps the year; the kernel's symbols sorted
+     once at boot for crash reports.
+  4. A short independent review of the rest of src/lib first.
+  5. Tests: host tests with ASan/UBSan for string, unicode, format, time
+     and dns; the kernel's and the programs' memcpy/memmove compared;
+     an SMP stress of the log; a `lib` bench suite (copies small, medium,
+     large, aligned and not; formatting; the log) before and after.
+  AI (docs/AI.md 3.1): tamper-evident records - each security and agent
+  action record carries a running SHA-256 chain, checked by `security
+  verify`; the kernel log machine-readable (time, level, source as
+  fields); every error code with a short plain explanation an agent can
+  pass on.
+- [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
