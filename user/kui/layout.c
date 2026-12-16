@@ -62,6 +62,20 @@ static uint32_t grid_columns(const struct kui_node *n)
     return n->p.columns > 1 ? n->p.columns : 1;
 }
 
+#define KUI_LIST_LIMIT (1 << 30)        /* a list's content and scroll, pixels */
+
+static int64_t clamp_list(int64_t v)
+{
+    return v < 0 ? 0 : v > KUI_LIST_LIMIT ? KUI_LIST_LIMIT : v;
+}
+
+/* Rows of items a list has (tiles: as many across as fit). */
+static uint32_t list_rows(const struct kui_node *n)
+{
+    uint32_t cols = n->list_cols > 0 ? n->list_cols : 1;
+    return n->p.count / cols + (n->p.count % cols != 0);
+}
+
 /* A fixed length: points, or the theme's size token (take_props and the
  * template check keep the token in range). */
 static int32_t fixed(const struct kui_ui *ui, struct kui_length len)
@@ -104,6 +118,8 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_MARK:
         break;
     case KUI_ROW:
+    case KUI_ITEM:
+    case KUI_CELL:
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
             w += ui->nodes[c].nat_w;
         w += gaps(ui, n, n->children);
@@ -156,6 +172,9 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
             h += ui->nodes[c].nat_h;
         h += gaps(ui, n, n->children);
+        break;
+    case KUI_LIST:                      /* all its items, described or not */
+        h = (int64_t)list_rows(n) * kui__item_h(ui, n);
         break;
     case KUI_GRID: {
         uint32_t columns = grid_columns(n), at = 0, rows = 0;
@@ -307,13 +326,21 @@ static void hand_down_widths(struct kui_ui *ui)
 {
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
-        if (n->first == KUI_NONE)
+        if (n->first == KUI_NONE && n->kind != KUI_LIST)   /* a list: its columns */
             continue;
         int32_t inner = clamp_px((int64_t)n->r.w - pad_x(ui, n));
-        if (n->kind == KUI_ROW) {
+        if (kui__as_row(n->kind)) {
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = ui->nodes[c].nat_w;
             share(ui, n, (int64_t)inner - gaps(ui, n, n->children), true);
+        } else if (n->kind == KUI_LIST) {
+            /* rows as wide as the list; tiles their own width, as many
+             * across as fit (kui_list_open asks for that many) */
+            int32_t w = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner;
+            n->list_cols = n->p.variant == KUI_LIST_TILES && w > 0 && inner / w > 1
+                         ? (uint32_t)(inner / w) : 1;
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.w = w;
         } else {
             int32_t room = n->kind == KUI_GRID ? grid_cell(ui, n, inner) : inner;
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
@@ -332,7 +359,7 @@ static void hand_down_heights(struct kui_ui *ui)
 {
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
-        if (n->first == KUI_NONE) {
+        if (n->first == KUI_NONE && n->kind != KUI_LIST) {    /* a list: its content */
             n->content_h = 0;
             continue;
         }
@@ -342,6 +369,14 @@ static void hand_down_heights(struct kui_ui *ui)
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.h = ui->nodes[c].nat_h;
             share(ui, n, (int64_t)inner - gaps(ui, n, n->children), false);
+            break;
+        case KUI_LIST:
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.h = kui__item_h(ui, n);
+            /* millions of rows: past KUI_PX_LIMIT, up to 2^30 pixels (only
+             * the items in sight are ever placed, near the viewport) */
+            n->content_h = (int32_t)clamp_list((int64_t)list_rows(n) * kui__item_h(ui, n) +
+                                              pad_y(ui, n));
             break;
         case KUI_SCROLL: {
             /* the content is as tall as it is: GROW means nothing here */
@@ -401,7 +436,7 @@ void kui__place(struct kui_ui *ui)
     root->vis = gfx_rect_intersect(root->r, root->clip);
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
-        if (n->first == KUI_NONE)
+        if (n->first == KUI_NONE && n->kind != KUI_LIST)   /* a list: its scroll */
             continue;
         int32_t x0 = offset((int64_t)n->r.x + kui__px(ui, n->p.pad.left));
         int32_t y0 = offset((int64_t)n->r.y + kui__px(ui, n->p.pad.top));
@@ -409,38 +444,56 @@ void kui__place(struct kui_ui *ui)
         int32_t inner_h = clamp_px((int64_t)n->r.h - pad_y(ui, n));
         int32_t gap = kui__px(ui, n->p.gap);
         struct gfx_rect clip = n->clip;
-        if (n->kind == KUI_SCROLL || (n->p.flags & KUI_CLIP))
+        int64_t list_y0 = y0;
+        if (kui__scrolls(n->kind) || (n->p.flags & KUI_CLIP))
             clip = gfx_rect_intersect(clip, n->r);
 
-        if (n->kind == KUI_SCROLL) {
+        if (kui__scrolls(n->kind)) {
             struct kui_record *r = kui__record(ui, n);
+            r->view_w = inner_w;        /* for the next frame's kui_list_open */
+            r->view_h = inner_h;
             int64_t most = (int64_t)n->content_h - n->r.h;
-            r->scroll_max = most > 0 ? clamp_px(most) : 0;
+            r->scroll_max = most <= 0 ? 0 : n->kind == KUI_LIST ? (int32_t)clamp_list(most)
+                                                                : clamp_px(most);
             if (r->scroll_y > r->scroll_max)
                 r->scroll_y = r->scroll_max;
             if (r->scroll_y < 0)
                 r->scroll_y = 0;
+            list_y0 = (int64_t)y0 - r->scroll_y;    /* unclamped: items far down */
             y0 = offset((int64_t)y0 - r->scroll_y);
         }
 
         int64_t used = gaps(ui, n, n->children);
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
-            used += n->kind == KUI_ROW ? ui->nodes[c].r.w : ui->nodes[c].r.h;
+            used += kui__as_row(n->kind) ? ui->nodes[c].r.w : ui->nodes[c].r.h;
         int32_t used_px = clamp_px(used);
         int64_t at;
-        if (n->kind == KUI_ROW)
+        if (kui__as_row(n->kind))
             at = aligned(x0, inner_w, used_px, n->p.align_x);
         else if (n->kind == KUI_COLUMN)
             at = aligned(y0, inner_h, used_px, n->p.align_y);
         else
             at = y0;
 
-        uint32_t columns = grid_columns(n), column = 0;
+        uint32_t columns = grid_columns(n), column = 0, seq = 0;
         int32_t cell = grid_cell(ui, n, inner_w), row_h = 0;
-        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next, seq++) {
             struct kui_node *k = &ui->nodes[c];
             switch (n->kind) {
+            case KUI_LIST: {
+                /* the seq-th item described is item list_first + seq: at its
+                 * row (and column) of the whole list, not after the others */
+                uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
+                uint64_t index = (uint64_t)n->list_first + seq;
+                int64_t ih = kui__item_h(ui, n);
+                int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
+                k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
+                k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
+                break;
+            }
             case KUI_ROW:
+            case KUI_ITEM:
+            case KUI_CELL:
                 k->r.x = offset(at);
                 k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
                 at += (int64_t)k->r.w + gap;

@@ -57,8 +57,9 @@ static uint32_t picture_pixels[5 * 3] = {
 static struct gfx_surface picture;
 
 /* A clipboard: what was last put, and a long line with a newline in it. */
-static char clip_text[600] = "pasted\ntext that is longer than most fields allow......";
-static size_t clip_size = 56;
+static const char clip_start[] = "pasted\ntext that is longer than most fields allow......";
+static char clip_text[600];
+static size_t clip_size;
 
 static long clip_get(void *user, char *buffer, size_t size)
 {
@@ -179,6 +180,9 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     struct reader r = { data, size, 0 };
+    /* the clipboard starts the same for every input, so each replays alike */
+    memcpy(clip_text, clip_start, sizeof clip_start - 1);
+    clip_size = sizeof clip_start - 1;
     struct kui_config config = { .size = sizeof config, .max_elements = 512,
                                  .text_bytes = 4096 };
     kui_ui *ui = NULL;
@@ -205,9 +209,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         switch (op % 10) {
         case 0: {
             static const enum kui_kind kinds[] = { KUI_ROW, KUI_COLUMN, KUI_STACK, KUI_GRID,
-                                                   KUI_SCROLL, KUI_TEXT };
+                                                   KUI_SCROLL, KUI_TEXT, KUI_ITEM, KUI_CELL,
+                                                   KUI_LIST };
             struct kui_props p = props(&r);
-            kui_open(ui, kinds[byte(&r) % 6], &p);
+            enum kui_kind kind = kinds[byte(&r) % 9];
+            if (kind == KUI_LIST) {
+                /* a list: any count (to billions), any item size; then some
+                 * of the items it asks for, and some it doesn't */
+                uint8_t c = byte(&r);
+                p.count = c < 200 ? c : (uint32_t)c << (byte(&r) % 24);
+                p.item_height = byte(&r) % 40;
+                p.item_width = byte(&r) % 140;
+                p.variant = byte(&r) % 4;
+                p.level = byte(&r);
+                struct kui_range in = kui_list_open(ui, &p);
+                if (in.count > 0 && (in.first > p.count || in.count > p.count - in.first))
+                    abort();                /* a range past the list */
+                uint32_t want = in.count < 8 ? in.count : 8;
+                for (uint32_t k = 0; k < want; k++) {
+                    struct kui_props item = { .size = sizeof item,
+                                              .key = kui_key_n("item", in.first + k),
+                                              .value = (int32_t)(in.first + k),
+                                              .checked = (byte(&r) & 1) != 0,
+                                              .level = byte(&r) % 4 };
+                    kui_open(ui, KUI_ITEM, &item);
+                    kui_text_n(ui, NULL, "row", 3);
+                    kui_close(ui);
+                }
+                break;                      /* closed by a later op (or not) */
+            }
+            kui_open(ui, kind, &p);
             break;
         }
         case 1:
@@ -253,7 +284,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 18) {
+            switch (byte(&r) % 19) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -271,6 +302,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             case 14: kui_control_n(ui, KUI_PASSWORD, &p, "secret", 6); break;
             case 15: kui_control_n(ui, KUI_TEXTAREA, &p, "one\ntwo\n\nfour", 13); break;
             case 16: kui_control_n(ui, KUI_SPINBOX, &p, NULL, 0); break;
+            case 17: kui_control_n(ui, (what & 1) ? KUI_HEADER : KUI_DISCLOSURE, &p, "Name", 4);
+                     break;
             default:
                 kui_infobar(ui, p.key, (enum kui_color_token)(what % 80), "Note", p.msg);
                 break;
@@ -291,17 +324,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 6:
         case 7: {                       /* an event */
+            /* the typed bytes are the next ones of the input; the pointer is
+             * taken before the fields below are read (an initializer's order
+             * is not fixed in C) */
             size_t typed = byte(&r) % 8;
             if (typed > r.size - r.at)
                 typed = r.size - r.at;
+            const char *typed_at = (const char *)r.data + r.at;
+            r.at += typed;
             struct kui_event ev = {
                 .size = sizeof ev, .kind = byte(&r) % 10,
-                .text = (const char *)r.data + r.at, .text_len = (uint32_t)typed,
+                .text = typed_at, .text_len = (uint32_t)typed,
                 .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
                 .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
                 .key = byte(&r) % 14, .modifiers = byte(&r) % 8,
             };
-            r.at += typed;
             if (ev.key == 13)
                 ev.key = 'a' + byte(&r) % 26;     /* Ctrl+letters too */
             kui_event(ui, &ev);
@@ -319,8 +356,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             size_t typed = byte(&r) % 16;
             if (typed > r.size - r.at)
                 typed = r.size - r.at;
-            kui_act_text(ui, id, (const char *)r.data + r.at, typed, byte(&r) % 4, 1);
+            const char *typed_at = (const char *)r.data + r.at;
             r.at += typed;
+            uint8_t source = byte(&r);          /* read after: argument order */
+            kui_act_text(ui, id, typed_at, typed, source % 4, 1);
             struct kui_msg m;
             while (kui_message(ui, &m))
                 ;

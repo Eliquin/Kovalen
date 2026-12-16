@@ -143,6 +143,18 @@ enum kui_kind {
                            or leaving it), the arrows, or its chevrons       */
     KUI_EDITOR,         /* a template part: draws its control's text, the
                            selection and the caret                          */
+    /* TK2d: lists. A list holds .count items but its program describes only
+       those in sight: kui_list() says which (struct kui_range) */
+    KUI_LIST,           /* scrolls; one Tab stop; .value: the chosen index
+                           (-1 none); keys send .msg with the new index      */
+    KUI_ITEM,           /* a row (or tile) of a list: a row of the program's
+                           elements; .value its index; .checked chosen      */
+    KUI_HEADER,         /* a column header: .checked sorted by it,
+                           .variant 1 descending; pressing sends .msg       */
+    KUI_CELL,           /* a data grid's cell (a row of elements): lines
+                           between cells; .checked the current one          */
+    KUI_DISCLOSURE,     /* a tree's fold chevron: .checked open; pressing
+                           sends .msg with value !checked                   */
     KUI_KIND_COUNT
 };
 
@@ -184,6 +196,11 @@ enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
 /* A control's built-in variant (.variant): which built-in template it
  * gets. Buttons: */
+enum kui_list_style {                   /* KUI_LIST's .variant                 */
+    KUI_LIST_ROWS = 0,                  /* rows (a list, a table, a tree)     */
+    KUI_LIST_GRID,                      /* rows of cells with lines between   */
+    KUI_LIST_TILES,                     /* tiles, as many across as fit       */
+};
 enum kui_field_style {                  /* KUI_FIELD's .variant                */
     KUI_FIELD_PLAIN = 0,
     KUI_FIELD_SEARCH,                   /* a magnifier at the left; Esc clears */
@@ -241,6 +258,7 @@ enum kui_mark {
 #define KUI_ST_OVER      (1u << 7)      /* a part with an action (KUI_PART_UP
                                            ...): the pointer is over IT       */
 #define KUI_ST_EMPTY     (1u << 8)      /* a text control with no text        */
+#define KUI_ST_AWAY      (1u << 9)      /* the window doesn't have the keyboard */
 
 /* What a setter sets. Only how things look, never where they are: a state
  * change redraws, it never moves anything. */
@@ -340,6 +358,12 @@ struct kui_props {
     const char       *placeholder;      /* shown grey while a text is empty   */
     uint32_t          max_length;       /* bytes; 0: 4096 (a text area:
                                            65536); at most KUI_TEXT_MAX      */
+    /* TK2d */
+    uint32_t          count;            /* KUI_LIST: its items                */
+    uint16_t          item_height;      /* KUI_LIST: points; 0 the row-height
+                                           token (tiles: 100)                 */
+    uint16_t          item_width;       /* KUI_LIST tiles: points (0: 104)    */
+    uint8_t           level;            /* KUI_ITEM in a tree: 18-point indents */
 };
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
 
@@ -497,6 +521,29 @@ int  kui_end(kui_ui *ui);
 #define kui_textarea(ui, text, ...) \
     kui_control_n((ui), KUI_TEXTAREA, KUI_P(__VA_ARGS__), (text), kui__len(text))
 #define kui_spinbox(ui, ...)  kui_control_n((ui), KUI_SPINBOX, KUI_P(__VA_ARGS__), NULL, 0)
+
+/* Which items of a list to describe: [first, first + count). */
+struct kui_range {
+    uint32_t first, count;
+};
+/* Open a list (close it with kui_close): the items in sight, worked out
+ * from where it was scrolled and how big it was in the last frame. The
+ * program describes exactly those, each a kui_item with .value its index
+ * (and a key: KUI_KEY_N("item", index)). Items are a fixed height. */
+struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p);
+/*     struct kui_range in;
+ *     kui_list(ui, in, .count = n, .value = chosen, .msg = MSG_PICK)
+ *         for (uint32_t i = in.first; i < in.first + in.count; i++)
+ *             kui_item(ui, .value = i, KUI_KEY_N("item", i), .checked = i == chosen)
+ *                 kui_text(ui, names[i]);                                 */
+#define kui_list(ui, range, ...)                                               \
+    for (int KUI__CAT(kui_once_, __LINE__) = ((range) = kui_list_open((ui), KUI_P(__VA_ARGS__)), 0); \
+         !KUI__CAT(kui_once_, __LINE__); KUI__CAT(kui_once_, __LINE__) = 1, kui_close(ui))
+#define kui_item(ui, ...)     KUI__BLOCK(ui, KUI_ITEM, __VA_ARGS__)
+#define kui_cell(ui, ...)     KUI__BLOCK(ui, KUI_CELL, __VA_ARGS__)
+#define kui_header(ui, label, ...) \
+    kui_control_n((ui), KUI_HEADER, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_disclosure(ui, ...) kui_control_n((ui), KUI_DISCLOSURE, KUI_P(__VA_ARGS__), NULL, 0)
 /* A segmented control: a row holding kui_segment()s, on the decided track
  * (DEFAULT_LOOK batch 5). Don't give it .background, .border, .radius or
  * .pad: they are the track's. */
@@ -585,11 +632,19 @@ struct kui_event {
 #define KUI_HANDLED  (1u << 0)          /* the toolkit used the event         */
 #define KUI_REDRAW   (1u << 1)          /* call kui_paint: damage was added   */
 #define KUI_MESSAGE  (1u << 2)          /* messages are waiting (kui_message) */
+#define KUI_REBUILD  (1u << 3)          /* a list scrolled: describe the frame
+                                           again (other items are in sight)   */
 
 /* Give the toolkit one input event (about the last frame ended). Returns
  * the KUI_HANDLED... bits; an unused event (a key no element took) is the
  * program's to handle. */
 uint32_t kui_event(kui_ui *ui, const struct kui_event *e);
+
+/* What a message is (kui_msg.what). */
+#define KUI_WHAT_PRESS     0            /* pressed, toggled, set, edited, chosen */
+#define KUI_WHAT_ACTIVATE  1            /* a list's item: Enter on it         */
+#define KUI_WHAT_EXPAND    2            /* a tree's item: Right (open it)     */
+#define KUI_WHAT_COLLAPSE  3            /* ... Left (close it)                */
 
 /* What a text control's message says (kui_msg.value). */
 #define KUI_EDIT_CHANGED  0             /* .text is the new text              */
@@ -625,6 +680,7 @@ struct kui_msg {
     int64_t  value;                     /* check box, switch: the new state
                                            (1 on, 0 off); radio: 1; a text:
                                            KUI_EDIT_...; spin box: the value  */
+    uint32_t what;                      /* KUI_WHAT_...                        */
     const char *text;                   /* a text control: its text when the
                                            message is taken (not NUL-ended:
                                            text_len); valid until the next

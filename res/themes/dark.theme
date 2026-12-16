@@ -118,6 +118,9 @@ color.knob-shadow           = #00000050
 color.link                  = #3B8BE0
 color.link-hover            = #6CA9EC
 
+# --- the data grid [7]: the chosen row's faint face ---
+color.row-chosen            = #FFFFFF0C
+
 # --- corners [1, 3, 9] ---
 size.radius           = 7
 size.radius-box       = 4

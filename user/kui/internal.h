@@ -52,6 +52,8 @@ struct kui_node {
     uint16_t classes[KUI_ELEMENT_CLASSES];
     uint8_t  class_count;
     uint32_t placeholder, placeholder_len;  /* a text control's, in the frame's text */
+    uint32_t list_first;                /* KUI_LIST: the first item described  */
+    uint32_t list_cols;                 /* KUI_LIST: items across (tiles)     */
     /* layout */
     int32_t  nat_w, nat_h;              /* what the content asks for          */
     int32_t  content_h;                 /* KUI_SCROLL: its children's height  */
@@ -78,6 +80,7 @@ struct kui_record {
     struct kui_edit *edit;              /* text controls: their editing state */
     int32_t  node;                      /* in the frame that owns the table   */
     int32_t  scroll_y, scroll_max;      /* pixels                             */
+    int32_t  view_w, view_h;            /* a list's inside, last laid out     */
     struct gfx_rect shown;              /* vis when last drawn                */
     uint64_t look;                      /* paint hash when last drawn         */
     bool     fresh;                     /* new this frame: nothing to compare */
@@ -142,6 +145,7 @@ struct kui_ui {
     kui_id   hot, pressed, focus;
     kui_id   slid;                      /* the slider that last sent a value  */
     kui_id   over;                      /* the action part under the pointer  */
+    bool     rebuild;                   /* a list scrolled since kui_event began */
     kui_id   reveal;                    /* the password whose eye is held     */
     struct kui_clipboard clipboard;     /* the platform's; zeroed: none       */
     int64_t  slid_value;                /* ... and the value                  */
@@ -161,6 +165,20 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
 struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n);
 bool kui__interactive(const struct kui_node *n);
 bool kui__focusable(const struct kui_node *n);
+
+/* Kinds that scroll (their record's scroll_y), and kinds laid out as a
+ * row of their children. */
+static inline bool kui__scrolls(uint8_t kind)
+{
+    return kind == KUI_SCROLL || kind == KUI_LIST;
+}
+static inline bool kui__as_row(uint8_t kind)
+{
+    return kind == KUI_ROW || kind == KUI_ITEM || kind == KUI_CELL;
+}
+/* A list's item size in pixels (core.c and layout.c must agree). */
+int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list);
+int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list);
 
 /* style.c */
 bool kui__is_control(uint8_t kind);      /* drawn by a template            */

@@ -94,7 +94,8 @@
     X(KNOB_OFF,            "knob-off",            0xFF909090u)      \
     X(KNOB_SHADOW,         "knob-shadow",         0x50000000u)      \
     X(LINK,                "link",                0xFF3B8BE0u)      \
-    X(LINK_HOVER,          "link-hover",          0xFF6CA9ECu)
+    X(LINK_HOVER,          "link-hover",          0xFF6CA9ECu)      \
+    X(ROW_CHOSEN,          "row-chosen",          0x0CFFFFFFu)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

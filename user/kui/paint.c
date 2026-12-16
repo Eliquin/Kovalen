@@ -104,7 +104,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &r->r, sizeof r->r);
     }
     put(&k, kui__text(ui, n), n->text_len);
-    if (n->kind == KUI_SCROLL) {
+    if (kui__scrolls(n->kind)) {
         const struct kui_record *r = &ui->records.slots[n->record];
         put32(&k, (uint32_t)r->scroll_y);
         put32(&k, (uint32_t)n->content_h);
@@ -406,8 +406,23 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
         paint_node(ui, s, c, area);
     gfx_set_clip(s, clip);
-    if (n->kind == KUI_SCROLL)
+    if (kui__scrolls(n->kind)) {
+        /* inside the scroller, even one narrower than the bar (the fuzzer
+         * found a 0-wide list's thumb left behind when it went away) */
+        gfx_set_clip(s, gfx_rect_intersect(clip, n->r));
         scroll_bar(ui, s, n);
+        gfx_set_clip(s, clip);
+    }
+    if (n->kind == KUI_CELL) {
+        /* the data grid's lines between cells (right and bottom: the next
+         * cell draws its own), and the current cell outlined in the accent
+         * (DEFAULT_LOOK batch 7, B) */
+        gfx_set_clip(s, gfx_rect_intersect(area, n->clip));
+        gfx_draw_vline(s, n->r.x + n->r.w - 1, n->r.y, n->r.h, ui->theme.color[KUI_C_GRID_LINE]);
+        gfx_draw_hline(s, n->r.x, n->r.y + n->r.h - 1, n->r.w, ui->theme.color[KUI_C_GRID_LINE]);
+        if (n->p.checked)
+            gfx_draw_rect(s, n->r, kui__px(ui, 2), ui->theme.color[KUI_C_ACCENT]);
+    }
     if (ring_on(ui, i)) {
         /* round the ring part, just outside it (kui__shown says where) */
         struct kui_visual rv;

@@ -46,6 +46,10 @@
  *            look's focus ring.
  *   spin box the text box with up and down chevrons stacked at its right;
  *            the half under the pointer lights.
+ * TK2d (DEFAULT_LOOK batches 2, 7; rows and tiles are styled in style.c):
+ *   header   a column header: 28 points, Sans 11 in the third grey, 10 in;
+ *            sorted: white with a chevron; look's pill on hover and press.
+ *   disclosure a tree's chevron: right when closed, down when open.
  */
 #include "kui/internal.h"
 
@@ -565,6 +569,68 @@ static const struct kui_part spinbox_parts[] = {
     BOX_LINES,
 };
 
+/* -------------------------------------------------------------- header -- */
+
+static const struct kui_setter header_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_SIZE, KUI_S_RADIUS_ROW),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
+};
+static const struct kui_setter header_label[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_3),
+    KUI_SET_TOKEN(KUI_ST_CHECKED, KUI_PR_COLOR, KUI_C_TEXT),
+};
+static const struct kui_setter sorted_mark[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT),
+    KUI_SET(0, KUI_ST_CHECKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+#define HEADER_PARTS(name, chevron)                                                  \
+    static const struct kui_part name[] = {                                          \
+        { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,                     \
+          .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),                           \
+          .props = PROPS(.width = KUI_GROW, .height = KUI_SIZED(KUI_S_HEADER_HEIGHT), \
+                         .pad = { .left = 10, .right = 6 }),                         \
+          SETTERS(header_face) },                                                    \
+        { .kind = KUI_ROW, .depth = 1,                                               \
+          .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER, \
+                         .gap = 4) },                                                \
+        { .kind = KUI_TEXT, .depth = 2, .source = KUI_SRC_LABEL,                     \
+          .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT),                                  \
+          .props = PROPS(.width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION)),        \
+          SETTERS(header_label) },                                                   \
+        { .kind = KUI_MARK, .depth = 2,                                              \
+          .props = PROPS(.width = KUI_FIXED(10), .height = KUI_FIXED(10), .mark = (chevron)), \
+          SETTERS(sorted_mark) },                                                    \
+    }
+HEADER_PARTS(header_up_parts, KUI_MARK_CHEVRON_UP);
+HEADER_PARTS(header_down_parts, KUI_MARK_CHEVRON_DOWN);
+
+/* ---------------------------------------------------------- disclosure -- */
+
+static const struct kui_setter fold_closed[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter fold_open[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET(0, KUI_ST_CHECKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_part disclosure_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_FIXED(18), .height = KUI_FIXED(18), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER),
+      SETTERS(over_face) },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = PROPS(.width = KUI_FIXED(12), .height = KUI_FIXED(12),
+                     .mark = KUI_MARK_CHEVRON_RIGHT),
+      SETTERS(fold_closed) },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = PROPS(.width = KUI_FIXED(12), .height = KUI_FIXED(12),
+                     .mark = KUI_MARK_CHEVRON_DOWN),
+      SETTERS(fold_open) },
+};
+
 /* ------------------------------------------------------------- the list -- */
 
 #define TEMPLATE(n, list) { .size = sizeof(struct kui_template), .name = (n), .parts = (list), \
@@ -594,6 +660,9 @@ static const struct kui_template builtin[] = {
     TEMPLATE("password", password_parts),
     TEMPLATE("textarea", textarea_parts),
     TEMPLATE("spinbox", spinbox_parts),
+    TEMPLATE("header", header_up_parts),               /* 23 */
+    TEMPLATE("header-down", header_down_parts),
+    TEMPLATE("disclosure", disclosure_parts),
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -622,6 +691,10 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
         return &builtin[21];
     case KUI_SPINBOX:
         return &builtin[22];
+    case KUI_HEADER:
+        return &builtin[variant == 1 ? 24 : 23];
+    case KUI_DISCLOSURE:
+        return &builtin[25];
     case KUI_CHECKBOX:
         return &builtin[4];
     case KUI_SWITCH:

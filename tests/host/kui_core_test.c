@@ -722,6 +722,20 @@ static void test_controls(const struct kui_theme *dark, const struct kui_theme *
                 CHECK(kui_end(t) == 0, "empty frame");
                 check_incremental(t, &tc, "a fit-sized text taken away");
             }
+        /* a scroll bar stays in its scroller, however narrow: only the
+         * scroller comes and goes (its parent stays the same), so only its
+         * own area is redrawn when it goes */
+        for (int round = 0; round < 3; round++) {
+            kui_begin(t, 96, 64);
+            kui_row(t, KUI_KEY("keep"), .width = KUI_FIXED(60), .height = KUI_FIXED(4),
+                    .pad = { .left = 30 })
+                if (round == 1)
+                    kui_scroll(t, KUI_KEY("narrow"), .width = KUI_FIXED(2),
+                               .height = KUI_FIXED(50))
+                        kui_box(t, .width = KUI_FIXED(2), .height = KUI_FIXED(300));
+            CHECK(kui_end(t) == 0, "narrow scroller frame");
+            check_incremental(t, &tc, "a narrow scroller, then without it");
+        }
         /* a mark stays in its box, so taking it away leaves nothing */
         kui_begin(t, 96, 64);
         kui_mark(t, .width = KUI_FIXED(74), .height = KUI_FIXED(2), .mark = KUI_MARK_CHECK);
@@ -1144,6 +1158,154 @@ static void test_text(const struct kui_theme *dark, const struct kui_theme *ligh
     kui_destroy(ui);
 }
 
+static void test_lists(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    struct gfx_surface picture;
+    sample_picture(&picture);
+    for (size_t g = 0; g < SAMPLE_LIST_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_list_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_lists_scene(ui, gold->light ? light : dark, gold->scale, &picture, &w,
+                                 &h) == 0, "the lists scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    struct sample_lists st = sample_lists_start;
+    struct canvas inc;
+    canvas_init(&inc, 760, 420);
+#define FRAME() do { kui_begin(ui, 760, 420); sample_lists_view(ui, &st, &picture); \
+                     CHECK(kui_end(ui) == 0, "lists frame"); } while (0)
+    FRAME();
+    FRAME();
+    check_incremental(ui, &inc, "lists");
+    kui_id rows = sample_list_id("rows"), tree = sample_list_id("tree");
+    kui_id grid = sample_list_id("grid"), tiles = sample_list_id("tiles");
+    struct kui_msg m;
+    static char text[65536];
+
+    /* only the rows in sight are described */
+    kui_meaning(ui, text, sizeof text);
+    unsigned described = 0;
+    for (const char *p = strstr(text, "file-"); p != NULL; p = strstr(p + 1, "file-"))
+        described++;
+    CHECK(described > 5 && described < 30, "%u rows described of 1000", described);
+    CHECK(strstr(text, "list id=") && strstr(text, "chosen=2 count=1000 first=0") &&
+          strstr(text, "state=selected") && strstr(text, "columnheader id=") &&
+          strstr(text, "state=sorted-up") && strstr(text, "state=current") &&
+          strstr(text, "disclosure id=") && strstr(text, "state=open"), "meaning:\n%s", text);
+
+    /* a click chooses an item and gives its list the keys */
+    struct gfx_rect r5 = rect_of(ui, kui_child_id(rows, kui_key_n("item", 5)));
+    click(ui, r5);
+    memset(&m, 0, sizeof m);
+    bool got = kui_message(ui, &m);
+    CHECK(got && m.msg == SAMPLE_PICK_ROW && m.value == 5 && m.what == KUI_WHAT_PRESS,
+          "a click on row 5 " RECT_FMT ": %d msg %u value %lld what %u", RECT_ARGS(r5), got,
+          m.msg, (long long)m.value, m.what);
+    CHECK(kui_focused(ui) == rows, "the click didn't focus the list");
+    st.row = 5;
+    FRAME();
+    /* keys: Down, Page Down, End (it scrolls: the frame must be described
+     * again), Enter */
+    CHECK((key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 6,
+          "Down");
+    st.row = 6;
+    FRAME();
+    uint32_t r = key(ui, KUI_KEY_END, 0);
+    CHECK((r & KUI_REBUILD) && kui_message(ui, &m) && m.value == 999, "End: %lld",
+          (long long)m.value);
+    st.row = 999;
+    FRAME();
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "file-1000.txt") != NULL, "the last row isn't described after End");
+    CHECK((key(ui, KUI_KEY_ENTER, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_ACTIVATE && m.value == 999, "Enter");
+    check_incremental(ui, &inc, "the table at its end");
+    /* the wheel, then the same frame described again: nothing changes */
+    struct kui_event wheel = { .size = sizeof wheel, .kind = KUI_EV_WHEEL, .x = r5.x + 20,
+                               .y = r5.y, .delta = -2 };
+    CHECK(kui_event(ui, &wheel) & KUI_REBUILD, "the wheel didn't ask for a new frame");
+    FRAME();
+    check_incremental(ui, &inc, "after the wheel");
+    FRAME();
+    CHECK(damage_area(ui) == 0, "an unchanged list frame damaged %llu",
+          (unsigned long long)damage_area(ui));
+    /* headers sort; an agent chooses */
+    click(ui, rect_of(ui, kui_child_id(kui_child_id(kui_child_id(kui_child_id(kui_child_id(
+        kui_child_id(0, kui_key("kui-root")), kui_key("lists")), kui_key("top")),
+        kui_key("table")), kui_key("heads")), kui_key("h-name"))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SORT && m.value == 1, "the sorted header: %lld",
+          (long long)m.value);
+    CHECK(kui_act_value(ui, rows, 500, KUI_SOURCE_AGENT, 3) == 0 && kui_message(ui, &m) &&
+          m.value == 500 && m.source == KUI_SOURCE_AGENT, "an agent chose");
+    CHECK(kui_act_value(ui, rows, 1000, KUI_SOURCE_AGENT, 3) == -ERANGE, "past the end");
+    CHECK(kui_act_value(ui, rows, -1, KUI_SOURCE_AGENT, 3) == -ERANGE, "below 0");
+
+    /* the tree: Right and Left are the program's fold; the chevron toggles */
+    CHECK(kui_act(ui, tree, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus the tree");
+    CHECK((key(ui, KUI_KEY_LEFT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_COLLAPSE && m.value == 1, "Left in the tree");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_EXPAND && m.value == 1, "Right in the tree");
+    click(ui, rect_of(ui, kui_child_id(kui_child_id(tree, kui_key_n("item", 1)),
+                                       kui_key("fold"))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_FOLD && m.value == 0, "the chevron");
+    st.open1 = false;
+    FRAME();
+    check_incremental(ui, &inc, "the tree folded");
+
+    /* the data grid: a click makes a cell current */
+    click(ui, rect_of(ui, kui_child_id(kui_child_id(grid, kui_key_n("item", 3)),
+                                       kui_key_n("cell", 2))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_PICK_CELL && m.value == 11, "a cell: %lld",
+          (long long)m.value);
+    /* tiles: Right one, Down a row of them */
+    CHECK(kui_act(ui, tiles, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus the tiles");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 2,
+          "Right in the tiles");
+    st.tile = 2;
+    FRAME();
+    CHECK((key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.value == 2 + (int64_t)((736 - 0) / 104), "Down in the tiles: %lld",
+          (long long)m.value);
+    while (kui_message(ui, &m))
+        ;
+    check_incremental(ui, &inc, "the tiles");
+
+    /* millions of rows: the end is reachable, and only a screenful is
+     * described */
+    st.rows = 5000000;
+    st.row = 0;
+    FRAME();
+    kui_act(ui, rows, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_END, 0) & KUI_REBUILD) && kui_message(ui, &m) && m.value == 4999999,
+          "End of five million");
+    st.row = 4999999;
+    FRAME();
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "file-5000000.txt") != NULL, "the five millionth row isn't there");
+    CHECK(kui_element_count(ui) < 600, "%u elements for five million rows",
+          kui_element_count(ui));
+    struct gfx_rect last = rect_of(ui, kui_child_id(rows, kui_key_n("item", 4999999)));
+    struct gfx_rect lr = rect_of(ui, rows);
+    CHECK(last.y + last.h == lr.y + lr.h, "the last row " RECT_FMT " list " RECT_FMT,
+          RECT_ARGS(last), RECT_ARGS(lr));
+    check_incremental(ui, &inc, "five million rows");
+#undef FRAME
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
@@ -1268,6 +1430,7 @@ int main(int argc, char **argv)
     test_controls(&dark, &light);
     test_widgets(&dark, &light);
     test_text(&dark, &light);
+    test_lists(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

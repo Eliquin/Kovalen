@@ -59,7 +59,8 @@ bool kui__interactive(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return kui__takes_input(n->kind) ||
+    return kui__takes_input(n->kind) || n->kind == KUI_ITEM ||
+           (n->kind == KUI_CELL && n->p.msg != 0) ||
            (n->kind == KUI_CUSTOM && (n->p.msg != 0 || (n->p.flags & KUI_FOCUSABLE)));
 }
 
@@ -67,7 +68,8 @@ bool kui__focusable(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return kui__takes_input(n->kind) || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
+    return (kui__takes_input(n->kind) && n->kind != KUI_ITEM && n->kind != KUI_CELL) ||
+           n->kind == KUI_LIST || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
 }
 
 /* splitmix64's finaliser: a good spread of every input bit. */
@@ -442,7 +444,7 @@ static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_
 void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
 {
     if (kind != KUI_ROW && kind != KUI_COLUMN && kind != KUI_STACK && kind != KUI_GRID &&
-        kind != KUI_SCROLL) {
+        kind != KUI_SCROLL && kind != KUI_LIST && kind != KUI_ITEM && kind != KUI_CELL) {
         fail(ui, -EINVAL);
         ui->skipped_depth++;            /* its close must still match */
         return;
@@ -459,6 +461,59 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
         return;
     }
     ui->open[++ui->open_depth] = index;
+    struct kui_node *n = &ui->nodes[index];
+    if (kind == KUI_ITEM && n->p.level > 0) {   /* a tree's indent: 18 points a level */
+        uint32_t left = n->p.pad.left + 18u * n->p.level;
+        n->p.pad.left = (uint16_t)(left > 4000 ? 4000 : left);
+    }
+    if (kind == KUI_LIST)
+        n->ring = KUI_NONE;             /* the chosen item shows where the keys are */
+}
+
+int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list)
+{
+    if (list->p.item_height != 0)
+        return kui__px(ui, list->p.item_height);
+    return list->p.variant == KUI_LIST_TILES ? kui__px(ui, 100)
+                                             : kui__px(ui, ui->theme.size[KUI_S_ROW_HEIGHT]);
+}
+
+int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list)
+{
+    return kui__px(ui, list->p.item_width != 0 ? list->p.item_width : 104);
+}
+
+struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
+{
+    struct kui_range range = { 0, 0 };
+    uint32_t depth = ui->open_depth, skipped = ui->skipped_depth;
+    kui_open(ui, KUI_LIST, p);
+    if (ui->skipped_depth != skipped || ui->open_depth != depth + 1)
+        return range;                   /* left out (a limit): describe nothing */
+    struct kui_node *n = &ui->nodes[ui->open[ui->open_depth]];
+    /* where it was scrolled and how big it was, in the last frame (the
+     * record table is still the last frame's while one is described) */
+    const struct kui_record *was = table_find(&ui->records, n->id);
+    int32_t view_w = was != NULL && was->view_w > 0 ? was->view_w : ui->width;
+    int32_t view_h = was != NULL && was->view_h > 0 ? was->view_h : ui->height;
+    int32_t scroll = was != NULL ? was->scroll_y : 0;
+    int32_t ih = kui__item_h(ui, n), iw = kui__item_w(ui, n);
+    if (ih <= 0)
+        return range;
+    uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && view_w / iw > 1
+                  ? (uint64_t)(view_w / iw) : 1;
+    uint64_t first = (uint64_t)(scroll > 0 ? scroll : 0) / (uint64_t)ih * cols;
+    uint64_t in_view = ((uint64_t)view_h / (uint64_t)ih + 2) * cols;
+    if (first > n->p.count)
+        first = n->p.count;
+    if (in_view > n->p.count - first)
+        in_view = n->p.count - first;
+    if (in_view > ui->max_elements)     /* never more than a frame can hold */
+        in_view = ui->max_elements;
+    n->list_first = (uint32_t)first;
+    range.first = (uint32_t)first;
+    range.count = (uint32_t)in_view;
+    return range;
 }
 
 void kui_close(kui_ui *ui)
@@ -787,7 +842,7 @@ static int32_t target_at(const struct kui_ui *ui, int32_t x, int32_t y)
 static int32_t scroll_above(const struct kui_ui *ui, int32_t i)
 {
     for (; i != KUI_NONE; i = ui->nodes[i].parent)
-        if (ui->nodes[i].kind == KUI_SCROLL)
+        if (kui__scrolls(ui->nodes[i].kind))
             return i;
     return KUI_NONE;
 }
@@ -821,10 +876,19 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
         m.x = x;
         m.y = y;
     }
-    if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH)
+    if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_DISCLOSURE)
         m.value = !n->p.checked;        /* what it is to become */
     else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT)
         m.value = 1;
+    else if (n->kind == KUI_HEADER)     /* the direction it asks for: 1 descending */
+        m.value = n->p.checked ? n->p.variant == 0 : 0;
+    else if (n->kind == KUI_ITEM || n->kind == KUI_CELL) {
+        m.value = n->p.value;           /* which one */
+        if (m.msg == 0 && n->kind == KUI_ITEM && ui->nodes[n->parent].kind == KUI_LIST)
+            m.msg = ui->nodes[n->parent].p.msg;     /* the list's, by default */
+        if (m.msg == 0)
+            return false;
+    }
     return post(ui, &m);
 }
 
@@ -901,6 +965,8 @@ static bool scroll_by(struct kui_ui *ui, int32_t i, int64_t by)
     if (y == r->scroll_y)
         return false;
     r->scroll_y = (int32_t)y;
+    if (ui->nodes[i].kind == KUI_LIST)
+        ui->rebuild = true;             /* other items come into sight */
     kui__place(ui);
     return true;
 }
@@ -936,6 +1002,95 @@ static int32_t next_focusable(const struct kui_ui *ui, int32_t from, bool backwa
     return KUI_NONE;
 }
 
+/* ------------------------------------------------------------- lists -- */
+
+static int32_t list_above(const struct kui_ui *ui, int32_t i)
+{
+    for (; i != KUI_NONE; i = ui->nodes[i].parent)
+        if (ui->nodes[i].kind == KUI_LIST)
+            return i;
+    return KUI_NONE;
+}
+
+/* Scroll list l so item `index` is in sight; true if it moved. */
+static bool list_reveal(struct kui_ui *ui, int32_t l, uint32_t index)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    struct kui_record *r = kui__record(ui, n);
+    int64_t ih = kui__item_h(ui, n), cols = n->list_cols > 0 ? n->list_cols : 1;
+    int64_t top = (int64_t)(index / cols) * ih, view = r->view_h;
+    int64_t to = r->scroll_y;
+    if (top < to)
+        to = top;
+    else if (top + ih > to + view)
+        to = top + ih - view;
+    if (to == r->scroll_y)
+        return false;
+    return scroll_by(ui, l, to - r->scroll_y);
+}
+
+/* Send list l's message: item `index`, for `what`. */
+static bool list_choose(struct kui_ui *ui, int32_t l, uint32_t index, uint32_t what,
+                        enum kui_source source, uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    if (n->p.msg == 0)
+        return false;
+    struct kui_msg m = {
+        .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
+        .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = index, .what = what,
+    };
+    return post(ui, &m);
+}
+
+/* A key on focused list l: true if it used it; *moved if it scrolled. */
+static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bool *moved)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    if (n->p.count == 0 || e->modifiers != 0)
+        return false;
+    int64_t cur = n->p.value, last = (int64_t)n->p.count - 1;
+    int64_t cols = n->list_cols > 0 ? n->list_cols : 1;
+    const struct kui_record *r = &ui->records.slots[n->record];
+    int64_t page = r->view_h / (kui__item_h(ui, n) > 0 ? kui__item_h(ui, n) : 1);
+    page = (page > 1 ? page - 1 : 1) * cols;
+    bool tiles = n->p.variant == KUI_LIST_TILES, none = cur < 0 || cur > last;
+    int64_t to;
+    switch (e->key) {
+    case KUI_KEY_UP:        to = none ? 0 : cur - cols; break;
+    case KUI_KEY_DOWN:      to = none ? 0 : cur + cols; break;
+    case KUI_KEY_PAGE_UP:   to = none ? 0 : cur - page; break;
+    case KUI_KEY_PAGE_DOWN: to = none ? 0 : cur + page; break;
+    case KUI_KEY_HOME:      to = 0; break;
+    case KUI_KEY_END:       to = last; break;
+    case KUI_KEY_LEFT:
+    case KUI_KEY_RIGHT:
+        if (tiles) {
+            to = none ? 0 : cur + (e->key == KUI_KEY_RIGHT ? 1 : -1);
+            break;
+        }
+        if (none)
+            return false;
+        /* rows: a tree's fold (the program decides what it means) */
+        list_choose(ui, l, (uint32_t)cur, e->key == KUI_KEY_RIGHT ? KUI_WHAT_EXPAND
+                                                                  : KUI_WHAT_COLLAPSE,
+                    KUI_SOURCE_PERSON, 0);
+        return true;
+    case KUI_KEY_ENTER:
+        if (none)
+            return false;
+        list_choose(ui, l, (uint32_t)cur, KUI_WHAT_ACTIVATE, KUI_SOURCE_PERSON, 0);
+        return true;
+    default:
+        return false;
+    }
+    to = to < 0 ? 0 : to > last ? last : to;
+    *moved |= list_reveal(ui, l, (uint32_t)to);
+    if (to != cur)
+        list_choose(ui, l, (uint32_t)to, KUI_WHAT_PRESS, KUI_SOURCE_PERSON, 0);
+    return true;
+}
+
 /* The part of control c under (x, y) that has an action of its own (a
  * spin box's halves, a password's eye), or KUI_NONE. */
 static int32_t action_part_at(const struct kui_ui *ui, int32_t c, int32_t x, int32_t y)
@@ -968,6 +1123,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     kui_id shown_secret = ui->reveal;
     bool visible = ui->focus_visible, active = ui->window_active, moved = false;
     bool edited = false;
+    ui->rebuild = false;
     uint32_t result = 0, messages = ui->msg_count;
 
     switch (e->kind) {
@@ -1005,6 +1161,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->pressed = ui->nodes[i].id;
             if (kui__focusable(&ui->nodes[i]))
                 ui->focus = ui->nodes[i].id;
+            else if (ui->nodes[i].kind == KUI_ITEM || ui->nodes[i].kind == KUI_CELL) {
+                int32_t l = list_above(ui, i);      /* the list takes the keys */
+                if (l != KUI_NONE && kui__focusable(&ui->nodes[l]))
+                    ui->focus = ui->nodes[l].id;
+            }
             if (ui->nodes[i].kind == KUI_SLIDER) {
                 ui->slid = 0;           /* a new drag sends its first value */
                 slide(ui, i, slider_value_at(ui, &ui->nodes[i], e->x), KUI_SOURCE_PERSON, 0);
@@ -1032,7 +1193,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
             ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
             !kui__is_text(ui->nodes[i].kind)) {   /* a press in a text box edits */
-            if (ui->nodes[i].p.msg != 0)
+            if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM)  /* an item:
+                                                   its list's message by default */
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
             result |= KUI_HANDLED;
@@ -1065,7 +1227,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     }
     case KUI_EV_KEY_DOWN: {
         int32_t f = node_of(ui, ui->focus);
-        if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
+        if (f != KUI_NONE && ui->nodes[f].kind == KUI_LIST && list_key(ui, f, e, &moved)) {
+            ui->focus_visible = true;
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
             !(ui->nodes[f].p.flags & KUI_DISABLED) && kui__edit_key(ui, f, e)) {
             ui->focus_visible = true;
             edited = true;
@@ -1169,6 +1334,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         result |= KUI_REDRAW;
     if (ui->msg_count > messages)
         result |= KUI_MESSAGE | KUI_HANDLED;
+    if (ui->rebuild)
+        result |= KUI_REBUILD;
     return result;
 }
 
@@ -1264,10 +1431,15 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     const struct kui_node *n = &ui->nodes[i];
     if (n->p.flags & KUI_DISABLED)
         return -EPERM;
-    if (n->kind != KUI_SLIDER || n->p.msg == 0)
+    if ((n->kind != KUI_SLIDER && n->kind != KUI_LIST) || n->p.msg == 0)
         return -ENOSYS;
     if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX)
         return -ERANGE;
+    if (n->kind == KUI_LIST) {          /* choose an item */
+        if (value < 0 || value >= (int64_t)n->p.count)
+            return -ERANGE;
+        return list_choose(ui, i, (uint32_t)value, KUI_WHAT_PRESS, source, agent) ? 0 : -ENOSPC;
+    }
     ui->slid = 0;
     return slide(ui, i, clamp_value(n, value), source, agent) ? 0 : -ENOSPC;
 }

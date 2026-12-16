@@ -485,4 +485,158 @@ static int sample_text_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t
     return 0;
 }
 
+/* -------------------------------------------------------- TK2d: lists -- */
+
+enum { SAMPLE_PICK_ROW = 80, SAMPLE_SORT, SAMPLE_PICK_NODE, SAMPLE_FOLD, SAMPLE_PICK_CELL,
+       SAMPLE_PICK_TILE };
+
+struct sample_lists {
+    uint32_t rows;                      /* the table's (a thousand, or millions) */
+    int32_t  row, node, tile;           /* chosen; -1 none                    */
+    int32_t  cell_row, cell_col;        /* the data grid's current cell       */
+    bool     open1;                     /* the tree's second folder is open   */
+};
+
+static void sample_lists_view(kui_ui *ui, const struct sample_lists *st,
+                              const struct gfx_surface *picture)
+{
+    static const char *const sizes[] = { "4 KB", "18 KB", "2.1 MB", "640 B", "77 KB" };
+    struct kui_range in;
+    kui_column(ui, KUI_KEY("lists"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(12), .gap = 12) {
+        kui_row(ui, KUI_KEY("top"), .width = KUI_GROW, .height = KUI_GROW, .gap = 12) {
+            /* a table: headers, a line, a thousand rows */
+            kui_column(ui, KUI_KEY("table"), .width = KUI_FIXED(300), .height = KUI_GROW) {
+                kui_row(ui, KUI_KEY("heads")) {
+                    kui_header(ui, "Name", KUI_KEY("h-name"), .width = KUI_FIXED(150),
+                               .checked = true, .msg = SAMPLE_SORT);
+                    kui_header(ui, "Size", KUI_KEY("h-size"), .width = KUI_FIXED(70),
+                               .msg = SAMPLE_SORT);
+                    kui_header(ui, "Kind", KUI_KEY("h-kind"), .width = KUI_FIXED(80),
+                               .msg = SAMPLE_SORT);
+                }
+                kui_separator(ui);
+                kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                         .count = st->rows, .value = st->row, .msg = SAMPLE_PICK_ROW) {
+                    for (uint32_t i = in.first; i < in.first + in.count; i++)
+                        kui_item(ui, KUI_KEY_N("item", i), .value = (int32_t)i,
+                                 .checked = (int32_t)i == st->row, .align_y = KUI_CENTER) {
+                            kui_textf(ui, KUI_P(.width = KUI_FIXED(150), .pad = { .left = 10 }),
+                                      "file-%u.txt", (unsigned)i + 1);
+                            kui_text(ui, sizes[i % 5], .width = KUI_FIXED(70),
+                                     .pad = { .left = 10 }, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                            kui_text(ui, i % 3 ? "Text" : "Folder", .width = KUI_FIXED(80),
+                                     .pad = { .left = 10 }, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                        }
+                }
+            }
+            /* a tree */
+            static const char *const nodes[] = { "Kovalen", "src", "mm", "sched", "user",
+                                                 "kui", "docs" };
+            static const uint8_t levels[] = { 0, 1, 2, 2, 1, 2, 1 };
+            static const bool folders[] = { true, true, false, false, true, false, false };
+            kui_list(ui, in, KUI_KEY("tree"), .width = KUI_FIXED(170), .height = KUI_GROW,
+                     .count = st->open1 ? 7 : 5, .value = st->node, .msg = SAMPLE_PICK_NODE) {
+                for (uint32_t i = in.first; i < in.first + in.count; i++) {
+                    uint32_t k = !st->open1 && i >= 2 ? i + 2 : i;      /* folded: skip 2 */
+                    kui_item(ui, KUI_KEY_N("item", i), .value = (int32_t)i, .level = levels[k],
+                             .checked = (int32_t)i == st->node, .align_y = KUI_CENTER,
+                             .gap = 2, .pad = { .left = 4 }) {
+                        if (folders[k])
+                            kui_disclosure(ui, KUI_KEY("fold"), .checked = k != 1 || st->open1,
+                                           .msg = SAMPLE_FOLD, .value = (int32_t)k);
+                        else
+                            kui_box(ui, .width = KUI_FIXED(18), .height = KUI_FIXED(18));
+                        kui_text(ui, nodes[k]);
+                    }
+                }
+            }
+            /* a data grid: lines between cells, the current cell outlined */
+            kui_list(ui, in, KUI_KEY("grid"), .variant = KUI_LIST_GRID, .width = KUI_GROW,
+                     .height = KUI_GROW, .count = 6, .value = st->cell_row) {
+                for (uint32_t i = in.first; i < in.first + in.count; i++)
+                    kui_item(ui, KUI_KEY_N("item", i), .value = (int32_t)i,
+                             .checked = (int32_t)i == st->cell_row) {
+                        for (int c = 0; c < 3; c++)
+                            kui_cell(ui, KUI_KEY_N("cell", (uint64_t)c), .width = KUI_GROW,
+                                     .height = KUI_GROW, .align_y = KUI_CENTER,
+                                     .pad = { .left = 8 }, .msg = SAMPLE_PICK_CELL,
+                                     .value = (int32_t)(i * 3 + (uint32_t)c),
+                                     .checked = (int32_t)i == st->cell_row && c == st->cell_col)
+                                kui_textf(ui, KUI_P(), "%c%u", 'A' + c, (unsigned)i + 1);
+                    }
+            }
+        }
+        /* an icon grid: tiles that wrap */
+        kui_list(ui, in, KUI_KEY("tiles"), .variant = KUI_LIST_TILES, .width = KUI_GROW,
+                 .height = KUI_FIXED(110), .count = 30, .value = st->tile,
+                 .msg = SAMPLE_PICK_TILE) {
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, KUI_KEY_N("item", i), .value = (int32_t)i,
+                         .checked = (int32_t)i == st->tile) {
+                    kui_column(ui, .width = KUI_GROW, .height = KUI_GROW, .align_x = KUI_CENTER,
+                               .pad = KUI_EDGES(8), .gap = 6) {
+                        kui_image(ui, .image = picture, .width = KUI_FIXED(48),
+                                  .height = KUI_FIXED(48));
+                        kui_textf(ui, KUI_P(.font = KUI_FONT(KUI_F_CAPTION)), "Photo %u",
+                                  (unsigned)i + 1);
+                    }
+                }
+        }
+    }
+}
+
+static const struct sample_lists sample_lists_start = {
+    .rows = 1000, .row = 2, .node = 1, .tile = 1, .cell_row = 1, .cell_col = 1, .open1 = true,
+};
+
+static const struct sample_golden sample_list_goldens[] = {
+    { "kui-lists-dark-100",  false, 100, 0xc7bcc0322b4925aeull },
+    { "kui-lists-light-100", true,  100, 0xacbb469fa754970bull },
+    { "kui-lists-dark-150",  false, 150, 0x0c6c717ec8a294dbull },
+};
+#define SAMPLE_LIST_GOLDENS (sizeof sample_list_goldens / sizeof sample_list_goldens[0])
+
+/* An element of the lists scene: the list "rows" (in "table"), "tree" or
+ * "grid" (in "top"), or "tiles". */
+static kui_id sample_list_id(const char *list)
+{
+    kui_id id = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("lists"));
+    if (strcmp(list, "tiles") != 0)
+        id = kui_child_id(id, kui_key("top"));
+    if (strcmp(list, "rows") == 0)
+        id = kui_child_id(id, kui_key("table"));
+    return kui_child_id(id, kui_key(list));
+}
+
+/* The scene as its reference pictures show it: the table focused, the
+ * pointer over its fifth row. */
+static int sample_lists_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                              const struct gfx_surface *picture, int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 760 * (int32_t)scale / 100;
+    *h = 420 * (int32_t)scale / 100;
+    /* twice: the first frame learns each list's size (kui_list_open) */
+    for (int pass = 0; pass < 2; pass++) {
+        kui_begin(ui, *w, *h);
+        sample_lists_view(ui, &sample_lists_start, picture);
+        int e = kui_end(ui);
+        if (e != 0)
+            return e;
+    }
+    kui_id rows = sample_list_id("rows");
+    int e = kui_act(ui, rows, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    if (e != 0)
+        return e;
+    struct gfx_rect r;
+    if (!kui_rect_of(ui, kui_child_id(rows, kui_key_n("item", 4)), &r))
+        return -ENOENT;
+    struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                              .x = r.x + 20, .y = r.y + 4 };
+    kui_event(ui, &move);
+    return 0;
+}
+
 #endif

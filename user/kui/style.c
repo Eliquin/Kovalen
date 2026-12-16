@@ -55,6 +55,12 @@ static uint8_t kind_traits(uint8_t kind)
     case KUI_TEXTAREA:
     case KUI_SPINBOX:
         return CONTROL | INPUT;
+    case KUI_HEADER:
+    case KUI_DISCLOSURE:
+        return CONTROL | INPUT | CHECKABLE;
+    case KUI_ITEM:
+    case KUI_CELL:
+        return INPUT | CHECKABLE;       /* a face of their own, no template */
     case KUI_BADGE:
     case KUI_PROGRESS:
     case KUI_SPINNER:
@@ -105,6 +111,8 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
         if (e == NULL ? n->text_len == 0 : e->len == 0)
             state |= KUI_ST_EMPTY;
     }
+    if (!ui->window_active)
+        state |= KUI_ST_AWAY;
     if (ui->over != 0 && ui->nodes[i].id == ui->over)
         state |= KUI_ST_OVER;           /* this very part */
     if (n->kind == KUI_PROGRESS) {
@@ -120,7 +128,7 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
 
 #define STATE_BITS (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED | KUI_ST_DISABLED | \
                     KUI_ST_CHECKED | KUI_ST_WARNING | KUI_ST_DANGER | KUI_ST_OVER | \
-                    KUI_ST_EMPTY)
+                    KUI_ST_EMPTY | KUI_ST_AWAY)
 
 static bool is_color(uint8_t prop)
 {
@@ -245,6 +253,26 @@ static void program_style(const struct kui_ui *ui, const struct kui_node *n,
     apply_all(ui, v, ui->setters + n->setters, n->setter_count, state, mask);
 }
 
+/* The decided looks of list items (kui__visual), as setters. */
+static const struct kui_setter row_look[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_SIZE, KUI_S_RADIUS_ROW),
+    KUI_SET(KUI_ST_HOT, KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_V_TOKEN, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_C_ROW_SELECTED),
+    KUI_SET_TOKEN(KUI_ST_CHECKED | KUI_ST_AWAY, KUI_PR_BACKGROUND, KUI_C_ROW_SELECTED_AWAY),
+};
+static const struct kui_setter grid_row_look[] = {
+    KUI_SET_TOKEN(KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_C_ROW_CHOSEN),
+};
+static const struct kui_setter tile_look[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 8),
+    KUI_SET(KUI_ST_HOT, KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_V_TOKEN, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_CHECKED, KUI_PR_BACKGROUND, KUI_C_TILE_SELECTED),
+    KUI_SET_TOKEN(KUI_ST_CHECKED | KUI_ST_AWAY, KUI_PR_BACKGROUND, KUI_C_ROW_SELECTED_AWAY),
+};
+#define ROW_LOOK      (sizeof row_look / sizeof row_look[0])
+#define GRID_ROW_LOOK (sizeof grid_row_look / sizeof grid_row_look[0])
+#define TILE_LOOK     (sizeof tile_look / sizeof tile_look[0])
+
 void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
 {
     const struct kui_node *n = &ui->nodes[i];
@@ -270,6 +298,16 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
     v->border = 0;
     v->color = inked ? ui->theme.color[KUI_C_TEXT] : 0;
     v->radius = 0;
+    if (n->kind == KUI_ITEM) {
+        /* the decided rows and tiles (DEFAULT_LOOK batches 2, 7), before the
+         * program's own style, which may change them */
+        uint8_t list = ui->nodes[n->parent].kind == KUI_LIST ? ui->nodes[n->parent].p.variant : 0;
+        const struct kui_setter *look = list == KUI_LIST_TILES ? tile_look
+                                      : list == KUI_LIST_GRID ? grid_row_look : row_look;
+        uint32_t count = list == KUI_LIST_TILES ? TILE_LOOK : list == KUI_LIST_GRID
+                       ? GRID_ROW_LOOK : ROW_LOOK;
+        apply_all(ui, v, look, count, state, ~0u);
+    }
     program_style(ui, n, v, state, ~0u);
     if (inked && (state & KUI_ST_DISABLED))
         v->color = ui->theme.color[KUI_C_DISABLED];
