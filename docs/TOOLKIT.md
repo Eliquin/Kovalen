@@ -206,6 +206,52 @@ without a key an element is known by its kind and place. The frame is
 from `kui_message`, each saying whether a person, the program or an
 agent caused it. TK3 wraps this in `kui_run` with view and update.
 
+**As built in TK3** (`user/kui/app.c`, `user/kui/run/kovalen.c`; the
+examples are `user/programs/kui_examples.h`, run as `kuicounter` and
+`kuitodo`). View and update take the state as `void *` (C has no
+generics; the first line names its type), and the user pointer every
+callback carries:
+
+```c
+struct counter { int32_t count; };
+enum { MSG_ADD = 1, MSG_RESET };
+
+static void view(kui_ui *ui, const void *state, void *user)
+{
+    const struct counter *s = state;
+    kui_column(ui, .pad = KUI_EDGES(16), .gap = 8) {
+        kui_textf(ui, KUI_P(KUI_KEY("count")), "Clicks: %d", (int)s->count);
+        kui_button(ui, "Add one", KUI_KEY("add"), .msg = MSG_ADD);
+        kui_button(ui, "Reset", KUI_KEY("reset"), .msg = MSG_RESET,
+                   .flags = s->count == 0 ? KUI_DISABLED : 0);
+    }
+}
+
+static void update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    struct counter *s = state;
+    switch (m->msg) {
+    case MSG_ADD:   s->count++;   kui_undoable(app); break;
+    case MSG_RESET: s->count = 0; kui_undoable(app); break;
+    }
+}
+
+int main(void)
+{
+    static struct counter s;
+    return kui_run("Counter", &s, sizeof s, view, update);
+}
+```
+
+`kui_undoable` is the undo hook (C3): the toolkit keeps the state as it
+was before that message, and Ctrl+Z / Ctrl+Y move through the steps
+(typing in one text box is one step; each step says who acted, so an
+agent's work can be shown and taken back). Timers (`kui_timer_start`)
+and `kui_post` (from any thread) arrive as messages like any other. The
+same app runs without a screen through `kui_app_create`, `kui_app_frame`,
+`kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s
+and the host tests run it.
+
 The same app in Lua, through the binding:
 
 ```lua

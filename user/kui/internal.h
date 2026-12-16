@@ -162,6 +162,16 @@ struct kui_ui {
     bool     focus_visible;             /* the ring: keyboard use, not clicks */
     bool     window_active;
 
+    /* time (kui_tick; TK3): the caret's blink, spinners, double-clicks */
+    bool     caret_off;                 /* the blink's dark half              */
+    bool     blink_restart;             /* input: the caret shows from now    */
+    uint64_t blink_from;                /* ms when the blink (re)started      */
+    uint64_t now;                       /* ms of the last kui_tick or event   */
+    uint32_t spin_phase;                /* thousandths of a turn added to arcs */
+    kui_id   click_id;                  /* the last press, for a double-click */
+    uint64_t click_time;
+    int32_t  click_x, click_y;
+
     /* messages: a ring */
     struct kui_msg messages[KUI_MAX_MESSAGES];
     uint32_t msg_head, msg_count;
@@ -231,6 +241,7 @@ bool kui__edit_text(struct kui_ui *ui, int32_t c, const char *bytes, size_t leng
 void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool extend);
 void kui__spin_step(struct kui_ui *ui, int32_t c, int direction);
 uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part);
+void kui__edit_word(struct kui_ui *ui, int32_t c);
 void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t part,
                      const struct kui_visual *v);
 

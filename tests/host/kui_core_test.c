@@ -22,7 +22,10 @@
 #include <string.h>
 #include "kui/kui.h"
 #include "gfx/bmp.h"
+#include <pthread.h>
+#include <sched.h>
 #include "programs/kuitest_sample.h"
+#include "programs/kui_examples.h"
 
 bool kui_host_fonts(const char *path);
 
@@ -1989,6 +1992,336 @@ static void test_choose_scene(const struct kui_theme *dark, const struct kui_the
     kui_destroy(ui);
 }
 
+/* ---------------------------------------------------- TK3: the app -- */
+
+static struct kui_event app_none = { .size = sizeof(struct kui_event) };
+
+/* An app to test the loop with: its state counts what happened. */
+enum { T_ONCE = 10, T_REPEAT, T_POST, T_CLOSE, T_SET, T_UNDO_IN_UPDATE };
+struct tstate {
+    int32_t once, repeat, closes, value;
+    int32_t posts[4];                   /* per thread: the last value seen   */
+    bool    in_order;
+    int32_t undo_in_update;             /* kui_undoable's answer after undo   */
+};
+static int view_calls;
+
+static void t_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    view_calls++;
+    kui_button(ui, "Set", KUI_KEY("set"), .msg = T_SET);
+}
+
+static void t_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)user;
+    struct tstate *s = state;
+    switch (m->msg) {
+    case T_ONCE:   s->once++; break;
+    case T_REPEAT: s->repeat++; break;
+    case T_CLOSE:  s->closes++; CHECK(m->what == KUI_WHAT_CLOSE, "close's what"); break;
+    case T_SET:    s->value++; kui_undoable(app); break;
+    case T_UNDO_IN_UPDATE:
+        kui_undo(app);
+        s->undo_in_update = kui_undoable(app);
+        break;
+    case T_POST: {
+        int t = (int)(m->value >> 32), v = (int)(m->value & 0xFFFFFFFF);
+        CHECK(m->source == KUI_SOURCE_PROGRAM, "a post's source");
+        if (t >= 0 && t < 4) {
+            if (v != s->posts[t] + 1)
+                s->in_order = false;
+            s->posts[t] = v;
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+struct poster { kui_app *app; int thread; };
+static void *post_thread(void *arg)
+{
+    struct poster *p = arg;
+    for (int v = 1; v <= 200; v++)
+        while (kui_post(p->app, T_POST, (int64_t)p->thread << 32 | v) == -ENOSPC)
+            sched_yield();              /* the UI thread is behind: wait */
+    return NULL;
+}
+
+static int wakes;
+static void count_wake(void *user)
+{
+    (void)user;
+    __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+}
+
+static void type_into(kui_app *app, const char *text)
+{
+    for (const char *c = text; *c != '\0'; c++) {
+        struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = c, .text_len = 1 };
+        kui_app_event(app, &t);
+        kui_app_frame(app, 480, 360);
+    }
+}
+
+static void test_app(void)
+{
+    int fail = counter_selftest();
+    CHECK(fail == 0, "the counter's self-test: check %d", fail);
+    fail = todo_selftest();
+    CHECK(fail == 0, "the to-do list's self-test: check %d", fail);
+
+    static struct tstate s;
+    s.in_order = true;
+    struct kui_app_def def = { .size = sizeof def, .state = &s, .state_size = sizeof s,
+                               .view = t_view, .update = t_update, .close_msg = T_CLOSE };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "kui_app_create");
+    struct kui_app_def bad = def;
+    bad.view = NULL;
+    kui_app *none = NULL;
+    CHECK(kui_app_create(&bad, &none) == -EINVAL && none == NULL, "an app without a view");
+
+    /* a frame only when something changed */
+    view_calls = 0;
+    CHECK(kui_app_frame(app, 200, 100) == 0 && view_calls == 1, "the first frame");
+    CHECK(kui_app_frame(app, 200, 100) == 0 && view_calls == 1, "a frame for nothing");
+    kui_app_frame(app, 300, 100);
+    CHECK(view_calls == 2, "a frame for a new size");
+
+    /* timers */
+    CHECK(kui_timer_start(app, 0, 10, false) == -EINVAL &&
+          kui_timer_start(app, T_ONCE, 0, false) == -EINVAL &&
+          kui_timer_start(app, T_ONCE, 86400001, false) == -EINVAL, "bad timers");
+    kui_app_tick(app, 1000);
+    int once = kui_timer_start(app, T_ONCE, 100, false);
+    int repeat = kui_timer_start(app, T_REPEAT, 30, true);
+    CHECK(once > 0 && repeat > 0 && once != repeat, "two timers");
+    CHECK(kui_app_tick(app, 1029) == 1 && s.repeat == 0, "too early");
+    kui_app_tick(app, 1030);
+    CHECK(s.repeat == 1 && s.once == 0, "the repeating one");
+    kui_app_tick(app, 1100);
+    CHECK(s.once == 1 && s.repeat == 2, "both (once %d, repeat %d)", (int)s.once,
+          (int)s.repeat);
+    kui_app_tick(app, 1300);
+    CHECK(s.once == 1 && s.repeat == 3, "a once timer fires once; a late one fires once");
+    CHECK(!kui_timer_stop(app, once) && kui_timer_stop(app, repeat) &&
+          !kui_timer_stop(app, repeat), "stopping timers");
+    CHECK(kui_app_tick(app, 2000) == UINT32_MAX && s.repeat == 3, "nothing left to wait for");
+    int ids[KUI_MAX_TIMERS];
+    for (int i = 0; i < KUI_MAX_TIMERS; i++)
+        ids[i] = kui_timer_start(app, T_ONCE, 1000, false);
+    CHECK(kui_timer_start(app, T_ONCE, 1000, false) == -E2BIG, "too many timers");
+    for (int i = 0; i < KUI_MAX_TIMERS; i++)
+        kui_timer_stop(app, ids[i]);
+
+    /* posts: four threads, 200 each, every one taken in order */
+    kui_app_set_wake(app, count_wake, NULL);
+    pthread_t threads[4];
+    struct poster posters[4];
+    for (int t = 0; t < 4; t++) {
+        posters[t] = (struct poster){ app, t };
+        pthread_create(&threads[t], NULL, post_thread, &posters[t]);
+    }
+    for (int spins = 0; spins < 10000000; spins++) {
+        kui_app_tick(app, 2000);
+        if (s.posts[0] == 200 && s.posts[1] == 200 && s.posts[2] == 200 && s.posts[3] == 200)
+            break;
+    }
+    for (int t = 0; t < 4; t++)
+        pthread_join(threads[t], NULL);
+    kui_app_tick(app, 2000);
+    CHECK(s.in_order && s.posts[0] == 200 && s.posts[3] == 200 && wakes >= 800,
+          "posts from threads: in order %d, last %d %d, wakes %d", s.in_order,
+          (int)s.posts[0], (int)s.posts[3], wakes);
+    kui_app_set_wake(app, NULL, NULL);
+    for (int i = 0; i < 256; i++)
+        kui_post(app, T_ONCE, 0);
+    CHECK(kui_post(app, T_ONCE, 0) == -ENOSPC && kui_post(app, 0, 0) == -EINVAL, "a full queue");
+    kui_app_tick(app, 2000);
+
+    /* undo: steps, the redo list, who did it, the limit */
+    kui_ui *ui = kui_app_ui(app);
+    kui_app_frame(app, 300, 100);
+    kui_id set = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("set"));
+    s.value = 0;
+    CHECK(kui_undoable(app) == -EINVAL, "kui_undoable outside update");
+    kui_act(ui, set, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9);
+    kui_app_event(app, &app_none);
+    struct kui_undo_info info;
+    CHECK(s.value == 1 && kui_undo_peek(app, false, &info) && info.source == KUI_SOURCE_AGENT &&
+          info.agent == 9 && info.msg == T_SET && info.element == set, "an agent's step");
+    struct kui_event ctrl_z = { .size = sizeof ctrl_z, .kind = KUI_EV_KEY_DOWN, .key = 'z',
+                                .modifiers = KUI_MOD_CTRL };
+    CHECK((kui_app_event(app, &ctrl_z) & KUI_HANDLED) && s.value == 0 &&
+          kui_undo_peek(app, true, &info), "Ctrl+Z");
+    struct kui_event ctrl_y = ctrl_z;
+    ctrl_y.key = 'y';
+    CHECK((kui_app_event(app, &ctrl_y) & KUI_HANDLED) && s.value == 1, "Ctrl+Y");
+    kui_undo(app);
+    kui_app_frame(app, 300, 100);
+    kui_act(ui, set, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    kui_app_event(app, &app_none);
+    CHECK(!kui_undo_peek(app, true, &info) && kui_redo(app) == -ENOENT,
+          "a new step clears the redo list");
+    for (int i = 0; i < 150; i++) {
+        kui_app_frame(app, 300, 100);
+        kui_act(ui, set, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        kui_app_event(app, &app_none);
+    }
+    int undone = 0;
+    while (kui_undo(app) == 0)
+        undone++;
+    CHECK(undone == 100 && s.value == 51, "the oldest steps go: %d undone, value %d", undone,
+          (int)s.value);
+    CHECK(kui_post(app, T_UNDO_IN_UPDATE, 0) == 0, "post");
+    kui_redo(app);
+    kui_app_tick(app, 2000);
+    CHECK(s.undo_in_update == -EINVAL, "an Undo button's message is no step itself");
+
+    /* closing: close_msg, then quitting */
+    kui_app_close(app);
+    int code = -1;
+    CHECK(s.closes == 1 && !kui_app_done(app, &code), "the window's X asks the app");
+    kui_quit(app, 7);
+    kui_quit(app, 8);
+    CHECK(kui_app_done(app, &code) && code == 7, "quit with the first code");
+    kui_app_destroy(app);
+
+    /* typing is one step; Ctrl+Z in a text box takes it back */
+    static struct todo td;
+    todo_start(&td);
+    struct kui_app_def tdef = { .size = sizeof tdef, .state = &td, .state_size = sizeof td,
+                                .view = todo_view, .update = todo_update };
+    CHECK(kui_app_create(&tdef, &app) == 0, "the to-do app");
+    ui = kui_app_ui(app);
+    kui_app_frame(app, 480, 360);
+    kui_act(ui, EXAMPLE_ID("todo", "entry", "draft"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    type_into(app, "milk");
+    CHECK(strcmp(td.draft, "milk") == 0, "typed: %s", td.draft);
+    kui_app_event(app, &ctrl_z);
+    kui_app_frame(app, 480, 360);
+    CHECK(td.draft[0] == '\0' && kui_undo(app) == -ENOENT, "the typing undone in one step: %s",
+          td.draft);
+    /* Enter adds it; a double-click on the item ticks it off */
+    type_into(app, "tea");
+    struct kui_event enter = { .size = sizeof enter, .kind = KUI_EV_KEY_DOWN,
+                               .key = KUI_KEY_ENTER };
+    kui_app_event(app, &enter);
+    kui_app_frame(app, 480, 360);
+    CHECK(td.count == 1 && strcmp(td.items[0].text, "tea") == 0, "Enter added it");
+    struct gfx_rect ir = rect_of(ui, kui_child_id(EXAMPLE_ID("todo", "items"),
+                                                  kui_key_n("item", 0)));
+    int32_t x = ir.x + ir.w / 2, y = ir.y + ir.h / 2;
+    for (int press = 0; press < 2; press++) {
+        struct kui_event d = { .size = sizeof d, .kind = KUI_EV_POINTER_DOWN, .x = x, .y = y,
+                               .button = 1, .time_ms = 5000 + (uint64_t)press * 200 };
+        kui_app_event(app, &d);
+        d.kind = KUI_EV_POINTER_UP;
+        kui_app_event(app, &d);
+        kui_app_frame(app, 480, 360);
+    }
+    CHECK(td.items[0].done, "a double-click on an item");
+    /* too slow: two clicks, no double */
+    for (int press = 0; press < 2; press++) {
+        struct kui_event d = { .size = sizeof d, .kind = KUI_EV_POINTER_DOWN, .x = x, .y = y,
+                               .button = 1, .time_ms = 9000 + (uint64_t)press * 600 };
+        kui_app_event(app, &d);
+        d.kind = KUI_EV_POINTER_UP;
+        kui_app_event(app, &d);
+        kui_app_frame(app, 480, 360);
+    }
+    CHECK(td.items[0].done, "two slow clicks toggled it");
+    kui_app_destroy(app);
+}
+
+/* The caret blinks while a text box has the keys, then rests; spinners
+ * turn; the pointer's shape follows what is under it; a double-click in
+ * a text box chooses a word. */
+static void test_time(void)
+{
+    kui_ui *ui = new_ui();
+    struct canvas inc;
+    canvas_init(&inc, 400, 120);
+    kui_begin(ui, 400, 120);
+    kui_row(ui, KUI_KEY("r"), .pad = KUI_EDGES(10), .gap = 8) {
+        kui_field(ui, "the quick fox", KUI_KEY("f"), .msg = 1);
+        kui_spinner(ui, KUI_KEY("busy"));
+        kui_splitter(ui, KUI_KEY("s"), .value = 10, .msg = 2);
+    }
+    CHECK(kui_end(ui) == 0, "a time frame");
+    check_incremental(ui, &inc, "time");
+    kui_id root = kui_child_id(0, kui_key("kui-root"));
+    kui_id f = kui_child_id(kui_child_id(root, kui_key("r")), kui_key("f"));
+    /* the spinner wants frames and turns with time */
+    CHECK(kui_tick(ui, 1000) == 16, "a spinner's pace");
+    check_incremental(ui, &inc, "a spinner turned");
+    kui_tick(ui, 1250);
+    CHECK(!gfx_damage_empty(kui_damage(ui)), "the spinner turned");
+    check_incremental(ui, &inc, "the spinner a quarter on");
+    /* the caret: on, off at 530 ms, on at 1060, still after 10 s */
+    struct gfx_rect fr = rect_of(ui, f);
+    pointer(ui, KUI_EV_POINTER_MOVE, fr.x + 20, fr.y + 10);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_TEXT, "over a text box: %d", (int)kui_cursor(ui));
+    struct kui_event press = { .size = sizeof press, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                               .x = fr.x + 20, .y = fr.y + 10, .time_ms = 2000 };
+    kui_event(ui, &press);
+    press.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &press);
+    check_incremental(ui, &inc, "the box has the keys");
+    kui_tick(ui, 2000);
+    kui_tick(ui, 2400);
+    check_incremental(ui, &inc, "caret on");
+    kui_tick(ui, 2600);
+    CHECK(!gfx_damage_empty(kui_damage(ui)), "the caret went off");
+    check_incremental(ui, &inc, "caret off");
+    kui_tick(ui, 3100);
+    CHECK(!gfx_damage_empty(kui_damage(ui)), "the caret came back");
+    check_incremental(ui, &inc, "caret on again");
+    struct kui_event typed = { .size = sizeof typed, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_END,
+                               .time_ms = 3300 };
+    kui_event(ui, &typed);
+    check_incremental(ui, &inc, "a key");
+    kui_tick(ui, 3300);
+    kui_tick(ui, 3300 + 10000 + 600);
+    check_incremental(ui, &inc, "resting");
+    /* without the spinner, a resting caret asks for no time */
+    kui_begin(ui, 400, 120);
+    kui_row(ui, KUI_KEY("r"), .pad = KUI_EDGES(10), .gap = 8) {
+        kui_field(ui, "the quick fox", KUI_KEY("f"), .msg = 1);
+        kui_splitter(ui, KUI_KEY("s"), .value = 10, .msg = 2);
+    }
+    CHECK(kui_end(ui) == 0, "without the spinner");
+    CHECK(kui_tick(ui, 3300 + 11000) == UINT32_MAX, "an idle caret wakes no one");
+    check_incremental(ui, &inc, "idle");
+    /* a double-click chooses the word under the pointer */
+    for (int k = 0; k < 2; k++) {
+        struct kui_event d = { .size = sizeof d, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                               .x = fr.x + 60, .y = fr.y + 10,
+                               .time_ms = 20000 + (uint64_t)k * 100 };
+        kui_event(ui, &d);
+        d.kind = KUI_EV_POINTER_UP;
+        kui_event(ui, &d);
+    }
+    struct kui_msg m;
+    while (kui_message(ui, &m))
+        ;
+    typed = (struct kui_event){ .size = sizeof typed, .kind = KUI_EV_TEXT, .text = "slow",
+                                .text_len = 4 };
+    CHECK((kui_event(ui, &typed) & KUI_MESSAGE) &&
+          text_msg(ui, f, "the slow fox", KUI_EDIT_CHANGED), "a double-click chose a word");
+    struct gfx_rect sr = rect_of(ui, kui_child_id(kui_child_id(root, kui_key("r")), kui_key("s")));
+    pointer(ui, KUI_EV_POINTER_MOVE, sr.x + 4, sr.y + 10);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_RESIZE_LR, "over a splitter");
+    pointer(ui, KUI_EV_POINTER_MOVE, 399, 119);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_ARROW, "over nothing");
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
@@ -2119,6 +2452,8 @@ int main(int argc, char **argv)
     test_dates();
     test_control_width();
     test_choose_scene(&dark, &light);
+    test_app();
+    test_time();
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

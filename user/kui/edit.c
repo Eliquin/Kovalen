@@ -494,6 +494,34 @@ static uint32_t word_on(const struct kui_edit *e, uint32_t at)
     return at;
 }
 
+/* Choose the word around the caret (a double-click): from its start to
+ * its end; between words, the gap; a password, all of it (its words
+ * don't show). */
+void kui__edit_word(struct kui_ui *ui, int32_t c)
+{
+    struct kui_edit *e = kui__edit_of(ui, c);
+    if (e == NULL || e->len == 0)
+        return;
+    if (e->secret) {
+        e->anchor = 0;
+        e->caret = e->len;
+        return;
+    }
+    uint32_t at = e->caret;
+    bool word = (at < e->len && word_byte((uint8_t)e->text[at])) ||
+                (at > 0 && word_byte((uint8_t)e->text[at - 1]));
+    uint32_t lo = at, hi = at;
+    while (lo > 0 && word_byte((uint8_t)e->text[lo - 1]) == word &&
+           (word || e->text[lo - 1] != '\n'))
+        lo = prev_char(e, lo);
+    while (hi < e->len && word_byte((uint8_t)e->text[hi]) == word &&
+           (word || e->text[hi] != '\n'))
+        hi = next_char(e, hi);
+    e->anchor = lo;
+    e->caret = hi;
+    e->goal_x = -1;
+}
+
 /* A spin box's typed text, as its value: false if it isn't a number (or,
  * for a time picker, a time). */
 static bool spin_parse(const struct kui_node *n, const struct kui_edit *e, int64_t *out)
@@ -836,7 +864,8 @@ uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part)
     uint64_t h = 0xCBF29CE484222325ull;
     const uint32_t numbers[] = { e->len, e->caret, e->anchor, (uint32_t)e->scroll_x,
                                  (uint32_t)e->scroll_y, c->id == ui->focus,
-                                 ui->window_active, ui->reveal == c->id, c->text_len };
+                                 ui->window_active, ui->reveal == c->id, c->text_len,
+                                 c->id == ui->focus && ui->caret_off };
     for (size_t k = 0; k < sizeof numbers / sizeof numbers[0]; k++) {
         h ^= numbers[k];
         h *= 0x100000001B3ull;
@@ -897,7 +926,7 @@ void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t par
             } else if (end > start) {
                 gfx_draw_text_n(s, f, x0, y, e->text + start, end - start, v->color);
             }
-            if (focused && e->caret >= start && e->caret <= end) {
+            if (focused && !ui->caret_off && e->caret >= start && e->caret <= end) {
                 int32_t cx = x0 + x_of(ui, f, c, e, e->caret);
                 gfx_draw_vline(s, cx, y + 1, lh - 2, ui->theme.color[KUI_C_TEXT]);
             }

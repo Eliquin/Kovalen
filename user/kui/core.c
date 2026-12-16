@@ -1743,6 +1743,96 @@ void kui_set_clipboard(kui_ui *ui, const struct kui_clipboard *clipboard)
         ui->clipboard = *clipboard;
 }
 
+/* A second press on the same element, soon and near the first (500 ms, 4
+ * points): a list's item is activated (as Enter), a text box's word under
+ * the pointer chosen. True when it was such a press and did something;
+ * the press then goes no further (the release presses nothing). */
+static bool double_click(struct kui_ui *ui, int32_t i, const struct kui_event *e)
+{
+    int32_t near = kui__px(ui, 4);
+    bool twice = e->time_ms != 0 && ui->click_id == ui->nodes[i].id &&
+                 e->time_ms >= ui->click_time && e->time_ms - ui->click_time <= 500 &&
+                 e->x - ui->click_x <= near && ui->click_x - e->x <= near &&
+                 e->y - ui->click_y <= near && ui->click_y - e->y <= near;
+    if (!twice) {
+        ui->click_id = ui->nodes[i].id;
+        ui->click_time = e->time_ms;
+        ui->click_x = e->x;
+        ui->click_y = e->y;
+        return false;
+    }
+    ui->click_id = 0;                   /* a third press starts again */
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->kind == KUI_ITEM) {
+        int32_t l = list_above(ui, i);
+        if (l == KUI_NONE || n->p.value < 0)
+            return false;
+        list_choose(ui, l, (uint32_t)n->p.value, KUI_WHAT_ACTIVATE, KUI_SOURCE_PERSON, 0);
+        ui->pressed = 0;
+        return true;
+    }
+    if (kui__is_text(n->kind) && ui->reveal == 0 && action_part_at(ui, i, e->x, e->y) == KUI_NONE) {
+        kui__edit_pointer(ui, i, e->x, e->y, false);
+        kui__edit_word(ui, i);
+        return true;
+    }
+    return false;
+}
+
+uint32_t kui_tick(kui_ui *ui, uint64_t now_ms)
+{
+    if (!ui->ended || ui->building)
+        return UINT32_MAX;
+    ui->now = now_ms;
+    uint32_t wait = UINT32_MAX;
+    /* the caret: on 530 ms, off 530 ms, while a text box has the keys in
+     * an active window; still (on) 10 s after the last input, so an idle
+     * screen doesn't wake the processor */
+    bool caret_off = false;
+    int32_t f = node_of(ui, ui->focus);
+    if (ui->blink_restart) {
+        ui->blink_restart = false;
+        ui->blink_from = now_ms;
+    }
+    if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) && ui->window_active &&
+        now_ms >= ui->blink_from) {
+        uint64_t since = now_ms - ui->blink_from;
+        if (since < 10000) {
+            caret_off = (since / 530) % 2 == 1;
+            wait = (uint32_t)(530 - since % 530);
+        }
+    }
+    /* spinners: one turn a second, drawn at the screen's pace */
+    uint32_t phase = ui->spin_phase;
+    bool spinning = false;
+    for (uint32_t i = 0; i < ui->node_count && !spinning; i++)
+        spinning = ui->nodes[i].kind == KUI_SPINNER && !gfx_rect_empty(ui->nodes[i].vis);
+    if (spinning) {
+        phase = (uint32_t)(now_ms % 1000);
+        if (wait > 16)
+            wait = 16;
+    }
+    if (caret_off != ui->caret_off || phase != ui->spin_phase) {
+        ui->caret_off = caret_off;
+        ui->spin_phase = phase;
+        diff_more(ui);
+    }
+    return wait;
+}
+
+enum kui_cursor kui_cursor(const kui_ui *ui)
+{
+    int32_t i = node_of(ui, ui->pressed != 0 ? ui->pressed : ui->hot);
+    if (i == KUI_NONE)
+        return KUI_CURSOR_ARROW;
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->kind == KUI_SPLITTER)
+        return n->p.variant == KUI_SPLIT_ROWS ? KUI_CURSOR_RESIZE_UD : KUI_CURSOR_RESIZE_LR;
+    if (kui__is_text(n->kind) && ui->over == 0)     /* not over a chevron or the eye */
+        return KUI_CURSOR_TEXT;
+    return KUI_CURSOR_ARROW;
+}
+
 uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
 {
     if (!ui->ended || ui->building || e == NULL || e->size < sizeof *e)
@@ -1750,6 +1840,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     kui_id hot = ui->hot, pressed = ui->pressed, focus = ui->focus, over = ui->over;
     kui_id shown_secret = ui->reveal;
     bool visible = ui->focus_visible, active = ui->window_active, moved = false;
+    bool caret_off = ui->caret_off;
+    if (e->time_ms != 0)
+        ui->now = e->time_ms;
+    if (e->kind == KUI_EV_KEY_DOWN || e->kind == KUI_EV_TEXT || e->kind == KUI_EV_POINTER_DOWN) {
+        ui->blink_restart = true;           /* the caret shows while one types */
+        ui->caret_off = false;
+    }
     bool edited = false;
     ui->rebuild = false;
     uint32_t result = 0, messages = ui->msg_count;
@@ -1819,6 +1916,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->grab = sp->p.variant == KUI_SPLIT_ROWS ? e->y - sp->r.y : e->x - sp->r.x;
                 ui->slid = sp->id;
                 ui->slid_value = sp->p.value;
+            }
+            if (double_click(ui, i, e)) {
+                edited = true;          /* a word chosen, or an item activated */
+                result |= KUI_HANDLED;
+                break;
             }
             if (kui__is_text(ui->nodes[i].kind)) {
                 int32_t part = action_part_at(ui, i, e->x, e->y);
@@ -2053,7 +2155,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         kui__edit_scroll(ui);
     if (moved || edited || hot != ui->hot || pressed != ui->pressed || focus != ui->focus ||
         visible != ui->focus_visible || active != ui->window_active || over != ui->over ||
-        shown_secret != ui->reveal)
+        shown_secret != ui->reveal || caret_off != ui->caret_off)
         diff_more(ui);
     if (!gfx_damage_empty(&ui->damage))
         result |= KUI_REDRAW;

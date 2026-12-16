@@ -1,0 +1,437 @@
+/*
+ * app.c - Kovalen UI's declarative app (kui.h "the declarative app";
+ * TOOLKIT.md section 5): the state, the view and the update, and what
+ * runs around them - timers, messages posted from other threads, and the
+ * undo history (C3, docs/AI.md "undo and recovery").
+ *
+ * Nothing here knows about windows: the platform layer (run/kovalen.c,
+ * kui_run) opens the window and feeds this file's kui_app_* calls, and a
+ * test or an app's --selftest feeds the same calls without a screen.
+ *
+ * THE LOOP. Each message - from an element, a timer or kui_post - goes to
+ * update; afterwards the view is described again (kui_app_frame), and the
+ * core's diff redraws only what changed. A frame is described only when
+ * something asked for one (a message, a size change, a list that
+ * scrolled), so an idle app costs nothing.
+ *
+ * UNDO. Before each update the state is copied (state_size bytes: a
+ * plain-data state); if update calls kui_undoable, that copy becomes an
+ * undo step, with the message's source and agent. Undo swaps the state
+ * with the step (the present goes to the redo list); a new step clears
+ * the redo list. Typing in one text box is one step: a change message
+ * from the same element as the newest step, with nothing taken back in
+ * between, adds no new step. At most KUI_UNDO_STEPS steps and
+ * KUI_UNDO_BYTES bytes are kept; the oldest go first.
+ *
+ * THREADS. Everything runs on the UI thread except kui_post, which takes
+ * a short spin lock around a ring of KUI_POSTS messages and then calls
+ * the platform's wake function (kui_run writes a byte into a pipe its
+ * loop watches).
+ */
+#include "kui/internal.h"
+
+#define KUI_POSTS       256
+#define KUI_UNDO_STEPS  100
+#define KUI_UNDO_BYTES  (32u * 1024u * 1024u)
+#define TIMER_MAX_MS    (24u * 60u * 60u * 1000u)
+
+struct timer {
+    int      id;                        /* 0: free                            */
+    uint32_t msg;
+    uint32_t period;                    /* ms; 0: once                        */
+    uint64_t due;
+};
+
+struct step {                           /* an undo (or redo) step             */
+    void    *state;                     /* state_size bytes                   */
+    struct kui_undo_info info;
+};
+
+struct kui_app {
+    kui_ui *ui;
+    struct kui_app_def def;
+    char   *title;
+    void   *before;                     /* the state before this update       */
+    bool    in_update, undoable, dirty, done;
+    bool    swapped;                    /* this update took a step back or on */
+    int     code;
+    int32_t width, height;
+    uint64_t now;
+    struct timer timers[KUI_MAX_TIMERS];
+    int     next_timer_id;
+    /* undo and redo: stacks, the newest last */
+    struct step undo[KUI_UNDO_STEPS], redo[KUI_UNDO_STEPS];
+    uint32_t undo_count, redo_count;
+    bool    typing;                     /* the newest step is still being typed */
+    /* posts: a ring under a spin lock */
+    uint32_t lock;
+    struct { uint32_t msg; int64_t value; } posts[KUI_POSTS];
+    uint32_t post_head, post_count;
+    void  (*wake)(void *user);
+    void   *wake_user;
+};
+
+static void lock(struct kui_app *app)
+{
+    while (__atomic_exchange_n(&app->lock, 1, __ATOMIC_ACQUIRE) != 0)
+        __builtin_ia32_pause();         /* held for a few instructions only */
+}
+
+static void unlock(struct kui_app *app)
+{
+    __atomic_store_n(&app->lock, 0, __ATOMIC_RELEASE);
+}
+
+/* -------------------------------------------------------------- making -- */
+
+int kui_app_create(const struct kui_app_def *def, kui_app **out)
+{
+    if (out == NULL)
+        return -EINVAL;
+    *out = NULL;
+    if (def == NULL || def->size < sizeof *def || def->view == NULL || def->update == NULL ||
+        (def->state_size > 0 && def->state == NULL) || def->state_size > KUI_UNDO_BYTES)
+        return -EINVAL;
+    struct kui_app *app = calloc(1, sizeof *app);
+    if (app == NULL)
+        return -ENOMEM;
+    app->def = *def;
+    if (def->title != NULL) {
+        size_t n = strlen(def->title);
+        app->title = malloc(n + 1);
+        if (app->title == NULL) {
+            free(app);
+            return -ENOMEM;
+        }
+        memcpy(app->title, def->title, n + 1);
+    }
+    app->def.title = app->title;
+    if (def->state_size > 0) {
+        app->before = malloc(def->state_size);
+        if (app->before == NULL) {
+            free(app->title);
+            free(app);
+            return -ENOMEM;
+        }
+    }
+    struct kui_config config = { .size = sizeof config, .max_elements = def->max_elements,
+                                 .text_bytes = def->text_bytes };
+    int e = kui_create(&config, &app->ui);
+    if (e < 0) {
+        free(app->before);
+        free(app->title);
+        free(app);
+        return e;
+    }
+    if (def->theme != NULL)
+        kui_set_theme(app->ui, def->theme);
+    kui_set_scale(app->ui, def->scale != 0 ? def->scale : 100);
+    app->next_timer_id = 1;
+    app->dirty = true;
+    *out = app;
+    return 0;
+}
+
+static void drop_steps(struct step *steps, uint32_t *count)
+{
+    for (uint32_t i = 0; i < *count; i++)
+        free(steps[i].state);
+    *count = 0;
+}
+
+void kui_app_destroy(kui_app *app)
+{
+    if (app == NULL)
+        return;
+    drop_steps(app->undo, &app->undo_count);
+    drop_steps(app->redo, &app->redo_count);
+    kui_destroy(app->ui);
+    free(app->before);
+    free(app->title);
+    free(app);
+}
+
+kui_ui *kui_app_ui(kui_app *app)
+{
+    return app->ui;
+}
+
+void kui_app_set_wake(kui_app *app, void (*wake)(void *user), void *user)
+{
+    lock(app);
+    app->wake = wake;
+    app->wake_user = user;
+    unlock(app);
+}
+
+/* ----------------------------------------------------------- the loop -- */
+
+int kui_app_frame(kui_app *app, int32_t width, int32_t height)
+{
+    if (!app->dirty && width == app->width && height == app->height)
+        return 0;
+    app->dirty = false;
+    app->width = width;
+    app->height = height;
+    kui_begin(app->ui, width, height);
+    app->def.view(app->ui, app->def.state, app->def.user);
+    return kui_end(app->ui);
+}
+
+/* Keep a step: the state before this update, made by message m. */
+static void push_step(struct kui_app *app, const struct kui_msg *m)
+{
+    /* typing goes on in the same box: the step from its first change stays */
+    bool typing = m->what == KUI_WHAT_PRESS && m->text != NULL && m->value == KUI_EDIT_CHANGED;
+    if (typing && app->typing && app->undo_count > 0 && app->redo_count == 0 &&
+        app->undo[app->undo_count - 1].info.element == m->element)
+        return;
+    void *copy = malloc(app->def.state_size);
+    if (copy == NULL) {
+        kui__fail(app->ui, -ENOMEM);    /* the change stays; it can't be undone */
+        app->typing = false;
+        return;
+    }
+    memcpy(copy, app->before, app->def.state_size);
+    /* within the limits: the oldest steps go */
+    uint64_t limit = KUI_UNDO_BYTES / app->def.state_size;
+    if (limit > KUI_UNDO_STEPS)
+        limit = KUI_UNDO_STEPS;
+    if (limit == 0)
+        limit = 1;
+    while (app->undo_count >= limit) {
+        free(app->undo[0].state);
+        memmove(&app->undo[0], &app->undo[1], (app->undo_count - 1) * sizeof app->undo[0]);
+        app->undo_count--;
+    }
+    app->undo[app->undo_count++] = (struct step){
+        .state = copy,
+        .info = { .size = sizeof(struct kui_undo_info), .msg = m->msg, .element = m->element,
+                  .source = m->source, .agent = m->agent },
+    };
+    drop_steps(app->redo, &app->redo_count);
+    app->typing = typing;
+}
+
+static void run_update(struct kui_app *app, const struct kui_msg *m)
+{
+    if (app->def.state_size > 0)
+        memcpy(app->before, app->def.state, app->def.state_size);
+    app->in_update = true;
+    app->undoable = false;
+    app->swapped = false;
+    app->def.update(app, app->def.state, m, app->def.user);
+    app->in_update = false;
+    if (app->undoable)
+        push_step(app, m);
+    else if (m->element != 0)
+        app->typing = false;            /* something else was done meanwhile */
+    app->dirty = true;
+}
+
+/* Every message the frame's elements queued, to update. */
+static void take_messages(struct kui_app *app)
+{
+    struct kui_msg m;
+    while (!app->done && kui_message(app->ui, &m))
+        run_update(app, &m);
+}
+
+/* Undo (or redo): swap the state with the newest step of `from`, keeping
+ * the present on `to`. */
+static int swap_step(struct kui_app *app, struct step *from, uint32_t *from_count,
+                     struct step *to, uint32_t *to_count)
+{
+    if (*from_count == 0 || app->def.state_size == 0)
+        return -ENOENT;
+    struct step s = from[--*from_count];
+    if (app->in_update) {               /* an Undo button's update: its own */
+        app->swapped = true;            /* copy is spent, so it can't be a */
+        app->undoable = false;          /* step itself                     */
+    }
+    /* the present goes where the step was taken from's counterpart; the
+     * step's memory holds it (a swap: no allocation can fail here) */
+    memcpy(app->before, app->def.state, app->def.state_size);
+    memcpy(app->def.state, s.state, app->def.state_size);
+    memcpy(s.state, app->before, app->def.state_size);
+    to[(*to_count)++] = s;
+    app->typing = false;
+    app->dirty = true;
+    return 0;
+}
+
+int kui_undo(kui_app *app)
+{
+    return swap_step(app, app->undo, &app->undo_count, app->redo, &app->redo_count);
+}
+
+int kui_redo(kui_app *app)
+{
+    return swap_step(app, app->redo, &app->redo_count, app->undo, &app->undo_count);
+}
+
+bool kui_undo_peek(const kui_app *app, bool redo, struct kui_undo_info *out)
+{
+    uint32_t count = redo ? app->redo_count : app->undo_count;
+    if (count == 0 || out == NULL)
+        return false;
+    *out = (redo ? app->redo : app->undo)[count - 1].info;
+    return true;
+}
+
+int kui_undoable(kui_app *app)
+{
+    if (!app->in_update || app->def.state_size == 0 || app->swapped)
+        return -EINVAL;
+    app->undoable = true;
+    return 0;
+}
+
+uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
+{
+    if (e != NULL && e->size >= sizeof *e && e->time_ms != 0)
+        app->now = e->time_ms;
+    uint32_t r = kui_event(app->ui, e);
+    if (r & KUI_REBUILD)
+        app->dirty = true;
+    if (!(r & KUI_HANDLED) && e != NULL && e->size >= sizeof *e &&
+        e->kind == KUI_EV_KEY_DOWN && (e->modifiers & KUI_MOD_CTRL) &&
+        !(e->modifiers & KUI_MOD_ALT)) {
+        /* the app's undo: Ctrl+Z; redo: Ctrl+Y or Ctrl+Shift+Z */
+        bool shift = (e->modifiers & KUI_MOD_SHIFT) != 0;
+        if ((e->key == 'z' && !shift && kui_undo(app) == 0) ||
+            ((e->key == 'y' || (e->key == 'z' && shift)) && kui_redo(app) == 0))
+            r |= KUI_HANDLED;
+    }
+    take_messages(app);
+    return r;
+}
+
+void kui_app_close(kui_app *app)
+{
+    if (app->def.close_msg == 0) {
+        kui_quit(app, 0);
+        return;
+    }
+    struct kui_msg m = { .size = sizeof m, .msg = app->def.close_msg,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_CLOSE };
+    run_update(app, &m);
+}
+
+void kui_quit(kui_app *app, int code)
+{
+    if (!app->done) {
+        app->done = true;
+        app->code = code;
+    }
+}
+
+bool kui_app_done(const kui_app *app, int *code)
+{
+    if (app->done && code != NULL)
+        *code = app->code;
+    return app->done;
+}
+
+/* -------------------------------------------------------- timers, posts -- */
+
+int kui_timer_start(kui_app *app, uint32_t msg, uint32_t ms, bool repeat)
+{
+    if (msg == 0 || ms == 0 || ms > TIMER_MAX_MS)
+        return -EINVAL;
+    for (int i = 0; i < KUI_MAX_TIMERS; i++) {
+        struct timer *t = &app->timers[i];
+        if (t->id != 0)
+            continue;
+        t->id = app->next_timer_id;
+        /* ids go up and never repeat while the app runs (2^31 of them) */
+        app->next_timer_id = app->next_timer_id == INT32_MAX ? 1 : app->next_timer_id + 1;
+        t->msg = msg;
+        t->period = repeat ? ms : 0;
+        t->due = app->now + ms;
+        return t->id;
+    }
+    return -E2BIG;
+}
+
+bool kui_timer_stop(kui_app *app, int id)
+{
+    for (int i = 0; i < KUI_MAX_TIMERS; i++)
+        if (id > 0 && app->timers[i].id == id) {
+            app->timers[i].id = 0;
+            return true;
+        }
+    return false;
+}
+
+int kui_post(kui_app *app, uint32_t msg, int64_t value)
+{
+    if (msg == 0)
+        return -EINVAL;
+    lock(app);
+    if (app->post_count == KUI_POSTS) {
+        unlock(app);
+        return -ENOSPC;
+    }
+    uint32_t at = (app->post_head + app->post_count) % KUI_POSTS;
+    app->posts[at].msg = msg;
+    app->posts[at].value = value;
+    app->post_count++;
+    void (*wake)(void *) = app->wake;
+    void *user = app->wake_user;
+    unlock(app);
+    if (wake != NULL)
+        wake(user);
+    return 0;
+}
+
+uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
+{
+    if (now_ms > app->now)
+        app->now = now_ms;
+    /* posts, in order */
+    for (;;) {
+        lock(app);
+        if (app->post_count == 0 || app->done) {
+            unlock(app);
+            break;
+        }
+        uint32_t msg = app->posts[app->post_head].msg;
+        int64_t value = app->posts[app->post_head].value;
+        app->post_head = (app->post_head + 1) % KUI_POSTS;
+        app->post_count--;
+        unlock(app);
+        struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value,
+                             .source = KUI_SOURCE_PROGRAM };
+        run_update(app, &m);
+    }
+    /* timers that are due, the earliest first (one each per tick, so a
+     * repeating timer that fell behind doesn't flood the app) */
+    for (;;) {
+        struct timer *due = NULL;
+        for (int i = 0; i < KUI_MAX_TIMERS; i++) {
+            struct timer *t = &app->timers[i];
+            if (t->id != 0 && t->due <= app->now && (due == NULL || t->due < due->due))
+                due = t;
+        }
+        if (due == NULL || app->done)
+            break;
+        struct kui_msg m = { .size = sizeof m, .msg = due->msg, .value = due->id,
+                             .source = KUI_SOURCE_PROGRAM };
+        if (due->period != 0)
+            due->due = app->now + due->period;
+        else
+            due->id = 0;
+        run_update(app, &m);
+    }
+    uint32_t wait = kui_tick(app->ui, app->now);
+    for (int i = 0; i < KUI_MAX_TIMERS; i++) {
+        const struct timer *t = &app->timers[i];
+        if (t->id == 0)
+            continue;
+        uint64_t left = t->due > app->now ? t->due - app->now : 0;
+        if (left < wait)
+            wait = (uint32_t)left;
+    }
+    return wait;
+}

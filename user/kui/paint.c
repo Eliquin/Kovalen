@@ -132,8 +132,10 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &image, sizeof image);
         put(&k, &n->p.image_version, sizeof n->p.image_version);
     }
-    if (n->kind == KUI_MARK && n->p.mark == KUI_MARK_ARC && n->owner != KUI_NONE)
+    if (n->kind == KUI_MARK && n->p.mark == KUI_MARK_ARC && n->owner != KUI_NONE) {
         put32(&k, (uint32_t)ui->nodes[n->owner].p.value);
+        put32(&k, ui->spin_phase);      /* kui_tick turns it */
+    }
     if (n->kind == KUI_CUSTOM) {
         uintptr_t fn = (uintptr_t)n->painter.paint, user = (uintptr_t)n->painter.user;
         put(&k, &fn, sizeof fn);
@@ -381,6 +383,9 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
             break;
         }
         int32_t turn = n->owner != KUI_NONE ? ui->nodes[n->owner].p.value : n->p.value;
+        turn %= 1000;
+        if (n->owner != KUI_NONE)
+            turn += (int32_t)ui->spin_phase;    /* turned by time (kui_tick) */
         turn %= 1000;
         if (turn < 0)
             turn += 1000;

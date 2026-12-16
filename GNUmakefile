@@ -148,6 +148,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/kui/*.c)) \
+                    build/user/kui/run/kovalen.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
@@ -1044,12 +1045,12 @@ KUI_CORE_HOST_SOURCES := tests/host/kui_core_test.c tests/host/kui_host_fonts.c 
                          user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                          user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c user/gfx/bmp.c
 build/host/kui_core_test: $(KUI_CORE_HOST_SOURCES) $(wildcard user/kui/*.h) user/programs/kuitest_sample.h \
-                          GNUmakefile
+                          user/programs/kui_examples.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
-	    $(KUI_CORE_HOST_SOURCES) -lm -o $@
+	    $(KUI_CORE_HOST_SOURCES) -lm -pthread -o $@
 .PHONY: kui-host-test
 kui-host-test: build/host/kui_test build/host/kui_core_test $(FONTS)
 	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme

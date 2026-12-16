@@ -180,6 +180,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     struct reader r = { data, size, 0 };
+    uint64_t now = 100000;              /* ms: each input's own clock */
     /* the clipboard starts the same for every input, so each replays alike */
     memcpy(clip_text, clip_start, sizeof clip_start - 1);
     clip_size = sizeof clip_start - 1;
@@ -463,6 +464,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             };
             if (ev.key == 13)
                 ev.key = 'a' + byte(&r) % 26;     /* Ctrl+letters too */
+            /* time goes on a little (or not at all, or backwards): double
+             * clicks, and the caret's blink restarting */
+            uint8_t step = byte(&r);
+            now = step == 255 ? now - 1000 : now + step * 4u;
+            ev.time_ms = (step & 1) ? now : 0;
             kui_event(ui, &ev);
             if (!building)
                 check_paint(ui, &inc);
@@ -490,6 +496,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         }
         default:
+            if (byte(&r) & 1) {         /* time passes: the caret, spinners */
+                now += (uint64_t)byte(&r) * 41u;
+                uint32_t wait = kui_tick(ui, now);
+                if (wait != UINT32_MAX && wait > 530)
+                    abort();            /* it never sleeps past a blink */
+                if (!building)
+                    check_paint(ui, &inc);
+                break;
+            }
             kui_set_scale(ui, 100 + byte(&r) % 3 * 50);
             break;
         }

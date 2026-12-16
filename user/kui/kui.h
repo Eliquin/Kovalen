@@ -904,6 +904,8 @@ struct kui_event {
     uint32_t button;
     uint32_t key;                       /* enum kui_key                       */
     uint32_t modifiers;
+    uint64_t time_ms;                   /* when, monotonic ms (0: unknown, so
+                                           no double-clicks are seen)        */
 };
 
 /* What kui_event did. */
@@ -918,9 +920,26 @@ struct kui_event {
  * program's to handle. */
 uint32_t kui_event(kui_ui *ui, const struct kui_event *e);
 
+/* Time passes (TK3; kui_run calls it): the caret blinks while a text box
+ * has the keys (for 10 seconds after the last input, then it stays),
+ * spinners turn. `now_ms` is monotonic. Returns how many ms until it
+ * wants to be called again (UINT32_MAX: not until the next input), and
+ * adds damage for what changed (kui_damage). */
+uint32_t kui_tick(kui_ui *ui, uint64_t now_ms);
+
+/* The pointer's shape over the last frame (for the platform to show). */
+enum kui_cursor {
+    KUI_CURSOR_ARROW = 0,
+    KUI_CURSOR_TEXT,                    /* over a text box's text             */
+    KUI_CURSOR_RESIZE_LR,               /* a splitter between columns         */
+    KUI_CURSOR_RESIZE_UD,               /* ... between rows                   */
+};
+enum kui_cursor kui_cursor(const kui_ui *ui);
+
 /* What a message is (kui_msg.what). */
 #define KUI_WHAT_PRESS     0            /* pressed, toggled, set, edited, chosen */
-#define KUI_WHAT_ACTIVATE  1            /* a list's item: Enter on it         */
+#define KUI_WHAT_ACTIVATE  1            /* a list's item: Enter on it, or a
+                                           double-click                      */
 #define KUI_WHAT_EXPAND    2            /* a tree's item: Right (open it)     */
 #define KUI_WHAT_COLLAPSE  3            /* ... Left (close it)                */
 #define KUI_WHAT_CLOSE     4            /* a layer: Esc, or a click outside it */
@@ -1021,5 +1040,121 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out);
 kui_id kui_focused(const kui_ui *ui);
 /* Elements in the last frame. */
 uint32_t kui_element_count(const kui_ui *ui);
+
+/* --------------------------------------------- the declarative app -- */
+/*
+ * TK3 (TOOLKIT.md section 5): an app is its state, a view that describes
+ * the window for that state, and an update that changes the state for
+ * each message. The toolkit calls view again after every update (and
+ * redraws only what changed), so the app never keeps pointers to
+ * controls.
+ *
+ *     static void view(kui_ui *ui, const void *state, void *user);
+ *     static void update(kui_app *app, void *state, const struct kui_msg *m,
+ *                        void *user);
+ *     int main(void) { struct counter s = {0};
+ *                      return kui_run("Counter", &s, sizeof s, view, update); }
+ *
+ * Messages come from the window's elements (kui_msg: who acted, C2), from
+ * timers (source PROGRAM, value the timer's id) and from kui_post (other
+ * threads, or the app's own later work; source PROGRAM).
+ *
+ * UNDO (C3, docs/AI.md "undo and recovery"): an update that changed the
+ * state in a way a person may want back calls kui_undoable(app). The
+ * toolkit keeps the state as it was before that message (the state must
+ * then be plain data of state_size bytes - no pointers to memory it owns)
+ * and Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) take it back and forth, as do
+ * kui_undo and kui_redo. Typing into one text box is one undo step until
+ * another element changes. Each step remembers who acted, so an agent's
+ * changes can be shown and taken back (kui_undo_peek).
+ *
+ * kui_run opens a window on Kovalen and runs until kui_quit or the
+ * window is closed. The same app runs without a screen through
+ * kui_app_create, kui_app_frame, kui_app_event and kui_app_tick (tests,
+ * an app's --selftest).
+ */
+typedef struct kui_app kui_app;
+typedef void (*kui_view_fn)(kui_ui *ui, const void *state, void *user);
+typedef void (*kui_update_fn)(kui_app *app, void *state, const struct kui_msg *m, void *user);
+
+struct kui_app_def {
+    uint32_t      size;                 /* sizeof(struct kui_app_def)         */
+    const char   *title;                /* the window's (copied by kui_run)   */
+    const char   *icon;                 /* a picture in /res for the taskbar  */
+    int32_t       width, height;        /* the window's first size, points
+                                           (0: 640 x 400)                     */
+    bool          resizable;
+    void         *state;                /* the app's own                       */
+    size_t        state_size;           /* bytes, for undo (0: no undo)       */
+    kui_view_fn   view;
+    kui_update_fn update;
+    void         *user;                 /* given back to view and update      */
+    uint32_t      close_msg;            /* the window's X sends this (the app
+                                           decides: kui_quit); 0: it quits    */
+    const struct kui_theme *theme;      /* NULL: the built-in dark theme      */
+    uint32_t      scale;                /* percent; 0: 100                    */
+    uint32_t      max_elements;         /* kui_config's; 0: the default       */
+    uint32_t      text_bytes;
+};
+
+/* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if
+ * the window was closed - or a negative error before it could start. */
+int kui_run(const char *title, void *state, size_t state_size, kui_view_fn view,
+            kui_update_fn update);
+int kui_run_app(const struct kui_app_def *def);
+
+/* Inside update (or anywhere on the UI thread). */
+void kui_quit(kui_app *app, int code);
+/* The message being handled may be taken back (see UNDO above). 0, or
+ * -EINVAL outside update, without a state_size, or after this update
+ * called kui_undo or kui_redo (an Undo button's message is no step). */
+int  kui_undoable(kui_app *app);
+/* A timer: after `ms` (then every `ms` if repeat) a message `msg` with
+ * value = the timer's id and source PROGRAM. The id (> 0), or -EINVAL
+ * (ms 0 or more than a day, msg 0), -E2BIG (KUI_MAX_TIMERS running). */
+#define KUI_MAX_TIMERS 32
+int  kui_timer_start(kui_app *app, uint32_t msg, uint32_t ms, bool repeat);
+/* Stop timer `id`; true if it was running. */
+bool kui_timer_stop(kui_app *app, int id);
+/* Send the app a message (msg, value, source PROGRAM) from any thread: it
+ * is handled on the UI thread, in order. 0, -EINVAL (msg 0), -ENOSPC (256
+ * waiting already). Only while the app runs: stop the threads that post
+ * before it quits (kui_run frees what kui_post uses when it returns). */
+int  kui_post(kui_app *app, uint32_t msg, int64_t value);
+/* Take back the last undoable step, or do again the last one taken back
+ * (also from update: an Undo button). 0, or -ENOENT (nothing to undo /
+ * redo). */
+int  kui_undo(kui_app *app);
+int  kui_redo(kui_app *app);
+/* What the next undo (or redo) would take back: who did it. */
+struct kui_undo_info {
+    uint32_t size;                      /* sizeof(struct kui_undo_info)       */
+    uint32_t msg;                       /* the message that made the step     */
+    kui_id   element;
+    uint32_t source;                    /* enum kui_source                    */
+    uint32_t agent;
+};
+/* true and *out, or false if there is none. */
+bool kui_undo_peek(const kui_app *app, bool redo, struct kui_undo_info *out);
+kui_ui *kui_app_ui(kui_app *app);
+
+/* Without a window (tests, --selftest): make the app, then describe a
+ * frame of w x h pixels when it needs one (kui_app_frame: 0, or kui_end's
+ * error; it does nothing when nothing changed), give it input
+ * (kui_app_event: the kui_event bits) and time (kui_app_tick: timers,
+ * posts, the caret; the ms until it wants to be called again). The
+ * platform layer (kui_run) does exactly this with a window. */
+int      kui_app_create(const struct kui_app_def *def, kui_app **out);
+void     kui_app_destroy(kui_app *app);
+int      kui_app_frame(kui_app *app, int32_t width, int32_t height);
+uint32_t kui_app_event(kui_app *app, const struct kui_event *e);
+uint32_t kui_app_tick(kui_app *app, uint64_t now_ms);
+/* The window's X: close_msg, or quitting. */
+void     kui_app_close(kui_app *app);
+/* Quitting (kui_quit or closed): true and its code. */
+bool     kui_app_done(const kui_app *app, int *code);
+/* Called (from any thread) when kui_post queued a message, so a sleeping
+ * platform loop wakes; the platform sets it. */
+void     kui_app_set_wake(kui_app *app, void (*wake)(void *user), void *user);
 
 #endif

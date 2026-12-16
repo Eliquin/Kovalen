@@ -1,6 +1,7 @@
 /*
- * kuitest_test.c - runs Kovalen UI's on-Kovalen check: `kuitest
- * --selftest` (user/programs/kuitest.c).
+ * kuitest_test.c - runs Kovalen UI's on-Kovalen checks: `kuitest
+ * --selftest` (user/programs/kuitest.c), and the two example apps'
+ * self-tests (kuicounter, kuitodo: TK3).
  *
  * kuitest reads the shipped themes from /res/themes, draws the toolkit's
  * sample window in the dark and light themes at 100% and 150% with the
@@ -15,6 +16,12 @@
 #include "proc/programs.h"
 #include "test/ktest.h"
 #include "fs/vfs.h"
+#include "drivers/screen.h"
+#include "drivers/timer.h"
+#include "input/input.h"
+#include "sched/thread.h"
+#include "abi/program.h"
+#include "proc/port.h"
 
 #define GOLDEN_FOLDER "/disk/Kovalen Golden"
 
@@ -51,4 +58,100 @@ KTEST(the_toolkit_draws_its_sample_as_on_the_host)
 KTEST(the_toolkit_test_refuses_unknown_arguments)
 {
     KCHECK_EQ(RUN("kuitest", "--no-such-option"), 2);
+}
+
+/* TK3: the declarative apps (user/programs/kui_examples.h) run on Kovalen
+ * without a screen - state, view, update, timers and undo, the same code
+ * kui_run drives in a window. */
+KTEST(the_toolkit_counter_example_runs)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("kuicounter", &image, &size));
+    KCHECK_EQ(RUN("kuicounter", "--selftest"), 0);
+    KCHECK_EQ(RUN("kuicounter", "--bad"), 2);
+}
+
+KTEST(the_toolkit_todo_example_runs)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("kuitodo", &image, &size));
+    KCHECK_EQ(RUN("kuitodo", "--selftest"), 0);
+}
+
+/* TK3: kui_run with a real window. The desktop runs; `kuitodo
+ * --window-test` opens its window and writes /tmp/kuitodo.ready; we then
+ * press keys as the keyboard driver would - Tab (the text box), "milk",
+ * Enter (added), Ctrl+Z (undone) - and it exits 0 once its view has seen
+ * both (its own timer checks). This is the whole path: the window, the
+ * keys turned into characters and shortcuts, the loop, a timer, undo. */
+static bool todo_ready(void)
+{
+    struct file_info info;
+    return vfs_stat("/tmp/kuitodo.ready", &info) == 0;
+}
+
+static void press(uint32_t key)
+{
+    input_report_key(key, true);
+    input_report_key(key, false);
+    thread_sleep_ms(40);
+}
+
+KTEST(the_toolkit_runs_an_app_in_a_window)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    vfs_unlink("/tmp/kuitodo.ready");
+    input_reset_state();
+    static const char *const desktop_argv[] = { "desktop" };
+    struct process *desktop;
+    KCHECK_EQ(process_spawn_flags("desktop", desktop_argv, 1, NULL, "/", SPAWN_FOREGROUND,
+                                  &desktop), 0);
+    if (desktop == NULL)
+        return;
+    /* until it publishes its port: a program started before that finds no
+     * desktop and tries the screen itself, which is busy (frames_test.c) */
+    for (int i = 0; i < 200; i++) {
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    static const char *const argv[] = { "kuitodo", "--window-test" };
+    struct process *app = NULL;
+    KCHECK_EQ(process_spawn("kuitodo", argv, 2, NULL, &app), 0);
+    int code = -1;
+    if (app != NULL) {
+        for (int i = 0; i < 400 && !todo_ready(); i++)
+            thread_sleep_ms(50);
+        KCHECK(todo_ready());
+        thread_sleep_ms(300);           /* the window has the keyboard */
+        press(KEY_TAB);
+        press(KEY_M);
+        press(KEY_I);
+        press(KEY_L);
+        press(KEY_K);
+        press(KEY_ENTER);
+        input_report_key(KEY_LEFT_CTRL, true);
+        press(KEY_Z);
+        input_report_key(KEY_LEFT_CTRL, false);
+        if (process_wait(app, &code, false, timer_deadline_ms(25000)) != 0) {
+            process_kill(app);
+            process_wait(app, &code, false, WAIT_FOREVER);
+            code = -1;
+        }
+        process_release(app);
+    }
+    KCHECK_EQ(code, 0);
+    process_kill(desktop);
+    int desktop_code;
+    process_wait(desktop, &desktop_code, false, timer_deadline_ms(5000));
+    process_set_foreground(0);
+    process_release(desktop);
+    vfs_unlink("/tmp/kuitodo.ready");
+    input_reset_state();
 }
