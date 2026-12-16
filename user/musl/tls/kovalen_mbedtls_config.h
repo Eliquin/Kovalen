@@ -51,6 +51,12 @@
 #define MBEDTLS_CHACHAPOLY_C
 #define MBEDTLS_CIPHER_C
 #define MBEDTLS_MD_C
+/* SHA-1 only so that certificates SIGNED with it can be parsed: three of
+ * Mozilla's roots sign themselves with it, and a root's own signature is
+ * never checked. Every signature that IS checked must be SHA-256 or better
+ * (Mbed TLS's default certificate profile; the TLS tests' "sha1" server is
+ * refused), and no suite or signature algorithm we offer uses SHA-1. */
+#define MBEDTLS_SHA1_C
 #define MBEDTLS_SHA224_C              /* SHA-256's code builds both */
 #define MBEDTLS_SHA256_C
 #define MBEDTLS_SHA384_C

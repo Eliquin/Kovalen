@@ -54,6 +54,12 @@ switched on there is not compiled in at all.
 - **Groups:** X25519, P-256, P-384, P-521.
 - **Certificates:** Mbed TLS's default profile: SHA-256 or better, RSA of
   2048 bits or more, the curves above. A SHA-1-signed chain is refused.
+  SHA-1 is compiled in for one reason only: three of Mozilla's roots sign
+  themselves with it, and Mbed TLS can't even parse a certificate whose
+  signature algorithm it lacks. A root's own signature is never checked,
+  and no signature that is checked may use SHA-1 (the profile, and the
+  signature algorithms we offer, which have none). The first test run
+  found this: `tlstest unit` checks that all 113 roots parse.
 
 ## 4. Trust: the rules no program can change
 
