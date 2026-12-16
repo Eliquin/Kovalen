@@ -2411,6 +2411,34 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   `boot`-style output, read with SYS_HWINFO where it fits. The mutex
   spin budget (MUTEX_SPIN_NS, 50 us) is measured with the counters, not
   made a knob without numbers.
+- [ ] G4b `src/abi` follow-up (owner, 16 December 2026; after G2c): a
+  fresh outside review ("don't redesign"), checked against the code.
+  True and fixed at once: abi/thread.h still said a futex is private to
+  its program even in shared memory, which K42 changed (abi/memory.h
+  was right); the comment now says which futex an address names. True,
+  to do: 1. clear_id_at_exit (syscall_thread.c) skips the futex wake
+  silently when the clear-ID word can't be written (unmapped or made
+  read-only before the thread ends), so a joiner can wait for good:
+  wake the sleepers anyway, log it once per program, document it in
+  abi/thread.h, and test both cases plus the normal join. 2. The
+  reserved-fields rule (APPS-SDK.md "Reserved fields and unused
+  arguments") checked for every operation by a table-driven KTEST that
+  passes a non-zero unused argument or reserved field to each and wants
+  -EINVAL; unknown flag bits refused everywhere. 3. abi_probe_test grown
+  into a compatibility suite: every v1 system call and operation family,
+  their main error cases, reserved fields; and a few small v1 programs
+  kept as prebuilt test binaries (made by a script from a pinned source,
+  not committed as binaries) run on every new kernel. 4. APPS-SDK.md
+  section 1 says in words that a field's or call's meaning never
+  changes within a version, and gives hwinfo.h's "growing without
+  breaking" rule (header size and version, append only, smaller
+  structures get the start) as the rule for every structure that grows.
+  5. MUSL.md: a table of what is Linux behaviour, Linux-like with
+  Kovalen's meaning (EAGAIN/ETIMEDOUT, restarts, sockets, files), and
+  Kovalen's own. Already there (the review's own suggestions): the
+  version policy (APPS-SDK.md section 1: lock, N-1 kept until
+  KOVALEN_NOTE_ABI_MIN), hwinfo's size/version rule, the reserved-field
+  rule itself.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
