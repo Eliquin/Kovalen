@@ -117,8 +117,15 @@
  * twice the CPU time, and every waiting level's pass is eventually the
  * smallest. Weights: idle 1, low 4, normal 16, high 32.
  * A level that was empty can't save up turns: when it gets a thread
- * again, its pass is moved up to the current "time" (the pass of the last
- * turn given), so it competes from now on, it doesn't get a burst.
+ * again, its pass is moved up to the current "time", so it competes from
+ * now on, it doesn't get a burst. The current time is the pass of the
+ * last turn given - plus what the thread running now has used since, at
+ * its level's stride (G2b, from an outside review): a thread that runs
+ * alone is charged only when it leaves the CPU, so without that a level
+ * joining after a long lone run (charged up to STRIDE_CAP_NS at once)
+ * started up to a second of CPU time behind and had the CPU to itself
+ * until it caught up. The running thread's part is read from the CPU's
+ * last tick (rq_pass_now), so it is exact to a tick and needs no clock.
  * Within one level threads take turns in order (round robin). Across CPUs
  * the shares hold because balancing evens out the WEIGHT on each CPU.
  * A thread woken at a level above what its CPU is running makes that CPU
@@ -383,13 +390,45 @@ void sched_assert_may_block(void)
  * One run queue (its lock held)
  * -------------------------------------------------------------------------- */
 
+/* What `ran_ns` of CPU time adds to level `level`'s pass (capped). */
+static uint64_t stride_charge(uint8_t level, uint64_t ran_ns)
+{
+    if (ran_ns > STRIDE_CAP_NS)
+        ran_ns = STRIDE_CAP_NS;
+    return ran_ns * (STRIDE_BIG / level_weight[level]) / STRIDE_SLICE_NS;
+}
+
+/*
+ * The current "time" of rq (locked), for a level that joins (SHARING
+ * BETWEEN THE LEVELS): the pass of the last turn given, or - if larger -
+ * the running thread's level's pass with what that thread has used so
+ * far, up to its CPU's last tick, charged as its switch will charge it.
+ * c->current and switched_at_ns change only under rq's lock.
+ */
+static uint64_t rq_pass_now(struct run_queue *rq)
+{
+    uint64_t pass = rq->pass_now;
+    struct cpu *c = cpu_at(rq->index);
+    const struct thread *running = c != NULL ? c->current : NULL;
+    if (running == NULL || running == c->idle || running->priority >= SCHED_PRIORITY_LEVELS)
+        return pass;
+    uint64_t tick = __atomic_load_n(&rq->last_tick_ns, __ATOMIC_RELAXED);
+    uint64_t ran = tick > rq->switched_at_ns ? tick - rq->switched_at_ns : 0;
+    uint64_t running_pass = rq->level_pass[running->priority] +
+                            stride_charge(running->priority, ran);
+    return running_pass > pass ? running_pass : pass;
+}
+
 static void rq_push(struct run_queue *rq, struct thread *t)
 {
     KASSERT(t->priority < SCHED_PRIORITY_LEVELS);
     struct list_node *queue = &rq->levels[t->priority];
     /* An empty level joins at the current time: no saved-up turns. */
-    if (list_empty(queue) && rq->level_pass[t->priority] < rq->pass_now)
-        rq->level_pass[t->priority] = rq->pass_now;
+    if (list_empty(queue)) {
+        uint64_t now = rq_pass_now(rq);
+        if (rq->level_pass[t->priority] < now)
+            rq->level_pass[t->priority] = now;
+    }
     list_push_back(queue, &t->run_node);
     t->cpu = (int32_t)rq->index;
     __atomic_store_n(&rq->ready, rq->ready + 1, __ATOMIC_RELAXED);
@@ -437,9 +476,7 @@ static void charge_level(struct run_queue *rq, const struct thread *t, uint64_t 
         return;
     if (list_empty(&rq->levels[level]) && rq->level_pass[level] < rq->pass_now)
         rq->level_pass[level] = rq->pass_now;
-    if (ran_ns > STRIDE_CAP_NS)
-        ran_ns = STRIDE_CAP_NS;
-    uint64_t charge = ran_ns * (STRIDE_BIG / level_weight[level]) / STRIDE_SLICE_NS;
+    uint64_t charge = stride_charge(level, ran_ns);
     rq->level_pass[level] += charge ? charge : 1;
 }
 
