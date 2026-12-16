@@ -19,11 +19,31 @@
  * Everyone may look at the status and the places; the kernel answers
  * -EPERM to anyone but root for DISALLOW and EVENTS, and the page greys
  * those out for others.
+ *
+ * YOUR OWN RANDOMNESS (owner, 16 December 2026: no other system lets a
+ * person see and add to their keys' randomness; it must be honest)
+ *   HWINFO_RANDOM        what the kernel's random generator is built on:
+ *                        ready or not and from what, the saved seed, what
+ *                        the keyboard and the mouse earned and their health
+ *   SECURITY_RANDOM_FOLD the person's input folded into a new key now
+ * "Add my randomness" opens a training area: the person moves the mouse
+ * in it and types anything. The kernel sees every event on its own input
+ * path, judges it, and credits the irregular ones within each source's
+ * cap; the page only shows what the input EARNED since the start (read
+ * ~10 times a second) and never what was typed - the keys go nowhere but
+ * a count. At 256 bits, or at Done, it asks for the fold and says "A new
+ * key was made from your input". Cancel folds nothing; nothing is lost
+ * either: every event was mixed into the pool anyway, and goes into the
+ * key at the generator's next reseed.
  */
 #include "settingsapp.h"
 #include "security.h"
 
-enum { ID_REMOVE = 1 };
+enum { ID_REMOVE = 1, ID_RANDOM_START, ID_RANDOM_DONE, ID_RANDOM_CANCEL };
+
+#define TRAIN_H          168        /* the training area's height          */
+#define TRAIN_LOOK_MS    100        /* the kernel's counts, while training */
+#define FOLD_RETRY_MS    400        /* "once a second": ask again           */
 
 #define EVENTS_SHOWN 8
 
@@ -35,6 +55,55 @@ static struct security_event events[EVENTS_SHOWN];
 static int event_count;
 static bool root;
 static char error[120];
+
+/* Your own randomness. */
+static struct hwinfo_random random_now, random_start;
+static struct randomness_view view;
+static struct gfx_rect train_area;      /* window coordinates; w 0: none   */
+static uint64_t next_look;              /* while training or folding       */
+
+/* The kernel's answer into random_now; false if it gave none. */
+static bool read_random(void)
+{
+    memset(&random_now, 0, sizeof random_now);
+    long n = hwinfo(HWINFO_RANDOM, &random_now, sizeof random_now, 0);
+    return n >= (long)offsetof(struct hwinfo_random, sources);
+}
+
+/* The view's numbers from random_now (and the start's, while training). */
+static void update_view(void)
+{
+    const struct hwinfo_random *r = &random_now;
+    view.ready = (r->flags & HWINFO_RANDOM_READY) != 0;
+    view.cpu_counted = (r->flags & HWINFO_RANDOM_CPU_COUNTED) != 0;
+    view.cpu_untrusted = (r->flags & HWINFO_RANDOM_CPU_UNTRUSTED) != 0;
+    view.cpu_source = r->cpu_source;
+    view.seed_state = r->seed_state;
+    view.seed_trusted = (r->flags & HWINFO_RANDOM_SEED_TRUSTED) != 0;
+    view.jitter_bits = r->jitter_bits;
+    uint64_t eighths = 0;
+    for (uint32_t i = 0; i < r->source_count && i < HWINFO_RANDOM_SOURCES_MAX; i++)
+        eighths += r->sources[i].earned_eighths;
+    view.input_bits = eighths / 8 > UINT32_MAX ? UINT32_MAX : (uint32_t)(eighths / 8);
+    view.goal_bits = RANDOMNESS_GOAL_BITS;
+    uint32_t caps = 0;
+    for (int i = 0; i < 2; i++) {
+        bool there = (uint32_t)i < r->source_count;
+        view.source[i].cap = there ? r->sources[i].cap_bits_per_s : 0;
+        view.source[i].healthy = !there || r->sources[i].health == HWINFO_RANDOM_HEALTH_GOOD;
+        view.source[i].earned_bits = randomness_earned_bits(&random_start, r, i);
+        if (view.source[i].healthy)
+            caps += view.source[i].cap;
+    }
+    view.earned_bits = randomness_earned_bits(&random_start, r, -1);
+    view.seconds_left = randomness_seconds_left(view.earned_bits, view.goal_bits, caps);
+}
+
+static void look_again(void)
+{
+    view.known = read_random();
+    update_view();
+}
 
 static void read_all(void)
 {
@@ -67,6 +136,7 @@ static void enter(void)
 {
     error[0] = '\0';
     read_all();
+    look_again();
 }
 
 static bool tick(void)
@@ -74,9 +144,311 @@ static bool tick(void)
     struct security_status before = status;
     int before_places = place_count;
     read_all();
+    struct randomness_view old = view;
+    if (view.stage != RANDOMNESS_TRAINING && view.stage != RANDOMNESS_FOLDING)
+        look_again();                   /* (training reads it more often) */
     return before.flags != status.flags || before.places != status.places ||
            before.last_event != status.last_event || before.service_pid != status.service_pid ||
-           before_places != place_count;
+           before_places != place_count || old.ready != view.ready ||
+           old.seed_state != view.seed_state || old.input_bits != view.input_bits;
+}
+
+/* ------------------------------------------------- your own randomness -- */
+
+static void start_training(void)
+{
+    if (!read_random()) {
+        view.known = false;
+        view.stage = RANDOMNESS_FAILED;
+        view.error = -ENOSYS;
+        return;
+    }
+    random_start = random_now;
+    view.known = true;
+    view.stage = RANDOMNESS_TRAINING;
+    view.trail_count = 0;
+    view.error = 0;
+    update_view();
+    next_look = uptime_ms() + TRAIN_LOOK_MS;
+    app_work_soon();
+}
+
+/* Ask the kernel to fold it in: done, or (once a second) again soon. */
+static void fold(void)
+{
+    int err = security_random_fold();
+    if (err == 0) {
+        view.stage = RANDOMNESS_DONE;
+        look_again();
+        return;
+    }
+    if (err == -EAGAIN) {
+        view.stage = RANDOMNESS_FOLDING;
+        next_look = uptime_ms() + FOLD_RETRY_MS;
+        app_work_soon();
+        return;
+    }
+    view.stage = RANDOMNESS_FAILED;
+    view.error = err;
+}
+
+/* Background work while training: the kernel's counts, ~10 times a
+ * second; the goal reached: the fold. */
+static uint64_t work(uint64_t now)
+{
+    if (view.stage != RANDOMNESS_TRAINING && view.stage != RANDOMNESS_FOLDING)
+        return UINT64_MAX;
+    if (now < next_look)
+        return next_look;
+    if (view.stage == RANDOMNESS_FOLDING) {
+        fold();
+        app_redraw();
+        return view.stage == RANDOMNESS_FOLDING ? next_look : UINT64_MAX;
+    }
+    uint32_t before = view.earned_bits;
+    bool healthy[2] = { view.source[0].healthy, view.source[1].healthy };
+    view.known = read_random();
+    update_view();
+    if (view.earned_bits >= view.goal_bits)
+        fold();
+    if (view.earned_bits != before || healthy[0] != view.source[0].healthy ||
+        healthy[1] != view.source[1].healthy || view.stage != RANDOMNESS_TRAINING)
+        app_redraw();
+    next_look = now + TRAIN_LOOK_MS;
+    return view.stage == RANDOMNESS_TRAINING || view.stage == RANDOMNESS_FOLDING ? next_look
+                                                                                  : UINT64_MAX;
+}
+
+/* The pointer in the training area leaves a trail (it is the kernel that
+ * hears the movement; the trail only shows the person it is seen). */
+static void pointer(int32_t x, int32_t y)
+{
+    if (view.stage != RANDOMNESS_TRAINING || train_area.w <= 0 ||
+        !gfx_rect_contains(train_area, x, y))
+        return;
+    if (view.trail_count == RANDOMNESS_TRAIL_MAX) {
+        memmove(view.trail[0], view.trail[1], sizeof view.trail[0] * (RANDOMNESS_TRAIL_MAX - 1));
+        view.trail_count--;
+    }
+    view.trail[view.trail_count][0] = (int16_t)(x - train_area.x);
+    view.trail[view.trail_count][1] = (int16_t)(y - train_area.y);
+    view.trail_count++;
+    app_redraw();
+}
+
+/* While training every key is the person's input to the kernel: none of
+ * them works a control (Tab still leaves, Esc cancels). Nothing typed is
+ * kept or shown. */
+static bool key_press(const struct input_event *e)
+{
+    if (view.stage != RANDOMNESS_TRAINING)
+        return false;
+    if (e->key == KEY_TAB)
+        return false;
+    /* Done and Cancel by the keyboard: Space or Enter on the one Tab
+     * reached (shown with its ring) still presses it. */
+    bool on_button = controls.focus_visible && (control_focused(ID_RANDOM_DONE, 0) ||
+                                                control_focused(ID_RANDOM_CANCEL, 0));
+    if (on_button && (e->key == KEY_SPACE || e->key == KEY_ENTER || e->key == KEY_KP_ENTER))
+        return false;
+    if (e->key == KEY_ESCAPE && e->action != KEY_ACTION_RELEASE) {
+        view.stage = RANDOMNESS_CANCELLED;
+        return true;
+    }
+    return true;
+}
+
+static void card_text(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
+                      const char *text, uint32_t color)
+{
+    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, w, fonts.normal->line_height), text,
+                     GFX_ALIGN_LEFT, color);
+}
+
+/* A thin bar, accent all the way (no warning colours: full is good). */
+static void progress_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t value, uint32_t goal)
+{
+    gfx_fill_round_rect(s, r, r.h / 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
+    int32_t w = goal == 0 ? 0 : value >= goal ? r.w : (int32_t)((int64_t)r.w * value / goal);
+    if (w > 0 && w < r.h)
+        w = r.h;
+    if (w > 0)
+        gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y, w, r.h), r.h / 2, COLOR_ACCENT);
+}
+
+int32_t randomness_draw(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
+                        const struct randomness_view *v, struct gfx_rect *area)
+{
+    if (area != NULL)
+        *area = gfx_rect_make(0, 0, 0, 0);
+    y = draw_heading(s, x, y, w, "Your own randomness");
+    if (!v->known) {
+        return draw_note(s, x, y, w, "This kernel doesn't say what its random generator is "
+                                     "built on.") + GAP_SECTION;
+    }
+    /* What it stands on now. */
+    struct hwinfo_random as_now;
+    memset(&as_now, 0, sizeof as_now);
+    as_now.flags = (v->ready ? HWINFO_RANDOM_READY : 0) |
+                   (v->cpu_counted ? HWINFO_RANDOM_CPU_COUNTED : 0) |
+                   (v->seed_trusted ? HWINFO_RANDOM_SEED_TRUSTED : 0);
+    as_now.cpu_source = v->cpu_source;
+    as_now.input_bits = v->input_bits;
+    as_now.jitter_bits = v->jitter_bits;
+    as_now.ready_bits = RANDOMNESS_GOAL_BITS;
+    char status_line[96], input_line[64];
+    randomness_status_text(&as_now, status_line, sizeof status_line);
+    snprintf(input_line, sizeof input_line, "%u bit%s earned since startup", v->input_bits,
+             v->input_bits == 1 ? "" : "s");
+    struct gfx_rect card = gfx_rect_make(x, y, w, 3 * ROW_H);
+    draw_card(s, card);
+    draw_row(s, gfx_rect_make(x, y, w, ROW_H), "Random generator", status_line, NULL);
+    draw_status_dot(s, (float)(x + w - CARD_PAD - 4), (float)y + ROW_H / 2.0f,
+                    v->ready ? COLOR_GOOD : COLOR_WARNING);
+    draw_separator(s, x + CARD_PAD, y + ROW_H, w - 2 * CARD_PAD);
+    draw_row(s, gfx_rect_make(x, y + ROW_H, w, ROW_H), "Saved seed",
+             randomness_seed_text(v->seed_state), NULL);
+    draw_separator(s, x + CARD_PAD, y + 2 * ROW_H, w - 2 * CARD_PAD);
+    draw_row(s, gfx_rect_make(x, y + 2 * ROW_H, w, ROW_H), "Your input", input_line, NULL);
+    y += 3 * ROW_H + GAP_AFTER_CARD;
+
+    const char *why = v->cpu_counted
+        ? "The processor's own generator already seeds Kovalen. Your movements and typing are "
+          "mixed in on top of it, so even a flaw in the processor's generator would not be "
+          "enough to predict your keys."
+        : v->cpu_untrusted
+        ? "Kovalen was started not to count on the processor's generator "
+          "(random.trust_cpu=off), so your movements and typing are what make your keys "
+          "unpredictable."
+        : "This processor has no generator Kovalen counts on, so your movements and typing are "
+          "what make your keys unpredictable.";
+    y = draw_note(s, x, y, w, why) + 12;
+
+    char line[160];
+    switch (v->stage) {
+    case RANDOMNESS_IDLE:
+    case RANDOMNESS_CANCELLED:
+    case RANDOMNESS_FAILED: {
+        if (v->stage == RANDOMNESS_CANCELLED)
+            y = draw_note(s, x, y, w, "Stopped without making a new key. Nothing is lost: "
+                          "everything you typed and moved was mixed in anyway, and goes into "
+                          "the next key the generator makes.") + 10;
+        if (v->stage == RANDOMNESS_FAILED) {
+            snprintf(line, sizeof line, "No new key was made: %s.",
+                     v->error == -EPERM ? "only the person logged in can do this"
+                     : v->error == -EACCES ? "an agent may not do this"
+                     : error_name(v->error));
+            y = draw_note(s, x, y, w, line) + 10;
+        }
+        const char *label = "Add my randomness";
+        int32_t bw = button_width(label);
+        ui_button(s, gfx_rect_make(x, y, bw, LOOK_BUTTON_H), ID_RANDOM_START, 0, label,
+                  BUTTON_PRIMARY, true);
+        anchor_add("Add my randomness", gfx_rect_make(x, y, w, LOOK_BUTTON_H));
+        y += LOOK_BUTTON_H + 10;
+        y = draw_note(s, x, y, w, "Takes about 20 seconds or more: the kernel counts at most "
+                      "4 bits a second from the keyboard and 8 from the mouse, and only for "
+                      "input that isn't regular.");
+        return y + GAP_SECTION;
+    }
+    case RANDOMNESS_DONE: {
+        struct gfx_rect done = gfx_rect_make(x, y, w, ROW_H);
+        draw_card(s, done);
+        draw_check_badge(s, (float)(x + CARD_PAD + 9), (float)y + ROW_H / 2.0f, 9.0f);
+        snprintf(line, sizeof line, "%u bits your input earned were folded in at once",
+                 v->earned_bits);
+        draw_row(s, gfx_rect_make(x + 24, y, w - 24, ROW_H), "A new key was made from your input",
+                 line, NULL);
+        y += ROW_H + GAP_AFTER_CARD;
+        const char *label = "Add more";
+        int32_t bw = button_width(label);
+        ui_button(s, gfx_rect_make(x, y, bw, LOOK_BUTTON_H), ID_RANDOM_START, 0, label,
+                  BUTTON_NORMAL, true);
+        return y + LOOK_BUTTON_H + GAP_SECTION;
+    }
+    case RANDOMNESS_TRAINING:
+    case RANDOMNESS_FOLDING:
+        break;
+    }
+
+    /* The training area: a field to move in, the trail, the bar. */
+    struct gfx_rect a = gfx_rect_make(x, y, w, TRAIN_H);
+    draw_card(s, a);
+    struct gfx_rect field = gfx_rect_make(x + CARD_PAD, y + CARD_PAD, w - 2 * CARD_PAD,
+                                          TRAIN_H - 2 * CARD_PAD - 30);
+    gfx_fill_round_rect(s, field, 8, COLOR_FIELD);
+    gfx_draw_round_rect(s, field, 8, 1, COLOR_FIELD_BORDER);
+    anchor_add("Training area", a);
+    if (area != NULL)
+        *area = field;
+    if (v->trail_count == 0) {
+        gfx_draw_text_in(s, fonts.normal, field,
+                         "Move the mouse here, and type anything - the keys go nowhere",
+                         GFX_ALIGN_CENTER, COLOR_TEXT_3);
+    } else {
+        struct gfx_rect saved = s->clip;
+        s->clip = gfx_rect_intersect(saved, field);
+        for (int i = 1; i < v->trail_count; i++) {
+            /* Older parts fainter. */
+            uint32_t alpha = (uint32_t)(0x30 + 0xC0 * i / v->trail_count);
+            gfx_draw_line_smooth(s, (float)(field.x + v->trail[i - 1][0]),
+                                 (float)(field.y + v->trail[i - 1][1]),
+                                 (float)(field.x + v->trail[i][0]),
+                                 (float)(field.y + v->trail[i][1]), 2.0f,
+                                 gfx_rgba(0x2D, 0x7D, 0xD2, alpha));
+        }
+        const int16_t *last = v->trail[v->trail_count - 1];
+        gfx_fill_circle(s, (float)(field.x + last[0]), (float)(field.y + last[1]), 4.0f,
+                        COLOR_ACCENT);
+        s->clip = saved;
+    }
+    int32_t by = field.y + field.h + 12;
+    if (v->stage == RANDOMNESS_FOLDING)
+        snprintf(line, sizeof line, "%u of %u bits - making the new key...", v->earned_bits,
+                 v->goal_bits);
+    else
+        snprintf(line, sizeof line, "%u of %u bits earned", v->earned_bits, v->goal_bits);
+    card_text(s, field.x, by - 2, field.w / 2, line, COLOR_TEXT);
+    if (v->stage == RANDOMNESS_TRAINING && v->seconds_left > 0) {
+        snprintf(line, sizeof line, "at least %u s more", v->seconds_left);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(field.x + field.w / 2, by - 2,
+                                                         field.w / 2, fonts.normal->line_height),
+                         line, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+    }
+    progress_bar(s, gfx_rect_make(field.x, by + fonts.normal->line_height + 2, field.w, 6),
+                 v->earned_bits, v->goal_bits);
+    y += TRAIN_H + GAP_AFTER_CARD;
+
+    /* Each source: its health, what it earned, its cap. */
+    static const char *const names[2] = { "Keyboard", "Mouse" };
+    card = gfx_rect_make(x, y, w, 2 * ROW_H);
+    draw_card(s, card);
+    for (int i = 0; i < 2; i++) {
+        char detail[120], value[32];
+        if (v->source[i].healthy)
+            snprintf(detail, sizeof detail, "Healthy - earns at most %u bits a second",
+                     v->source[i].cap);
+        else
+            snprintf(detail, sizeof detail, "Failed a health test: earns nothing until its "
+                     "timing looks like a person's again");
+        snprintf(value, sizeof value, "%u bit%s", v->source[i].earned_bits,
+                 v->source[i].earned_bits == 1 ? "" : "s");
+        if (i > 0)
+            draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        draw_row(s, gfx_rect_make(x, y, w, ROW_H), names[i], detail, value);
+        y += ROW_H;
+    }
+    y += GAP_AFTER_CARD;
+    int32_t bw = button_width("Done");
+    ui_button(s, gfx_rect_make(x, y, bw, LOOK_BUTTON_H), ID_RANDOM_DONE, 0, "Done",
+              BUTTON_PRIMARY, v->stage == RANDOMNESS_TRAINING && v->earned_bits > 0);
+    int32_t cw = button_width("Cancel");
+    ui_button(s, gfx_rect_make(x + bw + 10, y, cw, LOOK_BUTTON_H), ID_RANDOM_CANCEL, 0, "Cancel",
+              BUTTON_NORMAL, v->stage == RANDOMNESS_TRAINING);
+    y += LOOK_BUTTON_H + 10;
+    y = draw_note(s, x, y, w, "Only how irregular your input is counts - never which keys. "
+                  "Done (or the goal) folds what it earned into a new key at once.");
+    return y + GAP_SECTION;
 }
 
 static const char *event_name(uint32_t kind)
@@ -181,6 +553,9 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     anchor_add("Security service", gfx_rect_make(x, y, w, 40));
     y = draw_table(s, x, y, w, labels, values, 5) + GAP_SECTION;
 
+    /* Your own randomness. */
+    y = randomness_draw(s, x, y, w, &view, &train_area);
+
     /* The log. */
     y = draw_heading(s, x, y, w, "Security log");
     anchor_add("Security log", gfx_rect_make(x, y, w, 40));
@@ -218,7 +593,13 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
 static void activate(int id, int value)
 {
-    if (id == ID_REMOVE && value >= 0 && value < place_count) {
+    if (id == ID_RANDOM_START) {
+        start_training();
+    } else if (id == ID_RANDOM_DONE && view.stage == RANDOMNESS_TRAINING) {
+        fold();
+    } else if (id == ID_RANDOM_CANCEL && view.stage == RANDOMNESS_TRAINING) {
+        view.stage = RANDOMNESS_CANCELLED;
+    } else if (id == ID_REMOVE && value >= 0 && value < place_count) {
         int err = security_disallow(places[value].path);
         if (err == 0)
             error[0] = '\0';
@@ -236,10 +617,16 @@ const struct page page_security = {
     .key = "security",
     .keywords = "Trusted places|Execution control=Trusted places|Allowed places=Trusted places|"
                 "Security service|Account store=Security service|Security log|"
-                "Events=Security log|Refused programs=Trusted places",
+                "Events=Security log|Refused programs=Trusted places|"
+                "Your own randomness|Random generator=Your own randomness|"
+                "Entropy=Your own randomness|Saved seed=Your own randomness|"
+                "Add my randomness",
     .icon = ICON_SECURITY,
     .enter = enter,
     .draw = draw,
     .activate = activate,
+    .key_press = key_press,
     .tick = tick,
+    .work = work,
+    .pointer = pointer,
 };

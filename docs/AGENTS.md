@@ -87,7 +87,10 @@ is the person's").
 debt): the screen, the keyboard and mouse, the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
 clock, the list of programs and their details, the services (a port
-looked up or published by name), the network's settings. And it may
+looked up or published by name), the network's settings, and folding
+the person's randomness into a new key (`SECURITY_RANDOM_FOLD`: the
+person's own act in Settings, never a loop's; what the generator is built
+on stays readable through `HWINFO_RANDOM`, as of up to a second ago). And it may
 signal, suspend, re-prioritise or end only programs of the same agent.
 
 ### 2.1 Folders

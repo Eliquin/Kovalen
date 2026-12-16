@@ -21,6 +21,7 @@
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
+#include "test/ktest.h"                 /* ktest_is_running: the test hooks */
 
 #define READY_BITS        256           /* credited before READY */
 #define RESEED_MS         60000         /* reseed at least this often ... */
@@ -48,8 +49,16 @@ static uint64_t reseeded_ms;
 static uint64_t reseeds;
 static uint64_t event_bits_credited;    /* whole bits of event credit used */
 static bool trust_cpu = true;
+static bool trust_jitter = true;        /* random.trust_jitter=off: mixed, not counted */
 static bool initialised;
 static bool warned_early;
+/* Where the credit came from (whole bits, saturating), and the history
+ * HWINFO_RANDOM shows. */
+static uint32_t credited_cpu, credited_jitter, credited_input, credited_seed;
+static uint64_t ready_ms;               /* uptime it became ready; 0: not  */
+static uint64_t folds, last_fold_ms;    /* random_fold_now                 */
+static bool     folded;                 /* last_fold_ms means something    */
+static uint64_t seeds_mixed, seeds_counted;
 
 /* Lock-free: from interrupt handlers. */
 static uint64_t events[EVENT_SLOTS];
@@ -79,6 +88,12 @@ static uint64_t cpu_words, cpu_failures, cpu_suspect;
 static uint64_t jitter_runs, jitter_bits, jitter_unhealthy;
 
 static const uint8_t zero_nonce[CHACHA20_NONCE_SIZE];
+
+/* The tests' hooks (random.h, "for the tests"): only while the kernel
+ * tests run; one atomic load otherwise. */
+static random_cpu_test_source cpu_test_source;  /* atomic */
+static bool fold_unlimited;                     /* atomic */
+static bool broken_unlogged;                    /* under random_lock */
 
 static inline uint64_t rdtsc(void)
 {
@@ -153,18 +168,25 @@ static bool rdrand64(uint64_t *out)
  * random_lock. A repeated value marks the source broken for good. */
 static uint32_t cpu_into_pool_locked(uint32_t words)
 {
-    bool seed = has(CPU_FEATURE_RDSEED), rand = has(CPU_FEATURE_RDRAND);
+    random_cpu_test_source scripted = __atomic_load_n(&cpu_test_source, __ATOMIC_ACQUIRE);
+    if (scripted != NULL && !ktest_is_running())
+        scripted = NULL;
+    bool seed = scripted != NULL || has(CPU_FEATURE_RDSEED);
+    bool rand = scripted == NULL && has(CPU_FEATURE_RDRAND);
     if (cpu_broken || (!seed && !rand))
         return 0;
     uint32_t got = 0;
     for (uint32_t i = 0; i < words; i++) {
         uint64_t v;
-        if (!(seed ? rdseed64(&v) : rdrand64(&v)) && !(seed && rand && rdrand64(&v))) {
+        bool read = scripted != NULL ? scripted(&v)
+                  : (seed ? rdseed64(&v) : rdrand64(&v)) || (seed && rand && rdrand64(&v));
+        if (!read) {
             cpu_failures++;
             continue;
         }
         if (cpu_words > 0 && random_cpu_value_repeats(v, cpu_last)) {
             cpu_broken = true;
+            broken_unlogged = true;     /* said by the caller, outside the lock */
             break;
         }
         cpu_last = v;
@@ -228,11 +250,17 @@ static uint32_t jitter_collect(struct blake2b *into, uint32_t want_bits, uint64_
 
 /* ----------------------------------------------------- the generator -- */
 
-static void credit_locked(uint32_t bits)
+static uint32_t add_capped(uint32_t a, uint32_t b)
+{
+    return a + b > UINT32_MAX / 2 || a + b < a ? UINT32_MAX / 2 : a + b;
+}
+
+/* `bits` credited, counted against where they came from (`from`). */
+static void credit_locked(uint32_t bits, uint32_t *from)
 {
     pool_bits = pool_bits + bits > READY_BITS * 4 ? READY_BITS * 4 : pool_bits + bits;
-    credited_total = credited_total + bits > UINT32_MAX / 2 ? UINT32_MAX / 2
-                                                             : credited_total + bits;
+    credited_total = add_capped(credited_total, bits);
+    *from = add_capped(*from, bits);
 }
 
 /* The events since the last fold, into the pool and credited. */
@@ -249,7 +277,7 @@ static void events_into_pool_locked(void)
     uint64_t earned = __atomic_load_n(&event_eighths, __ATOMIC_RELAXED) / 8;
     uint64_t fresh = earned - event_bits_credited;
     event_bits_credited = earned;
-    credit_locked((uint32_t)(fresh > READY_BITS ? READY_BITS : fresh));
+    credit_locked((uint32_t)(fresh > READY_BITS ? READY_BITS : fresh), &credited_input);
     secure_zero(slots, sizeof slots);
 }
 
@@ -264,11 +292,13 @@ static void reseed_locked(void)
     memcpy(key, digest, sizeof key);
     secure_zero(digest, sizeof digest);
     blake2b_init(&pool);
-    if (!__atomic_load_n(&ready, __ATOMIC_RELAXED) && credited_total >= READY_BITS)
+    reseeded_ms = timer_uptime_ms();
+    if (!__atomic_load_n(&ready, __ATOMIC_RELAXED) && credited_total >= READY_BITS) {
+        ready_ms = reseeded_ms > 0 ? reseeded_ms : 1;
         __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    }
     pool_bits = 0;
     output_since_reseed = 0;
-    reseeded_ms = timer_uptime_ms();
     reseeds++;
 }
 
@@ -285,7 +315,7 @@ static void maybe_reseed_locked(void)
     if (output_since_reseed >= RESEED_BYTES || timer_uptime_ms() - reseeded_ms >= RESEED_MS) {
         uint32_t got = cpu_into_pool_locked(4);
         if (trust_cpu)
-            credit_locked(got * 64);
+            credit_locked(got * 64, &credited_cpu);
         reseed_locked();
     }
 }
@@ -313,22 +343,44 @@ static void generate_locked(uint8_t *out, size_t size)
     output_since_reseed += size;
 }
 
-void random_bytes(void *out, size_t size)
+/* random_lock held: did the CPU's source just turn out broken (to be said
+ * once the lock is let go)? */
+static bool take_broken_news_locked(void)
+{
+    bool news = broken_unlogged;
+    broken_unlogged = false;
+    return news;
+}
+
+static void say_broken(void)
+{
+    klog_fail("Random: the CPU's generator returned the same value twice in a row - "
+              "taken as broken, never used again");
+}
+
+/* Before random_init (nothing in the kernel should): the CPU, if it has a
+ * source, so the bytes are at least not constant. */
+static void initialise_locked(void)
+{
+    if (initialised)
+        return;
+    blake2b_init(&pool);
+    cpu_into_pool_locked(4);
+    initialised = true;
+    reseed_locked();
+}
+
+/* random_bytes; `warn`: say so the first time it is before READY. */
+static void bytes(void *out, size_t size, bool warn, void *caller)
 {
     uint8_t *p = out;
     uint64_t flags = spin_lock_irqsave(&random_lock);
-    if (!initialised) {
-        /* Before random_init (nothing in the kernel should): the CPU,
-         * if it has a source, so the bytes are at least not constant. */
-        blake2b_init(&pool);
-        cpu_into_pool_locked(4);
-        initialised = true;
-        reseed_locked();
-    }
+    initialise_locked();
     maybe_reseed_locked();
-    bool early = !__atomic_load_n(&ready, __ATOMIC_RELAXED) && !warned_early;
+    bool early = warn && !__atomic_load_n(&ready, __ATOMIC_RELAXED) && !warned_early;
     if (early)
         warned_early = true;
+    bool broken_news = take_broken_news_locked();
     while (size > 0) {
         size_t n = size < CHUNK ? size : CHUNK;
         generate_locked(p, n);
@@ -336,9 +388,145 @@ void random_bytes(void *out, size_t size)
         size -= n;
     }
     spin_unlock_irqrestore(&random_lock, flags);
+    if (broken_news)
+        say_broken();
     if (early)
         klog_warn("Random: bytes asked for before the generator was seeded (from %p); "
-                  "they are the best there is so far", __builtin_return_address(0));
+                  "they are the best there is so far", caller);
+}
+
+void random_bytes(void *out, size_t size)
+{
+    bytes(out, size, true, __builtin_return_address(0));
+}
+
+void random_bytes_for_seed(void *out, size_t size)
+{
+    bytes(out, size, false, NULL);
+}
+
+void random_settle(void)
+{
+    if (random_ready())
+        return;
+    uint64_t flags = spin_lock_irqsave(&random_lock);
+    if (initialised)
+        maybe_reseed_locked();          /* folds the events; reseeds if READY now */
+    spin_unlock_irqrestore(&random_lock, flags);
+}
+
+int random_fold_now(void)
+{
+    uint64_t now = timer_uptime_ms();
+    bool unlimited = __atomic_load_n(&fold_unlimited, __ATOMIC_ACQUIRE) && ktest_is_running();
+    uint64_t flags = spin_lock_irqsave(&random_lock);
+    if (!unlimited && folded && now - last_fold_ms < RANDOM_FOLD_MIN_MS) {
+        spin_unlock_irqrestore(&random_lock, flags);
+        return -EAGAIN;
+    }
+    initialise_locked();
+    /* Everything the pool has: the events (earned credit with them), the
+     * CPU's words as at a periodic reseed, then the new key. */
+    events_into_pool_locked();
+    uint32_t got = cpu_into_pool_locked(4);
+    if (trust_cpu)
+        credit_locked(got * 64, &credited_cpu);
+    reseed_locked();
+    folds++;
+    last_fold_ms = now;
+    folded = true;
+    uint64_t n = folds;
+    bool now_ready = random_ready();
+    bool broken_news = take_broken_news_locked();
+    spin_unlock_irqrestore(&random_lock, flags);
+    if (broken_news)
+        say_broken();
+    if (!unlimited)                     /* (the stress test folds thousands of times) */
+        klog_info("Random: a new key was made from the pool at the person's request "
+                  "(fold %lu)%s", n, now_ready ? "" : "; still not ready");
+    return 0;
+}
+
+/* ------------------------------------------------------- test hooks -- */
+
+random_cpu_test_source random_set_cpu_test_source(random_cpu_test_source source)
+{
+    KASSERT(source == NULL || ktest_is_running());
+    return __atomic_exchange_n(&cpu_test_source, source, __ATOMIC_ACQ_REL);
+}
+
+void random_test_fold_unlimited(bool on)
+{
+    KASSERT(!on || ktest_is_running());
+    __atomic_store_n(&fold_unlimited, on, __ATOMIC_RELEASE);
+}
+
+void random_test_unready(struct random_test_saved *saved)
+{
+    KASSERT(ktest_is_running());
+    uint64_t flags = spin_lock_irqsave(&random_lock);
+    saved->ready = __atomic_load_n(&ready, __ATOMIC_RELAXED);
+    saved->credited_total = credited_total;
+    saved->cpu_broken = cpu_broken;
+    saved->cpu_last = cpu_last;
+    saved->cpu_words = cpu_words;
+    saved->credited_cpu = credited_cpu;
+    __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
+    credited_total = 0;
+    cpu_broken = false;
+    cpu_words = 0;                      /* (the repeat check starts afresh) */
+    spin_unlock_irqrestore(&random_lock, flags);
+}
+
+void random_test_sources(struct entropy_source saved[RANDOM_SOURCES], bool restore)
+{
+    KASSERT(ktest_is_running());
+    uint64_t flags = spin_lock_irqsave(&events_lock);
+    for (int i = 0; i < RANDOM_SOURCES; i++) {
+        if (restore)
+            sources[i] = saved[i];
+        else
+            saved[i] = sources[i];
+    }
+    spin_unlock_irqrestore(&events_lock, flags);
+}
+
+void random_test_restore(const struct random_test_saved *saved)
+{
+    KASSERT(ktest_is_running());
+    random_set_cpu_test_source(NULL);
+    uint64_t flags = spin_lock_irqsave(&random_lock);
+    credited_total = saved->credited_total > credited_total ? saved->credited_total
+                                                            : credited_total;
+    cpu_broken = saved->cpu_broken;
+    cpu_last = saved->cpu_last;
+    cpu_words += saved->cpu_words;
+    credited_cpu = saved->credited_cpu;     /* the scripted words were no CPU's */
+    broken_unlogged = false;
+    reseed_locked();                    /* the key as a ready generator's again */
+    if (saved->ready)
+        __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&random_lock, flags);
+}
+
+void random_add_seed(const void *seed, size_t size, bool count)
+{
+    /* Under its own name in the pool, so the same bytes mixed in for
+     * another reason never cancel or stand in for it. */
+    static const char domain[] = "Kovalen saved seed";
+    uint64_t flags = spin_lock_irqsave(&random_lock);
+    initialise_locked();
+    blake2b_update(&pool, domain, sizeof domain);
+    blake2b_update(&pool, seed, size);
+    seeds_mixed++;
+    if (count) {
+        credit_locked((uint32_t)(size * 8 / 2 > READY_BITS ? READY_BITS : size * 8 / 2),
+                      &credited_seed);
+        seeds_counted++;
+    }
+    events_into_pool_locked();
+    reseed_locked();                    /* in the key now, not at the next reseed */
+    spin_unlock_irqrestore(&random_lock, flags);
 }
 
 bool random_ready(void)
@@ -396,6 +584,7 @@ void random_note_event(enum random_source source, uint64_t value)
 void random_init(void)
 {
     trust_cpu = !boot_cmdline_has("random.trust_cpu=off");
+    trust_jitter = !boot_cmdline_has("random.trust_jitter=off");
     /* The event judges' limits from the counter's real rate: a regular
      * gap is one under a microsecond; the rate cap counts real seconds. */
     uint64_t hz = timer_tsc_hz();
@@ -414,7 +603,7 @@ void random_init(void)
     }
     uint32_t words = cpu_into_pool_locked(READY_BITS / 64 * 2);    /* 512 bits */
     if (trust_cpu)
-        credit_locked(words * 64 / 2);                            /* half, to be safe */
+        credit_locked(words * 64 / 2, &credited_cpu);             /* half, to be safe */
     spin_unlock_irqrestore(&random_lock, flags);
 
     /* Not enough from the CPU (none, broken, or not trusted): the jitter,
@@ -443,12 +632,14 @@ void random_init(void)
         jitter_runs++;
         jitter_bits += jitter;
         jitter_unhealthy += refused;
-        credit_locked(jitter);
+        if (trust_jitter)
+            credit_locked(jitter, &credited_jitter);
     }
     secure_zero(digest, sizeof digest);
     reseed_locked();
     bool now_ready = random_ready();
     bool broken = cpu_broken;
+    broken_unlogged = false;            /* (said just below) */
     uint32_t bits = credited_total;
     spin_unlock_irqrestore(&random_lock, flags);
 
@@ -458,17 +649,21 @@ void random_init(void)
     if (short_of_bits)
         klog_detail("Random: timing jitter for %lu ms: %u bits%s", jitter_ms, jitter,
                     refused > 0 ? " (some samples failed the health tests)" : "");
+    bool jitter_counted = jitter > 0 && trust_jitter;
     if (now_ready)
         klog_ok("Random: ready, %u bits of entropy from %s%s%s", bits,
                 source != NULL ? source : "",
-                source != NULL && jitter > 0 ? " and " : "",
-                jitter > 0 ? "timing jitter" : "");
+                source != NULL && jitter_counted ? " and " : "",
+                jitter_counted ? "timing jitter" : "");
     else
         klog_warn("Random: not ready yet (%u of %d bits): keys and SOCKET_RANDOM wait for "
                   "keyboard or mouse input", bits, READY_BITS);
     if (!trust_cpu)
         klog_detail("Random: random.trust_cpu=off - the CPU's generator is mixed in, not "
                     "counted");
+    if (!trust_jitter)
+        klog_detail("Random: random.trust_jitter=off - the boot's timing jitter is mixed in, "
+                    "not counted");
 }
 
 void random_get_stats(struct random_stats *out)
@@ -485,6 +680,20 @@ void random_get_stats(struct random_stats *out)
     out->events = __atomic_load_n(&event_count, __ATOMIC_RELAXED);
     out->cpu_suspect = cpu_suspect;
     out->jitter_unhealthy = jitter_unhealthy;
+    out->trust_cpu = trust_cpu;
+    out->trust_jitter = trust_jitter;
+    out->cpu_bits = credited_cpu;
+    out->jitter_bits_credited = credited_jitter;
+    out->input_bits = credited_input;
+    out->seed_bits = credited_seed;
+    uint64_t earned = __atomic_load_n(&event_eighths, __ATOMIC_RELAXED) / 8;
+    uint64_t pending = earned - event_bits_credited;
+    out->pending_input_bits = (uint32_t)(pending > READY_BITS ? READY_BITS : pending);
+    out->ready_ms = ready_ms;
+    out->folds = folds;
+    out->last_fold_ms = folded ? last_fold_ms : 0;
+    out->seeds_mixed = seeds_mixed;
+    out->seeds_counted = seeds_counted;
     spin_unlock_irqrestore(&random_lock, flags);
     flags = spin_lock_irqsave(&events_lock);
     for (int i = 0; i < RANDOM_SOURCES; i++) {
@@ -497,6 +706,7 @@ void random_get_stats(struct random_stats *out)
         o->rct_failures = s->rct_failures;
         o->apt_failures = s->apt_failures;
         o->unhealthy = s->unhealthy;
+        o->cap_bits_per_s = limits[i].max_bits_per_s;
     }
     spin_unlock_irqrestore(&events_lock, flags);
 }

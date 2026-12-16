@@ -20,11 +20,16 @@ the serial log. SCRIPT has one step per line:
     screendump PATH save the screen (PPM) - for a person to look at
     monitor CMD     any other QEMU monitor command (device_del ID,
                     device_add ..., set_link ID on|off: hardware faults)
+    wiggle S [keys] move the mouse in small random steps at irregular
+                    gaps (10-60 ms) for S seconds - with `keys`, also press
+                    a random letter now and then - as a person training the
+                    random generator would (tests/randomness-shots.sh)
     # ...           a comment
 
 Exit status 0 when every step is done; 1 and the step that timed out
 otherwise (TIMEOUT seconds per `expect`, default 120).
 """
+import random
 import re
 import socket
 import sys
@@ -128,6 +133,17 @@ def main():
             monitor.sendall(('screendump %s\n' % text).encode())
             time.sleep(0.5)
             drain()
+        elif word == 'wiggle':
+            seconds, _, how = text.partition(' ')
+            end = time.time() + float(seconds)
+            rng = random.Random(0x5EED)     # the same path each run
+            while time.time() < end:
+                dx, dy = rng.randint(-25, 25), rng.randint(-18, 18)
+                monitor.sendall(('mouse_move %d %d\n' % (dx, dy)).encode())
+                if how == 'keys' and rng.random() < 0.12:
+                    monitor.sendall(('sendkey %s\n' % rng.choice('qwertyuiopasdfghjkl')).encode())
+                time.sleep(rng.uniform(0.010, 0.060))
+                drain()
         elif word == 'monitor':
             monitor.sendall(('%s\n' % text).encode())
             time.sleep(1.0)

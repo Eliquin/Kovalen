@@ -12,6 +12,9 @@
  *                                     -EUNTRUSTED (anyone)
  *   security_events(list, max, after) root: the security log
  *   security_report(text)             add a line to the security log
+ *   security_random_fold()            the person: fold the random
+ *                                     generator's pool into a new key now
+ *                                     (-EAGAIN: once a second at most)
  *
  *   login_change(name, old, new)      the login screen: root's forced
  *                                     password change (S10)
@@ -39,6 +42,8 @@ static inline long security_events(struct security_event *out, size_t max, uint6
 { return (long)syscall4(SYS_SECURITY, SECURITY_EVENTS, out, max, after); }
 static inline int security_report(const char *text)
 { return (int)syscall2(SYS_SECURITY, SECURITY_REPORT, text); }
+static inline int security_random_fold(void)
+{ return (int)syscall1(SYS_SECURITY, SECURITY_RANDOM_FOLD); }
 /* Installed apps (abi/security.h; the installer is `kondensar install`). */
 static inline int security_app_begin(const char *name, char *staging_out)
 { return (int)syscall3(SYS_SECURITY, SECURITY_APP_BEGIN, name, staging_out); }

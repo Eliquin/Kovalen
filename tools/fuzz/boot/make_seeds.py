@@ -7,7 +7,8 @@ writes OUT_DIR/list/* (lists of hashes, b2sum's format, as the build
 writes /boot/limine/hashes.b2 - well formed ones and each kind of damage
 boot_policy.c refuses) and OUT_DIR/path/* (four little-endian 64-bit
 numbers - a file's address and size, the direct map's offset, a region's
-base - then a path, canonical or not). Generated, never kept in git.
+base - then a path, canonical or not) and OUT_DIR/seed/* (the saved random
+seed's file and ledger, whole and damaged). Generated, never kept in git.
 """
 import hashlib
 import os
@@ -83,11 +84,45 @@ def paths(out: str) -> None:
             write(d, "p%02d-%02d" % (i, j), struct.pack("<4Q", *n) + name.encode())
 
 
+def seed_file(origin: int, flags: int, generation: int, machine: bytes, fill: int) -> bytes:
+    """A saved random seed's file as src/lib/random_seed_file.c writes it."""
+    body = b"KVRSEED\0" + struct.pack("<IIIIQ", 1, origin, flags, 0, generation)
+    body += machine.ljust(32, b"\0")[:32] + bytes([fill ^ 0x5A]) * 16 + bytes([fill]) * 64
+    check = hashlib.blake2b(b"Kovalen random seed v1\0" + body).digest()[:32]
+    return body + check
+
+
+def ledger_file(consumed: int) -> bytes:
+    body = b"KVRSUSED" + struct.pack("<IIQ", 1, 0, consumed)
+    check = hashlib.blake2b(b"Kovalen random seed ledger v1\0" + body).digest()[:32]
+    return body + check
+
+
+def seeds(out: str) -> None:
+    d = os.path.join(out, "seed")
+    good = seed_file(3, 1, 5, b"machine", 0xA1)
+    write(d, "shutdown", good)
+    write(d, "periodic", seed_file(2, 1, 9, b"machine", 0x10))
+    write(d, "boot", seed_file(1, 0, 1, b"", 0x00))
+    write(d, "ledger", ledger_file(4))
+    write(d, "ledger-zero", ledger_file(0))
+    write(d, "torn", good[:90])
+    write(d, "longer", good + b"\0")
+    flipped = bytearray(good)
+    flipped[100] ^= 1
+    write(d, "flipped", bytes(flipped))
+    write(d, "bad-origin", seed_file(7, 1, 5, b"machine", 0xA1))
+    write(d, "bad-flags", seed_file(3, 0xFF, 5, b"machine", 0xA1))
+    write(d, "generation-0", seed_file(3, 1, 0, b"machine", 0xA1))
+    write(d, "empty", b"")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: make_seeds.py OUT_DIR")
     lists(sys.argv[1])
     paths(sys.argv[1])
+    seeds(sys.argv[1])
 
 
 if __name__ == "__main__":

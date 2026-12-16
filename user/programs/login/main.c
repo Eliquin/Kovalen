@@ -47,8 +47,16 @@
  * logs in. The kernel - not this screen - refuses root's session until
  * that is done, so a broken or replaced login screen can't skip it.
  *
+ * THE RANDOMNESS LINE (randomness.c): only while the kernel's random
+ * generator is not ready (a processor without a generator Kovalen counts
+ * on), a quiet line under the hint asks the person to move the mouse and
+ * type freely, with a thin bar to 256 bits that fills live (the screen
+ * looks again every RANDOMNESS_POLL_MS while it is shown). With RDSEED it
+ * is ready before this screen starts, and the line never appears.
+ *
  * `login --secure` is the secure screen (secure.c): the kernel starts it
  * over the desktop for Ctrl+Alt+Del and while the session is locked.
+ * `login --selftest` checks the randomness line's rules and its picture.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
@@ -67,6 +75,7 @@
 #define DOT_STEP        12      /* a password dot every 12 pixels */
 #define LOGIN_AVATAR    "/res/login-k.png"
 #define SHAKE_FRAME_MS  40      /* one step of the shake (shake_offset) */
+#define RANDOMNESS_POLL_MS 250  /* the randomness line's bar, while shown */
 
 /* The lock screen's colours (secure.c). */
 #define TEXT            gfx_rgb(0xFF, 0xFF, 0xFF)
@@ -97,6 +106,7 @@ static bool message_is_error;
 static bool busy;
 static struct login_info info;
 static uint64_t shake_start;            /* uptime of a refusal; 0: still */
+static struct login_randomness randomness;  /* the generator, as last read */
 
 static uint64_t waiting_ms(void);
 
@@ -352,6 +362,8 @@ static void draw_hint(struct gfx_surface *s)
     struct gfx_rect m = gfx_rect_make((s->width - FIELD_W) / 2 - 120, f.y + f.h + 14,
                                       FIELD_W + 240, 2 * font_body->line_height);
     gfx_draw_text_wrapped(s, font_body, m, text, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
+    /* Below the hint's two lines: the randomness line, while not ready. */
+    login_draw_randomness(s, s->width / 2, m.y + m.h + 18, FIELD_W, font_small, &randomness);
 }
 
 static void draw(void)
@@ -666,6 +678,12 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--secure") == 0)
         return secure_main();
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
+        return login_selftest();
+    if (argc >= 2) {
+        printf("usage: login [--secure | --selftest]\n");
+        return 2;
+    }
     login_info(&info);
     /* info.last_name is not used: no name is filled in (see the top). */
     int err;
@@ -680,16 +698,35 @@ int main(int argc, char **argv)
     font_huge = gfx_font_get(GFX_FONT_SANS, 28);
     font_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
     have_k_picture = gfx_image_load(LOGIN_AVATAR, &k_picture, NULL) == 0;
+    login_randomness_read(&randomness);
     paint_background();
     draw();
+    uint64_t next_look = uptime_ms() + RANDOMNESS_POLL_MS;
     for (;;) {
         struct wm_event e;
         /* While the field shakes, a frame every step; while a wait runs,
-         * wake up to count it down. */
+         * wake up to count it down; while the randomness line is shown,
+         * look at the generator again every RANDOMNESS_POLL_MS. */
         bool shaking = shake_start != 0, counting = waiting_ms() > 0;
-        int r = wm_wait_event(&e, shaking ? SHAKE_FRAME_MS : counting ? 250 : TIMEOUT_FOREVER);
+        bool looking = login_randomness_shown(&randomness);
+        uint64_t timeout = shaking ? SHAKE_FRAME_MS : counting ? 250 : TIMEOUT_FOREVER;
+        if (looking) {
+            uint64_t now = uptime_ms();
+            uint64_t until = next_look > now ? next_look - now : 0;
+            if (until < timeout)
+                timeout = until;
+        }
+        int r = wm_wait_event(&e, timeout);
         if (r < 0)
             break;
+        if (looking && uptime_ms() >= next_look) {
+            struct login_randomness before = randomness;
+            login_randomness_read(&randomness);
+            next_look = uptime_ms() + RANDOMNESS_POLL_MS;
+            if (before.bits != randomness.bits || before.ready != randomness.ready ||
+                before.known != randomness.known)
+                draw();
+        }
         if (r == 0) {
             if (shaking || counting)
                 draw();
