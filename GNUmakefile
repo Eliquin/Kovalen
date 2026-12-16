@@ -158,7 +158,7 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest
+                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
@@ -168,7 +168,7 @@ MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcras
 # installed as video.kapp, with FFmpeg's and dav1d's notices inside. So
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
@@ -192,6 +192,15 @@ FONTS        := $(sort $(wildcard res/fonts/*.kfp))
 # hash checked like every boot file: a service file changed on the stick
 # is not used.
 SERVICES     := $(sort $(wildcard res/services/*.conf))
+# The root certificates TLS trusts, shown as /res/certs (docs/TLS.md):
+# Mozilla's list, fetched by tools/fetch_cacerts.sh (SHA-256 checked, not
+# in git) and hash checked at boot like every boot file. TEST_CERTS, the
+# test servers' own authority (tools/make_tls_test_certs.sh, made at build
+# time, never committed), goes only on the images that carry the test
+# programs: make_conf, make_files_list and make_iso add it when the
+# program list holds tlstest (a test-only program).
+CERTS        := build/certs/roots.pem
+TEST_CERTS   := build/tls-test/test-roots.pem
 # Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:
 # tools/fetch_firmware.sh downloads it, with checked hashes, into
 # firmware/ (git-ignored). Without it the development ISO still builds,
@@ -207,7 +216,7 @@ FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
 # the ones kept in the tree (the rule is after musl.mk's include, which
 # names the tarballs); never committed. Hash checked like every boot file.
 LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl shim \
-                 sqlite zlib \
+                 sqlite zlib mbedtls mozilla-roots \
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
@@ -460,6 +469,9 @@ define make_conf
 	@for service in $(notdir $(SERVICES)); do \
 	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
 	done
+	@for cert in $(notdir $(CERTS) $(if $(filter tlstest,$(3)),$(TEST_CERTS))); do \
+	    echo "    module_path: boot():/boot/res/certs/$$cert" >> $(2).modules; \
+	done
 	@for license in $(notdir $(LICENSES)); do \
 	    echo "    module_path: boot():/boot/res/licenses/$$license" >> $(2).modules; \
 	done
@@ -517,6 +529,8 @@ define make_files_list
 	       printf '%s  /boot/res/fonts/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(SERVICES); do \
 	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(CERTS) $(if $(filter %/tlstest,$(1)),$(TEST_CERTS)); do \
+	       printf '%s  /boot/res/certs/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(LICENSES); do \
 	       printf '%s  /boot/res/licenses/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FIRMWARE); do \
@@ -527,7 +541,8 @@ define make_hashes
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
 	@mv -f $@.new $@
 endef
-HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) $(FIRMWARE) \
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(CERTS) $(TEST_CERTS) \
+                $(LICENSES) $(FIRMWARE) \
                 build/firmware.list GNUmakefile
 
 build/files.b2: $(HASHED_FILES)
@@ -629,6 +644,8 @@ define make_iso
 	    cp $(FONTS) $(call iso_root_of,$(2))/boot/res/fonts/)
 	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
 	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
+	@mkdir -p $(call iso_root_of,$(2))/boot/res/certs && \
+	    cp $(CERTS) $(if $(3),$(TEST_CERTS)) $(call iso_root_of,$(2))/boot/res/certs/
 	@mkdir -p $(call iso_root_of,$(2))/boot/res/licenses && \
 	    cp $(LICENSES) $(call iso_root_of,$(2))/boot/res/licenses/
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
@@ -646,6 +663,7 @@ define make_iso
 endef
 
 ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) \
+              $(CERTS) $(TEST_CERTS) \
               $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               tools/secureboot/check_required.sh src/boot/boot_policy.c \
@@ -1027,6 +1045,10 @@ include user/musl/musl.mk
 # --- the app SDK: what apps of other repositories build with ------------------
 include user/musl/sdk.mk
 test: fuzz-net-quick
+# --- host fuzzers for TLS (G7c): Mbed TLS with our configuration, and kv_tls -
+# tools/fuzz/tls/fuzz.mk (after musl.mk, which names Mbed TLS's sources).
+include tools/fuzz/tls/fuzz.mk
+test: fuzz-tls-quick
 
 # --- the licence notices, /res/licenses (LICENSES, above; PLAN.md K259) ------
 # One run of tools/make_licenses.sh makes them all, from the release
@@ -1034,6 +1056,7 @@ test: fuzz-net-quick
 # downloads and the licence files kept in the tree. Never committed.
 LICENSE_INPUTS := tools/make_licenses.sh $(wildcard tools/fetch_*.sh) GNUmakefile \
                   $(MUSL_TARBALL) $(LUA_TARBALL) $(ZLIB_TARBALL) $(SQLITE_TARBALL) \
+                  $(MBEDTLS_TARBALL) $(CACERTS_FILE) \
                   $(SHIM_DIR)/copyright src/drivers/acpica/LICENSE.BSD-3-Clause \
                   user/lib/kondensar/miniz/LICENSE fonts/LICENSE-Inter.txt \
                   fonts/LICENSE-JetBrainsMono.txt build/firmware.list \
@@ -1125,7 +1148,7 @@ build/limine-random.conf: build/limine.conf
 	    print "    cmdline: random.trust_cpu=off random.trust_jitter=off"; done = 1 }' $< > $@
 build/kovalen-random.iso: build/limine-random.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-random.conf,$@,)
-fuzz: fuzz-net
+fuzz: fuzz-net fuzz-tls
 
 # --- benchmarks --------------------------------------------------------------
 # The kernel's benchmarks (src/test/kbench.h): booted in QEMU like the

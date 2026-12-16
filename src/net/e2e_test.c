@@ -15,7 +15,14 @@
  *      the speed;
  *   4. we run `nslookup` against the helper's DNS server: a name, a
  *      CNAME chain, a name whose answer only fits TCP, a missing name;
- *   5. we start `httpd`; the helper downloads the file from us through
+ *   5. TLS (G7c, docs/TLS.md): the helper names one TLS server per case
+ *      ("TLS tls13=PORT expired=PORT ..."); tlstest and Mbed TLS's
+ *      self-test run, then `fetch https://` and `tlstest expect` against
+ *      each: the good ones must connect and download (SHA-256 checked),
+ *      every bad one must be refused for its own reason, a body cut off
+ *      without TLS's close must fail, and a redirect from https:// to
+ *      http:// must be refused. Then handshake time and MB/s are measured;
+ *   6. we start `httpd`; the helper downloads the file from us through
  *      the second forwarded port and checks its SHA-256 and speed.
  *
  * The DNS server is the helper's, not QEMU's (10.0.2.3, which forwards
@@ -37,6 +44,8 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
 
 #define CONTROL_PORT    5555
 #define HTTPD_PORT      "8080"
@@ -144,6 +153,147 @@ static void report_speed(const char *what, uint64_t bytes, uint64_t ms)
             rate / 1000000, rate % 1000000 / 10000);
 }
 
+/* "TLS tls13=40001 expired=40002 ..." - the helper's TLS servers. */
+#define TLS_CASES_MAX 16
+struct tls_cases {
+    size_t count;
+    char name[TLS_CASES_MAX][16];
+    char port[TLS_CASES_MAX][8];
+};
+
+static bool parse_tls(const char *line, struct tls_cases *t)
+{
+    memset(t, 0, sizeof *t);
+    if (strncmp(line, "TLS", 3) != 0 || (line[3] != ' ' && line[3] != '\0'))
+        return false;
+    line += 3;
+    while (*line) {
+        while (*line == ' ')
+            line++;
+        if (*line == '\0')
+            break;
+        if (t->count == TLS_CASES_MAX)
+            return false;
+        size_t n = 0;
+        while (*line && *line != '=' && *line != ' ' && n + 1 < sizeof t->name[0])
+            t->name[t->count][n++] = *line++;
+        if (*line++ != '=' || n == 0)
+            return false;
+        n = 0;
+        while (*line >= '0' && *line <= '9' && n + 1 < sizeof t->port[0])
+            t->port[t->count][n++] = *line++;
+        if (n == 0 || (*line != ' ' && *line != '\0'))
+            return false;
+        t->count++;
+    }
+    return true;
+}
+
+static const char *tls_port(const struct tls_cases *t, const char *name)
+{
+    for (size_t i = 0; i < t->count; i++)
+        if (strcmp(t->name[i], name) == 0)
+            return t->port[i];
+    return NULL;
+}
+
+/* tlstest expect 10.0.2.2 PORT RESULT for the case `name`. Cases this
+ * host couldn't serve (an OpenSSL without TLS 1.1, say) are left out by
+ * the helper and said so in its log; the good ones are required. */
+static void tls_expect(struct ktest_context *ktest_ctx, const struct tls_cases *t,
+                       const char *name, const char *result, bool required)
+{
+    const char *port = tls_port(t, name);
+    if (port == NULL) {
+        kprintf("\n      TLS case %s: not served by this host%s", name,
+                required ? " - REQUIRED" : " (left out)");
+        KCHECK(!required);
+        return;
+    }
+    const char *argv[] = { "tlstest", "expect", "10.0.2.2", port, result };
+    int code = run(argv, 5, NULL);
+    if (code != 0)
+        kprintf("\n      TLS case %s: expected '%s', tlstest says %d", name, result, code);
+    KCHECK_EQ(code, 0);
+}
+
+/* Step 5. */
+static void tls_side(struct ktest_context *ktest_ctx, struct sock *control,
+                     const struct plan *plan, const struct tls_cases *t)
+{
+    const char *unit[] = { "tlstest", "unit" };
+    KCHECK_EQ(run(unit, 2, NULL), 0);
+    const char *selftest[] = { "tlsselftest" };
+    KCHECK_EQ(run(selftest, 1, NULL), 0);
+
+    /* What must work: three ways in, and a whole download over TLS 1.3. */
+    tls_expect(ktest_ctx, t, "tls13", "ok", true);
+    tls_expect(ktest_ctx, t, "tls12-ec", "ok", true);
+    tls_expect(ktest_ctx, t, "tls12-chacha", "ok", true);
+    const char *good = tls_port(t, "tls13");
+    if (good != NULL) {
+        char url[96], line[96];
+        uint64_t ms, bytes = parse_decimal(plan->size);
+        ksnprintf(url, sizeof url, "https://10.0.2.2:%s/blob.bin", good);
+        const char *fetch[] = { "fetch", "-q", "--sha256", plan->sha, url, "/tmp/tls.bin" };
+        KCHECK_EQ(run(fetch, 6, &ms), 0);
+        report_speed("fetch https:// from the host (TLS 1.3)", bytes, ms);
+        ksnprintf(line, sizeof line, "TLSFETCH %lu bytes in %lu ms\n", bytes, ms);
+        say(control, line);
+        /* No length: TLS's close ends the body; a cut connection fails
+         * and leaves no file behind. */
+        ksnprintf(url, sizeof url, "https://10.0.2.2:%s/until-close-proper", good);
+        const char *proper[] = { "fetch", "-q", url, "/tmp/tls-proper.bin" };
+        KCHECK_EQ(run(proper, 4, NULL), 0);
+        struct file_info st;
+        KCHECK_EQ(vfs_stat("/tmp/tls-proper.bin", &st), 0);
+        KCHECK_EQ(st.size, 100000u);
+        ksnprintf(url, sizeof url, "https://10.0.2.2:%s/until-close-cut", good);
+        const char *cut[] = { "fetch", "-q", url, "/tmp/tls-cut.bin" };
+        KCHECK_EQ(run(cut, 4, NULL), 1);
+        KCHECK(vfs_stat("/tmp/tls-cut.bin", &st) < 0);
+        /* Never from https:// down to http://. */
+        ksnprintf(url, sizeof url, "https://10.0.2.2:%s/to-http", good);
+        const char *down[] = { "fetch", "-q", url, "/tmp/tls-down.bin" };
+        KCHECK_EQ(run(down, 4, NULL), 1);
+        /* fetch's own code for a refused certificate. */
+        const char *bad = tls_port(t, "untrusted");
+        if (bad != NULL) {
+            ksnprintf(url, sizeof url, "https://10.0.2.2:%s/small", bad);
+            const char *refused[] = { "fetch", "-q", url, "/tmp/tls-bad.bin" };
+            KCHECK_EQ(run(refused, 4, NULL), 6);
+        }
+    }
+
+    /* What must be refused, each for its own reason. */
+    tls_expect(ktest_ctx, t, "wrong-name", "name", true);
+    tls_expect(ktest_ctx, t, "expired", "expired", true);
+    tls_expect(ktest_ctx, t, "not-yet", "not-yet", true);
+    tls_expect(ktest_ctx, t, "self-signed", "untrusted", true);
+    tls_expect(ktest_ctx, t, "untrusted", "untrusted", true);
+    tls_expect(ktest_ctx, t, "sha1", "certificate", true);
+    tls_expect(ktest_ctx, t, "no-chain", "untrusted", true);
+    /* An OpenSSL server limited to TLS 1.1 answers our ClientHello with a
+     * protocol_version alert (seen on the host with our configuration). */
+    tls_expect(ktest_ctx, t, "tls11", "alert", false);
+    tls_expect(ktest_ctx, t, "cbc-only", "alert", true);
+    /* Not TLS at all: the plain HTTP server. */
+    const char *plain[] = { "tlstest", "expect", "10.0.2.2", plan->http_port, "handshake" };
+    KCHECK_EQ(run(plain, 5, NULL), 0);
+
+    /* The cost: 10 full handshakes each way, and MB/s (docs/TLS.md). */
+    const char *benches[][2] = { { "tls13", "TLS 1.3, RSA-2048 chain, X25519" },
+                                 { "tls12-ec", "TLS 1.2, ECDSA P-256" } };
+    for (size_t i = 0; i < 2; i++) {
+        const char *port = tls_port(t, benches[i][0]);
+        if (port == NULL)
+            continue;
+        const char *bench[] = { "tlstest", "bench", "10.0.2.2", port, "10", "/blob.bin" };
+        kprintf("\n      TLS bench (%s):", benches[i][1]);
+        KCHECK_EQ(run(bench, 6, NULL), 0);
+    }
+}
+
 /* Steps 3 and 4. */
 static void guest_side(struct ktest_context *ktest_ctx, struct sock *control,
                        const struct plan *plan)
@@ -174,7 +324,7 @@ static void guest_side(struct ktest_context *ktest_ctx, struct sock *control,
     KCHECK_EQ(run(missing, 5, NULL), 1);
 }
 
-/* Step 5: httpd for one request; the helper fetches /e2e.bin from it. */
+/* Step 6: httpd for one request; the helper fetches /e2e.bin from it. */
 static void host_side(struct ktest_context *ktest_ctx, struct sock *control)
 {
     struct cred user = CRED_USER;
@@ -231,10 +381,21 @@ KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
     struct plan plan;
     bool planned = read_line(control, line, sizeof line, 10000) && parse_plan(line, &plan);
     KCHECK(planned);
+    struct tls_cases *tls = kmalloc(sizeof *tls);
+    KCHECK(tls != NULL);
+    bool tls_planned = planned && tls != NULL && read_line(control, line, sizeof line, 10000) &&
+                       parse_tls(line, tls);
+    KCHECK(tls_planned);
+    if (tls_planned && tls->count == 0)
+        kprintf("\n      the helper serves no TLS (no certificates?) - REQUIRED");
+    KCHECK(tls_planned && tls->count > 0);
     if (planned) {
         guest_side(ktest_ctx, control, &plan);
+        if (tls_planned && tls->count > 0)
+            tls_side(ktest_ctx, control, &plan, tls);
         host_side(ktest_ctx, control);
     }
+    kfree(tls);
     say(control, "DONE\n");
     sock_close(control);
     firewall_remove_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);

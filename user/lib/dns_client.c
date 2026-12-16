@@ -428,9 +428,13 @@ int dns_lookup(const char *host, const struct dns_options *options,
     /* "printer" -> "printer.lan" first, if DHCP named a domain. */
     char qualified[DNS_NAME_MAX + 1];
     struct net_dns_info info;
-    bool qualify = strchr(host, '.') == NULL && net_dns(&info) == 0 && info.domain[0] &&
-                   snprintf(qualified, sizeof qualified, "%s.%s", host, info.domain) <
-                       sizeof qualified;
+    bool qualify = false;
+    if (strchr(host, '.') == NULL && net_dns(&info) == 0 && info.domain[0]) {
+        /* Kovalen's snprintf returns a size_t, musl's an int (negative on an
+         * error): this file is built with both (fetch is a musl program). */
+        long n = (long)snprintf(qualified, sizeof qualified, "%s.%s", host, info.domain);
+        qualify = n >= 0 && (size_t)n < sizeof qualified;
+    }
     int err = -ENOENT;
     if (qualify) {
         err = lookup_name(qualified, &o, start + o.timeout_ms, out);

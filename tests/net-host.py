@@ -13,10 +13,20 @@ loopback interface (which the guest reaches as 10.0.2.2):
       alias.kovalen.test  CNAME e2e.kovalen.test (+ its A record)
       big.kovalen.test    over UDP: "truncated" (TC); over TCP A 192.0.2.78
       anything else       NXDOMAIN
+  - TLS (G7c, docs/TLS.md), with --tls-certs DIR (tools/
+    make_tls_test_certs.sh): one TLS server per case, each on its own
+    port - good ones (TLS 1.3 with an RSA chain, TLS 1.2 with ECDSA, TLS
+    1.2 with ChaCha20) and ones kv_tls must refuse (another name,
+    expired, not yet valid, self-signed, an unknown authority, SHA-1, a
+    missing intermediate, TLS 1.1 only, CBC ciphers only). Each serves
+    /small, /blob.bin, /until-close-proper (no length, ends with TLS's
+    close), /until-close-cut (no length, the connection merely cut) and
+    /to-http (a redirect down to plain http://).
 Then it connects to the guest through QEMU's forwarded CONTROL port,
 waits for "KOVALEN-E2E READY", sends its ports and the file's SHA-256,
-and at "HTTPD ..." downloads the file back from the guest's httpd
-through the forwarded HTTPD port, checking the SHA-256 and the speed.
+then "TLS name=port ...", and at "HTTPD ..." downloads the file back from
+the guest's httpd through the forwarded HTTPD port, checking the SHA-256
+and the speed.
 
 Exit status 0 only if every step happened and every check passed. A
 summary goes to stdout (run-tests.sh shows it).
@@ -27,6 +37,7 @@ import http.server
 import os
 import socket
 import socketserver
+import ssl
 import struct
 import sys
 import threading
@@ -34,6 +45,8 @@ import time
 
 BLOB = os.urandom(3 * 1024 * 1024 + 12345)
 SHA = hashlib.sha256(BLOB).hexdigest()
+SMALL = os.urandom(2048)
+HTTP_PORT = [0]         # the plain server's port, for /to-http
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -65,12 +78,99 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 i += step
                 step = 1 + (step * 7) % 20011       # odd sizes
             self.wfile.write(b"0\r\nX-Trailer: yes\r\n\r\n")
+        elif self.path == "/small":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(SMALL)))
+            self.end_headers()
+            self.wfile.write(SMALL)
+        elif self.path in ("/until-close-proper", "/until-close-cut"):
+            # No length: the body ends where the connection ends. Over TLS
+            # only TLS's close message may end it (the "proper" one).
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(BLOB[:100000])
+            self.wfile.flush()
+            self.close_connection = True
+            if isinstance(self.connection, ssl.SSLSocket):
+                try:
+                    if self.path == "/until-close-proper":
+                        self.connection.settimeout(5)
+                        self.connection.unwrap()    # sends close_notify
+                    else:
+                        # A clean TCP FIN and no close_notify (an SSLSocket's
+                        # shutdown sends none): what an attacker can forge.
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                except (OSError, ssl.SSLError):
+                    pass
+        elif self.path == "/to-http":
+            self.send_response(302)
+            self.send_header("Location", "http://10.0.2.2:%d/blob.bin" % HTTP_PORT[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self.send_error(404)
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+
+
+class TLSServer(Server):
+    """The same handler behind TLS. The handshake happens in the handler's
+    thread (on its first read), so a refused one never stops the server."""
+
+    def __init__(self, context):
+        self.context = context
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        return self.context.wrap_socket(sock, server_side=True,
+                                        do_handshake_on_connect=False), addr
+
+    def handle_error(self, request, client_address):
+        pass                    # refused handshakes are the point of most cases
+
+
+# name: (certificate, lowest TLS, highest TLS, OpenSSL ciphers or None)
+TLS_CASES = {
+    "tls13":        ("good-rsa", "TLSv1_3", "TLSv1_3", None),
+    "tls12-ec":     ("good-ec", "TLSv1_2", "TLSv1_2", "ECDHE-ECDSA-AES128-GCM-SHA256"),
+    "tls12-chacha": ("good-rsa", "TLSv1_2", "TLSv1_2", "ECDHE-RSA-CHACHA20-POLY1305"),
+    "wrong-name":   ("wrong-name", "TLSv1_2", "TLSv1_3", None),
+    "expired":      ("expired", "TLSv1_2", "TLSv1_3", None),
+    "not-yet":      ("not-yet", "TLSv1_2", "TLSv1_3", None),
+    "self-signed":  ("self-signed", "TLSv1_2", "TLSv1_3", None),
+    "untrusted":    ("untrusted", "TLSv1_2", "TLSv1_3", None),
+    "sha1":         ("sha1", "TLSv1_2", "TLSv1_3", None),
+    "no-chain":     ("no-chain", "TLSv1_2", "TLSv1_3", None),
+    "tls11":        ("good-rsa", "TLSv1_1", "TLSv1_1", "DEFAULT:@SECLEVEL=0"),
+    "cbc-only":     ("good-rsa", "TLSv1_2", "TLSv1_2", "ECDHE-RSA-AES128-SHA256"),
+}
+
+
+def start_tls_servers(cert_dir):
+    """Every case this host's OpenSSL can serve: {name: port}."""
+    ports = {}
+    for name, (cert, low, high, ciphers) in TLS_CASES.items():
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            if ciphers and "SECLEVEL=0" in ciphers:
+                ctx.set_ciphers(ciphers)        # before the versions: old ones need it
+            ctx.minimum_version = getattr(ssl.TLSVersion, low)
+            ctx.maximum_version = getattr(ssl.TLSVersion, high)
+            if ciphers and "SECLEVEL=0" not in ciphers:
+                ctx.set_ciphers(ciphers)
+            ctx.load_cert_chain(os.path.join(cert_dir, cert + ".pem"),
+                                os.path.join(cert_dir, cert + ".key"))
+            server = TLSServer(ctx)
+        except (OSError, ssl.SSLError, ValueError) as e:
+            print("net-host: TLS case %s can't be served on this host (%s): left out" % (name, e))
+            continue
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        ports[name] = server.server_address[1]
+    return ports
 
 
 # ------------------------------------------------------------------ DNS --
@@ -213,11 +313,16 @@ def main():
     p.add_argument("--control", type=int, required=True)
     p.add_argument("--httpd", type=int, required=True)
     p.add_argument("--timeout", type=float, default=170)
+    p.add_argument("--tls-certs", default=None)
     args = p.parse_args()
     deadline = time.time() + args.timeout
 
     http_server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=http_server.serve_forever, daemon=True).start()
+    HTTP_PORT[0] = http_server.server_address[1]
+    tls_ports = start_tls_servers(args.tls_certs) if args.tls_certs else {}
+    if not tls_ports:
+        print("net-host: no TLS servers (no --tls-certs, or none could start)")
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("127.0.0.1", 0))
     dns_port = udp.getsockname()[1]
@@ -235,6 +340,7 @@ def main():
     print("net-host: a guest TCP server answered through the forwarded port")
     conn.sendall(("HTTP %d %d %s DNS %d\n" % (http_server.server_address[1], len(BLOB), SHA,
                                               dns_port)).encode())
+    conn.sendall(("TLS%s\n" % "".join(" %s=%d" % kv for kv in sorted(tls_ports.items()))).encode())
     ok, fetched = True, False
     while True:
         line = read_line(conn)
@@ -244,6 +350,8 @@ def main():
             print("net-host: guest fetch of %.1f MB from the host: %.2f MB/s (sha256 checked by the guest)"
                   % (int(size) / 1e6, mbs))
             fetched = True
+        elif line.startswith("TLSBENCH ") or line.startswith("TLSFETCH "):
+            print("net-host: guest %s" % line)
         elif line.startswith("HTTPD "):
             _, port, path = line.split()
             status, body, seconds = download_from_guest(args.httpd, path)

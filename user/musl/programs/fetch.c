@@ -1,27 +1,41 @@
 /*
- * fetch - download a file over HTTP (also the shell's `wget`).
+ * fetch - download a file over HTTP or HTTPS (also the shell's `wget`).
  *
- *   fetch URL [FILE]           e.g. fetch http://10.0.2.2:8000/notes.txt
+ *   fetch URL [FILE]           e.g. fetch https://example.org/notes.txt
  *   options:  -q               no progress line
+ *             -v               also say how the connection is secured
  *             -O FILE          the same as giving FILE ("-": the screen)
  *             --sha256 HEX     check the download's SHA-256; exit 5 if it differs
  *
- * Plain HTTP/1.1 only: there is no TLS in Kovalen, so https:// addresses
- * are refused rather than fetched insecurely. Without FILE the name comes
- * from the URL ("notes.txt"; "index.html" for "/"). Follows up to five
- * redirects; understands Content-Length, chunked transfer encoding and
- * "read until the server closes". Every byte from the server is checked:
- * header lines and sizes are bounded, numbers parsed strictly, and a
- * transfer that stops early is reported, not saved as if complete.
+ * HTTP/1.1, plain (http://) or over TLS (https://, kv_tls.h: TLS 1.2 or
+ * 1.3, the server's certificate always checked against /res/certs/
+ * roots.pem and the host name - there is no option to skip that). Without
+ * FILE the name comes from the URL ("notes.txt"; "index.html" for "/").
+ * Follows up to five redirects, but never from https:// down to http://.
+ * Understands Content-Length, chunked transfer encoding and "read until
+ * the server closes" (over TLS that end must be TLS's own close message:
+ * a connection merely cut is an error, so nobody can shorten a download
+ * into looking complete). Every byte from the server is checked: header
+ * lines and sizes are bounded, numbers parsed strictly, and a transfer
+ * that stops early is reported, not saved as if complete.
+ *
+ * A musl program since G7c (it links Mbed TLS through libkvtls.a;
+ * user/musl/mbedtls.mk); the network itself is Kovalen's sockets, the
+ * same as before.
  *
  * Exit code: 0 saved, 1 network error, 2 wrong command line, 3 the server
  * said no (status 400 or more), 4 the file couldn't be written, 5 wrong
- * SHA-256.
+ * SHA-256, 6 the secure connection was refused (the certificate, the
+ * clock, the random generator: the message names which).
  */
 #include "kovalen.h"
 #include "sockets.h"
 #include "dns.h"
+#include "kv_tls.h"
 #include "lib/sha256.h"
+
+#include <stdio.h>
+#include <stdlib.h>
 
 #define CONNECT_TIMEOUT_MS  10000
 #define IDLE_TIMEOUT_MS     30000
@@ -31,14 +45,47 @@
 #define BUFFER_SIZE         32768
 
 struct url {
+    bool secure;                    /* https:// */
     char host[DNS_NAME_MAX + 1];
     uint16_t port;
     char path[1024];
 };
 
-/* A buffered reader over the socket. */
+/* The connection: a plain TCP socket, or TLS over one. */
+struct conn {
+    int s;                          /* plain: the socket; -1 with TLS */
+    struct kv_tls *tls;
+};
+
+static long conn_recv(struct conn *c, void *buffer, size_t size)
+{
+    return c->tls ? kv_tls_read(c->tls, buffer, size) : socket_recv(c->s, buffer, size);
+}
+
+static long conn_send_all(struct conn *c, const void *data, size_t size)
+{
+    return c->tls ? kv_tls_write_all(c->tls, data, size) : socket_send_all(c->s, data, size);
+}
+
+static void conn_close(struct conn *c)
+{
+    if (c->tls)
+        kv_tls_close(c->tls);
+    else if (c->s >= 0)
+        handle_close(c->s);
+    c->tls = NULL;
+    c->s = -1;
+}
+
+/* Words for an error of either kind (kv_tls_error_text knows errno too). */
+static const char *error_text(int error)
+{
+    return kv_tls_error_text(error);
+}
+
+/* A buffered reader over the connection. */
 struct reader {
-    int s;
+    struct conn *c;
     uint8_t data[BUFFER_SIZE];
     size_t start, end;
     bool closed;
@@ -47,6 +94,7 @@ struct reader {
 
 struct options {
     bool quiet;
+    bool verbose;
     const char *output;
     bool check_sha;
     uint8_t sha[SHA256_SIZE];
@@ -74,14 +122,14 @@ struct transfer {
 
 static bool parse_url(const char *text, struct url *u)
 {
+    u->secure = false;
     if (strncmp(text, "https://", 8) == 0) {
-        printf("fetch: https:// needs TLS, which Kovalen doesn't have; only http:// works\n");
-        return false;
-    }
-    if (strncmp(text, "http://", 7) == 0)
+        u->secure = true;
+        text += 8;
+    } else if (strncmp(text, "http://", 7) == 0) {
         text += 7;
-    else if (strstr(text, "://") != NULL) {
-        printf("fetch: only http:// addresses are supported\n");
+    } else if (strstr(text, "://") != NULL) {
+        printf("fetch: only http:// and https:// addresses are supported\n");
         return false;
     }
     size_t host_length = 0;
@@ -92,7 +140,7 @@ static bool parse_url(const char *text, struct url *u)
     memcpy(u->host, text, host_length);
     u->host[host_length] = '\0';
     text += host_length;
-    u->port = 80;
+    u->port = u->secure ? 443 : 80;
     if (*text == ':') {
         char digits[8];
         size_t n = 0;
@@ -150,13 +198,13 @@ static bool fill(struct reader *r)
         r->end -= r->start;
         r->start = 0;
     }
-    long n = socket_recv(r->s, r->data + r->end, sizeof r->data - r->end);
+    long n = conn_recv(r->c, r->data + r->end, sizeof r->data - r->end);
     if (n == 0) {
-        r->closed = true;
+        r->closed = true;               /* over TLS: its close message came */
         return false;
     }
     if (n < 0) {
-        r->error = n == -EAGAIN ? -ETIMEDOUT : (int)n;
+        r->error = n == -EAGAIN || n == KV_TLS_E_TIMEOUT ? -ETIMEDOUT : (int)n;
         return false;
     }
     r->end += (size_t)n;
@@ -253,7 +301,15 @@ static bool read_response(struct reader *r, struct response *out)
             out->has_length = true;
             out->length = length;
         } else if ((v = header_value(line, "transfer-encoding:")) != NULL) {
-            out->chunked = strstr(v, "chunked") != NULL;
+            /* The last coding must be exactly "chunked" (RFC 9112 6.1). */
+            const char *last = strrchr(v, ',');
+            last = last ? last + 1 : v;
+            while (*last == ' ' || *last == '\t')
+                last++;
+            size_t n = strlen(last);
+            while (n > 0 && (last[n - 1] == ' ' || last[n - 1] == '\t'))
+                n--;
+            out->chunked = n == 7 && strncasecmp(last, "chunked", 7) == 0;
         } else if ((v = header_value(line, "location:")) != NULL) {
             strlcpy(out->location, v, sizeof out->location);
         }
@@ -287,8 +343,8 @@ static int deliver(struct transfer *t, const uint8_t *data, size_t size)
     if (t->file >= 0) {
         if (file_write(t->file, data, size) != (long)size)
             return -EIO;
-    } else {
-        console_write((const char *)data, size);
+    } else if (fwrite(data, 1, size, stdout) != size) {
+        return -EIO;
     }
     report(t, false);
     return 0;
@@ -356,18 +412,18 @@ static int copy_chunked(struct reader *r, struct transfer *t)
 
 /* ------------------------------------------------------------ the fetch -- */
 
-static int send_request(int s, const struct url *u)
+static int send_request(struct conn *c, const struct url *u)
 {
     char request[1400], port[8] = "";
-    if (u->port != 80)
+    if (u->port != (u->secure ? 443 : 80))
         snprintf(port, sizeof port, ":%u", u->port);
-    size_t n = snprintf(request, sizeof request,
-                        "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: Kovalen-fetch/1.0\r\n"
-                        "Accept: */*\r\nConnection: close\r\n\r\n",
-                        u->path, u->host, port);
-    if (n >= sizeof request)
+    int n = snprintf(request, sizeof request,
+                     "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: Kovalen-fetch/1.1\r\n"
+                     "Accept: */*\r\nConnection: close\r\n\r\n",
+                     u->path, u->host, port);
+    if (n < 0 || (size_t)n >= sizeof request)
         return -ENAMETOOLONG;
-    long sent = socket_send_all(s, request, n);
+    long sent = conn_send_all(c, request, (size_t)n);
     return sent < 0 ? (int)sent : 0;
 }
 
@@ -389,9 +445,32 @@ static int open_output(const struct options *o, const struct url *u, char *name,
     return 0;
 }
 
-/* The new URL for a redirect: absolute http://, or a path on this host. */
+/* The new URL for a redirect (RFC 3986 section 5): absolute http:// or
+ * https://, "//host/path" (the same scheme), "/path" on this host, or a
+ * path relative to the current one's folder. Never from https:// down to
+ * http://: what was asked for secure stays secure (the rule is fetch's;
+ * the message says so). */
 static bool follow(const char *location, struct url *u)
 {
+    char joined[sizeof u->path];
+    if (location[0] == '/' && location[1] == '/') {
+        char full[sizeof joined + 16];
+        snprintf(full, sizeof full, "%s:%s", u->secure ? "https" : "http", location);
+        struct url next;
+        if (!parse_url(full, &next))
+            return false;
+        *u = next;
+        return true;
+    }
+    if (location[0] != '/' && strstr(location, "://") == NULL) {
+        const char *slash = strrchr(u->path, '/');
+        size_t keep = slash ? (size_t)(slash - u->path) + 1 : 0;
+        if (keep + strlen(location) >= sizeof joined)
+            return false;
+        memcpy(joined, u->path, keep);
+        strlcpy(joined + keep, location, sizeof joined - keep);
+        location = joined;
+    }
     if (location[0] == '/') {
         if (strlen(location) >= sizeof u->path)
             return false;
@@ -403,7 +482,15 @@ static bool follow(const char *location, struct url *u)
         *u = next;
         return true;
     }
-    return parse_url(location, u);
+    struct url next;
+    if (!parse_url(location, &next))
+        return false;
+    if (u->secure && !next.secure) {
+        printf("fetch: refusing a redirect from https:// to plain http:// (%s)\n", location);
+        return false;
+    }
+    *u = next;
+    return true;
 }
 
 static void describe(const struct transfer *t, const char *name)
@@ -447,20 +534,61 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
 {
     *redirect = false;
     if (!o->quiet)
-        printf("fetch: http://%s:%u%s\n", u->host, u->port, u->path);
-    int s = tcp_connect(u->host, u->port, CONNECT_TIMEOUT_MS);
-    if (s < 0) {
-        printf("fetch: can't connect to %s port %u: %s\n", u->host, u->port, dns_error_text(s));
-        return 1;
+        printf("fetch: %s://%s:%u%s\n", u->secure ? "https" : "http", u->host, u->port, u->path);
+    struct conn c = { .s = -1, .tls = NULL };
+    if (u->secure) {
+        char why[KV_TLS_WHY_MAX];
+        int err = kv_tls_connect(&c.tls, u->host, u->port, CONNECT_TIMEOUT_MS, why, sizeof why);
+        if (err < 0) {
+            printf("fetch: %s\n", why[0] ? why : error_text(err));
+            /* A refusal of TLS itself (not the network) has its own code. */
+            return err <= KV_TLS_E_BASE && err != KV_TLS_E_TIMEOUT ? 6 : 1;
+        }
+        kv_tls_set_timeout(c.tls, IDLE_TIMEOUT_MS);
+        if (o->verbose) {
+            struct kv_tls_info info;
+            if (kv_tls_info(c.tls, &info) == 0)
+                printf("fetch: %s, %s\n       certificate: %s\n       issued by: %s\n"
+                       "       valid until: %s UTC\n", info.version, info.cipher, info.subject,
+                       info.issuer, info.valid_until);
+        }
+    } else {
+        c.s = tcp_connect(u->host, u->port, CONNECT_TIMEOUT_MS);
+        if (c.s < 0) {
+            printf("fetch: can't connect to %s port %u: %s\n", u->host, u->port,
+                   dns_error_text(c.s));
+            return 1;
+        }
+        socket_setopt(c.s, SOCKET_OPT_RECV_TIMEOUT, IDLE_TIMEOUT_MS);
     }
-    socket_setopt(s, SOCKET_OPT_RECV_TIMEOUT, IDLE_TIMEOUT_MS);
     struct reader *r = calloc(1, sizeof *r);
     struct response resp;
     int code = 1;
-    r->s = s;
-    if (send_request(s, u) < 0 || !read_response(r, &resp)) {
+    if (r == NULL) {
+        printf("fetch: out of memory\n");
+        conn_close(&c);
+        return 1;
+    }
+    r->c = &c;
+    int sent = send_request(&c, u);
+    if (sent < 0) {
+        printf("fetch: can't send the request: %s\n", error_text(sent));
+        goto out;
+    }
+    if (!read_response(r, &resp)) {
         printf("fetch: no valid HTTP answer (%s)\n",
-               r->error ? error_name(-r->error) : "malformed or cut off");
+               r->error ? error_text(r->error) : "malformed or cut off");
+        goto out;
+    }
+    if (resp.status < 200) {
+        printf("fetch: the server answered %d, which is not an answer to a download\n",
+               resp.status);
+        goto out;
+    }
+    if (resp.status >= 300 && resp.status < 400 && resp.status != 304 && !resp.location[0]) {
+        printf("fetch: the server answered %d (a redirect) without saying where to\n",
+               resp.status);
+        code = 3;
         goto out;
     }
     if (resp.status >= 300 && resp.status < 400 && resp.status != 304 && resp.location[0]) {
@@ -489,9 +617,11 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
     report(&t, true);
     if (t.file >= 0)
         handle_close(t.file);
+    else
+        fflush(stdout);
     if (err < 0) {
         printf("fetch: the transfer failed after %lu bytes: %s\n", (unsigned long)t.bytes,
-               err == -EPIPE ? "the server closed the connection early" : error_name(-err));
+               err == -EPIPE ? "the server closed the connection early" : error_text(err));
         if (t.file >= 0)
             file_delete(name);                  /* never leave half a file as if whole */
         code = err == -EIO ? 4 : 1;
@@ -501,7 +631,7 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
     code = check_sha(o, &t);
 out:
     free(r);
-    handle_close(s);
+    conn_close(&c);
     return code;
 }
 
@@ -527,6 +657,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-q") == 0)
             o.quiet = true;
+        else if (strcmp(argv[i], "-v") == 0)
+            o.verbose = true;
         else if (strcmp(argv[i], "-O") == 0 && i + 1 < argc)
             o.output = argv[++i];
         else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc && parse_sha(argv[i + 1], o.sha))
@@ -542,12 +674,12 @@ int main(int argc, char **argv)
     }
     struct url u;
     if (address == NULL || argc == 0) {
-        printf("usage: fetch [-q] [--sha256 HEX] URL [FILE]   e.g. fetch http://10.0.2.2:8000/a.txt\n"
-               "       (plain HTTP only: Kovalen has no TLS, so no https://)\n");
+        printf("usage: fetch [-q] [-v] [--sha256 HEX] URL [FILE]   e.g. fetch https://example.org/a.txt\n"
+               "       (https:// checks the server's certificate; it can't be switched off)\n");
         return 2;
     }
     if (!parse_url(address, &u)) {
-        printf("fetch: '%s' is not an http:// address I can use\n", address);
+        printf("fetch: '%s' is not an http:// or https:// address I can use\n", address);
         return 2;
     }
     for (int hop = 0; hop <= REDIRECTS_MAX; hop++) {

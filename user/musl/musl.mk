@@ -124,11 +124,19 @@ KOVALEN_MUSL_LIBS    := $(abspath $(KOVALEN_MUSL_LIB)) -lm
 KOVALEN_MUSL_SOURCES := $(sort $(wildcard user/wm/*.c user/gfx/*.c user/gfx/fonts/*.c \
                                           user/look/*.c)) \
                         $(addprefix user/lib/,audio.c clipboard.c util.c settings.c \
-                                              settings_format.c safesave.c)
-KOVALEN_MUSL_OBJECTS := $(patsubst user/%.c,$(KOVALEN_MUSL_DIR)/%.o,$(KOVALEN_MUSL_SOURCES))
+                                              settings_format.c safesave.c sockets.c dns_client.c)
+# From the kernel's own library, shared with native programs: the DNS
+# message code under dns_client.c, and SHA-256 (fetch --sha256).
+KOVALEN_MUSL_SRCLIB  := $(addprefix src/lib/,dns.c sha256.c)
+KOVALEN_MUSL_OBJECTS := $(patsubst user/%.c,$(KOVALEN_MUSL_DIR)/%.o,$(KOVALEN_MUSL_SOURCES)) \
+                        $(patsubst src/lib/%.c,$(KOVALEN_MUSL_DIR)/srclib/%.o,$(KOVALEN_MUSL_SRCLIB))
 .PHONY: kovalen-musl
 kovalen-musl: $(KOVALEN_MUSL_LIB)
 $(KOVALEN_MUSL_DIR)/%.o: user/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/musl/musl.mk
+	@echo "  MUSLCC $< (bridge)"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MMD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+$(KOVALEN_MUSL_DIR)/srclib/%.o: src/lib/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/musl/musl.mk
 	@echo "  MUSLCC $< (bridge)"
 	@mkdir -p $(dir $@)
 	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MMD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
@@ -277,3 +285,6 @@ $(addprefix build/user/bin/,$(MUSL_PROGRAMS)): build/user/bin/%: $(MUSL_DIR)/bin
 
 # FFmpeg's libraries and dav1d, and avtest (docs/MUSL.md section 8.5).
 include user/musl/ffmpeg.mk
+
+# Mbed TLS, kv_tls, fetch and the root certificates (docs/TLS.md).
+include user/musl/mbedtls.mk
