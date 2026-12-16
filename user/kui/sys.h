@@ -11,6 +11,7 @@
 #define KUI_SYS_H
 
 #ifdef KUI_HOST
+#  include <stdarg.h>
 #  include <stdint.h>
 #  include <stddef.h>
 #  include <stdbool.h>

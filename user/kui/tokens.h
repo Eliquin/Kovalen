@@ -77,7 +77,13 @@
     X(RESOURCE_SOUND,      "resource-sound",      0xFFE6E600u)      \
     X(RESOURCE_BATTERY,    "resource-battery",    0xFFC6F68Du)      \
     X(AGENT,               "agent",               0xFFA78BFAu)      \
-    X(SUGGESTION,          "suggestion",          0x60A78BFAu)
+    X(SUGGESTION,          "suggestion",          0x60A78BFAu)      \
+    X(BUTTON,              "button",              0x14FFFFFFu)      \
+    X(BUTTON_HOVER,        "button-hover",        0x26FFFFFFu)      \
+    X(BUTTON_PRESSED,      "button-pressed",      0x30FFFFFFu)      \
+    X(BUTTON_DANGER,       "button-danger",       0xFFC83C3Cu)      \
+    X(BUTTON_DANGER_HOVER, "button-danger-hover", 0xFFD84848u)      \
+    X(BUTTON_DANGER_PRESSED,"button-danger-pressed",0xFFA83030u)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

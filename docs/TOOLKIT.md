@@ -175,7 +175,36 @@ int main(void)
 ```
 
 (`kui_column(...) { ... }` is a for-loop macro that opens and closes the
-element; the exact spelling is decided in TK1.)
+element; the exact spelling is decided in TK1 - see below.)
+
+**The spelling, as built in TK1** (`user/kui/kui.h`). Properties are one
+plain struct, `struct kui_props`, whose fields are all zero by default;
+the C macros take them as designated fields, so a view reads like the
+example and the binding layer (Lua, C#) sees only plain functions taking
+a pointer to the struct:
+
+```c
+kui_column(ui, KUI_KEY("card"), .pad = KUI_EDGES(12), .gap = 6,
+           .background = KUI_TOKEN(KUI_C_CARD), .radius = 8) {
+    kui_textf(ui, KUI_P(KUI_KEY("count"), .font = KUI_FONT(KUI_F_TITLE)),
+              "Clicks: %d", s->count);
+    kui_row(ui, .gap = 8) {
+        kui_button(ui, "Add one", KUI_KEY("add"), .msg = MSG_ADD);
+        kui_button(ui, "Reset", KUI_KEY("reset"), .msg = MSG_RESET,
+                   .flags = s->count == 0 ? KUI_DISABLED : 0);
+    }
+}
+```
+
+Sizes are `KUI_FIT` (the default), `KUI_FIXED(points)` or `KUI_GROW` /
+`KUI_GROW_BY(weight)`; colours name a token (`KUI_TOKEN(KUI_C_...)`) or,
+for an app's own look, a value (`KUI_ARGB(...)`). Ids are a key mixed
+with the parent's id (`KUI_KEY("add")`, `KUI_KEY_N("row", i)` in lists);
+without a key an element is known by its kind and place. The frame is
+`kui_begin` ... `kui_end` (layout and the diff), then `kui_paint`
+(only what changed); input goes to `kui_event`, and messages come back
+from `kui_message`, each saying whether a person, the program or an
+agent caused it. TK3 wraps this in `kui_run` with view and update.
 
 The same app in Lua, through the binding:
 
@@ -260,6 +289,26 @@ existing code") behind the same API; input methods later.
 actions. The toolkit keeps this tree and will expose it to a screen
 reader through a system service later; building it from the start
 costs little and is nearly impossible to add to apps afterwards.
+
+**The meaning tree** (TK1, `kui_meaning`) is that tree as versioned
+text, for screen readers, tests and AI agents alike (docs/AI.md 3.1:
+honest machine-readable state):
+
+```
+kui-meaning 1 elements=6 width=400 height=300 scale=100
+group id=8c2c15e5a20f3ef7 at=0,0,400,300
+  text id=1c02... name="Clicks: 3" at=16,16,80,24
+  button id=77d1... name="Add one" state=focused actions=press,focus at=16,48,90,30
+```
+
+One line per element, indented by depth: role (group, scroll, text,
+button, custom), id, name (quoted, escaped, at most 200 bytes), state
+(disabled, focused, hot, pressed), actions (press, focus), scroll
+position, rectangle in pixels. Fields are only ever added at the end of
+a line. What a line offers can be done with `kui_act(ui, id, action,
+source, agent)`: a disabled element refuses (-EPERM), and the message it
+sends says who acted, so an agent's click is never mistaken for the
+person's.
 
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce

@@ -144,6 +144,14 @@ from its reference picture (golden.h) is shown to the owner and accepted,
 app by app. The light theme (TK2) keeps every shape and size and changes
 only the colours.
 
+Done so far (16 December 2026): the theme files `res/themes/dark.theme`
+(these decisions) and `res/themes/light.theme` (the owner approved its
+colours from `look/themes-dark-light.png`); the toolkit's core draws the
+decided button faces, focus ring and thin scroll bar from them. The
+button faces (normal, hover, pressed; danger and its hover and pressed)
+were look.c constants and became tokens (`color.button...`) with the
+core, so the light theme can give them its own values.
+
 ## Batch 5 (decided 16 December 2026): choosing values
 
 Sheets: `look_sheets ... 5`. The drop-down, spin box and time picker

@@ -286,11 +286,14 @@ In short:
   sbverify; not booted with Secure Boot on before sending).
   Open: K477-K480; the Legion checks in PLAN.md's G7c entry.
 - **Next: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
-  hashes for Calculator, Calendar and Disks (user/include/golden.h). The
-  owner wants the default look of every control decided first, control
-  by control, from rendered options (today's look and an Argus-style
-  one), written down as the default template: docs/DEFAULT_LOOK.md
-  (batch 1 decided; tools/look_sheets.c draws the sheets).
+  hashes for Calculator, Calendar and Disks (user/include/golden.h); the
+  default look of every control decided by the owner (docs/
+  DEFAULT_LOOK.md, all nine batches; tools/look_sheets.c draws the
+  sheets); the dark and light theme files (res/themes; light colours
+  approved 16 December 2026); and the core (user/kui: tree, diff,
+  layout, input, meaning tree, kui_act) with host tests, two fuzzers
+  and the kernel test the_toolkit_draws_its_sample_as_on_the_host.
+  PLAN.md's TK1 entry has the details and what is left for TK2.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 

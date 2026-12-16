@@ -1,0 +1,102 @@
+/*
+ * kuitest.c - Kovalen UI's core checked on Kovalen itself (run by the
+ * kernel test src/proc/kuitest_test.c; test-only, not on the user's
+ * stick).
+ *
+ *   kuitest --selftest [--golden-out FOLDER]
+ *
+ * Reads the shipped themes (/res/themes/dark.theme, light.theme) - they
+ * must parse, and dark.theme must equal the theme built into the toolkit
+ * - then draws the sample window (kuitest_sample.h) in both themes at
+ * 100% and 150% with the fonts from /res/fonts, and compares each picture
+ * with the reference hash the host test checks too. So the same pixels
+ * come out of the toolkit compiled for Kovalen, with Kovalen's font
+ * loader, as on the build machine. Exit code: the number of failed
+ * checks (0: all passed); 2 for a usage error.
+ */
+#include "kovalen.h"
+#include "golden.h"
+#include "gfx/system.h"
+#include "programs/kuitest_sample.h"
+
+static int failures;
+
+static void fail(const char *what, int error)
+{
+    printf("kuitest: FAIL %s (%d)\n", what, error);
+    failures++;
+}
+
+static bool load_theme(const char *path, struct kui_theme *out)
+{
+    uint8_t *data = NULL;
+    size_t size = 0;
+    int e = gfx_file_read_all(path, KUI_THEME_FILE_MAX, &data, &size);
+    if (e < 0) {
+        fail(path, e);
+        return false;
+    }
+    struct kui_theme_error err;
+    e = kui_theme_parse((const char *)data, size, NULL, out, &err);
+    memory_unmap(data);                 /* gfx_file_read_all's memory */
+    if (e < 0) {
+        printf("kuitest: %s: line %u: %s\n", path, (unsigned)err.line, err.message);
+        fail(path, e);
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    bool selftest = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0)
+            selftest = true;
+        else if (!golden_option(argc, argv, &i)) {
+            printf("usage: kuitest --selftest [--golden-out FOLDER]\n");
+            return 2;
+        }
+    }
+    if (!selftest) {
+        printf("usage: kuitest --selftest [--golden-out FOLDER]\n");
+        return 2;
+    }
+
+    struct kui_theme dark, light;
+    bool have_dark = load_theme("/res/themes/dark.theme", &dark);
+    bool have_light = load_theme("/res/themes/light.theme", &light);
+    if (have_dark && memcmp(&dark, kui_theme_builtin(), sizeof dark) != 0)
+        fail("dark.theme differs from the built-in theme", 0);
+    if (!have_dark || !have_light)
+        return failures;
+
+    for (size_t g = 0; g < SAMPLE_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_goldens[g];
+        kui_ui *ui = NULL;
+        int e = kui_create(NULL, &ui);
+        if (e < 0) {
+            fail("kui_create", e);
+            continue;
+        }
+        struct sample state;
+        int32_t w, h;
+        e = sample_golden_scene(ui, &state, gold->light ? &light : &dark, gold->scale, &w, &h);
+        if (e < 0)
+            fail(gold->name, e);
+        struct gfx_surface s;
+        e = gfx_surface_alloc(&s, w, h);
+        if (e < 0) {
+            fail("gfx_surface_alloc", e);
+        } else {
+            kui_paint(ui, &s, true);
+            if (golden_check("kuitest", gold->name, &s, gold->hash) < 0)
+                failures++;
+            gfx_surface_free(&s);
+        }
+        kui_destroy(ui);
+    }
+    if (failures == 0)
+        printf("kuitest: all checks passed (%u pictures)\n", (unsigned)SAMPLE_GOLDENS);
+    return failures;
+}

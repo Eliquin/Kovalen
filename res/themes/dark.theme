@@ -93,6 +93,15 @@ color.resource-battery     = #C6F68D
 color.agent           = #A78BFA
 color.suggestion      = #A78BFA60
 
+# --- button faces [1] (look_button: normal, and danger with white text;
+#     primary uses the accent) ---
+color.button                = #FFFFFF14
+color.button-hover          = #FFFFFF26
+color.button-pressed        = #FFFFFF30
+color.button-danger         = #C83C3C
+color.button-danger-hover   = #D84848
+color.button-danger-pressed = #A83030
+
 # --- corners [1, 3, 9] ---
 size.radius           = 7
 size.radius-box       = 4

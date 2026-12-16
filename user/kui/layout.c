@@ -1,0 +1,459 @@
+/*
+ * layout.c - where every element of a frame goes (kui.h: rows, columns,
+ * stacks, grids, scroll areas; fit, fixed and grow; padding, gaps,
+ * alignment, minimum and maximum sizes).
+ *
+ * Widths are settled before heights, because a wrapped paragraph's height
+ * depends on the width it is given (the order Clay and Flutter use):
+ *
+ *   1  widths the content asks for       backwards (children first)
+ *   2  widths handed down                forwards (parents first)
+ *   3  heights the content asks for      backwards, wrapping text at its width
+ *   4  heights handed down               forwards
+ *   5  (scroll areas: their content's height, in pass 4)
+ *   6  places, clips and what is visible forwards; scroll offsets applied
+ *
+ * Each pass is one walk over the array, so a frame costs O(elements)
+ * plus measuring text once. Sizes are clamped to KUI_PX_LIMIT and sums
+ * are 64-bit, so no description - however wrong - overflows.
+ *
+ * Main axis: the direction a container lines its children up in (a row's
+ * is x, a column's and a scroll area's y). The other is the cross axis.
+ * On the main axis, GROW children share what fit and fixed children
+ * leave, by weight; on the cross axis, GROW fills the container and FIT
+ * takes its content's size, but never more than the container has.
+ */
+#include "kui/internal.h"
+#include "gfx/font.h"
+
+static int32_t clamp_px(int64_t v)
+{
+    return v < 0 ? 0 : v > KUI_PX_LIMIT ? KUI_PX_LIMIT : (int32_t)v;
+}
+
+/* A size kept within an element's minimum and maximum (points). */
+static int32_t limit(const struct kui_ui *ui, int64_t v, uint16_t min, uint16_t max)
+{
+    int32_t px = clamp_px(v);
+    if (max != 0 && px > kui__px(ui, max))
+        px = kui__px(ui, max);
+    if (px < kui__px(ui, min))
+        px = kui__px(ui, min);
+    return px;
+}
+
+static int32_t pad_x(const struct kui_ui *ui, const struct kui_node *n)
+{
+    return kui__px(ui, n->p.pad.left) + kui__px(ui, n->p.pad.right);
+}
+
+static int32_t pad_y(const struct kui_ui *ui, const struct kui_node *n)
+{
+    return kui__px(ui, n->p.pad.top) + kui__px(ui, n->p.pad.bottom);
+}
+
+static int64_t gaps(const struct kui_ui *ui, const struct kui_node *n, uint32_t count)
+{
+    return count > 1 ? (int64_t)kui__px(ui, n->p.gap) * (count - 1) : 0;
+}
+
+static uint32_t grid_columns(const struct kui_node *n)
+{
+    return n->p.columns > 1 ? n->p.columns : 1;
+}
+
+/* The widest line of text ('\n' starts a line). */
+static int32_t text_width(const struct gfx_font *f, const char *text, size_t length)
+{
+    int32_t widest = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= length; i++)
+        if (i == length || text[i] == '\n') {
+            int32_t w = gfx_text_width_n(f, text + start, i - start);
+            if (w > widest)
+                widest = w;
+            start = i + 1;
+        }
+    return widest;
+}
+
+/* ------------------------------------------------------- the widths -- */
+
+static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
+{
+    int64_t w = 0;
+    switch (n->kind) {
+    case KUI_TEXT:
+        w = text_width(kui__font(ui, n), kui__text(ui, n), n->text_len);
+        break;
+    case KUI_BUTTON:
+        w = text_width(kui__font(ui, n), kui__text(ui, n), n->text_len) + kui__px(ui, 32);
+        break;
+    case KUI_CUSTOM:
+        break;
+    case KUI_ROW:
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            w += ui->nodes[c].nat_w;
+        w += gaps(ui, n, n->children);
+        break;
+    case KUI_GRID: {
+        int64_t cell = 0;
+        uint32_t columns = grid_columns(n);
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            if (ui->nodes[c].nat_w > cell)
+                cell = ui->nodes[c].nat_w;
+        uint32_t used = n->children < columns ? n->children : columns;
+        w = cell * used + gaps(ui, n, used);
+        break;
+    }
+    default:                            /* column, scroll, stack: the widest */
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            if (ui->nodes[c].nat_w > w)
+                w = ui->nodes[c].nat_w;
+        break;
+    }
+    if (n->kind != KUI_BUTTON && n->kind != KUI_CUSTOM)   /* text has padding too */
+        w += pad_x(ui, n);
+    if (n->p.width.mode == KUI_SIZE_FIXED)
+        w = kui__px(ui, n->p.width.value);
+    return limit(ui, w, n->p.min_width, n->p.max_width);
+}
+
+static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
+{
+    int64_t h = 0;
+    switch (n->kind) {
+    case KUI_TEXT: {
+        const struct gfx_font *f = kui__font(ui, n);
+        h = (n->p.flags & KUI_WRAP) && n->text_len > 0
+            ? gfx_text_wrapped_height(f, kui__text(ui, n),
+                                      n->r.w - pad_x(ui, n) > 0 ? n->r.w - pad_x(ui, n) : 1)
+            : f->line_height;
+        break;
+    }
+    case KUI_BUTTON:
+        h = kui__px(ui, ui->theme.size[KUI_S_BUTTON_HEIGHT]);
+        break;
+    case KUI_CUSTOM:
+        break;
+    case KUI_COLUMN:
+    case KUI_SCROLL:
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            h += ui->nodes[c].nat_h;
+        h += gaps(ui, n, n->children);
+        break;
+    case KUI_GRID: {
+        uint32_t columns = grid_columns(n), at = 0, rows = 0;
+        int64_t row = 0;
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+            if (ui->nodes[c].nat_h > row)
+                row = ui->nodes[c].nat_h;
+            if (++at == columns || ui->nodes[c].next == KUI_NONE) {
+                h += row;
+                rows++;
+                row = 0;
+                at = 0;
+            }
+        }
+        h += gaps(ui, n, rows);
+        break;
+    }
+    default:                            /* row, stack: the tallest */
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            if (ui->nodes[c].nat_h > h)
+                h = ui->nodes[c].nat_h;
+        break;
+    }
+    if (n->kind != KUI_BUTTON && n->kind != KUI_CUSTOM)
+        h += pad_y(ui, n);
+    if (n->p.height.mode == KUI_SIZE_FIXED)
+        h = kui__px(ui, n->p.height.value);
+    return limit(ui, h, n->p.min_height, n->p.max_height);
+}
+
+/* Share `space` among the GROW children on the main axis (x when
+ * `horizontal`), by weight, within each one's limits: a child its limit
+ * stops is set to the limit and the rest is shared again among the
+ * others (at most once per child). Other children keep their natural size
+ * (set before this is called). */
+static void share(struct kui_ui *ui, struct kui_node *n, int64_t space, bool horizontal)
+{
+    /* grown children that have been settled are marked by a size >= 0 in
+     * their rectangle; others are -1 while sharing */
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+        struct kui_node *k = &ui->nodes[c];
+        const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
+        if (len->mode == KUI_SIZE_GROW) {
+            if (horizontal)
+                k->r.w = -1;
+            else
+                k->r.h = -1;
+        } else {
+            space -= horizontal ? k->r.w : k->r.h;
+        }
+    }
+    for (uint32_t round = 0; round <= n->children; round++) {
+        int64_t weights = 0;
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+            struct kui_node *k = &ui->nodes[c];
+            if ((horizontal ? k->r.w : k->r.h) == -1) {
+                const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
+                weights += len->value != 0 ? len->value : 1;
+            }
+        }
+        if (weights == 0)
+            return;
+        bool stopped = false;
+        int64_t left = space > 0 ? space : 0;
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+            struct kui_node *k = &ui->nodes[c];
+            int32_t *size = horizontal ? &k->r.w : &k->r.h;
+            if (*size != -1)
+                continue;
+            const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
+            int64_t want = left * (len->value != 0 ? len->value : 1) / weights;
+            int32_t got = horizontal ? limit(ui, want, k->p.min_width, k->p.max_width)
+                                     : limit(ui, want, k->p.min_height, k->p.max_height);
+            if (got != want) {          /* a limit decided: settle it, share again */
+                *size = got;
+                space -= got;
+                stopped = true;
+            }
+        }
+        if (stopped)
+            continue;
+        /* nobody stopped: hand out the shares, the rounding to the last */
+        int64_t given = 0;
+        int32_t last = KUI_NONE;
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+            struct kui_node *k = &ui->nodes[c];
+            int32_t *size = horizontal ? &k->r.w : &k->r.h;
+            if (*size != -1)
+                continue;
+            const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
+            *size = clamp_px(left * (len->value != 0 ? len->value : 1) / weights);
+            given += *size;
+            last = c;
+        }
+        if (last != KUI_NONE) {
+            struct kui_node *k = &ui->nodes[last];
+            int32_t *size = horizontal ? &k->r.w : &k->r.h;
+            int32_t extra = clamp_px(*size + (left - given));
+            *size = horizontal ? limit(ui, extra, k->p.min_width, k->p.max_width)
+                               : limit(ui, extra, k->p.min_height, k->p.max_height);
+        }
+        return;
+    }
+}
+
+/* The cross-axis (or stack/grid cell) size of child k in `room` pixels. */
+static int32_t cross(const struct kui_ui *ui, const struct kui_node *k, int32_t room,
+                     bool horizontal)
+{
+    const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
+    int32_t natural = horizontal ? k->nat_w : k->nat_h;
+    if (len->mode == KUI_SIZE_GROW)
+        return horizontal ? limit(ui, room, k->p.min_width, k->p.max_width)
+                          : limit(ui, room, k->p.min_height, k->p.max_height);
+    if (len->mode == KUI_SIZE_FIXED)
+        return natural;
+    if (natural <= room)
+        return natural;
+    return horizontal ? limit(ui, room, k->p.min_width, k->p.max_width)
+                      : limit(ui, room, k->p.min_height, k->p.max_height);
+}
+
+static int32_t grid_cell(const struct kui_ui *ui, const struct kui_node *n, int32_t inner)
+{
+    uint32_t columns = grid_columns(n);
+    int64_t cell = ((int64_t)inner - (int64_t)kui__px(ui, n->p.gap) * (columns - 1)) / columns;
+    return clamp_px(cell);
+}
+
+static void hand_down_widths(struct kui_ui *ui)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        if (n->first == KUI_NONE)
+            continue;
+        int32_t inner = clamp_px((int64_t)n->r.w - pad_x(ui, n));
+        if (n->kind == KUI_ROW) {
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.w = ui->nodes[c].nat_w;
+            share(ui, n, (int64_t)inner - gaps(ui, n, n->children), true);
+        } else {
+            int32_t room = n->kind == KUI_GRID ? grid_cell(ui, n, inner) : inner;
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.w = cross(ui, &ui->nodes[c], room, true);
+        }
+    }
+}
+
+/* ------------------------------------------------------ the heights -- */
+
+static void hand_down_heights(struct kui_ui *ui)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        if (n->first == KUI_NONE) {
+            n->content_h = 0;
+            continue;
+        }
+        int32_t inner = clamp_px((int64_t)n->r.h - pad_y(ui, n));
+        switch (n->kind) {
+        case KUI_COLUMN:
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.h = ui->nodes[c].nat_h;
+            share(ui, n, (int64_t)inner - gaps(ui, n, n->children), false);
+            break;
+        case KUI_SCROLL: {
+            /* the content is as tall as it is: GROW means nothing here */
+            int64_t total = gaps(ui, n, n->children) + pad_y(ui, n);
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+                ui->nodes[c].r.h = ui->nodes[c].nat_h;
+                total += ui->nodes[c].nat_h;
+            }
+            n->content_h = clamp_px(total);
+            break;
+        }
+        case KUI_GRID: {
+            /* each row as tall as its tallest; GROW fills the row */
+            uint32_t columns = grid_columns(n);
+            int32_t row_start = n->first;
+            while (row_start != KUI_NONE) {
+                int32_t row = 0, c = row_start;
+                for (uint32_t k = 0; k < columns && c != KUI_NONE; k++, c = ui->nodes[c].next)
+                    if (ui->nodes[c].nat_h > row)
+                        row = ui->nodes[c].nat_h;
+                c = row_start;
+                for (uint32_t k = 0; k < columns && c != KUI_NONE; k++, c = ui->nodes[c].next)
+                    ui->nodes[c].r.h = cross(ui, &ui->nodes[c], row, false);
+                row_start = c;
+            }
+            break;
+        }
+        default:                        /* row, stack */
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.h = cross(ui, &ui->nodes[c], inner, false);
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------- the places -- */
+
+static int32_t aligned(int32_t start, int32_t room, int32_t size, uint8_t align)
+{
+    int64_t left = (int64_t)room - size;
+    if (left <= 0 || align == KUI_START)
+        return start;
+    return (int32_t)(start + (align == KUI_CENTER ? left / 2 : left));
+}
+
+static int32_t offset(int64_t v)
+{
+    const int64_t far = (int64_t)KUI_PX_LIMIT * 4;
+    return (int32_t)(v < -far ? -far : v > far ? far : v);
+}
+
+void kui__place(struct kui_ui *ui)
+{
+    struct kui_node *root = &ui->nodes[0];
+    root->r.x = root->r.y = 0;
+    root->clip = gfx_rect_make(0, 0, ui->width, ui->height);
+    root->vis = gfx_rect_intersect(root->r, root->clip);
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        if (n->first == KUI_NONE)
+            continue;
+        int32_t x0 = offset((int64_t)n->r.x + kui__px(ui, n->p.pad.left));
+        int32_t y0 = offset((int64_t)n->r.y + kui__px(ui, n->p.pad.top));
+        int32_t inner_w = clamp_px((int64_t)n->r.w - pad_x(ui, n));
+        int32_t inner_h = clamp_px((int64_t)n->r.h - pad_y(ui, n));
+        int32_t gap = kui__px(ui, n->p.gap);
+        struct gfx_rect clip = n->clip;
+        if (n->kind == KUI_SCROLL || (n->p.flags & KUI_CLIP))
+            clip = gfx_rect_intersect(clip, n->r);
+
+        if (n->kind == KUI_SCROLL) {
+            struct kui_record *r = kui__record(ui, n);
+            int64_t most = (int64_t)n->content_h - n->r.h;
+            r->scroll_max = most > 0 ? clamp_px(most) : 0;
+            if (r->scroll_y > r->scroll_max)
+                r->scroll_y = r->scroll_max;
+            if (r->scroll_y < 0)
+                r->scroll_y = 0;
+            y0 = offset((int64_t)y0 - r->scroll_y);
+        }
+
+        int64_t used = gaps(ui, n, n->children);
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            used += n->kind == KUI_ROW ? ui->nodes[c].r.w : ui->nodes[c].r.h;
+        int32_t used_px = clamp_px(used);
+        int64_t at;
+        if (n->kind == KUI_ROW)
+            at = aligned(x0, inner_w, used_px, n->p.align_x);
+        else if (n->kind == KUI_COLUMN)
+            at = aligned(y0, inner_h, used_px, n->p.align_y);
+        else
+            at = y0;
+
+        uint32_t columns = grid_columns(n), column = 0;
+        int32_t cell = grid_cell(ui, n, inner_w), row_h = 0;
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+            struct kui_node *k = &ui->nodes[c];
+            switch (n->kind) {
+            case KUI_ROW:
+                k->r.x = offset(at);
+                k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
+                at += (int64_t)k->r.w + gap;
+                break;
+            case KUI_COLUMN:
+            case KUI_SCROLL:
+                k->r.y = offset(at);
+                k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
+                at += (int64_t)k->r.h + gap;
+                break;
+            case KUI_GRID: {
+                int64_t cx = x0 + (int64_t)column * ((int64_t)cell + gap);
+                k->r.x = aligned(offset(cx), cell, k->r.w, n->p.align_x);
+                k->r.y = offset(at);
+                if (k->r.h > row_h)
+                    row_h = k->r.h;
+                if (++column == columns) {
+                    column = 0;
+                    at += (int64_t)row_h + gap;
+                    row_h = 0;
+                }
+                break;
+            }
+            default:                    /* stack */
+                k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
+                k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
+                break;
+            }
+            k->clip = clip;
+            k->vis = gfx_rect_intersect(k->r, clip);
+        }
+    }
+}
+
+void kui__layout(struct kui_ui *ui)
+{
+    if (ui->node_count == 0)
+        return;
+    /* 1: widths the content asks for (the root's are the window's) */
+    for (int32_t i = (int32_t)ui->node_count - 1; i > 0; i--)
+        ui->nodes[i].nat_w = natural_width(ui, &ui->nodes[i]);
+    ui->nodes[0].nat_w = ui->nodes[0].r.w = ui->width;
+    /* 2 */
+    hand_down_widths(ui);
+    /* 3: now text knows its width */
+    for (int32_t i = (int32_t)ui->node_count - 1; i > 0; i--)
+        ui->nodes[i].nat_h = natural_height(ui, &ui->nodes[i]);
+    ui->nodes[0].nat_h = ui->nodes[0].r.h = ui->height;
+    /* 4, 5 */
+    hand_down_heights(ui);
+    /* 6 */
+    kui__place(ui);
+}

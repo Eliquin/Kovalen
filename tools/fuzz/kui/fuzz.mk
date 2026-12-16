@@ -9,10 +9,25 @@
 #        theme. Seeds are the shipped themes (res/themes) and a few damaged
 #        copies, made into build/fuzz/seeds-kui; crashes land in
 #        build/fuzz/crashes/kui-theme.
+# tree:  the core (user/kui): random frames, events and actions; painting
+#        only the damage must equal painting everything (fuzz_kui_tree.c).
+#        Runs from the repository's top folder (it reads res/fonts).
 
 FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
 FUZZ_KUI_DEPS := user/kui/theme.h user/kui/tokens.h user/kui/sys.h $(FUZZ_KUI_SRC)/fuzz.mk
+FUZZ_KUI_CORE := user/kui/core.c user/kui/layout.c user/kui/paint.c user/kui/meaning.c \
+                 user/kui/theme.c tests/host/kui_host_fonts.c \
+                 user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
+                 user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c
+FUZZ_KUI_CORE_DEPS := $(FUZZ_KUI_DEPS) user/kui/kui.h user/kui/internal.h
+
+$(FUZZ_DIR)/fuzz-kui-tree: $(FUZZ_KUI_SRC)/fuzz_kui_tree.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o \
+                           $(FUZZ_KUI_CORE_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser -Iuser/include \
+	    $(FUZZ_KUI_SRC)/fuzz_kui_tree.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o -lm -o $@
 
 $(FUZZ_DIR)/fuzz-kui-theme: $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_DIR)/obj/driver.o \
                             $(FUZZ_KUI_DEPS)
@@ -34,22 +49,36 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	done
 	@printf 'kui-theme 1\ncolor.accent = #FF000080\nfont.body = mono 14\n' \
 	    > $(FUZZ_DIR)/seeds-kui/theme/partial
+	@mkdir -p $(FUZZ_DIR)/seeds-kui/tree
+	@printf '\000\377\000\002\001\012\003\377\005\003Add\002\000\005Hello\001\005\006\002\040\040\001\001\005' \
+	    > $(FUZZ_DIR)/seeds-kui/tree/frame
 	@touch $@
 
-.PHONY: fuzz-kui fuzz-kui-quick
-fuzz-kui: $(FUZZ_DIR)/fuzz-kui-theme $(FUZZ_DIR)/seeds-kui/.done
-	@mkdir -p $(FUZZ_DIR)/corpus/kui-theme $(FUZZ_DIR)/crashes/kui-theme
-	$(FUZZ_DIR)/fuzz-kui-theme -corpus $(FUZZ_DIR)/seeds-kui/theme \
-	    -corpus $(FUZZ_DIR)/corpus/kui-theme -save $(FUZZ_DIR)/corpus/kui-theme \
-	    -crashes $(FUZZ_DIR)/crashes/kui-theme -max_len 70000 -time $(FUZZ_TIME) -runs 0
+FUZZ_KUI_TARGETS := theme tree
+FUZZ_KUI_LEN_theme := 70000
+FUZZ_KUI_LEN_tree  := 8192
+
+.PHONY: fuzz-kui fuzz-kui-quick $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
+define fuzz_kui_target
+fuzz-kui-$(1): $(FUZZ_DIR)/fuzz-kui-$(1) $(FUZZ_DIR)/seeds-kui/.done
+	@mkdir -p $(FUZZ_DIR)/corpus/kui-$(1) $(FUZZ_DIR)/crashes/kui-$(1)
+	$(FUZZ_DIR)/fuzz-kui-$(1) -corpus $(FUZZ_DIR)/seeds-kui/$(1) \
+	    -corpus $(FUZZ_DIR)/corpus/kui-$(1) -save $(FUZZ_DIR)/corpus/kui-$(1) \
+	    -crashes $(FUZZ_DIR)/crashes/kui-$(1) -max_len $(FUZZ_KUI_LEN_$(1)) -time $(FUZZ_TIME) -runs 0
+endef
+$(foreach t,$(FUZZ_KUI_TARGETS),$(eval $(call fuzz_kui_target,$(t))))
+fuzz-kui: $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
 fuzz: fuzz-kui
 
 ifeq ($(FUZZ_HAVE),yes)
-fuzz-kui-quick: $(FUZZ_DIR)/fuzz-kui-theme $(FUZZ_DIR)/seeds-kui/.done
-	@mkdir -p $(FUZZ_DIR)/crashes/kui-theme
-	@printf '  FUZZ kui-theme    '
-	@$(FUZZ_DIR)/fuzz-kui-theme -quiet -corpus $(FUZZ_DIR)/seeds-kui/theme -seed 1 \
-	    -time $(FUZZ_CHECK_TIME) -runs 0 -max_len 70000 -crashes $(FUZZ_DIR)/crashes/kui-theme
+fuzz-kui-quick: $(addprefix $(FUZZ_DIR)/fuzz-kui-,$(FUZZ_KUI_TARGETS)) $(FUZZ_DIR)/seeds-kui/.done
+	@for t in $(FUZZ_KUI_TARGETS); do \
+	    mkdir -p $(FUZZ_DIR)/crashes/kui-$$t; \
+	    printf '  FUZZ kui-%-8s ' $$t; \
+	    $(FUZZ_DIR)/fuzz-kui-$$t -quiet -corpus $(FUZZ_DIR)/seeds-kui/$$t -seed 1 \
+	        -time $(FUZZ_CHECK_TIME) -runs 0 -max_len 70000 \
+	        -crashes $(FUZZ_DIR)/crashes/kui-$$t || exit 1; \
+	done
 else
 fuzz-kui-quick:
 	@echo "  FUZZ skipped: $(FUZZ_CC) with AddressSanitizer is not installed"

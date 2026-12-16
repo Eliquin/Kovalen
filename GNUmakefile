@@ -230,7 +230,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -1035,9 +1035,28 @@ build/host/kui_test: $(KUI_HOST_SOURCES) user/kui/theme.h user/kui/tokens.h user
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -DKUI_HOST -Iuser $(KUI_HOST_SOURCES) -lm -o $@
+# ... and its core (tests/host/kui_core_test.c): layout to the pixel, ids,
+# the diff (painting only the damage equals painting everything), input,
+# actions, limits, the meaning tree, and the sample window's golden images
+# in both themes at 100% and 150% (written to build/golden as PNGs).
+KUI_CORE_HOST_SOURCES := tests/host/kui_core_test.c tests/host/kui_host_fonts.c \
+                         $(wildcard user/kui/*.c) \
+                         user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
+                         user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c user/gfx/bmp.c
+build/host/kui_core_test: $(KUI_CORE_HOST_SOURCES) $(wildcard user/kui/*.h) user/programs/kuitest_sample.h \
+                          GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(KUI_CORE_HOST_SOURCES) -lm -o $@
 .PHONY: kui-host-test
-kui-host-test: build/host/kui_test
+kui-host-test: build/host/kui_test build/host/kui_core_test $(FONTS)
 	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+	@mkdir -p build/golden
+	@printf '==> host check: '; build/host/kui_core_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme res/themes/light.theme --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
 host-tests: kui-host-test
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).

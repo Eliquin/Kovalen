@@ -1,0 +1,143 @@
+/*
+ * meaning.c - the meaning tree of a frame as text (kui_meaning; docs/
+ * TOOLKIT.md section 6, "The meaning tree"). It is what a screen reader,
+ * an automated test or an AI agent reads to know what is on the window and
+ * what can be done there, without looking at pixels (docs/AI.md 3.1:
+ * honest machine-readable state).
+ *
+ *   kui-meaning 1 elements=6 width=400 height=300 scale=100
+ *   group id=8f3a... at=0,0,400,300
+ *     text id=1c02... name="Clicks: 3" at=16,16,80,16
+ *     button id=77d1... name="Add one" state=focused actions=press,focus at=16,40,90,30
+ *
+ * One line per element, indented two spaces per level. Fields, in this
+ * order, each left out when empty: the role; id= (16 hex digits); name=
+ * (quoted: \" \\ and bytes below 0x20 or 0x7F as \xNN; at most 200
+ * bytes, then "..." after the quote); state= (disabled, focused, hot,
+ * pressed, comma-separated); actions= (press, focus); scroll=Y/MAX
+ * (pixels); at=X,Y,W,H (pixels). Roles: group (row, column, stack,
+ * grid), scroll, text, button, custom. Version 1 only ever gains fields
+ * at the end of a line; a reader skips names it doesn't know.
+ */
+#include "kui/internal.h"
+
+#define NAME_MAX_SHOWN 200
+
+struct out {
+    char  *buffer;
+    size_t size, length;
+};
+
+static void add(struct out *o, const char *text, size_t length)
+{
+    if (o->length < o->size) {
+        size_t room = o->size - o->length;
+        memcpy(o->buffer + o->length, text, length < room ? length : room);
+    }
+    o->length += length;
+}
+
+static void adds(struct out *o, const char *text)
+{
+    add(o, text, strlen(text));
+}
+
+static void addf(struct out *o, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void addf(struct out *o, const char *format, ...)
+{
+    char line[160];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    adds(o, line);
+}
+
+static void quoted(struct out *o, const char *text, size_t length)
+{
+    static const char hex[] = "0123456789abcdef";
+    bool cut = length > NAME_MAX_SHOWN;
+    if (cut) {
+        length = NAME_MAX_SHOWN;
+        /* don't cut a UTF-8 character in two */
+        while (length > 0 && ((uint8_t)text[length] & 0xC0) == 0x80)
+            length--;
+    }
+    add(o, "\"", 1);
+    for (size_t i = 0; i < length; i++) {
+        uint8_t c = (uint8_t)text[i];
+        if (c == '"' || c == '\\') {
+            char e[2] = { '\\', (char)c };
+            add(o, e, 2);
+        } else if (c < 0x20 || c == 0x7F) {
+            char e[4] = { '\\', 'x', hex[c >> 4], hex[c & 15] };
+            add(o, e, 4);
+        } else {
+            add(o, (const char *)&c, 1);
+        }
+    }
+    add(o, "\"", 1);
+    if (cut)
+        add(o, "...", 3);
+}
+
+static const char *role(uint8_t kind)
+{
+    switch (kind) {
+    case KUI_SCROLL: return "scroll";
+    case KUI_TEXT:   return "text";
+    case KUI_BUTTON: return "button";
+    case KUI_CUSTOM: return "custom";
+    default:         return "group";
+    }
+}
+
+/* A list item: "," before all but the first. */
+static void item(struct out *o, bool *first, const char *field, const char *word)
+{
+    adds(o, *first ? field : ",");
+    adds(o, word);
+    *first = false;
+}
+
+size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
+{
+    struct out o = { buffer, size > 0 ? size - 1 : 0, 0 };
+    uint32_t count = ui->ended ? ui->node_count : 0;
+    addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u\n", (unsigned)count,
+         (int)ui->width, (int)ui->height, (unsigned)ui->scale);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        for (uint32_t d = 0; d < n->depth; d++)
+            adds(&o, "  ");
+        addf(&o, "%s id=%016llx", role(n->kind), (unsigned long long)n->id);
+        size_t name_length;
+        const char *name = kui__name(ui, n, &name_length);
+        if (name_length > 0) {
+            adds(&o, " name=");
+            quoted(&o, name, name_length);
+        }
+        bool first = true;
+        if (n->p.flags & KUI_DISABLED)
+            item(&o, &first, " state=", "disabled");
+        if (n->id == ui->focus)
+            item(&o, &first, " state=", "focused");
+        if (n->id == ui->hot)
+            item(&o, &first, " state=", "hot");
+        if (n->id == ui->pressed)
+            item(&o, &first, " state=", "pressed");
+        first = true;
+        if (kui__interactive(n) && n->p.msg != 0)
+            item(&o, &first, " actions=", "press");
+        if (kui__focusable(n))
+            item(&o, &first, " actions=", "focus");
+        if (n->kind == KUI_SCROLL) {
+            const struct kui_record *r = &ui->records.slots[n->record];
+            addf(&o, " scroll=%d/%d", (int)r->scroll_y, (int)r->scroll_max);
+        }
+        addf(&o, " at=%d,%d,%d,%d\n", (int)n->r.x, (int)n->r.y, (int)n->r.w, (int)n->r.h);
+    }
+    if (size > 0)
+        buffer[o.length < size ? o.length : size - 1] = '\0';
+    return o.length;
+}

@@ -1,0 +1,224 @@
+/*
+ * fuzz_kui_tree.c - Kovalen UI's core under the fuzzer (tools/fuzz/kui/
+ * fuzz.mk, target "tree"): the input is read as a program describing
+ * frames - containers of every kind with any properties, text, buttons,
+ * custom elements, closes in the wrong places, ids twice - mixed with
+ * input events, actions and scale changes.
+ *
+ * Besides the sanitizers, it traps when:
+ *   - kui_end returns anything but 0 or one of its documented errors;
+ *   - painting only the damage gives other pixels than painting
+ *     everything (after every frame, event and action) - the diff's
+ *     promise;
+ *   - kui_meaning's length differs between a NULL buffer and a real one,
+ *     or its text isn't NUL-terminated where it says.
+ * (Arithmetic that overflowed would be caught by UBSan.)
+ * A frame is at most 512 elements, so a run stays fast.
+ */
+#include <errno.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kui/kui.h"
+
+bool kui_host_fonts(const char *path);
+
+#define W 96
+#define H 64
+
+struct reader {
+    const uint8_t *data;
+    size_t size, at;
+};
+
+static uint8_t byte(struct reader *r)
+{
+    return r->at < r->size ? r->data[r->at++] : 0;
+}
+
+static void paint_box(void *user, struct gfx_surface *s, struct gfx_rect r,
+                      const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    (void)scale;
+    gfx_fill_rect(s, r, theme->color[KUI_C_ACCENT]);
+    gfx_draw_line(s, r.x, r.y, r.x + r.w - 1, r.y + r.h - 1, theme->color[KUI_C_TEXT]);
+}
+
+static const struct kui_painter painter = { paint_box, NULL, 1 };
+
+static struct kui_props props(struct reader *r)
+{
+    struct kui_props p = { .size = sizeof p };
+    uint8_t has = byte(r);
+    p.flags = byte(r) & 0x1F;                       /* one undefined bit too */
+    if (has & 1)
+        p.key = kui_key_n("k", byte(r) & 7);        /* small: duplicates happen */
+    if (has & 2) {
+        p.width.mode = byte(r) % 4;                 /* 3: out of range */
+        p.width.value = (uint16_t)(byte(r) * 3);
+        p.height.mode = byte(r) % 4;
+        p.height.value = (uint16_t)(byte(r) * 3);
+    }
+    if (has & 4) {
+        p.min_width = byte(r);
+        p.max_width = byte(r);
+        p.min_height = byte(r);
+        p.max_height = byte(r);
+    }
+    if (has & 8) {
+        uint8_t pad = byte(r);
+        p.pad = KUI_EDGES(pad % 40);
+        p.gap = byte(r) % 40;
+        p.align_x = byte(r) % 4;
+        p.align_y = byte(r) % 4;
+        p.columns = byte(r);
+    }
+    if (has & 16) {
+        p.style = byte(r) % 5;
+        p.font = byte(r) % 9;
+        p.text_align = byte(r) % 4;
+        p.radius = byte(r);
+    }
+    if (has & 32) {
+        p.background = (struct kui_color){ (uint8_t)(byte(r) % 4), byte(r) * 0x01010101u };
+        p.border = (struct kui_color){ (uint8_t)(byte(r) % 3), byte(r) };
+        p.color = (struct kui_color){ (uint8_t)(byte(r) % 3), byte(r) };
+    }
+    if (has & 64)
+        p.msg = byte(r);
+    if (has & 128)
+        p.name = "named";
+    return p;
+}
+
+static void check_paint(kui_ui *ui, struct gfx_surface *inc)
+{
+    static uint32_t full_pixels[W * H];
+    struct gfx_surface full;
+    memset(full_pixels, 0, sizeof full_pixels);
+    gfx_surface_init(&full, full_pixels, W, H, W);
+    kui_paint(ui, inc, false);
+    kui_paint(ui, &full, true);
+    if (memcmp(full_pixels, inc->pixels, sizeof full_pixels) != 0)
+        abort();
+}
+
+static void check_meaning(const kui_ui *ui)
+{
+    static char text[1 << 17];
+    size_t need = kui_meaning(ui, NULL, 0);
+    size_t got = kui_meaning(ui, text, sizeof text);
+    if (need != got || (got < sizeof text && strlen(text) != got))
+        abort();
+}
+
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    (void)argc;
+    (void)argv;
+    if (!kui_host_fonts("res/fonts/fonts.kfp"))
+        abort();
+    return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    struct reader r = { data, size, 0 };
+    struct kui_config config = { .size = sizeof config, .max_elements = 512,
+                                 .text_bytes = 4096 };
+    kui_ui *ui = NULL;
+    if (kui_create(&config, &ui) != 0)
+        abort();
+    static uint32_t inc_pixels[W * H];
+    struct gfx_surface inc;
+    memset(inc_pixels, 0, sizeof inc_pixels);
+    gfx_surface_init(&inc, inc_pixels, W, H, W);
+
+    bool building = false;
+    for (int steps = 0; r.at < r.size && steps < 2000; steps++) {
+        uint8_t op = byte(&r);
+        if (!building && op % 10 < 5) {
+            kui_begin(ui, W, H);
+            building = true;
+        }
+        switch (op % 10) {
+        case 0: {
+            static const enum kui_kind kinds[] = { KUI_ROW, KUI_COLUMN, KUI_STACK, KUI_GRID,
+                                                   KUI_SCROLL, KUI_TEXT };
+            struct kui_props p = props(&r);
+            kui_open(ui, kinds[byte(&r) % 6], &p);
+            break;
+        }
+        case 1:
+            kui_close(ui);
+            break;
+        case 2:
+        case 3: {
+            struct kui_props p = props(&r);
+            size_t length = byte(&r) % 64;
+            if (length > r.size - r.at)
+                length = r.size - r.at;
+            if (op % 10 == 2)
+                kui_text_n(ui, &p, (const char *)r.data + r.at, length);
+            else
+                kui_button_n(ui, &p, (const char *)r.data + r.at, length);
+            r.at += length;
+            break;
+        }
+        case 4: {
+            struct kui_props p = props(&r);
+            p.painter = &painter;
+            kui_custom_p(ui, &p);
+            break;
+        }
+        case 5: {                       /* end the frame */
+            if (!building)
+                kui_begin(ui, W, H);
+            building = false;
+            int e = kui_end(ui);
+            if (e != 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL)
+                abort();
+            check_paint(ui, &inc);
+            check_meaning(ui);
+            break;
+        }
+        case 6:
+        case 7: {                       /* an event */
+            struct kui_event ev = {
+                .size = sizeof ev, .kind = byte(&r) % 9,
+                .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
+                .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
+                .key = byte(&r) % 12, .modifiers = byte(&r) % 8,
+            };
+            kui_event(ui, &ev);
+            if (!building)
+                check_paint(ui, &inc);
+            break;
+        }
+        case 8: {                       /* an action on the focused element */
+            kui_id id = kui_focused(ui);
+            if (id == 0)
+                id = byte(&r);
+            kui_act(ui, id, byte(&r) % 4, byte(&r) % 4, 1);
+            struct kui_msg m;
+            while (kui_message(ui, &m))
+                ;
+            if (!building)
+                check_paint(ui, &inc);
+            break;
+        }
+        default:
+            kui_set_scale(ui, 100 + byte(&r) % 3 * 50);
+            break;
+        }
+    }
+    if (building) {
+        kui_end(ui);
+        check_paint(ui, &inc);
+        check_meaning(ui);
+    }
+    kui_destroy(ui);
+    return 0;
+}

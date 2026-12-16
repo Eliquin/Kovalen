@@ -1,0 +1,665 @@
+/*
+ * kui_core_test.c - host checks for Kovalen UI's core (user/kui), built
+ * with -Wall -Wextra -Werror and ASan/UBSan (GNUmakefile, kui-host-test).
+ *
+ *   kui_core_test FONTS.kfp DARK.theme LIGHT.theme [--out DIR]
+ *
+ * Layout: rows, columns, stacks, grids and scroll areas place children
+ * where the rules say, to the pixel, at scale 100 and 150. Ids: stable,
+ * distinct, a duplicate reported. The diff: a frame described again
+ * unchanged redraws nothing; a change redraws only its element; and -
+ * the property everything rests on - painting only the damage after any
+ * change gives exactly the pixels of painting everything. Input: clicks,
+ * disabled elements, presses released elsewhere, Tab order, Enter,
+ * wheel and keyboard scrolling. Actions: by a person, the program and an
+ * agent, with their refusals. Limits: every limit refused cleanly. The
+ * meaning tree: its exact text. Golden images: the sample window in the
+ * dark and light themes at 100% and 150% (--out writes them as BMPs).
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kui/kui.h"
+#include "gfx/bmp.h"
+#include "programs/kuitest_sample.h"
+
+bool kui_host_fonts(const char *path);
+
+static int failures;
+static const char *out_dir;
+
+#define CHECK(cond, ...) do {                                           \
+        if (!(cond)) {                                                  \
+            failures++;                                                 \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);        \
+            fprintf(stderr, __VA_ARGS__);                               \
+            fputc('\n', stderr);                                        \
+        }                                                               \
+    } while (0)
+
+static bool rect_is(struct gfx_rect r, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    return r.x == x && r.y == y && r.w == w && r.h == h;
+}
+
+#define RECT_FMT "%d,%d,%d,%d"
+#define RECT_ARGS(r) (int)(r).x, (int)(r).y, (int)(r).w, (int)(r).h
+
+static kui_ui *new_ui(void)
+{
+    kui_ui *ui = NULL;
+    if (kui_create(NULL, &ui) != 0) {
+        fprintf(stderr, "kui_create failed\n");
+        exit(2);
+    }
+    return ui;
+}
+
+/* The id of a keyed element under the root's first child (a column). */
+static kui_id root_id(void)
+{
+    return kui_child_id(0, kui_key("kui-root"));
+}
+
+static struct gfx_rect rect_of(kui_ui *ui, kui_id id)
+{
+    struct gfx_rect r = { -1, -1, -1, -1 };
+    kui_rect_of(ui, id, &r);
+    return r;
+}
+
+/* ------------------------------------------------------------ surfaces -- */
+
+struct canvas {
+    struct gfx_surface s;
+    uint32_t *pixels;
+};
+
+static void canvas_init(struct canvas *c, int32_t w, int32_t h)
+{
+    c->pixels = calloc((size_t)w * (size_t)h, sizeof *c->pixels);
+    if (c->pixels == NULL || !gfx_surface_init(&c->s, c->pixels, w, h, w))
+        exit(2);
+}
+
+static uint64_t canvas_hash(const struct canvas *c)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int32_t i = 0; i < c->s.width * c->s.height; i++)
+        for (int b = 0; b < 4; b++) {
+            h ^= (c->pixels[i] >> (8 * b)) & 0xFF;
+            h *= 0x100000001b3ull;
+        }
+    return h;
+}
+
+static void canvas_write(const struct canvas *c, const char *name)
+{
+    if (out_dir == NULL)
+        return;
+    size_t size = gfx_bmp_encoded_size(c->s.width, c->s.height, false);
+    void *data = malloc(size);
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.bmp", out_dir, name);
+    int64_t n = data != NULL ? gfx_bmp_encode(&c->s, gfx_surface_rect(&c->s), false, data, size)
+                             : -1;
+    FILE *f = fopen(path, "wb");
+    if (n <= 0 || f == NULL || fwrite(data, 1, (size_t)n, f) != (size_t)n)
+        fprintf(stderr, "can't write %s\n", path);
+    if (f != NULL)
+        fclose(f);
+    free(data);
+}
+
+/* ------------------------------------------------------ gfx: lines -- */
+
+/* A line drawn in clipped pieces lands on the pixels of the line drawn
+ * whole (gfx_draw_line once cut lines at the clip, so a partial redraw
+ * left seams; the kui fuzzer found it). */
+static void test_line_clip(void)
+{
+    static const int32_t lines[][4] = {
+        { 0, 0, 42, 132 }, { -50, 7, 140, 61 }, { 95, -20, 3, 90 }, { 10, 63, 80, 0 },
+    };
+    for (size_t l = 0; l < sizeof lines / sizeof lines[0]; l++) {
+        struct canvas whole, parts;
+        canvas_init(&whole, 96, 64);
+        canvas_init(&parts, 96, 64);
+        const int32_t *v = lines[l];
+        gfx_draw_line(&whole.s, v[0], v[1], v[2], v[3], 0xFFFFFFFFu);
+        for (int32_t y = 0; y < 64; y += 9)
+            for (int32_t x = 0; x < 96; x += 13) {
+                gfx_set_clip(&parts.s, gfx_rect_make(x, y, 13, 9));
+                gfx_draw_line(&parts.s, v[0], v[1], v[2], v[3], 0xFFFFFFFFu);
+            }
+        CHECK(memcmp(whole.pixels, parts.pixels, 96 * 64 * 4) == 0,
+              "line %zu drawn in pieces differs from the line drawn whole", l);
+        free(whole.pixels);
+        free(parts.pixels);
+    }
+}
+
+/* ------------------------------------------------------------- layout -- */
+
+static void test_layout(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id col = kui_child_id(root_id(), kui_key("col"));
+    kui_begin(ui, 300, 200);
+    kui_column(ui, KUI_KEY("col"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(10), .gap = 5) {
+        kui_custom(ui, KUI_KEY("a"), .width = KUI_FIXED(50), .height = KUI_FIXED(20));
+        kui_custom(ui, KUI_KEY("b"), .width = KUI_GROW, .height = KUI_GROW);
+        kui_custom(ui, KUI_KEY("c"), .width = KUI_GROW, .height = KUI_GROW_BY(3));
+        kui_row(ui, KUI_KEY("row"), .width = KUI_GROW, .height = KUI_FIXED(30), .gap = 10) {
+            kui_custom(ui, KUI_KEY("r1"), .width = KUI_GROW, .height = KUI_GROW);
+            kui_custom(ui, KUI_KEY("r2"), .width = KUI_GROW_BY(2), .height = KUI_FIXED(10),
+                       .max_width = 100);
+            kui_custom(ui, KUI_KEY("r3"), .width = KUI_FIXED(20), .height = KUI_FIXED(10));
+        }
+    }
+    CHECK(kui_end(ui) == 0, "layout frame refused");
+    CHECK(rect_is(rect_of(ui, col), 0, 0, 300, 200), "col " RECT_FMT, RECT_ARGS(rect_of(ui, col)));
+    struct gfx_rect a = rect_of(ui, kui_child_id(col, kui_key("a")));
+    struct gfx_rect b = rect_of(ui, kui_child_id(col, kui_key("b")));
+    struct gfx_rect c = rect_of(ui, kui_child_id(col, kui_key("c")));
+    kui_id row = kui_child_id(col, kui_key("row"));
+    struct gfx_rect r = rect_of(ui, row);
+    /* inner height 180; fixed 20 + 30, gaps 15: 115 left, 1:3 -> 28/87 */
+    CHECK(rect_is(a, 10, 10, 50, 20), "a " RECT_FMT, RECT_ARGS(a));
+    CHECK(rect_is(b, 10, 35, 280, 28), "b " RECT_FMT, RECT_ARGS(b));
+    CHECK(rect_is(c, 10, 68, 280, 87), "c " RECT_FMT, RECT_ARGS(c));
+    CHECK(rect_is(r, 10, 160, 280, 30), "row " RECT_FMT, RECT_ARGS(r));
+    /* row: 280 - 20 fixed - 20 gaps = 240, 1:2 = 80/160, r2 capped at 100 so
+     * r1 gets the remaining 140 */
+    struct gfx_rect r1 = rect_of(ui, kui_child_id(row, kui_key("r1")));
+    struct gfx_rect r2 = rect_of(ui, kui_child_id(row, kui_key("r2")));
+    struct gfx_rect r3 = rect_of(ui, kui_child_id(row, kui_key("r3")));
+    CHECK(rect_is(r1, 10, 160, 140, 30), "r1 " RECT_FMT, RECT_ARGS(r1));
+    CHECK(rect_is(r2, 160, 160, 100, 10), "r2 " RECT_FMT, RECT_ARGS(r2));
+    CHECK(rect_is(r3, 270, 160, 20, 10), "r3 " RECT_FMT, RECT_ARGS(r3));
+
+    /* scale 150: every point is 1.5 pixels */
+    kui_set_scale(ui, 150);
+    kui_begin(ui, 450, 300);
+    kui_column(ui, KUI_KEY("col"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(10), .gap = 5)
+        kui_custom(ui, KUI_KEY("a"), .width = KUI_FIXED(50), .height = KUI_FIXED(20));
+    CHECK(kui_end(ui) == 0, "scaled frame refused");
+    a = rect_of(ui, kui_child_id(col, kui_key("a")));
+    CHECK(rect_is(a, 15, 15, 75, 30), "scaled a " RECT_FMT, RECT_ARGS(a));
+
+    /* alignment, a stack and a grid */
+    kui_set_scale(ui, 100);
+    kui_begin(ui, 200, 100);
+    kui_stack(ui, KUI_KEY("st"), .width = KUI_GROW, .height = KUI_GROW,
+              .align_x = KUI_CENTER, .align_y = KUI_END) {
+        kui_custom(ui, KUI_KEY("s1"), .width = KUI_FIXED(40), .height = KUI_FIXED(10));
+        kui_custom(ui, KUI_KEY("s2"), .width = KUI_GROW, .height = KUI_FIXED(20));
+    }
+    CHECK(kui_end(ui) == 0, "stack refused");
+    kui_id st = kui_child_id(root_id(), kui_key("st"));
+    CHECK(rect_is(rect_of(ui, kui_child_id(st, kui_key("s1"))), 80, 90, 40, 10), "s1 " RECT_FMT,
+          RECT_ARGS(rect_of(ui, kui_child_id(st, kui_key("s1")))));
+    CHECK(rect_is(rect_of(ui, kui_child_id(st, kui_key("s2"))), 0, 80, 200, 20), "s2");
+
+    kui_begin(ui, 200, 100);
+    kui_grid(ui, KUI_KEY("g"), .width = KUI_GROW, .columns = 3, .gap = 10, .pad = KUI_EDGES(5)) {
+        for (int i = 0; i < 5; i++)
+            kui_custom(ui, KUI_KEY_N("cell", (uint64_t)i), .width = KUI_GROW,
+                       .height = KUI_FIXED(i == 1 ? 30 : 10));
+    }
+    CHECK(kui_end(ui) == 0, "grid refused");
+    kui_id g = kui_child_id(root_id(), kui_key("g"));
+    /* inner 190, cells (190 - 20) / 3 = 56; first row 30 tall */
+    CHECK(rect_is(rect_of(ui, kui_child_id(g, kui_key_n("cell", 2))), 137, 5, 56, 10), "cell 2 "
+          RECT_FMT, RECT_ARGS(rect_of(ui, kui_child_id(g, kui_key_n("cell", 2)))));
+    CHECK(rect_is(rect_of(ui, kui_child_id(g, kui_key_n("cell", 4))), 71, 45, 56, 10), "cell 4 "
+          RECT_FMT, RECT_ARGS(rect_of(ui, kui_child_id(g, kui_key_n("cell", 4)))));
+    CHECK(rect_is(rect_of(ui, g), 0, 0, 200, 60), "grid " RECT_FMT, RECT_ARGS(rect_of(ui, g)));
+
+    /* wrapped text: taller when narrower */
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("w"), .width = KUI_FIXED(120))
+        kui_text(ui, "one two three four five six seven eight nine ten", KUI_KEY("t"),
+                 .width = KUI_GROW, .flags = KUI_WRAP);
+    CHECK(kui_end(ui) == 0, "wrap refused");
+    struct gfx_rect narrow = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("w")),
+                                                      kui_key("t")));
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("w"), .width = KUI_FIXED(360))
+        kui_text(ui, "one two three four five six seven eight nine ten", KUI_KEY("t"),
+                 .width = KUI_GROW, .flags = KUI_WRAP);
+    CHECK(kui_end(ui) == 0, "wrap refused");
+    struct gfx_rect wide = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("w")),
+                                                    kui_key("t")));
+    CHECK(narrow.w == 120 && wide.w == 360 && narrow.h > wide.h && wide.h > 0,
+          "wrap: narrow " RECT_FMT " wide " RECT_FMT, RECT_ARGS(narrow), RECT_ARGS(wide));
+    kui_destroy(ui);
+}
+
+/* ---------------------------------------------------------------- ids -- */
+
+static void test_ids(void)
+{
+    CHECK(kui_key("a") != kui_key("b") && kui_key("a") == kui_key("a"), "kui_key");
+    CHECK(kui_key_n("r", 1) != kui_key_n("r", 2), "kui_key_n");
+    CHECK(kui_key("") != 0 && kui_child_id(0, 0) != 0, "zero ids");
+    CHECK(kui_child_id(1, kui_key("x")) != kui_child_id(2, kui_key("x")), "parents differ");
+
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 100, 100);
+    kui_column(ui) {
+        kui_text(ui, "one", KUI_KEY("same"));
+        kui_text(ui, "two", KUI_KEY("same"));
+    }
+    CHECK(kui_end(ui) == -EEXIST, "a duplicate id was not reported");
+    CHECK(kui_element_count(ui) == 4, "a duplicate was dropped: %u", kui_element_count(ui));
+    kui_destroy(ui);
+}
+
+/* ------------------------------------------------------------- the diff -- */
+
+static struct sample state;
+
+static int frame(kui_ui *ui, int32_t w, int32_t h)
+{
+    kui_begin(ui, w, h);
+    sample_view(ui, &state);
+    return kui_end(ui);
+}
+
+/* Paint only the damage into `inc`; paint everything into a fresh
+ * canvas; they must be the same. */
+static void check_incremental(kui_ui *ui, struct canvas *inc, const char *what)
+{
+    kui_paint(ui, &inc->s, false);
+    struct canvas full;
+    canvas_init(&full, inc->s.width, inc->s.height);
+    kui_paint(ui, &full.s, true);
+    int32_t total = inc->s.width * inc->s.height, first = -1, count = 0;
+    for (int32_t i = 0; i < total; i++)
+        if (full.pixels[i] != inc->pixels[i]) {
+            if (first < 0)
+                first = i;
+            count++;
+        }
+    CHECK(count == 0, "%s: painting the damage differs from painting everything "
+          "(%d pixels, the first at %d,%d)", what, (int)count,
+          first < 0 ? 0 : (int)(first % inc->s.width), first < 0 ? 0 : (int)(first / inc->s.width));
+    free(full.pixels);
+}
+
+static uint64_t damage_area(kui_ui *ui)
+{
+    return gfx_damage_area(kui_damage(ui));
+}
+
+static void click(kui_ui *ui, struct gfx_rect r)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE,
+                           .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.button = 1;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+}
+
+static uint32_t key(kui_ui *ui, uint32_t k, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = k,
+                           .modifiers = mods };
+    return kui_event(ui, &e);
+}
+
+static kui_id find_by_name(kui_ui *ui, const char *role, const char *name)
+{
+    /* through the meaning tree: what an agent would do */
+    static char text[1 << 16];
+    kui_meaning(ui, text, sizeof text);
+    char want[160];
+    snprintf(want, sizeof want, "%s id=", role);
+    char quoted[160];
+    snprintf(quoted, sizeof quoted, "name=\"%s\"", name);
+    for (char *line = text; line != NULL && *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end != NULL)
+            *end = '\0';
+        char *at = strstr(line, want);
+        if (at != NULL && strstr(line, quoted) != NULL) {
+            unsigned long long id = strtoull(at + strlen(want), NULL, 16);
+            return (kui_id)id;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+static void test_diff_and_input(void)
+{
+    kui_ui *ui = new_ui();
+    state = (struct sample){ .count = 0, .rows = 30 };
+    struct canvas inc;
+    canvas_init(&inc, 640, 400);
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    check_incremental(ui, &inc, "first frame");
+
+    /* the same description again: nothing to redraw */
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    CHECK(damage_area(ui) == 0, "an unchanged frame damaged %llu pixels",
+          (unsigned long long)damage_area(ui));
+
+    /* click Add: a message from the person */
+    kui_id add = find_by_name(ui, "button", "Add");
+    CHECK(add != 0, "no Add button in the meaning tree");
+    click(ui, rect_of(ui, add));
+    struct kui_msg m;
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_ADD && m.source == KUI_SOURCE_PERSON &&
+          m.element == add, "click Add: no message");
+    CHECK(!kui_message(ui, &m), "a second message");
+    check_incremental(ui, &inc, "after hover and press");
+    state.count = 1;
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    /* the count text, the Reset button (now enabled) and the canvas changed:
+     * far less than the window */
+    uint64_t area = damage_area(ui);
+    CHECK(area > 0 && area < 640u * 400u / 4, "count change damaged %llu pixels",
+          (unsigned long long)area);
+    check_incremental(ui, &inc, "count 1");
+
+    /* disabled: no message; press here, release elsewhere: no message */
+    kui_id off = find_by_name(ui, "button", "Off");
+    click(ui, rect_of(ui, off));
+    CHECK(!kui_message(ui, &m), "a disabled button sent a message");
+    kui_id save = find_by_name(ui, "button", "Save");
+    struct gfx_rect sr = rect_of(ui, save);
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                           .x = sr.x + 2, .y = sr.y + 2 };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    e.x = 2;
+    e.y = 300;
+    kui_event(ui, &e);
+    CHECK(!kui_message(ui, &m), "a press released elsewhere sent a message");
+    check_incremental(ui, &inc, "after a cancelled press");
+
+    /* Tab order follows the tree; Enter presses; Shift+Tab goes back */
+    kui_id order[8] = { 0 };
+    for (int i = 0; i < 8; i++) {
+        CHECK(key(ui, KUI_KEY_TAB, 0) & KUI_HANDLED, "Tab not handled");
+        order[i] = kui_focused(ui);
+    }
+    kui_id reset = find_by_name(ui, "button", "Reset");
+    kui_id cancel = find_by_name(ui, "button", "Cancel");
+    kui_id del = find_by_name(ui, "button", "Delete");
+    kui_id canvas = find_by_name(ui, "custom", "Bar chart");
+    /* Save was focused by the cancelled press: Tab goes on from it */
+    CHECK(order[0] == cancel && order[1] == del && order[2] == canvas && order[3] == add &&
+          order[4] == reset && order[5] == save, "Tab order wrong");
+    check_incremental(ui, &inc, "after Tab");
+    while (kui_focused(ui) != del)
+        key(ui, KUI_KEY_TAB, 0);
+    key(ui, KUI_KEY_TAB, KUI_MOD_SHIFT);
+    CHECK(kui_focused(ui) == cancel, "Shift+Tab did not go back");
+    CHECK(key(ui, KUI_KEY_ENTER, 0) & KUI_MESSAGE, "Enter did not press");
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_RESET && m.source == KUI_SOURCE_PERSON,
+          "Enter: wrong message");
+    check_incremental(ui, &inc, "after Enter");
+
+    /* the wheel scrolls the list, within its ends */
+    kui_id list = 0;
+    struct gfx_rect lr = { 0 };
+    {
+        static char text[1 << 16];
+        kui_meaning(ui, text, sizeof text);
+        char *s = strstr(text, "scroll id=");
+        CHECK(s != NULL, "no scroll area in the meaning tree");
+        if (s != NULL) {
+            list = (kui_id)strtoull(s + 10, NULL, 16);
+            lr = rect_of(ui, list);
+        }
+    }
+    kui_id row0 = kui_child_id(list, kui_key_n("row", 0));
+    int32_t y0 = rect_of(ui, row0).y;
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_WHEEL, .x = lr.x + 10,
+                            .y = lr.y + 10, .delta = 1 };
+    CHECK(kui_event(ui, &e) & KUI_REDRAW, "the wheel did not scroll");
+    CHECK(rect_of(ui, row0).y == y0 - 48, "scrolled by %d", (int)(y0 - rect_of(ui, row0).y));
+    check_incremental(ui, &inc, "after the wheel");
+    e.delta = 100;
+    kui_event(ui, &e);
+    kui_id last = kui_child_id(list, kui_key_n("row", 29));
+    struct gfx_rect lastr = rect_of(ui, last);
+    CHECK(lastr.y + lastr.h == lr.y + lr.h - 4, "the end: last row " RECT_FMT " list " RECT_FMT,
+          RECT_ARGS(lastr), RECT_ARGS(lr));
+    check_incremental(ui, &inc, "at the end");
+    /* the scroll position survives a rebuild */
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    CHECK(rect_of(ui, last).y == lastr.y, "the scroll position was lost");
+    CHECK(damage_area(ui) == 0, "a rebuild after scrolling damaged %llu",
+          (unsigned long long)damage_area(ui));
+    /* fewer rows: the position is clamped to the new end */
+    state.rows = 5;
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    CHECK(rect_of(ui, row0).y == y0, "not back at the top: %d vs %d", (int)rect_of(ui, row0).y,
+          (int)y0);
+    check_incremental(ui, &inc, "fewer rows");
+
+    /* a longer paragraph: the card grows, the layout below moves */
+    state.long_text = true;
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    check_incremental(ui, &inc, "long text");
+
+    kui_destroy(ui);
+    free(inc.pixels);
+}
+
+/* ------------------------------------------------------------- actions -- */
+
+static void test_actions(void)
+{
+    kui_ui *ui = new_ui();
+    state = (struct sample){ .count = 1, .rows = 3 };
+    CHECK(frame(ui, 640, 400) == 0, "sample refused");
+    kui_id save = find_by_name(ui, "button", "Save");
+    kui_id off = find_by_name(ui, "button", "Off");
+    kui_id canvas = find_by_name(ui, "custom", "Bar chart");
+    struct kui_msg m;
+    CHECK(kui_act(ui, save, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == 0, "agent press refused");
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SAVE && m.source == KUI_SOURCE_AGENT &&
+          m.agent == 7, "agent press: wrong message");
+    CHECK(kui_act(ui, save, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 7) == 0, "program press");
+    CHECK(kui_message(ui, &m) && m.source == KUI_SOURCE_PROGRAM && m.agent == 0,
+          "a program's message carries an agent");
+    CHECK(kui_act(ui, off, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -EPERM, "disabled pressed");
+    CHECK(kui_act(ui, 12345, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -ENOENT, "no such element");
+    CHECK(kui_act(ui, save, 99, KUI_SOURCE_AGENT, 7) == -ENOSYS, "no such action");
+    CHECK(kui_act(ui, save, KUI_ACT_PRESS, 9, 7) == -EINVAL, "bad source");
+    kui_id title = find_by_name(ui, "text", "Clicks: 1");
+    CHECK(title != 0 && kui_act(ui, title, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -ENOSYS,
+          "a text was pressed");
+    CHECK(kui_act(ui, canvas, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 7) == 0 &&
+          kui_focused(ui) == canvas, "focus by action");
+    /* a full queue refuses, and says so */
+    int queued = 0;
+    while (kui_act(ui, save, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 0) == 0)
+        queued++;
+    CHECK(queued == KUI_MAX_MESSAGES, "queued %d", queued);
+    CHECK(kui_act(ui, save, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 0) == -ENOSPC, "full queue");
+    CHECK(kui_messages_lost(ui) == 2, "lost %llu", (unsigned long long)kui_messages_lost(ui));
+    while (kui_message(ui, &m))
+        ;
+    kui_destroy(ui);
+}
+
+/* -------------------------------------------------------------- limits -- */
+
+static void test_limits(void)
+{
+    kui_ui *ui = NULL;
+    struct kui_config c = { .size = sizeof c, .max_elements = 10, .text_bytes = 32 };
+    CHECK(kui_create(&c, &ui) == 0, "small config refused");
+    kui_begin(ui, 100, 100);
+    kui_column(ui) {
+        for (int i = 0; i < 20; i++)
+            kui_text(ui, "x", KUI_KEY_N("t", (uint64_t)i));
+    }
+    CHECK(kui_end(ui) == -E2BIG, "too many elements not reported");
+    CHECK(kui_element_count(ui) == 10, "kept %u", kui_element_count(ui));
+
+    kui_begin(ui, 100, 100);
+    kui_text(ui, "0123456789012345678901234567890123456789");
+    CHECK(kui_end(ui) == -ENOSPC, "text space not reported");
+    kui_destroy(ui);
+
+    ui = new_ui();
+    kui_begin(ui, 100, 100);
+    for (int i = 0; i < KUI_MAX_DEPTH + 10; i++)
+        kui_open(ui, KUI_COLUMN, NULL);
+    kui_text(ui, "deep");
+    for (int i = 0; i < KUI_MAX_DEPTH + 10; i++)
+        kui_close(ui);
+    CHECK(kui_end(ui) == -E2BIG, "too deep not reported");
+    CHECK(kui_element_count(ui) == KUI_MAX_DEPTH + 1, "deep: %u", kui_element_count(ui));
+
+    kui_begin(ui, 100, 100);
+    kui_close(ui);
+    CHECK(kui_end(ui) == -EINVAL, "a close without an open");
+    kui_begin(ui, 100, 100);
+    kui_open(ui, KUI_ROW, NULL);
+    CHECK(kui_end(ui) == -EINVAL, "an open without a close");
+    kui_begin(ui, 100, 100);
+    kui_open(ui, KUI_TEXT, NULL);
+    kui_close(ui);
+    CHECK(kui_end(ui) == -EINVAL, "a leaf opened as a container");
+    CHECK(kui_end(ui) == -EINVAL, "kui_end twice");
+    kui_text(ui, "after the end");
+    kui_begin(ui, -5, 1 << 30);           /* clamped */
+    CHECK(kui_end(ui) == 0, "an empty frame refused");
+
+    struct kui_props tiny = { .size = 4, .flags = KUI_DISABLED };
+    kui_begin(ui, 100, 100);
+    kui_button_z(ui, &tiny, "old program");   /* a smaller struct: defaults */
+    CHECK(kui_end(ui) == 0, "a short props struct refused");
+
+    struct kui_config bad = { .size = sizeof bad, .max_elements = KUI_MAX_ELEMENTS + 1 };
+    kui_ui *none = NULL;
+    CHECK(kui_create(&bad, &none) == -EINVAL && none == NULL, "a huge config accepted");
+    bad = (struct kui_config){ .size = 3 };
+    CHECK(kui_create(&bad, &none) == -EINVAL, "a short config accepted");
+    CHECK(kui_create(NULL, NULL) == -EINVAL, "NULL out accepted");
+    kui_destroy(ui);
+    kui_destroy(NULL);
+}
+
+/* ------------------------------------------------------------ meaning -- */
+
+static void test_meaning(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 200, 100);
+    kui_column(ui, KUI_KEY("c"), .pad = KUI_EDGES(4)) {
+        kui_text(ui, "say \"hi\"\n\\", KUI_KEY("t"));
+        kui_button(ui, "Go", KUI_KEY("go"), .msg = 1);
+        kui_button(ui, "No", KUI_KEY("no"), .msg = 2, .flags = KUI_DISABLED);
+    }
+    CHECK(kui_end(ui) == 0, "meaning frame refused");
+    char text[2048];
+    size_t n = kui_meaning(ui, text, sizeof text);
+    CHECK(n == strlen(text), "length %zu vs %zu", n, strlen(text));
+    kui_id c = kui_child_id(root_id(), kui_key("c"));
+    char expect[2048];
+    struct gfx_rect t = rect_of(ui, kui_child_id(c, kui_key("t")));
+    struct gfx_rect go = rect_of(ui, kui_child_id(c, kui_key("go")));
+    struct gfx_rect no = rect_of(ui, kui_child_id(c, kui_key("no")));
+    struct gfx_rect cr = rect_of(ui, c);
+    snprintf(expect, sizeof expect,
+             "kui-meaning 1 elements=5 width=200 height=100 scale=100\n"
+             "group id=%016llx at=0,0,200,100\n"
+             "  group id=%016llx at=" RECT_FMT "\n"
+             "    text id=%016llx name=\"say \\\"hi\\\"\\x0a\\\\\" at=" RECT_FMT "\n"
+             "    button id=%016llx name=\"Go\" actions=press,focus at=" RECT_FMT "\n"
+             "    button id=%016llx name=\"No\" state=disabled at=" RECT_FMT "\n",
+             (unsigned long long)root_id(), (unsigned long long)c, RECT_ARGS(cr),
+             (unsigned long long)kui_child_id(c, kui_key("t")), RECT_ARGS(t),
+             (unsigned long long)kui_child_id(c, kui_key("go")), RECT_ARGS(go),
+             (unsigned long long)kui_child_id(c, kui_key("no")), RECT_ARGS(no));
+    CHECK(strcmp(text, expect) == 0, "meaning:\n%s\nexpected:\n%s", text, expect);
+    /* like snprintf: cut, terminated, full length returned */
+    char small[16];
+    CHECK(kui_meaning(ui, small, sizeof small) == n && strlen(small) == 15 &&
+          memcmp(small, text, 15) == 0, "a short buffer");
+    CHECK(kui_meaning(ui, NULL, 0) == n, "a NULL buffer");
+    kui_destroy(ui);
+}
+
+/* -------------------------------------------------------------- golden -- */
+
+/* The sample window's reference pictures (kuitest_sample.h holds the
+ * hashes, shared with the Kovalen program kuitest). Painting is also
+ * checked to give the same pixels in steps as at once. */
+static void test_golden(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    for (size_t g = 0; g < SAMPLE_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_golden_scene(ui, &state, gold->light ? light : dark, gold->scale, &w,
+                                  &h) == 0, "the golden scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+}
+
+static bool read_theme(const char *path, struct kui_theme *out)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        perror(path);
+        return false;
+    }
+    static char text[KUI_THEME_FILE_MAX + 1];
+    size_t n = fread(text, 1, sizeof text, f);
+    fclose(f);
+    struct kui_theme_error err;
+    if (kui_theme_parse(text, n, NULL, out, &err) != 0) {
+        fprintf(stderr, "%s: line %u: %s\n", path, err.line, err.message);
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
+        fprintf(stderr, "usage: kui_core_test FONTS.kfp DARK.theme LIGHT.theme [--out DIR]\n");
+        return 2;
+    }
+    if (argc == 6)
+        out_dir = argv[5];
+    struct kui_theme dark, light;
+    if (!kui_host_fonts(argv[1]) || !read_theme(argv[2], &dark) || !read_theme(argv[3], &light))
+        return 2;
+    CHECK(kui_version() == KUI_VERSION, "version");
+    test_line_clip();
+    test_layout();
+    test_ids();
+    test_diff_and_input();
+    test_actions();
+    test_limits();
+    test_meaning();
+    test_golden(&dark, &light);
+    if (failures == 0)
+        printf("kui core: all checks passed\n");
+    return failures == 0 ? 0 : 1;
+}

@@ -147,8 +147,15 @@ void gfx_draw_line(struct gfx_surface *s, int32_t x0, int32_t y0, int32_t x1, in
     struct gfx_rect c = s->clip;
     if (s->pixels == NULL || gfx_rect_empty(c))
         return;
+    /* The line is cut at the SURFACE's edge, not the clip's, and the clip
+     * is applied pixel by pixel below. Cutting at the clip would start the
+     * stepping at a different point for each clip, so a line redrawn in
+     * part (a damaged area) would not land on the pixels it had when drawn
+     * whole, leaving seams (found by the kui fuzzer, December 2026). The
+     * surface's edge is the same for every redraw, and a line inside the
+     * surface is not cut at all: its pixels are what they always were. */
     double fx0 = x0, fy0 = y0, fx1 = x1, fy1 = y1;
-    if (!clip_line(&fx0, &fy0, &fx1, &fy1, c.x, c.y, c.x + c.w - 1, c.y + c.h - 1))
+    if (!clip_line(&fx0, &fy0, &fx1, &fy1, 0, 0, s->width - 1, s->height - 1))
         return;
     int32_t ax = (int32_t)(fx0 + (fx0 < 0 ? -0.5 : 0.5));
     int32_t ay = (int32_t)(fy0 + (fy0 < 0 ? -0.5 : 0.5));
