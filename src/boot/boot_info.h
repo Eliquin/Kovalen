@@ -257,6 +257,12 @@ bool boot_cmdline_has(const char *word);
  * tests try it on their own lines). */
 bool boot_cmdline_contains(const char *cmdline, const char *word);
 
+/* The value of the first "key=value" word on `cmdline`, into out[size]:
+ * true if the word is there ("key=" alone gives ""). A value too long is
+ * cut to size - 1 characters (still true): a caller that accepts only
+ * short values (a number) refuses it then by its length or form. */
+bool boot_cmdline_value(const char *cmdline, const char *key, char *out, size_t size);
+
 /* Copy a command line into out[size]. If it doesn't fit, the word that
  * would be cut is dropped whole: half an option could be a different one
  * ("nvme=rwx" -> "nvme=rw"). Returns the length kept. */

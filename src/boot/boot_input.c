@@ -197,3 +197,28 @@ bool boot_cmdline_contains(const char *cmdline, const char *word)
     }
     return false;
 }
+
+bool boot_cmdline_value(const char *cmdline, const char *key, char *out, size_t size)
+{
+    if (cmdline == NULL || key == NULL || out == NULL || size == 0)
+        return false;
+    size_t key_len = strlen(key);
+    for (const char *p = cmdline; *p != '\0';) {
+        while (*p == ' ')
+            p++;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ')
+            p++;
+        size_t len = (size_t)(p - word);
+        if (key_len > 0 && len > key_len && strncmp(word, key, key_len) == 0 &&
+            word[key_len] == '=') {
+            size_t n = len - key_len - 1;
+            if (n >= size)
+                n = size - 1;               /* cut: see boot_info.h */
+            memcpy(out, word + key_len + 1, n);
+            out[n] = '\0';
+            return true;
+        }
+    }
+    return false;
+}

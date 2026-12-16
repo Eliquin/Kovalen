@@ -14,6 +14,7 @@
 #include "proc/syscall_thread.h"
 #include "sched/thread.h"
 #include "sync/futex.h"
+#include "sync/sync_stats.h"
 #include "mm/leakcheck.h"
 #include "net/inet.h"
 #include "arch/x86_64/smp.h"
@@ -82,6 +83,31 @@ KTEST(futexes_sharing_buckets_wake_only_their_own_sleepers)
     struct cred user = CRED_USER;
     KCHECK_EQ(run_as(argv, 2, &user), 0);
     KCHECK_EQ(futex_waiters(), 0);
+}
+
+/*
+ * G2c: one sleeper moved from futex to futex - bucket to bucket - by
+ * FUTEX_REQUEUE from six threads at once (on every CPU there is), then
+ * woken: after the moves, and again in the middle of them. It must be
+ * woken exactly once and leave nothing behind (threadtest requeuestorm).
+ * From the kernel's side: the moves really crossed buckets, and no
+ * waiter is left in the table.
+ */
+KTEST(a_futex_sleeper_requeued_across_buckets_from_every_cpu_wakes_once)
+{
+    struct sync_stats s0, s1;
+    sync_stats_get(&s0);
+    uint32_t waiters = futex_waiters();
+    const char *argv[] = { "threadtest", "requeuestorm", "1500" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 3, &user), 0);
+    sync_stats_get(&s1);
+    uint64_t moves = s1.total.futex_requeue_moves - s0.total.futex_requeue_moves;
+    uint64_t cross = s1.total.futex_requeue_cross - s0.total.futex_requeue_cross;
+    kprintf("(%lu moves, %lu to another bucket) ", moves, cross);
+    KCHECK(moves > 0);
+    KCHECK(cross > 0);
+    KCHECK_EQ(futex_waiters(), waiters);
 }
 
 /*

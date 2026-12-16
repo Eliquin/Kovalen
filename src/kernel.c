@@ -46,6 +46,7 @@
 #include "kernel.h"
 #include "boot/boot_log.h"
 #include "boot/boot_info.h"
+#include "sync/spinlock.h"
 #include "boot/verified_boot.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
@@ -483,6 +484,12 @@ static void step_interrupt_controller_and_timer(void)
     timer_init();
     klog_ok("Timer: %d ticks per second", TIMER_HZ);
     klog_detail("Ticks from the %s", timer_description());
+    /* The spinlock deadlock limit (sync/spinlock.c): read now, with the
+     * clock it is measured on, before any other CPU starts. */
+    char spin_limit[16];
+    spinlock_watchdog_configure(boot_cmdline_value(boot_info()->cmdline, "spinlock_timeout",
+                                                   spin_limit, sizeof spin_limit)
+                                ? spin_limit : NULL);
     boot_stage_clock_ready();           /* the stages so far get their times */
 }
 

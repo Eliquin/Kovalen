@@ -60,7 +60,12 @@
 struct thread;
 
 /* How long a thread spins on a mutex held by a running thread before it
- * sleeps in the queue (see SPINNING). */
+ * sleeps in the queue (see SPINNING). Measured with the lock counters
+ * (G2c, sync/sync_stats.h; `make bench KBENCH=sched`, sched.parallel's
+ * mutex runs on 4 CPUs of QEMU, 5 boots): 96-98 % of spins got the mutex,
+ * after 1.7-2.2 us on average; 0.06 % ran out of this budget. So it is
+ * not what limits the mutex; it stays until a measurement on the Legion
+ * says otherwise. */
 #define MUTEX_SPIN_NS 50000ull
 
 /* owner_cpu when the owner's processor isn't known: nobody spins then. */

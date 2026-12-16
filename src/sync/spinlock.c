@@ -4,7 +4,10 @@
  */
 #include "sync/spinlock.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/tsc.h"
 #include "drivers/timer.h"
+#include "lib/format.h"
+#include "lib/klog.h"
 #include "lib/panic.h"
 
 /*
@@ -20,23 +23,50 @@
  * on the CPU generation) - long enough never to trigger on a merely slow
  * emulator, short enough that the panic message appears at once.
  *
+ * SEVERAL CPUS, HELD BY THIS ONE: the same certainty. The holder field
+ * names this very CPU only while this CPU holds the lock (only this CPU
+ * writes its own number there, and it clears it before letting go), and
+ * the code holding it can't run again while we spin here. Reported at the
+ * first look (CHECK_EVERY spins), apart from the timeout below.
+ *
  * SEVERAL CPUS: the holder runs elsewhere and makes progress. No lock in
  * Kovalen is held for more than milliseconds, so 5 SECONDS of real time
- * (the timer's ticks) is a safe verdict. If the timer itself is stuck
- * (its CPU waits with interrupts off), a generous iteration limit -
- * minutes on a fast CPU - still ends the wait with a report.
+ * (the timer's ticks) is a safe verdict. The boot option
+ * `spinlock_timeout=N` (seconds, SPINLOCK_TIMEOUT_MIN_S to _MAX_S) changes
+ * it: shorter to catch a stall sooner while chasing one, longer under a
+ * debugger or a very slow emulator. If the timer itself is stuck (its CPU
+ * waits with interrupts off), an iteration limit - minutes on a fast CPU
+ * for every 5 s of the time limit - still ends the wait with a report.
+ *
+ * The holder can read 0 for a moment while the lock changes hands: it is
+ * written right AFTER the exchange that wins the lock and cleared right
+ * BEFORE the store that frees it. The report says so; it never reads 0 as
+ * "free" (spinlock.h, struct spinlock).
  */
-#define SINGLE_CPU_SPIN_LIMIT (1ull << 24)
-#define MULTI_CPU_SPIN_LIMIT  (1ull << 34)
-#define MULTI_CPU_TIME_LIMIT_MS 5000
-#define CHECK_EVERY           (1u << 12)    /* look at the clock this often */
+#define SINGLE_CPU_SPIN_LIMIT   (1ull << 24)
+#define MULTI_CPU_SPINS_PER_5_S (1ull << 34)
+#define CHECK_EVERY             (1u << 12)  /* look at the clock this often */
 _Static_assert((CHECK_EVERY & (CHECK_EVERY - 1)) == 0,
                "CHECK_EVERY must be a power of two (spins & (CHECK_EVERY - 1))");
+
+/* Set once at boot (spinlock_watchdog_configure), before the other CPUs
+ * start; read by the waits after that. */
+static uint32_t timeout_s = SPINLOCK_TIMEOUT_DEFAULT_S;
+
+static uint64_t multi_cpu_spin_limit(uint32_t seconds)
+{
+    uint32_t fives = (seconds + 4) / 5;     /* whole 5 s steps, at least 1 */
+    return MULTI_CPU_SPINS_PER_5_S * (fives > 0 ? fives : 1);
+}
 
 void spin_lock_contended(struct spinlock *lock)
 {
     uint64_t spins = 0;
     uint64_t started = 0;
+    /* Counted always, timed one in SYNC_TIME_EVERY (sync/sync_stats.h). */
+    bool timed = this_cpu_read_u64(sync.spin_contended) % SYNC_TIME_EVERY == 0;
+    this_cpu_add_u64(sync.spin_contended, 1);
+    uint64_t tsc_start = timed ? tsc_read_raw() : 0;
     do {
         /* Spin on a plain read until it LOOKS free, then retry the
          * exchange. Cheaper for the caches than exchanging in a loop. */
@@ -46,22 +76,89 @@ void spin_lock_contended(struct spinlock *lock)
             spins++;
             if ((spins & (CHECK_EVERY - 1)) != 0)
                 continue;
-            if (!smp_active()) {
-                if (spins > SINGLE_CPU_SPIN_LIMIT)
-                    spinlock_deadlock(lock);
-                continue;
-            }
             uint64_t now = timer_uptime_ms();
             if (started == 0)
                 started = now + 1;          /* + 1: 0 means "not started" */
-            else if (now + 1 - started > MULTI_CPU_TIME_LIMIT_MS || spins > MULTI_CPU_SPIN_LIMIT)
-                spinlock_deadlock(lock);
+            uint64_t waited = now + 1 - started;
+            if (!smp_active()) {
+                if (spins > SINGLE_CPU_SPIN_LIMIT)
+                    spinlock_stuck(lock, waited, spins, SPIN_STUCK_SINGLE_CPU);
+                continue;
+            }
+            if (__atomic_load_n(&lock->holder, __ATOMIC_RELAXED) == this_cpu_index() + 1)
+                spinlock_stuck(lock, waited, spins, SPIN_STUCK_SAME_CPU);
+            uint32_t limit_s = __atomic_load_n(&timeout_s, __ATOMIC_RELAXED);
+            if (waited > (uint64_t)limit_s * 1000)
+                spinlock_stuck(lock, waited, spins, SPIN_STUCK_TIME);
+            if (spins > multi_cpu_spin_limit(limit_s))
+                spinlock_stuck(lock, waited, spins, SPIN_STUCK_SPINS);
         }
     } while (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0);
+    if (timed) {
+        uint64_t waited_tsc = tsc_read_raw() - tsc_start;
+        this_cpu_add_u64(sync.spin_timed, 1);
+        this_cpu_add_u64(sync.spin_wait_tsc, waited_tsc);
+        this_cpu_max_u64(sync.spin_wait_tsc_max, waited_tsc);
+    }
 }
 
-void spinlock_deadlock(struct spinlock *lock)
+/* ------------------------------------------------------------ the option -- */
+
+bool spinlock_timeout_parse(const char *text, uint32_t *seconds)
 {
+    if (text == NULL || *text == '\0')
+        return false;
+    uint32_t n = 0;
+    for (const char *c = text; *c != '\0'; c++) {
+        if (*c < '0' || *c > '9')
+            return false;               /* "5s", "-1", "0x10", " 5": refused */
+        n = n * 10 + (uint32_t)(*c - '0');
+        if (n > SPINLOCK_TIMEOUT_MAX_S)
+            return false;               /* stops long before it could overflow */
+    }
+    if (n < SPINLOCK_TIMEOUT_MIN_S)
+        return false;
+    *seconds = n;
+    return true;
+}
+
+uint32_t spinlock_watchdog_configure(const char *value)
+{
+    uint32_t seconds = SPINLOCK_TIMEOUT_DEFAULT_S;
+    if (value != NULL && !spinlock_timeout_parse(value, &seconds)) {
+        klog_warn("Spinlocks: \"spinlock_timeout=%s\" refused (whole seconds, %u to %u); "
+                  "keeping %u s", value, SPINLOCK_TIMEOUT_MIN_S, SPINLOCK_TIMEOUT_MAX_S,
+                  SPINLOCK_TIMEOUT_DEFAULT_S);
+        seconds = SPINLOCK_TIMEOUT_DEFAULT_S;
+    } else if (value != NULL) {
+        klog_info("Spinlocks: a wait of over %u s on several CPUs is reported as a deadlock "
+                  "(spinlock_timeout=%s)", seconds, value);
+    }
+    __atomic_store_n(&timeout_s, seconds, __ATOMIC_RELAXED);
+    return seconds;
+}
+
+uint32_t spinlock_timeout_seconds(void)
+{
+    return __atomic_load_n(&timeout_s, __ATOMIC_RELAXED);
+}
+
+/* ------------------------------------------------------------ the report -- */
+
+size_t spinlock_stuck_describe(char *out, size_t size, const char *name, uint32_t holder,
+                               uint32_t this_cpu, uint64_t waited_ms, uint64_t spins,
+                               enum spin_stuck_why why, uint32_t limit_s)
+{
+    if (name == NULL)
+        name = "(unnamed)";
+    char who[64];
+    if (holder == 0)
+        ksnprintf(who, sizeof who, "holder not recorded (changing hands)");
+    else if (holder - 1 == this_cpu)
+        ksnprintf(who, sizeof who, "held by this very CPU %u", this_cpu);
+    else
+        ksnprintf(who, sizeof who, "held by CPU %u", holder - 1);
+
     /*
      * Most common causes:
      *  - the same code took the lock twice ("recursive locking")
@@ -69,11 +166,43 @@ void spinlock_deadlock(struct spinlock *lock)
      *  - an interrupt handler uses a lock taken WITHOUT spin_lock_irqsave()
      *  - two CPUs take two locks in opposite orders ("ABBA")
      */
-    uint32_t holder = __atomic_load_n(&lock->holder, __ATOMIC_RELAXED);
-    if (holder == 0)
-        panic("deadlock: spinlock '%s' has been held for too long",
-              lock->name ? lock->name : "(unnamed)");
-    panic("deadlock: spinlock '%s' has been held for too long by CPU %u%s",
-          lock->name ? lock->name : "(unnamed)", holder - 1,
-          holder - 1 == this_cpu_index() ? " - this very CPU (taken twice?)" : "");
+    size_t n;
+    switch (why) {
+    case SPIN_STUCK_SINGLE_CPU:
+        n = ksnprintf(out, size,
+                      "deadlock: spinlock '%s' is taken and only one CPU runs, so its holder "
+                      "can't go on (taken twice, or interrupted while holding it?); %s; "
+                      "waited %lu ms, %lu spins", name, who, waited_ms, spins);
+        break;
+    case SPIN_STUCK_SAME_CPU:
+        n = ksnprintf(out, size,
+                      "deadlock: spinlock '%s' %s, which now waits for it (taken twice, or "
+                      "interrupted while holding it?); waited %lu ms, %lu spins",
+                      name, who, waited_ms, spins);
+        break;
+    case SPIN_STUCK_SPINS:
+        n = ksnprintf(out, size,
+                      "deadlock: spinlock '%s' %s; %lu spins while the clock showed only "
+                      "%lu ms (is the timer stuck?); spinlock_timeout=%u s",
+                      name, who, spins, waited_ms, limit_s);
+        break;
+    case SPIN_STUCK_TIME:
+    default:
+        n = ksnprintf(out, size,
+                      "deadlock: spinlock '%s' %s for over spinlock_timeout=%u s, with "
+                      "several CPUs; waited %lu ms, %lu spins",
+                      name, who, limit_s, waited_ms, spins);
+        break;
+    }
+    return n < size ? n : (size > 0 ? size - 1 : 0);  /* what was kept */
+}
+
+void spinlock_stuck(struct spinlock *lock, uint64_t waited_ms, uint64_t spins,
+                    enum spin_stuck_why why)
+{
+    char text[320];
+    spinlock_stuck_describe(text, sizeof text, lock->name,
+                            __atomic_load_n(&lock->holder, __ATOMIC_RELAXED),
+                            this_cpu_index(), waited_ms, spins, why, spinlock_timeout_seconds());
+    panic("%s", text);
 }
