@@ -324,6 +324,30 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     case KUI_MARK_DOT:
         gfx_fill_circle(s, cx, cy, side / 2.0f, v->color);
         break;
+    case KUI_MARK_CHEVRON_LEFT:
+        gfx_draw_line_smooth(s, cx + 2.0f * k, cy - 4.0f * k, cx - 2.0f * k, cy, line, v->color);
+        gfx_draw_line_smooth(s, cx - 2.0f * k, cy, cx + 2.0f * k, cy + 4.0f * k, line, v->color);
+        break;
+    case KUI_MARK_HALO: {
+        /* a 2-point ring touching the box's edge */
+        float width = 2.0f * (float)ui->scale / 100.0f;
+        gfx_draw_circle(s, cx, cy, side / 2.0f - width / 2.0f, width, v->color);
+        break;
+    }
+    case KUI_MARK_CALENDAR: {
+        /* a page: its outline, the band at the top, two rings above it */
+        float w = 6.5f * k, top = cy - 4.5f * k, bottom = cy + 6.0f * k;
+        gfx_draw_line_smooth(s, cx - w, top, cx + w, top, line, v->color);
+        gfx_draw_line_smooth(s, cx + w, top, cx + w, bottom, line, v->color);
+        gfx_draw_line_smooth(s, cx + w, bottom, cx - w, bottom, line, v->color);
+        gfx_draw_line_smooth(s, cx - w, bottom, cx - w, top, line, v->color);
+        gfx_draw_line_smooth(s, cx - w, top + 3.5f * k, cx + w, top + 3.5f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx - 3.0f * k, top - 2.5f * k, cx - 3.0f * k, top + 1.0f * k,
+                             line, v->color);
+        gfx_draw_line_smooth(s, cx + 3.0f * k, top - 2.5f * k, cx + 3.0f * k, top + 1.0f * k,
+                             line, v->color);
+        break;
+    }
     case KUI_MARK_GRIP: {
         /* three dots along the longer side, as wide as the shorter */
         bool across = n->r.w > n->r.h;

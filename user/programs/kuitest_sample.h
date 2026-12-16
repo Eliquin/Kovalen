@@ -439,9 +439,9 @@ static const struct sample_text sample_text_start = {
 };
 
 static const struct sample_golden sample_text_goldens[] = {
-    { "kui-text-dark-100",  false, 100, 0x56e9c652806f5933ull },
-    { "kui-text-light-100", true,  100, 0x46dcd020a135ff53ull },
-    { "kui-text-dark-150",  false, 150, 0x3f3dce6a93044624ull },
+    { "kui-text-dark-100",  false, 100, 0x6215e681f94e6d33ull },
+    { "kui-text-light-100", true,  100, 0x43e51dff91e01b53ull },
+    { "kui-text-dark-150",  false, 150, 0x7bf27e92b17e3d74ull },
 };
 #define SAMPLE_TEXT_GOLDENS (sizeof sample_text_goldens / sizeof sample_text_goldens[0])
 
@@ -960,6 +960,128 @@ static int sample_layout_scene(kui_ui *ui, const struct kui_theme *theme, uint32
         kui_id split = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
                                                  kui_key("layout")), kui_key("split"));
         if (!kui_rect_of(ui, split, &r))
+            return -ENOENT;
+        struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                                  .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+        kui_event(ui, &move);
+    }
+    return 0;
+}
+
+/* ----------------------------------------- TK2g: choosing values -- */
+
+enum { SAMPLE_DAY = 160, SAMPLE_MONTH, SAMPLE_DATE_TEXT, SAMPLE_DATE_OPEN, SAMPLE_DATE_CLOSE,
+       SAMPLE_DATE_PICK, SAMPLE_TIME, SAMPLE_COLOUR, SAMPLE_MORE, SAMPLE_COLUMN, SAMPLE_COLUMN_SORT,
+       SAMPLE_WORDS };
+
+struct sample_choose {
+    int32_t year, month, chosen, today;
+    uint32_t marked;
+    char    date[16];                   /* the date picker's text             */
+    bool    picking;                    /* its calendar is open               */
+    int32_t time;                       /* minutes after midnight             */
+    int32_t colour;
+    int32_t column;                     /* the Name column's width (points)   */
+    char    words[64];                  /* a text box for word moves          */
+};
+
+static const uint32_t sample_colours[] = {
+    0xFF2D7DD2u, 0xFF2EA043u, 0xFFE6A23Cu, 0xFFE5484Du, 0xFFA86BE0u, 0xFF14B8A6u,
+    0xFF9A9A9Au, 0xFFFFFFFFu,
+};
+
+static const struct sample_choose sample_choose_start = {
+    .year = 2026, .month = 12, .chosen = 20261218, .today = 20261216,
+    .marked = 1u << 3 | 1u << 15 | 1u << 23, .date = "2026-12-18", .picking = false,
+    .time = 14 * 60 + 30, .colour = 2, .column = 160, .words = "the quick brown fox",
+};
+
+static void sample_choose_view(kui_ui *ui, const struct sample_choose *st)
+{
+    struct kui_month month = { .size = sizeof month, .year = st->year, .month = st->month,
+                               .chosen = st->chosen, .today = st->today, .marked = st->marked };
+    kui_id picker = 0;
+    kui_row(ui, KUI_KEY("choose"), .width = KUI_GROW, .height = KUI_GROW, .pad = KUI_EDGES(16),
+            .gap = 24) {
+        kui_calendar(ui, kui_key("calendar"), &month, SAMPLE_DAY, SAMPLE_MONTH);
+        kui_column(ui, KUI_KEY("values"), .width = KUI_GROW, .gap = 14) {
+            kui_row(ui, KUI_KEY("when"), .gap = 12, .align_y = KUI_CENTER) {
+                picker = kui_date_picker(ui, st->date, SAMPLE_DATE_OPEN, KUI_KEY("date"),
+                                         .msg = SAMPLE_DATE_TEXT, .checked = st->picking);
+                kui_time_picker(ui, KUI_KEY("time"), .value = st->time, .step = 15,
+                                .msg = SAMPLE_TIME, .name = "Time", .width = KUI_FIXED(90));
+            }
+            kui_colours(ui, kui_key("colours"), sample_colours, 6, st->colour, SAMPLE_COLOUR,
+                        SAMPLE_MORE);
+            kui_field(ui, st->words, KUI_KEY("words"), .msg = SAMPLE_WORDS, .name = "Words",
+                      .width = KUI_GROW);
+            kui_row(ui, KUI_KEY("table"), .width = KUI_GROW) {
+                kui_header(ui, "Name", KUI_KEY("h-name"), .width = KUI_FIXED(st->column),
+                           .checked = true, .msg = SAMPLE_COLUMN_SORT, .value = 0);
+                kui_splitter(ui, KUI_KEY("h-split"), .value = st->column, .min = 60,
+                             .max = 240, .msg = SAMPLE_COLUMN, .name = "Name column width");
+                kui_header(ui, "Size", KUI_KEY("h-size"), .width = KUI_GROW,
+                           .msg = SAMPLE_COLUMN_SORT, .value = 1);
+            }
+        }
+    }
+    if (st->picking) {
+        kui_layer(ui, KUI_KEY("date-flyout"), .variant = KUI_LAYER_FLYOUT,
+                  .placement = KUI_PLACE_ABOVE, .anchor = picker, .msg = SAMPLE_DATE_CLOSE) {
+            kui_calendar(ui, kui_key("pick"), &month, SAMPLE_DATE_PICK, SAMPLE_MONTH);
+        }
+    }
+}
+
+struct sample_choose_golden {
+    const char *name;
+    bool        light;
+    uint32_t    scale;
+    int         state;                  /* 0 the values, 1 the date pop-up    */
+    uint64_t    hash;
+};
+static const struct sample_choose_golden sample_choose_goldens[] = {
+    { "kui-choose-dark-100",  false, 100, 0, 0x61fab3a74a422a4aULL },
+    { "kui-choose-light-100", true,  100, 0, 0x6422aa13704c2b9aULL },
+    { "kui-choose-dark-150",  false, 150, 0, 0xb377e3935ad0e100ULL },
+    { "kui-choose-flyout-dark-100",  false, 100, 1, 0x870e748877bd3e73ULL },
+    { "kui-choose-flyout-light-100", true,  100, 1, 0xf914c53931816270ULL },
+};
+#define SAMPLE_CHOOSE_GOLDENS (sizeof sample_choose_goldens / sizeof sample_choose_goldens[0])
+
+static struct sample_choose sample_choose_state(int which)
+{
+    struct sample_choose st = sample_choose_start;
+    st.picking = which == 1;
+    return st;
+}
+
+/* The scene as its reference pictures show it: the calendar has the keys
+ * (its chosen day ringed) and the pointer is over a swatch; with the
+ * date's pop-up open, its calendar has them. */
+static int sample_choose_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                               int which, int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 640 * (int32_t)scale / 100;
+    *h = 400 * (int32_t)scale / 100;
+    struct sample_choose st = sample_choose_state(which);
+    kui_begin(ui, *w, *h);
+    sample_choose_view(ui, &st);
+    int e = kui_end(ui);
+    if (e != 0)
+        return e;
+    if (which == 0) {
+        kui_id choose = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("choose"));
+        kui_id days = kui_child_id(kui_child_id(choose, kui_key("calendar")), kui_key("kui-days"));
+        e = kui_act(ui, days, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        if (e != 0)
+            return e;
+        struct gfx_rect r;
+        kui_id swatch = kui_child_id(kui_child_id(kui_child_id(choose, kui_key("values")),
+                                                  kui_key("colours")), kui_key_n("kui-swatch", 4));
+        if (!kui_rect_of(ui, swatch, &r))
             return -ENOENT;
         struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
                                   .x = r.x + r.w / 2, .y = r.y + r.h / 2 };

@@ -73,8 +73,11 @@ bool kui__focusable(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    return (kui__takes_input(n->kind) && n->kind != KUI_ITEM && n->kind != KUI_CELL) ||
-           n->kind == KUI_LIST || (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
+    /* items, cells and days take clicks but their list or calendar has the keys */
+    return (kui__takes_input(n->kind) && n->kind != KUI_ITEM && n->kind != KUI_CELL &&
+            n->kind != KUI_DAY) ||
+           n->kind == KUI_LIST || n->kind == KUI_CALENDAR ||
+           (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
 }
 
 /* splitmix64's finaliser: a good spread of every input bit. */
@@ -365,8 +368,11 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
-    if (n->p.variant > 4)               /* the most any kind has (kui.h); each
-                                           kind's own range: kui_template_builtin */
+    /* the most a kind has (kui.h): a layer's styles, a day's bits, else 4
+     * (each kind's own range: kui_template_builtin) */
+    if (n->p.variant > (n->kind == KUI_LAYER ? KUI_LAYER_TOAST
+                        : n->kind == KUI_DAY ? (KUI_DAY_TODAY | KUI_DAY_OUTSIDE | KUI_DAY_MARKED |
+                                             KUI_DAY_WEEKEND) : 4))
         n->p.variant = 0;
     if (n->p.font > KUI_FONT_COUNT)
         n->p.font = 0;
@@ -472,7 +478,8 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
         return;
     }
     if (kind != KUI_ROW && kind != KUI_COLUMN && kind != KUI_STACK && kind != KUI_GRID &&
-        kind != KUI_SCROLL && kind != KUI_LIST && kind != KUI_ITEM && kind != KUI_CELL) {
+        kind != KUI_SCROLL && kind != KUI_LIST && kind != KUI_ITEM && kind != KUI_CELL &&
+        kind != KUI_CALENDAR) {
         fail(ui, -EINVAL);
         ui->skipped_depth++;            /* its close must still match */
         return;
@@ -494,7 +501,7 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
         uint32_t left = n->p.pad.left + 18u * n->p.level;
         n->p.pad.left = (uint16_t)(left > 4000 ? 4000 : left);
     }
-    if (kind == KUI_LIST)
+    if (kind == KUI_LIST || kind == KUI_CALENDAR)
         n->ring = KUI_NONE;             /* the chosen item shows where the keys are */
 }
 
@@ -536,10 +543,13 @@ void kui_layer_open(kui_ui *ui, const struct kui_props *p)
     if (n->p.pad.left == 0 && n->p.pad.top == 0 && n->p.pad.right == 0 && n->p.pad.bottom == 0)
         n->p.pad = n->p.variant == KUI_LAYER_DIALOG ? KUI_EDGES(22)
                  : n->p.variant == KUI_LAYER_TOOLTIP ? KUI_EDGES_XY(10, 6)
-                 : n->p.variant == KUI_LAYER_TOAST ? KUI_EDGES(12)
+                 : n->p.variant == KUI_LAYER_TOAST || n->p.variant == KUI_LAYER_FLYOUT
+                   ? KUI_EDGES(12)
                  : (struct kui_edges){ .left = 0, .top = 6, .right = 0, .bottom = 6 };
     if (n->p.variant == KUI_LAYER_DIALOG && n->p.gap == 0)
         n->p.gap = 12;
+    if (n->p.variant == KUI_LAYER_FLYOUT && n->p.min_width == 0)
+        n->p.min_width = 1;             /* its content's width, not a menu's 160 */
     if (n->p.variant == KUI_LAYER_TOAST) {
         if (n->p.min_width == 0)
             n->p.min_width = 300;
@@ -924,6 +934,121 @@ out:
     kui_close(ui);
 }
 
+/* ---------------------------------------------- TK2g: choosing values -- */
+
+void kui_calendar(kui_ui *ui, uint64_t key, const struct kui_month *month, uint32_t msg,
+                  uint32_t month_msg)
+{
+    if (month == NULL || month->size < sizeof *month || month->year < 1 ||
+        month->year > 9999 || month->month < 1 || month->month > 12) {
+        fail(ui, -EINVAL);
+        return;
+    }
+    static const char *const names[12] = {
+        "January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December",
+    };
+    static const char *const initials[7] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+    int32_t first = month->year * 10000 + month->month * 100 + 1;
+    int32_t chosen = kui_date_valid(month->chosen) ? month->chosen : 0;
+    /* six weeks from the Monday on or before the 1st: the same size every
+     * month (none before 0001-01-01: the grid then starts on the 1st) */
+    int32_t start = kui_date_add_days(first, -kui__weekday(first));
+    if (start == 0)
+        start = first;
+    kui_column(ui, .key = key, .gap = 4, .name = "Calendar") {
+        kui_row(ui, KUI_KEY("kui-head"), .width = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 6 }) {
+            kui_textf(ui, KUI_P(KUI_KEY("kui-title"), .font = KUI_FONT(KUI_F_STRONG),
+                                .width = KUI_GROW), "%s %d", names[month->month - 1],
+                      (int)month->year);
+            if (month_msg != 0) {
+                kui_button(ui, "", KUI_KEY("kui-prev"), .variant = KUI_BUTTON_ICON,
+                           .mark = KUI_MARK_CHEVRON_LEFT, .name = "Previous month",
+                           .msg = month_msg, .value = -1);
+                kui_button(ui, "", KUI_KEY("kui-next"), .variant = KUI_BUTTON_ICON,
+                           .mark = KUI_MARK_CHEVRON_RIGHT, .name = "Next month",
+                           .msg = month_msg, .value = 1);
+            }
+        }
+        kui_row(ui, KUI_KEY("kui-weekdays")) {
+            for (int i = 0; i < 7; i++)
+                kui_text(ui, initials[i], KUI_KEY_N("kui-wd", (uint64_t)i),
+                         .width = KUI_FIXED(38), .text_align = KUI_CENTER,
+                         .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(i >= 5 ? KUI_C_TEXT_3 : KUI_C_TEXT_2));
+        }
+        kui_open(ui, KUI_CALENDAR, KUI_P(KUI_KEY("kui-days"), .value = chosen, .min = first,
+                                         .msg = msg, .name = "Days"));
+        for (int i = 0, d = start; i < 42 && d != 0; i++, d = kui_date_add_days(d, 1)) {
+            uint8_t bits = 0;
+            bool inside = d / 100 == first / 100;
+            if (d == month->today)
+                bits |= KUI_DAY_TODAY;
+            if (!inside)
+                bits |= KUI_DAY_OUTSIDE;
+            if (inside && (month->marked >> (d % 100 - 1) & 1u))
+                bits |= KUI_DAY_MARKED;
+            if (i % 7 >= 5)
+                bits |= KUI_DAY_WEEKEND;
+            char number[4], name[11];
+            snprintf(number, sizeof number, "%d", (int)(d % 100));
+            kui_date_format(d, name);
+            kui_control_n(ui, KUI_DAY, KUI_P(KUI_KEY_N("kui-day", (uint64_t)d), .value = d,
+                                             .checked = d == chosen, .variant = bits,
+                                             .name = name),
+                          number, strlen(number));
+        }
+        kui_close(ui);
+    }
+}
+
+kui_id kui_date_picker_p(kui_ui *ui, const struct kui_props *p, const char *text,
+                         uint32_t open_msg)
+{
+    struct kui_props q = props_or_none(p);
+    struct kui_props row = { .size = sizeof row, .key = q.key, .gap = 4,
+                             .align_y = KUI_CENTER, .name = q.name != NULL ? q.name : "Date" };
+    kui_open(ui, KUI_ROW, &row);
+    kui_id id = 0;
+    if (ui->skipped_depth == 0 && ui->open_depth > 0)
+        id = ui->nodes[ui->open[ui->open_depth]].id;
+    kui_control_n(ui, KUI_FIELD, KUI_P(KUI_KEY("kui-date"), .width = KUI_FIXED(130),
+                                       .max_length = 10, .placeholder = "YYYY-MM-DD",
+                                       .msg = q.msg, .name = row.name,
+                                       .flags = q.flags & KUI_DISABLED),
+                  text, kui__len(text));
+    kui_button(ui, "", KUI_KEY("kui-open"), .variant = KUI_BUTTON_ICON, .mark = KUI_MARK_CALENDAR,
+               .name = "Choose a date", .msg = open_msg, .flags = q.flags & KUI_DISABLED);
+    kui_close(ui);
+    return id;
+}
+
+#define KUI_MAX_SWATCHES 64
+
+void kui_colours(kui_ui *ui, uint64_t key, const uint32_t *colours, uint32_t count,
+                 int32_t chosen, uint32_t msg, uint32_t more_msg)
+{
+    if (count > KUI_MAX_SWATCHES || (colours == NULL && count > 0)) {
+        fail(ui, -E2BIG);
+        count = colours == NULL ? 0 : KUI_MAX_SWATCHES;
+    }
+    kui_row(ui, .key = key, .gap = 2, .align_y = KUI_CENTER, .name = "Colours") {
+        for (uint32_t i = 0; i < count; i++) {
+            char name[10];
+            snprintf(name, sizeof name, "#%06X", (unsigned)(colours[i] & 0xFFFFFFu));
+            kui_control_n(ui, KUI_SWATCH, KUI_P(KUI_KEY_N("kui-swatch", i), .value = (int32_t)i,
+                                                .checked = (int32_t)i == chosen,
+                                                .background = KUI_ARGB(colours[i]), .msg = msg,
+                                                .name = name), NULL, 0);
+        }
+        if (more_msg != 0) {
+            kui_box(ui, KUI_KEY("kui-gap"), .width = KUI_FIXED(6));
+            kui_link(ui, "More colours...", KUI_KEY("kui-more"), .msg = more_msg);
+        }
+    }
+}
+
 void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text)
 {
     leaf(ui, KUI_TEXT, p, text, text != NULL ? strlen(text) : 0);
@@ -1088,6 +1213,9 @@ int kui_end(kui_ui *ui)
                 continue;
             if (first == KUI_NONE)
                 first = (int32_t)i;
+            if (chosen == KUI_NONE && ui->nodes[top].p.variant == KUI_LAYER_FLYOUT &&
+                (n->kind == KUI_CALENDAR || n->kind == KUI_LIST))
+                chosen = (int32_t)i;
             if (chosen == KUI_NONE && ui->nodes[top].p.variant == KUI_LAYER_LIST &&
                 kui__checkable(n->kind) && n->p.checked)
                 chosen = (int32_t)i;
@@ -1260,8 +1388,16 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
         m.what = KUI_WHAT_CLOSE;
         return post(ui, &m);
     }
-    if (n->kind == KUI_CRUMB)
-        m.value = n->p.value;           /* which step of the path */
+    if (n->kind == KUI_CRUMB || n->kind == KUI_BUTTON || n->kind == KUI_LINK ||
+        n->kind == KUI_SWATCH)
+        m.value = n->p.value;           /* which step, which one: the program's */
+    else if (n->kind == KUI_DAY) {
+        m.value = n->p.value;           /* the date */
+        if (m.msg == 0 && ui->nodes[n->parent].kind == KUI_CALENDAR)
+            m.msg = ui->nodes[n->parent].p.msg;     /* the calendar's, by default */
+        if (m.msg == 0)
+            return false;
+    }
     else if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_DISCLOSURE)
         m.value = !n->p.checked;        /* what it is to become */
     else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT || n->kind == KUI_TAB ||
@@ -1326,10 +1462,67 @@ static bool slide(struct kui_ui *ui, int32_t i, int64_t value, enum kui_source s
     return post(ui, &m);
 }
 
+/* ----------------------------------------------------------- calendars -- */
+
+/* Send calendar c's message with date d (as a choice). */
+static bool calendar_choose(struct kui_ui *ui, int32_t c, int32_t d, enum kui_source source,
+                            uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[c];
+    if (n->p.msg == 0 || !kui_date_valid(d))
+        return false;
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
+                         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = d };
+    return post(ui, &m);
+}
+
+/* A key on calendar c: the date it moves to (from the chosen one, else
+ * the shown month's first day). False if the key isn't a calendar's. */
+static bool calendar_key(struct kui_ui *ui, int32_t c, uint32_t key)
+{
+    const struct kui_node *n = &ui->nodes[c];
+    int32_t from = kui_date_valid(n->p.value) ? n->p.value : n->p.min;
+    if (!kui_date_valid(from))
+        return false;
+    int32_t to;
+    switch (key) {
+    case KUI_KEY_LEFT:      to = kui_date_add_days(from, -1); break;
+    case KUI_KEY_RIGHT:     to = kui_date_add_days(from, 1); break;
+    case KUI_KEY_UP:        to = kui_date_add_days(from, -7); break;
+    case KUI_KEY_DOWN:      to = kui_date_add_days(from, 7); break;
+    case KUI_KEY_PAGE_UP:   to = kui_date_add_months(from, -1); break;
+    case KUI_KEY_PAGE_DOWN: to = kui_date_add_months(from, 1); break;
+    case KUI_KEY_HOME:      to = from / 100 * 100 + 1; break;
+    case KUI_KEY_END:
+        to = from / 100 * 100 + kui__days_in_month(from / 10000, from / 100 % 100);
+        break;
+    default:
+        return false;
+    }
+    if (to != 0)                        /* 0: past year 9999 or before year 1 */
+        calendar_choose(ui, c, to, KUI_SOURCE_PERSON, 0);
+    return true;
+}
+
 /* ----------------------------------------------------------- splitters -- */
 
+/* Where the element a splitter sizes starts (pixels along its axis): the
+ * element before it, or (none) its parent's inner edge. */
+static int64_t split_start(const struct kui_ui *ui, const struct kui_node *n)
+{
+    const struct kui_node *parent = &ui->nodes[n->parent];
+    bool rows = n->p.variant == KUI_SPLIT_ROWS;
+    int32_t before = KUI_NONE;
+    for (int32_t c = parent->first; c != KUI_NONE && &ui->nodes[c] != n; c = ui->nodes[c].next)
+        before = c;
+    if (before != KUI_NONE)
+        return rows ? ui->nodes[before].r.y : ui->nodes[before].r.x;
+    return rows ? (int64_t)parent->r.y + kui__px(ui, parent->p.pad.top)
+                : (int64_t)parent->r.x + kui__px(ui, parent->p.pad.left);
+}
+
 /* A splitter's range in points: the program's .min-.max, or (both 0)
- * from 0 to the room its parent has for the pane and the splitter. */
+ * from 0 to the room its parent has for that element and the splitter. */
 static void split_range(const struct kui_ui *ui, const struct kui_node *n, int64_t *lo,
                         int64_t *hi)
 {
@@ -1340,10 +1533,9 @@ static void split_range(const struct kui_ui *ui, const struct kui_node *n, int64
     }
     const struct kui_node *parent = &ui->nodes[n->parent];
     bool rows = n->p.variant == KUI_SPLIT_ROWS;
-    int64_t room = rows ? (int64_t)parent->r.h - kui__px(ui, parent->p.pad.top) -
-                          kui__px(ui, parent->p.pad.bottom) - n->r.h
-                        : (int64_t)parent->r.w - kui__px(ui, parent->p.pad.left) -
-                          kui__px(ui, parent->p.pad.right) - n->r.w;
+    int64_t end = rows ? (int64_t)parent->r.y + parent->r.h - kui__px(ui, parent->p.pad.bottom)
+                       : (int64_t)parent->r.x + parent->r.w - kui__px(ui, parent->p.pad.right);
+    int64_t room = end - split_start(ui, n) - (rows ? n->r.h : n->r.w);
     *lo = 0;
     *hi = room > 0 ? room * 100 / (ui->scale > 0 ? ui->scale : 100) : 0;
 }
@@ -1361,11 +1553,8 @@ static int64_t split_clamp(const struct kui_ui *ui, const struct kui_node *n, in
 static int64_t split_value_at(const struct kui_ui *ui, const struct kui_node *n, int32_t x,
                               int32_t y)
 {
-    const struct kui_node *parent = &ui->nodes[n->parent];
     bool rows = n->p.variant == KUI_SPLIT_ROWS;
-    int64_t start = rows ? (int64_t)parent->r.y + kui__px(ui, parent->p.pad.top)
-                         : (int64_t)parent->r.x + kui__px(ui, parent->p.pad.left);
-    int64_t px = (rows ? (int64_t)y : (int64_t)x) - ui->grab - start;
+    int64_t px = (rows ? (int64_t)y : (int64_t)x) - ui->grab - split_start(ui, n);
     int64_t scale = ui->scale > 0 ? ui->scale : 100;
     int64_t points = px >= 0 ? (px * 100 + scale / 2) / scale : -((-px * 100 + scale / 2) / scale);
     return split_clamp(ui, n, points);
@@ -1611,7 +1800,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->pressed = ui->nodes[i].id;
             if (kui__focusable(&ui->nodes[i]))
                 ui->focus = ui->nodes[i].id;
-            else if (ui->nodes[i].kind == KUI_ITEM || ui->nodes[i].kind == KUI_CELL) {
+            else if (ui->nodes[i].kind == KUI_DAY) {
+                int32_t cal = ui->nodes[i].parent;
+                if (ui->nodes[cal].kind == KUI_CALENDAR && kui__focusable(&ui->nodes[cal]))
+                    ui->focus = ui->nodes[cal].id;
+            } else if (ui->nodes[i].kind == KUI_ITEM || ui->nodes[i].kind == KUI_CELL) {
                 int32_t l = list_above(ui, i);      /* the list takes the keys */
                 if (l != KUI_NONE && kui__focusable(&ui->nodes[l]))
                     ui->focus = ui->nodes[l].id;
@@ -1651,8 +1844,9 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
             ui->nodes[i].kind != KUI_SPLITTER &&
             !kui__is_text(ui->nodes[i].kind)) {   /* a press in a text box edits */
-            if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM)  /* an item:
-                                                   its list's message by default */
+            if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM ||
+                ui->nodes[i].kind == KUI_DAY)   /* an item, a day: its list's or
+                                                   calendar's message by default */
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
             result |= KUI_HANDLED;
@@ -1791,8 +1985,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->slid = 0;
             slide(ui, f, clamp_value(n, v), KUI_SOURCE_PERSON, 0);
             result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_CALENDAR && e->modifiers == 0 &&
+                   calendar_key(ui, f, e->key)) {
+            ui->focus_visible = true;
+            result |= KUI_HANDLED;
         } else if (f != KUI_NONE && (ui->nodes[f].kind == KUI_RADIO ||
-                                     ui->nodes[f].kind == KUI_SEGMENT) && e->modifiers == 0 &&
+                                     ui->nodes[f].kind == KUI_SEGMENT ||
+                                     ui->nodes[f].kind == KUI_SWATCH) && e->modifiers == 0 &&
                    (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT || e->key == KUI_KEY_UP ||
                     e->key == KUI_KEY_DOWN)) {
             /* move along the group, choosing as the focus moves */
@@ -1958,9 +2157,15 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     const struct kui_node *n = &ui->nodes[i];
     if (n->p.flags & KUI_DISABLED)
         return -EPERM;
-    if ((n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER && n->kind != KUI_LIST) ||
-        n->p.msg == 0)
+    if ((n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER && n->kind != KUI_LIST &&
+         n->kind != KUI_CALENDAR) || n->p.msg == 0)
         return -ENOSYS;
+    if (n->kind == KUI_CALENDAR) {      /* choose a date */
+        if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX ||
+            !kui_date_valid((int32_t)value))
+            return -ERANGE;
+        return calendar_choose(ui, i, (int32_t)value, source, agent) ? 0 : -ENOSPC;
+    }
     if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX)
         return -ERANGE;
     if (n->kind == KUI_LIST) {          /* choose an item */

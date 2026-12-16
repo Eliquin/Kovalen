@@ -132,8 +132,29 @@ static const struct kui_edit *edit_at(const struct kui_ui *ui, int32_t i)
     return ui->records.slots[ui->nodes[i].record].edit;
 }
 
-static void format_value(char *out, size_t size, int32_t value)
+static bool is_time(const struct kui_node *n)
 {
+    return n->kind == KUI_SPINBOX && n->p.variant == KUI_SPIN_TIME;
+}
+
+static int64_t spin_clamp(const struct kui_node *n, int64_t v)
+{
+    int64_t lo = n->p.min < n->p.max ? n->p.min : n->p.max;
+    int64_t hi = n->p.min < n->p.max ? n->p.max : n->p.min;
+    if (is_time(n) && n->p.min == 0 && n->p.max == 0)
+        hi = 24 * 60 - 1;                   /* a time: 00:00 to 23:59 */
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* A spin box's value as it shows: a number, or a time "HH:MM" (minutes
+ * after midnight; kept to a day). */
+static void format_value(const struct kui_node *n, char *out, size_t size, int32_t value)
+{
+    if (is_time(n)) {
+        int64_t v = value < 0 ? 0 : value > 24 * 60 - 1 ? 24 * 60 - 1 : value;
+        snprintf(out, size, "%02d:%02d", (int)(v / 60), (int)(v % 60));
+        return;
+    }
     snprintf(out, size, "%d", (int)value);
 }
 
@@ -155,7 +176,7 @@ void kui__edit_sync(struct kui_ui *ui)
         const char *text = kui__text(ui, n);
         size_t length = n->text_len;
         if (n->kind == KUI_SPINBOX) {
-            format_value(spin, sizeof spin, n->p.value);
+            format_value(n, spin, sizeof spin, n->p.value);
             text = spin;
             length = strlen(spin);
         }
@@ -376,8 +397,8 @@ static size_t filter(uint8_t kind, const char *in, size_t length, char *out)
             continue;                           /* a broken byte */
         if (c == '\n' ? !multiline(kind) : (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0)))
             continue;
-        if (kind == KUI_SPINBOX && !(c >= '0' && c <= '9') && c != '-')
-            continue;
+        if (kind == KUI_SPINBOX && !(c >= '0' && c <= '9') && c != '-' && c != ':')
+            continue;                           /* ':' for a time; checked when sent */
         memcpy(out + n, start, (size_t)(p - start));
         n += (size_t)(p - start);
     }
@@ -404,9 +425,81 @@ static uint32_t next_char(const struct kui_edit *e, uint32_t at)
     return at;
 }
 
-/* A spin box's typed text, as its value: false if it isn't a number. */
-static bool spin_parse(const struct kui_edit *e, int64_t *out)
+/* A time typed as "H:MM", "HH:MM", "HHMM", "H" or "HH": minutes after
+ * midnight; false if it is no time of day. */
+static bool time_parse(const struct kui_edit *e, int64_t *out)
 {
+    int64_t h = 0, m = 0;
+    uint32_t i = 0, digits = 0, colon = e->len;
+    for (uint32_t k = 0; k < e->len; k++) {
+        if (e->text[k] == ':') {
+            if (colon != e->len)
+                return false;                   /* two colons */
+            colon = k;
+        } else if (e->text[k] < '0' || e->text[k] > '9') {
+            return false;
+        } else {
+            digits++;
+        }
+    }
+    if (digits == 0 || digits > 4)
+        return false;
+    if (colon != e->len) {                      /* H:MM or HH:MM */
+        if (colon == 0 || colon > 2 || e->len - colon - 1 != 2)
+            return false;
+        for (; i < colon; i++)
+            h = h * 10 + (e->text[i] - '0');
+        m = (e->text[colon + 1] - '0') * 10 + (e->text[colon + 2] - '0');
+    } else if (digits <= 2) {                   /* hours alone */
+        for (; i < e->len; i++)
+            h = h * 10 + (e->text[i] - '0');
+    } else {                                    /* HMM or HHMM */
+        for (; i < e->len - 2; i++)
+            h = h * 10 + (e->text[i] - '0');
+        m = (e->text[e->len - 2] - '0') * 10 + (e->text[e->len - 1] - '0');
+    }
+    if (h > 23 || m > 59)
+        return false;
+    *out = h * 60 + m;
+    return true;
+}
+
+/* Words, for Ctrl+arrows and Ctrl+Backspace/Delete: letters, digits,
+ * '_' and every character beyond ASCII (other scripts' letters) are a
+ * word's; the rest (spaces, punctuation) are between words. */
+static bool word_byte(uint8_t b)
+{
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+           b == '_' || b >= 0x80;
+}
+
+/* The start of the word before `at` (over the gap before it). */
+static uint32_t word_back(const struct kui_edit *e, uint32_t at)
+{
+    while (at > 0 && !word_byte((uint8_t)e->text[at - 1]))
+        at = prev_char(e, at);
+    while (at > 0 && word_byte((uint8_t)e->text[at - 1]))
+        at = prev_char(e, at);
+    return at;
+}
+
+/* The start of the next word after `at` (over the rest of this word and
+ * the gap), or the end. */
+static uint32_t word_on(const struct kui_edit *e, uint32_t at)
+{
+    while (at < e->len && word_byte((uint8_t)e->text[at]))
+        at = next_char(e, at);
+    while (at < e->len && !word_byte((uint8_t)e->text[at]))
+        at = next_char(e, at);
+    return at;
+}
+
+/* A spin box's typed text, as its value: false if it isn't a number (or,
+ * for a time picker, a time). */
+static bool spin_parse(const struct kui_node *n, const struct kui_edit *e, int64_t *out)
+{
+    if (is_time(n))
+        return time_parse(e, out);
     int64_t v = 0;
     uint32_t i = 0;
     bool minus = e->len > 0 && e->text[0] == '-';
@@ -423,20 +516,13 @@ static bool spin_parse(const struct kui_edit *e, int64_t *out)
     return true;
 }
 
-static int64_t spin_clamp(const struct kui_node *n, int64_t v)
-{
-    int64_t lo = n->p.min < n->p.max ? n->p.min : n->p.max;
-    int64_t hi = n->p.min < n->p.max ? n->p.max : n->p.min;
-    return v < lo ? lo : v > hi ? hi : v;
-}
-
 /* Send a spin box's value (typed and committed, or stepped). */
 static void spin_send(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t value)
 {
     const struct kui_node *n = &ui->nodes[c];
     e->dirty = false;
     char text[SPIN_TEXT + 1];
-    format_value(text, sizeof text, (int32_t)spin_clamp(n, value));
+    format_value(n, text, sizeof text, (int32_t)spin_clamp(n, value));
     set_text(e, text, strlen(text), SPIN_TEXT);
     if (n->p.msg == 0)
         return;
@@ -454,7 +540,7 @@ void kui__spin_step(struct kui_ui *ui, int32_t c, int direction)
     const struct kui_node *n = &ui->nodes[c];
     int64_t step = n->p.step > 0 ? n->p.step : 1, v = n->p.value;
     if (e->dirty)
-        spin_parse(e, &v);
+        spin_parse(n, e, &v);
     spin_send(ui, c, e, v + direction * step);
 }
 
@@ -468,7 +554,7 @@ void kui__edit_leave(struct kui_ui *ui, kui_id id)
     int64_t v;
     if (e == NULL || !e->dirty)
         return;
-    if (spin_parse(e, &v))
+    if (spin_parse(&ui->nodes[c], e, &v))
         spin_send(ui, c, e, v);
     else
         e->dirty = false;                   /* not a number: the value stays */
@@ -526,11 +612,14 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
     int32_t goal = -1;
     switch (ev->key) {
     case KUI_KEY_LEFT:
-        to = !shift && sel_lo(e) != sel_hi(e) ? sel_lo(e) : prev_char(e, e->caret);
+        /* a password's words aren't shown: Ctrl goes to its start */
+        to = !shift && !ctrl && sel_lo(e) != sel_hi(e) ? sel_lo(e)
+           : ctrl ? (e->secret ? 0 : word_back(e, e->caret)) : prev_char(e, e->caret);
         moved = true;
         break;
     case KUI_KEY_RIGHT:
-        to = !shift && sel_lo(e) != sel_hi(e) ? sel_hi(e) : next_char(e, e->caret);
+        to = !shift && !ctrl && sel_lo(e) != sel_hi(e) ? sel_hi(e)
+           : ctrl ? (e->secret ? e->len : word_on(e, e->caret)) : next_char(e, e->caret);
         moved = true;
         break;
     case KUI_KEY_HOME:
@@ -566,10 +655,13 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
     case KUI_KEY_BACKSPACE:
     case KUI_KEY_DELETE:
         if (sel_lo(e) == sel_hi(e)) {
+            /* Ctrl: the word (a password's: all of it that way) */
             if (ev->key == KUI_KEY_BACKSPACE)
-                e->anchor = prev_char(e, e->caret);
+                e->anchor = !ctrl ? prev_char(e, e->caret)
+                          : e->secret ? 0 : word_back(e, e->caret);
             else
-                e->anchor = next_char(e, e->caret);
+                e->anchor = !ctrl ? next_char(e, e->caret)
+                          : e->secret ? e->len : word_on(e, e->caret);
         }
         changed = replace(e, "", 0, max_of(n));
         break;
@@ -593,7 +685,7 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
         if (n->kind == KUI_SPINBOX && e->dirty) {
             e->dirty = false;               /* undo the typing */
             char text[SPIN_TEXT + 1];
-            format_value(text, sizeof text, n->p.value);
+            format_value(n, text, sizeof text, n->p.value);
             set_text(e, text, strlen(text), SPIN_TEXT);
             return true;
         }

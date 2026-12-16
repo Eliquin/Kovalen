@@ -108,7 +108,8 @@ enum kui_kind {
     KUI_GRID,           /* children in .columns equal columns, row by row     */
     KUI_SCROLL,         /* a column in a viewport that scrolls up and down    */
     KUI_TEXT,           /* a line (or with KUI_WRAP, a paragraph) of text     */
-    KUI_BUTTON,         /* a push button (look_button's look)                 */
+    KUI_BUTTON,         /* a push button (look_button's look); pressing sends
+                           .msg with its .value                              */
     KUI_CUSTOM,         /* drawn by the program (struct kui_painter)          */
     /* TK2: parts that templates are made of (they can be used anywhere) */
     KUI_BOX,            /* a decorated box with no children (a knob, a swatch) */
@@ -170,15 +171,28 @@ enum kui_kind {
                            page (kui_tab_page); arrows choose               */
     KUI_NAV,            /* a sidebar's item: .checked "you are here"         */
     /* TK2f: layout and feedback */
-    KUI_SPLITTER,       /* between two panes: .value is the size of the pane
+    KUI_SPLITTER,       /* between two panes: .value is the size of the element
                            before it (points), dragged or keyed (.step, 10 if
-                           0) within .min-.max (both 0: 0 to its parent's
-                           room); sends .msg with the new size.
+                           0) within .min-.max (both 0: 0 to the room its
+                           parent has); sends .msg with the new size.
                            .variant KUI_SPLIT_ROWS: panes above and below   */
     KUI_CRUMB,          /* a breadcrumb's step (kui_breadcrumb): .checked
                            the last one (bold); pressing sends .msg with
                            .value; .variant KUI_CRUMB_EDIT: the room beside
                            the crumbs, which asks to type a path            */
+    /* TK2g: choosing values */
+    KUI_CALENDAR,       /* a month of KUI_DAYs, 7 across (kui_calendar): one
+                           Tab stop; .value the chosen date (YYYYMMDD, 0
+                           none), .min the shown month's first day; arrows
+                           (a day, a week), Page Up/Down (a month), Home/End
+                           (the month's first and last day) send .msg with
+                           the date they move to                            */
+    KUI_DAY,            /* a day: .value its date, .checked chosen, .variant
+                           KUI_DAY_... bits; pressing sends .msg (else its
+                           calendar's) with the date                        */
+    KUI_SWATCH,         /* a colour to choose (kui_colours): .background the
+                           colour, .checked chosen; pressing sends .msg with
+                           .value; arrows move between swatches             */
     KUI_KIND_COUNT
 };
 
@@ -227,6 +241,11 @@ enum kui_layer_style {                  /* KUI_LAYER's .variant                *
     KUI_LAYER_TOOLTIP,                  /* takes no input; never dismissed     */
     KUI_LAYER_DIALOG,                   /* modal: the page behind is dimmed and
                                            takes no input                     */
+    KUI_LAYER_FLYOUT,                   /* a pop-up of the program's content (a
+                                           date picker's calendar): 10-point
+                                           corners, 12 points in; keys go to
+                                           its calendar or list, else its
+                                           first control; closed as a menu    */
     KUI_LAYER_TOAST,                    /* a notification (kui_toast): in the
                                            window's bottom-right corner unless
                                            placed AT; takes clicks (one sends
@@ -273,6 +292,20 @@ enum kui_list_style {                   /* KUI_LIST's .variant                 *
     KUI_LIST_GRID,                      /* rows of cells with lines between   */
     KUI_LIST_TILES,                     /* tiles, as many across as fit       */
 };
+enum kui_day_bits {                     /* KUI_DAY's .variant (any together)   */
+    KUI_DAY_TODAY   = 1,                /* an accent circle, bold white       */
+    KUI_DAY_OUTSIDE = 2,                /* another month's: the third grey    */
+    KUI_DAY_MARKED  = 4,                /* events: a dot under the number     */
+    KUI_DAY_WEEKEND = 8,                /* a step fainter                     */
+};
+enum kui_spin_style {                   /* KUI_SPINBOX's .variant              */
+    KUI_SPIN_NUMBER = 0,
+    KUI_SPIN_TIME,                      /* the time picker (DEFAULT_LOOK batch 5):
+                                           .value is minutes after midnight,
+                                           shown and typed as 24-hour "14:30"
+                                           ("1430" and "9" work too); 0-1439
+                                           unless .min/.max say otherwise    */
+};
 enum kui_field_style {                  /* KUI_FIELD's .variant                */
     KUI_FIELD_PLAIN = 0,
     KUI_FIELD_SEARCH,                   /* a magnifier at the left; Esc clears */
@@ -315,6 +348,10 @@ enum kui_mark {
     KUI_MARK_EYE,                       /* an eye (show the password)         */
     KUI_MARK_GRIP,                      /* three dots along the longer side
                                            (a splitter's grip)                */
+    KUI_MARK_CHEVRON_LEFT,
+    KUI_MARK_CALENDAR,                  /* a page of a calendar (a date picker) */
+    KUI_MARK_HALO,                      /* a 2-point ring, as big as fits (a
+                                           chosen swatch)                     */
     KUI_MARK_COUNT
 };
 
@@ -333,6 +370,10 @@ enum kui_mark {
                                            ...): the pointer is over IT       */
 #define KUI_ST_EMPTY     (1u << 8)      /* a text control with no text        */
 #define KUI_ST_AWAY      (1u << 9)      /* the window doesn't have the keyboard */
+#define KUI_ST_TODAY     (1u << 10)     /* a day: KUI_DAY_TODAY               */
+#define KUI_ST_OUTSIDE   (1u << 11)     /* a day: KUI_DAY_OUTSIDE             */
+#define KUI_ST_MARKED    (1u << 12)     /* a day: KUI_DAY_MARKED              */
+#define KUI_ST_WEEKEND   (1u << 13)     /* a day: KUI_DAY_WEEKEND             */
 
 /* What a setter sets. Only how things look, never where they are: a state
  * change redraws, it never moves anything. */
@@ -577,6 +618,51 @@ void kui_empty_p(kui_ui *ui, const struct kui_props *p, const char *title, const
  * points wide. */
 void kui_toast_p(kui_ui *ui, const struct kui_props *p, const char *title, const char *body,
                  const char *time);
+/* TK2g (DEFAULT_LOOK batch 5): choosing values.
+ *
+ * Dates are YYYYMMDD numbers (20261216), years 1 to 9999; weeks start on
+ * Monday (as calendar.h). These helpers do the arithmetic: */
+bool    kui_date_valid(int32_t date);
+/* The date `days` later (or earlier), or 0 outside years 1-9999. */
+int32_t kui_date_add_days(int32_t date, int32_t days);
+/* The same day `months` later (the month's last day if it has fewer), or 0. */
+int32_t kui_date_add_months(int32_t date, int32_t months);
+/* "2026-12-16" <-> 20261216: parse is false for anything else (and leaves
+ * *date); format writes 10 characters and a NUL ("" for a bad date). */
+bool    kui_date_parse(const char *text, size_t length, int32_t *date);
+void    kui_date_format(int32_t date, char out[11]);
+
+/* A month to show (kui_calendar). */
+struct kui_month {
+    uint32_t size;                      /* sizeof(struct kui_month)           */
+    int32_t  year, month;               /* the month shown (1-12)             */
+    int32_t  chosen;                    /* the chosen date, or 0              */
+    int32_t  today;                     /* today's date, or 0 (not marked)    */
+    uint32_t marked;                    /* bit d-1: day d has events (a dot)  */
+};
+/* The calendar (A, the taskbar's): the month's name bold with < > (they
+ * send month_msg with -1 or 1), the weekday initials, then 6 weeks of
+ * 38 x 30 cells: today a solid accent circle, the chosen day a faint
+ * one, other months' days grey, a dot under marked days. Choosing a day
+ * (pointer, keys, an agent) sends msg with its date. -EINVAL for a bad
+ * month (none is drawn). */
+void kui_calendar(kui_ui *ui, uint64_t key, const struct kui_month *month, uint32_t msg,
+                  uint32_t month_msg);
+/* The date picker (A): a text box for the date as YYYY-MM-DD (p's .msg
+ * gets its edits; the program owns the text) and a calendar button that
+ * sends open_msg; p's .checked says the calendar is open. Returns the
+ * picker's id: the program anchors its KUI_LAYER_FLYOUT with the
+ * calendar there (.placement KUI_PLACE_ABOVE). */
+kui_id kui_date_picker_p(kui_ui *ui, const struct kui_props *p, const char *text,
+                         uint32_t open_msg);
+#define kui_date_picker(ui, text, open_msg, ...) \
+    kui_date_picker_p((ui), KUI_P(__VA_ARGS__), (text), (open_msg))
+/* The colour picker (B): round swatches (colours as 0xAARRGGBB), the
+ * chosen one ringed; choosing sends msg with the index. When more_msg is
+ * not 0 a "More colours..." link sends it: the program shows its colour
+ * dialog (the system's comes with TK5). At most 64 colours (-E2BIG). */
+void kui_colours(kui_ui *ui, uint64_t key, const uint32_t *colours, uint32_t count,
+                 int32_t chosen, uint32_t msg, uint32_t more_msg);
 /* printf-style text (a C convenience over kui_text_n). */
 void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
@@ -728,7 +814,11 @@ void kui_dialog_open(kui_ui *ui, const struct kui_props *p, const char *title);
          KUI__CAT(kui_ex_, __LINE__) =                                          \
              (kui_expander_close((ui), KUI__CAT(kui_ex_, __LINE__) == 1), 3))   \
         if (KUI__CAT(kui_ex_, __LINE__) == 1)
+/* Between two panes; between two table headers, it sizes the column before
+ * it (rows line up when their cells have an 8-point gap, the splitter's). */
 #define kui_splitter(ui, ...) kui_control_n((ui), KUI_SPLITTER, KUI_P(__VA_ARGS__), NULL, 0)
+#define kui_time_picker(ui, ...) \
+    kui_control_n((ui), KUI_SPINBOX, KUI_P(.variant = KUI_SPIN_TIME, __VA_ARGS__), NULL, 0)
 #define kui_empty(ui, title, hint, ...) kui_empty_p((ui), KUI_P(__VA_ARGS__), (title), (hint))
 #define kui_toast(ui, title, body, time, ...) \
     kui_toast_p((ui), KUI_P(__VA_ARGS__), (title), (body), (time))

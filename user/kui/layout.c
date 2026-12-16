@@ -59,6 +59,8 @@ static int64_t gaps(const struct kui_ui *ui, const struct kui_node *n, uint32_t 
 
 static uint32_t grid_columns(const struct kui_node *n)
 {
+    if (n->kind == KUI_CALENDAR)
+        return 7;                       /* a week across */
     return n->p.columns > 1 ? n->p.columns : 1;
 }
 
@@ -124,7 +126,8 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
             w += ui->nodes[c].nat_w;
         w += gaps(ui, n, n->children);
         break;
-    case KUI_GRID: {
+    case KUI_GRID:
+    case KUI_CALENDAR: {
         int64_t cell = 0;
         uint32_t columns = grid_columns(n);
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
@@ -177,7 +180,8 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_LIST:                      /* all its items, described or not */
         h = (int64_t)list_rows(n) * kui__item_h(ui, n);
         break;
-    case KUI_GRID: {
+    case KUI_GRID:
+    case KUI_CALENDAR: {
         uint32_t columns = grid_columns(n), at = 0, rows = 0;
         int64_t row = 0;
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
@@ -343,7 +347,8 @@ static void hand_down_widths(struct kui_ui *ui)
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = w;
         } else {
-            int32_t room = n->kind == KUI_GRID ? grid_cell(ui, n, inner) : inner;
+            int32_t room = n->kind == KUI_GRID || n->kind == KUI_CALENDAR ? grid_cell(ui, n, inner)
+                                                                          : inner;
             /* a menu's or a drop-down list's items span it (it is as wide as
              * its widest): the hover band is one width, and a submenu opens
              * at the menu's edge, not over it */
@@ -360,6 +365,11 @@ static void hand_down_widths(struct kui_ui *ui)
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
             if (ui->nodes[c].part != NULL && ui->nodes[c].part->fill == KUI_FILL_VALUE)
                 ui->nodes[c].r.w = along(ui, &ui->nodes[c], inner);
+        /* a control's template fills the control: its parts' sizes are
+         * the natural size, but a width the program gives wins (a 130-
+         * point date box, not the text box's 200) */
+        if (kui__is_control(n->kind) && n->first != KUI_NONE && ui->nodes[n->first].part != NULL)
+            ui->nodes[n->first].r.w = inner;
     }
 }
 
@@ -399,7 +409,8 @@ static void hand_down_heights(struct kui_ui *ui)
             n->content_h = clamp_px(total);
             break;
         }
-        case KUI_GRID: {
+        case KUI_GRID:
+        case KUI_CALENDAR: {
             /* each row as tall as its tallest; GROW fills the row */
             uint32_t columns = grid_columns(n);
             int32_t row_start = n->first;
@@ -420,6 +431,9 @@ static void hand_down_heights(struct kui_ui *ui)
                 ui->nodes[c].r.h = cross(ui, &ui->nodes[c], inner, false);
             break;
         }
+        /* a control's template fills the control (as for widths) */
+        if (kui__is_control(n->kind) && n->first != KUI_NONE && ui->nodes[n->first].part != NULL)
+            ui->nodes[n->first].r.h = inner;
     }
 }
 
@@ -512,7 +526,8 @@ static void place_children(struct kui_ui *ui, uint32_t i)
             k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
             at += (int64_t)k->r.h + gap;
             break;
-        case KUI_GRID: {
+        case KUI_GRID:
+        case KUI_CALENDAR: {
             int64_t cx = x0 + (int64_t)column * ((int64_t)cell + gap);
             k->r.x = aligned(offset(cx), cell, k->r.w, n->p.align_x);
             k->r.y = offset(at);
@@ -549,9 +564,11 @@ static void place_layer(struct kui_ui *ui, int32_t l)
         a = ui->nodes[anchor].r;
     int64_t x = 0, y = 0;
     switch (n->p.placement) {
-    case KUI_PLACE_ABOVE:
+    case KUI_PLACE_ABOVE:                   /* above; below if there is no room */
         x = a.x;
         y = (int64_t)a.y - h;
+        if (y < 0 && (int64_t)a.y + a.h + h <= H)
+            y = (int64_t)a.y + a.h;
         break;
     case KUI_PLACE_RIGHT:                   /* a submenu: beside, its first item level */
         x = (int64_t)a.x + a.w;

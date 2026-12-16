@@ -71,6 +71,15 @@
  *   crumb-edit  the room after the crumbs: no face.
  *   expander A: System Monitor's group header: the chevron at the left
  *            (right closed, down open), the label bold, look's hover pill.
+ * TK2g (DEFAULT_LOOK batch 5):
+ *   day      A (the taskbar's calendar): a 38 x 30 cell; today a solid
+ *            accent circle (28 points) with bold white text, the chosen
+ *            day a white 0x30 circle, hover 0x18; other months' days in
+ *            the third grey, weekends a step fainter; a dot under days
+ *            with events; a ring round the chosen day while the keys
+ *            move it.
+ *   swatch   B: a 20-point round swatch with a faint edge; the chosen one
+ *            ringed (2 points, with a gap), the hovered one a faint ring.
  */
 #include "kui/internal.h"
 
@@ -965,6 +974,87 @@ static const struct kui_part expander_parts[] = {
       .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .font = KUI_FONT(KUI_F_STRONG)) },
 };
 
+/* ------------------------------------------------------------------ day -- */
+
+static const struct kui_setter day_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 14),
+    KUI_SET(KUI_ST_HOT, 0, KUI_PR_BACKGROUND, KUI_V_TOKEN_ALPHA, KUI_C_TEXT | 0x18u << 16),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_BACKGROUND, KUI_V_TOKEN_ALPHA, KUI_C_TEXT | 0x30u << 16),
+    KUI_SET_TOKEN(KUI_ST_TODAY, KUI_PR_BACKGROUND, KUI_C_ACCENT),
+};
+static const struct kui_setter day_number[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT),
+    KUI_SET_TOKEN(KUI_ST_WEEKEND, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET_TOKEN(KUI_ST_OUTSIDE, KUI_PR_COLOR, KUI_C_TEXT_3),
+    KUI_SET(KUI_ST_TODAY, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter day_today[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+    KUI_SET(0, KUI_ST_TODAY, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter day_ring[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ACCENT),
+    KUI_SET_TOKEN(KUI_ST_TODAY, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+    KUI_SET(0, KUI_ST_FOCUSED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter day_dot[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ACCENT),
+    KUI_SET_TOKEN(KUI_ST_TODAY, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+    KUI_SET(0, KUI_ST_MARKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_part day_parts[] = {
+    { .kind = KUI_STACK, .depth = 0,
+      .props = PROPS(.width = KUI_FIXED(38), .height = KUI_FIXED(30), .align_x = KUI_CENTER,
+                     .pad = { .top = 1 }) },
+    { .kind = KUI_STACK, .depth = 1, .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_FIXED(28), .height = KUI_FIXED(28)), SETTERS(day_face) },
+    { .kind = KUI_TEXT, .depth = 2, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER),
+      SETTERS(day_number) },
+    { .kind = KUI_TEXT, .depth = 2, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .font = KUI_FONT(KUI_F_STRONG)),
+      SETTERS(day_today) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_HALO),
+      SETTERS(day_ring) },
+    { .kind = KUI_COLUMN, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_x = KUI_CENTER,
+                     .align_y = KUI_END, .pad = { .bottom = 3 }) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(4), .height = KUI_FIXED(4), .mark = KUI_MARK_DOT),
+      SETTERS(day_dot) },
+};
+
+/* --------------------------------------------------------------- swatch -- */
+
+static const struct kui_setter swatch_chosen[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT),
+    KUI_SET(0, KUI_ST_CHECKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter swatch_hover[] = {
+    KUI_SET(0, 0, KUI_PR_COLOR, KUI_V_TOKEN_ALPHA, KUI_C_TEXT | 0x40u << 16),
+    KUI_SET(0, KUI_ST_HOT, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter swatch_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 10),
+    KUI_SET(0, 0, KUI_PR_BORDER, KUI_V_TOKEN_ALPHA, KUI_C_TEXT | 0x30u << 16),
+};
+static const struct kui_part swatch_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .props = PROPS(.width = KUI_FIXED(28), .height = KUI_FIXED(28), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER) },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_HALO),
+      SETTERS(swatch_chosen) },
+    { .kind = KUI_MARK, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .mark = KUI_MARK_HALO),
+      SETTERS(swatch_hover) },
+    { .kind = KUI_BOX, .depth = 1, .bind = B(KUI_PR_BACKGROUND),
+      .props = PROPS(.width = KUI_FIXED(20), .height = KUI_FIXED(20)), SETTERS(swatch_face) },
+};
+
 /* ------------------------------------------------------------- the list -- */
 
 #define TEMPLATE(n, list) { .size = sizeof(struct kui_template), .name = (n), .parts = (list), \
@@ -1010,6 +1100,8 @@ static const struct kui_template builtin[] = {
     TEMPLATE("crumb", crumb_parts),                    /* 36 */
     TEMPLATE("crumb-edit", crumb_edit_parts),
     TEMPLATE("expander", expander_parts),              /* 38 */
+    TEMPLATE("day", day_parts),                        /* 39 */
+    TEMPLATE("swatch", swatch_parts),                  /* 40 */
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -1046,6 +1138,10 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
         return &builtin[variant == KUI_SPLIT_ROWS ? 35 : 34];
     case KUI_CRUMB:
         return &builtin[variant == KUI_CRUMB_EDIT ? 37 : 36];
+    case KUI_DAY:
+        return &builtin[39];
+    case KUI_SWATCH:
+        return &builtin[40];
     case KUI_MENU_ITEM:
         return &builtin[26 + (variant <= KUI_MENU_ITEM_CHOICE ? variant : 0)];
     case KUI_MENU_TITLE:

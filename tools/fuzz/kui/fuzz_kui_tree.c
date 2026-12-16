@@ -212,7 +212,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                    KUI_SCROLL, KUI_TEXT, KUI_ITEM, KUI_CELL,
                                                    KUI_LIST, KUI_LAYER };
             struct kui_props p = props(&r);
-            uint8_t pick = byte(&r) % 13;
+            uint8_t pick = byte(&r) % 14;
+            if (pick == 13) {           /* a calendar's grid, with anything in it */
+                kui_open(ui, KUI_CALENDAR, &p);
+                break;
+            }
             if (pick == 10) {           /* a group box: two levels open */
                 kui_group_open(ui, &p, (byte(&r) & 1) ? "Group" : "a much longer group title");
                 break;
@@ -234,7 +238,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                  * there, anywhere in or out of the window; opened inside
                  * anything (its parent is the window all the same) */
                 uint8_t how = byte(&r);
-                p.variant = how % 5;
+                p.variant = how % 7;            /* 6: out of range */
                 p.placement = (how >> 3) % 7;
                 p.anchor = (how & 0x80) ? byte(&r)
                          : kui_child_id(kui_child_id(0, kui_key("kui-root")),
@@ -318,7 +322,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 29) {
+            switch (byte(&r) % 34) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -374,6 +378,48 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             case 26:
                 kui_empty_p(ui, &p, "Empty", (what & 1) ? "A hint" : NULL);
+                break;
+            case 28: {                          /* a month: any, bad ones too */
+                struct kui_month m = {
+                    .size = (what & 1) ? sizeof m : 4,
+                    .year = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r)),
+                    .month = (int8_t)byte(&r) % 15,
+                    .chosen = (int32_t)((uint32_t)byte(&r) << 24 | (uint32_t)byte(&r) << 16 |
+                                        (uint32_t)byte(&r) << 8 | byte(&r)),
+                    .today = 20261216, .marked = byte(&r) * 0x01010101u,
+                };
+                if (what & 2) {                 /* mostly real months */
+                    m.year = 1 + m.year % 9999;
+                    if (m.year < 1)
+                        m.year += 9999;
+                    m.month = 1 + (int32_t)(what >> 4) % 12;
+                    if (what & 4)
+                        m.chosen = m.year * 10000 + m.month * 100 + 1 + (what >> 3) % 31;
+                }
+                kui_calendar(ui, p.key, &m, p.msg, what & 8);
+                break;
+            }
+            case 29:
+                kui_date_picker_p(ui, &p, (what & 1) ? "2026-12-16" : "garbage", what & 2);
+                break;
+            case 30: {
+                static const uint32_t colours[66] = { 0xFF2D7DD2u, 0x80FF0000u, 0 };
+                uint32_t count = what % 67;     /* 65, 66: past the limit */
+                kui_colours(ui, p.key, count == 66 ? NULL : colours, count == 66 ? 2 : count,
+                            (int32_t)(int8_t)byte(&r), p.msg, what & 128);
+                break;
+            }
+            case 31:
+                p.variant = what % 32;          /* any bits, past the limit too */
+                p.value = (int32_t)((uint32_t)byte(&r) << 24 | (uint32_t)byte(&r) << 16 |
+                                    (uint32_t)byte(&r) << 8 | byte(&r));
+                kui_control_n(ui, (what & 64) ? KUI_SWATCH : KUI_DAY, &p, "16", 2);
+                break;
+            case 32:
+                p.variant = KUI_SPIN_TIME;
+                p.value = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r));
+                p.step = byte(&r) % 61;
+                kui_control_n(ui, KUI_SPINBOX, &p, NULL, 0);
                 break;
             case 27:
                 p.placement = what % 8;

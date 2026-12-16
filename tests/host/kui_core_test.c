@@ -1732,6 +1732,263 @@ static void test_layout_scene(const struct kui_theme *dark, const struct kui_the
     kui_destroy(ui);
 }
 
+/* A control given a width narrower than its template's draws in that
+ * width (a 100-point text box, not the template's 200: before TK2g its
+ * face ran past it over its neighbours). */
+static void test_control_width(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 60);
+    kui_row(ui, KUI_KEY("row"), .pad = KUI_EDGES(10)) {
+        kui_field(ui, "abc", KUI_KEY("f"), .width = KUI_FIXED(100));
+        kui_spinbox(ui, KUI_KEY("s"), .value = 3, .width = KUI_FIXED(60));
+        kui_textarea(ui, "notes", KUI_KEY("b"), .height = KUI_FIXED(30), .width = KUI_FIXED(60));
+    }
+    CHECK(kui_end(ui) == 0, "a narrow box");
+    struct canvas c;
+    canvas_init(&c, 300, 60);
+    kui_paint(ui, &c.s, true);
+    uint32_t window = c.pixels[2 * 300 + 2];
+    /* the text box ends at 110, the spin box at 170: the faces' top row
+     * stays inside (their templates are 200 and 100 points wide) */
+    CHECK(c.pixels[10 * 300 + 120] != window,
+          "the spin box drew no face at 120: %08x", c.pixels[10 * 300 + 120]);
+    /* the 30-point text area (its template's least is 100) draws nothing
+     * under itself */
+    struct gfx_rect br = rect_of(ui, kui_child_id(kui_child_id(kui_child_id(0,
+                                 kui_key("kui-root")), kui_key("row")), kui_key("b")));
+    CHECK(br.h == 30 && c.pixels[(br.y + br.h + 2) * 300 + br.x + 30] == window,
+          "a text area drew past its height " RECT_FMT ": %08x", RECT_ARGS(br),
+          c.pixels[(br.y + br.h + 2) * 300 + br.x + 30]);
+    CHECK(c.pixels[10 * 300 + 250] == window && c.pixels[30 * 300 + 260] == window,
+          "a box drew past its width: %08x %08x", c.pixels[10 * 300 + 250],
+          c.pixels[30 * 300 + 260]);
+    free(c.pixels);
+    kui_destroy(ui);
+}
+
+static void test_dates(void)
+{
+    char out[11];
+    CHECK(kui_date_add_days(20261231, 1) == 20270101 && kui_date_add_days(20240228, 1) == 20240229 &&
+          kui_date_add_days(20230228, 1) == 20230301 && kui_date_add_days(20000301, -1) == 20000229 &&
+          kui_date_add_days(19000301, -1) == 19000228 && kui_date_add_days(19700101, -1) == 19691231,
+          "adding days");
+    CHECK(kui_date_add_days(99991231, 1) == 0 && kui_date_add_days(10101, -1) == 0 &&
+          kui_date_add_days(20260231, 1) == 0 && kui_date_add_days(10101, 3652058) == 99991231,
+          "the ends of the range");
+    CHECK(kui_date_add_months(20260131, 1) == 20260228 && kui_date_add_months(20240229, 12) == 20250228 &&
+          kui_date_add_months(20260315, -3) == 20251215 && kui_date_add_months(99991201, 1) == 0 &&
+          kui_date_add_months(10115, -1) == 0, "adding months");
+    int32_t d = 7;
+    CHECK(kui_date_parse("2026-12-16", 10, &d) && d == 20261216 && !kui_date_parse("2026-02-30", 10, &d) &&
+          !kui_date_parse("2026-1-16", 9, &d) && !kui_date_parse("2026/12/16", 10, &d) &&
+          !kui_date_parse("0000-01-01", 10, &d) && !kui_date_parse(NULL, 10, &d) && d == 20261216,
+          "parsing dates");
+    kui_date_format(10101, out);
+    CHECK(strcmp(out, "0001-01-01") == 0, "formatting: %s", out);
+    kui_date_format(20261301, out);
+    CHECK(out[0] == '\0', "formatting a bad date");
+}
+
+static void test_choose_scene(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    for (size_t g = 0; g < SAMPLE_CHOOSE_GOLDENS; g++) {
+        const struct sample_choose_golden *gold = &sample_choose_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_choose_scene(ui, gold->light ? light : dark, gold->scale, gold->state, &w,
+                                  &h) == 0, "the choosing scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    struct sample_choose st = sample_choose_state(0);
+    struct canvas inc;
+    canvas_init(&inc, 640, 400);
+#define FRAME() do { kui_begin(ui, 640, 400); sample_choose_view(ui, &st); \
+                     CHECK(kui_end(ui) == 0, "choose frame"); } while (0)
+    FRAME();
+    check_incremental(ui, &inc, "choose");
+    struct kui_msg m;
+    kui_id choose = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("choose"));
+    kui_id cal = kui_child_id(choose, kui_key("calendar"));
+    kui_id days = kui_child_id(cal, kui_key("kui-days"));
+    kui_id values = kui_child_id(choose, kui_key("values"));
+#define DAY(d) kui_child_id(days, kui_key_n("kui-day", (d)))
+
+    /* the grid: six weeks from Monday 30 November, 38 x 30 cells */
+    struct gfx_rect first = rect_of(ui, DAY(20261130)), next = rect_of(ui, DAY(20261201));
+    struct gfx_rect last = rect_of(ui, DAY(20270110)), dr = rect_of(ui, days);
+    CHECK(first.x == dr.x && first.y == dr.y && first.w == 38 && first.h == 30 &&
+          next.x == first.x + 38 && last.x == first.x + 6 * 38 && last.y == first.y + 5 * 30 &&
+          rect_of(ui, DAY(20270111)).w == -1, "the grid " RECT_FMT " " RECT_FMT " " RECT_FMT,
+          RECT_ARGS(first), RECT_ARGS(next), RECT_ARGS(last));
+
+    /* a click chooses and gives the calendar the keys; the keys move */
+    click(ui, rect_of(ui, DAY(20261222)));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_DAY && m.value == 20261222 && kui_focused(ui) == days,
+          "a click on a day");
+    struct { uint32_t key; int32_t want; } moves[] = {
+        { KUI_KEY_RIGHT, 20261219 }, { KUI_KEY_LEFT, 20261217 }, { KUI_KEY_UP, 20261211 },
+        { KUI_KEY_DOWN, 20261225 }, { KUI_KEY_PAGE_DOWN, 20270118 }, { KUI_KEY_PAGE_UP, 20261118 },
+        { KUI_KEY_HOME, 20261201 }, { KUI_KEY_END, 20261231 },
+    };
+    for (size_t k = 0; k < sizeof moves / sizeof moves[0]; k++)
+        CHECK((key(ui, moves[k].key, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+              m.msg == SAMPLE_DAY && m.value == moves[k].want, "key %u: %d, not %d",
+              (unsigned)moves[k].key, (int)m.value, (int)moves[k].want);
+    /* the month buttons */
+    click(ui, rect_of(ui, kui_child_id(kui_child_id(cal, kui_key("kui-head")), kui_key("kui-next"))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_MONTH && m.value == 1, "next month");
+    /* an agent chooses a date; a bad one is refused */
+    CHECK(kui_act_value(ui, days, 20270203, KUI_SOURCE_AGENT, 5) == 0 && kui_message(ui, &m) &&
+          m.value == 20270203 && m.agent == 5, "an agent's date");
+    CHECK(kui_act_value(ui, days, 20270230, KUI_SOURCE_AGENT, 5) == -ERANGE, "a bad date");
+    /* the program moves on: the ring follows the chosen day */
+    st.chosen = 20261231;
+    FRAME();
+    check_incremental(ui, &inc, "another day chosen");
+
+    /* the time picker: shown as 14:30; the arrows step 15 minutes; typed */
+    kui_id when = kui_child_id(values, kui_key("when"));
+    kui_id time = kui_child_id(when, kui_key("time"));
+    kui_act(ui, time, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_UP, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.element == time &&
+          m.value == 885, "Up on the time");
+    st.time = 885;
+    FRAME();
+    struct { const char *typed; int32_t want; } times[] = {
+        { "9", 540 }, { "0930", 570 }, { "7:05", 425 }, { "23:59", 1439 }, { "0:00", 0 },
+    };
+    for (size_t k = 0; k < sizeof times / sizeof times[0]; k++) {
+        key(ui, 'a', KUI_MOD_CTRL);
+        type(ui, times[k].typed);
+        CHECK((key(ui, KUI_KEY_ENTER, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+              m.element == time && m.value == times[k].want, "typed %s: %d", times[k].typed,
+              (int)m.value);
+        st.time = times[k].want;
+        FRAME();
+    }
+    const char *bad[] = { "24:00", "12:60", "1:5", "12345", ":30", "1:2:3" };
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        key(ui, 'a', KUI_MOD_CTRL);
+        type(ui, bad[k]);
+        key(ui, KUI_KEY_ENTER, 0);
+        CHECK(!kui_message(ui, &m), "%s was taken as a time (%d)", bad[k], (int)m.value);
+        key(ui, KUI_KEY_ESCAPE, 0);
+    }
+
+    /* swatches: a click, arrows, the link */
+    kui_id colours = kui_child_id(values, kui_key("colours"));
+    click(ui, rect_of(ui, kui_child_id(colours, kui_key_n("kui-swatch", 4))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_COLOUR && m.value == 4, "a swatch");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 5,
+          "Right on a swatch");
+    click(ui, rect_of(ui, kui_child_id(colours, kui_key("kui-more"))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_MORE, "More colours");
+    st.colour = 5;
+    FRAME();
+    check_incremental(ui, &inc, "another colour");
+
+    /* words: Ctrl+arrows and Ctrl+Backspace */
+    kui_id words = kui_child_id(values, kui_key("words"));
+    kui_act(ui, words, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_END, 0);
+    key(ui, KUI_KEY_LEFT, KUI_MOD_CTRL);                /* before "fox" */
+    CHECK((key(ui, KUI_KEY_BACKSPACE, KUI_MOD_CTRL) & KUI_MESSAGE) &&
+          text_msg(ui, words, "the quick fox", KUI_EDIT_CHANGED), "Ctrl+Backspace");
+    key(ui, KUI_KEY_HOME, 0);
+    key(ui, KUI_KEY_RIGHT, KUI_MOD_CTRL);               /* before "quick" */
+    CHECK((key(ui, KUI_KEY_DELETE, KUI_MOD_CTRL) & KUI_MESSAGE) &&
+          text_msg(ui, words, "the fox", KUI_EDIT_CHANGED), "Ctrl+Delete");
+    key(ui, KUI_KEY_END, 0);
+    key(ui, KUI_KEY_LEFT, KUI_MOD_CTRL | KUI_MOD_SHIFT); /* "fox" chosen */
+    CHECK((type(ui, "cat") & KUI_MESSAGE) && text_msg(ui, words, "the cat", KUI_EDIT_CHANGED),
+          "Ctrl+Shift+Left chose a word");
+    strcpy(st.words, "the cat");
+    FRAME();
+
+    /* the column splitter: sizes the header before it */
+    kui_id table = kui_child_id(values, kui_key("table"));
+    struct gfx_rect sr = rect_of(ui, kui_child_id(table, kui_key("h-split")));
+    struct gfx_rect hr = rect_of(ui, kui_child_id(table, kui_key("h-name")));
+    CHECK(sr.x == hr.x + hr.w && sr.h == hr.h, "the header's splitter " RECT_FMT " " RECT_FMT,
+          RECT_ARGS(sr), RECT_ARGS(hr));
+    pointer(ui, KUI_EV_POINTER_MOVE, sr.x + 4, sr.y + 10);
+    pointer(ui, KUI_EV_POINTER_DOWN, sr.x + 4, sr.y + 10);
+    pointer(ui, KUI_EV_POINTER_MOVE, sr.x + 24, sr.y + 12);
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_COLUMN && m.value == 180, "a column wider: %d",
+          (int)m.value);
+    pointer(ui, KUI_EV_POINTER_UP, sr.x + 24, sr.y + 12);
+    CHECK(!kui_message(ui, &m), "letting go of the column");
+    st.column = 180;
+    FRAME();
+    check_incremental(ui, &inc, "a wider column");
+
+    /* the date picker: its button, then its pop-up above it with the keys */
+    kui_id date = kui_child_id(when, kui_key("date"));
+    click(ui, rect_of(ui, kui_child_id(date, kui_key("kui-open"))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_DATE_OPEN, "the date's button");
+    st.picking = true;
+    FRAME();
+    check_incremental(ui, &inc, "the date's calendar");
+    kui_id flyout = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("date-flyout"));
+    kui_id pick = kui_child_id(kui_child_id(flyout, kui_key("pick")), kui_key("kui-days"));
+    struct gfx_rect fr = rect_of(ui, flyout), pr = rect_of(ui, date);
+    CHECK(fr.y + fr.h <= pr.y || fr.y >= pr.y + pr.h, "the pop-up " RECT_FMT " by " RECT_FMT,
+          RECT_ARGS(fr), RECT_ARGS(pr));
+    CHECK(kui_focused(ui) == pick, "the pop-up's calendar has the keys");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_DATE_PICK && m.value == 20270101, "a key in the pop-up");
+    CHECK((key(ui, KUI_KEY_ESCAPE, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_CLOSE && m.element == flyout, "Esc on the pop-up");
+
+    /* the meaning tree */
+    static char text[1 << 16];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "calendar id=") && strstr(text, "value=\"2026-12-31\"") &&
+          strstr(text, "name=\"2026-12-16\" state=today") &&
+          strstr(text, "name=\"2026-12-04\" state=events") && strstr(text, "popup id=") &&
+          strstr(text, "swatch id=") && strstr(text, "name=\"#14B8A6\" state=selected"),
+          "meaning:\n%s", text);
+    st.picking = false;
+    FRAME();
+    check_incremental(ui, &inc, "the pop-up closed");
+#undef DAY
+#undef FRAME
+    free(inc.pixels);
+    kui_destroy(ui);
+
+    /* a bad month draws nothing and says so; a calendar at year 1 starts
+     * on the 1st (there is no day before it) */
+    ui = new_ui();
+    struct kui_month wrong = { .size = sizeof wrong, .year = 2026, .month = 13 };
+    kui_begin(ui, 300, 300);
+    kui_calendar(ui, kui_key("c"), &wrong, 1, 2);
+    CHECK(kui_end(ui) == -EINVAL && kui_element_count(ui) == 1, "a bad month");
+    struct kui_month one = { .size = sizeof one, .year = 1, .month = 1, .chosen = 10101 };
+    kui_begin(ui, 300, 300);
+    kui_calendar(ui, kui_key("c"), &one, 1, 2);
+    CHECK(kui_end(ui) == 0, "year 1");
+    kui_id d1 = kui_child_id(kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                                       kui_key("c")), kui_key("kui-days")),
+                             kui_key_n("kui-day", 10101));
+    CHECK(kui_act(ui, kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("c")),
+                                   kui_key("kui-days")), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0 &&
+          !(key(ui, KUI_KEY_LEFT, 0) & KUI_MESSAGE) && rect_of(ui, d1).w == 38,
+          "before year 1");
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
@@ -1859,6 +2116,9 @@ int main(int argc, char **argv)
     test_lists(&dark, &light);
     test_shell(&dark, &light);
     test_layout_scene(&dark, &light);
+    test_dates();
+    test_control_width();
+    test_choose_scene(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

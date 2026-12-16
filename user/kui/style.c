@@ -50,6 +50,9 @@ static uint8_t kind_traits(uint8_t kind)
     case KUI_SWITCH:
     case KUI_RADIO:
     case KUI_SEGMENT:
+    case KUI_SWATCH:
+        return CONTROL | INPUT | CHECKABLE;
+    case KUI_DAY:                       /* chosen by its calendar's keys: no Tab stop */
         return CONTROL | INPUT | CHECKABLE;
     case KUI_FIELD:
     case KUI_PASSWORD:
@@ -122,6 +125,20 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
         state |= KUI_ST_AWAY;
     if (ui->over != 0 && ui->nodes[i].id == ui->over)
         state |= KUI_ST_OVER;           /* this very part */
+    if (n->kind == KUI_DAY) {
+        if (n->p.variant & KUI_DAY_TODAY)
+            state |= KUI_ST_TODAY;
+        if (n->p.variant & KUI_DAY_OUTSIDE)
+            state |= KUI_ST_OUTSIDE;
+        if (n->p.variant & KUI_DAY_MARKED)
+            state |= KUI_ST_MARKED;
+        if (n->p.variant & KUI_DAY_WEEKEND)
+            state |= KUI_ST_WEEKEND;
+        /* the keys are its calendar's: the chosen day shows where they are */
+        if (n->p.checked && n->parent != KUI_NONE && ui->nodes[n->parent].id == ui->focus &&
+            ui->focus_visible)
+            state |= KUI_ST_FOCUSED;
+    }
     if (n->kind == KUI_PROGRESS) {
         if (n->p.warn_at != 0 && n->p.value >= n->p.warn_at)
             state |= KUI_ST_WARNING;
@@ -135,7 +152,8 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
 
 #define STATE_BITS (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED | KUI_ST_DISABLED | \
                     KUI_ST_CHECKED | KUI_ST_WARNING | KUI_ST_DANGER | KUI_ST_OVER | \
-                    KUI_ST_EMPTY | KUI_ST_AWAY)
+                    KUI_ST_EMPTY | KUI_ST_AWAY | KUI_ST_TODAY | KUI_ST_OUTSIDE | \
+                    KUI_ST_MARKED | KUI_ST_WEEKEND)
 
 static bool is_color(uint8_t prop)
 {
