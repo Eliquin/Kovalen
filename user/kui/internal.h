@@ -29,6 +29,7 @@
 #include "kui/kui.h"
 
 #define KUI_NONE        (-1)
+#define KUI_MAX_LAYERS  16              /* pop-ups at once                     */
 #define KUI_PX_LIMIT    (1 << 20)       /* no size or offset beyond this      */
 
 struct kui_node {
@@ -53,6 +54,9 @@ struct kui_node {
     uint8_t  class_count;
     uint32_t placeholder, placeholder_len;  /* a text control's, in the frame's text */
     uint32_t list_first;                /* KUI_LIST: the first item described  */
+    int32_t  in_layer;                  /* the layer it is in, or KUI_NONE     */
+    uint32_t subtree_end;               /* KUI_LAYER: one past its last node   */
+    uint32_t detail, detail_len;        /* a menu item's shortcut, in the frame's text */
     uint32_t list_cols;                 /* KUI_LIST: items across (tiles)     */
     /* layout */
     int32_t  nat_w, nat_h;              /* what the content asks for          */
@@ -146,6 +150,10 @@ struct kui_ui {
     kui_id   slid;                      /* the slider that last sent a value  */
     kui_id   over;                      /* the action part under the pointer  */
     bool     rebuild;                   /* a list scrolled since kui_event began */
+    int32_t  layers[KUI_MAX_LAYERS];    /* this frame's layers, in order       */
+    uint32_t layer_count;
+    kui_id   return_focus;              /* where the keyboard goes back to when
+                                           the pop-up that took it goes       */
     kui_id   reveal;                    /* the password whose eye is held     */
     struct kui_clipboard clipboard;     /* the platform's; zeroed: none       */
     int64_t  slid_value;                /* ... and the value                  */
@@ -179,6 +187,9 @@ static inline bool kui__as_row(uint8_t kind)
 /* A list's item size in pixels (core.c and layout.c must agree). */
 int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list);
 int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list);
+
+/* core.c: layers */
+bool kui__layer_takes_input(const struct kui_node *layer);
 
 /* style.c */
 bool kui__is_control(uint8_t kind);      /* drawn by a template            */

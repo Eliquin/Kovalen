@@ -210,9 +210,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 0: {
             static const enum kui_kind kinds[] = { KUI_ROW, KUI_COLUMN, KUI_STACK, KUI_GRID,
                                                    KUI_SCROLL, KUI_TEXT, KUI_ITEM, KUI_CELL,
-                                                   KUI_LIST };
+                                                   KUI_LIST, KUI_LAYER };
             struct kui_props p = props(&r);
-            enum kui_kind kind = kinds[byte(&r) % 9];
+            enum kui_kind kind = kinds[byte(&r) % 10];
+            if (kind == KUI_LAYER) {
+                /* a pop-up: any style and placement (one of each out of
+                 * range), anchored to an element that may or may not be
+                 * there, anywhere in or out of the window; opened inside
+                 * anything (its parent is the window all the same) */
+                uint8_t how = byte(&r);
+                p.variant = how % 5;
+                p.placement = (how >> 3) % 7;
+                p.anchor = (how & 0x80) ? byte(&r)
+                         : kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                        kui_key_n("k", byte(&r) & 7));
+                p.at_x = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r)) * 65535;   /* to near ±2^31 */
+                p.at_y = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r)) * 65535;   /* to near ±2^31 */
+                if (p.variant == KUI_LAYER_DIALOG && (how & 4))
+                    kui_dialog_open(ui, &p, "Title");
+                else
+                    kui_layer_open(ui, &p);
+                break;                      /* closed by a later op (or not) */
+            }
             if (kind == KUI_LIST) {
                 /* a list: any count (to billions), any item size; then some
                  * of the items it asks for, and some it doesn't */
@@ -284,7 +303,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 19) {
+            switch (byte(&r) % 24) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -304,6 +323,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             case 16: kui_control_n(ui, KUI_SPINBOX, &p, NULL, 0); break;
             case 17: kui_control_n(ui, (what & 1) ? KUI_HEADER : KUI_DISCLOSURE, &p, "Name", 4);
                      break;
+            case 18:
+                p.detail = (what & 1) ? "Ctrl+Q" : NULL;
+                p.variant = what % 4;           /* 3: out of range */
+                kui_control_n(ui, KUI_MENU_ITEM, &p, "Item", 4);
+                break;
+            case 19: kui_control_n(ui, KUI_MENU_TITLE, &p, "File", 4); break;
+            case 20: kui_control_n(ui, KUI_DROPDOWN, &p, "Medium", 6); break;
+            case 21:
+                p.variant = what % 3;           /* 2: out of range */
+                kui_control_n(ui, KUI_TAB, &p, "Tab", 3);
+                break;
+            case 22: kui_control_n(ui, KUI_NAV, &p, "Home", 4); break;
             default:
                 kui_infobar(ui, p.key, (enum kui_color_token)(what % 80), "Note", p.msg);
                 break;

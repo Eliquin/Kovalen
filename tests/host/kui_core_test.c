@@ -1306,6 +1306,245 @@ static void test_lists(const struct kui_theme *dark, const struct kui_theme *lig
     kui_destroy(ui);
 }
 
+static kui_id shell_id(const char *const *path, int n)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    for (int i = 0; i < n; i++)
+        id = kui_child_id(id, kui_key(path[i]));
+    return id;
+}
+#define SHELL_ID(...) shell_id((const char *const[]){ __VA_ARGS__ }, \
+                               sizeof (const char *const[]){ __VA_ARGS__ } / sizeof(char *))
+
+static void test_shell(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    for (size_t g = 0; g < SAMPLE_SHELL_GOLDENS; g++) {
+        const struct sample_shell_golden *gold = &sample_shell_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_shell_scene(ui, gold->light ? light : dark, gold->scale, gold->state, &w,
+                                 &h) == 0, "the shell scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    struct sample_shell st = sample_shell_state(0);
+    st.menu = 0;
+    st.recent = false;
+    struct canvas inc;
+    canvas_init(&inc, 640, 400);
+#define FRAME() do { kui_begin(ui, 640, 400); sample_shell_view(ui, &st); \
+                     CHECK(kui_end(ui) == 0, "shell frame"); } while (0)
+    FRAME();
+    check_incremental(ui, &inc, "shell");
+    struct kui_msg m;
+    kui_id file = SHELL_ID("shell", "menubar", "file");
+    kui_id menu = SHELL_ID("file-menu");
+
+    /* the menu opens under its title and takes the keyboard */
+    CHECK(kui_act(ui, file, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus File");
+    CHECK((key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_MENU && m.value == 1, "Down on a title opens it");
+    st.menu = 1;
+    FRAME();
+    check_incremental(ui, &inc, "the menu open");
+    struct gfx_rect fr = rect_of(ui, file), mr = rect_of(ui, menu);
+    CHECK(mr.x == fr.x && mr.y == fr.y + fr.h, "the menu " RECT_FMT " under File " RECT_FMT,
+          RECT_ARGS(mr), RECT_ARGS(fr));
+    CHECK(kui_focused(ui) == kui_child_id(menu, kui_key("m-new")), "the menu took the keys "
+          "(its first item, not its ticked one)");
+    {
+        /* a pop-up's items go down (not all on one spot) and span it */
+        struct gfx_rect a = rect_of(ui, kui_child_id(menu, kui_key("m-new")));
+        struct gfx_rect b = rect_of(ui, kui_child_id(menu, kui_key("m-open")));
+        struct gfx_rect c = rect_of(ui, kui_child_id(menu, kui_key("m-hidden")));
+        CHECK(b.y >= a.y + a.h && c.y >= b.y + b.h, "menu items " RECT_FMT " " RECT_FMT
+              " " RECT_FMT " don't go down", RECT_ARGS(a), RECT_ARGS(b), RECT_ARGS(c));
+        CHECK(a.w == b.w && b.w == c.w && a.x == mr.x && a.w == mr.w,
+              "menu items " RECT_FMT " don't span the menu " RECT_FMT, RECT_ARGS(a),
+              RECT_ARGS(mr));
+    }
+    /* arrows move along the items (past the separator), Enter runs one */
+    key(ui, KUI_KEY_DOWN, 0);
+    key(ui, KUI_KEY_DOWN, 0);
+    CHECK(kui_focused(ui) == kui_child_id(menu, kui_key("m-hidden")), "Down, Down");
+    CHECK((key(ui, KUI_KEY_ENTER, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_COMMAND && m.value == 3, "Enter on an item");
+    /* Right opens a submenu; Left asks to close it */
+    key(ui, KUI_KEY_DOWN, 0);
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_RECENT, "Right on Recent");
+    st.recent = true;
+    FRAME();
+    check_incremental(ui, &inc, "the submenu");
+    kui_id recent = SHELL_ID("recent-menu");
+    struct gfx_rect rr = rect_of(ui, recent), ir = rect_of(ui, kui_child_id(menu, kui_key("m-recent")));
+    CHECK(rr.x == ir.x + ir.w, "the submenu " RECT_FMT " beside its item " RECT_FMT,
+          RECT_ARGS(rr), RECT_ARGS(ir));
+    CHECK(kui_focused(ui) == kui_child_id(recent, kui_key("r-1")), "the submenu took the keys");
+    CHECK((key(ui, KUI_KEY_LEFT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_RECENT && m.what == KUI_WHAT_CLOSE && m.element == recent,
+          "Left closes the submenu");
+    st.recent = false;
+    FRAME();
+    {
+        static char text[8192];
+        kui_meaning(ui, text, sizeof text);
+        const char *item = strstr(text, "state=focused");
+        CHECK(item != NULL && strstr(text, "menuitem id=") != NULL &&
+              strstr(item - 120 > text ? item - 120 : text, "menuitem") != NULL,
+              "the keys didn't go back into the menu");
+    }
+    /* a click on a disabled item: nothing; a click outside: close, and the
+     * click goes no further */
+    click(ui, rect_of(ui, kui_child_id(menu, kui_key("m-print"))));
+    CHECK(!kui_message(ui, &m), "a disabled item ran");
+    struct gfx_rect nav = rect_of(ui, SHELL_ID("shell", "main", "sidebar"));
+    click(ui, gfx_rect_make(nav.x + 20, nav.y + nav.h - 20, 1, 1));
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_CLOSE && m.element == menu,
+          "a click outside the menu");
+    CHECK(!kui_message(ui, &m), "the click outside reached the page");
+    st.menu = 0;
+    FRAME();
+    check_incremental(ui, &inc, "the menu closed");
+    CHECK(kui_focused(ui) == file, "the keys didn't go back to File");
+
+    /* Esc closes the drop-down's list; the list chooses */
+    kui_id size = SHELL_ID("shell", "toolbar", "size");
+    click(ui, rect_of(ui, size));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SIZE && m.value == 1, "the drop-down");
+    st.sizes = true;
+    FRAME();
+    kui_id list = SHELL_ID("size-list");
+    CHECK(kui_focused(ui) == kui_child_id(list, kui_key_n("choice", 1)), "the chosen row has "
+          "the keys");
+    struct gfx_rect lr = rect_of(ui, list), sr = rect_of(ui, size);
+    CHECK(lr.y == sr.y || lr.y + lr.h == 400, "the list over its field");
+    CHECK((key(ui, KUI_KEY_ESCAPE, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_CLOSE && m.element == list, "Esc on the list");
+    click(ui, rect_of(ui, kui_child_id(list, kui_key_n("choice", 2))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SIZE_PICK && m.value == 2, "a choice");
+    st.sizes = false;
+    st.size = 2;
+    FRAME();
+    check_incremental(ui, &inc, "a size chosen");
+
+    /* tabs and the sidebar: arrows choose */
+    kui_id tab0 = SHELL_ID("shell", "main", "content", "tabs", "tab-0");
+    kui_act(ui, tab0, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_TAB && m.value == 1, "Right on a tab");
+    kui_id nav0 = kui_child_id(SHELL_ID("shell", "main", "sidebar"), kui_key_n("nav", 0));
+    kui_act(ui, nav0, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_NAV && m.value == 1, "Down in the sidebar");
+    st.tab = 1;
+    st.nav = 1;
+    FRAME();
+    check_incremental(ui, &inc, "tabs and sidebar");
+
+    /* a dialog: the page behind takes nothing, Tab stays in it, Esc asks
+     * to close it, and the keys come back after */
+    kui_act(ui, file, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    st.dialog = true;
+    FRAME();
+    check_incremental(ui, &inc, "the dialog");
+    kui_id dialog = SHELL_ID("save");
+    kui_id cancel = kui_child_id(kui_child_id(dialog, kui_key("buttons")), kui_key("cancel"));
+    CHECK(kui_focused(ui) == cancel, "the dialog took the keys");
+    click(ui, rect_of(ui, nav0));
+    CHECK(!kui_message(ui, &m), "the page behind a dialog took a click");
+    for (int i = 0; i < 5; i++)
+        key(ui, KUI_KEY_TAB, 0);
+    int32_t f = -1;
+    {
+        kui_id ids[3] = { cancel, kui_child_id(kui_child_id(dialog, kui_key("buttons")),
+                                              kui_key("discard")),
+                          kui_child_id(kui_child_id(dialog, kui_key("buttons")),
+                                       kui_key("save-now")) };
+        for (int i = 0; i < 3; i++)
+            if (kui_focused(ui) == ids[i])
+                f = i;
+    }
+    CHECK(f >= 0, "Tab left the dialog");
+    CHECK((key(ui, KUI_KEY_ESCAPE, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_CLOSE && m.element == dialog, "Esc on the dialog");
+    st.dialog = false;
+    FRAME();
+    check_incremental(ui, &inc, "the dialog gone");
+    CHECK(kui_focused(ui) == file, "the keys didn't come back from the dialog");
+
+    /* the meaning tree: pop-ups under the window, with their roles */
+    st.menu = 1;
+    st.dialog = true;
+    FRAME();
+    static char text[32768];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "\n  menu id=") && strstr(text, "\n  dialog id=") &&
+          strstr(text, "menuitem id=") && strstr(text, "name=\"Show hidden files\" state=checked") &&
+          strstr(text, "menutitle id=") && strstr(text, "dropdown id=") &&
+          strstr(text, "tab id=") && strstr(text, "navitem id=") &&
+          strstr(text, "name=\"Save changes?\""), "meaning:\n%s", text);
+    check_incremental(ui, &inc, "menu and dialog at once");
+
+#undef FRAME
+    free(inc.pixels);
+    kui_destroy(ui);
+
+    /* a grid cell with no height (found by the fuzzer): its lines are
+     * inside it, so it draws nothing - none left behind when it goes. The
+     * fuzzer's shape: a row 2 pixels tall, padded, so the cell sits below
+     * it with no height (with something spilling out of it, so it is
+     * painted), and the row's own damage doesn't reach it. */
+    {
+        kui_ui *cu = new_ui();
+        struct canvas cc;
+        canvas_init(&cc, 120, 60);
+        for (int shown = 1; shown >= 0; shown--) {
+            kui_begin(cu, 120, 60);
+            kui_row(cu, KUI_KEY("row"), .pad = KUI_EDGES(15), .width = KUI_GROW,
+                    .height = KUI_FIXED(2))
+                if (shown)
+                    kui_cell(cu, KUI_KEY("c"), .width = KUI_FIXED(60))
+                        kui_box(cu, .width = KUI_FIXED(20), .height = KUI_FIXED(20),
+                                .background = KUI_TOKEN(KUI_C_ACCENT));
+            CHECK(kui_end(cu) == 0, "a cell frame");
+            check_incremental(cu, &cc, shown ? "a cell with no height" : "the cell gone");
+        }
+        free(cc.pixels);
+        kui_destroy(cu);
+    }
+
+    /* the scale changed between frames (found by the fuzzer): the pop-up
+     * is drawn at once at the new size - its shadow reaching further - so
+     * when it closes, all of that is redrawn, not only its old area. A
+     * window with nothing else in it, so nothing else hides the leftover. */
+    ui = new_ui();
+    canvas_init(&inc, 200, 120);
+    for (int open = 1; open >= 0; open--) {
+        kui_begin(ui, 200, 120);
+        if (open)
+            kui_menu(ui, KUI_KEY("m")) kui_menu_item(ui, "Item", KUI_KEY("i"));
+        CHECK(kui_end(ui) == 0, "a menu frame");
+        check_incremental(ui, &inc, open ? "a lone menu" : "the menu closed after a scale "
+                                                           "change");
+        if (open) {
+            kui_set_scale(ui, 200);
+            check_incremental(ui, &inc, "the menu at 200%");
+        }
+    }
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
@@ -1431,6 +1670,7 @@ int main(int argc, char **argv)
     test_widgets(&dark, &light);
     test_text(&dark, &light);
     test_lists(&dark, &light);
+    test_shell(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

@@ -92,8 +92,8 @@ void kui_destroy(kui_ui *ui);
 /* The theme to draw with (copied; everything is redrawn). */
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme);
 const struct kui_theme *kui_get_theme(const kui_ui *ui);
-/* Pixels per 100 points: 100 to 400 (others are clamped). Relayout and
- * redraw everything at the next kui_end. */
+/* Pixels per 100 points: 100 to 400 (others are clamped). The last frame
+ * is laid out again at once and redrawn whole at the next kui_paint. */
 void kui_set_scale(kui_ui *ui, uint32_t percent);
 uint32_t kui_scale(const kui_ui *ui);
 /* Points to pixels at the current scale. */
@@ -155,6 +155,19 @@ enum kui_kind {
                            between cells; .checked the current one          */
     KUI_DISCLOSURE,     /* a tree's fold chevron: .checked open; pressing
                            sends .msg with value !checked                   */
+    /* TK2e: pop-ups and bars */
+    KUI_LAYER,          /* a pop-up above everything (kui_layer): a column,
+                           placed by .anchor and .placement; .variant
+                           KUI_LAYER_...; dismissed: .msg, KUI_WHAT_CLOSE    */
+    KUI_MENU_ITEM,      /* a menu's row: label, .detail (a shortcut), .checked
+                           (a check mark); .variant KUI_MENU_ITEM_SUBMENU
+                           (a chevron) or _CHOICE (a drop-down's row)       */
+    KUI_MENU_TITLE,     /* a menu bar's title: .checked while its menu is open */
+    KUI_DROPDOWN,       /* the closed drop-down: the label is the value;
+                           pressing sends .msg (the program opens its list)  */
+    KUI_TAB,            /* .checked chosen; .variant KUI_TAB_PAGE: joins its
+                           page (kui_tab_page); arrows choose               */
+    KUI_NAV,            /* a sidebar's item: .checked "you are here"         */
     KUI_KIND_COUNT
 };
 
@@ -196,6 +209,33 @@ enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
 /* A control's built-in variant (.variant): which built-in template it
  * gets. Buttons: */
+enum kui_layer_style {                  /* KUI_LAYER's .variant                */
+    KUI_LAYER_MENU = 0,                 /* a flyout of menu items (also a
+                                           right-click menu)                  */
+    KUI_LAYER_LIST,                     /* a drop-down's open list            */
+    KUI_LAYER_TOOLTIP,                  /* takes no input; never dismissed     */
+    KUI_LAYER_DIALOG,                   /* modal: the page behind is dimmed and
+                                           takes no input                     */
+};
+enum kui_placement {
+    KUI_PLACE_BELOW = 0,                /* under .anchor, its left edges lined up */
+    KUI_PLACE_ABOVE,
+    KUI_PLACE_RIGHT,                    /* beside it (a submenu)              */
+    KUI_PLACE_OVER,                     /* over it (a drop-down's list)       */
+    KUI_PLACE_AT,                       /* at .at_x, .at_y (a right-click menu,
+                                           a tooltip at the pointer)          */
+    KUI_PLACE_CENTER,                   /* in the window's middle (dialogs)   */
+};
+enum kui_menu_item_style {              /* KUI_MENU_ITEM's .variant            */
+    KUI_MENU_ITEM_PLAIN = 0,
+    KUI_MENU_ITEM_SUBMENU,              /* a chevron; Right opens it (a press) */
+    KUI_MENU_ITEM_CHOICE,               /* a drop-down list's row: an accent
+                                           bar marks the chosen one           */
+};
+enum kui_tab_style {                    /* KUI_TAB's .variant                  */
+    KUI_TAB_PLAIN = 0,                  /* switches a view (DEFAULT_LOOK A)   */
+    KUI_TAB_PAGE,                       /* joins the page below (B)           */
+};
 enum kui_list_style {                   /* KUI_LIST's .variant                 */
     KUI_LIST_ROWS = 0,                  /* rows (a list, a table, a tree)     */
     KUI_LIST_GRID,                      /* rows of cells with lines between   */
@@ -364,6 +404,11 @@ struct kui_props {
                                            token (tiles: 100)                 */
     uint16_t          item_width;       /* KUI_LIST tiles: points (0: 104)    */
     uint8_t           level;            /* KUI_ITEM in a tree: 18-point indents */
+    /* TK2e */
+    uint8_t           placement;        /* KUI_LAYER: enum kui_placement      */
+    kui_id            anchor;           /* KUI_LAYER: placed by this element  */
+    int32_t           at_x, at_y;       /* KUI_PLACE_AT: pixels in the window */
+    const char       *detail;           /* a menu item's shortcut (copied)    */
 };
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
 
@@ -374,6 +419,7 @@ enum kui_text_source {
     KUI_SRC_NONE = 0,                   /* its own .text (none: empty)        */
     KUI_SRC_LABEL,                      /* the control's label                */
     KUI_SRC_TEXT,                       /* the part's own .text               */
+    KUI_SRC_DETAIL,                     /* the control's .detail (a shortcut) */
 };
 /* What a mark or image part shows (.show). */
 #define KUI_SHOW_MARK   (1u << 0)       /* a MARK part: the control's .mark   */
@@ -544,6 +590,55 @@ struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p);
 #define kui_header(ui, label, ...) \
     kui_control_n((ui), KUI_HEADER, KUI_P(__VA_ARGS__), (label), kui__len(label))
 #define kui_disclosure(ui, ...) kui_control_n((ui), KUI_DISCLOSURE, KUI_P(__VA_ARGS__), NULL, 0)
+
+/* Layers: pop-ups above everything else, wherever they are described (a
+ * layer's parent is always the window). Kept within the window: one that
+ * would leave it is moved back in (flipped above its anchor if there is
+ * no room below). Close with kui_close. */
+void kui_layer_open(kui_ui *ui, const struct kui_props *p);
+#define kui_layer(ui, ...)    KUI__BLOCK(ui, KUI_LAYER, __VA_ARGS__)
+#define kui_menu(ui, ...)     KUI__BLOCK(ui, KUI_LAYER, .variant = KUI_LAYER_MENU, __VA_ARGS__)
+#define kui_menu_item(ui, label, ...) \
+    kui_control_n((ui), KUI_MENU_ITEM, KUI_P(__VA_ARGS__), (label), kui__len(label))
+/* A menu's line between groups of items. */
+#define kui_menu_separator(ui)                                                 \
+    kui_column((ui), .width = KUI_GROW, .pad = { .left = 10, .top = 4, .right = 10, \
+                                                  .bottom = 4 })               \
+        kui_separator(ui)
+#define kui_menu_title(ui, label, ...) \
+    kui_control_n((ui), KUI_MENU_TITLE, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_dropdown(ui, value, ...) \
+    kui_control_n((ui), KUI_DROPDOWN, KUI_P(__VA_ARGS__), (value), kui__len(value))
+#define kui_tab(ui, label, ...) \
+    kui_control_n((ui), KUI_TAB, KUI_P(__VA_ARGS__), (label), kui__len(label))
+#define kui_nav(ui, label, ...) \
+    kui_control_n((ui), KUI_NAV, KUI_P(__VA_ARGS__), (label), kui__len(label))
+/* A dialog: a modal layer in the window's middle, its title at the top;
+ * the program adds its content and, last, a row of buttons (the default
+ * one rightmost). Close with kui_close. */
+void kui_dialog_open(kui_ui *ui, const struct kui_props *p, const char *title);
+/* The bars (DEFAULT_LOOK batches 3, 4): a menu bar (30 points), a tool bar
+ * (a 48-point band, a dark line under it: kui_toolbar_line after it), a
+ * status bar (28 points, a line above it), a tab view's page (the card a
+ * KUI_TAB_PAGE tab joins). */
+#define kui_menubar(ui, ...)                                                   \
+    KUI__BLOCK(ui, KUI_ROW, .width = KUI_GROW, .height = KUI_SIZED(KUI_S_MENUBAR_HEIGHT), \
+               .pad = { .left = 4, .right = 4, .top = 2, .bottom = 2 }, .gap = 2,     \
+               .align_y = KUI_CENTER, __VA_ARGS__)
+#define kui_toolbar(ui, ...)                                                   \
+    KUI__BLOCK(ui, KUI_ROW, .width = KUI_GROW, .height = KUI_SIZED(KUI_S_TOOLBAR_HEIGHT), \
+               .pad = KUI_EDGES_XY(12, 9), .gap = 4, .align_y = KUI_CENTER,     \
+               .background = KUI_TOKEN(KUI_C_TOOLBAR), __VA_ARGS__)
+#define kui_toolbar_line(ui)                                                   \
+    kui_box((ui), .width = KUI_GROW, .height = KUI_FIXED(1),                    \
+            .background = KUI_TOKEN(KUI_C_TOOLBAR_LINE))
+#define kui_statusbar(ui, ...)                                                 \
+    KUI__BLOCK(ui, KUI_ROW, .width = KUI_GROW, .height = KUI_SIZED(KUI_S_STATUSBAR_HEIGHT), \
+               .pad = { .left = 10, .right = 10 }, .gap = 12, .align_y = KUI_CENTER,  \
+               .background = KUI_TOKEN(KUI_C_TOOLBAR), __VA_ARGS__)
+#define kui_tab_page(ui, ...)                                                  \
+    KUI__BLOCK(ui, KUI_COLUMN, .width = KUI_GROW, .height = KUI_GROW, .radius = 6,  \
+               .background = KUI_TOKEN(KUI_C_CARD), .pad = KUI_EDGES(12), __VA_ARGS__)
 /* A segmented control: a row holding kui_segment()s, on the decided track
  * (DEFAULT_LOOK batch 5). Don't give it .background, .border, .radius or
  * .pad: they are the track's. */
@@ -645,6 +740,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e);
 #define KUI_WHAT_ACTIVATE  1            /* a list's item: Enter on it         */
 #define KUI_WHAT_EXPAND    2            /* a tree's item: Right (open it)     */
 #define KUI_WHAT_COLLAPSE  3            /* ... Left (close it)                */
+#define KUI_WHAT_CLOSE     4            /* a layer: Esc, or a click outside it */
 
 /* What a text control's message says (kui_msg.value). */
 #define KUI_EDIT_CHANGED  0             /* .text is the new text              */

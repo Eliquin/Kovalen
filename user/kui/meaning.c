@@ -86,6 +86,28 @@ static void quoted(struct out *o, const char *text, size_t length)
         add(o, "...", 3);
 }
 
+/* The node after i in a walk of the tree (parent, children, siblings). */
+static int32_t next_in_tree(const kui_ui *ui, int32_t i)
+{
+    if (ui->nodes[i].first != KUI_NONE)
+        return ui->nodes[i].first;
+    for (; i != KUI_NONE; i = ui->nodes[i].parent)
+        if (ui->nodes[i].next != KUI_NONE)
+            return ui->nodes[i].next;
+    return KUI_NONE;
+}
+
+/* A layer's role by what it is. */
+static const char *layer_role(uint8_t variant)
+{
+    switch (variant) {
+    case KUI_LAYER_LIST:    return "listbox";
+    case KUI_LAYER_TOOLTIP: return "tooltip";
+    case KUI_LAYER_DIALOG:  return "dialog";
+    default:                return "menu";
+    }
+}
+
 static const char *role(uint8_t kind)
 {
     switch (kind) {
@@ -114,6 +136,11 @@ static const char *role(uint8_t kind)
     case KUI_HEADER: return "columnheader";
     case KUI_CELL:   return "cell";
     case KUI_DISCLOSURE: return "disclosure";
+    case KUI_MENU_ITEM: return "menuitem";
+    case KUI_MENU_TITLE: return "menutitle";
+    case KUI_DROPDOWN: return "dropdown";
+    case KUI_TAB:    return "tab";
+    case KUI_NAV:    return "navitem";
     default:         return "group";
     }
 }
@@ -134,13 +161,16 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         count += ui->nodes[i].part == NULL;
     addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u\n", (unsigned)count,
          (int)ui->width, (int)ui->height, (unsigned)ui->scale);
-    for (uint32_t i = 0; i < total; i++) {
+    /* the tree's order (a pop-up is listed under the window, after what
+     * came before it), not the array's */
+    for (int32_t i = total > 0 ? 0 : KUI_NONE; i != KUI_NONE; i = next_in_tree(ui, i)) {
         const struct kui_node *n = &ui->nodes[i];
         if (n->part != NULL)
             continue;
         for (uint32_t d = 0; d < n->depth; d++)
             adds(&o, "  ");
-        addf(&o, "%s id=%016llx", role(n->kind), (unsigned long long)n->id);
+        addf(&o, "%s id=%016llx", n->kind == KUI_LAYER ? layer_role(n->p.variant) : role(n->kind),
+             (unsigned long long)n->id);
         size_t name_length;
         const char *name = kui__name(ui, n, &name_length);
         if (name_length > 0) {
@@ -159,8 +189,14 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         if ((n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_RADIO ||
              n->kind == KUI_SEGMENT || n->kind == KUI_DISCLOSURE) && n->p.checked)
             item(&o, &first, " state=", n->kind == KUI_DISCLOSURE ? "open" : "checked");
-        if ((n->kind == KUI_ITEM || n->kind == KUI_CELL) && n->p.checked)
+        if ((n->kind == KUI_ITEM || n->kind == KUI_CELL || n->kind == KUI_TAB ||
+             n->kind == KUI_NAV) && n->p.checked)
             item(&o, &first, " state=", n->kind == KUI_CELL ? "current" : "selected");
+        if ((n->kind == KUI_MENU_TITLE || n->kind == KUI_DROPDOWN) && n->p.checked)
+            item(&o, &first, " state=", "open");
+        if (n->kind == KUI_MENU_ITEM && n->p.checked)
+            item(&o, &first, " state=", n->p.variant == KUI_MENU_ITEM_CHOICE ? "selected"
+                                                                              : "checked");
         if (n->kind == KUI_HEADER && n->p.checked)
             item(&o, &first, " state=", n->p.variant ? "sorted-down" : "sorted-up");
         first = true;

@@ -18,6 +18,10 @@
 
 #define POSITIONAL_TAG 0x9E3779B97F4A7C15ull
 
+static int32_t top_layer(const struct kui_ui *ui);
+static bool within(const struct kui_ui *ui, int32_t i, int32_t l);
+static bool post(struct kui_ui *ui, const struct kui_msg *m);
+
 uint32_t kui_version(void)
 {
     return KUI_VERSION;
@@ -225,14 +229,25 @@ void kui_destroy(kui_ui *ui)
     free(ui);
 }
 
+/* The look changed under a finished frame (scale, theme): lay it out
+ * again and note each element's new area, so the next frame's damage
+ * covers where things are now drawn - a pop-up's shadow at 200% reaches
+ * twice as far - and not where they were. Everything is redrawn. */
+static void restyled(struct kui_ui *ui)
+{
+    ui->everything = true;
+    if (ui->ended) {
+        kui__layout(ui);
+        kui__changed(ui);
+    }
+}
+
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme)
 {
     if (theme == NULL)
         theme = kui_theme_builtin();
     ui->theme = *theme;
-    ui->everything = true;
-    if (ui->ended)
-        kui__layout(ui);                /* fonts may have changed size */
+    restyled(ui);                       /* fonts may have changed size */
     gfx_damage_all(&ui->damage);
 }
 
@@ -246,7 +261,7 @@ void kui_set_scale(kui_ui *ui, uint32_t percent)
     percent = percent < 100 ? 100 : percent > 400 ? 400 : percent;
     if (percent != ui->scale) {
         ui->scale = percent;
-        ui->everything = true;
+        restyled(ui);
     }
 }
 
@@ -322,6 +337,8 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     root->p.height = KUI_FIXED(0);
     root->owner = KUI_NONE;
     root->ring = 0;
+    root->in_layer = KUI_NONE;
+    ui->layer_count = 0;
     ui->node_count = 1;
     ui->open[0] = 0;
 }
@@ -358,6 +375,9 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     /* pointers into the program's memory: copied by add_node or not kept */
     n->p.name = NULL;
     n->p.painter = NULL;
+    n->p.detail = NULL;
+    if (n->p.placement > KUI_PLACE_CENTER)
+        n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
     n->p.setter_count = 0;
     n->p.classes = NULL;
@@ -403,6 +423,7 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     n->first = n->last = n->next = KUI_NONE;
     n->owner = KUI_NONE;
     n->ring = index;
+    n->in_layer = kind == KUI_LAYER ? index : up->in_layer;
     take_props(n, p);
     uint64_t key = part_key != 0 ? part_key : n->p.key;
     if (key == 0)                       /* by kind and place among siblings */
@@ -422,6 +443,8 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
         if (p->placeholder != NULL && kui__is_text((uint8_t)kind))
             keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
                       &n->placeholder_len);
+        if (p->detail != NULL && kind == KUI_MENU_ITEM)
+            keep_text(ui, p->detail, strlen(p->detail), &n->detail, &n->detail_len);
     }
     if (kind == KUI_PASSWORD) {
         /* the system's: drawn only by the built-in template, unstyled
@@ -443,6 +466,10 @@ static int32_t add_node(struct kui_ui *ui, enum kui_kind kind, const struct kui_
 
 void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
 {
+    if (kind == KUI_LAYER) {
+        kui_layer_open(ui, p);
+        return;
+    }
     if (kind != KUI_ROW && kind != KUI_COLUMN && kind != KUI_STACK && kind != KUI_GRID &&
         kind != KUI_SCROLL && kind != KUI_LIST && kind != KUI_ITEM && kind != KUI_CELL) {
         fail(ui, -EINVAL);
@@ -468,6 +495,59 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
     }
     if (kind == KUI_LIST)
         n->ring = KUI_NONE;             /* the chosen item shows where the keys are */
+}
+
+bool kui__layer_takes_input(const struct kui_node *layer)
+{
+    return layer->kind == KUI_LAYER && layer->p.variant != KUI_LAYER_TOOLTIP;
+}
+
+void kui_layer_open(kui_ui *ui, const struct kui_props *p)
+{
+    if (ui->skipped_depth > 0 || ui->open_depth >= KUI_MAX_DEPTH ||
+        ui->layer_count == KUI_MAX_LAYERS) {
+        if (ui->skipped_depth == 0)
+            fail(ui, -E2BIG);
+        ui->skipped_depth++;
+        return;
+    }
+    /* a layer's parent is the window, wherever it is described */
+    int32_t index = add_node_at(ui, KUI_LAYER, p, 0, 0);
+    if (index == KUI_NONE) {
+        ui->skipped_depth++;
+        return;
+    }
+    struct kui_node *n = &ui->nodes[index];
+    if (n->p.variant > KUI_LAYER_DIALOG)
+        n->p.variant = KUI_LAYER_MENU;
+    if (n->p.variant == KUI_LAYER_DIALOG)
+        n->p.placement = KUI_PLACE_CENTER;
+    /* the decided paddings, unless the program gave its own */
+    if (n->p.pad.left == 0 && n->p.pad.top == 0 && n->p.pad.right == 0 && n->p.pad.bottom == 0)
+        n->p.pad = n->p.variant == KUI_LAYER_DIALOG ? KUI_EDGES(22)
+                 : n->p.variant == KUI_LAYER_TOOLTIP ? KUI_EDGES_XY(10, 6)
+                 : (struct kui_edges){ .left = 0, .top = 6, .right = 0, .bottom = 6 };
+    if (n->p.variant == KUI_LAYER_DIALOG && n->p.gap == 0)
+        n->p.gap = 12;
+    if (n->p.variant != KUI_LAYER_DIALOG && n->p.min_width == 0 &&
+        n->p.variant != KUI_LAYER_TOOLTIP)
+        n->p.min_width = 160;
+    n->ring = KUI_NONE;
+    n->subtree_end = 0;
+    ui->layers[ui->layer_count++] = index;
+    ui->open[++ui->open_depth] = index;
+}
+
+void kui_dialog_open(kui_ui *ui, const struct kui_props *p, const char *title)
+{
+    static const struct kui_props none = { .size = sizeof(struct kui_props) };
+    struct kui_props q = p != NULL && p->size >= sizeof q ? *p : none;
+    q.variant = KUI_LAYER_DIALOG;
+    q.placement = KUI_PLACE_CENTER;
+    uint32_t depth = ui->open_depth, skipped = ui->skipped_depth;
+    kui_layer_open(ui, &q);
+    if (ui->skipped_depth == skipped && ui->open_depth == depth + 1 && title != NULL)
+        kui_text(ui, title, KUI_KEY("kui-title"), .font = KUI_FONT(KUI_F_SUBTITLE));
 }
 
 int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list)
@@ -526,6 +606,9 @@ void kui_close(kui_ui *ui)
         fail(ui, -EINVAL);
         return;
     }
+    struct kui_node *closing = &ui->nodes[ui->open[ui->open_depth]];
+    if (closing->kind == KUI_LAYER)
+        closing->subtree_end = ui->node_count;
     ui->open_depth--;
 }
 
@@ -568,6 +651,9 @@ static void expand(struct kui_ui *ui, int32_t c)
         if (part->kind == KUI_TEXT && part->source == KUI_SRC_LABEL) {
             n->text = ui->nodes[c].text;
             n->text_len = ui->nodes[c].text_len;
+        } else if (part->kind == KUI_TEXT && part->source == KUI_SRC_DETAIL) {
+            n->text = ui->nodes[c].detail;
+            n->text_len = ui->nodes[c].detail_len;
         } else if (part->kind == KUI_TEXT && part->source == KUI_SRC_TEXT) {
             keep_text(ui, part->text, strlen(part->text), &n->text, &n->text_len);
         }
@@ -726,6 +812,9 @@ int kui_end(kui_ui *ui)
     }
     if (ui->skipped_depth > 0 || ui->open_depth > 0)
         fail(ui, -EINVAL);              /* an open without its close */
+    for (uint32_t k = 0; k < ui->layer_count; k++)     /* layers left open end here */
+        if (ui->nodes[ui->layers[k]].subtree_end == 0)
+            ui->nodes[ui->layers[k]].subtree_end = ui->node_count;
     ui->building = false;
     ui->skipped_depth = 0;
     ui->open_depth = 0;
@@ -781,8 +870,40 @@ int kui_end(kui_ui *ui)
     if (node_of(ui, ui->pressed) == KUI_NONE)
         ui->pressed = 0;
     int32_t focused = node_of(ui, ui->focus);
-    if (focused == KUI_NONE || !kui__focusable(&ui->nodes[focused]))
-        ui->focus = 0;
+    if (focused == KUI_NONE || !kui__focusable(&ui->nodes[focused])) {
+        /* the pop-up that had the keyboard went: back where it came from */
+        int32_t back = node_of(ui, ui->return_focus);
+        ui->focus = back != KUI_NONE && kui__focusable(&ui->nodes[back]) &&
+                    ui->nodes[back].in_layer == KUI_NONE ? ui->return_focus : 0;
+        if (ui->focus != 0)
+            ui->return_focus = 0;
+        focused = node_of(ui, ui->focus);
+    }
+    /* a pop-up that is new (or a dialog the keys are outside of) takes the
+     * keyboard: a drop-down's list on its chosen row, anything else on its
+     * first item (a menu's ticked item is not where the keys start) */
+    int32_t top = top_layer(ui);
+    if (top != KUI_NONE && !within(ui, focused, top) &&
+        (ui->records.slots[ui->nodes[top].record].fresh ||
+         ui->nodes[top].p.variant == KUI_LAYER_DIALOG)) {
+        int32_t first = KUI_NONE, chosen = KUI_NONE;
+        for (uint32_t i = (uint32_t)top; i < ui->nodes[top].subtree_end; i++) {
+            const struct kui_node *n = &ui->nodes[i];
+            if (n->in_layer != top || !kui__focusable(n))
+                continue;
+            if (first == KUI_NONE)
+                first = (int32_t)i;
+            if (chosen == KUI_NONE && ui->nodes[top].p.variant == KUI_LAYER_LIST &&
+                kui__checkable(n->kind) && n->p.checked)
+                chosen = (int32_t)i;
+        }
+        int32_t to = chosen != KUI_NONE ? chosen : first;
+        if (to != KUI_NONE) {
+            if (focused != KUI_NONE && ui->nodes[focused].in_layer == KUI_NONE)
+                ui->return_focus = ui->focus;
+            ui->focus = ui->nodes[to].id;
+        }
+    }
 
     struct gfx_damage unpainted = ui->damage;
     diff(ui, &ui->old_records);
@@ -823,10 +944,74 @@ void kui_paint(kui_ui *ui, struct gfx_surface *s, bool all)
  * visible area holds the point (later siblings are drawn over earlier). */
 static int32_t topmost_at(const struct kui_ui *ui, int32_t x, int32_t y)
 {
+    /* layers first, the last on top; a dialog takes every point (modal);
+     * a tooltip takes none */
+    for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--) {
+        int32_t l = ui->layers[k];
+        const struct kui_node *layer = &ui->nodes[l];
+        if (!kui__layer_takes_input(layer))
+            continue;
+        bool modal = layer->p.variant == KUI_LAYER_DIALOG;
+        if (!modal && !gfx_rect_contains(layer->vis, x, y))
+            continue;
+        for (int32_t i = (int32_t)layer->subtree_end - 1; i >= l; i--)
+            if (ui->nodes[i].in_layer == l && gfx_rect_contains(ui->nodes[i].vis, x, y))
+                return i;
+        return modal ? l : KUI_NONE;
+    }
     for (int32_t i = (int32_t)ui->node_count - 1; i >= 0; i--)
-        if (gfx_rect_contains(ui->nodes[i].vis, x, y))
+        if (ui->nodes[i].in_layer == KUI_NONE && gfx_rect_contains(ui->nodes[i].vis, x, y))
             return i;
     return KUI_NONE;
+}
+
+/* The topmost layer that takes input, or KUI_NONE. */
+static int32_t top_layer(const struct kui_ui *ui)
+{
+    for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--)
+        if (kui__layer_takes_input(&ui->nodes[ui->layers[k]]))
+            return ui->layers[k];
+    return KUI_NONE;
+}
+
+/* Ask the program to close layer l (KUI_WHAT_CLOSE with its .msg). */
+static void layer_close(struct kui_ui *ui, int32_t l)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    if (n->p.msg == 0)
+        return;
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_CLOSE };
+    post(ui, &m);
+}
+
+/* A press at (x, y): pop-ups it misses are asked to close - all those
+ * above the one it lands in (submenus), or every one if it lands in none
+ * (then the press goes no further: true). A dialog is never closed so. */
+static bool dismiss_at(struct kui_ui *ui, int32_t x, int32_t y)
+{
+    int32_t hit = KUI_NONE;                 /* the highest pop-up holding the point */
+    for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0 && hit == KUI_NONE; k--) {
+        const struct kui_node *n = &ui->nodes[ui->layers[k]];
+        if (kui__layer_takes_input(n) && (n->p.variant == KUI_LAYER_DIALOG ||
+                                          gfx_rect_contains(n->vis, x, y)))
+            hit = k;
+    }
+    bool any = false;
+    for (int32_t k = (int32_t)ui->layer_count - 1; k > hit; k--) {
+        const struct kui_node *n = &ui->nodes[ui->layers[k]];
+        if (kui__layer_takes_input(n) && n->p.variant != KUI_LAYER_DIALOG) {
+            layer_close(ui, ui->layers[k]);
+            any = true;
+        }
+    }
+    return any && hit == KUI_NONE;
+}
+
+/* Is node i inside layer l (or l itself)? */
+static bool within(const struct kui_ui *ui, int32_t i, int32_t l)
+{
+    return i != KUI_NONE && (i == l || ui->nodes[i].in_layer == l);
 }
 
 /* The element that takes the pointer at (x, y): the topmost element, or
@@ -878,8 +1063,13 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
     }
     if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_DISCLOSURE)
         m.value = !n->p.checked;        /* what it is to become */
-    else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT)
+    else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT || n->kind == KUI_TAB ||
+             n->kind == KUI_NAV)
         m.value = 1;
+    else if (n->kind == KUI_MENU_TITLE || n->kind == KUI_DROPDOWN)
+        m.value = !n->p.checked;        /* open it, or close it */
+    else if (n->kind == KUI_MENU_ITEM)
+        m.value = n->p.value;           /* the program's: which command or choice */
     else if (n->kind == KUI_HEADER)     /* the direction it asks for: 1 descending */
         m.value = n->p.checked ? n->p.variant == 0 : 0;
     else if (n->kind == KUI_ITEM || n->kind == KUI_CELL) {
@@ -992,11 +1182,14 @@ static bool reveal(struct kui_ui *ui, int32_t i)
  * order, round the end. */
 static int32_t next_focusable(const struct kui_ui *ui, int32_t from, bool backwards)
 {
+    /* with a pop-up open, the keys stay in it */
+    int32_t l = top_layer(ui);
     int32_t count = (int32_t)ui->node_count;
     for (int32_t step = 1; step <= count; step++) {
         int32_t i = backwards ? from - step : from + step;
         i = ((i % count) + count) % count;
-        if (kui__focusable(&ui->nodes[i]) && !gfx_rect_empty(ui->nodes[i].clip))
+        if (kui__focusable(&ui->nodes[i]) && !gfx_rect_empty(ui->nodes[i].clip) &&
+            (l == KUI_NONE ? ui->nodes[i].in_layer == KUI_NONE : within(ui, i, l)))
             return i;
     }
     return KUI_NONE;
@@ -1153,6 +1346,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     case KUI_EV_POINTER_DOWN: {
         ui->focus_visible = false;
+        if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
+            result |= KUI_HANDLED;
+            break;
+        }
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
@@ -1227,7 +1424,56 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     }
     case KUI_EV_KEY_DOWN: {
         int32_t f = node_of(ui, ui->focus);
-        if (f != KUI_NONE && ui->nodes[f].kind == KUI_LIST && list_key(ui, f, e, &moved)) {
+        int32_t top = top_layer(ui);
+        uint8_t fk = f != KUI_NONE ? ui->nodes[f].kind : 0;
+        bool text_esc = f != KUI_NONE && kui__is_text(fk) && e->key == KUI_KEY_ESCAPE;
+        if (e->key == KUI_KEY_ESCAPE && top != KUI_NONE && e->modifiers == 0 &&
+            !(text_esc && kui__edit_key(ui, f, e))) {
+            layer_close(ui, top);           /* Esc closes the topmost pop-up */
+            result |= KUI_HANDLED;
+        } else if (text_esc && top != KUI_NONE) {
+            edited = true;                  /* the box used its Esc */
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && e->modifiers == 0 &&
+                   (fk == KUI_MENU_ITEM || fk == KUI_NAV) &&
+                   (e->key == KUI_KEY_UP || e->key == KUI_KEY_DOWN)) {
+            /* move along a menu or a sidebar: a menu's items only take the
+             * focus; a sidebar's choose */
+            int32_t to = group_neighbour(ui, f, e->key == KUI_KEY_UP);
+            if (to != KUI_NONE) {
+                ui->focus = ui->nodes[to].id;
+                ui->focus_visible = true;
+                if (fk == KUI_NAV && ui->nodes[to].p.msg != 0)
+                    press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+            }
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && e->modifiers == 0 && fk == KUI_MENU_ITEM &&
+                   (e->key == KUI_KEY_RIGHT || e->key == KUI_KEY_LEFT)) {
+            if (e->key == KUI_KEY_RIGHT && ui->nodes[f].p.variant == KUI_MENU_ITEM_SUBMENU)
+                press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);      /* open the submenu */
+            else if (e->key == KUI_KEY_LEFT && ui->nodes[f].in_layer != KUI_NONE &&
+                     ui->nodes[ui->nodes[f].in_layer].p.placement == KUI_PLACE_RIGHT)
+                layer_close(ui, ui->nodes[f].in_layer);        /* back out of a submenu */
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && e->modifiers == 0 && (fk == KUI_TAB || fk == KUI_MENU_TITLE) &&
+                   (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT)) {
+            int32_t to = group_neighbour(ui, f, e->key == KUI_KEY_LEFT);
+            if (to != KUI_NONE) {
+                ui->focus = ui->nodes[to].id;
+                ui->focus_visible = true;
+                if (fk == KUI_TAB && ui->nodes[to].p.msg != 0)
+                    press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+            }
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && e->modifiers == 0 &&
+                   ((fk == KUI_MENU_TITLE && e->key == KUI_KEY_DOWN) ||
+                    (fk == KUI_DROPDOWN && (e->key == KUI_KEY_DOWN || e->key == KUI_KEY_UP))) &&
+                   !ui->nodes[f].p.checked) {
+            ui->focus_visible = true;       /* open it */
+            if (ui->nodes[f].p.msg != 0)
+                press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_LIST && list_key(ui, f, e, &moved)) {
             ui->focus_visible = true;
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&

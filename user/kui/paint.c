@@ -85,6 +85,8 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
     put32(&k, n->kind);
     put32(&k, n->p.flags);
     put32(&k, n->p.mark);
+    put32(&k, n->p.variant);
+    put(&k, ui->text + n->detail, n->detail_len);
     put32(&k, n->p.text_align);
     put32(&k, v.background);
     put32(&k, v.border);
@@ -136,6 +138,13 @@ static int32_t ring_margin(const struct kui_ui *ui)
 struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
+    if (n->kind == KUI_LAYER) {
+        /* a dialog dims the whole window; a flyout's shadow reaches past it */
+        struct gfx_rect window = gfx_rect_make(0, 0, ui->width, ui->height);
+        if (n->p.variant == KUI_LAYER_DIALOG)
+            return window;
+        return gfx_rect_intersect(gfx_rect_inset(n->r, kui__px(ui, 16)), window);
+    }
     if (n->kind == KUI_TEXT) {
         /* a line of text may draw its letters' soft edges a little past
          * its box (text() below), so its area is that much wider */
@@ -345,8 +354,28 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         return;                         /* and all inside it */
     struct gfx_rect clip = gfx_rect_intersect(area, n->clip);
     gfx_set_clip(s, clip);
-    /* a face: a control draws none of its own (its template's parts do) */
-    if (!kui__is_control(n->kind)) {
+    if (n->kind == KUI_LAYER) {
+        /* a pop-up's face (DEFAULT_LOOK batch 3): look_flyout - a soft shadow,
+         * the flyout colour, a faint edge - or look_dialog over look_dim */
+        struct gfx_rect window = gfx_rect_make(0, 0, ui->width, ui->height);
+        if (n->p.variant == KUI_LAYER_DIALOG) {
+            gfx_set_clip(s, gfx_rect_intersect(area, window));
+            gfx_fill_rect(s, window, ui->theme.color[KUI_C_DIM]);
+            int32_t radius = kui__px(ui, 12);
+            gfx_draw_shadow(s, n->r, radius, kui__px(ui, 18), ui->theme.color[KUI_C_DIALOG_SHADOW]);
+            gfx_fill_round_rect(s, n->r, radius, ui->theme.color[KUI_C_DIALOG]);
+        } else {
+            gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
+            int32_t radius = kui__px(ui, n->p.variant == KUI_LAYER_TOOLTIP ? 6 : 8);
+            struct gfx_rect shadow = n->r;
+            shadow.y += kui__px(ui, 3);
+            gfx_draw_shadow(s, shadow, radius, kui__px(ui, 12), ui->theme.color[KUI_C_FLYOUT_SHADOW]);
+            gfx_fill_round_rect(s, n->r, radius, ui->theme.color[KUI_C_FLYOUT]);
+            gfx_draw_round_rect(s, n->r, radius, 1, ui->theme.color[KUI_C_CARD_BORDER]);
+        }
+        gfx_set_clip(s, clip);
+    } else if (!kui__is_control(n->kind)) {
+        /* a face: a control draws none of its own (its template's parts do) */
         uint32_t face = i == 0 ? ui->theme.color[KUI_C_WINDOW] : v.background;
         if (face != 0)
             gfx_fill_round_rect(s, n->r, v.radius, face);
@@ -404,7 +433,11 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         break;
     }
     for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
-        paint_node(ui, s, c, area);
+        if (ui->nodes[c].kind != KUI_LAYER)
+            paint_node(ui, s, c, area);
+    if (i == 0)                         /* pop-ups over everything, in order */
+        for (uint32_t k = 0; k < ui->layer_count; k++)
+            paint_node(ui, s, ui->layers[k], area);
     gfx_set_clip(s, clip);
     if (kui__scrolls(n->kind)) {
         /* inside the scroller, even one narrower than the bar (the fuzzer
@@ -416,8 +449,9 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     if (n->kind == KUI_CELL) {
         /* the data grid's lines between cells (right and bottom: the next
          * cell draws its own), and the current cell outlined in the accent
-         * (DEFAULT_LOOK batch 7, B) */
-        gfx_set_clip(s, gfx_rect_intersect(area, n->clip));
+         * (DEFAULT_LOOK batch 7, B) - all inside the cell: one with no
+         * height draws nothing (the fuzzer found its line left above it) */
+        gfx_set_clip(s, gfx_rect_intersect(gfx_rect_intersect(area, n->clip), n->r));
         gfx_draw_vline(s, n->r.x + n->r.w - 1, n->r.y, n->r.h, ui->theme.color[KUI_C_GRID_LINE]);
         gfx_draw_hline(s, n->r.x, n->r.y + n->r.h - 1, n->r.w, ui->theme.color[KUI_C_GRID_LINE]);
         if (n->p.checked)

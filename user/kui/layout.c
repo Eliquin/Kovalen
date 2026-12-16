@@ -168,6 +168,7 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_MARK:
         break;
     case KUI_COLUMN:
+    case KUI_LAYER:                     /* a pop-up's items go down, like a column */
     case KUI_SCROLL:
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
             h += ui->nodes[c].nat_h;
@@ -343,8 +344,17 @@ static void hand_down_widths(struct kui_ui *ui)
                 ui->nodes[c].r.w = w;
         } else {
             int32_t room = n->kind == KUI_GRID ? grid_cell(ui, n, inner) : inner;
-            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
-                ui->nodes[c].r.w = cross(ui, &ui->nodes[c], room, true);
+            /* a menu's or a drop-down list's items span it (it is as wide as
+             * its widest): the hover band is one width, and a submenu opens
+             * at the menu's edge, not over it */
+            bool span = n->kind == KUI_LAYER && (n->p.variant == KUI_LAYER_MENU ||
+                                                 n->p.variant == KUI_LAYER_LIST);
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+                struct kui_node *k = &ui->nodes[c];
+                k->r.w = span && k->p.width.mode == KUI_SIZE_FIT
+                       ? limit(ui, room, k->p.min_width, k->p.max_width)
+                       : cross(ui, k, room, true);
+            }
         }
         /* a part as wide as its control's value */
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
@@ -366,6 +376,7 @@ static void hand_down_heights(struct kui_ui *ui)
         int32_t inner = clamp_px((int64_t)n->r.h - pad_y(ui, n));
         switch (n->kind) {
         case KUI_COLUMN:
+        case KUI_LAYER:
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.h = ui->nodes[c].nat_h;
             share(ui, n, (int64_t)inner - gaps(ui, n, n->children), false);
@@ -428,106 +439,170 @@ static int32_t offset(int64_t v)
     return (int32_t)(v < -far ? -far : v > far ? far : v);
 }
 
+/* Place node i's children inside it (its own rectangle and clip are set). */
+static void place_children(struct kui_ui *ui, uint32_t i)
+{
+    struct kui_node *n = &ui->nodes[i];
+    if (n->first == KUI_NONE && n->kind != KUI_LIST)   /* a list: its scroll */
+        return;
+    int32_t x0 = offset((int64_t)n->r.x + kui__px(ui, n->p.pad.left));
+    int32_t y0 = offset((int64_t)n->r.y + kui__px(ui, n->p.pad.top));
+    int32_t inner_w = clamp_px((int64_t)n->r.w - pad_x(ui, n));
+    int32_t inner_h = clamp_px((int64_t)n->r.h - pad_y(ui, n));
+    int32_t gap = kui__px(ui, n->p.gap);
+    struct gfx_rect clip = n->clip;
+    int64_t list_y0 = y0;
+    if (kui__scrolls(n->kind) || (n->p.flags & KUI_CLIP))
+        clip = gfx_rect_intersect(clip, n->r);
+
+    if (kui__scrolls(n->kind)) {
+        struct kui_record *r = kui__record(ui, n);
+        r->view_w = inner_w;        /* for the next frame's kui_list_open */
+        r->view_h = inner_h;
+        int64_t most = (int64_t)n->content_h - n->r.h;
+        r->scroll_max = most <= 0 ? 0 : n->kind == KUI_LIST ? (int32_t)clamp_list(most)
+                                                            : clamp_px(most);
+        if (r->scroll_y > r->scroll_max)
+            r->scroll_y = r->scroll_max;
+        if (r->scroll_y < 0)
+            r->scroll_y = 0;
+        list_y0 = (int64_t)y0 - r->scroll_y;    /* unclamped: items far down */
+        y0 = offset((int64_t)y0 - r->scroll_y);
+    }
+
+    int64_t used = gaps(ui, n, n->children);
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+        used += kui__as_row(n->kind) ? ui->nodes[c].r.w : ui->nodes[c].r.h;
+    int32_t used_px = clamp_px(used);
+    int64_t at;
+    if (kui__as_row(n->kind))
+        at = aligned(x0, inner_w, used_px, n->p.align_x);
+    else if (n->kind == KUI_COLUMN || n->kind == KUI_LAYER)
+        at = aligned(y0, inner_h, used_px, n->p.align_y);
+    else
+        at = y0;
+
+    uint32_t columns = grid_columns(n), column = 0, seq = 0;
+    int32_t cell = grid_cell(ui, n, inner_w), row_h = 0;
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next, seq++) {
+        struct kui_node *k = &ui->nodes[c];
+        switch (n->kind) {
+        case KUI_LIST: {
+            /* the seq-th item described is item list_first + seq: at its
+             * row (and column) of the whole list, not after the others */
+            uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
+            uint64_t index = (uint64_t)n->list_first + seq;
+            int64_t ih = kui__item_h(ui, n);
+            int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
+            k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
+            k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
+            break;
+        }
+        case KUI_ROW:
+        case KUI_ITEM:
+        case KUI_CELL:
+            k->r.x = offset(at);
+            k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
+            at += (int64_t)k->r.w + gap;
+            break;
+        case KUI_COLUMN:
+        case KUI_LAYER:
+        case KUI_SCROLL:
+            k->r.y = offset(at);
+            k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
+            at += (int64_t)k->r.h + gap;
+            break;
+        case KUI_GRID: {
+            int64_t cx = x0 + (int64_t)column * ((int64_t)cell + gap);
+            k->r.x = aligned(offset(cx), cell, k->r.w, n->p.align_x);
+            k->r.y = offset(at);
+            if (k->r.h > row_h)
+                row_h = k->r.h;
+            if (++column == columns) {
+                column = 0;
+                at += (int64_t)row_h + gap;
+                row_h = 0;
+            }
+            break;
+        }
+        default:                    /* stack */
+            k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
+            k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
+            break;
+        }
+        if (k->part != NULL && k->part->fill == KUI_FILL_POSITION)   /* a knob */
+            k->r.x = offset((int64_t)x0 + along(ui, k, clamp_px((int64_t)inner_w - k->r.w)));
+        k->clip = clip;
+        k->vis = gfx_rect_intersect(k->r, clip);
+    }
+}
+
+/* Where layer l goes: by its anchor (or the pointer, or the middle), then
+ * moved to stay inside the window. */
+static void place_layer(struct kui_ui *ui, int32_t l)
+{
+    struct kui_node *n = &ui->nodes[l];
+    int32_t W = ui->width, H = ui->height, w = n->r.w, h = n->r.h;
+    struct gfx_rect a = gfx_rect_make(0, 0, 0, 0);
+    int32_t anchor = kui__node_of(ui, n->p.anchor);
+    if (anchor != KUI_NONE)
+        a = ui->nodes[anchor].r;
+    int64_t x = 0, y = 0;
+    switch (n->p.placement) {
+    case KUI_PLACE_ABOVE:
+        x = a.x;
+        y = (int64_t)a.y - h;
+        break;
+    case KUI_PLACE_RIGHT:                   /* a submenu: beside, its first item level */
+        x = (int64_t)a.x + a.w;
+        y = (int64_t)a.y - kui__px(ui, n->p.pad.top);
+        if (x + w > W)
+            x = (int64_t)a.x - w;           /* no room: on the other side */
+        break;
+    case KUI_PLACE_OVER:
+        x = a.x;
+        y = a.y;
+        break;
+    case KUI_PLACE_AT:
+        x = n->p.at_x;
+        y = n->p.at_y;
+        break;
+    case KUI_PLACE_CENTER:
+        x = ((int64_t)W - w) / 2;
+        y = ((int64_t)H - h) / 2;
+        break;
+    default:                                /* below; above if there is no room */
+        x = a.x;
+        y = (int64_t)a.y + a.h;
+        if (y + h > H && (int64_t)a.y - h >= 0)
+            y = (int64_t)a.y - h;
+        break;
+    }
+    if (x + w > W)
+        x = (int64_t)W - w;
+    if (y + h > H)
+        y = (int64_t)H - h;
+    n->r.x = (int32_t)(x < 0 ? 0 : x);
+    n->r.y = (int32_t)(y < 0 ? 0 : y);
+    n->clip = gfx_rect_make(0, 0, W, H);
+    n->vis = gfx_rect_intersect(n->r, n->clip);
+    /* its contents again, from its new place (they come right after it) */
+    for (uint32_t i = (uint32_t)l; i < n->subtree_end && i < ui->node_count; i++)
+        if (i == (uint32_t)l || ui->nodes[i].in_layer == l)
+            place_children(ui, i);
+}
+
 void kui__place(struct kui_ui *ui)
 {
     struct kui_node *root = &ui->nodes[0];
     root->r.x = root->r.y = 0;
     root->clip = gfx_rect_make(0, 0, ui->width, ui->height);
     root->vis = gfx_rect_intersect(root->r, root->clip);
-    for (uint32_t i = 0; i < ui->node_count; i++) {
-        struct kui_node *n = &ui->nodes[i];
-        if (n->first == KUI_NONE && n->kind != KUI_LIST)   /* a list: its scroll */
-            continue;
-        int32_t x0 = offset((int64_t)n->r.x + kui__px(ui, n->p.pad.left));
-        int32_t y0 = offset((int64_t)n->r.y + kui__px(ui, n->p.pad.top));
-        int32_t inner_w = clamp_px((int64_t)n->r.w - pad_x(ui, n));
-        int32_t inner_h = clamp_px((int64_t)n->r.h - pad_y(ui, n));
-        int32_t gap = kui__px(ui, n->p.gap);
-        struct gfx_rect clip = n->clip;
-        int64_t list_y0 = y0;
-        if (kui__scrolls(n->kind) || (n->p.flags & KUI_CLIP))
-            clip = gfx_rect_intersect(clip, n->r);
-
-        if (kui__scrolls(n->kind)) {
-            struct kui_record *r = kui__record(ui, n);
-            r->view_w = inner_w;        /* for the next frame's kui_list_open */
-            r->view_h = inner_h;
-            int64_t most = (int64_t)n->content_h - n->r.h;
-            r->scroll_max = most <= 0 ? 0 : n->kind == KUI_LIST ? (int32_t)clamp_list(most)
-                                                                : clamp_px(most);
-            if (r->scroll_y > r->scroll_max)
-                r->scroll_y = r->scroll_max;
-            if (r->scroll_y < 0)
-                r->scroll_y = 0;
-            list_y0 = (int64_t)y0 - r->scroll_y;    /* unclamped: items far down */
-            y0 = offset((int64_t)y0 - r->scroll_y);
-        }
-
-        int64_t used = gaps(ui, n, n->children);
-        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
-            used += kui__as_row(n->kind) ? ui->nodes[c].r.w : ui->nodes[c].r.h;
-        int32_t used_px = clamp_px(used);
-        int64_t at;
-        if (kui__as_row(n->kind))
-            at = aligned(x0, inner_w, used_px, n->p.align_x);
-        else if (n->kind == KUI_COLUMN)
-            at = aligned(y0, inner_h, used_px, n->p.align_y);
-        else
-            at = y0;
-
-        uint32_t columns = grid_columns(n), column = 0, seq = 0;
-        int32_t cell = grid_cell(ui, n, inner_w), row_h = 0;
-        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next, seq++) {
-            struct kui_node *k = &ui->nodes[c];
-            switch (n->kind) {
-            case KUI_LIST: {
-                /* the seq-th item described is item list_first + seq: at its
-                 * row (and column) of the whole list, not after the others */
-                uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
-                uint64_t index = (uint64_t)n->list_first + seq;
-                int64_t ih = kui__item_h(ui, n);
-                int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
-                k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
-                k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
-                break;
-            }
-            case KUI_ROW:
-            case KUI_ITEM:
-            case KUI_CELL:
-                k->r.x = offset(at);
-                k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
-                at += (int64_t)k->r.w + gap;
-                break;
-            case KUI_COLUMN:
-            case KUI_SCROLL:
-                k->r.y = offset(at);
-                k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
-                at += (int64_t)k->r.h + gap;
-                break;
-            case KUI_GRID: {
-                int64_t cx = x0 + (int64_t)column * ((int64_t)cell + gap);
-                k->r.x = aligned(offset(cx), cell, k->r.w, n->p.align_x);
-                k->r.y = offset(at);
-                if (k->r.h > row_h)
-                    row_h = k->r.h;
-                if (++column == columns) {
-                    column = 0;
-                    at += (int64_t)row_h + gap;
-                    row_h = 0;
-                }
-                break;
-            }
-            default:                    /* stack */
-                k->r.x = aligned(x0, inner_w, k->r.w, n->p.align_x);
-                k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
-                break;
-            }
-            if (k->part != NULL && k->part->fill == KUI_FILL_POSITION)   /* a knob */
-                k->r.x = offset((int64_t)x0 + along(ui, k, clamp_px((int64_t)inner_w - k->r.w)));
-            k->clip = clip;
-            k->vis = gfx_rect_intersect(k->r, clip);
-        }
-    }
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        place_children(ui, i);
+    /* layers last, in order: a submenu's anchor is in the menu before it */
+    for (uint32_t k = 0; k < ui->layer_count; k++)
+        place_layer(ui, ui->layers[k]);
 }
 
 void kui__layout(struct kui_ui *ui)

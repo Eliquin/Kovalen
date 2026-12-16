@@ -57,6 +57,11 @@ static uint8_t kind_traits(uint8_t kind)
         return CONTROL | INPUT;
     case KUI_HEADER:
     case KUI_DISCLOSURE:
+    case KUI_MENU_ITEM:
+    case KUI_MENU_TITLE:
+    case KUI_DROPDOWN:
+    case KUI_TAB:
+    case KUI_NAV:
         return CONTROL | INPUT | CHECKABLE;
     case KUI_ITEM:
     case KUI_CELL:
@@ -466,7 +471,7 @@ static const char *template_problem(const struct kui_template *t)
         kinds[p->depth] = p->kind;
         if (p->props.size < sizeof p->props)
             return "a part's properties are too short";
-        if (p->source > KUI_SRC_TEXT || p->props.mark >= KUI_MARK_COUNT ||
+        if (p->source > KUI_SRC_DETAIL || p->props.mark >= KUI_MARK_COUNT ||
             (p->flags & ~(KUI_PART_RING | KUI_PART_UP | KUI_PART_DOWN | KUI_PART_REVEAL |
                           KUI_PART_NO_RING)) != 0 || p->fill > KUI_FILL_POSITION ||
             (p->show & ~(KUI_SHOW_MARK | KUI_SHOW_IMAGE)) != 0)

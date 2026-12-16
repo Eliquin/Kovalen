@@ -95,7 +95,11 @@
     X(KNOB_SHADOW,         "knob-shadow",         0x50000000u)      \
     X(LINK,                "link",                0xFF3B8BE0u)      \
     X(LINK_HOVER,          "link-hover",          0xFF6CA9ECu)      \
-    X(ROW_CHOSEN,          "row-chosen",          0x0CFFFFFFu)
+    X(ROW_CHOSEN,          "row-chosen",          0x0CFFFFFFu)      \
+    X(DIM,                 "dim",                 0x80000000u)      \
+    X(FLYOUT_SHADOW,       "flyout-shadow",       0x80000000u)      \
+    X(DIALOG_SHADOW,       "dialog-shadow",       0x90000000u)      \
+    X(TAB_CHOSEN,          "tab-chosen",          0x1CFFFFFFu)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

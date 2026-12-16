@@ -639,4 +639,198 @@ static int sample_lists_scene(kui_ui *ui, const struct kui_theme *theme, uint32_
     return 0;
 }
 
+/* ------------------------------------------------ TK2e: pop-ups and bars -- */
+
+enum { SAMPLE_MENU = 100, SAMPLE_COMMAND, SAMPLE_RECENT, SAMPLE_NAV, SAMPLE_TAB, SAMPLE_PAGE,
+       SAMPLE_SIZE, SAMPLE_SIZE_PICK, SAMPLE_SAVE_NOW, SAMPLE_DISCARD, SAMPLE_CANCEL_DIALOG,
+       SAMPLE_TOOL };
+
+struct sample_shell {
+    int  menu;                          /* 0 closed, 1 File                   */
+    bool recent;                        /* File > Recent open                 */
+    bool hidden;                        /* View hidden files (a checked item) */
+    bool sizes;                         /* the drop-down's list is open       */
+    int  size;                          /* 0 small, 1 medium, 2 large         */
+    int  nav, tab, page;
+    bool dialog;
+    bool tooltip;
+};
+
+static const char *const sample_sizes[] = { "Small", "Medium", "Large" };
+
+static void sample_shell_view(kui_ui *ui, const struct sample_shell *st)
+{
+    kui_column(ui, KUI_KEY("shell"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_menubar(ui, KUI_KEY("menubar")) {
+            kui_menu_title(ui, "File", KUI_KEY("file"), .checked = st->menu == 1,
+                           .msg = SAMPLE_MENU, .value = 1);
+            kui_menu_title(ui, "Edit", KUI_KEY("edit"), .msg = SAMPLE_MENU, .value = 2);
+            kui_menu_title(ui, "View", KUI_KEY("view"), .msg = SAMPLE_MENU, .value = 3);
+        }
+        kui_toolbar(ui, KUI_KEY("toolbar")) {
+            kui_button(ui, "New", KUI_KEY("t-new"), .variant = KUI_BUTTON_FLAT,
+                       .msg = SAMPLE_TOOL);
+            kui_button(ui, "Open", KUI_KEY("t-open"), .variant = KUI_BUTTON_FLAT,
+                       .msg = SAMPLE_TOOL);
+            kui_box(ui, .width = KUI_GROW);
+            kui_dropdown(ui, sample_sizes[st->size], KUI_KEY("size"), .checked = st->sizes,
+                         .msg = SAMPLE_SIZE, .name = "Size");
+        }
+        kui_toolbar_line(ui);
+        kui_row(ui, KUI_KEY("main"), .width = KUI_GROW, .height = KUI_GROW) {
+            kui_column(ui, KUI_KEY("sidebar"), .width = KUI_SIZED(KUI_S_SIDEBAR_WIDTH),
+                       .height = KUI_GROW, .pad = KUI_EDGES(8), .gap = 4,
+                       .background = KUI_TOKEN(KUI_C_SIDEBAR)) {
+                static const char *const places[] = { "Home", "Documents", "Pictures" };
+                for (int i = 0; i < 3; i++)
+                    kui_nav(ui, places[i], KUI_KEY_N("nav", (uint64_t)i), .checked = st->nav == i,
+                            .msg = SAMPLE_NAV, .value = i);
+            }
+            kui_column(ui, KUI_KEY("content"), .width = KUI_GROW, .height = KUI_GROW,
+                       .pad = KUI_EDGES(12), .gap = 10) {
+                kui_row(ui, KUI_KEY("tabs"), .gap = 4) {
+                    kui_tab(ui, "Overview", KUI_KEY("tab-0"), .checked = st->tab == 0,
+                            .msg = SAMPLE_TAB, .value = 0);
+                    kui_tab(ui, "Details", KUI_KEY("tab-1"), .checked = st->tab == 1,
+                            .msg = SAMPLE_TAB, .value = 1);
+                }
+                kui_column(ui, KUI_KEY("tabview"), .width = KUI_GROW, .height = KUI_GROW) {
+                    kui_row(ui, KUI_KEY("pages"), .gap = 2, .pad = { .left = 6 }) {
+                        kui_tab(ui, "notes.txt", KUI_KEY("page-0"), .variant = KUI_TAB_PAGE,
+                                .checked = st->page == 0, .msg = SAMPLE_PAGE, .value = 0);
+                        kui_tab(ui, "todo.txt", KUI_KEY("page-1"), .variant = KUI_TAB_PAGE,
+                                .checked = st->page == 1, .msg = SAMPLE_PAGE, .value = 1);
+                    }
+                    kui_tab_page(ui, KUI_KEY("page"))
+                        kui_text(ui, st->page == 0 ? "The notes page." : "The to-do page.");
+                }
+            }
+        }
+        kui_statusbar(ui, KUI_KEY("status")) {
+            kui_text(ui, "Ready", .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+        }
+    }
+    kui_id root = kui_child_id(0, kui_key("kui-root"));
+    kui_id shell = kui_child_id(root, kui_key("shell"));
+    if (st->menu == 1) {
+        kui_menu(ui, KUI_KEY("file-menu"), .anchor = kui_child_id(kui_child_id(shell,
+                 kui_key("menubar")), kui_key("file")), .msg = SAMPLE_MENU) {
+            kui_menu_item(ui, "New", KUI_KEY("m-new"), .detail = "Ctrl+N",
+                          .msg = SAMPLE_COMMAND, .value = 1);
+            kui_menu_item(ui, "Open...", KUI_KEY("m-open"), .detail = "Ctrl+O",
+                          .msg = SAMPLE_COMMAND, .value = 2);
+            kui_menu_separator(ui);
+            kui_menu_item(ui, "Show hidden files", KUI_KEY("m-hidden"), .checked = st->hidden,
+                          .msg = SAMPLE_COMMAND, .value = 3);
+            kui_menu_item(ui, "Recent", KUI_KEY("m-recent"), .variant = KUI_MENU_ITEM_SUBMENU,
+                          .msg = SAMPLE_RECENT);
+            kui_menu_item(ui, "Print", KUI_KEY("m-print"), .detail = "Ctrl+P",
+                          .flags = KUI_DISABLED, .msg = SAMPLE_COMMAND, .value = 4);
+        }
+        if (st->recent) {
+            kui_id menu = kui_child_id(root, kui_key("file-menu"));
+            kui_menu(ui, KUI_KEY("recent-menu"), .placement = KUI_PLACE_RIGHT,
+                     .anchor = kui_child_id(menu, kui_key("m-recent")), .msg = SAMPLE_RECENT) {
+                kui_menu_item(ui, "notes.txt", KUI_KEY("r-1"), .msg = SAMPLE_COMMAND, .value = 10);
+                kui_menu_item(ui, "todo.txt", KUI_KEY("r-2"), .msg = SAMPLE_COMMAND, .value = 11);
+            }
+        }
+    }
+    if (st->sizes) {
+        kui_layer(ui, KUI_KEY("size-list"), .variant = KUI_LAYER_LIST,
+                  .placement = KUI_PLACE_OVER, .msg = SAMPLE_SIZE, .min_width = 120,
+                  .anchor = kui_child_id(kui_child_id(shell, kui_key("toolbar")),
+                                         kui_key("size"))) {
+            for (int i = 0; i < 3; i++)
+                kui_menu_item(ui, sample_sizes[i], KUI_KEY_N("choice", (uint64_t)i),
+                              .variant = KUI_MENU_ITEM_CHOICE, .checked = st->size == i,
+                              .msg = SAMPLE_SIZE_PICK, .value = i);
+        }
+    }
+    if (st->tooltip) {
+        kui_layer(ui, KUI_KEY("tip"), .variant = KUI_LAYER_TOOLTIP,
+                  .anchor = kui_child_id(kui_child_id(shell, kui_key("toolbar")),
+                                         kui_key("t-open"))) {
+            kui_text(ui, "Open a file", .font = KUI_FONT(KUI_F_STRONG));
+            kui_text(ui, "Ctrl+O", .color = KUI_TOKEN(KUI_C_TEXT_2));
+        }
+    }
+    if (st->dialog) {
+        kui_dialog_open(ui, KUI_P(KUI_KEY("save"), .width = KUI_FIXED(340),
+                                  .msg = SAMPLE_CANCEL_DIALOG), "Save changes?");
+        kui_text(ui, "notes.txt has changes that are not saved yet.", .width = KUI_GROW,
+                 .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .gap = 8, .align_x = KUI_END) {
+            kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = SAMPLE_CANCEL_DIALOG);
+            kui_button(ui, "Don't save", KUI_KEY("discard"), .msg = SAMPLE_DISCARD);
+            kui_button(ui, "Save", KUI_KEY("save-now"), .variant = KUI_BUTTON_PRIMARY,
+                       .msg = SAMPLE_SAVE_NOW);
+        }
+        kui_close(ui);
+    }
+}
+
+static const struct sample_shell sample_shell_start = {
+    .menu = 1, .recent = true, .hidden = true, .size = 1, .nav = 0, .tab = 0, .page = 0,
+    .tooltip = false,
+};
+
+struct sample_shell_golden {
+    const char *name;
+    bool        light;
+    uint32_t    scale;
+    int         state;                  /* 0 menus, 1 dialog, 2 drop-down and tooltip */
+    uint64_t    hash;
+};
+static const struct sample_shell_golden sample_shell_goldens[] = {
+    { "kui-shell-menu-dark-100",  false, 100, 0, 0xe89f4ca8312f43f8ULL },
+    { "kui-shell-menu-light-100", true,  100, 0, 0xddbd6edd414fef14ULL },
+    { "kui-shell-menu-dark-150",  false, 150, 0, 0x0dfe219f6285c3fdULL },
+    { "kui-shell-dialog-dark-100", false, 100, 1, 0x21b2b62c489f9d24ULL },
+    { "kui-shell-dialog-light-100", true, 100, 1, 0xa41d052df4ed5ae1ULL },
+    { "kui-shell-list-dark-100",  false, 100, 2, 0xe6893659b8c99935ULL },
+};
+#define SAMPLE_SHELL_GOLDENS (sizeof sample_shell_goldens / sizeof sample_shell_goldens[0])
+
+static struct sample_shell sample_shell_state(int which)
+{
+    struct sample_shell st = sample_shell_start;
+    if (which != 0) {
+        st.menu = 0;
+        st.recent = false;
+    }
+    st.dialog = which == 1;
+    st.sizes = which == 2;
+    st.tooltip = which == 2;
+    return st;
+}
+
+/* The scene as its reference pictures show it (the first frame takes the
+ * keyboard into the pop-up; the pointer is over an item of the menu). */
+static int sample_shell_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                              int which, int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 640 * (int32_t)scale / 100;
+    *h = 400 * (int32_t)scale / 100;
+    struct sample_shell st = sample_shell_state(which);
+    kui_begin(ui, *w, *h);
+    sample_shell_view(ui, &st);
+    int e = kui_end(ui);
+    if (e != 0)
+        return e;
+    if (which == 0) {
+        kui_id menu = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("file-menu"));
+        struct gfx_rect r;
+        if (!kui_rect_of(ui, kui_child_id(menu, kui_key("m-open")), &r))
+            return -ENOENT;
+        struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                                  .x = r.x + 30, .y = r.y + 10 };
+        kui_event(ui, &move);
+    }
+    return 0;
+}
+
 #endif
