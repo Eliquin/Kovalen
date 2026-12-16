@@ -2408,7 +2408,7 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   (round_trip_two_threads, not on G2c's paths: K456), 35 same. Targeted
   KTESTs 44/44 on 1, 2 and 4 CPUs (REPEAT=2), host tests. Debt
   K455-K460.
-- [ ] G4b `src/abi` follow-up (owner, 16 December 2026; after G2c): a
+- [x] G4b `src/abi` follow-up (owner, 16 December 2026; after G2c): a
   fresh outside review ("don't redesign"), checked against the code.
   True and fixed at once: abi/thread.h still said a futex is private to
   its program even in shared memory, which K42 changed (abi/memory.h
@@ -2436,7 +2436,21 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   version policy (APPS-SDK.md section 1: lock, N-1 kept until
   KOVALEN_NOTE_ABI_MIN), hwinfo's size/version rule, the reserved-field
   rule itself.
-- [ ] G3c `src/boot` follow-up (owner, 16 December 2026; after G4b): a
+  Done (wip/g4b-g3c): all five true. 1. An unwritable clear-ID word
+  (unmapped or read-only) still wakes its joiner, logged once per
+  program; threadtest clearid, KTEST
+  an_unwritable_clear_id_word_still_wakes_its_joiner (the old code slept
+  to the 5 s timeout). 2. `abiprobe reserved`: 89 rows, 79 with a
+  control call that must not be refused; it found two handlers that
+  didn't refuse: NET_WIFI_CONNECT's reserved[] and DISK_KEEP_START's
+  reserved (fixed). 3. abiprobe covers every v1 family and its main
+  errors; tests/abi-v1 holds two old-style programs from a hand-written
+  v1 header, pinned by SHA-256 and built at test time
+  (abi_v1_old_binaries_still_run). 4. APPS-SDK.md: meaning frozen within
+  a version; the growing rule for every structure. 5. MUSL.md 5.7: 28
+  rows, each checked in the code. Targeted KTESTs 26/26 on 1 and 4 CPUs
+  (REPEAT=2), host tests, fuzz-net. Debt K461-K466.
+- [x] G3c `src/boot` follow-up (owner, 16 December 2026; after G4b): a
   fresh outside review of Development (before G3b), checked against
   today's code ("don't rewrite"). 1. True: boot_info_collect_efi_runtime
   checks the EFI map's size (at most 4096 entries of at most 4 KiB) but
@@ -2459,6 +2473,15 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   EFI line. 7. Already so: pure tests (boot_input, boot_policy), QEMU
   boot tests (boot-policy, boot-stages, recovery, early fault) and the
   Legion checks are the three kinds the review asks for.
+  Done (wip/g4b-g3c): items 1-6 true. boot_efi_map_problem (the CPUID
+  physical limit, checked by subtraction; KTEST and the boot fuzzer); a
+  KASSERT refuses a worker argument on the caller's stack
+  (boot_stage_on_stack, tested); an unknown policy is release in every
+  policy function; <stddef.h>; the bootcheck line; efi_map_leftover
+  logged. docs/SECURE_BOOT.md updated. boot_/efi_ KTESTs 112/112 on 1
+  and 4 CPUs (REPEAT=2); boot-policy 18/18, boot-stage 13/13, early
+  fault, recovery, fuzz-boot. Legion: the boot log shows no new "UEFI
+  memory map" warning. Debt K467.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
@@ -2874,6 +2897,13 @@ confirming.
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it | G2c | open |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them | G2c | open |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | open |
+| K461 | sys_hwinfo refuses a non-zero 5th register (a5), while APPS-SDK.md says registers past a call's arguments are ignored. Harmless (libraries pass 0); document it as an exception or ignore a5 | G4b | open |
+| K462 | Reserved-rule table gaps: 10 rows without a control call; not tested, read only: SYS_DISPLAY_PRESENT frame.reserved (needs the foreground display), agent grants, system-only calls (SYS_SESSION, SYS_INIT, service channels) | G4b | open |
+| K463 | The old-binary check builds from a hand-written v1 header; a stronger check also builds the v1-era abiprobe from the commit where v1 was frozen (needs full git history in the test environment) | G4b | open |
+| K464 | A clear-ID word in shared memory unmapped before its thread ends: the wake uses a private key and misses a sleeper keyed by the object, which waits for its timeout (documented). Remember the futex key at THREAD_SET_CLEAR_ID / CREATE_EX time | G4b | open |
+| K465 | A socket send after shutdown or reset gives -EPIPE but no SIGPIPE (Linux sends one unless MSG_NOSIGNAL); decide whether the musl layer matches Linux | G4b | open |
+| K466 | musl's getrandom returns EAGAIN while the generator is not yet seeded, even without GRND_NONBLOCK (Linux blocks) | G4b | open |
+| K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
