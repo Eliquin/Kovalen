@@ -42,7 +42,16 @@
  * Key releases and other mouse events mean nothing to a text console and
  * are dropped. The bytes wait in a ring buffer until someone reads them; a
  * whole sequence is dropped if it doesn't fit, so a reader never sees half
- * an escape sequence.
+ * an escape sequence - and counted (tty_dropped_count: the shell's
+ * `input`, and SYS_INPUT_STATE's console_dropped), so lost typing is seen.
+ *
+ * A reader is woken when the buffer goes from empty to not empty (it
+ * sleeps only while head == tail, under tty_lock), not for every byte.
+ *
+ * Ctrl+C after Ctrl+Alt+Backspace (G8b): while the input hub's barrier
+ * stands (input.h), Ctrl+C is an interrupt in every console mode - a
+ * program that switched CONSOLE_SIGNALS off and then hung must not keep
+ * the shell from ending it (tty_force_signals).
  */
 #include "input/tty.h"
 #include "sync/spinlock.h"
@@ -59,9 +68,14 @@ static char buffer[TTY_BUFFER_SIZE];
 static unsigned head, tail;             /* write at head, read at tail */
 static struct spinlock tty_lock = SPINLOCK_INIT("tty input");
 static struct wait_queue readers = WAIT_QUEUE_INIT(readers, "console input");
-static volatile uint64_t interrupt_presses;
+/* Atomics (relaxed: counters; each one stands alone): Ctrl+C presses,
+ * and whole key sequences dropped for want of room. */
+static uint64_t interrupt_presses;
+static uint64_t dropped_sequences;
 /* The real console's CONSOLE_* mode flags (tty_set_modes). */
 static volatile uint32_t key_modes = CONSOLE_MODE_DEFAULT;
+/* The input hub's barrier stands: Ctrl+C always interrupts. */
+static bool force_signals;
 
 /* ----------------------------------------------------- translation -- */
 
@@ -224,6 +238,11 @@ void tty_set_modes(uint32_t modes)
     __atomic_store_n(&key_modes, modes, __ATOMIC_RELEASE);
 }
 
+void tty_force_signals(bool on)
+{
+    __atomic_store_n(&force_signals, on, __ATOMIC_RELEASE);
+}
+
 /* ------------------------------------------------------- scrollback -- */
 
 #define WHEEL_LINES 3
@@ -289,29 +308,47 @@ void tty_deliver(const struct input_event *event)
         return;
     char bytes[TTY_SEQUENCE_MAX];
     bool interrupt;
-    size_t n = tty_translate_mode(event, bytes, &interrupt,
-                                  __atomic_load_n(&key_modes, __ATOMIC_ACQUIRE));
+    uint32_t modes = __atomic_load_n(&key_modes, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&force_signals, __ATOMIC_ACQUIRE))
+        modes |= CONSOLE_SIGNALS;
+    size_t n = tty_translate_mode(event, bytes, &interrupt, modes);
     /* Scrolled back and a key that means something: back to the bottom
      * (the key still goes on). Shift on its own etc. types nothing. */
     if ((n > 0 || interrupt) && screen_scrollback_offset() > 0)
         console_scroll(INT64_MIN);
     if (interrupt) {
-        interrupt_presses++;
+        __atomic_add_fetch(&interrupt_presses, 1, __ATOMIC_RELAXED);
         return;
     }
     if (n == 0)
         return;
+    tty_push(bytes, n);
+}
 
+bool tty_push(const char *bytes, size_t n)
+{
+    if (n == 0)
+        return true;
     uint64_t flags = spin_lock_irqsave(&tty_lock);
-    /* One slot always stays empty, to tell "full" from "empty". */
-    if (used() + n < TTY_BUFFER_SIZE) {
+    /* One slot always stays empty, to tell "full" from "empty". (n is
+     * small - a key's sequence - but checked against the whole size, so
+     * no n can wrap the sum.) */
+    bool fits = n < TTY_BUFFER_SIZE && used() + n < TTY_BUFFER_SIZE;
+    if (fits) {
+        bool was_empty = head == tail;
         for (size_t i = 0; i < n; i++) {
             buffer[head] = bytes[i];
             head = (head + 1) % TTY_BUFFER_SIZE;
         }
-        wait_queue_wake_all(&readers);
+        /* Only the first bytes wake: with bytes already there, no reader
+         * sleeps (it sleeps only while head == tail). */
+        if (was_empty)
+            wait_queue_wake_all(&readers);
+    } else {
+        __atomic_add_fetch(&dropped_sequences, 1, __ATOMIC_RELAXED);
     }
     spin_unlock_irqrestore(&tty_lock, flags);
+    return fits;
 }
 
 long tty_read(char *out, size_t max, bool interruptible)
@@ -360,5 +397,10 @@ void tty_discard_input(void)
 
 uint64_t tty_interrupt_count(void)
 {
-    return interrupt_presses;
+    return __atomic_load_n(&interrupt_presses, __ATOMIC_RELAXED);
+}
+
+uint64_t tty_dropped_count(void)
+{
+    return __atomic_load_n(&dropped_sequences, __ATOMIC_RELAXED);
 }

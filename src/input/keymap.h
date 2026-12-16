@@ -34,7 +34,9 @@ struct keymap_state {
  * first; usually 0). Updates `state` for dead keys.
  *
  * With Ctrl or Alt held, dead keys are not dead: shortcuts get the plain
- * character, and the pending accent is kept for later.
+ * character, and the pending accent is kept for later. A key that types
+ * nothing (arrows, F-keys, Enter, Esc, the keypad without Num Lock)
+ * forgets a pending accent; a keypad character types it first.
  */
 void keymap_translate(const struct keymap *map, struct keymap_state *state,
                       uint16_t key, uint32_t modifiers,

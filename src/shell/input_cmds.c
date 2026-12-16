@@ -4,7 +4,10 @@
  *   keymap          list the keyboard layouts, marking the current one
  *   keymap de       switch to the German layout (takes effect at once)
  *   input           what devices were found, where the pointer is, which
- *                   modifiers and locks are on, how many events so far
+ *                   modifiers and locks are on, how many events so far;
+ *                   who has the keyboard (the program, its agent, the
+ *                   secure screen or a lock), a program barred by
+ *                   Ctrl+Alt+Backspace, and the console's dropped typing
  */
 #include "shell/input_cmds.h"
 #include "input/input.h"
@@ -14,6 +17,7 @@
 #include "lib/string.h"
 #include "proc/cred.h"
 #include "proc/syscall_input.h"
+#include "session/session.h"
 
 void cmd_keymap(const char *args)
 {
@@ -37,8 +41,11 @@ void cmd_keymap(const char *args)
     }
     name[length] = '\0';
     struct cred me = cred_current();
-    if (!input_may_configure(&me)) {    /* as SYS_INPUT_CONFIG (audit 2) */
-        kprintf("keymap: only the person logged in, or root, may change the layout\n");
+    /* As SYS_INPUT_CONFIG (audit 2, G8b): the person typed this at the
+     * shell, which is the console's foreground. */
+    const char *why;
+    if (input_may_configure(&me, true, &why) < 0) {
+        kprintf("keymap: %s\n", why);
         return;
     }
     if (input_set_layout(name) < 0) {
@@ -55,7 +62,11 @@ void cmd_input(const char *args)
     /* What is being typed only for root, as for programs (audit 2). */
     struct cred me = cred_current();
     bool root = cred_is_root(&me);
+    struct cred session;
+    bool names = root || (session_user(NULL, 0, &session) && session.uid == me.uid);
     input_get_state_for(&s, 0, root);
+    struct input_owner o;
+    input_get_owner(&o, names);
 
     kprintf("Keyboard: %s, layout %s\n",
             (s.devices & INPUT_DEVICE_KEYBOARD) ? "PS/2" : "none", s.layout);
@@ -76,6 +87,27 @@ void cmd_input(const char *args)
             (s.modifiers & MOD_CAPS_LOCK) ? "on" : "off",
             (s.modifiers & MOD_NUM_LOCK) ? "on" : "off",
             (s.modifiers & MOD_SCROLL_LOCK) ? "on" : "off");
+    /* Who has it (the record programs read: INPUT_CONFIG_GET_OWNER). */
+    if (o.flags & INPUT_OWNER_SECURE)
+        kprintf("Owner:    the secure screen (process %ld)\n", (long)o.pid);
+    else if (o.flags & INPUT_OWNER_HOLD)
+        kprintf("Owner:    nobody: the session is locked\n");
+    else if (o.flags & INPUT_OWNER_GRAB)
+        kprintf("Owner:    process %ld%s%s%s", (long)o.pid,
+                o.name[0] != '\0' ? " (" : "", o.name,
+                o.name[0] != '\0' ? ")" : "");
+    else
+        kprintf("Owner:    the console");
+    if ((o.flags & (INPUT_OWNER_SECURE | INPUT_OWNER_HOLD)) == 0) {
+        if ((o.flags & INPUT_OWNER_GRAB) && o.agent != 0)
+            kprintf(", running as agent %u", o.agent);
+        kprintf("\n");
+    }
+    if (o.flags & INPUT_OWNER_BARRED)
+        kprintf("Barred:   process %ld (Ctrl+Alt+Backspace) and its programs, until the "
+                "foreground is handed over\n", (long)o.barred_pid);
+    kprintf("Console:  %lu key sequence(s) dropped (its buffer was full)\n",
+            (unsigned long)o.console_dropped);
     if (!root) {
         kprintf("Keys down, pointer and events: root only\n");
         return;

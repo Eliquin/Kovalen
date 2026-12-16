@@ -107,6 +107,7 @@
 #include "fs/diskservice.h"
 #include "session/homes.h"
 #include "session/secure.h"
+#include "security/agents.h"
 #include "proc/accounts.h"
 #include "fs/diskman.h"
 #include "proc/signal.h"
@@ -743,6 +744,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     logkeep_start();                    /* the log on the system disk too */
     security_service_init();
     session_secure_start();             /* Ctrl+Alt+Del and the lock */
+    agents_stop_key_start();            /* Ctrl+Alt+Pause: every agent paused */
     start_process_one();
     session_console_thread();
 }

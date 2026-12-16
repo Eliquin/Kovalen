@@ -91,6 +91,18 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     EXPECT(syscall1(SYS_CLIPBOARD_INFO, &clip), -EACCES);
     EXPECT(port_lookup("init"), -EACCES);
     EXPECT(socket_create(SOCKET_STREAM, 0), -EACCES);
+    /* The console (G8b): it may write to it, not read what the person
+     * types there, nor change its mode (Ctrl+C, echo). */
+    char key;
+    EXPECT(console_read_timeout(&key, 1, 1), -EACCES);
+    struct console_mode mode;
+    EXPECT(console_mode(CONSOLE_MODE_GET, &mode), 0);
+    EXPECT(console_mode(CONSOLE_MODE_SET, &mode), -EACCES);
+    EXPECT(console_mode(CONSOLE_MODE_SET_FLUSH, &mode), -EACCES);
+    /* Nor the keyboard itself, nor who has it. */
+    struct input_owner owner;
+    EXPECT(input_owner_get(&owner), -EACCES);
+    EXPECT(syscall1(SYS_INPUT_OPEN, 0), -EACCES);
     /* It changes no agent, itself included. */
     EXPECT(agent_create("agenttest-x", AGENT_OWNER_SELF), -EPERM);
     EXPECT(agent_stop(me.id), -EPERM);

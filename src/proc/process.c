@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/syscall_input.h"
 #include "net/netaccess.h"
 #include "proc/pipe.h"
 #include "sched/rgroup.h"
@@ -736,6 +737,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     p->thread_count = 1;
     total_threads++;
     spin_unlock_irqrestore(&process_lock, flags);
+    if (flags_in & SPAWN_FOREGROUND)
+        input_foreground_handed_over(p->pid);   /* as process_set_foreground */
 
     /* Its standard handles, before its first instruction (its table can
      * only be reached through its own threads). */
@@ -1889,6 +1892,9 @@ void process_set_foreground(int64_t pid)
     foreground_pid = pid;
     wait_queue_wake_all(&foreground_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
+    /* A hand-over by the person lifts the input's barrier (G8b H1;
+     * proc/syscall_input.c), unless it is the barred program's own. */
+    input_foreground_handed_over(pid);
 }
 
 /* Is `p`, or one of its ancestors, the foreground process? */
