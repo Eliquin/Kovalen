@@ -148,12 +148,19 @@ includes it:
 | `FFMPEG_CFLAGS`, `FFMPEG_LIBS`, `FFMPEG_DEPS` | to compile and link against FFmpeg |
 | `FFMPEG_LICENSE`, `FFMPEG_LGPL` | FFmpeg's `LICENSE.md` and `COPYING.LGPLv2.1` |
 | `DAV1D_VERSION`, `DAV1D_SHA256`, `DAV1D_COPYING` | the same for dav1d |
+| `KV_TLS_LIBS`, `KV_TLS_DEPS` | TLS (`kv_tls.h`, docs/TLS.md): `libkvtls.a` (kv_tls and Mbed TLS) with the bridge; link it last |
+| `MBEDTLS_VERSION`, `MBEDTLS_LICENSE` | Mbed TLS's version and its licence file |
 
 The file is rewritten only when its contents change, so an app's rules
 can depend on it. An app that links FFmpeg statically must carry
 FFmpeg's licence and a note saying where the exact source is and how to
 relink it (LGPL 2.1, section 6). The Video Player's `SOURCE.txt.in` is
 the model for that note.
+
+An app that links `KV_TLS_LIBS` carries Mbed TLS's licence
+(`MBEDTLS_LICENSE`, Apache-2.0) in its package. It gets TLS 1.2/1.3 with
+the system's root list and checks it can't switch off (docs/TLS.md
+section 4): `kv_tls.h` has no option to skip a certificate or name check.
 
 ### The package
 

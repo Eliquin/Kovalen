@@ -2142,6 +2142,39 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   small `kv_tls` API for apps; fuzzers on the record and handshake
   parsers (Mbed TLS's own plus ours), tests against a local TLS server
   in QEMU, and the cost measured (handshake time, MB/s).
+  **Built (16 December 2026, branch wip/g7c-tls; docs/TLS.md):** Mbed
+  TLS 3.6.8 (the LTS line; the tarball's files compared with git tag
+  v3.6.8) and Mozilla's 113 roots of 2026-12-03, both SHA-256 pinned and
+  re-checked each time the build uses them. kv_tls (user/include/
+  kv_tls.h) in libkvtls.a: TLS 1.2/1.3 client, ECDHE + AEAD only,
+  VERIFY_REQUIRED set once inside the library, randomness only from the
+  READY generator (fails closed), the clock rule, a cut connection is
+  KV_TLS_E_TRUNCATED. `fetch` is a musl program with https:// (exit 6
+  when TLS refuses; no https -> http redirect). /res/certs/roots.pem on
+  every image; the tests' own authority, made at build time, only on test
+  images. In the app SDK as KV_TLS_LIBS. For the person and for agents
+  (docs/AI.md 3.1): every refusal is one KV_TLS_E_* code plus a sentence
+  naming the rule; no program can loosen a rule.
+  Reviews: our own read, and an independent fresh-agent review (security
+  code). Its points, checked against the code: TRUE and fixed - a TCP
+  close without close_notify read as a proper end (mbedtls_ssl_read
+  returns 0 for it; the critical one; the e2e cut case now sends a clean
+  FIN and fails), the build not re-checking hashes, size-0 reads,
+  -ETIMEDOUT taken as a time-out, deadlines able to wrap, errors not
+  sticky, the random-failure flag shared, fetch's chunked match, 1xx and
+  Location-less 3xx, relative redirects. TRUE, pre-existing, left: fetch
+  names the file from the final URL and truncates it before the download
+  (K480). No point was wrong. The QEMU runs found two more, fixed: three
+  roots signed with SHA-1 didn't parse (SHA-1 now built for parsing
+  only), and TLS 1.3 to RSA servers failed (RSA-PSS was missing).
+  Tests: `make test-one KTEST=net_tools_end_to_end_with_the_host` passes
+  (tlstest unit, Mbed TLS's self-test, 3 good servers, fetch https 3 MB
+  SHA-256 checked, cut and proper ends, no downgrade, 10 refusals each
+  for its own reason); `make fuzz-tls-quick` (4 fuzzers). Cost in QEMU
+  (not the Legion): a full handshake 37 ms (TLS 1.3, RSA-2048 chain) and
+  41 ms (TLS 1.2, ECDSA), 16-17 MB/s. For the Legion: fetch https:// from
+  real sites over Wi-Fi, the real cost with AES-NI, fetch right after
+  boot. Open: K477-K480.
 - [ ] G8 `src/security` and `src/session` (owner, 15 December 2026: these
   two now; `src/shell`, `src/input`, `src/lib`, `src/test` are G8b)
   Plan agreed with the owner (two outside reviews checked against the
@@ -2978,6 +3011,7 @@ confirming.
 | K476 | A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts | Randomness | open |
 | K477 | TLS checks no revocation (no CRL, no OCSP, no OCSP stapling): a stolen server key with a revoked certificate is still accepted until the certificate expires. Mozilla's own answer for most cases is CRLite; for Kovalen, OCSP stapling (the server sends the proof, no extra connection) is the first step - Mbed TLS 3.6 has no client support for it, so it waits for Mbed TLS 4 or a small parser of our own, fuzzed (docs/TLS.md section 9) | TLS (G7c) | open |
 | K478 | No TLS session resumption (tickets are not compiled in): every connection is a full handshake. Measure first (tlstest bench); add tickets only if a real app reconnects often | TLS (G7c) | open (measure) |
+| K480 | `fetch` (older than G7c) names the saved file from the final, redirected URL, and truncates an existing file before the download starts (deleting it if the transfer fails): download to NAME.part and rename on success, and keep the name from the address the person typed | fetch | open |
 | K479 | Only `fetch` and apps through the SDK use TLS; musl's own `getaddrinfo`/BSD-socket programs (a ported curl, say) would need kv_tls's BIO over a BSD socket - kv_tls_start takes a Kovalen socket handle today | TLS (G7c) | later |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 

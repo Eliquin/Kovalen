@@ -2233,6 +2233,13 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 - [zlib](https://zlib.net/) 1.3.1 by Jean-loup Gailly and Mark Adler
   (zlib license): its own `minigzip`, built unchanged with musl; fetched
   with its SHA-256 by `tools/fetch_zlib.sh`, never committed.
+- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6.8 by the Mbed TLS
+  contributors (Trusted Firmware; Apache-2.0): TLS for `fetch https://`
+  and apps (docs/TLS.md), built unchanged with musl; fetched with its
+  checksum by `tools/fetch_mbedtls.sh`, never committed.
+- Mozilla's root certificates (MPL-2.0), as curl's project extracts them:
+  `/res/certs/roots.pem`, unchanged; fetched with its checksum by
+  `tools/fetch_cacerts.sh`, never committed.
 - [SQLite](https://sqlite.org/) 3.55.0 by D. Richard Hipp and
   contributors (public domain): its own `sqlite3` shell, built unchanged
   with musl; fetched with its checksum by `tools/fetch_sqlite.sh`, never

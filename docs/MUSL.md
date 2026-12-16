@@ -150,13 +150,19 @@ tools/kovalen-musl-gcc -O2 -o prog prog.c
   only its KTEST (below), which runs when that `tcc.kapp` is on the test
   disk. The licences of the musl programs on the stick are in
   `/res/licenses` (`tools/make_licenses.sh`, PLAN.md K259).
+* `tools/fetch_mbedtls.sh` fetches Mbed TLS 3.6.8 and
+  `tools/fetch_cacerts.sh` Mozilla's root list (both SHA-256 checked);
+  `user/musl/mbedtls.mk` builds `libkvtls.a` (kv_tls and Mbed TLS),
+  `fetch` (a musl program since G7c: it links TLS; the bridge gained
+  `sockets.c`, `dns_client.c` and `src/lib`'s `dns.c` and `sha256.c` for
+  it), `tlstest` and `tlsselftest`. docs/TLS.md has the whole design.
 * `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch FFmpeg 9.1
   and dav1d 1.5.5; `user/musl/ffmpeg.mk` builds them as static libraries
   for programs to link, and `avtest` (section 8.5).
 * Programs built with musl that ship on the test ISO are listed in
   `MUSL_PROGRAMS` in the GNUmakefile (stripped and hashed like every
   program); those in `MUSL_SHIPPED` - `lua`, `minigzip`, `sqlite3`,
-  `muslbench`, `muslwindow`, `muslframes` - go on the user's stick too,
+  `muslbench`, `muslwindow`, `muslframes`, `fetch` - go on the user's stick too,
   the rest are test-only (avtest too, since K332: the Video Player is an app). Building either ISO therefore needs the
   tarballs: `make` fetches them once.
 

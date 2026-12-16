@@ -169,5 +169,9 @@ time. Different threads may each have their own connections.
   Wi-Fi (real chains, RSA and ECDSA, OCSP-stapled servers), the
   handshake time and MB/s with AES-NI, and `fetch` right after boot while
   the generator may still be warming up.
-- No revocation checking (CRL/OCSP) yet, and no session resumption:
-  PLAN.md debt rows K477 and K478.
+- No revocation checking (CRL/OCSP) yet, no session resumption, and BSD-
+  socket programs can't use kv_tls yet: PLAN.md K477, K478, K479.
+- Measured in QEMU only (16 December 2026): a full handshake 37 ms on
+  average (TLS 1.3, RSA-2048 chain, X25519; worst 94 ms) and 41 ms
+  (TLS 1.2, ECDSA P-256); a 3 MB download at 16-17 MB/s. The Legion's
+  numbers replace these.
