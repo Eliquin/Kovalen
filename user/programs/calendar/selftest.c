@@ -839,10 +839,10 @@ static void test_app_model(void)
  * headless and hashed (golden.h; PLAN.md TK1): the look kui must keep when
  * Calendar moves to it (TK4). A changed hash is printed with the new
  * number; the picture is looked at (--golden-out) before it is changed. */
-#define GOLDEN_CALENDAR_MONTH   0x0ull
-#define GOLDEN_CALENDAR_WEEK    0x0ull
-#define GOLDEN_CALENDAR_DAY     0x0ull
-#define GOLDEN_CALENDAR_EDITOR  0x0ull
+#define GOLDEN_CALENDAR_MONTH   0xef4b21b4615459f8ull
+#define GOLDEN_CALENDAR_WEEK    0xfe868cfaabf0a511ull
+#define GOLDEN_CALENDAR_DAY     0x7c412a827aed845aull
+#define GOLDEN_CALENDAR_EDITOR  0x4e1372e2aedb4d5bull
 
 static const char picture_events[] =
     "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"

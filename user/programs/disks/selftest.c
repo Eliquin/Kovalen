@@ -639,8 +639,8 @@ static void test_ext4(void)
  * look kui must keep when Disks moves to it (TK4). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
  * before the number here is changed. */
-#define GOLDEN_DISKS_EMPTY      0x0ull
-#define GOLDEN_DISKS_LAYOUT     0x0ull
+#define GOLDEN_DISKS_EMPTY      0x0a65f9a76385b6f3ull
+#define GOLDEN_DISKS_LAYOUT     0x616317ed4d0c16d1ull
 
 static void picture(const char *name, const struct disk_info *disks, size_t count,
                     const struct disk_layout *l, int item, uint64_t expected)

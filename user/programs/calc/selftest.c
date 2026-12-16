@@ -697,9 +697,9 @@ static void test_random_keys(void)
  * PLAN.md TK1): the look kui must keep when the Calculator moves to it
  * (TK4). A changed hash is printed with the new number; the picture is
  * looked at (--golden-out) before the number here is changed. */
-#define GOLDEN_CALC_STANDARD    0x0ull
-#define GOLDEN_CALC_EXPRESSION  0x0ull
-#define GOLDEN_CALC_HISTORY     0x0ull
+#define GOLDEN_CALC_STANDARD    0xe40879caa56c07ecull
+#define GOLDEN_CALC_EXPRESSION  0xde08316536a41dedull
+#define GOLDEN_CALC_HISTORY     0xf1ae51bac0425816ull
 
 static void picture(const char *name, int32_t width, int32_t height, uint64_t expected)
 {
