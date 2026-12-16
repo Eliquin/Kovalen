@@ -72,3 +72,63 @@ Sheets: `look_sheets ... 3`.
 | Card | **A** | `look_card`: `LOOK_CARD` (`#333333`), 8 px corners, `LOOK_CARD_BORDER` edge. (The survey's 10 px cards in Files, Settings and Calculator become 8) |
 | Progress bar | **A** | Settings' usage bar: 8 px tall, round ends, the track white 0x18, the fill the accent, `LOOK_WARNING` or `LOOK_DANGER` by level (the thresholds are a property of the control, so Settings' 75/90 % and Files' 85/95 % stay each app's choice) |
 | Slider | **A** | `look_slider`: a 6 px track (white 0x30), the accent fill, a near-white knob with a soft shadow that grows under the pointer, the focus ring round the knob |
+
+## Batch 4 (decided 16 December 2026): sizes, type, resource colours
+
+Sheets: `look_sheets ... 4`.
+
+**Window sizes: A, compact** (Task Manager's today), the same in every app:
+
+| Measure | Size |
+|---|---|
+| Tool bar | 48 px (status bar 28 px, menu bar 30 px: batch 3) |
+| Sidebar | 200 px wide; its items 36 px tall, 4 px apart, 8 px from its edges |
+| Page margin | 12 px between the sidebar or window edge and the content |
+| List and table rows | 28 px; column header 28 px |
+
+The other widths and heights of today's apps (sidebars 190-250, margins
+8-28, rows 22-30, bars 40-90) become these. Bigger content areas inside a
+page (a chart, a calendar's hour) are an app's own, not these tokens.
+
+**Text sizes: A.** Inter, six named sizes; nothing else is a token:
+
+| Token | Font |
+|---|---|
+| caption | Sans 11 (hints, status bars, column headers) |
+| body | Sans 13 (nearly everything) |
+| strong | Sans 13 semibold |
+| subtitle | Sans 16 semibold (dialog titles) |
+| title | Sans 20 semibold (page titles) |
+| display | Sans 28 semibold (big readouts, "42 %") |
+
+Numbers in tables and readouts use fixed-width (tabular) digits, so
+columns don't jitter (Argus's idea). Calendar's regular 20 and the other
+unnamed sizes move to these tokens when their app moves (TK4, TK7);
+Calculator's display keeps its own font (calc/display_font.c), which is
+the app's content, not a token.
+
+**One colour per resource: B (Argus's), the same in every app** (Task
+Manager, System Monitor, and any app that shows these):
+
+| Token | Colour |
+|---|---|
+| resource-cpu | `#46CFF4` cyan |
+| resource-memory | `#9B8CFF` lavender |
+| resource-disk | `#F4B446` amber |
+| resource-network | `#4FD18B` green |
+| resource-gpu | `#FF7AA8` rose |
+| resource-temperature | `#FF8B66` coral |
+
+Chosen by Argus to stay apart for red-green colour blindness. They replace
+Task Manager's graph colours (CPU = the accent, memory `#A86BE0`, disk
+`#4CC36E`, network `#E89A3C`). **Open:** Argus has no colour for sound
+(Task Manager's `#E05C8A` today) or the battery; asked 16 December 2026.
+
+## What comes next
+
+Every control and size above becomes a token in the dark theme file and a
+template of the toolkit's built-in controls (TK1-TK2). When an app moves to
+the toolkit (TK4, TK7), its windows change to this look; the difference
+from its reference picture (golden.h) is shown to the owner and accepted,
+app by app. The light theme (TK2) keeps every shape and size and changes
+only the colours.

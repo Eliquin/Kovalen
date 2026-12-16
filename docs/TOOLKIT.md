@@ -279,6 +279,12 @@ anything else about the look is open, the choice is not made alone:
 the options are shown to the owner (side by side, as images where it
 helps) and decided together, then written in the theme file.
 
+- **Amended by the owner (16 December 2026): the default look is
+  decided control by control** (docs/DEFAULT_LOOK.md). Today's apps
+  disagreed on 25 points (TK1's survey), so instead of measuring one look
+  from them, each control was drawn in today's look and an Argus-style
+  look, and the owner chose; the result is the default template. The
+  measuring below still gave the starting values and the conflicts.
 - **The default theme is measured, not designed.** In TK1 the colours,
   spacing, radii, font sizes, row heights, hover and pressed states and
   focus rings are read out of these apps and `look.h` into the dark
