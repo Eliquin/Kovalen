@@ -2382,6 +2382,35 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   (concurrent limit/cap changes while CPUs charge; newcomer fairness in
   its first 200 ms). (The review's "kernel-thread CPU time stale" is not
   so: that snapshot is of blocked threads, whose charged time is exact.)
+- [ ] G2c `src/sync` follow-up (owner, 16 December 2026): a fresh outside
+  review found no correctness defect ("harden, don't redesign"); checked
+  against the code. True: the multi-CPU spinlock limit is a fixed 5 s
+  (MULTI_CPU_TIME_LIMIT_MS) and its report gives neither the time waited
+  nor the spins, nor says plainly whether the holder is this very CPU;
+  the holder field can read 0 for a moment while a lock changes hands
+  (harmless, but the report must not read that as "free"); semaphores
+  let a newcomer take a permit before the woken waiter runs (barging),
+  and this isn't written down; no kernel test moves one futex waiter
+  between buckets again and again from several CPUs, or destroys a
+  shared object while waiters sleep on it; no counters for contention.
+  Already there: a futex in shared memory between two programs at
+  different addresses (K42, memory_test.c); the mutex FIFO handoff
+  test; the `sched_locks` and `sched_futex` benches. Plan: 1. the
+  spinlock limit a boot option (spinlock_timeout=, seconds, bounded;
+  5 s stays the default), the report with time waited, spins and holder
+  ("not recorded: changing hands" for 0), same-CPU and multi-CPU named
+  apart. 2. Semaphore fairness documented (barging allowed; a fair
+  semaphore only when something needs one). 3. Tests: repeated futex
+  requeue across CPUs; a shared object unmapped and destroyed while
+  other programs wait on its futex; mutex FIFO under continuous new
+  arrivals; semaphore longest wait under sustained arrivals; a
+  long-running SMP sync stress; each on 1, 2 and 4 CPUs. 4. Counters,
+  cheap and per CPU: spinlock contended acquisitions and wait time,
+  mutex spin successes / sleeps / handoffs, futex bucket collisions and
+  longest bucket, semaphore wait time; shown by `sched report` or
+  `boot`-style output, read with SYS_HWINFO where it fits. The mutex
+  spin budget (MUTEX_SPIN_NS, 50 us) is measured with the counters, not
+  made a knob without numbers.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
