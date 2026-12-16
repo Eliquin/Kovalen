@@ -2264,6 +2264,28 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   stress (several CPUs reporting while clients grab, release, read,
   poll), owner switching while state is read, the scancode fuzzer for
   broken sequences, queue and tty pressure; bench `input` first.
+  Done on `wip/g8b-input` (16 December 2026): Ctrl+Alt+Backspace bars the
+  program and its children until a foreground hand-over (process_set_
+  foreground or SPAWN_FOREGROUND only - not a terminal's, which a program
+  can drive); Ctrl+C always interrupts meanwhile. One lock for
+  input_get_state_for; the revoked name copied under it; `secure` and
+  the layout read under it. SYS_INPUT_CONFIG: -EBUSY under the secure
+  screen or a lock, root or the session person's foreground program,
+  repeat changes rate-limited (-EAGAIN). A new owner starts clean (dead
+  key forgotten, held keys' repeats and releases hidden); EXPOSE means
+  resync. One wake-up per burst; poll_notify keeps per-bit sleeper
+  counts; the console pointer skipped while a program has the input.
+  PS/2 Pause only E1 1D 45 / E1 9D C5 (the fuzzer checks it; the old
+  decoder fails it in 30 s). The tty drop counter. AI: the owner record
+  (INPUT_CONFIG_GET_OWNER: pid, agent, secure/hold, barred);
+  Ctrl+Alt+Pause pauses every agent and no program sees it; agents kept
+  off console input, the console mode and terminals. Bench `input` (ns):
+  key to grabber 1598 -> 1444, with 64 pollers 2551 -> 1446, motion 5088
+  -> 930, state_for 183 -> 136, scancode 37.5 -> 19.0; nothing worse.
+  Tests: input/console/secure set 106/106 on 1 and 4 CPUs (REPEAT=2;
+  one rerun 105/106: K435, fails on the base too), agents/console/
+  terminal 56/56 on both, desktop set 44/44, host tests, scancode fuzzer
+  10 minutes. For the Legion: K438.
 - [ ] G8c `src/lib` (owner, 16 December 2026; `src/shell` and `src/test`
   are G8d). An outside review from before G1, checked against today's
   code: the random generator is already done (G4: ChaCha20 DRBG, READY,
@@ -2677,6 +2699,11 @@ confirming.
 | K431 | FAT32's name lookup reads a folder from its start (dir_lookup_named): deleting or creating n names in one folder costs n^2 entry reads (5,000 files ~5.5 s in QEMU); a per-volume hint would fix it | G8 session | open |
 | K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST | G8 session | open |
 | K433 | RTL8168H and AX201 don't send MSI on the Legion (K114): MSI-X for both, tried on the Legion | Legion | open (Legion) |
+| K434 | Ctrl+Alt+Pause leaves no notice on the desktop (kernel and security log only): the desktop should watch SECURITY_EVENT_AGENT | G8b | open |
+| K435 | mouse_reset_is_told_from_a_packet_by_the_silence_after_it fails repeated (REPEAT=10, 4 CPUs: 5/10 on the base): its restore after a detected reset depends on timing | G8b | open |
+| K436 | SYS_INPUT_OPEN / SYS_INPUT_CONFIG refusals carry only an error number: a reason in words, as `firewall explain` gives | G8b | open |
+| K437 | The input barrier follows parent links (a re-parented child is not recognised; it isn't in the foreground either); INPUT_CONFIG_GET_OWNER is outside an agent's allowed calls | G8b | open |
+| K438 | Legion: which Fn key gives Pause/Break; Ctrl+Alt+Pause pausing agents; the Ctrl+Alt+Backspace barrier with the desktop; Pause decoding; the repeat-rate limit from Settings | G8b | open (Legion) |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
