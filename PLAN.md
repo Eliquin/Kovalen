@@ -2324,6 +2324,21 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   memory pressure with deferred frees and pages in remote CPU caches at
   once. 3. Per-CPU cache counters (PMM and heap: hits, misses, refills,
   drains) to check the cache sizes.
+- [ ] G2b `src/sched` follow-up (owner, 16 December 2026; with G1b): a
+  fresh outside review checked against the code. 1. rgroup_commit reads
+  the memory limit once before its CAS loop: a commit already in flight
+  can land just after the limit is lowered (harmless - a lower limit
+  never takes pages back - but re-read it on every retry and document
+  that limits apply to commits that start after the change). 2. A real
+  race: rgroup_charge reads cpu_cap_permille before g->lock, so a charge
+  with a stale cap can mark the group throttled after the cap was lifted:
+  read it again under the lock. 3. Stride: a level running alone is
+  charged at most STRIDE_CAP_NS per charge and a newcomer joins at the
+  pick-time pass_now, so it can get up to ~1 s of extra preference: keep
+  pass_now current while one level runs alone. A regression test each
+  (concurrent limit/cap changes while CPUs charge; newcomer fairness in
+  its first 200 ms). (The review's "kernel-thread CPU time stale" is not
+  so: that snapshot is of blocked threads, whose charged time is exact.)
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
