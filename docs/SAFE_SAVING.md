@@ -173,6 +173,25 @@ Every program that saves a file now goes through this path:
 The loaders still understand what older builds left (`.old`/`.new`
 files, a moved-aside old file): nothing new creates them.
 
+### Logs are appended, not replaced (G8c)
+
+The security store's logs (`security.log`, `reports.log`, each agent's
+`agent-UID-NAME.log`) are the one kind of file that grows by appending:
+a whole-file replace for every line would cost the whole file each time.
+A power cut while a line is appended can leave half a line. Since G8c
+every line ends with a link in a SHA-256 chain (`lib/log_chain.h`), and
+the writer - securityk, or the kernel's `store.c` when it is not running -
+reads the end of the file before it appends: after half a line it puts a
+`'\n'` first, then a linked marker line attesting the bytes the cut left
+(`log-chain: N byte(s) after the line before were left by an interrupted
+write (sha256 ...)`), then its own lines, linked to the last whole line.
+So a cut never joins two lines, never breaks the chain, and `security
+verify` reports it as an interrupted write - while a line put in by hand
+does break it. Rotation (one rename per step, as before) keeps the chain:
+a rotated log's first line links to the last line of its old copy.
+`src/security/log_chain_test.c` cuts a line and checks all of this
+through the kernel's writer.
+
 ## 5. The tests
 
 `src/proc/safe_save_test.c` runs each saver's real save code - the

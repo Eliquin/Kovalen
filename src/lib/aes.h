@@ -12,7 +12,8 @@
  * without it a bitsliced S-box computed from its definition (no table
  * indexed by secret bytes, no branch on them) - aes.c explains both.
  * Every function is tested against FIPS 197 and RFC 3394 vectors, with
- * and without AES-NI (sha1_test.c).
+ * and without AES-NI (sha1_test.c). The bitsliced S-box is shared with
+ * AES-256 (lib/aes_xts.c, G8c): no S-box table is left in the kernel.
  */
 #ifndef LIB_AES_H
 #define LIB_AES_H
@@ -54,14 +55,39 @@ void aes128_run_encrypt(const struct aes128_run *run, const struct aes128 *aes,
                         const uint8_t in[AES_BLOCK], uint8_t out[AES_BLOCK]);
 
 /*
- * RFC 3394 key wrap with a 128-bit key-encryption key. `plain_size` is a
- * multiple of 8 and at least 16; the wrapped form is 8 bytes longer.
- * unwrap returns false (and zeroes `plain`) when the integrity check
- * fails - a wrong key or a damaged message.
+ * The S-box (or, with `inverse`, its inverse) applied to x[0..n), n at
+ * most AES_SBOX_LANES, all bytes at once and in constant time (aes.c:
+ * "the bitsliced S-box"). For AES-128 here and AES-256 in aes_xts.c,
+ * which runs four blocks through it together. More than AES_SBOX_LANES
+ * bytes is a bug in the caller: it traps.
  */
-void aes_key_wrap(const uint8_t kek[AES128_KEY], const uint8_t *plain, size_t plain_size,
-                  uint8_t *wrapped);
+#define AES_SBOX_LANES 64
+void aes_sbox_bitsliced(uint8_t *x, size_t n, bool inverse);
+
+/* The same pieces for a cipher that keeps its state bitsliced through
+ * every round (aes_xts.c: four AES-256 blocks at once, no conversion
+ * per round): 64 bytes to 8 planes (bit j of p[i] = bit i of byte j) and
+ * back, and the S-box (or its inverse) on planes. Constant-time. */
+void aes_planes_load(const uint8_t x[AES_SBOX_LANES], uint64_t p[8]);
+void aes_planes_store(const uint64_t p[8], uint8_t x[AES_SBOX_LANES]);
+void aes_planes_sbox(uint64_t p[8], bool inverse);
+
+/*
+ * RFC 3394 key wrap with a 128-bit key-encryption key. `plain_size` is a
+ * multiple of 8, at least 16 and at most AES_KEY_WRAP_MAX; the wrapped
+ * form is 8 bytes longer. wrap returns false, writing nothing, for any
+ * other size (until G8c a size not a multiple of 8 lost its last bytes
+ * without a word); unwrap returns false for a size that can't be a
+ * wrapped key (not a multiple of 8, under 24, over AES_KEY_WRAP_MAX + 8),
+ * writing nothing, and false (with `plain` zeroed) when the integrity
+ * check fails - a wrong key or a damaged message. The limit is far above
+ * what WPA2 wraps (a group key and its KDEs: tens of bytes in a frame of
+ * at most 512) and keeps the 6n steps' counter and the time bounded.
+ */
+#define AES_KEY_WRAP_MAX 4096
+bool aes_key_wrap(const uint8_t kek[AES128_KEY], const uint8_t *plain, size_t plain_size,
+                  uint8_t *wrapped) __attribute__((warn_unused_result));
 bool aes_key_unwrap(const uint8_t kek[AES128_KEY], const uint8_t *wrapped,
-                    size_t wrapped_size, uint8_t *plain);
+                    size_t wrapped_size, uint8_t *plain) __attribute__((warn_unused_result));
 
 #endif

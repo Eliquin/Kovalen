@@ -99,7 +99,8 @@ static size_t wrap(const uint8_t key[16], uint8_t *plain, size_t n, uint8_t *wra
         plain[n++] = first ? 0xDD : 0;
         first = false;
     }
-    aes_key_wrap(key, plain, n, wrapped);
+    if (!aes_key_wrap(key, plain, n, wrapped))
+        abort();                        /* n was padded to a valid size above */
     return n + 8;
 }
 

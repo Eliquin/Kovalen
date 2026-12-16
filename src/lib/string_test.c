@@ -3,6 +3,7 @@
  */
 #include <stdint.h>
 #include "lib/string.h"
+#include "mm/kheap.h"
 #include "test/ktest.h"
 
 KTEST(memcpy_copies_all_sizes)
@@ -138,4 +139,56 @@ KTEST(strstr_finds_substrings)
     KCHECK(strstr("", "") != NULL);
     KCHECK(strstr("", "x") == NULL);
     KCHECK(strstr("aab", "ab") != NULL);
+}
+
+/* G8c: memmove decides its direction on the addresses as integers - C
+ * leaves `<` between pointers into different objects undefined, and a
+ * memmove's two areas are often just that. Two separate blocks both
+ * ways round, and one block overlapping both ways. (The thorough checks
+ * - every size and offset, random cases up to 1 MiB, both builds of
+ * string.c, with the sanitizers - run on the build machine:
+ * tests/host/string_test.c.) */
+KTEST(memmove_between_separate_blocks_and_within_one)
+{
+    uint8_t *a = kmalloc(4096), *b = kmalloc(4096);
+    KCHECK(a != NULL && b != NULL);
+    if (a == NULL || b == NULL) {
+        kfree(a);
+        kfree(b);
+        return;
+    }
+    for (int i = 0; i < 4096; i++) {
+        a[i] = (uint8_t)(i * 7);
+        b[i] = 0;
+    }
+    /* Two blocks, both ways round: a plain copy whichever is higher. */
+    size_t sizes[] = { 0, 1, 15, 16, 17, 100, 4000 };
+    bool same = true;
+    for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        size_t n = sizes[k];
+        memmove(b + 3, a + 5, n);
+        for (size_t i = 0; i < n; i++)
+            same = same && b[3 + i] == (uint8_t)((5 + i) * 7);
+        memmove(a + 7, b + 3, n);
+        for (size_t i = 0; i < n; i++)
+            same = same && a[7 + i] == (uint8_t)((5 + i) * 7);
+        for (int i = 0; i < 4096; i++)
+            a[i] = (uint8_t)(i * 7);
+    }
+    KCHECK(same);
+    /* Within one block, overlapping both ways. */
+    memmove(a + 100, a + 50, 1000);         /* up: back first */
+    bool up = true;
+    for (int i = 0; i < 1000; i++)
+        up = up && a[100 + i] == (uint8_t)((50 + i) * 7);
+    for (int i = 0; i < 4096; i++)
+        a[i] = (uint8_t)(i * 7);
+    memmove(a + 50, a + 100, 1000);         /* down: front first */
+    bool down = true;
+    for (int i = 0; i < 1000; i++)
+        down = down && a[50 + i] == (uint8_t)((100 + i) * 7);
+    kfree(a);
+    kfree(b);
+    KCHECK(up);
+    KCHECK(down);
 }

@@ -85,6 +85,13 @@ static void compress(struct blake2b *s, const uint8_t block[BLAKE2B_BLOCK], int 
     }
     for (int i = 0; i < 8; i++)
         s->h[i] ^= v[i] ^ v[i + 8];
+    /* The block and the working state are secrets when the data is (the
+     * random generator hashes its key into its pool, lib/random.c): wiped
+     * through volatile, so the compiler can't drop it as dead (G8c). This
+     * file is in the boot fuzzer too, so no secure_zero from sha256.c. */
+    volatile uint64_t *wipe_m = m, *wipe_v = v;
+    for (int i = 0; i < 16; i++)
+        wipe_m[i] = wipe_v[i] = 0;
 }
 
 static void count(struct blake2b *s, size_t n)

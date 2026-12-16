@@ -76,8 +76,23 @@ int64_t time_to_unix(const struct date_time *dt)
     return days * SECONDS_PER_DAY + dt->hour * 3600 + dt->minute * 60 + dt->second;
 }
 
+/*
+ * The range time_from_unix gives dates for: 0000-01-01 00:00:00 to
+ * 9999-12-31 23:59:59 (G8c). A time outside it - a clock chip or a disk
+ * or a network packet saying something absurd - is clamped to the
+ * nearest end: the year stays a 4-digit one (time_format's fixed 23
+ * characters hold, and no int32_t ever has to take a 64-bit year), and
+ * the date stays a real one. time_to_unix of these two dates.
+ */
+#define TIME_UNIX_MIN (-62167219200ll)
+#define TIME_UNIX_MAX (253402300799ll)
+
 void time_from_unix(int64_t seconds, struct date_time *dt)
 {
+    if (seconds < TIME_UNIX_MIN)
+        seconds = TIME_UNIX_MIN;
+    else if (seconds > TIME_UNIX_MAX)
+        seconds = TIME_UNIX_MAX;
     /* Split into whole days and the seconds within the day, rounding DOWN
      * also for negative numbers (C's / rounds towards zero). */
     int64_t days = seconds / SECONDS_PER_DAY;

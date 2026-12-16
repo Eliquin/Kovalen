@@ -76,6 +76,12 @@
  *                                                           their contained workers: each
  *                                                           one's start, end, deadline and
  *                                                           outcome (see "boot stages" below)
+ *   HWINFO_LOG_ENTRIES  struct hwinfo_log_entries  from     the kernel log as records (root
+ *                                                           only): sequence, time, level,
+ *                                                           source and text of up to 64
+ *                                                           messages with sequence >= index
+ *                                                           (0: from the oldest kept); see
+ *                                                           "the log as records" below
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -179,7 +185,8 @@
 #define HWINFO_WAKEUPS      16u     /* ... what wakes the processors         */
 #define HWINFO_APP_ENERGY   17u     /* ... estimated energy per program      */
 #define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
-#define HWINFO_OP_COUNT     19u
+#define HWINFO_LOG_ENTRIES  19u     /* the kernel log as records (G8c)       */
+#define HWINFO_OP_COUNT     20u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -1760,5 +1767,67 @@ struct hwinfo_boot_stages {
 _Static_assert(sizeof(struct hwinfo_boot_stages) ==
                40 + 144 * HWINFO_BOOT_STAGES_MAX + 48 * HWINFO_BOOT_WORKERS_MAX,
                "struct hwinfo_boot_stages is ABI");
+
+/*
+ * THE LOG AS RECORDS (HWINFO_LOG_ENTRIES, G8c; docs/AI.md 3.1). The same
+ * history HWINFO_LOG gives as text (which stays as it was), as fields a
+ * program reads without parsing screen lines - what an agent passes on
+ * when it explains what went wrong. Root only (-EPERM), as HWINFO_LOG.
+ *
+ *   index      the first sequence wanted: entries[] holds up to
+ *              HWINFO_LOG_ENTRIES_MAX messages with sequence >= index,
+ *              oldest first (0: from the oldest still kept). To read on,
+ *              ask again with the last entry's sequence + 1; count 0 means
+ *              nothing newer yet.
+ *   sequence   1, 2, 3 ... over the boot, one per message, also for one
+ *              the history had no room for: a jump in the numbers is a
+ *              message that was not kept (first_kept and boot_lost say
+ *              how many), never a silent loss.
+ *   source     the subsystem or program it is about ("Timer", "Wi-Fi",
+ *              "files[12] uid 1000"), taken from the message's own
+ *              "source: " start; a detail line has its message's. Empty
+ *              when the message names none.
+ *   text       the message without "source: "; HWINFO_LOG_ENTRY_CUT when
+ *              it was longer than the history keeps.
+ * The boot's messages are kept for good; later ones take turns in the
+ * rest of the history (lib/klog.h).
+ */
+#define HWINFO_LOG_ENTRIES_MAX  64
+#define HWINFO_LOG_SOURCE       32          /* with its '\0'                     */
+#define HWINFO_LOG_TEXT         160         /* with its '\0'                     */
+
+/* hwinfo_log_entry.level */
+#define HWINFO_LOG_OK           0           /* [  OK  ] a step worked            */
+#define HWINFO_LOG_INFO         1           /* [ INFO ] worth knowing            */
+#define HWINFO_LOG_WARN         2           /* [ WARN ] missing or odd           */
+#define HWINFO_LOG_FAIL         3           /* [FAILED] should work and does not */
+#define HWINFO_LOG_DETAIL       4           /* more about the message before     */
+
+/* hwinfo_log_entry.flags */
+#define HWINFO_LOG_ENTRY_CUT    (1u << 0)   /* the text was cut to fit           */
+#define HWINFO_LOG_ENTRY_BOOT   (1u << 1)   /* logged during the boot            */
+
+struct hwinfo_log_entry {
+    uint64_t sequence;
+    uint64_t time_ms;                       /* uptime when it was logged          */
+    uint8_t  level;                         /* HWINFO_LOG_*                       */
+    uint8_t  flags;                         /* HWINFO_LOG_ENTRY_*                 */
+    uint8_t  reserved[6];
+    char     source[HWINFO_LOG_SOURCE];
+    char     text[HWINFO_LOG_TEXT];
+};
+_Static_assert(sizeof(struct hwinfo_log_entry) == 216, "struct hwinfo_log_entry is ABI");
+
+struct hwinfo_log_entries {
+    struct hwinfo_header h;
+    uint64_t first_kept;                    /* the oldest sequence still kept     */
+    uint64_t next;                          /* the sequence the next message gets */
+    uint64_t boot_lost;                     /* boot messages the history lost     */
+    uint32_t count;                         /* entries[0..count)                  */
+    uint32_t reserved;
+    struct hwinfo_log_entry entries[HWINFO_LOG_ENTRIES_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_log_entries) == 48 + 216 * HWINFO_LOG_ENTRIES_MAX,
+               "struct hwinfo_log_entries is ABI");
 
 #endif

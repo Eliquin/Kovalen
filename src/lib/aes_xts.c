@@ -5,74 +5,32 @@
  * rounds for AES-128; the steps are the same). Its key schedule makes 60
  * 4-byte words from the key: every 8th word goes through RotWord, SubWord
  * and a round constant, and the 4th of each 8 through SubWord alone.
+ *
+ * The software path (no AES-NI) is constant-time since G8c: SubBytes is
+ * lib/aes.c's bitsliced S-box, computed, never looked up - until then a
+ * 256-byte table indexed by secret bytes (read whole before each round,
+ * which hides most but not all of the cache's evidence), built at first
+ * use by whichever thread came first (two at once raced on it). XTS's
+ * blocks within a unit are independent once their tweaks are known, so
+ * the software path runs four of them together, kept bitsliced through
+ * all 14 rounds ("four blocks, bitsliced" below): the S-box's work per
+ * block is a quarter, and ShiftRows and MixColumns are a few masks and
+ * shifts on whole planes.
  */
 #include "lib/aes_xts.h"
 #include "lib/sha256.h"                 /* secure_zero */
+#include "lib/aes.h"                    /* aes_sbox_bitsliced */
 #include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/klog.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fpu.h"            /* fpu_save_legacy / fpu_restore_legacy */
 #include "sched/preempt.h"
-
-/* ------------------------------------------------------------ tables -- */
-
-static uint8_t sbox[256] __attribute__((aligned(64)));
-static uint8_t inv_sbox[256] __attribute__((aligned(64)));
-static bool tables_ready;               /* release / acquire, as in aes.c */
 
 static inline uint8_t xtime(uint8_t a)
 {
     /* No branch: the mask is 0xff when the top bit is set. */
     return (uint8_t)((a << 1) ^ (0x1b & (uint8_t)-(a >> 7)));
-}
-
-static uint8_t gmul(uint8_t a, uint8_t b)
-{
-    uint8_t r = 0;
-    for (int i = 0; i < 8; i++) {
-        r ^= (uint8_t)(a & (uint8_t)-(b & 1));
-        a = xtime(a);
-        b >>= 1;
-    }
-    return r;
-}
-
-static inline uint8_t rotl8(uint8_t x, unsigned n)
-{
-    return (uint8_t)((x << n) | (x >> (8 - n)));
-}
-
-static void build_tables(void)
-{
-    if (__atomic_load_n(&tables_ready, __ATOMIC_ACQUIRE))
-        return;
-    for (int i = 0; i < 256; i++) {
-        uint8_t a = (uint8_t)i, inv = 0;
-        if (a) {
-            uint8_t r = 1, base = a;
-            for (unsigned e = 254; e; e >>= 1) {
-                if (e & 1)
-                    r = gmul(r, base);
-                base = gmul(base, base);
-            }
-            inv = r;
-        }
-        uint8_t s = (uint8_t)(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^
-                              rotl8(inv, 4) ^ 0x63);
-        sbox[i] = s;
-        inv_sbox[s] = (uint8_t)i;
-    }
-    __atomic_store_n(&tables_ready, true, __ATOMIC_RELEASE);
-}
-
-/* Read the whole table (all 4 cache lines) so that the lookups that follow
- * find every line cached, whichever bytes they ask for. */
-static inline void preload(const uint8_t *table)
-{
-    volatile const uint8_t *t = table;
-    uint8_t sink = 0;
-    for (int i = 0; i < 256; i += 32)
-        sink ^= t[i];
-    __asm__ volatile ("" : : "r"(sink));
 }
 
 /* ----------------------------------------------------------- AES-NI -- */
@@ -194,12 +152,8 @@ static void ni_decryption_keys(struct aes256 *aes)
 
 /* ---------------------------------------------------------- software -- */
 
-static void sub_bytes(uint8_t s[16], const uint8_t *table)
-{
-    preload(table);
-    for (int i = 0; i < 16; i++)
-        s[i] = table[s[i]];
-}
+/* Up to this many blocks go through the bitsliced S-box at once. */
+#define SW_BLOCKS (AES_SBOX_LANES / 16)
 
 /* Byte i of the state is row i % 4, column i / 4. */
 static void shift_rows(uint8_t s[16])
@@ -255,27 +209,37 @@ static void add_round_key(uint8_t s[16], const uint8_t k[16])
         s[i] ^= k[i];
 }
 
-static void sw_encrypt(const struct aes256 *aes, uint8_t s[16])
+/* `blocks` (1..SW_BLOCKS) blocks at s[0..16*blocks) in place, together. */
+static void sw_encrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
 {
-    add_round_key(s, aes->enc[0]);
+    size_t n = (size_t)blocks * 16;
+    for (unsigned b = 0; b < blocks; b++)
+        add_round_key(s + 16 * b, aes->enc[0]);
     for (int round = 1; round <= AES256_ROUNDS; round++) {
-        sub_bytes(s, sbox);
-        shift_rows(s);
-        if (round != AES256_ROUNDS)
-            mix_columns(s);
-        add_round_key(s, aes->enc[round]);
+        aes_sbox_bitsliced(s, n, false);
+        for (unsigned b = 0; b < blocks; b++) {
+            shift_rows(s + 16 * b);
+            if (round != AES256_ROUNDS)
+                mix_columns(s + 16 * b);
+            add_round_key(s + 16 * b, aes->enc[round]);
+        }
     }
 }
 
-static void sw_decrypt(const struct aes256 *aes, uint8_t s[16])
+static void sw_decrypt(const struct aes256 *aes, uint8_t *s, unsigned blocks)
 {
-    add_round_key(s, aes->enc[AES256_ROUNDS]);
+    size_t n = (size_t)blocks * 16;
+    for (unsigned b = 0; b < blocks; b++)
+        add_round_key(s + 16 * b, aes->enc[AES256_ROUNDS]);
     for (int round = AES256_ROUNDS - 1; round >= 0; round--) {
-        inv_shift_rows(s);
-        sub_bytes(s, inv_sbox);
-        add_round_key(s, aes->enc[round]);
-        if (round != 0)
-            inv_mix_columns(s);
+        for (unsigned b = 0; b < blocks; b++)
+            inv_shift_rows(s + 16 * b);
+        aes_sbox_bitsliced(s, n, true);
+        for (unsigned b = 0; b < blocks; b++) {
+            add_round_key(s + 16 * b, aes->enc[round]);
+            if (round != 0)
+                inv_mix_columns(s + 16 * b);
+        }
     }
 }
 
@@ -283,7 +247,6 @@ static void sw_decrypt(const struct aes256 *aes, uint8_t s[16])
 
 void aes256_init(struct aes256 *aes, const uint8_t key[AES256_KEY])
 {
-    build_tables();
     uint8_t *w = &aes->enc[0][0];
     memcpy(w, key, AES256_KEY);
     uint8_t rcon = 1;
@@ -291,17 +254,17 @@ void aes256_init(struct aes256 *aes, const uint8_t key[AES256_KEY])
         uint8_t t[4];
         memcpy(t, w + 4 * (i - 1), 4);
         if (i % 8 == 0) {
-            preload(sbox);
+            /* RotWord, SubWord, then the round constant. */
             uint8_t first = t[0];
-            t[0] = (uint8_t)(sbox[t[1]] ^ rcon);
-            t[1] = sbox[t[2]];
-            t[2] = sbox[t[3]];
-            t[3] = sbox[first];
+            t[0] = t[1];
+            t[1] = t[2];
+            t[2] = t[3];
+            t[3] = first;
+            aes_sbox_bitsliced(t, 4, false);
+            t[0] ^= rcon;
             rcon = xtime(rcon);
         } else if (i % 8 == 4) {
-            preload(sbox);
-            for (int j = 0; j < 4; j++)
-                t[j] = sbox[t[j]];
+            aes_sbox_bitsliced(t, 4, false);
         }
         for (int j = 0; j < 4; j++)
             w[4 * i + j] = (uint8_t)(w[4 * (i - 8) + j] ^ t[j]);
@@ -323,7 +286,7 @@ void aes256_encrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
         ni_encrypt(aes->enc, s);
         aes_ni_end(&f);
     } else {
-        sw_encrypt(aes, s);
+        sw_encrypt(aes, s, 1);
     }
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
@@ -350,7 +313,7 @@ void aes256_decrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
         if (k == &copy)
             secure_zero(&copy, sizeof copy);
     } else {
-        sw_decrypt(aes, s);
+        sw_decrypt(aes, s, 1);
     }
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
@@ -391,9 +354,232 @@ static inline void xor16(uint8_t *a, const uint8_t *b)
     memcpy(a, x, 16);
 }
 
-static void xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                const uint8_t *in, uint8_t *out, bool decrypt)
+/*
+ * The sizes XTS is asked for, checked (G8c; before, a unit that was not a
+ * multiple of 16 bytes made the last block's 16-byte copy run past the
+ * unit, and a count * unit_size that wrapped around was believed).
+ * Callers are the kernel's own (block/crypt.c), so a bad size is a bug
+ * there: refused with -EINVAL and said in the kernel log, with who
+ * asked, never half done.
+ */
+static int check_request(uint64_t first, size_t unit_size, size_t count, const uint8_t *in,
+                         const uint8_t *out, void *caller)
 {
+    const char *why = NULL;
+    if (unit_size == 0 || unit_size % 16 != 0 || unit_size > AES_XTS_UNIT_MAX)
+        why = "a data unit's size must be a multiple of 16 bytes, up to AES_XTS_UNIT_MAX";
+    else if (count > SIZE_MAX / unit_size)
+        why = "count * unit size does not fit in memory";
+    else if (count > 0 && count - 1 > UINT64_MAX - first)
+        why = "the units' numbers run past 2^64";
+    else if (count > 0 && in != out) {
+        uintptr_t a = (uintptr_t)in, b = (uintptr_t)out, size = count * unit_size;
+        if (a < b + size && b < a + size)
+            why = "input and output overlap without being the same buffer";
+    }
+    if (why == NULL)
+        return 0;
+    klog_fail("AES-XTS: refused a request from %p (unit %lu bytes, %lu unit(s) from %lu): %s",
+              caller, (uint64_t)unit_size, (uint64_t)count, first, why);
+    return -EINVAL;
+}
+
+/* With AES-NI, preemption is off while its registers are in use: given
+ * back every this many units, so a long request doesn't hold this CPU. */
+#define NI_UNITS_PER_SECTION 64
+
+/* The tweak of unit `number`: its number, little-endian, encrypted with
+ * key2. */
+static void unit_tweak(const struct aes_xts *x, uint64_t number, bool hw, uint8_t t[16])
+{
+    memset(t, 0, 16);
+    for (int i = 0; i < 8; i++)
+        t[i] = (uint8_t)(number >> (8 * i));
+    if (hw)
+        ni_encrypt(x->tweak.enc, t);
+    else
+        sw_encrypt(&x->tweak, t, 1);
+}
+
+/* ------------------------------------------- four blocks, bitsliced -- */
+
+/*
+ * The software path's real work: four blocks kept as 8 planes of 64 bits
+ * through all 14 rounds (lib/aes.h, aes_planes_*), converted to bytes and
+ * back once per four blocks instead of once per round. Lane L of a plane
+ * is byte L of the four states: block L / 16, and in it row L % 4, column
+ * (L % 16) / 4. ShiftRows and MixColumns move bits between lanes of the
+ * same block, so on planes they are masks and shifts (the masks repeat
+ * every 16 bits; no shift crosses a block). The same operations whatever
+ * the data: constant-time like the S-box.
+ */
+#define REP16(x) ((uint64_t)(x) * 0x0001000100010001ull)
+
+/* Row r of every column turns left by r columns: a bit of row r moves
+ * down 4r places, or (columns before r) up 16 - 4r. */
+static inline uint64_t shift_rows_plane(uint64_t x)
+{
+    return (x & REP16(0x1111)) |
+           ((x & REP16(0x2220)) >> 4) | ((x & REP16(0x0002)) << 12) |
+           ((x & REP16(0x4400)) >> 8) | ((x & REP16(0x0044)) << 8) |
+           ((x & REP16(0x8000)) >> 12) | ((x & REP16(0x0888)) << 4);
+}
+
+static inline uint64_t inv_shift_rows_plane(uint64_t x)
+{
+    return (x & REP16(0x1111)) |
+           ((x & REP16(0x0222)) << 4) | ((x & REP16(0x2000)) >> 12) |
+           ((x & REP16(0x0044)) << 8) | ((x & REP16(0x4400)) >> 8) |
+           ((x & REP16(0x0008)) << 12) | ((x & REP16(0x8880)) >> 4);
+}
+
+/* Each lane takes the value of the row 1 (rot1) or 2 (rot2) below it in
+ * its column, wrapping round: a_{r+1}, a_{r+2}. */
+static inline uint64_t rot1(uint64_t x)
+{
+    return ((x >> 1) & REP16(0x7777)) | ((x << 3) & REP16(0x8888));
+}
+
+static inline uint64_t rot2(uint64_t x)
+{
+    return ((x >> 2) & REP16(0x3333)) | ((x << 2) & REP16(0xCCCC));
+}
+
+/* Times x in GF(2^8) on planes: a shift up one plane, and the top plane
+ * folded back in as 0x1b (bits 0, 1, 3, 4). */
+static inline void xtime_planes(uint64_t q[8], const uint64_t u[8])
+{
+    uint64_t top = u[7];
+    q[7] = u[6];
+    q[6] = u[5];
+    q[5] = u[4];
+    q[4] = u[3] ^ top;
+    q[3] = u[2] ^ top;
+    q[2] = u[1];
+    q[1] = u[0] ^ top;
+    q[0] = top;
+}
+
+/* out_r = a_r ^ (a_0 ^ a_1 ^ a_2 ^ a_3) ^ xtime(a_r ^ a_{r+1}), as
+ * mix_columns does it byte by byte. */
+static void mix_columns_planes(uint64_t p[8])
+{
+    uint64_t u[8], all[8], x[8];
+    for (int i = 0; i < 8; i++) {
+        u[i] = p[i] ^ rot1(p[i]);
+        all[i] = u[i] ^ rot2(u[i]);
+    }
+    xtime_planes(x, u);
+    for (int i = 0; i < 8; i++)
+        p[i] ^= all[i] ^ x[i];
+}
+
+/* InvMixColumns = rows r and r+2 each xored with xtime^2(a_r ^ a_{r+2}),
+ * then MixColumns (as inv_mix_columns). */
+static void inv_mix_columns_planes(uint64_t p[8])
+{
+    uint64_t w[8], w2[8];
+    for (int i = 0; i < 8; i++)
+        w[i] = p[i] ^ rot2(p[i]);
+    xtime_planes(w2, w);
+    xtime_planes(w, w2);
+    for (int i = 0; i < 8; i++)
+        p[i] ^= w[i];
+    mix_columns_planes(p);
+}
+
+/* The round keys as planes, each repeated for the four blocks. */
+struct planes_keys {
+    uint64_t k[AES256_ROUNDS + 1][8];
+};
+
+static void planes_keys_make(const struct aes256 *aes, struct planes_keys *out)
+{
+    uint8_t four[AES_SBOX_LANES];
+    for (int r = 0; r <= AES256_ROUNDS; r++) {
+        for (int b = 0; b < SW_BLOCKS; b++)
+            memcpy(four + 16 * b, aes->enc[r], 16);
+        aes_planes_load(four, out->k[r]);
+    }
+    secure_zero(four, sizeof four);
+}
+
+static inline void add_key_planes(uint64_t p[8], const uint64_t k[8])
+{
+    for (int i = 0; i < 8; i++)
+        p[i] ^= k[i];
+}
+
+/* SW_BLOCKS blocks at s[0..64) in place (fewer: the rest is padding). */
+static void planes_encrypt(const struct planes_keys *k, uint8_t s[AES_SBOX_LANES])
+{
+    uint64_t p[8];
+    aes_planes_load(s, p);
+    add_key_planes(p, k->k[0]);
+    for (int round = 1; round <= AES256_ROUNDS; round++) {
+        aes_planes_sbox(p, false);
+        for (int i = 0; i < 8; i++)
+            p[i] = shift_rows_plane(p[i]);
+        if (round != AES256_ROUNDS)
+            mix_columns_planes(p);
+        add_key_planes(p, k->k[round]);
+    }
+    aes_planes_store(p, s);
+    secure_zero(p, sizeof p);
+}
+
+static void planes_decrypt(const struct planes_keys *k, uint8_t s[AES_SBOX_LANES])
+{
+    uint64_t p[8];
+    aes_planes_load(s, p);
+    add_key_planes(p, k->k[AES256_ROUNDS]);
+    for (int round = AES256_ROUNDS - 1; round >= 0; round--) {
+        for (int i = 0; i < 8; i++)
+            p[i] = inv_shift_rows_plane(p[i]);
+        aes_planes_sbox(p, true);
+        add_key_planes(p, k->k[round]);
+        if (round != 0)
+            inv_mix_columns_planes(p);
+    }
+    aes_planes_store(p, s);
+    secure_zero(p, sizeof p);
+}
+
+/* One unit in software, SW_BLOCKS blocks at a time: their tweaks first
+ * (T, T*a, T*a^2, ...), then the blocks through AES together. */
+static void sw_unit(const struct planes_keys *keys, uint8_t t[16], size_t unit_size,
+                    const uint8_t *src, uint8_t *dst, bool decrypt)
+{
+    uint8_t b[SW_BLOCKS * 16], tw[SW_BLOCKS * 16];
+    memset(b, 0, sizeof b);
+    for (size_t j = 0; j < unit_size; j += SW_BLOCKS * 16) {
+        size_t left = (unit_size - j) / 16;
+        unsigned blocks = left < SW_BLOCKS ? (unsigned)left : SW_BLOCKS;
+        for (unsigned k = 0; k < blocks; k++) {
+            memcpy(tw + 16 * k, t, 16);
+            memcpy(b + 16 * k, src + j + 16 * k, 16);
+            xor16(b + 16 * k, t);
+            times_alpha(t);
+        }
+        if (decrypt)
+            planes_decrypt(keys, b);
+        else
+            planes_encrypt(keys, b);
+        for (unsigned k = 0; k < blocks; k++) {
+            xor16(b + 16 * k, tw + 16 * k);
+            memcpy(dst + j + 16 * k, b + 16 * k, 16);
+        }
+    }
+    secure_zero(b, sizeof b);
+    secure_zero(tw, sizeof tw);
+}
+
+static int xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+               const uint8_t *in, uint8_t *out, bool decrypt, void *caller)
+{
+    int err = check_request(first, unit_size, count, in, out, caller);
+    if (err < 0 || count == 0)
+        return err;
     bool hw = aes_hardware();
     struct aes256 dec_copy;
     const struct aes256 *data = &x->data;
@@ -403,27 +589,32 @@ static void xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_
         data = &dec_copy;
     }
     struct aes_ni_section f;
-    if (hw)
-        aes_ni_begin(&f);
+    /* Software: the data key's rounds as planes, once per request (15
+     * conversions, against 4 per round per four blocks before). */
+    struct planes_keys keys;
+    if (!hw)
+        planes_keys_make(&x->data, &keys);
     uint8_t t[16], b[16];
     for (size_t u = 0; u < count; u++) {
-        uint64_t number = first + u;
-        memset(t, 0, sizeof t);
-        for (int i = 0; i < 8; i++)
-            t[i] = (uint8_t)(number >> (8 * i));
-        if (hw)
-            ni_encrypt(x->tweak.enc, t);
-        else
-            sw_encrypt(&x->tweak, t);
+        if (hw && u % NI_UNITS_PER_SECTION == 0) {
+            if (u > 0)
+                aes_ni_end(&f);
+            aes_ni_begin(&f);
+        }
+        unit_tweak(x, first + u, hw, t);
         const uint8_t *src = in + u * unit_size;
         uint8_t *dst = out + u * unit_size;
+        if (!hw) {
+            sw_unit(&keys, t, unit_size, src, dst, decrypt);
+            continue;
+        }
         for (size_t j = 0; j < unit_size; j += 16) {
             memcpy(b, src + j, 16);
             xor16(b, t);
-            if (hw)
-                decrypt ? ni_decrypt(data->dec, b) : ni_encrypt(data->enc, b);
+            if (decrypt)
+                ni_decrypt(data->dec, b);
             else
-                decrypt ? sw_decrypt(data, b) : sw_encrypt(data, b);
+                ni_encrypt(data->enc, b);
             xor16(b, t);
             memcpy(dst + j, b, 16);
             times_alpha(t);
@@ -431,20 +622,23 @@ static void xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_
     }
     if (hw)
         aes_ni_end(&f);
+    else
+        secure_zero(&keys, sizeof keys);
     secure_zero(t, sizeof t);
     secure_zero(b, sizeof b);
     if (data == &dec_copy)
         secure_zero(&dec_copy, sizeof dec_copy);
+    return 0;
 }
 
-void aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out)
+int aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out)
 {
-    xts(x, first, unit_size, count, in, out, false);
+    return xts(x, first, unit_size, count, in, out, false, __builtin_return_address(0));
 }
 
-void aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out)
+int aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out)
 {
-    xts(x, first, unit_size, count, in, out, true);
+    return xts(x, first, unit_size, count, in, out, true, __builtin_return_address(0));
 }

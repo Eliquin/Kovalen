@@ -79,6 +79,51 @@ size_t klog_history_text(char *out, size_t size);
 size_t   klog_stream_read(uint64_t *position, char *out, size_t size, uint64_t *lost);
 uint64_t klog_stream_position(void);
 
+/*
+ * THE LOG AS RECORDS (G8c; docs/AI.md 3.1: honest machine-readable
+ * state). The same history `log` shows, as fields instead of text, for a
+ * program - an agent among them - that must not parse screen lines:
+ * SYS_HWINFO's HWINFO_LOG_ENTRIES (abi/hwinfo.h) hands these out.
+ *
+ *   sequence  1, 2, 3 ... over the whole boot, one per message - also
+ *             for a message the history had no room for, so a gap in
+ *             the numbers is a gap in what was kept, never a silent one
+ *   time_ms   uptime when it was logged
+ *   level     enum klog_level
+ *   source    who said it: the start of the message up to ": " when that
+ *             is a short name ("Timer", "Wi-Fi", "PS/2 mouse",
+ *             "files[12] uid 1000" for a program's line); a detail with
+ *             none of its own has its message's. "" when there is none
+ *   text      the rest of the message
+ *
+ * klog_entries copies up to `max` of them with sequence >= `from` (0:
+ * from the oldest kept), oldest first, and fills *info. Any context but
+ * an interrupt handler.
+ */
+#define KLOG_SOURCE_MAX 32              /* with its '\0'                   */
+#define KLOG_TEXT_MAX   160             /* with its '\0': longer is cut    */
+#define KLOG_ENTRY_CUT  (1u << 0)       /* the text was cut to fit         */
+#define KLOG_ENTRY_BOOT (1u << 1)       /* logged during the boot          */
+struct klog_entry {
+    uint64_t sequence;
+    uint64_t time_ms;
+    uint8_t  level;
+    uint8_t  flags;                     /* KLOG_ENTRY_*                    */
+    char     source[KLOG_SOURCE_MAX];
+    char     text[KLOG_TEXT_MAX];
+};
+struct klog_entries_info {
+    uint64_t first_kept;                /* the oldest sequence still kept  */
+    uint64_t next;                      /* the sequence the next one gets  */
+    uint64_t boot_lost;                 /* boot messages that didn't fit   */
+};
+size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
+                    struct klog_entries_info *info);
+
+/* The source of a message (see above): its length in `text`, 0 if none.
+ * Shared with the tests. */
+size_t klog_source_length(const char *text);
+
 /* The last `count` messages, with their times, printed with no locks
  * taken: for crash reports (lib/crash_report.c). */
 void klog_print_recent(unsigned count);

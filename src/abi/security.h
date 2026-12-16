@@ -240,6 +240,11 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
  * The logs in the store: security.log (the events), reports.log
  * (SECURITY_REPORT's), agent-UID-NAME.log (an agent's action records,
  * abi/agent.h) - each rotated on its own, so one can't push another away.
+ * G8c: the writer gives every appended line its link in the log's
+ * SHA-256 chain (" chain=" and 64 hex digits at its end, lib/
+ * log_chain.h), continuing from where the file - or its newest old copy
+ * - ends, and attests what an interrupted write left there first.
+ * `security verify` checks the chains.
  */
 #define SECURITY_REQUEST_REPLACE   1u
 #define SECURITY_REQUEST_APPEND    2u

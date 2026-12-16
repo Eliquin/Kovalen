@@ -2286,7 +2286,7 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   one rerun 105/106: K435, fails on the base too), agents/console/
   terminal 56/56 on both, desktop set 44/44, host tests, scancode fuzzer
   10 minutes. For the Legion: K438.
-- [ ] G8c `src/lib` (owner, 16 December 2026; `src/shell` and `src/test`
+- [x] G8c `src/lib` (owner, 16 December 2026; `src/shell` and `src/test`
   are G8d). An outside review from before G1, checked against today's
   code: the random generator is already done (G4: ChaCha20 DRBG, READY,
   RDSEED, random_bytes_secure; G7 moved TCP and DNS onto it), the DNS
@@ -2311,6 +2311,49 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   verify`; the kernel log machine-readable (time, level, source as
   fields); every error code with a short plain explanation an agent can
   pass on.
+  Done (wip/g8c-lib, merged with G8b and G3b): the fresh review's
+  confirmed points fixed too - `%#o` printed one 0 too many with a
+  precision or the 0 flag (found by the new host test against glibc);
+  BLAKE2b left its block and state on the stack (key material, as the
+  random generator hashes its key); XTS with AES-NI kept preemption off
+  for a whole request (now given back every 64 units); G8's report
+  budget kept a period's leftover after a refill (one extra report
+  after a long pause; failed on 1 CPU); console_catch_up's full fence;
+  the panic flag and the crash report's klog counters atomic. Items 1-3
+  as agreed (no S-box table left; XTS four blocks bitsliced; key wrap
+  and XTS refuse bad sizes with -EINVAL and the caller logged; crypt.c
+  checks them); DNS TTLs were already capped (host tests added). AI:
+  every security-store log line ends with a running SHA-256 link
+  (lib/log_chain.c), continued across rotation, an interrupted write
+  attested by the next writer; `security verify [--report]` says
+  intact, broken (first broken link) or restarted; HWINFO_LOG_ENTRIES
+  (op 19) gives the kernel log as records; error_explain() a sentence
+  per code. Bench `lib` (ns): symbol lookup 151,100 -> 180, software
+  AES-128 block 47,700 -> 36,200, software XTS 4 KiB 571k -> 2.76M
+  (the constant-time cost; the Legion uses AES-NI: K441); ksnprintf and
+  random bytes within QEMU layout noise (K445). Tests: 14 new KTESTs
+  (an SMP log-stream stress among them), the lib sets on 4 and 1 CPUs
+  (REPEAT=2), host tests under ASan/UBSan (string, unicode, format vs
+  glibc, time vs gmtime_r, dns, log_chain, the error codes), a new
+  fuzzer netfuzz-logchain and five more fuzzers 10 minutes each. For
+  the Legion: K446.
+- [x] G3b `src/boot` follow-up (owner's items 1-2 of a fresh boot
+  review, 16 December 2026): the contained stages start each disk
+  controller driver (ahci, nvme) and each network adapter in a worker
+  of its own, side by side, each with its own deadline
+  (boot_stage_run_workers). A hung controller holds up neither the boot
+  nor the others; one that ends late is recorded as finished late and
+  kept. Netdev registration, wifi_attach and the block list order (SATA
+  before NVMe, so /diskN names don't depend on who answers first) were
+  made safe for this. Every stage's and worker's start, end, deadline
+  and outcome (in time / overran / abandoned / finished late /
+  recovery) are a versioned record, SYS_HWINFO HWINFO_BOOT_STAGES (op
+  18, v1; the problem text root only), shown by `boot`. Tests: 4 new
+  KTESTs, a sysmon self-test group, boot-stage-test stall-ahci and
+  stall-net0 (13/13); boot/storage/net KTESTs 420/420 on 4 CPUs, 1 CPU
+  and with the IOMMU (REPEAT=2); early fault; host tests. NVMe ready
+  about 0.5 s sooner in QEMU; the total boot time unchanged within
+  noise. Debt K447-K449.
 - [ ] G1b `src/mm` follow-up (owner, 16 December 2026; after the lib and
   boot agents): a fresh outside review checked against the code. 1. A
   real DMA race: dma_unmap_phys takes its record off the list before
@@ -2732,6 +2775,17 @@ confirming.
 | K436 | SYS_INPUT_OPEN / SYS_INPUT_CONFIG refusals carry only an error number: a reason in words, as `firewall explain` gives | G8b | open |
 | K437 | The input barrier follows parent links (a re-parented child is not recognised; it isn't in the foreground either); INPUT_CONFIG_GET_OWNER is outside an agent's allowed calls | G8b | open |
 | K438 | Legion: which Fn key gives Pause/Break; Ctrl+Alt+Pause pausing agents; the Ctrl+Alt+Backspace barrier with the desktop; Pause decoding; the repeat-rate limit from Settings | G8b | open (Legion) |
+| K439 | The security store's log chain has no anchor off the disk: someone who can write the disk and recomputes the links, cuts lines off the end or drops the oldest copy is not caught. Next: the kernel keeps each log's last link per boot and `security verify` compares; a TPM-sealed key across boots | G8c | open |
+| K440 | Up to 3 lines or 2 KiB added by hand at the very end of a log are attested by the next write as an interrupted write (verify names each such place). Tighten: attest only after an unclean shutdown | G8c | open |
+| K441 | Software AES-XTS is 2.9-4.8x slower (constant-time) under QEMU, so the crypt/vault tests run slower. Next: a smaller S-box circuit (Boyar-Peralta or Canright), or run those tests also with TEST_CPU=max | G8c | open |
+| K442 | The crc32 tables are built lazily: two first users can race (they write the same values). Build them at compile time or at boot | G8c | open |
+| K443 | kprintf_capture's state is unsynchronised | G8c | open |
+| K444 | Log records take their source from the message's "Name: " start; an explicit subsystem argument would be exact. The history holds 384 entries | G8c | open |
+| K445 | QEMU benchmarks are sensitive to code layout (kvformat crossing a page boundary moved ksnprintf by ~20%) | G8c | open |
+| K446 | Legion: AES-NI XTS speed; `security verify` on the real store after the first G8c boot; the console fence's cost | G8c | open (Legion) |
+| K447 | Network adapters started side by side are named in the order they register: two adapters of one kind can swap eth0/eth1 (or wlan0/wlan1) between boots. Name by PCI position among the adapters a driver claims | G3b | open |
+| K448 | A contained stage's warning repeats itself ("...; the boot goes on without it. The boot goes on (an optional stage)"), as before G3b; such a stage is also logged "over its deadline" by about 10 ms because the wait ends at the deadline | G3b | open |
+| K449 | Legion: the `boot` command's "Boot stages" section and the side-by-side start of the NVMe disk and the RTL8168/AX201 adapters | G3b | open (Legion) |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to

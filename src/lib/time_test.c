@@ -230,3 +230,29 @@ KTEST(clock_keeps_pace_with_the_rtc_while_interrupts_are_held_off)
     KCHECK(wall_end - wall_start >= rtc_end - rtc_start - 1 &&
            wall_end - wall_start <= rtc_end - rtc_start + 1);
 }
+
+/* G8c: a time outside the years 0000-9999 - a broken clock chip, a
+ * damaged timestamp on a disk, a hostile packet - is clamped to the
+ * nearest end: the year stays a 4-digit one and the date a real one. */
+KTEST(time_from_unix_clamps_the_year)
+{
+    struct date_time dt;
+    char text[TIME_STRING_SIZE];
+    time_from_unix(INT64_MIN, &dt);
+    KCHECK(dt.year == 0 && dt.month == 1 && dt.day == 1 && dt.hour == 0 && dt.minute == 0 &&
+           dt.second == 0);
+    KCHECK(time_is_valid(&dt));
+    time_from_unix(INT64_MAX, &dt);
+    KCHECK(dt.year == 9999 && dt.month == 12 && dt.day == 31 && dt.hour == 23 &&
+           dt.minute == 59 && dt.second == 59);
+    KCHECK(time_is_valid(&dt));
+    time_format(&dt, text);
+    KCHECK_EQ(strlen(text), 23);
+    /* The ends themselves are kept as they are. */
+    time_from_unix(-62167219200ll, &dt);
+    KCHECK_EQ(time_to_unix(&dt), -62167219200ll);
+    time_from_unix(253402300799ll, &dt);
+    KCHECK_EQ(time_to_unix(&dt), 253402300799ll);
+    time_from_unix(253402300800ll, &dt);
+    KCHECK_EQ(time_to_unix(&dt), 253402300799ll);
+}

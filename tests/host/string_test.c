@@ -11,6 +11,15 @@
  * also with overlaps in both directions at every distance up to 40 and a
  * few large ones. The bytes around the destination must stay untouched.
  *
+ * G8c: then random cases - sizes up to 1 MiB (most of them small), any
+ * offsets, overlaps of every kind - each on blocks malloc'd to EXACTLY
+ * the bytes the call may touch, compared with a naive byte loop. Built
+ * also with AddressSanitizer and UndefinedBehaviorSanitizer (the
+ * -asan variants; there the functions are renamed by -D, not objcopy,
+ * so the sanitizer's own symbols keep their names): a read or write one
+ * byte past a block, or undefined behaviour in the copy code, stops the
+ * test with a report.
+ *
  * Exit code 0 = all passed; otherwise the first mismatch is printed.
  */
 #include <stdint.h>
@@ -96,6 +105,101 @@ static int test_overlap(long distance)
     return 0;
 }
 
+/* ------------------------------------------------- random, exact blocks -- */
+
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static uint64_t next_random(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+}
+
+/* Mostly small sizes, some medium, a few large: the three regimes of
+ * string.c (the small copies, the loops, the long runs). */
+static size_t random_size(void)
+{
+    uint64_t r = next_random() % 100;
+    if (r < 60)
+        return (size_t)(next_random() % 65);
+    if (r < 95)
+        return (size_t)(next_random() % 4097);
+    return (size_t)(next_random() % ((1u << 20) + 1));
+}
+
+static void naive_move(uint8_t *d, const uint8_t *s, size_t n)
+{
+    if (d < s)
+        for (size_t i = 0; i < n; i++)
+            d[i] = s[i];
+    else
+        for (size_t i = n; i-- > 0;)
+            d[i] = s[i];
+}
+
+static int test_random(unsigned cases)
+{
+    for (unsigned c = 0; c < cases; c++) {
+        size_t n = random_size();
+        size_t so = (size_t)(next_random() % 64), dof = (size_t)(next_random() % 64);
+        unsigned kind = (unsigned)(next_random() % 3);
+        if (kind < 2) {
+            /* memcpy / memset: separate blocks of exactly off + n bytes. */
+            uint8_t *src = malloc(so + n + 1), *dst = malloc(dof + n + 1);
+            uint8_t *want = malloc(dof + n + 1);
+            if (src == NULL || dst == NULL || want == NULL)
+                return 1;
+            for (size_t i = 0; i < so + n; i++)
+                src[i] = (uint8_t)next_random();
+            for (size_t i = 0; i < dof + n; i++)
+                want[i] = dst[i] = (uint8_t)next_random();
+            int value = (int)(next_random() % 512) - 256;
+            if (kind == 0) {
+                for (size_t i = 0; i < n; i++)
+                    want[dof + i] = src[so + i];
+                if (lo_memcpy(dst + dof, src + so, n) != dst + dof)
+                    return printf("string_test: random memcpy: wrong pointer\n"), 1;
+            } else {
+                for (size_t i = 0; i < n; i++)
+                    want[dof + i] = (uint8_t)value;
+                if (lo_memset(dst + dof, value, n) != dst + dof)
+                    return printf("string_test: random memset: wrong pointer\n"), 1;
+            }
+            if (memcmp(dst, want, dof + n) != 0) {
+                printf("string_test: random %s n=%zu offsets %zu/%zu differs\n",
+                       kind == 0 ? "memcpy" : "memset", n, so, dof);
+                return 1;
+            }
+            free(src);
+            free(dst);
+            free(want);
+        } else {
+            /* memmove inside ONE block of exactly the bytes it spans:
+             * source and destination anywhere in it, overlapping or not. */
+            size_t span = n + (size_t)(next_random() % (n + 64));
+            size_t s_at = (size_t)(next_random() % (span - n + 1));
+            size_t d_at = (size_t)(next_random() % (span - n + 1));
+            uint8_t *area = malloc(span + 1), *want = malloc(span + 1);
+            if (area == NULL || want == NULL)
+                return 1;
+            for (size_t i = 0; i < span; i++)
+                want[i] = area[i] = (uint8_t)next_random();
+            naive_move(want + d_at, want + s_at, n);
+            if (lo_memmove(area + d_at, area + s_at, n) != area + d_at)
+                return printf("string_test: random memmove: wrong pointer\n"), 1;
+            if (memcmp(area, want, span) != 0) {
+                printf("string_test: random memmove n=%zu from %zu to %zu in %zu differs\n",
+                       n, s_at, d_at, span);
+                return 1;
+            }
+            free(area);
+            free(want);
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (test_copy_and_set())
@@ -127,6 +231,9 @@ int main(void)
     }
     free(a);
     free(b);
-    printf("string_test: memcpy, memmove and memset agree with the reference\n");
+    if (test_random(20000))
+        return 1;
+    printf("string_test: memcpy, memmove and memset agree with the reference "
+           "(and 20,000 random cases)\n");
     return 0;
 }
