@@ -793,10 +793,299 @@ static void sheet_nav(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 3 -- */
+
+/* Whole components, A and B side by side in two panels. */
+#define PANEL_W 470
+
+static void pair_begin(struct sheet *sh, const char *name, const char *title, int32_t panel_h)
+{
+    int32_t w = 16 + 2 * PANEL_W + 16 + 16, h = 50 + 26 + panel_h + 16;
+    uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
+    if (pixels == NULL || !gfx_surface_init(&sh->s, pixels, w, h, w)) {
+        fprintf(stderr, "look_sheets: no memory\n");
+        exit(1);
+    }
+    sh->name = name;
+    gfx_clear(&sh->s, gfx_rgb(0x18, 0x18, 0x18));
+    gfx_draw_text(&sh->s, f16b, 16, 14, title, LOOK_TEXT);
+}
+
+/* Panel 0 (A) or 1 (B): its title over it, filled with `ground`. */
+static struct gfx_rect panel(struct sheet *sh, int i, const char *label, int32_t h, uint32_t ground)
+{
+    struct gfx_rect r = gfx_rect_make(16 + i * (PANEL_W + 16), 76, PANEL_W, h);
+    gfx_draw_text(&sh->s, f13b, r.x, 50, label, LOOK_TEXT);
+    gfx_fill_rect(&sh->s, r, ground);
+    return r;
+}
+
+/* A flat tool button with an optional label (a square for the icon). */
+static void tool_a(struct gfx_surface *s, int32_t x, int32_t y, const char *label, bool hot)
+{
+    int32_t w = 28 + gfx_text_width(f13, label) + 12;
+    struct gfx_rect r = gfx_rect_make(x, y, w, 32);
+    look_button(s, r, NULL, LOOK_BUTTON_FLAT, hot ? LOOK_HOT : 0);
+    gfx_draw_round_rect(s, gfx_rect_make(x + 9, y + 9, 14, 14), 3, 1, LOOK_TEXT_2);
+    gfx_draw_text_in(s, f13, gfx_rect_make(x + 30, y, w - 30, 32), label, GFX_ALIGN_LEFT,
+                     LOOK_TEXT);
+}
+
+static void tool_b(struct gfx_surface *s, int32_t x, int32_t y, const char *label, bool hot)
+{
+    int32_t w = 28 + gfx_text_width(f13, label) + 12;
+    struct gfx_rect r = gfx_rect_make(x, y, w, 32);
+    if (hot)
+        gfx_fill_round_rect(s, r, 4, F_HOVER);
+    gfx_draw_round_rect(s, gfx_rect_make(x + 9, y + 9, 14, 14), 3, 1, LOOK_TEXT_2);
+    gfx_draw_text_in(s, f13, gfx_rect_make(x + 30, y, w - 30, 32), label, GFX_ALIGN_LEFT,
+                     LOOK_TEXT);
+}
+
+static void sheet_bars(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-bars", "Tool bar (top) and status bar (bottom) of a window", 230);
+    for (int i = 0; i < 2; i++) {
+        struct gfx_rect p = panel(&sh, i, i ? "B  Argus / Fluent: the window's own colour, "
+                                              "no line" : "A  today: 48 px, a band and a line",
+                                  230, LOOK_WINDOW);
+        int32_t bar_h = 48;
+        if (i == 0) {
+            gfx_fill_rect(&sh.s, gfx_rect_make(p.x, p.y, p.w, bar_h), LOOK_TOOLBAR);
+            gfx_draw_hline(&sh.s, p.x, p.y + bar_h - 1, p.w, gfx_rgba(0, 0, 0, 0x60));
+        } else {
+            gfx_draw_hline(&sh.s, p.x + 12, p.y + bar_h - 1, p.w - 24,
+                           gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C));
+        }
+        int32_t x = p.x + 8;
+        static const char *const tools[] = { "New", "Open", "Save" };
+        for (int t = 0; t < 3; t++) {
+            (i ? tool_b : tool_a)(&sh.s, x, p.y + 8, tools[t], t == 1);
+            x += 28 + gfx_text_width(f13, tools[t]) + 12 + 4;
+        }
+        gfx_draw_text_in(&sh.s, f13, gfx_rect_make(p.x, p.y + bar_h, p.w, 230 - bar_h - 28),
+                         "(the window's content)", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        struct gfx_rect st = gfx_rect_make(p.x, p.y + 230 - 28, p.w, 28);
+        if (i == 0) {
+            gfx_fill_rect(&sh.s, st, LOOK_TOOLBAR);
+            gfx_draw_hline(&sh.s, st.x, st.y, st.w, LOOK_SEPARATOR);
+            gfx_draw_text_in(&sh.s, f11, gfx_rect_make(st.x + 10, st.y, st.w - 20, st.h),
+                             "12 items, 3 selected", GFX_ALIGN_LEFT, LOOK_TEXT_2);
+        } else {
+            gfx_draw_text_in(&sh.s, f11, gfx_rect_make(st.x + 14, st.y, st.w - 28, st.h),
+                             "12 items, 3 selected", GFX_ALIGN_LEFT, LOOK_TEXT_3);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
+static void menu_b(struct gfx_surface *s, struct gfx_rect r, int hot_row)
+{
+    /* Fluent: 8 px corners, a soft shadow, rows 32 px with inset 4 px pills. */
+    gfx_draw_shadow(s, gfx_rect_make(r.x, r.y + 4, r.w, r.h), 8, 16, gfx_rgba(0, 0, 0, 0x90));
+    gfx_fill_round_rect(s, r, 8, gfx_rgb(0x2C, 0x2C, 0x2C));
+    gfx_draw_round_rect(s, r, 8, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    static const char *const items[] = { "Cut", "Copy", "Paste", "", "Select all" };
+    static const char *const keys[] = { "Ctrl+X", "Ctrl+C", "Ctrl+V", "", "Ctrl+A" };
+    int32_t y = r.y + 4;
+    for (int i = 0; i < 5; i++) {
+        if (items[i][0] == '\0') {
+            gfx_draw_hline(s, r.x + 1, y + 4, r.w - 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+            y += 9;
+            continue;
+        }
+        struct gfx_rect row = gfx_rect_make(r.x + 4, y, r.w - 8, 32);
+        if (i == hot_row) {
+            gfx_fill_round_rect(s, row, 4, F_HOVER);
+            gfx_fill_round_rect(s, gfx_rect_make(row.x, row.y + 9, 3, 14), 1, LOOK_ACCENT);
+        }
+        gfx_draw_text_in(s, f13, gfx_rect_make(row.x + 12, row.y, 120, 32), items[i],
+                         GFX_ALIGN_LEFT, i == 2 ? LOOK_DISABLED : LOOK_TEXT);
+        gfx_draw_text_in(s, f13, gfx_rect_make(row.x, row.y, row.w - 12, 32), keys[i],
+                         GFX_ALIGN_RIGHT, LOOK_TEXT_3);
+        y += 32;
+    }
+}
+
+static void sheet_menu(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-menu", "Menus and context menus (\"Paste\" disabled, \"Copy\" under "
+               "the pointer)", 230);
+    struct gfx_rect a = panel(&sh, 0, "A  today (look_menu)", 230, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus / Fluent", 230, LOOK_WINDOW);
+    /* A: a menu bar with "Edit" open. */
+    look_menu_bar(&sh.s, gfx_rect_make(a.x, a.y, a.w, LOOK_MENU_BAR_H));
+    look_menu_title(&sh.s, gfx_rect_make(a.x + 6, a.y + 2, 44, LOOK_MENU_BAR_H - 4), "File", 0);
+    look_menu_title(&sh.s, gfx_rect_make(a.x + 52, a.y + 2, 44, LOOK_MENU_BAR_H - 4), "Edit",
+                    LOOK_ON);
+    struct gfx_rect m = gfx_rect_make(a.x + 52, a.y + LOOK_MENU_BAR_H + 4, 230, 4 * 28 + 9 + 8);
+    look_menu(&sh.s, m);
+    static const char *const items[] = { "Cut", "Copy", "Paste", "", "Select all" };
+    static const char *const keys[] = { "Ctrl+X", "Ctrl+C", "Ctrl+V", "", "Ctrl+A" };
+    int32_t y = m.y + 4;
+    for (int i = 0; i < 5; i++) {
+        if (items[i][0] == '\0') {
+            look_menu_separator(&sh.s, m.x, y, m.w);
+            y += 9;
+            continue;
+        }
+        look_menu_item(&sh.s, gfx_rect_make(m.x, y, m.w, LOOK_MENU_ROW), items[i], keys[i],
+                       i == 1 ? LOOK_HOT : i == 2 ? LOOK_OFF : 0);
+        y += LOOK_MENU_ROW;
+    }
+    /* B: the same, Fluent's way. */
+    gfx_draw_hline(&sh.s, b.x, b.y + 30 - 1, b.w, gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C));
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(b.x + 6, b.y, 44, 30), "File", GFX_ALIGN_CENTER,
+                     LOOK_TEXT);
+    gfx_fill_round_rect(&sh.s, gfx_rect_make(b.x + 52, b.y + 3, 44, 24), 4, F_SELECT);
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(b.x + 52, b.y, 44, 30), "Edit", GFX_ALIGN_CENTER,
+                     LOOK_TEXT);
+    menu_b(&sh.s, gfx_rect_make(b.x + 52, b.y + 34, 230, 4 * 32 + 9 + 8), 1);
+    sheet_end(&sh, out);
+}
+
+static void sheet_tooltip(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-tooltip", "Tooltip", 110);
+    struct gfx_rect a = panel(&sh, 0, "A  today (Task Manager: a flyout, bold first line)", 110,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus / Fluent", 110, LOOK_WINDOW);
+    struct gfx_rect ta = gfx_rect_make(a.x + 40, a.y + 26, 220, 48);
+    look_flyout(&sh.s, ta, 6);
+    gfx_draw_text(&sh.s, f13b, ta.x + 10, ta.y + 7, "Memory", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, ta.x + 10, ta.y + 25, "4.1 GB of 16 GB in use", LOOK_TEXT_2);
+    struct gfx_rect tb = gfx_rect_make(b.x + 40, b.y + 26, 220, 48);
+    gfx_draw_shadow(&sh.s, gfx_rect_make(tb.x, tb.y + 2, tb.w, tb.h), 6, 10,
+                    gfx_rgba(0, 0, 0, 0x80));
+    gfx_fill_round_rect(&sh.s, tb, 6, gfx_rgb(0x2C, 0x2C, 0x2C));
+    gfx_draw_round_rect(&sh.s, tb, 6, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    gfx_draw_text(&sh.s, f13, tb.x + 10, tb.y + 7, "Memory", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f11, tb.x + 10, tb.y + 27, "4.1 GB of 16 GB in use", LOOK_TEXT_2);
+    sheet_end(&sh, out);
+}
+
+static void sheet_dialog(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-dialog", "Dialog (a question with two answers)", 250);
+    struct gfx_rect a = panel(&sh, 0, "A  today (look_dialog)", 250, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus / Fluent: a footer band for the buttons", 250,
+                              LOOK_WINDOW);
+    look_dim(&sh.s, a);
+    struct gfx_rect da = gfx_rect_make(a.x + 45, a.y + 30, 380, 180);
+    int32_t y = look_dialog(&sh.s, da, "Delete \"notes.txt\"?");
+    gfx_draw_text_wrapped(&sh.s, f13, gfx_rect_make(da.x + 22, y + 10, da.w - 44, 60),
+                          "It goes to the bin; you can put it back from there.", GFX_ALIGN_LEFT,
+                          LOOK_TEXT_2);
+    look_button(&sh.s, gfx_rect_make(da.x + da.w - 22 - 90 - 8 - 90, da.y + da.h - 22 - 30, 90,
+                                     30), "Cancel", LOOK_BUTTON_NORMAL, 0);
+    look_button(&sh.s, gfx_rect_make(da.x + da.w - 22 - 90, da.y + da.h - 22 - 30, 90, 30),
+                "Delete", LOOK_BUTTON_DANGER, 0);
+    look_dim(&sh.s, b);
+    struct gfx_rect db = gfx_rect_make(b.x + 45, b.y + 30, 380, 180);
+    gfx_draw_shadow(&sh.s, db, 8, 18, gfx_rgba(0, 0, 0, 0x90));
+    gfx_fill_round_rect(&sh.s, db, 8, gfx_rgb(0x2B, 0x2B, 0x2B));
+    struct gfx_rect foot = gfx_rect_make(db.x, db.y + db.h - 64, db.w, 64);
+    gfx_fill_round_rect(&sh.s, foot, 8, gfx_rgb(0x20, 0x20, 0x20));
+    gfx_fill_rect(&sh.s, gfx_rect_make(foot.x, foot.y, foot.w, 8), gfx_rgb(0x20, 0x20, 0x20));
+    gfx_draw_hline(&sh.s, foot.x, foot.y, foot.w, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+    gfx_draw_round_rect(&sh.s, db, 8, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    gfx_draw_text(&sh.s, gfx_font_get(GFX_FONT_SANS_BOLD, 20), db.x + 24, db.y + 22,
+                  "Delete \"notes.txt\"?", LOOK_TEXT);
+    gfx_draw_text_wrapped(&sh.s, f13, gfx_rect_make(db.x + 24, db.y + 58, db.w - 48, 50),
+                          "It goes to the bin; you can put it back from there.", GFX_ALIGN_LEFT,
+                          LOOK_TEXT_2);
+    int32_t bw = (db.w - 48 - 8) / 2;
+    look_button(&sh.s, gfx_rect_make(foot.x + 24, foot.y + 16, bw, 32), "Delete",
+                LOOK_BUTTON_DANGER, 0);
+    look_button(&sh.s, gfx_rect_make(foot.x + 24 + bw + 8, foot.y + 16, bw, 32), "Cancel",
+                LOOK_BUTTON_NORMAL, 0);
+    sheet_end(&sh, out);
+}
+
+static void sheet_card(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-card", "Card (a group of settings or a readout)", 150);
+    struct gfx_rect a = panel(&sh, 0, "A  today (look_card: lighter grey, 8 px)", 150,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus / Fluent: a faint layer, 6 px", 150,
+                              B_WINDOW);
+    for (int i = 0; i < 2; i++) {
+        struct gfx_rect p = i ? b : a;
+        struct gfx_rect c = gfx_rect_make(p.x + 30, p.y + 20, p.w - 60, 110);
+        if (i == 0) {
+            look_card(&sh.s, c);
+        } else {
+            gfx_fill_round_rect(&sh.s, c, 6, gfx_rgba(0xFF, 0xFF, 0xFF, 0x09));
+            gfx_draw_round_rect(&sh.s, c, 6, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        }
+        gfx_draw_text(&sh.s, f11, c.x + 16, c.y + 14, "MEMORY", LOOK_TEXT_3);
+        gfx_draw_text(&sh.s, gfx_font_get(GFX_FONT_SANS_BOLD, 28), c.x + 16, c.y + 34, "26 %",
+                      LOOK_TEXT);
+        gfx_draw_text(&sh.s, f13, c.x + 16, c.y + 78, "4.1 GB of 16 GB", LOOK_TEXT_2);
+    }
+    sheet_end(&sh, out);
+}
+
+/* A progress bar: A as Settings' usage bar (8 px, round), B Fluent's
+ * thin line (3 px fill on a 1 px track). */
+static void progress_a(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, int permille,
+                       uint32_t color)
+{
+    gfx_fill_round_rect(s, gfx_rect_make(x, y, w, 8), 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
+    gfx_fill_round_rect(s, gfx_rect_make(x, y, w * permille / 1000, 8), 4, color);
+}
+
+static void progress_b(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, int permille,
+                       uint32_t color)
+{
+    gfx_fill_rect(s, gfx_rect_make(x, y + 1, w, 1), gfx_rgba(0xFF, 0xFF, 0xFF, 0x8A));
+    gfx_fill_round_rect(s, gfx_rect_make(x, y, w * permille / 1000, 3), 1, color);
+}
+
+/* Fluent's slider: a 4 px track, a 20 px knob: a dark ring round an
+ * accent dot that grows when hovered. */
+static void slider_b(struct gfx_surface *s, struct gfx_rect r, int permille, bool hot)
+{
+    int32_t cy = r.y + r.h / 2, fill = r.w * permille / 1000;
+    gfx_fill_round_rect(s, gfx_rect_make(r.x, cy - 2, r.w, 4), 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x8A));
+    gfx_fill_round_rect(s, gfx_rect_make(r.x, cy - 2, fill, 4), 2, LOOK_ACCENT);
+    float kx = (float)(r.x + fill);
+    gfx_fill_circle(s, kx, (float)cy, 10.0f, gfx_rgb(0x45, 0x45, 0x45));
+    gfx_fill_circle(s, kx, (float)cy, 9.0f, gfx_rgb(0x2C, 0x2C, 0x2C));
+    gfx_fill_circle(s, kx, (float)cy, hot ? 7.0f : 5.0f, LOOK_ACCENT);
+}
+
+static void sheet_progress(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "3-progress-slider", "Progress bar (40 %, 80 % warning, 95 % danger) and "
+               "slider (at rest, under the pointer)", 190);
+    struct gfx_rect a = panel(&sh, 0, "A  today (Settings' usage bar; look_slider)", 190,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus / Fluent", 190, LOOK_WINDOW);
+    static const int levels[] = { 400, 800, 950 };
+    const uint32_t colors[] = { LOOK_ACCENT, LOOK_WARNING, LOOK_DANGER };
+    for (int i = 0; i < 3; i++) {
+        progress_a(&sh.s, a.x + 30, a.y + 24 + i * 22, a.w - 60, levels[i], colors[i]);
+        progress_b(&sh.s, b.x + 30, b.y + 24 + i * 22, b.w - 60, levels[i], colors[i]);
+    }
+    look_slider(&sh.s, gfx_rect_make(a.x + 30, a.y + 100, a.w - 60, 28), 400, 0);
+    look_slider(&sh.s, gfx_rect_make(a.x + 30, a.y + 140, a.w - 60, 28), 700, LOOK_HOT);
+    slider_b(&sh.s, gfx_rect_make(b.x + 30, b.y + 100, b.w - 60, 28), 400, false);
+    slider_b(&sh.s, gfx_rect_make(b.x + 30, b.y + 140, b.w - 60, 28), 700, true);
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2\n");
+    if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
+                      strcmp(argv[3], "3") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -804,6 +1093,15 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "3") == 0) {
+        sheet_bars(argv[2]);
+        sheet_menu(argv[2]);
+        sheet_tooltip(argv[2]);
+        sheet_dialog(argv[2]);
+        sheet_card(argv[2]);
+        sheet_progress(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "2") == 0) {
         sheet_list(argv[2]);
         sheet_header(argv[2]);
