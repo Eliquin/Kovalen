@@ -20,7 +20,15 @@
  *     left Shift) around the real code, so that 1980s software saw the
  *     key it expected. We ignore E0 2A, E0 AA, E0 36 and E0 B6.
  *   - Pause sends E1 1D 45 E1 9D C5 when pressed and NOTHING when
- *     released. We report a press and an immediate release.
+ *     released. We report a press and an immediate release. Only those
+ *     two exact groups mean Pause (G8b): E1 1D 45 is the press (and its
+ *     release), E1 9D C5 the matching "release" half, which says nothing.
+ *     Anything else after E1 - a lost byte, a broken keyboard, a device
+ *     pretending to be one - is not a Pause: the E1 (and the byte after
+ *     it, if one was taken) is forgotten and the unexpected byte is read
+ *     afresh, as if no E1 had come. Before, any two bytes after E1 made a
+ *     Pause press when the first had bit 7 clear: E1 then two letters
+ *     typed a phantom Pause and lost both letters.
  */
 #include "input/scancode.h"
 #include <stddef.h>
@@ -91,20 +99,26 @@ int scancode_decode(struct scancode_decoder *decoder, uint8_t byte,
         return 0;
     }
 
-    /* The Pause key: E1, then two bytes, twice. Only the first group
-     * (1D 45, the "press" half) produces anything. */
+    /* The Pause key: E1 1D 45 (the press: press and release reported)
+     * or E1 9D C5 (the second half: nothing). Anything else ends the
+     * sequence, and this byte is decoded afresh below. */
     if (decoder->prefix == 0xE1) {
-        if (decoder->e1_count++ == 0) {
+        if (decoder->e1_count == 0 && (byte == 0x1D || byte == 0x9D)) {
             decoder->e1_first = byte;
+            decoder->e1_count = 1;
             return 0;
         }
-        bool press_half = (decoder->e1_first & RELEASED) == 0;
-        scancode_decoder_reset(decoder);
-        if (!press_half)
+        if (decoder->e1_count == 1 && decoder->e1_first == 0x1D && byte == 0x45) {
+            scancode_decoder_reset(decoder);
+            out[0] = (struct key_change){ .key = KEY_PAUSE, .pressed = true };
+            out[1] = (struct key_change){ .key = KEY_PAUSE, .pressed = false };
+            return 2;
+        }
+        if (decoder->e1_count == 1 && decoder->e1_first == 0x9D && byte == 0xC5) {
+            scancode_decoder_reset(decoder);
             return 0;
-        out[0] = (struct key_change){ .key = KEY_PAUSE, .pressed = true };
-        out[1] = (struct key_change){ .key = KEY_PAUSE, .pressed = false };
-        return 2;
+        }
+        scancode_decoder_reset(decoder);        /* not a Pause: read afresh */
     }
 
     if (byte == 0xE0 || byte == 0xE1) {

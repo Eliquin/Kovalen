@@ -856,6 +856,29 @@ sees, and a screen only the kernel can call up.**
 | `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
 | `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |
 
+- **The keys under a password (G8b).** While the secure screen has the
+  keyboard or the session is locked, nobody changes what the keys do:
+  SYS_INPUT_CONFIG's SET and SET_LAYOUT get `-EBUSY` (a layout switched
+  under a password field would make the typed password another one).
+  Whoever gets the input next starts clean: keys still held from the
+  password field send no repeats or releases to the desktop, and an
+  accent typed but not yet used is forgotten; the desktop's one EXPOSE
+  means "draw everything again and forget what you believed about the
+  keys" (abi/input.h).
+- **Ctrl+Alt+Backspace sticks (G8b).** Outside the secure screen, the
+  emergency key takes the input from whoever grabbed it AND bars that
+  program and its children from taking it again (`-EPERM` from
+  SYS_INPUT_OPEN) until the person hands the foreground over: the shell
+  taking it back when the program ends or starting another one, or a
+  new session's desktop. A hung desktop whose grab was taken can't have
+  one of its own apps take the keyboard in its place. Meanwhile the
+  console's Ctrl+C interrupts whatever mode the barred program set, so
+  the shell's third Ctrl+C can still end it. `INPUT_CONFIG_GET_OWNER`
+  says who has the keyboard and who is barred (`inputtest state`, the
+  shell's `input`).
+- **Ctrl+Alt+Pause** (G8b), like Ctrl+Alt+Del, is never delivered to any
+  program, the secure screen included: it pauses every agent
+  (docs/AGENTS.md section 5).
 - **Where it doesn't apply.** At the login screen after the boot nobody
   is logged in and only the system's own programs run: Ctrl+Alt+Del does
   nothing there. At the text console and in the rescue console it does

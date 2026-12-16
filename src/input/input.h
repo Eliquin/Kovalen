@@ -34,6 +34,8 @@ struct input_client {
     bool               grabbing;        /* it has the input now             */
     bool               revoked;         /* the user took the input back     */
     int64_t            owner_pid;       /* the program it is for, 0: kernel */
+    uint32_t           owner_agent;     /* its agent (docs/AGENTS.md), 0    */
+    uint64_t           wakeups;         /* times its readers were woken     */
     struct wait_queue  waiters;
 };
 
@@ -112,6 +114,16 @@ void input_secure_hold(bool on);
 
 /* Ctrl+Alt+Del: is this key report the secure attention key? */
 bool key_is_secure_attention(uint16_t key, bool pressed, uint32_t modifiers);
+/* Ctrl+Alt+Pause: is this key report the "pause every agent" chord? */
+bool key_is_agent_pause(uint16_t key, bool pressed, uint32_t modifiers);
+
+/* Call `handler` when Ctrl+Alt+Pause is pressed (interrupt context, no
+ * locks held: it must only wake someone up). The agents' registry
+ * (security/agents.c) sets it at boot. Like Ctrl+Alt+Del the chord is
+ * never delivered to any program, grabbing or not, secure screen or
+ * not: nothing a program does can see or stop it. */
+typedef void (*input_agent_pause_fn)(void);
+input_agent_pause_fn input_set_agent_pause_handler(input_agent_pause_fn handler); /* -> the old */
 
 /* Call `handler` when Ctrl+Alt+Del is pressed (interrupt context, no
  * locks held: it must only wake someone up). The session's. */
@@ -122,6 +134,24 @@ input_attention_fn input_set_attention_handler(input_attention_fn handler);   /*
  * screen (the rescue console does this). Ctrl+Alt+Backspace takes it
  * from the ordinary grabber only. True if there was a grab. */
 bool input_revoke_grab(void);
+
+/*
+ * THE BARRIER (G8b). Taking the input back must stick: the program it
+ * was taken from (its owner_pid) is BARRED - it and its children may not
+ * grab again (proc/syscall_input.c refuses them) until the person hands
+ * the foreground to something else (input_foreground_handed_over, called
+ * by process_set_foreground and terminal_set_foreground). Meanwhile the
+ * console's Ctrl+C always interrupts, even in a raw mode the barred
+ * program chose (tty.c), so the shell's third Ctrl+C can end it.
+ *
+ * input_barrier: the barred pid (0: none) and a count of barrier changes
+ * (a grab checked against the barrier passes `seen` to
+ * input_grab_unbarred, which refuses with -EAGAIN if it changed since).
+ * input_unbar: lift it, if it is still for `pid`.
+ */
+int64_t input_barrier(uint64_t *changes);
+void    input_unbar(int64_t pid);
+int     input_grab_unbarred(struct input_client *client, uint64_t seen);
 
 /* Also call `handler` when the user presses Ctrl+Alt+Backspace (in
  * interrupt context, no locks held: it must only wake someone up). The
@@ -138,12 +168,19 @@ void input_get_state(struct input_state *out);
  * screen's while it is up), or to root while no secure screen or lock
  * holds the input. Anyone else gets those as zeros: polling them was a
  * key logger, the secure screen's password included. The devices, the
- * layout, the screen size and `grabbed` are for everyone.
+ * layout, the screen size and `grabbed` are for everyone. One look under
+ * the lock: the owner checked is the owner whose keys are copied (G8b).
  */
 void input_get_state_for(struct input_state *out, int64_t pid, bool root);
 
+/* Who has the input (INPUT_CONFIG_GET_OWNER, abi/input.h): for anyone;
+ * the owner's name only with `names` (root, the person logged in). */
+void input_get_owner(struct input_owner *out, bool names);
+
 /* The pointer configuration (SYS_INPUT_CONFIG, abi/input.h). Set
- * checks it first (input_config_valid): 0 or -EINVAL. Who may set it is
+ * checks it first (input_config_valid): 0 or -EINVAL; -EAGAIN if it
+ * changes the key repeat more often than the PS/2 keyboard can take
+ * (INPUT_REPEAT_CHANGE_*; nothing is changed then). Who may set it is
  * the system call's business (proc/syscall_input.c). */
 bool input_config_valid(const struct input_config *c);
 void input_get_config(struct input_config *out);
@@ -153,10 +190,18 @@ int  input_set_config(const struct input_config *c);
 int  input_set_layout(const char *name);
 const struct keymap *input_layout(void);
 
+/* Does the secure screen have the keyboard, or is the session locked?
+ * (Then nothing about the keys may change: input_may_configure.) */
+bool input_secure_or_held(void);
+
 /* --------------------------------------------- for the tests only -- */
 
-/* Forget the keys and buttons held down, the locks and a pending dead
- * key, so a test starts from a known state. */
+/* Forget the keys and buttons held down, the locks, a pending dead key,
+ * the barrier and the repeat-change budget, so a test starts from a
+ * known state. */
 void input_reset_state(void);
+
+/* Is a dead key waiting for its letter? (The tests' look inside.) */
+bool input_dead_key_pending(void);
 
 #endif

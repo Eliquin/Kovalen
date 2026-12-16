@@ -48,6 +48,19 @@ char tty_getc(void);
 /* Forget everything typed but not yet read. */
 void tty_discard_input(void);
 
+/* Ctrl+C always an interrupt (on), or as the mode says (off): the input
+ * hub's barrier (input.h). Any context. */
+void tty_force_signals(bool on);
+
+/* Put one whole sequence of n bytes (at most TTY_SEQUENCE_MAX) in the
+ * buffer, or - if it doesn't fit - none of it, counted as dropped. True
+ * if it went in. (tty_deliver's last step; the tests fill the buffer
+ * with it.) */
+bool tty_push(const char *bytes, size_t n);
+
+/* Whole sequences dropped since boot because the buffer was full. */
+uint64_t tty_dropped_count(void);
+
 /* How many times Ctrl+C was pressed since boot. Ctrl+C appears as a byte
  * only in a mode without CONSOLE_SIGNALS; otherwise the shell watches
  * this count to stop the foreground program. */

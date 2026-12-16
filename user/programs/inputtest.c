@@ -2,7 +2,8 @@
  * inputtest - watch the keyboard and the mouse at work.
  *
  *   inputtest          take the input and print every event, until Esc
- *   inputtest state    print the input state once (devices, pointer, ...)
+ *   inputtest state    print the input state once (devices, pointer, ...,
+ *                      and who has the keyboard)
  *
  * While it runs, this program has GRABBED the input (SYS_INPUT_OPEN): the
  * shell sees no keys, so Ctrl+C does nothing - press Esc to stop. If a
@@ -81,6 +82,21 @@ static int show_state(void)
     printf("\nEvents:    %lu key, %lu pointer, %lu lost\n",
            s.key_events, s.pointer_events, s.dropped_events);
     printf("Grabbed:   %s\n", s.grabbed ? "yes" : "no");
+    /* Who has it (INPUT_CONFIG_GET_OWNER): the record a program reads. */
+    struct input_owner o;
+    err = input_owner_get(&o);
+    if (err < 0) {
+        printf("Owner:     %s\n", error_name(err));
+        return 1;
+    }
+    printf("Owner:     pid %ld%s%s%s agent %u%s%s%s\n", (long)o.pid,
+           o.name[0] != '\0' ? " (" : "", o.name, o.name[0] != '\0' ? ")" : "", o.agent,
+           (o.flags & INPUT_OWNER_GRAB) ? " grab" : "",
+           (o.flags & INPUT_OWNER_SECURE) ? " secure-screen" : "",
+           (o.flags & INPUT_OWNER_HOLD) ? " locked" : "");
+    if (o.flags & INPUT_OWNER_BARRED)
+        printf("Barred:    pid %ld (Ctrl+Alt+Backspace)\n", (long)o.barred_pid);
+    printf("Console:   %lu key sequence(s) dropped\n", (unsigned long)o.console_dropped);
     return 0;
 }
 

@@ -36,6 +36,21 @@
  * that kept a file open can't go on reading it. An operation already
  * inside the kernel on that handle finishes (it holds its own reference);
  * a memory mapping of a file stays (debt, docs/AGENTS.md).
+ *
+ * THE STOP KEY (G8b, docs/AI.md 3.1: the person can pause any agent
+ * without its cooperation). Ctrl+Alt+Pause is caught by the input hub
+ * before any program sees it (input/input.c) and calls stop_key_pressed
+ * in the keyboard's interrupt; that only counts the press and wakes the
+ * "agents-stop" kernel thread, which pauses every active agent through
+ * the same path as `agents pause` (set_paused), each with a record, then
+ * leaves a kernel log line and one security event. Resuming is the
+ * person's choice, agent by agent (`agents resume NAME`).
+ *
+ * THE CONSOLE (G8b). An agent may write to the console it was started
+ * on, but not read what the person types there (only redirected input:
+ * a pipe or a file it was handed), not change the console's mode (which
+ * would switch off Ctrl+C, the person's way to stop it, or echo), and
+ * not read or type into a terminal window: console_refusal, in the gate.
  */
 #include "security/agents.h"
 #include "security/security.h"
@@ -65,6 +80,9 @@
 #include "abi/clock.h"
 #include "abi/log.h"
 #include "abi/accountservice.h"
+#include "abi/pipe.h"
+#include "input/input.h"
+#include "session/session.h"
 
 #define SLOT_BITS   5
 _Static_assert((1u << SLOT_BITS) == AGENTS_MAX, "an id's slot bits hold AGENTS_MAX");
@@ -511,16 +529,52 @@ static const char *call_name(uint64_t number)
     case SYS_SECURITY:        return "the security settings";
     case SYS_CLOCK:           return "setting the clock";
     case SYS_LOG:             return "the program log";
+    case SYS_CONSOLE_READ:    return "the console's typed input";
+    case SYS_CONSOLE_MODE:    return "the console's mode";
+    case SYS_TERMINAL_READ: case SYS_TERMINAL_WRITE:
+                              return "a terminal window";
     case SYS_PROCESS:         return "other programs";
     default:                  return "a system call";
+    }
+}
+
+/*
+ * The console calls an agent may not make (see the top, THE CONSOLE): the
+ * refusal's words (at most 63 bytes: a record's detail), or NULL. Its typed input is the person's (a password at a prompt, what
+ * they type to another program); its mode decides whether Ctrl+C stops
+ * the program - an agent switching that off would take the person's
+ * hand off it; a terminal window's output and input are a person's
+ * session. Reading redirected input (a pipe, a file) is the agent's own.
+ */
+static const char *console_refusal(uint64_t number, uint64_t op)
+{
+    switch (number) {
+    case SYS_CONSOLE_READ: {
+        struct process *self = process_current();
+        if (self != NULL && (self->std_redirected & (1u << STD_INPUT)))
+            return NULL;
+        return "refused: the console's typed input is the person's";
+    }
+    case SYS_CONSOLE_MODE:
+        if (op == CONSOLE_MODE_GET || op == CONSOLE_MODE_GET_TERMINAL)
+            return NULL;
+        return "refused: the console's mode (Ctrl+C, echo) is the person's";
+    case SYS_TERMINAL_READ: case SYS_TERMINAL_WRITE:
+        return "refused: a terminal window is the person's";
+    default:
+        return NULL;
     }
 }
 
 int agent_syscall_gate(uint32_t id, uint64_t number, uint64_t a1)
 {
     bool network;
-    bool allowed = call_allowed(number, a1, &network);
-    const char *why = "refused: not in an agent's lot (no tool grant)";
+    const char *console = console_refusal(number, a1);
+    bool allowed = console == NULL && call_allowed(number, a1, &network);
+    const char *why = console != NULL ? console
+                                      : "refused: not in an agent's lot (no tool grant)";
+    if (console != NULL)
+        network = false;
     if (allowed && network) {
         uint64_t flags = spin_lock_irqsave(&agents_lock);
         struct agent *a = lookup_locked(id);
@@ -1000,7 +1054,19 @@ int agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by)
     return err;
 }
 
+/* Pause or resume `id`, recorded with `detail` (agent_set_paused and the
+ * stop key). `quiet`: no security event of its own (the stop key leaves
+ * one for all). */
+static int set_paused(uint32_t id, bool pause, uint32_t by, const char *detail, bool quiet,
+                      char name_out[AGENT_NAME_MAX]);
+
 int agent_set_paused(uint32_t id, bool pause, uint32_t by)
+{
+    return set_paused(id, pause, by, pause ? "its programs held" : "running again", false, NULL);
+}
+
+static int set_paused(uint32_t id, bool pause, uint32_t by, const char *detail, bool quiet,
+                      char name_out[AGENT_NAME_MAX])
 {
     uint64_t up;
     int64_t when = clock_now(&up);
@@ -1018,18 +1084,124 @@ int agent_set_paused(uint32_t id, bool pause, uint32_t by)
         a->state = pause ? AGENT_STATE_PAUSED : AGENT_STATE_ACTIVE;
         strlcpy(name, a->name, sizeof name);
         record_locked(a, pause ? AGENT_RECORD_PAUSED : AGENT_RECORD_RESUMED, AGENT_RIGHT_CONTROL,
-                      0, 0, current_pid(), by, "", pause ? "its programs held" : "running again",
-                      when, up);
+                      0, 0, current_pid(), by, "", detail, when, up);
     }
     spin_unlock_irqrestore(&agents_lock, flags);
     size_t n = 0;
     if (err == 0)
         n = for_each_program(id, suspend_one, &pause);
     mutex_unlock(&control_mutex);
-    if (err == 0)
+    if (err == 0 && !quiet)
         security_event(SECURITY_EVENT_AGENT, by, current_pid(), name, "%s (%lu program(s))",
                        pause ? "paused" : "resumed", (unsigned long)n);
+    if (name_out != NULL)
+        strlcpy(name_out, name, AGENT_NAME_MAX);
     return err;
+}
+
+/* ---------------------------------------------- the stop key (G8b) -- */
+
+static struct spinlock   stop_lock = SPINLOCK_INIT("agents stop key");
+static struct wait_queue stop_queue = WAIT_QUEUE_INIT(stop_queue, "agents stop key");
+static uint64_t          stop_presses;          /* stop_lock               */
+static uint64_t          stop_rounds;           /* atomic: presses handled */
+static bool              stop_started;          /* atomic                  */
+
+/* Ctrl+Alt+Pause, from the keyboard's interrupt (input.h): count it and
+ * wake the thread. No other lock, no allocation. */
+static void stop_key_pressed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&stop_lock);
+    stop_presses++;
+    wait_queue_wake_all(&stop_queue);
+    spin_unlock_irqrestore(&stop_lock, flags);
+}
+
+/* Pause every active agent; how many were paused (their names, comma
+ * separated, in `names` as far as they fit). */
+static size_t pause_all(uint32_t by, char *names, size_t size)
+{
+    uint32_t ids[AGENTS_MAX];
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    for (int i = 0; i < AGENTS_MAX; i++) {
+        struct agent *a = slots[i];
+        if (a != NULL && !a->removed && a->state == AGENT_STATE_ACTIVE)
+            ids[count++] = a->id;
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    size_t paused = 0;
+    names[0] = '\0';
+    for (size_t i = 0; i < count; i++) {
+        char name[AGENT_NAME_MAX] = "";
+        /* -EALREADY or -ESRCH: paused, stopped or removed meanwhile -
+         * nothing left to do for that one. */
+        if (set_paused(ids[i], true, by, "paused by Ctrl+Alt+Pause (the person at the keyboard)",
+                       true, name) != 0)
+            continue;
+        paused++;
+        size_t used = strlen(names);
+        if (used + strlen(name) + 3 < size)
+            ksnprintf(names + used, size - used, "%s%s", used > 0 ? ", " : "", name);
+    }
+    return paused;
+}
+
+__attribute__((noreturn)) static int stop_thread(void *argument)
+{
+    (void)argument;
+    cred_set_current(CRED_ROOT);
+    uint64_t handled = 0;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&stop_lock);
+        while (stop_presses == handled)
+            wait_queue_wait_idle(&stop_queue, &stop_lock, WAIT_FOREVER);
+        uint64_t presses = stop_presses;
+        spin_unlock_irqrestore(&stop_lock, flags);
+
+        /* Who acted: the person logged in, else root (the console). */
+        struct cred person;
+        uint32_t by = session_user(NULL, 0, &person) ? person.uid : UID_ROOT;
+        char names[160];
+        size_t paused = pause_all(by, names, sizeof names);
+        klog_warn("Agents: Ctrl+Alt+Pause: %lu agent(s) paused%s%s (resume each with "
+                  "'agents resume NAME')", (unsigned long)paused, paused > 0 ? ": " : "", names);
+        security_event(SECURITY_EVENT_AGENT, by, 0, "*",
+                       "Ctrl+Alt+Pause: every agent paused (%lu)%s%s", (unsigned long)paused,
+                       paused > 0 ? ": " : "", names);
+        security_service_kick();        /* the records to their files */
+        handled = presses;
+        __atomic_store_n(&stop_rounds, handled, __ATOMIC_RELEASE);
+    }
+}
+
+int agents_stop_key_start(void)
+{
+    if (__atomic_exchange_n(&stop_started, true, __ATOMIC_ACQ_REL))
+        return 0;
+    struct thread *t = thread_create("agents-stop", stop_thread, NULL);
+    if (t == NULL) {
+        __atomic_store_n(&stop_started, false, __ATOMIC_RELEASE);
+        klog_fail("Agents: can't start the Ctrl+Alt+Pause thread (out of memory): the key "
+                  "does nothing; 'agents pause NAME' still works");
+        return -ENOMEM;
+    }
+    thread_detach(t);
+    input_set_agent_pause_handler(stop_key_pressed);
+    return 0;
+}
+
+uint64_t agents_stop_key_rounds(void)
+{
+    return __atomic_load_n(&stop_rounds, __ATOMIC_ACQUIRE);
+}
+
+uint64_t agents_stop_key_presses(void)
+{
+    uint64_t flags = spin_lock_irqsave(&stop_lock);
+    uint64_t presses = stop_presses;
+    spin_unlock_irqrestore(&stop_lock, flags);
+    return presses;
 }
 
 long agent_stop(uint32_t id, uint32_t by)

@@ -15,13 +15,25 @@
  * GIVING IT BACK
  * The grab ends when the handle is closed, which also happens when the
  * program exits or crashes. If a program hangs while holding it, the user
- * presses Ctrl+Alt+Backspace; the program's reads then fail with -EPIPE.
+ * presses Ctrl+Alt+Backspace; the program's reads then fail with -EPIPE,
+ * and it is BARRED (G8b H1): it and every program it started get -EPERM
+ * from SYS_INPUT_OPEN until the person hands the foreground to something
+ * else (the shell takes it back when the program ends, or starts the
+ * next one; a new session starts its desktop). Before, a program could
+ * simply open the input again a moment later - the desktop's own apps
+ * too, once the desktop's grab was gone. The barred pid is in
+ * owner record (INPUT_CONFIG_GET_OWNER: barred_pid), so a program can say why.
+ * Pids are never reused (process.c: next_pid only grows), so a pid
+ * names one program for the life of the boot.
  *
  * THE POINTER'S CONFIGURATION (SYS_INPUT_CONFIG)
- * Speed, left-handed buttons and scroll direction belong to the person at
- * the computer, like the volume: root and the logged-in account's
- * programs may change them (input_may_configure), anyone may read them.
- * The values are checked by the hub (input_config_valid).
+ * Speed, left-handed buttons, scroll direction, key repeat and layout
+ * belong to the person at the computer: root, and the FOREGROUND
+ * program of the person logged in, may change them; with nobody logged
+ * in, root only; nobody while the secure screen or a lock holds the
+ * keyboard (input_may_configure; abi/input.h). Anyone may read them.
+ * The values are checked by the hub (input_config_valid), which also
+ * limits how often the key repeat changes (-EAGAIN).
  */
 #include "proc/syscall_input.h"
 #include "proc/process.h"
@@ -82,6 +94,52 @@ static const struct kobject_ops input_handle_ops = {
     .poll_key = input_handle_poll_key,
 };
 
+int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, const char **why)
+{
+    const char *unused;
+    if (why == NULL)
+        why = &unused;
+    *why = "";
+    int64_t pid = process_pid(p);
+    int64_t barred = input_barrier(seen);
+    /* The secure screen is not in the foreground (the desktop is, under
+     * it): it is let in because the kernel started it as that. */
+    if (secure_screen) {
+        if (!session_is_secure_screen(pid)) {
+            *why = "only the kernel's secure screen may open the input on top";
+            return -EPERM;
+        }
+        return 0;
+    }
+    if (!process_in_foreground(p)) {
+        *why = "not the foreground program: only the program the person is looking at "
+               "may take the keyboard";
+        return -EPERM;
+    }
+    if (barred != 0 && (pid == barred || process_descends_from(p, barred))) {
+        *why = "the person took the keyboard back from this program (Ctrl+Alt+Backspace); "
+               "it may take it again once the foreground has been handed over";
+        return -EPERM;
+    }
+    return 0;
+}
+
+void input_foreground_handed_over(int64_t pid)
+{
+    int64_t barred = input_barrier(NULL);
+    if (barred == 0)
+        return;
+    if (pid != 0) {
+        struct process *p = process_find(pid);
+        bool keep = p != NULL && (pid == barred || process_descends_from(p, barred));
+        if (p != NULL)
+            process_put(p);
+        if (keep)
+            return;                     /* still the barred program's own */
+    }
+    input_unbar(barred);
+}
+
 INPUT_SYSCALL(sys_input_open)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -89,10 +147,10 @@ INPUT_SYSCALL(sys_input_open)
         return -EINVAL;
     bool on_top = (a1 & INPUT_OPEN_SECURE) != 0;
     struct process *self = process_current();
-    /* The secure screen is not in the foreground (the desktop is, under
-     * it): it is let in because the kernel started it as that. */
-    if (on_top ? !session_is_secure_screen(process_pid(self)) : !process_in_foreground(self))
-        return -EPERM;
+    uint64_t seen;
+    int err = input_open_check(self, on_top, &seen, NULL);
+    if (err < 0)
+        return err;
 
     struct input_handle *handle = kzalloc(sizeof *handle);
     if (handle == NULL)
@@ -101,8 +159,23 @@ INPUT_SYSCALL(sys_input_open)
     strlcpy(handle->name, self->name, sizeof handle->name);
     input_client_init(&handle->client, handle->name);
     handle->client.owner_pid = process_pid(self);
+    handle->client.owner_agent = process_cred(self).agent;
 
-    int err = on_top ? input_grab_secure(&handle->client) : input_grab(&handle->client);
+    if (on_top) {
+        err = input_grab_secure(&handle->client);
+    } else {
+        /* The check and the grab are two steps: if Ctrl+Alt+Backspace
+         * barred someone in between, check again (a few times at most:
+         * each round needs a person pressing the keys). */
+        err = input_grab_unbarred(&handle->client, seen);
+        for (int round = 0; err == -EAGAIN && round < 4; round++) {
+            err = input_open_check(self, false, &seen, NULL);
+            if (err == 0)
+                err = input_grab_unbarred(&handle->client, seen);
+        }
+        if (err == -EAGAIN)
+            err = -EBUSY;
+    }
     int result = err;
     if (err == 0) {
         result = handle_install(&self->handles, &handle->object, RIGHT_READ);
@@ -152,14 +225,32 @@ INPUT_SYSCALL(sys_input_state)
     return copy_to_user((void *)a1, &state, sizeof state);
 }
 
-bool input_may_configure(const struct cred *who)
+int input_may_configure(const struct cred *who, bool foreground, const char **why)
 {
+    const char *unused;
+    if (why == NULL)
+        why = &unused;
+    *why = "";
+    if (input_secure_or_held()) {
+        *why = "the secure screen or a locked session has the keyboard";
+        return -EBUSY;
+    }
     if (cred_is_root(who))
-        return true;
+        return 0;
     struct cred session;
-    if (!session_user(NULL, 0, &session))
-        return true;                    /* nobody is logged in */
-    return session.uid == who->uid;
+    if (!session_user(NULL, 0, &session)) {
+        *why = "nobody is logged in: only root may change the keyboard and mouse";
+        return -EPERM;
+    }
+    if (session.uid != who->uid) {
+        *why = "only the person logged in, or root, may change the keyboard and mouse";
+        return -EPERM;
+    }
+    if (!foreground) {
+        *why = "only the foreground program may change the keyboard and mouse";
+        return -EPERM;
+    }
+    return 0;
 }
 
 INPUT_SYSCALL(sys_input_config)
@@ -176,10 +267,23 @@ INPUT_SYSCALL(sys_input_config)
             return -EFAULT;
         if (!input_config_valid(&config))
             return -EINVAL;
-        struct cred me = process_cred(process_current());
-        if (!input_may_configure(&me))
-            return -EPERM;
+        struct process *self = process_current();
+        struct cred me = process_cred(self);
+        int err = input_may_configure(&me, process_in_foreground(self), NULL);
+        if (err < 0)
+            return err;
         return input_set_config(&config);
+    }
+    case INPUT_CONFIG_GET_OWNER: {
+        /* Who has the keyboard (G8b, abi/input.h): for anyone; the
+         * program's name for root and the person logged in. */
+        struct input_owner owner;
+        struct cred me = cred_current();
+        struct cred session;
+        bool names = cred_is_root(&me) ||
+                     (session_user(NULL, 0, &session) && session.uid == me.uid);
+        input_get_owner(&owner, names);
+        return copy_to_user((void *)a2, &owner, sizeof owner) < 0 ? -EFAULT : 0;
     }
     case INPUT_CONFIG_SET_LAYOUT: {
         char name[INPUT_LAYOUT_NAME_MAX];
@@ -188,9 +292,11 @@ INPUT_SYSCALL(sys_input_config)
             return -EINVAL;
         if (n < 0)
             return n;
-        struct cred me = process_cred(process_current());
-        if (!input_may_configure(&me))
-            return -EPERM;
+        struct process *self = process_current();
+        struct cred me = process_cred(self);
+        int err = input_may_configure(&me, process_in_foreground(self), NULL);
+        if (err < 0)
+            return err;
         return input_set_layout(name);
     }
     default:

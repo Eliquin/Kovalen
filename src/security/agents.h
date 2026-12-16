@@ -105,6 +105,13 @@ int     agent_remove(uint32_t id, uint32_t by);
 int64_t agent_grant_add(uint32_t id, const struct agent_grant *grant, uint32_t by);
 int     agent_revoke(uint32_t id, uint32_t grant_id, uint32_t by);
 int     agent_set_paused(uint32_t id, bool pause, uint32_t by);
+/* The stop key (G8b): Ctrl+Alt+Pause pauses every active agent, from a
+ * kernel thread woken by the input hub (docs/AGENTS.md section 5).
+ * Started once at boot (after the secure screen); 0 or -ENOMEM. The
+ * tests: how many presses there were, and how many were handled. */
+int      agents_stop_key_start(void);
+uint64_t agents_stop_key_presses(void);
+uint64_t agents_stop_key_rounds(void);
 long    agent_stop(uint32_t id, uint32_t by);
 /* Note a program started as it (AGENT_SPAWN's record). */
 void    agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by);

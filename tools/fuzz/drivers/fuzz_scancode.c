@@ -8,8 +8,16 @@
  * since the byte before). Checked: never more than two changes per byte,
  * every key inside the key table, the Pause key's press always followed
  * by its release, and the decoder's state always one it can be in.
+ *
+ * And the Pause rule (G8b): after E1 only E1 1D 45 (a Pause press and
+ * release) and E1 9D C5 (nothing) mean anything. Any other byte after E1
+ * must decode exactly as it would with no E1 before it (a fresh decoder
+ * fed that one byte: the same changes, the same state after) - so E1
+ * garbage can't make a phantom key, nor swallow a real one - and the
+ * two-change Pause comes from nowhere but E1 1D 45.
  */
 #include <stdlib.h>
+#include <string.h>
 #include "input/scancode.h"
 
 /* keyboard.c's rule (A LOST BYTE), here without the rest of the driver. */
@@ -26,7 +34,35 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             scancode_decoder_reset(&d);
         last = now;
         struct key_change out[3] = { { 0, false }, { 0, false }, { 0xFFFF, false } };
+        struct scancode_decoder before = d;
         int n = scancode_decode(&d, data[i], out);
+        uint8_t byte = data[i];
+
+        /* The Pause rule (see the top). */
+        bool pause_press = before.prefix == 0xE1 && before.e1_count == 1 &&
+                           before.e1_first == 0x1D && byte == 0x45;
+        if (n == 2 && !pause_press)
+            abort();                    /* a Pause out of nothing */
+        if (before.prefix == 0xE1 && byte != 0x00 && byte != 0xFF) {
+            bool expected = (before.e1_count == 0 && (byte == 0x1D || byte == 0x9D)) ||
+                            pause_press ||
+                            (before.e1_count == 1 && before.e1_first == 0x9D && byte == 0xC5);
+            if (expected) {
+                if (n != (pause_press ? 2 : 0))
+                    abort();
+            } else {
+                /* Garbage after E1: as if the E1 had never come. */
+                struct scancode_decoder fresh;
+                scancode_decoder_reset(&fresh);
+                struct key_change want[2] = { { 0, false }, { 0, false } };
+                int m = scancode_decode(&fresh, byte, want);
+                if (m != n || memcmp(&fresh, &d, sizeof fresh) != 0)
+                    abort();
+                for (int k = 0; k < n; k++)
+                    if (want[k].key != out[k].key || want[k].pressed != out[k].pressed)
+                        abort();
+            }
+        }
         if (n < 0 || n > 2 || out[2].key != 0xFFFF)
             abort();
         for (int k = 0; k < n; k++)

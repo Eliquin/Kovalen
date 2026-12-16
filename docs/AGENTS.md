@@ -67,9 +67,21 @@ the kernel takes a `struct agent_grant` and checks it again
 
 **Always allowed, without a grant**: reading the system's read-only boot
 image (`/bin`, `/res`: the programs it runs and their pictures - nobody's
-data); its own memory, threads, children and pipes; the console it was
-started on; the files and sockets handed to it as open handles (handles
-are capabilities: whoever gave it one chose to share it).
+data); its own memory, threads, children and pipes; writing to the
+console it was started on, and reading its input when that input was
+handed to it (a pipe or a file); the files and sockets handed to it as
+open handles (handles are capabilities: whoever gave it one chose to
+share it).
+
+**The console is the person's (G8b)**: an agent may not read what the
+person types at the console (`CONSOLE_READ` when its input is not
+redirected), change the console's mode (`CONSOLE_MODE_SET`,
+`_SET_FLUSH`: that would switch Ctrl+C - the person's way to stop it -
+or the echo off), or read from or type into a terminal window
+(`TERMINAL_READ`, `TERMINAL_WRITE`). Each is refused (`-EACCES`) and
+recorded with its reason ("refused: the console's typed input is the
+person's", "... mode (Ctrl+C, echo) is the person's", "a terminal window
+is the person's").
 
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
 debt): the screen, the keyboard and mouse, the clipboard, sound, disks
@@ -267,7 +279,20 @@ self`) and read its own grants and records: an agent can explain to its
 person what it was refused, and why, instead of guessing.
 
 **Pause** holds every program of the agent (as `SCHED_SUSPEND`), and any
-it starts meanwhile starts held; **resume** lets them go on. **Stop**
+it starts meanwhile starts held; **resume** lets them go on.
+
+**Ctrl+Alt+Pause pauses every agent at once (G8b)**, from the keyboard,
+whatever has the screen: the input hub catches the chord in the
+keyboard's interrupt before any program could see it (a program holding
+the keyboard, the secure screen, the console - none gets the key, its
+repeats or its release, and a full or stuck queue changes nothing), and
+wakes the kernel thread `agents-stop`, which pauses each active agent as
+`agents pause` would (each with a record: "paused by Ctrl+Alt+Pause (the
+person at the keyboard)"), then writes one kernel log line and one
+security event naming them. Resuming is the person's choice, agent by
+agent (`agents resume NAME`). On a laptop without a Pause key the
+keyboard's own Fn combination for Pause (or Break: Ctrl+Pause) is the
+same key code (which one the Legion 5 uses is a check on the machine). **Stop**
 ends them all at once (SIGKILL: no cooperation asked); the agent stays,
 with its grants, and may be started again. **Remove** stops it, takes
 every grant back and frees its name; its log file stays. A person may
@@ -296,6 +321,12 @@ grants, an action record, an event and a report over budget; PLAN.md's G8
 entry has the numbers.
 
 ## 8. Not yet (PLAN.md debt rows)
+
+- **The stop key on the screen**: Ctrl+Alt+Pause is in the kernel log
+  and the security log; the desktop shows no notice of it yet.
+- **Who has the keyboard, for an agent**: `INPUT_CONFIG_GET_OWNER` is
+  outside an agent's lot like the rest of the input calls (it names the
+  foreground program: another program's details).
 
 - **Tools**: a named capability an agent may be granted (a service's port,
   the clipboard for a moment, a screenshot) - FR-07, FR-14. Until then
