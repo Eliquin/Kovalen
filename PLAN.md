@@ -2354,34 +2354,37 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   and with the IOMMU (REPEAT=2); early fault; host tests. NVMe ready
   about 0.5 s sooner in QEMU; the total boot time unchanged within
   noise. Debt K447-K449.
-- [ ] G1b `src/mm` follow-up (owner, 16 December 2026; after the lib and
-  boot agents): a fresh outside review checked against the code. 1. A
-  real DMA race: dma_unmap_phys takes its record off the list before
-  iommu_unmap, so a mapping of the same pages for the same device can
-  pass the clash check meanwhile (and an unmap can find a record whose
-  iommu_map is still running) - records get a state (mapping / active /
-  unmapping), stay listed until the IOMMU call is done, and an unmap
-  matches the exact device address, offset included. 2. Tests: a stale
-  translation after a deferred free (4 CPUs: free, access, purge,
-  allocate); a file system unmounted while page_cache_sync_all runs;
-  memory pressure with deferred frees and pages in remote CPU caches at
-  once. 3. Per-CPU cache counters (PMM and heap: hits, misses, refills,
-  drains) to check the cache sizes.
-- [ ] G2b `src/sched` follow-up (owner, 16 December 2026; with G1b): a
-  fresh outside review checked against the code. 1. rgroup_commit reads
-  the memory limit once before its CAS loop: a commit already in flight
-  can land just after the limit is lowered (harmless - a lower limit
-  never takes pages back - but re-read it on every retry and document
-  that limits apply to commits that start after the change). 2. A real
-  race: rgroup_charge reads cpu_cap_permille before g->lock, so a charge
-  with a stale cap can mark the group throttled after the cap was lifted:
-  read it again under the lock. 3. Stride: a level running alone is
-  charged at most STRIDE_CAP_NS per charge and a newcomer joins at the
-  pick-time pass_now, so it can get up to ~1 s of extra preference: keep
-  pass_now current while one level runs alone. A regression test each
-  (concurrent limit/cap changes while CPUs charge; newcomer fairness in
-  its first 200 ms). (The review's "kernel-thread CPU time stale" is not
-  so: that snapshot is of blocked threads, whose charged time is exact.)
+- [x] G1b `src/mm` follow-up (owner, 16 December 2026): the outside
+  review checked against the code, all three points true. 1. DMA records
+  have a state (mapping / active / unmapping), stay listed until their
+  IOMMU call returns and clash in every state; an unmap matches the
+  exact device address and only an active record (dma_is_mapped;
+  dma_set_test_hook for the tests). 2. KTESTs:
+  dma_records_stay_listed_while_their_iommu_call_runs (fails on the old
+  order), vmm_no_cpu_sees_a_freed_frame_through_a_stale_translation
+  (free, access, purge, allocate on 4 CPUs),
+  page_cache_a_volume_unmounted_while_every_cache_syncs,
+  mm_cpu_cache_pressure_takes_deferred_frees_and_remote_caches_together.
+  3. Per-CPU cache counters (PMM and heap: hits, misses, refills,
+  drains) in pmm_stats/kheap_stats and `mem` (app interface unchanged),
+  with a KTEST. Targeted KTESTs 70/70 on 4 CPUs (REPEAT=2), IOMMU
+  100/100, host tests; on 1 CPU an existing cache test fails now and
+  then (K450). mm+sched bench (bench_ab, 5 boots each): 8 better, 0
+  worse, 67 same (the better ones most likely layout, K445). Debt
+  K450-K454.
+- [x] G2b `src/sched` follow-up (owner, 16 December 2026; with G1b): 1.
+  rgroup_commit re-reads the limit on every try; a limit binds commits
+  that start after it (rgroup.h). 2. rgroup_charge re-reads the cap
+  under g->lock (the old read throttled an uncapped group 11-19 times in
+  300 rounds of the new test). 3. Stride: a joining level joins at
+  rq_pass_now, the running thread's use counted up to its last tick, so
+  there is no newcomer burst (the review's ~1 s was the lone run times
+  w_new/w_run: up to 2 s for a HIGH newcomer). An IDLE newcomer beside a
+  lone LOW thread gets 19-23% in its first 200 ms; the old code gave 25%
+  to over 45%. Tests: rgroup_limits_changed_while_cpus_charge_and_commit,
+  a_level_joining_after_a_long_lone_run_gets_its_share_at_once. (The
+  review's "kernel-thread CPU time stale" is not so: that snapshot is of
+  blocked threads.)
 - [ ] G2c `src/sync` follow-up (owner, 16 December 2026): a fresh outside
   review found no correctness defect ("harden, don't redesign"); checked
   against the code. True: the multi-CPU spinlock limit is a fixed 5 s
@@ -2843,6 +2846,11 @@ confirming.
 | K447 | Network adapters started side by side are named in the order they register: two adapters of one kind can swap eth0/eth1 (or wlan0/wlan1) between boots. Name by PCI position among the adapters a driver claims | G3b | open |
 | K448 | A contained stage's warning repeats itself ("...; the boot goes on without it. The boot goes on (an optional stage)"), as before G3b; such a stage is also logged "over its deadline" by about 10 ms because the wait ends at the deadline | G3b | open |
 | K449 | Legion: the `boot` command's "Boot stages" section and the side-by-side start of the NVMe disk and the RTL8168/AX201 adapters | G3b | open (Legion) |
+| K450 | mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing fails now and then on 1 CPU in the G1b targeted set (second repeat): free pages end 38-48 above the start, with 52 deferred at the end and 0 at the start; not reproduced in subsets. Find what is counted free twice or released late | G1b | open |
+| K451 | page_cache_a_volume_unmounted_while_every_cache_syncs hits the busy window only with several CPUs (0 refusals on 1 CPU); a sync hook would make it certain | G1b | open |
+| K452 | Size the PMM (64/32) and heap (8 KiB per class) CPU caches from the new counters, on the Legion under a desktop load | G1b | open |
+| K453 | The newcomer-fairness test is probabilistic against the old code (the old code passed it 1 run in 3 at the 30% bound) | G2b | open |
+| K454 | Legion: the DMA record states behind the real VT-d (NVMe, AHCI, Wi-Fi), the `mem` "CPU caches" lines | G1b | open (Legion) |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
