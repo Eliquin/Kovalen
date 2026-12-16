@@ -89,7 +89,8 @@ laptop.
   thread; cores wake each other, keep their TLBs consistent (shootdowns;
   a sleeping core is not woken for one but catches up as it wakes) and
   are all stopped when the kernel crashes. `cpus` shows each core,
-  `cpus tlb` where the shootdowns come from
+  `cpus tlb` where the shootdowns come from, `cpus locks` how often
+  locks were contended and how long they were waited for
 - **User programs** in ring 3, each in its own address space: a crashing
   program is ended and cleaned up, the rest of the system runs on.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory

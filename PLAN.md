@@ -2385,35 +2385,29 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   a_level_joining_after_a_long_lone_run_gets_its_share_at_once. (The
   review's "kernel-thread CPU time stale" is not so: that snapshot is of
   blocked threads.)
-- [ ] G2c `src/sync` follow-up (owner, 16 December 2026): a fresh outside
-  review found no correctness defect ("harden, don't redesign"); checked
-  against the code. True: the multi-CPU spinlock limit is a fixed 5 s
-  (MULTI_CPU_TIME_LIMIT_MS) and its report gives neither the time waited
-  nor the spins, nor says plainly whether the holder is this very CPU;
-  the holder field can read 0 for a moment while a lock changes hands
-  (harmless, but the report must not read that as "free"); semaphores
-  let a newcomer take a permit before the woken waiter runs (barging),
-  and this isn't written down; no kernel test moves one futex waiter
-  between buckets again and again from several CPUs, or destroys a
-  shared object while waiters sleep on it; no counters for contention.
-  Already there: a futex in shared memory between two programs at
-  different addresses (K42, memory_test.c); the mutex FIFO handoff
-  test; the `sched_locks` and `sched_futex` benches. Plan: 1. the
-  spinlock limit a boot option (spinlock_timeout=, seconds, bounded;
-  5 s stays the default), the report with time waited, spins and holder
-  ("not recorded: changing hands" for 0), same-CPU and multi-CPU named
-  apart. 2. Semaphore fairness documented (barging allowed; a fair
-  semaphore only when something needs one). 3. Tests: repeated futex
-  requeue across CPUs; a shared object unmapped and destroyed while
-  other programs wait on its futex; mutex FIFO under continuous new
-  arrivals; semaphore longest wait under sustained arrivals; a
-  long-running SMP sync stress; each on 1, 2 and 4 CPUs. 4. Counters,
-  cheap and per CPU: spinlock contended acquisitions and wait time,
-  mutex spin successes / sleeps / handoffs, futex bucket collisions and
-  longest bucket, semaphore wait time; shown by `sched report` or
-  `boot`-style output, read with SYS_HWINFO where it fits. The mutex
-  spin budget (MUTEX_SPIN_NS, 50 us) is measured with the counters, not
-  made a knob without numbers.
+- [x] G2c `src/sync` follow-up (owner, 16 December 2026): a fresh
+  outside review ("harden, don't redesign"); every point checked against
+  the code, all true. 1. `spinlock_timeout=N` (whole seconds, 1-300; any
+  other value refused with a log line, 5 s kept; boot_cmdline_value in
+  boot_input.c); the deadlock report gives time waited, spins and holder
+  ("holder not recorded (changing hands)" for 0) and names one CPU, held
+  by this very CPU (now reported at once), multi-CPU timeout and stuck
+  clock apart (`spinlock_stuck_describe`, tested). 2. Semaphore fairness
+  documented (barging allowed; no FIFO; a fair one only when needed). 3.
+  Tests on 1, 2 and 4 CPUs: a requeue storm across buckets (woken exactly
+  once), a shared object destroyed under futex sleepers in two programs
+  (nothing leaked), mutex FIFO under newcomers, semaphore longest wait
+  (4-5 ms on 4 CPUs, 140-290 ms on 2, 320-400 ms on 1: K455), a 3 s SMP
+  stress of all four. 4. Per-CPU lock counters on slow paths only
+  (`sync/sync_stats.h`, `cpus locks`, sched.parallel values; waits timed
+  1 in 16). MUTEX_SPIN_NS kept: 96-98 % of spins take the mutex after
+  1.7-2.2 us on average, 0.06 % hit the 50 us budget. Already there: a
+  futex in shared memory between two programs at different addresses
+  (K42), the mutex FIFO handoff test, the sched_locks/sched_futex
+  benches. Bench `sched`, 5 boots a side: 0 better, 1 worse
+  (round_trip_two_threads, not on G2c's paths: K456), 35 same. Targeted
+  KTESTs 44/44 on 1, 2 and 4 CPUs (REPEAT=2), host tests. Debt
+  K455-K460.
 - [ ] G4b `src/abi` follow-up (owner, 16 December 2026; after G2c): a
   fresh outside review ("don't redesign"), checked against the code.
   True and fixed at once: abi/thread.h still said a futex is private to
@@ -2874,6 +2868,12 @@ confirming.
 | K452 | Size the PMM (64/32) and heap (8 KiB per class) CPU caches from the new counters, on the Legion under a desktop load | G1b | open |
 | K453 | The newcomer-fairness test is probabilistic against the old code (the old code passed it 1 run in 3 at the 30% bound) | G2b | open |
 | K454 | Legion: the DMA record states behind the real VT-d (NVMe, AHCI, Wi-Fi), the `mem` "CPU caches" lines | G1b | open (Legion) |
+| K455 | Semaphore barging: longest wait 320-400 ms on 1 CPU and 140-290 ms on 2 (six threads, two permits, QEMU); turns per thread differ up to 7x on 1 CPU. Measure on the Legion; make a fair (handoff) semaphore if a user shows the need | G2c | open |
+| K456 | sched.switch round_trip_two_threads came out "worse" in the G2c A/B (53.8k -> 63.5k ns) with no G2c code on that path; run an A/A and measure again | G2c | open |
+| K457 | Legion: `cpus locks` under a desktop load, and MUTEX_SPIN_NS judged there (on QEMU spins succeed after about 2 us; 0.06 % hit the 50 us budget) | G2c | open (Legion) |
+| K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it | G2c | open |
+| K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them | G2c | open |
+| K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
