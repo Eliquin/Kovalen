@@ -39,6 +39,7 @@
 #include "lib/dns.h"
 #include "lib/log_chain.h"
 #include "lib/errno.h"
+#include "lib/entropy_health.h"
 
 static unsigned failures;
 
@@ -538,6 +539,131 @@ static void test_errno(void)
     }
 }
 
+/* ------------------------------------------------------ entropy health -- */
+
+/* Made-up event streams through lib/entropy_health.c: what a person, a
+ * held key, a steady device and a flood each earn. The counter runs at
+ * 3 GHz here; a "regular" gap is one under a microsecond. */
+#define EH_HZ 3000000000ull
+static const struct entropy_limits eh_limits = { EH_HZ / 1000000ull, EH_HZ, 4 };
+
+/* Credit (eighths) for `n` events with gaps from `gap(i)` and values
+ * from `value(i)`. */
+static uint64_t eh_stream(struct entropy_source *s, unsigned n, uint64_t start,
+                          uint64_t (*gap)(unsigned), uint64_t (*value)(unsigned))
+{
+    uint64_t t = start, credit = 0;
+    for (unsigned i = 0; i < n; i++) {
+        t += gap(i);
+        credit += entropy_sample(s, &eh_limits, t, value(i), NULL);
+    }
+    return credit;
+}
+static uint64_t eh_person_gap(unsigned i) { (void)i; return EH_HZ / 20 + rnd() % (EH_HZ / 4); }
+static uint64_t eh_fixed_gap(unsigned i) { (void)i; return EH_HZ / 30; }
+static uint64_t eh_step_gap(unsigned i) { return EH_HZ / 30 + (uint64_t)i * 977; }
+static uint64_t eh_tiny_jitter_gap(unsigned i) { (void)i; return EH_HZ / 125 + rnd() % 600; }
+static uint64_t eh_flood_gap(unsigned i) { (void)i; return EH_HZ / 10000 + rnd() % 30000; }
+static uint64_t eh_keys(unsigned i) { return (uint64_t)(i % 40) << 1 | (i & 1); }
+static uint64_t eh_same(unsigned i) { (void)i; return 0x41u << 1 | 1; }
+static uint64_t eh_counter(unsigned i) { return i; }
+
+static void test_entropy_health(void)
+{
+    struct entropy_source s;
+
+    /* A person typing (irregular gaps, 50-300 ms): almost every event
+     * earns a quarter bit; nothing near the cap at that pace. */
+    entropy_source_init(&s);
+    uint64_t c = eh_stream(&s, 2000, 12345, eh_person_gap, eh_keys);
+    CHECK(c >= 1900u * ENTROPY_EVENT_CREDIT && c <= 2000u * ENTROPY_EVENT_CREDIT);
+    CHECK(!s.unhealthy && s.rct_failures == 0 && s.apt_failures == 0);
+    CHECK(s.verdicts[ENTROPY_RATE_CAPPED] == 0);
+
+    /* A held key (the same value, typematic rate): nothing, and no
+     * health failure either - holding a key is not a fault. */
+    entropy_source_init(&s);
+    CHECK(eh_stream(&s, 5000, 1, eh_fixed_gap, eh_same) == 0);
+    CHECK(s.verdicts[ENTROPY_SAME_VALUE] == 4999 && !s.unhealthy);
+
+    /* A device sending distinct reports on a timer: nothing (stuck). */
+    entropy_source_init(&s);
+    CHECK(eh_stream(&s, 5000, 1, eh_fixed_gap, eh_counter) == 0);
+    /* ... or on a timer that drifts at a constant rate: nothing. */
+    entropy_source_init(&s);
+    CHECK(eh_stream(&s, 5000, 1, eh_step_gap, eh_counter) == 0);
+    /* ... or on a timer with sub-microsecond jitter: nothing (regular),
+     * and its low bytes trip a health test sooner or later or not - the
+     * credit is what matters. */
+    entropy_source_init(&s);
+    CHECK(eh_stream(&s, 5000, 1, eh_tiny_jitter_gap, eh_counter) == 0);
+
+    /* A flood of irregular events (10 kHz): capped at 4 bits a second. */
+    entropy_source_init(&s);
+    uint64_t t = 7, credit = 0;
+    for (unsigned i = 0; i < 200000; i++) {
+        t += eh_flood_gap(i);
+        credit += entropy_sample(&s, &eh_limits, t, i, NULL);
+    }
+    uint64_t seconds = (t - 7) / EH_HZ + 1;
+    CHECK(credit <= seconds * 4 * 8 && credit > 0);
+    CHECK(s.verdicts[ENTROPY_RATE_CAPPED] > 0);
+
+    /* The health tests themselves. Repetition: the 21st same byte in a
+     * row fails, once per run. */
+    entropy_source_init(&s);
+    bool ok = true;
+    for (unsigned i = 0; i < ENTROPY_RCT_CUTOFF - 1; i++)
+        ok &= entropy_health_feed(&s, 0x5A);
+    CHECK(ok && !s.unhealthy);
+    CHECK(!entropy_health_feed(&s, 0x5A) && s.unhealthy && s.rct_failures == 1);
+    CHECK(!entropy_health_feed(&s, 0x5A) && s.rct_failures == 1);
+    /* Recovery: only after a whole window with no failure. The window in
+     * which the run happened is unclean; feed varied bytes to its end and
+     * through one more window. */
+    unsigned fed = s.apt_seen;
+    for (unsigned i = fed; i < ENTROPY_APT_WINDOW; i++)
+        entropy_health_feed(&s, (uint8_t)(i * 37 + 1));
+    CHECK(s.unhealthy);                  /* that window had the failure */
+    for (unsigned i = 0; i < ENTROPY_APT_WINDOW - 1; i++)
+        entropy_health_feed(&s, (uint8_t)(i * 37 + 1));
+    CHECK(s.unhealthy);
+    entropy_health_feed(&s, 0x33);
+    CHECK(!s.unhealthy);
+    /* Proportion: the window's first byte 311 times in 512 fails, even
+     * with no run of 21 (alternating with others). */
+    entropy_source_init(&s);
+    unsigned same = 0;
+    for (unsigned i = 0; i < ENTROPY_APT_WINDOW && s.apt_failures == 0; i++) {
+        bool first_byte = i % 5 != 4;           /* 4 of every 5 */
+        entropy_health_feed(&s, first_byte ? 0x77 : (uint8_t)(0x80 | (i & 0x3f)));  /* never 0x77 */
+        same += first_byte;
+    }
+    CHECK(s.apt_failures == 1 && same == ENTROPY_APT_CUTOFF && s.rct_failures == 0);
+    /* Random bytes pass for a long time (2^-20 false alarms per test:
+     * 100 windows here must all pass). */
+    entropy_source_init(&s);
+    for (unsigned i = 0; i < 100 * ENTROPY_APT_WINDOW; i++)
+        entropy_health_feed(&s, (uint8_t)rnd());
+    CHECK(s.rct_failures == 0 && s.apt_failures == 0 && !s.unhealthy);
+
+    /* The smallest difference, at the edges. */
+    CHECK(entropy_min_difference(10, 10, 10) == 0);
+    CHECK(entropy_min_difference(100, 40, 10) == 30);      /* 100, 60, 30 */
+    CHECK(entropy_min_difference(UINT64_MAX, 0, UINT64_MAX) == UINT64_MAX);
+    CHECK(entropy_min_difference(0, UINT64_MAX, 0) == 0);
+    /* A counter that goes back, or stands still: stuck. */
+    entropy_source_init(&s);
+    enum entropy_verdict why;
+    entropy_sample(&s, &eh_limits, 1000, 1, NULL);
+    entropy_sample(&s, &eh_limits, 1000, 2, &why);
+    CHECK(why == ENTROPY_STUCK);
+    entropy_sample(&s, &eh_limits, 500, 3, &why);
+    CHECK(why == ENTROPY_STUCK);
+    CHECK(entropy_verdict_name(ENTROPY_CREDITED)[0] == 'c');
+    CHECK(entropy_verdict_name((enum entropy_verdict)99)[0] == '?');
+}
+
 int main(void)
 {
     test_unicode();
@@ -546,10 +672,11 @@ int main(void)
     test_dns();
     test_log_chain();
     test_errno();
+    test_entropy_health();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;
     }
-    printf("lib_test: unicode, format, time, dns, log_chain and errno passed\n");
+    printf("lib_test: unicode, format, time, dns, log_chain, errno and entropy health passed\n");
     return 0;
 }

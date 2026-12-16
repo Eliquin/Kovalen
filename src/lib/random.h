@@ -15,8 +15,14 @@
  *       timing jitter: the time-stamp counter around a small memory
  *         walk, many thousands of times (as Linux does on a machine with
  *         nothing better), credited at one bit per 64 samples that pass
- *         a stuck test;
- *       keyboard and mouse events (random_note_event), one bit per four.
+ *         a stuck test and the same continuous health tests as events;
+ *       keyboard and mouse events (random_note_event): every event is
+ *         mixed in, but credit is EARNED (lib/entropy_health.h): a
+ *         quarter of a bit for an event that is not a repeat, whose
+ *         timing is neither stuck nor regular, from a source that passes
+ *         NIST SP 800-90B's continuous health tests, within a per-source
+ *         rate cap (keyboard 4 bits/s, pointer 8 bits/s). A held key, a
+ *         steady slide or a device sending on a timer earns nothing.
  *   - READY once 256 bits have been credited. The CPU's source is
  *     credited at half its size (512 bits read count as 256) unless the
  *     boot option random.trust_cpu=off says not to count it at all;
@@ -40,6 +46,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "lib/entropy_health.h"
 
 /* At boot, once the timer runs (kernel.c): seed from the CPU, and from
  * the jitter if that is not enough. Logs where READY came from. */
@@ -51,8 +58,19 @@ int  random_bytes_secure(void *out, size_t size, uint64_t timeout_ms);
 /* Has 256 bits of entropy gone into the generator? */
 bool random_ready(void);
 
-/* Stir the pool (cheap; callable from interrupt handlers). */
-void random_note_event(uint64_t value);
+/* Where an event came from: each source has its own timing history,
+ * health tests and rate cap, so one can't vouch for another. */
+enum random_source {
+    RANDOM_SOURCE_KEYBOARD = 0,
+    RANDOM_SOURCE_POINTER,
+    RANDOM_SOURCES
+};
+
+/* An input event: mixed into the pool always, credited only if it earns
+ * it (above). Cheap (a counter read and a short lock); callable from
+ * interrupt handlers. `value` says what happened (a key and its state, a
+ * movement): the same value twice in a row earns nothing. */
+void random_note_event(enum random_source source, uint64_t value);
 
 /* ---- for the tests -------------------------------------------------- */
 
@@ -64,6 +82,15 @@ struct random_stats {
     bool cpu_broken;                /* the repeated-value check tripped   */
     uint64_t jitter_runs, jitter_bits;  /* boot collections and their bits */
     uint64_t events;
+    uint64_t cpu_suspect;           /* words of all zeros or all ones      */
+    uint64_t jitter_unhealthy;      /* boot jitter samples refused by the
+                                     * health tests                        */
+    struct random_source_stats {
+        uint64_t samples, credited_eighths;
+        uint64_t verdicts[ENTROPY_VERDICTS];
+        uint64_t rct_failures, apt_failures;
+        bool unhealthy;
+    } sources[RANDOM_SOURCES];
 };
 void random_get_stats(struct random_stats *out);
 
@@ -74,5 +101,13 @@ bool random_jitter_sample_ok(uint64_t delta, uint64_t previous, uint64_t before)
 /* A CPU source that returns `value` after `last`: true if it is to be
  * taken as broken (the same 64-bit value twice in a row). */
 bool random_cpu_value_repeats(uint64_t value, uint64_t last);
+
+/* A CPU word not to be counted: all zeros or all ones, what a failing
+ * RDRAND gives with the carry flag still set (an AMD erratum returned
+ * all ones after a resume). Mixed in, never credited. */
+bool random_cpu_value_suspect(uint64_t value);
+
+/* "keyboard", "pointer". */
+const char *random_source_name(enum random_source source);
 
 #endif

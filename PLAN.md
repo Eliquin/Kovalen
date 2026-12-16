@@ -2482,6 +2482,38 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   and 4 CPUs (REPEAT=2); boot-policy 18/18, boot-stage 13/13, early
   fault, recovery, fuzz-boot. Legion: the boot log shows no new "UEFI
   memory map" warning. Debt K467.
+- [x] G4c the random generator's event credit (owner, 16 December
+  2026: "a crucial feature for security"; a remark from the reviews).
+  True: keyboard and mouse events were credited one bit per four
+  whatever they looked like, so a held key, a steady slide or a scripted
+  USB device sending on a timer counted like a person typing - on a
+  machine without a CPU source it trusts, a device could make the
+  generator READY with nothing unpredictable in it. Now every event is
+  still mixed in, but credit is earned (lib/entropy_health.c, pure,
+  host-tested): a quarter bit only for an event that is not the same
+  value again, whose timing is not stuck (zero gap, same gap, same step)
+  and not regular (the smallest of the first three differences of the
+  arrival times under a microsecond, Linux's add_timer_randomness idea),
+  from a source passing NIST SP 800-90B's continuous health tests
+  (Repetition Count, cutoff 21; Adaptive Proportion, 311 in 512; both at
+  H = 1 bit, alpha 2^-20, on the low byte of each gap; a failure stops
+  the source's credit until a whole clean window has passed, logged up
+  to 8 times per source), within a per-source rate cap (keyboard 4,
+  pointer 8 bits a second). Each source has its own history, so one
+  can't vouch for another. The boot's jitter runs the same health tests.
+  CPU words of all zeros or all ones (a failing RDRAND with the carry
+  set) are mixed in, never counted. New `random` command: ready or not,
+  each source's events by verdict, health failures. Tests: host
+  (ASan/UBSan: a person typing earns, a held key, a timer, a drifting
+  timer, sub-microsecond jitter earn nothing, a 10 kHz flood stays
+  under its cap, both health tests trip at their cutoffs and recover
+  only after a clean window, random bytes pass 100 windows); KTEST
+  random_events_earn_credit_only_when_irregular through the real path.
+  Seeding on the Legion is unchanged (RDSEED); with
+  random.trust_cpu=off and no jitter, readiness from input alone now
+  takes at least 32 s of mouse use (21 s with the keyboard too: the
+  caps) instead of about 8 s of mouse movement - the price of not being
+  fooled.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop

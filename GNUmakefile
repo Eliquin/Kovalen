@@ -875,11 +875,12 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
 
 # src/lib's pure code with the sanitizers (G8c): unicode, format, time,
-# dns, the log chain and the error explanations (tests/host/lib_test.c).
+# dns, the log chain, the error explanations and the entropy judge
+# (tests/host/lib_test.c).
 # The error codes' list is made from abi/errno.h itself, so a code added
 # there without a name and an explanation fails here.
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
-                    src/lib/log_chain.c src/lib/sha256.c
+                    src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@

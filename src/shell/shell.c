@@ -53,6 +53,7 @@
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
+#include "shell/random_cmds.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "proc/accounts.h"
@@ -605,6 +606,8 @@ static const struct command commands[] = {
       "Secure Boot, the boot check and policy, the boot options and steps' times", NULL },
     { "bootcheck",cmd_bootcheck,CAT_SYSTEM,   0,
       "the boot files' hashes: as the boot judged them, and again now", NULL },
+    { "random",   cmd_random,   CAT_SYSTEM,   0,
+      "the random generator: ready or not, its sources and their health", NULL },
     /* CAT_DISKS */
     { "disks",    cmd_disks,    CAT_DISKS,    0,
       "list disks and partitions", NULL },

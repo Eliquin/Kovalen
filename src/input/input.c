@@ -337,7 +337,7 @@ void input_report_key(uint16_t key, bool pressed)
 {
     if (key == KEY_NONE || key >= KEY_COUNT)
         return;
-    random_note_event((uint64_t)key << 1 | pressed);
+    random_note_event(RANDOM_SOURCE_KEYBOARD, (uint64_t)key << 1 | pressed);
 
     uint64_t flags = spin_lock_irqsave(&input_lock);
     bool was_down = key_is_down(key);
@@ -532,7 +532,7 @@ static int32_t scale_motion(int32_t delta, int32_t *carry)
 void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
                          uint32_t buttons)
 {
-    random_note_event((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
+    random_note_event(RANDOM_SOURCE_POINTER, (uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     uint64_t flags = spin_lock_irqsave(&input_lock);
     int32_t old_x = pointer_x, old_y = pointer_y;
     dx = scale_motion(dx, &speed_carry_x);
