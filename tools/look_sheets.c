@@ -23,6 +23,7 @@
  * Not part of Kovalen: nothing here ships or is tested; the decided look
  * goes into the toolkit's theme and templates.
  */
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2134,6 +2135,207 @@ static void sheet_crumbs_expander(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 8 -- */
+
+static const int wave[] = { 22, 30, 26, 41, 38, 55, 47, 60, 52, 66, 58, 44, 49, 37, 42, 35,
+                            48, 63, 70, 61, 54, 59, 45, 40 };
+
+/* A line graph of one resource (CPU, the decided cyan). A: Task Manager's
+ * (grid lines, the line over a flat translucent fill, in a card); B:
+ * Argus's (no grid, a smooth curve over a fill that fades out, the big
+ * number above). */
+static void line_graph(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    uint32_t cpu = gfx_rgb(0x46, 0xCF, 0xF4);
+    struct gfx_rect g = gfx_rect_make(p.x + 20, p.y + 50, p.w - 40, 110);
+    if (!b) {
+        look_card(s, gfx_rect_make(p.x + 10, p.y + 8, p.w - 20, 166));
+        gfx_draw_text(s, f13b, p.x + 22, p.y + 18, "CPU", LOOK_TEXT);
+        gfx_draw_text(s, f13, p.x + p.w - 70, p.y + 18, "35 %", LOOK_TEXT_2);
+        for (int k = 0; k <= 4; k++)
+            gfx_draw_hline(s, g.x, g.y + k * g.h / 4, g.w, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        gfx_draw_rect(s, g, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    } else {
+        gfx_draw_text(s, f11, p.x + 22, p.y + 12, "CPU", LOOK_TEXT_3);
+        gfx_draw_text(s, gfx_font_get(GFX_FONT_SANS_BOLD, 28), p.x + 22, p.y + 24 - 2, "35 %",
+                      LOOK_TEXT);
+    }
+    int n = (int)(sizeof wave / sizeof wave[0]);
+    for (int i = 0; i < n - 1; i++) {
+        float x0 = (float)g.x + (float)i * (float)g.w / (float)(n - 1);
+        float x1 = (float)g.x + (float)(i + 1) * (float)g.w / (float)(n - 1);
+        float y0 = (float)(g.y + g.h) - (float)wave[i] * (float)g.h / 80.0f;
+        float y1 = (float)(g.y + g.h) - (float)wave[i + 1] * (float)g.h / 80.0f;
+        for (int x = (int)x0; x < (int)x1; x++) {
+            float t = ((float)x - x0) / (x1 - x0);
+            int32_t top = (int32_t)(y0 + (y1 - y0) * t);
+            if (!b) {
+                gfx_draw_vline(s, x, top, g.y + g.h - top, gfx_with_alpha(cpu, 0x30));
+            } else {
+                for (int32_t y = top; y < g.y + g.h; y++) {
+                    uint32_t a = (uint32_t)(0x50 - 0x50 * (y - top) / (g.y + g.h - top + 1));
+                    gfx_put_pixel(s, x, y, gfx_with_alpha(cpu, a));
+                }
+            }
+        }
+        gfx_draw_line_smooth(s, x0, y0, x1, y1, b ? 2.0f : 1.6f, cpu);
+    }
+}
+
+static void bar_graph(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    static const int vals[] = { 40, 65, 30, 80, 55, 20, 70 };
+    static const char *const days[] = { "M", "T", "W", "T", "F", "S", "S" };
+    uint32_t disk = gfx_rgb(0xF4, 0xB4, 0x46);
+    int32_t base = p.y + p.h - 26, bw = b ? 26 : 30, gap = b ? 22 : 18;
+    if (!b)
+        gfx_draw_hline(s, p.x + 20, base, 7 * (bw + gap), gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
+    for (int i = 0; i < 7; i++) {
+        int32_t h = vals[i] * (p.h - 50) / 100, x = p.x + 24 + i * (bw + gap);
+        struct gfx_rect bar = gfx_rect_make(x, base - h, bw, h);
+        if (!b)
+            gfx_fill_rect(s, bar, gfx_with_alpha(disk, i == 3 ? 0xFF : 0xC0));
+        else
+            gfx_fill_round_rect(s, bar, 6, gfx_with_alpha(disk, i == 3 ? 0xFF : 0x90));
+        gfx_draw_text_in(s, f11, gfx_rect_make(x, base + 4, bw, 16), days[i], GFX_ALIGN_CENTER,
+                         LOOK_TEXT_3);
+        if (b && i == 3) {
+            char v[8];
+            snprintf(v, sizeof v, "%d", vals[i]);
+            gfx_draw_text_in(s, f11, gfx_rect_make(x - 4, base - h - 18, bw + 8, 16), v,
+                             GFX_ALIGN_CENTER, LOOK_TEXT);
+        }
+    }
+}
+
+static void sheet_graphs(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "8-graphs", "Graphs in the decided resource colours (line: CPU; bars: "
+               "disk, the 4th day under the pointer)", 330);
+    struct gfx_rect a = panel(&sh, 0, "A  Task Manager's: grid lines, a flat fill, in a card",
+                              330, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus's: no grid, a fading fill, the big number", 330,
+                              LOOK_WINDOW);
+    line_graph(&sh.s, a, false);
+    line_graph(&sh.s, b, true);
+    bar_graph(&sh.s, gfx_rect_make(a.x, a.y + 180, a.w, 150), false);
+    bar_graph(&sh.s, gfx_rect_make(b.x, b.y + 180, b.w, 150), true);
+    sheet_end(&sh, out);
+}
+
+/* Busy spinner: A a ring with an accent arc (look's stroke widths); B
+ * Fluent's ProgressRing: a thin accent arc alone, no track. */
+static void arc(struct gfx_surface *s, float cx, float cy, float r, float from, float to,
+                float width, uint32_t c)
+{
+    for (float a = from; a < to; a += 0.08f)
+        gfx_draw_line_smooth(s, cx + r * cosf(a), cy + r * sinf(a), cx + r * cosf(a + 0.08f),
+                             cy + r * sinf(a + 0.08f), width, c);
+}
+
+static void sheet_feedback(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "8-spinner-infobar-toast", "Busy spinner, info bar (a warning) and "
+               "notification toast", 300);
+    struct gfx_rect a = panel(&sh, 0, "A  from today's parts; Calendar's banner; the desktop's "
+                              "toast", 300, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent's ring, InfoBar and toast", 300, LOOK_WINDOW);
+    /* Spinners (one frame of the turning arc). */
+    gfx_draw_circle(&sh.s, (float)(a.x + 40), (float)(a.y + 34), 12.0f, 3.0f,
+                    gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    arc(&sh.s, (float)(a.x + 40), (float)(a.y + 34), 12.0f, -1.6f, 0.5f, 3.0f, LOOK_ACCENT);
+    gfx_draw_text(&sh.s, f13, a.x + 64, a.y + 26, "Looking for disks...", LOOK_TEXT_2);
+    arc(&sh.s, (float)(b.x + 40), (float)(b.y + 34), 12.0f, -1.6f, 1.2f, 2.0f, LOOK_ACCENT);
+    gfx_draw_text(&sh.s, f13, b.x + 64, b.y + 26, "Looking for disks...", LOOK_TEXT_2);
+    /* Info bars. */
+    struct gfx_rect ia = gfx_rect_make(a.x, a.y + 70, a.w, 30);
+    gfx_fill_rect(&sh.s, ia, gfx_mix(LOOK_WARNING, LOOK_WINDOW, 0x40));
+    look_separator(&sh.s, ia.x, ia.y, ia.w);
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(ia.x + 14, ia.y, ia.w - 60, ia.h),
+                     "2 lines of events.txt couldn't be read.", GFX_ALIGN_LEFT, LOOK_TEXT);
+    glyph_x(&sh.s, (float)(ia.x + ia.w - 24), (float)ia.y + 15.0f, LOOK_TEXT);
+    struct gfx_rect ib = gfx_rect_make(b.x + 14, b.y + 66, b.w - 28, 48);
+    gfx_fill_round_rect(&sh.s, ib, 4, gfx_mix(LOOK_WARNING, LOOK_WINDOW, 0x30));
+    gfx_draw_round_rect(&sh.s, ib, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+    look_badge(&sh.s, ib.x + 12, ib.y + 14, 20, LOOK_BADGE_WARNING);
+    gfx_draw_text(&sh.s, f13b, ib.x + 42, ib.y + 8, "Some events weren't read", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, ib.x + 42, ib.y + 26, "2 lines of events.txt; kept aside.",
+                  LOOK_TEXT_2);
+    glyph_x(&sh.s, (float)(ib.x + ib.w - 18), (float)ib.y + 16.0f, LOOK_TEXT_2);
+    /* Toasts. */
+    struct gfx_rect ta = gfx_rect_make(a.x + 90, a.y + 150, 300, 76);
+    gfx_draw_shadow(&sh.s, ta, 10, 14, gfx_rgba(0, 0, 0, 0x80));
+    look_flyout(&sh.s, ta, 10);
+    gfx_fill_round_rect(&sh.s, gfx_rect_make(ta.x + 14, ta.y + 14, 32, 32), 8, LOOK_ACCENT);
+    gfx_draw_text(&sh.s, f13b, ta.x + 58, ta.y + 14, "Download finished", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, ta.x + 58, ta.y + 34, "notes.txt is in Downloads.", LOOK_TEXT_2);
+    gfx_draw_text(&sh.s, f11, ta.x + ta.w - 46, ta.y + 15, "14:30", LOOK_TEXT_3);
+    struct gfx_rect tb = gfx_rect_make(b.x + 90, b.y + 150, 300, 96);
+    gfx_draw_shadow(&sh.s, gfx_rect_make(tb.x, tb.y + 4, tb.w, tb.h), 8, 16, gfx_rgba(0, 0, 0, 0x90));
+    gfx_fill_round_rect(&sh.s, tb, 8, gfx_rgb(0x2C, 0x2C, 0x2C));
+    gfx_draw_round_rect(&sh.s, tb, 8, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    gfx_fill_round_rect(&sh.s, gfx_rect_make(tb.x + 14, tb.y + 12, 16, 16), 4, LOOK_ACCENT);
+    gfx_draw_text(&sh.s, f11, tb.x + 38, tb.y + 13, "Fetch", LOOK_TEXT_2);
+    glyph_x(&sh.s, (float)(tb.x + tb.w - 18), (float)tb.y + 20.0f, LOOK_TEXT_2);
+    gfx_draw_text(&sh.s, f13b, tb.x + 14, tb.y + 38, "Download finished", LOOK_TEXT);
+    gfx_draw_text(&sh.s, f13, tb.x + 14, tb.y + 60, "notes.txt is in Downloads.", LOOK_TEXT_2);
+    sheet_end(&sh, out);
+}
+
+/* Splitter and empty page. */
+static void sheet_layout(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "8-splitter-empty", "Splitter (two panes; the right one under the pointer) "
+               "and an empty page", 300);
+    struct gfx_rect a = panel(&sh, 0, "A  a line that shows a grip under the pointer; Files' "
+                              "empty page", 300, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent: a wider accent bar under the pointer; a "
+                              "smaller note with a button", 300, LOOK_WINDOW);
+    for (int i = 0; i < 2; i++) {
+        struct gfx_rect p = i ? b : a;
+        struct gfx_rect left = gfx_rect_make(p.x, p.y, 150, 120);
+        gfx_fill_rect(&sh.s, left, LOOK_SIDEBAR);
+        int32_t sx = left.x + left.w;
+        gfx_draw_vline(&sh.s, sx, p.y, 120, LOOK_SEPARATOR);
+        if (!i) {
+            look_hover(&sh.s, gfx_rect_make(sx - 4, p.y + 40, 9, 40), 4, LOOK_HOT);
+            for (int k = 0; k < 3; k++)
+                gfx_fill_circle(&sh.s, (float)sx + 0.5f, (float)(p.y + 52 + k * 8), 1.5f,
+                                LOOK_TEXT_2);
+        } else {
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(sx - 2, p.y + 30, 4, 60), 2, LOOK_ACCENT);
+        }
+        gfx_draw_text(&sh.s, f11, left.x + 12, left.y + 10, "left pane", LOOK_TEXT_3);
+        gfx_draw_text(&sh.s, f11, sx + 12, left.y + 10, "right pane", LOOK_TEXT_3);
+        /* Empty page under the splitter demo. */
+        int32_t cx = p.x + p.w / 2, cy = p.y + 190;
+        if (!i) {
+            folder_glyph(&sh.s, cx - 8, cy - 22, gfx_rgb(0x55, 0x55, 0x58));
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(cx - 28, cy - 34, 56, 40), 6,
+                                gfx_rgb(0x55, 0x55, 0x58));
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(cx - 28, cy - 40, 24, 10), 3,
+                                gfx_rgb(0x55, 0x55, 0x58));
+            gfx_draw_text_in(&sh.s, f16b, gfx_rect_make(p.x, cy + 14, p.w, 24),
+                             "This folder is empty", GFX_ALIGN_CENTER, LOOK_TEXT_2);
+            gfx_draw_text_in(&sh.s, f13, gfx_rect_make(p.x, cy + 40, p.w, 20),
+                             "Drop files here, or use New.", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        } else {
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(cx - 16, cy - 22, 32, 24), 4,
+                                gfx_rgb(0x55, 0x55, 0x58));
+            gfx_draw_text_in(&sh.s, f13b, gfx_rect_make(p.x, cy + 8, p.w, 20),
+                             "This folder is empty", GFX_ALIGN_CENTER, LOOK_TEXT);
+            gfx_draw_text_in(&sh.s, f13, gfx_rect_make(p.x, cy + 30, p.w, 20),
+                             "Drop files here, or create one.", GFX_ALIGN_CENTER, LOOK_TEXT_2);
+            look_button(&sh.s, gfx_rect_make(cx - 50, cy + 58, 100, LOOK_BUTTON_H), "New file",
+                        LOOK_BUTTON_NORMAL, 0);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
@@ -2141,8 +2343,9 @@ int main(int argc, char **argv)
                       strcmp(argv[3], "4") != 0 &&
                       strcmp(argv[3], "5") != 0 &&
                       strcmp(argv[3], "6") != 0 &&
-                      strcmp(argv[3], "7") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6|7\n");
+                      strcmp(argv[3], "7") != 0 &&
+                      strcmp(argv[3], "8") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6|7|8\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -2150,6 +2353,12 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "8") == 0) {
+        sheet_graphs(argv[2]);
+        sheet_feedback(argv[2]);
+        sheet_layout(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "7") == 0) {
         sheet_tree(argv[2]);
         sheet_grid(argv[2]);
