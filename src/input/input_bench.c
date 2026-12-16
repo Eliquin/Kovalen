@@ -16,6 +16,12 @@
  *                         holder of the input
  *   scancode_decode       one PS/2 byte decoded (a mix of plain, E0 and
  *                         Pause sequences)
+ *   key_to_grabber_64_pollers
+ *                         key_to_grabber while 64 threads sleep in
+ *                         poll_wait on objects of their own (other
+ *                         programs waiting on their windows' ports): what
+ *                         each event's poll_notify pays for sleepers it
+ *                         doesn't wake (G8b P1)
  *
  * The suite runs with nobody else holding the input (it takes it itself)
  * and puts everything back as it was at the end.
@@ -26,6 +32,8 @@
 #include "input/scancode.h"
 #include "drivers/keyboard.h"
 #include "drivers/timer.h"
+#include "sched/poll.h"
+#include "sched/thread.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 
@@ -99,6 +107,71 @@ static void decode_bytes(void *arg, uint64_t n)
         (void)scancode_decode(&d, stream[i % sizeof stream], out);
 }
 
+/* ------------------------------------------- sleepers in poll_wait -- */
+
+#define POLLERS 64
+
+static volatile bool pollers_stop;
+static int pollers_parked;              /* atomic: how many reached their wait */
+static uint64_t poller_masks[POLLERS];
+
+/* Sleep in poll_wait on a key of its own until told to stop (a wake-up
+ * of everyone, poll_notify(NULL), with pollers_stop set). */
+static int poller(void *arg)
+{
+    uint64_t mask = *(const uint64_t *)arg;
+    bool counted = false;
+    while (!__atomic_load_n(&pollers_stop, __ATOMIC_ACQUIRE)) {
+        uint64_t seen = poll_generation();
+        if (!counted) {
+            __atomic_add_fetch(&pollers_parked, 1, __ATOMIC_ACQ_REL);
+            counted = true;
+        }
+        (void)poll_wait(seen, mask, WAIT_FOREVER);
+    }
+    return 0;
+}
+
+/* Start POLLERS sleepers whose keys never share the client's bit (a
+ * shared bit is a wake-up, not the cost measured here). False if one
+ * could not be started (the ones that were are stopped again). */
+static bool pollers_start(struct thread **threads, const void *client_key)
+{
+    uint64_t avoid = poll_mask(client_key);
+    pollers_stop = false;
+    __atomic_store_n(&pollers_parked, 0, __ATOMIC_RELEASE);
+    unsigned started = 0;
+    for (unsigned i = 0; i < POLLERS; i++) {
+        uint64_t bit = 1ull << (i % 64);
+        poller_masks[i] = bit == avoid ? avoid << 1 | avoid >> 63 : bit;
+        threads[i] = thread_create("kbench poller", poller, &poller_masks[i]);
+        if (threads[i] == NULL)
+            break;
+        started++;
+    }
+    if (started < POLLERS) {
+        __atomic_store_n(&pollers_stop, true, __ATOMIC_RELEASE);
+        poll_notify(NULL);
+        for (unsigned i = 0; i < started; i++)
+            thread_join(threads[i]);
+        return false;
+    }
+    /* Wait (at most 2 s) until they all went to sleep at least once. */
+    uint64_t until = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&pollers_parked, __ATOMIC_ACQUIRE) < POLLERS &&
+           timer_uptime_ms() < until)
+        thread_yield();
+    return true;
+}
+
+static void pollers_stop_all(struct thread **threads)
+{
+    __atomic_store_n(&pollers_stop, true, __ATOMIC_RELEASE);
+    poll_notify(NULL);
+    for (unsigned i = 0; i < POLLERS; i++)
+        thread_join(threads[i]);
+}
+
 KBENCH(input)
 {
     bench_client = kzalloc(sizeof *bench_client);
@@ -115,6 +188,15 @@ KBENCH(input)
         kbench_time(kb, "motion_coalesced", motion_coalesced, NULL);
         drain();
         kbench_time(kb, "state_for", state_for, s);
+        struct thread **threads = kmalloc(POLLERS * sizeof *threads);
+        if (threads != NULL && pollers_start(threads, bench_client)) {
+            kbench_time(kb, "key_to_grabber_64_pollers", key_to_grabber, NULL);
+            pollers_stop_all(threads);
+        } else {
+            kbench_fail(kb, "could not start %d poll_wait sleepers", POLLERS);
+        }
+        kfree(threads);
+        drain();
         input_release(bench_client);
     }
     tty_discard_input();
