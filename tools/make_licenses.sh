@@ -23,6 +23,10 @@
 #   Lua              the notice at the end of src/lua.h (Lua's tarball
 #                    has no licence file; its readme.html points there)
 #   SQLite           the public-domain blessing at the top of sqlite3.c
+#   Mbed TLS         LICENSE in the release tarball (Apache-2.0, chosen
+#                    from its Apache/GPL dual licence)
+#   Mozilla's roots  the notice at the top of the PEM file itself (MPL-2.0;
+#                    the file ships unchanged as /res/certs/roots.pem)
 #   Limine          LICENSE of the binary release (limine/, cloned by make)
 #   shim             Debian's copyright file from the shim-signed package
 #                    (tools/fetch_shim.sh puts it in shim/, SHA-256 checked)
@@ -58,7 +62,7 @@ SHIM_DIR="${SHIM_DIR:-shim}"
 FIRMWARE_DIR="${FIRMWARE_DIR:-firmware}"
 EXTERNAL_DIR="${EXTERNAL_DIR:-external}"
 LIMINE_VERSION="${LIMINE_VERSION:-$(sed -n 's/^LIMINE_VERSION := *//p' GNUmakefile)}"
-MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes}"
+MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes fetch}"
 WHERE="/res/licenses"
 
 # A variable's value in a fetch script: NAME="value".
@@ -86,6 +90,10 @@ ZLIB_VERSION="$(script_value fetch_zlib.sh VERSION)"
 ZLIB_SHA="$(script_value fetch_zlib.sh SHA256)"
 SQLITE_NUMBER="$(script_value fetch_sqlite.sh VERSION)"
 SQLITE_SHA="$(script_value fetch_sqlite.sh SHA256)"
+MBEDTLS_VERSION="$(script_value fetch_mbedtls.sh VERSION)"
+MBEDTLS_SHA="$(script_value fetch_mbedtls.sh SHA256)"
+CACERTS_DATE="$(script_value fetch_cacerts.sh DATE)"
+CACERTS_SHA="$(script_value fetch_cacerts.sh SHA256)"
 # TinyCC: the commit Kovalen-apps' tcc/fetch_tcc.sh fetches.
 TCC_COMMIT="79ba990875c3c316f8cd06672896063e38f40887"
 FFMPEG_VERSION="$(script_value fetch_ffmpeg.sh VERSION)"
@@ -107,6 +115,10 @@ need "$MUSL_TAR" "tools/fetch_musl.sh fetches it"
 need "$LUA_TAR" "tools/fetch_lua.sh fetches it"
 need "$ZLIB_TAR" "tools/fetch_zlib.sh fetches it"
 need "$SQLITE_TAR" "tools/fetch_sqlite.sh fetches it"
+MBEDTLS_TAR="$EXTERNAL_DIR/mbedtls-$MBEDTLS_VERSION.tar.bz2"
+CACERTS_PEM="$EXTERNAL_DIR/cacert-$CACERTS_DATE.pem"
+need "$MBEDTLS_TAR" "tools/fetch_mbedtls.sh fetches it"
+need "$CACERTS_PEM" "tools/fetch_cacerts.sh fetches it"
 need "$LIMINE_DIR/LICENSE" "make clones Limine"
 need "$SHIM_DIR/copyright" "tools/fetch_shim.sh fetches it"
 need src/drivers/acpica/LICENSE.BSD-3-Clause "in the tree"
@@ -248,6 +260,18 @@ component sqlite "SQLite" "$SQLITE_VERSION" "Public domain" \
     "/bin/sqlite3 (SQLite's own shell, shell.c and sqlite3.c), built unchanged with musl" \
     "https://sqlite.org/2026/sqlite-autoconf-$SQLITE_NUMBER.tar.gz, SHA-256 $SQLITE_SHA (tools/fetch_sqlite.sh)" \
     < "$work/sqlite.in"
+
+tar -xjOf "$MBEDTLS_TAR" "mbedtls-$MBEDTLS_VERSION/LICENSE" > "$work/mbedtls.in"
+component mbedtls "Mbed TLS" "$MBEDTLS_VERSION" "Apache License 2.0 (from its Apache-2.0/GPL-2.0+ choice)" \
+    "TLS for /bin/fetch and every program linking kv_tls (libkvtls.a), built unchanged with musl" \
+    "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2, SHA-256 $MBEDTLS_SHA (tools/fetch_mbedtls.sh)" \
+    < "$work/mbedtls.in"
+# The roots' notice: the "##" header of the PEM file, without the marks.
+sed -n '/^##/!q; s/^## \{0,1\}//; s/^#$//; p' "$CACERTS_PEM" > "$work/roots.in"
+component mozilla-roots "Mozilla's root certificates" "$CACERTS_DATE" "Mozilla Public License 2.0" \
+    "/res/certs/roots.pem, unchanged: the authorities TLS trusts" \
+    "https://curl.se/ca/cacert-$CACERTS_DATE.pem (extracted from Mozilla's certdata.txt), SHA-256 $CACERTS_SHA (tools/fetch_cacerts.sh)" \
+    < "$work/roots.in"
 
 # FFmpeg and dav1d are not on the stick (K332): avtest, which links them,
 # goes on the test ISO only, and the Video Player is video.kapp, an app

@@ -2976,6 +2976,9 @@ confirming.
 | K474 | QEMU's PS/2 and mouse timing earn far less than a person: measure both sources' real rates on the Legion and tune the caps | Randomness | open (Legion) |
 | K475 | The generator stress can't pin threads to CPUs (no affinity call): its spread is best-effort and printed | Randomness | open |
 | K476 | A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts | Randomness | open |
+| K477 | TLS checks no revocation (no CRL, no OCSP, no OCSP stapling): a stolen server key with a revoked certificate is still accepted until the certificate expires. Mozilla's own answer for most cases is CRLite; for Kovalen, OCSP stapling (the server sends the proof, no extra connection) is the first step - Mbed TLS 3.6 has no client support for it, so it waits for Mbed TLS 4 or a small parser of our own, fuzzed (docs/TLS.md section 9) | TLS (G7c) | open |
+| K478 | No TLS session resumption (tickets are not compiled in): every connection is a full handshake. Measure first (tlstest bench); add tickets only if a real app reconnects often | TLS (G7c) | open (measure) |
+| K479 | Only `fetch` and apps through the SDK use TLS; musl's own `getaddrinfo`/BSD-socket programs (a ported curl, say) would need kv_tls's BIO over a BSD socket - kv_tls_start takes a Kovalen socket handle today | TLS (G7c) | later |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to

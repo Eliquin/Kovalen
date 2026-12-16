@@ -29,6 +29,11 @@
 #   FFMPEG_VERSION, FFMPEG_SHA256, FFMPEG_CFLAGS, FFMPEG_LIBS,
 #   FFMPEG_LICENSE (LICENSE.md), FFMPEG_LGPL (COPYING.LGPLv2.1)
 #   DAV1D_VERSION, DAV1D_SHA256, DAV1D_COPYING
+#   KV_TLS_LIBS           TLS (kv_tls.h, docs/TLS.md): libkvtls.a (kv_tls
+#                         and Mbed TLS) and the bridge, to link last
+#   KV_TLS_DEPS           files whose change means relink
+#   MBEDTLS_VERSION, MBEDTLS_LICENSE      Mbed TLS and its licence file
+#                         (an app that links it carries the notice)
 # =============================================================================
 APP_SDK := build/app-sdk.mk
 FFMPEG_SHA256_PIN := $(shell sed -n 's/^SHA256="\(.*\)"$$/\1/p' tools/fetch_ffmpeg.sh)
@@ -36,7 +41,7 @@ DAV1D_SHA256_PIN  := $(shell sed -n 's/^SHA256="\(.*\)"$$/\1/p' tools/fetch_dav1
 
 .PHONY: app-sdk
 app-sdk: $(APP_SDK)
-$(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) \
+$(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(KV_TLS_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) \
             tools/make_kapp.py tools/fetch_ffmpeg.sh tools/fetch_dav1d.sh user/musl/sdk.mk FORCE
 	@root=$(abspath .); commit=$$(git -C $$root rev-parse HEAD 2>/dev/null || echo unknown); \
 	if ! git -C $$root diff --quiet HEAD -- 2>/dev/null; then commit="$$commit (with local changes)"; fi; \
@@ -51,6 +56,10 @@ $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUS
 	echo "KOVALEN_MAKE_KAPP := python3 $$root/tools/make_kapp.py"; \
 	echo "KOVALEN_MUSL_SYSROOT := $(abspath $(MUSL_SYSROOT))"; \
 	echo "MUSL_VERSION := $(MUSL_VERSION)"; \
+	echo "KV_TLS_LIBS := $(KV_TLS_LIBS)"; \
+	echo "KV_TLS_DEPS := $(abspath $(KV_TLS_LIB) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC))"; \
+	echo "MBEDTLS_VERSION := $(MBEDTLS_VERSION)"; \
+	echo "MBEDTLS_LICENSE := $(abspath $(MBEDTLS_SRC))/LICENSE"; \
 	echo "MUSL_COPYRIGHT := $(abspath $(MUSL_SRC))/COPYRIGHT"; \
 	echo "FFMPEG_VERSION := $(FFMPEG_VERSION)"; \
 	echo "FFMPEG_SHA256 := $(FFMPEG_SHA256_PIN)"; \

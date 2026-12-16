@@ -409,6 +409,7 @@ for x in s: x.bind(('127.0.0.1', 0))
 print(*[x.getsockname()[1] for x in s])")
     HOSTFWD=",hostfwd=tcp:127.0.0.1:${CONTROL_PORT}-:5555,hostfwd=tcp:127.0.0.1:${HTTPD_PORT}-:8080"
     python3 tests/net-host.py --control "${CONTROL_PORT}" --httpd "${HTTPD_PORT}" \
+        $([ -f build/tls-test/test-roots.pem ] && echo --tls-certs build/tls-test) \
         --timeout "${TIMEOUT_SECONDS}" > "${NET_HOST_LOG}" 2>&1 &
     NET_HOST_PID=$!
 else

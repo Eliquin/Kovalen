@@ -653,7 +653,7 @@ static const struct command commands[] = {
     { "netcat",   cmd_nc,       CAT_NETWORK,  ALIAS,
       "the same as nc", NULL },
     { "fetch",    cmd_fetch,    CAT_NETWORK,  0,
-      "download over plain HTTP (no TLS): 'fetch http://10.0.2.2:8000/a'", NULL },
+      "download over HTTP or HTTPS: 'fetch https://example.org/a'", NULL },
     { "wget",     cmd_fetch,    CAT_NETWORK,  ALIAS,
       "the same as fetch", NULL },
     { "netstat",  cmd_netstat,  CAT_NETWORK,  0,
