@@ -97,8 +97,12 @@ int kv_tls_connect(struct kv_tls **out, const char *host, uint16_t port,
 int kv_tls_start(struct kv_tls **out, int socket, const char *host,
                  uint64_t timeout_ms, char *why, size_t why_size);
 
-/* Up to `size` bytes; 0 when the server closed properly; a negative error
- * (KV_TLS_E_TIMEOUT after the read time-out, 30 s unless set). */
+/* Up to `size` bytes (size > 0, else -EINVAL); 0 only when the server
+ * closed properly, with TLS's close message; a negative error otherwise
+ * (KV_TLS_E_TRUNCATED for a connection merely cut, KV_TLS_E_TIMEOUT after
+ * the read time-out, 30 s unless set - a read may be tried again after a
+ * time-out; after any other error the connection gives that error from
+ * then on). */
 long kv_tls_read(struct kv_tls *t, void *buffer, size_t size);
 
 /* All of `data`, or a negative error. */

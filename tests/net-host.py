@@ -92,10 +92,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(BLOB[:100000])
             self.wfile.flush()
             self.close_connection = True
-            if self.path == "/until-close-proper" and isinstance(self.connection, ssl.SSLSocket):
+            if isinstance(self.connection, ssl.SSLSocket):
                 try:
-                    self.connection.settimeout(5)
-                    self.connection.unwrap()        # sends close_notify
+                    if self.path == "/until-close-proper":
+                        self.connection.settimeout(5)
+                        self.connection.unwrap()    # sends close_notify
+                    else:
+                        # A clean TCP FIN and no close_notify (an SSLSocket's
+                        # shutdown sends none): what an attacker can forge.
+                        self.connection.shutdown(socket.SHUT_RDWR)
                 except (OSError, ssl.SSLError):
                     pass
         elif self.path == "/to-http":

@@ -49,6 +49,7 @@ $(CACERTS_FILE): tools/fetch_cacerts.sh
 
 $(MBEDTLS_SRC)/.unpacked: $(MBEDTLS_TARBALL)
 	@echo "  MBEDTLS unpack $(MBEDTLS_VERSION)"
+	@tools/fetch_mbedtls.sh --check     # the bytes, again: make only looks at times
 	@mkdir -p $(MBEDTLS_SRC)
 	@find $(MBEDTLS_SRC) -mindepth 1 -delete
 	@tar -xjf $(MBEDTLS_TARBALL) -C $(MBEDTLS_SRC) --strip-components=1
@@ -111,6 +112,7 @@ $(MUSL_DIR)/bin/tlsselftest: $(KV_TLS_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 
 # The root certificates, unchanged.
 $(CERTS_ROOTS): $(CACERTS_FILE)
+	@tools/fetch_cacerts.sh --check     # the trust anchors: checked every time they are copied
 	@mkdir -p $(dir $@)
 	@cp $< $@
 

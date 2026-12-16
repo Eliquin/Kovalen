@@ -301,7 +301,15 @@ static bool read_response(struct reader *r, struct response *out)
             out->has_length = true;
             out->length = length;
         } else if ((v = header_value(line, "transfer-encoding:")) != NULL) {
-            out->chunked = strstr(v, "chunked") != NULL;
+            /* The last coding must be exactly "chunked" (RFC 9112 6.1). */
+            const char *last = strrchr(v, ',');
+            last = last ? last + 1 : v;
+            while (*last == ' ' || *last == '\t')
+                last++;
+            size_t n = strlen(last);
+            while (n > 0 && (last[n - 1] == ' ' || last[n - 1] == '\t'))
+                n--;
+            out->chunked = n == 7 && strncasecmp(last, "chunked", 7) == 0;
         } else if ((v = header_value(line, "location:")) != NULL) {
             strlcpy(out->location, v, sizeof out->location);
         }
@@ -437,11 +445,32 @@ static int open_output(const struct options *o, const struct url *u, char *name,
     return 0;
 }
 
-/* The new URL for a redirect: absolute http:// or https://, or a path on
- * this host. Never from https:// down to http://: what was asked for
- * secure stays secure (the rule is fetch's; the message says so). */
+/* The new URL for a redirect (RFC 3986 section 5): absolute http:// or
+ * https://, "//host/path" (the same scheme), "/path" on this host, or a
+ * path relative to the current one's folder. Never from https:// down to
+ * http://: what was asked for secure stays secure (the rule is fetch's;
+ * the message says so). */
 static bool follow(const char *location, struct url *u)
 {
+    char joined[sizeof u->path];
+    if (location[0] == '/' && location[1] == '/') {
+        char full[sizeof joined + 16];
+        snprintf(full, sizeof full, "%s:%s", u->secure ? "https" : "http", location);
+        struct url next;
+        if (!parse_url(full, &next))
+            return false;
+        *u = next;
+        return true;
+    }
+    if (location[0] != '/' && strstr(location, "://") == NULL) {
+        const char *slash = strrchr(u->path, '/');
+        size_t keep = slash ? (size_t)(slash - u->path) + 1 : 0;
+        if (keep + strlen(location) >= sizeof joined)
+            return false;
+        memcpy(joined, u->path, keep);
+        strlcpy(joined + keep, location, sizeof joined - keep);
+        location = joined;
+    }
     if (location[0] == '/') {
         if (strlen(location) >= sizeof u->path)
             return false;
@@ -549,6 +578,17 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
     if (!read_response(r, &resp)) {
         printf("fetch: no valid HTTP answer (%s)\n",
                r->error ? error_text(r->error) : "malformed or cut off");
+        goto out;
+    }
+    if (resp.status < 200) {
+        printf("fetch: the server answered %d, which is not an answer to a download\n",
+               resp.status);
+        goto out;
+    }
+    if (resp.status >= 300 && resp.status < 400 && resp.status != 304 && !resp.location[0]) {
+        printf("fetch: the server answered %d (a redirect) without saying where to\n",
+               resp.status);
+        code = 3;
         goto out;
     }
     if (resp.status >= 300 && resp.status < 400 && resp.status != 304 && resp.location[0]) {

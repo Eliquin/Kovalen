@@ -92,10 +92,19 @@ struct kv_tls {
     uint64_t timeout_ms;            /* per read or write after the handshake */
     uint64_t deadline;              /* the handshake's, on uptime_ms(); 0: none */
     uint64_t socket_timeout;        /* what the socket's time-outs are set to */
+    bool socket_timeout_set;        /* false until the first arm() */
     int socket_error;               /* the last socket error, -errno */
+    int failed;                     /* a read or write failed: this, from then on */
     bool open;                      /* the handshake finished */
     bool peer_closed;               /* close_notify came */
 };
+
+/* now + ms, never wrapping (TIMEOUT_FOREVER is UINT64_MAX). */
+static uint64_t deadline_after(uint64_t ms)
+{
+    uint64_t now = uptime_ms();
+    return ms > UINT64_MAX - now ? UINT64_MAX : now + ms;
+}
 
 /* ------------------------------------------------------------- words -- */
 
@@ -253,7 +262,7 @@ int kv_tls_prepare(char *why, size_t why_size)
 /* Give the socket's waits `ms` (only when it changes: one system call). */
 static int set_socket_timeout(struct kv_tls *t, uint64_t ms)
 {
-    if (ms == t->socket_timeout)
+    if (t->socket_timeout_set && ms == t->socket_timeout)
         return 0;
     int err = socket_setopt(t->socket, SOCKET_OPT_RECV_TIMEOUT, ms);
     if (err == 0)
@@ -261,6 +270,7 @@ static int set_socket_timeout(struct kv_tls *t, uint64_t ms)
     if (err < 0)
         return err;
     t->socket_timeout = ms;
+    t->socket_timeout_set = true;
     return 0;
 }
 
@@ -290,7 +300,7 @@ static int send_cb(void *context, const unsigned char *data, size_t size)
     if (err != 0)
         return err;
     long n = socket_send(t->socket, data, size);
-    if (n == -EAGAIN || n == -ETIMEDOUT)
+    if (n == -EAGAIN)               /* the wait ran out; -ETIMEDOUT: the link broke */
         return MBEDTLS_ERR_SSL_TIMEOUT;
     if (n < 0) {
         t->socket_error = (int)n;
@@ -306,7 +316,7 @@ static int recv_cb(void *context, unsigned char *buffer, size_t size)
     if (err != 0)
         return err;
     long n = socket_recv(t->socket, buffer, size);
-    if (n == -EAGAIN || n == -ETIMEDOUT)
+    if (n == -EAGAIN)               /* the wait ran out; -ETIMEDOUT: the link broke */
         return MBEDTLS_ERR_SSL_TIMEOUT;
     if (n < 0) {
         t->socket_error = (int)n;
@@ -440,8 +450,7 @@ int kv_tls_start(struct kv_tls **out, int socket, const char *host, uint64_t tim
     }
     t->socket = socket;
     t->timeout_ms = DEFAULT_TIMEOUT_MS;
-    t->socket_timeout = UINT64_MAX;         /* unknown: the first arm() sets it */
-    t->deadline = uptime_ms() + (timeout_ms ? timeout_ms : DEFAULT_TIMEOUT_MS);
+    t->deadline = deadline_after(timeout_ms ? timeout_ms : DEFAULT_TIMEOUT_MS);
     mbedtls_ssl_init(&t->ssl);
     err = mbedtls_ssl_setup(&t->ssl, &shared.conf);
     if (err == 0)
@@ -452,6 +461,7 @@ int kv_tls_start(struct kv_tls **out, int socket, const char *host, uint64_t tim
         return result;
     }
     mbedtls_ssl_set_bio(&t->ssl, t, send_cb, recv_cb, NULL);
+    kv_tls_random_reset();          /* a failure now is this handshake's */
     while ((err = mbedtls_ssl_handshake(&t->ssl)) != 0) {
         if (err == MBEDTLS_ERR_SSL_WANT_READ || err == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
@@ -500,11 +510,23 @@ int kv_tls_connect(struct kv_tls **out, const char *host, uint16_t port, uint64_
 
 /* ------------------------------------------------------ reading, writing -- */
 
+/* Remember the first failure: a connection that failed once is not read
+ * or written again (its state can't be trusted). */
+static long fail(struct kv_tls *t, long error)
+{
+    t->failed = (int)error;
+    return error;
+}
+
 long kv_tls_read(struct kv_tls *t, void *buffer, size_t size)
 {
     if (t == NULL || !t->open)
         return KV_TLS_E_HANDSHAKE;
-    if (t->peer_closed || size == 0)
+    if (t->failed)
+        return t->failed;
+    if (size == 0)
+        return -EINVAL;             /* 0 means only "closed properly" */
+    if (t->peer_closed)
         return 0;
     if (size > INT32_MAX)
         size = INT32_MAX;
@@ -513,25 +535,28 @@ long kv_tls_read(struct kv_tls *t, void *buffer, size_t size)
         if (n > 0)
             return n;
         switch (n) {
-        case 0:                                         /* never for TLS, but be sure */
-        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:         /* the only proper end */
             t->peer_closed = true;
             return 0;
+        case 0:
+            /* mbedtls_ssl_read returns 0 when the TCP stream ended WITHOUT
+             * close_notify (ssl_msg.c turns CONN_EOF into 0): an attacker
+             * can do that, so it is a cut, never an end (kv_tls.h). */
+        case MBEDTLS_ERR_SSL_CONN_EOF:
+            return fail(t, KV_TLS_E_TRUNCATED);
         case MBEDTLS_ERR_SSL_WANT_READ:
         case MBEDTLS_ERR_SSL_WANT_WRITE:
         case MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET:   /* TLS 1.3: not kept */
             continue;
-        case MBEDTLS_ERR_SSL_CONN_EOF:
-            return KV_TLS_E_TRUNCATED;
         case MBEDTLS_ERR_SSL_TIMEOUT:
-            return KV_TLS_E_TIMEOUT;
+            return KV_TLS_E_TIMEOUT;                    /* may be tried again */
         case MBEDTLS_ERR_NET_RECV_FAILED:
         case MBEDTLS_ERR_NET_SEND_FAILED:
-            return t->socket_error < 0 ? t->socket_error : KV_TLS_E_PROTOCOL;
+            return fail(t, t->socket_error < 0 ? t->socket_error : KV_TLS_E_PROTOCOL);
         case MBEDTLS_ERR_SSL_ALLOC_FAILED:
-            return KV_TLS_E_MEMORY;
+            return fail(t, KV_TLS_E_MEMORY);
         default:
-            return KV_TLS_E_PROTOCOL;
+            return fail(t, KV_TLS_E_PROTOCOL);
         }
     }
 }
@@ -540,6 +565,8 @@ long kv_tls_write_all(struct kv_tls *t, const void *data, size_t size)
 {
     if (t == NULL || !t->open)
         return KV_TLS_E_HANDSHAKE;
+    if (t->failed)
+        return t->failed;
     const unsigned char *p = data;
     size_t done = 0;
     while (done < size) {
@@ -555,14 +582,15 @@ long kv_tls_write_all(struct kv_tls *t, const void *data, size_t size)
         case MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET:
             continue;
         case MBEDTLS_ERR_SSL_TIMEOUT:
-            return KV_TLS_E_TIMEOUT;
+            /* Part may have gone: the stream can't be resumed safely. */
+            return fail(t, KV_TLS_E_TIMEOUT);
         case MBEDTLS_ERR_NET_SEND_FAILED:
         case MBEDTLS_ERR_NET_RECV_FAILED:
-            return t->socket_error < 0 ? t->socket_error : KV_TLS_E_PROTOCOL;
+            return fail(t, t->socket_error < 0 ? t->socket_error : KV_TLS_E_PROTOCOL);
         case MBEDTLS_ERR_SSL_ALLOC_FAILED:
-            return KV_TLS_E_MEMORY;
+            return fail(t, KV_TLS_E_MEMORY);
         default:
-            return KV_TLS_E_PROTOCOL;
+            return fail(t, KV_TLS_E_PROTOCOL);
         }
     }
     return (long)size;
@@ -606,7 +634,7 @@ void kv_tls_close(struct kv_tls *t)
 {
     if (t == NULL)
         return;
-    if (t->open && !t->peer_closed) {
+    if (t->open && !t->peer_closed && !t->failed) {
         /* Best effort and short: the server may be gone already. */
         t->timeout_ms = CLOSE_TIMEOUT_MS;
         int err;
