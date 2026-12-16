@@ -159,3 +159,19 @@ don't exist as controls today; their A is made from today's parts.
 | Time picker | **A** (with the date picker) | a box with the time in 24 hours ("14:30") and the spin box's arrows |
 | Colour picker | **B** | round swatches (20 px), a faint white edge; **the chosen one ringed in white (2 px, a gap)**, the hovered one a faint ring; a "More colours..." button opens the full picker |
 | Segmented control | **A** | Settings' (settings/widgets.c ui_segmented): a dark track (black 0x38, 8 px corners, a field edge), the chosen part a solid accent pill (6 px) with bold white text, others secondary grey with a hairline between them; hover look's pill; focus ring on the chosen part |
+
+## Batch 6 (decided 16 December 2026): text and content
+
+Sheets: `look_sheets ... 6`.
+
+| Control | Choice | What it means |
+|---|---|---|
+| Multi-line text box | **A** | Notepad's editing area: `LOOK_EDITOR` (`#1E1E1E`), square, no edge; body text 13 px, 19 px lines; focus: look's focus ring around the area. (A one-line box stays the decided text box, batch 1) |
+| Password box | **B** | the decided text box with one dot per character, and **an eye button at the right that shows the text only while held**. System-owned (TOOLKIT.md section 9): drawn and read by the toolkit, never in the accessibility tree, never copied out, wiped after use; an app can't restyle it |
+| Search box | **A** | the decided text box with a magnifying glass at the **left** and the text after it; Esc clears (no clear button) |
+| Label | **A** | body text in `LOOK_TEXT`; secondary text in `LOOK_TEXT_2` |
+| Link | **A** | text in the light accent (`LOOK_ACCENT_HOVER`), **underlined under the pointer** (and a lighter blue); keyboard focus: the focus ring |
+| Badge | **A** | a count: an accent pill (18 px tall, round ends, Sans 11 white); a status: look's round badges (`look_badge`: warning, error, info, question) |
+| Image box | **A** | the picture with square corners and no edge, scaled to fit (an app may set a radius through its properties) |
+| Separator | **A** | `look_separator`: a 1 px line in `LOOK_SEPARATOR` (grey 0x80 at 0x50) |
+| Group box | **A** | a card (`look_card`, batch 3) with its title above it as a caption (Sans 11, the third grey, capitals) |
