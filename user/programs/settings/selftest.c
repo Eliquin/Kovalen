@@ -745,6 +745,155 @@ static void test_anchors(void)
     gfx_surface_free(&surface);
 }
 
+/*
+ * "Your own randomness" (page_security.c): what the input earned since
+ * the start, per source and in all (a counter that went back is
+ * nothing), the time left at the caps, the words for every seed state
+ * and for where READY came from - and THE GOLDEN IMAGES: the section
+ * drawn from fixed numbers before (the button), during (the area with a
+ * trail, 96 of 256 bits, the mouse failing a health test) and after (the
+ * new key) training, each hashed (FNV-1a over the pixels, as gfxtest's
+ * fonts are) and compared with the picture the owner saw (tests/
+ * login-shots.sh makes the PNGs). A change to the look changes a hash:
+ * the new picture is looked at and the number made again (printed here).
+ */
+#define GOLDEN_RANDOMNESS_BEFORE  0x9bc411783ced2318ull
+#define GOLDEN_RANDOMNESS_DURING  0x6017d34ec6d5e3a1ull
+#define GOLDEN_RANDOMNESS_AFTER   0x0f930b7b96ac6741ull
+
+static uint64_t hash_picture(const struct gfx_surface *s)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int32_t y = 0; y < s->height; y++) {
+        const uint32_t *row = s->pixels + (size_t)y * (size_t)s->stride;
+        for (int32_t x = 0; x < s->width; x++)
+            for (int i = 0; i < 4; i++) {
+                h ^= (row[x] >> (8 * i)) & 0xFF;
+                h *= 0x100000001b3ull;
+            }
+    }
+    return h;
+}
+
+static uint64_t draw_randomness_picture(struct gfx_surface *s, const struct randomness_view *v,
+                                        int32_t *height)
+{
+    gfx_clear(s, COLOR_CONTENT);
+    controls.count = 0;
+    controls.clip = gfx_surface_rect(s);
+    controls.hover_id = controls.press_id = controls.focus_id = -1;
+    anchors.count = 0;
+    struct gfx_rect area;
+    *height = randomness_draw(s, 20, 10, 640, v, &area);
+    return hash_picture(s);
+}
+
+static void test_randomness(void)
+{
+    struct hwinfo_random a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    a.source_count = b.source_count = 2;
+    a.sources[0].earned_eighths = 10;  b.sources[0].earned_eighths = 10 + 8 * 7 + 3;
+    a.sources[1].earned_eighths = 100; b.sources[1].earned_eighths = 100 + 8 * 20;
+    CHECK_EQ(randomness_earned_bits(&a, &b, 0), 7);
+    CHECK_EQ(randomness_earned_bits(&a, &b, 1), 20);
+    CHECK_EQ(randomness_earned_bits(&a, &b, -1), 27);   /* (59 + 160) / 8 */
+    CHECK_EQ(randomness_earned_bits(&b, &a, -1), 0);    /* went back: nothing */
+    b.source_count = 1;
+    CHECK_EQ(randomness_earned_bits(&a, &b, -1), 7);
+    b.source_count = 1000;                              /* a hostile count */
+    CHECK_EQ(randomness_earned_bits(&a, &b, -1), 27);
+    CHECK_EQ(randomness_seconds_left(0, 256, 12), 22);  /* 21.3: at least 22 */
+    CHECK_EQ(randomness_seconds_left(250, 256, 12), 1);
+    CHECK_EQ(randomness_seconds_left(256, 256, 12), 0);
+    CHECK_EQ(randomness_seconds_left(300, 256, 12), 0);
+    CHECK_EQ(randomness_seconds_left(0, 256, 0), 0);    /* both sources failing */
+    for (uint32_t st = 0; st < HWINFO_RANDOM_SEED_STATES; st++)
+        CHECK(strcmp(randomness_seed_text(st), "Unknown") != 0);
+    CHECK_STR(randomness_seed_text(HWINFO_RANDOM_SEED_STATES), "Unknown");
+
+    char text[120];
+    struct hwinfo_random r;
+    memset(&r, 0, sizeof r);
+    r.ready_bits = 256;
+    r.credited_bits = 96;
+    randomness_status_text(&r, text, sizeof text);
+    CHECK_STR(text, "Not ready yet: 96 of 256 bits");
+    r.flags = HWINFO_RANDOM_READY | HWINFO_RANDOM_CPU_COUNTED;
+    r.cpu_source = HWINFO_RANDOM_CPU_RDSEED;
+    randomness_status_text(&r, text, sizeof text);
+    CHECK_STR(text, "Ready: the processor's generator (RDSEED) seeded it at startup");
+    r.flags = HWINFO_RANDOM_READY | HWINFO_RANDOM_SEED_TRUSTED;
+    randomness_status_text(&r, text, sizeof text);
+    CHECK_STR(text, "Ready: seeded by the seed saved at the last shutdown");
+    r.flags = HWINFO_RANDOM_READY;
+    r.input_bits = 200;
+    r.jitter_bits = 60;
+    randomness_status_text(&r, text, sizeof text);
+    CHECK_STR(text, "Ready: seeded by your own typing and movements");
+    r.input_bits = 34;                                  /* the jitter's 256 did it */
+    r.jitter_bits = 256;
+    randomness_status_text(&r, text, sizeof text);
+    CHECK_STR(text, "Ready: seeded by the processor's timing at startup");
+
+    /* The golden images. */
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, 680, 620) < 0) {
+        CHECK(!"no memory for a picture of the section");
+        return;
+    }
+    fonts_init();
+    static struct randomness_view v;
+    memset(&v, 0, sizeof v);
+    v.known = true;
+    v.ready = true;
+    v.cpu_counted = true;
+    v.cpu_source = HWINFO_RANDOM_CPU_RDSEED;
+    v.seed_state = HWINFO_RANDOM_SEED_COUNTED;
+    v.seed_trusted = true;
+    v.input_bits = 37;
+    v.goal_bits = RANDOMNESS_GOAL_BITS;
+    v.source[0].cap = 4;
+    v.source[1].cap = 8;
+    v.source[0].healthy = v.source[1].healthy = true;
+    int32_t h;
+    uint64_t before = draw_randomness_picture(&s, &v, &h);
+    CHECK(anchor_find("Your own randomness") != NULL);
+    CHECK(anchor_find("Add my randomness") != NULL);
+    CHECK(h > 0 && h <= s.height);
+
+    v.stage = RANDOMNESS_TRAINING;
+    v.earned_bits = 96;
+    v.source[0].earned_bits = 30;
+    v.source[1].earned_bits = 66;
+    v.source[1].healthy = false;
+    v.seconds_left = randomness_seconds_left(96, 256, 4);
+    for (int i = 0; i < 40; i++) {
+        v.trail[i][0] = (int16_t)(30 + i * 13);
+        v.trail[i][1] = (int16_t)(50 + ((i * 37) % 41) - (i % 3) * 7);
+    }
+    v.trail_count = 40;
+    uint64_t during = draw_randomness_picture(&s, &v, &h);
+    CHECK(anchor_find("Training area") != NULL);
+    CHECK(h > 0 && h <= s.height);
+
+    v.stage = RANDOMNESS_DONE;
+    v.earned_bits = 256;
+    uint64_t after = draw_randomness_picture(&s, &v, &h);
+    CHECK(h > 0 && h <= s.height);
+
+    if (before != GOLDEN_RANDOMNESS_BEFORE || during != GOLDEN_RANDOMNESS_DURING ||
+        after != GOLDEN_RANDOMNESS_AFTER)
+        printf("settings selftest: the randomness section's pictures hash to "
+               "0x%016llx, 0x%016llx, 0x%016llx\n", (unsigned long long)before,
+               (unsigned long long)during, (unsigned long long)after);
+    CHECK(before == GOLDEN_RANDOMNESS_BEFORE);
+    CHECK(during == GOLDEN_RANDOMNESS_DURING);
+    CHECK(after == GOLDEN_RANDOMNESS_AFTER);
+    gfx_surface_free(&s);
+}
+
 /* The real shell, end to end: what a hidden-shell job sees before it
  * types its command must read as a prompt. (The shell once started
  * sending escape codes before its prompt, and Settings' About,
@@ -1121,6 +1270,7 @@ int selftest_run(void)
     test_licences();
     test_anchors();
     test_fields();
+    test_randomness();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;
 }

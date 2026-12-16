@@ -75,6 +75,7 @@
 #include "arch/x86_64/cpu_info.h"
 #include "input/keymap.h"
 #include "fs/logkeep.h"
+#include "security/random_seed.h"
 #include "fs/vfs.h"
 #include "lib/panic.h"
 #include "mm/memory.h"
@@ -809,6 +810,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * then sessionk, which brings up the login screen or the console
      * (docs/SERVICES.md). This thread becomes the console thread. */
     logkeep_start();                    /* the log on the system disk too */
+    random_seed_start();                /* the saved random seed (security/random_seed.h) */
     security_service_init();
     session_secure_start();             /* Ctrl+Alt+Del and the lock */
     agents_stop_key_start();            /* Ctrl+Alt+Pause: every agent paused */

@@ -65,13 +65,23 @@ static void k_event(uint64_t request, uint32_t type, const char *who, const char
     syscall2(SYS_SECURITY, ACCOUNT_SVC_EVENT, &e);
 }
 
-/* Salts and the waits' key: never guessable, so never a fallback. */
+/* Salts and the waits' key: never guessable, so never a fallback. On a
+ * computer whose random generator is not ready yet (no processor source
+ * Kovalen counts on: the login screen asks the person to move the mouse
+ * and type) the kernel says -EAGAIN after a second: ask again, for up to
+ * RANDOM_PATIENCE_MS - within the kernel's 10 s limit for an answer
+ * (security/service.c), so a short wait no longer stops the service. A
+ * longer one still does (PLAN.md debt: answer "not yet" instead). */
+#define RANDOM_PATIENCE_MS 8000
 static void k_random(void *out, size_t size)
 {
     uint8_t *p = out;
+    uint64_t give_up = uptime_ms() + RANDOM_PATIENCE_MS;
     while (size > 0) {
         size_t n = size < SOCKET_RANDOM_MAX ? size : SOCKET_RANDOM_MAX;
         int err = socket_random(p, n);
+        if (err == -EAGAIN && uptime_ms() < give_up)
+            continue;                   /* (each try waits up to a second) */
         if (err < 0) {
             printf("no random bytes from the kernel (%s): stopping\n", error_name(-err));
             exit(1);

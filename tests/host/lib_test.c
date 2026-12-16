@@ -40,6 +40,7 @@
 #include "lib/log_chain.h"
 #include "lib/errno.h"
 #include "lib/entropy_health.h"
+#include "lib/random_seed_file.h"
 
 static unsigned failures;
 
@@ -664,6 +665,102 @@ static void test_entropy_health(void)
     CHECK(entropy_verdict_name((enum entropy_verdict)99)[0] == '?');
 }
 
+/* --------------------------------------------------- the saved seed -- */
+
+/* lib/random_seed_file.h: a file round-trips; every single changed byte,
+ * every shorter or longer size and every out-of-range field is refused;
+ * the judge's rules in order (a replay before anything else). */
+static void test_random_seed(void)
+{
+    struct random_seed_record r, back;
+    memset(&r, 0, sizeof r);
+    r.origin = RANDOM_SEED_ORIGIN_SHUTDOWN;
+    r.flags = RANDOM_SEED_FLAG_READY;
+    r.generation = 0x0102030405060708ull;
+    for (size_t i = 0; i < RANDOM_SEED_MACHINE; i++)
+        r.machine[i] = (uint8_t)(i * 7);
+    for (size_t i = 0; i < RANDOM_SEED_NONCE; i++)
+        r.nonce[i] = (uint8_t)(0xF0 + i);
+    for (size_t i = 0; i < RANDOM_SEED_BYTES; i++)
+        r.seed[i] = (uint8_t)rnd();
+    uint8_t file[RANDOM_SEED_FILE_SIZE], copy[RANDOM_SEED_FILE_SIZE + 8];
+    random_seed_encode(&r, file);
+    CHECK(memcmp(file, "KVRSEED", 8) == 0);
+    CHECK(file[24] == 0x08 && file[31] == 0x01);          /* little-endian */
+    CHECK(random_seed_parse(file, sizeof file, &back) == RANDOM_SEED_PARSED);
+    CHECK(memcmp(&back, &r, sizeof r) == 0);
+    for (size_t i = 0; i < sizeof file; i++) {
+        for (int bit = 0; bit < 8; bit += 3) {
+            memcpy(copy, file, sizeof file);
+            copy[i] ^= (uint8_t)(1u << bit);
+            CHECK(random_seed_parse(copy, sizeof file, &back) != RANDOM_SEED_PARSED);
+        }
+    }
+    for (size_t n = 0; n <= sizeof copy; n++) {
+        memset(copy, 0, sizeof copy);
+        memcpy(copy, file, n < sizeof file ? n : sizeof file);
+        enum random_seed_parse p = random_seed_parse(copy, n, &back);
+        CHECK((p == RANDOM_SEED_PARSED) == (n == sizeof file));
+    }
+    CHECK(random_seed_parse(NULL, sizeof file, &back) == RANDOM_SEED_BAD_SIZE);
+    /* Fields a writer never makes: refused even with a good check. */
+    struct random_seed_record bad = r;
+    bad.origin = 0;
+    random_seed_encode(&bad, copy);
+    CHECK(random_seed_parse(copy, sizeof file, &back) == RANDOM_SEED_BAD_FIELD);
+    bad = r;
+    bad.origin = 4;
+    random_seed_encode(&bad, copy);
+    CHECK(random_seed_parse(copy, sizeof file, &back) == RANDOM_SEED_BAD_FIELD);
+    bad = r;
+    bad.flags = 2;
+    random_seed_encode(&bad, copy);
+    CHECK(random_seed_parse(copy, sizeof file, &back) == RANDOM_SEED_BAD_FIELD);
+    bad = r;
+    bad.generation = 0;
+    random_seed_encode(&bad, copy);
+    CHECK(random_seed_parse(copy, sizeof file, &back) == RANDOM_SEED_BAD_FIELD);
+
+    /* The ledger. */
+    struct random_seed_ledger l = { .consumed = 77 }, lb = { 0 };
+    uint8_t lf[RANDOM_SEED_LEDGER_SIZE];
+    random_seed_ledger_encode(&l, lf);
+    CHECK(random_seed_ledger_parse(lf, sizeof lf, &lb) == RANDOM_SEED_PARSED && lb.consumed == 77);
+    CHECK(random_seed_ledger_parse(lf, sizeof lf - 1, &lb) == RANDOM_SEED_BAD_SIZE);
+    CHECK(random_seed_ledger_parse(file, sizeof lf, &lb) != RANDOM_SEED_PARSED);
+    CHECK(random_seed_parse(lf, sizeof lf, &back) == RANDOM_SEED_BAD_SIZE);
+    for (size_t i = 0; i < sizeof lf; i++) {
+        uint8_t c[RANDOM_SEED_LEDGER_SIZE];
+        memcpy(c, lf, sizeof lf);
+        c[i] ^= 0x40;
+        CHECK(random_seed_ledger_parse(c, sizeof c, &lb) != RANDOM_SEED_PARSED);
+    }
+
+    /* The judge. */
+    struct random_seed_ledger older = { .consumed = r.generation - 1 };
+    struct random_seed_ledger same = { .consumed = r.generation };
+    uint8_t other[RANDOM_SEED_MACHINE];
+    memcpy(other, r.machine, sizeof other);
+    other[5] ^= 1;
+    CHECK(random_seed_judge(&r, &older, r.machine) == RANDOM_SEED_COUNT);
+    CHECK(random_seed_judge(&r, &same, r.machine) == RANDOM_SEED_SEEN_BEFORE);
+    CHECK(random_seed_judge(&r, NULL, r.machine) == RANDOM_SEED_SEEN_BEFORE);
+    CHECK(random_seed_judge(&r, &older, other) == RANDOM_SEED_OTHER_MACHINE);
+    CHECK(random_seed_judge(&r, &same, other) == RANDOM_SEED_SEEN_BEFORE);
+    bad = r;
+    bad.origin = RANDOM_SEED_ORIGIN_BOOT;
+    CHECK(random_seed_judge(&bad, &older, r.machine) == RANDOM_SEED_NOT_CLEAN);
+    bad = r;
+    bad.origin = RANDOM_SEED_ORIGIN_PERIODIC;
+    CHECK(random_seed_judge(&bad, &older, r.machine) == RANDOM_SEED_COUNT);
+    bad.flags = 0;
+    CHECK(random_seed_judge(&bad, &older, r.machine) == RANDOM_SEED_NOT_CLEAN);
+    for (int v = RANDOM_SEED_COUNT; v <= RANDOM_SEED_SEEN_BEFORE; v++)
+        CHECK(strcmp(random_seed_verdict_name((enum random_seed_verdict)v), "?") != 0);
+    for (int p = RANDOM_SEED_PARSED; p <= RANDOM_SEED_BAD_FIELD; p++)
+        CHECK(strcmp(random_seed_parse_name((enum random_seed_parse)p), "?") != 0);
+}
+
 int main(void)
 {
     test_unicode();
@@ -673,10 +770,12 @@ int main(void)
     test_log_chain();
     test_errno();
     test_entropy_health();
+    test_random_seed();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;
     }
-    printf("lib_test: unicode, format, time, dns, log_chain, errno and entropy health passed\n");
+    printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health and the "
+           "saved seed passed\n");
     return 0;
 }

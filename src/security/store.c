@@ -44,6 +44,7 @@
  */
 #include "security/security.h"
 #include "security/apps.h"
+#include "security/random_seed.h"
 #include "fs/vfs.h"
 #include "proc/process.h"
 #include "sched/thread.h"
@@ -81,6 +82,17 @@ bool security_store_path(char *out)
         ksnprintf(out, FILE_PATH_MAX, "%s/%s", store_mount, store_folder);
     spin_unlock_irqrestore(&store_lock, flags);
     return have;
+}
+
+bool security_store_writable(const void **volume_out)
+{
+    uint64_t flags = spin_lock_irqsave(&store_lock);
+    struct filesystem *fs = store_fs;
+    bool writable = fs != NULL && !fs->read_only;
+    spin_unlock_irqrestore(&store_lock, flags);
+    if (volume_out != NULL)
+        *volume_out = fs;
+    return writable;
 }
 
 /* ------------------------------------------------------ the guard -- */
@@ -663,6 +675,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
     apps_load_store();                  /* the installed apps (apps.c) */
+    random_seed_store_attached();       /* the saved seed (random_seed.h) */
 }
 
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder)

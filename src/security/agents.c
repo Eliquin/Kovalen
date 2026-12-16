@@ -491,7 +491,11 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
                op == PROCESS_RGROUP_SPAWN || op == PROCESS_RGROUP_KILL;
     case SYS_SECURITY:
         /* What anyone may read of the policy; its own agent's record;
-         * a report (the account's budget, and marked as the agent's). */
+         * a report (the account's budget, and marked as the agent's).
+         * Never SECURITY_RANDOM_FOLD: folding the person's randomness in
+         * is the person's own act (Settings), not something to drive in
+         * a loop; what the generator is built on stays readable
+         * (SYS_HWINFO's HWINFO_RANDOM, coarse for an agent). */
         return op == SECURITY_STATUS || op == SECURITY_CHECK_EXEC || op == SECURITY_REPORT ||
                (op >= AGENT_FIRST && op <= AGENT_LAST);
     case SYS_NET:

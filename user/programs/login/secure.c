@@ -379,6 +379,12 @@ static void draw_sign_in(struct gfx_surface *s)
     gfx_draw_text_in(s, sc.font_hint, gfx_rect_make(0, f.y + f.h + 14, s->width,
                                                      sc.font_hint->line_height),
                      hint, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
+    /* While the random generator is not ready (randomness.c; looked at
+     * again on every key and once a second with the clock). */
+    struct login_randomness randomness;
+    login_randomness_read(&randomness);
+    login_draw_randomness(s, s->width / 2, f.y + f.h + 14 + sc.font_hint->line_height + 18,
+                          FIELD_W, sc.font, &randomness);
     login_draw_version(s, s->width - 18, s->height - 14);
 }
 

@@ -376,6 +376,68 @@ struct licence_entry {
  * other keys ("used in", "source") are skipped. */
 int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max);
 
+/* ---- your own randomness (page_security.c) ---- */
+
+/*
+ * "Add my randomness": the person moves the mouse and types in a training
+ * area; the kernel judges every event (lib/entropy_health.h) and credits
+ * the irregular ones, at most 4 bits a second from the keyboard and 8
+ * from the mouse; the page shows what the input EARNED since the start
+ * (HWINFO_RANDOM, read again ~10 times a second) and, at the goal or at
+ * Done, asks the kernel to fold it into a new key (SECURITY_RANDOM_FOLD).
+ * These are its pure parts; randomness_draw paints the section from a
+ * view of plain numbers, so the self-test can check its picture.
+ */
+#define RANDOMNESS_GOAL_BITS   256
+#define RANDOMNESS_TRAIL_MAX   96
+enum randomness_stage {
+    RANDOMNESS_IDLE,            /* the button                              */
+    RANDOMNESS_TRAINING,        /* the area, the bar, the health           */
+    RANDOMNESS_FOLDING,         /* asked; the kernel said "a second"       */
+    RANDOMNESS_DONE,            /* "A new key was made from your input"    */
+    RANDOMNESS_CANCELLED,       /* stopped: nothing lost                   */
+    RANDOMNESS_FAILED,          /* the fold was refused (error in view)    */
+};
+struct randomness_view {
+    bool     known;             /* the kernel answered HWINFO_RANDOM       */
+    bool     ready, cpu_counted, cpu_untrusted, seed_trusted;
+    uint32_t jitter_bits;       /* credited from the boot's timing jitter  */
+    uint32_t cpu_source;        /* HWINFO_RANDOM_CPU_*                     */
+    uint32_t seed_state;        /* HWINFO_RANDOM_SEED_*                    */
+    uint32_t input_bits;        /* earned by input since startup (all of it,
+                                 * folded into a key or not yet)           */
+    enum randomness_stage stage;
+    uint32_t earned_bits;       /* since "Add my randomness"               */
+    uint32_t goal_bits;
+    uint32_t seconds_left;      /* at the caps, at best                    */
+    struct {
+        uint32_t earned_bits, cap;
+        bool     healthy;
+    } source[2];                /* 0 keyboard, 1 mouse                     */
+    int      error;             /* RANDOMNESS_FAILED: the kernel's         */
+    int      trail_count;       /* the pointer's last places, oldest first,
+                                 * relative to the area's corner           */
+    int16_t  trail[RANDOMNESS_TRAIL_MAX][2];
+};
+/* The credit `now` shows earned since `start` (both HWINFO_RANDOM), in
+ * whole bits over every source; per source too (source < 0: all). A
+ * counter that went back (another start's answer) counts as nothing. */
+uint32_t randomness_earned_bits(const struct hwinfo_random *start, const struct hwinfo_random *now,
+                                int source);
+/* At best how many more seconds to `goal` at the sources' caps: the rest
+ * divided by the caps' sum, rounded up (0 when there). */
+uint32_t randomness_seconds_left(uint32_t earned, uint32_t goal, uint32_t caps_per_s);
+/* The saved seed's state (HWINFO_RANDOM_SEED_*), in words. */
+const char *randomness_seed_text(uint32_t state);
+/* Where READY came from, in words ("Ready: the processor's generator
+ * (RDSEED) seeded it at startup"), from an answer. */
+void randomness_status_text(const struct hwinfo_random *r, char *out, size_t size);
+/* Draw the section ("Your own randomness") at x, y in a column w wide;
+ * returns the y below it. Adds its controls and anchors; *area (may be
+ * NULL) gets the training area, when there is one (else w = 0). */
+int32_t randomness_draw(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
+                        const struct randomness_view *v, struct gfx_rect *area);
+
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
 
@@ -637,6 +699,10 @@ struct page {
     /* A slider of the page is being dragged to `permille` (0-1000);
      * `done`: the button was let go. May be NULL (no sliders). */
     void    (*slide)(int id, uint32_t permille, bool done);
+    /* The pointer moved (window coordinates), while no sheet is open:
+     * for a page that draws where it goes (Security's training area).
+     * May be NULL. */
+    void    (*pointer)(int32_t x, int32_t y);
 };
 
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,

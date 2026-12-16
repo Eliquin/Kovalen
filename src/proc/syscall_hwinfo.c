@@ -32,6 +32,9 @@
 #include "abi/syscall.h"
 #include "drivers/power/power_meter.h"
 #include "boot/boot_stage.h"
+#include "lib/random.h"
+#include "security/random_seed.h"
+#include "arch/x86_64/cpu_info.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -56,6 +59,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_APP_ENERGY: return sizeof(struct hwinfo_app_energy);
     case HWINFO_BOOT_STAGES: return sizeof(struct hwinfo_boot_stages);
     case HWINFO_LOG_ENTRIES: return sizeof(struct hwinfo_log_entries);
+    case HWINFO_RANDOM:     return sizeof(struct hwinfo_random);
     }
     return 0;
 }
@@ -134,6 +138,104 @@ static int hwinfo_log_entries(struct hwinfo_log_entries *answer, uint64_t from, 
     answer->boot_lost = info.boot_lost;
     answer->count = (uint32_t)count;
     return 0;
+}
+
+/*
+ * HWINFO_RANDOM (abi/hwinfo.h, "the random generator"): counts from
+ * lib/random.h and security/random_seed.h, never the generator's state.
+ * Exact for root and the person at the computer; for anyone else the
+ * answer made at most RANDOM_COARSE_MS ago, so event counts can't be read
+ * fast enough to time someone's typing.
+ */
+#define RANDOM_COARSE_MS 1000
+_Static_assert(ENTROPY_VERDICTS <= HWINFO_RANDOM_VERDICTS, "the verdicts fit");
+_Static_assert(RANDOM_SOURCES <= HWINFO_RANDOM_SOURCES_MAX, "the sources fit");
+_Static_assert(ENTROPY_CREDITED == HWINFO_RANDOM_VERDICT_EARNED &&
+               ENTROPY_FIRST == HWINFO_RANDOM_VERDICT_FIRST &&
+               ENTROPY_SAME_VALUE == HWINFO_RANDOM_VERDICT_SAME &&
+               ENTROPY_STUCK == HWINFO_RANDOM_VERDICT_STUCK &&
+               ENTROPY_REGULAR == HWINFO_RANDOM_VERDICT_REGULAR &&
+               ENTROPY_UNHEALTHY == HWINFO_RANDOM_VERDICT_UNHEALTHY &&
+               ENTROPY_RATE_CAPPED == HWINFO_RANDOM_VERDICT_CAPPED, "the verdicts are the ABI's");
+
+static void random_answer(struct hwinfo_random *r)
+{
+    random_settle();                    /* input may have made it ready */
+    struct random_stats *st = kmalloc(sizeof *st);
+    if (st == NULL)
+        return;                         /* (all zero: "not known") */
+    random_get_stats(st);
+    const struct cpu_info *cpu = cpu_info();
+    bool seed = (cpu->features & CPU_FEATURE_RDSEED) != 0;
+    bool rand = (cpu->features & CPU_FEATURE_RDRAND) != 0;
+    r->cpu_source = seed ? HWINFO_RANDOM_CPU_RDSEED
+                  : rand ? HWINFO_RANDOM_CPU_RDRAND : HWINFO_RANDOM_CPU_NONE;
+    if (st->ready)
+        r->flags |= HWINFO_RANDOM_READY;
+    if (st->cpu_bits > 0)
+        r->flags |= HWINFO_RANDOM_CPU_COUNTED;
+    if (!st->trust_cpu)
+        r->flags |= HWINFO_RANDOM_CPU_UNTRUSTED;
+    if (!st->trust_jitter)
+        r->flags |= HWINFO_RANDOM_JITTER_UNTRUSTED;
+    if (st->cpu_broken)
+        r->flags |= HWINFO_RANDOM_CPU_BROKEN;
+    uint64_t credited = (uint64_t)st->credited_bits + st->pending_input_bits;
+    r->credited_bits = credited > UINT32_MAX / 2 ? UINT32_MAX / 2 : (uint32_t)credited;
+    r->ready_bits = HWINFO_RANDOM_READY_BITS;
+    r->ready_ms = st->ready_ms;
+    r->reseeds = st->reseeds;
+    r->cpu_bits = st->cpu_bits;
+    r->jitter_bits = st->jitter_bits_credited;
+    r->input_bits = st->input_bits;
+    r->seed_bits = st->seed_bits;
+    r->folds = st->folds;
+    r->last_fold_ms = st->last_fold_ms;
+    r->source_count = RANDOM_SOURCES;
+    for (int i = 0; i < RANDOM_SOURCES; i++) {
+        const struct random_source_stats *s = &st->sources[i];
+        struct hwinfo_random_source *o = &r->sources[i];
+        strlcpy(o->name, random_source_name((enum random_source)i), sizeof o->name);
+        o->events = s->samples;
+        o->earned_eighths = s->credited_eighths;
+        for (int v = 0; v < ENTROPY_VERDICTS; v++)
+            o->verdicts[v] = s->verdicts[v];
+        o->health_failures = s->rct_failures + s->apt_failures;
+        o->health = s->unhealthy ? HWINFO_RANDOM_HEALTH_FAILED : HWINFO_RANDOM_HEALTH_GOOD;
+        o->cap_bits_per_s = s->cap_bits_per_s;
+    }
+    kfree(st);
+    random_seed_report(r);
+}
+
+static struct spinlock random_coarse_lock = SPINLOCK_INIT("hwinfo random");
+static struct hwinfo_random random_coarse;
+static uint64_t random_coarse_ms;
+static bool random_coarse_set;
+
+/* The answer for `exact` callers, else the kept one (made again once it
+ * is RANDOM_COARSE_MS old). */
+static void hwinfo_random(struct hwinfo_random *r, bool exact)
+{
+    if (exact) {
+        random_answer(r);
+        return;
+    }
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&random_coarse_lock);
+    bool fresh = random_coarse_set && now - random_coarse_ms < RANDOM_COARSE_MS;
+    if (fresh)
+        *r = random_coarse;
+    spin_unlock_irqrestore(&random_coarse_lock, flags);
+    if (!fresh) {
+        random_answer(r);               /* (not under the spinlock: it allocates) */
+        flags = spin_lock_irqsave(&random_coarse_lock);
+        random_coarse = *r;
+        random_coarse_ms = now;
+        random_coarse_set = true;
+        spin_unlock_irqrestore(&random_coarse_lock, flags);
+    }
+    r->flags |= HWINFO_RANDOM_COARSE;
 }
 
 /*
@@ -243,6 +345,13 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
      * problem sentences only for root. */
     case HWINFO_BOOT_STAGES:  boot_stage_report(answer, root); break;
     case HWINFO_LOG_ENTRIES:  rc = hwinfo_log_entries(answer, index, root); break;
+    /* The random generator: counts for anyone, exact for the person at
+     * the computer (see hwinfo_random). */
+    case HWINFO_RANDOM: {
+        struct cred me = cred_current();
+        hwinfo_random(answer, me.agent == 0 && audio_may_change_volume(&me));
+        break;
+    }
     }
     if (rc < 0)
         return rc;

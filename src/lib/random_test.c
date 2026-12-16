@@ -92,7 +92,9 @@ KTEST(random_events_earn_credit_only_when_irregular)
 
     /* Irregular, person-like spacing (3-17 ms): most events pass the
      * judge - earned, or held back only by the cap (8 bits a second: in
-     * the under-a-second these take, at most 16 events can earn). */
+     * the under-a-second these take, at most 16 events can earn). A new
+     * cap period first: the burst above may have used this one's up. */
+    thread_sleep_ms(1100);
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     random_get_stats(&before);
     for (int i = 0; i < 40; i++) {

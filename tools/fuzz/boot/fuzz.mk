@@ -11,17 +11,22 @@
 # path: the bootloader's answers (src/boot/boot_input.c: a file's path and
 #       where it is, memory map entries, UEFI runtime descriptors, the
 #       command line copy).
+# seed: the saved random seed's file and its ledger (src/lib/
+#       random_seed_file.c), as a damaged or hostile system volume holds them.
 # The code is compiled for the host as it is, from src/, with nothing in
 # its place: both files are pure (no kernel services). Seeds come from
 # make_seeds.py into build/fuzz/seeds-boot, never kept in git; crashes
 # land in build/fuzz/crashes/boot-TARGET.
 
 FUZZ_BOOT_SRC     := tools/fuzz/boot
-FUZZ_BOOT_TARGETS := list path
+FUZZ_BOOT_TARGETS := list path seed
 FUZZ_BOOT_KIND_list := 0
 FUZZ_BOOT_KIND_path := 1
-FUZZ_BOOT_CODE    := src/boot/boot_policy.c src/boot/boot_input.c src/lib/blake2b.c src/lib/format.c
+FUZZ_BOOT_KIND_seed := 2
+FUZZ_BOOT_CODE    := src/boot/boot_policy.c src/boot/boot_input.c src/lib/blake2b.c src/lib/format.c \
+                     src/lib/random_seed_file.c
 FUZZ_BOOT_DEPS    := src/boot/boot_policy.h src/boot/boot_info.h src/lib/blake2b.h \
+                     src/lib/random_seed_file.h \
                      src/lib/format.h src/lib/string.h $(FUZZ_BOOT_SRC)/fuzz.mk
 
 define fuzz_boot_target

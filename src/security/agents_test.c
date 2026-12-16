@@ -43,6 +43,7 @@
 #include "lib/errno.h"
 #include "abi/syscall.h"
 #include "abi/clipboard.h"
+#include "abi/hwinfo.h"
 #include "abi/input.h"
 #include "input/input.h"
 
@@ -458,6 +459,10 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_PROCESS_END, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_ALLOW), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, AGENT_SELF), 0);
+    /* The random generator: an agent may read what it is built on, never
+     * fold the person's input in (the person's own act, not a loop's). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HWINFO, HWINFO_RANDOM), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_RANDOM_FOLD), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), -EACCES);   /* no network grant */
     KCHECK(grant_text(id, "net udp to 10.0.2.3 port 53") > 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_NET, NET_DNS), 0);

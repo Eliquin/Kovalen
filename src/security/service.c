@@ -41,6 +41,8 @@
 #include "security/security.h"
 #include "security/apps.h"
 #include "security/agents.h"
+#include "proc/syscall_audio.h"         /* audio_may_change_volume: the person at the computer */
+#include "lib/random.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "proc/accounts.h"
@@ -674,6 +676,14 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return security_service_wait((struct security_request *)a, b);
     case SECURITY_SERVICE_DONE:
         return security_service_done(a, (int64_t)b);
+    case SECURITY_RANDOM_FOLD:
+        /* The person's own act (abi/security.h): never an agent's (its
+         * lot refuses it before this), never another account's. */
+        if (a != 0 || b != 0 || c != 0 || d != 0)
+            return -EINVAL;
+        if (me.agent != 0 || !audio_may_change_volume(&me))
+            return -EPERM;
+        return random_fold_now();
     case ACCOUNT_SVC_FIRST ... ACCOUNT_SVC_LAST:
         return accounts_service_syscall(op, a, b, c);
     case AGENT_FIRST ... AGENT_LAST:

@@ -27,9 +27,19 @@
  *     credited at half its size (512 bits read count as 256) unless the
  *     boot option random.trust_cpu=off says not to count it at all;
  *     the jitter is collected at boot (up to 300 ms) only when that is
- *     not enough. On the Legion RDSEED makes it ready at once.
+ *     not enough, and counted unless random.trust_jitter=off says not to
+ *     (a virtual machine's timing may be the host's to choose; then the
+ *     person's input, or a saved seed, makes it ready). On the Legion
+ *     RDSEED makes it ready at once.
  *   - RESEEDED from the pool (and the CPU) every 60 s or 1 MiB, whichever
  *     is first, and as soon as it becomes ready.
+ *   - A SAVED SEED (security/random_seed.h): 64 bytes from the generator
+ *     kept on the system volume, read at the next start and mixed in;
+ *     counted (256 bits) only when it is known to be fresh.
+ *   - THE PERSON'S OWN INPUT, FOLDED IN AT ONCE (random_fold_now; Settings >
+ *     Security, "Add my randomness"): a reseed on request, so what a
+ *     person just typed and moved becomes the key now rather than at the
+ *     next 60 s reseed. At most once a second (RANDOM_FOLD_MIN_MS).
  *
  * TWO WAYS TO ASK
  *   random_bytes         never waits and never fails: for uses that can't
@@ -58,6 +68,30 @@ int  random_bytes_secure(void *out, size_t size, uint64_t timeout_ms);
 /* Has 256 bits of entropy gone into the generator? */
 bool random_ready(void);
 
+/* Fold the pool - with every event mixed in so far - into a new key now
+ * (a reseed), as the person asked (SECURITY_RANDOM_FOLD). 0, or -EAGAIN
+ * within RANDOM_FOLD_MIN_MS of the last one: folding again and again
+ * with a little input each time is what lets someone who once learnt
+ * the state keep up with it ("catastrophic reseeding"), so a person's
+ * fold is limited like the periodic one is spaced. May sleep: no. */
+#define RANDOM_FOLD_MIN_MS 1000
+int  random_fold_now(void);
+
+/* A saved seed (security/random_seed.c): mixed into the pool and folded
+ * in at once; `count`: credited at half its size (64 bytes: 256 bits,
+ * enough for READY), as the CPU's source is. */
+void random_add_seed(const void *seed, size_t size, bool count);
+
+/* Bytes for the next saved seed: random_bytes without its "asked for
+ * before the generator was seeded" warning - the seed file says itself
+ * whether the generator was ready (RANDOM_SEED_FLAG_READY). */
+void random_bytes_for_seed(void *out, size_t size);
+
+/* Not ready yet: fold in the events earned so far, and become ready if
+ * they made it (nothing else does while nobody asks for bytes; the login
+ * screen's progress bar reads the answer). Cheap; any thread. */
+void random_settle(void);
+
 /* Where an event came from: each source has its own timing history,
  * health tests and rate cap, so one can't vouch for another. */
 enum random_source {
@@ -74,9 +108,42 @@ void random_note_event(enum random_source source, uint64_t value);
 
 /* ---- for the tests -------------------------------------------------- */
 
+/* The kernel tests only (KASSERTed; ignored outside a test run, like
+ * dma_set_test_hook): a scripted CPU source in place of RDSEED/RDRAND -
+ * true and a word, or false for a failed read (NULL: the real one again;
+ * returns the one before). */
+typedef bool (*random_cpu_test_source)(uint64_t *out);
+random_cpu_test_source random_set_cpu_test_source(random_cpu_test_source source);
+/* random_fold_now without its once-a-second limit (and its log line), for
+ * the concurrency stress. */
+void random_test_fold_unlimited(bool on);
+/* Make the generator NOT READY with nothing credited and a CPU source not
+ * (yet) broken, saving what it was; random_test_restore puts it back (the
+ * real CPU source too) and reseeds, so later tests find it ready. */
+struct random_test_saved {
+    bool ready, cpu_broken;
+    uint32_t credited_total;
+    uint32_t credited_cpu;
+    uint64_t cpu_last, cpu_words;
+};
+/* The input sources' judges, saved (restore false) and put back: a test
+ * flooding them (which rightly fails their health tests) leaves them as
+ * they were for the next. */
+void random_test_sources(struct entropy_source saved[RANDOM_SOURCES], bool restore);
+void random_test_unready(struct random_test_saved *saved);
+void random_test_restore(const struct random_test_saved *saved);
+
 struct random_stats {
     bool ready;
+    bool trust_cpu;                 /* random.trust_cpu=off not given      */
+    bool trust_jitter;              /* random.trust_jitter=off not given   */
     uint32_t credited_bits;         /* credited since boot (capped)       */
+    /* What READY came from: bits credited from each (whole bits). */
+    uint32_t cpu_bits, jitter_bits_credited, input_bits, seed_bits;
+    uint32_t pending_input_bits;    /* earned by events, not folded in yet */
+    uint64_t ready_ms;              /* uptime it became ready; 0: not yet  */
+    uint64_t folds, last_fold_ms;   /* random_fold_now's                   */
+    uint64_t seeds_mixed, seeds_counted;
     uint64_t reseeds;
     uint64_t cpu_words, cpu_failures;
     bool cpu_broken;                /* the repeated-value check tripped   */
@@ -90,6 +157,7 @@ struct random_stats {
         uint64_t verdicts[ENTROPY_VERDICTS];
         uint64_t rct_failures, apt_failures;
         bool unhealthy;
+        uint32_t cap_bits_per_s;    /* its rate cap                       */
     } sources[RANDOM_SOURCES];
 };
 void random_get_stats(struct random_stats *out);

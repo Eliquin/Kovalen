@@ -82,6 +82,13 @@
  *                                                           messages with sequence >= index
  *                                                           (0: from the oldest kept); see
  *                                                           "the log as records" below
+ *   HWINFO_RANDOM       struct hwinfo_random       0        the kernel's random generator:
+ *                                                           ready or not, where its entropy
+ *                                                           came from, what each input
+ *                                                           source earned and its health,
+ *                                                           the saved seed (see "the random
+ *                                                           generator" below). Counts only,
+ *                                                           never its state
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -186,7 +193,8 @@
 #define HWINFO_APP_ENERGY   17u     /* ... estimated energy per program      */
 #define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
 #define HWINFO_LOG_ENTRIES  19u     /* the kernel log as records (G8c)       */
-#define HWINFO_OP_COUNT     20u
+#define HWINFO_RANDOM       20u     /* the random generator (random training) */
+#define HWINFO_OP_COUNT     21u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -1829,5 +1837,124 @@ struct hwinfo_log_entries {
 };
 _Static_assert(sizeof(struct hwinfo_log_entries) == 48 + 216 * HWINFO_LOG_ENTRIES_MAX,
                "struct hwinfo_log_entries is ABI");
+
+/* ------------------------------------------------- the random generator -- */
+
+/*
+ * HWINFO_RANDOM: what the kernel's random generator (src/lib/random.h)
+ * is built on, for anyone - Settings > Security's "Your own randomness",
+ * the login screen's progress line, `random`. COUNTS ONLY: nothing here
+ * says anything about the generator's key or pool.
+ *
+ *   flags            HWINFO_RANDOM_*: READY; the CPU's generator counted
+ *                    (or not trusted: random.trust_cpu=off; or broken);
+ *                    the saved seed used / trusted (counted); COARSE (below)
+ *   credited_bits    entropy credited toward READY since the start (all
+ *                    sources; READY at ready_bits, 256), with what input
+ *                    earned but the generator has not folded in yet
+ *   cpu_bits, jitter_bits, input_bits, seed_bits
+ *                    of those, from each origin (a source's credit is
+ *                    counted as it is folded in)
+ *   ready_ms         uptime when it became ready; 0: not yet
+ *   folds            "fold in now"s a person asked for (SECURITY_RANDOM_FOLD)
+ *   sources[]        per input source ("keyboard", "pointer"): its events
+ *                    (every one mixed in), the credit it EARNED (eighths of
+ *                    a bit: a quarter for an irregular event of a healthy
+ *                    source, under its cap), how many earned nothing and
+ *                    why (index = HWINFO_RANDOM_VERDICT_*), its health
+ *                    (NIST SP 800-90B's continuous tests), its cap
+ *   seed_state       the saved seed this start (HWINFO_RANDOM_SEED_*), and
+ *                    the saves since (seed_saves, seed_saved_ms, the last
+ *                    error in seed_error)
+ *
+ * WHO SEES IT EXACTLY: root, and the programs of the person logged in
+ * (with nobody logged in: the login screen, anyone). For anyone else - a
+ * program of another account, an agent - the answer is the one made at
+ * most a second ago (HWINFO_RANDOM_COARSE): event counts read fast would
+ * tell another account when the person types (a password's rhythm).
+ * Version 1; grows only at the end.
+ */
+#define HWINFO_RANDOM_SOURCES_MAX   4
+#define HWINFO_RANDOM_VERDICTS      8
+#define HWINFO_RANDOM_READY_BITS    256
+
+/* hwinfo_random.flags */
+#define HWINFO_RANDOM_READY         (1u << 0)   /* keys can be made            */
+#define HWINFO_RANDOM_CPU_COUNTED   (1u << 1)   /* the CPU's generator counts  */
+#define HWINFO_RANDOM_CPU_UNTRUSTED (1u << 2)   /* random.trust_cpu=off        */
+#define HWINFO_RANDOM_CPU_BROKEN    (1u << 3)   /* it repeated a value: unused */
+#define HWINFO_RANDOM_SEED_USED     (1u << 4)   /* a saved seed was mixed in   */
+#define HWINFO_RANDOM_SEED_TRUSTED  (1u << 5)   /* ... and counted             */
+#define HWINFO_RANDOM_COARSE        (1u << 6)   /* as of up to a second ago    */
+#define HWINFO_RANDOM_JITTER_UNTRUSTED (1u << 7) /* random.trust_jitter=off    */
+
+/* hwinfo_random.cpu_source */
+#define HWINFO_RANDOM_CPU_NONE      0u
+#define HWINFO_RANDOM_CPU_RDSEED    1u
+#define HWINFO_RANDOM_CPU_RDRAND    2u
+
+/* hwinfo_random_source.health */
+#define HWINFO_RANDOM_HEALTH_GOOD   0u
+#define HWINFO_RANDOM_HEALTH_FAILED 1u          /* earns nothing until a clean
+                                                 * window of 512 events passed */
+
+/* hwinfo_random_source.verdicts[]: what each event came to. */
+#define HWINFO_RANDOM_VERDICT_EARNED      0u
+#define HWINFO_RANDOM_VERDICT_FIRST       1u    /* nothing to compare with     */
+#define HWINFO_RANDOM_VERDICT_SAME        2u    /* the same as the last        */
+#define HWINFO_RANDOM_VERDICT_STUCK       3u    /* its timing: stuck           */
+#define HWINFO_RANDOM_VERDICT_REGULAR     4u    /* its timing: too regular     */
+#define HWINFO_RANDOM_VERDICT_UNHEALTHY   5u    /* its source failed a test    */
+#define HWINFO_RANDOM_VERDICT_CAPPED      6u    /* over the source's cap       */
+
+/* hwinfo_random.seed_state: the saved seed at this start. */
+#define HWINFO_RANDOM_SEED_NOT_YET        0u    /* no system volume (yet)      */
+#define HWINFO_RANDOM_SEED_NONE           1u    /* none saved: a first start   */
+#define HWINFO_RANDOM_SEED_COUNTED        2u    /* fresh: mixed in and counted */
+#define HWINFO_RANDOM_SEED_NOT_CLEAN      3u    /* mixed in only: the last start
+                                                 * ended without a save        */
+#define HWINFO_RANDOM_SEED_OTHER_MACHINE  4u    /* mixed in only: written on
+                                                 * another computer            */
+#define HWINFO_RANDOM_SEED_SEEN_BEFORE    5u    /* mixed in only: read before  */
+#define HWINFO_RANDOM_SEED_NOT_REPLACED   6u    /* mixed in only: it could not
+                                                 * be replaced before use      */
+#define HWINFO_RANDOM_SEED_DAMAGED        7u    /* refused, not used           */
+#define HWINFO_RANDOM_SEED_UNREADABLE     8u    /* the disk would not read it  */
+#define HWINFO_RANDOM_SEED_READ_ONLY      9u    /* the system volume takes no
+                                                 * writes: no seed is kept     */
+#define HWINFO_RANDOM_SEED_STATES         10u
+
+struct hwinfo_random_source {
+    char     name[16];                      /* "keyboard", "pointer"          */
+    uint64_t events;                        /* since the start, all mixed in  */
+    uint64_t earned_eighths;                /* credit earned, 1/8 bit         */
+    uint64_t verdicts[HWINFO_RANDOM_VERDICTS];
+    uint64_t health_failures;               /* repetition + proportion tests  */
+    uint32_t health;                        /* HWINFO_RANDOM_HEALTH_*         */
+    uint32_t cap_bits_per_s;                /* the most it earns a second     */
+};
+_Static_assert(sizeof(struct hwinfo_random_source) == 112, "struct hwinfo_random_source is ABI");
+
+struct hwinfo_random {
+    struct hwinfo_header h;
+    uint32_t flags;                         /* HWINFO_RANDOM_*                */
+    uint32_t cpu_source;                    /* HWINFO_RANDOM_CPU_*            */
+    uint32_t credited_bits;                 /* toward READY (see above)       */
+    uint32_t ready_bits;                    /* 256                            */
+    uint64_t ready_ms;                      /* 0: not ready                   */
+    uint64_t reseeds;
+    uint32_t cpu_bits, jitter_bits;         /* credited from each origin      */
+    uint32_t input_bits, seed_bits;
+    uint64_t folds;                         /* asked for by a person          */
+    uint64_t last_fold_ms;                  /* uptime; 0: none                */
+    uint32_t seed_state;                    /* HWINFO_RANDOM_SEED_*           */
+    uint32_t seed_saves;                    /* written since the start        */
+    uint64_t seed_saved_ms;                 /* uptime of the last; 0: none    */
+    int32_t  seed_error;                    /* the last save's error; 0       */
+    uint32_t source_count;                  /* entries in sources[]           */
+    struct hwinfo_random_source sources[HWINFO_RANDOM_SOURCES_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_random) == 104 + 112 * HWINFO_RANDOM_SOURCES_MAX,
+               "struct hwinfo_random is ABI");
 
 #endif
