@@ -189,3 +189,34 @@ Sheets: `look_sheets ... 7`.
 | Calendar app: event chips | **B** | **every chip a tinted pill (the event's colour at 0x30, 0x70 for all-day) with a 3 px bar of the event's colour at its left**, the text white, Sans 11; timed chips show the time first. (Replaces A's solid all-day pill and dot for timed events) |
 | Breadcrumb path | **B** | Fluent's bare crumbs: no field around them; each crumb a look-style hover pill (4 px), a chevron between them, the last one bold; clicking beside the crumbs (or Ctrl+L) turns the bar into the decided text box to type a path |
 | Expander | **A** | System Monitor's groups: a bold header row with a chevron at the left (right closed, down open), look's hover pill on the header, the content indented under it; no card |
+
+## Batch 8 (decided 16 December 2026): feedback and layout - all A
+
+Sheets: `look_sheets ... 8`.
+
+| Control | Choice | What it means |
+|---|---|---|
+| Line graph | **A** | Task Manager's: inside a card, the title and current value above, a 1 px frame and 4 grid lines (white 0x12), **the line (1.6 px) in its resource colour over a flat fill of that colour at 0x30** |
+| Bar graph | **A** | square bars in the resource colour at 0xC0 (the one under the pointer full), a baseline (white 0x30), labels under the bars in Sans 11, the third grey |
+| Busy spinner | **A** | a faint ring (white 0x20, 3 px) with a turning accent arc (3 px, about a third of the ring), 24 px by default; the text beside it says what it waits for; off when "reduce motion" is on (then the arc stands still) |
+| Info bar | **A** | Calendar's banner: a full-width band of the status colour mixed into the window colour (`gfx_mix(colour, LOOK_WINDOW, 0x40)`: warning, danger, good or the accent for information), a separator above, the message in body text, a close button (x) at the right |
+| Notification toast | **A** | the desktop's (desktop/notify.c): a flyout with 10 px corners and a soft shadow, the app's icon at the left, the title bold, the body in the secondary grey, the time at the top right in Sans 11; a click sends it away |
+| Splitter | **A** | a 1 px separator line between the panes; under the pointer (and while dragged) look's hover pill around it with a three-dot grip; the pointer shape shows the direction |
+| Empty page | **A** | Files' (files/view.c draw_empty_note): a big grey glyph (56 px, `#555558`) a third of the way down, a title in Sans 16 semibold, secondary grey, and a hint under it in the third grey; no button (the page's own tools do the work) |
+
+## The whole template, in one line per batch
+
+1. Buttons A, text box B, check box B, radio A, switch A; one accent
+   (`#2D7DD2`) and look's focus ring for all.
+2. List rows A (accent /70), column header A, scroll bar B (thin overlay),
+   tabs A, sidebar A.
+3. Bars, menus, tooltip, dialog, card, progress bar, slider: all A.
+4. Window sizes A (compact: 48/200/36/12/28), text sizes A (six tokens),
+   resource colours B (Argus's) with sound `#E6E600` and battery `#C6F68D`.
+5. Drop-down A closed / B open list, spin box A, calendar A (the
+   taskbar's), date and time pickers A, colour picker B, segmented A.
+6. Multi-line A, password B (with the eye), search A, label/link/badge A,
+   image box, separator, group box A.
+7. Tree A, data grid B (grid lines when editable), icon grid A, calendar
+   cells A with B's chips, breadcrumb B, expander A.
+8. Graphs, spinner, info bar, toast, splitter, empty page: all A.
