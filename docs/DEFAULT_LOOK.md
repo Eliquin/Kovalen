@@ -221,7 +221,8 @@ Sheets: `look_sheets ... 8`.
    cells A with B's chips, breadcrumb B, expander A.
 8. Graphs, spinner, info bar, toast, splitter, empty page: all A.
 9. Status card and the "..." menu as they are; tab view B; open-file
-   dialog A; choose-a-folder dialog B; colour dialog A (Paint's).
+   dialog A; choose-a-folder dialog A (the same layout); colour dialog A
+   (Paint's).
 
 ## Batch 9 (decided 16 December 2026): the owner's additions
 
@@ -233,5 +234,5 @@ Sheets: `look_sheets ... 9`.
 | The "..." menu and right-click menu | **as it is** | Photos' (imgview/ui.c): the decided menu (batch 3, `look_menu`), opened from a flat "..." button (shown pressed while open) or at the pointer for a right-click |
 | Tabbed control (tabs with their page) | **B** | browser-style: **the chosen tab the page's own colour (`#333333`, 6 px top corners) and open into the page**, its label bold; the others flat with a hover face (white 0x0F); each tab may have a close x; an optional "+" after the last; the page below, 6 px corners. (The plain tabs of batch 2, which switch a view without a page box, stay A) |
 | Open-file dialog | **A** | system-owned (TOOLKIT.md section 9, TK5): a dialog with **places in a sidebar at the left** (the decided sidebar items), the path above the list as the decided breadcrumb, the list (decided header and rows, folders first), then a row with "Name" and the decided text box and a file-type drop-down, then Cancel and Open (primary) at the bottom right |
-| Choose-a-folder dialog | **B** | system-owned: **compact - a place drop-down above the list**, only folders listed, the chosen folder's name shown at the bottom left, Cancel and Choose (primary) |
+| Choose-a-folder dialog | **A** (changed from B, 16 December 2026) | the same layout as the open-file dialog, so the two match: places in the sidebar at the left, the path as the breadcrumb, **only folders listed**, the chosen folder's name at the bottom left, Cancel and Choose (primary) |
 | Colour dialog | **A** | Paint's "Edit colours" (paint/dialogs.c): basic colours (a 5 x 4 grid) and custom colours, the saturation/value square with a vertical hue bar beside it, the new and old colour side by side under the square, Hex, and Hue/Sat/Val and Red/Grn/Blu fields; "Add to custom colours" at the bottom left, Cancel and OK at the right. (The inline colour picker of batch 5 keeps its round swatches, B, and opens this with "More colours...") |
