@@ -29,6 +29,8 @@
 #include "kovalen.h"
 #include "calendar.h"
 #include "calapp.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 static int failures, checks;
 
@@ -831,6 +833,76 @@ static void test_app_model(void)
     CHECK(calapp_matches(&s, ""));
 }
 
+/* --------------------------------------------------- reference pictures -- */
+
+/* The window in four fixed states (a fixed "today", fixed events), drawn
+ * headless and hashed (golden.h; PLAN.md TK1): the look kui must keep when
+ * Calendar moves to it (TK4). A changed hash is printed with the new
+ * number; the picture is looked at (--golden-out) before it is changed. */
+#define GOLDEN_CALENDAR_MONTH   0x0ull
+#define GOLDEN_CALENDAR_WEEK    0x0ull
+#define GOLDEN_CALENDAR_DAY     0x0ull
+#define GOLDEN_CALENDAR_EDITOR  0x0ull
+
+static const char picture_events[] =
+    "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"
+    "event id=00000102 date=2026-12-08 time=13:00-14:00 color=green title=\"Lunch with Ana\"\n"
+    "event id=00000103 date=2026-12-09 color=orange title=\"Release day\"\n"
+    "event id=00000104 date=2026-12-10 time=16:00-17:30 color=purple title=\"Review\"\n"
+    "event id=00000105 date=2026-12-10 time=08:30-09:00 color=red title=\"Dentist\"\n"
+    "event id=00000106 date=2026-12-24 color=teal title=\"Holiday\"\n";
+
+static void picture(const char *name, uint64_t expected)
+{
+    struct gfx_surface s;
+    checks++;
+    if (gfx_surface_alloc(&s, 940, 640) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    paint(&s);
+    if (golden_check("calendar", name, &s, expected) < 0)
+        failures++;
+    gfx_surface_free(&s);
+}
+
+static void test_pictures(void)
+{
+    static struct calapp saved;          /* static: the struct is large */
+    saved = app;
+    memset(&app, 0, sizeof app);
+    cal_store_init(&app.store, "/tmp/unused-pictures.events");
+    if (cal_store_parse(&app.store, picture_events, sizeof picture_events - 1) != 0 ||
+        app.store.count != 6) {
+        printf("FAIL picture events don't parse\n");
+        failures++;
+        cal_store_free(&app.store);
+        app = saved;
+        return;
+    }
+    app.visible = true;
+    app.week_numbers = true;
+    app.today = (struct cal_date){ 2026, 12, 9 };
+    app.now_minute = 11 * 60 + 20;
+    app.selected = app.today;
+    app.scroll = 8 * HOUR_H;                    /* the grid from 08:00 */
+
+    app.view = VIEW_MONTH;
+    picture("month", GOLDEN_CALENDAR_MONTH);
+    app.view = VIEW_WEEK;
+    picture("week", GOLDEN_CALENDAR_WEEK);
+    app.view = VIEW_DAY;
+    app.selected = (struct cal_date){ 2026, 12, 10 };
+    picture("day", GOLDEN_CALENDAR_DAY);
+    app.view = VIEW_MONTH;
+    app.selected = app.today;
+    editor_open_event(&app.store.events[0]);
+    picture("editor", GOLDEN_CALENDAR_EDITOR);
+    cal_store_free(&app.store);
+    app = saved;
+}
+
 int calendar_selftest(void)
 {
     test_leap_years();
@@ -846,6 +918,7 @@ int calendar_selftest(void)
     test_reminders();
     test_quick();
     test_app_model();
+    test_pictures();
     printf("calendar selftest: %d checks, %d failed\n", checks, failures);
     return failures > 100 ? 100 : failures;
 }

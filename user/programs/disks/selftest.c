@@ -15,6 +15,8 @@
  * kernel test suite (src/fs/diskman_test.c) runs both forms.
  */
 #include "disks.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 static int failures;
 static int checks;
@@ -631,6 +633,49 @@ static void test_ext4(void)
     make_layout();
 }
 
+/* --------------------------------------------------- reference pictures -- */
+
+/* The window drawn headless for fixed disks (golden.h; PLAN.md TK1): the
+ * look kui must keep when Disks moves to it (TK4). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here is changed. */
+#define GOLDEN_DISKS_EMPTY      0x0ull
+#define GOLDEN_DISKS_LAYOUT     0x0ull
+
+static void picture(const char *name, const struct disk_info *disks, size_t count,
+                    const struct disk_layout *l, int item, uint64_t expected)
+{
+    struct gfx_surface s;
+    checks++;
+    if (gfx_surface_alloc(&s, 980, 640) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    if (disks_picture(&s, disks, count, l, item) != 0) {
+        printf("FAIL picture %s: not drawn\n", name);
+        failures++;
+    } else if (golden_check("disks", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
+static void test_pictures(void)
+{
+    picture("empty", NULL, 0, NULL, -1, GOLDEN_DISKS_EMPTY);
+    make_layout();
+    static struct disk_info disks[2];
+    disks[0] = layout.info;
+    memset(&disks[1], 0, sizeof disks[1]);
+    strlcpy(disks[1].name, "usb1", sizeof disks[1].name);
+    strlcpy(disks[1].model, "Stick", sizeof disks[1].model);
+    disks[1].sectors = 16384ull * MIB_SECTORS;
+    disks[1].bus = DISK_BUS_USB;
+    disks[1].table = DISK_TABLE_MBR;
+    picture("layout", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT);
+}
+
 int selftest_run(const char *disk)
 {
     test_words();
@@ -640,6 +685,7 @@ int selftest_run(const char *disk)
     test_confirmations();
     test_ext4();
     test_syscall();
+    test_pictures();
     if (disk != NULL)
         test_session(disk);
     printf("disks selftest: %d of %d checks passed%s\n", checks - failures, checks,

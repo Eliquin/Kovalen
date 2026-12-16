@@ -41,6 +41,7 @@
  * open a change redraws all.
  */
 #include "disks.h"
+#include "golden.h"
 
 /* -------------------------------------------------------------- sizes -- */
 
@@ -116,6 +117,7 @@ static struct {
     struct wm_window *window;
     bool     visible, quit;
     bool     root;
+    bool     standalone;            /* no desktop: our own title and close  */
 
     struct disk_status status;
     bool     have_status;
@@ -206,7 +208,7 @@ static void layout_compute(const struct gfx_surface *s, struct layout *l)
     memset(l, 0, sizeof *l);
     l->all = gfx_rect_make(0, 0, w, h);
     l->toolbar = gfx_rect_make(0, 0, w, TOOLBAR_H);
-    l->close = wm_standalone() ? gfx_rect_make(w - 46, 0, 46, 40) : gfx_rect_make(0, 0, 0, 0);
+    l->close = app.standalone ? gfx_rect_make(w - 46, 0, 46, 40) : gfx_rect_make(0, 0, 0, 0);
     int32_t body_h = h - TOOLBAR_H - STATUS_H;
     if (body_h < 0)
         body_h = 0;
@@ -216,7 +218,7 @@ static void layout_compute(const struct gfx_surface *s, struct layout *l)
     l->status = gfx_rect_make(0, h - STATUS_H, w, STATUS_H);
 
     /* Toolbar buttons: with labels if they all fit, else icons only. */
-    int32_t x0 = wm_standalone() ? 120 : 10;
+    int32_t x0 = app.standalone ? 120 : 10;
     int32_t right = (l->close.w ? l->close.x : w) - 10;
     int32_t needed = 0;
     for (size_t i = 0; i < TOOL_COUNT; i++)
@@ -1369,7 +1371,7 @@ static void draw_toolbar(struct gfx_surface *s, const struct layout *l)
 {
     gfx_fill_rect(s, l->toolbar, LOOK_TOOLBAR);
     gfx_draw_hline(s, 0, l->toolbar.y + l->toolbar.h - 1, l->toolbar.w, gfx_rgba(0, 0, 0, 0x60));
-    if (wm_standalone()) {
+    if (app.standalone) {
         icon_bus(s, 14, 16, 16, DISK_BUS_SATA, COLOR_TEXT);
         gfx_draw_text_in(s, fonts.bold, gfx_rect_make(38, 0, 80, TOOLBAR_H), "Disks",
                          GFX_ALIGN_LEFT, COLOR_TEXT);
@@ -1848,6 +1850,50 @@ static void flush(void)
         app.quit = true;
 }
 
+/* The whole window into `s`, with no window and no system calls: the
+ * self-test's reference pictures (golden.h; PLAN.md TK1). The state is
+ * replaced by the given disks and layout (row `item` selected), the way
+ * poll_status and load_layout would fill it; the drawing is flush's. */
+int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t count,
+                  const struct disk_layout *layout, int item)
+{
+    if (count > DISK_MAX || (count > 0 && disks == NULL))
+        return -EINVAL;
+    ui_init();
+    memset(&app, 0, sizeof app);
+    app.visible = true;
+    app.root = true;
+    app.disk = count > 0 ? 0 : -1;
+    app.item = -1;
+    app.hover_disk = app.hover_item = app.hover_map = app.hover_tool = -1;
+    app.hover_unwritten = -1;
+    app.focus = FOCUS_DISKS;
+    if (count > 0)
+        memcpy(app.disks, disks, count * sizeof *disks);
+    app.disk_count = count;
+    app.have_status = true;
+    app.status.disks = (uint32_t)count;
+    if (count > 0)
+        strlcpy(app.disk_name, disks[0].name, sizeof app.disk_name);
+    if (layout != NULL && count > 0) {
+        app.layout = *layout;
+        app.have_layout = true;
+        app.item_count = layout_items(&app.layout, false, app.items, ITEM_MAX);
+        if (item >= 0 && (size_t)item < app.item_count) {
+            app.item = item;
+            app.item_start = app.items[item].start;
+        }
+    }
+    struct layout l;
+    layout_compute(s, &l);
+    gfx_reset_clip(s);
+    draw_toolbar(s, &l);
+    draw_list(s, &l);
+    draw_main(s, &l);
+    draw_status(s, &l);
+    return 0;
+}
+
 /* --------------------------------------------------------------- input -- */
 
 static void move_item(int delta)
@@ -2163,14 +2209,26 @@ static void on_pointer(const struct input_event *e)
 
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
-        return selftest_run(argc >= 3 ? argv[2] : NULL);
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        const char *disk = NULL;
+        for (int i = 2; i < argc; i++)
+            if (!golden_option(argc, argv, &i)) {
+                if (disk != NULL) {
+                    printf("usage: disks --selftest [--golden-out FOLDER] [DISK]\n");
+                    return 2;
+                }
+                disk = argv[i];
+            }
+        return selftest_run(disk);
+    }
     if (argc > 1) {
         printf("usage: disks                    open Disks\n"
-               "       disks --selftest [DISK]  check its logic (DISK: a scratch disk)\n");
+               "       disks --selftest [--golden-out FOLDER] [DISK]\n"
+               "                                check its logic (DISK: a scratch disk)\n");
         return 2;
     }
     ui_init();
+    app.standalone = wm_standalone();
     struct account_entry me;
     app.root = identity(&me) == 0 && me.uid == 0;
     app.visible = true;

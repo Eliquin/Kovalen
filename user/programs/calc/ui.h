@@ -92,17 +92,23 @@ struct app {
     int                 flash_button;       /* keyboard press: -1 or index */
     uint64_t            flash_until;        /* uptime_ms                    */
     bool                focused, visible;
+    bool                standalone;         /* no desktop: draw our own close */
 };
 
 extern struct app app;
 
 /* Place everything for the current window size. */
 void layout(void);
+/* The same for a given size (the self-test's reference pictures draw at a
+ * fixed size, without a window). */
+void layout_for(int32_t width, int32_t height);
 
 /* Paint the part of the window inside `area` (everything outside it is
  * left alone): the whole window, or just a button whose hover state
  * changed. */
 void paint(struct gfx_rect area);
+/* The same into any surface laid out by layout_for (the self-test's). */
+void paint_into(struct gfx_surface *s, struct gfx_rect area);
 
 /* What is at (x, y) in the window. */
 struct target hit_test(int32_t x, int32_t y);

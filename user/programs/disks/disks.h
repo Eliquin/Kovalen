@@ -159,6 +159,10 @@ const char *fs_name(uint32_t fs);
 
 /* selftest.c: 0 if every check passed. */
 int selftest_run(const char *disk);
+/* The whole window drawn into `s` for the given disks and the first one's
+ * layout (main.c; the reference pictures). 0 or -EINVAL. */
+int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t count,
+                  const struct disk_layout *layout, int item);
 
 /* -------------------------------------------------------------- ui.c -- */
 

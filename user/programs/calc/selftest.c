@@ -20,6 +20,9 @@
 #include "kovalen.h"
 #include "calc.h"
 #include "selftest.h"
+#include "ui.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 #define MINUS "\xE2\x88\x92"
 #define TIMES "\xC3\x97"
@@ -688,6 +691,70 @@ static void test_random_keys(void)
     }
 }
 
+/* --------------------------------------------------- reference pictures -- */
+
+/* The window in three fixed states, drawn headless and hashed (golden.h;
+ * PLAN.md TK1): the look kui must keep when the Calculator moves to it
+ * (TK4). A changed hash is printed with the new number; the picture is
+ * looked at (--golden-out) before the number here is changed. */
+#define GOLDEN_CALC_STANDARD    0x0ull
+#define GOLDEN_CALC_EXPRESSION  0x0ull
+#define GOLDEN_CALC_HISTORY     0x0ull
+
+static void picture(const char *name, int32_t width, int32_t height, uint64_t expected)
+{
+    struct gfx_surface s;
+    checks++;
+    if (gfx_surface_alloc(&s, width, height) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    app.flash_button = -1;
+    app.focused = true;
+    app.visible = true;
+    app.standalone = false;
+    memset(&app.hover, 0, sizeof app.hover);
+    memset(&app.pressed, 0, sizeof app.pressed);
+    app.history_scroll = 0;
+    layout_for(width, height);
+    paint_into(&s, gfx_surface_rect(&s));
+    if (golden_check("calc", name, &s, expected) < 0)
+        failures++;
+    gfx_surface_free(&s);
+}
+
+static void press_all(const enum calc_key *keys, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        calc_press(&app.calc, keys[i]);
+}
+
+static void test_pictures(void)
+{
+    calc_init(&app.calc);
+    picture("standard", 336, 540, GOLDEN_CALC_STANDARD);
+
+    static const enum calc_key entry[] = {
+        CALC_KEY_1, CALC_KEY_2, CALC_KEY_5, CALC_KEY_ADD, CALC_KEY_SQRT, CALC_KEY_9,
+    };
+    calc_init(&app.calc);
+    press_all(entry, sizeof entry / sizeof entry[0]);
+    picture("expression", 336, 540, GOLDEN_CALC_EXPRESSION);
+
+    /* Wide enough for the history panel, with three results in it. */
+    static const enum calc_key sums[] = {
+        CALC_KEY_7, CALC_KEY_MULTIPLY, CALC_KEY_6, CALC_KEY_EQUALS,
+        CALC_KEY_1, CALC_KEY_DIVIDE, CALC_KEY_8, CALC_KEY_EQUALS,
+        CALC_KEY_2, CALC_KEY_SUBTRACT, CALC_KEY_5, CALC_KEY_POINT, CALC_KEY_5, CALC_KEY_EQUALS,
+        CALC_KEY_MEMORY_STORE,
+    };
+    calc_init(&app.calc);
+    press_all(sums, sizeof sums / sizeof sums[0]);
+    picture("history", 720, 540, GOLDEN_CALC_HISTORY);
+    calc_init(&app.calc);
+}
+
 int calc_selftest(void)
 {
     failures = checks = 0;
@@ -703,6 +770,7 @@ int calc_selftest(void)
     test_history();
     test_clipboard();
     test_random_keys();
+    test_pictures();
     if (failures == 0)
         printf("calc selftest: all %d checks passed\n", checks);
     else

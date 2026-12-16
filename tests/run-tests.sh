@@ -530,6 +530,21 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 509) & 255 for i in range(1 << 20)))
     rm -f "${USB_FAT1216}.part" build/fat1216-expected.bin build/fat1216-written.bin
 fi
 
+# The apps' reference pictures (user/include/golden.h, PLAN.md TK1): the
+# self-tests save every hashed picture in "Kovalen Golden" on the host
+# disk; they are copied to build/golden/ with a PNG of each, for a person
+# to look at. The hashes in the apps' sources are the reference; this only
+# shows them.
+if [ "${HAVE_HOST_DISK}" = 1 ] &&
+   MTOOLS_SKIP_CHECK=1 mdir -i "${HOST_DISK}@@$(( PART_START * 512 ))" "::/Kovalen Golden" \
+       >/dev/null 2>&1; then
+    mkdir -p build/golden
+    find build/golden -maxdepth 1 -type f \( -name '*.bmp' -o -name '*.png' \) -delete
+    MTOOLS_SKIP_CHECK=1 mcopy -n -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+        "::/Kovalen Golden/*" build/golden/ &&
+        python3 tools/golden_png.py build/golden
+fi
+
 # The host's verdict on the archives Kovalen's kondensar made
 # (src/proc/kondensar_test.c leaves them in "Kondensar Out" on the host
 # disk; also in `make test-one KTEST=kondensar`): unzip -t, tar -tzf,

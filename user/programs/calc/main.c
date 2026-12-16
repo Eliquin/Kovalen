@@ -35,6 +35,7 @@
  */
 #include "ui.h"
 #include "selftest.h"
+#include "golden.h"
 #include "clipboard.h"
 
 /* How long a key typed on the keyboard shows its button pressed. */
@@ -288,10 +289,16 @@ static void end_flash(void)
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        for (int i = 2; i < argc; i++)
+            if (!golden_option(argc, argv, &i)) {
+                printf("usage: calc [--selftest [--golden-out FOLDER]]\n");
+                return 2;
+            }
         return calc_selftest();
+    }
     if (argc > 1) {
-        printf("usage: calc [--selftest]\n");
+        printf("usage: calc [--selftest [--golden-out FOLDER]]\n");
         return 2;
     }
 
@@ -299,6 +306,7 @@ int main(int argc, char **argv)
     app.flash_button = -1;
     app.focused = true;
     app.visible = true;
+    app.standalone = wm_standalone();
 
     int err = 0;
     app.window = wm_window_open("Calculator", 336, 540, WM_FLAG_RESIZABLE, "calc", &err);

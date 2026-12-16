@@ -43,6 +43,7 @@
  * window is open except by the store, whose failures are reported.
  */
 #include "calapp.h"
+#include "golden.h"
 
 #define WINDOW_W_DEFAULT  940
 #define WINDOW_H_DEFAULT  640
@@ -477,6 +478,12 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return calendar_selftest();
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0) {
+        int i = 2;
+        if (!golden_option(argc, argv, &i))
+            return usage();
+        return calendar_selftest();
+    }
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return calendar_save_only(argv[3], argv[4]);
     struct cal_date start;

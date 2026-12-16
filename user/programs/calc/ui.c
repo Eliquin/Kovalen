@@ -143,8 +143,13 @@ static int32_t clamp32(int32_t v, int32_t lo, int32_t hi)
 void layout(void)
 {
     struct gfx_surface *s = wm_window_surface(app.window);
-    int32_t w = s->width > MIN_WIDTH ? s->width : MIN_WIDTH;
-    int32_t h = s->height > MIN_HEIGHT ? s->height : MIN_HEIGHT;
+    layout_for(s->width, s->height);
+}
+
+void layout_for(int32_t width, int32_t height)
+{
+    int32_t w = width > MIN_WIDTH ? width : MIN_WIDTH;
+    int32_t h = height > MIN_HEIGHT ? height : MIN_HEIGHT;
     app.width = w;
     app.height = h;
 
@@ -164,7 +169,7 @@ void layout(void)
     } else {
         app.history_panel = app.history_list = app.history_clear = gfx_rect_make(0, 0, 0, 0);
     }
-    app.close = wm_standalone() ? gfx_rect_make(w - 46, 0, 46, 32) : gfx_rect_make(0, 0, 0, 0);
+    app.close = app.standalone ? gfx_rect_make(w - 46, 0, 46, 32) : gfx_rect_make(0, 0, 0, 0);
 
     /* Top to bottom: header, expression, display, memory row, grid. */
     app.header = gfx_rect_make(0, 0, calc_w, HEADER_HEIGHT);
@@ -625,7 +630,11 @@ static void draw_close(struct gfx_surface *s)
 
 void paint(struct gfx_rect area)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
+    paint_into(wm_window_surface(app.window), area);
+}
+
+void paint_into(struct gfx_surface *s, struct gfx_rect area)
+{
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, area);
     if (gfx_rect_empty(s->clip)) {
