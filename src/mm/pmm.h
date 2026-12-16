@@ -49,6 +49,14 @@ struct pmm_stats {
     uint64_t cpu_cached_pages;  /* of free_pages: in the CPUs' own caches
                                  * of single pages (pmm.c, PER-CPU PAGE
                                  * CACHES)                              */
+    /* Those caches since the boot, all CPUs together (pmm.c, PER-CPU
+     * PAGE CACHES): single-page allocations a CPU's cache served (hits)
+     * or found empty (misses), and the batches it took from (refills) and
+     * gave back to (drains) the shared bitmap. */
+    uint64_t cpu_cache_hits;
+    uint64_t cpu_cache_misses;
+    uint64_t cpu_cache_refills;
+    uint64_t cpu_cache_drains;
 };
 
 /*

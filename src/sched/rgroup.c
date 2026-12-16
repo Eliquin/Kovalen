@@ -110,15 +110,23 @@ int rgroup_commit(struct rgroup *g, uint64_t pages)
     if (pages == 0)
         return 0;
     /* One step, as in user_memory_commit: two members asking at once on
-     * two CPUs can't both pass a check with room for one. */
-    uint64_t limit = __atomic_load_n(&g->memory_limit_pages, __ATOMIC_ACQUIRE);
+     * two CPUs can't both pass a check with room for one. The limit is
+     * read again on every try (G2b, from an outside review): a commit
+     * that had to retry checks the limit as it is then, not as it was
+     * when it began. Which commits a new limit binds: every one that
+     * reads it - all that start after rgroup_set_memory_limit returned,
+     * and any retry after it. One whose last check came just before can
+     * still land just after; harmless, as a lower limit never takes
+     * pages back anyway (rgroup.h). */
     uint64_t now = __atomic_load_n(&g->committed_pages, __ATOMIC_RELAXED);
-    do {
+    for (;;) {
+        uint64_t limit = __atomic_load_n(&g->memory_limit_pages, __ATOMIC_ACQUIRE);
         if (now > UINT64_MAX - pages || (limit != 0 && now + pages > limit))
             return -ENOMEM;
-    } while (!__atomic_compare_exchange_n(&g->committed_pages, &now, now + pages, false,
-                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return 0;
+        if (__atomic_compare_exchange_n(&g->committed_pages, &now, now + pages, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return 0;
+    }
 }
 
 void rgroup_uncommit(struct rgroup *g, uint64_t pages)
@@ -178,14 +186,24 @@ static bool use_up(struct rgroup *g, uint32_t cap, uint64_t extra)
 void rgroup_charge(struct rgroup *g, uint64_t ns, uint64_t now)
 {
     __atomic_add_fetch(&g->cpu_ns, ns, __ATOMIC_RELAXED);
-    uint32_t cap = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_ACQUIRE);
-    if (cap == 0)
-        return;                         /* uncapped: one atomic add */
+    /* A plain look first: an uncapped group costs one atomic add. */
+    if (__atomic_load_n(&g->cpu_cap_permille, __ATOMIC_ACQUIRE) == 0)
+        return;
     uint64_t flags = irq_save();
     raw_spin_lock(&g->lock);
-    roll_period(g, now);
-    g->period_used_ns += ns;
-    use_up(g, cap, 0);
+    /* The cap again, under the lock (G2b, from an outside review): it may
+     * have been changed since the look - lifted, or set to another value
+     * with a new period. rgroup_set_cpu_cap changes it under this lock,
+     * so what is read here is the cap of the period charged; with the
+     * one from before the lock, a charge that raced with lifting the cap
+     * marked the group throttled after the lift, holding its members up
+     * to a period for a cap that no longer existed. */
+    uint32_t cap = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_RELAXED);
+    if (cap != 0) {
+        roll_period(g, now);
+        g->period_used_ns += ns;
+        use_up(g, cap, 0);
+    }
     raw_spin_unlock(&g->lock);
     irq_restore(flags);
 }

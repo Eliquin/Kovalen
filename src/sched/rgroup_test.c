@@ -4,7 +4,8 @@
  * across all its processes; a CPU cap holds within 2 points of the
  * machine over a second; children inherit their parent's group; a member
  * that ends gives everything back; nothing changes outside a group (the
- * last is measured by `make bench`, not here).
+ * last is measured by `make bench`, not here). And (G2b) a cap or limit
+ * changed while CPUs charge and commit takes effect as rgroup.h says.
  */
 #include <stdint.h>
 #include "test/ktest.h"
@@ -18,6 +19,8 @@
 #include "lib/bits.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/string.h"
+#include "arch/x86_64/cpu.h"
 
 static struct process *spawn_in(struct rgroup *g, struct process *parent, const char *mode)
 {
@@ -178,4 +181,159 @@ KTEST(rgroup_a_throttled_member_can_be_killed)
     kprintf("(ended in %lu ms) ", took);
     KCHECK(took < RGROUP_PERIOD_NS / 1000000 + 100);
     rgroup_put(g);
+}
+
+/*
+ * Limits changed while several CPUs charge and commit (G2b, from an
+ * outside review). Kernel threads charge the group's CPU time and commit
+ * its memory directly, as the scheduler and user_memory_commit do, while
+ * this thread changes the cap and the memory limit:
+ *  - the cap: set to 0.1 % (the group throttles at once), then lifted.
+ *    Once the lift has returned, no charge may mark the group throttled
+ *    again. Before G2b rgroup_charge read the cap before taking the lock,
+ *    so a charge racing with the lift used the old cap and throttled an
+ *    uncapped group (its members then waited up to a period).
+ *  - the memory limit: once every worker has started a commit after the
+ *    change (rgroup.h: a new limit binds the commits that start after
+ *    it), the group never holds more than the new limit.
+ */
+enum { CHARGE_WORKERS_MAX = 4, CAP_ROUNDS = 300 };
+
+static struct {
+    struct rgroup *g;
+    bool stop;                          /* atomic */
+    uint32_t generation;                /* atomic: a new limit is set   */
+    struct {
+        uint32_t seen;                  /* atomic: the generation its last
+                                           finished commit started under */
+        uint64_t charges;               /* atomic */
+        uint64_t commits, refused;
+    } w[CHARGE_WORKERS_MAX];
+} race;
+
+static int charge_and_commit(void *argument)
+{
+    uint32_t me = (uint32_t)(uintptr_t)argument;
+    uint64_t seed = 0x9E3779B97F4A7C15ull * (me + 1);
+    while (!__atomic_load_n(&race.stop, __ATOMIC_ACQUIRE)) {
+        /* 2 ms of "CPU time" a charge: any cap above 0 runs out at once. */
+        rgroup_charge(race.g, 2000000, timer_uptime_ns());
+        __atomic_add_fetch(&race.w[me].charges, 1, __ATOMIC_RELEASE);
+        uint32_t generation = __atomic_load_n(&race.generation, __ATOMIC_ACQUIRE);
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        uint64_t pages = 1 + (seed >> 33) % 3;
+        if (rgroup_commit(race.g, pages) == 0) {
+            race.w[me].commits++;
+            for (int i = 0; i < 32; i++)
+                cpu_relax();            /* held a moment */
+            rgroup_uncommit(race.g, pages);
+        } else {
+            race.w[me].refused++;
+        }
+        __atomic_store_n(&race.w[me].seen, generation, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+/* Wait (up to 2 s) until every worker has charged twice more (the cap),
+ * or has finished a commit begun under `generation` (the limit). */
+static bool workers_moved_on(uint32_t workers, bool by_generation, uint32_t generation)
+{
+    uint64_t charges[CHARGE_WORKERS_MAX];
+    for (uint32_t i = 0; i < workers; i++)
+        charges[i] = __atomic_load_n(&race.w[i].charges, __ATOMIC_ACQUIRE);
+    uint64_t deadline = timer_uptime_ns() + 2000000000ull;
+    for (uint32_t i = 0; i < workers; i++) {
+        for (;;) {
+            bool done = by_generation
+                ? __atomic_load_n(&race.w[i].seen, __ATOMIC_ACQUIRE) == generation
+                : __atomic_load_n(&race.w[i].charges, __ATOMIC_ACQUIRE) >= charges[i] + 2;
+            if (done)
+                break;
+            if (timer_uptime_ns() > deadline)
+                return false;
+            thread_yield();
+        }
+    }
+    return true;
+}
+
+KTEST(rgroup_limits_changed_while_cpus_charge_and_commit)
+{
+    uint32_t cpus = (uint32_t)popcount64(smp_online_cpus());
+    uint32_t workers = cpus > 1 ? cpus - 1 : 1;
+    if (workers > CHARGE_WORKERS_MAX)
+        workers = CHARGE_WORKERS_MAX;
+    memset(&race, 0, sizeof race);
+    race.g = rgroup_create("test race");
+    KCHECK(race.g != NULL);
+    if (race.g == NULL)
+        return;
+    struct thread *t[CHARGE_WORKERS_MAX] = { NULL };
+    bool started = true;
+    for (uint32_t i = 0; i < workers; i++) {
+        t[i] = thread_create("rgroup charger", charge_and_commit, (void *)(uintptr_t)i);
+        started &= t[i] != NULL;
+    }
+
+    /* No KCHECK until the workers are joined. */
+    uint32_t throttled_after_lift = 0, never_throttled = 0, stalled = 0;
+    for (int round = 0; started && round < CAP_ROUNDS; round++) {
+        rgroup_set_cpu_cap(race.g, 1);
+        uint64_t deadline = timer_uptime_ns() + 20000000ull;
+        while (!__atomic_load_n(&race.g->throttled, __ATOMIC_ACQUIRE) &&
+               timer_uptime_ns() < deadline)
+            thread_yield();
+        if (!__atomic_load_n(&race.g->throttled, __ATOMIC_ACQUIRE))
+            never_throttled++;
+        rgroup_set_cpu_cap(race.g, 0);
+        if (!workers_moved_on(workers, false, 0))
+            stalled++;
+        if (__atomic_load_n(&race.g->throttled, __ATOMIC_ACQUIRE))
+            throttled_after_lift++;
+    }
+
+    static const uint64_t limits[] = { 4, 9, 2, 0, 6, 3 };
+    uint32_t over_limit = 0;
+    uint64_t samples = 0;
+    for (int round = 0; started && round < 60; round++) {
+        uint64_t limit = limits[round % 6];
+        rgroup_set_memory_limit(race.g, limit);
+        uint32_t generation = __atomic_add_fetch(&race.generation, 1, __ATOMIC_ACQ_REL);
+        if (!workers_moved_on(workers, true, generation)) {
+            stalled++;
+            continue;
+        }
+        /* Every commit held now started under `limit`. */
+        uint64_t until = timer_uptime_ns() + 2000000ull;
+        while (timer_uptime_ns() < until) {
+            uint64_t held = __atomic_load_n(&race.g->committed_pages, __ATOMIC_RELAXED);
+            if (limit != 0 && held > limit)
+                over_limit++;
+            samples++;
+        }
+    }
+
+    __atomic_store_n(&race.stop, true, __ATOMIC_RELEASE);
+    uint64_t commits = 0, refused = 0;
+    for (uint32_t i = 0; i < workers; i++) {
+        if (t[i] != NULL)
+            thread_join(t[i]);
+        commits += race.w[i].commits;
+        refused += race.w[i].refused;
+    }
+    struct rgroup_stats st;
+    rgroup_get_stats(race.g, &st);
+    kprintf("(%u workers; %d cap rounds, throttled after the lift %u time(s); %lu commits, "
+            "%lu refused, %lu samples) ", workers, CAP_ROUNDS, throttled_after_lift, commits,
+            refused, samples);
+    KCHECK(started);
+    KCHECK_EQ(stalled, 0);
+    KCHECK_EQ(never_throttled, 0);
+    KCHECK_EQ(throttled_after_lift, 0);
+    KCHECK_EQ(over_limit, 0);
+    KCHECK(commits > 0 && refused > 0);
+    KCHECK_EQ(st.committed_pages, 0);
+    KCHECK(st.capped_periods > 0);
+    rgroup_put(race.g);
 }

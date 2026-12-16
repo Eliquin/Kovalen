@@ -20,6 +20,12 @@
  * page_cache_kept_files_stay_within_their_budget
  *     A small budget: the least recently used go first. And when the page
  *     allocator runs dry, the kept pages are given to it.
+ * page_cache_a_volume_unmounted_while_every_cache_syncs (G1b)
+ *     A thread runs page_cache_sync_all without a break while the volume
+ *     is unmounted under it, again and again, each time just after a
+ *     file's last open closed with changes in its cache: the unmount is
+ *     refused (-EBUSY) while the sync holds the cache, then succeeds; the
+ *     changes are on the disk; no sync fails or touches a gone volume.
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
@@ -35,6 +41,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "mm/kheap.h"
+#include "sched/thread.h"
 
 #define DISK_SECTORS (40u * 2048)                   /* 40 MiB */
 #define PC_MOUNT     "/tmp/ktpc"
@@ -442,5 +449,100 @@ KTEST(page_cache_kept_files_stay_within_their_budget)
      * strict part: the cache gave back all it kept. */
     KCHECK(taken + 64 >= free_before + kept);
     KCHECK(reads_pattern(names[1], 1, 8 * PAGE_SIZE));
+    pc_teardown();
+}
+
+/* ---- unmounting while page_cache_sync_all runs (G1b) ------------------- */
+
+static struct {
+    bool stop;                          /* atomic */
+    uint32_t rounds, failures;
+} syncer;
+
+static int sync_without_a_break(void *argument)
+{
+    (void)argument;
+    while (!__atomic_load_n(&syncer.stop, __ATOMIC_ACQUIRE)) {
+        if (page_cache_sync_all() < 0)
+            syncer.failures++;
+        __atomic_add_fetch(&syncer.rounds, 1, __ATOMIC_RELEASE);
+        thread_yield();
+    }
+    return 0;
+}
+
+enum { UNMOUNT_ROUNDS = 24, UNMOUNT_PAGES = 8 };
+
+KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    static const char *const path = PC_MOUNT "/u.bin";
+    uint8_t *changed = kmalloc(UNMOUNT_PAGES * PAGE_SIZE);
+    KCHECK(changed != NULL);
+    memset(&syncer, 0, sizeof syncer);
+    struct thread *t = thread_create("sync all", sync_without_a_break, NULL);
+    KCHECK(t != NULL);
+
+    /* No KCHECK until the syncer is stopped. */
+    int setup_failures = 0, refused = 0, unmounted = 0, remounted = 0, intact = 0;
+    for (int round = 0; round < UNMOUNT_ROUNDS; round++) {
+        struct vfs_file *f;
+        if (put_pattern(path, (uint32_t)round, UNMOUNT_PAGES * PAGE_SIZE) < 0 ||
+            vfs_open(path, FILE_READ | FILE_WRITE, &f) < 0) {
+            setup_failures++;
+            break;
+        }
+        /* What a shared mapping does: every page changed in the cache. */
+        for (size_t i = 0; i < UNMOUNT_PAGES * PAGE_SIZE; i++)
+            changed[i] = pattern((uint32_t)round + 1000, i);
+        if (page_cache_write_mapped_for_tests(f, 0, changed, UNMOUNT_PAGES * PAGE_SIZE) < 0)
+            setup_failures++;
+        /* Every other round, let the syncer get hold of the cache first. */
+        if (round & 1) {
+            uint32_t seen = __atomic_load_n(&syncer.rounds, __ATOMIC_ACQUIRE);
+            while (__atomic_load_n(&syncer.rounds, __ATOMIC_ACQUIRE) < seen + 2)
+                thread_yield();
+        }
+        vfs_close(f);
+        /* The last open is gone: the cache goes once nobody holds it -
+         * maybe the syncer, this moment. Until then: busy. */
+        int err;
+        uint64_t deadline = timer_uptime_ns() + 5000000000ull;
+        while ((err = storage_unmount(PC_MOUNT)) == -EBUSY && timer_uptime_ns() < deadline) {
+            refused++;
+            thread_yield();
+        }
+        if (err == 0)
+            unmounted++;
+        else
+            break;
+        if (storage_mount(pc_disk, PC_MOUNT, NULL) == 0)
+            remounted++;
+        else
+            break;
+        pc_fs = vfs_mounted_at(PC_MOUNT);
+        /* The changes reached the disk before the volume went. */
+        uint8_t *data;
+        long n = read_all(path, &data);
+        if (n == (long)(UNMOUNT_PAGES * PAGE_SIZE) &&
+            memcmp(data, changed, UNMOUNT_PAGES * PAGE_SIZE) == 0)
+            intact++;
+        kfree(data);
+    }
+    __atomic_store_n(&syncer.stop, true, __ATOMIC_RELEASE);
+    if (t != NULL)
+        thread_join(t);
+    kfree(changed);
+    kprintf("    %d rounds; %u syncs of every cache meanwhile; unmount refused %d time(s) "
+            "while a sync held a cache\n    ", UNMOUNT_ROUNDS, syncer.rounds, refused);
+
+    KCHECK_EQ(setup_failures, 0);
+    KCHECK_EQ(unmounted, UNMOUNT_ROUNDS);
+    KCHECK_EQ(remounted, UNMOUNT_ROUNDS);
+    KCHECK_EQ(intact, UNMOUNT_ROUNDS);
+    KCHECK_EQ(syncer.failures, 0);
+    KCHECK(syncer.rounds > 0);
+    KCHECK_EQ(page_cache_kept_pages(NULL), 0);
+    vfs_unlink(path);
     pc_teardown();
 }

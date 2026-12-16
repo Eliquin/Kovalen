@@ -13,7 +13,12 @@
  *  - pages or blocks waiting in ANOTHER CPU's cache are not lost when
  *    memory runs out: the allocator empties every cache before it fails;
  *  - several CPUs allocating, freeing each other's memory and running the
- *    consistency checks at the same time end with exact counts.
+ *    consistency checks at the same time end with exact counts;
+ *  - the caches' counters (hits, misses, refills, drains; G1b) count
+ *    exactly what happened;
+ *  - memory running out while pages wait in another CPU's caches AND in
+ *    the kernel area's deferred frees (vmm.c, DEFERRED FREES) at once:
+ *    every one of them is handed out before an allocation fails (G1b).
  * With TEST_SMP=1 the cross-CPU parts run on one CPU (and still pass).
  */
 #include <stdint.h>
@@ -22,6 +27,9 @@
 #include "mm/kheap.h"
 #include "mm/kheap_internal.h"
 #include "mm/memory.h"
+#include "mm/vmm.h"
+#include "mm/page_cache.h"
+#include "net/firewall.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -101,8 +109,14 @@ static bool settled(uint64_t free_pages, const struct kheap_stats *heap)
         if (same)
             return true;
         if (tries == 40) {
-            kprintf("    still %lu free pages (%lu before), %lu heap blocks\n    ",
-                    p.free_pages, free_pages, h.live_allocations);
+            struct vmm_stats v;
+            vmm_get_stats(&v);
+            kprintf("    still %lu free pages (%lu before), %lu heap blocks; now %lu deferred, "
+                    "%lu in CPU caches, %zu page cache pages, %lu kernel area pages; vmm: "
+                    "%lu deferred blocks, %lu pages\n    ",
+                    p.free_pages, free_pages, h.live_allocations, p.deferred_pages,
+                    p.cpu_cached_pages, page_cache_pages(), v.kva_used_pages,
+                    v.kva_deferred_blocks, v.kva_deferred_pages);
             return false;
         }
         thread_sleep_ms(50);
@@ -176,9 +190,20 @@ static int fill_page_cache(void *argument)
 KTEST(mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing)
 {
     /* Counted before anything is made: the helper's memory (its thread,
-     * this table and the slab under it) is all given back by the end. */
+     * this table and the slab under it) is all given back by the end.
+     * Not while the firewall saves its file (it holds pages for that; a
+     * one-CPU run saw the count end 49 pages above its start). */
+    firewall_test_settle(5000);
     kheap_trim();
     uint64_t before = pmm_now().free_pages;
+    {
+        struct vmm_stats v;
+        vmm_get_stats(&v);
+        struct pmm_stats p = pmm_now();
+        kprintf("[before: %lu deferred (vmm %lu), %lu cached, %zu page cache, %lu kva] ",
+                p.deferred_pages, v.kva_deferred_pages, p.cpu_cached_pages, page_cache_pages(),
+                v.kva_used_pages);
+    }
     struct page_helper *h = kzalloc(sizeof *h);
     KCHECK(h != NULL);
     struct thread *t = thread_create("pcp fill", fill_page_cache, h);
@@ -294,6 +319,7 @@ static int fill_heap_cache(void *argument)
 
 KTEST(mm_cpu_cache_blocks_in_another_cpus_cache_are_handed_out_before_failing)
 {
+    firewall_test_settle(5000);         /* (as above) */
     kheap_trim();
     struct kheap_stats before = heap_now();
     uint64_t free_before = pmm_now().free_pages;
@@ -348,6 +374,185 @@ KTEST(mm_cpu_cache_blocks_in_another_cpus_cache_are_handed_out_before_failing)
     KCHECK_EQ(ours + elsewhere, HELPER_BLOCKS); /* none stuck in a cache  */
     KCHECK(ours > 0);
     KCHECK(settled(free_before, &before));
+}
+
+/* --------------------------------------------------------- counters -- */
+
+KTEST(mm_cpu_cache_counters_count_hits_misses_refills_and_drains)
+{
+    /* As above: nothing else allocates on any CPU meanwhile, so the
+     * counts are exact. No KCHECK until the others run again. */
+    smp_pause_others();
+    uint64_t flags = irq_save();
+    pmm_drain_cpu_caches();
+    kheap_drain_cpu_caches();
+    struct pmm_stats p0 = pmm_now();
+    phys_addr_t a = pmm_alloc_page();           /* empty: a miss, a refill */
+    phys_addr_t b = pmm_alloc_page();           /* from the cache: a hit   */
+    pmm_free_page(b);
+    pmm_free_page(a);
+    pmm_drain_cpu_caches();                     /* one cache had pages    */
+    struct pmm_stats p1 = pmm_now();
+    struct kheap_stats h0 = heap_now();
+    void *x = kmalloc(64);                      /* the same, for the heap */
+    void *y = kmalloc(64);
+    kfree(y);
+    kfree(x);
+    kheap_drain_cpu_caches();
+    struct kheap_stats h1 = heap_now();
+    irq_restore(flags);
+    smp_resume_others();
+
+    KCHECK(a != PHYS_NULL && b != PHYS_NULL);
+    KCHECK_EQ(p1.cpu_cache_misses, p0.cpu_cache_misses + 1);
+    KCHECK_EQ(p1.cpu_cache_refills, p0.cpu_cache_refills + 1);
+    KCHECK_EQ(p1.cpu_cache_hits, p0.cpu_cache_hits + 1);
+    KCHECK_EQ(p1.cpu_cache_drains, p0.cpu_cache_drains + 1);
+    KCHECK(x != NULL && y != NULL);
+    KCHECK_EQ(h1.cpu_cache_misses, h0.cpu_cache_misses + 1);
+    KCHECK_EQ(h1.cpu_cache_refills, h0.cpu_cache_refills + 1);
+    KCHECK_EQ(h1.cpu_cache_hits, h0.cpu_cache_hits + 1);
+    KCHECK_EQ(h1.cpu_cache_drains, h0.cpu_cache_drains + 1);
+    kprintf("    since the boot: pages %lu hits / %lu misses, heap %lu / %lu\n    ",
+            p1.cpu_cache_hits, p1.cpu_cache_misses, h1.cpu_cache_hits, h1.cpu_cache_misses);
+}
+
+/* ---------------------------------- pressure with everything waiting -- */
+
+struct pressure_helper {
+    struct page_helper pages;
+    struct heap_helper blocks;
+};
+
+static int fill_both_caches(void *argument)
+{
+    struct pressure_helper *h = argument;
+    /* One CPU for both: interrupts off from the first to the last. */
+    uint64_t flags = irq_save();
+    fill_page_cache(&h->pages);
+    fill_heap_cache(&h->blocks);
+    irq_restore(flags);
+    return 0;
+}
+
+enum { PRESSURE_BLOCKS = 4, PRESSURE_BLOCK_PAGES = 8 };
+
+KTEST(mm_cpu_cache_pressure_takes_deferred_frees_and_remote_caches_together)
+{
+    firewall_test_settle(5000);         /* no save of an earlier test meanwhile */
+    vmm_kva_purge();
+    kheap_trim();
+    uint64_t free_before = pmm_now().free_pages;
+    struct kheap_stats heap_before = heap_now();
+
+    /* 1. Pages and 1024-byte blocks in another CPU's caches. */
+    struct pressure_helper *h = kzalloc(sizeof *h);
+    KCHECK(h != NULL);
+    struct thread *t = thread_create("pressure fill", fill_both_caches, h);
+    KCHECK(t != NULL);
+    thread_join(t);
+    bool all_made = true;
+    for (int i = 0; i < HELPER_PAGES; i++)
+        all_made &= h->pages.pages[i] != PHYS_NULL;
+    for (int i = 0; i < HELPER_BLOCKS; i++)
+        all_made &= h->blocks.blocks[i] != NULL;
+
+    /* 2. Kernel blocks freed, their frames waiting for the batched TLB
+     *    flush (deferred: allocated, counted as free). */
+    static phys_addr_t frames[PRESSURE_BLOCKS * PRESSURE_BLOCK_PAGES];
+    static uint8_t *blocks[PRESSURE_BLOCKS];
+    bool deferred_ok = true;
+    for (int b = 0; b < PRESSURE_BLOCKS; b++) {
+        blocks[b] = vmm_alloc(PRESSURE_BLOCK_PAGES, VMM_WRITE);
+        deferred_ok &= blocks[b] != NULL;
+        for (int i = 0; i < PRESSURE_BLOCK_PAGES; i++) {
+            phys_addr_t *f = &frames[b * PRESSURE_BLOCK_PAGES + i];
+            *f = PHYS_NULL;
+            if (blocks[b] != NULL)
+                deferred_ok &= vmm_query(vmm_kernel_space(),
+                                         (uintptr_t)blocks[b] + i * PAGE_SIZE, f, NULL);
+        }
+    }
+    /* Paused, so no other CPU's purge comes between the frees and the
+     * count (as in vmm_test.c). */
+    smp_pause_others();
+    for (int b = 0; b < PRESSURE_BLOCKS; b++)
+        if (blocks[b] != NULL)
+            vmm_free(blocks[b], PRESSURE_BLOCK_PAGES);
+    struct pmm_stats waiting = pmm_now();
+    smp_resume_others();
+
+    /* 3. Every page there is: the other CPU's cached pages, the deferred
+     *    frames (by the flush the allocator forces) and the rest. */
+    uint64_t taken;
+    phys_addr_t list = take_every_page(&taken);
+    struct pmm_stats dry = pmm_now();
+    /* ...and every 1024-byte block, with no page left for a new slab. */
+    void *chain = NULL;
+    int got = 0;
+    for (; got < 100000; got++) {
+        void **p = kmalloc(1024);
+        if (p == NULL)
+            break;
+        *p = chain;
+        chain = p;
+    }
+    struct kheap_stats heap_dry = heap_now();
+
+    int pages_here = 0, pages_elsewhere = 0, frames_here = 0, frames_elsewhere = 0;
+    int blocks_here = 0, blocks_elsewhere = 0;
+    for (int i = 0; i < HELPER_PAGES; i++) {
+        if (list_holds(list, h->pages.pages[i]))
+            pages_here++;
+        else if (pmm_check_free(h->pages.pages[i], 1) == PMM_FREE_OK)
+            pages_elsewhere++;          /* taken meanwhile by other work */
+    }
+    for (int i = 0; i < PRESSURE_BLOCKS * PRESSURE_BLOCK_PAGES; i++) {
+        if (frames[i] == PHYS_NULL)
+            continue;
+        if (list_holds(list, frames[i]))
+            frames_here++;
+        else if (pmm_check_free(frames[i], 1) == PMM_FREE_OK)
+            frames_elsewhere++;         /* (nothing is deferred now: in use) */
+    }
+    for (int i = 0; i < HELPER_BLOCKS; i++) {
+        bool found = false;
+        for (void *c = chain; c != NULL && !found; c = *(void **)c)
+            found = c == h->blocks.blocks[i];
+        if (found)
+            blocks_here++;
+        else if (kheap_check(h->blocks.blocks[i]) == KHEAP_OK)
+            blocks_elsewhere++;
+    }
+    while (chain != NULL) {
+        void *next = *(void **)chain;
+        kfree(chain);
+        chain = next;
+    }
+    give_back_every_page(list);
+    kprintf("    %lu pages taken; %lu were deferred, %lu in CPU caches; came back: %d/%d "
+            "cached pages, %d/%d deferred frames, %d/%d cached blocks\n    ", taken,
+            waiting.deferred_pages, waiting.cpu_cached_pages, pages_here, HELPER_PAGES,
+            frames_here, PRESSURE_BLOCKS * PRESSURE_BLOCK_PAGES, blocks_here, HELPER_BLOCKS);
+    kfree(h);
+
+    KCHECK(all_made);
+    KCHECK(deferred_ok);
+    KCHECK(waiting.deferred_pages >= PRESSURE_BLOCKS * PRESSURE_BLOCK_PAGES);
+    KCHECK(taken > 0);
+    /* Nothing was left waiting anywhere when the allocator said no. */
+    KCHECK_EQ(dry.free_pages, 0);
+    KCHECK_EQ(dry.deferred_pages, 0);
+    KCHECK_EQ(dry.cpu_cached_pages, 0);
+    KCHECK_EQ(heap_dry.cpu_cached_objects, 0);
+    KCHECK(got < 100000);
+    KCHECK_EQ(pages_here + pages_elsewhere, HELPER_PAGES);
+    KCHECK_EQ(frames_here + frames_elsewhere, PRESSURE_BLOCKS * PRESSURE_BLOCK_PAGES);
+    KCHECK_EQ(blocks_here + blocks_elsewhere, HELPER_BLOCKS);
+    KCHECK(pages_here > 0);
+    KCHECK(frames_here > 0);
+    KCHECK(blocks_here > 0);
+    KCHECK(settled(free_before, &heap_before));
 }
 
 /* -------------------------------------------- several CPUs at once -- */
