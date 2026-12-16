@@ -2936,6 +2936,8 @@ confirming.
 | K465 | A socket send after shutdown or reset gives -EPIPE but no SIGPIPE (Linux sends one unless MSG_NOSIGNAL); decide whether the musl layer matches Linux | G4b | open |
 | K466 | musl's getrandom returns EAGAIN while the generator is not yet seeded, even without GRND_NONBLOCK (Linux blocks) | G4b | open |
 | K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | open |
+| K468 | format.c sends characters to its emitter one at a time; a buffered emitter (chunks to the serial port and the screen) may speed heavy output - measure first (lib bench ksnprintf, kprintf to serial), mind stack use in interrupt context | G8c (older lib review) | open |
+| K469 | A long-running stress of src/lib together (formatting, log, string, crypto, random) for progressive degradation, as part of a soak run | G8c (older lib review) | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
