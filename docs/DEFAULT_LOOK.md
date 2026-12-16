@@ -132,3 +132,19 @@ the toolkit (TK4, TK7), its windows change to this look; the difference
 from its reference picture (golden.h) is shown to the owner and accepted,
 app by app. The light theme (TK2) keeps every shape and size and changes
 only the colours.
+
+## Batch 5 (decided 16 December 2026): choosing values
+
+Sheets: `look_sheets ... 5`. The drop-down, spin box and time picker
+don't exist as controls today; their A is made from today's parts.
+
+| Control | Choice | What it means |
+|---|---|---|
+| Drop-down list, closed | **A** | look's button face (30 px, 7 px corners) with the value at the left and a chevron at the right; hover, focus ring and disabled as the button |
+| Drop-down list, open | **B** | Fluent's: the list opens **over** the field, the chosen item where the field was, rows 32 px with 4 px hover pills inset 4 px, **the chosen item marked by a 3 x 14 accent bar** at its left; 8 px corners and a soft shadow. (Unlike menus, batch 3, which keep look's 28 px rows and check marks: a menu runs commands, a drop-down chooses a value) |
+| Spin box | **open** | not chosen yet (A: arrows stacked at the right; B: "-" and "+" inside) |
+| Calendar (month) | **A** | the taskbar's calendar (desktop/calendar.c): month title bold with < > arrows, weekday initials Sans 11 (weekend fainter), cells 38 x 30; **today a solid accent circle (28 px) with bold white text; the chosen day a white 0x30 circle; hover white 0x18**; days outside the month in the third grey; a 2 px accent dot under days with events; in a flyout (10 px corners) when it pops up |
+| Date picker | **A** | a text box (the decided one) holding the date as YYYY-MM-DD, with a calendar button at the right that opens the calendar above |
+| Time picker | **A** (with the date picker) | a box with the time in 24 hours ("14:30") and the spin box's arrows |
+| Colour picker | **B** | round swatches (20 px), a faint white edge; **the chosen one ringed in white (2 px, a gap)**, the hovered one a faint ring; a "More colours..." button opens the full picker |
+| Segmented control | **A** | Settings' (settings/widgets.c ui_segmented): a dark track (black 0x38, 8 px corners, a field edge), the chosen part a solid accent pill (6 px) with bold white text, others secondary grey with a hairline between them; hover look's pill; focus ring on the chosen part |
