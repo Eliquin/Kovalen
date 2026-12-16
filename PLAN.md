@@ -2514,6 +2514,37 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   takes at least 32 s of mouse use (21 s with the keyboard too: the
   caps) instead of about 8 s of mouse movement - the price of not being
   fooled.
+- [x] Your own randomness (owner, 16 December 2026: "I've never seen any
+  OS do this"; wip/random-training): people can see and add to their
+  keys' randomness. HWINFO_RANDOM (op 20: ready, bits by origin, each
+  input source's verdicts, health and cap, the seed's state; counts
+  only; exact for root and the person at the computer, at most 1 s old
+  for others and agents, so nobody times another's typing) and
+  SECURITY_RANDOM_FOLD (18: fold the pool into a new key at once; the
+  person at the computer or root, once a second for the system, never
+  an agent - refused with an action record). The login and lock screens
+  show a quiet line and bar to 256 bits only while the generator is not
+  ready. Settings > Security "Your own randomness": where readiness came
+  from, the saved seed, and "Add my randomness" - a training area (the
+  pointer's trail; keys swallowed, never kept) with bits earned, time
+  left from the caps and each source's health; Done or the goal folds in
+  ("A new key was made from your input"). A saved seed (random-seed and
+  its ledger random-seed.used in the security store, BLAKE2b-checked):
+  replaced before use, counted (256 bits) only when whole, from a clean
+  shutdown or periodic save while ready, from this machine, newer than
+  the ledger, and both replacements written; else mixed in only. Saved
+  every 30 minutes and at shutdown; never on a read-only volume. New
+  boot option random.trust_jitter=off. accountk asks again for random
+  bytes for up to 8 s instead of stopping (K470). Older lib review's
+  test ideas: a concurrency stress of the generator (1/2/4 CPUs) and
+  CPU-source failure injection (failing reads, all-zero/all-one words,
+  a repeated value, readiness and -EAGAIN). Tests: KTESTs for every seed
+  case, the fold, the agent rule, HWINFO_RANDOM; login and Settings
+  self-tests with golden images (pixel hashes); seed host tests; fuzz
+  target boot-seed. Targeted 56/56 on 1 and 4 CPUs (REPEAT=2). Legion:
+  train for real (QEMU's mouse earns only 1-1.5 bits/s; the 256-bit
+  auto-fold is untested there), Settings shows RDSEED, the seed counted
+  after a clean restart and not on another computer.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
@@ -2938,6 +2969,13 @@ confirming.
 | K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | open |
 | K468 | format.c sends characters to its emitter one at a time; a buffered emitter (chunks to the serial port and the screen) may speed heavy output - measure first (lib bench ksnprintf, kprintf to serial), mind stack use in interrupt context | G8c (older lib review) | open |
 | K469 | A long-running stress of src/lib together (formatting, log, string, crypto, random) for progressive degradation, as part of a soak run | G8c (older lib review) | open |
+| K470 | accountk can't finish a login while the generator is not ready for more than 8 s (the new password's salt): answer "not yet" so the login screen says so, instead of failing | Randomness | open |
+| K471 | The seed's freshness can't be proven against a restore of the whole disk image on the same machine (the ledger travels with it): an anchor off the disk (UEFI variable, TPM NV counter) | Randomness | open |
+| K472 | The seed's machine tie is weak where firmware gives no UUID or serials (QEMU, some boards): every such machine hashes the same | Randomness | open |
+| K473 | HWINFO_INTERRUPTS gives anyone per-line IRQ counts, which can time keystrokes; make it coarse for others as HWINFO_RANDOM is | Randomness | open |
+| K474 | QEMU's PS/2 and mouse timing earn far less than a person: measure both sources' real rates on the Legion and tune the caps | Randomness | open (Legion) |
+| K475 | The generator stress can't pin threads to CPUs (no affinity call): its spread is best-effort and printed | Randomness | open |
+| K476 | A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts | Randomness | open |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 
 **K12: the decision.** The shell and the session manager will move to
