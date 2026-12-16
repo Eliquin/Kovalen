@@ -175,3 +175,17 @@ Sheets: `look_sheets ... 6`.
 | Image box | **A** | the picture with square corners and no edge, scaled to fit (an app may set a radius through its properties) |
 | Separator | **A** | `look_separator`: a 1 px line in `LOOK_SEPARATOR` (grey 0x80 at 0x50) |
 | Group box | **A** | a card (`look_card`, batch 3) with its title above it as a caption (Sans 11, the third grey, capitals) |
+
+## Batch 7 (decided 16 December 2026): lists, trees and data
+
+Sheets: `look_sheets ... 7`.
+
+| Control | Choice | What it means |
+|---|---|---|
+| Tree view | **A** | the decided rows (28 px, selection accent /70, look's hover pill) with a chevron per folder - right when closed, down when open (System Monitor's sensors) - and 18 px of indent per level; no guide lines |
+| Data grid (editable cells) | **B** | the decided header and rows **with 1 px grid lines between all cells** (white 0x12), the current cell outlined 2 px in the accent, the chosen row a faint white face (0x0C); a cell being edited becomes the decided text box inside the cell. (A read-only table stays the decided table without grid lines, batch 2) |
+| Grid of icons or tiles | **A** | Files' icon view: tiles 104 x 100, the icon above its name; **the chosen tile filled with the accent at 0xB0, 8 px corners**; look's hover pill |
+| Calendar app: month cells | **A** | the Calendar app's: cells with 1 px lines (grey 0x80 at 0x28), weekends tinted darker (black 0x22), today's number in an accent circle (bold), the chosen day a faint face with a 1 px accent outline (6 px corners), "+N more" when the chips don't fit |
+| Calendar app: event chips | **B** | **every chip a tinted pill (the event's colour at 0x30, 0x70 for all-day) with a 3 px bar of the event's colour at its left**, the text white, Sans 11; timed chips show the time first. (Replaces A's solid all-day pill and dot for timed events) |
+| Breadcrumb path | **B** | Fluent's bare crumbs: no field around them; each crumb a look-style hover pill (4 px), a chevron between them, the last one bold; clicking beside the crumbs (or Ctrl+L) turns the bar into the decided text box to type a path |
+| Expander | **A** | System Monitor's groups: a bold header row with a chevron at the left (right closed, down open), look's hover pill on the header, the content indented under it; no card |
