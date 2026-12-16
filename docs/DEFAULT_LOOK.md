@@ -45,3 +45,16 @@ blue focus ring. The B text box and check box keep Argus's shapes but take
 these colours (sheet `1-decided`, bottom rows): the text box's focused
 bottom line and the checked box are `#2D7DD2`, the check mark white.
 Argus's `#4CC2FF`, its dark marks and its white ring are not used.
+
+## Batch 2 (decided 16 December 2026)
+
+All in the decided colours: Kovalen's accent `#2D7DD2` and look's focus
+ring. Sheets: `look_sheets ... 2`.
+
+| Control | Choice | What it means |
+|---|---|---|
+| List and table row | **A** (A1) | 30 px rows; hover: look's faint white pill; **selected: the accent at 70/255 (`#2D7DD2`, alpha 0x70), 5 px corners**; selected while the window is not focused: white at 0x20; the keyboard cursor on a row that is not selected: look's focus ring. Replaces the five other looks of today's apps (solid accent in Search, /A0 in Music, /B0 in Files, /60 and /50 in Paint, /A8 in Settings' nav) |
+| Table column header | **A** | 28 px tall, Sans 11 in the third text grey (`LOOK_TEXT_3`), 10 px in; the sorted column's name white with a chevron; hover and pressed: look's pill; a separator line under the header |
+| Scroll bar | **B** | Argus's overlay bar, no arrows: 4 px thin at rest (white 0x5C), **6 px and a faint track (white 0x0A) when the pointer is near**, white 0x80 on the thumb, 0xA0 while dragging; round ends. Replaces look's 6/8 px bar and Task Manager's, Files' and Settings' own bars |
+| Tabs | **A** | `look_tab`: the chosen tab is a lit pill (white 0x1C, 7 px corners) with bold text and a 24 x 3 accent bar under it; others secondary grey with look's hover pill; focus ring |
+| Sidebar navigation | **A** | `look_nav_item`: "you are here" filled with the solid accent (pressed: the darker accent), 7 px corners, white text; others look's hover pill; focus ring. Settings' /A8 accent while focus is in the page and Files' white pill are replaced by this |
