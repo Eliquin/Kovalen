@@ -40,6 +40,32 @@ Disks, the System Monitor, sessions, security) are not part of it: those
 programs ship in the image with the kernel and change with it. Their
 system call numbers are still locked, since a number is never reused.
 
+**Meaning is frozen too.** Within a version, a field, a flag, an
+operation or a call never changes what it means: the same arguments
+give the same kind of answer, the same errors for the same reasons, and
+a field keeps its unit and its range. The lock can only see numbers and
+layouts, so this half is checked by behaviour:
+`src/proc/abi_probe_test.c` runs `abiprobe` (every version 1 call
+family: results, main errors, the reserved rule row by row) and two
+programs built from pinned version 1 sources that include nothing of
+today's tree (`tests/abi-v1/`, built at test time). Checks there are
+only ever added; a changed meaning is a breaking change.
+
+**Structures that grow.** A structure a call fills in may grow within a
+version only the way `abi/hwinfo.h` ("GROWING WITHOUT BREAKING") grows
+its answers, and this is the rule for every structure that grows:
+
+* it starts with its size and its layout version (a header), or the
+  call takes the caller's size;
+* new fields are only ever added at the end;
+* a caller with an older, smaller structure gets the start of it,
+  exactly the fields it knows, and the version that layout had;
+* a caller on an older kernel sees a smaller size or version and treats
+  the fields past it as absent.
+
+A structure without such a size (most of version 1's) never grows: a
+new field means a new operation or a new structure.
+
 **A breaking change** is a new version: write `vN.lock`
 (`tools/app_interface.py freeze N`) and raise `KOVALEN_NOTE_ABI`. The
 kernel keeps running version N-1 programs until `KOVALEN_NOTE_ABI_MIN` is

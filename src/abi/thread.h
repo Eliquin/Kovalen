@@ -54,6 +54,16 @@
  *                   thread has stopped using its stack, so a waiter may
  *                   free the stack once the word is 0. (Not when the
  *                   whole program ends: nobody is left to wait.)
+ *                   If the word can't be written then (unmapped, or
+ *                   made read-only, before the thread ended) it is left
+ *                   as it was, but one sleeper on that address is still
+ *                   woken, so a joiner never waits for good: it finds
+ *                   the word not 0 and must not take that to mean the
+ *                   thread still runs. The kernel log says so, once per
+ *                   program, with the program and the address (G4b). A
+ *                   sleeper on a word in SHARED memory that was unmapped
+ *                   is not reached that way (its futex was named by the
+ *                   object, see below): it waits for its timeout.
  *       This is what musl's pthread_create needs (Linux's clone with
  *       CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID). The same errors as
  *       THREAD_CREATE, -EFAULT for an unwritable set_id, -EINVAL for a

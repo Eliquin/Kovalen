@@ -39,6 +39,7 @@
 #include "security/security.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "lib/klog.h"
 #include "security/agents.h"
 
 STATIC_ASSERT(PRIORITY_IDLE == SCHED_PRIORITY_IDLE && PRIORITY_LOW == SCHED_PRIORITY_LOW &&
@@ -177,7 +178,14 @@ static int64_t thread_create_ex_op(struct process *p, uint64_t request_user)
 
 /* A thread ending by THREAD_EXIT(_RANGE): its clear_id word, if any, is
  * zeroed and one sleeper on it woken (abi/thread.h). Its stack is no
- * longer used by then: only the kernel stack runs from here. */
+ * longer used by then: only the kernel stack runs from here.
+ *
+ * A word that can't be written (unmapped, or made read-only, before the
+ * thread ended: a bug in the program or its C library) is not zeroed,
+ * but its sleeper is still woken (G4b): the joiner then sees the word
+ * unchanged and decides for itself, instead of waiting for good on a
+ * thread that is gone. Said once per program in the log - a program
+ * that does it in a loop can't flood it. */
 static void clear_id_at_exit(struct process *p)
 {
     struct thread *t = thread_current();
@@ -186,8 +194,12 @@ static void clear_id_at_exit(struct process *p)
         return;
     t->user_clear_id = 0;
     uint32_t zero = 0;
-    if (copy_to_user((void *)address, &zero, sizeof zero) == 0)
-        futex_wake(process_address_space(p), (uintptr_t)address, 1);
+    if (copy_to_user((void *)address, &zero, sizeof zero) != 0 &&
+        !__atomic_exchange_n(&p->clear_id_logged, true, __ATOMIC_ACQ_REL))
+        klog_warn("%s (pid %ld): thread %lu ended with its clear-ID word at %#lx not "
+                  "writable; its sleeper woken, the word left as it was", p->name,
+                  (long)process_pid(p), (unsigned long)t->id, (unsigned long)address);
+    futex_wake(process_address_space(p), (uintptr_t)address, 1);
 }
 
 static int64_t thread_join_op(struct process *p, uint64_t handle, uint64_t code_out,

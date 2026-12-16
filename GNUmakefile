@@ -169,7 +169,11 @@ MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcras
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
 MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes
-PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS))
+# The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
+# programs built from pinned sources that include nothing of today's tree
+# (tests/abi-v1/), at test time, never committed. Test ISO only.
+ABI_V1_PROGRAMS := abiv1basic abiv1threads
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -215,7 +219,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
-                      $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
+                      $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
@@ -400,6 +404,16 @@ build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
+
+# The old v1 programs (tests/abi-v1/build.sh checks the pin, then builds
+# them with their own start code and linker script).
+build/abi-v1/.made: $(wildcard tests/abi-v1/*)
+	@echo "  V1   tests/abi-v1 (old version 1 programs, pinned sources)"
+	@tests/abi-v1/build.sh build/abi-v1
+	@touch $@
+$(addprefix build/user/bin/,$(ABI_V1_PROGRAMS)): build/user/bin/%: build/abi-v1/.made
+	@mkdir -p $(dir $@)
+	@cp build/abi-v1/$* $@
 
 # A folder program: every .c file in its folder, linked together.
 define folder_program

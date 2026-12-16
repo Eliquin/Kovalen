@@ -14,6 +14,11 @@
  *   threadtest requeuestorm MS  one sleeper moved from futex to futex
  *                        (bucket to bucket) by FUTEX_REQUEUE from several
  *                        threads for MS ms, then woken: exactly once (G2c)
+ *   threadtest clearid   a clear-ID word that can be written wakes its
+ *                        joiner as zero; one unmapped or made read-only
+ *                        before the thread ends still wakes it, the word
+ *                        left as it was (G4b; src/proc/thread_test.c
+ *                        checks the log line)
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
  * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
@@ -873,6 +878,105 @@ static void let_them_sleep(void)
     sleep_ms(100);
 }
 
+/* ------------------------------------------ clear-ID words (G4b) -- */
+/*
+ * A joiner sleeps on a raw thread's clear-ID word; the thread ends. With
+ * the word writable the joiner wakes and finds 0. With the word's page
+ * unmapped or made read-only while the joiner sleeps, the kernel can't
+ * write it, but must still wake the joiner (abi/thread.h) - before, it
+ * slept until its timeout (forever, in a C library's pthread_join).
+ */
+
+enum clearid_case { CLEARID_NORMAL, CLEARID_UNMAPPED, CLEARID_READ_ONLY };
+
+static volatile uint32_t *clearid_word;
+static volatile int64_t clearid_wait_result;
+
+static int clearid_joiner(void *argument)
+{
+    (void)argument;
+    /* 5 s: far longer than the test needs; -ETIMEDOUT means "not woken". */
+    clearid_wait_result = syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)(uintptr_t)clearid_word,
+                                   1, 5000000000ull, 0);
+    return 0;
+}
+
+/* One round; false if the joiner was not yet asleep when the page went
+ * (it then saw -EFAULT: nothing proven, the caller tries again). */
+static bool clearid_round(enum clearid_case which)
+{
+    int error = 0;
+    uint8_t *page = memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
+                                  MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
+    CHECK(page != NULL);
+    void *stack = malloc(RAW_STACK);
+    CHECK(stack != NULL);
+    if (page == NULL || stack == NULL) {
+        free(stack);
+        return true;
+    }
+    clearid_word = (volatile uint32_t *)(page + 64);
+    *clearid_word = 1;
+    clearid_wait_result = 1;                /* not returned yet */
+    static struct raw_start s;
+    memset(&s, 0, sizeof s);
+    s.exit_code = 5;
+    struct thread_create r = {
+        .entry = (uint64_t)(uintptr_t)raw_entry, .argument = (uint64_t)(uintptr_t)&s,
+        .stack_top = ((uint64_t)(uintptr_t)stack + RAW_STACK) & ~15ull,
+        .clear_id = (uint64_t)(uintptr_t)clearid_word,
+    };
+    CHECK(syscall2(SYS_THREAD, THREAD_CREATE_EX, &r) > 0);
+    thread_t joiner;
+    CHECK(thread_create(&joiner, clearid_joiner, NULL) == 0);
+    let_them_sleep();
+    if (which == CLEARID_UNMAPPED)
+        CHECK(memory_unmap(page) == 0);
+    else if (which == CLEARID_READ_ONLY)
+        CHECK(memory_protect(page, 4096, MEMORY_READ) == 0);
+    uint64_t start = uptime_ns();
+    raw_release(&s);                        /* it ends: the kernel's turn */
+    int code = -1;
+    CHECK(thread_join(joiner, &code) == 0);
+    uint64_t took = uptime_ns() - start;
+    bool conclusive = clearid_wait_result != -EFAULT;
+    printf("threadtest clearid: case %d: wait %ld, word %u, %lu ms\n", (int)which,
+           (long)clearid_wait_result, which == CLEARID_UNMAPPED ? 0u : *clearid_word,
+           (unsigned long)(took / 1000000));
+    if (conclusive) {
+        CHECK(clearid_wait_result == 0);    /* woken, not timed out */
+        CHECK(took < 4000000000ull);
+        if (which == CLEARID_NORMAL)
+            CHECK(*clearid_word == 0);
+        else if (which == CLEARID_READ_ONLY)
+            CHECK(*clearid_word == 1);      /* left as it was */
+    }
+    /* Its stack may go once the raw thread has left the program (in an
+     * inconclusive round nothing else says it has). */
+    struct process_entry e;
+    for (int i = 0; i < 500 && !(find_entry(getpid(), &e) && e.threads == 1); i++)
+        sleep_ms(10);
+    CHECK(find_entry(getpid(), &e) && e.threads == 1);
+    free(stack);
+    if (which != CLEARID_UNMAPPED)
+        CHECK(memory_unmap(page) == 0);
+    return conclusive;
+}
+
+static int mode_clearid(void)
+{
+    static const char *const names[] = { "normal", "unmapped", "read-only" };
+    for (int which = CLEARID_NORMAL; which <= CLEARID_READ_ONLY; which++) {
+        int tries = 0;
+        while (!clearid_round((enum clearid_case)which) && ++tries < 5)
+            ;
+        CHECK(tries < 5);
+        printf("threadtest clearid: %s: done (%d retries)\n", names[which], tries);
+    }
+    printf("threadtest clearid: %d failure(s)\n", failures);
+    return failures != 0;
+}
+
 static void check_futex_ns_and_bitset(void)
 {
     /* Relative nanosecond timeouts: not shorter than asked, not much
@@ -1262,6 +1366,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "futexmany") == 0)
         return mode_futexmany();
+    if (strcmp(mode, "clearid") == 0)
+        return mode_clearid();
     if (strcmp(mode, "requeuestorm") == 0)
         return mode_requeuestorm((uint64_t)parse_or(argc > 2 ? argv[2] : NULL, 1000));
     if (strcmp(mode, "many") == 0)
