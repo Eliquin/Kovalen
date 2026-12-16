@@ -21,6 +21,7 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/tsc.h"
 #include "drivers/timer.h"
 #include "lib/panic.h"
 
@@ -90,6 +91,11 @@ static bool spin_then_take(struct mutex *m, struct thread *self)
     if (!smp_active())
         return false;                   /* one processor: nobody else runs */
     uint64_t give_up = timer_uptime_ns() + MUTEX_SPIN_NS;
+    /* For the counters (sync_stats.h): every spin counted, one in
+     * SYNC_TIME_EVERY timed. */
+    bool timed = this_cpu_read_u64(sync.mutex_spins) % SYNC_TIME_EVERY == 0;
+    this_cpu_add_u64(sync.mutex_spins, 1);
+    uint64_t tsc_start = timed ? tsc_read_raw() : 0;
     for (unsigned i = 1;; i++) {
         if (handoff_asked(m))
             return false;               /* a starved waiter is next */
@@ -100,14 +106,26 @@ static bool spin_then_take(struct mutex *m, struct thread *self)
             if (taken)
                 set_owner(m, self, this_cpu_index());
             spin_unlock_irqrestore(&m->lock, flags);
-            if (taken)
+            if (taken) {
+                this_cpu_add_u64(sync.mutex_spin_taken, 1);
+                if (timed) {
+                    uint64_t spun = tsc_read_raw() - tsc_start;
+                    this_cpu_add_u64(sync.mutex_spin_timed, 1);
+                    this_cpu_add_u64(sync.mutex_spin_tsc, spun);
+                    this_cpu_max_u64(sync.mutex_spin_tsc_max, spun);
+                }
                 return true;
+            }
             continue;                   /* someone else was quicker */
         }
         if (!owner_running(m, owner))
             return false;               /* it sleeps or moved: so do we */
-        if ((i & 63) == 0 && timer_uptime_ns() > give_up)
+        if ((i & 63) == 0 && timer_uptime_ns() > give_up) {
+            /* The budget ran out while the owner still ran: what tells
+             * whether MUTEX_SPIN_NS is too short (sync_stats.h). */
+            this_cpu_add_u64(sync.mutex_spin_budget_out, 1);
             return false;
+        }
         cpu_relax();
     }
 }
@@ -132,6 +150,7 @@ void mutex_lock(struct mutex *m)
         return;
 
     /* Sleep in line. */
+    this_cpu_add_u64(sync.mutex_sleeps, 1);
     struct mutex_waiter w = { .thread = self, .handed = false };
     list_node_init(&w.node);
     wait_queue_init(&w.queue, m->name);
@@ -194,6 +213,7 @@ void mutex_unlock(struct mutex *m)
             /* It hasn't run yet, so where it will is unknown: nobody spins
              * meanwhile. */
             first->handed = true;
+            this_cpu_add_u64(sync.mutex_handoffs, 1);
             set_owner(m, first->thread, MUTEX_NO_CPU);
             __atomic_store_n(&m->handoff, false, __ATOMIC_RELAXED);
         } else {

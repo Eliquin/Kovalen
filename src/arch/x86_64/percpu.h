@@ -47,6 +47,7 @@
 #include <stdbool.h>
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/tlb_stats.h"
+#include "sync/sync_stats.h"
 
 /* Upper limit of CPUs used. The CPU sets used for TLB shootdowns are
  * 64-bit masks; more CPUs than this are left unused (see smp.c). */
@@ -110,6 +111,9 @@ struct cpu {
     volatile uint64_t  tlb_lazy;
     /* The invalidations this CPU asked for, by cause (tlb_stats.h). */
     struct tlb_cause_counts tlb_counts[TLB_CAUSES];
+    /* Lock contention on this CPU (sync/sync_stats.h): written only by
+     * this CPU, with this_cpu_add_u64 / this_cpu_max_u64 below. */
+    struct sync_cpu_counts sync;
 
     /* Its time-stamp counter, compared with the boot CPU's at start-up
      * (tsc.c): the difference to add to its own counter, the error of
@@ -215,6 +219,39 @@ static inline void this_cpu_irq_exit(void)
 {
     __asm__ volatile ("decl %%gs:%c0" : : "i"(PERCPU_OFFSET(irq_nesting)) : "memory");
 }
+
+/*
+ * Read, add to or raise a 64-bit counter of THIS CPU's struct (`field` names it:
+ * sync.spin_contended). One instruction each (cmpxchg in a loop for the
+ * maximum, without the lock prefix: no other CPU writes it), so an
+ * interrupt on this CPU that counts too can't fall in the middle, and a
+ * thread moved to another CPU right before counts on that one - either
+ * way the count is right, and no cache line is shared.
+ */
+#define this_cpu_add_u64(field, value)                                         \
+    __asm__ volatile ("addq %0, %%gs:%c1"                                      \
+                      : : "er"((uint64_t)(value)), "i"(PERCPU_OFFSET(field)) : "cc")
+
+#define this_cpu_read_u64(field)                                               \
+    ({ uint64_t read_;                                                         \
+       __asm__ volatile ("movq %%gs:%c1, %0" : "=r"(read_) : "i"(PERCPU_OFFSET(field))); \
+       read_; })
+
+#define this_cpu_max_u64(field, value)                                         \
+    do {                                                                       \
+        uint64_t max_new_ = (value), max_old_;                                 \
+        __asm__ volatile ("movq %%gs:%c1, %0"                                  \
+                          : "=r"(max_old_) : "i"(PERCPU_OFFSET(field)));       \
+        while (max_new_ > max_old_) {                                          \
+            bool max_done_;                                                    \
+            __asm__ volatile ("cmpxchgq %2, %%gs:%c3"                          \
+                              : "=@ccz"(max_done_), "+a"(max_old_)             \
+                              : "r"(max_new_), "i"(PERCPU_OFFSET(field))       \
+                              : "memory");                                     \
+            if (max_done_)                                                     \
+                break;                                                         \
+        }                                                                      \
+    } while (0)
 
 /* The thread running on this CPU - which is always the caller itself, so
  * this is safe at any time: one instruction, and whichever CPU executes

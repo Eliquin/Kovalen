@@ -11,6 +11,9 @@
  *                        the kernel's futex table (K363): every wake
  *                        reaches only its own futex's sleepers, and as
  *                        many as it says
+ *   threadtest requeuestorm MS  one sleeper moved from futex to futex
+ *                        (bucket to bucket) by FUTEX_REQUEUE from several
+ *                        threads for MS ms, then woken: exactly once (G2c)
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
  * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
@@ -1087,6 +1090,142 @@ static int mode_futexmany(void)
     return failures != 0;
 }
 
+/* ------------------------------ one sleeper requeued again and again (G2c) -- */
+/*
+ * One thread sleeps on rs_words[0]; RS_MOVERS threads (one per CPU and
+ * more) then move it on with FUTEX_REQUEUE (wake 0, move 1) from word to
+ * word, each mover from every word to the next, ROUNDS times over -
+ * so the sleeper changes bucket in the kernel's table at every hop, from
+ * several CPUs at once, while other movers look for it in the bucket it
+ * just left. The words are a cache line apart, so they hash to different
+ * buckets (the kernel test checks that moves did cross buckets). Phase 1:
+ * after the movers are done, one FUTEX_WAKE over all the words must wake
+ * it exactly once. Phase 2: the same with the wakes made WHILE the movers
+ * still move it. Either way the sleeper must return 0 (woken, not timed
+ * out), every wake after that must find nobody, and the sum of what the
+ * wakes returned must be 1.
+ */
+#define RS_WORDS   8
+#define RS_MOVERS  6
+static struct { uint32_t word; uint8_t pad[60]; } rs_words[RS_WORDS] __attribute__((aligned(64)));
+static uint32_t rs_stop;                        /* the movers stop      */
+static uint32_t rs_sleeping;                    /* the sleeper is in it */
+static int rs_sleeper_result;
+static uint64_t rs_moved[RS_MOVERS];
+
+static int rs_sleeper(void *argument)
+{
+    (void)argument;
+    __atomic_store_n(&rs_sleeping, 1, __ATOMIC_RELEASE);
+    /* 120 s: must be woken long before; -ETIMEDOUT would be a lost wake. */
+    rs_sleeper_result = (int)syscall5(SYS_FUTEX, FUTEX_WAIT_NS, (uint64_t)&rs_words[0].word,
+                                      0, 120000000000ull, 0);
+    return 0;
+}
+
+static long rs_requeue(int from, int to)
+{
+    return syscall5(SYS_FUTEX, FUTEX_REQUEUE, (uint64_t)&rs_words[from].word, 0 | (1ull << 32),
+                    (uint64_t)&rs_words[to].word, 0);
+}
+
+static int rs_mover(void *argument)
+{
+    int me = (int)(intptr_t)argument;
+    uint64_t rounds = 0;
+    while (!__atomic_load_n(&rs_stop, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < RS_WORDS; i++) {
+            /* Movers start at different words, so they meet. */
+            int from = (i + me) % RS_WORDS;
+            long r = rs_requeue(from, (from + 1) % RS_WORDS);
+            if (r < 0 || r > 1) {
+                printf("threadtest requeuestorm: requeue gave %ld\n", r);
+                return 1;
+            }
+            rs_moved[me] += (uint64_t)r;
+        }
+        if (++rounds % 64 == 0)
+            yield();                    /* on one CPU, let the others go */
+    }
+    return 0;
+}
+
+/* Wake every word once; the number woken in all. */
+static long rs_wake_all(void)
+{
+    long woken = 0;
+    for (int i = 0; i < RS_WORDS; i++) {
+        int r = futex_wake(&rs_words[i].word, UINT32_MAX);
+        CHECK(r >= 0);
+        woken += r > 0 ? r : 0;
+    }
+    return woken;
+}
+
+/* One phase; `wake_while_moving`: phase 2. */
+static void rs_phase(uint64_t ms, bool wake_while_moving)
+{
+    rs_sleeper_result = 99;
+    __atomic_store_n(&rs_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&rs_sleeping, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < RS_MOVERS; i++)
+        rs_moved[i] = 0;
+    thread_t sleeper;
+    CHECK(thread_create(&sleeper, rs_sleeper, NULL) == 0);
+    /* Until it is asleep in the kernel: the first move that finds it. */
+    while (!__atomic_load_n(&rs_sleeping, __ATOMIC_ACQUIRE))
+        yield();
+    uint64_t give_up = uptime_ms() + 10000;
+    long first = 0;
+    while ((first = rs_requeue(0, 1)) == 0 && uptime_ms() < give_up)
+        sleep_ms(1);
+    CHECK(first == 1);
+
+    thread_t movers[RS_MOVERS];
+    int made = 0;
+    for (; made < RS_MOVERS; made++)
+        if (thread_create(&movers[made], rs_mover, (void *)(intptr_t)made) != 0)
+            break;
+    CHECK(made == RS_MOVERS);
+    long woken = 0;
+    uint64_t end = uptime_ms() + ms;
+    if (wake_while_moving) {
+        sleep_ms(ms / 2);
+        /* Wake while it hops: keep trying until a wake finds it (a wake
+         * may look in a bucket just as the sleeper leaves it). */
+        while (woken == 0 && uptime_ms() < end + 10000)
+            woken += rs_wake_all();
+    }
+    while (uptime_ms() < end)
+        sleep_ms(5);
+    __atomic_store_n(&rs_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < made; i++) {
+        int code = -1;
+        CHECK(thread_join(movers[i], &code) == 0 && code == 0);
+    }
+    if (!wake_while_moving)
+        woken += rs_wake_all();
+    int code = -1;
+    CHECK(thread_join(sleeper, &code) == 0 && code == 0);
+    CHECK(rs_sleeper_result == 0);          /* woken, not timed out */
+    CHECK(woken == 1);                      /* exactly once */
+    CHECK(rs_wake_all() == 0);              /* nobody left behind */
+    uint64_t moved = 0;
+    for (int i = 0; i < RS_MOVERS; i++)
+        moved += rs_moved[i];
+    printf("threadtest requeuestorm: phase %d: %lu moves, woken %ld time(s)\n",
+           wake_while_moving ? 2 : 1, (unsigned long)moved, woken);
+    CHECK(moved > 0);
+}
+
+static int mode_requeuestorm(uint64_t ms)
+{
+    rs_phase(ms, false);
+    rs_phase(ms, true);
+    printf("threadtest requeuestorm: %d failure(s)\n", failures);
+    return failures != 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "all";
@@ -1123,6 +1262,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "futexmany") == 0)
         return mode_futexmany();
+    if (strcmp(mode, "requeuestorm") == 0)
+        return mode_requeuestorm((uint64_t)parse_or(argc > 2 ? argv[2] : NULL, 1000));
     if (strcmp(mode, "many") == 0)
         return many_threads((int)parse_or(argc > 2 ? argv[2] : NULL, 100), 32) ? 0 : 1;
 

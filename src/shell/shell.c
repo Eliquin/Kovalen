@@ -58,6 +58,7 @@
 #include "proc/accounts.h"
 #include "session/session.h"
 #include "mm/mem_stats.h"
+#include "sync/sync_stats.h"
 #include "proc/terminal.h"
 
 
@@ -148,15 +149,20 @@ static void cmd_ps(const char *args)
 
 /* `cpus`: each processor - what it runs now, how busy it has been, and
  * how much it hears from its timer and from the other processors.
- * `cpus tlb`: where the TLB shootdowns come from (PLAN.md K254). */
+ * `cpus tlb`: where the TLB shootdowns come from (PLAN.md K254).
+ * `cpus locks`: how often the locks were contended (sync/sync_stats.h). */
 static void cmd_cpus(const char *args)
 {
     if (strcmp(args, "tlb") == 0) {
         tlb_stats_print();
         return;
     }
+    if (strcmp(args, "locks") == 0) {
+        sync_stats_print(kprintf, NULL);
+        return;
+    }
     if (*args != '\0') {
-        kprintf("Usage: cpus [tlb]\n");
+        kprintf("Usage: cpus [tlb | locks]\n");
         return;
     }
     struct cpu_sched_info *list = kmalloc(MAX_CPUS * sizeof *list);
@@ -569,7 +575,7 @@ static const struct command commands[] = {
       "the time zone the clock is in", "; 'timezone set +01:00 Berlin' chooses one" },
     { "cpus",     cmd_cpus,     CAT_SYSTEM,   0,
       "list the processors: what each runs, how busy it is",
-      "; 'cpus tlb': where TLB shootdowns come from" },
+      "; 'cpus tlb': where TLB shootdowns come from; 'cpus locks': lock contention" },
     { "mem",      cmd_mem,      CAT_SYSTEM,   0,
       "memory use ('mem map': the memory map, 'mem check': check the allocators)", NULL },
     { "service",  cmd_service,  CAT_SYSTEM,   SERVICES,
