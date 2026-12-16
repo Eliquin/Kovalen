@@ -14,12 +14,13 @@
 #include "arch/x86_64/idt.h"
 #include "lib/crash_report.h"
 
-/* Becomes true the first time panic starts. */
-static volatile bool panicking;
+/* Becomes true the first time panic starts. Atomic on both sides (G8c:
+ * it was exchanged atomically but read as a plain volatile). */
+static bool panicking;
 
 bool panic_in_progress(void)
 {
-    return panicking;
+    return __atomic_load_n(&panicking, __ATOMIC_ACQUIRE);
 }
 
 bool panic_begin(void)

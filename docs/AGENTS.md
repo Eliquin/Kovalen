@@ -207,12 +207,26 @@ tool-mediated action" comes with tools.
 (`securityk`) like the security log - one line per record:
 
 ```
-2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt"
+2026-12-15 10:41:07 v1 seq=12 agent=helper id=33 uid=1000 pid=57 kind=file right=read result=-13 approval=none grant=0 detail="refused: outside its folder grants" target="ext4:/home/alice/secret.txt" chain=5c1e...a07b
 ```
 
 Append-only (the store's guard lets only the service change it), synced
 after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
 old copies (section 4).
+
+**Tamper-evident (G8c).** Each line ends with `chain=` and its link in a
+running SHA-256 chain: the hash of the line before's link and this
+line's text (`src/lib/log_chain.h`). The chain goes on across rotation
+and survives a power cut (the next write attests a half-written line).
+`security verify` (root) checks every log of the store - security.log,
+reports.log, every agent's - from its oldest copy and names the first
+broken link: a record edited, removed or put in, or a whole old copy
+taken away. `security verify --report` says the same as versioned lines
+(`verify v1 log=... result=intact|broken|restarted ...`; a chain that
+starts again mid-log is "restarted": not proven). What it does not catch:
+someone who can write the disk and recomputes every link after the
+change, or who cuts records off the end - the chain has no secret key
+(PLAN.md debt).
 
 **The quota per principal.** An agent banging on a locked door fills
 only its own ring and its own file: it can't push another agent's
@@ -266,6 +280,8 @@ agents revoke helper 2              takes grant #2 back - at once
 agents records helper               what it did and was refused
 agents remove helper                stops it and forgets it (its log file stays)
 agents report                       the same as lines a program can read
+security verify                     root: are the agents' logs (and the
+                                    security log) unbroken chains?
 ```
 
 `agents report` prints versioned `key=value` lines (`agents v1`, `agent
@@ -335,6 +351,11 @@ entry has the numbers.
   waits for the toolkit's dialogs; records already carry the field.
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
+- **The records' chain has no anchor off the disk** (G8c): someone who
+  can write the store's disk and recomputes every link after a change,
+  or cuts records off the end, is not caught by `security verify`; nor
+  are a few unchained lines added at the very end, which the next write
+  attests as an interrupted write's (verify names each such place).
 - **Revocation and mappings**: a file an agent mapped into memory stays
   mapped after its grant is taken back.
 - **Root's block of an agent**: stops its next connection, not one

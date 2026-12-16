@@ -178,40 +178,91 @@ size_t klog_render(enum klog_level level, const char *text, unsigned width,
 #define HISTORY_TEXT_MAX  160
 #define RUNTIME_MIN_SLOTS 64            /* always room for later messages */
 
+_Static_assert(HISTORY_TEXT_MAX == KLOG_TEXT_MAX, "a kept text is what klog_entries gives");
+
 struct history_entry {
+    uint64_t sequence;                  /* 1, 2, ... (klog.h, RECORDS)    */
     uint64_t time_ms;                   /* since the timer started        */
     uint8_t  level;
+    uint8_t  flags;                     /* KLOG_ENTRY_*                    */
+    char     source[KLOG_SOURCE_MAX];   /* its own, or its message's      */
     char     text[HISTORY_TEXT_MAX];
 };
 
+/*
+ * The counters below are changed under history_lock. klog_print_recent
+ * (a crash report) reads them WITHOUT it - the crash may have come while
+ * it was held - so they are stored and loaded atomically (relaxed: a
+ * report needs whole values, not an order), never as torn halves.
+ */
 static struct history_entry history[HISTORY_SLOTS];
 static size_t history_boot_count;      /* entries [0, this) are the boot's   */
 static size_t history_runtime_next;    /* next slot for a later message      */
 static size_t history_runtime_count;   /* later messages stored (<= slots)  */
 static bool   history_booting = true;
 static uint64_t history_lost;          /* boot messages that didn't fit     */
+static uint64_t history_sequence;      /* the last sequence given           */
+static char   last_source[KLOG_SOURCE_MAX]; /* of the last non-detail message */
 static struct klog_counts counts;
 static struct spinlock history_lock = SPINLOCK_INIT("klog");
 
+/* A character a source name may hold: what subsystems and programs are
+ * called ("Wi-Fi", "PS/2 mouse", "files[12] uid 1000"). */
+static bool source_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == ' ' || c == '-' || c == '_' || c == '.' || c == '/' || c == '[' || c == ']';
+}
+
+size_t klog_source_length(const char *text)
+{
+    char first = text[0];
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+          (first >= '0' && first <= '9')))
+        return 0;
+    for (size_t i = 1; i < KLOG_SOURCE_MAX; i++) {
+        if (text[i] == ':')
+            return text[i + 1] == ' ' && text[i - 1] != ' ' ? i : 0;
+        if (!source_char(text[i]))
+            return 0;
+    }
+    return 0;                           /* too long to be a name */
+}
+
 static void remember(enum klog_level level, const char *text)
 {
+    size_t source = klog_source_length(text);
     uint64_t flags = spin_lock_irqsave(&history_lock);
     struct history_entry *e = NULL;
+    uint64_t sequence = ++history_sequence;
     if (history_booting) {
-        if (history_boot_count < HISTORY_SLOTS - RUNTIME_MIN_SLOTS)
-            e = &history[history_boot_count++];
-        else
+        if (history_boot_count < HISTORY_SLOTS - RUNTIME_MIN_SLOTS) {
+            e = &history[history_boot_count];
+            __atomic_store_n(&history_boot_count, history_boot_count + 1, __ATOMIC_RELAXED);
+        } else {
             history_lost++;
+        }
     } else {
         size_t slots = HISTORY_SLOTS - history_boot_count;
         e = &history[history_boot_count + history_runtime_next];
-        history_runtime_next = (history_runtime_next + 1) % slots;
+        __atomic_store_n(&history_runtime_next, (history_runtime_next + 1) % slots,
+                         __ATOMIC_RELAXED);
         if (history_runtime_count < slots)
-            history_runtime_count++;
+            __atomic_store_n(&history_runtime_count, history_runtime_count + 1,
+                             __ATOMIC_RELAXED);
+    }
+    /* A detail without a source of its own belongs to the message before. */
+    if (level != KLOG_DETAIL || source > 0) {
+        memcpy(last_source, text, source);
+        last_source[source] = '\0';
     }
     if (e != NULL) {
+        e->sequence = sequence;
         e->time_ms = timer_uptime_ms();
         e->level = (uint8_t)level;
+        e->flags = (uint8_t)((history_booting ? KLOG_ENTRY_BOOT : 0) |
+                             (strlen(text) >= sizeof e->text ? KLOG_ENTRY_CUT : 0));
+        memcpy(e->source, last_source, sizeof e->source);
         strlcpy(e->text, text, sizeof e->text);
     }
     switch (level) {
@@ -248,30 +299,39 @@ void klog_boot_finished(void)
  * they missed when it ran over them. Static: works before the heap.
  */
 static char stream[KLOG_STREAM_SIZE];
-static uint64_t stream_written;         /* bytes ever written              */
+/* Bytes ever written. Changed only under stream_lock, but read without
+ * it too (klog_stream_position, which a reader polls to see whether
+ * there is anything new): so every access is atomic - stored with
+ * release after the bytes it counts are in the ring, loaded with acquire
+ * (G8c; it was a plain variable read atomically on one side only). A
+ * position seen without the lock says only "this much existed then";
+ * the bytes themselves are copied under the lock. */
+static uint64_t stream_written;
 static struct spinlock stream_lock = SPINLOCK_INIT("klog stream");
 
 static void stream_put(const char *text, size_t n)
 {
     uint64_t flags = spin_lock_irqsave(&stream_lock);
+    uint64_t written = __atomic_load_n(&stream_written, __ATOMIC_RELAXED);
     for (size_t i = 0; i < n; i++)
-        stream[(stream_written + i) % KLOG_STREAM_SIZE] = text[i];
-    stream_written += n;
+        stream[(written + i) % KLOG_STREAM_SIZE] = text[i];
+    __atomic_store_n(&stream_written, written + n, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&stream_lock, flags);
 }
 
 size_t klog_stream_read(uint64_t *position, char *out, size_t size, uint64_t *lost)
 {
     uint64_t flags = spin_lock_irqsave(&stream_lock);
-    uint64_t oldest = stream_written > KLOG_STREAM_SIZE ? stream_written - KLOG_STREAM_SIZE : 0;
+    uint64_t written = __atomic_load_n(&stream_written, __ATOMIC_RELAXED);
+    uint64_t oldest = written > KLOG_STREAM_SIZE ? written - KLOG_STREAM_SIZE : 0;
     if (*position < oldest) {
         if (lost != NULL)
             *lost += oldest - *position;
         *position = oldest;
     }
-    if (*position > stream_written)
-        *position = stream_written;
-    size_t n = (size_t)(stream_written - *position);
+    if (*position > written)
+        *position = written;
+    size_t n = (size_t)(written - *position);
     if (n > size)
         n = size;
     for (size_t i = 0; i < n; i++)
@@ -422,9 +482,10 @@ void klog_print_recent(unsigned count)
      * written at the moment of the crash may show half-updated text -
      * still the best evidence there is.
      */
-    size_t boot = history_boot_count, runtime = history_runtime_count;
-    size_t next = history_runtime_next;
-    if (boot > HISTORY_SLOTS || runtime > HISTORY_SLOTS - boot)
+    size_t boot = __atomic_load_n(&history_boot_count, __ATOMIC_RELAXED);
+    size_t runtime = __atomic_load_n(&history_runtime_count, __ATOMIC_RELAXED);
+    size_t next = __atomic_load_n(&history_runtime_next, __ATOMIC_RELAXED);
+    if (boot > HISTORY_SLOTS || runtime > HISTORY_SLOTS - boot || next >= HISTORY_SLOTS - boot)
         return;                         /* the counters themselves are damaged */
     size_t slots = HISTORY_SLOTS - boot;
     size_t total = boot + runtime;
@@ -471,4 +532,60 @@ size_t klog_history_text(char *out, size_t size)
             used = size - 1;
     }
     return used;
+}
+
+/* ------------------------------------------------- the log as records -- */
+
+size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
+                    struct klog_entries_info *info)
+{
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    size_t boot = history_boot_count, runtime = history_runtime_count;
+    size_t next = history_runtime_next;
+    size_t slots = HISTORY_SLOTS - boot, total = boot + runtime;
+    info->next = history_sequence + 1;
+    info->boot_lost = history_lost;
+    /* The oldest kept: the boot's first, else the ring's oldest. */
+    size_t oldest = boot > 0 || runtime < slots ? 0 : boot + next % slots;
+    info->first_kept = total > 0 ? history[oldest].sequence : 0;
+    spin_unlock_irqrestore(&history_lock, flags);
+
+    /* In order: the boot's entries (kept for good), then the ring of the
+     * later ones from its oldest. Each entry is looked at under the lock
+     * on its own (printing and copying out must not hold up klog): a
+     * message logged meanwhile may replace the ring's oldest, which then
+     * shows a larger sequence than its place - the order check skips it
+     * rather than give it twice. */
+    size_t n = 0;
+    uint64_t last = 0;
+    for (size_t i = 0; i < total && n < max; i++) {
+        size_t index = i < boot || runtime < slots ? i : boot + (next + (i - boot)) % slots;
+        struct history_entry e;
+        flags = spin_lock_irqsave(&history_lock);
+        uint64_t sequence = history[index].sequence;
+        bool wanted = sequence >= from && sequence > last;
+        if (wanted)
+            e = history[index];
+        spin_unlock_irqrestore(&history_lock, flags);
+        if (!wanted)
+            continue;
+        last = sequence;
+        struct klog_entry *o = &out[n++];
+        memset(o, 0, sizeof *o);
+        o->sequence = e.sequence;
+        o->time_ms = e.time_ms;
+        o->level = e.level;
+        o->flags = e.flags;
+        memcpy(o->source, e.source, sizeof o->source);
+        o->source[sizeof o->source - 1] = '\0';
+        /* The text without "source: " - when the source is the entry's
+         * own (a detail inheriting its message's has none in its text). */
+        size_t skip = klog_source_length(e.text);
+        if (skip > 0 && strncmp(e.text, e.source, skip) == 0 && e.source[skip] == '\0')
+            skip += 2;
+        else
+            skip = 0;
+        strlcpy(o->text, e.text + skip, sizeof o->text);
+    }
+    return n;
 }

@@ -143,7 +143,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
-                    build/user/lib/version_text.o \
+                    build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
@@ -835,20 +835,51 @@ include tools/fuzz/boot/fuzz.mk
 # against byte loops, for both of string.c's paths: with SSE2 (as user
 # programs get it) and without (as the kernel does). Every symbol of the
 # library copy gets an lo_ prefix, so it can't clash with the host's libc.
-HOST_STRING_VARIANTS := sse2 nosse
+#
+# G8c: the -asan variants build the same two paths with AddressSanitizer
+# and UndefinedBehaviorSanitizer. objcopy can't rename their symbols (the
+# sanitizer's own would get the prefix too), so there string.c's functions
+# are renamed by -D instead; the test then runs random cases on blocks
+# allocated to exactly the bytes a call may touch.
+HOST_STRING_VARIANTS := sse2 nosse sse2-asan nosse-asan
+HOST_STRING_RENAMES := $(foreach f,memcpy memmove memset memcmp memchr strlen strnlen strcmp \
+                         strncmp strlcpy strchr strstr strrchr,-D$(f)=lo_$(f))
+HOST_SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all
 build/host/string-%.o: src/lib/string.c src/lib/string.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@gcc -std=gnu11 -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
 	    -fno-stack-protector -fno-PIC -Isrc \
-	    $(if $(filter nosse,$*),-mno-sse -mno-sse2,-msse2) -c $< -o $@.tmp
-	@objcopy --prefix-symbols=lo_ $@.tmp $@ && rm -f $@.tmp
+	    $(if $(filter nosse%,$*),-mno-sse -mno-sse2,-msse2) \
+	    $(if $(filter %-asan,$*),$(HOST_STRING_RENAMES) $(HOST_SANITIZE) -c $< -o $@,-c $< -o $@.tmp)
+	@$(if $(filter %-asan,$*),true,objcopy --prefix-symbols=lo_ $@.tmp $@ && rm -f $@.tmp)
 build/host/string_test-%: tests/host/string_test.c build/host/string-%.o
-	@gcc -std=gnu11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
+	@gcc -std=gnu11 -O2 -Wall -Wextra -Werror -no-pie \
+	    $(if $(filter %-asan,$*),$(HOST_SANITIZE)) $^ -o $@
 
 .PHONY: host-tests
 host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 	@for v in $(HOST_STRING_VARIANTS); do \
 	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
+
+# src/lib's pure code with the sanitizers (G8c): unicode, format, time,
+# dns, the log chain and the error explanations (tests/host/lib_test.c).
+# The error codes' list is made from abi/errno.h itself, so a code added
+# there without a name and an explanation fails here.
+LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
+                    src/lib/log_chain.c src/lib/sha256.c
+build/host/errno_codes.h: src/abi/errno.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
+build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_codes.h \
+                     $(wildcard src/lib/*.h) src/abi/errno.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
+.PHONY: lib-host-test
+lib-host-test: build/host/lib_test
+	@printf '==> host check: '; build/host/lib_test
+host-tests: lib-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py

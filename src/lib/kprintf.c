@@ -61,20 +61,39 @@ static void emit_to_console(char c, void *context)
 
 #define PARKED_SIZE 2048
 static char parked[PARKED_SIZE];
-static volatile size_t parked_length;
-static volatile uint64_t parked_lost;   /* characters that didn't fit */
-/* The parking area and the pending pointer position are written by
+/*
+ * The parking area and the pending pointer position are written by
  * interrupt handlers (on the boot CPU) and read by whoever holds the
  * console (on any CPU): this small lock, always taken with interrupts
- * off, keeps them consistent. Never held while drawing. */
+ * off, keeps them consistent. Never held while drawing.
+ *
+ * ATOMICS (G8c). parked_length and the pending_* flags below are changed
+ * only under parked_lock, but console_catch_up and console_scroll_pending
+ * look at them WITHOUT it, to decide quickly whether there is anything to
+ * do. Those reads and the writes are atomic (__atomic, relaxed: the lock
+ * orders the data itself; the unlocked look only has to see a whole,
+ * current value) - before, they were `volatile`, which C does not define
+ * for data shared between processors. parked_lost is only ever touched
+ * under the lock: a plain variable.
+ */
+static size_t parked_length;
+static uint64_t parked_lost;            /* characters that didn't fit */
 static struct spinlock parked_lock = SPINLOCK_INIT("console parking");
+
+static inline size_t parked_length_now(void)
+{
+    return __atomic_load_n(&parked_length, __ATOMIC_RELAXED);
+}
 
 static void park_char_locked(char c)
 {
-    if (parked_length < PARKED_SIZE)
-        parked[parked_length++] = c;
-    else
+    size_t length = __atomic_load_n(&parked_length, __ATOMIC_RELAXED);
+    if (length < PARKED_SIZE) {
+        parked[length] = c;
+        __atomic_store_n(&parked_length, length + 1, __ATOMIC_RELAXED);
+    } else {
         parked_lost++;
+    }
 }
 
 /* Interrupt context (interrupts off). */
@@ -95,12 +114,14 @@ static void print_parked_locked(void)
         uint64_t lost;
         /* Take a piece (a handler may be adding, here or on another CPU). */
         uint64_t flags = spin_lock_irqsave(&parked_lock);
-        count = parked_length < sizeof chunk ? parked_length : sizeof chunk;
+        size_t length = __atomic_load_n(&parked_length, __ATOMIC_RELAXED);
+        count = length < sizeof chunk ? length : sizeof chunk;
         memcpy(chunk, parked, count);
-        memmove(parked, parked + count, parked_length - count);
-        parked_length -= count;
-        lost = parked_length == 0 ? parked_lost : 0;
-        if (parked_length == 0)
+        memmove(parked, parked + count, length - count);
+        length -= count;
+        __atomic_store_n(&parked_length, length, __ATOMIC_RELAXED);
+        lost = length == 0 ? parked_lost : 0;
+        if (length == 0)
             parked_lost = 0;
         spin_unlock_irqrestore(&parked_lock, flags);
 
@@ -125,16 +146,34 @@ static void print_parked_locked(void)
  * draws it: the interrupt handler right away if the lock is free, else
  * the lock's holder when it lets go (console_unlock).
  */
-static volatile int64_t pending_x, pending_y;
-static volatile bool    pending_pointer;
+static int64_t pending_x, pending_y;  /* under parked_lock               */
+static bool    pending_pointer;        /* atomic (see ATOMICS above)      */
 /* Scrolling the console back (console_scroll): the same way. */
-static volatile int64_t pending_scroll;
-static volatile bool    pending_scroll_set;
+static int64_t pending_scroll;         /* under parked_lock               */
+static bool    pending_scroll_set;     /* atomic                          */
+
+/* Anything an interrupt handler left (looked at without the lock)? */
+static bool work_waiting(void)
+{
+    return __atomic_load_n(&pending_pointer, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&pending_scroll_set, __ATOMIC_RELAXED) || parked_length_now() > 0;
+}
 
 /* Do what interrupt handlers left for us, if the console is free. */
 void console_catch_up(void)
 {
-    while (pending_pointer || pending_scroll_set || parked_length > 0) {
+    /*
+     * A full fence first. A handler parks its text (under parked_lock),
+     * then tries the console lock and finds it held; the holder lets go
+     * of the console lock (a plain store on x86), then comes here and
+     * looks for parked work. Without the fence the holder's look may be
+     * done before its store is seen - each side then believes the other
+     * will print, and the text waits for the next print (store-buffer
+     * reordering: Intel SDM vol. 3, 9.2.3.4). The handler's side is
+     * already fenced: its try is a locked instruction.
+     */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    while (work_waiting()) {
         if (!spin_trylock(&console_lock))
             return;                     /* the holder will do it */
         screen_update_begin();
@@ -143,12 +182,12 @@ void console_catch_up(void)
         /* Read the position as a pair, with no change in between. */
         uint64_t flags = spin_lock_irqsave(&parked_lock);
         int64_t x = pending_x, y = pending_y;
-        bool move = pending_pointer;
-        pending_pointer = false;
+        bool move = __atomic_load_n(&pending_pointer, __ATOMIC_RELAXED);
+        __atomic_store_n(&pending_pointer, false, __ATOMIC_RELAXED);
         int64_t scroll = pending_scroll;
-        bool scroll_set = pending_scroll_set;
+        bool scroll_set = __atomic_load_n(&pending_scroll_set, __ATOMIC_RELAXED);
         pending_scroll = 0;
-        pending_scroll_set = false;
+        __atomic_store_n(&pending_scroll_set, false, __ATOMIC_RELAXED);
         spin_unlock_irqrestore(&parked_lock, flags);
         if (scroll_set) {
             screen_update_begin();
@@ -158,12 +197,13 @@ void console_catch_up(void)
         if (move)
             screen_pointer_set(x, y);
         spin_unlock(&console_lock);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* as at the top */
     }
 }
 
 bool console_scroll_pending(void)
 {
-    return pending_scroll_set;
+    return __atomic_load_n(&pending_scroll_set, __ATOMIC_RELAXED);
 }
 
 void console_pointer_moved(int64_t x, int64_t y)
@@ -171,7 +211,7 @@ void console_pointer_moved(int64_t x, int64_t y)
     uint64_t flags = spin_lock_irqsave(&parked_lock);
     pending_x = x;
     pending_y = y;
-    pending_pointer = true;
+    __atomic_store_n(&pending_pointer, true, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&parked_lock, flags);
     console_catch_up();
 }
@@ -184,7 +224,7 @@ void console_scroll(int64_t lines)
     if (__builtin_add_overflow(pending_scroll, lines, &total))
         total = lines > 0 ? INT64_MAX : INT64_MIN;
     pending_scroll = total;
-    pending_scroll_set = true;
+    __atomic_store_n(&pending_scroll_set, true, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&parked_lock, flags);
 }
 

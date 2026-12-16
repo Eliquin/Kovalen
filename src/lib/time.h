@@ -34,7 +34,9 @@ bool    time_is_valid(const struct date_time *dt);
 /* Date -> seconds since 1970 (negative before 1970). dt must be valid. */
 int64_t time_to_unix(const struct date_time *dt);
 
-/* Seconds since 1970 -> date (fills in weekday too). */
+/* Seconds since 1970 -> date (fills in weekday too). Clamped to the
+ * years 0000 to 9999: a time before or after gives the first or last
+ * second of that range (time.c says why). */
 void    time_from_unix(int64_t seconds, struct date_time *dt);
 
 /* "Thu 2026-12-03 14:05:09" (always 23 characters + '\0'). */

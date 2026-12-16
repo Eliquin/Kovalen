@@ -149,16 +149,18 @@ static void xor_units(const struct aes_xts *x, uint64_t first, size_t unit, size
         out[i] = in[i] ^ x->data.enc[0][i % 16] ^ (uint8_t)(first + i / unit);
 }
 
-void aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out)
+int aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out)
 {
     xor_units(x, first, unit_size, count, in, out);
+    return 0;
 }
 
-void aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
-                     const uint8_t *in, uint8_t *out)
+int aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
+                    const uint8_t *in, uint8_t *out)
 {
     xor_units(x, first, unit_size, count, in, out);
+    return 0;
 }
 
 bool aes_hardware(void)

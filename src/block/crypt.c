@@ -494,8 +494,11 @@ static int crypt_read(struct block_device *dev, uint64_t lba, size_t count, void
      * volume's cache block or staging buffer), decrypted in place: no
      * copy, and no encrypted block cached (K378). */
     int err = block_read_direct(v->under, CRYPT_DATA_OFFSET + lba, count, buffer);
+    /* -EINVAL only for sizes no caller of ours can ask (aes_xts.h): then
+     * nothing was decrypted, and the caller gets the error, not cipher
+     * text taken for data. */
     if (err == 0)
-        aes_xts_decrypt(&v->xts, lba, SECTOR_SIZE, count, buffer, buffer);
+        err = aes_xts_decrypt(&v->xts, lba, SECTOR_SIZE, count, buffer, buffer);
     io_leave(v);
     return err;
 }
@@ -513,7 +516,9 @@ static int crypt_write(struct block_device *dev, uint64_t lba, size_t count, con
     int err = 0;
     while (err == 0 && count > 0) {
         size_t n = count < BOUNCE_SECTORS ? count : BOUNCE_SECTORS;
-        aes_xts_encrypt(&v->xts, lba, SECTOR_SIZE, n, in, v->bounce);
+        err = aes_xts_encrypt(&v->xts, lba, SECTOR_SIZE, n, in, v->bounce);
+        if (err < 0)
+            break;                      /* nothing of this piece reached the disk */
         err = block_write_direct(v->under, CRYPT_DATA_OFFSET + lba, n, v->bounce);
         lba += n;
         in += n * SECTOR_SIZE;

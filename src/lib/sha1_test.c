@@ -169,7 +169,7 @@ static void key_wrap_known_answers(struct ktest_context *ktest_ctx)
     /* RFC 3394 section 4.1 (its one vector with a 128-bit KEK). */
     unhex("000102030405060708090a0b0c0d0e0f", kek);
     unhex("00112233445566778899aabbccddeeff", plain);
-    aes_key_wrap(kek, plain, 16, wrapped);
+    KCHECK(aes_key_wrap(kek, plain, 16, wrapped));
     hex(wrapped, 24, h);
     KCHECK_STR_EQ(h, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5");
     KCHECK(aes_key_unwrap(kek, wrapped, 24, back));
@@ -179,14 +179,14 @@ static void key_wrap_known_answers(struct ktest_context *ktest_ctx)
      * of a WPA2 GTK plus padding) under the 128-bit KEK of 4.1; answers
      * computed with an independent implementation. */
     unhex("00112233445566778899aabbccddeeff0001020304050607", plain);
-    aes_key_wrap(kek, plain, 24, wrapped);
+    KCHECK(aes_key_wrap(kek, plain, 24, wrapped));
     hex(wrapped, 32, h);
     KCHECK_STR_EQ(h, "889671106535a9f86d9f9a262f674569efa38d7535aac77527cab92855bddd6e");
     KCHECK(aes_key_unwrap(kek, wrapped, 32, back));
     KCHECK(memcmp(back, plain, 24) == 0);
 
     unhex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f", plain);
-    aes_key_wrap(kek, plain, 32, wrapped);
+    KCHECK(aes_key_wrap(kek, plain, 32, wrapped));
     hex(wrapped, 40, h);
     KCHECK_STR_EQ(h, "11826840774d993ff9c2fa02cca3cea0e93b1e1cf96361f9"
                      "3ea6dc2f345194e7b30f964c79f9e61d");
@@ -202,6 +202,29 @@ static void key_wrap_known_answers(struct ktest_context *ktest_ctx)
     kek[0] ^= 0x80;
     KCHECK(!aes_key_unwrap(kek, wrapped, 40, back));
     KCHECK(!aes_key_unwrap(kek, wrapped, 20, back));
+}
+
+/* G8c: sizes the key wrap can't do are refused, nothing written: before,
+ * a size not a multiple of 8 lost its last bytes without a word. */
+KTEST(aes_key_wrap_refuses_bad_sizes)
+{
+    uint8_t kek[16] = { 7 }, plain[48] = { 1 }, wrapped[64], out[64];
+    memset(wrapped, 0xEE, sizeof wrapped);
+    KCHECK(!aes_key_wrap(kek, plain, 0, wrapped));
+    KCHECK(!aes_key_wrap(kek, plain, 8, wrapped));      /* under 16 */
+    KCHECK(!aes_key_wrap(kek, plain, 20, wrapped));     /* not a multiple of 8 */
+    KCHECK(!aes_key_wrap(kek, plain, AES_KEY_WRAP_MAX + 8, wrapped));
+    for (size_t i = 0; i < sizeof wrapped; i++)
+        KCHECK_EQ(wrapped[i], 0xEE);
+    KCHECK(aes_key_wrap(kek, plain, 40, wrapped));
+    memset(out, 0xEE, sizeof out);
+    KCHECK(!aes_key_unwrap(kek, wrapped, 47, out));
+    KCHECK(!aes_key_unwrap(kek, wrapped, 16, out));
+    KCHECK(!aes_key_unwrap(kek, wrapped, AES_KEY_WRAP_MAX + 16, out));
+    for (size_t i = 0; i < sizeof out; i++)
+        KCHECK_EQ(out[i], 0xEE);
+    KCHECK(aes_key_unwrap(kek, wrapped, 48, out));
+    KCHECK(memcmp(out, plain, 40) == 0);
 }
 
 /* Each in software (the bitsliced S-box), then with AES-NI if the

@@ -149,3 +149,37 @@ KTEST(memory_statistics_track_peaks_and_classes)
                                 map.acpi_tables + map.acpi_nvs + map.bad);
     KCHECK(m.heap_peak >= m.heap_live);
 }
+
+/* G8c: the kernel's symbols are sorted at boot, and the binary search
+ * gives exactly what the walk over the whole table gives - same name,
+ * same start - for addresses all over the kernel's code (every 61st
+ * byte: inside functions, at their starts, between them), and for
+ * addresses outside it (none). */
+extern const char __kernel_text_start[], __kernel_text_end[];
+
+KTEST(kernel_symbols_sorted_lookup_matches_the_walk)
+{
+    KCHECK(kernel_symbols_sorted());
+    uint64_t start = (uint64_t)__kernel_text_start, end = (uint64_t)__kernel_text_end;
+    unsigned checked = 0, differ = 0, found = 0;
+    for (uint64_t address = start; address < end; address += 61) {
+        struct elf_symbol fast, slow;
+        bool a = kernel_symbol_lookup(address, &fast);
+        bool b = kernel_symbol_lookup_linear(address, &slow);
+        checked++;
+        found += a ? 1 : 0;
+        if (a != b || (a && (fast.start != slow.start || fast.name != slow.name ||
+                             fast.name_length != slow.name_length || fast.offset != slow.offset)))
+            differ++;
+        /* The walk costs ~150 us a time under QEMU: a sample of the
+         * kernel is enough, spread over all of it. */
+        if (checked > 4000)
+            address += 61 * 7;
+    }
+    KCHECK_EQ(differ, 0);
+    KCHECK(found > checked / 2);
+    struct elf_symbol s;
+    KCHECK(!kernel_symbol_lookup(0, &s));
+    KCHECK(!kernel_symbol_lookup(start - 1, &s) || s.start < start);
+    KCHECK(!kernel_symbol_lookup(UINT64_MAX, &s));
+}

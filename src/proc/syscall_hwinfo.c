@@ -53,6 +53,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_DEVICE_POWER: return sizeof(struct hwinfo_device_power);
     case HWINFO_WAKEUPS:    return sizeof(struct hwinfo_wakeups);
     case HWINFO_APP_ENERGY: return sizeof(struct hwinfo_app_energy);
+    case HWINFO_LOG_ENTRIES: return sizeof(struct hwinfo_log_entries);
     }
     return 0;
 }
@@ -93,6 +94,44 @@ static int64_t hwinfo_log(void *out, size_t size)
     int rc = copy_to_user(out, text, n + 1);
     kfree(text);
     return rc < 0 ? rc : (int64_t)(n + 1);
+}
+
+/* HWINFO_LOG_ENTRIES: the kernel log as records (abi/hwinfo.h), root
+ * only, from sequence `from` on. */
+_Static_assert(KLOG_OK == HWINFO_LOG_OK && KLOG_INFO == HWINFO_LOG_INFO &&
+               KLOG_WARN == HWINFO_LOG_WARN && KLOG_FAIL == HWINFO_LOG_FAIL &&
+               KLOG_DETAIL == HWINFO_LOG_DETAIL, "the levels are the ABI's");
+_Static_assert(KLOG_ENTRY_CUT == HWINFO_LOG_ENTRY_CUT && KLOG_ENTRY_BOOT == HWINFO_LOG_ENTRY_BOOT,
+               "the flags are the ABI's");
+_Static_assert(KLOG_SOURCE_MAX == HWINFO_LOG_SOURCE && KLOG_TEXT_MAX == HWINFO_LOG_TEXT,
+               "the sizes are the ABI's");
+
+static int hwinfo_log_entries(struct hwinfo_log_entries *answer, uint64_t from, bool root)
+{
+    if (!root)
+        return -EPERM;
+    /* klog's own records first (its layout is its own), then field by
+     * field into the ABI's. */
+    struct klog_entry *got = kmalloc(HWINFO_LOG_ENTRIES_MAX * sizeof *got);
+    if (got == NULL)
+        return -ENOMEM;
+    struct klog_entries_info info;
+    size_t count = klog_entries(from, got, HWINFO_LOG_ENTRIES_MAX, &info);
+    for (size_t i = 0; i < count; i++) {
+        struct hwinfo_log_entry *o = &answer->entries[i];
+        o->sequence = got[i].sequence;
+        o->time_ms = got[i].time_ms;
+        o->level = got[i].level;
+        o->flags = got[i].flags;
+        memcpy(o->source, got[i].source, sizeof o->source);
+        memcpy(o->text, got[i].text, sizeof o->text);
+    }
+    kfree(got);
+    answer->first_kept = info.first_kept;
+    answer->next = info.next;
+    answer->boot_lost = info.boot_lost;
+    answer->count = (uint32_t)count;
+    return 0;
 }
 
 /*
@@ -198,6 +237,7 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     case HWINFO_DEVICE_POWER: power_devices_read(answer); break;
     case HWINFO_WAKEUPS:      power_wakeups_read(answer, cred_current().uid, root); break;
     case HWINFO_APP_ENERGY:   power_app_energy_read(answer, cred_current().uid, root); break;
+    case HWINFO_LOG_ENTRIES:  rc = hwinfo_log_entries(answer, index, root); break;
     }
     if (rc < 0)
         return rc;
@@ -212,7 +252,7 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
 {
     if (op >= HWINFO_OP_COUNT || a5 != 0)
         return -EINVAL;
-    if (index != 0 && op != HWINFO_NVME)
+    if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES)
         return -EINVAL;
     if (op == HWINFO_NVME && index > 0xFFFFFFFFull)
         return -EINVAL;

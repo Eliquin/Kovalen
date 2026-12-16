@@ -357,6 +357,34 @@ def agentgrant_seeds():
             "block": b"block out any agent helper"}
 
 
+def logchain_seeds():
+    # G8c (lib/log_chain.h): logs sealed as the writers seal them - a
+    # chain from its start, one after a power cut with its marker, lines
+    # from before the chain - so the fuzzer starts from real structure.
+    import hashlib
+    def link(prev, body):
+        return hashlib.sha256(b"kovalen-log-chain-v1\n" + (prev or bytes(32)) + body).digest()
+    def seal(lines, prev=None):
+        out = b""
+        for body in lines:
+            h = link(prev, body)
+            out += body + b" chain=" + h.hex().encode() + b"\n"
+            prev = h
+        return out, prev
+    lines = [b"2026-12-16 10:%02d:00 exec-refused uid=1000 pid=%d alice: /tmp/x" % (i, i)
+             for i in range(8)]
+    plain, head = seal(lines)
+    cut = b"2026-12-16 10:09:00 login uid=0 pi"
+    marker = (b"log-chain: %d byte(s) after the line before were left by an interrupted "
+              b"write (sha256 " % len(cut)) + hashlib.sha256(cut).hexdigest().encode() + b")"
+    after, _ = seal([marker, b"2026-12-16 10:10:00 login uid=0 pid=1 root"], head)
+    return {"chain": b"\x00" + plain,
+            "rotated": b"\x02" + plain + seal(lines, head)[0],
+            "cut": b"\x00" + plain + cut,
+            "attested": b"\x00" + plain + cut + b"\n" + after,
+            "older": b"\x01" + b"2026-12-01 before the chain\n" + plain}
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
@@ -364,7 +392,7 @@ def main():
                "fwconf": fwconf_seeds(), "accounts": accounts_seeds(),
                "searchidx": searchidx_seeds(), "fonts": font_seeds(),
                "applist": applist_seeds(), "appconf": appconf_seeds(), "musl": musl_seeds(),
-               "agentgrant": agentgrant_seeds()}
+               "agentgrant": agentgrant_seeds(), "logchain": logchain_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

@@ -45,6 +45,7 @@
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
 #include "lib/aes.h"
+#include "lib/panic.h"
 #include "lib/sha1.h"
 #include "lib/sha256.h"
 #include "lib/kprintf.h"
@@ -342,7 +343,8 @@ static void send_msg3(void)
     data[n++] = 0xDD;
     while (n % 8 != 0)
         data[n++] = 0;
-    aes_key_wrap(sim.ptk.kek, data, n, wrapped);
+    if (!aes_key_wrap(sim.ptk.kek, data, n, wrapped))
+        panic("simap: key data of %lu bytes can't be wrapped", (uint64_t)n);
     uint8_t m3[200];
     size_t len = ap_eapol(m3, 0x13CA, ++sim.replay, sim.anonce, wrapped, n + 8);
     ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, m3, len, false);
@@ -414,7 +416,8 @@ static void ap_regroup_same(void)
     data[6] = (uint8_t)sim.gtk_id;
     memcpy(data + 8, sim.gtk, 16);
     data[24] = 0xDD;
-    aes_key_wrap(sim.ptk.kek, data, 32, wrapped);
+    if (!aes_key_wrap(sim.ptk.kek, data, 32, wrapped))
+        panic("simap: the key wrap refused 32 bytes");
     uint8_t e[160];
     size_t n = ap_eapol(e, 0x1382, ++sim.replay, NULL, wrapped, 40);
     ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, e, n, false);
@@ -429,7 +432,8 @@ static void ap_rekey(void)
     data[6] = (uint8_t)sim.gtk_id;
     memcpy(data + 8, sim.gtk, 16);
     data[24] = 0xDD;                    /* padding to a multiple of 8 */
-    aes_key_wrap(sim.ptk.kek, data, 32, wrapped);
+    if (!aes_key_wrap(sim.ptk.kek, data, 32, wrapped))
+        panic("simap: the key wrap refused 32 bytes");
     uint8_t e[160];
     size_t n = ap_eapol(e, 0x1382, ++sim.replay, NULL, wrapped, 40);
     sim.group_pn = 0;
@@ -1124,7 +1128,8 @@ KTEST_WITH_NETK(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     data2[6] = (uint8_t)sim.gtk_id;
     memcpy(data2 + 8, sim.gtk, 16);
     data2[24] = 0xDD;
-    aes_key_wrap(sim.ptk.kek, data2, 32, wrapped2);
+    if (!aes_key_wrap(sim.ptk.kek, data2, 32, wrapped2))
+        panic("simap: the key wrap refused 32 bytes");
     size_t n2 = ap_eapol(e2, 0x1382, ++sim.replay, NULL, wrapped2, 40);
     ap_data(broadcast, ap_bssid[0], ETHERTYPE_EAPOL, e2, n2, false);
     spin_unlock_irqrestore(&sim.lock, flags);

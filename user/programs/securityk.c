@@ -20,7 +20,9 @@
  *   APPEND   add lines to one of the store's logs (security.log,
  *            reports.log, an agent's agent-UID-NAME.log); at
  *            SECURITY_LOG_ROTATE bytes the log is rotated first, keeping
- *            SECURITY_LOG_KEEP old copies (.old, .old.2, ...).
+ *            SECURITY_LOG_KEEP old copies (.old, .old.2, ...). Each line
+ *            gets its link in the log's SHA-256 chain (G8c, lib/
+ *            log_chain.h), from where the file (or its old copy) ends.
  * Every request is answered (SECURITY_SERVICE_DONE) with 0 or the error.
  *
  * Started by hand (`run securityk`) it is not the protected service: the
@@ -39,6 +41,7 @@
  */
 #include "kovalen.h"
 #include "security.h"
+#include "lib/log_chain.h"
 
 static struct security_request request;
 
@@ -123,31 +126,124 @@ static bool old_copy(const char *path, unsigned n, char *out)
 /* PATH grown past SECURITY_LOG_ROTATE: each old copy one older (the
  * oldest goes), PATH the newest old copy. Each step one rename, so a
  * power cut in between loses no line (at worst a copy's name is free).
- * Errors are not fatal: the append goes on, into PATH as it is. */
-static void rotate(const char *path)
+ * Errors are not fatal: the append goes on, into PATH as it is. True
+ * when PATH itself was moved away (the lines go into a new file). */
+static bool rotate(const char *path)
 {
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
     if (!old_copy(path, SECURITY_LOG_KEEP, to))
-        return;
+        return false;
     file_delete(to);
     for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--) {
         if (!old_copy(path, n - 1, from) || !old_copy(path, n, to))
-            return;
+            return false;
         file_rename(from, to);          /* -ENOENT: not that many yet */
     }
-    if (old_copy(path, 1, to))
-        file_rename(path, to);
+    return old_copy(path, 1, to) && file_rename(path, to) == 0;
+}
+
+/* The last LOG_CHAIN_TAIL bytes of `path` into tail[]: their number, 0
+ * for a missing or empty file, or the error. */
+static long read_tail(const char *path, char *tail, bool *whole)
+{
+    struct file_info info;
+    int err = file_stat(path, &info);
+    if (err == -ENOENT)
+        return 0;
+    if (err < 0)
+        return err;
+    uint64_t from = info.size > LOG_CHAIN_TAIL ? info.size - LOG_CHAIN_TAIL : 0;
+    *whole = from == 0;
+    if (info.size == 0)
+        return 0;
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return h;
+    long n = file_seek(h, (int64_t)from, SEEK_SET) < 0 ? -EIO : 0;
+    size_t want = (size_t)(info.size - from), got = 0;
+    while (n == 0 && got < want) {
+        long r = file_read(h, tail + got, want - got);
+        if (r < 0)
+            n = r;
+        else if (r == 0)
+            break;                      /* shorter than it was a moment ago */
+        else
+            got += (size_t)r;
+    }
+    handle_close(h);
+    return n < 0 ? n : (long)got;
+}
+
+/* Where `path`'s chain ended (lib/log_chain.h): its own last link, or
+ * its newest old copy's when it is missing or empty, with any bytes an
+ * interrupted write left after it. The kernel's own writer (security/
+ * store.c) does the same: the two must seal alike. */
+static void chain_end(const char *path, struct log_chain_end *end)
+{
+    static char tail[LOG_CHAIN_TAIL];
+    bool whole = true;
+    memset(end, 0, sizeof *end);
+    long n = read_tail(path, tail, &whole);
+    if (n > 0) {
+        log_chain_scan_tail(tail, (size_t)n, whole, end);
+    } else if (n == 0) {
+        char old[FILE_PATH_MAX];
+        if (old_copy(path, 1, old) && (n = read_tail(old, tail, &whole)) > 0) {
+            log_chain_scan_tail(tail, (size_t)n, whole, end);
+            end->ends_cut = false;      /* the cut line stays in the old copy */
+        }
+    }
+}
+
+/* Each line with its link in the log's chain (G8c). Sealed a piece at a
+ * time: a line grows by LOG_CHAIN_SUFFIX + 1 at most, and the longest
+ * line a request can hold fits with room to spare. */
+static char sealed[SECURITY_REQUEST_DATA_MAX * 2 + LOG_CHAIN_SUFFIX + 2];
+
+/* The longest run of whole lines from `data` whose sealed form fits,
+ * with `end`'s '\n' and marker in front when it is given. */
+static size_t piece_size(const char *data, size_t size, const struct log_chain_end *end)
+{
+    size_t taken = 0, need = log_chain_sealed_size(data, 0, end);
+    while (taken < size) {
+        const char *nl = memchr(data + taken, '\n', size - taken);
+        size_t line = nl != NULL ? (size_t)(nl - (data + taken)) + 1 : size - taken;
+        size_t body = nl != NULL ? line - 1 : line;
+        if (need + body + LOG_CHAIN_SUFFIX + 1 > sizeof sealed)
+            break;
+        need += body + LOG_CHAIN_SUFFIX + 1;
+        taken += line;
+    }
+    return taken;
 }
 
 static int append(const char *path, const void *data, size_t size)
 {
+    struct log_chain_end end;
+    chain_end(path, &end);
     struct file_info info;
-    if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE)
-        rotate(path);
+    if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE &&
+        rotate(path))
+        end.ends_cut = false;           /* a new file: its cut line stays behind */
     int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_APPEND);
     if (h < 0)
         return h;
-    int err = write_all(h, data, size);
+    struct log_chain chain = end.chain;
+    const struct log_chain_end *first = &end;   /* its '\n' and marker: once */
+    const char *p = data;
+    int err = 0;
+    while (err == 0 && size > 0) {
+        size_t take = piece_size(p, size, first);
+        size_t n = log_chain_seal(&chain, first, p, take, sealed, sizeof sealed);
+        if (take == 0 || n == 0) {
+            err = -EFBIG;               /* (can't be: a request's line fits) */
+            break;
+        }
+        err = write_all(h, sealed, n);
+        p += take;
+        size -= take;
+        first = NULL;
+    }
     handle_close(h);
     int synced = fs_sync_path(path);
     return err < 0 ? err : synced;

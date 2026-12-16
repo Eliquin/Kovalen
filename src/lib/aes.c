@@ -18,14 +18,18 @@
  *     kernel its SSE registers are saved around each use (lib/aes_xts.c,
  *     aes_ni_begin); a program (netk, which unwraps the Wi-Fi group key)
  *     may use them freely.
- *   - Without it, SubBytes is COMPUTED, bitsliced: the 16 bytes of the
- *     state are turned into 8 words, word i holding bit i of every byte,
- *     and the S-box's definition - the inverse in GF(2^8) (x^254: eleven
- *     multiplications of the 8-bit polynomials, AND and XOR on whole
- *     words) and an affine map - is applied to all 16 at once. Slower
- *     than a table (~25k operations a block), and exactly the same work
- *     whatever the data. MixColumns uses xtime without a branch.
- * The key schedule's SubWord goes through the same bitsliced S-box.
+ *   - Without it, SubBytes is COMPUTED, bitsliced: up to 64 bytes (the
+ *     state, or four states) are turned into 8 words, word i holding bit
+ *     i of every byte, and the S-box's definition - the inverse in
+ *     GF(2^8) (x^254: four multiplications of the 8-bit polynomials, AND
+ *     and XOR on whole words, and seven squarings, which are linear: XORs
+ *     only) and an affine map - is applied to all of them at once. Slower
+ *     than a table, and exactly the same work whatever the data.
+ *     MixColumns uses xtime without a branch.
+ * The key schedule's SubWord goes through the same bitsliced S-box, and
+ * so does AES-256's software path (aes_xts.c, G8c): the kernel has no
+ * S-box table at all, and no table to build at first use (the race of
+ * two first users, gone with it).
  */
 #include "lib/aes.h"
 #include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
@@ -46,35 +50,60 @@
 
 /* ------------------------------------------------ the bitsliced S-box -- */
 
-/* Bytes x[0..n) (n <= 32) as 8 bit planes: bit j of p[i] = bit i of x[j]. */
-static void to_planes(const uint8_t *x, unsigned n, uint32_t p[8])
+/*
+ * Up to AES_SBOX_LANES (64) bytes go through the S-box together: the bytes
+ * become 8 64-bit "planes", plane i holding bit i of every byte (bit j of
+ * p[i] = bit i of byte j), and every step below works on whole planes, so
+ * one AND or XOR does it for all 64 bytes at once. 64 lanes are four AES
+ * blocks: aes_xts.c's software path runs four blocks of a unit together.
+ *
+ * Into and out of planes by 8x8 bit transposes ("Hacker's Delight" 7-3,
+ * transpose8): 8 bytes read as one word are an 8x8 matrix of bits, row r
+ * the r-th byte; transposed, row i holds bit i of each of the 8 bytes -
+ * that byte of plane i. Three masked swaps per 8 bytes instead of a shift
+ * per bit; no data-dependent branch or address in either.
+ */
+static inline uint64_t transpose8(uint64_t x)
 {
-    for (unsigned i = 0; i < 8; i++) {
-        uint32_t v = 0;
-        for (unsigned j = 0; j < n; j++)
-            v |= (uint32_t)((x[j] >> i) & 1) << j;
-        p[i] = v;
-    }
+    uint64_t t;
+    t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAull;
+    x ^= t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCull;
+    x ^= t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ull;
+    x ^= t ^ (t << 28);
+    return x;
 }
 
-static void from_planes(const uint32_t p[8], unsigned n, uint8_t *x)
+/* 64 bytes (whole groups of 8) to planes. */
+static void to_planes(const uint8_t x[AES_SBOX_LANES], unsigned groups, uint64_t p[8])
 {
-    for (unsigned j = 0; j < n; j++) {
-        uint32_t b = 0;
-        for (unsigned i = 0; i < 8; i++)
-            b |= ((p[i] >> j) & 1) << i;
-        x[j] = (uint8_t)b;
-    }
-}
-
-/* r = a * b in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1, for every lane. */
-static void gf_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8])
-{
-    uint32_t t[15] = { 0 };
     for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 8; j++)
-            t[i + j] ^= a[i] & b[j];
-    /* x^k = x^(k-8) * (x^4 + x^3 + x + 1), from the top down. */
+        p[i] = 0;
+    for (unsigned g = 0; g < groups; g++) {
+        uint64_t w;
+        memcpy(&w, x + 8 * g, 8);       /* little-endian: byte r is row r */
+        w = transpose8(w);
+        for (int i = 0; i < 8; i++)
+            p[i] |= ((w >> (8 * i)) & 0xFF) << (8 * g);
+    }
+}
+
+static void from_planes(const uint64_t p[8], unsigned groups, uint8_t x[AES_SBOX_LANES])
+{
+    for (unsigned g = 0; g < groups; g++) {
+        uint64_t w = 0;
+        for (int i = 0; i < 8; i++)
+            w |= ((p[i] >> (8 * g)) & 0xFF) << (8 * i);
+        w = transpose8(w);
+        memcpy(x + 8 * g, &w, 8);
+    }
+}
+
+/* t[0..14] (a product's bits) modulo x^8 + x^4 + x^3 + x + 1, into r:
+ * x^k = x^(k-8) * (x^4 + x^3 + x + 1), from the top down. */
+static inline void gf_reduce(uint64_t t[15], uint64_t r[8])
+{
     for (int k = 14; k >= 8; k--) {
         t[k - 4] ^= t[k];
         t[k - 5] ^= t[k];
@@ -85,18 +114,39 @@ static void gf_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8])
         r[i] = t[i];
 }
 
-/* p = p^254, the multiplicative inverse (0 stays 0). */
-static void gf_inverse(uint32_t p[8])
+/* r = a * b in GF(2^8), for every lane. r may be a or b. */
+static void gf_mul(uint64_t r[8], const uint64_t a[8], const uint64_t b[8])
 {
-    uint32_t x2[8], x3[8], x12[8], x14[8], t[8];
-    gf_mul(x2, p, p);
+    uint64_t t[15] = { 0 };
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            t[i + j] ^= a[i] & b[j];
+    gf_reduce(t, r);
+}
+
+/* r = a^2: squaring is linear in GF(2^8) (bit i goes to x^(2i)), so it
+ * costs the reduction's XORs only, not a multiplication's 64 ANDs. */
+static void gf_square(uint64_t r[8], const uint64_t a[8])
+{
+    uint64_t t[15] = { 0 };
+    for (int i = 0; i < 8; i++)
+        t[2 * i] = a[i];
+    gf_reduce(t, r);
+}
+
+/* p = p^254, the multiplicative inverse (0 stays 0): seven squarings and
+ * four multiplications. */
+static void gf_inverse(uint64_t p[8])
+{
+    uint64_t x2[8], x3[8], x12[8], x14[8], t[8];
+    gf_square(x2, p);
     gf_mul(x3, x2, p);
-    gf_mul(t, x3, x3);                  /* x^6   */
-    gf_mul(x12, t, t);
+    gf_square(t, x3);                   /* x^6   */
+    gf_square(x12, t);
     gf_mul(x14, x12, x2);
     gf_mul(t, x12, x3);                 /* x^15  */
     for (int i = 0; i < 4; i++)
-        gf_mul(t, t, t);                /* x^240 */
+        gf_square(t, t);                /* x^240 */
     gf_mul(p, t, x14);
     secure_zero(x2, sizeof x2);
     secure_zero(x3, sizeof x3);
@@ -107,41 +157,77 @@ static void gf_inverse(uint32_t p[8])
 
 /* The S-box's affine map: s = b ^ rotl(b,1) ^ rotl(b,2) ^ rotl(b,3) ^
  * rotl(b,4) ^ 0x63, and its inverse b = rotl(s,1) ^ rotl(s,3) ^ rotl(s,6)
- * ^ 0x05. `lanes` has a bit set for each byte in use. */
-static void affine(uint32_t p[8], uint32_t lanes)
+ * ^ 0x05. The constant goes into every lane; lanes not in use are thrown
+ * away by from_planes. */
+static void affine(uint64_t p[8])
 {
-    uint32_t b[8];
+    uint64_t b[8];
     memcpy(b, p, sizeof b);
     for (int i = 0; i < 8; i++)
         p[i] = b[i] ^ b[(i + 7) & 7] ^ b[(i + 6) & 7] ^ b[(i + 5) & 7] ^ b[(i + 4) & 7] ^
-               (lanes & (uint32_t)-(uint32_t)((0x63 >> i) & 1));
+               (uint64_t)-(uint64_t)((0x63 >> i) & 1);
     secure_zero(b, sizeof b);
 }
 
-static void inverse_affine(uint32_t p[8], uint32_t lanes)
+static void inverse_affine(uint64_t p[8])
 {
-    uint32_t s[8];
+    uint64_t s[8];
     memcpy(s, p, sizeof s);
     for (int i = 0; i < 8; i++)
         p[i] = s[(i + 7) & 7] ^ s[(i + 5) & 7] ^ s[(i + 2) & 7] ^
-               (lanes & (uint32_t)-(uint32_t)((0x05 >> i) & 1));
+               (uint64_t)-(uint64_t)((0x05 >> i) & 1);
     secure_zero(s, sizeof s);
 }
 
-/* Bytes x[0..n) through the S-box (or its inverse), all at once. */
-static void sub_bytes(uint8_t *x, unsigned n, bool inverse)
+void aes_planes_load(const uint8_t x[AES_SBOX_LANES], uint64_t p[8])
 {
-    uint32_t p[8], lanes = n >= 32 ? 0xffffffffu : (1u << n) - 1;
-    to_planes(x, n, p);
+    to_planes(x, AES_SBOX_LANES / 8, p);
+}
+
+void aes_planes_store(const uint64_t p[8], uint8_t x[AES_SBOX_LANES])
+{
+    from_planes(p, AES_SBOX_LANES / 8, x);
+}
+
+void aes_planes_sbox(uint64_t p[8], bool inverse)
+{
     if (inverse) {
-        inverse_affine(p, lanes);
+        inverse_affine(p);
         gf_inverse(p);
     } else {
         gf_inverse(p);
-        affine(p, lanes);
+        affine(p);
     }
-    from_planes(p, n, x);
+}
+
+void aes_sbox_bitsliced(uint8_t *x, size_t n, bool inverse)
+{
+    /* Internal callers only (whole blocks, or a key word): more than the
+     * lanes would overrun the local copy - stop at once. */
+    if (n > AES_SBOX_LANES)
+        __builtin_trap();
+    uint8_t lanes[AES_SBOX_LANES];
+    uint64_t p[8];
+    unsigned groups = (unsigned)((n + 7) / 8);
+    memcpy(lanes, x, n);
+    memset(lanes + n, 0, groups * 8 - n);
+    to_planes(lanes, groups, p);
+    if (inverse) {
+        inverse_affine(p);
+        gf_inverse(p);
+    } else {
+        gf_inverse(p);
+        affine(p);
+    }
+    from_planes(p, groups, lanes);
+    memcpy(x, lanes, n);
     secure_zero(p, sizeof p);
+    secure_zero(lanes, sizeof lanes);
+}
+
+static void sub_bytes(uint8_t *x, unsigned n, bool inverse)
+{
+    aes_sbox_bitsliced(x, n, inverse);
 }
 
 /* ------------------------------------------------------ the other steps -- */
@@ -465,9 +551,11 @@ void aes128_run_encrypt(const struct aes128_run *run, const struct aes128 *aes,
  */
 static const uint8_t wrap_iv[8] = { 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6 };
 
-void aes_key_wrap(const uint8_t kek[AES128_KEY], const uint8_t *plain, size_t plain_size,
+bool aes_key_wrap(const uint8_t kek[AES128_KEY], const uint8_t *plain, size_t plain_size,
                   uint8_t *wrapped)
 {
+    if (plain_size < 16 || plain_size > AES_KEY_WRAP_MAX || plain_size % 8 != 0)
+        return false;
     struct aes128 aes;
     aes128_init(&aes, kek);
     size_t n = plain_size / 8;
@@ -488,12 +576,13 @@ void aes_key_wrap(const uint8_t kek[AES128_KEY], const uint8_t *plain, size_t pl
         }
     secure_zero(b, sizeof b);
     secure_zero(&aes, sizeof aes);
+    return true;
 }
 
 bool aes_key_unwrap(const uint8_t kek[AES128_KEY], const uint8_t *wrapped,
                     size_t wrapped_size, uint8_t *plain)
 {
-    if (wrapped_size < 24 || wrapped_size % 8 != 0)
+    if (wrapped_size < 24 || wrapped_size > AES_KEY_WRAP_MAX + 8 || wrapped_size % 8 != 0)
         return false;
     struct aes128 aes;
     aes128_init(&aes, kek);
