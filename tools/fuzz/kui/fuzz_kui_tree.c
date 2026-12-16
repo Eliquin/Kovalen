@@ -56,6 +56,26 @@ static uint32_t picture_pixels[5 * 3] = {
 };
 static struct gfx_surface picture;
 
+/* A clipboard: what was last put, and a long line with a newline in it. */
+static char clip_text[600] = "pasted\ntext that is longer than most fields allow......";
+static size_t clip_size = 56;
+
+static long clip_get(void *user, char *buffer, size_t size)
+{
+    (void)user;
+    size_t n = clip_size < size ? clip_size : size;
+    memcpy(buffer, clip_text, n);
+    return (long)n;
+}
+
+static int clip_put(void *user, const char *text, size_t length)
+{
+    (void)user;
+    clip_size = length < sizeof clip_text ? length : sizeof clip_text;
+    memcpy(clip_text, text, clip_size);
+    return 0;
+}
+
 /* Styles for the controls: three good setters and a bad one. */
 static const struct kui_setter fuzz_setters[] = {
     KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_GOOD),
@@ -165,6 +185,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (kui_create(&config, &ui) != 0)
         abort();
     uint32_t template_id = 0;
+    static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
+    kui_set_clipboard(ui, &clipboard);
     if (kui_class_add(ui, "fz", fuzz_setters, 3) != 0 ||
         kui_template_add(ui, &fuzz_template, &template_id) != 0 || template_id != 1)
         abort();
@@ -227,7 +249,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             p.danger_at = byte(&r) % 128;
             if (what & 0x04)
                 p.image = &picture;
-            switch (byte(&r) % 14) {
+            if (what & 0x02) {
+                p.placeholder = "Type here";
+                p.max_length = byte(&r) % 64;     /* 0: the default */
+            }
+            switch (byte(&r) % 18) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -241,6 +267,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             case 10: kui_control_n(ui, KUI_SEGMENT, &p, "Seg", 3); break;
             case 11: kui_control_n(ui, KUI_SPINNER, &p, NULL, 0); break;
             case 12: kui_image_p(ui, &p); break;
+            case 13: kui_control_n(ui, KUI_FIELD, &p, "Hello", 5); break;
+            case 14: kui_control_n(ui, KUI_PASSWORD, &p, "secret", 6); break;
+            case 15: kui_control_n(ui, KUI_TEXTAREA, &p, "one\ntwo\n\nfour", 13); break;
+            case 16: kui_control_n(ui, KUI_SPINBOX, &p, NULL, 0); break;
             default:
                 kui_infobar(ui, p.key, (enum kui_color_token)(what % 80), "Note", p.msg);
                 break;
@@ -261,12 +291,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 6:
         case 7: {                       /* an event */
+            size_t typed = byte(&r) % 8;
+            if (typed > r.size - r.at)
+                typed = r.size - r.at;
             struct kui_event ev = {
-                .size = sizeof ev, .kind = byte(&r) % 9,
+                .size = sizeof ev, .kind = byte(&r) % 10,
+                .text = (const char *)r.data + r.at, .text_len = (uint32_t)typed,
                 .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
                 .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
                 .key = byte(&r) % 14, .modifiers = byte(&r) % 8,
             };
+            r.at += typed;
+            if (ev.key == 13)
+                ev.key = 'a' + byte(&r) % 26;     /* Ctrl+letters too */
             kui_event(ui, &ev);
             if (!building)
                 check_paint(ui, &inc);
@@ -279,6 +316,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             kui_act(ui, id, byte(&r) % 4, byte(&r) % 4, 1);
             kui_act_value(ui, id, (int64_t)(int16_t)(byte(&r) << 8 | byte(&r)) * 99991,
                           byte(&r) % 4, 1);
+            size_t typed = byte(&r) % 16;
+            if (typed > r.size - r.at)
+                typed = r.size - r.at;
+            kui_act_text(ui, id, (const char *)r.data + r.at, typed, byte(&r) % 4, 1);
+            r.at += typed;
             struct kui_msg m;
             while (kui_message(ui, &m))
                 ;

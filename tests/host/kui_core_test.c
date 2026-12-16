@@ -870,13 +870,287 @@ static void test_widgets(const struct kui_theme *dark, const struct kui_theme *l
     kui_destroy(ui);
 }
 
+/* A clipboard of the test's own. */
+static char clip[256];
+static size_t clip_len;
+static int clip_puts;
+
+static long clip_get(void *user, char *buffer, size_t size)
+{
+    (void)user;
+    size_t n = clip_len < size ? clip_len : size;
+    memcpy(buffer, clip, n);
+    return (long)n;
+}
+
+static int clip_put(void *user, const char *text, size_t length)
+{
+    (void)user;
+    clip_puts++;
+    clip_len = length < sizeof clip ? length : sizeof clip;
+    memcpy(clip, text, clip_len);
+    return 0;
+}
+
+static uint32_t type(kui_ui *ui, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    return kui_event(ui, &e);
+}
+
+/* The newest message's text, if it is a text message for `id`. */
+static bool text_msg(kui_ui *ui, kui_id id, const char *want, int64_t value)
+{
+    struct kui_msg m, last = { 0 };
+    bool any = false;
+    while (kui_message(ui, &m)) {
+        last = m;
+        any = true;
+    }
+    if (!any || last.element != id || last.value != value || last.text_len != strlen(want) ||
+        memcmp(last.text, want, last.text_len) != 0) {
+        fprintf(stderr, "  got: %s \"%.*s\" value %lld\n", any ? "a message" : "nothing",
+                (int)last.text_len, last.text != NULL ? last.text : "", (long long)last.value);
+        return false;
+    }
+    return true;
+}
+
+static void test_text(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    for (size_t g = 0; g < SAMPLE_TEXT_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_text_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_text_scene(ui, gold->light ? light : dark, gold->scale, &w, &h) == 0,
+              "the text scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    struct kui_clipboard cb = { .size = sizeof cb, .get = clip_get, .put = clip_put };
+    kui_set_clipboard(ui, &cb);
+    struct sample_text t = sample_text_start;
+    struct canvas inc;
+    canvas_init(&inc, 440, 340);
+#define FRAME() do { kui_begin(ui, 440, 340); sample_text_view(ui, &t); \
+                     CHECK(kui_end(ui) == 0, "text frame"); } while (0)
+    FRAME();
+    check_incremental(ui, &inc, "text");
+    kui_id name = sample_text_id("name");
+    struct kui_msg m;
+
+    /* typing at the end; the program's text is behind until it takes the
+     * messages - and the toolkit's copy holds meanwhile */
+    CHECK(kui_act(ui, name, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus name");
+    key(ui, KUI_KEY_END, 0);
+    CHECK(type(ui, "!") & KUI_MESSAGE, "typing sent nothing");
+    FRAME();                            /* the program hasn't caught up */
+    static char text[16384];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "text=\"Ada Lovelace!\""), "the typed text was lost:\n%s", text);
+    CHECK(text_msg(ui, name, "Ada Lovelace!", KUI_EDIT_CHANGED), "typed: wrong message");
+    FRAME();                            /* taken, and the program kept its text: it wins */
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "text=\"Ada Lovelace\""), "the program's text didn't win:\n%s", text);
+    check_incremental(ui, &inc, "after typing");
+
+    /* editing keys: select three back, type over them, Backspace */
+    key(ui, KUI_KEY_END, 0);
+    for (int i = 0; i < 3; i++)
+        key(ui, KUI_KEY_LEFT, KUI_MOD_SHIFT);
+    type(ui, "Y");
+    CHECK(text_msg(ui, name, "Ada LovelY", KUI_EDIT_CHANGED), "typing over a selection");
+    key(ui, KUI_KEY_BACKSPACE, 0);
+    CHECK(text_msg(ui, name, "Ada Lovel", KUI_EDIT_CHANGED), "Backspace");
+    key(ui, KUI_KEY_HOME, 0);
+    key(ui, KUI_KEY_DELETE, 0);
+    CHECK(text_msg(ui, name, "da Lovel", KUI_EDIT_CHANGED), "Home, Delete");
+    type(ui, "\xC3\xA9");               /* a two-byte character, then back over it */
+    key(ui, KUI_KEY_BACKSPACE, 0);
+    CHECK(text_msg(ui, name, "da Lovel", KUI_EDIT_CHANGED), "a two-byte character");
+    type(ui, "\x01\x7F\xFF");           /* controls and a broken byte: nothing */
+    CHECK(!kui_message(ui, &m), "control characters were typed");
+    /* the clipboard: copy all, paste twice; a pasted second line is left out */
+    key(ui, 'a', KUI_MOD_CTRL);
+    key(ui, 'c', KUI_MOD_CTRL);
+    CHECK(clip_len == 8 && memcmp(clip, "da Lovel", 8) == 0, "Ctrl+C");
+    key(ui, KUI_KEY_END, 0);
+    key(ui, 'v', KUI_MOD_CTRL);
+    CHECK(text_msg(ui, name, "da Lovelda Lovel", KUI_EDIT_CHANGED), "Ctrl+V");
+    while (kui_message(ui, &m))
+        ;
+    memcpy(clip, "one\ntwo", 7);
+    clip_len = 7;
+    key(ui, 'a', KUI_MOD_CTRL);
+    key(ui, 'v', KUI_MOD_CTRL);
+    CHECK(text_msg(ui, name, "one", KUI_EDIT_CHANGED), "a two-line paste into one line");
+    /* the limit (40 bytes) */
+    type(ui, "0123456789012345678901234567890123456789XYZ");
+    CHECK(text_msg(ui, name, "one0123456789012345678901234567890123456",
+                   KUI_EDIT_CHANGED), "max_length");
+    /* Enter submits */
+    key(ui, KUI_KEY_ENTER, 0);
+    CHECK(text_msg(ui, name, "one0123456789012345678901234567890123456", KUI_EDIT_SUBMIT),
+          "Enter");
+    t.name = "Ada";                     /* the program clears it */
+    FRAME();
+    check_incremental(ui, &inc, "after editing");
+
+    /* a message waiting while the text grows (and its buffer moves) still
+     * reads the text safely when taken - the newest text */
+    kui_act(ui, sample_text_id("notes"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, 'a', KUI_MOD_CTRL);
+    type(ui, "a");
+    for (int i = 0; i < 40; i++)        /* past the first buffers' sizes */
+        type(ui, "0123456789");
+    CHECK(kui_message(ui, &m) && m.text_len == 401 && m.text[0] == 'a' && m.text[400] == '9',
+          "a waiting message's text: %u bytes", (unsigned)m.text_len);
+    while (kui_message(ui, &m))
+        ;
+    t.notes = "a";
+    FRAME();
+    t.notes = sample_text_start.notes;  /* back, for the text area's tests below */
+    FRAME();
+    kui_act(ui, name, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+
+    /* search: Esc clears */
+    kui_id find = sample_text_id("find");
+    kui_act(ui, find, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    type(ui, "kov");
+    CHECK(text_msg(ui, find, "kov", KUI_EDIT_CHANGED), "search typing");
+    key(ui, KUI_KEY_ESCAPE, 0);
+    CHECK(text_msg(ui, find, "", KUI_EDIT_CHANGED), "Esc didn't clear the search");
+
+    /* the password: dots, the eye, never copied, never in the meaning
+     * tree, never typed by an agent */
+    kui_id secret = sample_text_id("secret");
+    kui_act(ui, secret, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    clip_puts = 0;
+    key(ui, 'a', KUI_MOD_CTRL);
+    key(ui, 'c', KUI_MOD_CTRL);
+    key(ui, 'x', KUI_MOD_CTRL);
+    CHECK(clip_puts == 0, "a password was copied");
+    CHECK(!kui_message(ui, &m), "Ctrl+X cut a password");
+    CHECK(kui_act_text(ui, secret, "x", 1, KUI_SOURCE_AGENT, 1) == -EPERM, "an agent typed a "
+          "password");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "password id=") && !strstr(text, "hunter2"), "a password in the "
+          "meaning tree:\n%s", text);
+    FRAME();
+    check_incremental(ui, &inc, "the password");
+    uint64_t hidden = canvas_hash(&inc);
+    struct gfx_rect pw = rect_of(ui, secret);
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                           .x = pw.x + pw.w - 14, .y = pw.y + pw.h / 2 };
+    kui_event(ui, &e);                  /* hold the eye */
+    check_incremental(ui, &inc, "the password shown");
+    CHECK(canvas_hash(&inc) != hidden, "holding the eye showed nothing");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    check_incremental(ui, &inc, "the password hidden again");
+    CHECK(canvas_hash(&inc) == hidden, "letting go didn't hide it");
+
+    /* the spin box: keys step; typing waits for Enter; Esc undoes */
+    kui_id copies = sample_text_id("copies");
+    kui_act(ui, copies, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_UP, 0);
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_COPIES && m.value == 3, "Up: %lld",
+          (long long)m.value);
+    t.copies = 3;
+    FRAME();
+    key(ui, 'a', KUI_MOD_CTRL);
+    type(ui, "250");
+    CHECK(!kui_message(ui, &m), "typing in a spin box sent a value before Enter");
+    FRAME();                            /* half-typed: kept */
+    key(ui, KUI_KEY_ENTER, 0);
+    CHECK(kui_message(ui, &m) && m.value == 99, "Enter: %lld (the most is 99)",
+          (long long)m.value);
+    t.copies = 99;
+    FRAME();
+    key(ui, 'a', KUI_MOD_CTRL);
+    type(ui, "7");
+    key(ui, KUI_KEY_ESCAPE, 0);
+    CHECK(!kui_message(ui, &m), "Esc sent a value");
+    key(ui, KUI_KEY_TAB, 0);            /* leaving it after Esc: nothing */
+    CHECK(!kui_message(ui, &m), "leaving after Esc sent a value");
+    struct gfx_rect sp = rect_of(ui, copies);
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                            .x = sp.x + sp.w - 8, .y = sp.y + sp.h - 8 };
+    kui_event(ui, &e);                  /* the lower chevron */
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.value == 98, "the lower chevron: %lld", (long long)m.value);
+    t.copies = 98;
+    FRAME();
+    check_incremental(ui, &inc, "the spin box");
+
+    /* the text area: Enter makes lines; Up and Down move between them */
+    kui_id notes = sample_text_id("notes");
+    kui_act(ui, notes, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_END, KUI_MOD_CTRL);
+    key(ui, KUI_KEY_ENTER, 0);
+    type(ui, "Four");
+    CHECK(text_msg(ui, notes, "First line\nSecond line, a little longer than the first\nThird"
+                   "\nFour", KUI_EDIT_CHANGED), "a new line");
+    key(ui, KUI_KEY_UP, 0);
+    key(ui, KUI_KEY_UP, 0);
+    type(ui, "#");
+    CHECK(text_msg(ui, notes, "First line\nSeco#nd line, a little longer than the first\nThird"
+                   "\nFour", KUI_EDIT_CHANGED), "Up, Up kept the column");
+    for (int i = 0; i < 10; i++) {
+        key(ui, KUI_KEY_END, KUI_MOD_CTRL);
+        key(ui, KUI_KEY_ENTER, 0);
+    }
+    while (kui_message(ui, &m))
+        ;
+    check_incremental(ui, &inc, "the text area scrolled");
+
+    /* agents type into text boxes, within the rules */
+    CHECK(kui_act_text(ui, name, "Grace", 5, KUI_SOURCE_AGENT, 9) == 0 && kui_message(ui, &m) &&
+          m.source == KUI_SOURCE_AGENT && m.agent == 9 && m.text_len == 5, "an agent typed");
+    CHECK(kui_act_text(ui, name, "a\nb", 3, KUI_SOURCE_AGENT, 9) == -EINVAL, "a newline in a box");
+    CHECK(kui_act_text(ui, name, "\xFF", 1, KUI_SOURCE_AGENT, 9) == -EINVAL, "broken UTF-8");
+    CHECK(kui_act_text(ui, name, "0123456789012345678901234567890123456789X", 41,
+                       KUI_SOURCE_AGENT, 9) == -E2BIG, "past max_length");
+    CHECK(kui_act_text(ui, notes, "a\nb", 3, KUI_SOURCE_AGENT, 9) == 0, "a text area's lines");
+    check_incremental(ui, &inc, "an agent's text, drawn at once");
+    CHECK(kui_act_text(ui, sample_text_id("ro"), "x", 1, KUI_SOURCE_AGENT, 9) == -EPERM,
+          "a disabled box typed");
+    CHECK(kui_act_text(ui, copies, "5", 1, KUI_SOURCE_AGENT, 9) == -ENOSYS, "a spin box typed");
+    CHECK(kui_act(ui, name, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -ENOSYS, "a box pressed");
+    while (kui_message(ui, &m))
+        ;
+    /* a disabled box can't take the keyboard, so it takes no typing */
+    CHECK(kui_act(ui, sample_text_id("ro"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == -EPERM,
+          "a disabled box took the focus");
+    click(ui, rect_of(ui, sample_text_id("ro")));
+    CHECK(kui_focused(ui) != sample_text_id("ro"), "a click focused a disabled box");
+    t.name = "Grace";
+    t.notes = "a\nb";
+    FRAME();
+    check_incremental(ui, &inc, "after the agent");
+#undef FRAME
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
     struct kui_setter ok = KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_CARD);
     struct kui_setter bad_token = KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_COLOR_COUNT);
     struct kui_setter bad_kind = KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_TOKEN, KUI_C_CARD);
-    struct kui_setter bad_state = KUI_SET_TOKEN(0x100, KUI_PR_BACKGROUND, KUI_C_CARD);
+    struct kui_setter bad_state = KUI_SET_TOKEN(0x8000, KUI_PR_BACKGROUND, KUI_C_CARD);
     struct kui_setter big = KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 513);
     CHECK(kui_class_add(ui, "a", &ok, 1) == 0, "a good class refused");
     CHECK(kui_class_add(ui, "a", &ok, 1) == -EEXIST, "a class twice");
@@ -993,6 +1267,7 @@ int main(int argc, char **argv)
     test_golden(&dark, &light);
     test_controls(&dark, &light);
     test_widgets(&dark, &light);
+    test_text(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

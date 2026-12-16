@@ -52,7 +52,8 @@ static int32_t size(const struct kui_ui *ui, enum kui_size_token t)
 static bool ring_on(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
-    return n->id == ui->focus && ui->focus_visible && ui->window_active && kui__focusable(n);
+    return n->id == ui->focus && ui->focus_visible && ui->window_active && kui__focusable(n) &&
+           n->ring != KUI_NONE;         /* NONE: the template shows focus itself */
 }
 
 /* ------------------------------------------------------------ the hash -- */
@@ -94,6 +95,10 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
     put32(&k, (uint32_t)n->r.w);
     put32(&k, (uint32_t)n->r.h);
     put32(&k, ring_on(ui, i));
+    if (n->kind == KUI_EDITOR) {
+        uint64_t text = kui__edit_look(ui, i);
+        put(&k, &text, sizeof text);
+    }
     if (ring_on(ui, i)) {                 /* where the ring goes */
         const struct kui_node *r = &ui->nodes[n->ring];
         put(&k, &r->r, sizeof r->r);
@@ -139,7 +144,7 @@ struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i)
         return gfx_rect_intersect(gfx_rect_intersect(wide, n->clip),
                                   gfx_rect_make(0, 0, ui->width, ui->height));
     }
-    if (!kui__focusable(n))
+    if (!kui__focusable(n) || n->ring == KUI_NONE)
         return n->vis;
     /* a control's area includes the ring's margin round its ring part */
     int32_t m = ring_margin(ui);
@@ -261,6 +266,38 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         }
         break;
     }
+    case KUI_MARK_SEARCH: {
+        /* a lens and its handle */
+        float r = 4.5f * k;
+        gfx_draw_circle(s, cx - 1.5f * k, cy - 1.5f * k, r, line, v->color);
+        gfx_draw_line_smooth(s, cx + 1.8f * k, cy + 1.8f * k, cx + 5.5f * k, cy + 5.5f * k,
+                             line, v->color);
+        break;
+    }
+    case KUI_MARK_EYE: {
+        /* two arcs meeting at the corners, and the pupil */
+        const float tau = 6.2831853f;
+        float w = 7.0f * k, h = 4.0f * k;
+        float px = cx - w, py = cy;
+        for (int p = 1; p <= 16; p++) {
+            float a = tau / 2.0f * (float)p / 16.0f;
+            float x = cx - w * gfx_cos(a), y = cy - h * gfx_sin(a);
+            gfx_draw_line_smooth(s, px, py, x, y, line, v->color);
+            px = x;
+            py = y;
+        }
+        px = cx - w;
+        py = cy;
+        for (int p = 1; p <= 16; p++) {
+            float a = tau / 2.0f * (float)p / 16.0f;
+            float x = cx - w * gfx_cos(a), y = cy + h * gfx_sin(a);
+            gfx_draw_line_smooth(s, px, py, x, y, line, v->color);
+            px = x;
+            py = y;
+        }
+        gfx_fill_circle(s, cx, cy, 2.2f * k, v->color);
+        break;
+    }
     case KUI_MARK_CROSS:
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 4.0f * k, cx + 4.0f * k, cy + 4.0f * k, line,
                              v->color);
@@ -319,6 +356,9 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     switch (n->kind) {
     case KUI_TEXT:
         text(ui, s, n, &v);
+        break;
+    case KUI_EDITOR:
+        kui__edit_paint(ui, s, i, &v);
         break;
     case KUI_MARK: {
         /* a mark stays inside its box (the check keeps its size, so in a

@@ -17,7 +17,7 @@ FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
 FUZZ_KUI_DEPS := user/kui/theme.h user/kui/tokens.h user/kui/sys.h $(FUZZ_KUI_SRC)/fuzz.mk
 FUZZ_KUI_CORE := user/kui/core.c user/kui/layout.c user/kui/paint.c user/kui/meaning.c \
-                 user/kui/style.c user/kui/templates.c \
+                 user/kui/style.c user/kui/templates.c user/kui/edit.c \
                  user/kui/theme.c tests/host/kui_host_fonts.c \
                  user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                  user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c

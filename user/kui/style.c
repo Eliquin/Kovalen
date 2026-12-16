@@ -50,6 +50,11 @@ static uint8_t kind_traits(uint8_t kind)
     case KUI_RADIO:
     case KUI_SEGMENT:
         return CONTROL | INPUT | CHECKABLE;
+    case KUI_FIELD:
+    case KUI_PASSWORD:
+    case KUI_TEXTAREA:
+    case KUI_SPINBOX:
+        return CONTROL | INPUT;
     case KUI_BADGE:
     case KUI_PROGRESS:
     case KUI_SPINNER:
@@ -95,6 +100,13 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
         state |= KUI_ST_FOCUSED;
     if (checkable(n->kind) && n->p.checked)
         state |= KUI_ST_CHECKED;
+    if (kui__is_text(n->kind)) {
+        const struct kui_edit *e = ui->records.slots[n->record].edit;
+        if (e == NULL ? n->text_len == 0 : e->len == 0)
+            state |= KUI_ST_EMPTY;
+    }
+    if (ui->over != 0 && ui->nodes[i].id == ui->over)
+        state |= KUI_ST_OVER;           /* this very part */
     if (n->kind == KUI_PROGRESS) {
         if (n->p.warn_at != 0 && n->p.value >= n->p.warn_at)
             state |= KUI_ST_WARNING;
@@ -107,7 +119,8 @@ uint32_t kui__state(const struct kui_ui *ui, int32_t i)
 /* ------------------------------------------------------------ setters -- */
 
 #define STATE_BITS (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED | KUI_ST_DISABLED | \
-                    KUI_ST_CHECKED | KUI_ST_WARNING | KUI_ST_DANGER)
+                    KUI_ST_CHECKED | KUI_ST_WARNING | KUI_ST_DANGER | KUI_ST_OVER | \
+                    KUI_ST_EMPTY)
 
 static bool is_color(uint8_t prop)
 {
@@ -236,7 +249,7 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
 {
     const struct kui_node *n = &ui->nodes[i];
     uint32_t state = kui__state(ui, i);
-    bool inked = n->kind == KUI_TEXT || n->kind == KUI_MARK;
+    bool inked = n->kind == KUI_TEXT || n->kind == KUI_MARK || n->kind == KUI_EDITOR;
     v->visible = true;
     v->font = 0;
     if (n->part != NULL) {
@@ -249,7 +262,8 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
         if (inked && (state & KUI_ST_DISABLED))
             v->color = ui->theme.color[KUI_C_DISABLED];
         apply_all(ui, v, n->part->setters, n->part->setter_count, state, ~0u);
-        program_style(ui, &ui->nodes[n->owner], v, state, n->part->bind);
+        if (ui->nodes[n->owner].kind != KUI_PASSWORD)   /* the system's: unstyled */
+            program_style(ui, &ui->nodes[n->owner], v, state, n->part->bind);
         return;
     }
     v->background = 0;
@@ -381,7 +395,8 @@ int kui_class_add(kui_ui *ui, const char *name, const struct kui_setter *setters
 static bool part_kind(uint8_t kind)
 {
     return kind == KUI_ROW || kind == KUI_COLUMN || kind == KUI_STACK || kind == KUI_GRID ||
-           kind == KUI_TEXT || kind == KUI_BOX || kind == KUI_MARK || kind == KUI_IMAGE;
+           kind == KUI_TEXT || kind == KUI_BOX || kind == KUI_MARK || kind == KUI_IMAGE ||
+           kind == KUI_EDITOR;
 }
 
 #define PART_TEXT_MAX 64                /* with the NUL                       */
@@ -414,7 +429,8 @@ static const char *template_problem(const struct kui_template *t)
         if (p->props.size < sizeof p->props)
             return "a part's properties are too short";
         if (p->source > KUI_SRC_TEXT || p->props.mark >= KUI_MARK_COUNT ||
-            (p->flags & ~KUI_PART_RING) != 0 || p->fill > KUI_FILL_POSITION ||
+            (p->flags & ~(KUI_PART_RING | KUI_PART_UP | KUI_PART_DOWN | KUI_PART_REVEAL |
+                          KUI_PART_NO_RING)) != 0 || p->fill > KUI_FILL_POSITION ||
             (p->show & ~(KUI_SHOW_MARK | KUI_SHOW_IMAGE)) != 0)
             return "a part's source, mark, fill or flags are out of range";
         if (p->source == KUI_SRC_TEXT) {

@@ -129,6 +129,20 @@ enum kui_kind {
                            .checked; pressing sends .msg with value 1         */
     KUI_SPINNER,        /* busy: an arc turned to .value thousandths of a turn
                            (the program, or kui_run in TK3, moves it)         */
+    /* TK2c: text. The program owns the text (the label it gives); each edit
+       sends .msg with the new text, and the toolkit keeps the caret and the
+       selection (kui_msg's text, value KUI_EDIT_...) */
+    KUI_FIELD,          /* one line; .variant KUI_FIELD_SEARCH: a magnifier,
+                           Esc clears; .placeholder; .max_length            */
+    KUI_PASSWORD,       /* one line of dots and a hold-to-show eye. System-
+                           owned: never restyled, never in the meaning tree,
+                           never copied out, wiped after use; agents can't
+                           type into it                                       */
+    KUI_TEXTAREA,       /* several lines (Enter makes one); scrolls           */
+    KUI_SPINBOX,        /* .value of .min-.max in .step: typed (sent on Enter
+                           or leaving it), the arrows, or its chevrons       */
+    KUI_EDITOR,         /* a template part: draws its control's text, the
+                           selection and the caret                          */
     KUI_KIND_COUNT
 };
 
@@ -170,6 +184,10 @@ enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
 /* A control's built-in variant (.variant): which built-in template it
  * gets. Buttons: */
+enum kui_field_style {                  /* KUI_FIELD's .variant                */
+    KUI_FIELD_PLAIN = 0,
+    KUI_FIELD_SEARCH,                   /* a magnifier at the left; Esc clears */
+};
 enum kui_badge_style {                  /* KUI_BADGE's .variant                */
     KUI_BADGE_COUNT = 0,                /* the label in an accent pill        */
     KUI_BADGE_INFO,                     /* round badges with a sign           */
@@ -204,6 +222,8 @@ enum kui_mark {
     KUI_MARK_ARC,                       /* a third of a ring, turned by the
                                            control's .value (thousandths)     */
     KUI_MARK_CHEVRON_UP,
+    KUI_MARK_SEARCH,                    /* a magnifying glass                 */
+    KUI_MARK_EYE,                       /* an eye (show the password)         */
     KUI_MARK_COUNT
 };
 
@@ -218,6 +238,9 @@ enum kui_mark {
 #define KUI_ST_CHECKED   (1u << 4)      /* a check box, switch or radio: on   */
 #define KUI_ST_WARNING   (1u << 5)      /* a progress bar at .warn_at or more */
 #define KUI_ST_DANGER    (1u << 6)      /* ... at .danger_at or more          */
+#define KUI_ST_OVER      (1u << 7)      /* a part with an action (KUI_PART_UP
+                                           ...): the pointer is over IT       */
+#define KUI_ST_EMPTY     (1u << 8)      /* a text control with no text        */
 
 /* What a setter sets. Only how things look, never where they are: a state
  * change redraws, it never moves anything. */
@@ -313,6 +336,10 @@ struct kui_props {
                                            the program until the next frame
                                            is painted                         */
     uint64_t          image_version;    /* change it when the pixels change   */
+    /* TK2c */
+    const char       *placeholder;      /* shown grey while a text is empty   */
+    uint32_t          max_length;       /* bytes; 0: 4096 (a text area:
+                                           65536); at most KUI_TEXT_MAX      */
 };
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
 
@@ -340,6 +367,12 @@ enum kui_fill {
 /* Part flags. */
 #define KUI_PART_RING  (1u << 0)        /* the focus ring goes round this part
                                            (none flagged: round the control)  */
+#define KUI_PART_UP     (1u << 1)       /* pressing it: a spin box's step up  */
+#define KUI_PART_DOWN   (1u << 2)       /* ... and down                       */
+#define KUI_PART_REVEAL (1u << 3)       /* holding it: a password shows      */
+#define KUI_PART_NO_RING (1u << 4)      /* the root of a template that shows
+                                           its focus itself (a text box's
+                                           accent line: DEFAULT_LOOK batch 1) */
 
 /* One part of a template: an element (ROW, COLUMN, STACK, GRID, TEXT, BOX,
  * MARK) with its properties, in the tree's order; `depth` 0 is the root
@@ -456,6 +489,14 @@ int  kui_end(kui_ui *ui);
 #define kui_slider(ui, ...)   kui_control_n((ui), KUI_SLIDER, KUI_P(__VA_ARGS__), NULL, 0)
 #define kui_spinner(ui, ...)  kui_control_n((ui), KUI_SPINNER, KUI_P(__VA_ARGS__), NULL, 0)
 #define kui_image(ui, ...)    kui_image_p((ui), KUI_P(__VA_ARGS__))
+/* Text controls: the text is the program's (its state), passed each frame */
+#define kui_field(ui, text, ...) \
+    kui_control_n((ui), KUI_FIELD, KUI_P(__VA_ARGS__), (text), kui__len(text))
+#define kui_password(ui, text, ...) \
+    kui_control_n((ui), KUI_PASSWORD, KUI_P(__VA_ARGS__), (text), kui__len(text))
+#define kui_textarea(ui, text, ...) \
+    kui_control_n((ui), KUI_TEXTAREA, KUI_P(__VA_ARGS__), (text), kui__len(text))
+#define kui_spinbox(ui, ...)  kui_control_n((ui), KUI_SPINBOX, KUI_P(__VA_ARGS__), NULL, 0)
 /* A segmented control: a row holding kui_segment()s, on the decided track
  * (DEFAULT_LOOK batch 5). Don't give it .background, .border, .radius or
  * .pad: they are the track's. */
@@ -515,11 +556,14 @@ enum kui_event_kind {
     KUI_EV_WHEEL,                       /* x, y, delta (lines; + is down)     */
     KUI_EV_KEY_DOWN,                    /* key, modifiers                     */
     KUI_EV_FOCUS_LOST,                  /* the window lost the keyboard       */
+    KUI_EV_TEXT,                        /* typed characters: text, text_len   */
 };
 enum kui_key {
     KUI_KEY_TAB = 1, KUI_KEY_ENTER, KUI_KEY_SPACE, KUI_KEY_ESCAPE,
     KUI_KEY_UP, KUI_KEY_DOWN, KUI_KEY_PAGE_UP, KUI_KEY_PAGE_DOWN,
     KUI_KEY_HOME, KUI_KEY_END, KUI_KEY_LEFT, KUI_KEY_RIGHT,
+    KUI_KEY_BACKSPACE, KUI_KEY_DELETE,
+    /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z' */
 };
 #define KUI_MOD_SHIFT (1u << 0)
 #define KUI_MOD_CTRL  (1u << 1)
@@ -530,6 +574,8 @@ struct kui_event {
     uint32_t kind;                      /* enum kui_event_kind                */
     int32_t  x, y;                      /* pixels, in the window              */
     int32_t  delta;                     /* KUI_EV_WHEEL                       */
+    const char *text;                   /* KUI_EV_TEXT: UTF-8, text_len bytes */
+    uint32_t text_len;
     uint32_t button;
     uint32_t key;                       /* enum kui_key                       */
     uint32_t modifiers;
@@ -544,6 +590,23 @@ struct kui_event {
  * the KUI_HANDLED... bits; an unused event (a key no element took) is the
  * program's to handle. */
 uint32_t kui_event(kui_ui *ui, const struct kui_event *e);
+
+/* What a text control's message says (kui_msg.value). */
+#define KUI_EDIT_CHANGED  0             /* .text is the new text              */
+#define KUI_EDIT_SUBMIT   1             /* Enter in a one-line box (.text too) */
+#define KUI_TEXT_MAX      (256u * 1024u)
+
+/* The clipboard, which the platform provides (kui_run does in TK3; a test
+ * gives its own): get copies at most `size` bytes of the clipboard's text
+ * into `buffer` and returns how many, or a negative error; put replaces
+ * it, returning 0 or a negative error. */
+struct kui_clipboard {
+    uint32_t size;                      /* sizeof(struct kui_clipboard)       */
+    long   (*get)(void *user, char *buffer, size_t size);
+    int    (*put)(void *user, const char *text, size_t length);
+    void    *user;
+};
+void kui_set_clipboard(kui_ui *ui, const struct kui_clipboard *clipboard);
 
 /* Who made a message happen (docs/AI.md: every action says whose it is). */
 enum kui_source {
@@ -560,7 +623,13 @@ struct kui_msg {
     uint32_t source;                    /* enum kui_source                    */
     uint32_t agent;                     /* KUI_SOURCE_AGENT: the agent's id   */
     int64_t  value;                     /* check box, switch: the new state
-                                           (1 on, 0 off); radio: 1            */
+                                           (1 on, 0 off); radio: 1; a text:
+                                           KUI_EDIT_...; spin box: the value  */
+    const char *text;                   /* a text control: its text when the
+                                           message is taken (not NUL-ended:
+                                           text_len); valid until the next
+                                           event or kui_end: copy it          */
+    uint32_t text_len;
     int32_t  x, y;                      /* custom elements: pointer, in the
                                            element; else 0                    */
 };
@@ -590,6 +659,15 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
  * -ENOSPC the queue is full. */
 int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
                   uint32_t agent);
+
+/* Type into a text box or text area as if a person had (replacing its
+ * text with `text`, `length` bytes of UTF-8): it sends the change message
+ * with the source. 0; -ENOENT; -EPERM disabled, or a password box (agents
+ * never type passwords: TOOLKIT.md section 9); -ENOSYS not a text box;
+ * -E2BIG longer than its .max_length; -EINVAL not UTF-8, or control
+ * characters (a text area takes '\n'); -ENOSPC the queue is full. */
+int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
+                 enum kui_source source, uint32_t agent);
 
 /* The meaning tree of the last frame as versioned text (C1; "kui-meaning
  * 1"): one line per element - role, id, name, state, actions, rectangle -

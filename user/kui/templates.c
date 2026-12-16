@@ -34,6 +34,18 @@
  *            pill (6 points) with bold white text, the others grey with
  *            look's pill on hover; the track is kui_segmented's.
  *   spinner  a faint 3-point ring with a turning accent arc, 24 points.
+ * TK2c (DEFAULT_LOOK batches 1, 5, 6):
+ *   text box the decided B box: 32 points, 4-point corners, a faint face
+ *            with an edge and a stronger bottom hairline; hover a step
+ *            lighter; focused the face darkens and a 2-point accent line
+ *            runs along the bottom (no ring); 200 points wide unless given
+ *            a width. Search: a magnifier at the left.
+ *   password the text box with dots and an eye at the right that shows the
+ *            text while held (system-owned: never restyled).
+ *   text area Notepad's editing area: the editor colour, square, no edge,
+ *            look's focus ring.
+ *   spin box the text box with up and down chevrons stacked at its right;
+ *            the half under the pointer lights.
  */
 #include "kui/internal.h"
 
@@ -434,6 +446,125 @@ static const struct kui_part spinner_parts[] = {
       SETTERS(spinner_arc) },
 };
 
+/* ------------------------------------------------------------- text box -- */
+
+static const struct kui_setter box_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_SIZE, KUI_S_RADIUS_BOX),
+    KUI_SET(KUI_ST_HOT, KUI_ST_FOCUSED, KUI_PR_BACKGROUND, KUI_V_TOKEN, KUI_C_BOX_HOVER),
+    KUI_SET_TOKEN(KUI_ST_FOCUSED, KUI_PR_BACKGROUND, KUI_C_BOX_FOCUSED),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_BACKGROUND, KUI_C_BOX_OFF),
+};
+static const struct kui_setter box_hairline[] = {
+    KUI_SET(KUI_ST_FOCUSED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+    KUI_SET(KUI_ST_DISABLED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter box_focus_line[] = {
+    KUI_SET(0, KUI_ST_FOCUSED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter box_ink[] = {
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_DISABLED),
+};
+static const struct kui_setter quiet_ink[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_3),
+};
+static const struct kui_setter over_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 3),
+    KUI_SET_TOKEN(KUI_ST_OVER, KUI_PR_BACKGROUND, KUI_C_HOVER),
+};
+
+#define BOX_ROOT(min)                                                                \
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_NO_RING,                      \
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_BORDER) | B(KUI_PR_RADIUS),            \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_SIZED(KUI_S_BOX_HEIGHT),       \
+                     .min_width = (min), .background = KUI_TOKEN(KUI_C_BOX),          \
+                     .border = KUI_TOKEN(KUI_C_BOX_EDGE)),                           \
+      SETTERS(box_face) }
+#define BOX_ROW(gap_pt)                                                              \
+    { .kind = KUI_ROW, .depth = 1,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,   \
+                     .pad = { .left = 11, .right = 11 }, .gap = (gap_pt)) }
+#define BOX_EDITOR(d)                                                                \
+    { .kind = KUI_EDITOR, .depth = (d), .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT),    \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW), SETTERS(box_ink) }
+/* the bottom hairline and, focused, the accent line (look_sheets' m_field) */
+#define BOX_LINES                                                                    \
+    { .kind = KUI_ROW, .depth = 1,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_END,      \
+                     .pad = { .left = 2, .right = 2 }) },                            \
+    { .kind = KUI_BOX, .depth = 2,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(1),                      \
+                     .background = KUI_TOKEN(KUI_C_BOX_BOTTOM)),                     \
+      SETTERS(box_hairline) },                                                       \
+    { .kind = KUI_ROW, .depth = 1,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_END,      \
+                     .pad = { .left = 1, .right = 1 }) },                            \
+    { .kind = KUI_BOX, .depth = 2,                                                   \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(2),                      \
+                     .background = KUI_TOKEN(KUI_C_ACCENT)),                         \
+      SETTERS(box_focus_line) }
+
+static const struct kui_part field_parts[] = {
+    BOX_ROOT(200), BOX_ROW(0), BOX_EDITOR(2), BOX_LINES,
+};
+static const struct kui_part search_parts[] = {
+    BOX_ROOT(200), BOX_ROW(8),
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(14), .height = KUI_FIXED(14), .mark = KUI_MARK_SEARCH),
+      SETTERS(quiet_ink) },
+    BOX_EDITOR(2), BOX_LINES,
+};
+static const struct kui_part password_parts[] = {
+    BOX_ROOT(200),
+    { .kind = KUI_ROW, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                     .pad = { .left = 11, .right = 4 }, .gap = 6) },
+    BOX_EDITOR(2),
+    /* the eye: held, the password shows (core.c: KUI_PART_REVEAL) */
+    { .kind = KUI_STACK, .depth = 2, .flags = KUI_PART_REVEAL,
+      .props = PROPS(.width = KUI_FIXED(24), .height = KUI_FIXED(24), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER),
+      SETTERS(over_face) },
+    { .kind = KUI_MARK, .depth = 3,
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16), .mark = KUI_MARK_EYE),
+      SETTERS(quiet_ink) },
+    BOX_LINES,
+};
+
+/* ----------------------------------------------------------- text area -- */
+
+static const struct kui_part textarea_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_BORDER) |
+                                             B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .min_width = 200,
+                     .min_height = 100, .background = KUI_TOKEN(KUI_C_EDITOR)) },
+    { .kind = KUI_ROW, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .pad = KUI_EDGES(8)) },
+    BOX_EDITOR(2),
+};
+
+/* ------------------------------------------------------------ spin box -- */
+
+#define SPIN_HALF(flag, which)                                                       \
+    { .kind = KUI_STACK, .depth = 3, .flags = (flag),                                \
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_x = KUI_CENTER,   \
+                     .align_y = KUI_CENTER),                                         \
+      SETTERS(over_face) },                                                          \
+    { .kind = KUI_MARK, .depth = 4,                                                  \
+      .props = PROPS(.width = KUI_FIXED(10), .height = KUI_FIXED(10), .mark = (which)), \
+      SETTERS(icon_ink) }
+static const struct kui_part spinbox_parts[] = {
+    BOX_ROOT(100),
+    { .kind = KUI_ROW, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                     .pad = { .left = 11, .right = 3, .top = 3, .bottom = 3 }, .gap = 4) },
+    BOX_EDITOR(2),
+    { .kind = KUI_COLUMN, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(18), .height = KUI_GROW) },
+    SPIN_HALF(KUI_PART_UP, KUI_MARK_CHEVRON_UP),
+    SPIN_HALF(KUI_PART_DOWN, KUI_MARK_CHEVRON_DOWN),
+    BOX_LINES,
+};
+
 /* ------------------------------------------------------------- the list -- */
 
 #define TEMPLATE(n, list) { .size = sizeof(struct kui_template), .name = (n), .parts = (list), \
@@ -458,6 +589,11 @@ static const struct kui_template builtin[] = {
     TEMPLATE("slider", slider_parts),
     TEMPLATE("segment", segment_parts),
     TEMPLATE("spinner", spinner_parts),
+    TEMPLATE("field", field_parts),                    /* 18 */
+    TEMPLATE("field-search", search_parts),
+    TEMPLATE("password", password_parts),
+    TEMPLATE("textarea", textarea_parts),
+    TEMPLATE("spinbox", spinbox_parts),
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -478,6 +614,14 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
         return &builtin[16];
     case KUI_SPINNER:
         return &builtin[17];
+    case KUI_FIELD:
+        return &builtin[variant == KUI_FIELD_SEARCH ? 19 : 18];
+    case KUI_PASSWORD:
+        return &builtin[20];
+    case KUI_TEXTAREA:
+        return &builtin[21];
+    case KUI_SPINBOX:
+        return &builtin[22];
     case KUI_CHECKBOX:
         return &builtin[4];
     case KUI_SWITCH:

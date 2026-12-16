@@ -12,6 +12,9 @@
 #define KUITEST_SAMPLE_H
 
 #include "kui/kui.h"
+#ifdef KUI_HOST
+#include <string.h>
+#endif
 
 enum { SAMPLE_ADD = 1, SAMPLE_RESET, SAMPLE_SAVE, SAMPLE_DELETE, SAMPLE_CANVAS, SAMPLE_ROW };
 
@@ -397,6 +400,87 @@ static int sample_widgets_scene(kui_ui *ui, const struct kui_theme *theme, uint3
         return -ENOENT;
     struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
                               .x = l.x + 4, .y = l.y + 4 };
+    kui_event(ui, &move);
+    return 0;
+}
+
+/* --------------------------------------------------------- TK2c: text -- */
+
+enum { SAMPLE_NAME = 60, SAMPLE_FIND, SAMPLE_SECRET, SAMPLE_COPIES, SAMPLE_NOTES, SAMPLE_RO };
+
+struct sample_text {
+    const char *name, *find, *secret, *notes;
+    int32_t copies;
+};
+
+static void sample_text_view(kui_ui *ui, const struct sample_text *t)
+{
+    kui_column(ui, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(16), .gap = 10) {
+        kui_field(ui, t->name, KUI_KEY("name"), .name = "Name", .placeholder = "Your name",
+                  .msg = SAMPLE_NAME, .max_length = 40);
+        kui_field(ui, t->find, KUI_KEY("find"), .variant = KUI_FIELD_SEARCH, .name = "Search",
+                  .placeholder = "Search files", .msg = SAMPLE_FIND);
+        kui_password(ui, t->secret, KUI_KEY("secret"), .name = "Password", .msg = SAMPLE_SECRET);
+        kui_row(ui, KUI_KEY("row"), .gap = 10, .align_y = KUI_CENTER) {
+            kui_spinbox(ui, KUI_KEY("copies"), .value = t->copies, .min = 1, .max = 99,
+                        .name = "Copies", .msg = SAMPLE_COPIES, .width = KUI_FIXED(120));
+            kui_field(ui, "Read only", KUI_KEY("ro"), .flags = KUI_DISABLED, .msg = SAMPLE_RO,
+                      .width = KUI_FIXED(160));
+        }
+        kui_textarea(ui, t->notes, KUI_KEY("notes"), .name = "Notes", .msg = SAMPLE_NOTES,
+                     .height = KUI_FIXED(90));
+    }
+}
+
+static const struct sample_text sample_text_start = {
+    .name = "Ada Lovelace", .find = "", .secret = "hunter2",
+    .notes = "First line\nSecond line, a little longer than the first\nThird", .copies = 2,
+};
+
+static const struct sample_golden sample_text_goldens[] = {
+    { "kui-text-dark-100",  false, 100, 0x56e9c652806f5933ull },
+    { "kui-text-light-100", true,  100, 0x46dcd020a135ff53ull },
+    { "kui-text-dark-150",  false, 150, 0x3f3dce6a93044624ull },
+};
+#define SAMPLE_TEXT_GOLDENS (sizeof sample_text_goldens / sizeof sample_text_goldens[0])
+
+static kui_id sample_text_id(const char *key)
+{
+    kui_id id = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("text"));
+    if (strcmp(key, "copies") == 0 || strcmp(key, "ro") == 0)
+        id = kui_child_id(id, kui_key("row"));
+    return kui_child_id(id, kui_key(key));
+}
+
+/* The scene as its reference pictures show it: the name box focused with
+ * "ace" selected, the pointer over the spin box's upper half. */
+static int sample_text_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                             int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 440 * (int32_t)scale / 100;
+    *h = 340 * (int32_t)scale / 100;
+    kui_begin(ui, *w, *h);
+    sample_text_view(ui, &sample_text_start);
+    int e = kui_end(ui);
+    if (e != 0)
+        return e;
+    e = kui_act(ui, sample_text_id("name"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    if (e != 0)
+        return e;
+    struct kui_event key = { .size = sizeof key, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_END };
+    kui_event(ui, &key);
+    key.key = KUI_KEY_LEFT;
+    key.modifiers = KUI_MOD_SHIFT;
+    for (int i = 0; i < 3; i++)
+        kui_event(ui, &key);
+    struct gfx_rect sp;
+    if (!kui_rect_of(ui, sample_text_id("copies"), &sp))
+        return -ENOENT;
+    struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                              .x = sp.x + sp.w - 8, .y = sp.y + 8 };
     kui_event(ui, &move);
     return 0;
 }

@@ -51,6 +51,7 @@ struct kui_node {
     uint32_t setters, setter_count;     /* its own setters, in ui->setters    */
     uint16_t classes[KUI_ELEMENT_CLASSES];
     uint8_t  class_count;
+    uint32_t placeholder, placeholder_len;  /* a text control's, in the frame's text */
     /* layout */
     int32_t  nat_w, nat_h;              /* what the content asks for          */
     int32_t  content_h;                 /* KUI_SCROLL: its children's height  */
@@ -59,8 +60,22 @@ struct kui_node {
     struct gfx_rect vis;                /* r within clip                      */
 };
 
+/* A text control's editing state (edit.c), kept by id like a scroll
+ * position, made when first needed and wiped when the element goes. */
+struct kui_edit {
+    char    *text;                      /* the toolkit's copy, NUL-ended      */
+    uint32_t len, cap;                  /* bytes; cap includes the NUL        */
+    uint32_t caret, anchor;             /* byte offsets; selection [lo, hi)   */
+    int32_t  scroll_x, scroll_y;        /* pixels                             */
+    int32_t  goal_x;                    /* Up/Down keep this x; -1: none      */
+    uint32_t pending;                   /* edit messages not yet taken        */
+    bool     dirty;                     /* a spin box: typed, not yet sent    */
+    bool     secret;                    /* a password: wiped, never copied    */
+};
+
 struct kui_record {
     kui_id   id;                        /* 0: empty slot                      */
+    struct kui_edit *edit;              /* text controls: their editing state */
     int32_t  node;                      /* in the frame that owns the table   */
     int32_t  scroll_y, scroll_max;      /* pixels                             */
     struct gfx_rect shown;              /* vis when last drawn                */
@@ -126,6 +141,9 @@ struct kui_ui {
     /* input */
     kui_id   hot, pressed, focus;
     kui_id   slid;                      /* the slider that last sent a value  */
+    kui_id   over;                      /* the action part under the pointer  */
+    kui_id   reveal;                    /* the password whose eye is held     */
+    struct kui_clipboard clipboard;     /* the platform's; zeroed: none       */
     int64_t  slid_value;                /* ... and the value                  */
     bool     focus_visible;             /* the ring: keyboard use, not clicks */
     bool     window_active;
@@ -159,6 +177,27 @@ void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);
 const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
 int  kui__fail(struct kui_ui *ui, int error);
+
+/* core.c, for the other parts */
+int32_t kui__node_of(const struct kui_ui *ui, kui_id id);
+bool kui__post(struct kui_ui *ui, const struct kui_msg *m);
+void kui__changed(struct kui_ui *ui);
+
+/* edit.c */
+bool kui__is_text(uint8_t kind);
+struct kui_edit *kui__edit_of(struct kui_ui *ui, int32_t i);
+void kui__edit_free(struct kui_edit *e);
+void kui__edit_sync(struct kui_ui *ui);
+void kui__edit_scroll(struct kui_ui *ui);
+void kui__edit_taken(struct kui_ui *ui, kui_id element);
+void kui__edit_leave(struct kui_ui *ui, kui_id id);
+bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev);
+bool kui__edit_text(struct kui_ui *ui, int32_t c, const char *bytes, size_t length);
+void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool extend);
+void kui__spin_step(struct kui_ui *ui, int32_t c, int direction);
+uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part);
+void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t part,
+                     const struct kui_visual *v);
 
 /* layout.c: every pass, from the sizes to the clips */
 void kui__layout(struct kui_ui *ui);

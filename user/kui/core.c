@@ -156,6 +156,12 @@ struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n)
     return &ui->records.slots[n->record];
 }
 
+static int32_t node_of(const struct kui_ui *ui, kui_id id);
+int32_t kui__node_of(const struct kui_ui *ui, kui_id id)
+{
+    return node_of(ui, id);
+}
+
 static int32_t node_of(const struct kui_ui *ui, kui_id id)
 {
     if (!ui->ended || id == 0)
@@ -205,6 +211,10 @@ void kui_destroy(kui_ui *ui)
 {
     if (ui == NULL)
         return;
+    for (uint32_t i = 0; i < ui->records.capacity; i++)
+        kui__edit_free(ui->records.slots[i].edit);
+    for (uint32_t i = 0; i < ui->old_records.capacity; i++)
+        kui__edit_free(ui->old_records.slots[i].edit);
     free(ui->nodes);
     free(ui->text);
     free(ui->records.slots);
@@ -407,9 +417,20 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
             keep_text(ui, p->name, strlen(p->name), &n->name, &n->name_len);
         if (p->painter != NULL && kind == KUI_CUSTOM)
             n->painter = *p->painter;
+        if (p->placeholder != NULL && kui__is_text((uint8_t)kind))
+            keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
+                      &n->placeholder_len);
     }
-    if (part_key == 0)
+    if (kind == KUI_PASSWORD) {
+        /* the system's: drawn only by the built-in template, unstyled
+         * (TOOLKIT.md section 9: an app could otherwise fake one) */
+        n->p.template_id = 0;
+        n->p.background = n->p.border = n->p.color = (struct kui_color){ 0, 0 };
+        n->p.radius = 0;
+        n->p.font = 0;
+    } else if (part_key == 0) {
         kui__take_style(ui, index, p);  /* a part's style is its template's */
+    }
     return index;
 }
 
@@ -503,6 +524,8 @@ static void expand(struct kui_ui *ui, int32_t c)
         }
         if (part->flags & KUI_PART_RING)
             ui->nodes[c].ring = i;
+        if (part->flags & KUI_PART_NO_RING)  /* the template shows focus itself */
+            ui->nodes[c].ring = KUI_NONE;
         under[part->depth + 1] = i;
     }
 }
@@ -622,6 +645,16 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
 
 /* The same diff, adding to damage already collected (input between
  * frames: the damage of the last frame may not be painted yet). */
+static void diff_more(struct kui_ui *ui);
+
+/* Something changed how the last frame looks outside an event (an
+ * action): keep the caret in view and collect what to redraw. */
+void kui__changed(struct kui_ui *ui)
+{
+    kui__edit_scroll(ui);
+    diff_more(ui);
+}
+
 static void diff_more(struct kui_ui *ui)
 {
     struct gfx_damage before = ui->damage;
@@ -675,13 +708,17 @@ int kui_end(kui_ui *ui)
             r->scroll_y = was->scroll_y;
             r->shown = was->shown;
             r->look = was->look;
+            r->edit = was->edit;        /* moved, not shared */
+            was->edit = NULL;
             r->fresh = false;
         } else {
             r->fresh = true;
         }
     }
     ui->ended = true;
+    kui__edit_sync(ui);
     kui__layout(ui);
+    kui__edit_scroll(ui);
 
     /* state that points at elements that went away */
     if (node_of(ui, ui->hot) == KUI_NONE)
@@ -694,6 +731,11 @@ int kui_end(kui_ui *ui)
 
     struct gfx_damage unpainted = ui->damage;
     diff(ui, &ui->old_records);
+    /* the editing state of elements that went away: wiped and freed */
+    for (uint32_t i = 0; i < ui->old_records.capacity; i++) {
+        kui__edit_free(ui->old_records.slots[i].edit);
+        ui->old_records.slots[i].edit = NULL;
+    }
     for (uint32_t i = 0; i < unpainted.count; i++)
         gfx_damage_add(&ui->damage, unpainted.rects[i]);
     if (ui->everything)
@@ -748,6 +790,12 @@ static int32_t scroll_above(const struct kui_ui *ui, int32_t i)
         if (ui->nodes[i].kind == KUI_SCROLL)
             return i;
     return KUI_NONE;
+}
+
+static bool post(struct kui_ui *ui, const struct kui_msg *m);
+bool kui__post(struct kui_ui *ui, const struct kui_msg *m)
+{
+    return post(ui, m);
 }
 
 static bool post(struct kui_ui *ui, const struct kui_msg *m)
@@ -888,12 +936,38 @@ static int32_t next_focusable(const struct kui_ui *ui, int32_t from, bool backwa
     return KUI_NONE;
 }
 
+/* The part of control c under (x, y) that has an action of its own (a
+ * spin box's halves, a password's eye), or KUI_NONE. */
+static int32_t action_part_at(const struct kui_ui *ui, int32_t c, int32_t x, int32_t y)
+{
+    if (c == KUI_NONE)
+        return KUI_NONE;
+    for (int32_t i = (int32_t)ui->node_count - 1; i > c; i--) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (n->owner == c && n->part != NULL &&
+            (n->part->flags & (KUI_PART_UP | KUI_PART_DOWN | KUI_PART_REVEAL)) &&
+            gfx_rect_contains(n->vis, x, y))
+            return i;
+    }
+    return KUI_NONE;
+}
+
+void kui_set_clipboard(kui_ui *ui, const struct kui_clipboard *clipboard)
+{
+    if (clipboard == NULL || clipboard->size < sizeof *clipboard)
+        memset(&ui->clipboard, 0, sizeof ui->clipboard);
+    else
+        ui->clipboard = *clipboard;
+}
+
 uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
 {
     if (!ui->ended || ui->building || e == NULL || e->size < sizeof *e)
         return 0;
-    kui_id hot = ui->hot, pressed = ui->pressed, focus = ui->focus;
+    kui_id hot = ui->hot, pressed = ui->pressed, focus = ui->focus, over = ui->over;
+    kui_id shown_secret = ui->reveal;
     bool visible = ui->focus_visible, active = ui->window_active, moved = false;
+    bool edited = false;
     uint32_t result = 0, messages = ui->msg_count;
 
     switch (e->kind) {
@@ -906,8 +980,16 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
             break;
         }
+        if (held != KUI_NONE && kui__is_text(ui->nodes[held].kind) && ui->reveal == 0) {
+            kui__edit_pointer(ui, held, e->x, e->y, true);     /* selecting */
+            edited = true;
+            result |= KUI_HANDLED;
+            break;
+        }
         int32_t i = target_at(ui, e->x, e->y);
         ui->hot = i != KUI_NONE ? ui->nodes[i].id : 0;
+        int32_t part = action_part_at(ui, i, e->x, e->y);
+        ui->over = part != KUI_NONE ? ui->nodes[part].id : 0;
         break;
     }
     case KUI_EV_POINTER_LEAVE:
@@ -927,6 +1009,17 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->slid = 0;           /* a new drag sends its first value */
                 slide(ui, i, slider_value_at(ui, &ui->nodes[i], e->x), KUI_SOURCE_PERSON, 0);
             }
+            if (kui__is_text(ui->nodes[i].kind)) {
+                int32_t part = action_part_at(ui, i, e->x, e->y);
+                uint8_t act = part != KUI_NONE ? ui->nodes[part].part->flags : 0;
+                if (act & KUI_PART_REVEAL)
+                    ui->reveal = ui->nodes[i].id;          /* while held */
+                else if (act & (KUI_PART_UP | KUI_PART_DOWN))
+                    kui__spin_step(ui, i, (act & KUI_PART_UP) ? 1 : -1);
+                else
+                    kui__edit_pointer(ui, i, e->x, e->y, false);
+                edited = true;
+            }
             result |= KUI_HANDLED;
         }
         break;
@@ -935,8 +1028,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
+        ui->reveal = 0;
         if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
-            ui->nodes[i].kind != KUI_SLIDER) {   /* a slider sent while dragged */
+            ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
+            !kui__is_text(ui->nodes[i].kind)) {   /* a press in a text box edits */
             if (ui->nodes[i].p.msg != 0)
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
@@ -946,8 +1041,19 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_WHEEL: {
-        int32_t s = scroll_above(ui, topmost_at(ui, e->x, e->y));
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
+        int32_t under = target_at(ui, e->x, e->y);
+        if (under != KUI_NONE && ui->nodes[under].kind == KUI_TEXTAREA && delta != 0) {
+            struct kui_edit *ed = kui__edit_of(ui, under);
+            if (ed != NULL) {               /* kept in range by kui__edit_scroll */
+                int64_t by = ed->scroll_y + delta * 3 * kui__px(ui, 16);
+                ed->scroll_y = (int32_t)(by < 0 ? 0 : by > KUI_PX_LIMIT ? KUI_PX_LIMIT : by);
+                edited = true;
+                result |= KUI_HANDLED;
+            }
+            break;
+        }
+        int32_t s = scroll_above(ui, topmost_at(ui, e->x, e->y));
         if (s != KUI_NONE && delta != 0) {
             moved = scroll_by(ui, s, delta * 3 * kui__px(ui, 16));
             result |= KUI_HANDLED;
@@ -959,7 +1065,12 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     }
     case KUI_EV_KEY_DOWN: {
         int32_t f = node_of(ui, ui->focus);
-        if (e->key == KUI_KEY_TAB && !(e->modifiers & (KUI_MOD_CTRL | KUI_MOD_ALT))) {
+        if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
+            !(ui->nodes[f].p.flags & KUI_DISABLED) && kui__edit_key(ui, f, e)) {
+            ui->focus_visible = true;
+            edited = true;
+            result |= KUI_HANDLED;
+        } else if (e->key == KUI_KEY_TAB && !(e->modifiers & (KUI_MOD_CTRL | KUI_MOD_ALT))) {
             /* with nothing focused, Tab starts at the first element and
              * Shift+Tab at the last (from the root, index 0, either way) */
             int32_t from = f != KUI_NONE ? f : 0;
@@ -1003,7 +1114,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             }
             result |= KUI_HANDLED;
         } else if ((e->key == KUI_KEY_ENTER || e->key == KUI_KEY_SPACE) && f != KUI_NONE &&
-                   e->modifiers == 0) {
+                   e->modifiers == 0 && !kui__is_text(ui->nodes[f].kind)) {
             ui->focus_visible = true;
             if (ui->nodes[f].p.msg != 0)
                 press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);
@@ -1027,15 +1138,32 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         ui->window_active = false;
         ui->pressed = 0;
         ui->hot = 0;
+        ui->reveal = 0;
+        ui->over = 0;
         break;
+    case KUI_EV_TEXT: {
+        int32_t f = node_of(ui, ui->focus);
+        if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
+            !(ui->nodes[f].p.flags & KUI_DISABLED) && e->text != NULL &&
+            kui__edit_text(ui, f, e->text, e->text_len)) {
+            edited = true;
+            result |= KUI_HANDLED;
+        }
+        break;
+    }
     default:
         return 0;
     }
     if (e->kind != KUI_EV_FOCUS_LOST)
         ui->window_active = true;
 
-    if (moved || hot != ui->hot || pressed != ui->pressed || focus != ui->focus ||
-        visible != ui->focus_visible || active != ui->window_active)
+    if (focus != ui->focus && focus != 0)
+        kui__edit_leave(ui, focus);         /* a spin box's typing counts */
+    if (edited || focus != ui->focus)
+        kui__edit_scroll(ui);
+    if (moved || edited || hot != ui->hot || pressed != ui->pressed || focus != ui->focus ||
+        visible != ui->focus_visible || active != ui->window_active || over != ui->over ||
+        shown_secret != ui->reveal)
         diff_more(ui);
     if (!gfx_damage_empty(&ui->damage))
         result |= KUI_REDRAW;
@@ -1051,6 +1179,16 @@ bool kui_message(kui_ui *ui, struct kui_msg *out)
     *out = ui->messages[ui->msg_head];
     ui->msg_head = (ui->msg_head + 1) % KUI_MAX_MESSAGES;
     ui->msg_count--;
+    kui__edit_taken(ui, out->element);      /* one fewer edit on its way */
+    if (out->text != NULL) {
+        /* a text message: its text is filled in now, not when it was sent -
+         * the buffer may have grown (and moved) since. */
+        int32_t i = node_of(ui, out->element);
+        const struct kui_edit *e = i != KUI_NONE ? ui->records.slots[ui->nodes[i].record].edit
+                                                 : NULL;
+        out->text = e != NULL && e->text != NULL ? e->text : "";
+        out->text_len = e != NULL && e->text != NULL ? e->len : 0;
+    }
     return true;
 }
 
@@ -1074,13 +1212,16 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
         return -EPERM;
     switch (action) {
     case KUI_ACT_PRESS:
-        if (!kui__interactive(n) || n->p.msg == 0 || n->kind == KUI_SLIDER)
+        if (!kui__interactive(n) || n->p.msg == 0 || n->kind == KUI_SLIDER ||
+            kui__is_text(n->kind))      /* text: kui_act_text; a spin box: its keys */
             return -ENOSYS;
         return press(ui, i, source, agent, 0, 0) ? 0 : -ENOSPC;
     case KUI_ACT_FOCUS:
         if (!kui__focusable(n))
             return -ENOSYS;
         if (ui->focus != id) {
+            if (ui->focus != 0)
+                kui__edit_leave(ui, ui->focus);
             ui->focus = id;
             ui->focus_visible = true;
             reveal(ui, i);

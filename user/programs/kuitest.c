@@ -155,8 +155,37 @@ int main(int argc, char **argv)
         }
         kui_destroy(ui);
     }
+    /* TK2c: text */
+    for (size_t g = 0; g < SAMPLE_TEXT_GOLDENS; g++) {
+        const struct sample_golden *gold = &sample_text_goldens[g];
+        kui_ui *ui = NULL;
+        int e = kui_create(NULL, &ui);
+        if (e < 0) {
+            fail("kui_create", e);
+            continue;
+        }
+        int32_t w = 0, h = 0;
+        e = sample_text_scene(ui, gold->light ? &light : &dark, gold->scale, &w, &h);
+        if (e < 0) {
+            fail(gold->name, e);
+            kui_destroy(ui);
+            continue;
+        }
+        struct gfx_surface s;
+        e = gfx_surface_alloc(&s, w, h);
+        if (e < 0) {
+            fail("gfx_surface_alloc", e);
+        } else {
+            kui_paint(ui, &s, true);
+            if (golden_check("kuitest", gold->name, &s, gold->hash) < 0)
+                failures++;
+            gfx_surface_free(&s);
+        }
+        kui_destroy(ui);
+    }
     if (failures == 0)
         printf("kuitest: all checks passed (%u pictures)\n",
-               (unsigned)(SAMPLE_GOLDENS + SAMPLE_CONTROL_GOLDENS + SAMPLE_WIDGET_GOLDENS));
+               (unsigned)(SAMPLE_GOLDENS + SAMPLE_CONTROL_GOLDENS + SAMPLE_WIDGET_GOLDENS +
+                          SAMPLE_TEXT_GOLDENS));
     return failures;
 }

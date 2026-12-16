@@ -105,6 +105,10 @@ static const char *role(uint8_t kind)
     case KUI_SLIDER: return "slider";
     case KUI_SEGMENT: return "segment";
     case KUI_SPINNER: return "busy";
+    case KUI_FIELD:  return "textbox";
+    case KUI_TEXTAREA: return "textarea";
+    case KUI_PASSWORD: return "password";
+    case KUI_SPINBOX: return "spinbox";
     default:         return "group";
     }
 }
@@ -151,8 +155,11 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
              n->kind == KUI_SEGMENT) && n->p.checked)
             item(&o, &first, " state=", "checked");
         first = true;
-        if (kui__interactive(n) && n->p.msg != 0)
-            item(&o, &first, " actions=", n->kind == KUI_SLIDER ? "set" : "press");
+        if (kui__interactive(n) && n->p.msg != 0 && n->kind != KUI_PASSWORD)
+            item(&o, &first, " actions=", n->kind == KUI_SLIDER ? "set"
+                                         : n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA
+                                           ? "type" : n->kind == KUI_SPINBOX ? "step"
+                                           : "press");
         if (kui__focusable(n))
             item(&o, &first, " actions=", "focus");
         if (n->kind == KUI_SCROLL) {
@@ -160,8 +167,17 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             addf(&o, " scroll=%d/%d", (int)r->scroll_y, (int)r->scroll_max);
         }
         addf(&o, " at=%d,%d,%d,%d", (int)n->r.x, (int)n->r.y, (int)n->r.w, (int)n->r.h);
-        if (n->kind == KUI_PROGRESS || n->kind == KUI_SLIDER)
+        if (n->kind == KUI_PROGRESS || n->kind == KUI_SLIDER || n->kind == KUI_SPINBOX)
             addf(&o, " value=%d/%d-%d", (int)n->p.value, (int)n->p.min, (int)n->p.max);
+        if (n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA) {
+            /* the text as the person sees it (a password's never) */
+            const struct kui_edit *e = ui->records.slots[n->record].edit;
+            adds(&o, " text=");
+            if (e != NULL)
+                quoted(&o, e->text, e->len);
+            else
+                quoted(&o, kui__text(ui, n), n->text_len);
+        }
         adds(&o, "\n");
     }
     if (size > 0)
