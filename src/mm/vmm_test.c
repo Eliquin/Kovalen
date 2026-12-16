@@ -839,7 +839,11 @@ static struct {
         uint64_t reads;                 /* atomic: the main side waits on it */
         uint64_t old_after_purge;       /* the old bytes after the purge     */
         uint64_t new_seen;              /* the next owner's bytes: a leak    */
-        uint64_t wrong;                 /* anything else                     */
+        uint64_t wrong;                 /* anything else, before the purge   */
+        uint64_t elsewhere;             /* after the purge: the ADDRESS was
+                                         * given to another allocation and
+                                         * shows its bytes - not our frame
+                                         * (it holds only OLD, then NEW)     */
         uint64_t early_faults;          /* faults before the free            */
         uint64_t faults_freed;          /* faults between free and purge     */
         uint64_t old_freed;             /* old bytes between free and purge  */
@@ -865,6 +869,8 @@ static int stale_reader(void *argument)
         stale.reader[me].cpus_seen |= 1ull << (cpu % 64);
         if (err == 0 && value == STALE_NEW)
             stale.reader[me].new_seen++;
+        else if (err == 0 && value != STALE_OLD && phase >= STALE_PURGED)
+            stale.reader[me].elsewhere++;
         else if (err == 0 && value != STALE_OLD)
             stale.reader[me].wrong++;
         else if (err == 0 && phase >= STALE_PURGED)
@@ -977,9 +983,10 @@ KTEST(vmm_no_cpu_sees_a_freed_frame_through_a_stale_translation)
         cpus_seen |= stale.reader[i].cpus_seen;
         old_freed += stale.reader[i].old_freed;
         faults_freed += stale.reader[i].faults_freed;
-        kprintf(" [%lu reads; after the free %lu old, %lu faults; after the purge %lu faults]",
+        kprintf(" [%lu reads; after the free %lu old, %lu faults; after the purge %lu faults,"
+                " %lu reused elsewhere]",
                 stale.reader[i].reads, stale.reader[i].old_freed, stale.reader[i].faults_freed,
-                stale.reader[i].faults_after_purge);
+                stale.reader[i].faults_after_purge, stale.reader[i].elsewhere);
     }
     uint32_t on_cpus = 0;
     for (uint64_t m = cpus_seen; m != 0; m &= m - 1)
