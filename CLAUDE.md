@@ -282,13 +282,15 @@ In short:
   space; `fetch https://`; tests, 4 fuzzers. Full `make test` ran to the
   release image (kernel 1276/1276, IOMMU 568/568, host checks); the
   Secure Boot test and later checks did NOT run (owner waived). The
-  release image the owner got is unsigned (no key in that session).
+  owner got a signed release image of 218db20 (signature checked with
+  sbverify; not booted with Secure Boot on before sending).
   Open: K477-K480; the Legion checks in PLAN.md's G7c entry.
 - **Next: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h). The
   owner wants the default look of every control decided first, control
   by control, from rendered options (today's look and an Argus-style
-  one), written down as the default template.
+  one), written down as the default template: docs/DEFAULT_LOOK.md
+  (batch 1 decided; tools/look_sheets.c draws the sheets).
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 

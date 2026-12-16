@@ -37,9 +37,11 @@ of them.
 | Radio button | **A** | Task Manager's: an 18 px circle, outline when off; on: accent with a white dot |
 | Switch | **A** | `look_switch`: 40 x 22 pill, a white knob; on: accent |
 
-**Open (asked 16 December 2026): one accent and one focus ring.** A
-window has one accent colour and one keyboard-focus style. The A choices
-use Kovalen's blue `#2D7DD2` with white marks and look's blue focus ring;
-the B text box and check box were drawn by Argus in `#4CC2FF` with dark
-marks and a white ring. Proposed: the B shapes in Kovalen's accent and
-focus ring (sheet `1-decided`, bottom rows).
+**One accent and one focus ring (decided 16 December 2026: Kovalen's
+colours).** A window has one accent colour and one keyboard-focus style,
+for every control: Kovalen's blue `#2D7DD2` (`LOOK_ACCENT`, hover
+`#3B8BE0`, pressed `#256CB8`) with white marks and text on it, and look's
+blue focus ring. The B text box and check box keep Argus's shapes but take
+these colours (sheet `1-decided`, bottom rows): the text box's focused
+bottom line and the checked box are `#2D7DD2`, the check mark white.
+Argus's `#4CC2FF`, its dark marks and its white ring are not used.
