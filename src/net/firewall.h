@@ -257,6 +257,11 @@ void firewall_test_clock_start(void);
 void firewall_test_clock_advance(uint64_t ms);
 void firewall_test_clock_stop(void);
 void firewall_test_network(const struct net_fw_network *n);
+/* Tests: wait (up to timeout_ms) until the firewall thread has nothing
+ * left to save - a rule a test added or removed is written in the
+ * background, which a test measuring the whole system's memory must not
+ * see half done. */
+void firewall_test_settle(uint32_t timeout_ms);
 /* Tests: are two sets of networks the same by identity (gateway MAC, and
  * the Wi-Fi name where both know it)? What "another network" means for
  * forgetting the guard's blocks. */

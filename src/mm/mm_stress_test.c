@@ -23,6 +23,7 @@
 #include "mm/vmm.h"
 #include "mm/dma.h"
 #include "mm/memory.h"
+#include "net/firewall.h"
 #include "sched/thread.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -234,6 +235,10 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     struct mm_counts before, after, again;
     /* At rest: two readings 20 ms apart agree (up to 2 s; if the kernel
      * never rests, the last reading is used and the check below says). */
+    /* Background work the tests before left behind first: the firewall
+     * writes a rule a test added in its own thread, after the test (two
+     * full runs saw its buffers in these counts, 16 December 2026). */
+    firewall_test_settle(5000);
     read_counts(&before);
     for (int tries = 0; tries < 100; tries++) {
         thread_sleep_ms(20);

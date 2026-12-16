@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "mm/vmm.h"
 #include "mm/pmm.h"
+#include "net/firewall.h"
 #include "mm/memory.h"
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
@@ -231,6 +232,7 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
     /* Use up almost all RAM, keep 8 pages free, then ask vmm_alloc for 64.
      * It must fail AND give back the pages it had already taken. */
     struct vmm_stats vbefore, vafter;
+    firewall_test_settle(5000);         /* no save of an earlier test's rule meanwhile */
     vmm_get_stats(&vbefore);
     /* (The page cache gives nothing back meanwhile: the counts are exact.) */
     pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);

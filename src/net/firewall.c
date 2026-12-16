@@ -1844,6 +1844,14 @@ void firewall_test_app(const char *app)
 void firewall_test_clock_start(void)
 {
     __atomic_store_n(&test_offset, 0, __ATOMIC_RELEASE);
+    /* The refusal audit's window was timed by an earlier test's clock
+     * (perhaps far ahead): a test starting the clock starts with a fresh
+     * window, so a test run twice in one boot sees what it saw once. */
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.refusal_window = 0;
+    fw.refusals_in_window = 0;
+    fw.refusals_unsaid = 0;
+    spin_unlock_irqrestore(&fw_lock, flags);
 }
 
 void firewall_test_clock_advance(uint64_t ms)
@@ -1885,13 +1893,21 @@ static bool store_folder_ready(void)
 /* Read the file (as root; firewall thread). 0, or an error: try later. */
 static int store_load(void)
 {
+    /* The folder first, with nothing allocated: until root's home exists
+     * (no login yet, or a test machine) this runs every FIREWALL_RETRY_MS,
+     * and a multi-page buffer taken and given back each time is work for
+     * nothing - and it moved the memory tests' system-wide counts under
+     * them (two full runs, 16 December 2026). */
+    struct cred saved = cred_begin_system_work();
+    bool ready = store_folder_ready();
+    cred_end_system_work(saved);
+    if (!ready)
+        return -ENOENT;
     struct firewall_saved *file = kmalloc(sizeof *file);
     if (file == NULL)
         return -ENOMEM;
-    struct cred saved = cred_begin_system_work();
-    int err = store_folder_ready() ? 0 : -ENOENT;
-    if (err == 0)
-        err = firewall_store_read(FIREWALL_STORE_PATH, file);
+    saved = cred_begin_system_work();
+    int err = firewall_store_read(FIREWALL_STORE_PATH, file);
     cred_end_system_work(saved);
     bool had_file = err == 0;
     if (err == -ENOENT && exists("/home/root/Settings")) {
@@ -2008,6 +2024,21 @@ static int store_save(void)
 
 /* The firewall thread: loads the rules when /home is (newly) there,
  * saves them when they changed. Sleeps FIREWALL_RETRY_MS or until woken. */
+/* The thread is writing firewall.conf (firewall_test_settle). */
+static bool saving;
+
+void firewall_test_settle(uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0; waited < timeout_ms; waited += 10) {
+        uint64_t flags = spin_lock_irqsave(&fw_lock);
+        bool busy = fw.unsaved || fw.kick;
+        spin_unlock_irqrestore(&fw_lock, flags);
+        if (!busy && !__atomic_load_n(&saving, __ATOMIC_ACQUIRE))
+            return;
+        thread_sleep_ms(10);
+    }
+}
+
 static int firewall_thread(void *unused)
 {
     (void)unused;
@@ -2032,8 +2063,11 @@ static int firewall_thread(void *unused)
                     spin_unlock_irqrestore(&fw_lock, flags);
                 }
             }
-            if (err == 0 && unsaved)
+            if (err == 0 && unsaved) {
+                __atomic_store_n(&saving, true, __ATOMIC_RELEASE);
                 err = store_save();
+                __atomic_store_n(&saving, false, __ATOMIC_RELEASE);
+            }
             if (err == 0) {
                 set_store_text(homes[0] ? FIREWALL_STORE_PATH
                                         : FIREWALL_STORE_PATH " (in memory)");
