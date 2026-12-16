@@ -1081,11 +1081,160 @@ static void sheet_progress(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 4 -- */
+
+/* A small window in the decided look, with the sizes of one option:
+ * tool bar, sidebar width, nav item height, page margin, row height. */
+struct density {
+    const char *name;
+    int32_t bar_h, side_w, nav_h, margin, row_h;
+};
+
+static void mini_window(struct gfx_surface *s, struct gfx_rect w, const struct density *d)
+{
+    gfx_fill_rect(s, w, LOOK_WINDOW);
+    gfx_fill_rect(s, gfx_rect_make(w.x, w.y, w.w, d->bar_h), LOOK_TOOLBAR);
+    gfx_draw_hline(s, w.x, w.y + d->bar_h - 1, w.w, gfx_rgba(0, 0, 0, 0x60));
+    tool_a(s, w.x + 8, w.y + (d->bar_h - 32) / 2, "New", false);
+    tool_a(s, w.x + 80, w.y + (d->bar_h - 32) / 2, "Open", false);
+    struct gfx_rect side = gfx_rect_make(w.x, w.y + d->bar_h, d->side_w, w.h - d->bar_h - 28);
+    gfx_fill_rect(s, side, LOOK_SIDEBAR);
+    static const char *const nav[] = { "Processes", "Performance", "Services" };
+    for (int i = 0; i < 3; i++) {
+        struct gfx_rect r = gfx_rect_make(side.x + 8, side.y + 8 + i * (d->nav_h + 4),
+                                          side.w - 16, d->nav_h);
+        look_nav_item(s, r, i == 0 ? LOOK_ON : 0);
+        gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 12, r.h), nav[i],
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+    }
+    int32_t x = side.x + side.w + d->margin, cw = w.x + w.w - d->margin - x;
+    int32_t y = side.y + d->margin;
+    head_a(s, gfx_rect_make(x, y, cw, 28), H_SORTED);
+    y += 28;
+    for (int i = 0; i < 5 && y + d->row_h <= side.y + side.h; i++, y += d->row_h)
+        list_a1(s, gfx_rect_make(x, y, cw, d->row_h), i == 1 ? R_SELECTED : R_NORMAL);
+    struct gfx_rect st = gfx_rect_make(w.x, w.y + w.h - 28, w.w, 28);
+    gfx_fill_rect(s, st, LOOK_TOOLBAR);
+    gfx_draw_hline(s, st.x, st.y, st.w, LOOK_SEPARATOR);
+    gfx_draw_text_in(s, f11, gfx_rect_make(st.x + 10, st.y, st.w - 20, st.h),
+                     "152 processes", GFX_ALIGN_LEFT, LOOK_TEXT_2);
+}
+
+static void sheet_sizes(const char *out)
+{
+    static const struct density opts[] = {
+        { "A  compact (Task Manager today): bar 48, sidebar 200, item 36, margin 12, rows 28",
+          48, 200, 36, 12, 28 },
+        { "B  standard (most apps): bar 48, sidebar 212, item 36, margin 16, rows 30",
+          48, 212, 36, 16, 30 },
+        { "C  roomy (Settings, Fluent): bar 56, sidebar 240, item 40, margin 24, rows 32",
+          56, 240, 40, 24, 32 },
+    };
+    int32_t ww = 640, wh = 300, w = 16 + ww + 16, h = 40 + 3 * (wh + 40) + 8;
+    struct sheet sh;
+    uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
+    if (pixels == NULL || !gfx_surface_init(&sh.s, pixels, w, h, w))
+        exit(1);
+    sh.name = "4-sizes";
+    gfx_clear(&sh.s, gfx_rgb(0x18, 0x18, 0x18));
+    gfx_draw_text(&sh.s, f16b, 16, 12, "Window sizes: one choice for every app (the same "
+                  "controls, three densities)", LOOK_TEXT);
+    for (int i = 0; i < 3; i++) {
+        int32_t y = 40 + i * (wh + 40);
+        gfx_draw_text(&sh.s, f13b, 16, y + 8, opts[i].name, LOOK_TEXT);
+        mini_window(&sh.s, gfx_rect_make(16, y + 32, ww, wh), &opts[i]);
+    }
+    sheet_end(&sh, out);
+}
+
+static void sheet_type(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "4-type", "Text sizes (Inter; the same font everywhere)", 330);
+    struct gfx_rect a = panel(&sh, 0, "A  today's five named sizes, and one more", 330,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  A, plus the sizes apps use without a name", 330,
+                              LOOK_WINDOW);
+    struct row { const char *name; enum gfx_font_style style; int32_t size; const char *text; };
+    static const struct row base[] = {
+        { "caption 11", GFX_FONT_SANS, 11, "Hints, status bars, headers" },
+        { "body 13", GFX_FONT_SANS, 13, "Nearly everything" },
+        { "strong 13", GFX_FONT_SANS_BOLD, 13, "Labels that matter" },
+        { "subtitle 16", GFX_FONT_SANS_BOLD, 16, "Dialog titles" },
+        { "title 20", GFX_FONT_SANS_BOLD, 20, "Page titles" },
+        { "display 28", GFX_FONT_SANS_BOLD, 28, "42 %  (big readouts)" },
+    };
+    static const struct row extra[] = {
+        { "title 20 regular", GFX_FONT_SANS, 20, "Calendar's dates" },
+        { "display 28 regular", GFX_FONT_SANS, 28, "3.14159" },
+    };
+    for (int panel_i = 0; panel_i < 2; panel_i++) {
+        struct gfx_rect p = panel_i ? b : a;
+        int32_t y = p.y + 14;
+        int count = 6 + (panel_i ? 2 : 0);
+        for (int i = 0; i < count; i++) {
+            const struct row *r = i < 6 ? &base[i] : &extra[i - 6];
+            const struct gfx_font *f = gfx_font_get(r->style, r->size);
+            gfx_draw_text(&sh.s, f11, p.x + 14, y + (f->line_height - 14) / 2, r->name,
+                          i >= 6 ? LOOK_WARNING : LOOK_TEXT_3);
+            gfx_draw_text(&sh.s, f, p.x + 140, y, r->text, LOOK_TEXT);
+            y += f->line_height + 8;
+        }
+    }
+    gfx_draw_text(&sh.s, f11, a.x + 14, a.y + a.h - 22, "Numbers in tables and readouts "
+                  "use fixed-width digits in both (Argus' idea)", LOOK_TEXT_3);
+    sheet_end(&sh, out);
+}
+
+/* A legend and a small curve per resource colour. */
+static void palette_panel(struct gfx_surface *s, struct gfx_rect p, const char *const *names,
+                          const uint32_t *colors, int count)
+{
+    for (int i = 0; i < count; i++) {
+        int32_t y = p.y + 16 + i * 34;
+        gfx_fill_round_rect(s, gfx_rect_make(p.x + 14, y + 3, 12, 12), 3, colors[i]);
+        gfx_draw_text(s, f13, p.x + 34, y, names[i], LOOK_TEXT);
+        int32_t gx = p.x + 150, gw = p.w - 170;
+        int32_t prev_y = y + 18;
+        for (int k = 1; k <= 20; k++) {
+            int32_t x0 = gx + (k - 1) * gw / 20, x1 = gx + k * gw / 20;
+            int32_t ny = y + 4 + (int32_t)(((k * 37 + i * 53) % 17));
+            gfx_draw_line_smooth(s, (float)x0, (float)prev_y, (float)x1, (float)ny, 1.6f,
+                                 colors[i]);
+            prev_y = ny;
+        }
+    }
+}
+
+static void sheet_resources(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "4-resources", "One colour per resource, the same in every app (Task "
+               "Manager, System Monitor)", 230);
+    struct gfx_rect a = panel(&sh, 0, "A  today (Task Manager's graphs)", 230, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Argus's (chosen to work for red-green colour "
+                              "blindness)", 230, LOOK_WINDOW);
+    static const char *const names_a[] = { "CPU", "Memory", "Disk", "Network", "Sound",
+                                           "GPU (none today)" };
+    const uint32_t colors_a[] = { gfx_rgb(0x2D, 0x7D, 0xD2), gfx_rgb(0xA8, 0x6B, 0xE0),
+                                  gfx_rgb(0x4C, 0xC3, 0x6E), gfx_rgb(0xE8, 0x9A, 0x3C),
+                                  gfx_rgb(0xE0, 0x5C, 0x8A), gfx_rgb(0x60, 0x60, 0x60) };
+    static const char *const names_b[] = { "CPU", "Memory", "Disk", "Network", "GPU",
+                                           "Temperature" };
+    const uint32_t colors_b[] = { gfx_rgb(0x46, 0xCF, 0xF4), gfx_rgb(0x9B, 0x8C, 0xFF),
+                                  gfx_rgb(0xF4, 0xB4, 0x46), gfx_rgb(0x4F, 0xD1, 0x8B),
+                                  gfx_rgb(0xFF, 0x7A, 0xA8), gfx_rgb(0xFF, 0x8B, 0x66) };
+    palette_panel(&sh.s, a, names_a, colors_a, 6);
+    palette_panel(&sh.s, b, names_b, colors_b, 6);
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
-                      strcmp(argv[3], "3") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3\n");
+                      strcmp(argv[3], "3") != 0 &&
+                      strcmp(argv[3], "4") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -1093,6 +1242,12 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "4") == 0) {
+        sheet_sizes(argv[2]);
+        sheet_type(argv[2]);
+        sheet_resources(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "3") == 0) {
         sheet_bars(argv[2]);
         sheet_menu(argv[2]);
