@@ -31,6 +31,13 @@
  *   [clock]         show_seconds     bool   the panel's clock shows them
  *   [clock]         show_date        bool   the Pantheon panel shows the
  *                                           day and date before the time
+ *   [launcher]      show_pinned      bool   the Applications launcher
+ *                                           lists the pinned apps at its
+ *                                           right (default on)
+ *   [launcher]      view             "grid" (default) or "list": how
+ *                                           the launcher shows the apps
+ *                                           (the launcher's own toggle
+ *                                           writes it)
  *
  * The [mouse] and [keyboard] keys are the kernel's input configuration
  * (abi/input.h, SYS_INPUT_CONFIG), which is not kept on any disk: the

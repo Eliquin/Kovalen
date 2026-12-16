@@ -7,6 +7,9 @@
  *                       "classic":  a Windows 7 taskbar along the bottom
  *   layout.window_list  how the Pantheon panel lists the open apps:
  *                       "titles" (icons and titles) or "icons"
+ *   launcher.show_pinned  the Applications launcher's Pinned list at its
+ *                       right (bool, on by default); the launcher itself
+ *                       keeps launcher.view ("grid" or "list")
  *
  * Writing them is all it takes: the desktop reads its settings again
  * every two seconds (desktop/main.c) and rebuilds itself. The choice is
@@ -15,7 +18,7 @@
  */
 #include "settingsapp.h"
 
-enum { ID_STYLE = 1, ID_WINDOW_LIST };
+enum { ID_STYLE = 1, ID_WINDOW_LIST, ID_PINNED };
 
 static bool pantheon(void)
 {
@@ -27,6 +30,11 @@ static bool icons_only(void)
 {
     return strcmp(settings_get_string(app.desktop, "layout", "window_list", "titles"),
                   "icons") == 0;
+}
+
+static bool pinned_shown(void)
+{
+    return settings_get_bool(app.desktop, "launcher", "show_pinned", true);
 }
 
 static void enter(void)
@@ -137,6 +145,18 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     ui_segmented(s, x + w - 14, row.y + row.h / 2, ID_WINDOW_LIST, labels, 2,
                  icons_only() ? 1 : 0, is_pantheon);
     y += card.h + 12;
+
+    y = draw_heading(s, x, y, w, "Applications launcher");
+    card = gfx_rect_make(x, y, w, ROW_H + 8);
+    draw_card(s, card);
+    row = gfx_rect_make(x, y + 4, w, ROW_H);
+    draw_row(s, gfx_rect_make(row.x, row.y, w - 80, row.h), "Pinned apps beside the apps",
+             is_pantheon ? "A list of the apps you pinned, at the launcher's right"
+                         : "Only in the Pantheon layout",
+             NULL);
+    ui_switch(s, x + w - 14, row.y + row.h / 2, ID_PINNED, pinned_shown(), is_pantheon);
+    anchor_add("Applications launcher", card);
+    y += card.h + 12;
     y = draw_note(s, x, y, w,
                   "The desktop shows a change within two seconds. You can also right-click "
                   "the panel or the taskbar to switch the layout.");
@@ -155,6 +175,9 @@ static void activate(int id, int value)
             return;
         settings_set_string(app.desktop, "layout", "window_list", value == 1 ? "icons" : "titles");
         app_save_desktop();
+    } else if (id == ID_PINNED && pantheon()) {
+        settings_set_bool(app.desktop, "launcher", "show_pinned", !pinned_shown());
+        app_save_desktop();
     }
     app_redraw();
 }
@@ -165,7 +188,8 @@ const struct page page_appearance = {
     .keywords = "Desktop layout|Pantheon=Desktop layout|Classic=Desktop layout|"
                 "Taskbar=Desktop layout|Start menu=Desktop layout|Look=Desktop layout|"
                 "Panel|Open apps|Icons only=Open apps|Icons and titles=Open apps|"
-                "Window list=Open apps",
+                "Window list=Open apps|Applications launcher|Pinned apps=Applications launcher|"
+                "Start menu pins=Applications launcher",
     .icon = ICON_APPEARANCE,
     .enter = enter,
     .draw = draw,
