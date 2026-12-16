@@ -121,8 +121,19 @@ Manager, System Monitor, and any app that shows these):
 
 Chosen by Argus to stay apart for red-green colour blindness. They replace
 Task Manager's graph colours (CPU = the accent, memory `#A86BE0`, disk
-`#4CC36E`, network `#E89A3C`). **Open:** Argus has no colour for sound
-(Task Manager's `#E05C8A` today) or the battery; asked 16 December 2026.
+`#4CC36E`, network `#E89A3C`).
+
+| resource-sound | `#E6E600` yellow |
+|---|---|
+| resource-battery | `#C6F68D` light lime |
+
+Sound and the battery have no Argus colour; the owner asked for ones that
+colour-blind people can tell apart too (16 December 2026). They were
+chosen by measurement: candidates simulated for protanopia, deuteranopia
+(Viénot/Machado) and tritanopia, distances in CIELAB; these two stay at
+least 17.7 from every other resource colour and the accent in all four
+views (the six Argus colours themselves come within 14 of each other),
+and light enough to read on the window colour.
 
 ## What comes next
 
@@ -142,7 +153,7 @@ don't exist as controls today; their A is made from today's parts.
 |---|---|---|
 | Drop-down list, closed | **A** | look's button face (30 px, 7 px corners) with the value at the left and a chevron at the right; hover, focus ring and disabled as the button |
 | Drop-down list, open | **B** | Fluent's: the list opens **over** the field, the chosen item where the field was, rows 32 px with 4 px hover pills inset 4 px, **the chosen item marked by a 3 x 14 accent bar** at its left; 8 px corners and a soft shadow. (Unlike menus, batch 3, which keep look's 28 px rows and check marks: a menu runs commands, a drop-down chooses a value) |
-| Spin box | **open** | not chosen yet (A: arrows stacked at the right; B: "-" and "+" inside) |
+| Spin box | **A** | a text box with small up and down chevrons stacked at its right end; hover lights the half under the pointer; the decided text box's focus |
 | Calendar (month) | **A** | the taskbar's calendar (desktop/calendar.c): month title bold with < > arrows, weekday initials Sans 11 (weekend fainter), cells 38 x 30; **today a solid accent circle (28 px) with bold white text; the chosen day a white 0x30 circle; hover white 0x18**; days outside the month in the third grey; a 2 px accent dot under days with events; in a flyout (10 px corners) when it pops up |
 | Date picker | **A** | a text box (the decided one) holding the date as YYYY-MM-DD, with a calendar button at the right that opens the calendar above |
 | Time picker | **A** (with the date picker) | a box with the time in 24 hours ("14:30") and the spin box's arrows |
