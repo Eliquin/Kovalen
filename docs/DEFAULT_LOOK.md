@@ -58,3 +58,17 @@ ring. Sheets: `look_sheets ... 2`.
 | Scroll bar | **B** | Argus's overlay bar, no arrows: 4 px thin at rest (white 0x5C), **6 px and a faint track (white 0x0A) when the pointer is near**, white 0x80 on the thumb, 0xA0 while dragging; round ends. Replaces look's 6/8 px bar and Task Manager's, Files' and Settings' own bars |
 | Tabs | **A** | `look_tab`: the chosen tab is a lit pill (white 0x1C, 7 px corners) with bold text and a 24 x 3 accent bar under it; others secondary grey with look's hover pill; focus ring |
 | Sidebar navigation | **A** | `look_nav_item`: "you are here" filled with the solid accent (pressed: the darker accent), 7 px corners, white text; others look's hover pill; focus ring. Settings' /A8 accent while focus is in the page and Files' white pill are replaced by this |
+
+## Batch 3 (decided 16 December 2026): all A
+
+Sheets: `look_sheets ... 3`.
+
+| Control | Choice | What it means |
+|---|---|---|
+| Tool bar and status bar | **A** | Tool bar: a 48 px band of `LOOK_TOOLBAR` (`#262626`) with a dark line (black 0x60) under it, flat tool buttons (look's pill on hover). Status bar: 28 px of `LOOK_TOOLBAR` with a separator line above, Sans 11 in the secondary grey, 10 px in. Replaces the other heights and colours of today's apps (survey: 40-90 px bars; `LOOK_SIDEBAR`, `#2C2C2C` and `#202020` bands); the bar heights for every app are settled with batch 4 |
+| Menus and context menus | **A** | `look_menu_bar` (30 px) and `look_menu`: a flyout with 8 px corners and a soft shadow, rows 28 px (`LOOK_MENU_ROW`), the hover pill white 0x22 inset 5 px, a check mark for ON, the shortcut right-aligned in the third grey, disabled grey; separators. A context menu is the same box |
+| Tooltip | **A** | Task Manager's: a flyout (`look_flyout`, 6 px corners), the first line bold, the rest in the secondary grey, beside the pointer and flipped at the edges |
+| Dialog | **A** | `look_dialog`: 12 px corners, `LOOK_DIALOG` (`#303030`), a deep shadow, the title Sans 16 bold 22 px in, the page behind dimmed (`look_dim`); buttons at the bottom right, the default (primary or danger) rightmost |
+| Card | **A** | `look_card`: `LOOK_CARD` (`#333333`), 8 px corners, `LOOK_CARD_BORDER` edge. (The survey's 10 px cards in Files, Settings and Calculator become 8) |
+| Progress bar | **A** | Settings' usage bar: 8 px tall, round ends, the track white 0x18, the fill the accent, `LOOK_WARNING` or `LOOK_DANGER` by level (the thresholds are a property of the control, so Settings' 75/90 % and Files' 85/95 % stay each app's choice) |
+| Slider | **A** | `look_slider`: a 6 px track (white 0x30), the accent fill, a near-white knob with a soft shadow that grows under the pointer, the focus ring round the knob |
