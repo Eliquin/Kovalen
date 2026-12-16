@@ -147,6 +147,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/kui/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
@@ -187,6 +188,10 @@ DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
 # every boot file: a font file changed on the stick is left out, and the
 # programs fall back to their built-in fonts (user/gfx/fonts.c).
 FONTS        := $(sort $(wildcard res/fonts/*.kfp))
+# Kovalen UI's themes, shown as /res/themes (user/kui/theme.h; the format
+# is at the top of dark.theme). Hash checked like every boot file; a theme
+# that is missing or refused leaves programs on the built-in dark theme.
+THEMES       := $(sort $(wildcard res/themes/*.theme))
 # Service files, shown as /res/services: what initk (process 1) starts
 # (docs/SERVICES.md section 4). They come from the boot image, so they are
 # hash checked like every boot file: a service file changed on the stick
@@ -375,6 +380,13 @@ build/user/wm/%.o: user/wm/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
+# Kovalen UI, the toolkit (user/kui; docs/TOOLKIT.md). Static in the user
+# library until API 1.0 (TK8).
+build/user/kui/%.o: user/kui/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
 # Files' core (paths, listings, copying, the Trash, drag and drop rules),
 # shared with the desktop: user/fileops/fileops.h.
 build/user/fileops/%.o: user/fileops/%.c GNUmakefile
@@ -466,6 +478,9 @@ define make_conf
 	@for font in $(notdir $(FONTS)); do \
 	    echo "    module_path: boot():/boot/res/fonts/$$font" >> $(2).modules; \
 	done
+	@for theme in $(notdir $(THEMES)); do \
+	    echo "    module_path: boot():/boot/res/themes/$$theme" >> $(2).modules; \
+	done
 	@for service in $(notdir $(SERVICES)); do \
 	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
 	done
@@ -527,6 +542,8 @@ define make_files_list
 	       printf '%s  /boot/res/defaults/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FONTS); do \
 	       printf '%s  /boot/res/fonts/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(THEMES); do \
+	       printf '%s  /boot/res/themes/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(SERVICES); do \
 	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(CERTS) $(if $(filter %/tlstest,$(1)),$(TEST_CERTS)); do \
@@ -541,7 +558,7 @@ define make_hashes
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
 	@mv -f $@.new $@
 endef
-HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(CERTS) $(TEST_CERTS) \
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(THEMES) $(SERVICES) $(CERTS) $(TEST_CERTS) \
                 $(LICENSES) $(FIRMWARE) \
                 build/firmware.list GNUmakefile
 
@@ -642,6 +659,8 @@ define make_iso
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
 	$(if $(FONTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/fonts && \
 	    cp $(FONTS) $(call iso_root_of,$(2))/boot/res/fonts/)
+	$(if $(THEMES),@mkdir -p $(call iso_root_of,$(2))/boot/res/themes && \
+	    cp $(THEMES) $(call iso_root_of,$(2))/boot/res/themes/)
 	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
 	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
 	@mkdir -p $(call iso_root_of,$(2))/boot/res/certs && \
@@ -662,7 +681,7 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(THEMES) $(SERVICES) $(LICENSES) \
               $(CERTS) $(TEST_CERTS) \
               $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
@@ -860,6 +879,8 @@ include tools/fuzz/acpica/fuzz.mk
 # ... and of the boot folder's readers (the list of hashes, the bootloader's
 # answers); adds fuzz-boot-quick to `make test`.
 include tools/fuzz/boot/fuzz.mk
+# ... and of Kovalen UI's theme reader; adds fuzz-kui-quick to `make test`.
+include tools/fuzz/kui/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1004,6 +1025,20 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/fonts.kfp
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
+
+# Kovalen UI's themes (tests/host/kui_test.c): dark.theme gives exactly the
+# built-in values, light.theme is complete and readable (WCAG AA), and each
+# kind of bad file is refused with its line.
+KUI_HOST_SOURCES := tests/host/kui_test.c user/kui/theme.c
+build/host/kui_test: $(KUI_HOST_SOURCES) user/kui/theme.h user/kui/tokens.h user/kui/sys.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Iuser $(KUI_HOST_SOURCES) -lm -o $@
+.PHONY: kui-host-test
+kui-host-test: build/host/kui_test
+	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+host-tests: kui-host-test
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).
 test-plain test-iommu test-one: build/kondensar-archives/.made
