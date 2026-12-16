@@ -571,6 +571,10 @@ static void place_layer(struct kui_ui *ui, int32_t l)
         x = ((int64_t)W - w) / 2;
         y = ((int64_t)H - h) / 2;
         break;
+    case KUI_PLACE_CORNER:                  /* a toast: bottom right, 16 points in */
+        x = (int64_t)W - w - kui__px(ui, 16);
+        y = (int64_t)H - h - kui__px(ui, 16);
+        break;
     default:                                /* below; above if there is no room */
         x = a.x;
         y = (int64_t)a.y + a.h;

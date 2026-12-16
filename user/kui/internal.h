@@ -157,6 +157,8 @@ struct kui_ui {
     kui_id   reveal;                    /* the password whose eye is held     */
     struct kui_clipboard clipboard;     /* the platform's; zeroed: none       */
     int64_t  slid_value;                /* ... and the value                  */
+    int32_t  grab;                      /* a splitter: where it was taken, in
+                                           pixels from its leading edge       */
     bool     focus_visible;             /* the ring: keyboard use, not clicks */
     bool     window_active;
 

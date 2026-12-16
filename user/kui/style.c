@@ -44,6 +44,7 @@ static uint8_t kind_traits(uint8_t kind)
     case KUI_BUTTON:
     case KUI_LINK:
     case KUI_SLIDER:
+    case KUI_SPLITTER:
         return CONTROL | INPUT;
     case KUI_CHECKBOX:
     case KUI_SWITCH:
@@ -62,6 +63,7 @@ static uint8_t kind_traits(uint8_t kind)
     case KUI_DROPDOWN:
     case KUI_TAB:
     case KUI_NAV:
+    case KUI_CRUMB:
         return CONTROL | INPUT | CHECKABLE;
     case KUI_ITEM:
     case KUI_CELL:

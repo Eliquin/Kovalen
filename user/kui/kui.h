@@ -119,7 +119,8 @@ enum kui_kind {
     KUI_RADIO,          /* .checked; pressing sends .msg with value 1         */
     /* TK2b */
     KUI_IMAGE,          /* .image, scaled to fit, centred (a part may show the
-                           control's: source KUI_SRC_IMAGE)                    */
+                           control's: source KUI_SRC_IMAGE); .radius rounds
+                           its corners (points; at most half its side)      */
     KUI_LINK,           /* text that acts: pressing sends .msg                */
     KUI_BADGE,          /* a count (the label) or a status (.variant); no input */
     KUI_PROGRESS,       /* .value of .min-.max; .warn_at, .danger_at levels   */
@@ -168,6 +169,16 @@ enum kui_kind {
     KUI_TAB,            /* .checked chosen; .variant KUI_TAB_PAGE: joins its
                            page (kui_tab_page); arrows choose               */
     KUI_NAV,            /* a sidebar's item: .checked "you are here"         */
+    /* TK2f: layout and feedback */
+    KUI_SPLITTER,       /* between two panes: .value is the size of the pane
+                           before it (points), dragged or keyed (.step, 10 if
+                           0) within .min-.max (both 0: 0 to its parent's
+                           room); sends .msg with the new size.
+                           .variant KUI_SPLIT_ROWS: panes above and below   */
+    KUI_CRUMB,          /* a breadcrumb's step (kui_breadcrumb): .checked
+                           the last one (bold); pressing sends .msg with
+                           .value; .variant KUI_CRUMB_EDIT: the room beside
+                           the crumbs, which asks to type a path            */
     KUI_KIND_COUNT
 };
 
@@ -216,6 +227,12 @@ enum kui_layer_style {                  /* KUI_LAYER's .variant                *
     KUI_LAYER_TOOLTIP,                  /* takes no input; never dismissed     */
     KUI_LAYER_DIALOG,                   /* modal: the page behind is dimmed and
                                            takes no input                     */
+    KUI_LAYER_TOAST,                    /* a notification (kui_toast): in the
+                                           window's bottom-right corner unless
+                                           placed AT; takes clicks (one sends
+                                           it away: KUI_WHAT_CLOSE) but not the
+                                           keyboard, and stays when the page
+                                           behind is clicked                  */
 };
 enum kui_placement {
     KUI_PLACE_BELOW = 0,                /* under .anchor, its left edges lined up */
@@ -225,12 +242,27 @@ enum kui_placement {
     KUI_PLACE_AT,                       /* at .at_x, .at_y (a right-click menu,
                                            a tooltip at the pointer)          */
     KUI_PLACE_CENTER,                   /* in the window's middle (dialogs)   */
+    KUI_PLACE_CORNER,                   /* the window's bottom-right corner,
+                                           16 points in (toasts)              */
 };
 enum kui_menu_item_style {              /* KUI_MENU_ITEM's .variant            */
     KUI_MENU_ITEM_PLAIN = 0,
     KUI_MENU_ITEM_SUBMENU,              /* a chevron; Right opens it (a press) */
     KUI_MENU_ITEM_CHOICE,               /* a drop-down list's row: an accent
                                            bar marks the chosen one           */
+};
+enum kui_disclosure_style {            /* KUI_DISCLOSURE's .variant           */
+    KUI_DISCLOSURE_PLAIN = 0,           /* a tree's chevron                   */
+    KUI_DISCLOSURE_HEADER,              /* an expander's header: the chevron
+                                           and the label, bold (kui_expander) */
+};
+enum kui_split_style {                  /* KUI_SPLITTER's .variant             */
+    KUI_SPLIT_COLUMNS = 0,              /* panes side by side: a line down    */
+    KUI_SPLIT_ROWS,                     /* panes one above the other          */
+};
+enum kui_crumb_style {                  /* KUI_CRUMB's .variant                */
+    KUI_CRUMB_PLAIN = 0,
+    KUI_CRUMB_EDIT,                     /* no face: the room after the crumbs */
 };
 enum kui_tab_style {                    /* KUI_TAB's .variant                  */
     KUI_TAB_PLAIN = 0,                  /* switches a view (DEFAULT_LOOK A)   */
@@ -281,6 +313,8 @@ enum kui_mark {
     KUI_MARK_CHEVRON_UP,
     KUI_MARK_SEARCH,                    /* a magnifying glass                 */
     KUI_MARK_EYE,                       /* an eye (show the password)         */
+    KUI_MARK_GRIP,                      /* three dots along the longer side
+                                           (a splitter's grip)                */
     KUI_MARK_COUNT
 };
 
@@ -510,6 +544,39 @@ void kui_image_p(kui_ui *ui, const struct kui_props *p);
  * KUI_C_WARNING, KUI_C_DANGER, KUI_C_GOOD or KUI_C_ACCENT (information). */
 void kui_infobar(kui_ui *ui, uint64_t key, enum kui_color_token status, const char *message,
                  uint32_t close_msg);
+/* TK2f (DEFAULT_LOOK batches 3, 6, 7, 8): containers and feedback.
+ *
+ * A group box: the title above as a caption (Sans 11, the third grey,
+ * capitals), then a card holding the block's content; p's key and sizes
+ * are the whole box's. Close with kui_group_close (kui_group does). */
+void kui_group_open(kui_ui *ui, const struct kui_props *p, const char *title);
+void kui_group_close(kui_ui *ui);
+/* An expander (System Monitor's groups): a header (a KUI_DISCLOSURE of
+ * variant HEADER: the chevron and the label, bold; pressing sends p's
+ * .msg with the open state it asks for) and, when `open`, the content
+ * indented under it. Returns `open`: kui_expander describes the content
+ * only then. p's key, sizes and .name are the whole expander's. */
+bool kui_expander_open(kui_ui *ui, const struct kui_props *p, const char *label, bool open);
+void kui_expander_close(kui_ui *ui, bool open);
+/* A breadcrumb path (B: bare crumbs with a chevron between, the last one
+ * bold). Pressing crumb i sends msg with value i. When edit_msg is not 0
+ * the room after the crumbs sends it: the program then shows a text box
+ * for the path in the breadcrumb's place (Ctrl+L comes with the window's
+ * shortcuts, TK3). At most 64 crumbs (-E2BIG). */
+void kui_breadcrumb(kui_ui *ui, uint64_t key, const char *const *crumbs, uint32_t count,
+                    uint32_t msg, uint32_t edit_msg);
+/* An empty page (Files' "This folder is empty"): a big grey sign (p's
+ * .image, else its .mark, 56 points) a third of the way down, the title
+ * (semibold, the secondary grey) and a hint under it (the third grey).
+ * It fills its parent. */
+void kui_empty_p(kui_ui *ui, const struct kui_props *p, const char *title, const char *hint);
+/* A notification toast: a layer (KUI_LAYER_TOAST) with the sign at the
+ * left (p's .image, else its .mark in the accent), the title bold, the
+ * time at the top right (Sans 11), the body under it in the secondary
+ * grey. A click on it sends p's .msg with KUI_WHAT_CLOSE. 300 to 360
+ * points wide. */
+void kui_toast_p(kui_ui *ui, const struct kui_props *p, const char *title, const char *body,
+                 const char *time);
 /* printf-style text (a C convenience over kui_text_n). */
 void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
@@ -639,6 +706,32 @@ void kui_dialog_open(kui_ui *ui, const struct kui_props *p, const char *title);
 #define kui_tab_page(ui, ...)                                                  \
     KUI__BLOCK(ui, KUI_COLUMN, .width = KUI_GROW, .height = KUI_GROW, .radius = 6,  \
                .background = KUI_TOKEN(KUI_C_CARD), .pad = KUI_EDGES(12), __VA_ARGS__)
+/* A card (look_card, DEFAULT_LOOK batch 3): a column on the card colour,
+ * 8-point corners, the card's edge, 12 points in. Don't give it
+ * .background, .border, .radius or .pad: they are the card's. */
+#define kui_card(ui, ...)                                                      \
+    KUI__BLOCK(ui, KUI_COLUMN, .background = KUI_TOKEN(KUI_C_CARD),             \
+               .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8,             \
+               .pad = KUI_EDGES(12), __VA_ARGS__)
+/* kui_group(ui, "Title", KUI_KEY("g")) { ...the card's content... } */
+#define kui_group(ui, title, ...)                                              \
+    for (int KUI__CAT(kui_once_, __LINE__) =                                    \
+             (kui_group_open((ui), KUI_P(__VA_ARGS__), (title)), 0);            \
+         !KUI__CAT(kui_once_, __LINE__);                                        \
+         KUI__CAT(kui_once_, __LINE__) = 1, kui_group_close(ui))
+/* kui_expander(ui, "Details", st->open, KUI_KEY("d"), .msg = M) { ... }:
+ * the block runs only while open. */
+#define kui_expander(ui, label, open, ...)                                     \
+    for (int KUI__CAT(kui_ex_, __LINE__) =                                      \
+             kui_expander_open((ui), KUI_P(__VA_ARGS__), (label), (open)) ? 1 : 2; \
+         KUI__CAT(kui_ex_, __LINE__) < 3;                                       \
+         KUI__CAT(kui_ex_, __LINE__) =                                          \
+             (kui_expander_close((ui), KUI__CAT(kui_ex_, __LINE__) == 1), 3))   \
+        if (KUI__CAT(kui_ex_, __LINE__) == 1)
+#define kui_splitter(ui, ...) kui_control_n((ui), KUI_SPLITTER, KUI_P(__VA_ARGS__), NULL, 0)
+#define kui_empty(ui, title, hint, ...) kui_empty_p((ui), KUI_P(__VA_ARGS__), (title), (hint))
+#define kui_toast(ui, title, body, time, ...) \
+    kui_toast_p((ui), KUI_P(__VA_ARGS__), (title), (body), (time))
 /* A segmented control: a row holding kui_segment()s, on the decided track
  * (DEFAULT_LOOK batch 5). Don't give it .background, .border, .radius or
  * .pad: they are the track's. */

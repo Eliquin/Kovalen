@@ -62,6 +62,15 @@
  *            under it; B (with its page): the chosen tab the page's colour,
  *            open into the page.
  *   nav      look_nav_item: "you are here" the solid accent, white text.
+ * TK2f (DEFAULT_LOOK batches 7, 8):
+ *   splitter A: a 1-point line in an 8-point strip; under the pointer and
+ *            while dragged look's hover pill (8 x 28) on it, with a
+ *            three-dot grip.
+ *   crumb    B: a bare crumb, a 4-point hover pill; the last one bold (two
+ *            labels take room, as the segment's, so bold moves nothing).
+ *   crumb-edit  the room after the crumbs: no face.
+ *   expander A: System Monitor's group header: the chevron at the left
+ *            (right closed, down open), the label bold, look's hover pill.
  */
 #include "kui/internal.h"
 
@@ -851,6 +860,111 @@ static const struct kui_part nav_parts[] = {
       .props = PROPS(.width = KUI_GROW, .height = KUI_GROW), SETTERS(nav_label) },
 };
 
+/* ------------------------------------------------------------- splitter -- */
+
+static const struct kui_setter split_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 4),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
+};
+/* the grip shows only under the pointer or while dragged */
+static const struct kui_setter split_grip[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET(0, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+    KUI_SET(KUI_ST_HOT, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 1),
+    KUI_SET(KUI_ST_PRESSED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 1),
+};
+static const struct kui_part splitter_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .props = PROPS(.width = KUI_FIXED(8), .height = KUI_GROW, .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER) },
+    { .kind = KUI_BOX, .depth = 1,
+      .props = PROPS(.width = KUI_FIXED(1), .height = KUI_GROW,
+                     .background = KUI_TOKEN(KUI_C_SEPARATOR)) },
+    { .kind = KUI_STACK, .depth = 1, .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_FIXED(8), .height = KUI_FIXED(28), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER),
+      SETTERS(split_face) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(4), .height = KUI_FIXED(16), .mark = KUI_MARK_GRIP),
+      SETTERS(split_grip) },
+};
+static const struct kui_part splitter_rows_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(8), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER) },
+    { .kind = KUI_BOX, .depth = 1,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(1),
+                     .background = KUI_TOKEN(KUI_C_SEPARATOR)) },
+    { .kind = KUI_STACK, .depth = 1, .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_FIXED(28), .height = KUI_FIXED(8), .align_x = KUI_CENTER,
+                     .align_y = KUI_CENTER),
+      SETTERS(split_face) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(4), .mark = KUI_MARK_GRIP),
+      SETTERS(split_grip) },
+};
+
+/* ---------------------------------------------------------------- crumb -- */
+
+static const struct kui_setter crumb_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 4),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
+};
+static const struct kui_setter crumb_plain[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT_2),
+    KUI_SET(KUI_ST_CHECKED, 0, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_setter crumb_last[] = {
+    KUI_SET(0, KUI_ST_CHECKED, KUI_PR_VISIBLE, KUI_V_BOOL, 0),
+};
+static const struct kui_part crumb_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.height = KUI_FIXED(28), .pad = { .left = 8, .right = 8 }),
+      SETTERS(crumb_face) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER),
+      SETTERS(crumb_plain) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .font = KUI_FONT(KUI_F_STRONG)),
+      SETTERS(crumb_last) },
+};
+static const struct kui_part crumb_edit_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(28)) },
+};
+
+/* ------------------------------------------------------------- expander -- */
+
+static const struct kui_setter expander_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 6),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
+};
+static const struct kui_part expander_parts[] = {
+    { .kind = KUI_ROW, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_RADIUS),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_FIXED(30), .gap = 6,
+                     .pad = { .left = 6, .right = 8 }, .align_y = KUI_CENTER),
+      SETTERS(expander_face) },
+    { .kind = KUI_STACK, .depth = 1,
+      .props = PROPS(.width = KUI_FIXED(12), .height = KUI_FIXED(12)) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(12), .height = KUI_FIXED(12),
+                     .mark = KUI_MARK_CHEVRON_RIGHT),
+      SETTERS(fold_closed) },
+    { .kind = KUI_MARK, .depth = 2,
+      .props = PROPS(.width = KUI_FIXED(12), .height = KUI_FIXED(12),
+                     .mark = KUI_MARK_CHEVRON_DOWN),
+      SETTERS(fold_open) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+      .bind = B(KUI_PR_COLOR) | B(KUI_PR_FONT),
+      .props = PROPS(.width = KUI_GROW, .height = KUI_GROW, .font = KUI_FONT(KUI_F_STRONG)) },
+};
+
 /* ------------------------------------------------------------- the list -- */
 
 #define TEMPLATE(n, list) { .size = sizeof(struct kui_template), .name = (n), .parts = (list), \
@@ -891,6 +1005,11 @@ static const struct kui_template builtin[] = {
     TEMPLATE("tab", tab_parts),                        /* 31 */
     TEMPLATE("tab-page", page_tab_parts),
     TEMPLATE("nav", nav_parts),                        /* 33 */
+    TEMPLATE("splitter", splitter_parts),              /* 34 */
+    TEMPLATE("splitter-rows", splitter_rows_parts),
+    TEMPLATE("crumb", crumb_parts),                    /* 36 */
+    TEMPLATE("crumb-edit", crumb_edit_parts),
+    TEMPLATE("expander", expander_parts),              /* 38 */
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -922,7 +1041,11 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
     case KUI_HEADER:
         return &builtin[variant == 1 ? 24 : 23];
     case KUI_DISCLOSURE:
-        return &builtin[25];
+        return &builtin[variant == KUI_DISCLOSURE_HEADER ? 38 : 25];
+    case KUI_SPLITTER:
+        return &builtin[variant == KUI_SPLIT_ROWS ? 35 : 34];
+    case KUI_CRUMB:
+        return &builtin[variant == KUI_CRUMB_EDIT ? 37 : 36];
     case KUI_MENU_ITEM:
         return &builtin[26 + (variant <= KUI_MENU_ITEM_CHOICE ? variant : 0)];
     case KUI_MENU_TITLE:

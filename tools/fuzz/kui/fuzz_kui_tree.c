@@ -212,7 +212,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                    KUI_SCROLL, KUI_TEXT, KUI_ITEM, KUI_CELL,
                                                    KUI_LIST, KUI_LAYER };
             struct kui_props p = props(&r);
-            enum kui_kind kind = kinds[byte(&r) % 10];
+            uint8_t pick = byte(&r) % 13;
+            if (pick == 10) {           /* a group box: two levels open */
+                kui_group_open(ui, &p, (byte(&r) & 1) ? "Group" : "a much longer group title");
+                break;
+            }
+            if (pick == 11) {           /* an expander: one or two levels */
+                kui_expander_open(ui, &p, "Expander", (byte(&r) & 1) != 0);
+                break;
+            }
+            if (pick == 12) {           /* a card */
+                p.background = KUI_TOKEN(KUI_C_CARD);
+                p.radius = 8;
+                kui_open(ui, KUI_COLUMN, &p);
+                break;
+            }
+            enum kui_kind kind = kinds[pick];
             if (kind == KUI_LAYER) {
                 /* a pop-up: any style and placement (one of each out of
                  * range), anchored to an element that may or may not be
@@ -281,7 +296,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             uint8_t what = byte(&r);
             p.painter = &painter;
             p.checked = what & 0x10;
-            p.mark = byte(&r) % 7;              /* one out of range */
+            p.mark = byte(&r) % (KUI_MARK_COUNT + 1);              /* one out of range */
             if (what & 0x20)
                 p.classes = (what & 0x40) ? "fz nope" : "fz";
             if (what & 0x80)
@@ -303,7 +318,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 24) {
+            switch (byte(&r) % 29) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -335,6 +350,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 kui_control_n(ui, KUI_TAB, &p, "Tab", 3);
                 break;
             case 22: kui_control_n(ui, KUI_NAV, &p, "Home", 4); break;
+            case 23:
+                p.variant = what % 3;           /* 2: out of range */
+                p.value = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r));
+                p.min = (int32_t)(int8_t)byte(&r) * 4;
+                p.max = (int32_t)byte(&r) * 4;
+                p.step = byte(&r) % 30;
+                kui_control_n(ui, KUI_SPLITTER, &p, NULL, 0);
+                break;
+            case 24:
+                p.variant = what % 3;
+                kui_control_n(ui, KUI_CRUMB, &p, "Crumb", 5);
+                break;
+            case 25: {                          /* a path: up to past the limit */
+                static const char *const crumbs[] = { "a", "bb", NULL, "dddd" };
+                static const char *many[70];
+                uint32_t count = what % 72;     /* 71: no list at all */
+                for (uint32_t c = 0; c < count && c < 70; c++)
+                    many[c] = crumbs[c % 4];
+                kui_breadcrumb(ui, p.key, count == 71 ? NULL : many, count == 71 ? 3 : count,
+                               p.msg, what & 64);
+                break;
+            }
+            case 26:
+                kui_empty_p(ui, &p, "Empty", (what & 1) ? "A hint" : NULL);
+                break;
+            case 27:
+                p.placement = what % 8;
+                kui_toast_p(ui, &p, "Toast", (what & 2) ? "Body text that wraps" : NULL,
+                            (what & 4) ? "14:30" : NULL);
+                break;
             default:
                 kui_infobar(ui, p.key, (enum kui_color_token)(what % 80), "Note", p.msg);
                 break;

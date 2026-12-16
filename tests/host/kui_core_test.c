@@ -1545,6 +1545,193 @@ static void test_shell(const struct kui_theme *dark, const struct kui_theme *lig
     kui_destroy(ui);
 }
 
+static void pointer(kui_ui *ui, uint32_t kind, int32_t x, int32_t y)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = 1 };
+    kui_event(ui, &e);
+}
+
+static void test_layout_scene(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    static struct gfx_surface picture;
+    for (size_t g = 0; g < SAMPLE_LAYOUT_GOLDENS; g++) {
+        const struct sample_layout_golden *gold = &sample_layout_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w, h;
+        CHECK(sample_layout_scene(ui, gold->light ? light : dark, gold->scale, gold->state,
+                                  &picture, &w, &h) == 0, "the layout scene failed");
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+
+    kui_ui *ui = new_ui();
+    sample_picture(&picture);
+    struct sample_layout st = sample_layout_state(0);
+    struct canvas inc;
+    canvas_init(&inc, 640, 400);
+#define FRAME() do { kui_begin(ui, 640, 400); sample_layout_view(ui, &st, &picture); \
+                     CHECK(kui_end(ui) == 0, "layout frame"); } while (0)
+    FRAME();
+    check_incremental(ui, &inc, "layout");
+    struct kui_msg m;
+    kui_id root = kui_child_id(0, kui_key("kui-root"));
+    kui_id layout = kui_child_id(root, kui_key("layout"));
+    kui_id split = kui_child_id(layout, kui_key("split"));
+    kui_id toast = kui_child_id(root, kui_key("toast"));
+
+    /* a rounded picture: its corner pixel is the page's, its middle the
+     * picture's, and a pixel on the curve between the two */
+    {
+        kui_id rounded = kui_child_id(kui_child_id(kui_child_id(layout, kui_key("content")),
+                                                   kui_key("pictures")), kui_key("rounded"));
+        struct gfx_rect ir = rect_of(ui, rounded);
+        struct canvas full;
+        canvas_init(&full, 640, 400);
+        kui_paint(ui, &full.s, true);
+        uint32_t page = full.pixels[(ir.y + ir.h + 2) * 640 + ir.x + ir.w / 2];
+        uint32_t corner = full.pixels[ir.y * 640 + ir.x + ir.w - 1];
+        uint32_t middle = full.pixels[(ir.y + ir.h / 2) * 640 + ir.x + ir.w / 2];
+        uint32_t curve = full.pixels[(ir.y + 3) * 640 + ir.x + ir.w - 4];  /* half in */
+        CHECK(ir.w == 64 && corner == page && middle != page && curve != page &&
+              curve != middle, "a rounded picture " RECT_FMT ": page %08x corner %08x "
+              "curve %08x middle %08x", RECT_ARGS(ir), page, corner, curve, middle);
+        free(full.pixels);
+    }
+
+    /* the toast: in the corner, 300-360 wide, and it doesn't take the keys */
+    struct gfx_rect tr = rect_of(ui, toast);
+    CHECK(tr.x + tr.w == 640 - 16 && tr.y + tr.h == 400 - 16 && tr.w >= 300 && tr.w <= 360,
+          "the toast " RECT_FMT, RECT_ARGS(tr));
+    CHECK(kui_focused(ui) == 0, "the toast took the keys");
+
+    /* the splitter: taken anywhere, it moves with the pointer, kept in
+     * its range; nothing is sent until the pointer moves */
+    struct gfx_rect sr = rect_of(ui, split);
+    CHECK(sr.w == 8 && sr.h == 400, "the splitter " RECT_FMT, RECT_ARGS(sr));
+    pointer(ui, KUI_EV_POINTER_MOVE, sr.x + 2, 200);
+    pointer(ui, KUI_EV_POINTER_DOWN, sr.x + 2, 200);
+    CHECK(!kui_message(ui, &m), "a press on the splitter sent something");
+    pointer(ui, KUI_EV_POINTER_MOVE, sr.x + 42, 210);
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_SPLIT && m.value == 220, "dragged 40: %d",
+          (int)m.value);
+    pointer(ui, KUI_EV_POINTER_MOVE, 630, 210);
+    CHECK(kui_message(ui, &m) && m.value == 300, "dragged past the end: %d", (int)m.value);
+    pointer(ui, KUI_EV_POINTER_MOVE, 5, 210);
+    CHECK(kui_message(ui, &m) && m.value == 120, "dragged past the start: %d", (int)m.value);
+    pointer(ui, KUI_EV_POINTER_UP, 5, 210);
+    CHECK(!kui_message(ui, &m), "letting go sent something");
+    st.pane = 120;
+    FRAME();
+    check_incremental(ui, &inc, "the pane narrower");
+    /* keys: by 10 points, Home and End */
+    CHECK(kui_act(ui, split, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus the splitter");
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 130,
+          "Right on the splitter");
+    CHECK(!(key(ui, KUI_KEY_LEFT, 0) & KUI_MESSAGE) || (kui_message(ui, &m) && m.value == 120),
+          "Left at the start");
+    CHECK((key(ui, KUI_KEY_END, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 300,
+          "End on the splitter");
+    CHECK(!(key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE), "Down moved a side-by-side splitter");
+    /* an agent sets it (kept in range); it can't press it */
+    CHECK(kui_act_value(ui, split, 9999, KUI_SOURCE_AGENT, 7) == 0 && kui_message(ui, &m) &&
+          m.value == 300 && m.source == KUI_SOURCE_AGENT && m.agent == 7, "an agent's size");
+    CHECK(kui_act(ui, split, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -ENOSYS, "press a splitter");
+
+    /* crumbs say which; the room after them asks to type a path */
+    kui_id path = kui_child_id(kui_child_id(layout, kui_key("content")), kui_key("path"));
+    click(ui, rect_of(ui, kui_child_id(path, kui_key_n("kui-crumb", 1))));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_CRUMB && m.value == 1, "a crumb");
+    struct gfx_rect er = rect_of(ui, kui_child_id(path, kui_key("kui-edit")));
+    CHECK(er.w > 100, "the room after the crumbs " RECT_FMT, RECT_ARGS(er));
+    click(ui, er);
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_CRUMB_EDIT, "beside the crumbs");
+
+    /* an expander: its header asks to close it (and Enter too) */
+    kui_id storage = kui_child_id(kui_child_id(layout, kui_key("pane")), kui_key("storage"));
+    kui_id header = kui_child_id(storage, kui_key("kui-header"));
+    click(ui, rect_of(ui, header));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_STORAGE && m.value == 0, "the open header");
+    CHECK((key(ui, KUI_KEY_ENTER, 0) & KUI_MESSAGE) && kui_message(ui, &m) &&
+          m.msg == SAMPLE_STORAGE && m.value == 0, "Enter on the header");
+    st.storage = false;
+    st.network = true;
+    FRAME();
+    check_incremental(ui, &inc, "the expanders swapped");
+    CHECK(rect_of(ui, kui_child_id(storage, kui_key("kui-body"))).w == -1, "a closed body");
+
+    /* a segment chosen: the hairline moves */
+    st.range = 2;
+    FRAME();
+    check_incremental(ui, &inc, "another segment");
+
+    /* the toast: a click elsewhere or Esc leaves it; a click on it sends
+     * it away (and goes no further) */
+    click(ui, gfx_rect_make(400, 60, 1, 1));
+    CHECK(!kui_message(ui, &m), "a click elsewhere closed the toast");
+    key(ui, KUI_KEY_ESCAPE, 0);
+    CHECK(!kui_message(ui, &m) || m.element != toast, "Esc closed the toast");
+    tr = rect_of(ui, toast);
+    click(ui, gfx_rect_make(tr.x + 40, tr.y + tr.h - 12, 1, 1));
+    CHECK(kui_message(ui, &m) && m.msg == SAMPLE_TOAST && m.what == KUI_WHAT_CLOSE &&
+          m.element == toast, "a click on the toast");
+    CHECK(!kui_message(ui, &m), "the toast's click went further");
+    CHECK(kui_act(ui, toast, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0 && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_CLOSE && m.agent == 3, "an agent sends the toast away");
+
+    /* the meaning tree */
+    static char text[1 << 16];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "separator id=") && strstr(text, "name=\"Pane width\"") &&
+          strstr(text, "value=300") == NULL && strstr(text, "crumb id=") &&
+          strstr(text, "name=\"Reports\" state=current") && strstr(text, "status id=") &&
+          strstr(text, "name=\"DISPLAY\"") && strstr(text, "name=\"Storage\"") &&
+          strstr(text, "name=\"Network\" state=open"), "meaning:\n%s", text);
+
+    st.toast = false;
+    st.empty = true;
+    FRAME();
+    check_incremental(ui, &inc, "an empty page, the toast gone");
+#undef FRAME
+    free(inc.pixels);
+    kui_destroy(ui);
+
+    /* painted into a surface smaller than the window (a program's slip):
+     * nothing is drawn past it - the rounded picture's corners, written
+     * pixel by pixel, included (ASan would see a write past it) */
+    {
+        kui_ui *su = new_ui();
+        int32_t sw, sh;
+        CHECK(sample_layout_scene(su, dark, 100, 0, &picture, &sw, &sh) == 0, "the scene");
+        struct canvas small;
+        canvas_init(&small, 230, 200);  /* ends inside the first picture */
+        kui_paint(su, &small.s, true);
+        free(small.pixels);
+        kui_destroy(su);
+    }
+
+    /* a group's caption cut at a character's start, not in its middle */
+    ui = new_ui();
+    char title[200];
+    memset(title, 'a', 127);
+    memcpy(title + 127, "\xC3\xA9 more", 8);    /* an e-acute across the 128-byte edge */
+    kui_begin(ui, 300, 200);
+    kui_group(ui, title, KUI_KEY("g")) kui_text(ui, "x");
+    CHECK(kui_end(ui) == 0, "a long group title");
+    kui_meaning(ui, text, sizeof text);
+    char want[140];
+    memset(want, 'A', 127);
+    memcpy(want + 127, "\"", 2);
+    CHECK(strstr(text, want) != NULL, "the caption's cut:\n%s", text);
+    kui_destroy(ui);
+}
+
 static void test_style_refusals(void)
 {
     kui_ui *ui = new_ui();
@@ -1671,6 +1858,7 @@ int main(int argc, char **argv)
     test_text(&dark, &light);
     test_lists(&dark, &light);
     test_shell(&dark, &light);
+    test_layout_scene(&dark, &light);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

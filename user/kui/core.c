@@ -65,6 +65,7 @@ bool kui__interactive(const struct kui_node *n)
         return false;
     return kui__takes_input(n->kind) || n->kind == KUI_ITEM ||
            (n->kind == KUI_CELL && n->p.msg != 0) ||
+           (n->kind == KUI_LAYER && n->p.variant == KUI_LAYER_TOAST && n->p.msg != 0) ||
            (n->kind == KUI_CUSTOM && (n->p.msg != 0 || (n->p.flags & KUI_FOCUSABLE)));
 }
 
@@ -502,6 +503,13 @@ bool kui__layer_takes_input(const struct kui_node *layer)
     return layer->kind == KUI_LAYER && layer->p.variant != KUI_LAYER_TOOLTIP;
 }
 
+/* A pop-up that has the keyboard while it is up (and is closed by Esc
+ * and by clicks elsewhere): not a tooltip, not a toast. */
+static bool layer_takes_keys(const struct kui_node *layer)
+{
+    return kui__layer_takes_input(layer) && layer->p.variant != KUI_LAYER_TOAST;
+}
+
 void kui_layer_open(kui_ui *ui, const struct kui_props *p)
 {
     if (ui->skipped_depth > 0 || ui->open_depth >= KUI_MAX_DEPTH ||
@@ -518,17 +526,26 @@ void kui_layer_open(kui_ui *ui, const struct kui_props *p)
         return;
     }
     struct kui_node *n = &ui->nodes[index];
-    if (n->p.variant > KUI_LAYER_DIALOG)
+    if (n->p.variant > KUI_LAYER_TOAST)
         n->p.variant = KUI_LAYER_MENU;
     if (n->p.variant == KUI_LAYER_DIALOG)
         n->p.placement = KUI_PLACE_CENTER;
+    if (n->p.variant == KUI_LAYER_TOAST && n->p.placement != KUI_PLACE_AT)
+        n->p.placement = KUI_PLACE_CORNER;
     /* the decided paddings, unless the program gave its own */
     if (n->p.pad.left == 0 && n->p.pad.top == 0 && n->p.pad.right == 0 && n->p.pad.bottom == 0)
         n->p.pad = n->p.variant == KUI_LAYER_DIALOG ? KUI_EDGES(22)
                  : n->p.variant == KUI_LAYER_TOOLTIP ? KUI_EDGES_XY(10, 6)
+                 : n->p.variant == KUI_LAYER_TOAST ? KUI_EDGES(12)
                  : (struct kui_edges){ .left = 0, .top = 6, .right = 0, .bottom = 6 };
     if (n->p.variant == KUI_LAYER_DIALOG && n->p.gap == 0)
         n->p.gap = 12;
+    if (n->p.variant == KUI_LAYER_TOAST) {
+        if (n->p.min_width == 0)
+            n->p.min_width = 300;
+        if (n->p.max_width == 0)
+            n->p.max_width = 360;
+    }
     if (n->p.variant != KUI_LAYER_DIALOG && n->p.min_width == 0 &&
         n->p.variant != KUI_LAYER_TOOLTIP)
         n->p.min_width = 160;
@@ -682,6 +699,15 @@ void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
     if (index == KUI_NONE)
         return;
     struct kui_node *n = &ui->nodes[index];
+    /* sizes some controls have unless the program gave one: a splitter
+     * runs the length of its panes, an expander's header across */
+    if (kind == KUI_SPLITTER && n->p.variant == KUI_SPLIT_ROWS && n->p.width.mode == KUI_SIZE_FIT)
+        n->p.width = KUI_GROW;
+    else if (kind == KUI_SPLITTER && n->p.height.mode == KUI_SIZE_FIT)
+        n->p.height = KUI_GROW;
+    if (kind == KUI_DISCLOSURE && n->p.variant == KUI_DISCLOSURE_HEADER &&
+        n->p.width.mode == KUI_SIZE_FIT)
+        n->p.width = KUI_GROW;
     keep_text(ui, label, length, &n->text, &n->text_len);
     expand(ui, index);
 }
@@ -727,6 +753,175 @@ void kui_infobar(kui_ui *ui, uint64_t key, enum kui_color_token status, const ch
                            .mark = KUI_MARK_CROSS, .name = "Close", .msg = close_msg);
         }
     }
+}
+
+/* ------------------------------------------ TK2f: containers, feedback -- */
+
+static struct kui_props props_or_none(const struct kui_props *p)
+{
+    static const struct kui_props none = { .size = sizeof(struct kui_props) };
+    return p != NULL && p->size >= sizeof none ? *p : none;
+}
+
+void kui_group_open(kui_ui *ui, const struct kui_props *p, const char *title)
+{
+    struct kui_props outer = props_or_none(p), card = { .size = sizeof card };
+    outer.gap = 6;
+    outer.pad = (struct kui_edges){ 0 };
+    outer.background = (struct kui_color){ 0 };
+    outer.border = (struct kui_color){ 0 };
+    if (outer.name == NULL)
+        outer.name = title;             /* the meaning tree's name for the box */
+    kui_open(ui, KUI_COLUMN, &outer);
+    /* the caption in capitals (ASCII letters; others as they are), cut at
+     * a character's start if it is very long */
+    char caps[128];
+    size_t n = 0;
+    for (; title != NULL && title[n] != '\0' && n < sizeof caps; n++)
+        caps[n] = title[n] >= 'a' && title[n] <= 'z' ? (char)(title[n] - 'a' + 'A') : title[n];
+    if (title != NULL && n == sizeof caps && title[n] != '\0')
+        while (n > 0 && ((unsigned char)title[n] & 0xC0) == 0x80)
+            n--;                        /* title[n] is the next character's start */
+    kui_text_n(ui, KUI_P(KUI_KEY("kui-caption"), .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3), .pad = { .left = 2 }), caps, n);
+    card.key = kui_key("kui-card");
+    card.width = KUI_GROW;
+    card.height = outer.height.mode == KUI_SIZE_GROW ? KUI_GROW : (struct kui_length){ 0 };
+    card.background = KUI_TOKEN(KUI_C_CARD);
+    card.border = KUI_TOKEN(KUI_C_CARD_BORDER);
+    card.radius = 8;
+    card.pad = KUI_EDGES(12);
+    card.gap = p != NULL && p->size >= sizeof card ? p->gap : 0;
+    kui_open(ui, KUI_COLUMN, &card);
+}
+
+void kui_group_close(kui_ui *ui)
+{
+    kui_close(ui);                      /* the card */
+    kui_close(ui);                      /* the box */
+}
+
+bool kui_expander_open(kui_ui *ui, const struct kui_props *p, const char *label, bool open)
+{
+    struct kui_props outer = props_or_none(p);
+    uint32_t msg = outer.msg;
+    outer.msg = 0;
+    outer.gap = 2;
+    if (outer.name == NULL)
+        outer.name = label;
+    kui_open(ui, KUI_COLUMN, &outer);
+    kui_control_n(ui, KUI_DISCLOSURE, KUI_P(KUI_KEY("kui-header"), .variant = KUI_DISCLOSURE_HEADER,
+                                            .checked = open, .msg = msg,
+                                            .flags = outer.flags & KUI_DISABLED),
+                  label, kui__len(label));
+    if (open)                           /* the content, under the label */
+        kui_open(ui, KUI_COLUMN, KUI_P(KUI_KEY("kui-body"), .width = KUI_GROW,
+                                       .pad = { .left = 24, .top = 4, .bottom = 4 },
+                                       .gap = p != NULL && p->size >= sizeof outer ? p->gap : 0));
+    return open;
+}
+
+void kui_expander_close(kui_ui *ui, bool open)
+{
+    if (open)
+        kui_close(ui);                  /* the content */
+    kui_close(ui);
+}
+
+#define KUI_MAX_CRUMBS 64
+
+void kui_breadcrumb(kui_ui *ui, uint64_t key, const char *const *crumbs, uint32_t count,
+                    uint32_t msg, uint32_t edit_msg)
+{
+    if (count > KUI_MAX_CRUMBS || (crumbs == NULL && count > 0)) {
+        fail(ui, -E2BIG);
+        count = crumbs == NULL ? 0 : KUI_MAX_CRUMBS;
+    }
+    kui_row(ui, .key = key, .width = KUI_GROW, .align_y = KUI_CENTER, .name = "Path") {
+        for (uint32_t i = 0; i < count; i++) {
+            if (i > 0)
+                kui_mark(ui, KUI_KEY_N("kui-chevron", i), .width = KUI_FIXED(14),
+                         .height = KUI_FIXED(12), .mark = KUI_MARK_CHEVRON_RIGHT,
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+            const char *c = crumbs[i] != NULL ? crumbs[i] : "";
+            kui_control_n(ui, KUI_CRUMB, KUI_P(KUI_KEY_N("kui-crumb", i), .value = (int32_t)i,
+                                               .checked = i + 1 == count, .msg = msg),
+                          c, kui__len(c));
+        }
+        if (edit_msg != 0)
+            kui_control_n(ui, KUI_CRUMB, KUI_P(KUI_KEY("kui-edit"), .variant = KUI_CRUMB_EDIT,
+                                               .width = KUI_GROW, .msg = edit_msg,
+                                               .name = "Type a path"), NULL, 0);
+    }
+}
+
+void kui_empty_p(kui_ui *ui, const struct kui_props *p, const char *title, const char *hint)
+{
+    struct kui_props q = props_or_none(p);
+    const struct gfx_surface *image = q.image;
+    uint8_t mark = q.mark;
+    struct kui_props page = { .size = sizeof page, .key = q.key, .name = q.name,
+                              .width = KUI_GROW, .height = KUI_GROW, .align_x = KUI_CENTER };
+    kui_open(ui, KUI_COLUMN, &page);
+    /* a third of the way down: room above and twice that below */
+    kui_box(ui, KUI_KEY("kui-above"), .height = KUI_GROW_BY(1), .width = KUI_FIXED(1));
+    kui_column(ui, KUI_KEY("kui-note"), .width = KUI_GROW, .align_x = KUI_CENTER, .gap = 6,
+               .pad = { .left = 20, .right = 20 }) {
+        if (image != NULL)
+            kui_image(ui, KUI_KEY("kui-sign"), .image = image, .image_version = q.image_version,
+                      .width = KUI_FIXED(56), .height = KUI_FIXED(56));
+        else if (mark != KUI_MARK_NONE)
+            kui_mark(ui, KUI_KEY("kui-sign"), .mark = mark, .width = KUI_FIXED(56),
+                     .height = KUI_FIXED(56), .color = KUI_TOKEN(KUI_C_EMPTY_GLYPH));
+        kui_box(ui, KUI_KEY("kui-gap"), .height = KUI_FIXED(8), .width = KUI_FIXED(1));
+        kui_text(ui, title, KUI_KEY("kui-title"), .font = KUI_FONT(KUI_F_SUBTITLE),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2), .text_align = KUI_CENTER,
+                 .width = KUI_GROW, .flags = KUI_WRAP);
+        if (hint != NULL && hint[0] != '\0')
+            kui_text(ui, hint, KUI_KEY("kui-hint"), .color = KUI_TOKEN(KUI_C_TEXT_3),
+                     .text_align = KUI_CENTER, .width = KUI_GROW, .flags = KUI_WRAP);
+    }
+    kui_box(ui, KUI_KEY("kui-below"), .height = KUI_GROW_BY(2), .width = KUI_FIXED(1));
+    kui_close(ui);
+}
+
+void kui_toast_p(kui_ui *ui, const struct kui_props *p, const char *title, const char *body,
+                 const char *time)
+{
+    struct kui_props q = props_or_none(p);
+    const struct gfx_surface *image = q.image;
+    uint8_t mark = q.mark;
+    q.variant = KUI_LAYER_TOAST;
+    q.image = NULL;
+    q.mark = KUI_MARK_NONE;
+    if (q.name == NULL)
+        q.name = title;
+    uint32_t depth = ui->open_depth, skipped = ui->skipped_depth;
+    kui_layer_open(ui, &q);
+    if (ui->skipped_depth != skipped || ui->open_depth != depth + 1)
+        goto out;                       /* not opened: the failure is counted */
+    kui_row(ui, KUI_KEY("kui-toast"), .width = KUI_GROW, .gap = 10) {
+        if (image != NULL)
+            kui_image(ui, KUI_KEY("kui-sign"), .image = image, .image_version = q.image_version,
+                      .width = KUI_FIXED(32), .height = KUI_FIXED(32));
+        else if (mark != KUI_MARK_NONE)
+            kui_mark(ui, KUI_KEY("kui-sign"), .mark = mark, .width = KUI_FIXED(20),
+                     .height = KUI_FIXED(20), .color = KUI_TOKEN(KUI_C_ACCENT));
+        kui_column(ui, KUI_KEY("kui-words"), .width = KUI_GROW, .gap = 3) {
+            kui_row(ui, KUI_KEY("kui-head"), .width = KUI_GROW, .gap = 8) {
+                kui_text(ui, title, KUI_KEY("kui-title"), .font = KUI_FONT(KUI_F_STRONG),
+                         .width = KUI_GROW);
+                if (time != NULL && time[0] != '\0')
+                    kui_text(ui, time, KUI_KEY("kui-time"), .font = KUI_FONT(KUI_F_CAPTION),
+                             .color = KUI_TOKEN(KUI_C_TEXT_3));
+            }
+            if (body != NULL && body[0] != '\0')
+                kui_text(ui, body, KUI_KEY("kui-body"), .color = KUI_TOKEN(KUI_C_TEXT_2),
+                         .width = KUI_GROW, .flags = KUI_WRAP);
+        }
+    }
+out:
+    kui_close(ui);
 }
 
 void kui_text_z(kui_ui *ui, const struct kui_props *p, const char *text)
@@ -965,11 +1160,11 @@ static int32_t topmost_at(const struct kui_ui *ui, int32_t x, int32_t y)
     return KUI_NONE;
 }
 
-/* The topmost layer that takes input, or KUI_NONE. */
+/* The topmost layer that has the keyboard, or KUI_NONE. */
 static int32_t top_layer(const struct kui_ui *ui)
 {
     for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--)
-        if (kui__layer_takes_input(&ui->nodes[ui->layers[k]]))
+        if (layer_takes_keys(&ui->nodes[ui->layers[k]]))
             return ui->layers[k];
     return KUI_NONE;
 }
@@ -993,14 +1188,14 @@ static bool dismiss_at(struct kui_ui *ui, int32_t x, int32_t y)
     int32_t hit = KUI_NONE;                 /* the highest pop-up holding the point */
     for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0 && hit == KUI_NONE; k--) {
         const struct kui_node *n = &ui->nodes[ui->layers[k]];
-        if (kui__layer_takes_input(n) && (n->p.variant == KUI_LAYER_DIALOG ||
-                                          gfx_rect_contains(n->vis, x, y)))
+        if (layer_takes_keys(n) && (n->p.variant == KUI_LAYER_DIALOG ||
+                                    gfx_rect_contains(n->vis, x, y)))
             hit = k;
     }
     bool any = false;
     for (int32_t k = (int32_t)ui->layer_count - 1; k > hit; k--) {
         const struct kui_node *n = &ui->nodes[ui->layers[k]];
-        if (kui__layer_takes_input(n) && n->p.variant != KUI_LAYER_DIALOG) {
+        if (layer_takes_keys(n) && n->p.variant != KUI_LAYER_DIALOG) {
             layer_close(ui, ui->layers[k]);
             any = true;
         }
@@ -1061,7 +1256,13 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
         m.x = x;
         m.y = y;
     }
-    if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_DISCLOSURE)
+    if (n->kind == KUI_LAYER) {         /* a toast: a click sends it away */
+        m.what = KUI_WHAT_CLOSE;
+        return post(ui, &m);
+    }
+    if (n->kind == KUI_CRUMB)
+        m.value = n->p.value;           /* which step of the path */
+    else if (n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_DISCLOSURE)
         m.value = !n->p.checked;        /* what it is to become */
     else if (n->kind == KUI_RADIO || n->kind == KUI_SEGMENT || n->kind == KUI_TAB ||
              n->kind == KUI_NAV)
@@ -1123,6 +1324,51 @@ static bool slide(struct kui_ui *ui, int32_t i, int64_t value, enum kui_source s
         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = value,
     };
     return post(ui, &m);
+}
+
+/* ----------------------------------------------------------- splitters -- */
+
+/* A splitter's range in points: the program's .min-.max, or (both 0)
+ * from 0 to the room its parent has for the pane and the splitter. */
+static void split_range(const struct kui_ui *ui, const struct kui_node *n, int64_t *lo,
+                        int64_t *hi)
+{
+    if (n->p.min != 0 || n->p.max != 0) {
+        *lo = n->p.min < n->p.max ? n->p.min : n->p.max;
+        *hi = n->p.min < n->p.max ? n->p.max : n->p.min;
+        return;
+    }
+    const struct kui_node *parent = &ui->nodes[n->parent];
+    bool rows = n->p.variant == KUI_SPLIT_ROWS;
+    int64_t room = rows ? (int64_t)parent->r.h - kui__px(ui, parent->p.pad.top) -
+                          kui__px(ui, parent->p.pad.bottom) - n->r.h
+                        : (int64_t)parent->r.w - kui__px(ui, parent->p.pad.left) -
+                          kui__px(ui, parent->p.pad.right) - n->r.w;
+    *lo = 0;
+    *hi = room > 0 ? room * 100 / (ui->scale > 0 ? ui->scale : 100) : 0;
+}
+
+static int64_t split_clamp(const struct kui_ui *ui, const struct kui_node *n, int64_t v)
+{
+    int64_t lo, hi;
+    split_range(ui, n, &lo, &hi);
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* The size the pane before splitter n gets with the pointer at (x, y):
+ * from the parent's inner edge to where the splitter's leading edge goes
+ * (the pointer less where the splitter was taken), in points. */
+static int64_t split_value_at(const struct kui_ui *ui, const struct kui_node *n, int32_t x,
+                              int32_t y)
+{
+    const struct kui_node *parent = &ui->nodes[n->parent];
+    bool rows = n->p.variant == KUI_SPLIT_ROWS;
+    int64_t start = rows ? (int64_t)parent->r.y + kui__px(ui, parent->p.pad.top)
+                         : (int64_t)parent->r.x + kui__px(ui, parent->p.pad.left);
+    int64_t px = (rows ? (int64_t)y : (int64_t)x) - ui->grab - start;
+    int64_t scale = ui->scale > 0 ? ui->scale : 100;
+    int64_t points = px >= 0 ? (px * 100 + scale / 2) / scale : -((-px * 100 + scale / 2) / scale);
+    return split_clamp(ui, n, points);
 }
 
 /* Arrow keys in a group of radios or segments: the previous or next one
@@ -1329,6 +1575,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
             break;
         }
+        if (held != KUI_NONE && ui->nodes[held].kind == KUI_SPLITTER) {
+            ui->hot = ui->pressed;      /* the grip stays while dragged */
+            slide(ui, held, split_value_at(ui, &ui->nodes[held], e->x, e->y),
+                  KUI_SOURCE_PERSON, 0);
+            result |= KUI_HANDLED;
+            break;
+        }
         if (held != KUI_NONE && kui__is_text(ui->nodes[held].kind) && ui->reveal == 0) {
             kui__edit_pointer(ui, held, e->x, e->y, true);     /* selecting */
             edited = true;
@@ -1367,6 +1620,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->slid = 0;           /* a new drag sends its first value */
                 slide(ui, i, slider_value_at(ui, &ui->nodes[i], e->x), KUI_SOURCE_PERSON, 0);
             }
+            if (ui->nodes[i].kind == KUI_SPLITTER) {
+                /* taken where it is: it moves only when the pointer does */
+                const struct kui_node *sp = &ui->nodes[i];
+                ui->grab = sp->p.variant == KUI_SPLIT_ROWS ? e->y - sp->r.y : e->x - sp->r.x;
+                ui->slid = sp->id;
+                ui->slid_value = sp->p.value;
+            }
             if (kui__is_text(ui->nodes[i].kind)) {
                 int32_t part = action_part_at(ui, i, e->x, e->y);
                 uint8_t act = part != KUI_NONE ? ui->nodes[part].part->flags : 0;
@@ -1389,6 +1649,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         ui->reveal = 0;
         if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
             ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
+            ui->nodes[i].kind != KUI_SPLITTER &&
             !kui__is_text(ui->nodes[i].kind)) {   /* a press in a text box edits */
             if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM)  /* an item:
                                                    its list's message by default */
@@ -1492,6 +1753,25 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 moved = reveal(ui, to);
                 result |= KUI_HANDLED;
             }
+        } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_SPLITTER && e->modifiers == 0 &&
+                   (((ui->nodes[f].p.variant == KUI_SPLIT_ROWS)
+                         ? (e->key == KUI_KEY_UP || e->key == KUI_KEY_DOWN)
+                         : (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT)) ||
+                    e->key == KUI_KEY_HOME || e->key == KUI_KEY_END)) {
+            /* the pane before it grows or shrinks by .step (10 points) */
+            const struct kui_node *n = &ui->nodes[f];
+            int64_t step = n->p.step > 0 ? n->p.step : 10, v = n->p.value, lo, hi;
+            split_range(ui, n, &lo, &hi);
+            switch (e->key) {
+            case KUI_KEY_LEFT: case KUI_KEY_UP: v -= step; break;
+            case KUI_KEY_RIGHT: case KUI_KEY_DOWN: v += step; break;
+            case KUI_KEY_HOME: v = lo; break;
+            default: v = hi; break;
+            }
+            ui->focus_visible = true;
+            ui->slid = 0;
+            slide(ui, f, split_clamp(ui, n, v), KUI_SOURCE_PERSON, 0);
+            result |= KUI_HANDLED;
         } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_SLIDER && e->modifiers == 0 &&
                    (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT || e->key == KUI_KEY_UP ||
                     e->key == KUI_KEY_DOWN || e->key == KUI_KEY_PAGE_UP ||
@@ -1626,6 +1906,7 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
     switch (action) {
     case KUI_ACT_PRESS:
         if (!kui__interactive(n) || n->p.msg == 0 || n->kind == KUI_SLIDER ||
+            n->kind == KUI_SPLITTER ||
             kui__is_text(n->kind))      /* text: kui_act_text; a spin box: its keys */
             return -ENOSYS;
         return press(ui, i, source, agent, 0, 0) ? 0 : -ENOSPC;
@@ -1677,7 +1958,8 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     const struct kui_node *n = &ui->nodes[i];
     if (n->p.flags & KUI_DISABLED)
         return -EPERM;
-    if ((n->kind != KUI_SLIDER && n->kind != KUI_LIST) || n->p.msg == 0)
+    if ((n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER && n->kind != KUI_LIST) ||
+        n->p.msg == 0)
         return -ENOSYS;
     if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX)
         return -ERANGE;
@@ -1687,5 +1969,6 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
         return list_choose(ui, i, (uint32_t)value, KUI_WHAT_PRESS, source, agent) ? 0 : -ENOSPC;
     }
     ui->slid = 0;
-    return slide(ui, i, clamp_value(n, value), source, agent) ? 0 : -ENOSPC;
+    return slide(ui, i, n->kind == KUI_SPLITTER ? split_clamp(ui, n, value) : clamp_value(n, value),
+                 source, agent) ? 0 : -ENOSPC;
 }

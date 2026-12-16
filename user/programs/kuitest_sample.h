@@ -833,4 +833,139 @@ static int sample_shell_scene(kui_ui *ui, const struct kui_theme *theme, uint32_
     return 0;
 }
 
+/* ------------------------------------ TK2f: layout and feedback -- */
+
+enum { SAMPLE_SPLIT = 140, SAMPLE_CRUMB, SAMPLE_CRUMB_EDIT, SAMPLE_STORAGE, SAMPLE_NETWORK,
+       SAMPLE_RANGE, SAMPLE_TOAST, SAMPLE_NIGHT };
+
+struct sample_layout {
+    int32_t pane;                       /* the left pane's width (points)     */
+    bool    storage, network;           /* the expanders                      */
+    int     range;                      /* 0 day, 1 week, 2 month             */
+    bool    toast;
+    bool    empty;                      /* the content: an empty page         */
+};
+
+static const struct sample_layout sample_layout_start = {
+    .pane = 180, .storage = true, .network = false, .range = 0, .toast = true, .empty = false,
+};
+
+static const char *const sample_crumbs[] = { "Home", "Documents", "Reports" };
+
+static void sample_layout_view(kui_ui *ui, const struct sample_layout *st,
+                               const struct gfx_surface *picture)
+{
+    kui_row(ui, KUI_KEY("layout"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_column(ui, KUI_KEY("pane"), .width = KUI_FIXED(st->pane), .height = KUI_GROW,
+                   .pad = KUI_EDGES(8), .gap = 4, .background = KUI_TOKEN(KUI_C_SIDEBAR)) {
+            kui_expander(ui, "Storage", st->storage, KUI_KEY("storage"), .width = KUI_GROW,
+                         .msg = SAMPLE_STORAGE) {
+                kui_text(ui, "NVMe, 512 GB", .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_text(ui, "USB stick, 32 GB", .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+            kui_expander(ui, "Network", st->network, KUI_KEY("network"), .width = KUI_GROW,
+                         .msg = SAMPLE_NETWORK) {
+                kui_text(ui, "Wi-Fi", .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
+        kui_splitter(ui, KUI_KEY("split"), .value = st->pane, .min = 120, .max = 300,
+                     .msg = SAMPLE_SPLIT, .name = "Pane width");
+        kui_column(ui, KUI_KEY("content"), .width = KUI_GROW, .height = KUI_GROW,
+                   .pad = KUI_EDGES(12), .gap = 12) {
+            kui_breadcrumb(ui, kui_key("path"), sample_crumbs, 3, SAMPLE_CRUMB, SAMPLE_CRUMB_EDIT);
+            if (st->empty) {
+                kui_empty(ui, "Nothing here matches \"tax\"",
+                          "Esc in the search field shows everything again.", KUI_KEY("empty"),
+                          .mark = KUI_MARK_SEARCH);
+            } else {
+                kui_row(ui, KUI_KEY("cards"), .width = KUI_GROW, .gap = 12) {
+                    kui_card(ui, KUI_KEY("card"), .width = KUI_GROW, .gap = 6) {
+                        kui_text(ui, "Backups", .font = KUI_FONT(KUI_F_STRONG));
+                        kui_text(ui, "The last one ran at 14:00 and saved 2.1 GB.",
+                                 .color = KUI_TOKEN(KUI_C_TEXT_2), .width = KUI_GROW,
+                                 .flags = KUI_WRAP);
+                    }
+                    kui_group(ui, "Display", KUI_KEY("display"), .width = KUI_GROW, .gap = 8) {
+                        kui_row(ui, KUI_KEY("night"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+                            kui_text(ui, "Night light", .width = KUI_GROW);
+                            kui_switch(ui, "", KUI_KEY("night-switch"), .checked = true,
+                                       .msg = SAMPLE_NIGHT, .name = "Night light");
+                        }
+                    }
+                }
+                kui_segmented(ui, KUI_KEY("range")) {
+                    static const char *const ranges[] = { "Day", "Week", "Month" };
+                    for (int r = 0; r < 3; r++)
+                        kui_segment(ui, ranges[r], KUI_KEY_N("r", (uint64_t)r),
+                                    .checked = st->range == r, .msg = SAMPLE_RANGE, .value = r);
+                }
+                kui_row(ui, KUI_KEY("pictures"), .gap = 12, .align_y = KUI_CENTER) {
+                    kui_image(ui, KUI_KEY("rounded"), .image = picture, .width = KUI_FIXED(64),
+                              .height = KUI_FIXED(64), .radius = 12, .name = "Rounded picture");
+                    kui_image(ui, KUI_KEY("round"), .image = picture, .width = KUI_FIXED(48),
+                              .height = KUI_FIXED(48), .radius = 24, .name = "Round picture");
+                    kui_image(ui, KUI_KEY("square"), .image = picture, .width = KUI_FIXED(48),
+                              .height = KUI_FIXED(48), .name = "Square picture");
+                }
+            }
+        }
+    }
+    if (st->toast)
+        kui_toast(ui, "Download finished", "report.pdf is in your Downloads folder.", "14:30",
+                  KUI_KEY("toast"), .mark = KUI_MARK_CHECK, .msg = SAMPLE_TOAST);
+}
+
+struct sample_layout_golden {
+    const char *name;
+    bool        light;
+    uint32_t    scale;
+    int         state;                  /* 0 the layout, 1 an empty page      */
+    uint64_t    hash;
+};
+static const struct sample_layout_golden sample_layout_goldens[] = {
+    { "kui-layout-dark-100",  false, 100, 0, 0xe7db05eb7fea057bULL },
+    { "kui-layout-light-100", true,  100, 0, 0x22bebd46f736a816ULL },
+    { "kui-layout-dark-150",  false, 150, 0, 0xda40561df90df305ULL },
+    { "kui-layout-empty-dark-100",  false, 100, 1, 0x9c2daae0f1857ee9ULL },
+    { "kui-layout-empty-light-100", true,  100, 1, 0xd7107b15803e2e8fULL },
+};
+#define SAMPLE_LAYOUT_GOLDENS (sizeof sample_layout_goldens / sizeof sample_layout_goldens[0])
+
+static struct sample_layout sample_layout_state(int which)
+{
+    struct sample_layout st = sample_layout_start;
+    st.empty = which == 1;
+    st.toast = which == 0;
+    return st;
+}
+
+/* The scene as its reference pictures show it (the pointer over the
+ * splitter, so its grip shows, in the layout). */
+static int sample_layout_scene(kui_ui *ui, const struct kui_theme *theme, uint32_t scale,
+                               int which, struct gfx_surface *picture, int32_t *w, int32_t *h)
+{
+    kui_set_theme(ui, theme);
+    kui_set_scale(ui, scale);
+    *w = 640 * (int32_t)scale / 100;
+    *h = 400 * (int32_t)scale / 100;
+    sample_picture(picture);
+    struct sample_layout st = sample_layout_state(which);
+    kui_begin(ui, *w, *h);
+    sample_layout_view(ui, &st, picture);
+    int e = kui_end(ui);
+    if (e != 0)
+        return e;
+    if (which == 0) {
+        struct gfx_rect r;
+        kui_id split = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                                 kui_key("layout")), kui_key("split"));
+        if (!kui_rect_of(ui, split, &r))
+            return -ENOENT;
+        struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                                  .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+        kui_event(ui, &move);
+    }
+    return 0;
+}
+
 #endif

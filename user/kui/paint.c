@@ -18,6 +18,7 @@
  */
 #include "kui/internal.h"
 #include "gfx/font.h"
+#include "gfx/pixel.h"
 
 
 /* ------------------------------------------------------------ tokens -- */
@@ -76,6 +77,20 @@ static void put32(struct hasher *k, uint32_t v)
     put(k, &v, sizeof v);
 }
 
+/* A segment draws the hairline at its left when it and the segment
+ * before it are both unchosen: its look depends on that neighbour. */
+static bool segment_hairline(const struct kui_ui *ui, int32_t i)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->kind != KUI_SEGMENT || n->p.checked || n->parent == KUI_NONE)
+        return false;
+    int32_t before = KUI_NONE;
+    for (int32_t c = ui->nodes[n->parent].first; c != KUI_NONE && c != i; c = ui->nodes[c].next)
+        before = c;
+    return before != KUI_NONE && ui->nodes[before].kind == KUI_SEGMENT &&
+           !ui->nodes[before].p.checked;
+}
+
 uint64_t kui__look(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
@@ -97,6 +112,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
     put32(&k, (uint32_t)n->r.w);
     put32(&k, (uint32_t)n->r.h);
     put32(&k, ring_on(ui, i));
+    put32(&k, segment_hairline(ui, i));
     if (n->kind == KUI_EDITOR) {
         uint64_t text = kui__edit_look(ui, i);
         put(&k, &text, sizeof text);
@@ -217,6 +233,75 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
 
 /* A mark, scaled to its rectangle (the check's and chevron's strokes are
  * look_check's and look_chevron's, drawn for a 20-pixel box). */
+/* An image with rounded corners (DEFAULT_LOOK batch 6: "an app may set a
+ * radius"). The middle bands are drawn as they are; each row of a corner
+ * square is drawn alone over a copy of what was under it, then each of
+ * its pixels mixed back by how much of it lies inside the curve - soft
+ * edges, whatever the image or the page behind it. No memory is taken: a
+ * row is at most ROUND_MAX pixels. */
+#define ROUND_MAX 256
+static void blit_rounded(struct gfx_surface *s, struct gfx_rect to, const struct gfx_surface *img,
+                         int32_t radius, struct gfx_rect inside)
+{
+    int32_t r = radius;
+    if (r > ROUND_MAX)
+        r = ROUND_MAX;
+    if (r > to.w / 2)
+        r = to.w / 2;
+    if (r > to.h / 2)
+        r = to.h / 2;
+    unsigned flags = GFX_SCALE_SMOOTH | GFX_SCALE_BLEND;
+    if (r <= 0) {
+        gfx_set_clip(s, inside);
+        gfx_blit_scaled(s, to, img, gfx_surface_rect(img), flags);
+        return;
+    }
+    /* the bands: top and bottom between the corners, and the middle */
+    struct gfx_rect bands[3] = {
+        gfx_rect_make(to.x + r, to.y, to.w - 2 * r, r),
+        gfx_rect_make(to.x, to.y + r, to.w, to.h - 2 * r),
+        gfx_rect_make(to.x + r, to.y + to.h - r, to.w - 2 * r, r),
+    };
+    for (int b = 0; b < 3; b++) {
+        struct gfx_rect band = gfx_rect_intersect(bands[b], inside);
+        if (!gfx_rect_empty(band)) {
+            gfx_set_clip(s, band);
+            gfx_blit_scaled(s, to, img, gfx_surface_rect(img), flags);
+        }
+    }
+    uint32_t under[ROUND_MAX];
+    float fr = (float)r;
+    for (int c = 0; c < 4; c++) {
+        int32_t x0 = (c & 1) ? to.x + to.w - r : to.x, y0 = (c & 2) ? to.y + to.h - r : to.y;
+        /* read and written here directly: kept inside the surface here
+         * too, not only by kui__paint_area's cut */
+        struct gfx_rect sq = gfx_rect_intersect(gfx_rect_intersect(gfx_rect_make(x0, y0, r, r),
+                                                                   inside), gfx_surface_rect(s));
+        if (gfx_rect_empty(sq))
+            continue;
+        /* the curve's centre, r in from the corner */
+        float ccx = (c & 1) ? (float)(to.x + to.w - r) : (float)(to.x + r);
+        float ccy = (c & 2) ? (float)(to.y + to.h - r) : (float)(to.y + r);
+        for (int32_t y = sq.y; y < sq.y + sq.h; y++) {
+            uint32_t *row = &s->pixels[(size_t)y * (size_t)s->stride + (size_t)sq.x];
+            for (int32_t x = 0; x < sq.w; x++)
+                under[x] = row[x];
+            gfx_set_clip(s, gfx_rect_make(sq.x, y, sq.w, 1));
+            gfx_blit_scaled(s, to, img, gfx_surface_rect(img), flags);
+            float dy = (float)y + 0.5f - ccy;
+            for (int32_t x = 0; x < sq.w; x++) {
+                float dx = (float)(sq.x + x) + 0.5f - ccx, d2 = dx * dx + dy * dy;
+                if (d2 <= (fr - 0.5f) * (fr - 0.5f))
+                    continue;                           /* wholly inside */
+                float cover = fr + 0.5f - px_sqrtf(d2);
+                uint32_t t = cover <= 0.0f ? 0 : cover >= 1.0f ? 255
+                                                                : (uint32_t)(cover * 255.0f + 0.5f);
+                row[x] = gfx_mix(under[x], row[x], t);
+            }
+        }
+    }
+}
+
 static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
                  const struct kui_visual *v)
 {
@@ -225,9 +310,12 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     float cx = (float)n->r.x + (float)n->r.w / 2.0f, cy = (float)n->r.y + (float)n->r.h / 2.0f;
     float side = (float)(n->r.w < n->r.h ? n->r.w : n->r.h);
     float k = side / 20.0f, line = 1.6f * (float)ui->scale / 100.0f;
+    if (side * 100.0f >= 32.0f * (float)ui->scale)
+        line = 1.6f * k;                /* a big sign (an empty page's) draws thicker */
     switch (n->p.mark) {
     case KUI_MARK_CHECK:
         k = (float)ui->scale / 100.0f;      /* the check keeps its size in its box */
+        line = 1.6f * k;
         gfx_draw_line_smooth(s, cx - 4.5f * k, cy + 0.2f * k, cx - 1.5f * k, cy + 3.4f * k,
                              line, v->color);
         gfx_draw_line_smooth(s, cx - 1.5f * k, cy + 3.4f * k, cx + 4.5f * k, cy - 3.6f * k,
@@ -236,6 +324,16 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     case KUI_MARK_DOT:
         gfx_fill_circle(s, cx, cy, side / 2.0f, v->color);
         break;
+    case KUI_MARK_GRIP: {
+        /* three dots along the longer side, as wide as the shorter */
+        bool across = n->r.w > n->r.h;
+        float length = (float)(across ? n->r.w : n->r.h), r = side * 0.4f;
+        float step = length / 2.0f - side / 2.0f;
+        for (int d = -1; d <= 1; d++)
+            gfx_fill_circle(s, across ? cx + (float)d * step : cx,
+                            across ? cy : cy + (float)d * step, r, v->color);
+        break;
+    }
     case KUI_MARK_CHEVRON_DOWN:
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 2.0f * k, cx, cy + 2.0f * k, line, v->color);
         gfx_draw_line_smooth(s, cx, cy + 2.0f * k, cx + 4.0f * k, cy - 2.0f * k, line, v->color);
@@ -366,7 +464,8 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
             gfx_fill_round_rect(s, n->r, radius, ui->theme.color[KUI_C_DIALOG]);
         } else {
             gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
-            int32_t radius = kui__px(ui, n->p.variant == KUI_LAYER_TOOLTIP ? 6 : 8);
+            int32_t radius = kui__px(ui, n->p.variant == KUI_LAYER_TOOLTIP ? 6
+                                       : n->p.variant == KUI_LAYER_TOAST ? 10 : 8);
             struct gfx_rect shadow = n->r;
             shadow.y += kui__px(ui, 3);
             gfx_draw_shadow(s, shadow, radius, kui__px(ui, 12), ui->theme.color[KUI_C_FLYOUT_SHADOW]);
@@ -413,11 +512,8 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                                                n->r.y + (int32_t)((n->r.h - h) / 2),
                                                (int32_t)w, (int32_t)h);
             struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
-            if (!gfx_rect_empty(to) && !gfx_rect_empty(inside)) {
-                gfx_set_clip(s, inside);
-                gfx_blit_scaled(s, to, img, gfx_surface_rect(img),
-                                GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
-            }
+            if (!gfx_rect_empty(to) && !gfx_rect_empty(inside))
+                blit_rounded(s, to, img, v.radius, inside);
         }
         break;
     case KUI_CUSTOM:
@@ -456,6 +552,13 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         gfx_draw_hline(s, n->r.x, n->r.y + n->r.h - 1, n->r.w, ui->theme.color[KUI_C_GRID_LINE]);
         if (n->p.checked)
             gfx_draw_rect(s, n->r, kui__px(ui, 2), ui->theme.color[KUI_C_ACCENT]);
+    }
+    if (segment_hairline(ui, i)) {
+        /* a hairline between two unchosen parts (DEFAULT_LOOK batch 5) */
+        int32_t inset = kui__px(ui, 7);
+        gfx_set_clip(s, gfx_rect_intersect(gfx_rect_intersect(area, n->clip), n->r));
+        gfx_draw_vline(s, n->r.x, n->r.y + inset, n->r.h - 2 * inset,
+                       ui->theme.color[KUI_C_SEPARATOR]);
     }
     if (ring_on(ui, i)) {
         /* round the ring part, just outside it (kui__shown says where) */

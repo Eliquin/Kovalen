@@ -104,6 +104,7 @@ static const char *layer_role(uint8_t variant)
     case KUI_LAYER_LIST:    return "listbox";
     case KUI_LAYER_TOOLTIP: return "tooltip";
     case KUI_LAYER_DIALOG:  return "dialog";
+    case KUI_LAYER_TOAST:   return "status";
     default:                return "menu";
     }
 }
@@ -141,6 +142,8 @@ static const char *role(uint8_t kind)
     case KUI_DROPDOWN: return "dropdown";
     case KUI_TAB:    return "tab";
     case KUI_NAV:    return "navitem";
+    case KUI_SPLITTER: return "separator";
+    case KUI_CRUMB:  return "crumb";
     default:         return "group";
     }
 }
@@ -189,6 +192,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         if ((n->kind == KUI_CHECKBOX || n->kind == KUI_SWITCH || n->kind == KUI_RADIO ||
              n->kind == KUI_SEGMENT || n->kind == KUI_DISCLOSURE) && n->p.checked)
             item(&o, &first, " state=", n->kind == KUI_DISCLOSURE ? "open" : "checked");
+        if (n->kind == KUI_CRUMB && n->p.checked)
+            item(&o, &first, " state=", "current");
         if ((n->kind == KUI_ITEM || n->kind == KUI_CELL || n->kind == KUI_TAB ||
              n->kind == KUI_NAV) && n->p.checked)
             item(&o, &first, " state=", n->kind == KUI_CELL ? "current" : "selected");
@@ -203,7 +208,7 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         if (n->kind == KUI_LIST && n->p.msg != 0)
             item(&o, &first, " actions=", "choose");
         else if (kui__interactive(n) && n->p.msg != 0 && n->kind != KUI_PASSWORD)
-            item(&o, &first, " actions=", n->kind == KUI_SLIDER ? "set"
+            item(&o, &first, " actions=", n->kind == KUI_SLIDER || n->kind == KUI_SPLITTER ? "set"
                                          : n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA
                                            ? "type" : n->kind == KUI_SPINBOX ? "step"
                                            : "press");
@@ -221,6 +226,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             addf(&o, " index=%d", (int)n->p.value);
         if (n->kind == KUI_PROGRESS || n->kind == KUI_SLIDER || n->kind == KUI_SPINBOX)
             addf(&o, " value=%d/%d-%d", (int)n->p.value, (int)n->p.min, (int)n->p.max);
+        if (n->kind == KUI_SPLITTER)    /* the pane before it, in points */
+            addf(&o, " value=%d", (int)n->p.value);
         if (n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA) {
             /* the text as the person sees it (a password's never) */
             const struct kui_edit *e = ui->records.slots[n->record].edit;
