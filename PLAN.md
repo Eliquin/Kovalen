@@ -2311,6 +2311,19 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   verify`; the kernel log machine-readable (time, level, source as
   fields); every error code with a short plain explanation an agent can
   pass on.
+- [ ] G1b `src/mm` follow-up (owner, 16 December 2026; after the lib and
+  boot agents): a fresh outside review checked against the code. 1. A
+  real DMA race: dma_unmap_phys takes its record off the list before
+  iommu_unmap, so a mapping of the same pages for the same device can
+  pass the clash check meanwhile (and an unmap can find a record whose
+  iommu_map is still running) - records get a state (mapping / active /
+  unmapping), stay listed until the IOMMU call is done, and an unmap
+  matches the exact device address, offset included. 2. Tests: a stale
+  translation after a deferred free (4 CPUs: free, access, purge,
+  allocate); a file system unmounted while page_cache_sync_all runs;
+  memory pressure with deferred frees and pages in remote CPU caches at
+  once. 3. Per-CPU cache counters (PMM and heap: hits, misses, refills,
+  drains) to check the cache sizes.
 - [ ] G8d `src/shell`, `src/test`
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
