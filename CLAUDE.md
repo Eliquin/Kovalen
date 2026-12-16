@@ -171,6 +171,11 @@ In short:
   committed. The sources of musl, libc-test, Lua, zlib, SQLite, TinyCC,
   FFmpeg and dav1d are never committed either; fetch scripts check them by
   SHA-256.
+- **The kernel version** is the first line of `kernel-version.txt`
+  (PLAN.md "Versioning"). Every commit into `Development` raises its
+  number by 1, in that commit (for a merge, in the merge commit). The
+  element changes only when the owner says so: the old line moves down,
+  the new generation goes on top. The commit hash rules stay as they are.
 - No ISOs, firmware, large binaries or keys in git. ISOs and `.kapp` files
   go to the owner as files. Keep only `kovalen-release.iso` and delete
   older ISOs.

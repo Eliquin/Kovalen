@@ -15,9 +15,11 @@ brightness and reads (never writes) the Windows disk. Hardware support
 grows deliberately, one well-tested driver at a time, starting from that
 laptop.
 
-> **Status: in development (v0.3, December 2026).** Each build is named
-> after its place in the history (*Helium-633*, for example, is the 633rd
-> commit) and shows that name and its commit on the login and lock
+> **Status: in development (v0.3, December 2026).** The kernel's version
+> is the first line of [kernel-version.txt](kernel-version.txt): an
+> element of the periodic table for the generation and a number that
+> rises by 1 with every commit into `Development` (*Helium-830*, for
+> example). Each build shows it and its commit on the login and lock
 > screens.
 > [PLAN.md](PLAN.md) says what comes next and what is still owed.
 

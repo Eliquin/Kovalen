@@ -2974,21 +2974,39 @@ stops them:
 
 ### Versioning
 
-The kernel's name is an element of the periodic table and the number of
-commits in the repository: **`Helium-166`**.
+The kernel's version is an element of the periodic table and a number:
+**`Helium-830`**. It lives in one file, `kernel-version.txt` in the
+repository's root (owner, 16 December 2026). It replaces the earlier
+name made from `git rev-list --count`, which differed between full and
+shallow clones.
 
-- **The element** names the current generation. It moves to the next
-  element in order of atomic number (Hydrogen, Helium, Lithium,
-  Beryllium, ...) only when the owner decides; nobody else bumps it.
-  American spelling (Aluminum, Cesium, Sulfur), capitalized, never the
-  chemical symbol. It is set in one place: `KERNEL_ELEMENT` in
-  GNUmakefile.
-- **The number** is `git rev-list --count HEAD` at build time (merge
-  commits included). It rises by itself with every commit and is the
-  same on every machine. A tree built without git says `Helium-0`.
+- **One line per generation, newest first.** The first line is the
+  kernel's version today. The lines below it are the generations before
+  it, each with the last number it reached, kept as a record.
+- **The number** rises by exactly 1 with every commit into `Development`
+  (a merge of a `wip/` branch is one commit into Development, and its
+  merge commit carries the bump). Work on `wip/` branches does not bump
+  it. Helium-830 is the start; the next commit into Development makes it
+  Helium-831.
+- **The element** names the generation. It moves to the next element in
+  order of atomic number (Hydrogen, Helium, Lithium, Beryllium, ...)
+  only when the owner says so; nobody else changes it. Then the current
+  line (say `Helium-912`) moves to the second row and the new generation
+  goes on top (`Lithium-...`, with the number the owner gives). American
+  spelling (Aluminum, Cesium, Sulfur), capitalized, never the chemical
+  symbol.
+- `tools/kernel_version.sh` reads the file for the build and refuses a
+  missing or damaged one (a line that is not Element-Number, a name
+  outside the 118 elements, a symbol, leading zeros, spaces, a Windows
+  line end, an element listed twice), so the build stops rather than
+  naming a kernel wrongly. `make host-tests` checks the reader on good
+  and damaged files (`tests/host/kernel-version-test.sh`).
 - One string, made by the build (`kovalen_kernel_name`,
   src/boot/build_info.c), is what the boot screen, the boot log, `info`,
   crash reports and Settings > About show.
+- **The commit** is separate and unchanged: the short hash of the commit
+  built from, with `+` when tracked files had uncommitted changes
+  (`tools/build_commit.sh`), shown next to the version.
 - The stage names (v0.2, v0.2.1, v0.3) stay the plan's milestones in this
   file and ROADMAP; they are not part of the kernel's name.
 

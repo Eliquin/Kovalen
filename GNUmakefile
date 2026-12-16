@@ -239,19 +239,18 @@ build/obj/%.o: src/%.c GNUmakefile
 # reproducible build; otherwise it is the time of building.
 BUILD_DATE = $(shell date -u $(if $(SOURCE_DATE_EPOCH),-d @$(SOURCE_DATE_EPOCH)) '+%Y-%m-%d %H:%M UTC')
 #
-# The kernel's name (PLAN.md section 6, "Versioning"): an element of the
-# periodic table, then how many commits the repository has. The element
-# changes only when the owner decides (edit KERNEL_ELEMENT; American
-# spelling); the number rises by itself with every commit. Without git
-# (a copied tree) the number is 0. build/kernel_name.txt is rewritten only
-# when the name changes, so a new commit rebuilds build_info.o and nothing
-# else.
-KERNEL_ELEMENT := Helium
-KERNEL_COMMITS = $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
-KERNEL_NAME = $(KERNEL_ELEMENT)-$(KERNEL_COMMITS)
+# The kernel's name (PLAN.md section 6, "Versioning"): the first line of
+# kernel-version.txt in the repository's root, an element of the periodic
+# table and a number ("Helium-830"). Every commit into Development raises
+# the number by 1; a new element (generation) is the owner's decision
+# only, and the old generation's line moves down. tools/kernel_version.sh
+# checks the whole file and stops the build when it is missing or
+# damaged. build/kernel_name.txt is rewritten only when the name changes,
+# so a new version rebuilds build_info.o and nothing else.
 build/kernel_name.txt: FORCE
 	@mkdir -p build
-	@echo "$(KERNEL_NAME)" | cmp -s - $@ || echo "$(KERNEL_NAME)" > $@
+	@name=$$(tools/kernel_version.sh kernel-version.txt) || exit 1; \
+	 echo "$$name" | cmp -s - $@ || echo "$$name" > $@
 #
 # The commit it was built from (src/boot/build_info.h): the short hash,
 # with "+" after it if tracked files had changes not yet committed (so a
@@ -898,6 +897,14 @@ app-interface-host-test:
 	@echo "==> host check: the frozen app interface catches breaks"
 	@tests/host/app-interface-test.sh build/host/app-interface
 host-tests: app-interface-host-test
+
+# The kernel version file's reader (tools/kernel_version.sh): the real
+# kernel-version.txt reads cleanly; each kind of damaged file is refused.
+.PHONY: kernel-version-host-test
+kernel-version-host-test:
+	@echo "==> host check: the kernel version file"
+	@tests/host/kernel-version-test.sh build/host/kernel-version
+host-tests: kernel-version-host-test
 
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
