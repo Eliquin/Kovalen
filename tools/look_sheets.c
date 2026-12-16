@@ -1269,13 +1269,19 @@ static uint32_t ink(enum state st)
 }
 
 /* A drop-down list, closed: the value and a chevron. */
-static void combo(struct gfx_surface *s, struct gfx_rect r, bool b, enum state st)
+static void combo_label(struct gfx_surface *s, struct gfx_rect r, bool b, enum state st,
+                        const char *label)
 {
     (b ? face_b : face_a)(s, r, st);
-    gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 36, r.h), "Medium",
+    gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 36, r.h), label,
                      GFX_ALIGN_LEFT, ink(st));
     look_chevron(s, (float)(r.x + r.w - 16), (float)r.y + (float)r.h / 2.0f, 1,
                  st == DISABLED ? LOOK_DISABLED : LOOK_TEXT_2);
+}
+
+static void combo(struct gfx_surface *s, struct gfx_rect r, bool b, enum state st)
+{
+    combo_label(s, r, b, st, "Medium");
 }
 
 static void combo_open(struct gfx_surface *s, struct gfx_rect field, bool b)
@@ -2336,6 +2342,289 @@ static void sheet_layout(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 9 -- */
+
+/* System Monitor's status card (sysmon/view_diagnostics.c): a card with a
+ * 4 px bar of the status colour at the left, a round mark, an area tag, a
+ * bold title and the detail. Included as it is (the owner's request). */
+static void status_card(struct gfx_surface *s, struct gfx_rect r, uint32_t color, int mark,
+                        const char *area, const char *title, const char *detail)
+{
+    look_card(s, r);
+    gfx_fill_round_rect(s, gfx_rect_make(r.x + 1, r.y + 1, 4, r.h - 2), 2, color);
+    float cx = (float)r.x + 30.5f, cy = (float)r.y + 22.5f;
+    gfx_fill_circle(s, cx, cy, 10.0f, gfx_with_alpha(color, 0x40));
+    if (mark == 0) {
+        gfx_draw_line_smooth(s, cx - 5, cy, cx - 1.5f, cy + 3.5f, 1.8f, color);
+        gfx_draw_line_smooth(s, cx - 1.5f, cy + 3.5f, cx + 5, cy - 4, 1.8f, color);
+    } else if (mark == 1) {
+        gfx_draw_line_smooth(s, cx, cy - 5.5f, cx, cy + 1.5f, 2.0f, color);
+        gfx_fill_circle(s, cx, cy + 5, 1.3f, color);
+    } else {
+        gfx_fill_circle(s, cx, cy - 5, 1.3f, color);
+        gfx_draw_line_smooth(s, cx, cy - 1.5f, cx, cy + 5.5f, 2.0f, color);
+    }
+    int32_t tx = r.x + 52, aw = gfx_text_width(f11, area) + 16;
+    struct gfx_rect pill = gfx_rect_make(tx, r.y + 12, aw, 18);
+    gfx_fill_round_rect(s, pill, 9, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+    gfx_draw_text_in(s, f11, pill, area, GFX_ALIGN_CENTER, LOOK_TEXT_2);
+    gfx_draw_text(s, f13b, tx + aw + 8, r.y + 12, title, LOOK_TEXT);
+    gfx_draw_text(s, f13, tx, r.y + 34, detail, LOOK_TEXT_2);
+}
+
+static void sheet_status_cards(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "9-status-card", "Status card (System Monitor's Diagnostics), included as "
+               "it is", 150);
+    struct gfx_rect a = panel(&sh, 0, "A problem and something to look at", 150, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "Information and all good", 150, LOOK_WINDOW);
+    status_card(&sh.s, gfx_rect_make(a.x + 12, a.y + 10, a.w - 24, 62), LOOK_DANGER, 1, "Disk",
+                "Writes keep failing", "usb1 is read-only now; nothing was lost.");
+    status_card(&sh.s, gfx_rect_make(a.x + 12, a.y + 80, a.w - 24, 62), LOOK_WARNING, 1,
+                "Battery", "Worn: 61 % of its design", "Expect shorter time on battery.");
+    status_card(&sh.s, gfx_rect_make(b.x + 12, b.y + 10, b.w - 24, 62), LOOK_ACCENT, 2,
+                "Firmware", "BIOS G8CN17WW", "Released 2023; no newer one is known.");
+    status_card(&sh.s, gfx_rect_make(b.x + 12, b.y + 80, b.w - 24, 62), LOOK_GOOD, 0, "Memory",
+                "No errors", "16 GB, all of it in use by Kovalen.");
+    sheet_end(&sh, out);
+}
+
+/* A tabbed control: tabs with their page. A the decided tabs above a card;
+ * B browser-style tabs joined to the page, each closable, a "+". */
+static void sheet_tabview(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "9-tab-view", "Tabbed control (tabs with their page; \"Details\" shown, "
+               "the pointer on \"Files\")", 190);
+    struct gfx_rect a = panel(&sh, 0, "A  the decided tabs over a card", 190, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  tabs joined to their page, closable", 190,
+                              LOOK_WINDOW);
+    static const char *const tabs[] = { "General", "Details", "Files" };
+    for (int i = 0; i < 3; i++)
+        look_tab(&sh.s, gfx_rect_make(a.x + 16 + i * 96, a.y + 12, 90, 32), tabs[i],
+                 i == 1 ? LOOK_ON : i == 2 ? LOOK_HOT : 0);
+    look_card(&sh.s, gfx_rect_make(a.x + 16, a.y + 54, a.w - 32, 120));
+    gfx_draw_text(&sh.s, f13, a.x + 32, a.y + 70, "The Details page.", LOOK_TEXT_2);
+    /* B: the page a shade lighter, the chosen tab the same shade and open
+     * into it; others flat with a hover face; x on each, + at the end. */
+    struct gfx_rect page = gfx_rect_make(b.x + 16, b.y + 50, b.w - 32, 124);
+    gfx_fill_round_rect(&sh.s, page, 6, gfx_rgb(0x33, 0x33, 0x33));
+    int32_t x = b.x + 16;
+    for (int i = 0; i < 3; i++) {
+        struct gfx_rect t = gfx_rect_make(x, b.y + 16, 110, 34);
+        if (i == 1)
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(t.x, t.y, t.w, t.h + 8), 6,
+                                gfx_rgb(0x33, 0x33, 0x33));
+        else if (i == 2)
+            gfx_fill_round_rect(&sh.s, gfx_rect_make(t.x + 2, t.y + 3, t.w - 4, t.h - 6), 4,
+                                F_HOVER);
+        gfx_draw_text_in(&sh.s, i == 1 ? f13b : f13, gfx_rect_make(t.x + 12, t.y, t.w - 34, t.h),
+                         tabs[i], GFX_ALIGN_LEFT, i == 1 ? LOOK_TEXT : LOOK_TEXT_2);
+        glyph_x(&sh.s, (float)(t.x + t.w - 16), (float)t.y + 17.0f, LOOK_TEXT_3);
+        x += 112;
+    }
+    gfx_draw_text_in(&sh.s, f16b, gfx_rect_make(x + 4, b.y + 16, 28, 34), "+", GFX_ALIGN_CENTER,
+                     LOOK_TEXT_2);
+    gfx_draw_text(&sh.s, f13, page.x + 16, page.y + 18, "The Details page.", LOOK_TEXT_2);
+    sheet_end(&sh, out);
+}
+
+/* Photos' "..." button and its menu (imgview/ui.c draw_menu: look_menu). */
+static void sheet_more_menu(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "9-more-menu", "Photos' \"...\" menu: already the decided menu (batch 3), "
+               "shown to confirm", 210);
+    struct gfx_rect a = panel(&sh, 0, "The \"...\" button, open", 210, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "The same menu from a right-click", 210, LOOK_WINDOW);
+    struct gfx_rect more = gfx_rect_make(a.x + a.w - 60, a.y + 10, 36, 32);
+    look_button(&sh.s, more, NULL, LOOK_BUTTON_FLAT, LOOK_ON);
+    for (int k = 0; k < 3; k++)
+        gfx_fill_circle(&sh.s, (float)(more.x + 11 + k * 7), (float)more.y + 16.0f, 1.8f,
+                        LOOK_TEXT);
+    static const char *const items[] = { "Rotate left", "Rotate right", "", "Set as wallpaper",
+                                         "Show in Files", "", "Move to Trash" };
+    static const char *const keys[] = { "Ctrl+L", "Ctrl+R", "", "", "", "", "Del" };
+    for (int pass = 0; pass < 2; pass++) {
+        struct gfx_rect m = pass == 0 ? gfx_rect_make(a.x + a.w - 24 - 220, a.y + 46, 220, 0)
+                                      : gfx_rect_make(b.x + 120, b.y + 24, 220, 0);
+        m.h = 5 * LOOK_MENU_ROW + 2 * LOOK_MENU_SEPARATOR + 2 * LOOK_MENU_PAD;
+        look_menu(&sh.s, m);
+        int32_t y = m.y + LOOK_MENU_PAD;
+        for (int i = 0; i < 7; i++) {
+            if (items[i][0] == '\0') {
+                look_menu_separator(&sh.s, m.x, y, m.w);
+                y += LOOK_MENU_SEPARATOR;
+                continue;
+            }
+            look_menu_item(&sh.s, gfx_rect_make(m.x, y, m.w, LOOK_MENU_ROW), items[i], keys[i],
+                           i == 3 && pass == 0 ? LOOK_HOT : 0);
+            y += LOOK_MENU_ROW;
+        }
+    }
+    gfx_fill_circle(&sh.s, (float)(b.x + 116), (float)(b.y + 22), 3.0f, LOOK_TEXT);
+    sheet_end(&sh, out);
+}
+
+/* File and folder choosers (system-owned, TOOLKIT.md section 9; TK5),
+ * built from the decided controls. */
+static void chooser(struct gfx_surface *s, struct gfx_rect w, bool b, bool folder)
+{
+    look_dialog(s, w, folder ? "Choose a folder" : "Open");
+    int32_t top = w.y + 54;
+    struct gfx_rect list;
+    if (!b) {
+        struct gfx_rect side = gfx_rect_make(w.x + 12, top, 140, w.h - 54 - 104);
+        gfx_fill_round_rect(s, side, 6, LOOK_SIDEBAR);
+        static const char *const places[] = { "Home", "Documents", "Pictures", "USB stick" };
+        for (int i = 0; i < 4; i++) {
+            struct gfx_rect r = gfx_rect_make(side.x + 6, side.y + 6 + i * 34, side.w - 12, 30);
+            look_nav_item(s, r, i == 1 ? LOOK_ON : 0);
+            gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 10, r.y, r.w, r.h), places[i],
+                             GFX_ALIGN_LEFT, LOOK_TEXT);
+        }
+        crumbs(s, gfx_rect_make(side.x + side.w + 8, top - 4, 300, 30), true);
+        list = gfx_rect_make(side.x + side.w + 8, top + 30, w.x + w.w - 12 - side.x - side.w - 8,
+                             side.h - 30);
+    } else {
+        combo_label(s, gfx_rect_make(w.x + 16, top, 180, 30), false, NORMAL, "Documents");
+        list = gfx_rect_make(w.x + 16, top + 40, w.w - 32, w.h - 54 - 40 - 104);
+    }
+    gfx_fill_rect(s, list, LOOK_EDITOR);
+    head_a_label(s, gfx_rect_make(list.x, list.y, list.w, 28), H_SORTED, "Name");
+    static const char *const names[] = { "Letters", "Taxes", "notes.txt", "plan.odt" };
+    for (int i = 0; i < 4; i++) {
+        bool is_folder = i < 2;
+        if (folder && !is_folder)
+            continue;
+        struct gfx_rect row = gfx_rect_make(list.x + 4, list.y + 30 + i * 28, list.w - 8, 28);
+        if (i == (folder ? 0 : 2))
+            gfx_fill_round_rect(s, row, 5, gfx_rgba(0x2D, 0x7D, 0xD2, 0x70));
+        if (is_folder)
+            folder_glyph(s, row.x + 8, row.y + 14, gfx_rgb(0xE8, 0xB8, 0x4A));
+        else
+            gfx_draw_round_rect(s, gfx_rect_make(row.x + 10, row.y + 6, 12, 16), 2, 1, LOOK_TEXT_2);
+        gfx_draw_text_in(s, f13, gfx_rect_make(row.x + 32, row.y, row.w, row.h), names[i],
+                         GFX_ALIGN_LEFT, LOOK_TEXT);
+    }
+    int32_t fy = w.y + w.h - 20 - LOOK_BUTTON_H;
+    if (!folder) {                  /* the name and the kind, a row above the buttons */
+        int32_t ny = fy - 40;
+        gfx_draw_text(s, f13, w.x + 16, ny + 8, "Name", LOOK_TEXT_2);
+        m_field(s, gfx_rect_make(w.x + 60, ny, w.w - 60 - 16 - 130 - 8, 32), "notes.txt", "",
+                NORMAL);
+        combo_label(s, gfx_rect_make(w.x + w.w - 16 - 130, ny, 130, 30), false, NORMAL,
+                    "Text files");
+    } else {
+        gfx_draw_text(s, f13, w.x + 16, fy + 6, "Letters", LOOK_TEXT_2);
+    }
+    const char *ok = folder ? "Choose" : "Open";
+    look_button(s, gfx_rect_make(w.x + w.w - 22 - 80, fy, 80, LOOK_BUTTON_H), ok,
+                LOOK_BUTTON_PRIMARY, 0);
+    look_button(s, gfx_rect_make(w.x + w.w - 22 - 80 - 8 - 80, fy, 80, LOOK_BUTTON_H), "Cancel",
+                LOOK_BUTTON_NORMAL, 0);
+}
+
+static void sheet_choosers(const char *out)
+{
+    for (int folder = 0; folder < 2; folder++) {
+        struct sheet sh;
+        pair_begin(&sh, folder ? "9-open-folder" : "9-open-file",
+                   folder ? "Choose-a-folder dialog (only folders listed)"
+                          : "Open-file dialog (today Notepad and Paint only ask for a path)", 360);
+        struct gfx_rect a = panel(&sh, 0, "A  like the Files app: places at the left", 360,
+                                  gfx_rgb(0x1A, 0x1A, 0x1A));
+        struct gfx_rect b = panel(&sh, 1, "B  compact: a place drop-down over the list", 360,
+                                  gfx_rgb(0x1A, 0x1A, 0x1A));
+        chooser(&sh.s, gfx_rect_make(a.x + 10, a.y + 10, a.w - 20, 340), false, folder);
+        chooser(&sh.s, gfx_rect_make(b.x + 10, b.y + 10, b.w - 20, 340), true, folder);
+        sheet_end(&sh, out);
+    }
+}
+
+/* HSV to the surface's colour. */
+static uint32_t hsv(float h, float s, float v)
+{
+    float c = v * s, x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f)), m = v - c;
+    float r = 0, g = 0, b = 0;
+    if (h < 60) r = c, g = x; else if (h < 120) r = x, g = c; else if (h < 180) g = c, b = x;
+    else if (h < 240) g = x, b = c; else if (h < 300) r = x, b = c; else r = c, b = x;
+    return gfx_rgb((uint32_t)((r + m) * 255), (uint32_t)((g + m) * 255), (uint32_t)((b + m) * 255));
+}
+
+/* The colour dialog: A Paint's Edit colours (paint/dialogs.c): swatches,
+ * a saturation/value square, a vertical hue bar, fields, new|old;
+ * B Fluent's ColorPicker: a larger square, a horizontal hue slider, a
+ * round preview, a hex field. */
+static void sheet_colour_dialog(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "9-colour-dialog", "Colour dialog (choosing a blue)", 410);
+    struct gfx_rect a = panel(&sh, 0, "A  Paint's \"Edit colours\"", 410, gfx_rgb(0x1A, 0x1A, 0x1A));
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent's colour picker", 410, gfx_rgb(0x1A, 0x1A, 0x1A));
+    struct gfx_rect da = gfx_rect_make(a.x + 6, a.y + 6, a.w - 12, 398);
+    int32_t y = look_dialog(&sh.s, da, "Edit colours");
+    gfx_draw_text(&sh.s, f11, da.x + 20, y + 2, "Basic colours", LOOK_TEXT_3);
+    for (int i = 0; i < 20; i++)
+        gfx_fill_rect(&sh.s, gfx_rect_make(da.x + 20 + (i % 5) * 22, y + 20 + (i / 5) * 22, 18, 18),
+                      hsv((float)(i * 18), i % 3 ? 0.8f : 0.4f, i % 2 ? 0.9f : 0.6f));
+    gfx_draw_text(&sh.s, f11, da.x + 20, y + 112, "Custom colours", LOOK_TEXT_3);
+    for (int i = 0; i < 5; i++)
+        gfx_draw_rect(&sh.s, gfx_rect_make(da.x + 20 + i * 22, y + 130, 18, 18), 1,
+                      gfx_rgba(0x80, 0x80, 0x80, 0x60));
+    int32_t sq = 170, sx = da.x + 150, sy = y + 4;
+    for (int yy = 0; yy < sq; yy++)
+        for (int xx = 0; xx < sq; xx++)
+            gfx_put_pixel(&sh.s, sx + xx, sy + yy, hsv(210.0f, (float)xx / sq, 1.0f - (float)yy / sq));
+    for (int yy = 0; yy < sq; yy++)
+        gfx_draw_hline(&sh.s, sx + sq + 10, sy + yy, 18, hsv(360.0f * yy / sq, 1, 1));
+    gfx_draw_circle(&sh.s, (float)(sx + 120), (float)(sy + 40), 5.0f, 1.5f, LOOK_TEXT);
+    gfx_draw_rect(&sh.s, gfx_rect_make(sx + sq + 8, sy + 98, 22, 4), 1, LOOK_TEXT);
+    gfx_fill_rect(&sh.s, gfx_rect_make(sx, sy + sq + 10, 85, 26), hsv(210, 0.7f, 0.75f));
+    gfx_fill_rect(&sh.s, gfx_rect_make(sx + 85, sy + sq + 10, 85, 26), hsv(30, 0.7f, 0.9f));
+    static const char *const labels[] = { "Hue", "Sat", "Val", "Red", "Grn", "Blu" };
+    static const char *const vals[] = { "210", "70", "75", "57", "124", "191" };
+    for (int i = 0; i < 6; i++) {
+        int32_t fx = da.x + 20 + (i % 3) * 100, fy = y + 222 + (i / 3) * 34;
+        gfx_draw_text(&sh.s, f11, fx, fy + 8, labels[i], LOOK_TEXT_2);
+        m_field(&sh.s, gfx_rect_make(fx + 28, fy, 56, 28), vals[i], "", NORMAL);
+    }
+    gfx_draw_text(&sh.s, f11, da.x + 20, y + 158, "Hex", LOOK_TEXT_2);
+    m_field(&sh.s, gfx_rect_make(da.x + 46, y + 150, 90, 28), "397CBF", "", NORMAL);
+    look_button(&sh.s, gfx_rect_make(da.x + 20, da.y + da.h - 50, 170, LOOK_BUTTON_H),
+                "Add to custom colours", LOOK_BUTTON_NORMAL, 0);
+    look_button(&sh.s, gfx_rect_make(da.x + da.w - 22 - 70, da.y + da.h - 50, 70, LOOK_BUTTON_H),
+                "OK", LOOK_BUTTON_PRIMARY, 0);
+    look_button(&sh.s, gfx_rect_make(da.x + da.w - 22 - 148, da.y + da.h - 50, 70,
+                                     LOOK_BUTTON_H), "Cancel", LOOK_BUTTON_NORMAL, 0);
+    /* B */
+    struct gfx_rect db = gfx_rect_make(b.x + 6, b.y + 6, b.w - 12, 398);
+    y = look_dialog(&sh.s, db, "Choose a colour");
+    int32_t bs = 220, bx = db.x + 22, by = y + 4;
+    for (int yy = 0; yy < bs; yy++)
+        for (int xx = 0; xx < bs; xx++)
+            gfx_put_pixel(&sh.s, bx + xx, by + yy, hsv(210.0f, (float)xx / bs, 1.0f - (float)yy / bs));
+    gfx_draw_circle(&sh.s, (float)(bx + 154), (float)(by + 55), 7.0f, 2.0f, LOOK_TEXT);
+    struct gfx_rect hue = gfx_rect_make(bx, by + bs + 14, bs, 10);
+    for (int xx = 0; xx < bs; xx++)
+        gfx_draw_vline(&sh.s, hue.x + xx, hue.y, hue.h, hsv(360.0f * xx / bs, 1, 1));
+    gfx_fill_circle(&sh.s, (float)(hue.x + bs * 210 / 360), (float)hue.y + 5.0f, 9.0f,
+                    gfx_rgb(0x2C, 0x2C, 0x2C));
+    gfx_fill_circle(&sh.s, (float)(hue.x + bs * 210 / 360), (float)hue.y + 5.0f, 6.0f,
+                    hsv(210, 1, 1));
+    gfx_fill_circle(&sh.s, (float)(bx + bs + 70), (float)(by + 40), 34.0f, hsv(210, 0.7f, 0.75f));
+    gfx_draw_text(&sh.s, f11, bx + bs + 30, by + 92, "Hex", LOOK_TEXT_2);
+    m_field(&sh.s, gfx_rect_make(bx + bs + 30, by + 110, 100, 30), "#397CBF", "", NORMAL);
+    look_button(&sh.s, gfx_rect_make(bx + bs + 30, by + 150, 100, LOOK_BUTTON_H), "More",
+                LOOK_BUTTON_NORMAL, 0);
+    look_button(&sh.s, gfx_rect_make(db.x + db.w - 22 - 70, db.y + db.h - 50, 70, LOOK_BUTTON_H),
+                "OK", LOOK_BUTTON_PRIMARY, 0);
+    look_button(&sh.s, gfx_rect_make(db.x + db.w - 22 - 148, db.y + db.h - 50, 70,
+                                     LOOK_BUTTON_H), "Cancel", LOOK_BUTTON_NORMAL, 0);
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
@@ -2344,8 +2633,9 @@ int main(int argc, char **argv)
                       strcmp(argv[3], "5") != 0 &&
                       strcmp(argv[3], "6") != 0 &&
                       strcmp(argv[3], "7") != 0 &&
-                      strcmp(argv[3], "8") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6|7|8\n");
+                      strcmp(argv[3], "8") != 0 &&
+                      strcmp(argv[3], "9") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5|6|7|8|9\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -2353,6 +2643,14 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "9") == 0) {
+        sheet_status_cards(argv[2]);
+        sheet_tabview(argv[2]);
+        sheet_more_menu(argv[2]);
+        sheet_choosers(argv[2]);
+        sheet_colour_dialog(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "8") == 0) {
         sheet_graphs(argv[2]);
         sheet_feedback(argv[2]);
