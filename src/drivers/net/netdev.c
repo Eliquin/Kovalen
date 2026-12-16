@@ -13,6 +13,14 @@
  * The thread doesn't TRUST the interrupts either (as the disk drivers
  * don't), but it doesn't keep a fixed tick for that: see THE NET
  * THREAD'S SLEEP below.
+ *
+ * ADAPTERS START SIDE BY SIDE (the boot's network stage, G3b): each in a
+ * worker of its own, so registering, the list of cards without a driver
+ * and the net thread's start are under `adapters_lock` (a mutex: the
+ * thread's creation and netk's notice may sleep). Readers of the adapter
+ * list need no lock: an adapter is complete before adapter_count counts
+ * it (release), and adapters never leave the list (but all at once, at
+ * the boot, if there is no net thread to poll them: netdev_start_finish).
  */
 #include "drivers/net/netdev.h"
 #include "drivers/driver_list.h"
@@ -22,6 +30,7 @@
 #include "sched/thread.h"
 #include "sched/wait.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "arch/x86_64/cpu.h"
 #include "lib/klog.h"
 #include "lib/kprintf.h"
@@ -40,9 +49,11 @@ static uint64_t generation = 1;
 
 static char unsupported[UNSUPPORTED_MAX][NET_NAME_MAX];
 static size_t unsupported_count;
-static bool wifi_present;
+static bool wifi_present;              /* atomic: net_get_status reads it under a spinlock */
 
-static bool init_done, thread_started;
+static bool init_done, thread_started;     /* under adapters_lock */
+static struct mutex adapters_lock = MUTEX_INIT(adapters_lock, "net adapters");
+static size_t starts_failed;                /* atomic: adapters whose driver failed */
 
 static netdev_receiver_t receiver;
 static netdev_tick_t stack_tick;
@@ -65,8 +76,11 @@ static void start_net_thread(void);
 
 int netdev_register(struct netdev *dev)
 {
-    if (adapter_count == NET_ADAPTERS_MAX)
+    mutex_lock(&adapters_lock);
+    if (adapter_count == NET_ADAPTERS_MAX) {
+        mutex_unlock(&adapters_lock);
         return -ENOSPC;
+    }
     dev->index = (uint32_t)adapter_count;
     /* Cables are "ethN", radios "wlanN", each counted from 0. */
     uint32_t kind = 0;
@@ -76,8 +90,10 @@ int netdev_register(struct netdev *dev)
     /* Publish only a complete adapter: readers look at adapter_count. */
     adapters[adapter_count] = dev;
     __atomic_store_n(&adapter_count, adapter_count + 1, __ATOMIC_RELEASE);
+    bool later = init_done;
+    mutex_unlock(&adapters_lock);
     netdev_changed();
-    if (init_done)
+    if (later)
         start_net_thread();                 /* an adapter that came later */
     return 0;
 }
@@ -451,77 +467,115 @@ static void note_unsupported(const struct pci_device *pci)
     else
         ksnprintf(name, sizeof name, "%s%sEthernet adapter [%04x:%04x]", vendor,
                   vendor[0] ? " " : "", pci->vendor_id, pci->device_id);
+    mutex_lock(&adapters_lock);             /* adapters start side by side */
     if (wifi)
-        wifi_present = true;
+        __atomic_store_n(&wifi_present, true, __ATOMIC_RELAXED);
     if (unsupported_count < UNSUPPORTED_MAX)
         strlcpy(unsupported[unsupported_count], name, NET_NAME_MAX);
-    unsupported_count++;
+    /* Published after the name: netdev_unsupported_name's readers. */
+    __atomic_store_n(&unsupported_count, unsupported_count + 1, __ATOMIC_RELEASE);
+    mutex_unlock(&adapters_lock);
     klog_info("%s at %02x:%02x.%u: present, not supported (no driver)%s", name, pci->bus,
               pci->slot, pci->function, wifi ? "; Kovalen has no driver for this Wi-Fi card" : "");
 }
 
 size_t netdev_unsupported_count(void)
 {
-    return unsupported_count;
+    return __atomic_load_n(&unsupported_count, __ATOMIC_ACQUIRE);
 }
 
 const char *netdev_unsupported_name(size_t index)
 {
-    return index < unsupported_count && index < UNSUPPORTED_MAX ? unsupported[index] : "";
+    return index < netdev_unsupported_count() && index < UNSUPPORTED_MAX ? unsupported[index]
+                                                                         : "";
 }
 
 bool netdev_wifi_present(void)
 {
-    return wifi_present;
+    /* No lock: net_get_status asks with its spinlock held. */
+    return __atomic_load_n(&wifi_present, __ATOMIC_RELAXED);
 }
 
 static void start_net_thread(void)
 {
-    if (thread_started)
+    mutex_lock(&adapters_lock);
+    if (thread_started) {
+        mutex_unlock(&adapters_lock);
         return;
+    }
     struct thread *t = thread_create("net", net_thread, NULL);
     if (t == NULL) {
+        mutex_unlock(&adapters_lock);
         klog_warn("Network: no memory for the net thread; the adapters stay unused");
         return;
     }
     thread_started = true;
+    mutex_unlock(&adapters_lock);
     thread_detach(t);
+}
+
+bool netdev_is_adapter(const struct pci_device *pci)
+{
+    return pci->class_code == 0x02 && !pci_held_off(pci);
+}
+
+int netdev_start_adapter(const struct pci_device *pci)
+{
+    /* The drivers in order; the first that takes the card starts it.
+     * Each probe only reads the card's IDs before deciding, and keeps
+     * its state per card: two cards may start at once. */
+    static int (*const probes[])(const struct pci_device *) = { e1000_probe, rtl8168_probe,
+                                                                 iwl_probe };
+    static const enum driver_id ids[] = { DRIVER_E1000, DRIVER_RTL8168, DRIVER_IWLWIFI };
+    int result = 0;
+    size_t p = 0;
+    for (; p < sizeof probes / sizeof probes[0]; p++) {
+        result = probes[p](pci);
+        if (result != 0)
+            break;
+    }
+    char where[16];
+    driver_pci_name(pci, where);
+    if (result > 0) {
+        driver_attach(ids[p], where);
+    } else if (result < 0) {
+        driver_fail(ids[p], where, "could not be started (the kernel log says why)");
+        __atomic_fetch_add(&starts_failed, 1, __ATOMIC_RELAXED);
+    } else {
+        note_unsupported(pci);
+    }
+    return result;
+}
+
+void netdev_start_finish(bool all_finished)
+{
+    mutex_lock(&adapters_lock);
+    init_done = true;                   /* from now on a late adapter starts the thread */
+    mutex_unlock(&adapters_lock);
+    if (netdev_count() == 0) {
+        size_t failed = __atomic_load_n(&starts_failed, __ATOMIC_RELAXED);
+        if (all_finished)
+            klog_info("No network adapter Kovalen can use%s",
+                      failed ? " (one failed to start)" : "");
+        else
+            klog_info("No network adapter yet: one is still starting, and may appear later");
+        return;
+    }
+    start_net_thread();
+    mutex_lock(&adapters_lock);
+    /* No thread to poll them: unusable, so not listed (as before the
+     * adapters started side by side). */
+    if (!thread_started)
+        __atomic_store_n(&adapter_count, 0, __ATOMIC_RELEASE);
+    mutex_unlock(&adapters_lock);
 }
 
 void netdev_init(void)
 {
-    static int (*const probes[])(const struct pci_device *) = { e1000_probe, rtl8168_probe,
-                                                                 iwl_probe };
-    size_t failed = 0;
     for (size_t i = 0; i < pci_device_count(); i++) {
         const struct pci_device *pci = pci_device_at(i);
-        if (pci->class_code != 0x02)
-            continue;
-        static const enum driver_id ids[] = { DRIVER_E1000, DRIVER_RTL8168, DRIVER_IWLWIFI };
-        int result = 0;
-        size_t p = 0;
-        for (; p < sizeof probes / sizeof probes[0]; p++) {
-            result = probes[p](pci);
-            if (result != 0)
-                break;
-        }
-        char where[16];
-        driver_pci_name(pci, where);
-        if (result > 0)
-            driver_attach(ids[p], where);
-        else if (result < 0)
-            driver_fail(ids[p], where, "could not be started (the kernel log says why)");
-        if (result == 0)
-            note_unsupported(pci);
-        else if (result < 0)
-            failed++;
+        if (netdev_is_adapter(pci))
+            (void)netdev_start_adapter(pci);
     }
-    init_done = true;
-    if (netdev_count() == 0) {
-        klog_info("No network adapter Kovalen can use%s", failed ? " (one failed to start)" : "");
-        return;
-    }
-    start_net_thread();
-    if (!thread_started)
-        __atomic_store_n(&adapter_count, 0, __ATOMIC_RELEASE);
+    netdev_start_finish(true);
 }

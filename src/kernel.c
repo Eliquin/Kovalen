@@ -290,25 +290,54 @@ static void attach_back_buffer(void)
 static void start_process_one(void);
 static void rescue_without_services(const char *reason);
 
-/* ---- contained stages' work (boot/boot_stage.h: run in a worker) ---- */
+/* ---- contained stages' work (boot/boot_stage.h: run in workers) ---- */
 
-/* What the disk controllers found. Static: a worker the boot stopped
- * waiting for still writes here; then nobody reads it. */
-static struct {
-    size_t sata, nvme;
-} disk_controllers;
+/*
+ * Storage: one worker per disk controller driver, side by side - a SATA
+ * controller that never answers no longer keeps the NVMe disk from
+ * starting (G3b). Each driver keeps its own disks' names (sata0, nvme0)
+ * in its own worker, so they stay what they were; what both share - PCI
+ * configuration space, the IOMMU, interrupt vectors, the block layer's
+ * device list, the driver list - has a lock of its own. (The block list
+ * keeps SATA disks before NVMe ones, as when they started one after the
+ * other: block_register.)
+ *
+ * What each found: static - a worker the boot stopped waiting for still
+ * writes here; then nobody reads it.
+ */
+static size_t disks_sata, disks_nvme;
 
-static void start_disk_controllers(void *argument)
+static void start_ahci(void *argument)
 {
-    typeof(disk_controllers) *found = argument;
-    found->sata = ahci_init();
-    found->nvme = nvme_init();
+    *(size_t *)argument = ahci_init();
 }
 
-static void start_network_adapters(void *argument)
+static void start_nvme(void *argument)
 {
-    (void)argument;
-    netdev_init();
+    *(size_t *)argument = nvme_init();
+}
+
+/*
+ * Network: one worker per adapter (PCI network function), side by side,
+ * up to NET_BOOT_WORKERS; past that, worker k takes every adapter whose
+ * place among them is k modulo the workers (one after the other). The
+ * adapter layer's shared parts are locked (drivers/net/netdev.h).
+ */
+#define NET_BOOT_WORKERS 8
+_Static_assert(2 + NET_BOOT_WORKERS <= BOOT_STAGE_WORKERS_MAX,
+               "the storage and network workers fit the boot stages' slots");
+static size_t net_workers;              /* set before they start, then constant */
+static char net_worker_name[NET_BOOT_WORKERS][BOOT_STAGE_WORKER_NAME];
+static char net_worker_option[NET_BOOT_WORKERS][8];
+
+static void start_adapters(void *argument)
+{
+    size_t worker = (size_t)(uintptr_t)argument, place = 0;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *pci = pci_device_at(i);
+        if (netdev_is_adapter(pci) && place++ % net_workers == worker)
+            (void)netdev_start_adapter(pci);
+    }
 }
 
 /* ---- a hung boot stage (boot/boot_stage.h, from the watchdog) ---- */
@@ -528,22 +557,53 @@ static void step_usb(void)
 
 static void step_storage(void)
 {
-    /* The disk controllers start in a worker the boot waits for only
-     * until the stage's deadline (a contained stage, boot_stage.h): a
-     * controller that never answers costs 30 s, not the boot. The block
-     * layer itself is ours and can't hang, so it starts here. */
+    /* The disk controllers start in workers the boot waits for only
+     * until their deadline (a contained stage, boot_stage.h): a
+     * controller that never answers costs 30 s, not the boot, and not
+     * the other controllers. The block layer itself is ours and can't
+     * hang, so it starts here. */
     block_init();
-    if (boot_stage_run_contained(start_disk_controllers, &disk_controllers) &&
-        disk_controllers.sata == 0 && disk_controllers.nvme == 0)
+    static const struct boot_stage_work works[] = {
+        { "ahci", "ahci", start_ahci, &disks_sata, 0 },
+        { "nvme", "nvme", start_nvme, &disks_nvme, 0 },
+    };
+    size_t n = sizeof works / sizeof works[0];
+    /* (Only when both finished are the counts theirs to read.) */
+    if (boot_stage_run_workers(works, n, NULL) == n && disks_sata == 0 && disks_nvme == 0)
         klog_info("No SATA (AHCI) or NVMe disk: only the RAM file systems are available");
 }
 
 static void step_network(void)
 {
     /* [net] The stack that asks for an address (DHCP) in the background
-     * is ours (here); the adapters are contained, as the disks are. */
+     * is ours (here); the adapters are contained, as the disks are, each
+     * in a worker of its own. */
     net_init();
-    boot_stage_run_contained(start_network_adapters, NULL);
+    size_t adapters = 0;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *pci = pci_device_at(i);
+        if (!netdev_is_adapter(pci))
+            continue;
+        if (adapters < NET_BOOT_WORKERS) {
+            /* Named after the first adapter it starts: "net0 00:03.0". */
+            ksnprintf(net_worker_name[adapters], sizeof net_worker_name[adapters],
+                      "net%lu %02x:%02x.%u", (unsigned long)adapters, pci->bus, pci->slot,
+                      pci->function);
+            ksnprintf(net_worker_option[adapters], sizeof net_worker_option[adapters], "net%lu",
+                      (unsigned long)adapters);
+        }
+        adapters++;
+    }
+    net_workers = adapters < NET_BOOT_WORKERS ? adapters : NET_BOOT_WORKERS;
+    if (adapters > NET_BOOT_WORKERS)
+        klog_info("Network: %lu adapters, more than %u workers: some start one after another",
+                  (unsigned long)adapters, NET_BOOT_WORKERS);
+    static struct boot_stage_work works[NET_BOOT_WORKERS];
+    for (size_t k = 0; k < net_workers; k++)
+        works[k] = (struct boot_stage_work){ net_worker_name[k], net_worker_option[k],
+                                             start_adapters, (void *)(uintptr_t)k, 0 };
+    size_t in_time = boot_stage_run_workers(works, net_workers, NULL);
+    netdev_start_finish(in_time == net_workers);
 }
 
 static void step_file_system(void)

@@ -31,6 +31,7 @@
 #include "proc/syscall_audio.h"
 #include "abi/syscall.h"
 #include "drivers/power/power_meter.h"
+#include "boot/boot_stage.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -53,6 +54,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_DEVICE_POWER: return sizeof(struct hwinfo_device_power);
     case HWINFO_WAKEUPS:    return sizeof(struct hwinfo_wakeups);
     case HWINFO_APP_ENERGY: return sizeof(struct hwinfo_app_energy);
+    case HWINFO_BOOT_STAGES: return sizeof(struct hwinfo_boot_stages);
     }
     return 0;
 }
@@ -198,6 +200,9 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     case HWINFO_DEVICE_POWER: power_devices_read(answer); break;
     case HWINFO_WAKEUPS:      power_wakeups_read(answer, cred_current().uid, root); break;
     case HWINFO_APP_ENERGY:   power_app_energy_read(answer, cred_current().uid, root); break;
+    /* The boot's stages and workers (boot/boot_stage.h): for anyone, the
+     * problem sentences only for root. */
+    case HWINFO_BOOT_STAGES:  boot_stage_report(answer, root); break;
     }
     if (rc < 0)
         return rc;

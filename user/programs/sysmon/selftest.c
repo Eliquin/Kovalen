@@ -904,6 +904,86 @@ static void test_boot_security(void)
           "report: %s", text);
 }
 
+/* The boot stages' report (HWINFO_BOOT_STAGES): each outcome in words,
+ * workers under their stage, a hostile answer made safe. */
+static void test_boot_stages(void)
+{
+    static struct hwinfo_boot_stages b;
+    char text[4096];
+    memset(&b, 0, sizeof b);
+    boot_stages_report(&b, "EINVAL", text, sizeof text);
+    CHECK(strstr(text, "not reported by this kernel (EINVAL)") != NULL, "old kernel: %s", text);
+    boot_stages_report(&b, "", text, sizeof text);
+    CHECK(strstr(text, "not reported") != NULL, "empty answer: %s", text);
+
+    b.h.size = sizeof b;
+    b.h.version = 1;
+    b.timed = 1;
+    b.stage_count = 3;
+    b.worker_count = 2;
+    b.total_ms = 4321;
+    snprintf(b.stages[0].name, sizeof b.stages[0].name, "devices");
+    b.stages[0].start_ms = 100;
+    b.stages[0].end_ms = 11000;
+    b.stages[0].deadline_ms = 10000;
+    b.stages[0].outcome = HWINFO_BOOT_OUTCOME_OVERRAN;
+    snprintf(b.stages[1].name, sizeof b.stages[1].name, "storage");
+    b.stages[1].start_ms = 11000;
+    b.stages[1].end_ms = 41000;
+    b.stages[1].deadline_ms = 30000;
+    b.stages[1].outcome = HWINFO_BOOT_OUTCOME_FINISHED_LATE;
+    b.stages[1].flags = HWINFO_BOOT_STAGE_FAILED | HWINFO_BOOT_STAGE_CONTAINED;
+    snprintf(b.stages[1].problem, sizeof b.stages[1].problem, "did not finish (ahci)");
+    snprintf(b.stages[2].name, sizeof b.stages[2].name, "security");
+    b.stages[2].start_ms = 41000;
+    b.stages[2].deadline_ms = 5000;
+    b.stages[2].outcome = HWINFO_BOOT_OUTCOME_RECOVERY;
+    b.stages[2].flags = HWINFO_BOOT_STAGE_FAILED;       /* masked: no text */
+    snprintf(b.workers[0].name, sizeof b.workers[0].name, "ahci");
+    b.workers[0].stage = 1;
+    b.workers[0].start_ms = 11000;
+    b.workers[0].end_ms = 44000;
+    b.workers[0].deadline_ms = 30000;
+    b.workers[0].outcome = HWINFO_BOOT_OUTCOME_FINISHED_LATE;
+    snprintf(b.workers[1].name, sizeof b.workers[1].name, "nvme");
+    b.workers[1].stage = 1;
+    b.workers[1].start_ms = 11000;
+    b.workers[1].end_ms = 11200;
+    b.workers[1].deadline_ms = 30000;
+    b.workers[1].outcome = HWINFO_BOOT_OUTCOME_IN_TIME;
+    boot_stages_report(&b, "", text, sizeof text);
+    CHECK(strstr(text, "OVERRAN its deadline") != NULL, "overran: %s", text);
+    CHECK(strstr(text, "problem: did not finish (ahci)") != NULL, "problem: %s", text);
+    CHECK(strstr(text, "(only root sees what)") != NULL, "masked problem: %s", text);
+    CHECK(strstr(text, "HUNG: recovery") != NULL, "recovery: %s", text);
+    CHECK(strstr(text, "41000 -> ...") != NULL, "still running: %s", text);
+    const char *storage = strstr(text, "storage"), *ahci = strstr(text, "worker ahci");
+    const char *nvme = strstr(text, "worker nvme"), *security = strstr(text, "security");
+    CHECK(storage != NULL && ahci != NULL && nvme != NULL && security != NULL &&
+          storage < ahci && ahci < nvme && nvme < security, "workers under storage: %s", text);
+    CHECK(ahci != NULL && strstr(ahci, "finished LATE") != NULL, "finished late: %s", text);
+    CHECK(strstr(text, "4321 ms from the kernel's first instruction") != NULL, "total: %s",
+          text);
+    char tiny[40];
+    memset(tiny, 'x', sizeof tiny);
+    boot_stages_report(&b, "", tiny, sizeof tiny);
+    CHECK(memchr(tiny, '\0', sizeof tiny) != NULL, "a small buffer stays a string");
+    CHECK(strcmp(boot_outcome_text(99), "unknown") == 0, "an unknown outcome");
+
+    /* A hostile answer: counts past the arrays, names without an end. */
+    b.stage_count = 1000;
+    b.worker_count = 1000;
+    memset(b.stages[0].name, 'A', sizeof b.stages[0].name);
+    memset(b.workers[15].name, 'B', sizeof b.workers[15].name);
+    boot_stages_fix(&b);
+    CHECK(b.stage_count == HWINFO_BOOT_STAGES_MAX && b.worker_count == HWINFO_BOOT_WORKERS_MAX,
+          "counts clamped: %u %u", b.stage_count, b.worker_count);
+    CHECK(b.stages[0].name[sizeof b.stages[0].name - 1] == '\0' &&
+          b.workers[15].name[sizeof b.workers[15].name - 1] == '\0', "names ended");
+    boot_stages_report(&b, "", text, sizeof text);
+    CHECK(text[0] != '\0', "a fixed hostile answer still reads");
+}
+
 static void driver(struct hwinfo_driver *d, const char *name, uint8_t kind, uint8_t state,
                    uint16_t devices)
 {
@@ -1422,6 +1502,7 @@ int selftest_run(void)
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
+        { "boot stages", test_boot_stages },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
         { "firmware", test_firmware }, { "power kit", test_power_kit },
     };

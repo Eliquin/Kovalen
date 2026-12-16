@@ -54,6 +54,7 @@
 #include "sched/thread.h"
 #include "sched/wait.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "lib/aes.h"
 #include "lib/aes_xts.h"               /* aes_hardware */
 #include "lib/format.h"
@@ -2362,7 +2363,23 @@ static int wifi_thread(void *unused)
 
 /* ------------------------------------------------------ attach / detach -- */
 
+/* One attach at a time: the boot starts network adapters side by side
+ * (drivers/net/netdev.h), and the check that no device is attached and
+ * the first attach's set-up (the rings, wlan0, the thread) must be one
+ * step - two radios starting at once would otherwise both pass it. */
+static struct mutex attach_lock = MUTEX_INIT(attach_lock, "wifi attach");
+
+static int attach_locked(struct wifi_hw *hw);
+
 int wifi_attach(struct wifi_hw *hw)
+{
+    mutex_lock(&attach_lock);
+    int result = attach_locked(hw);
+    mutex_unlock(&attach_lock);
+    return result;
+}
+
+static int attach_locked(struct wifi_hw *hw)
 {
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     bool busy = sta.hw != NULL || sta.hw_detaching != NULL;

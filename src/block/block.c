@@ -2224,7 +2224,19 @@ int block_register(struct block_device *dev)
         dev->users = 0;
         dev->refs = 0;
         dev->unregistered = false;
-        if (dev->parent == NULL) {
+        if (dev->parent == NULL && dev->bus == BLOCK_BUS_SATA) {
+            /* SATA disks before NVMe ones, as when the boot started the
+             * AHCI controllers first and the NVMe ones after them: the
+             * two now start side by side (kernel.c, step_storage), and
+             * the order decides the system disk (the first writable
+             * FAT32) and the names /disk1, /disk2 ... it must not
+             * change with which controller answered first. */
+            struct list_node *position = devices.next;
+            while (position != &devices &&
+                   list_entry(position, struct block_device, node)->bus != BLOCK_BUS_NVME)
+                position = position->next;
+            list_insert_before(position, &dev->node);
+        } else if (dev->parent == NULL) {
             list_push_back(&devices, &dev->node);
         } else {
             /* After the disk and its other partitions. */

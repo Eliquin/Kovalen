@@ -56,6 +56,7 @@
 #define ETH_FRAME_MIN   60          /* shorter frames are padded with zeros   */
 
 struct netdev;
+struct pci_device;
 
 struct netdev_ops {
     /* Queue one frame (ETH_HEADER..ETH_FRAME_MAX bytes) for sending; it is
@@ -116,10 +117,35 @@ struct netdev {
 
 /* Find the adapters on the PCI bus and start their drivers, and the "net"
  * thread. Logs what it found (also cards without a driver). Never waits
- * long: a card that doesn't answer is given up after a short time. */
+ * long: a card that doesn't answer is given up after a short time. One
+ * adapter after the other: netdev_start_adapter for each, then
+ * netdev_start_finish. */
 void netdev_init(void);
 
-/* For drivers. register: 0, or -ENOSPC (NET_ADAPTERS_MAX already). */
+/* The same in parts, for the boot (kernel.c, step_network), which starts
+ * each adapter in a contained worker of its own, side by side
+ * (boot/boot_stage.h): a card whose start hangs then holds up neither the
+ * boot nor the other cards.
+ *   netdev_is_adapter     a PCI function to start (a network controller,
+ *                         not kept from every driver)
+ *   netdev_start_adapter  its drivers' probes, in order, on any thread,
+ *                         several at once: >0 started, 0 no driver for
+ *                         it (logged, remembered), <0 its driver failed
+ *   netdev_start_finish   after the starts (from one thread): the net
+ *                         thread, or "no adapter"; `all_finished` false:
+ *                         some start was given up on and may register its
+ *                         adapter later (netdev_register then starts the
+ *                         thread)
+ * NAMES: an adapter is named when it registers, in the order adapters
+ * register ("eth0", then "eth1"). Started side by side, two adapters of
+ * one kind (two cables, or two radios) are named in the order their
+ * starts finish, which need not be their PCI order. */
+bool netdev_is_adapter(const struct pci_device *pci);
+int  netdev_start_adapter(const struct pci_device *pci);
+void netdev_start_finish(bool all_finished);
+
+/* For drivers. register: 0, or -ENOSPC (NET_ADAPTERS_MAX already); from
+ * any thread (the boot starts adapters side by side), may sleep. */
 int  netdev_register(struct netdev *dev);
 void netdev_set_link(struct netdev *dev, bool up, uint32_t speed_mbps, bool full_duplex);
 void netdev_receive(struct netdev *dev, const void *frame, size_t length);
