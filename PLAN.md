@@ -2175,6 +2175,13 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   41 ms (TLS 1.2, ECDSA), 16-17 MB/s. For the Legion: fetch https:// from
   real sites over Wi-Fi, the real cost with AES-NI, fetch right after
   boot. Open: K477-K480.
+  Merged to Development as Helium-832 (16 December 2026). Full `make
+  test`: the plain kernel tests 1276/1276 and the IOMMU run 568/568, the
+  end-to-end and disk host checks, the licence check (after its fix);
+  the run stopped at building the signed release image (no Wi-Fi
+  firmware in that container), so the Secure Boot test and the checks
+  after it did NOT run - the owner waived the rest. An unsigned release
+  image was built for the Legion (no signing key in the session).
 - [ ] G8 `src/security` and `src/session` (owner, 15 December 2026: these
   two now; `src/shell`, `src/input`, `src/lib`, `src/test` are G8b)
   Plan agreed with the owner (two outside reviews checked against the

@@ -35,6 +35,8 @@ PARTS = {
     "Lua": "Permission is hereby granted",
     "zlib": "This software is provided 'as-is'",
     "SQLite": "The author disclaims copyright",
+    "Mbed TLS": "Apache License",
+    "Mozilla's root certificates": "Mozilla Public License 2.0",
     "FFmpeg": None,                         # its text is in video.kapp (K332)
     "dav1d": None,                          # likewise
     "TinyCC": None,                         # its text is in tcc.kapp (Kovalen-apps)
