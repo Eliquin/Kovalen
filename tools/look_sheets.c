@@ -1229,12 +1229,353 @@ static void sheet_resources(const char *out)
     sheet_end(&sh, out);
 }
 
+/* ------------------------------------------------------------ batch 5 -- */
+
+/* Small helpers for "a box you click", in A (look's button face, 7 px) or
+ * B (Fluent: 32 px, 4 px corners, the decided text box's face). */
+static void face_a(struct gfx_surface *s, struct gfx_rect r, enum state st)
+{
+    look_button(s, r, NULL, LOOK_BUTTON_NORMAL, a_flags(st));
+}
+
+static void face_b(struct gfx_surface *s, struct gfx_rect r, enum state st)
+{
+    uint32_t face = st == HOVER ? B_FACE_HOVER : st == PRESSED ? B_FACE_PRESS :
+                    st == DISABLED ? B_OFF_FACE : B_FACE;
+    gfx_fill_round_rect(s, r, B_RADIUS, face);
+    gfx_draw_round_rect(s, r, B_RADIUS, 1, B_EDGE);
+    if (st != DISABLED)
+        gfx_draw_hline(s, r.x + 3, r.y + r.h - 1, r.w - 6, B_EDGE_BOTTOM);
+    if (st == FOCUSED)
+        look_focus_ring(s, r, B_RADIUS);
+}
+
+static uint32_t ink(enum state st)
+{
+    return st == DISABLED ? LOOK_DISABLED : LOOK_TEXT;
+}
+
+/* A drop-down list, closed: the value and a chevron. */
+static void combo(struct gfx_surface *s, struct gfx_rect r, bool b, enum state st)
+{
+    (b ? face_b : face_a)(s, r, st);
+    gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 12, r.y, r.w - 36, r.h), "Medium",
+                     GFX_ALIGN_LEFT, ink(st));
+    look_chevron(s, (float)(r.x + r.w - 16), (float)r.y + (float)r.h / 2.0f, 1,
+                 st == DISABLED ? LOOK_DISABLED : LOOK_TEXT_2);
+}
+
+static void combo_open(struct gfx_surface *s, struct gfx_rect field, bool b)
+{
+    combo(s, field, b, NORMAL);
+    static const char *const items[] = { "Small", "Medium", "Large" };
+    if (!b) {
+        struct gfx_rect m = gfx_rect_make(field.x, field.y + field.h + 4, field.w, 3 * 28 + 8);
+        look_menu(s, m);
+        for (int i = 0; i < 3; i++)
+            look_menu_item(s, gfx_rect_make(m.x, m.y + 4 + i * 28, m.w, 28), items[i], NULL,
+                           i == 1 ? LOOK_ON : i == 2 ? LOOK_HOT : 0);
+    } else {
+        /* Fluent opens the list over the field, the chosen item where the
+         * field was, marked with the accent bar. */
+        struct gfx_rect m = gfx_rect_make(field.x, field.y - 36, field.w, 3 * 32 + 8);
+        gfx_draw_shadow(s, gfx_rect_make(m.x, m.y + 4, m.w, m.h), 8, 16, gfx_rgba(0, 0, 0, 0x90));
+        gfx_fill_round_rect(s, m, 8, gfx_rgb(0x2C, 0x2C, 0x2C));
+        gfx_draw_round_rect(s, m, 8, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
+        for (int i = 0; i < 3; i++) {
+            struct gfx_rect row = gfx_rect_make(m.x + 4, m.y + 4 + i * 32, m.w - 8, 32);
+            if (i == 1)
+                gfx_fill_round_rect(s, row, 4, F_SELECT),
+                gfx_fill_round_rect(s, gfx_rect_make(row.x, row.y + 9, 3, 14), 1, LOOK_ACCENT);
+            else if (i == 2)
+                gfx_fill_round_rect(s, row, 4, F_HOVER);
+            gfx_draw_text_in(s, f13, gfx_rect_make(row.x + 12, row.y, row.w, 32), items[i],
+                             GFX_ALIGN_LEFT, LOOK_TEXT);
+        }
+    }
+}
+
+/* A spin box: a number field with arrows. A: up/down chevrons stacked at
+ * the right; B: Fluent's NumberBox, "-" and "+" buttons inside. */
+static void spin(struct gfx_surface *s, struct gfx_rect r, bool b, enum state st)
+{
+    if (!b) {
+        look_field(s, r, "12", 2, 2, 2, NULL, a_flags(st == HOVER ? NORMAL : st));
+        if (st == HOVER)
+            look_hover(s, gfx_rect_make(r.x + r.w - 24, r.y + 2, 22, r.h / 2 - 2), 4, LOOK_HOT);
+        look_chevron(s, (float)(r.x + r.w - 13), (float)r.y + (float)r.h * 0.30f, 0, LOOK_TEXT_2);
+        look_chevron(s, (float)(r.x + r.w - 13), (float)r.y + (float)r.h * 0.70f, 1, LOOK_TEXT_2);
+    } else {
+        uint32_t face = st == FOCUSED ? gfx_rgb(0x22, 0x22, 0x22) : st == HOVER ? B_FACE_HOVER :
+                        st == DISABLED ? B_OFF_FACE : B_FACE;
+        gfx_fill_round_rect(s, r, B_RADIUS, face);
+        gfx_draw_round_rect(s, r, B_RADIUS, 1, B_EDGE);
+        gfx_draw_text_in(s, f13, gfx_rect_make(r.x + 11, r.y, 40, r.h), "12", GFX_ALIGN_LEFT,
+                         ink(st));
+        for (int k = 0; k < 2; k++) {
+            struct gfx_rect bt = gfx_rect_make(r.x + r.w - 62 + k * 30, r.y + 4, 26, r.h - 8);
+            if (st == HOVER && k == 1)
+                gfx_fill_round_rect(s, bt, 4, F_HOVER);
+            gfx_draw_text_in(s, f16b, bt, k ? "+" : "-", GFX_ALIGN_CENTER,
+                             st == DISABLED ? LOOK_DISABLED : LOOK_TEXT_2);
+        }
+        if (st == FOCUSED)
+            gfx_fill_rect(s, gfx_rect_make(r.x + 1, r.y + r.h - 2, r.w - 2, 2), LOOK_ACCENT);
+        else if (st != DISABLED)
+            gfx_draw_hline(s, r.x + 2, r.y + r.h - 1, r.w - 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x8A));
+    }
+}
+
+static void sheet_combo_spin(const char *out)
+{
+    static const char *const states[] = { "Normal", "Hover", "Focused", "Disabled" };
+    struct sheet sh;
+    sheet_begin(&sh, "5-dropdown-spin", "Drop-down list and spin box (neither exists as a "
+                "control today: A is made from today's parts)", states, 4, 4);
+    static const char *const names[] = { "A  drop-down", "B  drop-down", "A  spin box",
+                                         "B  spin box" };
+    for (int row = 0; row < 4; row++) {
+        struct gfx_rect band = row_band(&sh, row, names[row], LOOK_WINDOW);
+        for (int c = 0; c < 4; c++) {
+            static const enum state st[] = { NORMAL, HOVER, FOCUSED, DISABLED };
+            struct gfx_rect place = cell(band, c);
+            struct gfx_rect r = gfx_rect_make(place.x + 10, place.y + (place.h - 32) / 2,
+                                              place.w - 20, 32);
+            if (row < 2)
+                combo(&sh.s, r, row == 1, st[c]);
+            else
+                spin(&sh.s, r, row == 3, st[c]);
+        }
+    }
+    sheet_end(&sh, out);
+
+    struct sheet open;
+    pair_begin(&open, "5-dropdown-open", "The drop-down list, open (\"Medium\" chosen, "
+               "\"Large\" under the pointer)", 190);
+    struct gfx_rect a = panel(&open, 0, "A  look's menu under the field", 190, LOOK_WINDOW);
+    struct gfx_rect b = panel(&open, 1, "B  Fluent: the list over the field", 190, LOOK_WINDOW);
+    combo_open(&open.s, gfx_rect_make(a.x + 30, a.y + 30, 200, 32), false);
+    combo_open(&open.s, gfx_rect_make(b.x + 30, b.y + 66, 200, 32), true);
+    sheet_end(&open, out);
+}
+
+/* A month: A the taskbar's calendar (desktop/calendar.c, its dark look);
+ * B Fluent's CalendarView. The 1st of December 2026 is a Tuesday. */
+static void month(struct gfx_surface *s, struct gfx_rect p, bool b)
+{
+    int32_t cw = b ? 40 : 38, ch = b ? 40 : 30;
+    int32_t x0 = p.x + (p.w - 7 * cw) / 2, y = p.y + 12;
+    if (!b) {
+        gfx_draw_text(s, f13b, x0 + 4, y + 6, "December 2026", LOOK_TEXT);
+        for (int side = 0; side < 2; side++) {
+            float cx = (float)(x0 + 7 * cw - 46 + side * 30), cy = (float)y + 14.0f;
+            float dx = side ? 3.0f : -3.0f;
+            gfx_draw_line_smooth(s, cx - dx, cy - 5.0f, cx + dx, cy, 2.0f, LOOK_TEXT_2);
+            gfx_draw_line_smooth(s, cx + dx, cy, cx - dx, cy + 5.0f, 2.0f, LOOK_TEXT_2);
+        }
+    } else {
+        gfx_draw_text(s, f13b, x0 + 8, y + 6, "December 2026", LOOK_TEXT);
+        look_chevron(s, (float)(x0 + 7 * cw - 46), (float)y + 14.0f, 0, LOOK_TEXT_2);
+        look_chevron(s, (float)(x0 + 7 * cw - 16), (float)y + 14.0f, 1, LOOK_TEXT_2);
+        gfx_draw_hline(s, p.x + 8, y + 34, p.w - 16, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+    }
+    y += b ? 42 : 36;
+    static const char *const initials[] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+    for (int i = 0; i < 7; i++)
+        gfx_draw_text_in(s, f11, gfx_rect_make(x0 + i * cw, y, cw, 18), initials[i],
+                         GFX_ALIGN_CENTER, i >= 5 ? LOOK_TEXT_3 : LOOK_TEXT_2);
+    y += 22;
+    for (int i = 0; i < 42; i++) {
+        int day = i - 1 + 1;                    /* grid starts Monday 30 Nov */
+        bool here = i >= 1 && i <= 31;
+        int shown = here ? day : (i < 1 ? 30 : i - 31);
+        struct gfx_rect r = gfx_rect_make(x0 + (i % 7) * cw, y + (i / 7) * ch, cw, ch);
+        float cx = (float)r.x + (float)cw / 2.0f, cy = (float)r.y + (float)ch / 2.0f - (b ? 0 : 1);
+        bool today = here && day == 16, sel = here && day == 22, hot = here && day == 10;
+        bool busy = here && (day == 4 || day == 9 || day == 22 || day == 24);
+        float rad = b ? 16.0f : 14.0f;
+        if (today)
+            gfx_fill_circle(s, cx, cy, rad, LOOK_ACCENT);
+        else if (sel && !b)
+            gfx_fill_circle(s, cx, cy, rad, gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
+        else if (sel && b)
+            gfx_draw_circle(s, cx, cy, rad - 0.5f, 1.5f, LOOK_ACCENT);
+        else if (hot)
+            gfx_fill_circle(s, cx, cy, rad, gfx_rgba(0xFF, 0xFF, 0xFF, b ? 0x0F : 0x18));
+        char num[4];
+        snprintf(num, sizeof num, "%d", shown);
+        uint32_t color = !here ? LOOK_TEXT_3 : (i % 7) >= 5 ? LOOK_TEXT_2 : LOOK_TEXT;
+        gfx_draw_text_in(s, today ? f13b : f13, gfx_rect_make(r.x, r.y, r.w, r.h - (b ? 0 : 4)),
+                         num, GFX_ALIGN_CENTER, today ? LOOK_TEXT : color);
+        if (busy && !b)
+            gfx_fill_circle(s, cx, (float)r.y + (float)ch - 6.0f, 2.0f, LOOK_ACCENT);
+        if (busy && b)
+            gfx_fill_circle(s, cx, (float)r.y + (float)ch - 5.0f, 1.8f,
+                            today ? LOOK_TEXT : LOOK_TEXT_2);
+    }
+}
+
+static void sheet_calendar(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "5-calendar", "Calendar (today the 16th, the 22nd chosen, the pointer on "
+               "the 10th; a dot: days with events)", 330);
+    struct gfx_rect a = panel(&sh, 0, "A  the taskbar's calendar (as you asked)", 330,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent: bigger round cells, the chosen day a ring",
+                              330, LOOK_WINDOW);
+    look_flyout(&sh.s, gfx_rect_make(a.x + 80, a.y + 6, 310, 318), 10);
+    month(&sh.s, gfx_rect_make(a.x + 80, a.y + 6, 310, 318), false);
+    month(&sh.s, gfx_rect_make(b.x + 60, b.y + 6, 350, 318), true);
+    sheet_end(&sh, out);
+}
+
+/* Date and time pickers, closed. */
+static void sheet_datetime(const char *out)
+{
+    struct sheet sh;
+    pair_begin(&sh, "5-date-time", "Date picker (opens the calendar above) and time picker "
+               "(24-hour)", 150);
+    struct gfx_rect a = panel(&sh, 0, "A  a field and a button, from today's parts", 150,
+                              LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  Fluent: a box with parts you pick", 150, LOOK_WINDOW);
+    /* A: look fields with a calendar or clock glyph button. */
+    struct gfx_rect da = gfx_rect_make(a.x + 30, a.y + 30, 220, LOOK_FIELD_H);
+    look_field(&sh.s, da, "2026-12-22", 10, 10, 10, NULL, 0);
+    gfx_draw_round_rect(&sh.s, gfx_rect_make(da.x + da.w - 26, da.y + 8, 16, 14), 2, 1,
+                        LOOK_TEXT_2);
+    gfx_draw_hline(&sh.s, da.x + da.w - 26, da.y + 12, 16, LOOK_TEXT_2);
+    struct gfx_rect ta = gfx_rect_make(a.x + 30, a.y + 84, 120, LOOK_FIELD_H);
+    spin(&sh.s, ta, false, NORMAL);
+    gfx_fill_rect(&sh.s, gfx_rect_make(ta.x + 6, ta.y + 4, 60, ta.h - 8), gfx_rgb(0x22, 0x22, 0x22));
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(ta.x + 10, ta.y, 70, ta.h), "14:30",
+                     GFX_ALIGN_LEFT, LOOK_TEXT);
+    /* B: Fluent's segmented boxes. */
+    struct gfx_rect db = gfx_rect_make(b.x + 30, b.y + 30, 260, 32);
+    face_b(&sh.s, db, NORMAL);
+    static const char *const parts[] = { "22", "December", "2026" };
+    static const int32_t pw[] = { 50, 130, 80 };
+    int32_t x = db.x;
+    for (int i = 0; i < 3; i++) {
+        gfx_draw_text_in(&sh.s, f13, gfx_rect_make(x, db.y, pw[i], db.h), parts[i],
+                         GFX_ALIGN_CENTER, LOOK_TEXT);
+        if (i < 2)
+            gfx_draw_vline(&sh.s, x + pw[i], db.y + 1, db.h - 2, B_EDGE);
+        x += pw[i];
+    }
+    struct gfx_rect tb = gfx_rect_make(b.x + 30, b.y + 84, 140, 32);
+    face_b(&sh.s, tb, HOVER);
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(tb.x, tb.y, 70, 32), "14", GFX_ALIGN_CENTER,
+                     LOOK_TEXT);
+    gfx_draw_vline(&sh.s, tb.x + 70, tb.y + 1, 30, B_EDGE);
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(tb.x + 70, tb.y, 70, 32), "30", GFX_ALIGN_CENTER,
+                     LOOK_TEXT);
+    sheet_end(&sh, out);
+}
+
+/* Colours: A Paint's square swatches; B round swatches with a ring. */
+static void sheet_colour(const char *out)
+{
+    const uint32_t colors[] = {
+        gfx_rgb(0, 0, 0), gfx_rgb(0x4A, 0x4A, 0x4A), gfx_rgb(0x8C, 0x1C, 0x1C),
+        gfx_rgb(0xE5, 0x39, 0x35), gfx_rgb(0xF5, 0x7C, 0x00), gfx_rgb(0xFD, 0xD8, 0x35),
+        gfx_rgb(0x2E, 0x9E, 0x4B), gfx_rgb(0x1E, 0x88, 0xE5), gfx_rgb(0x28, 0x35, 0x93),
+        gfx_rgb(0x8E, 0x24, 0xAA), gfx_rgb(0xFF, 0xFF, 0xFF), gfx_rgb(0xB0, 0xB0, 0xB0),
+        gfx_rgb(0x8D, 0x6E, 0x63), gfx_rgb(0xF4, 0x8F, 0xB1), gfx_rgb(0xFF, 0xB7, 0x4D),
+        gfx_rgb(0xFF, 0xF5, 0x9D), gfx_rgb(0xAE, 0xD5, 0x81), gfx_rgb(0x81, 0xD4, 0xFA),
+        gfx_rgb(0x79, 0x86, 0xCB), gfx_rgb(0xCE, 0x93, 0xD8) };
+    struct sheet sh;
+    pair_begin(&sh, "5-colour", "Colour picker (the 8th colour chosen, the 4th under the "
+               "pointer)", 130);
+    struct gfx_rect a = panel(&sh, 0, "A  Paint's swatches", 130, LOOK_WINDOW);
+    struct gfx_rect b = panel(&sh, 1, "B  round swatches, the chosen one ringed", 130,
+                              LOOK_WINDOW);
+    for (int i = 0; i < 20; i++) {
+        int col = i % 10, row = i / 10;
+        struct gfx_rect r = gfx_rect_make(a.x + 30 + col * 26, a.y + 30 + row * 26, 20, 20);
+        gfx_fill_rect(&sh.s, r, colors[i]);
+        gfx_draw_rect(&sh.s, r, 1, i == 3 ? LOOK_TEXT : gfx_rgba(0xFF, 0xFF, 0xFF, 0x40));
+        if (i == 7)
+            gfx_draw_rect(&sh.s, gfx_rect_inset(r, -3), 2, LOOK_ACCENT);
+        float cx = (float)(b.x + 40 + col * 30), cy = (float)(b.y + 40 + row * 30);
+        if (i == 7)
+            gfx_draw_circle(&sh.s, cx, cy, 13.0f, 2.0f, LOOK_TEXT);
+        if (i == 3)
+            gfx_draw_circle(&sh.s, cx, cy, 13.0f, 1.0f, gfx_rgba(0xFF, 0xFF, 0xFF, 0x60));
+        gfx_fill_circle(&sh.s, cx, cy, 10.0f, colors[i]);
+        gfx_draw_circle(&sh.s, cx, cy, 10.0f, 1.0f, gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
+    }
+    look_button(&sh.s, gfx_rect_make(a.x + 30, a.y + 90, 130, LOOK_BUTTON_H), "More colours...",
+                LOOK_BUTTON_NORMAL, 0);
+    face_b(&sh.s, gfx_rect_make(b.x + 26, b.y + 88, 130, 32), NORMAL);
+    gfx_draw_text_in(&sh.s, f13, gfx_rect_make(b.x + 26, b.y + 88, 130, 32), "More colours...",
+                     GFX_ALIGN_CENTER, LOOK_TEXT);
+    sheet_end(&sh, out);
+}
+
+/* Segmented control: A Settings' (settings/widgets.c ui_segmented), B
+ * Fluent's: the chosen part a lighter face with a short accent line. */
+static void segmented(struct gfx_surface *s, int32_t x, int32_t cy, bool b, int hot, bool off,
+                      bool focus)
+{
+    static const char *const labels[] = { "List", "Icons", "Details" };
+    int32_t widths[3], total = 4;
+    for (int i = 0; i < 3; i++)
+        total += (widths[i] = gfx_text_width(f13, labels[i]) + 28);
+    struct gfx_rect r = gfx_rect_make(x, cy - 15, total, 30);
+    if (!b) {
+        gfx_fill_round_rect(s, r, 8, gfx_rgba(0, 0, 0, 0x38));
+        gfx_draw_round_rect(s, r, 8, 1, LOOK_FIELD_BORDER);
+    } else {
+        gfx_fill_round_rect(s, r, 4, B_FACE);
+        gfx_draw_round_rect(s, r, 4, 1, B_EDGE);
+    }
+    int32_t sx = r.x + 2;
+    for (int i = 0; i < 3; i++) {
+        struct gfx_rect seg = gfx_rect_make(sx, r.y + 2, widths[i], r.h - 4);
+        bool sel = i == 1;
+        if (sel && !b)
+            gfx_fill_round_rect(s, seg, 6, off ? gfx_rgba(0x80, 0x80, 0x80, 0x50) : LOOK_ACCENT);
+        else if (sel && b) {
+            gfx_fill_round_rect(s, seg, 3, gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
+            if (!off)
+                gfx_fill_round_rect(s, gfx_rect_make(seg.x + seg.w / 2 - 8, seg.y + seg.h - 3, 16,
+                                                     3), 1, LOOK_ACCENT);
+        } else if (i == hot)
+            gfx_fill_round_rect(s, seg, b ? 3 : 6, b ? F_HOVER : LOOK_HOVER);
+        uint32_t color = off ? LOOK_DISABLED : sel ? LOOK_TEXT : LOOK_TEXT_2;
+        gfx_draw_text_in(s, sel ? f13b : f13, seg, labels[i], GFX_ALIGN_CENTER, color);
+        if (focus && sel)
+            look_focus_ring(s, seg, b ? 3 : 6);
+        sx += widths[i];
+    }
+}
+
+static void sheet_segmented(const char *out)
+{
+    static const char *const states[] = { "\"Icons\" chosen", "Pointer on \"Details\"",
+                                          "Focused", "Disabled" };
+    struct sheet sh;
+    sheet_begin(&sh, "5-segmented", "Segmented control (2-4 choices in one bar)", states, 4, 2);
+    for (int row = 0; row < 2; row++) {
+        struct gfx_rect band = row_band(&sh, row, row ? "B  Fluent" : "A  Settings' today",
+                                        LOOK_WINDOW);
+        for (int c = 0; c < 4; c++) {
+            struct gfx_rect place = cell(band, c);
+            segmented(&sh.s, place.x - 20, place.y + place.h / 2, row == 1, c == 1 ? 2 : -1,
+                      c == 3, c == 2);
+        }
+    }
+    sheet_end(&sh, out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || (strcmp(argv[3], "1") != 0 && strcmp(argv[3], "2") != 0 &&
                       strcmp(argv[3], "3") != 0 &&
-                      strcmp(argv[3], "4") != 0)) {
-        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4\n");
+                      strcmp(argv[3], "4") != 0 &&
+                      strcmp(argv[3], "5") != 0)) {
+        fprintf(stderr, "usage: look_sheets FONTS.kfp OUT_FOLDER 1|2|3|4|5\n");
         return 2;
     }
     load_fonts(argv[1]);
@@ -1242,6 +1583,14 @@ int main(int argc, char **argv)
     f13 = gfx_font_get(GFX_FONT_SANS, 13);
     f13b = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     f16b = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
+    if (strcmp(argv[3], "5") == 0) {
+        sheet_combo_spin(argv[2]);
+        sheet_calendar(argv[2]);
+        sheet_datetime(argv[2]);
+        sheet_colour(argv[2]);
+        sheet_segmented(argv[2]);
+        return 0;
+    }
     if (strcmp(argv[3], "4") == 0) {
         sheet_sizes(argv[2]);
         sheet_type(argv[2]);
