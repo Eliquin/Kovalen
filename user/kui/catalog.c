@@ -165,6 +165,12 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
     [KUI__P_ITEM_HEIGHT] = INT_P("item-height", 0, 0, 65535, "0",
         "a list's rows, points (0: the row-height token; tiles 100)"),
     [KUI__P_ITEM_WIDTH] = INT_P("item-width", 0, 0, 65535, "0", "a tile list's tiles (0: 104)"),
+    [KUI__P_TOOLTIP] = PROP("tooltip", KUI_CAT_TEXT, KUI_CAT_BINDABLE, NULL, "",
+        "shown after the pointer rests on it half a second (and read by agents)"),
+    [KUI__P_SHORTCUT] = PROP("shortcut", KUI_CAT_SHORTCUT, 0, NULL, "",
+        "the window's keys that press it: Ctrl+S, F5, Delete"),
+    [KUI__P_MULTI] = PROP("multi", KUI_CAT_BOOL, 0, NULL, "false",
+        "a list where several items can be chosen (Ctrl, Shift, Ctrl+A)"),
     [KUI__P_SOURCE] = PROP("source", KUI_CAT_CHOICE, KUI_CAT_PART, "none label detail", "none",
         "a text part shows the control's label or detail (or its own text=)"),
     [KUI__P_PART] = PROP("part", KUI_CAT_WORDS, KUI_CAT_PART, "ring up down reveal no-ring", "",
@@ -189,13 +195,13 @@ const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
 /* -------------------------------------------------------- the elements -- */
 
 #define SIZE   (B(WIDTH) | B(HEIGHT) | B(MIN_WIDTH) | B(MAX_WIDTH) | B(MIN_HEIGHT) | B(MAX_HEIGHT))
-#define ID     (B(KEY) | B(NAME) | B(DISABLED))
+#define ID     (B(KEY) | B(NAME) | B(DISABLED) | B(TOOLTIP))
 #define STYLED (B(CLASSES))
 #define BOXL   (B(PAD) | B(GAP) | B(ALIGN_X) | B(ALIGN_Y) | B(BACKGROUND) | B(BORDER) | \
                 B(RADIUS) | B(CLIP))
 #define TXTL   (B(COLOR) | B(FONT) | B(TEXT_ALIGN) | B(WRAP))
 #define CLOOK  (B(BACKGROUND) | B(BORDER) | B(COLOR) | B(RADIUS) | B(FONT))
-#define CTRL   (ID | SIZE | STYLED | B(MSG) | B(TEMPLATE) | CLOOK)
+#define CTRL   (ID | SIZE | STYLED | B(MSG) | B(TEMPLATE) | CLOOK | B(SHORTCUT))
 #define RANGE  (B(VALUE) | B(MIN) | B(MAX) | B(STEP))
 #define PART_ATTRS (B(SOURCE) | B(PART) | B(BIND) | B(FILL) | B(SHOW))
 
@@ -285,7 +291,7 @@ static const struct kui_cat_element elements[] = {
     E("list", KUI_LIST, KUI_CAT_CHILDREN, 0, "list", "rows grid tiles",
       "keys and clicks: the chosen index",
       ID | SIZE | STYLED | BOXL | B(MSG) | B(VALUE) | B(COUNT) | B(ITEM_HEIGHT) |
-      B(ITEM_WIDTH) | B(VARIANT), KUI_ST_FOCUSED,
+      B(ITEM_WIDTH) | B(VARIANT) | B(MULTI), KUI_ST_FOCUSED,
       "rows the program describes as they come into sight: put a slot in a file"),
     E("item", KUI_ITEM, KUI_CAT_CHILDREN, INP | CHK, "item", NULL, "activated: its index",
       ID | SIZE | STYLED | BOXL | B(VALUE) | B(CHECKED) | B(LEVEL),
@@ -331,6 +337,10 @@ static const struct kui_cat_element elements[] = {
       KUI_ST_WEEKEND, "a calendar's day"),
     E("swatch", KUI_SWATCH, KUI_CAT_EMPTY, CTL | INP | CHK | FILE_, "swatch", NULL,
       "pressed: its value", CTRL | B(VALUE) | B(CHECKED), ST_CHECK, "a colour to choose"),
+    E("command", KUI_COMMAND, KUI_CAT_EMPTY, FILE_, "command", NULL,
+      "its shortcut, or an agent: its value", B(KEY) | B(NAME) | B(DISABLED) | B(SHORTCUT) |
+      B(MSG) | B(VALUE), 0,
+      "a command of the window: no look; its shortcut works whatever is open"),
     /* built from the kinds (kui.h's conveniences) */
     E("slot", 0, KUI_CAT_EMPTY, FILE_, "group", NULL, NULL,
       B(KEY) | SIZE | BOXL, 0,

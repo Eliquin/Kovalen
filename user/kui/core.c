@@ -383,6 +383,11 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     n->p.name = NULL;
     n->p.painter = NULL;
     n->p.detail = NULL;
+    n->p.tooltip = NULL;
+    if (n->p.shortcut != 0 && !kui__shortcut_valid(n->p.shortcut))
+        n->p.shortcut = 0;
+    if (n->kind != KUI_LIST)
+        n->p.flags &= ~KUI_MULTI;
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -452,6 +457,15 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
                       &n->placeholder_len);
         if (p->detail != NULL && kind == KUI_MENU_ITEM)
             keep_text(ui, p->detail, strlen(p->detail), &n->detail, &n->detail_len);
+        if (p->tooltip != NULL && part_key == 0) {
+            size_t length = 0;          /* at most 512 bytes, cut at a character */
+            while (length < 512 && p->tooltip[length] != '\0')
+                length++;
+            while (length > 0 && length < 512 + 1 && p->tooltip[length] != '\0' &&
+                   ((unsigned char)p->tooltip[length] & 0xC0) == 0x80)
+                length--;
+            keep_text(ui, p->tooltip, length, &n->tooltip, &n->tooltip_len);
+        }
     }
     if (kind == KUI_PASSWORD) {
         /* the system's: drawn only by the built-in template, unstyled
@@ -719,6 +733,8 @@ void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
         n->p.width.mode == KUI_SIZE_FIT)
         n->p.width = KUI_GROW;
     keep_text(ui, label, length, &n->text, &n->text_len);
+    if ((kind == KUI_MENU_TITLE || kind == KUI_MENU_ITEM) && n->text_len > 0)
+        n->text_len = kui__access(ui->text + n->text, n->text_len, &n->access, &n->access_at);
     expand(ui, index);
 }
 
@@ -861,7 +877,9 @@ void kui_breadcrumb(kui_ui *ui, uint64_t key, const char *const *crumbs, uint32_
         if (edit_msg != 0)
             kui_control_n(ui, KUI_CRUMB, KUI_P(KUI_KEY("kui-edit"), .variant = KUI_CRUMB_EDIT,
                                                .width = KUI_GROW, .msg = edit_msg,
-                                               .name = "Type a path"), NULL, 0);
+                                               .name = "Type a path",
+                                               .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'l')),
+                          NULL, 0);
     }
 }
 
@@ -1059,6 +1077,14 @@ void kui_button_z(kui_ui *ui, const struct kui_props *p, const char *label)
     kui_control_n(ui, KUI_BUTTON, p, label, label != NULL ? strlen(label) : 0);
 }
 
+void kui_command_p(kui_ui *ui, const struct kui_props *p)
+{
+    struct kui_props q = p != NULL && p->size >= sizeof q ? *p
+                                                          : (struct kui_props){ .size = sizeof q };
+    q.width = q.height = KUI_FIXED(0);  /* no room, no look */
+    leaf(ui, KUI_COMMAND, &q, NULL, 0);
+}
+
 void kui_custom_p(kui_ui *ui, const struct kui_props *p)
 {
     leaf(ui, KUI_CUSTOM, p, NULL, 0);
@@ -1124,6 +1150,34 @@ static void diff_more(struct kui_ui *ui)
         gfx_damage_add(&ui->damage, before.rects[i]);
 }
 
+/* The tooltip of the element under the resting pointer (TK3c): the
+ * toolkit's own layer, added after the program's frame, in the decided
+ * look (DEFAULT_LOOK: the text bold, the shortcut under it in the
+ * second grey), placed below the element. */
+static void add_tooltip(struct kui_ui *ui)
+{
+    int32_t t = KUI_NONE;
+    for (uint32_t i = 0; i < ui->node_count && t == KUI_NONE; i++)
+        if (ui->nodes[i].id == ui->tip_shown && ui->nodes[i].tooltip_len > 0)
+            t = (int32_t)i;
+    if (t == KUI_NONE) {
+        ui->tip_shown = 0;              /* it went */
+        return;
+    }
+    char text[513], keys[32];
+    uint32_t length = ui->nodes[t].tooltip_len;     /* copied: the frame's text may move */
+    memcpy(text, ui->text + ui->nodes[t].tooltip, length);
+    size_t keys_length = kui_shortcut_name(ui->nodes[t].p.shortcut, keys, sizeof keys);
+    kui_id anchor = ui->tip_shown;
+    kui_layer_open(ui, KUI_P(KUI_KEY("kui-tooltip"), .variant = KUI_LAYER_TOOLTIP,
+                             .anchor = anchor));
+    kui_text_n(ui, KUI_P(KUI_KEY("kui-tip"), .font = KUI_FONT(KUI_F_STRONG)), text, length);
+    if (keys_length > 0)
+        kui_text_n(ui, KUI_P(KUI_KEY("kui-keys"), .color = KUI_TOKEN(KUI_C_TEXT_2)), keys,
+                   keys_length);
+    kui_close(ui);
+}
+
 int kui_end(kui_ui *ui)
 {
     if (!ui->building) {
@@ -1132,6 +1186,8 @@ int kui_end(kui_ui *ui)
     }
     if (ui->skipped_depth > 0 || ui->open_depth > 0)
         fail(ui, -EINVAL);              /* an open without its close */
+    else if (ui->tip_shown != 0)
+        add_tooltip(ui);
     for (uint32_t k = 0; k < ui->layer_count; k++)     /* layers left open end here */
         if (ui->nodes[ui->layers[k]].subtree_end == 0)
             ui->nodes[ui->layers[k]].subtree_end = ui->node_count;
@@ -1170,6 +1226,7 @@ int kui_end(kui_ui *ui)
         if (was != NULL) {
             was->matched = true;
             r->scroll_y = was->scroll_y;
+            r->anchor = was->anchor;
             r->shown = was->shown;
             r->look = was->look;
             r->edit = was->edit;        /* moved, not shared */
@@ -1184,7 +1241,22 @@ int kui_end(kui_ui *ui)
     kui__layout(ui);
     kui__edit_scroll(ui);
 
+    /* a list of several at once: the focus ring is round its current item */
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *l = &ui->nodes[i];
+        if (l->kind != KUI_LIST || !(l->p.flags & KUI_MULTI))
+            continue;
+        l->ring = KUI_NONE;
+        for (int32_t c = l->first; c != KUI_NONE; c = ui->nodes[c].next)
+            if (ui->nodes[c].kind == KUI_ITEM && ui->nodes[c].p.value == l->p.value)
+                l->ring = c;
+    }
+
     /* state that points at elements that went away */
+    if (node_of(ui, ui->tip_over) == KUI_NONE)
+        ui->tip_over = ui->tip_shown = 0;
+    if (node_of(ui, ui->menu_hover) == KUI_NONE)
+        ui->menu_hover = 0;
     if (node_of(ui, ui->hot) == KUI_NONE)
         ui->hot = 0;
     if (node_of(ui, ui->pressed) == KUI_NONE)
@@ -1389,7 +1461,7 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
         return post(ui, &m);
     }
     if (n->kind == KUI_CRUMB || n->kind == KUI_BUTTON || n->kind == KUI_LINK ||
-        n->kind == KUI_SWATCH)
+        n->kind == KUI_SWATCH || n->kind == KUI_COMMAND)
         m.value = n->p.value;           /* which step, which one: the program's */
     else if (n->kind == KUI_DAY) {
         m.value = n->p.value;           /* the date */
@@ -1671,13 +1743,66 @@ static bool list_choose(struct kui_ui *ui, int32_t l, uint32_t index, uint32_t w
     return post(ui, &m);
 }
 
+/* A range of list l, from item `from` to item `to` (TK3c). */
+static bool list_range(struct kui_ui *ui, int32_t l, uint32_t from, uint32_t to, uint32_t what,
+                       enum kui_source source, uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    if (n->p.msg == 0)
+        return false;
+    struct kui_msg m = {
+        .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
+        .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = from, .last = to, .what = what,
+    };
+    return post(ui, &m);
+}
+
+/* Where list l's Shift ranges start: the anchor, else `fallback`. */
+static uint32_t list_anchor(struct kui_ui *ui, int32_t l, uint32_t fallback)
+{
+    const struct kui_node *n = &ui->nodes[l];
+    uint32_t a = kui__record(ui, n)->anchor;
+    return a != 0 && a - 1 < n->p.count ? a - 1 : fallback;
+}
+
+/* A click on item `index` of KUI_MULTI list l, with the modifiers held
+ * when the pointer went down: alone, only it; Ctrl, it in or out; Shift,
+ * the range from the anchor (Ctrl+Shift: added). */
+static void multi_click(struct kui_ui *ui, int32_t l, uint32_t index, uint32_t mods)
+{
+    if (mods & KUI_MOD_SHIFT) {
+        list_range(ui, l, list_anchor(ui, l, index), index,
+                   (mods & KUI_MOD_CTRL) ? KUI_WHAT_RANGE_ADD : KUI_WHAT_RANGE,
+                   KUI_SOURCE_PERSON, 0);
+        return;                         /* the anchor stays */
+    }
+    list_choose(ui, l, index, (mods & KUI_MOD_CTRL) ? KUI_WHAT_TOGGLE : KUI_WHAT_PRESS,
+                KUI_SOURCE_PERSON, 0);
+    kui__record(ui, &ui->nodes[l])->anchor = index + 1;
+}
+
 /* A key on focused list l: true if it used it; *moved if it scrolled. */
 static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bool *moved)
 {
     const struct kui_node *n = &ui->nodes[l];
-    if (n->p.count == 0 || e->modifiers != 0)
+    bool multi = (n->p.flags & KUI_MULTI) != 0;
+    uint32_t mods = e->modifiers;
+    if (n->p.count == 0 || (mods != 0 && !multi) || (mods & KUI_MOD_ALT))
         return false;
     int64_t cur = n->p.value, last = (int64_t)n->p.count - 1;
+    if (multi && e->key == 'a' && mods == KUI_MOD_CTRL) {
+        list_choose(ui, l, 0, KUI_WHAT_ALL, KUI_SOURCE_PERSON, 0);
+        return true;
+    }
+    if (multi && e->key == KUI_KEY_SPACE && (mods & ~KUI_MOD_CTRL) == 0) {
+        if (cur < 0 || cur > last)
+            return false;
+        list_choose(ui, l, (uint32_t)cur, KUI_WHAT_TOGGLE, KUI_SOURCE_PERSON, 0);
+        kui__record(ui, n)->anchor = (uint32_t)cur + 1;
+        return true;
+    }
+    if (mods != 0 && (e->key < KUI_KEY_UP || e->key > KUI_KEY_RIGHT))
+        return false;                   /* Ctrl/Shift with the moving keys only */
     int64_t cols = n->list_cols > 0 ? n->list_cols : 1;
     const struct kui_record *r = &ui->records.slots[n->record];
     int64_t page = r->view_h / (kui__item_h(ui, n) > 0 ? kui__item_h(ui, n) : 1);
@@ -1697,7 +1822,7 @@ static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bo
             to = none ? 0 : cur + (e->key == KUI_KEY_RIGHT ? 1 : -1);
             break;
         }
-        if (none)
+        if (none || mods != 0)
             return false;
         /* rows: a tree's fold (the program decides what it means) */
         list_choose(ui, l, (uint32_t)cur, e->key == KUI_KEY_RIGHT ? KUI_WHAT_EXPAND
@@ -1705,7 +1830,7 @@ static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bo
                     KUI_SOURCE_PERSON, 0);
         return true;
     case KUI_KEY_ENTER:
-        if (none)
+        if (none || mods != 0)
             return false;
         list_choose(ui, l, (uint32_t)cur, KUI_WHAT_ACTIVATE, KUI_SOURCE_PERSON, 0);
         return true;
@@ -1714,8 +1839,22 @@ static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bo
     }
     to = to < 0 ? 0 : to > last ? last : to;
     *moved |= list_reveal(ui, l, (uint32_t)to);
-    if (to != cur)
+    if (to == cur && !(multi && none))
+        return true;
+    if (multi && (mods & KUI_MOD_SHIFT)) {      /* from the anchor to here */
+        uint32_t from = list_anchor(ui, l, none ? (uint32_t)to : (uint32_t)cur);
+        list_range(ui, l, from, (uint32_t)to,
+                   (mods & KUI_MOD_CTRL) ? KUI_WHAT_RANGE_ADD : KUI_WHAT_RANGE,
+                   KUI_SOURCE_PERSON, 0);
+        if (kui__record(ui, n)->anchor == 0)
+            kui__record(ui, n)->anchor = from + 1;
+    } else if (multi && (mods & KUI_MOD_CTRL)) {   /* the current one moves alone */
+        list_choose(ui, l, (uint32_t)to, KUI_WHAT_CURRENT, KUI_SOURCE_PERSON, 0);
+    } else {
         list_choose(ui, l, (uint32_t)to, KUI_WHAT_PRESS, KUI_SOURCE_PERSON, 0);
+        if (multi)
+            kui__record(ui, n)->anchor = (uint32_t)to + 1;
+    }
     return true;
 }
 
@@ -1779,12 +1918,273 @@ static bool double_click(struct kui_ui *ui, int32_t i, const struct kui_event *e
     return false;
 }
 
+/* ------------------------------------- TK3c: tips, menus, shortcuts -- */
+
+#define TIP_DELAY_MS   500              /* the pointer rests: its tooltip     */
+#define MENU_DELAY_MS  400              /* ... on a menu item: its submenu    */
+
+/* The element with a tooltip under (x, y): the topmost one or its nearest
+ * ancestor with one (disabled ones too: a tip may say why). */
+static kui_id tip_at(const struct kui_ui *ui, int32_t x, int32_t y)
+{
+    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent)
+        if (ui->nodes[i].tooltip_len > 0)
+            return ui->nodes[i].id;
+    return 0;
+}
+
+/* A press, a key, the wheel: the tip goes, and stays away from that
+ * element until the pointer leaves it. */
+static void tip_hide(struct kui_ui *ui)
+{
+    ui->tip_blocked = ui->tip_over;
+    if (ui->tip_shown != 0) {
+        ui->tip_shown = 0;
+        ui->rebuild = true;
+    }
+}
+
+/* The pointer moved to (x, y), not dragging. */
+static void tip_track(struct kui_ui *ui, int32_t x, int32_t y)
+{
+    kui_id over = tip_at(ui, x, y);
+    if (over == ui->tip_over)
+        return;
+    ui->tip_over = over;
+    ui->tip_since = ui->now;
+    ui->tip_blocked = 0;
+    if (ui->tip_shown != 0) {           /* from one tip to the next: at once */
+        ui->tip_shown = over;
+        ui->rebuild = true;
+    }
+}
+
+/* Layers anchored on an element of layer l (its open submenus). */
+static void close_submenus_of(struct kui_ui *ui, int32_t l, kui_id except)
+{
+    for (uint32_t k = 0; k < ui->layer_count; k++) {
+        int32_t sub = ui->layers[k];
+        const struct kui_node *n = &ui->nodes[sub];
+        if (sub == l || n->p.anchor == 0 || n->p.anchor == except)
+            continue;
+        int32_t a = node_of(ui, n->p.anchor);
+        if (a != KUI_NONE && ui->nodes[a].in_layer == l)
+            layer_close(ui, sub);
+    }
+}
+
+/* The pointer moved onto node i: a menu bar's title opens when another
+ * of the bar's menus is open (the program closes that one); a menu item
+ * starts the wait for its submenu. */
+static void menu_track(struct kui_ui *ui, int32_t i)
+{
+    kui_id item = 0;
+    if (i != KUI_NONE && ui->nodes[i].kind == KUI_MENU_TITLE && !ui->nodes[i].p.checked &&
+        ui->nodes[i].p.msg != 0) {
+        bool other_open = false;
+        int32_t bar = ui->nodes[i].parent;
+        for (int32_t c = ui->nodes[bar].first; c != KUI_NONE; c = ui->nodes[c].next)
+            other_open |= c != i && ui->nodes[c].kind == KUI_MENU_TITLE && ui->nodes[c].p.checked;
+        if (other_open) {
+            press(ui, i, KUI_SOURCE_PERSON, 0, 0, 0);
+            ui->focus = ui->nodes[i].id;
+        }
+    }
+    if (i != KUI_NONE && ui->nodes[i].kind == KUI_MENU_ITEM && ui->nodes[i].in_layer != KUI_NONE)
+        item = ui->nodes[i].id;
+    if (item != ui->menu_hover) {
+        ui->menu_hover = item;
+        ui->menu_hover_since = ui->now;
+        ui->menu_hover_done = false;
+    }
+}
+
+/* The pointer has rested on menu item i long enough: its submenu opens,
+ * and the menu's other submenus close. */
+static void menu_rested(struct kui_ui *ui, int32_t i)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    ui->menu_hover_done = true;
+    bool sub = n->p.variant == KUI_MENU_ITEM_SUBMENU && !(n->p.flags & KUI_DISABLED);
+    close_submenus_of(ui, n->in_layer, sub ? n->id : 0);
+    if (sub && !n->p.checked && n->p.msg != 0)
+        press(ui, i, KUI_SOURCE_PERSON, 0, 0, 0);
+}
+
+bool kui__access_shown(const struct kui_ui *ui)
+{
+    if (ui->alt_held)
+        return true;
+    int32_t f = node_of(ui, ui->focus);
+    return ui->focus_visible && f != KUI_NONE &&
+           (ui->nodes[f].kind == KUI_MENU_TITLE || ui->nodes[f].kind == KUI_MENU_ITEM);
+}
+
+/* The menu bar's title whose access key is `key` (or the first title,
+ * key 0); KUI_NONE if none. Titles in pop-ups don't count. */
+static int32_t menu_title(const struct kui_ui *ui, uint8_t key)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (n->kind == KUI_MENU_TITLE && n->in_layer == KUI_NONE &&
+            !(n->p.flags & KUI_DISABLED) && (key == 0 || n->access == key))
+            return (int32_t)i;
+    }
+    return KUI_NONE;
+}
+
+/* In layer l, the next enabled menu item after `from` (round to the
+ * start) whose access key is `key`; *count gets how many there are. */
+static int32_t menu_item_for(const struct kui_ui *ui, int32_t l, int32_t from, uint8_t key,
+                             uint32_t *count)
+{
+    int32_t first = KUI_NONE, after = KUI_NONE;
+    *count = 0;
+    for (uint32_t i = (uint32_t)l; i < ui->nodes[l].subtree_end; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (n->kind != KUI_MENU_ITEM || n->in_layer != l || (n->p.flags & KUI_DISABLED) ||
+            n->access != key)
+            continue;
+        (*count)++;
+        if (first == KUI_NONE)
+            first = (int32_t)i;
+        if (after == KUI_NONE && (int32_t)i > from)
+            after = (int32_t)i;
+    }
+    return after != KUI_NONE ? after : first;
+}
+
+/* The element a window shortcut presses: an enabled one with that
+ * .shortcut and a message - inside the dialog when one is open. */
+static int32_t shortcut_target(const struct kui_ui *ui, uint32_t shortcut)
+{
+    int32_t top = top_layer(ui);
+    bool modal = top != KUI_NONE && ui->nodes[top].p.variant == KUI_LAYER_DIALOG;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (n->p.shortcut != shortcut || n->part != NULL || n->p.msg == 0 ||
+            (n->p.flags & KUI_DISABLED) || (modal && !within(ui, (int32_t)i, top)))
+            continue;
+        if (n->kind == KUI_COMMAND || (kui__interactive(n) && !kui__is_text(n->kind) &&
+                                       n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER))
+            return (int32_t)i;
+    }
+    return KUI_NONE;
+}
+
+/* The window's keys for its menus and commands, after the focused element
+ * had its chance: F10 or Alt alone (the menu bar takes the keys, or gives
+ * them back), Alt+letter (a menu opens), a shortcut. */
+static bool window_key(struct kui_ui *ui, const struct kui_event *e)
+{
+    int32_t f = node_of(ui, ui->focus);
+    bool on_bar = f != KUI_NONE && ui->nodes[f].kind == KUI_MENU_TITLE &&
+                  ui->nodes[f].in_layer == KUI_NONE;
+    if ((e->key == KUI_KEY_F10 || e->key == KUI_KEY_ALT) && e->modifiers == 0) {
+        if (on_bar || (f != KUI_NONE && ui->nodes[f].kind == KUI_MENU_ITEM)) {
+            for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--)    /* menus close */
+                if (ui->nodes[ui->layers[k]].p.variant == KUI_LAYER_MENU)
+                    layer_close(ui, ui->layers[k]);
+            ui->focus = node_of(ui, ui->menubar_from) != KUI_NONE ? ui->menubar_from : 0;
+            ui->menubar_from = 0;
+            return true;
+        }
+        int32_t t = menu_title(ui, 0);
+        if (t == KUI_NONE)
+            return false;
+        ui->menubar_from = ui->focus;
+        ui->focus = ui->nodes[t].id;
+        ui->focus_visible = true;
+        return true;
+    }
+    if (e->key == KUI_KEY_ESCAPE && e->modifiers == 0 && on_bar) {
+        ui->focus = node_of(ui, ui->menubar_from) != KUI_NONE ? ui->menubar_from : 0;
+        ui->menubar_from = 0;
+        return true;
+    }
+    if (e->modifiers == KUI_MOD_ALT && e->key >= 'a' && e->key <= 'z') {
+        int32_t t = menu_title(ui, (uint8_t)e->key);
+        if (t == KUI_NONE)
+            return false;
+        if (!on_bar)
+            ui->menubar_from = ui->focus;
+        ui->focus = ui->nodes[t].id;
+        ui->focus_visible = true;
+        if (!ui->nodes[t].p.checked && ui->nodes[t].p.msg != 0)
+            press(ui, t, KUI_SOURCE_PERSON, 0, 0, 0);
+        return true;
+    }
+    int32_t s = shortcut_target(ui, KUI_SHORTCUT(e->modifiers, e->key));
+    if (s == KUI_NONE)
+        return false;
+    press(ui, s, KUI_SOURCE_PERSON, 0, 0, 0);
+    return true;
+}
+
+/* A letter typed while the menus have the keys: on the bar, its menu
+ * opens; in a menu, its item is pressed (or, with several, the next one
+ * takes the focus). */
+static bool menu_letter(struct kui_ui *ui, const char *text, uint32_t length)
+{
+    if (length != 1)
+        return false;
+    char c = text[0];
+    uint8_t key = c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a')
+                : (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ? (uint8_t)c : 0;
+    int32_t f = node_of(ui, ui->focus);
+    if (key == 0 || f == KUI_NONE)
+        return false;
+    const struct kui_node *n = &ui->nodes[f];
+    if (n->kind == KUI_MENU_TITLE && n->in_layer == KUI_NONE) {
+        int32_t t = menu_title(ui, key);
+        if (t == KUI_NONE)
+            return false;
+        ui->focus = ui->nodes[t].id;
+        ui->focus_visible = true;
+        if (!ui->nodes[t].p.checked && ui->nodes[t].p.msg != 0)
+            press(ui, t, KUI_SOURCE_PERSON, 0, 0, 0);
+        return true;
+    }
+    if (n->kind != KUI_MENU_ITEM || n->in_layer == KUI_NONE)
+        return false;
+    uint32_t count;
+    int32_t to = menu_item_for(ui, n->in_layer, f, key, &count);
+    if (to == KUI_NONE)
+        return true;                    /* a letter no item has: nothing */
+    ui->focus = ui->nodes[to].id;
+    ui->focus_visible = true;
+    if (count == 1 && ui->nodes[to].p.msg != 0)
+        press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+    return true;
+}
+
 uint32_t kui_tick(kui_ui *ui, uint64_t now_ms)
 {
     if (!ui->ended || ui->building)
         return UINT32_MAX;
     ui->now = now_ms;
-    uint32_t wait = UINT32_MAX;
+    ui->tick_did = 0;
+    uint32_t wait = UINT32_MAX, messages = ui->msg_count;
+    /* a tooltip, once the pointer has rested half a second */
+    if (ui->tip_over != 0 && ui->tip_shown == 0 && ui->tip_over != ui->tip_blocked &&
+        ui->pressed == 0 && ui->window_active) {
+        uint64_t due = ui->tip_since + TIP_DELAY_MS;
+        if (now_ms >= due) {
+            ui->tip_shown = ui->tip_over;
+            ui->tick_did |= KUI_REBUILD;
+        } else if (due - now_ms < wait) {
+            wait = (uint32_t)(due - now_ms);
+        }
+    }
+    /* a submenu, once the pointer has rested on its item */
+    if (ui->menu_hover != 0 && !ui->menu_hover_done) {
+        int32_t m = node_of(ui, ui->menu_hover);
+        uint64_t due = ui->menu_hover_since + MENU_DELAY_MS;
+        if (m != KUI_NONE && now_ms >= due)
+            menu_rested(ui, m);
+        else if (m != KUI_NONE && due - now_ms < wait)
+            wait = (uint32_t)(due - now_ms);
+    }
     /* the caret: on 530 ms, off 530 ms, while a text box has the keys in
      * an active window; still (on) 10 s after the last input, so an idle
      * screen doesn't wake the processor */
@@ -1813,11 +2213,21 @@ uint32_t kui_tick(kui_ui *ui, uint64_t now_ms)
             wait = 16;
     }
     if (caret_off != ui->caret_off || phase != ui->spin_phase) {
+        uint64_t before = gfx_damage_area(&ui->damage);
         ui->caret_off = caret_off;
         ui->spin_phase = phase;
         diff_more(ui);
+        if (gfx_damage_area(&ui->damage) != before)
+            ui->tick_did |= KUI_REDRAW;
     }
+    if (ui->msg_count > messages)
+        ui->tick_did |= KUI_MESSAGE;
     return wait;
+}
+
+uint32_t kui_tick_did(const kui_ui *ui)
+{
+    return ui->tick_did;
 }
 
 enum kui_cursor kui_cursor(const kui_ui *ui)
@@ -1840,6 +2250,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     kui_id hot = ui->hot, pressed = ui->pressed, focus = ui->focus, over = ui->over;
     kui_id shown_secret = ui->reveal;
     bool visible = ui->focus_visible, active = ui->window_active, moved = false;
+    bool access = kui__access_shown(ui);
+    if (e->kind == KUI_EV_KEY_DOWN || e->kind == KUI_EV_MODIFIERS || e->kind == KUI_EV_WHEEL ||
+        (e->kind >= KUI_EV_POINTER_MOVE && e->kind <= KUI_EV_POINTER_UP))
+        ui->alt_held = (e->modifiers & KUI_MOD_ALT) != 0 && e->key != KUI_KEY_ALT;
     bool caret_off = ui->caret_off;
     if (e->time_ms != 0)
         ui->now = e->time_ms;
@@ -1878,13 +2292,22 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         ui->hot = i != KUI_NONE ? ui->nodes[i].id : 0;
         int32_t part = action_part_at(ui, i, e->x, e->y);
         ui->over = part != KUI_NONE ? ui->nodes[part].id : 0;
+        tip_track(ui, e->x, e->y);
+        menu_track(ui, i);
         break;
     }
     case KUI_EV_POINTER_LEAVE:
         ui->hot = 0;
+        tip_hide(ui);
+        ui->tip_over = ui->tip_blocked = 0;
+        ui->menu_hover = 0;
+        break;
+    case KUI_EV_MODIFIERS:
         break;
     case KUI_EV_POINTER_DOWN: {
         ui->focus_visible = false;
+        ui->press_mods = e->modifiers;
+        tip_hide(ui);
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
             result |= KUI_HANDLED;
             break;
@@ -1946,9 +2369,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
             ui->nodes[i].kind != KUI_SPLITTER &&
             !kui__is_text(ui->nodes[i].kind)) {   /* a press in a text box edits */
-            if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM ||
-                ui->nodes[i].kind == KUI_DAY)   /* an item, a day: its list's or
-                                                   calendar's message by default */
+            int32_t l = ui->nodes[i].kind == KUI_ITEM ? list_above(ui, i) : KUI_NONE;
+            if (l != KUI_NONE && (ui->nodes[l].p.flags & KUI_MULTI) && ui->nodes[i].p.value >= 0 &&
+                (uint32_t)ui->nodes[i].p.value < ui->nodes[l].p.count)
+                multi_click(ui, l, (uint32_t)ui->nodes[i].p.value, ui->press_mods);
+            else if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM ||
+                     ui->nodes[i].kind == KUI_DAY)  /* an item, a day: its list's or
+                                                       calendar's message by default */
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
             result |= KUI_HANDLED;
@@ -1957,6 +2384,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_WHEEL: {
+        tip_hide(ui);
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
         int32_t under = target_at(ui, e->x, e->y);
         if (under != KUI_NONE && ui->nodes[under].kind == KUI_TEXTAREA && delta != 0) {
@@ -1980,6 +2408,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_KEY_DOWN: {
+        tip_hide(ui);
         int32_t f = node_of(ui, ui->focus);
         int32_t top = top_layer(ui);
         uint8_t fk = f != KUI_NONE ? ui->nodes[f].kind : 0;
@@ -2124,9 +2553,15 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 result |= KUI_HANDLED;
             }
         }
+        if (!(result & KUI_HANDLED) && window_key(ui, e))
+            result |= KUI_HANDLED;
         break;
     }
     case KUI_EV_FOCUS_LOST:
+        tip_hide(ui);
+        ui->tip_over = ui->tip_blocked = 0;
+        ui->menu_hover = 0;
+        ui->alt_held = false;
         ui->window_active = false;
         ui->pressed = 0;
         ui->hot = 0;
@@ -2134,8 +2569,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         ui->over = 0;
         break;
     case KUI_EV_TEXT: {
+        tip_hide(ui);
         int32_t f = node_of(ui, ui->focus);
-        if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
+        if (e->text != NULL && menu_letter(ui, e->text, e->text_len)) {
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && kui__is_text(ui->nodes[f].kind) &&
             !(ui->nodes[f].p.flags & KUI_DISABLED) && e->text != NULL &&
             kui__edit_text(ui, f, e->text, e->text_len)) {
             edited = true;
@@ -2155,7 +2593,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         kui__edit_scroll(ui);
     if (moved || edited || hot != ui->hot || pressed != ui->pressed || focus != ui->focus ||
         visible != ui->focus_visible || active != ui->window_active || over != ui->over ||
-        shown_secret != ui->reveal || caret_off != ui->caret_off)
+        shown_secret != ui->reveal || caret_off != ui->caret_off ||
+        access != kui__access_shown(ui))
         diff_more(ui);
     if (!gfx_damage_empty(&ui->damage))
         result |= KUI_REDRAW;
@@ -2206,7 +2645,8 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
         return -EPERM;
     switch (action) {
     case KUI_ACT_PRESS:
-        if (!kui__interactive(n) || n->p.msg == 0 || n->kind == KUI_SLIDER ||
+        if ((!kui__interactive(n) && n->kind != KUI_COMMAND) || n->p.msg == 0 ||
+            n->kind == KUI_SLIDER ||
             n->kind == KUI_SPLITTER ||
             kui__is_text(n->kind))      /* text: kui_act_text; a spin box: its keys */
             return -ENOSYS;
@@ -2278,4 +2718,33 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     ui->slid = 0;
     return slide(ui, i, n->kind == KUI_SPLITTER ? split_clamp(ui, n, value) : clamp_value(n, value),
                  source, agent) ? 0 : -ENOSPC;
+}
+
+int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                   enum kui_source source, uint32_t agent)
+{
+    if (source > KUI_SOURCE_AGENT)
+        return -EINVAL;
+    int32_t l = node_of(ui, list);
+    if (l == KUI_NONE || ui->building)
+        return -ENOENT;
+    const struct kui_node *n = &ui->nodes[l];
+    if (n->p.flags & KUI_DISABLED)
+        return -EPERM;
+    bool multi = (n->p.flags & KUI_MULTI) != 0;
+    if (n->kind != KUI_LIST || n->p.msg == 0 || what > KUI_WHAT_CURRENT ||
+        what == KUI_WHAT_EXPAND || what == KUI_WHAT_COLLAPSE || what == KUI_WHAT_CLOSE ||
+        (!multi && what != KUI_WHAT_PRESS && what != KUI_WHAT_ACTIVATE))
+        return -ENOSYS;
+    bool range = what == KUI_WHAT_RANGE || what == KUI_WHAT_RANGE_ADD;
+    if (what != KUI_WHAT_ALL && (value < 0 || value >= (int64_t)n->p.count))
+        return -ERANGE;
+    if (range && (last < 0 || last >= (int64_t)n->p.count))
+        return -ERANGE;
+    bool sent = range ? list_range(ui, l, (uint32_t)value, (uint32_t)last, what, source, agent)
+                      : list_choose(ui, l, what == KUI_WHAT_ALL ? 0 : (uint32_t)value, what,
+                                    source, agent);
+    if (sent && multi && (what == KUI_WHAT_PRESS || what == KUI_WHAT_TOGGLE))
+        kui__record(ui, n)->anchor = (uint32_t)value + 1;
+    return sent ? 0 : -ENOSPC;
 }

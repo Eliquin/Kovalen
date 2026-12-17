@@ -252,6 +252,47 @@ same app runs without a screen through `kui_app_create`, `kui_app_frame`,
 `kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s
 and the host tests run it.
 
+**Added in TK3c.**
+- **Several at once.** A list with `KUI_MULTI` takes Ctrl+click and
+  Space (one item in or out), Shift+click and Shift with the moving keys
+  (a range from the anchor), Ctrl+Shift (a range added), Ctrl+A (all)
+  and Ctrl with the moving keys (the current item moves alone). The
+  program keeps the choice (`.checked` on items) and the current item
+  (`.value`, ringed while the keys are used). The message says which
+  (`KUI_WHAT_TOGGLE`, `_RANGE` with `.value`-`.last`, `_RANGE_ADD`,
+  `_ALL`, `_CURRENT`). Agents do the same with `kui_act_choose`.
+- **Tooltips.** `.tooltip` on any element. After the pointer rests half
+  a second, the toolkit adds the tip to the frame itself, below the
+  element, in the decided look: the text bold, the element's shortcut
+  under it in the second grey. `kui_tick_did` says `KUI_REBUILD`, and
+  the app loop describes the frame again. A press, a key or the wheel
+  hides the tip until the pointer leaves the element; moving to the
+  next element with a tip shows that one at once. Disabled elements show
+  their tips too (they can say why).
+- **Menus under the pointer.** While one of the menu bar's menus is
+  open, pointing at another title opens that one. Resting 400 ms on a
+  submenu's item opens the submenu; resting on another item of the menu
+  closes the open submenu.
+- **Window keys.** `.shortcut = KUI_SHORTCUT(mods, key)` presses an
+  element from anywhere in the window, but only inside a dialog while
+  one is open, and never what the focused element uses itself (a text
+  box keeps Ctrl+A and Delete). `kui_command` describes a command with
+  no look, so its keys work whatever menu is open, and agents find it
+  in the meaning tree (role `command`, `shortcut="Ctrl+S"`). A
+  breadcrumb's path box takes Ctrl+L. `kui_shortcut_name` and
+  `kui_shortcut_parse` turn keys into "Ctrl+Shift+S" and back, for
+  menus' `.detail` and layout files.
+- **Access keys** (the owner chose Windows' way). A menu title's or
+  item's label marks its letter with `&` ("&File"; "&&" is a plain `&`;
+  with no mark, the first letter or digit counts). The mark is never
+  shown or read. The letter is underlined only while Alt is held
+  (`KUI_EV_MODIFIERS`) or while the menus are used from the keyboard.
+  Alt+letter opens that menu. F10, or Alt pressed and let go alone,
+  gives the menu bar the keys; pressing it again, or Esc, gives them
+  back. On the bar a letter opens its menu. In a menu a letter presses
+  its item; when several items share the letter, the keys move between
+  them.
+
 The same app in Lua, through the binding:
 
 ```lua

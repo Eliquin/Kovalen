@@ -58,6 +58,10 @@ struct kui_node {
     uint32_t subtree_end;               /* KUI_LAYER: one past its last node   */
     uint32_t detail, detail_len;        /* a menu item's shortcut, in the frame's text */
     uint32_t list_cols;                 /* KUI_LIST: items across (tiles)     */
+    uint32_t tooltip, tooltip_len;      /* TK3c: in the frame's text          */
+    uint8_t  access;                    /* a menu title's or item's access key
+                                           ('a'-'z', '0'-'9'; 0: none)       */
+    uint32_t access_at;                 /* ... its byte in the shown label    */
     /* layout */
     int32_t  nat_w, nat_h;              /* what the content asks for          */
     int32_t  content_h;                 /* KUI_SCROLL: its children's height  */
@@ -87,6 +91,8 @@ struct kui_record {
     int32_t  view_w, view_h;            /* a list's inside, last laid out     */
     struct gfx_rect shown;              /* vis when last drawn                */
     uint64_t look;                      /* paint hash when last drawn         */
+    uint32_t anchor;                    /* a KUI_MULTI list: where Shift ranges
+                                           start, + 1 (0: none)              */
     bool     fresh;                     /* new this frame: nothing to compare */
     bool     matched;                   /* old table: found by the new frame  */
 };
@@ -171,6 +177,22 @@ struct kui_ui {
     kui_id   click_id;                  /* the last press, for a double-click */
     uint64_t click_time;
     int32_t  click_x, click_y;
+
+    /* TK3c: tooltips, menus under a resting pointer, the Alt key */
+    kui_id   tip_over;                  /* the element with a tooltip under the
+                                           pointer                           */
+    uint64_t tip_since;                 /* ms it came under the pointer       */
+    kui_id   tip_shown;                 /* the element whose tip is shown     */
+    kui_id   tip_blocked;               /* a press or key hid its tip: none
+                                           again until the pointer leaves it */
+    kui_id   menu_hover;                /* a menu item under the pointer      */
+    uint64_t menu_hover_since;
+    bool     menu_hover_done;           /* its submenu was opened (or others
+                                           closed) already                   */
+    bool     alt_held;                  /* access keys are underlined         */
+    kui_id   menubar_from;              /* where the keys were before F10     */
+    uint32_t tick_did;                  /* kui_tick_did                       */
+    uint32_t press_mods;                /* modifiers when the pointer went down */
 
     /* messages: a ring */
     struct kui_msg messages[KUI_MAX_MESSAGES];
@@ -260,6 +282,15 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i);
 struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i);
 void kui__paint_area(struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect area);
 
+/* shortcut.c: access keys (a menu label's "&File") and shortcuts. The
+ * label of `length` bytes at `text` is rewritten in place without its
+ * marks; returns its new length, and the key (0: none) and its byte. */
+uint32_t kui__access(char *text, uint32_t length, uint8_t *key, uint32_t *at);
+bool kui__shortcut_valid(uint32_t shortcut);
+/* core.c: whether access keys are underlined now (Alt held, or the menus
+ * used from the keyboard). */
+bool kui__access_shown(const struct kui_ui *ui);
+
 /* style.c: whether a setter is in range (kui_class_add's check), and the
  * first problem with a template, or NULL (kui_template_add's check). */
 bool kui__setter_valid(const struct kui_setter *s);
@@ -281,6 +312,7 @@ enum {
     KUI__P_TEXT_ALIGN, KUI__P_WRAP, KUI__P_CLIP, KUI__P_FOCUSABLE, KUI__P_LEVEL,
     KUI__P_PLACEMENT, KUI__P_ANCHOR, KUI__P_AT_X, KUI__P_AT_Y, KUI__P_COUNT,
     KUI__P_ITEM_HEIGHT, KUI__P_ITEM_WIDTH,
+    KUI__P_TOOLTIP, KUI__P_SHORTCUT, KUI__P_MULTI,     /* TK3c */
     /* a template's parts only */
     KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
     KUI__P_TOTAL

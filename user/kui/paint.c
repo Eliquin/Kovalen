@@ -50,6 +50,20 @@ static int32_t size(const struct kui_ui *ui, enum kui_size_token t)
 }
 
 /* True if the focus ring is drawn round control i now. */
+/* A menu label's access key to underline now (TK3c): its byte + 1, or 0.
+ * Only on the template part that shows the label, while Alt is held or
+ * the menus are used from the keyboard. */
+static uint32_t access_mark(const struct kui_ui *ui, const struct kui_node *n)
+{
+    if (n->owner == KUI_NONE || n->part == NULL || n->part->source != KUI_SRC_LABEL)
+        return 0;
+    const struct kui_node *c = &ui->nodes[n->owner];
+    if ((c->kind != KUI_MENU_TITLE && c->kind != KUI_MENU_ITEM) || c->access == 0 ||
+        c->access_at >= n->text_len || !kui__access_shown(ui))
+        return 0;
+    return c->access_at + 1;
+}
+
 static bool ring_on(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
@@ -113,6 +127,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
     put32(&k, (uint32_t)n->r.h);
     put32(&k, ring_on(ui, i));
     put32(&k, segment_hairline(ui, i));
+    put32(&k, access_mark(ui, n));
     if (n->kind == KUI_EDITOR) {
         uint64_t text = kui__edit_look(ui, i);
         put(&k, &text, sizeof text);
@@ -230,6 +245,18 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     gfx_set_clip(s, gfx_rect_intersect(saved, gfx_rect_make(inner.x - m, inner.y, inner.w + 2 * m,
                                                             inner.h)));
     gfx_draw_text_n(s, f, x, y, t, line, v->color);
+    uint32_t mark = access_mark(ui, n);
+    if (mark != 0 && mark - 1 < line) {
+        /* the access key's underline: under its letter, at the baseline's
+         * foot, one point thick */
+        size_t at = mark - 1, next = at + 1;
+        while (next < line && ((unsigned char)t[next] & 0xC0) == 0x80)
+            next++;
+        int32_t ux = x + gfx_text_width_n(f, t, at);
+        int32_t uw = gfx_text_width_n(f, t + at, next - at);
+        int32_t thick = kui__px(ui, 1) > 0 ? kui__px(ui, 1) : 1;
+        gfx_fill_rect(s, gfx_rect_make(ux, y + f->ascent + thick, uw, thick), v->color);
+    }
     gfx_set_clip(s, saved);
 }
 

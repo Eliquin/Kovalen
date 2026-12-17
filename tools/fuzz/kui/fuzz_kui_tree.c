@@ -105,7 +105,7 @@ static struct kui_props props(struct reader *r)
 {
     struct kui_props p = { .size = sizeof p };
     uint8_t has = byte(r);
-    p.flags = byte(r) & 0x1F;                       /* one undefined bit too */
+    p.flags = byte(r) & 0x3F;                       /* one undefined bit too */
     if (has & 1)
         p.key = kui_key_n("k", byte(r) & 7);        /* small: duplicates happen */
     if (has & 2) {
@@ -141,8 +141,14 @@ static struct kui_props props(struct reader *r)
     }
     if (has & 64)
         p.msg = byte(r);
-    if (has & 128)
+    if (has & 128) {
         p.name = "named";
+        uint8_t extra = byte(r);        /* TK3c: tooltips and shortcuts, bad ones too */
+        if (extra & 1)
+            p.tooltip = (extra & 2) ? "A tip" : "";
+        if (extra & 4)
+            p.shortcut = (uint32_t)(byte(r) % 9) << 16 | byte(r) % 40;
+    }
     return p;
 }
 
@@ -323,7 +329,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 34) {
+            switch (byte(&r) % 35) {
             case 0: kui_custom_p(ui, &p); break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
@@ -348,7 +354,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.variant = what % 4;           /* 3: out of range */
                 kui_control_n(ui, KUI_MENU_ITEM, &p, "Item", 4);
                 break;
-            case 19: kui_control_n(ui, KUI_MENU_TITLE, &p, "File", 4); break;
+            case 19:                    /* access keys: marked, doubled, dangling */
+                kui_control_n(ui, (what & 1) ? KUI_MENU_ITEM : KUI_MENU_TITLE, &p,
+                              (what & 2) ? "&File" : (what & 4) ? "A&&B&" : "File", 5);
+                break;
+            case 33: kui_command_p(ui, &p); break;
             case 20: kui_control_n(ui, KUI_DROPDOWN, &p, "Medium", 6); break;
             case 21:
                 p.variant = what % 3;           /* 2: out of range */
@@ -460,9 +470,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 .text = typed_at, .text_len = (uint32_t)typed,
                 .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
                 .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
-                .key = byte(&r) % 14, .modifiers = byte(&r) % 8,
+                .key = byte(&r) % 29, .modifiers = byte(&r) % 8,
             };
-            if (ev.key == 13)
+            if (ev.key == 28)
                 ev.key = 'a' + byte(&r) % 26;     /* Ctrl+letters too */
             /* time goes on a little (or not at all, or backwards): double
              * clicks, and the caret's blink restarting */
@@ -488,6 +498,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             r.at += typed;
             uint8_t source = byte(&r);          /* read after: argument order */
             kui_act_text(ui, id, typed_at, typed, source % 4, 1);
+            uint8_t what = byte(&r), at = byte(&r), last = byte(&r);
+            kui_act_choose(ui, id, what % 12, (int64_t)at - 2, (int64_t)last - 2, source % 4, 1);
             struct kui_msg m;
             while (kui_message(ui, &m))
                 ;

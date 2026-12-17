@@ -255,6 +255,8 @@ static int64_t num_get(const struct lnode *n, uint32_t prop)
     case KUI__P_COUNT:       return p->count;
     case KUI__P_ITEM_HEIGHT: return p->item_height;
     case KUI__P_ITEM_WIDTH:  return p->item_width;
+    case KUI__P_SHORTCUT:    return p->shortcut;
+    case KUI__P_MULTI:       return (p->flags & KUI_MULTI) != 0;
     case KUI__P_SOURCE:      /* the words: none label detail (text is text=) */
         return n->source == KUI_SRC_DETAIL ? 2 : n->source;
     case KUI__P_PART:        return n->part;
@@ -308,6 +310,8 @@ static void num_set(struct lnode *n, uint32_t prop, int64_t v)
     case KUI__P_COUNT:       p->count = (uint32_t)v; break;
     case KUI__P_ITEM_HEIGHT: p->item_height = (uint16_t)v; break;
     case KUI__P_ITEM_WIDTH:  p->item_width = (uint16_t)v; break;
+    case KUI__P_SHORTCUT:    p->shortcut = (uint32_t)v; break;
+    case KUI__P_MULTI:       flag(p, KUI_MULTI, v); break;
     case KUI__P_SOURCE:      n->source = v == 2 ? KUI_SRC_DETAIL : (uint8_t)v; break;
     case KUI__P_PART:        n->part = (uint8_t)v; break;
     case KUI__P_BIND:        n->bind = (uint32_t)v << 1; break;
@@ -636,6 +640,16 @@ static bool take_value(struct loader *ld, struct lnode *n, const struct kui_cat_
         num_set(n, prop, i);
         return true;
     }
+    case KUI_CAT_SHORTCUT: {
+        uint32_t keys;
+        if (!kui_shortcut_parse(s, len, &keys)) {
+            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": keys such as Ctrl+S, Ctrl+Shift+Z, F5 "
+                   "or Delete", e->name, cp->name, s);
+            return false;
+        }
+        num_set(n, prop, keys);
+        return true;
+    }
     case KUI_CAT_WORDS:
         if (!parse_words(s, cp->choices, &v)) {
             refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": any of: %.60s", e->name, cp->name, s,
@@ -664,7 +678,8 @@ static int32_t prop_by_name(const char *name)
                       KUI__BIT(KUI__P_TEMPLATE) | KUI__BIT(KUI__P_CLASSES) |                    \
                       KUI__BIT(KUI__P_TITLE) | KUI__BIT(KUI__P_HINT) | KUI__BIT(KUI__P_OPEN) |  \
                       KUI__BIT(KUI__P_STATUS) | KUI__BIT(KUI__P_ANCHOR) |                       \
-                      KUI__BIT(KUI__P_VARIANT)) &                                               \
+                      KUI__BIT(KUI__P_VARIANT) | KUI__BIT(KUI__P_TOOLTIP) |                     \
+                      KUI__BIT(KUI__P_SHORTCUT) | KUI__BIT(KUI__P_MULTI)) &                                               \
                     (KUI__BIT(KUI__P_TOTAL) - 1))
 
 #define PART_ONLY (KUI__BIT(KUI__P_SOURCE) | KUI__BIT(KUI__P_PART) | KUI__BIT(KUI__P_BIND) |      \
@@ -1516,6 +1531,14 @@ static void put_value(struct out *o, const struct lnode *n, const struct kui_cat
     case KUI_CAT_WORDS:
         put_words(o, cp->choices, num_get(n, prop));
         return;
+    case KUI_CAT_SHORTCUT: {
+        char keys[32];
+        if (kui_shortcut_name(n->p.shortcut, keys, sizeof keys) == 0)
+            o->failed = true;
+        else
+            puts_(o, keys);
+        return;
+    }
     }
 }
 
@@ -1893,6 +1916,7 @@ static void props_for(struct viewer *v, const struct lnode *given, struct lnode 
     p->classes = strs[KUI__P_CLASSES];
     p->placeholder = strs[KUI__P_PLACEHOLDER];
     p->detail = strs[KUI__P_DETAIL];
+    p->tooltip = strs[KUI__P_TOOLTIP];
     for (uint64_t bits = n->bound; bits != 0; bits &= bits - 1) {
         uint32_t prop = (uint32_t)__builtin_ctzll(bits);
         const struct kui_cat_prop *cp = &kui_catalog_props(NULL)[prop];
@@ -1909,6 +1933,7 @@ static void props_for(struct viewer *v, const struct lnode *given, struct lnode 
         case KUI__P_CLASSES:     p->classes = s; break;
         case KUI__P_PLACEHOLDER: p->placeholder = s; break;
         case KUI__P_DETAIL:      p->detail = s; break;
+        case KUI__P_TOOLTIP:     p->tooltip = s; break;
         }
     }
     if (n->msg_name != 0)
@@ -2058,6 +2083,9 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
         return CLOSE_NONE;
     case KUI_MARK:
         kui_mark_p(ui, p);
+        return CLOSE_NONE;
+    case KUI_COMMAND:
+        kui_command_p(ui, p);
         return CLOSE_NONE;
     default:
         kui_control_n(ui, (enum kui_kind)e->kind, p, text, tl);

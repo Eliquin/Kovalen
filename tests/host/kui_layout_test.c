@@ -118,6 +118,7 @@ static void catalog_doc(FILE *f)
         case KUI_CAT_COLOR:  snprintf(type, sizeof type, "colour"); break;
         case KUI_CAT_TEXT:   snprintf(type, sizeof type, "text"); break;
         case KUI_CAT_NAME:   snprintf(type, sizeof type, "name"); break;
+        case KUI_CAT_SHORTCUT: snprintf(type, sizeof type, "keys (Ctrl+S, F5)"); break;
         case KUI_CAT_CHOICE:
             snprintf(type, sizeof type, "one of: %s",
                      p->choices != NULL ? p->choices : "the element's variants");
@@ -450,11 +451,13 @@ static const char every_body[] =
     "    </stack>\n"
     "  </template>\n"
     "  <column key=\"all\" width=\"*\" height=\"*\" pad=\"8,4\" gap=\"4\">\n"
+    "    <command key=\"save\" name=\"Save\" shortcut=\"Ctrl+Shift+S\" msg=\"go\" value=\"3\"/>\n"
     "    <menubar key=\"bar\">\n"
     "      <menu-title key=\"file\" checked=\"{menu-open}\" msg=\"menu\">File</menu-title>\n"
     "    </menubar>\n"
     "    <toolbar key=\"tools\" gap=\"6\">\n"
-    "      <button key=\"icon\" variant=\"icon\" mark=\"search\" name=\"Find\" msg=\"go\"/>\n"
+    "      <button key=\"icon\" variant=\"icon\" mark=\"search\" name=\"Find\" msg=\"go\" "
+    "tooltip=\"Find a file\" shortcut=\"Ctrl+F\"/>\n"
     "      <button key=\"round\" template=\"round\" classes=\"loud\" msg=\"go\">Round</button>\n"
     "      <separator-v key=\"sv\"/>\n"
     "      <field key=\"find\" variant=\"search\" placeholder=\"Find\" max-length=\"40\" "
@@ -742,6 +745,12 @@ static void test_refusals(void)
     REFUSED(HEAD "<row pad=\"1,2,3\"/></kui-layout>", 2, "L,T,R,B");
     REFUSED(HEAD "<row pad=\"1,,2,3\"/></kui-layout>", 2, "L,T,R,B");
     REFUSED(HEAD "<row background=\"#12345\"/></kui-layout>", 2, "colour token");
+    REFUSED(HEAD "<button shortcut=\"Ctrl+\"/></kui-layout>", 2, "keys such as");
+    REFUSED(HEAD "<button shortcut=\"q\"/></kui-layout>", 2, "keys such as");
+    REFUSED(HEAD "<button shortcut=\"Ctrl+Ctrl+Q\"/></kui-layout>", 2, "keys such as");
+    REFUSED(HEAD "<button shortcut=\"Hyper+Q\"/></kui-layout>", 2, "keys such as");
+    REFUSED(HEAD "<button shortcut=\"Ctrl+Tab\"/></kui-layout>", 2, "keys such as");
+    REFUSED(HEAD "<row multi=\"true\"/></kui-layout>", 2, "no property");
     REFUSED(HEAD "<row background=\"blue\"/></kui-layout>", 2, "colour token");
     REFUSED(HEAD "<button variant=\"huge\"/></kui-layout>", 2, "one of");
     REFUSED(HEAD "<button key=\"a b\"/></kui-layout>", 2, "a name is");

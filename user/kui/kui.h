@@ -193,6 +193,12 @@ enum kui_kind {
     KUI_SWATCH,         /* a colour to choose (kui_colours): .background the
                            colour, .checked chosen; pressing sends .msg with
                            .value; arrows move between swatches             */
+    /* TK3c */
+    KUI_COMMAND,        /* a command of the window: no look and no room; its
+                           .shortcut (or an agent's press) sends .msg with
+                           .value. A window lists its commands each frame
+                           (kui_command), so its keys work whatever menu is
+                           open, and agents find them in the meaning tree   */
     KUI_KIND_COUNT
 };
 
@@ -330,7 +336,9 @@ enum kui_button_style {
 #define KUI_WRAP       (1u << 1)        /* text: wrap to the width it is given */
 #define KUI_CLIP       (1u << 2)        /* a container: cut children at its edge */
 #define KUI_FOCUSABLE  (1u << 3)        /* a custom element takes the keyboard */
-#define KUI_FLAG_MASK  0xFu
+#define KUI_MULTI      (1u << 4)        /* a list: several items can be chosen
+                                           (TK3c; see "several at once")      */
+#define KUI_FLAG_MASK  0x1Fu
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -484,7 +492,21 @@ struct kui_props {
     kui_id            anchor;           /* KUI_LAYER: placed by this element  */
     int32_t           at_x, at_y;       /* KUI_PLACE_AT: pixels in the window */
     const char       *detail;           /* a menu item's shortcut (copied)    */
+    /* TK3c */
+    const char       *tooltip;          /* shown after the pointer rests on it
+                                           half a second (copied; at most 512
+                                           bytes are shown)                  */
+    uint32_t          shortcut;         /* KUI_SHORTCUT(mods, key): the window's
+                                           key that presses it (0: none)     */
 };
+/* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
+#define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
+/* A shortcut as people read it ("Ctrl+Shift+S", "F5", "Delete"; a menu
+ * item's .detail), into out (at least 32 bytes): its length, or 0 for a
+ * shortcut that isn't one. */
+size_t kui_shortcut_name(uint32_t shortcut, char *out, size_t size);
+/* ... and back (the same words, any case; "Ctrl+L"): true and *out. */
+bool kui_shortcut_parse(const char *text, size_t length, uint32_t *out);
 #define KUI_FONT(t) ((uint8_t)((t) + 1))
 
 /* ---------------------------------------------------------- templates -- */
@@ -574,6 +596,14 @@ void kui_close(kui_ui *ui);
 void kui_text_n(kui_ui *ui, const struct kui_props *p, const char *text, size_t length);
 void kui_button_n(kui_ui *ui, const struct kui_props *p, const char *label, size_t length);
 void kui_custom_p(kui_ui *ui, const struct kui_props *p);
+/* A command of the window (TK3c): kui_command(ui, KUI_KEY("save"),
+ * .name = "Save", .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 's'), .msg = SAVE).
+ * Its shortcut works whatever is open (inside a dialog only the dialog's
+ * own), agents press it (kui_act), and the meaning tree lists it. A menu
+ * item showing the same keys (.detail = kui_shortcut_name's) needs no
+ * .shortcut of its own. */
+void kui_command_p(kui_ui *ui, const struct kui_props *p);
+#define kui_command(ui, ...) kui_command_p((ui), KUI_P(__VA_ARGS__))
 void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
                    const char *label, size_t length);
 void kui_box_p(kui_ui *ui, const struct kui_props *p);
@@ -601,9 +631,9 @@ bool kui_expander_open(kui_ui *ui, const struct kui_props *p, const char *label,
 void kui_expander_close(kui_ui *ui, bool open);
 /* A breadcrumb path (B: bare crumbs with a chevron between, the last one
  * bold). Pressing crumb i sends msg with value i. When edit_msg is not 0
- * the room after the crumbs sends it: the program then shows a text box
- * for the path in the breadcrumb's place (Ctrl+L comes with the window's
- * shortcuts, TK3). At most 64 crumbs (-E2BIG). */
+ * the room after the crumbs sends it, as does Ctrl+L: the program then
+ * shows a text box for the path in the breadcrumb's place. At most 64
+ * crumbs (-E2BIG). */
 void kui_breadcrumb(kui_ui *ui, uint64_t key, const char *const *crumbs, uint32_t count,
                     uint32_t msg, uint32_t edit_msg);
 /* An empty page (Files' "This folder is empty"): a big grey sign (p's
@@ -882,12 +912,20 @@ enum kui_event_kind {
     KUI_EV_KEY_DOWN,                    /* key, modifiers                     */
     KUI_EV_FOCUS_LOST,                  /* the window lost the keyboard       */
     KUI_EV_TEXT,                        /* typed characters: text, text_len   */
+    KUI_EV_MODIFIERS,                   /* Shift, Ctrl or Alt went down or up:
+                                           modifiers (the menus' access keys
+                                           are underlined while Alt is held)  */
 };
 enum kui_key {
     KUI_KEY_TAB = 1, KUI_KEY_ENTER, KUI_KEY_SPACE, KUI_KEY_ESCAPE,
     KUI_KEY_UP, KUI_KEY_DOWN, KUI_KEY_PAGE_UP, KUI_KEY_PAGE_DOWN,
     KUI_KEY_HOME, KUI_KEY_END, KUI_KEY_LEFT, KUI_KEY_RIGHT,
     KUI_KEY_BACKSPACE, KUI_KEY_DELETE,
+    /* TK3c */
+    KUI_KEY_F1, KUI_KEY_F2, KUI_KEY_F3, KUI_KEY_F4, KUI_KEY_F5, KUI_KEY_F6,
+    KUI_KEY_F7, KUI_KEY_F8, KUI_KEY_F9, KUI_KEY_F10, KUI_KEY_F11, KUI_KEY_F12,
+    KUI_KEY_ALT,                        /* Alt pressed and let go alone: the
+                                           menu bar takes the keys (as F10)   */
     /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z' */
 };
 #define KUI_MOD_SHIFT (1u << 0)
@@ -926,6 +964,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e);
  * wants to be called again (UINT32_MAX: not until the next input), and
  * adds damage for what changed (kui_damage). */
 uint32_t kui_tick(kui_ui *ui, uint64_t now_ms);
+/* What the last kui_tick did (TK3c): KUI_REDRAW (damage was added),
+ * KUI_MESSAGE (a menu opened or closed under the resting pointer: take
+ * the messages), KUI_REBUILD (a tooltip appears or goes: describe the
+ * frame again; the toolkit adds the tooltip itself). */
+uint32_t kui_tick_did(const kui_ui *ui);
 
 /* The pointer's shape over the last frame (for the platform to show). */
 enum kui_cursor {
@@ -943,6 +986,19 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 #define KUI_WHAT_EXPAND    2            /* a tree's item: Right (open it)     */
 #define KUI_WHAT_COLLAPSE  3            /* ... Left (close it)                */
 #define KUI_WHAT_CLOSE     4            /* a layer: Esc, or a click outside it */
+/* A list with KUI_MULTI (several at once; TK3c). Its .value is the current
+ * item (where the keys are; the focus ring is round it), each chosen
+ * item's .checked is set, and the program keeps both. Its message says: */
+#define KUI_WHAT_TOGGLE    5            /* Ctrl+click or Space: item .value in
+                                           or out of the choice              */
+#define KUI_WHAT_RANGE     6            /* Shift+click, Shift+keys: choose
+                                           exactly .value to .last (either
+                                           order; .value is where it started) */
+#define KUI_WHAT_RANGE_ADD 7            /* Ctrl+Shift+click: add .value to .last */
+#define KUI_WHAT_ALL       8            /* Ctrl+A: choose every item          */
+#define KUI_WHAT_CURRENT   9            /* Ctrl+keys: the current item moves to
+                                           .value, the choice stays          */
+/* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
 #define KUI_EDIT_CHANGED  0             /* .text is the new text              */
@@ -986,6 +1042,7 @@ struct kui_msg {
     uint32_t text_len;
     int32_t  x, y;                      /* custom elements: pointer, in the
                                            element; else 0                    */
+    int64_t  last;                      /* KUI_WHAT_RANGE...: the range's end  */
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
 bool kui_message(kui_ui *ui, struct kui_msg *out);
@@ -1013,6 +1070,15 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
  * -ENOSPC the queue is full. */
 int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
                   uint32_t agent);
+
+/* Choose in a list as a person would with clicks and keys: `what` is a
+ * KUI_WHAT_ (PRESS, ACTIVATE; on a KUI_MULTI list also TOGGLE, RANGE,
+ * RANGE_ADD, ALL, CURRENT), `value` and `last` items (last only for
+ * ranges). 0; -ENOENT; -EPERM disabled; -ENOSYS not a list with a .msg,
+ * or a several-at-once `what` on a list without KUI_MULTI; -ERANGE an
+ * item past .count; -ENOSPC the queue is full. */
+int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                   enum kui_source source, uint32_t agent);
 
 /* Type into a text box or text area as if a person had (replacing its
  * text with `text`, `length` bytes of UTF-8): it sends the change message
@@ -1180,6 +1246,8 @@ enum kui_cat_type {
     KUI_CAT_WORDS,                      /* any of .choices, space-separated   */
     KUI_CAT_TEXT,                       /* UTF-8 text                         */
     KUI_CAT_NAME,                       /* 1-63 of letters, digits, - and _   */
+    KUI_CAT_SHORTCUT,                   /* keys as kui_shortcut_name writes them:
+                                           "Ctrl+Shift+S", "F5"              */
 };
 /* A property's flags. */
 #define KUI_CAT_BINDABLE  (1u << 0)     /* a layout file may give "{name}":

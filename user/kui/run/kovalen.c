@@ -31,6 +31,7 @@ struct runner {
     struct wm_window *window;
     int wake_pipe[2];                   /* [0] watched, [1] written by posts  */
     uint32_t cursor;
+    bool alt_alone;                     /* left Alt is down, nothing else yet  */
 };
 
 /* ------------------------------------------------------------- the platform -- */
@@ -94,6 +95,18 @@ static uint32_t kui_key_of(uint32_t key)
     case KEY_END:       return KUI_KEY_END;
     case KEY_BACKSPACE: return KUI_KEY_BACKSPACE;
     case KEY_DELETE:    return KUI_KEY_DELETE;
+    case KEY_F1:        return KUI_KEY_F1;
+    case KEY_F2:        return KUI_KEY_F2;
+    case KEY_F3:        return KUI_KEY_F3;
+    case KEY_F4:        return KUI_KEY_F4;
+    case KEY_F5:        return KUI_KEY_F5;
+    case KEY_F6:        return KUI_KEY_F6;
+    case KEY_F7:        return KUI_KEY_F7;
+    case KEY_F8:        return KUI_KEY_F8;
+    case KEY_F9:        return KUI_KEY_F9;
+    case KEY_F10:       return KUI_KEY_F10;
+    case KEY_F11:       return KUI_KEY_F11;
+    case KEY_F12:       return KUI_KEY_F12;
     default:            return 0;
     }
 }
@@ -137,10 +150,46 @@ static void type_char(kui_app *app, uint32_t c, uint64_t time)
     kui_app_event(app, &e);
 }
 
+/* Shift, Ctrl or Alt itself (TK3c): the toolkit hears the modifiers
+ * change (Alt held underlines the menus' access keys), and left Alt
+ * pressed and let go with nothing between is KUI_KEY_ALT (the menu bar;
+ * right Alt is AltGr on many layouts, for typing). */
+static bool modifier_event(struct runner *r, const struct input_event *in)
+{
+    uint32_t bit;
+    switch (in->key) {
+    case KEY_LEFT_SHIFT: case KEY_RIGHT_SHIFT: bit = KUI_MOD_SHIFT; break;
+    case KEY_LEFT_CTRL:  case KEY_RIGHT_CTRL:  bit = KUI_MOD_CTRL; break;
+    case KEY_LEFT_ALT:   case KEY_RIGHT_ALT:   bit = KUI_MOD_ALT; break;
+    default:             return false;
+    }
+    bool down = in->action != KEY_ACTION_RELEASE;
+    uint32_t mods = kui_modifiers(in->modifiers);
+    mods = down ? (mods | bit) : (mods & ~bit);
+    uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_MODIFIERS, .modifiers = mods,
+                           .time_ms = time };
+    kui_app_event(r->app, &e);
+    if (in->key == KEY_LEFT_ALT && down && in->action != KEY_ACTION_REPEAT)
+        r->alt_alone = mods == KUI_MOD_ALT;
+    else if (in->key == KEY_LEFT_ALT && !down && r->alt_alone) {
+        r->alt_alone = false;
+        struct kui_event tap = { .size = sizeof tap, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_ALT,
+                                 .time_ms = time };
+        kui_app_event(r->app, &tap);
+    } else if (in->key != KEY_LEFT_ALT) {
+        r->alt_alone = false;
+    }
+    return true;
+}
+
 static void key_event(struct runner *r, const struct input_event *in)
 {
+    if (modifier_event(r, in))
+        return;
     if (in->action == KEY_ACTION_RELEASE)
         return;
+    r->alt_alone = false;               /* Alt with another key: not alone */
     uint32_t mods = kui_modifiers(in->modifiers);
     uint32_t key = kui_key_of(in->key);
     uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
@@ -177,6 +226,8 @@ static void pointer_event(struct runner *r, const struct input_event *in)
     static const struct { uint32_t bit, button; } buttons[] = {
         { BUTTON_LEFT, 1 }, { BUTTON_MIDDLE, 2 }, { BUTTON_RIGHT, 3 },
     };
+    if (in->changed != 0)
+        r->alt_alone = false;           /* Alt+click: not the menu bar */
     for (size_t b = 0; b < sizeof buttons / sizeof buttons[0]; b++) {
         if (!(in->changed & buttons[b].bit))
             continue;

@@ -2405,6 +2405,519 @@ static void test_style_refusals(void)
     kui_destroy(ui);
 }
 
+
+/* ------------------------------------------------------------- TK3c -- */
+
+/* A window with what TK3c adds: a menu bar with access keys, a menu and a
+ * submenu, a list where several are chosen, buttons with tooltips and
+ * shortcuts, commands, a breadcrumb that takes Ctrl+L, a text box. */
+enum { C_FILE = 1, C_EDIT, C_HELP, C_OPEN, C_SAVE, C_SAVE_AS, C_RECENT, C_MENU_CLOSE,
+       C_SUB_CLOSE, C_LIST, C_RELOAD, C_PRINT, C_CRUMB, C_PATH, C_TYPED, C_DLG_OK,
+       C_DLG_CLOSE, C_QUIT };
+struct c_state {
+    int  open_menu;                     /* 0, C_FILE, C_EDIT, C_HELP */
+    bool recent_open;
+    bool chosen[10];
+    int  current;
+    bool dialog;
+    bool print_disabled;
+    char text[32];
+};
+
+static void c_view(kui_ui *ui, const struct c_state *st)
+{
+    kui_column(ui, KUI_KEY("w"), .width = KUI_GROW, .height = KUI_GROW, .gap = 6) {
+        kui_command(ui, KUI_KEY("quit"), .name = "Quit", .msg = C_QUIT, .value = 9,
+                    .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'q'));
+        kui_command(ui, KUI_KEY("print"), .name = "Print", .msg = C_PRINT,
+                    .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'p'),
+                    .flags = st->print_disabled ? KUI_DISABLED : 0);
+        kui_menubar(ui, KUI_KEY("bar")) {
+            kui_menu_title(ui, "&File", KUI_KEY("file"), .msg = C_FILE,
+                           .checked = st->open_menu == C_FILE);
+            kui_menu_title(ui, "&Edit", KUI_KEY("edit"), .msg = C_EDIT,
+                           .checked = st->open_menu == C_EDIT);
+            kui_menu_title(ui, "He&lp", KUI_KEY("help"), .msg = C_HELP,
+                           .checked = st->open_menu == C_HELP);
+        }
+        kui_row(ui, KUI_KEY("tools"), .gap = 8) {
+            kui_button(ui, "Reload", KUI_KEY("reload"), .msg = C_RELOAD,
+                       .tooltip = "Read the folder again",
+                       .shortcut = KUI_SHORTCUT(0, KUI_KEY_F5));
+            kui_button(ui, "Print", KUI_KEY("printb"), .msg = C_PRINT, .tooltip = "Print it",
+                       .flags = KUI_DISABLED);
+            kui_field(ui, st->text, KUI_KEY("box"), .msg = C_TYPED, .width = KUI_FIXED(120));
+        }
+        const char *crumbs[] = { "Home", "Pictures" };
+        kui_breadcrumb(ui, kui_key("path"), crumbs, 2, C_CRUMB, C_PATH);
+        struct kui_range in;
+        kui_list(ui, in, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_FIXED(160),
+                 .count = 10, .value = st->current, .msg = C_LIST, .flags = KUI_MULTI)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("item", i),
+                         .checked = st->chosen[i])
+                    kui_textf(ui, KUI_P(0), "Item %u", (unsigned)i);
+    }
+    if (st->open_menu == C_FILE) {
+        kui_id file = kui_child_id(kui_child_id(kui_child_id(root_id(), kui_key("w")),
+                                                kui_key("bar")), kui_key("file"));
+        kui_menu(ui, KUI_KEY("filemenu"), .anchor = file, .msg = C_MENU_CLOSE) {
+            kui_menu_item(ui, "&Open", KUI_KEY("open"), .msg = C_OPEN);
+            kui_menu_item(ui, "&Save", KUI_KEY("save"), .msg = C_SAVE, .detail = "Ctrl+S");
+            kui_menu_item(ui, "Save &As", KUI_KEY("saveas"), .msg = C_SAVE_AS);
+            kui_menu_item(ui, "Recent", KUI_KEY("recent"), .msg = C_RECENT,
+                          .variant = KUI_MENU_ITEM_SUBMENU, .checked = st->recent_open);
+            kui_menu_item(ui, "Reopen", KUI_KEY("reopen"), .msg = C_OPEN);
+        }
+        if (st->recent_open) {
+            kui_id recent = kui_child_id(kui_child_id(root_id(), kui_key("filemenu")),
+                                         kui_key("recent"));
+            kui_menu(ui, KUI_KEY("sub"), .anchor = recent, .placement = KUI_PLACE_RIGHT,
+                     .msg = C_SUB_CLOSE)
+                kui_menu_item(ui, "a.txt", KUI_KEY("a"), .msg = C_OPEN);
+        }
+    }
+    if (st->dialog)
+        kui_dialog_open(ui, KUI_P(KUI_KEY("dlg"), .msg = C_DLG_CLOSE), "Sure?");
+    if (st->dialog) {
+        kui_button(ui, "OK", KUI_KEY("ok"), .msg = C_DLG_OK,
+                   .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'k'));
+        kui_close(ui);
+    }
+}
+
+static struct c_state cst;
+static int c_frame(kui_ui *ui)
+{
+    kui_begin(ui, 640, 480);
+    c_view(ui, &cst);
+    return kui_end(ui);
+}
+
+/* The next message (false if none), and the queue emptied after it. */
+static bool next_msg(kui_ui *ui, struct kui_msg *m)
+{
+    memset(m, 0, sizeof *m);
+    bool got = kui_message(ui, m);
+    struct kui_msg rest;
+    while (kui_message(ui, &rest))
+        ;
+    return got;
+}
+
+static void move_to(kui_ui *ui, struct gfx_rect r, uint64_t t)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = r.x + r.w / 2,
+                           .y = r.y + r.h / 2, .time_ms = t };
+    kui_event(ui, &e);
+}
+
+static void click_with(kui_ui *ui, struct gfx_rect r, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = r.x + r.w / 2,
+                           .y = r.y + r.h / 2, .modifiers = mods };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.button = 1;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    e.modifiers = 0;                    /* the modifiers when it went down count */
+    kui_event(ui, &e);
+}
+
+static kui_id c_id(const char *a, const char *b)
+{
+    kui_id w = kui_child_id(root_id(), kui_key("w"));
+    kui_id id = kui_child_id(w, kui_key(a));
+    return b != NULL ? kui_child_id(id, kui_key(b)) : id;
+}
+
+/* Whether the keys are on an element inside layer `menu`. */
+static bool node_in_menu_focus(kui_ui *ui, kui_id menu)
+{
+    kui_id f = kui_focused(ui);
+    for (int i = 0; i < 5; i++) {
+        static const char *const keys[] = { "open", "save", "saveas", "recent", "reopen" };
+        if (f == kui_child_id(menu, kui_key(keys[i])))
+            return true;
+    }
+    return false;
+}
+
+static void c_app_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)user;
+    c_view(ui, state);
+}
+
+static void c_app_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app; (void)state; (void)m; (void)user;
+}
+
+static void test_multi(void)
+{
+    kui_ui *ui = new_ui();
+    memset(&cst, 0, sizeof cst);
+    CHECK(c_frame(ui) == 0, "the TK3c window");
+    kui_id list = c_id("list", NULL);
+    struct gfx_rect item[10];
+    for (int i = 0; i < 6; i++)
+        item[i] = rect_of(ui, kui_child_id(list, kui_key_n("item", (uint64_t)i)));
+    struct kui_msg m;
+    /* clicks: alone, Ctrl, Shift (from the anchor), Ctrl+Shift */
+    click_with(ui, item[2], 0);
+    CHECK(next_msg(ui, &m) && m.msg == C_LIST && m.what == KUI_WHAT_PRESS && m.value == 2,
+          "a click chooses only it: what %u value %lld", m.what, (long long)m.value);
+    click_with(ui, item[4], KUI_MOD_CTRL);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_TOGGLE && m.value == 4, "Ctrl+click toggles");
+    click_with(ui, item[1], KUI_MOD_SHIFT);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_RANGE && m.value == 4 && m.last == 1,
+          "Shift+click: from the anchor (4) to 1: %lld-%lld", (long long)m.value,
+          (long long)m.last);
+    click_with(ui, item[5], KUI_MOD_SHIFT | KUI_MOD_CTRL);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_RANGE_ADD && m.value == 4 && m.last == 5,
+          "Ctrl+Shift+click adds a range");
+    /* keys: the program keeps the current item (2) */
+    cst.current = 2;
+    c_frame(ui);
+    CHECK(kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus the list");
+    key(ui, KUI_KEY_DOWN, 0);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_PRESS && m.value == 3, "Down chooses 3");
+    cst.current = 3;
+    c_frame(ui);
+    key(ui, KUI_KEY_DOWN, KUI_MOD_SHIFT);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_RANGE && m.value == 3 && m.last == 4,
+          "Shift+Down: 3-4 (%lld-%lld)", (long long)m.value, (long long)m.last);
+    key(ui, KUI_KEY_END, KUI_MOD_SHIFT);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_RANGE && m.value == 3 && m.last == 9,
+          "Shift+End: the anchor stays");
+    key(ui, KUI_KEY_UP, KUI_MOD_CTRL);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_CURRENT && m.value == 2, "Ctrl+Up moves only");
+    key(ui, KUI_KEY_SPACE, 0);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_TOGGLE && m.value == 3, "Space toggles");
+    key(ui, 'a', KUI_MOD_CTRL);
+    CHECK(next_msg(ui, &m) && m.what == KUI_WHAT_ALL, "Ctrl+A chooses all");
+    CHECK((key(ui, KUI_KEY_ENTER, KUI_MOD_SHIFT) & KUI_MESSAGE) == 0, "Shift+Enter: nothing");
+    /* the ring is round the current item while the keys are used */
+    struct canvas a, b;
+    canvas_init(&a, 640, 480);
+    canvas_init(&b, 640, 480);
+    kui_paint(ui, &a.s, true);
+    cst.current = 5;
+    c_frame(ui);
+    check_incremental(ui, &a, "the current item moved");
+    kui_paint(ui, &b.s, true);
+    CHECK(pixel_at(&a, item[3], 0, item[3].h / 2) != pixel_at(&a, item[5], 0, item[5].h / 2),
+          "the ring is round the current item");
+    free(a.pixels);
+    free(b.pixels);
+    char text[1 << 14];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "state=focused,multiple") != NULL || strstr(text, "multiple") != NULL,
+          "the meaning tree says several can be chosen");
+    /* agents */
+    CHECK(kui_act_choose(ui, list, KUI_WHAT_RANGE, 1, 3, KUI_SOURCE_AGENT, 7) == 0 &&
+          next_msg(ui, &m) && m.what == KUI_WHAT_RANGE && m.value == 1 && m.last == 3 &&
+          m.source == KUI_SOURCE_AGENT && m.agent == 7, "an agent chooses a range");
+    CHECK(kui_act_choose(ui, list, KUI_WHAT_TOGGLE, 10, 0, KUI_SOURCE_AGENT, 7) == -ERANGE,
+          "past the end");
+    CHECK(kui_act_choose(ui, list, KUI_WHAT_RANGE, 1, -1, KUI_SOURCE_AGENT, 7) == -ERANGE,
+          "a range past the start");
+    CHECK(kui_act_choose(ui, list, KUI_WHAT_CLOSE, 1, 0, KUI_SOURCE_AGENT, 7) == -ENOSYS,
+          "not a list's what");
+    CHECK(kui_act_choose(ui, c_id("tools", "reload"), KUI_WHAT_PRESS, 0, 0, KUI_SOURCE_AGENT, 7)
+          == -ENOSYS, "not a list");
+    CHECK(kui_act_choose(ui, 12345, KUI_WHAT_PRESS, 0, 0, KUI_SOURCE_AGENT, 7) == -ENOENT,
+          "no such list");
+    kui_destroy(ui);
+
+    /* a list of one at a time ignores the modifiers, as before */
+    ui = new_ui();
+    kui_begin(ui, 300, 200);
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("one"), .width = KUI_GROW, .height = KUI_FIXED(100), .count = 5,
+             .value = 1, .msg = 1)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i))
+                kui_text(ui, "x");
+    kui_end(ui);
+    kui_id one = kui_child_id(root_id(), kui_key("one"));
+    kui_act(ui, one, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_DOWN, KUI_MOD_SHIFT) & KUI_MESSAGE) == 0, "single: Shift+Down");
+    CHECK((key(ui, 'a', KUI_MOD_CTRL) & KUI_MESSAGE) == 0, "single: Ctrl+A");
+    CHECK(kui_act_choose(ui, one, KUI_WHAT_TOGGLE, 1, 0, KUI_SOURCE_AGENT, 1) == -ENOSYS,
+          "single: no toggle");
+    CHECK(kui_act_choose(ui, one, KUI_WHAT_PRESS, 2, 0, KUI_SOURCE_AGENT, 1) == 0, "single: press");
+    kui_destroy(ui);
+}
+
+static void test_tooltips(void)
+{
+    kui_ui *ui = new_ui();
+    memset(&cst, 0, sizeof cst);
+    c_frame(ui);
+    kui_tick(ui, 900);
+    struct gfx_rect reload = rect_of(ui, c_id("tools", "reload"));
+    struct gfx_rect print = rect_of(ui, c_id("tools", "printb"));
+    move_to(ui, reload, 1000);
+    kui_tick(ui, 1499);
+    CHECK(kui_tick_did(ui) == 0, "no tip before half a second: %u", kui_tick_did(ui));
+    uint32_t wait = kui_tick(ui, 1450);
+    CHECK(wait == 50, "the tick asks to be called when the tip is due: %u", wait);
+    kui_tick(ui, 1500);
+    CHECK(kui_tick_did(ui) & KUI_REBUILD, "the tip is due: describe the frame again");
+    struct canvas c;
+    canvas_init(&c, 640, 480);
+    kui_paint(ui, &c.s, true);
+    c_frame(ui);
+    check_incremental(ui, &c, "the tooltip came");
+    canvas_write(&c, "tk3c-tooltip");
+    char text[1 << 14];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "tooltip id=") != NULL && strstr(text, "name=\"Read the folder again\"")
+          && strstr(text, "name=\"F5\"") != NULL, "the tip and its keys:\n%s", text);
+    CHECK(strstr(text, "tip=\"Read the folder again\" shortcut=\"F5\"") != NULL,
+          "the button's line tells agents its tip and keys");
+    struct gfx_rect tip = rect_of(ui, kui_child_id(root_id(), kui_key("kui-tooltip")));
+    CHECK(tip.y >= reload.y + reload.h, "the tip is below its element (%d vs %d)", tip.y,
+          reload.y + reload.h);
+    /* to another element with a tip: at once (the disabled one too) */
+    struct kui_event mv = { .size = sizeof mv, .kind = KUI_EV_POINTER_MOVE,
+                            .x = print.x + print.w / 2, .y = print.y + 2, .time_ms = 1600 };
+    CHECK(kui_event(ui, &mv) & KUI_REBUILD, "the next tip at once");
+    c_frame(ui);
+    check_incremental(ui, &c, "the tip moved to the next element");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "name=\"Print it\"") != NULL, "the disabled button's tip");
+    /* a press hides it; it stays hidden while the pointer stays */
+    pointer(ui, KUI_EV_POINTER_DOWN, print.x + 2, print.y + 2);
+    pointer(ui, KUI_EV_POINTER_UP, print.x + 2, print.y + 2);
+    c_frame(ui);
+    check_incremental(ui, &c, "the tip went");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "Print it\"") == NULL || strstr(text, "tooltip id=") == NULL,
+          "a press hides the tip");
+    kui_tick(ui, 5000);
+    CHECK(!(kui_tick_did(ui) & KUI_REBUILD), "not again while the pointer stays");
+    free(c.pixels);
+    kui_destroy(ui);
+
+    /* through the app loop: the tick asks for a frame, which has the tip */
+    memset(&cst, 0, sizeof cst);
+    struct kui_app_def def = { .size = sizeof def, .state = &cst, .view = c_app_view,
+                               .update = c_app_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "app");
+    kui_app_frame(app, 640, 480);
+    kui_app_tick(app, 900);
+    ui = kui_app_ui(app);
+    struct gfx_rect r = rect_of(ui, c_id("tools", "reload"));
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = r.x + 3,
+                           .y = r.y + 3, .time_ms = 1000 };
+    kui_app_event(app, &e);
+    kui_app_frame(app, 640, 480);
+    wait = kui_app_tick(app, 1100);
+    CHECK(wait == 400, "the app wakes when the tip is due: %u", wait);
+    kui_app_tick(app, 1500);
+    CHECK(kui_app_frame(app, 640, 480) == 0, "the frame with the tip");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "Read the folder again\" at=") != NULL ||
+          strstr(text, "tooltip id=") != NULL, "the app shows the tip");
+    kui_app_destroy(app);
+}
+
+static void test_hover_menus(void)
+{
+    kui_ui *ui = new_ui();
+    memset(&cst, 0, sizeof cst);
+    cst.open_menu = C_FILE;
+    c_frame(ui);
+    struct kui_msg m;
+    while (kui_message(ui, &m))
+        ;
+    /* another title of the bar, while File's menu is open: its menu opens */
+    move_to(ui, rect_of(ui, c_id("bar", "edit")), 100);
+    CHECK(next_msg(ui, &m) && m.msg == C_EDIT && m.value == 1, "Edit opens on hover");
+    /* with nothing open, hovering a title does nothing */
+    cst.open_menu = 0;
+    c_frame(ui);
+    move_to(ui, rect_of(ui, c_id("bar", "help")), 200);
+    CHECK(!next_msg(ui, &m), "a closed bar doesn't open on hover");
+    /* a submenu, after its item has had the pointer 400 ms */
+    cst.open_menu = C_FILE;
+    c_frame(ui);
+    kui_id fm = kui_child_id(root_id(), kui_key("filemenu"));
+    move_to(ui, rect_of(ui, kui_child_id(fm, kui_key("recent"))), 1000);
+    kui_tick(ui, 1399);
+    CHECK(!next_msg(ui, &m), "not yet");
+    kui_tick(ui, 1400);
+    CHECK((kui_tick_did(ui) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_RECENT,
+          "the submenu opens");
+    cst.recent_open = true;
+    c_frame(ui);
+    /* resting on another item closes it */
+    move_to(ui, rect_of(ui, kui_child_id(fm, kui_key("open"))), 2000);
+    kui_tick(ui, 2400);
+    CHECK(next_msg(ui, &m) && m.msg == C_SUB_CLOSE && m.what == KUI_WHAT_CLOSE,
+          "the submenu closes when another item has the pointer");
+    kui_destroy(ui);
+}
+
+static void test_shortcuts(void)
+{
+    kui_ui *ui = new_ui();
+    memset(&cst, 0, sizeof cst);
+    c_frame(ui);
+    struct kui_msg m;
+    CHECK((key(ui, 'q', KUI_MOD_CTRL) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_QUIT &&
+          m.value == 9, "Ctrl+Q runs the command");
+    CHECK((key(ui, KUI_KEY_F5, 0) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_RELOAD,
+          "F5 presses Reload");
+    CHECK((key(ui, 'l', KUI_MOD_CTRL) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_PATH,
+          "Ctrl+L asks for the path");
+    cst.print_disabled = true;
+    c_frame(ui);
+    CHECK((key(ui, 'p', KUI_MOD_CTRL) & KUI_MESSAGE) == 0, "a disabled command does nothing");
+    CHECK((key(ui, 'w', KUI_MOD_CTRL) & KUI_HANDLED) == 0, "an unknown shortcut is the program's");
+    /* the focused text box keeps its own keys */
+    kui_act(ui, c_id("tools", "box"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    struct kui_clipboard none = { 0 };
+    kui_set_clipboard(ui, &none);
+    key(ui, 'a', KUI_MOD_CTRL);
+    CHECK(!next_msg(ui, &m) || m.msg != C_QUIT, "Ctrl+A in a text box is the box's");
+    CHECK((key(ui, 'q', KUI_MOD_CTRL) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_QUIT,
+          "Ctrl+Q from a text box still runs");
+    /* in a dialog, only the dialog's */
+    cst.dialog = true;
+    c_frame(ui);
+    while (kui_message(ui, &m))
+        ;
+    CHECK((key(ui, 'q', KUI_MOD_CTRL) & KUI_MESSAGE) == 0, "the window's commands wait");
+    CHECK((key(ui, 'k', KUI_MOD_CTRL) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_DLG_OK,
+          "the dialog's own work");
+    cst.dialog = false;
+    c_frame(ui);
+    /* agents find commands in the meaning tree and press them */
+    kui_id quit = find_by_name(ui, "command", "Quit");
+    CHECK(quit != 0 && kui_act(ui, quit, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0 &&
+          next_msg(ui, &m) && m.msg == C_QUIT && m.source == KUI_SOURCE_AGENT, "an agent quits");
+    char text[1 << 14];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "command id=") != NULL &&
+          strstr(text, "name=\"Quit\" actions=press at=") != NULL &&
+          strstr(text, "shortcut=\"Ctrl+Q\"") != NULL, "a command's line:\n%s", text);
+    /* names and parsing */
+    static const struct { uint32_t keys; const char *name; } names[] = {
+        { KUI_SHORTCUT(KUI_MOD_CTRL, 's'), "Ctrl+S" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL | KUI_MOD_SHIFT, 'z'), "Ctrl+Shift+Z" },
+        { KUI_SHORTCUT(KUI_MOD_ALT, KUI_KEY_F4), "Alt+F4" },
+        { KUI_SHORTCUT(0, KUI_KEY_DELETE), "Delete" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL | KUI_MOD_ALT | KUI_MOD_SHIFT, KUI_KEY_PAGE_DOWN),
+          "Ctrl+Alt+Shift+PageDown" },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char out[32];
+        uint32_t back = 0;
+        CHECK(kui_shortcut_name(names[i].keys, out, sizeof out) > 0 &&
+              strcmp(out, names[i].name) == 0 &&
+              kui_shortcut_parse(out, strlen(out), &back) && back == names[i].keys,
+              "shortcut %s", names[i].name);
+    }
+    uint32_t got;
+    CHECK(kui_shortcut_parse("shift+ctrl+z", 12, &got) &&
+          got == KUI_SHORTCUT(KUI_MOD_CTRL | KUI_MOD_SHIFT, 'z'), "any order and case");
+    static const char *const bad[] = { "", "Ctrl+", "+S", "Ctrl+Ctrl+S", "S", "Shift+S",
+                                       "Ctrl+Tab", "Esc", "Ctrl+SS", "Meta+S", "F13" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(!kui_shortcut_parse(bad[i], strlen(bad[i]), &got), "\"%s\" isn't keys", bad[i]);
+    char out[32];
+    CHECK(kui_shortcut_name(KUI_SHORTCUT(0, 'x'), out, sizeof out) == 0 && out[0] == '\0' &&
+          kui_shortcut_name(KUI_SHORTCUT(8, 'x'), out, sizeof out) == 0 &&
+          kui_shortcut_name(KUI_SHORTCUT(KUI_MOD_CTRL, 'x'), out, 8) == 0,
+          "no name for what isn't a shortcut, or no room");
+    kui_destroy(ui);
+}
+
+static void test_access_keys(const struct kui_theme *dark)
+{
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    memset(&cst, 0, sizeof cst);
+    c_frame(ui);
+    struct kui_msg m;
+    kui_id file = c_id("bar", "file"), edit = c_id("bar", "edit"), help = c_id("bar", "help");
+    CHECK(find_by_name(ui, "menutitle", "File") == file &&
+          find_by_name(ui, "menutitle", "Help") == help, "the marks aren't in the names");
+    /* Alt held: the letters are underlined, and only the titles change */
+    struct canvas c;
+    canvas_init(&c, 640, 480);
+    kui_paint(ui, &c.s, true);
+    struct gfx_rect fr = rect_of(ui, file);
+    uint64_t before = canvas_hash(&c);
+    struct kui_event alt = { .size = sizeof alt, .kind = KUI_EV_MODIFIERS,
+                             .modifiers = KUI_MOD_ALT };
+    CHECK(kui_event(ui, &alt) & KUI_REDRAW, "Alt down: the underlines");
+    struct gfx_rect bar = rect_of(ui, c_id("bar", NULL));
+    CHECK(gfx_rect_contains(bar, kui_damage(ui)->rects[0].x, kui_damage(ui)->rects[0].y),
+          "only the menu bar is redrawn");
+    check_incremental(ui, &c, "Alt held");
+    CHECK(canvas_hash(&c) != before, "something is underlined");
+    uint32_t lit = 0;
+    for (int32_t y = fr.y; y < fr.y + fr.h; y++)
+        for (int32_t x = fr.x; x < fr.x + fr.w; x++)
+            lit += c.pixels[y * 640 + x] != 0;
+    alt.modifiers = 0;
+    kui_event(ui, &alt);
+    check_incremental(ui, &c, "Alt let go");
+    CHECK(canvas_hash(&c) == before, "Alt let go: as before");
+    /* Alt+E opens Edit and gives it the keys */
+    CHECK((key(ui, 'e', KUI_MOD_ALT) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_EDIT &&
+          m.value == 1 && kui_focused(ui) == edit, "Alt+E");
+    CHECK((key(ui, 'x', KUI_MOD_ALT) & KUI_HANDLED) == 0, "Alt+X: no such menu");
+    /* F10: the bar takes the keys, and gives them back */
+    kui_act(ui, c_id("tools", "box"), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_F10, 0);
+    CHECK(kui_focused(ui) == file, "F10: the first title");
+    check_incremental(ui, &c, "the bar has the keys: underlined");
+    key(ui, KUI_KEY_F10, 0);
+    CHECK(kui_focused(ui) == c_id("tools", "box"), "F10 again: back");
+    key(ui, KUI_KEY_ALT, 0);
+    CHECK(kui_focused(ui) == file, "Alt alone: the bar");
+    /* a letter on the bar opens its menu: l is Help's (He&lp) */
+    struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = "l", .text_len = 1 };
+    CHECK((kui_event(ui, &t) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_HELP,
+          "l opens Help");
+    key(ui, KUI_KEY_ESCAPE, 0);
+    CHECK(kui_focused(ui) == c_id("tools", "box"), "Esc on the bar: back");
+    /* in an open menu: a letter presses its item; two with one letter take
+     * turns (Save &As is a, Save is s; Reopen and Recent are r) */
+    cst.open_menu = C_FILE;
+    c_frame(ui);
+    kui_id fm = kui_child_id(root_id(), kui_key("filemenu"));
+    CHECK(node_in_menu_focus(ui, fm), "the menu has the keys");
+    t.text = "s";
+    CHECK((kui_event(ui, &t) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_SAVE, "s: Save");
+    t.text = "A";
+    CHECK((kui_event(ui, &t) & KUI_MESSAGE) && next_msg(ui, &m) && m.msg == C_SAVE_AS,
+          "A: Save As");
+    t.text = "r";
+    kui_event(ui, &t);
+    CHECK(!next_msg(ui, &m) && kui_focused(ui) == kui_child_id(fm, kui_key("recent")),
+          "r: to Recent, not pressed (two have r)");
+    kui_event(ui, &t);
+    CHECK(kui_focused(ui) == kui_child_id(fm, kui_key("reopen")), "r again: Reopen");
+    kui_event(ui, &t);
+    CHECK(kui_focused(ui) == kui_child_id(fm, kui_key("recent")), "r again: round");
+    t.text = "z";
+    CHECK((kui_event(ui, &t) & KUI_MESSAGE) == 0, "z: nothing");
+    check_incremental(ui, &c, "keys in the menu");
+    canvas_write(&c, "tk3c-access-keys");     /* the menu by keys: underlined */
+    (void)lit;
+    free(c.pixels);
+    kui_destroy(ui);
+}
+
 static bool read_theme(const char *path, struct kui_theme *out)
 {
     FILE *f = fopen(path, "rb");
@@ -2454,6 +2967,11 @@ int main(int argc, char **argv)
     test_choose_scene(&dark, &light);
     test_app();
     test_time();
+    test_multi();
+    test_tooltips();
+    test_hover_menus();
+    test_shortcuts();
+    test_access_keys(&dark);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

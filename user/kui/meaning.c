@@ -23,6 +23,9 @@
  * parts are its look,
  * not its meaning: they are not listed. Version 1 only ever gains roles,
  * and fields at the end of a line; a reader skips what it doesn't know.
+ * TK3c added, last on a line: tip= (the tooltip, quoted) and shortcut=
+ * (the keys that press it, "Ctrl+S"); the role command; the state
+ * multiple (a list where several can be chosen).
  */
 #include "kui/internal.h"
 
@@ -148,6 +151,7 @@ static const char *role(uint8_t kind)
     case KUI_CALENDAR: return "calendar";
     case KUI_DAY:    return "day";
     case KUI_SWATCH: return "swatch";
+    case KUI_COMMAND: return "command";
     default:         return "group";
     }
 }
@@ -217,6 +221,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         if (n->kind == KUI_MENU_ITEM && n->p.checked)
             item(&o, &first, " state=", n->p.variant == KUI_MENU_ITEM_CHOICE ? "selected"
                                                                               : "checked");
+        if (n->kind == KUI_LIST && (n->p.flags & KUI_MULTI))
+            item(&o, &first, " state=", "multiple");
         if (n->kind == KUI_HEADER && n->p.checked)
             item(&o, &first, " state=", n->p.variant ? "sorted-down" : "sorted-up");
         first = true;
@@ -227,6 +233,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
                                          : n->kind == KUI_FIELD || n->kind == KUI_TEXTAREA
                                            ? "type" : n->kind == KUI_SPINBOX ? "step"
                                            : "press");
+        if (n->kind == KUI_COMMAND && n->p.msg != 0 && !(n->p.flags & KUI_DISABLED))
+            item(&o, &first, " actions=", "press");
         if (kui__focusable(n))
             item(&o, &first, " actions=", "focus");
         if (n->kind == KUI_SCROLL) {
@@ -257,6 +265,15 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             else
                 quoted(&o, kui__text(ui, n), n->text_len);
         }
+        /* TK3c: what a person reads when resting the pointer on it, and the
+         * keys that press it, for agents too */
+        if (n->tooltip_len > 0) {
+            adds(&o, " tip=");
+            quoted(&o, ui->text + n->tooltip, n->tooltip_len);
+        }
+        char keys[32];
+        if (kui_shortcut_name(n->p.shortcut, keys, sizeof keys) > 0)
+            addf(&o, " shortcut=\"%s\"", keys);
         adds(&o, "\n");
     }
     if (size > 0)

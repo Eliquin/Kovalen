@@ -425,6 +425,13 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
         run_update(app, &m);
     }
     uint32_t wait = kui_tick(app->ui, app->now);
+    /* a tooltip appeared or went (describe the frame again: the toolkit
+     * adds it), or a menu opened under the resting pointer (TK3c) */
+    uint32_t did = kui_tick_did(app->ui);
+    if (did & KUI_REBUILD)
+        app->dirty = true;
+    if (did & KUI_MESSAGE)
+        take_messages(app);
     for (int i = 0; i < KUI_MAX_TIMERS; i++) {
         const struct timer *t = &app->timers[i];
         if (t->id == 0)

@@ -156,7 +156,7 @@ static inline void counter_layout_view(kui_ui *ui, const void *state, void *user
 #define TODO_ITEMS 64
 #define TODO_TEXT  96
 
-enum { TODO_DRAFT = 1, TODO_ADD, TODO_CHOOSE, TODO_CLEAR_DONE, TODO_CLOSE,
+enum { TODO_DRAFT = 1, TODO_ADD, TODO_CHOOSE, TODO_CLEAR_DONE, TODO_CLOSE, TODO_DELETE_CHOSEN,
        TODO_TOGGLE = 1000, TODO_DELETE = 2000 };
 
 struct todo {
@@ -184,6 +184,11 @@ static inline void todo_view(kui_ui *ui, const void *state, void *user)
     const struct todo *s = state;
     kui_column(ui, KUI_KEY("todo"), .width = KUI_GROW, .height = KUI_GROW,
                .pad = KUI_EDGES(16), .gap = 12) {
+        /* TK3c: Delete takes the chosen item away (the text box keeps its
+         * own Delete while it has the keys) */
+        kui_command(ui, KUI_KEY("delete-chosen"), .name = "Delete the chosen item",
+                    .msg = TODO_DELETE_CHOSEN, .shortcut = KUI_SHORTCUT(0, KUI_KEY_DELETE),
+                    .flags = s->chosen < 0 ? KUI_DISABLED : 0);
         kui_text(ui, "To do", KUI_KEY("title"), .font = KUI_FONT(KUI_F_TITLE));
         kui_row(ui, KUI_KEY("entry"), .width = KUI_GROW, .gap = 8) {
             kui_field(ui, s->draft, KUI_KEY("draft"), .width = KUI_GROW, .msg = TODO_DRAFT,
@@ -225,7 +230,7 @@ static inline void todo_view(kui_ui *ui, const void *state, void *user)
                                 .color = KUI_TOKEN(KUI_C_TEXT_2)),
                       "%d left", (int)todo_left(s));
             kui_button(ui, "Clear done", KUI_KEY("clear"), .variant = KUI_BUTTON_FLAT,
-                       .msg = TODO_CLEAR_DONE,
+                       .msg = TODO_CLEAR_DONE, .tooltip = "Take the ticked items away",
                        .flags = todo_left(s) == s->count ? KUI_DISABLED : 0);
         }
     }
@@ -307,6 +312,12 @@ static inline void todo_update(kui_app *app, void *state, const struct kui_msg *
         break;
     case TODO_CLOSE:
         kui_quit(app, 0);
+        break;
+    case TODO_DELETE_CHOSEN:
+        if (s->chosen >= 0 && s->chosen < s->count) {
+            todo_delete(s, s->chosen);
+            kui_undoable(app);
+        }
         break;
     default:
         break;
@@ -439,6 +450,32 @@ static inline int todo_selftest(void)
     if (fail == 0 && (kui_undo(app) != 0 || s.count != 3 ||
                       strcmp(s.items[0].text, "Buy milk") != 0))
         fail = 7;
+    /* TK3c: the Delete key's command takes the chosen item (the last added:
+     * "Fix the bike") away, when the text box doesn't have the keys */
+    kui_app_frame(app, 480, 360);
+    s.chosen = 2;
+    kui_act(ui, items, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    struct kui_event del = { .size = sizeof del, .kind = KUI_EV_KEY_DOWN,
+                             .key = KUI_KEY_DELETE };
+    if (fail == 0 && (kui_app_event(app, &del), s.count != 2 ||
+                      strcmp(s.items[1].text, "Call Ana") != 0))
+        fail = 8;
+    /* ... and a tooltip shows once the pointer rests on Clear done */
+    kui_app_frame(app, 480, 360);
+    kui_app_tick(app, 10000);
+    struct gfx_rect clear;
+    if (fail == 0 && !kui_rect_of(ui, EXAMPLE_ID("todo", "footer", "clear"), &clear))
+        fail = 9;
+    struct kui_event move = { .size = sizeof move, .kind = KUI_EV_POINTER_MOVE,
+                              .x = clear.x + 4, .y = clear.y + 4, .time_ms = 10000 };
+    kui_app_event(app, &move);
+    kui_app_frame(app, 480, 360);
+    kui_app_tick(app, 10500);
+    kui_app_frame(app, 480, 360);
+    static char meaning[8192];
+    kui_meaning(ui, meaning, sizeof meaning);
+    if (fail == 0 && strstr(meaning, "name=\"Take the ticked items away\"") == NULL)
+        fail = 10;
     kui_app_destroy(app);
     return fail;
 }
