@@ -433,6 +433,12 @@ struct kui_painter {
                     const struct kui_theme *theme, uint32_t scale);
     void    *user;
     uint64_t version;
+    /* TK4: instead of paint, for a custom control that looks different
+     * when the pointer is on it or presses it: `state` is its KUI_ST_...
+     * bits (hot, pressed, focused, disabled), and it is redrawn when they
+     * change. */
+    void   (*paint_state)(void *user, struct gfx_surface *s, struct gfx_rect r,
+                          const struct kui_theme *theme, uint32_t scale, uint32_t state);
 };
 
 /* Everything an element can be given. Zero is the default for every
@@ -498,6 +504,10 @@ struct kui_props {
                                            bytes are shown)                  */
     uint32_t          shortcut;         /* KUI_SHORTCUT(mods, key): the window's
                                            key that presses it (0: none)     */
+    /* TK4 */
+    uint16_t          font_size;        /* points: the .font token's style at
+                                           this size (0: the token's size;
+                                           at most 200)                      */
 };
 /* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
@@ -998,6 +1008,11 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 #define KUI_WHAT_ALL       8            /* Ctrl+A: choose every item          */
 #define KUI_WHAT_CURRENT   9            /* Ctrl+keys: the current item moves to
                                            .value, the choice stays          */
+/* TK4: keys no element used, for an app that asked (kui_app_def's
+ * keys_msg): .value the key (KUI_KEY_... or 'a'-'z'), .last its
+ * modifiers; or typed text in .text. */
+#define KUI_WHAT_KEY      10
+#define KUI_WHAT_TEXT     11
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1106,6 +1121,10 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out);
 kui_id kui_focused(const kui_ui *ui);
 /* Elements in the last frame. */
 uint32_t kui_element_count(const kui_ui *ui);
+/* The frame's size in points (TK4): for a view whose layout depends on
+ * the window's size (a panel shown only when it is wide). The size given
+ * to kui_begin, divided by the scale. */
+void kui_frame_points(const kui_ui *ui, int32_t *width, int32_t *height);
 
 /* --------------------------------------------- the declarative app -- */
 /*
@@ -1161,6 +1180,14 @@ struct kui_app_def {
     uint32_t      scale;                /* percent; 0: 100                    */
     uint32_t      max_elements;         /* kui_config's; 0: the default       */
     uint32_t      text_bytes;
+    uint32_t      keys_msg;             /* TK4: keys and typing no element used
+                                           come to update as this message
+                                           (KUI_WHAT_KEY, KUI_WHAT_TEXT); 0:
+                                           they are dropped                 */
+    /* TK4: called once with the app's ui before its first frame, to add
+     * its style classes and templates or install layout files; a
+     * negative return stops the app (kui_app_create returns it) */
+    int         (*setup)(kui_ui *ui, void *user);
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if

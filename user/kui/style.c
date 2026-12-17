@@ -271,6 +271,8 @@ static void program_style(const struct kui_ui *ui, const struct kui_node *n,
         v->radius = kui__px(ui, n->p.radius);
     if ((mask & KUI_PROP_BIT(KUI_PR_FONT)) && n->p.font != 0)
         v->font = n->p.font;
+    if ((mask & KUI_PROP_BIT(KUI_PR_FONT)) && n->p.font_size != 0)
+        v->font_size = n->p.font_size;
     for (uint32_t c = 0; c < n->class_count; c++) {
         const struct kui_class *k = &ui->classes[n->classes[c]];
         apply_all(ui, v, k->setters, k->count, state, mask);
@@ -305,6 +307,7 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
     bool inked = n->kind == KUI_TEXT || n->kind == KUI_MARK || n->kind == KUI_EDITOR;
     v->visible = true;
     v->font = 0;
+    v->font_size = n->p.font_size;
     if (n->part != NULL) {
         /* the part's own description; the control's style only where bound */
         v->background = kui__color(ui, n->p.background, 0);

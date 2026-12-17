@@ -71,10 +71,13 @@ static void drain_wakes(struct runner *r)
         ;
 }
 
+/* The toolkit's modifiers. Alt is the LEFT Alt only: the right one is
+ * AltGr on most European layouts, which types characters ('@' is AltGr+Q
+ * or AltGr+2 there), so it must reach the text, not make a shortcut. */
 static uint32_t kui_modifiers(uint32_t mods)
 {
     return ((mods & MOD_SHIFT) ? KUI_MOD_SHIFT : 0) | ((mods & MOD_CTRL) ? KUI_MOD_CTRL : 0) |
-           ((mods & MOD_ALT) ? KUI_MOD_ALT : 0);
+           ((mods & MOD_LEFT_ALT) ? KUI_MOD_ALT : 0);
 }
 
 /* A key code's kui_key, or 0 (not one the toolkit has a meaning for). */
@@ -160,7 +163,8 @@ static bool modifier_event(struct runner *r, const struct input_event *in)
     switch (in->key) {
     case KEY_LEFT_SHIFT: case KEY_RIGHT_SHIFT: bit = KUI_MOD_SHIFT; break;
     case KEY_LEFT_CTRL:  case KEY_RIGHT_CTRL:  bit = KUI_MOD_CTRL; break;
-    case KEY_LEFT_ALT:   case KEY_RIGHT_ALT:   bit = KUI_MOD_ALT; break;
+    case KEY_LEFT_ALT:                         bit = KUI_MOD_ALT; break;
+    case KEY_RIGHT_ALT:                        bit = 0; break;     /* AltGr types */
     default:             return false;
     }
     bool down = in->action != KEY_ACTION_RELEASE;

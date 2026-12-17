@@ -32,7 +32,7 @@ const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node 
     const struct kui_font_spec *spec = &ui->theme.font[t];
     enum gfx_font_style style = spec->style == KUI_FONT_SANS_BOLD ? GFX_FONT_SANS_BOLD
                               : spec->style == KUI_FONT_MONO ? GFX_FONT_MONO : GFX_FONT_SANS;
-    return gfx_font_get(style, kui__px(ui, spec->size));
+    return gfx_font_get(style, kui__px(ui, v.font_size != 0 ? v.font_size : spec->size));
 }
 
 uint32_t kui__color(const struct kui_ui *ui, struct kui_color c, uint32_t fallback)
@@ -122,6 +122,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
     put32(&k, v.color);
     put32(&k, (uint32_t)v.radius);
     put32(&k, v.font);
+    put32(&k, v.font_size);
     put32(&k, v.visible);
     put32(&k, (uint32_t)n->r.w);
     put32(&k, (uint32_t)n->r.h);
@@ -156,6 +157,11 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &fn, sizeof fn);
         put(&k, &user, sizeof user);
         put(&k, &n->painter.version, sizeof n->painter.version);
+        if (n->painter.paint_state != NULL) {   /* drawn by its state too */
+            uintptr_t fs = (uintptr_t)n->painter.paint_state;
+            put(&k, &fs, sizeof fs);
+            put32(&k, kui__state(ui, i));
+        }
     }
     return k.h;
 }
@@ -573,11 +579,15 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         }
         break;
     case KUI_CUSTOM:
-        if (n->painter.paint != NULL) {
+        if (n->painter.paint != NULL || n->painter.paint_state != NULL) {
             struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
             if (!gfx_rect_empty(inside)) {
                 gfx_set_clip(s, inside);
-                n->painter.paint(n->painter.user, s, n->r, &ui->theme, ui->scale);
+                if (n->painter.paint_state != NULL)
+                    n->painter.paint_state(n->painter.user, s, n->r, &ui->theme, ui->scale,
+                                           kui__state(ui, (int32_t)(n - ui->nodes)));
+                else
+                    n->painter.paint(n->painter.user, s, n->r, &ui->theme, ui->scale);
             }
         }
         break;

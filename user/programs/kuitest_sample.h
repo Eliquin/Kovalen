@@ -40,7 +40,8 @@ static void sample_canvas(void *user, struct gfx_surface *s, struct gfx_rect r,
 
 static void sample_view(kui_ui *ui, struct sample *s)
 {
-    struct kui_painter canvas = { sample_canvas, s, (uint64_t)s->count };
+    struct kui_painter canvas = { .paint = sample_canvas, .user = s,
+                                  .version = (uint64_t)s->count };
     kui_column(ui, KUI_KEY("sample"), .width = KUI_GROW, .height = KUI_GROW) {
         /* the tool bar: a 48-point band, flat buttons, a line under it */
         kui_row(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(48),
@@ -591,8 +592,8 @@ static const struct sample_lists sample_lists_start = {
 };
 
 static const struct sample_golden sample_list_goldens[] = {
-    { "kui-lists-dark-100",  false, 100, 0xc7bcc0322b4925aeull },
-    { "kui-lists-light-100", true,  100, 0xacbb469fa754970bull },
+    { "kui-lists-dark-100",  false, 100, 0x1a2df958e11cff94ull },
+    { "kui-lists-light-100", true,  100, 0x0086d8c152d83afdull },
     { "kui-lists-dark-150",  false, 150, 0x0c6c717ec8a294dbull },
 };
 #define SAMPLE_LIST_GOLDENS (sizeof sample_list_goldens / sizeof sample_list_goldens[0])

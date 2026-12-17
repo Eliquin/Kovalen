@@ -261,25 +261,25 @@ static void share(struct kui_ui *ui, struct kui_node *n, int64_t space, bool hor
         }
         if (stopped)
             continue;
-        /* nobody stopped: hand out the shares, the rounding to the last */
-        int64_t given = 0;
-        int32_t last = KUI_NONE;
+        /* nobody stopped: hand out the shares. Each child's far EDGE is
+         * worked out (the space times the weight so far, over all the
+         * weights) and its size is the step from the last edge, so the
+         * pixels the division leaves are spread one at a time along the
+         * row rather than all given to the last child (TK4: today's apps
+         * place their grids so, and their pictures are the reference) */
+        int64_t before = 0, edge = 0;
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
             struct kui_node *k = &ui->nodes[c];
             int32_t *size = horizontal ? &k->r.w : &k->r.h;
             if (*size != -1)
                 continue;
             const struct kui_length *len = horizontal ? &k->p.width : &k->p.height;
-            *size = clamp_px(left * (len->value != 0 ? len->value : 1) / weights);
-            given += *size;
-            last = c;
-        }
-        if (last != KUI_NONE) {
-            struct kui_node *k = &ui->nodes[last];
-            int32_t *size = horizontal ? &k->r.w : &k->r.h;
-            int32_t extra = clamp_px(*size + (left - given));
-            *size = horizontal ? limit(ui, extra, k->p.min_width, k->p.max_width)
-                               : limit(ui, extra, k->p.min_height, k->p.max_height);
+            before += len->value != 0 ? len->value : 1;
+            int64_t next = left * before / weights;
+            int64_t got = next - edge;
+            edge = next;
+            *size = horizontal ? limit(ui, clamp_px(got), k->p.min_width, k->p.max_width)
+                               : limit(ui, clamp_px(got), k->p.min_height, k->p.max_height);
         }
         return;
     }

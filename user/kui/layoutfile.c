@@ -257,6 +257,7 @@ static int64_t num_get(const struct lnode *n, uint32_t prop)
     case KUI__P_ITEM_WIDTH:  return p->item_width;
     case KUI__P_SHORTCUT:    return p->shortcut;
     case KUI__P_MULTI:       return (p->flags & KUI_MULTI) != 0;
+    case KUI__P_FONT_SIZE:   return p->font_size;
     case KUI__P_SOURCE:      /* the words: none label detail (text is text=) */
         return n->source == KUI_SRC_DETAIL ? 2 : n->source;
     case KUI__P_PART:        return n->part;
@@ -312,6 +313,7 @@ static void num_set(struct lnode *n, uint32_t prop, int64_t v)
     case KUI__P_ITEM_WIDTH:  p->item_width = (uint16_t)v; break;
     case KUI__P_SHORTCUT:    p->shortcut = (uint32_t)v; break;
     case KUI__P_MULTI:       flag(p, KUI_MULTI, v); break;
+    case KUI__P_FONT_SIZE:   p->font_size = (uint16_t)v; break;
     case KUI__P_SOURCE:      n->source = v == 2 ? KUI_SRC_DETAIL : (uint8_t)v; break;
     case KUI__P_PART:        n->part = (uint8_t)v; break;
     case KUI__P_BIND:        n->bind = (uint32_t)v << 1; break;

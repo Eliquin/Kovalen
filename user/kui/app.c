@@ -128,6 +128,13 @@ int kui_app_create(const struct kui_app_def *def, kui_app **out)
     kui_set_scale(app->ui, def->scale != 0 ? def->scale : 100);
     app->next_timer_id = 1;
     app->dirty = true;
+    if (def->setup != NULL) {           /* the app's classes and templates */
+        int r = def->setup(app->ui, def->user);
+        if (r < 0) {
+            kui_app_destroy(app);
+            return r;
+        }
+    }
     *out = app;
     return 0;
 }
@@ -304,6 +311,25 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
             r |= KUI_HANDLED;
     }
     take_messages(app);
+    /* TK4: a key or typing no element used, to an app that wants it (a
+     * calculator takes digits wherever the keyboard is) */
+    if (!(r & KUI_HANDLED) && app->def.keys_msg != 0 && e != NULL && e->size >= sizeof *e &&
+        !app->done && (e->kind == KUI_EV_KEY_DOWN || (e->kind == KUI_EV_TEXT && e->text != NULL &&
+                                                      e->text_len > 0))) {
+        struct kui_msg m = { .size = sizeof m, .msg = app->def.keys_msg,
+                             .source = KUI_SOURCE_PERSON };
+        if (e->kind == KUI_EV_KEY_DOWN) {
+            m.what = KUI_WHAT_KEY;
+            m.value = e->key;
+            m.last = e->modifiers;
+        } else {
+            m.what = KUI_WHAT_TEXT;
+            m.text = e->text;
+            m.text_len = e->text_len;
+        }
+        run_update(app, &m);
+        r |= KUI_HANDLED;
+    }
     return r;
 }
 

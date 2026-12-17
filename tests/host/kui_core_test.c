@@ -22,6 +22,7 @@
 #include <string.h>
 #include "kui/kui.h"
 #include "gfx/bmp.h"
+#include "gfx/font.h"
 #include <pthread.h>
 #include <sched.h>
 #include "programs/kuitest_sample.h"
@@ -2918,6 +2919,143 @@ static void test_access_keys(const struct kui_theme *dark)
     kui_destroy(ui);
 }
 
+
+/* ------------------------------------------------------------- TK4 -- */
+
+static uint32_t painted_state;
+static int painted;
+static void state_paint(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale, uint32_t state)
+{
+    (void)user; (void)theme; (void)scale;
+    painted++;
+    painted_state = state;
+    gfx_fill_rect(s, r, (state & KUI_ST_HOT) ? 0xFFFF0000u : 0xFF0000FFu);
+}
+
+struct keys_state { int keys, texts; int64_t key, mods; char text[8]; };
+static int setups;
+static int k_setup(kui_ui *ui, void *user)
+{
+    (void)ui;
+    setups++;
+    return user != NULL ? -EIO : 0;
+}
+static void k_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state; (void)user;
+    kui_button(ui, "B", KUI_KEY("b"), .msg = 9);
+}
+static void k_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app; (void)user;
+    struct keys_state *k = state;
+    if (m->msg != 5)
+        return;
+    if (m->what == KUI_WHAT_KEY) {
+        k->keys++;
+        k->key = m->value;
+        k->mods = m->last;
+    } else if (m->what == KUI_WHAT_TEXT) {
+        k->texts++;
+        memcpy(k->text, m->text, m->text_len < 7 ? m->text_len : 7);
+    }
+}
+
+static void test_tk4(const struct kui_theme *dark)
+{
+    /* .font_size: the token's style at that size, scaled */
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    kui_begin(ui, 400, 200);
+    kui_text(ui, "Wide", KUI_KEY("a"), .font = KUI_FONT(KUI_F_STRONG));
+    kui_text(ui, "Wide", KUI_KEY("b"), .font = KUI_FONT(KUI_F_STRONG), .font_size = 28);
+    kui_text(ui, "Wide", KUI_KEY("c"), .font = KUI_FONT(KUI_F_STRONG), .font_size = 999);
+    CHECK(kui_end(ui) == 0, "font sizes");
+    struct gfx_rect a = rect_of(ui, kui_child_id(root_id(), kui_key("a")));
+    struct gfx_rect b = rect_of(ui, kui_child_id(root_id(), kui_key("b")));
+    struct gfx_rect c = rect_of(ui, kui_child_id(root_id(), kui_key("c")));
+    CHECK(b.h == gfx_font_get(GFX_FONT_SANS_BOLD, 28)->line_height && b.w > a.w,
+          "28-point bold: %d tall", b.h);
+    CHECK(c.h == gfx_font_get(GFX_FONT_SANS_BOLD, KUI_THEME_FONT_MAX)->line_height,
+          "a size past the limit is the limit");
+    kui_set_scale(ui, 150);
+    kui_begin(ui, 600, 300);
+    kui_text(ui, "Wide", KUI_KEY("b"), .font = KUI_FONT(KUI_F_STRONG), .font_size = 20);
+    kui_end(ui);
+    b = rect_of(ui, kui_child_id(root_id(), kui_key("b")));
+    CHECK(b.h == gfx_font_get(GFX_FONT_SANS_BOLD, 30)->line_height, "20 points at 150%%: 30");
+    int32_t pw, ph;
+    kui_frame_points(ui, &pw, &ph);
+    CHECK(pw == 400 && ph == 200, "the frame in points: %dx%d", pw, ph);
+    kui_destroy(ui);
+
+    /* a painter with the state: redrawn when it changes, given it */
+    ui = new_ui();
+    struct kui_painter painter = { .paint_state = state_paint };
+    kui_begin(ui, 200, 100);
+    kui_custom(ui, KUI_KEY("c"), .width = KUI_FIXED(50), .height = KUI_FIXED(30),
+               .painter = &painter, .msg = 1);
+    kui_end(ui);
+    struct canvas cv;
+    canvas_init(&cv, 200, 100);
+    kui_paint(ui, &cv.s, true);
+    CHECK(painted == 1 && painted_state == 0, "painted plain");
+    struct gfx_rect r = rect_of(ui, kui_child_id(root_id(), kui_key("c")));
+    pointer(ui, KUI_EV_POINTER_MOVE, r.x + 5, r.y + 5);
+    check_incremental(ui, &cv, "a state painter under the pointer");
+    CHECK((painted_state & KUI_ST_HOT) && pixel_at(&cv, r, 2, 2) == 0xFFFF0000u,
+          "painted hot");
+    pointer(ui, KUI_EV_POINTER_DOWN, r.x + 5, r.y + 5);
+    check_incremental(ui, &cv, "pressed");
+    CHECK(painted_state & KUI_ST_PRESSED, "painted pressed");
+    free(cv.pixels);
+    kui_destroy(ui);
+
+    /* GROW shares spread the leftover pixels: 4 in 103 with gaps of 6 are
+     * the calculator's columns (edges at (room + gap) * i / 4) */
+    ui = new_ui();
+    kui_begin(ui, 400, 100);
+    kui_row(ui, KUI_KEY("r"), .width = KUI_FIXED(103), .gap = 6)
+        for (int i = 0; i < 4; i++)
+            kui_box(ui, KUI_KEY_N("c", (uint64_t)i), .width = KUI_GROW, .height = KUI_FIXED(5));
+    kui_end(ui);
+    kui_id row = kui_child_id(root_id(), kui_key("r"));
+    for (int i = 0; i < 4; i++) {
+        struct gfx_rect cell = rect_of(ui, kui_child_id(row, kui_key_n("c", (uint64_t)i)));
+        int32_t x0 = (103 + 6) * i / 4, x1 = (103 + 6) * (i + 1) / 4 - 6;
+        CHECK(cell.x == x0 && cell.w == x1 - x0, "cell %d: %d+%d, wanted %d+%d", i, cell.x,
+              cell.w, x0, x1 - x0);
+    }
+    kui_destroy(ui);
+
+    /* keys no element used, to the app; setup runs once, and its error
+     * stops the app */
+    struct keys_state ks = { 0 };
+    struct kui_app_def def = { .size = sizeof def, .state = &ks, .view = k_view,
+                               .update = k_update, .keys_msg = 5, .setup = k_setup };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0 && setups == 1, "setup ran");
+    kui_app_frame(app, 200, 100);
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_F9,
+                           .modifiers = KUI_MOD_SHIFT };
+    CHECK(kui_app_event(app, &e) & KUI_HANDLED, "a key to the app");
+    CHECK(ks.keys == 1 && ks.key == KUI_KEY_F9 && ks.mods == KUI_MOD_SHIFT, "its key");
+    struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = "7", .text_len = 1 };
+    kui_app_event(app, &t);
+    CHECK(ks.texts == 1 && ks.text[0] == '7', "its text");
+    kui_act(kui_app_ui(app), kui_child_id(root_id(), kui_key("b")), KUI_ACT_FOCUS,
+            KUI_SOURCE_PERSON, 0);
+    e.key = KUI_KEY_ENTER;
+    e.modifiers = 0;
+    kui_app_event(app, &e);
+    CHECK(ks.keys == 1, "a key the focused button used isn't the app's");
+    kui_app_destroy(app);
+    def.user = &ks;
+    app = NULL;
+    CHECK(kui_app_create(&def, &app) == -EIO && app == NULL, "setup's error stops the app");
+}
+
 static bool read_theme(const char *path, struct kui_theme *out)
 {
     FILE *f = fopen(path, "rb");
@@ -2972,6 +3110,7 @@ int main(int argc, char **argv)
     test_hover_menus();
     test_shortcuts();
     test_access_keys(&dark);
+    test_tk4(&dark);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

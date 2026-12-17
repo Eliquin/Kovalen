@@ -46,7 +46,17 @@ static void paint_box(void *user, struct gfx_surface *s, struct gfx_rect r,
     gfx_draw_line(s, r.x, r.y, r.x + r.w - 1, r.y + r.h - 1, theme->color[KUI_C_TEXT]);
 }
 
-static const struct kui_painter painter = { paint_box, NULL, 1 };
+static const struct kui_painter painter = { .paint = paint_box, .version = 1 };
+/* TK4: a painter that draws by its state */
+static void paint_by_state(void *user, struct gfx_surface *s, struct gfx_rect r,
+                           const struct kui_theme *theme, uint32_t scale, uint32_t state)
+{
+    (void)user;
+    (void)scale;
+    gfx_fill_rect(s, r, (state & KUI_ST_HOT) ? theme->color[KUI_C_ACCENT]
+                        : (state & KUI_ST_PRESSED) ? 0xFF00FF00u : 0xFF202020u);
+}
+static const struct kui_painter state_painter = { .paint_state = paint_by_state };
 
 /* A small picture for images and icon buttons (premultiplied pixels). */
 static uint32_t picture_pixels[5 * 3] = {
@@ -148,6 +158,8 @@ static struct kui_props props(struct reader *r)
             p.tooltip = (extra & 2) ? "A tip" : "";
         if (extra & 4)
             p.shortcut = (uint32_t)(byte(r) % 9) << 16 | byte(r) % 40;
+        if (extra & 8)
+            p.font_size = (uint16_t)(byte(r) * 2);  /* past the limit too */
     }
     return p;
 }
@@ -305,7 +317,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 4: {
             struct kui_props p = props(&r);
             uint8_t what = byte(&r);
-            p.painter = &painter;
+            p.painter = (what & 0x40) ? &state_painter : &painter;
             p.checked = what & 0x10;
             p.mark = byte(&r) % (KUI_MARK_COUNT + 1);              /* one out of range */
             if (what & 0x20)

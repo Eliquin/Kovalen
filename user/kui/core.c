@@ -379,6 +379,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->p.mark >= KUI_MARK_COUNT)
         n->p.mark = KUI_MARK_NONE;
     n->p.checked = n->p.checked != false;
+    if (n->p.font_size > KUI_THEME_FONT_MAX)
+        n->p.font_size = KUI_THEME_FONT_MAX;
     /* pointers into the program's memory: copied by add_node or not kept */
     n->p.name = NULL;
     n->p.painter = NULL;
@@ -2682,6 +2684,15 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out)
 kui_id kui_focused(const kui_ui *ui)
 {
     return ui->focus;
+}
+
+void kui_frame_points(const kui_ui *ui, int32_t *width, int32_t *height)
+{
+    uint32_t scale = ui->scale > 0 ? ui->scale : 100;
+    if (width != NULL)
+        *width = (int32_t)((int64_t)ui->width * 100 / scale);
+    if (height != NULL)
+        *height = (int32_t)((int64_t)ui->height * 100 / scale);
 }
 
 uint32_t kui_element_count(const kui_ui *ui)

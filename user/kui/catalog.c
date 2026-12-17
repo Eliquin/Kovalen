@@ -171,6 +171,8 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
         "the window's keys that press it: Ctrl+S, F5, Delete"),
     [KUI__P_MULTI] = PROP("multi", KUI_CAT_BOOL, 0, NULL, "false",
         "a list where several items can be chosen (Ctrl, Shift, Ctrl+A)"),
+    [KUI__P_FONT_SIZE] = INT_P("font-size", 0, 0, 200, "0",
+        "points: the font's style at this size (0: the font token's size)"),
     [KUI__P_SOURCE] = PROP("source", KUI_CAT_CHOICE, KUI_CAT_PART, "none label detail", "none",
         "a text part shows the control's label or detail (or its own text=)"),
     [KUI__P_PART] = PROP("part", KUI_CAT_WORDS, KUI_CAT_PART, "ring up down reveal no-ring", "",
@@ -199,8 +201,8 @@ const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
 #define STYLED (B(CLASSES))
 #define BOXL   (B(PAD) | B(GAP) | B(ALIGN_X) | B(ALIGN_Y) | B(BACKGROUND) | B(BORDER) | \
                 B(RADIUS) | B(CLIP))
-#define TXTL   (B(COLOR) | B(FONT) | B(TEXT_ALIGN) | B(WRAP))
-#define CLOOK  (B(BACKGROUND) | B(BORDER) | B(COLOR) | B(RADIUS) | B(FONT))
+#define TXTL   (B(COLOR) | B(FONT) | B(TEXT_ALIGN) | B(WRAP) | B(FONT_SIZE))
+#define CLOOK  (B(BACKGROUND) | B(BORDER) | B(COLOR) | B(RADIUS) | B(FONT) | B(FONT_SIZE))
 #define CTRL   (ID | SIZE | STYLED | B(MSG) | B(TEMPLATE) | CLOOK | B(SHORTCUT))
 #define RANGE  (B(VALUE) | B(MIN) | B(MAX) | B(STEP))
 #define PART_ATTRS (B(SOURCE) | B(PART) | B(BIND) | B(FILL) | B(SHOW))
