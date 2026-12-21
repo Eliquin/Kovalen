@@ -451,6 +451,36 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
  *   CONSOLE_MODE_GET_TERMINAL   the mode of the terminal window `handle`
  *                               (RIGHT_READ; the Terminal app asks)
  * -EINVAL: unknown flags, or reserved bytes not 0 (`depth` is ignored).
+ *
+ * JOB CONTROL (G8d: what a shell in user space - kosh - needs; a2 is
+ * not an address for these, handle must be 0):
+ *   CONSOLE_FOREGROUND_SET      a2 = pid: give the keyboard (reading, the
+ *                               mode) of the caller's console to `pid`.
+ *                               The caller must be in the foreground now
+ *                               (it or an ancestor), and `pid` the caller
+ *                               itself or a program it started (directly
+ *                               or not) on the same console: a program can
+ *                               only pass the keyboard down its own tree,
+ *                               never take it from another. When `pid`
+ *                               ends, the keyboard goes back to the caller
+ *                               by itself, before the caller can see the
+ *                               end (SYS_WAIT, SYS_HANDLE_WAIT). -EPERM
+ *                               (not in the foreground - checked first, so
+ *                               a background program learns nothing; not
+ *                               its program; another console), -ESRCH (pid
+ *                               0, or no such program, or it has ended)
+ *   CONSOLE_INTERRUPTS          Ctrl+C presses on the caller's console so
+ *                               far (a counter: compare two readings);
+ *                               -EPIPE once its terminal window is gone
+ *   CONSOLE_FOREGROUND_SIGNAL   a2 = SIGINT, SIGTERM or SIGHUP: to the
+ *                               program the caller handed the keyboard to
+ *                               and everything it started (the job Ctrl+C
+ *                               reaches); SIGKILL ends that program. Only
+ *                               the program that handed it over (-EPERM),
+ *                               -ESRCH if it has ended, -EINVAL for any
+ *                               other signal
+ * An agent may make none of the three (docs/AGENTS.md: the console is the
+ * person's; a shell run by an agent reads a pipe, not the keyboard).
  */
 #define CONSOLE_LINE_MODE           (1u << 0)
 #define CONSOLE_ECHO                (1u << 1)
@@ -462,6 +492,9 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
 #define CONSOLE_MODE_SET            1u
 #define CONSOLE_MODE_SET_FLUSH      2u
 #define CONSOLE_MODE_GET_TERMINAL   3u
+#define CONSOLE_FOREGROUND_SET      4u
+#define CONSOLE_INTERRUPTS          5u
+#define CONSOLE_FOREGROUND_SIGNAL   6u
 #define CONSOLE_MODE_DEPTH          8u
 #define CONSOLE_LINE_MAX            1024u   /* longest line in line mode */
 struct console_mode {

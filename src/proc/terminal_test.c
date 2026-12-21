@@ -45,6 +45,18 @@ KTEST(a_terminal_reads_raw_and_no_echo_and_puts_the_mode_back)
     KCHECK_EQ(RUN("termtest", "rawmode"), 0);
 }
 
+/* kosh, the shell as a program (G8d): its own checks, then driven in a
+ * terminal window (termtest kosh, above). */
+KTEST(kosh_passes_its_selftest)
+{
+    KCHECK_EQ(RUN("kosh", "--selftest"), 0);
+}
+
+KTEST(kosh_runs_in_a_terminal_window)
+{
+    KCHECK_EQ(RUN("termtest", "kosh"), 0);
+}
+
 KTEST(the_terminal_text_grid_passes_its_selftest)
 {
     KCHECK_EQ(RUN("terminal", "--selftest"), 0);

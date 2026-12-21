@@ -512,6 +512,11 @@ KTEST(agent_console_input_and_mode_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_SET), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_MODE_SET_FLUSH), -EACCES);
     KCHECK(has_detail(id, "mode (Ctrl+C"));
+    /* Job control (G8d): the keyboard's owner and Ctrl+C are the person's. */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SIGNAL), -EACCES);
+    KCHECK(has_detail(id, "which program has the keyboard"));
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_READ, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_WRITE, 0), -EACCES);
     KCHECK(has_detail(id, "terminal window"));

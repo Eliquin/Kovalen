@@ -57,8 +57,12 @@ static int64_t next_pid = 1;
 /* Program threads in all processes (THREADS_MAX_TOTAL), under process_lock. */
 static uint32_t         total_threads;
 
-/* The program that owns the keyboard (see process_set_foreground). */
+/* The program that owns the keyboard (see process_set_foreground), and
+ * the program that handed it over with CONSOLE_FOREGROUND_SET (0: the
+ * kernel did; see process_hand_foreground). Under process_lock. */
 static int64_t foreground_pid;
+static int64_t foreground_handed_by;
+static void foreground_process_ended(struct process *p);
 static struct wait_queue foreground_waiters =
     WAIT_QUEUE_INIT(foreground_waiters, "console foreground");
 
@@ -1023,6 +1027,10 @@ void process_exit(int exit_code)
     /* A console mode it set (raw, no echo) goes back to the one before,
      * however it ended - before its parent (the shell) hears it ended. */
     console_mode_process_ended(p);
+    /* A keyboard handed to it goes back to the shell that handed it over
+     * (CONSOLE_FOREGROUND_SET) - also before the shell hears of the end,
+     * so the shell can read its next line at once. */
+    foreground_process_ended(p);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */
@@ -1898,8 +1906,14 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
 
 void process_set_foreground(int64_t pid)
 {
+    process_hand_foreground(pid, 0);
+}
+
+void process_hand_foreground(int64_t pid, int64_t by)
+{
     uint64_t flags = spin_lock_irqsave(&process_lock);
     foreground_pid = pid;
+    foreground_handed_by = pid == by ? 0 : by;
     wait_queue_wake_all(&foreground_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
     /* A hand-over by the person lifts the input's barrier (G8b H1;
@@ -1914,6 +1928,37 @@ static bool in_foreground_locked(const struct process *p)
         if (p->pid == foreground_pid)
             return true;
     return false;
+}
+
+int64_t process_foreground(int64_t *handed_by)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int64_t pid = foreground_pid;
+    if (handed_by != NULL)
+        *handed_by = foreground_handed_by;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return pid;
+}
+
+/* `p` is ending: a foreground handed to it goes back to whoever handed it
+ * over (on its terminal, or on the screen's console). */
+static void foreground_process_ended(struct process *p)
+{
+    if (p->terminal != NULL) {
+        terminal_process_ended(p->terminal, p->pid);
+        return;
+    }
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool back = foreground_pid == p->pid && foreground_handed_by != 0;
+    int64_t to = foreground_handed_by;
+    if (back) {
+        foreground_pid = to;
+        foreground_handed_by = 0;
+        wait_queue_wake_all(&foreground_waiters);
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    if (back)
+        input_foreground_handed_over(to);
 }
 
 bool process_descends_from(struct process *p, int64_t pid)

@@ -659,6 +659,12 @@ uint32_t process_thread_count(struct process *p);
  * (the shell is reading itself).
  */
 void process_set_foreground(int64_t pid);
+/* The same, handed over by program `by` (SYS_CONSOLE_MODE's
+ * CONSOLE_FOREGROUND_SET, checked there): when `pid` ends, the foreground
+ * goes back to `by`. `by` == `pid`: taken back. */
+void process_hand_foreground(int64_t pid, int64_t by);
+/* The screen console's foreground pid now, and who handed it over. */
+int64_t process_foreground(int64_t *handed_by);
 /* Wait until `p` may read the console: 0, or -EINTR if it is killed. */
 int  process_wait_for_foreground(struct process *p);
 /* Is `p` (or an ancestor) in the foreground right now? */

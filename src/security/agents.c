@@ -555,6 +555,11 @@ static const char *console_refusal(uint64_t number, uint64_t op)
     case SYS_CONSOLE_MODE:
         if (op == CONSOLE_MODE_GET || op == CONSOLE_MODE_GET_TERMINAL)
             return NULL;
+        /* Job control (G8d): which program has the keyboard, and Ctrl+C
+         * to it, are the person's, as the keyboard itself is. */
+        if (op == CONSOLE_FOREGROUND_SET || op == CONSOLE_INTERRUPTS ||
+            op == CONSOLE_FOREGROUND_SIGNAL)
+            return "refused: which program has the keyboard is the person's";
         return "refused: the console's mode (Ctrl+C, echo) is the person's";
     case SYS_TERMINAL_READ: case SYS_TERMINAL_WRITE:
         return "refused: a terminal window is the person's";
