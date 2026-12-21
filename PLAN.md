@@ -3003,7 +3003,7 @@ confirming.
 | K440 | Up to 3 lines or 2 KiB added by hand at the very end of a log are attested by the next write as an interrupted write (verify names each such place). Tighten: attest only after an unclean shutdown | G8c | open |
 | K441 | Software AES-XTS is 2.9-4.8x slower (constant-time) under QEMU, so the crypt/vault tests run slower. Next: a smaller S-box circuit (Boyar-Peralta or Canright), or run those tests also with TEST_CPU=max | G8c | open |
 | K442 | The crc32 tables are built lazily: two first users can race (they write the same values). Build them at compile time or at boot | G8c | open |
-| K443 | kprintf_capture's state is unsynchronised | G8c | open |
+| K443 | ~~kprintf_capture's state is unsynchronised~~ **Done:** one owner (the capturing thread's id, claimed by compare-and-swap; only the owner touches the buffer); a second start or a stranger's stop is refused (false), a thread that ends frees its capture; KTESTs `kprintf_capture_*` in `src/lib/kprintf_test.c` | G8c | done |
 | K444 | Log records take their source from the message's "Name: " start; an explicit subsystem argument would be exact. The history holds 384 entries | G8c | open |
 | K445 | QEMU benchmarks are sensitive to code layout (kvformat crossing a page boundary moved ksnprintf by ~20%) | G8c | open |
 | K446 | Legion: AES-NI XTS speed; `security verify` on the real store after the first G8c boot; the console fence's cost | G8c | open (Legion) |
