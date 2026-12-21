@@ -748,7 +748,8 @@ carries this into apps:
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the
   frame of a portal's windows (TK5a: an accent strip along the top and a
-  "System" badge before the title; the owner chooses the final look),
+  "System" badge before the title; the owner chose this look, option A,
+  on 21 December 2026),
   never inside, so nothing a program draws can copy it.
 
 ## 10. Other toolkits: the rule

@@ -1022,7 +1022,9 @@ static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum
 /* The system mark (portal.c): an accent line along the top of the frame
  * and a "System" badge where the title starts (at x, if it fits before
  * `limit`). Only the desktop draws a window's header, so a program can't
- * put this on its own window. Returns where the title goes now. */
+ * put this on its own window. The look is the owner's choice (option A,
+ * 21 December 2026; docs/TOOLKIT.md section 9). Returns where the title
+ * goes now. */
 static int32_t draw_system_mark(struct gfx_surface *s, struct gfx_rect f, int32_t radius,
                                 int32_t title_h, bool active, struct gfx_rect saved,
                                 int32_t x, int32_t limit)
