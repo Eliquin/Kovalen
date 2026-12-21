@@ -13,6 +13,7 @@
  *   STATS_MEMORY_CHECK struct stats_memory_check *out 0                 0
  *   STATS_MEMTEST      struct stats_memtest *io       0                 0
  *   STATS_REPORT       uint64_t which (STATS_REPORT_*) char *out (STATS_REPORT_MAX)  bytes
+ *   STATS_ACPI_REPORT  const struct stats_acpi_request *  char *out     bytes
  *
  * WHY A SEPARATE CALL
  * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
@@ -78,6 +79,18 @@
  *                       person while chasing a problem, and their layout
  *                       follows the kernel's counters, so no program
  *                       should parse them. -ERANGE: it was cut.
+ *   STATS_ACPI_REPORT   root's `acpi` (drivers/acpi/acpi_report.h): what
+ *                       the firmware's AML interpreter knows, as text for
+ *                       a person - the summary, the namespace tree below a
+ *                       path, the devices, one read-only method evaluated
+ *                       (a fixed list: _STA _BST _BIF _BIX _PSR _LID _BCL
+ *                       _BQC _TMP _HID _UID _ADR _CRS _STR _CRT), the
+ *                       recent notifications, the backlight's ways. Into
+ *                       `out` (request.size bytes, at most
+ *                       STATS_ACPI_REPORT_MAX); returns the whole length:
+ *                       -ERANGE when it did not fit (what fit is there,
+ *                       '\0'-ended). Text, for the same reason as
+ *                       STATS_REPORT. -ENOMEM: longer than the maximum.
  *
  * Errors: -EINVAL an unknown op or a non-zero unused argument, -EFAULT a
  * bad pointer, -ESRCH (STATS_PROCESS) no program with that pid.
@@ -96,6 +109,7 @@
 #define STATS_MEMORY_CHECK  6u
 #define STATS_MEMTEST       7u
 #define STATS_REPORT        8u
+#define STATS_ACPI_REPORT   9u
 
 /*
  * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:
@@ -321,5 +335,23 @@ _Static_assert(sizeof(struct stats_memtest) == 80 + 32 * STATS_MEMTEST_BAD_MAX,
 #define STATS_REPORT_TLB    0u
 #define STATS_REPORT_LOCKS  1u
 #define STATS_REPORT_MAX    16384u
+
+/* STATS_ACPI_REPORT */
+#define STATS_ACPI_SUMMARY    0u
+#define STATS_ACPI_TREE       1u        /* path: "" the whole namespace   */
+#define STATS_ACPI_DEVICES    2u
+#define STATS_ACPI_EVAL       3u        /* path: the method               */
+#define STATS_ACPI_EVENTS     4u
+#define STATS_ACPI_BACKLIGHT  5u
+#define STATS_ACPI_REPORT_MAX (8u << 20)
+#define STATS_ACPI_PATH_MAX   208u
+
+struct stats_acpi_request {
+    uint32_t part;                      /* STATS_ACPI_*                    */
+    uint32_t reserved;                  /* 0                               */
+    uint64_t size;                      /* bytes at `out`                  */
+    char     path[STATS_ACPI_PATH_MAX]; /* TREE and EVAL; "" otherwise     */
+};
+_Static_assert(sizeof(struct stats_acpi_request) == 224, "struct stats_acpi_request is ABI");
 
 #endif

@@ -40,6 +40,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "mm/memtest.h"
+#include "drivers/acpi/acpi_report.h"
 #include "boot/boot_info.h"
 #include "arch/x86_64/tlb_stats.h"
 #include "sync/sync_stats.h"
@@ -389,6 +390,40 @@ static int64_t stats_report(uint64_t which, uint64_t user_out)
     return err;
 }
 
+/* STATS_ACPI_REPORT: root's `acpi`. */
+static int64_t stats_acpi_report(uint64_t user_request, uint64_t user_out)
+{
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    struct stats_acpi_request req;
+    if (copy_from_user(&req, (const void *)user_request, sizeof req) < 0)
+        return -EFAULT;
+    if (req.reserved != 0 || req.part > STATS_ACPI_BACKLIGHT || req.size == 0 ||
+        req.size > STATS_ACPI_REPORT_MAX ||
+        memchr(req.path, '\0', sizeof req.path) == NULL)
+        return -EINVAL;
+    bool takes_path = req.part == STATS_ACPI_TREE || req.part == STATS_ACPI_EVAL;
+    if (!takes_path && req.path[0] != '\0')
+        return -EINVAL;
+    if (!user_range_ok(user_out, req.size))
+        return -EFAULT;
+    char *text;
+    size_t length;
+    err = acpi_report((enum acpi_report_part)req.part, takes_path ? req.path : NULL, &text,
+                      &length);
+    if (err < 0)
+        return err;
+    size_t fits = length < req.size ? length : (size_t)req.size - 1;
+    char saved = text[fits];
+    text[fits] = '\0';
+    err = copy_to_user((void *)user_out, text, fits + 1) < 0 ? -EFAULT
+        : fits < length ? -ERANGE : (int64_t)length;
+    text[fits] = saved;
+    kfree(text);
+    return err;
+}
+
 int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
     if (a4 != 0 || a5 != 0)
@@ -419,6 +454,8 @@ int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         return b != 0 ? -EINVAL : stats_memtest(a);
     case STATS_REPORT:
         return stats_report(a, b);
+    case STATS_ACPI_REPORT:
+        return stats_acpi_report(a, b);
     default:
         return -EINVAL;
     }

@@ -619,6 +619,8 @@ static inline int stats_memtest(struct stats_memtest *io)
 { return (int)syscall3(SYS_STATS, STATS_MEMTEST, io, 0); }
 static inline long stats_report(uint32_t which, char *out)
 { return syscall3(SYS_STATS, STATS_REPORT, which, out); }
+static inline long stats_acpi_report(const struct stats_acpi_request *request, char *out)
+{ return syscall3(SYS_STATS, STATS_ACPI_REPORT, request, out); }
 
 /* Hardware inventory and sensors (abi/hwinfo.h), read-only: answer `op`
  * into out[size] (index: the NVMe disk, else 0). Bytes written, or a
