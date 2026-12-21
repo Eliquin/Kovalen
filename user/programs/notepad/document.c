@@ -85,6 +85,8 @@ static void drop_redo(struct document *doc, size_t from)
     }
     if (doc->save_point > from)
         doc->save_point_lost = true;
+    if (doc->written_point > from)
+        doc->written_lost = true;
     doc->record_count = from;
     if (doc->undo_position > from)
         doc->undo_position = from;
@@ -106,6 +108,10 @@ static void drop_oldest(struct document *doc, size_t n)
         doc->save_point_lost = true;
     else
         doc->save_point -= n;
+    if (doc->written_point < n)
+        doc->written_lost = true;
+    else
+        doc->written_point -= n;
 }
 
 void doc_clear_undo(struct document *doc)
@@ -119,6 +125,8 @@ void doc_clear_undo(struct document *doc)
     doc->undo_bytes = 0;
     doc->save_point = 0;
     doc->save_point_lost = was_modified;
+    doc->written_point = 0;
+    doc->written_lost = true;           /* that text can't be reached now */
 }
 
 void doc_seal(struct document *doc)
@@ -133,6 +141,30 @@ void doc_mark_saved(struct document *doc)
     doc->save_point = doc->undo_position;
     doc->save_point_lost = false;
     doc->format_changed = false;
+}
+
+/* The text as it is now is being written for a save that completes
+ * later (doc_mark_saved_written). */
+void doc_mark_written(struct document *doc)
+{
+    doc_seal(doc);
+    doc->written_point = doc->undo_position;
+    doc->written_lost = false;
+    doc->written_eol = doc->eol;
+    doc->written_bom = doc->bom;
+}
+
+/* That save completed: the file holds the text as it was when written,
+ * so the document is unmodified only if it is still there. */
+void doc_mark_saved_written(struct document *doc)
+{
+    if (doc->written_lost) {
+        doc->save_point_lost = true;
+        return;
+    }
+    doc->save_point = doc->written_point;
+    doc->save_point_lost = false;
+    doc->format_changed = doc->eol != doc->written_eol || doc->bom != doc->written_bom;
 }
 
 bool doc_modified(const struct document *doc)

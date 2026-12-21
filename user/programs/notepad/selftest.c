@@ -325,6 +325,62 @@ static bool test_editing(void)
 
 /* ---------------------------------------------------------------- undo -- */
 
+/* Save as through the system chooser (TK5d): the text is written, then
+ * Notepad waits for the portal to put the file in place. The state that
+ * counts as saved is the one written, not the one when the answer came:
+ * edits typed meanwhile stay "modified", and a written state the undo
+ * history can't reach any more never comes back as clean. */
+static bool test_chooser_save(void)
+{
+    struct document doc;
+    doc_init(&doc);
+    CHECK(doc_type(&doc, "abc", 3) == 0);
+    doc_mark_written(&doc);
+    doc_mark_saved_written(&doc);
+    CHECK(!doc_modified(&doc));
+
+    /* Typed while the portal commits: still modified; undo is clean. */
+    CHECK(doc_type(&doc, "d", 1) == 0);
+    doc_mark_written(&doc);
+    CHECK(doc_type(&doc, "e", 1) == 0);
+    doc_mark_saved_written(&doc);
+    CHECK(doc_modified(&doc));
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, "abcd") && !doc_modified(&doc));
+
+    /* The written state dropped (undo, then a new edit): never clean. */
+    CHECK(doc_type(&doc, "f", 1) == 0);
+    doc_mark_written(&doc);
+    CHECK(doc_undo(&doc) == 0 && doc_type(&doc, "g", 1) == 0);
+    doc_mark_saved_written(&doc);
+    CHECK(doc_modified(&doc));
+    CHECK(doc_undo(&doc) == 0 && doc_modified(&doc));
+    CHECK(doc_redo(&doc) == 0 && doc_modified(&doc));
+
+    /* The history cleared while saving: modified (we can't tell). */
+    doc_mark_written(&doc);
+    doc_mark_saved_written(&doc);
+    CHECK(!doc_modified(&doc));
+    doc_mark_written(&doc);
+    doc_clear_undo(&doc);
+    doc_mark_saved_written(&doc);
+    CHECK(doc_modified(&doc));
+
+    /* The format changed while saving: modified; written back: clean. */
+    doc_mark_written(&doc);
+    doc_mark_saved_written(&doc);
+    CHECK(!doc_modified(&doc));
+    bool bom = doc.bom;
+    doc_mark_written(&doc);
+    doc_set_bom(&doc, !bom);
+    doc_mark_saved_written(&doc);
+    CHECK(doc_modified(&doc));
+    doc_mark_written(&doc);
+    doc_mark_saved_written(&doc);
+    CHECK(!doc_modified(&doc));
+    doc_free(&doc);
+    return true;
+}
+
 static bool test_undo(void)
 {
     struct document doc;
@@ -1851,6 +1907,7 @@ int notepad_selftest(void)
         { "buffer and line index",  test_buffer_random },
         { "editing",                test_editing },
         { "undo and redo",          test_undo },
+        { "chooser save",           test_chooser_save },
         { "cut, copy and paste",    test_clipboard },
         { "files and line endings", test_files },
         { "safe save",              test_safe_save },

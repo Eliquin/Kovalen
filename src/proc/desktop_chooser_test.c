@@ -16,6 +16,7 @@
  *                       behind), Cancel (Esc), and a Save whose portal
  *                       is killed while the program writes (the program
  *                       hears -EPIPE at once).
+ *   notepad             Save as and Open in a real app (TK5d), with keys.
  *
  * The chooser's own rules are `portalk --selftest` (portalk_test.c).
  */
@@ -213,4 +214,119 @@ KTEST(desktop_file_chooser_opens_saves_and_cancels)
     KCHECK(portals_gone(5000));
     stop_desktop(desktop);
     forget_steps();
+}
+
+/* ------------------------------------------- Notepad on the chooser -- */
+
+#define NP_DIR "/tmp/notepad-chooser"
+
+static bool put_file(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return false;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text);
+}
+
+/* `path` holds exactly `text` (waits up to `ms` for it). */
+static bool file_holds(const char *path, const char *text, uint64_t ms)
+{
+    for (uint64_t waited = 0;; waited += 100) {
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_READ, &f) == 0) {
+            char buffer[64];
+            long n = vfs_read(f, buffer, sizeof buffer - 1);
+            vfs_close(f);
+            if (n >= 0) {
+                buffer[n] = '\0';
+                if (waited >= ms)
+                    kprintf("chooser test: %s holds \"%s\"\n", path, buffer);
+                if (strcmp(buffer, text) == 0)
+                    return true;
+            }
+        }
+        if (waited >= ms) {
+            kprintf("chooser test: %s isn't \"%s\"\n", path, text);
+            return false;
+        }
+        thread_sleep_ms(100);
+    }
+}
+
+static void np_clean(void)
+{
+    vfs_unlink(NP_DIR "/a.txt");
+    vfs_unlink(NP_DIR "/b.txt");
+    vfs_rmdir(NP_DIR);
+}
+
+/* A portal came up and drew (the chooser's window has the keys). */
+static bool chooser_up(void)
+{
+    for (uint64_t waited = 0; waited < 15000; waited += 100) {
+        if (portals_alive() > 0) {
+            thread_sleep_ms(2500);
+            return true;
+        }
+        thread_sleep_ms(100);
+    }
+    return false;
+}
+
+static void chord(uint16_t first, uint16_t second, uint16_t code)
+{
+    input_report_key(first, true);
+    if (second != 0)
+        input_report_key(second, true);
+    thread_sleep_ms(20);
+    key(code);
+    if (second != 0)
+        input_report_key(second, false);
+    input_report_key(first, false);
+    thread_sleep_ms(60);
+}
+
+/* TK5d: Notepad's Save as and Open go through the system chooser. A new
+ * file (b.txt, not there yet) is saved with Ctrl+Shift+S, the chooser
+ * starting in its folder with its name: Enter, and b.txt holds what was
+ * typed only once the portal committed it. Then Ctrl+O, Down, Enter opens
+ * a.txt (the first file) through the chooser's read-only handle; a typed
+ * "z" and Ctrl+S saving "zalpha" to a.txt shows Notepad took both the
+ * text and the path from the chooser, and that the Save as left the
+ * document clean (no "save changes?" question stopped the Open). */
+KTEST(notepad_saves_and_opens_through_the_file_chooser)
+{
+    if (screen_width() == 0)
+        return;
+    np_clean();
+    KCHECK_EQ(vfs_mkdir(NP_DIR), 0);
+    KCHECK(put_file(NP_DIR "/a.txt", "alpha"));
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *np = start("notepad", NP_DIR "/b.txt");
+    KCHECK(np != NULL);
+    thread_sleep_ms(2500);              /* Notepad's window comes up      */
+    key(KEY_H);
+    key(KEY_I);
+    chord(KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_S);
+    KCHECK(chooser_up());
+    key(KEY_ENTER);
+    KCHECK(file_holds(NP_DIR "/b.txt", "hi", 10000));
+    KCHECK(portals_gone(5000));
+    chord(KEY_LEFT_CTRL, 0, KEY_O);
+    KCHECK(chooser_up());
+    key(KEY_DOWN);
+    key(KEY_ENTER);
+    KCHECK(portals_gone(5000));
+    thread_sleep_ms(500);
+    key(KEY_Z);
+    chord(KEY_LEFT_CTRL, 0, KEY_S);
+    KCHECK(file_holds(NP_DIR "/a.txt", "zalpha", 10000));
+    KCHECK(file_holds(NP_DIR "/b.txt", "hi", 0));
+    process_kill(np);
+    finish(np, 5000);
+    stop_desktop(desktop);
+    np_clean();
 }

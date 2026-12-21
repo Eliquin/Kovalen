@@ -260,26 +260,41 @@ int doc_load(struct document *doc, const char *path, char *detail, size_t detail
     int err = file_stat(path, &info);
     if (err == 0 && info.type == FILE_TYPE_DIR)
         err = -EISDIR;
-    /* A CRLF file is up to twice as big as its text: allow the bytes,
-     * check the text's size after converting. */
-    size_t limit = 2 * doc_max_bytes + 3;
-    if (err == 0 && info.size > limit)
-        err = -EFBIG;
     int handle = -1;
     if (err == 0) {
         handle = file_open(path, FILE_READ);
         if (handle < 0)
             err = handle;
     }
+    if (err < 0) {
+        snprintf(detail, detail_size, "Notepad can't open %s. %s", path_base_name(path),
+                 np_error_text(err));
+        return err;
+    }
+    err = doc_load_handle(doc, handle, path, detail, detail_size);
+    handle_close(handle);
+    return err;
+}
+
+/* `handle`: `path` opened for reading (by Notepad, or by the system file
+ * chooser, which hands over the file the person chose). Not closed here. */
+int doc_load_handle(struct document *doc, int handle, const char *path, char *detail,
+                    size_t detail_size)
+{
+    detail[0] = '\0';
+    struct file_info opened;
+    int err = file_fstat(handle, &opened);
+    if (err == 0 && opened.type == FILE_TYPE_DIR)
+        err = -EISDIR;
+    /* A CRLF file is up to twice as big as its text: allow the bytes,
+     * check the text's size after converting. */
+    size_t limit = 2 * doc_max_bytes + 3;
+    if (err == 0 && opened.size > limit)
+        err = -EFBIG;
     char *data = NULL;
     size_t length = 0, capacity = 0;
-    struct file_info opened = info;
-    if (err == 0) {
-        err = read_all(handle, info.size, limit, &data, &length, &capacity);
-        if (file_fstat(handle, &opened) < 0)
-            opened = info;
-        handle_close(handle);
-    }
+    if (err == 0)
+        err = read_all(handle, opened.size, limit, &data, &length, &capacity);
     if (err < 0) {
         snprintf(detail, detail_size, "Notepad can't open %s. %s", path_base_name(path),
                  np_error_text(err));

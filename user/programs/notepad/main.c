@@ -600,9 +600,80 @@ static int save_to(const char *path, char *detail, size_t size)
 
 static void perform(enum action action);
 static bool open_file(const char *path, char *detail, size_t size);
+static void chosen(const struct wm_choose_info *c);
+static void saved(const struct wm_choose_info *c);
+
+/*
+ * THE SYSTEM FILE CHOOSER (TK5d; wm.h wm_choose). Open and Save as ask
+ * the desktop, whose chooser hands back the file the person chose: for
+ * Open, opened for reading; for Save, an empty file to write, which is
+ * put in the chosen place (synced, the old file whole until then) once
+ * we say so. One request at a time. Without a desktop (the whole screen
+ * is Notepad's) the typed-path dialogs below are used instead.
+ */
+#define CHOOSER_TYPES "txt"
+
+static uint32_t choose_request;         /* the one open, or 0           */
+static uint32_t choose_next = 1;
+static unsigned choose_mode;
+static int      saving_error;           /* writing the chosen file failed */
+static char     saving_path[FILE_PATH_MAX];
+
+/* Where the chooser starts: current_folder() as an absolute path
+ * without the '/' at its end, or "" (the chooser's first place). */
+static void chooser_folder(char *out, size_t size)
+{
+    current_folder(out, size);
+    size_t n = strlen(out);
+    if (out[0] != '/') {
+        out[0] = '\0';
+        return;
+    }
+    if (n > 1 && out[n - 1] == '/')
+        out[n - 1] = '\0';
+}
+
+/* Ask the chooser. True if it is asked (or one is open already: this
+ * one waits for it); false if there is none, so the caller asks itself. */
+static bool ask_chooser(unsigned mode, const char *start, const char *name)
+{
+    if (choose_request != 0)
+        return true;
+    if (window == NULL)
+        return false;
+    uint32_t request = choose_next++;
+    if (choose_next == 0)
+        choose_next = 1;
+    int err = wm_choose(window, request, mode, start, name, CHOOSER_TYPES);
+    if (err == -ENOSYS)
+        return false;
+    if (err < 0) {
+        char text[200];
+        snprintf(text, sizeof text, "The file chooser can't be shown: %s", np_error_text(err));
+        pending = ACTION_NONE;
+        notice(ICON_ERROR, mode == WM_CHOOSE_SAVE ? "Save as" : "Open", text);
+        return true;
+    }
+    choose_request = request;
+    choose_mode = mode;
+    return true;
+}
 
 static void open_save_as(const char *value)
 {
+    /* Asked afresh (not back from a typed path that failed): the
+     * chooser, starting at the file (or in the last folder used, with
+     * "untitled.txt"). */
+    if (value == NULL) {
+        /* The document's folder and name; a new file that doesn't exist
+         * yet keeps both too (the portal can't stat it). */
+        char folder[FILE_PATH_MAX];
+        chooser_folder(folder, sizeof folder);
+        if (ask_chooser(WM_CHOOSE_SAVE, folder[0] != '\0' ? folder : NULL,
+                        app.doc.path[0] != '\0' ? path_base_name(app.doc.path)
+                                                : "untitled.txt"))
+            return;
+    }
     char suggestion[FILE_PATH_MAX];
     if (value != NULL) {
         strlcpy(suggestion, value, sizeof suggestion);
@@ -727,6 +798,10 @@ static void perform(enum action action)
         reset_view();
         break;
     case ACTION_OPEN: {
+        char start[FILE_PATH_MAX];
+        chooser_folder(start, sizeof start);
+        if (ask_chooser(WM_CHOOSE_OPEN, start[0] != '\0' ? start : NULL, NULL))
+            break;
         char folder[FILE_PATH_MAX];
         current_folder(folder, sizeof folder);
         dialog_prompt(PURPOSE_OPEN, "Open", "Open the file (a path, e.g. /disk/notes.txt):",
@@ -2014,8 +2089,12 @@ static void on_event(const struct wm_event *e)
     case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
     case WM_EVENT_DRAG_LEAVE:
     case WM_EVENT_DROP:
-    case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
+    case WM_EVENT_CHOSEN:
+        chosen(&e->choose);
+        break;
     case WM_EVENT_SAVED:
+        saved(&e->choose);
+        break;
     case WM_EVENT_SETTINGS:      /* not on kui yet (K483) */
     case WM_EVENT_DRAG_DONE:     /* and starts no drags */
     case WM_EVENT_ATTENTION:     /* only for the secure screen */
@@ -2054,6 +2133,95 @@ static void rescue_unsaved(void)
     else
         printf("notepad: the window was closed from outside and the unsaved text could not "
                "be saved: %s\n", detail);
+}
+
+/* ------------------------------------------- the chooser's answers -- */
+
+/* The chooser answered (ask_chooser). */
+static void chosen(const struct wm_choose_info *c)
+{
+    if (choose_request == 0 || c->request != choose_request) {
+        if (c->handle >= 0)
+            handle_close(c->handle);    /* not ours to keep */
+        return;
+    }
+    const char *what = choose_mode == WM_CHOOSE_SAVE ? "Save as" : "Open";
+    if (c->status != 0) {
+        choose_request = 0;
+        pending = ACTION_NONE;
+        if (c->status != -ECANCELED) {
+            char text[200];
+            snprintf(text, sizeof text, "The file chooser failed: %s", np_error_text(c->status));
+            notice(ICON_ERROR, what, text);
+        }
+        return;
+    }
+    char detail[400];
+    if (choose_mode == WM_CHOOSE_OPEN) {
+        choose_request = 0;
+        int tab = (int)app.doc.tab_width;
+        int err = doc_load_handle(&app.doc, c->handle, c->path, detail, sizeof detail);
+        handle_close(c->handle);
+        if (err < 0) {
+            notice(ICON_ERROR, what, detail);
+            return;
+        }
+        recovery_forget();
+        doc_set_tab_width(&app.doc, (size_t)tab);
+        reset_view();
+        remember_file(app.doc.path);
+        if (detail[0] != '\0')
+            notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, what, detail);
+        return;
+    }
+    /* Save: the whole text into the file we were given, closed (it can't
+     * be put in place while open), then "commit" - or "drop" if writing
+     * failed, so the old file stays as it was. */
+    strlcpy(saving_path, c->path, sizeof saving_path);
+    saving_error = doc_write_contents(&app.doc, c->handle);
+    handle_close(c->handle);
+    if (saving_error == 0)
+        doc_mark_written(&app.doc);
+    int err = wm_save_finish(c->request, saving_error == 0);
+    if (err < 0) {
+        choose_request = 0;
+        snprintf(detail, sizeof detail, "Notepad can't save %s. %s The file was not changed.",
+                 path_base_name(saving_path), np_error_text(err));
+        save_failed(err, detail);
+        return;
+    }
+    set_status("Saving...", false);
+}
+
+/* The chosen file was put in place (or not). */
+static void saved(const struct wm_choose_info *c)
+{
+    if (choose_request == 0 || c->request != choose_request)
+        return;
+    choose_request = 0;
+    int err = saving_error < 0 ? saving_error : c->status;
+    if (err < 0) {
+        char detail[400];
+        snprintf(detail, sizeof detail, "Notepad can't save %s. %s The file was not changed.",
+                 path_base_name(saving_path), np_error_text(err));
+        set_status("", false);
+        save_failed(err, detail);
+        return;
+    }
+    strlcpy(app.doc.path, saving_path, sizeof app.doc.path);
+    doc_mark_saved_written(&app.doc);
+    app.doc.file_read_only = false;
+    doc_disk_refresh(&app.doc);
+    if (!doc_modified(&app.doc))
+        recovery_forget();
+    remember_file(app.doc.path);
+    char message[FILE_PATH_MAX + 16];
+    snprintf(message, sizeof message, "Saved %s", app.doc.path);
+    set_status(message, false);
+    view_damage_all(&app.view);
+    enum action next = pending;
+    pending = ACTION_NONE;
+    perform(next);
 }
 
 /* -------------------------------------------------------------- start -- */

@@ -301,6 +301,14 @@ struct document {
     size_t   save_point;
     bool     save_point_lost;
     bool     format_changed;
+    /* The same for text written to a file that is not in place yet (the
+     * system chooser's Save: the desktop commits it a moment later, and
+     * the person may type meanwhile). doc_mark_written, then on success
+     * doc_mark_saved_written. */
+    size_t   written_point;
+    bool     written_lost;
+    enum line_ending written_eol;
+    bool     written_bom;
     /* Counts every change of the text (for the recovery file). */
     uint64_t generation;
 
@@ -462,6 +470,8 @@ bool   doc_can_redo(const struct document *doc);
 void   doc_seal(struct document *doc);
 /* The document now matches its file. */
 void   doc_mark_saved(struct document *doc);
+void   doc_mark_written(struct document *doc);
+void   doc_mark_saved_written(struct document *doc);
 /* Forget all undo steps. */
 void   doc_clear_undo(struct document *doc);
 
@@ -507,6 +517,8 @@ int    doc_replace_all(struct document *doc, const char *needle, size_t n,
  * ("contains bytes that are not text - opened read-only").
  */
 int  doc_load(struct document *doc, const char *path, char *detail, size_t detail_size);
+int  doc_load_handle(struct document *doc, int handle, const char *path, char *detail,
+                     size_t detail_size);
 
 /*
  * Save the document to `path` SAFELY:
