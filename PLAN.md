@@ -2585,7 +2585,27 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   train for real (QEMU's mouse earns only 1-1.5 bits/s; the 256-bit
   auto-fold is untested there), Settings shows RDSEED, the seed counted
   after a clean restart and not on another computer.
-- [ ] G8d `src/shell`, `src/test`
+- [ ] G8d `src/shell`, `src/test`, and **the shell out of the kernel**
+  (owner, 21 December 2026). Today every Terminal tab runs the kernel's
+  shell (`terminal_open`), so every typed command is read and run in
+  kernel mode (`src/shell`, about 12,700 lines). The shell becomes an
+  ordinary program; the Terminal and the console start it. The commands
+  move with it, onto the system calls and services that already exist
+  (or a narrow, documented new call where one is missing, with its
+  permission check). The disk tools it reaches (ext4 format, check and
+  grow, partitioning, disk images: `ext4_mkfs.c`, `ext4_fsck.c`,
+  `ext4_grow.c`, `diskman.c`, the image commands) move to `diskk` or
+  user tools. The rescue console keeps working when `initk` can't start
+  or a critical service fails: a small static rescue shell in the boot
+  image, started by the kernel, with root's password still checked (the
+  kernel's fallback when `accountk` is down). Nothing is removed until
+  the new path passes the same tests (the shell's KTESTs become host
+  tests and a `--selftest`; `syscalltest`, the end-to-end scripts and
+  the rescue console tests run against the new shell). Measured: kernel
+  size and boot time before and after. Not a speed-up: the gain is a
+  smaller kernel and no typed input in kernel mode. Small follow-ups
+  for `netk` (firewall file parsing, Wi-Fi scan and join) are listed
+  separately when G8d is planned.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
