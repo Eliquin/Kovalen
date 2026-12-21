@@ -21,17 +21,20 @@
  * Power to the kernel at each login. Only a profile goes in: no register
  * can be named.
  *
- * `power report` (the power kit's recorder, docs/POWER.md) is still the
- * kernel console's (G8d stage 3: it moves next).
+ * `power report [seconds] [file]`: the power kit's recorder (docs/POWER.md),
+ * in power_report.h.
  */
 #include "command.h"
 
 static struct command c = {
     .name = "power",
-    .usage = "power [saver|balanced|performance | battery-saver on|off]",
+    .usage = "power [saver|balanced|performance | battery-saver on|off | report [SECONDS] "
+             "[FILE]]",
     .about = "Prints the processor's power management, or sets the profile.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
+
+#include "power_report.h"
 
 static const char *const profile_names[HWINFO_PROFILE_COUNT] = {
     [HWINFO_PROFILE_SAVER] = "Power saver",
@@ -392,10 +395,36 @@ static int selftest(void)
                   "--preview");
     const char *bad[] = { "power", "turbo" };
     COMMAND_CHECK(failures, command_run_capture(bad, 2, out, sizeof out) == 2, "usage");
-    const char *report[] = { "power", "report" };
-    COMMAND_CHECK(failures, command_run_capture(report, 2, out, sizeof out) == 1 &&
-                            command_contains(out, "kernel's console"),
-                  "report is the console's");
+    /* power report: two seconds into a scratch folder, read back. */
+    const char *zero[] = { "power", "report", "0" };
+    COMMAND_CHECK(failures, command_run_capture(zero, 3, out, sizeof out) == 2,
+                  "report: 0 seconds is a usage error");
+    const char *long_run[] = { "power", "report", "601" };
+    COMMAND_CHECK(failures, command_run_capture(long_run, 3, out, sizeof out) == 2,
+                  "report: at most 600 seconds");
+    const char *peek[] = { "power", "--preview", "report", "5", "x.txt" };
+    COMMAND_CHECK(failures, command_run_capture(peek, 5, out, sizeof out) == 0 &&
+                            command_contains(out, "Would record 5 s"), "report --preview");
+    char dir[FILE_PATH_MAX], file[FILE_PATH_MAX + 16];
+    if (command_scratch("power", dir) == 0) {
+        snprintf(file, sizeof file, "%s/r.txt", dir);
+        const char *rec[] = { "power", "report", "2", file };
+        COMMAND_CHECK(failures, command_run_capture(rec, 4, out, sizeof out) == 0 &&
+                                command_contains(out, "Saved "), "report: 2 s recorded");
+        static char text[8192];
+        int h = file_open(file, FILE_READ);
+        long n = h >= 0 ? file_read(h, text, sizeof text - 1) : -1;
+        if (h >= 0)
+            handle_close(h);
+        text[n > 0 ? n : 0] = '\0';
+        COMMAND_CHECK(failures, n > 0 && command_contains(text, "t_s,battery_mw,") &&
+                                command_contains(text, "\n1.") &&
+                                command_contains(text, "# PCI functions"),
+                      "report: the file holds the rows and the sections");
+        command_scratch_remove(dir);
+    } else {
+        COMMAND_CHECK(failures, false, "a scratch folder for the report");
+    }
     printf("power selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
@@ -414,8 +443,9 @@ int main(int argc, char **argv)
         return command_end(&c);
     }
     if (strcmp(argv[1], "report") == 0) {
-        command_error(&c, -ENOSYS, "'power report' is not a program yet: type it in the "
-                                   "kernel's console");
+        if (c.json)
+            return command_usage(&c, "'power report' writes a file; it takes no --json");
+        power_report(argc - 1, argv + 1);
         return command_end(&c);
     }
     for (uint32_t p = 0; p < HWINFO_PROFILE_COUNT && argc == 2; p++) {

@@ -2675,9 +2675,8 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     Left in the kernel shell for now, each refused cleanly by its
     program ("type it in the kernel's console"): `mem map`/`mem check`,
     `cpus tlb`/`cpus locks` (stage 4's diagnostics calls), `battery
-    simulate` (a test fixture of the kernel, kept there on purpose) and
-    `power report` (the power kit's recorder, 635 lines; it moves next).
-    Still to move on today's calls: `power report`, `disks` (the list).
+    simulate` (a test fixture of the kernel, kept there on purpose); the
+    others moved in stage 4 (below).
   - Stage 4 (owner's order, 21 December 2026: the session and accounts
     first, then homes, diagnostics, disks last), session and accounts
     done on wip/shell-out:
@@ -2743,8 +2742,29 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
       (command_confirm; never from a pipe). KTESTs in
       session/vault_test.c (homes_calls_*) and the program's selftest.
       The kernel shell's `homes` stays until stage 5 (its tests too).
-    Still waiting for stage 4: `df` (the mount list), the disk tools,
-    log, crashes, profile, selftest, memtest, acpi.
+    - Diagnostics and disks (21 December 2026): `log` and `crashes`
+      (LOG_PREVIOUS_PATH), `profile` (STATS_PROFILE), `selftest`,
+      `bootcheck` (HWINFO_BOOT_CHECK: the boot files hashed again, root
+      only), `memtest` (STATS_MEMTEST: one pattern over a slice of free
+      memory per call, mm/memtest.c shared with the rescue console;
+      Ctrl+C stops between calls), `mem map`/`mem check`
+      (STATS_MEMORY_MAP/_CHECK), `cpus tlb`/`cpus locks` (STATS_REPORT),
+      `acpi` (STATS_ACPI_REPORT; the text from drivers/acpi/acpi_report.c,
+      shared with the rescue console), `power report` (only HWINFO
+      answers; HWINFO_ENERGY's index HWINFO_ENERGY_FRESH_BATTERY asks
+      for a battery reading, rate-limited by the driver), `df`, `mount`,
+      `umount`, `eject` (VOLUME_MOUNTS, _MOUNT_AT, _UNMOUNT), `disk`
+      (the partition editor on the Disks app's SYS_DISK jobs; typed-back
+      names at the keyboard only, `--preview`, `--json` for list, show
+      and jobs) and `fsck` (a mount path or device, run as `disk check`).
+      The disk manager's check now covers exFAT (repaired unmounted,
+      mounted again after) and ext4 (checked while mounted, not
+      repaired); DISK_REQ_EXT4 formats ext4. Every diagnostic call is
+      root's and refuses agents (-EACCES). Each program has its
+      self-test in `commands_test.c`; new KTESTs for boot check, memtest
+      and the disk manager's exFAT/ext4 paths.
+    Left in the rescue console for now: `image` and `recover` (K491).
+    The kernel shell's copies stay until stage 5 cuts it down.
     Not yet wired: the Terminal and console still start the kernel shell
     (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
@@ -3191,6 +3211,8 @@ confirming.
 | K488 | The kernel accepts LOGIN_ROOT_RUN from any /bin/portalk the session's desktop started (a file chooser too), not only the one it started for that root dialog; the desktop is trusted, but a hijacked chooser portal could ask. Fix: the desktop registers the dialog's pid with the kernel (a one-shot token) when it starts it (TK5c review, finding 6) | TK5c review | open |
 | K489 | The Lua binding offers what a layout file can hold, not more: no template by name, no style classes or templates defined by a script, no pictures (`image`), custom painters (`custom`) or the code editor (`editor`). A script that uses one is stopped with the reason. Needs a safe way to hand pictures (decoded by the system, with limits) and painters (a drawing list, not raw pixels) to a script, and templates by name once TK8 freezes their names | TK6 | open |
 | K490 | Every app written in Lua carries its own copy of the runner (about 1 MB: Lua, kui and the bridge, static like every musl program), so ten Lua apps hold ten copies. When kui becomes a shared system library (TK8), the runner shrinks to the binding, or the app hash rule learns to trust a system runner by its own hash | TK6 | open |
+| K491 | `image` (copy a dying disk sector by sector, ddrescue map) and `recover` (copy files off a machine that doesn't start) are still only in the kernel shell: about 2,500 lines of data-rescue code that needs a raw uncached sector-read call (root only) for `image` and a read-back past the page cache for `recover`. Both fit the rescue console's purpose; the owner decides whether they stay there or move to /bin in stage 5 | G8d stage 4 | open |
+| K492 | Kovalen can't make exFAT volumes (`disk format PART exfat` is refused with that reason; FAT32 and ext4 are offered). An exFAT formatter (boot region with its checksum, FAT, bitmap, upcase table) would let big USB drives hold files over 4 GiB | G8d stage 4 | open |
 | K479 | Only `fetch` and apps through the SDK use TLS; musl's own `getaddrinfo`/BSD-socket programs (a ported curl, say) would need kv_tls's BIO over a BSD socket - kv_tls_start takes a Kovalen socket handle today | TLS (G7c) | later |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 

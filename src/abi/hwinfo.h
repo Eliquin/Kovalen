@@ -63,7 +63,12 @@
  *                                                           the battery's energy counted
  *                                                           since boot, the package C-state
  *                                                           limit, device activity (see
- *                                                           "the power kit" below)
+ *                                                           "the power kit" below).
+ *                                                           index HWINFO_ENERGY_FRESH_BATTERY
+ *                                                           (1): also ask the battery driver
+ *                                                           to read the battery soon (at most
+ *                                                           once a second, its own limit) -
+ *                                                           a recorder's denser readings
  *   HWINFO_DEVICE_POWER struct hwinfo_device_power 0        each PCI function's D-state and
  *                                                           its PCIe link's ASPM state
  *   HWINFO_WAKEUPS      struct hwinfo_wakeups      0        IPIs by kind per CPU, wake-ups
@@ -1460,6 +1465,9 @@ _Static_assert(sizeof(struct hwinfo_battery_meter) == 72, "hwinfo_battery_meter 
 #define HWINFO_ACT_MAX              16u
 
 /* hwinfo_energy.flags */
+/* HWINFO_ENERGY's index: 0, or this (a fresh battery reading asked for). */
+#define HWINFO_ENERGY_FRESH_BATTERY 1u
+
 #define HWINFO_ENERGY_RAPL          (1u << 0)   /* the RAPL unit register was read  */
 #define HWINFO_ENERGY_COARSE        (1u << 1)   /* not root: energies in 1/16 J steps,
                                                    at most twice a second           */

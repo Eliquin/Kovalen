@@ -999,12 +999,13 @@ KTEST(diskman_checks_exfat_and_ext4_and_formats_ext4)
     KCHECK_EQ(block_sync(disk), 0);
 
     /* Checked unmounted: no problems, the mark seen. */
-    RUN_EQ((struct disk_request){ .op = DISK_OP_CHECK, .disk = "ktdmx" }, 0);
+    struct disk_request look = request(DISK_OP_CHECK, "ktdmx");
+    RUN_EQ(look, 0);
     KCHECK(strstr(last.message, "No problems found on ktdmx") != NULL);
     KCHECK(strstr(last.message, "not unmounted cleanly") != NULL);
     /* Mounted: checked in place; a repair is refused while mounted. */
     KCHECK_EQ(storage_mount(disk, "/tmp/ktdmx", NULL), 0);
-    RUN_EQ((struct disk_request){ .op = DISK_OP_CHECK, .disk = "ktdmx" }, 0);
+    RUN_EQ(look, 0);
     struct disk_request r = request(DISK_OP_CHECK, "ktdmx");
     r.flags = DISK_REQ_REPAIR;
     strlcpy(r.confirm, "ktdmx", sizeof r.confirm);

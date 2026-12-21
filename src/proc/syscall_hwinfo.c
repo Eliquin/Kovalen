@@ -393,7 +393,14 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     /* The power kit (drivers/power/power_meter.h): whole-system figures
      * for anyone (energies coarse unless root); per-thread and
      * per-program ones only of the caller's account unless root. */
-    case HWINFO_ENERGY:       power_meter_read(answer, root); break;
+    case HWINFO_ENERGY:
+        /* A recorder (`power report`) asks for the battery every few
+         * seconds instead of every 30: battery_poke is rate-limited to
+         * once a second by the driver, so asking costs nothing more. */
+        if (index == HWINFO_ENERGY_FRESH_BATTERY)
+            battery_poke();
+        power_meter_read(answer, root);
+        break;
     case HWINFO_DEVICE_POWER: power_devices_read(answer); break;
     case HWINFO_WAKEUPS:      power_wakeups_read(answer, cred_current().uid, root); break;
     case HWINFO_APP_ENERGY:   power_app_energy_read(answer, cred_current().uid, root); break;
@@ -423,7 +430,8 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
 {
     if (op >= HWINFO_OP_COUNT || a5 != 0)
         return -EINVAL;
-    if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES)
+    if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES &&
+        !(op == HWINFO_ENERGY && index == HWINFO_ENERGY_FRESH_BATTERY))
         return -EINVAL;
     if (op == HWINFO_NVME && index > 0xFFFFFFFFull)
         return -EINVAL;
