@@ -133,6 +133,21 @@ int command_read_new_password(struct command *c, char *out, size_t size)
     return 0;
 }
 
+/* Give `pid` the keyboard while it runs, wait for it, and take the
+ * keyboard back; its exit code (1 if the wait failed). */
+static int wait_in_front(int64_t pid, int64_t handle)
+{
+    /* The kernel gives the keyboard back to us by itself when it ends;
+     * asked again after, to be sure. */
+    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)pid, 0);
+    int code = 0;
+    if (wait_child(pid, &code) < 0)
+        code = 1;
+    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)getpid(), 0);
+    handle_close(handle);
+    return code;
+}
+
 int command_run_as(struct command *c, const char *account, const char *const *argv,
                    size_t argc)
 {
@@ -217,18 +232,31 @@ int command_run_as(struct command *c, const char *account, const char *const *ar
             command_error(c, err, "can't start %s as %s", argv[0], account);
         return 1;
     }
-    /* The keyboard to it while it runs. The kernel gives it back to us by
-     * itself when it ends; asked again after, to be sure. */
-    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)pid, 0);
-    int code = 0;
-    if (wait_child(pid, &code) < 0)
-        code = 1;
-    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)getpid(), 0);
-    handle_close(spawned.handle);
-    return code;
+    return wait_in_front(pid, spawned.handle);
 }
 
-int command_read_password(const char *prompt, char *out, size_t size)
+int command_run_foreground(const char *const *argv, size_t argc, int *exit_code)
+{
+    struct process_spawn request = {
+        .program = (uint64_t)(uintptr_t)argv[0],
+        .argv = (uint64_t)(uintptr_t)argv,
+        .argc = argc,
+        .cwd = 0,
+        .std = { PIPE_SPAWN_INHERIT, PIPE_SPAWN_INHERIT, PIPE_SPAWN_INHERIT },
+        .flags = 0,
+        .uid = PROCESS_SPAWN_SAME_ACCOUNT,
+        .gid = PROCESS_SPAWN_SAME_ACCOUNT,
+    };
+    struct process_spawned spawned;
+    int64_t pid = process_spawn(&request, &spawned);
+    if (pid < 0)
+        return (int)pid;
+    *exit_code = wait_in_front(pid, spawned.handle);
+    return 0;
+}
+
+/* One line typed at the keyboard, shown (echo) or not. */
+static int read_typed_line(const char *prompt, char *out, size_t size, bool echo)
 {
     if (size < 2)
         return -EINVAL;
@@ -239,7 +267,8 @@ int command_read_password(const char *prompt, char *out, size_t size)
     int err = console_mode(CONSOLE_MODE_GET, &before);
     if (err < 0)
         return err;
-    struct console_mode hidden = { .flags = CONSOLE_LINE_MODE | CONSOLE_SIGNALS, .min = 1 };
+    struct console_mode hidden = {
+        .flags = CONSOLE_LINE_MODE | CONSOLE_SIGNALS | (echo ? CONSOLE_ECHO : 0), .min = 1 };
     err = console_mode(CONSOLE_MODE_SET, &hidden);
     if (err < 0)
         return err;
@@ -269,12 +298,32 @@ int command_read_password(const char *prompt, char *out, size_t size)
     struct console_mode back = { .flags = before.flags, .min = before.min,
                                  .time = before.time };
     console_mode(CONSOLE_MODE_SET, &back);
-    console_write("\n", 1);            /* the Enter that wasn't shown */
+    if (!echo)
+        console_write("\n", 1);        /* the Enter that wasn't shown */
     if (err == 0 && too_long)
         err = -E2BIG;
     if (err < 0)
         command_wipe(out, size);
     return err;
+}
+
+int command_read_password(const char *prompt, char *out, size_t size)
+{
+    return read_typed_line(prompt, out, size, false);
+}
+
+bool command_confirm(struct command *c, const char *prompt, const char *word)
+{
+    char typed[64];
+    int err = read_typed_line(prompt, typed, sizeof typed, true);
+    bool same = err == 0 && strcmp(typed, word) == 0;
+    if (err == -ENOTTY)
+        command_error(c, err, "this is confirmed at the keyboard; it can't come from a pipe "
+                              "or a file. Nothing was changed");
+    else if (!same)
+        command_error(c, err < 0 && err != -E2BIG ? err : -ECANCELED,
+                      "cancelled; nothing was changed");
+    return same;
 }
 
 /* -------------------------------------------------------------- JSON -- */

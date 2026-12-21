@@ -16,6 +16,9 @@
 #include "session/session.h"
 #include "fs/storage.h"
 #include "fs/diskservice.h"
+#include "fs/vfs.h"
+#include "block/block.h"
+#include "lib/string.h"
 #include "abi/volume.h"
 #include "abi/file.h"
 #include "lib/errno.h"
@@ -32,6 +35,67 @@ int volume_rights(const struct cred *who)
 }
 
 #define LIST_MAX 32
+#define MOUNTS_MAX 64
+
+/* VOLUME_MOUNTS: the file systems, then the bind mounts (df). A
+ * snapshot taken under the storage lock (nothing is mounted or unmounted
+ * meanwhile, so a file system's device stays valid), copied out after. */
+static int64_t mounts_op(uint64_t user_out, uint64_t max)
+{
+    if (max > MOUNTS_MAX)
+        max = MOUNTS_MAX;
+    if (max > 0 && !user_range_ok(user_out, max * sizeof(struct volume_mount)))
+        return -EFAULT;
+    struct volume_mount *list = kzalloc((max > 0 ? max : 1) * sizeof *list);
+    if (list == NULL)
+        return -ENOMEM;
+    size_t total = 0;
+    struct filesystem *fs;
+    char path[FILE_PATH_MAX], target[FILE_PATH_MAX];
+    storage_lock();
+    for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++, total++) {
+        if (total >= max)
+            continue;
+        strlcpy(list[total].path, path, sizeof list[total].path);
+        if (fs != NULL && fs->device != NULL)
+            strlcpy(list[total].device, fs->device->name, sizeof list[total].device);
+    }
+    for (size_t i = 0; vfs_bind_at_index(i, path, target); i++, total++) {
+        if (total >= max)
+            continue;
+        strlcpy(list[total].path, path, sizeof list[total].path);
+        strlcpy(list[total].shows, target, sizeof list[total].shows);
+        list[total].flags = VOLUME_MOUNT_BIND;
+    }
+    storage_unlock();
+    size_t filled = total < max ? total : max;
+    int64_t err = filled > 0 && copy_to_user((void *)user_out, list, filled * sizeof *list) < 0
+                      ? -EFAULT : (int64_t)total;
+    kfree(list);
+    return err;
+}
+
+/* VOLUME_MOUNT_AT and VOLUME_UNMOUNT: root's, never an agent's. */
+static int64_t root_mount_op(uint64_t op, uint64_t a, uint64_t b, const struct cred *me)
+{
+    if (me->agent != 0)
+        return -EACCES;
+    if (!cred_is_root(me))
+        return -EPERM;
+    char first[FILE_PATH_MAX];
+    long got = copy_string_from_user(first, (const char *)a, sizeof first);
+    if (got < 0)
+        return got;
+    if (op == VOLUME_UNMOUNT)
+        return b != 0 ? -EINVAL : storage_unmount(first);
+    char path[FILE_PATH_MAX];
+    got = copy_string_from_user(path, (const char *)b, sizeof path);
+    if (got < 0)
+        return got;
+    if (path[0] != '/')
+        return -EINVAL;
+    return storage_mount_named_at(first, path, NULL);
+}
 
 int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
@@ -81,6 +145,11 @@ int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5
             return -EFAULT;
         return err;
     }
+    case VOLUME_MOUNTS:
+        return mounts_op(a, b);
+    case VOLUME_MOUNT_AT:
+    case VOLUME_UNMOUNT:
+        return root_mount_op(op, a, b, &me);
     default:
         return -EINVAL;
     }

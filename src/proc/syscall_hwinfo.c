@@ -35,6 +35,7 @@
 #include "lib/random.h"
 #include "security/random_seed.h"
 #include "arch/x86_64/cpu_info.h"
+#include "boot/verified_boot.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -60,6 +61,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_BOOT_STAGES: return sizeof(struct hwinfo_boot_stages);
     case HWINFO_LOG_ENTRIES: return sizeof(struct hwinfo_log_entries);
     case HWINFO_RANDOM:     return sizeof(struct hwinfo_random);
+    case HWINFO_BOOT_CHECK: return sizeof(struct hwinfo_boot_check);
     }
     return 0;
 }
@@ -284,6 +286,60 @@ static void energy_coarsen(struct hwinfo_cpu *c)
     spin_unlock_irqrestore(&energy_lock, flags);
 }
 
+/*
+ * HWINFO_BOOT_CHECK (abi/hwinfo.h): the boot files hashed again, root's
+ * `bootcheck`. Root only - it hashes every file the kernel kept, so anyone
+ * calling it in a loop would cost the machine - and never an agent's.
+ */
+_Static_assert(sizeof(((struct hwinfo_boot_check *)0)->policy_reason) ==
+               BOOT_POLICY_REASON_MAX, "the reason fits");
+
+static void boot_check_report(const char *path, enum boot_file_outcome outcome, bool critical,
+                              void *context)
+{
+    struct hwinfo_boot_check *c = context;
+    /* An optional file that isn't here is normal (the development list
+     * names the test programs too): not reported, as the boot does. */
+    if (outcome == BOOT_FILE_UNCHECKED && !critical)
+        return;
+    if (c->reported < HWINFO_BOOT_CHECK_FILES) {
+        struct hwinfo_boot_check_file *f = &c->files[c->reported];
+        strlcpy(f->path, path, sizeof f->path);
+        f->outcome = outcome == BOOT_FILE_CHANGED  ? HWINFO_BOOT_FILE_CHANGED
+                   : outcome == BOOT_FILE_UNLISTED ? HWINFO_BOOT_FILE_UNLISTED
+                                                   : HWINFO_BOOT_FILE_NOT_LOADED;
+        f->critical = critical ? 1 : 0;
+    }
+    c->reported++;
+}
+
+static int hwinfo_boot_check(struct hwinfo_boot_check *c, bool root)
+{
+    if (cred_current().agent != 0)
+        return -EACCES;
+    if (!root)
+        return -EPERM;
+    memset(c, 0, sizeof *c);
+    struct verified_boot_recheck r;
+    verified_boot_recheck(&r, boot_check_report, c);
+    switch (r.list) {
+    case BOOT_LIST_ABSENT:  c->list = HWINFO_BOOT_LIST_ABSENT; break;
+    case BOOT_LIST_EMPTY:   c->list = HWINFO_BOOT_LIST_EMPTY; break;
+    case BOOT_LIST_DAMAGED: c->list = HWINFO_BOOT_LIST_DAMAGED; break;
+    case BOOT_LIST_FOREIGN: c->list = HWINFO_BOOT_LIST_FOREIGN; break;
+    case BOOT_LIST_VALID:   c->list = HWINFO_BOOT_LIST_VALID; break;
+    }
+    c->checked = r.checked;
+    c->changed = r.changed;
+    c->unlisted = r.unlisted;
+    c->not_loaded = r.not_loaded;
+    c->critical_not_loaded = r.critical_not_loaded;
+    const struct boot_policy_result *p = &verified_boot_status()->policy;
+    c->fails_closed = p->fails_closed ? 1 : 0;
+    strlcpy(c->policy_reason, p->reason, sizeof c->policy_reason);
+    return 0;
+}
+
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 {
     size_t full = answer_size(op);
@@ -345,6 +401,7 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
      * problem sentences only for root. */
     case HWINFO_BOOT_STAGES:  boot_stage_report(answer, root); break;
     case HWINFO_LOG_ENTRIES:  rc = hwinfo_log_entries(answer, index, root); break;
+    case HWINFO_BOOT_CHECK:   rc = hwinfo_boot_check(answer, root); break;
     /* The random generator: counts for anyone, exact for the person at
      * the computer (see hwinfo_random). */
     case HWINFO_RANDOM: {

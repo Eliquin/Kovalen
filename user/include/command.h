@@ -210,6 +210,10 @@ int  command_read_password(const char *prompt, char *out, size_t size);
 /* A new password, typed twice (command_read_password). 0, or 1 with the
  * reason written (not the same twice, empty, too long, not typed). */
 int  command_read_new_password(struct command *c, char *out, size_t size);
+/* A dangerous change confirmed by typing `word` (a partition's name) at
+ * the keyboard, shown as typed. false: anything else, a pipe or a file
+ * (the reason written: "cancelled; nothing was changed"). */
+bool command_confirm(struct command *c, const char *prompt, const char *word);
 /* Zero `size` bytes in a way the compiler keeps (passwords). */
 void command_wipe(void *p, size_t size);
 
@@ -228,6 +232,10 @@ int  command_run_as(struct command *c, const char *account, const char *const *a
  * `size` - 1 bytes kept, ended with 0). Returns its exit code, or a
  * negative error when it could not be started. For self-tests: the
  * command checks what a person would see. */
+/* Run argv[0] with this program's input and output, the keyboard handed
+ * to it while it runs (a selftest runner, say). 0 with its exit code in
+ * *exit_code, or a negative error: it could not be started. */
+int  command_run_foreground(const char *const *argv, size_t argc, int *exit_code);
 int  command_run_capture(const char *const *argv, size_t argc, char *output, size_t size);
 
 /* A fresh folder for a self-test, /tmp/NAME-test-PID (made empty), and

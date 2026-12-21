@@ -89,6 +89,14 @@
  *                                                           the saved seed (see "the random
  *                                                           generator" below). Counts only,
  *                                                           never its state
+ *   HWINFO_BOOT_CHECK   struct hwinfo_boot_check   0        root only (-EPERM; an agent
+ *                                                           -EACCES): the boot files the
+ *                                                           kernel kept, hashed again now
+ *                                                           against the list it was given,
+ *                                                           and why the boot policy judged
+ *                                                           as it did (`bootcheck`). Takes
+ *                                                           a moment: every kept file is
+ *                                                           hashed
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -194,7 +202,8 @@
 #define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
 #define HWINFO_LOG_ENTRIES  19u     /* the kernel log as records (G8c)       */
 #define HWINFO_RANDOM       20u     /* the random generator (random training) */
-#define HWINFO_OP_COUNT     21u
+#define HWINFO_BOOT_CHECK   21u     /* the boot files hashed again (root; G8d) */
+#define HWINFO_OP_COUNT     22u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -1956,5 +1965,46 @@ struct hwinfo_random {
 };
 _Static_assert(sizeof(struct hwinfo_random) == 104 + 112 * HWINFO_RANDOM_SOURCES_MAX,
                "struct hwinfo_random is ABI");
+
+/* HWINFO_BOOT_CHECK (boot/verified_boot.h's recheck). Only the copies the
+ * kernel kept are hashed: the stick is not read again, so a file that
+ * changed now means memory that was overwritten. */
+#define HWINFO_BOOT_LIST_ABSENT   0u        /* no list of hashes was loaded  */
+#define HWINFO_BOOT_LIST_EMPTY    1u
+#define HWINFO_BOOT_LIST_DAMAGED  2u
+#define HWINFO_BOOT_LIST_FOREIGN  3u        /* not the list this kernel was
+                                             * built with                    */
+#define HWINFO_BOOT_LIST_VALID    4u
+
+#define HWINFO_BOOT_FILE_CHANGED   1u       /* listed, another hash          */
+#define HWINFO_BOOT_FILE_UNLISTED  2u       /* not in the list               */
+#define HWINFO_BOOT_FILE_NOT_LOADED 3u      /* listed, not loaded            */
+
+#define HWINFO_BOOT_CHECK_FILES 16u         /* files named; the rest counted */
+
+struct hwinfo_boot_check_file {
+    char     path[64];
+    uint32_t outcome;                       /* HWINFO_BOOT_FILE_*             */
+    uint32_t critical;                      /* 1: a critical file             */
+};
+_Static_assert(sizeof(struct hwinfo_boot_check_file) == 72,
+               "struct hwinfo_boot_check_file is ABI");
+
+struct hwinfo_boot_check {
+    struct hwinfo_header h;
+    uint32_t list;                          /* HWINFO_BOOT_LIST_*             */
+    uint32_t checked;                       /* files hashed again             */
+    uint32_t changed;                       /* ... whose hash is not the list's */
+    uint32_t unlisted;                      /* files the list doesn't name    */
+    uint32_t not_loaded;                    /* listed files not here          */
+    uint32_t critical_not_loaded;
+    uint32_t reported;                      /* files that are not a match: the
+                                             * first ..._FILES are in files[] */
+    uint32_t fails_closed;                  /* 1: the policy fails closed     */
+    char     policy_reason[160];            /* at boot: the first problem ""  */
+    struct hwinfo_boot_check_file files[HWINFO_BOOT_CHECK_FILES];
+};
+_Static_assert(sizeof(struct hwinfo_boot_check) == 16 + 32 + 160 + 72 * HWINFO_BOOT_CHECK_FILES,
+               "struct hwinfo_boot_check is ABI");
 
 #endif

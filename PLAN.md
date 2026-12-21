@@ -2716,8 +2716,9 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
       KTESTs in proc/handover_test.c.
     - Reviewed by a fresh agent (security): the foreground gate, the
       two meanings of -ENOKEY, mislabelled spawn failures and log
-      injection were true and are fixed. Open for the owner: whether
-      `su root` should offer the recovery key when the store is locked.
+      injection were true and are fixed. `su root` never offers the
+      recovery key when the store is locked (owner, 21 December 2026):
+      that stays with the login screen and the rescue console.
     - SYS_ACCOUNT (95, session/account_sys.c): root's create (with the
       home), delete (home kept as NAME.old or deleted; root and the
       account logged in refused) and set-password, plus a status read
@@ -2730,8 +2731,20 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
       and `settings --create-account/--delete-account` (the root
       dialog's) call SYS_ACCOUNT and LOGIN_PASSWORD on a thread.
       Settings still uses the hidden shell for apps and About (later).
-    Still waiting for stage 4: `df` (the mount list), homes, the disk
-    tools, log, crashes, profile, selftest, memtest, acpi.
+    - `homes` as a program (user/commands/homes.c) on five new SYS_DISK
+      ops (abi/disk.h DISK_HOMES_*; session/homes_sys.c): STATUS,
+      SETUP (a named partition, in keepfiles' background job and
+      followed with DISK_KEEP_STATUS, the recovery key handed over
+      once), RECOVERY (a new key with root's password; the answer's
+      place is written before the key changes), RELEASE and ATTACH. Root
+      only, never an agent (refused by name and by the agent gate).
+      `homes stick ...` uses the DISK_KEEP_* calls the Keep files window
+      uses. A partition is confirmed by typing its name at the keyboard
+      (command_confirm; never from a pipe). KTESTs in
+      session/vault_test.c (homes_calls_*) and the program's selftest.
+      The kernel shell's `homes` stays until stage 5 (its tests too).
+    Still waiting for stage 4: `df` (the mount list), the disk tools,
+    log, crashes, profile, selftest, memtest, acpi.
     Not yet wired: the Terminal and console still start the kernel shell
     (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`

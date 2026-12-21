@@ -155,7 +155,7 @@ static void cmd_ps(const char *args)
 static void cmd_cpus(const char *args)
 {
     if (strcmp(args, "tlb") == 0) {
-        tlb_stats_print();
+        tlb_stats_print(kprintf);
         return;
     }
     if (strcmp(args, "locks") == 0) {

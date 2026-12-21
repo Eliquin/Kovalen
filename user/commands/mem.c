@@ -6,9 +6,10 @@
  * piece), what holds it (programs, shared memory, the file cache, the
  * kernel's heap and page tables), and each program's share.
  *
- * 'mem map' and 'mem check' read the kernel's own tables; a program can't
- * yet (G8d stage 4: the diagnostics call): until then they are typed in
- * the kernel's console, and this says so.
+ *   mem map     root: the physical memory map the boot loader gave, and
+ *               the paging features (STATS_MEMORY_MAP)
+ *   mem check   root: the page allocator's and the heap's own data walked
+ *               for damage, read-only (STATS_MEMORY_CHECK)
  */
 #include "command.h"
 #include "lib/errno.h"
@@ -16,9 +17,10 @@
 
 static struct command c = {
     .name = "mem",
-    .usage = "mem",
+    .usage = "mem [map | check]",
     .about = "Shows how the memory is used, and each program's share ('ps' shows the\n"
-             "programs in detail).",
+             "programs in detail). Root: 'map' the physical memory map, 'check' the\n"
+             "kernel's allocators checked for damage.",
     .options = COMMAND_JSON,
 };
 
@@ -27,6 +29,101 @@ static void line(const char *label, uint64_t bytes, const char *note)
     char text[24];
     command_size_text(bytes, text, sizeof text);
     command_print(&c, "%-22s %10s%s%s\n", label, text, note[0] ? "  " : "", note);
+}
+
+/* The kernel's refusal of a root diagnostic, in words. */
+static void refused(const char *what, int err)
+{
+    if (err == -EPERM)
+        command_error(&c, err, "only root may read %s ('sudo mem %s')", what, what);
+    else if (err == -EACCES)
+        command_error(&c, err, "an agent may not read %s", what);
+    else
+        command_error(&c, err, "can't read %s: %s", what, error_name(err));
+}
+
+static int show_memory_map(void)
+{
+    static struct stats_memory_map m;
+    int err = stats_memory_map(&m);
+    if (err < 0) {
+        refused("map", err);
+        return command_end(&c);
+    }
+    uint32_t shown = m.shown <= STATS_MAP_ENTRIES ? m.shown : STATS_MAP_ENTRIES;
+    if (c.json) {
+        json_array(&c, "regions");
+        for (uint32_t i = 0; i < shown; i++) {
+            json_object(&c, NULL);
+            json_uint(&c, "base", m.entries[i].base);
+            json_uint(&c, "length", m.entries[i].length);
+            json_string(&c, "type", m.entries[i].type_name);
+            json_end_object(&c);
+        }
+        json_end_array(&c);
+        json_uint(&c, "regions_total", m.count);
+        json_uint(&c, "dropped", m.dropped);
+        json_uint(&c, "lost_pages", m.lost_pages);
+        json_bool(&c, "no_execute", (m.paging & STATS_PAGING_NX) != 0);
+        json_bool(&c, "page_attribute_table", (m.paging & STATS_PAGING_PAT) != 0);
+        json_bool(&c, "global_pages", (m.paging & STATS_PAGING_GLOBAL) != 0);
+        json_uint(&c, "kernel_area_used_pages", m.kva_used_pages);
+        json_uint(&c, "kernel_area_pages", m.kva_total_pages);
+        return command_end(&c);
+    }
+    command_print(&c, "Physical memory map (from the boot loader):\n");
+    command_print(&c, "  %-18s %-18s %10s  %s\n", "Start", "End", "Size KiB", "Type");
+    for (uint32_t i = 0; i < shown; i++) {
+        const struct stats_map_entry *e = &m.entries[i];
+        command_print(&c, "  %016llx   %016llx   %10llu  %s\n", (unsigned long long)e->base,
+                      (unsigned long long)(e->base + e->length),
+                      (unsigned long long)(e->length / 1024), e->type_name);
+    }
+    if (m.count > shown)
+        command_print(&c, "  ... and %u more regions\n", m.count - shown);
+    if (m.dropped > 0)
+        command_print(&c, "  WARNING: %llu memory map entries were ignored\n",
+                      (unsigned long long)m.dropped);
+    if (m.lost_pages > 0)
+        command_print(&c, "  WARNING: %llu usable pages ignored (too many regions)\n",
+                      (unsigned long long)m.lost_pages);
+    command_print(&c, "  no-execute protection: %s\n",
+                  (m.paging & STATS_PAGING_NX) ? "on" : "NOT SUPPORTED by this CPU");
+    command_print(&c, "  caching: %s; global pages: %s\n",
+                  (m.paging & STATS_PAGING_PAT) ? "own page attribute table (write-combining "
+                                                  "screen)" : "CPU defaults (NO page attribute "
+                                                  "table)",
+                  (m.paging & STATS_PAGING_GLOBAL) ? "on" : "not supported");
+    command_print(&c, "  kernel area: %llu of %llu pages, %llu blocks (%llu device mappings)\n",
+                  (unsigned long long)m.kva_used_pages, (unsigned long long)m.kva_total_pages,
+                  (unsigned long long)m.kva_allocations,
+                  (unsigned long long)m.kva_device_mappings);
+    return command_end(&c);
+}
+
+static int show_memory_check(void)
+{
+    struct stats_memory_check m;
+    int err = stats_memory_check(&m);
+    if (err < 0) {
+        refused("check", err);
+        return command_end(&c);
+    }
+    m.pages_problem[sizeof m.pages_problem - 1] = '\0';
+    m.heap_problem[sizeof m.heap_problem - 1] = '\0';
+    if (c.json) {
+        json_bool(&c, "page_allocator_ok", m.pages_ok != 0);
+        json_string(&c, "page_allocator_problem", m.pages_problem);
+        json_bool(&c, "kernel_heap_ok", m.heap_ok != 0);
+        json_string(&c, "kernel_heap_problem", m.heap_problem);
+    } else {
+        command_print(&c, "Page allocator: %s%s\n", m.pages_ok ? "consistent" : "PROBLEM: ",
+                      m.pages_ok ? "" : m.pages_problem);
+        command_print(&c, "Kernel heap:    %s%s\n", m.heap_ok ? "consistent" : "PROBLEM: ",
+                      m.heap_ok ? "" : m.heap_problem);
+    }
+    int end = command_end(&c);
+    return end != 0 ? end : (m.pages_ok && m.heap_ok ? 0 : 1);
 }
 
 static int selftest(void)
@@ -41,9 +138,25 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(json, 2, out, sizeof out) == 0 &&
                             command_contains(out, "\"available_bytes\":") &&
                             command_contains(out, "\"programs\":[{\"pid\":"), "--json");
+    struct account_entry me;
+    bool root = identity(&me) == 0 && me.uid == 0;
     const char *check[] = { "mem", "check" };
-    COMMAND_CHECK(failures, command_run_capture(check, 2, out, sizeof out) == 1 &&
-                            command_contains(out, "kernel's console"), "check: said where");
+    int r = command_run_capture(check, 2, out, sizeof out);
+    COMMAND_CHECK(failures, root ? r == 0 && command_contains(out, "Page allocator: consistent") &&
+                                       command_contains(out, "Kernel heap:    consistent")
+                                 : r == 1 && command_contains(out, "only root"),
+                  "check: consistent (root), or refused");
+    const char *map[] = { "mem", "map" };
+    r = command_run_capture(map, 2, out, sizeof out);
+    COMMAND_CHECK(failures, root ? r == 0 && command_contains(out, "usable") &&
+                                       command_contains(out, "no-execute protection: on")
+                                 : r == 1 && command_contains(out, "only root"),
+                  "map: the regions (root), or refused");
+    const char *map_json[] = { "mem", "--json", "map" };
+    if (root)
+        COMMAND_CHECK(failures, command_run_capture(map_json, 3, out, sizeof out) == 0 &&
+                                command_contains(out, "\"regions\":[{\"base\":"),
+                      "map --json");
     printf("mem selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
@@ -55,11 +168,10 @@ int main(int argc, char **argv)
         return r;
     if (c.selftest)
         return selftest();
-    if (argc == 2 && (strcmp(argv[1], "map") == 0 || strcmp(argv[1], "check") == 0)) {
-        command_error(&c, -ENOSYS, "'mem %s' reads the kernel's own tables, which a program "
-                      "can't read yet: type it in the kernel's console", argv[1]);
-        return command_end(&c);
-    }
+    if (argc == 2 && strcmp(argv[1], "map") == 0)
+        return show_memory_map();
+    if (argc == 2 && strcmp(argv[1], "check") == 0)
+        return show_memory_check();
     if (argc > 1)
         return command_usage(&c, "no option %s", argv[1]);
     struct memory_stats m;

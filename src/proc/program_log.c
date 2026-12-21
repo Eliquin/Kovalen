@@ -28,6 +28,7 @@
 #include "proc/program_log.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
+#include "fs/logkeep.h"
 #include "abi/log.h"
 #include "drivers/timer.h"
 #include "sync/spinlock.h"
@@ -239,12 +240,30 @@ static int64_t read_op(uint64_t user_cursor, uint64_t user_out, uint64_t max)
     return (int64_t)given;
 }
 
+static int64_t previous_path_op(uint64_t user_out, uint64_t size)
+{
+    struct cred cred = process_cred(process_current());
+    if (cred.agent != 0)
+        return -EACCES;
+    if (!cred_is_root(&cred))
+        return -EPERM;
+    char path[LOG_PATH_MAX];
+    if (!logkeep_previous_path(path, sizeof path))
+        return -ENOENT;
+    size_t need = strlen(path) + 1;
+    if (size < need)
+        return -ERANGE;
+    return copy_to_user((void *)user_out, path, need) < 0 ? -EFAULT : 0;
+}
+
 int64_t sys_log(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
     switch (op) {
     case LOG_WRITE: return write_op(a, b, c);
     case LOG_READ:  return read_op(a, b, c);
+    case LOG_PREVIOUS_PATH:
+        return c != 0 ? -EINVAL : previous_path_op(a, b);
     default:        return -EINVAL;
     }
 }

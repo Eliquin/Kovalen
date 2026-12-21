@@ -77,6 +77,9 @@ int  keepfiles_choose(uint32_t choice, const struct cred *who);
  * size that doesn't fit; -ENODEV when nothing may be set up. */
 int  keepfiles_start(const struct disk_keep_request *req, const struct cred *who);
 /* How it goes; the recovery key is given once (then wiped). */
+/* DISK_HOMES_SETUP: the encrypted homes on a named partition, in the same
+ * background job; followed with keepfiles_status. */
+int  keepfiles_setup_partition(const struct disk_homes_request *req, const struct cred *who);
 int  keepfiles_status(struct disk_keep_status *out, const struct cred *who);
 /* The status (with its recovery key) reached the program: the key is
  * wiped from the kernel now, never before (G8). */
