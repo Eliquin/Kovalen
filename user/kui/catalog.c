@@ -173,6 +173,9 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
         "a list where several items can be chosen (Ctrl, Shift, Ctrl+A)"),
     [KUI__P_FONT_SIZE] = INT_P("font-size", 0, 0, 200, "0",
         "points: the font's style at this size (0: the font token's size)"),
+    [KUI__P_TRACK] = PROP("track", KUI_CAT_BOOL, 0, NULL, "false",
+        "a custom element with a msg gets its pointer: hover, press (double-clicks), drag, "
+        "release, wheel"),
     [KUI__P_SOURCE] = PROP("source", KUI_CAT_CHOICE, KUI_CAT_PART, "none label detail", "none",
         "a text part shows the control's label or detail (or its own text=)"),
     [KUI__P_PART] = PROP("part", KUI_CAT_WORDS, KUI_CAT_PART, "ring up down reveal no-ring", "",
@@ -241,7 +244,7 @@ static const struct kui_cat_element elements[] = {
       CTRL | B(TEXT) | B(VARIANT) | B(MARK) | B(VALUE), ST_PRESS,
       "a push button; an icon button shows its mark"),
     E("custom", KUI_CUSTOM, KUI_CAT_EMPTY, 0, "custom", NULL, "pressed (when focusable)",
-      ID | SIZE | STYLED | B(BACKGROUND) | B(BORDER) | B(RADIUS) | B(FOCUSABLE) | B(MSG),
+      ID | SIZE | STYLED | B(BACKGROUND) | B(BORDER) | B(RADIUS) | B(FOCUSABLE) | B(MSG) | B(TRACK),
       KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED,
       "drawn by the program (a painter): put a slot in a file"),
     E("box", KUI_BOX, KUI_CAT_EMPTY, FILE_ | PART, "decoration", NULL, NULL,

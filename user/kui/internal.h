@@ -314,7 +314,7 @@ enum {
     KUI__P_PLACEMENT, KUI__P_ANCHOR, KUI__P_AT_X, KUI__P_AT_Y, KUI__P_COUNT,
     KUI__P_ITEM_HEIGHT, KUI__P_ITEM_WIDTH,
     KUI__P_TOOLTIP, KUI__P_SHORTCUT, KUI__P_MULTI,     /* TK3c */
-    KUI__P_FONT_SIZE,                                   /* TK4 */
+    KUI__P_FONT_SIZE, KUI__P_TRACK,                     /* TK4 */
     /* a template's parts only */
     KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
     KUI__P_TOTAL

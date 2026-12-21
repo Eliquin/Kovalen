@@ -1,6 +1,6 @@
 /*
  * editor.c - the event editor, a dialog over the Calendar's window, and
- * its "Delete this event?" question.
+ * its "Delete this event?" question - both toolkit dialogs (kui).
  *
  *   +-- New event ------------------------------------------+
  *   | Title     [Meeting with Ana                      ]    |
@@ -17,10 +17,15 @@
  *
  * Dates and times are typed (2026-12-04, 14:00), the rest is clicked.
  * Save checks everything with cal_event_problem() and says what is wrong
- * in red instead of saving; nothing is written until it is right. A
- * repeating event is edited as a whole series (its date is the first
- * day). Keys: Tab / Shift+Tab move between the text fields, Enter saves,
- * Esc cancels - in the question, Enter deletes and Esc keeps it.
+ * in red instead of saving - and gives that field the keys; nothing is
+ * written until it is right. A repeating event is edited as a whole
+ * series (its date is the first day). Keys are the toolkit's: Tab and
+ * Shift+Tab move through the dialog, Enter in a text box saves, Esc
+ * cancels; in the question, Esc keeps the event.
+ *
+ * The text boxes' text is the editor's (ed->fields); each edit comes as a
+ * message. Each opening is a new dialog (its generation in the key), so
+ * the title takes the keys again, as a new pop-up's first box does.
  */
 #include "calapp.h"
 
@@ -39,21 +44,22 @@ static void fill_fields(void)
     bool all_day = e->start == CAL_ALL_DAY;
     cal_format_time(all_day ? 9 * 60 : e->start, a);
     cal_format_time(all_day ? 10 * 60 : e->end, b);
-    field_set(&ed->fields[ED_TITLE], e->title, CAL_TITLE_MAX);
-    field_set(&ed->fields[ED_DATE], date, 11);
-    field_set(&ed->fields[ED_START], a, 6);
-    field_set(&ed->fields[ED_END], b, 6);
-    field_set(&ed->fields[ED_PLACE], e->place, CAL_PLACE_MAX);
+    strlcpy(ed->fields[ED_TITLE], e->title, CAL_TITLE_MAX);
+    strlcpy(ed->fields[ED_DATE], date, 11);
+    strlcpy(ed->fields[ED_START], a, 6);
+    strlcpy(ed->fields[ED_END], b, 6);
+    strlcpy(ed->fields[ED_PLACE], e->place, CAL_PLACE_MAX);
     /* Notes are one line here: line breaks show as spaces until saved. */
-    field_set(&ed->fields[ED_NOTES], e->notes, CAL_NOTES_MAX);
-    for (size_t i = 0; i < ed->fields[ED_NOTES].length; i++)
-        if (ed->fields[ED_NOTES].text[i] == '\n')
-            ed->fields[ED_NOTES].text[i] = ' ';
+    strlcpy(ed->fields[ED_NOTES], e->notes, CAL_NOTES_MAX);
+    for (size_t i = 0; ed->fields[ED_NOTES][i] != '\0'; i++)
+        if (ed->fields[ED_NOTES][i] == '\n')
+            ed->fields[ED_NOTES][i] = ' ';
     ed->all_day = all_day;
-    ed->focus = ED_TITLE;
     ed->problem = NULL;
     ed->confirm = false;
+    ed->focus_to = -1;
     ed->open = true;
+    ed->generation++;
 }
 
 void editor_open_new(struct cal_date date, int start)
@@ -95,35 +101,35 @@ static void set_problem(const char *text)
 static bool read_fields(void)
 {
     struct cal_event *e = &ed->event;
-    if (!cal_parse_date(ed->fields[ED_DATE].text, &e->date)) {
+    if (!cal_parse_date(ed->fields[ED_DATE], &e->date)) {
         set_problem("Type the date as year-month-day, e.g. 2026-12-04.");
-        ed->focus = ED_DATE;
+        ed->focus_to = ED_DATE;
         return false;
     }
     if (ed->all_day) {
         e->start = e->end = CAL_ALL_DAY;
     } else {
         int a, b;
-        if (!cal_parse_time(ed->fields[ED_START].text, &a, false)) {
+        if (!cal_parse_time(ed->fields[ED_START], &a, false)) {
             set_problem("Type the start as hours:minutes, e.g. 14:00.");
-            ed->focus = ED_START;
+            ed->focus_to = ED_START;
             return false;
         }
-        if (!cal_parse_time(ed->fields[ED_END].text, &b, true)) {
+        if (!cal_parse_time(ed->fields[ED_END], &b, true)) {
             set_problem("Type the end as hours:minutes, e.g. 15:30.");
-            ed->focus = ED_END;
+            ed->focus_to = ED_END;
             return false;
         }
         e->start = (int16_t)a;
         e->end = (int16_t)b;
     }
-    strlcpy(e->title, ed->fields[ED_TITLE].text, sizeof e->title);
-    strlcpy(e->place, ed->fields[ED_PLACE].text, sizeof e->place);
-    strlcpy(e->notes, ed->fields[ED_NOTES].text, sizeof e->notes);
+    strlcpy(e->title, ed->fields[ED_TITLE], sizeof e->title);
+    strlcpy(e->place, ed->fields[ED_PLACE], sizeof e->place);
+    strlcpy(e->notes, ed->fields[ED_NOTES], sizeof e->notes);
     const char *problem = cal_event_problem(e);
     if (problem != NULL) {
         set_problem(problem);
-        ed->focus = e->title[0] == '\0' ? ED_TITLE : e->end <= e->start ? ED_END : ed->focus;
+        ed->focus_to = e->title[0] == '\0' ? ED_TITLE : e->end <= e->start ? ED_END : -1;
         return false;
     }
     return true;
@@ -161,174 +167,195 @@ static void delete_event(void)
     close_editor();
 }
 
-/* ------------------------------------------------------------ drawing -- */
+/* ----------------------------------------------------------- the view -- */
 
-static struct gfx_rect box_rect(struct gfx_surface *s, int32_t h)
+static const struct {
+    const char *key, *label, *placeholder;
+    size_t max;                         /* bytes with the NUL */
+} fields[ED_FIELDS] = {
+    [ED_TITLE] = { "title", "Title", "What is it?", CAL_TITLE_MAX },
+    [ED_DATE]  = { "date", "Date", "YYYY-MM-DD", 11 },
+    [ED_START] = { "start", "Time", "HH:MM", 6 },
+    [ED_END]   = { "end", "Time", "HH:MM", 6 },
+    [ED_PLACE] = { "place", "Place", "Where? (optional)", CAL_PLACE_MAX },
+    [ED_NOTES] = { "notes", "Notes", "Anything else (optional)", CAL_NOTES_MAX },
+};
+
+static kui_id dialog_id(void)
 {
-    int32_t w = BOX_W < s->width - 16 ? BOX_W : s->width - 16;
-    int32_t x = (s->width - w) / 2, y = (s->height - h) / 2;
-    return gfx_rect_make(x, y < 8 ? 8 : y, w, h);
+    return kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                        kui_key_n("editor", ed->generation));
 }
 
-static unsigned hot(enum target_kind kind, int index)
+kui_id editor_field_id(int field)
 {
-    return app.hover.kind == kind && app.hover.index == index ? LOOK_HOT : 0;
+    if (field < 0 || field >= ED_FIELDS)
+        return 0;
+    /* dialog / rows / the row / box; the end time's column is in the
+     * start time's row */
+    kui_id row = kui_child_id(dialog_id(), kui_key("rows"));
+    if (field == ED_END)
+        row = kui_child_id(row, kui_key(fields[ED_START].key));
+    return kui_child_id(kui_child_id(row, kui_key(fields[field].key)), kui_key("box"));
 }
 
-/* "< label >": two arrow buttons around a value. */
-static void draw_spinner(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text,
-                         enum target_kind kind)
+static void label(kui_ui *ui, const char *text)
 {
-    struct gfx_rect left = gfx_rect_make(x, y, 30, LOOK_BUTTON_H);
-    struct gfx_rect right = gfx_rect_make(x + w - 30, y, 30, LOOK_BUTTON_H);
-    gfx_fill_round_rect(s, gfx_rect_make(x, y, w, LOOK_BUTTON_H), LOOK_RADIUS, LOOK_FIELD);
-    uint32_t ink = look_button(s, left, NULL, LOOK_BUTTON_FLAT, hot(kind, -1));
-    look_chevron(s, (float)left.x + 15.0f, (float)left.y + 15.0f, 2, ink);
-    ink = look_button(s, right, NULL, LOOK_BUTTON_FLAT, hot(kind, 1));
-    look_chevron(s, (float)right.x + 15.0f, (float)right.y + 15.0f, 3, ink);
-    gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(x + 30, y, w - 60, LOOK_BUTTON_H),
-                     text, GFX_ALIGN_CENTER, LOOK_TEXT);
-    target_add(kind, -1, 0, 0, left);
-    target_add(kind, 1, 0, 0, right);
+    kui_text(ui, text, .width = KUI_FIXED(LABEL_W), .height = KUI_FIXED(LOOK_FIELD_H),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
 }
 
-static void draw_field(struct gfx_surface *s, int index, struct gfx_rect r, const char *placeholder,
-                       bool disabled)
+static void field(kui_ui *ui, int index, int32_t width)
 {
-    unsigned flags = disabled ? LOOK_OFF : (ed->focus == index && !ed->confirm ? LOOK_FOCUS : 0) |
-                                               hot(T_ED_FIELD, index);
-    field_draw(s, r, &ed->fields[index], placeholder, flags);
-    if (!disabled)
-        target_add(T_ED_FIELD, index, 0, 0, r);
+    bool off = ed->all_day && (index == ED_START || index == ED_END);
+    kui_field(ui, ed->fields[index], KUI_KEY("box"), .msg = MSG_ED_FIELD + index,
+              .placeholder = fields[index].placeholder,
+              .max_length = (uint32_t)fields[index].max - 1, .width = KUI_FIXED(width),
+              .height = KUI_FIXED(LOOK_FIELD_H), .flags = off ? KUI_DISABLED : 0,
+              .name = index == ED_START ? "Start" : index == ED_END ? "End"
+                                                                    : fields[index].label);
 }
 
-static void draw_label(struct gfx_surface *s, int32_t x, int32_t y, const char *text)
+/* "< label >": two arrow buttons around a value, on a field's face. */
+static void chooser(kui_ui *ui, const char *key, const char *text, uint32_t msg,
+                    const char *what)
 {
-    gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(x, y, LABEL_W, LOOK_FIELD_H),
-                     text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
+    kui_row(ui, KUI_KEY(key), .width = KUI_FIXED(220), .height = KUI_FIXED(LOOK_BUTTON_H),
+            .background = KUI_TOKEN(KUI_C_FIELD), .radius = LOOK_RADIUS,
+            .align_y = KUI_CENTER) {
+        char name[48];
+        snprintf(name, sizeof name, "Previous %s", what);
+        kui_button(ui, "", KUI_KEY("less"), .variant = KUI_BUTTON_ICON,
+                   .mark = KUI_MARK_CHEVRON_LEFT, .msg = msg, .value = -1, .name = name,
+                   .width = KUI_FIXED(30), .height = KUI_FIXED(LOOK_BUTTON_H));
+        kui_text(ui, text, KUI_KEY("value"), .width = KUI_GROW, .text_align = KUI_CENTER);
+        snprintf(name, sizeof name, "Next %s", what);
+        kui_button(ui, "", KUI_KEY("more"), .variant = KUI_BUTTON_ICON,
+                   .mark = KUI_MARK_CHEVRON_RIGHT, .msg = msg, .value = 1, .name = name,
+                   .width = KUI_FIXED(30), .height = KUI_FIXED(LOOK_BUTTON_H));
+    }
 }
 
-static void draw_confirm(struct gfx_surface *s)
+static void confirm_view(kui_ui *ui)
 {
-    look_dim(s, gfx_surface_rect(s));
-    int32_t w = 400 < s->width - 16 ? 400 : s->width - 16;
-    struct gfx_rect box = gfx_rect_make((s->width - w) / 2, (s->height - 180) / 2, w, 180);
-    int32_t y = look_dialog(s, box, "Delete event?");
+    int32_t w = 400 < app.width - 16 ? 400 : app.width - 16;
+    kui_dialog_open(ui, KUI_P(KUI_KEY_N("confirm", ed->generation), .msg = MSG_CF_CLOSE,
+                              .width = KUI_FIXED(w), .height = KUI_FIXED(180),
+                              .pad = { .left = PAD, .top = 18, .right = PAD, .bottom = PAD },
+                              .gap = 4),
+                    "Delete event?");
     char text[CAL_TITLE_MAX + 96];
     snprintf(text, sizeof text, "\xE2\x80\x9C%s\xE2\x80\x9D will be removed from your calendar.%s",
              ed->event.title,
              ed->event.repeat != CAL_REPEAT_NONE ? " All its repeats go with it." : "");
-    gfx_draw_text_wrapped(s, look_font(LOOK_FONT_NORMAL),
-                          gfx_rect_make(box.x + PAD, y + 4, box.w - 2 * PAD, 44), text,
-                          GFX_ALIGN_LEFT, LOOK_TEXT_2);
-    int32_t by = box.y + box.h - PAD - LOOK_BUTTON_H;
-    int32_t dw = look_button_width("Delete"), cw = look_button_width("Cancel");
-    struct gfx_rect del = gfx_rect_make(box.x + box.w - PAD - dw, by, dw, LOOK_BUTTON_H);
-    struct gfx_rect cancel = gfx_rect_make(del.x - 10 - cw, by, cw, LOOK_BUTTON_H);
-    look_button(s, cancel, "Cancel", LOOK_BUTTON_NORMAL, hot(T_CF_CANCEL, 0));
-    look_button(s, del, "Delete", LOOK_BUTTON_DANGER, hot(T_CF_DELETE, 0));
-    target_add(T_CF_CANCEL, 0, 0, 0, cancel);
-    target_add(T_CF_DELETE, 0, 0, 0, del);
+    kui_text(ui, text, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_FIXED(44),
+             .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_box(ui, .height = KUI_GROW);
+    kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .gap = 10, .align_x = KUI_END) {
+        kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_CF_CANCEL,
+                   .width = KUI_FIXED(look_button_width("Cancel")),
+                   .height = KUI_FIXED(LOOK_BUTTON_H));
+        kui_button(ui, "Delete", KUI_KEY("delete"), .msg = MSG_CF_DELETE,
+                   .variant = KUI_BUTTON_DANGER, .width = KUI_FIXED(look_button_width("Delete")),
+                   .height = KUI_FIXED(LOOK_BUTTON_H));
+    }
+    kui_close(ui);
 }
 
-void editor_paint(struct gfx_surface *s)
+void editor_view(kui_ui *ui)
 {
-    look_dim(s, gfx_surface_rect(s));
+    if (!ed->open)
+        return;
+    int32_t w = BOX_W < app.width - 16 ? BOX_W : app.width - 16;
     int32_t h = 64 + 8 * ROW_H + 30 + LOOK_BUTTON_H + PAD;
-    struct gfx_rect box = box_rect(s, h);
-    int32_t y = look_dialog(s, box, ed->existing ? "Edit event" : "New event") + 4;
-    int32_t lx = box.x + PAD, fx = lx + LABEL_W, fw = box.x + box.w - PAD - fx;
-
-    draw_label(s, lx, y, "Title");
-    draw_field(s, ED_TITLE, gfx_rect_make(fx, y, fw, LOOK_FIELD_H), "What is it?", false);
-    y += ROW_H;
-
-    draw_label(s, lx, y, "Date");
-    draw_field(s, ED_DATE, gfx_rect_make(fx, y, 124, LOOK_FIELD_H), "YYYY-MM-DD", false);
-    int32_t right = box.x + box.w - PAD;
-    struct gfx_rect sw = look_switch(s, right, y + LOOK_FIELD_H / 2, ed->all_day,
-                                     hot(T_ED_ALLDAY, 0));
-    gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(sw.x - 70, y, 62, LOOK_FIELD_H),
-                     "All day", GFX_ALIGN_RIGHT, LOOK_TEXT_2);
-    target_add(T_ED_ALLDAY, 0, 0, 0, gfx_rect_make(sw.x - 70, y, sw.w + 70, LOOK_FIELD_H));
-    y += ROW_H;
-
-    draw_label(s, lx, y, "Time");
-    draw_field(s, ED_START, gfx_rect_make(fx, y, 76, LOOK_FIELD_H), "HH:MM", ed->all_day);
-    gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(fx + 76, y, 24, LOOK_FIELD_H),
-                     "\xE2\x80\x93", GFX_ALIGN_CENTER, ed->all_day ? LOOK_DISABLED : LOOK_TEXT_2);
-    draw_field(s, ED_END, gfx_rect_make(fx + 100, y, 76, LOOK_FIELD_H), "HH:MM", ed->all_day);
-    y += ROW_H;
-
-    draw_label(s, lx, y, "Repeat");
-    draw_spinner(s, fx, y, 220, cal_repeat_label(ed->event.repeat), T_ED_REPEAT);
-    y += ROW_H;
-
-    char remind[40];
-    cal_reminder_label(ed->event.remind, remind, sizeof remind);
-    draw_label(s, lx, y, "Reminder");
-    draw_spinner(s, fx, y, 220, remind, T_ED_REMIND);
-    y += ROW_H;
-
-    draw_label(s, lx, y, "Colour");
-    for (int c = 0; c < CAL_COLOR_COUNT; c++) {
-        struct gfx_rect r = gfx_rect_make(fx + c * 34, y + 2, 26, 26);
-        float cx = (float)r.x + 13.0f, cy = (float)r.y + 13.0f;
-        if (ed->event.color == c)
-            gfx_draw_circle(s, cx, cy, 12.5f, 2.0f, LOOK_TEXT);
-        else if (hot(T_ED_COLOR, c))
-            gfx_draw_circle(s, cx, cy, 12.5f, 1.5f, LOOK_TEXT_3);
-        gfx_fill_circle(s, cx, cy, 9.0f, event_color(c));
-        target_add(T_ED_COLOR, c, 0, 0, r);
+    int32_t fw = w - 2 * PAD - LABEL_W;
+    kui_dialog_open(ui, KUI_P(KUI_KEY_N("editor", ed->generation), .msg = MSG_ED_CLOSE,
+                              .width = KUI_FIXED(w), .height = KUI_FIXED(h),
+                              .pad = { .left = PAD, .top = 18, .right = PAD, .bottom = PAD },
+                              .gap = 4),
+                    ed->existing ? "Edit event" : "New event");
+    /* the rows touch, 40 points apart, as they always have; the dialog's
+     * gap is only the 4 points under its title */
+    kui_column(ui, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_row(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Title");
+            field(ui, ED_TITLE, fw);
+        }
+        kui_row(ui, KUI_KEY("date"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Date");
+            field(ui, ED_DATE, 124);
+            kui_box(ui, .width = KUI_GROW);
+            kui_text(ui, "All day", .width = KUI_FIXED(62), .height = KUI_FIXED(LOOK_FIELD_H),
+                     .text_align = KUI_END, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            /* the switch keeps 8 points before its pill (its empty label) */
+            kui_row(ui, .height = KUI_FIXED(LOOK_FIELD_H), .align_y = KUI_CENTER)
+                kui_switch(ui, "", KUI_KEY("allday"), .checked = ed->all_day, .msg = MSG_ED_ALLDAY,
+                           .name = "All day");
+        }
+        kui_row(ui, KUI_KEY("start"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Time");
+            field(ui, ED_START, 76);
+            kui_text(ui, "\xE2\x80\x93", .width = KUI_FIXED(24), .height = KUI_FIXED(LOOK_FIELD_H),
+                     .text_align = KUI_CENTER,
+                     .color = KUI_TOKEN(ed->all_day ? KUI_C_DISABLED : KUI_C_TEXT_2));
+            kui_column(ui, KUI_KEY("end"))
+                field(ui, ED_END, 76);
+        }
+        kui_row(ui, KUI_KEY("repeat"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Repeat");
+            chooser(ui, "choose", cal_repeat_label(ed->event.repeat), MSG_ED_REPEAT, "repeat");
+        }
+        char remind[40];
+        cal_reminder_label(ed->event.remind, remind, sizeof remind);
+        kui_row(ui, KUI_KEY("remind"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Reminder");
+            chooser(ui, "choose", remind, MSG_ED_REMIND, "reminder");
+        }
+        kui_row(ui, KUI_KEY("colour"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Colour");
+            uint32_t colours[CAL_COLOR_COUNT];
+            for (int c = 0; c < CAL_COLOR_COUNT; c++)
+                colours[c] = event_color(c);
+            kui_colours(ui, kui_key("swatches"), colours, CAL_COLOR_COUNT, ed->event.color,
+                        MSG_ED_COLOR, 0);
+        }
+        kui_row(ui, KUI_KEY("place"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Place");
+            field(ui, ED_PLACE, fw);
+        }
+        kui_row(ui, KUI_KEY("notes"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
+            label(ui, "Notes");
+            field(ui, ED_NOTES, fw);
+        }
+        kui_row(ui, KUI_KEY("problem"), .width = KUI_GROW, .height = KUI_FIXED(22),
+                .pad = { .left = LABEL_W }) {
+            if (ed->problem != NULL)
+                kui_text(ui, ed->problem, KUI_KEY("text"), .width = KUI_GROW,
+                         .color = KUI_TOKEN(KUI_C_DANGER));
+        }
+        kui_box(ui, .height = KUI_GROW);
+        kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(LOOK_BUTTON_H),
+                .gap = 10) {
+            if (ed->existing)
+                kui_button(ui, "Delete", KUI_KEY("delete"), .msg = MSG_ED_DELETE,
+                           .variant = KUI_BUTTON_DANGER,
+                           .width = KUI_FIXED(look_button_width("Delete")),
+                           .height = KUI_FIXED(LOOK_BUTTON_H));
+            kui_box(ui, .width = KUI_GROW);
+            kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_ED_CANCEL,
+                       .width = KUI_FIXED(look_button_width("Cancel")),
+                       .height = KUI_FIXED(LOOK_BUTTON_H));
+            kui_button(ui, "Save", KUI_KEY("save"), .msg = MSG_ED_SAVE, .variant = KUI_BUTTON_PRIMARY,
+                       .width = KUI_FIXED(look_button_width("Save")),
+                       .height = KUI_FIXED(LOOK_BUTTON_H));
+        }
     }
-    y += ROW_H;
-
-    draw_label(s, lx, y, "Place");
-    draw_field(s, ED_PLACE, gfx_rect_make(fx, y, fw, LOOK_FIELD_H), "Where? (optional)", false);
-    y += ROW_H;
-    draw_label(s, lx, y, "Notes");
-    draw_field(s, ED_NOTES, gfx_rect_make(fx, y, fw, LOOK_FIELD_H), "Anything else (optional)",
-               false);
-    y += ROW_H;
-
-    if (ed->problem != NULL)
-        gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(fx, y, fw, 22), ed->problem,
-                         GFX_ALIGN_LEFT, LOOK_DANGER);
-
-    int32_t by = box.y + box.h - PAD - LOOK_BUTTON_H;
-    int32_t sw_w = look_button_width("Save"), cw = look_button_width("Cancel");
-    struct gfx_rect save_r = gfx_rect_make(right - sw_w, by, sw_w, LOOK_BUTTON_H);
-    struct gfx_rect cancel = gfx_rect_make(save_r.x - 10 - cw, by, cw, LOOK_BUTTON_H);
-    look_button(s, save_r, "Save", LOOK_BUTTON_PRIMARY, hot(T_ED_SAVE, 0));
-    look_button(s, cancel, "Cancel", LOOK_BUTTON_NORMAL, hot(T_ED_CANCEL, 0));
-    target_add(T_ED_SAVE, 0, 0, 0, save_r);
-    target_add(T_ED_CANCEL, 0, 0, 0, cancel);
-    if (ed->existing) {
-        struct gfx_rect del = gfx_rect_make(lx, by, look_button_width("Delete"), LOOK_BUTTON_H);
-        look_button(s, del, "Delete", LOOK_BUTTON_DANGER, hot(T_ED_DELETE, 0));
-        target_add(T_ED_DELETE, 0, 0, 0, del);
-    }
+    kui_close(ui);
     if (ed->confirm)
-        draw_confirm(s);
+        confirm_view(ui);
 }
 
-/* -------------------------------------------------------------- input -- */
-
-static bool field_usable(int index)
-{
-    return !(ed->all_day && (index == ED_START || index == ED_END));
-}
-
-static void cycle_focus(int step)
-{
-    int f = ed->focus;
-    for (int i = 0; i < ED_FIELDS; i++) {
-        f = (f + step + ED_FIELDS) % ED_FIELDS;
-        if (field_usable(f))
-            break;
-    }
-    ed->focus = f;
-}
+/* ------------------------------------------------------------- input -- */
 
 /* The next reminder choice up or down from the current value. */
 static void step_reminder(int step)
@@ -348,79 +375,54 @@ static void step_reminder(int step)
     ed->event.remind = cal_reminder_choices[at];
 }
 
-void editor_key(const struct input_event *e)
+bool editor_message(const struct kui_msg *m)
 {
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    if (ed->confirm) {
-        if (e->key == KEY_ESCAPE)
-            ed->confirm = false;
-        else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
-            delete_event();
-        return;
-    }
-    bool shift = (e->modifiers & (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT)) != 0;
-    switch (e->key) {
-    case KEY_ESCAPE:
-        close_editor();
-        return;
-    case KEY_ENTER: case KEY_KP_ENTER:
-        save();
-        return;
-    case KEY_TAB:
-        cycle_focus(shift ? -1 : 1);
-        return;
-    default:
-        break;
-    }
-    if (!field_usable(ed->focus))
-        ed->focus = ED_TITLE;
-    if (field_key(&ed->fields[ed->focus], e))
+    if (m->msg >= MSG_ED_FIELD && m->msg < MSG_ED_FIELD + ED_FIELDS) {
+        int index = (int)(m->msg - MSG_ED_FIELD);
+        size_t max = fields[index].max - 1;
+        size_t n = m->text_len < max ? m->text_len : max;
+        if (m->text != NULL)
+            memcpy(ed->fields[index], m->text, n);
+        ed->fields[index][n] = '\0';
         ed->problem = NULL;
-}
-
-void editor_click(const struct target *t, int32_t x)
-{
-    switch (t->kind) {
-    case T_ED_FIELD:
-        if (t->index >= 0 && t->index < ED_FIELDS && field_usable(t->index)) {
-            ed->focus = t->index;
-            field_click(&ed->fields[t->index], t->rect, x);
-        }
-        break;
-    case T_ED_ALLDAY:
-        ed->all_day = !ed->all_day;
-        if (!field_usable(ed->focus))
-            ed->focus = ED_TITLE;
+        if (m->value == KUI_EDIT_SUBMIT && ed->open && !ed->confirm)
+            save();                     /* Enter in a box saves */
+        return true;
+    }
+    switch (m->msg) {
+    case MSG_ED_ALLDAY:
+        ed->all_day = m->value != 0;
         ed->problem = NULL;
-        break;
-    case T_ED_REPEAT:
-        ed->event.repeat = (uint8_t)((ed->event.repeat + t->index + CAL_REPEAT_COUNT) %
+        return true;
+    case MSG_ED_REPEAT:
+        ed->event.repeat = (uint8_t)((ed->event.repeat + (int)m->value + CAL_REPEAT_COUNT) %
                                      CAL_REPEAT_COUNT);
-        break;
-    case T_ED_REMIND:
-        step_reminder(t->index);
-        break;
-    case T_ED_COLOR:
-        if (t->index >= 0 && t->index < CAL_COLOR_COUNT)
-            ed->event.color = (uint8_t)t->index;
-        break;
-    case T_ED_DELETE:
+        return true;
+    case MSG_ED_REMIND:
+        step_reminder((int)m->value);
+        return true;
+    case MSG_ED_COLOR:
+        if (m->value >= 0 && m->value < CAL_COLOR_COUNT)
+            ed->event.color = (uint8_t)m->value;
+        return true;
+    case MSG_ED_DELETE:
         ed->confirm = true;
-        break;
-    case T_ED_CANCEL:
+        return true;
+    case MSG_ED_CANCEL:
+    case MSG_ED_CLOSE:
         close_editor();
-        break;
-    case T_ED_SAVE:
+        return true;
+    case MSG_ED_SAVE:
         save();
-        break;
-    case T_CF_CANCEL:
+        return true;
+    case MSG_CF_CANCEL:
+    case MSG_CF_CLOSE:
         ed->confirm = false;
-        break;
-    case T_CF_DELETE:
+        return true;
+    case MSG_CF_DELETE:
         delete_event();
-        break;
+        return true;
     default:
-        break;
+        return false;
     }
 }

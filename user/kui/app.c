@@ -129,7 +129,7 @@ int kui_app_create(const struct kui_app_def *def, kui_app **out)
     app->next_timer_id = 1;
     app->dirty = true;
     if (def->setup != NULL) {           /* the app's classes and templates */
-        int r = def->setup(app->ui, def->user);
+        int r = def->setup(app, def->user);
         if (r < 0) {
             kui_app_destroy(app);
             return r;

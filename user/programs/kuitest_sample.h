@@ -788,8 +788,8 @@ static const struct sample_shell_golden sample_shell_goldens[] = {
     { "kui-shell-menu-dark-100",  false, 100, 0, 0xe89f4ca8312f43f8ULL },
     { "kui-shell-menu-light-100", true,  100, 0, 0xddbd6edd414fef14ULL },
     { "kui-shell-menu-dark-150",  false, 150, 0, 0x0dfe219f6285c3fdULL },
-    { "kui-shell-dialog-dark-100", false, 100, 1, 0x21b2b62c489f9d24ULL },
-    { "kui-shell-dialog-light-100", true, 100, 1, 0xa41d052df4ed5ae1ULL },
+    { "kui-shell-dialog-dark-100", false, 100, 1, 0xe4ba8dc8056cbdf3ULL },
+    { "kui-shell-dialog-light-100", true, 100, 1, 0x05bcb045f26689c5ULL },
     { "kui-shell-list-dark-100",  false, 100, 2, 0xe6893659b8c99935ULL },
 };
 #define SAMPLE_SHELL_GOLDENS (sizeof sample_shell_goldens / sizeof sample_shell_goldens[0])

@@ -704,10 +704,10 @@ static void test_random_keys(void)
 /* The state the pictures are drawn in. */
 static struct calc_app shown;
 
-static int picture_setup(kui_ui *ui, void *user)
+static int picture_setup(kui_app *app, void *user)
 {
     (void)user;
-    return calc_templates(ui);
+    return calc_templates(kui_app_ui(app));
 }
 
 /* The window at width x height, drawn headless through the toolkit as

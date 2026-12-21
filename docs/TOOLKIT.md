@@ -328,7 +328,12 @@ Big apps (Files, Notepad, Paint) need controls with their own drawing
 and fast paths - a text editor of a million lines, an image canvas. The
 model allows **custom elements**: an element that draws itself into its
 rectangle with `gfx` and handles its own input, inside a declarative
-window. Nothing forces a whole app through the diff.
+window. Nothing forces a whole app through the diff. (TK4: a custom
+element with a message and `KUI_TRACK` gets its pointer as messages -
+hover, leave, a press with its click count, drag, release and the wheel,
+in its own coordinates - so Calendar's body keeps its own drag and
+double-click; the window losing the keys ends a press with "released
+nowhere". Without a message, or on any other kind, the flag is dropped.)
 
 Code is the main way to write a view. Because the owner wants a
 visual designer later (section 6c), the toolkit also gets a **layout

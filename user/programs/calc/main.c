@@ -37,10 +37,10 @@
 #include "golden.h"
 #include "wm/wm.h"
 
-static int setup(kui_ui *ui, void *user)
+static int setup(kui_app *app, void *user)
 {
     (void)user;
-    return calc_templates(ui);
+    return calc_templates(kui_app_ui(app));
 }
 
 int main(int argc, char **argv)

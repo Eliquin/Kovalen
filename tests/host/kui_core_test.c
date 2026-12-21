@@ -2935,9 +2935,9 @@ static void state_paint(void *user, struct gfx_surface *s, struct gfx_rect r,
 
 struct keys_state { int keys, texts; int64_t key, mods; char text[8]; };
 static int setups;
-static int k_setup(kui_ui *ui, void *user)
+static int k_setup(kui_app *app, void *user)
 {
-    (void)ui;
+    (void)app;
     setups++;
     return user != NULL ? -EIO : 0;
 }
@@ -3056,6 +3056,129 @@ static void test_tk4(const struct kui_theme *dark)
     CHECK(kui_app_create(&def, &app) == -EIO && app == NULL, "setup's error stops the app");
 }
 
+/* TK4: a KUI_TRACK custom element gets its pointer as messages (Calendar's
+ * body: hover, press with double-clicks, drag, release, wheel); without a
+ * message, or on another kind, the flag is dropped. */
+static bool next_track(kui_ui *ui, uint32_t what, struct kui_msg *m)
+{
+    return kui_message(ui, m) && m->msg == 7 && m->what == what;
+}
+
+static void track_event(kui_ui *ui, uint32_t kind, int32_t x, int32_t y, uint64_t time,
+                        int32_t delta)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = 1,
+                           .time_ms = time, .delta = delta };
+    kui_event(ui, &e);
+}
+
+static void track_view(kui_ui *ui, uint32_t msg)
+{
+    kui_begin(ui, 300, 200);
+    kui_column(ui, KUI_KEY("col")) {
+        kui_box(ui, KUI_KEY("pad"), .height = KUI_FIXED(20));
+        kui_custom(ui, KUI_KEY("t"), .width = KUI_FIXED(100), .height = KUI_FIXED(50),
+                   .msg = msg, .flags = KUI_TRACK);
+        kui_button(ui, "B", KUI_KEY("b"), .msg = 9);
+    }
+    kui_end(ui);
+}
+
+static void test_track(void)
+{
+    kui_ui *ui = new_ui();
+    track_view(ui, 7);
+    struct gfx_rect r = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("t")));
+    struct kui_msg m;
+    CHECK(r.y == 20 && r.w == 100, "the tracked element at y 20: " RECT_FMT, RECT_ARGS(r));
+
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 10, r.y + 5, 0, 0);
+    CHECK(next_track(ui, KUI_WHAT_HOVER, &m) && m.x == 10 && m.y == 5, "hover, in the element");
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 11, r.y + 5, 0, 0);
+    CHECK(next_track(ui, KUI_WHAT_HOVER, &m) && m.x == 11, "each move over it");
+
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 11, r.y + 5, 1000, 0);
+    CHECK(next_track(ui, KUI_WHAT_DOWN, &m) && m.last == 1 && m.x == 11, "a press: one click");
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 150, r.y + 80, 0, 0);
+    CHECK(next_track(ui, KUI_WHAT_DRAG, &m) && m.x == 150 && m.y == 80,
+          "a drag, outside the element too");
+    CHECK(!kui_message(ui, &m), "a drag sends no hover or leave");
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 150, r.y + 80, 0, 0);
+    CHECK(next_track(ui, KUI_WHAT_UP, &m) && m.value == 0, "let go elsewhere: value 0");
+    CHECK(!kui_message(ui, &m), "no click message after a tracked release");
+
+    /* a double-click: two presses close in time and place; a third starts again */
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 20, r.y + 20, 5000, 0);
+    CHECK(next_track(ui, KUI_WHAT_DOWN, &m) && m.last == 1, "first press");
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 20, r.y + 20, 5050, 0);
+    CHECK(next_track(ui, KUI_WHAT_UP, &m) && m.value == 1, "let go over it: value 1");
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 21, r.y + 20, 5200, 0);
+    CHECK(next_track(ui, KUI_WHAT_DOWN, &m) && m.last == 2, "second press: a double-click");
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 21, r.y + 20, 5250, 0);
+    kui_message(ui, &m);
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 21, r.y + 20, 5400, 0);
+    CHECK(next_track(ui, KUI_WHAT_DOWN, &m) && m.last == 1, "a third press starts again");
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 21, r.y + 20, 5450, 0);
+    kui_message(ui, &m);
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 21, r.y + 20, 9000, 0);
+    CHECK(next_track(ui, KUI_WHAT_DOWN, &m) && m.last == 1, "too late for a double-click");
+
+    /* the window loses the keys mid-press: the press ends, nowhere */
+    struct kui_event lost = { .size = sizeof lost, .kind = KUI_EV_FOCUS_LOST };
+    kui_event(ui, &lost);
+    CHECK(next_track(ui, KUI_WHAT_UP, &m) && m.value == 0 && m.x == 0 && m.y == 0,
+          "focus lost: up, value 0");
+
+    track_event(ui, KUI_EV_WHEEL, r.x + 5, r.y + 5, 0, 3);
+    CHECK(next_track(ui, KUI_WHAT_WHEEL, &m) && m.value == 3, "the wheel: 3 lines");
+    track_event(ui, KUI_EV_WHEEL, r.x + 5, r.y + 5, 0, -100000);
+    CHECK(next_track(ui, KUI_WHAT_WHEEL, &m) && m.value == -100, "a wild wheel is held to 100");
+
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 5, r.y + 5, 0, 0);
+    kui_message(ui, &m);
+    struct gfx_rect b = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("b")));
+    track_event(ui, KUI_EV_POINTER_MOVE, b.x + 2, b.y + 2, 0, 0);
+    CHECK(next_track(ui, KUI_WHAT_LEAVE, &m), "moving off it: leave");
+    CHECK(!kui_message(ui, &m), "the button sends nothing for a move");
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 5, r.y + 5, 0, 0);
+    kui_message(ui, &m);
+    struct kui_event gone = { .size = sizeof gone, .kind = KUI_EV_POINTER_LEAVE };
+    kui_event(ui, &gone);
+    CHECK(next_track(ui, KUI_WHAT_LEAVE, &m), "the pointer left the window: leave");
+
+    /* removed while held: nothing more, nothing broken */
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 5, r.y + 5, 20000, 0);
+    kui_message(ui, &m);
+    kui_begin(ui, 300, 200);
+    kui_end(ui);
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 30, r.y + 5, 0, 0);
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 30, r.y + 5, 0, 0);
+    CHECK(!kui_message(ui, &m), "a removed element sends nothing");
+    kui_destroy(ui);
+
+    /* no message: no tracking; it is an ordinary quiet custom element */
+    ui = new_ui();
+    track_view(ui, 0);
+    track_event(ui, KUI_EV_POINTER_MOVE, r.x + 10, r.y + 5, 0, 0);
+    track_event(ui, KUI_EV_POINTER_DOWN, r.x + 10, r.y + 5, 1000, 0);
+    track_event(ui, KUI_EV_POINTER_UP, r.x + 10, r.y + 5, 1010, 0);
+    CHECK(!kui_message(ui, &m), "a custom without a message doesn't track");
+    kui_destroy(ui);
+
+    /* on another kind the flag is dropped: a button still clicks */
+    ui = new_ui();
+    kui_begin(ui, 300, 200);
+    kui_button(ui, "B", KUI_KEY("b"), .msg = 9, .flags = KUI_TRACK);
+    kui_end(ui);
+    b = rect_of(ui, kui_child_id(root_id(), kui_key("b")));
+    track_event(ui, KUI_EV_POINTER_MOVE, b.x + 2, b.y + 2, 0, 0);
+    track_event(ui, KUI_EV_POINTER_DOWN, b.x + 2, b.y + 2, 1000, 0);
+    track_event(ui, KUI_EV_POINTER_UP, b.x + 2, b.y + 2, 1010, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 9 && m.what != KUI_WHAT_DOWN, "a button keeps clicking");
+    CHECK(!kui_message(ui, &m), "and sends nothing else");
+    kui_destroy(ui);
+}
+
 static bool read_theme(const char *path, struct kui_theme *out)
 {
     FILE *f = fopen(path, "rb");
@@ -3111,6 +3234,7 @@ int main(int argc, char **argv)
     test_shortcuts();
     test_access_keys(&dark);
     test_tk4(&dark);
+    test_track();
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

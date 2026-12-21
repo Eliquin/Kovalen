@@ -68,6 +68,7 @@ A layout file writes each as an attribute; "bindable" ones may be
 | `shortcut` | keys (Ctrl+S, F5) | - |  | the window's keys that press it: Ctrl+S, F5, Delete |
 | `multi` | true or false | false |  | a list where several items can be chosen (Ctrl, Shift, Ctrl+A) |
 | `font-size` | whole number, 0 to 200 | 0 |  | points: the font's style at this size (0: the font token's size) |
+| `track` | true or false | false |  | a custom element with a msg gets its pointer: hover, press (double-clicks), drag, release, wheel |
 | `source` (template parts) | one of: none label detail | none |  | a text part shows the control's label or detail (or its own text=) |
 | `part` (template parts) | any of: ring up down reveal no-ring | - |  | what the part is to its control: the focus ring goes round it; pressing it steps up or down; holding it reveals a password; the template shows focus itself |
 | `bind` (template parts) | any of: background border color radius font visible | - |  | the control's own style properties that land on this part |
@@ -163,7 +164,7 @@ Drawn by the program (a painter): put a slot in a file.
 - In layout files: no
 - Sends: pressed (when focusable)
 - States: hot pressed focused
-- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`
+- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`, `track`
 
 ### box
 

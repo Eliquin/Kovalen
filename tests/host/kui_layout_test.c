@@ -751,6 +751,7 @@ static void test_refusals(void)
     REFUSED(HEAD "<button shortcut=\"Hyper+Q\"/></kui-layout>", 2, "keys such as");
     REFUSED(HEAD "<button shortcut=\"Ctrl+Tab\"/></kui-layout>", 2, "keys such as");
     REFUSED(HEAD "<row multi=\"true\"/></kui-layout>", 2, "no property");
+    REFUSED(HEAD "<row track=\"true\"/></kui-layout>", 2, "no property");
     REFUSED(HEAD "<row background=\"blue\"/></kui-layout>", 2, "colour token");
     REFUSED(HEAD "<button variant=\"huge\"/></kui-layout>", 2, "one of");
     REFUSED(HEAD "<button key=\"a b\"/></kui-layout>", 2, "a name is");

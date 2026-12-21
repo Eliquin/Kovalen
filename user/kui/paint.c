@@ -524,6 +524,7 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
             int32_t radius = kui__px(ui, 12);
             gfx_draw_shadow(s, n->r, radius, kui__px(ui, 18), ui->theme.color[KUI_C_DIALOG_SHADOW]);
             gfx_fill_round_rect(s, n->r, radius, ui->theme.color[KUI_C_DIALOG]);
+            gfx_draw_round_rect(s, n->r, radius, 1, ui->theme.color[KUI_C_DIALOG_BORDER]);
         } else {
             gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
             int32_t radius = kui__px(ui, n->p.variant == KUI_LAYER_TOOLTIP ? 6

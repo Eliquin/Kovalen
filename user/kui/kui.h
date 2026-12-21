@@ -338,7 +338,12 @@ enum kui_button_style {
 #define KUI_FOCUSABLE  (1u << 3)        /* a custom element takes the keyboard */
 #define KUI_MULTI      (1u << 4)        /* a list: several items can be chosen
                                            (TK3c; see "several at once")      */
-#define KUI_FLAG_MASK  0x1Fu
+#define KUI_TRACK      (1u << 5)        /* a custom element with a .msg follows
+                                           the pointer itself (TK4): moves,
+                                           presses (with double-clicks),
+                                           drags, releases and the wheel come
+                                           as messages (KUI_WHAT_HOVER ...)  */
+#define KUI_FLAG_MASK  0x3Fu
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1013,6 +1018,18 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * modifiers; or typed text in .text. */
 #define KUI_WHAT_KEY      10
 #define KUI_WHAT_TEXT     11
+/* TK4: a KUI_TRACK custom element's pointer, .x and .y in the element (a
+ * drag's may be outside it): */
+#define KUI_WHAT_HOVER    12            /* the pointer moved over it          */
+#define KUI_WHAT_LEAVE    13            /* ... and left it                    */
+#define KUI_WHAT_DOWN     14            /* the button went down on it; .last:
+                                           1, or 2 for a double-click        */
+#define KUI_WHAT_DRAG     15            /* moved with the button held         */
+#define KUI_WHAT_UP       16            /* let go; .value 1 if over it (a click
+                                           when it didn't move), 0 elsewhere
+                                           or when the window lost the keys  */
+#define KUI_WHAT_WHEEL    17            /* the wheel over it: .value lines (+
+                                           down)                              */
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1184,10 +1201,11 @@ struct kui_app_def {
                                            come to update as this message
                                            (KUI_WHAT_KEY, KUI_WHAT_TEXT); 0:
                                            they are dropped                 */
-    /* TK4: called once with the app's ui before its first frame, to add
-     * its style classes and templates or install layout files; a
-     * negative return stops the app (kui_app_create returns it) */
-    int         (*setup)(kui_ui *ui, void *user);
+    /* TK4: called once before the first frame, to add the app's style
+     * classes and templates (kui_app_ui), install layout files and start
+     * its timers; a negative return stops the app (kui_app_create returns
+     * it) */
+    int         (*setup)(struct kui_app *app, void *user);
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if

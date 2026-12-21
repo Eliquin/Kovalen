@@ -390,6 +390,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.shortcut = 0;
     if (n->kind != KUI_LIST)
         n->p.flags &= ~KUI_MULTI;
+    if (n->kind != KUI_CUSTOM || n->p.msg == 0)
+        n->p.flags &= ~KUI_TRACK;       /* only a custom with a message tracks */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -1446,6 +1448,23 @@ static bool post(struct kui_ui *ui, const struct kui_msg *m)
     return true;
 }
 
+/* A KUI_TRACK custom element's pointer message (TK4): (x, y) in the
+ * window, given in the element. */
+static bool tracked(const struct kui_ui *ui, int32_t i)
+{
+    return i != KUI_NONE && (ui->nodes[i].p.flags & KUI_TRACK) != 0;
+}
+
+static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
+                      int64_t value, int64_t last)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                         .source = KUI_SOURCE_PERSON, .what = what, .x = x - n->r.x,
+                         .y = y - n->r.y, .value = value, .last = last };
+    post(ui, &m);
+}
+
 static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t agent,
                   int32_t x, int32_t y)
 {
@@ -2271,6 +2290,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     case KUI_EV_POINTER_MOVE: {
         /* dragging a slider: it follows the pointer, wherever it is */
         int32_t held = node_of(ui, ui->pressed);
+        if (tracked(ui, held)) {        /* a tracked element: its drag */
+            track_msg(ui, held, KUI_WHAT_DRAG, e->x, e->y, 0, 0);
+            result |= KUI_HANDLED;
+            break;
+        }
         if (held != KUI_NONE && ui->nodes[held].kind == KUI_SLIDER) {
             ui->hot = ui->pressed;
             slide(ui, held, slider_value_at(ui, &ui->nodes[held], e->x), KUI_SOURCE_PERSON, 0);
@@ -2291,6 +2315,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             break;
         }
         int32_t i = target_at(ui, e->x, e->y);
+        int32_t was = node_of(ui, ui->hot);
+        if (tracked(ui, was) && was != i)
+            track_msg(ui, was, KUI_WHAT_LEAVE, e->x, e->y, 0, 0);
+        if (tracked(ui, i))
+            track_msg(ui, i, KUI_WHAT_HOVER, e->x, e->y, 0, 0);
         ui->hot = i != KUI_NONE ? ui->nodes[i].id : 0;
         int32_t part = action_part_at(ui, i, e->x, e->y);
         ui->over = part != KUI_NONE ? ui->nodes[part].id : 0;
@@ -2299,6 +2328,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_POINTER_LEAVE:
+        if (tracked(ui, node_of(ui, ui->hot)))
+            track_msg(ui, node_of(ui, ui->hot), KUI_WHAT_LEAVE, e->x, e->y, 0, 0);
         ui->hot = 0;
         tip_hide(ui);
         ui->tip_over = ui->tip_blocked = 0;
@@ -2342,6 +2373,14 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->slid = sp->id;
                 ui->slid_value = sp->p.value;
             }
+            if (tracked(ui, i)) {       /* its press, with the clicks so far */
+                kui_id last_click = ui->click_id;
+                bool twice = !double_click(ui, i, e) && last_click == ui->nodes[i].id &&
+                             ui->click_id == 0;
+                track_msg(ui, i, KUI_WHAT_DOWN, e->x, e->y, 0, twice ? 2 : 1);
+                result |= KUI_HANDLED;
+                break;
+            }
             if (double_click(ui, i, e)) {
                 edited = true;          /* a word chosen, or an item activated */
                 result |= KUI_HANDLED;
@@ -2367,6 +2406,13 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             break;
         int32_t i = target_at(ui, e->x, e->y);
         ui->reveal = 0;
+        int32_t held = node_of(ui, ui->pressed);
+        if (tracked(ui, held)) {        /* let go, wherever the pointer is */
+            track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
+            ui->pressed = 0;
+            result |= KUI_HANDLED;
+            break;
+        }
         if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
             ui->nodes[i].kind != KUI_SLIDER &&    /* a slider sent while dragged */
             ui->nodes[i].kind != KUI_SPLITTER &&
@@ -2389,6 +2435,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         tip_hide(ui);
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
         int32_t under = target_at(ui, e->x, e->y);
+        if (tracked(ui, under) && delta != 0) {     /* the element's own wheel */
+            track_msg(ui, under, KUI_WHAT_WHEEL, e->x, e->y, delta, 0);
+            result |= KUI_HANDLED;
+            break;
+        }
         if (under != KUI_NONE && ui->nodes[under].kind == KUI_TEXTAREA && delta != 0) {
             struct kui_edit *ed = kui__edit_of(ui, under);
             if (ed != NULL) {               /* kept in range by kui__edit_scroll */
@@ -2560,6 +2611,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_FOCUS_LOST:
+        if (tracked(ui, node_of(ui, ui->pressed))) {    /* a drag ends, nowhere */
+            const struct kui_node *t = &ui->nodes[node_of(ui, ui->pressed)];
+            track_msg(ui, node_of(ui, ui->pressed), KUI_WHAT_UP, t->r.x, t->r.y, 0, 0);
+        }
         tip_hide(ui);
         ui->tip_over = ui->tip_blocked = 0;
         ui->menu_hover = 0;

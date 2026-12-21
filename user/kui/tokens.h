@@ -100,7 +100,8 @@
     X(FLYOUT_SHADOW,       "flyout-shadow",       0x80000000u)      \
     X(DIALOG_SHADOW,       "dialog-shadow",       0x90000000u)      \
     X(TAB_CHOSEN,          "tab-chosen",          0x1CFFFFFFu)      \
-    X(EMPTY_GLYPH,         "empty-glyph",         0xFF555558u)
+    X(EMPTY_GLYPH,         "empty-glyph",         0xFF555558u)      \
+    X(DIALOG_BORDER,       "dialog-border",       0xA0606060u)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

@@ -1,6 +1,7 @@
 /*
- * views.c - drawing the Calendar app: the tool bar, the month, week and
- * day views, the search results and the message banner.
+ * views.c - drawing the Calendar's body: the month, week and day views
+ * and the search results (the tool bar, the banner and the dialogs are
+ * toolkit elements: main.c, editor.c).
  *
  *  [Today] [<] [>]  December 2026            [Month|Week|Day] [Search..] [+ New event]
  *  ---------------------------------------------------------------------------------
@@ -8,17 +9,18 @@
  *   49  30      1       2       3      (4)      5       6        <- today in a circle
  *               . 09:00 Standup        Holiday                   <- events as chips
  *
- * The whole window is painted at once whenever something changes (it is
- * small, and nothing animates). While painting, every clickable thing is
- * recorded as a TARGET with the rectangle it was drawn in (target_add);
- * a click is then looked up in that list, so what you click is exactly
- * what you see - there is no second copy of the layout to get wrong.
+ * The body is one custom element (paint_body, its painter) that follows
+ * the pointer itself (KUI_TRACK). While painting, every clickable thing
+ * is recorded as a TARGET with the rectangle it was drawn in
+ * (target_add); a click is then looked up in that list (body_hit), so
+ * what you click is exactly what you see - there is no second copy of
+ * the layout to get wrong. Coordinates are the window's: the body starts
+ * under the tool bar (TOOLBAR_H).
  */
 #include "calapp.h"
 
 #define OCC_MAX     600                 /* occurrences shown in one view   */
 #define CHIP_H      18
-#define BANNER_H    30
 #define HEADER_H    48                  /* week view: the days' names      */
 #define ALLDAY_ROW  22
 
@@ -45,7 +47,29 @@ static int64_t today_day(void)
     return cal_day_number(app.today);
 }
 
-static int32_t banner_height(void)
+static void target_add(enum target_kind kind, int index, int64_t day, uint32_t id,
+                       struct gfx_rect r)
+{
+    if (app.target_count >= TARGETS_MAX)
+        return;                             /* (far more than fit on screen) */
+    struct target *t = &app.targets[app.target_count++];
+    t->kind = kind;
+    t->index = index;
+    t->day = day;
+    t->id = id;
+    t->rect = r;
+}
+
+struct target body_hit(int32_t x, int32_t y)
+{
+    for (int i = app.target_count - 1; i >= 0; i--)     /* the last drawn is on top */
+        if (gfx_rect_contains(app.targets[i].rect, x, y))
+            return app.targets[i];
+    struct target none = { T_NONE, 0, 0, 0, { 0, 0, 0, 0 } };
+    return none;
+}
+
+int32_t banner_height(void)
 {
     if (app.message[0] != '\0')
         return BANNER_H;
@@ -67,82 +91,9 @@ static void time_range(const struct cal_event *e, char *out, size_t size)
     snprintf(out, size, "%s\xE2\x80\x93%s", a, b);
 }
 
-/* ------------------------------------------------------------ tool bar -- */
-
 static unsigned hot(enum target_kind kind, int index)
 {
     return app.hover.kind == kind && app.hover.index == index ? LOOK_HOT : 0;
-}
-
-static void title_text(char *out, size_t size)
-{
-    if (app.search.length > 0) {
-        strlcpy(out, "Search", size);
-        return;
-    }
-    if (app.view == VIEW_MONTH) {
-        snprintf(out, size, "%s %d", cal_month_name(app.selected.month), (int)app.selected.year);
-    } else if (app.view == VIEW_WEEK) {
-        struct cal_date a = calapp_week_start(app.selected), b = cal_add_days(a, 6);
-        if (a.year != b.year)
-            snprintf(out, size, "%u %s %d \xE2\x80\x93 %u %s %d", a.day, cal_month_short(a.month),
-                     (int)a.year, b.day, cal_month_short(b.month), (int)b.year);
-        else
-            snprintf(out, size, "%u %s \xE2\x80\x93 %u %s %d", a.day, cal_month_short(a.month),
-                     b.day, cal_month_short(b.month), (int)b.year);
-    } else {
-        /* "Fri 4 December 2026": the header below says "Friday". */
-        snprintf(out, size, "%s %u %s %d", cal_weekday_short(cal_weekday(app.selected)),
-                 app.selected.day, cal_month_name(app.selected.month), (int)app.selected.year);
-    }
-}
-
-static void draw_toolbar(struct gfx_surface *s)
-{
-    int32_t w = s->width;
-    gfx_fill_rect(s, gfx_rect_make(0, 0, w, TOOLBAR_H), LOOK_TOOLBAR);
-    look_separator(s, 0, TOOLBAR_H - 1, w);
-    int32_t y = (TOOLBAR_H - LOOK_BUTTON_H) / 2;
-
-    struct gfx_rect r = gfx_rect_make(12, y, look_button_width("Today"), LOOK_BUTTON_H);
-    look_button(s, r, "Today", LOOK_BUTTON_NORMAL, hot(T_TODAY, 0));
-    target_add(T_TODAY, 0, 0, 0, r);
-    int32_t x = r.x + r.w + 6;
-    for (int side = 0; side < 2; side++) {
-        struct gfx_rect a = gfx_rect_make(x, y, 30, LOOK_BUTTON_H);
-        enum target_kind k = side == 0 ? T_PREV : T_NEXT;
-        uint32_t ink = look_button(s, a, NULL, LOOK_BUTTON_FLAT, hot(k, 0));
-        look_chevron(s, (float)a.x + 15.0f, (float)a.y + 15.0f, side == 0 ? 2 : 3, ink);
-        target_add(k, 0, 0, 0, a);
-        x += 32;
-    }
-
-    /* From the right: + New event, the search box, the view tabs. */
-    int32_t right = w - 12;
-    int32_t nw = look_button_width("+ New event");
-    struct gfx_rect n = gfx_rect_make(right - nw, y, nw, LOOK_BUTTON_H);
-    look_button(s, n, "+ New event", LOOK_BUTTON_PRIMARY, hot(T_NEW, 0));
-    target_add(T_NEW, 0, 0, 0, n);
-    int32_t sw = w >= 900 ? 200 : w >= 760 ? 150 : 110;
-    struct gfx_rect sr = gfx_rect_make(n.x - 10 - sw, y, sw, LOOK_FIELD_H);
-    field_draw(s, sr, &app.search, "Search events",
-               (app.search_focus && !app.editor.open ? LOOK_FOCUS : 0) | hot(T_SEARCH, 0));
-    target_add(T_SEARCH, 0, 0, 0, sr);
-    static const char *const names[VIEW_COUNT] = { "Month", "Week", "Day" };
-    int32_t tx = sr.x - 12 - 3 * 62;
-    for (int v = 0; v < VIEW_COUNT; v++) {
-        struct gfx_rect t = gfx_rect_make(tx + v * 62, y, 60, LOOK_BUTTON_H);
-        look_tab(s, t, names[v],
-                 (app.view == (enum view)v && app.search.length == 0 ? LOOK_ON : 0) | hot(T_VIEW, v));
-        target_add(T_VIEW, v, 0, 0, t);
-    }
-
-    char title[80];
-    title_text(title, sizeof title);
-    int32_t title_w = tx - 16 - (x + 8);
-    if (title_w > 40)
-        gfx_draw_text_in(s, look_font(LOOK_FONT_TITLE), gfx_rect_make(x + 8, 0, title_w, TOOLBAR_H),
-                         title, GFX_ALIGN_LEFT, LOOK_TEXT);
 }
 
 /* ---------------------------------------------------------- month view -- */
@@ -268,12 +219,12 @@ static void draw_month(struct gfx_surface *s, struct gfx_rect body)
 
 /* ------------------------------------------------------ week/day views -- */
 
-void grid_layout(struct gfx_surface *s, struct grid *g)
+void grid_layout(struct grid *g)
 {
     g->days = app.view == VIEW_DAY ? 1 : 7;
     g->first = cal_day_number(app.view == VIEW_DAY ? app.selected : calapp_week_start(app.selected));
     g->x = GUTTER_W;
-    g->w = s->width - GUTTER_W - 12;
+    g->w = app.width - GUTTER_W - 12;
     if (g->w < g->days)
         g->w = g->days;
     g->header_y = TOOLBAR_H;
@@ -294,7 +245,7 @@ void grid_layout(struct gfx_surface *s, struct grid *g)
         rows = 3;
     g->allday_h = rows * ALLDAY_ROW + 8;
     g->top = g->allday_y + g->allday_h + 1;
-    g->bottom = s->height - banner_height();
+    g->bottom = app.height - banner_height();
     if (g->bottom < g->top + 20)
         g->bottom = g->top + 20;
 }
@@ -313,10 +264,10 @@ int grid_column_at(const struct grid *g, int32_t x)
     return c < g->days ? c : -1;
 }
 
-void clamp_scroll(struct gfx_surface *s)
+void clamp_scroll(void)
 {
     struct grid g;
-    grid_layout(s, &g);
+    grid_layout(&g);
     int32_t max = 24 * HOUR_H - (g.bottom - g.top);
     if (app.scroll > max)
         app.scroll = max;
@@ -417,7 +368,7 @@ static void draw_timed(struct gfx_surface *s, const struct grid *g, int column, 
 static void draw_week(struct gfx_surface *s)
 {
     struct grid g;
-    grid_layout(s, &g);
+    grid_layout(&g);
     int32_t col_w = g.w / g.days;
     int64_t today = today_day();
     const struct gfx_font *small = look_font(LOOK_FONT_SMALL);
@@ -450,7 +401,7 @@ static void draw_week(struct gfx_surface *s)
         gfx_draw_text_in(s, small, gfx_rect_make(0, g.header_y, GUTTER_W, HEADER_H), wk,
                          GFX_ALIGN_CENTER, LOOK_TEXT_3);
     }
-    look_separator(s, 0, g.allday_y - 1, s->width);
+    look_separator(s, 0, g.allday_y - 1, app.width);
 
     /* The all-day strip. */
     gfx_draw_text_in(s, small, gfx_rect_make(0, g.allday_y, GUTTER_W - 6, ALLDAY_ROW + 8), "all day",
@@ -485,10 +436,10 @@ static void draw_week(struct gfx_surface *s)
                              more, GFX_ALIGN_RIGHT, LOOK_TEXT_2);
         }
     }
-    look_separator(s, 0, g.top - 1, s->width);
+    look_separator(s, 0, g.top - 1, app.width);
 
     /* The time grid, clipped to its area and scrolled. */
-    struct gfx_rect area = gfx_rect_make(0, g.top, s->width, g.bottom - g.top);
+    struct gfx_rect area = gfx_rect_make(0, g.top, app.width, g.bottom - g.top);
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, gfx_rect_intersect(saved, area));
     for (int c = 0; c < g.days; c++) {
@@ -558,7 +509,7 @@ static void draw_results(struct gfx_surface *s, struct gfx_rect body)
     static int match[CAL_EVENTS_MAX];
     int n = 0;
     for (int i = 0; i < app.store.count; i++) {
-        if (!calapp_matches(&app.store.events[i], app.search.text))
+        if (!calapp_matches(&app.store.events[i], app.search))
             continue;
         const struct cal_event *e = &app.store.events[i];
         int j = n++;
@@ -574,7 +525,7 @@ static void draw_results(struct gfx_surface *s, struct gfx_rect body)
     const struct gfx_font *bold = look_font(LOOK_FONT_BOLD), *small = look_font(LOOK_FONT_SMALL);
     if (n == 0) {
         char text[FIELD_MAX + 40];
-        snprintf(text, sizeof text, "No events match \"%s\"", app.search.text);
+        snprintf(text, sizeof text, "No events match \"%s\"", app.search);
         gfx_draw_text_in(s, look_font(LOOK_FONT_MEDIUM),
                          gfx_rect_make(body.x, body.y + 60, body.w, 24), text, GFX_ALIGN_CENTER,
                          LOOK_TEXT_2);
@@ -616,56 +567,34 @@ static void draw_results(struct gfx_surface *s, struct gfx_rect body)
 
 /* ------------------------------------------------------------- banner -- */
 
-static void draw_banner(struct gfx_surface *s)
+void banner_text(char *text, size_t size)
 {
-    int32_t h = banner_height();
-    if (h == 0)
-        return;
-    struct gfx_rect r = gfx_rect_make(0, s->height - h, s->width, h);
-    gfx_fill_rect(s, r, gfx_mix(LOOK_WARNING, LOOK_WINDOW, 0x40));
-    look_separator(s, 0, r.y, r.w);
-    char text[256];
     if (app.message[0] != '\0')
-        strlcpy(text, app.message, sizeof text);
+        strlcpy(text, app.message, size);
     else if (app.load_error < 0)
-        snprintf(text, sizeof text, "Your calendar (%s) couldn't be read: %s.", CAL_EVENTS_FILE,
+        snprintf(text, size, "Your calendar (%s) couldn't be read: %s.", CAL_EVENTS_FILE,
                  error_name(-app.load_error));
     else
-        snprintf(text, sizeof text,
+        snprintf(text, size,
                  "%d line%s of %s couldn't be read (the first is line %d); %s kept as %s.",
                  app.store.skipped, app.store.skipped == 1 ? "" : "s", CAL_EVENTS_FILE,
                  app.store.first_bad_line, app.store.skipped == 1 ? "it is" : "they are",
                  app.store.skipped == 1 ? "it is" : "they are");
-    gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), gfx_rect_make(14, r.y, r.w - 60, r.h), text,
-                     GFX_ALIGN_LEFT, LOOK_TEXT);
-    struct gfx_rect x = gfx_rect_make(r.w - 38, r.y + 3, 28, 24);
-    look_hover(s, x, 5, hot(T_BANNER_CLOSE, 0));
-    float cx = (float)x.x + 14.0f, cy = (float)x.y + 12.0f;
-    gfx_draw_line_smooth(s, cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.6f, LOOK_TEXT);
-    gfx_draw_line_smooth(s, cx - 4.5f, cy + 4.5f, cx + 4.5f, cy - 4.5f, 1.6f, LOOK_TEXT);
-    target_add(T_BANNER_CLOSE, 0, 0, 0, x);
 }
 
 /* --------------------------------------------------------------- paint -- */
 
-void paint(struct gfx_surface *s)
+void paint_body(struct gfx_surface *s, struct gfx_rect body)
 {
     app.target_count = 0;
-    gfx_reset_clip(s);
-    gfx_clear(s, LOOK_WINDOW);
-    draw_toolbar(s);
-    struct gfx_rect body = gfx_rect_make(0, TOOLBAR_H, s->width,
-                                         s->height - TOOLBAR_H - banner_height());
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, gfx_rect_intersect(saved, body));
-    if (app.search.length > 0)
+    gfx_fill_rect(s, body, LOOK_WINDOW);
+    if (app.search[0] != '\0')
         draw_results(s, body);
     else if (app.view == VIEW_MONTH)
         draw_month(s, body);
     else
         draw_week(s);
     s->clip = saved;
-    draw_banner(s);
-    if (app.editor.open)
-        editor_paint(s);
 }

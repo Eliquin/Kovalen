@@ -115,7 +115,7 @@ static struct kui_props props(struct reader *r)
 {
     struct kui_props p = { .size = sizeof p };
     uint8_t has = byte(r);
-    p.flags = byte(r) & 0x3F;                       /* one undefined bit too */
+    p.flags = byte(r) & 0x7F;                       /* one undefined bit too */
     if (has & 1)
         p.key = kui_key_n("k", byte(r) & 7);        /* small: duplicates happen */
     if (has & 2) {
