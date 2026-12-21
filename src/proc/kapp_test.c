@@ -801,3 +801,122 @@ KTEST(tcc_installed_as_an_app_compiles_c_on_kovalen)
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
 }
+
+/*
+ * Apps written in Lua (TK6; docs/APPS-SDK.md "Apps in Lua"): the samples'
+ * packages carry the runner, kui-lua, as each app's own program next to
+ * main.lua. Installed, each runs its self-test (the window drawn headless,
+ * its golden picture, undo, an agent's step) as an ordinary app. The
+ * script is part of the app's identity: changed behind the system's back,
+ * the app is refused like any other. The app's program takes no script
+ * of the caller's. /bin/kui-lua, the developer's runner, runs a script
+ * given to it as a program of its own.
+ */
+static const char lua_dev_script[] =
+    "local app = { title = 'KTEST' }\n"
+    "function app.init() return { n = 0 } end\n"
+    "function app.view(ui, s)\n"
+    "  ui:column({ key = 'top' }, function()\n"
+    "    ui:button('Add', { key = 'add', msg = 'add' })\n"
+    "    ui:text('n=' .. s.n, { key = 'n' })\n"
+    "  end)\n"
+    "end\n"
+    "function app.update(s, msg) if msg.name == 'add' then s.n = s.n + 1 end end\n"
+    "function app.selftest(t)\n"
+    "  t:press('top/add'); t:press('top/add')\n"
+    "  t:check(t:state().n == 2, 'two presses')\n"
+    "  t:check(t:meaning():find('n=2') ~= nil, 'the meaning tree')\n"
+    "end\n"
+    "return app\n";
+
+KTEST(lua_apps_install_from_kapp_and_pass_their_selftests)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/names.txt", &info) < 0) {
+        kprintf("(no packages on a host-made disk: nothing to test)\n");
+        return;
+    }
+    /* the GNUmakefile makes them with the rest: missing is a failure */
+    KCHECK_EQ(vfs_stat(KAPPS "/lua-counter.kapp", &info), 0);
+    KCHECK_EQ(vfs_stat(KAPPS "/lua-todo.kapp", &info), 0);
+    KCHECK_EQ(vfs_stat(KAPPS "/lua-template.kapp", &info), 0);
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+
+    /* installed, each passes its own self-test as an app */
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/lua-counter.kapp", "--yes"), 0);
+    KCHECK(said("installed"));
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/lua-todo.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/lua-template.kapp", "--yes"), 0);
+    KCHECK_EQ(entries(), 3);
+    /* the runner as the program, and the notices of what it is built from */
+    KCHECK_EQ(vfs_stat(APPS "/lua-counter/lua-counter", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/lua-counter/main.lua", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/lua-counter/licenses/lua.txt", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/lua-counter/licenses/musl.txt", &info), 0);
+    KCHECK_RUN(RUN(CRED_USER, "lua-counter", "--selftest"), 0);
+    KCHECK(said("kui-lua selftest:") && said(", 0 failed"));
+    KCHECK_RUN(RUN(CRED_USER, "lua-todo", "--selftest"), 0);
+    KCHECK(said("kui-lua selftest:") && said(", 0 failed"));
+    /* the template's self-test opens "main.lua" by its plain name: the
+     * runner starts an app in its own folder, not the caller's */
+    KCHECK_RUN(RUN(CRED_USER, "lua-template", "--selftest"), 0);
+    KCHECK(said("kui-lua selftest:") && said(", 0 failed"));
+
+    /* the app's program runs its own main.lua and nothing else */
+    KCHECK(put_file("/tmp/ktlua-dev.lua", lua_dev_script, sizeof lua_dev_script - 1));
+    KCHECK_RUN(RUN(CRED_USER, "lua-counter", "/tmp/ktlua-dev.lua", "--selftest"), 2);
+    KCHECK(said("usage"));
+
+    /* its script is part of what was installed: changed, refused */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(APPS "/lua-todo/main.lua", FILE_WRITE, &f), 0);
+    if (f != NULL) {
+        vfs_write(f, "x=", 2);                      /* main.lua starts "--": now not */
+        vfs_close(f);
+    }
+    KCHECK_EQ(RUN(CRED_USER, "lua-todo", "--selftest"), -EUNTRUSTED);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/lua-todo.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_USER, "lua-todo", "--selftest"), 0);
+
+    /* the developer's runner: any script, as itself */
+    KCHECK_RUN(RUN(CRED_USER, "kui-lua", "/tmp/ktlua-dev.lua", "--selftest"), 0);
+    KCHECK(said(", 0 failed"));
+    KCHECK_RUN(RUN(CRED_USER, "kui-lua", "/tmp/ktlua-nosuch.lua", "--selftest"), 2);
+    KCHECK(said("can't read"));
+    KCHECK_RUN(RUN(CRED_USER, "kui-lua"), 2);
+    KCHECK(said("usage"));
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "lua-counter", "--delete-data", "--yes"),
+               0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "lua-todo", "--delete-data", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "lua-template", "--delete-data", "--yes"),
+               0);
+    KCHECK_EQ(entries(), 0);
+    vfs_unlink("/tmp/ktlua-dev.lua");
+
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}

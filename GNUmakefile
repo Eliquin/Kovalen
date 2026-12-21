@@ -147,6 +147,8 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/kui/*.c)) \
+                    build/user/kui/run/kovalen.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/fileops/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/libkovalen.a
@@ -158,17 +160,18 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest
+                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
-# for video), and muslwindow, the window-and-sound demo of the bridge.
+# for video), muslwindow, the window-and-sound demo of the bridge, and
+# kui-lua, the runner of apps written in Lua (TK6).
 # The Video Player is not here: it is an app of its own repository,
 # Kovalen-apps, built against `make app-sdk` (user/musl/sdk.mk) and
 # installed as video.kapp, with FFmpeg's and dav1d's notices inside. So
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
@@ -187,6 +190,10 @@ DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
 # every boot file: a font file changed on the stick is left out, and the
 # programs fall back to their built-in fonts (user/gfx/fonts.c).
 FONTS        := $(sort $(wildcard res/fonts/*.kfp))
+# Kovalen UI's themes, shown as /res/themes (user/kui/theme.h; the format
+# is at the top of dark.theme). Hash checked like every boot file; a theme
+# that is missing or refused leaves programs on the built-in dark theme.
+THEMES       := $(sort $(wildcard res/themes/*.theme))
 # Service files, shown as /res/services: what initk (process 1) starts
 # (docs/SERVICES.md section 4). They come from the boot image, so they are
 # hash checked like every boot file: a service file changed on the stick
@@ -225,7 +232,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest locktest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -375,6 +382,13 @@ build/user/wm/%.o: user/wm/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
+# Kovalen UI, the toolkit (user/kui; docs/TOOLKIT.md). Static in the user
+# library until API 1.0 (TK8).
+build/user/kui/%.o: user/kui/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
 # Files' core (paths, listings, copying, the Trash, drag and drop rules),
 # shared with the desktop: user/fileops/fileops.h.
 build/user/fileops/%.o: user/fileops/%.c GNUmakefile
@@ -466,6 +480,9 @@ define make_conf
 	@for font in $(notdir $(FONTS)); do \
 	    echo "    module_path: boot():/boot/res/fonts/$$font" >> $(2).modules; \
 	done
+	@for theme in $(notdir $(THEMES)); do \
+	    echo "    module_path: boot():/boot/res/themes/$$theme" >> $(2).modules; \
+	done
 	@for service in $(notdir $(SERVICES)); do \
 	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
 	done
@@ -527,6 +544,8 @@ define make_files_list
 	       printf '%s  /boot/res/defaults/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FONTS); do \
 	       printf '%s  /boot/res/fonts/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(THEMES); do \
+	       printf '%s  /boot/res/themes/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(SERVICES); do \
 	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(CERTS) $(if $(filter %/tlstest,$(1)),$(TEST_CERTS)); do \
@@ -541,7 +560,7 @@ define make_hashes
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
 	@mv -f $@.new $@
 endef
-HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(CERTS) $(TEST_CERTS) \
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(THEMES) $(SERVICES) $(CERTS) $(TEST_CERTS) \
                 $(LICENSES) $(FIRMWARE) \
                 build/firmware.list GNUmakefile
 
@@ -642,6 +661,8 @@ define make_iso
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
 	$(if $(FONTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/fonts && \
 	    cp $(FONTS) $(call iso_root_of,$(2))/boot/res/fonts/)
+	$(if $(THEMES),@mkdir -p $(call iso_root_of,$(2))/boot/res/themes && \
+	    cp $(THEMES) $(call iso_root_of,$(2))/boot/res/themes/)
 	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
 	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
 	@mkdir -p $(call iso_root_of,$(2))/boot/res/certs && \
@@ -662,7 +683,7 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(SERVICES) $(LICENSES) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FONTS) $(THEMES) $(SERVICES) $(LICENSES) \
               $(CERTS) $(TEST_CERTS) \
               $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
@@ -860,6 +881,8 @@ include tools/fuzz/acpica/fuzz.mk
 # ... and of the boot folder's readers (the list of hashes, the bootloader's
 # answers); adds fuzz-boot-quick to `make test`.
 include tools/fuzz/boot/fuzz.mk
+# ... and of Kovalen UI's theme reader; adds fuzz-kui-quick to `make test`.
+include tools/fuzz/kui/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1004,6 +1027,58 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/fonts.kfp
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
+
+# Kovalen UI's themes (tests/host/kui_test.c): dark.theme gives exactly the
+# built-in values, light.theme is complete and readable (WCAG AA), and each
+# kind of bad file is refused with its line.
+KUI_HOST_SOURCES := tests/host/kui_test.c user/kui/theme.c
+build/host/kui_test: $(KUI_HOST_SOURCES) user/kui/theme.h user/kui/tokens.h user/kui/sys.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Iuser $(KUI_HOST_SOURCES) -lm -o $@
+# ... and its core (tests/host/kui_core_test.c): layout to the pixel, ids,
+# the diff (painting only the damage equals painting everything), input,
+# actions, limits, the meaning tree, and the sample window's golden images
+# in both themes at 100% and 150% (written to build/golden as PNGs).
+KUI_CORE_HOST_SOURCES := tests/host/kui_core_test.c tests/host/kui_host_fonts.c \
+                         $(wildcard user/kui/*.c) \
+                         user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
+                         user/gfx/font.c user/gfx/fontpack.c user/gfx/damage.c user/gfx/bmp.c
+build/host/kui_core_test: $(KUI_CORE_HOST_SOURCES) $(wildcard user/kui/*.h) user/programs/kuitest_sample.h \
+                          user/programs/kui_examples.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(KUI_CORE_HOST_SOURCES) -lm -pthread -o $@
+# ... and its catalogue and layout files (tests/host/kui_layout_test.c):
+# docs/KUI_CATALOG.md is what the catalogue generates, files round-trip,
+# the counter's file draws the C view's pixels, bad files are refused.
+build/host/kui_layout_test: tests/host/kui_layout_test.c $(KUI_CORE_HOST_SOURCES) \
+                            $(wildcard user/kui/*.h) user/programs/kui_examples.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    tests/host/kui_layout_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    -lm -pthread -o $@
+# The catalogue's documentation, written again from user/kui/catalog.c.
+.PHONY: kui-catalog-doc
+kui-catalog-doc: build/host/kui_layout_test
+	@build/host/kui_layout_test --catalog-doc docs/KUI_CATALOG.md
+	@echo "  GEN  docs/KUI_CATALOG.md"
+.PHONY: kui-host-test
+kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test $(FONTS)
+	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+	@printf '==> host check: '; build/host/kui_layout_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme docs/KUI_CATALOG.md
+	@mkdir -p build/golden
+	@printf '==> host check: '; build/host/kui_core_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme res/themes/light.theme --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
+host-tests: kui-host-test
+
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).
 test-plain test-iommu test-one: build/kondensar-archives/.made
@@ -1031,9 +1106,28 @@ build/kapps/.made: tests/make-kapps.py build/apps/hello-window/hello-window \
 	@python3 tests/make-kapps.py build/kapps build/apps/hello-window/hello-window \
 	    apps/hello-window res/shapes.bmp
 	@touch $@
+# The Lua samples (TK6; docs/APPS-SDK.md "Apps in Lua"): app.conf and
+# main.lua, packed with the runner (kui-lua, without its debug sections)
+# as each app's program.
+LUA_SAMPLE_APPS := lua-counter lua-todo lua-template
+build/kapps/kui-lua: build/musl/bin/kui-lua
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+# The runner's notices, put in each package as licenses/: Lua's (the
+# notice at the end of lua.h, as tools/make_licenses.sh takes it) and
+# musl's COPYRIGHT.
+build/kapps/kui-lua-notices.made: tools/kui_lua_notices.sh tools/fetch_lua.sh tools/fetch_musl.sh \
+                                   $(LUA_TARBALL)
+	@tools/kui_lua_notices.sh build/kapps/kui-lua-notices
+	@touch $@
+build/kapps/lua-%.kapp: tools/make_kapp.py build/kapps/kui-lua build/kapps/kui-lua-notices.made \
+                        apps/lua-%/main.lua apps/lua-%/app.conf
+	@echo "  KAPP $@ (Lua)"
+	@python3 tools/make_kapp.py apps/lua-$* $@ --runner build/kapps/kui-lua \
+	    --notices build/kapps/kui-lua-notices
 .PHONY: kapps
-kapps: build/kapps/.made
-test-plain test-iommu test-one: build/kapps/.made
+kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
+test-plain test-iommu test-one: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
 
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
@@ -1042,6 +1136,49 @@ test-plain test-iommu test-one: build/kapps/.made
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
+
+# Kovalen UI's Lua binding (tests/host/kuilua_test.c; TK6): Lua 5.4.7 from
+# the same SHA-256-checked tarball the musl build uses, compiled here for
+# the build machine with the sanitizers, with kui and the binding. The
+# sample apps' self-tests, the Lua counter against the C one pixel for
+# pixel, and hostile scripts.
+KUILUA_HOST_LUA_DIR := build/host/lua
+KUILUA_HOST_LUA_SRC := $(filter-out %/lua.c %/luac.c,$(wildcard $(LUA_DIR)/src/*.c))
+$(KUILUA_HOST_LUA_DIR)/liblua.a: $(LUA_DIR)/.unpacked
+	@mkdir -p $(KUILUA_HOST_LUA_DIR)
+	@echo "  CC   Lua $(LUA_VERSION) (host, sanitizers)"
+	@cd $(KUILUA_HOST_LUA_DIR) && for f in $(filter-out %/lua.c %/luac.c,$(wildcard $(abspath $(LUA_DIR))/src/*.c)); do \
+	    gcc -std=gnu99 -O1 -g -DLUA_USE_POSIX -fsanitize=address,undefined \
+	        -fno-sanitize-recover=all -c $$f || exit 1; done
+	@rm -f $@ && ar rcs $@ $(KUILUA_HOST_LUA_DIR)/*.o
+KUILUA_SOURCES := $(wildcard user/musl/kuilua/*.c)
+build/host/kuilua_test: tests/host/kuilua_test.c user/musl/kuilua/binding.c user/musl/kuilua/kuilua.h \
+                        $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                        $(wildcard user/kui/*.h) user/programs/kui_examples.h \
+                        $(KUILUA_HOST_LUA_DIR)/liblua.a GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser -I$(LUA_DIR)/src \
+	    tests/host/kuilua_test.c user/musl/kuilua/binding.c \
+	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    $(KUILUA_HOST_LUA_DIR)/liblua.a -lm -pthread -o $@
+.PHONY: kuilua-host-test
+kuilua-host-test: build/host/kuilua_test $(FONTS)
+	@mkdir -p build/golden
+	@printf '==> host check: '; build/host/kuilua_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme res/themes/light.theme apps/lua-counter apps/lua-todo apps/lua-template \
+	    --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
+	@# make_kapp keeps the developer's runner's name apart (an app named
+	@# kui-lua would look like /bin/kui-lua)
+	@mkdir -p build/host/kapp-kui-lua && printf 'name = x\nprogram = kui-lua\n' \
+	    > build/host/kapp-kui-lua/app.conf && : > build/host/kapp-kui-lua/main.lua
+	@if python3 tools/make_kapp.py build/host/kapp-kui-lua build/host/kapp-kui-lua.kapp \
+	    --runner build/host/kapp-kui-lua/main.lua 2>/dev/null; then \
+	    echo "make_kapp: a program named kui-lua was NOT refused"; exit 1; fi
+	@echo "==> host check: make_kapp refuses an app program named kui-lua"
+host-tests: kuilua-host-test
 # --- the app SDK: what apps of other repositories build with ------------------
 include user/musl/sdk.mk
 test: fuzz-net-quick

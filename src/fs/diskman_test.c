@@ -1130,12 +1130,21 @@ KTEST(diskman_watcher_describes_disks_and_shows_busy)
 
 /* ------------------------------------------------- the Disks program -- */
 
-/* Run `disks --selftest [disk]` as `who`; its exit code (failed checks). */
+/* Run `disks --selftest [disk]` as `who`; its exit code (failed checks).
+ * As root, with the host disk there, its reference pictures are saved
+ * for a person to see too (user/include/golden.h; tests/run-tests.sh). */
 static int run_disks_selftest(const char *disk, struct cred who)
 {
-    const char *argv[] = { "disks", "--selftest", disk };
+    const char *argv[5] = { "disks", "--selftest" };
+    size_t argc = 2;
+    if (who.uid == 0 && vfs_mounted_at("/disk") != NULL) {
+        argv[argc++] = "--golden-out";
+        argv[argc++] = "/disk/Kovalen Golden";
+    }
+    if (disk != NULL)
+        argv[argc++] = disk;
     struct process *p;
-    int err = process_spawn_as("disks", argv, disk != NULL ? 3 : 2, NULL, "/", 0, &who, &p);
+    int err = process_spawn_as("disks", argv, argc, NULL, "/", 0, &who, &p);
     if (err < 0)
         return err;
     int code;

@@ -1,8 +1,8 @@
 /*
  * model.c - the Disks app's logic, with no system calls and no drawing:
- * sizes in words, the order of what is on a disk, the map's geometry,
- * which action is possible for the selection (and why not), and what a
- * confirmation says. Everything takes the kernel's description
+ * sizes in words, the order of what is on a disk, which action is
+ * possible for the selection (and why not), and what a confirmation
+ * says (the map's geometry is the toolkit's share bar since TK4c). Everything takes the kernel's description
  * (abi/disk.h) as it came, so `disks --selftest` can feed it made-up
  * layouts and check every answer.
  *
@@ -181,76 +181,6 @@ size_t layout_items(const struct disk_layout *l, bool for_map, struct item *out,
         }
     }
     return n;
-}
-
-void map_geometry(const uint64_t *sizes, size_t count, int32_t width, int32_t min_w,
-                  int32_t gap, int32_t *x, int32_t *w)
-{
-    if (count == 0)
-        return;
-    int32_t avail = width - gap * (int32_t)(count - 1);
-    if (avail < (int32_t)count)
-        avail = (int32_t)count;
-    /* Too many to give each the minimum: equal widths. */
-    bool fixed[ITEM_MAX];
-    size_t n = count < ITEM_MAX ? count : ITEM_MAX;
-    if ((int64_t)min_w * (int64_t)n > avail) {
-        for (size_t i = 0; i < n; i++)
-            w[i] = avail / (int32_t)n;
-    } else {
-        /* Proportional; those below the minimum get it, and the rest share
-         * what is left in proportion - repeated until stable (at most n
-         * rounds, since each round fixes at least one more). */
-        for (size_t i = 0; i < n; i++)
-            fixed[i] = false;
-        for (size_t round = 0; round <= n; round++) {
-            uint64_t total = 0;
-            int32_t space = avail;
-            for (size_t i = 0; i < n; i++) {
-                if (fixed[i])
-                    space -= min_w;
-                else
-                    total += sizes[i] > 0 ? sizes[i] : 1;
-            }
-            bool changed = false;
-            for (size_t i = 0; i < n; i++) {
-                if (fixed[i]) {
-                    w[i] = min_w;
-                    continue;
-                }
-                uint64_t size = sizes[i] > 0 ? sizes[i] : 1;
-                /* size * space must fit 64 bits: scale both down first
-                 * (space < 2^20, so below 2^43 is safe). */
-                uint64_t t = total;
-                while (t >= (1ull << 43)) {
-                    t >>= 1;
-                    size >>= 1;
-                }
-                w[i] = t > 0 ? (int32_t)(size * (uint64_t)(space > 0 ? space : 0) / t) : 0;
-                if (w[i] < min_w) {
-                    fixed[i] = true;
-                    changed = true;
-                }
-            }
-            if (!changed)
-                break;
-        }
-    }
-    /* Rounding leaves a few pixels: give them to the widest, so the whole
-     * row is exactly `width`. */
-    int32_t used = 0;
-    size_t widest = 0;
-    for (size_t i = 0; i < n; i++) {
-        used += w[i];
-        if (w[i] > w[widest])
-            widest = i;
-    }
-    w[widest] += avail - used;
-    int32_t at = 0;
-    for (size_t i = 0; i < n; i++) {
-        x[i] = at;
-        at += w[i] + gap;
-    }
 }
 
 /* ----------------------------------------------------------- the rules -- */

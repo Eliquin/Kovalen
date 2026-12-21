@@ -614,6 +614,16 @@ static int print_mode(const char *list)
     return 0;
 }
 
+/* Settings > Region's temperature unit. The desktop's choices come first;
+ * when the desktop hasn't sent any yet, the saved system file decides. */
+static void follow_choices(void)
+{
+    struct system_choices c;
+    if (!wm_system_choices(&c))
+        system_choices_load(&c);
+    units_set_temperature(c.temperature);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
@@ -659,6 +669,7 @@ int main(int argc, char **argv)
         printf("sysmon: can't open a window: %s\n", error_name(err));
         return 1;
     }
+    follow_choices();
     uint64_t shown_seq = 0, shown_inv = 0, seen_at = uptime_ms();
     int status = 0;
     while (!app.quit) {
@@ -712,6 +723,12 @@ int main(int argc, char **argv)
                 app_invalidate(DIRTY_ALL);
             break;
         case WM_EVENT_CLOSE:   app.quit = true; break;
+        case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
+        case WM_EVENT_SAVED:
+        case WM_EVENT_SETTINGS:         /* Settings > Region: the temperature unit */
+            follow_choices();
+            app_invalidate(DIRTY_ALL);
+            break;
         case WM_EVENT_GONE:
             status = -EPIPE;
             app.quit = true;

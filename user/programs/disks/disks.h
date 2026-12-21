@@ -11,15 +11,19 @@
  * disk less safe.
  *
  *   model.c     pure logic, no system calls, no drawing: sizes in words,
- *               the map's geometry (proportional, with a minimum width),
  *               the list of what is on a disk in order, which action is
  *               possible for what is selected (and why not), what a
  *               confirmation must say will be lost, whether the name has
  *               to be typed. `disks --selftest` (selftest.c) checks it.
- *   ui.c        fonts, icons (bus kinds, lock, actions), the hatched free
- *               space, small drawing helpers.
- *   main.c      the window, the layout, the drawing, input, the dialogs,
- *               the jobs, and the event loop.
+ *   ui.c        the map's colours and the icons (bus kinds, lock,
+ *               actions).
+ *   view.c      the window through the toolkit (kui, TK4c): the tool bar
+ *               of tool buttons, the disks as a list, the partition map as
+ *               a share bar, the table as a list, the dialogs and the menu;
+ *               Disks' own looks (its disk items, banners, map faces) are
+ *               painters and a style class.
+ *   main.c      the state, what the kernel says, the jobs, the dialogs'
+ *               rules, update (every message) and main.
  *
  * THE LOOP NEVER WAITS FOR A DISK
  * SYS_DISK's look calls only copy the kernel's description (kept by its
@@ -36,6 +40,7 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "look/look.h"
+#include "kui/kui.h"
 
 #define MIB_SECTORS 2048ull         /* 1 MiB, in 512-byte sectors           */
 #define FAT32_MIN_SECTORS (33 * MIB_SECTORS)    /* roughly the smallest FAT32 */
@@ -60,15 +65,6 @@ struct item {
  * and its gaps. A whole-disk volume is one item. Returns how many.
  */
 size_t layout_items(const struct disk_layout *l, bool for_map, struct item *out, size_t max);
-
-/*
- * The map's geometry: `count` segments of `sizes` side by side in `width`
- * pixels with `gap` pixels between them. Each is proportional to its size
- * but at least `min_w` wide (if they all fit at that; otherwise equal),
- * and together they fill the width exactly. x[i] and w[i] are filled in.
- */
-void map_geometry(const uint64_t *sizes, size_t count, int32_t width, int32_t min_w,
-                  int32_t gap, int32_t *x, int32_t *w);
 
 /* The actions, in toolbar order. */
 enum action {
@@ -159,31 +155,153 @@ const char *fs_name(uint32_t fs);
 
 /* selftest.c: 0 if every check passed. */
 int selftest_run(const char *disk);
+/* The whole window drawn into `s` for the given disks and the first one's
+ * layout, through the toolkit without a screen (main.c; the reference
+ * pictures). 0, -EINVAL, or the toolkit's error. */
+int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t count,
+                  const struct disk_layout *layout, int item,
+                  const struct kui_choices *choices);
+
+/* ------------------------------------------------ the app (main, view) -- */
+
+#define TOOLBAR_H      48
+#define SIDEBAR_W      250
+#define STATUS_H       28
+#define DISK_ROW_H     58
+#define HEADER_H       76
+#define BANNER_H       34
+#define MAP_H          64
+#define ROW_H          30
+#define WINDOW_W       1020
+#define WINDOW_H       660
+#define DIALOG_W       500
+
+enum dialog_kind { DLG_NONE, DLG_CONFIRM, DLG_CREATE, DLG_RESIZE, DLG_EDIT, DLG_NEW_TABLE };
+
+#define FIELD_MAX 4
+struct field {
+    const char *label;
+    char        text[80];
+    size_t      max;                /* bytes allowed (< sizeof text)        */
+    bool        typed_name;         /* the "type the name" field            */
+};
+
+struct dialog {
+    enum dialog_kind kind;
+    enum action action;
+    uint32_t generation;            /* a new dialog gets new keys (focus)   */
+    char   title[96];
+    char   body[1024];
+    char   hint[160];               /* under the fields (ranges, ...)       */
+    char   error[160];              /* what's wrong with what was typed     */
+    struct field fields[FIELD_MAX];
+    int    field_count;
+    bool   format, mount;           /* CREATE's switches                     */
+    bool   show_switches;
+    bool   show_type;
+    int    type_index, type_count, type_original;
+    bool   gpt;                     /* NEW_TABLE's choice                    */
+    bool   view_only;               /* Properties that may only be looked at:
+                                       no OK button, Cancel says "Close"  */
+    const char *typed;              /* the name to type, or NULL             */
+    char   typed_buf[DISK_NAME_MAX];
+    /* What it applies to, as seen when it opened. */
+    struct disk_request req;
+    uint64_t min_sectors, max_sectors;
+    bool   same_size_ok;            /* RESIZE: an ext4 volume smaller than its
+                                       partition grows to fill it          */
+};
+
+/* Everything the window shows; main.c changes it, view.c only reads it. */
+struct disks_app {
+    bool     root;
+    bool     standalone;            /* no desktop: our own title and close  */
+
+    struct disk_status status;
+    bool     have_status;
+    struct disk_info disks[DISK_MAX];
+    size_t   disk_count;
+    int      disk;                  /* selected disk (index), -1             */
+    char     disk_name[DISK_NAME_MAX];
+    struct disk_layout layout;
+    bool     have_layout;
+    struct item items[ITEM_MAX];    /* table rows (with extended containers) */
+    size_t   item_count;
+    int      item;                  /* selected row, -1                      */
+    uint64_t item_start;            /* ... remembered by where it starts     */
+    struct item map[ITEM_MAX];      /* the map's shares (logical ones instead
+                                       of their extended container)       */
+    size_t   map_count;
+
+    /* The job running (started by us). */
+    uint64_t job_id;
+    struct disk_job job;
+    bool     job_active;
+    int      job_timer;             /* kui timer id, 0 none                  */
+
+    char     message[300];
+    bool     message_error;
+    int      message_timer;
+
+    /* The context menu: what it offers, where it opens (window pixels). */
+    bool     menu_open;
+    uint32_t menu_generation;
+    int32_t  menu_x, menu_y;
+    enum action menu_items[ACT_COUNT];
+    int      menu_count;
+
+    struct dialog dlg;
+    uint64_t version;               /* the painters' drawings changed       */
+};
+extern struct disks_app app;
+
+/* Messages (kui_msg's .msg). */
+enum {
+    MSG_KEYS = 1,                   /* keys no element used                  */
+    MSG_START,                      /* posted by setup: after the first frame */
+    MSG_CLOSE,                      /* the window's X                        */
+    MSG_QUIT,                       /* Ctrl+Q, the standalone close button   */
+    MSG_POLL,                       /* the timer: has anything changed?      */
+    MSG_JOB,                        /* the timer while a job runs            */
+    MSG_MESSAGE_GONE,               /* the timer: the message has been read  */
+    MSG_REFRESH,                    /* F5                                    */
+    MSG_ACTION,                     /* a tool button, banner button, command
+                                       or menu item: .value the action     */
+    MSG_DISK,                       /* the disk list                         */
+    MSG_PART,                       /* the map: .value the share's place     */
+    MSG_ROW,                        /* the table                             */
+    MSG_MENU,                       /* the menu layer (dismissed)            */
+    MSG_DLG,                        /* the dialog layer (Esc)                */
+    MSG_DLG_OK, MSG_DLG_CANCEL, MSG_DLG_FORMAT, MSG_DLG_MOUNT, MSG_DLG_TYPE,
+    MSG_DLG_GPT, MSG_DLG_MBR,
+    MSG_DLG_FIELD,                  /* + the field's index                   */
+};
+
+/* main.c, for view.c */
+struct context disks_context(void);
+bool disks_allowed(enum action a, char *why, size_t size);
+const struct disk_part *disks_selected_part(void);
+enum action disks_mount_action(void);
+bool disks_job_running(void);
+const char *disks_ok_label(enum action a);
+/* The app's update (kui's), and for the self-test: the state filled from
+ * made-up disks (no system calls; 0 or -EINVAL) and a setup with the
+ * looks but no poll. */
+void disks_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
+int  disks_fill(const struct disk_info *disks, size_t count, const struct disk_layout *layout,
+                int item);
+int  disks_picture_setup(kui_app *a, void *user);
+/* view.c */
+void disks_view(kui_ui *ui, const void *state, void *user);
+int  disks_templates(kui_app *a);
+void disks_view_free(void);
+/* The ids the self-test and the focus need: path of keys from the root. */
+kui_id disks_id(const char *const *path, size_t count);
 
 /* -------------------------------------------------------------- ui.c -- */
 
-#define COLOR_TEXT      LOOK_TEXT
-#define COLOR_TEXT_2    LOOK_TEXT_2
-#define COLOR_TEXT_3    LOOK_TEXT_3
-#define COLOR_ACCENT    LOOK_ACCENT
-#define COLOR_DANGER    LOOK_DANGER
-#define COLOR_WARNING   LOOK_WARNING
-#define COLOR_GOOD      LOOK_GOOD
-
-struct fonts {
-    const struct gfx_font *small;   /* 11 */
-    const struct gfx_font *normal;  /* 13 */
-    const struct gfx_font *bold;    /* 13 semibold */
-    const struct gfx_font *medium;  /* 16 semibold */
-    const struct gfx_font *title;   /* 20 semibold */
-};
-extern struct fonts fonts;
-void ui_init(void);
-
 /* The colour of a partition in the map, by file system and kind. */
 uint32_t part_color(const struct disk_part *p);
-/* Free space: diagonal hatching over a dark ground. */
-void draw_hatched(struct gfx_surface *s, struct gfx_rect r, uint32_t ground, uint32_t line);
 
 /* Icons, size x size at (x, y). */
 void icon_bus(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t bus,

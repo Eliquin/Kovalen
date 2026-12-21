@@ -15,6 +15,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "test/ktest.h"
+#include "fs/vfs.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
  * the exit code, or the spawn error (which are all > -100). */
@@ -40,7 +41,12 @@ KTEST(the_calendar_app_passes_its_selftest)
     const void *image;
     size_t size;
     KCHECK(program_find("calendar", &image, &size));
-    KCHECK_EQ(RUN("calendar", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("calendar", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("calendar", "--selftest"), 0);
 }
 
 KTEST(the_calendar_app_refuses_bad_arguments)

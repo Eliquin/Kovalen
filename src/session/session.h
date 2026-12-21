@@ -138,6 +138,9 @@ int64_t session_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_
 void session_test_console_runner(int (*runner)(uint32_t mode, const char *message));
 void session_test_login(const char *name, struct cred who);
 void session_test_forget(void);
+/* Tests: the desktop's pid, as if sessionk had started it (rootrun.c
+ * checks the root dialog's parent against it); 0 forgets it. */
+void session_test_desktop_pid(int64_t pid);
 /* Tests only: SESSION_DESKTOP starts argv[0] with these arguments instead
  * of the desktop (NULL: the desktop again). `argv` must outlive its use. */
 void session_test_desktop(const char *const *argv, size_t argc);

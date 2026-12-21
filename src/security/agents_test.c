@@ -23,6 +23,12 @@
  *                                                   the person's
  *   agent_stop_key_pauses_every_agent               G8b: Ctrl+Alt+Pause
  *   agent_record_flood_stays_its_own                the quota per principal
+ *   agent_asks_and_only_its_person_answers          TK5b: ask, allow
+ *   agent_denied_question_keeps_it_quiet            deny, the setting, quiet
+ *   agent_question_expires_or_is_withdrawn          no answer; a stop
+ *   agent_question_names_the_folder_it_gets         a link or .. refused;
+                                                    a grant that can't be
+                                                    made ends the question
  *   security_reports_have_a_budget_per_account
  *   security_logs_rotate_keeping_old_copies
  */
@@ -559,6 +565,287 @@ KTEST(agent_pause_resume_and_stop)
                                   &three), -ECANCELED);
     KCHECK(has_record(id, AGENT_RECORD_PAUSED, 0));
     KCHECK(has_record(id, AGENT_RECORD_STOPPED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* ------------------------------------------------- asking the person -- */
+
+static int64_t ask_as(const struct fixture *f, uint32_t id, const char *grant, const char *why)
+{
+    struct agent_ask *a = kmalloc(sizeof *a);
+    if (a == NULL)
+        return -ENOMEM;
+    memset(a, 0, sizeof *a);
+    a->version = AGENT_ASK_VERSION;
+    int64_t r = -EINVAL;
+    if (agent_grant_parse(grant, &a->grant)) {
+        strlcpy(a->reason, why, sizeof a->reason);
+        struct cred c = { f->uid, f->gid, id };
+        r = agent_ask(&c, a);
+    }
+    kfree(a);
+    return r;
+}
+
+/* The question `qid` as `c` sees it (false: it can't see it). */
+static bool question_as(const struct cred *c, uint32_t qid, struct agent_question *out)
+{
+    struct agent_question *all = kmalloc(sizeof *all * AGENTS_MAX);
+    if (all == NULL)
+        return false;
+    long n = agent_questions_copy(c, all, AGENTS_MAX);
+    bool found = false;
+    for (long i = 0; i < n && i < AGENTS_MAX && !found; i++)
+        if (all[i].id == qid) {
+            *out = all[i];
+            found = true;
+        }
+    kfree(all);
+    return found;
+}
+
+/* Does agent `id` hold a record of `kind` with approval `approval`? */
+static bool has_approval(uint32_t id, uint32_t kind, uint32_t approval)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n; i++)
+        found |= r[i].kind == kind && r[i].approval == approval;
+    kfree(r);
+    return found;
+}
+
+/* The person's answer, as a program of theirs (the folder is resolved
+ * as them). */
+static int64_t answer_as(struct cred c, uint32_t qid, uint32_t how, uint32_t duration)
+{
+    struct cred saved = cred_set_current(c);
+    int64_t r = agent_answer(&c, qid, how, duration);
+    cred_set_current(saved);
+    return r;
+}
+
+/* TK5b: an agent asks for one right with a reason; only a person (its
+ * owner, or root; never an agent, never another person) answers; asking
+ * grants nothing; allowing makes the grant, recorded as approved. */
+KTEST(agent_asks_and_only_its_person_answers)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0, other = 0;
+    KCHECK_EQ(agent_create("ktag-asker", f.uid, UID_ROOT, &id), 0);
+    KCHECK_EQ(agent_create("ktag-other", f.uid, UID_ROOT, &other), 0);
+    struct cred person = f.owner, stranger = { 64001, 64001, 0 };
+    struct cred me = { f.uid, f.gid, id }, them = { f.uid, f.gid, other };
+
+    /* Only an agent asks; a reason is one line of words. */
+    KCHECK_EQ(ask_as(&f, 0, "read " IN, "reading the input"), -EPERM);
+    KCHECK_EQ(ask_as(&f, id, "read " IN, ""), -EINVAL);
+    KCHECK_EQ(ask_as(&f, id, "read " IN, "two\nlines"), -EINVAL);
+    KCHECK_EQ(ask_as(&f, id, "read " IN, "fine \xE2\x80\xAE txet"), -EINVAL);  /* U+202E */
+    KCHECK_EQ(ask_as(&f, id, "read " IN, "fine \xE2\x81\xA7 too"), -EINVAL);   /* U+2067 */
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);
+
+    int64_t qid = ask_as(&f, id, "read " IN, "to sum the numbers in the input");
+    KCHECK(qid > 0);
+    KCHECK_EQ(ask_as(&f, id, "read " OUT, "another"), -EBUSY);    /* one at a time */
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);       /* asking grants nothing */
+    KCHECK(has_approval(id, AGENT_RECORD_ASKED, AGENT_APPROVAL_REQUIRED));
+
+    /* Who sees it: the person, root and the agent itself; not another
+     * person or another agent of the same person. */
+    struct agent_question q;
+    KCHECK(question_as(&person, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_WAITING);
+    KCHECK_EQ(q.agent, id);
+    KCHECK_EQ(q.owner_uid, f.uid);
+    KCHECK(strcmp(q.reason, "to sum the numbers in the input") == 0);
+    KCHECK(strcmp(q.agent_name, "ktag-asker") == 0);
+    struct cred root = { UID_ROOT, 0, 0 };
+    KCHECK(question_as(&root, (uint32_t)qid, &q));
+    KCHECK(question_as(&me, (uint32_t)qid, &q));
+    KCHECK(!question_as(&stranger, (uint32_t)qid, &q));
+    KCHECK(!question_as(&them, (uint32_t)qid, &q));
+
+    /* Who answers: never an agent (itself least), never another person. */
+    KCHECK_EQ(answer_as(me, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EPERM);
+    KCHECK_EQ(answer_as(them, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EPERM);
+    KCHECK_EQ(answer_as(stranger, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EPERM);
+    KCHECK_EQ(answer_as(person, (uint32_t)qid, 9, 0), -EINVAL);
+    KCHECK_EQ(answer_as(person, 0x7fffff00u, AGENT_ANSWER_ALLOW, 0), -ENOENT);
+    KCHECK(question_as(&person, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_WAITING);
+
+    /* The person allows it: the grant is made, once. */
+    int64_t grant = answer_as(person, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0);
+    KCHECK(grant > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_READ), -EACCES);      /* only what it asked */
+    KCHECK(question_as(&me, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_GRANTED);
+    KCHECK_EQ(q.grant_id, (uint32_t)grant);
+    KCHECK_EQ(q.answered_by, f.uid);
+    KCHECK_EQ(answer_as(person, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EALREADY);
+    KCHECK_EQ(answer_as(person, (uint32_t)qid, AGENT_ANSWER_DENY, 0), -EALREADY);
+    KCHECK(has_approval(id, AGENT_RECORD_GRANTED, AGENT_APPROVAL_GRANTED));
+    KCHECK(has_approval(id, AGENT_RECORD_ANSWERED, AGENT_APPROVAL_GRANTED));
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(id, &info), 0);
+    KCHECK_EQ(info.grants, 1u);
+
+    /* A time the person chose: the grant ends by itself. */
+    qid = ask_as(&f, id, "read " OUT, "to check the output");
+    KCHECK(qid > 0);
+    KCHECK(answer_as(person, (uint32_t)qid, AGENT_ANSWER_ALLOW, 1) > 0);
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_READ), 0);
+    thread_sleep_ms(1100);
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_READ), -EACCES);
+    KCHECK_EQ(answer_as(person, (uint32_t)qid, AGENT_ANSWER_ALLOW, AGENT_DURATION_MAX + 1),
+              -EINVAL);                         /* a time too long, before anything */
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    KCHECK_EQ(agent_remove(other, UID_ROOT), 0);
+    teardown();
+}
+
+/* TK5b: a denial grants nothing, says who decided (the person, or their
+ * setting), and keeps the agent from asking again for a while. */
+KTEST(agent_denied_question_keeps_it_quiet)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-denied", f.uid, UID_ROOT, &id), 0);
+    uint64_t quiet = agents_ask_quiet_ms;
+    agents_ask_quiet_ms = 300;
+    int64_t qid = ask_as(&f, id, "write " OUT, "to write the report");
+    KCHECK(qid > 0);
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_DENY, 0), 0);
+    struct agent_question q;
+    KCHECK(question_as(&f.owner, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_DENIED);
+    KCHECK_EQ(q.grant_id, 0u);
+    KCHECK(has_record(id, AGENT_RECORD_ANSWERED, -EACCES));
+    KCHECK(has_approval(id, AGENT_RECORD_ANSWERED, AGENT_APPROVAL_DENIED));
+    KCHECK(has_detail(id, "denied by the person"));
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_WRITE), -EACCES);
+    KCHECK_EQ(ask_as(&f, id, "write " OUT, "please"), -EAGAIN);    /* the quiet time */
+    thread_sleep_ms(400);
+    qid = ask_as(&f, id, "write " OUT, "please, it is needed");
+    KCHECK(qid > 0);
+    /* The person's setting says no (the desktop answers for it). */
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_DENY_SETTING, 0), 0);
+    KCHECK(has_detail(id, "setting says agents may not ask"));
+    /* A second refusal in a row: twice the quiet (600 ms). */
+    thread_sleep_ms(400);
+    KCHECK_EQ(ask_as(&f, id, "write " OUT, "please"), -EAGAIN);
+    thread_sleep_ms(300);
+    qid = ask_as(&f, id, "read " OUT, "only to read, then");
+    KCHECK(qid > 0);
+    /* A grant starts it over: after the next refusal, 300 ms again. */
+    KCHECK(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0) > 0);
+    qid = ask_as(&f, id, "write " OUT, "and to write");
+    KCHECK(qid > 0);                        /* no quiet after a grant */
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_DENY, 0), 0);
+    thread_sleep_ms(400);
+    qid = ask_as(&f, id, "write " OUT, "and to write, please");
+    KCHECK(qid > 0);
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_DENY, 0), 0);
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_WRITE), -EACCES);
+    agents_ask_quiet_ms = quiet;
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* TK5b: a question nobody answers ends by itself; stopping the agent
+ * withdraws it; neither grants anything, and an answer after is refused. */
+KTEST(agent_question_expires_or_is_withdrawn)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-unheard", f.uid, UID_ROOT, &id), 0);
+    uint64_t wait = agents_ask_wait_ms, quiet = agents_ask_quiet_ms;
+    agents_ask_wait_ms = 200;
+    agents_ask_quiet_ms = 300;
+    int64_t qid = ask_as(&f, id, "read " IN, "to read the input");
+    KCHECK(qid > 0);
+    thread_sleep_ms(300);
+    struct agent_question q;
+    KCHECK(question_as(&f.owner, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_EXPIRED);
+    KCHECK(has_record(id, AGENT_RECORD_ANSWERED, -ETIMEDOUT));
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EALREADY);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);
+    agents_ask_wait_ms = wait;
+
+    /* Unanswered keeps it quiet like a denial; a stop withdraws one. */
+    KCHECK_EQ(ask_as(&f, id, "read " IN, "to read the input, again"), -EAGAIN);
+    thread_sleep_ms(400);
+    qid = ask_as(&f, id, "read " IN, "to read the input, again");
+    KCHECK(qid > 0);
+    KCHECK_EQ(agent_stop(id, UID_ROOT), 0);
+    KCHECK(question_as(&f.owner, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_WITHDRAWN);
+    KCHECK(has_record(id, AGENT_RECORD_ANSWERED, -ECANCELED));
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EALREADY);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), -EACCES);
+    agents_ask_quiet_ms = quiet;
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* TK5b review: the person sees the path the agent wrote, so that path
+ * must BE the folder granted. A link inside a folder, or "..", that
+ * leads elsewhere is refused at the answer (-EXDEV) and the question ends
+ * denied, saying why; so does a grant that can't be made (no folder). */
+KTEST(agent_question_names_the_folder_it_gets)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-paths", f.uid, UID_ROOT, &id), 0);
+    uint64_t quiet = agents_ask_quiet_ms;
+    agents_ask_quiet_ms = 0;
+    struct cred saved = cred_set_current(f.owner);
+    KCHECK_EQ(vfs_symlink(ROOT_DIR, IN "/up"), 0);      /* "in/up" is the whole tree */
+    cred_set_current(saved);
+    static const char *const sly[] = { "read " IN "/up", "read " IN "/../out",
+                                       "write " IN "/./up" };
+    for (size_t i = 0; i < sizeof sly / sizeof sly[0]; i++) {
+        int64_t qid = ask_as(&f, id, sly[i], "just this harmless folder");
+        KCHECK(qid > 0);
+        KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EXDEV);
+        struct agent_question q;
+        KCHECK(question_as(&f.owner, (uint32_t)qid, &q));
+        KCHECK_EQ(q.state, AGENT_QUESTION_DENIED);
+        KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -EALREADY);
+    }
+    KCHECK(has_detail(id, "leads elsewhere"));
+    KCHECK_EQ(open_as(&f, id, OUT "/x", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, ROOT_DIR, FILE_READ | FILE_DIRECTORY), -EACCES);
+    struct agent_info info;
+    KCHECK_EQ(agent_info_get(id, &info), 0);
+    KCHECK_EQ(info.grants, 0u);
+
+    /* A folder that isn't there: denied at once, not left waiting. */
+    int64_t qid = ask_as(&f, id, "read " ROOT_DIR "/missing", "to read what isn't there");
+    KCHECK(qid > 0);
+    KCHECK_EQ(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0), -ENOENT);
+    struct agent_question q;
+    KCHECK(question_as(&f.owner, (uint32_t)qid, &q));
+    KCHECK_EQ(q.state, AGENT_QUESTION_DENIED);
+    KCHECK(has_detail(id, "couldn't be given"));
+
+    /* The real path itself is given. */
+    qid = ask_as(&f, id, "read " IN, "to read the input");
+    KCHECK(qid > 0);
+    KCHECK(answer_as(f.owner, (uint32_t)qid, AGENT_ANSWER_ALLOW, 0) > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);
+    agents_ask_quiet_ms = quiet;
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }

@@ -21,7 +21,7 @@ made at test time (nothing binary is committed):
     liar.zip            2 MiB inflated from an entry that says 1000 bytes
     many.zip            2000 entries
     big4g.zip           one file of 4 GiB + 1 MiB (ZIP64, 4 MiB on disk)
-    nospace.zip         one file of 100 MiB (more than the test disk holds)
+    nospace.zip         one file of 400 MiB (more than the 256 MiB test disk holds)
     fatnames.zip        names FAT can't hold: what?.txt, CON.txt, "trail."
     cp437.zip           a CP437 name (caf\\x82.txt is "cafe" with an e-acute)
     utf8.zip            a UTF-8 name (flag bit 11)
@@ -239,7 +239,7 @@ def main():
     raw_zip(f'{out}/liar.zip', [liar])
     raw_zip(f'{out}/many.zip', [stored(f'many/{i:04d}.txt', b'%d\n' % i) for i in range(2000)])
     raw_zip(f'{out}/big4g.zip', [ok, zeros_entry('huge.bin', 4097)])
-    raw_zip(f'{out}/nospace.zip', [zeros_entry('large.bin', 100)])
+    raw_zip(f'{out}/nospace.zip', [zeros_entry('large.bin', 400)])
     raw_zip(f'{out}/fatnames.zip', [stored('what?.txt', b'what\n'), stored('CON.txt', b'con\n'),
                                     stored('trail.', b'trail\n'), ok])
     raw_zip(f'{out}/cp437.zip', [stored(b'caf\x82.txt', b'cafe\n')])

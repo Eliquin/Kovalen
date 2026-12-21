@@ -1,24 +1,13 @@
 /*
- * ui.c - the Disks app's drawing pieces: fonts, the colours of the map,
- * the hatching of free space, and vector icons (bus kinds, lock, shield,
- * one per action). Drawn from shapes, so nothing can fail to load and
+ * ui.c - the Disks app's drawing pieces: the colours of the map and
+ * vector icons (bus kinds, lock, shield, one per action). The fonts and
+ * the other colours come from the toolkit's theme (K481). Drawn from shapes, so nothing can fail to load and
  * everything scales.
  *
  * Icon coordinates are given for a 16-pixel design and scaled by
  * size / 16; x.5 is the centre of a pixel (a crisp 1-pixel line).
  */
 #include "disks.h"
-
-struct fonts fonts;
-
-void ui_init(void)
-{
-    fonts.small = gfx_font_get(GFX_FONT_SANS, 11);
-    fonts.normal = gfx_font_get(GFX_FONT_SANS, 13);
-    fonts.bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
-    fonts.medium = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
-    fonts.title = gfx_font_get(GFX_FONT_SANS_BOLD, 20);
-}
 
 uint32_t part_color(const struct disk_part *p)
 {
@@ -34,21 +23,6 @@ uint32_t part_color(const struct disk_part *p)
     case DISK_FS_NONE:  return gfx_rgb(0x5A, 0x5F, 0x66);    /* empty: grey     */
     default:            return gfx_rgb(0x9A, 0x6B, 0x3A);    /* unknown: brown  */
     }
-}
-
-void draw_hatched(struct gfx_surface *s, struct gfx_rect r, uint32_t ground, uint32_t line)
-{
-    gfx_fill_rect(s, r, ground);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, r);
-    /* Lines at 45 degrees, 7 pixels apart, anchored to the window (not to
-     * r), so neighbouring gaps' hatching lines up. */
-    int32_t step = 7;
-    int32_t from = r.x - r.h - ((r.x - r.h) % step + step) % step;
-    for (int32_t x = from; x < r.x + r.w; x += step)
-        gfx_draw_line_smooth(s, (float)x, (float)(r.y + r.h), (float)(x + r.h), (float)r.y,
-                             1.0f, line);
-    s->clip = saved;
 }
 
 /* ---------------------------------------------------------------- icons -- */

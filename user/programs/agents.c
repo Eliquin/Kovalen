@@ -19,6 +19,11 @@
  *   agents remove NAME                  stop it, and forget it
  *   agents records NAME [COUNT]         what it did and was refused
  *   agents self                         whether this program is an agent
+ *   agents ask "GRANT" "REASON"         (run as an agent) ask the person for
+ *                                       one right; waits for the answer:
+ *                                       exit 0 granted, 1 not
+ *   agents questions                    the questions your agents asked
+ *   agents answer ID allow [for N(s|m|h|d)] / agents answer ID deny
  *   agents report                       every agent and grant you may see,
  *                                       as versioned key=value lines (for
  *                                       programs and agents)
@@ -33,32 +38,6 @@
 static struct agent_info infos[AGENTS_MAX];
 static struct agent_grant grants[AGENT_GRANTS_MAX];
 static struct agent_record records[AGENT_RECORDS_KEPT];
-
-static const char *state_name(uint32_t state)
-{
-    return state == AGENT_STATE_ACTIVE ? "active" : state == AGENT_STATE_PAUSED ? "paused"
-         : state == AGENT_STATE_STOPPED ? "stopped" : "?";
-}
-
-static const char *kind_name(uint32_t kind)
-{
-    switch (kind) {
-    case AGENT_RECORD_CREATED: return "created";
-    case AGENT_RECORD_STARTED: return "started";
-    case AGENT_RECORD_PAUSED:  return "paused";
-    case AGENT_RECORD_RESUMED: return "resumed";
-    case AGENT_RECORD_STOPPED: return "stopped";
-    case AGENT_RECORD_REMOVED: return "removed";
-    case AGENT_RECORD_GRANTED: return "granted";
-    case AGENT_RECORD_REVOKED: return "revoked";
-    case AGENT_RECORD_EXPIRED: return "expired";
-    case AGENT_RECORD_CLOSED:  return "closed";
-    case AGENT_RECORD_FILE:    return "file";
-    case AGENT_RECORD_NET:     return "net";
-    case AGENT_RECORD_CALL:    return "call";
-    default:                   return "record";
-    }
-}
 
 /* What an error means here, in words. */
 static void explain(const char *what, long err)
@@ -106,7 +85,7 @@ static int show_list(void)
            "RECORDS", "REFUSED");
     for (long i = 0; i < n && i < AGENTS_MAX; i++) {
         const struct agent_info *a = &infos[i];
-        printf("%-20s %-8s %6u %9u %7u %9lu %8lu\n", a->name, state_name(a->state), a->owner_uid,
+        printf("%-20s %-8s %6u %9u %7u %9lu %8lu\n", a->name, agent_state_name(a->state), a->owner_uid,
                a->processes, a->grants, (unsigned long)a->records, (unsigned long)a->refusals);
     }
     return 0;
@@ -150,7 +129,7 @@ static int show_records(uint32_t id, long count)
             time_format(&dt, when);
         }
         printf("%s #%lu %-8s pid %-4ld %s%s%s%s\n", when, (unsigned long)r->seq,
-               kind_name(r->kind), (long)r->pid, r->target, r->target[0] ? ": " : "", r->detail,
+               agent_record_kind_name(r->kind), (long)r->pid, r->target, r->target[0] ? ": " : "", r->detail,
                r->result < 0 ? " [refused]" : "");
     }
     if (n == 0)
@@ -176,7 +155,7 @@ static int report(void)
         const struct agent_info *a = &infos[i];
         printf("agent v%u id=%u name=%s owner=%u state=%s processes=%u grants=%u records=%lu "
                "lost=%lu refused=%lu created=%ld\n", a->version, a->id, a->name, a->owner_uid,
-               state_name(a->state), a->processes, a->grants, (unsigned long)a->records,
+               agent_state_name(a->state), a->processes, a->grants, (unsigned long)a->records,
                (unsigned long)a->records_lost, (unsigned long)a->refusals, (long)a->created);
         long g = agent_grants(a->id, grants, AGENT_GRANTS_MAX);
         for (long j = 0; j < g && j < AGENT_GRANTS_MAX; j++) {
@@ -210,12 +189,144 @@ static int start(uint32_t id, int argc, char **argv)
     return 0;
 }
 
+static struct agent_question questions[AGENTS_MAX];
+static int usage(void);
+static bool number(const char *s, long max, long *out);
+
+/* "for 1h" / "for 30m" / "" -> seconds (0: until taken back). */
+static bool parse_for(int argc, char **argv, uint32_t *out)
+{
+    *out = 0;
+    if (argc == 0)
+        return true;
+    if (argc != 2 || strcmp(argv[0], "for") != 0)
+        return false;
+    const char *p = argv[1];
+    return agent_take_duration(&p, out) && *p == '\0' && *out > 0;
+}
+
+static void show_question(const struct agent_question *q)
+{
+    char text[AGENT_GRANT_TEXT_MAX];
+    agent_grant_format(&q->grant, text, sizeof text);
+    printf("#%u  %s asks: %s\n     its reason: \"%s\"\n     %s%s%s\n", q->id, q->agent_name,
+           text, q->reason, agent_question_state_name(q->state), q->detail[0] ? ": " : "",
+           q->detail);
+}
+
+static int show_questions(void)
+{
+    long n = agent_questions(questions, AGENTS_MAX);
+    if (n < 0) {
+        explain("questions", n);
+        return 1;
+    }
+    if (n == 0)
+        printf("No questions from agents.\n");
+    for (long i = 0; i < n && i < AGENTS_MAX; i++)
+        show_question(&questions[i]);
+    return 0;
+}
+
+/* Run as an agent: ask, then wait for the answer (or the question's
+ * end), saying what happened. */
+static int ask(const char *grant_text, const char *reason)
+{
+    static struct agent_ask a;
+    memset(&a, 0, sizeof a);
+    a.version = AGENT_ASK_VERSION;
+    if (!agent_grant_parse(grant_text, &a.grant)) {
+        printf("agents ask: not a grant: '%s'\n", grant_text);
+        return 2;
+    }
+    strlcpy(a.reason, reason, sizeof a.reason);
+    if (!agent_reason_ok(a.reason)) {
+        printf("agents ask: give a reason, in one line\n");
+        return 2;
+    }
+    int64_t id = agent_ask(&a);
+    if (id == -EPERM) {
+        printf("agents ask: only an agent asks for itself (this program is not one)\n");
+        return 1;
+    }
+    if (id == -EBUSY) {
+        printf("agents ask: a question is waiting for an answer already\n");
+        return 1;
+    }
+    if (id == -EAGAIN) {
+        printf("agents ask: the person said no a moment ago; wait %u s before asking again\n",
+               AGENT_ASK_QUIET_MS / 1000);
+        return 1;
+    }
+    if (id < 0) {
+        explain("ask", id);
+        return 1;
+    }
+    printf("Asked the person (question #%ld); waiting for the answer...\n", (long)id);
+    uint64_t until = uptime_ms() + AGENT_ASK_WAIT_MS + 5000;
+    while (uptime_ms() < until) {
+        long n = agent_questions(questions, AGENTS_MAX);
+        for (long i = 0; i < n && i < AGENTS_MAX; i++) {
+            const struct agent_question *q = &questions[i];
+            if (q->id != (uint32_t)id || q->state == AGENT_QUESTION_WAITING)
+                continue;
+            if (q->state == AGENT_QUESTION_GRANTED) {
+                printf("Granted (grant #%u).\n", q->grant_id);
+                return 0;
+            }
+            printf("Not granted: %s.\n", q->detail[0] ? q->detail
+                                                       : agent_question_state_name(q->state));
+            return 1;
+        }
+        if (n < 0) {
+            explain("ask", n);
+            return 1;
+        }
+        sleep_ms(250);
+    }
+    printf("Not granted: no answer came.\n");
+    return 1;
+}
+
+static int answer(int argc, char **argv)
+{
+    long qid;
+    if (argc < 2 || !number(argv[0], 0x7fffffff, &qid))
+        return usage();
+    uint32_t how, duration = 0;
+    if (strcmp(argv[1], "allow") == 0 && parse_for(argc - 2, argv + 2, &duration))
+        how = AGENT_ANSWER_ALLOW;
+    else if (strcmp(argv[1], "deny") == 0 && argc == 2)
+        how = AGENT_ANSWER_DENY;
+    else
+        return usage();
+    int64_t r = agent_answer((uint32_t)qid, how, duration);
+    if (r == -ENOENT) {
+        printf("agents answer: no question #%ld ('agents questions')\n", qid);
+        return 1;
+    }
+    if (r == -EALREADY) {
+        printf("agents answer: question #%ld is not waiting any more\n", qid);
+        return 1;
+    }
+    if (r < 0) {
+        explain("answer", r);
+        return 1;
+    }
+    if (how == AGENT_ANSWER_ALLOW)
+        printf("Allowed: grant #%ld given.\n", (long)r);
+    else
+        printf("Denied.\n");
+    return 0;
+}
+
 static int usage(void)
 {
     printf("Usage: agents [make NAME [ACCOUNT] | grant NAME GRANT | grants NAME |\n"
            "               revoke NAME NUMBER | start NAME PROGRAM [ARGS] | pause NAME |\n"
            "               resume NAME | stop NAME | remove NAME | records NAME [COUNT] |\n"
-           "               self | report]\n"
+           "               self | report | ask \"GRANT\" \"REASON\" | questions |\n"
+           "               answer ID allow [for N(s|m|h|d)] | answer ID deny]\n"
            "GRANT: read PATH | write PATH | net [tcp|udp|any] to ADDRESS[/BITS]|any\n"
            "       [port N[-M]] - each may end with 'for N(s|m|h|d)'\n");
     return 2;
@@ -259,6 +370,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(what, "report") == 0 && argc == 2)
         return report();
+    if (strcmp(what, "questions") == 0 && argc == 2)
+        return show_questions();
+    if (strcmp(what, "ask") == 0)
+        return argc == 4 ? ask(argv[2], argv[3]) : usage();
+    if (strcmp(what, "answer") == 0)
+        return answer(argc - 2, argv + 2);
     if (strcmp(what, "make") == 0 && (argc == 3 || argc == 4)) {
         uint32_t owner = AGENT_OWNER_SELF;
         if (argc == 4) {

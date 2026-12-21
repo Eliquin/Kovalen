@@ -424,6 +424,68 @@ static void test_desktop_prefs(void)
     CHECK_EQ(c.repeat_delay_ms | c.repeat_rate, 0); /* = leave the key repeat */
 }
 
+/* The system-wide choices (K481): the shipped defaults read as the
+ * documented ones, what Settings writes reads back the same, and a field
+ * out of range is refused without writing anything. In memory only: the
+ * folder doesn't exist and nothing is saved. */
+static void test_system_prefs(void)
+{
+    struct settings *st = settings_open_in("/selftest-no-such-folder", SYSTEM_PREFS_DOMAIN);
+    CHECK(st != NULL);
+    if (st == NULL)
+        return;
+    struct system_prefs d, p, back;
+    system_prefs_defaults(&d);
+    system_prefs_read(st, &p);          /* /res/defaults/system.conf */
+    CHECK(memcmp(&p, &d, sizeof p) == 0);
+
+    p.theme = SYSTEM_THEME_AUTO;
+    p.light_from = 6;
+    p.dark_from = 21;
+    p.accent = 7;
+    p.scale = 175;
+    p.text_size = 150;
+    p.reduce_motion = true;
+    p.focus_always = true;
+    p.week_start = 7;
+    p.date_format = SYSTEM_DATE_YMD;
+    p.temperature = SYSTEM_TEMP_FAHRENHEIT;
+    p.agent_requests = SYSTEM_AGENTS_NEVER;
+    CHECK_EQ(system_prefs_write(st, &p), 0);
+    system_prefs_read(st, &back);
+    CHECK(memcmp(&p, &back, sizeof p) == 0);
+    CHECK(strcmp(settings_get_string(st, "appearance", "accent", ""), "graphite") == 0);
+    CHECK(strcmp(settings_get_string(st, "regional", "week_start", ""), "sunday") == 0);
+
+    /* each bad field refused, and nothing of it written */
+    struct system_prefs bad[8];
+    for (int i = 0; i < 8; i++)
+        bad[i] = d;
+    bad[0].theme = 3;
+    bad[1].light_from = 24;
+    bad[2].accent = SYSTEM_ACCENT_COUNT;
+    bad[3].scale = 110;
+    bad[4].text_size = 200;
+    bad[5].week_start = 2;
+    bad[6].date_format = 3;
+    bad[7].agent_requests = 2;
+    for (int i = 0; i < 8; i++) {
+        CHECK_EQ(system_prefs_write(st, &bad[i]), -EINVAL);
+        system_prefs_read(st, &back);
+        CHECK(memcmp(&p, &back, sizeof p) == 0);
+    }
+    CHECK_EQ(system_prefs_write(NULL, &p), -EINVAL);
+    CHECK_EQ(system_prefs_write(st, NULL), -EINVAL);
+
+    /* what the desktop makes of it at 22:00 and 12:00 */
+    struct system_choices c = { .serial = 9 };
+    system_prefs_resolve(&back, 22, &c);
+    CHECK(c.dark && c.serial == 9 && c.accent == 7 && c.scale == 175 && c.week_start == 7);
+    system_prefs_resolve(&back, 12, &c);
+    CHECK(!c.dark && system_choices_valid(&c));
+    settings_close(st);
+}
+
 /* The Wi-Fi page's arithmetic: bars, names, the passphrase rule the kernel
  * applies, one row per network, the priority choices. */
 static struct net_wifi_bss bss(const char *ssid, int dbm, uint8_t flags, uint32_t security)
@@ -1260,6 +1322,7 @@ int selftest_run(void)
     test_ping();
     test_scales();
     test_desktop_prefs();
+    test_system_prefs();
     test_keyboard_clock_prefs();
     test_wifi();
     test_shell_text();

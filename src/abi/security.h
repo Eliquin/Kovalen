@@ -231,6 +231,10 @@ enum security_event_kind {
                                          * stopped, removed; a grant given,
                                          * taken back or ended (abi/agent.h;
                                          * its refusals go to its own log) */
+    SECURITY_EVENT_ROOT_DIALOG,         /* the root dialog started a program
+                                         * as root, or root's password was
+                                         * wrong there (abi/syscall.h
+                                         * LOGIN_ROOT_RUN)                 */
 };
 
 struct security_event {

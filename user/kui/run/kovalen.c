@@ -1,0 +1,577 @@
+/*
+ * run/kovalen.c - kui_run on Kovalen: the declarative app (app.c) in a
+ * window of the desktop (user/wm), or on the whole screen when no desktop
+ * runs. This is the toolkit's only platform file for Kovalen's own
+ * programs; the host build leaves it out (tests drive app.c directly).
+ *
+ * The loop, one turn at a time:
+ *   1. time: timers, messages posted from other threads, the caret and
+ *      spinners (kui_app_tick says how long it may sleep after);
+ *   2. a frame when something changed (kui_app_frame), and only its
+ *      damage painted into the window and presented;
+ *   3. the pointer's shape, when it changed;
+ *   4. sleep until a window event, a post (a byte in a pipe the loop
+ *      watches - kui_post's wake), or the time from step 1.
+ *
+ * Window events become kui_events: keys (with the character they type,
+ * in the person's keyboard layout), the pointer, the wheel, the window's
+ * focus. The clipboard is the session's (clipboard.h). Standalone (no
+ * desktop) the pipe can't be watched, so the loop sleeps at most 50 ms
+ * while it waits - a post then waits that long at most.
+ *
+ * THE PERSON'S CHOICES (K481): dark or light, the accent, the scale, the
+ * text size, reduced motion, the focus ring, the week and dates. The
+ * desktop sends them when the program connects and when they change
+ * (WM_EVENT_SETTINGS); kui_app_follow restyles the app, and the window
+ * is asked for its new size in pixels when the scale changed, so it
+ * keeps its size in points. Standalone, they are read from the settings
+ * file once (system_choices_load).
+ */
+#include "kui/internal.h"
+#include "wm/wm.h"
+#include "wm/cursor.h"
+#include "clipboard.h"
+#include "system_prefs.h"
+#include "gfx/system.h"
+
+#define STANDALONE_NAP_MS 50
+#define LIGHT_THEME_PATH  "/res/themes/light.theme"
+
+struct runner {
+    kui_app *app;
+    struct wm_window *window;
+    int wake_pipe[2];                   /* [0] watched, [1] written by posts  */
+    uint32_t cursor;
+    bool alt_alone;                     /* left Alt is down, nothing else yet  */
+    uint32_t serial;                    /* the choices followed (K481)         */
+    uint32_t scale;                     /* ... and the scale they gave         */
+    /* The file chooser's open requests (kui_choose): their messages. */
+    struct { uint32_t request, msg; bool saving; } choosing[WM_CHOOSE_OPEN_MAX];
+    uint32_t next_request;
+};
+
+/* The one kui_run of this program (kui_choose needs its window). */
+static struct runner *running;
+
+/* ------------------------------------------------------------- the platform -- */
+
+static long clip_get(void *user, char *buffer, size_t size)
+{
+    (void)user;
+    size_t length = 0;
+    int error = 0;
+    char *text = clipboard_get_text(&length, &error);
+    if (text == NULL)
+        return error == -ENOENT ? 0 : error;
+    size_t n = length < size ? length : size;
+    memcpy(buffer, text, n);
+    free(text);
+    return (long)n;
+}
+
+static int clip_put(void *user, const char *text, size_t length)
+{
+    (void)user;
+    return clipboard_put_text(text, length);
+}
+
+/* kui_post's wake, from any thread: one byte (a full pipe already wakes). */
+static void wake(void *user)
+{
+    struct runner *r = user;
+    char byte = 1;
+    (void)file_write(r->wake_pipe[1], &byte, 1);
+}
+
+static void drain_wakes(struct runner *r)
+{
+    char bytes[64];
+    while (file_read(r->wake_pipe[0], bytes, sizeof bytes) > 0)
+        ;
+}
+
+/* The toolkit's modifiers. Alt is the LEFT Alt only: the right one is
+ * AltGr on most European layouts, which types characters ('@' is AltGr+Q
+ * or AltGr+2 there), so it must reach the text, not make a shortcut. */
+static uint32_t kui_modifiers(uint32_t mods)
+{
+    return ((mods & MOD_SHIFT) ? KUI_MOD_SHIFT : 0) | ((mods & MOD_CTRL) ? KUI_MOD_CTRL : 0) |
+           ((mods & MOD_LEFT_ALT) ? KUI_MOD_ALT : 0);
+}
+
+/* A key code's kui_key, or 0 (not one the toolkit has a meaning for). */
+static uint32_t kui_key_of(uint32_t key)
+{
+    switch (key) {
+    case KEY_TAB:       return KUI_KEY_TAB;
+    case KEY_ENTER:     return KUI_KEY_ENTER;
+    case KEY_SPACE:     return KUI_KEY_SPACE;
+    case KEY_ESCAPE:    return KUI_KEY_ESCAPE;
+    case KEY_UP:        return KUI_KEY_UP;
+    case KEY_DOWN:      return KUI_KEY_DOWN;
+    case KEY_LEFT:      return KUI_KEY_LEFT;
+    case KEY_RIGHT:     return KUI_KEY_RIGHT;
+    case KEY_PAGE_UP:   return KUI_KEY_PAGE_UP;
+    case KEY_PAGE_DOWN: return KUI_KEY_PAGE_DOWN;
+    case KEY_HOME:      return KUI_KEY_HOME;
+    case KEY_END:       return KUI_KEY_END;
+    case KEY_BACKSPACE: return KUI_KEY_BACKSPACE;
+    case KEY_DELETE:    return KUI_KEY_DELETE;
+    case KEY_F1:        return KUI_KEY_F1;
+    case KEY_F2:        return KUI_KEY_F2;
+    case KEY_F3:        return KUI_KEY_F3;
+    case KEY_F4:        return KUI_KEY_F4;
+    case KEY_F5:        return KUI_KEY_F5;
+    case KEY_F6:        return KUI_KEY_F6;
+    case KEY_F7:        return KUI_KEY_F7;
+    case KEY_F8:        return KUI_KEY_F8;
+    case KEY_F9:        return KUI_KEY_F9;
+    case KEY_F10:       return KUI_KEY_F10;
+    case KEY_F11:       return KUI_KEY_F11;
+    case KEY_F12:       return KUI_KEY_F12;
+    case KEY_MENU:      return KUI_KEY_MENU;
+    default:            return 0;
+    }
+}
+
+static size_t utf8_put(uint32_t c, char out[4])
+{
+    if (c < 0x80) {
+        out[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = (char)(0xC0 | c >> 6);
+        out[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if (c >= 0xD800 && c < 0xE000)
+        return 0;                       /* not a character */
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | c >> 12);
+        out[1] = (char)(0x80 | (c >> 6 & 0x3F));
+        out[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    if (c > 0x10FFFF)
+        return 0;
+    out[0] = (char)(0xF0 | c >> 18);
+    out[1] = (char)(0x80 | (c >> 12 & 0x3F));
+    out[2] = (char)(0x80 | (c >> 6 & 0x3F));
+    out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
+
+static void type_char(kui_app *app, uint32_t c, uint64_t time)
+{
+    char text[4];
+    size_t n = utf8_put(c, text);
+    if (n == 0)
+        return;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)n, .time_ms = time };
+    kui_app_event(app, &e);
+}
+
+/* Shift, Ctrl or Alt itself (TK3c): the toolkit hears the modifiers
+ * change (Alt held underlines the menus' access keys), and left Alt
+ * pressed and let go with nothing between is KUI_KEY_ALT (the menu bar;
+ * right Alt is AltGr on many layouts, for typing). */
+static bool modifier_event(struct runner *r, const struct input_event *in)
+{
+    uint32_t bit;
+    switch (in->key) {
+    case KEY_LEFT_SHIFT: case KEY_RIGHT_SHIFT: bit = KUI_MOD_SHIFT; break;
+    case KEY_LEFT_CTRL:  case KEY_RIGHT_CTRL:  bit = KUI_MOD_CTRL; break;
+    case KEY_LEFT_ALT:                         bit = KUI_MOD_ALT; break;
+    case KEY_RIGHT_ALT:                        bit = 0; break;     /* AltGr types */
+    default:             return false;
+    }
+    bool down = in->action != KEY_ACTION_RELEASE;
+    uint32_t mods = kui_modifiers(in->modifiers);
+    mods = down ? (mods | bit) : (mods & ~bit);
+    uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_MODIFIERS, .modifiers = mods,
+                           .time_ms = time };
+    kui_app_event(r->app, &e);
+    if (in->key == KEY_LEFT_ALT && down && in->action != KEY_ACTION_REPEAT)
+        r->alt_alone = mods == KUI_MOD_ALT;
+    else if (in->key == KEY_LEFT_ALT && !down && r->alt_alone) {
+        r->alt_alone = false;
+        struct kui_event tap = { .size = sizeof tap, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_ALT,
+                                 .time_ms = time };
+        kui_app_event(r->app, &tap);
+    } else if (in->key != KEY_LEFT_ALT) {
+        r->alt_alone = false;
+    }
+    return true;
+}
+
+static void key_event(struct runner *r, const struct input_event *in)
+{
+    if (modifier_event(r, in))
+        return;
+    if (in->action == KEY_ACTION_RELEASE)
+        return;
+    r->alt_alone = false;               /* Alt with another key: not alone */
+    uint32_t mods = kui_modifiers(in->modifiers);
+    uint32_t key = kui_key_of(in->key);
+    uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
+    /* Ctrl (or Alt) with a letter: a shortcut, by the key's plain letter */
+    if (key == 0 && (mods & (KUI_MOD_CTRL | KUI_MOD_ALT)) && in->codepoint >= 'a' &&
+        in->codepoint <= 'z')
+        key = in->codepoint;
+    if (key == 0 && (mods & (KUI_MOD_CTRL | KUI_MOD_ALT)) && in->codepoint >= 'A' &&
+        in->codepoint <= 'Z')
+        key = in->codepoint - 'A' + 'a';
+    if (key != 0) {
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                               .modifiers = mods, .time_ms = time };
+        kui_app_event(r->app, &e);
+        return;
+    }
+    if (mods & (KUI_MOD_CTRL | KUI_MOD_ALT))
+        return;                         /* no character is typed with them */
+    if (in->accent >= 0x20)
+        type_char(r->app, in->accent, time);
+    if (in->codepoint >= 0x20 && in->codepoint != 0x7F)
+        type_char(r->app, in->codepoint, time);
+}
+
+static void pointer_event(struct runner *r, const struct input_event *in)
+{
+    uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
+    struct kui_event e = { .size = sizeof e, .x = in->x, .y = in->y,
+                           .modifiers = kui_modifiers(in->modifiers), .time_ms = time };
+    if (in->dx != 0 || in->dy != 0 || in->changed == 0) {
+        e.kind = KUI_EV_POINTER_MOVE;
+        kui_app_event(r->app, &e);
+    }
+    static const struct { uint32_t bit, button; } buttons[] = {
+        { BUTTON_LEFT, 1 }, { BUTTON_MIDDLE, 2 }, { BUTTON_RIGHT, 3 },
+    };
+    if (in->changed != 0)
+        r->alt_alone = false;           /* Alt+click: not the menu bar */
+    for (size_t b = 0; b < sizeof buttons / sizeof buttons[0]; b++) {
+        if (!(in->changed & buttons[b].bit))
+            continue;
+        e.kind = (in->buttons & buttons[b].bit) ? KUI_EV_POINTER_DOWN : KUI_EV_POINTER_UP;
+        e.button = buttons[b].button;
+        kui_app_event(r->app, &e);
+    }
+    if (in->wheel != 0) {
+        e.kind = KUI_EV_WHEEL;
+        e.delta = -in->wheel;           /* the toolkit's + is down */
+        kui_app_event(r->app, &e);
+    }
+}
+
+/* Paint what changed and present those rectangles (all of it after a
+ * resize). */
+static int paint(struct runner *r, bool all)
+{
+    struct gfx_surface *s = wm_window_surface(r->window);
+    kui_ui *ui = kui_app_ui(r->app);
+    const struct gfx_damage *d = kui_damage(ui);
+    if (!all && gfx_damage_empty(d))
+        return 0;
+    struct gfx_rect rects[GFX_DAMAGE_MAX];
+    size_t count = 0;
+    if (!all)
+        for (uint32_t i = 0; i < d->count && count < GFX_DAMAGE_MAX; i++)
+            rects[count++] = d->rects[i];
+    kui_paint(ui, s, all);
+    return wm_window_present(r->window, all ? NULL : rects, count);
+}
+
+static void set_cursor(struct runner *r)
+{
+    static const uint32_t shapes[] = {
+        [KUI_CURSOR_ARROW] = WM_CURSOR_ARROW, [KUI_CURSOR_TEXT] = WM_CURSOR_TEXT,
+        [KUI_CURSOR_RESIZE_LR] = WM_CURSOR_RESIZE_LR, [KUI_CURSOR_RESIZE_UD] = WM_CURSOR_RESIZE_UD,
+    };
+    enum kui_cursor c = kui_cursor(kui_app_ui(r->app));
+    uint32_t shape = (unsigned)c < sizeof shapes / sizeof shapes[0] ? shapes[c] : WM_CURSOR_ARROW;
+    if (shape != r->cursor && wm_window_set_cursor(r->window, shape) == 0)
+        r->cursor = shape;
+}
+
+/* ------------------------------------------------- the person's choices -- */
+
+/* The system theme for dark or light. The dark one is compiled in; the
+ * light one is read from /res once. If that fails - a broken image - the
+ * dark one is used and the reason said once, rather than no window. */
+const struct kui_theme *kui_system_theme(bool dark)
+{
+    static struct kui_theme light;
+    static int light_state;             /* 0 not read yet, 1 read, -1 failed */
+    if (dark)
+        return kui_theme_builtin();
+    if (light_state == 0) {
+        uint8_t *data = NULL;
+        size_t size = 0;
+        int e = gfx_file_read_all(LIGHT_THEME_PATH, KUI_THEME_FILE_MAX, &data, &size);
+        struct kui_theme_error err = { 0 };
+        if (e == 0) {
+            e = kui_theme_parse((const char *)data, size, kui_theme_builtin(), &light, &err);
+            memory_unmap(data);         /* gfx_file_read_all's memory */
+        }
+        light_state = e == 0 ? 1 : -1;
+        if (e < 0)
+            printf("kui: %s: %s (error %d, line %u): the dark theme is used\n",
+                   LIGHT_THEME_PATH, err.message[0] != '\0' ? err.message : "not read", e,
+                   (unsigned)err.line);
+    }
+    return light_state > 0 ? &light : kui_theme_builtin();
+}
+
+static void to_kui(const struct system_choices *s, struct kui_choices *k)
+{
+    *k = (struct kui_choices){
+        .size = sizeof *k, .dark = s->dark != 0, .accent = s->accent, .scale = s->scale,
+        .text_size = s->text_size, .reduce_motion = s->reduce_motion != 0,
+        .focus_always = s->focus_always != 0, .week_start = s->week_start,
+        .date_format = s->date_format, .temperature = s->temperature,
+    };
+}
+
+/* Follow the choices if they are new. True if the app was restyled. */
+static bool follow(struct runner *r, bool first)
+{
+    struct system_choices c;
+    if (!wm_system_choices(&c)) {
+        if (!first)
+            return false;               /* standalone: read once, at the start */
+        system_choices_load(&c);
+    }
+    if (!first && c.serial == r->serial)
+        return false;
+    struct kui_choices k;
+    to_kui(&c, &k);
+    int scale = kui_app_follow(r->app, &k, kui_system_theme(k.dark));
+    if (scale < 0)
+        return false;                   /* the desktop's are checked: not reached */
+    r->serial = c.serial;
+    if (!first && r->window != NULL && (uint32_t)scale != r->scale && r->scale != 0) {
+        /* Keep the size in points: the contents grow or shrink with it. */
+        struct gfx_surface *s = wm_window_surface(r->window);
+        int64_t w = (int64_t)s->width * scale / r->scale;
+        int64_t h = (int64_t)s->height * scale / r->scale;
+        if (w < WM_WINDOW_MIN_SIDE) w = WM_WINDOW_MIN_SIDE;
+        if (h < WM_WINDOW_MIN_SIDE) h = WM_WINDOW_MIN_SIDE;
+        if (w > WM_WINDOW_MAX_SIDE) w = WM_WINDOW_MAX_SIDE;
+        if (h > WM_WINDOW_MAX_SIDE) h = WM_WINDOW_MAX_SIDE;
+        (void)wm_window_set_size(r->window, (int32_t)w, (int32_t)h);  /* a hint: the
+                                           layout fits whatever size comes */
+    }
+    r->scale = (uint32_t)scale;
+    return true;
+}
+
+/* ------------------------------------------------- the file chooser -- */
+
+int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, const char *name,
+               const char *types)
+{
+    struct runner *r = running;
+    if (r == NULL || app != r->app || msg == 0)
+        return -EINVAL;
+    int slot = -1;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request == 0 && slot < 0)
+            slot = i;
+    if (slot < 0)
+        return -EBUSY;
+    uint32_t request = ++r->next_request;
+    if (request == 0)
+        request = ++r->next_request;
+    int e = wm_choose(r->window, request, mode, start != NULL ? start : "",
+                      name != NULL ? name : "", types != NULL ? types : "");
+    if (e < 0)
+        return e;
+    r->choosing[slot].request = request;
+    r->choosing[slot].msg = msg;
+    r->choosing[slot].saving = false;
+    return (int)request;
+}
+
+int kui_save_finish(kui_app *app, uint32_t request, bool commit)
+{
+    struct runner *r = running;
+    if (r == NULL || app != r->app || request == 0)
+        return -EINVAL;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request == request && r->choosing[i].saving)
+            return wm_save_finish(request, commit);
+    return -EINVAL;
+}
+
+/* An answer from the chooser: to update as the message it asked for. */
+static void chosen(struct runner *r, const struct wm_event *ev)
+{
+    const struct wm_choose_info *c = &ev->choose;
+    int slot = -1;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request != 0 && r->choosing[i].request == c->request)
+            slot = i;
+    if (slot < 0) {
+        if (c->handle >= 0)
+            handle_close(c->handle);    /* not ours (can't be): not kept */
+        return;
+    }
+    bool saved = ev->type == WM_EVENT_SAVED;
+    struct kui_msg m = { .size = sizeof m, .msg = r->choosing[slot].msg,
+                         .source = KUI_SOURCE_PROGRAM, .last = c->request,
+                         .what = saved ? KUI_WHAT_SAVED : KUI_WHAT_CHOSEN,
+                         .x = (int32_t)c->mode };
+    if (saved) {
+        m.value = c->status;
+    } else {
+        m.value = c->status == 0 ? c->handle : c->status;
+        m.text = c->status == 0 ? c->path : "";
+        m.text_len = (uint32_t)strlen(m.text);
+    }
+    /* A Save answered with a file stays open until it is finished. */
+    if (!saved && c->status == 0 && c->mode == WM_CHOOSE_SAVE)
+        r->choosing[slot].saving = true;
+    else
+        r->choosing[slot].request = 0;
+    if (!kui_app_deliver(r->app, &m) && !saved && c->status == 0) {
+        /* The app is done: nobody takes the file. A Save is dropped. */
+        handle_close(c->handle);
+        if (c->mode == WM_CHOOSE_SAVE)
+            (void)wm_save_finish(c->request, false);
+        r->choosing[slot].request = 0;
+    }
+}
+
+/* ------------------------------------------------------------- the loop -- */
+
+int kui_run_app(const struct kui_app_def *def)
+{
+    if (def == NULL || def->size < sizeof *def)
+        return -EINVAL;
+    struct runner r = { .wake_pipe = { -1, -1 }, .cursor = WM_CURSOR_ARROW };
+    int e = kui_app_create(def, &r.app);
+    if (e < 0)
+        return e;
+    /* Connect first (wm_connect), so the person's choices are known
+     * before the window's size is worked out. */
+    e = wm_connect();
+    if (e < 0) {
+        kui_app_destroy(r.app);
+        return e;
+    }
+    follow(&r, true);
+    int32_t w = (def->width > 0 ? def->width : 640) * (int32_t)r.scale / 100;
+    int32_t h = (def->height > 0 ? def->height : 400) * (int32_t)r.scale / 100;
+    r.window = wm_window_open(def->title != NULL ? def->title : "", w, h,
+                              def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
+    if (r.window == NULL) {
+        kui_app_destroy(r.app);
+        return e < 0 ? e : -EIO;
+    }
+    e = pipe_create(r.wake_pipe, PIPE_NONBLOCK);
+    if (e < 0) {
+        wm_window_close(r.window);
+        kui_app_destroy(r.app);
+        return e;
+    }
+    kui_app_set_wake(r.app, wake, &r);
+    running = &r;
+    static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
+    kui_set_clipboard(kui_app_ui(r.app), &clipboard);
+    struct gfx_surface *s = wm_window_surface(r.window);
+    w = s->width;
+    h = s->height;
+    bool all = true;                    /* the first frame, a resize: all of it */
+    int code = 0;
+    for (;;) {
+        uint32_t wait = kui_app_tick(r.app, uptime_ms());
+        if (kui_app_done(r.app, &code))
+            break;
+        e = kui_app_frame(r.app, w, h);
+        if (e < 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL &&
+            e != -ENOENT)
+            break;                      /* kui_end's errors leave a usable frame */
+        if (kui_app_done(r.app, &code))
+            break;
+        if (paint(&r, all) == -EPIPE)
+            break;                      /* the desktop is gone */
+        all = false;
+        set_cursor(&r);
+        uint64_t timeout = wait == UINT32_MAX ? TIMEOUT_FOREVER : wait;
+        if (wm_standalone() && timeout > STANDALONE_NAP_MS)
+            timeout = STANDALONE_NAP_MS;    /* posts can't wake it: look often */
+        struct wm_event ev;
+        uint32_t ready = 0;
+        int got = wm_wait_event_or(&ev, timeout, r.wake_pipe[0], &ready);
+        if (got < 0)
+            break;
+        if (wm_standalone())
+            drain_wakes(&r);            /* never watched there: keep it empty */
+        if (got == 2) {
+            drain_wakes(&r);
+            continue;
+        }
+        if (got == 0)
+            continue;
+        switch (ev.type) {
+        case WM_EVENT_KEY:
+            key_event(&r, &ev.input);
+            break;
+        case WM_EVENT_POINTER:
+            pointer_event(&r, &ev.input);
+            break;
+        case WM_EVENT_FOCUS:
+            if (!ev.on) {
+                struct kui_event f = { .size = sizeof f, .kind = KUI_EV_FOCUS_LOST,
+                                       .time_ms = uptime_ms() };
+                kui_app_event(r.app, &f);
+            }
+            break;
+        case WM_EVENT_RESIZE:
+            s = wm_window_surface(r.window);
+            w = s->width;
+            h = s->height;
+            all = true;
+            break;
+        case WM_EVENT_CLOSE:
+            kui_app_close(r.app);
+            break;
+        case WM_EVENT_GONE:
+            kui_quit(r.app, 0);
+            break;
+        case WM_EVENT_SETTINGS:
+            if (follow(&r, false))
+                all = true;
+            break;
+        case WM_EVENT_CHOSEN:
+        case WM_EVENT_SAVED:
+            chosen(&r, &ev);
+            break;
+        default:
+            break;
+        }
+    }
+    kui_app_set_wake(r.app, NULL, NULL);
+    running = NULL;
+    /* Saves left unfinished: thrown away (the old files stay as they were). */
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r.choosing[i].request != 0 && r.choosing[i].saving)
+            (void)wm_save_finish(r.choosing[i].request, false);
+    handle_close(r.wake_pipe[0]);
+    handle_close(r.wake_pipe[1]);
+    wm_window_close(r.window);
+    kui_app_destroy(r.app);
+    return code;
+}
+
+int kui_run(const char *title, void *state, size_t state_size, kui_view_fn view,
+            kui_update_fn update)
+{
+    struct kui_app_def def = { .size = sizeof def, .title = title, .state = state,
+                               .state_size = state_size, .view = view, .update = update,
+                               .resizable = true };
+    return kui_run_app(&def);
+}

@@ -722,6 +722,20 @@ kernel functions keep their names (`account_check_password` ...), so
 the console, the session's `SYS_LOGIN` and the shell's `su`, `sudo`,
 `passwd` and `users` do not change: they now wait for `accountk`.
 
+**The root dialog and a person's own password (TK5c).** Two more
+`SYS_LOGIN` operations use the same checks. `LOGIN_ROOT_RUN` (9) is
+the system's root dialog's (session/rootrun.c): only `/bin/portalk`
+whose parent is the session's desktop, running as the logged-in person,
+never an agent; root's password checked by `accountk` (its waits apply;
+root's built-in password gives -ENOKEY); then one job from a fixed list
+started as root (`settings --install-app`, `--uninstall-app`,
+`--create-account`, `--delete-account`, each with its own argument
+rules), its standard handles the caller's pipes. Every refusal, wrong
+password and start is a "root dialog" event in the security log.
+`LOGIN_PASSWORD` (10) changes the caller's own password: the old one,
+then the new one (at least 4 characters, not the built-in one),
+`account_change_password`'s checks and waits; agents can't.
+
 **Identity.** The kernel gives an identity only for a `CHECK` it sent
 itself, matched by number, and only the uid and gid the *directory* has
 for that name: an `accountk` that answered "yes, uid 0" for `alice`

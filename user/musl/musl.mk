@@ -122,12 +122,14 @@ KOVALEN_MUSL_CFLAGS  := -std=gnu11 -DKOVALEN_MUSL -idirafter $(abspath src) \
                         -idirafter $(abspath user/include) -idirafter $(abspath user)
 KOVALEN_MUSL_LIBS    := $(abspath $(KOVALEN_MUSL_LIB)) -lm
 KOVALEN_MUSL_SOURCES := $(sort $(wildcard user/wm/*.c user/gfx/*.c user/gfx/fonts/*.c \
-                                          user/look/*.c)) \
+                                          user/look/*.c user/kui/*.c)) user/kui/run/kovalen.c \
                         $(addprefix user/lib/,audio.c clipboard.c util.c settings.c \
-                                              settings_format.c safesave.c sockets.c dns_client.c)
+                                              settings_format.c system_prefs.c safesave.c sockets.c \
+                                              dns_client.c)
 # From the kernel's own library, shared with native programs: the DNS
-# message code under dns_client.c, and SHA-256 (fetch --sha256).
-KOVALEN_MUSL_SRCLIB  := $(addprefix src/lib/,dns.c sha256.c)
+# message code under dns_client.c, SHA-256 (fetch --sha256), and the
+# calendar and formatting system_prefs.c needs (kui's system look: K481).
+KOVALEN_MUSL_SRCLIB  := $(addprefix src/lib/,dns.c sha256.c time.c format.c)
 KOVALEN_MUSL_OBJECTS := $(patsubst user/%.c,$(KOVALEN_MUSL_DIR)/%.o,$(KOVALEN_MUSL_SOURCES)) \
                         $(patsubst src/lib/%.c,$(KOVALEN_MUSL_DIR)/srclib/%.o,$(KOVALEN_MUSL_SRCLIB))
 .PHONY: kovalen-musl
@@ -217,6 +219,22 @@ $(MUSL_DIR)/bin/lua: $(LUA_DIR)/.unpacked $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	    CC="$(abspath $(MUSL_CC))" > $(LUA_DIR)/build.log 2>&1 || \
 	    { tail -30 $(LUA_DIR)/build.log; exit 1; }
 	@cp $(LUA_DIR)/src/lua $@
+
+# Lua's library: the same build makes liblua.a beside the lua program.
+$(LUA_DIR)/src/liblua.a: $(MUSL_DIR)/bin/lua
+
+# kui-lua, the runner of apps written in Lua (TK6; user/musl/kuilua,
+# docs/APPS-SDK.md "Apps in Lua"): Kovalen UI through the bridge, with
+# Lua's library. Shipped as /bin/kui-lua (a developer runs a script with
+# it); every Lua app's .kapp carries a copy as its own program
+# (tools/make_kapp.py --runner).
+$(MUSL_DIR)/bin/kui-lua: $(wildcard user/musl/kuilua/*.c user/musl/kuilua/*.h) \
+                         $(LUA_DIR)/src/liblua.a $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
+	@echo "  MUSLCC $@ (with the bridge and Lua $(LUA_VERSION))"
+	@mkdir -p $(dir $@)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -idirafter $(abspath $(LUA_DIR)/src) \
+	    -o $@ user/musl/kuilua/main.c user/musl/kuilua/binding.c \
+	    $(abspath $(LUA_DIR)/src/liblua.a) $(KOVALEN_MUSL_LIBS)
 
 # minigzip, zlib 1.3.1's own small gzip (docs/MUSL.md section 8): the
 # release tarball (tools/fetch_zlib.sh, SHA-256 checked) unpacked into

@@ -11,21 +11,28 @@
  *                      password
  *   SYS_LOGIN (LOGOUT) end your session: back to the login screen
  *
- * WHAT ONLY THE SHELL CAN DO
- * Changing a password and creating or deleting accounts are shell
- * commands (`passwd`, `users create`, `users delete`: src/shell/users.c);
- * the kernel checks the passwords itself. This page asks for what those
- * commands will ask - your current password, root's password for an
- * account, the new one twice - and runs the command in a hidden shell
- * that answers its questions (shell.c). So it can do exactly what you
- * could do in the Terminal, with the same checks. Creating an account
- * when you are not root goes through `sudo`, which asks root's password.
+ *   SYS_LOGIN (PASSWORD) change your own password with the old one
+ *                      (TK5c): the kernel checks it, with the waits
+ *                      after wrong tries; on a thread of its own, so the
+ *                      window stays live while it checks
+ *
+ * ROOT'S WORK
+ * Creating an account needs root. When you are not root, this page asks
+ * the system's root dialog (rootwork.c, TK5c): it takes root's password
+ * and the new account's password in a window of the system's own, and
+ * the kernel runs `settings --create-account NAME` as root - this page
+ * never sees either password. Root itself runs the shell commands
+ * directly (`passwd`, `users create`, `users delete`: src/shell/users.c)
+ * in a hidden shell that answers their questions (shell.c), as it could
+ * in the Terminal; only root sees the other accounts, so only root
+ * removes them.
  */
 #include "settingsapp.h"
+#include "security.h"
 
 enum {
     ID_CHANGE_PASSWORD = 1, ID_ADD, ID_REMOVE, ID_LOGOUT,
-    ID_FIELD_CURRENT = 10, ID_FIELD_NEW, ID_FIELD_AGAIN, ID_FIELD_NAME, ID_FIELD_ADMIN,
+    ID_FIELD_CURRENT = 10, ID_FIELD_NEW, ID_FIELD_AGAIN, ID_FIELD_NAME,
     ID_DELETE_HOME, ID_CANCEL, ID_OK,
 };
 
@@ -40,8 +47,8 @@ static bool have_login;
 
 static struct {
     enum sheet        kind;
-    struct look_edit  current, fresh, again, name, admin;  /* on text[] */
-    char              text[5][FIELD_MAX];
+    struct look_edit  current, fresh, again, name;  /* on text[] */
+    char              text[4][FIELD_MAX];
     bool              delete_home;
     int               target;           /* SHEET_REMOVE: index in accounts */
     char              error[160];
@@ -51,8 +58,22 @@ static struct {
     .fresh = LOOK_EDIT_ON(sheet.text[1]),
     .again = LOOK_EDIT_ON(sheet.text[2]),
     .name = LOOK_EDIT_ON(sheet.text[3]),
-    .admin = LOOK_EDIT_ON(sheet.text[4]),
 };
+
+/* Your own password, checked by the kernel on a thread of its own (a
+ * wrong one takes the account service a moment). */
+static struct {
+    bool     running;
+    thread_t thread;
+    char     old[FIELD_MAX], fresh[FIELD_MAX];
+    int      result;
+    volatile uint32_t done;             /* set by the thread, last         */
+} own;
+
+static bool busy(void)
+{
+    return shell_busy() || root_work_busy() || own.running;
+}
 
 static bool is_root(void)
 {
@@ -84,7 +105,6 @@ static void wipe_fields(void)
     field_clear(&sheet.current);
     field_clear(&sheet.fresh);
     field_clear(&sheet.again);
-    field_clear(&sheet.admin);
 }
 
 static void open_sheet(enum sheet kind, int first_field)
@@ -94,7 +114,6 @@ static void open_sheet(enum sheet kind, int first_field)
     field_secret(&sheet.current, true);
     field_secret(&sheet.fresh, true);
     field_secret(&sheet.again, true);
-    field_secret(&sheet.admin, true);
     sheet.kind = kind;
     sheet.error[0] = '\0';
     sheet.working = false;
@@ -142,10 +161,9 @@ static void job_done(bool finished, const char *answer)
     app_redraw();
 }
 
-static void start(const char *command, const char *current, const char *admin,
-                  const char *fresh)
+static void start(const char *command, const char *current, const char *fresh)
 {
-    int err = shell_run(command, current, admin, fresh, job_done);
+    int err = shell_run(command, current, NULL, fresh, job_done);
     if (err < 0) {
         snprintf(sheet.error, sizeof sheet.error, "A shell could not be started: %s.",
                  error_name(err));
@@ -155,7 +173,88 @@ static void start(const char *command, const char *current, const char *admin,
     sheet.error[0] = '\0';
 }
 
-/* Check what can be checked here, then hand over to the shell. */
+static void wipe_text(char *p, size_t n)
+{
+    volatile char *v = p;
+    for (size_t i = 0; i < n; i++)
+        v[i] = 0;
+}
+
+static int own_thread(void *unused)
+{
+    (void)unused;
+    own.result = login_password(own.old, own.fresh);
+    wipe_text(own.old, sizeof own.old);
+    wipe_text(own.fresh, sizeof own.fresh);
+    __atomic_store_n(&own.done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void own_start(void)
+{
+    strlcpy(own.old, sheet.current.text, sizeof own.old);
+    strlcpy(own.fresh, sheet.fresh.text, sizeof own.fresh);
+    own.done = 0;
+    int err = thread_create(&own.thread, own_thread, NULL);
+    if (err < 0) {
+        wipe_text(own.old, sizeof own.old);
+        wipe_text(own.fresh, sizeof own.fresh);
+        snprintf(sheet.error, sizeof sheet.error, "Your password could not be changed now: "
+                 "%s.", error_name(err));
+        return;
+    }
+    own.running = true;
+    sheet.working = true;
+    sheet.error[0] = '\0';
+}
+
+/* The page's background work: has the kernel answered? */
+static uint64_t work(uint64_t now)
+{
+    if (!own.running)
+        return UINT64_MAX;
+    if (!__atomic_load_n(&own.done, __ATOMIC_ACQUIRE))
+        return now + 50;
+    (void)thread_join(own.thread, NULL);
+    own.running = false;
+    sheet.working = false;
+    int r = own.result;
+    if (r == 0) {
+        job_done(true, "Your password was changed.");
+        return UINT64_MAX;
+    }
+    const char *why = r == -EACCES ? "That is not your current password; nothing was changed."
+                    : r == -EAGAIN ? "Too many wrong passwords: wait a little, then try again."
+                    : r == -EINVAL ? "A new password has at least 4 characters, no control "
+                                     "characters, and is not the built-in one."
+                    : NULL;
+    char text[120];
+    if (why == NULL)
+        snprintf(text, sizeof text, "Your password could not be changed: %s.", error_name(r));
+    job_done(false, why != NULL ? why : text);
+    return UINT64_MAX;
+}
+
+/* The root dialog's answer to Add Account. */
+static void add_done(int status)
+{
+    sheet.working = false;
+    reload();
+    if (status == 0) {
+        app_toast(false, "Account '%s' created.", sheet.name.text);
+        sheet.kind = SHEET_NONE;
+        wipe_fields();
+        field_clear(&sheet.name);
+        controls.focus_id = -1;
+    } else {
+        strlcpy(sheet.error, root_work_text(status), sizeof sheet.error);
+        control_focus(ID_FIELD_NAME, 0);
+    }
+    app_redraw();
+}
+
+/* Check what can be checked here, then hand over to the kernel, the root
+ * dialog or (root) the shell. */
 static void submit(void)
 {
     if (sheet.working)
@@ -168,26 +267,33 @@ static void submit(void)
             strlcpy(sheet.error, "Type a new password.", sizeof sheet.error);
         } else if (strcmp(sheet.fresh.text, sheet.again.text) != 0) {
             strlcpy(sheet.error, "The two new passwords are not the same.", sizeof sheet.error);
+        } else if (is_root()) {
+            start("passwd", NULL, sheet.fresh.text);
         } else {
-            start("passwd", is_root() ? NULL : sheet.current.text, NULL, sheet.fresh.text);
+            own_start();
         }
         break;
     case SHEET_ADD:
         if (!account_name_ok(sheet.name.text)) {
             strlcpy(sheet.error, "A name is 1-31 small letters, digits, _ or -, starting with "
                     "a letter (and not root, admin, user, guest, ...).", sizeof sheet.error);
+        } else if (!is_root()) {
+            /* The root dialog asks for root's password and the new one. */
+            int err = root_work_ask(WM_ROOT_CREATE_ACCOUNT, sheet.name.text, false, add_done);
+            if (err < 0)
+                strlcpy(sheet.error, root_work_text(err), sizeof sheet.error);
+            else {
+                sheet.working = true;
+                sheet.error[0] = '\0';
+            }
         } else if (sheet.fresh.length == 0) {
             strlcpy(sheet.error, "Give the account a password.", sizeof sheet.error);
         } else if (strcmp(sheet.fresh.text, sheet.again.text) != 0) {
             strlcpy(sheet.error, "The two passwords are not the same.", sizeof sheet.error);
-        } else if (!is_root() && sheet.admin.length == 0) {
-            strlcpy(sheet.error, "Type root's password: only the administrator may add "
-                    "accounts.", sizeof sheet.error);
         } else {
             char command[64];
-            snprintf(command, sizeof command, "%susers create %s", is_root() ? "" : "sudo ",
-                     sheet.name.text);
-            start(command, NULL, is_root() ? NULL : sheet.admin.text, sheet.fresh.text);
+            snprintf(command, sizeof command, "users create %s", sheet.name.text);
+            start(command, NULL, sheet.fresh.text);
         }
         break;
     case SHEET_REMOVE:
@@ -195,7 +301,7 @@ static void submit(void)
             char command[80];
             snprintf(command, sizeof command, "users delete %s%s", accounts[sheet.target].name,
                      sheet.delete_home ? " --delete-home" : "");
-            start(command, NULL, NULL, NULL);
+            start(command, NULL, NULL);
         }
         break;
     case SHEET_LOGOUT: {
@@ -282,11 +388,15 @@ static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
             break;
         case SHEET_ADD:
             y = sheet_field(s, x, y, w, "Name", ID_FIELD_NAME, &sheet.name, "e.g. alice");
-            y = sheet_field(s, x, y, w, "Password", ID_FIELD_NEW, &sheet.fresh, NULL);
-            y = sheet_field(s, x, y, w, "The same again", ID_FIELD_AGAIN, &sheet.again, NULL);
-            if (!is_root())
-                y = sheet_field(s, x, y, w, "root's password (only the administrator may add "
-                                "accounts)", ID_FIELD_ADMIN, &sheet.admin, NULL);
+            if (is_root()) {
+                y = sheet_field(s, x, y, w, "Password", ID_FIELD_NEW, &sheet.fresh, NULL);
+                y = sheet_field(s, x, y, w, "The same again", ID_FIELD_AGAIN, &sheet.again,
+                                NULL);
+            } else {
+                y = draw_note(s, x - 2, y - 4, w + 4, "Only the administrator adds accounts: "
+                              "Kovalen asks for root's password, and the new account's, in "
+                              "a window of its own.") + 12;
+            }
             y = draw_note(s, x - 2, y - 4, w + 4, "The account gets a home folder, /home/NAME, "
                           "that only it (and root) can see.") + 12;
             y = sheet_buttons(s, box, y, "Create Account", BUTTON_PRIMARY);
@@ -335,7 +445,7 @@ static bool key(const struct input_event *e)
         /* Enter in a field: on to the next field, or submit after the
          * last one; on a button the main loop presses it. */
         int id = controls.focus_id;
-        if (id >= ID_FIELD_CURRENT && id <= ID_FIELD_ADMIN) {
+        if (id >= ID_FIELD_CURRENT && id <= ID_FIELD_NAME) {
             bool next = false;
             for (int i = 0; i < controls.count; i++) {
                 if (next && controls.list[i].kind == CONTROL_FIELD) {
@@ -356,7 +466,6 @@ static bool key(const struct input_event *e)
     case ID_FIELD_NEW:     f = &sheet.fresh;   break;
     case ID_FIELD_AGAIN:   f = &sheet.again;   break;
     case ID_FIELD_NAME:    f = &sheet.name;    break;
-    case ID_FIELD_ADMIN:   f = &sheet.admin;   break;
     default:               return false;
     }
     if (sheet.working)
@@ -396,7 +505,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     /* What you can do about yourself. */
     int32_t bw = button_width("Change Password...");
     ui_button(s, gfx_rect_make(x, y, bw, 32), ID_CHANGE_PASSWORD, 0, "Change Password...",
-              BUTTON_NORMAL, have_me && !shell_busy());
+              BUTTON_NORMAL, have_me && !busy());
     anchor_add("Change Password", gfx_rect_make(x, y, bw, 32));
     int32_t lw = button_width("Log Out...");
     ui_button(s, gfx_rect_make(x + bw + 10, y, lw, 32), ID_LOGOUT, 0, "Log Out...",
@@ -450,7 +559,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         draw_row(s, gfx_rect_make(x + 46, ry, w - 46 - rw, 52), text, detail, NULL);
         if (removable)
             ui_button(s, gfx_rect_make(x + w - rw + 4, ry + 11, rw - 18, 30), ID_REMOVE, i,
-                      "Remove...", BUTTON_NORMAL, !shell_busy());
+                      "Remove...", BUTTON_NORMAL, !busy());
     }
     if (account_count == 0)
         draw_row(s, gfx_rect_make(x, y, w, 52), "The accounts could not be read", NULL, NULL);
@@ -458,7 +567,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
     int32_t aw = button_width("Add Account...");
     ui_button(s, gfx_rect_make(x, y, aw, 32), ID_ADD, 0, "Add Account...", BUTTON_NORMAL,
-              !shell_busy());
+              !busy());
     anchor_add("Add Account", gfx_rect_make(x, y, aw, 32));
     y += 32 + 12;
 
@@ -510,6 +619,99 @@ static void activate(int id, int value)
     app_redraw();
 }
 
+/* ----------------------------------------------- without a window (TK5c) -- */
+
+/* What the root dialog runs as root (abi/syscall.h LOGIN_ROOT_RUN; the
+ * kernel's list): the same shell commands as this page, without a
+ * window. The new password comes on standard input, one line (the
+ * dialog writes it to a pipe and closes it): never on a command line. */
+static struct {
+    bool done, finished;
+    char answer[200];
+} cli;
+
+static void cli_done(bool finished, const char *answer)
+{
+    cli.done = true;
+    cli.finished = finished;
+    strlcpy(cli.answer, answer != NULL ? answer : "", sizeof cli.answer);
+}
+
+/* One line of standard input, without its '\n'. False: nothing, too
+ * long, or it can't be read. */
+/* One line from standard input into out: its length, 0 for none, or
+ * -E2BIG when it doesn't fit (refused, never cut short). */
+static long read_secret_line(char *out, size_t size)
+{
+    size_t n = 0;
+    for (;;) {
+        char c;
+        long got = file_read(STD_INPUT, &c, 1);
+        if (got <= 0 || c == '\n')
+            break;
+        if (n + 1 >= size) {
+            volatile char *v = out;
+            for (size_t i = 0; i < size; i++)
+                v[i] = 0;
+            return -E2BIG;
+        }
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return (long)n;
+}
+
+int users_account_cli(int argc, char **argv)
+{
+    bool create = strcmp(argv[1], "--create-account") == 0;
+    bool home = argc == 4 && !create && strcmp(argv[3], "--delete-home") == 0;
+    if (argc < 3 || argc > 4 || (argc == 4 && !home) || !account_name_ok(argv[2])) {
+        printf("usage: settings --create-account NAME   (the password on standard input)\n"
+               "       settings --delete-account NAME [--delete-home]\n");
+        return 2;
+    }
+    have_me = identity(&me) == 0;
+    if (!is_root()) {
+        printf("settings: only root changes accounts here; Settings > Users asks for root's "
+               "password\n");
+        return 3;
+    }
+    char command[80];
+    char secret[FIELD_MAX];
+    secret[0] = '\0';
+    if (create) {
+        long got = read_secret_line(secret, sizeof secret);
+        if (got <= 0) {
+            printf(got == -E2BIG ? "The password for '%s' is too long (at most %d "
+                                   "characters); nothing was changed.\n"
+                                 : "No password was given for '%s'; nothing was changed.\n",
+                   argv[2], FIELD_MAX - 1);
+            return 1;
+        }
+        snprintf(command, sizeof command, "users create %s", argv[2]);
+    } else {
+        snprintf(command, sizeof command, "users delete %s%s", argv[2],
+                 home ? " --delete-home" : "");
+    }
+    memset(&cli, 0, sizeof cli);
+    int err = shell_run(command, NULL, NULL, create ? secret : NULL, cli_done);
+    volatile char *v = secret;          /* shell.c has its own copy */
+    for (size_t i = 0; i < sizeof secret; i++)
+        v[i] = 0;
+    if (err < 0) {
+        printf("A shell could not be started: %s.\n", error_name(err));
+        return 1;
+    }
+    while (shell_busy()) {
+        shell_poll();
+        if (shell_busy())
+            sleep_ms(10);
+    }
+    bool ok = cli.finished && text_contains(cli.answer, create ? "created" : "deleted");
+    printf("%s\n", cli.answer[0] != '\0' ? cli.answer : "Nothing was changed.");
+    return ok ? 0 : 1;
+}
+
 const struct page page_users = {
     .name = "Users",
     .key = "users",
@@ -523,6 +725,7 @@ const struct page page_users = {
     .draw = draw,
     .activate = activate,
     .key_press = key,
+    .work = work,
     .sheet_open = sheet_open,
     .draw_sheet = draw_sheet,
     .close_sheet = close_sheet,

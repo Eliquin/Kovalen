@@ -32,10 +32,47 @@
 
 /* ------------------------------------------------------------- units -- */
 
+/* Temperatures are kept in milli-degrees Celsius everywhere (sensors,
+ * ranges, history) and turned into the person's unit (Settings > Region,
+ * K481) only as text, here. */
+static unsigned temperature_unit_v = SYSTEM_TEMP_CELSIUS;
+/* Read by the sampler thread too (sample.c's range texts): atomic. */
+#define temperature_unit __atomic_load_n(&temperature_unit_v, __ATOMIC_RELAXED)
+
+void units_set_temperature(unsigned unit)
+{
+    __atomic_store_n(&temperature_unit_v, unit == SYSTEM_TEMP_FAHRENHEIT
+                     ? SYSTEM_TEMP_FAHRENHEIT : SYSTEM_TEMP_CELSIUS, __ATOMIC_RELAXED);
+}
+
+unsigned units_temperature(void)
+{
+    return temperature_unit;
+}
+
+/* milli-degrees Celsius -> the person's unit (a reading, not a difference). */
+static int64_t temperature_milli(int64_t milli_c)
+{
+    if (temperature_unit != SYSTEM_TEMP_FAHRENHEIT)
+        return milli_c;
+    if (milli_c > INT64_MAX / 9 || milli_c < INT64_MIN / 9)
+        return milli_c;                 /* nonsense in, unchanged out */
+    return milli_c * 9 / 5 + 32000;
+}
+
+void format_temperature(int64_t celsius, bool difference, char *out, size_t size)
+{
+    unsigned unit = temperature_unit;   /* one reading for the number and the sign */
+    int64_t v = celsius;
+    if (unit == SYSTEM_TEMP_FAHRENHEIT && celsius > -1000000 && celsius < 1000000)
+        v = difference ? celsius * 9 / 5 : celsius * 9 / 5 + 32;
+    snprintf(out, size, "%ld %s", (long)v, system_temperature_symbol(unit));
+}
+
 const char *unit_symbol(enum unit u)
 {
     switch (u) {
-    case UNIT_CELSIUS:          return "\xC2\xB0" "C";
+    case UNIT_CELSIUS:          return system_temperature_symbol(temperature_unit);
     case UNIT_MHZ:              return "MHz";
     case UNIT_VOLT:             return "V";
     case UNIT_WATT:             return "W";
@@ -111,6 +148,9 @@ void format_value(enum unit u, int64_t milli, char *out, size_t size)
     char number[40];
     switch (u) {
     case UNIT_CELSIUS:
+        fixed(temperature_milli(milli), 1, number, sizeof number);
+        snprintf(out, size, "%s %s", number, unit_symbol(u));
+        return;
     case UNIT_PERCENT:
     case UNIT_MILLISECONDS:
         fixed(milli, 1, number, sizeof number);

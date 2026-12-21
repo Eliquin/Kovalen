@@ -1,0 +1,185 @@
+# dark.theme - Kovalen's default look, dark (docs/DEFAULT_LOOK.md).
+#
+# Every colour, size, font and duration the toolkit (kui) draws with,
+# by name. Each value is the owner's choice from the rendered sheets
+# (tools/look_sheets.c), 16 December 2026; the batch it came from is
+# given in brackets. The light theme (light.theme) has the same names and
+# sizes; only colours differ.
+#
+# Format (user/kui/theme.c reads it, and refuses anything else):
+#   the first line that is not blank or a comment: kui-theme 1
+#   name = WORDS                    the theme's name, shown in Settings
+#   color.NAME = #RRGGBB | #RRGGBBAA   AA: opacity, 00 clear .. FF solid
+#   size.NAME  = PIXELS             0-512, in points (scaled with the screen)
+#   font.NAME  = sans|sans-bold|mono SIZE   SIZE 6-200
+#   motion.NAME = MILLISECONDS      0-2000 (0 or "reduce motion": none)
+# One setting per line; # starts a comment; a name may appear once.
+kui-theme 1
+name = Dark
+
+# --- surfaces [3, 4] ---
+color.window          = #2C2C2C
+color.sidebar         = #242424
+color.toolbar         = #262626
+color.editor          = #1E1E1E
+color.card            = #333333
+color.card-border     = #50505090
+color.dialog          = #303030
+color.flyout          = #242424FA
+color.separator       = #80808050
+color.toolbar-line    = #00000060
+
+# --- text ---
+color.text            = #FFFFFF
+color.text-2          = #C5C5C5
+color.text-3          = #9A9A9A
+color.disabled        = #808080
+
+# --- states [1, 2]: hover and pressed pills, the accent, focus ---
+color.hover           = #FFFFFF20
+color.pressed         = #FFFFFF30
+color.menu-hover      = #FFFFFF22
+color.accent          = #2D7DD2
+color.accent-hover    = #3B8BE0
+color.accent-pressed  = #256CB8
+color.on-accent       = #FFFFFF
+color.focus-ring      = #2D7DD2D0
+
+# --- selection [2, 7] ---
+color.row-selected       = #2D7DD270
+color.row-selected-away  = #FFFFFF20
+color.tile-selected      = #2D7DD2B0
+color.text-selection     = #2D7DD2A0
+color.text-selection-away = #FFFFFF30
+
+# --- the text box [1] (Argus's shape, Kovalen's colours) ---
+color.box             = #FFFFFF0F
+color.box-hover       = #FFFFFF16
+color.box-focused     = #222222
+color.box-off         = #FFFFFF0A
+color.box-edge        = #FFFFFF12
+color.box-bottom      = #FFFFFF8A
+color.field           = #00000040
+color.field-border    = #80808060
+
+# --- status [3, 8, 9] ---
+color.good            = #4CC36E
+color.warning         = #F0B43C
+color.danger          = #E54B4B
+
+# --- scroll bar [2] (thin overlay) ---
+color.scroll-thumb       = #FFFFFF5C
+color.scroll-thumb-near  = #FFFFFF80
+color.scroll-thumb-drag  = #FFFFFFA0
+color.scroll-track       = #FFFFFF0A
+
+# --- data [7, 8] ---
+color.grid-line       = #FFFFFF12
+color.cell-line       = #80808028
+color.weekend         = #00000022
+
+# --- one colour per resource [4] ---
+color.resource-cpu         = #46CFF4
+color.resource-memory      = #9B8CFF
+color.resource-disk        = #F4B446
+color.resource-network     = #4FD18B
+color.resource-gpu         = #FF7AA8
+color.resource-temperature = #FF8B66
+color.resource-sound       = #E6E600
+color.resource-battery     = #C6F68D
+
+# --- people and agents (docs/AI.md 4.6; the indicator itself is designed
+#     in AI Stage 5 and its look shown to the owner then) ---
+color.agent           = #A78BFA
+color.suggestion      = #A78BFA60
+
+# --- button faces [1] (look_button: normal, and danger with white text;
+#     primary uses the accent) ---
+color.button                = #FFFFFF14
+color.button-hover          = #FFFFFF26
+color.button-pressed        = #FFFFFF30
+color.button-danger         = #C83C3C
+color.button-danger-hover   = #D84848
+color.button-danger-pressed = #A83030
+
+# --- the switch [1] (look_switch: the track when off; the knob) ---
+color.switch-off            = #78787880
+color.switch-knob           = #FFFFFF
+color.switch-knob-off       = #A0A0A0
+
+# --- tracks, knobs and links [2, 3, 5, 6] (segmented, slider, progress,
+#     link) ---
+color.track                 = #00000038
+color.slider-track          = #FFFFFF30
+color.progress-track        = #FFFFFF18
+color.knob                  = #F4F4F4
+color.knob-off              = #909090
+color.knob-shadow           = #00000050
+color.link                  = #3B8BE0
+color.link-hover            = #6CA9EC
+
+# --- the data grid [7]: the chosen row's faint face ---
+color.row-chosen            = #FFFFFF0C
+
+# --- pop-ups and tabs [3, 9]: the page behind a dialog, shadows, a tab ---
+color.dim                   = #00000080
+color.flyout-shadow         = #00000080
+color.dialog-shadow         = #00000090
+color.tab-chosen            = #FFFFFF1C
+
+# --- an empty page's big sign [8] ---
+color.empty-glyph           = #555558FF
+
+# --- a dialog's faint edge [3] (look_dialog) ---
+color.dialog-border         = #606060A0
+
+# --- a share bar [TK4c] (Disks' map): a share's ground, free space's hatching ---
+color.share-ground          = #202020FF
+color.share-free            = #222222FF
+color.share-line            = #3A3A3AFF
+color.share-line-hot        = #555555FF
+
+# --- corners [1, 3, 9] ---
+size.radius           = 7
+size.radius-box       = 4
+size.radius-card      = 8
+size.radius-flyout    = 8
+size.radius-dialog    = 12
+size.radius-row       = 5
+
+# --- control sizes [1, 2, 3, 5] ---
+size.button-height    = 30
+size.box-height       = 32
+size.check            = 20
+size.radio            = 18
+size.switch-width     = 40
+size.switch-height    = 22
+size.tab-height       = 32
+size.focus-ring       = 2
+size.scroll-thin      = 4
+size.scroll-near      = 6
+
+# --- window sizes [4: compact] ---
+size.toolbar-height   = 48
+size.statusbar-height = 28
+size.menubar-height   = 30
+size.menu-row         = 28
+size.sidebar-width    = 200
+size.nav-item-height  = 36
+size.nav-item-gap     = 4
+size.margin           = 12
+size.row-height       = 28
+size.header-height    = 28
+
+# --- text [4: six sizes, Inter] ---
+font.caption          = sans 11
+font.body             = sans 13
+font.strong           = sans-bold 13
+font.subtitle         = sans-bold 16
+font.title            = sans-bold 20
+font.display          = sans-bold 28
+font.mono             = mono 14
+
+# --- motion [TOOLKIT.md 6] ---
+motion.short          = 120
+motion.long           = 250

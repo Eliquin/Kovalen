@@ -20,6 +20,9 @@
 #include "kovalen.h"
 #include "calc.h"
 #include "selftest.h"
+#include "view.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 #define MINUS "\xE2\x88\x92"
 #define TIMES "\xC3\x97"
@@ -688,6 +691,245 @@ static void test_random_keys(void)
     }
 }
 
+/* --------------------------------------------------- reference pictures -- */
+
+/* The window in three fixed states, drawn headless and hashed (golden.h;
+ * PLAN.md TK1): the look kui must keep when the Calculator moves to it
+ * (TK4). A changed hash is printed with the new number; the picture is
+ * looked at (--golden-out) before the number here is changed. */
+#define GOLDEN_CALC_STANDARD    0xe40879caa56c07ecull
+#define GOLDEN_CALC_EXPRESSION  0xde08316536a41dedull
+#define GOLDEN_CALC_HISTORY     0xf1ae51bac0425816ull
+
+#define GOLDEN_CALC_HISTORY_LIGHT    0x31562c6e5e41ca68ull
+#define GOLDEN_CALC_EXPRESSION_PURPLE  0xa7ae98ed6af0e844ull
+
+/* The state the pictures are drawn in. */
+static struct calc_app shown;
+/* The person's choices they are drawn with (K481); NULL: the defaults. */
+static const struct kui_choices *shown_choices;
+
+static int picture_setup(kui_app *app, void *user)
+{
+    (void)user;
+    return calc_templates(kui_app_ui(app));
+}
+
+/* The window at width x height, drawn headless through the toolkit as
+ * calc runs it (kui_app_*), and hashed. */
+static void picture(const char *name, int32_t width, int32_t height, uint64_t expected)
+{
+    struct gfx_surface s;
+    checks++;
+    if (gfx_surface_alloc(&s, width, height) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &shown, .view = calc_view,
+                               .update = calc_update, .setup = picture_setup };
+    kui_app *app = NULL;
+    int r = kui_app_create(&def, &app);
+    if (r == 0 && shown_choices != NULL)
+        r = kui_app_follow(app, shown_choices, kui_system_theme(shown_choices->dark)) < 0
+            ? -1 : 0;
+    if (r == 0)
+        r = kui_app_frame(app, width, height);
+    if (r != 0) {
+        printf("FAIL picture %s: the window (%d)\n", name, r);
+        failures++;
+    } else {
+        kui_paint(kui_app_ui(app), &s, true);
+        if (golden_check("calc", name, &s, expected) < 0)
+            failures++;
+    }
+    kui_app_destroy(app);
+    gfx_surface_free(&s);
+}
+
+static void press_all(const enum calc_key *keys, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        calc_press(&shown.calc, keys[i]);
+}
+
+static void test_pictures(void)
+{
+    calc_app_init(&shown, false);
+    picture("standard", 336, 540, GOLDEN_CALC_STANDARD);
+
+    static const enum calc_key entry[] = {
+        CALC_KEY_1, CALC_KEY_2, CALC_KEY_5, CALC_KEY_ADD, CALC_KEY_SQRT, CALC_KEY_9,
+    };
+    calc_app_init(&shown, false);
+    press_all(entry, sizeof entry / sizeof entry[0]);
+    picture("expression", 336, 540, GOLDEN_CALC_EXPRESSION);
+
+    /* Wide enough for the history panel, with three results in it. */
+    static const enum calc_key sums[] = {
+        CALC_KEY_7, CALC_KEY_MULTIPLY, CALC_KEY_6, CALC_KEY_EQUALS,
+        CALC_KEY_1, CALC_KEY_DIVIDE, CALC_KEY_8, CALC_KEY_EQUALS,
+        CALC_KEY_2, CALC_KEY_SUBTRACT, CALC_KEY_5, CALC_KEY_POINT, CALC_KEY_5, CALC_KEY_EQUALS,
+        CALC_KEY_MEMORY_STORE,
+    };
+    calc_app_init(&shown, false);
+    press_all(sums, sizeof sums / sizeof sums[0]);
+    picture("history", 720, 540, GOLDEN_CALC_HISTORY);
+
+    /* K481: the light palette, and another accent. */
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = false;
+    shown_choices = &light;
+    picture("history-light", 720, 540, GOLDEN_CALC_HISTORY_LIGHT);
+    struct kui_choices purple = *kui_get_choices(NULL);
+    purple.accent = 1;
+    shown_choices = &purple;
+    calc_app_init(&shown, false);
+    press_all(entry, sizeof entry / sizeof entry[0]);
+    picture("expression-purple", 336, 540, GOLDEN_CALC_EXPRESSION_PURPLE);
+    shown_choices = NULL;
+    calc_app_init(&shown, false);
+}
+
+
+/* ------------------------------------------------------- the window -- */
+
+/* A check of the window, by its line number. */
+#define CHECK(cond) do {                                                       \
+        char where[32];                                                        \
+        snprintf(where, sizeof where, "line %d", __LINE__);                    \
+        expect_true("window", where, (cond));                                  \
+    } while (0)
+
+/* An element of the window by its keys under the root. */
+static kui_id window_id(const char *const *keys, int n)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    for (int i = 0; i < n; i++)
+        id = kui_child_id(id, kui_key(keys[i]));
+    return id;
+}
+
+static kui_id key_id(int row, enum calc_key key)
+{
+    static const char *const path[] = { "window", "main", "calculator", "keys" };
+    kui_id id = window_id(path, 4);
+    return kui_child_id(kui_child_id(id, kui_key_n("row", (uint64_t)row)),
+                        kui_key_n("key", key));
+}
+
+static void step(kui_app *app, uint64_t *now)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_event(app, &none);          /* the messages, to update */
+    *now += 10;
+    kui_app_tick(app, *now);
+    kui_app_frame(app, 336, 540);
+}
+
+static void type_text(kui_app *app, const char *text, uint64_t *now)
+{
+    for (; *text != '\0'; text++) {
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text, .text_len = 1 };
+        kui_app_event(app, &e);
+        step(app, now);
+    }
+}
+
+static void key_event(kui_app *app, uint32_t key, uint32_t mods, uint64_t *now)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(app, &e);
+    step(app, now);
+}
+
+/* The window as calc runs it, without a screen: buttons, typing, the
+ * flash of a typed key, the history, the shortcuts, disabled keys. */
+static void test_window(void)
+{
+    calc_app_init(&shown, false);
+    struct kui_app_def def = { .size = sizeof def, .state = &shown, .view = calc_view,
+                               .update = calc_update, .setup = picture_setup,
+                               .keys_msg = MSG_KEYS };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0);
+    if (app == NULL)
+        return;
+    kui_ui *ui = kui_app_ui(app);
+    uint64_t now = 1000;
+    kui_app_tick(app, now);
+    kui_app_frame(app, 336, 540);
+    /* buttons: 7 + 3 = (by a person's press, as a click does) */
+    CHECK(kui_act(ui, key_id(2, CALC_KEY_7), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(app, &now);
+    CHECK(kui_act(ui, key_id(4, CALC_KEY_ADD), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(app, &now);
+    CHECK(kui_act(ui, key_id(4, CALC_KEY_3), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(app, &now);
+    CHECK(kui_act(ui, key_id(5, CALC_KEY_EQUALS), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(app, &now);
+    CHECK(strcmp(shown.calc.display, "10") == 0 && shown.flash_key == -1);
+    CHECK(shown.calc.history_count == 1);
+    /* typing: the keys no element used come to the calculator, and the
+     * typed key's button flashes until its timer */
+    type_text(app, "12*2", &now);
+    CHECK(shown.flash_key == CALC_KEY_2);
+    key_event(app, KUI_KEY_ENTER, 0, &now);
+    CHECK(strcmp(shown.calc.display, "24") == 0 && shown.flash_key == CALC_KEY_EQUALS);
+    now += FLASH_MS;
+    kui_app_tick(app, now);
+    CHECK(shown.flash_key == -1);
+    key_event(app, KUI_KEY_ESCAPE, 0, &now);
+    CHECK(strcmp(shown.calc.display, "0") == 0);
+    type_text(app, "9@", &now);         /* @ = √x */
+    CHECK(strcmp(shown.calc.display, "3") == 0);
+    key_event(app, KUI_KEY_BACKSPACE, 0, &now);
+    key_event(app, KUI_KEY_F9, 0, &now);
+    /* the √x and ⌫ keys are controls too (drawn, but pressed like any) */
+    key_event(app, KUI_KEY_ESCAPE, 0, &now);
+    type_text(app, "16", &now);
+    CHECK(kui_act(ui, key_id(1, CALC_KEY_SQRT), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) == 0);
+    step(app, &now);
+    CHECK(strcmp(shown.calc.display, "4") == 0);
+    /* an error disables the operators: they refuse to be pressed */
+    key_event(app, KUI_KEY_ESCAPE, 0, &now);
+    type_text(app, "1/0=", &now);
+    CHECK(shown.calc.error != CALC_OK);
+    CHECK(kui_act(ui, key_id(4, CALC_KEY_ADD), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == -EPERM);
+    key_event(app, KUI_KEY_ESCAPE, 0, &now);
+    /* shortcuts are the window's commands: Ctrl+M stores, and flashes MS */
+    type_text(app, "5", &now);
+    key_event(app, 'm', KUI_MOD_CTRL, &now);
+    CHECK(shown.calc.has_memory && shown.flash_key == CALC_KEY_MEMORY_STORE);
+    /* the history, in a wide window: an entry recalls its result; the bin
+     * (and Ctrl+Shift+D) clear it */
+    kui_app_frame(app, 720, 540);
+    static const char *const entry[] = { "window", "main", "history", "panel" };
+    kui_id panel = window_id(entry, 4);
+    kui_id first = kui_child_id(kui_child_id(panel, kui_key_n("entries",
+                                                             shown.history_generation)),
+                                kui_key_n("entry", 0));
+    CHECK(kui_act(ui, first, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    kui_app_event(app, &(struct kui_event){ .size = sizeof(struct kui_event) });
+    CHECK(strcmp(shown.calc.display, shown.calc.history[0].result) == 0);
+    kui_app_frame(app, 720, 540);
+    CHECK(shown.calc.history_count > 0);
+    struct kui_event clear = { .size = sizeof clear, .kind = KUI_EV_KEY_DOWN, .key = 'd',
+                               .modifiers = KUI_MOD_CTRL | KUI_MOD_SHIFT };
+    kui_app_event(app, &clear);
+    CHECK(shown.calc.history_count == 0);
+    /* agents see every key, with names where the label is a sign */
+    char meaning[16384];
+    kui_app_frame(app, 336, 540);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "name=\"Square root\"") != NULL);
+    CHECK(strstr(meaning, "name=\"Backspace\"") != NULL);
+    CHECK(strstr(meaning, "command id=") != NULL && strstr(meaning, "shortcut=\"Ctrl+C\"") != NULL);
+    kui_app_destroy(app);
+    calc_app_init(&shown, false);
+}
+
 int calc_selftest(void)
 {
     failures = checks = 0;
@@ -703,6 +945,8 @@ int calc_selftest(void)
     test_history();
     test_clipboard();
     test_random_keys();
+    test_pictures();
+    test_window();
     if (failures == 0)
         printf("calc selftest: all %d checks passed\n", checks);
     else

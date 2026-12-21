@@ -282,13 +282,36 @@ In short:
   space; `fetch https://`; tests, 4 fuzzers. Full `make test` ran to the
   release image (kernel 1276/1276, IOMMU 568/568, host checks); the
   Secure Boot test and later checks did NOT run (owner waived). The
-  release image the owner got is unsigned (no key in that session).
+  owner got a signed release image of 218db20 (signature checked with
+  sbverify; not booted with Secure Boot on before sending).
   Open: K477-K480; the Legion checks in PLAN.md's G7c entry.
-- **Next: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
-  hashes for Calculator, Calendar and Disks (user/include/golden.h). The
-  owner wants the default look of every control decided first, control
-  by control, from rendered options (today's look and an Argus-style
-  one), written down as the default template.
+- **Helium-834** (21 December 2026, merged to `Development` from
+  wip/kui-tk5): TK2-TK4 (kui core, styling, the C API, catalogue and
+  layout files; Calculator, Calendar and Disks moved over), K481 (the
+  system-wide settings), TK5 (the file chooser and the root dialog) and
+  TK6 (Lua apps: kui-lua, samples, template). Full `make test` on
+  a6ca70e: 1297/1297, IOMMU 568/568, no-AML 224/224, Secure Boot and
+  every end-to-end test, 38 fuzzers; run once. The test disk is 256 MiB
+  and the hang guard 1500 s now. The owner booted the signed ISO (0036c55)
+  on the Legion: settings, themes, Calendar, Calculator, Disks, the file
+  chooser, the root dialog and the Lua apps all work. Next: TK7 (every
+  other app moved to kui), which ends the stage.
+- **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
+  hashes for Calculator, Calendar and Disks (user/include/golden.h); the
+  default look of every control decided by the owner (docs/
+  DEFAULT_LOOK.md, all nine batches; tools/look_sheets.c draws the
+  sheets); the dark and light theme files (res/themes; light colours
+  approved 16 December 2026); and the core (user/kui: tree, diff,
+  layout, input, meaning tree, kui_act) with host tests, two fuzzers
+  and the kernel test the_toolkit_draws_its_sample_as_on_the_host.
+  PLAN.md's TK1 entry has the details and what is left for TK2.
+- **K481, the system-wide settings** (wip/kui-tk5, December 2026): the
+  `system` settings domain (theme, accent, scale, text size, motion,
+  focus ring, week start, date format, temperature, agent requests),
+  Settings > Appearance, Accessibility, Region and AI and agents, and
+  WM_EV_SETTINGS / WM_SET_SIZE; kui apps follow while running. Next, in
+  the owner's order: TK5 (portal service, file chooser and root dialog
+  as system windows, agent requests), then TK6 (Lua). Open: K482, K483.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 

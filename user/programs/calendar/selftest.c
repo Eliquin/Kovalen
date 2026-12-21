@@ -29,6 +29,8 @@
 #include "kovalen.h"
 #include "calendar.h"
 #include "calapp.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 static int failures, checks;
 
@@ -806,9 +808,26 @@ static void test_quick(void)
 static void test_app_model(void)
 {
     /* The week a date is in, and the period steps of each view. */
-    CHECK(same(calapp_week_start(D(2026, 12, 4)), D(2026, 11, 30)));
-    CHECK(same(calapp_week_start(D(2026, 11, 30)), D(2026, 11, 30)));
-    CHECK(same(calapp_week_start(D(2027, 1, 3)), D(2026, 12, 28)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 1), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2026, 11, 30), 1), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2027, 1, 3), 1), D(2026, 12, 28)));
+    /* Weeks that start on Sunday (7) or Saturday (6), the Regional
+     * setting (K481), and a bad value falling back to Monday. */
+    CHECK(same(cal_week_start(D(2026, 12, 4), 7), D(2026, 11, 29)));
+    CHECK(same(cal_week_start(D(2026, 11, 29), 7), D(2026, 11, 29)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 6), D(2026, 11, 28)));
+    CHECK(same(cal_week_start(D(2026, 12, 5), 6), D(2026, 12, 5)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 0), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 8), D(2026, 11, 30)));
+    /* February 2026 starts on a Sunday: 4 rows when weeks start then. */
+    CHECK(same(cal_grid_start_from(2026, 2, 1), D(2026, 1, 26)));
+    CHECK(same(cal_grid_start_from(2026, 2, 7), D(2026, 2, 1)));
+    CHECK(same(cal_grid_start_from(2026, 2, 6), D(2026, 1, 31)));
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 1), 5);
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 7), 4);
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 6), 5);
+    CHECK_EQ(cal_grid_rows_from(2026, 8, 1), 6);   /* 1 August 2026 is a Saturday */
+    CHECK_EQ(cal_grid_rows_from(2026, 8, 6), 5);
     CHECK(same(calapp_step(D(2026, 1, 31), VIEW_MONTH, 1), D(2026, 2, 28)));
     CHECK(same(calapp_step(D(2026, 12, 4), VIEW_WEEK, -1), D(2026, 11, 27)));
     CHECK(same(calapp_step(D(2026, 12, 31), VIEW_DAY, 1), D(2027, 1, 1)));
@@ -831,6 +850,382 @@ static void test_app_model(void)
     CHECK(calapp_matches(&s, ""));
 }
 
+/* --------------------------------------------------- reference pictures -- */
+
+/* The window in four fixed states (a fixed "today", fixed events), drawn
+ * headless through kui and hashed (golden.h; PLAN.md TK1, TK4). On kui
+ * (TK4) the pictures are the old ones pixel for pixel but for the decided
+ * looks the owner accepted on 21 December 2026: the text box (B), the
+ * colour swatches (B) and the toolkit's 16-point chevrons. A changed hash
+ * is printed with the new number; the picture is looked at (--golden-out)
+ * before it is changed. */
+#define GOLDEN_CALENDAR_MONTH   0xc9c38b8910681cdcull
+#define GOLDEN_CALENDAR_WEEK    0xb1c96b6736810ce5ull
+#define GOLDEN_CALENDAR_DAY     0x87fd22915ecf02deull
+#define GOLDEN_CALENDAR_EDITOR  0x708c872fff4aa27bull
+#define GOLDEN_CALENDAR_MONTH_LIGHT  0xf8f6785b469fbf97ull
+#define GOLDEN_CALENDAR_WEEK_150     0x45e27f031c1dc097ull
+#define GOLDEN_CALENDAR_MONTH_SUNDAY 0x8926bbecedfef772ull
+
+static const char picture_events[] =
+    "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"
+    "event id=00000102 date=2026-12-08 time=13:00-14:00 color=green title=\"Lunch with Ana\"\n"
+    "event id=00000103 date=2026-12-09 color=orange title=\"Release day\"\n"
+    "event id=00000104 date=2026-12-10 time=16:00-17:30 color=purple title=\"Review\"\n"
+    "event id=00000105 date=2026-12-10 time=08:30-09:00 color=red title=\"Dentist\"\n"
+    "event id=00000106 date=2026-12-24 color=teal title=\"Holiday\"\n";
+
+/* The window at 940 x 640, drawn headless through the toolkit as the app
+ * runs it (kui_app_*), and hashed. */
+static int picture_setup(kui_app *a, void *user)
+{
+    (void)user;
+    return calendar_templates(kui_app_ui(a));
+}
+
+/* The person's choices the pictures are drawn with (K481); NULL: the
+ * defaults. The window is 940 x 640 points at their scale. */
+static const struct kui_choices *shown_choices;
+
+static void picture(const char *name, uint64_t expected)
+{
+    struct gfx_surface s;
+    checks++;
+    uint32_t scale = shown_choices != NULL ? shown_choices->scale : 100;
+    int32_t width = (int32_t)(940 * scale / 100), height = (int32_t)(640 * scale / 100);
+    if (gfx_surface_alloc(&s, width, height) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &app, .view = calendar_view,
+                               .update = calendar_update, .setup = picture_setup };
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    if (r == 0 && shown_choices != NULL &&
+        kui_app_follow(a, shown_choices, kui_system_theme(shown_choices->dark)) < 0)
+        r = -EINVAL;
+    if (r == 0)
+        r = kui_app_frame(a, width, height);
+    if (r != 0) {
+        printf("FAIL picture %s: the window (%d)\n", name, r);
+        failures++;
+    } else {
+        kui_paint(kui_app_ui(a), &s, true);
+        if (golden_check("calendar", name, &s, expected) < 0)
+            failures++;
+    }
+    kui_app_destroy(a);
+    gfx_surface_free(&s);
+}
+
+static void test_pictures(void)
+{
+    static struct calapp saved;          /* static: the struct is large */
+    saved = app;
+    memset(&app, 0, sizeof app);
+    cal_store_init(&app.store, "/tmp/unused-pictures.events");
+    if (cal_store_parse(&app.store, picture_events, sizeof picture_events - 1) != 0 ||
+        app.store.count != 6) {
+        printf("FAIL picture events don't parse\n");
+        failures++;
+        cal_store_free(&app.store);
+        app = saved;
+        return;
+    }
+    app.week_numbers = true;
+    app.today = (struct cal_date){ 2026, 12, 9 };
+    app.now_minute = 11 * 60 + 20;
+    app.selected = app.today;
+    app.scroll = 8 * HOUR_H;                    /* the grid from 08:00 */
+
+    app.view = VIEW_MONTH;
+    picture("month", GOLDEN_CALENDAR_MONTH);
+    app.view = VIEW_WEEK;
+    picture("week", GOLDEN_CALENDAR_WEEK);
+    app.view = VIEW_DAY;
+    app.selected = (struct cal_date){ 2026, 12, 10 };
+    picture("day", GOLDEN_CALENDAR_DAY);
+    app.view = VIEW_MONTH;
+    app.selected = app.today;
+    editor_open_event(&app.store.events[0]);
+    picture("editor", GOLDEN_CALENDAR_EDITOR);
+    app.editor.open = false;
+
+    /* K481: light, 150%, and a week from Sunday with American dates. */
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = false;
+    shown_choices = &light;
+    picture("month-light", GOLDEN_CALENDAR_MONTH_LIGHT);
+    struct kui_choices big = *kui_get_choices(NULL);
+    big.scale = 150;
+    shown_choices = &big;
+    app.view = VIEW_WEEK;
+    picture("week-150", GOLDEN_CALENDAR_WEEK_150);
+    struct kui_choices us = *kui_get_choices(NULL);
+    us.week_start = 7;
+    us.date_format = KUI_DATE_MDY;
+    shown_choices = &us;
+    app.view = VIEW_MONTH;
+    picture("month-sunday", GOLDEN_CALENDAR_MONTH_SUNDAY);
+    shown_choices = NULL;
+    cal_store_free(&app.store);
+    app = saved;
+}
+
+/* ------------------------------------------------------------ the window -- */
+
+/* The window as calendar runs it, without a screen (kui_app_*): the tool
+ * bar's buttons, tabs and search box, the keys, the commands, the editor
+ * saving to a real file, and the body's own pointer - clicks, a
+ * double-click, the wheel and a drag that moves an event. Each step is
+ * painted, as the body's targets are those last drawn. */
+static struct gfx_surface win;
+
+static void win_step(kui_app *a)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_event(a, &none);            /* the messages, to update */
+    kui_app_frame(a, 940, 640);
+    kui_paint(kui_app_ui(a), &win, true);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_type(kui_app *a, const char *text)
+{
+    for (; *text != '\0'; text++) {
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text, .text_len = 1 };
+        kui_app_event(a, &e);
+        win_step(a);
+    }
+}
+
+static uint64_t win_time = 1000;
+
+static void win_pointer(kui_app *a, uint32_t kind, int32_t x, int32_t y, int32_t delta)
+{
+    win_time += kind == KUI_EV_POINTER_DOWN ? 100 : 10;
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = 1,
+                           .delta = delta, .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_click(kui_app *a, int32_t x, int32_t y)
+{
+    win_pointer(a, KUI_EV_POINTER_MOVE, x, y, 0);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x, y, 0);
+    win_pointer(a, KUI_EV_POINTER_UP, x, y, 0);
+}
+
+static kui_id toolbar_id(const char *key, int n)
+{
+    static const char *const path[] = { "calendar", "toolbar", "controls" };
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    for (size_t i = 0; i < sizeof path / sizeof path[0]; i++)
+        id = kui_child_id(id, kui_key(path[i]));
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static int press_toolbar(kui_app *a, const char *key, int n)
+{
+    int r = kui_act(kui_app_ui(a), toolbar_id(key, n), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+/* The window point of a minute in a day column of the time grid. */
+static bool grid_point(int column, int minute, int32_t *x, int32_t *y)
+{
+    struct grid g;
+    grid_layout(&g);
+    *x = -1;
+    for (int32_t px = g.x; px < g.x + g.w; px++)
+        if (grid_column_at(&g, px) == column) {
+            *x = px + 6;
+            break;
+        }
+    for (int32_t py = g.top; py < g.bottom; py++)
+        if (grid_minute_at(&g, py) >= minute) {
+            *y = py + 2;
+            return *x >= 0;
+        }
+    return false;
+}
+
+static void test_window(void)
+{
+    static struct calapp saved;
+    saved = app;
+    memset(&app, 0, sizeof app);
+    remove_files();
+    cal_store_init(&app.store, PATH);
+    CHECK_EQ(cal_store_load(&app.store), 0);
+    app.week_numbers = true;
+    app.today = (struct cal_date){ 2026, 12, 9 };
+    app.now_minute = 11 * 60 + 20;
+    app.selected = app.today;
+    app.view = VIEW_MONTH;
+    app.scroll = 8 * HOUR_H;
+    app.editor.focus_to = -1;
+
+    struct kui_app_def def = { .size = sizeof def, .state = &app, .view = calendar_view,
+                               .update = calendar_update, .setup = picture_setup,
+                               .keys_msg = MSG_KEYS, .close_msg = MSG_CLOSE };
+    kui_app *a = NULL;
+    CHECK(gfx_surface_alloc(&win, 940, 640) == 0);
+    CHECK_EQ(kui_app_create(&def, &a), 0);
+    if (a == NULL || win.pixels == NULL) {
+        cal_store_free(&app.store);
+        app = saved;
+        return;
+    }
+    win_step(a);
+
+    /* the tool bar: the arrows, Today, the tabs */
+    CHECK_EQ(press_toolbar(a, "next", -1), 0);
+    CHECK(app.selected.year == 2027 && app.selected.month == 1);
+    CHECK_EQ(press_toolbar(a, "prev", -1), 0);
+    CHECK_EQ(press_toolbar(a, "prev", -1), 0);
+    CHECK(app.selected.month == 11);
+    CHECK_EQ(press_toolbar(a, "today", -1), 0);
+    CHECK(cal_same(app.selected, app.today));
+    CHECK_EQ(press_toolbar(a, "view", VIEW_WEEK), 0);
+    CHECK_EQ(app.view, VIEW_WEEK);
+
+    /* keys no control used: d, the arrows, Page Down, Home, m */
+    win_type(a, "d");
+    CHECK_EQ(app.view, VIEW_DAY);
+    win_key(a, KUI_KEY_RIGHT, 0);
+    CHECK_EQ(app.selected.day, 10);
+    win_key(a, KUI_KEY_PAGE_DOWN, 0);
+    CHECK_EQ(app.selected.day, 11);
+    win_key(a, KUI_KEY_HOME, 0);
+    CHECK(cal_same(app.selected, app.today));
+    win_type(a, "m");
+    CHECK_EQ(app.view, VIEW_MONTH);
+
+    /* Ctrl+N: a new event today at the next hour; typed, Enter saves it
+     * to the file */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK(app.editor.open && !app.editor.existing);
+    win_type(a, "Lunch");
+    CHECK_STR(app.editor.fields[ED_TITLE], "Lunch");
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(!app.editor.open);
+    CHECK_EQ(app.store.count, 1);
+    struct cal_store disk;
+    cal_store_init(&disk, PATH);
+    CHECK_EQ(cal_store_load(&disk), 0);
+    CHECK_EQ(disk.count, 1);
+    if (disk.count == 1) {
+        CHECK_STR(disk.events[0].title, "Lunch");
+        CHECK_EQ(disk.events[0].start, 12 * 60);
+    }
+    cal_store_free(&disk);
+
+    /* a problem keeps the editor open and puts the keys in its box */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(app.editor.open && app.editor.problem != NULL);
+    CHECK_EQ(app.store.count, 1);
+    CHECK_EQ(kui_focused(kui_app_ui(a)), editor_field_id(ED_TITLE));
+    /* an end before the start: the keys go to the end's box */
+    win_type(a, "Tea");
+    struct gfx_rect end_box;
+    CHECK(kui_rect_of(kui_app_ui(a), editor_field_id(ED_END), &end_box));
+    CHECK_EQ(kui_act(kui_app_ui(a), editor_field_id(ED_END), KUI_ACT_FOCUS,
+                     KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    win_key(a, 'a', KUI_MOD_CTRL);
+    win_type(a, "08:00");
+    CHECK_STR(app.editor.fields[ED_END], "08:00");
+    CHECK_EQ(kui_act(kui_app_ui(a), editor_field_id(ED_TITLE), KUI_ACT_FOCUS,
+                     KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(app.editor.open && app.editor.problem != NULL);
+    CHECK_EQ(kui_focused(kui_app_ui(a)), editor_field_id(ED_END));
+    CHECK_EQ(app.store.count, 1);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!app.editor.open);
+
+    /* Ctrl+F: the search box takes the keys; typing searches; Esc
+     * clears it */
+    win_key(a, 'f', KUI_MOD_CTRL);
+    CHECK_EQ(kui_focused(kui_app_ui(a)), calendar_search_id());
+    win_type(a, "lun");
+    CHECK_STR(app.search, "lun");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_STR(app.search, "");
+
+    /* the body: the wheel turns the month; a double-click on a day opens
+     * a new all-day event there */
+    struct gfx_rect body;
+    kui_id body_id = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                               kui_key("calendar")), kui_key("body"));
+    CHECK(kui_rect_of(kui_app_ui(a), body_id, &body) && body.y == TOOLBAR_H);
+    int32_t cx = body.x + body.w / 2, cy = body.y + body.h / 2;
+    win_pointer(a, KUI_EV_WHEEL, cx, cy, 1);
+    CHECK_EQ(app.selected.month, 1);
+    win_pointer(a, KUI_EV_WHEEL, cx, cy, -1);
+    CHECK_EQ(app.selected.month, 12);
+    win_click(a, cx, cy);
+    struct cal_date clicked = app.selected;
+    CHECK(!app.editor.open);
+    win_pointer(a, KUI_EV_POINTER_DOWN, cx, cy, 0);
+    win_pointer(a, KUI_EV_POINTER_UP, cx, cy, 0);
+    CHECK(app.editor.open && cal_same(app.selected, clicked));
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!app.editor.open);
+
+    /* the week: Lunch (today, 12:00) dragged to the next day at 14:00 */
+    CHECK_EQ(press_toolbar(a, "today", -1), 0);
+    CHECK_EQ(press_toolbar(a, "view", VIEW_WEEK), 0);
+    struct grid g;
+    grid_layout(&g);
+    int col = (int)(cal_day_number(app.today) - g.first);
+    int32_t x0, y0, x1, y1;
+    CHECK(grid_point(col, 12 * 60 + 10, &x0, &y0));
+    CHECK(grid_point(col + 1, 14 * 60 + 10, &x1, &y1));
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 0);
+    CHECK(app.dragging);
+    win_pointer(a, KUI_EV_POINTER_MOVE, (x0 + x1) / 2, (y0 + y1) / 2, 0);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x1, y1, 0);
+    win_pointer(a, KUI_EV_POINTER_UP, x1, y1, 0);
+    CHECK(!app.dragging);
+    CHECK_EQ(app.store.count, 1);
+    if (app.store.count == 1) {
+        CHECK(cal_same(app.store.events[0].date, cal_add_days(app.today, 1)));
+        CHECK_EQ(app.store.events[0].start, 14 * 60);
+        CHECK_EQ(app.store.events[0].end, 15 * 60);
+    }
+    /* a click on it opens it */
+    CHECK(grid_point(col + 1, 14 * 60 + 10, &x1, &y1));
+    win_click(a, x1, y1);
+    CHECK(app.editor.open && app.editor.existing);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+
+    /* the window's close button: the app quits */
+    kui_app_close(a);
+    int code = -1;
+    CHECK(kui_app_done(a, &code) && code == 0);
+
+    kui_app_destroy(a);
+    gfx_surface_free(&win);
+    cal_store_free(&app.store);
+    remove_files();
+    app = saved;
+}
+
 int calendar_selftest(void)
 {
     test_leap_years();
@@ -846,6 +1241,8 @@ int calendar_selftest(void)
     test_reminders();
     test_quick();
     test_app_model();
+    test_pictures();
+    test_window();
     printf("calendar selftest: %d checks, %d failed\n", checks, failures);
     return failures > 100 ? 100 : failures;
 }

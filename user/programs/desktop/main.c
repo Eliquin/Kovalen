@@ -33,6 +33,7 @@
 #include "desktop.h"
 #include "desktop_prefs.h"
 #include "startup.h"
+#include "lib/time.h"
 
 struct desktop desktop;
 
@@ -73,6 +74,22 @@ static bool is_droppable(const void *message, size_t size)
     return m->event.type == INPUT_EVENT_KEY && m->event.action == KEY_ACTION_REPEAT;
 }
 
+/* The file chooser's answers (portal.c): never lost to a busy program's
+ * full backlog - they carry its file and end its request. They may use
+ * the last BACKLOG_ANSWERS places, which nothing else may. A program has
+ * at most WM_CHOOSE_OPEN_MAX requests open, each answered with up to two
+ * path pieces and WM_EV_CHOSEN, then perhaps WM_EV_SAVED: 8. (A program
+ * that sends bad requests gets more answers, and fills only its own.) */
+#define BACKLOG_ANSWERS (WM_CHOOSE_OPEN_MAX * 4)
+_Static_assert(BACKLOG_ANSWERS < BACKLOG, "room for the rest");
+
+static bool is_chooser_answer(const void *message, size_t size)
+{
+    const struct wm_header *h = message;
+    return size >= sizeof *h && (h->type == WM_EV_CHOSEN_PATH || h->type == WM_EV_CHOSEN ||
+                                 h->type == WM_EV_SAVED);
+}
+
 /* Programs that broke the rules or can't keep up: dropped at the end of
  * the pass (not on the spot - we may be in the middle of walking the
  * window stack when we find out). */
@@ -96,7 +113,9 @@ static bool is_list_change(const void *message, size_t size)
  * before anything newer - exactly where the gap is. */
 static void tell_list_lost(struct client *c)
 {
-    if (c->list_lost == 0 || c->backlog_count == BACKLOG || doomed[c - clients])
+    /* (Only where an ordinary message fits: it would be lost otherwise.) */
+    if (c->list_lost == 0 || c->backlog_count >= BACKLOG - BACKLOG_ANSWERS ||
+        doomed[c - clients])
         return;
     struct wm_ev_window_list_overflow m;
     memset(&m, 0, sizeof m);
@@ -114,6 +133,13 @@ static void flush_backlog(struct client *c)
         struct outgoing *o = &c->backlog[c->backlog_head];
         int err = port_send(c->port, o->data, o->size, o->handle,
                             o->handle >= 0 ? o->rights : 0);
+        if (o->handle >= 0 && (err == -EPERM || err == -EBADF)) {
+            /* As in client_send_rights: our handle couldn't go, which is
+             * not the program's fault; the message goes without it. */
+            handle_close(o->handle);
+            o->handle = -1;
+            err = port_send(c->port, o->data, o->size, -1, 0);
+        }
         if (err == -EAGAIN)
             break;
         if (o->handle >= 0)
@@ -149,6 +175,17 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
     /* Keep the order: nothing jumps ahead of what is already waiting. */
     if (c->backlog_count == 0) {
         int err = port_send(c->port, message, size, handle, handle >= 0 ? rights : 0);
+        if (handle >= 0 && (err == -EPERM || err == -EBADF)) {
+            /* Our handle couldn't go (not ours to pass on: a portal
+             * that sent it without RIGHT_TRANSFER). Not the program's
+             * fault: it gets the message without one (a chooser's
+             * answer then reads -EPROTO, wm.c). */
+            program_log(LOG_PROBLEM, "desktop: a handle for %s couldn't be passed on: %s",
+                        c->program, error_name(err));
+            handle_close(handle);
+            handle = -1;
+            err = port_send(c->port, message, size, -1, 0);
+        }
         if (err != -EAGAIN) {
             /* Sent (the program got its own copy of the handle), or the
              * program is gone. Either way our handle is done. */
@@ -163,7 +200,8 @@ void client_send_rights(struct client *c, const void *message, size_t size, int 
         c->dropped++;                   /* busy: it'll get the next one */
         return;
     }
-    if (c->backlog_count == BACKLOG) {
+    if (c->backlog_count >= (is_chooser_answer(message, size) ? BACKLOG
+                                                                : BACKLOG - BACKLOG_ANSWERS)) {
         /*
          * Backlog full. A program that has read nothing for a long time
          * is hung (or hostile): cut it off, its windows go away. One that
@@ -208,6 +246,7 @@ static void client_remove(struct client *c)
     }
     tray_client_gone(c);
     dnd_client_gone(c);
+    portal_client_gone(c->pid);
     handle_close(c->port);
     doomed[c - clients] = false;
     memset(c, 0, sizeof *c);
@@ -286,6 +325,43 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
     struct wm_ev_welcome w = { { WM_EV_WELCOME, 0 }, WM_PROTOCOL_VERSION, desktop.width,
                                desktop.height, desktop.work.h, desktop.refresh_mhz };
     client_send(c, &w, sizeof w, -1);
+    struct wm_ev_settings choices = { { WM_EV_SETTINGS, 0 }, desktop.choices };
+    client_send(c, &choices, sizeof choices, -1);
+}
+
+/*
+ * THE PERSON'S SYSTEM-WIDE CHOICES (K481). The desktop is the one place
+ * that reads them for running programs: it settles "automatic" into dark
+ * or light by the local hour, and sends every connected program the
+ * result once per change (WM_EV_SETTINGS), so a hundred windows don't
+ * each read a file every two seconds. A new program gets them in its
+ * welcome. The file is read again only when the settings library says
+ * it changed; the hour is looked at on each pass (every SETTINGS_MS).
+ */
+void system_choices_refresh(bool file_changed)
+{
+    if (file_changed)
+        system_prefs_read(desktop.system, &desktop.system_prefs);
+    int64_t now = 0;
+    unsigned hour = 12;
+    if (unix_time(&now) == 0) {
+        struct date_time dt;
+        time_from_unix(now, &dt);
+        hour = dt.hour;
+    }
+    struct system_choices next = { .serial = desktop.choices.serial };
+    system_prefs_resolve(&desktop.system_prefs, hour, &next);
+    if (system_choices_same(&next, &desktop.choices))
+        return;
+    next.serial = desktop.choices.serial + 1;
+    desktop.choices = next;
+    /* the desktop's own readers: the panel's date, the calendar */
+    calendar_choices_changed();
+    damage_all();
+    struct wm_ev_settings m = { { WM_EV_SETTINGS, 0 }, next };
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].used)
+            client_send(&clients[i], &m, sizeof m, -1);
 }
 
 /* A string field from a program: make sure it ends inside the field. */
@@ -312,6 +388,12 @@ static void on_create(struct client *c, struct wm_create *m)
     if (w == NULL) {
         send_failed(c, m->request, -ENOMEM);
         return;
+    }
+    if (portal_is_portal(c->pid)) {
+        /* The system's file chooser: marked, and over its program. */
+        w->system = true;
+        portal_place(c->pid, &w->frame);
+        w->restore = w->frame;
     }
     int err = window_show_new(w, m->request);
     if (err < 0) {
@@ -344,7 +426,10 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             handle_close(handle);
         return;
     }
-    /* Only hello and a big drag's start carry a handle. */
+    /* The file chooser's portal answers (portal.c checks who sent it). */
+    if (portal_message(pid, data, size, handle))
+        return;
+    /* Only hello, a big drag's start and the portal's carry a handle. */
     int list = -1;
     if (handle >= 0 && h->type == WM_DRAG_START_SHARED)
         list = handle;                  /* dnd_start_shared takes it */
@@ -411,8 +496,25 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_FULLSCREEN: {
         const struct wm_fullscreen *m = data;
         struct window *w = owned(c, h->window);
-        if (size == sizeof *m && w != NULL)
+        /* Not while the root dialog is up (K484): nothing covers it. */
+        if (size == sizeof *m && w != NULL && (m->on == 0 || portal_root_window() == NULL))
             window_set_fullscreen(w, m->on != 0);
+        break;
+    }
+    case WM_CHOOSE_PATH:
+        portal_choose_path(c, data, size);
+        break;
+    case WM_CHOOSE:
+        portal_choose(c, data, size);
+        break;
+    case WM_SAVE_FINISH:
+        portal_save_finish(c, data, size);
+        break;
+    case WM_SET_SIZE: {
+        const struct wm_set_size *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL)
+            window_set_content_size(w, m->width, m->height);
         break;
     }
     case WM_SET_TITLE: {
@@ -613,6 +715,14 @@ static void on_pointer(const struct input_event *e)
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
+    /* The root dialog up (K484): presses outside it do nothing (no
+     * taskbar, no other window, no wallpaper); the pointer still moves. */
+    struct window *root = portal_root_window();
+    if (root != NULL && !windows_dragging() && !window_contains(root, e->x, e->y)) {
+        windows_pointer_away(e);
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     if (dnd_collecting())
         dnd_check_press();
     if (menu_layer_pointer(e)) {
@@ -691,6 +801,20 @@ static void on_key(const struct input_event *e)
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
+    /* The root dialog up (K484): every key is its, and none of the
+     * desktop's shortcuts work but Alt+F4, which closes it (= Cancel). */
+    struct window *root = portal_root_window();
+    if (root != NULL) {
+        super_alone = false;
+        popup_close();
+        if (window_active() != root)
+            window_activate(root);
+        if (e->key == KEY_F4 && (e->modifiers & MOD_ALT) && e->action == KEY_ACTION_PRESS)
+            window_ask_close(root);
+        else
+            windows_key(e);
+        return;
+    }
     if (is_super(e->key)) {
         if (e->action == KEY_ACTION_PRESS)
             super_alone = true;
@@ -962,6 +1086,8 @@ static bool load_wallpaper(void)
         return false;
     /* No settings object (out of memory): the defaults, from the fallbacks. */
     desktop.settings = settings_open("desktop");
+    desktop.system = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_choices_refresh(true);       /* serial 1: differs from all-zero */
     desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
     update_wallpaper();
     return true;
@@ -1023,6 +1149,7 @@ static int start_up(void)
     struct account_entry me;
     desktop.uid = identity(&me) == 0 ? me.uid : 0;
     compose_init();
+    portal_init();
     layout_load();
     brightness_load();
     idle.last_input = desktop.now;
@@ -1045,6 +1172,7 @@ static void shut_down(void)
     gfx_display_close(&desktop.display);
     gfx_surface_free(&desktop.wallpaper);
     settings_close(desktop.settings);
+    settings_close(desktop.system);
 }
 
 /* ========================================================== main loop == */
@@ -1137,8 +1265,13 @@ int main(int argc, char **argv)
             timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
+            portal_reap();
+            portal_agents();
             next_reap = desktop.now + REAP_MS;
         }
+        /* The root dialog holds the screen while it is up (K484): each
+         * pass, after whatever the last batch of messages changed. */
+        portal_root_guard();
         if (next_reap - desktop.now < timeout)
             timeout = next_reap - desktop.now;
         /* Settings changed by `config set desktop ...` (or Notepad) show
@@ -1153,6 +1286,7 @@ int main(int argc, char **argv)
                 panel_settings_changed();
                 icons_settings_changed();   /* the saved places ([icons]) */
             }
+            system_choices_refresh(settings_refresh(desktop.system));
             next_settings = desktop.now + SETTINGS_MS;
         }
         if (next_settings - desktop.now < timeout)

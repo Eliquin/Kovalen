@@ -105,6 +105,8 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_NETWORK_CAPPED:   return "network cap";
     case SECURITY_EVENT_FIREWALL:         return "firewall";
     case SECURITY_EVENT_FIREWALL_REFUSED: return "firewall refused";
+    case SECURITY_EVENT_AGENT:            return "agent";
+    case SECURITY_EVENT_ROOT_DIALOG:      return "root dialog";
     default:                              return "event";
     }
 }

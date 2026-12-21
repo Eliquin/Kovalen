@@ -62,7 +62,7 @@ SHIM_DIR="${SHIM_DIR:-shim}"
 FIRMWARE_DIR="${FIRMWARE_DIR:-firmware}"
 EXTERNAL_DIR="${EXTERNAL_DIR:-external}"
 LIMINE_VERSION="${LIMINE_VERSION:-$(sed -n 's/^LIMINE_VERSION := *//p' GNUmakefile)}"
-MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes fetch}"
+MUSL_SHIPPED="${MUSL_SHIPPED:-lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua}"
 WHERE="/res/licenses"
 
 # A variable's value in a fetch script: NAME="value".
@@ -241,7 +241,7 @@ tar -xzOf "$LUA_TAR" "lua-$LUA_VERSION/src/lua.h" |
     sed -n '/^\* Copyright (C) .* Lua\.org/,/^\*\*\*\*\*/p' | sed '$d' |
     sed 's/^\* \{0,1\}//' > "$work/lua.in"
 component lua "Lua" "$LUA_VERSION" "MIT" \
-    "/bin/lua, built unchanged with musl" \
+    "/bin/lua, built unchanged with musl; /bin/kui-lua, Kovalen UI's runner of apps written in Lua (each such app carries a copy, with this notice)" \
     "https://www.lua.org/ftp/lua-$LUA_VERSION.tar.gz, SHA-256 $LUA_SHA (tools/fetch_lua.sh); the text is the notice at the end of src/lua.h" \
     < "$work/lua.in"
 tar -xzOf "$ZLIB_TAR" "zlib-$ZLIB_VERSION/LICENSE" > "$work/zlib.in"

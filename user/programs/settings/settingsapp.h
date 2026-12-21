@@ -68,6 +68,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "lib/time.h"
+#include "system_prefs.h"
 #include "look/look.h"
 #include "look/edit.h"
 #include "appconf.h"
@@ -359,6 +360,13 @@ int install_app_main(int argc, char **argv);
  * password. Prints the page's message; exit 0 removed, 1 not, 2 usage,
  * 3 not root, 4 no apps here, 7 no such app. */
 int apps_uninstall_cli(int argc, char **argv);
+/* `settings --create-account NAME` (its password one line on standard
+ * input) and `settings --delete-account NAME [--delete-home]`
+ * (page_users.c): what the Users page does as root, without a window -
+ * what the root dialog runs (TK5c; abi/syscall.h LOGIN_ROOT_RUN). Root
+ * only. Prints the shell's answer; exit 0 done, 1 not, 2 usage, 3 not
+ * root. */
+int users_account_cli(int argc, char **argv);
 
 /* The third-party licences the stick carries (About, "Third-party
  * licences"): /res/licenses/INDEX.txt, written by tools/make_licenses.sh -
@@ -455,6 +463,20 @@ int selftest_run(void);
  * wiped as soon as they are typed in or the job ends.
  * Returns 0, -EBUSY (one at a time) or the error opening the terminal.
  */
+/* ---------------------------------------------------------- rootwork.c -- */
+
+/* Root work through the system's root dialog (TK5c): WM_ROOT_* with the
+ * file or name; `option` deletes the data or home too. The answer comes
+ * to `done`: 0 done, -ECANCELED, -EIO (the dialog said why), or the
+ * desktop's error. 0 asked, -EBUSY (one at a time), or wm_ask_root's. */
+typedef void (*root_done_fn)(int status);
+int  root_work_ask(unsigned action, const char *argument, bool option, root_done_fn done);
+bool root_work_busy(void);
+/* WM_EVENT_CHOSEN (main.c). */
+void root_work_answer(const struct wm_choose_info *c);
+/* What to tell the person about a status that isn't 0 (NULL for 0). */
+const char *root_work_text(int status);
+
 typedef void (*shell_done_fn)(bool finished, const char *answer);
 int  shell_run(const char *command, const char *current, const char *admin, const char *fresh,
                shell_done_fn done);
@@ -649,6 +671,7 @@ enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
     ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
+    ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -708,13 +731,16 @@ struct page {
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
                          page_network, page_wifi, page_sound, page_keyboard, page_mouse, page_users,
                          page_lock, page_security, page_power, page_datetime, page_storage,
-                         page_apps, page_about;
+                         page_apps, page_about, page_accessibility, page_region,
+                         page_agents;
 
 /* The app's shared state (main.c). */
 struct app_state {
     struct wm_window *window;
     struct settings  *desktop;      /* domain "desktop": what we change     */
     struct settings  *own;          /* domain "settings": page, window size */
+    struct settings  *system;       /* domain "system": the system-wide
+                                       choices (system_prefs.h, K481)       */
     int32_t screen_w, screen_h, work_h;
 };
 extern struct app_state app;
@@ -732,6 +758,11 @@ void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
  * reports a failure as a toast. True if saved. */
 bool app_save_desktop(void);
+/* The system-wide choices (system_prefs.h): read them, and write and
+ * save them (the desktop tells every window within 2 s); a failure is
+ * a toast, and false. */
+void app_system_prefs(struct system_prefs *p);
+bool app_save_system(const struct system_prefs *p);
 /* Show another page (by its key, "wifi"). */
 void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports

@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "session/session.h"
 #include "session/secure.h"
+#include "session/rootrun.h"
 #include "shell/shell.h"
 #include "shell/jobs.h"
 #include "proc/process.h"
@@ -238,6 +239,10 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
             return got == -ENAMETOOLONG ? 0 : got;      /* no such account: no wait */
         return (int64_t)account_wait_ms(who_name);
     }
+    if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
+        return rootrun_sys_run(me, (struct login_root_run *)(void *)info);
+    if (op == LOGIN_PASSWORD)           /* the caller's own password */
+        return rootrun_sys_password(me, password, (const char *)(void *)info);
     if (op != LOGIN_TRY && op != LOGIN_CHANGE)
         return -EINVAL;
 
@@ -1325,6 +1330,11 @@ void session_test_login(const char *name, struct cred who)
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(user_home, "/", sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);
+}
+
+void session_test_desktop_pid(int64_t pid)
+{
+    __atomic_store_n(&desktop_pid, pid, __ATOMIC_RELEASE);
 }
 
 void session_test_forget(void)

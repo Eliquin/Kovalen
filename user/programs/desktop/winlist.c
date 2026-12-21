@@ -181,7 +181,10 @@ void winlist_action(struct client *c, const struct wm_window_action *m)
     int error = 0;
     if (w == NULL) {
         error = -ENOENT;
-    } else if (!winlist_may_control(c, w)) {
+    } else if (!winlist_may_control(c, w) || w == portal_root_window()) {
+        /* The root dialog answers to the person's own keys and clicks
+         * only: no program closes, hides or moves it for them (security
+         * review of TK5c, finding 5). */
         error = -EPERM;
     } else {
         switch (m->action) {

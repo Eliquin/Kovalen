@@ -175,23 +175,149 @@ int main(void)
 ```
 
 (`kui_column(...) { ... }` is a for-loop macro that opens and closes the
-element; the exact spelling is decided in TK1.)
+element; the exact spelling is decided in TK1 - see below.)
 
-The same app in Lua, through the binding:
+**The spelling, as built in TK1** (`user/kui/kui.h`). Properties are one
+plain struct, `struct kui_props`, whose fields are all zero by default;
+the C macros take them as designated fields, so a view reads like the
+example and the binding layer (Lua, C#) sees only plain functions taking
+a pointer to the struct:
+
+```c
+kui_column(ui, KUI_KEY("card"), .pad = KUI_EDGES(12), .gap = 6,
+           .background = KUI_TOKEN(KUI_C_CARD), .radius = 8) {
+    kui_textf(ui, KUI_P(KUI_KEY("count"), .font = KUI_FONT(KUI_F_TITLE)),
+              "Clicks: %d", s->count);
+    kui_row(ui, .gap = 8) {
+        kui_button(ui, "Add one", KUI_KEY("add"), .msg = MSG_ADD);
+        kui_button(ui, "Reset", KUI_KEY("reset"), .msg = MSG_RESET,
+                   .flags = s->count == 0 ? KUI_DISABLED : 0);
+    }
+}
+```
+
+Sizes are `KUI_FIT` (the default), `KUI_FIXED(points)` or `KUI_GROW` /
+`KUI_GROW_BY(weight)`; colours name a token (`KUI_TOKEN(KUI_C_...)`) or,
+for an app's own look, a value (`KUI_ARGB(...)`). Ids are a key mixed
+with the parent's id (`KUI_KEY("add")`, `KUI_KEY_N("row", i)` in lists);
+without a key an element is known by its kind and place. The frame is
+`kui_begin` ... `kui_end` (layout and the diff), then `kui_paint`
+(only what changed); input goes to `kui_event`, and messages come back
+from `kui_message`, each saying whether a person, the program or an
+agent caused it. TK3 wraps this in `kui_run` with view and update.
+
+**As built in TK3** (`user/kui/app.c`, `user/kui/run/kovalen.c`; the
+examples are `user/programs/kui_examples.h`, run as `kuicounter` and
+`kuitodo`). View and update take the state as `void *` (C has no
+generics; the first line names its type), and the user pointer every
+callback carries:
+
+```c
+struct counter { int32_t count; };
+enum { MSG_ADD = 1, MSG_RESET };
+
+static void view(kui_ui *ui, const void *state, void *user)
+{
+    const struct counter *s = state;
+    kui_column(ui, .pad = KUI_EDGES(16), .gap = 8) {
+        kui_textf(ui, KUI_P(KUI_KEY("count")), "Clicks: %d", (int)s->count);
+        kui_button(ui, "Add one", KUI_KEY("add"), .msg = MSG_ADD);
+        kui_button(ui, "Reset", KUI_KEY("reset"), .msg = MSG_RESET,
+                   .flags = s->count == 0 ? KUI_DISABLED : 0);
+    }
+}
+
+static void update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    struct counter *s = state;
+    switch (m->msg) {
+    case MSG_ADD:   s->count++;   kui_undoable(app); break;
+    case MSG_RESET: s->count = 0; kui_undoable(app); break;
+    }
+}
+
+int main(void)
+{
+    static struct counter s;
+    return kui_run("Counter", &s, sizeof s, view, update);
+}
+```
+
+`kui_undoable` is the undo hook (C3): the toolkit keeps the state as it
+was before that message, and Ctrl+Z / Ctrl+Y move through the steps
+(typing in one text box is one step; each step says who acted, so an
+agent's work can be shown and taken back). Timers (`kui_timer_start`)
+and `kui_post` (from any thread) arrive as messages like any other. The
+same app runs without a screen through `kui_app_create`, `kui_app_frame`,
+`kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s
+and the host tests run it.
+
+**Added in TK3c.**
+- **Several at once.** A list with `KUI_MULTI` takes Ctrl+click and
+  Space (one item in or out), Shift+click and Shift with the moving keys
+  (a range from the anchor), Ctrl+Shift (a range added), Ctrl+A (all)
+  and Ctrl with the moving keys (the current item moves alone). The
+  program keeps the choice (`.checked` on items) and the current item
+  (`.value`, ringed while the keys are used). The message says which
+  (`KUI_WHAT_TOGGLE`, `_RANGE` with `.value`-`.last`, `_RANGE_ADD`,
+  `_ALL`, `_CURRENT`). Agents do the same with `kui_act_choose`.
+- **Tooltips.** `.tooltip` on any element. After the pointer rests half
+  a second, the toolkit adds the tip to the frame itself, below the
+  element, in the decided look: the text bold, the element's shortcut
+  under it in the second grey. `kui_tick_did` says `KUI_REBUILD`, and
+  the app loop describes the frame again. A press, a key or the wheel
+  hides the tip until the pointer leaves the element; moving to the
+  next element with a tip shows that one at once. Disabled elements show
+  their tips too (they can say why).
+- **Menus under the pointer.** While one of the menu bar's menus is
+  open, pointing at another title opens that one. Resting 400 ms on a
+  submenu's item opens the submenu; resting on another item of the menu
+  closes the open submenu.
+- **Window keys.** `.shortcut = KUI_SHORTCUT(mods, key)` presses an
+  element from anywhere in the window, but only inside a dialog while
+  one is open, and never what the focused element uses itself (a text
+  box keeps Ctrl+A and Delete). `kui_command` describes a command with
+  no look, so its keys work whatever menu is open, and agents find it
+  in the meaning tree (role `command`, `shortcut="Ctrl+S"`). A
+  breadcrumb's path box takes Ctrl+L. `kui_shortcut_name` and
+  `kui_shortcut_parse` turn keys into "Ctrl+Shift+S" and back, for
+  menus' `.detail` and layout files.
+- **Access keys** (the owner chose Windows' way). A menu title's or
+  item's label marks its letter with `&` ("&File"; "&&" is a plain `&`;
+  with no mark, the first letter or digit counts). The mark is never
+  shown or read. The letter is underlined only while Alt is held
+  (`KUI_EV_MODIFIERS`) or while the menus are used from the keyboard.
+  Alt+letter opens that menu. F10, or Alt pressed and let go alone,
+  gives the menu bar the keys; pressing it again, or Esc, gives them
+  back. On the bar a letter opens its menu. In a menu a letter presses
+  its item; when several items share the letter, the keys move between
+  them.
+
+The same app in Lua, through the binding (TK6, as built: the same
+element and property names as a layout file, messages by name; the whole
+app is apps/lua-counter/main.lua):
 
 ```lua
-local kui = require("kui")
-local state = { count = 0 }
+local app = { title = "Counter", width = 400, height = 300, undo = true }
 
-kui.run("Counter", state, function(ui, s)
-  ui:column({ pad = 16, gap = 8 }, function()
-    ui:text("Clicks: " .. s.count)
-    ui:row({ gap = 8 }, function()
-      ui:button("Add one", function() s.count = s.count + 1 end)
-      ui:button("Reset",   function() s.count = 0 end, { disabled = s.count == 0 })
+function app.init() return { count = 0 } end
+
+function app.view(ui, s)
+  ui:column({ key = "counter", pad = 16, gap = 8 }, function()
+    ui:text("Clicks: " .. s.count, { key = "count" })
+    ui:row({ key = "buttons", gap = 8 }, function()
+      ui:button("Add one", { key = "add", msg = "add" })
+      ui:button("Reset", { key = "reset", msg = "reset", disabled = s.count == 0 })
     end)
   end)
-end)
+end
+
+function app.update(s, msg, ctl)
+  if msg.name == "add" then s.count = s.count + 1; ctl:undoable()
+  elseif msg.name == "reset" then s.count = 0; ctl:undoable() end
+end
+
+return app
 ```
 
 And, much later, in C#:
@@ -212,7 +338,46 @@ Big apps (Files, Notepad, Paint) need controls with their own drawing
 and fast paths - a text editor of a million lines, an image canvas. The
 model allows **custom elements**: an element that draws itself into its
 rectangle with `gfx` and handles its own input, inside a declarative
-window. Nothing forces a whole app through the diff.
+window. Nothing forces a whole app through the diff. (TK4: a custom
+element with a message and `KUI_TRACK` gets its pointer as messages -
+hover, leave, a press with its click count, drag, release and the wheel,
+in its own coordinates - so Calendar's body keeps its own drag and
+double-click; the window losing the keys ends a press with "released
+nowhere". Without a message, or on any other kind, the flag is dropped.)
+
+**What Disks added (TK4c, owner's choice, 21 December 2026).** Two
+controls and one behaviour; the rest of Disks (the sidebar's disk
+items, the banners) are its own templates, and its menu items are a
+copy of the built-in menu item template with an image part (the
+action's icon) in place of the tick.
+- **A share bar** (`kui_sharebar` with `kui_share` children): a row of
+  parts sized by their `.share` (any 64-bit size, so a disk's sectors
+  fit), each at least `.item_width` points (46 by default), all equal
+  when even that doesn't fit; the pixels left over go to the widest.
+  A share is `used` (its `.color`, a band on top and a band along the
+  bottom showing `.value` of `.max`) or `free` (hatched). The chosen one
+  (`.checked`) is outlined inside its edge, with an accent line while
+  the bar has the keys. One Tab stop: Left/Right/Home/End choose, a
+  click chooses and gives the bar the keys; the bar's message carries
+  the place. With no shares it shows its `.placeholder` on free space.
+  Agents choose with `kui_act_value` (refused past the shares). Tokens:
+  `share-ground`, `share-free`, `share-line`, `share-line-hot`.
+- **A tool button** (`KUI_BUTTON_TOOL`): flat, its icon (`.mark`, or a
+  white shape as `.image`) and its label. The icon is drawn in the
+  button's `.color` (none: the text colour; disabled: the disabled one),
+  so a destructive action's icon can be red while its label stays white.
+  Width: the label plus 40 points, as Disks' was.
+- **Menus by right-click, the Menu key and Shift+F10**: a message with
+  `KUI_WHAT_MENU`, at window coordinates. A list's item asks with the
+  list's message and the item's value; a share with its bar's message and
+  its place; a tracking custom element with its own. The keys on a
+  focused list or bar ask about the chosen one, placed at its bottom
+  left. Agents ask with `KUI_ACT_MENU`. The program opens the menu (a
+  layer), so it decides what is in it.
+- **A gap between a list's items** (`.gap` on a list): the sidebar's
+  disk items sit 4 points apart. Scrolling, paging and revealing step by
+  the item plus the gap; the list's natural height leaves out the last
+  gap.
 
 Code is the main way to write a view. Because the owner wants a
 visual designer later (section 6c), the toolkit also gets a **layout
@@ -252,6 +417,30 @@ motion durations. Dark is the default (today's look, section 6a); a
 are files, not code. How an app overrides the look for itself is
 section 6b.
 
+**The person's choices (K481, December 2026).** One settings domain,
+`system` (`res/defaults/system.conf`, the person's changes in
+`/config/system.conf`; read and checked by `user/include/system_prefs.h`),
+holds what the whole system follows: the theme (dark, light, or
+automatic by the hour), the accent (8 colours), the window scale
+(100-200%), the text size (100/125/150%), reduce motion, the focus ring
+after clicks too, the week's first day, the date format, the
+temperature unit, and whether agents may ask for more (`[agents]
+requests`, read from TK5). Settings has a page for each group
+(Appearance, Accessibility, Region, AI and agents). The desktop reads
+the file every 2 seconds, works out the automatic theme, and sends every
+connected program `WM_EV_SETTINGS` with a 20-byte `struct
+system_choices` when something changed (and once right after
+`WM_EV_WELCOME`, so a first window is already drawn the person's way).
+`kui_run` follows it while running: theme, accent, text size, scale (the
+window is resized by `WM_SET_SIZE`), reduce motion and the focus ring;
+an app that set its own `.theme` or `.scale` keeps them. Apps read the
+rest with `kui_get_choices(ui)` (Calendar's week start and date format,
+System Monitor's temperature unit). An app outside kui calls
+`wm_system_choices()`, or `system_choices_load()` without a desktop.
+Settings shows only what takes effect today; the rest is reserved in the
+file's schema. Not yet following: the desktop's own panel and menus at
+another scale or light (K482), and the apps not yet on kui (K483, TK7).
+
 **Text:** the fonts in `/res/fonts`; UTF-8 everywhere in the API;
 shaping and right-to-left later (HarfBuzz is in PLAN.md "Reusing
 existing code") behind the same API; input methods later.
@@ -260,6 +449,26 @@ existing code") behind the same API; input methods later.
 actions. The toolkit keeps this tree and will expose it to a screen
 reader through a system service later; building it from the start
 costs little and is nearly impossible to add to apps afterwards.
+
+**The meaning tree** (TK1, `kui_meaning`) is that tree as versioned
+text, for screen readers, tests and AI agents alike (docs/AI.md 3.1:
+honest machine-readable state):
+
+```
+kui-meaning 1 elements=6 width=400 height=300 scale=100
+group id=8c2c15e5a20f3ef7 at=0,0,400,300
+  text id=1c02... name="Clicks: 3" at=16,16,80,24
+  button id=77d1... name="Add one" state=focused actions=press,focus at=16,48,90,30
+```
+
+One line per element, indented by depth: role (group, scroll, text,
+button, custom), id, name (quoted, escaped, at most 200 bytes), state
+(disabled, focused, hot, pressed), actions (press, focus), scroll
+position, rectangle in pixels. Fields are only ever added at the end of
+a line. What a line offers can be done with `kui_act(ui, id, action,
+source, agent)`: a disabled element refuses (-EPERM), and the message it
+sends says who acted, so an agent's click is never mistaken for the
+person's.
 
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce
@@ -279,6 +488,12 @@ anything else about the look is open, the choice is not made alone:
 the options are shown to the owner (side by side, as images where it
 helps) and decided together, then written in the theme file.
 
+- **Amended by the owner (16 December 2026): the default look is
+  decided control by control** (docs/DEFAULT_LOOK.md). Today's apps
+  disagreed on 25 points (TK1's survey), so instead of measuring one look
+  from them, each control was drawn in today's look and an Argus-style
+  look, and the owner chose; the result is the default template. The
+  measuring below still gave the starting values and the conflicts.
 - **The default theme is measured, not designed.** In TK1 the colours,
   spacing, radii, font sizes, row heights, hover and pressed states and
   focus rings are read out of these apps and `look.h` into the dark
@@ -340,6 +555,18 @@ Templates are:
 - placed in an app theme (for every button in the app), a style class
   or a single element.
 
+**As built (TK2a, the owner chose templates as element trees):** a
+template is a list of parts in tree order (`struct kui_part`: a row,
+column, stack, grid, text, box or mark, with its properties, its setters
+by state, and which of the control's style properties it takes). The
+toolkit adds the parts under the control every frame; the control keeps
+its behaviour, its place in the meaning tree and the focus ring. A
+setter says "in these states, this property is this value" (background,
+border, colour, radius, font, visible); it changes looks, never places.
+A program styles with per-element setters, style classes
+(`kui_class_add`) and its own templates (`kui_template_add`), all checked
+when given. The built-in templates are in `user/kui/templates.c`.
+
 This is why the built-in controls are themselves built from templates
 from TK2 on: if the system's own controls use the mechanism, it is
 complete and tested, not an add-on.
@@ -391,6 +618,57 @@ The IDE itself is a later project (ROADMAP). The toolkit's part is the
 catalogue, the layout files, the headless preview and the inspector:
 steps TK3b and TK8.
 
+**As built (TK3b).** The catalogue is `user/kui/catalog.c`
+(`kui_catalog`, `kui_catalog_props`): every kind and every convenience
+built from them (card, group, expander, tool bar ...), each with its
+properties (type, range, default, bindable or not), variants, message,
+states and meaning-tree role. `docs/KUI_CATALOG.md` is generated from it
+(`make kui-catalog-doc`) and the host tests fail when the two differ, or
+when the catalogue disagrees with the code (a kind's traits, its role,
+the number of each enum's words). The C header stays written by hand;
+the tests hold it to the catalogue. The Lua and C# bindings (TK6, TK10)
+will be generated from it.
+
+Layout files are XML, as the owner chose (XAML's way; the other options
+were a block format and an indented one):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<kui-layout version="1">
+  <column key="counter" width="*" height="*" pad="24" gap="16" align-x="center" align-y="center">
+    <text key="count" font="display">{count}</text>
+    <row key="buttons" gap="8">
+      <button key="add" variant="primary" msg="add">Add one</button>
+      <button key="reset" disabled="{nothing}" msg="reset">Reset</button>
+    </row>
+  </column>
+</kui-layout>
+```
+
+Attributes are the catalogue's properties. Sizes follow WPF: `auto`,
+`*`, `2*`, points, or a size token. Colours are `#AARRGGBB` or tokens.
+`{name}` binds a value to the program's state each frame. Messages are
+names the program maps to its numbers. Anything that needs the
+program's data (a list's rows, a picture, a painter) goes in a
+`<slot key="...">` that the program fills with code. A file also holds
+style classes (`<class>` with `<set when="hot" background="..."/>`) and
+templates in text form: `<template>` holds a tree of parts with their
+setters, the same parts as `struct kui_part`. Every built-in template
+can be saved this way (`kui_template_save`), so a designer starts from
+the real one. The host tests check that each built-in template survives
+being saved and loaded, field for field.
+
+`kui_layout_load` checks the whole file before any of it is used. It
+reads only a strict part of XML: UTF-8, no DTD, no entities but the five
+and `&#N;`, no CDATA, no namespaces. Every refusal gives the line and
+the reason. `kui_layout_save` writes the one canonical form, and saving
+a loaded file gives the same bytes back. `kui_layout_install` gives a
+ui the file's classes and templates. `kui_layout_view` describes the
+view into a frame, as a C view would. The counter's file draws exactly
+the pixels of its C view (checked at 100% and 150%), and `kuicounter
+--layout` runs it in a window. A parser of our own instead of expat:
+xml.c says why.
+
 ## 7. The C interface: rules that keep it stable and bindable
 
 These rules exist so the interface can stay compatible for years and
@@ -418,9 +696,42 @@ so C#, Rust and Lua can call it without glue code in C:
 
 - **C** - first, from TK1; with TCC on Kovalen, people can write apps on
   Kovalen itself.
-- **Lua** - second (TK6): small apps and tools as a script plus an
-  `app.conf`, run by a `kui-lua` host program. A scripted app is the
-  quickest way for a newcomer to make something real.
+- **Lua** - second (TK6, built): small apps and tools as a script plus an
+  `app.conf`, run by `kui-lua`. A scripted app is the quickest way for a
+  newcomer to make something real. As built (user/musl/kuilua; the API in
+  kuilua.h, packing in APPS-SDK.md "Apps in Lua"):
+  - **The runner is the app's program** (owner's choice, 21 December
+    2026): each `.kapp` carries a copy of kui-lua under the program name
+    of its `app.conf`, next to `main.lua`, and run that way it runs only
+    its own folder's `main.lua`. The kernel sees an ordinary app: the app
+    hash rule (main.lua is part of it), `network = no`, the firewall's
+    per-app rules and agents' records apply unchanged, and no program can
+    run its own script under an app's identity. `/bin/kui-lua FILE.lua`
+    is the developer's way to run any script, as itself. About 1 MB per
+    app (static, like every musl program) until kui is a shared library
+    (TK8).
+  - **Like C and the layout files** (owner's choice): `ui:NAME(label,
+    props, children)` for every catalogue element, the same names and
+    properties (`_` for `-`), checked by the core's own `kui_element`
+    exactly as a layout file is; messages are names. A list calls its
+    function per item in sight with a 1-based place; `msg.place` says
+    which row a message came from.
+  - **Undo** works as in C: the state must be plain data; the binding
+    keeps deep copies per step, kui keeps the history and its authors
+    (person, program, agent: an agent's step is shown and taken back).
+  - **A failing script never crashes**: a Lua error, a bad property,
+    over 64 MiB or a call over 3 s stops it, and the window shows what
+    went wrong with a Quit. Text chunks only (no bytecode), no debug
+    library, no C modules; `require` loads `.lua` files from the app's
+    folder only.
+  - **Self-tests**: `PROGRAM --selftest` runs `app.selftest(t)` headless
+    (press, type, choose, ticks, undo, as an agent, the meaning tree, a
+    golden hash; `--golden-out DIR` saves the pictures), after the
+    runner's own checks (both themes, two sizes).
+  - Not offered to scripts yet (K489): a template by name, style classes
+    and templates a script defines, pictures (`image`), custom painters
+    (`custom`) and the code editor (`editor`) - what a layout file can't
+    hold either; a script that uses one is stopped with the reason.
 - **Rust** - when the Rust step of the platform lands (ROADMAP "Next:
   the platform", step 3): a thin safe wrapper over the C interface.
 - **C#** - the owner's goal, at a later stage. The way that fits
@@ -441,24 +752,77 @@ Kovalen already checks what may run (the execution policy, the app hash
 rule) and keeps people's files apart (private homes). The toolkit
 carries this into apps:
 
-- **The system owns Open and Save.** `kui_choose_file()` asks a system
-  program (a portal, in Linux's word) to show the dialog. The app gets
-  back an open handle to the file the person picked, or a folder
-  handle, and nothing else. With per-app rights (ROADMAP "Apps from
-  strangers"), an app from a stranger has no other way into the
-  person's files. Kovalen's own apps use the same call.
+- **The system owns Open and Save** (TK5a, done). `kui_choose()` (or
+  `wm_choose()` for an app without kui) asks the desktop, which starts
+  `/bin/portalk` as the person for that one request; the chooser is
+  drawn there, in a window the app can't draw into or read. The app gets
+  back the chosen path and an open handle, and nothing else: Open - the
+  file, READ; Folder - the folder; Save - the safe save's empty
+  temporary file beside the chosen one, WRITE only (it can't read what
+  it replaces). The app writes it, closes the handle and calls
+  `kui_save_finish(app, request, true)`; only then does the portal sync
+  it and put it in place (docs/SAFE_SAVING.md), so the old file stays
+  whole until the new one is. An app that goes away mid-save leaves the
+  old file, and the temporary one is removed; a portal that dies tells
+  the app -EPIPE; Esc or Cancel is -ECANCELED. The desktop trusts a
+  portal's answers only from a process it started itself from
+  /bin/portalk (by the pid the kernel stamps on each message; pids are
+  never reused), and checks every request and answer with the same
+  pure code the library uses (user/wm/choose.c, fuzzed). The chooser
+  remembers the last folder per program (settings domain `portalk`) and
+  is a kui app itself (user/programs/portalk; its self-test has golden
+  images). With per-app rights (ROADMAP "Apps from strangers"), an app
+  from a stranger will have no other way into the person's files.
+  Kovalen's own apps use the same call (TK5d: Notepad and Paint).
+  An app writes the Save handle, closes it, then asks for the commit,
+  and counts as saved the state it wrote, not the state when the answer
+  came (Notepad: doc_mark_written; Paint: history_mark_written), and
+  only for the document it was saving. tests/chooser-shots.sh takes
+  pictures of the chooser and its mark from Notepad.
 - **Drag and drop and the clipboard** keep their present rules (only
   the person's own drag, only to their own user's windows), and the
   toolkit uses them, so apps can't go round them.
 - **Password fields** are drawn and read by the toolkit: the text never
   appears in the accessibility tree, can't be copied out (K300 already
   does this), and is wiped after use.
-- **Asking for root** goes through one system dialog (as Settings'
-  install window does today), never through an app drawing its own
-  password prompt.
+- **Asking for root** goes through one system dialog (TK5c, done),
+  never through an app drawing its own password prompt. A program asks
+  the desktop (`wm_ask_root()`, WM_CHOOSE with mode WM_CHOOSE_ROOT,
+  wm/protocol.h "ROOT WORK") for one of the system's root jobs: install
+  a .kapp, remove an app (optionally with everyone's data), create an
+  account, delete an account (optionally with its home). The desktop
+  starts `/bin/portalk root ...` as the person; the dialog (portalk
+  rootask.c, golden images in both themes) says who asks and for what,
+  and takes root's password - and for a new account its password, twice.
+  The program never sees a password: it hears 0, -ECANCELED or -EIO (the
+  job ran and failed; the dialog showed the job's last line), and looks
+  again at what it changed. portalk hands the password to the kernel
+  (`SYS_LOGIN LOGIN_ROOT_RUN`, session/rootrun.c), which accepts the call
+  only from /bin/portalk started by the session's desktop, running as
+  the logged-in person and not as an agent, checks root's password
+  through accountk (with its waits after wrong tries; root with the
+  built-in password is refused, -ENOKEY), checks the request against its
+  own short list (`settings --install-app FILE --no-window`,
+  `--uninstall-app NAME [--delete-data]`, `--create-account NAME`,
+  `--delete-account NAME [--delete-home]`) and starts it as root, each
+  try in the security log ("root dialog"). While the dialog is up the
+  desktop holds the screen for it (K484): one at a time (-EBUSY), no
+  window stays full screen or may go full screen, every activation goes
+  to the dialog, every key reaches it (Alt+F4 closes it), and presses
+  outside it do nothing; only the person's own input counts in it (kui
+  KUI_SOURCE_PERSON), and Esc or the X cancel. A running root job can't
+  be cancelled half way: the window stays until it ends. Settings uses
+  it for Install, Uninstall, Add Account and Remove Account when not
+  root; a person changes their own password with `SYS_LOGIN
+  LOGIN_PASSWORD` (the old one, then the new one), so no password is
+  typed into a hidden terminal any more.
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
-  draw (as the secure screen already has).
+  draw (as the secure screen already has). The desktop draws it on the
+  frame of a portal's windows (TK5a: an accent strip along the top and a
+  "System" badge before the title; the owner chose this look, option A,
+  on 21 December 2026),
+  never inside, so nothing a program draws can copy it.
 
 ## 10. Other toolkits: the rule
 

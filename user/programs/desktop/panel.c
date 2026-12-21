@@ -107,11 +107,15 @@ static void clock_text(char *out, size_t size)
     time_from_unix(seconds, &dt);
     char time[16];
     desktop_clock_time(&dt, time, sizeof time, true);
-    if (settings_get_bool(desktop.settings, "clock", "show_date", true))
-        snprintf(out, size, "%s %u %s   %s", days[dt.weekday % 7], dt.day,
-                 months[(dt.month + 11) % 12], time);
-    else
+    if (settings_get_bool(desktop.settings, "clock", "show_date", true)) {
+        /* in the person's date format, without the year (Settings > Region) */
+        char date[48];
+        system_date_text(date, sizeof date, desktop.choices.date_format, days[dt.weekday % 7],
+                         dt.year, dt.month, dt.day, months[(dt.month + 11) % 12], false);
+        snprintf(out, size, "%s   %s", date, time);
+    } else {
         strlcpy(out, time, size);
+    }
 }
 
 static struct gfx_rect apps_rect(void)

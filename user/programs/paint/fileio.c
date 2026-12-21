@@ -87,9 +87,28 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
                  char *detail, size_t detail_size)
 {
     detail[0] = '\0';
-    const char *name = path_base_name(path);
     struct file_info info;
     int err = file_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_DIR)
+        err = -EISDIR;
+    int handle = err == 0 ? file_open(path, FILE_READ) : err;
+    if (handle < 0) {
+        snprintf(detail, detail_size, "Paint can't open %s. %s", path_base_name(path),
+                 paint_error_text(handle));
+        return handle;
+    }
+    err = picture_load_handle(handle, path_base_name(path), out, bits, file_size, detail,
+                              detail_size);
+    handle_close(handle);
+    return err;
+}
+
+int picture_load_handle(int handle, const char *name, struct gfx_surface *out, int *bits,
+                        uint64_t *file_size, char *detail, size_t detail_size)
+{
+    detail[0] = '\0';
+    struct file_info info;
+    int err = file_fstat(handle, &info);
     if (err == 0 && info.type == FILE_TYPE_DIR)
         err = -EISDIR;
     if (err < 0) {
@@ -115,12 +134,7 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
                  paint_error_text(-ENOMEM));
         return -ENOMEM;
     }
-    int handle = file_open(path, FILE_READ);
-    if (handle < 0) {
-        memory_unmap(data);
-        snprintf(detail, detail_size, "Paint can't open %s. %s", name, paint_error_text(handle));
-        return handle;
-    }
+    err = 0;
     size_t got = 0;
     while (got < size) {
         long n = file_read(handle, (char *)data + got, size - got);
@@ -132,7 +146,6 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
             break;                          /* it got shorter meanwhile */
         got += (size_t)n;
     }
-    handle_close(handle);
     if (err < 0) {
         memory_unmap(data);
         snprintf(detail, detail_size, "Paint can't read %s. %s", name, paint_error_text(err));
@@ -277,6 +290,11 @@ static int write_bmp(int handle, const struct gfx_surface *img, int bits)
     if (err == 0 && used > 0)
         err = write_all(handle, buffer, used);
     return err;
+}
+
+int picture_write(int handle, const struct gfx_surface *img, int bits)
+{
+    return write_bmp(handle, img, bits);
 }
 
 int picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,

@@ -1,0 +1,432 @@
+/*
+ * desktop_chooser_test.c - the system file chooser on a real desktop
+ * (TK5a; wm/protocol.h "THE SYSTEM FILE CHOOSER", desktop/portal.c,
+ * /bin/portalk).
+ *
+ *   wmtest choose-raw   the protocol broken by hand: bad requests are
+ *                       refused, too many are busy, a portal's answer
+ *                       forged by a program is ignored. It leaves with
+ *                       two choosers open: the desktop must stop both
+ *                       portals (checked here: no portalk is left).
+ *   wmtest choose       the chooser for real, this test being the person
+ *                       at the keyboard: Open (Down, Enter: the first
+ *                       .txt, opened read-only), Save and commit (Enter on
+ *                       the suggested name: the file appears only after
+ *                       the commit), Save and drop (nothing left
+ *                       behind), Cancel (Esc), and a Save whose portal
+ *                       is killed while the program writes (the program
+ *                       hears -EPIPE at once).
+ *   notepad, paint      Save as and Open in real apps (TK5d), with keys.
+ *
+ * The chooser's own rules are `portalk --selftest` (portalk_test.c).
+ */
+#include <stdint.h>
+#include "proc/process.h"
+#include "proc/port.h"
+#include "proc/programs.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "drivers/screen.h"
+#include "input/input.h"
+#include "fs/vfs.h"
+#include "lib/format.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "test/ktest.h"
+
+#define STEP_FILE "/tmp/wmtest-choose.step"
+
+static bool file_exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+static bool wait_file(const char *path, uint64_t ms)
+{
+    for (uint64_t waited = 0; waited < ms && !file_exists(path); waited += 50)
+        thread_sleep_ms(50);
+    return file_exists(path);
+}
+
+static int finish(struct process *p, uint64_t ms)
+{
+    if (p == NULL)
+        return -1;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) != 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -1;
+    }
+    process_release(p);
+    return code;
+}
+
+static struct process *start(const char *program, const char *mode)
+{
+    const char *argv[] = { program, mode };
+    struct process *p;
+    if (process_spawn(program, argv, mode != NULL ? 2 : 1, NULL, &p) < 0)
+        return NULL;
+    return p;
+}
+
+static struct process *start_desktop(void)
+{
+    static const char *const argv[] = { "desktop" };
+    struct process *p;
+    input_reset_state();
+    if (process_spawn_flags("desktop", argv, 1, NULL, "/", SPAWN_FOREGROUND, &p) < 0)
+        return NULL;
+    for (int i = 0; i < 200; i++) {
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    thread_sleep_ms(300);
+    return p;
+}
+
+static void stop_desktop(struct process *desktop)
+{
+    if (desktop == NULL)
+        return;
+    process_kill(desktop);
+    int code = -1;
+    process_wait(desktop, &code, false, timer_deadline_ms(5000));
+    process_set_foreground(0);
+    process_release(desktop);
+    input_reset_state();
+}
+
+static void key(uint16_t code)
+{
+    input_report_key(code, true);
+    thread_sleep_ms(20);
+    input_report_key(code, false);
+    thread_sleep_ms(60);
+}
+
+/* Portals still running (not yet ended). */
+static int portals_alive(void)
+{
+    static struct process_info list[256];
+    size_t n = process_snapshot(list, 256);
+    int alive = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(list[i].name, "portalk") == 0 && list[i].state == PROCESS_ALIVE)
+            alive++;
+    return alive;
+}
+
+static bool portals_gone(uint64_t ms)
+{
+    for (uint64_t waited = 0; waited < ms; waited += 100) {
+        if (portals_alive() == 0)
+            return true;
+        thread_sleep_ms(100);
+    }
+    return portals_alive() == 0;
+}
+
+/* Kill the running portal (only its parent, the desktop, could: a
+ * program can't; wmtest checks that). */
+static bool kill_portal(void)
+{
+    static struct process_info list[256];
+    size_t n = process_snapshot(list, 256);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(list[i].name, "portalk") != 0 || list[i].state != PROCESS_ALIVE)
+            continue;
+        struct process *p = process_find(list[i].pid);
+        if (p == NULL)
+            return false;
+        int err = process_kill(p);
+        process_put(p);
+        return err == 0;
+    }
+    return false;
+}
+
+static void forget_steps(void)
+{
+    vfs_unlink(STEP_FILE "kill");
+    for (int i = 1; i <= 5; i++) {
+        char path[64];
+        ksnprintf(path, sizeof path, STEP_FILE "%d", i);
+        vfs_unlink(path);
+    }
+}
+
+/* The person's keys for step `step`, once wmtest asked and the chooser's
+ * window had time to come up with the keys in it. */
+static bool press_for(int step, const uint16_t *keys, size_t count)
+{
+    char path[64];
+    ksnprintf(path, sizeof path, STEP_FILE "%d", step);
+    if (!wait_file(path, 30000))
+        return false;
+    thread_sleep_ms(2500);              /* portalk starts, draws, focuses */
+    kprintf("chooser test: step %d, %d portal(s) running\n", step, portals_alive());
+    for (size_t i = 0; i < count; i++)
+        key(keys[i]);
+    return true;
+}
+
+KTEST(desktop_file_chooser_refuses_bad_requests_and_stops_leftovers)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *raw = start("wmtest", "choose-raw");
+    KCHECK_EQ(finish(raw, 60000), 0);
+    /* Its two choosers ended with it (the desktop stopped them). */
+    KCHECK(portals_gone(5000));
+    stop_desktop(desktop);
+}
+
+KTEST(desktop_file_chooser_opens_saves_and_cancels)
+{
+    if (screen_width() == 0)
+        return;
+    forget_steps();
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *test = start("wmtest", "choose");
+    KCHECK(test != NULL);
+    static const uint16_t open_keys[] = { KEY_DOWN, KEY_ENTER };
+    static const uint16_t save_keys[] = { KEY_ENTER };
+    static const uint16_t cancel_keys[] = { KEY_ESCAPE };
+    KCHECK(press_for(1, open_keys, 2));
+    KCHECK(press_for(2, save_keys, 1));
+    KCHECK(press_for(3, save_keys, 1));
+    KCHECK(press_for(4, cancel_keys, 1));
+    KCHECK(press_for(5, save_keys, 1));
+    /* wmtest has the file to write: the portal dies now. */
+    KCHECK(wait_file(STEP_FILE "kill", 30000));
+    KCHECK(kill_portal());
+    KCHECK_EQ(finish(test, 60000), 0);
+    KCHECK(portals_gone(5000));
+    stop_desktop(desktop);
+    forget_steps();
+}
+
+/* ------------------------------------------- Notepad on the chooser -- */
+
+#define NP_DIR "/tmp/notepad-chooser"
+
+static bool put_file(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return false;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text);
+}
+
+/* `path` holds exactly `text` (waits up to `ms` for it). */
+static bool file_holds(const char *path, const char *text, uint64_t ms)
+{
+    for (uint64_t waited = 0;; waited += 100) {
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_READ, &f) == 0) {
+            char buffer[64];
+            long n = vfs_read(f, buffer, sizeof buffer - 1);
+            vfs_close(f);
+            if (n >= 0) {
+                buffer[n] = '\0';
+                if (strcmp(buffer, text) == 0)
+                    return true;
+                if (waited >= ms)
+                    kprintf("chooser test: %s holds \"%s\"\n", path, buffer);
+            }
+        }
+        if (waited >= ms) {
+            kprintf("chooser test: %s isn't \"%s\"\n", path, text);
+            return false;
+        }
+        thread_sleep_ms(100);
+    }
+}
+
+static void np_clean(void)
+{
+    vfs_unlink(NP_DIR "/a.txt");
+    vfs_unlink(NP_DIR "/b.txt");
+    vfs_rmdir(NP_DIR);
+}
+
+/* A portal came up and drew (the chooser's window has the keys). */
+static bool chooser_up(void)
+{
+    for (uint64_t waited = 0; waited < 15000; waited += 100) {
+        if (portals_alive() > 0) {
+            thread_sleep_ms(2500);
+            return true;
+        }
+        thread_sleep_ms(100);
+    }
+    return false;
+}
+
+static void chord(uint16_t first, uint16_t second, uint16_t code)
+{
+    input_report_key(first, true);
+    if (second != 0)
+        input_report_key(second, true);
+    thread_sleep_ms(20);
+    key(code);
+    if (second != 0)
+        input_report_key(second, false);
+    input_report_key(first, false);
+    thread_sleep_ms(60);
+}
+
+/* TK5d: Notepad's Save as and Open go through the system chooser. A new
+ * file (b.txt, not there yet) is saved with Ctrl+Shift+S, the chooser
+ * starting in its folder with its name: Enter, and b.txt holds what was
+ * typed only once the portal committed it. Then Ctrl+O, Down, Enter opens
+ * a.txt (the first file) through the chooser's read-only handle; a typed
+ * "z" and Ctrl+S saving "zalpha" to a.txt shows Notepad took both the
+ * text and the path from the chooser, and that the Save as left the
+ * document clean (no "save changes?" question stopped the Open). */
+KTEST(notepad_saves_and_opens_through_the_file_chooser)
+{
+    if (screen_width() == 0)
+        return;
+    np_clean();
+    KCHECK_EQ(vfs_mkdir(NP_DIR), 0);
+    KCHECK(put_file(NP_DIR "/a.txt", "alpha"));
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *np = start("notepad", NP_DIR "/b.txt");
+    KCHECK(np != NULL);
+    thread_sleep_ms(2500);              /* Notepad's window comes up      */
+    key(KEY_H);
+    key(KEY_I);
+    chord(KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_S);
+    KCHECK(chooser_up());
+    key(KEY_ENTER);
+    KCHECK(file_holds(NP_DIR "/b.txt", "hi", 10000));
+    KCHECK(portals_gone(5000));
+    chord(KEY_LEFT_CTRL, 0, KEY_O);
+    KCHECK(chooser_up());
+    key(KEY_DOWN);
+    key(KEY_ENTER);
+    KCHECK(portals_gone(5000));
+    thread_sleep_ms(500);
+    key(KEY_Z);
+    chord(KEY_LEFT_CTRL, 0, KEY_S);
+    KCHECK(file_holds(NP_DIR "/a.txt", "zalpha", 10000));
+    KCHECK(file_holds(NP_DIR "/b.txt", "hi", 0));
+    process_kill(np);
+    finish(np, 5000);
+    stop_desktop(desktop);
+    np_clean();
+}
+
+/* --------------------------------------------- Paint on the chooser -- */
+
+#define PAINT_DIR "/tmp/paint-chooser"
+
+static void paint_clean(void)
+{
+    vfs_unlink(PAINT_DIR "/a.bmp");
+    vfs_unlink(PAINT_DIR "/b.bmp");
+    vfs_rmdir(PAINT_DIR);
+}
+
+/* A 2 x 1 24-bit BMP whose resolution fields are 0 (Paint writes 3780). */
+static bool put_small_bmp(const char *path)
+{
+    uint8_t bmp[62];
+    memset(bmp, 0, sizeof bmp);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    bmp[2] = sizeof bmp;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2;                        /* width  */
+    bmp[22] = 1;                        /* height */
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[34] = 8;
+    bmp[56] = 0xFF;                     /* the first pixel red, the second blue */
+    bmp[57] = 0xFF;
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return false;
+    long n = vfs_write(f, bmp, sizeof bmp);
+    vfs_close(f);
+    return n == (long)sizeof bmp;
+}
+
+/* `path` is a BMP of `size` bytes with Paint's 3780 pixels per metre
+ * (waits up to `ms`). */
+static bool paint_wrote(const char *path, uint64_t size, uint64_t ms)
+{
+    for (uint64_t waited = 0;; waited += 100) {
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_READ, &f) == 0) {
+            uint8_t head[54];
+            long n = vfs_read(f, head, sizeof head);
+            vfs_close(f);
+            struct file_info info;
+            if (n == (long)sizeof head && head[0] == 'B' && head[1] == 'M' &&
+                head[38] == (3780 & 0xFF) && head[39] == (3780 >> 8) &&
+                vfs_stat(path, &info) == 0 && info.size == size)
+                return true;
+        }
+        if (waited >= ms) {
+            kprintf("chooser test: %s is not Paint's %lu-byte BMP\n", path,
+                    (unsigned long)size);
+            return false;
+        }
+        thread_sleep_ms(100);
+    }
+}
+
+/* TK5d: Paint's Save as and Open go through the chooser. A new picture
+ * (b.bmp, not there yet) saved with Ctrl+Shift+S and Enter; then Ctrl+O,
+ * Down, Enter opens a.bmp (2 x 1, written here without Paint's
+ * resolution), and Ctrl+S writing a 62-byte BMP with Paint's resolution
+ * shows Paint took both the picture and its path from the chooser. */
+KTEST(paint_saves_and_opens_through_the_file_chooser)
+{
+    if (screen_width() == 0)
+        return;
+    paint_clean();
+    KCHECK_EQ(vfs_mkdir(PAINT_DIR), 0);
+    KCHECK(put_small_bmp(PAINT_DIR "/a.bmp"));
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *paint = start("paint", PAINT_DIR "/b.bmp");
+    KCHECK(paint != NULL);
+    thread_sleep_ms(2500);
+    chord(KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_S);
+    KCHECK(chooser_up());
+    key(KEY_ENTER);
+    struct file_info info;
+    for (int i = 0; i < 100 && vfs_stat(PAINT_DIR "/b.bmp", &info) != 0; i++)
+        thread_sleep_ms(100);
+    KCHECK(paint_wrote(PAINT_DIR "/b.bmp", info.size, 0) && info.size > 62);
+    KCHECK(portals_gone(5000));
+    chord(KEY_LEFT_CTRL, 0, KEY_O);
+    KCHECK(chooser_up());
+    key(KEY_DOWN);
+    key(KEY_ENTER);
+    KCHECK(portals_gone(5000));
+    thread_sleep_ms(500);
+    chord(KEY_LEFT_CTRL, 0, KEY_S);
+    KCHECK(paint_wrote(PAINT_DIR "/a.bmp", 62, 10000));
+    process_kill(paint);
+    finish(paint, 5000);
+    stop_desktop(desktop);
+    paint_clean();
+}

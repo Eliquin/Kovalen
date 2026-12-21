@@ -115,6 +115,15 @@ struct agent {
      * ring[n % AGENT_RECORDS_KEPT] is the n-th. */
     struct agent_record ring[AGENT_RECORDS_KEPT];
     uint64_t made, written, lost, refusals, last_seq;
+    /* Its newest question to the person (TK5b; id 0: none yet), kept
+     * until it asks again. `answering`: an AGENT_ANSWER is giving the
+     * grant (it can't end meanwhile). After a question not granted, no
+     * new one before quiet_until (uptime); quiet_level counts those in a
+     * row (each doubles the wait; a grant starts it over). */
+    struct agent_question question;
+    bool     answering;
+    uint64_t quiet_until;
+    uint32_t quiet_level;
 };
 
 static struct spinlock agents_lock = SPINLOCK_INIT("agents");
@@ -129,26 +138,10 @@ static struct mutex    control_mutex = MUTEX_INIT(control_mutex, "agent control"
 static struct wait_queue expiry_queue = WAIT_QUEUE_INIT(expiry_queue, "agent grants ending");
 static bool            expiry_started;
 static struct spinlock expiry_lock = SPINLOCK_INIT("agent grants ending");
-
-static const char *record_kind_name(uint32_t kind)
-{
-    switch (kind) {
-    case AGENT_RECORD_CREATED:  return "created";
-    case AGENT_RECORD_STARTED:  return "started";
-    case AGENT_RECORD_PAUSED:   return "paused";
-    case AGENT_RECORD_RESUMED:  return "resumed";
-    case AGENT_RECORD_STOPPED:  return "stopped";
-    case AGENT_RECORD_REMOVED:  return "removed";
-    case AGENT_RECORD_GRANTED:  return "granted";
-    case AGENT_RECORD_REVOKED:  return "revoked";
-    case AGENT_RECORD_EXPIRED:  return "expired";
-    case AGENT_RECORD_CLOSED:   return "closed";
-    case AGENT_RECORD_FILE:     return "file";
-    case AGENT_RECORD_NET:      return "net";
-    case AGENT_RECORD_CALL:     return "call";
-    default:                    return "record";
-    }
-}
+/* Questions to the person (TK5b): their ids, and how long they wait. */
+static uint32_t        next_question = 1;
+uint64_t agents_ask_wait_ms = AGENT_ASK_WAIT_MS;
+uint64_t agents_ask_quiet_ms = AGENT_ASK_QUIET_MS;
 
 static const char *right_name(uint32_t right)
 {
@@ -796,6 +789,9 @@ static struct agent *reclaim_locked(struct agent *a, bool force)
 
 static void expiry_thread_start(void);
 static void expiry_kick(void);
+static void question_end_locked(struct agent *a, uint32_t state, int32_t result,
+                                uint32_t approval, uint32_t grant, uint32_t by,
+                                const char *detail, int64_t when, uint64_t up);
 
 int agent_create(const char *name, uint32_t owner, uint32_t by, uint32_t *id_out)
 {
@@ -942,25 +938,44 @@ long agent_records_copy(uint32_t id, struct agent_record *out, size_t max, uint6
     return n;
 }
 
-int64_t agent_grant_add(uint32_t id, const struct agent_grant *in, uint32_t by)
+/* A grant as given, made ready outside every lock: checked, and a
+ * folder resolved now (links followed) AS THE CALLER - the one who grants
+ * a folder must be able to reach it. NULL and *err on failure. */
+static struct kgrant *grant_prepare(const struct agent_grant *in, int *err)
 {
-    if (!agent_grant_valid(in))
-        return -EINVAL;
+    if (!agent_grant_valid(in)) {
+        *err = -EINVAL;
+        return NULL;
+    }
     struct kgrant *k = kzalloc(sizeof *k);
-    if (k == NULL)
-        return -ENOMEM;
+    if (k == NULL) {
+        *err = -ENOMEM;
+        return NULL;
+    }
     k->g = *in;
     if (k->g.kind == AGENT_GRANT_FOLDER) {
-        /* Where it is now, links followed - as the caller: the one who
-         * grants a folder must be able to reach it. */
         char real[FILE_PATH_MAX];
-        int err = vfs_place(in->path, real, &k->fs, &k->serial, k->relative, &k->ignore_case);
-        if (err < 0) {
+        int e = vfs_place(in->path, real, &k->fs, &k->serial, k->relative, &k->ignore_case);
+        if (e < 0) {
             kfree(k);
-            return err;
+            *err = e;
+            return NULL;
         }
         strlcpy(k->g.path, real, sizeof k->g.path);
     }
+    return k;
+}
+
+/*
+ * control_mutex held: give agent `id` the prepared grant `k` (a copy is
+ * kept; the caller frees k). `approval`: the record's (GRANTED when a
+ * person answered a question). The new grant's id, or -ESRCH, -ENOSPC,
+ * -EEXIST. `name` (AGENT_NAME_MAX) and `text` (AGENT_GRANT_TEXT_MAX)
+ * get the agent's name and the grant as text, for the security event.
+ */
+static int64_t grant_insert(uint32_t id, struct kgrant *k, uint32_t by, uint32_t approval,
+                            char *name, char *text)
+{
     uint64_t up;
     int64_t when = clock_now(&up);
     k->g.version = AGENT_GRANT_VERSION;
@@ -968,10 +983,8 @@ int64_t agent_grant_add(uint32_t id, const struct agent_grant *in, uint32_t by)
     k->g.created_ms = up;
     k->g.expires_ms = k->g.duration_s != 0 ? up + (uint64_t)k->g.duration_s * 1000 : 0;
     k->g.uses = k->g.last_used_ms = 0;
-    char text[AGENT_GRANT_TEXT_MAX];
-    agent_grant_format(&k->g, text, sizeof text);
-
-    mutex_lock(&control_mutex);
+    agent_grant_format(&k->g, text, AGENT_GRANT_TEXT_MAX);
+    name[0] = '\0';
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
     int64_t result = a == NULL ? -ESRCH : a->grant_count >= AGENT_GRANTS_MAX ? -ENOSPC : 0;
@@ -984,7 +997,6 @@ int64_t agent_grant_add(uint32_t id, const struct agent_grant *in, uint32_t by)
             strcmp(o->relative, k->relative) == 0 && o->g.duration_s == k->g.duration_s)
             result = -EEXIST;
     }
-    char name[AGENT_NAME_MAX] = "";
     if (result == 0) {
         k->g.id = a->next_grant++;
         a->grants[a->grant_count++] = *k;
@@ -992,12 +1004,27 @@ int64_t agent_grant_add(uint32_t id, const struct agent_grant *in, uint32_t by)
             a->net_grants++;
         if (k->g.expires_ms != 0)
             a->timed++;
-        strlcpy(name, a->name, sizeof name);
+        strlcpy(name, a->name, AGENT_NAME_MAX);
         record_locked(a, AGENT_RECORD_GRANTED, AGENT_RIGHT_CONTROL, 0, k->g.id, current_pid(), by,
-                      text, "granted", when, up);
+                      text, approval == AGENT_APPROVAL_GRANTED ? "granted: the person allowed it"
+                                                               : "granted",
+                      when, up);
+        a->ring[(a->made - 1) % AGENT_RECORDS_KEPT].approval = approval;
         result = k->g.id;
     }
     spin_unlock_irqrestore(&agents_lock, flags);
+    return result;
+}
+
+int64_t agent_grant_add(uint32_t id, const struct agent_grant *in, uint32_t by)
+{
+    int err;
+    struct kgrant *k = grant_prepare(in, &err);
+    if (k == NULL)
+        return err;
+    char name[AGENT_NAME_MAX], text[AGENT_GRANT_TEXT_MAX];
+    mutex_lock(&control_mutex);
+    int64_t result = grant_insert(id, k, by, AGENT_APPROVAL_NONE, name, text);
     mutex_unlock(&control_mutex);
     bool timed = k->g.expires_ms != 0;
     kfree(k);
@@ -1215,8 +1242,14 @@ long agent_stop(uint32_t id, uint32_t by)
     mutex_lock(&control_mutex);
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(id);
-    if (a != NULL)
+    if (a != NULL) {
         a->state = AGENT_STATE_STOPPED;     /* no new program (spawn's check) */
+        /* A question it asked has nobody to hear the answer now. */
+        if (a->question.state == AGENT_QUESTION_WAITING && !a->answering)
+            question_end_locked(a, AGENT_QUESTION_WITHDRAWN, -ECANCELED,
+                                AGENT_APPROVAL_REQUIRED, 0, by,
+                                "withdrawn: its programs were stopped", when, up);
+    }
     char name[AGENT_NAME_MAX] = "";
     if (a != NULL)
         strlcpy(name, a->name, sizeof name);
@@ -1418,7 +1451,7 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
                              "%s v%u seq=%lu agent=%s id=%u uid=%u pid=%ld kind=%s right=%s "
                              "result=%d approval=%s grant=%u detail=\"%s\" target=\"%s\"\n",
                              when, r->version, (unsigned long)r->seq, name, r->agent, r->uid,
-                             (long)r->pid, record_kind_name(r->kind), right_name(r->right),
+                             (long)r->pid, agent_record_kind_name(r->kind), right_name(r->right),
                              r->result, approval, r->grant, r->detail, r->target);
 }
 
@@ -1471,6 +1504,271 @@ void agents_records_written(uint32_t id, uint64_t last)
     }
     spin_unlock_irqrestore(&agents_lock, flags);
     kfree(gone);
+}
+
+/* ---------------------------------------------- questions to the person -- */
+
+/*
+ * TK5b (docs/AGENTS.md section 2.4). An agent asks for one grant with a
+ * reason; the question waits (one per agent) until a person answers it
+ * (AGENT_ANSWER: the desktop's dialog, or `agents answer`), until
+ * agents_ask_wait_ms pass (looked at lazily, whenever questions are read,
+ * asked or answered: nothing runs for it in between), or until the agent
+ * is stopped. Asking grants nothing: only a person's ALLOW does, as
+ * AGENT_GRANT would, with the one answering resolving the folder.
+ */
+
+/* Lock held: question of `a` ends; an ANSWERED record says how. */
+static void question_end_locked(struct agent *a, uint32_t state, int32_t result,
+                                uint32_t approval, uint32_t grant, uint32_t by,
+                                const char *detail, int64_t when, uint64_t up)
+{
+    struct agent_question *q = &a->question;
+    q->state = state;
+    q->answered_ms = up;
+    q->answered_by = by;
+    q->grant_id = grant;
+    clean_copy(q->detail, sizeof q->detail, detail);
+    char text[AGENT_GRANT_TEXT_MAX];
+    agent_grant_format(&q->grant, text, sizeof text);
+    record_locked(a, AGENT_RECORD_ANSWERED, AGENT_RIGHT_CONTROL, result, grant, q->pid, by, text,
+                  detail, when, up);
+    a->ring[(a->made - 1) % AGENT_RECORDS_KEPT].approval = approval;
+}
+
+static void question_refused_locked(struct agent *a, uint64_t up);
+
+/* Lock held: a waiting question whose time is up ends unanswered (and,
+ * like a denial, keeps the agent quiet a while). */
+static void question_expire_locked(struct agent *a, int64_t when, uint64_t up)
+{
+    if (a->question.state == AGENT_QUESTION_WAITING && !a->answering &&
+        up >= a->question.ends_ms) {
+        question_end_locked(a, AGENT_QUESTION_EXPIRED, -ETIMEDOUT, AGENT_APPROVAL_REQUIRED, 0, 0,
+                            "nobody answered in time", when, up);
+        question_refused_locked(a, up);
+    }
+}
+
+int64_t agent_ask(const struct cred *me, const struct agent_ask *in)
+{
+    if (me->agent == 0)
+        return -EPERM;                  /* only an agent asks for itself */
+    if (in->version != AGENT_ASK_VERSION || in->reserved != 0 ||
+        !agent_grant_valid(&in->grant) || !agent_reason_ok(in->reason))
+        return -EINVAL;
+    uint64_t up;
+    int64_t when = clock_now(&up);
+    int64_t pid = current_pid();
+    char text[AGENT_GRANT_TEXT_MAX];
+    struct agent_grant g = in->grant;
+    /* Only what a program may ask for: the kernel's fields start empty. */
+    g.version = AGENT_GRANT_VERSION;
+    g.id = g.granted_by = 0;
+    g.created_ms = g.expires_ms = g.uses = g.last_used_ms = 0;
+    agent_grant_format(&g, text, sizeof text);
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    struct agent *a = lookup_locked(me->agent);
+    int64_t result = 0;
+    if (a == NULL) {
+        result = -ESRCH;
+    } else {
+        question_expire_locked(a, when, up);
+        if (a->question.state == AGENT_QUESTION_WAITING)
+            result = -EBUSY;
+        else if (up < a->quiet_until)
+            result = -EAGAIN;
+    }
+    if (result == 0) {
+        struct agent_question *q = &a->question;
+        memset(q, 0, sizeof *q);
+        q->version = AGENT_QUESTION_VERSION;
+        q->size = sizeof *q;
+        q->id = next_question++;
+        if (next_question == 0)
+            next_question = 1;
+        q->agent = a->id;
+        q->owner_uid = a->owner;
+        q->state = AGENT_QUESTION_WAITING;
+        strlcpy(q->agent_name, a->name, sizeof q->agent_name);
+        q->asked_ms = up;
+        q->ends_ms = up + agents_ask_wait_ms;
+        q->pid = pid;
+        q->grant = g;
+        strlcpy(q->reason, in->reason, sizeof q->reason);
+        record_locked(a, AGENT_RECORD_ASKED, AGENT_RIGHT_CONTROL, 0, 0, pid, a->owner, text,
+                      "asked the person", when, up);
+        a->ring[(a->made - 1) % AGENT_RECORDS_KEPT].approval = AGENT_APPROVAL_REQUIRED;
+        result = q->id;
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    if (result > 0)
+        security_service_kick();
+    return result;
+}
+
+long agent_questions_copy(const struct cred *me, struct agent_question *out, size_t max)
+{
+    uint64_t up;
+    int64_t when = clock_now(&up);
+    long n = 0;
+    bool ended = false;
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    for (int i = 0; i < AGENTS_MAX; i++) {
+        struct agent *a = slots[i];
+        if (a == NULL || a->removed || a->question.id == 0)
+            continue;
+        bool visible = me->agent != 0 ? me->agent == a->id
+                                      : cred_is_root(me) || me->uid == a->owner;
+        if (!visible)
+            continue;
+        uint64_t made = a->made;
+        question_expire_locked(a, when, up);
+        ended |= a->made != made;
+        if ((size_t)n < max)
+            out[n] = a->question;
+        n++;
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    if (ended)
+        security_service_kick();
+    return n;
+}
+
+/* Lock held: the live agent whose newest question is `question`. */
+static struct agent *question_owner_locked(uint32_t question)
+{
+    for (int i = 0; i < AGENTS_MAX && question != 0; i++) {
+        struct agent *a = slots[i];
+        if (a != NULL && !a->removed && a->question.id == question)
+            return a;
+    }
+    return NULL;
+}
+
+/* The quiet time after the n-th question in a row that wasn't granted:
+ * agents_ask_quiet_ms, doubled each time up to 64 times (30 s .. 32 min
+ * by default), so an agent the person keeps refusing or ignoring can't
+ * keep putting windows in front of them. A grant starts it over. */
+static uint64_t quiet_for(uint32_t level)
+{
+    return agents_ask_quiet_ms << (level < 6 ? level : 6);
+}
+
+/* Lock held: the question ended without a grant; the next waits longer. */
+static void question_refused_locked(struct agent *a, uint64_t up)
+{
+    a->quiet_until = up + quiet_for(a->quiet_level);
+    if (a->quiet_level < 6)
+        a->quiet_level++;
+}
+
+/* Lock held: `a`'s question `question`, still waiting (expired lazily)?
+ * 0, or -ENOENT, -EALREADY. */
+static int question_waiting_locked(struct agent *a, uint32_t question, int64_t when, uint64_t up)
+{
+    if (a == NULL || a->removed || a->question.id != question)
+        return -ENOENT;
+    question_expire_locked(a, when, up);
+    return a->question.state == AGENT_QUESTION_WAITING && !a->answering ? 0 : -EALREADY;
+}
+
+int64_t agent_answer(const struct cred *me, uint32_t question, uint32_t answer,
+                     uint32_t duration_s)
+{
+    if (me->agent != 0)
+        return -EPERM;                  /* an agent never answers, itself least */
+    if (answer != AGENT_ANSWER_ALLOW && answer != AGENT_ANSWER_DENY &&
+        answer != AGENT_ANSWER_DENY_SETTING)
+        return -EINVAL;
+    if (answer == AGENT_ANSWER_ALLOW && duration_s > AGENT_DURATION_MAX)
+        return -EINVAL;
+    uint64_t up;
+    int64_t when = clock_now(&up);
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    struct agent *a = question_owner_locked(question);
+    int64_t result = a == NULL ? -ENOENT
+                   : !cred_is_root(me) && me->uid != a->owner ? -EPERM
+                   : question_waiting_locked(a, question, when, up);
+    uint32_t id = a != NULL ? a->id : 0;
+    struct agent_grant g;
+    if (result == 0 && answer != AGENT_ANSWER_ALLOW) {
+        bool setting = answer == AGENT_ANSWER_DENY_SETTING;
+        question_end_locked(a, AGENT_QUESTION_DENIED, -EACCES, AGENT_APPROVAL_DENIED, 0, me->uid,
+                            setting ? "denied: the person's setting says agents may not ask"
+                                    : "denied by the person",
+                            when, up);
+        question_refused_locked(a, up);
+    } else if (result == 0) {
+        g = a->question.grant;
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    if (result < 0 || answer != AGENT_ANSWER_ALLOW) {
+        security_service_kick();
+        return result;
+    }
+
+    /* Allowed: the grant, as AGENT_GRANT would make it, for the time the
+     * person chose. Made ready outside every lock (a slow disk must not
+     * hold up a stop), with the answering person's rights. The person saw
+     * the path the agent wrote: it must BE the folder granted - a link,
+     * a "..", any spelling that resolves elsewhere is refused (else an
+     * agent with a write grant could make "~/Work/notes" lead to "~"). */
+    g.duration_s = duration_s;
+    int err = 0;
+    struct kgrant *k = grant_prepare(&g, &err);
+    const char *why = NULL;
+    if (k == NULL) {
+        result = err;
+        why = "denied: the folder couldn't be given (it is gone, or out of reach)";
+    } else if (g.kind == AGENT_GRANT_FOLDER && strcmp(k->g.path, g.path) != 0) {
+        result = -EXDEV;
+        why = "denied: the folder named leads elsewhere (a link or ..)";
+    }
+    char name[AGENT_NAME_MAX] = "", text[AGENT_GRANT_TEXT_MAX] = "";
+    bool timed = false;
+    mutex_lock(&control_mutex);
+    flags = spin_lock_irqsave(&agents_lock);
+    a = lookup_locked(id);
+    int still = question_waiting_locked(a, question, when, up);
+    if (still == 0 && why == NULL)
+        a->answering = true;            /* it can't end while the grant is made */
+    spin_unlock_irqrestore(&agents_lock, flags);
+    if (still < 0) {
+        result = still;                 /* it ended meanwhile: nothing given */
+    } else if (why == NULL) {
+        result = grant_insert(id, k, me->uid, AGENT_APPROVAL_GRANTED, name, text);
+        timed = result > 0 && k->g.expires_ms != 0;
+        if (result < 0)
+            why = "denied: the grant couldn't be made (no room, or it has it already)";
+    }
+    flags = spin_lock_irqsave(&agents_lock);
+    a = lookup_locked(id);
+    if (still == 0 && a != NULL && a->question.id == question) {
+        a->answering = false;
+        if (result > 0) {
+            question_end_locked(a, AGENT_QUESTION_GRANTED, 0, AGENT_APPROVAL_GRANTED,
+                                (uint32_t)result, me->uid, "allowed by the person", when, up);
+            a->quiet_level = 0;
+        } else {
+            /* It can't be given: the question ends, so the agent hears
+             * why at once instead of waiting it out. */
+            question_end_locked(a, AGENT_QUESTION_DENIED, (int32_t)result, AGENT_APPROVAL_DENIED,
+                                0, me->uid, why, when, up);
+            question_refused_locked(a, up);
+        }
+    }
+    spin_unlock_irqrestore(&agents_lock, flags);
+    mutex_unlock(&control_mutex);
+    kfree(k);
+    security_service_kick();
+    if (result > 0) {
+        security_event(SECURITY_EVENT_AGENT, me->uid, current_pid(), name,
+                       "grant #%ld (asked for, allowed): %s", (long)result, text);
+        if (timed)
+            expiry_kick();
+    }
+    return result;
 }
 
 /* ----------------------------------------------------- the system call -- */
@@ -1582,7 +1880,8 @@ int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     struct cred me = caller_cred();
     uint32_t id = (uint32_t)a;
     int err;
-    if (op != AGENT_CREATE && op != AGENT_LIST && op != AGENT_SELF && a > UINT32_MAX)
+    if (op != AGENT_CREATE && op != AGENT_LIST && op != AGENT_SELF && op != AGENT_ASK &&
+        op != AGENT_QUESTIONS && a > UINT32_MAX)
         return -ESRCH;
     switch (op) {
     case AGENT_CREATE: {
@@ -1667,6 +1966,32 @@ int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
         kfree(records);
         return err < 0 ? err : n;
     }
+    case AGENT_ASK: {
+        struct agent_ask *ask = kmalloc(sizeof *ask);
+        if (ask == NULL)
+            return -ENOMEM;
+        int64_t result = copy_from_user(ask, (const void *)a, sizeof *ask) < 0 ? -EFAULT
+                                                                              : agent_ask(&me, ask);
+        kfree(ask);
+        return result;
+    }
+    case AGENT_QUESTIONS: {
+        size_t max = b > AGENTS_MAX ? AGENTS_MAX : (size_t)b;
+        if (max > 0 && !user_range_ok(a, max * sizeof(struct agent_question)))
+            return -EFAULT;
+        struct agent_question *qs = kmalloc(sizeof *qs * AGENTS_MAX);
+        if (qs == NULL)
+            return -ENOMEM;
+        long total = agent_questions_copy(&me, qs, max);
+        size_t n = (size_t)total < max ? (size_t)total : max;
+        err = n > 0 && copy_to_user((void *)a, qs, n * sizeof *qs) < 0 ? -EFAULT : 0;
+        kfree(qs);
+        return err < 0 ? err : total;
+    }
+    case AGENT_ANSWER:
+        if (b > UINT32_MAX || c > UINT32_MAX)
+            return -EINVAL;
+        return agent_answer(&me, id, (uint32_t)b, (uint32_t)c);
     case AGENT_SELF: {
         if (me.agent == 0)
             return -ENOENT;

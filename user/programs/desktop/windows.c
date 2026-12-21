@@ -596,8 +596,19 @@ static void set_focus(struct window *w)
     }
 }
 
+bool window_contains(const struct window *w, int32_t x, int32_t y)
+{
+    return !w->minimized && gfx_rect_contains(hit_rect(w), x, y);
+}
+
 void window_activate(struct window *w)
 {
+    /* While the root dialog is up, it is the one window that may be
+     * active (K484): any other activation - a new window, the taskbar,
+     * Alt+Tab, a program's own request - goes to it instead. */
+    struct window *root = portal_root_window();
+    if (root != NULL)
+        w = root;
     /* Already the visible, topmost, focused window (the usual case for a
      * click inside the window one is working in): nothing changes, so
      * nothing - the taskbar especially - needs repainting. */
@@ -814,6 +825,31 @@ void window_set_fullscreen(struct window *w, bool on)
     window_activate(w);
 }
 
+void window_set_content_size(struct window *w, int32_t width, int32_t height)
+{
+    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
+        return;
+    /* The same bounds as a new window (window_new). */
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
+    if (width > max_w) width = max_w;
+    if (height > max_h) height = max_h;
+    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
+    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    struct gfx_rect f = frame_around(w, w->frame.x, w->frame.y, width, height);
+    /* Keep it on the screen: move it left or up if it now runs off. */
+    if (f.x + f.w > desktop.width)
+        f.x = desktop.width - f.w;
+    if (f.y + f.h > desktop.work.y + desktop.work.h)
+        f.y = desktop.work.y + desktop.work.h - f.h;
+    if (f.x < 0)
+        f.x = 0;
+    if (f.y < desktop.work.y)
+        f.y = desktop.work.y;
+    window_set_frame(w, f);
+    w->restore = f;
+}
+
 bool windows_bar_hidden(void)
 {
     for (int i = stack_count - 1; i >= 0; i--)
@@ -994,6 +1030,32 @@ static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum
     }
 }
 
+/* The system mark (portal.c): an accent line along the top of the frame
+ * and a "System" badge where the title starts (at x, if it fits before
+ * `limit`). Only the desktop draws a window's header, so a program can't
+ * put this on its own window. The look is the owner's choice (option A,
+ * 21 December 2026; docs/TOOLKIT.md section 9). Returns where the title
+ * goes now. */
+static int32_t draw_system_mark(struct gfx_surface *s, struct gfx_rect f, int32_t radius,
+                                int32_t title_h, bool active, struct gfx_rect saved,
+                                int32_t x, int32_t limit)
+{
+    struct gfx_rect top = gfx_rect_intersect(saved, gfx_rect_make(f.x, f.y, f.w, 3));
+    gfx_set_clip(s, top);
+    gfx_fill_round_rect(s, f, radius, ACCENT);
+    gfx_set_clip(s, saved);
+    static const char badge_text[] = "System";
+    int32_t bw = gfx_text_width(desktop.font_bold, badge_text) + 16;
+    int32_t bh = title_h - 12 > 14 ? title_h - 12 : 14;
+    struct gfx_rect badge = gfx_rect_make(x, f.y + (title_h - bh) / 2, bw, bh);
+    if (badge.x + badge.w >= limit)
+        return x;
+    gfx_fill_round_rect(s, badge, bh / 2, active ? ACCENT : gfx_rgb(0x3A, 0x4A, 0x5C));
+    gfx_draw_text_in(s, desktop.font_bold, badge, badge_text, GFX_ALIGN_CENTER,
+                     gfx_rgb(0xFF, 0xFF, 0xFF));
+    return badge.x + badge.w + 8;
+}
+
 static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool active)
 {
     struct gfx_rect f = w->frame;
@@ -1043,6 +1105,8 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
         if (b.x - 8 < hi)
             hi = b.x - 8;
     }
+    if (w->system)
+        lo = draw_system_mark(s, f, radius, title_h, active, saved, lo, hi);
     char title[WM_TITLE_MAX + 20];
     bool hung = w->close_asked_at != 0 && desktop.now - w->close_asked_at >= CLOSE_GRACE_MS;
     snprintf(title, sizeof title, "%s%s", w->title, hung ? " (Not Responding)" : "");
@@ -1146,6 +1210,8 @@ void window_draw(struct gfx_surface *s, const struct window *w)
         if (!gfx_rect_empty(b) && b.x < buttons_left)
             buttons_left = b.x;
     }
+    if (w->system)
+        x = draw_system_mark(s, f, radius, title_h, active, saved, x, buttons_left - 8);
     char title[WM_TITLE_MAX + 20];
     bool hung = w->close_asked_at != 0 && desktop.now - w->close_asked_at >= CLOSE_GRACE_MS;
     snprintf(title, sizeof title, "%s%s", w->title, hung ? " (Not Responding)" : "");

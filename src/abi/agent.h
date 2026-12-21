@@ -65,6 +65,41 @@
  *                 not an agent. How a program learns whether, and as
  *                 which agent, it runs.
  *
+ * ASKING THE PERSON (TK5b, docs/AGENTS.md section 2.4). An agent that
+ * needs a right it lacks asks for it; the person answers in a system
+ * dialog (the desktop starts /bin/portalk for it), or with `agents
+ * answer`. Nothing is granted unless a person says so.
+ *
+ *   AGENT_ASK     (const struct agent_ask *ask) -> question id      the agent
+ *                 Ask the person for one grant, with a reason in the
+ *                 agent's own words (shown as such). One question waits
+ *                 at a time per agent; it is answered, or ends unanswered
+ *                 after AGENT_ASK_WAIT_MS, or when the agent is stopped.
+ *                 -EPERM not an agent, -EINVAL a bad grant or reason,
+ *                 -EBUSY one is waiting, -EAGAIN too soon after one that
+ *                 wasn't granted (denied or unanswered): AGENT_ASK_QUIET_MS,
+ *                 doubled for each such question in a row up to 64 times,
+ *                 so an agent can't keep putting windows in front of its
+ *                 person; a grant starts it over.
+ *   AGENT_QUESTIONS (struct agent_question *out, size_t max) -> how many
+ *                 The questions the caller may see: root all, a person
+ *                 their agents', an agent its own. Each agent's newest
+ *                 (waiting or answered) is kept until it asks again.
+ *   AGENT_ANSWER  (question id, uint32_t answer, uint32_t duration_s)
+ *                 -> the new grant's id, or 0 (denied)          root, owner
+ *                 AGENT_ANSWER_ALLOW gives the grant asked for, for
+ *                 duration_s (0: until taken back; 1..AGENT_DURATION_MAX),
+ *                 as AGENT_GRANT would - the folder resolved as the one
+ *                 answering, who must reach it, and only if the path the
+ *                 agent wrote (the one the person saw) is the folder's
+ *                 real path: one that leads elsewhere (a link, "..") is
+ *                 refused, -EXDEV. A grant that can't be made ends the
+ *                 question as denied, saying why. AGENT_ANSWER_DENY
+ *                 refuses; AGENT_ANSWER_DENY_SETTING refuses saying the
+ *                 person's setting ([agents] requests = never) decided.
+ *                 -ENOENT no such question, -EALREADY answered or ended,
+ *                 -EPERM an agent (itself included) or another person.
+ *
  * Errors besides those: -EPERM (not root, not the owner, or an agent
  * asking), -ESRCH (no such agent), -EFAULT.
  *
@@ -99,8 +134,23 @@
 #define AGENT_GRANTS    73u
 #define AGENT_RECORDS   74u
 #define AGENT_SELF      75u
+#define AGENT_ASK       76u
+#define AGENT_QUESTIONS 77u
+#define AGENT_ANSWER    78u
 #define AGENT_FIRST     AGENT_CREATE
-#define AGENT_LAST      79u             /* 76-79: kept for the next ones */
+#define AGENT_LAST      79u             /* 79: kept for the next one */
+
+#define AGENT_REASON_MAX     200        /* with the '\0'                          */
+#define AGENT_ASK_WAIT_MS    120000u    /* a question ends unanswered after this  */
+#define AGENT_ASK_QUIET_MS   30000u     /* after one not granted, no new question
+                                           for this, doubled each time in a row */
+#define AGENT_ASK_VERSION    1u
+#define AGENT_QUESTION_VERSION 1u
+
+/* AGENT_ANSWER's `answer` */
+#define AGENT_ANSWER_ALLOW         1u
+#define AGENT_ANSWER_DENY          2u
+#define AGENT_ANSWER_DENY_SETTING  3u   /* [agents] requests = never      */
 
 #define AGENT_NAME_MAX      32          /* with the '\0' (= NET_FW_APP_NAME_MAX) */
 #define AGENTS_MAX          32          /* agents at once                         */
@@ -209,13 +259,19 @@ struct agent_spawn {
 #define AGENT_RECORD_FILE      11u  /* a file operation refused (target: path)  */
 #define AGENT_RECORD_NET       12u  /* the network refused (target: where)      */
 #define AGENT_RECORD_CALL      13u  /* a system call refused (target: which)    */
+#define AGENT_RECORD_ASKED     14u  /* it asked the person (target: the grant;
+                                       approval REQUIRED)                      */
+#define AGENT_RECORD_ANSWERED  15u  /* the question ended (result 0 granted,
+                                       -EACCES denied, -ETIMEDOUT nobody
+                                       answered, -ECANCELED withdrawn;
+                                       approval GRANTED, DENIED or REQUIRED) */
 
-/* `approval`: whether a person approved it. Approval dialogs come with the
- * toolkit (docs/AGENTS.md): today every record says NONE. */
+/* `approval`: whether a person was asked, and what they said (TK5b:
+ * AGENT_ASK; a grant given through an answer says GRANTED). */
 #define AGENT_APPROVAL_NONE        0u   /* no approval was asked for           */
-#define AGENT_APPROVAL_REQUIRED    1u   /* (later) asked for, not answered     */
-#define AGENT_APPROVAL_GRANTED     2u   /* (later)                             */
-#define AGENT_APPROVAL_DENIED      3u   /* (later)                             */
+#define AGENT_APPROVAL_REQUIRED    1u   /* asked for, not answered (yet)       */
+#define AGENT_APPROVAL_GRANTED     2u   /* the person allowed it               */
+#define AGENT_APPROVAL_DENIED      3u   /* the person (or their setting) said no */
 
 struct agent_record {
     uint64_t seq;               /* 1, 2, 3... over all agents, since boot       */
@@ -236,7 +292,110 @@ struct agent_record {
 };
 _Static_assert(sizeof(struct agent_record) == 256, "struct agent_record is ABI");
 
+/* ---- questions to the person (TK5b) --------------------------------------- */
+
+struct agent_ask {
+    uint32_t version;           /* AGENT_ASK_VERSION                            */
+    uint32_t reserved;          /* 0                                            */
+    struct agent_grant grant;   /* what it asks for (as for AGENT_GRANT; its
+                                   duration_s is what it suggests)            */
+    char     reason[AGENT_REASON_MAX];  /* why, in its own words; '\0'-ended,
+                                   printable (no control characters)          */
+};
+_Static_assert(sizeof(struct agent_ask) == 544, "struct agent_ask is ABI");
+
+/* `state` */
+#define AGENT_QUESTION_WAITING   1u
+#define AGENT_QUESTION_GRANTED   2u
+#define AGENT_QUESTION_DENIED    3u
+#define AGENT_QUESTION_EXPIRED   4u     /* nobody answered in time      */
+#define AGENT_QUESTION_WITHDRAWN 5u     /* the agent was stopped         */
+
+struct agent_question {
+    uint32_t version;           /* AGENT_QUESTION_VERSION                       */
+    uint32_t size;              /* sizeof(struct agent_question) the kernel knows */
+    uint32_t id;                /* the question's (never 0, never reused)       */
+    uint32_t agent;             /* the agent's id                               */
+    uint32_t owner_uid;         /* the person it acts for (who is asked)        */
+    uint32_t state;             /* AGENT_QUESTION_*                             */
+    char     agent_name[AGENT_NAME_MAX];
+    uint64_t asked_ms;          /* uptime                                       */
+    uint64_t ends_ms;           /* WAITING: when it ends unanswered             */
+    uint64_t answered_ms;       /* 0: not answered                              */
+    uint32_t answered_by;       /* uid                                          */
+    uint32_t grant_id;          /* GRANTED: the grant it became                 */
+    int64_t  pid;               /* the program that asked                       */
+    struct agent_grant grant;   /* what was asked for                           */
+    char     reason[AGENT_REASON_MAX];
+    char     detail[64];        /* how it ended, in words                       */
+};
+_Static_assert(sizeof(struct agent_question) == 696, "struct agent_question is ABI");
+
+static inline const char *agent_question_state_name(uint32_t state)
+{
+    switch (state) {
+    case AGENT_QUESTION_WAITING:   return "waiting";
+    case AGENT_QUESTION_GRANTED:   return "granted";
+    case AGENT_QUESTION_DENIED:    return "denied";
+    case AGENT_QUESTION_EXPIRED:   return "expired";
+    case AGENT_QUESTION_WITHDRAWN: return "withdrawn";
+    default:                       return "?";
+    }
+}
+
+/* A reason the kernel takes: '\0'-ended within AGENT_REASON_MAX, no
+ * control characters (it is shown to a person, and written to a log),
+ * not empty. */
+static inline bool agent_reason_ok(const char *reason)
+{
+    size_t n = 0;
+    while (n < AGENT_REASON_MAX && reason[n] != '\0') {
+        const unsigned char *u = (const unsigned char *)reason + n;
+        if (u[0] < 0x20 || u[0] == 0x7f)
+            return false;
+        /* Nor the marks that turn text around (U+200E/F, U+202A-E,
+         * U+2066-9): the person must read the reason as it is written,
+         * should a renderer ever honour them. */
+        if (u[0] == 0xE2 && n + 2 < AGENT_REASON_MAX &&
+            ((u[1] == 0x80 && (u[2] == 0x8E || u[2] == 0x8F || (u[2] >= 0xAA && u[2] <= 0xAE))) ||
+             (u[1] == 0x81 && u[2] >= 0xA6 && u[2] <= 0xA9)))
+            return false;
+        n++;
+    }
+    return n > 0 && n < AGENT_REASON_MAX;
+}
+
 /* ---- names and grants as text (the `agents` program, the fuzzer) --------- */
+
+/* A state and a record's kind in one word, as `agents` and Settings show
+ * them (and `agents report` writes them). */
+static inline const char *agent_state_name(uint32_t state)
+{
+    return state == AGENT_STATE_ACTIVE ? "active" : state == AGENT_STATE_PAUSED ? "paused"
+         : state == AGENT_STATE_STOPPED ? "stopped" : "?";
+}
+
+static inline const char *agent_record_kind_name(uint32_t kind)
+{
+    switch (kind) {
+    case AGENT_RECORD_CREATED: return "created";
+    case AGENT_RECORD_STARTED: return "started";
+    case AGENT_RECORD_PAUSED:  return "paused";
+    case AGENT_RECORD_RESUMED: return "resumed";
+    case AGENT_RECORD_STOPPED: return "stopped";
+    case AGENT_RECORD_REMOVED: return "removed";
+    case AGENT_RECORD_GRANTED: return "granted";
+    case AGENT_RECORD_REVOKED: return "revoked";
+    case AGENT_RECORD_EXPIRED: return "expired";
+    case AGENT_RECORD_CLOSED:  return "closed";
+    case AGENT_RECORD_FILE:    return "file";
+    case AGENT_RECORD_NET:     return "net";
+    case AGENT_RECORD_CALL:    return "call";
+    case AGENT_RECORD_ASKED:   return "asked";
+    case AGENT_RECORD_ANSWERED: return "answered";
+    default:                   return "record";
+    }
+}
 
 /* a-z 0-9 first, then a-z 0-9 - _; 1..AGENT_NAME_MAX - 1 bytes. */
 static inline bool agent_name_ok(const char *name)

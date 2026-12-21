@@ -96,6 +96,27 @@ enum wm_event_type {
     WM_EVENT_DRAG_LEAVE,    /* ... they went away (or the drag was cancelled) */
     WM_EVENT_DROP,          /* ... they were dropped here: copy or move them */
     WM_EVENT_DRAG_DONE,     /* a drag we started is over (drag.result)      */
+    WM_EVENT_SETTINGS,      /* the person's system-wide choices changed:
+                               wm_system_choices (window NULL)          */
+    WM_EVENT_CHOSEN,        /* the answer to wm_choose: choose (window NULL) */
+    WM_EVENT_SAVED,         /* the answer to wm_save_finish: choose.request,
+                               choose.status (window NULL)               */
+};
+
+/* WM_EVENT_CHOSEN / WM_EVENT_SAVED (TK5a; protocol.h WM_CHOOSE). With
+ * status 0, CHOSEN gives `path` and `handle`, which is now the program's
+ * to close: Open - the file (read); Folder - the folder; Save - the
+ * empty temporary file to write the whole file into, then
+ * wm_save_finish. `path` belongs to the library and stays valid until
+ * two more CHOSEN events have been taken. Answers are never dropped from
+ * a full queue. */
+struct wm_choose_info {
+    uint32_t    request;            /* the program's number, as asked       */
+    int32_t     status;             /* 0, -ECANCELED, or another error      */
+    uint32_t    mode;               /* WM_CHOOSE_OPEN, _SAVE, _FOLDER or
+                                       _ROOT (a status only)               */
+    int         handle;             /* CHOSEN with status 0; else -1        */
+    const char *path;               /* CHOSEN with status 0; else ""        */
 };
 
 /* WM_EVENT_DRAG_*: what is dragged and where. `paths` (count of them,
@@ -139,6 +160,7 @@ struct wm_event {
     uint32_t           change;          /* WINDOW_LIST: WM_CHANGE_*          */
     struct wm_window_entry entry;       /* WINDOW_LIST: the window, now      */
     struct wm_drag_info drag;           /* DRAG_*, DROP                      */
+    struct wm_choose_info choose;       /* CHOSEN, SAVED                     */
 };
 
 /*
@@ -191,6 +213,12 @@ int wm_window_set_fullscreen(struct wm_window *window, bool on);
 
 /* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
 int wm_window_set_title(struct wm_window *window, const char *title);
+
+/* Ask for the contents at a new size (pixels): a WM_EVENT_RESIZE answers
+ * if it changed. The desktop keeps the window on the screen, and leaves a
+ * maximized or full-screen one as it is. 0 when standalone (the window is
+ * the screen). -EINVAL for a size below WM_WINDOW_MIN_SIDE. */
+int wm_window_set_size(struct wm_window *window, int32_t width, int32_t height);
 
 /* Wait up to timeout_ms (0: just look; TIMEOUT_FOREVER) for an event.
  * 1 (an event in *out), 0 (timeout), or a negative error. */
@@ -315,5 +343,59 @@ bool wm_standalone(void);
 /* The screen's size, and the height above the taskbar (the whole screen
  * when standalone). Valid once a window is open. */
 void wm_screen_size(int32_t *width, int32_t *height, int32_t *work_height);
+
+/* The person's system-wide choices (system_prefs.h) as the desktop sent
+ * them last; WM_EVENT_SETTINGS says they changed. False when standalone
+ * (no desktop to ask): read them with system_choices_load() then. */
+bool wm_system_choices(struct system_choices *out);
+
+/* Connect to the desktop now (or take the screen when there is none), as
+ * the first wm_window_open would: to know wm_system_choices before
+ * working out a window's size. 0, or the error the open would give. */
+int wm_connect(void);
+
+/*
+ * THE SYSTEM FILE CHOOSER (TK5a; protocol.h WM_CHOOSE). Ask the person
+ * for a file to open (WM_CHOOSE_OPEN), one to save (WM_CHOOSE_SAVE) or a
+ * folder (WM_CHOOSE_FOLDER), in the system's chooser over `window` (or
+ * NULL). `request` is the program's own non-zero number for it; the
+ * answer comes later as WM_EVENT_CHOSEN with the same number. `start`: a
+ * folder, or Save's old path (NULL: where this program last chose);
+ * `name`: Save's suggested name (NULL: none); `types`: name endings to
+ * offer, "txt md" (NULL: any). 0 (asked), -EINVAL (a bad argument),
+ * -ENAMETOOLONG, -EBUSY (WM_CHOOSE_OPEN_MAX requests open, or this number
+ * is open already), -ENOSYS (no desktop: the program has the whole
+ * screen), or the desktop's error.
+ */
+int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const char *start,
+              const char *name, const char *types);
+/*
+ * ROOT WORK (TK5c; protocol.h "ROOT WORK"). Ask the system's root dialog
+ * to do one of the system's root jobs (WM_ROOT_INSTALL_APP with the
+ * .kapp's absolute path; WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or
+ * _DELETE_ACCOUNT with the name; `option`: delete the app's data or the
+ * account's home too). The person types root's password there - never in
+ * the program. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
+ * a status only (0 done, -ECANCELED, -EIO the job failed and the dialog
+ * said why). Errors as wm_choose's.
+ */
+int wm_ask_root(struct wm_window *window, uint32_t request, unsigned action,
+                const char *argument, bool option);
+/* A Save answered with status 0: put the written file in place (commit)
+ * or throw it away. Close the save's handle first: the file can't be
+ * put in place (or thrown away) while it is open, and a commit then
+ * fails with -EBUSY. The answer comes as WM_EVENT_SAVED. 0, -EINVAL (not
+ * an open Save), or the desktop's error. */
+int wm_save_finish(uint32_t request, bool commit);
+
+/* The chooser's own side (/bin/portalk only: the desktop ignores these
+ * from any other program). `ticket` is from the portal's argv. Each
+ * sends one message to the desktop, with or without a window open. */
+int wm_portal_port(uint32_t ticket, int port);
+int wm_portal_answer(uint32_t ticket, int status, const char *path, int handle,
+                     uint32_t rights);
+int wm_portal_saved(uint32_t ticket, int status);
+/* The root dialog's answer: a status only (0, -ECANCELED, -EIO, ...). */
+int wm_portal_root_answer(uint32_t ticket, int status);
 
 #endif

@@ -62,14 +62,15 @@
 #include <stdint.h>
 #include "abi/syscall.h"
 #include "abi/input.h"
+#include "abi/file.h"
 
 #define WM_PORT_NAME        "desktop"
 #define WM_PROTOCOL_VERSION 1
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-22, events
- * 101-124. Add new ones at the end of each list, never reuse a number.
+ * up from 1, events from 101. Taken so far: requests 1-31, events
+ * 101-130. Add new ones at the end of each list, never reuse a number.
  */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
@@ -124,6 +125,20 @@ enum wm_request {
     WM_FULLSCREEN,      /* 22: the whole screen for our window, or back     */
     /* Big drags (December 2026, K263). */
     WM_DRAG_START_SHARED, /* 23: WM_DRAG_START with its paths in shared memory */
+    /* A window's contents at a new size (December 2026, K481). */
+    WM_SET_SIZE,        /* 24: struct wm_set_size                          */
+    /* The system file chooser (December 2026, TK5a; below, at WM_CHOOSE). */
+    WM_CHOOSE_PATH,     /* 25: a piece of the start path (struct wm_path_piece) */
+    WM_CHOOSE,          /* 26: show the chooser (struct wm_choose)          */
+    WM_SAVE_FINISH,     /* 27: keep or drop a chosen save (struct wm_save_finish) */
+    /* ... and from the chooser itself, /bin/portalk (only from a portal
+     * the desktop started; anyone else's are ignored). */
+    WM_PORTAL_PATH,     /* 28: a piece of the chosen path (struct wm_path_piece) */
+    WM_PORTAL_ANSWER,   /* 29: the choice (struct wm_portal_answer; attach: the
+                           file or folder)                                 */
+    WM_PORTAL_PORT,     /* 30: attach: SEND to the portal's own port, where
+                           a save's WM_EV_PORTAL_FINISH goes              */
+    WM_PORTAL_SAVED,    /* 31: a save was finished (struct wm_portal_saved) */
 };
 
 struct wm_hello {
@@ -284,6 +299,172 @@ struct wm_flip {
  * resizable, or not ours; standalone the window is the screen already.
  * The window list shows it as WM_STATE_FULLSCREEN.
  */
+/*
+ * WM_SET_SIZE: our window's contents at this size (pixels) - when the
+ * person's scale changes (K481), a window keeps its size in points. The
+ * desktop keeps the top left where it is, and holds the window inside
+ * the screen as it does a new one; a maximized, snapped or full-screen
+ * window keeps the size it has. The answer is a WM_EV_RESIZE (as for any
+ * resize), or nothing if the size did not change.
+ */
+struct wm_set_size {
+    struct wm_header header;        /* window = one of ours                  */
+    int32_t width, height;          /* the contents, WM_WINDOW_MIN_SIDE..    */
+};
+
+/*
+ * THE SYSTEM FILE CHOOSER (TK5a; docs/TOOLKIT.md section 9). The system
+ * owns Open and Save: a program asks, the person chooses in a window
+ * that only the system draws, and the program gets back the path and an
+ * open handle - nothing else.
+ *
+ *   program                        desktop                    /bin/portalk
+ *   WM_CHOOSE_PATH x 0-2 -->   collects the start path
+ *   WM_CHOOSE ------------->   checks it; starts a portal  ->  (its argv)
+ *                              for this request alone          the chooser
+ *                              (as the person)                 window, with
+ *                                                              the system mark
+ *                              <------ WM_PORTAL_PORT (Save: its own port)
+ *                              <------ WM_PORTAL_PATH x 1-2, WM_PORTAL_ANSWER
+ *   <- WM_EV_CHOSEN_PATH x 1-2, WM_EV_CHOSEN (attach: the file)
+ *   Save only - the program writes the file, then:
+ *   WM_SAVE_FINISH -------->   -------------------->  WM_EV_PORTAL_FINISH
+ *                              <------------------------  WM_PORTAL_SAVED
+ *   <-------------- WM_EV_SAVED
+ *
+ * WM_CHOOSE: `request` is the program's own number for it (not 0; not
+ * one of its requests still open). `mode` WM_CHOOSE_OPEN (a file to
+ * read), _SAVE (a file to write, maybe new) or _FOLDER. `name`: Save's
+ * suggested file name ("" for none; no '/', not "." or ".."); `types`:
+ * the file name endings offered first, space-separated without dots
+ * ("txt md"; "" for any).
+ * `path_length` bytes of a start path came before in WM_CHOOSE_PATH
+ * pieces with the same request (a folder, or with Save the file's old
+ * path; 0: the portal starts where this program last chose). `window` is
+ * the program's window it is for (or 0): the chooser opens over it. A
+ * program may have WM_CHOOSE_OPEN_MAX requests open; the desktop
+ * WM_CHOOSE_TOTAL_MAX. Every WM_CHOOSE is answered once with
+ * WM_EV_CHOSEN: status 0 with the path and the handle, -ECANCELED (the
+ * person said no), -EINVAL (a bad request), -EBUSY (too many open),
+ * -EPIPE (the chooser failed), or another error from opening the file.
+ * A program without a hello gets nothing.
+ *
+ * WM_EV_CHOSEN's handle: Open - the file, READ; Folder - the folder
+ * (FILE_DIRECTORY), READ; Save - the safe-save temporary file beside the
+ * chosen one (docs/SAFE_SAVING.md), WRITE only, empty. The program
+ * writes all of it, closes the handle (an open file can't be put in
+ * place: the commit would fail with -EBUSY) and sends WM_SAVE_FINISH
+ * (commit 1: the portal syncs
+ * it and puts it in the chosen file's place; 0: it is thrown away), and
+ * gets WM_EV_SAVED with the status. A save the program never finishes is
+ * thrown away when the program goes. The path comes first, in
+ * WM_EV_CHOSEN_PATH pieces (`path_length` bytes in all, no '\0').
+ */
+#define WM_CHOOSE_OPEN        1u
+#define WM_CHOOSE_SAVE        2u
+#define WM_CHOOSE_FOLDER      3u
+#define WM_CHOOSE_ROOT        4u    /* root work, below (TK5c)               */
+#define WM_CHOOSE_NAME_MAX    96    /* bytes with the '\0'                   */
+#define WM_CHOOSE_TYPES_MAX   64
+#define WM_CHOOSE_OPEN_MAX    2     /* open requests per program             */
+#define WM_CHOOSE_TOTAL_MAX   8     /* ... and in all                        */
+#define WM_PATH_PIECE         232   /* bytes of a path per piece             */
+
+/*
+ * ROOT WORK (TK5c; docs/TOOLKIT.md section 9). A program that needs root
+ * for one of the system's root jobs asks the desktop with WM_CHOOSE, mode
+ * WM_CHOOSE_ROOT, and the system's root dialog asks the person for
+ * root's password (a portalk window with the system mark; nothing else
+ * may type it). The kernel then starts that one job as root, and only a
+ * job on its list (abi/syscall.h LOGIN_ROOT_RUN). `action`:
+ *   WM_ROOT_INSTALL_APP     the start path is the .kapp file (one the
+ *                           person can read); name ""
+ *   WM_ROOT_UNINSTALL_APP   name: the app (option WM_ROOT_OPTION_DELETE:
+ *                           its data too)
+ *   WM_ROOT_CREATE_ACCOUNT  name: the new account (the dialog asks for its
+ *                           password too)
+ *   WM_ROOT_DELETE_ACCOUNT  name: the account (option WM_ROOT_OPTION_DELETE:
+ *                           its home too)
+ * `types` is "". The answer is WM_EV_CHOSEN with no path and no handle:
+ * status 0 (done), -ECANCELED (the person said no), -EIO (the job ran and
+ * failed; the dialog showed the person why), -EINVAL, -EBUSY or -EPIPE as
+ * for a file. The program then looks again at what changed (the apps,
+ * the accounts) - it is told nothing else.
+ */
+#define WM_ROOT_INSTALL_APP     1u
+#define WM_ROOT_UNINSTALL_APP   2u
+#define WM_ROOT_CREATE_ACCOUNT  3u
+#define WM_ROOT_DELETE_ACCOUNT  4u
+#define WM_ROOT_OPTION_DELETE   1u
+
+struct wm_path_piece {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;               /* the program's request, or the ticket  */
+    uint16_t offset, length;        /* where these bytes go in the path      */
+    char     bytes[WM_PATH_PIECE];
+};
+
+struct wm_choose {
+    struct wm_header header;        /* window = ours it is for, or 0         */
+    uint32_t request;
+    uint8_t  mode;                  /* WM_CHOOSE_*                            */
+    uint8_t  action;                /* WM_CHOOSE_ROOT: WM_ROOT_*; else 0     */
+    uint8_t  option;                /* WM_CHOOSE_ROOT: WM_ROOT_OPTION_*; or 0 */
+    uint8_t  reserved;              /* 0                                     */
+    uint32_t path_length;           /* of the start path sent before, or 0   */
+    char     name[WM_CHOOSE_NAME_MAX];
+    char     types[WM_CHOOSE_TYPES_MAX];
+};
+
+struct wm_ev_chosen {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;
+    int32_t  status;                /* 0, or a negative error (above)        */
+    uint8_t  mode;
+    uint8_t  reserved[3];
+    uint32_t path_length;           /* bytes sent in WM_EV_CHOSEN_PATH       */
+};
+
+struct wm_save_finish {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;               /* a Save answered with status 0         */
+    uint32_t commit;                /* 1: put it in place; 0: throw it away  */
+};
+
+struct wm_ev_saved {
+    struct wm_header header;
+    uint32_t request;
+    int32_t  status;                /* 0, or why the file was not saved      */
+};
+
+/* The portal's side. A ticket is the desktop's number for one request;
+ * the portal gets it in its argv. */
+struct wm_portal_answer {
+    struct wm_header header;
+    uint32_t ticket;
+    int32_t  status;                /* as wm_ev_chosen.status                */
+    uint32_t path_length;           /* sent before in WM_PORTAL_PATH         */
+    uint32_t reserved;              /* 0                                     */
+};
+
+struct wm_portal_port {
+    struct wm_header header;
+    uint32_t ticket;
+    uint32_t reserved;
+};
+
+struct wm_portal_finish {           /* WM_EV_PORTAL_FINISH, to the portal    */
+    struct wm_header header;
+    uint32_t ticket;
+    uint32_t commit;
+};
+
+struct wm_portal_saved {
+    struct wm_header header;
+    uint32_t ticket;
+    int32_t  status;
+};
+
 struct wm_fullscreen {
     struct wm_header header;        /* window = one of ours                  */
     uint32_t on;                    /* 1: full screen; 0: back               */
@@ -556,6 +737,14 @@ enum wm_event_kind {
     /* Window-list overflow marker (December 2026, K123). */
     WM_EV_WINDOW_LIST_OVERFLOW, /* 125: change events we watch were lost:
                                    list the windows again              */
+    /* The person's system-wide choices (December 2026, K481). */
+    WM_EV_SETTINGS,         /* 126: they changed (struct wm_ev_settings) */
+    /* The system file chooser (December 2026, TK5a). */
+    WM_EV_CHOSEN_PATH,      /* 127: a piece of the chosen path             */
+    WM_EV_CHOSEN,           /* 128: the answer to WM_CHOOSE (attach: the
+                               file or folder)                             */
+    WM_EV_SAVED,            /* 129: the answer to WM_SAVE_FINISH           */
+    WM_EV_PORTAL_FINISH,    /* 130: to a portal's own port: finish a save   */
 };
 
 struct wm_ev_welcome {
@@ -566,6 +755,44 @@ struct wm_ev_welcome {
     uint32_t refresh_mhz;           /* the screen's refresh rate, in 1/1000 Hz
                                        (60000 = 60 Hz): the desktop composes
                                        at most this often                  */
+};
+
+/*
+ * The person's system-wide choices as programs follow them (K481; the
+ * keys and what they mean are in user/include/system_prefs.h): the
+ * desktop reads the "system" settings, settles "automatic" into dark or
+ * light by the hour, and sends this. `serial` grows by one at each
+ * change, so a program can tell a new value from a repeat. `reserved`
+ * is zero.
+ */
+struct system_choices {
+    uint32_t serial;
+    uint8_t  dark;                  /* 1 dark, 0 light                   */
+    uint8_t  accent;                /* 0 blue ... 7 graphite             */
+    uint16_t scale;                 /* 100..200 per cent, steps of 25    */
+    uint16_t text_size;             /* 100, 125 or 150 per cent          */
+    uint8_t  reduce_motion, focus_always;
+    uint8_t  week_start;            /* ISO weekday: 1 Monday, 6, 7 Sunday */
+    uint8_t  date_format;           /* 0 dmy, 1 mdy, 2 ymd               */
+    uint8_t  temperature;           /* 0 Celsius, 1 Fahrenheit           */
+    uint8_t  agent_requests;        /* 0 ask, 1 never                    */
+    uint8_t  reserved[4];
+};
+_Static_assert(sizeof(struct system_choices) == 20, "the choices are part of the protocol");
+
+/*
+ * WM_EV_SETTINGS: the person's choices. Sent right after WM_EV_WELCOME
+ * (so the first window is already drawn their way: the library waits
+ * for it while connecting), and again when the person changes one (in Settings,
+ * or "automatic" turned dark or light at its hour). Sent to every
+ * connected program, once per change (choices.serial grows); a program
+ * whose port is full misses it and gets the next one, which carries
+ * everything, so nothing is lost but a step. A program refuses choices
+ * that are not system_choices_valid and keeps what it had.
+ */
+struct wm_ev_settings {
+    struct wm_header      header;
+    struct system_choices choices;
 };
 
 struct wm_ev_created {
@@ -776,6 +1003,18 @@ int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char
 
 _Static_assert(sizeof(struct wm_drag_data) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_create) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_settings) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_set_size) == 16, "message layout");
+_Static_assert(sizeof(struct wm_path_piece) == 248, "message layout");
+_Static_assert(sizeof(struct wm_choose) == 180, "message layout");
+_Static_assert(sizeof(struct wm_ev_chosen) == 24, "message layout");
+_Static_assert(sizeof(struct wm_save_finish) == 16, "message layout");
+_Static_assert(sizeof(struct wm_ev_saved) == 16, "message layout");
+_Static_assert(sizeof(struct wm_portal_answer) == 24, "message layout");
+_Static_assert(sizeof(struct wm_portal_port) == 16, "message layout");
+_Static_assert(sizeof(struct wm_portal_finish) == 16, "message layout");
+_Static_assert(sizeof(struct wm_portal_saved) == 16, "message layout");
+_Static_assert(WM_PATH_PIECE * 2 >= FILE_PATH_MAX, "two pieces carry any path");
 _Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_present) <= PORT_MESSAGE_MAX, "message too big");

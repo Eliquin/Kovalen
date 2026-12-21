@@ -1,0 +1,338 @@
+/*
+ * internal.h - what the parts of Kovalen UI's core share (not for
+ * programs; they include kui/kui.h).
+ *
+ *   core.c    the frame: building the tree, ids, records, the diff,
+ *             input, focus, messages, actions
+ *   layout.c  sizes and places every element (six passes, below)
+ *   paint.c   draws elements from the theme's tokens
+ *   meaning.c the meaning tree as text
+ *   style.c   states, style classes, templates, and what a node looks like
+ *             in its state (kui__visual)
+ *   templates.c the built-in controls' templates (docs/DEFAULT_LOOK.md)
+ *
+ * THE TREE of one frame is an array of nodes in the order they were
+ * described (pre-order: a parent before its children, siblings in order),
+ * linked by index. Children always come after their parent, so a pass
+ * over the array backwards sees children before parents (sizes from the
+ * content up) and forwards sees parents first (space handed down).
+ *
+ * RECORDS keep, per id, what must outlive a frame: where the element was
+ * and how it looked (for the diff), and its scroll position. They live
+ * in an open-addressing hash table rebuilt every frame from the nodes;
+ * the last frame's table is kept beside it until the diff is done.
+ */
+#ifndef KUI_INTERNAL_H
+#define KUI_INTERNAL_H
+
+#include "kui/sys.h"
+#include "kui/kui.h"
+
+#define KUI_NONE        (-1)
+#define KUI_MAX_LAYERS  16              /* pop-ups at once                     */
+#define KUI_PX_LIMIT    (1 << 20)       /* no size or offset beyond this      */
+
+struct kui_node {
+    uint8_t  kind;                      /* enum kui_kind                      */
+    uint8_t  depth;                     /* the root is 0                      */
+    int32_t  parent, first, last, next; /* indices, KUI_NONE                  */
+    uint32_t children;
+    kui_id   id;
+    struct kui_props p;                 /* as given; p.name and p.painter are
+                                           not used from here (copied below)  */
+    struct kui_painter painter;
+    uint32_t text, text_len;            /* offsets into the frame's text      */
+    uint32_t name, name_len;
+    uint32_t record;                    /* index in the current record table  */
+    /* styles and templates (TK2) */
+    int32_t  owner;                     /* a template part: its control       */
+    const struct kui_part *part;        /* ... and the part it was made from  */
+    int32_t  ring;                      /* a control: the node its focus ring
+                                           goes round (itself if none named)  */
+    uint32_t setters, setter_count;     /* its own setters, in ui->setters    */
+    uint16_t classes[KUI_ELEMENT_CLASSES];
+    uint8_t  class_count;
+    uint32_t placeholder, placeholder_len;  /* a text control's or an empty share
+                                               bar's, in the frame's text */
+    uint32_t list_first;                /* KUI_LIST: the first item described  */
+    int32_t  in_layer;                  /* the layer it is in, or KUI_NONE     */
+    uint32_t subtree_end;               /* KUI_LAYER: one past its last node   */
+    uint32_t detail, detail_len;        /* a menu item's shortcut, in the frame's text */
+    uint32_t list_cols;                 /* KUI_LIST: items across (tiles)     */
+    uint32_t tooltip, tooltip_len;      /* TK3c: in the frame's text          */
+    uint8_t  access;                    /* a menu title's or item's access key
+                                           ('a'-'z', '0'-'9'; 0: none)       */
+    uint32_t access_at;                 /* ... its byte in the shown label    */
+    /* layout */
+    int32_t  nat_w, nat_h;              /* what the content asks for          */
+    int32_t  content_h;                 /* KUI_SCROLL: its children's height  */
+    struct gfx_rect r;                  /* where it is                        */
+    struct gfx_rect clip;               /* what its ancestors let it show     */
+    struct gfx_rect vis;                /* r within clip                      */
+};
+
+/* A text control's editing state (edit.c), kept by id like a scroll
+ * position, made when first needed and wiped when the element goes. */
+struct kui_edit {
+    char    *text;                      /* the toolkit's copy, NUL-ended      */
+    uint32_t len, cap;                  /* bytes; cap includes the NUL        */
+    uint32_t caret, anchor;             /* byte offsets; selection [lo, hi)   */
+    int32_t  scroll_x, scroll_y;        /* pixels                             */
+    int32_t  goal_x;                    /* Up/Down keep this x; -1: none      */
+    uint32_t pending;                   /* edit messages not yet taken        */
+    bool     dirty;                     /* a spin box: typed, not yet sent    */
+    bool     secret;                    /* a password: wiped, never copied    */
+};
+
+struct kui_record {
+    kui_id   id;                        /* 0: empty slot                      */
+    struct kui_edit *edit;              /* text controls: their editing state */
+    int32_t  node;                      /* in the frame that owns the table   */
+    int32_t  scroll_y, scroll_max;      /* pixels                             */
+    int32_t  view_w, view_h;            /* a list's inside, last laid out     */
+    struct gfx_rect shown;              /* vis when last drawn                */
+    uint64_t look;                      /* paint hash when last drawn         */
+    uint32_t anchor;                    /* a KUI_MULTI list: where Shift ranges
+                                           start, + 1 (0: none)              */
+    bool     fresh;                     /* new this frame: nothing to compare */
+    bool     matched;                   /* old table: found by the new frame  */
+};
+
+/* What a node looks like in its state (style.c). Colours are 0xAARRGGBB
+ * (0: none); radius in pixels. */
+struct kui_visual {
+    uint32_t background, border, color;
+    int32_t  radius;
+    uint8_t  font;                      /* KUI_F_... + 1; 0: the body font    */
+    uint16_t font_size;                 /* points; 0: the token's (TK4)       */
+    bool     visible;
+};
+
+struct kui_class {
+    char     name[KUI_CLASS_NAME];
+    struct kui_setter *setters;
+    uint32_t count;
+};
+
+struct kui_table {
+    struct kui_record *slots;
+    uint32_t capacity;                  /* a power of two, or 0               */
+    uint32_t count;
+};
+
+struct kui_ui {
+    struct kui_theme theme;
+    uint32_t scale;                     /* percent                            */
+    uint32_t max_elements, text_bytes;
+
+    /* the frame being described, then the last one ended */
+    struct kui_node *nodes;
+    uint32_t node_count, node_capacity;
+    char    *text;
+    uint32_t text_used;
+    int32_t  open[KUI_MAX_DEPTH + 1];   /* the open containers, root at 0     */
+    uint32_t open_depth;
+    uint32_t skipped_depth;             /* inside containers left out         */
+    uint8_t  element_how[KUI_MAX_DEPTH + 1];    /* kui_element's opens: how
+                                           each is closed (layoutfile.c)      */
+    uint32_t element_depth;
+    int32_t  width, height;
+    bool     building;                  /* between kui_begin and kui_end      */
+    bool     ended;                     /* a frame has been ended and laid out */
+    int      error;                     /* the first problem of this frame    */
+
+    struct kui_table records, old_records;
+
+    /* the frame's own setters (elements' .setters, copied) */
+    struct kui_setter *setters;
+    uint32_t setter_used, setter_capacity;
+    /* style classes and the program's templates (kept until destroyed) */
+    struct kui_class classes[KUI_MAX_CLASSES];
+    uint32_t class_count;
+    struct kui_template *templates[KUI_MAX_TEMPLATES];
+    uint32_t template_count;
+
+    /* drawing */
+    struct gfx_damage damage;
+    bool     everything;                /* theme, scale or size changed       */
+
+    /* input */
+    kui_id   hot, pressed, focus;
+    kui_id   slid;                      /* the slider that last sent a value  */
+    kui_id   over;                      /* the action part under the pointer  */
+    bool     rebuild;                   /* a list scrolled since kui_event began */
+    int32_t  layers[KUI_MAX_LAYERS];    /* this frame's layers, in order       */
+    uint32_t layer_count;
+    kui_id   return_focus;              /* where the keyboard goes back to when
+                                           the pop-up that took it goes       */
+    kui_id   reveal;                    /* the password whose eye is held     */
+    struct kui_clipboard clipboard;     /* the platform's; zeroed: none       */
+    int64_t  slid_value;                /* ... and the value                  */
+    int32_t  grab;                      /* a splitter: where it was taken, in
+                                           pixels from its leading edge       */
+    bool     focus_visible;             /* the ring: keyboard use, not clicks */
+    bool     focus_always;              /* the person's choice (K481): it stays */
+    struct kui_choices choices;         /* the person's (K481): kui_set_choices */
+    bool     window_active;
+
+    /* time (kui_tick; TK3): the caret's blink, spinners, double-clicks */
+    bool     caret_off;                 /* the blink's dark half              */
+    bool     blink_restart;             /* input: the caret shows from now    */
+    uint64_t blink_from;                /* ms when the blink (re)started      */
+    uint64_t now;                       /* ms of the last kui_tick or event   */
+    uint32_t spin_phase;                /* thousandths of a turn added to arcs */
+    kui_id   click_id;                  /* the last press, for a double-click */
+    uint64_t click_time;
+    int32_t  click_x, click_y;
+
+    /* TK3c: tooltips, menus under a resting pointer, the Alt key */
+    kui_id   tip_over;                  /* the element with a tooltip under the
+                                           pointer                           */
+    uint64_t tip_since;                 /* ms it came under the pointer       */
+    kui_id   tip_shown;                 /* the element whose tip is shown     */
+    kui_id   tip_blocked;               /* a press or key hid its tip: none
+                                           again until the pointer leaves it */
+    kui_id   menu_hover;                /* a menu item under the pointer      */
+    uint64_t menu_hover_since;
+    bool     menu_hover_done;           /* its submenu was opened (or others
+                                           closed) already                   */
+    bool     alt_held;                  /* access keys are underlined         */
+    kui_id   menubar_from;              /* where the keys were before F10     */
+    uint32_t tick_did;                  /* kui_tick_did                       */
+    uint32_t press_mods;                /* modifiers when the pointer went down */
+
+    /* messages: a ring */
+    struct kui_msg messages[KUI_MAX_MESSAGES];
+    uint32_t msg_head, msg_count;
+    uint64_t msg_lost;
+};
+
+/* core.c */
+int32_t kui__px(const struct kui_ui *ui, int32_t points);
+const char *kui__text(const struct kui_ui *ui, const struct kui_node *n);
+const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t *length);
+struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n);
+bool kui__interactive(const struct kui_node *n);
+bool kui__focusable(const struct kui_node *n);
+
+/* Kinds that scroll (their record's scroll_y), and kinds laid out as a
+ * row of their children. */
+static inline bool kui__scrolls(uint8_t kind)
+{
+    return kind == KUI_SCROLL || kind == KUI_LIST;
+}
+static inline bool kui__as_row(uint8_t kind)
+{
+    return kind == KUI_ROW || kind == KUI_ITEM || kind == KUI_CELL || kind == KUI_SHAREBAR;
+}
+/* A list's item size in pixels (core.c and layout.c must agree). */
+int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list);
+int32_t kui__item_step(const struct kui_ui *ui, const struct kui_node *list);
+int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list);
+
+/* date.c: Monday 0 ... Sunday 6 of a valid date; a month's length. */
+int32_t kui__weekday(int32_t date);
+int32_t kui__days_in_month(int32_t year, int32_t month);
+
+/* core.c: layers */
+bool kui__layer_takes_input(const struct kui_node *layer);
+
+/* style.c */
+bool kui__is_control(uint8_t kind);      /* drawn by a template            */
+bool kui__takes_input(uint8_t kind);     /* pointer and keyboard           */
+bool kui__checkable(uint8_t kind);       /* .checked means something       */
+/* The state bits (KUI_ST_...) a node is drawn in: a part takes its
+ * control's. */
+uint32_t kui__state(const struct kui_ui *ui, int32_t i);
+void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v);
+/* Resolve `.classes` and copy `.setters` for node i (from props p as
+ * given); fails the frame with -ENOENT / -E2BIG as kui_end documents. */
+void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);
+/* The template control node i shows (built-in or the program's). */
+const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
+void kui__style_free(struct kui_ui *ui);
+int  kui__fail(struct kui_ui *ui, int error);
+
+/* core.c, for the other parts */
+int32_t kui__node_of(const struct kui_ui *ui, kui_id id);
+bool kui__post(struct kui_ui *ui, const struct kui_msg *m);
+void kui__changed(struct kui_ui *ui);
+
+/* edit.c */
+bool kui__is_text(uint8_t kind);
+struct kui_edit *kui__edit_of(struct kui_ui *ui, int32_t i);
+void kui__edit_free(struct kui_edit *e);
+void kui__edit_sync(struct kui_ui *ui);
+void kui__edit_scroll(struct kui_ui *ui);
+void kui__edit_taken(struct kui_ui *ui, kui_id element);
+void kui__edit_leave(struct kui_ui *ui, kui_id id);
+bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev);
+bool kui__edit_text(struct kui_ui *ui, int32_t c, const char *bytes, size_t length);
+void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool extend);
+void kui__spin_step(struct kui_ui *ui, int32_t c, int direction);
+uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part);
+void kui__edit_word(struct kui_ui *ui, int32_t c);
+void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t part,
+                     const struct kui_visual *v);
+
+/* layout.c: every pass, from the sizes to the clips */
+void kui__layout(struct kui_ui *ui);
+/* Only the places (after a scroll): pass 6. */
+void kui__place(struct kui_ui *ui);
+
+/* paint.c */
+const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node *n);
+uint32_t kui__color(const struct kui_ui *ui, struct kui_color c, uint32_t fallback);
+/* The hash of everything that decides how node i looks. */
+uint64_t kui__look(const struct kui_ui *ui, int32_t i);
+/* The area node i draws into: its visible part, and for an element that
+ * can have the focus ring, the ring's margin around it. */
+struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i);
+void kui__paint_area(struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect area);
+
+/* shortcut.c: access keys (a menu label's "&File") and shortcuts. The
+ * label of `length` bytes at `text` is rewritten in place without its
+ * marks; returns its new length, and the key (0: none) and its byte. */
+uint32_t kui__access(char *text, uint32_t length, uint8_t *key, uint32_t *at);
+bool kui__shortcut_valid(uint32_t shortcut);
+/* core.c: whether access keys are underlined now (Alt held, or the menus
+ * used from the keyboard). */
+bool kui__access_shown(const struct kui_ui *ui);
+
+/* style.c: whether a setter is in range (kui_class_add's check), and the
+ * first problem with a template, or NULL (kui_template_add's check). */
+bool kui__setter_valid(const struct kui_setter *s);
+const char *kui__template_check(const struct kui_template *t);
+
+/* meaning.c: an element's role in the meaning tree. */
+const char *kui__role(uint8_t kind, uint8_t variant);
+
+/* catalog.c: the properties' numbers, in the catalogue's order (which is
+ * the order a saved layout file writes them in). */
+enum {
+    KUI__P_KEY, KUI__P_TEXT, KUI__P_TITLE, KUI__P_HINT, KUI__P_VARIANT, KUI__P_DISABLED,
+    KUI__P_CHECKED, KUI__P_OPEN, KUI__P_VALUE, KUI__P_MIN, KUI__P_MAX, KUI__P_STEP,
+    KUI__P_WARN_AT, KUI__P_DANGER_AT, KUI__P_MSG, KUI__P_PLACEHOLDER, KUI__P_MAX_LENGTH,
+    KUI__P_DETAIL, KUI__P_MARK, KUI__P_STATUS, KUI__P_NAME, KUI__P_CLASSES, KUI__P_TEMPLATE,
+    KUI__P_WIDTH, KUI__P_HEIGHT, KUI__P_MIN_WIDTH, KUI__P_MAX_WIDTH, KUI__P_MIN_HEIGHT,
+    KUI__P_MAX_HEIGHT, KUI__P_PAD, KUI__P_GAP, KUI__P_ALIGN_X, KUI__P_ALIGN_Y, KUI__P_COLUMNS,
+    KUI__P_BACKGROUND, KUI__P_BORDER, KUI__P_COLOR, KUI__P_RADIUS, KUI__P_FONT,
+    KUI__P_TEXT_ALIGN, KUI__P_WRAP, KUI__P_CLIP, KUI__P_FOCUSABLE, KUI__P_LEVEL,
+    KUI__P_PLACEMENT, KUI__P_ANCHOR, KUI__P_AT_X, KUI__P_AT_Y, KUI__P_COUNT,
+    KUI__P_ITEM_HEIGHT, KUI__P_ITEM_WIDTH,
+    KUI__P_TOOLTIP, KUI__P_SHORTCUT, KUI__P_MULTI,     /* TK3c */
+    KUI__P_FONT_SIZE, KUI__P_TRACK,                     /* TK4 */
+    KUI__P_SHARE,                                       /* TK4c */
+    /* a template's parts only */
+    KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
+    KUI__P_TOTAL
+};
+#define KUI__BIT(p) (1ull << (p))
+/* The colour tokens infobar's status may name, in its words' order. */
+extern const uint8_t kui__status_tokens[4];
+/* Word number `index` of a space-separated list (NULL if there are fewer),
+ * with its length; and the number of `word` in the list, or -1. */
+const char *kui__word(const char *words, uint32_t index, size_t *length);
+int32_t kui__word_index(const char *words, const char *word, size_t length);
+
+#endif

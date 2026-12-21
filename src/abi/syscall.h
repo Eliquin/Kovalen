@@ -293,6 +293,28 @@ enum syscall_number {
 #define LOGIN_SECURE_INFO 8u            /* (info) the secure screen only: why it
                                          * was started (LOGIN_SECURE_*); info's
                                          * last_name is who is logged in */
+#define LOGIN_ROOT_RUN 9u              /* (NULL, NULL, struct login_root_run *)
+                                         * the system's root dialog only
+                                         * (/bin/portalk from the boot image,
+                                         * started by the session's desktop,
+                                         * not an agent): with root's
+                                         * password, start one program of
+                                         * the kernel's short list as root
+                                         * (session/rootrun.c). -> its pid,
+                                         * which the caller waits for.
+                                         * -EACCES wrong password, -EAGAIN
+                                         * wait (LOGIN_WAIT says how long),
+                                         * -ENOKEY root must first choose a
+                                         * password of its own, -EPERM not
+                                         * on the list or not the dialog  */
+#define LOGIN_PASSWORD 10u              /* (NULL, old password, new password
+                                         * via info) the caller's OWN
+                                         * password, logged in, not an
+                                         * agent. -EACCES wrong old one,
+                                         * -EAGAIN wait, -EINVAL the new one
+                                         * is not acceptable (shorter than
+                                         * LOGIN_NEW_PASSWORD_MIN, or the
+                                         * built-in one)                  */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_READY_FIRST 1
@@ -321,6 +343,29 @@ struct login_info {
     uint32_t accounts;                  /* how many there are                  */
     char     last_name[32];             /* who logged in last ("" at first)    */
     char     reserved[24];
+};
+
+/* LOGIN_ROOT_RUN's request. `program` and `args[0..argc)` must be one
+ * of the kernel's list (docs/TOOLKIT.md section 9; session/rootrun.c):
+ *   settings --install-app FILE        (an absolute path to a .kapp)
+ *   settings --uninstall-app NAME [--delete-data]
+ *   settings --create-account NAME     (the new password on its input)
+ *   settings --delete-account NAME [--delete-home]
+ * std[] are the new program's standard handles (PIPE_SPAWN_INHERIT: the
+ * caller's), as PROCESS_SPAWN takes them. Every string ends with '\0'
+ * inside its field; version is LOGIN_ROOT_RUN_VERSION; reserved is 0.
+ * The kernel wipes its copy of the password at once; the caller wipes
+ * its own. */
+#define LOGIN_ROOT_RUN_VERSION 1u
+#define LOGIN_ROOT_ARGS_MAX    4u
+struct login_root_run {
+    uint32_t version;
+    uint32_t argc;
+    int32_t  std[3];
+    uint32_t reserved;
+    char     password[129];             /* ACCOUNT_PASSWORD_MAX + 1 */
+    char     program[16];
+    char     args[LOGIN_ROOT_ARGS_MAX][256];  /* FILE_PATH_MAX each */
 };
 
 /* Handle rights. */

@@ -111,6 +111,46 @@ old program's leftovers being read as one:
 
 A new operation or structure follows the rule from the start.
 
+### Additions since version 1 was frozen
+
+Additions keep version 1 (old apps never send or expect them):
+
+* **`WM_EV_SETTINGS` (126)**, `struct wm_ev_settings`: the person's
+  system-wide choices (`struct system_choices`, 20 bytes: theme, accent,
+  scale, text size, reduce motion, focus ring, week start, date format,
+  temperature unit, agent requests; K481). The desktop sends it right
+  after `WM_EV_WELCOME` and again on every change. A kui app follows it
+  without code; another app reads `wm_system_choices()` (after
+  `wm_connect()`, or once a window is open) and handles
+  `WM_EVENT_SETTINGS`. Values outside `system_choices_valid` are
+  refused by the library, so an app only ever sees valid ones.
+* **`WM_SET_SIZE` (24)**, `struct wm_set_size`, through
+  `wm_window_set_size()`: an app asks for its window's contents at a new
+  size (a new scale, say). The desktop keeps the window on the screen and
+  leaves a maximized or full-screen one as it is.
+
+* **The system file chooser (TK5a)**: requests `WM_CHOOSE_PATH` (25),
+  `WM_CHOOSE` (26), `WM_SAVE_FINISH` (27); events `WM_EV_CHOSEN_PATH`
+  (127), `WM_EV_CHOSEN` (128, with the file's handle), `WM_EV_SAVED`
+  (129). Through `wm_choose()` / `wm_save_finish()` and the events
+  `WM_EVENT_CHOSEN` / `WM_EVENT_SAVED` (wm.h), or `kui_choose()` /
+  `kui_save_finish()` in a kui app. The messages and their rules are in
+  wm/protocol.h, "THE SYSTEM FILE CHOOSER". A Save's handle is WRITE
+  only; close it before `wm_save_finish`, or the commit fails with
+  -EBUSY. Requests 28-31 and event 130 are the chooser's own (portalk);
+  the desktop ignores them from any other program.
+* **Root work (TK5c)**: `wm_ask_root(window, request, action, argument,
+  option)` asks the desktop for one of the system's root jobs
+  (`WM_ROOT_INSTALL_APP` with the .kapp's whole path, which the person
+  must be able to read; `WM_ROOT_UNINSTALL_APP`, `WM_ROOT_CREATE_ACCOUNT`,
+  `WM_ROOT_DELETE_ACCOUNT` with the name; `option` true deletes the data
+  or the home too). The system's root dialog asks the person for root's
+  password; the app never sees it. The answer is `WM_EVENT_CHOSEN` with
+  mode `WM_CHOOSE_ROOT` and a status only: 0 done, -ECANCELED, -EIO (the
+  job failed; the dialog said why), -EBUSY (a root dialog is open
+  already), -EINVAL, -EPIPE. Nothing else can be run as root this way;
+  wm/protocol.h "ROOT WORK" has the rules.
+
 ## 2. The SDK: `make app-sdk`
 
 ```bash
@@ -150,6 +190,7 @@ includes it:
 | `DAV1D_VERSION`, `DAV1D_SHA256`, `DAV1D_COPYING` | the same for dav1d |
 | `KV_TLS_LIBS`, `KV_TLS_DEPS` | TLS (`kv_tls.h`, docs/TLS.md): `libkvtls.a` (kv_tls and Mbed TLS) with the bridge; link it last |
 | `MBEDTLS_VERSION`, `MBEDTLS_LICENSE` | Mbed TLS's version and its licence file |
+| `KOVALEN_KUI_LUA`, `KOVALEN_KUI_LUA_NOTICES` | the Lua runner an app written in Lua carries as its program, and its licence notices (Lua's, musl's): "Apps in Lua" below |
 
 The file is rewritten only when its contents change, so an app's rules
 can depend on it. An app that links FFmpeg statically must carry
@@ -229,6 +270,38 @@ A settings default under `/res/defaults` is part of the image, so an app
 does not get one. It has its defaults built in, as settings already
 allows (`settings_get_*` with a default value). Its user settings go to
 `/config/NAME.conf` as usual.
+
+### Apps in Lua (TK6)
+
+An app can be one Lua script with Kovalen UI (docs/TOOLKIT.md section 8;
+what a script can use is in `user/musl/kuilua/kuilua.h`). Its folder
+holds only `app.conf` and `main.lua` (and other `.lua` files it
+`require`s, from its own folder only). `apps/lua-template` is the
+template to copy, `apps/lua-counter` (48 lines) and `apps/lua-todo` the
+samples. Pack it with the runner as its program:
+
+```make
+$(KOVALEN_MAKE_KAPP) myapp myapp.kapp --runner $(KOVALEN_KUI_LUA) \
+    --notices $(KOVALEN_KUI_LUA_NOTICES)
+```
+
+The package then holds `kui-lua` under the name of `app.conf`'s
+`program` line, and `licenses/lua.txt` and `licenses/musl.txt` (the
+runner is built from both). Started under that name, the runner runs
+`main.lua` from its own folder and nothing else: the only arguments are
+`--selftest` and, with it, `--golden-out DIR`. So a Lua app is an
+ordinary app to the kernel - its hash covers `main.lua`, its
+`network` line holds, its agents' records name it - and no one can run
+another script with its identity. `selftest = NAME --selftest` in
+`app.conf` runs the script's `app.selftest` (section 3).
+
+While writing it, `/bin/kui-lua main.lua` runs a script in a window and
+`kui-lua main.lua --selftest` tests it, on Kovalen; the host checks run
+the same binding on the build machine (`make kuilua-host-test`).
+
+A script that fails (a Lua error, a property kui refuses, over 64 MiB,
+one call over 3 seconds) stops, and its window says what went wrong and
+offers Quit; the reason goes to standard error, and the app exits 1.
 
 ## 3. Testing an app: its self-test, run by Kovalen
 

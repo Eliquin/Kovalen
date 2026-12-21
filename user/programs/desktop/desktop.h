@@ -67,6 +67,7 @@
 #include "gfx/system.h"
 #include "wm/protocol.h"
 #include "settings.h"
+#include "system_prefs.h"
 #include "clipboard.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
@@ -283,6 +284,9 @@ struct window {
     uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
     bool                hung_drawn;     /* "(Not Responding)" is on screen  */
     uint32_t            cursor;         /* WM_SET_CURSOR: over the contents */
+    /* A window of the system's file chooser (portal.c): the desktop
+     * draws the system mark on it, which no program can. */
+    bool                system;
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -319,12 +323,17 @@ void window_set_title(struct window *w, const char *title);
 /* WM_FULLSCREEN: the whole screen for a resizable window of a program's,
  * or back to its frame. */
 void window_set_fullscreen(struct window *w, bool on);
+/* WM_SET_SIZE: the contents at width x height, held inside the screen;
+ * nothing for a maximized, snapped or full-screen window. */
+void window_set_content_size(struct window *w, int32_t width, int32_t height);
 /* The topmost shown window is full screen: no panel or taskbar now. */
 bool windows_bar_hidden(void);
 /* The window under (x, y), skipping minimized ones; NULL for none. */
 struct window *window_at(int32_t x, int32_t y);
 /* The active (focused) window, or NULL. */
 struct window *window_active(void);
+/* Is (x, y) on w, its frame included (and w not minimized)? */
+bool window_contains(const struct window *w, int32_t x, int32_t y);
 /* The program presented: switch buffers if needed; note the damage. */
 void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
                       uint32_t count);
@@ -569,6 +578,9 @@ struct desktop {
 
     struct gfx_surface wallpaper;       /* scaled to the screen            */
     struct settings   *settings;        /* "desktop" (settings.h); may be NULL */
+    struct settings   *system;          /* "system" (system_prefs.h); may be NULL */
+    struct system_prefs system_prefs;   /* ... as read, made valid          */
+    struct system_choices choices;      /* ... as programs follow them now  */
     char               wallpaper_shown[FILE_PATH_MAX]; /* its file and fit, */
     char               wallpaper_fit[16];             /* to see a change   */
 
@@ -590,6 +602,11 @@ struct desktop {
 };
 
 extern struct desktop desktop;
+
+/* The person's system-wide choices (K481, main.c): read them again if
+ * the file changed, settle "automatic" by the hour, and tell every
+ * program if anything is different. */
+void system_choices_refresh(bool file_changed);
 
 /* Repaint this part of the screen (soon: in the next compose). */
 void damage(struct gfx_rect r);
@@ -733,6 +750,9 @@ void popup_resize(struct gfx_rect rect);
 
 void start_menu_toggle(void);
 void calendar_toggle(void);
+/* The person's choices changed (week start, date format): the open
+ * calendar works out its grid again. */
+void calendar_choices_changed(void);
 void thumbnails_show(int group);
 void switcher_key(const struct input_event *e);    /* Alt+Tab */
 /* Windows changed: a window the switcher lists may be gone. */
@@ -833,6 +853,33 @@ void tray_set(struct client *c, const struct wm_tray_set *m);
 void tray_remove(struct client *c, uint32_t id);
 void tray_client_gone(struct client *c);
 void tray_set_menu(struct client *c, const struct wm_tray_menu *m);
+
+/* The system file chooser's go-between (portal.c; wm/protocol.h,
+ * WM_CHOOSE). The requests of a connected program: */
+void portal_init(void);
+void portal_choose_path(struct client *c, const void *data, size_t size);
+void portal_choose(struct client *c, const void *data, size_t size);
+void portal_save_finish(struct client *c, const void *data, size_t size);
+/* A program went: its open requests end (portal stopped, file dropped). */
+void portal_client_gone(int64_t pid);
+/* WM_PORTAL_* from any sender: true if it was one (handle then used or
+ * closed here), false if it is some other message. */
+bool portal_message(int64_t pid, const void *data, size_t size, int handle);
+/* Is pid a portal this desktop started (its windows get the mark)? */
+bool portal_is_portal(int64_t pid);
+/* A portal's first window: put it over the window it was asked for. */
+void portal_place(int64_t pid, struct gfx_rect *frame);
+/* The root dialog (TK5c): its window while up (else NULL); is pid its
+ * portal; and the guard that keeps it on top, focused and with no full
+ * screen under it (K484; after every batch of messages). */
+struct window *portal_root_window(void);
+bool portal_root_is(int64_t pid);
+void portal_root_guard(void);
+/* Portals that ended (every REAP_MS). */
+void portal_reap(void);
+/* Agents' questions to the person (TK5b): show new ones, close ended
+ * ones; every REAP_MS. */
+void portal_agents(void);
 
 /* Ctrl+Space (summon.c): show Search, or start it (search_prefs.h). True
  * if the key was the shortcut and was used. */

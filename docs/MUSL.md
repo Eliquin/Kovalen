@@ -1086,7 +1086,13 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * `/dev/null`, `/dev/zero`, `/dev/shm` in the kernel (section 4.4); the
   13 event calls and `memfd_create` in the layer (section 5.6).
 * Lua 5.4.7, unchanged, built by its own Makefile with
-  `CC=tools/kovalen-musl-gcc` (section 8).
+  `CC=tools/kovalen-musl-gcc` (section 8). Its library, `liblua.a`, is
+  linked into `kui-lua` (TK6, `user/musl/kuilua`): Kovalen UI from Lua
+  through the bridge, which now carries kui itself (`user/kui`, its
+  Kovalen runner, and `system_prefs.c` with the kernel library's time and
+  format code it needs). `/bin/kui-lua` is on both ISOs, and every app
+  written in Lua carries a copy as its program (docs/APPS-SDK.md "Apps in
+  Lua"; KTEST `lua_apps_install_from_kapp_and_pass_their_selftests`).
 * zlib 1.3.1's `minigzip`, unchanged, built by zlib's own configure and
   Makefile (section 8).
 * SQLite 3.55.0's shell `sqlite3`, unchanged: `shell.c` and the

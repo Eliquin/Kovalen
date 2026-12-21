@@ -1,0 +1,1002 @@
+/*
+ * selftest.c - `portalk --selftest`: the chooser without a window.
+ *
+ * In a scratch folder under /tmp: the type filter, what each mode lists,
+ * walking folders (places, crumbs, Up, a typed path), Save's name (the
+ * type added, bad names refused, a folder's name goes in, asking before
+ * replacing), Save starting at a file's old path, a failed open keeping
+ * the chooser open with the reason, and Esc and Cancel. Then the
+ * reference pictures (golden.h): Open in the dark theme, Save in the
+ * light one, and the replace question.
+ *
+ * The agent question's window (TK5b, agentask.h): the times offered and
+ * the one chosen first, the grant in plain words, Allow not live at
+ * first, input not the person's ignored, the answers given, an answer
+ * that comes too late, and its pictures.
+ *
+ * The protocol side - the desktop's tickets, the answer, the finish - is
+ * tested end to end by wmtest (the raw part) on a running desktop.
+ */
+#include "chooser.h"
+#include "agentask.h"
+#include "rootask.h"
+#include "golden.h"
+#include "gfx/system.h"
+
+static int failures;
+static int checks;
+
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(condition)) {                                                  \
+            failures++;                                                      \
+            printf("portalk selftest: FAILED line %d: %s\n", __LINE__, #condition); \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_EQ(actual, expected)                                           \
+    do {                                                                     \
+        int64_t got_ = (int64_t)(actual), want_ = (int64_t)(expected);       \
+        checks++;                                                            \
+        if (got_ != want_) {                                                 \
+            failures++;                                                      \
+            printf("portalk selftest: FAILED line %d: %s = %ld, expected %ld\n", \
+                   __LINE__, #actual, (long)got_, (long)want_);              \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_STR(actual, expected)                                          \
+    do {                                                                     \
+        checks++;                                                            \
+        if (strcmp((actual), (expected)) != 0) {                             \
+            failures++;                                                      \
+            printf("portalk selftest: FAILED line %d: \"%s\", expected \"%s\"\n", \
+                   __LINE__, (actual), (expected));                          \
+        }                                                                    \
+    } while (0)
+
+#define DIR "/tmp/portalk-selftest"
+
+/* ------------------------------------------------------------ helpers -- */
+
+static int make_file(const char *path, const char *text)
+{
+    return file_save_atomic(path, text, strlen(text));
+}
+
+static void remove_scratch(void)
+{
+    struct op_report r;
+    memset(&r, 0, sizeof r);
+    struct file_info info;
+    if (file_stat(DIR, &info) == 0)
+        (void)delete_tree(DIR, &r, NULL);
+}
+
+static bool make_scratch(void)
+{
+    remove_scratch();
+    if (dir_create(DIR) < 0 || dir_create(DIR "/sub") < 0 || dir_create(DIR "/sub/deeper") < 0)
+        return false;
+    return make_file(DIR "/a.txt", "alpha") == 0 && make_file(DIR "/b.png", "not really") == 0 &&
+           make_file(DIR "/Notes.MD", "# notes") == 0 && make_file(DIR "/.hidden", "x") == 0 &&
+           make_file(DIR "/sub/c.txt", "gamma") == 0;
+}
+
+/* The names shown, joined by ',' (to compare at a glance). */
+static void shown_names(const struct chooser *c, char *out, size_t size)
+{
+    out[0] = '\0';
+    size_t used = 0;
+    for (size_t i = 0; c->have_shown && i < c->shown.count && used < size; i++)
+        used += (size_t)snprintf(out + used, size - used, "%s%s", i ? "," : "",
+                                 item_name(&c->shown, &c->shown.items[i]));
+}
+
+static int index_of(const struct chooser *c, const char *name)
+{
+    for (size_t i = 0; c->have_shown && i < c->shown.count; i++)
+        if (strcmp(item_name(&c->shown, &c->shown.items[i]), name) == 0)
+            return (int)i;
+    return -1;
+}
+
+static int accepted;
+static int accept_result;
+static char accepted_path[FILE_PATH_MAX];
+
+static int test_accept(struct chooser *c, const char *path)
+{
+    (void)c;
+    accepted++;
+    strlcpy(accepted_path, path, sizeof accepted_path);
+    return accept_result;
+}
+
+/* A headless app around the chooser, to send it messages as kui would. */
+static kui_app *app_for(struct chooser *c)
+{
+    struct kui_app_def def = { .size = sizeof def, .state = c, .view = chooser_view,
+                               .update = chooser_update };
+    kui_app *a = NULL;
+    if (kui_app_create(&def, &a) < 0)
+        return NULL;
+    return a;
+}
+
+static void send(kui_app *a, struct chooser *c, uint32_t msg, int64_t value, uint32_t what,
+                 const char *text)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value, .what = what,
+                         .source = KUI_SOURCE_PROGRAM, .text = text,
+                         .text_len = text != NULL ? (uint32_t)strlen(text) : 0 };
+    chooser_update(a, c, &m, NULL);
+}
+
+static void ready(struct chooser *c, uint8_t mode, const char *types, const char *name,
+                  const char *start)
+{
+    chooser_init(c, mode, "Notepad", types, name, start);
+    c->accept = test_accept;
+    accepted = 0;
+    accept_result = 0;
+    accepted_path[0] = '\0';
+}
+
+/* -------------------------------------------------------------- tests -- */
+
+static void test_filter(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_OPEN, "txt  MD", "", DIR);
+    CHECK_EQ(c.type_count, 2);
+    CHECK_STR(c.types[1], "md");
+    CHECK(chooser_type_matches(&c, "a.txt"));
+    CHECK(chooser_type_matches(&c, "A.TXT"));
+    CHECK(chooser_type_matches(&c, "x.y.md"));
+    CHECK(!chooser_type_matches(&c, "a.mdx"));
+    CHECK(!chooser_type_matches(&c, "txt"));
+    CHECK(!chooser_type_matches(&c, ".txt"));
+    CHECK(!chooser_type_matches(&c, "a."));
+    char names[256];
+    shown_names(&c, names, sizeof names);
+    CHECK_STR(names, "sub,a.txt,Notes.MD");      /* folders first; no .hidden */
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        send(a, &c, MSG_ALL, 1, KUI_WHAT_PRESS, NULL);
+        shown_names(&c, names, sizeof names);
+        CHECK_STR(names, "sub,a.txt,b.png,Notes.MD");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+
+    ready(&c, WM_CHOOSE_FOLDER, "txt", "", DIR);
+    shown_names(&c, names, sizeof names);
+    CHECK_STR(names, "sub");                      /* only folders */
+    chooser_free(&c);
+
+    /* Too many or too long types: the rest are left out, nothing overflows. */
+    ready(&c, WM_CHOOSE_OPEN, "a b c d e f g h i j abcdefghijklmnopqrstuvwxyz", "", DIR);
+    CHECK_EQ(c.type_count, CHOOSER_TYPES);
+    chooser_free(&c);
+}
+
+static void test_open(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_OPEN, "txt", "", DIR);
+    CHECK_STR(c.folder, DIR);
+    CHECK_EQ(chooser_ok(&c), 0);                  /* nothing chosen */
+    CHECK_STR(c.info, "Choose a file first.");
+    CHECK_EQ(accepted, 0);
+
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a == NULL)
+        return;
+    int code = -1;
+    /* A folder opens on Enter; a file is chosen. */
+    send(a, &c, MSG_PICK, index_of(&c, "sub"), KUI_WHAT_ACTIVATE, NULL);
+    CHECK_STR(c.folder, DIR "/sub");
+    CHECK(!kui_app_done(a, &code));
+    /* Up, then a crumb ("This PC" is 0, "tmp" 1). */
+    send(a, &c, MSG_UP, 0, KUI_WHAT_PRESS, NULL);
+    CHECK_STR(c.folder, DIR);
+    send(a, &c, MSG_CRUMB, 1, KUI_WHAT_PRESS, NULL);
+    CHECK_STR(c.folder, "/tmp");
+    send(a, &c, MSG_CRUMB, 0, KUI_WHAT_PRESS, NULL);
+    CHECK_STR(c.folder, "/");
+    send(a, &c, MSG_UP, 0, KUI_WHAT_PRESS, NULL);  /* at the top: stays */
+    CHECK_STR(c.folder, "/");
+    /* A typed path: a folder goes there; a missing one is refused. */
+    send(a, &c, MSG_EDIT_PATH, 0, KUI_WHAT_PRESS, NULL);
+    CHECK(c.typing_path);
+    send(a, &c, MSG_PATH, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, DIR "/nothing-here");
+    CHECK_STR(c.folder, "/");
+    CHECK(c.info[0] != '\0');
+    send(a, &c, MSG_PATH, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, DIR "/sub/../sub");
+    CHECK_STR(c.folder, DIR "/sub");
+    CHECK(!c.typing_path);
+    CHECK_STR(c.info, "");
+    /* A failed open stays, with the reason. */
+    accept_result = -EACCES;
+    send(a, &c, MSG_PICK, index_of(&c, "c.txt"), KUI_WHAT_ACTIVATE, NULL);
+    CHECK_EQ(accepted, 1);
+    CHECK(!kui_app_done(a, &code));
+    CHECK(strstr(c.info, "c.txt") != NULL);
+    /* Then it works: chosen, and done with 1. */
+    accept_result = 0;
+    send(a, &c, MSG_PICK, index_of(&c, "c.txt"), KUI_WHAT_PRESS, NULL);
+    send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    CHECK_EQ(accepted, 2);
+    CHECK_STR(c.result, DIR "/sub/c.txt");
+    CHECK(kui_app_done(a, &code) && code == 1);
+    kui_app_destroy(a);
+    chooser_free(&c);
+
+    /* A typed file's path opens it at once. */
+    ready(&c, WM_CHOOSE_OPEN, "", "", DIR);
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_PATH, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "b.png");   /* relative */
+        CHECK_STR(accepted_path, DIR "/b.png");
+        CHECK(kui_app_done(a, &code) && code == 1);
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+
+    /* A start that can't be read: home, else "/" - never nowhere. */
+    ready(&c, WM_CHOOSE_OPEN, "", "", DIR "/missing");
+    CHECK(c.folder[0] == '/');
+    CHECK_STR(c.info, "");
+    chooser_free(&c);
+}
+
+static void test_save(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_SAVE, "txt", "report", DIR);
+    CHECK_STR(c.name, "report");
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a == NULL)
+        return;
+    int code = -1;
+    /* Bad names are refused with a reason. */
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "");
+    CHECK_STR(c.info, "Type a name for the file.");
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "a/b");
+    CHECK(c.info[0] != '\0');
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "..");
+    CHECK(c.info[0] != '\0');
+    CHECK_EQ(accepted, 0);
+    /* A folder's name goes into it. */
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "sub");
+    CHECK_STR(c.folder, DIR "/sub");
+    CHECK_STR(c.name, "");
+    send(a, &c, MSG_UP, 0, KUI_WHAT_PRESS, NULL);
+    /* An existing file: asked first; "no" keeps choosing. */
+    send(a, &c, MSG_PICK, index_of(&c, "a.txt"), KUI_WHAT_PRESS, NULL);
+    CHECK_STR(c.name, "a.txt");                 /* a file chosen: its name */
+    send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    CHECK(c.asking_replace);
+    CHECK_EQ(accepted, 0);
+    send(a, &c, MSG_REPLACE_NO, 0, KUI_WHAT_PRESS, NULL);
+    CHECK(!c.asking_replace);
+    CHECK(!kui_app_done(a, &code));
+    /* Esc closes the question, not the chooser. */
+    send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    send(a, &c, MSG_KEYS, KUI_KEY_ESCAPE, KUI_WHAT_KEY, NULL);
+    CHECK(!c.asking_replace);
+    CHECK(!kui_app_done(a, &code));
+    /* A new name gets the first type. */
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "fresh");
+    CHECK_STR(accepted_path, DIR "/fresh.txt");
+    CHECK(kui_app_done(a, &code) && code == 1);
+    kui_app_destroy(a);
+    chooser_free(&c);
+
+    /* "Replace" goes ahead. */
+    ready(&c, WM_CHOOSE_SAVE, "", "a.txt", DIR);
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+        CHECK(c.asking_replace);
+        send(a, &c, MSG_REPLACE_YES, 0, KUI_WHAT_PRESS, NULL);
+        CHECK_STR(c.result, DIR "/a.txt");
+        CHECK(kui_app_done(a, &code) && code == 1);
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+
+    /* Save from a file's old path: its folder, its name. */
+    ready(&c, WM_CHOOSE_SAVE, "txt", "ignored", DIR "/sub/c.txt");
+    CHECK_STR(c.folder, DIR "/sub");
+    CHECK_STR(c.name, "c.txt");
+    chooser_free(&c);
+
+    /* A suggested name that isn't one is dropped. */
+    ready(&c, WM_CHOOSE_SAVE, "", "../x", DIR);
+    CHECK_STR(c.name, "");
+    chooser_free(&c);
+}
+
+static void test_folder_and_cancel(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_FOLDER, "", "", DIR);
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a == NULL)
+        return;
+    int code = -1;
+    /* None chosen: the folder we are in. */
+    send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    CHECK_STR(accepted_path, DIR);
+    CHECK(kui_app_done(a, &code) && code == 1);
+    kui_app_destroy(a);
+    chooser_free(&c);
+
+    ready(&c, WM_CHOOSE_FOLDER, "", "", DIR);
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_PICK, index_of(&c, "sub"), KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+        CHECK_STR(accepted_path, DIR "/sub");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+
+    /* Cancel, and Esc: done with 0, nothing accepted. */
+    ready(&c, WM_CHOOSE_OPEN, "", "", DIR);
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_CANCEL, 0, KUI_WHAT_PRESS, NULL);
+        CHECK(kui_app_done(a, &code) && code == 0);
+        kui_app_destroy(a);
+    }
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_KEYS, KUI_KEY_ESCAPE, KUI_WHAT_KEY, NULL);
+        CHECK(kui_app_done(a, &code) && code == 0);
+        kui_app_destroy(a);
+    }
+    CHECK_EQ(accepted, 0);
+    chooser_free(&c);
+
+    /* Messages out of range change nothing. */
+    ready(&c, WM_CHOOSE_OPEN, "", "", DIR);
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_PLACE, 99, KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_PLACE, -1, KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_PICK, 1000, KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_PICK, -5, KUI_WHAT_ACTIVATE, NULL);
+        send(a, &c, MSG_CRUMB, 77, KUI_WHAT_PRESS, NULL);
+        CHECK_EQ(c.chosen, -1);
+        CHECK(!kui_app_done(a, &code));
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+}
+
+/* --------------------------------------------------- reference pictures -- */
+
+/* The look the owner agreed (PLAN.md TK5a). A changed hash is printed
+ * with the new number; the picture is looked at (--golden-out) before
+ * the number here is changed. */
+#define GOLDEN_OPEN        0x6c94462abacf60e2ull
+#define GOLDEN_SAVE_LIGHT  0x135b5d2067991a31ull
+#define GOLDEN_REPLACE     0x561e8633a7b88f20ull
+/* Approved by the owner, 21 December 2026. */
+#define GOLDEN_AGENT       0x4407788bb2428b80ull
+#define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
+
+static void picture(const char *name, struct chooser *c, const struct kui_choices *choices,
+                    uint64_t expected)
+{
+    checks++;
+    /* Fixed places: what a machine has under home must not change it. */
+    c->place_count = 0;
+    static const char *const places[][2] = { { "Home", "/home/person" },
+                                             { "Documents", "/home/person/Documents" },
+                                             { "Pictures", "/home/person/Pictures" },
+                                             { "This PC", "/" } };
+    for (size_t i = 0; i < 4; i++) {
+        strlcpy(c->places[i].name, places[i][0], sizeof c->places[i].name);
+        strlcpy(c->places[i].path, places[i][1], sizeof c->places[i].path);
+    }
+    c->place_count = 4;
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    if (gfx_surface_alloc(&s, (int32_t)(760 * scale / 100), (int32_t)(500 * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = c, .view = chooser_view,
+                               .update = chooser_update };
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    if (r == 0 && choices != NULL && kui_app_follow(a, choices, kui_system_theme(choices->dark)) < 0)
+        r = -EINVAL;
+    if (r == 0)
+        r = kui_app_frame(a, s.width, s.height);
+    if (r == 0) {
+        chooser_focus(kui_app_ui(a), c);
+        struct kui_event none = { .size = sizeof none };
+        kui_app_event(a, &none);
+        r = kui_app_frame(a, s.width, s.height);
+    }
+    if (r == 0)
+        kui_paint(kui_app_ui(a), &s, true);
+    if (a != NULL)
+        kui_app_destroy(a);
+    if (r != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, r);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
+static void test_pictures(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_OPEN, "txt md", "", DIR);
+    c.chosen = index_of(&c, "a.txt");
+    picture("open", &c, NULL, GOLDEN_OPEN);
+    chooser_free(&c);
+
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = 0;
+    ready(&c, WM_CHOOSE_SAVE, "txt", "Report.txt", DIR);
+    picture("save-light", &c, &light, GOLDEN_SAVE_LIGHT);
+    c.asking_replace = true;
+    strlcpy(c.name, "a.txt", sizeof c.name);
+    picture("replace", &c, NULL, GOLDEN_REPLACE);
+    chooser_free(&c);
+}
+
+/* ------------------------------------------------ an agent's question -- */
+
+static uint32_t answered_how, answered_for, answered_question;
+static int64_t answer_gives;
+
+static int64_t fake_answer(uint32_t question, uint32_t how, uint32_t duration_s)
+{
+    answered_question = question;
+    answered_how = how;
+    answered_for = duration_s;
+    return answer_gives;
+}
+
+static void sample_question(struct agent_question *q, uint32_t asked_s)
+{
+    memset(q, 0, sizeof *q);
+    q->version = AGENT_QUESTION_VERSION;
+    q->size = sizeof *q;
+    q->id = 7;
+    q->agent = 3;
+    q->state = AGENT_QUESTION_WAITING;
+    strlcpy(q->agent_name, "helper", sizeof q->agent_name);
+    strlcpy(q->reason, "to sort the photos from the trip into folders by date",
+            sizeof q->reason);
+    CHECK(agent_grant_parse("write /home/person/Pictures/Trip", &q->grant));
+    q->grant.duration_s = asked_s;
+}
+
+static kui_app *asking_app;
+
+static void ask_send(struct asking *a, uint32_t msg, enum kui_source source)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source };
+    asking_update(asking_app, a, &m, NULL);
+}
+
+static void test_asking(void)
+{
+    static struct asking a;
+    struct agent_question q;
+    char words[200];
+
+    struct kui_app_def def = { .size = sizeof def, .state = &a, .view = asking_view,
+                               .update = asking_update };
+    if (kui_app_create(&def, &asking_app) < 0) {
+        printf("portalk selftest: FAILED: no app for the question\n");
+        failures++;
+        return;
+    }
+    /* In plain words. */
+    struct agent_grant g;
+    CHECK(agent_grant_parse("read /home/person/Notes", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Read the files in /home/person/Notes");
+    CHECK(agent_grant_parse("write \"/home/person/My Files\" for 1h", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Read and change the files in \"/home/person/My Files\"");
+    CHECK(agent_grant_parse("net tcp to 10.0.0.0/8 port 443", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Use the network: TCP to 10.0.0.0/8 port 443");
+
+    /* The times: what it asked first (and chosen); never "until taken
+     * back" unless chosen; 1 hour when it asked for no time. */
+    a.answer = fake_answer;
+    sample_question(&q, 2 * 3600);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 5);
+    CHECK_STR(a.duration_names[0], "2 hours, as it asked");
+    CHECK_EQ(a.durations[a.duration], 2 * 3600);
+    sample_question(&q, 0);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 4);
+    CHECK_EQ(a.durations[a.duration], 3600);
+    sample_question(&q, 600);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 4);
+    CHECK_EQ(a.durations[a.duration], 600);
+
+    /* Allow isn't live at first; input that isn't the person's is
+     * ignored, Allow and the times alike. */
+    answered_how = 0;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, 0);
+    ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    CHECK(a.armed);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_AGENT);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PROGRAM);
+    ask_send(&a, ASK_MSG_DENY, KUI_SOURCE_AGENT);
+    ask_send(&a, ASK_MSG_DURATION + 3, KUI_SOURCE_AGENT);
+    CHECK_EQ(answered_how, 0);
+    CHECK_EQ(a.durations[a.duration], 600);
+    /* The person picks a day, and allows. */
+    ask_send(&a, ASK_MSG_DURATION + 2, KUI_SOURCE_PERSON);
+    ask_send(&a, ASK_MSG_DURATION + 9, KUI_SOURCE_PERSON);     /* not a time: ignored */
+    CHECK_EQ(a.durations[a.duration], 86400);
+    answer_gives = 12;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_question, 7);
+    CHECK_EQ(answered_how, AGENT_ANSWER_ALLOW);
+    CHECK_EQ(answered_for, 86400);
+    CHECK(a.over);
+    CHECK_EQ(a.result, 12);
+    answered_how = 0;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);              /* once */
+    CHECK_EQ(answered_how, 0);
+
+    /* Deny (the window's X too); one that comes too late says so. */
+    sample_question(&q, 0);
+    asking_init(&a, &q);
+    answer_gives = 0;
+    ask_send(&a, ASK_MSG_DENY, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, AGENT_ANSWER_DENY);
+    CHECK(a.over);
+    asking_init(&a, &q);
+    answer_gives = -EALREADY;
+    ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK(a.over);
+    CHECK(strstr(a.info, "ended already") != NULL);
+    CHECK(strstr(a.info, "Nothing was given") != NULL);
+    kui_app_destroy(asking_app);
+    asking_app = NULL;
+}
+
+static void asking_picture(const char *name, const struct kui_choices *choices, bool armed,
+                           uint64_t expected)
+{
+    checks++;
+    static struct asking a;
+    struct agent_question q;
+    sample_question(&q, 2 * 3600);
+    a.answer = fake_answer;
+    asking_init(&a, &q);
+    a.armed = armed;
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    if (gfx_surface_alloc(&s, (int32_t)(ASKING_WIDTH * scale / 100),
+                          (int32_t)(ASKING_HEIGHT * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &a, .view = asking_view,
+                               .update = asking_update };
+    kui_app *app = NULL;
+    int r = kui_app_create(&def, &app);
+    if (r == 0 && choices != NULL &&
+        kui_app_follow(app, choices, kui_system_theme(choices->dark)) < 0)
+        r = -EINVAL;
+    if (r == 0)
+        r = kui_app_frame(app, s.width, s.height);
+    if (r == 0)
+        kui_paint(kui_app_ui(app), &s, true);
+    if (app != NULL)
+        kui_app_destroy(app);
+    if (r != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, r);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
+/* ------------------------------------------------- the root dialog -- */
+
+/* The job, faked: start answers start_gives (and notes what it was given),
+ * poll prints poll_prints and ends after poll_rounds with poll_code. */
+static int start_gives, start_calls, poll_rounds, poll_code;
+static const char *poll_prints;
+static char started_password[ROOTASK_SECRET], started_fresh[ROOTASK_SECRET];
+static kui_app *root_app;
+
+static int fake_start(struct rootask *r)
+{
+    start_calls++;
+    strlcpy(started_password, r->password, sizeof started_password);
+    strlcpy(started_fresh, r->fresh, sizeof started_fresh);
+    return start_gives;
+}
+
+static int fake_poll(struct rootask *r, int *exit_code)
+{
+    if (poll_rounds > 0) {
+        poll_rounds--;
+        return 0;
+    }
+    if (poll_prints != NULL)
+        rootask_output(r, poll_prints, strlen(poll_prints));
+    *exit_code = poll_code;
+    return 1;
+}
+
+static void root_send(struct rootask *r, uint32_t msg, enum kui_source source, const char *text,
+                      int64_t value)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source, .value = value,
+                         .text = text, .text_len = text != NULL ? (uint32_t)strlen(text) : 0 };
+    rootask_update(root_app, r, &m, NULL);
+}
+
+static void root_ready(struct rootask *r, uint32_t action, uint32_t option, const char *argument)
+{
+    r->start = fake_start;
+    r->poll = fake_poll;
+    CHECK(rootask_init(r, action, option, "Settings (settings)", argument));
+    struct kui_msg arm = { .size = sizeof arm, .msg = ROOT_MSG_ARM,
+                           .source = KUI_SOURCE_PROGRAM };
+    if (root_app != NULL)
+        rootask_update(root_app, r, &arm, NULL);
+    else
+        r->armed = true;
+    start_calls = 0;
+    poll_rounds = 0;
+    poll_code = 0;
+    poll_prints = NULL;
+}
+
+static bool all_zero(const char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != 0)
+            return false;
+    return true;
+}
+
+/* Typed into the real dialog (the toolkit's own field): after a wrong
+ * password the field is empty again, so the next try is only what is
+ * typed next - not appended to the wrong one. */
+static void root_type(kui_app *app, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    kui_app_event(app, &e);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+}
+
+static void root_key(kui_app *app, uint32_t key)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key };
+    kui_app_event(app, &e);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+}
+
+static void test_root_typing(void)
+{
+    static struct rootask r;
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    kui_app *app = NULL;
+    if (kui_app_create(&def, &app) < 0 || kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT) < 0) {
+        printf("portalk selftest: FAILED: no app for the root dialog\n");
+        failures++;
+        if (app != NULL)
+            kui_app_destroy(app);
+        return;
+    }
+    CHECK_EQ(rootask_focus(kui_app_ui(app), &r), 0);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+    start_gives = -EACCES;
+    root_type(app, "not it");
+    root_key(app, KUI_KEY_ENTER);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_password, "not it");
+    start_gives = -EPERM;
+    root_type(app, "right");
+    root_key(app, KUI_KEY_ENTER);
+    CHECK_EQ(start_calls, 2);
+    CHECK_STR(started_password, "right");
+    kui_app_destroy(app);
+}
+
+static void test_root(void)
+{
+    static struct rootask r;
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    if (kui_app_create(&def, &root_app) < 0) {
+        printf("portalk selftest: FAILED: no app for the root dialog\n");
+        failures++;
+        return;
+    }
+    /* Only what the desktop sends. */
+    r.start = fake_start;
+    CHECK(!rootask_init(&r, 0, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_DELETE_ACCOUNT + 1, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 2, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", ""));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", NULL));
+    CHECK(r.start == fake_start);                       /* kept by init */
+
+    /* Nothing counts before the dialog is armed (typing meant for another
+     * window as it popped up); arming wipes what came. */
+    CHECK(rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", "paint"));
+    start_calls = 0;
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "early", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(!r.armed);
+    root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK(r.armed);
+    CHECK(all_zero(r.password, sizeof r.password));
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);                           /* nothing typed since */
+
+    /* The job in plain words. */
+    root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
+    CHECK_STR(r.what, "Install the app in /home/person/hello.kapp");
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, WM_ROOT_OPTION_DELETE, "paint");
+    CHECK_STR(r.what, "Remove the app \"paint\", and delete its data");
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
+    CHECK_STR(r.what, "Delete the account \"sam\" (its home folder is kept)");
+    CHECK_EQ(r.status, -ECANCELED);                     /* closed before the end */
+
+    /* The job's output: its end is kept, the last line shown plain. */
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
+    static char long_text[3000];
+    memset(long_text, 'a', sizeof long_text - 1);
+    rootask_output(&r, long_text, sizeof long_text - 1);
+    CHECK_EQ(r.output_length, ROOTASK_OUTPUT - 1);
+    static const char tail[] = "\nfirst\n\x1b[31mgone\tnow\n\n";
+    rootask_output(&r, tail, sizeof tail - 1);
+    CHECK_EQ(r.output_length, ROOTASK_OUTPUT - 1);
+    char line[64];
+    rootask_last_line(&r, line, sizeof line);
+    CHECK_STR(line, " [31mgone now");
+
+    /* Only the person's input counts: OK and the field from a program or
+     * an agent do nothing. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "guess", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PROGRAM, "guess", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PROGRAM, NULL, 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK_STR(r.password, "");
+    /* No password: said, nothing started. */
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "Type root's password") != NULL);
+
+    /* A wrong password: said; the field is wiped; asked again. */
+    start_gives = -EACCES;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "wrong", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_password, "wrong");
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+    CHECK(strstr(r.info, "not root's password") != NULL);
+    start_gives = -EAGAIN;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK(strstr(r.info, "wait a little") != NULL);
+    start_gives = -ENOKEY;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "built-in password") != NULL);
+    start_gives = -EHOSTDOWN;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "isn't answering") != NULL);
+    start_gives = -EPERM;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "does not allow") != NULL);
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+
+    /* The right one: working; Cancel can't stop a root job half way; the
+     * job's last line is the answer; Close ends the window. */
+    start_gives = 0;
+    poll_rounds = 2;
+    poll_prints = "Removing paint...\npaint was uninstalled.\n";
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    CHECK(r.poll_timer > 0);
+    root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "more", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 6);                           /* once while working: never */
+    for (int i = 0; i < 3; i++)
+        root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.status, 0);
+    CHECK_STR(r.info, "paint was uninstalled.");
+    CHECK_EQ(r.poll_timer, 0);
+
+    /* A job that fails says its own last line, and answers -EIO. */
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, WM_ROOT_OPTION_DELETE, "sam");
+    poll_code = 1;
+    poll_prints = "users: no account 'sam'\n";
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(r.status, -EIO);
+    CHECK_STR(r.info, "users: no account 'sam'");
+
+    /* Create: the new password is checked first, then handed over and
+     * wiped with the rest. */
+    root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", 0);
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "abc", 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "abc", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "at least 4") != NULL);
+    char too_long[ROOTASK_FRESH_MAX + 2];
+    memset(too_long, 'x', sizeof too_long - 1);
+    too_long[sizeof too_long - 1] = '\0';
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, too_long, 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, too_long, 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "too long") != NULL);
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "sunny day", 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny dau", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "not the same") != NULL);
+    CHECK(all_zero(r.again, sizeof r.again));
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny day", 0);
+    poll_rounds = 1;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_fresh, "sunny day");
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK(all_zero(r.fresh, sizeof r.fresh));
+    CHECK(all_zero(r.again, sizeof r.again));
+
+    /* Cancel while asking: -ECANCELED, everything wiped. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
+    root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(r.status, -ECANCELED);
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK_EQ(start_calls, 0);
+    /* Esc is Cancel (not a program's); while working it does nothing. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
+    struct kui_msg esc = { .size = sizeof esc, .msg = ROOT_MSG_KEYS, .what = KUI_WHAT_KEY,
+                           .value = KUI_KEY_ESCAPE, .source = KUI_SOURCE_PROGRAM };
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_STR(r.password, "half");
+    esc.source = KUI_SOURCE_PERSON;
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_EQ(r.status, -ECANCELED);
+    CHECK(all_zero(r.password, sizeof r.password));
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    start_gives = 0;
+    poll_rounds = 5;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    if (r.poll_timer > 0)
+        (void)kui_timer_stop(root_app, r.poll_timer);
+    kui_app_destroy(root_app);
+    root_app = NULL;
+    test_root_typing();
+}
+
+/* The root dialog's look (TK5c), approved by the owner on 21 December 2026. */
+#define GOLDEN_ROOT              0x3acb8150b049527bull
+#define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
+#define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
+
+static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
+                         const char *argument, int how, uint64_t expected)
+{
+    checks++;
+    static struct rootask r;
+    root_ready(&r, action, 0, argument);
+    if (how == 1) {
+        strlcpy(r.fresh, "sunny day", sizeof r.fresh);
+        strlcpy(r.again, "sunny", sizeof r.again);
+        strlcpy(r.info, "The two new passwords are not the same.", sizeof r.info);
+    } else if (how == 2) {
+        r.phase = ROOTASK_DONE;
+        r.status = 0;
+        r.info_color = KUI_C_GOOD;
+        strlcpy(r.info, "paint was uninstalled.", sizeof r.info);
+    }
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0);
+    if (gfx_surface_alloc(&s, (int32_t)(ROOTASK_WIDTH * scale / 100),
+                          (int32_t)((uint32_t)height * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    kui_app *app = NULL;
+    int res = kui_app_create(&def, &app);
+    if (res == 0 && choices != NULL &&
+        kui_app_follow(app, choices, kui_system_theme(choices->dark)) < 0)
+        res = -EINVAL;
+    if (res == 0)
+        res = kui_app_frame(app, s.width, s.height);
+    if (res == 0 && how == 0) {
+        (void)rootask_focus(kui_app_ui(app), &r);
+        res = kui_app_frame(app, s.width, s.height);
+    }
+    if (res == 0)
+        kui_paint(kui_app_ui(app), &s, true);
+    if (app != NULL)
+        kui_app_destroy(app);
+    rootask_wipe(&r);
+    if (res != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, res);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
+int portalk_selftest(void)
+{
+    if (!make_scratch()) {
+        printf("portalk selftest: can't make %s\n", DIR);
+        return 1;
+    }
+    test_filter();
+    test_open();
+    test_save();
+    test_folder_and_cancel();
+    test_pictures();
+    test_asking();
+    asking_picture("agent", NULL, true, GOLDEN_AGENT);
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = 0;
+    asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
+    test_root();
+    root_picture("root", NULL, WM_ROOT_UNINSTALL_APP, "paint", 0, GOLDEN_ROOT);
+    root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,
+                 GOLDEN_ROOT_CREATE_LIGHT);
+    root_picture("root-done", NULL, WM_ROOT_UNINSTALL_APP, "paint", 2, GOLDEN_ROOT_DONE);
+    remove_scratch();
+    printf("portalk selftest: %d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

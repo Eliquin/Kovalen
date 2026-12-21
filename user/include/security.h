@@ -89,11 +89,26 @@ static inline long agent_records(uint32_t id, struct agent_record *out, size_t m
 { return (long)syscall5(SYS_SECURITY, AGENT_RECORDS, id, (uint64_t)(uintptr_t)out, max, after); }
 static inline int agent_self(struct agent_info *out)
 { return (int)syscall2(SYS_SECURITY, AGENT_SELF, out); }
+/* Asking the person (TK5b): an agent asks; the person (their desktop's
+ * dialog, or `agents answer`) answers. */
+static inline int64_t agent_ask(const struct agent_ask *ask)
+{ return syscall2(SYS_SECURITY, AGENT_ASK, ask); }
+static inline long agent_questions(struct agent_question *out, size_t max)
+{ return (long)syscall3(SYS_SECURITY, AGENT_QUESTIONS, out, max); }
+static inline int64_t agent_answer(uint32_t question, uint32_t answer, uint32_t duration_s)
+{ return syscall4(SYS_SECURITY, AGENT_ANSWER, question, answer, duration_s); }
 
 static inline int login_change(const char *name, const char *old_password,
                                const char *new_password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_CHANGE, name, old_password, new_password); }
 static inline int64_t login_wait(const char *name)
 { return syscall4(SYS_LOGIN, LOGIN_WAIT, name, 0, 0); }
+/* The root dialog (portalk only, TK5c): start one program of the
+ * kernel's list as root -> its pid (wait_child for its exit code). */
+static inline int64_t login_root_run(struct login_root_run *request)
+{ return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
+/* The caller's own password (the logged-in person, not an agent). */
+static inline int login_password(const char *old_password, const char *new_password)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_PASSWORD, 0, old_password, new_password); }
 
 #endif

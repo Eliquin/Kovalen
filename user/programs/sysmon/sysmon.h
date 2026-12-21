@@ -51,6 +51,7 @@
 #ifndef SYSMON_H
 #define SYSMON_H
 
+#include "system_prefs.h"
 #include "kovalen.h"
 #include "clipboard.h"
 #include "gfx/gfx.h"
@@ -90,6 +91,13 @@ enum unit {
 };
 /* The unit's symbol ("°C"), "" for counts. */
 const char *unit_symbol(enum unit u);
+/* The person's temperature unit (system_prefs.h: SYSTEM_TEMP_CELSIUS or
+ * _FAHRENHEIT), for every temperature shown from now on. */
+void units_set_temperature(unsigned unit);
+unsigned units_temperature(void);
+/* Whole degrees Celsius as "45 °C" or "113 °F"; `difference`: a span
+ * ("12 degrees of headroom"), which has no 32 added. */
+void format_temperature(int64_t celsius, bool difference, char *out, size_t size);
 /* "54.5 °C", "1.234 V", "2600 MHz", "12.3 MB/s"; always with its unit. */
 void format_value(enum unit u, int64_t milli, char *out, size_t size);
 
