@@ -51,6 +51,26 @@ KTEST(crc32_matches_the_standard)
     KCHECK_EQ(crc32(crc32(0, "1234", 4), "56789", 5), 0xCBF43926);
 }
 
+/* K442: the tables are constants written out in lib/crc32_table.h.
+ * Rebuild every entry from its polynomial and compare. Entry b shows
+ * through the API as one byte b: crc32 from ~0 leaves ~crc32_table[b],
+ * crc32c_raw from 0 leaves crc32c_table[b]. */
+KTEST(crc32_tables_match_their_polynomials)
+{
+    for (uint32_t b = 0; b < 256; b++) {
+        uint32_t c = b, cc = b;
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            cc = (cc & 1) ? 0x82F63B78u ^ (cc >> 1) : cc >> 1;
+        }
+        uint8_t byte = (uint8_t)b;
+        KCHECK_EQ(~crc32(~0u, &byte, 1), c);
+        KCHECK_EQ(crc32c_raw(0, &byte, 1), cc);
+    }
+    /* CRC-32C's standard check value (RFC 3720 B.4's polynomial). */
+    KCHECK_EQ(~crc32c_raw(~0u, "123456789", 9), 0xE3069283u);
+}
+
 KTEST(ramdisk_reads_back_what_was_written)
 {
     struct block_device *dev = make_disk("ktram0", 4096);
