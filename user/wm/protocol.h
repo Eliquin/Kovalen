@@ -363,11 +363,39 @@ struct wm_set_size {
 #define WM_CHOOSE_OPEN        1u
 #define WM_CHOOSE_SAVE        2u
 #define WM_CHOOSE_FOLDER      3u
+#define WM_CHOOSE_ROOT        4u    /* root work, below (TK5c)               */
 #define WM_CHOOSE_NAME_MAX    96    /* bytes with the '\0'                   */
 #define WM_CHOOSE_TYPES_MAX   64
 #define WM_CHOOSE_OPEN_MAX    2     /* open requests per program             */
 #define WM_CHOOSE_TOTAL_MAX   8     /* ... and in all                        */
 #define WM_PATH_PIECE         232   /* bytes of a path per piece             */
+
+/*
+ * ROOT WORK (TK5c; docs/TOOLKIT.md section 9). A program that needs root
+ * for one of the system's root jobs asks the desktop with WM_CHOOSE, mode
+ * WM_CHOOSE_ROOT, and the system's root dialog asks the person for
+ * root's password (a portalk window with the system mark; nothing else
+ * may type it). The kernel then starts that one job as root, and only a
+ * job on its list (abi/syscall.h LOGIN_ROOT_RUN). `action`:
+ *   WM_ROOT_INSTALL_APP     the start path is the .kapp file (one the
+ *                           person can read); name ""
+ *   WM_ROOT_UNINSTALL_APP   name: the app (option WM_ROOT_OPTION_DELETE:
+ *                           its data too)
+ *   WM_ROOT_CREATE_ACCOUNT  name: the new account (the dialog asks for its
+ *                           password too)
+ *   WM_ROOT_DELETE_ACCOUNT  name: the account (option WM_ROOT_OPTION_DELETE:
+ *                           its home too)
+ * `types` is "". The answer is WM_EV_CHOSEN with no path and no handle:
+ * status 0 (done), -ECANCELED (the person said no), -EIO (the job ran and
+ * failed; the dialog showed the person why), -EINVAL, -EBUSY or -EPIPE as
+ * for a file. The program then looks again at what changed (the apps,
+ * the accounts) - it is told nothing else.
+ */
+#define WM_ROOT_INSTALL_APP     1u
+#define WM_ROOT_UNINSTALL_APP   2u
+#define WM_ROOT_CREATE_ACCOUNT  3u
+#define WM_ROOT_DELETE_ACCOUNT  4u
+#define WM_ROOT_OPTION_DELETE   1u
 
 struct wm_path_piece {
     struct wm_header header;        /* window = 0                            */
@@ -380,7 +408,9 @@ struct wm_choose {
     struct wm_header header;        /* window = ours it is for, or 0         */
     uint32_t request;
     uint8_t  mode;                  /* WM_CHOOSE_*                            */
-    uint8_t  reserved[3];           /* 0                                     */
+    uint8_t  action;                /* WM_CHOOSE_ROOT: WM_ROOT_*; else 0     */
+    uint8_t  option;                /* WM_CHOOSE_ROOT: WM_ROOT_OPTION_*; or 0 */
+    uint8_t  reserved;              /* 0                                     */
     uint32_t path_length;           /* of the start path sent before, or 0   */
     char     name[WM_CHOOSE_NAME_MAX];
     char     types[WM_CHOOSE_TYPES_MAX];

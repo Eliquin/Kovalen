@@ -999,6 +999,19 @@ static void test_text(const struct kui_theme *dark, const struct kui_theme *ligh
     CHECK(text_msg(ui, name, "da Lovel", KUI_EDIT_CHANGED), "a two-byte character");
     type(ui, "\x01\x7F\xFF");           /* controls and a broken byte: nothing */
     CHECK(!kui_message(ui, &m), "control characters were typed");
+    /* the Space key types a space in a text box (the platform sends it as
+     * a key, never as text); with Ctrl or Alt it types nothing */
+    key(ui, KUI_KEY_END, 0);
+    key(ui, KUI_KEY_SPACE, 0);
+    CHECK(text_msg(ui, name, "da Lovel ", KUI_EDIT_CHANGED), "Space didn't type a space");
+    key(ui, KUI_KEY_SPACE, KUI_MOD_SHIFT);
+    CHECK(text_msg(ui, name, "da Lovel  ", KUI_EDIT_CHANGED), "Shift+Space");
+    key(ui, KUI_KEY_SPACE, KUI_MOD_CTRL);
+    key(ui, KUI_KEY_SPACE, KUI_MOD_ALT);
+    CHECK(!kui_message(ui, &m), "Ctrl or Alt with Space typed");
+    key(ui, KUI_KEY_BACKSPACE, 0);
+    key(ui, KUI_KEY_BACKSPACE, 0);
+    CHECK(text_msg(ui, name, "da Lovel", KUI_EDIT_CHANGED), "the spaces back off");
     /* the clipboard: copy all, paste twice; a pasted second line is left out */
     key(ui, 'a', KUI_MOD_CTRL);
     key(ui, 'c', KUI_MOD_CTRL);

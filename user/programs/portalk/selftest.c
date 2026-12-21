@@ -19,6 +19,7 @@
  */
 #include "chooser.h"
 #include "agentask.h"
+#include "rootask.h"
 #include "golden.h"
 #include "gfx/system.h"
 
@@ -624,6 +625,356 @@ static void asking_picture(const char *name, const struct kui_choices *choices, 
     gfx_surface_free(&s);
 }
 
+/* ------------------------------------------------- the root dialog -- */
+
+/* The job, faked: start answers start_gives (and notes what it was given),
+ * poll prints poll_prints and ends after poll_rounds with poll_code. */
+static int start_gives, start_calls, poll_rounds, poll_code;
+static const char *poll_prints;
+static char started_password[ROOTASK_SECRET], started_fresh[ROOTASK_SECRET];
+static kui_app *root_app;
+
+static int fake_start(struct rootask *r)
+{
+    start_calls++;
+    strlcpy(started_password, r->password, sizeof started_password);
+    strlcpy(started_fresh, r->fresh, sizeof started_fresh);
+    return start_gives;
+}
+
+static int fake_poll(struct rootask *r, int *exit_code)
+{
+    if (poll_rounds > 0) {
+        poll_rounds--;
+        return 0;
+    }
+    if (poll_prints != NULL)
+        rootask_output(r, poll_prints, strlen(poll_prints));
+    *exit_code = poll_code;
+    return 1;
+}
+
+static void root_send(struct rootask *r, uint32_t msg, enum kui_source source, const char *text,
+                      int64_t value)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source, .value = value,
+                         .text = text, .text_len = text != NULL ? (uint32_t)strlen(text) : 0 };
+    rootask_update(root_app, r, &m, NULL);
+}
+
+static void root_ready(struct rootask *r, uint32_t action, uint32_t option, const char *argument)
+{
+    r->start = fake_start;
+    r->poll = fake_poll;
+    CHECK(rootask_init(r, action, option, "Settings (settings)", argument));
+    struct kui_msg arm = { .size = sizeof arm, .msg = ROOT_MSG_ARM,
+                           .source = KUI_SOURCE_PROGRAM };
+    if (root_app != NULL)
+        rootask_update(root_app, r, &arm, NULL);
+    else
+        r->armed = true;
+    start_calls = 0;
+    poll_rounds = 0;
+    poll_code = 0;
+    poll_prints = NULL;
+}
+
+static bool all_zero(const char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != 0)
+            return false;
+    return true;
+}
+
+/* Typed into the real dialog (the toolkit's own field): after a wrong
+ * password the field is empty again, so the next try is only what is
+ * typed next - not appended to the wrong one. */
+static void root_type(kui_app *app, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    kui_app_event(app, &e);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+}
+
+static void root_key(kui_app *app, uint32_t key)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key };
+    kui_app_event(app, &e);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+}
+
+static void test_root_typing(void)
+{
+    static struct rootask r;
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    kui_app *app = NULL;
+    if (kui_app_create(&def, &app) < 0 || kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT) < 0) {
+        printf("portalk selftest: FAILED: no app for the root dialog\n");
+        failures++;
+        if (app != NULL)
+            kui_app_destroy(app);
+        return;
+    }
+    CHECK_EQ(rootask_focus(kui_app_ui(app), &r), 0);
+    (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
+    start_gives = -EACCES;
+    root_type(app, "not it");
+    root_key(app, KUI_KEY_ENTER);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_password, "not it");
+    start_gives = -EPERM;
+    root_type(app, "right");
+    root_key(app, KUI_KEY_ENTER);
+    CHECK_EQ(start_calls, 2);
+    CHECK_STR(started_password, "right");
+    kui_app_destroy(app);
+}
+
+static void test_root(void)
+{
+    static struct rootask r;
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    if (kui_app_create(&def, &root_app) < 0) {
+        printf("portalk selftest: FAILED: no app for the root dialog\n");
+        failures++;
+        return;
+    }
+    /* Only what the desktop sends. */
+    r.start = fake_start;
+    CHECK(!rootask_init(&r, 0, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_DELETE_ACCOUNT + 1, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 2, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", ""));
+    CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", NULL));
+    CHECK(r.start == fake_start);                       /* kept by init */
+
+    /* Nothing counts before the dialog is armed (typing meant for another
+     * window as it popped up); arming wipes what came. */
+    CHECK(rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", "paint"));
+    start_calls = 0;
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "early", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(!r.armed);
+    root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK(r.armed);
+    CHECK(all_zero(r.password, sizeof r.password));
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);                           /* nothing typed since */
+
+    /* The job in plain words. */
+    root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
+    CHECK_STR(r.what, "Install the app in /home/person/hello.kapp");
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, WM_ROOT_OPTION_DELETE, "paint");
+    CHECK_STR(r.what, "Remove the app \"paint\", and delete its data");
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
+    CHECK_STR(r.what, "Delete the account \"sam\" (its home folder is kept)");
+    CHECK_EQ(r.status, -ECANCELED);                     /* closed before the end */
+
+    /* The job's output: its end is kept, the last line shown plain. */
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");
+    static char long_text[3000];
+    memset(long_text, 'a', sizeof long_text - 1);
+    rootask_output(&r, long_text, sizeof long_text - 1);
+    CHECK_EQ(r.output_length, ROOTASK_OUTPUT - 1);
+    static const char tail[] = "\nfirst\n\x1b[31mgone\tnow\n\n";
+    rootask_output(&r, tail, sizeof tail - 1);
+    CHECK_EQ(r.output_length, ROOTASK_OUTPUT - 1);
+    char line[64];
+    rootask_last_line(&r, line, sizeof line);
+    CHECK_STR(line, " [31mgone now");
+
+    /* Only the person's input counts: OK and the field from a program or
+     * an agent do nothing. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "guess", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PROGRAM, "guess", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PROGRAM, NULL, 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK_STR(r.password, "");
+    /* No password: said, nothing started. */
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "Type root's password") != NULL);
+
+    /* A wrong password: said; the field is wiped; asked again. */
+    start_gives = -EACCES;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "wrong", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_password, "wrong");
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+    CHECK(strstr(r.info, "not root's password") != NULL);
+    start_gives = -EAGAIN;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK(strstr(r.info, "wait a little") != NULL);
+    start_gives = -ENOKEY;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "built-in password") != NULL);
+    start_gives = -EHOSTDOWN;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "isn't answering") != NULL);
+    start_gives = -EPERM;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "x", KUI_EDIT_SUBMIT);
+    CHECK(strstr(r.info, "does not allow") != NULL);
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
+
+    /* The right one: working; Cancel can't stop a root job half way; the
+     * job's last line is the answer; Close ends the window. */
+    start_gives = 0;
+    poll_rounds = 2;
+    poll_prints = "Removing paint...\npaint was uninstalled.\n";
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    CHECK(r.poll_timer > 0);
+    root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "more", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 6);                           /* once while working: never */
+    for (int i = 0; i < 3; i++)
+        root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.status, 0);
+    CHECK_STR(r.info, "paint was uninstalled.");
+    CHECK_EQ(r.poll_timer, 0);
+
+    /* A job that fails says its own last line, and answers -EIO. */
+    root_ready(&r, WM_ROOT_DELETE_ACCOUNT, WM_ROOT_OPTION_DELETE, "sam");
+    poll_code = 1;
+    poll_prints = "users: no account 'sam'\n";
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_POLL, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(r.status, -EIO);
+    CHECK_STR(r.info, "users: no account 'sam'");
+
+    /* Create: the new password is checked first, then handed over and
+     * wiped with the rest. */
+    root_ready(&r, WM_ROOT_CREATE_ACCOUNT, 0, "sam");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", 0);
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "abc", 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "abc", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "at least 4") != NULL);
+    char too_long[ROOTASK_FRESH_MAX + 2];
+    memset(too_long, 'x', sizeof too_long - 1);
+    too_long[sizeof too_long - 1] = '\0';
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, too_long, 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, too_long, 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "too long") != NULL);
+    root_send(&r, ROOT_MSG_FRESH, KUI_SOURCE_PERSON, "sunny day", 0);
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny dau", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "not the same") != NULL);
+    CHECK(all_zero(r.again, sizeof r.again));
+    root_send(&r, ROOT_MSG_AGAIN, KUI_SOURCE_PERSON, "sunny day", 0);
+    poll_rounds = 1;
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 1);
+    CHECK_STR(started_fresh, "sunny day");
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK(all_zero(r.fresh, sizeof r.fresh));
+    CHECK(all_zero(r.again, sizeof r.again));
+
+    /* Cancel while asking: -ECANCELED, everything wiped. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
+    root_send(&r, ROOT_MSG_CANCEL, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(r.status, -ECANCELED);
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK_EQ(start_calls, 0);
+    /* Esc is Cancel (not a program's); while working it does nothing. */
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "half", 0);
+    struct kui_msg esc = { .size = sizeof esc, .msg = ROOT_MSG_KEYS, .what = KUI_WHAT_KEY,
+                           .value = KUI_KEY_ESCAPE, .source = KUI_SOURCE_PROGRAM };
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_STR(r.password, "half");
+    esc.source = KUI_SOURCE_PERSON;
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_EQ(r.status, -ECANCELED);
+    CHECK(all_zero(r.password, sizeof r.password));
+    root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
+    start_gives = 0;
+    poll_rounds = 5;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    rootask_update(root_app, &r, &esc, NULL);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    if (r.poll_timer > 0)
+        (void)kui_timer_stop(root_app, r.poll_timer);
+    kui_app_destroy(root_app);
+    root_app = NULL;
+    test_root_typing();
+}
+
+/* The root dialog's look (TK5c), approved by the owner on 21 December 2026. */
+#define GOLDEN_ROOT              0x3acb8150b049527bull
+#define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
+#define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
+
+static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
+                         const char *argument, int how, uint64_t expected)
+{
+    checks++;
+    static struct rootask r;
+    root_ready(&r, action, 0, argument);
+    if (how == 1) {
+        strlcpy(r.fresh, "sunny day", sizeof r.fresh);
+        strlcpy(r.again, "sunny", sizeof r.again);
+        strlcpy(r.info, "The two new passwords are not the same.", sizeof r.info);
+    } else if (how == 2) {
+        r.phase = ROOTASK_DONE;
+        r.status = 0;
+        r.info_color = KUI_C_GOOD;
+        strlcpy(r.info, "paint was uninstalled.", sizeof r.info);
+    }
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0);
+    if (gfx_surface_alloc(&s, (int32_t)(ROOTASK_WIDTH * scale / 100),
+                          (int32_t)((uint32_t)height * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &r, .view = rootask_view,
+                               .update = rootask_update };
+    kui_app *app = NULL;
+    int res = kui_app_create(&def, &app);
+    if (res == 0 && choices != NULL &&
+        kui_app_follow(app, choices, kui_system_theme(choices->dark)) < 0)
+        res = -EINVAL;
+    if (res == 0)
+        res = kui_app_frame(app, s.width, s.height);
+    if (res == 0 && how == 0) {
+        (void)rootask_focus(kui_app_ui(app), &r);
+        res = kui_app_frame(app, s.width, s.height);
+    }
+    if (res == 0)
+        kui_paint(kui_app_ui(app), &s, true);
+    if (app != NULL)
+        kui_app_destroy(app);
+    rootask_wipe(&r);
+    if (res != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, res);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
 int portalk_selftest(void)
 {
     if (!make_scratch()) {
@@ -640,6 +991,11 @@ int portalk_selftest(void)
     struct kui_choices light = *kui_get_choices(NULL);
     light.dark = 0;
     asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
+    test_root();
+    root_picture("root", NULL, WM_ROOT_UNINSTALL_APP, "paint", 0, GOLDEN_ROOT);
+    root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,
+                 GOLDEN_ROOT_CREATE_LIGHT);
+    root_picture("root-done", NULL, WM_ROOT_UNINSTALL_APP, "paint", 2, GOLDEN_ROOT_DONE);
     remove_scratch();
     printf("portalk selftest: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

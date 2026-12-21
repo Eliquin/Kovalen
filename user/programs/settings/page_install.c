@@ -11,7 +11,7 @@
  *   |  | Replaces    Version 0.9, installed now |  |
  *   |  | Package     /disk/hello-window.kapp    |  |
  *   |  +----------------------------------------+  |
- *   |  root's password  [.......]                  |
+ *   |  (not root: the system's root dialog asks)   |
  *   |  [progress / what happened]                  |
  *   |                          [Cancel] [Install]  |
  *   +----------------------------------------------+
@@ -23,9 +23,14 @@
  * would refuse is said so at once, with the reason, and can't be
  * installed from here.
  *
- * HOW IT INSTALLS: the way Settings does every root action (Users,
- * Apps' Uninstall): `install` in the hidden shell (shell.c), `sudo ` in
- * front when you are not root, root's password typed in when sudo asks.
+ * HOW IT INSTALLS: root (the window's own, or the kernel's job below)
+ * runs `install` in the hidden shell (shell.c). Anyone else asks the
+ * system's root dialog (TK5c, wm/protocol.h "ROOT WORK"): this window
+ * sends the package's path to the desktop, which checks the person may
+ * read it and shows portalk's dialog; root's password goes there - this
+ * window never sees it - and the kernel runs `settings --install-app
+ * PATH --no-window` as root: this file again, without a window. The
+ * window hears only how it ended, then asks the kernel's list itself.
  * The package's PATH never goes into that line: it is written to a file
  * of ours in /tmp (made new, only we may write it, its name ours: digits
  * and letters), and the line says `install --path-file THAT_FILE` - so a
@@ -39,8 +44,8 @@
  * is asked whether the app really is there now, in that version.
  *
  * WITHOUT A WINDOW (--no-window): the same steps, printing the window's
- * message, root only (nobody to ask a password of) - for the kernel tests
- * (src/proc/kapp_test.c).
+ * message, root only (nobody to ask a password of) - for the root
+ * dialog's job and the kernel tests (src/proc/kapp_test.c).
  */
 #include "settingsapp.h"
 #include "security.h"
@@ -52,12 +57,12 @@
 #define IDLE_MS         (5 * 60 * 1000)     /* the installer said nothing */
 #define FRAME_MS        80                  /* the spinner's next frame   */
 
-enum { ID_FIELD = 1, ID_INSTALL, ID_CANCEL, ID_CLOSE };
+enum { ID_INSTALL = 1, ID_CANCEL, ID_CLOSE };
 
 enum state {
     STATE_CANT,             /* the package can't be installed: Close     */
     STATE_READY,            /* Install / Cancel (again after a failure)   */
-    STATE_WORKING,          /* the hidden shell is on it                  */
+    STATE_WORKING,          /* the hidden shell or root's dialog is on it */
     STATE_OVER,             /* done (or nothing left to try): Close       */
 };
 
@@ -72,8 +77,7 @@ static struct {
     size_t     files;
     char       old[APPCONF_VERSION_MAX + 1];
     enum state state;
-    struct look_edit admin;                 /* on admin_text                */
-    char       admin_text[FIELD_MAX];
+    uint32_t   root_request;                /* root's dialog asked, or 0    */
     char       message[400];
     bool       message_error;
     char       stage[24];                   /* the installer's progress     */
@@ -85,7 +89,7 @@ static struct {
     struct wm_window *window;
     bool       dirty, quit, visible;
     uint64_t   next_frame;
-} w = { .admin = LOOK_EDIT_ON(w.admin_text) };
+} w;
 
 /* ----------------------------------------------------------- the package -- */
 
@@ -242,17 +246,62 @@ static void job_done(bool finished, const char *answer)
             say(true, "%s", install_result_text(w.result));
         break;
     }
-    if (!w.cli && w.state == STATE_READY && !w.root)
-        control_focus(ID_FIELD, 0);
 }
 
-/* Start installing (root's password `admin`, NULL for root). */
-static void start(const char *admin)
+/* Root's dialog answered: 0 when `settings --install-app PATH
+ * --no-window` ran as root and said it worked. Its own words were in the
+ * dialog; the kernel's list says whether the app really is there. */
+static void root_answer(const struct wm_choose_info *c)
 {
-    if (w.state != STATE_READY || shell_busy())
+    if (c->mode != WM_CHOOSE_ROOT || w.root_request == 0 || c->request != w.root_request)
+        return;                             /* not ours */
+    w.root_request = 0;
+    char now[APPCONF_VERSION_MAX + 1];
+    kapp_installed_version(w.conf.name, now, sizeof now);
+    if (c->status == 0 && strcmp(now, w.conf.version) == 0) {
+        w.state = STATE_OVER;
+        w.exit_code = 0;
+        say(false, "%s %s was %s. Start it from the menu%s.", w.conf.title, w.conf.version,
+            w.old[0] ? "updated" : "installed", w.old[0] ? "; people's data of it is kept" : "");
+    } else if (c->status == 0) {
+        w.state = STATE_READY;
+        say(true, "It was not installed: the list of installed apps doesn't show it.");
+    } else {
+        w.state = STATE_READY;
+        say(true, "%s", root_work_text(c->status));
+    }
+}
+
+/* Not root: ask the system's root dialog (see the top). */
+static void start_by_dialog(void)
+{
+    static uint32_t next = 1;
+    if (w.path[0] != '/') {
+        say(true, "The package's whole path is needed (it starts with '/').");
         return;
-    if (!w.root && (admin == NULL || admin[0] == '\0')) {
-        say(true, "Type root's password: only the administrator may install apps.");
+    }
+    uint32_t request = next++;
+    if (next == 0)
+        next = 1;
+    int err = wm_ask_root(w.window, request, WM_ROOT_INSTALL_APP, w.path, false);
+    if (err < 0) {
+        say(true, "%s", root_work_text(err));
+        return;
+    }
+    w.root_request = request;
+    w.state = STATE_WORKING;
+    w.stage[0] = '\0';
+    w.percent = -1;
+    say(false, "Waiting for root's password in the system's dialog...");
+}
+
+/* Start installing: as root in the hidden shell, or by root's dialog. */
+static void start(void)
+{
+    if (w.state != STATE_READY || shell_busy() || w.root_request != 0)
+        return;
+    if (!w.root) {
+        start_by_dialog();
         return;
     }
     int err = write_path_file();
@@ -266,7 +315,7 @@ static void start(const char *admin)
         say(true, "\"%s\" is not an app's name.", w.conf.name);
         return;
     }
-    err = shell_run(command, NULL, w.root ? NULL : admin, NULL, job_done);
+    err = shell_run(command, NULL, NULL, NULL, job_done);
     if (err < 0) {
         drop_path_file();
         say(true, "A shell could not be started: %s.", error_name(err));
@@ -351,16 +400,11 @@ static void draw(void)
         y = draw_note(s, x, y, width, w.shown) + 8;
     }
 
-    if (!w.root && (w.state == STATE_READY || w.state == STATE_WORKING)) {
-        gfx_draw_text(s, fonts.normal, x, y, "root's password (only the administrator may "
-                      "install apps)", COLOR_TEXT_2);
-        y += fonts.normal->line_height + 4;
-        ui_field(s, gfx_rect_make(x, y, width, 32), ID_FIELD, &w.admin, NULL,
-                 w.state == STATE_READY);
-        y += 32 + 12;
-    }
+    if (!w.root && w.state == STATE_READY)
+        y = draw_note(s, x, y, width, "Only the administrator may install apps: the system "
+                      "asks for root's password in a window of its own.") + 8;
 
-    if (w.state == STATE_WORKING) {
+    if (w.state == STATE_WORKING && w.root_request == 0) {
         /* The bar: the installer's percent, or full and pale while the
          * kernel hashes (it says no percent then). */
         struct gfx_rect bar = gfx_rect_make(x, y, width, 8);
@@ -406,8 +450,7 @@ static void activate(int id)
 {
     switch (id) {
     case ID_INSTALL:
-        start(w.admin.text);
-        field_clear(&w.admin);          /* shell.c has its own copy now */
+        start();
         break;
     case ID_CANCEL:
     case ID_CLOSE:
@@ -415,7 +458,7 @@ static void activate(int id)
             w.quit = true;
         break;
     default:
-        break;                          /* the field: the click focused it */
+        break;
     }
     w.dirty = true;
 }
@@ -448,7 +491,7 @@ static void on_pointer(const struct input_event *e)
     if (released && controls.press_id >= 0) {
         int held = controls.press_id;
         controls.press_id = -1;
-        if (id == held && c->kind != CONTROL_FIELD)
+        if (id == held)
             activate(held);
         w.dirty = true;
     }
@@ -468,10 +511,6 @@ static void on_key(const struct input_event *e)
         activate(w.state == STATE_READY ? ID_INSTALL : w.state == STATE_WORKING ? -1
                                                                                : ID_CLOSE);
         return;
-    }
-    if (w.state == STATE_READY && !w.root && field_key(&w.admin, e)) {
-        control_focus(ID_FIELD, 0);
-        w.dirty = true;
     }
 }
 
@@ -537,6 +576,10 @@ static int window_loop(void)
             w.visible = e.on;
             w.dirty = w.dirty || e.on;
             break;
+        case WM_EVENT_CHOSEN:
+            root_answer(&e.choose);
+            w.dirty = true;
+            break;
         case WM_EVENT_CLOSE:
             /* Not while installing: the shell would be hung up halfway
              * (the kernel keeps the app whole either way, but the window
@@ -560,8 +603,8 @@ static int no_window(void)
     if (!w.root) {
         /* No window to ask root's password in, and it is never taken from
          * a command line or a file. */
-        printf("settings: only root installs apps here; the install window asks for root's "
-               "password\n");
+        printf("settings: only root installs apps here; the install window asks the "
+               "system's root dialog\n");
         return 3;
     }
     if (w.state != STATE_READY) {
@@ -570,7 +613,7 @@ static int no_window(void)
     }
     printf("%s %s (%s), %lu file%s; replaces: %s\n", w.conf.title, w.conf.version, w.conf.name,
            (unsigned long)w.files, w.files == 1 ? "" : "s", w.old[0] ? w.old : "nothing");
-    start(NULL);
+    start();
     if (w.state != STATE_WORKING) {
         printf("%s\n", w.message);
         return 1;
@@ -603,8 +646,6 @@ int install_app_main(int argc, char **argv)
     memset(&w, 0, sizeof w);
     w.exit_code = 1;                    /* not installed (until it is) */
     w.cli = !window;
-    look_edit_init(&w.admin, w.admin_text, sizeof w.admin_text, 0, "");
-    field_secret(&w.admin, true);
     struct account_entry me;
     w.root = identity(&me) == 0 && me.uid == 0;
     strlcpy(w.path, file, sizeof w.path);
@@ -620,11 +661,8 @@ int install_app_main(int argc, char **argv)
         return 1;
     }
     controls.hover_id = controls.press_id = controls.focus_id = -1;
-    if (w.state == STATE_READY && !w.root)
-        control_focus(ID_FIELD, 0);
     int status = window_loop();
     drop_path_file();
-    field_clear(&w.admin);
     wm_window_close(w.window);
     if (status == -EPIPE && wm_standalone())
         printf("settings: the screen was taken back (Ctrl+Alt+Backspace)\n");

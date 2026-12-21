@@ -139,6 +139,17 @@ Additions keep version 1 (old apps never send or expect them):
   only; close it before `wm_save_finish`, or the commit fails with
   -EBUSY. Requests 28-31 and event 130 are the chooser's own (portalk);
   the desktop ignores them from any other program.
+* **Root work (TK5c)**: `wm_ask_root(window, request, action, argument,
+  option)` asks the desktop for one of the system's root jobs
+  (`WM_ROOT_INSTALL_APP` with the .kapp's whole path, which the person
+  must be able to read; `WM_ROOT_UNINSTALL_APP`, `WM_ROOT_CREATE_ACCOUNT`,
+  `WM_ROOT_DELETE_ACCOUNT` with the name; `option` true deletes the data
+  or the home too). The system's root dialog asks the person for root's
+  password; the app never sees it. The answer is `WM_EVENT_CHOSEN` with
+  mode `WM_CHOOSE_ROOT` and a status only: 0 done, -ECANCELED, -EIO (the
+  job failed; the dialog said why), -EBUSY (a root dialog is open
+  already), -EINVAL, -EPIPE. Nothing else can be run as root this way;
+  wm/protocol.h "ROOT WORK" has the rules.
 
 ## 2. The SDK: `make app-sdk`
 

@@ -31,6 +31,20 @@
  * all (-EBUSY past them). A program's start path is collected in pieces
  * before its WM_CHOOSE (STARTS slots, the oldest reused).
  *
+ * ROOT WORK (TK5c; protocol.h "ROOT WORK"). WM_CHOOSE with mode
+ * WM_CHOOSE_ROOT starts `portalk root ...`: the system's root dialog,
+ * which asks for root's password and has the kernel start the job
+ * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from a
+ * portalk this desktop started). One at a time. While it is up it holds
+ * the screen (portal_root_guard, K484): no full screen, on top, focused,
+ * presses outside it and the desktop's own shortcuts ignored. For an
+ * install the person must be able to read the file themselves.
+ * A program whose root dialog ended without the work done (cancelled,
+ * refused, the dialog died) must wait before it may ask again (ROOT_QUIET:
+ * 2 s, doubling to 2 minutes; -EAGAIN meanwhile), so a program can't
+ * put the dialog back up as fast as the person closes it and lock them
+ * out of their own screen (security review of TK5c, finding 4).
+ *
  * AGENTS' QUESTIONS (TK5b; abi/agent.h AGENT_ASK, docs/AGENTS.md 2.4).
  * Every REAP_MS the desktop reads the questions its person's agents are
  * waiting on (AGENT_QUESTIONS: the kernel shows a person only their own
@@ -70,6 +84,7 @@ struct ticket {
     uint32_t path_got;
     bool     placed;                    /* its window was put over the app's */
     uint64_t done_at;                   /* T_DONE since (desktop.now)      */
+    char     program[WM_PROGRAM_MAX];   /* the asking program's name (root) */
 };
 
 /* A portal owes nothing more after T_DONE; one still running this long
@@ -82,6 +97,18 @@ struct ticket {
 #define ENDED_GRACE_MS  2000
 
 static struct ticket tickets[WM_CHOOSE_TOTAL_MAX];
+
+/* The root dialog's back-off, by program name (the kernel's, so a program
+ * can't dodge it by a new pid or a new window title). A full table drops
+ * its entry that can ask soonest. */
+#define ROOT_QUIET_SLOTS   8
+#define ROOT_QUIET_FIRST   2000ULL      /* ms after the first no           */
+#define ROOT_QUIET_MAX     120000ULL    /* ms, the longest wait            */
+static struct {
+    char     program[WM_PROGRAM_MAX];   /* "": free                        */
+    uint64_t wait;                      /* the current wait, ms            */
+    uint64_t until;                     /* desktop.now it may ask again    */
+} root_quiet[ROOT_QUIET_SLOTS];
 static uint32_t next_ticket = 1;
 
 /* Start paths sent before a WM_CHOOSE (WM_CHOOSE_PATH). */
@@ -95,6 +122,55 @@ static struct {
 static uint64_t start_clock;
 
 /* ------------------------------------------------------------ helpers -- */
+
+static int root_quiet_find(const char *program)
+{
+    for (int i = 0; i < ROOT_QUIET_SLOTS; i++)
+        if (root_quiet[i].program[0] != '\0' &&
+            strncmp(root_quiet[i].program, program, WM_PROGRAM_MAX) == 0)
+            return i;
+    return -1;
+}
+
+/* A root dialog for `program` ended without the work done: its next wait
+ * doubles. */
+static void root_quiet_note(const char *program)
+{
+    int i = root_quiet_find(program);
+    if (i < 0) {
+        i = 0;
+        for (int k = 0; k < ROOT_QUIET_SLOTS; k++) {
+            if (root_quiet[k].program[0] == '\0') {
+                i = k;
+                break;
+            }
+            if (root_quiet[k].until < root_quiet[i].until)
+                i = k;
+        }
+        memset(&root_quiet[i], 0, sizeof root_quiet[i]);
+        snprintf(root_quiet[i].program, sizeof root_quiet[i].program, "%s", program);
+    }
+    uint64_t wait = root_quiet[i].wait == 0 ? ROOT_QUIET_FIRST : root_quiet[i].wait * 2;
+    if (wait > ROOT_QUIET_MAX)
+        wait = ROOT_QUIET_MAX;
+    root_quiet[i].wait = wait;
+    root_quiet[i].until = desktop.now + wait;
+}
+
+/* The work was done: the program starts afresh. */
+static void root_quiet_clear(const char *program)
+{
+    int i = root_quiet_find(program);
+    if (i >= 0)
+        memset(&root_quiet[i], 0, sizeof root_quiet[i]);
+}
+
+static bool root_quiet_now(const char *program)
+{
+    int i = root_quiet_find(program);
+    return i >= 0 && desktop.now < root_quiet[i].until;
+}
+
 
 static struct ticket *ticket_of_portal(int64_t pid)
 {
@@ -249,7 +325,8 @@ void portal_choose(struct client *c, const void *data, size_t size)
         answer_app(c->pid, m->request, -EINVAL, m->mode, NULL, -1, 0);
         return;
     }
-    int mine = 0;
+    bool root = m->mode == WM_CHOOSE_ROOT;
+    int mine = 0, roots = 0;
     struct ticket *t = NULL;
     for (int i = 0; i < WM_CHOOSE_TOTAL_MAX; i++) {
         if (tickets[i].state != T_FREE && tickets[i].state != T_DONE &&
@@ -258,12 +335,30 @@ void portal_choose(struct client *c, const void *data, size_t size)
             if (tickets[i].request == m->request)
                 mine = WM_CHOOSE_OPEN_MAX;  /* that number is open already */
         }
+        if (tickets[i].state == T_ASKED && tickets[i].mode == WM_CHOOSE_ROOT)
+            roots++;
         if (tickets[i].state == T_FREE && t == NULL)
             t = &tickets[i];
     }
-    if (mine >= WM_CHOOSE_OPEN_MAX || t == NULL) {
+    /* One root dialog on the screen at a time: it holds the keyboard. */
+    if (mine >= WM_CHOOSE_OPEN_MAX || t == NULL || (root && roots > 0)) {
         answer_app(c->pid, m->request, -EBUSY, m->mode, NULL, -1, 0);
         return;
+    }
+    if (root && root_quiet_now(c->program)) {
+        answer_app(c->pid, m->request, -EAGAIN, m->mode, NULL, -1, 0);
+        return;
+    }
+    if (root && m->action == WM_ROOT_INSTALL_APP) {
+        /* Root reads the file: it must be one the person could read
+         * themselves, or an app could have root install what the person
+         * may not even see. */
+        int h = file_open(start, FILE_READ);
+        if (h < 0) {
+            answer_app(c->pid, m->request, h, m->mode, NULL, -1, 0);
+            return;
+        }
+        handle_close(h);
     }
     /* The portal: what to ask comes in its argv (each string checked
      * above; the kernel copies them). Who asks is the program's window
@@ -274,13 +369,28 @@ void portal_choose(struct client *c, const void *data, size_t size)
     /* The title is the program's to set, so the program's name (which
      * the kernel gives) is shown with it: "Notes (notepad)". */
     char who[WM_TITLE_MAX + WM_PROGRAM_MAX + 4];
-    if (w != NULL && w->title[0] != '\0' && strcmp(w->title, c->program) != 0)
-        snprintf(who, sizeof who, "%s (%s)", w->title, c->program);
-    else
+    if (w != NULL && w->title[0] != '\0' && strcmp(w->title, c->program) != 0) {
+        /* For root work the kernel's name comes first, so a title can't
+         * pose as another program ("Settings" from "evil" reads
+         * "evil (Settings)"; review finding 8). */
+        if (root)
+            snprintf(who, sizeof who, "%s (%s)", c->program, w->title);
+        else
+            snprintf(who, sizeof who, "%s (%s)", w->title, c->program);
+    } else
         snprintf(who, sizeof who, "%s", c->program);
     const char *argv[] = { PORTAL_PROGRAM, "choose", ticket_text, mode_text, who, c->program,
                            m->types, m->name, start };
-    int64_t pid = spawn(PORTAL_PROGRAM, argv, sizeof argv / sizeof argv[0]);
+    /* Root work: `portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT`,
+     * the argument the file (install) or the name. */
+    char action_text[4], option_text[4];
+    snprintf(action_text, sizeof action_text, "%u", (unsigned)m->action);
+    snprintf(option_text, sizeof option_text, "%u", (unsigned)m->option);
+    const char *root_argv[] = { PORTAL_PROGRAM, "root", ticket_text, action_text, option_text,
+                                who, c->program,
+                                m->action == WM_ROOT_INSTALL_APP ? start : m->name };
+    int64_t pid = root ? spawn(PORTAL_PROGRAM, root_argv, sizeof root_argv / sizeof root_argv[0])
+                       : spawn(PORTAL_PROGRAM, argv, sizeof argv / sizeof argv[0]);
     if (pid < 0) {
         program_log(LOG_PROBLEM, "desktop: can't start the file chooser: %s", error_name((int)pid));
         answer_app(c->pid, m->request, -EPIPE, m->mode, NULL, -1, 0);
@@ -297,6 +407,7 @@ void portal_choose(struct client *c, const void *data, size_t size)
     t->mode = m->mode;
     t->portal_pid = pid;
     t->finish_port = -1;
+    snprintf(t->program, sizeof t->program, "%s", c->program);
 }
 
 void portal_save_finish(struct client *c, const void *data, size_t size)
@@ -324,6 +435,8 @@ void portal_client_gone(int64_t pid)
         struct ticket *t = &tickets[i];
         if (t->state == T_FREE || t->app_pid != pid)
             continue;
+        if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
+            root_quiet_note(t->program);    /* quitting doesn't skip the wait */
         if (t->state == T_ASKED && !t->ended)
             (void)kill(t->portal_pid);  /* no file was made yet */
         else if (t->state == T_SAVING)
@@ -393,8 +506,20 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle)
         if (size != sizeof *m || m->ticket != t->id || t->state != T_ASKED)
             break;
         int status = m->status > 0 ? -EPROTO : m->status;
-        if (status == 0 && (handle < 0 || !wm_path_piece_whole(t->path, t->path_got, m->path_length) ||
-                            (t->mode == WM_CHOOSE_SAVE && t->finish_port < 0)))
+        if (t->mode == WM_CHOOSE_ROOT) {
+            /* A status only: no path, no handle (protocol.h ROOT WORK). */
+            if (handle >= 0 || m->path_length != 0)
+                status = -EPROTO;
+            if (handle >= 0)
+                handle_close(handle);
+            handle = -1;
+            if (status == 0)
+                root_quiet_clear(t->program);
+            else
+                root_quiet_note(t->program);
+        } else if (status == 0 &&
+                   (handle < 0 || !wm_path_piece_whole(t->path, t->path_got, m->path_length) ||
+                    (t->mode == WM_CHOOSE_SAVE && t->finish_port < 0)))
             status = -EPROTO;
         /* What the program may do with it: read, or (Save) write. */
         uint32_t rights = t->mode == WM_CHOOSE_SAVE ? RIGHT_WRITE : RIGHT_READ;
@@ -441,6 +566,16 @@ void portal_place(int64_t pid, struct gfx_rect *frame)
     if (t == NULL || t->placed)
         return;
     t->placed = true;
+    if (t->mode == WM_CHOOSE_ROOT) {
+        /* The root dialog is the screen's, not a window's: the middle. */
+        frame->x = (desktop.width - frame->w) / 2;
+        frame->y = desktop.work.y + (desktop.work.h - frame->h) / 3;
+        if (frame->x < 0)
+            frame->x = 0;
+        if (frame->y < desktop.work.y)
+            frame->y = desktop.work.y;
+        return;
+    }
     struct window *over = t->window != 0 ? window_find(t->window) : NULL;
     if (over == NULL || over->minimized)
         return;
@@ -484,6 +619,8 @@ void portal_reap(void)
         bool owes = t->state == T_ASKED || t->state == T_FINISHING;
         if (owes && desktop.now - t->ended_at < ENDED_GRACE_MS)
             continue;
+        if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
+            root_quiet_note(t->program);    /* the dialog died unanswered */
         if (t->app_pid != 0) {
             if (t->state == T_ASKED)
                 answer_app(t->app_pid, t->request, -EPIPE, t->mode, NULL, -1, 0);
@@ -492,6 +629,48 @@ void portal_reap(void)
         }
         ticket_release(t);
     }
+}
+
+/* ------------------------------------------------- the root dialog -- */
+
+/* The root dialog's window while it is up, or NULL. Only a genuine portal
+ * of a root ticket still waiting for its answer counts. */
+struct window *portal_root_window(void)
+{
+    for (int i = 0; i < WM_CHOOSE_TOTAL_MAX; i++) {
+        struct ticket *t = &tickets[i];
+        if (t->state != T_ASKED || t->mode != WM_CHOOSE_ROOT || t->ended ||
+            !portal_genuine(t))
+            continue;
+        for (int k = 0; k < stack_count; k++)
+            if (stack[k]->client != NULL && stack[k]->client->pid == t->portal_pid &&
+                stack[k]->system)
+                return stack[k];
+    }
+    return NULL;
+}
+
+bool portal_root_is(int64_t pid)
+{
+    struct ticket *t = ticket_of_portal(pid);
+    return t != NULL && t->mode == WM_CHOOSE_ROOT && t->state == T_ASKED && portal_genuine(t);
+}
+
+/* K484: while it is up, nothing may cover the root dialog or look like
+ * it. No window stays full screen (a full-screen program could draw a
+ * fake taskbar and dialog of its own), and the dialog is on top, shown
+ * and focused (windows.c sends every activation to it; main.c keeps the
+ * pointer's presses and the keys inside it). */
+void portal_root_guard(void)
+{
+    struct window *root = portal_root_window();
+    if (root == NULL)
+        return;
+    for (int k = 0; k < stack_count; k++)
+        if (stack[k]->fullscreen)
+            window_set_fullscreen(stack[k], false);
+    if (root->minimized || stack[stack_count - 1] != root || window_active() != root)
+        window_activate(root);
 }
 
 /* ------------------------------------------------ agents' questions -- */

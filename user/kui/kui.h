@@ -1008,7 +1008,10 @@ enum kui_event_kind {
     KUI_EV_WHEEL,                       /* x, y, delta (lines; + is down)     */
     KUI_EV_KEY_DOWN,                    /* key, modifiers                     */
     KUI_EV_FOCUS_LOST,                  /* the window lost the keyboard       */
-    KUI_EV_TEXT,                        /* typed characters: text, text_len   */
+    KUI_EV_TEXT,                        /* typed characters: text, text_len
+                                           (not the Space key: it comes as
+                                           KUI_KEY_SPACE, which a text box
+                                           types as ' ')                     */
     KUI_EV_MODIFIERS,                   /* Shift, Ctrl or Alt went down or up:
                                            modifiers (the menus' access keys
                                            are underlined while Alt is held)  */

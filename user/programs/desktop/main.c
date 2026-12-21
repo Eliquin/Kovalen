@@ -496,7 +496,8 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_FULLSCREEN: {
         const struct wm_fullscreen *m = data;
         struct window *w = owned(c, h->window);
-        if (size == sizeof *m && w != NULL)
+        /* Not while the root dialog is up (K484): nothing covers it. */
+        if (size == sizeof *m && w != NULL && (m->on == 0 || portal_root_window() == NULL))
             window_set_fullscreen(w, m->on != 0);
         break;
     }
@@ -714,6 +715,14 @@ static void on_pointer(const struct input_event *e)
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
+    /* The root dialog up (K484): presses outside it do nothing (no
+     * taskbar, no other window, no wallpaper); the pointer still moves. */
+    struct window *root = portal_root_window();
+    if (root != NULL && !windows_dragging() && !window_contains(root, e->x, e->y)) {
+        windows_pointer_away(e);
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     if (dnd_collecting())
         dnd_check_press();
     if (menu_layer_pointer(e)) {
@@ -792,6 +801,20 @@ static void on_key(const struct input_event *e)
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
+    /* The root dialog up (K484): every key is its, and none of the
+     * desktop's shortcuts work but Alt+F4, which closes it (= Cancel). */
+    struct window *root = portal_root_window();
+    if (root != NULL) {
+        super_alone = false;
+        popup_close();
+        if (window_active() != root)
+            window_activate(root);
+        if (e->key == KEY_F4 && (e->modifiers & MOD_ALT) && e->action == KEY_ACTION_PRESS)
+            window_ask_close(root);
+        else
+            windows_key(e);
+        return;
+    }
     if (is_super(e->key)) {
         if (e->action == KEY_ACTION_PRESS)
             super_alone = true;
@@ -1246,6 +1269,9 @@ int main(int argc, char **argv)
             portal_agents();
             next_reap = desktop.now + REAP_MS;
         }
+        /* The root dialog holds the screen while it is up (K484): each
+         * pass, after whatever the last batch of messages changed. */
+        portal_root_guard();
         if (next_reap - desktop.now < timeout)
             timeout = next_reap - desktop.now;
         /* Settings changed by `config set desktop ...` (or Notepad) show

@@ -79,6 +79,16 @@ int64_t process_pid(const struct process *p)
     return p->pid;
 }
 
+int64_t process_parent_pid(const struct process *p)
+{
+    /* The parent changes when it ends (its children are adopted), so it
+     * is read under the lock that adoption takes. */
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int64_t pid = p->parent != NULL ? p->parent->pid : 0;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return pid;
+}
+
 struct process *process_current(void)
 {
     struct thread *t = thread_current();

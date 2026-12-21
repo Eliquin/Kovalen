@@ -718,6 +718,14 @@ static bool choose_answer(const uint8_t *data, long size, int handle, struct wm_
     e->choose = (struct wm_choose_info){ .request = m->request, .status = m->status,
                                          .mode = choose_open[open].mode, .handle = -1,
                                          .path = "" };
+    bool root = choose_open[open].mode == WM_CHOOSE_ROOT;
+    if (root) {
+        /* Root work: a status, never a path or a handle (protocol.h). */
+        if (e->choose.status > 0 || handle >= 0 || m->path_length != 0)
+            e->choose.status = -EPROTO;
+        choose_open[open].request = 0;
+        return false;                   /* a handle sent with it is closed */
+    }
     if (e->choose.status > 0 || (e->choose.status == 0 && handle < 0))
         e->choose.status = -EPROTO;
     int slot = choose_path_slot(m->request, false);
@@ -2133,6 +2141,57 @@ int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const c
     return 0;
 }
 
+int wm_ask_root(struct wm_window *window, uint32_t request, unsigned action,
+                const char *argument, bool option)
+{
+    if (request == 0 || argument == NULL || (window != NULL && !window->used))
+        return -EINVAL;
+    bool install = action == WM_ROOT_INSTALL_APP;
+    size_t length = install ? strlen(argument) : 0;
+    if (length >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    if (install && argument[0] != '/')
+        return -EINVAL;                 /* the dialog shows the whole path */
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.header.window = window != NULL ? window->id : 0;
+    m.request = request;
+    m.mode = WM_CHOOSE_ROOT;
+    m.action = (uint8_t)(action <= 0xFF ? action : 0);
+    m.option = option ? WM_ROOT_OPTION_DELETE : 0;
+    m.path_length = (uint32_t)length;
+    int err = field_copy(m.name, install ? "" : argument, sizeof m.name);
+    if (err < 0)
+        return err;
+    if (!wm_choose_fields_ok(&m))
+        return -EINVAL;                 /* the desktop would refuse it too */
+    if (choose_find(request) >= 0)
+        return -EBUSY;
+    int slot = -1;
+    for (int i = 0; i < CHOOSE_SLOTS && slot < 0; i++)
+        if (choose_open[i].request == 0)
+            slot = i;
+    if (slot < 0 || choose_open_count() >= WM_CHOOSE_OPEN_MAX)
+        return -EBUSY;
+    err = connect_only();
+    if (err == -ENOENT && wm.mode == STANDALONE)
+        return -ENOSYS;
+    if (err < 0)
+        return err;
+    err = send_path_pieces(wm.server, WM_CHOOSE_PATH, request, argument, length);
+    if (err == 0)
+        err = send_surely(&m, sizeof m, NO_HANDLE);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    choose_open[slot].request = request;
+    choose_open[slot].mode = WM_CHOOSE_ROOT;
+    choose_open[slot].saving = false;
+    return 0;
+}
+
 int wm_save_finish(uint32_t request, bool commit)
 {
     int open = choose_find(request);
@@ -2192,6 +2251,14 @@ int wm_portal_answer(uint32_t ticket, int status, const char *path, int handle,
         return err;
     struct wm_portal_answer m = { { WM_PORTAL_ANSWER, 0 }, ticket, status, (uint32_t)length, 0 };
     return portal_send(&m, sizeof m, status == 0 ? handle : NO_HANDLE, rights);
+}
+
+int wm_portal_root_answer(uint32_t ticket, int status)
+{
+    if (status > 0)
+        return -EINVAL;
+    struct wm_portal_answer m = { { WM_PORTAL_ANSWER, 0 }, ticket, status, 0, 0 };
+    return portal_send(&m, sizeof m, NO_HANDLE, 0);
 }
 
 int wm_portal_saved(uint32_t ticket, int status)

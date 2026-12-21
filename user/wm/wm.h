@@ -113,7 +113,8 @@ enum wm_event_type {
 struct wm_choose_info {
     uint32_t    request;            /* the program's number, as asked       */
     int32_t     status;             /* 0, -ECANCELED, or another error      */
-    uint32_t    mode;               /* WM_CHOOSE_OPEN, _SAVE or _FOLDER     */
+    uint32_t    mode;               /* WM_CHOOSE_OPEN, _SAVE, _FOLDER or
+                                       _ROOT (a status only)               */
     int         handle;             /* CHOSEN with status 0; else -1        */
     const char *path;               /* CHOSEN with status 0; else ""        */
 };
@@ -368,6 +369,18 @@ int wm_connect(void);
  */
 int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const char *start,
               const char *name, const char *types);
+/*
+ * ROOT WORK (TK5c; protocol.h "ROOT WORK"). Ask the system's root dialog
+ * to do one of the system's root jobs (WM_ROOT_INSTALL_APP with the
+ * .kapp's absolute path; WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or
+ * _DELETE_ACCOUNT with the name; `option`: delete the app's data or the
+ * account's home too). The person types root's password there - never in
+ * the program. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
+ * a status only (0 done, -ECANCELED, -EIO the job failed and the dialog
+ * said why). Errors as wm_choose's.
+ */
+int wm_ask_root(struct wm_window *window, uint32_t request, unsigned action,
+                const char *argument, bool option);
 /* A Save answered with status 0: put the written file in place (commit)
  * or throw it away. Close the save's handle first: the file can't be
  * put in place (or thrown away) while it is open, and a commit then
@@ -382,5 +395,7 @@ int wm_portal_port(uint32_t ticket, int port);
 int wm_portal_answer(uint32_t ticket, int status, const char *path, int handle,
                      uint32_t rights);
 int wm_portal_saved(uint32_t ticket, int status);
+/* The root dialog's answer: a status only (0, -ECANCELED, -EIO, ...). */
+int wm_portal_root_answer(uint32_t ticket, int status);
 
 #endif

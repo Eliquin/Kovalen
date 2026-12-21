@@ -360,6 +360,13 @@ int install_app_main(int argc, char **argv);
  * password. Prints the page's message; exit 0 removed, 1 not, 2 usage,
  * 3 not root, 4 no apps here, 7 no such app. */
 int apps_uninstall_cli(int argc, char **argv);
+/* `settings --create-account NAME` (its password one line on standard
+ * input) and `settings --delete-account NAME [--delete-home]`
+ * (page_users.c): what the Users page does as root, without a window -
+ * what the root dialog runs (TK5c; abi/syscall.h LOGIN_ROOT_RUN). Root
+ * only. Prints the shell's answer; exit 0 done, 1 not, 2 usage, 3 not
+ * root. */
+int users_account_cli(int argc, char **argv);
 
 /* The third-party licences the stick carries (About, "Third-party
  * licences"): /res/licenses/INDEX.txt, written by tools/make_licenses.sh -
@@ -456,6 +463,20 @@ int selftest_run(void);
  * wiped as soon as they are typed in or the job ends.
  * Returns 0, -EBUSY (one at a time) or the error opening the terminal.
  */
+/* ---------------------------------------------------------- rootwork.c -- */
+
+/* Root work through the system's root dialog (TK5c): WM_ROOT_* with the
+ * file or name; `option` deletes the data or home too. The answer comes
+ * to `done`: 0 done, -ECANCELED, -EIO (the dialog said why), or the
+ * desktop's error. 0 asked, -EBUSY (one at a time), or wm_ask_root's. */
+typedef void (*root_done_fn)(int status);
+int  root_work_ask(unsigned action, const char *argument, bool option, root_done_fn done);
+bool root_work_busy(void);
+/* WM_EVENT_CHOSEN (main.c). */
+void root_work_answer(const struct wm_choose_info *c);
+/* What to tell the person about a status that isn't 0 (NULL for 0). */
+const char *root_work_text(int status);
+
 typedef void (*shell_done_fn)(bool finished, const char *answer);
 int  shell_run(const char *command, const char *current, const char *admin, const char *fresh,
                shell_done_fn done);

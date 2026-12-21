@@ -742,9 +742,37 @@ carries this into apps:
 - **Password fields** are drawn and read by the toolkit: the text never
   appears in the accessibility tree, can't be copied out (K300 already
   does this), and is wiped after use.
-- **Asking for root** goes through one system dialog (as Settings'
-  install window does today), never through an app drawing its own
-  password prompt.
+- **Asking for root** goes through one system dialog (TK5c, done),
+  never through an app drawing its own password prompt. A program asks
+  the desktop (`wm_ask_root()`, WM_CHOOSE with mode WM_CHOOSE_ROOT,
+  wm/protocol.h "ROOT WORK") for one of the system's root jobs: install
+  a .kapp, remove an app (optionally with everyone's data), create an
+  account, delete an account (optionally with its home). The desktop
+  starts `/bin/portalk root ...` as the person; the dialog (portalk
+  rootask.c, golden images in both themes) says who asks and for what,
+  and takes root's password - and for a new account its password, twice.
+  The program never sees a password: it hears 0, -ECANCELED or -EIO (the
+  job ran and failed; the dialog showed the job's last line), and looks
+  again at what it changed. portalk hands the password to the kernel
+  (`SYS_LOGIN LOGIN_ROOT_RUN`, session/rootrun.c), which accepts the call
+  only from /bin/portalk started by the session's desktop, running as
+  the logged-in person and not as an agent, checks root's password
+  through accountk (with its waits after wrong tries; root with the
+  built-in password is refused, -ENOKEY), checks the request against its
+  own short list (`settings --install-app FILE --no-window`,
+  `--uninstall-app NAME [--delete-data]`, `--create-account NAME`,
+  `--delete-account NAME [--delete-home]`) and starts it as root, each
+  try in the security log ("root dialog"). While the dialog is up the
+  desktop holds the screen for it (K484): one at a time (-EBUSY), no
+  window stays full screen or may go full screen, every activation goes
+  to the dialog, every key reaches it (Alt+F4 closes it), and presses
+  outside it do nothing; only the person's own input counts in it (kui
+  KUI_SOURCE_PERSON), and Esc or the X cancel. A running root job can't
+  be cancelled half way: the window stays until it ends. Settings uses
+  it for Install, Uninstall, Add Account and Remove Account when not
+  root; a person changes their own password with `SYS_LOGIN
+  LOGIN_PASSWORD` (the old one, then the new one), so no password is
+  typed into a hidden terminal any more.
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

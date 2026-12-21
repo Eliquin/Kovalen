@@ -332,6 +332,8 @@ bool windows_bar_hidden(void);
 struct window *window_at(int32_t x, int32_t y);
 /* The active (focused) window, or NULL. */
 struct window *window_active(void);
+/* Is (x, y) on w, its frame included (and w not minimized)? */
+bool window_contains(const struct window *w, int32_t x, int32_t y);
 /* The program presented: switch buffers if needed; note the damage. */
 void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
                       uint32_t count);
@@ -867,6 +869,12 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle);
 bool portal_is_portal(int64_t pid);
 /* A portal's first window: put it over the window it was asked for. */
 void portal_place(int64_t pid, struct gfx_rect *frame);
+/* The root dialog (TK5c): its window while up (else NULL); is pid its
+ * portal; and the guard that keeps it on top, focused and with no full
+ * screen under it (K484; after every batch of messages). */
+struct window *portal_root_window(void);
+bool portal_root_is(int64_t pid);
+void portal_root_guard(void);
 /* Portals that ended (every REAP_MS). */
 void portal_reap(void);
 /* Agents' questions to the person (TK5b): show new ones, close ended

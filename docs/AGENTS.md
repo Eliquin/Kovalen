@@ -224,6 +224,17 @@ learns the answer). Each question is a record twice: `asked` (approval
 made and who answered. The desktop looks for new questions every second
 and shows at most two windows at once; the rest wait their turn.
 
+### 2.5 Root's password is never an agent's (TK5c)
+
+An agent can't ask for root work: the system's root dialog (docs/
+TOOLKIT.md section 9) is a person's. Two gates hold it shut: an agent's
+lot has no `SYS_LOGIN` at all (so neither `LOGIN_ROOT_RUN` nor
+`LOGIN_PASSWORD`: -EACCES, recorded), and it can't look up the desktop
+by name to open a window or ask it for anything. The kernel checks once
+more that the root dialog's caller is not an agent (-EPERM). Inside the
+dialog only the person's own input counts: kui's agent and program
+actions are ignored.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,

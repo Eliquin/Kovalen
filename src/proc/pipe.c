@@ -17,6 +17,7 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "lib/sha256.h"
 
 struct pipe;
 
@@ -121,6 +122,10 @@ uint32_t pipe_count(void)
 static void pipe_free(struct pipe *pipe)
 {
     user_give(pipe->owner);
+    /* What went through may have been a secret (a password line to
+     * `settings --create-account`, sudo's): not left in freed memory. */
+    if (pipe->buffer != NULL)
+        secure_zero(pipe->buffer, PIPE_BUFFER_SIZE);
     kfree(pipe->buffer);
     kfree(pipe);
     __atomic_sub_fetch(&pipes_live, 1, __ATOMIC_RELAXED);

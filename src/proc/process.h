@@ -878,5 +878,7 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 int64_t process_pid(const struct process *p);
+/* The pid of p's parent now (0: started by the kernel, or adopted by it). */
+int64_t process_parent_pid(const struct process *p);
 
 #endif

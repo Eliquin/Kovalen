@@ -19,7 +19,8 @@
  *   - "whole" is said of a path that isn't `length` bytes, absolute,
  *     ended with '\0' there, or is refused where it is;
  *   - a request's fields are passed that a second, plainer reading of
- *     the rules (below) refuses, or the other way round.
+ *     the rules (below) refuses, or the other way round - root work's
+ *     (WM_CHOOSE_ROOT, TK5c) included.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -41,11 +42,44 @@ static bool plain_text(const char *field, size_t capacity)
     return false;                       /* no end inside the field */
 }
 
+/* Root work (TK5c): which names, options and paths go with each action. */
+static bool plain_name(const char *name, bool account)
+{
+    size_t n = strnlen(name, WM_CHOOSE_NAME_MAX);
+    if (n == 0 || n == WM_CHOOSE_NAME_MAX || n > (account ? 31u : 63u))
+        return false;
+    if (account ? !(name[0] >= 'a' && name[0] <= 'z')
+                : !((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= '0' && name[0] <= '9')))
+        return false;
+    return strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-_") == n;
+}
+
+static bool plain_root(const struct wm_choose *m)
+{
+    if (m->types[0] != '\0' || m->option > 1)
+        return false;
+    if (m->action == WM_ROOT_INSTALL_APP)
+        return m->name[0] == '\0' && m->option == 0 && m->path_length != 0;
+    if (m->path_length != 0)
+        return false;
+    if (m->action == WM_ROOT_UNINSTALL_APP)
+        return plain_name(m->name, false);
+    if (m->action == WM_ROOT_CREATE_ACCOUNT)
+        return m->option == 0 && plain_name(m->name, true);
+    if (m->action == WM_ROOT_DELETE_ACCOUNT)
+        return plain_name(m->name, true);
+    return false;
+}
+
 static bool plain_fields(const struct wm_choose *m)
 {
-    if (m->mode != WM_CHOOSE_OPEN && m->mode != WM_CHOOSE_SAVE && m->mode != WM_CHOOSE_FOLDER)
+    bool root = m->mode == WM_CHOOSE_ROOT;
+    if (m->mode != WM_CHOOSE_OPEN && m->mode != WM_CHOOSE_SAVE && m->mode != WM_CHOOSE_FOLDER &&
+        !root)
         return false;
-    if (m->reserved[0] | m->reserved[1] | m->reserved[2])
+    if (m->reserved != 0 || (!root && (m->action | m->option)))
+        return false;
+    if (root && !plain_root(m))
         return false;
     if (!plain_text(m->name, sizeof m->name) || !plain_text(m->types, sizeof m->types))
         return false;

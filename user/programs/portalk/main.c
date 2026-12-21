@@ -9,6 +9,10 @@
  *                     started by the desktop when an agent of the person
  *                     asks for a right (TK5b; agentask.h): show the
  *                     question; the person allows or denies
+ *   portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT
+ *                     started by the desktop when a program asks for root
+ *                     work (TK5c; rootask.h): root's password, then the
+ *                     kernel starts the job as root
  *   portalk --selftest [--golden-out FOLDER]
  *                     check the chooser without a window (exit code 0 =
  *                     all passed)
@@ -36,6 +40,7 @@
  */
 #include "chooser.h"
 #include "agentask.h"
+#include "rootask.h"
 #include "settings.h"
 #include "golden.h"
 #include "wm/wm.h"
@@ -365,6 +370,166 @@ static int agent_question(int argc, char **argv)
     return 0;
 }
 
+/* ------------------------------------------------------ the root dialog -- */
+
+/* The job: the kernel starts it (LOGIN_ROOT_RUN); we read its output from
+ * a pipe and wait for it as its parent. */
+struct root_job {
+    int64_t pid;
+    int     output;                     /* the read end, or -1              */
+};
+
+static int root_start(struct rootask *r)
+{
+    struct root_job *j = r->job;
+    int out[2], in[2] = { -1, -1 };
+    int err = pipe_create(out, 0);
+    if (err < 0)
+        return err;
+    bool create = r->action == WM_ROOT_CREATE_ACCOUNT;
+    if (create && (err = pipe_create(in, 0)) < 0) {
+        handle_close(out[0]);
+        handle_close(out[1]);
+        return err;
+    }
+    static struct login_root_run run;   /* 1.2 KiB: not on the stack */
+    memset(&run, 0, sizeof run);
+    run.version = LOGIN_ROOT_RUN_VERSION;
+    run.std[0] = create ? in[0] : PIPE_SPAWN_INHERIT;
+    run.std[1] = out[1];
+    run.std[2] = out[1];
+    strlcpy(run.password, r->password, sizeof run.password);
+    strlcpy(run.program, "settings", sizeof run.program);
+    bool deleting = r->option == WM_ROOT_OPTION_DELETE;
+    static const char *const actions[] = { NULL, "--install-app", "--uninstall-app",
+                                           "--create-account", "--delete-account" };
+    strlcpy(run.args[0], actions[r->action], sizeof run.args[0]);
+    strlcpy(run.args[1], r->argument, sizeof run.args[1]);
+    run.argc = 2;
+    if (deleting) {
+        strlcpy(run.args[2], r->action == WM_ROOT_UNINSTALL_APP ? "--delete-data"
+                                                                : "--delete-home",
+                sizeof run.args[2]);
+        run.argc = 3;
+    }
+    int64_t pid = login_root_run(&run);
+    volatile char *secret = run.password;
+    for (size_t i = 0; i < sizeof run.password; i++)
+        secret[i] = 0;
+    handle_close(out[1]);               /* the job has its own copy */
+    if (create)
+        handle_close(in[0]);
+    if (pid < 0) {
+        handle_close(out[0]);
+        if (create)
+            handle_close(in[1]);
+        return (int)pid;
+    }
+    if (create) {
+        /* The new password, once, as `users create` asks for it twice
+         * (settings --create-account reads one line). Short enough to go
+         * in whole (PIPE_ATOMIC_MAX); then the end is closed. */
+        char line[ROOTASK_SECRET + 1];
+        size_t n = strlcpy(line, r->fresh, sizeof line - 1);
+        line[n++] = '\n';
+        long w = file_write(in[1], line, n);
+        volatile char *v = line;
+        for (size_t i = 0; i < sizeof line; i++)
+            v[i] = 0;
+        handle_close(in[1]);
+        if (w != (long)n)
+            program_log(LOG_PROBLEM, "portalk: can't give the new password to the job: %s",
+                        error_name(w < 0 ? (int)w : -EIO));
+    }
+    j->pid = pid;
+    j->output = out[0];
+    return 0;
+}
+
+static int root_poll(struct rootask *r, int *exit_code)
+{
+    struct root_job *j = r->job;
+    for (;;) {
+        long waiting = j->output >= 0 ? pipe_available(j->output) : 0;
+        if (waiting <= 0)
+            break;
+        char bytes[256];
+        long n = file_read(j->output, bytes, waiting < (long)sizeof bytes ? (size_t)waiting
+                                                                         : sizeof bytes);
+        if (n <= 0)
+            break;
+        rootask_output(r, bytes, (size_t)n);
+    }
+    int64_t got = wait_child_no_hang(j->pid, exit_code);
+    if (got == -EAGAIN)
+        return 0;
+    /* Ended: what it printed last is in the pipe already. */
+    for (;;) {
+        char bytes[256];
+        long waiting = j->output >= 0 ? pipe_available(j->output) : 0;
+        if (waiting <= 0)
+            break;
+        long n = file_read(j->output, bytes, waiting < (long)sizeof bytes ? (size_t)waiting
+                                                                         : sizeof bytes);
+        if (n <= 0)
+            break;
+        rootask_output(r, bytes, (size_t)n);
+    }
+    if (j->output >= 0)
+        handle_close(j->output);
+    j->output = -1;
+    return got < 0 ? (int)got : 1;
+}
+
+static int root_setup(kui_app *app, void *user)
+{
+    (void)user;
+    return kui_timer_start(app, ROOT_MSG_ARM, ROOTASK_ARM_MS, false) < 0 ? -EIO : 0;
+}
+
+static int root_work(int argc, char **argv)
+{
+    uint32_t ticket, action, option;
+    if (argc != 8 || !parse_number(argv[2], &ticket) || ticket == 0 ||
+        !parse_number(argv[3], &action) || !parse_number(argv[4], &option)) {
+        printf("portalk: started by the desktop only\n");
+        return 2;
+    }
+    static struct rootask r;
+    static struct root_job job = { .pid = -1, .output = -1 };
+    r.start = root_start;
+    r.poll = root_poll;
+    r.job = &job;
+    if (!rootask_init(&r, action, option, argv[5], argv[7])) {
+        (void)wm_portal_root_answer(ticket, -EINVAL);
+        return 2;
+    }
+    (void)argv[6];                      /* the program's name: in WHO already */
+    struct kui_app_def def = {
+        .size = sizeof def, .title = "Administrator", .icon = "user",
+        .width = ROOTASK_WIDTH,
+        .height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
+                  (strlen(r.what) > 56 ? 38 : 0),
+        .state = &r, .view = rootask_view, .update = rootask_update,
+        .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL, .setup = root_setup,
+    };
+    int result = kui_run_app(&def);
+    rootask_wipe(&r);
+    if (result < 0) {
+        program_log(LOG_PROBLEM, "portalk: can't show the root dialog: %s", error_name(result));
+        if (r.phase == ROOTASK_ASKING)
+            r.status = -EPIPE;
+    }
+    /* A job still running (the window failed): it runs on as root; the
+     * program is told it isn't known how it ended. */
+    if (r.phase == ROOTASK_WORKING)
+        r.status = -EIO;
+    if (job.output >= 0)
+        handle_close(job.output);
+    int err = wm_portal_root_answer(ticket, r.status);
+    return err < 0 ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
@@ -379,6 +544,8 @@ int main(int argc, char **argv)
         return choose(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "agent") == 0)
         return agent_question(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "root") == 0)
+        return root_work(argc, argv);
     printf("portalk: the system file chooser; the desktop starts it when a program asks\n"
            "usage: portalk --selftest [--golden-out FOLDER]\n");
     return 2;

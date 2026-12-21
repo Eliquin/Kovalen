@@ -14,15 +14,17 @@
  *                      never holds up the window
  *   SYS_PROCESS_LIST   whether a program of the app is running now
  *
- * WHAT ONLY THE SHELL CAN DO
+ * WHAT ONLY ROOT CAN DO
  * Removing an app is `uninstall NAME` (Kondensar's program,
  * user/programs/kondensar/install.c), which only root may run: the kernel
- * refuses SECURITY_APP_REMOVE to anyone else. So, as the Users page
- * does for `users create`, this page runs `uninstall NAME --yes
- * [--delete-data]` in a hidden shell (shell.c) - with `sudo ` in front
- * when you are not root, and root's password typed in when sudo asks for
- * it (never on the command line, never in a file). It can do exactly
- * what you could do in the Terminal, with the same checks.
+ * refuses SECURITY_APP_REMOVE to anyone else. Root's Settings runs
+ * `uninstall NAME --yes [--delete-data]` in a hidden shell (shell.c),
+ * exactly what root could do in the Terminal. Anyone else asks the
+ * system's root dialog (TK5c, rootwork.c): the desktop shows it, it takes
+ * root's password - this page never sees it - and the kernel runs
+ * `settings --uninstall-app NAME [--delete-data]` as root, which is
+ * apps_uninstall_cli below, the same shell path. The page hears only
+ * whether it worked, and looks at the list again.
  *
  * AN APP THAT IS RUNNING
  * The kernel lets an app be removed while it runs: its folder is renamed
@@ -38,7 +40,7 @@
 
 enum {
     ID_UNINSTALL = 1, ID_STORAGE,
-    ID_FIELD_ADMIN = 10, ID_DELETE_DATA, ID_CANCEL, ID_OK,
+    ID_DELETE_DATA = 10, ID_CANCEL, ID_OK,
 };
 
 #define APPS_SHOWN   64
@@ -60,11 +62,9 @@ static struct {
     char              title[APPCONF_TITLE_MAX + 1]; /* may change under it */
     bool              delete_data;
     bool              running;
-    struct look_edit  admin;            /* on admin_text                   */
-    char              admin_text[FIELD_MAX];
     char              error[200];
-    bool              working;          /* the shell is on it              */
-} sheet = { .admin = LOOK_EDIT_ON(sheet.admin_text) };
+    bool              working;          /* the shell or root's dialog is on it */
+} sheet;
 
 /* The job's result (job_done), for the window and for --uninstall-app. */
 static struct {
@@ -276,7 +276,6 @@ static void job_done(bool finished, const char *answer)
         return;
 
     sheet.working = false;
-    field_clear(&sheet.admin);
     reload();
     if (job.result == UNINSTALL_DONE || job.result == UNINSTALL_NO_APP ||
         job.result == UNINSTALL_NO_PLACE) {
@@ -286,13 +285,36 @@ static void job_done(bool finished, const char *answer)
         app_toast(job.result != UNINSTALL_DONE, "%s", job.message);
     } else {
         snprintf(sheet.error, sizeof sheet.error, "%s", job.message);
-        control_focus(!is_root() ? ID_FIELD_ADMIN : ID_CANCEL, 0);
+        control_focus(ID_CANCEL, 0);
     }
     app_redraw();
 }
 
-/* Start `uninstall` for job.name; 0 or the error (job.message says it). */
-static int start_job(const char *admin)
+/* Root's dialog answered (rootwork.c): 0 when `settings --uninstall-app`
+ * ran as root and said it worked. Its own words were in the dialog. */
+static void root_done(int status)
+{
+    sheet.working = false;
+    reload();
+    if (status == 0) {
+        if (job.delete_data)
+            app_toast(false, "%s was uninstalled, and everyone's data of it deleted.",
+                      job.title);
+        else
+            app_toast(false, "%s was uninstalled. People's data of it is kept in ~/AppData/%s.",
+                      job.title, job.name);
+        sheet.open = false;
+        controls.focus_id = -1;
+    } else {
+        snprintf(sheet.error, sizeof sheet.error, "%s", root_work_text(status));
+        control_focus(ID_CANCEL, 0);
+    }
+    app_redraw();
+}
+
+/* Start `uninstall` for job.name as root; 0 or the error (job.message
+ * says it). */
+static int start_job(void)
 {
     char command[96];
     if (!uninstall_command(job.name, job.delete_data, is_root(), command, sizeof command)) {
@@ -300,7 +322,7 @@ static int start_job(const char *admin)
         return -EINVAL;
     }
     job.over = false;
-    int err = shell_run(command, NULL, is_root() ? NULL : admin, NULL, job_done);
+    int err = shell_run(command, NULL, NULL, NULL, job_done);
     if (err < 0)
         snprintf(job.message, sizeof job.message, "A shell could not be started: %s.",
                  error_name(err));
@@ -311,8 +333,6 @@ static int start_job(const char *admin)
 
 static void open_sheet(const struct app_row *r)
 {
-    field_clear(&sheet.admin);
-    field_secret(&sheet.admin, true);
     snprintf(sheet.name, sizeof sheet.name, "%s", r->name);
     snprintf(sheet.title, sizeof sheet.title, "%s", r->title);
     mark_running();
@@ -321,15 +341,14 @@ static void open_sheet(const struct app_row *r)
     sheet.error[0] = '\0';
     sheet.working = false;
     sheet.open = true;
-    control_focus(is_root() ? ID_CANCEL : ID_FIELD_ADMIN, 0);
+    control_focus(ID_CANCEL, 0);
     app_redraw();
 }
 
 static void close_sheet(void)
 {
     if (sheet.working)
-        return;                         /* let the shell finish first */
-    field_clear(&sheet.admin);
+        return;                         /* let the shell or the dialog finish */
     sheet.open = false;
     controls.focus_id = -1;
     app_redraw();
@@ -342,26 +361,26 @@ static bool sheet_open(void)
 
 static void submit(void)
 {
-    if (sheet.working || shell_busy())
+    if (sheet.working || shell_busy() || root_work_busy())
         return;
-    if (!is_root() && sheet.admin.length == 0) {
-        snprintf(sheet.error, sizeof sheet.error,
-                 "Type root's password: only the administrator may remove apps.");
-        control_focus(ID_FIELD_ADMIN, 0);
-        app_redraw();
-        return;
-    }
     job.cli = false;
     snprintf(job.name, sizeof job.name, "%s", sheet.name);
     snprintf(job.title, sizeof job.title, "%s", sheet.title);
     job.delete_data = sheet.delete_data;
-    if (start_job(sheet.admin.text) < 0) {
-        snprintf(sheet.error, sizeof sheet.error, "%s", job.message);
+    int err;
+    if (is_root()) {
+        err = start_job();
+        if (err < 0)
+            snprintf(sheet.error, sizeof sheet.error, "%s", job.message);
     } else {
+        err = root_work_ask(WM_ROOT_UNINSTALL_APP, job.name, job.delete_data, root_done);
+        if (err < 0)
+            snprintf(sheet.error, sizeof sheet.error, "%s", root_work_text(err));
+    }
+    if (err == 0) {
         sheet.working = true;
         sheet.error[0] = '\0';
     }
-    field_clear(&sheet.admin);          /* shell.c has its own copy now */
     app_redraw();
 }
 
@@ -418,14 +437,9 @@ static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
             y += h + 12;
         }
 
-        if (!is_root()) {
-            gfx_draw_text(s, fonts.normal, x, y, "root's password (only the administrator "
-                          "may remove apps)", COLOR_TEXT_2);
-            y += fonts.normal->line_height + 4;
-            ui_field(s, gfx_rect_make(x, y, w, 32), ID_FIELD_ADMIN, &sheet.admin, NULL,
-                     !sheet.working);
-            y += 32 + 14;
-        }
+        if (!is_root())
+            y = draw_note(s, x - 2, y, w + 4, "Only the administrator may remove apps: the "
+                          "system asks for root's password in a window of its own.") + 12;
 
         if (sheet.error[0] != '\0') {
             y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 60), sheet.error,
@@ -451,19 +465,12 @@ static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
     }
 }
 
+/* The sheet has no field: its buttons and the switch take keys in
+ * main.c, as everywhere. */
 static bool key(const struct input_event *e)
 {
-    if (!sheet.open || e->action == KEY_ACTION_RELEASE)
-        return false;
-    if (controls.focus_id != ID_FIELD_ADMIN)
-        return false;                   /* buttons and the switch: main.c */
-    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        submit();
-        return true;
-    }
-    if (sheet.working)
-        return true;
-    return field_key(&sheet.admin, e);
+    (void)e;
+    return false;
 }
 
 /* --------------------------------------------------------------- page -- */
@@ -538,15 +545,16 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
             draw_row(s, gfx_rect_make(x + 48, ry, w - 48 - bw - 24, APP_ROW_H), r->title, text,
                      NULL);
             ui_button(s, gfx_rect_make(x + w - bw - 14, ry + (APP_ROW_H - 30) / 2, bw, 30),
-                      ID_UNINSTALL, i, "Uninstall...", BUTTON_NORMAL, !shell_busy());
+                      ID_UNINSTALL, i, "Uninstall...", BUTTON_NORMAL,
+                      !shell_busy() && !root_work_busy());
         }
         y += card.h + 12;
         if (size_next < row_count)
             app_animate();              /* "adding up..." becomes a size  */
     }
 
-    y = draw_note(s, x, y, w, "Uninstalling removes an app for everyone (root's password is "
-                  "asked unless you are root). People's data of it, in ~/AppData, is kept "
+    y = draw_note(s, x, y, w, "Uninstalling removes an app for everyone (the system asks for "
+                  "root's password unless you are root). People's data of it, in ~/AppData, is kept "
                   "unless you choose to delete it.");
     y = draw_note(s, x, y + 6, w, "In the Terminal: 'apps' lists them, 'install FILE.kapp' "
                   "adds one and 'uninstall NAME' removes one (as root, or with sudo).");
@@ -557,7 +565,7 @@ static void activate(int id, int value)
 {
     switch (id) {
     case ID_UNINSTALL:
-        if (value >= 0 && value < row_count && !shell_busy())
+        if (value >= 0 && value < row_count && !shell_busy() && !root_work_busy())
             open_sheet(&rows[value]);
         break;
     case ID_STORAGE:
@@ -574,7 +582,7 @@ static void activate(int id, int value)
         submit();
         break;
     default:
-        break;                          /* the field: the click focused it */
+        break;
     }
     app_redraw();
 }
@@ -601,8 +609,8 @@ int apps_uninstall_cli(int argc, char **argv)
     if (!is_root()) {
         /* No window to ask root's password in, and it is never taken
          * from a command line or a file. */
-        printf("settings: only root removes apps here; Settings > Apps asks for root's "
-               "password\n");
+        printf("settings: only root removes apps here; Settings > Apps asks the system's "
+               "root dialog\n");
         return 3;
     }
     memset(&job, 0, sizeof job);
@@ -615,7 +623,7 @@ int apps_uninstall_cli(int argc, char **argv)
     const struct app_row *r = find_row(name);
     if (r != NULL)
         snprintf(job.title, sizeof job.title, "%s", r->title);
-    if (start_job(NULL) < 0) {
+    if (start_job() < 0) {
         printf("settings: %s\n", job.message);
         return 1;
     }

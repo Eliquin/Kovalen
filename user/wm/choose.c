@@ -59,15 +59,51 @@ static bool types_ok(const char *types)
     return true;
 }
 
+/* A name of root work: an app's (a-z 0-9, then also - and _, at most
+ * 63) or an account's (a letter first, at most 31). The kernel checks
+ * again with its own rules (session/rootrun.c); this keeps nonsense
+ * from reaching the dialog. */
+static bool root_name_ok(const char *name, bool account)
+{
+    size_t n = 0;
+    for (; name[n] != '\0'; n++) {
+        char c = name[n];
+        bool letter = c >= 'a' && c <= 'z', digit = c >= '0' && c <= '9';
+        if (n == 0 ? !(letter || (digit && !account))
+                   : !(letter || digit || c == '-' || c == '_'))
+            return false;
+    }
+    return n > 0 && n <= (account ? 31u : 63u);
+}
+
+static bool root_fields_ok(const struct wm_choose *m)
+{
+    if (m->types[0] != '\0' || m->option > WM_ROOT_OPTION_DELETE)
+        return false;
+    switch (m->action) {
+    case WM_ROOT_INSTALL_APP:
+        return m->name[0] == '\0' && m->option == 0 && m->path_length > 0;
+    case WM_ROOT_UNINSTALL_APP:
+        return m->path_length == 0 && root_name_ok(m->name, false);
+    case WM_ROOT_CREATE_ACCOUNT:
+        return m->path_length == 0 && m->option == 0 && root_name_ok(m->name, true);
+    case WM_ROOT_DELETE_ACCOUNT:
+        return m->path_length == 0 && root_name_ok(m->name, true);
+    default:
+        return false;
+    }
+}
+
 bool wm_choose_fields_ok(const struct wm_choose *m)
 {
-    if (m->mode < WM_CHOOSE_OPEN || m->mode > WM_CHOOSE_FOLDER ||
-        m->reserved[0] != 0 || m->reserved[1] != 0 || m->reserved[2] != 0)
+    if (m->mode < WM_CHOOSE_OPEN || m->mode > WM_CHOOSE_ROOT || m->reserved != 0)
+        return false;
+    if (m->mode != WM_CHOOSE_ROOT && (m->action != 0 || m->option != 0))
         return false;
     if (!field_ok(m->name, sizeof m->name) || !field_ok(m->types, sizeof m->types) ||
         !types_ok(m->types))
         return false;
     if (strchr(m->name, '/') != NULL || strcmp(m->name, ".") == 0 || strcmp(m->name, "..") == 0)
         return false;
-    return true;
+    return m->mode != WM_CHOOSE_ROOT || root_fields_ok(m);
 }

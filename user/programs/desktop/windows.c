@@ -596,8 +596,19 @@ static void set_focus(struct window *w)
     }
 }
 
+bool window_contains(const struct window *w, int32_t x, int32_t y)
+{
+    return !w->minimized && gfx_rect_contains(hit_rect(w), x, y);
+}
+
 void window_activate(struct window *w)
 {
+    /* While the root dialog is up, it is the one window that may be
+     * active (K484): any other activation - a new window, the taskbar,
+     * Alt+Tab, a program's own request - goes to it instead. */
+    struct window *root = portal_root_window();
+    if (root != NULL)
+        w = root;
     /* Already the visible, topmost, focused window (the usual case for a
      * click inside the window one is working in): nothing changes, so
      * nothing - the taskbar especially - needs repainting. */

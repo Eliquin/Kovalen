@@ -680,6 +680,13 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
         }
         moved = true;
         break;
+    case KUI_KEY_SPACE:
+        /* The Space key comes as a key, not as text (it presses a focused
+         * button); in a text box it types a space. Ctrl or Alt with it
+         * is a shortcut, never typed. */
+        if (ev->modifiers & (KUI_MOD_CTRL | KUI_MOD_ALT))
+            return false;
+        return kui__edit_text(ui, c, " ", 1);
     case KUI_KEY_BACKSPACE:
     case KUI_KEY_DELETE:
         if (sel_lo(e) == sel_hi(e)) {

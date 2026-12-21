@@ -130,6 +130,21 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     for (long i = 0; i < n; i++)
         refusal |= records[i].kind == AGENT_RECORD_FILE && records[i].result == -EACCES;
     EXPECT(refusal, true);
+    /* The root dialog's call and the password change are the person's:
+     * the agent's lot refuses all of SYS_LOGIN (-EACCES, recorded,
+     * security/agents.c) before session.c - whose own check, an agent
+     * gets -EPERM, is the second gate (TK5c). */
+    struct login_root_run run;
+    memset(&run, 0, sizeof run);
+    run.version = LOGIN_ROOT_RUN_VERSION;
+    run.argc = 2;
+    for (int i = 0; i < 3; i++)
+        run.std[i] = PIPE_SPAWN_INHERIT;
+    snprintf(run.program, sizeof run.program, "settings");
+    snprintf(run.args[0], sizeof run.args[0], "--delete-account");
+    snprintf(run.args[1], sizeof run.args[1], "ktuser");
+    EXPECT(login_root_run(&run), -EACCES);
+    EXPECT(login_password("old", "newer"), -EACCES);
     printf("agenttest: %d failure(s)\n", failures);
     return failures;
 }

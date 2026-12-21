@@ -103,5 +103,12 @@ static inline int login_change(const char *name, const char *old_password,
 { return (int)syscall4(SYS_LOGIN, LOGIN_CHANGE, name, old_password, new_password); }
 static inline int64_t login_wait(const char *name)
 { return syscall4(SYS_LOGIN, LOGIN_WAIT, name, 0, 0); }
+/* The root dialog (portalk only, TK5c): start one program of the
+ * kernel's list as root -> its pid (wait_child for its exit code). */
+static inline int64_t login_root_run(struct login_root_run *request)
+{ return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
+/* The caller's own password (the logged-in person, not an agent). */
+static inline int login_password(const char *old_password, const char *new_password)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_PASSWORD, 0, old_password, new_password); }
 
 #endif

@@ -1792,7 +1792,7 @@ static void raw_choose(uint32_t request, uint8_t mode, uint32_t window, const ch
     m.header.window = window;
     m.request = request;
     m.mode = mode;
-    m.reserved[1] = reserved;
+    m.reserved = reserved;
     m.path_length = (uint32_t)length;
     if (name != NULL)
         memcpy(m.name, name, strnlen(name, sizeof m.name));
@@ -2006,6 +2006,85 @@ static bool kill_blocked(void)
     return false;
 }
 
+/* `wmtest root ACTION ARGUMENT [delete]` (TK5c): ask the desktop for one
+ * of the system's root jobs and wait for the person (the kernel test at
+ * the keyboard). A second ask while the first is open is -EBUSY at once:
+ * one root dialog at a time. After a cancel, asking again at once is
+ * -EAGAIN (the desktop's back-off). Exits 0 done, 10 cancelled, 11 the job
+ * failed, 12 anything else, 1 a check failed. */
+static int root_mode(const char *action_text, const char *argument, bool option)
+{
+    if (action_text[0] < '1' || action_text[0] > (char)('0' + WM_ROOT_DELETE_ACCOUNT) ||
+        action_text[1] != '\0')
+        return 2;
+    unsigned action = (unsigned)(action_text[0] - '0');
+    struct wm_window *w = plain_window("wmtest root", 320, 200);
+    if (w == NULL)
+        return 1;
+    struct wm_event e;
+    /* After a cancelled dialog wmtest must wait (the back-off, portal.c
+     * ROOT_QUIET): both asks are answered -EAGAIN at once, in order, and
+     * it asks again a little later. At most 20 s: the kernel test's
+     * waits stay well below that. */
+    bool shown = false;
+    for (int tries = 0; tries < 40 && !shown; tries++) {
+        CHECK(wm_ask_root(w, 1, action, argument, option) == 0);
+        CHECK(wm_ask_root(w, 2, action, argument, option) == 0);
+        if (!wait_for(WM_EVENT_CHOSEN, &e, ANSWER_MS) || e.choose.mode != WM_CHOOSE_ROOT) {
+            CHECK(!"an answer to the root ask");
+            break;
+        }
+        if (e.choose.request == 1 && e.choose.status == -EAGAIN) {
+            CHECK(wait_for(WM_EVENT_CHOSEN, &e, ANSWER_MS) && e.choose.request == 2 &&
+                  e.choose.status == -EAGAIN);
+            sleep_ms(500);
+            continue;
+        }
+        /* The dialog is up: the second ask is -EBUSY, one at a time. */
+        CHECK(e.choose.request == 2 && e.choose.status == -EBUSY);
+        shown = true;
+    }
+    if (!shown) {
+        wm_window_close(w);
+        return 1;
+    }
+    /* No program may close, hide or move the dialog for the person, not
+     * even one of theirs (winlist.c; review finding 5). */
+    uint32_t dialog = 0;
+    for (int tries = 0; tries < 100 && dialog == 0; tries++) {
+        static struct wm_window_entry list[64];
+        long n = wm_list_windows(list, 64);
+        for (long i = 0; i < n; i++)
+            if (strcmp(list[i].program, "portalk") == 0)
+                dialog = list[i].id;
+        if (dialog == 0)
+            sleep_ms(50);
+    }
+    CHECK(dialog != 0);
+    if (dialog != 0) {
+        CHECK(wm_window_control(dialog, WM_ACTION_CLOSE) == -EPERM);
+        CHECK(wm_window_control(dialog, WM_ACTION_MINIMIZE) == -EPERM);
+        CHECK(wm_window_control(dialog, WM_ACTION_ACTIVATE) == -EPERM);
+    }
+    int status = -ETIMEDOUT;
+    if (wait_for(WM_EVENT_CHOSEN, &e, 120000)) {
+        CHECK(e.choose.request == 1 && e.choose.mode == WM_CHOOSE_ROOT);
+        CHECK(e.choose.handle < 0 && e.choose.path[0] == '\0');
+        status = e.choose.status;
+    }
+    printf("wmtest root: the answer is %d\n", status);
+    if (status == -ECANCELED) {
+        /* Cancelled: asking straight again is refused, without a dialog. */
+        CHECK(wm_ask_root(w, 3, action, argument, option) == 0);
+        CHECK(wait_for(WM_EVENT_CHOSEN, &e, ANSWER_MS) && e.choose.request == 3 &&
+              e.choose.status == -EAGAIN);
+    }
+    wm_window_close(w);
+    if (failures > 0)
+        return 1;
+    return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 : 12;
+}
+
 static int choose_mode(void)
 {
     (void)dir_create(CHOOSE_DIR);
@@ -2147,12 +2226,16 @@ int main(int argc, char **argv)
         r = choose_raw_mode();
     else if (argc == 2 && strcmp(argv[1], "choose") == 0)
         r = choose_mode();
+    else if ((argc == 4 || (argc == 5 && strcmp(argv[4], "delete") == 0)) &&
+             strcmp(argv[1], "root") == 0)
+        return root_mode(argv[2], argv[3], argc == 5);
     else if (argc == 1)
         r = normal_mode();
     else {
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose]\n"
+               "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;
     }

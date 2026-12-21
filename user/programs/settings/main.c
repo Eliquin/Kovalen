@@ -15,7 +15,12 @@
  *   settings --install-app FILE.kapp [--no-window]
  *                         the install window of its own (Files' Install;
  *                         page_install.c); --no-window: the same as root,
- *                         without a window (the kernel tests)
+ *                         without a window (the kernel tests, the root
+ *                         dialog)
+ *   settings --create-account NAME   (its password on standard input)
+ *   settings --delete-account NAME [--delete-home]
+ *                         the Users page's, as root, without a window:
+ *                         what the root dialog runs (TK5c; page_users.c)
  *
  * THE WINDOW
  *   +-------------+--------------------------------------+
@@ -1252,8 +1257,10 @@ static int event_loop(void)
         case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
         case WM_EVENT_DRAG_LEAVE:
         case WM_EVENT_DROP:
-        case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
-        case WM_EVENT_SAVED:
+        case WM_EVENT_CHOSEN:        /* root work's answer (rootwork.c) */
+            root_work_answer(&e.choose);
+            break;
+        case WM_EVENT_SAVED:         /* we ask for no files (wm_choose) */
         case WM_EVENT_SETTINGS:      /* not on kui yet (K483) */
         case WM_EVENT_DRAG_DONE:     /* and starts no drags */
         case WM_EVENT_ATTENTION:     /* only for the secure screen */
@@ -1289,6 +1296,9 @@ int main(int argc, char **argv)
         return apps_uninstall_cli(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--install-app") == 0)
         return install_app_main(argc, argv);
+    if (argc >= 2 && (strcmp(argv[1], "--create-account") == 0 ||
+                      strcmp(argv[1], "--delete-account") == 0))
+        return users_account_cli(argc, argv);
     int wanted = -1;
     if (argc == 2) {
         for (int i = 0; i < PAGE_COUNT; i++)

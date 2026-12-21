@@ -31,8 +31,11 @@ bool wm_path_piece_whole(char *path, uint32_t got, uint32_t length);
 /* A WM_CHOOSE's own fields: a known mode, the reserved bytes 0, the name
  * and types each ended inside their field with no control characters,
  * types "txt md" (lowercase letters and digits, single spaces between),
- * and a name that is a name ("" for none; no '/', not "." or ".."). The
- * window and the start path are the desktop's to check. */
+ * and a name that is a name ("" for none; no '/', not "." or "..").
+ * WM_CHOOSE_ROOT: a known action, an option only where it has one, no
+ * types, the name an app's or an account's, a start path exactly for an
+ * install (protocol.h "ROOT WORK"). The window and the start path are
+ * the desktop's to check. */
 bool wm_choose_fields_ok(const struct wm_choose *m);
 
 #endif
