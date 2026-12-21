@@ -1121,6 +1121,14 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * in the WINDOW (where to put the menu: KUI_PLACE_AT): the pointer, or
  * for keys the chosen one's bottom left (else the element's). */
 #define KUI_WHAT_MENU     18
+/* TK5a: the system file chooser's answers (kui_choose), source PROGRAM:
+ * CHOSEN .value the open handle (>= 0, the app's to close) or a negative
+ * status (-ECANCELED: the person said no), .text the path (text_len
+ * bytes, valid during update), .last the request kui_choose returned,
+ * .x the mode (WM_CHOOSE_*). SAVED: .value 0 or why the save failed,
+ * .last the request. */
+#define KUI_WHAT_CHOSEN   19
+#define KUI_WHAT_SAVED    20
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1321,6 +1329,25 @@ int kui_run_app(const struct kui_app_def *def);
  * passes to kui_app_follow; self-tests use it to draw an app the way a
  * person who chose light sees it. Never NULL. */
 const struct kui_theme *kui_system_theme(bool dark);
+/* The system file chooser (TK5a; Kovalen only, inside kui_run). The
+ * person chooses in the system's window (it has the system mark) and the
+ * answer comes to update as `msg` with KUI_WHAT_CHOSEN; the app gets the
+ * file opened, and never the right to look around for itself. `mode`
+ * WM_CHOOSE_OPEN, _SAVE or _FOLDER (wm/protocol.h); `start` a folder, or
+ * with Save the file's old path (NULL or "": where this program last
+ * chose); `name` Save's suggested name; `types` "txt md" (NULL: any).
+ * Returns the request (> 0), or -EINVAL, -EBUSY (two open already),
+ * -ENOSYS (no desktop: nothing to ask with), -ENAMETOOLONG.
+ *
+ * Save hands over an empty temporary file to write (WRITE only); the
+ * chosen file changes only when the app says so - after closing that
+ * handle (while it is open the commit fails with -EBUSY): kui_save_finish(app,
+ * request, true) puts it in place (synced; the old one kept whole until
+ * then), false throws it away. Its result comes as `msg` again with
+ * KUI_WHAT_SAVED. An app that quits mid-save leaves the old file. */
+int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, const char *name,
+               const char *types);
+int kui_save_finish(kui_app *app, uint32_t request, bool commit);
 
 /*
  * Follow the person's choices (K481; kui_run calls it, and tests do):
@@ -1383,6 +1410,10 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e);
 uint32_t kui_app_tick(kui_app *app, uint64_t now_ms);
 /* The window's X: close_msg, or quitting. */
 void     kui_app_close(kui_app *app);
+/* A platform's message from outside the window (the file chooser's
+ * answer): to update now, unless the app is done or inside update
+ * (false: not delivered). */
+bool     kui_app_deliver(kui_app *app, const struct kui_msg *m);
 /* Quitting (kui_quit or closed): true and its code. */
 bool     kui_app_done(const kui_app *app, int *code);
 /* Called (from any thread) when kui_post queued a message, so a sleeping

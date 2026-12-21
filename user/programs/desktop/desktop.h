@@ -284,6 +284,9 @@ struct window {
     uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
     bool                hung_drawn;     /* "(Not Responding)" is on screen  */
     uint32_t            cursor;         /* WM_SET_CURSOR: over the contents */
+    /* A window of the system's file chooser (portal.c): the desktop
+     * draws the system mark on it, which no program can. */
+    bool                system;
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -848,6 +851,24 @@ void tray_set(struct client *c, const struct wm_tray_set *m);
 void tray_remove(struct client *c, uint32_t id);
 void tray_client_gone(struct client *c);
 void tray_set_menu(struct client *c, const struct wm_tray_menu *m);
+
+/* The system file chooser's go-between (portal.c; wm/protocol.h,
+ * WM_CHOOSE). The requests of a connected program: */
+void portal_init(void);
+void portal_choose_path(struct client *c, const void *data, size_t size);
+void portal_choose(struct client *c, const void *data, size_t size);
+void portal_save_finish(struct client *c, const void *data, size_t size);
+/* A program went: its open requests end (portal stopped, file dropped). */
+void portal_client_gone(int64_t pid);
+/* WM_PORTAL_* from any sender: true if it was one (handle then used or
+ * closed here), false if it is some other message. */
+bool portal_message(int64_t pid, const void *data, size_t size, int handle);
+/* Is pid a portal this desktop started (its windows get the mark)? */
+bool portal_is_portal(int64_t pid);
+/* A portal's first window: put it over the window it was asked for. */
+void portal_place(int64_t pid, struct gfx_rect *frame);
+/* Portals that ended (every REAP_MS). */
+void portal_reap(void);
 
 /* Ctrl+Space (summon.c): show Search, or start it (search_prefs.h). True
  * if the key was the shortcut and was used. */

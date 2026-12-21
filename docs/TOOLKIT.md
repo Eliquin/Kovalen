@@ -709,12 +709,28 @@ Kovalen already checks what may run (the execution policy, the app hash
 rule) and keeps people's files apart (private homes). The toolkit
 carries this into apps:
 
-- **The system owns Open and Save.** `kui_choose_file()` asks a system
-  program (a portal, in Linux's word) to show the dialog. The app gets
-  back an open handle to the file the person picked, or a folder
-  handle, and nothing else. With per-app rights (ROADMAP "Apps from
-  strangers"), an app from a stranger has no other way into the
-  person's files. Kovalen's own apps use the same call.
+- **The system owns Open and Save** (TK5a, done). `kui_choose()` (or
+  `wm_choose()` for an app without kui) asks the desktop, which starts
+  `/bin/portalk` as the person for that one request; the chooser is
+  drawn there, in a window the app can't draw into or read. The app gets
+  back the chosen path and an open handle, and nothing else: Open - the
+  file, READ; Folder - the folder; Save - the safe save's empty
+  temporary file beside the chosen one, WRITE only (it can't read what
+  it replaces). The app writes it, closes the handle and calls
+  `kui_save_finish(app, request, true)`; only then does the portal sync
+  it and put it in place (docs/SAFE_SAVING.md), so the old file stays
+  whole until the new one is. An app that goes away mid-save leaves the
+  old file, and the temporary one is removed; a portal that dies tells
+  the app -EPIPE; Esc or Cancel is -ECANCELED. The desktop trusts a
+  portal's answers only from a process it started itself from
+  /bin/portalk (by the pid the kernel stamps on each message; pids are
+  never reused), and checks every request and answer with the same
+  pure code the library uses (user/wm/choose.c, fuzzed). The chooser
+  remembers the last folder per program (settings domain `portalk`) and
+  is a kui app itself (user/programs/portalk; its self-test has golden
+  images). With per-app rights (ROADMAP "Apps from strangers"), an app
+  from a stranger will have no other way into the person's files.
+  Kovalen's own apps use the same call (TK5d: Notepad and Paint).
 - **Drag and drop and the clipboard** keep their present rules (only
   the person's own drag, only to their own user's windows), and the
   toolkit uses them, so apps can't go round them.
@@ -726,7 +742,10 @@ carries this into apps:
   password prompt.
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
-  draw (as the secure screen already has).
+  draw (as the secure screen already has). The desktop draws it on the
+  frame of a portal's windows (TK5a: an accent strip along the top and a
+  "System" badge before the title; the owner chooses the final look),
+  never inside, so nothing a program draws can copy it.
 
 ## 10. Other toolkits: the rule
 

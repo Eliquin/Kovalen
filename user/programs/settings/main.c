@@ -1252,6 +1252,8 @@ static int event_loop(void)
         case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
         case WM_EVENT_DRAG_LEAVE:
         case WM_EVENT_DROP:
+        case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
+        case WM_EVENT_SAVED:
         case WM_EVENT_SETTINGS:      /* not on kui yet (K483) */
         case WM_EVENT_DRAG_DONE:     /* and starts no drags */
         case WM_EVENT_ATTENTION:     /* only for the secure screen */

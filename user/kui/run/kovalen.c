@@ -45,7 +45,13 @@ struct runner {
     bool alt_alone;                     /* left Alt is down, nothing else yet  */
     uint32_t serial;                    /* the choices followed (K481)         */
     uint32_t scale;                     /* ... and the scale they gave         */
+    /* The file chooser's open requests (kui_choose): their messages. */
+    struct { uint32_t request, msg; bool saving; } choosing[WM_CHOOSE_OPEN_MAX];
+    uint32_t next_request;
 };
+
+/* The one kui_run of this program (kui_choose needs its window). */
+static struct runner *running;
 
 /* ------------------------------------------------------------- the platform -- */
 
@@ -362,6 +368,83 @@ static bool follow(struct runner *r, bool first)
     return true;
 }
 
+/* ------------------------------------------------- the file chooser -- */
+
+int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, const char *name,
+               const char *types)
+{
+    struct runner *r = running;
+    if (r == NULL || app != r->app || msg == 0)
+        return -EINVAL;
+    int slot = -1;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request == 0 && slot < 0)
+            slot = i;
+    if (slot < 0)
+        return -EBUSY;
+    uint32_t request = ++r->next_request;
+    if (request == 0)
+        request = ++r->next_request;
+    int e = wm_choose(r->window, request, mode, start != NULL ? start : "",
+                      name != NULL ? name : "", types != NULL ? types : "");
+    if (e < 0)
+        return e;
+    r->choosing[slot].request = request;
+    r->choosing[slot].msg = msg;
+    r->choosing[slot].saving = false;
+    return (int)request;
+}
+
+int kui_save_finish(kui_app *app, uint32_t request, bool commit)
+{
+    struct runner *r = running;
+    if (r == NULL || app != r->app || request == 0)
+        return -EINVAL;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request == request && r->choosing[i].saving)
+            return wm_save_finish(request, commit);
+    return -EINVAL;
+}
+
+/* An answer from the chooser: to update as the message it asked for. */
+static void chosen(struct runner *r, const struct wm_event *ev)
+{
+    const struct wm_choose_info *c = &ev->choose;
+    int slot = -1;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request != 0 && r->choosing[i].request == c->request)
+            slot = i;
+    if (slot < 0) {
+        if (c->handle >= 0)
+            handle_close(c->handle);    /* not ours (can't be): not kept */
+        return;
+    }
+    bool saved = ev->type == WM_EVENT_SAVED;
+    struct kui_msg m = { .size = sizeof m, .msg = r->choosing[slot].msg,
+                         .source = KUI_SOURCE_PROGRAM, .last = c->request,
+                         .what = saved ? KUI_WHAT_SAVED : KUI_WHAT_CHOSEN,
+                         .x = (int32_t)c->mode };
+    if (saved) {
+        m.value = c->status;
+    } else {
+        m.value = c->status == 0 ? c->handle : c->status;
+        m.text = c->status == 0 ? c->path : "";
+        m.text_len = (uint32_t)strlen(m.text);
+    }
+    /* A Save answered with a file stays open until it is finished. */
+    if (!saved && c->status == 0 && c->mode == WM_CHOOSE_SAVE)
+        r->choosing[slot].saving = true;
+    else
+        r->choosing[slot].request = 0;
+    if (!kui_app_deliver(r->app, &m) && !saved && c->status == 0) {
+        /* The app is done: nobody takes the file. A Save is dropped. */
+        handle_close(c->handle);
+        if (c->mode == WM_CHOOSE_SAVE)
+            (void)wm_save_finish(c->request, false);
+        r->choosing[slot].request = 0;
+    }
+}
+
 /* ------------------------------------------------------------- the loop -- */
 
 int kui_run_app(const struct kui_app_def *def)
@@ -395,6 +478,7 @@ int kui_run_app(const struct kui_app_def *def)
         return e;
     }
     kui_app_set_wake(r.app, wake, &r);
+    running = &r;
     static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
     kui_set_clipboard(kui_app_ui(r.app), &clipboard);
     struct gfx_surface *s = wm_window_surface(r.window);
@@ -462,11 +546,20 @@ int kui_run_app(const struct kui_app_def *def)
             if (follow(&r, false))
                 all = true;
             break;
+        case WM_EVENT_CHOSEN:
+        case WM_EVENT_SAVED:
+            chosen(&r, &ev);
+            break;
         default:
             break;
         }
     }
     kui_app_set_wake(r.app, NULL, NULL);
+    running = NULL;
+    /* Saves left unfinished: thrown away (the old files stay as they were). */
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r.choosing[i].request != 0 && r.choosing[i].saving)
+            (void)wm_save_finish(r.choosing[i].request, false);
     handle_close(r.wake_pipe[0]);
     handle_close(r.wake_pipe[1]);
     wm_window_close(r.window);

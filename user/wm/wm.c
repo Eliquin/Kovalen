@@ -41,6 +41,7 @@
 #include "wm/wm.h"
 #include "system_prefs.h"
 #include "wm/cursor.h"
+#include "wm/choose.h"
 #include "gfx/system.h"
 #include "gfx/damage.h"
 
@@ -153,9 +154,13 @@ static struct wm_window *find_window(uint32_t id)
 static bool any_window_open(void);
 
 /* Still needed: a window, an icon in the tray, or watching the windows. */
+static unsigned choose_open_count(void);
+
+/* Still needed: a window, an icon in the tray, watching the windows, or
+ * a chooser request not yet answered (or a Save not yet finished). */
 static bool in_use(void)
 {
-    return any_window_open() || wm.tray != 0 || wm.watching;
+    return any_window_open() || wm.tray != 0 || wm.watching || choose_open_count() > 0;
 }
 
 /* The refresh period for a rate in millihertz (0: unknown, 60 Hz). */
@@ -185,9 +190,24 @@ static void push_event(const struct wm_event *e)
     if (wm.count == EVENT_QUEUE) {
         if (motion)
             return;
-        /* Make room: drop the oldest event. */
-        if (wm.queue[wm.head].type == WM_EVENT_WINDOW_LIST && wm.watching)
+        /* Make room: drop the oldest event - but never a chooser's answer,
+         * which may carry a handle and comes only once (at most
+         * 2 * WM_CHOOSE_OPEN_MAX are ever in the queue, so one is found). */
+        unsigned drop = 0;
+        while (drop < wm.count) {
+            enum wm_event_type t = wm.queue[(wm.head + drop) % EVENT_QUEUE].type;
+            if (t != WM_EVENT_CHOSEN && t != WM_EVENT_SAVED)
+                break;
+            drop++;
+        }
+        if (drop == wm.count)
+            return;                     /* can't happen (above); keep the answers */
+        if (wm.queue[(wm.head + drop) % EVENT_QUEUE].type == WM_EVENT_WINDOW_LIST &&
+            wm.watching)
             wm.list_lost = true;
+        /* Close the gap: the events before it move up one place. */
+        for (unsigned i = drop; i > 0; i--)
+            wm.queue[(wm.head + i) % EVENT_QUEUE] = wm.queue[(wm.head + i - 1) % EVENT_QUEUE];
         wm.head = (wm.head + 1) % EVENT_QUEUE;
         wm.count--;
     }
@@ -603,6 +623,127 @@ static bool drag_keep(uint32_t id, int handle, uint32_t bytes, uint32_t count)
     return true;
 }
 
+/* Empty the event queue (a connection ended): a chooser's answer still
+ * in it gives its handle back here. */
+static void clear_queue(void)
+{
+    for (unsigned i = 0; i < wm.count; i++) {
+        struct wm_event *e = &wm.queue[(wm.head + i) % EVENT_QUEUE];
+        if (e->type == WM_EVENT_CHOSEN && e->choose.handle >= 0)
+            handle_close(e->choose.handle);
+    }
+    wm.head = wm.count = 0;
+}
+
+/*
+ * THE CHOOSER (TK5a). `open` lists the requests asked and not yet
+ * answered (and Saves answered but not yet finished): the connection
+ * stays while any is open. `paths` collects the chosen path's pieces for
+ * an answer; four slots, so a path handed to the program stays valid
+ * until two more answers have been taken (wm.h).
+ */
+#define CHOOSE_SLOTS (2 * WM_CHOOSE_OPEN_MAX)
+static struct {
+    uint32_t request;               /* 0: free                             */
+    uint32_t mode;
+    bool     saving;                /* a Save answered 0, not yet finished */
+} choose_open[CHOOSE_SLOTS];
+static struct {
+    uint32_t request;               /* 0: free                             */
+    uint32_t got;                   /* bytes received (pieces in any order:
+                                       the end of the furthest one)        */
+    uint64_t age;                   /* when it was last used: the oldest
+                                       slot is reused                      */
+    char     path[FILE_PATH_MAX];
+} choose_paths[CHOOSE_SLOTS];
+static uint64_t choose_clock;
+
+static unsigned choose_open_count(void)
+{
+    unsigned n = 0;
+    for (int i = 0; i < CHOOSE_SLOTS; i++)
+        n += choose_open[i].request != 0;
+    return n;
+}
+
+static int choose_find(uint32_t request)
+{
+    for (int i = 0; i < CHOOSE_SLOTS; i++)
+        if (request != 0 && choose_open[i].request == request)
+            return i;
+    return -1;
+}
+
+/* The path slot for an answer still arriving, or the oldest to reuse. */
+static int choose_path_slot(uint32_t request, bool make)
+{
+    int oldest = 0;
+    for (int i = 0; i < CHOOSE_SLOTS; i++) {
+        if (choose_paths[i].request == request)
+            return i;
+        if (choose_paths[i].age < choose_paths[oldest].age)
+            oldest = i;
+    }
+    if (!make)
+        return -1;
+    memset(&choose_paths[oldest], 0, sizeof choose_paths[oldest]);
+    choose_paths[oldest].request = request;
+    choose_paths[oldest].age = ++choose_clock;
+    return oldest;
+}
+
+/* A piece of an answer's path (WM_EV_CHOSEN_PATH): only for a request we
+ * asked, inside the path, and no bigger than the message. */
+static void choose_piece(const uint8_t *data, long size)
+{
+    const struct wm_path_piece *m = (const struct wm_path_piece *)data;
+    if (size < (long)offsetof(struct wm_path_piece, bytes) || choose_find(m->request) < 0)
+        return;
+    int slot = choose_path_slot(m->request, true);
+    if (!wm_path_piece_take(m, (size_t)size, choose_paths[slot].path, &choose_paths[slot].got))
+        choose_paths[slot].got = FILE_PATH_MAX;     /* spoilt: the answer is -EPROTO */
+}
+
+/* WM_EV_CHOSEN into WM_EVENT_CHOSEN: the path must have come whole (an
+ * absolute path, no '\0' inside), or the answer is -EPROTO and the
+ * handle goes back. True if the handle was taken. */
+static bool choose_answer(const uint8_t *data, long size, int handle, struct wm_event *e)
+{
+    const struct wm_ev_chosen *m = (const struct wm_ev_chosen *)data;
+    int open = size >= (long)sizeof *m ? choose_find(m->request) : -1;
+    if (open < 0)
+        return false;                   /* not ours (or cut short): ignore */
+    e->type = WM_EVENT_CHOSEN;
+    e->window = NULL;
+    e->choose = (struct wm_choose_info){ .request = m->request, .status = m->status,
+                                         .mode = choose_open[open].mode, .handle = -1,
+                                         .path = "" };
+    if (e->choose.status > 0 || (e->choose.status == 0 && handle < 0))
+        e->choose.status = -EPROTO;
+    int slot = choose_path_slot(m->request, false);
+    if (e->choose.status == 0) {
+        if (slot < 0 ||
+            !wm_path_piece_whole(choose_paths[slot].path, choose_paths[slot].got, m->path_length))
+            e->choose.status = -EPROTO;
+    }
+    bool taken = false;
+    if (e->choose.status == 0) {
+        e->choose.handle = handle;
+        e->choose.path = choose_paths[slot].path;
+        choose_paths[slot].request = 0;     /* kept, as delivered, until reused */
+        choose_paths[slot].age = ++choose_clock;
+        taken = true;
+    } else if (slot >= 0) {
+        choose_paths[slot].request = 0;
+    }
+    /* Answered: open no longer - unless a Save now waits to be finished. */
+    if (e->choose.status == 0 && choose_open[open].mode == WM_CHOOSE_SAVE)
+        choose_open[open].saving = true;
+    else
+        choose_open[open].request = 0;
+    return taken;
+}
+
 /* One message from the desktop. */
 static void dispatch(const uint8_t *data, long size, const struct port_message_info *info)
 {
@@ -750,6 +891,29 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_CHOSEN_PATH:
+        choose_piece(data, size);
+        break;
+    case WM_EV_CHOSEN:
+        handle_used = choose_answer(data, size, handle, &e);
+        if (e.type == WM_EVENT_CHOSEN)
+            push_event(&e);
+        break;
+    case WM_EV_SAVED: {
+        const struct wm_ev_saved *m = (const struct wm_ev_saved *)data;
+        int open = size >= (long)sizeof *m ? choose_find(m->request) : -1;
+        if (open < 0 || !choose_open[open].saving)
+            break;
+        choose_open[open].request = 0;
+        e.type = WM_EVENT_SAVED;
+        e.window = NULL;
+        e.choose = (struct wm_choose_info){ .request = m->request, .status = m->status,
+                                            .mode = WM_CHOOSE_SAVE, .handle = -1, .path = "" };
+        if (e.choose.status > 0)
+            e.choose.status = -EPROTO;
+        push_event(&e);
+        break;
+    }
     case WM_EV_WINDOW_LIST_OVERFLOW:
         /* The desktop lost change events for us: the program lists the
          * windows again (take_event hands it WM_CHANGE_LIST_AGAIN). */
@@ -811,6 +975,10 @@ static void disconnect(void)
     if (wm.events >= 0)
         handle_close(wm.events);
     wm.server = wm.events = -1;
+    /* Nobody is left to answer an open request or finish a save (the
+     * desktop abandons a save whose program goes; here the desktop is the
+     * one that went). */
+    memset(choose_open, 0, sizeof choose_open);
 }
 
 /*
@@ -901,7 +1069,7 @@ static int connect_to_desktop(int server)
 static int start(void)
 {
     wm.gone = false;
-    wm.head = wm.count = 0;
+    clear_queue();
     if (secure_mode)
         return standalone_start();
     int server = port_lookup(WM_PORT_NAME);
@@ -1090,7 +1258,7 @@ void wm_window_close(struct wm_window *w)
         else if (wm.mode == ON_DESKTOP)
             disconnect();
         wm.mode = NOT_CONNECTED;
-        wm.head = wm.count = 0;
+        clear_queue();
     }
 }
 
@@ -1214,7 +1382,7 @@ static int connect_only(void)
         return -ENOENT;                 /* the whole screen is ours */
     if (wm.mode == NOT_CONNECTED) {
         wm.gone = false;
-        wm.head = wm.count = 0;
+        clear_queue();
         int server = port_lookup(WM_PORT_NAME);
         if (server < 0)
             return server;
@@ -1231,7 +1399,7 @@ static void disconnect_if_unused(void)
     if (wm.mode == ON_DESKTOP && !in_use()) {
         disconnect();
         wm.mode = NOT_CONNECTED;
-        wm.head = wm.count = 0;
+        clear_queue();
     }
 }
 
@@ -1272,7 +1440,7 @@ int wm_tray_remove(uint32_t id)
     if (!in_use()) {
         disconnect();
         wm.mode = NOT_CONNECTED;
-        wm.head = wm.count = 0;
+        clear_queue();
     }
     return err;
 }
@@ -1874,4 +2042,160 @@ int wm_drag_answer(struct wm_window *w, uint32_t drag_id, uint32_t action)
     m.drag = drag_id;
     m.action = action;
     return send_surely(&m, sizeof m, NO_HANDLE);
+}
+
+/* ------------------------------------------------ the file chooser -- */
+
+/* Text for a fixed field: shorter than `capacity`, or -ENAMETOOLONG
+ * (cut, it would name another file). */
+static int field_copy(char *dst, const char *src, size_t capacity)
+{
+    size_t n = src != NULL ? strlen(src) : 0;
+    if (n >= capacity)
+        return -ENAMETOOLONG;
+    if (n > 0)
+        memcpy(dst, src, n);
+    dst[n] = '\0';
+    return 0;
+}
+
+/* `path` (`length` bytes) to the desktop in pieces of `type`. */
+static int send_path_pieces(int port, uint32_t type, uint32_t request, const char *path,
+                            size_t length)
+{
+    for (size_t offset = 0; offset < length; offset += WM_PATH_PIECE) {
+        struct wm_path_piece p;
+        memset(&p, 0, sizeof p);
+        p.header.type = type;
+        p.request = request;
+        p.offset = (uint16_t)offset;
+        p.length = (uint16_t)(length - offset < WM_PATH_PIECE ? length - offset : WM_PATH_PIECE);
+        memcpy(p.bytes, path + offset, p.length);
+        int err;
+        uint64_t deadline = uptime_ms() + ANSWER_TIMEOUT_MS;
+        while ((err = port_send(port, &p, offsetof(struct wm_path_piece, bytes) + p.length,
+                                NO_HANDLE, 0)) == -EAGAIN && uptime_ms() < deadline)
+            sleep_ms(RETRY_MS);
+        if (err < 0)
+            return err;
+    }
+    return 0;
+}
+
+int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const char *start,
+              const char *name, const char *types)
+{
+    if (request == 0 || mode < WM_CHOOSE_OPEN || mode > WM_CHOOSE_FOLDER ||
+        (window != NULL && !window->used))
+        return -EINVAL;
+    size_t start_length = start != NULL ? strlen(start) : 0;
+    if (start_length >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    if (start_length > 0 && start[0] != '/')
+        return -EINVAL;                 /* the portal would not know from where */
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.header.window = window != NULL ? window->id : 0;
+    m.request = request;
+    m.mode = (uint8_t)mode;
+    m.path_length = (uint32_t)start_length;
+    int err = field_copy(m.name, name, sizeof m.name);
+    if (err == 0)
+        err = field_copy(m.types, types, sizeof m.types);
+    if (err < 0)
+        return err;
+    if (!wm_choose_fields_ok(&m))
+        return -EINVAL;                 /* the desktop would refuse it too */
+    if (choose_find(request) >= 0)
+        return -EBUSY;
+    int slot = -1;
+    for (int i = 0; i < CHOOSE_SLOTS && slot < 0; i++)
+        if (choose_open[i].request == 0)
+            slot = i;
+    if (slot < 0 || choose_open_count() >= WM_CHOOSE_OPEN_MAX)
+        return -EBUSY;
+    err = connect_only();
+    if (err == -ENOENT && wm.mode == STANDALONE)
+        return -ENOSYS;
+    if (err < 0)
+        return err;
+    err = send_path_pieces(wm.server, WM_CHOOSE_PATH, request, start, start_length);
+    if (err == 0)
+        err = send_surely(&m, sizeof m, NO_HANDLE);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    choose_open[slot].request = request;
+    choose_open[slot].mode = mode;
+    choose_open[slot].saving = false;
+    return 0;
+}
+
+int wm_save_finish(uint32_t request, bool commit)
+{
+    int open = choose_find(request);
+    if (open < 0 || !choose_open[open].saving)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || wm.gone)
+        return -EPIPE;
+    struct wm_save_finish m = { { WM_SAVE_FINISH, 0 }, request, commit ? 1u : 0u };
+    return send_surely(&m, sizeof m, NO_HANDLE);
+}
+
+/* One message from the portal to the desktop, on the connection if there
+ * is one, else on a line opened for it (like wm_notify). */
+static int portal_send(const void *message, size_t size, int attach, uint32_t rights)
+{
+    int server = wm.mode == ON_DESKTOP ? wm.server : port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err;
+    uint64_t deadline = uptime_ms() + ANSWER_TIMEOUT_MS;
+    while ((err = port_send(server, message, size, attach, attach == NO_HANDLE ? 0 : rights)) ==
+               -EAGAIN && uptime_ms() < deadline)
+        sleep_ms(RETRY_MS);
+    if (server != wm.server)
+        handle_close(server);
+    return err;
+}
+
+int wm_portal_port(uint32_t ticket, int port)
+{
+    if (port < 0)
+        return -EINVAL;
+    struct wm_portal_port m = { { WM_PORTAL_PORT, 0 }, ticket, 0 };
+    return portal_send(&m, sizeof m, port, RIGHT_SEND);
+}
+
+int wm_portal_answer(uint32_t ticket, int status, const char *path, int handle,
+                     uint32_t rights)
+{
+    size_t length = 0;
+    if (status == 0) {
+        if (path == NULL || path[0] != '/' || handle < 0)
+            return -EINVAL;
+        length = strlen(path);
+        if (length >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+    } else if (status > 0) {
+        return -EINVAL;
+    }
+    int server = wm.mode == ON_DESKTOP ? wm.server : port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err = send_path_pieces(server, WM_PORTAL_PATH, ticket, path, length);
+    if (server != wm.server)
+        handle_close(server);
+    if (err < 0)
+        return err;
+    struct wm_portal_answer m = { { WM_PORTAL_ANSWER, 0 }, ticket, status, (uint32_t)length, 0 };
+    return portal_send(&m, sizeof m, status == 0 ? handle : NO_HANDLE, rights);
+}
+
+int wm_portal_saved(uint32_t ticket, int status)
+{
+    struct wm_portal_saved m = { { WM_PORTAL_SAVED, 0 }, ticket, status > 0 ? -EPROTO : status };
+    return portal_send(&m, sizeof m, NO_HANDLE, 0);
 }

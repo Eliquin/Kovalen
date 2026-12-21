@@ -24,6 +24,14 @@
  *                   window, a source dragging into it with the kernel
  *                   test's pointer, and the protocol broken by hand
  *                   (src/proc/desktop_dnd_test.c)
+ *   wmtest choose-raw   the file chooser's protocol broken by hand (TK5a):
+ *                   bad requests answered -EINVAL, too many -EBUSY, a
+ *                   forged portal answer ignored; then it leaves with two
+ *                   choosers open (the desktop must stop them)
+ *   wmtest choose   the file chooser for real, with the kernel test's keys
+ *                   (src/proc/desktop_chooser_test.c): Open, Save and
+ *                   commit, Save and drop, Cancel, a portal that dies
+ *                   mid-save
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -1758,6 +1766,354 @@ static int dnd_raw_mode(void)
     return failures == 0 ? 0 : 1;
 }
 
+
+/* ------------------------------------------------ the file chooser -- */
+
+#define CHOOSE_DIR   "/tmp/wmtest-choose"
+#define CHOOSE_STEP  "/tmp/wmtest-choose.step"   /* + the step's number */
+
+/* WM_CHOOSE by hand, after the start path's pieces. */
+static void raw_choose(uint32_t request, uint8_t mode, uint32_t window, const char *start,
+                       const char *name, const char *types, uint8_t reserved)
+{
+    size_t length = start != NULL ? strlen(start) : 0;
+    if (length > 0) {
+        struct wm_path_piece p;
+        memset(&p, 0, sizeof p);
+        p.header.type = WM_CHOOSE_PATH;
+        p.request = request;
+        p.length = (uint16_t)length;
+        memcpy(p.bytes, start, length);
+        send(&p, offsetof(struct wm_path_piece, bytes) + length);
+    }
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.header.window = window;
+    m.request = request;
+    m.mode = mode;
+    m.reserved[1] = reserved;
+    m.path_length = (uint32_t)length;
+    if (name != NULL)
+        memcpy(m.name, name, strnlen(name, sizeof m.name));
+    if (types != NULL)
+        memcpy(m.types, types, strnlen(types, sizeof m.types));
+    send(&m, sizeof m);
+}
+
+/* The answer to `request`: its status, or 1 if none came in time. */
+static int raw_chosen(uint32_t request, uint64_t ms)
+{
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    long n = expect(WM_EV_CHOSEN, data, &info, ms);
+    if (n == 0)
+        return 1;
+    const struct wm_ev_chosen *m = (const void *)data;
+    CHECK(n == sizeof *m);
+    CHECK(info.sender_pid == desktop_pid);
+    CHECK(m->request == request);
+    if (info.handle >= 0) {
+        CHECK(m->status == 0);
+        handle_close(info.handle);
+    }
+    return m->request == request ? m->status : 2;
+}
+
+static int choose_raw_mode(void)
+{
+    server = port_lookup(WM_PORT_NAME);
+    events = port_create();
+    CHECK(server >= 0 && events >= 0);
+    if (server < 0 || events < 0)
+        return 1;
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    struct wm_hello hello = { { WM_HELLO, 0 }, WM_PROTOCOL_VERSION, 0 };
+    CHECK(port_send(server, &hello, sizeof hello, events, RIGHT_SEND) == 0);
+    long n = expect(WM_EV_WELCOME, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_welcome));
+    if (n != sizeof(struct wm_ev_welcome))
+        return 1;
+    desktop_pid = info.sender_pid;
+    int64_t window = create(200, 120, 0, 1);
+    CHECK(window > 0);
+
+    /* 1. Request 0: nothing to answer to - silence. A cut-off one too. */
+    raw_choose(0, WM_CHOOSE_OPEN, 0, NULL, "", "", 0);
+    CHECK(raw_chosen(0, SILENCE_MS) == 1);
+    struct wm_choose cut;
+    memset(&cut, 0, sizeof cut);
+    cut.header.type = WM_CHOOSE;
+    cut.request = 9;
+    cut.mode = WM_CHOOSE_OPEN;
+    send(&cut, sizeof cut - 1);
+    CHECK(raw_chosen(9, SILENCE_MS) == 1);
+
+    /* 2. Bad requests: -EINVAL, and no chooser is started for them. */
+    raw_choose(2, 9, 0, NULL, "", "", 0);                       /* mode */
+    CHECK(raw_chosen(2, ANSWER_MS) == -EINVAL);
+    raw_choose(3, WM_CHOOSE_OPEN, 0, NULL, "", "", 7);          /* reserved */
+    CHECK(raw_chosen(3, ANSWER_MS) == -EINVAL);
+    raw_choose(4, WM_CHOOSE_SAVE, 0, NULL, "../x", "", 0);      /* a '/' */
+    CHECK(raw_chosen(4, ANSWER_MS) == -EINVAL);
+    char long_name[WM_CHOOSE_NAME_MAX + 1];
+    memset(long_name, 'a', sizeof long_name - 1);
+    long_name[sizeof long_name - 1] = '\0';
+    raw_choose(5, WM_CHOOSE_SAVE, 0, NULL, long_name, "", 0);   /* no '\0' */
+    CHECK(raw_chosen(5, ANSWER_MS) == -EINVAL);
+    raw_choose(6, WM_CHOOSE_OPEN, 0, NULL, "", "TXT", 0);       /* types */
+    CHECK(raw_chosen(6, ANSWER_MS) == -EINVAL);
+    raw_choose(7, WM_CHOOSE_OPEN, 0, NULL, "", "a  b", 0);
+    CHECK(raw_chosen(7, ANSWER_MS) == -EINVAL);
+    raw_choose(24, WM_CHOOSE_SAVE, 0, NULL, "..", "", 0);       /* not a name */
+    CHECK(raw_chosen(24, ANSWER_MS) == -EINVAL);
+    /* The library refuses what the desktop would (wm/choose.c), unsent. */
+    CHECK(wm_choose(NULL, 25, WM_CHOOSE_SAVE, NULL, "..", NULL) == -EINVAL);
+    CHECK(wm_choose(NULL, 25, WM_CHOOSE_OPEN, NULL, NULL, "a  b") == -EINVAL);
+    raw_choose(8, WM_CHOOSE_OPEN, 0, "tmp", "", "", 0);         /* relative */
+    CHECK(raw_chosen(8, ANSWER_MS) == -EINVAL);
+    raw_choose(10, WM_CHOOSE_OPEN, 999999, NULL, "", "", 0);    /* not our window */
+    CHECK(raw_chosen(10, ANSWER_MS) == -EINVAL);
+    /* A start path announced but never sent; then a piece out of bounds. */
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.request = 11;
+    m.mode = WM_CHOOSE_OPEN;
+    m.path_length = 5;
+    send(&m, sizeof m);
+    CHECK(raw_chosen(11, ANSWER_MS) == -EINVAL);
+    struct wm_path_piece p;
+    memset(&p, 0, sizeof p);
+    p.header.type = WM_CHOOSE_PATH;
+    p.request = 12;
+    p.offset = FILE_PATH_MAX - 4;
+    p.length = 8;
+    memcpy(p.bytes, "/tmp/abc", 8);
+    send(&p, sizeof p);
+    m.request = 12;
+    m.path_length = FILE_PATH_MAX + 4;
+    send(&m, sizeof m);
+    CHECK(raw_chosen(12, ANSWER_MS) == -EINVAL);
+    /* A piece claiming more bytes than it carries. */
+    p.request = 13;
+    p.offset = 0;
+    p.length = 100;
+    send(&p, offsetof(struct wm_path_piece, bytes) + 4);
+    m.request = 13;
+    m.path_length = 100;
+    send(&m, sizeof m);
+    CHECK(raw_chosen(13, ANSWER_MS) == -EINVAL);
+
+    /* 3. Finishing a save that was never answered: -EINVAL. */
+    struct wm_save_finish finish = { { WM_SAVE_FINISH, 0 }, 77, 1 };
+    send(&finish, sizeof finish);
+    n = expect(WM_EV_SAVED, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_saved));
+    if (n == sizeof(struct wm_ev_saved)) {
+        CHECK(((const struct wm_ev_saved *)data)->request == 77);
+        CHECK(((const struct wm_ev_saved *)data)->status == -EINVAL);
+    }
+
+    /* 4. Two open choosers, then -EBUSY: a third, or a number twice. */
+    raw_choose(20, WM_CHOOSE_OPEN, (uint32_t)window, "/tmp", "", "", 0);
+    raw_choose(21, WM_CHOOSE_SAVE, 0, NULL, "x.txt", "txt", 0);
+    raw_choose(22, WM_CHOOSE_FOLDER, 0, NULL, "", "", 0);
+    CHECK(raw_chosen(22, ANSWER_MS) == -EBUSY);
+    raw_choose(20, WM_CHOOSE_OPEN, 0, NULL, "", "", 0);
+    CHECK(raw_chosen(20, ANSWER_MS) == -EBUSY);
+
+    /* 5. A portal's answer forged by us (not a portal the desktop
+     * started): ignored, its handle closed - nothing reaches anyone. */
+    struct wm_portal_answer forged = { { WM_PORTAL_ANSWER, 0 }, 1, 0, 0, 0 };
+    int file = file_open("/tmp", FILE_READ | FILE_DIRECTORY);
+    CHECK(file >= 0);
+    CHECK(port_send(server, &forged, sizeof forged, file, RIGHT_READ) == 0);
+    for (uint32_t t = 2; t < 10; t++) {
+        forged.ticket = t;
+        send(&forged, sizeof forged);
+    }
+    struct wm_portal_saved forged_saved = { { WM_PORTAL_SAVED, 0 }, 1, 0 };
+    send(&forged_saved, sizeof forged_saved);
+    struct wm_portal_port forged_port = { { WM_PORTAL_PORT, 0 }, 1, 0 };
+    CHECK(port_send(server, &forged_port, sizeof forged_port, events, RIGHT_SEND) == 0);
+    handle_close(file);
+    CHECK(raw_chosen(20, SILENCE_MS) == 1);         /* still the person's */
+    CHECK(raw_chosen(21, SILENCE_MS) == 1);
+    /* The desktop still answers. */
+    raw_choose(23, 0, 0, NULL, "", "", 0);
+    CHECK(raw_chosen(23, ANSWER_MS) == -EINVAL);
+
+    /* Leaving with two choosers open: the desktop stops them. */
+    return failures == 0 ? 0 : 1;
+}
+
+static bool read_text(const char *path, char *out, size_t size)
+{
+    int f = file_open(path, FILE_READ);
+    if (f < 0)
+        return false;
+    long n = file_read(f, out, size - 1);
+    handle_close(f);
+    if (n < 0)
+        return false;
+    out[n] = '\0';
+    return true;
+}
+
+/* The chooser's window shows who asks: our window's title AND our
+ * program's name, which the kernel gives (a title alone could lie). */
+static bool chooser_names_us(void)
+{
+    static struct wm_window_entry list[64];
+    for (int tries = 0; tries < 50; tries++) {
+        long n = wm_list_windows(list, 64);
+        for (long i = 0; i < n; i++)
+            if (strcmp(list[i].program, "portalk") == 0)
+                return strcmp(list[i].title, "Open - wmtest chooser (wmtest)") == 0;
+        sleep_ms(100);
+    }
+    return false;
+}
+
+/* Ask, tell the kernel test which step to press keys for, and wait. */
+static bool choose_step(struct wm_window *w, int step, uint32_t mode, const char *start,
+                        const char *name, const char *types, struct wm_event *e)
+{
+    CHECK(wm_choose(w, (uint32_t)step, mode, start, name, types) == 0);
+    char path[64];
+    snprintf(path, sizeof path, CHOOSE_STEP "%d", step);
+    if (step == 1)
+        CHECK(chooser_names_us());
+    write_file(path, "");
+    bool got = wait_for(WM_EVENT_CHOSEN, e, 30000);
+    CHECK(got);
+    if (got)
+        CHECK(e->choose.request == (uint32_t)step && e->choose.mode == mode);
+    return got;
+}
+
+/* A program can't kill the portal (only a process's parent may: the
+ * desktop): true if the running portal was refused to us. */
+static bool kill_blocked(void)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long n = process_list(list, PROCESS_LIST_MAX);
+    for (long i = 0; i < n; i++)
+        if (list[i].state == PROCESS_ENTRY_RUNNING && strcmp(list[i].name, "portalk") == 0)
+            return kill(list[i].pid) < 0;
+    return false;
+}
+
+static int choose_mode(void)
+{
+    (void)dir_create(CHOOSE_DIR);
+    write_file(CHOOSE_DIR "/a.txt", "alpha");
+    write_file(CHOOSE_DIR "/z.png", "not text");
+    struct wm_window *w = plain_window("wmtest chooser", 320, 200);
+    if (w == NULL)
+        return 1;
+    struct wm_event e;
+    char text[64];
+
+    /* 1. Open: the person (the kernel test) takes the first .txt. The
+     * file comes opened for reading, and only reading. */
+    if (choose_step(w, 1, WM_CHOOSE_OPEN, CHOOSE_DIR, "", "txt", &e)) {
+        CHECK(e.choose.status == 0);
+        CHECK(strcmp(e.choose.path, CHOOSE_DIR "/a.txt") == 0);
+        CHECK(e.choose.handle >= 0);
+        if (e.choose.handle >= 0) {
+            long n = file_read(e.choose.handle, text, sizeof text - 1);
+            CHECK(n == 5 && memcmp(text, "alpha", 5) == 0);
+            CHECK(file_write(e.choose.handle, "x", 1) < 0);
+            handle_close(e.choose.handle);
+        }
+    }
+
+    /* 2. Save: a new file, written and committed. It exists only then. */
+    if (choose_step(w, 2, WM_CHOOSE_SAVE, CHOOSE_DIR, "b.txt", "txt", &e)) {
+        CHECK(e.choose.status == 0);
+        CHECK(strcmp(e.choose.path, CHOOSE_DIR "/b.txt") == 0);
+        CHECK(e.choose.handle >= 0);
+        if (e.choose.handle >= 0) {
+            CHECK(file_write(e.choose.handle, "beta", 4) == 4);
+            CHECK(!exists(CHOOSE_DIR "/b.txt"));
+            handle_close(e.choose.handle);  /* closed first (wm.h) */
+            CHECK(wm_save_finish(2, true) == 0);
+            CHECK(wait_for(WM_EVENT_SAVED, &e, ANSWER_MS) && e.choose.request == 2 &&
+                  e.choose.status == 0);
+            CHECK(read_text(CHOOSE_DIR "/b.txt", text, sizeof text) &&
+                  strcmp(text, "beta") == 0);
+        }
+    }
+
+    /* 3. Save, then dropped: nothing is left behind. */
+    if (choose_step(w, 3, WM_CHOOSE_SAVE, CHOOSE_DIR, "c.txt", "txt", &e)) {
+        CHECK(e.choose.status == 0 && e.choose.handle >= 0);
+        int h = e.choose.handle;
+        if (h >= 0)
+            CHECK(file_write(h, "gamma", 5) == 5);
+        if (h >= 0)
+            handle_close(h);
+        CHECK(wm_save_finish(3, false) == 0);
+        CHECK(wait_for(WM_EVENT_SAVED, &e, ANSWER_MS) && e.choose.request == 3 &&
+              e.choose.status == -ECANCELED);
+        CHECK(wm_save_finish(3, true) == -EINVAL);  /* finished already */
+        CHECK(!exists(CHOOSE_DIR "/c.txt"));
+    }
+
+    /* 4. Cancel (Esc): -ECANCELED and no handle. */
+    if (choose_step(w, 4, WM_CHOOSE_OPEN, CHOOSE_DIR, "", "", &e)) {
+        CHECK(e.choose.status == -ECANCELED);
+        CHECK(e.choose.handle < 0);
+    }
+
+    /* The folder holds a.txt, b.txt and z.png: no temporary file stayed. */
+    int dir = file_open(CHOOSE_DIR, FILE_READ | FILE_DIRECTORY);
+    CHECK(dir >= 0);
+    int count = 0;
+    struct file_entry entry;
+    while (dir >= 0 && dir_read(dir, &entry) == 1) {
+        count++;
+        CHECK(strcmp(entry.name, "a.txt") == 0 || strcmp(entry.name, "b.txt") == 0 ||
+              strcmp(entry.name, "z.png") == 0);
+    }
+    if (dir >= 0)
+        handle_close(dir);
+    CHECK(count == 3);
+
+    /* 5. The portal dies while the program writes: the file can't be put
+     * in place any more, and the program is told (SAVED -EPIPE) without
+     * asking; finishing afterwards is refused. */
+    if (choose_step(w, 5, WM_CHOOSE_SAVE, CHOOSE_DIR, "d.txt", "txt", &e)) {
+        CHECK(e.choose.status == 0 && e.choose.handle >= 0);
+        int h = e.choose.handle;
+        /* We may not kill the portal (not our child): the kernel test does. */
+        CHECK(kill_blocked());
+        write_file(CHOOSE_STEP "kill", "");
+        CHECK(wait_for(WM_EVENT_SAVED, &e, ANSWER_MS) && e.choose.request == 5 &&
+              e.choose.status == -EPIPE);
+        CHECK(wm_save_finish(5, true) == -EINVAL);
+        if (h >= 0)
+            handle_close(h);
+        CHECK(!exists(CHOOSE_DIR "/d.txt"));
+    }
+
+    /* Everything goes (the killed portal's temporary file too). */
+    dir = file_open(CHOOSE_DIR, FILE_READ | FILE_DIRECTORY);
+    char gone[FILE_PATH_MAX];
+    while (dir >= 0 && dir_read(dir, &entry) == 1) {
+        snprintf(gone, sizeof gone, CHOOSE_DIR "/%s", entry.name);
+        file_delete(gone);
+    }
+    if (dir >= 0)
+        handle_close(dir);
+    file_delete(CHOOSE_DIR);
+    wm_window_close(w);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -1787,12 +2143,16 @@ int main(int argc, char **argv)
         r = dnd_source_mode();
     else if (argc == 2 && strcmp(argv[1], "dnd-raw") == 0)
         r = dnd_raw_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose-raw") == 0)
+        r = choose_raw_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose") == 0)
+        r = choose_mode();
     else if (argc == 1)
         r = normal_mode();
     else {
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
-               "              dnd-target | dnd-source | dnd-raw]\n"
+               "              dnd-target | dnd-source | dnd-raw | choose-raw | choose]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;
     }

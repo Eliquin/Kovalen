@@ -4302,6 +4302,8 @@ static int run(const char *start, const char *crashed_in)
             case WM_EVENT_DROP:
                 drop(&e.drag);
                 break;
+            case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
+            case WM_EVENT_SAVED:
             case WM_EVENT_SETTINGS:         /* not on kui yet (K483) */
                 break;
             case WM_EVENT_DRAG_DONE:

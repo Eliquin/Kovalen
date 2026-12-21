@@ -129,6 +129,17 @@ Additions keep version 1 (old apps never send or expect them):
   size (a new scale, say). The desktop keeps the window on the screen and
   leaves a maximized or full-screen one as it is.
 
+* **The system file chooser (TK5a)**: requests `WM_CHOOSE_PATH` (25),
+  `WM_CHOOSE` (26), `WM_SAVE_FINISH` (27); events `WM_EV_CHOSEN_PATH`
+  (127), `WM_EV_CHOSEN` (128, with the file's handle), `WM_EV_SAVED`
+  (129). Through `wm_choose()` / `wm_save_finish()` and the events
+  `WM_EVENT_CHOSEN` / `WM_EVENT_SAVED` (wm.h), or `kui_choose()` /
+  `kui_save_finish()` in a kui app. The messages and their rules are in
+  wm/protocol.h, "THE SYSTEM FILE CHOOSER". A Save's handle is WRITE
+  only; close it before `wm_save_finish`, or the commit fails with
+  -EBUSY. Requests 28-31 and event 130 are the chooser's own (portalk);
+  the desktop ignores them from any other program.
+
 ## 2. The SDK: `make app-sdk`
 
 ```bash

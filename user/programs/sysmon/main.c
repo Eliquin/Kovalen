@@ -723,6 +723,8 @@ int main(int argc, char **argv)
                 app_invalidate(DIRTY_ALL);
             break;
         case WM_EVENT_CLOSE:   app.quit = true; break;
+        case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
+        case WM_EVENT_SAVED:
         case WM_EVENT_SETTINGS:         /* Settings > Region: the temperature unit */
             follow_choices();
             app_invalidate(DIRTY_ALL);

@@ -333,6 +333,14 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
     return r;
 }
 
+bool kui_app_deliver(kui_app *app, const struct kui_msg *m)
+{
+    if (app == NULL || m == NULL || m->size < sizeof *m || app->done || app->in_update)
+        return false;
+    run_update(app, m);
+    return true;
+}
+
 void kui_app_close(kui_app *app)
 {
     if (app->def.close_msg == 0) {

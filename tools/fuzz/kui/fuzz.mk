@@ -17,6 +17,9 @@
 #        (fuzz_kui_layout.c). Seeds: the counter's file, the host test's
 #        file with every element, and every built-in template saved
 #        (kui_layout_test --seeds). Runs from the top folder too.
+# choose: the file chooser's message checks (user/wm/choose.c, TK5a):
+#        path pieces, whole paths and WM_CHOOSE fields, against a second
+#        reading of the rules (fuzz_kui_choose.c).
 
 FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
@@ -50,10 +53,17 @@ $(FUZZ_DIR)/fuzz-kui-theme: $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_D
 	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser \
 	    $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_DIR)/obj/driver.o -o $@
 
+$(FUZZ_DIR)/fuzz-kui-choose: $(FUZZ_KUI_SRC)/fuzz_kui_choose.c user/wm/choose.c user/wm/choose.h \
+                             user/wm/protocol.h $(FUZZ_DIR)/obj/driver.o $(FUZZ_KUI_SRC)/fuzz.mk
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DWM_HOST -Iuser -Isrc \
+	    $(FUZZ_KUI_SRC)/fuzz_kui_choose.c user/wm/choose.c $(FUZZ_DIR)/obj/driver.o -o $@
+
 # The seeds: both shipped themes, then each cut in half and with one line
 # doubled (a "given twice" refusal), so the fuzzer starts deep in the file.
 $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ_KUI_SRC)/fuzz.mk \
-                              build/host/kui_layout_test
+                              $(FUZZ_KUI_SRC)/make_choose_seeds.py build/host/kui_layout_test
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/theme
 	@echo "  GEN  $(FUZZ_DIR)/seeds-kui"
 	@for t in dark light; do \
@@ -71,14 +81,17 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	@# painted its top band (incremental and full paints differed)
 	@printf '\012\000\000\000\005\006\276\267\351\220\003\000\000\000\000\000\000\000\001\177\377\377\000\000\321\206\012\344\077\226\001' \
 	    > $(FUZZ_DIR)/seeds-kui/tree/squeezed-share
+	@mkdir -p $(FUZZ_DIR)/seeds-kui/choose
+	@python3 $(FUZZ_KUI_SRC)/make_choose_seeds.py $(FUZZ_DIR)/seeds-kui/choose
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/layout
 	@build/host/kui_layout_test --seeds $(FUZZ_DIR)/seeds-kui/layout
 	@touch $@
 
-FUZZ_KUI_TARGETS := theme tree layout
+FUZZ_KUI_TARGETS := theme tree layout choose
 FUZZ_KUI_LEN_theme := 70000
 FUZZ_KUI_LEN_tree  := 8192
 FUZZ_KUI_LEN_layout := 16384
+FUZZ_KUI_LEN_choose := 4096
 
 .PHONY: fuzz-kui fuzz-kui-quick $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
 define fuzz_kui_target
