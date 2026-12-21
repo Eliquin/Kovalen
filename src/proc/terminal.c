@@ -12,6 +12,7 @@
  * want it. Nothing here prints while holding it (kprintf could end up
  * here again).
  */
+#include "proc/handover.h"
 #include "proc/terminal.h"
 #include "proc/object.h"
 #include "proc/account_limits.h"
@@ -59,8 +60,9 @@ struct terminal {
 
     uint64_t          interrupts;       /* Ctrl+C presses                 */
     int64_t           foreground;       /* pid, 0: the shell              */
-    int64_t           handed_by;        /* who gave it with SYS_CONSOLE_MODE's
-                                           CONSOLE_FOREGROUND_SET (0: the
+    struct handover   handed;           /* who gave it with SYS_CONSOLE_MODE's
+                                           CONSOLE_FOREGROUND_SET, a chain
+                                           (proc/handover.h; empty: the
                                            kernel shell did)              */
     uint64_t          foreground_generation;
     int64_t           owner;            /* the window's program           */
@@ -360,8 +362,7 @@ void terminal_set_foreground(struct terminal *t, int64_t pid)
 void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
-    t->foreground = pid;
-    t->handed_by = pid == by ? 0 : by;  /* taken back: nothing to return */
+    handover_give(&t->handed, &t->foreground, pid, by);
     t->foreground_generation++;
     wait_queue_wake_all(&t->foreground_waiters);
     spin_unlock_irqrestore(&t->lock, flags);
@@ -372,7 +373,7 @@ int64_t terminal_foreground(struct terminal *t, int64_t *handed_by)
     uint64_t flags = spin_lock_irqsave(&t->lock);
     int64_t pid = t->foreground;
     if (handed_by != NULL)
-        *handed_by = t->handed_by;
+        *handed_by = handover_top(&t->handed);
     spin_unlock_irqrestore(&t->lock, flags);
     return pid;
 }
@@ -380,11 +381,9 @@ int64_t terminal_foreground(struct terminal *t, int64_t *handed_by)
 void terminal_process_ended(struct terminal *t, int64_t pid)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
-    if (t->foreground == pid && t->handed_by != 0) {
-        /* The keyboard goes back to the program that handed it over
-         * (kosh, waiting for this one), before it hears of the end. */
-        t->foreground = t->handed_by;
-        t->handed_by = 0;
+    /* The keyboard goes back to the program that handed it over (kosh,
+     * waiting for this one), before it hears of the end. */
+    if (handover_ended(&t->handed, &t->foreground, pid) != 0) {
         t->foreground_generation++;
         wait_queue_wake_all(&t->foreground_waiters);
     }

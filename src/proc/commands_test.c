@@ -78,6 +78,12 @@ SELFTEST(sync)
 SELFTEST(reboot)
 SELFTEST(shutdown)
 SELFTEST(clip)
+SELFTEST(lock)
+SELFTEST(logout)
+SELFTEST(su)
+SELFTEST(sudo)
+SELFTEST(passwd)
+SELFTEST(users)
 
 KTEST(every_command_takes_help_and_refuses_what_it_does_not_take)
 {

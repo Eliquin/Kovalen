@@ -16,6 +16,7 @@
 #include "fs/diskservice.h"
 #include "proc/accounts.h"
 #include "proc/terminal.h"
+#include "proc/handover.h"
 #include "proc/console_mode.h"
 #include "proc/uaccess.h"
 #include "lib/klog.h"
@@ -61,7 +62,7 @@ static uint32_t         total_threads;
  * the program that handed it over with CONSOLE_FOREGROUND_SET (0: the
  * kernel did; see process_hand_foreground). Under process_lock. */
 static int64_t foreground_pid;
-static int64_t foreground_handed_by;
+static struct handover foreground_handed;   /* proc/handover.h */
 static void foreground_process_ended(struct process *p);
 static struct wait_queue foreground_waiters =
     WAIT_QUEUE_INIT(foreground_waiters, "console foreground");
@@ -743,7 +744,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * the screen at once (the desktop) could ask before it was allowed,
      * and be refused. */
     if (flags_in & SPAWN_FOREGROUND) {
-        foreground_pid = p->pid;
+        handover_give(&foreground_handed, &foreground_pid, p->pid, 0);
         wait_queue_wake_all(&foreground_waiters);
     }
     p->thread = t;
@@ -1912,8 +1913,7 @@ void process_set_foreground(int64_t pid)
 void process_hand_foreground(int64_t pid, int64_t by)
 {
     uint64_t flags = spin_lock_irqsave(&process_lock);
-    foreground_pid = pid;
-    foreground_handed_by = pid == by ? 0 : by;
+    handover_give(&foreground_handed, &foreground_pid, pid, by);
     wait_queue_wake_all(&foreground_waiters);
     spin_unlock_irqrestore(&process_lock, flags);
     /* A hand-over by the person lifts the input's barrier (G8b H1;
@@ -1935,7 +1935,7 @@ int64_t process_foreground(int64_t *handed_by)
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int64_t pid = foreground_pid;
     if (handed_by != NULL)
-        *handed_by = foreground_handed_by;
+        *handed_by = handover_top(&foreground_handed);
     spin_unlock_irqrestore(&process_lock, flags);
     return pid;
 }
@@ -1949,13 +1949,10 @@ static void foreground_process_ended(struct process *p)
         return;
     }
     uint64_t flags = spin_lock_irqsave(&process_lock);
-    bool back = foreground_pid == p->pid && foreground_handed_by != 0;
-    int64_t to = foreground_handed_by;
-    if (back) {
-        foreground_pid = to;
-        foreground_handed_by = 0;
+    int64_t to = handover_ended(&foreground_handed, &foreground_pid, p->pid);
+    bool back = to != 0;
+    if (back)
         wait_queue_wake_all(&foreground_waiters);
-    }
     spin_unlock_irqrestore(&process_lock, flags);
     if (back)
         input_foreground_handed_over(to);
@@ -1969,6 +1966,23 @@ bool process_descends_from(struct process *p, int64_t pid)
         found = q->pid == pid;
     spin_unlock_irqrestore(&process_lock, flags);
     return found;
+}
+
+bool process_at_keyboard(struct process *p)
+{
+    if (p == NULL)
+        return false;
+    struct terminal *t = p->terminal;      /* set at its start, never changed */
+    if (t == NULL)
+        return process_in_foreground(p);
+    int64_t job = terminal_foreground(t, NULL);
+    if (job == 0 || !process_descends_from(p, job))
+        return false;
+    struct process *window = process_find(terminal_owner(t));
+    bool front = window != NULL && process_in_foreground(window);
+    if (window != NULL)
+        process_put(window);
+    return front;
 }
 
 bool process_in_foreground(struct process *p)

@@ -34,6 +34,8 @@
 #define EINVAL   22     /* invalid argument                                 */
 #define ENFILE   23     /* too many of that object in the whole system       */
 #define EMFILE   24     /* too many open handles                            */
+#define ENOTTY   25     /* not the keyboard: input is a pipe or a file (a
+                         * password is typed, never piped)                  */
 #define ETXTBSY  26     /* the file is a running program (can't be written) */
 #define EFBIG    27     /* file too large                                   */
 #define ENOSPC   28     /* no space left (e.g. disk full)                   */

@@ -2678,11 +2678,60 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     simulate` (a test fixture of the kernel, kept there on purpose) and
     `power report` (the power kit's recorder, 635 lines; it moves next).
     Still to move on today's calls: `power report`, `disks` (the list).
-    Waiting for stage 4: `df` (the mount list), `lock` (LOGIN_LOCK
-    accepts only the desktop and the secure screen), `logout` (the
-    call lacks the kernel shell's "a window in the foreground" rule),
-    su, sudo, passwd, users, homes, the disk tools, log, crashes,
-    profile, selftest, memtest, acpi.
+  - Stage 4 (owner's order, 21 December 2026: the session and accounts
+    first, then homes, diagnostics, disks last), session and accounts
+    done on wip/shell-out:
+    - `lock` and `logout` as programs. LOGIN_LOCK and LOGIN_LOGOUT now
+      also take the person logged in from a program at the keyboard
+      (`process_at_keyboard`: in a terminal, the terminal's job in front
+      in the window in front; otherwise the screen's foreground); one in
+      the background is refused, and agents always are. KTESTs in session/lock_logout_test.c.
+    - `su` and `sudo` on a new narrow call, PROCESS_SPAWN_AS
+      (abi/process.h; owner's choice): one program as account NAME
+      after NAME's password, checked as at the login screen (its
+      waits); the built-in password opens nothing (-ENOKEY, said only
+      after the right password); never service accounts; never agents
+      (gate and call); only from a program at the keyboard
+      (`process_at_keyboard`; a desktop program without a terminal is
+      refused, since every desktop app counts as the screen's
+      foreground); root types none. Honest limit: a program at the
+      keyboard can still try passwords, bounded by accountk's waits and
+      logged. The credentials come from
+      the password check, the request is copied once and the password
+      wiped; the child gets the account's own environment and the
+      caller's folder only if the account may enter it. Every start and
+      refusal is a "run as" security event. `sudo PROGRAM ...` runs it
+      as root (refuses kosh's own commands, su and sudo); `su [NAME]`
+      starts kosh as NAME and `exit` comes back. A program asks "may I?"
+      (request at 0) before any password prompt. A start that fails
+      after the right password is logged and reported as -ENOEXEC (or
+      -EUNTRUSTED), never as a wrong password; program names in the log
+      have control characters replaced. KTESTs: session/run_as_test.c
+      with user/programs/runastest, and termtest's `su` (kosh -> su ->
+      kosh -> exit in a terminal window). Not directly tested: the
+      -EACCES/-EPERM -> -ENOEXEC mapping, the encrypted-home -ENOKEY.
+    - The keyboard's hand-over is a stack now (proc/handover.h, 16
+      deep) for a terminal and for the screen: with one "handed by",
+      kosh -> su -> kosh left nobody with the keyboard after `exit`.
+      KTESTs in proc/handover_test.c.
+    - Reviewed by a fresh agent (security): the foreground gate, the
+      two meanings of -ENOKEY, mislabelled spawn failures and log
+      injection were true and are fixed. Open for the owner: whether
+      `su root` should offer the recovery key when the store is locked.
+    - SYS_ACCOUNT (95, session/account_sys.c): root's create (with the
+      home), delete (home kept as NAME.old or deleted; root and the
+      account logged in refused) and set-password, plus a status read
+      for anyone (root's built-in password flag for root only). Never
+      for agents. `users [list|create|delete]` and `passwd [NAME]` (own:
+      LOGIN_PASSWORD; root: anyone's) on it; passwords are typed twice
+      at the keyboard without echo (command_read_password: never an
+      argument, a pipe or a file; ENOTTY added).
+    - Settings > Users no longer drives a hidden kernel shell: the page
+      and `settings --create-account/--delete-account` (the root
+      dialog's) call SYS_ACCOUNT and LOGIN_PASSWORD on a thread.
+      Settings still uses the hidden shell for apps and About (later).
+    Still waiting for stage 4: `df` (the mount list), homes, the disk
+    tools, log, crashes, profile, selftest, memtest, acpi.
     Not yet wired: the Terminal and console still start the kernel shell
     (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`

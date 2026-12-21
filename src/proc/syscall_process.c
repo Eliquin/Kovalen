@@ -33,6 +33,11 @@
 #include "lib/klog.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/sha256.h"           /* secure_zero */
+#include "proc/accounts.h"
+#include "proc/environment.h"
+#include "security/security.h"
+#include "abi/security.h"
 
 /* ----------------------------------------------------- process handles -- */
 
@@ -145,6 +150,15 @@ static int64_t status_op(uint64_t handle, uint64_t out)
     return copy_to_user((void *)out, &status, sizeof status) < 0 ? -EFAULT : 0;
 }
 
+static int64_t spawn_request(const struct process_spawn *request_in,
+                             const struct process_spawn_env *request_env,
+                             uint64_t out_user, struct rgroup *group, const struct cred *as,
+                             char *path_out, size_t path_size);
+
+_Static_assert(PROCESS_SPAWN_AS_NAME_MAX == ACCOUNT_NAME_MAX, "abi/process.h: a name's size");
+_Static_assert(PROCESS_SPAWN_AS_PASSWORD_MAX == ACCOUNT_PASSWORD_MAX + 1,
+               "abi/process.h: a password's size");
+
 /* PROCESS_SPAWN, and PROCESS_RGROUP_SPAWN (`group` not NULL: its request
  * is always a struct process_spawn_env). One copy of the request: what
  * is checked is what is used (G4 review: it was read twice). */
@@ -162,6 +176,144 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
         request = request_env.spawn;    /* the same bytes, from the one copy */
     if (group != NULL && !with_env && (request_env.envp != 0 || request_env.envc != 0))
         return -EINVAL;                 /* the ABI's rule: unused means 0 */
+    return spawn_request(&request, with_env ? &request_env : NULL, out_user, group, NULL,
+                         NULL, 0);
+}
+
+/*
+ * PROCESS_SPAWN_AS (abi/process.h): su and sudo. The kernel's copy of the
+ * request is the only one looked at; the password in it is wiped as soon
+ * as it was checked, and the whole copy before returning. The account's
+ * credentials come from the check itself (or, for root, from the account
+ * list), never from numbers in the request.
+ */
+static bool person_or_root(uint32_t uid)
+{
+    return uid == UID_ROOT || (uid >= ACCOUNT_FIRST_UID && uid != UID_NOBODY);
+}
+
+static int64_t spawn_as_op(uint64_t request_user, uint64_t out_user)
+{
+    struct process *me = process_current();
+    struct cred caller = process_cred(me);
+    int64_t pid = process_pid(me);
+    /* Before reading anything: an agent never types someone's password
+     * (security/agents.h), and a program in the background can't use
+     * this to try passwords out of the person's sight. */
+    if (caller.agent != 0)
+        return -EACCES;
+    /* In front of the person: a terminal window's foreground job in the
+     * window in front, or the text console's job (process_at_keyboard).
+     * Not a desktop program without a terminal: su and sudo ask in a
+     * terminal; a window has no typed prompt of its own here. */
+    int64_t desktop = session_desktop_pid();
+    if (!process_at_keyboard(me) ||
+        (me->terminal == NULL && desktop != 0 && process_descends_from(me, desktop)))
+        return -EPERM;
+
+    struct process_spawn_as r;
+    if (copy_from_user(&r, (const void *)request_user, sizeof r) < 0) {
+        secure_zero(&r, sizeof r);
+        return -EFAULT;
+    }
+    int64_t result = 0;
+    bool reserved_clear = true;
+    for (size_t i = 0; i < sizeof r.reserved; i++)
+        reserved_clear = reserved_clear && r.reserved[i] == 0;
+    if (memchr(r.account, '\0', sizeof r.account) == NULL || r.account[0] == '\0' ||
+        memchr(r.password, '\0', sizeof r.password) == NULL || !reserved_clear ||
+        r.spawn.uid != PROCESS_SPAWN_SAME_ACCOUNT || r.spawn.gid != PROCESS_SPAWN_SAME_ACCOUNT ||
+        (r.spawn.flags & ~PROCESS_SPAWN_NEW_GROUP) != 0) {
+        result = -EINVAL;               /* also: no environment, no service flags */
+        goto out;
+    }
+    /* The program's name for the refusals' log lines (best effort: a bad
+     * pointer fails the spawn anyway). A start is logged with the path
+     * the kernel really started, not this (another thread could change
+     * the caller's memory in between). */
+    char program[48] = "?";
+    if (copy_string_from_user(program, (const char *)r.spawn.program, sizeof program) < 0)
+        strlcpy(program, "?", sizeof program);
+    for (char *c = program; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c >= 0x7f)
+            *c = '?';                   /* no forged lines in the log */
+
+    struct cred target;
+    if (cred_is_root(&caller)) {
+        /* Root may already start anything as anyone: no password. */
+        struct account_entry entry;
+        if (!account_by_name(r.account, &entry)) {
+            result = -EACCES;
+            goto out;
+        }
+        target = (struct cred){ entry.uid, entry.gid, 0 };
+    } else {
+        int err = account_check_password(r.account, r.password, &target);
+        secure_zero(r.password, sizeof r.password);
+        if (err == -EACCES) {
+            /* accountk counted and logged the wrong try; this says where. */
+            security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                           "wrong password to run %s as %s", program, r.account);
+        } else if (err == -ENOKEY) {
+            /* Right, but its encrypted home has no key yet (K157). */
+            security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                           "refused: %s's encrypted home has no key yet", r.account);
+        }
+        if (err < 0) {
+            result = err;
+            goto out;
+        }
+        /* Only someone who knows the built-in password learns that the
+         * account still has it: checked after the password. */
+        if (account_must_change_password(r.account)) {
+            security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                           "refused: %s still has the built-in password", r.account);
+            result = -ENOKEY;
+            goto out;
+        }
+    }
+    target.agent = 0;
+    if (!person_or_root(target.uid)) {
+        security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                       "refused: %s is a service account", r.account);
+        result = -EPERM;
+        goto out;
+    }
+    secure_zero(r.password, sizeof r.password);
+    char started[FILE_PATH_MAX];
+    started[0] = '\0';
+    result = spawn_request(&r.spawn, NULL, out_user, NULL, &target, started, sizeof started);
+    if (result >= 0) {
+        security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                       "started %s as %s (process %ld)", started, r.account, (long)result);
+    } else {
+        security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
+                       "could not start %s as %s: %ld", program, r.account, (long)result);
+        /* The password was right: a program the account may not run (or
+         * not a program) is not to be read as a wrong password or a
+         * service account (abi/process.h). */
+        if (result == -EACCES || result == -EPERM)
+            result = -ENOEXEC;
+    }
+out:
+    secure_zero(&r, sizeof r);
+    return result;
+}
+
+/* The checks and the spawn, from the kernel's one copy of the request.
+ * `request_env`: its environment (PROCESS_SPAWN_ENVIRONMENT), or NULL.
+ * `as`: PROCESS_SPAWN_AS's account (the caller checked the request's
+ * numbers are SAME_ACCOUNT); the child then gets that account's default
+ * environment, and without a working folder named, the caller's when the
+ * account may enter it, else "/". `path_out` (may be NULL): the program's
+ * path as the kernel started it. */
+static int64_t spawn_request(const struct process_spawn *request_in,
+                             const struct process_spawn_env *request_env,
+                             uint64_t out_user, struct rgroup *group, const struct cred *as,
+                             char *path_out, size_t path_size)
+{
+    const struct process_spawn request = *request_in;
+    bool with_env = request_env != NULL;
     /* The answer's place is written now, while a bad one can still be
      * refused without a child: once the child runs, the caller must be
      * able to learn its handle. */
@@ -213,10 +365,10 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
 
     /* The account: the caller's, or (root) any other. Both numbers or
      * neither: half an account is a mistake, not a choice. */
-    struct cred cred = my_cred;
+    struct cred cred = as != NULL ? *as : my_cred;
     bool same_uid = request.uid == PROCESS_SPAWN_SAME_ACCOUNT;
     bool same_gid = request.gid == PROCESS_SPAWN_SAME_ACCOUNT;
-    if (same_uid != same_gid)
+    if (same_uid != same_gid || (as != NULL && !same_uid))
         return -EINVAL;
     if (!same_uid) {
         if (!cred_is_root(&my_cred) &&
@@ -249,6 +401,13 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
             return err;
         strlcpy(cwd_buffer, path, sizeof cwd_buffer);
         cwd = cwd_buffer;
+    } else if (as != NULL) {
+        process_get_cwd(me, cwd_buffer);
+        struct file_info info;
+        if (vfs_stat(cwd_buffer, &info) < 0 || info.type != FILE_TYPE_DIR ||
+            cred_check(&cred, &info, ACCESS_EXEC) < 0)
+            strlcpy(cwd_buffer, "/", sizeof cwd_buffer);
+        cwd = cwd_buffer;
     }
 
     /* The object first: once the child runs, nothing may fail for lack
@@ -265,12 +424,14 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
     /* Its environment, copied in now (proc/environment.h). */
     struct spawn_env env = { 0 };
     if (with_env)
-        result = env_copy_from_user(request_env.envp, request_env.envc, &env);
+        result = env_copy_from_user(request_env->envp, request_env->envc, &env);
+    else if (as != NULL)
+        result = env_default(&cred, &env);  /* not the caller's HOME, USER */
     struct process *child = NULL;
     if (result >= 0)
         result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
                                       &cred, flags,
-                                      with_env ? &env : NULL, group, &child);
+                                      with_env || as != NULL ? &env : NULL, group, &child);
     env_free(&env);
     pipe_spawn_std_put(&std);
     if (result < 0) {
@@ -278,6 +439,8 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup 
         return result;
     }
 
+    if (path_out != NULL)
+        strlcpy(path_out, child->path, path_size);  /* fixed at its start */
     kobject_init(&o->object, KOBJECT_PROCESS, &process_object_ops);
     o->process = child;                 /* SPAWN_HOLD's reference */
     __atomic_add_fetch(&objects_live, 1, __ATOMIC_RELAXED);
@@ -478,6 +641,7 @@ int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case PROCESS_OPEN:          return open_op((int64_t)a);
     case PROCESS_STATUS:        return status_op(a, b);
     case PROCESS_SPAWN:         return spawn_op(a, b, NULL);
+    case PROCESS_SPAWN_AS:      return spawn_as_op(a, b);
     case PROCESS_GROUP_SIGNAL:  return group_signal_op((int64_t)a, b);
     case PROCESS_GROUP_COUNT:   return group_count_op((int64_t)a);
     case PROCESS_RGROUP_CREATE: return rgroup_create_op(a);

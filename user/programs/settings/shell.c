@@ -1,11 +1,12 @@
 /*
  * shell.c - a hidden shell, for what only the shell can do.
  *
- * Some things in Kovalen are done by shell commands and by no system call
- * a program could make: changing a password (`passwd`), creating and
- * deleting accounts (`users create`, `users delete`), switching the
- * keyboard layout (`keymap`) - and telling the kernel's version and
- * build date (`info`, for About). The kernel decides who may do them - it
+ * Some things in Kovalen are still done by kernel shell commands and by
+ * no system call a program could make: installing and removing apps
+ * (page_apps.c, page_install.c) and telling the kernel's version and
+ * build date (`info`, for About). Accounts and passwords moved to
+ * SYS_ACCOUNT and SYS_LOGIN (G8d stage 4, page_users.c); the rest
+ * follows as the kernel shell shrinks to the rescue console (PLAN.md G8d). The kernel decides who may do them - it
  * asks for passwords itself - so the app must not (and can't) go around
  * that. What it CAN do is what the Terminal window does: open a terminal
  * (SYS_TERMINAL_OPEN starts a shell of its own, running as us), type the

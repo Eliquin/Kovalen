@@ -85,6 +85,198 @@ bool command_output_redirected(void)
     return console_flags() & CONSOLE_INFO_OUTPUT_REDIRECTED;
 }
 
+void command_wipe(void *p, size_t size)
+{
+    /* Through a volatile pointer: the compiler can't drop the stores as
+     * "dead" before the memory is freed or goes out of scope. */
+    volatile unsigned char *b = p;
+    for (size_t i = 0; i < size; i++)
+        b[i] = 0;
+}
+
+static void password_read_error(struct command *c, int err)
+{
+    if (err == -ENOTTY)
+        command_error(c, err, "a password is typed at the keyboard; it can't come from a pipe "
+                              "or a file");
+    else if (err == -ECANCELED)
+        command_error(c, err, "no password given; nothing was changed");
+    else if (err == -E2BIG)
+        command_error(c, err, "that password is too long");
+    else
+        command_error(c, err, "can't read the password");
+}
+
+int command_read_new_password(struct command *c, char *out, size_t size)
+{
+    char again[160];
+    int err = command_read_password("New password: ", out, size);
+    if (err == 0 && out[0] == '\0') {
+        command_error(c, -EINVAL, "an empty password opens nothing; nothing was changed");
+        return 1;
+    }
+    if (err == 0)
+        err = command_read_password("The same again: ", again, sizeof again);
+    if (err < 0) {
+        password_read_error(c, err);
+        command_wipe(out, size);
+        command_wipe(again, sizeof again);
+        return 1;
+    }
+    bool same = strcmp(out, again) == 0;
+    command_wipe(again, sizeof again);
+    if (!same) {
+        command_wipe(out, size);
+        command_error(c, -EINVAL, "the two passwords are not the same; nothing was changed");
+        return 1;
+    }
+    return 0;
+}
+
+int command_run_as(struct command *c, const char *account, const char *const *argv,
+                   size_t argc)
+{
+    /* May this program ask at all? (No password typed for nothing.) */
+    int64_t may = process_spawn_as(NULL, NULL);
+    if (may == -EACCES) {
+        command_error(c, (int)may, "refused: an agent never runs anything as another account "
+                                   "(docs/AGENTS.md)");
+        return 1;
+    }
+    if (may == -EPERM) {
+        command_error(c, (int)may, "refused: only a command typed in the window in front (or "
+                                   "at the console) may ask for a password");
+        return 1;
+    }
+    struct account_entry me;
+    bool root = identity(&me) == 0 && me.uid == 0;
+
+    struct process_spawn_as request;
+    memset(&request, 0, sizeof request);
+    if (account[0] == '\0' || strlen(account) >= sizeof request.account) {
+        command_error(c, -EINVAL, "there is no account '%s'", account);
+        return 1;
+    }
+    strlcpy(request.account, account, sizeof request.account);
+    if (!root) {
+        char prompt[64];
+        snprintf(prompt, sizeof prompt, "Password for %s: ", account);
+        int err = command_read_password(prompt, request.password, sizeof request.password);
+        if (err == -ENOTTY)
+            command_error(c, err, "a password is typed at the keyboard; it can't come from "
+                                  "a pipe or a file");
+        else if (err == -ECANCELED)
+            command_error(c, err, "no password given; nothing was started");
+        else if (err == -E2BIG)
+            command_error(c, err, "that password is longer than any account's");
+        else if (err < 0)
+            command_error(c, err, "can't read the password");
+        if (err < 0) {
+            command_wipe(&request, sizeof request);
+            return 1;
+        }
+    }
+    request.spawn = (struct process_spawn){
+        .program = (uint64_t)(uintptr_t)argv[0],
+        .argv = (uint64_t)(uintptr_t)argv,
+        .argc = argc,
+        .cwd = 0,
+        .std = { PIPE_SPAWN_INHERIT, PIPE_SPAWN_INHERIT, PIPE_SPAWN_INHERIT },
+        .flags = 0,
+        .uid = PROCESS_SPAWN_SAME_ACCOUNT,
+        .gid = PROCESS_SPAWN_SAME_ACCOUNT,
+    };
+    struct process_spawned spawned;
+    int64_t pid = process_spawn_as(&request, &spawned);
+    command_wipe(&request, sizeof request);
+    if (pid < 0) {
+        int err = (int)pid;
+        if (err == -EACCES)
+            command_error(c, err, "wrong password (or no account '%s')", account);
+        else if (err == -EAGAIN)
+            command_error(c, err, "too many wrong passwords for %s; wait a little and try "
+                                  "again", account);
+        else if (err == -ENOKEY)
+            command_error(c, err, "the password is right, but %s can't be used yet: it still "
+                                  "has the built-in password (change it with passwd), or its "
+                                  "encrypted home has no key yet (log in as %s once)", account,
+                          account);
+        else if (err == -EUNTRUSTED)
+            command_error(c, err, "'%s' is not in a place programs may run from", argv[0]);
+        else if (err == -ENOEXEC)
+            command_error(c, err, "%s may not run '%s' (or it is not a program)", account,
+                          argv[0]);
+        else if (err == -EPERM)
+            command_error(c, err, "refused: %s is a service account; nothing runs as it "
+                                  "from here", account);
+        else if (err == -EHOSTDOWN || err == -ETIMEDOUT)
+            command_error(c, err, "the account service isn't answering; try again");
+        else if (err == -ENOENT)
+            command_error(c, err, "there is no program '%s'", argv[0]);
+        else
+            command_error(c, err, "can't start %s as %s", argv[0], account);
+        return 1;
+    }
+    /* The keyboard to it while it runs. The kernel gives it back to us by
+     * itself when it ends; asked again after, to be sure. */
+    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)pid, 0);
+    int code = 0;
+    if (wait_child(pid, &code) < 0)
+        code = 1;
+    syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, (uint64_t)getpid(), 0);
+    handle_close(spawned.handle);
+    return code;
+}
+
+int command_read_password(const char *prompt, char *out, size_t size)
+{
+    if (size < 2)
+        return -EINVAL;
+    out[0] = '\0';
+    if (command_input_redirected())
+        return -ENOTTY;
+    struct console_mode before;
+    int err = console_mode(CONSOLE_MODE_GET, &before);
+    if (err < 0)
+        return err;
+    struct console_mode hidden = { .flags = CONSOLE_LINE_MODE | CONSOLE_SIGNALS, .min = 1 };
+    err = console_mode(CONSOLE_MODE_SET, &hidden);
+    if (err < 0)
+        return err;
+    console_write(prompt, strlen(prompt));
+    /* Line mode hands over one whole line (or what fits; the rest comes
+     * with the next reads, up to its '\n'). */
+    size_t length = 0;
+    bool too_long = false, ended = false;
+    char chunk[64];
+    while (!ended) {
+        long n = console_read(chunk, sizeof chunk);
+        if (n <= 0) {
+            err = n == 0 || n == -EPIPE ? -ECANCELED : (int)n;
+            break;
+        }
+        for (long i = 0; i < n && !ended; i++) {
+            if (chunk[i] == '\n' || chunk[i] == '\r')
+                ended = true;
+            else if (length + 1 < size)
+                out[length++] = chunk[i];
+            else
+                too_long = true;
+        }
+    }
+    command_wipe(chunk, sizeof chunk);
+    out[length] = '\0';
+    struct console_mode back = { .flags = before.flags, .min = before.min,
+                                 .time = before.time };
+    console_mode(CONSOLE_MODE_SET, &back);
+    console_write("\n", 1);            /* the Enter that wasn't shown */
+    if (err == 0 && too_long)
+        err = -E2BIG;
+    if (err < 0)
+        command_wipe(out, size);
+    return err;
+}
+
 /* -------------------------------------------------------------- JSON -- */
 
 static void json_raw(struct command *c, const char *text)

@@ -428,6 +428,62 @@ static inline int clipboard_clear_raw(uint64_t expected_sequence)
  * Returns how many were written. */
 static inline long account_list(struct account_entry *out, size_t max)
 { return syscall2(SYS_ACCOUNT_LIST, out, max); }
+/* SYS_ACCOUNT (abi/syscall.h), root only: a new account and its home
+ * (its uid; *flags_out gets ACCOUNT_STATUS_HOME_LATER when the home must
+ * wait for the first login), an account deleted (*out, may be NULL: what
+ * became of its home - kept for root, or deleted with
+ * ACCOUNT_DELETE_HOME), anyone's password set. The request is wiped before returning. */
+static inline int64_t account_make(const char *name, const char *password,
+                                   uint32_t *flags_out)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    int64_t result = -EINVAL;
+    if (strlen(name) < sizeof r.name && strlen(password) < sizeof r.password) {
+        strlcpy(r.name, name, sizeof r.name);
+        strlcpy(r.password, password, sizeof r.password);
+        uint32_t flags = 0;
+        result = syscall4(SYS_ACCOUNT, ACCOUNT_CREATE, &r, &flags, sizeof flags);
+        if (flags_out != NULL)
+            *flags_out = flags;
+    }
+    volatile char *v = (volatile char *)&r;
+    for (size_t i = 0; i < sizeof r; i++)
+        v[i] = 0;
+    return result;
+}
+static inline int account_remove(const char *name, uint32_t flags,
+                                 struct account_deleted *out)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    if (strlen(name) >= sizeof r.name)
+        return -ENOENT;
+    strlcpy(r.name, name, sizeof r.name);
+    r.flags = flags;
+    return (int)syscall4(SYS_ACCOUNT, ACCOUNT_DELETE, &r, out, out != NULL ? sizeof *out : 0);
+}
+static inline int account_password_set(const char *name, const char *password)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    int result = -EINVAL;
+    if (strlen(name) >= sizeof r.name)
+        result = -ENOENT;
+    else if (strlen(password) < sizeof r.password) {
+        strlcpy(r.name, name, sizeof r.name);
+        strlcpy(r.password, password, sizeof r.password);
+        result = (int)syscall4(SYS_ACCOUNT, ACCOUNT_SET_PASSWORD, &r, 0, 0);
+    }
+    volatile char *v = (volatile char *)&r;
+    for (size_t i = 0; i < sizeof r; i++)
+        v[i] = 0;
+    return result;
+}
+/* Where accounts and homes are kept (anyone), and (root) whether root
+ * still has the built-in password. */
+static inline int account_status_get(struct account_status *out)
+{ return (int)syscall4(SYS_ACCOUNT, ACCOUNT_STATUS, 0, out, sizeof *out); }
 
 /* ---------------------------------------------------------------------------
  * Keyboard and mouse events (abi/input.h)
@@ -1095,6 +1151,13 @@ static inline int process_status(int handle, struct process_status *out)
 static inline int64_t process_spawn(const struct process_spawn *request,
                                     struct process_spawned *out)
 { return syscall3(SYS_PROCESS, PROCESS_SPAWN, request, out); }
+/* PROCESS_SPAWN_AS (abi/process.h): start a program as another account,
+ * after its password (su, sudo). The child's pid, or an error. With
+ * request NULL nothing is started: -EFAULT says this program may ask
+ * (no agent, in the foreground), before anyone types a password. */
+static inline int64_t process_spawn_as(const struct process_spawn_as *request,
+                                       struct process_spawned *out)
+{ return syscall3(SYS_PROCESS, PROCESS_SPAWN_AS, request, out); }
 /* `signal` to every running process of `group` (root): how many. */
 static inline long process_group_signal(int64_t group, int signal)
 { return syscall3(SYS_PROCESS, PROCESS_GROUP_SIGNAL, group, signal); }

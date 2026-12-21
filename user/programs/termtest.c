@@ -33,6 +33,13 @@
  * kosh stays), a background job listed and ended by `exit`, and the
  * terminal's mode back to the default after it.
  *
+ * `termtest su NAME PASSWORD`: `su` (G8d stage 4) typed into kosh in a
+ * terminal window: the password asked without being shown, a shell as
+ * NAME that has the keyboard (whoami), `exit` back to the first one, and
+ * a wrong password refused. The kernel test starts it in the foreground
+ * (src/session/run_as_test.c); the password is an argument only because
+ * this is a test program.
+ *
  * Exit code: the number of failed checks. The kernel runs it
  * (terminal_test.c).
  */
@@ -285,8 +292,63 @@ static int kosh_mode(void)
     return failures;
 }
 
+static int su_mode(const char *name, const char *password)
+{
+    struct account_entry me;
+    if (identity(&me) < 0)
+        return 1;
+    int h = terminal_open("/");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    type(h, "run kosh\n");
+    if (!expect(h, "Kovalen shell."))
+        fail("kosh did not start");
+    char line[96];
+    snprintf(line, sizeof line, "su %s\n", name);
+    type(h, line);
+    snprintf(line, sizeof line, "Password for %s: ", name);
+    if (!expect(h, line))
+        fail("su: no password prompt");
+    sleep_ms(200);
+    snprintf(line, sizeof line, "%s\n", password);
+    type(h, line);
+    if (!expect(h, "Kovalen shell."))
+        fail("su: no shell as the account");
+    if (strstr(output, password) != NULL)
+        fail("su: the password was shown");
+    /* whoami's answer (and the prompt after it) names the account. */
+    type(h, "whoami\n");
+    if (!expect(h, "whoami") || !expect(h, name))
+        fail("su: whoami in the new shell");
+    type(h, "exit\n");
+    sleep_ms(300);
+    type(h, "whoami\n");
+    if (!expect(h, "whoami") || !expect(h, me.name))
+        fail("su: exit did not come back to the first shell");
+    /* A wrong password: refused, and nothing started. */
+    snprintf(line, sizeof line, "su %s\n", name);
+    type(h, line);
+    if (!expect(h, "Password for "))
+        fail("su: no prompt the second time");
+    sleep_ms(200);
+    type(h, "not the password\n");
+    if (!expect(h, "wrong password"))
+        fail("su: a wrong password was not refused");
+    type(h, "exit\n");
+    if (!expect(h, "kosh (process"))
+        fail("the terminal's shell did not see kosh end");
+    handle_close(h);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "su") == 0)
+        return su_mode(argv[2], argv[3]);
     if (argc > 1 && strcmp(argv[1], "rawmode") == 0)
         return rawmode();
     if (argc > 1 && strcmp(argv[1], "kosh") == 0)

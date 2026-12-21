@@ -56,6 +56,36 @@
  *       SIGKILL to every process in the group the caller may signal (its
  *       own account's; root: any) - one call stops a whole task
  *       (RIGHT_WRITE). Process 1 and the security service are skipped.
+ *   PROCESS_SPAWN_AS (const struct process_spawn_as *request,
+ *                     struct process_spawned *out) -> pid
+ *       PROCESS_SPAWN as another account, after that account's password
+ *       (G8d stage 4: `su` and `sudo` in a shell that is an ordinary
+ *       program). The account is request->account, by name; the child
+ *       runs with the credentials the password check gives - the numbers
+ *       in request->spawn.uid and gid must both be
+ *       PROCESS_SPAWN_SAME_ACCOUNT. Only for a program in front of the
+ *       person (proc/process.h process_at_keyboard: the foreground job
+ *       of a terminal window that is itself in front, or the text
+ *       console's job; not a desktop program without a terminal), else
+ *       -EPERM; never for an agent (-EACCES). A program in front still
+ *       can try passwords: accountk's waits and the security log are
+ *       what limit it, as at the login screen. Root needs no password (its password field must still
+ *       end inside it). The password is checked as at the login screen:
+ *       the same waits after wrong tries (-EAGAIN), -EACCES for a wrong
+ *       one or no such account (the same answer), -ENOKEY after a right
+ *       password while the account still has the built-in one or its
+ *       encrypted home has no key yet, -EPERM for a service account or
+ *       nobody, -EHOSTDOWN / -ETIMEDOUT without the account service.
+ *       After that, the start's own errors: -ENOENT no such program,
+ *       -EUNTRUSTED not in a trusted place, -ENOEXEC one the account
+ *       may not run (or not a program). No environment is passed on (PROCESS_SPAWN_ENVIRONMENT
+ *       is refused, -EINVAL): the child gets the account's default one.
+ *       The request is copied once; the password is wiped in the kernel's
+ *       copy at once. A start is a security event ("run as"), and so is
+ *       every refusal after the password was read. The agent and
+ *       foreground rules are checked before the request is read, so a
+ *       request at address 0 asks only "may I?": -EFAULT means yes (su
+ *       asks before it asks for a password).
  *
  * GROUPS
  *   Every process is in a group, a number. A child is in its parent's
@@ -97,6 +127,7 @@
 #define PROCESS_RGROUP_STATS   8u
 #define PROCESS_RGROUP_SPAWN   9u
 #define PROCESS_RGROUP_KILL    10u
+#define PROCESS_SPAWN_AS       11u     /* G8d stage 4: su, sudo */
 
 /* PROCESS_SPAWN flags. */
 #define PROCESS_SPAWN_NEW_GROUP       (1u << 0)  /* its group is its own pid       */
@@ -139,6 +170,18 @@ struct process_spawn_env {
     uint64_t envc;
 };
 _Static_assert(sizeof(struct process_spawn_env) == 72, "struct process_spawn_env is ABI");
+
+/* PROCESS_SPAWN_AS: the spawn and whose account, by name and password. */
+#define PROCESS_SPAWN_AS_NAME_MAX      32       /* = ACCOUNT_NAME_MAX           */
+#define PROCESS_SPAWN_AS_PASSWORD_MAX  129      /* = ACCOUNT_PASSWORD_MAX + 1   */
+struct process_spawn_as {
+    struct process_spawn spawn;
+    char     account[PROCESS_SPAWN_AS_NAME_MAX];        /* '\0'-terminated  */
+    char     password[PROCESS_SPAWN_AS_PASSWORD_MAX];   /* '\0'-terminated  */
+    uint8_t  reserved[7];                               /* 0                */
+};
+_Static_assert(sizeof(struct process_spawn_as) == 56 + 32 + 129 + 7,
+               "struct process_spawn_as is ABI");
 
 struct process_spawned {
     int64_t  pid;

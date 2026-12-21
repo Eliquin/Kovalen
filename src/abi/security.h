@@ -235,6 +235,10 @@ enum security_event_kind {
                                          * as root, or root's password was
                                          * wrong there (abi/syscall.h
                                          * LOGIN_ROOT_RUN)                 */
+    SECURITY_EVENT_RUN_AS,              /* a program started as another
+                                         * account after its password (su,
+                                         * sudo), or refused there
+                                         * (abi/process.h PROCESS_SPAWN_AS) */
 };
 
 struct security_event {

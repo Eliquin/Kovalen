@@ -197,6 +197,32 @@ void json_end_array(struct command *c);
         }                                                                 \
     } while (0)
 
+/*
+ * A password, typed at the keyboard: `prompt` is shown, the console reads
+ * one line WITHOUT showing it (CONSOLE_LINE_MODE without CONSOLE_ECHO),
+ * and the mode before comes back. Into `out` without the line end. 0, or
+ * -ENOTTY (input is a pipe or file: a password is typed, never piped),
+ * -ECANCELED (Ctrl+D or the window closed), -E2BIG (longer than `size` -
+ * 1; what was typed is read and forgotten). The caller wipes `out` with
+ * command_wipe when done.
+ */
+int  command_read_password(const char *prompt, char *out, size_t size);
+/* A new password, typed twice (command_read_password). 0, or 1 with the
+ * reason written (not the same twice, empty, too long, not typed). */
+int  command_read_new_password(struct command *c, char *out, size_t size);
+/* Zero `size` bytes in a way the compiler keeps (passwords). */
+void command_wipe(void *p, size_t size);
+
+/*
+ * su and sudo: start argv[0] (a program in /bin, or a path) as `account`
+ * after its password, typed at the keyboard (root types none), give it
+ * the keyboard, wait, and return its exit code. Refusals are written
+ * (with what decided) and give 1. Whether this program may ask at all
+ * (no agent, in the foreground) is checked before the password prompt.
+ */
+int  command_run_as(struct command *c, const char *account, const char *const *argv,
+                    size_t argc);
+
 /* Runs this very program with `argv` (argv[0] is its name, looked up in
  * /bin) and its standard output and error going to `output` (at most
  * `size` - 1 bytes kept, ended with 0). Returns its exit code, or a

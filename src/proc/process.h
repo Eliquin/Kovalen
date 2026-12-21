@@ -669,6 +669,15 @@ int64_t process_foreground(int64_t *handed_by);
 int  process_wait_for_foreground(struct process *p);
 /* Is `p` (or an ancestor) in the foreground right now? */
 bool process_in_foreground(struct process *p);
+/*
+ * Is `p` in front of the person at the keyboard (G8d stage 4: lock,
+ * logout, su, sudo)? In a terminal window: `p` is in that terminal's
+ * foreground (its job, kosh's or the kernel shell's), AND the window's
+ * program is in the screen's foreground (the kernel shell's window rule,
+ * shell_window_may_act). Without a terminal: process_in_foreground (the
+ * text console's job, or a program of the desktop).
+ */
+bool process_at_keyboard(struct process *p);
 
 /*
  * PROCESS 1 AND SERVICE GROUPS (docs/SERVICES.md sections 2 and 3)

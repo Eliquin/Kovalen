@@ -13,6 +13,7 @@
  *   3. Return a negative error code for anything wrong. A bad system call
  *      must never harm the kernel or any other process.
  */
+#include "session/account_sys.h"
 #include <stdint.h>
 #include "session/session.h"
 #include "proc/accounts.h"
@@ -451,6 +452,14 @@ static int64_t sys_login(uint64_t op, uint64_t name, uint64_t password, uint64_t
                              (struct login_info *)info);
 }
 
+/* SYS_ACCOUNT: accounts made and changed by root (session/account_sys.c). */
+static int64_t sys_account(uint64_t op, uint64_t request, uint64_t out, uint64_t out_size,
+                           uint64_t a5)
+{
+    (void)a5;
+    return account_sys(process_current(), (uint32_t)op, request, out, out_size);
+}
+
 static int64_t sys_identity(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -882,7 +891,8 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FILE_SYNC]       = sys_file_sync,       /* proc/syscall_file.c */
     [SYS_FILE_REPLACE]    = sys_file_replace,
     [SYS_FILE_PREAD]      = sys_file_pread,      /* proc/syscall_file.c */
-    [SYS_FILE_PWRITE]     = sys_file_pwrite,     /* proc/syscall_file.c */    /* proc/syscall_file.c */
+    [SYS_FILE_PWRITE]     = sys_file_pwrite,     /* proc/syscall_file.c */
+    [SYS_ACCOUNT]         = sys_account,         /* session/account_sys.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

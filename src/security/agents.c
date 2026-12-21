@@ -519,7 +519,8 @@ static const char *call_name(uint64_t number)
     case SYS_VOLUME: case SYS_DISK: return "disks and volumes";
     case SYS_PROCESS_LIST: case SYS_STATS: case SYS_PROCESS_END:
                               return "other programs";
-    case SYS_ACCOUNT_LIST:    return "the accounts";
+    case SYS_ACCOUNT_LIST: case SYS_ACCOUNT:
+                              return "the accounts";
     case SYS_TERMINAL_OPEN:   return "a new terminal";
     case SYS_INIT:            return "the services";
     case SYS_NET:             return "the network's settings";
