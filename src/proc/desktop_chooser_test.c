@@ -16,7 +16,7 @@
  *                       behind), Cancel (Esc), and a Save whose portal
  *                       is killed while the program writes (the program
  *                       hears -EPIPE at once).
- *   notepad             Save as and Open in a real app (TK5d), with keys.
+ *   notepad, paint      Save as and Open in real apps (TK5d), with keys.
  *
  * The chooser's own rules are `portalk --selftest` (portalk_test.c).
  */
@@ -241,10 +241,10 @@ static bool file_holds(const char *path, const char *text, uint64_t ms)
             vfs_close(f);
             if (n >= 0) {
                 buffer[n] = '\0';
-                if (waited >= ms)
-                    kprintf("chooser test: %s holds \"%s\"\n", path, buffer);
                 if (strcmp(buffer, text) == 0)
                     return true;
+                if (waited >= ms)
+                    kprintf("chooser test: %s holds \"%s\"\n", path, buffer);
             }
         }
         if (waited >= ms) {
@@ -329,4 +329,104 @@ KTEST(notepad_saves_and_opens_through_the_file_chooser)
     finish(np, 5000);
     stop_desktop(desktop);
     np_clean();
+}
+
+/* --------------------------------------------- Paint on the chooser -- */
+
+#define PAINT_DIR "/tmp/paint-chooser"
+
+static void paint_clean(void)
+{
+    vfs_unlink(PAINT_DIR "/a.bmp");
+    vfs_unlink(PAINT_DIR "/b.bmp");
+    vfs_rmdir(PAINT_DIR);
+}
+
+/* A 2 x 1 24-bit BMP whose resolution fields are 0 (Paint writes 3780). */
+static bool put_small_bmp(const char *path)
+{
+    uint8_t bmp[62];
+    memset(bmp, 0, sizeof bmp);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    bmp[2] = sizeof bmp;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2;                        /* width  */
+    bmp[22] = 1;                        /* height */
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[34] = 8;
+    bmp[56] = 0xFF;                     /* the first pixel red, the second blue */
+    bmp[57] = 0xFF;
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return false;
+    long n = vfs_write(f, bmp, sizeof bmp);
+    vfs_close(f);
+    return n == (long)sizeof bmp;
+}
+
+/* `path` is a BMP of `size` bytes with Paint's 3780 pixels per metre
+ * (waits up to `ms`). */
+static bool paint_wrote(const char *path, uint64_t size, uint64_t ms)
+{
+    for (uint64_t waited = 0;; waited += 100) {
+        struct vfs_file *f;
+        if (vfs_open(path, FILE_READ, &f) == 0) {
+            uint8_t head[54];
+            long n = vfs_read(f, head, sizeof head);
+            vfs_close(f);
+            struct file_info info;
+            if (n == (long)sizeof head && head[0] == 'B' && head[1] == 'M' &&
+                head[38] == (3780 & 0xFF) && head[39] == (3780 >> 8) &&
+                vfs_stat(path, &info) == 0 && info.size == size)
+                return true;
+        }
+        if (waited >= ms) {
+            kprintf("chooser test: %s is not Paint's %lu-byte BMP\n", path,
+                    (unsigned long)size);
+            return false;
+        }
+        thread_sleep_ms(100);
+    }
+}
+
+/* TK5d: Paint's Save as and Open go through the chooser. A new picture
+ * (b.bmp, not there yet) saved with Ctrl+Shift+S and Enter; then Ctrl+O,
+ * Down, Enter opens a.bmp (2 x 1, written here without Paint's
+ * resolution), and Ctrl+S writing a 62-byte BMP with Paint's resolution
+ * shows Paint took both the picture and its path from the chooser. */
+KTEST(paint_saves_and_opens_through_the_file_chooser)
+{
+    if (screen_width() == 0)
+        return;
+    paint_clean();
+    KCHECK_EQ(vfs_mkdir(PAINT_DIR), 0);
+    KCHECK(put_small_bmp(PAINT_DIR "/a.bmp"));
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *paint = start("paint", PAINT_DIR "/b.bmp");
+    KCHECK(paint != NULL);
+    thread_sleep_ms(2500);
+    chord(KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_S);
+    KCHECK(chooser_up());
+    key(KEY_ENTER);
+    struct file_info info;
+    for (int i = 0; i < 100 && vfs_stat(PAINT_DIR "/b.bmp", &info) != 0; i++)
+        thread_sleep_ms(100);
+    KCHECK(paint_wrote(PAINT_DIR "/b.bmp", info.size, 0) && info.size > 62);
+    KCHECK(portals_gone(5000));
+    chord(KEY_LEFT_CTRL, 0, KEY_O);
+    KCHECK(chooser_up());
+    key(KEY_DOWN);
+    key(KEY_ENTER);
+    KCHECK(portals_gone(5000));
+    thread_sleep_ms(500);
+    chord(KEY_LEFT_CTRL, 0, KEY_S);
+    KCHECK(paint_wrote(PAINT_DIR "/a.bmp", 62, 10000));
+    process_kill(paint);
+    finish(paint, 5000);
+    stop_desktop(desktop);
+    paint_clean();
 }

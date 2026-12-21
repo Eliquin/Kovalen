@@ -238,9 +238,15 @@ static void current_folder(char *out, size_t size)
 
 /* ------------------------------------------------- the whole picture -- */
 
+/* Which picture is shown: a new one (New, Open) gets a new number, so a
+ * Save as that ends after it was replaced can't give the new picture the
+ * saved file's name (saved()). */
+static uint32_t picture_identity;
+
 /* A new picture replaced the old one (opened, new): fresh history, view. */
 static void take_picture(struct gfx_surface *next)
 {
+    picture_identity++;
     tools_reset();
     history_clear(&app.hist);
     gfx_surface_free(&app.img);
@@ -288,6 +294,8 @@ static bool new_picture(void)
     return true;
 }
 
+static void opened(struct gfx_surface *next, const char *path, int bits, uint64_t file_size);
+
 static bool open_file(const char *path, char *detail, size_t size)
 {
     struct gfx_surface next;
@@ -295,7 +303,14 @@ static bool open_file(const char *path, char *detail, size_t size)
     uint64_t file_size;
     if (picture_load(path, &next, &bits, &file_size, detail, size) < 0)
         return false;
-    take_picture(&next);
+    opened(&next, path, bits, file_size);
+    return true;
+}
+
+/* A picture was loaded from `path` (typed, recent, or the chooser's). */
+static void opened(struct gfx_surface *next, const char *path, int bits, uint64_t file_size)
+{
+    take_picture(next);
     absolute_path(path, app.path, sizeof app.path);
     app.bits = bits == 32 ? 32 : 24;
     app.file_size = file_size;
@@ -304,7 +319,6 @@ static bool open_file(const char *path, char *detail, size_t size)
     if (app_from_other_format)
         status_message(false, "Opened a %s picture: Paint saves it as a new BMP file.",
                        gfx_image_format_name(paint_last_format));
-    return true;
 }
 
 /* -------------------------------------------------------------- saving -- */
@@ -344,9 +358,94 @@ static bool save_to(const char *path, char *detail, size_t size)
 }
 
 static void perform(enum action action);
+static void chosen(const struct wm_choose_info *c);
+static void saved(const struct wm_choose_info *c);
+static void saved_failed(int err);
+
+/*
+ * THE SYSTEM FILE CHOOSER (TK5d; wm.h wm_choose). Open and Save as ask
+ * the desktop, whose chooser hands back the file the person chose: for
+ * Open, opened for reading; for Save, an empty file to write, which is
+ * put in the chosen place (synced, the old file whole until then) once
+ * we say so. One request at a time. Without a desktop the typed-path
+ * dialogs below are used instead.
+ */
+#define OPEN_TYPES "bmp png jpg jpeg gif"
+#define SAVE_TYPES "bmp"
+
+static uint32_t choose_request;         /* the one open, or 0             */
+static uint32_t choose_next = 1;
+static unsigned choose_mode;
+static int      saving_error;           /* writing the chosen file failed */
+static char     saving_path[FILE_PATH_MAX];
+static uint32_t saving_identity;        /* the picture being saved        */
+static int      saving_bits;            /* what was written: its BMP size */
+static int32_t  saving_width, saving_height;
+
+/* Where the chooser starts: current_folder() without its '/' at the end,
+ * or "" (the chooser's first place). */
+static void chooser_folder(char *out, size_t size)
+{
+    current_folder(out, size);
+    size_t n = strlen(out);
+    if (out[0] != '/') {
+        out[0] = '\0';
+        return;
+    }
+    if (n > 1 && out[n - 1] == '/')
+        out[n - 1] = '\0';
+}
+
+/* Ask the chooser. True if it is asked (or one is open already: this
+ * one waits for it); false if there is none, so the caller asks itself. */
+static bool ask_chooser(unsigned mode, const char *name)
+{
+    if (choose_request != 0)
+        return true;
+    if (window == NULL)
+        return false;
+    char start[FILE_PATH_MAX];
+    chooser_folder(start, sizeof start);
+    uint32_t request = choose_next++;
+    if (choose_next == 0)
+        choose_next = 1;
+    int err = wm_choose(window, request, mode, start[0] != '\0' ? start : NULL, name,
+                        mode == WM_CHOOSE_SAVE ? SAVE_TYPES : OPEN_TYPES);
+    if (err == -ENOSYS)
+        return false;
+    if (err < 0) {
+        char text[200];
+        snprintf(text, sizeof text, "The file chooser can't be shown: %s",
+                 paint_error_text(err));
+        pending = ACTION_NONE;
+        notice(ICON_ERROR, mode == WM_CHOOSE_SAVE ? "Save as" : "Open", text);
+        return true;
+    }
+    choose_request = request;
+    choose_mode = mode;
+    return true;
+}
+
+/* The name Save as suggests: the picture's, as a .bmp. */
+static void suggested_name(char *out, size_t size)
+{
+    strlcpy(out, app.path[0] != '\0' ? path_base_name(app.path) : "untitled.bmp", size);
+    if (app.path[0] != '\0' && app_from_other_format) {
+        char *dot = strrchr(out, '.');      /* photo.jpg -> photo.bmp */
+        if (dot != NULL && dot != out)
+            *dot = '\0';
+        strlcpy(out + strlen(out), ".bmp", size - strlen(out));
+    }
+}
 
 static void open_save_as(const char *value)
 {
+    if (value == NULL) {
+        char name[FILE_NAME_MAX];
+        suggested_name(name, sizeof name);
+        if (ask_chooser(WM_CHOOSE_SAVE, name))
+            return;
+    }
     char suggestion[FILE_PATH_MAX];
     if (value != NULL) {
         strlcpy(suggestion, value, sizeof suggestion);
@@ -428,6 +527,8 @@ static void perform(enum action action)
         new_picture();
         break;
     case ACTION_OPEN: {
+        if (ask_chooser(WM_CHOOSE_OPEN, NULL))
+            break;
         char folder[FILE_PATH_MAX];
         current_folder(folder, sizeof folder);
         dialog_prompt(PURPOSE_OPEN, "Open", "Open a picture: BMP, PNG, JPEG or GIF (a path):",
@@ -1226,6 +1327,120 @@ static int refresh(void)
     return err == -EPIPE ? err : 0;
 }
 
+/* ------------------------------------------- the chooser's answers -- */
+
+/* The chooser answered (ask_chooser). */
+static void chosen(const struct wm_choose_info *c)
+{
+    if (choose_request == 0 || c->request != choose_request) {
+        if (c->handle >= 0)
+            handle_close(c->handle);    /* not ours to keep */
+        return;
+    }
+    const char *what = choose_mode == WM_CHOOSE_SAVE ? "Save as" : "Open";
+    if (c->status != 0) {
+        choose_request = 0;
+        pending = ACTION_NONE;
+        if (c->status != -ECANCELED) {
+            char text[200];
+            snprintf(text, sizeof text, "The file chooser failed: %s",
+                     paint_error_text(c->status));
+            notice(ICON_ERROR, what, text);
+        }
+        return;
+    }
+    char detail[400];
+    if (choose_mode == WM_CHOOSE_OPEN) {
+        choose_request = 0;
+        struct gfx_surface next;
+        int bits;
+        uint64_t file_size;
+        int err = picture_load_handle(c->handle, path_base_name(c->path), &next, &bits,
+                                      &file_size, detail, sizeof detail);
+        handle_close(c->handle);
+        if (err < 0) {
+            notice(ICON_ERROR, what, detail);
+            return;
+        }
+        opened(&next, c->path, bits, file_size);
+        return;
+    }
+    /* Save: only BMP data goes out, and only under a .bmp name (the
+     * person could type "x.png"); then the whole picture into the file
+     * we were given, closed (it can't be put in place while open), then
+     * "commit" - or "drop", so the old file stays as it was. */
+    strlcpy(saving_path, c->path, sizeof saving_path);
+    saving_identity = picture_identity;
+    saving_bits = app.bits;
+    saving_width = app.img.width;
+    saving_height = app.img.height;
+    saving_error = has_bmp_extension(c->path) ? 0 : -EINVAL;
+    if (saving_error == 0) {
+        tools_commit();                     /* a floating selection, a shape */
+        saving_error = picture_write(c->handle, &app.img, app.bits);
+    }
+    handle_close(c->handle);
+    if (saving_error == 0)
+        history_mark_written(&app.hist);
+    int err = wm_save_finish(c->request, saving_error == 0);
+    if (err < 0 && saving_error == 0)
+        saving_error = err;
+    if (err < 0) {
+        /* No SAVED answer comes: say why now. */
+        choose_request = 0;
+        saved_failed(saving_error);
+        return;
+    }
+    status_message(false, "Saving...");
+}
+
+/* A Save as through the chooser didn't happen: say why. */
+static void saved_failed(int err)
+{
+    pending = ACTION_NONE;
+    char detail[400];
+    if (err == -EINVAL && !has_bmp_extension(saving_path))
+        snprintf(detail, sizeof detail,
+                 "Paint saves BMP pictures only (.bmp): Kovalen has no PNG or JPEG encoder "
+                 "yet. %s was not saved.", path_base_name(saving_path));
+    else
+        snprintf(detail, sizeof detail, "Paint can't save %s. %s The file was not changed.",
+                 path_base_name(saving_path), paint_error_text(err));
+    app.status[0] = '\0';                   /* not "Saving..." any more */
+    view_damage(app.view.status);
+    notice(ICON_ERROR, "Save as", detail);
+}
+
+/* The portal put the file in place (or couldn't). */
+static void saved(const struct wm_choose_info *c)
+{
+    if (choose_request == 0 || c->request != choose_request)
+        return;
+    choose_request = 0;
+    int err = saving_error < 0 ? saving_error : c->status;
+    if (err < 0) {
+        saved_failed(err);
+        return;
+    }
+    remember_file(saving_path);
+    if (saving_identity != picture_identity) {
+        /* Another picture came meanwhile: the file is saved, but it is
+         * not this one's, and what was waiting for it is stale. */
+        status_message(false, "Saved %s", saving_path);
+        pending = ACTION_NONE;
+        return;
+    }
+    history_mark_saved_written(&app.hist);
+    absolute_path(saving_path, app.path, sizeof app.path);
+    app_from_other_format = false;          /* it is a BMP file now */
+    app.file_size = picture_file_size(saving_width, saving_height, saving_bits);
+    status_message(false, "Saved %s", app.path);
+    view_damage(app.view.menu_bar);
+    enum action next = pending;
+    pending = ACTION_NONE;
+    perform(next);
+}
+
 static void on_event(const struct wm_event *e)
 {
     struct view *v = &app.view;
@@ -1260,6 +1475,12 @@ static void on_event(const struct wm_event *e)
         if (!dialog_open())
             request(ACTION_EXIT);
         break;
+    case WM_EVENT_CHOSEN:
+        chosen(&e->choose);
+        break;
+    case WM_EVENT_SAVED:
+        saved(&e->choose);
+        break;
     case WM_EVENT_FRAME:        /* never asks for frames */
     case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
     case WM_EVENT_TRAY_MENU:     /* no tray menus */
@@ -1268,8 +1489,6 @@ static void on_event(const struct wm_event *e)
     case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
     case WM_EVENT_DRAG_LEAVE:
     case WM_EVENT_DROP:
-    case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
-    case WM_EVENT_SAVED:
     case WM_EVENT_SETTINGS:      /* not on kui yet (K483) */
     case WM_EVENT_DRAG_DONE:     /* and starts no drags */
     case WM_EVENT_ATTENTION:     /* only for the secure screen */

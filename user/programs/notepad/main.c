@@ -489,8 +489,14 @@ static void type_text(const char *text, size_t length)
 }
 
 /* A fresh document is shown from the top. */
+/* Which document is shown: a new one (New, Open, recovered) gets a new
+ * number, so a Save as that ends after it was replaced can't give the
+ * new document the saved file's name (saved()). */
+static uint32_t doc_identity;
+
 static void reset_view(void)
 {
+    doc_identity++;
     app.view.top_line = 0;
     app.view.top_row = 0;
     app.view.scroll_x = 0;
@@ -618,6 +624,7 @@ static uint32_t choose_next = 1;
 static unsigned choose_mode;
 static int      saving_error;           /* writing the chosen file failed */
 static char     saving_path[FILE_PATH_MAX];
+static uint32_t saving_identity;        /* the document being saved     */
 
 /* Where the chooser starts: current_folder() as an absolute path
  * without the '/' at its end, or "" (the chooser's first place). */
@@ -2178,6 +2185,7 @@ static void chosen(const struct wm_choose_info *c)
      * be put in place while open), then "commit" - or "drop" if writing
      * failed, so the old file stays as it was. */
     strlcpy(saving_path, c->path, sizeof saving_path);
+    saving_identity = doc_identity;
     saving_error = doc_write_contents(&app.doc, c->handle);
     handle_close(c->handle);
     if (saving_error == 0)
@@ -2206,6 +2214,16 @@ static void saved(const struct wm_choose_info *c)
                  path_base_name(saving_path), np_error_text(err));
         set_status("", false);
         save_failed(err, detail);
+        return;
+    }
+    if (saving_identity != doc_identity) {
+        /* Another document came meanwhile: the file is saved, but it is
+         * not this one's, and what was waiting for it is stale. */
+        char message[FILE_PATH_MAX + 16];
+        snprintf(message, sizeof message, "Saved %s", saving_path);
+        set_status(message, false);
+        remember_file(saving_path);
+        pending = ACTION_NONE;
         return;
     }
     strlcpy(app.doc.path, saving_path, sizeof app.doc.path);

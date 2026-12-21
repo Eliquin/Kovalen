@@ -176,6 +176,10 @@ struct history {
     /* The position at the last save; saved_lost: it can't be reached. */
     size_t       saved_position;
     bool         saved_lost;
+    /* The same for the state written to a file the file chooser has not
+     * put in place yet (history_mark_written). */
+    size_t       written_position;
+    bool         written_lost;
 
     /* The step being built. */
     bool         open;
@@ -221,6 +225,11 @@ const char *history_undo_name(const struct history *h);
 const char *history_redo_name(const struct history *h);
 /* The picture now matches its file / does it? */
 void history_mark_saved(struct history *h);
+/* The picture as it is now was written to a file that becomes "saved"
+ * later (the file chooser's commit); then mark_saved_written makes THAT
+ * state the saved one, whatever was drawn meanwhile. */
+void history_mark_written(struct history *h);
+void history_mark_saved_written(struct history *h);
 bool history_modified(const struct history *h);
 
 /* ------------------------------------------- drawing (raster.c) -- */
@@ -409,6 +418,13 @@ extern const uint32_t palette[PALETTE_COUNT];
  */
 int  picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t *file_size,
                   char *detail, size_t detail_size);
+/* The same from a file opened for reading (the file chooser's, TK5d);
+ * `name` is for the messages. The handle stays open. */
+int  picture_load_handle(int handle, const char *name, struct gfx_surface *out, int *bits,
+                         uint64_t *file_size, char *detail, size_t detail_size);
+/* The picture as a BMP into an empty file opened for writing (the file
+ * chooser's Save, which then puts it in place safely): 0 or an error. */
+int  picture_write(int handle, const struct gfx_surface *img, int bits);
 /*
  * Save a picture as a BMP (24-bit, or 32-bit if bits == 32) SAFELY: into
  * a temporary file next to it, synced to the disk, then the old file

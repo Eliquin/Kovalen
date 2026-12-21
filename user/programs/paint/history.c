@@ -51,6 +51,8 @@ static void drop_step(struct history *h, size_t i)
         h->position--;
     if (i < h->saved_position)
         h->saved_position--;
+    if (i < h->written_position)
+        h->written_position--;
 }
 
 /* Free one step to make room: the newest redo step, else the oldest
@@ -60,12 +62,16 @@ static bool make_room(struct history *h)
     if (h->count > h->position) {
         if (h->saved_position > h->position)
             h->saved_lost = true;
+        if (h->written_position > h->position)
+            h->written_lost = true;
         drop_step(h, h->count - 1);
         return true;
     }
     if (h->count > 0) {
         if (h->saved_position == 0)
             h->saved_lost = true;           /* the saved state goes with it */
+        if (h->written_position == 0)
+            h->written_lost = true;
         drop_step(h, 0);
         return true;
     }
@@ -88,6 +94,8 @@ void history_clear(struct history *h)
     h->open = false;
     h->saved_position = 0;
     h->saved_lost = false;
+    h->written_position = 0;
+    h->written_lost = true;             /* a written state was another picture's */
     h->lost = false;
 }
 
@@ -279,6 +287,7 @@ static void push(struct history *h, struct step *s)
             /* Not even the list can grow: this change can't be undone. */
             step_free(s);
             h->saved_lost = true;
+            h->written_lost = true;
             return;
         }
         if (h->count > 0)
@@ -307,6 +316,7 @@ void history_commit(struct history *h)
         step_free(&h->current);
         drop_all(h);
         h->saved_lost = true;
+        h->written_lost = true;
         h->lost = false;
         return;
     }
@@ -423,6 +433,18 @@ void history_mark_saved(struct history *h)
 {
     h->saved_position = h->position;
     h->saved_lost = false;
+}
+
+void history_mark_written(struct history *h)
+{
+    h->written_position = h->position;
+    h->written_lost = false;
+}
+
+void history_mark_saved_written(struct history *h)
+{
+    h->saved_position = h->written_position;
+    h->saved_lost = h->written_lost;
 }
 
 bool history_modified(const struct history *h)

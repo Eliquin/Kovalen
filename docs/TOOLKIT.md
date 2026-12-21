@@ -730,10 +730,11 @@ carries this into apps:
   is a kui app itself (user/programs/portalk; its self-test has golden
   images). With per-app rights (ROADMAP "Apps from strangers"), an app
   from a stranger will have no other way into the person's files.
-  Kovalen's own apps use the same call (TK5d: Notepad does; Paint next).
+  Kovalen's own apps use the same call (TK5d: Notepad and Paint).
   An app writes the Save handle, closes it, then asks for the commit,
   and counts as saved the state it wrote, not the state when the answer
-  came (Notepad: doc_mark_written). tests/chooser-shots.sh takes
+  came (Notepad: doc_mark_written; Paint: history_mark_written), and
+  only for the document it was saving. tests/chooser-shots.sh takes
   pictures of the chooser and its mark from Notepad.
 - **Drag and drop and the clipboard** keep their present rules (only
   the person's own drag, only to their own user's windows), and the

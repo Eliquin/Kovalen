@@ -425,6 +425,35 @@ static bool test_history(void)
     history_redo(&h, &img);
     CHECK(!history_modified(&h));
 
+    /* Save as through the chooser (TK5d): the saved state is the one
+     * written, not the one when the portal's answer comes. */
+    history_mark_written(&h);
+    CHECK(history_begin(&h, &img, "Dot", false) == 0);
+    target_init(&t, &img, &h);
+    t.color = pixel(&img, 1, 1) ^ 0xFFFFFF;          /* a real change */
+    raster_pixel(&t, 1, 1);
+    history_commit(&h);
+    history_mark_saved_written(&h);
+    CHECK(history_modified(&h));                    /* drawn meanwhile */
+    history_undo(&h, &img);
+    CHECK(!history_modified(&h) && same(&img, &stroked));
+    /* The written state dropped (undo, then a new step): never clean. */
+    history_redo(&h, &img);
+    history_mark_written(&h);
+    history_undo(&h, &img);
+    CHECK(history_begin(&h, &img, "Dot", false) == 0);
+    target_init(&t, &img, &h);
+    t.color = pixel(&img, 2, 2) ^ 0xFFFFFF;          /* a real change */
+    raster_pixel(&t, 2, 2);
+    history_commit(&h);
+    history_mark_saved_written(&h);
+    CHECK(history_modified(&h));
+    history_undo(&h, &img);
+    CHECK(history_modified(&h));
+    CHECK(same(&img, &stroked));
+    history_mark_saved(&h);
+    CHECK(!history_modified(&h));
+
     /* A live preview: drawn, put back, drawn elsewhere, then kept. */
     struct gfx_surface before_live;
     CHECK(copy_of(&img, &before_live));
@@ -675,6 +704,31 @@ static bool test_files(void)
         gfx_surface_free(&back);
     }
     CHECK(entries() == 1);
+
+    /* The chooser's way (TK5d): written into a handle, loaded from one. */
+    {
+        int out = file_open(TEST_DIR "/handle.bmp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        CHECK(out >= 0);
+        CHECK(picture_write(out, &img, 24) == 0);
+        handle_close(out);
+        int in = file_open(TEST_DIR "/handle.bmp", FILE_READ);
+        CHECK(in >= 0);
+        CHECK(picture_load_handle(in, "handle.bmp", &back, &bits, &size, detail,
+                                  sizeof detail) == 0);
+        handle_close(in);
+        CHECK(bits == 24 && size == picture_file_size(123, 45, 24) && same(&img, &back));
+        gfx_surface_free(&back);
+        /* An empty file: refused with a sentence. */
+        out = file_open(TEST_DIR "/handle.bmp", FILE_WRITE | FILE_TRUNCATE);
+        CHECK(out >= 0);
+        handle_close(out);
+        in = file_open(TEST_DIR "/handle.bmp", FILE_READ);
+        CHECK(in >= 0);
+        CHECK(picture_load_handle(in, "handle.bmp", &back, &bits, &size, detail,
+                                  sizeof detail) < 0 && detail[0] != '\0');
+        handle_close(in);
+        CHECK(file_delete(TEST_DIR "/handle.bmp") == 0);
+    }
 
     /* The safe save failing at each step: the old file is intact and no
      * temporary or backup file is left. */
