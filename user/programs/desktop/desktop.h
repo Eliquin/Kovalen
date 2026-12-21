@@ -892,6 +892,13 @@ bool lock_requested(void);     /* we locked; the cover hasn't gone yet */
 bool lock_possible(void);      /* false: the kernel said we may not    */
 void lock_exposed(void);       /* INPUT_EVENT_EXPOSE: the cover is gone */
 
+/* Small white glyphs shared by the panel's pop-overs and the launcher's
+ * toolbar (quick.c, panel.c): a magnifier, a padlock, the power sign,
+ * each centred on (cx, cy), about 18 pixels across. */
+void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
+void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color);
+void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
+
 /* ------------------------------------------------------------- ui.c -- */
 
 /* A rounded rectangle with a vertical gradient. */

@@ -156,7 +156,7 @@ static void separator(struct gfx_surface *s, int32_t y)
 }
 
 /* A magnifying glass: the Search button (it opens the Search app). */
-static void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color)
+void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     gfx_draw_circle(s, cx - 2.0f, cy - 2.0f, 6.0f, 2.0f, color);
     gfx_draw_line_smooth(s, cx + 2.4f, cy + 2.4f, cx + 7.5f, cy + 7.5f, 2.6f, color);
@@ -216,7 +216,7 @@ static void draw_log_off(struct gfx_surface *s, float cx, float cy, uint32_t col
     gfx_draw_line_smooth(s, cx + 8.0f, cy, cx + 4.0f, cy + 4.0f, 1.9f, color);
 }
 
-static void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color)
+void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     gfx_fill_round_rect(s, gfx_rect_make((int32_t)cx - 8, (int32_t)cy - 2, 16, 12), 2, color);
     gfx_draw_line_smooth(s, cx - 5.0f, cy - 2.0f, cx - 5.0f, cy - 6.0f, 1.9f, color);

@@ -684,8 +684,11 @@ laptop.
   console is the fallback - see below), with **two layouts**, switched live
   by right-clicking the bar. **Pantheon** (the default, like ByteShell's
   Pantheon layout and Linux Lite's panel): a thin dark panel along the top
-  with an **Applications launcher** (a grid of big icons, search as you
-  type, Enter runs a command when nothing matches), an **open-apps
+  with an **Applications launcher** (a toolbar with your picture and name
+  and Home, Search, Settings, Lock and power buttons; the apps as a grid of
+  big icons with stacks or an A-Z list, search as you type, Enter runs a
+  command when nothing matches; your pinned apps as a list at the right,
+  which Settings > Appearance can hide), an **open-apps
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
   middle with a **calendar** pop-up (big time and date, a month grid with

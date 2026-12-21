@@ -286,7 +286,7 @@ static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x,
 }
 
 /* The power symbol: a ring open at the top, and a stroke into it. */
-static void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     const float r = 5.5f, from = -0.95f, to = 4.1f;     /* radians; the gap is at the top */
     float px = cx + r * gfx_cos(from), py = cy + r * gfx_sin(from);
