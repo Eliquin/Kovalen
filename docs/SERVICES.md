@@ -476,13 +476,17 @@ Two optional stages are **contained**: storage and network start their
 controllers in **worker threads, side by side** - one per disk
 controller driver (`ahci`, `nvme`), one per network adapter (`net0
 00:03.0`, `net1 ...`; past eight adapters some share one) - and the boot
-waits for each only until its deadline (`boot_stage_run_workers`). A
-controller that never answers then costs the boot that deadline, not the
-boot, and not the other controllers: they start next to it and what
-they found is kept. `Boot stage: storage: its worker 'ahci' did not
-finish within its deadline of 30000 ms; the boot goes on without it`,
-then `Boot stage: storage had a problem - did not finish within its
-deadline of 30000 ms (ahci); ...`. The worker is left to finish on its
+waits for each only until its deadline (`boot_stage_run_workers`),
+counted from the stage's start, so the waits end by the stage's own
+deadline. A controller that never answers then costs the boot that
+deadline, not the boot, and not the other controllers: they start next
+to it and what they found is kept. `Boot stage: storage: its worker
+'ahci' did not finish within its deadline of 30000 ms; its devices may
+still appear later`, then, once, `Boot stage: storage had a problem -
+did not finish within its deadline of 30000 ms (ahci). The boot goes on
+(an optional stage)`. Such a stage stopped at its deadline and is logged
+`stopped waiting at its deadline`, not "over its deadline" (that only if
+its own work before the waits took longer; K448). The worker is left to finish on its
 own; if it does, `Boot stage: storage: worker 'ahci' finished late, ...;
 what it started is kept` (its disks appear then). If it finishes after
 the DMA lockdown, its device is blocked already - the safe side. What

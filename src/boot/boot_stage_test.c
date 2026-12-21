@@ -1,7 +1,8 @@
 /*
  * boot_stage_test.c - the boot stages (boot_stage.h): the table, the
  * arithmetic, the test options, the contained workers (side by side, a
- * hung one holding up no other, one finishing late), this boot's own
+ * hung one holding up no other, one finishing late, deadlines from the
+ * stage's start), the problem lines and lateness (K448), this boot's own
  * stages and workers, and the boot report's record (HWINFO_BOOT_STAGES).
  */
 #include "test/ktest.h"
@@ -210,6 +211,103 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_FINISHED_LATE);
     KCHECK(hung.finished && hung.abandoned && hung.end_tsc > hung.start_tsc);
     KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 1);
+}
+
+/* K448: a stage's workers are waited for until their deadlines from the
+ * STAGE's start, not from when the waits begin - so the waits end by the
+ * stage's deadline. A start whose deadline is already past waits not at
+ * all; one still inside it waits for the work as usual. */
+KTEST(boot_stage_workers_deadlines_count_from_the_stages_start)
+{
+    static struct boot_stage_contained run;
+    static int done;
+    memset(&run, 0, sizeof run);
+    done = 0;
+    run.work = slow_work;                   /* 300 ms */
+    run.argument = &done;
+    run.deadline_ms = 400;
+    strlcpy(run.record.name, "ktest: past", sizeof run.record.name);
+    run.record.stage = BOOT_STAGES;
+    uint64_t now = timer_uptime_ms();
+    KCHECK(now > 500);                      /* the tests run after the boot */
+    if (now <= 500)
+        return;
+    uint64_t start = timer_uptime_ms();
+    /* The "stage" began 500 ms ago: its 400 ms are gone. Counted from now,
+     * the 300 ms work would be waited for and be in time. */
+    KCHECK_EQ(boot_stage_contain_from(&run, 1, now - 500), 0u);
+    uint64_t took = timer_uptime_ms() - start;
+    KCHECK_SAYS(took < 250, "waited %lu ms past a deadline already over", took);
+    KCHECK_EQ(semaphore_down_timeout(&run.done, 5000), 0);     /* let it finish */
+
+    memset(&run, 0, sizeof run);
+    done = 0;
+    run.work = quick_work;
+    run.argument = &done;
+    run.deadline_ms = 2000;
+    strlcpy(run.record.name, "ktest: inside", sizeof run.record.name);
+    run.record.stage = BOOT_STAGES;
+    KCHECK_EQ(boot_stage_contain_from(&run, 1, timer_uptime_ms() - 100), 1u);
+    KCHECK_EQ(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1);
+}
+
+/* K448: a contained stage whose waits were cut at its deadline stopped
+ * there; the few ms the cut itself takes are not an overrun. Only its own
+ * work before the waits can make it late - and any other stage's time. */
+KTEST(boot_stage_cut_at_its_deadline_is_not_over_it)
+{
+    uint32_t d = boot_stage_info(BOOT_STAGE_NETWORK)->deadline_ms;
+    /* The case K448 saw: the waits ended at the deadline, logged ~10 ms on. */
+    KCHECK(!boot_stage_ended_late(BOOT_STAGE_NETWORK, d + 10, true, 5));
+    KCHECK(!boot_stage_ended_late(BOOT_STAGE_NETWORK, d + 10, true, d));
+    KCHECK(boot_stage_ended_late(BOOT_STAGE_NETWORK, d + 10, true, d + 1));  /* own work */
+    /* Not cut: the whole time counts, as for every stage. */
+    KCHECK(!boot_stage_ended_late(BOOT_STAGE_NETWORK, d, false, 0));
+    KCHECK(boot_stage_ended_late(BOOT_STAGE_NETWORK, d + 1, false, 0));
+    uint32_t dd = boot_stage_info(BOOT_STAGE_DEVICES)->deadline_ms;
+    KCHECK(boot_stage_ended_late(BOOT_STAGE_DEVICES, dd + 1, false, dd + 1));
+    KCHECK(!boot_stage_ended_late(BOOT_STAGES, ~0ull, false, ~0ull));
+}
+
+/* How many times `needle` occurs in `text`. */
+static unsigned occurrences(const char *text, const char *needle)
+{
+    unsigned n = 0;
+    for (const char *at = strstr(text, needle); at != NULL; at = strstr(at + 1, needle))
+        n++;
+    return n;
+}
+
+/* K448: the warning for workers left behind says that the boot goes on
+ * once, in one sentence - not "...; the boot goes on without it. The boot
+ * goes on (an optional stage)". */
+KTEST(boot_stage_left_behind_warning_says_it_once)
+{
+    char problem[96], line[256];
+    boot_stage_left_behind_problem(10000, "net0 00:03.0", problem, sizeof problem);
+    KCHECK(strcmp(problem, "did not finish within its deadline of 10000 ms (net0 00:03.0)") == 0);
+    size_t n = boot_stage_problem_line(BOOT_STAGE_NETWORK, problem, line, sizeof line);
+    KCHECK(n > 0 && n < sizeof line);
+    KCHECK_SAYS(strcmp(line, "Boot stage: network had a problem - did not finish within its "
+                             "deadline of 10000 ms (net0 00:03.0). The boot goes on (an "
+                             "optional stage)") == 0, "said: %s", line);
+    KCHECK_SAYS(occurrences(line, "goes on") == 1, "said: %s", line);
+    KCHECK_EQ(occurrences(line, ". "), 1u);                 /* one full stop: ". The boot" */
+
+    /* Each class says its own answer once, whatever the problem. */
+    boot_stage_problem_line(BOOT_STAGE_FILE_SYSTEMS, "no root", line, sizeof line);
+    KCHECK(strcmp(line, "Boot stage: file systems FAILED - no root. No services start: the "
+                        "rescue console opens instead") == 0);
+    boot_stage_problem_line(BOOT_STAGE_MEMORY, "no map", line, sizeof line);
+    KCHECK(strcmp(line, "boot stage 'memory' failed: no map") == 0);
+    /* No stage, no room, a small buffer: never past it. */
+    line[0] = 'x';
+    KCHECK_EQ(boot_stage_problem_line(BOOT_STAGES, "x", line, sizeof line), 0u);
+    KCHECK_EQ(line[0], '\0');
+    char tiny[8];
+    boot_stage_problem_line(BOOT_STAGE_NETWORK, problem, tiny, sizeof tiny);
+    KCHECK(memchr(tiny, '\0', sizeof tiny) != NULL);
+    boot_stage_left_behind_problem(1, "a", tiny, 0);        /* no room: nothing */
 }
 
 /* A stage's outcome from its record: the strongest fact wins. */
