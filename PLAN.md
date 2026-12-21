@@ -2606,6 +2606,46 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   smaller kernel and no typed input in kernel mode. Small follow-ups
   for `netk` (firewall file parsing, Wi-Fi scan and join) are listed
   separately when G8d is planned.
+
+  **The plan (owner's decisions, 21 December 2026).** Inventory: 92
+  commands (plus 6 aliases); about 30 already only start a program in
+  /bin, about 66 can move on today's system calls, about 24 need a new
+  narrow call (often for one subcommand or the root case).
+  - The shell program is **`kosh`** (`/bin/kosh`). Its syntax stays
+    **small**: pipes, `<` `>` `>>`, `;` `&&` `||`, quotes, `$NAME`
+    variables and `&`; no loops or functions (Lua is there for
+    scripts). The parser is fuzzed (closes K71) and the pipe and
+    redirection syntax closes K97.
+  - The commands become **small programs** in /bin, one per command,
+    each with `--selftest`, and `--json` for a versioned record an
+    agent can read (docs/AI.md 3.1).
+  - The **rescue console stays in the kernel** (owner's choice over the
+    static rescue program described above): small, root-only, on the
+    serial line and the screen, needing no service and no AI
+    (docs/AI.md section 8). It keeps only what repairs a machine: log
+    and crashes, disks, mount and unmount, fsck, passwd and users,
+    service, bootcheck, memtest, reboot and shutdown. Its commands keep
+    the full shell's names. Its parser is fuzzed.
+  - Stages: (1) `kosh` itself (line editor from `lib/line_edit.c`, the
+    same prompt and OSC codes the Terminal reads, completion, history,
+    jobs, Ctrl+C); (2) the Terminal and console login start `kosh`, a
+    foreground call for a terminal's owner, `desktop` as an exit code;
+    (3) the ~66 ready commands as programs; (4) the new calls, area by
+    area: accounts (run as another account after its password, for su
+    and sudo, rate-limited; root sets a password; create and delete
+    accounts, so Settings drops its hidden shell), encrypted homes,
+    disks (exFAT/ext4 check and format, mount at a path, raw sector
+    read for `image`, the mount list for `df`), diagnostics (profile,
+    memory map, allocator check, AML tree, boot-file recheck); (5) the
+    kernel shell cut down to the rescue console; (6) the shell's
+    KTESTs become host tests and self-tests, then `src/shell` loses
+    everything else. Kernel size and boot time measured before and after.
+  - AI: `kosh` gets no trust of its own; every rule is in the system
+    calls, so an agent's command is checked like the person's, plus
+    docs/AGENTS.md (no disks, accounts, power, the person's terminal,
+    no su or sudo). Refusals name the rule. Acting commands (format,
+    mount, kill, install, users) take `--preview` and leave an action
+    record.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
