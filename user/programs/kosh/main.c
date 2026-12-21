@@ -277,6 +277,10 @@ static int selftest(void)
     CHECK(run_line("kosh-no-such-program || KOSH_E=ran") == 0 &&
           vars_get("KOSH_E", 6) != NULL);
     CHECK(run_line("kosh-no-such-program && KOSH_F=ran") == 127 && vars_get("KOSH_F", 6) == NULL);
+    /* A renamed command reaches its program's word: `uninstall` with no
+     * name is Kondensar's usage refusal, not "no program". */
+    CHECK(run_line("uninstall > /tmp/kosh-selftest.out") == 2);
+    CHECK(run_line("/bin/uninstall") == 127);
     /* cd: there and back, a file, nowhere. */
     char start[FILE_PATH_MAX];
     strlcpy(start, kosh.cwd, sizeof start);

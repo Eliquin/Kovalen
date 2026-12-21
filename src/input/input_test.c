@@ -16,6 +16,8 @@
 #include "lib/errno.h"
 #include "proc/syscall_input.h"
 #include "session/session.h"
+/* The user-space copy of the layout list (no system call lists them). */
+#include "../../user/include/keyboard_layouts.h"
 
 /* -------------------------------------------------------- scancodes -- */
 
@@ -836,4 +838,17 @@ out:
     tty_discard_input();
     kfree(client);
     kfree(ev);
+}
+
+/* Settings > Keyboard and the `keymap` program list the layouts from
+ * user/include/keyboard_layouts.h: the same names and descriptions as
+ * the kernel's table, in the same order, and none missing. */
+KTEST(every_keyboard_layout_name_is_one_the_kernel_knows)
+{
+    KCHECK_EQ((size_t)KEYBOARD_LAYOUT_COUNT, keymap_count());
+    for (int i = 0; i < KEYBOARD_LAYOUT_COUNT && (size_t)i < keymap_count(); i++) {
+        const struct keymap *map = keymap_at((size_t)i);
+        KCHECK(map != NULL && keymap_find(keyboard_layouts[i].name) == map);
+        KCHECK(strcmp(keymap_description(map), keyboard_layouts[i].description) == 0);
+    }
 }

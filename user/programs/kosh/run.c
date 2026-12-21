@@ -101,10 +101,56 @@ static int open_redirection(const char *path, bool input, bool append)
     return h;
 }
 
+/*
+ * Command names that are words of another program, as the kernel's shell
+ * had them (shell/jobs.c, shell/hw_cmds.c): `install X` runs `kondensar
+ * install X`; `search WORDS` prints the Search app's answers instead of
+ * opening its window; `hw [PARTS]` and `boot` print parts of the System
+ * Monitor's report (`hw` alone: the board). A name typed with a '/' is
+ * never renamed.
+ */
+static const struct {
+    const char *name, *program;
+    const char *words[2];               /* put after the program's name   */
+    const char *alone;                  /* added when nothing else is typed */
+} renamed[] = {
+    { "install",   "kondensar", { "install",   NULL   }, NULL    },
+    { "uninstall", "kondensar", { "uninstall", NULL   }, NULL    },
+    { "apps",      "kondensar", { "apps",      NULL   }, NULL    },
+    { "search",    "search",    { "--print",   NULL   }, NULL    },
+    { "hw",        "sysmon",    { "--print",   NULL   }, "board" },
+    { "boot",      "sysmon",    { "--print",   "boot" }, NULL    },
+};
+
 /* Start one program. Its pid, or a negative error (already reported). */
 static int64_t start_program(const char *const *argv, size_t argc, int input, int output,
                              struct process_spawned *out)
 {
+    /* Up to three more words than the parser can make (KOSH_WORDS_MAX),
+     * plus the NULL a reader of argv may expect. */
+    const char *with_words[KOSH_WORDS_MAX + 4];
+    if (strchr(argv[0], '/') == NULL) {
+        for (size_t i = 0; i < sizeof renamed / sizeof renamed[0]; i++) {
+            if (strcmp(argv[0], renamed[i].name) != 0)
+                continue;
+            if (argc > KOSH_WORDS_MAX) {
+                kosh_error("kosh: '%s' has too many words", argv[0]);
+                return -E2BIG;
+            }
+            size_t n = 0;
+            with_words[n++] = renamed[i].program;
+            for (size_t w = 0; w < 2 && renamed[i].words[w] != NULL; w++)
+                with_words[n++] = renamed[i].words[w];
+            if (argc == 1 && renamed[i].alone != NULL)
+                with_words[n++] = renamed[i].alone;
+            for (size_t w = 1; w < argc; w++)
+                with_words[n++] = argv[w];
+            with_words[n] = NULL;
+            argv = with_words;
+            argc = n;
+            break;
+        }
+    }
     size_t env_count;
     const char *const *env = vars_environment(&env_count);
     struct process_spawn_env request = {

@@ -2655,15 +2655,34 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     failed, 2 usage; refusals say why, ported from the kernel shell's
     reasons). Owner's choice (21 December 2026): one ELF per command,
     so `BOOT_MAX_MODULES` went from 256 to 512 (and the memory-region
-    table from 512 to 1024 to stay twice as large). Moved so far (33):
-    pwd, echo, ls, cat, touch, mkdir, rmdir, rm, cp, mv, ln, readlink,
-    chmod, chown, du, clear, sleep; ps, kill, nice, suspend, resume,
-    programs; whoami, id, uptime, date, timezone, info, cpus, mem,
-    random. KTESTs (`src/proc/commands_test.c`) run every self-test and
-    the shared option rules; 54/54 of the `command` tests pass in QEMU.
-    `mem map`/`mem check` and `cpus tlb`/`cpus locks` need stage 4's
-    diagnostics calls: until then the program refuses cleanly (exit 1,
-    "type it in the kernel's console"), and the kernel shell keeps them.
+    table from 512 to 1024 to stay twice as large); each command is
+    about 70 KB of code on the stick (debug info is stripped). Moved so
+    far (42): pwd, echo, ls, cat, touch, mkdir, rmdir, rm, cp, mv, ln,
+    readlink, chmod, chown, du, clear, sleep, sync, clip; ps, kill,
+    nice, suspend, resume, programs; whoami, id, uptime, date, timezone,
+    info, cpus, mem, random; battery, sensors, power, lspci, keymap,
+    input; reboot, shutdown (initk decides). The commands that only
+    started a program are names in `kosh`: the network ones, firewall,
+    security, agents, volume, startup, kondensar, config and service
+    are programs already; `install`, `uninstall` and `apps` run
+    Kondensar's, `search` prints the Search app's answers, and `hw` and
+    `boot` print the System Monitor's report (kosh/run.c). KTESTs
+    (`src/proc/commands_test.c`) run every self-test and the shared
+    option rules: 67/67 pass in QEMU (with kosh and the layout test).
+    The keyboard layouts are listed once for Settings and `keymap`
+    (user/include/keyboard_layouts.h; a KTEST keeps it equal to the
+    kernel's table).
+    Left in the kernel shell for now, each refused cleanly by its
+    program ("type it in the kernel's console"): `mem map`/`mem check`,
+    `cpus tlb`/`cpus locks` (stage 4's diagnostics calls), `battery
+    simulate` (a test fixture of the kernel, kept there on purpose) and
+    `power report` (the power kit's recorder, 635 lines; it moves next).
+    Still to move on today's calls: `power report`, `disks` (the list).
+    Waiting for stage 4: `df` (the mount list), `lock` (LOGIN_LOCK
+    accepts only the desktop and the secure screen), `logout` (the
+    call lacks the kernel shell's "a window in the foreground" rule),
+    su, sudo, passwd, users, homes, the disk tools, log, crashes,
+    profile, selftest, memtest, acpi.
     Not yet wired: the Terminal and console still start the kernel shell
     (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`

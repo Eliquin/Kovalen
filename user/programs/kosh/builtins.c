@@ -139,7 +139,9 @@ static int builtin_help(const char *const *argv, size_t argc)
     }
     printf("kosh, Kovalen's shell. Built in: cd, exit, jobs, unset, help, NAME=value.\n"
            "Lines: a | b (pipe)   a < in   a > out   a >> log   a ; b   a && b   a || b   a &\n"
-           "       'text' \"$NAME\" ~  # comment\n\n"
+           "       'text' \"$NAME\" ~  # comment\n"
+           "Also: install, uninstall, apps (Kondensar's), search WORDS (printed),\n"
+           "      hw [PARTS] and boot (the System Monitor's report, printed).\n\n"
            "Programs (/bin; 'NAME --help' says more):\n");
     int dir = file_open("/bin", FILE_READ | FILE_DIRECTORY);
     if (dir < 0) {
