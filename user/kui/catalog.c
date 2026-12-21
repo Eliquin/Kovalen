@@ -176,6 +176,8 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
     [KUI__P_TRACK] = PROP("track", KUI_CAT_BOOL, 0, NULL, "false",
         "a custom element with a msg gets its pointer: hover, press (double-clicks), drag, "
         "release, wheel"),
+    [KUI__P_SHARE] = INT_P("share", KUI_CAT_BINDABLE, 0, INT64_MAX, "0",
+        "a share's size in its share bar, any unit (0 counts as 1)"),
     [KUI__P_SOURCE] = PROP("source", KUI_CAT_CHOICE, KUI_CAT_PART, "none label detail", "none",
         "a text part shows the control's label or detail (or its own text=)"),
     [KUI__P_PART] = PROP("part", KUI_CAT_WORDS, KUI_CAT_PART, "ring up down reveal no-ring", "",
@@ -240,7 +242,7 @@ static const struct kui_cat_element elements[] = {
       ID | SIZE | STYLED | TXTL | B(TEXT) | B(BACKGROUND) | B(PAD), KUI_ST_DISABLED,
       "a line of text, or with wrap a paragraph"),
     E("button", KUI_BUTTON, KUI_CAT_LABEL, CTL | INP | FILE_, "button",
-      "normal primary danger flat icon", "pressed: its value",
+      "normal primary danger flat icon tool", "pressed: its value",
       CTRL | B(TEXT) | B(VARIANT) | B(MARK) | B(VALUE), ST_PRESS,
       "a push button; an icon button shows its mark"),
     E("custom", KUI_CUSTOM, KUI_CAT_EMPTY, 0, "custom", NULL, "pressed (when focusable)",
@@ -346,6 +348,17 @@ static const struct kui_cat_element elements[] = {
       "its shortcut, or an agent: its value", B(KEY) | B(NAME) | B(DISABLED) | B(SHORTCUT) |
       B(MSG) | B(VALUE), 0,
       "a command of the window: no look; its shortcut works whatever is open"),
+    E("sharebar", KUI_SHAREBAR, KUI_CAT_CHILDREN, FILE_, "sharebar", NULL,
+      "keys and clicks: the chosen share's place",
+      ID | SIZE | STYLED | B(GAP) | B(MSG) | B(VALUE) | B(ITEM_WIDTH) | B(PLACEHOLDER) |
+      B(FONT), KUI_ST_FOCUSED,
+      "shares side by side, each as wide as its share (at least item-width points, 0: 46): "
+      "Disks' partition map"),
+    E("share", KUI_SHARE, KUI_CAT_CHILDREN, INP | CHK | FILE_, "share", "used free", NULL,
+      ID | SIZE | STYLED | B(PAD) | B(ALIGN_X) | B(ALIGN_Y) | B(SHARE) | B(CHECKED) |
+      B(VARIANT) | B(COLOR) | B(VALUE) | B(MAX),
+      KUI_ST_HOT | KUI_ST_CHECKED,
+      "one share of a share bar: its colour, how full (value of max), chosen; free: hatched"),
     /* built from the kinds (kui.h's conveniences) */
     E("slot", 0, KUI_CAT_EMPTY, FILE_, "group", NULL, NULL,
       B(KEY) | SIZE | BOXL, 0,

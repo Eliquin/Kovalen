@@ -101,7 +101,11 @@
     X(DIALOG_SHADOW,       "dialog-shadow",       0x90000000u)      \
     X(TAB_CHOSEN,          "tab-chosen",          0x1CFFFFFFu)      \
     X(EMPTY_GLYPH,         "empty-glyph",         0xFF555558u)      \
-    X(DIALOG_BORDER,       "dialog-border",       0xA0606060u)
+    X(DIALOG_BORDER,       "dialog-border",       0xA0606060u)      \
+    X(SHARE_GROUND,        "share-ground",        0xFF202020u)      \
+    X(SHARE_FREE,          "share-free",          0xFF222222u)      \
+    X(SHARE_LINE,          "share-line",          0xFF3A3A3Au)      \
+    X(SHARE_LINE_HOT,      "share-line-hot",      0xFF555555u)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

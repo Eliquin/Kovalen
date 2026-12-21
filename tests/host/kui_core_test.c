@@ -3179,6 +3179,419 @@ static void test_track(void)
     kui_destroy(ui);
 }
 
+/* ------------------------------------------------------------- TK4c -- */
+
+/* A share bar of `n` shares in a bar `width` points wide; the shares'
+ * rectangles into r. */
+static void bar_widths(kui_ui *ui, int32_t width, uint16_t gap, uint16_t min,
+                       const uint64_t *sizes, size_t n, struct gfx_rect *r)
+{
+    kui_begin(ui, 1000, 200);
+    kui_sharebar(ui, KUI_KEY("bar"), .width = KUI_FIXED(width), .height = KUI_FIXED(64),
+                 .gap = gap, .item_width = min)
+        for (size_t i = 0; i < n; i++)
+            kui_share(ui, KUI_KEY_N("s", i), .share = sizes[i]);
+    CHECK(kui_end(ui) == 0, "the bar's frame");
+    kui_id bar = kui_child_id(root_id(), kui_key("bar"));
+    for (size_t i = 0; i < n; i++)
+        r[i] = rect_of(ui, kui_child_id(bar, kui_key_n("s", i)));
+}
+
+/* The share bar's widths: Disks' map, moved into the toolkit with its
+ * tests (they were Disks' self-test's). */
+static void test_share_layout(void)
+{
+    kui_ui *ui = new_ui();
+    struct gfx_rect r[5];
+    static const uint64_t even[3] = { 100, 100, 200 };
+    bar_widths(ui, 400, 0, 10, even, 3, r);
+    CHECK(r[0].w == 100 && r[1].w == 100 && r[2].w == 200 && r[2].x == 200,
+          "proportional: %d %d %d at %d", r[0].w, r[1].w, r[2].w, r[2].x);
+    CHECK(r[0].h == 64 && r[2].h == 64, "as tall as the bar");
+    static const uint64_t tiny[3] = { 1, 1000000, 1000000 };
+    bar_widths(ui, 503, 3, 40, tiny, 3, r);
+    CHECK(r[0].w == 40 && r[0].w + r[1].w + r[2].w + 2 * 3 == 503 && r[1].x == 43,
+          "a tiny one gets the minimum: %d %d %d", r[0].w, r[1].w, r[2].w);
+    CHECK(r[1].w >= 40 && r[2].w >= 40 && r[1].w - r[2].w <= 1 && r[2].w - r[1].w <= 1,
+          "the rest share what is left");
+    static const uint64_t many[5] = { 1, 2, 3, 4, 5 };
+    bar_widths(ui, 100, 0, 40, many, 5, r);
+    CHECK(r[0].w + r[1].w + r[2].w + r[3].w + r[4].w == 100 && r[1].w == 20,
+          "too many for the minimum: equal");
+    static const uint64_t huge[2] = { 1ull << 40, 3ull << 40 };
+    bar_widths(ui, 800, 0, 10, huge, 2, r);
+    CHECK(r[0].w == 200 && r[1].w == 600, "a 2 TiB disk's sectors don't overflow");
+    static const uint64_t most[2] = { UINT64_MAX, UINT64_MAX };
+    bar_widths(ui, 800, 0, 10, most, 2, r);
+    CHECK(r[0].w == 400 && r[1].w == 400, "the largest sizes: halves (%d %d)", r[0].w, r[1].w);
+    static const uint64_t none[2] = { 0, 0 };
+    bar_widths(ui, 101, 0, 10, none, 2, r);
+    CHECK(r[0].w + r[1].w == 101 && (r[0].w == 51 || r[1].w == 51), "size 0 counts as 1; "
+          "the pixel left goes to the widest");
+    static const uint64_t rest[3] = { 10, 10, 10 };
+    bar_widths(ui, 100, 0, 0, rest, 3, r);
+    CHECK(r[0].w == 34 && r[1].w == 33 && r[2].w == 33, "the remainder to the (first) widest: "
+          "%d %d %d", r[0].w, r[1].w, r[2].w);
+    kui_set_scale(ui, 150);
+    bar_widths(ui, 503, 3, 40, tiny, 3, r);
+    CHECK(r[0].w == 60, "the minimum is points: 60 pixels at 150%% (%d)", r[0].w);
+    kui_destroy(ui);
+}
+
+static void share_view(kui_ui *ui, int32_t chosen, uint32_t flags, uint32_t msg)
+{
+    struct kui_range in;
+    kui_begin(ui, 400, 200);
+    kui_column(ui, KUI_KEY("col"), .pad = KUI_EDGES(10)) {
+        kui_sharebar(ui, KUI_KEY("bar"), .width = KUI_FIXED(300), .height = KUI_FIXED(64),
+                     .gap = 3, .value = chosen, .msg = msg, .flags = flags,
+                     .placeholder = "No partitions.") {
+            kui_share(ui, KUI_KEY("a"), .share = 300, .checked = chosen == 0,
+                      .color = KUI_ARGB(0xFF2D7DD2u), .value = 40, .max = 100)
+                kui_text(ui, "PHOTOS", KUI_KEY("t"));
+            kui_share(ui, KUI_KEY("f"), .share = 100, .variant = KUI_SHARE_FREE,
+                      .checked = chosen == 1);
+            kui_share(ui, KUI_KEY("b"), .share = 200, .checked = chosen == 2);
+        }
+        kui_list(ui, in, KUI_KEY("list"), .width = KUI_FIXED(200), .height = KUI_FIXED(60),
+                 .count = 3, .value = 0, .msg = 5)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i), .checked = i == 0)
+                    kui_text(ui, "row");
+        kui_row(ui, KUI_KEY("row")) {
+            kui_button(ui, "B", KUI_KEY("btn"), .msg = 9);
+            kui_custom(ui, KUI_KEY("trk"), .width = KUI_FIXED(40), .height = KUI_FIXED(20),
+                       .msg = 11, .flags = KUI_TRACK);
+        }
+    }
+    CHECK(kui_end(ui) == 0, "the share view");
+}
+
+static void click_at(kui_ui *ui, int32_t x, int32_t y, uint32_t button)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = x, .y = y };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.button = button;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+}
+
+static void test_share_input(const struct kui_theme *dark)
+{
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    share_view(ui, 0, 0, 3);
+    kui_id col = kui_child_id(root_id(), kui_key("col"));
+    kui_id bar = kui_child_id(col, kui_key("bar"));
+    struct gfx_rect a = rect_of(ui, kui_child_id(bar, kui_key("a")));
+    struct gfx_rect f = rect_of(ui, kui_child_id(bar, kui_key("f")));
+    struct gfx_rect b = rect_of(ui, kui_child_id(bar, kui_key("b")));
+    struct kui_msg m;
+    CHECK(a.x == 10 && a.w + f.w + b.w + 6 == 300 && f.x == a.x + a.w + 3, "three shares");
+
+    /* a click chooses by place; the bar takes the keys */
+    click_at(ui, b.x + 5, b.y + 5, 1);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.value == 2 && m.element == bar &&
+          m.what == KUI_WHAT_PRESS, "a click on the third: place 2");
+    CHECK(kui_focused(ui) == bar, "the bar has the keys");
+    CHECK(!kui_message(ui, &m), "one message");
+
+    /* the keys, from the chosen one (the program moves .value) */
+    share_view(ui, 1, 0, 3);
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 2,
+          "Right: the next");
+    CHECK((key(ui, KUI_KEY_LEFT, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 0,
+          "Left: the one before");
+    CHECK((key(ui, KUI_KEY_END, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 2, "End");
+    CHECK((key(ui, KUI_KEY_HOME, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 0, "Home");
+    share_view(ui, 2, 0, 3);
+    CHECK((key(ui, KUI_KEY_RIGHT, 0) & KUI_HANDLED) && !kui_message(ui, &m),
+          "Right on the last: nothing to say");
+    share_view(ui, -1, 0, 3);
+    CHECK((key(ui, KUI_KEY_LEFT, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 0,
+          "none chosen: the first");
+    CHECK(!(key(ui, KUI_KEY_UP, 0) & KUI_HANDLED) || !kui_message(ui, &m),
+          "Up isn't the bar's");
+
+    /* agents choose by place, within the shares */
+    CHECK(kui_act_value(ui, bar, 1, KUI_SOURCE_AGENT, 4) == 0 && kui_message(ui, &m) &&
+          m.value == 1 && m.source == KUI_SOURCE_AGENT && m.agent == 4, "an agent chooses");
+    CHECK(kui_act_value(ui, bar, 3, KUI_SOURCE_AGENT, 4) == -ERANGE, "past the shares");
+    CHECK(kui_act_value(ui, bar, -1, KUI_SOURCE_AGENT, 4) == -ERANGE, "before them");
+
+    /* the meaning tree */
+    static char text[8192];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "sharebar id=") != NULL && strstr(text, "actions=choose,focus") != NULL &&
+          strstr(text, "chosen=-1") != NULL, "the bar in the meaning tree");
+    CHECK(strstr(text, "share id=") != NULL && strstr(text, "share=300 used=40/100") != NULL &&
+          strstr(text, "share=100 free") != NULL, "its shares: %s", text);
+
+    /* disabled: no clicks, no keys, no agents; no message: no Tab stop */
+    share_view(ui, 0, KUI_DISABLED, 3);
+    click_at(ui, b.x + 5, b.y + 5, 1);
+    CHECK(!kui_message(ui, &m), "a disabled bar's shares don't click");
+    CHECK(kui_act_value(ui, bar, 1, KUI_SOURCE_AGENT, 4) == -EPERM, "nor take agents");
+    CHECK(kui_act(ui, bar, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == -EPERM, "nor the keys");
+    share_view(ui, 0, 0, 0);
+    CHECK(kui_act(ui, bar, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == -ENOSYS,
+          "no message: no Tab stop");
+    CHECK(kui_act_value(ui, bar, 1, KUI_SOURCE_AGENT, 4) == -ENOSYS, "nor a choice");
+    click_at(ui, b.x + 5, b.y + 5, 1);
+    CHECK(!kui_message(ui, &m), "nor a click");
+
+    /* menus: a right-click on a share, an item, a tracking custom; not a button */
+    share_view(ui, 0, 0, 3);
+    click_at(ui, f.x + 4, f.y + 6, 3);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.what == KUI_WHAT_MENU && m.value == 1 &&
+          m.x == f.x + 4 && m.y == f.y + 6 && m.element == bar, "right-click on a share");
+    CHECK(!kui_message(ui, &m), "a right-click doesn't choose too");
+    kui_id list = kui_child_id(col, kui_key("list"));
+    struct gfx_rect i1 = rect_of(ui, kui_child_id(list, kui_key_n("i", 1)));
+    click_at(ui, i1.x + 3, i1.y + 3, 3);
+    CHECK(kui_message(ui, &m) && m.msg == 5 && m.what == KUI_WHAT_MENU && m.value == 1 &&
+          m.element == list && m.y == i1.y + 3, "right-click on a list's item");
+    CHECK(kui_focused(ui) == list, "its list takes the keys");
+    kui_id row = kui_child_id(col, kui_key("row"));
+    struct gfx_rect btn = rect_of(ui, kui_child_id(row, kui_key("btn")));
+    click_at(ui, btn.x + 3, btn.y + 3, 3);
+    CHECK(!kui_message(ui, &m), "a button has no menu (and isn't pressed)");
+    struct gfx_rect trk = rect_of(ui, kui_child_id(row, kui_key("trk")));
+    click_at(ui, trk.x + 3, trk.y + 3, 3);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_HOVER, "the move there: its hover");
+    CHECK(kui_message(ui, &m) && m.msg == 11 && m.what == KUI_WHAT_MENU &&
+          m.x == trk.x + 3, "right-click on a tracking custom: window pixels");
+    CHECK(!kui_message(ui, &m), "and no press");
+
+    /* the Menu key and Shift+F10: about the chosen one, at its bottom left */
+    kui_act(ui, bar, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_MENU, 0) & KUI_HANDLED) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_MENU && m.value == 0 && m.x == a.x && m.y == a.y + a.h,
+          "the Menu key on the bar");
+    kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    struct gfx_rect i0 = rect_of(ui, kui_child_id(list, kui_key_n("i", 0)));
+    CHECK((key(ui, KUI_KEY_F10, KUI_MOD_SHIFT) & KUI_HANDLED) && kui_message(ui, &m) &&
+          m.what == KUI_WHAT_MENU && m.msg == 5 && m.value == 0 && m.y == i0.y + i0.h,
+          "Shift+F10 on the list");
+    kui_act(ui, kui_child_id(row, kui_key("btn")), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK(!(key(ui, KUI_KEY_MENU, 0) & KUI_MESSAGE) && !kui_message(ui, &m),
+          "the Menu key on a button: not the toolkit's");
+
+    /* agents ask too */
+    CHECK(kui_act(ui, kui_child_id(bar, kui_key("b")), KUI_ACT_MENU, KUI_SOURCE_AGENT, 6) == 0 &&
+          kui_message(ui, &m) && m.what == KUI_WHAT_MENU && m.value == 2 &&
+          m.source == KUI_SOURCE_AGENT && m.agent == 6, "an agent asks about a share");
+    CHECK(kui_act(ui, bar, KUI_ACT_MENU, KUI_SOURCE_AGENT, 6) == 0 && kui_message(ui, &m) &&
+          m.value == 0, "... or the bar's chosen one");
+    CHECK(kui_act(ui, kui_child_id(row, kui_key("btn")), KUI_ACT_MENU, KUI_SOURCE_AGENT, 6) ==
+          -ENOSYS, "a button has no menu");
+    kui_destroy(ui);
+}
+
+static void test_share_paint(const struct kui_theme *dark)
+{
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    share_view(ui, 0, 0, 3);
+    kui_id bar = kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("bar"));
+    struct gfx_rect a = rect_of(ui, kui_child_id(bar, kui_key("a")));
+    struct gfx_rect b = rect_of(ui, kui_child_id(bar, kui_key("b")));
+    struct gfx_rect f = rect_of(ui, kui_child_id(bar, kui_key("f")));
+    struct canvas c;
+    canvas_init(&c, 400, 200);
+    kui_paint(ui, &c.s, true);
+    const uint32_t *t = dark->color;
+    uint32_t blue = 0xFF2D7DD2u;
+    CHECK(pixel_at(&c, a, a.w / 2, 1) == gfx_premultiply(blue), "the colour's band on top");
+    CHECK(pixel_at(&c, a, a.w - 20, 30) ==
+          gfx_premultiply(gfx_mix(t[KUI_C_SHARE_GROUND], blue, 0x58)), "its tint");
+    CHECK(pixel_at(&c, a, 8, a.h - 6) == gfx_premultiply(blue) &&
+          pixel_at(&c, a, a.w * 40 / 100 + 1, a.h - 6) != gfx_premultiply(blue),
+          "how full: 40%% along the bottom");
+    CHECK(pixel_at(&c, a, 2, a.h / 2) == gfx_premultiply(t[KUI_C_TEXT]) &&
+          pixel_at(&c, a, 0, a.h / 2) != gfx_premultiply(t[KUI_C_TEXT]),
+          "chosen: outlined 2 inside its edge");
+    CHECK(pixel_at(&c, b, b.w / 2, 1) == gfx_premultiply(t[KUI_C_ACCENT]),
+          "no colour: the accent");
+    bool hatch = false, ground = false;
+    for (int32_t x = 0; x < f.w; x++) {
+        uint32_t px = pixel_at(&c, f, x, f.h / 2);
+        hatch |= px != gfx_premultiply(t[KUI_C_SHARE_FREE]);
+        ground |= px == gfx_premultiply(t[KUI_C_SHARE_FREE]);
+    }
+    CHECK(hatch && ground, "free space: hatched");
+    /* the bar's keys: an accent line 4 inside the chosen one, shown with
+     * the keyboard (the toolkit's focus rule) */
+    kui_act(ui, bar, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    share_view(ui, 0, 0, 3);
+    kui_paint(ui, &c.s, false);
+    CHECK(pixel_at(&c, a, 4, a.h / 2) == gfx_premultiply(t[KUI_C_ACCENT]), "the bar's keys");
+    /* the pointer on a share: lighter */
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = b.x + 30,
+                           .y = b.y + 30 };
+    kui_event(ui, &e);
+    share_view(ui, 0, 0, 3);
+    kui_paint(ui, &c.s, false);
+    CHECK(pixel_at(&c, b, b.w / 2, 30) ==
+          gfx_premultiply(gfx_mix(t[KUI_C_SHARE_GROUND], t[KUI_C_ACCENT], 0x70)), "hot: lighter");
+    free(c.pixels);
+
+    /* no shares: free space and the placeholder */
+    kui_begin(ui, 400, 200);
+    kui_sharebar(ui, KUI_KEY("bar"), .width = KUI_FIXED(300), .height = KUI_FIXED(64),
+                 .placeholder = "No partitions.");
+    CHECK(kui_end(ui) == 0, "an empty bar");
+    canvas_init(&c, 400, 200);
+    kui_paint(ui, &c.s, true);
+    struct gfx_rect e0 = rect_of(ui, kui_child_id(root_id(), kui_key("bar")));
+    uint32_t text2 = 0;
+    for (int32_t x = 100; x < 200 && text2 == 0; x++)
+        for (int32_t y = 25; y < 40; y++) {
+            uint32_t px = pixel_at(&c, e0, x, y);
+            if (px == gfx_premultiply(t[KUI_C_TEXT_2]))
+                text2 = px;
+        }
+    CHECK(e0.w == 300 && text2 != 0, "the placeholder, in the second grey");
+    static char text[4096];
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "sharebar") != NULL, "an empty bar is in the meaning tree");
+
+    /* squeezed (the fuzzer's find): a bar of no size, too narrow for its
+     * gaps paints nothing outside itself - no band, no outline */
+    kui_begin(ui, 400, 200);
+    kui_column(ui, KUI_KEY("col"), .pad = KUI_EDGES(20)) {
+        kui_sharebar(ui, KUI_KEY("bar"), .width = KUI_FIXED(0), .height = KUI_FIXED(0),
+                     .gap = 3) {
+            kui_share(ui, KUI_KEY("a"), .share = 1, .checked = true, .value = 1, .max = 1);
+            kui_share(ui, KUI_KEY("b"), .share = 1);
+            kui_share(ui, KUI_KEY("c"), .share = 1);
+        }
+    }
+    CHECK(kui_end(ui) == 0, "a squeezed bar");
+    gfx_clear(&c.s, 0);
+    kui_paint(ui, &c.s, true);
+    struct gfx_rect sq = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")),
+                                                  kui_key("bar")));
+    bool outside = false;
+    uint32_t window_px = c.pixels[199 * 400 + 399];   /* the window's own colour */
+    for (int32_t y = 0; y < 200; y++)
+        for (int32_t x = 0; x < 400; x++)
+            if (!gfx_rect_contains(sq, x, y) && c.pixels[y * 400 + x] != window_px)
+                outside = true;
+    CHECK(sq.h == 0 && !outside, "nothing painted outside a squeezed bar");
+    free(c.pixels);
+    kui_destroy(ui);
+}
+
+/* The tool button: "text + 40" wide; its icon a shape in its colour. */
+static void test_tool_button(const struct kui_theme *dark)
+{
+    static uint32_t px[16 * 16];
+    struct gfx_surface icon;
+    gfx_surface_init(&icon, px, 16, 16, 16);
+    gfx_clear(&icon, 0);
+    gfx_fill_rect(&icon, gfx_rect_make(4, 4, 8, 8), 0xFFFFFFFFu);   /* a white square */
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    kui_begin(ui, 400, 100);
+    kui_row(ui, KUI_KEY("tools")) {
+        kui_button(ui, "Delete", KUI_KEY("del"), .variant = KUI_BUTTON_TOOL, .image = &icon,
+                   .color = KUI_ARGB(0xFFF28B8Bu), .msg = 1);
+        kui_button(ui, "Check", KUI_KEY("chk"), .variant = KUI_BUTTON_TOOL, .image = &icon,
+                   .msg = 2);
+        kui_button(ui, "Create", KUI_KEY("new"), .variant = KUI_BUTTON_TOOL, .image = &icon,
+                   .color = KUI_ARGB(0xFFF28B8Bu), .flags = KUI_DISABLED, .msg = 3);
+        kui_button(ui, "Mark", KUI_KEY("mrk"), .variant = KUI_BUTTON_TOOL,
+                   .mark = KUI_MARK_CHECK, .msg = 4);
+    }
+    CHECK(kui_end(ui) == 0, "tool buttons");
+    kui_id tools = kui_child_id(root_id(), kui_key("tools"));
+    struct gfx_rect del = rect_of(ui, kui_child_id(tools, kui_key("del")));
+    struct gfx_rect chk = rect_of(ui, kui_child_id(tools, kui_key("chk")));
+    struct gfx_rect off = rect_of(ui, kui_child_id(tools, kui_key("new")));
+    const struct gfx_font *body = gfx_font_get(GFX_FONT_SANS, dark->font[KUI_F_BODY].size);
+    CHECK(del.w == gfx_text_width(body, "Delete") + 40 && del.h == 30,
+          "text + 40 wide, 30 tall: " RECT_FMT, RECT_ARGS(del));
+    struct canvas c;
+    canvas_init(&c, 400, 100);
+    kui_paint(ui, &c.s, true);
+    const uint32_t *t = dark->color;
+    /* the icon: 10 in, 7 down (16 in 30) */
+    CHECK(pixel_at(&c, del, 10 + 8, 7 + 8) == gfx_premultiply(0xFFF28B8Bu), "its colour");
+    CHECK(pixel_at(&c, chk, 10 + 8, 7 + 8) == gfx_premultiply(t[KUI_C_TEXT]),
+          "no colour: the text's");
+    CHECK(pixel_at(&c, off, 10 + 8, 7 + 8) == gfx_premultiply(t[KUI_C_DISABLED]),
+          "disabled: dimmed, whatever colour it was given");
+    bool red_label = false;
+    for (int32_t x = 32; x < del.w - 8; x++)
+        for (int32_t y = 8; y < 22; y++)
+            red_label |= pixel_at(&c, del, x, y) == gfx_premultiply(0xFFF28B8Bu);
+    CHECK(!red_label, "the label keeps the text colour");
+    free(c.pixels);
+    kui_destroy(ui);
+}
+
+/* A list's .gap (TK4c): rows that many points apart, none after the last;
+ * keys and the visible range step over the gaps. */
+static void test_list_gap(void)
+{
+    kui_ui *ui = new_ui();
+    struct kui_range in;
+    for (int frame = 0; frame < 2; frame++) {       /* the second: the range is known */
+        kui_begin(ui, 300, 200);
+        kui_list(ui, in, KUI_KEY("disks"), .width = KUI_FIXED(240), .height = KUI_FIXED(130),
+                 .count = 5, .item_height = 58, .gap = 4, .value = 0, .msg = 7)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("d", i), .checked = i == 0)
+                    kui_text(ui, "disk");
+        CHECK(kui_end(ui) == 0, "a list with a gap");
+    }
+    kui_id list = kui_child_id(root_id(), kui_key("disks"));
+    struct gfx_rect a = rect_of(ui, kui_child_id(list, kui_key_n("d", 0)));
+    struct gfx_rect b = rect_of(ui, kui_child_id(list, kui_key_n("d", 1)));
+    CHECK(a.h == 58 && b.y == a.y + 62, "58 tall, 62 apart (%d %d)", a.h, b.y - a.y);
+    CHECK(in.first == 0 && in.count >= 3, "the range counts the gaps (%u)", in.count);
+    struct kui_msg m;
+    kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    CHECK((key(ui, KUI_KEY_END, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 4,
+          "End: the last");
+    kui_begin(ui, 300, 200);
+    kui_list(ui, in, KUI_KEY("disks"), .width = KUI_FIXED(240), .height = KUI_FIXED(130),
+             .count = 5, .item_height = 58, .gap = 4, .value = 4, .msg = 7)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("d", i), .checked = i == 4)
+                kui_text(ui, "disk");
+    CHECK(kui_end(ui) == 0, "scrolled to the last");
+    kui_begin(ui, 300, 200);
+    kui_list(ui, in, KUI_KEY("disks"), .width = KUI_FIXED(240), .height = KUI_FIXED(130),
+             .count = 5, .item_height = 58, .gap = 4, .value = 4, .msg = 7)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("d", i), .checked = i == 4)
+                kui_text(ui, "disk");
+    CHECK(kui_end(ui) == 0, "again");
+    struct gfx_rect l = rect_of(ui, list);
+    struct gfx_rect e = rect_of(ui, kui_child_id(list, kui_key_n("d", 4)));
+    CHECK(e.y + e.h == l.y + l.h, "the last row's bottom at the list's (no gap after it): "
+          "%d vs %d", e.y + e.h, l.y + l.h);
+    /* a page is the rows that fit by the item plus its gap, less one kept in view
+       (a 240 list: 3 - 1 with the gap, 4 - 1 without it) */
+    for (int frame = 0; frame < 2; frame++) {
+        kui_begin(ui, 300, 400);
+        kui_list(ui, in, KUI_KEY("disks"), .width = KUI_FIXED(240), .height = KUI_FIXED(240),
+                 .count = 9, .item_height = 58, .gap = 4, .value = 8, .msg = 7)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("d", i), .checked = i == 8)
+                    kui_text(ui, "disk");
+        CHECK(kui_end(ui) == 0, "a taller list");
+    }
+    while (kui_message(ui, &m)) {}
+    CHECK((key(ui, KUI_KEY_PAGE_UP, 0) & KUI_HANDLED) && kui_message(ui, &m) && m.value == 6,
+          "Page Up: two rows, not three (%lld)", (long long)m.value);
+    kui_destroy(ui);
+}
+
 static bool read_theme(const char *path, struct kui_theme *out)
 {
     FILE *f = fopen(path, "rb");
@@ -3235,6 +3648,11 @@ int main(int argc, char **argv)
     test_access_keys(&dark);
     test_tk4(&dark);
     test_track();
+    test_list_gap();
+    test_share_layout();
+    test_share_input(&dark);
+    test_share_paint(&dark);
+    test_tool_button(&dark);
     test_style_refusals();
     if (failures == 0)
         printf("kui core: all checks passed\n");

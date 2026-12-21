@@ -20,6 +20,8 @@
  *            white dot.
  * TK2b (DEFAULT_LOOK batches 3, 5, 6, 8):
  *   icon button  a flat 30-point square showing the control's mark or image.
+ *   tool button  (TK4c) flat, its mark or image (a shape in its colour)
+ *            before the label: Disks' tool bar.
  *   link     the light accent, underlined (and lighter) under the pointer.
  *   badge    a count: an accent pill, 18 points tall, Sans 11 white; a
  *            status: look_badge's round sign (i, !, x, ?) on its colour.
@@ -287,6 +289,29 @@ static const struct kui_part button_icon_parts[] = {
       .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)), SETTERS(icon_ink) },
     { .kind = KUI_IMAGE, .depth = 1, .show = KUI_SHOW_IMAGE,
       .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)) },
+};
+
+/* ---------------------------------------------------------- tool button -- */
+
+/* A tool bar's button (TK4c, Disks' look_button flat with icon_action):
+ * flat, 30 points, 10 in from the left, the icon (16 points: its .mark,
+ * or its .image as a shape in the button's .color), 6 points, the label,
+ * 8 to the right - today's "text + 40" wide. Only the icon takes the
+ * button's colour (Disks: a red sign for what destroys, a white label). */
+static const struct kui_part button_tool_parts[] = {
+    { .kind = KUI_ROW, .depth = 0, .flags = KUI_PART_RING,
+      .bind = B(KUI_PR_BACKGROUND) | B(KUI_PR_BORDER) | B(KUI_PR_RADIUS),
+      .props = PROPS(.height = KUI_SIZED(KUI_S_BUTTON_HEIGHT),
+                     .pad = { .left = 10, .right = 8 }, .gap = 6, .align_y = KUI_CENTER),
+      SETTERS(flat_face) },
+    { .kind = KUI_STACK, .depth = 1,
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)) },
+    { .kind = KUI_MARK, .depth = 2, .show = KUI_SHOW_MARK, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)), SETTERS(icon_ink) },
+    { .kind = KUI_IMAGE, .depth = 2, .show = KUI_SHOW_IMAGE, .bind = B(KUI_PR_COLOR),
+      .props = PROPS(.width = KUI_FIXED(16), .height = KUI_FIXED(16)), SETTERS(icon_ink) },
+    { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL, .bind = B(KUI_PR_FONT),
+      .props = PROPS(.height = KUI_GROW) },
 };
 
 /* ----------------------------------------------------------------- link -- */
@@ -1102,6 +1127,7 @@ static const struct kui_template builtin[] = {
     TEMPLATE("expander", expander_parts),              /* 38 */
     TEMPLATE("day", day_parts),                        /* 39 */
     TEMPLATE("swatch", swatch_parts),                  /* 40 */
+    TEMPLATE("button-tool", button_tool_parts),        /* 41 */
 };
 
 const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t variant)
@@ -1109,6 +1135,7 @@ const struct kui_template *kui_template_builtin(enum kui_kind kind, uint8_t vari
     switch (kind) {
     case KUI_BUTTON:
         return variant == KUI_BUTTON_ICON ? &builtin[7]
+             : variant == KUI_BUTTON_TOOL ? &builtin[41]
                                           : &builtin[variant <= KUI_BUTTON_FLAT ? variant : 0];
     case KUI_LINK:
         return &builtin[8];

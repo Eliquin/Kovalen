@@ -133,6 +133,12 @@ color.empty-glyph           = #B8B8BCFF
 # --- a dialog's faint edge [3] (look_dialog) ---
 color.dialog-border         = #0000001F
 
+# --- a share bar [TK4c] (Disks' map): a share's ground, free space's hatching ---
+color.share-ground          = #FFFFFFFF
+color.share-free            = #F0F0F0FF
+color.share-line            = #D2D2D2FF
+color.share-line-hot        = #B0B0B0FF
+
 # --- corners [1, 3, 9] ---
 size.radius           = 7
 size.radius-box       = 4

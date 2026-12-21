@@ -52,7 +52,8 @@ struct kui_node {
     uint32_t setters, setter_count;     /* its own setters, in ui->setters    */
     uint16_t classes[KUI_ELEMENT_CLASSES];
     uint8_t  class_count;
-    uint32_t placeholder, placeholder_len;  /* a text control's, in the frame's text */
+    uint32_t placeholder, placeholder_len;  /* a text control's or an empty share
+                                               bar's, in the frame's text */
     uint32_t list_first;                /* KUI_LIST: the first item described  */
     int32_t  in_layer;                  /* the layer it is in, or KUI_NONE     */
     uint32_t subtree_end;               /* KUI_LAYER: one past its last node   */
@@ -217,10 +218,11 @@ static inline bool kui__scrolls(uint8_t kind)
 }
 static inline bool kui__as_row(uint8_t kind)
 {
-    return kind == KUI_ROW || kind == KUI_ITEM || kind == KUI_CELL;
+    return kind == KUI_ROW || kind == KUI_ITEM || kind == KUI_CELL || kind == KUI_SHAREBAR;
 }
 /* A list's item size in pixels (core.c and layout.c must agree). */
 int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list);
+int32_t kui__item_step(const struct kui_ui *ui, const struct kui_node *list);
 int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list);
 
 /* date.c: Monday 0 ... Sunday 6 of a valid date; a month's length. */
@@ -315,6 +317,7 @@ enum {
     KUI__P_ITEM_HEIGHT, KUI__P_ITEM_WIDTH,
     KUI__P_TOOLTIP, KUI__P_SHORTCUT, KUI__P_MULTI,     /* TK3c */
     KUI__P_FONT_SIZE, KUI__P_TRACK,                     /* TK4 */
+    KUI__P_SHARE,                                       /* TK4c */
     /* a template's parts only */
     KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
     KUI__P_TOTAL

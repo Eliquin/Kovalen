@@ -233,12 +233,13 @@ static void test_catalogue(const char *doc_path)
     CHECK(kui_catalog_find("nothing") == NULL && kui_catalog_find(NULL) == NULL, "find");
     /* as many words as each enum has values */
     static const struct { const char *element; uint32_t count; } variants[] = {
-        { "button", KUI_BUTTON_ICON + 1 }, { "layer", KUI_LAYER_TOAST + 1 },
+        { "button", KUI_BUTTON_TOOL + 1 }, { "layer", KUI_LAYER_TOAST + 1 },
         { "menu-item", KUI_MENU_ITEM_CHOICE + 1 }, { "disclosure", KUI_DISCLOSURE_HEADER + 1 },
         { "splitter", KUI_SPLIT_ROWS + 1 }, { "crumb", KUI_CRUMB_EDIT + 1 },
         { "tab", KUI_TAB_PAGE + 1 }, { "list", KUI_LIST_TILES + 1 },
         { "spinbox", KUI_SPIN_TIME + 1 }, { "field", KUI_FIELD_SEARCH + 1 },
         { "badge", KUI_BADGE_QUESTION + 1 }, { "header", 2 },
+        { "share", KUI_SHARE_FREE + 1 },
     };
     for (size_t i = 0; i < sizeof variants / sizeof variants[0]; i++) {
         const struct kui_cat_element *e = kui_catalog_find(variants[i].element);

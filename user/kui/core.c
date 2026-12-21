@@ -73,10 +73,12 @@ bool kui__focusable(const struct kui_node *n)
 {
     if ((n->p.flags & KUI_DISABLED) || n->part != NULL)
         return false;
-    /* items, cells and days take clicks but their list or calendar has the keys */
+    /* items, cells, days and shares take clicks but their list, calendar or
+     * share bar has the keys */
     return (kui__takes_input(n->kind) && n->kind != KUI_ITEM && n->kind != KUI_CELL &&
-            n->kind != KUI_DAY) ||
+            n->kind != KUI_DAY && n->kind != KUI_SHARE) ||
            n->kind == KUI_LIST || n->kind == KUI_CALENDAR ||
+           (n->kind == KUI_SHAREBAR && n->p.msg != 0) ||
            (n->kind == KUI_CUSTOM && (n->p.flags & KUI_FOCUSABLE));
 }
 
@@ -372,7 +374,9 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
      * (each kind's own range: kui_template_builtin) */
     if (n->p.variant > (n->kind == KUI_LAYER ? KUI_LAYER_TOAST
                         : n->kind == KUI_DAY ? (KUI_DAY_TODAY | KUI_DAY_OUTSIDE | KUI_DAY_MARKED |
-                                             KUI_DAY_WEEKEND) : 4))
+                                             KUI_DAY_WEEKEND)
+                        : n->kind == KUI_BUTTON ? KUI_BUTTON_TOOL
+                        : n->kind == KUI_SHARE ? KUI_SHARE_FREE : 4))
         n->p.variant = 0;
     if (n->p.font > KUI_FONT_COUNT)
         n->p.font = 0;
@@ -456,7 +460,7 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
             keep_text(ui, p->name, strlen(p->name), &n->name, &n->name_len);
         if (p->painter != NULL && kind == KUI_CUSTOM)
             n->painter = *p->painter;
-        if (p->placeholder != NULL && kui__is_text((uint8_t)kind))
+        if (p->placeholder != NULL && (kui__is_text((uint8_t)kind) || kind == KUI_SHAREBAR))
             keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
                       &n->placeholder_len);
         if (p->detail != NULL && kind == KUI_MENU_ITEM)
@@ -497,7 +501,7 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
     }
     if (kind != KUI_ROW && kind != KUI_COLUMN && kind != KUI_STACK && kind != KUI_GRID &&
         kind != KUI_SCROLL && kind != KUI_LIST && kind != KUI_ITEM && kind != KUI_CELL &&
-        kind != KUI_CALENDAR) {
+        kind != KUI_CALENDAR && kind != KUI_SHAREBAR && kind != KUI_SHARE) {
         fail(ui, -EINVAL);
         ui->skipped_depth++;            /* its close must still match */
         return;
@@ -519,8 +523,11 @@ void kui_open(kui_ui *ui, enum kui_kind kind, const struct kui_props *p)
         uint32_t left = n->p.pad.left + 18u * n->p.level;
         n->p.pad.left = (uint16_t)(left > 4000 ? 4000 : left);
     }
-    if (kind == KUI_LIST || kind == KUI_CALENDAR)
+    if (kind == KUI_LIST || kind == KUI_CALENDAR || kind == KUI_SHAREBAR)
         n->ring = KUI_NONE;             /* the chosen item shows where the keys are */
+    if (kind == KUI_SHARE && n->parent != KUI_NONE &&
+        ui->nodes[n->parent].kind == KUI_SHAREBAR)
+        n->p.flags |= ui->nodes[n->parent].p.flags & KUI_DISABLED;  /* its bar's */
 }
 
 bool kui__layer_takes_input(const struct kui_node *layer)
@@ -603,6 +610,13 @@ int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list)
                                              : kui__px(ui, ui->theme.size[KUI_S_ROW_HEIGHT]);
 }
 
+/* From one item's top to the next one's: its height and the list's .gap
+ * (TK4c: Disks' sidebar keeps 4 points between its disks). */
+int32_t kui__item_step(const struct kui_ui *ui, const struct kui_node *list)
+{
+    return kui__item_h(ui, list) + kui__px(ui, list->p.gap);
+}
+
 int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list)
 {
     return kui__px(ui, list->p.item_width != 0 ? list->p.item_width : 104);
@@ -622,7 +636,7 @@ struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
     int32_t view_w = was != NULL && was->view_w > 0 ? was->view_w : ui->width;
     int32_t view_h = was != NULL && was->view_h > 0 ? was->view_h : ui->height;
     int32_t scroll = was != NULL ? was->scroll_y : 0;
-    int32_t ih = kui__item_h(ui, n), iw = kui__item_w(ui, n);
+    int32_t ih = kui__item_step(ui, n), iw = kui__item_w(ui, n);
     if (ih <= 0)
         return range;
     uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && view_w / iw > 1
@@ -1465,6 +1479,121 @@ static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, in
     post(ui, &m);
 }
 
+/* ---------------------------------------------------------- share bars -- */
+
+/* Share i's place in its bar: its shares counted from 0. */
+static int32_t share_place(const struct kui_ui *ui, int32_t i)
+{
+    int32_t place = 0;
+    for (int32_t c = ui->nodes[ui->nodes[i].parent].first; c != KUI_NONE && c != i;
+         c = ui->nodes[c].next)
+        place += ui->nodes[c].kind == KUI_SHARE;
+    return place;
+}
+
+static int32_t share_count(const struct kui_ui *ui, int32_t bar)
+{
+    int32_t count = 0;
+    for (int32_t c = ui->nodes[bar].first; c != KUI_NONE; c = ui->nodes[c].next)
+        count += ui->nodes[c].kind == KUI_SHARE;
+    return count;
+}
+
+/* Choose the share at `place` of bar b: its message (the program sets
+ * .value and .checked, as for a list). */
+static bool sharebar_choose(struct kui_ui *ui, int32_t b, int32_t place, enum kui_source source,
+                            uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[b];
+    if (n->p.msg == 0 || (n->p.flags & KUI_DISABLED))
+        return false;
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
+                         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = place };
+    return post(ui, &m);
+}
+
+/* A key on share bar b: the place it moves to (from the chosen one; none
+ * chosen: the first). False if the key isn't a share bar's. */
+static bool sharebar_key(struct kui_ui *ui, int32_t b, uint32_t key)
+{
+    int32_t count = share_count(ui, b), from = ui->nodes[b].p.value, to;
+    if (key != KUI_KEY_LEFT && key != KUI_KEY_RIGHT && key != KUI_KEY_HOME && key != KUI_KEY_END)
+        return false;
+    if (count == 0)
+        return true;                    /* nothing to move to: the key is still its */
+    bool none = from < 0 || from >= count;
+    switch (key) {
+    case KUI_KEY_LEFT:  to = none ? 0 : from > 0 ? from - 1 : 0; break;
+    case KUI_KEY_RIGHT: to = none ? 0 : from + 1 < count ? from + 1 : from; break;
+    case KUI_KEY_HOME:  to = 0; break;
+    default:            to = count - 1; break;
+    }
+    if (to != from)
+        sharebar_choose(ui, b, to, KUI_SOURCE_PERSON, 0);
+    return true;
+}
+
+static int32_t list_above(const struct kui_ui *ui, int32_t i);
+
+/* ------------------------------------------------------- menu requests -- */
+
+/* KUI_WHAT_MENU (kui.h) from element i, at (x, y) in the window: what
+ * it is about and whose message says so. False if i asks for no menu
+ * (it isn't an item, a share or a tracking custom element, or has no
+ * message) or the queue is full. */
+static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
+                         enum kui_source source, uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    struct kui_msg m = { .size = sizeof m, .what = KUI_WHAT_MENU, .element = n->id,
+                         .source = source, .agent = source == KUI_SOURCE_AGENT ? agent : 0,
+                         .x = x, .y = y };
+    if (n->kind == KUI_ITEM) {
+        int32_t l = list_above(ui, i);
+        m.msg = n->p.msg != 0 ? n->p.msg : l != KUI_NONE ? ui->nodes[l].p.msg : 0;
+        m.value = n->p.value;
+        if (l != KUI_NONE)
+            m.element = ui->nodes[l].id;
+    } else if (n->kind == KUI_SHARE && ui->nodes[n->parent].kind == KUI_SHAREBAR) {
+        m.msg = ui->nodes[n->parent].p.msg;
+        m.value = share_place(ui, i);
+        m.element = ui->nodes[n->parent].id;
+    } else if (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK)) {
+        m.msg = n->p.msg;
+    }
+    if (m.msg == 0 || (n->p.flags & KUI_DISABLED))
+        return false;
+    return post(ui, &m);
+}
+
+/* The Menu key or Shift+F10 on focused element f: a list or share bar
+ * asks about its chosen one, placed at its bottom left (or f's). False
+ * if f isn't one with a message. */
+static bool menu_key(struct kui_ui *ui, int32_t f, enum kui_source source, uint32_t agent)
+{
+    const struct kui_node *n = &ui->nodes[f];
+    if ((n->kind != KUI_LIST && n->kind != KUI_SHAREBAR) || n->p.msg == 0)
+        return false;
+    struct gfx_rect at = n->r;
+    int32_t place = 0;
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+        const struct kui_node *k = &ui->nodes[c];
+        bool chosen = n->kind == KUI_LIST ? k->kind == KUI_ITEM && k->p.value == n->p.value
+                                          : k->kind == KUI_SHARE && place == n->p.value;
+        place += k->kind == KUI_SHARE;
+        if (chosen && !gfx_rect_empty(k->vis)) {
+            at = k->vis;
+            break;
+        }
+    }
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .what = KUI_WHAT_MENU,
+                         .element = n->id, .source = source,
+                         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = n->p.value,
+                         .x = at.x, .y = at.y + at.h };
+    post(ui, &m);
+    return true;
+}
+
 static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t agent,
                   int32_t x, int32_t y)
 {
@@ -1476,6 +1605,11 @@ static bool press(struct kui_ui *ui, int32_t i, enum kui_source source, uint32_t
     if (n->kind == KUI_CUSTOM) {
         m.x = x;
         m.y = y;
+    }
+    if (n->kind == KUI_SHARE) {         /* its bar's message, with its place */
+        if (n->parent == KUI_NONE || ui->nodes[n->parent].kind != KUI_SHAREBAR)
+            return false;
+        return sharebar_choose(ui, n->parent, share_place(ui, i), source, agent);
     }
     if (n->kind == KUI_LAYER) {         /* a toast: a click sends it away */
         m.what = KUI_WHAT_CLOSE;
@@ -1739,7 +1873,7 @@ static bool list_reveal(struct kui_ui *ui, int32_t l, uint32_t index)
     const struct kui_node *n = &ui->nodes[l];
     struct kui_record *r = kui__record(ui, n);
     int64_t ih = kui__item_h(ui, n), cols = n->list_cols > 0 ? n->list_cols : 1;
-    int64_t top = (int64_t)(index / cols) * ih, view = r->view_h;
+    int64_t top = (int64_t)(index / cols) * kui__item_step(ui, n), view = r->view_h;
     int64_t to = r->scroll_y;
     if (top < to)
         to = top;
@@ -1826,7 +1960,7 @@ static bool list_key(struct kui_ui *ui, int32_t l, const struct kui_event *e, bo
         return false;                   /* Ctrl/Shift with the moving keys only */
     int64_t cols = n->list_cols > 0 ? n->list_cols : 1;
     const struct kui_record *r = &ui->records.slots[n->record];
-    int64_t page = r->view_h / (kui__item_h(ui, n) > 0 ? kui__item_h(ui, n) : 1);
+    int64_t page = r->view_h / (kui__item_step(ui, n) > 0 ? kui__item_step(ui, n) : 1);
     page = (page > 1 ? page - 1 : 1) * cols;
     bool tiles = n->p.variant == KUI_LIST_TILES, none = cur < 0 || cur > last;
     int64_t to;
@@ -2345,6 +2479,18 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
             break;
         }
+        if (e->button == 3) {           /* a right-click: a menu about it */
+            int32_t i = target_at(ui, e->x, e->y);
+            if (i != KUI_NONE && menu_request(ui, i, e->x, e->y, KUI_SOURCE_PERSON, 0)) {
+                /* as a click would: its list or bar takes the keys */
+                int32_t owner = ui->nodes[i].kind == KUI_ITEM ? list_above(ui, i)
+                              : ui->nodes[i].kind == KUI_SHARE ? ui->nodes[i].parent : i;
+                if (owner != KUI_NONE && kui__focusable(&ui->nodes[owner]))
+                    ui->focus = ui->nodes[owner].id;
+                result |= KUI_HANDLED;
+            }
+            break;
+        }
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
@@ -2357,6 +2503,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 int32_t cal = ui->nodes[i].parent;
                 if (ui->nodes[cal].kind == KUI_CALENDAR && kui__focusable(&ui->nodes[cal]))
                     ui->focus = ui->nodes[cal].id;
+            } else if (ui->nodes[i].kind == KUI_SHARE) {
+                int32_t bar = ui->nodes[i].parent;  /* its bar takes the keys */
+                if (ui->nodes[bar].kind == KUI_SHAREBAR && kui__focusable(&ui->nodes[bar]))
+                    ui->focus = ui->nodes[bar].id;
             } else if (ui->nodes[i].kind == KUI_ITEM || ui->nodes[i].kind == KUI_CELL) {
                 int32_t l = list_above(ui, i);      /* the list takes the keys */
                 if (l != KUI_NONE && kui__focusable(&ui->nodes[l]))
@@ -2422,8 +2572,9 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 (uint32_t)ui->nodes[i].p.value < ui->nodes[l].p.count)
                 multi_click(ui, l, (uint32_t)ui->nodes[i].p.value, ui->press_mods);
             else if (ui->nodes[i].p.msg != 0 || ui->nodes[i].kind == KUI_ITEM ||
-                     ui->nodes[i].kind == KUI_DAY)  /* an item, a day: its list's or
-                                                       calendar's message by default */
+                     ui->nodes[i].kind == KUI_DAY ||    /* an item, a day, a share: */
+                     ui->nodes[i].kind == KUI_SHARE)    /* its list's, calendar's or
+                                                           bar's message by default */
                 press(ui, i, KUI_SOURCE_PERSON, 0, e->x - ui->nodes[i].r.x,
                       e->y - ui->nodes[i].r.y);
             result |= KUI_HANDLED;
@@ -2472,6 +2623,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
         } else if (text_esc && top != KUI_NONE) {
             edited = true;                  /* the box used its Esc */
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && ((e->key == KUI_KEY_MENU && e->modifiers == 0) ||
+                                     (e->key == KUI_KEY_F10 && e->modifiers == KUI_MOD_SHIFT)) &&
+                   menu_key(ui, f, KUI_SOURCE_PERSON, 0)) {
+            ui->focus_visible = true;
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && e->modifiers == 0 &&
                    (fk == KUI_MENU_ITEM || fk == KUI_NAV) &&
@@ -2571,6 +2727,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_CALENDAR && e->modifiers == 0 &&
                    calendar_key(ui, f, e->key)) {
+            ui->focus_visible = true;
+            result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_SHAREBAR && e->modifiers == 0 &&
+                   sharebar_key(ui, f, e->key)) {
             ui->focus_visible = true;
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && (ui->nodes[f].kind == KUI_RADIO ||
@@ -2720,6 +2880,22 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
             diff_more(ui);
         }
         return 0;
+    case KUI_ACT_MENU: {
+        if (n->kind == KUI_LIST || n->kind == KUI_SHAREBAR) {
+            if (n->p.msg == 0)
+                return -ENOSYS;
+            size_t before = ui->msg_count;
+            menu_key(ui, i, source, agent);
+            return ui->msg_count > before ? 0 : -ENOSPC;
+        }
+        bool asks = n->kind == KUI_ITEM || n->kind == KUI_SHARE ||
+                    (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK));
+        if (!asks)
+            return -ENOSYS;
+        if (menu_request(ui, i, n->r.x, n->r.y + n->r.h, source, agent))
+            return 0;
+        return ui->msg_count == KUI_MAX_MESSAGES ? -ENOSPC : -ENOSYS;   /* full, or no msg */
+    }
     default:
         return -ENOSYS;
     }
@@ -2766,8 +2942,13 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     if (n->p.flags & KUI_DISABLED)
         return -EPERM;
     if ((n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER && n->kind != KUI_LIST &&
-         n->kind != KUI_CALENDAR) || n->p.msg == 0)
+         n->kind != KUI_CALENDAR && n->kind != KUI_SHAREBAR) || n->p.msg == 0)
         return -ENOSYS;
+    if (n->kind == KUI_SHAREBAR) {      /* choose a share by its place */
+        if (value < 0 || value >= share_count(ui, i))
+            return -ERANGE;
+        return sharebar_choose(ui, i, (int32_t)value, source, agent) ? 0 : -ENOSPC;
+    }
     if (n->kind == KUI_CALENDAR) {      /* choose a date */
         if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX ||
             !kui_date_valid((int32_t)value))

@@ -78,6 +78,13 @@ static uint32_t list_rows(const struct kui_node *n)
     return n->p.count / cols + (n->p.count % cols != 0);
 }
 
+/* All of list n's rows, the .gap between them (none after the last). */
+static int64_t list_height(const struct kui_ui *ui, const struct kui_node *n)
+{
+    uint32_t rows = list_rows(n);
+    return rows == 0 ? 0 : (int64_t)rows * kui__item_step(ui, n) - kui__px(ui, n->p.gap);
+}
+
 /* A fixed length: points, or the theme's size token (take_props and the
  * template check keep the token in range). */
 static int32_t fixed(const struct kui_ui *ui, struct kui_length len)
@@ -122,6 +129,7 @@ static int32_t natural_width(const struct kui_ui *ui, const struct kui_node *n)
     case KUI_ROW:
     case KUI_ITEM:
     case KUI_CELL:
+    case KUI_SHAREBAR:
         for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
             w += ui->nodes[c].nat_w;
         w += gaps(ui, n, n->children);
@@ -178,7 +186,7 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
         h += gaps(ui, n, n->children);
         break;
     case KUI_LIST:                      /* all its items, described or not */
-        h = (int64_t)list_rows(n) * kui__item_h(ui, n);
+        h = list_height(ui, n);
         break;
     case KUI_GRID:
     case KUI_CALENDAR: {
@@ -285,6 +293,87 @@ static void share(struct kui_ui *ui, struct kui_node *n, int64_t space, bool hor
     }
 }
 
+/* A share bar's shares across `inner` pixels (kui.h KUI_SHAREBAR): each
+ * as wide as its share, but at least the minimum; those the minimum
+ * stops keep it and the rest share what is left, again, until none
+ * changes (at most once per share, as each round settles one more). If
+ * the minimums alone don't fit, all are equal. The pixels rounding leaves
+ * go to the widest, so the shares fill the bar exactly. This is Disks'
+ * map (TK4c moved it here), pixel for pixel. A share settled at the
+ * minimum is marked by a height of -2 while this runs (heights come in a
+ * later pass, which sets every share's). */
+static void share_widths(struct kui_ui *ui, struct kui_node *n, int32_t inner)
+{
+    uint32_t count = 0;
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+        count++;                        /* (anything else in it counts as a share of 1) */
+    if (count == 0)
+        return;
+    int64_t avail = (int64_t)inner - gaps(ui, n, count);
+    if (avail < 0)
+        avail = 0;                      /* a bar too narrow for its gaps: shares of 0 */
+    int64_t min_w = kui__px(ui, n->p.item_width != 0 ? n->p.item_width : 46);
+    if (min_w * (int64_t)count > avail) {
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            ui->nodes[c].r.w = clamp_px(avail / (int64_t)count);
+    } else {
+        for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+            ui->nodes[c].r.h = 0;
+        for (uint32_t round = 0; round <= count; round++) {
+            /* size * space must fit 64 bits: every size is shifted right
+             * by one amount, so that the shifted total stays below 2^43
+             * (space is below 2^20 pixels) and the shares keep their
+             * proportions; a share that shifts to 0 gets the minimum */
+            uint64_t biggest = 0;
+            uint32_t open = 0;
+            int64_t space = avail;
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+                if (ui->nodes[c].r.h == -2) {
+                    space -= min_w;     /* settled at the minimum */
+                    continue;
+                }
+                uint64_t size = ui->nodes[c].p.share > 0 ? ui->nodes[c].p.share : 1;
+                biggest = size > biggest ? size : biggest;
+                open++;
+            }
+            if (open == 0)
+                break;
+            unsigned shift = 0;
+            while ((biggest >> shift) > (1ull << 43) / open)
+                shift++;
+            uint64_t total = 0;
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                if (ui->nodes[c].r.h != -2)
+                    total += (ui->nodes[c].p.share > 0 ? ui->nodes[c].p.share : 1) >> shift;
+            bool changed = false;
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+                struct kui_node *k = &ui->nodes[c];
+                if (k->r.h == -2)
+                    continue;
+                uint64_t size = (k->p.share > 0 ? k->p.share : 1) >> shift;
+                int64_t w = total > 0
+                    ? (int64_t)(size * (uint64_t)(space > 0 ? space : 0) / total) : 0;
+                k->r.w = clamp_px(w);
+                if (w < min_w) {
+                    k->r.w = (int32_t)min_w;
+                    k->r.h = -2;        /* settled */
+                    changed = true;
+                }
+            }
+            if (!changed)
+                break;
+        }
+    }
+    int64_t used = 0;
+    struct kui_node *widest = &ui->nodes[n->first];
+    for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next) {
+        used += ui->nodes[c].r.w;
+        if (ui->nodes[c].r.w > widest->r.w)
+            widest = &ui->nodes[c];
+    }
+    widest->r.w = clamp_px(widest->r.w + avail - used);
+}
+
 /* The cross-axis (or stack/grid cell) size of child k in `room` pixels. */
 static int32_t cross(const struct kui_ui *ui, const struct kui_node *k, int32_t room,
                      bool horizontal)
@@ -334,7 +423,9 @@ static void hand_down_widths(struct kui_ui *ui)
         if (n->first == KUI_NONE && n->kind != KUI_LIST)   /* a list: its columns */
             continue;
         int32_t inner = clamp_px((int64_t)n->r.w - pad_x(ui, n));
-        if (kui__as_row(n->kind)) {
+        if (n->kind == KUI_SHAREBAR) {
+            share_widths(ui, n, inner);
+        } else if (kui__as_row(n->kind)) {
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = ui->nodes[c].nat_w;
             share(ui, n, (int64_t)inner - gaps(ui, n, n->children), true);
@@ -396,8 +487,7 @@ static void hand_down_heights(struct kui_ui *ui)
                 ui->nodes[c].r.h = kui__item_h(ui, n);
             /* millions of rows: past KUI_PX_LIMIT, up to 2^30 pixels (only
              * the items in sight are ever placed, near the viewport) */
-            n->content_h = (int32_t)clamp_list((int64_t)list_rows(n) * kui__item_h(ui, n) +
-                                              pad_y(ui, n));
+            n->content_h = (int32_t)clamp_list(list_height(ui, n) + pad_y(ui, n));
             break;
         case KUI_SCROLL: {
             /* the content is as tall as it is: GROW means nothing here */
@@ -426,6 +516,10 @@ static void hand_down_heights(struct kui_ui *ui)
             }
             break;
         }
+        case KUI_SHAREBAR:              /* every share as tall as the bar */
+            for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
+                ui->nodes[c].r.h = inner;
+            break;
         default:                        /* row, stack */
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.h = cross(ui, &ui->nodes[c], inner, false);
@@ -466,8 +560,8 @@ static void place_children(struct kui_ui *ui, uint32_t i)
     int32_t gap = kui__px(ui, n->p.gap);
     struct gfx_rect clip = n->clip;
     int64_t list_y0 = y0;
-    if (kui__scrolls(n->kind) || (n->p.flags & KUI_CLIP))
-        clip = gfx_rect_intersect(clip, n->r);
+    if (kui__scrolls(n->kind) || (n->p.flags & KUI_CLIP) || n->kind == KUI_SHARE)
+        clip = gfx_rect_intersect(clip, n->r);      /* a share's content: cut at its edge */
 
     if (kui__scrolls(n->kind)) {
         struct kui_record *r = kui__record(ui, n);
@@ -506,7 +600,7 @@ static void place_children(struct kui_ui *ui, uint32_t i)
              * row (and column) of the whole list, not after the others */
             uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
             uint64_t index = (uint64_t)n->list_first + seq;
-            int64_t ih = kui__item_h(ui, n);
+            int64_t ih = kui__item_step(ui, n);
             int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
             k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
             k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
@@ -515,6 +609,7 @@ static void place_children(struct kui_ui *ui, uint32_t i)
         case KUI_ROW:
         case KUI_ITEM:
         case KUI_CELL:
+        case KUI_SHAREBAR:
             k->r.x = offset(at);
             k->r.y = aligned(y0, inner_h, k->r.h, n->p.align_y);
             at += (int64_t)k->r.w + gap;

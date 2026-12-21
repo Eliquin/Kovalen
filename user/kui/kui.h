@@ -199,6 +199,23 @@ enum kui_kind {
                            .value. A window lists its commands each frame
                            (kui_command), so its keys work whatever menu is
                            open, and agents find them in the meaning tree   */
+    /* TK4c: a share bar (Disks' partition map) */
+    KUI_SHAREBAR,       /* its KUI_SHAREs side by side, each as wide as its
+                           .share of them all and at least .item_width
+                           points (0: 46; equal widths when that many don't
+                           fit), .gap apart; the pixels rounding leaves go to
+                           the widest. One Tab stop when it has a .msg;
+                           .value the chosen share (its place, from 0; -1
+                           none); Left/Right/Home/End and clicks send .msg
+                           with the place they choose. With no shares it
+                           shows free space and its .placeholder        */
+    KUI_SHARE,          /* one share: a stack of the program's elements on
+                           a face the toolkit draws (.variant
+                           KUI_SHARE_FREE: hatched free space; else .color,
+                           the accent if none, as a band on top and a tint,
+                           and how full: .value of .max as a band along the
+                           bottom, 0 .max none); .checked chosen (outlined).
+                           Its content is cut at its edge                  */
     KUI_KIND_COUNT
 };
 
@@ -240,6 +257,10 @@ enum kui_align { KUI_START = 0, KUI_CENTER, KUI_END };
 
 /* A control's built-in variant (.variant): which built-in template it
  * gets. Buttons: */
+enum kui_share_style {                  /* KUI_SHARE's .variant                */
+    KUI_SHARE_USED = 0,                 /* a part of the whole                */
+    KUI_SHARE_FREE,                     /* room nobody has: hatched           */
+};
 enum kui_layer_style {                  /* KUI_LAYER's .variant                */
     KUI_LAYER_MENU = 0,                 /* a flyout of menu items (also a
                                            right-click menu)                  */
@@ -329,6 +350,12 @@ enum kui_button_style {
     KUI_BUTTON_DANGER,                  /* red: deleting, erasing             */
     KUI_BUTTON_FLAT,                    /* no face until hovered (tool bars)  */
     KUI_BUTTON_ICON,                    /* square and flat; shows .mark or .image */
+    KUI_BUTTON_TOOL,                    /* a tool bar's (TK4c): flat, its .mark
+                                           or .image (16 points) before the
+                                           label. The image is a shape: its
+                                           opacity drawn in the button's .color
+                                           (none: the text colour; disabled:
+                                           the disabled one), the label not */
 };
 
 /* Flags (.flags). */
@@ -456,7 +483,8 @@ struct kui_props {
     uint16_t          min_width, max_width;     /* points; max 0: no limit    */
     uint16_t          min_height, max_height;
     struct kui_edges  pad;
-    uint16_t          gap;              /* points between children            */
+    uint16_t          gap;              /* points between children (a list:
+                                           between its items, TK4c)           */
     uint8_t           align_x, align_y; /* enum kui_align                     */
     uint8_t           columns;          /* KUI_GRID: 0 or 1 is one column     */
     uint8_t           variant;          /* a control's built-in look: KUI_BUTTON
@@ -513,6 +541,9 @@ struct kui_props {
     uint16_t          font_size;        /* points: the .font token's style at
                                            this size (0: the token's size;
                                            at most 200)                      */
+    /* TK4c */
+    uint64_t          share;            /* KUI_SHARE: its size, any unit (0
+                                           counts as 1)                      */
 };
 /* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
@@ -809,6 +840,15 @@ void kui_layer_open(kui_ui *ui, const struct kui_props *p);
     kui_control_n((ui), KUI_DROPDOWN, KUI_P(__VA_ARGS__), (value), kui__len(value))
 #define kui_tab(ui, label, ...) \
     kui_control_n((ui), KUI_TAB, KUI_P(__VA_ARGS__), (label), kui__len(label))
+/* A share bar (TK4c; Disks' partition map):
+ *     kui_sharebar(ui, .value = chosen, .msg = MSG_PICK, .gap = 3,
+ *                  .height = KUI_FIXED(64), .placeholder = "No partitions.")
+ *         for (i = 0; i < n; i++)
+ *             kui_share(ui, KUI_KEY_N("part", i), .share = sectors[i],
+ *                       .checked = i == chosen, .color = KUI_ARGB(colour[i]))
+ *                 kui_text(ui, names[i]);                                 */
+#define kui_sharebar(ui, ...) KUI__BLOCK(ui, KUI_SHAREBAR, __VA_ARGS__)
+#define kui_share(ui, ...)    KUI__BLOCK(ui, KUI_SHARE, __VA_ARGS__)
 #define kui_nav(ui, label, ...) \
     kui_control_n((ui), KUI_NAV, KUI_P(__VA_ARGS__), (label), kui__len(label))
 /* A dialog: a modal layer in the window's middle, its title at the top;
@@ -941,6 +981,7 @@ enum kui_key {
     KUI_KEY_F7, KUI_KEY_F8, KUI_KEY_F9, KUI_KEY_F10, KUI_KEY_F11, KUI_KEY_F12,
     KUI_KEY_ALT,                        /* Alt pressed and let go alone: the
                                            menu bar takes the keys (as F10)   */
+    KUI_KEY_MENU,                       /* TK4c: the Menu (application) key   */
     /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z' */
 };
 #define KUI_MOD_SHIFT (1u << 0)
@@ -1030,6 +1071,14 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
                                            or when the window lost the keys  */
 #define KUI_WHAT_WHEEL    17            /* the wheel over it: .value lines (+
                                            down)                              */
+/* TK4c: the person asked for a menu of what this is about (a right-click,
+ * the Menu key, Shift+F10). Sent by a list's item (the list's message,
+ * .value the item's index), a share (its bar's, .value its place) and a
+ * KUI_TRACK custom element (its own, .value 0); by keys, by the focused
+ * list or share bar about its chosen one (.value, -1 none). .x and .y are
+ * in the WINDOW (where to put the menu: KUI_PLACE_AT): the pointer, or
+ * for keys the chosen one's bottom left (else the element's). */
+#define KUI_WHAT_MENU     18
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1073,7 +1122,8 @@ struct kui_msg {
                                            event or kui_end: copy it          */
     uint32_t text_len;
     int32_t  x, y;                      /* custom elements: pointer, in the
-                                           element; else 0                    */
+                                           element; KUI_WHAT_MENU: in the
+                                           window; else 0                     */
     int64_t  last;                      /* KUI_WHAT_RANGE...: the range's end  */
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
@@ -1088,6 +1138,10 @@ uint64_t kui_messages_lost(const kui_ui *ui);
 enum kui_action {
     KUI_ACT_PRESS = 1,                  /* a button or focusable custom       */
     KUI_ACT_FOCUS,                      /* give it the keyboard               */
+    KUI_ACT_MENU,                       /* TK4c: ask for its menu, as the Menu
+                                           key would (KUI_WHAT_MENU): a list's
+                                           item, a share, a tracking custom
+                                           element, a list or share bar      */
     /* (a check box, switch or radio's press is its toggle) */
 };
 /* Do `action` to the element `id` of the last frame, as `source` (and
@@ -1097,9 +1151,11 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
             uint32_t agent);
 
 /* Set a slider (the one action with a value): as if the person moved it
- * to `value` (clamped to its range and step). 0; -ENOENT; -EPERM
- * disabled; -ENOSYS not a slider with a .msg; -ERANGE beyond 32 bits;
- * -ENOSPC the queue is full. */
+ * to `value` (clamped to its range and step). Also a splitter's size, a
+ * list's item, a calendar's date and a share bar's share (its place;
+ * -ERANGE past its shares). 0; -ENOENT; -EPERM disabled; -ENOSYS not one
+ * of those with a .msg; -ERANGE beyond 32 bits; -ENOSPC the queue is
+ * full. */
 int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
                   uint32_t agent);
 

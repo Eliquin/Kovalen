@@ -148,6 +148,24 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &image, sizeof image);
         put(&k, &n->p.image_version, sizeof n->p.image_version);
     }
+    if (n->kind == KUI_SHARE || n->kind == KUI_SHAREBAR) {
+        /* chosen, how full, under the pointer, its bar's keys; hatching is
+         * anchored to the surface, so where it is matters too */
+        put32(&k, n->p.checked);
+        put32(&k, (uint32_t)n->p.value);
+        put32(&k, (uint32_t)n->p.max);
+        put32(&k, kui__state(ui, i));
+        put32(&k, (uint32_t)n->r.x);
+        put32(&k, (uint32_t)n->r.y);
+        if (n->kind == KUI_SHARE && n->parent != KUI_NONE) {
+            const struct kui_node *bar = &ui->nodes[n->parent];
+            put32(&k, bar->id == ui->focus && ui->focus_visible && ui->window_active);
+        }
+        if (n->kind == KUI_SHAREBAR) {
+            put32(&k, n->first == KUI_NONE);
+            put(&k, ui->text + n->placeholder, n->placeholder_len);
+        }
+    }
     if (n->kind == KUI_MARK && n->p.mark == KUI_MARK_ARC && n->owner != KUI_NONE) {
         put32(&k, (uint32_t)ui->nodes[n->owner].p.value);
         put32(&k, ui->spin_phase);      /* kui_tick turns it */
@@ -275,6 +293,29 @@ static void text(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
  * edges, whatever the image or the page behind it. No memory is taken: a
  * row is at most ROUND_MAX pixels. */
 #define ROUND_MAX 256
+/* An image as a shape (a tool button's icon, TK4c): each pixel's opacity
+ * in `color`, so one white icon serves every state and theme. Sampled at
+ * the nearest pixel (icons are drawn at their size); blended as any
+ * drawing is, so a shape drawn in white and then painted here gives what
+ * drawing it in `color` directly would. */
+static void blit_shape(struct gfx_surface *s, struct gfx_rect to, const struct gfx_surface *img,
+                       uint32_t color, struct gfx_rect inside)
+{
+    gfx_set_clip(s, inside);
+    struct gfx_rect r = gfx_rect_intersect(gfx_rect_intersect(to, inside), gfx_surface_rect(s));
+    uint32_t alpha = color >> 24;
+    for (int32_t y = r.y; y < r.y + r.h; y++) {
+        int64_t sy = (int64_t)(y - to.y) * img->height / to.h;
+        const uint32_t *row = img->pixels + sy * img->stride;
+        for (int32_t x = r.x; x < r.x + r.w; x++) {
+            int64_t sx = (int64_t)(x - to.x) * img->width / to.w;
+            uint32_t a = (row[sx] >> 24) * alpha / 255;
+            if (a != 0)
+                gfx_put_pixel(s, x, y, gfx_with_alpha(color, a));
+        }
+    }
+}
+
 static void blit_rounded(struct gfx_surface *s, struct gfx_rect to, const struct gfx_surface *img,
                          int32_t radius, struct gfx_rect inside)
 {
@@ -499,6 +540,77 @@ static void scroll_bar(const struct kui_ui *ui, struct gfx_surface *s, const str
     gfx_fill_round_rect(s, thumb, w / 2, ui->theme.color[KUI_C_SCROLL_THUMB]);
 }
 
+/* ---------------------------------------------------------- share bars -- */
+
+/* Free space (Disks' draw_hatched): the ground, and lines at 45 degrees
+ * 7 points apart, anchored to the surface rather than to r, so the
+ * hatching of neighbouring free shares lines up. Drawn inside `clip`. */
+static void hatched(const struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect r,
+                    struct gfx_rect clip, uint32_t ground, uint32_t line)
+{
+    struct gfx_rect inside = gfx_rect_intersect(clip, r);
+    if (gfx_rect_empty(inside))
+        return;
+    gfx_set_clip(s, inside);
+    gfx_fill_rect(s, r, ground);
+    int32_t step = kui__px(ui, 7);
+    int64_t from = (int64_t)r.x - r.h;
+    from -= ((from % step) + step) % step;
+    for (int64_t x = from; x < (int64_t)r.x + r.w; x += step)
+        gfx_draw_line_smooth(s, (float)x, (float)(r.y + r.h), (float)(x + r.h), (float)r.y,
+                             (float)kui__px(ui, 1), line);
+    gfx_set_clip(s, clip);
+}
+
+/* A share's face, under its content (kui.h KUI_SHARE). */
+static void share_face(const struct kui_ui *ui, struct gfx_surface *s, int32_t i,
+                       const struct kui_visual *v, struct gfx_rect clip)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    bool hot = (kui__state(ui, i) & KUI_ST_HOT) != 0;
+    const uint32_t *c = ui->theme.color;
+    if (n->p.variant == KUI_SHARE_FREE) {
+        hatched(ui, s, n->r, clip, c[KUI_C_SHARE_FREE],
+                c[hot ? KUI_C_SHARE_LINE_HOT : KUI_C_SHARE_LINE]);
+        return;
+    }
+    uint32_t color = v->color != 0 ? v->color : c[KUI_C_ACCENT];
+    gfx_fill_rect(s, n->r, gfx_mix(c[KUI_C_SHARE_GROUND], color, hot ? 0x70 : 0x58));
+    /* the bands stay inside the share, however small the layout made it */
+    int32_t top = kui__px(ui, 5) < n->r.h ? kui__px(ui, 5) : n->r.h;
+    gfx_fill_rect(s, gfx_rect_make(n->r.x, n->r.y, n->r.w, top), color);
+    if (n->p.max > 0 && n->p.value > 0) {   /* how full: a band from the left */
+        int64_t used = (int64_t)n->r.w * (n->p.value < n->p.max ? n->p.value : n->p.max) /
+                       n->p.max;
+        int32_t band = kui__px(ui, 6) < n->r.h ? kui__px(ui, 6) : n->r.h;
+        gfx_fill_rect(s, gfx_rect_make(n->r.x, n->r.y + n->r.h - band, (int32_t)used, band),
+                      color);
+    }
+}
+
+/* A chosen share's outline, over its content: 2 points in the text
+ * colour 2 points inside its edge, and 1 in the accent 4 points inside
+ * while its bar has the keys (Disks' map). */
+static void share_outline(const struct kui_ui *ui, struct gfx_surface *s, int32_t i)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    if (!n->p.checked)
+        return;
+    /* each line only where it fits inside the share (a share squeezed
+     * smaller than its outline shows none rather than painting outside) */
+    struct gfx_rect outer = gfx_rect_inset(n->r, -kui__px(ui, 2));
+    int32_t line = kui__px(ui, 2);
+    if (outer.w < 2 * line || outer.h < 2 * line)
+        return;
+    gfx_draw_rect(s, outer, line, ui->theme.color[KUI_C_TEXT]);
+    struct gfx_rect inner = gfx_rect_inset(n->r, -kui__px(ui, 4));
+    const struct kui_node *bar = &ui->nodes[n->parent];
+    if (bar->kind == KUI_SHAREBAR && bar->id == ui->focus && ui->focus_visible &&
+        ui->window_active && kui__focusable(bar))
+        if (inner.w >= 2 * kui__px(ui, 1) && inner.h >= 2 * kui__px(ui, 1))
+            gfx_draw_rect(s, inner, kui__px(ui, 1), ui->theme.color[KUI_C_ACCENT]);
+}
+
 static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                        struct gfx_rect area)
 {
@@ -575,8 +687,27 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
                                                n->r.y + (int32_t)((n->r.h - h) / 2),
                                                (int32_t)w, (int32_t)h);
             struct gfx_rect inside = gfx_rect_intersect(clip, n->r);
-            if (!gfx_rect_empty(to) && !gfx_rect_empty(inside))
-                blit_rounded(s, to, img, v.radius, inside);
+            if (!gfx_rect_empty(to) && !gfx_rect_empty(inside)) {
+                if (v.color != 0)       /* a shape in a colour: a tool button's icon */
+                    blit_shape(s, to, img, v.color, inside);
+                else
+                    blit_rounded(s, to, img, v.radius, inside);
+            }
+        }
+        break;
+    case KUI_SHARE:
+        share_face(ui, s, i, &v, clip);
+        break;
+    case KUI_SHAREBAR:
+        if (n->first == KUI_NONE) {     /* no shares: all of it is free */
+            hatched(ui, s, n->r, clip, ui->theme.color[KUI_C_SHARE_FREE],
+                    ui->theme.color[KUI_C_SHARE_LINE]);
+            if (n->placeholder_len > 0) {
+                gfx_set_clip(s, gfx_rect_intersect(clip, n->r));
+                gfx_draw_text_in(s, kui__font(ui, n), n->r, ui->text + n->placeholder,
+                                 GFX_ALIGN_CENTER, ui->theme.color[KUI_C_TEXT_2]);
+                gfx_set_clip(s, clip);
+            }
         }
         break;
     case KUI_CUSTOM:
@@ -619,6 +750,10 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
         gfx_draw_hline(s, n->r.x, n->r.y + n->r.h - 1, n->r.w, ui->theme.color[KUI_C_GRID_LINE]);
         if (n->p.checked)
             gfx_draw_rect(s, n->r, kui__px(ui, 2), ui->theme.color[KUI_C_ACCENT]);
+    }
+    if (n->kind == KUI_SHARE) {
+        gfx_set_clip(s, gfx_rect_intersect(area, n->clip));
+        share_outline(ui, s, i);
     }
     if (segment_hairline(ui, i)) {
         /* a hairline between two unchosen parts (DEFAULT_LOOK batch 5) */

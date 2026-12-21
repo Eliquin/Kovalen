@@ -67,6 +67,10 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/tree
 	@printf '\000\377\000\002\001\012\003\377\005\003Add\002\000\005Hello\001\005\006\002\040\040\001\001\005' \
 	    > $(FUZZ_DIR)/seeds-kui/tree/frame
+	@# TK4c's find: a share bar squeezed to nothing whose share still
+	@# painted its top band (incremental and full paints differed)
+	@printf '\012\000\000\000\005\006\276\267\351\220\003\000\000\000\000\000\000\000\001\177\377\377\000\000\321\206\012\344\077\226\001' \
+	    > $(FUZZ_DIR)/seeds-kui/tree/squeezed-share
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/layout
 	@build/host/kui_layout_test --seeds $(FUZZ_DIR)/seeds-kui/layout
 	@touch $@

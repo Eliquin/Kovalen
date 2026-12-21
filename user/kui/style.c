@@ -70,6 +70,7 @@ static uint8_t kind_traits(uint8_t kind)
         return CONTROL | INPUT | CHECKABLE;
     case KUI_ITEM:
     case KUI_CELL:
+    case KUI_SHARE:
         return INPUT | CHECKABLE;       /* a face of their own, no template */
     case KUI_BADGE:
     case KUI_PROGRESS:
@@ -320,6 +321,10 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
         apply_all(ui, v, n->part->setters, n->part->setter_count, state, ~0u);
         if (ui->nodes[n->owner].kind != KUI_PASSWORD)   /* the system's: unstyled */
             program_style(ui, &ui->nodes[n->owner], v, state, n->part->bind);
+        /* a shape (a coloured image part: a tool button's icon) is dimmed
+         * when disabled whatever colour the program gave it */
+        if (n->kind == KUI_IMAGE && v->color != 0 && (state & KUI_ST_DISABLED))
+            v->color = ui->theme.color[KUI_C_DISABLED];
         return;
     }
     v->background = 0;

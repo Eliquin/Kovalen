@@ -152,6 +152,8 @@ static const char *role(uint8_t kind)
     case KUI_DAY:    return "day";
     case KUI_SWATCH: return "swatch";
     case KUI_COMMAND: return "command";
+    case KUI_SHAREBAR: return "sharebar";
+    case KUI_SHARE:  return "share";
     default:         return "group";
     }
 }
@@ -207,7 +209,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
             item(&o, &first, " state=", n->kind == KUI_DISCLOSURE ? "open" : "checked");
         if (n->kind == KUI_CRUMB && n->p.checked)
             item(&o, &first, " state=", "current");
-        if ((n->kind == KUI_DAY || n->kind == KUI_SWATCH) && n->p.checked)
+        if ((n->kind == KUI_DAY || n->kind == KUI_SWATCH || n->kind == KUI_SHARE) &&
+            n->p.checked)
             item(&o, &first, " state=", "selected");
         if (n->kind == KUI_DAY && (n->p.variant & KUI_DAY_TODAY))
             item(&o, &first, " state=", "today");
@@ -226,7 +229,8 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         if (n->kind == KUI_HEADER && n->p.checked)
             item(&o, &first, " state=", n->p.variant ? "sorted-down" : "sorted-up");
         first = true;
-        if ((n->kind == KUI_LIST || n->kind == KUI_CALENDAR) && n->p.msg != 0)
+        if ((n->kind == KUI_LIST || n->kind == KUI_CALENDAR || n->kind == KUI_SHAREBAR) &&
+            n->p.msg != 0)
             item(&o, &first, " actions=", "choose");
         else if (kui__interactive(n) && n->p.msg != 0 && n->kind != KUI_PASSWORD)
             item(&o, &first, " actions=", n->kind == KUI_SLIDER || n->kind == KUI_SPLITTER ? "set"
@@ -247,6 +251,15 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
                  (unsigned)n->list_first);
         if (n->kind == KUI_ITEM)
             addf(&o, " index=%d", (int)n->p.value);
+        if (n->kind == KUI_SHAREBAR)    /* the chosen share's place (-1 none) */
+            addf(&o, " chosen=%d", (int)n->p.value);
+        if (n->kind == KUI_SHARE) {     /* its size, and how full when known */
+            addf(&o, " share=%llu", (unsigned long long)n->p.share);
+            if (n->p.max > 0)
+                addf(&o, " used=%d/%d", (int)n->p.value, (int)n->p.max);
+            if (n->p.variant == KUI_SHARE_FREE)
+                adds(&o, " free");
+        }
         if (n->kind == KUI_PROGRESS || n->kind == KUI_SLIDER || n->kind == KUI_SPINBOX)
             addf(&o, " value=%d/%d-%d", (int)n->p.value, (int)n->p.min, (int)n->p.max);
         if (n->kind == KUI_SPLITTER)    /* the pane before it, in points */

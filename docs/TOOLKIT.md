@@ -335,6 +335,38 @@ in its own coordinates - so Calendar's body keeps its own drag and
 double-click; the window losing the keys ends a press with "released
 nowhere". Without a message, or on any other kind, the flag is dropped.)
 
+**What Disks added (TK4c, owner's choice, 21 December 2026).** Two
+controls and one behaviour; the rest of Disks (the sidebar's disk
+items, the banners) are its own templates.
+- **A share bar** (`kui_sharebar` with `kui_share` children): a row of
+  parts sized by their `.share` (any 64-bit size, so a disk's sectors
+  fit), each at least `.item_width` points (46 by default), all equal
+  when even that doesn't fit; the pixels left over go to the widest.
+  A share is `used` (its `.color`, a band on top and a band along the
+  bottom showing `.value` of `.max`) or `free` (hatched). The chosen one
+  (`.checked`) is outlined inside its edge, with an accent line while
+  the bar has the keys. One Tab stop: Left/Right/Home/End choose, a
+  click chooses and gives the bar the keys; the bar's message carries
+  the place. With no shares it shows its `.placeholder` on free space.
+  Agents choose with `kui_act_value` (refused past the shares). Tokens:
+  `share-ground`, `share-free`, `share-line`, `share-line-hot`.
+- **A tool button** (`KUI_BUTTON_TOOL`): flat, its icon (`.mark`, or a
+  white shape as `.image`) and its label. The icon is drawn in the
+  button's `.color` (none: the text colour; disabled: the disabled one),
+  so a destructive action's icon can be red while its label stays white.
+  Width: the label plus 40 points, as Disks' was.
+- **Menus by right-click, the Menu key and Shift+F10**: a message with
+  `KUI_WHAT_MENU`, at window coordinates. A list's item asks with the
+  list's message and the item's value; a share with its bar's message and
+  its place; a tracking custom element with its own. The keys on a
+  focused list or bar ask about the chosen one, placed at its bottom
+  left. Agents ask with `KUI_ACT_MENU`. The program opens the menu (a
+  layer), so it decides what is in it.
+- **A gap between a list's items** (`.gap` on a list): the sidebar's
+  disk items sit 4 points apart. Scrolling, paging and revealing step by
+  the item plus the gap; the list's natural height leaves out the last
+  gap.
+
 Code is the main way to write a view. Because the owner wants a
 visual designer later (section 6c), the toolkit also gets a **layout
 file** - a plain, versioned text description of an element tree with

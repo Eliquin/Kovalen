@@ -139,7 +139,7 @@ static struct kui_props props(struct reader *r)
         p.columns = byte(r);
     }
     if (has & 16) {
-        p.variant = byte(r) % 5;
+        p.variant = byte(r) % 7;            /* a button's tool, and past it */
         p.font = byte(r) % 9;
         p.text_align = byte(r) % 4;
         p.radius = byte(r);
@@ -231,7 +231,27 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                    KUI_SCROLL, KUI_TEXT, KUI_ITEM, KUI_CELL,
                                                    KUI_LIST, KUI_LAYER };
             struct kui_props p = props(&r);
-            uint8_t pick = byte(&r) % 14;
+            uint8_t pick = byte(&r) % 15;
+            if (pick == 14) {           /* a share bar: shares of any size, to 2^64 */
+                kui_open(ui, KUI_SHAREBAR, &p);
+                uint32_t shares = byte(&r) % 7;
+                for (uint32_t k = 0; k < shares; k++) {
+                    uint8_t how = byte(&r);
+                    struct kui_props sh = props(&r);
+                    sh.key = kui_key_n("share", k);
+                    sh.variant = how % 3;           /* 2: out of range */
+                    sh.share = (how & 8) ? UINT64_MAX >> (byte(&r) % 64)
+                                         : (uint64_t)byte(&r) << (byte(&r) % 56);
+                    sh.value = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r));
+                    sh.max = (int32_t)(int16_t)(byte(&r) << 8 | byte(&r));
+                    kui_open(ui, KUI_SHARE, &sh);
+                    if (how & 16)
+                        kui_text_n(ui, NULL, "PHOTOS", 6);
+                    if (!(how & 32))        /* else left open: closed later (or not) */
+                        kui_close(ui);
+                }
+                break;                      /* the bar: closed by a later op (or not) */
+            }
             if (pick == 13) {           /* a calendar's grid, with anything in it */
                 kui_open(ui, KUI_CALENDAR, &p);
                 break;
@@ -371,6 +391,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                               (what & 2) ? "&File" : (what & 4) ? "A&&B&" : "File", 5);
                 break;
             case 33: kui_command_p(ui, &p); break;
+            case 34:                    /* a share out of its bar */
+                p.share = (uint64_t)byte(&r) << 40;
+                kui_open(ui, KUI_SHARE, &p);
+                kui_close(ui);
+                break;
             case 20: kui_control_n(ui, KUI_DROPDOWN, &p, "Medium", 6); break;
             case 21:
                 p.variant = what % 3;           /* 2: out of range */
@@ -481,10 +506,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 .size = sizeof ev, .kind = byte(&r) % 10,
                 .text = typed_at, .text_len = (uint32_t)typed,
                 .x = byte(&r) % (W + 8) - 4, .y = byte(&r) % (H + 8) - 4,
-                .delta = (int8_t)byte(&r), .button = byte(&r) % 3,
-                .key = byte(&r) % 29, .modifiers = byte(&r) % 8,
+                .delta = (int8_t)byte(&r), .button = byte(&r) % 4,   /* 3: a menu */
+                .key = byte(&r) % 30, .modifiers = byte(&r) % 8,
             };
-            if (ev.key == 28)
+            if (ev.key == 29)
                 ev.key = 'a' + byte(&r) % 26;     /* Ctrl+letters too */
             /* time goes on a little (or not at all, or backwards): double
              * clicks, and the caret's blink restarting */
@@ -500,7 +525,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             kui_id id = kui_focused(ui);
             if (id == 0)
                 id = byte(&r);
-            kui_act(ui, id, byte(&r) % 4, byte(&r) % 4, 1);
+            kui_act(ui, id, byte(&r) % 5, byte(&r) % 4, 1);    /* 4: unknown */
             kui_act_value(ui, id, (int64_t)(int16_t)(byte(&r) << 8 | byte(&r)) * 99991,
                           byte(&r) % 4, 1);
             size_t typed = byte(&r) % 16;

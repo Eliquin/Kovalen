@@ -69,6 +69,7 @@ A layout file writes each as an attribute; "bindable" ones may be
 | `multi` | true or false | false |  | a list where several items can be chosen (Ctrl, Shift, Ctrl+A) |
 | `font-size` | whole number, 0 to 200 | 0 |  | points: the font's style at this size (0: the font token's size) |
 | `track` | true or false | false |  | a custom element with a msg gets its pointer: hover, press (double-clicks), drag, release, wheel |
+| `share` | whole number, 0 to 9223372036854775807 | 0 | yes | a share's size in its share bar, any unit (0 counts as 1) |
 | `source` (template parts) | one of: none label detail | none |  | a text part shows the control's label or detail (or its own text=) |
 | `part` (template parts) | any of: ring up down reveal no-ring | - |  | what the part is to its control: the focus ring goes round it; pressing it steps up or down; holding it reveals a password; the template shows focus itself |
 | `bind` (template parts) | any of: background border color radius font visible | - |  | the control's own style properties that land on this part |
@@ -150,7 +151,7 @@ A push button; an icon button shows its mark.
 - Holds: text (its label)
 - In layout files: yes
 - A control (a template draws it); takes input
-- Variants: normal primary danger flat icon
+- Variants: normal primary danger flat icon tool
 - Sends: pressed: its value
 - States: hot pressed focused disabled away
 - Properties: `key`, `text`, `variant`, `disabled`, `value`, `msg`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
@@ -560,6 +561,29 @@ A command of the window: no look; its shortcut works whatever is open.
 - In layout files: yes
 - Sends: its shortcut, or an agent: its value
 - Properties: `key`, `disabled`, `value`, `msg`, `name`, `shortcut`
+
+### sharebar
+
+Shares side by side, each as wide as its share (at least item-width points, 0: 46): Disks' partition map.
+
+- Role in the meaning tree: `sharebar`
+- Holds: elements
+- In layout files: yes
+- Sends: keys and clicks: the chosen share's place
+- States: focused
+- Properties: `key`, `disabled`, `value`, `msg`, `placeholder`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `font`, `item-width`, `tooltip`
+
+### share
+
+One share of a share bar: its colour, how full (value of max), chosen; free: hatched.
+
+- Role in the meaning tree: `share`
+- Holds: elements
+- In layout files: yes
+- Not a template's; takes input; can be checked
+- Variants: used free
+- States: hot checked
+- Properties: `key`, `variant`, `disabled`, `checked`, `value`, `max`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `align-x`, `align-y`, `color`, `tooltip`, `share`
 
 ### slot
 
