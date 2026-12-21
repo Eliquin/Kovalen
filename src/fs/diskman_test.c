@@ -13,6 +13,8 @@
 #include "fs/storage.h"
 #include "fs/fat.h"
 #include "fs/ext4.h"
+#include "fs/exfat.h"
+#include "test/ktest_disk.h"
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "block/ptable.h"
@@ -972,6 +974,89 @@ KTEST(diskman_sets_labels_names_and_checks)
     r.number = 2;
     RUN_EQ(r, -ENOSPC);                                 /* 10 MiB: too small */
     kfree(l);
+    drop_disk(disk);
+}
+
+/* G8d stage 4: `disk check` and `fsck` for exFAT and ext4, `disk format
+ * PART ext4`. exFAT: checked mounted or not, repaired unmounted (refused
+ * while mounted, unless asked to unmount; mounted again after); ext4:
+ * formatted, checked while mounted, never repaired. */
+KTEST(diskman_checks_exfat_and_ext4_and_formats_ext4)
+{
+    /* exFAT on a whole disk, left dirty as after a crash. */
+    struct block_device *disk = ramdisk_create("ktdmx", 32 * MIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    struct ktest_exfat_layout geometry;
+    KCHECK_EQ(ktest_make_exfat(disk, 12, "KTDMX", &geometry), 0);
+    disk->ejected = true;                       /* mounted only by hand, here */
+    KCHECK_EQ(block_register(disk), 0);
+    uint8_t sector[512];
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    sector[0x6A] |= 2;                          /* VolumeDirty */
+    KCHECK_EQ(block_write(disk, 0, 1, sector), 0);
+    KCHECK_EQ(block_sync(disk), 0);
+
+    /* Checked unmounted: no problems, the mark seen. */
+    RUN_EQ((struct disk_request){ .op = DISK_OP_CHECK, .disk = "ktdmx" }, 0);
+    KCHECK(strstr(last.message, "No problems found on ktdmx") != NULL);
+    KCHECK(strstr(last.message, "not unmounted cleanly") != NULL);
+    /* Mounted: checked in place; a repair is refused while mounted. */
+    KCHECK_EQ(storage_mount(disk, "/tmp/ktdmx", NULL), 0);
+    RUN_EQ((struct disk_request){ .op = DISK_OP_CHECK, .disk = "ktdmx" }, 0);
+    struct disk_request r = request(DISK_OP_CHECK, "ktdmx");
+    r.flags = DISK_REQ_REPAIR;
+    strlcpy(r.confirm, "ktdmx", sizeof r.confirm);
+    RUN_EQ(r, -EBUSY);
+    KCHECK(strstr(last.message, "repaired unmounted") != NULL);
+    /* Asked to unmount: repaired, the mark cleared, mounted again. */
+    r.flags = DISK_REQ_REPAIR | DISK_REQ_UNMOUNT_FIRST;
+    RUN_EQ(r, 0);
+    KCHECK(strstr(last.message, "Mounted at") != NULL);
+    KCHECK(last.mount[0] != '\0');
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    KCHECK_EQ(sector[0x6A] & 2, 0);
+    drop_disk(disk);
+    vfs_rmdir("/tmp/ktdmx");
+
+    /* ext4: made by a format job, checked mounted only, never repaired. */
+    disk = make_disk("ktdme", DISK_GIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(gpt_with_partition("ktdme", MIB, 64 * MIB, false), 0);
+    struct disk_request bad = request(DISK_OP_CREATE, "ktdme");
+    bad.flags = DISK_REQ_EXT4;
+    bad.start = 100 * MIB;
+    bad.sectors = 10 * MIB;
+    RUN_EQ(bad, -EINVAL);                       /* only a format makes ext4 */
+    struct disk_request f = request(DISK_OP_FORMAT, "ktdme");
+    f.number = 1;
+    f.flags = DISK_REQ_EXT4 | DISK_REQ_MOUNT;
+    strlcpy(f.label, "a/b", sizeof f.label);
+    RUN_EQ(f, -EINVAL);                         /* a label it can't take */
+    strlcpy(f.label, "KTE4", sizeof f.label);
+    RUN_EQ(f, 0);
+    KCHECK(strstr(last.message, "formatted ext4 as \"KTE4\"") != NULL);
+    KCHECK(strstr(last.message, "Mounted at") != NULL);
+    struct disk_layout *l = describe("ktdme");
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        KCHECK_EQ(part_of(l, 1)->fs, DISK_FS_EXT4);
+        kfree(l);
+    }
+    KCHECK_EQ(check_part("ktdme", 1, false), 0);
+    KCHECK(strstr(last.message, "No problems found on ktdmep1") != NULL);
+    struct disk_request fix = request(DISK_OP_CHECK, "ktdme");
+    fix.number = 1;
+    fix.flags = DISK_REQ_REPAIR;
+    strlcpy(fix.confirm, "ktdmep1", sizeof fix.confirm);
+    RUN_EQ(fix, -ENOSYS);
+    KCHECK(strstr(last.message, "doesn't repair them") != NULL);
+    KCHECK_EQ(unmount_part("ktdme", 1), 0);
+    KCHECK_EQ(check_part("ktdme", 1, false), -ENOENT);
+    KCHECK(strstr(last.message, "isn't mounted") != NULL);
     drop_disk(disk);
 }
 

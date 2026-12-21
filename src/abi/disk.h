@@ -329,6 +329,9 @@ struct disk_status {
  * the disk refuses the job (-EBUSY) before anything is unmounted. The
  * "keep your files" setup (session/keepfiles.c) asks for this. */
 #define DISK_REQ_UNMOUNT_BOOT_ONLY (1u << 7)
+/* FORMAT: an ext4 volume instead of FAT32 (label: up to 11 characters,
+ * as for FAT32). Only with DISK_OP_FORMAT. */
+#define DISK_REQ_EXT4           (1u << 8)
 
 struct disk_request {
     uint32_t op;                    /* DISK_OP_*                             */
