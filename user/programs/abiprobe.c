@@ -446,6 +446,7 @@ static void check_signals_processes_memory(void)
 #define P(x)            ((uint64_t)(uintptr_t)(x))
 #define ZPATH           "/tmp/abiprobe-zero.txt"
 #define ZLINK           "/tmp/abiprobe-zero.lnk"
+#define ZREAD           "/tmp/abiprobe-zero.rd"     /* a symbolic link kept for the run */
 
 static uint8_t z_out[16384] __attribute__((aligned(64)));   /* any answer */
 static struct handle_wait z_wait;
@@ -537,6 +538,12 @@ static const struct zero_case zero_cases[] = {
     ZA("LINK_SYMLINK c", SYS_LINK, 3, 0, LINK_SYMLINK, P("x"), P(ZLINK), 1),
     ZA("LINK_HARD c", SYS_LINK, 3, 0, LINK_HARD, P(ZPATH), P(ZLINK), 1),
     ZA("LINK_LSTAT c", SYS_LINK, 3, 0, LINK_LSTAT, P(ZPATH), P(z_out), 1),
+    /* K461: the registers past an operation's arguments, for the calls
+     * APPS-SDK.md lists as refusing them (the others ignore them). */
+    ZA("LINK_SYMLINK a5", SYS_LINK, 4, 0, LINK_SYMLINK, P("x"), P(ZLINK), 0, 1),
+    ZA("LINK_HARD a5", SYS_LINK, 4, 0, LINK_HARD, P(ZPATH), P(ZLINK), 0, 1),
+    ZA("LINK_LSTAT a5", SYS_LINK, 4, 0, LINK_LSTAT, P(ZPATH), P(z_out), 0, 1),
+    ZA("LINK_READ a5", SYS_LINK, 4, 0, LINK_READ, P(ZREAD), P(z_out), sizeof z_out, 1),
     ZF("FILE_LOCK_TRY reserved", SYS_LOCK, z_lock.reserved, 0, FILE_LOCK_TRY, Z_FILE, P(&z_lock)),
     /* abi/pipe.h */
     ZA("PIPE_CREATE flags", SYS_PIPE, 2, 0, PIPE_CREATE, P(z_ends), 1u << 5),
@@ -603,11 +610,20 @@ static const struct zero_case zero_cases[] = {
     ZA("AUDIO_STREAM_STATUS c", SYS_AUDIO, 3, 0, AUDIO_STREAM_STATUS, Z_STREAM, P(z_out), 1),
     ZA("AUDIO_PROGRAMS c", SYS_AUDIO, 3, 0, AUDIO_PROGRAMS, P(z_out), 4, 1),
     ZA("AUDIO_PROGRAM_VOLUME d", SYS_AUDIO, 4, 0, AUDIO_PROGRAM_VOLUME, Z_SELF, 100, 0, 1),
+    ZA("AUDIO_INFO b", SYS_AUDIO, 2, 0, AUDIO_INFO, P(z_out), 1),       /* K461 */
+    ZA("AUDIO_INFO d", SYS_AUDIO, 4, 0, AUDIO_INFO, P(z_out), 0, 0, 1),
     /* abi/stats.h */
     ZA("STATS_MEMORY b", SYS_STATS, 2, 0, STATS_MEMORY, P(z_out), 1),
     ZA("STATS_SCHED b", SYS_STATS, 2, 0, STATS_SCHED, P(z_out), 1),
+    ZA("STATS_MEMORY a4", SYS_STATS, 3, 0, STATS_MEMORY, P(z_out), 0, 1),       /* K461 */
+    ZA("STATS_MEMORY a5", SYS_STATS, 4, 0, STATS_MEMORY, P(z_out), 0, 0, 1),
     /* abi/hwinfo.h: "a non-zero unused argument or index" */
     ZA("HWINFO_SYSTEM index", SYS_HWINFO, 3, 0, HWINFO_SYSTEM, P(z_out), sizeof z_out, 1),
+    ZA("HWINFO_SYSTEM a5", SYS_HWINFO, 4, 0,                                   /* K461 */
+       HWINFO_SYSTEM, P(z_out), sizeof z_out, 0, 1),
+    /* abi/volume.h (K461): the fourth and fifth registers */
+    ZA("VOLUME_LIST a4", SYS_VOLUME, 3, 0, VOLUME_LIST, P(z_out), 8, 1),
+    ZA("VOLUME_LIST a5", SYS_VOLUME, 4, 0, VOLUME_LIST, P(z_out), 8, 0, 1),
     /* abi/disk.h */
     ZA("DISK_STATUS b", SYS_DISK, 2, 0, DISK_STATUS, P(z_out), 1),
     ZA("DISK_REFRESH a", SYS_DISK, 1, 0, DISK_REFRESH, 1, 0),
@@ -617,11 +633,15 @@ static const struct zero_case zero_cases[] = {
     ZF_NOCTL("DISK_KEEP_START reserved", SYS_DISK, z_keep.reserved, 0,
              DISK_KEEP_START, P(&z_keep)),
     ZA("DISK_KEEP_STATUS b", SYS_DISK, 2, 0, DISK_KEEP_STATUS, P(z_out), 1),
+    ZA("DISK_STATUS a4", SYS_DISK, 3, 0, DISK_STATUS, P(z_out), 0, 1),         /* K461 */
+    ZA("DISK_STATUS a5", SYS_DISK, 4, 0, DISK_STATUS, P(z_out), 0, 0, 1),
     /* abi/input.h */
     ZF("INPUT_CONFIG_SET reserved", SYS_INPUT_CONFIG, z_input_reserved.reserved, 0,
        INPUT_CONFIG_SET, P(&z_input_reserved)),
     ZF("INPUT_CONFIG_SET flags", SYS_INPUT_CONFIG, z_input_flags.flags, 0,
        INPUT_CONFIG_SET, P(&z_input_flags)),
+    ZA("INPUT_CONFIG_GET a3", SYS_INPUT_CONFIG, 2, 0, INPUT_CONFIG_GET, P(z_out), 1), /* K461 */
+    ZA("INPUT_CONFIG_GET a5", SYS_INPUT_CONFIG, 4, 0, INPUT_CONFIG_GET, P(z_out), 0, 0, 1),
     /* abi/socket.h */
     ZA("SOCKET_CREATE flags", SYS_SOCKET, 2, 0, SOCKET_CREATE, SOCKET_DATAGRAM, 1u << 5),
     ZF("SOCKET_BIND reserved", SYS_SOCKET, z_bind.reserved, 0, SOCKET_BIND, Z_UDP, P(&z_bind)),
@@ -649,14 +669,25 @@ static const struct zero_case zero_cases[] = {
     /* abi/syscall.h, SYS_POWER_POLICY: these two take no argument */
     ZA_NOCTL("POWER_POLICY_BUTTON_SHOWN a", SYS_POWER_POLICY, 1, 0, POWER_POLICY_BUTTON_SHOWN, 1),
     ZA("POWER_POLICY_BUTTON_CANCEL a", SYS_POWER_POLICY, 1, 0, POWER_POLICY_BUTTON_CANCEL, 1),
+    ZA("POWER_POLICY_BUTTON_CANCEL d", SYS_POWER_POLICY, 4, 0,                 /* K461 */
+       POWER_POLICY_BUTTON_CANCEL, 0, 0, 0, 1),
+    /* abi/clock.h (K461): CLOCK_OP_ZONE takes only its pointer */
+    ZA("CLOCK_OP_ZONE d", SYS_CLOCK, 4, 0, CLOCK_OP_ZONE, P(z_out), 0, 0, 1),
     /* abi/security.h: the mended call would trust /tmp */
     ZA_NOCTL("SECURITY_ALLOW flags", SYS_SECURITY, 2, 0, SECURITY_ALLOW, P("/tmp"), 1u << 5),
+    /* K461; the mended call would fold the person's randomness in */
+    ZA_NOCTL("SECURITY_RANDOM_FOLD d", SYS_SECURITY, 4, 0, SECURITY_RANDOM_FOLD, 0, 0, 0, 1),
 };
 
 /* Fill in the requests: each valid but for its one non-zero place. */
 static bool reserved_prepare(void)
 {
     int fd = file_open(ZPATH, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    file_delete(ZREAD);                 /* left by an earlier run, if any */
+    if (syscall4(SYS_LINK, LINK_SYMLINK, "x", ZREAD, 0) != 0) {
+        printf("abiprobe reserved: can't make the link %s\n", ZREAD);
+        return false;
+    }
     int ends[2];
     int error = 0;
     void *page = memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
@@ -837,7 +868,7 @@ static void reserved_undo(const struct zero_case *c, int64_t r)
     else if (c->number == SYS_PIPE && op == PIPE_CREATE) {
         handle_close(z_ends[0]);
         handle_close(z_ends[1]);
-    } else if (c->number == SYS_LINK && op != LINK_LSTAT)
+    } else if (c->number == SYS_LINK && op != LINK_LSTAT && op != LINK_READ)
         file_delete(ZLINK);
     else if (c->number == SYS_SIGNAL && op == SIGNAL_ALTSTACK) {
         struct signal_stack off = { .flags = SIGNAL_STACK_DISABLE };
@@ -886,6 +917,7 @@ static int mode_reserved(void)
     while (wait_child(-1, &code) > 0)
         ;
     file_delete(ZPATH);
+    file_delete(ZREAD);
     printf("abiprobe reserved: %d of %d rows refused as the rule says; %d controls taken\n",
            refused, (int)rows, controls);
     return failures;
@@ -970,6 +1002,14 @@ int main(int argc, char **argv)
     static uint8_t sys[HWINFO_SYSTEM_V1_SIZE];
     CHECK(hwinfo(HWINFO_SYSTEM, sys, sizeof sys, 0) >= 0);
     CHECK(((struct hwinfo_header *)sys)->version == 1);
+
+    /* K461: the other half of the rule - a call not listed as refusing
+     * them ignores the registers past its arguments (musl's thread start
+     * code relies on it for SYS_THREAD). */
+    CHECK(syscall5(SYS_GETPID, 1, 2, 3, 4, 5) == getpid());
+    uint64_t now_ns = 0;
+    CHECK(syscall5(SYS_CLOCK, CLOCK_OP_GET, CLOCK_ID_MONOTONIC, P(&now_ns), 7, 7) == 0 &&
+          now_ns > 0);
 
     /* G4b: every family. */
     check_console_and_time();
