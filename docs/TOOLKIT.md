@@ -337,7 +337,9 @@ nowhere". Without a message, or on any other kind, the flag is dropped.)
 
 **What Disks added (TK4c, owner's choice, 21 December 2026).** Two
 controls and one behaviour; the rest of Disks (the sidebar's disk
-items, the banners) are its own templates.
+items, the banners) are its own templates, and its menu items are a
+copy of the built-in menu item template with an image part (the
+action's icon) in place of the tick.
 - **A share bar** (`kui_sharebar` with `kui_share` children): a row of
   parts sized by their `.share` (any 64-bit size, so a disk's sectors
   fit), each at least `.item_width` points (46 by default), all equal

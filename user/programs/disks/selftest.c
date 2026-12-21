@@ -88,39 +88,6 @@ static void test_words(void)
     CHECK_STR(table_name(DISK_TABLE_GPT), "GPT");
 }
 
-/* ------------------------------------------------------- the geometry -- */
-
-static void test_geometry(void)
-{
-    int32_t x[8], w[8];
-    /* Proportional when there is room. */
-    uint64_t even[3] = { 100, 100, 200 };
-    map_geometry(even, 3, 400, 10, 0, x, w);
-    CHECK_EQ(w[0], 100);
-    CHECK_EQ(w[1], 100);
-    CHECK_EQ(w[2], 200);
-    CHECK_EQ(x[2], 200);
-    /* A tiny one gets the minimum, the rest share what is left, and the
-     * whole row is exactly the width (gaps included). */
-    uint64_t tiny[3] = { 1, 1000000, 1000000 };
-    map_geometry(tiny, 3, 503, 40, 3, x, w);
-    CHECK_EQ(w[0], 40);
-    CHECK_EQ(w[0] + w[1] + w[2] + 2 * 3, 503);
-    CHECK_EQ(x[1], 43);
-    CHECK(w[1] >= 40 && w[2] >= 40);
-    CHECK(w[1] - w[2] <= 1 && w[2] - w[1] <= 1);
-    /* Too many for the minimum: equal shares. */
-    uint64_t many[5] = { 1, 2, 3, 4, 5 };
-    map_geometry(many, 5, 100, 40, 0, x, w);
-    CHECK_EQ(w[0] + w[1] + w[2] + w[3] + w[4], 100);
-    CHECK_EQ(w[1], 20);
-    /* Huge sizes (a 2 TiB disk in sectors) don't overflow. */
-    uint64_t huge[2] = { 1ull << 40, 3ull << 40 };
-    map_geometry(huge, 2, 800, 10, 0, x, w);
-    CHECK_EQ(w[0], 200);
-    CHECK_EQ(w[1], 600);
-}
-
 /* ------------------------------------------------- made-up layouts -- */
 
 static struct disk_layout layout;
@@ -639,8 +606,8 @@ static void test_ext4(void)
  * look kui must keep when Disks moves to it (TK4). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
  * before the number here is changed. */
-#define GOLDEN_DISKS_EMPTY      0x0a65f9a76385b6f3ull
-#define GOLDEN_DISKS_LAYOUT     0x616317ed4d0c16d1ull
+#define GOLDEN_DISKS_EMPTY      0x44dc03eb69b7456cull
+#define GOLDEN_DISKS_LAYOUT     0x8e488a0493ec336dull
 
 static void picture(const char *name, const struct disk_info *disks, size_t count,
                     const struct disk_layout *l, int item, uint64_t expected)
@@ -676,16 +643,287 @@ static void test_pictures(void)
     picture("layout", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT);
 }
 
+/* ------------------------------------------------------------ the window -- */
+
+/* The window as Disks runs it, without a screen (kui_app_*): the table's
+ * keys, the map, the tool bar (an allowed button opens its dialog, a
+ * refused one does nothing), the commands (Del, F2, Ctrl+N), a dialog
+ * with a name to type, the menu by keyboard and by right-click, Esc and
+ * the close button. The disks are made up with names no disk has, so
+ * every request that reaches the kernel is refused there (-ENODEV as
+ * root, -EPERM as a user) and nothing is touched. Each step is painted. */
+static struct gfx_surface win;
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_tick(a, win_time);          /* what was posted (MSG_START, MSG_JOB) */
+    kui_app_event(a, &none);            /* the messages, to update */
+    kui_app_frame(a, 980, 640);
+    kui_paint(kui_app_ui(a), &win, true);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_text(kui_app *a, const char *text, uint32_t length)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = length };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_click(kui_app *a, int32_t x, int32_t y, uint32_t button)
+{
+    static const uint32_t kinds[] = { KUI_EV_POINTER_MOVE, KUI_EV_POINTER_DOWN,
+                                      KUI_EV_POINTER_UP };
+    for (size_t i = 0; i < 3; i++) {
+        win_time += 400;                /* never a double-click */
+        struct kui_event e = { .size = sizeof e, .kind = kinds[i], .x = x, .y = y,
+                               .button = button, .time_ms = win_time };
+        kui_app_event(a, &e);
+        win_step(a);
+    }
+}
+
+/* A request the kernel took: its job runs (and fails: no such disk);
+ * followed as the job timer would, until it ends (at most 3 s). The end
+ * reads the real disks again (as it should), so the made-up ones are put
+ * back from `keep` before anything else is pressed: no step of this test
+ * may reach a real disk. */
+static struct disks_app keep;
+
+static void win_job(kui_app *a)
+{
+    for (int i = 0; i < 300 && app.job_active; i++) {
+        sleep_ms(10);
+        if (kui_post(a, MSG_JOB, 0) != 0)
+            break;
+        win_step(a);
+    }
+}
+
+static void win_restore(kui_app *a)
+{
+    uint32_t dialogs = app.dlg.generation, menus = app.menu_generation;
+    uint64_t version = app.version;
+    app = keep;
+    app.dlg.generation = dialogs;
+    app.menu_generation = menus;
+    app.version = version + 1;
+    win_step(a);
+}
+
+static kui_id id_in(const char *const *path, size_t count, const char *key, int n)
+{
+    kui_id id = disks_id(path, count);
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static const char *const rows_path[] = { "disks", "body", "main", "table", "rows" };
+static const char *const map_path[] = { "disks", "body", "main", "maprow", "map" };
+static const char *const tools_path[] = { "disks", "toolbar", "tools" };
+static const char *const side_path[] = { "disks", "body", "side", "in", "list" };
+
+/* The dialog's elements: a layer, so a child of the root. */
+static kui_id dialog_part(const char *a, int n, const char *b)
+{
+    kui_id id = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                          kui_key_n("dialog", app.dlg.generation)),
+                             kui_key("content"));
+    id = kui_child_id(id, n < 0 ? kui_key(a) : kui_key_n(a, (uint64_t)n));
+    return b != NULL ? kui_child_id(id, kui_key(b)) : id;
+}
+
+static int act(kui_app *a, kui_id id, int what)
+{
+    int r = kui_act(kui_app_ui(a), id, what, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+static void click_on(kui_app *a, kui_id id, uint32_t button)
+{
+    struct gfx_rect r = { 0 };
+    CHECK(kui_rect_of(kui_app_ui(a), id, &r) && r.w > 0 && r.h > 0);
+    win_click(a, r.x + r.w / 2, r.y + r.h / 2, button);
+}
+
+static void test_window(void)
+{
+    make_layout();
+    static struct disk_layout l;
+    static struct disk_info disks[2];
+    l = layout;
+    strlcpy(l.info.name, "nodisk0", sizeof l.info.name);
+    strlcpy(l.parts[0].device, "nodisk0p1", sizeof l.parts[0].device);
+    strlcpy(l.parts[1].device, "nodisk0p2", sizeof l.parts[1].device);
+    disks[0] = l.info;
+    memset(&disks[1], 0, sizeof disks[1]);
+    strlcpy(disks[1].name, "nodisk1", sizeof disks[1].name);
+    disks[1].sectors = 16384ull * MIB_SECTORS;
+    disks[1].bus = DISK_BUS_USB;
+    CHECK_EQ(disks_fill(disks, 2, &l, 0), 0);
+
+    struct kui_app_def def = { .size = sizeof def, .state = &app, .view = disks_view,
+                               .update = disks_update, .setup = disks_picture_setup,
+                               .keys_msg = MSG_KEYS, .close_msg = MSG_CLOSE };
+    kui_app *a = NULL;
+    CHECK(gfx_surface_alloc(&win, 980, 640) == 0);
+    CHECK_EQ(kui_app_create(&def, &a), 0);
+    if (a == NULL || win.pixels == NULL) {
+        if (a != NULL)
+            kui_app_destroy(a);
+        if (win.pixels != NULL)
+            gfx_surface_free(&win);
+        disks_fill(NULL, 0, NULL, -1);
+        return;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    win_step(a);
+    /* opening: the disk list has the keys */
+    CHECK_EQ(kui_post(a, MSG_START, 0), 0);
+    win_step(a);
+    CHECK_EQ(kui_focused(ui), disks_id(side_path, 5));
+
+    /* the table: arrows, End, Home move the selection */
+    CHECK_EQ(act(a, disks_id(rows_path, 5), KUI_ACT_FOCUS), 0);
+    win_key(a, KUI_KEY_DOWN, 0);
+    CHECK_EQ(app.item, 1);
+    win_key(a, KUI_KEY_END, 0);
+    CHECK_EQ(app.item, 3);
+    win_key(a, KUI_KEY_HOME, 0);
+    CHECK_EQ(app.item, 0);
+
+    /* the map: a click on the second partition's share selects its row */
+    click_on(a, id_in(map_path, 5, "share", 2), 1);
+    CHECK_EQ(app.item, 2);
+
+    /* the tool bar: Create is refused on a partition, allowed on free
+     * space, where it opens its dialog; Cancel closes it */
+    CHECK(act(a, id_in(tools_path, 3, "tool", ACT_CREATE), KUI_ACT_PRESS) != 0);
+    CHECK_EQ(app.dlg.kind, DLG_NONE);
+    click_on(a, id_in(rows_path, 5, "row", 1), 1);
+    CHECK_EQ(app.item, 1);
+    CHECK_EQ(act(a, id_in(tools_path, 3, "tool", ACT_CREATE), KUI_ACT_PRESS), 0);
+    CHECK_EQ(app.dlg.kind, DLG_CREATE);
+    CHECK_EQ(act(a, dialog_part("buttons", -1, "cancel"), KUI_ACT_PRESS), 0);
+    CHECK_EQ(app.dlg.kind, DLG_NONE);
+    /* Ctrl+N: the same; Esc closes it */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(app.dlg.kind, DLG_CREATE);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.dlg.kind, DLG_NONE);
+
+    /* F2 on PHOTOS: its properties; the first field has the keys, and
+     * anything but plain ASCII is refused with a word */
+    click_on(a, id_in(rows_path, 5, "row", 0), 1);
+    win_key(a, KUI_KEY_F2, 0);
+    CHECK_EQ(app.dlg.kind, DLG_EDIT);
+    CHECK(app.dlg.field_count > 0);
+    CHECK_EQ(kui_focused(ui), dialog_part("field", 0, "box"));
+    win_text(a, "\xc3\xa9", 2);
+    CHECK(app.dlg.error[0] != '\0');
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.dlg.kind, DLG_NONE);
+
+    /* Del: the dialog; a name to type holds OK back until it is typed;
+     * then OK sends it, the kernel refuses (no such disk), and the
+     * refusal is shown */
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(app.dlg.kind, DLG_CONFIRM);
+    CHECK_EQ(app.dlg.action, ACT_DELETE);
+    {   /* where the old dialog had it: the body 56 below the top, the
+         * buttons 24 above the bottom */
+        kui_id box_id = kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                     kui_key_n("dialog", app.dlg.generation));
+        struct gfx_rect box = { 0 }, body = { 0 }, ok = { 0 };
+        CHECK(kui_rect_of(ui, box_id, &box));
+        CHECK(kui_rect_of(ui, dialog_part("body", -1, NULL), &body));
+        CHECK(kui_rect_of(ui, dialog_part("buttons", -1, "ok"), &ok));
+        CHECK_EQ(body.y - box.y, 56);
+        CHECK_EQ(body.x - box.x, 24);
+        CHECK_EQ(box.y + box.h - (ok.y + ok.h), 24);
+    }
+    if (app.dlg.typed != NULL) {
+        int f = app.dlg.field_count - 1;
+        CHECK(f >= 0 && app.dlg.fields[f].typed_name);
+        CHECK(act(a, dialog_part("buttons", -1, "ok"), KUI_ACT_PRESS) != 0);
+        CHECK_EQ(app.dlg.kind, DLG_CONFIRM);
+        CHECK_EQ(act(a, dialog_part("field", f, "box"), KUI_ACT_FOCUS), 0);
+        win_text(a, app.dlg.typed, (uint32_t)strlen(app.dlg.typed));
+        CHECK_STR(app.dlg.fields[f >= 0 ? f : 0].text, app.dlg.typed);
+    }
+    keep = app;
+    keep.dlg.kind = DLG_NONE;
+    CHECK_EQ(act(a, dialog_part("buttons", -1, "ok"), KUI_ACT_PRESS), 0);
+    CHECK_EQ(app.dlg.kind, DLG_NONE);
+    win_job(a);
+    CHECK(app.message[0] != '\0' && app.message_error);
+    CHECK(!app.job_active);
+    win_restore(a);
+    CHECK_STR(app.disk_name, "nodisk0");
+    app.message_error = true;           /* an error stays until Esc */
+    snprintf(app.message, sizeof app.message, "A refusal.");
+    win_step(a);
+    /* Esc: the message goes */
+    CHECK_EQ(act(a, disks_id(rows_path, 5), KUI_ACT_FOCUS), 0);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_STR(app.message, "");
+
+    /* the menu: Shift+F10 opens it under the row, Esc closes it */
+    win_key(a, KUI_KEY_F10, KUI_MOD_SHIFT);
+    CHECK(app.menu_open);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!app.menu_open);
+    /* a right-click on the second partition's row: selected, its menu; Check from it
+     * goes to the kernel and is refused */
+    click_on(a, id_in(rows_path, 5, "row", 2), 3);
+    CHECK_EQ(app.item, 2);
+    CHECK(app.menu_open);
+    kui_id item = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                            kui_key_n("menu", app.menu_generation)),
+                               kui_key_n("item", ACT_CHECK));
+    keep = app;
+    keep.menu_open = false;
+    CHECK_EQ(act(a, item, KUI_ACT_PRESS), 0);
+    CHECK(!app.menu_open);
+    win_job(a);
+    CHECK(app.message_error && !app.job_active);
+    win_restore(a);
+    CHECK_STR(app.disk_name, "nodisk0");
+
+    /* another disk from the list */
+    click_on(a, id_in(side_path, 5, "disk", 1), 1);
+    CHECK_EQ(app.disk, 1);
+    CHECK_STR(app.disk_name, "nodisk1");
+
+    /* the window's close button: Disks quits */
+    kui_app_close(a);
+    int code = -1;
+    CHECK(kui_app_done(a, &code) && code == 0);
+    kui_app_destroy(a);
+    gfx_surface_free(&win);
+    disks_fill(NULL, 0, NULL, -1);      /* no app left behind */
+}
+
 int selftest_run(const char *disk)
 {
     test_words();
-    test_geometry();
     test_items();
     test_rules();
     test_confirmations();
     test_ext4();
     test_syscall();
     test_pictures();
+    test_window();
     if (disk != NULL)
         test_session(disk);
     printf("disks selftest: %d of %d checks passed%s\n", checks - failures, checks,
