@@ -181,6 +181,49 @@ handed to it may still go out); a file the program **mapped into memory**
 stays mapped; root's block rule about an agent stops its next connection,
 not one already open (PLAN.md debt rows).
 
+### 2.4 Asking the person (TK5b, K429)
+
+An agent that needs a right it wasn't given may **ask its person for
+it**, with a reason (`AGENT_ASK`; `agents ask "read /home/alice/Trip"
+"to sort the photos by date"`). Asking grants nothing. The question
+waits in the kernel, one per agent, until:
+
+- **the person answers** (`AGENT_ANSWER`): the desktop shows a system
+  window for it (`/bin/portalk agent ID`, started by the desktop as the
+  person, with the system mark), or the person types `agents answer ID
+  allow [for 1h]` / `agents answer ID deny`. Only the agent's owner or
+  root may answer; **never an agent**, the asking one least. The window
+  reads the question from the kernel itself, shows which agent, what it
+  wants in plain words, its reason marked as its own (unchecked) words,
+  and for how long: what it asked, 10 minutes, 1 hour, 1 day, or until
+  taken back (that last only if the person picks it). Allow is not live
+  for its first second; closing the window denies; input that is not the
+  person's (kui's agent actions) is ignored. **Allow** makes the grant
+  exactly as `agents grant` would, the folder resolved with the
+  answering person's rights - and only if the path the agent wrote,
+  the one the person read, is that folder's real path: a link or a ".."
+  that leads elsewhere is refused and the question denied, saying so
+  (`-EXDEV`), as is a grant that can't be made. **Deny** gives nothing.
+  After a question that wasn't granted (denied or unanswered) the agent
+  may not ask again for 30 s (`AGENT_ASK_QUIET_MS`), doubled for each
+  such question in a row up to 32 minutes; a grant starts it over. So a
+  refused agent can't flood its person with windows;
+- **the person's setting says no**: with `[agents] requests = never`
+  (Settings > AI and agents) the desktop denies at once, without a
+  window, and the record says the setting decided;
+- **nobody answers** in 2 minutes (`AGENT_ASK_WAIT_MS`): it ends
+  unanswered, nothing given (and the quiet time follows, as for a
+  denial);
+- **the agent is stopped**: it is withdrawn.
+
+`AGENT_QUESTIONS` lists the questions the caller may see (the person
+their own agents', root all, an agent its own: that is how `agents ask`
+learns the answer). Each question is a record twice: `asked` (approval
+`required`) and `answered`, whose approval says `granted` or `denied`
+(or stays `required` when it ran out or was withdrawn), with the grant
+made and who answered. The desktop looks for new questions every second
+and shows at most two windows at once; the rest wait their turn.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,
@@ -191,11 +234,11 @@ as typed records (`struct agent_record`, version 1):
 | `seq` | 1, 2, 3 ... over all agents since boot |
 | `time`, `uptime_ms` | when |
 | `agent`, `uid`, `pid` | the principal: the agent, the account it acted as (or who acted on it), the program |
-| `kind` | created, started, paused, resumed, stopped, removed, granted, revoked, expired, closed; file, net, call (refusals) |
+| `kind` | created, started, paused, resumed, stopped, removed, granted, revoked, expired, closed; file, net, call (refusals); asked, answered (section 2.4) |
 | `right` | read, write, net, call, control |
 | `target` | the path (as volume:path), the address, the call |
 | `result` | 0, or the error the program got |
-| `approval` | none (approval dialogs come with the toolkit: today every record says so) |
+| `approval` | none for most; a question's records say required, granted or denied (section 2.4), and a grant made by a person's answer says granted |
 | `grant`, `detail` | the grant it was about, and which rule decided, in words |
 
 **Every refusal by an agent's grants is recorded.** Successful operations
@@ -281,6 +324,10 @@ agents pause helper / agents resume helper
 agents stop helper                  ends every program it runs
 agents revoke helper 2              takes grant #2 back - at once
 agents records helper               what it did and was refused
+agents questions                    what your agents asked, and how it ended
+agents answer 4 allow for 1h        answer question #4 (or: deny)
+agents ask "read /home/alice/Trip" "to sort the photos"
+                                    (run as an agent) ask, and wait
 agents remove helper                stops it and forgets it (its log file stays)
 agents report                       the same as lines a program can read
 security verify                     root: are the agents' logs (and the
@@ -360,8 +407,9 @@ entry has the numbers.
 - **Tools**: a named capability an agent may be granted (a service's port,
   the clipboard for a moment, a screenshot) - FR-07, FR-14. Until then
   all of those stay shut.
-- **Approvals**: asking the person before a sensitive operation (FR-06):
-  waits for the toolkit's dialogs; records already carry the field.
+- **Approvals for one operation**: today an agent asks for a grant (section
+  2.4), not for a single operation as it happens (FR-06's "ask before
+  this delete"); that waits for named tools (K429).
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
 - **The records' chain has no anchor off the disk** (G8c): someone who

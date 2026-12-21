@@ -9,10 +9,16 @@
  * reference pictures (golden.h): Open in the dark theme, Save in the
  * light one, and the replace question.
  *
+ * The agent question's window (TK5b, agentask.h): the times offered and
+ * the one chosen first, the grant in plain words, Allow not live at
+ * first, input not the person's ignored, the answers given, an answer
+ * that comes too late, and its pictures.
+ *
  * The protocol side - the desktop's tickets, the answer, the finish - is
  * tested end to end by wmtest (the raw part) on a running desktop.
  */
 #include "chooser.h"
+#include "agentask.h"
 #include "golden.h"
 #include "gfx/system.h"
 
@@ -383,6 +389,8 @@ static void test_folder_and_cancel(void)
 #define GOLDEN_OPEN        0x6c94462abacf60e2ull
 #define GOLDEN_SAVE_LIGHT  0x135b5d2067991a31ull
 #define GOLDEN_REPLACE     0x561e8633a7b88f20ull
+#define GOLDEN_AGENT       0x4407788bb2428b80ull
+#define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
 
 static void picture(const char *name, struct chooser *c, const struct kui_choices *choices,
                     uint64_t expected)
@@ -451,6 +459,170 @@ static void test_pictures(void)
     chooser_free(&c);
 }
 
+/* ------------------------------------------------ an agent's question -- */
+
+static uint32_t answered_how, answered_for, answered_question;
+static int64_t answer_gives;
+
+static int64_t fake_answer(uint32_t question, uint32_t how, uint32_t duration_s)
+{
+    answered_question = question;
+    answered_how = how;
+    answered_for = duration_s;
+    return answer_gives;
+}
+
+static void sample_question(struct agent_question *q, uint32_t asked_s)
+{
+    memset(q, 0, sizeof *q);
+    q->version = AGENT_QUESTION_VERSION;
+    q->size = sizeof *q;
+    q->id = 7;
+    q->agent = 3;
+    q->state = AGENT_QUESTION_WAITING;
+    strlcpy(q->agent_name, "helper", sizeof q->agent_name);
+    strlcpy(q->reason, "to sort the photos from the trip into folders by date",
+            sizeof q->reason);
+    CHECK(agent_grant_parse("write /home/person/Pictures/Trip", &q->grant));
+    q->grant.duration_s = asked_s;
+}
+
+static kui_app *asking_app;
+
+static void ask_send(struct asking *a, uint32_t msg, enum kui_source source)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source };
+    asking_update(asking_app, a, &m, NULL);
+}
+
+static void test_asking(void)
+{
+    static struct asking a;
+    struct agent_question q;
+    char words[200];
+
+    struct kui_app_def def = { .size = sizeof def, .state = &a, .view = asking_view,
+                               .update = asking_update };
+    if (kui_app_create(&def, &asking_app) < 0) {
+        printf("portalk selftest: FAILED: no app for the question\n");
+        failures++;
+        return;
+    }
+    /* In plain words. */
+    struct agent_grant g;
+    CHECK(agent_grant_parse("read /home/person/Notes", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Read the files in /home/person/Notes");
+    CHECK(agent_grant_parse("write \"/home/person/My Files\" for 1h", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Read and change the files in \"/home/person/My Files\"");
+    CHECK(agent_grant_parse("net tcp to 10.0.0.0/8 port 443", &g));
+    asking_describe(&g, words, sizeof words);
+    CHECK_STR(words, "Use the network: TCP to 10.0.0.0/8 port 443");
+
+    /* The times: what it asked first (and chosen); never "until taken
+     * back" unless chosen; 1 hour when it asked for no time. */
+    a.answer = fake_answer;
+    sample_question(&q, 2 * 3600);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 5);
+    CHECK_STR(a.duration_names[0], "2 hours, as it asked");
+    CHECK_EQ(a.durations[a.duration], 2 * 3600);
+    sample_question(&q, 0);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 4);
+    CHECK_EQ(a.durations[a.duration], 3600);
+    sample_question(&q, 600);
+    asking_init(&a, &q);
+    CHECK_EQ(a.duration_count, 4);
+    CHECK_EQ(a.durations[a.duration], 600);
+
+    /* Allow isn't live at first; input that isn't the person's is
+     * ignored, Allow and the times alike. */
+    answered_how = 0;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, 0);
+    ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    CHECK(a.armed);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_AGENT);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PROGRAM);
+    ask_send(&a, ASK_MSG_DENY, KUI_SOURCE_AGENT);
+    ask_send(&a, ASK_MSG_DURATION + 3, KUI_SOURCE_AGENT);
+    CHECK_EQ(answered_how, 0);
+    CHECK_EQ(a.durations[a.duration], 600);
+    /* The person picks a day, and allows. */
+    ask_send(&a, ASK_MSG_DURATION + 2, KUI_SOURCE_PERSON);
+    ask_send(&a, ASK_MSG_DURATION + 9, KUI_SOURCE_PERSON);     /* not a time: ignored */
+    CHECK_EQ(a.durations[a.duration], 86400);
+    answer_gives = 12;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_question, 7);
+    CHECK_EQ(answered_how, AGENT_ANSWER_ALLOW);
+    CHECK_EQ(answered_for, 86400);
+    CHECK(a.over);
+    CHECK_EQ(a.result, 12);
+    answered_how = 0;
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);              /* once */
+    CHECK_EQ(answered_how, 0);
+
+    /* Deny (the window's X too); one that comes too late says so. */
+    sample_question(&q, 0);
+    asking_init(&a, &q);
+    answer_gives = 0;
+    ask_send(&a, ASK_MSG_DENY, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, AGENT_ANSWER_DENY);
+    CHECK(a.over);
+    asking_init(&a, &q);
+    answer_gives = -EALREADY;
+    ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK(a.over);
+    CHECK(strstr(a.info, "ended already") != NULL);
+    CHECK(strstr(a.info, "Nothing was given") != NULL);
+    kui_app_destroy(asking_app);
+    asking_app = NULL;
+}
+
+static void asking_picture(const char *name, const struct kui_choices *choices, bool armed,
+                           uint64_t expected)
+{
+    checks++;
+    static struct asking a;
+    struct agent_question q;
+    sample_question(&q, 2 * 3600);
+    a.answer = fake_answer;
+    asking_init(&a, &q);
+    a.armed = armed;
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    if (gfx_surface_alloc(&s, (int32_t)(ASKING_WIDTH * scale / 100),
+                          (int32_t)(ASKING_HEIGHT * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &a, .view = asking_view,
+                               .update = asking_update };
+    kui_app *app = NULL;
+    int r = kui_app_create(&def, &app);
+    if (r == 0 && choices != NULL &&
+        kui_app_follow(app, choices, kui_system_theme(choices->dark)) < 0)
+        r = -EINVAL;
+    if (r == 0)
+        r = kui_app_frame(app, s.width, s.height);
+    if (r == 0)
+        kui_paint(kui_app_ui(app), &s, true);
+    if (app != NULL)
+        kui_app_destroy(app);
+    if (r != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, r);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
 int portalk_selftest(void)
 {
     if (!make_scratch()) {
@@ -462,6 +634,11 @@ int portalk_selftest(void)
     test_save();
     test_folder_and_cancel();
     test_pictures();
+    test_asking();
+    asking_picture("agent", NULL, true, GOLDEN_AGENT);
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = 0;
+    asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
     remove_scratch();
     printf("portalk selftest: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

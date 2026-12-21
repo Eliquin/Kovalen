@@ -1243,6 +1243,7 @@ int main(int argc, char **argv)
         if (desktop.now >= next_reap) {
             apps_reap();
             portal_reap();
+            portal_agents();
             next_reap = desktop.now + REAP_MS;
         }
         if (next_reap - desktop.now < timeout)

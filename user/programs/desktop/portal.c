@@ -30,9 +30,23 @@
  * Limits: WM_CHOOSE_OPEN_MAX tickets per program, WM_CHOOSE_TOTAL_MAX in
  * all (-EBUSY past them). A program's start path is collected in pieces
  * before its WM_CHOOSE (STARTS slots, the oldest reused).
+ *
+ * AGENTS' QUESTIONS (TK5b; abi/agent.h AGENT_ASK, docs/AGENTS.md 2.4).
+ * Every REAP_MS the desktop reads the questions its person's agents are
+ * waiting on (AGENT_QUESTIONS: the kernel shows a person only their own
+ * agents'). For a new one it starts `portalk agent ID`, which reads the
+ * question from the kernel itself and answers it there, with the
+ * person's rights; its window carries the system mark like a chooser's.
+ * The system setting [agents] requests = never answers each question
+ * "denied by your setting" here instead, without a window. A question
+ * that ends while its window is up (answered from the console, its time
+ * ran out, the agent was stopped) closes the window. A question is shown
+ * once: one whose window went away unanswered (a crash) is not shown
+ * again, and runs out by itself (AGENT_ASK_WAIT_MS).
  */
 #include "desktop.h"
 #include "wm/choose.h"
+#include "security.h"
 
 #define PORTAL_PROGRAM  "/bin/portalk"
 #define STARTS          WM_CHOOSE_TOTAL_MAX
@@ -338,10 +352,12 @@ static bool portal_genuine(struct ticket *t)
     return true;
 }
 
+static bool asking_is(int64_t pid);
+
 bool portal_is_portal(int64_t pid)
 {
     struct ticket *t = ticket_of_portal(pid);
-    return t != NULL && portal_genuine(t);
+    return (t != NULL && portal_genuine(t)) || asking_is(pid);
 }
 
 bool portal_message(int64_t pid, const void *data, size_t size, int handle)
@@ -415,8 +431,12 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle)
 
 /* A portal's new window: over the window it was asked for, if that is
  * still there. */
+static bool asking_place(int64_t pid, struct gfx_rect *frame);
+
 void portal_place(int64_t pid, struct gfx_rect *frame)
 {
+    if (asking_place(pid, frame))
+        return;
     struct ticket *t = ticket_of_portal(pid);
     if (t == NULL || t->placed)
         return;
@@ -471,6 +491,147 @@ void portal_reap(void)
                 answer_saved(t->app_pid, t->request, -EPIPE);
         }
         ticket_release(t);
+    }
+}
+
+/* ------------------------------------------------ agents' questions -- */
+
+/* Windows up at once (two agents asking together is already a lot; the
+ * rest wait their turn, their time running). */
+#define ASKING_MAX      2
+/* Questions already shown or answered here (a question is shown once). */
+#define ASKED_KEPT      32
+
+static struct {
+    uint32_t question;                  /* 0: free                          */
+    int64_t  pid;                       /* its portalk                      */
+    bool     checked;                   /* its identity was looked at       */
+    bool     placed;
+} askings[ASKING_MAX];
+static uint32_t asked[ASKED_KEPT];
+static uint32_t asked_next;
+static struct agent_question questions[AGENTS_MAX];
+
+static bool asked_before(uint32_t question)
+{
+    for (int i = 0; i < ASKED_KEPT; i++)
+        if (asked[i] == question)
+            return true;
+    return false;
+}
+
+static void asked_add(uint32_t question)
+{
+    asked[asked_next++ % ASKED_KEPT] = question;
+}
+
+static int asking_of(int64_t pid)
+{
+    for (int i = 0; i < ASKING_MAX && pid > 0; i++)
+        if (askings[i].question != 0 && askings[i].pid == pid)
+            return i;
+    return -1;
+}
+
+/* Is `pid` one of our question windows, really our /bin/portalk? */
+static bool asking_is(int64_t pid)
+{
+    int i = asking_of(pid);
+    if (i < 0)
+        return false;
+    if (askings[i].checked)
+        return true;
+    struct process_details d;
+    if (process_details(pid, &d) < 0 || !(d.flags & PROCESS_DETAIL_SYSTEM) ||
+        d.parent_pid != getpid() || strcmp(d.path, PORTAL_PROGRAM) != 0)
+        return false;
+    askings[i].checked = true;
+    return true;
+}
+
+/* A question's window: in the middle of the screen's work area (it is
+ * for no window of its own), the first time only. */
+static bool asking_place(int64_t pid, struct gfx_rect *frame)
+{
+    int i = asking_of(pid);
+    if (i < 0)
+        return false;
+    if (!askings[i].placed) {
+        askings[i].placed = true;
+        frame->x = desktop.work.x + (desktop.work.w - frame->w) / 2;
+        frame->y = desktop.work.y + (desktop.work.h - frame->h) / 3;
+        if (frame->x < desktop.work.x)
+            frame->x = desktop.work.x;
+        if (frame->y < desktop.work.y)
+            frame->y = desktop.work.y;
+    }
+    return true;
+}
+
+static const struct agent_question *question_find(long n, uint32_t id)
+{
+    for (long i = 0; i < n && i < AGENTS_MAX; i++)
+        if (questions[i].id == id)
+            return &questions[i];
+    return NULL;
+}
+
+void portal_agents(void)
+{
+    /* Windows that ended go; one whose question ended goes too. */
+    long n = agent_questions(questions, AGENTS_MAX);
+    if (n < 0) {
+        static bool told;
+        if (!told)
+            program_log(LOG_PROBLEM, "desktop: can't read agents' questions: %s",
+                        error_name((int)n));
+        told = true;
+    }
+    for (int i = 0; i < ASKING_MAX; i++) {
+        if (askings[i].question == 0)
+            continue;
+        int code;
+        if (wait_child_no_hang(askings[i].pid, &code) != -EAGAIN) {
+            memset(&askings[i], 0, sizeof askings[i]);
+            continue;
+        }
+        if (n < 0)
+            continue;                   /* not known now: its window stays */
+        const struct agent_question *q = question_find(n, askings[i].question);
+        if (q == NULL || q->state != AGENT_QUESTION_WAITING)
+            (void)kill(askings[i].pid);         /* reaped next time */
+    }
+    uint32_t me = desktop.uid;
+    for (long i = 0; i < n && i < AGENTS_MAX; i++) {
+        const struct agent_question *q = &questions[i];
+        if (q->state != AGENT_QUESTION_WAITING || q->owner_uid != me || asked_before(q->id))
+            continue;
+        if (desktop.system_prefs.agent_requests == SYSTEM_AGENTS_NEVER) {
+            int64_t r = agent_answer(q->id, AGENT_ANSWER_DENY_SETTING, 0);
+            if (r < 0 && r != -EALREADY)
+                program_log(LOG_PROBLEM, "desktop: can't answer agent %s's question: %s",
+                            q->agent_name, error_name((int)r));
+            asked_add(q->id);
+            continue;
+        }
+        int slot = -1;
+        for (int j = 0; j < ASKING_MAX && slot < 0; j++)
+            if (askings[j].question == 0)
+                slot = j;
+        if (slot < 0)
+            break;                              /* the rest wait their turn */
+        char id[16];
+        snprintf(id, sizeof id, "%u", q->id);
+        const char *argv[] = { PORTAL_PROGRAM, "agent", id };
+        int64_t pid = spawn(PORTAL_PROGRAM, argv, 3);
+        asked_add(q->id);
+        if (pid < 0) {
+            program_log(LOG_PROBLEM, "desktop: can't show agent %s's question: %s",
+                        q->agent_name, error_name((int)pid));
+            continue;
+        }
+        askings[slot].question = q->id;
+        askings[slot].pid = pid;
     }
 }
 

@@ -869,6 +869,9 @@ bool portal_is_portal(int64_t pid);
 void portal_place(int64_t pid, struct gfx_rect *frame);
 /* Portals that ended (every REAP_MS). */
 void portal_reap(void);
+/* Agents' questions to the person (TK5b): show new ones, close ended
+ * ones; every REAP_MS. */
+void portal_agents(void);
 
 /* Ctrl+Space (summon.c): show Search, or start it (search_prefs.h). True
  * if the key was the shortcut and was used. */

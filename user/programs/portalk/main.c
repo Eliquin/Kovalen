@@ -5,6 +5,10 @@
  *   portalk choose TICKET MODE WHO PROGRAM TYPES NAME START
  *                     started by the desktop for one request (never by a
  *                     person): show the chooser, answer, finish a save
+ *   portalk agent QUESTION
+ *                     started by the desktop when an agent of the person
+ *                     asks for a right (TK5b; agentask.h): show the
+ *                     question; the person allows or denies
  *   portalk --selftest [--golden-out FOLDER]
  *                     check the chooser without a window (exit code 0 =
  *                     all passed)
@@ -31,6 +35,7 @@
  * chooser for that program opens there.
  */
 #include "chooser.h"
+#include "agentask.h"
 #include "settings.h"
 #include "golden.h"
 #include "wm/wm.h"
@@ -305,6 +310,61 @@ static int choose(int argc, char **argv)
     return 0;
 }
 
+/* ------------------------------------------------- an agent's question -- */
+
+static int64_t give_answer(uint32_t question, uint32_t how, uint32_t duration_s)
+{
+    return agent_answer(question, how, duration_s);
+}
+
+static int asking_setup(kui_app *app, void *user)
+{
+    (void)user;
+    /* Allow goes live a moment after the window shows (agentask.h). */
+    return kui_timer_start(app, ASK_MSG_ARM, ASKING_ARM_MS, false);
+}
+
+static int agent_question(int argc, char **argv)
+{
+    uint32_t id;
+    if (argc != 3 || !parse_number(argv[2], &id) || id == 0) {
+        printf("portalk: started by the desktop only\n");
+        return 2;
+    }
+    /* The question as the kernel holds it (never from our argv): ours
+     * to answer only if it is our own person's and still waiting. */
+    static struct agent_question all[AGENTS_MAX];
+    long n = agent_questions(all, AGENTS_MAX);
+    const struct agent_question *q = NULL;
+    for (long i = 0; i < n && i < AGENTS_MAX; i++)
+        if (all[i].id == id)
+            q = &all[i];
+    struct account_entry me;
+    if (n < 0 || q == NULL || q->state != AGENT_QUESTION_WAITING || identity(&me) < 0 ||
+        q->owner_uid != me.uid) {
+        printf("portalk: question #%u isn't waiting for this person\n", id);
+        return 1;
+    }
+    static struct asking a;
+    a.answer = give_answer;
+    asking_init(&a, q);
+    char title[WM_TITLE_MAX];
+    snprintf(title, sizeof title, "Agent request - %s", a.q.agent_name);
+    struct kui_app_def def = {
+        .size = sizeof def, .title = title, .icon = "info", .width = ASKING_WIDTH,
+        .height = ASKING_HEIGHT + (strlen(a.what) > ASKING_LONG_TEXT ? ASKING_LONG_EXTRA : 0),
+        .state = &a, .view = asking_view, .update = asking_update,
+        .close_msg = ASK_MSG_DENY, .setup = asking_setup,
+    };
+    int r = kui_run_app(&def);
+    if (r < 0) {
+        program_log(LOG_PROBLEM, "portalk: can't show agent %s's question: %s", a.q.agent_name,
+                    error_name(r));
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
@@ -317,6 +377,8 @@ int main(int argc, char **argv)
     }
     if (argc >= 2 && strcmp(argv[1], "choose") == 0)
         return choose(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "agent") == 0)
+        return agent_question(argc, argv);
     printf("portalk: the system file chooser; the desktop starts it when a program asks\n"
            "usage: portalk --selftest [--golden-out FOLDER]\n");
     return 2;

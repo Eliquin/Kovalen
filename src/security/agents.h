@@ -122,6 +122,16 @@ long    agent_grants_copy(uint32_t id, struct agent_grant *out, size_t max);
 long    agent_records_copy(uint32_t id, struct agent_record *out, size_t max, uint64_t after);
 /* The owner of `id` (false: none). */
 bool    agent_owner(uint32_t id, uint32_t *owner_out);
+/* Questions to the person (TK5b; abi/agent.h AGENT_ASK, AGENT_QUESTIONS,
+ * AGENT_ANSWER), as the system call does them for caller `me`. */
+int64_t agent_ask(const struct cred *me, const struct agent_ask *ask);
+long    agent_questions_copy(const struct cred *me, struct agent_question *out, size_t max);
+int64_t agent_answer(const struct cred *me, uint32_t question, uint32_t answer,
+                     uint32_t duration_s);
+/* How long a question waits, and the quiet after a denial (ms; the
+ * tests shorten them). */
+extern uint64_t agents_ask_wait_ms;
+extern uint64_t agents_ask_quiet_ms;
 
 /* ---- writing the records to the security store (service.c, events.c) --
  * The next lines of one agent's records not yet in its log file (whole
