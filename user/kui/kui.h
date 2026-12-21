@@ -96,6 +96,38 @@ const struct kui_theme *kui_get_theme(const kui_ui *ui);
  * is laid out again at once and redrawn whole at the next kui_paint. */
 void kui_set_scale(kui_ui *ui, uint32_t percent);
 uint32_t kui_scale(const kui_ui *ui);
+/* The person's "always show the focus ring" (K481, Settings >
+ * Accessibility): with it on, a click no longer hides the ring. */
+void kui_set_focus_always(kui_ui *ui, bool on);
+
+/*
+ * The person's system-wide choices (K481) as the toolkit knows them -
+ * Settings > Appearance, Accessibility and Regional. kui_run fills them
+ * from the desktop (and keeps them current); a view reads them with
+ * kui_get_choices to lay out a calendar's week or write a date. Plain
+ * data, so every language binding can pass it.
+ */
+struct kui_choices {
+    uint32_t size;                      /* sizeof(struct kui_choices)        */
+    bool     dark;                      /* the dark theme (false: light)     */
+    uint32_t accent;                    /* 0 blue ... KUI_ACCENT_COUNT - 1   */
+    uint32_t scale;                     /* per cent, 100..200                */
+    uint32_t text_size;                 /* per cent: 100, 125, 150           */
+    bool     reduce_motion, focus_always;
+    uint32_t week_start;                /* ISO weekday: 1 Monday ... 7 Sunday */
+    uint32_t date_format;               /* KUI_DATE_DMY, _MDY or _YMD         */
+    uint32_t temperature;               /* KUI_TEMP_CELSIUS or _FAHRENHEIT    */
+};
+enum { KUI_DATE_DMY, KUI_DATE_MDY, KUI_DATE_YMD };
+enum { KUI_TEMP_CELSIUS, KUI_TEMP_FAHRENHEIT };
+/* Store them (focus_always takes effect; the rest is for views to read
+ * and for kui_app_follow). -EINVAL for a wrong size or a value out of
+ * range: nothing changes then. */
+int kui_set_choices(kui_ui *ui, const struct kui_choices *c);
+/* The choices stored, or the defaults (dark, blue, 100%, Monday, dmy,
+ * Celsius) if none were. Never NULL. */
+const struct kui_choices *kui_get_choices(const kui_ui *ui);
+
 /* Points to pixels at the current scale. */
 int32_t kui_px(const kui_ui *ui, int32_t points);
 
@@ -460,6 +492,16 @@ struct kui_setter {
  * element, its rectangle in that surface, and the theme. `version` is the
  * program's count of changes to what it draws: when it changes, the
  * element is redrawn even if nothing else did. */
+/* For painters: the font of a token in `theme` at `scale` (what the
+ * toolkit itself draws that token's text with), and a token's colour.
+ * A painter that uses these follows the person's theme, accent, text
+ * size and scale (K481). */
+const struct gfx_font *kui_theme_font(const struct kui_theme *theme, enum kui_font_token f,
+                                      uint32_t scale);
+uint32_t kui_theme_color(const struct kui_theme *theme, enum kui_color_token c);
+/* Points to pixels for a painter: (points * scale + 50) / 100, as kui_px. */
+int32_t kui_scaled(int32_t points, uint32_t scale);
+
 struct kui_painter {
     void   (*paint)(void *user, struct gfx_surface *s, struct gfx_rect r,
                     const struct kui_theme *theme, uint32_t scale);
@@ -1262,6 +1304,10 @@ struct kui_app_def {
      * its timers; a negative return stops the app (kui_app_create returns
      * it) */
     int         (*setup)(struct kui_app *app, void *user);
+    /* K481: when the person's choices change (kui_app_follow), update
+     * gets this message (source PROGRAM), to re-read kui_get_choices;
+     * 0: none (the view is described again all the same) */
+    uint32_t      choices_msg;
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if
@@ -1269,6 +1315,25 @@ struct kui_app_def {
 int kui_run(const char *title, void *state, size_t state_size, kui_view_fn view,
             kui_update_fn update);
 int kui_run_app(const struct kui_app_def *def);
+/* The system's theme for dark or light (Kovalen only, with kui_run): the
+ * dark one compiled in, the light one read from /res/themes/light.theme
+ * once (the dark one, said once, if that file is broken). What kui_run
+ * passes to kui_app_follow; self-tests use it to draw an app the way a
+ * person who chose light sees it. Never NULL. */
+const struct kui_theme *kui_system_theme(bool dark);
+
+/*
+ * Follow the person's choices (K481; kui_run calls it, and tests do):
+ * the theme becomes `system_theme` (the system's dark or light theme;
+ * NULL: the built-in dark one) in their accent - unless the app gave its
+ * own (kui_app_def.theme), which it keeps - and then, over either, their
+ * text size and reduced motion; the scale becomes theirs unless the app
+ * fixed one (kui_app_def.scale); the focus ring and the choices are
+ * stored (kui_get_choices). The view is described again, and update gets
+ * choices_msg. Returns the scale now in use, or -EINVAL (bad choices:
+ * nothing changed).
+ */
+int kui_app_follow(kui_app *app, const struct kui_choices *c, const struct kui_theme *system_theme);
 
 /* Inside update (or anywhere on the UI thread). */
 void kui_quit(kui_app *app, int code);

@@ -96,6 +96,8 @@ enum wm_event_type {
     WM_EVENT_DRAG_LEAVE,    /* ... they went away (or the drag was cancelled) */
     WM_EVENT_DROP,          /* ... they were dropped here: copy or move them */
     WM_EVENT_DRAG_DONE,     /* a drag we started is over (drag.result)      */
+    WM_EVENT_SETTINGS,      /* the person's system-wide choices changed:
+                               wm_system_choices (window NULL)          */
 };
 
 /* WM_EVENT_DRAG_*: what is dragged and where. `paths` (count of them,
@@ -191,6 +193,12 @@ int wm_window_set_fullscreen(struct wm_window *window, bool on);
 
 /* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
 int wm_window_set_title(struct wm_window *window, const char *title);
+
+/* Ask for the contents at a new size (pixels): a WM_EVENT_RESIZE answers
+ * if it changed. The desktop keeps the window on the screen, and leaves a
+ * maximized or full-screen one as it is. 0 when standalone (the window is
+ * the screen). -EINVAL for a size below WM_WINDOW_MIN_SIDE. */
+int wm_window_set_size(struct wm_window *window, int32_t width, int32_t height);
 
 /* Wait up to timeout_ms (0: just look; TIMEOUT_FOREVER) for an event.
  * 1 (an event in *out), 0 (timeout), or a negative error. */
@@ -315,5 +323,15 @@ bool wm_standalone(void);
 /* The screen's size, and the height above the taskbar (the whole screen
  * when standalone). Valid once a window is open. */
 void wm_screen_size(int32_t *width, int32_t *height, int32_t *work_height);
+
+/* The person's system-wide choices (system_prefs.h) as the desktop sent
+ * them last; WM_EVENT_SETTINGS says they changed. False when standalone
+ * (no desktop to ask): read them with system_choices_load() then. */
+bool wm_system_choices(struct system_choices *out);
+
+/* Connect to the desktop now (or take the screen when there is none), as
+ * the first wm_window_open would: to know wm_system_choices before
+ * working out a window's size. 0, or the error the open would give. */
+int wm_connect(void);
 
 #endif

@@ -168,6 +168,8 @@ struct kui_ui {
     int32_t  grab;                      /* a splitter: where it was taken, in
                                            pixels from its leading edge       */
     bool     focus_visible;             /* the ring: keyboard use, not clicks */
+    bool     focus_always;              /* the person's choice (K481): it stays */
+    struct kui_choices choices;         /* the person's (K481): kui_set_choices */
     bool     window_active;
 
     /* time (kui_tick; TK3): the caret's blink, spinners, double-clicks */

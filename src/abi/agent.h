@@ -238,6 +238,34 @@ _Static_assert(sizeof(struct agent_record) == 256, "struct agent_record is ABI")
 
 /* ---- names and grants as text (the `agents` program, the fuzzer) --------- */
 
+/* A state and a record's kind in one word, as `agents` and Settings show
+ * them (and `agents report` writes them). */
+static inline const char *agent_state_name(uint32_t state)
+{
+    return state == AGENT_STATE_ACTIVE ? "active" : state == AGENT_STATE_PAUSED ? "paused"
+         : state == AGENT_STATE_STOPPED ? "stopped" : "?";
+}
+
+static inline const char *agent_record_kind_name(uint32_t kind)
+{
+    switch (kind) {
+    case AGENT_RECORD_CREATED: return "created";
+    case AGENT_RECORD_STARTED: return "started";
+    case AGENT_RECORD_PAUSED:  return "paused";
+    case AGENT_RECORD_RESUMED: return "resumed";
+    case AGENT_RECORD_STOPPED: return "stopped";
+    case AGENT_RECORD_REMOVED: return "removed";
+    case AGENT_RECORD_GRANTED: return "granted";
+    case AGENT_RECORD_REVOKED: return "revoked";
+    case AGENT_RECORD_EXPIRED: return "expired";
+    case AGENT_RECORD_CLOSED:  return "closed";
+    case AGENT_RECORD_FILE:    return "file";
+    case AGENT_RECORD_NET:     return "net";
+    case AGENT_RECORD_CALL:    return "call";
+    default:                   return "record";
+    }
+}
+
 /* a-z 0-9 first, then a-z 0-9 - _; 1..AGENT_NAME_MAX - 1 bytes. */
 static inline bool agent_name_ok(const char *name)
 {

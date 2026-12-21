@@ -150,16 +150,34 @@ void cal_month_step(int32_t *year, int *month, int n)
     *month = d.month;
 }
 
-struct cal_date cal_grid_start(int32_t year, int month)
+struct cal_date cal_week_start(struct cal_date d, unsigned week_start)
+{
+    if (week_start < 1 || week_start > 7)
+        week_start = 1;
+    unsigned column = ((unsigned)cal_weekday(d) + 7 - week_start) % 7;
+    return cal_add_days(d, -(int64_t)column);
+}
+
+struct cal_date cal_grid_start_from(int32_t year, int month, unsigned week_start)
+{
+    return cal_week_start(cal_date_make(year, month, 1), week_start);
+}
+
+int cal_grid_rows_from(int32_t year, int month, unsigned week_start)
 {
     int64_t first = cal_day_number(cal_date_make(year, month, 1));
-    return cal_from_day_number(first - (cal_weekday_of_day(first) - 1));
+    int64_t lead = first - cal_day_number(cal_grid_start_from(year, month, week_start));
+    return (int)((lead + cal_days_in_month(year, month) + 6) / 7);
+}
+
+struct cal_date cal_grid_start(int32_t year, int month)
+{
+    return cal_grid_start_from(year, month, 1);
 }
 
 int cal_grid_rows(int32_t year, int month)
 {
-    int lead = cal_weekday(cal_date_make(year, month, 1)) - 1;
-    return (lead + cal_days_in_month(year, month) + 6) / 7;
+    return cal_grid_rows_from(year, month, 1);
 }
 
 /* ------------------------------------------------------------- names -- */

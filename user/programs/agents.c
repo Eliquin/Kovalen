@@ -34,32 +34,6 @@ static struct agent_info infos[AGENTS_MAX];
 static struct agent_grant grants[AGENT_GRANTS_MAX];
 static struct agent_record records[AGENT_RECORDS_KEPT];
 
-static const char *state_name(uint32_t state)
-{
-    return state == AGENT_STATE_ACTIVE ? "active" : state == AGENT_STATE_PAUSED ? "paused"
-         : state == AGENT_STATE_STOPPED ? "stopped" : "?";
-}
-
-static const char *kind_name(uint32_t kind)
-{
-    switch (kind) {
-    case AGENT_RECORD_CREATED: return "created";
-    case AGENT_RECORD_STARTED: return "started";
-    case AGENT_RECORD_PAUSED:  return "paused";
-    case AGENT_RECORD_RESUMED: return "resumed";
-    case AGENT_RECORD_STOPPED: return "stopped";
-    case AGENT_RECORD_REMOVED: return "removed";
-    case AGENT_RECORD_GRANTED: return "granted";
-    case AGENT_RECORD_REVOKED: return "revoked";
-    case AGENT_RECORD_EXPIRED: return "expired";
-    case AGENT_RECORD_CLOSED:  return "closed";
-    case AGENT_RECORD_FILE:    return "file";
-    case AGENT_RECORD_NET:     return "net";
-    case AGENT_RECORD_CALL:    return "call";
-    default:                   return "record";
-    }
-}
-
 /* What an error means here, in words. */
 static void explain(const char *what, long err)
 {
@@ -106,7 +80,7 @@ static int show_list(void)
            "RECORDS", "REFUSED");
     for (long i = 0; i < n && i < AGENTS_MAX; i++) {
         const struct agent_info *a = &infos[i];
-        printf("%-20s %-8s %6u %9u %7u %9lu %8lu\n", a->name, state_name(a->state), a->owner_uid,
+        printf("%-20s %-8s %6u %9u %7u %9lu %8lu\n", a->name, agent_state_name(a->state), a->owner_uid,
                a->processes, a->grants, (unsigned long)a->records, (unsigned long)a->refusals);
     }
     return 0;
@@ -150,7 +124,7 @@ static int show_records(uint32_t id, long count)
             time_format(&dt, when);
         }
         printf("%s #%lu %-8s pid %-4ld %s%s%s%s\n", when, (unsigned long)r->seq,
-               kind_name(r->kind), (long)r->pid, r->target, r->target[0] ? ": " : "", r->detail,
+               agent_record_kind_name(r->kind), (long)r->pid, r->target, r->target[0] ? ": " : "", r->detail,
                r->result < 0 ? " [refused]" : "");
     }
     if (n == 0)
@@ -176,7 +150,7 @@ static int report(void)
         const struct agent_info *a = &infos[i];
         printf("agent v%u id=%u name=%s owner=%u state=%s processes=%u grants=%u records=%lu "
                "lost=%lu refused=%lu created=%ld\n", a->version, a->id, a->name, a->owner_uid,
-               state_name(a->state), a->processes, a->grants, (unsigned long)a->records,
+               agent_state_name(a->state), a->processes, a->grants, (unsigned long)a->records,
                (unsigned long)a->records_lost, (unsigned long)a->refusals, (long)a->created);
         long g = agent_grants(a->id, grants, AGENT_GRANTS_MAX);
         for (long j = 0; j < g && j < AGENT_GRANTS_MAX; j++) {

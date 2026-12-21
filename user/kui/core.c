@@ -214,6 +214,7 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
     }
     ui->window_active = true;
     ui->everything = true;
+    ui->choices = *kui_get_choices(NULL);
     gfx_damage_init(&ui->damage, gfx_rect_make(0, 0, 0, 0));
     *out = ui;
     return 0;
@@ -274,6 +275,39 @@ void kui_set_scale(kui_ui *ui, uint32_t percent)
 uint32_t kui_scale(const kui_ui *ui)
 {
     return ui->scale;
+}
+
+void kui_set_focus_always(kui_ui *ui, bool on)
+{
+    if (ui->focus_always == on)
+        return;
+    ui->focus_always = on;
+    if (on)
+        ui->focus_visible = true;
+    gfx_damage_all(&ui->damage);
+}
+
+static const struct kui_choices default_choices = {
+    .size = sizeof(struct kui_choices), .dark = true, .accent = 0, .scale = 100,
+    .text_size = 100, .week_start = 1, .date_format = KUI_DATE_DMY,
+    .temperature = KUI_TEMP_CELSIUS,
+};
+
+int kui_set_choices(kui_ui *ui, const struct kui_choices *c)
+{
+    if (ui == NULL || c == NULL || c->size != sizeof *c || c->accent >= KUI_ACCENT_COUNT ||
+        c->scale < 100 || c->scale > 400 || c->text_size < 100 || c->text_size > 200 ||
+        c->week_start < 1 || c->week_start > 7 || c->date_format > KUI_DATE_YMD ||
+        c->temperature > KUI_TEMP_FAHRENHEIT)
+        return -EINVAL;
+    ui->choices = *c;
+    kui_set_focus_always(ui, c->focus_always);
+    return 0;
+}
+
+const struct kui_choices *kui_get_choices(const kui_ui *ui)
+{
+    return ui != NULL ? &ui->choices : &default_choices;
 }
 
 /* --------------------------------------------------- building a frame -- */
@@ -2472,7 +2506,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     case KUI_EV_MODIFIERS:
         break;
     case KUI_EV_POINTER_DOWN: {
-        ui->focus_visible = false;
+        ui->focus_visible = ui->focus_always;
         ui->press_mods = e->modifiers;
         tip_hide(ui);
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */

@@ -294,6 +294,13 @@ In short:
   layout, input, meaning tree, kui_act) with host tests, two fuzzers
   and the kernel test the_toolkit_draws_its_sample_as_on_the_host.
   PLAN.md's TK1 entry has the details and what is left for TK2.
+- **K481, the system-wide settings** (wip/kui-tk5, December 2026): the
+  `system` settings domain (theme, accent, scale, text size, motion,
+  focus ring, week start, date format, temperature, agent requests),
+  Settings > Appearance, Accessibility, Region and AI and agents, and
+  WM_EV_SETTINGS / WM_SET_SIZE; kui apps follow while running. Next, in
+  the owner's order: TK5 (portal service, file chooser and root dialog
+  as system windows, agent requests), then TK6 (Lua). Open: K482, K483.
 - docs/AI.md (the owner's human-AI plan) is planning only; its Stage 1
   assessment is filled in folder by folder during the pass.
 

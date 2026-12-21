@@ -262,7 +262,7 @@ static struct cal_date today(void)
 static void refresh(void)
 {
     store_open();
-    int64_t first = cal_day_number(cal_grid_start(cp.year, cp.month));
+    int64_t first = cal_day_number(cal_grid_start_from(cp.year, cp.month, desktop.choices.week_start));
     cal_busy_days(store.events, store.count, first, GRID_ROWS * 7, cp.busy);
     int64_t day = cal_day_number(cp.sel);
     cp.agenda_count = cal_occurrences(store.events, store.count, day, day, cp.agenda, AGENDA_MAX);
@@ -369,7 +369,7 @@ static void draw_nav(struct gfx_surface *s, const struct palette *pal)
 static void draw_days(struct gfx_surface *s, const struct palette *pal)
 {
     struct cal_date now = today();
-    int64_t first = cal_day_number(cal_grid_start(cp.year, cp.month));
+    int64_t first = cal_day_number(cal_grid_start_from(cp.year, cp.month, desktop.choices.week_start));
     int64_t today_day = cal_day_number(now), sel_day = cal_day_number(cp.sel);
     if (cp.week_numbers) {
         struct gfx_rect wh = weeknum_header();
@@ -379,9 +379,12 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
     }
     for (int i = 0; i < 7; i++) {
         struct gfx_rect r = cell_rect(i);
+        /* the person's first day of the week first (Settings > Region) */
         static const char *const initials[] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+        unsigned weekday = system_column_weekday((unsigned)i, desktop.choices.week_start);
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(r.x, grid_top(), r.w, DAYS_H),
-                         initials[i], GFX_ALIGN_CENTER, i >= 5 ? pal->faded : pal->dim);
+                         initials[weekday - 1], GFX_ALIGN_CENTER,
+                         weekday >= 6 ? pal->faded : pal->dim);
     }
     for (int i = 0; i < GRID_ROWS * 7; i++) {
         int64_t day = first + i;
@@ -389,7 +392,11 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         struct gfx_rect r = cell_rect(i);
         if (i % 7 == 0 && cp.week_numbers) {
             char wk[4];
-            snprintf(wk, sizeof wk, "%d", cal_iso_week(d, NULL));
+            /* the row's Thursday decides its ISO week, whatever day the
+             * row starts on */
+            struct cal_date thursday =
+                cal_add_days(d, system_weekday_column(4, desktop.choices.week_start));
+            snprintf(wk, sizeof wk, "%d", cal_iso_week(thursday, NULL));
             gfx_draw_text_in(s, desktop.font_small,
                              gfx_rect_make(content().x + 8, r.y, WEEKNUM_W, r.h - 4), wk,
                              GFX_ALIGN_CENTER, pal->faded);
@@ -483,8 +490,9 @@ static void draw_agenda(struct gfx_surface *s, const struct palette *pal)
     if (cal_same(cp.sel, now))
         snprintf(head, sizeof head, "Today");
     else
-        snprintf(head, sizeof head, "%s %u %s", cal_weekday_name(cal_weekday(cp.sel)), cp.sel.day,
-                 cal_month_name(cp.sel.month));
+        system_date_text(head, sizeof head, desktop.choices.date_format,
+                         cal_weekday_name(cal_weekday(cp.sel)), cp.sel.year, cp.sel.month,
+                         cp.sel.day, cal_month_name(cp.sel.month), false);
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(c.x + 12, top, c.w - 100, AGENDA_HEAD_H),
                      head, GFX_ALIGN_LEFT, pal->plain);
     if (today_shown()) {
@@ -745,7 +753,7 @@ static void click(enum part p, int i)
     case P_NEXT: step(1); break;
     case P_CELL:
         if (cp.zoom == 0) {
-            int64_t first = cal_day_number(cal_grid_start(cp.year, cp.month));
+            int64_t first = cal_day_number(cal_grid_start_from(cp.year, cp.month, desktop.choices.week_start));
             cp.ring = false;
             select_day(cal_from_day_number(first + i));
         } else {
@@ -889,6 +897,12 @@ static bool calendar_key(const struct input_event *e)
 static void calendar_closed(void)
 {
     damage(bar_clock_rect());
+}
+
+void calendar_choices_changed(void)
+{
+    if (popup.kind == POPUP_CALENDAR)
+        refresh();                      /* the grid's first day may have moved */
 }
 
 void calendar_toggle(void)

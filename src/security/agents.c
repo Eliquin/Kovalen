@@ -130,26 +130,6 @@ static struct wait_queue expiry_queue = WAIT_QUEUE_INIT(expiry_queue, "agent gra
 static bool            expiry_started;
 static struct spinlock expiry_lock = SPINLOCK_INIT("agent grants ending");
 
-static const char *record_kind_name(uint32_t kind)
-{
-    switch (kind) {
-    case AGENT_RECORD_CREATED:  return "created";
-    case AGENT_RECORD_STARTED:  return "started";
-    case AGENT_RECORD_PAUSED:   return "paused";
-    case AGENT_RECORD_RESUMED:  return "resumed";
-    case AGENT_RECORD_STOPPED:  return "stopped";
-    case AGENT_RECORD_REMOVED:  return "removed";
-    case AGENT_RECORD_GRANTED:  return "granted";
-    case AGENT_RECORD_REVOKED:  return "revoked";
-    case AGENT_RECORD_EXPIRED:  return "expired";
-    case AGENT_RECORD_CLOSED:   return "closed";
-    case AGENT_RECORD_FILE:     return "file";
-    case AGENT_RECORD_NET:      return "net";
-    case AGENT_RECORD_CALL:     return "call";
-    default:                    return "record";
-    }
-}
-
 static const char *right_name(uint32_t right)
 {
     if (right & AGENT_RIGHT_WRITE)
@@ -1418,7 +1398,7 @@ size_t agent_record_format(const struct agent_record *r, const char *name, char 
                              "%s v%u seq=%lu agent=%s id=%u uid=%u pid=%ld kind=%s right=%s "
                              "result=%d approval=%s grant=%u detail=\"%s\" target=\"%s\"\n",
                              when, r->version, (unsigned long)r->seq, name, r->agent, r->uid,
-                             (long)r->pid, record_kind_name(r->kind), right_name(r->right),
+                             (long)r->pid, agent_record_kind_name(r->kind), right_name(r->right),
                              r->result, approval, r->grant, r->detail, r->target);
 }
 

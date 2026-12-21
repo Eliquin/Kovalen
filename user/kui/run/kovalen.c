@@ -18,13 +18,24 @@
  * focus. The clipboard is the session's (clipboard.h). Standalone (no
  * desktop) the pipe can't be watched, so the loop sleeps at most 50 ms
  * while it waits - a post then waits that long at most.
+ *
+ * THE PERSON'S CHOICES (K481): dark or light, the accent, the scale, the
+ * text size, reduced motion, the focus ring, the week and dates. The
+ * desktop sends them when the program connects and when they change
+ * (WM_EVENT_SETTINGS); kui_app_follow restyles the app, and the window
+ * is asked for its new size in pixels when the scale changed, so it
+ * keeps its size in points. Standalone, they are read from the settings
+ * file once (system_choices_load).
  */
 #include "kui/internal.h"
 #include "wm/wm.h"
 #include "wm/cursor.h"
 #include "clipboard.h"
+#include "system_prefs.h"
+#include "gfx/system.h"
 
 #define STANDALONE_NAP_MS 50
+#define LIGHT_THEME_PATH  "/res/themes/light.theme"
 
 struct runner {
     kui_app *app;
@@ -32,6 +43,8 @@ struct runner {
     int wake_pipe[2];                   /* [0] watched, [1] written by posts  */
     uint32_t cursor;
     bool alt_alone;                     /* left Alt is down, nothing else yet  */
+    uint32_t serial;                    /* the choices followed (K481)         */
+    uint32_t scale;                     /* ... and the scale they gave         */
 };
 
 /* ------------------------------------------------------------- the platform -- */
@@ -277,6 +290,78 @@ static void set_cursor(struct runner *r)
         r->cursor = shape;
 }
 
+/* ------------------------------------------------- the person's choices -- */
+
+/* The system theme for dark or light. The dark one is compiled in; the
+ * light one is read from /res once. If that fails - a broken image - the
+ * dark one is used and the reason said once, rather than no window. */
+const struct kui_theme *kui_system_theme(bool dark)
+{
+    static struct kui_theme light;
+    static int light_state;             /* 0 not read yet, 1 read, -1 failed */
+    if (dark)
+        return kui_theme_builtin();
+    if (light_state == 0) {
+        uint8_t *data = NULL;
+        size_t size = 0;
+        int e = gfx_file_read_all(LIGHT_THEME_PATH, KUI_THEME_FILE_MAX, &data, &size);
+        struct kui_theme_error err = { 0 };
+        if (e == 0) {
+            e = kui_theme_parse((const char *)data, size, kui_theme_builtin(), &light, &err);
+            memory_unmap(data);         /* gfx_file_read_all's memory */
+        }
+        light_state = e == 0 ? 1 : -1;
+        if (e < 0)
+            printf("kui: %s: %s (error %d, line %u): the dark theme is used\n",
+                   LIGHT_THEME_PATH, err.message[0] != '\0' ? err.message : "not read", e,
+                   (unsigned)err.line);
+    }
+    return light_state > 0 ? &light : kui_theme_builtin();
+}
+
+static void to_kui(const struct system_choices *s, struct kui_choices *k)
+{
+    *k = (struct kui_choices){
+        .size = sizeof *k, .dark = s->dark != 0, .accent = s->accent, .scale = s->scale,
+        .text_size = s->text_size, .reduce_motion = s->reduce_motion != 0,
+        .focus_always = s->focus_always != 0, .week_start = s->week_start,
+        .date_format = s->date_format, .temperature = s->temperature,
+    };
+}
+
+/* Follow the choices if they are new. True if the app was restyled. */
+static bool follow(struct runner *r, bool first)
+{
+    struct system_choices c;
+    if (!wm_system_choices(&c)) {
+        if (!first)
+            return false;               /* standalone: read once, at the start */
+        system_choices_load(&c);
+    }
+    if (!first && c.serial == r->serial)
+        return false;
+    struct kui_choices k;
+    to_kui(&c, &k);
+    int scale = kui_app_follow(r->app, &k, kui_system_theme(k.dark));
+    if (scale < 0)
+        return false;                   /* the desktop's are checked: not reached */
+    r->serial = c.serial;
+    if (!first && r->window != NULL && (uint32_t)scale != r->scale && r->scale != 0) {
+        /* Keep the size in points: the contents grow or shrink with it. */
+        struct gfx_surface *s = wm_window_surface(r->window);
+        int64_t w = (int64_t)s->width * scale / r->scale;
+        int64_t h = (int64_t)s->height * scale / r->scale;
+        if (w < WM_WINDOW_MIN_SIDE) w = WM_WINDOW_MIN_SIDE;
+        if (h < WM_WINDOW_MIN_SIDE) h = WM_WINDOW_MIN_SIDE;
+        if (w > WM_WINDOW_MAX_SIDE) w = WM_WINDOW_MAX_SIDE;
+        if (h > WM_WINDOW_MAX_SIDE) h = WM_WINDOW_MAX_SIDE;
+        (void)wm_window_set_size(r->window, (int32_t)w, (int32_t)h);  /* a hint: the
+                                           layout fits whatever size comes */
+    }
+    r->scale = (uint32_t)scale;
+    return true;
+}
+
 /* ------------------------------------------------------------- the loop -- */
 
 int kui_run_app(const struct kui_app_def *def)
@@ -287,9 +372,16 @@ int kui_run_app(const struct kui_app_def *def)
     int e = kui_app_create(def, &r.app);
     if (e < 0)
         return e;
-    uint32_t scale = def->scale != 0 ? def->scale : 100;
-    int32_t w = (def->width > 0 ? def->width : 640) * (int32_t)scale / 100;
-    int32_t h = (def->height > 0 ? def->height : 400) * (int32_t)scale / 100;
+    /* Connect first (wm_connect), so the person's choices are known
+     * before the window's size is worked out. */
+    e = wm_connect();
+    if (e < 0) {
+        kui_app_destroy(r.app);
+        return e;
+    }
+    follow(&r, true);
+    int32_t w = (def->width > 0 ? def->width : 640) * (int32_t)r.scale / 100;
+    int32_t h = (def->height > 0 ? def->height : 400) * (int32_t)r.scale / 100;
     r.window = wm_window_open(def->title != NULL ? def->title : "", w, h,
                               def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
     if (r.window == NULL) {
@@ -365,6 +457,10 @@ int kui_run_app(const struct kui_app_def *def)
             break;
         case WM_EVENT_GONE:
             kui_quit(r.app, 0);
+            break;
+        case WM_EVENT_SETTINGS:
+            if (follow(&r, false))
+                all = true;
             break;
         default:
             break;

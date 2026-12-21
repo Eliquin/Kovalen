@@ -28,13 +28,14 @@
 #include "kui/kui.h"
 #include "look/look.h"
 #include "gfx/font.h"
+#include "system_prefs.h"
 
 /* ------------------------------------------------------------ model.c -- */
 
 enum view { VIEW_MONTH, VIEW_WEEK, VIEW_DAY, VIEW_COUNT };
 
-/* The Monday of the week d is in. */
-struct cal_date calapp_week_start(struct cal_date d);
+/* Weeks follow the person's first day (K481): cal_week_start,
+ * cal_grid_start_from and cal_grid_rows_from (calendar.h). */
 /* d moved by n months, weeks or days, as the view's arrows do. */
 struct cal_date calapp_step(struct cal_date d, enum view v, int n);
 /* Minutes rounded to the nearest quarter hour (drag and drop). */
@@ -125,7 +126,15 @@ struct calapp {
     int                 now_minute;
     bool                week_numbers;
     int32_t             scroll;         /* week/day view: pixels from 00:00 */
-    int32_t             width, height;  /* the window, as last described   */
+    int32_t             width, height;  /* the window, as last described
+                                           (points)                        */
+    /* The person's look and week (K481), from the toolkit at each view:
+     * the body's painter draws in the theme's colours at the scale. */
+    const struct kui_theme *theme;
+    uint32_t            scale;          /* per cent                        */
+    int32_t             px_width, px_height;    /* the window, in pixels   */
+    unsigned            week_start;     /* ISO weekday                     */
+    unsigned            date_format;    /* KUI_DATE_...                    */
 
     char                search[FIELD_MAX];
 
@@ -151,7 +160,11 @@ struct calapp {
 
 extern struct calapp app;
 
-/* views.c */
+/* views.c. Sizes are in points; PX makes them pixels at the scale, INK
+ * and FONT give the theme's colour and font tokens. */
+#define PX(n)       kui_scaled((n), app.scale)
+#define INK(token)  kui_theme_color(app.theme, KUI_C_##token)
+#define FONT(token) kui_theme_font(app.theme, KUI_F_##token, app.scale)
 #define TOOLBAR_H   56
 #define HOUR_H      44
 #define GUTTER_W    56

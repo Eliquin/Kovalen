@@ -124,6 +124,8 @@ enum wm_request {
     WM_FULLSCREEN,      /* 22: the whole screen for our window, or back     */
     /* Big drags (December 2026, K263). */
     WM_DRAG_START_SHARED, /* 23: WM_DRAG_START with its paths in shared memory */
+    /* A window's contents at a new size (December 2026, K481). */
+    WM_SET_SIZE,        /* 24: struct wm_set_size                          */
 };
 
 struct wm_hello {
@@ -284,6 +286,19 @@ struct wm_flip {
  * resizable, or not ours; standalone the window is the screen already.
  * The window list shows it as WM_STATE_FULLSCREEN.
  */
+/*
+ * WM_SET_SIZE: our window's contents at this size (pixels) - when the
+ * person's scale changes (K481), a window keeps its size in points. The
+ * desktop keeps the top left where it is, and holds the window inside
+ * the screen as it does a new one; a maximized, snapped or full-screen
+ * window keeps the size it has. The answer is a WM_EV_RESIZE (as for any
+ * resize), or nothing if the size did not change.
+ */
+struct wm_set_size {
+    struct wm_header header;        /* window = one of ours                  */
+    int32_t width, height;          /* the contents, WM_WINDOW_MIN_SIDE..    */
+};
+
 struct wm_fullscreen {
     struct wm_header header;        /* window = one of ours                  */
     uint32_t on;                    /* 1: full screen; 0: back               */
@@ -556,6 +571,8 @@ enum wm_event_kind {
     /* Window-list overflow marker (December 2026, K123). */
     WM_EV_WINDOW_LIST_OVERFLOW, /* 125: change events we watch were lost:
                                    list the windows again              */
+    /* The person's system-wide choices (December 2026, K481). */
+    WM_EV_SETTINGS,         /* 126: they changed (struct wm_ev_settings) */
 };
 
 struct wm_ev_welcome {
@@ -566,6 +583,44 @@ struct wm_ev_welcome {
     uint32_t refresh_mhz;           /* the screen's refresh rate, in 1/1000 Hz
                                        (60000 = 60 Hz): the desktop composes
                                        at most this often                  */
+};
+
+/*
+ * The person's system-wide choices as programs follow them (K481; the
+ * keys and what they mean are in user/include/system_prefs.h): the
+ * desktop reads the "system" settings, settles "automatic" into dark or
+ * light by the hour, and sends this. `serial` grows by one at each
+ * change, so a program can tell a new value from a repeat. `reserved`
+ * is zero.
+ */
+struct system_choices {
+    uint32_t serial;
+    uint8_t  dark;                  /* 1 dark, 0 light                   */
+    uint8_t  accent;                /* 0 blue ... 7 graphite             */
+    uint16_t scale;                 /* 100..200 per cent, steps of 25    */
+    uint16_t text_size;             /* 100, 125 or 150 per cent          */
+    uint8_t  reduce_motion, focus_always;
+    uint8_t  week_start;            /* ISO weekday: 1 Monday, 6, 7 Sunday */
+    uint8_t  date_format;           /* 0 dmy, 1 mdy, 2 ymd               */
+    uint8_t  temperature;           /* 0 Celsius, 1 Fahrenheit           */
+    uint8_t  agent_requests;        /* 0 ask, 1 never                    */
+    uint8_t  reserved[4];
+};
+_Static_assert(sizeof(struct system_choices) == 20, "the choices are part of the protocol");
+
+/*
+ * WM_EV_SETTINGS: the person's choices. Sent right after WM_EV_WELCOME
+ * (so the first window is already drawn their way: the library waits
+ * for it while connecting), and again when the person changes one (in Settings,
+ * or "automatic" turned dark or light at its hour). Sent to every
+ * connected program, once per change (choices.serial grows); a program
+ * whose port is full misses it and gets the next one, which carries
+ * everything, so nothing is lost but a step. A program refuses choices
+ * that are not system_choices_valid and keeps what it had.
+ */
+struct wm_ev_settings {
+    struct wm_header      header;
+    struct system_choices choices;
 };
 
 struct wm_ev_created {
@@ -776,6 +831,8 @@ int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char
 
 _Static_assert(sizeof(struct wm_drag_data) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_create) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_settings) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_set_size) == 16, "message layout");
 _Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_present) <= PORT_MESSAGE_MAX, "message too big");

@@ -84,6 +84,89 @@ static void check_refused(const char *text, uint32_t line, const char *why)
     CHECK(memcmp(&out, &before, sizeof out) == 0, "%s: output changed on refusal", why);
 }
 
+/* ---- K481: the person's choices over a system theme ---- */
+
+static void test_choices(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    /* names: unique, found again, the end refused */
+    for (uint32_t i = 0; i < KUI_ACCENT_COUNT; i++) {
+        const char *name = kui_accent_name(i);
+        CHECK(name != NULL && kui_accent_find(name) == (int)i, "accent %u's name", i);
+    }
+    CHECK(kui_accent_name(KUI_ACCENT_COUNT) == NULL, "a name past the end");
+    CHECK(kui_accent_find("chartreuse") == -1 && kui_accent_find(NULL) == -1, "unknown found");
+    CHECK(strcmp(kui_accent_name(0), "blue") == 0, "accent 0 is not blue");
+    /* the swatches Settings shows: blue is the built-in accent, each other
+     * its dark accent (what kui_theme_set_accent puts in on dark) */
+    CHECK(kui_accent_swatch(0) == dark->color[KUI_C_ACCENT] &&
+          kui_accent_swatch(KUI_ACCENT_COUNT) == dark->color[KUI_C_ACCENT], "blue's swatch");
+    for (uint32_t i = 1; i < KUI_ACCENT_COUNT; i++) {
+        struct kui_theme w = *dark;
+        CHECK(kui_theme_set_accent(&w, i, true) == 0 &&
+              kui_accent_swatch(i) == w.color[KUI_C_ACCENT], "accent %u's swatch", i);
+    }
+
+    /* blue is the themes' own: nothing changes */
+    struct kui_theme t = *dark;
+    CHECK(kui_theme_set_accent(&t, 0, true) == 0 && memcmp(&t, dark, sizeof t) == 0,
+          "blue changed the dark theme");
+    t = *dark;
+    CHECK(kui_theme_set_accent(&t, KUI_ACCENT_COUNT, true) == -EINVAL &&
+          memcmp(&t, dark, sizeof t) == 0, "accent past the end taken");
+
+    /* every other accent: the measured promises, and only the accent's
+     * tokens change, the selections keeping the theme's alpha */
+    for (uint32_t i = 1; i < KUI_ACCENT_COUNT; i++)
+        for (int d = 0; d < 2; d++) {
+            const struct kui_theme *base = d ? dark : light;
+            t = *base;
+            CHECK(kui_theme_set_accent(&t, i, d) == 0, "accent %u refused", i);
+            double on = contrast(t.color[KUI_C_ON_ACCENT], t.color[KUI_C_ACCENT]);
+            double link = contrast(t.color[KUI_C_LINK], t.color[KUI_C_WINDOW]);
+            CHECK(on >= (d ? 4.0 : 5.0), "%s %s: white on the accent %.2f", kui_accent_name(i),
+                  d ? "dark" : "light", on);
+            CHECK(link >= 4.5, "%s %s: link on the window %.2f", kui_accent_name(i),
+                  d ? "dark" : "light", link);
+            CHECK(t.color[KUI_C_ACCENT] != base->color[KUI_C_ACCENT], "%s unchanged",
+                  kui_accent_name(i));
+            static const enum kui_color_token keep_alpha[] = {
+                KUI_C_FOCUS_RING, KUI_C_ROW_SELECTED, KUI_C_TILE_SELECTED, KUI_C_TEXT_SELECTION };
+            for (size_t k = 0; k < sizeof keep_alpha / sizeof keep_alpha[0]; k++) {
+                uint32_t c = t.color[keep_alpha[k]], b = base->color[keep_alpha[k]];
+                CHECK((c >> 24) == (b >> 24) && (c & 0xFFFFFF) == (t.color[KUI_C_ACCENT] & 0xFFFFFF),
+                      "%s: %s", kui_accent_name(i), kui_color_name(keep_alpha[k]));
+            }
+            int changed = 0;
+            for (int c = 0; c < KUI_COLOR_COUNT; c++)
+                changed += t.color[c] != base->color[c];
+            CHECK(changed <= 9, "%s changed %d colours", kui_accent_name(i), changed);
+            CHECK(memcmp(t.size, base->size, sizeof t.size) == 0 &&
+                  memcmp(t.font, base->font, sizeof t.font) == 0, "accent touched sizes");
+        }
+
+    /* text size: 125% and 150% of every font, clamped at both ends */
+    t = *dark;
+    kui_theme_set_text_size(&t, 125);
+    CHECK(t.font[KUI_F_BODY].size == 16 && t.font[KUI_F_CAPTION].size == 14 &&
+          t.font[KUI_F_TITLE].size == 25, "125%%: %u %u %u", t.font[KUI_F_BODY].size,
+          t.font[KUI_F_CAPTION].size, t.font[KUI_F_TITLE].size);
+    t = *dark;
+    kui_theme_set_text_size(&t, 50);
+    CHECK(memcmp(&t, dark, sizeof t) == 0, "below 100%% changed the fonts");
+    t = *dark;
+    t.font[KUI_F_DISPLAY].size = KUI_THEME_FONT_MAX;
+    kui_theme_set_text_size(&t, 900);
+    CHECK(t.font[KUI_F_BODY].size == 26 && t.font[KUI_F_DISPLAY].size == KUI_THEME_FONT_MAX,
+          "above 200%% not clamped: %u %u", t.font[KUI_F_BODY].size, t.font[KUI_F_DISPLAY].size);
+
+    /* reduce motion: every motion 0, nothing else */
+    t = *dark;
+    kui_theme_reduce_motion(&t);
+    for (int m = 0; m < KUI_MOTION_COUNT; m++)
+        CHECK(t.motion[m] == 0, "motion %d left", m);
+    CHECK(memcmp(t.color, dark->color, sizeof t.color) == 0, "reduce motion changed colours");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -224,6 +307,8 @@ int main(int argc, char **argv)
               "missing token not named: %s", err.message);
     }
     CHECK(kui_theme_parse(NULL, 0, NULL, &dark, &err) == -EINVAL, "NULL text accepted");
+
+    test_choices(&dark, &light);
 
     free(dark_text);
     free(light_text);

@@ -65,10 +65,10 @@
 struct app_state app;
 
 static const struct page *const pages[] = {
-    &page_appearance, &page_wallpaper, &page_display, &page_notifications,
-    &page_network, &page_wifi, &page_sound, &page_keyboard, &page_mouse,
-    &page_users, &page_lock, &page_security, &page_power,
-    &page_datetime, &page_storage, &page_apps, &page_about,
+    &page_appearance, &page_wallpaper, &page_display, &page_accessibility,
+    &page_notifications, &page_network, &page_wifi, &page_sound, &page_keyboard,
+    &page_mouse, &page_users, &page_lock, &page_security, &page_agents, &page_power,
+    &page_datetime, &page_region, &page_storage, &page_apps, &page_about,
 };
 #define PAGE_COUNT ((int)(sizeof pages / sizeof pages[0]))
 
@@ -115,6 +115,8 @@ static struct {
     int       hover_item;           /* -1                                   */
     bool      hover_search;
     int32_t   scroll;               /* the page's scroll offset             */
+    int32_t   side_scroll;          /* the sidebar's: 20 pages don't fit a
+                                       620-point window                     */
     int32_t   page_height;          /* what the page drew last time         */
     char      jump[SEARCH_TEXT_MAX];/* scroll to this anchor at next draw   */
     bool      jump_focus;           /* ...and focus its first control        */
@@ -163,7 +165,7 @@ static void layout_compute(const struct gfx_surface *s, struct layout *l)
 
 static struct gfx_rect item_rect(int index)
 {
-    int32_t y = ITEMS_TOP;
+    int32_t y = ITEMS_TOP - ui.side_scroll;
     for (int i = 0; i < index; i++) {
         y += ui.items[i].hint[0] != '\0' ? ITEM_H_HINT : ITEM_H;
         if (pages[ui.items[i].page]->group_end && ui.search[0] == '\0')
@@ -171,6 +173,28 @@ static struct gfx_rect item_rect(int index)
     }
     int32_t h = ui.items[index].hint[0] != '\0' ? ITEM_H_HINT : ITEM_H;
     return gfx_rect_make(10, y, 0, h);  /* width filled in by the caller */
+}
+
+/* The sidebar's scroll kept inside its items; with `follow`, the lit
+ * item scrolled into view too (the keyboard moved it). */
+static void sidebar_scroll_fix(const struct layout *l, bool follow)
+{
+    int32_t view = l->sidebar.h - ITEMS_TOP;
+    if (ui.item_count == 0 || view <= 0) {
+        ui.side_scroll = 0;
+        return;
+    }
+    struct gfx_rect last = item_rect(ui.item_count - 1);
+    int32_t content = last.y + last.h + 8 + ui.side_scroll - ITEMS_TOP;
+    if (follow && ui.selected >= 0 && ui.selected < ui.item_count) {
+        struct gfx_rect r = item_rect(ui.selected);
+        if (r.y < ITEMS_TOP)
+            ui.side_scroll -= ITEMS_TOP - r.y;
+        else if (r.y + r.h > l->sidebar.h)
+            ui.side_scroll += r.y + r.h - l->sidebar.h;
+    }
+    int32_t max = content > view ? content - view : 0;
+    ui.side_scroll = ui.side_scroll < 0 ? 0 : ui.side_scroll > max ? max : ui.side_scroll;
 }
 
 /* -------------------------------------------------------------- state -- */
@@ -202,6 +226,29 @@ void app_toast(bool error, const char *format, ...)
     ui.toast_error = error;
     ui.toast_until = uptime_ms() + TOAST_MS;
     ui.dirty |= DIRTY_CONTENT;
+}
+
+bool app_save_system(const struct system_prefs *p)
+{
+    if (app.system == NULL) {
+        app_toast(true, "The setting could not be saved: the settings folder can't be read.");
+        return false;
+    }
+    int err = system_prefs_write(app.system, p);
+    if (err == 0)
+        err = settings_save(app.system);
+    if (err < 0) {
+        /* what is on disk is what shows: read it back */
+        settings_refresh(app.system);
+        app_toast(true, "The setting could not be saved: %s.", error_name(err));
+        return false;
+    }
+    return true;
+}
+
+void app_system_prefs(struct system_prefs *p)
+{
+    system_prefs_read(app.system, p);   /* NULL reads as the defaults */
 }
 
 bool app_save_desktop(void)
@@ -376,6 +423,7 @@ static void apply_search(void)
 
 static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
 {
+    sidebar_scroll_fix(l, ui.area == AREA_SIDEBAR);
     gfx_fill_rect(s, l->sidebar, COLOR_SIDEBAR);
     gfx_draw_vline(s, l->sidebar.x + l->sidebar.w - 1, 0, l->sidebar.h,
                    gfx_rgba(0x00, 0x00, 0x00, 0x60));
@@ -410,6 +458,8 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
         item.w = l->sidebar.w - 20;
         if (item.y > l->sidebar.h)
             break;
+        if (item.y + item.h < ITEMS_TOP - 4)
+            continue;                   /* scrolled away above */
         bool selected = i == ui.selected;
         unsigned flags = (selected ? LOOK_ON : 0) | (i == ui.hover_item ? LOOK_HOT : 0);
         if (selected && ui.area == AREA_CONTENT)
@@ -962,7 +1012,7 @@ static void on_pointer(const struct input_event *e)
     bool hover_search = false;
     if (!sheet && gfx_rect_contains(l.sidebar, e->x, e->y)) {
         hover_search = gfx_rect_contains(l.search, e->x, e->y);
-        for (int i = 0; i < ui.item_count; i++) {
+        for (int i = 0; i < ui.item_count && e->y >= ITEMS_TOP - 4; i++) {
             struct gfx_rect r = item_rect(i);
             r.w = l.sidebar.w - 20;
             if (gfx_rect_contains(r, e->x, e->y))
@@ -989,6 +1039,11 @@ static void on_pointer(const struct input_event *e)
         app_redraw();
     }
 
+    if (e->wheel != 0 && !sheet && gfx_rect_contains(l.sidebar, e->x, e->y)) {
+        ui.side_scroll -= e->wheel * 48;
+        sidebar_scroll_fix(&l, false);
+        ui.dirty |= DIRTY_SIDEBAR;
+    }
     if (e->wheel != 0 && !sheet && gfx_rect_contains(l.panel, e->x, e->y)) {
         ui.scroll -= e->wheel * 48;
         app_redraw();
@@ -1111,7 +1166,9 @@ static int event_loop(void)
         if (now >= next_refresh) {
             /* Someone else (the panel's menu, `config set`) may have
              * changed the desktop's settings: show what is true now. */
-            if (settings_refresh(app.desktop))
+            bool changed = settings_refresh(app.desktop);
+            changed |= settings_refresh(app.system);
+            if (changed)
                 app_redraw();
             next_refresh = now + 2000;
         }
@@ -1195,6 +1252,7 @@ static int event_loop(void)
         case WM_EVENT_DRAG_OVER:     /* refuses them (protocol.h)     */
         case WM_EVENT_DRAG_LEAVE:
         case WM_EVENT_DROP:
+        case WM_EVENT_SETTINGS:      /* not on kui yet (K483) */
         case WM_EVENT_DRAG_DONE:     /* and starts no drags */
         case WM_EVENT_ATTENTION:     /* only for the secure screen */
             break;
@@ -1243,6 +1301,7 @@ int main(int argc, char **argv)
     fonts_init();
     app.desktop = settings_open("desktop");     /* NULL: defaults, read-only */
     app.own = settings_open("settings");
+    app.system = settings_open(SYSTEM_PREFS_DOMAIN);   /* NULL: defaults, read-only */
     load_own_settings();
     if (wanted >= 0)
         ui.page = wanted;
@@ -1260,6 +1319,7 @@ int main(int argc, char **argv)
         printf("settings: can't open a window: %s\n", error_name(err));
         settings_close(app.desktop);
         settings_close(app.own);
+        settings_close(app.system);
         return 1;
     }
     wm_screen_size(&app.screen_w, &app.screen_h, &app.work_h);
@@ -1271,6 +1331,7 @@ int main(int argc, char **argv)
         save_own_settings();
     settings_close(app.desktop);
     settings_close(app.own);
+    settings_close(app.system);
     wm_window_close(app.window);
     if (status == -EPIPE && wm_standalone())
         printf("settings: the screen was taken back (Ctrl+Alt+Backspace)\n");

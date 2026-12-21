@@ -721,6 +721,7 @@ static void pump(uint64_t timeout)
         case WM_EVENT_DRAG_LEAVE:
         case WM_EVENT_DROP:
         case WM_EVENT_DRAG_DONE: break;     /* and starts no drags */
+        case WM_EVENT_SETTINGS: break;      /* not on kui yet (K483) */
         case WM_EVENT_FOCUS:   p.focused = e.on; p.dirty = true; break;
         case WM_EVENT_RESIZE:
         case WM_EVENT_VISIBLE: p.dirty = true; break;

@@ -458,7 +458,8 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
         [ICON_LOCK]       = 0xFF4A6FA5, [ICON_SECURITY]  = 0xFF2E8B57,
         [ICON_WIFI]       = 0xFF1F7AE0, [ICON_POWER]     = 0xFF3FA34D,
-        [ICON_APPS]       = 0xFF3B6FD8,
+        [ICON_APPS]       = 0xFF3B6FD8, [ICON_ACCESSIBILITY] = 0xFF2B7FB8,
+        [ICON_REGION]     = 0xFF2F9E8F, [ICON_AGENTS]    = 0xFF7C5CC8,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -626,6 +627,27 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
                                                      (int32_t)PY(4.5 + row * 6), (int32_t)U(5),
                                                      (int32_t)U(5)),
                                     (int32_t)U(1.2), white);
+        break;
+    case ICON_ACCESSIBILITY:
+        /* A person with open arms, in a circle. */
+        gfx_draw_circle(s, PX(10), PY(10), U(6.4), U(1.2), white);
+        gfx_fill_circle(s, PX(10), PY(6.6), U(1.2), white);
+        LINE(6.2, 8.6, 13.8, 8.6, 1.3);
+        LINE(10, 8.6, 10, 11.6, 1.5);
+        LINE(10, 11.6, 8.2, 14.6, 1.3);
+        LINE(10, 11.6, 11.8, 14.6, 1.3);
+        break;
+    case ICON_REGION:
+        /* A globe: a circle, its equator and a meridian. */
+        gfx_draw_circle(s, PX(10), PY(10), U(6), U(1.3), white);
+        LINE(4.2, 10, 15.8, 10, 1.1);
+        gfx_draw_circle(s, PX(10), PY(10), U(2.6), U(1.1), white);
+        LINE(10, 4, 10, 16, 1.1);
+        break;
+    case ICON_AGENTS:
+        /* Two linked rings: a person and an agent, bonded. */
+        gfx_draw_circle(s, PX(7.8), PY(10), U(3.6), U(1.4), white);
+        gfx_draw_circle(s, PX(12.2), PY(10), U(3.6), U(1.4), white);
         break;
     }
 }

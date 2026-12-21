@@ -15,8 +15,8 @@
  *               possible for what is selected (and why not), what a
  *               confirmation must say will be lost, whether the name has
  *               to be typed. `disks --selftest` (selftest.c) checks it.
- *   ui.c        fonts, icons (bus kinds, lock, actions), the hatched free
- *               space, small drawing helpers.
+ *   ui.c        the map's colours and the icons (bus kinds, lock,
+ *               actions).
  *   view.c      the window through the toolkit (kui, TK4c): the tool bar
  *               of tool buttons, the disks as a list, the partition map as
  *               a share bar, the table as a list, the dialogs and the menu;
@@ -159,7 +159,8 @@ int selftest_run(const char *disk);
  * layout, through the toolkit without a screen (main.c; the reference
  * pictures). 0, -EINVAL, or the toolkit's error. */
 int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t count,
-                  const struct disk_layout *layout, int item);
+                  const struct disk_layout *layout, int item,
+                  const struct kui_choices *choices);
 
 /* ------------------------------------------------ the app (main, view) -- */
 
@@ -299,28 +300,8 @@ kui_id disks_id(const char *const *path, size_t count);
 
 /* -------------------------------------------------------------- ui.c -- */
 
-#define COLOR_TEXT      LOOK_TEXT
-#define COLOR_TEXT_2    LOOK_TEXT_2
-#define COLOR_TEXT_3    LOOK_TEXT_3
-#define COLOR_ACCENT    LOOK_ACCENT
-#define COLOR_DANGER    LOOK_DANGER
-#define COLOR_WARNING   LOOK_WARNING
-#define COLOR_GOOD      LOOK_GOOD
-
-struct fonts {
-    const struct gfx_font *small;   /* 11 */
-    const struct gfx_font *normal;  /* 13 */
-    const struct gfx_font *bold;    /* 13 semibold */
-    const struct gfx_font *medium;  /* 16 semibold */
-    const struct gfx_font *title;   /* 20 semibold */
-};
-extern struct fonts fonts;
-void ui_init(void);
-
 /* The colour of a partition in the map, by file system and kind. */
 uint32_t part_color(const struct disk_part *p);
-/* Free space: diagonal hatching over a dark ground. */
-void draw_hatched(struct gfx_surface *s, struct gfx_rect r, uint32_t ground, uint32_t line);
 
 /* Icons, size x size at (x, y). */
 void icon_bus(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t bus,

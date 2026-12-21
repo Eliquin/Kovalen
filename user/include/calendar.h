@@ -133,6 +133,12 @@ void    cal_month_step(int32_t *year, int *month, int n);
 struct cal_date cal_grid_start(int32_t year, int month);
 /* How many week rows a month spans (4-6). */
 int     cal_grid_rows(int32_t year, int month);
+/* The same for weeks that start on `week_start`, an ISO weekday (1
+ * Monday ... 6 Saturday, 7 Sunday: Settings > Region, system_prefs.h);
+ * anything else is Monday. cal_week_start: the first day of d's week. */
+struct cal_date cal_week_start(struct cal_date d, unsigned week_start);
+struct cal_date cal_grid_start_from(int32_t year, int month, unsigned week_start);
+int     cal_grid_rows_from(int32_t year, int month, unsigned week_start);
 
 /* Names. month 1-12, weekday 1-7 (Monday first); "?" when out of range. */
 const char *cal_month_name(int month);          /* "December"             */

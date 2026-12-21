@@ -47,6 +47,89 @@ const struct kui_theme *kui_theme_builtin(void)
     return &builtin;
 }
 
+/* ------------------------------------------------- the person's choices -- */
+
+/* Accent sets: accent, hover, pressed, link, link hover; dark then light.
+ * Measured (WCAG contrast): white on the accent >= 4.0:1 on dark (today's
+ * blue is 4.2) and >= 5.0:1 on light (the light theme's blue is 5.1),
+ * links >= 4.5:1 on the window (#2C2C2C, #F3F3F3); hover lighter on dark,
+ * darker on light. tests/host/kui_theme_test.c checks every number. */
+static const char *const accent_names[KUI_ACCENT_COUNT] = {
+    "blue", "purple", "pink", "red", "orange", "green", "teal", "graphite"
+};
+
+static const struct { uint32_t dark[5], light[5]; } accents[KUI_ACCENT_COUNT - 1] = {
+    { { 0xFF7B5CD6u, 0xFF8A6EDBu, 0xFF6744D0u, 0xFF9C85E0u, 0xFFB6A5E8u }, { 0xFF7858D5u, 0xFF6F4ED2u, 0xFF5531C2u, 0xFF6F4ED2u, 0xFF5531C2u } },   /* Purple */
+    { { 0xFFD0428Au, 0xFFD55495u, 0xFFC3307Bu, 0xFFDB6FA6u, 0xFFE390BAu }, { 0xFFC7317Du, 0xFFB92E74u, 0xFF90245Bu, 0xFFB92E74u, 0xFF90245Bu } },   /* Pink */
+    { { 0xFFD23F3Fu, 0xFFD65252u, 0xFFC42E2Eu, 0xFFDE7373u, 0xFFE69494u }, { 0xFFCF3333u, 0xFFC22E2Eu, 0xFF972323u, 0xFFC22E2Eu, 0xFF972323u } },   /* Red */
+    { { 0xFFBC691Cu, 0xFFD0741Fu, 0xFFA15A18u, 0xFFDB7A21u, 0xFFE38F41u }, { 0xFFA55C19u, 0xFF9A5617u, 0xFF774212u, 0xFF9A5617u, 0xFF774212u } },   /* Orange */
+    { { 0xFF2B8F55u, 0xFF30A15Fu, 0xFF247747u, 0xFF32A763u, 0xFF3DC576u }, { 0xFF267D4Bu, 0xFF237646u, 0xFF1B5A36u, 0xFF237646u, 0xFF1B5A36u } },   /* Green */
+    { { 0xFF1C8A97u, 0xFF1F9CAAu, 0xFF17727Du, 0xFF20A2B1u, 0xFF27C1D3u }, { 0xFF187A86u, 0xFF16707Bu, 0xFF125961u, 0xFF16707Bu, 0xFF125961u } },   /* Teal */
+    { { 0xFF6B7280u, 0xFF767D8Cu, 0xFF5D636Fu, 0xFF8D94A0u, 0xFFA4A9B3u }, { 0xFF656B78u, 0xFF616773u, 0xFF4C515Au, 0xFF616773u, 0xFF4C515Au } },   /* Graphite */
+};
+
+const char *kui_accent_name(uint32_t accent)
+{
+    return accent < KUI_ACCENT_COUNT ? accent_names[accent] : NULL;
+}
+
+int kui_accent_find(const char *name)
+{
+    if (name == NULL)
+        return -1;
+    for (int i = 0; i < KUI_ACCENT_COUNT; i++)
+        if (strcmp(name, accent_names[i]) == 0)
+            return i;
+    return -1;
+}
+
+uint32_t kui_accent_swatch(uint32_t accent)
+{
+    if (accent == 0 || accent >= KUI_ACCENT_COUNT)
+        return builtin.color[KUI_C_ACCENT];
+    return accents[accent - 1].dark[0];
+}
+
+/* The accent's colour with the theme's own alpha for this token. */
+static void recolor(struct kui_theme *t, enum kui_color_token c, uint32_t rgb)
+{
+    t->color[c] = (t->color[c] & 0xFF000000u) | (rgb & 0x00FFFFFFu);
+}
+
+int kui_theme_set_accent(struct kui_theme *t, uint32_t accent, bool dark)
+{
+    if (accent >= KUI_ACCENT_COUNT)
+        return -EINVAL;
+    if (accent == 0)
+        return 0;
+    const uint32_t *v = dark ? accents[accent - 1].dark : accents[accent - 1].light;
+    t->color[KUI_C_ACCENT] = v[0];
+    t->color[KUI_C_ACCENT_HOVER] = v[1];
+    t->color[KUI_C_ACCENT_PRESSED] = v[2];
+    t->color[KUI_C_LINK] = v[3];
+    t->color[KUI_C_LINK_HOVER] = v[4];
+    recolor(t, KUI_C_FOCUS_RING, v[0]);
+    recolor(t, KUI_C_ROW_SELECTED, v[0]);
+    recolor(t, KUI_C_TILE_SELECTED, v[0]);
+    recolor(t, KUI_C_TEXT_SELECTION, v[0]);
+    return 0;
+}
+
+void kui_theme_set_text_size(struct kui_theme *t, uint32_t percent)
+{
+    percent = percent < 100 ? 100 : percent > 200 ? 200 : percent;
+    for (int i = 0; i < KUI_FONT_COUNT; i++) {
+        uint32_t size = (t->font[i].size * percent + 50) / 100;
+        t->font[i].size = (uint8_t)(size > KUI_THEME_FONT_MAX ? KUI_THEME_FONT_MAX : size);
+    }
+}
+
+void kui_theme_reduce_motion(struct kui_theme *t)
+{
+    for (int i = 0; i < KUI_MOTION_COUNT; i++)
+        t->motion[i] = 0;
+}
+
 const char *kui_color_name(enum kui_color_token t)
 {
     return (unsigned)t < KUI_COLOR_COUNT ? color_names[t] : NULL;

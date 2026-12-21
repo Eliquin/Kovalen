@@ -701,8 +701,13 @@ static void test_random_keys(void)
 #define GOLDEN_CALC_EXPRESSION  0xde08316536a41dedull
 #define GOLDEN_CALC_HISTORY     0xf1ae51bac0425816ull
 
+#define GOLDEN_CALC_HISTORY_LIGHT    0x31562c6e5e41ca68ull
+#define GOLDEN_CALC_EXPRESSION_PURPLE  0xa7ae98ed6af0e844ull
+
 /* The state the pictures are drawn in. */
 static struct calc_app shown;
+/* The person's choices they are drawn with (K481); NULL: the defaults. */
+static const struct kui_choices *shown_choices;
 
 static int picture_setup(kui_app *app, void *user)
 {
@@ -725,6 +730,9 @@ static void picture(const char *name, int32_t width, int32_t height, uint64_t ex
                                .update = calc_update, .setup = picture_setup };
     kui_app *app = NULL;
     int r = kui_app_create(&def, &app);
+    if (r == 0 && shown_choices != NULL)
+        r = kui_app_follow(app, shown_choices, kui_system_theme(shown_choices->dark)) < 0
+            ? -1 : 0;
     if (r == 0)
         r = kui_app_frame(app, width, height);
     if (r != 0) {
@@ -767,6 +775,19 @@ static void test_pictures(void)
     calc_app_init(&shown, false);
     press_all(sums, sizeof sums / sizeof sums[0]);
     picture("history", 720, 540, GOLDEN_CALC_HISTORY);
+
+    /* K481: the light palette, and another accent. */
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = false;
+    shown_choices = &light;
+    picture("history-light", 720, 540, GOLDEN_CALC_HISTORY_LIGHT);
+    struct kui_choices purple = *kui_get_choices(NULL);
+    purple.accent = 1;
+    shown_choices = &purple;
+    calc_app_init(&shown, false);
+    press_all(entry, sizeof entry / sizeof entry[0]);
+    picture("expression-purple", 336, 540, GOLDEN_CALC_EXPRESSION_PURPLE);
+    shown_choices = NULL;
     calc_app_init(&shown, false);
 }
 

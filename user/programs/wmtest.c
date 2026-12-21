@@ -36,6 +36,7 @@
 #include "wm/protocol.h"
 #include "wm/wm.h"
 #include "gfx/gfx.h"
+#include "system_prefs.h"
 
 #define READY_FILE   "/tmp/wmtest.ready"
 #define ANSWER_MS    3000       /* the desktop answers within this     */
@@ -174,6 +175,14 @@ static int raw_mode(void)
     CHECK(welcome->screen_width > 0 && welcome->screen_height > 0);
     CHECK(welcome->work_height > 0 && welcome->work_height < welcome->screen_height);
 
+    /* 3b. The person's choices follow the welcome (K481): whole, from the
+     * desktop, and well formed. */
+    n = expect(WM_EV_SETTINGS, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_settings));
+    CHECK(info.sender_pid == desktop_pid && info.handle < 0);
+    if (n == sizeof(struct wm_ev_settings))
+        CHECK(system_choices_valid(&((const struct wm_ev_settings *)data)->choices));
+
     /* 4. A second hello is refused (one connection per program). */
     int extra = port_create();
     CHECK(port_send(server, &hello, sizeof hello, extra, RIGHT_SEND) == 0);
@@ -280,6 +289,43 @@ static int raw_mode(void)
     send(&act, sizeof act - 4);
     CHECK(expect(WM_EV_ACTION_DONE, data, &info, SILENCE_MS) == 0);
 
+    /* 8e. WM_SET_SIZE (K481): a window not ours, or a cut-off message,
+     * changes nothing; ours gets a new buffer at the size asked, and one
+     * below the smallest side is raised to it. */
+    struct wm_set_size grow = { { WM_SET_SIZE, 0x7FFFFFF0 }, 300, 200 };
+    send(&grow, sizeof grow);
+    grow.header.window = (uint32_t)ids[3];
+    send(&grow, sizeof grow - 4);
+    CHECK(expect(WM_EV_RESIZE, data, &info, SILENCE_MS) == 0);
+    send(&grow, sizeof grow);
+    n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_resize));
+    if (n == sizeof(struct wm_ev_resize)) {
+        const struct wm_ev_resize *r = (const void *)data;
+        CHECK(r->header.window == (uint32_t)ids[3] && r->width == 300 && r->height == 200);
+        CHECK(info.handle >= 0);
+        uint32_t serial = r->serial;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        /* Show the new buffer: the desktop sends one buffer at a time, and
+         * the next size only once this one is in use. */
+        ok.serial = serial;
+        send(&ok, sizeof ok - sizeof ok.rects + sizeof ok.rects[0]);
+        CHECK(expect(WM_EV_PRESENTED, data, &info, ANSWER_MS) > 0);
+    } else if (n > 0 && info.handle >= 0) {
+        handle_close(info.handle);
+    }
+    struct wm_set_size tiny = { { WM_SET_SIZE, (uint32_t)ids[3] }, 1, -7 };
+    send(&tiny, sizeof tiny);
+    n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+    CHECK(n == sizeof(struct wm_ev_resize));
+    if (n == sizeof(struct wm_ev_resize)) {
+        const struct wm_ev_resize *r = (const void *)data;
+        CHECK(r->width == WM_WINDOW_MIN_SIDE && r->height == WM_WINDOW_MIN_SIDE);
+    }
+    if (info.handle >= 0)
+        handle_close(info.handle);
+
     /* 9. Closing one makes room for another; the desktop still works. */
     struct wm_header close_one = { WM_DESTROY, (uint32_t)ids[0] };
     send(&close_one, sizeof close_one);
@@ -327,6 +373,8 @@ static struct wm_window *open_window(void)
         return NULL;
     }
     CHECK(!wm_standalone());
+    struct system_choices choices;          /* K481: they came with the welcome */
+    CHECK(wm_system_choices(&choices) && system_choices_valid(&choices));
     struct gfx_surface *s = wm_window_surface(w);
     CHECK(s != NULL && s->width == 200 && s->height == 150);
     int32_t sw = 0, sh = 0, work = 0;

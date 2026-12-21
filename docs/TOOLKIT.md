@@ -407,6 +407,30 @@ motion durations. Dark is the default (today's look, section 6a); a
 are files, not code. How an app overrides the look for itself is
 section 6b.
 
+**The person's choices (K481, December 2026).** One settings domain,
+`system` (`res/defaults/system.conf`, the person's changes in
+`/config/system.conf`; read and checked by `user/include/system_prefs.h`),
+holds what the whole system follows: the theme (dark, light, or
+automatic by the hour), the accent (8 colours), the window scale
+(100-200%), the text size (100/125/150%), reduce motion, the focus ring
+after clicks too, the week's first day, the date format, the
+temperature unit, and whether agents may ask for more (`[agents]
+requests`, read from TK5). Settings has a page for each group
+(Appearance, Accessibility, Region, AI and agents). The desktop reads
+the file every 2 seconds, works out the automatic theme, and sends every
+connected program `WM_EV_SETTINGS` with a 20-byte `struct
+system_choices` when something changed (and once right after
+`WM_EV_WELCOME`, so a first window is already drawn the person's way).
+`kui_run` follows it while running: theme, accent, text size, scale (the
+window is resized by `WM_SET_SIZE`), reduce motion and the focus ring;
+an app that set its own `.theme` or `.scale` keeps them. Apps read the
+rest with `kui_get_choices(ui)` (Calendar's week start and date format,
+System Monitor's temperature unit). An app outside kui calls
+`wm_system_choices()`, or `system_choices_load()` without a desktop.
+Settings shows only what takes effect today; the rest is reserved in the
+file's schema. Not yet following: the desktop's own panel and menus at
+another scale or light (K482), and the apps not yet on kui (K483, TK7).
+
 **Text:** the fonts in `/res/fonts`; UTF-8 everywhere in the API;
 shaping and right-to-left later (HarfBuzz is in PLAN.md "Reusing
 existing code") behind the same API; input methods later.

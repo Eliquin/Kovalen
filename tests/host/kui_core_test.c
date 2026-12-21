@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "system_prefs.h"
 #include "kui/kui.h"
 #include "gfx/bmp.h"
 #include "gfx/font.h"
@@ -3486,6 +3487,246 @@ static void test_share_paint(const struct kui_theme *dark)
 }
 
 /* The tool button: "text + 40" wide; its icon a shape in its colour. */
+/* K481: "always show the focus ring". A click normally hides the ring
+ * (it is for keyboard use); with the setting on it stays. And the
+ * painter helpers give a custom painter the toolkit's own font and
+ * sizes at a scale. */
+static void ring_frame(kui_ui *ui)
+{
+    kui_begin(ui, 300, 80);
+    kui_row(ui, KUI_KEY("r")) {
+        kui_button(ui, "One", KUI_KEY("one"), .msg = 1);
+        kui_button(ui, "Two", KUI_KEY("two"), .msg = 2);
+    }
+    CHECK(kui_end(ui) == 0, "ring frame");
+}
+
+static void test_focus_always(const struct kui_theme *dark)
+{
+    kui_ui *on = new_ui(), *off = new_ui(), *keys = new_ui();
+    kui_ui *all[3] = { on, off, keys };
+    for (int i = 0; i < 3; i++) {
+        kui_set_theme(all[i], dark);
+        ring_frame(all[i]);
+    }
+    kui_set_focus_always(on, true);
+    kui_id one = kui_child_id(kui_child_id(root_id(), kui_key("r")), kui_key("one"));
+    struct gfx_rect r = rect_of(on, one);
+    click(on, r);
+    click(off, r);
+    /* the same pointer story, then Tab and Shift+Tab back: the keyboard's way */
+    click(keys, r);
+    key(keys, KUI_KEY_TAB, 0);
+    ring_frame(keys);
+    key(keys, KUI_KEY_TAB, KUI_MOD_SHIFT);
+    CHECK(kui_focused(on) == one && kui_focused(off) == one && kui_focused(keys) == one,
+          "One has the focus in all three");
+    for (int i = 0; i < 3; i++)
+        ring_frame(all[i]);
+    struct canvas a, b, c;
+    canvas_init(&a, 300, 80);
+    canvas_init(&b, 300, 80);
+    canvas_init(&c, 300, 80);
+    kui_paint(on, &a.s, true);
+    kui_paint(off, &b.s, true);
+    kui_paint(keys, &c.s, true);
+    CHECK(memcmp(a.pixels, c.pixels, sizeof(uint32_t) * 300 * 80) == 0,
+          "with the setting on, a click shows the ring as the keyboard does");
+    CHECK(memcmp(b.pixels, c.pixels, sizeof(uint32_t) * 300 * 80) != 0,
+          "with it off, a click hides the ring");
+    /* turning it off again: the next click hides the ring */
+    kui_set_focus_always(on, false);
+    click(on, r);
+    ring_frame(on);
+    kui_paint(on, &a.s, true);
+    CHECK(memcmp(a.pixels, b.pixels, sizeof(uint32_t) * 300 * 80) == 0,
+          "off again: like never set");
+    free(a.pixels);
+    free(b.pixels);
+    free(c.pixels);
+    for (int i = 0; i < 3; i++)
+        kui_destroy(all[i]);
+
+    /* the painter helpers */
+    for (uint32_t scale = 100; scale <= 200; scale += 25) {
+        const struct gfx_font *f = kui_theme_font(dark, KUI_F_BODY, scale);
+        int32_t want = (dark->font[KUI_F_BODY].size * (int32_t)scale + 50) / 100;
+        CHECK(f == gfx_font_get(GFX_FONT_SANS, want), "body font at %u%%", scale);
+        CHECK(kui_scaled(10, scale) == (10 * (int32_t)scale + 50) / 100, "10 points at %u%%", scale);
+    }
+    CHECK(kui_theme_font(NULL, KUI_F_BODY, 0) == kui_theme_font(kui_theme_builtin(), KUI_F_BODY, 100),
+          "no theme, no scale: the builtin at 100%%");
+    CHECK(kui_theme_color(dark, KUI_C_ACCENT) == dark->color[KUI_C_ACCENT], "a colour token");
+    CHECK(kui_scaled(1 << 30, 400) <= (1 << 20), "clamped (KUI_PX_LIMIT)");
+}
+
+/* K481: an app follows the person's choices. */
+static int follow_views, follow_msgs;
+static uint32_t follow_week;
+static void follow_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    follow_views++;
+    follow_week = kui_get_choices(ui)->week_start;
+    kui_button(ui, "OK", KUI_KEY("ok"), .msg = 1);
+}
+static void follow_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)state;
+    (void)user;
+    if (m->msg == 77 && m->source == KUI_SOURCE_PROGRAM)
+        follow_msgs++;
+}
+
+static void test_follow(const struct kui_theme *dark, const struct kui_theme *light)
+{
+    const struct kui_choices *d = kui_get_choices(NULL);
+    CHECK(d->dark && d->accent == 0 && d->scale == 100 && d->text_size == 100 &&
+          d->week_start == 1 && d->date_format == KUI_DATE_DMY, "the default choices");
+    struct kui_app_def def = { .size = sizeof def, .view = follow_view, .update = follow_update,
+                               .choices_msg = 77 };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "an app");
+    kui_app_frame(app, 300, 200);
+    CHECK(follow_views == 1 && follow_week == 1, "first frame: Monday");
+    struct kui_choices c = { .size = sizeof c, .dark = false, .accent = 5, .scale = 150,
+                             .text_size = 125, .reduce_motion = true, .focus_always = true,
+                             .week_start = 7, .date_format = KUI_DATE_YMD,
+                             .temperature = KUI_TEMP_FAHRENHEIT };
+    CHECK(kui_app_follow(app, &c, light) == 150, "followed at 150%%");
+    CHECK(follow_msgs == 1, "update was told");
+    kui_app_frame(app, 300, 200);
+    CHECK(follow_views == 2 && follow_week == 7, "the view read Sunday");
+    kui_ui *ui = kui_app_ui(app);
+    const struct kui_theme *t = kui_get_theme(ui);
+    struct kui_theme want = *light;
+    kui_theme_set_accent(&want, 5, false);
+    CHECK(t->color[KUI_C_ACCENT] == want.color[KUI_C_ACCENT] &&
+          t->color[KUI_C_WINDOW] == light->color[KUI_C_WINDOW], "light, in green");
+    kui_theme_set_text_size(&want, 125);
+    for (int i = 0; i < KUI_FONT_COUNT; i++)
+        CHECK(t->font[i].size == want.font[i].size && t->font[i].size >= light->font[i].size,
+              "text at 125%%: font %d", i);
+    CHECK(t->font[KUI_F_BODY].size > light->font[KUI_F_BODY].size, "bigger body text");
+    for (int i = 0; i < KUI_MOTION_COUNT; i++)
+        CHECK(t->motion[i] == 0, "no motion %d", i);
+    CHECK(kui_scale(ui) == 150, "the scale");
+    /* bad choices change nothing */
+    struct kui_choices bad = c;
+    bad.accent = KUI_ACCENT_COUNT;
+    CHECK(kui_app_follow(app, &bad, dark) == -EINVAL && kui_scale(ui) == 150 &&
+          follow_msgs == 1, "a bad accent: refused");
+    bad = c;
+    bad.size = 4;
+    CHECK(kui_app_follow(app, &bad, dark) == -EINVAL, "a bad size: refused");
+    kui_app_destroy(app);
+
+    /* an app with its own theme and scale keeps them; help with reading
+     * still applies */
+    struct kui_theme own = *dark;
+    own.color[KUI_C_ACCENT] = 0xFF123456u;
+    def.theme = &own;
+    def.scale = 125;
+    CHECK(kui_app_create(&def, &app) == 0, "an app with its own look");
+    CHECK(kui_app_follow(app, &c, light) == 125, "its own scale");
+    t = kui_get_theme(kui_app_ui(app));
+    CHECK(t->color[KUI_C_ACCENT] == 0xFF123456u && t->color[KUI_C_WINDOW] == dark->color[KUI_C_WINDOW],
+          "its own colours");
+    CHECK(t->font[KUI_F_BODY].size > dark->font[KUI_F_BODY].size && t->motion[0] == 0,
+          "but the person's text size and motion");
+    kui_app_destroy(app);
+}
+
+/* K481: the system settings' sums (user/include/system_prefs.h), which
+ * the desktop, Settings and kui_run share, and that they agree with the
+ * toolkit's own names and numbers. */
+static void test_system_prefs(void)
+{
+    for (uint32_t i = 0; i < SYSTEM_ACCENT_COUNT; i++)
+        CHECK(strcmp(system_accent_names[i], kui_accent_name(i)) == 0, "accent %u's name", i);
+    CHECK(SYSTEM_ACCENT_COUNT == KUI_ACCENT_COUNT && (int)SYSTEM_DATE_YMD == (int)KUI_DATE_YMD &&
+          (int)SYSTEM_DATE_MDY == (int)KUI_DATE_MDY &&
+          (int)SYSTEM_TEMP_FAHRENHEIT == (int)KUI_TEMP_FAHRENHEIT,
+          "the same numbers");
+    CHECK(system_prefs_find(system_theme_names, 3, "auto") == 2 &&
+          system_prefs_find(system_theme_names, 3, "autox") == -1 &&
+          system_prefs_find(system_theme_names, 3, "") == -1 &&
+          system_prefs_find(system_theme_names, 3, NULL) == -1, "names");
+    CHECK(system_prefs_scale(175) == 175 && system_prefs_scale(160) == 100 &&
+          system_prefs_scale(225) == 100 && system_prefs_scale(-25) == 100, "scales");
+    CHECK(system_prefs_text_size(150) == 150 && system_prefs_text_size(175) == 100, "text sizes");
+    CHECK(system_prefs_hour(23, 7) == 23 && system_prefs_hour(24, 7) == 7 &&
+          system_prefs_hour(-1, 19) == 19, "hours");
+    /* automatic: light 7..19, dark otherwise; equal hours: always dark;
+     * light over midnight works too */
+    CHECK(system_prefs_auto_dark(7, 19, 6) && !system_prefs_auto_dark(7, 19, 7) &&
+          !system_prefs_auto_dark(7, 19, 18) && system_prefs_auto_dark(7, 19, 19), "7 to 19");
+    for (unsigned h = 0; h < 24; h++)
+        CHECK(system_prefs_auto_dark(8, 8, h), "the same hour twice: dark at %u", h);
+    CHECK(!system_prefs_auto_dark(22, 6, 23) && !system_prefs_auto_dark(22, 6, 3) &&
+          system_prefs_auto_dark(22, 6, 6) && system_prefs_auto_dark(22, 6, 12), "over midnight");
+    struct system_prefs p;
+    system_prefs_defaults(&p);
+    struct system_choices c = { .serial = 9 };
+    system_prefs_resolve(&p, 3, &c);
+    CHECK(c.serial == 9 && c.dark == 1 && c.scale == 100 && c.week_start == 1 &&
+          system_choices_valid(&c), "the defaults");
+    p.theme = SYSTEM_THEME_AUTO;
+    system_prefs_resolve(&p, 12, &c);
+    CHECK(c.dark == 0, "auto at noon: light");
+    p.theme = SYSTEM_THEME_LIGHT;
+    system_prefs_resolve(&p, 23, &c);
+    CHECK(c.dark == 0, "light at night: light");
+    struct system_choices d;
+    system_choices_defaults(&d);
+    CHECK(!system_choices_same(&c, &d), "different");
+    d.dark = 0;
+    d.serial = 55;
+    CHECK(system_choices_same(&c, &d), "the same, the serial aside");
+    /* received choices are checked field by field */
+    struct system_choices bad = d;
+    bad.scale = 130;
+    CHECK(!system_choices_valid(&bad), "a scale between steps");
+    bad = d;
+    bad.week_start = 3;
+    CHECK(!system_choices_valid(&bad), "a week starting on Wednesday");
+    bad = d;
+    bad.reserved[2] = 1;
+    CHECK(!system_choices_valid(&bad), "reserved not zero");
+    bad = d;
+    bad.accent = SYSTEM_ACCENT_COUNT;
+    CHECK(!system_choices_valid(&bad), "an accent past the end");
+    /* weeks */
+    CHECK(system_weekday_column(1, 1) == 0 && system_weekday_column(7, 1) == 6 &&
+          system_weekday_column(7, 7) == 0 && system_weekday_column(1, 7) == 1 &&
+          system_weekday_column(6, 6) == 0 && system_weekday_column(5, 6) == 6, "columns");
+    for (unsigned ws = 1; ws <= 7; ws++)
+        for (unsigned col = 0; col < 7; col++)
+            CHECK(system_weekday_column(system_column_weekday(col, ws), ws) == col,
+                  "round trip %u %u", ws, col);
+    /* temperatures, in tenths */
+    CHECK(system_temperature_tenths(40000, SYSTEM_TEMP_CELSIUS) == 400 &&
+          system_temperature_tenths(40000, SYSTEM_TEMP_FAHRENHEIT) == 1040 &&
+          system_temperature_tenths(-40000, SYSTEM_TEMP_FAHRENHEIT) == -400 &&
+          system_temperature_tenths(54550, SYSTEM_TEMP_CELSIUS) == 546, "temperatures");
+    /* dates */
+    char t[64];
+    system_date_text(t, sizeof t, SYSTEM_DATE_DMY, "Mon", 2026, 12, 21, "December", true);
+    CHECK(strcmp(t, "Mon 21 December 2026") == 0, "dmy: %s", t);
+    system_date_text(t, sizeof t, SYSTEM_DATE_MDY, "Mon", 2026, 12, 21, "December", true);
+    CHECK(strcmp(t, "Mon, December 21, 2026") == 0, "mdy: %s", t);
+    system_date_text(t, sizeof t, SYSTEM_DATE_YMD, NULL, 2026, 3, 5, "March", true);
+    CHECK(strcmp(t, "2026-03-05") == 0, "ymd: %s", t);
+    system_date_text(t, sizeof t, SYSTEM_DATE_YMD, NULL, 2026, 3, 5, "March", false);
+    CHECK(strcmp(t, "03-05") == 0, "ymd without the year: %s", t);
+    system_date_text(t, sizeof t, SYSTEM_DATE_MDY, NULL, 2026, 3, 5, "Mar", false);
+    CHECK(strcmp(t, "Mar 5") == 0, "mdy short: %s", t);
+    system_date_text(t, 6, SYSTEM_DATE_DMY, NULL, 2026, 12, 21, "December", true);
+    CHECK(strcmp(t, "21 De") == 0, "cut to the buffer: %s", t);
+}
+
 static void test_tool_button(const struct kui_theme *dark)
 {
     static uint32_t px[16 * 16];
@@ -3654,6 +3895,9 @@ int main(int argc, char **argv)
     test_share_paint(&dark);
     test_tool_button(&dark);
     test_style_refusals();
+    test_focus_always(&dark);
+    test_follow(&dark, &light);
+    test_system_prefs();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

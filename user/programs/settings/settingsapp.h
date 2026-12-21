@@ -68,6 +68,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "lib/time.h"
+#include "system_prefs.h"
 #include "look/look.h"
 #include "look/edit.h"
 #include "appconf.h"
@@ -649,6 +650,7 @@ enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
     ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
+    ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -708,13 +710,16 @@ struct page {
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
                          page_network, page_wifi, page_sound, page_keyboard, page_mouse, page_users,
                          page_lock, page_security, page_power, page_datetime, page_storage,
-                         page_apps, page_about;
+                         page_apps, page_about, page_accessibility, page_region,
+                         page_agents;
 
 /* The app's shared state (main.c). */
 struct app_state {
     struct wm_window *window;
     struct settings  *desktop;      /* domain "desktop": what we change     */
     struct settings  *own;          /* domain "settings": page, window size */
+    struct settings  *system;       /* domain "system": the system-wide
+                                       choices (system_prefs.h, K481)       */
     int32_t screen_w, screen_h, work_h;
 };
 extern struct app_state app;
@@ -732,6 +737,11 @@ void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
  * reports a failure as a toast. True if saved. */
 bool app_save_desktop(void);
+/* The system-wide choices (system_prefs.h): read them, and write and
+ * save them (the desktop tells every window within 2 s); a failure is
+ * a toast, and false. */
+void app_system_prefs(struct system_prefs *p);
+bool app_save_system(const struct system_prefs *p);
 /* Show another page (by its key, "wifi"). */
 void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports

@@ -1071,7 +1071,6 @@ int disks_fill(const struct disk_info *disks, size_t count, const struct disk_la
 {
     if (count > DISK_MAX || (count > 0 && disks == NULL))
         return -EINVAL;
-    ui_init();
     memset(&app, 0, sizeof app);
     the_app = NULL;
     poll_timer = poll_ms = 0;
@@ -1107,9 +1106,11 @@ int disks_picture_setup(kui_app *a, void *user)
 
 /* The window into `s`, as kui_run would draw it, with no window: the
  * self-test's reference pictures (golden.h; PLAN.md TK1). The disk list
- * has the keys, as when Disks opens. */
+ * has the keys, as when Disks opens. `choices` (NULL: the defaults) are
+ * the person's, followed as kui_run follows them (K481). */
 int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t count,
-                  const struct disk_layout *layout, int item)
+                  const struct disk_layout *layout, int item,
+                  const struct kui_choices *choices)
 {
     if (s == NULL)
         return -EINVAL;
@@ -1120,6 +1121,8 @@ int disks_picture(struct gfx_surface *s, const struct disk_info *disks, size_t c
                                .update = disks_update, .setup = disks_picture_setup };
     kui_app *a = NULL;
     r = kui_app_create(&def, &a);
+    if (r == 0 && choices != NULL && kui_app_follow(a, choices, kui_system_theme(choices->dark)) < 0)
+        r = -EINVAL;
     if (r == 0)
         r = kui_app_frame(a, s->width, s->height);
     if (r == 0 && count > 0) {
@@ -1158,7 +1161,6 @@ int main(int argc, char **argv)
                "                                check its logic (DISK: a scratch disk)\n");
         return 2;
     }
-    ui_init();
     app.standalone = wm_standalone();
     struct account_entry me;
     app.root = identity(&me) == 0 && me.uid == 0;

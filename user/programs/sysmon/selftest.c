@@ -113,6 +113,33 @@ static void test_ranges(void)
     EXPECT_TEXT(text, "");
 }
 
+/* Settings > Region's temperature unit (K481): readings convert, differences
+ * scale without the offset, the ranges follow, and Celsius comes back. */
+static void test_temperature_unit(void)
+{
+    char text[64];
+    struct range r;
+    units_set_temperature(SYSTEM_TEMP_FAHRENHEIT);
+    CHECK(units_temperature() == SYSTEM_TEMP_FAHRENHEIT, "Fahrenheit chosen");
+    format_value(UNIT_CELSIUS, 45000, text, sizeof text);
+    EXPECT_TEXT(text, "113.0 \xC2\xB0""F");
+    format_value(UNIT_CELSIUS, -40000, text, sizeof text);
+    EXPECT_TEXT(text, "-40.0 \xC2\xB0""F");
+    format_temperature(100, false, text, sizeof text);
+    EXPECT_TEXT(text, "212 \xC2\xB0""F");
+    format_temperature(10, true, text, sizeof text);
+    EXPECT_TEXT(text, "18 \xC2\xB0""F");
+    range_set(&r, RANGE_HIGH, 0, 100000, "x");
+    format_range(&r, UNIT_CELSIUS, text, sizeof text);
+    EXPECT_TEXT(text, "up to 212.0 \xC2\xB0""F");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 95000, 4) == STATUS_OK,
+          "limits stay in Celsius inside");
+    units_set_temperature(99);
+    CHECK(units_temperature() == SYSTEM_TEMP_CELSIUS, "a bad unit means Celsius");
+    format_temperature(100, false, text, sizeof text);
+    EXPECT_TEXT(text, "100 \xC2\xB0""C");
+}
+
 static void test_stats(void)
 {
     struct stats s;
@@ -1498,7 +1525,8 @@ static void test_power_kit(void)
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
-        { "ranges", test_ranges }, { "statistics", test_stats }, { "rings", test_rings },
+        { "ranges", test_ranges }, { "temperature unit", test_temperature_unit },
+        { "statistics", test_stats }, { "rings", test_rings },
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },

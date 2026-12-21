@@ -814,6 +814,31 @@ void window_set_fullscreen(struct window *w, bool on)
     window_activate(w);
 }
 
+void window_set_content_size(struct window *w, int32_t width, int32_t height)
+{
+    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
+        return;
+    /* The same bounds as a new window (window_new). */
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
+    if (width > max_w) width = max_w;
+    if (height > max_h) height = max_h;
+    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
+    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    struct gfx_rect f = frame_around(w, w->frame.x, w->frame.y, width, height);
+    /* Keep it on the screen: move it left or up if it now runs off. */
+    if (f.x + f.w > desktop.width)
+        f.x = desktop.width - f.w;
+    if (f.y + f.h > desktop.work.y + desktop.work.h)
+        f.y = desktop.work.y + desktop.work.h - f.h;
+    if (f.x < 0)
+        f.x = 0;
+    if (f.y < desktop.work.y)
+        f.y = desktop.work.y;
+    window_set_frame(w, f);
+    w->restore = f;
+}
+
 bool windows_bar_hidden(void)
 {
     for (int i = stack_count - 1; i >= 0; i--)

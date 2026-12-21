@@ -41,22 +41,61 @@ enum key_style { STYLE_DIGIT, STYLE_FUNCTION, STYLE_EQUALS, STYLE_MEMORY, STYLE_
 
 /* ------------------------------------------------------------ colours -- */
 
-/* What isn't one of the theme's tokens: the calculator's own. */
-#define COLOR_DISPLAY        0xFF212121u    /* behind the number             */
-#define COLOR_TEXT_PRESSED   0xFFD8D8D8u
-#define COLOR_TEXT_DISABLED  0xFF707070u
-#define COLOR_ACCENT_DISABLED 0xFF2E455Eu
-#define COLOR_ACCENT_TEXT    0xFFFFFFFFu
-#define COLOR_ACCENT_TEXT_PRESSED 0xFFDDEAF8u
-#define COLOR_KEY_DISABLED   0xFF333333u
+/* What isn't one of the theme's tokens: the calculator's own, a set for
+ * each theme (K481). The dark set is the reference look; the light one
+ * follows the light theme's faces (white keys on a light grey window, as
+ * Windows' light calculator). The view picks the set each frame. */
+struct calc_palette {
+    uint32_t display;                   /* behind the number                  */
+    uint32_t text_pressed, text_disabled;
+    uint32_t accent_disabled, accent_text, accent_text_pressed;
+    uint32_t key_disabled;
+    uint32_t digit[3];                  /* a digit key: normal, hover, pressed */
+    uint32_t function[3];               /* a function key (the drawn sqrt-x and
+                                           backspace too), a shade darker, so the
+                                           number pad stands out, as in GNOME's
+                                           and elementary's calculators        */
+    uint32_t memory_badge;
+    uint32_t panel_line;                /* left of the history panel          */
+};
+
+#define DARK_DISPLAY        0xFF212121u
+#define DARK_TEXT_PRESSED   0xFFD8D8D8u
+#define DARK_TEXT_DISABLED  0xFF707070u
+#define DARK_ACCENT_DISABLED 0xFF2E455Eu
+#define DARK_ACCENT_TEXT    0xFFFFFFFFu
+#define DARK_ACCENT_TEXT_PRESSED 0xFFDDEAF8u
+#define DARK_KEY_DISABLED   0xFF333333u
+#define DARK_DIGIT          0xFF464646u, 0xFF505050u, 0xFF3C3C3Cu
+#define DARK_FUNCTION       0xFF383838u, 0xFF424242u, 0xFF303030u
+
+#define LIGHT_DISPLAY       0xFFFFFFFFu
+#define LIGHT_TEXT_PRESSED  0xFF5C5C5Cu
+#define LIGHT_TEXT_DISABLED 0xFFA3A3A3u
+#define LIGHT_ACCENT_DISABLED 0xFFA9C4E6u
+#define LIGHT_ACCENT_TEXT   0xFFFFFFFFu
+#define LIGHT_ACCENT_TEXT_PRESSED 0xFFE3EEFAu
+#define LIGHT_KEY_DISABLED  0xFFEDEDEDu
+#define LIGHT_DIGIT         0xFFFFFFFFu, 0xFFF5F5F5u, 0xFFEBEBEBu
+#define LIGHT_FUNCTION      0xFFF7F7F7u, 0xFFEEEEEEu, 0xFFE4E4E4u
+
+static const struct calc_palette dark_palette = {
+    DARK_DISPLAY, DARK_TEXT_PRESSED, DARK_TEXT_DISABLED, DARK_ACCENT_DISABLED,
+    DARK_ACCENT_TEXT, DARK_ACCENT_TEXT_PRESSED, DARK_KEY_DISABLED, { DARK_DIGIT },
+    { DARK_FUNCTION }, 0x602D7DD2u, 0x60000000u,
+};
+static const struct calc_palette light_palette = {
+    LIGHT_DISPLAY, LIGHT_TEXT_PRESSED, LIGHT_TEXT_DISABLED, LIGHT_ACCENT_DISABLED,
+    LIGHT_ACCENT_TEXT, LIGHT_ACCENT_TEXT_PRESSED, LIGHT_KEY_DISABLED, { LIGHT_DIGIT },
+    { LIGHT_FUNCTION }, 0x402D7DD2u, 0x18000000u,
+};
+/* The set the painters draw with: chosen by the view each frame (the
+ * calculator has one window; its painters run after its view). */
+static const struct calc_palette *palette = &dark_palette;
+
+/* The close button's red, the same in both themes. */
 #define COLOR_CLOSE_HOVER    0xFFC83C3Cu
 #define COLOR_CLOSE_PRESSED  0xFFA83030u
-#define COLOR_MEMORY_BADGE   0x602D7DD2u
-
-/* A function key's faces, normal, hover, pressed (the drawn √x and ⌫;
- * the templates below have the same, and the digits' a shade lighter, so
- * the number pad stands out, as in GNOME's and elementary's calculators). */
-static const uint32_t function_faces[3] = { 0xFF383838u, 0xFF424242u, 0xFF303030u };
 
 /* ----------------------------------------------------------- the keys -- */
 
@@ -109,56 +148,13 @@ static const struct {
 /* ---------------------------------------------------- the key looks -- */
 
 /* A key's template: a round-cornered face (by state) and its label in the
- * key's font, centred. The flashing twin starts from the pressed look. */
+ * key's font, centred. The flashing twin starts from the pressed look.
+ * Templates hold colours, so there is a set for each palette: KEY_LOOKS
+ * makes one from a palette's macros (DARK_..., LIGHT_...). */
 #define FACE_SETTERS(hot, pressed, disabled)                                         \
     KUI_SET_ARGB(KUI_ST_HOT, KUI_PR_BACKGROUND, hot),                                \
     KUI_SET_ARGB(KUI_ST_PRESSED, KUI_PR_BACKGROUND, pressed),                        \
     KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_BACKGROUND, disabled)
-static const struct kui_setter digit_face[] = {
-    FACE_SETTERS(0xFF505050u, 0xFF3C3C3Cu, COLOR_KEY_DISABLED),
-};
-static const struct kui_setter function_face[] = {
-    FACE_SETTERS(0xFF424242u, 0xFF303030u, COLOR_KEY_DISABLED),
-};
-static const struct kui_setter equals_face[] = {
-    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_ACCENT_HOVER),
-    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),
-    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_BACKGROUND, COLOR_ACCENT_DISABLED),
-};
-static const struct kui_setter memory_face[] = {
-    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
-    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
-};
-static const struct kui_setter key_label[] = {
-    KUI_SET_ARGB(KUI_ST_PRESSED, KUI_PR_COLOR, COLOR_TEXT_PRESSED),
-    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, COLOR_TEXT_DISABLED),
-};
-static const struct kui_setter equals_label[] = {
-    KUI_SET_ARGB(KUI_ST_PRESSED, KUI_PR_COLOR, COLOR_ACCENT_TEXT_PRESSED),
-    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, COLOR_ACCENT_TEXT),
-};
-static const struct kui_setter memory_label[] = {
-    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, COLOR_TEXT_DISABLED),
-};
-/* the flashing twins: pressed from the start */
-static const struct kui_setter digit_flash[] = {
-    KUI_SET_ARGB(0, KUI_PR_BACKGROUND, 0xFF3C3C3Cu),
-};
-static const struct kui_setter function_flash[] = {
-    KUI_SET_ARGB(0, KUI_PR_BACKGROUND, 0xFF303030u),
-};
-static const struct kui_setter equals_flash[] = {
-    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),
-};
-static const struct kui_setter memory_flash[] = {
-    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_PRESSED),
-};
-static const struct kui_setter key_label_flash[] = {
-    KUI_SET_ARGB(0, KUI_PR_COLOR, COLOR_TEXT_PRESSED),
-};
-static const struct kui_setter equals_label_flash[] = {
-    KUI_SET_ARGB(0, KUI_PR_COLOR, COLOR_ACCENT_TEXT_PRESSED),
-};
 
 #define N(a) (uint32_t)(sizeof (a) / sizeof (a)[0])
 #define NO_COLOR ((struct kui_color){ .kind = 0 })
@@ -174,47 +170,120 @@ static const struct kui_setter equals_label_flash[] = {
                      .height = KUI_GROW, .text_align = KUI_CENTER, .color = label_color }, \
           .setters = label, .setter_count = N(label) },                              \
     }
-static const struct kui_part digit_parts[] =
-    KEY_PARTS(KUI_ARGB(0xFF464646u), digit_face, KUI_TOKEN(KUI_C_TEXT), key_label);
-static const struct kui_part function_parts[] =
-    KEY_PARTS(KUI_ARGB(0xFF383838u), function_face, KUI_TOKEN(KUI_C_TEXT), key_label);
-static const struct kui_part equals_parts[] =
-    KEY_PARTS(KUI_TOKEN(KUI_C_ACCENT), equals_face, KUI_ARGB(COLOR_ACCENT_TEXT), equals_label);
-static const struct kui_part memory_parts[] =
-    KEY_PARTS(NO_COLOR, memory_face, KUI_TOKEN(KUI_C_TEXT_2), memory_label);
-static const struct kui_part digit_flash_parts[] =
-    KEY_PARTS(KUI_ARGB(0xFF464646u), digit_flash, KUI_TOKEN(KUI_C_TEXT), key_label_flash);
-static const struct kui_part function_flash_parts[] =
-    KEY_PARTS(KUI_ARGB(0xFF383838u), function_flash, KUI_TOKEN(KUI_C_TEXT), key_label_flash);
-static const struct kui_part equals_flash_parts[] =
-    KEY_PARTS(KUI_TOKEN(KUI_C_ACCENT), equals_flash, KUI_ARGB(COLOR_ACCENT_TEXT),
-              equals_label_flash);
-static const struct kui_part memory_flash_parts[] =
-    KEY_PARTS(NO_COLOR, memory_flash, KUI_TOKEN(KUI_C_TEXT_2), memory_label);
+#define FIRST3(a, b, c) a
+#define SECOND3(a, b, c) b
+#define THIRD3(a, b, c) c
+#define FIRST(x) FIRST3(x)
+#define SECOND(x) SECOND3(x)
+#define THIRD(x) THIRD3(x)
 
-static const struct kui_template key_templates[STYLE_COUNT][2] = {
-    [STYLE_DIGIT] = { { sizeof(struct kui_template), "calc-digit", digit_parts, 2 },
-                      { sizeof(struct kui_template), "calc-digit-flash", digit_flash_parts, 2 } },
-    [STYLE_FUNCTION] = { { sizeof(struct kui_template), "calc-function", function_parts, 2 },
-                         { sizeof(struct kui_template), "calc-function-flash",
-                           function_flash_parts, 2 } },
-    [STYLE_EQUALS] = { { sizeof(struct kui_template), "calc-equals", equals_parts, 2 },
-                       { sizeof(struct kui_template), "calc-equals-flash", equals_flash_parts, 2 } },
-    [STYLE_MEMORY] = { { sizeof(struct kui_template), "calc-memory", memory_parts, 2 },
-                       { sizeof(struct kui_template), "calc-memory-flash", memory_flash_parts, 2 } },
+#define KEY_LOOKS(P)                                                                 \
+static const struct kui_setter P##_digit_face[] = {                                  \
+    FACE_SETTERS(SECOND(P##_DIGIT), THIRD(P##_DIGIT), P##_KEY_DISABLED),             \
+};                                                                                   \
+static const struct kui_setter P##_function_face[] = {                               \
+    FACE_SETTERS(SECOND(P##_FUNCTION), THIRD(P##_FUNCTION), P##_KEY_DISABLED),       \
+};                                                                                   \
+static const struct kui_setter P##_equals_face[] = {                                 \
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_ACCENT_HOVER),                \
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),          \
+    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_BACKGROUND, P##_ACCENT_DISABLED),           \
+};                                                                                   \
+static const struct kui_setter P##_memory_face[] = {                                 \
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),                       \
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),                 \
+};                                                                                   \
+static const struct kui_setter P##_key_label[] = {                                   \
+    KUI_SET_ARGB(KUI_ST_PRESSED, KUI_PR_COLOR, P##_TEXT_PRESSED),                    \
+    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, P##_TEXT_DISABLED),                  \
+};                                                                                   \
+static const struct kui_setter P##_equals_label[] = {                                \
+    KUI_SET_ARGB(KUI_ST_PRESSED, KUI_PR_COLOR, P##_ACCENT_TEXT_PRESSED),             \
+    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, P##_ACCENT_TEXT),                    \
+};                                                                                   \
+static const struct kui_setter P##_memory_label[] = {                                \
+    KUI_SET_ARGB(KUI_ST_DISABLED, KUI_PR_COLOR, P##_TEXT_DISABLED),                  \
+};                                                                                   \
+/* the flashing twins: pressed from the start */                                    \
+static const struct kui_setter P##_digit_flash[] = {                                 \
+    KUI_SET_ARGB(0, KUI_PR_BACKGROUND, THIRD(P##_DIGIT)),                            \
+};                                                                                   \
+static const struct kui_setter P##_function_flash[] = {                              \
+    KUI_SET_ARGB(0, KUI_PR_BACKGROUND, THIRD(P##_FUNCTION)),                         \
+};                                                                                   \
+static const struct kui_setter P##_equals_flash[] = {                                \
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),                       \
+};                                                                                   \
+static const struct kui_setter P##_memory_flash[] = {                                \
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_PRESSED),                              \
+};                                                                                   \
+static const struct kui_setter P##_key_label_flash[] = {                             \
+    KUI_SET_ARGB(0, KUI_PR_COLOR, P##_TEXT_PRESSED),                                 \
+};                                                                                   \
+static const struct kui_setter P##_equals_label_flash[] = {                          \
+    KUI_SET_ARGB(0, KUI_PR_COLOR, P##_ACCENT_TEXT_PRESSED),                          \
+};                                                                                   \
+static const struct kui_part P##_digit_parts[] =                                     \
+    KEY_PARTS(KUI_ARGB(FIRST(P##_DIGIT)), P##_digit_face, KUI_TOKEN(KUI_C_TEXT),     \
+              P##_key_label);                                                        \
+static const struct kui_part P##_function_parts[] =                                  \
+    KEY_PARTS(KUI_ARGB(FIRST(P##_FUNCTION)), P##_function_face, KUI_TOKEN(KUI_C_TEXT), \
+              P##_key_label);                                                        \
+static const struct kui_part P##_equals_parts[] =                                    \
+    KEY_PARTS(KUI_TOKEN(KUI_C_ACCENT), P##_equals_face, KUI_ARGB(P##_ACCENT_TEXT),   \
+              P##_equals_label);                                                     \
+static const struct kui_part P##_memory_parts[] =                                    \
+    KEY_PARTS(NO_COLOR, P##_memory_face, KUI_TOKEN(KUI_C_TEXT_2), P##_memory_label); \
+static const struct kui_part P##_digit_flash_parts[] =                               \
+    KEY_PARTS(KUI_ARGB(FIRST(P##_DIGIT)), P##_digit_flash, KUI_TOKEN(KUI_C_TEXT),    \
+              P##_key_label_flash);                                                  \
+static const struct kui_part P##_function_flash_parts[] =                            \
+    KEY_PARTS(KUI_ARGB(FIRST(P##_FUNCTION)), P##_function_flash, KUI_TOKEN(KUI_C_TEXT), \
+              P##_key_label_flash);                                                  \
+static const struct kui_part P##_equals_flash_parts[] =                              \
+    KEY_PARTS(KUI_TOKEN(KUI_C_ACCENT), P##_equals_flash, KUI_ARGB(P##_ACCENT_TEXT),  \
+              P##_equals_label_flash);                                               \
+static const struct kui_part P##_memory_flash_parts[] =                              \
+    KEY_PARTS(NO_COLOR, P##_memory_flash, KUI_TOKEN(KUI_C_TEXT_2), P##_memory_label);
+
+KEY_LOOKS(DARK)
+KEY_LOOKS(LIGHT)
+
+#define TEMPLATE(name, parts) { sizeof(struct kui_template), name, parts, 2 }
+/* [dark][style][flashing] */
+static const struct kui_template key_templates[2][STYLE_COUNT][2] = {
+    { [STYLE_DIGIT] = { TEMPLATE("calc-digit-light", LIGHT_digit_parts),
+                        TEMPLATE("calc-digit-flash-light", LIGHT_digit_flash_parts) },
+      [STYLE_FUNCTION] = { TEMPLATE("calc-function-light", LIGHT_function_parts),
+                           TEMPLATE("calc-function-flash-light", LIGHT_function_flash_parts) },
+      [STYLE_EQUALS] = { TEMPLATE("calc-equals-light", LIGHT_equals_parts),
+                         TEMPLATE("calc-equals-flash-light", LIGHT_equals_flash_parts) },
+      [STYLE_MEMORY] = { TEMPLATE("calc-memory-light", LIGHT_memory_parts),
+                         TEMPLATE("calc-memory-flash-light", LIGHT_memory_flash_parts) } },
+    { [STYLE_DIGIT] = { TEMPLATE("calc-digit", DARK_digit_parts),
+                        TEMPLATE("calc-digit-flash", DARK_digit_flash_parts) },
+      [STYLE_FUNCTION] = { TEMPLATE("calc-function", DARK_function_parts),
+                           TEMPLATE("calc-function-flash", DARK_function_flash_parts) },
+      [STYLE_EQUALS] = { TEMPLATE("calc-equals", DARK_equals_parts),
+                         TEMPLATE("calc-equals-flash", DARK_equals_flash_parts) },
+      [STYLE_MEMORY] = { TEMPLATE("calc-memory", DARK_memory_parts),
+                         TEMPLATE("calc-memory-flash", DARK_memory_flash_parts) } },
 };
 
 /* The templates' ids in the one window's ui (calc_templates). */
-static uint32_t template_id[STYLE_COUNT][2];
+static uint32_t template_ids[2][STYLE_COUNT][2];
+/* The current palette's: template_id[style][flashing]. */
+static uint32_t (*template_id)[2] = template_ids[1];
 
 int calc_templates(kui_ui *ui)
 {
-    for (int s = 0; s < STYLE_COUNT; s++)
-        for (int f = 0; f < 2; f++) {
-            int r = kui_template_add(ui, &key_templates[s][f], &template_id[s][f]);
-            if (r < 0)
-                return r;
-        }
+    for (int d = 0; d < 2; d++)
+        for (int s = 0; s < STYLE_COUNT; s++)
+            for (int f = 0; f < 2; f++) {
+                int r = kui_template_add(ui, &key_templates[d][s][f], &template_ids[d][s][f]);
+                if (r < 0)
+                    return r;
+            }
     return 0;
 }
 
@@ -381,7 +450,7 @@ static void paint_display(void *user, struct gfx_surface *s, struct gfx_rect box
     const struct calc *c = &((const struct calc_app *)user)->calc;
     int32_t px = (int32_t)scale;
 #define P(v) ((v) * px / 100)
-    gfx_fill_round_rect(s, box, P(10), COLOR_DISPLAY);
+    gfx_fill_round_rect(s, box, P(10), palette->display);
     gfx_draw_round_rect(s, box, P(10), 1, theme->color[KUI_C_CARD_BORDER]);
     struct gfx_rect expression = gfx_rect_make(box.x + P(14), box.y + P(6), box.w - P(28),
                                                P(EXPRESSION_HEIGHT));
@@ -426,7 +495,7 @@ static void paint_display(void *user, struct gfx_surface *s, struct gfx_rect box
     if (c->has_memory) {
         int32_t middle = line.y + f->ascent - f->size * 36 / 100;
         struct gfx_rect badge = gfx_rect_make(display.x, middle - P(10), P(22), P(20));
-        gfx_fill_round_rect(s, badge, P(5), COLOR_MEMORY_BADGE);
+        gfx_fill_round_rect(s, badge, P(5), palette->memory_badge);
         gfx_draw_text_in(s, font(GFX_FONT_SANS_BOLD, 13, scale), badge, "M", GFX_ALIGN_CENTER,
                          theme->color[KUI_C_TEXT]);
     }
@@ -451,8 +520,8 @@ static void paint_sign_key(void *user, struct gfx_surface *s, struct gfx_rect r,
     bool pressed = enabled && ((state & KUI_ST_PRESSED) || flash);
     int look = pressed ? 2 : (enabled && (state & KUI_ST_HOT)) ? 1 : 0;
     gfx_fill_round_rect(s, r, RADIUS * (int32_t)scale / 100,
-                        enabled ? function_faces[look] : COLOR_KEY_DISABLED);
-    uint32_t color = !enabled ? COLOR_TEXT_DISABLED : pressed ? COLOR_TEXT_PRESSED
+                        enabled ? palette->function[look] : palette->key_disabled);
+    uint32_t color = !enabled ? palette->text_disabled : pressed ? palette->text_pressed
                                                               : theme->color[KUI_C_TEXT];
     const struct gfx_font *f = font(GFX_FONT_SANS, label_size(r.h * 100 / (int32_t)scale), scale);
     if (key == CALC_KEY_BACKSPACE) {
@@ -479,8 +548,9 @@ static void paint_entry(void *user, struct gfx_surface *s, struct gfx_rect r,
     if (state & KUI_ST_HOT)
         gfx_fill_round_rect(s, r, RADIUS * (int32_t)scale / 100,
                             theme->color[(state & KUI_ST_PRESSED) ? KUI_C_PRESSED : KUI_C_HOVER]);
-    const struct gfx_font *small = font(GFX_FONT_SANS, 13, scale);
-    const struct gfx_font *big = font(GFX_FONT_SANS_BOLD, 20, scale);
+    /* the theme's body and title fonts: they grow with the text size */
+    const struct gfx_font *small = kui_theme_font(theme, KUI_F_BODY, scale);
+    const struct gfx_font *big = kui_theme_font(theme, KUI_F_TITLE, scale);
     int32_t pad = 10 * (int32_t)scale / 100;
     struct gfx_rect text = gfx_rect_make(r.x + pad, r.y + 8 * (int32_t)scale / 100, r.w - 2 * pad,
                                          small->line_height);
@@ -558,7 +628,7 @@ static void history_panel(kui_ui *ui, const struct calc_app *a, int32_t width, i
     const struct calc *c = &a->calc;
     kui_row(ui, KUI_KEY("history"), .width = KUI_FIXED(width), .height = KUI_FIXED(height),
             .background = KUI_TOKEN(KUI_C_SIDEBAR)) {
-        kui_box(ui, .width = KUI_FIXED(1), .height = KUI_GROW, .background = KUI_ARGB(0x60000000u));
+        kui_box(ui, .width = KUI_FIXED(1), .height = KUI_GROW, .background = KUI_ARGB(palette->panel_line));
         kui_column(ui, KUI_KEY("panel"), .width = KUI_GROW, .height = KUI_GROW,
                    .pad = { .left = 7, .right = 8 }) {
             kui_text(ui, "History", KUI_KEY("title"), .width = KUI_GROW,
@@ -571,8 +641,10 @@ static void history_panel(kui_ui *ui, const struct calc_app *a, int32_t width, i
                          .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
                 kui_box(ui, .height = KUI_GROW);
             } else {
-                const struct gfx_font *small = gfx_font_get(GFX_FONT_SANS, 13);
-                const struct gfx_font *big = gfx_font_get(GFX_FONT_SANS_BOLD, 20);
+                /* in points: the theme's fonts at 100% (paint_entry's) */
+                const struct kui_theme *theme = kui_get_theme(ui);
+                const struct gfx_font *small = kui_theme_font(theme, KUI_F_BODY, 100);
+                const struct gfx_font *big = kui_theme_font(theme, KUI_F_TITLE, 100);
                 int32_t item_h = small->line_height + big->line_height + 22;
                 /* a new generation after "=": a new list, scrolled to the
                  * top, where the newest entry is */
@@ -608,6 +680,11 @@ void calc_view(kui_ui *ui, const void *state, void *user)
 {
     (void)user;
     const struct calc_app *a = state;
+    /* the colours of the theme in use (K481): the painters and the keys'
+     * templates follow */
+    bool dark = kui_get_choices(ui)->dark;
+    palette = dark ? &dark_palette : &light_palette;
+    template_id = template_ids[dark];
     const struct calc *c = &a->calc;
     int32_t w, h;
     kui_frame_points(ui, &w, &h);

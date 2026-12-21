@@ -471,9 +471,12 @@ static void build_cpu(struct snapshot *s, uint64_t now)
     struct range temp_range;
     memset(&temp_range, 0, sizeof temp_range);
     if (have_tjmax) {
-        snprintf(text, sizeof text, offset > 0 ? "TjMax %d \xC2\xB0" "C - TCC offset %d (MSR 0x1A2)"
-                                               : "TjMax %d \xC2\xB0" "C (MSR 0x1A2)%.0d",
-                 tjmax, offset);
+        char limit[32];
+        format_temperature(tjmax, false, limit, sizeof limit);
+        if (offset > 0)
+            snprintf(text, sizeof text, "TjMax %s - TCC offset %d (MSR 0x1A2)", limit, offset);
+        else
+            snprintf(text, sizeof text, "TjMax %s (MSR 0x1A2)", limit);
         range_set(&temp_range, RANGE_HIGH | RANGE_WARN_HIGH, 0,
                   (int64_t)(tjmax - offset) * 1000, text);
     }

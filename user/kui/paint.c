@@ -35,6 +35,32 @@ const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node 
     return gfx_font_get(style, kui__px(ui, v.font_size != 0 ? v.font_size : spec->size));
 }
 
+const struct gfx_font *kui_theme_font(const struct kui_theme *theme, enum kui_font_token f,
+                                      uint32_t scale)
+{
+    if (theme == NULL)
+        theme = kui_theme_builtin();
+    const struct kui_font_spec *spec = &theme->font[(unsigned)f < KUI_FONT_COUNT ? f : KUI_F_BODY];
+    enum gfx_font_style style = spec->style == KUI_FONT_SANS_BOLD ? GFX_FONT_SANS_BOLD
+                              : spec->style == KUI_FONT_MONO ? GFX_FONT_MONO : GFX_FONT_SANS;
+    return gfx_font_get(style, kui_scaled(spec->size, scale));
+}
+
+uint32_t kui_theme_color(const struct kui_theme *theme, enum kui_color_token c)
+{
+    if (theme == NULL)
+        theme = kui_theme_builtin();
+    return (unsigned)c < KUI_COLOR_COUNT ? theme->color[c] : 0;
+}
+
+int32_t kui_scaled(int32_t points, uint32_t scale)
+{
+    if (scale == 0)
+        scale = 100;
+    int64_t px = ((int64_t)points * scale + 50) / 100;
+    return px > KUI_PX_LIMIT ? KUI_PX_LIMIT : px < -KUI_PX_LIMIT ? -KUI_PX_LIMIT : (int32_t)px;
+}
+
 uint32_t kui__color(const struct kui_ui *ui, struct kui_color c, uint32_t fallback)
 {
     if (c.kind == 1)

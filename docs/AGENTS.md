@@ -287,6 +287,16 @@ security verify                     root: are the agents' logs (and the
                                     security log) unbroken chains?
 ```
 
+**Settings > AI and agents** (K481, December 2026) shows the same
+without a terminal: every agent the person may see, with its state and
+what it is doing, Pause/Resume and Stop; a click opens one, with its
+grants (each with Revoke) and its newest records, refusals marked. It
+reads the kernel again every second, so it never shows a stale state,
+and a refused action says why in words (only an agent's owner or root
+may act on it). Making agents and granting rights stay with the
+`agents` command for now: a grant is a decision the person types, and
+the page adds no way around that.
+
 `agents report` prints versioned `key=value` lines (`agents v1`, `agent
 v1 ...`, `grant v1 ...`; fields only ever added at the end): the
 machine-readable state of every agent the caller may see. The same comes

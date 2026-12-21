@@ -39,12 +39,14 @@
  */
 #include "kovalen.h"
 #include "wm/wm.h"
+#include "system_prefs.h"
 #include "wm/cursor.h"
 #include "gfx/system.h"
 #include "gfx/damage.h"
 
 /* How long to wait for the desktop's answers before giving up. */
 #define ANSWER_TIMEOUT_MS   5000
+#define SETTINGS_WAIT_MS    250     /* the choices after the welcome (K481) */
 /* If the desktop hasn't confirmed a present after this long, send the
  * next one anyway (it should never happen; this is just insurance). */
 #define PRESENT_TIMEOUT_MS  1000
@@ -99,6 +101,7 @@ static struct {
     bool             list_lost;         /* window-list events were lost: a
                                            WM_CHANGE_LIST_AGAIN is due      */
     uint64_t         period_ns;         /* one refresh of the screen        */
+    struct system_choices choices;      /* the person's, from the desktop   */
 
     /* STANDALONE */
     struct gfx_display display;
@@ -734,6 +737,19 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_SETTINGS: {
+        /* Kept here first, so a program that lost the event in a full
+         * queue still finds the new choices (wm_system_choices). */
+        const struct wm_ev_settings *m = (const struct wm_ev_settings *)data;
+        if (size < (long)sizeof *m || !system_choices_valid(&m->choices) ||
+            m->choices.serial == wm.choices.serial)
+            break;
+        wm.choices = m->choices;
+        e.type = WM_EVENT_SETTINGS;
+        e.window = NULL;
+        push_event(&e);
+        break;
+    }
     case WM_EV_WINDOW_LIST_OVERFLOW:
         /* The desktop lost change events for us: the program lists the
          * windows again (take_event hands it WM_CHANGE_LIST_AGAIN). */
@@ -797,6 +813,37 @@ static void disconnect(void)
     wm.server = wm.events = -1;
 }
 
+/*
+ * The person's choices (K481) follow the welcome at once: the desktop
+ * sends WM_EV_SETTINGS straight after it, before anything else. Waiting
+ * for it here means the first window is drawn their way. A desktop that
+ * sends none (or bad ones) leaves the defaults; the wait is short, as
+ * the message is already on its way.
+ */
+static void receive_choices(uint64_t deadline)
+{
+    uint64_t now = uptime_ms(), until = now + SETTINGS_WAIT_MS;
+    if (until > deadline)
+        until = deadline;
+    while (now < until) {
+        uint8_t data[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long got = receive_one(data, &info, until - now);
+        if (got <= 0)
+            return;
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        const struct wm_ev_settings *m = (const struct wm_ev_settings *)data;
+        if (info.sender_pid == wm.desktop_pid && info.size >= sizeof *m &&
+            m->header.type == WM_EV_SETTINGS) {
+            if (system_choices_valid(&m->choices))
+                wm.choices = m->choices;
+            return;
+        }
+        now = uptime_ms();
+    }
+}
+
 static int connect_to_desktop(int server)
 {
     wm.server = server;
@@ -840,6 +887,8 @@ static int connect_to_desktop(int server)
         }
         wm.desktop_pid = info.sender_pid;
         wm.period_ns = period_for(w->refresh_mhz);
+        system_choices_defaults(&wm.choices);
+        receive_choices(deadline);
         wm.screen_width = w->screen_width;
         wm.screen_height = w->screen_height;
         wm.work_height = w->work_height;
@@ -861,6 +910,16 @@ static int start(void)
     if (server < 0)
         return server;
     return connect_to_desktop(server);
+}
+
+int wm_connect(void)
+{
+    if (wm.mode == NOT_CONNECTED) {
+        int err = start();
+        if (err < 0)
+            return err;
+    }
+    return wm.gone ? -EPIPE : 0;
 }
 
 /* Ask the desktop for a window and wait for the answer. Other events
@@ -1108,6 +1167,22 @@ int wm_window_set_fullscreen(struct wm_window *w, bool on)
     f.header.window = w->id;
     f.on = on ? 1 : 0;
     return port_send(wm.server, &f, sizeof f, NO_HANDLE, 0);
+}
+
+int wm_window_set_size(struct wm_window *w, int32_t width, int32_t height)
+{
+    if (w == NULL || !w->used || width < WM_WINDOW_MIN_SIDE || height < WM_WINDOW_MIN_SIDE ||
+        width > WM_WINDOW_MAX_SIDE || height > WM_WINDOW_MAX_SIDE)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;                       /* the window is the screen */
+    struct wm_set_size m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_SET_SIZE;
+    m.header.window = w->id;
+    m.width = width;
+    m.height = height;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
 }
 
 int wm_notify(const char *title, const char *body, const char *icon)
@@ -1438,6 +1513,14 @@ void wm_screen_size(int32_t *width, int32_t *height, int32_t *work_height)
         *height = wm.screen_height;
     if (work_height != NULL)
         *work_height = wm.work_height;
+}
+
+bool wm_system_choices(struct system_choices *out)
+{
+    if (wm.mode != ON_DESKTOP)
+        return false;
+    *out = wm.choices;
+    return true;
 }
 
 /* ------------------------------------------------- frame callbacks -- */

@@ -67,6 +67,7 @@
 #include "gfx/system.h"
 #include "wm/protocol.h"
 #include "settings.h"
+#include "system_prefs.h"
 #include "clipboard.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
@@ -319,6 +320,9 @@ void window_set_title(struct window *w, const char *title);
 /* WM_FULLSCREEN: the whole screen for a resizable window of a program's,
  * or back to its frame. */
 void window_set_fullscreen(struct window *w, bool on);
+/* WM_SET_SIZE: the contents at width x height, held inside the screen;
+ * nothing for a maximized, snapped or full-screen window. */
+void window_set_content_size(struct window *w, int32_t width, int32_t height);
 /* The topmost shown window is full screen: no panel or taskbar now. */
 bool windows_bar_hidden(void);
 /* The window under (x, y), skipping minimized ones; NULL for none. */
@@ -569,6 +573,9 @@ struct desktop {
 
     struct gfx_surface wallpaper;       /* scaled to the screen            */
     struct settings   *settings;        /* "desktop" (settings.h); may be NULL */
+    struct settings   *system;          /* "system" (system_prefs.h); may be NULL */
+    struct system_prefs system_prefs;   /* ... as read, made valid          */
+    struct system_choices choices;      /* ... as programs follow them now  */
     char               wallpaper_shown[FILE_PATH_MAX]; /* its file and fit, */
     char               wallpaper_fit[16];             /* to see a change   */
 
@@ -590,6 +597,11 @@ struct desktop {
 };
 
 extern struct desktop desktop;
+
+/* The person's system-wide choices (K481, main.c): read them again if
+ * the file changed, settle "automatic" by the hour, and tell every
+ * program if anything is different. */
+void system_choices_refresh(bool file_changed);
 
 /* Repaint this part of the screen (soon: in the next compose). */
 void damage(struct gfx_rect r);
@@ -733,6 +745,9 @@ void popup_resize(struct gfx_rect rect);
 
 void start_menu_toggle(void);
 void calendar_toggle(void);
+/* The person's choices changed (week start, date format): the open
+ * calendar works out its grid again. */
+void calendar_choices_changed(void);
 void thumbnails_show(int group);
 void switcher_key(const struct input_event *e);    /* Alt+Tab */
 /* Windows changed: a window the switcher lists may be gone. */

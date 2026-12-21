@@ -5,11 +5,6 @@
  */
 #include "calapp.h"
 
-struct cal_date calapp_week_start(struct cal_date d)
-{
-    return cal_add_days(d, -(cal_weekday(d) - 1));
-}
-
 struct cal_date calapp_step(struct cal_date d, enum view v, int n)
 {
     switch (v) {

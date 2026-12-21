@@ -66,6 +66,34 @@ int kui_theme_parse(const char *text, size_t length, const struct kui_theme *bas
  * a look. */
 const struct kui_theme *kui_theme_builtin(void);
 
+/* ---- The person's choices (K481: Settings > Appearance and
+ * Accessibility), applied over a system theme by kui_run. ---- */
+
+/* The accent colours offered: 0 is Blue, the themes' own (kept as the
+ * theme file has it); each other one has a dark and a light set, chosen
+ * by measurement (white on the accent at least 4.0:1 on dark and 5.0:1
+ * on light, links at least 4.5:1 on the window; theme.c). */
+#define KUI_ACCENT_COUNT 8
+/* The accent's name ("blue", "purple" ...): what the settings file says;
+ * NULL past the end. */
+const char *kui_accent_name(uint32_t accent);
+/* The number of a name, or -1. */
+int kui_accent_find(const char *name);
+/* The accent's colour on the dark theme, to show it as a swatch (Settings
+ * > Appearance); Blue (and anything past the end) is the built-in one. */
+uint32_t kui_accent_swatch(uint32_t accent);
+/* Accent `accent` into `t`: the accent, its hover and pressed, the links,
+ * and the colour (not the alpha) of the focus ring and the selections.
+ * `dark` picks the set; accent 0 leaves `t` as it is. 0, or -EINVAL past
+ * the end (t unchanged). */
+int kui_theme_set_accent(struct kui_theme *t, uint32_t accent, bool dark);
+/* Text size: every font token's size times percent / 100 (100 to 200;
+ * others are clamped), rounded, at most KUI_THEME_FONT_MAX. The fonts are
+ * drawn at the nearest size gfx has (gfx/font.h). */
+void kui_theme_set_text_size(struct kui_theme *t, uint32_t percent);
+/* Reduce motion: every motion token 0 (nothing slides or fades). */
+void kui_theme_reduce_motion(struct kui_theme *t);
+
 /* A token's name ("accent"), for messages and the catalogue; NULL if the
  * number is out of range. */
 const char *kui_color_name(enum kui_color_token t);

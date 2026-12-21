@@ -808,9 +808,26 @@ static void test_quick(void)
 static void test_app_model(void)
 {
     /* The week a date is in, and the period steps of each view. */
-    CHECK(same(calapp_week_start(D(2026, 12, 4)), D(2026, 11, 30)));
-    CHECK(same(calapp_week_start(D(2026, 11, 30)), D(2026, 11, 30)));
-    CHECK(same(calapp_week_start(D(2027, 1, 3)), D(2026, 12, 28)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 1), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2026, 11, 30), 1), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2027, 1, 3), 1), D(2026, 12, 28)));
+    /* Weeks that start on Sunday (7) or Saturday (6), the Regional
+     * setting (K481), and a bad value falling back to Monday. */
+    CHECK(same(cal_week_start(D(2026, 12, 4), 7), D(2026, 11, 29)));
+    CHECK(same(cal_week_start(D(2026, 11, 29), 7), D(2026, 11, 29)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 6), D(2026, 11, 28)));
+    CHECK(same(cal_week_start(D(2026, 12, 5), 6), D(2026, 12, 5)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 0), D(2026, 11, 30)));
+    CHECK(same(cal_week_start(D(2026, 12, 4), 8), D(2026, 11, 30)));
+    /* February 2026 starts on a Sunday: 4 rows when weeks start then. */
+    CHECK(same(cal_grid_start_from(2026, 2, 1), D(2026, 1, 26)));
+    CHECK(same(cal_grid_start_from(2026, 2, 7), D(2026, 2, 1)));
+    CHECK(same(cal_grid_start_from(2026, 2, 6), D(2026, 1, 31)));
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 1), 5);
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 7), 4);
+    CHECK_EQ(cal_grid_rows_from(2026, 2, 6), 5);
+    CHECK_EQ(cal_grid_rows_from(2026, 8, 1), 6);   /* 1 August 2026 is a Saturday */
+    CHECK_EQ(cal_grid_rows_from(2026, 8, 6), 5);
     CHECK(same(calapp_step(D(2026, 1, 31), VIEW_MONTH, 1), D(2026, 2, 28)));
     CHECK(same(calapp_step(D(2026, 12, 4), VIEW_WEEK, -1), D(2026, 11, 27)));
     CHECK(same(calapp_step(D(2026, 12, 31), VIEW_DAY, 1), D(2027, 1, 1)));
@@ -846,6 +863,9 @@ static void test_app_model(void)
 #define GOLDEN_CALENDAR_WEEK    0xb1c96b6736810ce5ull
 #define GOLDEN_CALENDAR_DAY     0x87fd22915ecf02deull
 #define GOLDEN_CALENDAR_EDITOR  0x708c872fff4aa27bull
+#define GOLDEN_CALENDAR_MONTH_LIGHT  0xf8f6785b469fbf97ull
+#define GOLDEN_CALENDAR_WEEK_150     0x45e27f031c1dc097ull
+#define GOLDEN_CALENDAR_MONTH_SUNDAY 0x8926bbecedfef772ull
 
 static const char picture_events[] =
     "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"
@@ -863,11 +883,17 @@ static int picture_setup(kui_app *a, void *user)
     return calendar_templates(kui_app_ui(a));
 }
 
+/* The person's choices the pictures are drawn with (K481); NULL: the
+ * defaults. The window is 940 x 640 points at their scale. */
+static const struct kui_choices *shown_choices;
+
 static void picture(const char *name, uint64_t expected)
 {
     struct gfx_surface s;
     checks++;
-    if (gfx_surface_alloc(&s, 940, 640) < 0) {
+    uint32_t scale = shown_choices != NULL ? shown_choices->scale : 100;
+    int32_t width = (int32_t)(940 * scale / 100), height = (int32_t)(640 * scale / 100);
+    if (gfx_surface_alloc(&s, width, height) < 0) {
         printf("FAIL picture %s: no memory\n", name);
         failures++;
         return;
@@ -876,8 +902,11 @@ static void picture(const char *name, uint64_t expected)
                                .update = calendar_update, .setup = picture_setup };
     kui_app *a = NULL;
     int r = kui_app_create(&def, &a);
+    if (r == 0 && shown_choices != NULL &&
+        kui_app_follow(a, shown_choices, kui_system_theme(shown_choices->dark)) < 0)
+        r = -EINVAL;
     if (r == 0)
-        r = kui_app_frame(a, 940, 640);
+        r = kui_app_frame(a, width, height);
     if (r != 0) {
         printf("FAIL picture %s: the window (%d)\n", name, r);
         failures++;
@@ -921,6 +950,25 @@ static void test_pictures(void)
     app.selected = app.today;
     editor_open_event(&app.store.events[0]);
     picture("editor", GOLDEN_CALENDAR_EDITOR);
+    app.editor.open = false;
+
+    /* K481: light, 150%, and a week from Sunday with American dates. */
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = false;
+    shown_choices = &light;
+    picture("month-light", GOLDEN_CALENDAR_MONTH_LIGHT);
+    struct kui_choices big = *kui_get_choices(NULL);
+    big.scale = 150;
+    shown_choices = &big;
+    app.view = VIEW_WEEK;
+    picture("week-150", GOLDEN_CALENDAR_WEEK_150);
+    struct kui_choices us = *kui_get_choices(NULL);
+    us.week_start = 7;
+    us.date_format = KUI_DATE_MDY;
+    shown_choices = &us;
+    app.view = VIEW_MONTH;
+    picture("month-sunday", GOLDEN_CALENDAR_MONTH_SUNDAY);
+    shown_choices = NULL;
     cal_store_free(&app.store);
     app = saved;
 }

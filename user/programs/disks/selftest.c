@@ -608,18 +608,25 @@ static void test_ext4(void)
  * before the number here is changed. */
 #define GOLDEN_DISKS_EMPTY      0x44dc03eb69b7456cull
 #define GOLDEN_DISKS_LAYOUT     0x8e488a0493ec336dull
+#define GOLDEN_DISKS_LAYOUT_LIGHT 0x8602a1f33a2154abull
+#define GOLDEN_DISKS_LAYOUT_150   0x0ccc98b2af201430ull
+
+/* The person's choices the pictures are drawn with (K481); NULL: the
+ * defaults. The window is 980 x 640 points at their scale. */
+static const struct kui_choices *shown_choices;
 
 static void picture(const char *name, const struct disk_info *disks, size_t count,
                     const struct disk_layout *l, int item, uint64_t expected)
 {
     struct gfx_surface s;
     checks++;
-    if (gfx_surface_alloc(&s, 980, 640) < 0) {
+    uint32_t scale = shown_choices != NULL ? shown_choices->scale : 100;
+    if (gfx_surface_alloc(&s, (int32_t)(980 * scale / 100), (int32_t)(640 * scale / 100)) < 0) {
         printf("FAIL picture %s: no memory\n", name);
         failures++;
         return;
     }
-    if (disks_picture(&s, disks, count, l, item) != 0) {
+    if (disks_picture(&s, disks, count, l, item, shown_choices) != 0) {
         printf("FAIL picture %s: not drawn\n", name);
         failures++;
     } else if (golden_check("disks", name, &s, expected) < 0) {
@@ -641,6 +648,15 @@ static void test_pictures(void)
     disks[1].bus = DISK_BUS_USB;
     disks[1].table = DISK_TABLE_MBR;
     picture("layout", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT);
+    struct kui_choices light = *kui_get_choices(NULL);
+    light.dark = false;
+    shown_choices = &light;
+    picture("layout-light", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT_LIGHT);
+    struct kui_choices big = *kui_get_choices(NULL);
+    big.scale = 150;
+    shown_choices = &big;
+    picture("layout-150", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT_150);
+    shown_choices = NULL;
 }
 
 /* ------------------------------------------------------------ the window -- */

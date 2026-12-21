@@ -33,6 +33,7 @@
 #include "desktop.h"
 #include "desktop_prefs.h"
 #include "startup.h"
+#include "lib/time.h"
 
 struct desktop desktop;
 
@@ -286,6 +287,43 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
     struct wm_ev_welcome w = { { WM_EV_WELCOME, 0 }, WM_PROTOCOL_VERSION, desktop.width,
                                desktop.height, desktop.work.h, desktop.refresh_mhz };
     client_send(c, &w, sizeof w, -1);
+    struct wm_ev_settings choices = { { WM_EV_SETTINGS, 0 }, desktop.choices };
+    client_send(c, &choices, sizeof choices, -1);
+}
+
+/*
+ * THE PERSON'S SYSTEM-WIDE CHOICES (K481). The desktop is the one place
+ * that reads them for running programs: it settles "automatic" into dark
+ * or light by the local hour, and sends every connected program the
+ * result once per change (WM_EV_SETTINGS), so a hundred windows don't
+ * each read a file every two seconds. A new program gets them in its
+ * welcome. The file is read again only when the settings library says
+ * it changed; the hour is looked at on each pass (every SETTINGS_MS).
+ */
+void system_choices_refresh(bool file_changed)
+{
+    if (file_changed)
+        system_prefs_read(desktop.system, &desktop.system_prefs);
+    int64_t now = 0;
+    unsigned hour = 12;
+    if (unix_time(&now) == 0) {
+        struct date_time dt;
+        time_from_unix(now, &dt);
+        hour = dt.hour;
+    }
+    struct system_choices next = { .serial = desktop.choices.serial };
+    system_prefs_resolve(&desktop.system_prefs, hour, &next);
+    if (system_choices_same(&next, &desktop.choices))
+        return;
+    next.serial = desktop.choices.serial + 1;
+    desktop.choices = next;
+    /* the desktop's own readers: the panel's date, the calendar */
+    calendar_choices_changed();
+    damage_all();
+    struct wm_ev_settings m = { { WM_EV_SETTINGS, 0 }, next };
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].used)
+            client_send(&clients[i], &m, sizeof m, -1);
 }
 
 /* A string field from a program: make sure it ends inside the field. */
@@ -413,6 +451,13 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         struct window *w = owned(c, h->window);
         if (size == sizeof *m && w != NULL)
             window_set_fullscreen(w, m->on != 0);
+        break;
+    }
+    case WM_SET_SIZE: {
+        const struct wm_set_size *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL)
+            window_set_content_size(w, m->width, m->height);
         break;
     }
     case WM_SET_TITLE: {
@@ -962,6 +1007,8 @@ static bool load_wallpaper(void)
         return false;
     /* No settings object (out of memory): the defaults, from the fallbacks. */
     desktop.settings = settings_open("desktop");
+    desktop.system = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_choices_refresh(true);       /* serial 1: differs from all-zero */
     desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
     update_wallpaper();
     return true;
@@ -1045,6 +1092,7 @@ static void shut_down(void)
     gfx_display_close(&desktop.display);
     gfx_surface_free(&desktop.wallpaper);
     settings_close(desktop.settings);
+    settings_close(desktop.system);
 }
 
 /* ========================================================== main loop == */
@@ -1153,6 +1201,7 @@ int main(int argc, char **argv)
                 panel_settings_changed();
                 icons_settings_changed();   /* the saved places ([icons]) */
             }
+            system_choices_refresh(settings_refresh(desktop.system));
             next_settings = desktop.now + SETTINGS_MS;
         }
         if (next_settings - desktop.now < timeout)

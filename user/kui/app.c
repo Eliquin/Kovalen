@@ -344,6 +344,35 @@ void kui_app_close(kui_app *app)
     run_update(app, &m);
 }
 
+int kui_app_follow(kui_app *app, const struct kui_choices *c, const struct kui_theme *system_theme)
+{
+    if (app == NULL || app->in_update)
+        return -EINVAL;
+    int e = kui_set_choices(app->ui, c);
+    if (e < 0)
+        return e;
+    struct kui_theme t;
+    if (app->def.theme != NULL) {
+        t = *app->def.theme;            /* the app's own look stays its own */
+    } else {
+        t = system_theme != NULL ? *system_theme : *kui_theme_builtin();
+        kui_theme_set_accent(&t, c->accent, c->dark);
+    }
+    kui_theme_set_text_size(&t, c->text_size);   /* help with reading wins */
+    if (c->reduce_motion)
+        kui_theme_reduce_motion(&t);
+    kui_set_theme(app->ui, &t);
+    uint32_t scale = app->def.scale != 0 ? app->def.scale : c->scale;
+    kui_set_scale(app->ui, scale);
+    app->dirty = true;
+    if (app->def.choices_msg != 0) {
+        struct kui_msg m = { .size = sizeof m, .msg = app->def.choices_msg,
+                             .source = KUI_SOURCE_PROGRAM };
+        run_update(app, &m);
+    }
+    return (int)kui_scale(app->ui);
+}
+
 void kui_quit(kui_app *app, int code)
 {
     if (!app->done) {

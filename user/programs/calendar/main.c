@@ -86,7 +86,7 @@ static void update_clock(void)
 /* Scroll the time grid so `minute` is near the top (an hour above it). */
 static void scroll_to(int minute)
 {
-    app.scroll = (minute - 60) * HOUR_H / 60;
+    app.scroll = (minute - 60) * PX(HOUR_H) / 60;
     clamp_scroll();
 }
 
@@ -115,7 +115,8 @@ static void set_view(enum view v)
     app.view = v;
     if (v != VIEW_MONTH) {
         int64_t col = cal_day_number(app.today) -
-                      cal_day_number(v == VIEW_DAY ? app.selected : calapp_week_start(app.selected));
+                      cal_day_number(v == VIEW_DAY ? app.selected
+                                                   : cal_week_start(app.selected, app.week_start));
         scroll_to(col >= 0 && col < (v == VIEW_DAY ? 1 : 7) ? app.now_minute : 8 * 60);
     }
 }
@@ -228,7 +229,7 @@ kui_id calendar_search_id(void)
 /* The body's pointer (KUI_TRACK): its messages, in the window's pixels. */
 static void body_pointer(const struct kui_msg *m)
 {
-    int32_t x = m->x, y = m->y + TOOLBAR_H;
+    int32_t x = m->x, y = m->y + PX(TOOLBAR_H);
     static bool twice;                      /* the press was a double-click */
     switch (m->what) {
     case KUI_WHAT_HOVER:
@@ -288,7 +289,7 @@ static void body_pointer(const struct kui_msg *m)
         if (app.view == VIEW_MONTH) {
             app.selected = calapp_step(app.selected, VIEW_MONTH, m->value < 0 ? -1 : 1);
         } else {
-            app.scroll += (int32_t)m->value * (HOUR_H / 2);
+            app.scroll += (int32_t)m->value * (PX(HOUR_H) / 2);
             clamp_scroll();
         }
         app.hover = body_hit(x, y);
@@ -327,7 +328,7 @@ static void key(kui_app *a, const struct kui_msg *m)
     case KUI_KEY_RIGHT:     sel = cal_add_days(sel, 1); break;
     case KUI_KEY_UP:
         if (app.view == VIEW_DAY) {
-            app.scroll -= HOUR_H;
+            app.scroll -= PX(HOUR_H);
             clamp_scroll();
         } else {
             sel = cal_add_days(sel, -7);
@@ -335,7 +336,7 @@ static void key(kui_app *a, const struct kui_msg *m)
         break;
     case KUI_KEY_DOWN:
         if (app.view == VIEW_DAY) {
-            app.scroll += HOUR_H;
+            app.scroll += PX(HOUR_H);
             clamp_scroll();
         } else {
             sel = cal_add_days(sel, 7);
@@ -452,17 +453,22 @@ static void title_text(char *out, size_t size)
     if (app.view == VIEW_MONTH) {
         snprintf(out, size, "%s %d", cal_month_name(app.selected.month), (int)app.selected.year);
     } else if (app.view == VIEW_WEEK) {
-        struct cal_date a = calapp_week_start(app.selected), b = cal_add_days(a, 6);
-        if (a.year != b.year)
-            snprintf(out, size, "%u %s %d \xE2\x80\x93 %u %s %d", a.day, cal_month_short(a.month),
-                     (int)a.year, b.day, cal_month_short(b.month), (int)b.year);
-        else
-            snprintf(out, size, "%u %s \xE2\x80\x93 %u %s %d", a.day, cal_month_short(a.month),
-                     b.day, cal_month_short(b.month), (int)b.year);
+        /* "30 Nov - 6 Dec 2026", "Nov 30 - Dec 6, 2026" or "2026-11-30 -
+         * 12-06", as the person writes dates (K481): the year once when
+         * both ends share it. */
+        struct cal_date a = cal_week_start(app.selected, app.week_start), b = cal_add_days(a, 6);
+        bool both = a.year != b.year, ymd = app.date_format == KUI_DATE_YMD;
+        char from[40], to[40];
+        system_date_text(from, sizeof from, app.date_format, NULL, a.year, a.month, a.day,
+                         cal_month_short(a.month), both || ymd);
+        system_date_text(to, sizeof to, app.date_format, NULL, b.year, b.month, b.day,
+                         cal_month_short(b.month), both || !ymd);
+        snprintf(out, size, "%s \xE2\x80\x93 %s", from, to);
     } else {
         /* "Fri 4 December 2026": the header below says "Friday". */
-        snprintf(out, size, "%s %u %s %d", cal_weekday_short(cal_weekday(app.selected)),
-                 app.selected.day, cal_month_name(app.selected.month), (int)app.selected.year);
+        system_date_text(out, size, app.date_format, cal_weekday_short(cal_weekday(app.selected)),
+                         app.selected.year, app.selected.month, app.selected.day,
+                         cal_month_name(app.selected.month), true);
     }
 }
 
@@ -470,8 +476,8 @@ static void paint(void *user, struct gfx_surface *s, struct gfx_rect r,
                   const struct kui_theme *theme, uint32_t scale)
 {
     (void)user;
-    (void)theme;
-    (void)scale;
+    app.theme = theme;                      /* the same as the view's */
+    app.scale = scale;
     paint_body(s, r);
 }
 
@@ -487,6 +493,15 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
     kui_frame_points(ui, &w, &h);
     app.width = w;                          /* the views' geometry follows it */
     app.height = h;
+    /* The person's look, scale, week and dates (K481): the toolkit has
+     * them; the body's painter and the titles follow. */
+    const struct kui_choices *choices = kui_get_choices(ui);
+    app.theme = kui_get_theme(ui);
+    app.scale = kui_scale(ui);
+    app.week_start = choices->week_start;
+    app.date_format = choices->date_format;
+    app.px_width = PX(w);
+    app.px_height = PX(h);
     clamp_scroll();
 
     kui_command(ui, KUI_KEY("find"), .name = "Find events", .msg = MSG_FIND,

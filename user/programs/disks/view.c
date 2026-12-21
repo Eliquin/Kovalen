@@ -125,65 +125,81 @@ int disks_templates(kui_app *a)
 
 /* ----------------------------------------------------------- painters -- */
 
+/* The painters draw in the theme's colours and fonts and at the window's
+ * scale (K481): PX scales a size in points, INK and FONT read the theme.
+ * Each painter has `theme` and `scale` in its arguments. At the dark theme
+ * and 100% they draw exactly what the window drew before the move. */
+#define PX(n)   kui_scaled((n), scale)
+#define INK(t)  kui_theme_color(theme, KUI_C_##t)
+#define FONT(t) kui_theme_font(theme, KUI_F_##t, scale)
+
+/* The violet of a protected partition's shield, readable on both grounds. */
+#define SHIELD_COLOR gfx_rgb(0xB9, 0x8C, 0xF0)
+
 /* Standalone (no desktop): the app's name at the tool bar's left. */
 static void paint_title(void *user, struct gfx_surface *s, struct gfx_rect r,
                         const struct kui_theme *theme, uint32_t scale)
 {
-    (void)user, (void)theme, (void)scale;
-    icon_bus(s, r.x + 14, r.y + 16, 16, DISK_BUS_SATA, COLOR_TEXT);
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(r.x + 38, r.y, 80, r.h), "Disks",
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
+    (void)user;
+    icon_bus(s, r.x + PX(14), r.y + PX(16), PX(16), DISK_BUS_SATA, INK(TEXT));
+    gfx_draw_text_in(s, FONT(STRONG), gfx_rect_make(r.x + PX(38), r.y, PX(80), r.h), "Disks",
+                     GFX_ALIGN_LEFT, INK(TEXT));
 }
 
 /* ... and its own close button (red under the pointer). */
 static void paint_close(void *user, struct gfx_surface *s, struct gfx_rect r,
                         const struct kui_theme *theme, uint32_t scale, uint32_t state)
 {
-    (void)user, (void)theme, (void)scale;
-    if (state & (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED))
-        gfx_fill_rect(s, r, COLOR_DANGER);
-    icon_close(s, r.x + 15, r.y + 12, 16, COLOR_TEXT);
+    (void)user;
+    bool hot = state & (KUI_ST_HOT | KUI_ST_PRESSED | KUI_ST_FOCUSED);
+    if (hot)
+        gfx_fill_rect(s, r, INK(DANGER));
+    icon_close(s, r.x + PX(15), r.y + PX(12), PX(16), hot ? INK(ON_ACCENT) : INK(TEXT));
 }
 
 /* A disk's item: the bus, the model, "name - size - bus", a lock when it
- * is read-only, a green dot while it is busy. */
+ * is read-only, a green dot while it is busy. A chosen item lies on the
+ * accent, so its text is the accent's ink. */
 static void paint_disk(void *user, struct gfx_surface *s, struct gfx_rect row,
                        const struct kui_theme *theme, uint32_t scale)
 {
-    (void)theme, (void)scale;
     size_t i = (size_t)(uintptr_t)user;
     if (i >= app.disk_count)
         return;
     const struct disk_info *d = &app.disks[i];
     bool selected = (int)i == app.disk;
-    icon_bus(s, row.x + 12, row.y + (row.h - 24) / 2, 24, d->bus, COLOR_TEXT);
-    int32_t tx = row.x + 46, tw = row.w - 46 - 30;
-    gfx_draw_text_fit(s, fonts.bold, tx, row.y + 9, d->model[0] ? d->model : d->name, tw,
-                      COLOR_TEXT);
+    uint32_t ink = selected ? INK(ON_ACCENT) : INK(TEXT);
+    icon_bus(s, row.x + PX(12), row.y + (row.h - PX(24)) / 2, PX(24), d->bus, ink);
+    int32_t tx = row.x + PX(46), tw = row.w - PX(46 + 30);
+    gfx_draw_text_fit(s, FONT(STRONG), tx, row.y + PX(9), d->model[0] ? d->model : d->name, tw,
+                      ink);
     char size[24], line[64];
     format_size(d->sectors * DISK_SECTOR, size, sizeof size);
     snprintf(line, sizeof line, "%s  -  %s  -  %s", d->name, size, bus_name(d->bus));
-    gfx_draw_text_fit(s, fonts.small, tx, row.y + 32, line, tw,
-                      selected ? COLOR_TEXT : COLOR_TEXT_2);
+    gfx_draw_text_fit(s, FONT(CAPTION), tx, row.y + PX(32), line, tw,
+                      selected ? ink : INK(TEXT_2));
     if (d->flags & DISK_READ_ONLY)
-        icon_lock(s, row.x + row.w - 26, row.y + 10, 14, selected ? COLOR_TEXT : COLOR_WARNING);
+        icon_lock(s, row.x + row.w - PX(26), row.y + PX(10), PX(14),
+                  selected ? ink : INK(WARNING));
     if (d->flags & DISK_BUSY)
-        gfx_fill_circle(s, (float)(row.x + row.w - 19), (float)(row.y + 40), 3.0f, COLOR_GOOD);
+        gfx_fill_circle(s, (float)(row.x + row.w - PX(19)), (float)(row.y + PX(40)),
+                        3.0f * (float)scale / 100.0f, INK(GOOD));
 }
 
 static void paint_header(void *user, struct gfx_surface *s, struct gfx_rect h,
                          const struct kui_theme *theme, uint32_t scale)
 {
-    (void)user, (void)theme, (void)scale;
+    (void)user;
     const struct disk_info *d = &app.layout.info;
-    icon_bus(s, h.x, h.y + 8, 40, d->bus, COLOR_TEXT);
-    gfx_draw_text_fit(s, fonts.title, h.x + 56, h.y + 4, d->model[0] ? d->model : d->name,
-                      h.w - 56, COLOR_TEXT);
+    int32_t tx = h.x + PX(56), tw = h.w - PX(56);
+    icon_bus(s, h.x, h.y + PX(8), PX(40), d->bus, INK(TEXT));
+    gfx_draw_text_fit(s, FONT(TITLE), tx, h.y + PX(4), d->model[0] ? d->model : d->name, tw,
+                      INK(TEXT));
     char size[24], line[200];
     format_size(d->sectors * DISK_SECTOR, size, sizeof size);
     snprintf(line, sizeof line, "%s  -  %s  -  %s  -  %s%s", d->name, size, bus_name(d->bus),
              table_name(d->table), d->flags & DISK_REMOVABLE ? "  -  removable" : "");
-    gfx_draw_text_fit(s, fonts.normal, h.x + 56, h.y + 32, line, h.w - 56, COLOR_TEXT_2);
+    gfx_draw_text_fit(s, FONT(BODY), tx, h.y + PX(32), line, tw, INK(TEXT_2));
     if (d->table == DISK_TABLE_GPT) {
         const uint8_t *g = d->guid;     /* the usual text form (mixed-endian) */
         snprintf(line, sizeof line,
@@ -197,64 +213,68 @@ static void paint_header(void *user, struct gfx_surface *s, struct gfx_rect h,
     } else {
         line[0] = '\0';
     }
-    gfx_draw_text_fit(s, fonts.small, h.x + 56, h.y + 54, line, h.w - 56, COLOR_TEXT_3);
+    gfx_draw_text_fit(s, FONT(CAPTION), tx, h.y + PX(54), line, tw, INK(TEXT_3));
 }
 
 /* A banner's sign: a lock or a shield in the banner's colour. The
- * painter's user is the colour's RGB, with BANNER_LOCK for the lock. */
-#define BANNER_LOCK 0x01000000u
+ * painter's user is the banner's colour token, with BANNER_LOCK for the
+ * lock. */
+#define BANNER_LOCK 0x100u
 static void paint_banner_icon(void *user, struct gfx_surface *s, struct gfx_rect r,
                               const struct kui_theme *theme, uint32_t scale)
 {
-    (void)theme, (void)scale;
     uint32_t v = (uint32_t)(uintptr_t)user;
-    uint32_t color = v | 0xFF000000u;
+    uint32_t color = kui_theme_color(theme, (enum kui_color_token)(v & 0xFFu));
     if (v & BANNER_LOCK)
-        icon_lock(s, r.x + 12, r.y + (r.h - 14) / 2, 14, color);
+        icon_lock(s, r.x + PX(12), r.y + (r.h - PX(14)) / 2, PX(14), color);
     else
-        icon_shield(s, r.x + 11, r.y + (r.h - 16) / 2, 16, color);
+        icon_shield(s, r.x + PX(11), r.y + (r.h - PX(16)) / 2, PX(16), color);
 }
 
 static void paint_badge(void *user, struct gfx_surface *s, struct gfx_rect r,
                         const struct kui_theme *theme, uint32_t scale)
 {
-    (void)user, (void)theme, (void)scale;
-    look_badge(s, r.x + 10, r.y + (r.h - 18) / 2, 18,
+    (void)user, (void)theme;
+    look_badge(s, r.x + PX(10), r.y + (r.h - PX(18)) / 2, PX(18),
                app.message_error ? LOOK_BADGE_ERROR : LOOK_BADGE_INFO);
 }
 
 /* A share of the map: "Free" and its size, or the partition's name, size
- * and file system, a shield (protected) or a green dot (mounted). */
+ * and file system, a shield (protected) or a green dot (mounted). The
+ * shares' faces are the partitions' colours laid thinly over the window's
+ * ground, so they are dark in the dark theme and pale in the light one:
+ * the text takes the theme's own text colours. */
 static void paint_share(void *user, struct gfx_surface *s, struct gfx_rect r,
                         const struct kui_theme *theme, uint32_t scale)
 {
-    (void)theme, (void)scale;
     size_t i = (size_t)(uintptr_t)user;
     if (i >= app.map_count)
         return;
     const struct item *it = &app.map[i];
     char size[24];
     format_size(it->sectors * DISK_SECTOR, size, sizeof size);
-    if (it->kind == ITEM_GAP) {
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 6, r.y + 8, r.w - 12, 18), "Free",
-                         GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 6, r.y + 28, r.w - 12, 18), size,
-                         GFX_ALIGN_LEFT, COLOR_TEXT_3);
+    int32_t tx = r.x + PX(6), tw = r.w - PX(12);
+    if (it->kind == ITEM_GAP) {         /* on the share bar's free ground */
+        gfx_draw_text_in(s, FONT(CAPTION), gfx_rect_make(tx, r.y + PX(8), tw, PX(18)), "Free",
+                         GFX_ALIGN_LEFT, INK(TEXT_2));
+        gfx_draw_text_in(s, FONT(CAPTION), gfx_rect_make(tx, r.y + PX(28), tw, PX(18)), size,
+                         GFX_ALIGN_LEFT, INK(TEXT_3));
         return;
     }
     const struct disk_part *p = &app.layout.parts[it->index];
     const char *title = p->label[0] ? p->label : p->name[0] ? p->name
                       : p->device[0] ? p->device : "Partition";
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(r.x + 6, r.y + 9, r.w - 12, 18), title,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
+    gfx_draw_text_in(s, FONT(STRONG), gfx_rect_make(tx, r.y + PX(9), tw, PX(18)), title,
+                     GFX_ALIGN_LEFT, INK(TEXT));
     char line[64];
     snprintf(line, sizeof line, "%s %s", size, p->fs != DISK_FS_NONE ? fs_name(p->fs) : "");
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 6, r.y + 30, r.w - 12, 16), line,
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    gfx_draw_text_in(s, FONT(CAPTION), gfx_rect_make(tx, r.y + PX(30), tw, PX(16)), line,
+                     GFX_ALIGN_LEFT, INK(TEXT_2));
     if (p->flags & DPART_PROTECTED)
-        icon_shield(s, r.x + r.w - 20, r.y + r.h - 24, 14, COLOR_TEXT);
+        icon_shield(s, r.x + r.w - PX(20), r.y + r.h - PX(24), PX(14), INK(TEXT));
     else if (p->flags & DPART_MOUNTED)
-        gfx_fill_circle(s, (float)(r.x + r.w - 12), (float)(r.y + r.h - 16), 3.0f, COLOR_GOOD);
+        gfx_fill_circle(s, (float)(r.x + r.w - PX(12)), (float)(r.y + r.h - PX(16)),
+                        3.0f * (float)scale / 100.0f, INK(GOOD));
 }
 
 /* The table's columns: header text and share of the width (in 1/100). */
@@ -264,13 +284,14 @@ static const struct { const char *title; int share; } columns[] = {
 };
 #define COLUMN_COUNT (sizeof columns / sizeof columns[0])
 
-static void column_x(int32_t width, int32_t *x)
+/* The columns' left edges in a row `width` wide, with a 12-unit margin at
+ * each end (`margin`: 12 points, in the row's units). */
+static void column_x(int32_t width, int32_t margin, int32_t *x)
 {
-    x[0] = 12;
+    x[0] = margin;
     for (size_t c = 0; c < COLUMN_COUNT; c++)
-        x[c + 1] = x[c] + (width - 24) * columns[c].share / 100;
+        x[c + 1] = x[c] + (width - 2 * margin) * columns[c].share / 100;
 }
-
 /* A table row's cells. */
 static void row_cells(const struct item *it, char cell[COLUMN_COUNT][96])
 {
@@ -313,27 +334,26 @@ static void row_cells(const struct item *it, char cell[COLUMN_COUNT][96])
 static void paint_row(void *user, struct gfx_surface *s, struct gfx_rect row,
                       const struct kui_theme *theme, uint32_t scale)
 {
-    (void)theme, (void)scale;
     size_t i = (size_t)(uintptr_t)user;
     if (i >= app.item_count)
         return;
     const struct item *it = &app.items[i];
     char cell[COLUMN_COUNT][96];
     row_cells(it, cell);
-    uint32_t color = it->kind == ITEM_GAP ? COLOR_TEXT_2 : COLOR_TEXT;
+    uint32_t color = it->kind == ITEM_GAP ? INK(TEXT_2) : INK(TEXT);
     int32_t x[COLUMN_COUNT + 1];
-    column_x(row.w, x);
+    column_x(row.w, PX(12), x);
     bool shield = it->kind == ITEM_PART &&
                   (app.layout.parts[it->index].flags & DPART_PROTECTED);
     for (size_t c = 0; c < COLUMN_COUNT; c++) {
-        int32_t cx = row.x + x[c], cw = x[c + 1] - x[c] - 8;
+        int32_t cx = row.x + x[c], cw = x[c + 1] - x[c] - PX(8);
         if (c == 0 && shield) {
-            icon_shield(s, cx, row.y + 8, 14, gfx_rgb(0xB9, 0x8C, 0xF0));
-            cx += 18;
-            cw -= 18;
+            icon_shield(s, cx, row.y + PX(8), PX(14), SHIELD_COLOR);
+            cx += PX(18);
+            cw -= PX(18);
         }
-        gfx_draw_text_in(s, c == 0 ? fonts.bold : fonts.normal, gfx_rect_make(cx, row.y, cw, ROW_H),
-                         cell[c], GFX_ALIGN_LEFT, color);
+        gfx_draw_text_in(s, c == 0 ? FONT(STRONG) : FONT(BODY),
+                         gfx_rect_make(cx, row.y, cw, row.h), cell[c], GFX_ALIGN_LEFT, color);
     }
 }
 
@@ -341,33 +361,35 @@ static void paint_row(void *user, struct gfx_surface *s, struct gfx_rect row,
 static void paint_note(void *user, struct gfx_surface *s, struct gfx_rect r,
                        const struct kui_theme *theme, uint32_t scale)
 {
-    (void)user, (void)theme, (void)scale;
+    (void)user;
     const struct disk_part *p = disks_selected_part();
     if (p == NULL)
         return;
     char text[160];
     snprintf(text, sizeof text, "%s is protected: %s. Deleting or formatting it needs its "
              "name typed.", p->device, p->why_protected);
-    icon_shield(s, r.x + 12, r.y + 4, 14, gfx_rgb(0xB9, 0x8C, 0xF0));
-    gfx_draw_text_fit(s, fonts.normal, r.x + 34, r.y + 2, text, r.w - 40, COLOR_TEXT_2);
+    icon_shield(s, r.x + PX(12), r.y + PX(4), PX(14), SHIELD_COLOR);
+    gfx_draw_text_fit(s, FONT(BODY), r.x + PX(34), r.y + PX(2), text, r.w - PX(40),
+                      INK(TEXT_2));
 }
 
 /* The status bar's progress: a 180-point bar and the percent. */
 static void paint_progress(void *user, struct gfx_surface *s, struct gfx_rect r,
                            const struct kui_theme *theme, uint32_t scale)
 {
-    (void)user, (void)theme, (void)scale;
-    struct gfx_rect bar = gfx_rect_make(r.x, r.y + 11, 180, 6);
-    gfx_fill_round_rect(s, bar, 3, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    (void)user;
+    struct gfx_rect bar = gfx_rect_make(r.x, r.y + (r.h - PX(6)) / 2, PX(180), PX(6));
+    int32_t radius = PX(3);
+    gfx_fill_round_rect(s, bar, radius, INK(PROGRESS_TRACK));
     uint32_t permille = app.job_active ? app.job.progress : 0;
     if (permille > 1000)
         permille = 1000;
     gfx_fill_round_rect(s, gfx_rect_make(bar.x, bar.y, (int32_t)(bar.w * permille / 1000),
-                                         bar.h), 3, COLOR_ACCENT);
+                                         bar.h), radius, INK(ACCENT));
     char pct[16];
     snprintf(pct, sizeof pct, "%u%%", permille / 10);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(bar.x + bar.w + 8, r.y, 60, r.h), pct,
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    gfx_draw_text_in(s, FONT(CAPTION), gfx_rect_make(bar.x + bar.w + PX(8), r.y, PX(60), r.h),
+                     pct, GFX_ALIGN_LEFT, INK(TEXT_2));
 }
 
 /* ------------------------------------------------------------ tool bar -- */
@@ -379,9 +401,11 @@ static const enum action toolbar[] = {
 };
 #define TOOL_COUNT (sizeof toolbar / sizeof toolbar[0])
 
-static int32_t label_w(const char *text)
+/* A label's width in points: the theme's body font at 100%, so a larger
+ * text size (Accessibility) widens the buttons with it. */
+static int32_t label_w(kui_ui *ui, const char *text)
 {
-    return gfx_text_width(fonts.normal, text);
+    return gfx_text_width(kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100), text);
 }
 
 static void tool_bar(kui_ui *ui, int32_t w)
@@ -392,8 +416,12 @@ static void tool_bar(kui_ui *ui, int32_t w)
     int32_t right = (app.standalone ? w - 46 : w) - 10;
     int32_t needed = 0;
     for (size_t i = 0; i < TOOL_COUNT; i++)
-        needed += label_w(action_names[toolbar[i]]) + 40 + 4;
+        needed += label_w(ui, action_names[toolbar[i]]) + 40 + 4;
     bool labels = x0 + needed <= right;
+    /* A destructive tool's icon: a light red on the dark tool bar, the
+     * danger colour on the light one. */
+    struct kui_color danger = kui_get_choices(ui)->dark ? KUI_ARGB(0xFFF28B8B)
+                                                        : KUI_TOKEN(KUI_C_DANGER);
     kui_stack(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
               .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
         kui_column(ui, .width = KUI_GROW, .height = KUI_GROW) {
@@ -408,9 +436,9 @@ static void tool_bar(kui_ui *ui, int32_t w)
             int32_t x = x0;
             for (size_t i = 0; i < TOOL_COUNT; i++) {
                 enum action place = toolbar[i];
-                int32_t bw = labels ? label_w(action_names[place]) + 40 : 36;
+                int32_t bw = labels ? label_w(ui, action_names[place]) + 40 : 36;
                 if (place == ACT_MOUNT && labels) {     /* as wide as Unmount */
-                    int32_t other = label_w(action_names[ACT_UNMOUNT]) + 40;
+                    int32_t other = label_w(ui, action_names[ACT_UNMOUNT]) + 40;
                     if (other > bw)
                         bw = other;
                 }
@@ -427,7 +455,7 @@ static void tool_bar(kui_ui *ui, int32_t w)
                 kui_button(ui, labels ? (a == ACT_NEW_TABLE ? "New table" : action_names[a]) : "",
                            .key = kui_key_n("tool", (uint64_t)place), .variant = KUI_BUTTON_TOOL,
                            .image = &icons[a], .image_version = (uint64_t)a,
-                           .color = ok && action_destroys(a) ? KUI_ARGB(0xFFF28B8B)
+                           .color = ok && action_destroys(a) ? danger
                                                              : (struct kui_color){ 0 },
                            .width = KUI_FIXED(bw), .height = KUI_FIXED(32),
                            .flags = ok ? 0 : KUI_DISABLED, .msg = MSG_ACTION, .value = (int32_t)a,
@@ -495,12 +523,15 @@ static void sidebar(kui_ui *ui, int32_t side)
 
 static struct kui_painter banner_painters[4];
 
-static void banner(kui_ui *ui, int index, uint32_t color, bool lock, const char *text,
-                   bool buttons)
+_Static_assert(KUI_COLOR_COUNT <= 0x100, "a banner's token fits under BANNER_LOCK");
+
+static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
+                   const char *text, bool buttons)
 {
+    uint32_t color = kui_theme_color(kui_get_theme(ui), token);
     banner_painters[index] = (struct kui_painter){
         .paint = paint_banner_icon,
-        .user = (void *)(uintptr_t)((color & 0x00FFFFFFu) | (lock ? BANNER_LOCK : 0)),
+        .user = (void *)(uintptr_t)((uint32_t)token | (lock ? BANNER_LOCK : 0)),
         .version = app.version };
     kui_row(ui, .key = kui_key_n("banner", (uint64_t)index), .width = KUI_GROW,
             .height = KUI_FIXED(BANNER_H + 6), .pad = { .left = 16, .right = 16, .bottom = 6 }) {
@@ -539,20 +570,20 @@ static void banners(kui_ui *ui)
     const struct disk_info *d = &app.layout.info;
     int n = 0;
     if (!app.root)
-        banner(ui, n++, COLOR_ACCENT, true,
+        banner(ui, n++, KUI_C_ACCENT, true,
                "Only root can change disks. You can look; log in as root to change.", false);
     if (d->flags & DISK_READ_ONLY) {
         char text[120];
         snprintf(text, sizeof text, "Read-only: %s. Nothing on this disk can be changed.",
                  d->read_only_reason);
-        banner(ui, n++, COLOR_WARNING, true, text, false);
+        banner(ui, n++, KUI_C_WARNING, true, text, false);
     }
     if (d->flags & DISK_UNWRITTEN) {
         /* The data the disk refused, kept in memory: the person decides. */
         char kept[24], text[80];
         format_size(d->unwritten_bytes, kept, sizeof kept);
         snprintf(text, sizeof text, "Unwritten data: %s", kept);
-        banner(ui, n++, COLOR_DANGER, false, text, true);
+        banner(ui, n++, KUI_C_DANGER, false, text, true);
     }
     if (d->state != DISK_STATE_OK) {
         char text[200];
@@ -560,14 +591,15 @@ static void banners(kui_ui *ui)
                  d->state == DISK_STATE_PRIMARY_BAD || d->state == DISK_STATE_BACKUP_BAD
                      ? " - it can be repaired (right-click the disk)."
                      : " - it is shown, not changed.");
-        banner(ui, n++, COLOR_DANGER, false, text, false);
+        banner(ui, n++, KUI_C_DANGER, false, text, false);
     }
 }
 
 static void message_box(kui_ui *ui)
 {
     static const struct kui_painter badge = { .paint = paint_badge };
-    uint32_t color = app.message_error ? COLOR_DANGER : COLOR_ACCENT;
+    uint32_t color = kui_theme_color(kui_get_theme(ui),
+                                     app.message_error ? KUI_C_DANGER : KUI_C_ACCENT);
     kui_row(ui, KUI_KEY("message"), .width = KUI_GROW, .height = KUI_FIXED(46),
             .pad = { .left = 16, .right = 16, .bottom = 6 }) {
         kui_row(ui, KUI_KEY("card"), .width = KUI_GROW, .height = KUI_GROW,
@@ -653,7 +685,7 @@ static void table(kui_ui *ui, int32_t table_w, int32_t table_h)
     if (table_h < ROW_H * 2)
         return;
     int32_t x[COLUMN_COUNT + 1];
-    column_x(table_w, x);
+    column_x(table_w, 12, x);
     int32_t rows = (table_h - ROW_H) / ROW_H;
     int32_t shown = (int32_t)app.item_count < rows ? (int32_t)app.item_count : rows;
     kui_stack(ui, KUI_KEY("header"), .width = KUI_GROW, .height = KUI_FIXED(ROW_H)) {
@@ -821,9 +853,13 @@ static void dialog(kui_ui *ui, int32_t width, int32_t height)
         return;
     int32_t w = width - 32 < DIALOG_W ? width - 32 : DIALOG_W;
     int32_t inner = w - 48;
-    int32_t body_h = d->body[0] ? gfx_text_wrapped_height(fonts.normal, d->body, inner) : 0;
-    int32_t hint_h = d->hint[0] ? gfx_text_wrapped_height(fonts.small, d->hint, inner) : 0;
-    int32_t error_h = d->error[0] ? gfx_text_wrapped_height(fonts.normal, d->error, inner) : 0;
+    /* Measured in points: the theme's fonts at 100%. */
+    const struct kui_theme *theme = kui_get_theme(ui);
+    const struct gfx_font *body = kui_theme_font(theme, KUI_F_BODY, 100);
+    const struct gfx_font *caption = kui_theme_font(theme, KUI_F_CAPTION, 100);
+    int32_t body_h = d->body[0] ? gfx_text_wrapped_height(body, d->body, inner) : 0;
+    int32_t hint_h = d->hint[0] ? gfx_text_wrapped_height(caption, d->hint, inner) : 0;
+    int32_t error_h = d->error[0] ? gfx_text_wrapped_height(body, d->error, inner) : 0;
     int32_t h = 56 + body_h + 12;
     if (d->kind == DLG_NEW_TABLE)
         h += 44;

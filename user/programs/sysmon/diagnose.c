@@ -125,20 +125,22 @@ static void check_temperatures(const struct diag_input *in, struct snapshot *s)
     format_value(UNIT_CELSIUS, hot->value, value, sizeof value);
     format_value(UNIT_CELSIUS, (int64_t)s->tjmax * 1000, limit, sizeof limit);
     int64_t headroom = (int64_t)s->tjmax * 1000 - hot->value;
+    char room[32], two[32];
+    format_temperature(headroom / 1000, true, room, sizeof room);
+    format_temperature(2, true, two, sizeof two);
     if (hot->status == STATUS_BAD)
         add(s, SEV_PROBLEM, "Processor", "Processor at its temperature limit",
             "%s against TjMax %s: the processor is throttling to protect itself. "
             "Check the cooling (dust, fan, airflow).", value, limit);
     else if (hot->status == STATUS_WARN)
         add(s, SEV_ATTENTION, "Processor", "Processor close to its temperature limit",
-            "%s, %ld \xC2\xB0" "C below TjMax %s.", value, (long)(headroom / 1000), limit);
+            "%s, %s below TjMax %s.", value, room, limit);
     else
         add(s, SEV_OK, "Processor", "Processor temperature normal",
-            "Hottest now %s; %ld \xC2\xB0" "C of headroom to TjMax %s.", value,
-            (long)(headroom / 1000), limit);
+            "Hottest now %s; %s of headroom to TjMax %s.", value, room, limit);
     if (hot->has_stats && hot->max >= (int64_t)s->tjmax * 1000 - 2000 && hot->status == STATUS_OK)
         add(s, SEV_INFO, "Processor", "It reached its limit earlier",
-            "The highest reading since the start (or reset) was within 2 \xC2\xB0" "C of TjMax.");
+            "The highest reading since the start (or reset) was within %s of TjMax.", two);
     (void)in;
 }
 
@@ -277,19 +279,24 @@ static void check_nvme(const struct diag_input *in, struct snapshot *s)
         }
         int64_t temp = (int64_t)n->composite_temp_k - 273;
         if (n->warning_temp_k > 273 && temp >= (int64_t)n->warning_temp_k - 273) {
+            char now_t[32], warn_t[32];
+            format_temperature(temp, false, now_t, sizeof now_t);
+            format_temperature((int64_t)n->warning_temp_k - 273, false, warn_t, sizeof warn_t);
             add(s, SEV_ATTENTION, "Storage", "The disk is hot",
-                "%s at %ld \xC2\xB0" "C, at or above its warning temperature %d \xC2\xB0" "C.",
-                what, (long)temp, n->warning_temp_k - 273);
+                "%s at %s, at or above its warning temperature %s.", what, now_t, warn_t);
             bad = true;
         }
         if (n->critical_temp_minutes > 0 || n->warning_temp_minutes > 0)
             add(s, SEV_INFO, "Storage", "The disk was hot before",
                 "%s spent %u min above its warning and %u min above its critical temperature.",
                 what, n->warning_temp_minutes, n->critical_temp_minutes);
-        if (!bad)
+        if (!bad) {
+            char now_t[32];
+            format_temperature(temp, false, now_t, sizeof now_t);
             add(s, SEV_OK, "Storage", "Disk health good",
-                "%s: no warnings, %u %% spare, %u %% of rated life used, %ld \xC2\xB0" "C.",
-                what, n->available_spare, n->percentage_used, (long)temp);
+                "%s: no warnings, %u %% spare, %u %% of rated life used, %s.",
+                what, n->available_spare, n->percentage_used, now_t);
+        }
         if (n->error_log_entries > 0)
             add(s, SEV_INFO, "Storage", "The disk's error log has entries",
                 "%s: %lu entries (newest error count %lu); often harmless (commands the "

@@ -111,6 +111,24 @@ old program's leftovers being read as one:
 
 A new operation or structure follows the rule from the start.
 
+### Additions since version 1 was frozen
+
+Additions keep version 1 (old apps never send or expect them):
+
+* **`WM_EV_SETTINGS` (126)**, `struct wm_ev_settings`: the person's
+  system-wide choices (`struct system_choices`, 20 bytes: theme, accent,
+  scale, text size, reduce motion, focus ring, week start, date format,
+  temperature unit, agent requests; K481). The desktop sends it right
+  after `WM_EV_WELCOME` and again on every change. A kui app follows it
+  without code; another app reads `wm_system_choices()` (after
+  `wm_connect()`, or once a window is open) and handles
+  `WM_EVENT_SETTINGS`. Values outside `system_choices_valid` are
+  refused by the library, so an app only ever sees valid ones.
+* **`WM_SET_SIZE` (24)**, `struct wm_set_size`, through
+  `wm_window_set_size()`: an app asks for its window's contents at a new
+  size (a new scale, say). The desktop keeps the window on the screen and
+  leaves a maximized or full-screen one as it is.
+
 ## 2. The SDK: `make app-sdk`
 
 ```bash
