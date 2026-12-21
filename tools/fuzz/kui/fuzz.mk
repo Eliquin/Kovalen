@@ -20,6 +20,10 @@
 # choose: the file chooser's message checks (user/wm/choose.c, TK5a):
 #        path pieces, whole paths and WM_CHOOSE fields, against a second
 #        reading of the rules (fuzz_kui_choose.c).
+# element: kui_element and kui_element_close, what a binding (the Lua
+#        runner, TK6) calls with a script's names and values: random calls,
+#        opens and closes, each described or refused cleanly
+#        (fuzz_kui_element.c). Runs from the top folder too.
 
 FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
@@ -45,6 +49,13 @@ $(FUZZ_DIR)/fuzz-kui-layout: $(FUZZ_KUI_SRC)/fuzz_kui_layout.c $(FUZZ_KUI_CORE) 
 	@echo "  CC   $@"
 	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser -Iuser/include \
 	    $(FUZZ_KUI_SRC)/fuzz_kui_layout.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o -lm -o $@
+
+$(FUZZ_DIR)/fuzz-kui-element: $(FUZZ_KUI_SRC)/fuzz_kui_element.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o \
+                              $(FUZZ_KUI_CORE_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DKUI_HOST -Iuser -Iuser/include \
+	    $(FUZZ_KUI_SRC)/fuzz_kui_element.c $(FUZZ_KUI_CORE) $(FUZZ_DIR)/obj/driver.o -lm -o $@
 
 $(FUZZ_DIR)/fuzz-kui-theme: $(FUZZ_KUI_SRC)/fuzz_kui.c $(FUZZ_KUI_CODE) $(FUZZ_DIR)/obj/driver.o \
                             $(FUZZ_KUI_DEPS)
@@ -85,13 +96,20 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	@python3 $(FUZZ_KUI_SRC)/make_choose_seeds.py $(FUZZ_DIR)/seeds-kui/choose
 	@mkdir -p $(FUZZ_DIR)/seeds-kui/layout
 	@build/host/kui_layout_test --seeds $(FUZZ_DIR)/seeds-kui/layout
+	@mkdir -p $(FUZZ_DIR)/seeds-kui/element
+	@# a column holding a button and a list with two items, closed
+	@printf '\051\002\003\240\003\000\240\001\000\000\051\004\002\240\000\000\240\011\000\200\000\051\006\002\240\000\000\240\014\000\000\051\025\000\000\051\025\000\000\000\000\000' \
+	    > $(FUZZ_DIR)/seeds-kui/element/column-button-list
+	@printf '\050\005button\001\240\000\000\377\000\020\020\021\051\003\000\000\023' \
+	    > $(FUZZ_DIR)/seeds-kui/element/named
 	@touch $@
 
-FUZZ_KUI_TARGETS := theme tree layout choose
+FUZZ_KUI_TARGETS := theme tree layout choose element
 FUZZ_KUI_LEN_theme := 70000
 FUZZ_KUI_LEN_tree  := 8192
 FUZZ_KUI_LEN_layout := 16384
 FUZZ_KUI_LEN_choose := 4096
+FUZZ_KUI_LEN_element := 8192
 
 .PHONY: fuzz-kui fuzz-kui-quick $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
 define fuzz_kui_target

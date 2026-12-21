@@ -599,7 +599,8 @@ static void copy_out(struct kui_ui *ui, const struct kui_edit *e)
 static bool insert(struct kui_ui *ui, int32_t c, struct kui_edit *e, const char *bytes,
                    size_t length)
 {
-    char *clean = malloc(length > 0 ? length : 1);
+    /* calloc: musl's gcc can't see that filter() writes what is read. */
+    char *clean = calloc(length > 0 ? length : 1, 1);
     if (clean == NULL) {
         kui__fail(ui, -ENOMEM);
         return false;

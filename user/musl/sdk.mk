@@ -25,6 +25,11 @@
 #   KOVALEN_MUSL_SYSROOT  musl's include/ and lib/ (an app that ships them:
 #                         Kovalen-apps' tcc)
 #   KOVALEN_MAKE_KAPP     python3 tools/make_kapp.py: FOLDER OUT.kapp
+#   KOVALEN_KUI_LUA       the Lua runner (kui-lua) an app written in Lua
+#                         carries as its program (TK6): pack one with
+#                         $(KOVALEN_MAKE_KAPP) FOLDER OUT.kapp --runner
+#                         $(KOVALEN_KUI_LUA) --notices $(KOVALEN_KUI_LUA_NOTICES)
+#   KOVALEN_KUI_LUA_NOTICES  the runner's licence notices (Lua's, musl's)
 #   MUSL_VERSION, MUSL_COPYRIGHT          musl and its licence file
 #   FFMPEG_VERSION, FFMPEG_SHA256, FFMPEG_CFLAGS, FFMPEG_LIBS,
 #   FFMPEG_LICENSE (LICENSE.md), FFMPEG_LGPL (COPYING.LGPLv2.1)
@@ -42,6 +47,7 @@ DAV1D_SHA256_PIN  := $(shell sed -n 's/^SHA256="\(.*\)"$$/\1/p' tools/fetch_dav1
 .PHONY: app-sdk
 app-sdk: $(APP_SDK)
 $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(KV_TLS_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) \
+            build/kapps/kui-lua build/kapps/kui-lua-notices.made \
             tools/make_kapp.py tools/fetch_ffmpeg.sh tools/fetch_dav1d.sh user/musl/sdk.mk FORCE
 	@root=$(abspath .); commit=$$(git -C $$root rev-parse HEAD 2>/dev/null || echo unknown); \
 	if ! git -C $$root diff --quiet HEAD -- 2>/dev/null; then commit="$$commit (with local changes)"; fi; \
@@ -54,6 +60,8 @@ $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(KV_TLS_LIB) $(MUSL_LIBC) $(MUS
 	echo "KOVALEN_MUSL_LIBS := $(KOVALEN_MUSL_LIBS)"; \
 	echo "KOVALEN_MUSL_DEPS := $(abspath $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS))"; \
 	echo "KOVALEN_MAKE_KAPP := python3 $$root/tools/make_kapp.py"; \
+	echo "KOVALEN_KUI_LUA := $$root/build/kapps/kui-lua"; \
+	echo "KOVALEN_KUI_LUA_NOTICES := $$root/build/kapps/kui-lua-notices"; \
 	echo "KOVALEN_MUSL_SYSROOT := $(abspath $(MUSL_SYSROOT))"; \
 	echo "MUSL_VERSION := $(MUSL_VERSION)"; \
 	echo "KV_TLS_LIBS := $(KV_TLS_LIBS)"; \

@@ -553,6 +553,111 @@ static uint16_t intern(struct loader *ld, uint32_t name, uint32_t at)
 }
 
 /* The value of property `prop` of element e, written `value` (pool). */
+/* A literal value s of property `prop` of element e, into n, by the
+ * catalogue's rules: true, or false with the reason in why. Text and name
+ * values are only checked here; the caller keeps the string. Shared by
+ * the files and by kui_element (the bindings), so both take exactly the
+ * same values. */
+static bool parse_value(struct lnode *n, const struct kui_cat_element *e, uint32_t prop,
+                        const char *s, char *why, size_t why_size)
+{
+    const struct kui_cat_prop *cp = &kui_catalog_props(NULL)[prop];
+    size_t len = strlen(s);
+    int64_t v;
+    switch (cp->type) {
+    case KUI_CAT_TEXT:
+        return true;
+    case KUI_CAT_NAME:
+        if (!name_valid(s, len, NAME_BYTES_MAX)) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": a name is 1-63 letters, digits, - and _",
+                     e->name, cp->name, s);
+            return false;
+        }
+        if (prop == KUI__P_KEY && len >= 4 && memcmp(s, "kui-", 4) == 0) {
+            snprintf(why, why_size, "<%s> key=\"%.40s\": keys starting kui- are the toolkit's",
+                     e->name, s);
+            return false;
+        }
+        if (prop == KUI__P_KEY)
+            n->p.key = kui_key(s);
+        return true;
+    case KUI_CAT_INT:
+        if (!read_int(s, len, &v) || v < cp->min || v > cp->max) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": a whole number from %lld to %lld",
+                     e->name, cp->name, s, (long long)cp->min, (long long)cp->max);
+            return false;
+        }
+        num_set(n, prop, v);
+        return true;
+    case KUI_CAT_BOOL:
+        if (strcmp(s, "true") != 0 && strcmp(s, "false") != 0) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": true or false", e->name, cp->name, s);
+            return false;
+        }
+        num_set(n, prop, s[0] == 't');
+        return true;
+    case KUI_CAT_LENGTH: {
+        struct kui_length *out = prop == KUI__P_WIDTH ? &n->p.width : &n->p.height;
+        if (!parse_length(s, out)) {
+            snprintf(why, why_size,
+                     "<%s> %s=\"%.40s\": auto, *, N*, points (0-65535) or a size token",
+                     e->name, cp->name, s);
+            return false;
+        }
+        return true;
+    }
+    case KUI_CAT_EDGES:
+        if (!parse_edges(s, &n->p.pad)) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": N, X,Y or L,T,R,B points (0-65535)",
+                     e->name, cp->name, s);
+            return false;
+        }
+        return true;
+    case KUI_CAT_COLOR: {
+        struct kui_color *out = prop == KUI__P_BACKGROUND ? &n->p.background
+                              : prop == KUI__P_BORDER ? &n->p.border : &n->p.color;
+        if (!parse_color(s, out)) {
+            snprintf(why, why_size,
+                     "<%s> %s=\"%.40s\": a colour token, #RRGGBB, #AARRGGBB or none",
+                     e->name, cp->name, s);
+            return false;
+        }
+        return true;
+    }
+    case KUI_CAT_CHOICE: {
+        const char *words = choices_of(e, prop);
+        int32_t i = kui__word_index(words, s, len);
+        if (i < 0) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": one of: %.60s", e->name, cp->name, s,
+                     words != NULL ? words : "(none)");
+            return false;
+        }
+        num_set(n, prop, i);
+        return true;
+    }
+    case KUI_CAT_SHORTCUT: {
+        uint32_t keys;
+        if (!kui_shortcut_parse(s, len, &keys)) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": keys such as Ctrl+S, Ctrl+Shift+Z, F5 "
+                     "or Delete", e->name, cp->name, s);
+            return false;
+        }
+        num_set(n, prop, keys);
+        return true;
+    }
+    case KUI_CAT_WORDS:
+        if (!parse_words(s, cp->choices, &v)) {
+            snprintf(why, why_size, "<%s> %s=\"%.40s\": any of: %.60s", e->name, cp->name, s,
+                     cp->choices);
+            return false;
+        }
+        num_set(n, prop, v);
+        return true;
+    }
+    snprintf(why, why_size, "<%s> %s: a property kui can't read", e->name, cp->name);
+    return false;
+}
+
 static bool take_value(struct loader *ld, struct lnode *n, const struct kui_cat_element *e,
                        uint32_t prop, uint32_t value, uint32_t at)
 {
@@ -571,102 +676,14 @@ static bool take_value(struct loader *ld, struct lnode *n, const struct kui_cat_
         ld->l->has_bindings = true;
         return true;
     }
-    const char *s = xstr(ld, literal);
-    size_t len = strlen(s);
-    int64_t v;
-    switch (cp->type) {
-    case KUI_CAT_TEXT:
+    char why[sizeof ld->err->message];
+    if (!parse_value(n, e, prop, xstr(ld, literal), why, sizeof why)) {
+        refuse(ld, at, -EINVAL, "%s", why);
+        return false;
+    }
+    if (cp->type == KUI_CAT_TEXT || cp->type == KUI_CAT_NAME)
         n->str[prop] = literal + 1;
-        return true;
-    case KUI_CAT_NAME:
-        if (!name_valid(s, len, NAME_BYTES_MAX)) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": a name is 1-63 letters, digits, - and _",
-                   e->name, cp->name, s);
-            return false;
-        }
-        if (prop == KUI__P_KEY && len >= 4 && memcmp(s, "kui-", 4) == 0) {
-            refuse(ld, at, -EINVAL, "<%s> key=\"%.40s\": keys starting kui- are the toolkit's",
-                   e->name, s);
-            return false;
-        }
-        n->str[prop] = literal + 1;
-        if (prop == KUI__P_KEY)
-            n->p.key = kui_key(s);
-        return true;
-    case KUI_CAT_INT:
-        if (!read_int(s, len, &v) || v < cp->min || v > cp->max) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": a whole number from %lld to %lld",
-                   e->name, cp->name, s, (long long)cp->min, (long long)cp->max);
-            return false;
-        }
-        num_set(n, prop, v);
-        return true;
-    case KUI_CAT_BOOL:
-        if (strcmp(s, "true") != 0 && strcmp(s, "false") != 0) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": true or false", e->name, cp->name, s);
-            return false;
-        }
-        num_set(n, prop, s[0] == 't');
-        return true;
-    case KUI_CAT_LENGTH: {
-        struct kui_length *out = prop == KUI__P_WIDTH ? &n->p.width : &n->p.height;
-        if (!parse_length(s, out)) {
-            refuse(ld, at, -EINVAL,
-                   "<%s> %s=\"%.40s\": auto, *, N*, points (0-65535) or a size token",
-                   e->name, cp->name, s);
-            return false;
-        }
-        return true;
-    }
-    case KUI_CAT_EDGES:
-        if (!parse_edges(s, &n->p.pad)) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": N, X,Y or L,T,R,B points (0-65535)",
-                   e->name, cp->name, s);
-            return false;
-        }
-        return true;
-    case KUI_CAT_COLOR: {
-        struct kui_color *out = prop == KUI__P_BACKGROUND ? &n->p.background
-                              : prop == KUI__P_BORDER ? &n->p.border : &n->p.color;
-        if (!parse_color(s, out)) {
-            refuse(ld, at, -EINVAL,
-                   "<%s> %s=\"%.40s\": a colour token, #RRGGBB, #AARRGGBB or none",
-                   e->name, cp->name, s);
-            return false;
-        }
-        return true;
-    }
-    case KUI_CAT_CHOICE: {
-        const char *words = choices_of(e, prop);
-        int32_t i = kui__word_index(words, s, len);
-        if (i < 0) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": one of: %.60s", e->name, cp->name, s,
-                   words != NULL ? words : "(none)");
-            return false;
-        }
-        num_set(n, prop, i);
-        return true;
-    }
-    case KUI_CAT_SHORTCUT: {
-        uint32_t keys;
-        if (!kui_shortcut_parse(s, len, &keys)) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": keys such as Ctrl+S, Ctrl+Shift+Z, F5 "
-                   "or Delete", e->name, cp->name, s);
-            return false;
-        }
-        num_set(n, prop, keys);
-        return true;
-    }
-    case KUI_CAT_WORDS:
-        if (!parse_words(s, cp->choices, &v)) {
-            refuse(ld, at, -EINVAL, "<%s> %s=\"%.40s\": any of: %.60s", e->name, cp->name, s,
-                   cp->choices);
-            return false;
-        }
-        num_set(n, prop, v);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 static int32_t prop_by_name(const char *name)
@@ -1956,25 +1973,18 @@ static void props_for(struct viewer *v, const struct lnode *given, struct lnode 
         p->anchor = v->anchors[n->anchor_slot];
 }
 
-/* Describe node i; returns how it is to be closed after its children. */
-static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_children)
+/* Put element e (n holds its values for this frame) into the frame being
+ * built; returns how it is to be closed after its children (CLOSE_NONE
+ * and *skip_children for a shut expander). Shared by the files' view and
+ * by kui_element. Not for a slot: the caller fills it. */
+static enum close_kind place(kui_ui *ui, const struct kui_cat_element *e, struct lnode *n,
+                             const char *text, const char *title, const char *hint,
+                             bool *skip_children)
 {
-    kui_ui *ui = v->ui;
-    const struct kui_cat_element *e = &kui_catalog(NULL)[v->l->view[i].elem];
-    struct lnode n;
-    const char *text, *title, *hint;
-    props_for(v, &v->l->view[i], &n, &text, &title, &hint);
-    struct kui_props *p = &n.p;
+    struct kui_props *p = &n->p;
     size_t tl = text != NULL ? strlen(text) : 0;
     *skip_children = false;
-    switch (n.comp) {
-    case C_SLOT:
-        kui_open(ui, KUI_COLUMN, p);
-        if (v->b != NULL && v->b->slot != NULL)
-            v->b->slot(v->b->user, ui, v->l->pool + n.str[KUI__P_KEY] - 1);
-        else
-            note(v, -EINVAL);
-        return CLOSE_KUI;
+    switch (n->comp) {
     case C_CARD:
         p->background = KUI_TOKEN(KUI_C_CARD);
         p->border = KUI_TOKEN(KUI_C_CARD_BORDER);
@@ -1986,7 +1996,7 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
         kui_group_open(ui, p, title != NULL ? title : "");
         return CLOSE_GROUP;
     case C_EXPANDER:
-        if (!kui_expander_open(ui, p, text != NULL ? text : "", n.open)) {
+        if (!kui_expander_open(ui, p, text != NULL ? text : "", n->open)) {
             kui_expander_close(ui, false);
             *skip_children = true;
             return CLOSE_NONE;
@@ -2019,14 +2029,14 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
     case C_MENUBAR:
     case C_TOOLBAR:
     case C_STATUSBAR: {
-        bool gap = (n.given & KUI__BIT(KUI__P_GAP)) != 0;
+        bool gap = (n->given & KUI__BIT(KUI__P_GAP)) != 0;
         struct kui_props q = { .size = sizeof q, .key = p->key, .width = KUI_GROW,
                                .align_y = KUI_CENTER, .gap = p->gap };
-        if (n.comp == C_MENUBAR) {
+        if (n->comp == C_MENUBAR) {
             q.height = KUI_SIZED(KUI_S_MENUBAR_HEIGHT);
             q.pad = (struct kui_edges){ .left = 4, .right = 4, .top = 2, .bottom = 2 };
             q.gap = gap ? p->gap : 2;
-        } else if (n.comp == C_TOOLBAR) {
+        } else if (n->comp == C_TOOLBAR) {
             q.height = KUI_SIZED(KUI_S_TOOLBAR_HEIGHT);
             q.pad = KUI_EDGES_XY(12, 9);
             q.gap = gap ? p->gap : 4;
@@ -2041,11 +2051,11 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
         return CLOSE_KUI;
     }
     case C_TAB_PAGE:
-        if (!(n.given & KUI__BIT(KUI__P_WIDTH)))
+        if (!(n->given & KUI__BIT(KUI__P_WIDTH)))
             p->width = KUI_GROW;
-        if (!(n.given & KUI__BIT(KUI__P_HEIGHT)))
+        if (!(n->given & KUI__BIT(KUI__P_HEIGHT)))
             p->height = KUI_GROW;
-        if (!(n.given & KUI__BIT(KUI__P_PAD)))
+        if (!(n->given & KUI__BIT(KUI__P_PAD)))
             p->pad = KUI_EDGES(12);
         p->radius = 6;
         p->background = KUI_TOKEN(KUI_C_CARD);
@@ -2062,7 +2072,7 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
         kui_empty_p(ui, p, title != NULL ? title : "", hint != NULL ? hint : "");
         return CLOSE_NONE;
     case C_INFOBAR:
-        kui_infobar(ui, p->key, (enum kui_color_token)kui__status_tokens[n.status & 3],
+        kui_infobar(ui, p->key, (enum kui_color_token)kui__status_tokens[n->status & 3],
                     text != NULL ? text : "", p->msg);
         return CLOSE_NONE;
     case C_TIME:
@@ -2101,6 +2111,27 @@ static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_childre
         kui_control_n(ui, (enum kui_kind)e->kind, p, text, tl);
         return CLOSE_NONE;
     }
+}
+
+
+/* Describe node i; returns how it is to be closed after its children. */
+static enum close_kind describe(struct viewer *v, uint32_t i, bool *skip_children)
+{
+    kui_ui *ui = v->ui;
+    const struct kui_cat_element *e = &kui_catalog(NULL)[v->l->view[i].elem];
+    struct lnode n;
+    const char *text, *title, *hint;
+    props_for(v, &v->l->view[i], &n, &text, &title, &hint);
+    if (n.comp == C_SLOT) {
+        *skip_children = false;
+        kui_open(ui, KUI_COLUMN, &n.p);
+        if (v->b != NULL && v->b->slot != NULL)
+            v->b->slot(v->b->user, ui, v->l->pool + n.str[KUI__P_KEY] - 1);
+        else
+            note(v, -EINVAL);
+        return CLOSE_KUI;
+    }
+    return place(ui, e, &n, text, title, hint, skip_children);
 }
 
 int kui_layout_view(kui_ui *ui, const kui_layout *l, const struct kui_layout_binding *b)
@@ -2157,4 +2188,151 @@ int kui_layout_view(kui_ui *ui, const kui_layout *l, const struct kui_layout_bin
             kui_expander_close(ui, true);
     }
     return v.result;
+}
+
+/* --------------------------------------------- elements by name (TK6) -- */
+
+static void close_how(kui_ui *ui, uint8_t how)
+{
+    if (how == CLOSE_KUI)
+        kui_close(ui);
+    else if (how == CLOSE_GROUP)
+        kui_group_close(ui);
+    else if (how == CLOSE_EXPANDER)
+        kui_expander_close(ui, true);
+}
+
+int kui_element(kui_ui *ui, const char *element, const struct kui_attr *attrs, uint32_t count,
+                uint32_t msg, struct kui_element_out *out, char *why, size_t why_size)
+{
+    char spare[1];
+    if (why == NULL || why_size == 0) {
+        why = spare;
+        why_size = sizeof spare;
+    }
+    why[0] = '\0';
+    if (out != NULL)
+        *out = (struct kui_element_out){ 0 };
+    if (ui == NULL || !ui->building) {
+        snprintf(why, why_size, "elements are described between kui_begin and kui_end");
+        return -EBUSY;
+    }
+    if (ui->element_depth >= KUI_MAX_DEPTH) {
+        snprintf(why, why_size, "more than %u elements open", (unsigned)KUI_MAX_DEPTH);
+        return -E2BIG;
+    }
+    const struct kui_cat_element *e = element != NULL ? kui_catalog_find(element) : NULL;
+    if (e == NULL) {
+        snprintf(why, why_size, "<%.40s>: no such element", element != NULL ? element : "");
+        return -EINVAL;
+    }
+    bool listy = e->kind == KUI_LIST || e->kind == KUI_ITEM || e->kind == KUI_CELL;
+    if ((!(e->flags & KUI_CAT_IN_FILES) && !listy) || strcmp(e->name, "slot") == 0) {
+        snprintf(why, why_size, "<%s> needs the program's own code: a binding can't describe "
+                 "it yet", e->name);
+        return -EINVAL;
+    }
+    if (count > KUI_ELEMENT_ATTRS || (count > 0 && attrs == NULL)) {
+        snprintf(why, why_size, "<%s>: at most %u properties", e->name,
+                 (unsigned)KUI_ELEMENT_ATTRS);
+        return -EINVAL;
+    }
+    struct lnode n;
+    memset(&n, 0, sizeof n);
+    n.p.size = sizeof n.p;
+    n.anchor_slot = -1;
+    n.own_slot = -1;
+    n.template_index = -1;
+    for (uint32_t c = 1; c < C_COUNT; c++)
+        if (strcmp(comp_names[c], e->name) == 0)
+            n.comp = (uint8_t)c;
+    const char *strs[KUI__P_TOTAL] = { 0 };
+    for (uint32_t k = 0; k < count; k++) {
+        const char *name = attrs[k].name, *value = attrs[k].value;
+        if (name == NULL || value == NULL) {
+            snprintf(why, why_size, "<%s>: a property without a name or a value", e->name);
+            return -EINVAL;
+        }
+        int32_t prop = prop_by_name(name);
+        if (prop == KUI__P_MSG || prop == KUI__P_TEMPLATE) {
+            snprintf(why, why_size, prop == KUI__P_MSG
+                     ? "<%s>: msg is the program's message number, not a property"
+                     : "<%s>: a template by name isn't offered to bindings yet", e->name);
+            return -EINVAL;
+        }
+        if (prop < 0 || !(e->props & KUI__BIT(prop))) {
+            snprintf(why, why_size, "<%s> has no property \"%.40s\"", e->name, name);
+            return -EINVAL;
+        }
+        if (n.given & KUI__BIT(prop)) {
+            snprintf(why, why_size, "<%s>: \"%s\" given twice", e->name, name);
+            return -EINVAL;
+        }
+        n.given |= KUI__BIT(prop);
+        if (strlen(value) >= KUI_LAYOUT_VALUE_MAX) {
+            snprintf(why, why_size, "<%s> %s: at most %u bytes", e->name, name,
+                     (unsigned)KUI_LAYOUT_VALUE_MAX - 1);
+            return -EINVAL;
+        }
+        if (!parse_value(&n, e, (uint32_t)prop, value, why, why_size))
+            return -EINVAL;
+        strs[prop] = value;
+        if (prop == KUI__P_ANCHOR) {
+            /* the last element of this frame with that key */
+            uint64_t key = kui_key(value);
+            kui_id found = 0;
+            for (uint32_t i = ui->node_count; i-- > 0;)
+                if (ui->nodes[i].p.key == key) {
+                    found = ui->nodes[i].id;
+                    break;
+                }
+            if (found == 0) {
+                snprintf(why, why_size, "<%s> anchor=\"%.40s\": no element with that key yet",
+                         e->name, value);
+                return -EINVAL;
+            }
+            n.p.anchor = found;
+        }
+    }
+    struct kui_props *p = &n.p;
+    p->msg = msg;
+    p->name = strs[KUI__P_NAME];
+    p->classes = strs[KUI__P_CLASSES];
+    p->placeholder = strs[KUI__P_PLACEHOLDER];
+    p->detail = strs[KUI__P_DETAIL];
+    p->tooltip = strs[KUI__P_TOOLTIP];
+    enum close_kind how;
+    bool skip = false;
+    uint32_t before = ui->node_count;
+    if (e->kind == KUI_LIST) {
+        struct kui_range r = kui_list_open(ui, p);
+        if (out != NULL)
+            out->range = r;
+        how = CLOSE_KUI;
+    } else if (e->kind == KUI_ITEM || e->kind == KUI_CELL) {
+        kui_open(ui, (enum kui_kind)e->kind, p);
+        how = CLOSE_KUI;
+    } else {
+        how = place(ui, e, &n, strs[KUI__P_TEXT], strs[KUI__P_TITLE], strs[KUI__P_HINT], &skip);
+    }
+    if (out != NULL && ui->node_count > before)
+        out->id = ui->nodes[before].id;
+    if (skip)
+        return KUI_ELEMENT_SHUT;
+    if (how == CLOSE_NONE)
+        return KUI_ELEMENT_LEAF;
+    ui->element_how[ui->element_depth++] = (uint8_t)how;
+    return KUI_ELEMENT_OPEN;
+}
+
+int kui_element_close(kui_ui *ui)
+{
+    if (ui == NULL)
+        return -EINVAL;
+    if (!ui->building || ui->element_depth == 0) {
+        kui__fail(ui, -EINVAL);
+        return -EINVAL;
+    }
+    close_how(ui, ui->element_how[--ui->element_depth]);
+    return 0;
 }

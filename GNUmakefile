@@ -160,17 +160,18 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
                  muslstack muslstack256 muslstackhuge \
-                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest
+                 minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua
 # The ones the user's stick carries too: real programs to try on the
 # hardware (Lua, zlib's minigzip, SQLite's shell), the benchmarks to
 # measure there (K248; muslframes: how fast whole frames reach the screen,
-# for video), and muslwindow, the window-and-sound demo of the bridge.
+# for video), muslwindow, the window-and-sound demo of the bridge, and
+# kui-lua, the runner of apps written in Lua (TK6).
 # The Video Player is not here: it is an app of its own repository,
 # Kovalen-apps, built against `make app-sdk` (user/musl/sdk.mk) and
 # installed as video.kapp, with FFmpeg's and dav1d's notices inside. So
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
-MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch
+MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
@@ -1077,6 +1078,7 @@ kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layou
 	    res/themes/dark.theme res/themes/light.theme --out build/golden
 	@python3 tools/golden_png.py build/golden >/dev/null
 host-tests: kui-host-test
+
 # The QEMU runs put the same archives on their host-made disk
 # (tests/run-tests.sh; src/proc/kondensar_test.c).
 test-plain test-iommu test-one: build/kondensar-archives/.made
@@ -1104,9 +1106,28 @@ build/kapps/.made: tests/make-kapps.py build/apps/hello-window/hello-window \
 	@python3 tests/make-kapps.py build/kapps build/apps/hello-window/hello-window \
 	    apps/hello-window res/shapes.bmp
 	@touch $@
+# The Lua samples (TK6; docs/APPS-SDK.md "Apps in Lua"): app.conf and
+# main.lua, packed with the runner (kui-lua, without its debug sections)
+# as each app's program.
+LUA_SAMPLE_APPS := lua-counter lua-todo lua-template
+build/kapps/kui-lua: build/musl/bin/kui-lua
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+# The runner's notices, put in each package as licenses/: Lua's (the
+# notice at the end of lua.h, as tools/make_licenses.sh takes it) and
+# musl's COPYRIGHT.
+build/kapps/kui-lua-notices.made: tools/kui_lua_notices.sh tools/fetch_lua.sh tools/fetch_musl.sh \
+                                   $(LUA_TARBALL)
+	@tools/kui_lua_notices.sh build/kapps/kui-lua-notices
+	@touch $@
+build/kapps/lua-%.kapp: tools/make_kapp.py build/kapps/kui-lua build/kapps/kui-lua-notices.made \
+                        apps/lua-%/main.lua apps/lua-%/app.conf
+	@echo "  KAPP $@ (Lua)"
+	@python3 tools/make_kapp.py apps/lua-$* $@ --runner build/kapps/kui-lua \
+	    --notices build/kapps/kui-lua-notices
 .PHONY: kapps
-kapps: build/kapps/.made
-test-plain test-iommu test-one: build/kapps/.made
+kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
+test-plain test-iommu test-one: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
 
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
@@ -1115,6 +1136,49 @@ test-plain test-iommu test-one: build/kapps/.made
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
+
+# Kovalen UI's Lua binding (tests/host/kuilua_test.c; TK6): Lua 5.4.7 from
+# the same SHA-256-checked tarball the musl build uses, compiled here for
+# the build machine with the sanitizers, with kui and the binding. The
+# sample apps' self-tests, the Lua counter against the C one pixel for
+# pixel, and hostile scripts.
+KUILUA_HOST_LUA_DIR := build/host/lua
+KUILUA_HOST_LUA_SRC := $(filter-out %/lua.c %/luac.c,$(wildcard $(LUA_DIR)/src/*.c))
+$(KUILUA_HOST_LUA_DIR)/liblua.a: $(LUA_DIR)/.unpacked
+	@mkdir -p $(KUILUA_HOST_LUA_DIR)
+	@echo "  CC   Lua $(LUA_VERSION) (host, sanitizers)"
+	@cd $(KUILUA_HOST_LUA_DIR) && for f in $(filter-out %/lua.c %/luac.c,$(wildcard $(abspath $(LUA_DIR))/src/*.c)); do \
+	    gcc -std=gnu99 -O1 -g -DLUA_USE_POSIX -fsanitize=address,undefined \
+	        -fno-sanitize-recover=all -c $$f || exit 1; done
+	@rm -f $@ && ar rcs $@ $(KUILUA_HOST_LUA_DIR)/*.o
+KUILUA_SOURCES := $(wildcard user/musl/kuilua/*.c)
+build/host/kuilua_test: tests/host/kuilua_test.c user/musl/kuilua/binding.c user/musl/kuilua/kuilua.h \
+                        $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                        $(wildcard user/kui/*.h) user/programs/kui_examples.h \
+                        $(KUILUA_HOST_LUA_DIR)/liblua.a GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser -I$(LUA_DIR)/src \
+	    tests/host/kuilua_test.c user/musl/kuilua/binding.c \
+	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    $(KUILUA_HOST_LUA_DIR)/liblua.a -lm -pthread -o $@
+.PHONY: kuilua-host-test
+kuilua-host-test: build/host/kuilua_test $(FONTS)
+	@mkdir -p build/golden
+	@printf '==> host check: '; build/host/kuilua_test res/fonts/fonts.kfp \
+	    res/themes/dark.theme res/themes/light.theme apps/lua-counter apps/lua-todo apps/lua-template \
+	    --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
+	@# make_kapp keeps the developer's runner's name apart (an app named
+	@# kui-lua would look like /bin/kui-lua)
+	@mkdir -p build/host/kapp-kui-lua && printf 'name = x\nprogram = kui-lua\n' \
+	    > build/host/kapp-kui-lua/app.conf && : > build/host/kapp-kui-lua/main.lua
+	@if python3 tools/make_kapp.py build/host/kapp-kui-lua build/host/kapp-kui-lua.kapp \
+	    --runner build/host/kapp-kui-lua/main.lua 2>/dev/null; then \
+	    echo "make_kapp: a program named kui-lua was NOT refused"; exit 1; fi
+	@echo "==> host check: make_kapp refuses an app program named kui-lua"
+host-tests: kuilua-host-test
 # --- the app SDK: what apps of other repositories build with ------------------
 include user/musl/sdk.mk
 test: fuzz-net-quick

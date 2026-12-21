@@ -348,6 +348,187 @@ static void test_counter(const struct kui_theme *dark)
     kui_layout_free(layout);
 }
 
+/* ------------------------------------------- elements by name (TK6) -- */
+
+/* The counter described with kui_element, as a binding does it. */
+static void counter_element_view(kui_ui *ui, const struct counter *s)
+{
+    char count[16], why[160];
+    snprintf(count, sizeof count, "%d", (int)s->count);
+#define EL(name, msg, ...) do {                                                   \
+        struct kui_attr a_[] = { __VA_ARGS__ };                                   \
+        int r_ = kui_element(ui, name, a_, sizeof a_ / sizeof a_[0], msg, NULL,   \
+                             why, sizeof why);                                    \
+        CHECK(r_ >= 0, "<%s>: %d %s", name, r_, why);                             \
+    } while (0)
+    EL("column", 0, { "key", "counter" }, { "width", "*" }, { "height", "*" }, { "pad", "24" },
+       { "gap", "16" }, { "align-x", "center" }, { "align-y", "center" });
+    EL("text", 0, { "key", "count" }, { "font", "display" }, { "text", count });
+    EL("row", 0, { "key", "buttons" }, { "gap", "8" });
+    EL("button", COUNTER_ADD, { "key", "add" }, { "variant", "primary" }, { "text", "Add one" });
+    EL("button", COUNTER_RESET, { "key", "reset" }, { "text", "Reset" },
+       { "disabled", s->count == 0 ? "true" : "false" });
+    kui_element_close(ui);
+    EL("row", 0, { "key", "history" }, { "gap", "8" });
+    EL("button", COUNTER_UNDO, { "key", "undo" }, { "variant", "flat" }, { "text", "Undo" });
+    EL("button", COUNTER_REDO, { "key", "redo" }, { "variant", "flat" }, { "text", "Redo" });
+    kui_element_close(ui);
+    EL("switch", COUNTER_AUTO, { "key", "auto" }, { "checked", s->timer != 0 ? "true" : "false" },
+       { "text", "Count by itself" });
+    kui_element_close(ui);
+#undef EL
+}
+
+static void test_elements(const struct kui_theme *dark)
+{
+    /* The same pixels and meaning as the C view. */
+    for (int round = 0; round < 3; round++) {
+        struct counter s = { .count = round * 7, .timer = round == 2 ? 3 : 0 };
+        kui_ui *a = new_ui(), *b = new_ui();
+        kui_set_theme(a, dark);
+        kui_set_theme(b, dark);
+        if (round == 1) {
+            kui_set_scale(a, 150);
+            kui_set_scale(b, 150);
+        }
+        kui_begin(a, 400, 300);
+        counter_view(a, &s, NULL);
+        CHECK(kui_end(a) == 0, "C view");
+        kui_begin(b, 400, 300);
+        counter_element_view(b, &s);
+        CHECK(kui_end(b) == 0, "element view");
+        struct canvas ca, cb;
+        canvas_init(&ca, 400, 300);
+        canvas_init(&cb, 400, 300);
+        kui_paint(a, &ca.s, true);
+        kui_paint(b, &cb.s, true);
+        CHECK(memcmp(ca.pixels, cb.pixels, 400 * 300 * 4) == 0,
+              "round %d: kui_element's counter draws other pixels than the C one", round);
+        char ma[4096], mb[4096];
+        kui_meaning(a, ma, sizeof ma);
+        kui_meaning(b, mb, sizeof mb);
+        CHECK(strcmp(ma, mb) == 0, "round %d: meaning trees differ:\n%s\n---\n%s", round, ma, mb);
+        kui_id add = EXAMPLE_ID("counter", "buttons", "add");
+        CHECK(kui_act(b, add, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "press");
+        struct kui_msg m;
+        CHECK(kui_message(b, &m) && m.msg == COUNTER_ADD, "Add one's message");
+        free(ca.pixels);
+        free(cb.pixels);
+        kui_destroy(a);
+        kui_destroy(b);
+    }
+
+    /* Refusals: nothing is added and the frame still ends cleanly. */
+    kui_ui *ui = new_ui();
+    char why[160];
+    struct kui_attr one = { "key", "x" };
+    CHECK(kui_element(ui, "column", &one, 1, 0, NULL, why, sizeof why) == -EBUSY,
+          "outside a frame");
+    kui_begin(ui, 300, 200);
+    static const struct { const char *element; struct kui_attr a[2]; uint32_t n; } bad[] = {
+        { "nosuch", { { "key", "a" } }, 1 },
+        { "image", { { "key", "a" } }, 1 },
+        { "custom", { { "key", "a" } }, 1 },
+        { "slot", { { "key", "a" } }, 1 },
+        { "button", { { "msg", "add" } }, 1 },
+        { "button", { { "template", "mine" } }, 1 },
+        { "button", { { "nosuch", "1" } }, 1 },
+        { "button", { { "key", "a" }, { "key", "b" } }, 2 },
+        { "button", { { "key", "kui-title" } }, 1 },
+        { "button", { { "key", "bad name" } }, 1 },
+        { "button", { { "variant", "loud" } }, 1 },
+        { "column", { { "gap", "-1" } }, 1 },
+        { "column", { { "gap", "lots" } }, 1 },
+        { "column", { { "width", "wide" } }, 1 },
+        { "column", { { "background", "#12" } }, 1 },
+        { "switch", { { "checked", "yes" } }, 1 },
+        { "menu", { { "anchor", "nothing-yet" } }, 1 },
+        { "button", { { NULL, "x" } }, 1 },
+        { "button", { { "text", NULL } }, 1 },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        uint32_t before = kui_element_count(ui);
+        why[0] = '\0';
+        int r = kui_element(ui, bad[i].element, bad[i].a, bad[i].n, 0, NULL, why, sizeof why);
+        CHECK(r == -EINVAL && why[0] != '\0', "bad element %zu accepted (%d)", i, r);
+        CHECK(kui_element_count(ui) == before, "bad element %zu added something", i);
+    }
+    CHECK(kui_element(ui, "button", NULL, 1, 0, NULL, why, sizeof why) == -EINVAL, "NULL attrs");
+    struct kui_attr many[KUI_ELEMENT_ATTRS + 1];
+    for (size_t i = 0; i < sizeof many / sizeof many[0]; i++)
+        many[i] = (struct kui_attr){ "key", "a" };
+    CHECK(kui_element(ui, "button", many, KUI_ELEMENT_ATTRS + 1, 0, NULL, why, sizeof why) ==
+          -EINVAL, "too many properties");
+    char *huge = malloc(KUI_LAYOUT_VALUE_MAX + 1);
+    if (huge != NULL) {
+        memset(huge, 'a', KUI_LAYOUT_VALUE_MAX);
+        huge[KUI_LAYOUT_VALUE_MAX] = '\0';
+        struct kui_attr t = { "text", huge };
+        CHECK(kui_element(ui, "text", &t, 1, 0, NULL, why, sizeof why) == -EINVAL,
+              "a value past KUI_LAYOUT_VALUE_MAX");
+        free(huge);
+    }
+    /* "{name}" is literal here; why may be NULL */
+    struct kui_attr lit = { "text", "{count}" };
+    CHECK(kui_element(ui, "text", &lit, 1, 0, NULL, NULL, 0) == KUI_ELEMENT_LEAF, "literal {");
+    /* an anchor names an earlier key; a shut expander has no children */
+    struct kui_attr btn[] = { { "key", "opener" }, { "text", "Open" } };
+    CHECK(kui_element(ui, "button", btn, 2, 0, NULL, why, sizeof why) == KUI_ELEMENT_LEAF, "button");
+    struct kui_attr menu[] = { { "key", "m" }, { "anchor", "opener" } };
+    CHECK(kui_element(ui, "menu", menu, 2, 0, NULL, why, sizeof why) == KUI_ELEMENT_OPEN,
+          "menu under its anchor: %s", why);
+    CHECK(kui_element_close(ui) == 0, "close the menu");
+    struct kui_attr shut[] = { { "key", "e" }, { "text", "More" }, { "open", "false" } };
+    CHECK(kui_element(ui, "expander", shut, 3, 0, NULL, why, sizeof why) == KUI_ELEMENT_SHUT,
+          "a shut expander");
+    struct kui_attr open_[] = { { "key", "e2" }, { "text", "More" }, { "open", "true" } };
+    CHECK(kui_element(ui, "expander", open_, 3, 0, NULL, why, sizeof why) == KUI_ELEMENT_OPEN,
+          "an open expander");
+    CHECK(kui_element_close(ui) == 0, "close the expander");
+    /* a list gives the items in sight */
+    struct kui_element_out lo = { .range = { 99, 99 } };
+    struct kui_attr list[] = { { "key", "l" }, { "count", "500" }, { "item-height", "20" },
+                               { "height", "100" } };
+    CHECK(kui_element(ui, "list", list, 4, 0, &lo, why, sizeof why) == KUI_ELEMENT_OPEN,
+          "a list: %s", why);
+    struct kui_range r = lo.range;
+    CHECK(lo.id != 0, "the list's id");
+    CHECK(r.first == 0 && r.count > 0 && r.count <= 500, "the list's range %u+%u", r.first, r.count);
+    for (uint32_t i = r.first; i < r.first + r.count; i++) {
+        char key[16], value[16];
+        snprintf(key, sizeof key, "i%u", i);
+        snprintf(value, sizeof value, "%u", i);
+        struct kui_attr item[] = { { "key", key }, { "value", value } };
+        CHECK(kui_element(ui, "item", item, 2, 0, NULL, why, sizeof why) == KUI_ELEMENT_OPEN,
+              "item %u: %s", i, why);
+        struct kui_attr t = { "text", value };
+        kui_element(ui, "text", &t, 1, 0, NULL, why, sizeof why);
+        kui_element_close(ui);
+    }
+    CHECK(kui_element_close(ui) == 0, "close the list");
+    CHECK(kui_end(ui) == 0, "the frame survives every refusal");
+
+    /* an open left open fails the frame; a close too many fails it */
+    kui_begin(ui, 300, 200);
+    CHECK(kui_element(ui, "column", &one, 1, 0, NULL, why, sizeof why) == KUI_ELEMENT_OPEN, "open");
+    CHECK(kui_end(ui) == -EINVAL, "an element left open");
+    kui_begin(ui, 300, 200);
+    CHECK(kui_element_close(ui) == -EINVAL, "a close without an open");
+    CHECK(kui_end(ui) == -EINVAL, "... fails the frame");
+    /* KUI_MAX_DEPTH open at most */
+    kui_begin(ui, 300, 200);
+    int last = 0, opened = 0;
+    for (int i = 0; i < KUI_MAX_DEPTH + 4 && last >= 0; i++)
+        if ((last = kui_element(ui, "column", NULL, 0, 0, NULL, why, sizeof why)) == KUI_ELEMENT_OPEN)
+            opened++;
+    CHECK(last == -E2BIG || last == -EINVAL || opened <= KUI_MAX_DEPTH, "depth bound (%d, %d)",
+          last, opened);
+    while (opened-- > 0)
+        kui_element_close(ui);
+    (void)kui_end(ui);
+    kui_destroy(ui);
+}
+
 /* ------------------------------------------------- built-in templates -- */
 
 static bool same_props(const struct kui_props *a, const struct kui_props *b)
@@ -1012,6 +1193,7 @@ int main(int argc, char **argv)
         return 2;
     test_catalogue(argv[3]);
     test_counter(&dark);
+    test_elements(&dark);
     test_builtin_templates();
     test_every(&dark);
     test_refusals();

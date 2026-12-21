@@ -354,6 +354,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     ui->text_used = 1;                  /* offset 0 is always "" */
     ui->open_depth = 0;
     ui->skipped_depth = 0;
+    ui->element_depth = 0;
     ui->error = 0;
     ui->setter_used = 0;
     /* the root: a stack the size of the window, the window's colour */
@@ -381,6 +382,17 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     ui->layer_count = 0;
     ui->node_count = 1;
     ui->open[0] = 0;
+}
+
+/* Drop what this frame has described and start it again at the same size.
+ * A binding uses it when its script's view fails half way, so the failure
+ * page is the whole window and nothing half-built is laid out. */
+int kui_restart(kui_ui *ui)
+{
+    if (!ui->building)
+        return -EBUSY;
+    kui_begin(ui, ui->width, ui->height);
+    return ui->error;
 }
 
 /* Copy what a program gave, with the fields the core decides cleared or
@@ -1236,7 +1248,7 @@ int kui_end(kui_ui *ui)
         fail(ui, -EINVAL);
         return ui->error;
     }
-    if (ui->skipped_depth > 0 || ui->open_depth > 0)
+    if (ui->skipped_depth > 0 || ui->open_depth > 0 || ui->element_depth > 0)
         fail(ui, -EINVAL);              /* an open without its close */
     else if (ui->tip_shown != 0)
         add_tooltip(ui);
@@ -1246,6 +1258,7 @@ int kui_end(kui_ui *ui)
     ui->building = false;
     ui->skipped_depth = 0;
     ui->open_depth = 0;
+    ui->element_depth = 0;
 
     /* the new records: this frame's ids, with the old state carried over */
     struct kui_table swap = ui->old_records;

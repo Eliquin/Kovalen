@@ -133,6 +133,9 @@ struct kui_ui {
     int32_t  open[KUI_MAX_DEPTH + 1];   /* the open containers, root at 0     */
     uint32_t open_depth;
     uint32_t skipped_depth;             /* inside containers left out         */
+    uint8_t  element_how[KUI_MAX_DEPTH + 1];    /* kui_element's opens: how
+                                           each is closed (layoutfile.c)      */
+    uint32_t element_depth;
     int32_t  width, height;
     bool     building;                  /* between kui_begin and kui_end      */
     bool     ended;                     /* a frame has been ended and laid out */

@@ -293,21 +293,31 @@ and the host tests run it.
   its item; when several items share the letter, the keys move between
   them.
 
-The same app in Lua, through the binding:
+The same app in Lua, through the binding (TK6, as built: the same
+element and property names as a layout file, messages by name; the whole
+app is apps/lua-counter/main.lua):
 
 ```lua
-local kui = require("kui")
-local state = { count = 0 }
+local app = { title = "Counter", width = 400, height = 300, undo = true }
 
-kui.run("Counter", state, function(ui, s)
-  ui:column({ pad = 16, gap = 8 }, function()
-    ui:text("Clicks: " .. s.count)
-    ui:row({ gap = 8 }, function()
-      ui:button("Add one", function() s.count = s.count + 1 end)
-      ui:button("Reset",   function() s.count = 0 end, { disabled = s.count == 0 })
+function app.init() return { count = 0 } end
+
+function app.view(ui, s)
+  ui:column({ key = "counter", pad = 16, gap = 8 }, function()
+    ui:text("Clicks: " .. s.count, { key = "count" })
+    ui:row({ key = "buttons", gap = 8 }, function()
+      ui:button("Add one", { key = "add", msg = "add" })
+      ui:button("Reset", { key = "reset", msg = "reset", disabled = s.count == 0 })
     end)
   end)
-end)
+end
+
+function app.update(s, msg, ctl)
+  if msg.name == "add" then s.count = s.count + 1; ctl:undoable()
+  elseif msg.name == "reset" then s.count = 0; ctl:undoable() end
+end
+
+return app
 ```
 
 And, much later, in C#:
@@ -686,9 +696,42 @@ so C#, Rust and Lua can call it without glue code in C:
 
 - **C** - first, from TK1; with TCC on Kovalen, people can write apps on
   Kovalen itself.
-- **Lua** - second (TK6): small apps and tools as a script plus an
-  `app.conf`, run by a `kui-lua` host program. A scripted app is the
-  quickest way for a newcomer to make something real.
+- **Lua** - second (TK6, built): small apps and tools as a script plus an
+  `app.conf`, run by `kui-lua`. A scripted app is the quickest way for a
+  newcomer to make something real. As built (user/musl/kuilua; the API in
+  kuilua.h, packing in APPS-SDK.md "Apps in Lua"):
+  - **The runner is the app's program** (owner's choice, 21 December
+    2026): each `.kapp` carries a copy of kui-lua under the program name
+    of its `app.conf`, next to `main.lua`, and run that way it runs only
+    its own folder's `main.lua`. The kernel sees an ordinary app: the app
+    hash rule (main.lua is part of it), `network = no`, the firewall's
+    per-app rules and agents' records apply unchanged, and no program can
+    run its own script under an app's identity. `/bin/kui-lua FILE.lua`
+    is the developer's way to run any script, as itself. About 1 MB per
+    app (static, like every musl program) until kui is a shared library
+    (TK8).
+  - **Like C and the layout files** (owner's choice): `ui:NAME(label,
+    props, children)` for every catalogue element, the same names and
+    properties (`_` for `-`), checked by the core's own `kui_element`
+    exactly as a layout file is; messages are names. A list calls its
+    function per item in sight with a 1-based place; `msg.place` says
+    which row a message came from.
+  - **Undo** works as in C: the state must be plain data; the binding
+    keeps deep copies per step, kui keeps the history and its authors
+    (person, program, agent: an agent's step is shown and taken back).
+  - **A failing script never crashes**: a Lua error, a bad property,
+    over 64 MiB or a call over 3 s stops it, and the window shows what
+    went wrong with a Quit. Text chunks only (no bytecode), no debug
+    library, no C modules; `require` loads `.lua` files from the app's
+    folder only.
+  - **Self-tests**: `PROGRAM --selftest` runs `app.selftest(t)` headless
+    (press, type, choose, ticks, undo, as an agent, the meaning tree, a
+    golden hash; `--golden-out DIR` saves the pictures), after the
+    runner's own checks (both themes, two sizes).
+  - Not offered to scripts yet (K489): a template by name, style classes
+    and templates a script defines, pictures (`image`), custom painters
+    (`custom`) and the code editor (`editor`) - what a layout file can't
+    hold either; a script that uses one is stopped with the reason.
 - **Rust** - when the Rust step of the platform lands (ROADMAP "Next:
   the platform", step 3): a thin safe wrapper over the C interface.
 - **C#** - the owner's goal, at a later stage. The way that fits

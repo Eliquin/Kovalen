@@ -31,7 +31,7 @@
 #include "kui/internal.h"
 
 #define KUI_POSTS       256
-#define KUI_UNDO_STEPS  100
+/* KUI_UNDO_STEPS (100) is in kui.h */
 #define KUI_UNDO_BYTES  (32u * 1024u * 1024u)
 #define TIMER_MAX_MS    (24u * 60u * 60u * 1000u)
 
@@ -284,6 +284,18 @@ bool kui_undo_peek(const kui_app *app, bool redo, struct kui_undo_info *out)
         return false;
     *out = (redo ? app->redo : app->undo)[count - 1].info;
     return true;
+}
+
+uint32_t kui_undo_states(const kui_app *app, const void **out, uint32_t max)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < app->undo_count; i++, n++)
+        if (out != NULL && n < max)
+            out[n] = app->undo[i].state;
+    for (uint32_t i = 0; i < app->redo_count; i++, n++)
+        if (out != NULL && n < max)
+            out[n] = app->redo[i].state;
+    return n;
 }
 
 int kui_undoable(kui_app *app)

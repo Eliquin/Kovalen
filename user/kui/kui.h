@@ -1399,6 +1399,13 @@ struct kui_undo_info {
 /* true and *out, or false if there is none. */
 bool kui_undo_peek(const kui_app *app, bool redo, struct kui_undo_info *out);
 kui_ui *kui_app_ui(kui_app *app);
+/* The states kept for undo and redo (state_size bytes each, read-only):
+ * how many there are, and up to `max` of them in out (out may be NULL).
+ * For a binding that keeps more for a state than its bytes (kui-lua keeps
+ * a Lua table for each): what is not here, nor the present, it may free. */
+#define KUI_UNDO_STEPS      100      /* undo steps kept (and as many redo)  */
+#define KUI_UNDO_STATES_MAX (2u * KUI_UNDO_STEPS)
+uint32_t kui_undo_states(const kui_app *app, const void **out, uint32_t max);
 
 /* Without a window (tests, --selftest): make the app, then describe a
  * frame of w x h pixels when it needs one (kui_app_frame: 0, or kui_end's
@@ -1598,5 +1605,58 @@ int  kui_layout_install(kui_ui *ui, kui_layout *layout);
  * element sends nothing, the value is the file's or empty, the built-in
  * look is used), -EINVAL (no binding where the file needs one). */
 int  kui_layout_view(kui_ui *ui, const kui_layout *layout, const struct kui_layout_binding *b);
+
+/* ---------------------------------------------- elements by name (TK6) --
+ * What a language binding uses (Lua's kui-lua; C# later): one element of
+ * the catalogue, by its name ("column", "button", "card", "list" ...), with
+ * its properties as text, exactly as a layout file's attributes take them
+ * (the same parser, the same checks, the same words), described into the
+ * frame being built:
+ *
+ *     struct kui_attr a[] = { { "key", "add" }, { "variant", "primary" },
+ *                             { "text", "Add one" } };
+ *     kui_element(ui, "button", a, 3, MSG_ADD, NULL, why, sizeof why);
+ *
+ * The element's text (a label's or a button's) is the "text" property.
+ * A message is the program's number (`msg`), not a property: "msg" is
+ * refused, as are "template" (a template by name comes with TK8) and
+ * "slot" (a binding calls its own code where a file needs a slot).
+ * "anchor" names the key of an element already described in this frame
+ * (the last one with that key). Elements a file can't hold are refused,
+ * except a list, its items and cells: "list" fills out->range with the
+ * items in sight (kui_list_open), which the binding then describes.
+ * out->id is the element's id, as messages (kui_msg.element) name it. Values are
+ * literal: "{name}" is plain text here. The strings are the caller's and
+ * are copied where kept.
+ *
+ * Returns KUI_ELEMENT_LEAF (nothing to close), KUI_ELEMENT_OPEN (its
+ * children follow, then kui_element_close), KUI_ELEMENT_SHUT (a shut
+ * expander: no children and no close), or -EINVAL with the reason in why
+ * (nothing was added and the frame is not spoilt), -EBUSY outside
+ * kui_begin/kui_end, -E2BIG past KUI_MAX_DEPTH open elements. */
+struct kui_attr {
+    const char *name;                   /* "variant"                          */
+    const char *value;                  /* "primary"                          */
+};
+#define KUI_ELEMENT_LEAF  0
+#define KUI_ELEMENT_OPEN  1
+#define KUI_ELEMENT_SHUT  2
+#define KUI_ELEMENT_ATTRS KUI_LAYOUT_ATTRIBUTES     /* at most, on one element */
+/* What kui_element gives back besides its return (out may be NULL). */
+struct kui_element_out {
+    kui_id           id;                /* the element's id (0: none added)   */
+    struct kui_range range;             /* a list's items in sight            */
+};
+int  kui_element(kui_ui *ui, const char *element, const struct kui_attr *attrs,
+                 uint32_t count, uint32_t msg, struct kui_element_out *out, char *why,
+                 size_t why_size);
+/* Close the last element kui_element opened: 0, or -EINVAL (none open; the
+ * frame fails, as an unmatched kui_close does). */
+int  kui_element_close(kui_ui *ui);
+
+/* Drop everything this frame has described so far and start it again, at
+ * the same size (for a binding whose script's view failed half way: its
+ * failure page then fills the window alone). -EBUSY outside a frame. */
+int  kui_restart(kui_ui *ui);
 
 #endif
