@@ -1,0 +1,97 @@
+/*
+ * touch - make empty files (G8d: the kernel shell's `touch`, as a
+ * program). One that exists is left as it is: the file systems keep no
+ * separate "touched" time to set, and touch never empties a file.
+ */
+#include "command.h"
+#include "lib/errno.h"
+
+static struct command c = {
+    .name = "touch",
+    .usage = "touch FILE...",
+    .about = "Makes each FILE as an empty file. One that exists is left as it is.",
+    .options = COMMAND_JSON | COMMAND_PREVIEW,
+};
+
+static void touch(const char *typed)
+{
+    char path[FILE_PATH_MAX];
+    struct file_info info;
+    if (command_path(&c, typed, path) < 0)
+        return;
+    if (file_stat(path, &info) == 0) {
+        if (c.json) {
+            json_object(&c, NULL);
+            json_string(&c, "path", path);
+            json_string(&c, "result", "exists");
+            json_end_object(&c);
+        } else {
+            command_print(&c, "%s already exists%s; it was left as it is\n", path,
+                          info.type == FILE_TYPE_DIR ? " (a folder)" : "");
+        }
+        return;
+    }
+    if (c.preview) {
+        command_print(&c, "Would create %s\n", path);
+        return;
+    }
+    int file = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    if (file < 0) {
+        command_fail(&c, "create", path, file);
+        return;
+    }
+    handle_close(file);
+    if (c.json) {
+        json_object(&c, NULL);
+        json_string(&c, "path", path);
+        json_string(&c, "result", "created");
+        json_end_object(&c);
+    } else {
+        command_print(&c, "Created %s\n", path);
+    }
+}
+
+static int selftest(void)
+{
+    int failures = 0;
+    char dir[FILE_PATH_MAX], path[FILE_PATH_MAX], out[1024];
+    struct file_info info;
+    COMMAND_CHECK(failures, command_scratch("touch", dir) == 0, "make the test folder");
+    snprintf(path, sizeof path, "%s/new.txt", dir);
+    const char *preview[] = { "touch", "--preview", path };
+    COMMAND_CHECK(failures, command_run_capture(preview, 3, out, sizeof out) == 0 &&
+                            command_contains(out, "Would create") &&
+                            file_stat(path, &info) == -ENOENT, "--preview makes nothing");
+    const char *make[] = { "touch", path };
+    COMMAND_CHECK(failures, command_run_capture(make, 2, out, sizeof out) == 0 &&
+                            command_contains(out, "Created") &&
+                            file_stat(path, &info) == 0 && info.size == 0, "made empty");
+    COMMAND_CHECK(failures, file_save_atomic(path, "keep", 4) == 0, "write it");
+    COMMAND_CHECK(failures, command_run_capture(make, 2, out, sizeof out) == 0 &&
+                            command_contains(out, "left as it is") &&
+                            file_stat(path, &info) == 0 && info.size == 4, "never emptied");
+    snprintf(path, sizeof path, "%s/no/such", dir);
+    const char *deep[] = { "touch", path };
+    COMMAND_CHECK(failures, command_run_capture(deep, 2, out, sizeof out) == 1 &&
+                            command_contains(out, "there is no "), "a missing folder named");
+    command_scratch_remove(dir);
+    printf("touch selftest: %s\n", failures == 0 ? "passed" : "FAILED");
+    return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    int r = command_begin(&c, &argc, argv);
+    if (r != COMMAND_RUN)
+        return r;
+    if (c.selftest)
+        return selftest();
+    int first = argc > 1 && strcmp(argv[1], "--") == 0 ? 2 : 1;
+    if (first == argc)
+        return command_usage(&c, "which file?");
+    if (c.json)
+        json_array(&c, "files");
+    for (int i = first; i < argc; i++)
+        touch(argv[i]);
+    return command_end(&c);
+}

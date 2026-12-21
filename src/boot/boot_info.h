@@ -48,13 +48,15 @@ struct boot_memory_region {
 /* Limine gives every file it loads (each program in /bin, each picture in
  * /res) a memory map entry of its own, so this grows with the programs:
  * 128 overflowed at about 55 files; it is twice BOOT_MAX_MODULES. */
-#define BOOT_MAX_MEMORY_REGIONS 512
+#define BOOT_MAX_MEMORY_REGIONS 1024
 #define BOOT_CMDLINE_MAX        256
 /* Files the bootloader may load (the GNUmakefile's make_conf refuses a
  * limine.conf with more). Past it a file is dropped, counted in
  * modules_dropped and reported in the boot log; the boot goes on. 128 was
- * nearly reached by the test ISO with the musl programs (docs/MUSL.md). */
-#define BOOT_MAX_MODULES        256
+ * nearly reached by the test ISO with the musl programs (docs/MUSL.md);
+ * 256 by the shell's commands, one program each in /bin (G8d stage 3,
+ * the owner's choice, 21 December 2026). */
+#define BOOT_MAX_MODULES        512
 #define BOOT_MODULE_NAME_MAX    64
 
 /*

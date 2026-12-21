@@ -1,0 +1,215 @@
+/*
+ * command.h - what every command in /bin shares (G8d stage 3).
+ *
+ * The shell's commands moved out of the kernel into small programs, one
+ * per command (ls, cat, cp, ps, ...). kosh starts them like any program.
+ * This file keeps them alike, so a person or an agent learns the rules
+ * once:
+ *
+ *   --help       what the command does and how to call it (exit 0)
+ *   --json       the result as one JSON object on standard output, for
+ *                programs and agents (docs/AI.md section 3.1: honest,
+ *                machine-readable state). Its shape is versioned:
+ *                  {"command":"ls","version":1, ...the command's keys...,
+ *                   "errors":[{"path":..,"errno":2,"error":"not found",
+ *                              "message":"there is no /x"}],
+ *                   "ok":false}
+ *                A new key may be added within a version; a key changes
+ *                meaning or goes away only with a new version.
+ *   --preview    (commands that change things) say what would be done,
+ *                and do nothing
+ *   --selftest   the command checks itself (exit 0 = passed)
+ *
+ * Exit codes: 0 done, 1 something failed (each failure says what and
+ * why), 2 the command was called wrongly (the usage is shown).
+ *
+ * FAILURES name the reason, the way the kernel shell did: not just "not
+ * found" but "there is no /home/ana/Docs"; not just "permission denied"
+ * but whose the folder is and its mode; a read-only volume says why
+ * (the boot's write gates, NTFS, ...). Permission is decided by the
+ * kernel at every system call: a command has no power of its own, and
+ * an agent's refusals come back with the rule that decided.
+ *
+ * Errors go to standard error (handle 2) as text, also with --json, so a
+ * person watching sees them; the JSON carries them too.
+ */
+#ifndef USER_COMMAND_H
+#define USER_COMMAND_H
+
+#include "kovalen.h"
+
+#define COMMAND_JSON       (1u << 0)    /* takes --json                     */
+#define COMMAND_PREVIEW    (1u << 1)    /* takes --preview                  */
+
+#define COMMAND_JSON_DEPTH  8
+#define COMMAND_ERRORS_KEPT 16          /* in the JSON; the rest counted     */
+#define COMMAND_OUT_SIZE    4096
+
+#define COMMAND_RUN        (-1)         /* command_begin: go on              */
+#define COMMAND_USAGE_EXIT 2
+
+struct command_error {
+    int  err;
+    char path[FILE_PATH_MAX];
+    char message[160];
+};
+
+struct command {
+    /* Filled by the program. */
+    const char *name;                   /* "ls"                              */
+    const char *usage;                  /* "ls [-l] [PATH...]" (may hold \n) */
+    const char *about;                  /* a few lines of help               */
+    unsigned    options;                /* COMMAND_JSON | COMMAND_PREVIEW    */
+    /* Filled by command_begin. */
+    bool json, preview, selftest;
+    int  status;                        /* 0, or 1 once something failed     */
+    char cwd[FILE_PATH_MAX];
+    /* Output, buffered (one system call per few KiB, not per line). */
+    char   out[COMMAND_OUT_SIZE];
+    size_t used;
+    bool   out_failed;                  /* standard output went away         */
+    /* The JSON writer. */
+    unsigned depth;
+    bool     comma[COMMAND_JSON_DEPTH];
+    char     closer[COMMAND_JSON_DEPTH];
+    /* Failures, kept for the JSON. */
+    struct command_error *errors;       /* malloc'd, COMMAND_ERRORS_KEPT     */
+    unsigned error_count;
+};
+
+/*
+ * Takes --help, --json, --preview and --selftest out of argv (only before
+ * a "--"; the "--" itself stays for the command). Returns COMMAND_RUN to
+ * go on, or an exit code to return at once (after --help, or an option
+ * this command doesn't take). Opens the JSON object when --json.
+ */
+int  command_begin(struct command *c, int *argc, char **argv);
+
+/* Closes the JSON (errors, "ok"), flushes, and returns the exit code. */
+int  command_end(struct command *c);
+
+/* A word that is no option of this command, or a missing argument:
+ * "ls: no option -q" and the usage. Returns COMMAND_USAGE_EXIT. */
+int  command_usage(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
+
+/* The command's options: true when `arg` is one of the single letters in
+ * `letters` ("-l", "-rf"), each found letter set in `set` (a bit per
+ * letter, by its place in `letters`). False for anything else, "-" and
+ * "--" included. */
+bool command_flags(const char *arg, const char *letters, unsigned *set);
+
+/* ---------------------------------------------------------- failures -- */
+
+/* "cp: can't copy /a to /b: there is no /a" - the shell's wording.
+ * `action` is a verb phrase ("open", "copy /a to"); `path` the thing the
+ * error is about. Sets status 1, writes to standard error, and keeps it
+ * for the JSON. */
+void command_fail(struct command *c, const char *action, const char *path, int err);
+
+/* Any other failure: "NAME: text". Sets status 1; kept for the JSON with
+ * `err` (0 when there is no error number). */
+void command_error(struct command *c, int err, const char *format, ...) PRINTF_FORMAT(3, 4);
+
+/* Just the reason, for a line of the command's own: "there is no /a",
+ * "/disk is read-only: ...". */
+void command_explain(const char *path, int err, char *out, size_t size);
+
+/* ------------------------------------------------------------- paths -- */
+
+/* A typed path, made absolute from the working directory and normal
+ * ("." and ".." resolved). 0, or the error said with the typed word. */
+int  command_path(struct command *c, const char *typed, char *out);
+
+/* Copy the file `from` to `to` safely (file_save: a new file next to
+ * `to`, synced, then put in its place in one step): a failure or a power
+ * cut leaves `to` as it was, and `from` can't be emptied even when the
+ * two names are one file. `copied` gets the bytes; `reading` is set when
+ * the error came from reading `from`. 0 or the error. */
+int  command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading);
+
+/* Where `from` goes when the person typed `typed_to`: that path, or,
+ * when it is a folder, the same name inside it ("cp a.txt docs" means
+ * docs/a.txt). 0, or the error said. */
+int  command_destination(struct command *c, const char *from, const char *typed_to,
+                         char *out);
+
+/* ------------------------------------------------------------ output -- */
+
+void command_write(struct command *c, const void *data, size_t size);
+void command_print(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
+void command_flush(struct command *c);
+
+/* Is handle 0 (1) a pipe or a file rather than the keyboard (screen)? */
+bool command_input_redirected(void);
+bool command_output_redirected(void);
+
+/* ------------------------------------------------------------- words -- */
+
+/* "12 KiB", "3.4 MiB" (1024-based, as everywhere in Kovalen). */
+void command_size_text(uint64_t bytes, char *out, size_t size);
+/* "drwxr-xr-x" (11 bytes). */
+void command_mode_text(uint32_t type, uint32_t mode, char out[11]);
+/* "2026-12-21 14:03" in local time; blanks for an unknown time. */
+void command_date_text(int64_t seconds, char out[20]);
+/* An account's name by id ("uid 1005" when there is none). */
+const char *command_user_name(uint32_t uid, char *out, size_t size);
+const char *command_group_name(uint32_t gid, char *out, size_t size);
+/* An account by name, or a number: 0 or -ENOENT. */
+int  command_user_id(const char *name, uint32_t *uid, uint32_t *gid);
+int  command_group_id(const char *name, uint32_t *gid);
+
+/* A mode as chmod takes it: octal ("644", "1777") or symbolic ("u+x",
+ * "go-w", "a=r", "+t", clauses joined by ','), applied to `current`.
+ * 0, or -EINVAL for anything else (setuid/setgid: Kovalen has neither). */
+int  command_mode_parse(const char *spec, uint32_t current, uint32_t *out);
+
+/* A running program by pid ("12") or by name ("notepad": the first one
+ * running with that name). 0 with `out` filled, or the failure said
+ * ("no running program called notepad") and an error. */
+int  command_find_process(struct command *c, const char *word, struct process_entry *out);
+
+/* Why the kernel refused to act on program `p` (-EPERM from SYS_SCHED,
+ * SYS_SIGNAL, SYS_PROCESS_END), said with the rule that decided:
+ * another account's, process 1, a service, or not in the foreground. */
+void command_process_refused(struct command *c, const struct process_entry *p, int err);
+
+/* -------------------------------------------------------------- JSON -- */
+
+/* Within the object or array open now. `key` is NULL inside an array. */
+void json_string(struct command *c, const char *key, const char *value);
+void json_int(struct command *c, const char *key, int64_t value);
+void json_uint(struct command *c, const char *key, uint64_t value);
+void json_bool(struct command *c, const char *key, bool value);
+void json_null(struct command *c, const char *key);
+void json_object(struct command *c, const char *key);   /* opens {        */
+void json_array(struct command *c, const char *key);    /* opens [        */
+void json_end_object(struct command *c);
+void json_end_array(struct command *c);
+
+/* ---------------------------------------------------------- selftest -- */
+
+/* For --selftest: one check; prints "FAIL: what" and counts it. */
+#define COMMAND_CHECK(failures, condition, what)                          \
+    do {                                                                  \
+        if (!(condition)) {                                               \
+            printf("FAIL: %s (%s:%d)\n", what, __FILE__, __LINE__);       \
+            (failures)++;                                                 \
+        }                                                                 \
+    } while (0)
+
+/* Runs this very program with `argv` (argv[0] is its name, looked up in
+ * /bin) and its standard output and error going to `output` (at most
+ * `size` - 1 bytes kept, ended with 0). Returns its exit code, or a
+ * negative error when it could not be started. For self-tests: the
+ * command checks what a person would see. */
+int  command_run_capture(const char *const *argv, size_t argc, char *output, size_t size);
+
+/* A fresh folder for a self-test, /tmp/NAME-test-PID (made empty), and
+ * its removal with everything in it. 0 or an error. */
+int  command_scratch(const char *name, char *out);
+void command_scratch_remove(const char *path);
+
+/* Is `needle` in `haystack`? (For self-tests reading output.) */
+bool command_contains(const char *haystack, const char *needle);
+
+#endif

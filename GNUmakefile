@@ -156,6 +156,10 @@ USER_LIB         := build/user/libkovalen.a
 # a folder of files (user/programs/desktop/*.c) linked together.
 SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
+# The shell's commands (G8d stage 3): one small program each, from
+# user/commands/NAME.c, sharing user/lib/command.c (--help, --json,
+# --preview, --selftest and failures said with their reason).
+COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
@@ -176,7 +180,8 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
 ABI_V1_PROGRAMS := abiv1basic abiv1threads
-PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
+                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -424,6 +429,17 @@ build/user/programs/%.o: user/programs/%.c GNUmakefile
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
 build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@"
+	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
+
+build/user/commands/%.o: user/commands/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $<"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+$(addprefix build/user/bin/,$(COMMAND_PROGRAMS)): build/user/bin/%: build/user/commands/%.o \
+                                                 $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
@@ -1371,4 +1387,5 @@ distclean: clean
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
          $(patsubst %,build/user/programs/%.d,$(SINGLE_PROGRAMS)) \
-         $(FOLDER_PROGRAM_OBJECTS:.o=.d)
+         $(FOLDER_PROGRAM_OBJECTS:.o=.d) \
+         $(patsubst %,build/user/commands/%.d,$(COMMAND_PROGRAMS))

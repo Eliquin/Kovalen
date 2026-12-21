@@ -1,0 +1,991 @@
+/*
+ * command.c - what every command in /bin shares (command.h): options,
+ * buffered output, the JSON writer, and failures said with their reason.
+ *
+ * The reasons are the kernel shell's (src/shell/common.c, explain()),
+ * found here from user space with the calls any program may make: stat
+ * along the path for "there is no /a/b" and "/a is a file, not a
+ * folder"; the owner and mode of the folder in the way for "permission
+ * denied"; the disk list (DISK_LIST: anyone) for why a disk is
+ * read-only. The kernel shell also read an ext4 volume's own reason from
+ * the driver; that is in the log, and the message says so.
+ */
+#include "command.h"
+#include "fileops/fileops.h"
+#include "lib/errno.h"
+#include "lib/time.h"
+#include "abi/disk.h"
+
+/* ------------------------------------------------------------ output -- */
+
+void command_flush(struct command *c)
+{
+    size_t done = 0;
+    while (done < c->used && !c->out_failed) {
+        long n = console_write(c->out + done, c->used - done);
+        if (n <= 0)
+            c->out_failed = true;       /* the reader went away: stop */
+        else
+            done += (size_t)n;
+    }
+    c->used = 0;
+}
+
+void command_write(struct command *c, const void *data, size_t size)
+{
+    const char *p = data;
+    while (size > 0) {
+        if (c->used == sizeof c->out)
+            command_flush(c);
+        size_t n = sizeof c->out - c->used;
+        if (n > size)
+            n = size;
+        memcpy(c->out + c->used, p, n);
+        c->used += n;
+        p += n;
+        size -= n;
+    }
+}
+
+void command_print(struct command *c, const char *format, ...)
+{
+    char text[1024];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n >= sizeof text)
+        n = sizeof text - 1;            /* a line this long is cut */
+    command_write(c, text, n);
+}
+
+/* Text for standard error: handle 2 when kosh gave one, else the
+ * console. Standard output is flushed first, so the lines keep their
+ * order on a screen that shows both. */
+static void write_error_text(struct command *c, const char *text, size_t n)
+{
+    command_flush(c);
+    if (file_write(2, text, n) < 0)
+        console_write(text, n);
+}
+
+static uint32_t console_flags(void)
+{
+    struct console_info info;
+    return syscall1(SYS_CONSOLE_INFO, &info) == 0 ? info.flags : 0;
+}
+
+bool command_input_redirected(void)
+{
+    return console_flags() & CONSOLE_INFO_INPUT_REDIRECTED;
+}
+
+bool command_output_redirected(void)
+{
+    return console_flags() & CONSOLE_INFO_OUTPUT_REDIRECTED;
+}
+
+/* -------------------------------------------------------------- JSON -- */
+
+static void json_raw(struct command *c, const char *text)
+{
+    command_write(c, text, strlen(text));
+}
+
+static void json_quoted(struct command *c, const char *text)
+{
+    command_write(c, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        char esc[8];
+        switch (*p) {
+        case '"':  json_raw(c, "\\\""); break;
+        case '\\': json_raw(c, "\\\\"); break;
+        case '\n': json_raw(c, "\\n"); break;
+        case '\r': json_raw(c, "\\r"); break;
+        case '\t': json_raw(c, "\\t"); break;
+        default:
+            if (*p < 0x20 || *p == 0x7f) {
+                snprintf(esc, sizeof esc, "\\u%04x", *p);
+                json_raw(c, esc);
+            } else {
+                /* UTF-8 passes as it is: JSON text is UTF-8. */
+                command_write(c, p, 1);
+            }
+        }
+    }
+    command_write(c, "\"", 1);
+}
+
+/* A comma when needed, then "key": inside an object. */
+static void json_key(struct command *c, const char *key)
+{
+    assert(c->depth > 0 && c->depth <= COMMAND_JSON_DEPTH);
+    if (c->comma[c->depth - 1])
+        command_write(c, ",", 1);
+    c->comma[c->depth - 1] = true;
+    if (key != NULL) {
+        json_quoted(c, key);
+        command_write(c, ":", 1);
+    }
+}
+
+void json_string(struct command *c, const char *key, const char *value)
+{
+    json_key(c, key);
+    json_quoted(c, value);
+}
+
+void json_int(struct command *c, const char *key, int64_t value)
+{
+    char text[24];
+    json_key(c, key);
+    snprintf(text, sizeof text, "%ld", (long)value);
+    json_raw(c, text);
+}
+
+void json_uint(struct command *c, const char *key, uint64_t value)
+{
+    char text[24];
+    json_key(c, key);
+    snprintf(text, sizeof text, "%lu", (unsigned long)value);
+    json_raw(c, text);
+}
+
+void json_bool(struct command *c, const char *key, bool value)
+{
+    json_key(c, key);
+    json_raw(c, value ? "true" : "false");
+}
+
+void json_null(struct command *c, const char *key)
+{
+    json_key(c, key);
+    json_raw(c, "null");
+}
+
+static void json_open(struct command *c, const char *key, const char *bracket)
+{
+    if (c->depth > 0)
+        json_key(c, key);
+    /* Deeper than the commands need is a bug in a command, not input. */
+    assert(c->depth < COMMAND_JSON_DEPTH);
+    json_raw(c, bracket);
+    c->closer[c->depth] = bracket[0] == '[' ? ']' : '}';
+    c->comma[c->depth++] = false;
+}
+
+void json_object(struct command *c, const char *key)  { json_open(c, key, "{"); }
+void json_array(struct command *c, const char *key)   { json_open(c, key, "["); }
+
+void json_end_object(struct command *c)
+{
+    assert(c->depth > 0);
+    c->depth--;
+    json_raw(c, "}");
+}
+
+void json_end_array(struct command *c)
+{
+    assert(c->depth > 0);
+    c->depth--;
+    json_raw(c, "]");
+}
+
+/* ----------------------------------------------------------- options -- */
+
+static void show_help(struct command *c)
+{
+    command_print(c, "Usage: %s\n", c->usage);
+    if (c->about != NULL)
+        command_print(c, "\n%s\n", c->about);
+    command_print(c, "\n  --help       this text\n");
+    if (c->options & COMMAND_JSON)
+        command_print(c, "  --json       the result as JSON (version 1), for programs\n");
+    if (c->options & COMMAND_PREVIEW)
+        command_print(c, "  --preview    say what would be done, and do nothing\n");
+    command_print(c, "  --selftest   check this command\n");
+}
+
+int command_begin(struct command *c, int *argc, char **argv)
+{
+    c->json = c->preview = c->selftest = false;
+    c->status = 0;
+    c->used = 0;
+    c->out_failed = false;
+    c->depth = 0;
+    c->error_count = 0;
+    c->errors = NULL;
+    if (getcwd(c->cwd, sizeof c->cwd) < 0)
+        strlcpy(c->cwd, "/", sizeof c->cwd);
+
+    int kept = 1;
+    bool options_over = false;
+    for (int i = 1; i < *argc; i++) {
+        const char *a = argv[i];
+        if (!options_over && strcmp(a, "--") == 0)
+            options_over = true;        /* kept: the command sees it too */
+        else if (!options_over && strcmp(a, "--help") == 0) {
+            show_help(c);
+            command_flush(c);
+            return 0;
+        } else if (!options_over && strcmp(a, "--json") == 0) {
+            if (!(c->options & COMMAND_JSON))
+                return command_usage(c, "%s doesn't give JSON", c->name);
+            c->json = true;
+            continue;
+        } else if (!options_over && strcmp(a, "--preview") == 0) {
+            if (!(c->options & COMMAND_PREVIEW))
+                return command_usage(c, "%s changes nothing, so it has no --preview", c->name);
+            c->preview = true;
+            continue;
+        } else if (!options_over && strcmp(a, "--selftest") == 0) {
+            c->selftest = true;
+            continue;
+        }
+        argv[kept++] = argv[i];
+    }
+    *argc = kept;
+    argv[kept] = NULL;
+    if (c->json) {
+        c->errors = calloc(COMMAND_ERRORS_KEPT, sizeof *c->errors);
+        if (c->errors == NULL) {
+            write_error_text(c, "out of memory\n", 14);
+            return 1;
+        }
+        json_object(c, NULL);
+        json_string(c, "command", c->name);
+        json_int(c, "version", 1);
+    }
+    return COMMAND_RUN;
+}
+
+int command_end(struct command *c)
+{
+    if (c->json) {
+        /* A command that stops inside an array or object (after a
+         * failure) still gives whole JSON. */
+        while (c->depth > 1) {
+            c->depth--;
+            json_raw(c, c->closer[c->depth] == ']' ? "]" : "}");
+        }
+        json_array(c, "errors");
+        unsigned kept = c->error_count < COMMAND_ERRORS_KEPT ? c->error_count
+                                                             : COMMAND_ERRORS_KEPT;
+        for (unsigned i = 0; i < kept; i++) {
+            const struct command_error *e = &c->errors[i];
+            json_object(c, NULL);
+            if (e->path[0] != '\0')
+                json_string(c, "path", e->path);
+            if (e->err != 0) {
+                json_int(c, "errno", e->err < 0 ? -e->err : e->err);
+                json_string(c, "error", error_name(e->err));
+            }
+            json_string(c, "message", e->message);
+            json_end_object(c);
+        }
+        json_end_array(c);
+        if (c->error_count > kept)
+            json_uint(c, "errors_not_shown", c->error_count - kept);
+        json_bool(c, "ok", c->status == 0);
+        json_end_object(c);
+        json_raw(c, "\n");
+        free(c->errors);
+        c->errors = NULL;
+    }
+    command_flush(c);
+    return c->status;
+}
+
+int command_usage(struct command *c, const char *format, ...)
+{
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n >= sizeof text)
+        n = sizeof text - 1;
+    char line[1024];
+    size_t m = snprintf(line, sizeof line, "%s: %.*s\nUsage: %s\n", c->name, (int)n, text,
+                        c->usage);
+    if (m >= sizeof line)
+        m = sizeof line - 1;
+    write_error_text(c, line, m);
+    return COMMAND_USAGE_EXIT;
+}
+
+bool command_flags(const char *arg, const char *letters, unsigned *set)
+{
+    if (arg[0] != '-' || arg[1] == '\0' || arg[1] == '-')
+        return false;
+    unsigned found = 0;
+    for (const char *p = arg + 1; *p; p++) {
+        const char *at = strchr(letters, *p);
+        if (at == NULL)
+            return false;
+        found |= 1u << (at - letters);
+    }
+    *set |= found;
+    return true;
+}
+
+/* ------------------------------------------------------------- words -- */
+
+void command_size_text(uint64_t bytes, char *out, size_t size)
+{
+    static const char *const units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    int unit = 0;
+    uint64_t whole = bytes, tenths = 0;
+    while (whole >= 1024 && unit < 4) {
+        tenths = (whole % 1024) * 10 / 1024;
+        whole /= 1024;
+        unit++;
+    }
+    if (unit == 0 || whole >= 100)
+        snprintf(out, size, "%lu %s", (unsigned long)whole, units[unit]);
+    else
+        snprintf(out, size, "%lu.%lu %s", (unsigned long)whole, (unsigned long)tenths,
+                 units[unit]);
+}
+
+void command_mode_text(uint32_t type, uint32_t mode, char out[11])
+{
+    static const char letters[] = "rwxrwxrwx";
+    out[0] = type == FILE_TYPE_DIR ? 'd' : type == FILE_TYPE_LINK ? 'l' :
+             type == FILE_TYPE_DEVICE ? 'c' : '-';
+    for (int i = 0; i < 9; i++)
+        out[1 + i] = (mode & (0400u >> i)) ? letters[i] : '-';
+    if (mode & FILE_MODE_STICKY)
+        out[9] = (mode & FILE_MODE_OTHER_X) ? 't' : 'T';
+    out[10] = '\0';
+}
+
+void command_date_text(int64_t seconds, char out[20])
+{
+    if (seconds == 0) {
+        strlcpy(out, "                ", 20);
+        return;
+    }
+    struct date_time dt;
+    time_from_unix(seconds, &dt);           /* the clock keeps local time */
+    snprintf(out, 20, "%04d-%02u-%02u %02u:%02u", (int)dt.year, dt.month, dt.day, dt.hour,
+             dt.minute);
+}
+
+/* The accounts, read once per program (ACCOUNT_LIST: anyone may). */
+static struct account_entry accounts[ACCOUNT_LIST_MAX];
+static long account_count = -1;
+
+static void load_accounts(void)
+{
+    if (account_count < 0) {
+        account_count = account_list(accounts, ACCOUNT_LIST_MAX);
+        if (account_count < 0)
+            account_count = 0;          /* names then show as numbers */
+    }
+}
+
+const char *command_user_name(uint32_t uid, char *out, size_t size)
+{
+    load_accounts();
+    for (long i = 0; i < account_count; i++)
+        if (accounts[i].uid == uid) {
+            strlcpy(out, accounts[i].name, size);
+            return out;
+        }
+    snprintf(out, size, "uid %u", uid);
+    return out;
+}
+
+const char *command_group_name(uint32_t gid, char *out, size_t size)
+{
+    load_accounts();
+    for (long i = 0; i < account_count; i++)
+        if (accounts[i].gid == gid) {
+            strlcpy(out, accounts[i].group, size);
+            return out;
+        }
+    snprintf(out, size, "gid %u", gid);
+    return out;
+}
+
+int command_user_id(const char *name, uint32_t *uid, uint32_t *gid)
+{
+    int64_t number;
+    load_accounts();
+    for (long i = 0; i < account_count; i++)
+        if (strcmp(accounts[i].name, name) == 0) {
+            *uid = accounts[i].uid;
+            if (gid != NULL)
+                *gid = accounts[i].gid;
+            return 0;
+        }
+    if (parse_int(name, &number) && number >= 0 && number <= UINT32_MAX) {
+        *uid = (uint32_t)number;
+        if (gid != NULL)
+            *gid = (uint32_t)number;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+int command_group_id(const char *name, uint32_t *gid)
+{
+    int64_t number;
+    load_accounts();
+    for (long i = 0; i < account_count; i++)
+        if (strcmp(accounts[i].group, name) == 0) {
+            *gid = accounts[i].gid;
+            return 0;
+        }
+    if (parse_int(name, &number) && number >= 0 && number <= UINT32_MAX) {
+        *gid = (uint32_t)number;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+int command_mode_parse(const char *spec, uint32_t current, uint32_t *out)
+{
+    if (spec == NULL || *spec == '\0')
+        return -EINVAL;
+    /* Octal: 1 to 4 digits 0-7. */
+    if (*spec >= '0' && *spec <= '7') {
+        uint32_t mode = 0;
+        size_t digits = 0;
+        for (const char *p = spec; *p; p++, digits++) {
+            if (*p < '0' || *p > '7' || digits == 4)
+                return -EINVAL;
+            mode = mode * 8 + (uint32_t)(*p - '0');
+        }
+        if (mode & ~(uint32_t)FILE_MODE_BITS)
+            return -EINVAL;
+        *out = mode;
+        return 0;
+    }
+    /* Symbolic: clauses separated by ','. */
+    uint32_t mode = current & FILE_MODE_BITS;
+    const char *p = spec;
+    for (;;) {
+        uint32_t who = 0;                       /* bits of the classes named */
+        for (; *p == 'u' || *p == 'g' || *p == 'o' || *p == 'a'; p++)
+            who |= *p == 'u' ? 0700u : *p == 'g' ? 0070u : *p == 'o' ? 0007u : 0777u;
+        if (who == 0)
+            who = 0777u;                        /* "+x" means "a+x" */
+        bool any_op = false;
+        while (*p == '+' || *p == '-' || *p == '=') {
+            any_op = true;
+            char op = *p++;
+            uint32_t bits = 0;
+            for (; *p == 'r' || *p == 'w' || *p == 'x' || *p == 't'; p++) {
+                if (*p == 't')
+                    bits |= FILE_MODE_STICKY;
+                else
+                    bits |= who & (*p == 'r' ? 0444u : *p == 'w' ? 0222u : 0111u);
+            }
+            if (op == '+')
+                mode |= bits;
+            else if (op == '-')
+                mode &= ~bits;
+            else    /* '=': exactly these rwx for the classes named; the
+                     * sticky bit stays unless 't' sets it (as on Linux) */
+                mode = (mode & ~who) | bits;
+        }
+        if (!any_op)
+            return -EINVAL;                     /* "u", "ug" or garbage */
+        if (*p == '\0')
+            break;
+        if (*p++ != ',' || *p == '\0')
+            return -EINVAL;
+    }
+    *out = mode;
+    return 0;
+}
+
+int command_find_process(struct command *c, const char *word, struct process_entry *out)
+{
+    int64_t pid = 0;
+    bool by_pid = parse_int(word, &pid);
+    if (by_pid && pid <= 0) {
+        command_error(c, -EINVAL, "%s is not a process id", word);
+        return -EINVAL;
+    }
+    struct process_entry *list = malloc(PROCESS_LIST_MAX * sizeof *list);
+    if (list == NULL) {
+        command_error(c, -ENOMEM, "out of memory");
+        return -ENOMEM;
+    }
+    long n = process_list(list, PROCESS_LIST_MAX);
+    int err = -ESRCH;
+    for (long i = 0; i < n && err < 0; i++) {
+        bool match = by_pid ? list[i].pid == pid
+                            : strcmp(list[i].name, word) == 0 &&
+                              list[i].state == PROCESS_ENTRY_RUNNING;
+        if (match) {
+            *out = list[i];
+            err = 0;
+        }
+    }
+    free(list);
+    if (err == 0 && out->state != PROCESS_ENTRY_RUNNING) {
+        command_error(c, -ESRCH, "process %ld (%s) has already finished", (long)out->pid,
+                      out->name);
+        return -ESRCH;
+    }
+    if (err < 0 && by_pid)
+        command_error(c, err, "there is no process %ld ('ps' lists them)", (long)pid);
+    else if (err < 0)
+        command_error(c, err, "no running program called %s ('ps' lists them)", word);
+    return err;
+}
+
+void command_process_refused(struct command *c, const struct process_entry *p, int err)
+{
+    struct account_entry me;
+    char owner[ACCOUNT_NAME_MAX + 8];
+    bool known = identity(&me) == 0;
+    if (err == -ESRCH)
+        command_error(c, err, "process %ld (%s) has already finished", (long)p->pid, p->name);
+    else if (err != -EPERM)
+        command_error(c, err, "process %ld (%s): %s", (long)p->pid, p->name, error_name(err));
+    else if (p->flags & PROCESS_ENTRY_INIT)
+        command_error(c, err, "process %ld is process 1, the service manager; it can't be "
+                      "touched", (long)p->pid);
+    else if (known && me.uid != 0 && me.uid != p->uid)
+        command_error(c, err, "process %ld (%s) belongs to %s; only they or root may "
+                      "(try 'sudo %s ...')", (long)p->pid, p->name,
+                      command_user_name(p->uid, owner, sizeof owner), c->name);
+    else if (p->flags & PROCESS_ENTRY_SERVICE)
+        command_error(c, err, "process %ld (%s) is a system service: 'service stop %s' "
+                      "stops it (the security service: nobody may)", (long)p->pid, p->name,
+                      p->name);
+    else
+        command_error(c, err, "process %ld (%s): not allowed - a program that isn't yours "
+                      "is acted on only from the foreground (the console, or the window "
+                      "the person is using), or the system refused it ('log' says which "
+                      "rule)", (long)p->pid, p->name);
+}
+
+/* ------------------------------------------------------------- paths -- */
+
+int command_path(struct command *c, const char *typed, char *out)
+{
+    int err = path_resolve(c->cwd, typed, out);
+    if (err < 0)
+        command_error(c, err, "%s: %s", typed,
+                      err == -ENAMETOOLONG ? "the path is too long" : error_name(err));
+    return err;
+}
+
+int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+{
+    enum { CHUNK = 64 * 1024 };
+    *copied = 0;
+    *reading = true;
+    int in = file_open(from, FILE_READ);
+    if (in < 0)
+        return in;
+    *reading = false;
+    struct file_save save;
+    int err = file_save_begin(&save, to);
+    if (err < 0) {
+        handle_close(in);
+        return err;
+    }
+    char *buffer = malloc(CHUNK);
+    if (buffer == NULL)
+        err = -ENOMEM;
+    while (err == 0) {
+        long n = file_read(in, buffer, CHUNK);
+        if (n <= 0) {
+            err = (int)n;
+            *reading = n < 0;
+            break;
+        }
+        err = file_save_write(&save, buffer, (size_t)n);
+        if (err == 0)
+            *copied += (uint64_t)n;
+    }
+    free(buffer);
+    handle_close(in);
+    if (err < 0) {
+        file_save_abort(&save);
+        return err;
+    }
+    return file_save_commit(&save);
+}
+
+int command_destination(struct command *c, const char *from, const char *typed_to,
+                        char *out)
+{
+    if (command_path(c, typed_to, out) < 0)
+        return -EINVAL;
+    struct file_info info;
+    if (file_stat(out, &info) == 0 && info.type == FILE_TYPE_DIR) {
+        char folder[FILE_PATH_MAX];
+        strlcpy(folder, out, sizeof folder);
+        int err = path_join(folder, path_name(from), out);
+        if (err < 0) {
+            command_error(c, err, "%s/%s: the path is too long", folder, path_name(from));
+            return err;
+        }
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------- the reason -- */
+
+/* The volume `path` is on: the longest mount point containing it, from
+ * the volume list (anyone may read it). False if none is known. */
+static bool volume_of(const char *path, char *out)
+{
+    static struct volume_device list[32];
+    long n = volume_list(list, 32);
+    size_t best = 0;
+    bool found = false;
+    for (long i = 0; i < n; i++) {
+        size_t length = strlen(list[i].path);
+        if (length > best && path_is_within(path, list[i].path)) {
+            best = length;
+            strlcpy(out, list[i].path, FILE_PATH_MAX);
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* Why the volume `path` is on can't be written. */
+static void read_only_why(const char *path, char *out, size_t size)
+{
+    struct fs_info info;
+    if (fs_info(path, &info) < 0) {
+        strlcpy(out, "it is mounted read-only", size);
+        return;
+    }
+    if (info.device[0] != '\0') {
+        /* The disk's own reason (the boot's write gates: drivers/usb/
+         * msc.c, drivers/nvme.c, drivers/ahci.c) - only boot options
+         * chosen at the keyboard open them. "usb0p1" is on "usb0". */
+        static struct disk_info disks[16];
+        long n = disk_list(disks, 16);
+        for (long i = 0; i < n; i++) {
+            size_t length = strlen(disks[i].name);
+            if (strncmp(info.device, disks[i].name, length) != 0 ||
+                !(disks[i].flags & DISK_READ_ONLY))
+                continue;
+            const char *reason = disks[i].read_only_reason;
+            if (strstr(reason, "usbdisk=rw") != NULL)
+                strlcpy(out, "USB disks are read-only in this boot; to write to them, start "
+                             "Kovalen with a boot menu entry that writes to USB disks", size);
+            else if (strstr(reason, "nvme=rw") != NULL)
+                strlcpy(out, "the NVMe SSD is read-only: Kovalen leaves the computer's own "
+                             "disk (Windows') as it is", size);
+            else if (strstr(reason, "sata=rw") != NULL)
+                strlcpy(out, "SATA disks are read-only in this boot (they may hold another "
+                             "system); the boot option sata=rw writes to them", size);
+            else if (reason[0] != '\0')
+                snprintf(out, size, "the disk is read-only (%s)", reason);
+            else
+                strlcpy(out, "the disk is read-only (write-protected?)", size);
+            return;
+        }
+    }
+    if (strcmp(info.type, "ntfs") == 0)
+        strlcpy(out, "Kovalen reads NTFS volumes but doesn't write them", size);
+    else if (strcmp(info.type, "ext4") == 0)
+        strlcpy(out, "this ext4 volume was mounted read-only ('log problems' says why)", size);
+    else if (strcmp(info.type, "bootfs") == 0)
+        strlcpy(out, "it holds the files Kovalen started with, which never change", size);
+    else if (strcmp(info.type, "exfat") == 0)
+        strlcpy(out, "this exFAT volume uses something Kovalen doesn't write, or wasn't "
+                     "unmounted cleanly ('log problems' says which)", size);
+    else if (strncmp(info.type, "fat", 3) == 0)
+        strlcpy(out, "the disk refused writes when it was mounted ('log problems' says more)",
+                size);
+    else
+        strlcpy(out, "it is mounted read-only", size);
+}
+
+/* The missing (or wrong) part of `path`, walking down from /. */
+static bool missing_part(const char *path, char *out, size_t size, bool *whole)
+{
+    char part[FILE_PATH_MAX];
+    size_t length = strlen(path);
+    for (size_t i = 1; i <= length; i++) {
+        if (path[i] != '/' && path[i] != '\0')
+            continue;
+        memcpy(part, path, i);
+        part[i] = '\0';
+        bool last = path[i] == '\0';
+        struct file_info info;
+        int err = file_stat(part, &info);
+        if (err == -ENOENT) {
+            *whole = last;
+            if (file_lstat(part, &info) == 0 && info.type == FILE_TYPE_LINK)
+                snprintf(out, size, "%s is a link to nothing", part);
+            else
+                snprintf(out, size, "there is no %s", part);
+            return true;
+        }
+        if (err == 0 && !last && info.type != FILE_TYPE_DIR) {
+            *whole = false;
+            snprintf(out, size, "%s is a file, not a folder", part);
+            return true;
+        }
+        if (err < 0)
+            return false;               /* can't look further: say no more */
+    }
+    return false;
+}
+
+/* May the caller enter folder `info` (the x bit that applies to it)? */
+static bool may_enter(const struct account_entry *me, const struct file_info *info)
+{
+    if (me->uid == 0)
+        return true;
+    if (info->uid == me->uid)
+        return info->mode & FILE_MODE_OWNER_X;
+    if (info->gid == me->gid)
+        return info->mode & FILE_MODE_GROUP_X;
+    return info->mode & FILE_MODE_OTHER_X;
+}
+
+/* Permission denied: whose the place in the way is. */
+static void denied_why(const char *path, char *out, size_t size)
+{
+    struct account_entry me;
+    char part[FILE_PATH_MAX], user[ACCOUNT_NAME_MAX + 8], mode[11];
+    struct file_info info;
+    bool known = identity(&me) == 0;
+    size_t length = strlen(path);
+    for (size_t i = 1; known && i < length; i++) {
+        if (path[i] != '/')
+            continue;
+        memcpy(part, path, i);
+        part[i] = '\0';
+        if (file_stat(part, &info) == 0 && info.type == FILE_TYPE_DIR &&
+            !may_enter(&me, &info)) {
+            command_mode_text(info.type, info.mode, mode);
+            snprintf(out, size, "permission denied: the folder %s is %s's (%s)", part,
+                     command_user_name(info.uid, user, sizeof user), mode);
+            return;
+        }
+    }
+    const char *what = path;
+    if (file_stat(path, &info) < 0) {
+        path_parent(path, part);
+        what = part;
+        if (file_stat(part, &info) < 0) {
+            strlcpy(out, "permission denied", size);
+            return;
+        }
+    }
+    command_mode_text(info.type, info.mode, mode);
+    snprintf(out, size, "permission denied: %s%s is %s's (%s)",
+             info.type == FILE_TYPE_DIR ? "the folder " : "", what,
+             command_user_name(info.uid, user, sizeof user), mode);
+}
+
+static void explain(const char *path, int err, char *out, size_t size, bool it, bool *whole)
+{
+    const char *name = it ? "it" : path;
+    char volume[FILE_PATH_MAX];
+    *whole = false;
+    switch (err) {
+    case -ENOENT:
+    case -ENOTDIR:
+        if (missing_part(path, out, size, whole))
+            return;
+        if (err == -ENOTDIR)
+            snprintf(out, size, "%s is not a folder", name);
+        else
+            strlcpy(out, "not found", size);
+        return;
+    case -EROFS: {
+        char why[200];
+        read_only_why(path, why, sizeof why);
+        if (volume_of(path, volume))
+            snprintf(out, size, "%s is read-only: %s", volume, why);
+        else
+            snprintf(out, size, "read-only: %s", why);
+        return;
+    }
+    case -EACCES:
+        denied_why(path, out, size);
+        return;
+    case -ENOSPC: {
+        struct fs_info info;
+        char free_text[24];
+        if (volume_of(path, volume) && fs_info(volume, &info) == 0) {
+            command_size_text(info.free_bytes, free_text, sizeof free_text);
+            snprintf(out, size, "no room left on %s (%s free)", volume, free_text);
+        } else {
+            strlcpy(out, "no room left on the disk", size);
+        }
+        return;
+    }
+    case -EEXIST:
+        *whole = true;
+        snprintf(out, size, "%s already exists", path);
+        return;
+    case -EISDIR:
+        snprintf(out, size, "%s is a folder", name);
+        return;
+    case -ENOTEMPTY:
+        snprintf(out, size, "%s is not empty", name);
+        return;
+    case -EBUSY:
+        snprintf(out, size, "%s is in use (a program has it open, or a volume is mounted "
+                 "there)", name);
+        return;
+    case -ETXTBSY:
+        snprintf(out, size, "%s is a program that is running", name);
+        return;
+    case -ENAMETOOLONG:
+        strlcpy(out, "the name or the path is too long", size);
+        return;
+    case -EIO:
+        strlcpy(out, "the disk could not read or write it (an I/O error)", size);
+        return;
+    case -EXDEV:
+        strlcpy(out, "that is on another volume", size);
+        return;
+    case -EPERM:
+        /* An agent's refusal, or a rule of the system: the kernel names
+         * it in the log (docs/AGENTS.md); say it plainly here. */
+        strlcpy(out, "not allowed (a rule of the system refused it; 'log' says which)", size);
+        return;
+    default:
+        strlcpy(out, error_name(err), size);
+        return;
+    }
+}
+
+void command_explain(const char *path, int err, char *out, size_t size)
+{
+    bool whole;
+    explain(path, err, out, size, false, &whole);
+}
+
+static void keep_error(struct command *c, int err, const char *path, const char *message)
+{
+    c->status = 1;
+    if (c->errors != NULL && c->error_count < COMMAND_ERRORS_KEPT) {
+        struct command_error *e = &c->errors[c->error_count];
+        e->err = err;
+        strlcpy(e->path, path != NULL ? path : "", sizeof e->path);
+        strlcpy(e->message, message, sizeof e->message);
+    }
+    c->error_count++;
+}
+
+void command_fail(struct command *c, const char *action, const char *path, int err)
+{
+    char why[FILE_PATH_MAX + 200];
+    char line[2 * FILE_PATH_MAX + 300];
+    bool whole;
+    explain(path, err, why, sizeof why, true, &whole);
+    size_t n;
+    if (whole)
+        n = snprintf(line, sizeof line, "%s: %s", c->name, why);
+    else
+        n = snprintf(line, sizeof line, "%s: can't %s %s: %s", c->name, action, path, why);
+    if (n > sizeof line - 40)
+        n = sizeof line - 40;
+    struct account_entry me;
+    if (err == -EACCES && identity(&me) == 0 && me.uid != 0)
+        n += snprintf(line + n, sizeof line - n, " (try 'sudo %s ...')", c->name);
+    line[n++] = '\n';
+    write_error_text(c, line, n);
+    /* The JSON's message is the reason alone; the path is its own key. */
+    if (whole)
+        keep_error(c, err, path, why);
+    else {
+        char message[200];
+        snprintf(message, sizeof message, "can't %s it: %s", action, why);
+        keep_error(c, err, path, message);
+    }
+}
+
+void command_error(struct command *c, int err, const char *format, ...)
+{
+    char text[600], line[700];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n >= sizeof text)
+        n = sizeof text - 1;
+    size_t m = snprintf(line, sizeof line, "%s: %s\n", c->name, text);
+    if (m >= sizeof line)
+        m = sizeof line - 1;
+    write_error_text(c, line, m);
+    keep_error(c, err, NULL, text);
+}
+
+/* ---------------------------------------------------------- selftest -- */
+
+int command_run_capture(const char *const *argv, size_t argc, char *output, size_t size)
+{
+    int ends[2];
+    int err = pipe_create(ends, 0);
+    if (err < 0)
+        return err;
+    struct process_spawn request = {
+        .program = (uint64_t)(uintptr_t)argv[0],
+        .argv = (uint64_t)(uintptr_t)argv,
+        .argc = argc,
+        .cwd = 0,
+        .std = { PIPE_SPAWN_INHERIT, ends[1], ends[1] },
+        .flags = 0,
+        .uid = PROCESS_SPAWN_SAME_ACCOUNT,
+        .gid = PROCESS_SPAWN_SAME_ACCOUNT,
+    };
+    struct process_spawned spawned;
+    int64_t pid = process_spawn(&request, &spawned);
+    handle_close(ends[1]);              /* the child holds its own copy */
+    if (pid < 0) {
+        handle_close(ends[0]);
+        return (int)pid;
+    }
+    /* Read until the child's end closes (it ended), keeping what fits. */
+    size_t used = 0;
+    char scratch[512];
+    for (;;) {
+        long n = used + 1 < size ? file_read(ends[0], output + used, size - 1 - used)
+                                 : file_read(ends[0], scratch, sizeof scratch);
+        if (n <= 0)
+            break;
+        if (used + 1 < size)
+            used += (size_t)n;
+    }
+    if (size > 0)
+        output[used] = '\0';
+    handle_close(ends[0]);
+    int code = 0;
+    int64_t r = wait_child(pid, &code);
+    handle_close(spawned.handle);
+    return r < 0 ? (int)r : code;
+}
+
+int command_scratch(const char *name, char *out)
+{
+    snprintf(out, FILE_PATH_MAX, "/tmp/%s-test-%ld", name, (long)getpid());
+    command_scratch_remove(out);            /* left by an earlier run */
+    return dir_create(out);
+}
+
+void command_scratch_remove(const char *path)
+{
+    struct file_info info;
+    if (file_lstat(path, &info) < 0)
+        return;
+    struct op_report report;
+    report_init(&report);
+    delete_tree(path, &report, NULL);
+}
+
+bool command_contains(const char *haystack, const char *needle)
+{
+    return strstr(haystack, needle) != NULL;
+}

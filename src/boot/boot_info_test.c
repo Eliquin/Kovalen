@@ -126,7 +126,7 @@ KTEST(boot_steps_keep_the_first_time_only)
  */
 KTEST(boot_modules_fit_up_to_the_limit_and_more_are_dropped_and_counted)
 {
-    KCHECK(BOOT_MAX_MODULES >= 256);
+    KCHECK(BOOT_MAX_MODULES >= 512);
     KCHECK(BOOT_MAX_MEMORY_REGIONS >= 2 * BOOT_MAX_MODULES);
     KCHECK_EQ(boot_info()->modules_dropped, 0);
     KCHECK(boot_info()->module_count > 0 && boot_info()->module_count <= BOOT_MAX_MODULES);

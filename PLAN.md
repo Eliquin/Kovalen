@@ -2646,6 +2646,26 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     no su or sudo). Refusals name the rule. Acting commands (format,
     mount, kill, install, users) take `--preview` and leave an action
     record.
+  - **Progress (21 December 2026, wip/shell-out).** Stage 1: `kosh`
+    (user/programs/kosh), its parser with a host test and a fuzzer
+    (K71), and the kernel's job-control calls. Stage 3 begun: one small
+    program per command in `user/commands/`, sharing `user/lib/command.c`
+    (`--help`, `--json` version 1 with an `errors` list and `ok`,
+    `--preview` for acting commands, `--selftest`; exit 0 done, 1
+    failed, 2 usage; refusals say why, ported from the kernel shell's
+    reasons). Owner's choice (21 December 2026): one ELF per command,
+    so `BOOT_MAX_MODULES` went from 256 to 512 (and the memory-region
+    table from 512 to 1024 to stay twice as large). Moved so far (33):
+    pwd, echo, ls, cat, touch, mkdir, rmdir, rm, cp, mv, ln, readlink,
+    chmod, chown, du, clear, sleep; ps, kill, nice, suspend, resume,
+    programs; whoami, id, uptime, date, timezone, info, cpus, mem,
+    random. KTESTs (`src/proc/commands_test.c`) run every self-test and
+    the shared option rules; 54/54 of the `command` tests pass in QEMU.
+    `mem map`/`mem check` and `cpus tlb`/`cpus locks` need stage 4's
+    diagnostics calls: until then the program refuses cleanly (exit 1,
+    "type it in the kernel's console"), and the kernel shell keeps them.
+    Not yet wired: the Terminal and console still start the kernel shell
+    (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
