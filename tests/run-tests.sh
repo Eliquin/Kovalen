@@ -9,7 +9,7 @@
 # kernel crashed, hung, or reset before finishing.
 #
 # Two SATA disks are attached, so the storage code is tested on "hardware":
-#   build/test-disk.img     64 MiB, an MBR partition formatted FAT32 BY THE
+#   build/test-disk.img     256 MiB, an MBR partition formatted FAT32 BY THE
 #                           HOST (mkfs.fat) and holding HELLO.TXT. The kernel
 #                           must mount it at /disk, read the file and write
 #                           one; afterwards the host's fsck.fat checks the
@@ -53,7 +53,9 @@ LOG="build/test-serial.log"
 # 834 tests a quiet run takes 407 s and one beside busy builds passed 442 s,
 # so 450 s cut it off again: 700 s kept a hang guard with room to spare.
 # After G6 (1121 tests) a full pass passed 700 s at test 1109: 900 s.
-TIMEOUT_SECONDS="${TEST_TIMEOUT:-900}"   # TEST_TIMEOUT=1200 for slow runs (TEST_SMP=4)
+# At TK6 (1297 tests; the toolkit's desktop and golden-picture tests are
+# long without KVM) a full pass passed 900 s at test 840: 1500 s.
+TIMEOUT_SECONDS="${TEST_TIMEOUT:-1500}"  # TEST_TIMEOUT=2000 for slow runs (TEST_SMP=4)
 HOST_DISK="build/test-disk.img"
 SCRATCH_DISK="build/test-scratch.img"
 PART_START=2048                     # sectors: the partition starts at 1 MiB
@@ -128,7 +130,11 @@ DISK_ARGS=(-device ahci,id=ahci)
 HAVE_HOST_DISK=0
 if [ -n "${MKFS}" ] && command -v mcopy >/dev/null 2>&1; then
     rm -f "${HOST_DISK}" "${HOST_DISK}.part"
-    truncate -s 64M "${HOST_DISK}"
+    # 256 MiB: the fixtures (about 27 MiB), the golden pictures the apps
+    # self-tests save in "Kovalen Golden" (63 MiB at TK6, more with each app
+    # moved to kui) and the tests' own work; 64 MiB ran out at TK6.
+    HOST_DISK_MB=256
+    truncate -s "${HOST_DISK_MB}M" "${HOST_DISK}"
     # One partition, type 0x0C (FAT32 LBA), from 1 MiB to the end.
     printf 'label: dos\nstart=%d, type=c\n' "${PART_START}" | \
         sfdisk --quiet "${HOST_DISK}" >/dev/null 2>&1 || \
@@ -140,7 +146,7 @@ with open(path, 'r+b') as f:
     entry = bytes([0, 0, 0, 0, 0x0C, 0, 0, 0]) + struct.pack('<II', start, sectors - start)
     f.seek(446); f.write(entry); f.seek(510); f.write(b'\x55\xaa')
 PY
-    PART_SECTORS=$(( 64 * 2048 - PART_START ))
+    PART_SECTORS=$(( HOST_DISK_MB * 2048 - PART_START ))
     "${MKFS}" -F 32 -S 512 -s 1 -n HOSTFAT --offset "${PART_START}" "${HOST_DISK}" \
         $(( PART_SECTORS / 2 )) >/dev/null
     printf 'hello from the host\n' > build/hello.txt

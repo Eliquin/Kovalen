@@ -24,6 +24,7 @@
 #include "proc/cred.h"
 #include "proc/signal.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -254,12 +255,23 @@ static const char *fresh(const char *name)
     return path;
 }
 
-static bool setup(void)
+/* false: no archives on this disk (nothing to test), or a failure
+ * already reported to ctx. */
+static bool setup(struct ktest_context *ctx)
 {
     struct fs_info info;
     if (vfs_mounted_at("/disk") == NULL || vfs_statfs("/disk", &info) < 0 ||
         strcmp(info.label, "HOSTFAT") != 0 || !find_archives())
         return false;
+    /* the last test's folder goes first: left there, the extracted trees
+     * filled the shared test disk (18 MiB by TK6) */
+    if (work[0] != '\0') {
+        int err = tree_delete(work, NULL);
+        if (err < 0 && err != -ENOENT) {
+            ktest_fail(ctx, __FILE__, __LINE__, "the last test's %s stays (%d)", work, err);
+            return false;
+        }
+    }
     static unsigned runs;
     ksnprintf(work, sizeof work, "/disk/kzt%u", runs++);
     vfs_mkdir(work);
@@ -270,7 +282,7 @@ static bool setup(void)
 
 KTEST(kondensar_reads_and_extracts_the_hosts_archives)
 {
-    if (!setup())
+    if (!setup(ktest_ctx))
         return;
     KCHECK_RUN(KZ(CRED_ROOT), EXIT_OK);                   /* help */
     KCHECK(said("kondensar list"));
@@ -347,7 +359,7 @@ KTEST(kondensar_reads_and_extracts_the_hosts_archives)
 
 KTEST(kondensar_creates_what_it_and_the_host_can_read_back)
 {
-    if (!setup())
+    if (!setup(ktest_ctx))
         return;
     vfs_mkdir(OUT_DIR);
     static const char *const made[] = { "made.zip", "made.tar", "made.tar.gz" };
@@ -388,7 +400,7 @@ KTEST(kondensar_creates_what_it_and_the_host_can_read_back)
 
 KTEST(kondensar_refuses_every_unsafe_archive)
 {
-    if (!setup())
+    if (!setup(ktest_ctx))
         return;
     /* Zip slip, absolute names, drive letters, backslashes: nothing is
      * written, inside the target or out of it. */
@@ -442,7 +454,7 @@ KTEST(kondensar_refuses_every_unsafe_archive)
     KCHECK(said("huge.bin"));
     KCHECK_EQ(count_tree(target, NULL), 0);
 
-    /* 100 MiB on a 64 MiB disk. */
+    /* 400 MiB on a 256 MiB disk. */
     target = fresh("nospace");
     KCHECK_RUN(KZ(CRED_ROOT, "extract", at(kz, "nospace.zip"), "-C", target, "--max-ratio", "0"),
                KZ_ERR_NO_SPACE);
@@ -465,7 +477,7 @@ KTEST(kondensar_refuses_every_unsafe_archive)
 
 KTEST(kondensar_cancel_leaves_nothing_partial)
 {
-    if (!setup())
+    if (!setup(ktest_ctx))
         return;
     /* Cancelled 300 KiB in (as Esc would; the option makes it repeatable). */
     const char *target = fresh("cancel");
@@ -502,7 +514,7 @@ KTEST(kondensar_cancel_leaves_nothing_partial)
 
 KTEST(kondensar_files_belong_to_whoever_extracts)
 {
-    if (!setup())
+    if (!setup(ktest_ctx))
         return;
     /* As an ordinary account, on a file system with owners (ramfs). */
     vfs_mkdir("/tmp/kzowner");
