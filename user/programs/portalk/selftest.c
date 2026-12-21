@@ -389,6 +389,7 @@ static void test_folder_and_cancel(void)
 #define GOLDEN_OPEN        0x6c94462abacf60e2ull
 #define GOLDEN_SAVE_LIGHT  0x135b5d2067991a31ull
 #define GOLDEN_REPLACE     0x561e8633a7b88f20ull
+/* Approved by the owner, 21 December 2026. */
 #define GOLDEN_AGENT       0x4407788bb2428b80ull
 #define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
 
