@@ -883,6 +883,8 @@ include tools/fuzz/acpica/fuzz.mk
 include tools/fuzz/boot/fuzz.mk
 # ... and of Kovalen UI's theme reader; adds fuzz-kui-quick to `make test`.
 include tools/fuzz/kui/fuzz.mk
+# ... and of kosh's command-line parser (G8d); adds fuzz-kosh-quick to `make test`.
+include tools/fuzz/kosh/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -936,6 +938,19 @@ build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_
 lib-host-test: build/host/lib_test
 	@printf '==> host check: '; build/host/lib_test
 host-tests: lib-host-test
+
+# kosh's command-line parser (user/programs/kosh/parse.c; G8d) with the
+# sanitizers: every part of the syntax, each refusal and each limit.
+build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
+                      user/programs/kosh/parse.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Iuser/programs/kosh -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/kosh_test.c user/programs/kosh/parse.c -o $@
+.PHONY: kosh-host-test
+kosh-host-test: build/host/kosh_test
+	@printf '==> host check: '; build/host/kosh_test
+host-tests: kosh-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
