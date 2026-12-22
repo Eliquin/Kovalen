@@ -2929,7 +2929,7 @@ uint64_t kui_messages_lost(const kui_ui *ui)
 
 /* ------------------------------------------------------------ actions -- */
 
-int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
+static int act_inner(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
             uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)
@@ -2981,6 +2981,156 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
     }
 }
 
+/* ------------------------------------------------------------- agents -- */
+
+static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
+                           uint32_t agent);
+static int act_choose_inner(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                            enum kui_source source, uint32_t agent);
+
+int kui_set_agents(kui_ui *ui, enum kui_agents mode)
+{
+    if (ui == NULL || mode > KUI_AGENTS_OFF)
+        return -EINVAL;
+    if (ui->agents != mode) {
+        ui->agents = mode;
+        kui__changed(ui);               /* the meaning tree says it */
+    }
+    return 0;
+}
+
+enum kui_agents kui_agents(const kui_ui *ui)
+{
+    return ui->agents;
+}
+
+const char *kui_refusal(const kui_ui *ui)
+{
+    return ui->refusal != NULL ? ui->refusal : "";
+}
+
+void kui_set_agent_watch(kui_ui *ui, kui_agent_watch_fn watch, void *user)
+{
+    ui->agent_watch = watch;
+    ui->agent_watch_user = watch != NULL ? user : NULL;
+}
+
+/* The element, or a container around it, is the person's alone. */
+bool kui__person_only(const struct kui_ui *ui, int32_t i)
+{
+    for (; i != KUI_NONE; i = ui->nodes[i].parent)
+        if (ui->nodes[i].p.flags & KUI_PERSON_ONLY)
+            return true;
+    return false;
+}
+
+/* The agent rules, before the rules every source has: 0, or the refusal
+ * (and its words in ui->refusal). An element that isn't there is left to
+ * the call itself (-ENOENT). */
+static int agent_gate(struct kui_ui *ui, kui_id id, enum kui_source source)
+{
+    if (source != KUI_SOURCE_AGENT)
+        return 0;
+    if (ui->agents == KUI_AGENTS_OFF) {
+        ui->refusal = "agents are off in this window";
+        return -EACCES;
+    }
+    if (ui->agents == KUI_AGENTS_PAUSED) {
+        ui->refusal = "agents are paused in this window";
+        return -EAGAIN;
+    }
+    int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
+    if (i != KUI_NONE && kui__person_only(ui, i)) {
+        ui->refusal = "the element is for the person only";
+        return -EACCES;
+    }
+    return 0;
+}
+
+/* The words for a refusal the call itself made. */
+static const char *refusal_words(const struct kui_ui *ui, kui_id id, int r)
+{
+    switch (r) {
+    case 0:       return "";
+    case -EINVAL: return "the request is not valid";
+    case -ENOENT: return "no such element in the window now";
+    case -EPERM: {
+        int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
+        if (i != KUI_NONE && ui->nodes[i].kind == KUI_PASSWORD)
+            return "a password box takes only the person's own typing";
+        return "the element is disabled";
+    }
+    case -ENOSYS: return "the element has no such action";
+    case -ERANGE: return "the value is out of the element's range";
+    case -E2BIG:  return "the text is longer than the box takes";
+    case -ENOSPC: return "the window is busy: its message queue is full";
+    case -ENOMEM: return "out of memory";
+    default:      return "refused";
+    }
+}
+
+/* After a kui_act* call: its words, and the watcher told of an agent's. */
+static int acted(struct kui_ui *ui, int r, bool gated, enum kui_source source, uint32_t agent,
+                 const struct kui_agent_act *what)
+{
+    if (!gated)
+        ui->refusal = refusal_words(ui, what->element, r);
+    if (source == KUI_SOURCE_AGENT && ui->agent_watch != NULL) {
+        struct kui_agent_act a = *what;
+        a.size = sizeof a;
+        a.agent = agent;
+        a.result = r;
+        a.refusal = kui_refusal(ui);
+        ui->agent_watch(ui->agent_watch_user, &a);
+    }
+    return r;
+}
+
+int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
+            uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_inner(ui, id, action, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT, .element = id, .action = action };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_value_inner(ui, id, value, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_VALUE, .element = id, .value = value };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                   enum kui_source source, uint32_t agent)
+{
+    int r = agent_gate(ui, list, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_choose_inner(ui, list, what, value, last, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_CHOOSE, .element = list, .action = what,
+                               .value = value, .last = last };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
+                 uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = kui__act_text(ui, id, text, length, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_TEXT, .element = id,
+                               .value = (int64_t)length };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
 /* -------------------------------------------------------- looking back -- */
 
 bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out)
@@ -3011,7 +3161,7 @@ uint32_t kui_element_count(const kui_ui *ui)
     return ui->ended ? ui->node_count : 0;
 }
 
-int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
+static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)
         return -EINVAL;
@@ -3047,7 +3197,7 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
                  source, agent) ? 0 : -ENOSPC;
 }
 
-int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+static int act_choose_inner(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
                    enum kui_source source, uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)

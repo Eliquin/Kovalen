@@ -70,6 +70,7 @@ A layout file writes each as an attribute; "bindable" ones may be
 | `font-size` | whole number, 0 to 200 | 0 |  | points: the font's style at this size (0: the font token's size) |
 | `track` | true or false | false |  | a custom element with a msg gets its pointer: hover, press (double-clicks), drag, release, wheel |
 | `share` | whole number, 0 to 9223372036854775807 | 0 | yes | a share's size in its share bar, any unit (0 counts as 1) |
+| `person-only` | true or false | false |  | agents can't act on it, nor on anything inside it (the person's alone) |
 | `source` (template parts) | one of: none label detail | none |  | a text part shows the control's label or detail (or its own text=) |
 | `part` (template parts) | any of: ring up down reveal no-ring | - |  | what the part is to its control: the focus ring goes round it; pressing it steps up or down; holding it reveals a password; the template shows focus itself |
 | `bind` (template parts) | any of: background border color radius font visible | - |  | the control's own style properties that land on this part |

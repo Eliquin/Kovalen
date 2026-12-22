@@ -5,7 +5,7 @@
  * what can be done there, without looking at pixels (docs/AI.md 3.1:
  * honest machine-readable state).
  *
- *   kui-meaning 1 elements=6 width=400 height=300 scale=100
+ *   kui-meaning 1 elements=6 width=400 height=300 scale=100 agents=on
  *   group id=8f3a... at=0,0,400,300
  *     text id=1c02... name="Clicks: 3" at=16,16,80,16
  *     button id=77d1... name="Add one" state=focused actions=press,focus at=16,40,90,30
@@ -177,8 +177,10 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
     uint32_t total = ui->ended ? ui->node_count : 0, count = 0;
     for (uint32_t i = 0; i < total; i++)
         count += ui->nodes[i].part == NULL;
-    addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u\n", (unsigned)count,
-         (int)ui->width, (int)ui->height, (unsigned)ui->scale);
+    static const char *const agents[] = { "on", "paused", "off" };
+    addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u agents=%s\n",
+         (unsigned)count, (int)ui->width, (int)ui->height, (unsigned)ui->scale,
+         agents[ui->agents]);
     /* the tree's order (a pop-up is listed under the window, after what
      * came before it), not the array's */
     for (int32_t i = total > 0 ? 0 : KUI_NONE; i != KUI_NONE; i = next_in_tree(ui, i)) {
@@ -287,6 +289,9 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         char keys[32];
         if (kui_shortcut_name(n->p.shortcut, keys, sizeof keys) > 0)
             addf(&o, " shortcut=\"%s\"", keys);
+        /* TK8a: agents may not act on it (KUI_PERSON_ONLY, here or around) */
+        if (kui__person_only(ui, i))
+            adds(&o, " for=person");
         adds(&o, "\n");
     }
     if (size > 0)

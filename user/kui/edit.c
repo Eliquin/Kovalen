@@ -816,8 +816,9 @@ void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool 
 
 /* ------------------------------------------------------- an agent types -- */
 
-int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
-                 uint32_t agent)
+/* kui_act_text's work, after the agent rules (core.c). */
+int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
+                  uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT || (text == NULL && length > 0))
         return -EINVAL;

@@ -468,7 +468,7 @@ text, for screen readers, tests and AI agents alike (docs/AI.md 3.1:
 honest machine-readable state):
 
 ```
-kui-meaning 1 elements=6 width=400 height=300 scale=100
+kui-meaning 1 elements=6 width=400 height=300 scale=100 agents=on
 group id=8c2c15e5a20f3ef7 at=0,0,400,300
   text id=1c02... name="Clicks: 3" at=16,16,80,24
   button id=77d1... name="Add one" state=focused actions=press,focus at=16,48,90,30
@@ -482,6 +482,37 @@ a line. What a line offers can be done with `kui_act(ui, id, action,
 source, agent)`: a disabled element refuses (-EPERM), and the message it
 sends says who acted, so an agent's click is never mistaken for the
 person's.
+
+**Agents in a window (TK8a).** The person keeps the hand (docs/AI.md
+3.1), and kui enforces it in the window itself, before any app code
+runs:
+
+- Each window has an agent switch (`kui_set_agents`): on (the
+  default), **paused** (every agent action refused with `-EAGAIN`, to
+  try later) or **off** (`-EACCES`). The program and the desktop set
+  it; no `kui_act*` call can.
+- `KUI_PERSON_ONLY` (`person-only="true"` in a layout file) on an
+  element or a container keeps agents off it and everything in it
+  (`-EACCES`): a delete, a payment, a setting that widens what agents
+  may do. A password box is the person's always.
+- `kui_refusal(ui)` gives the rule that refused the last `kui_act*` in
+  words ("agents are paused in this window", "the element is for the
+  person only", "the element is disabled", ...), so an agent can tell
+  the person why instead of guessing.
+- `kui_set_agent_watch` is told of every agent action, done or refused
+  (the agent, the element, what it did, the result, the words; the
+  length of a text typed, never the text): for the window's "an agent
+  is acting" mark, the person's view of what agents did, and the action
+  records.
+- The meaning tree says it: `agents=on|paused|off` on its first line,
+  `for=person` on each element agents can't act on.
+- A task started while update handles an agent's message comes back as
+  the agent's (`.source`, `.agent`), so its undo step says who.
+
+What comes with the AI layer, on top of this: the way an agent outside
+the program reaches a window (through the desktop, its identity checked
+by the kernel - docs/AGENTS.md), the desktop's pause and stop control,
+and the watcher wired to the action records.
 
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce

@@ -583,7 +583,7 @@ static void test_meaning(void)
     struct gfx_rect no = rect_of(ui, kui_child_id(c, kui_key("no")));
     struct gfx_rect cr = rect_of(ui, c);
     snprintf(expect, sizeof expect,
-             "kui-meaning 1 elements=5 width=200 height=100 scale=100\n"
+             "kui-meaning 1 elements=5 width=200 height=100 scale=100 agents=on\n"
              "group id=%016llx at=0,0,200,100\n"
              "  group id=%016llx at=" RECT_FMT "\n"
              "    text id=%016llx name=\"say \\\"hi\\\"\\x0a\\\\\" at=" RECT_FMT "\n"
@@ -2440,6 +2440,167 @@ static void test_tasks(void)
     free(left);
 }
 
+
+/* TK8a: agents in a window - the switch (on, paused, off), person-only
+ * elements and what is inside them, the refusal's words, the watcher of
+ * every agent action, the meaning tree saying all of it; and a task
+ * started for an agent's message is the agent's. */
+enum { AG_SEND = 50, AG_WIPE, AG_NAME, AG_LOADED };
+struct agent_seen { int calls; struct kui_agent_act last; char refusal[96]; };
+
+static void agent_watch(void *user, const struct kui_agent_act *a)
+{
+    struct agent_seen *seen = user;
+    seen->calls++;
+    seen->last = *a;
+    snprintf(seen->refusal, sizeof seen->refusal, "%s", a->refusal);
+}
+
+static void agent_frame(kui_ui *ui)
+{
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("root")) {
+        kui_button(ui, "Send", KUI_KEY("send"), .msg = AG_SEND);
+        kui_field(ui, "", KUI_KEY("name"), .name = "Name", .msg = AG_NAME);
+        kui_password(ui, "", KUI_KEY("pw"), .name = "Password", .msg = AG_NAME);
+        kui_column(ui, KUI_KEY("danger"), .flags = KUI_PERSON_ONLY) {
+            kui_button(ui, "Wipe", KUI_KEY("wipe"), .msg = AG_WIPE);
+        }
+    }
+    CHECK(kui_end(ui) == 0, "agent frame");
+}
+
+static void agent_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_button(ui, "Load", KUI_KEY("load"), .msg = AG_SEND);
+}
+
+static int64_t agent_work(void *data, const kui_task *task)
+{
+    (void)data;
+    (void)task;
+    return 3;
+}
+
+static void agent_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)user;
+    struct kui_msg *last = state;
+    if (m->msg == AG_SEND)
+        CHECK(kui_task_start(app, AG_LOADED, agent_work, NULL) > 0, "task for an agent");
+    if (m->msg == AG_LOADED)
+        *last = *m;
+}
+
+static void test_agents(void)
+{
+    kui_ui *ui = new_ui();
+    struct agent_seen seen = { 0 };
+    kui_set_agent_watch(ui, agent_watch, &seen);
+    agent_frame(ui);
+    kui_id send = find_by_name(ui, "button", "Send");
+    kui_id wipe = find_by_name(ui, "button", "Wipe");
+    kui_id name = find_by_name(ui, "textbox", "Name");
+    kui_id pw = find_by_name(ui, "password", "Password");
+    CHECK(send && wipe && name && pw, "the elements");
+    if (!(send && wipe && name && pw)) {
+        static char dump[1 << 14];
+        kui_meaning(ui, dump, sizeof dump);
+        fprintf(stderr, "%s", dump);
+    }
+    struct kui_msg m;
+
+    /* on: an agent's press is done; its words are "" and the watcher saw it */
+    CHECK(kui_act(ui, send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == 0 && kui_refusal(ui)[0] == 0,
+          "agent press: %s", kui_refusal(ui));
+    CHECK(kui_message(ui, &m) && m.source == KUI_SOURCE_AGENT && m.agent == 9, "its message");
+    CHECK(seen.calls == 1 && seen.last.agent == 9 && seen.last.element == send &&
+          seen.last.kind == KUI_AGENT_ACT && seen.last.action == KUI_ACT_PRESS &&
+          seen.last.result == 0 && seen.last.size == sizeof seen.last, "watched: %d", seen.calls);
+
+    /* person-only, by the container around it: refused for agents only */
+    CHECK(kui_act(ui, wipe, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -EACCES &&
+          strcmp(kui_refusal(ui), "the element is for the person only") == 0,
+          "person-only: %s", kui_refusal(ui));
+    CHECK(!kui_message(ui, &m), "no message from a refused press");
+    CHECK(seen.calls == 2 && seen.last.result == -EACCES &&
+          strcmp(seen.refusal, "the element is for the person only") == 0, "refusal watched");
+    CHECK(kui_act(ui, wipe, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0 &&
+          kui_message(ui, &m) && m.msg == AG_WIPE, "the person can");
+    CHECK(seen.calls == 2, "the person's action isn't an agent's");
+
+    /* typing: the length is told, never the text; a password never */
+    CHECK(kui_act_text(ui, name, "Ada", 3, KUI_SOURCE_AGENT, 9) == 0 &&
+          seen.last.kind == KUI_AGENT_ACT_TEXT && seen.last.value == 3, "typed, length watched");
+    while (kui_message(ui, &m)) {
+    }
+    CHECK(kui_act_text(ui, pw, "x", 1, KUI_SOURCE_AGENT, 9) == -EPERM &&
+          strcmp(kui_refusal(ui), "a password box takes only the person's own typing") == 0,
+          "password: %s", kui_refusal(ui));
+
+    /* the rules every source has get words too */
+    CHECK(kui_act(ui, 12345, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 0) == -ENOENT &&
+          strcmp(kui_refusal(ui), "no such element in the window now") == 0, "not there");
+    CHECK(kui_act_value(ui, send, 1, KUI_SOURCE_AGENT, 9) == -ENOSYS &&
+          strcmp(kui_refusal(ui), "the element has no such action") == 0 &&
+          seen.last.kind == KUI_AGENT_ACT_VALUE, "no such action");
+
+    /* paused, then off: every agent action refused, the person's not */
+    CHECK(kui_set_agents(ui, 7) == -EINVAL, "a bad switch");
+    CHECK(kui_set_agents(ui, KUI_AGENTS_PAUSED) == 0 && kui_agents(ui) == KUI_AGENTS_PAUSED,
+          "paused");
+    CHECK(kui_act(ui, send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -EAGAIN &&
+          strcmp(kui_refusal(ui), "agents are paused in this window") == 0, "paused refused");
+    CHECK(kui_act_choose(ui, send, KUI_WHAT_PRESS, 0, 0, KUI_SOURCE_AGENT, 9) == -EAGAIN &&
+          seen.last.kind == KUI_AGENT_ACT_CHOOSE, "paused, choosing too");
+    CHECK(kui_act(ui, send, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "the person, paused");
+    while (kui_message(ui, &m)) {
+    }
+    static char text[1 << 14];
+    agent_frame(ui);
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "agents=paused\n") != NULL, "the meaning tree says paused");
+    CHECK(kui_set_agents(ui, KUI_AGENTS_OFF) == 0, "off");
+    CHECK(kui_act(ui, send, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 9) == -EACCES &&
+          strcmp(kui_refusal(ui), "agents are off in this window") == 0, "off refused");
+    CHECK(kui_set_agents(ui, KUI_AGENTS_ON) == 0, "on again");
+    agent_frame(ui);
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "agents=on\n") != NULL, "on");
+    /* the person-only column and the button in it say so; Send doesn't */
+    int marked = 0;
+    for (const char *line = text; (line = strstr(line, " for=person")) != NULL; line++)
+        marked++;
+    CHECK(marked == 2, "for=person on %d lines", marked);
+    kui_set_agent_watch(ui, NULL, NULL);
+    int calls = seen.calls;
+    kui_act(ui, send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9);
+    CHECK(seen.calls == calls, "no watcher: none called");
+    kui_destroy(ui);
+
+    /* a task update starts for an agent's press is the agent's */
+    static struct kui_msg loaded;
+    memset(&loaded, 0, sizeof loaded);
+    struct kui_app_def def = { .size = sizeof def, .state = &loaded, .state_size = sizeof loaded,
+                               .view = agent_view, .update = agent_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "app");
+    kui_app_frame(app, 200, 80);
+    kui_id load = find_by_name(kui_app_ui(app), "button", "Load");
+    CHECK(kui_act(kui_app_ui(app), load, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 4) == 0, "agent load");
+    for (int i = 0; i < 50000 && loaded.msg == 0; i++) {
+        kui_app_tick(app, 1000);
+        if (loaded.msg == 0)
+            sched_yield();
+    }
+    CHECK(loaded.msg == AG_LOADED && loaded.source == KUI_SOURCE_AGENT && loaded.agent == 4 &&
+          loaded.value == 3, "the task's message: source %u agent %u", loaded.source,
+          loaded.agent);
+    kui_app_destroy(app);
+}
+
 static void test_time(void)
 {
     kui_ui *ui = new_ui();
@@ -4151,6 +4312,7 @@ int main(int argc, char **argv)
     test_app();
     test_app_fairness();
     test_tasks();
+    test_agents();
     test_time();
     test_multi();
     test_tooltips();

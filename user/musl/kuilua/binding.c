@@ -1244,13 +1244,15 @@ static kui_id path_id(lua_State *L, int idx)
 
 static int acted(lua_State *L, kuilua *k, int r)
 {
+    /* the words first: pumping runs update, which may act again */
+    const char *why = kui_refusal(kui_app_ui(k->app));
+    char words[96];
+    snprintf(words, sizeof words, "%s", why[0] != 0 ? why : "refused");
     pump(k);
     lua_pushboolean(L, r == 0);
     if (r == 0)
         return 1;
-    lua_pushstring(L, r == -ENOENT ? "no such element" : r == -EPERM ? "it is disabled"
-                      : r == -ENOSYS ? "it can't do that" : r == -E2BIG ? "too long"
-                      : "refused");
+    lua_pushstring(L, words);       /* kui's own words: which rule refused */
     return 2;
 }
 

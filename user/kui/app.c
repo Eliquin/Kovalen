@@ -52,6 +52,7 @@ struct kui_task {
     kui_task_fn work;
     void    *data;
     struct kui_app *app;
+    uint32_t source, agent;             /* who acted when it was started       */
     bool     cancel;                    /* atomic: asked to stop              */
     bool     done;                      /* atomic: the work returned          */
     int64_t  result;                    /* written before done                */
@@ -89,6 +90,7 @@ struct kui_app {
      * slot's result and done */
     struct kui_task tasks[KUI_MAX_TASKS];
     int     next_task_id;
+    const struct kui_msg *current;      /* the message update is handling     */
 };
 
 static void lock(struct kui_app *app)
@@ -249,7 +251,9 @@ static void run_update(struct kui_app *app, const struct kui_msg *m)
     app->in_update = true;
     app->undoable = false;
     app->swapped = false;
+    app->current = m;                   /* who acted, for kui_task_start */
     app->def.update(app, app->def.state, m, app->def.user);
+    app->current = NULL;
     app->in_update = false;
     if (app->undoable)
         push_step(app, m);
@@ -516,7 +520,14 @@ int kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data)
         return -E2BIG;
     int id = app->next_task_id;
     app->next_task_id = id == INT32_MAX ? 1 : id + 1;
-    *t = (struct kui_task){ .id = id, .msg = msg, .work = work, .data = data, .app = app };
+    /* started while update handles an agent's message: the result is the
+     * agent's doing too (its message says so, and so does its undo step) */
+    const struct kui_msg *cause = app->in_update ? app->current : NULL;
+    uint32_t source = cause != NULL && cause->source == KUI_SOURCE_AGENT ? KUI_SOURCE_AGENT
+                                                                         : KUI_SOURCE_PROGRAM;
+    *t = (struct kui_task){ .id = id, .msg = msg, .work = work, .data = data, .app = app,
+                            .source = source,
+                            .agent = source == KUI_SOURCE_AGENT ? cause->agent : 0 };
     int e = kui__thread_start(&t->thread, task_main, t);
     if (e < 0) {
         t->id = 0;
@@ -581,7 +592,7 @@ static void deliver_tasks(struct kui_app *app)
         kui__thread_join(t->thread);
         struct kui_msg m = { .size = sizeof m, .msg = t->msg, .value = t->result,
                              .what = KUI_WHAT_TASK, .last = t->id,
-                             .source = KUI_SOURCE_PROGRAM };
+                             .source = t->source, .agent = t->agent };
         t->id = 0;                      /* free before update: it may start another */
         run_update(app, &m);
     }
@@ -641,8 +652,9 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
     uint32_t did = kui_tick_did(app->ui);
     if (did & KUI_REBUILD)
         app->dirty = true;
-    if (did & KUI_MESSAGE)
-        take_messages(app);
+    /* the tick's own messages, and any kui_act queued between events (an
+     * agent's or a test's: they mustn't wait for the person's next key) */
+    take_messages(app);
     for (int i = 0; i < KUI_MAX_TIMERS; i++) {
         const struct timer *t = &app->timers[i];
         if (t->id == 0)

@@ -402,7 +402,12 @@ enum kui_button_style {
                                            presses (with double-clicks),
                                            drags, releases and the wheel come
                                            as messages (KUI_WHAT_HOVER ...)  */
-#define KUI_FLAG_MASK  0x3Fu
+#define KUI_PERSON_ONLY (1u << 6)       /* TK8a: agents can't act on it, nor on
+                                           anything inside it (a delete, a
+                                           payment, a setting that widens what
+                                           agents may do); the meaning tree
+                                           says for=person                   */
+#define KUI_FLAG_MASK  0x7Fu
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1133,8 +1138,9 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * .last the request. */
 #define KUI_WHAT_CHOSEN   19
 #define KUI_WHAT_SAVED    20
-/* TK8a: a task's work returned (kui_task_start), source PROGRAM: .value
- * what the work returned (>= 0 a result, < 0 an error, -ECANCELED when it
+/* TK8a: a task's work returned (kui_task_start), source PROGRAM - or
+ * AGENT with its .agent when update started it for an agent's message:
+ * .value what the work returned (>= 0 a result, < 0 an error, -ECANCELED when it
  * stopped because it was asked to), .last the task's id. */
 #define KUI_WHAT_TASK     21
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
@@ -1204,7 +1210,8 @@ enum kui_action {
 };
 /* Do `action` to the element `id` of the last frame, as `source` (and
  * `agent`). 0; -ENOENT no such element; -EPERM disabled; -ENOSYS the
- * element has no such action; -ENOSPC the message queue is full. */
+ * element has no such action; -ENOSPC the message queue is full; as an
+ * agent also -EAGAIN and -EACCES (AGENTS IN A WINDOW). */
 int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
             uint32_t agent);
 
@@ -1234,6 +1241,56 @@ int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_
  * characters (a text area takes '\n'); -ENOSPC the queue is full. */
 int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
                  enum kui_source source, uint32_t agent);
+
+/* AGENTS IN A WINDOW (TK8a; docs/AI.md 3.1: the person can see, limit,
+ * pause and stop what an agent does, without the agent's help). Every
+ * kui_act* call as KUI_SOURCE_AGENT goes through these rules first:
+ *   - the window's agent switch: on (the default), paused (refused with
+ *     -EAGAIN: try again later) or off (-EACCES);
+ *   - KUI_PERSON_ONLY on the element or a container around it (-EACCES);
+ *   - then the rules every source has (disabled, no such action, ...).
+ * A program, the desktop or a self-test sets the switch; agents can't.
+ * kui_refusal says which rule refused the last kui_act* call, in words an
+ * agent can pass on to the person. */
+enum kui_agents {
+    KUI_AGENTS_ON = 0,
+    KUI_AGENTS_PAUSED,
+    KUI_AGENTS_OFF,
+};
+/* 0, or -EINVAL. */
+int  kui_set_agents(kui_ui *ui, enum kui_agents mode);
+enum kui_agents kui_agents(const kui_ui *ui);
+/* Why the last kui_act* call on this ui was refused ("agents are paused
+ * in this window", "the element is for the person only", "the element is
+ * disabled", ...), or "" when it was done. A constant string: never NULL,
+ * never freed. */
+const char *kui_refusal(const kui_ui *ui);
+
+/* Every agent's action, done or refused, as it happens (on the UI
+ * thread, inside the kui_act* call): for a window's "an agent is acting"
+ * mark, for the person's view of what agents did, and for the action
+ * records (docs/AGENTS.md). The text an agent typed is not passed, only
+ * its length. */
+enum kui_agent_act_kind {
+    KUI_AGENT_ACT = 1,                  /* kui_act: .action                    */
+    KUI_AGENT_ACT_VALUE,                /* kui_act_value: .value               */
+    KUI_AGENT_ACT_CHOOSE,               /* kui_act_choose: .action the what,
+                                           .value and .last                    */
+    KUI_AGENT_ACT_TEXT,                 /* kui_act_text: .value the length     */
+};
+struct kui_agent_act {
+    uint32_t size;                      /* sizeof(struct kui_agent_act)       */
+    uint32_t kind;                      /* enum kui_agent_act_kind            */
+    uint32_t agent;
+    kui_id   element;
+    uint32_t action;
+    int64_t  value, last;
+    int      result;                    /* 0 done, or the refusal's error     */
+    const char *refusal;                /* kui_refusal's words ("" if done)   */
+};
+typedef void (*kui_agent_watch_fn)(void *user, const struct kui_agent_act *act);
+/* NULL stops watching. */
+void kui_set_agent_watch(kui_ui *ui, kui_agent_watch_fn watch, void *user);
 
 /* The meaning tree of the last frame as versioned text (C1; "kui-meaning
  * 1"): one line per element - role, id, name, state, actions, rectangle -

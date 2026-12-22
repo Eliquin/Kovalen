@@ -214,6 +214,12 @@ struct kui_ui {
     struct kui_msg messages[KUI_MAX_MESSAGES];
     uint32_t msg_head, msg_count;
     uint64_t msg_lost;
+    /* agents (TK8a): the window's switch, the last refusal's words, the
+     * watcher of every agent's action */
+    enum kui_agents agents;
+    const char *refusal;
+    kui_agent_watch_fn agent_watch;
+    void    *agent_watch_user;
 };
 
 /* core.c */
@@ -262,6 +268,9 @@ const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
 void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates);
 void kui__app_end_tasks(kui_app *app);
+bool kui__person_only(const struct kui_ui *ui, int32_t i);
+int  kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
+                   enum kui_source source, uint32_t agent);
 int  kui__fail(struct kui_ui *ui, int error);
 
 /* core.c, for the other parts */
@@ -334,11 +343,14 @@ enum {
     KUI__P_TOOLTIP, KUI__P_SHORTCUT, KUI__P_MULTI,     /* TK3c */
     KUI__P_FONT_SIZE, KUI__P_TRACK,                     /* TK4 */
     KUI__P_SHARE,                                       /* TK4c */
+    KUI__P_PERSON_ONLY,                                 /* TK8a */
     /* a template's parts only */
     KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
     KUI__P_TOTAL
 };
 #define KUI__BIT(p) (1ull << (p))
+/* Property sets are 64-bit masks: one property left before they grow. */
+_Static_assert(KUI__P_TOTAL <= 64, "kui property masks are 64 bits");
 /* The colour tokens infobar's status may name, in its words' order. */
 extern const uint8_t kui__status_tokens[4];
 /* Word number `index` of a space-separated list (NULL if there are fewer),

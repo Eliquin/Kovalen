@@ -178,6 +178,8 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
         "release, wheel"),
     [KUI__P_SHARE] = INT_P("share", KUI_CAT_BINDABLE, 0, INT64_MAX, "0",
         "a share's size in its share bar, any unit (0 counts as 1)"),
+    [KUI__P_PERSON_ONLY] = PROP("person-only", KUI_CAT_BOOL, 0, NULL, "false",
+        "agents can't act on it, nor on anything inside it (the person's alone)"),
     [KUI__P_SOURCE] = PROP("source", KUI_CAT_CHOICE, KUI_CAT_PART, "none label detail", "none",
         "a text part shows the control's label or detail (or its own text=)"),
     [KUI__P_PART] = PROP("part", KUI_CAT_WORDS, KUI_CAT_PART, "ring up down reveal no-ring", "",
