@@ -26,6 +26,8 @@
  *     file's last open closed with changes in its cache: the unmount is
  *     refused (-EBUSY) while the sync holds the cache, then succeeds; the
  *     changes are on the disk; no sync fails or touches a gone volume.
+ *     Every other round a sync hook holds the syncer in that window, so
+ *     the refusal is certain on one CPU too (K451).
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
@@ -473,6 +475,32 @@ static int sync_without_a_break(void *argument)
 
 enum { UNMOUNT_ROUNDS = 24, UNMOUNT_PAGES = 8 };
 
+/* K451: the busy window made certain. With one CPU the syncer runs only
+ * when this thread yields, and a whole page_cache_sync_all fits between
+ * two yields: the unmount never met a held cache. So in every other round
+ * the sync hook (page_cache_set_sync_all_hook_for_tests) stops the syncer
+ * right after it took every cache - this file's included, held by a
+ * mapping's reference then - until the unmount has been refused once. */
+static struct {
+    bool armed;                         /* the next sync holding ours waits */
+    bool holding;                       /* it does, now                     */
+    bool release;                       /* go on                            */
+} window;                               /* (all atomic)                     */
+
+static void hold_while_held(size_t caches_of_ours_held)
+{
+    /* Only a sync that took our file's cache: one that took its list
+     * before the file was opened (one CPU: it was switched out between
+     * the two) holds nothing of this volume. */
+    if (caches_of_ours_held == 0 || !__atomic_exchange_n(&window.armed, false, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_store_n(&window.holding, true, __ATOMIC_RELEASE);
+    uint64_t deadline = timer_uptime_ns() + 5000000000ull;      /* never for ever */
+    while (!__atomic_load_n(&window.release, __ATOMIC_ACQUIRE) && timer_uptime_ns() < deadline)
+        thread_sleep_ms(1);
+    __atomic_store_n(&window.holding, false, __ATOMIC_RELEASE);
+}
+
 KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
 {
     KCHECK_EQ(pc_setup(), 0);
@@ -480,11 +508,14 @@ KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
     uint8_t *changed = kmalloc(UNMOUNT_PAGES * PAGE_SIZE);
     KCHECK(changed != NULL);
     memset(&syncer, 0, sizeof syncer);
+    memset(&window, 0, sizeof window);
     struct thread *t = thread_create("sync all", sync_without_a_break, NULL);
     KCHECK(t != NULL);
 
-    /* No KCHECK until the syncer is stopped. */
+    /* No KCHECK until the syncer is stopped and the hook gone. */
+    page_cache_set_sync_all_hook_for_tests(hold_while_held, NULL);
     int setup_failures = 0, refused = 0, unmounted = 0, remounted = 0, intact = 0;
+    int held_rounds = 0, held_refused = 0;
     for (int round = 0; round < UNMOUNT_ROUNDS; round++) {
         struct vfs_file *f;
         if (put_pattern(path, (uint32_t)round, UNMOUNT_PAGES * PAGE_SIZE) < 0 ||
@@ -495,23 +526,52 @@ KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
         /* What a shared mapping does: every page changed in the cache. */
         for (size_t i = 0; i < UNMOUNT_PAGES * PAGE_SIZE; i++)
             changed[i] = pattern((uint32_t)round + 1000, i);
+        /* Every other round a mapping's reference too (what a shared
+         * mapping holds while it lasts): without one the changes are
+         * written back the moment write_mapped lets go of the cache, and
+         * the cache is idle before any sync can take it. */
+        struct page_cache *mapping = NULL;
+        if ((round & 1) && page_cache_get(f, &mapping) < 0) {
+            mapping = NULL;
+            setup_failures++;
+        }
         if (page_cache_write_mapped_for_tests(f, 0, changed, UNMOUNT_PAGES * PAGE_SIZE) < 0)
             setup_failures++;
-        /* Every other round, let the syncer get hold of the cache first. */
-        if (round & 1) {
-            uint32_t seen = __atomic_load_n(&syncer.rounds, __ATOMIC_ACQUIRE);
-            while (__atomic_load_n(&syncer.rounds, __ATOMIC_ACQUIRE) < seen + 2)
+        /* Every other round, the syncer holds every cache (the hook
+         * above) while the mapping ends, the file closes and the unmount
+         * comes. */
+        bool held = false;
+        if (mapping != NULL) {
+            /* This round's volume: every round mounts it anew. */
+            page_cache_set_sync_all_hook_for_tests(hold_while_held, f->fs);
+            __atomic_store_n(&window.release, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&window.armed, true, __ATOMIC_RELEASE);
+            uint64_t until = timer_uptime_ns() + 5000000000ull;
+            while (!__atomic_load_n(&window.holding, __ATOMIC_ACQUIRE) &&
+                   timer_uptime_ns() < until)
                 thread_yield();
+            held = __atomic_load_n(&window.holding, __ATOMIC_ACQUIRE);
+            held_rounds += held;
+            page_cache_put(mapping);    /* the mapping ends; the sync holds it */
         }
         vfs_close(f);
         /* The last open is gone: the cache goes once nobody holds it -
          * maybe the syncer, this moment. Until then: busy. */
         int err;
+        bool counted = false;
         uint64_t deadline = timer_uptime_ns() + 5000000000ull;
         while ((err = storage_unmount(PC_MOUNT)) == -EBUSY && timer_uptime_ns() < deadline) {
             refused++;
+            if (held && !counted) {
+                held_refused++;
+                counted = true;
+            }
+            __atomic_store_n(&window.release, true, __ATOMIC_RELEASE);
             thread_yield();
         }
+        /* (Not refused while held: let the syncer go all the same.) */
+        __atomic_store_n(&window.armed, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&window.release, true, __ATOMIC_RELEASE);
         if (err == 0)
             unmounted++;
         else
@@ -529,12 +589,16 @@ KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
             intact++;
         kfree(data);
     }
+    __atomic_store_n(&window.armed, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&window.release, true, __ATOMIC_RELEASE);
     __atomic_store_n(&syncer.stop, true, __ATOMIC_RELEASE);
     if (t != NULL)
         thread_join(t);
+    page_cache_set_sync_all_hook_for_tests(NULL, NULL);
     kfree(changed);
     kprintf("    %d rounds; %u syncs of every cache meanwhile; unmount refused %d time(s) "
-            "while a sync held a cache\n    ", UNMOUNT_ROUNDS, syncer.rounds, refused);
+            "while a sync held a cache (%d of the %d rounds it was made to hold one)\n    ",
+            UNMOUNT_ROUNDS, syncer.rounds, refused, held_refused, held_rounds);
 
     KCHECK_EQ(setup_failures, 0);
     KCHECK_EQ(unmounted, UNMOUNT_ROUNDS);
@@ -542,6 +606,9 @@ KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
     KCHECK_EQ(intact, UNMOUNT_ROUNDS);
     KCHECK_EQ(syncer.failures, 0);
     KCHECK(syncer.rounds > 0);
+    /* The window, every time it was made (K451): on any number of CPUs. */
+    KCHECK_EQ(held_rounds, UNMOUNT_ROUNDS / 2);
+    KCHECK_EQ(held_refused, UNMOUNT_ROUNDS / 2);
     KCHECK_EQ(page_cache_kept_pages(NULL), 0);
     vfs_unlink(path);
     pc_teardown();

@@ -228,5 +228,14 @@ int  page_cache_write_mapped_for_tests(struct vfs_file *writer, uint64_t offset,
                                        const void *data, size_t size);
 /* Changed pages the cache of `file`'s file holds (0: no cache). */
 size_t page_cache_dirty_pages_for_tests(struct vfs_file *file);
+/* Called by page_cache_sync_all, in the syncing thread, with how many of
+ * the caches it holds belong to `fs` (the one given with the hook), once
+ * it has taken them and before it syncs any (each stays busy - an unmount
+ * of its volume is -EBUSY - until the hook returns). NULL: none, the
+ * normal state. One at a time; K451's test makes the busy window certain
+ * with it on one CPU too. */
+typedef void (*page_cache_sync_hook)(size_t caches_of_fs_held);
+void page_cache_set_sync_all_hook_for_tests(page_cache_sync_hook hook,
+                                            const struct filesystem *fs);
 
 #endif
