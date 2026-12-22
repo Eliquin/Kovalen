@@ -1619,8 +1619,72 @@ struct kui_cat_element {
     uint16_t    states;                 /* KUI_ST_... it is drawn in          */
 };
 
+/* FOR A DESIGNER (TK8a): how a property panel shows each property, and
+ * every message each element sends with what it carries. */
+enum kui_cat_group {                    /* the panel's sections               */
+    KUI_CAT_G_IDENTITY = 1,             /* key, classes, template             */
+    KUI_CAT_G_CONTENT,                  /* what it shows: text, mark, variant */
+    KUI_CAT_G_VALUE,                    /* checked, value and its range       */
+    KUI_CAT_G_BEHAVIOUR,                /* msg, disabled, focusable, multi    */
+    KUI_CAT_G_LAYOUT,                   /* sizes, padding, alignment, places  */
+    KUI_CAT_G_LOOK,                     /* colours, radius, fonts             */
+    KUI_CAT_G_ACCESS,                   /* for people and agents: name, tooltip,
+                                           shortcut, person-only             */
+    KUI_CAT_G_PART,                     /* a template's parts only            */
+};
+enum kui_cat_editor {                   /* the editor that fits               */
+    KUI_CAT_ED_NUMBER = 1,
+    KUI_CAT_ED_TOGGLE,
+    KUI_CAT_ED_LENGTH,
+    KUI_CAT_ED_EDGES,
+    KUI_CAT_ED_COLOR,                   /* a token picker, or a colour        */
+    KUI_CAT_ED_CHOICE,
+    KUI_CAT_ED_WORDS,
+    KUI_CAT_ED_TEXT,
+    KUI_CAT_ED_NAME,
+    KUI_CAT_ED_SHORTCUT,                /* press the keys                     */
+    KUI_CAT_ED_MESSAGE,                 /* one of the program's message names */
+    KUI_CAT_ED_TEMPLATE,                /* one of the file's or ui's templates */
+    KUI_CAT_ED_CLASSES,                 /* the file's or ui's classes         */
+    KUI_CAT_ED_ELEMENT,                 /* another element, by its key        */
+};
+/* A hint's flags. Nothing a file gives is read-only; what kui alone
+ * decides (an element's rectangle, its states, the focus) is not a
+ * property: an inspector reads it from kui_meaning and kui_rect_of. */
+#define KUI_CAT_H_STATE   (1u << 0)     /* the person changes it while the app
+                                           runs: the element's message carries
+                                           the new value, the program keeps it
+                                           and gives it back next frame      */
+#define KUI_CAT_H_DERIVED (1u << 1)     /* left out, kui works it out (.derived
+                                           says how): show what kui uses     */
+#define KUI_CAT_H_DATA    (1u << 2)     /* the program's data at run time (a
+                                           list's count, a share's size): a
+                                           designer previews a sample        */
+struct kui_cat_hint {
+    uint8_t     group;                  /* enum kui_cat_group                 */
+    uint8_t     editor;                 /* enum kui_cat_editor                */
+    uint8_t     flags;                  /* KUI_CAT_H_...                      */
+    const char *derived;                /* KUI_CAT_H_DERIVED: from what       */
+};
+/* One message an element sends (with its .msg; KUI_WHAT_ ...). What each
+ * field of kui_msg carries, NULL when it carries nothing. */
+struct kui_cat_message {
+    const char *element;                /* the element's name                 */
+    uint8_t     what;                   /* KUI_WHAT_...                       */
+    const char *when;                   /* what makes it happen               */
+    const char *value;                  /* .value                             */
+    const char *text;                   /* .text                              */
+    const char *last;                   /* .last                              */
+    const char *xy;                     /* .x and .y                          */
+};
+
 /* The lists (static; *count gets their length). */
 const struct kui_cat_element *kui_catalog(uint32_t *count);
+/* One hint per property, in kui_catalog_props' order. */
+const struct kui_cat_hint *kui_catalog_hints(uint32_t *count);
+/* The messages `element` sends (*count of them; none: NULL and 0), or with
+ * element NULL every element's, grouped by element in kui_catalog's order. */
+const struct kui_cat_message *kui_catalog_messages(const char *element, uint32_t *count);
 const struct kui_cat_prop *kui_catalog_props(uint32_t *count);
 /* By name, or NULL. */
 const struct kui_cat_element *kui_catalog_find(const char *name);

@@ -93,6 +93,7 @@ static void catalog_doc(FILE *f)
 {
     uint32_t pc, ec;
     const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    const struct kui_cat_hint *hints = kui_catalog_hints(NULL);
     const struct kui_cat_element *els = kui_catalog(&ec);
     fprintf(f, "# The Kovalen UI catalogue\n\n"
                "Every element a view can hold and every property it can be given, as the\n"
@@ -103,8 +104,8 @@ static void catalog_doc(FILE *f)
                "## Properties\n\n"
                "A layout file writes each as an attribute; \"bindable\" ones may be\n"
                "`{name}`, the program's value each frame.\n\n"
-               "| Property | Value | Default | Bindable | What it is |\n"
-               "|---|---|---|---|---|\n");
+               "| Property | Value | Default | Bindable | Section | What it is |\n"
+               "|---|---|---|---|---|---|\n");
     for (uint32_t i = 0; i < pc; i++) {
         const struct kui_cat_prop *p = &props[i];
         char type[200];
@@ -127,10 +128,19 @@ static void catalog_doc(FILE *f)
         case KUI_CAT_WORDS:  snprintf(type, sizeof type, "any of: %s", p->choices); break;
         default:             snprintf(type, sizeof type, "?"); break;
         }
-        fprintf(f, "| `%s`%s | %s | %s | %s | %s |\n", p->name,
+        static const char *const groups[] = { "?", "identity", "content", "value", "behaviour",
+                                              "layout", "look", "people and agents", "parts" };
+        const struct kui_cat_hint *h = &hints[i];
+        char how[160];
+        snprintf(how, sizeof how, "%s%s%s%s%s", groups[h->group < 9 ? h->group : 0],
+                 (h->flags & KUI_CAT_H_STATE) ? "; the person changes it" : "",
+                 (h->flags & KUI_CAT_H_DATA) ? "; the program's data" : "",
+                 (h->flags & KUI_CAT_H_DERIVED) ? "; left out: " : "",
+                 (h->flags & KUI_CAT_H_DERIVED) ? h->derived : "");
+        fprintf(f, "| `%s`%s | %s | %s | %s | %s | %s |\n", p->name,
                 (p->flags & KUI_CAT_PART) ? " (template parts)" : "", type,
                 p->fallback[0] != '\0' ? p->fallback : "-",
-                (p->flags & KUI_CAT_BINDABLE) ? "yes" : "", p->summary);
+                (p->flags & KUI_CAT_BINDABLE) ? "yes" : "", how, p->summary);
     }
     fprintf(f, "\nLengths: `auto` (as big as the content), `*` or `N*` (a share of the room\n"
                "left), points, or a size token. Edges: `N`, `X,Y` or `L,T,R,B` points.\n"
@@ -157,8 +167,25 @@ static void catalog_doc(FILE *f)
                     (e->flags & KUI_CAT_CHECKABLE) ? "; can be checked" : "");
         if (e->variants != NULL)
             fprintf(f, "- Variants: %s\n", e->variants);
-        if (e->message != NULL)
-            fprintf(f, "- Sends: %s\n", e->message);
+        uint32_t mn;
+        const struct kui_cat_message *ms = kui_catalog_messages(e->name, &mn);
+        static const char *const whats[] = { "PRESS", "ACTIVATE", "EXPAND", "COLLAPSE", "CLOSE",
+            "TOGGLE", "RANGE", "RANGE_ADD", "ALL", "CURRENT", "KEY", "TEXT", "HOVER", "LEAVE",
+            "DOWN", "DRAG", "UP", "WHEEL", "MENU", "CHOSEN", "SAVED", "TASK" };
+        if (mn > 0)
+            fprintf(f, "- Sends (its msg, with .what):\n");
+        for (uint32_t k = 0; k < mn; k++) {
+            fprintf(f, "  - `%s`: %s", ms[k].what < 22 ? whats[ms[k].what] : "?", ms[k].when);
+            if (ms[k].value != NULL)
+                fprintf(f, "; .value %s", ms[k].value);
+            if (ms[k].text != NULL)
+                fprintf(f, "; .text %s", ms[k].text);
+            if (ms[k].last != NULL)
+                fprintf(f, "; .last %s", ms[k].last);
+            if (ms[k].xy != NULL)
+                fprintf(f, "; .x, .y %s", ms[k].xy);
+            fprintf(f, "\n");
+        }
         if (e->states != 0) {
             fprintf(f, "- States:");
             const char *st = kui_catalog_states();
@@ -190,6 +217,65 @@ static void test_catalogue(const char *doc_path)
     uint32_t pc, ec;
     const struct kui_cat_prop *props = kui_catalog_props(&pc);
     const struct kui_cat_element *els = kui_catalog(&ec);
+    /* TK8a: a designer's hints - one per property, each with a section and
+     * an editor that fits its type; derived ones say from what */
+    uint32_t hc;
+    const struct kui_cat_hint *hints = kui_catalog_hints(&hc);
+    CHECK(hc == pc, "%u hints for %u properties", hc, pc);
+    for (uint32_t i = 0; i < pc && i < hc; i++) {
+        const struct kui_cat_hint *h = &hints[i];
+        const struct kui_cat_prop *p = &props[i];
+        CHECK(h->group >= KUI_CAT_G_IDENTITY && h->group <= KUI_CAT_G_PART &&
+              h->editor >= KUI_CAT_ED_NUMBER && h->editor <= KUI_CAT_ED_ELEMENT,
+              "%s: no section or editor", p->name);
+        CHECK((h->group == KUI_CAT_G_PART) == ((p->flags & KUI_CAT_PART) != 0),
+              "%s: the part section is for part-only properties", p->name);
+        CHECK(((h->flags & KUI_CAT_H_DERIVED) != 0) == (h->derived != NULL),
+              "%s: derived, and from what", p->name);
+        bool fits;
+        switch (p->type) {
+        case KUI_CAT_INT:      fits = h->editor == KUI_CAT_ED_NUMBER; break;
+        case KUI_CAT_BOOL:     fits = h->editor == KUI_CAT_ED_TOGGLE; break;
+        case KUI_CAT_LENGTH:   fits = h->editor == KUI_CAT_ED_LENGTH; break;
+        case KUI_CAT_EDGES:    fits = h->editor == KUI_CAT_ED_EDGES; break;
+        case KUI_CAT_COLOR:    fits = h->editor == KUI_CAT_ED_COLOR; break;
+        case KUI_CAT_CHOICE:   fits = h->editor == KUI_CAT_ED_CHOICE; break;
+        case KUI_CAT_WORDS:    fits = h->editor == KUI_CAT_ED_WORDS; break;
+        case KUI_CAT_SHORTCUT: fits = h->editor == KUI_CAT_ED_SHORTCUT; break;
+        case KUI_CAT_TEXT:     fits = h->editor == KUI_CAT_ED_TEXT || h->editor == KUI_CAT_ED_CLASSES;
+                               break;
+        case KUI_CAT_NAME:     fits = h->editor == KUI_CAT_ED_NAME || h->editor == KUI_CAT_ED_MESSAGE ||
+                                      h->editor == KUI_CAT_ED_TEMPLATE ||
+                                      h->editor == KUI_CAT_ED_ELEMENT;
+                               break;
+        default:               fits = false; break;
+        }
+        CHECK(fits, "%s: editor %u doesn't fit type %u", p->name, h->editor, p->type);
+    }
+    /* every element's messages: grouped in the catalogue's order, a known
+     * what, and present exactly for the elements that send something */
+    uint32_t mc;
+    const struct kui_cat_message *msgs = kui_catalog_messages(NULL, &mc);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < ec; i++) {
+        uint32_t n;
+        const struct kui_cat_message *mine = kui_catalog_messages(els[i].name, &n);
+        CHECK((els[i].message != NULL) == (n > 0), "%s: %s, but %u messages listed", els[i].name,
+              els[i].message != NULL ? els[i].message : "sends nothing", n);
+        if (n == 0)
+            continue;
+        CHECK(mine == &msgs[at], "%s's messages out of the catalogue's order", els[i].name);
+        for (uint32_t k = 0; k < n; k++) {
+            CHECK(mine[k].what <= KUI_WHAT_TASK && mine[k].when != NULL,
+                  "%s: a message without a known what or a when", els[i].name);
+            for (uint32_t j = 0; j < k; j++)
+                CHECK(mine[j].what != mine[k].what, "%s: what %u twice", els[i].name,
+                      mine[k].what);
+        }
+        at = (uint32_t)(mine - msgs) + n;
+    }
+    CHECK(at == mc, "%u messages belong to no element", mc - at);
+    CHECK(kui_catalog_messages("nosuch", &mc) == NULL && mc == 0, "no such element");
     CHECK(pc <= 64, "%u properties: more than one bit mask holds", pc);
     for (uint32_t i = 0; i < pc; i++) {
         CHECK(props[i].name != NULL && props[i].summary != NULL && props[i].fallback != NULL,
@@ -1038,6 +1124,65 @@ static void test_person_only(void)
     kui_layout_free(l);
 }
 
+
+/* TK8a: what elements really send is what the catalogue lists. Each input
+ * element a file may hold, alone in a column with a msg, is pressed (as
+ * the program would, kui_act) and its message's what looked up in the
+ * catalogue's list for it. Elements that need a parent of their own (a
+ * tab in tabs, ...) or have no press are counted apart. */
+static void test_messages_listed(void)
+{
+    uint32_t ec;
+    const struct kui_cat_element *els = kui_catalog(&ec);
+    static const struct kui_layout_msg msgs[] = { { "go", 9 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    uint32_t pressed = 0, alone = 0;
+    for (uint32_t i = 0; i < ec; i++) {
+        const struct kui_cat_element *e = &els[i];
+        if (!(e->flags & KUI_CAT_IN_FILES) || !(e->flags & KUI_CAT_INPUT) || e->message == NULL ||
+            !(e->props & (1ull << KUI__P_MSG)))
+            continue;
+        char body[512];
+        snprintf(body, sizeof body,
+                 "<kui-layout version=\"1\">\n<column>\n<%s key=\"x\" msg=\"go\">%s</%s>\n"
+                 "</column>\n</kui-layout>\n", e->name,
+                 e->content == KUI_CAT_LABEL ? "A" : "", e->name);
+        kui_layout *l = NULL;
+        struct kui_layout_error err;
+        if (kui_layout_load(body, strlen(body), &l, &err) != 0) {
+            alone++;                    /* needs its own parent */
+            continue;
+        }
+        kui_ui *ui = new_ui();
+        kui_begin(ui, 300, 200);
+        int r = kui_layout_view(ui, l, &b);
+        kui_end(ui);
+        kui_id id = 0;
+        for (uint32_t n = 0; n < ui->node_count; n++)
+            if (ui->nodes[n].kind == e->kind && ui->nodes[n].part == NULL)
+                id = ui->nodes[n].id;
+        struct kui_msg m;
+        if (r == 0 && id != 0 && kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 0) == 0 &&
+            kui_message(ui, &m)) {
+            pressed++;
+            uint32_t n;
+            const struct kui_cat_message *listed = kui_catalog_messages(e->name, &n);
+            bool found = false;
+            for (uint32_t k = 0; k < n; k++)
+                found |= listed[k].what == m.what;
+            CHECK(found, "%s sent what %u, which the catalogue doesn't list", e->name, m.what);
+            CHECK(m.msg == 9, "%s sent msg %u", e->name, m.msg);
+        } else {
+            alone++;
+        }
+        kui_destroy(ui);
+        kui_layout_free(l);
+    }
+    CHECK(pressed >= 12, "only %u elements pressed (%u not alone)", pressed, alone);
+    if (getenv("KUI_LAYOUT_VERBOSE") != NULL)
+        printf("messages: %u elements pressed, %u need more around them\n", pressed, alone);
+}
+
 static void test_refusals(void)
 {
     REFUSED("", 0, "empty");
@@ -1365,6 +1510,7 @@ int main(int argc, char **argv)
     test_install_all_or_nothing();
     test_install_many();
     test_person_only();
+    test_messages_listed();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);
         return 1;

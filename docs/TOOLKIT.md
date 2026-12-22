@@ -673,6 +673,27 @@ the number of each enum's words). The C header stays written by hand;
 the tests hold it to the catalogue. The Lua and C# bindings (TK6, TK10)
 will be generated from it.
 
+**Added for the designer (TK8a).** `kui_catalog_hints` gives each
+property its section in a property panel (identity, content, value,
+behaviour, layout, look, people and agents, template parts), the editor
+that fits it (a number, a toggle, a length, a colour or token, a choice,
+the program's message names, the templates, the classes, another
+element ...), and three flags: **state** (the person changes it while the
+app runs - checked, open, value, a text box's text: its message carries
+the new value, the program keeps it), **derived** (left out, kui works it
+out, and says from what: a name from the label, a look from the template)
+and **data** (the program's at run time - a list's count, a share's size:
+a designer previews a sample). Nothing a file gives is read-only; what
+kui alone decides (rectangles, states, the focus) is not a property, and
+an inspector reads it from `kui_meaning` and `kui_rect_of`.
+`kui_catalog_messages` lists every message each element sends - its
+`KUI_WHAT_`, what makes it happen, and what `.value`, `.text`, `.last`
+and `.x`/`.y` carry - and KUI_CATALOG.md shows them. The host tests check
+the lists against each other and press every input element a file can
+hold alone, checking that what it sends is listed (it found four old
+one-line descriptions that were wrong: a tab and a nav send 1, a menu
+title 1 or 0, a header the direction).
+
 Layout files are XML, as the owner chose (XAML's way; the other options
 were a block format and an indented one):
 

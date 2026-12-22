@@ -201,6 +201,170 @@ const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
     return props;
 }
 
+/* ----------------------------------------------- hints for a designer -- */
+
+#define H(g, ed, f, d) { KUI_CAT_G_##g, KUI_CAT_ED_##ed, f, d }
+#define ST KUI_CAT_H_STATE
+#define DV KUI_CAT_H_DERIVED
+#define DA KUI_CAT_H_DATA
+
+static const struct kui_cat_hint hints[KUI__P_TOTAL] = {
+    [KUI__P_KEY]         = H(IDENTITY, NAME, 0, NULL),
+    [KUI__P_TEXT]        = H(CONTENT, TEXT, ST, NULL),     /* a text box's: the person's */
+    [KUI__P_TITLE]       = H(CONTENT, TEXT, 0, NULL),
+    [KUI__P_HINT]        = H(CONTENT, TEXT, 0, NULL),
+    [KUI__P_VARIANT]     = H(CONTENT, CHOICE, 0, NULL),
+    [KUI__P_DISABLED]    = H(BEHAVIOUR, TOGGLE, 0, NULL),
+    [KUI__P_CHECKED]     = H(VALUE, TOGGLE, ST, NULL),
+    [KUI__P_OPEN]        = H(VALUE, TOGGLE, ST, NULL),
+    [KUI__P_VALUE]       = H(VALUE, NUMBER, ST, NULL),
+    [KUI__P_MIN]         = H(VALUE, NUMBER, 0, NULL),
+    [KUI__P_MAX]         = H(VALUE, NUMBER, 0, NULL),
+    [KUI__P_STEP]        = H(VALUE, NUMBER, 0, NULL),
+    [KUI__P_WARN_AT]     = H(VALUE, NUMBER, 0, NULL),
+    [KUI__P_DANGER_AT]   = H(VALUE, NUMBER, 0, NULL),
+    [KUI__P_MSG]         = H(BEHAVIOUR, MESSAGE, 0, NULL),
+    [KUI__P_PLACEHOLDER] = H(CONTENT, TEXT, 0, NULL),
+    [KUI__P_MAX_LENGTH]  = H(BEHAVIOUR, NUMBER, 0, NULL),
+    [KUI__P_DETAIL]      = H(CONTENT, TEXT, 0, NULL),
+    [KUI__P_MARK]        = H(CONTENT, CHOICE, 0, NULL),
+    [KUI__P_STATUS]      = H(CONTENT, CHOICE, 0, NULL),
+    [KUI__P_NAME]        = H(ACCESS, TEXT, DV, "its label or text"),
+    [KUI__P_CLASSES]     = H(IDENTITY, CLASSES, 0, NULL),
+    [KUI__P_TEMPLATE]    = H(IDENTITY, TEMPLATE, DV, "the built-in template of its kind and variant"),
+    [KUI__P_WIDTH]       = H(LAYOUT, LENGTH, DV, "its content's width"),
+    [KUI__P_HEIGHT]      = H(LAYOUT, LENGTH, DV, "its content's height"),
+    [KUI__P_MIN_WIDTH]   = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_MAX_WIDTH]   = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_MIN_HEIGHT]  = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_MAX_HEIGHT]  = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_PAD]         = H(LAYOUT, EDGES, 0, NULL),
+    [KUI__P_GAP]         = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_ALIGN_X]     = H(LAYOUT, CHOICE, 0, NULL),
+    [KUI__P_ALIGN_Y]     = H(LAYOUT, CHOICE, 0, NULL),
+    [KUI__P_COLUMNS]     = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_BACKGROUND]  = H(LOOK, COLOR, DV, "its template's, or its classes'"),
+    [KUI__P_BORDER]      = H(LOOK, COLOR, DV, "its template's, or its classes'"),
+    [KUI__P_COLOR]       = H(LOOK, COLOR, DV, "its template's, or its classes'"),
+    [KUI__P_RADIUS]      = H(LOOK, NUMBER, DV, "its template's, or its classes'"),
+    [KUI__P_FONT]        = H(LOOK, CHOICE, DV, "its template's, or its classes'"),
+    [KUI__P_TEXT_ALIGN]  = H(LOOK, CHOICE, 0, NULL),
+    [KUI__P_WRAP]        = H(LAYOUT, TOGGLE, 0, NULL),
+    [KUI__P_CLIP]        = H(LAYOUT, TOGGLE, 0, NULL),
+    [KUI__P_FOCUSABLE]   = H(BEHAVIOUR, TOGGLE, 0, NULL),
+    [KUI__P_LEVEL]       = H(CONTENT, NUMBER, DA, NULL),
+    [KUI__P_PLACEMENT]   = H(LAYOUT, CHOICE, 0, NULL),
+    [KUI__P_ANCHOR]      = H(LAYOUT, ELEMENT, 0, NULL),
+    [KUI__P_AT_X]        = H(LAYOUT, NUMBER, DA, NULL),
+    [KUI__P_AT_Y]        = H(LAYOUT, NUMBER, DA, NULL),
+    [KUI__P_COUNT]       = H(CONTENT, NUMBER, DA, NULL),
+    [KUI__P_ITEM_HEIGHT] = H(LAYOUT, NUMBER, DV, "the body font's line and padding"),
+    [KUI__P_ITEM_WIDTH]  = H(LAYOUT, NUMBER, 0, NULL),
+    [KUI__P_TOOLTIP]     = H(ACCESS, TEXT, 0, NULL),
+    [KUI__P_SHORTCUT]    = H(ACCESS, SHORTCUT, 0, NULL),
+    [KUI__P_MULTI]       = H(BEHAVIOUR, TOGGLE, 0, NULL),
+    [KUI__P_FONT_SIZE]   = H(LOOK, NUMBER, DV, "the font token's size"),
+    [KUI__P_TRACK]       = H(BEHAVIOUR, TOGGLE, 0, NULL),
+    [KUI__P_SHARE]       = H(CONTENT, NUMBER, DA, NULL),
+    [KUI__P_PERSON_ONLY] = H(ACCESS, TOGGLE, 0, NULL),
+    [KUI__P_SOURCE]      = H(PART, CHOICE, 0, NULL),
+    [KUI__P_PART]        = H(PART, WORDS, 0, NULL),
+    [KUI__P_BIND]        = H(PART, WORDS, 0, NULL),
+    [KUI__P_FILL]        = H(PART, CHOICE, 0, NULL),
+    [KUI__P_SHOW]        = H(PART, WORDS, 0, NULL),
+};
+
+const struct kui_cat_hint *kui_catalog_hints(uint32_t *count)
+{
+    if (count != NULL)
+        *count = KUI__P_TOTAL;
+    return hints;
+}
+
+/* ------------------------------------------------- what elements send -- */
+
+/* Each element's messages (kui.h kui_cat_message), in kui_catalog's
+ * order. The host tests drive the elements and check that what they send
+ * is listed here, and that every element with a .message has some. */
+#define M(el, w, when, v, t, l, xy) { el, KUI_WHAT_##w, when, v, t, l, xy }
+#define WIN "where to put the menu, in the window"
+static const struct kui_cat_message messages[] = {
+    M("button", PRESS, "a click, Space or Enter, its shortcut, an agent's press", "its value", NULL, NULL, NULL),
+    M("custom", PRESS, "focusable: a click, Space or Enter", NULL, NULL, NULL, "the pointer, in it"),
+    M("custom", HOVER, "track: the pointer moved over it", NULL, NULL, NULL, "the pointer, in it"),
+    M("custom", LEAVE, "track: the pointer left it", NULL, NULL, NULL, "the pointer, in it"),
+    M("custom", DOWN, "track: the button went down on it", NULL, NULL, "1, or 2 for a double-click", "the pointer, in it"),
+    M("custom", DRAG, "track: moved with the button held", NULL, NULL, NULL, "the pointer, in it (may be outside)"),
+    M("custom", UP, "track: let go", "1 over it, 0 elsewhere or the window lost the keys", NULL, NULL, "the pointer, in it"),
+    M("custom", WHEEL, "track: the wheel over it", "lines, + down", NULL, NULL, "the pointer, in it"),
+    M("custom", MENU, "track: a right-click, the Menu key, Shift+F10", "0", NULL, NULL, WIN),
+    M("checkbox", PRESS, "a click, Space", "what it is to become: 1 checked, 0 not", NULL, NULL, NULL),
+    M("switch", PRESS, "a click, Space", "what it is to become: 1 on, 0 off", NULL, NULL, NULL),
+    M("radio", PRESS, "a click, Space", "1", NULL, NULL, NULL),
+    M("link", PRESS, "a click, Enter", "its value", NULL, NULL, NULL),
+    M("slider", PRESS, "dragged, clicked on the track, or keys", "the new value, on a step", NULL, NULL, NULL),
+    M("segment", PRESS, "a click, Space", "1", NULL, NULL, NULL),
+    M("field", PRESS, "each edit; Enter", "KUI_EDIT_CHANGED, or KUI_EDIT_SUBMIT on Enter", "the text (text_len bytes)", NULL, NULL),
+    M("password", PRESS, "each edit; Enter (never an agent)", "KUI_EDIT_CHANGED, or KUI_EDIT_SUBMIT on Enter", "the text (text_len bytes; wiped after the frame)", NULL, NULL),
+    M("textarea", PRESS, "each edit", "KUI_EDIT_CHANGED", "the text (text_len bytes)", NULL, NULL),
+    M("spinbox", PRESS, "Enter, leaving it, Up or Down, a chevron", "the new value", NULL, NULL, NULL),
+    M("list", PRESS, "a click, the arrow keys", "the item chosen (and current)", NULL, NULL, NULL),
+    M("list", ACTIVATE, "Enter on the item, a double-click", "the item", NULL, NULL, NULL),
+    M("list", EXPAND, "a tree: Right on a closed item", "the item", NULL, NULL, NULL),
+    M("list", COLLAPSE, "a tree: Left on an open item", "the item", NULL, NULL, NULL),
+    M("list", TOGGLE, "multi: Ctrl+click, Space", "the item, in or out of the choice", NULL, NULL, NULL),
+    M("list", RANGE, "multi: Shift+click, Shift+arrows", "where the range started", NULL, "where it ends", NULL),
+    M("list", RANGE_ADD, "multi: Ctrl+Shift+click", "where the range started", NULL, "where it ends", NULL),
+    M("list", ALL, "multi: Ctrl+A", "0", NULL, NULL, NULL),
+    M("list", CURRENT, "multi: Ctrl+arrows", "the new current item (the choice stays)", NULL, NULL, NULL),
+    M("list", MENU, "the Menu key, Shift+F10", "the chosen item, -1 none", NULL, NULL, WIN),
+    M("item", PRESS, "a click (the list's message when it has none)", "its index", NULL, NULL, NULL),
+    M("item", MENU, "a right-click (the list's message)", "its index", NULL, NULL, WIN),
+    M("header", PRESS, "a click", "the direction asked for: 1 descending, 0 ascending", NULL, NULL, NULL),
+    M("cell", PRESS, "a click", "its value", NULL, NULL, NULL),
+    M("disclosure", PRESS, "a click, Space", "what it is to become: 1 open, 0 shut", NULL, NULL, NULL),
+    M("layer", CLOSE, "Esc, a click outside it; a toast: a click on it", NULL, NULL, NULL, NULL),
+    M("menu-item", PRESS, "a click, Enter, its shortcut", "its value", NULL, NULL, NULL),
+    M("menu-title", PRESS, "a click, Alt and its letter", "1 open it, 0 close it", NULL, NULL, NULL),
+    M("dropdown", PRESS, "a click, Space", "1 open its list, 0 close it", NULL, NULL, NULL),
+    M("tab", PRESS, "a click, the arrow keys", "1", NULL, NULL, NULL),
+    M("nav", PRESS, "a click", "1", NULL, NULL, NULL),
+    M("splitter", PRESS, "dragged, or the arrow keys", "the pane before it, in points", NULL, NULL, NULL),
+    M("crumb", PRESS, "a click", "its value (which step)", NULL, NULL, NULL),
+    M("calendar", PRESS, "the arrow keys, Page Up/Down", "the date (kui_date)", NULL, NULL, NULL),
+    M("day", PRESS, "a click (the calendar's message when it has none)", "its date (kui_date)", NULL, NULL, NULL),
+    M("swatch", PRESS, "a click", "its value", NULL, NULL, NULL),
+    M("command", PRESS, "its shortcut, an agent's press", "its value", NULL, NULL, NULL),
+    M("sharebar", PRESS, "a click on a share, the arrow keys", "the share's place", NULL, NULL, NULL),
+    M("sharebar", MENU, "the Menu key, Shift+F10", "the chosen share's place, -1 none", NULL, NULL, WIN),
+    M("share", MENU, "a right-click (its bar's message)", "its place", NULL, NULL, WIN),
+    M("expander", PRESS, "a click on its title, Space", "what it is to become: 1 open, 0 shut", NULL, NULL, NULL),
+    M("dialog", CLOSE, "Esc", NULL, NULL, NULL, NULL),
+    M("menu", CLOSE, "Esc, a click outside it", NULL, NULL, NULL, NULL),
+    M("infobar", PRESS, "its close button (close_msg)", "0", NULL, NULL, NULL),
+    M("time-picker", PRESS, "Enter, leaving it, Up or Down, a chevron", "the new time, minutes after midnight", NULL, NULL, NULL),
+};
+
+const struct kui_cat_message *kui_catalog_messages(const char *element, uint32_t *count)
+{
+    uint32_t total = sizeof messages / sizeof messages[0];
+    if (element == NULL) {
+        if (count != NULL)
+            *count = total;
+        return messages;
+    }
+    uint32_t first = total, n = 0;
+    for (uint32_t i = 0; i < total; i++)
+        if (strcmp(messages[i].element, element) == 0) {
+            if (first == total)
+                first = i;
+            n++;
+        }
+    if (count != NULL)
+        *count = n;
+    return n > 0 ? &messages[first] : NULL;
+}
+
 /* -------------------------------------------------------- the elements -- */
 
 #define SIZE   (B(WIDTH) | B(HEIGHT) | B(MIN_WIDTH) | B(MAX_WIDTH) | B(MIN_HEIGHT) | B(MAX_HEIGHT))
@@ -306,10 +470,11 @@ static const struct kui_cat_element elements[] = {
       ID | SIZE | STYLED | BOXL | B(VALUE) | B(CHECKED) | B(LEVEL),
       KUI_ST_HOT | KUI_ST_CHECKED | KUI_ST_AWAY, "a list's row or tile"),
     E("header", KUI_HEADER, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "columnheader",
-      "ascending descending", "pressed: its value", CTRL | B(TEXT) | B(CHECKED) | B(VARIANT) |
+      "ascending descending", "pressed: the direction asked for", CTRL | B(TEXT) | B(CHECKED) | B(VARIANT) |
       B(VALUE), ST_CHECK, "a column header that sorts (checked: sorted by it)"),
-    E("cell", KUI_CELL, KUI_CAT_CHILDREN, INP | CHK, "cell", NULL, NULL,
-      ID | SIZE | STYLED | BOXL | B(CHECKED), KUI_ST_CHECKED, "a data grid's cell"),
+    E("cell", KUI_CELL, KUI_CAT_CHILDREN, INP | CHK, "cell", NULL, "pressed (with a msg): its value",
+      ID | SIZE | STYLED | BOXL | B(CHECKED) | B(MSG) | B(VALUE), KUI_ST_CHECKED,
+      "a data grid's cell"),
     E("disclosure", KUI_DISCLOSURE, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "disclosure",
       "plain header", "pressed: !checked", CTRL | B(TEXT) | B(CHECKED) | B(VARIANT), ST_CHECK,
       "a fold chevron (header: with its label, an expander's)"),
@@ -321,16 +486,16 @@ static const struct kui_cat_element elements[] = {
       "plain submenu choice", "pressed: its value", CTRL | B(TEXT) | B(DETAIL) | B(CHECKED) |
       B(VARIANT) | B(MARK) | B(VALUE), ST_CHECK, "a menu's row"),
     E("menu-title", KUI_MENU_TITLE, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "menutitle", NULL,
-      "pressed: its value", CTRL | B(TEXT) | B(CHECKED) | B(VALUE), ST_CHECK,
+      "pressed: 1 open, 0 close", CTRL | B(TEXT) | B(CHECKED) | B(VALUE), ST_CHECK,
       "a menu bar's title (checked: its menu is open)"),
     E("dropdown", KUI_DROPDOWN, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "dropdown", NULL,
       "pressed: the program opens its list", CTRL | B(TEXT) | B(CHECKED), ST_CHECK,
       "a closed drop-down: its text is the value"),
     E("tab", KUI_TAB, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "tab", "plain page",
-      "pressed: its value", CTRL | B(TEXT) | B(CHECKED) | B(VARIANT) | B(VALUE), ST_CHECK,
+      "pressed: 1", CTRL | B(TEXT) | B(CHECKED) | B(VARIANT) | B(VALUE), ST_CHECK,
       "a tab (page: joins the page under it)"),
     E("nav", KUI_NAV, KUI_CAT_LABEL, CTL | INP | CHK | FILE_, "navitem", NULL,
-      "pressed: its value", CTRL | B(TEXT) | B(CHECKED) | B(MARK) | B(VALUE), ST_CHECK,
+      "pressed: 1", CTRL | B(TEXT) | B(CHECKED) | B(MARK) | B(VALUE), ST_CHECK,
       "a sidebar's item (checked: you are here)"),
     E("splitter", KUI_SPLITTER, KUI_CAT_EMPTY, CTL | INP | FILE_, "separator", "columns rows",
       "dragged or keyed: the new size", CTRL | RANGE | B(VARIANT), ST_PRESS,
@@ -356,7 +521,8 @@ static const struct kui_cat_element elements[] = {
       B(FONT), KUI_ST_FOCUSED,
       "shares side by side, each as wide as its share (at least item-width points, 0: 46): "
       "Disks' partition map"),
-    E("share", KUI_SHARE, KUI_CAT_CHILDREN, INP | CHK | FILE_, "share", "used free", NULL,
+    E("share", KUI_SHARE, KUI_CAT_CHILDREN, INP | CHK | FILE_, "share", "used free",
+      "its bar's message: a right-click asks for a menu",
       ID | SIZE | STYLED | B(PAD) | B(ALIGN_X) | B(ALIGN_Y) | B(SHARE) | B(CHECKED) |
       B(VARIANT) | B(COLOR) | B(VALUE) | B(MAX),
       KUI_ST_HOT | KUI_ST_CHECKED,
