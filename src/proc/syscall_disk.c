@@ -170,8 +170,10 @@ static int64_t homes_recovery_op(uint64_t a, uint64_t b, const struct cred *who)
      * pointer must not lose the new key after the old one stopped. */
     if (copy_to_user((void *)b, &key, sizeof key) < 0)
         return -EFAULT;
-    if (copy_from_user(&req, (const void *)a, sizeof req) < 0)
+    if (copy_from_user(&req, (const void *)a, sizeof req) < 0) {
+        secure_zero(&req, sizeof req);  /* a copy that faulted part way */
         return -EFAULT;
+    }
     int err = homes_sys_recovery(who, &req, &key);
     secure_zero(&req, sizeof req);
     if (err == 0 && copy_to_user((void *)b, &key, sizeof key) < 0)
@@ -195,8 +197,10 @@ static int64_t homes_release_op(uint64_t a, const struct cred *who)
 static int64_t homes_attach_op(uint64_t a, const struct cred *who)
 {
     struct disk_homes_request req;
-    if (copy_from_user(&req, (const void *)a, sizeof req) < 0)
+    if (copy_from_user(&req, (const void *)a, sizeof req) < 0) {
+        secure_zero(&req, sizeof req);  /* a copy that faulted part way */
         return -EFAULT;
+    }
     int err = homes_sys_attach(who, &req);
     secure_zero(&req, sizeof req);
     return err;

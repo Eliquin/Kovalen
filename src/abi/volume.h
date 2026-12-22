@@ -43,8 +43,9 @@
  * device's file system at `path`, an existing empty folder or a new
  * /NAME (fs/storage.c's rules), for root's `mount DEVICE DIRECTORY`.
  * VOLUME_UNMOUNT (root only, never an agent) unmounts whatever file
- * system is mounted at `path` without marking it ejected (automount may
- * mount a USB drive again; VOLUME_EJECT is the person's way): -EBUSY files
+ * system is mounted at `path`, and it stays unmounted (automount skips
+ * the device) until it is mounted again or plugged in again - what a
+ * person who typed `umount` expects (fs/storage.c storage_unmount): -EBUSY files
  * open there or the logged-in person's home, -EINVAL nothing mounted
  * there.
  *

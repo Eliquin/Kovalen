@@ -2764,6 +2764,19 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
       root's and refuses agents (-EACCES). Each program has its
       self-test in `commands_test.c`; new KTESTs for boot check, memtest
       and the disk manager's exFAT/ext4 paths.
+    Reviewed by a fresh agent (security, 22 December 2026), every claim
+    checked against the code: VOLUME_UNMOUNT's doc said the device is
+    not marked ejected while the code (on purpose, as the shell's
+    `umount`) marks it: the doc is fixed; SYS_ACCOUNT ignored its fifth
+    register and cut the op to 32 bits: both refused now, with
+    `abiprobe reserved` rows; DISK_HOMES_RECOVERY/ATTACH left a part-
+    copied password on the stack when the copy faulted: wiped now; the
+    ACCOUNT_DELETE race with a login is K496; the idle-time leak K473
+    leaves is K494. True and accepted for root: memtest takes all free
+    memory but its reserve, the allocator check holds every lock, an
+    ext4 check may take about 150 MiB of kernel heap (each bounded and
+    refused cleanly). Noted for the owner: a person's `su` may send
+    SIGKILL to the root program it started (as Ctrl+C does on Unix).
     Left in the rescue console for now: `image` and `recover` (K491).
     The kernel shell's copies stay until stage 5 cuts it down.
     Not yet wired: the Terminal and console still start the kernel shell
@@ -3216,6 +3229,7 @@ confirming.
 | K492 | Kovalen can't make exFAT volumes (`disk format PART exfat` is refused with that reason; FAT32 and ext4 are offered). An exFAT formatter (boot region with its checksum, FAT, bitmap, upcase table) would let big USB drives hold files over 4 GiB | G8d stage 4 | open |
 | K493 | The app test runner (src/proc/app_selftest_test.c) took only the first 8 packages in the test disk's extapps and passed over the rest without a word. **Fixed:** up to PACKAGES_MAX (64) packages, the list on the heap; the whole folder is read, and a package beyond the limit (or with a path too long) fails the test with its name in the log, never skipped; a folder that can't be read to its end fails too. KTEST `app_runner_counts_the_packages_it_cannot_test` | CLAUDE.md small debt | fixed (debt pass, December 2026) |
 | K494 | HWINFO_INTERRUPTS' idle durations (cpu_idle[].sleep_us, tickless_us) and HWINFO_WAKEUPS' per-CPU counters stay exact for anyone: on an idle machine they step when a key press wakes a processor. Rounding does not hide that moment; a kept answer would (as HWINFO_RANDOM's), but System Monitor's rates come from its own clock, so the answer would need its own time stamp first | K473 | open |
+| K496 | ACCOUNT_DELETE checks "not the person logged in" (session_user), then deletes the account and (with ACCOUNT_DELETE_HOME) its home, with no lock over the three: a login in between could have its home deleted under it. Root only and a narrow window; hold the session's login lock across the check and the delete (fresh review, G8d stage 4) | G8d stage 4 | open |
 | K479 | Only `fetch` and apps through the SDK use TLS; musl's own `getaddrinfo`/BSD-socket programs (a ported curl, say) would need kv_tls's BIO over a BSD socket - kv_tls_start takes a Kovalen socket handle today | TLS (G7c) | later |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 

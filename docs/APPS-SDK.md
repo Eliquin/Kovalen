@@ -104,6 +104,7 @@ old program's leftovers being read as one:
   that is frozen as it is (K461):
   * **refused** with `-EINVAL`: `SYS_HWINFO` (the fifth register),
     `SYS_DISK`, `SYS_STATS` and `SYS_VOLUME` (the fourth and fifth),
+    `SYS_ACCOUNT` (the fifth, and an operation above 32 bits),
     `SYS_INPUT_CONFIG` (the third to the fifth), and every operation of
     `SYS_AUDIO`, `SYS_LINK` and `SYS_POWER_POLICY`; `SYS_CLOCK`'s
     `CLOCK_OP_SET`, `CLOCK_OP_ZONE` and `CLOCK_OP_SET_ZONE`;

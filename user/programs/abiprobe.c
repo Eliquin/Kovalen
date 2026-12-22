@@ -624,6 +624,12 @@ static const struct zero_case zero_cases[] = {
     /* abi/volume.h (K461): the fourth and fifth registers */
     ZA("VOLUME_LIST a4", SYS_VOLUME, 3, 0, VOLUME_LIST, P(z_out), 8, 1),
     ZA("VOLUME_LIST a5", SYS_VOLUME, 4, 0, VOLUME_LIST, P(z_out), 8, 0, 1),
+    /* SYS_ACCOUNT (abi/syscall.h, G8d stage 4): the fifth register, and an
+     * op with high bits that must not alias a real one */
+    ZA("ACCOUNT_STATUS a5", SYS_ACCOUNT, 4, 0,
+       ACCOUNT_STATUS, 0, P(z_out), sizeof(struct account_status), 1),
+    ZA("ACCOUNT_STATUS op high bits", SYS_ACCOUNT, 0, ACCOUNT_STATUS,
+       ACCOUNT_STATUS | (1ull << 32), 0, P(z_out), sizeof(struct account_status)),
     /* abi/disk.h */
     ZA("DISK_STATUS b", SYS_DISK, 2, 0, DISK_STATUS, P(z_out), 1),
     ZA("DISK_REFRESH a", SYS_DISK, 1, 0, DISK_REFRESH, 1, 0),

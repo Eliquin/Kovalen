@@ -456,7 +456,11 @@ static int64_t sys_login(uint64_t op, uint64_t name, uint64_t password, uint64_t
 static int64_t sys_account(uint64_t op, uint64_t request, uint64_t out, uint64_t out_size,
                            uint64_t a5)
 {
-    (void)a5;
+    /* Unused registers must be zero and the op must fit (K461's rule,
+     * docs/APPS-SDK.md): a later version may give them a meaning, and an
+     * op with high bits set must not alias a real one. */
+    if (a5 != 0 || op > UINT32_MAX)
+        return -EINVAL;
     return account_sys(process_current(), (uint32_t)op, request, out, out_size);
 }
 
