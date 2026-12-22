@@ -458,7 +458,10 @@ static bool console_forced_change(const char *name, const char *old_password)
  * for the console and the login screen. Under the login gate (K496), and
  * only while the account still exists with the uid its password check
  * gave: a delete that ran after that check (the account gone, or a new
- * one made with its name) wins, and the login is refused (false). Root
+ * one made with its name) wins, and the login is refused (false). The
+ * uid is enough to tell a new account of the same name from the old
+ * one because accountk never gives a uid twice (K499: the accounts
+ * file keeps the next uid; it only grows). Root
  * can't be deleted, and in the rescue console's recovery it may not be
  * in the directory yet: not looked up.
  */

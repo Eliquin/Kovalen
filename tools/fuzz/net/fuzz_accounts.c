@@ -13,8 +13,9 @@
  *         - what it accepts has root (uid 0, gid 0), people with valid
  *           names, numbers 1000-65533 and gid = uid, no name or number
  *           twice;
- *         - format then parse gives back exactly the same accounts, and
- *           formatting again gives the same bytes;
+ *         - format then parse gives back exactly the same accounts and
+ *           next uid (K499: past every uid in the file), and formatting
+ *           again gives the same bytes;
  *         - accounts_salvage keeps only lines that keep every rule,
  *           never root's, never a name or number twice;
  *         - read through accountk's start, a refused file FAILS CLOSED
@@ -185,16 +186,22 @@ static int check_root_password(const char *password)
 static void fuzz_file(const uint8_t *data, size_t size)
 {
     static struct accountk_account list[ACCOUNT_LIST_MAX], again[ACCOUNT_LIST_MAX];
-    int err = accounts_parse((const char *)data, size, list);
+    uint32_t next = 0, next2 = 0;
+    int err = accounts_parse((const char *)data, size, list, &next);
     CHECK(err == 0 || err == -EINVAL);
     if (err == 0) {
         check_accepted(list);
+        /* K499: the next uid is past every uid in the file. */
+        CHECK(next >= ACCOUNT_SVC_PEOPLE_FIRST && next <= ACCOUNT_SVC_PEOPLE_LAST + 1);
+        for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
+            CHECK(!list[i].used || list[i].uid < next);
         static char text[ACCOUNT_SVC_FILE_MAX * 2], text2[ACCOUNT_SVC_FILE_MAX * 2];
-        size_t n = accounts_format(list, text, sizeof text);
+        size_t n = accounts_format(list, next, text, sizeof text);
         CHECK(n < sizeof text);
-        CHECK(accounts_parse(text, n, again) == 0);
+        CHECK(accounts_parse(text, n, again, &next2) == 0);
         CHECK(memcmp(list, again, sizeof list) == 0);
-        size_t n2 = accounts_format(again, text2, sizeof text2);
+        CHECK(next2 == next);
+        size_t n2 = accounts_format(again, next2, text2, sizeof text2);
         CHECK(n2 == n && memcmp(text, text2, n) == 0);
     }
 

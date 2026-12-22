@@ -84,12 +84,20 @@ struct accountk_account {
     uint8_t  salt[ACCOUNTK_SALT];
     uint8_t  hash[ACCOUNTK_HASH];
 };
-int    accounts_parse(const char *text, size_t size, struct accountk_account *out);
+/* The file into `out` (ACCOUNT_LIST_MAX): 0, or -EINVAL (refused whole).
+ * *next_uid_out (may be NULL): the uid the next account gets - the
+ * file's next-uid line or one past its highest uid, whichever is higher
+ * (K499: never a uid given before). */
+int    accounts_parse(const char *text, size_t size, struct accountk_account *out,
+                      uint32_t *next_uid_out);
 /* A damaged file's whole lines (G8): every line that keeps the rules on
  * its own, root's left out, a name or number twice left out both times.
  * `out` holds ACCOUNT_LIST_MAX; returns how many. */
 size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out);
-size_t accounts_format(const struct accountk_account *list, char *out, size_t size);
+/* The file's text: the next-uid line says `next` (or one past the
+ * highest uid in `list`, if that is higher). */
+size_t accounts_format(const struct accountk_account *list, uint32_t next, char *out,
+                       size_t size);
 /* Does `text` end with the file's end line, which only a whole file has
  * (K426: a first save cut short is a prefix)? */
 bool   accounts_complete(const char *text, size_t size);

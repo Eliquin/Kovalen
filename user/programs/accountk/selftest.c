@@ -457,6 +457,63 @@ static void test_reset_root(void)
     CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_MUST_CHANGE), "and must be changed");
 }
 
+/* K499: a uid is never given twice. Deleting the newest account and
+ * making one of its name gives another uid (so a login whose password
+ * was checked for the old one is refused at the kernel's commit), after
+ * a restart too; an older file without the next-uid line starts from
+ * its highest uid + 1; and when the numbers are used up, no account. */
+static void test_uids_are_never_given_twice(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuida", "one", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "two", NULL), 0);
+    uint32_t b = answer.uid;
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "again", NULL), 0);
+    uint32_t b2 = answer.uid;
+    CHECK(b2 > b, "made again, ktuidb gets a new uid (%u, was %u)", b2, b);
+    char line[32];
+    snprintf(line, sizeof line, "# next-uid %u\n", b2 + 1);
+    CHECK(store_has(line), "the file keeps the next uid");
+    /* A restart reads it: deleted again, then made again, still new. */
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "third", NULL), 0);
+    CHECK(answer.uid == b2 + 1, "after a restart, %u (not %u again)", answer.uid, b2);
+
+    /* An older file (no next-uid line) is read; the next is highest + 1. */
+    static const char old[] =
+        "root:0:0:default::\n"
+        "alice:1004:1004:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n";
+    start(0);
+    memcpy(store, old, sizeof old - 1);
+    store_size = (int64_t)(sizeof old - 1);
+    accounts_reload(true);
+    CHECK(listed("alice") != NULL, "an older file is read");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidc", "x", NULL), 0);
+    CHECK_EQ(answer.uid, 1005u);
+    CHECK(store_has("# next-uid 1006\n"), "and the line is written from then on");
+
+    /* The numbers used up: -ENOSPC, nothing written. */
+    static const char full[] = "# next-uid 65534\nroot:0:0:default::\n";
+    start(0);
+    memcpy(store, full, sizeof full - 1);
+    store_size = (int64_t)(sizeof full - 1);
+    accounts_reload(true);
+    size_t writes = store_writes;
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+    CHECK_EQ(store_writes, writes);
+    static const char last[] = "# next-uid 65533\nroot:0:0:default::\n";
+    memcpy(store, last, sizeof last - 1);
+    store_size = (int64_t)(sizeof last - 1);
+    accounts_reload(true);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), 0);
+    CHECK_EQ(answer.uid, 65533u);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidd", NULL, NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+}
+
 static const char *const bad_files[] = {
     "",                                                 /* no root            */
     "root:0:0:default::\nroot:0:0:default::\n",         /* twice              */
@@ -477,23 +534,29 @@ static const char *const bad_files[] = {
     "root:0:0:default::x\n",                            /* seven fields       */
     "root:0:0:default:\n",                              /* five               */
     "root:0:0:default::\nbob:99999999999:1:1:x:y\n",    /* a number too big   */
+    "# next-uid 999\nroot:0:0:default::\n",             /* K499: not a person's */
+    "# next-uid 65535\nroot:0:0:default::\n",           /* past the last + 1  */
+    "# next-uid \nroot:0:0:default::\n",                /* no number          */
+    "# next-uid 1000x\nroot:0:0:default::\n",           /* not a number       */
+    "# next-uid 1000\n# next-uid 1001\nroot:0:0:default::\n",   /* twice    */
 };
 
 static void test_the_file_is_read_strictly(void)
 {
     static struct accountk_account list[ACCOUNT_LIST_MAX];
     for (size_t i = 0; i < sizeof bad_files / sizeof bad_files[0]; i++)
-        CHECK_EQ(accounts_parse(bad_files[i], strlen(bad_files[i]), list), -EINVAL);
+        CHECK_EQ(accounts_parse(bad_files[i], strlen(bad_files[i]), list, NULL), -EINVAL);
     static const char nul[] = "root:0:0:\0default::\n";
-    CHECK_EQ(accounts_parse(nul, sizeof nul - 1, list), -EINVAL);
+    CHECK_EQ(accounts_parse(nul, sizeof nul - 1, list, NULL), -EINVAL);
 
     /* What accountk writes it reads back, the same. */
     start(0);
     ask(ACCOUNT_REQ_CREATE, "ktalice", "one", NULL);
     ask(ACCOUNT_REQ_CREATE, "ktbob", "two", NULL);
-    CHECK_EQ(accounts_parse(store, (size_t)store_size, list), 0);
+    uint32_t next = 0;
+    CHECK_EQ(accounts_parse(store, (size_t)store_size, list, &next), 0);
     static char again[ACCOUNT_SVC_FILE_MAX];
-    size_t n = accounts_format(list, again, sizeof again);
+    size_t n = accounts_format(list, next, again, sizeof again);
     CHECK(n == (size_t)store_size && memcmp(again, store, n) == 0, "format(parse(file)) = file");
     /* K426: only a whole file ends with the end line; a prefix that ends
      * between two lines still parses. */
@@ -501,12 +564,12 @@ static void test_the_file_is_read_strictly(void)
     const char *bob = strstr(store, "ktbob:");
     if (bob != NULL) {
         size_t prefix = (size_t)(bob - store);
-        CHECK_EQ(accounts_parse(store, prefix, list), 0);
+        CHECK_EQ(accounts_parse(store, prefix, list, NULL), 0);
         CHECK(!accounts_complete(store, prefix), "a prefix between two lines is not complete");
     }
     CHECK(!accounts_complete(store, (size_t)store_size - 1), "nor one byte short");
     static const char crlf[] = "# comment\r\n\r\nroot:0:0:default::\r\n";
-    CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list), 0);
+    CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list, NULL), 0);
 
     /* A full table: no more. */
     start(0);
@@ -1073,6 +1136,7 @@ int accountk_selftest(void)
     test_the_store();
     test_reset_root();
     test_the_file_is_read_strictly();
+    test_uids_are_never_given_twice();
     test_requests_from_a_broken_kernel();
     test_fail_closed();
     test_unreadable();
