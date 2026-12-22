@@ -82,6 +82,7 @@
 #include "abi/accountservice.h"
 #include "abi/pipe.h"
 #include "abi/socket.h"
+#include "abi/input.h"
 #include "input/input.h"
 #include "session/session.h"
 
@@ -478,6 +479,10 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
      * (a review found every call above refused for the value 14). */
     case SYS_SOCKET:
         return op != SOCKET_LIST;
+    /* Who has the keyboard, as an agent may see it (K437: the state, no
+     * other program's pid or name; proc/syscall_input.c owner_for_agent). */
+    case SYS_INPUT_CONFIG:
+        return op == INPUT_CONFIG_GET_OWNER;
     case SYS_CLOCK:
         return op == CLOCK_OP_GET || op == CLOCK_OP_RESOLUTION || op == CLOCK_OP_SLEEP ||
                op == CLOCK_OP_ZONE;

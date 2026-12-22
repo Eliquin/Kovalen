@@ -486,16 +486,52 @@ bool ps2_send_async(int port, uint8_t byte)
     return ok;
 }
 
+/* How long ps2_inject waits for the byte before it to be read. A byte is
+ * read within microseconds of its interrupt; 100 ms only bounds a stuck
+ * controller. */
+#define INJECT_DRAIN_MS 100u
+
+/*
+ * Wait until the controller's output buffer is empty: every byte injected
+ * (or sent by the device) before has been read by the interrupt handler.
+ * Not under ps2_lock and only with interrupts on, so the handler can run
+ * here too (legacy IRQ 1 and 12 come to the boot processor alone). false
+ * if it stayed full; with interrupts off nothing can empty it, so true
+ * at once (the caller then takes its chance, as before).
+ */
+static bool wait_output_drained(void)
+{
+    if (!interrupts_enabled())
+        return true;
+    uint64_t deadline = timer_uptime_ms() + INJECT_DRAIN_MS;
+    while (port_in(STATUS_PORT) & STATUS_OUTPUT_FULL) {
+        if (timer_uptime_ms() > deadline)
+            return false;
+        cpu_relax();
+    }
+    return true;
+}
+
 /*
  * Tests and benchmarks: make the controller deliver `byte` as if the
  * device on `port` had sent it - commands 0xD2 and 0xD3 put it in the
  * output buffer and raise the port's interrupt, so it takes exactly the
  * path a real key or mouse byte takes (QEMU's 8042 and real ones both
  * have them). false if the controller stayed busy.
+ *
+ * It first waits for the byte before it to be read (K435). A real device
+ * never sends into a full buffer - the controller holds its clock - but
+ * 0xD2/0xD3 write into it whatever it holds: QEMU's 8042 keeps one
+ * pending byte beside the buffer and the next one overwrites it. With
+ * several processors the interrupt is handled on the boot processor while
+ * a test on another injects back to back, so AA 00 05 00 could arrive as
+ * AA 00 and look like a mouse reset.
  */
 bool ps2_inject(int port, uint8_t byte)
 {
     if (!ps2_port_exists(port))
+        return false;
+    if (!wait_output_drained())
         return false;
     uint64_t flags = spin_lock_irqsave(&ps2_lock);
     bool ok = controller_command(port == PS2_KEYBOARD ? CMD_WRITE_PORT1_OUTPUT

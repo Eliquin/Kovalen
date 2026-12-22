@@ -442,6 +442,36 @@ int futex_wake(struct address_space *space, uintptr_t address, uint32_t count)
     return futex_wake_mask(space, address, count, FUTEX_BITSET_ALL);
 }
 
+int futex_name_of(struct address_space *space, uintptr_t address, struct futex_name *out)
+{
+    out->object = NULL;
+    out->offset = 0;
+    out->shared = false;
+    if (!address_ok(address))
+        return -EINVAL;
+    struct key_holder holder;
+    key_find(space, address, &holder);
+    if (holder.kind != FUTEX_KEY_PRIVATE) {
+        out->object = holder.key.object;
+        out->offset = holder.key.offset;
+        out->shared = true;
+    }
+    key_release(&holder);               /* the name keeps no reference (futex.h) */
+    return 0;
+}
+
+int futex_wake_name(const struct futex_name *name, uint32_t count)
+{
+    if (!name->shared)
+        return 0;
+    struct futex_key key = { .object = name->object, .offset = name->offset };
+    struct futex_bucket *b = bucket_for(&key);
+    uint64_t flags = spin_lock_irqsave(&b->lock);
+    int woken = wake_locked(b, &key, count, FUTEX_BITSET_ALL);
+    spin_unlock_irqrestore(&b->lock, flags);
+    return woken;
+}
+
 int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
                   uint32_t requeue, uintptr_t to, bool compare, uint32_t expected)
 {

@@ -62,8 +62,10 @@
  *                   thread still runs. The kernel log says so, once per
  *                   program, with the program and the address (G4b). A
  *                   sleeper on a word in SHARED memory that was unmapped
- *                   is not reached that way (its futex was named by the
- *                   object, see below): it waits for its timeout.
+ *                   is reached too (K464): the kernel remembers which
+ *                   object the word was in when the clear_id was set, and
+ *                   wakes that object's futex as well (see below for how
+ *                   futexes in shared memory are named).
  *       This is what musl's pthread_create needs (Linux's clone with
  *       CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID). The same errors as
  *       THREAD_CREATE, -EFAULT for an unwritable set_id, -EINVAL for a

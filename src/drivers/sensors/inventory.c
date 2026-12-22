@@ -182,6 +182,9 @@ int inventory_nvme(uint32_t index, struct hwinfo_nvme *out)
 void inventory_interrupts(struct hwinfo_interrupts *out)
 {
     idt_irq_counts(out->irq, &out->spurious, &out->handled_mask);
+    /* Version 4: when cpu_idle[] below is read (a kept copy for anyone
+     * but root carries its own moment: syscall_hwinfo.c). */
+    out->idle_sampled_us = timer_uptime_ns() / 1000;
     uint32_t n = 0;
     for (uint32_t i = 0; i < MAX_CPUS && n < HWINFO_CPUS_MAX; i++) {
         struct cpu *c = cpu_at(i);

@@ -4,6 +4,8 @@
  *   - the event ring keeps the newest, oldest first, when it wraps;
  *   - the answers: HWINFO_WATCHDOG, and HWINFO_INTERRUPTS version 2 with
  *     every source (and version 1 for a program that asks for less);
+ *   - who sees what: interrupt and wake-up counts coarse for anyone but
+ *     root (K473, K494), the idle times a kept copy (K494);
  *   - an interrupt storm, faked with self-IPIs on a pool vector;
  *   - a hung kernel thread, made here, reported once with its wait;
  *   - a soft lockup: this thread spinning with preemption off;
@@ -101,8 +103,10 @@ KTEST(watchdog_and_interrupt_sources_answers)
     KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V1_SIZE), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V2_SIZE - 1), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V2_SIZE), 2);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts) - 1), 2);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts)), 3);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V3_SIZE - 1), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V3_SIZE), 3);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts) - 1), 3);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts)), 4);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_WATCHDOG, sizeof(struct hwinfo_watchdog)), 1);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_CPU, sizeof(struct hwinfo_cpu)), 1);
 
@@ -118,7 +122,7 @@ KTEST(watchdog_and_interrupt_sources_answers)
     KCHECK(irq != NULL);
     if (irq != NULL) {
         KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, irq), 0);
-        KCHECK_EQ(irq->h.version, 3);
+        KCHECK_EQ(irq->h.version, 4);
         KCHECK_EQ(irq->h.size, sizeof *irq);
         KCHECK(irq->source_count <= HWINFO_IRQ_SOURCES_MAX);
         KCHECK(irq->source_count <= irq->source_total);
@@ -205,7 +209,7 @@ KTEST(hwinfo_interrupts_is_exact_for_root_and_coarse_for_others)
     /* The flag says which; the header and the layout are the same. */
     KCHECK(!(root->h.flags & HWINFO_FLAG_COARSE));
     KCHECK(other->h.flags & HWINFO_FLAG_COARSE);
-    KCHECK_EQ(other->h.version, 3);
+    KCHECK_EQ(other->h.version, 4);
     KCHECK_EQ(other->h.size, sizeof *other);
     KCHECK_EQ(other->cpu_count, root->cpu_count);
     /* Every count anyone else gets is a whole number of steps. */
@@ -227,6 +231,108 @@ KTEST(hwinfo_interrupts_is_exact_for_root_and_coarse_for_others)
     kfree(root);
     kfree(other);
     irq_vector_free(vector);
+}
+
+/* K494: cpu_idle[] for anyone but root is one kept copy, read again at
+ * most once every HWINFO_IDLE_KEPT_MS, with the moment it was read; for
+ * root it is read now. A key press ends an idle processor's sleep, and
+ * its sleep_us steps by the whole sleep then, so an exact live answer
+ * timed every press however it was rounded. */
+static uint64_t slept_us(const struct hwinfo_interrupts *q)
+{
+    uint64_t us = 0;
+    for (uint32_t i = 0; i < q->cpu_count && i < HWINFO_CPUS_MAX; i++)
+        us += q->cpu_idle[i].sleep_us;
+    return us;
+}
+
+KTEST(hwinfo_idle_times_are_a_kept_copy_for_others_and_live_for_root)
+{
+    struct hwinfo_interrupts *a = kzalloc(sizeof *a), *b = kzalloc(sizeof *b);
+    struct hwinfo_interrupts *r = kzalloc(sizeof *r);
+    KCHECK(a != NULL && b != NULL && r != NULL);
+    if (a == NULL || b == NULL || r == NULL) {
+        kfree(a);
+        kfree(b);
+        kfree(r);
+        return;
+    }
+    hwinfo_idle_kept_forget();
+    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, a), 0);
+    /* This thread sleeps: the processors idle meanwhile (on one CPU as
+     * on four), so their live sleep times grow. */
+    thread_sleep_ms(200);
+    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, b), 0);
+    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, true, r), 0);
+    KCHECK_EQ(b->h.version, 4);
+    /* Anyone else: the same copy, the same moment, every entry alike -
+     * as long as b was read within HWINFO_IDLE_KEPT_MS of a. Root's r was
+     * read after b, so r's moment bounds b's (a host that stalled this
+     * thread for most of a second would otherwise fail the test). */
+    if (r->idle_sampled_us - a->idle_sampled_us < (uint64_t)HWINFO_IDLE_KEPT_MS * 1000) {
+        KCHECK_EQ(b->idle_sampled_us, a->idle_sampled_us);
+        KCHECK_EQ(b->cpu_count, a->cpu_count);
+        KCHECK(memcmp(b->cpu_idle, a->cpu_idle, sizeof a->cpu_idle) == 0);
+    } else {
+        kprintf("      (this thread slept past the kept copy's second: not compared)\n");
+    }
+    /* The copy lines up with cpus[] (its index is the CPU's). */
+    for (uint32_t i = 0; i < b->cpu_count && i < HWINFO_CPUS_MAX; i++)
+        KCHECK_EQ(b->cpu_idle[i].index, r->cpu_idle[i].index);
+    /* Root: read now, so later, and the sleeps since are in it. */
+    KCHECK(r->idle_sampled_us >= a->idle_sampled_us + 200 * 1000);
+    KCHECK(slept_us(r) > slept_us(a));
+    KCHECK(!(r->h.flags & HWINFO_FLAG_COARSE));
+    /* Once the copy is HWINFO_IDLE_KEPT_MS old, the next answer is a new
+     * one: later, and never behind the old one. */
+    thread_sleep_ms(HWINFO_IDLE_KEPT_MS);
+    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, b), 0);
+    KCHECK(b->idle_sampled_us >= a->idle_sampled_us + (uint64_t)HWINFO_IDLE_KEPT_MS * 1000);
+    KCHECK(slept_us(b) >= slept_us(r));
+    for (uint32_t i = 0; i < b->cpu_count && i < HWINFO_CPUS_MAX; i++) {
+        KCHECK(b->cpu_idle[i].sleep_us >= a->cpu_idle[i].sleep_us);
+        KCHECK(b->cpu_idle[i].tickless_us >= a->cpu_idle[i].tickless_us);
+        KCHECK(b->cpu_idle[i].sleeps >= a->cpu_idle[i].sleeps);
+    }
+    kfree(a);
+    kfree(b);
+    kfree(r);
+}
+
+/* K494: HWINFO_WAKEUPS' per-processor counts are rounded down for anyone
+ * but root, as HWINFO_INTERRUPTS' (K473), with HWINFO_FLAG_COARSE. */
+KTEST(hwinfo_wakeups_processor_counts_are_coarse_for_others)
+{
+    struct hwinfo_wakeups *root = kzalloc(sizeof *root), *other = kzalloc(sizeof *other);
+    KCHECK(root != NULL && other != NULL);
+    if (root == NULL || other == NULL) {
+        kfree(root);
+        kfree(other);
+        return;
+    }
+    KCHECK_EQ(hwinfo_fill(HWINFO_WAKEUPS, 0, true, root), 0);
+    KCHECK_EQ(hwinfo_fill(HWINFO_WAKEUPS, 0, false, other), 0);
+    KCHECK(!(root->h.flags & HWINFO_FLAG_COARSE));
+    KCHECK(other->h.flags & HWINFO_FLAG_COARSE);
+    KCHECK(other->cpu_count >= 1);
+    KCHECK_EQ(other->cpu_count, root->cpu_count);
+    const uint64_t m = HWINFO_INTERRUPTS_COARSE - 1;
+    for (uint32_t i = 0; i < other->cpu_count && i < HWINFO_CPUS_MAX; i++) {
+        const struct hwinfo_wakeup_cpu *o = &other->cpus[i], *r = &root->cpus[i];
+        KCHECK_EQ(o->index, r->index);
+        KCHECK_EQ(o->timer_interrupts & m, 0);
+        KCHECK_EQ(o->resched_ipis & m, 0);
+        KCHECK_EQ(o->tlb_ipis & m, 0);
+        KCHECK_EQ(o->shootdowns & m, 0);
+        KCHECK_EQ(o->lazy_tlb_flushes & m, 0);
+        KCHECK_EQ(o->idle_sleeps & m, 0);
+        /* Read after root's and only rounded down: within one step of it
+         * or above it, never more than a step below. */
+        KCHECK(o->timer_interrupts + m >= r->timer_interrupts);
+        KCHECK(o->idle_sleeps + m >= r->idle_sleeps);
+    }
+    kfree(root);
+    kfree(other);
 }
 
 /* --------------------------------------------------------------- storm -- */

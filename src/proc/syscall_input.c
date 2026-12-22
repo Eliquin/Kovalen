@@ -23,6 +23,15 @@
  * simply open the input again a moment later - the desktop's own apps
  * too, once the desktop's grab was gone. The barred pid is in
  * owner record (INPUT_CONFIG_GET_OWNER: barred_pid), so a program can say why.
+ * "Every program it started" is its INPUT FAMILY (K437, proc/process.h):
+ * SYS_INPUT_OPEN marks the program and all it started before it grabs,
+ * and children inherit the mark at spawn. Parent links alone are not
+ * enough: a barred program could hand the foreground to its child and
+ * end, and the child, re-parented to process 1, would no longer descend
+ * from it while still in front. A program that left the family before
+ * the grab can't be in front while the grab is held (the foreground only
+ * moves on to the front program's own descendants, or back to whoever
+ * handed it over), so the mark misses nothing that matters.
  * Pids are never reused (process.c: next_pid only grows), so a pid
  * names one program for the life of the boot.
  *
@@ -154,7 +163,7 @@ int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, uint
         *reason = INPUT_REASON_NOT_FOREGROUND;
         return -EPERM;
     }
-    if (barred != 0 && (pid == barred || process_descends_from(p, barred))) {
+    if (barred != 0 && process_in_input_family(p, barred)) {
         *reason = INPUT_REASON_BARRED;
         return -EPERM;
     }
@@ -168,7 +177,7 @@ void input_foreground_handed_over(int64_t pid)
         return;
     if (pid != 0) {
         struct process *p = process_find(pid);
-        bool keep = p != NULL && (pid == barred || process_descends_from(p, barred));
+        bool keep = p != NULL && process_in_input_family(p, barred);
         if (p != NULL)
             process_put(p);
         if (keep)
@@ -188,6 +197,17 @@ INPUT_SYSCALL(sys_input_open)
     int err = input_open_check(self, on_top, &seen, NULL);
     if (err < 0)
         return err;
+    if (!on_top) {
+        /* Mark the program's family (K437, process.h) before the grab,
+         * then check again: whatever left the family between the first
+         * check and the mark (a child that ended, its own children
+         * re-parented) could not have been in front then, and anything
+         * that leaves it from now on carries the mark. */
+        process_input_family_mark(self);
+        err = input_open_check(self, false, &seen, NULL);
+        if (err < 0)
+            return err;
+    }
 
     struct input_handle *handle = kzalloc(sizeof *handle);
     if (handle == NULL)
@@ -334,6 +354,40 @@ int input_explain_for(struct process *p, struct input_explain *io)
     return 0;
 }
 
+/*
+ * The owner record as an agent sees it (K437; abi/input.h): what state
+ * the input is in (the flags: grabbed, the secure screen, locked,
+ * barred), but another program only as "someone": its pid, its agent
+ * and the barred pid only when that program is one of this agent's own
+ * (it may see its own programs anyway, SYS_PROCESS_LIST's rule), never a
+ * name, and not the console's dropped count (it moves with the person's
+ * typing). Enough for an agent to tell the person why it can't act on
+ * the keyboard ("the screen is locked"), nothing about what else runs.
+ */
+static bool agent_owns_pid(int64_t pid, uint32_t agent)
+{
+    if (pid == 0)
+        return false;
+    struct process *p = process_find(pid);
+    if (p == NULL)
+        return false;
+    bool own = process_cred(p).agent == agent;
+    process_put(p);
+    return own;
+}
+
+static void owner_for_agent(struct input_owner *owner, uint32_t agent)
+{
+    if (owner->agent != agent) {
+        owner->pid = 0;
+        owner->agent = 0;
+    }
+    if (!agent_owns_pid(owner->barred_pid, agent))
+        owner->barred_pid = 0;
+    memset(owner->name, 0, sizeof owner->name);
+    owner->console_dropped = 0;
+}
+
 INPUT_SYSCALL(sys_input_config)
 {
     if (a3 != 0 || a4 != 0 || a5 != 0)
@@ -361,9 +415,12 @@ INPUT_SYSCALL(sys_input_config)
         struct input_owner owner;
         struct cred me = cred_current();
         struct cred session;
-        bool names = cred_is_root(&me) ||
-                     (session_user(NULL, 0, &session) && session.uid == me.uid);
+        bool names = me.agent == 0 &&
+                     (cred_is_root(&me) ||
+                      (session_user(NULL, 0, &session) && session.uid == me.uid));
         input_get_owner(&owner, names);
+        if (me.agent != 0)
+            owner_for_agent(&owner, me.agent);
         return copy_to_user((void *)a2, &owner, sizeof owner) < 0 ? -EFAULT : 0;
     }
     case INPUT_CONFIG_EXPLAIN: {

@@ -190,12 +190,19 @@ struct input_state {
  *                    (INPUT_OWNER_HOLD)
  *   agent            the agent that program runs as (docs/AGENTS.md), 0
  *   barred_pid       Ctrl+Alt+Backspace took the input from this program:
- *                    it and its children get -EPERM from SYS_INPUT_OPEN
- *                    until the person hands the foreground over; 0: none
+ *                    it and every program it started (even one that
+ *                    outlived it and was re-parented, K437) get -EPERM
+ *                    from SYS_INPUT_OPEN until the person hands the
+ *                    foreground over; 0: none
  *   console_dropped  key sequences the console's buffer had no room for,
  *                    since boot (a whole sequence is dropped, never half)
  *   name             the program's name - for root and the person logged
  *                    in only ("" for anyone else)
+ *
+ * An agent (docs/AGENTS.md) gets the state only (K437): the flags,
+ * version and size; pid, agent and barred_pid only for a program of its
+ * own (0 otherwise, even with INPUT_OWNER_BARRED set), no name, and
+ * console_dropped 0 (it moves with the person's typing).
  *
  * What is being typed is never in it (SYS_INPUT_STATE keeps that for the
  * program that has the input).
@@ -327,9 +334,9 @@ _Static_assert(sizeof(struct input_owner) == 104, "struct input_owner is ABI");
  * What it does not explain: errors about the call's own values (-EINVAL,
  * -EFAULT, -ENOENT for an unknown layout, -EAGAIN for the key repeat's
  * rate limit, above) - the error number is the whole reason there. An
- * agent gets -EACCES for every input call from the agent gate before
- * any of these rules (docs/AGENTS.md: the refusal is in its action log,
- * with the reason).
+ * agent gets -EACCES for every input call but INPUT_CONFIG_GET_OWNER
+ * from the agent gate before any of these rules (docs/AGENTS.md: the
+ * refusal is in its action log, with the reason).
  *
  * Errors: -EINVAL an unknown question or reserved not 0; -EFAULT.
  */

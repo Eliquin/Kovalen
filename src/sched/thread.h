@@ -203,6 +203,12 @@ struct thread {
     /* THREAD_CREATE_EX / THREAD_SET_CLEAR_ID: a 32-bit word of the program
      * the kernel zeroes and futex-wakes when the thread ends (0: none). */
     uint64_t           user_clear_id;
+    /* ... and, if that word was in shared memory when it was set, the
+     * futex's object and offset then (K464; sync/futex.h struct
+     * futex_name, no reference held): the wake still reaches a sleeper
+     * keyed by the object after the word was unmapped. NULL: private. */
+    const void        *user_clear_object;
+    uint64_t           user_clear_offset;
 };
 
 /*

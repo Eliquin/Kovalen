@@ -533,7 +533,11 @@ KTEST(agent_console_input_and_mode_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_READ, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_WRITE, 0), -EACCES);
     KCHECK(has_detail(id, "terminal window"));
-    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER), -EACCES);
+    /* K437: who has the keyboard may be asked (the answer hides every
+     * other program); every other input call stays refused. */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_SET), -EACCES);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }

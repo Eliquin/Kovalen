@@ -13,12 +13,17 @@
  *                                       no permission check answers first
  *   abi_v1_old_binaries_still_run       programs built from pinned v1
  *                                       sources (tests/abi-v1/)
+ *   agent_grants_refuse_reserved_fields the reserved rule for struct
+ *                                       agent_grant (K462), which
+ *                                       abiprobe can't reach (below)
  */
 #include "test/ktest.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
 #include "lib/kprintf.h"
+#include "lib/string.h"
+#include "abi/agent.h"
 
 /* Run abiprobe with `mode` (NULL: the default checks) as `cred` (NULL: the kernel's own, root); its exit
  * code (the number of failed checks), or -1 if it didn't start or hung. */
@@ -78,5 +83,38 @@ KTEST(abi_v1_old_binaries_still_run)
         }
         process_release(p);
         KCHECK_EQ(code, 0);
+    }
+}
+
+/*
+ * K462: struct agent_grant's reserved fields. A grant is given to an
+ * agent of a person's account (AGENT_GRANT, AGENT_ASK); abiprobe has
+ * neither, so this checks the one check both calls make,
+ * agent_grant_valid (security/agents.c: grant_prepare and agent_ask), row
+ * by row with a control as abiprobe does: each grant is valid with its
+ * reserved place 0 and refused with it set.
+ */
+KTEST(agent_grants_refuse_reserved_fields)
+{
+    static struct agent_grant folder, net, g;
+    memset(&folder, 0, sizeof folder);
+    folder.kind = AGENT_GRANT_FOLDER;
+    folder.rights = AGENT_RIGHT_READ;
+    strlcpy(folder.path, "/home", sizeof folder.path);
+    memset(&net, 0, sizeof net);
+    net.kind = AGENT_GRANT_NET;
+    net.protocol = NET_FW_PROTO_TCP;
+    net.port_first = net.port_last = 443;
+    const struct agent_grant *kinds[] = { &folder, &net };
+    for (int k = 0; k < 2; k++) {
+        KCHECK(agent_grant_valid(kinds[k]));            /* the control */
+        for (int place = 0; place < 4; place++) {
+            g = *kinds[k];
+            if (place == 0)
+                g.reserved0 = 1;
+            else
+                g.reserved[place - 1] = 1u << 31;
+            KCHECK(!agent_grant_valid(&g));
+        }
     }
 }

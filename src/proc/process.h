@@ -290,6 +290,12 @@ struct process {
     struct process    *parent;      /* NULL: started by the kernel          */
     struct list_node   children;
     uint32_t           child_count;     /* entries in `children`            */
+    /* THE INPUT BARRIER'S FAMILY (K437; proc/syscall_input.c): the pid of
+     * the program whose input grab this one counts under - set on a
+     * program and everything it started when it opens the input
+     * (process_input_family_mark), handed to each child at spawn, never
+     * changed by re-parenting. 0: none. */
+    int64_t            input_family;
     bool               system_program;  /* loaded from /bin (boot image)    */
     /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
      * never changed - an enum net_access, from its installed app's
@@ -582,6 +588,26 @@ struct process *process_find(int64_t pid);
 
 /* Is `p` the process `pid`, or started by it (directly or not)? */
 bool process_descends_from(struct process *p, int64_t pid);
+
+/*
+ * The input barrier's family (K437; proc/syscall_input.c). Parent links
+ * alone lose a program's children once it ends (they go to process 1),
+ * so the barrier can't follow them: a barred program could hand the
+ * foreground to its child, end, and the child grab the input again.
+ *
+ * process_input_family_mark(p): p and every live program it started
+ * (directly or not, by the parent links now) are p's family from now on;
+ * their children inherit it at spawn, wherever they are re-parented
+ * later. Called by SYS_INPUT_OPEN before the grab, so everything that
+ * can still be in front while p holds the input carries the mark.
+ * One pass over the process list (a parent always has a smaller pid than
+ * its child, and the list is sorted by pid).
+ *
+ * process_in_input_family(p, pid): is `p` the program `pid`, started by
+ * it by the parent links, or marked as its family? (pid 0: false.)
+ */
+void process_input_family_mark(struct process *p);
+bool process_in_input_family(struct process *p, int64_t pid);
 void process_put(struct process *p);
 
 /* The calling thread's process (NULL for kernel threads). */
