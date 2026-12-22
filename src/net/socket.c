@@ -685,17 +685,33 @@ static int connect_tcp_start(struct sock *s, uint32_t address, uint16_t port)
     return err;
 }
 
+/* For the tests only (sock_test_connect_hook): run between the connect's
+ * firewall check and the connection's start, where a change of the rules
+ * would otherwise race it. NULL: nothing. */
+static void (*connect_checked_hook)(void);
+
+void sock_test_connect_hook(void (*hook)(void))
+{
+    __atomic_store_n(&connect_checked_hook, hook, __ATOMIC_RELEASE);
+}
+
 int sock_connect(struct sock *s, uint32_t address, uint16_t port)
 {
     if (address == 0 || port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
         return -EINVAL;
     /* THE FIREWALL, what goes out (firewall.h; G7b): checked once per
      * connection, here, never per packet. -EACCES: a block rule, or the
-     * app's outgoing rules, refused it (audited). */
+     * app's outgoing rules, refused it (audited). The rules' change
+     * count first: a change between this check and the socket being
+     * seen by the change scans (out_by, below) is caught there. */
+    uint64_t rules_seen = firewall_generation();
     int refused = firewall_outgoing(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
                                     address, port, true);
     if (refused < 0)
         return refused;
+    void (*hook)(void) = __atomic_load_n(&connect_checked_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        hook();
     /* Who the check was for (K420: an app's list changing later judges
      * the connection again; an agent's is judged by its own rules). */
     uint8_t out_by = agent_current() != 0 ? SOCK_OUT_AGENT : SOCK_OUT_PROGRAM;
@@ -716,7 +732,19 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
         err = connect_udp(s, address, port);
     } else if ((err = connect_tcp_start(s, address, port)) == 0) {
         s->out_by = out_by;
-        if (s->nonblock) {
+        /* K420 review: the rules changed since the check above. A change
+         * from now on finds this socket (out_by is set, under inet_lock)
+         * and ends it if its list refuses it; one before now did not, so
+         * judge it again here, as the scan would (no second audit: the
+         * scan doesn't audit either). fw_lock is a leaf under inet_lock,
+         * as in the scans. An agent's is left to its own rules, as there. */
+        if (out_by == SOCK_OUT_PROGRAM && firewall_generation() != rules_seen &&
+            !ip_is_local(address) &&
+            !firewall_outgoing_still_allowed(FIREWALL_TCP, address, port)) {
+            tcp_abort(s, -EACCES);
+            take_error(s);
+            err = -EACCES;
+        } else if (s->nonblock) {
             err = -EINPROGRESS;
         } else {
             uint64_t deadline = deadline_for(s->send_timeout);

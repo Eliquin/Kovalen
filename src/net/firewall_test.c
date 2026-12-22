@@ -1159,6 +1159,66 @@ static void restore_body(struct ktest_context *ktest_ctx)
     kfree(got);
 }
 
+/*
+ * K419 review: the file damaged and its last good copy unreadable (an
+ * error, not missing): the copy may still hold the block the damage cost,
+ * so no save this boot writes over it - not root's next change either.
+ * Before, that save rewrote the copy from the damaged rules and the block
+ * was gone for good.
+ */
+static void keep_good_body(struct ktest_context *ktest_ctx)
+{
+    struct net_fw_rule2 r;
+    KCHECK(net_fw_rule2_parse(GOOD_BLOCK, &r));
+    KCHECK(firewall_rule_add(&r, true) > 0);
+    firewall_test_settle(5000);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    firewall_test_good_read_error(-EIO);
+    reload();
+    firewall_test_good_read_error(0);
+    KCHECK(!good_block_in_force());             /* nothing given back */
+    KCHECK(!(fw_flags() & NET_FW_RESTORED));
+    /* Root changes something: firewall.conf is written whole, the copy is
+     * left as it was - with the block. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_store_read(FIREWALL_STORE_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(!rule_in(&r, got->conf.rules, got->conf.count));
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+    /* A damage now gives the block back from it. */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "ping = false", "ping = maybe"));
+    reload();
+    KCHECK(good_block_in_force());
+    KCHECK(fw_flags() & NET_FW_RESTORED);
+    /* ... and that load read the copy: saves write it again. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    kfree(got);
+}
+
+KTEST(firewall_an_unreadable_last_good_copy_is_never_written_over)
+{
+    firewall_test_settle(5000);
+    uint32_t before = fw_flags();
+    keep_good_body(ktest_ctx);
+    firewall_test_good_read_error(0);
+    uint32_t id;
+    while ((id = rule_id_of(GOOD_BLOCK)) != 0)
+        if (firewall_rule_remove(id) != 0)
+            break;
+    firewall_set(NET_FW_OPT_STRICT, (before & NET_FW_STRICT) != 0, true);
+    firewall_test_settle(5000);
+}
+
 KTEST(firewall_damaged_conf_gets_its_block_rules_back_from_the_last_good_copy)
 {
     firewall_test_settle(5000);

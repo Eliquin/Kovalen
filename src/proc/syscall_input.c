@@ -60,6 +60,7 @@
 #include "input/input.h"
 #include "drivers/timer.h"
 #include "sched/wait.h"
+#include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -186,6 +187,9 @@ void input_foreground_handed_over(int64_t pid)
     input_unbar(barred);
 }
 
+/* Serialises SYS_INPUT_OPEN's family mark ... settle (K437 review). */
+static struct mutex family_open_mutex = MUTEX_INIT(family_open_mutex, "input family open");
+
 INPUT_SYSCALL(sys_input_open)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -197,18 +201,6 @@ INPUT_SYSCALL(sys_input_open)
     int err = input_open_check(self, on_top, &seen, NULL);
     if (err < 0)
         return err;
-    if (!on_top) {
-        /* Mark the program's family (K437, process.h) before the grab,
-         * then check again: whatever left the family between the first
-         * check and the mark (a child that ended, its own children
-         * re-parented) could not have been in front then, and anything
-         * that leaves it from now on carries the mark. */
-        process_input_family_mark(self);
-        err = input_open_check(self, false, &seen, NULL);
-        if (err < 0)
-            return err;
-    }
-
     struct input_handle *handle = kzalloc(sizeof *handle);
     if (handle == NULL)
         return -ENOMEM;
@@ -221,10 +213,23 @@ INPUT_SYSCALL(sys_input_open)
     if (on_top) {
         err = input_grab_secure(&handle->client);
     } else {
+        /* Mark the program's family (K437, process.h) before the grab,
+         * then check again: whatever left the family between the first
+         * check and the mark (a child that ended, its own children
+         * re-parented) could not have been in front then, and anything
+         * that leaves it from now on carries the mark. The mark is only
+         * pending until the grab's outcome is known: a failed open (the
+         * input held by the program's parent, say) drops it, so it never
+         * takes anything out of the family it was in (K437 review). One
+         * open at a time does this, so one mark is out at once. */
+        mutex_lock(&family_open_mutex);
+        process_input_family_mark(self);
+        err = input_open_check(self, false, &seen, NULL);
         /* The check and the grab are two steps: if Ctrl+Alt+Backspace
          * barred someone in between, check again (a few times at most:
          * each round needs a person pressing the keys). */
-        err = input_grab_unbarred(&handle->client, seen);
+        if (err == 0)
+            err = input_grab_unbarred(&handle->client, seen);
         for (int round = 0; err == -EAGAIN && round < 4; round++) {
             err = input_open_check(self, false, &seen, NULL);
             if (err == 0)
@@ -232,6 +237,8 @@ INPUT_SYSCALL(sys_input_open)
         }
         if (err == -EAGAIN)
             err = -EBUSY;
+        process_input_family_settle(self, err == 0);
+        mutex_unlock(&family_open_mutex);
     }
     int result = err;
     if (err == 0) {

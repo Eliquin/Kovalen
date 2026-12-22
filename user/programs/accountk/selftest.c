@@ -1178,9 +1178,26 @@ static void test_salvage(void)
     struct accounts_salvage_report report;
     CHECK_EQ(accounts_salvage(text, sizeof text - 1, list, &report), 1);
     CHECK_EQ(report.refused, 4u);       /* root's broken line, "bad line", bob, carl */
-    CHECK_EQ(report.next_uid, 0u);
+    /* bob and carl were refused, but 1001 was given: the next is past it. */
+    CHECK_EQ(report.next_uid, 1002u);
     CHECK(strcmp(list[0].name, "alice") == 0, "alice kept; bob and carl share 1001");
     CHECK_EQ(accounts_salvage("", 0, list, NULL), 0);
+    /* K499 review: the highest uid on a broken line, the next-uid line
+     * lost - the next uid after the recovery is still past it. */
+    static const char lost[] =
+        "root:0:0:default::\n"
+        "alice:1000:1000:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n"
+        "dora:1007:1007:1:0000broken\n"
+        "# next-uid 10x8\n";
+    CHECK_EQ(accounts_salvage(lost, sizeof lost - 1, list, &report), 1);
+    CHECK_EQ(report.refused, 1u);
+    CHECK_EQ(report.next_uid, 1008u);
+    /* A number past the people's range on a broken line counts for
+     * nothing (it could never have been given). */
+    static const char odd[] = "eve:4294967295:0:x\n";
+    CHECK_EQ(accounts_salvage(odd, sizeof odd - 1, list, &report), 0);
+    CHECK_EQ(report.next_uid, 0u);
 }
 
 int accountk_selftest(void)

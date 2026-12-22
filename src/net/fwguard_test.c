@@ -76,6 +76,12 @@ static void clock_step(uint64_t ms)
 
 static void begin(void)
 {
+    /* An earlier test's adapter change (netk restarted, an address from
+     * DHCP) not yet seen by the firewall would forget this test's blocks
+     * half way ("another network"): wait for it, up to 5 s (no adapter
+     * change pending: at once). */
+    for (uint32_t waited = 0; waited < 5000 && !firewall_test_network_seen(); waited += 10)
+        thread_sleep_ms(10);
     fwguard_test_reset();
     clock_set(T0);
 }

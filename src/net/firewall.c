@@ -152,12 +152,21 @@ static uint32_t out_block_count;        /* of them, block rules              */
 uint32_t firewall_out_active;
 static int64_t test_offset;             /* the tests' clock, minus uptime    */
 /* The tests' app for the kernel's own threads (firewall_test_app). */
+/* For the tests: the last good copy's read fails with this (0: read it). */
+static int test_good_read_error;
 static char test_app[NET_FW_SUBJECT_MAX];
 
 /* Everything below: fw_lock. */
 static struct {
     bool enabled, ping, strict, forced;
     bool restored;                      /* K419: blocks given back on load   */
+    /* K419 review: the file was damaged and its last good copy could not
+     * be read (an error, not "there is none"): the copy may still hold
+     * block rules the damage cost, so no save writes over it - for this
+     * boot, root's changes included (a later damage then gives back an
+     * older copy's blocks: only closes more). Cleared by a load that
+     * reads the copy. */
+    bool keep_good;
     struct fw_rule rules[NET_FW_RULES2_MAX];
     size_t count;
     uint32_t next_id;
@@ -864,6 +873,19 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
                                             profile_locked(), now, &rule);
     spin_unlock_irqrestore(&fw_lock, flags);
     return why == OUT_ALLOWED || why == OUT_SYSTEM || why == OUT_NO_RULES;
+}
+
+uint64_t firewall_generation(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    uint64_t generation = fw.generation;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return generation;
+}
+
+bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port)
+{
+    return firewall_outgoing_allowed(protocol, destination, port, calling_app());
 }
 
 bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destination,
@@ -2123,6 +2145,20 @@ uint64_t firewall_tick(uint64_t now_ms)
 
 /* The tests' clock: uptime plus an offset that only advancing moves; the
  * offset goes back to 0 at stop (a test's rules are gone by then). */
+bool firewall_test_network_seen(void)
+{
+    uint64_t generation = netdev_generation();
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    bool seen = fw.looked && !fw.pending && fw.net_generation == generation;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return seen;
+}
+
+void firewall_test_good_read_error(int err)
+{
+    __atomic_store_n(&test_good_read_error, err, __ATOMIC_RELEASE);
+}
+
 void firewall_test_app(const char *app)
 {
     strlcpy(test_app, app != NULL ? app : "", sizeof test_app);
@@ -2210,7 +2246,9 @@ static int store_load(void)
             good_err = -ENOMEM;
         } else {
             saved = cred_begin_system_work();
-            good_err = firewall_store_read(FIREWALL_GOOD_PATH, good);
+            good_err = __atomic_load_n(&test_good_read_error, __ATOMIC_ACQUIRE) != 0
+                           ? __atomic_load_n(&test_good_read_error, __ATOMIC_ACQUIRE)
+                                                 : firewall_store_read(FIREWALL_GOOD_PATH, good);
             cred_end_system_work(saved);
             good_damaged = good_err == 0 && good->problems > 0;
             if (good_err == 0 && !good_damaged)
@@ -2259,6 +2297,10 @@ static int store_load(void)
         fw.strict = file->conf.strict;
         fw.forced = file->forced;
         fw.restored = restored > 0;
+        if (file->problems > 0 && good_err < 0 && good_err != -ENOENT)
+            fw.keep_good = true;            /* (an -ENOMEM too: not looked at) */
+        else if (file->problems > 0 && good_err == 0)
+            fw.keep_good = false;           /* read: what it held is in force */
         /* Each app's cap, as the file says (K412; lock order: fw_lock,
          * then apps_lock). */
         caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
@@ -2319,9 +2361,13 @@ static int store_load(void)
         else if (good_damaged)
             klog_warn("Firewall: the last good copy (%s) is damaged too: a block rule the "
                       "damage cost can't be given back", FIREWALL_GOOD_PATH);
-        else if (good_err < 0)
+        else if (good_err == -ENOENT)
             klog_warn("Firewall: no last good copy to give back block rules from (%s): one "
                       "the damage cost can't be given back", error_name(good_err));
+        else if (good_err < 0)
+            klog_warn("Firewall: the last good copy (%s) can't be read (%s): kept as it is, "
+                      "not written over until it can be, this boot", FIREWALL_GOOD_PATH,
+                      error_name(good_err));
         if (no_room > 0)
             klog_warn("Firewall: %lu block rule(s) of the last good copy did not fit",
                       (unsigned long)no_room);
@@ -2360,6 +2406,7 @@ static int store_save(void)
     conf->ping = fw.ping;
     conf->strict = fw.strict;
     uint64_t generation = fw.generation;
+    bool keep_good = fw.keep_good;
     spin_unlock_irqrestore(&fw_lock, flags);
     /* The caps after the generation was read: a cap set from here on
      * changes the generation (firewall_app_cap), so the file is written
@@ -2380,7 +2427,7 @@ static int store_save(void)
     /* K419: then the last good copy, the same text and as safely - only
      * ever from the rules in memory (root's), never from a damaged file.
      * If it can't be written, the save is tried again whole. */
-    if (err == 0)
+    if (err == 0 && !keep_good)
         err = firewall_store_write(FIREWALL_GOOD_PATH, conf);
     cred_end_system_work(saved);
     kfree(conf);

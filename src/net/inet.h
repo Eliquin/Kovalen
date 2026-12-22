@@ -271,6 +271,9 @@ int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
 int  sock_listen(struct sock *s, uint32_t backlog);
 int  sock_accept(struct sock *s, struct sock **out);
 int  sock_connect(struct sock *s, uint32_t address, uint16_t port);
+/* For the tests only: `hook` runs inside each connect right after its
+ * firewall check (K420 review: a rules change racing the connect). */
+void sock_test_connect_hook(void (*hook)(void));
 long sock_send(struct sock *s, const void *data, size_t size);
 long sock_recv(struct sock *s, void *buffer, size_t size);
 long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);

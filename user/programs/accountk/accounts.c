@@ -287,6 +287,24 @@ int accounts_parse(const char *text, size_t size, struct accountk_account *out,
     return 0;
 }
 
+/* The uid a damaged account line still shows (K499 review): its second
+ * field, if that is a plain people's number, whatever else on the line is
+ * broken. A line refused, or dropped as a name or number twice, may hold
+ * the highest uid ever given: the next uid after a recovery must still be
+ * past it, or a new account would get it (and the files and the login
+ * identity it had). */
+static bool line_uid_hint(const char *line, size_t length, uint32_t *uid)
+{
+    const char *first = memchr(line, ':', length);
+    if (first == NULL)
+        return false;
+    size_t rest = length - (size_t)(first + 1 - line);
+    const char *second = memchr(first + 1, ':', rest);
+    size_t field = second != NULL ? (size_t)(second - (first + 1)) : rest;
+    return number_read(first + 1, field, uid) && *uid >= ACCOUNT_SVC_PEOPLE_FIRST &&
+           *uid <= ACCOUNT_SVC_PEOPLE_LAST;
+}
+
 size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out,
                         struct accounts_salvage_report *report)
 {
@@ -307,6 +325,9 @@ size_t accounts_salvage(const char *text, size_t size, struct accountk_account *
         }
         if (length == 0 || line[0] == '#')
             continue;
+        /* Every account line counts for the next uid, kept or not. */
+        if (line_uid_hint(line, length, &value) && value + 1 > next)
+            next = value + 1;
         if (parse_line(line, length, &a) < 0) {
             refused++;
             continue;

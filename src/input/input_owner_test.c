@@ -253,6 +253,27 @@ static void family_body(struct ktest_context *ktest_ctx, struct barrier_fixture 
     KCHECK_EQ(input_open_check(f->a, false, &seen, &why), 0);
     f->client->owner_pid = a;
     KCHECK_EQ(input_grab_unbarred(f->client, seen), 0);
+    process_input_family_settle(f->a, true);
+    KCHECK(process_in_input_family(f->b, a));
+    /* The child tries to open the input itself while its parent holds
+     * it, as SYS_INPUT_OPEN does: marked, the grab refused, the mark
+     * dropped. It must stay in its parent's family (K437 review: the
+     * failed open used to re-mark it as its own, and once re-parented it
+     * escaped the barrier on its parent). */
+    struct input_client *other = kzalloc(sizeof *other);
+    KCHECK(other != NULL);
+    if (other != NULL) {
+        input_client_init(other, "ktest family child");
+        other->owner_pid = b;
+        process_set_foreground(b);
+        KCHECK_EQ(input_open_check(f->b, false, &seen, &why), 0);
+        process_input_family_mark(f->b);
+        KCHECK_EQ(input_grab_unbarred(other, seen), -EBUSY);
+        process_input_family_settle(f->b, false);
+        kfree(other);
+        process_set_foreground(a);
+    }
+    KCHECK(process_in_input_family(f->b, a));
     /* It hands the foreground to its child, and the person takes the
      * input back from it: that hand-over is the program's, not the
      * person's - the barrier stays. */

@@ -215,6 +215,13 @@ bool firewall_agent_has_rules(const char *agent);
  * auditing - the outgoing check's core, for the tests and the benchmark. */
 bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,
                                const char *app);
+/* K420 review, for socket.c's connect: the rules' change count (any
+ * rule added, removed, ended or the profile changed bumps it), and the
+ * calling program's outgoing check made again without counting or
+ * auditing - a connect whose check raced a change of the rules judges
+ * itself again once the change scans can see it (sock_connect). */
+uint64_t firewall_generation(void);
+bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port);
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);
@@ -295,6 +302,13 @@ bool firewall_test_same_networks(const struct net_fw_network *a, size_t na,
  * An app's real identity is the one its process carries (apps_test.c
  * runs an installed app). */
 void firewall_test_app(const char *app);
+/* The last good copy's read at the next loads fails with `err` (K419
+ * review); 0: read as normal. */
+void firewall_test_good_read_error(int err);
+/* Tests: has the firewall looked at the adapters as they are now (nothing
+ * pending)? A test that blocks with the guard waits for it first: a
+ * network change seen later forgets the guard's blocks mid-test. */
+bool firewall_test_network_seen(void);
 
 /* NET_GUARD_SET (K413; fwguard.c's syscall asks): may the caller change
  * the guard's settings? 0, or -EPERM - not root, or an agent's program

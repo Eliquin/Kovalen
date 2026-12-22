@@ -1259,6 +1259,53 @@ KTEST(firewall_an_apps_new_list_ends_the_connections_it_refuses)
     harness_stop();
 }
 
+/*
+ * K420 review: an app's list made between a connect's firewall check and
+ * the connection's start. The change's scan can't see the socket yet, so
+ * the connect judges itself again: refused and reset. Before, it went
+ * through and kept going until it closed.
+ */
+static int64_t raced_rule;
+
+static void add_list_in_the_race(void)
+{
+    raced_rule = add_rule_text("allow out tcp 443 app ktrace profile all");
+}
+
+KTEST(firewall_a_list_made_while_connecting_still_refuses_the_connection)
+{
+    harness_start(1500);
+    firewall_test_network(NULL);
+    struct sock *s = NULL;
+    raced_rule = 0;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &s), 0);
+    if (s != NULL) {
+        sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+        firewall_test_app("ktrace");
+        sock_test_connect_hook(add_list_in_the_race);
+        KCHECK_EQ(sock_connect(s, PEER, 80), -EACCES);
+        sock_test_connect_hook(NULL);
+        KCHECK(raced_rule > 0);
+        KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+        /* Port 443 is on the list: allowed as before. */
+        struct sock *ok = NULL;
+        KCHECK_EQ(sock_create(SOCKET_STREAM, &ok), 0);
+        if (ok != NULL) {
+            sock_setopt(ok, SOCKET_OPT_NONBLOCK, 1);
+            KCHECK_EQ(sock_connect(ok, PEER, 443), -EINPROGRESS);
+            sock_close(ok);
+        }
+        firewall_test_app(NULL);
+        sock_close(s);
+    }
+    sock_test_connect_hook(NULL);
+    if (raced_rule > 0)
+        firewall_rule_remove((uint32_t)raced_rule);
+    firewall_test_app(NULL);
+    tap_clear();
+    harness_stop();
+}
+
 KTEST(udp_queue_is_bounded_even_for_empty_datagrams)
 {
     harness_start(1500);
