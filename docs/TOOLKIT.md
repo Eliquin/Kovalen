@@ -866,6 +866,7 @@ toolkit" rule honest without refusing good programs.
 | **TK5** | System file chooser (portal) and system root dialog; Notepad and Paint use them | an app can open and save without path access |
 | **TK6** | Lua binding and `kui-lua`; two sample apps; an app template | a 50-line Lua app installs as a `.kapp` and runs |
 | **TK7** | The big apps moved one by one: Settings, Search, Task Manager, System Monitor, Music, Photos, Files, Notepad, Paint, Terminal, Kondensar; the desktop's own dialogs | no app keeps its own controls; `look` is only kui's renderer |
+| **TK8s** | Stabilisation (outside review, 22 December 2026): K522-K525 fixed, allocation-failure tests, kui benchmarks, a fresh independent review of `user/kui` | every finding fixed with a test; benchmarks recorded before and after |
 | **TK8a** | The remaining apps (TK7's list) checked on paper against kui; what they need added; **API 1.0 frozen** | every control and message those apps need is in kui or listed as an addition |
 | **TK8b** | The SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
 | **TK8c** | The inspector and headless preview a designer needs (section 6c) | a layout file previews without running its app |
