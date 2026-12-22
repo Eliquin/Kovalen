@@ -1227,9 +1227,21 @@ build/kapps/lua-%.kapp: tools/make_kapp.py build/kapps/kui-lua build/kapps/kui-l
 	@echo "  KAPP $@ (Lua)"
 	@python3 tools/make_kapp.py apps/lua-$* $@ --runner build/kapps/kui-lua \
 	    --notices build/kapps/kui-lua-notices
+# The C samples on Kovalen UI (TK8b): Contacts and the C template, each
+# built by its own Makefile with only the app SDK, as an app outside this
+# repository would be.
+C_SAMPLE_APPS := contacts c-template
+define c_sample_app
+build/kapps/$(1).kapp: build/app-sdk.mk $$(wildcard apps/$(1)/*.c apps/$(1)/*.h) \
+                       apps/$(1)/app.conf apps/$(1)/Makefile
+	@$$(MAKE) --no-print-directory -C apps/$(1) SDK=$$(abspath build/app-sdk.mk) \
+	    OUT=$$(abspath build/kapps)
+endef
+$(foreach a,$(C_SAMPLE_APPS),$(eval $(call c_sample_app,$(a))))
 .PHONY: kapps
-kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
-test-plain test-iommu test-one: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
+kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS) $(C_SAMPLE_APPS))
+test-plain test-iommu test-one: build/kapps/.made \
+                                $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS) $(C_SAMPLE_APPS))
 
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
@@ -1265,6 +1277,26 @@ build/host/kuilua_test: tests/host/kuilua_test.c user/musl/kuilua/binding.c user
 	    tests/host/kuilua_test.c user/musl/kuilua/binding.c \
 	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
 	    $(KUILUA_HOST_LUA_DIR)/liblua.a -lm -pthread -o $@
+# The Contacts sample app (apps/contacts, TK8b): its own self-test on the
+# build machine with the sanitizers (tests/host/contacts_test.c), the
+# pictures' hashes the same as on Kovalen.
+CONTACTS_SOURCES := $(filter-out apps/contacts/main.c,$(wildcard apps/contacts/*.c))
+build/host/contacts_test: tests/host/contacts_test.c $(CONTACTS_SOURCES) $(wildcard apps/contacts/*.h) \
+                          $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                          $(wildcard user/kui/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -DCONTACTS_HOST -Isrc -Iuser/include -Iuser \
+	    tests/host/contacts_test.c $(CONTACTS_SOURCES) \
+	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) -lm -pthread -o $@
+.PHONY: contacts-host-test
+contacts-host-test: build/host/contacts_test $(FONTS)
+	@mkdir -p build/golden build/host/contacts-tmp
+	@printf '==> host check: '; build/host/contacts_test res/fonts/fonts.kfp \
+	    res/themes/light.theme build/host/contacts-tmp --out build/golden
+host-tests: contacts-host-test
+
 .PHONY: kuilua-host-test
 kuilua-host-test: build/host/kuilua_test $(FONTS)
 	@mkdir -p build/golden

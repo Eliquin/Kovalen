@@ -180,7 +180,9 @@ This builds what a musl app links against, then writes
   wrapper. Programs built with it are static and carry the Kovalen mark
   (docs/MUSL.md).
 * The bridge, `libkovalen-musl.a`: windows, drawing, sound and settings
-  for a musl program (docs/MUSL.md section 3.1).
+  for a musl program (docs/MUSL.md section 3.1), Kovalen UI (`kui/kui.h`,
+  docs/TOOLKIT.md) and the reference-picture check (`golden.h`) for an
+  app's self-test.
 * FFmpeg's and dav1d's static libraries (docs/MUSL.md section 8.5).
   `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch them into
   `external/` and check their checksums.
@@ -318,6 +320,59 @@ the same binding on the build machine (`make kuilua-host-test`).
 A script that fails (a Lua error, a property kui refuses, over 64 MiB,
 one call over 3 seconds) stops, and its window says what went wrong and
 offers Quit; the reason goes to standard error, and the app exits 1.
+
+### Apps in C on Kovalen UI (TK8b)
+
+An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
+compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.
+Two folders show it, built exactly like this, with nothing from Kovalen
+but `build/app-sdk.mk`:
+
+* `apps/c-template`: the smallest whole app to copy - a window, a
+  message, a self-test with a reference picture - with its `Makefile`.
+* `apps/contacts`: **Contacts**, the toolkit's sample (a list of
+  people, found by typing, added and changed in a dialog, deleted with a
+  confirmation). It shows each part a real app needs:
+
+  | Part | Where |
+  |---|---|
+  | state, view, update (TOOLKIT.md section 7) | `app.h`, `app.c` |
+  | a list of thousands, drawn only where it is seen | `view_list` |
+  | a dialog with fields, a problem shown under them, Esc to close | `view_dialog` |
+  | reading the file off the UI thread (`kui_task_start`) | `load_work`, `loaded` |
+  | saving safely, one save at a time (`file_save_atomic`, docs/SAFE_SAVING.md) | `save`, `store.c` |
+  | the file read as hostile input: limits, refusals, a fuzzer | `model.c`, `tools/fuzz/kui/fuzz_contacts.c` |
+  | a file it can't read is shown and never saved over | `loaded` (PHASE_BROKEN) |
+  | the keyboard: Ctrl+N, Del, Enter in the list, Esc | `contacts_view` |
+  | agents: allowed to find, add and change; Delete is the person's (`KUI_PERSON_ONLY`) | `view_person`, `view_dialog` |
+  | the self-test: model, the window headless, pictures in both themes | `selftest.c` |
+
+Its `Makefile` is the one to start from:
+
+```make
+HERE := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+SDK ?= ../../build/app-sdk.mk
+include $(SDK)
+$(OBJ)/%.o: $(HERE)%.c $(SDK) $(KOVALEN_MUSL_DEPS)
+	$(KOVALEN_MUSL_CC) -O2 -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+$(PKG)/myapp: $(OBJECTS)
+	$(KOVALEN_MUSL_CC) -o $@ $(OBJECTS) $(KOVALEN_MUSL_LIBS)
+# then app.conf and licenses/musl.txt (MUSL_COPYRIGHT) into $(PKG), and
+	$(KOVALEN_MAKE_KAPP) $(PKG) myapp.kapp
+```
+
+`make -C apps/contacts SDK=/abs/build/app-sdk.mk OUT=/abs/out` makes
+`OUT/contacts.kapp`; Kovalen's own build calls it the same way. The
+program carries musl, so the package carries musl's notice.
+
+**The self-test runs on the build machine too.** Kovalen UI also builds
+for the build machine (`-DKUI_HOST`), so a C app's view, update and
+self-test can run there under the sanitizers, as Contacts' do
+(`tests/host/contacts_test.c`, `make contacts-host-test`): the same
+picture hashes as on Kovalen, as the fonts and the drawing code are the
+same. Keep the few calls only Kovalen has (`kui_run_app`,
+`kui_system_theme`, `golden_check`, `file_save_atomic`) in `main.c` and
+a small store file, as Contacts does.
 
 ## 3. Testing an app: its self-test, run by Kovalen
 

@@ -124,7 +124,7 @@ KOVALEN_MUSL_LIBS    := $(abspath $(KOVALEN_MUSL_LIB)) -lm
 KOVALEN_MUSL_SOURCES := $(sort $(wildcard user/wm/*.c user/gfx/*.c user/gfx/fonts/*.c \
                                           user/look/*.c user/kui/*.c)) user/kui/run/kovalen.c \
                         $(addprefix user/lib/,audio.c clipboard.c util.c settings.c \
-                                              settings_format.c system_prefs.c safesave.c sockets.c \
+                                              settings_format.c system_prefs.c safesave.c sockets.c golden.c \
                                               dns_client.c)
 # From the kernel's own library, shared with native programs: the DNS
 # message code under dns_client.c, SHA-256 (fetch --sha256), and the

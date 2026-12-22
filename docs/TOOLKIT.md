@@ -514,6 +514,14 @@ the program reaches a window (through the desktop, its identity checked
 by the kernel - docs/AGENTS.md), the desktop's pause and stop control,
 and the watcher wired to the action records.
 
+**The sample apps (TK8b).** `apps/contacts` (Contacts) is the whole
+pattern in one real app, and `apps/c-template` the smallest one to copy;
+both are built with the app SDK alone (docs/APPS-SDK.md "Apps in C on
+Kovalen UI"). Contacts uses tasks for its file (read once, saved one
+save at a time), a dialog, a list drawn only where it is seen, the
+keyboard, and `KUI_PERSON_ONLY` on every way to delete; its self-test
+runs the same on the build machine and on Kovalen, pictures included.
+
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce
 motion".

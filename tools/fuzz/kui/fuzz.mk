@@ -24,6 +24,9 @@
 #        runner, TK6) calls with a script's names and values: random calls,
 #        opens and closes, each described or refused cleanly
 #        (fuzz_kui_element.c). Runs from the top folder too.
+# contacts: the Contacts sample app's file (apps/contacts/model.c, TK8b):
+#        refused whole, or taken, written and read back to the same list
+#        and the same bytes (fuzz_contacts.c).
 
 FUZZ_KUI_SRC  := tools/fuzz/kui
 FUZZ_KUI_CODE := user/kui/theme.c
@@ -71,6 +74,13 @@ $(FUZZ_DIR)/fuzz-kui-choose: $(FUZZ_KUI_SRC)/fuzz_kui_choose.c user/wm/choose.c 
 	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DWM_HOST -Iuser -Isrc \
 	    $(FUZZ_KUI_SRC)/fuzz_kui_choose.c user/wm/choose.c $(FUZZ_DIR)/obj/driver.o -o $@
 
+$(FUZZ_DIR)/fuzz-kui-contacts: $(FUZZ_KUI_SRC)/fuzz_contacts.c apps/contacts/model.c \
+                               apps/contacts/contacts.h $(FUZZ_DIR)/obj/driver.o $(FUZZ_KUI_SRC)/fuzz.mk
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror \
+	    $(FUZZ_KUI_SRC)/fuzz_contacts.c apps/contacts/model.c $(FUZZ_DIR)/obj/driver.o -o $@
+
 # The seeds: both shipped themes, then each cut in half and with one line
 # doubled (a "given twice" refusal), so the fuzzer starts deep in the file.
 $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ_KUI_SRC)/fuzz.mk \
@@ -102,14 +112,19 @@ $(FUZZ_DIR)/seeds-kui/.done: res/themes/dark.theme res/themes/light.theme $(FUZZ
 	    > $(FUZZ_DIR)/seeds-kui/element/column-button-list
 	@printf '\050\005button\001\240\000\000\377\000\020\020\021\051\003\000\000\023' \
 	    > $(FUZZ_DIR)/seeds-kui/element/named
+	@mkdir -p $(FUZZ_DIR)/seeds-kui/contacts
+	@printf 'kovalen-contacts 1\nAda Lovelace\t+44 20 7946 0000\tada@example.org\nb\\tc\t\t\n' \
+	    > $(FUZZ_DIR)/seeds-kui/contacts/two
+	@printf 'kovalen-contacts 1\nZed\t\t\nAda\t\t\n' > $(FUZZ_DIR)/seeds-kui/contacts/out-of-order
 	@touch $@
 
-FUZZ_KUI_TARGETS := theme tree layout choose element
+FUZZ_KUI_TARGETS := theme tree layout choose element contacts
 FUZZ_KUI_LEN_theme := 70000
 FUZZ_KUI_LEN_tree  := 8192
 FUZZ_KUI_LEN_layout := 16384
 FUZZ_KUI_LEN_choose := 4096
 FUZZ_KUI_LEN_element := 8192
+FUZZ_KUI_LEN_contacts := 16384
 
 .PHONY: fuzz-kui fuzz-kui-quick $(addprefix fuzz-kui-,$(FUZZ_KUI_TARGETS))
 define fuzz_kui_target
