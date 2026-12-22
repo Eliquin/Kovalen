@@ -17,6 +17,8 @@
 #include "test/ktest.h"
 #include "block/crypt.h"
 #include "block/block.h"
+#include "session/vault.h"
+#include "lib/panic.h"
 #include "fs/vfs.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
@@ -51,6 +53,14 @@ static void drop_disk(void)
 {
     if (disk == NULL)
         return;
+    /* A mount here (storage_mount -> homes_attach) looks for encrypted
+     * homes while /home is in memory, and a ready volume on this disk is
+     * one (vault_scan keeps a reference to it). That is right on a real
+     * machine; in a full test run an earlier test can leave /home in
+     * memory, and block_unregister then waited for that reference for
+     * ever. The vault lets it go first. */
+    if (vault_present())
+        KASSERT(vault_test_forget() == 0);
     block_unregister(disk);
     if (saved_ops != NULL) {
         disk->ops = saved_ops;
