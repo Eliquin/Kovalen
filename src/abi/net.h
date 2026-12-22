@@ -129,7 +129,12 @@
  *       then as many struct net_fw_rule2 (with their counters) as fit
  *       in `size`, from `rule_offset` on, each `rule_size` bytes. `size`
  *       at least NET_FW_REPORT_SIZE_V1 (else -EINVAL). Fields are only
- *       ever added at the end. Anyone may read it; what is private is
+ *       ever added at the end. Version 2 (K422) adds each adapter's own
+ *       profile and network after version 1's fields; a `size` below
+ *       NET_FW_REPORT_SIZE_V2 gets version 1 (its header, then the rules
+ *       that fit after it), so a caller built for version 1 keeps
+ *       working. Read the rules from `rule_offset`, never from a fixed
+ *       place. Anyone may read it; what is private is
  *       left out for those who may not see it (NET_FW_REPORT_REDACTED):
  *       the gateway's MAC address for anyone but root, the Wi-Fi name for
  *       anyone but root and the person logged in, and the counters of
@@ -138,6 +143,8 @@
  *       Which rule decides a packet or a connection, and why, in which
  *       profile (docs/AI.md 3.1, P6): the question in the first fields,
  *       the answer written to the rest. Only asks: nothing is counted.
+ *       The profile is that of the adapter the peer is reached on (its
+ *       route; K422), named in `text`; no route: the strictest.
  *   SYS_NET(NET_FW_NETWORK_SET, const struct net_fw_network *n)  -> 0
  *       Root: mark a network Home (`profile` NET_FW_PROFILE_HOME) or
  *       forget it (NET_FW_PROFILE_PUBLIC: unknown networks are Public).
@@ -176,7 +183,9 @@
  *       other machines reset (-ENETDOWN), new ones refused (-ENETDOWN);
  *       loopback (127.x, this machine's own addresses) keeps working.
  *       0: on again - Wi-Fi as it was, DHCP asked again. Root only
- *       (-EPERM). Not kept across a restart: the network is on at boot.
+ *       (-EPERM). Kept across a restart (K409; src/net/netaccess.h):
+ *       left off, it is switched off again when root's settings are read
+ *       at boot (until then the network is on).
  *   SYS_NET(NET_CONN_LOG, struct net_conn_record *out, size_t max) -> n
  *       Every program's connections, so nothing goes over the network
  *       unseen: the last NET_CONN_LOG_MAX that ended (oldest first), then
@@ -803,15 +812,32 @@ struct net_fw_network {
 };
 _Static_assert(sizeof(struct net_fw_network) == 56, "struct net_fw_network is ABI");
 
+/* NET_FW_REPORT version 2 (K422): one adapter's own profile. Each
+ * adapter is judged by its own network (firewall.h, PROFILES): Home only
+ * when the network on it is one root marked Home. An adapter that is not
+ * listed has no network now (no link, no address): Public. */
+struct net_fw_adapter_profile {
+    char     ifname[8];         /* "eth0", "wlan0" ('\0'-padded)              */
+    uint32_t adapter;           /* its number: NET_INFO's / NET_REPORT's index */
+    uint32_t profile;           /* NET_FW_PROFILE_HOME / _PUBLIC, now         */
+    uint64_t profile_since_ms;  /* uptime when its profile last changed       */
+    struct net_fw_network network;  /* the network on it (hidden as `network`) */
+};
+_Static_assert(sizeof(struct net_fw_adapter_profile) == 80,
+               "struct net_fw_adapter_profile is ABI");
+
 /* NET_FW_REPORT: the header; the rules follow at `rule_offset`. */
-#define NET_FW_REPORT_VERSION   1u
+#define NET_FW_REPORT_VERSION   2u  /* 1: up to reserved; 2: + the adapters */
 struct net_fw_report {
     uint32_t version;           /* NET_FW_REPORT_VERSION of what was written  */
     uint32_t size;              /* bytes written, rules included              */
     uint32_t flags;             /* NET_FW_ENABLED, _PING, _LOADED, _UNSAVED,
                                    _STRICT, _FORCED, _NETWORK_PENDING,
                                    _REPORT_REDACTED                           */
-    uint32_t profile;           /* NET_FW_PROFILE_HOME / _PUBLIC, now         */
+    uint32_t profile;           /* NET_FW_PROFILE_HOME / _PUBLIC, now: the
+                                   strictest of the adapters' (Home only when
+                                   every adapter with a network is Home;
+                                   version 2's `adapters` say each one's)     */
     uint32_t rule_count;        /* rules there are                            */
     uint32_t rules_written;     /* of them, after the header                  */
     uint32_t rule_size;         /* sizeof(struct net_fw_rule2) of the kernel  */
@@ -831,10 +857,19 @@ struct net_fw_report {
     uint64_t rules_ended;       /* timed rules that ran out, since boot       */
     uint64_t uptime_ms;         /* when this record was taken                 */
     uint8_t  reserved[64];      /* 0                                          */
+    /* Version 2 (K422): the adapters with a network, each with its own
+     * profile, in adapter order. A caller built for version 1 passes
+     * less than NET_FW_REPORT_SIZE_V2 and gets version 1 without them. */
+    uint32_t adapter_count;     /* adapters[0..adapter_count) are valid       */
+    uint32_t reserved2;         /* 0                                          */
+    struct net_fw_adapter_profile adapters[NET_ADAPTERS_MAX];
 };
 #define NET_FW_REPORT_SIZE_V1   256u
-_Static_assert(sizeof(struct net_fw_report) == NET_FW_REPORT_SIZE_V1,
+#define NET_FW_REPORT_SIZE_V2   584u
+_Static_assert(sizeof(struct net_fw_report) == NET_FW_REPORT_SIZE_V2,
                "struct net_fw_report is ABI");
+_Static_assert(__builtin_offsetof(struct net_fw_report, adapter_count) == NET_FW_REPORT_SIZE_V1,
+               "version 2's fields start where version 1 ends");
 
 /* NET_FW_EXPLAIN. The question: */
 struct net_fw_explain {

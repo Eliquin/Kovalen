@@ -264,14 +264,21 @@ static long read_tail_locked(const char *path, char *tail, bool *whole)
  * after it. Nothing readable: the next line starts the chain again, which
  * `security verify` reports as a restart at that place.
  */
-static void chain_end_locked(const char *path, struct log_chain_end *end)
+static int injected_end_fault(const char *path);
+
+/* (*from_old, if asked: the end was read from the newest old copy.) */
+static bool chain_end_from_locked(const char *path, struct log_chain_end *end, bool *from_old)
 {
     char *tail = kmalloc(LOG_CHAIN_TAIL);
     memset(end, 0, sizeof *end);
+    if (from_old != NULL)
+        *from_old = false;
     if (tail == NULL)
-        return;
+        return false;
     bool whole = true;
-    long n = read_tail_locked(path, tail, &whole);
+    long n = injected_end_fault(path);
+    if (n == 0)
+        n = read_tail_locked(path, tail, &whole);
     if (n > 0) {
         log_chain_scan_tail(tail, (size_t)n, whole, end);
     } else if (n == 0) {
@@ -279,9 +286,390 @@ static void chain_end_locked(const char *path, struct log_chain_end *end)
         if (old_copy(path, 1, old) && (n = read_tail_locked(old, tail, &whole)) > 0) {
             log_chain_scan_tail(tail, (size_t)n, whole, end);
             end->ends_cut = false;      /* the cut line stays in the old copy */
+            if (from_old != NULL)
+                *from_old = end->chain.known;
         }
     }
     kfree(tail);
+    return n >= 0;                      /* false: a read failed (the end unknown) */
+}
+
+static bool chain_end_locked(const char *path, struct log_chain_end *end)
+{
+    return chain_end_from_locked(path, end, NULL);
+}
+
+/*
+ * WHICH STRAY BYTES ARE ATTESTED (K440). Bytes after a log's last linked
+ * line are attested as an interrupted write only when one can have been
+ * cut there:
+ *   - the computer did not stop cleanly last time (power cut, crash,
+ *     reset), and this log has not been written since this store was
+ *     attached - the first write after such a stop finds its remains; or
+ *   - a write to this log failed or was cut in this boot (the disk said
+ *     no, securityk died or failed in the middle of one) and none has
+ *     succeeded since.
+ * Otherwise they are left unattested, so `security verify` reports lines
+ * added at the end by hand as breaking the chain instead of as a cut.
+ * "Stopped cleanly" is a file, LOGS_CLOSED_FILE: written by the shutdown
+ * (security_store_close_logs) once no more lines can come and no log
+ * waits for its remains to be attested; taken away (and its removal
+ * synced) when the store is attached, before any log is written. Whoever
+ * can write the disk in another computer can remove it too - as they can
+ * recompute the chain (lib/log_chain.h); it tightens what an honest log
+ * shows, it is no seal.
+ *
+ * The logs are known by their file names (TRUST_LOGS of them; past that
+ * a log is judged as if it had not been written yet, and a failure of
+ * one makes every such log's remains attestable: never a false break).
+ */
+#define LOGS_CLOSED_FILE "logs-closed"
+#define TRUST_LOGS       64
+static struct spinlock trust_lock = SPINLOCK_INIT("security store logs");
+static uint64_t trust_next_write = 1;   /* the next write's token (never 0) */
+static struct {
+    char name[64];
+    bool written;                       /* written whole since the attach   */
+    bool suspect;                       /* a write failed or was cut since  */
+    /* The anchor (K439, below). */
+    bool start_taken;                   /* `start` read before the first write */
+    bool start_old;                     /* `start` read from the newest old copy */
+    bool lost;                          /* a read of its end failed          */
+    bool changed;                       /* its end moved between two writes  */
+    uint64_t in_flight;                 /* the write begun, not ended (0: none) */
+    struct log_chain start, end;
+    uint64_t size;                      /* the log's size after the last write */
+    uint64_t writes;
+    uint32_t rotations;
+} trust[TRUST_LOGS];                    /* under trust_lock                 */
+static size_t trust_count;
+static bool trust_untracked_suspect;
+static bool trust_untracked_written;    /* a log past TRUST_LOGS was written */
+static bool last_stop_clean;            /* LOGS_CLOSED_FILE was there       */
+static bool logs_closed;                /* the shutdown closed them         */
+static char trust_store[FILE_PATH_MAX]; /* the store all this is about      */
+static uint64_t trust_mount_serial;     /* its file system's mount serial   */
+static uint32_t trust_volume;           /* its volume serial (0: none)      */
+
+/* trust_lock held: `name`'s entry (made if `make` and there is room). */
+static size_t trust_find_locked(const char *name, bool make)
+{
+    for (size_t i = 0; i < trust_count; i++)
+        if (strcmp(trust[i].name, name) == 0)
+            return i;
+    if (!make || trust_count == TRUST_LOGS || strlen(name) >= sizeof trust[0].name)
+        return SIZE_MAX;
+    size_t i = trust_count++;
+    memset(&trust[i], 0, sizeof trust[i]);
+    strlcpy(trust[i].name, name, sizeof trust[i].name);
+    return i;
+}
+
+bool security_store_log_may_attest(const char *name)
+{
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    size_t i = trust_find_locked(name, false);
+    bool may = i != SIZE_MAX ? trust[i].suspect || (!last_stop_clean && !trust[i].written)
+                             : trust_untracked_suspect || !last_stop_clean;
+    spin_unlock_irqrestore(&trust_lock, flags);
+    return may;
+}
+
+void security_store_log_written(const char *name, int err)
+{
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    size_t i = trust_find_locked(name, true);
+    if (i == SIZE_MAX) {
+        if (err != 0)
+            trust_untracked_suspect = true;
+    } else if (err == 0) {
+        trust[i].written = true;
+        trust[i].suspect = false;
+    } else {
+        trust[i].suspect = true;
+    }
+    spin_unlock_irqrestore(&trust_lock, flags);
+}
+
+bool security_store_logs_open(void)
+{
+    return !__atomic_load_n(&logs_closed, __ATOMIC_ACQUIRE);
+}
+
+/* The attach (writer_mutex not held): a store other than the last one
+ * (or the first) starts over; then "stopped cleanly" is read and taken
+ * away, so a crash from now on is seen at the next start. Attaching the
+ * same store again (a disk's guard taken off and put back) keeps what
+ * this boot knows.
+ *
+ * "The same store" is the same path on the same volume: the same mount
+ * (its serial), or a volume that carries a serial of its own (FAT, exFAT)
+ * mounted again. A different disk mounted where the store was is not
+ * judged against the old disk's records - before, the path alone decided,
+ * so a new volume at the same place inherited them and its logs read as
+ * "changed" (found by the full test run: the log tests' RAM disks at one
+ * path, 22 December 2026). A volume without a serial of its own (ext4,
+ * the RAM file system) mounted again starts over too: the kernel can't
+ * tell it from another (PLAN.md K439). */
+static void trust_attach(const char *store, struct filesystem *fs)
+{
+    mutex_lock(&fs->lock);
+    uint64_t mount_serial = fs->serial;
+    mutex_unlock(&fs->lock);
+    uint32_t volume = fs->volume_serial;
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    bool same_volume = trust_mount_serial == mount_serial ||
+                       (volume != 0 && volume == trust_volume);
+    bool same = strcmp(trust_store, store) == 0 && same_volume;
+    bool moved = !same && trust_store[0] != '\0' && strcmp(trust_store, store) == 0;
+    trust_mount_serial = mount_serial;
+    trust_volume = volume;
+    if (!same) {
+        strlcpy(trust_store, store, sizeof trust_store);
+        trust_count = 0;
+        trust_untracked_suspect = false;
+        trust_untracked_written = false;
+        last_stop_clean = false;
+    }
+    spin_unlock_irqrestore(&trust_lock, flags);
+    if (moved)
+        klog_info("Security: the store %s is on another volume than before: the kernel's "
+                  "record of its logs starts again", store);
+    char path[FILE_PATH_MAX];
+    if (path_join(path, sizeof path, "%s/%s", store, LOGS_CLOSED_FILE) < 0)
+        return;
+    struct file_info info;
+    struct cred saved = cred_begin_system_work();
+    bool closed = vfs_stat(path, &info) == 0 && info.type == FILE_TYPE_FILE;
+    cred_end_system_work(saved);
+    if (!closed)
+        return;
+    if (!same) {
+        flags = spin_lock_irqsave(&trust_lock);
+        last_stop_clean = true;
+        spin_unlock_irqrestore(&trust_lock, flags);
+    }
+    int err = security_store_write_kernel(SECURITY_REQUEST_REMOVE_MARK, LOGS_CLOSED_FILE, NULL, 0);
+    if (err < 0)
+        klog_fail("Security: can't take away %s (%s): a crash in this start would look like "
+                  "a clean stop, and its cut log lines would be reported as breaks", path,
+                  error_name(err));
+}
+
+/*
+ * THE KERNEL'S ANCHOR (K439). The chain (lib/log_chain.h) shows that a
+ * log is one unbroken sequence, but not that it is all there: lines cut
+ * off the end, an oldest copy deleted, or every link recomputed from an
+ * edit on leave a chain that checks. So the kernel keeps, for this boot,
+ * per log (by its file name, in the trust table above):
+ *   start  where its chain ended before this boot's first write to it
+ *          (read from the disk then; "known" false: no chain yet);
+ *   end    where it ended after the last write (read back from the disk
+ *          after each one, whoever wrote it - the kernel or securityk);
+ *   writes and rotations (the log's size fell: a new file was begun);
+ *   changed: before a write its end was not where the last one left it
+ *          (the next write would read the changed end back and hide it).
+ * `security verify` (SECURITY_LOG_ANCHORS, root) compares: the newest
+ * linked line must be `end`, and `start` must still be in the chain
+ * unless enough rotations could have dropped it (SECURITY_LOG_KEEP; one
+ * fewer when `start` came from the newest old copy because the log
+ * itself was missing or empty: start_old) - no chain at the start: the
+ * chain must begin in the oldest copy. Anything done to the files in
+ * this boot after a write is then seen, whoever could write the disk.
+ * What it can't see: what happened before this boot's first write (the
+ * anchor starts from the disk as found; a key sealed in a TPM across
+ * boots is the next step), and a log whose end could not be read, before
+ * a write or after one (`lost`: said so, never a false "intact" or
+ * "match").
+ *
+ * EACH WRITE IS BEGUN AND ENDED (anchor_before / anchor_after, both
+ * under writer_mutex): the before hands out a token and marks the log
+ * `in_flight` with it; only the after with that token reads the end
+ * back. While a write is in flight the record says so (BUSY), so
+ * `security verify` checks again rather than call lines it finds past
+ * `end` a cut. securityk's writes are begun when the kernel hands it the
+ * request and ended when it answers - or when it dies, from
+ * security_service_ended, after the kernel's own writer may already have
+ * been woken. So whichever comes first ends a write in flight: a before
+ * that finds one takes the end on the disk as what it left (as its after
+ * would have, without the "changed" check: a foreign write's end is not
+ * known until read), and the late after, whose token is no longer the
+ * log's, does nothing - never a false "changed" because a dead writer's
+ * end was read after the next writer had begun (K439 review).
+ */
+static const char *log_name_of(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash != NULL ? slash + 1 : path;
+}
+
+/* writer_mutex held, as root: the log's size (0 when it isn't there). */
+static bool log_size_locked(const char *path, uint64_t *size)
+{
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    *size = err == 0 ? info.size : 0;
+    return err == 0 || err == -ENOENT;
+}
+
+static bool same_link(const struct log_chain *a, const struct log_chain *b)
+{
+    return a->known == b->known &&
+           (!a->known || memcmp(a->head, b->head, LOG_CHAIN_HASH) == 0);
+}
+
+/* trust_lock held: what a write to log i left - its end and size read
+ * from the disk (ok: they could be read) - into the record. */
+static void anchor_took_end_locked(size_t i, const struct log_chain_end *end, uint64_t size,
+                                   bool ok)
+{
+    if (ok && size < trust[i].size)
+        trust[i].rotations++;
+    trust[i].end = end->chain;
+    trust[i].size = size;
+    trust[i].lost = trust[i].lost || !ok;
+    trust[i].writes++;
+    trust[i].in_flight = 0;
+}
+
+/* writer_mutex held, as root: before a write to `path`; its token for
+ * anchor_after (0: a log past the table, not tracked). This boot's
+ * first: where its chain ends now is the start. Every later one: the end
+ * must still be where the last write left it - else lines were cut off
+ * or the links recomputed in between, and the next write would hide it
+ * (its end is read back from the disk): `changed`, for the boot. An end
+ * that can't be read here leaves that unchecked: `lost`, for the boot
+ * (else a change in between would later be reported as a match). A write
+ * still in flight (securityk died in it, or its answer is not in yet):
+ * what is on the disk is what it left. */
+static uint64_t anchor_before_locked(const char *path)
+{
+    const char *name = log_name_of(path);
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    size_t i = trust_find_locked(name, true);
+    bool untracked = i == SIZE_MAX;
+    spin_unlock_irqrestore(&trust_lock, flags);
+    if (untracked)
+        return 0;
+    struct log_chain_end end;
+    uint64_t size = 0;
+    bool from_old = false;
+    bool ok = chain_end_from_locked(path, &end, &from_old) && log_size_locked(path, &size);
+    bool changed = false, unread = false;
+    uint64_t token = 0;
+    flags = spin_lock_irqsave(&trust_lock);
+    i = trust_find_locked(name, false);
+    if (i != SIZE_MAX && !trust[i].start_taken) {
+        trust[i].start_taken = true;
+        trust[i].start = end.chain;
+        trust[i].start_old = from_old;
+        trust[i].end = end.chain;
+        trust[i].size = size;
+        trust[i].lost = trust[i].lost || !ok;
+    } else if (i != SIZE_MAX && trust[i].in_flight != 0) {
+        anchor_took_end_locked(i, &end, size, ok);      /* the foreign write's end */
+    } else if (i != SIZE_MAX && !ok) {
+        unread = !trust[i].lost;
+        trust[i].lost = true;
+    } else if (i != SIZE_MAX && !trust[i].lost && !trust[i].changed &&
+               !same_link(&end.chain, &trust[i].end)) {
+        trust[i].changed = changed = true;
+    }
+    if (i != SIZE_MAX) {
+        token = trust_next_write++;
+        trust[i].in_flight = token;
+    }
+    spin_unlock_irqrestore(&trust_lock, flags);
+    if (changed)
+        klog_fail("Security: the log %s was changed between two writes (its last link is "
+                  "not the one written): lines cut off, or the links recomputed", path);
+    if (unread)
+        klog_fail("Security: can't read where the log %s ends before a write: what happened "
+                  "to it since the last one can't be checked in this start", path);
+    return token;
+}
+
+/* writer_mutex held, as root: after the write `token` to `path` (whether
+ * it worked or not: what is on the disk now is what counts). Nothing if
+ * the write was ended already (by the next one's before). */
+static void anchor_after_locked(const char *path, uint64_t token)
+{
+    const char *name = log_name_of(path);
+    struct log_chain_end end;
+    uint64_t size = 0;
+    bool ok = chain_end_locked(path, &end) && log_size_locked(path, &size);
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    size_t i = trust_find_locked(name, token == 0);
+    if (i == SIZE_MAX) {
+        if (token == 0)
+            trust_untracked_written = true;
+    } else if (token != 0 && trust[i].in_flight == token) {
+        anchor_took_end_locked(i, &end, size, ok);
+    }
+    spin_unlock_irqrestore(&trust_lock, flags);
+}
+
+struct anchor_call {
+    const char *path;
+    uint64_t token;
+};
+
+static int anchor_before_now(void *arg)
+{
+    struct anchor_call *call = arg;
+    call->token = anchor_before_locked(call->path);
+    return 0;
+}
+
+static int anchor_after_now(void *arg)
+{
+    struct anchor_call *call = arg;
+    anchor_after_locked(call->path, call->token);
+    return 0;
+}
+
+static int as_writer(int (*fn)(void *arg), void *arg);
+
+uint64_t security_store_log_anchor_before(const char *path)
+{
+    struct anchor_call call = { path, 0 };
+    as_writer(anchor_before_now, &call);
+    return call.token;
+}
+
+void security_store_log_anchor_after(const char *path, uint64_t token)
+{
+    struct anchor_call call = { path, token };
+    as_writer(anchor_after_now, &call);
+}
+
+size_t security_store_log_anchors(struct security_log_anchor *out, size_t max)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    for (size_t i = 0; i < trust_count && n < max; i++) {
+        if (trust[i].writes == 0 && trust[i].in_flight == 0)
+            continue;                   /* not written this boot */
+        struct security_log_anchor *a = &out[n++];
+        memset(a, 0, sizeof *a);
+        strlcpy(a->name, trust[i].name, sizeof a->name);
+        memcpy(a->start, trust[i].start.head, sizeof a->start);
+        memcpy(a->end, trust[i].end.head, sizeof a->end);
+        a->flags = (trust[i].start.known ? SECURITY_ANCHOR_START_KNOWN : 0) |
+                   (trust[i].end.known ? SECURITY_ANCHOR_END_KNOWN : 0) |
+                   (trust[i].lost ? SECURITY_ANCHOR_LOST : 0) |
+                   (trust[i].changed ? SECURITY_ANCHOR_CHANGED : 0) |
+                   (trust[i].in_flight != 0 ? SECURITY_ANCHOR_BUSY : 0) |
+                   (trust[i].start_old ? SECURITY_ANCHOR_START_OLD : 0);
+        a->rotations = trust[i].rotations;
+        a->writes = trust[i].writes;
+    }
+    if (trust_untracked_written && n < max) {
+        memset(&out[n], 0, sizeof out[n]);
+        out[n++].flags = SECURITY_ANCHOR_OVERFLOW;
+    }
+    spin_unlock_irqrestore(&trust_lock, flags);
+    return n;
 }
 
 /* writer_mutex held, as root: add `data` to the end of `path`, after
@@ -289,20 +677,43 @@ static void chain_end_locked(const char *path, struct log_chain_end *end)
  * each step one rename (a power cut loses no line). Each line gets its
  * link in the log's chain on the way (G8c, lib/log_chain.h); the same as
  * securityk does. */
-static int append_locked(const char *path, const void *data, size_t size)
+static int append_raw_locked(const char *path, bool attest, const void *data, size_t size);
+
+static int append_locked(const char *path, bool attest, const void *data, size_t size)
+{
+    if (!security_store_logs_open())
+        return -ECANCELED;              /* the shutdown closed the logs */
+    uint64_t token = anchor_before_locked(path);
+    int err = append_raw_locked(path, attest, data, size);
+    anchor_after_locked(path, token);   /* (K439) */
+    return err;
+}
+
+static int append_raw_locked(const char *path, bool attest, const void *data, size_t size)
 {
     struct log_chain_end end;
     chain_end_locked(path, &end);
+    if (!attest)
+        end.attestable = false;         /* no write can have been cut there (K440) */
     struct file_info info;
     if (vfs_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE) {
+        /* Each step synced before the next (K430): a file system writes
+         * its folder's changes back in its own order, so unsynced renames
+         * could land out of order - a power cut then left an old copy's
+         * name on lines one step newer (FAT32: a broken chain; found by
+         * agent_log_rotation_survives_power_cuts). */
         char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
         if (old_copy(path, SECURITY_LOG_KEEP, to)) {
-            vfs_unlink(to);
+            if (vfs_unlink(to) == 0)
+                vfs_sync_path(to);
             for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--)
-                if (old_copy(path, n - 1, from) && old_copy(path, n, to))
-                    vfs_rename(from, to);       /* -ENOENT: not that many yet */
-            if (old_copy(path, 1, to) && vfs_rename(path, to) == 0)
+                if (old_copy(path, n - 1, from) && old_copy(path, n, to) &&
+                    vfs_rename(from, to) == 0)  /* -ENOENT: not that many yet */
+                    vfs_sync_path(to);
+            if (old_copy(path, 1, to) && vfs_rename(path, to) == 0) {
+                vfs_sync_path(to);
                 end.ends_cut = false;   /* a new file: its cut line stays behind */
+            }
         }
     }
     size_t sealed_size = log_chain_sealed_size(data, size, &end);
@@ -343,24 +754,46 @@ struct write_order {
     const char *path;
     const void *data;
     size_t size;
+    bool attest;                        /* APPEND: strays may be a cut's   */
 };
+
+/* REMOVE_MARK: `path` taken away and the folder synced (-ENOENT: it was
+ * not there, which is as good). */
+static int remove_locked(const char *path)
+{
+    int err = vfs_unlink(path);
+    if (err == -ENOENT)
+        return 0;
+    if (err < 0)
+        return err;
+    char folder[FILE_PATH_MAX];
+    strlcpy(folder, path, sizeof folder);
+    char *slash = strrchr(folder, '/');
+    if (slash != NULL && slash != folder)
+        *slash = '\0';
+    return vfs_sync_path(folder);
+}
 
 static int write_now(void *arg)
 {
     const struct write_order *w = arg;
-    return w->kind == SECURITY_REQUEST_APPEND ? append_locked(w->path, w->data, w->size)
-                                              : write_atomic_locked(w->path, w->data, w->size);
+    if (w->kind == SECURITY_REQUEST_APPEND)
+        return append_locked(w->path, w->attest, w->data, w->size);
+    if (w->kind == SECURITY_REQUEST_REMOVE_MARK)
+        return remove_locked(w->path);
+    return write_atomic_locked(w->path, w->data, w->size);
 }
 
 /* Do one store write as the kernel itself. */
-static int kernel_write(uint32_t kind, const char *path, const void *data, size_t size)
+static int kernel_write(uint32_t kind, const char *path, const void *data, size_t size,
+                        bool attest)
 {
-    struct write_order w = { kind, path, data, size };
+    struct write_order w = { kind, path, data, size, attest };
     return as_writer(write_now, &w);
 }
 
 /* The kernel's own write of a store file by name (service.c's fallback
- * for the log). */
+ * for the log). An APPEND is judged and counted as K440 says (above). */
 int security_store_write_kernel(uint32_t kind, const char *name, const void *data, size_t size)
 {
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
@@ -368,7 +801,61 @@ int security_store_write_kernel(uint32_t kind, const char *name, const void *dat
         return -ENOENT;
     if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
-    return kernel_write(kind, path, data, size);
+    if (kind != SECURITY_REQUEST_APPEND)
+        return kernel_write(kind, path, data, size, false);
+    int err = kernel_write(kind, path, data, size, security_store_log_may_attest(name));
+    if (err != -ECANCELED)
+        security_store_log_written(name, err);
+    return err;
+}
+
+/* The shutdown (K440): no log line is written after this (appends are
+ * -ECANCELED), and LOGS_CLOSED_FILE says the stop was clean - unless
+ * `busy` (the service may still be writing one) or a log waits for its
+ * cut remains to be attested: then it is not written, and the next start
+ * attests as after a crash. */
+static int close_now(void *arg)
+{
+    const bool *busy = arg;
+    __atomic_store_n(&logs_closed, true, __ATOMIC_RELEASE);
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    bool suspect = trust_untracked_suspect;
+    for (size_t i = 0; i < trust_count; i++)
+        suspect = suspect || trust[i].suspect;
+    spin_unlock_irqrestore(&trust_lock, flags);
+    if (*busy || suspect)
+        return -EBUSY;
+    char folder[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return -ENOENT;
+    if (path_join(path, sizeof path, "%s/%s", folder, LOGS_CLOSED_FILE) < 0)
+        return -ENAMETOOLONG;
+    static const char text[] = "The logs were closed by a clean shutdown (K440).\n";
+    return write_atomic_locked(path, text, sizeof text - 1);
+}
+
+int security_store_close_logs(bool busy)
+{
+    int err = as_writer(close_now, &busy);
+    if (err == -EBUSY)
+        klog_info("Security: the logs are closed, but a write to one may have been cut: the "
+                  "next start checks them as after a crash");
+    else if (err < 0 && err != -ENOENT)
+        klog_warn("Security: can't mark the logs closed (%s): the next start checks them as "
+                  "after a crash", error_name(err));
+    return err;
+}
+
+void security_store_test_restart(bool clean)
+{
+    uint64_t flags = spin_lock_irqsave(&trust_lock);
+    trust_store[0] = '\0';             /* the next attach is a new start's */
+    trust_count = 0;
+    trust_untracked_suspect = false;
+    trust_untracked_written = false;
+    last_stop_clean = clean;
+    spin_unlock_irqrestore(&trust_lock, flags);
+    __atomic_store_n(&logs_closed, false, __ATOMIC_RELEASE);
 }
 
 int security_store_replace(const char *name, const void *data, size_t size)
@@ -392,7 +879,7 @@ int security_store_replace(const char *name, const void *data, size_t size)
     if (err != -ENOENT)
         klog_fail("Security: the security service could not write %s (%s); "
                   "the kernel writes it itself", path, error_name(err));
-    err = kernel_write(SECURITY_REQUEST_REPLACE, path, data, size);
+    err = kernel_write(SECURITY_REQUEST_REPLACE, path, data, size, false);
     if (err < 0)
         klog_fail("Security: can't write %s: %s", path, error_name(err));
     return err;
@@ -412,6 +899,32 @@ void security_store_test_fail_reads(const char *name, int err, uint32_t count)
     fault_err = err;
     fault_count = name != NULL && err < 0 ? count : 0;
     spin_unlock_irqrestore(&fault_lock, flags);
+}
+
+/* For tests (security_store_test_fail_end_reads): the next `count`
+ * reads of the end of the log `name` (by its file name; its old copies
+ * are other names) fail with -EIO - a disk that can't be read there. */
+static char     end_fault_name[64];
+static uint32_t end_fault_count;
+
+void security_store_test_fail_end_reads(const char *name, uint32_t count)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    strlcpy(end_fault_name, name != NULL ? name : "", sizeof end_fault_name);
+    end_fault_count = name != NULL ? count : 0;
+    spin_unlock_irqrestore(&fault_lock, flags);
+}
+
+static int injected_end_fault(const char *path)
+{
+    uint64_t flags = spin_lock_irqsave(&fault_lock);
+    int err = 0;
+    if (end_fault_count > 0 && strcmp(end_fault_name, log_name_of(path)) == 0) {
+        end_fault_count--;
+        err = -EIO;
+    }
+    spin_unlock_irqrestore(&fault_lock, flags);
+    return err;
 }
 
 static int injected_fault(const char *name)
@@ -769,7 +1282,7 @@ int security_store_test_tidy(const char *folder, unsigned *left, unsigned *remov
 
 int security_store_test_write(const char *path, const void *data, size_t size)
 {
-    return kernel_write(SECURITY_REQUEST_REPLACE, path, data, size);
+    return kernel_write(SECURITY_REQUEST_REPLACE, path, data, size, false);
 }
 
 /* ------------------------------------------------ attach and detach -- */
@@ -816,6 +1329,9 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
             klog_fail("Security: can't mark %s/%s as the security store (%s): it is not "
                       "protected from root's programs", mount, folder, error_name(err));
     }
+    char store[FILE_PATH_MAX];
+    if (security_store_path(store))
+        trust_attach(store, fs);        /* before any log is written (K440) */
     store_tidy();
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();

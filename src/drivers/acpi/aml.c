@@ -135,7 +135,8 @@ static bool device_is(ACPI_HANDLE handle, const char *hid)
 /* Every Notify() of the firmware (the "acpi notify" thread): recorded;
  * the battery's, the adapter's and the lid's wake the power service
  * (battery.h); a control-method power button pressed asks the person
- * (battery_power_button: "Shut down?", then a clean shutdown). */
+ * (battery_power_button: "Shut down?", then a clean shutdown); a
+ * processor's 0x80/0x81 goes to cstate.c (K258). */
 static void notify_handler(ACPI_HANDLE device, UINT32 value, void *context)
 {
     (void)context;
@@ -144,6 +145,9 @@ static void notify_handler(ACPI_HANDLE device, UINT32 value, void *context)
     __atomic_add_fetch(&aml_counters.notifies, 1, __ATOMIC_RELAXED);
     aml_event_record(AML_EVENT_NOTIFY, value, path);
     if (battery_notify(device, value))
+        return;
+    /* A processor's 0x80/0x81: P-state limit or C-states changed (K258). */
+    if (acpi_cstate_notify(device, value))
         return;
     if (value == 0x80 && device_is(device, "PNP0C0C")) {
         aml_event_record(AML_EVENT_POWER_BUTTON, value, path);

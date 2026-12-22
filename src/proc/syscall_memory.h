@@ -9,4 +9,10 @@
 
 int64_t sys_memory(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+/* For the tests only (K430 review): `hook` runs in each file map of an
+ * agent's program right after it took the file's handle, before the
+ * mapping is added (agent_map_lock held). NULL: nothing. */
+struct process;
+void memory_test_agent_map_hook(void (*hook)(struct process *p));
+
 #endif

@@ -504,6 +504,35 @@ static void check_watchdog(struct snapshot *s)
     }
 }
 
+/* Intel's serial-IO (LPSS, DesignWare) I2C controllers in the PCI list:
+ * vendor Intel, class "serial bus, other" (0x0C/0x80), at device 0x15
+ * (I2C 0-3) or 0x19 functions 0-1 (I2C 4-5), where every Intel PCH since
+ * Skylake puts them (the Legion: 00:15.0, 00:15.1). Their count, and
+ * where (" 00:15.0, 00:15.1") in `where`. 0 when the list was not read. */
+static uint32_t i2c_controllers(const struct snapshot *s, char *where, size_t size)
+{
+    uint32_t n = 0;
+    size_t used = 0;
+    where[0] = '\0';
+    if (!s->devpower_valid)
+        return 0;
+    uint32_t count = s->devpower_count <= HWINFO_PCI_MAX ? s->devpower_count : HWINFO_PCI_MAX;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct hwinfo_devpower_fn *f = &s->devpower[i];
+        if (f->vendor != 0x8086 || f->class_code != 0x0C || f->subclass != 0x80)
+            continue;
+        if (!(f->slot == 0x15 || (f->slot == 0x19 && f->function <= 1)))
+            continue;
+        n++;
+        if (used < size) {
+            int w = snprintf(where + used, size - used, "%s%02x:%02x.%x", n > 1 ? ", " : "",
+                             f->bus, f->slot, f->function);
+            used = w < 0 ? size : used + (size_t)w;   /* cut short: stop adding */
+        }
+    }
+    return n;
+}
+
 static void check_drivers(struct snapshot *s)
 {
     if (!s->drivers_valid) {
@@ -518,13 +547,24 @@ static void check_drivers(struct snapshot *s)
         if (d->state == HWINFO_DRIVER_RUNNING)
             running++;
         if (d->state == HWINFO_DRIVER_FAILED && strcmp(d->name, "ps2mouse") == 0) {
-            /* Most laptops of the last years connect the touchpad over I2C
-             * (HID over I2C), not the PS/2 port: nothing answering there is
-             * normal for them, not a fault (K256: the Legion). */
+            /* Nothing answering on the PS/2 port is normal, not a fault:
+             * a desktop has a USB mouse, and most laptops of the last
+             * years connect the touchpad over I2C (HID over I2C). When
+             * the PCI list shows Intel's serial-IO I2C controllers, the
+             * touchpad is most likely behind them (K256: the Legion). */
             any = true;
-            add(s, SEV_INFO, "Drivers", "No PS/2 mouse or touchpad",
-                "%s (%s). A laptop's touchpad is usually connected over I2C, which "
-                "Kovalen has no driver for yet; a USB mouse works.", d->what, d->message);
+            char where[64];
+            uint32_t i2c = i2c_controllers(s, where, sizeof where);
+            if (i2c > 0)
+                add(s, SEV_INFO, "Drivers", "The touchpad is probably on I2C",
+                    "No PS/2 mouse or touchpad answers (%s), and this machine has %u I2C "
+                    "serial bus controller%s (%s): the touchpad is probably on I2C, which "
+                    "Kovalen has no driver for yet. A USB mouse works.", d->message, i2c,
+                    i2c == 1 ? "" : "s", where);
+            else
+                add(s, SEV_INFO, "Drivers", "No PS/2 mouse or touchpad",
+                    "%s (%s). A USB mouse works; a laptop's touchpad on I2C has no driver "
+                    "in Kovalen yet.", d->what, d->message);
             continue;
         }
         if (d->state == HWINFO_DRIVER_FAILED) {

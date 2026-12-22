@@ -129,6 +129,11 @@ int  page_cache_get(struct vfs_file *file, struct page_cache **out);
 struct page_cache *page_cache_find(struct vfs_file *file);
 void page_cache_hold(struct page_cache *pc);
 void page_cache_put(struct page_cache *pc);
+/* Where the cache's file is: its file system, and the path inside it its
+ * reader was opened by (NULL: not known; another link to the same file
+ * may be what a program opened). Both fixed for the cache's life: valid
+ * while a reference is held. For an agent's revocation (K430). */
+struct filesystem *page_cache_place(const struct page_cache *pc, const char **relative_out);
 
 /* --- for the VFS (fs/vfs.c): read() and write() while a cache exists --- */
 
@@ -228,5 +233,14 @@ int  page_cache_write_mapped_for_tests(struct vfs_file *writer, uint64_t offset,
                                        const void *data, size_t size);
 /* Changed pages the cache of `file`'s file holds (0: no cache). */
 size_t page_cache_dirty_pages_for_tests(struct vfs_file *file);
+/* Called by page_cache_sync_all, in the syncing thread, with how many of
+ * the caches it holds belong to `fs` (the one given with the hook), once
+ * it has taken them and before it syncs any (each stays busy - an unmount
+ * of its volume is -EBUSY - until the hook returns). NULL: none, the
+ * normal state. One at a time; K451's test makes the busy window certain
+ * with it on one CPU too. */
+typedef void (*page_cache_sync_hook)(size_t caches_of_fs_held);
+void page_cache_set_sync_all_hook_for_tests(page_cache_sync_hook hook,
+                                            const struct filesystem *fs);
 
 #endif

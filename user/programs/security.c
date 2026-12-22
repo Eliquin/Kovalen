@@ -11,7 +11,9 @@
  *   security report TEXT...           add a line to the security log
  *   security verify [--report]        root: check the store's logs' chains
  *                                     (lib/log_chain.h): the first broken
- *                                     link of each, cut lines, restarts;
+ *                                     link of each, cut lines, restarts,
+ *                                     and the kernel's record of this
+ *                                     start (K439);
  *                                     --report: versioned key=value lines
  *
  * Programs run only from /bin (the boot image) and the places root
@@ -150,20 +152,81 @@ static void explain(const char *what, int err)
  *
  *   verify v1 log=security.log files=3 lines=812 linked=812 before_chain=0
  *     cut=0 restarts=0 broken=0 started_mid_chain=1 cut_at_end=0
- *     first_broken=- first_restart=- first_cut=- result=intact
+ *     first_broken=- first_restart=- first_cut=- result=intact anchor=match
  *
  * (one line; fields only ever added at the end). result: intact;
- * broken (a link that doesn't check, or an unchained line nothing
- * attests); or restarted (the chain starts again somewhere: a writer
- * could not read the log's end - or someone made it look so, so the
- * lines before can't be vouched for). Exit 1 unless every log is intact.
- * Lines an interrupted write left, attested by the next write, are
- * reported but break nothing.
+ * broken (a link that doesn't check, an unchained line nothing attests,
+ * or the files disagree with the kernel's anchor); or restarted (the
+ * chain starts again somewhere: a writer could not read the log's end -
+ * or someone made it look so, so the lines before can't be vouched
+ * for). Exit 1 unless every log is intact. Lines an interrupted write
+ * left, attested by the next write, are reported but break nothing.
+ *
+ * THE KERNEL'S ANCHOR (K439; security/store.c). For each log written in
+ * this boot the kernel knows where its chain ended before the boot's
+ * first write and after the last one (SECURITY_LOG_ANCHORS). anchor=
+ *   match     the newest linked line is the kernel's last one, and the
+ *             chain still holds where this boot began (or, for a log
+ *             begun in this boot, begins in its oldest copy)
+ *   cut       the newest linked line is not the kernel's last: lines cut
+ *             off the end, or the links recomputed (result=broken)
+ *   dropped   where this boot began is gone: a copy deleted
+ *             (result=broken)
+ *   changed   before one of this boot's writes, the end was not where
+ *             the write before had left it (result=broken; it stays so
+ *             until the next start)
+ *   missing   the kernel saw it written, but no copy is there
+ *             (result=broken)
+ *   none      not written in this boot: the chain alone speaks
+ *   lost      the kernel could not read the log's end after a write: the
+ *             chain alone speaks
+ *   busy      it was being written while checked (three times, 50 ms
+ *             apart; a write begun and not yet ended counts - the kernel
+ *             says so, SECURITY_ANCHOR_BUSY): the chain alone speaks; run
+ *             it again
+ * What happened before this boot's first write is not covered.
  */
-#define VERIFY_LOGS_MAX 128
+#define VERIFY_LOGS_MAX  128
+#define VERIFY_ATTEMPTS  3
+#define VERIFY_PAUSE_MS  50             /* between them: a write ends meanwhile */
 
 static char verify_line[LOG_CHAIN_LINE_MAX + 1];
 static char verify_chunk[4096];
+
+static struct security_log_anchor anchors[SECURITY_ANCHORS_MAX];
+static long anchor_count;               /* < 0: not readable */
+
+/* The link this pass looks for (the anchor's start), and whether it was
+ * seen as some line's link. */
+static const uint8_t *seek_link;
+static bool seek_found;
+
+static long read_anchors(void)
+{
+    return anchor_count = security_log_anchors(anchors, SECURITY_ANCHORS_MAX);
+}
+
+/* The kernel's record of `log`, or NULL. */
+static const struct security_log_anchor *anchor_of(const char *log)
+{
+    for (long i = 0; i < anchor_count; i++)
+        if (anchors[i].name[0] != '\0' && strcmp(anchors[i].name, log) == 0)
+            return &anchors[i];
+    return NULL;
+}
+
+static void feed(struct log_chain_verify *v, const char *name, uint64_t number, const char *line,
+                 size_t length, bool terminated)
+{
+    if (seek_link != NULL && !seek_found) {
+        uint8_t link[LOG_CHAIN_HASH];
+        size_t body;
+        if (log_chain_parse(line, length, link, &body) &&
+            memcmp(link, seek_link, LOG_CHAIN_HASH) == 0)
+            seek_found = true;
+    }
+    log_chain_verify_line(v, name, number, line, length, terminated);
+}
 
 /* One file's lines into v; false (with a message) if it can't be read. */
 static bool verify_file(struct log_chain_verify *v, const char *path, const char *name,
@@ -193,8 +256,7 @@ static bool verify_file(struct log_chain_verify *v, const char *path, const char
             }
             number++;
             /* An overlong line is fed as itself cut short: no link. */
-            log_chain_verify_line(v, name, number, verify_line,
-                                  overlong ? 0 : used, true);
+            feed(v, name, number, verify_line, overlong ? 0 : used, true);
             used = 0;
             overlong = false;
         }
@@ -205,7 +267,7 @@ static bool verify_file(struct log_chain_verify *v, const char *path, const char
         return false;
     }
     if (used > 0 || overlong)
-        log_chain_verify_line(v, name, ++number, verify_line, overlong ? 0 : used, false);
+        feed(v, name, ++number, verify_line, overlong ? 0 : used, false);
     return true;
 }
 
@@ -217,12 +279,13 @@ static void place_text(const struct log_chain_place *p, uint64_t count, char *ou
         snprintf(out, size, "%s:%lu", p->file, (unsigned long)p->line);
 }
 
-/* One log, all its copies. 1 if broken, 0 if not, -1 if unreadable. */
-static int verify_log(const char *store, const char *log, bool report)
+/* All of a log's copies through `v`, oldest first; the number of files
+ * in *files. False if one could not be read. */
+static bool chain_pass(const char *store, const char *log, struct log_chain_verify *v,
+                       unsigned *files)
 {
-    struct log_chain_verify v;
-    log_chain_verify_begin(&v);
-    unsigned files = 0;
+    log_chain_verify_begin(v);
+    *files = 0;
     for (unsigned copy = SECURITY_LOG_KEEP + 1; copy-- > 0;) {
         char name[FILE_NAME_MAX], path[FILE_PATH_MAX];
         if (copy == 0)
@@ -232,14 +295,84 @@ static int verify_log(const char *store, const char *log, bool report)
         else
             snprintf(name, sizeof name, "%s.old.%u", log, copy);
         if ((size_t)snprintf(path, sizeof path, "%s/%s", store, name) >= sizeof path)
-            return -1;
+            return false;
         bool exists;
-        if (!verify_file(&v, path, name, &exists))
-            return -1;
-        files += exists ? 1 : 0;
+        if (!verify_file(v, path, name, &exists))
+            return false;
+        *files += exists ? 1 : 0;
     }
-    log_chain_verify_end(&v);
-    bool broken = v.broken > 0;
+    log_chain_verify_end(v);
+    return true;
+}
+
+/* What the files say against the kernel's record `a` (NULL: none). */
+static const char *anchor_verdict(const struct security_log_anchor *a,
+                                  const struct log_chain_verify *v, unsigned files)
+{
+    if (a == NULL)
+        return "none";
+    if (a->flags & SECURITY_ANCHOR_LOST)
+        return "lost";
+    if (files == 0)
+        return "missing";
+    if (a->flags & SECURITY_ANCHOR_CHANGED)
+        return "changed";
+    bool end_known = (a->flags & SECURITY_ANCHOR_END_KNOWN) != 0;
+    if (end_known != v->chain.known ||
+        (end_known && memcmp(a->end, v->chain.head, LOG_CHAIN_HASH) != 0))
+        return "cut";
+    /* Not rotated away yet: where this boot began is still here. A start
+     * read from the newest old copy (the log itself missing or empty at
+     * the boot's first write) is one copy further on: gone one rotation
+     * sooner. */
+    uint32_t keeps = (a->flags & SECURITY_ANCHOR_START_OLD) ? SECURITY_LOG_KEEP - 1
+                                                             : SECURITY_LOG_KEEP;
+    if (a->rotations <= keeps) {
+        if ((a->flags & SECURITY_ANCHOR_START_KNOWN) ? !seek_found : v->started_mid_chain)
+            return "dropped";
+    }
+    return "match";
+}
+
+/* One log, all its copies. 1 if broken, 0 if not, -1 if unreadable. */
+static int verify_log(const char *store, const char *log, bool report)
+{
+    struct log_chain_verify v;
+    unsigned files = 0;
+    const char *anchor = "none";
+    for (unsigned attempt = 1;; attempt++) {
+        struct security_log_anchor a;
+        memset(&a, 0, sizeof a);
+        const struct security_log_anchor *found = anchor_of(log);
+        if (found != NULL)
+            a = *found;
+        seek_link = found != NULL && (a.flags & SECURITY_ANCHOR_START_KNOWN) ? a.start : NULL;
+        seek_found = false;
+        if (!chain_pass(store, log, &v, &files))
+            return -1;
+        anchor = anchor_verdict(found != NULL ? &a : NULL, &v, files);
+        /* A write meanwhile moves the record, and one begun but not
+         * ended (BUSY) may have put lines past its `end`: read both again,
+         * a moment later. */
+        if (read_anchors() < 0)
+            break;
+        const struct security_log_anchor *now = anchor_of(log);
+        bool moved = (now == NULL) != (found == NULL) ||
+                     (found != NULL && (a.flags & SECURITY_ANCHOR_BUSY)) ||
+                     (now != NULL && (now->writes != a.writes ||
+                                      (now->flags & SECURITY_ANCHOR_BUSY)));
+        if (!moved)
+            break;
+        if (attempt == VERIFY_ATTEMPTS) {
+            anchor = "busy";
+            break;
+        }
+        sleep_ms(VERIFY_PAUSE_MS);
+    }
+    seek_link = NULL;
+    bool anchor_broken = strcmp(anchor, "cut") == 0 || strcmp(anchor, "dropped") == 0 ||
+                         strcmp(anchor, "missing") == 0 || strcmp(anchor, "changed") == 0;
+    bool broken = v.broken > 0 || anchor_broken;
     const char *result = broken ? "broken" : v.restarts > 0 ? "restarted" : "intact";
     char where_broken[LOG_CHAIN_PLACE + 24], where_restart[LOG_CHAIN_PLACE + 24];
     char where_cut[LOG_CHAIN_PLACE + 24];
@@ -249,17 +382,23 @@ static int verify_log(const char *store, const char *log, bool report)
     if (report) {
         printf("verify v1 log=%s files=%u lines=%lu linked=%lu before_chain=%lu cut=%lu "
                "restarts=%lu broken=%lu started_mid_chain=%d cut_at_end=%d first_broken=%s "
-               "first_restart=%s first_cut=%s result=%s\n", log, files,
+               "first_restart=%s first_cut=%s result=%s anchor=%s\n", log, files,
                (unsigned long)v.lines, (unsigned long)v.linked, (unsigned long)v.before_chain,
                (unsigned long)v.cut, (unsigned long)v.restarts, (unsigned long)v.broken,
                v.started_mid_chain ? 1 : 0, v.cut_at_end ? 1 : 0, where_broken, where_restart,
-               where_cut, result);
+               where_cut, result, anchor);
         return broken || v.restarts > 0 ? 1 : 0;
     }
-    if (broken)
+    if (strcmp(anchor, "missing") == 0)
+        printf("%s: MISSING - the kernel saw it written in this start, but no copy of it is "
+               "in the store\n", log);
+    else if (v.broken > 0)
         printf("%s: BROKEN - the first broken link is at %s: a line there was edited, "
                "removed or put in (%lu broken link(s) in all)\n", log, where_broken,
                (unsigned long)v.broken);
+    else if (anchor_broken)
+        printf("%s: BROKEN - its links check, but not against the kernel's record of this "
+               "start\n", log);
     else if (v.restarts > 0)
         printf("%s: restarted - %lu linked line(s) in %u file(s), but see below\n", log,
                (unsigned long)v.linked, files);
@@ -270,6 +409,23 @@ static int verify_log(const char *store, const char *log, bool report)
         printf("%s: intact, %lu linked line(s) in %u file(s)%s\n", log,
                (unsigned long)v.linked, files,
                v.started_mid_chain ? " (its start was rotated away)" : "");
+    if (strcmp(anchor, "cut") == 0)
+        printf("  its newest linked line is not the last one written in this start: lines "
+               "were cut off the end, or the links recomputed\n");
+    else if (strcmp(anchor, "changed") == 0)
+        printf("  before a write in this start, its end was not where the write before "
+               "had left it: lines were cut off or the links recomputed in between\n");
+    else if (strcmp(anchor, "dropped") == 0)
+        printf("  the lines this start began after are gone: a copy was deleted\n");
+    else if (strcmp(anchor, "match") == 0)
+        printf("  agrees with the kernel's record of this start (what was there before "
+               "it can't be checked that way)\n");
+    else if (strcmp(anchor, "lost") == 0)
+        printf("  the kernel could not read where it ended after a write: checked by "
+               "its links alone\n");
+    else if (strcmp(anchor, "busy") == 0)
+        printf("  it was being written while checked: checked by its links alone (run "
+               "it again)\n");
     if (v.before_chain > 0 && v.linked > 0)
         printf("  %lu line(s) from before the chain began (written before it existed)\n",
                (unsigned long)v.before_chain);
@@ -307,6 +463,11 @@ static int verify(bool report)
         printf("security verify: can't list %s: %s\n", s.store, error_name(h));
         return 2;
     }
+    /* The kernel's record first: a log it saw written but whose files
+     * are all gone is checked too (as missing). */
+    if (read_anchors() < 0)
+        printf("security verify: the kernel's record of the logs can't be read (%s): "
+               "checked by their links alone\n", error_name((int)anchor_count));
     /* The logs: every NAME.log (its copies are NAME.log.old...). */
     static char logs[VERIFY_LOGS_MAX][FILE_NAME_MAX];
     unsigned count = 0;
@@ -329,6 +490,27 @@ static int verify(bool report)
         printf("security verify: listing %s failed: %s\n", s.store, error_name(r));
         return 2;
     }
+    bool overflow = false;
+    for (long i = 0; i < anchor_count; i++) {
+        if (anchors[i].flags & SECURITY_ANCHOR_OVERFLOW) {
+            overflow = true;
+            continue;
+        }
+        size_t len = strnlen(anchors[i].name, sizeof anchors[i].name);
+        if (len == 0 || len >= FILE_NAME_MAX)
+            continue;
+        bool listed = false;
+        for (unsigned j = 0; j < count && !listed; j++)
+            listed = strcmp(logs[j], anchors[i].name) == 0;
+        if (listed)
+            continue;
+        if (count == VERIFY_LOGS_MAX) {
+            too_many = true;
+            continue;
+        }
+        memcpy(logs[count], anchors[i].name, len + 1);
+        count++;
+    }
     int status = 0;
     for (unsigned i = 0; i < count; i++) {
         int result = verify_log(s.store, logs[i], report);
@@ -337,6 +519,9 @@ static int verify(bool report)
         else if (result > 0 && status == 0)
             status = 1;
     }
+    if (overflow)
+        printf("security verify: more logs were written in this start than the kernel keeps "
+               "a record of; the others are checked by their links alone\n");
     if (count == 0)
         printf("security verify: no logs in %s yet\n", s.store);
     if (too_many)

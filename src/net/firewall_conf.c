@@ -109,7 +109,13 @@
  * rule, an option or a Home network from an older copy could open what
  * root closed since. A hand edit counts as damage (the owner, K404), so
  * a block rule removed by hand comes back until root removes it with
- * `firewall remove`. A missing file is not damage: no rules, and the
+ * `firewall remove`. If the copy can't be READ then (an error, not "there
+ * is none"), it is kept: no save writes over it, and (K511) a mark,
+ * firewall.conf.keep-good (FIREWALL_KEEP_PATH), goes on the disk before
+ * the file is next written whole, so a later boot still knows; the first
+ * load that reads the copy gives back its block rules - the file whole
+ * or not - and the next save writes the copy again and takes the mark
+ * off. A missing file is not damage: no rules, and the
  * copy is replaced at the next save. vfs_save_atomic makes damage a
  * matter of a broken disk or a hand edit, never of a power cut
  * (firewall_test.c proves the latter on FAT32, exFAT and ext4).

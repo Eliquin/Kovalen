@@ -46,6 +46,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "abi/hwinfo.h"
 
 #define RANDOM_SEED_SAVE_MS (30ull * 60 * 1000)
@@ -73,8 +74,23 @@ uint32_t random_seed_load_now(void);
  * -ESRCH: this volume's seed was never loaded in this start - its
  * generation is not known, and the unread seed must not be lost). */
 int random_seed_save_now(uint32_t origin);
-/* This machine's identity hash (random_seed_file.h, "machine"). */
+/* This machine's identity hash (random_seed_file.h, "machine"): the
+ * firmware's UUID, serials, maker and product - and (K472), where the
+ * firmware gives no UUID and only placeholder serials, the wired
+ * adapters' MAC addresses and the fixed disks' serials too. Taken once,
+ * when the system volume's seed is first read or written. */
 void random_seed_machine(uint8_t out[32]);
+/* nvme.c and ahci.c, as they identify a disk at boot: its serial number
+ * (`bus` 'n' NVMe, 's' SATA). Placeholders, and more than 16 disks, are
+ * passed over. Any context but an interrupt. */
+void random_seed_note_disk(char bus, const char *serial);
+/* Tests (K472): the hash for `sm` with today's adapters and disks; does
+ * `sm` name its machine; the disks noted replaced by `serials` ("n:..."),
+ * and read back (at most `max`). */
+void   random_seed_test_machine_hash(const struct hwinfo_smbios *sm, uint8_t out[32]);
+bool   random_seed_test_names_machine(const struct hwinfo_smbios *sm);
+void   random_seed_test_disks(const char *const *serials, size_t count);
+size_t random_seed_test_get_disks(char (*out)[24], size_t max);
 /* For the tests: forget what was loaded and saved (the next load reads
  * as at a new start), and make the machine's identity `machine` (NULL:
  * the real one again). */

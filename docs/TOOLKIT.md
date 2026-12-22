@@ -807,10 +807,18 @@ carries this into apps:
   question's), running as the logged-in person and not as an agent, checks root's password
   through accountk (with its waits after wrong tries; root with the
   built-in password is refused, -ENOKEY), checks the request against its
-  own short list (`settings --install-app FILE --no-window`,
-  `--uninstall-app NAME [--delete-data]`, `--create-account NAME`,
-  `--delete-account NAME [--delete-home]`) and starts it as root, each
-  try in the security log ("root dialog"). While the dialog is up the
+  own short list (`settings --install-app FILE --no-window
+  --expect=NAME --sha256=HEX`, `--uninstall-app NAME [--delete-data]`,
+  `--create-account NAME`, `--delete-account NAME [--delete-home]`) and
+  starts it as root, each try in the security log ("root dialog"). An
+  install is of the bytes the person saw (K487): the dialog reads the
+  package itself, as the person, whole into memory, and shows the app's
+  name, title and version from it (a package it can't read or would
+  refuse is said, with only Close left); its request names that app and
+  the SHA-256 of those bytes, and Settings' install window and the
+  installer (`kondensar install --expect NAME --sha256 HEX`), as root,
+  each read the file once into memory and refuse it if either differs -
+  so a package swapped after the person looked is never installed. While the dialog is up the
   desktop holds the screen for it (K484): one at a time (-EBUSY), no
   window stays full screen or may go full screen, every activation goes
   to the dialog, every key reaches it (Alt+F4 closes it), and presses
@@ -858,11 +866,15 @@ toolkit" rule honest without refusing good programs.
 | **TK5** | System file chooser (portal) and system root dialog; Notepad and Paint use them | an app can open and save without path access |
 | **TK6** | Lua binding and `kui-lua`; two sample apps; an app template | a 50-line Lua app installs as a `.kapp` and runs |
 | **TK7** | The big apps moved one by one: Settings, Search, Task Manager, System Monitor, Music, Photos, Files, Notepad, Paint, Terminal, Kondensar; the desktop's own dialogs | no app keeps its own controls; `look` is only kui's renderer |
-| **TK8** | API 1.0 frozen; the toolkit becomes a shared system library; the SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua; the inspector and headless preview a designer needs (section 6c) | a person outside the project builds and installs an app from the docs alone |
+| **TK8s** | Stabilisation (outside review, 22 December 2026): K522-K525 fixed, allocation-failure tests, kui benchmarks, a fresh independent review of `user/kui` | every finding fixed with a test; benchmarks recorded before and after |
+| **TK8a** | The remaining apps (TK7's list) checked on paper against kui; what they need added; **API 1.0 frozen** | every control and message those apps need is in kui or listed as an addition |
+| **TK8b** | The SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
+| **TK8c** | The inspector and headless preview a designer needs (section 6c) | a layout file previews without running its app |
+| **TK8d** | The toolkit as a shared system library: a loader for shared libraries and its security design, decided with the owner first (or static kept at 1.0) | the owner's choice, built and tested |
 | **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme; text scaling | a window can be used by keyboard and screen reader only |
 | **TK10** | C#: a NativeAOT test program built for `linux-musl-x64`, linked with Kovalen's musl; then a C# binding (`Kovalen.Kui`) and the counter example in C# | a C# app runs on the Legion |
 
-TK1-TK4 are one stage of work; TK5-TK7 the next; TK8-TK10 after.
+TK1-TK4 are one stage of work; TK5-TK6 the next; then TK8 (owner, 22 December 2026: TK8 before TK7), TK7, TK9 and TK10.
 The toolkit comes **before** the Rust step of the platform (owner,
 December 2026). Rust and C# bindings follow their platform steps. A
 Kovalen IDE (section 6c) is a later project on top of TK8.
@@ -871,7 +883,9 @@ Kovalen IDE (section 6c) is a later project on top of TK8.
 
 1. **Name**: Kovalen UI; `kui` in code.
 2. **Static or shared library**: static (linked into each app) until
-   TK8, a shared system library from API 1.0.
+   TK8, a shared system library from API 1.0. (22 December 2026: the
+   shared library is its own step, TK8d, because Kovalen has no loader
+   for shared libraries yet; its design goes to the owner first.)
 3. **Light theme**: yes, in TK2, next to the dark one.
 4. **Order**: the toolkit before the Rust step.
 
@@ -914,3 +928,14 @@ And two requirements the owner added:
    chooses; the agreed colours, numbers, curves, cards and motion become
    theme tokens (section 6b) for every app. This amends point 5 for Task
    Manager: its look will change, by the owner's choice.
+8. **The best design, not a copy** (owner, 22 December 2026). The goal is
+   an IDE in which people build, compile and package Kovalen apps
+   (ROADMAP "A Kovalen IDE"), and programmers who enjoy making apps for
+   Kovalen. WPF's freedoms are wanted - restyle any control, templates
+   that replace a control's look, styles, a designer - but not its
+   problems where a better design exists: kui keeps its model of state,
+   view and update (messages, no callback handlers whose lifetimes leak;
+   the view rebuilt from state instead of a binding engine; the diff
+   instead of property-change callbacks), and gets from the catalogue
+   what a designer needs (TK8a). Every such choice is thought through
+   and shown to the owner before it is fixed in API 1.0.

@@ -1162,26 +1162,44 @@ static void test_apps(void)
  * answer, and what it says an install replaces. */
 static void test_install(void)
 {
-    char command[160];
-    CHECK(install_command("/tmp/settings-install-12-345-0.path", "hello-window", true,
+    char command[SHELL_COMMAND_MAX];
+    static const char sha[] = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    /* The longest there is - sudo, an app name of the longest, a path
+     * file name as long as the window keeps (63 bytes) - fits what the
+     * shell job types (it once didn't: "name too long", K487). */
+    CHECK(install_command("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.path",
+                          "abcdefghijklmnopqrstuvwxyz012345", sha, false, command,
+                          sizeof command));
+    CHECK_EQ(strlen("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.path"), 63);
+    CHECK(install_command("/tmp/settings-install-12-345-0.path", "hello-window", sha, true,
                           command, sizeof command));
     CHECK_STR(command, "install --path-file /tmp/settings-install-12-345-0.path --expect "
-                       "hello-window --progress --yes");
-    CHECK(install_command("/tmp/x.path", "hello-window", false, command, sizeof command));
-    CHECK_STR(command, "sudo install --path-file /tmp/x.path --expect hello-window --progress "
-                       "--yes");
+                       "hello-window --sha256 00112233445566778899aabbccddeeff0011223344556677"
+                       "8899aabbccddeeff --progress --yes");
+    CHECK(install_command("/tmp/x.path", "hello-window", sha, false, command, sizeof command));
+    CHECK(strncmp(command, "sudo install --path-file /tmp/x.path --expect hello-window "
+                           "--sha256 ", 68) == 0);
     /* Nothing the shell could read differently gets in: no quote, space,
-     * semicolon, control character - and only an app's name. */
-    CHECK(!install_command("/tmp/a\"b.path", "x", true, command, sizeof command));
+     * semicolon, control character - and only an app's name and a
+     * SHA-256 (K487). */
+    CHECK(!install_command("/tmp/a\"b.path", "x", sha, true, command, sizeof command));
     CHECK_STR(command, "");
-    CHECK(!install_command("/tmp/a b.path", "x", true, command, sizeof command));
-    CHECK(!install_command("/tmp/a;reboot", "x", true, command, sizeof command));
-    CHECK(!install_command("/tmp/a\nb", "x", true, command, sizeof command));
-    CHECK(!install_command("tmp/relative", "x", true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "x;reboot", true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "Hello", true, command, sizeof command));
-    CHECK(!install_command(NULL, "x", true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "hello-window", false, command, 30));
+    CHECK(!install_command("/tmp/a b.path", "x", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/a;reboot", "x", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/a\nb", "x", sha, true, command, sizeof command));
+    CHECK(!install_command("tmp/relative", "x", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x;reboot", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "Hello", sha, true, command, sizeof command));
+    CHECK(!install_command(NULL, "x", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "hello-window", sha, false, command, 60));
+    CHECK(!install_command("/tmp/x.path", "x", NULL, true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x", "00ff", true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x",
+                           "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff",
+                           true, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x",
+                           "0011223344556677 8899aabbccddeeff00112233445566778899aabbccddeef",
+                           true, command, sizeof command));
 
     /* Progress: the last WHOLE "Progress:" line. */
     char stage[24];

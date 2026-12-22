@@ -18,6 +18,14 @@
  *               mode bit 0: seq is added to the next number the peer
  *                           should send (0 = exactly in order)
  *                    bit 1: ack is added to the next number we send
+ *                    bit 2: an RFC 7323 timestamp option follows the
+ *                           options: tsval(4) tsecr(4) come next in the
+ *                           record (after the options, before the data
+ *                           length), added as NOP NOP 8 10 (K401)
+ *                    bit 3: with bit 2, tsval is added to the peer's
+ *                           clock (one past its last TSval) and tsecr
+ *                           to the last TSval we sent it - so PAWS and
+ *                           the RTT from TSecr see near-real values
  *                    bits 4-5: which of four peer ports it comes from
  *                    bit 6: from port 8003 to our connecting socket,
  *                           not to port 80
@@ -51,6 +59,8 @@ static struct sock *slots[SLOTS];
 #define CONNECT_PORT 8003
 static uint32_t our_next[5];            /* per peer port: what we send next */
 static uint32_t peer_next[5];           /* what the peer should send next   */
+static uint32_t our_ts[5];              /* K401: the last TSval we sent      */
+static uint32_t peer_ts[5];             /* the peer's next TSval (bit 3)     */
 static uint16_t active_port;            /* our side of the connecting socket */
 
 static int peer_index(uint16_t port)
@@ -85,6 +95,22 @@ static void on_transmit(const uint8_t *frame, size_t length)
     }
     if (p < 0)
         return;
+    /* Our timestamp option, if any (the options were written by us,
+     * but are walked as carefully as anyone's). */
+    for (size_t i = 20; i < offset;) {
+        uint8_t kind = tcp[i];
+        if (kind == 0)
+            break;
+        if (kind == 1) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= offset || tcp[i + 1] < 2 || i + tcp[i + 1] > offset)
+            break;
+        if (kind == 8 && tcp[i + 1] == 10)
+            our_ts[p] = be32(tcp + i + 2);
+        i += tcp[i + 1];
+    }
     uint32_t end = be32(tcp + 4) + (uint32_t)(total - header - offset) +
                    ((flags & 0x02) ? 1 : 0) + ((flags & 0x01) ? 1 : 0);
     if ((int32_t)(end - our_next[p]) > 0 || our_next[p] == 0)
@@ -125,6 +151,12 @@ static void segment(struct fuzz_input *in)
     options = (options + 3) & ~(size_t)3;
     memset(tcp + 20, 1, options);       /* NOPs past what the input gives */
     fuzz_bytes(in, tcp + 20, options);
+    uint32_t tsval = 0, tsecr = 0;
+    bool ts = (mode & 0x04) != 0;
+    if (ts) {
+        tsval = fuzz_u32(in);
+        tsecr = fuzz_u32(in);
+    }
     size_t data = fuzz_u16(in) % 1461;
     data = fuzz_bytes(in, tcp + 20 + options, data);
 
@@ -141,6 +173,24 @@ static void segment(struct fuzz_input *in)
         seq += peer_next[p];
     if (mode & 2)
         ack += our_next[p];
+    /* K401: the timestamp option after the input's options, if it fits
+     * (the data moves along to make room). */
+    if (ts && options + 12 <= 40) {
+        if (mode & 0x08) {
+            tsval += peer_ts[p];
+            tsecr += our_ts[p];
+        }
+        memmove(tcp + 20 + options + 12, tcp + 20 + options, data);
+        uint8_t *o = tcp + 20 + options;
+        o[0] = 1;
+        o[1] = 1;
+        o[2] = 8;
+        o[3] = 10;
+        put_be32(o + 4, tsval);
+        put_be32(o + 8, tsecr);
+        options += 12;
+        peer_ts[p] = tsval + 1;
+    }
     put_be16(tcp, from);
     put_be16(tcp + 2, to);
     put_be32(tcp + 4, seq);
@@ -171,6 +221,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct fuzz_input in = { data, size, 0 };
     memset(our_next, 0, sizeof our_next);
     memset(peer_next, 0, sizeof peer_next);
+    memset(our_ts, 0, sizeof our_ts);
+    memset(peer_ts, 0, sizeof peer_ts);
     active_port = 0;
     uint8_t buffer[4096];
     for (int records = 0; fuzz_left(&in) > 0 && records < 128; records++) {

@@ -102,7 +102,7 @@ static void allows(void *arg, uint64_t n)
 {
     (void)arg;
     for (uint64_t i = 0; i < n; i++)
-        (void)firewall_allows(FIREWALL_TCP, BENCH_PEER, 9);
+        (void)firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, BENCH_PEER, 9);
 }
 
 /* ------------------------------------------------------- reassembly -- */
@@ -216,7 +216,7 @@ KBENCH(net_ip)
     put_be16(udp, 4000);
     put_be16(udp + 2, 9);
     put_be16(udp + 4, UDP_HEADER + 32);
-    if (firewall_allows(FIREWALL_UDP, BENCH_PEER, 9)) {
+    if (firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, BENCH_PEER, 9)) {
         kbench_fail(kb, "the firewall lets UDP port 9 in: the drop path can't be measured");
         return;
     }

@@ -51,6 +51,7 @@
  * state disk records a clean power-off instead of an emergency one.
  * Neither command writes the media.
  */
+#include "security/random_seed.h"
 #include "drivers/ahci.h"
 #include "drivers/driver_list.h"
 #include "drivers/pci.h"
@@ -709,6 +710,7 @@ static void setup_port(struct ahci_controller *h, int index)
     }
     strlcpy(p->device.model, identity.model, sizeof p->device.model);
     strlcpy(p->serial, identity.serial, sizeof p->serial);
+    random_seed_note_disk('s', p->serial);    /* the seed's machine tie (K472) */
     ksnprintf(p->device.name, sizeof p->device.name, "sata%d", disk_counter++);
     p->device.sectors = identity.sectors;
     /* The boot gate (see SAFETY at the top). */

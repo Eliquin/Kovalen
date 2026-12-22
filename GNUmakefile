@@ -1063,6 +1063,21 @@ power-model-host-test: build/host/power_model_test
 	@printf '==> host check: '; build/host/power_model_test
 host-tests: power-model-host-test
 
+# The exFAT formatter (src/fs/exfat_format.c; K492) with the sanitizers:
+# volumes from 1 MiB to 300 GiB (sparse images) checked against the
+# specification and by the host's fsck.exfat (exfatprogs; skipped with a
+# note without it), cut-off formats, the refusals.
+build/host/exfat_format_test: tests/host/exfat_format_test.c src/fs/exfat_format.c \
+                              src/fs/exfat_format.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/exfat_format_test.c src/fs/exfat_format.c -o $@
+.PHONY: exfat-format-host-test
+exfat-format-host-test: build/host/exfat_format_test
+	@printf '==> host check: '; build/host/exfat_format_test build/host
+host-tests: exfat-format-host-test
+
 # The font file and its reader (tests/host/font_test.c): every font the
 # same, pixel for pixel, as when the fonts were compiled into the
 # programs; each kind of damage refused; random damage never read past.
@@ -1313,6 +1328,16 @@ test:
 test-stress:
 	$(MAKE) test-one KTEST=foundation_stress STRESS_DISK_MB=1200 TEST_TIMEOUT=3600
 .PHONY: test-stress
+
+# src/lib together for a long time (K469, src/lib/lib_soak_test.c):
+# formatting, the log, strings, crypto, random and the heap from three
+# threads, checked for rounds getting slower and the heap growing. `make
+# test` runs it for 4 s; this runs it SOAK_SECONDS (default an hour).
+SOAK_SECONDS ?= 3600
+test-soak:
+	$(MAKE) test-one KTEST=lib_soak KTEST_CMDLINE=ktest.soak=$(SOAK_SECONDS) \
+	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
+.PHONY: test-soak
 
 # One kernel test (or every test whose name contains KTEST; KTEST=a,b: a or b), REPEAT times
 # over, to chase a failure that comes once in many runs:

@@ -73,6 +73,11 @@ handed to it (a pipe or a file); the files and sockets handed to it as
 open handles (handles are capabilities: whoever gave it one chose to
 share it).
 
+**A volume's size and free space** (`SYS_FS_INFO`, `df`) only through
+a place its folder grants cover (or the boot image): the free space of
+a volume it has no grant on - or of a folder outside them on the same
+volume - is refused (`-EACCES`) and recorded like a file (K430).
+
 **The console is the person's (G8b)**: an agent may not read what the
 person types at the console (`CONSOLE_READ` when its input is not
 redirected), change the console's mode (`CONSOLE_MODE_SET`,
@@ -192,13 +197,24 @@ needs a write grant left), and sockets to destinations no grant or rule
 allows any more (`close_uncovered`). A handle the taken grant never
 covered - a file the person handed the agent, its output redirected to a
 file - stays: that was the person's choice. The program's next use of a
-closed handle gets `-EBADF`. Each closing is a record.
+closed handle gets `-EBADF`. Its **mappings of files** end the same way
+(K430): a mapping keeps no handle, only the file's page cache, which
+knows the volume and the path its first reader opened (perhaps another
+link to the file), so the rule fails closed - a mapping of a file on a
+volume a taken folder grant was on is unmapped unless the grants left
+cover that path (for a shared writable mapping, with write), even a file
+the person handed it there; one on another volume, or of the boot image
+read-only, stays, and so does the program's own image (running code).
+The program's next touch of an ended mapping faults, as at any address
+nothing maps. Each closing and unmapping is a record.
 
 Honest limits: an operation already inside the kernel on that handle
 finishes; a socket closed this way ends with a normal close (data already
-handed to it may still go out); a file the program **mapped into memory**
-stays mapped; root's block rule about an agent stops its next connection,
-not one already open (PLAN.md debt rows).
+handed to it may still go out); a file the program mapped into memory on
+a volume the taken grant was on is unmapped (K430). Root's block rule
+about an agent ends its TCP connections already open too, as a block
+about an app does (K430: the socket keeps the agent's name its connect
+was checked for).
 
 ### 2.4 Asking the person (TK5b, K429)
 
@@ -291,7 +307,11 @@ tool-mediated action" comes with tools.
 
 Append-only (the store's guard lets only the service change it), synced
 after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
-old copies (section 4).
+old copies (section 4). A power cut in the middle of a rotation loses no
+record but the oldest copy's (the one the rotation drops) and breaks no
+link, with either writer (the kernel's own on FAT32, exFAT and ext4;
+securityk on ext4): KTEST `agent_log_rotation_survives_power_cuts` cuts after every
+write request of a rotating append (K430).
 
 **Tamper-evident (G8c).** Each line ends with `chain=` and its link in a
 running SHA-256 chain: the hash of the line before's link and this
@@ -302,10 +322,19 @@ reports.log, every agent's - from its oldest copy and names the first
 broken link: a record edited, removed or put in, or a whole old copy
 taken away. `security verify --report` says the same as versioned lines
 (`verify v1 log=... result=intact|broken|restarted ...`; a chain that
-starts again mid-log is "restarted": not proven). What it does not catch:
-someone who can write the disk and recomputes every link after the
-change, or who cuts records off the end - the chain has no secret key
-(PLAN.md debt).
+starts again mid-log is "restarted": not proven). **The kernel's record
+(K439):** for every log written in this start the kernel keeps where its
+chain ended before the first write and after the last, read back from
+the disk; `security verify` compares (`anchor=match|cut|changed|dropped|
+missing|none|lost|busy`), so records cut off the end, links recomputed,
+a copy deleted or the whole log deleted in this start are caught - also
+when the next write came first (`changed`). A write that has begun and
+not ended (securityk writing) is said so (`busy`: checked again, 50 ms
+apart), and one securityk died in is ended by whichever writer comes
+next, never a false `changed`. What it does not catch: what
+was done to the disk before this start's first write to a log (another
+computer, a rescue boot) - the chain has no secret key; a key sealed in
+the TPM is the next step (PLAN.md K439).
 
 **The quota per principal.** An agent banging on a locked door fills
 only its own ring and its own file: it can't push another agent's
@@ -442,15 +471,14 @@ entry has the numbers.
   this delete"); that waits for named tools (K429).
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
-- **The records' chain has no anchor off the disk** (G8c): someone who
-  can write the store's disk and recomputes every link after a change,
-  or cuts records off the end, is not caught by `security verify`; nor
-  are a few unchained lines added at the very end, which the next write
-  attests as an interrupted write's (verify names each such place).
-- **Revocation and mappings**: a file an agent mapped into memory stays
-  mapped after its grant is taken back.
-- **Root's block of an agent**: stops its next connection, not one
-  already open (the connection log tags sockets by app, not by agent).
+- **The records' chain is anchored only for the current start** (G8c,
+  K439): someone who can write the store's disk while Kovalen is not
+  running and recomputes every link after a change, or cuts records off
+  the end, is not caught by `security verify`; nor
+  are a few unchained lines added at the very end after an unclean stop
+  (the next write attests them as an interrupted write's, and verify
+  names each such place; after a clean stop they break the chain, K440 -
+  unless the same hand also removed the store's `logs-closed` file).
 - **Agents and incoming connections**: an agent may listen, but only
   root's rules for any program let the network in.
 - **Energy, CPU and memory budgets per agent** (FR-13): resource groups

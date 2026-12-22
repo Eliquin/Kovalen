@@ -125,6 +125,104 @@ struct file_info {
                                      * 1 on file systems without them     */
 };
 
+/*
+ * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of
+ * the modification and creation times; this call gives all four times
+ * with their nanoseconds, and sets the first two (utimensat, futimens,
+ * touch):
+ *
+ *   FILE_TIMES_GET   (const char *path, struct file_times *out, flags)
+ *   FILE_TIMES_FGET  (int handle, struct file_times *out, 0)
+ *   FILE_TIMES_SET   (const char *path, const struct file_times *in, flags)
+ *   FILE_TIMES_FSET  (int handle, const struct file_times *in, 0)
+ *   FILE_TIMES_STAT  (const char *path, struct file_details *out, flags)
+ *   FILE_TIMES_FSTAT (int handle, struct file_details *out, 0)
+ *
+ * STAT/FSTAT are the file's details (as SYS_FILE_STAT, or LINK_LSTAT with
+ * FILE_TIMES_NOFOLLOW, and SYS_FILE_FSTAT) and GET/FGET's times together,
+ * from one walk of the path: what a C library's stat needs (K236 review:
+ * musl's stat had made two calls, two walks).
+ *
+ * flags: FILE_TIMES_NOFOLLOW - a link as the path's last part is itself
+ * meant (GET describes the link; SET refuses with -ELOOP: a link's own
+ * times can't be set). FGET works on any handle of an open file or
+ * folder, FSET on one with the right to write (opened FILE_WRITE: -EPERM
+ * otherwise, "now" included - a handle is a grant, and one given to read,
+ * as the file chooser's, changes nothing; a folder's times are set by
+ * its path); both even when the file's name was removed meanwhile. A
+ * file moved since it was opened is judged by the security store's
+ * guard and an agent's grants by the name it was opened by. The fifth
+ * argument must be 0 (-EINVAL).
+ *
+ * SET takes `accessed`/`accessed_ns` and `modified`/`modified_ns`. An
+ * _ns of FILE_TIME_NOW means "now" (the seconds are ignored), of
+ * FILE_TIME_OMIT "leave it" (likewise); otherwise it must be below
+ * 1,000,000,000 (-EINVAL). `changed`, `created`, `kept` and `reserved`
+ * must be 0. Setting anything moves the change time to now. WHO: the
+ * file's owner or root may set any times; setting both to now (or one to
+ * now and the other left) is also allowed to whoever may write the file
+ * (-EPERM / -EACCES otherwise, as on Unix). The security store refuses
+ * everyone but its service (-EPERM); a read-only volume -EROFS; a file
+ * system that keeps no times (the boot image, devices; the root folder
+ * of FAT32 and exFAT, which has no entry to keep them in) -ENOSYS.
+ *
+ * WHAT EACH FILE SYSTEM KEEPS (GET's `kept` says, a FILE_TIME_* bit per
+ * time actually stored; the others are filled from what is, so every
+ * field holds something sensible):
+ *   RAM file system   all four, to the nanosecond
+ *   ext4              all four, to the nanosecond, 1901-2446; an
+ *                     immutable file none (-EPERM), an append-only one
+ *                     only "now" (-EPERM for a time of one's choosing)
+ *   FAT32             modified (2 s steps), created (10 ms), accessed
+ *                     (the day only); 1980-2107, anything else -EINVAL;
+ *                     no change time (shown as the modified time)
+ *   exFAT             modified and created (10 ms), accessed (2 s);
+ *                     1980-2107, else -EINVAL; no change time
+ *   NTFS              read-only: GET only (the modified time)
+ * A time the format rounds is stored rounded down; GET shows what was
+ * stored.
+ *
+ * ACCESS TIMES are never moved by reading (as Linux's "noatime"): a read
+ * costs no write, flash media wear less, and when a file was last looked
+ * at is not recorded behind its owner's back. A new file's access time is
+ * its creation time; after that only SET moves it.
+ */
+#define FILE_TIMES_GET      0u
+#define FILE_TIMES_FGET     1u
+#define FILE_TIMES_SET      2u
+#define FILE_TIMES_FSET     3u
+#define FILE_TIMES_STAT     4u              /* (path, struct file_details *, flags) */
+#define FILE_TIMES_FSTAT    5u              /* (handle, struct file_details *, 0)   */
+#define FILE_TIMES_NOFOLLOW (1u << 0)
+
+#define FILE_TIME_NOW       0x3FFFFFFFu     /* in an _ns: now (Linux's UTIME_NOW)   */
+#define FILE_TIME_OMIT      0x3FFFFFFEu     /* in an _ns: unchanged (UTIME_OMIT)    */
+
+#define FILE_TIME_ACCESSED  (1u << 0)       /* `kept` bits                           */
+#define FILE_TIME_MODIFIED  (1u << 1)
+#define FILE_TIME_CHANGED   (1u << 2)
+#define FILE_TIME_CREATED   (1u << 3)
+
+struct file_times {
+    int64_t  accessed;              /* seconds since 1970, as file_info's   */
+    int64_t  modified;
+    int64_t  changed;               /* the metadata's last change (ctime)   */
+    int64_t  created;
+    uint32_t accessed_ns, modified_ns, changed_ns, created_ns;
+    uint32_t kept;                  /* GET: FILE_TIME_* stored; SET: 0      */
+    uint32_t reserved;              /* 0                                    */
+};
+_Static_assert(sizeof(struct file_times) == 56, "struct file_times is ABI");
+
+/* FILE_TIMES_STAT / FILE_TIMES_FSTAT: what SYS_FILE_STAT (LINK_LSTAT with
+ * FILE_TIMES_NOFOLLOW) / SYS_FILE_FSTAT give and what GET / FGET give,
+ * from one walk of the path - a C library's stat needs both. */
+struct file_details {
+    struct file_info  info;
+    struct file_times times;
+};
+_Static_assert(sizeof(struct file_details) == 104, "struct file_details is ABI");
+
 struct file_entry {                 /* one directory entry                   */
     char     name[FILE_NAME_MAX];
     uint32_t type;

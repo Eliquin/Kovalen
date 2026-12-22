@@ -66,6 +66,7 @@ struct guard_entry {
     uint8_t  reason;                    /* NET_GUARD_*, while blocked        */
     uint8_t  strikes;                   /* blocks so far (this one included) */
     bool     counted;                   /* in blocked_count                  */
+    uint8_t  adapter;                   /* its last packet came in on (K422) */
 };
 
 struct guard_set {
@@ -204,6 +205,7 @@ static bool settle(struct guard_entry *e, uint64_t now)
 static void entry_init(struct guard_entry *e, uint32_t address, uint64_t now)
 {
     memset(e, 0, sizeof *e);
+    e->adapter = FIREWALL_ADAPTER_UNKNOWN;
     e->last_ms = now;
     e->fast_start = e->slow_start = now;
     for (int b = 0; b < 2; b++) {
@@ -457,8 +459,9 @@ static bool allow_listed(uint32_t address)
     return false;
 }
 
-/* A probe or a new packet from `source` (lock taken here). */
-static bool inbound(uint32_t source, uint16_t port, int bucket, bool open)
+/* A probe or a new packet from `source`, come in on `adapter` (lock
+ * taken here). */
+static bool inbound(uint32_t adapter, uint32_t source, uint16_t port, int bucket, bool open)
 {
     /* Loopback: never (callers don't ask either). 0.0.0.0 never gets
      * here (ip.c drops it as a martian), and 0 marks a free way. Root
@@ -476,6 +479,8 @@ static bool inbound(uint32_t source, uint16_t port, int bucket, bool open)
     }
     ensure_key();
     struct guard_entry *e = take(source, now);
+    if (e != NULL)
+        e->adapter = adapter < NET_ADAPTERS_MAX ? (uint8_t)adapter : FIREWALL_ADAPTER_UNKNOWN;
     if (e != NULL && !settle(e, now)) {
         if (open)
             drop = !take_token(source, e, bucket, now, &queued);
@@ -491,7 +496,7 @@ static bool inbound(uint32_t source, uint16_t port, int bucket, bool open)
     return drop;
 }
 
-bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open)
+bool fwguard_tcp(uint32_t adapter, uint32_t source, uint16_t port, uint8_t flags, bool open)
 {
     /* A reset is never a probe (it may be someone else's back-scatter),
      * and only a bare SYN opens a connection: an ACK to a listener is a
@@ -500,14 +505,15 @@ bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open)
         return false;
     if (open && (flags & (SEG_SYN | SEG_ACK)) != SEG_SYN)
         return false;
-    return inbound(source, port, BUCKET_TCP, open);
+    return inbound(adapter, source, port, BUCKET_TCP, open);
 }
 
-bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open)
+bool fwguard_udp(uint32_t adapter, uint32_t source, uint32_t destination, uint16_t port,
+                 bool open)
 {
     if (ip_is_broadcast(destination))
         return false;                           /* not aimed at us */
-    return inbound(source, port, BUCKET_UDP, open);
+    return inbound(adapter, source, port, BUCKET_UDP, open);
 }
 
 void fwguard_tcp_ended(uint32_t local, uint16_t local_port, uint32_t peer, uint16_t peer_port)
@@ -732,6 +738,26 @@ int fwguard_unblock(uint32_t address)
     }
     spin_unlock_irqrestore(&guard_lock, flags);
     return result;
+}
+
+size_t fwguard_forget_adapter(uint32_t adapter)
+{
+    if (adapter >= NET_ADAPTERS_MAX)
+        return 0;                               /* (unknown: never matched) */
+    uint64_t now = now_ms();
+    size_t lifted = 0;
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    for (size_t s = 0; s < FWGUARD_SETS; s++) {
+        for (int w = 0; w < FWGUARD_WAYS; w++) {
+            struct guard_entry *e = &sets[s].e[w];
+            if (sets[s].address[w] == 0 || e->adapter != adapter)
+                continue;
+            lifted += settle(e, now);
+            lift(e);
+        }
+    }
+    spin_unlock_irqrestore(&guard_lock, flags);
+    return lifted;
 }
 
 /* --------------------------------------------------- root's settings -- */

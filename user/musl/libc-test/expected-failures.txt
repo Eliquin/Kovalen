@@ -12,10 +12,10 @@ regression/fflush-exit           fork: ENOSYS
 regression/pthread_exit-dtor     fork: ENOSYS
 regression/raise-race            fork: ENOSYS (it retries until the 10 s timeout)
 
-# No shell or Unix tools on the system yet: /bin/sh, echo (K242).
-functional/popen                 popen runs /bin/sh -c
-functional/spawn                 posix_spawnp("echo"): no echo program
-regression/execle-env            execle("/bin/sh"): no /bin/sh
+# /bin/sh is kosh (K242, docs/MUSL.md 5.6b), whose small syntax has no
+# `read`, `test`, `[` or `{ ...; }` groups: these lines need a POSIX sh.
+functional/popen                 "read a ; test ... && kill -USR1": no read, test
+regression/execle-env            "[ ... ] || { ...; }": no [ or { } in kosh
 
 # No System V IPC: a decided won't-do (K243).
 functional/ipc_msg               msgget: ENOSYS
@@ -27,8 +27,6 @@ functional/pthread_mutex_pi      PTHREAD_PRIO_INHERIT: ENOSYS
 functional/pthread_robust        pthread_mutexattr_setrobust: ENOSYS (then times out)
 regression/pthread-robust-detach pthread_mutexattr_setrobust: ENOSYS
 
-# A file's times can't be set: utimensat, futimens (K236).
-functional/utime                 utimensat: ENOSYS
 # Named semaphores: sem_open tells semaphores apart by st_ino, and the
 # layer's st_ino is a hash of the path, so the name made by link() from
 # a temporary file gets another number than the file it maps (K236).

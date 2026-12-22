@@ -99,6 +99,11 @@ void     audio_hold_mixer_ms(unsigned ms);
 void     audio_test_inject_stream_errors(unsigned count);
 uint64_t audio_stream_recoveries(void);
 bool     audio_test_restore_hardware(void);
+/* Tests (leakcheck.c): ended programs' streams closed now, and wait (up
+ * to timeout_ms) until every closing stream has faded out and is freed -
+ * a program's sound plays out after it ends, which a test measuring the
+ * whole system's memory must not see half done (K510). */
+void     audio_test_settle(uint32_t timeout_ms);
 
 /* For benchmarks (netaudio_bench.c): record how late each timed pass of
  * the mixer thread woke past its 5 ms deadline (ns), while the device

@@ -141,9 +141,44 @@ int  security_store_guard(struct filesystem *fs, const char *relative);
  * error; -ENOENT when there is no store.
  */
 int  security_store_replace(const char *name, const void *data, size_t size);
-/* The kernel's own write (REPLACE or APPEND), not asking the service:
- * for the marker, and the log when there is no service. */
+/* The kernel's own write (REPLACE, APPEND, or SECURITY_REQUEST_REMOVE_MARK:
+ * the file taken away, the folder synced), not asking the service: for
+ * the marker, and the log when there is no service. */
+#define SECURITY_REQUEST_REMOVE_MARK 0x100u     /* the kernel's own, never a request */
 int  security_store_write_kernel(uint32_t kind, const char *name, const void *data, size_t size);
+/*
+ * K440 (store.c, "WHICH STRAY BYTES ARE ATTESTED"): may the next write to
+ * the log `name` attest bytes after its last linked line as an
+ * interrupted write? Only after an unclean stop (until the log is first
+ * written in this start) or after a write to it failed or was cut.
+ * security_store_log_written: how a write to it ended (0, or the error:
+ * also -EPIPE for a writer that died in the middle). The kernel's own
+ * appends (security_store_write_kernel) do both themselves.
+ * security_store_logs_open: false once the shutdown closed the logs.
+ * security_store_close_logs: the shutdown's (service.c): no append after
+ * it; "stopped cleanly" is written unless `busy` (the service may still
+ * be writing) or a log waits to be attested (-EBUSY then).
+ */
+bool security_store_log_may_attest(const char *name);
+void security_store_log_written(const char *name, int err);
+bool security_store_logs_open(void);
+int  security_store_close_logs(bool busy);
+/*
+ * K439 (store.c, THE KERNEL'S ANCHOR): the service's log writes tell the
+ * kernel before (the log's full path; this boot's first write reads where
+ * its chain ends; returns the write's token, 0 for a log past the table)
+ * and after (with that token: the end read back, unless the next write
+ * ended it already), so the kernel knows each log's chain for the boot;
+ * the kernel's own appends do both themselves.
+ * security_store_log_anchors: the records (SECURITY_LOG_ANCHORS).
+ */
+uint64_t security_store_log_anchor_before(const char *path);
+void   security_store_log_anchor_after(const char *path, uint64_t token);
+size_t security_store_log_anchors(struct security_log_anchor *out, size_t max);
+/* For tests: forget what this start knows of the logs, as at a new start
+ * after a clean (or unclean) stop, and open them again. The next attach
+ * is taken as a new start's too (it reads "stopped cleanly" again). */
+void security_store_test_restart(bool clean);
 /* For load functions: read a whole store file (as the kernel). NAME.new
  * is read when NAME is missing (what a first save cut before its rename
  * leaves: it may be short; store.c "what a power cut left"), and the
@@ -188,6 +223,9 @@ int  security_store_read_aside(const char *name, size_t max, void **data_out,
 /* For tests: the next `count` security_store_read()s of `name` fail with
  * `err` (a disk that can't be read); NULL or count 0 ends it. */
 void security_store_test_fail_reads(const char *name, int err, uint32_t count);
+/* For tests: the next `count` reads of the end of the log `name` (a file
+ * name; K439's anchor and the chain's own) fail with -EIO; NULL ends it. */
+void security_store_test_fail_end_reads(const char *name, uint32_t count);
 /* For tests, on any folder (no store attached): what an attach does with
  * leftover NAME.new files (0, or the first error; how many were left for
  * their reader - no NAME - and how many deleted), and the kernel's own
@@ -303,6 +341,11 @@ bool security_service_failed(void);
 int  security_service_request(uint32_t kind, const char *path, const void *data, size_t size);
 /* Wake the service: there are events to write. */
 void security_service_kick(void);
+/* The shutdown (storage_shutdown, K440): no more log lines are handed out
+ * (to the service or the kernel's own writer); a write the service is
+ * doing is waited for (a moment), then the store closes the logs
+ * (security_store_close_logs). */
+void security_logs_close(void);
 
 /* For tests only: put back what security_service_failed() and _restarts()
  * said before a test started and ended services of its own. */

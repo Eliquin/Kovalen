@@ -567,3 +567,60 @@ FILE_SYSCALL(sys_file_pwrite)
     UNUSED3(a5, 0, 0);
     return positional_io(a1, a2, a3, a4, true);
 }
+
+/* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES): op, the path or handle,
+ * the times to read into or set from, flags; a5 must be 0 (kept for
+ * later). FSET needs a handle that may write: in Kovalen a handle is a
+ * grant, and one given to read (the file chooser's, say) must not
+ * change the file's times (K236 review). */
+FILE_SYSCALL(sys_file_times)
+{
+    if (a1 > FILE_TIMES_FSTAT || a4 > UINT32_MAX || a5 != 0)
+        return -EINVAL;
+    uint32_t op = (uint32_t)a1, flags = (uint32_t)a4;
+    bool by_handle = op == FILE_TIMES_FGET || op == FILE_TIMES_FSET || op == FILE_TIMES_FSTAT;
+    if ((flags & ~FILE_TIMES_NOFOLLOW) != 0 || (by_handle && flags != 0))
+        return -EINVAL;
+    bool follow = !(flags & FILE_TIMES_NOFOLLOW);
+    if (op == FILE_TIMES_STAT || op == FILE_TIMES_FSTAT) {
+        struct file_details details;
+        int err;
+        if (by_handle) {
+            struct vfs_file *file = NULL;
+            err = get_file(a2, 0, &file);
+            if (err < 0)
+                return err;
+            err = vfs_fstat_details(file, &details);
+            vfs_close(file);
+        } else {
+            char path[FILE_PATH_MAX];
+            err = user_path(a2, path);
+            if (err == 0)
+                err = vfs_stat_details(path, follow, &details);
+        }
+        if (err == 0 && copy_to_user((void *)a3, &details, sizeof details) < 0)
+            err = -EFAULT;
+        return err;
+    }
+    struct file_times times;
+    bool set = op == FILE_TIMES_SET || op == FILE_TIMES_FSET;
+    if (set && copy_from_user(&times, (const void *)a3, sizeof times) < 0)
+        return -EFAULT;
+    int err;
+    if (by_handle) {
+        struct vfs_file *file = NULL;
+        err = get_file(a2, set ? RIGHT_WRITE : 0, &file);
+        if (err < 0)
+            return err;
+        err = set ? vfs_fset_times(file, &times) : vfs_fget_times(file, &times);
+        vfs_close(file);
+    } else {
+        char path[FILE_PATH_MAX];
+        err = user_path(a2, path);
+        if (err == 0)
+            err = set ? vfs_set_times(path, follow, &times) : vfs_get_times(path, follow, &times);
+    }
+    if (err == 0 && !set && copy_to_user((void *)a3, &times, sizeof times) < 0)
+        err = -EFAULT;
+    return err;
+}

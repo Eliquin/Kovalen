@@ -35,7 +35,8 @@
  * where YOUR programs ask, nobody else's. model.c's dns_list_parse()
  * checks the list before it is saved.
  *
- * FIREWALL (NET_FW_* of SYS_NET, src/net/firewall.c)
+ * FIREWALL (NET_FW_* of SYS_NET, src/net/firewall.c; the note under the
+ * card names each adapter's profile, NET_FW_REPORT version 2, K422)
  * A card with the firewall's two switches - on/off, and whether pings
  * are answered - the ports it lets in (each with a Remove button), and
  * what it has dropped. Everyone may look; only root may change it (the
@@ -87,6 +88,10 @@ static char wifi_error[96];
 static struct net_fw_status fw;
 static bool have_fw;
 static struct net_fw_rule fw_rules[NET_FW_RULES_MAX];
+/* K422: each adapter's profile, from NET_FW_REPORT version 2 (header
+ * only: no room for rules). fw_profiles[0] = '\0' when it can't be read. */
+static struct net_fw_report fw_report;
+static char fw_profiles[160];
 static int fw_rule_count;
 static bool fw_root;                    /* may change it (the kernel decides) */
 static char fw_error[120];
@@ -184,6 +189,27 @@ static void read_firewall(void)
     fw.store[sizeof fw.store - 1] = '\0';
     int n = have_fw ? firewall_rules(fw_rules, NET_FW_RULES_MAX) : 0;
     fw_rule_count = n < 0 ? 0 : n > NET_FW_RULES_MAX ? NET_FW_RULES_MAX : n;
+    /* "Network profile: eth0 Home, wlan0 Public." - each adapter is
+     * judged by its own network (src/net/firewall.h, PROFILES). */
+    fw_profiles[0] = '\0';
+    if (!have_fw || firewall_report(&fw_report, sizeof fw_report) < 0 ||
+        fw_report.version < 2 || fw_report.size < NET_FW_REPORT_SIZE_V2)
+        return;
+    size_t used = 0;
+    if (fw_report.adapter_count == 0)
+        used = (size_t)snprintf(fw_profiles, sizeof fw_profiles,
+                                " Network profile: Public (no network).");
+    for (uint32_t i = 0; i < fw_report.adapter_count && i < NET_ADAPTERS_MAX &&
+                         used < sizeof fw_profiles; i++) {
+        const struct net_fw_adapter_profile *a = &fw_report.adapters[i];
+        int k = snprintf(fw_profiles + used, sizeof fw_profiles - used, "%s%.8s %s%s",
+                         i == 0 ? " Network profile: " : ", ", a->ifname,
+                         a->profile == NET_FW_PROFILE_HOME ? "Home" : "Public",
+                         i + 1 == fw_report.adapter_count ? "." : "");
+        if (k < 0)
+            break;
+        used += (size_t)k;
+    }
 }
 
 static void enter(void)
@@ -499,9 +525,10 @@ static int32_t draw_firewall(struct gfx_surface *s, int32_t x, int32_t y, int32_
     format_count(fw.dropped_udp, counts[1], sizeof counts[1]);
     format_count(fw.dropped_icmp, counts[2], sizeof counts[2]);
     snprintf(text, sizeof text,
-             "Dropped since startup: %s connection attempts, %s datagrams, %s pings. "
+             "Dropped since startup: %s connection attempts, %s datagrams, %s pings.%s "
              "The rules are kept in %s.%s%s",
-             counts[0], counts[1], counts[2], fw.store[0] ? fw.store : "memory only",
+             counts[0], counts[1], counts[2], fw_profiles,
+             fw.store[0] ? fw.store : "memory only",
              (fw.flags & NET_FW_UNSAVED) ? " (Not saved yet.)" : "",
              fw_root ? ""
                      : " Only root can change the firewall (log in as root, or in the "

@@ -43,6 +43,38 @@ void kapp_limits(struct kz_limits *l);
 int  kapp_open(const char *path, kz_archive **archive_out, struct appconf *conf,
                uint64_t *bytes_out, size_t *files_out, char *why, size_t why_size,
                bool *not_found);
+/*
+ * A PACKAGE HELD IN MEMORY (K487). Shown to the person and installed by
+ * root, a package must be the same bytes both times: a program that can
+ * write the file could change it between the two reads. So each side
+ * reads it once, whole, into its own memory (kapp_image_load), takes its
+ * SHA-256 there, and judges and unpacks those very bytes
+ * (kapp_image_open). The root dialog shows the app's name and version
+ * from its image and hands the kernel the SHA-256 and the name; the
+ * installer, as root, loads its own image and refuses one whose SHA-256
+ * or name differ. At most KAPP_PACKAGE_MAX bytes.
+ */
+#define KAPP_PACKAGE_MAX  (KAPP_MAX_BYTES + (uint64_t)KAPP_MAX_FILES * 1024 + (1u << 20))
+#define KAPP_SHA256_HEX   64
+struct kapp_image {
+    void    *data;                      /* the file's bytes (memory_map)    */
+    size_t   size;
+    uint8_t  sha256[32];
+};
+/* 0, or -1 with `why` (*not_found: the file itself couldn't be read, not
+ * refused). The image is empty (data NULL) after a failure. */
+int  kapp_image_load(const char *path, struct kapp_image *image, char *why, size_t why_size,
+                     bool *not_found);
+/* kapp_open on the image's bytes (which must stay until kz_close). */
+int  kapp_image_open(const struct kapp_image *image, const char *name, kz_archive **archive_out,
+                     struct appconf *conf, uint64_t *bytes_out, size_t *files_out, char *why,
+                     size_t why_size);
+void kapp_image_free(struct kapp_image *image);
+/* The SHA-256 as 64 lowercase hex digits and a '\0'; and back (false
+ * for anything else: upper case, a wrong length). */
+void kapp_sha256_hex(const uint8_t sha256[32], char out[KAPP_SHA256_HEX + 1]);
+bool kapp_sha256_parse(const char *hex, uint8_t out[32]);
+
 /* Read and check an app.conf file: 0, -EINVAL (why says), or the error. */
 int  kapp_read_conf(const char *path, struct appconf *conf, char *why, size_t why_size);
 /* The version of the installed app NAME ("" if it isn't installed, or

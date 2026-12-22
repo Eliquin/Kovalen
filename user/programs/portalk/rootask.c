@@ -11,6 +11,13 @@ static void wipe(char *p, size_t n)
         v[i] = 0;
 }
 
+/* The line under the job: what went wrong or what happened. */
+static void say(struct rootask *r, enum kui_color_token color, const char *text)
+{
+    r->info_color = color;
+    strlcpy(r->info, text, sizeof r->info);
+}
+
 void rootask_wipe(struct rootask *r)
 {
     wipe(r->password, sizeof r->password);
@@ -61,6 +68,35 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->status = -ECANCELED;             /* closing it before the end */
     r->info_color = KUI_C_DANGER;
     return true;
+}
+
+int32_t rootask_what_height(const struct rootask *r)
+{
+    /* About 56 characters a line in the box; a long one wraps whole. */
+    size_t n = strlen(r->what);
+    if (n <= 56)
+        return 22;
+    size_t lines = (n + 55) / 56;
+    return (int32_t)(lines < 3 ? 3 : lines > 7 ? 7 : lines) * 20;
+}
+
+void rootask_package(struct rootask *r, const struct appconf *conf, const char *sha256_hex)
+{
+    strlcpy(r->app_name, conf->name, sizeof r->app_name);
+    strlcpy(r->sha256, sha256_hex, sizeof r->sha256);
+    /* The name first: it is what the system knows the app by (the title
+     * is the package's own words). */
+    snprintf(r->what, sizeof r->what, "Install the app \"%s\" (%s), version %s, from %s",
+             conf->name, conf->title, conf->version, r->argument);
+}
+
+void rootask_package_refused(struct rootask *r, const char *why)
+{
+    char text[sizeof r->info];
+    snprintf(text, sizeof text, "This package can't be installed: %s.", why);
+    r->phase = ROOTASK_DONE;
+    r->status = -EIO;
+    say(r, KUI_C_DANGER, text);
 }
 
 void rootask_output(struct rootask *r, const char *bytes, size_t length)
@@ -123,12 +159,6 @@ static void take_text(char *field, size_t size, const struct kui_msg *m)
     field[n] = '\0';
 }
 
-static void say(struct rootask *r, enum kui_color_token color, const char *text)
-{
-    r->info_color = color;
-    strlcpy(r->info, text, sizeof r->info);
-}
-
 /* OK: check what can be checked here, then the kernel checks the rest. */
 static void try_it(kui_app *app, struct rootask *r)
 {
@@ -148,6 +178,10 @@ static void try_it(kui_app *app, struct rootask *r)
             wipe(r->again, sizeof r->again);
             return;
         }
+    }
+    if (r->action == WM_ROOT_INSTALL_APP && (r->app_name[0] == '\0' || r->sha256[0] == '\0')) {
+        say(r, KUI_C_DANGER, "The package wasn't read, so it can't be installed from here.");
+        return;                         /* never an install of unseen bytes */
     }
     if (r->password[0] == '\0') {
         say(r, KUI_C_DANGER, "Type root's password.");
@@ -348,7 +382,7 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
                        .background = KUI_TOKEN(KUI_C_TRACK), .radius = 6)
                 /* A long path wraps whole: nothing of the job may be cut off. */
                 kui_text(ui, r->what, KUI_KEY("what"), .width = KUI_GROW,
-                         .height = KUI_FIXED(strlen(r->what) > 56 ? 60 : 22), .flags = KUI_WRAP,
+                         .height = KUI_FIXED(rootask_what_height(r)), .flags = KUI_WRAP,
                          .name = r->what);
             if (r->action == WM_ROOT_CREATE_ACCOUNT) {
                 kui_text(ui, "The new account's password", KUI_KEY("fresh-label"),

@@ -35,7 +35,28 @@
  * reset with -ENETDOWN, and routing refuses every destination but this
  * machine (-ENETDOWN). Loopback and this machine's own addresses keep
  * working, so local programs that talk over 127.0.0.1 are not affected.
- * Not kept across a restart.
+ *
+ * KEPT ACROSS A RESTART (K409): in root's NETACCESS_STORE_PATH, next to
+ * firewall.conf, as one line "network = on" or "network = off". The
+ * firewall's thread keeps it with the firewall's file and at the same
+ * times (firewall.c, KEEPING THE RULES): it reads it whenever it reads
+ * firewall.conf - once root's home is there, and again when /home moves
+ * to a disk - and writes it after each switch, with vfs_save_atomic (a
+ * power cut leaves the old line or the new one; docs/SAFE_SAVING.md), a
+ * failed write tried again every FIREWALL_RETRY_MS. Read:
+ *   - "off": switched off, before netk is told of any link again;
+ *   - no file: on;
+ *   - anything else (damaged, cut, a key twice, too big): OFF, the more
+ *     closed state - failing safe as the firewall's file does - and the
+ *     log says so; root's next `net on` writes the file whole;
+ *   - root switched in this boot before the file could be read: that
+ *     choice stands and is written to the file.
+ * Until the file is read at boot the network is as on every start: on.
+ * Between the start and the moment root's home on the disk is there
+ * (seconds), an Ethernet link may get its DHCP address and programs may
+ * connect; the switch then closes everything as `net off` does. The
+ * firewall's own rules have the same window (they come from the same
+ * folder).
  */
 #ifndef NET_NETACCESS_H
 #define NET_NETACCESS_H
@@ -71,6 +92,23 @@ int  netaccess_check(const char *what);
  * credentials are checked here). */
 int  netaccess_set_off(bool off);
 bool netaccess_is_off(void);
+
+/* Keeping the switch (K409, above). The firewall thread calls these, as
+ * the kernel (they read and write as root themselves). */
+#define NETACCESS_STORE_PATH "/home/root/Settings/network-switch"
+/* Read the file and apply it (unless root switched in this boot). 0, or
+ * the read's error (not read: nothing changed; try again). */
+int  netaccess_store_load(void);
+/* Does the switch wait to be written? */
+bool netaccess_store_unsaved(void);
+/* Write it if it waits. 0 or the write's error (try again). */
+int  netaccess_store_save(void);
+/* The file's text: 0 and *off_out, or -EINVAL for anything but one
+ * "network = on|off" line among comments and blank lines. */
+int  netaccess_switch_parse(const char *text, size_t size, bool *off_out);
+/* Tests: as at a new start - on, nothing chosen, nothing waiting (the
+ * file as it is). */
+void netaccess_test_reboot(void);
 
 /* SYS_NET's NET_REPORT, NET_OFF and NET_CONN_LOG, and G7b's NET_APP_USAGE
  * and NET_APP_CAP (each app's network use and its cap: netlog.h) - net.c

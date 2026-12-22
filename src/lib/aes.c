@@ -20,11 +20,11 @@
  *     may use them freely.
  *   - Without it, SubBytes is COMPUTED, bitsliced: up to 64 bytes (the
  *     state, or four states) are turned into 8 words, word i holding bit
- *     i of every byte, and the S-box's definition - the inverse in
- *     GF(2^8) (x^254: four multiplications of the 8-bit polynomials, AND
- *     and XOR on whole words, and seven squarings, which are linear: XORs
- *     only) and an affine map - is applied to all of them at once. Slower
- *     than a table, and exactly the same work whatever the data.
+ *     i of every byte, and Boyar and Peralta's 113-gate circuit for the
+ *     S-box (K441; before, its definition: x^254 by four multiplications
+ *     and seven squarings, then the affine map) is applied to all of them
+ *     at once. Slower than a table, and exactly the same work whatever
+ *     the data.
  *     MixColumns uses xtime without a branch.
  * The key schedule's SubWord goes through the same bitsliced S-box, and
  * so does AES-256's software path (aes_xts.c, G8c): the kernel has no
@@ -100,75 +100,176 @@ static void from_planes(const uint64_t p[8], unsigned groups, uint8_t x[AES_SBOX
     }
 }
 
-/* t[0..14] (a product's bits) modulo x^8 + x^4 + x^3 + x + 1, into r:
- * x^k = x^(k-8) * (x^4 + x^3 + x + 1), from the top down. */
-static inline void gf_reduce(uint64_t t[15], uint64_t r[8])
+/*
+ * THE S-BOX AS A CIRCUIT (K441). Boyar and Peralta's straight-line
+ * program for the AES S-box: 113 gates - 32 AND, 77 XOR, 4 XNOR - depth
+ * 16 (J. Boyar, R. Peralta, "A depth-16 circuit for the AES S-box", 2011,
+ * and "A small depth-16 circuit for the AES S-box", SEC 2012; the circuit
+ * as published on their page, cs-www.cs.yale.edu/homes/peralta/
+ * CircuitStuff/CMT.html). A linear top part (23 XORs), a nonlinear middle
+ * part (the inverse in GF(2^4)^2 with GF(2^4)'s multiplications as ANDs),
+ * and a linear bottom part that also holds the affine map. Every gate is
+ * one operation on whole planes, as before - about a sixth of the work of
+ * x^254 by four multiplications and seven squarings. BearSSL's aes_ct.c
+ * (MIT) uses the same published circuit; this was written from the
+ * paper's listing, not copied.
+ *
+ * Its bits are numbered from the top: U0 is bit 7 of each byte (plane
+ * 7), U7 bit 0; the same for the outputs S0..S7. The intermediates are
+ * locals - registers, and stack slots the compiler may spill to; they are
+ * not wiped (a kernel stack is no one else's to read, and the next call
+ * writes over them), where the planes themselves are (aes_sbox_bitsliced).
+ */
+static void sbox_circuit(uint64_t p[8])
 {
-    for (int k = 14; k >= 8; k--) {
-        t[k - 4] ^= t[k];
-        t[k - 5] ^= t[k];
-        t[k - 7] ^= t[k];
-        t[k - 8] ^= t[k];
-    }
-    for (int i = 0; i < 8; i++)
-        r[i] = t[i];
+    const uint64_t U0 = p[7], U1 = p[6], U2 = p[5], U3 = p[4];
+    const uint64_t U4 = p[3], U5 = p[2], U6 = p[1], U7 = p[0];
+
+    /* Top linear transform. */
+    uint64_t T1 = U0 ^ U3;
+    uint64_t T2 = U0 ^ U5;
+    uint64_t T3 = U0 ^ U6;
+    uint64_t T4 = U3 ^ U5;
+    uint64_t T5 = U4 ^ U6;
+    uint64_t T6 = T1 ^ T5;
+    uint64_t T7 = U1 ^ U2;
+    uint64_t T8 = U7 ^ T6;
+    uint64_t T9 = U7 ^ T7;
+    uint64_t T10 = T6 ^ T7;
+    uint64_t T11 = U1 ^ U5;
+    uint64_t T12 = U2 ^ U5;
+    uint64_t T13 = T3 ^ T4;
+    uint64_t T14 = T6 ^ T11;
+    uint64_t T15 = T5 ^ T11;
+    uint64_t T16 = T5 ^ T12;
+    uint64_t T17 = T9 ^ T16;
+    uint64_t T18 = U3 ^ U7;
+    uint64_t T19 = T7 ^ T18;
+    uint64_t T20 = T1 ^ T19;
+    uint64_t T21 = U6 ^ U7;
+    uint64_t T22 = T7 ^ T21;
+    uint64_t T23 = T2 ^ T22;
+    uint64_t T24 = T2 ^ T10;
+    uint64_t T25 = T20 ^ T17;
+    uint64_t T26 = T3 ^ T16;
+    uint64_t T27 = T1 ^ T12;
+
+    /* Middle nonlinear part. */
+    uint64_t M1 = T13 & T6;
+    uint64_t M2 = T23 & T8;
+    uint64_t M3 = T14 ^ M1;
+    uint64_t M4 = T19 & U7;
+    uint64_t M5 = M4 ^ M1;
+    uint64_t M6 = T3 & T16;
+    uint64_t M7 = T22 & T9;
+    uint64_t M8 = T26 ^ M6;
+    uint64_t M9 = T20 & T17;
+    uint64_t M10 = M9 ^ M6;
+    uint64_t M11 = T1 & T15;
+    uint64_t M12 = T4 & T27;
+    uint64_t M13 = M12 ^ M11;
+    uint64_t M14 = T2 & T10;
+    uint64_t M15 = M14 ^ M11;
+    uint64_t M16 = M3 ^ M2;
+    uint64_t M17 = M5 ^ T24;
+    uint64_t M18 = M8 ^ M7;
+    uint64_t M19 = M10 ^ M15;
+    uint64_t M20 = M16 ^ M13;
+    uint64_t M21 = M17 ^ M15;
+    uint64_t M22 = M18 ^ M13;
+    uint64_t M23 = M19 ^ T25;
+    uint64_t M24 = M22 ^ M23;
+    uint64_t M25 = M22 & M20;
+    uint64_t M26 = M21 ^ M25;
+    uint64_t M27 = M20 ^ M21;
+    uint64_t M28 = M23 ^ M25;
+    uint64_t M29 = M28 & M27;
+    uint64_t M30 = M26 & M24;
+    uint64_t M31 = M20 & M23;
+    uint64_t M32 = M27 & M31;
+    uint64_t M33 = M27 ^ M25;
+    uint64_t M34 = M21 & M22;
+    uint64_t M35 = M24 & M34;
+    uint64_t M36 = M24 ^ M25;
+    uint64_t M37 = M21 ^ M29;
+    uint64_t M38 = M32 ^ M33;
+    uint64_t M39 = M23 ^ M30;
+    uint64_t M40 = M35 ^ M36;
+    uint64_t M41 = M38 ^ M40;
+    uint64_t M42 = M37 ^ M39;
+    uint64_t M43 = M37 ^ M38;
+    uint64_t M44 = M39 ^ M40;
+    uint64_t M45 = M42 ^ M41;
+    uint64_t M46 = M44 & T6;
+    uint64_t M47 = M40 & T8;
+    uint64_t M48 = M39 & U7;
+    uint64_t M49 = M43 & T16;
+    uint64_t M50 = M38 & T9;
+    uint64_t M51 = M37 & T17;
+    uint64_t M52 = M42 & T15;
+    uint64_t M53 = M45 & T27;
+    uint64_t M54 = M41 & T10;
+    uint64_t M55 = M44 & T13;
+    uint64_t M56 = M40 & T23;
+    uint64_t M57 = M39 & T19;
+    uint64_t M58 = M43 & T3;
+    uint64_t M59 = M38 & T22;
+    uint64_t M60 = M37 & T20;
+    uint64_t M61 = M42 & T1;
+    uint64_t M62 = M45 & T4;
+    uint64_t M63 = M41 & T2;
+
+    /* Bottom linear transform (with the affine map). */
+    uint64_t L0 = M61 ^ M62;
+    uint64_t L1 = M50 ^ M56;
+    uint64_t L2 = M46 ^ M48;
+    uint64_t L3 = M47 ^ M55;
+    uint64_t L4 = M54 ^ M58;
+    uint64_t L5 = M49 ^ M61;
+    uint64_t L6 = M62 ^ L5;
+    uint64_t L7 = M46 ^ L3;
+    uint64_t L8 = M51 ^ M59;
+    uint64_t L9 = M52 ^ M53;
+    uint64_t L10 = M53 ^ L4;
+    uint64_t L11 = M60 ^ L2;
+    uint64_t L12 = M48 ^ M51;
+    uint64_t L13 = M50 ^ L0;
+    uint64_t L14 = M52 ^ M61;
+    uint64_t L15 = M55 ^ L1;
+    uint64_t L16 = M56 ^ L0;
+    uint64_t L17 = M57 ^ L1;
+    uint64_t L18 = M58 ^ L8;
+    uint64_t L19 = M63 ^ L4;
+    uint64_t L20 = L0 ^ L1;
+    uint64_t L21 = L1 ^ L7;
+    uint64_t L22 = L3 ^ L12;
+    uint64_t L23 = L18 ^ L2;
+    uint64_t L24 = L15 ^ L9;
+    uint64_t L25 = L6 ^ L10;
+    uint64_t L26 = L7 ^ L9;
+    uint64_t L27 = L8 ^ L10;
+    uint64_t L28 = L11 ^ L14;
+    uint64_t L29 = L11 ^ L17;
+
+    p[7] = L6 ^ L24;                    /* S0 */
+    p[6] = ~(L16 ^ L26);                /* S1 (XNOR) */
+    p[5] = ~(L19 ^ L28);                /* S2 (XNOR) */
+    p[4] = L6 ^ L21;                    /* S3 */
+    p[3] = L20 ^ L22;                   /* S4 */
+    p[2] = L25 ^ L29;                   /* S5 */
+    p[1] = ~(L13 ^ L27);                /* S6 (XNOR) */
+    p[0] = ~(L6 ^ L23);                 /* S7 (XNOR) */
 }
 
-/* r = a * b in GF(2^8), for every lane. r may be a or b. */
-static void gf_mul(uint64_t r[8], const uint64_t a[8], const uint64_t b[8])
-{
-    uint64_t t[15] = { 0 };
-    for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 8; j++)
-            t[i + j] ^= a[i] & b[j];
-    gf_reduce(t, r);
-}
-
-/* r = a^2: squaring is linear in GF(2^8) (bit i goes to x^(2i)), so it
- * costs the reduction's XORs only, not a multiplication's 64 ANDs. */
-static void gf_square(uint64_t r[8], const uint64_t a[8])
-{
-    uint64_t t[15] = { 0 };
-    for (int i = 0; i < 8; i++)
-        t[2 * i] = a[i];
-    gf_reduce(t, r);
-}
-
-/* p = p^254, the multiplicative inverse (0 stays 0): seven squarings and
- * four multiplications. */
-static void gf_inverse(uint64_t p[8])
-{
-    uint64_t x2[8], x3[8], x12[8], x14[8], t[8];
-    gf_square(x2, p);
-    gf_mul(x3, x2, p);
-    gf_square(t, x3);                   /* x^6   */
-    gf_square(x12, t);
-    gf_mul(x14, x12, x2);
-    gf_mul(t, x12, x3);                 /* x^15  */
-    for (int i = 0; i < 4; i++)
-        gf_square(t, t);                /* x^240 */
-    gf_mul(p, t, x14);
-    secure_zero(x2, sizeof x2);
-    secure_zero(x3, sizeof x3);
-    secure_zero(x12, sizeof x12);
-    secure_zero(x14, sizeof x14);
-    secure_zero(t, sizeof t);
-}
-
-/* The S-box's affine map: s = b ^ rotl(b,1) ^ rotl(b,2) ^ rotl(b,3) ^
- * rotl(b,4) ^ 0x63, and its inverse b = rotl(s,1) ^ rotl(s,3) ^ rotl(s,6)
- * ^ 0x05. The constant goes into every lane; lanes not in use are thrown
- * away by from_planes. */
-static void affine(uint64_t p[8])
-{
-    uint64_t b[8];
-    memcpy(b, p, sizeof b);
-    for (int i = 0; i < 8; i++)
-        p[i] = b[i] ^ b[(i + 7) & 7] ^ b[(i + 6) & 7] ^ b[(i + 5) & 7] ^ b[(i + 4) & 7] ^
-               (uint64_t)-(uint64_t)((0x63 >> i) & 1);
-    secure_zero(b, sizeof b);
-}
-
+/* The inverse of the S-box's affine map (s = b ^ rotl(b,1) ^ rotl(b,2) ^
+ * rotl(b,3) ^ rotl(b,4) ^ 0x63): b = rotl(s,1) ^ rotl(s,3) ^ rotl(s,6) ^
+ * 0x05. The constant goes into every lane; lanes not in use are thrown
+ * away by from_planes.
+ *
+ * THE INVERSE S-BOX from the circuit: S = A o I (I the inverse in
+ * GF(2^8), A the affine map), and I is its own inverse, so I = A^-1 o S
+ * and S^-1 = I o A^-1 = A^-1 o S o A^-1 - the circuit between two of
+ * these linear maps (as BearSSL does too). */
 static void inverse_affine(uint64_t p[8])
 {
     uint64_t s[8];
@@ -191,13 +292,11 @@ void aes_planes_store(const uint64_t p[8], uint8_t x[AES_SBOX_LANES])
 
 void aes_planes_sbox(uint64_t p[8], bool inverse)
 {
-    if (inverse) {
+    if (inverse)
         inverse_affine(p);
-        gf_inverse(p);
-    } else {
-        gf_inverse(p);
-        affine(p);
-    }
+    sbox_circuit(p);
+    if (inverse)
+        inverse_affine(p);
 }
 
 void aes_sbox_bitsliced(uint8_t *x, size_t n, bool inverse)
@@ -212,13 +311,7 @@ void aes_sbox_bitsliced(uint8_t *x, size_t n, bool inverse)
     memcpy(lanes, x, n);
     memset(lanes + n, 0, groups * 8 - n);
     to_planes(lanes, groups, p);
-    if (inverse) {
-        inverse_affine(p);
-        gf_inverse(p);
-    } else {
-        gf_inverse(p);
-        affine(p);
-    }
+    aes_planes_sbox(p, inverse);
     from_planes(p, groups, lanes);
     memcpy(x, lanes, n);
     secure_zero(p, sizeof p);

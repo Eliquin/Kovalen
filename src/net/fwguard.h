@@ -130,9 +130,13 @@
  * a scanner blocked before is blocked after, and switching the network
  * off and on, or crashing netk with a bad frame, is no way to clear it.
  * Times are uptime. A restart of the machine forgets everything - it
- * takes longer than the first block lasts. When a network PROFILE changes
- * (another network, other addresses; the rules' part of G7b), the
- * firewall may forget the old network's blocks with fwguard_unblock(0).
+ * takes longer than the first block lasts. When an adapter is on another
+ * network (the rules' part of G7b), the firewall forgets the sources that
+ * came in on that adapter, and no other's (K422: fwguard_forget_adapter;
+ * each entry remembers the adapter of its last packet). A source pushed
+ * out of the table keeps its past blocks in a bucket shared by others:
+ * those stay - they only lengthen a next block, and fade in
+ * FWGUARD_FORGET_MS.
  *
  * LOCKING. One spinlock, taken under inet_lock (tcp.c, udp.c) or nothing.
  * Inside it nothing else is taken except the random generator's, once, for
@@ -183,11 +187,13 @@
  * firewall's rules, so a blocked source costs one lookup. */
 bool fwguard_refuses(uint32_t source);
 
-/* A TCP segment that is not part of a connection: to a listener (`open`:
+/* `adapter` (fwguard_tcp, fwguard_udp): the one the packet came in on
+ * (netdev index; FIREWALL_ADAPTER_UNKNOWN for loopback and tests).
+ * A TCP segment that is not part of a connection: to a listener (`open`:
  * the firewall allowed it and a listener is there) or to a closed or
  * firewalled port. `flags`: its TCP flags. True: drop it silently - a SYN
  * over its source's rate, or a probe that has just got its source blocked. */
-bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open);
+bool fwguard_tcp(uint32_t adapter, uint32_t source, uint16_t port, uint8_t flags, bool open);
 /* K497: tcp.c ended the connection local:local_port <-> peer:peer_port
  * itself (a reset, or a connect given up); the peer's stragglers are not
  * probes (STRAGGLERS above). Only for a peer on the network. */
@@ -200,7 +206,8 @@ bool fwguard_tcp_after_end(uint32_t source, uint16_t source_port, uint32_t desti
                            uint16_t port);
 /* The same for a UDP datagram that is not a reply. `destination` tells a
  * broadcast (never a probe, never limited) from one to us. */
-bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open);
+bool fwguard_udp(uint32_t adapter, uint32_t source, uint32_t destination, uint16_t port,
+                 bool open);
 
 /* The inet thread, each round, with no lock held: write the queued
  * audit records of blocks (security/events.c). */
@@ -220,6 +227,10 @@ void fwguard_get_status(struct net_guard_status *out);
  * and the buckets too. 0, or -ENOENT (`address` was not blocked). No
  * permission check (the system call checks): the kernel's own use. */
 int  fwguard_unblock(uint32_t address);
+/* K422: forget every source whose last packet came in on `adapter` (its
+ * block and past blocks), as fwguard_unblock does for one; the others
+ * stay. How many were blocked. FIREWALL_ADAPTER_UNKNOWN: none. */
+size_t fwguard_forget_adapter(uint32_t adapter);
 
 /* ---- root's settings (K413) ------------------------------------------- */
 

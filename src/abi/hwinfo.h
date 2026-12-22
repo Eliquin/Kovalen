@@ -144,10 +144,12 @@
  *   HWINFO_ACPI        2  the AML interpreter's state and counts appended
  *                         (HWINFO_ACPI_V1_SIZE bytes or more but less than
  *                         the whole: 1)
- *   HWINFO_POWER       2  the processor's power management (`cpu`: idle
+ *   HWINFO_POWER       3  the processor's power management (`cpu`: idle
  *                         states, Speed Shift, the profile) appended
  *                         (HWINFO_POWER_V1_SIZE bytes or more but less
- *                         than the whole: 1)
+ *                         than HWINFO_POWER_V2_SIZE: 1); then
+ *                         cpu_idle_sampled_us, when the idle counts were
+ *                         read (the whole structure: 3)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -196,6 +198,14 @@
  * tickless_us) are exact, as they were when read. Root's answer is exact
  * and read now; the kernel's own `power report` reads the counts
  * directly, at the start and the end of a run.
+ *
+ * HWINFO_POWER's idle counts (cpu.idle_entries and each cstates[]'s
+ * usage and residency_us; K508) are KEPT the same way for anyone but
+ * root: one copy read at most once every HWINFO_IDLE_KEPT_MS, with
+ * cpu_idle_sampled_us saying when, and cpu.flags HWINFO_CPUPM_IDLE_KEPT.
+ * The residency grows by a whole sleep when a key press ends it, as
+ * sleep_us does. The rest of `cpu` (the profile, HWP, the table itself)
+ * is live; a new idle table (_CST read again) is read afresh at once.
  *
  * HWINFO_WAKEUPS' per-processor counts (cpus[]: timer interrupts, IPIs,
  * shootdowns, lazy flushes, idle sleeps; K494) are rounded down to
@@ -1149,6 +1159,11 @@ _Static_assert(sizeof(struct hwinfo_battery) == 200, "struct hwinfo_battery is A
 #define HWINFO_CPUPM_TICKLESS       (1u << 11)  /* tickless idle: an idle CPU
                                                    stops its 1 ms tick       */
 #define HWINFO_CPUPM_NOHZ_OFF       (1u << 12)  /* boot option nohz=off      */
+#define HWINFO_CPUPM_IDLE_KEPT      (1u << 13)  /* idle_entries and cstates[]'
+                                                   usage/residency_us are the
+                                                   kept copy read at
+                                                   cpu_idle_sampled_us (anyone
+                                                   but root; "WHO MAY")       */
 
 /* hwinfo_cpu_power.idle_source */
 #define HWINFO_IDLE_HLT             0u      /* hlt only                     */
@@ -1223,11 +1238,18 @@ struct hwinfo_power {
     struct hwinfo_battery batteries[HWINFO_BATTERIES_MAX];
     /* Version 2: the processor's power management (above). */
     struct hwinfo_cpu_power cpu;
+    /* Version 3 (K508): the uptime cpu's idle counts were read at - now
+     * for root, up to HWINFO_IDLE_KEPT_MS ago for anyone else ("WHO
+     * MAY"). A share of time over two answers uses this interval. */
+    uint64_t cpu_idle_sampled_us;
 };
 #define HWINFO_POWER_V1_SIZE    (112 + 200 * HWINFO_BATTERIES_MAX)
+#define HWINFO_POWER_V2_SIZE    (HWINFO_POWER_V1_SIZE + HWINFO_CPU_POWER_SIZE)
 _Static_assert(__builtin_offsetof(struct hwinfo_power, cpu) == HWINFO_POWER_V1_SIZE,
                "struct hwinfo_power is ABI");
-_Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V1_SIZE + HWINFO_CPU_POWER_SIZE,
+_Static_assert(__builtin_offsetof(struct hwinfo_power, cpu_idle_sampled_us) ==
+               HWINFO_POWER_V2_SIZE, "struct hwinfo_power version 2 is ABI");
+_Static_assert(sizeof(struct hwinfo_power) == HWINFO_POWER_V2_SIZE + 8,
                "struct hwinfo_power is ABI");
 
 /* -------------------------------------------------------------- thermal -- */

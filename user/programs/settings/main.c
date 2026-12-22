@@ -12,7 +12,7 @@
  *   settings --uninstall-app NAME [--delete-data]
  *                         the Apps page's Uninstall without a window, as
  *                         root (the kernel tests; page_apps.c)
- *   settings --install-app FILE.kapp [--no-window]
+ *   settings --install-app FILE.kapp [--no-window] [--expect=NAME --sha256=HEX]
  *                         the install window of its own (Files' Install;
  *                         page_install.c); --no-window: the same as root,
  *                         without a window (the kernel tests, the root

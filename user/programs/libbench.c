@@ -35,6 +35,13 @@ static int bench_thread_start(bench_thread_t *t, void (*fn)(void))
 #define bench_thread_join(t) thread_join((t), NULL)
 #define bench_futex_wait(a, v) futex_wait((a), (v), 1000)
 #define bench_futex_wake(a) futex_wake((a), 1)
+#define bench_stat(path) do { struct file_info i_; BENCH_KEEP(file_stat((path), &i_)); \
+                              BENCH_KEEP(&i_); } while (0)
+#define bench_open(path) file_open((path), FILE_READ | FILE_WRITE | FILE_CREATE)
+#define bench_close(h) handle_close(h)
+#define bench_remove(path) file_delete(path)
+#define bench_fstat(h) do { struct file_info i_; BENCH_KEEP(file_fstat((h), &i_)); \
+                           BENCH_KEEP(&i_); } while (0)
 
 #include "../musl/bench/libc_bench.h"
 

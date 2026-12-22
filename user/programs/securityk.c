@@ -130,16 +130,25 @@ static bool old_copy(const char *path, unsigned n, char *out)
  * when PATH itself was moved away (the lines go into a new file). */
 static bool rotate(const char *path)
 {
+    /* Each step synced before the next (K430), as the kernel's writer
+     * does: a file system writes a folder's changes back in its own order,
+     * and unsynced renames landing out of order after a power cut put an
+     * old copy's name on lines one step newer. */
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
     if (!old_copy(path, SECURITY_LOG_KEEP, to))
         return false;
-    file_delete(to);
+    if (file_delete(to) == 0)
+        fs_sync_path(to);
     for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--) {
         if (!old_copy(path, n - 1, from) || !old_copy(path, n, to))
             return false;
-        file_rename(from, to);          /* -ENOENT: not that many yet */
+        if (file_rename(from, to) == 0) /* -ENOENT: not that many yet */
+            fs_sync_path(to);
     }
-    return old_copy(path, 1, to) && file_rename(path, to) == 0;
+    if (!old_copy(path, 1, to) || file_rename(path, to) != 0)
+        return false;
+    fs_sync_path(to);
+    return true;
 }
 
 /* The last LOG_CHAIN_TAIL bytes of `path` into tail[]: their number, 0
@@ -217,10 +226,15 @@ static size_t piece_size(const char *data, size_t size, const struct log_chain_e
     return taken;
 }
 
-static int append(const char *path, const void *data, size_t size)
+/* `attest`: the kernel says the bytes after the last link may be an
+ * interrupted write's (SECURITY_REQUEST_ATTEST, K440); otherwise they
+ * are left unattested, as the kernel's own writer does. */
+static int append(const char *path, bool attest, const void *data, size_t size)
 {
     struct log_chain_end end;
     chain_end(path, &end);
+    if (!attest)
+        end.attestable = false;
     struct file_info info;
     if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE &&
         rotate(path))
@@ -282,12 +296,13 @@ int main(int argc, char **argv)
         }
         request.path[sizeof request.path - 1] = '\0';
         int result;
-        switch (request.kind) {
+        bool attest = (request.kind & SECURITY_REQUEST_ATTEST) != 0;
+        switch (request.kind & ~SECURITY_REQUEST_ATTEST) {
         case SECURITY_REQUEST_REPLACE:
-            result = replace(request.path, request.data, request.size);
+            result = attest ? -EINVAL : replace(request.path, request.data, request.size);
             break;
         case SECURITY_REQUEST_APPEND:
-            result = append(request.path, request.data, request.size);
+            result = append(request.path, attest, request.data, request.size);
             break;
         default:
             result = -EINVAL;

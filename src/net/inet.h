@@ -25,6 +25,7 @@
 #define NET_INET_H
 
 #include "net/netlog.h"
+#include "net/firewall.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -39,6 +40,9 @@
 #define IP_HEADER           20
 #define UDP_HEADER          8
 #define TCP_HEADER          20
+/* RFC 7323 timestamps (K401): NOP, NOP, kind 8, length 10, TSval, TSecr -
+ * 12 bytes in every segment of a connection that agreed to them. */
+#define TCP_TS_OPTION       12
 #define INET_LOOPBACK       NET_IPV4(127, 0, 0, 1)
 #define ETHERNET_MTU        1500
 #define LOOPBACK_MTU        16384       /* bigger packets: faster to ourselves */
@@ -67,6 +71,13 @@ int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
 /* For a socket: which of our addresses talks to `destination`, and the
  * largest IP packet that goes there unfragmented. 0 or an error. */
 int  ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu);
+/* The same, and in *adapter the adapter the route goes out on (its
+ * netdev index), or FIREWALL_ADAPTER_UNKNOWN for none (loopback): the
+ * firewall judges what goes out by that adapter's profile (K422). */
+int  ip_route_on(uint32_t destination, uint32_t *source, uint32_t *mtu, uint32_t *adapter);
+/* Only the adapter (FIREWALL_ADAPTER_UNKNOWN: loopback, or no route).
+ * Takes net_lock: never with fw_lock held. */
+uint32_t ip_route_adapter(uint32_t destination);
 /* Is `address` this machine (127.x.x.x, or an adapter's address)? */
 bool ip_is_local(uint32_t address);
 /* Is `address` one to many: 255.255.255.255, an adapter's network's
@@ -85,7 +96,9 @@ uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
 void icmp_send_unreachable(const uint8_t *ip, size_t length, uint8_t code);
 
 /* Deliver a whole IPv4 packet as if it had arrived (loopback, tests):
- * checks it, then hands it to UDP/TCP/ICMP. No locks held. */
+ * checks it, then hands it to UDP/TCP/ICMP. No locks held. It arrived on
+ * no adapter (FIREWALL_ADAPTER_UNKNOWN) - unless a test put the test
+ * link's networks behind pretend adapters (ip_set_test_adapters). */
 void ip_input_packet(const uint8_t *ip, size_t length);
 
 /* Wake the inet thread; tcp_timer_hint: only if it would sleep past
@@ -97,6 +110,12 @@ void tcp_timer_hint(uint64_t when);
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
  * this fragment completed one, else NULL. */
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length);
+/* The same for a piece that came in on adapter `adapter` (ip_reassemble:
+ * adapter 0). All of a datagram's pieces must come in on one adapter
+ * (the firewall judges the datagram by it, K422): a piece on another
+ * throws the datagram away, and its later pieces are refused. */
+uint8_t *ip_reassemble_on(const uint8_t *ip, size_t length, uint32_t adapter, uint64_t now_ms,
+                          size_t *out_length);
 uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);
@@ -110,6 +129,13 @@ void     ip_reassembly_flush(void);
  * not call back into the stack (inet_lock may be held): it queues. */
 typedef void (*ip_tap_t)(const uint8_t *ip, size_t length);
 void ip_set_test_tap(ip_tap_t tap, uint32_t mtu);
+/* K422's tests: the test link's two networks behind two pretend adapters
+ * - 198.51.100.0/24 behind `net_a`, 192.0.2.0/24 behind `net_b` (indexes
+ * below NET_ADAPTERS_MAX, or FIREWALL_ADAPTER_UNKNOWN, the default). A
+ * packet the test delivers (ip_input_packet) from a machine on one of
+ * them arrived on its adapter, and what is sent to one goes out on it.
+ * Back to unknown when the tap is taken away. */
+void ip_set_test_adapters(uint32_t net_a, uint32_t net_b);
 #define TEST_NET_A          NET_IPV4(198, 51, 100, 1)
 #define TEST_NET_B          NET_IPV4(192, 0, 2, 2)
 
@@ -161,6 +187,16 @@ struct tcp_conn {
     uint16_t mss;                       /* the most data we put in a segment */
     uint16_t peer_mss;                  /* what the peer's SYN allowed       */
     uint16_t path_mss;                  /* what our route allows             */
+    /* RFC 7323 timestamps (K401; tcp.c TIMESTAMPS). ts_ok: both SYNs
+     * carried the option, so every segment does; syn_ts: the peer's SYN
+     * did (our SYN-ACK offers it back). Our TSval is tcp_now() +
+     * ts_offset (a keyed hash of the four numbers, RFC 7323 5.4: no
+     * uptime given away). ts_recent: the peer's TSval we echo (TS.Recent),
+     * set at ts_recent_at (tcp_now); last_ack_sent: the ACK number we last
+     * sent (Last.ACK.sent). */
+    bool     ts_ok, syn_ts;
+    uint32_t ts_offset, ts_recent, last_ack_sent;
+    uint64_t ts_recent_at;
 
     /* Send buffer: a ring of sbuf_len bytes from sequence number sbuf_seq;
      * a FIN follows them when fin_queued. */
@@ -255,6 +291,16 @@ struct sock {
      * listener's child). When an app's outgoing list changes, the
      * firewall ends its connections the new list refuses. */
     uint8_t  out_by;
+    /* K430: SOCK_OUT_AGENT - the agent's name as the check saw it (""
+     * for one removed meanwhile), set with out_by under inet_lock: a
+     * block rule about the agent added later ends this connection
+     * (firewall.c end_blocked_connections). */
+    char     out_agent[NET_FW_APP_NAME_MAX];
+    /* K422: the adapter a TCP connection runs on, for the firewall's
+     * profile when a rule change ends connections: a listener's child,
+     * the one its SYN came in on; one started here, the one its route
+     * went out on (FIREWALL_ADAPTER_UNKNOWN: loopback, or not known). */
+    uint8_t  fw_adapter;
     /* Whose it is, for the connection log (netlog.h; G7). */
     struct netlog_tag log;
     struct tcp_conn tcp;
@@ -331,8 +377,10 @@ extern struct list_node sock_table;
 
 /* ------------------------------------------------------------- udp.c -- */
 
-void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t ip_length,
-               const uint8_t *udp, size_t length);
+/* `adapter`: the one it arrived on (netdev index; FIREWALL_ADAPTER_UNKNOWN
+ * for loopback and tests): the firewall's profile is that adapter's. */
+void udp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *ip,
+               size_t ip_length, const uint8_t *udp, size_t length);
 void udp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, int error);
 long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
@@ -345,7 +393,8 @@ void udp_datagram_free(struct sock *s, struct udp_datagram *d);    /* read or dr
 
 /* ------------------------------------------------------ tcp.c, tcp_out.c -- */
 
-void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
+void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *tcp,
+               size_t length);                 /* adapter: as udp_input's */
 void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, uint32_t sequence, int error, uint32_t mtu);
 /* The timers, about every 10 ms (the inet thread); returns when the next
@@ -392,6 +441,8 @@ void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms);
 uint32_t tcp_receive_window(struct sock *s);
 int  tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port,
              uint32_t *isn);
+/* RFC 7323 (K401): our TSval for connection `c` now. */
+uint32_t tcp_ts_value(const struct tcp_conn *c);
 
 /* TCP's secrets (tcp_out.c, SECRETS): only from a READY generator.
  * tcp_secrets_prepare makes the ISN key if it isn't made yet, waiting up
@@ -453,7 +504,8 @@ struct tcp_stats {
              syn_dropped, active_opens, passive_opens, ooo_segments,
              resets_limited, acks_limited, orphans_given_up, cookies_sent,
              cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
-             random_not_ready, cookies_unready;
+             random_not_ready, cookies_unready,
+             paws_dropped, ts_missing_dropped;  /* K401: RFC 7323 5.3 R1, 3.2 */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

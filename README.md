@@ -352,7 +352,11 @@ laptop.
   bigalloc, ...) stay read-only, and the kernel log and the shell say
   why. Big folders keep their hashed index (htree) up to date, as Linux
   does, so a name is found among tens of thousands without reading them
-  all. `format --ext4 sata1` makes a new ext4 volume (flex_bg, folder
+  all. `disk format PART exfat` makes a new exFAT volume (written from
+  Microsoft's specification: Windows' cluster sizes, the recommended
+  up-case table; the host's `fsck.exfat` checks what it makes), so a big
+  USB drive can take files over 4 GiB.
+  `format --ext4 sata1` makes a new ext4 volume (flex_bg, folder
   indexes, and room set aside to grow it, as `mkfs.ext4` does); `disk
   resize` and `disk grow` make an ext4 volume bigger, crash-safe through
   its journal (never smaller), and `fsck` checks one (it only looks;
@@ -926,6 +930,7 @@ Read the files in the order the computer runs them:
 | 82d | `src/fs/ext4_mkfs.c`, `ext4_fsck.c` | **Making and checking ext4:** the layout of a new volume (groups, flex groups, backups, the reserved descriptor blocks, the journal), and checking that every block is owned once |
 | 82e | `src/fs/ext4_htree.c` | **Folder indexes (htree):** Linux's name hashes, a B-tree of hash ranges two or three levels deep, splitting a full leaf, and what "continued" means when two names share a hash |
 | 82f | `src/fs/ext4_grow.c` | **Growing a volume:** new block groups, the resize inode's odd lists, and growing in steps that each commit whole through the journal |
+| 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
@@ -960,8 +965,8 @@ Read the files in the order the computer runs them:
 | 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
 | 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded, refuses overlaps and options, and allocates outside its interrupts-off lock (handing out its own buffer: no copy), 0.0.0.0 refused but for a DHCP answer, rate-limited ICMP errors; loopback and the "inet" thread; the lock order. `ip_bench.c`: what each costs |
 | 116 | `src/abi/socket.h`, `src/net/socket.c` | **Sockets:** one system call, handles that `handle_wait` understands, two lifetimes (the program's handle and TCP's own), ports and who may bind them, timeouts and non-blocking mode, never trusting a user pointer |
-| 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, the windows we advertise, Nagle, the congestion window, retransmission timing |
-| 118 | `src/net/tcp.c` | **TCP's receiving half:** the RFC 9293 state machine segment by segment, acceptable segments, RFC 5961 against blind resets, NewReno fast recovery, the out-of-order queue, the listen backlog, timers |
+| 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, RFC 7323 timestamps (TSval and TSecr), the windows we advertise, Nagle, the congestion window, retransmission timing |
+| 118 | `src/net/tcp.c` | **TCP's receiving half:** the RFC 9293 state machine segment by segment, acceptable segments, RFC 5961 against blind resets, RFC 7323 timestamps and PAWS, NewReno fast recovery, the out-of-order queue, the listen backlog, timers |
 | 119 | `src/net/tcp_test.c`, `ip_test.c`, `tcp_bench.c` | Testing a protocol: a fake peer that answers segment by segment through a test tap, and a lossy link that drops, doubles and reorders; stress on the test clock (sequence numbers wrapping round 2^32, ACKs during retransmission, a window shut and reopened, the peer gone mid-write, a listener closed with connections pending); its benchmarks over loopback |
 | 120 | `src/lib/dns.h`, `dns.c`, `user/lib/dns_client.c` | **DNS:** names with compression pointers that may only point backwards, CNAME chains, ignoring records nobody asked about, the TTL cache; the resolver's random IDs and ports, retries and TCP fallback |
 | 121 | `user/include/sockets.h`, `user/programs/fetch.c`, `nc.c`, `httpd.c` | **Network programs:** HTTP/1.1 by hand (lengths, chunks, redirects, bounded headers), watching the keyboard and a socket in one loop, a server that a silent client can't stop |
@@ -997,7 +1002,7 @@ Read the files in the order the computer runs them:
 | 151 | `src/sched/sched.c` (run queues), `src/proc/thread_test.c` | **Priorities without starvation:** stride scheduling across four levels; measuring the shares in a test |
 | 152 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
 | 153 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
-| 154 | `src/net/firewall.h`, `firewall.c`, `firewall_conf.c`, `src/abi/net.h` (THE FIREWALL, THE RULE MODEL), `user/programs/firewall.c`, `src/net/firewall_test.c`, `firewall_rules_test.c`, `firewall_bench.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back failing safe (a damaged file can close ports, never open them), proved with a power cut at every write of a save; silent drops; root-only changes checked before a pointer is touched. G7b: a rule model where block wins over allow, rules tied to the hash-checked app identity (and, later, an agent's), Home and Public profiles known by the gateway's MAC, outgoing lists per app checked once per connection, timed rules ended on the net thread's deadline, an index that keeps 256 rules as cheap as 16, `explain` and a versioned record for people and agents, and audit records summed up where packets drive them |
+| 154 | `src/net/firewall.h`, `firewall.c`, `firewall_conf.c`, `src/abi/net.h` (THE FIREWALL, THE RULE MODEL), `user/programs/firewall.c`, `src/net/firewall_test.c`, `firewall_rules_test.c`, `firewall_bench.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back failing safe (a damaged file can close ports, never open them), proved with a power cut at every write of a save; silent drops; root-only changes checked before a pointer is touched. G7b: a rule model where block wins over allow, rules tied to the hash-checked app identity (and, later, an agent's), Home and Public profiles known by the gateway's MAC, one per adapter (K422: judged by the adapter a packet came in on or its route leaves on, the strictest where it can't be known), outgoing lists per app checked once per connection, timed rules ended on the net thread's deadline, an index that keeps 256 rules as cheap as 16, `explain` and a versioned record for people and agents, and audit records summed up where packets drive them |
 | 155 | `src/net/udp.c`, `tcp.c` (SYN cookies, per-address shares, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit, buffers grown at accept) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, SYN cookies instead of refusing everyone when the queue is full, and nothing big kept for a stranger until a program accepts it |
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 | 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |
@@ -1994,6 +1999,11 @@ a 16 MB file; `make test-stress` with a 1 GB file on a 1.2 GB disk, bigger
 than the test machine's RAM (slow: most of an hour on an emulated
 processor). On a real machine, run `stress` from a Terminal (it puts its
 file on `/disk`; `stress --mb 256` for a smaller one).
+`make test-soak` (K469) runs src/lib together - formatting, the log,
+strings, crypto, random and the heap from three threads - for
+`SOAK_SECONDS` (default an hour) and checks that rounds don't get slower
+(against a fixed yardstick, so a busy host doesn't count) and that the
+heap doesn't grow; `make test` runs the same test for 4 seconds.
 `make test-service-kill` boots the stick, logs in, opens a Terminal with
 Win+R and kills the services one by one (`kill netk`, `kill diskk`, `kill
 sessionk`): each must come back, the desktop must keep working, and the

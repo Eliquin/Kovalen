@@ -34,8 +34,10 @@
  * no longer finds it. Then its programs' open files and sockets that the
  * remaining grants don't cover are CLOSED (close_uncovered): a program
  * that kept a file open can't go on reading it. An operation already
- * inside the kernel on that handle finishes (it holds its own reference);
- * a memory mapping of a file stays (debt, docs/AGENTS.md).
+ * inside the kernel on that handle finishes (it holds its own reference).
+ * Its programs' MAPPINGS of files are ended the same way (K430,
+ * close_mappings): the program's next touch there faults, as at any
+ * address nothing maps.
  *
  * THE STOP KEY (G8b, docs/AI.md 3.1: the person can pause any agent
  * without its cooperation). Ctrl+Alt+Pause is caught by the input hub
@@ -68,6 +70,8 @@
 #include "net/inet.h"
 #include "net/firewall.h"
 #include "mm/kheap.h"
+#include "mm/page_cache.h"
+#include "mm/memory.h"
 #include "lib/time.h"
 #include "lib/string.h"
 #include "lib/format.h"
@@ -465,6 +469,7 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
     case SYS_FS_SYNC: case SYS_FS_INFO: case SYS_CHDIR: case SYS_GETCWD:
     case SYS_CHMOD: case SYS_CHOWN: case SYS_LINK: case SYS_LOCK:
     case SYS_FILE_SYNC: case SYS_FILE_REPLACE: case SYS_FILE_PREAD: case SYS_FILE_PWRITE:
+    case SYS_FILE_TIMES:
     /* Signals and priorities: only its own programs (agent_may_touch). */
     case SYS_SIGNAL: case SYS_SCHED:
     /* Who it is; read-only facts about the machine programs need to run
@@ -722,12 +727,83 @@ static bool socket_covered(const struct close_pass *pass, struct sock *s, bool a
     if (remote == 0)
         return any_network;             /* unconnected: each send is checked */
     return net_granted(pass->id, protocol, remote, port, false) ||
-           firewall_agent_allowed(pass->name, protocol, remote, port);
+           firewall_agent_allowed(s->fw_adapter, pass->name, protocol, remote, port);
+}
+
+/*
+ * MAPPINGS (K430). A mapping keeps no handle: it holds the file's page
+ * cache, which knows its file system and the path its first reader was
+ * opened by - perhaps another link to the file than the one the agent
+ * mapped. So the rule fails closed: a mapping of a file on a volume a
+ * taken folder grant was on is ended unless the grants left cover the
+ * cache's path (for a shared writable mapping: with write). One on
+ * another volume, or of the boot image read-only, was never the taken
+ * grant's doing and stays. The program's own image is not a mapping here
+ * (running code; process_file_mappings leaves it out).
+ */
+static bool taken_volume(const struct close_pass *pass, const struct filesystem *fs,
+                         uint64_t serial)
+{
+    for (size_t i = 0; i < pass->count; i++) {
+        const struct kgrant *k = &pass->taken[i];
+        if (k->g.kind == AGENT_GRANT_FOLDER && k->fs == fs && k->serial == serial)
+            return true;
+    }
+    return false;
+}
+
+#define MAPPINGS_AT_ONCE 16              /* on the stack: 512 bytes */
+
+static void close_mappings(struct process *p, struct close_pass *pass, uint64_t now)
+{
+    struct process_file_mapping maps[MAPPINGS_AT_ONCE];
+    uintptr_t from = 0;
+    for (;;) {
+        size_t n = process_file_mappings(p, from, maps, MAPPINGS_AT_ONCE);
+        for (size_t i = 0; i < n; i++) {
+            const char *relative;
+            struct filesystem *fs = page_cache_place(maps[i].cache, &relative);
+            bool keep = !maps[i].writes_file && system_image(fs);
+            if (!keep) {
+                mutex_lock(&fs->lock);
+                uint64_t serial = fs->serial;
+                mutex_unlock(&fs->lock);
+                keep = !taken_volume(pass, fs, serial);
+                if (!keep && relative != NULL) {
+                    uint64_t flags = spin_lock_irqsave(&agents_lock);
+                    struct agent *a = lookup_locked(pass->id);
+                    keep = a != NULL && file_covered_locked(a, fs, serial, relative,
+                                                            maps[i].writes_file, now);
+                    spin_unlock_irqrestore(&agents_lock, flags);
+                }
+            }
+            /* (Another piece of a mapping already ended finds nothing.) */
+            if (!keep && process_end_mapping(p, maps[i].mapping_id, maps[i].cache)) {
+                char what[sizeof ((struct agent_record *)0)->target];
+                ksnprintf(what, sizeof what, "mapping of %s:/%s",
+                          fs->type != NULL ? fs->type : "?",
+                          relative != NULL ? relative : "(a file)");
+                pass->closed++;
+                record(pass->id, AGENT_RECORD_CLOSED, AGENT_RIGHT_READ, 0, 0,
+                       process_cred(p).uid, what, "unmapped: no grant covers it any more");
+            }
+            page_cache_put(maps[i].cache);
+            from = maps[i].start + PAGE_SIZE;
+        }
+        if (n < MAPPINGS_AT_ONCE)
+            break;
+    }
 }
 
 static void close_in(struct process *p, void *arg)
 {
     struct close_pass *pass = arg;
+    /* Held from the handles' closing to the mappings' look (process.h,
+     * agent_map_lock): a file map in flight either added its mapping
+     * before (close_mappings finds it) or takes its handle after (closed:
+     * it fails). K430 review: before, a map that took its handle just
+     * before the close and added the mapping after the look kept it. */
+    mutex_lock(&p->agent_map_lock);
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(pass->id);
     bool any_network = a != NULL && a->net_grants > 0;
@@ -774,6 +850,8 @@ static void close_in(struct process *p, void *arg)
         }
         kobject_put(object);
     }
+    close_mappings(p, pass, now);
+    mutex_unlock(&p->agent_map_lock);
 }
 
 /* `pass` holds the grants taken back (pass->count of them). */

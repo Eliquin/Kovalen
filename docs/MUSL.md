@@ -736,6 +736,33 @@ and `process/posix_spawn{,p}.c`.
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
 
+### 5.6b The shell: `/bin/sh` is kosh (K242)
+
+musl's `system()` and `popen()` start `/bin/sh -c LINE`, and ported
+programs run command lines the same way (`execl("/bin/sh", ...)`,
+`posix_spawnp("sh")`, `execvp("sh")`). Kovalen's shell is kosh
+(`/bin/kosh`, G8d), and its commands are programs in `/bin` (`echo`,
+`cat`, `ls`, ...). The layer's spawn (`src/kovalen/process.c`,
+`shell_path`) starts the exact path `/bin/sh` as `/bin/kosh`, with the
+arguments as given (kosh takes `-c LINE`); nothing else is renamed, and
+no `/bin/sh` file exists. kosh is started like any other program: the
+same account, the same spawn checks, the same permissions - a ported
+program gets no more through it than it has itself.
+
+What a command line may hold is kosh's own small syntax
+(`user/programs/kosh/parse.h`, owner's decision of 21 December 2026):
+pipes, `<` `>` `>>`, `;` `&&` `||` `&`, quotes, `$NAME` and `$?`, `exit N`.
+There is no `[`/`test`, no `{ ...; }` groups, no `read`, loops, functions
+or globbing: a line written for a POSIX sh that uses them fails (kosh
+says which word it could not run, exit code 127). libc-test's
+`functional/spawn` now passes; `functional/popen` (`read a ; test ... &&
+kill -USR1`) and `regression/execle-env` (`[ ... ] || { ...; }`) still
+fail for that reason (`user/musl/libc-test/expected-failures.txt`).
+`muslfiles` checks `system` (exit codes, redirection, a missing program:
+127), `popen` both ways, `execle("/bin/sh")` with its own environment,
+and `posix_spawnp` of `echo` and of `sh` (KTEST
+`musl_files_pipes_sockets_and_spawn_work`).
+
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
 Kovalen's errors carry Linux's numbers (section 5.1), but not every
@@ -871,11 +898,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
 | `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |
-| `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236); `FILE_FSTAT` for an fd |
+| `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT/FSTAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls); `FILE_FSTAT` for an fd |
 | `fstatfs` | **2 (done)** | `FS_INFO` on the fd's path |
 | `fsync` | **2 (done)** | `FILE_SYNC` (91) on the descriptor's handle: that file's data and what describes it on the disk, not the whole volume (K250); a folder too; EINVAL for a pipe, socket or the console |
 | `ftruncate` | **2 (done)** | `FILE_TRUNCATE` |
-| `futimesat` | **2 (done)** | ENOSYS: no settable file times (K236) |
+| `futimesat` | **2 (done)** | `FILE_TIMES` SET (microseconds to nanoseconds), as utimensat (K236) |
 | `get_robust_list` | **2 (done)** | ENOSYS |
 | `getcpu` | **2 (done)** | 0: Kovalen moves threads freely |
 | `getcwd` | **2 (done)** | `GETCWD` |
@@ -896,7 +923,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `link` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `linkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `listen` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
-| `lstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236); symbolic links not followed |
+| `lstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT/FSTAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls); symbolic links not followed |
 | `mincore` | **2 (done)** | ENOSYS |
 | `mkdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
 | `mkdirat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
@@ -906,7 +933,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `mremap` | **2 (done)** | ENOSYS: musl's realloc maps and copies |
 | `munlock` | **2 (done)** | 0 |
 | `munlockall` | **2 (done)** | 0 |
-| `newfstatat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236) |
+| `newfstatat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls) |
 | `open` | **2 (done)** | `FILE_OPEN` (flags translated; O_APPEND → `FILE_APPEND`; dirfd resolved by its path) |
 | `openat` | **2 (done)** | `FILE_OPEN` (flags translated; O_APPEND → `FILE_APPEND`; dirfd resolved by its path) |
 | `pause` | **2 (done)** | `SIGNAL_SUSPEND` on the current mask |
@@ -965,7 +992,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `socket` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `socketpair` | **2 (done)** | EOPNOTSUPP for AF_UNIX, else EAFNOSUPPORT: Kovalen has no local sockets yet |
 | `splice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
-| `stat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236) |
+| `stat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls) |
 | `statfs` | **2 (done)** | `FS_INFO` → struct statfs (f_files = blocks: no node counts) |
 | `statx` | **2 (done)** | ENOSYS: musl uses newfstatat on x86_64 |
 | `symlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
@@ -987,8 +1014,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `umask` | **2 (done)** | kept in user space, applied to the mode of `FILE_OPEN` / `DIR_CREATE` |
 | `unlink` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
 | `unlinkat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
-| `utimensat` | **2 (done)** | ENOSYS: no settable file times (K236) |
-| `utimes` | **2 (done)** | ENOSYS: no settable file times (K236) |
+| `utimensat` | **2 (done)** | `FILE_TIMES` SET / FSET (abi/file.h, FILE TIMES; K236): UTIME_NOW and UTIME_OMIT; a NULL path is the descriptor's file (futimens: FSET, which needs a descriptor opened to write; a folder's by its path); AT_SYMLINK_NOFOLLOW on a link is EOPNOTSUPP; the access time is never moved by reads |
+| `utimes` | **2 (done)** | `FILE_TIMES` SET, as utimensat (K236) |
 | `vmsplice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
 | `wait4` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; exit codes and signal deaths as Linux statuses |
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |
@@ -1147,7 +1174,7 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * Crash resilience: a musl program that faults takes down only itself
   (section 8).
 * Decided won't-dos (owner, Phase 2 review): `fork`/`vfork` (K240) and
-  System V IPC (K243). The shell stays a later plan item (K242).
+  System V IPC (K243). The shell: `/bin/sh` is kosh (K242, section 5.6b).
 
 ## 8. Tests
 
@@ -1529,18 +1556,19 @@ size, as on any static build.)
 * `--cpuflags FLAGS` first restricts FFmpeg's SIMD (`0` = plain C).
 
 **Tests.** `tests/make-video-clips.py` (run by `make` before the QEMU
-tests; skipped without an `ffmpeg` on the build machine) makes 32 clips
+tests; skipped without an `ffmpeg` on the build machine) makes 34 clips
 with the build machine's ffmpeg (6.1 here, with libx264, libx265,
 libvpx, libaom, SVT-AV1, libtheora, libvorbis, libopus, libmp3lame and
 its own encoders): 320x240, 25 pictures/s, 2 s, stereo 48 kHz (5.1 for
 E-AC-3, DTS, TrueHD), subtitle tracks in MP4 (mov_text), MKV (SRT and
-ASS) and WebM (WebVTT) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
+ASS), WebM (WebVTT) and picture subtitles in MKV (PGS copied, and DVD
+`dvdsub` encoded, from a PGS stream the script builds by hand: ffmpeg
+can't turn text into bitmap subtitles; K340) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
 MPEG-TS (AAC-LATM), HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
 MPEG-4, MS-MPEG-4 v3 and MP3 in AVI, MPEG-2 in TS, MPEG-1 in PS, Theora
 in Ogg, MJPEG in AVI and MOV, and sound alone: DTS, TrueHD, ALAC, WMA v2,
 FLAC, PCM s16 and f32, MP3, MP2, ADTS AAC, Opus, Vorbis; and SRT and ASS
-files. Not made: `dvdsub` and `pgssub` (ffmpeg can't turn text into
-bitmap subtitles; the decoders are in, unchecked). Plus `bench.mp4`,
+files. Plus `bench.mp4`,
 1080p H.264, 2 s with grain (1.8 MB). The references come from
 `build/host-av/avtest`: avtest built for the build machine against the
 **same** FFmpeg 9.1 and dav1d 1.5.5 (built a second time, with its own
@@ -1717,7 +1745,8 @@ and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `
 the console seen in slices by `poll` when mixed with handles (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
 clock, so a step of the wall clock is not followed, and CPU-time timers are
-EINVAL (K241; overruns are counted now); no shell or Unix tools (K242); no
+EINVAL (K241; overruns are counted now); `/bin/sh` is kosh with its own
+small syntax, no POSIX sh grammar (K242, section 5.6b); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
 Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 
@@ -1734,12 +1763,14 @@ K330-K333 (FFmpeg and dav1d, section 8.5): dav1d's AVX2 `ipred_z2` fails
 under QEMU 8.2's `-cpu max`, to be confirmed fine on the Legion (K330);
 an ISO given away needs the FFmpeg and dav1d tarballs beside it (K331);
 avtest is on the test ISO only (K332, done); `dvdsub` and `pgssub`
-have no test clip, and float sound is checked within rounding (K333).
+have test clips now (built from a hand-made PGS stream, K340), float
+sound is checked within rounding (K333).
 
-K340-K346 (the Video Player, section 3.1): bitmap subtitles are not
-shown (K340); "Open..." takes a typed path, there is no file picker
-(K341); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
+K340-K346 (the Video Player, section 3.1): bitmap subtitles (PGS,
+DVD) are shown, scaled with the picture (K340, done); "Open..." uses the system file chooser now and opens the
+chosen path (K341, done); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
 `mpegvideo` demuxer (K342); the pointer is not hidden in full screen
 (K343); its speed is known
-only under QEMU (K345); seeking in `.ts`/`.mpg`, resume by path and
-`.ts` taken for video (K346).
+only under QEMU (K345); seeking in `.ts`/`.mpg` lands late when key
+frames are over 16 s apart (K346; a `.ts` is a film only when its bytes
+say so, and a film's place is kept by its size and ends, not its path).

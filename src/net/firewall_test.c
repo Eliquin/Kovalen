@@ -70,6 +70,11 @@
  *      that deletes one) gets the block rule back from it, and stays in
  *      the safe mode (forced, strict, NET_FW_RESTORED) until root's next
  *      change; a damaged copy gives nothing back
+ *  firewall_an_unreadable_last_good_copy_is_never_written_over
+ *      K419 review, K511: the copy unreadable after a damage is not
+ *      written over, root's changes included, over a reboot too (the
+ *      mark firewall.conf.keep-good); the first load that reads it gives
+ *      its block back into the whole file, once, and takes the mark off
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -1094,6 +1099,20 @@ static void reload(void)
     firewall_test_settle(5000);
 }
 
+/* K511: as reload, as a boot would (what only memory held forgotten). */
+static void reboot(void)
+{
+    firewall_test_reboot();
+    for (uint32_t waited = 0; waited < 5000; waited += 10) {
+        struct net_fw_status st;
+        firewall_get_status(&st);
+        if (st.flags & NET_FW_LOADED)
+            break;
+        thread_sleep_ms(10);
+    }
+    firewall_test_settle(5000);
+}
+
 static uint32_t fw_flags(void)
 {
     struct net_fw_status st;
@@ -1162,9 +1181,10 @@ static void restore_body(struct ktest_context *ktest_ctx)
 /*
  * K419 review: the file damaged and its last good copy unreadable (an
  * error, not missing): the copy may still hold the block the damage cost,
- * so no save this boot writes over it - not root's next change either.
- * Before, that save rewrote the copy from the damaged rules and the block
- * was gone for good.
+ * so no save writes over it - not root's next change either. Before, that
+ * save rewrote the copy from the damaged rules and the block was gone for
+ * good. K511: not only this boot - the mark on the disk carries it over a
+ * reboot, and the first load that reads the copy gives its blocks back.
  */
 static void keep_good_body(struct ktest_context *ktest_ctx)
 {
@@ -1192,8 +1212,50 @@ static void keep_good_body(struct ktest_context *ktest_ctx)
     KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
     KCHECK_EQ(got->problems, 0u);
     KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
-    /* A damage now gives the block back from it. */
+    /* K511: ... and the mark is on the disk, so a boot knows it too. */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(FIREWALL_KEEP_PATH, &info), 0);
+
+    /* K511: a boot while the copy still can't be read: the (whole) file
+     * holds no block, nothing is given back, and the copy and the mark
+     * stay through root's next change. Before K511 the boot forgot, and
+     * that save wrote the copy over: the block gone for good. */
+    firewall_test_good_read_error(-EIO);
+    reboot();
+    firewall_test_good_read_error(0);
+    KCHECK(!good_block_in_force());
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, true, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+    KCHECK_EQ(vfs_stat(FIREWALL_KEEP_PATH, &info), 0);
+
+    /* K511: a boot that reads the copy: its block goes back in although
+     * the file is whole, is saved in the file, and the mark goes. */
+    reboot();
+    KCHECK(good_block_in_force());
+    KCHECK(fw_flags() & NET_FW_RESTORED);
+    KCHECK(!(fw_flags() & NET_FW_FORCED));      /* (the file is whole) */
+    KCHECK_EQ(firewall_store_read(FIREWALL_STORE_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+    KCHECK_EQ(vfs_stat(FIREWALL_KEEP_PATH, &info), -ENOENT);
+    /* Only once: root's removal now holds over the next boot. */
+    uint32_t id = rule_id_of(GOOD_BLOCK);
+    KCHECK(id != 0);
+    KCHECK_EQ(firewall_rule_remove(id), 0);
+    firewall_test_settle(5000);
+    reboot();
+    KCHECK(!good_block_in_force());
+
+    /* A damage after root's removal gives nothing back (the copy follows
+     * root's rules again): put the block back, damage, and it returns. */
+    KCHECK(firewall_rule_add(&r, true) > 0);
+    firewall_test_settle(5000);
     KCHECK(edit_file(FIREWALL_STORE_PATH, "ping = false", "ping = maybe"));
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
     reload();
     KCHECK(good_block_in_force());
     KCHECK(fw_flags() & NET_FW_RESTORED);
@@ -1202,6 +1264,7 @@ static void keep_good_body(struct ktest_context *ktest_ctx)
     firewall_test_settle(5000);
     KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
     KCHECK_EQ(got->problems, 0u);
+    KCHECK_EQ(vfs_stat(FIREWALL_KEEP_PATH, &info), -ENOENT);
     kfree(got);
 }
 
@@ -1211,6 +1274,7 @@ KTEST(firewall_an_unreadable_last_good_copy_is_never_written_over)
     uint32_t before = fw_flags();
     keep_good_body(ktest_ctx);
     firewall_test_good_read_error(0);
+    reboot();                       /* (a mark a failed check left: taken off) */
     uint32_t id;
     while ((id = rule_id_of(GOOD_BLOCK)) != 0)
         if (firewall_rule_remove(id) != 0)

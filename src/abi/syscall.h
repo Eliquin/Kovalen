@@ -261,6 +261,10 @@ enum syscall_number {
      * `users` and `passwd NAME`; struct account_request below). */
     SYS_ACCOUNT         = 95, /* (uint32_t op = ACCOUNT_*, const struct account_request *,
                                *  void *out, size_t out_size)            -> see ACCOUNT_* */
+    /* A file's times: read all four, set the access and modification
+     * times (K236; abi/file.h, FILE TIMES, has the rules). */
+    SYS_FILE_TIMES      = 96, /* (uint32_t op = FILE_TIMES_*, uint64_t a, uint64_t b,
+                               *  uint32_t flags)                         -> 0 */
     SYS_COUNT
 };
 
@@ -367,7 +371,11 @@ struct login_info {
 
 /* LOGIN_ROOT_RUN's request. `program` and `args[0..argc)` must be one
  * of the kernel's list (docs/TOOLKIT.md section 9; session/rootrun.c):
- *   settings --install-app FILE        (an absolute path to a .kapp)
+ *   settings --install-app FILE --expect=NAME --sha256=HEX
+ *                                      (an absolute path to a .kapp; NAME
+ *                                      the app and HEX the SHA-256 of the
+ *                                      bytes the dialog read and showed,
+ *                                      64 lowercase hex digits: K487)
  *   settings --uninstall-app NAME [--delete-data]
  *   settings --create-account NAME     (the new password on its input)
  *   settings --delete-account NAME [--delete-home]

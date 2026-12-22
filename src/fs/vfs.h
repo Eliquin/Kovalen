@@ -87,6 +87,14 @@ struct fs_ops {
     /* Next directory entry after *cookie (0 = start), skipping "." and
      * "..". Returns 1 (and advances *cookie), 0 at the end, or an error. */
     int  (*readdir)(struct vfs_file *file, uint64_t *cookie, struct file_entry *out);
+    /* true: a listing's cookie keeps its place when entries before it are
+     * removed (FAT, exFAT: a removed entry stays a free slot; ext4: it
+     * joins the one before) - a listing may go on after deleting names it
+     * gave. false (the RAM file system: the cookie counts entries, and
+     * those after a removed one move up): it would skip names. Only a
+     * hint for speed (fs/tree.c, K521): tree.c ends with a pass from the
+     * start either way. */
+    bool listing_keeps_place;
     int  (*fstat)(struct vfs_file *file, struct file_info *out);
 
     int  (*stat)(struct filesystem *fs, const char *path, struct file_info *out);
@@ -108,6 +116,20 @@ struct fs_ops {
      * change (-ENOSYS). New files and directories get the caller's
      * credentials (cred_current()) as owner, if the driver keeps owners. */
     int  (*chmod)(struct filesystem *fs, const char *path, uint32_t mode);
+    /* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES), both optional. The
+     * file is `path` - or the open `file` when path is NULL (its name may
+     * be gone). `times`: all four times and which are kept (NULL: the VFS
+     * fills them from stat). `set_times`: the VFS has checked the caller
+     * and the values and put the clock's time in for FILE_TIME_NOW; an
+     * _ns of FILE_TIME_OMIT leaves that time; `changed`/`changed_ns` is
+     * now, for the change time (NULL: -ENOSYS); `kept` has a FILE_TIME_*
+     * bit for each time the caller chose itself (not now, not left), for
+     * a driver that allows only "now" on some files (ext4's append-only).
+     * A time the format can't hold: -EINVAL, nothing changed. */
+    int  (*times)(struct filesystem *fs, const char *path, struct vfs_file *file,
+                  struct file_times *out);
+    int  (*set_times)(struct filesystem *fs, const char *path, struct vfs_file *file,
+                      const struct file_times *in);
     int  (*chown)(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid);
     /* Links (optional: NULL means the file system has none, and the VFS
      * answers -EPERM). stat reports a link as FILE_TYPE_LINK, its size the
@@ -335,6 +357,9 @@ uint64_t vfs_file_system_reads(void);
 int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
 int  vfs_truncate(struct vfs_file *file, uint64_t size);
 int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */
+/* Does `dir`'s listing keep its place when names it gave are removed
+ * (fs_ops.listing_keeps_place)? */
+bool vfs_listing_keeps_place(const struct vfs_file *dir);
 int  vfs_fstat(struct vfs_file *file, struct file_info *out);
 /* SYS_FILE_SYNC, fsync: what the open `file` changed (its mapped pages
  * too) on the disk before it returns - its data and what describes it
@@ -420,7 +445,23 @@ int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t m
  * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
  * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */
 int  vfs_chmod(const char *path, uint32_t mode);
+/* A file's times (SYS_FILE_TIMES, abi/file.h FILE TIMES): by path
+ * (`follow`: a link as the last part is followed) or by open file. SET
+ * checks the caller (the owner or root; "now" also whoever may write)
+ * and the values, refuses the security store (its guard) and read-only
+ * volumes. */
+int  vfs_get_times(const char *path, bool follow, struct file_times *out);
+int  vfs_fget_times(struct vfs_file *file, struct file_times *out);
+/* stat (or lstat: !follow) / fstat and the times together, in one walk
+ * of the path (FILE_TIMES_STAT, FILE_TIMES_FSTAT: musl's stat). */
+int  vfs_stat_details(const char *path, bool follow, struct file_details *out);
+int  vfs_fstat_details(struct vfs_file *file, struct file_details *out);
+int  vfs_set_times(const char *path, bool follow, const struct file_times *in);
+int  vfs_fset_times(struct vfs_file *file, const struct file_times *in);
 int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);
+/* The volume `path` is on: its size and free space. For an agent only
+ * through a place its folder grants cover (K430: -EACCES otherwise, and
+ * a record), as for its files. */
 int  vfs_statfs(const char *path, struct fs_info *out);
 /* The serial number of the volume `path` is on (struct filesystem's
  * volume_serial; 0 = none). 0 or the errors of finding it. */

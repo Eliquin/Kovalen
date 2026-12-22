@@ -113,6 +113,23 @@ int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_f
 int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
                       exfat_say_fn say, void *context);
 
+/*
+ * Erase `dev` and make an empty exFAT volume on it (exfat_mkfs.c, with
+ * the layout of exfat_format.c): the whole device, the cluster size
+ * Windows picks, the recommended up-case table, `label` (NULL or "": none;
+ * else up to 11 printable ASCII characters, none of " * / : < > ? \ |,
+ * case kept). 0, -EROFS (a read-only device: nothing is written), -EBUSY
+ * (in use, e.g. mounted), -EINVAL (the label), -ENOSPC (under 1 MiB),
+ * -ENOMEM, or a write's error (then the device holds no volume: the old
+ * boot region is cleared before anything else and the new one written
+ * last). `progress` (fat.h) may be NULL; its `cancelled` isn't asked.
+ */
+struct fat_progress;
+int exfat_format(struct block_device *dev, const char *label,
+                 const struct fat_progress *progress);
+/* Would exfat_format fit on `sectors`? 0 or -ENOSPC. */
+int exfat_format_fits(uint64_t sectors);
+
 /* For the tests (src/proc/safe_save_test.c). True: new entry sets go
  * wherever they fit, as other systems place them - also where a set's
  * file and stream entries lie in two sectors - so that a replace of such

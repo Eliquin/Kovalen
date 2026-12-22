@@ -236,17 +236,19 @@ KTEST(account_call_creates_changes_and_deletes_an_account)
 /*
  * K496: a login whose password was checked races a delete of its account.
  * The delete's hook runs between its "not logged in" check and the
- * delete, with the login gate held, and starts the login's commit on a
- * thread of its own: the commit must wait for the gate (not log in while
- * the delete is underway) and then be refused (the account is gone).
- * Without the gate the commit would log the account in at once, and its
- * home would be deleted under it.
+ * delete, and starts the login's commit on a thread of its own: the
+ * commit must not log in while the delete is underway (its home would be
+ * deleted under it). K501: the delete no longer holds the login gate over
+ * its slow part, so the commit is refused AT ONCE (the account is being
+ * deleted), never kept waiting - and a login of another account (root
+ * here) commits meanwhile: nothing stalls behind a delete.
  */
 struct delete_race {
     struct cred who;
     volatile bool done;
     volatile bool committed;
     bool done_while_deleting;
+    bool other_committed;               /* root's login, during the delete */
     struct thread *thread;
 };
 static struct delete_race delete_race;
@@ -266,8 +268,13 @@ static void delete_race_hook(const char *name)
     delete_race.thread = thread_create("kt-delete-race", delete_race_login, &delete_race);
     if (delete_race.thread == NULL)
         return;
-    thread_sleep_ms(200);               /* time enough to commit, if it could */
+    /* The refusal comes at once; 2 s is only a bound for a slow host. */
+    for (int i = 0; i < 200 && !__atomic_load_n(&delete_race.done, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(10);
     delete_race.done_while_deleting = __atomic_load_n(&delete_race.done, __ATOMIC_ACQUIRE);
+    /* Another account's login is not held up by the delete. */
+    delete_race.other_committed = session_test_login_commit("root", CRED_ROOT);
+    session_test_forget();
 }
 
 KTEST(account_delete_and_a_login_of_it_never_overlap)
@@ -296,8 +303,9 @@ KTEST(account_delete_and_a_login_of_it_never_overlap)
     KCHECK(delete_race.thread != NULL);
     if (delete_race.thread != NULL)
         thread_join(delete_race.thread);
-    KCHECK(!delete_race.done_while_deleting);
+    KCHECK(delete_race.done_while_deleting);    /* refused at once, not waiting */
     KCHECK(!delete_race.committed);
+    KCHECK(delete_race.other_committed);
     KCHECK(!session_user(NULL, 0, NULL));
     KCHECK(!account_by_name(MADE, &e));
     /* Deleted after its password was checked: no login either. */

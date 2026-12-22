@@ -17,7 +17,7 @@
 #include "lib/list.h"
 #include "arch/x86_64/percpu.h"
 
-#define NS_PER_MS 1000000ull
+#define NS_PER_MS ((uint64_t)1000000)
 
 struct run_queue {
     struct spinlock  lock;
@@ -56,6 +56,15 @@ extern uint64_t sched_context_switches;       /* atomic                         
 extern uint64_t sched_descriptors_live;       /* atomic                          */
 extern uint64_t sched_descriptors_dead;       /* atomic                          */
 extern volatile bool sched_running;           /* has sched_init() run?           */
+
+/* The stride arithmetic between the levels (sched.c, "SHARING BETWEEN
+ * THE LEVELS") as pure functions: sched.c's run queues use exactly these,
+ * and sched_cpu_test.c runs them on a model queue, so a property of the
+ * rule is checked without depending on timing (K453). */
+uint64_t sched_stride_charge(uint8_t level, uint64_t ran_ns);
+uint64_t sched_join_pass(uint64_t pass_now, uint8_t running_level, uint64_t running_pass,
+                         uint64_t ran_ns);
+int sched_stride_pick(const uint64_t pass[SCHED_PRIORITY_LEVELS], uint32_t ready);
 
 static inline uint64_t cpu_bit(uint32_t index)
 {

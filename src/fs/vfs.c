@@ -24,6 +24,8 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/panic.h"
+#include "lib/time.h"
+#include "sched/clock.h"
 
 /* Mounts and binds together. A laptop's disk with three partitions, the
  * same disk again over USB and two sticks already take ten /diskN, next
@@ -1631,6 +1633,11 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     return result;
 }
 
+bool vfs_listing_keeps_place(const struct vfs_file *dir)
+{
+    return dir->type == FILE_TYPE_DIR && dir->fs->ops->listing_keeps_place;
+}
+
 int vfs_fstat(struct vfs_file *file, struct file_info *out)
 {
     mutex_lock(&file->fs->lock);
@@ -1874,6 +1881,222 @@ int vfs_chmod(const char *path, uint32_t mode)
     return NAME_OP(path, FOLLOW, true, chmod_locked(fs, relative, mode, &cred));
 }
 
+/* ---------------------------------------------------------- file times -- */
+
+/* The times when the driver keeps none of its own: from stat. */
+static void times_from_info(const struct file_info *info, struct file_times *out)
+{
+    memset(out, 0, sizeof *out);
+    out->accessed = out->modified = out->changed = info->modified;
+    out->created = info->created;
+    out->kept = FILE_TIME_MODIFIED | (info->created != 0 ? FILE_TIME_CREATED : 0);
+}
+
+/* Lock held: the times of `relative` (or of `file`). */
+static int times_locked(struct filesystem *fs, const char *relative, struct vfs_file *file,
+                        struct file_times *out)
+{
+    if (fs->ops->times != NULL) {
+        int err = fs->ops->times(fs, relative, file, out);
+        if (err == 0)
+            out->reserved = 0;
+        return err;
+    }
+    struct file_info info;
+    int err = relative != NULL ? fs->ops->stat(fs, relative, &info) : fs->ops->fstat(file, &info);
+    if (err == 0)
+        times_from_info(&info, out);
+    return err;
+}
+
+int vfs_get_times(const char *path, bool follow, struct file_times *out)
+{
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, follow, false,
+                   (err = CALLER_MAY(check_traverse(fs, relative, &cred))) < 0 ? err
+                   : times_locked(fs, relative, NULL, out));
+}
+
+int vfs_fget_times(struct vfs_file *file, struct file_times *out)
+{
+    mutex_lock(&file->fs->lock);
+    int err = times_locked(file->fs, NULL, file, out);
+    mutex_unlock(&file->fs->lock);
+    return err;
+}
+
+/* Lock held: the times after a stat that worked; a driver that keeps
+ * none of its own gets them from that stat, not from a second one. */
+static int details_times_locked(struct filesystem *fs, const char *relative,
+                                struct vfs_file *file, struct file_details *out)
+{
+    if (fs->ops->times == NULL) {
+        times_from_info(&out->info, &out->times);
+        return 0;
+    }
+    return times_locked(fs, relative, file, &out->times);
+}
+
+int vfs_stat_details(const char *path, bool follow, struct file_details *out)
+{
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, follow, false,
+                   (err = stat_locked(fs, relative, &cred, &out->info)) < 0 ? err
+                   : details_times_locked(fs, relative, NULL, out));
+}
+
+int vfs_fstat_details(struct vfs_file *file, struct file_details *out)
+{
+    mutex_lock(&file->fs->lock);
+    int err = file->fs->ops->fstat(file, &out->info);
+    if (err == 0 && out->info.links == 0)
+        out->info.links = 1;
+    if (err == 0)
+        err = details_times_locked(file->fs, NULL, file, out);
+    mutex_unlock(&file->fs->lock);
+    return err;
+}
+
+/* One requested time: -1 bad, 0 explicit, 1 now, 2 omit. */
+static int time_kind(int64_t seconds, uint32_t ns)
+{
+    (void)seconds;
+    if (ns == FILE_TIME_NOW)
+        return 1;
+    if (ns == FILE_TIME_OMIT)
+        return 2;
+    return ns < 1000000000u ? 0 : -1;
+}
+
+/* The request checked and made concrete: NOW replaced by the clock's
+ * time, `changed` set to it. *nothing: both left as they are. */
+static int times_prepare(const struct file_times *in, struct file_times *out, bool *explicit_,
+                         bool *nothing)
+{
+    if (in->changed != 0 || in->created != 0 || in->changed_ns != 0 || in->created_ns != 0 ||
+        in->kept != 0 || in->reserved != 0)
+        return -EINVAL;
+    int a = time_kind(in->accessed, in->accessed_ns);
+    int m = time_kind(in->modified, in->modified_ns);
+    if (a < 0 || m < 0)
+        return -EINVAL;
+    *explicit_ = a == 0 || m == 0;
+    *nothing = a == 2 && m == 2;
+    uint64_t now_ns;
+    int64_t seconds;
+    if (!clock_realtime_ns(&now_ns)) {
+        if (!time_now(&seconds))
+            return -EIO;                /* the date is unknown */
+        now_ns = (uint64_t)seconds * 1000000000ull;
+    }
+    *out = *in;
+    int64_t now = (int64_t)(now_ns / 1000000000ull);
+    uint32_t now_frac = (uint32_t)(now_ns % 1000000000ull);
+    if (a == 1) {
+        out->accessed = now;
+        out->accessed_ns = now_frac;
+    }
+    if (m == 1) {
+        out->modified = now;
+        out->modified_ns = now_frac;
+    }
+    out->changed = now;
+    out->changed_ns = now_frac;
+    /* For the driver (vfs.h set_times): which times the caller chose. */
+    out->kept = (a == 0 ? FILE_TIME_ACCESSED : 0) | (m == 0 ? FILE_TIME_MODIFIED : 0);
+    return 0;
+}
+
+/* Lock held: may `c` set these times on the file `info` describes? */
+static int times_allowed(struct filesystem *fs, const char *relative, const struct file_info *info,
+                         const struct cred *c, bool explicit_)
+{
+    int err = agent_check(fs, relative, c, true);
+    if (err < 0 || cred_is_root(c) || c->uid == info->uid)
+        return err;
+    if (explicit_)
+        return -EPERM;                  /* a time of one's choosing: the owner's */
+    return cred_check(c, info, ACCESS_WRITE);
+}
+
+/* Lock held: SET on `relative` (path) or `file` (handle). */
+static int set_times_locked(struct filesystem *fs, const char *relative, struct vfs_file *file,
+                            const struct file_times *wanted, const struct cred *c)
+{
+    struct file_times in;
+    bool explicit_, nothing;
+    int err = times_prepare(wanted, &in, &explicit_, &nothing);
+    if (err < 0)
+        return err;
+    if (relative != NULL && !cred_is_root(c))
+        err = check_traverse(fs, relative, c);
+    struct file_info info;
+    if (err == 0)
+        err = relative != NULL ? fs->ops->stat(fs, relative, &info) : fs->ops->fstat(file, &info);
+    if (err < 0)
+        return err;
+    if (info.type == FILE_TYPE_LINK)
+        return -ELOOP;                  /* a link keeps no times of its own here */
+    if (relative != NULL)
+        err = times_allowed(fs, relative, &info, c, explicit_);
+    else if (!cred_is_root(c) && c->uid != info.uid)
+        err = explicit_ ? -EPERM : cred_check(c, &info, ACCESS_WRITE);
+    if (err < 0 || nothing)
+        return err;
+    if (fs->ops->set_times == NULL)
+        return -ENOSYS;
+    return fs->ops->set_times(fs, relative, file, &in);
+}
+
+int vfs_set_times(const char *path, bool follow, const struct file_times *in)
+{
+    struct cred cred = cred_current();
+    return NAME_OP(path, follow, true, set_times_locked(fs, relative, NULL, in, &cred));
+}
+
+int vfs_fset_times(struct vfs_file *file, const struct file_times *in)
+{
+    struct filesystem *fs = file->fs;
+    if (fs->read_only)
+        return -EROFS;
+    /* Only through a handle opened to write (abi/file.h): the handle is
+     * the grant, as for a write through it. */
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    struct cred cred = cred_current();
+    /* The guard and an agent's grants go by place: the name it was
+     * opened by, if it still leads to the same file system (links
+     * resolved when it was opened); a file whose name is gone is in no
+     * protected place any more. A file moved since is judged by that old
+     * name - Kovalen keeps no way from an open file to its names now. That
+     * only ever refuses more than the place now would (the guard on a
+     * file moved out of the store, or another file now at the name), or
+     * lets through what the handle could do anyway: it was opened to
+     * write there, and writes through it are not judged again either
+     * (K236 review). */
+    char normal[FILE_PATH_MAX];
+    struct filesystem *at = NULL;
+    const char *relative = NULL;
+    int err = 0;
+    bool placed = file->path != NULL && lookup(file->path, NOFOLLOW, normal, &at, &relative) == 0;
+    mutex_lock(&fs->lock);
+    if (placed && at == fs) {
+        err = security_store_guard(fs, relative);
+        if (err == 0)
+            err = agent_check(fs, relative, &cred, true);
+    } else if (cred.agent != 0) {
+        err = -EACCES;                  /* an agent's grants name places */
+    }
+    if (err == 0)
+        err = set_times_locked(fs, NULL, file, in, &cred);
+    mutex_unlock(&fs->lock);
+    if (placed)
+        release(at);
+    return err;
+}
+
 /* Lock held: the driver call, never on a link (abi/file.h: a link's own
  * owner is whoever made it). */
 static int chown_locked(struct filesystem *fs, const char *relative, uint32_t uid,
@@ -1911,9 +2134,19 @@ static int statfs_with_device(struct filesystem *fs, struct fs_info *out)
     return err;
 }
 
+/* Lock held. An agent sees a volume's size and free space only through
+ * a place its grants cover (K430): a volume it has no grant on is none
+ * of its business, as its files are not. */
+static int statfs_checked(struct filesystem *fs, const char *relative, struct fs_info *out)
+{
+    struct cred cred = cred_current();
+    int err = agent_check(fs, relative, &cred, false);
+    return err == 0 ? statfs_with_device(fs, out) : err;
+}
+
 int vfs_statfs(const char *path, struct fs_info *out)
 {
-    return NAME_OP(path, FOLLOW, false, statfs_with_device(fs, out));
+    return NAME_OP(path, FOLLOW, false, statfs_checked(fs, relative, out));
 }
 
 static int serial_of(struct filesystem *fs, uint32_t *out)

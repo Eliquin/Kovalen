@@ -11,7 +11,10 @@
  * at all (both files made), one the volume won't read (kept aside as
  * .damaged-N and replaced, K476), a read-only volume (nothing read, nothing
  * written), the saves (periodic and shutdown; refused before a load), and
- * a power cut between the ledger's write and the seed's.
+ * a power cut between the ledger's write and the seed's; and (K472) the
+ * machine's tie where the firmware names no machine: the disks' serials
+ * and wired adapters' MACs, in any order, placeholders passed over, and
+ * the hash of a machine the firmware does name unchanged.
  */
 #include "test/ktest.h"
 #include "security/random_seed.h"
@@ -29,6 +32,9 @@
 #include "lib/errno.h"
 #include "abi/security.h"
 #include "abi/hwinfo.h"
+#include "lib/blake2b.h"
+#include "lib/kprintf.h"
+#include "drivers/net/netdev.h"
 
 #define TOP     "/tmp/ktseed"
 #define STORE   TOP "/Kovalen/System"
@@ -605,4 +611,121 @@ KTEST(random_hwinfo_reports_counts_and_coarsens_for_others)
     KCHECK(again->sources[0].events >= first + 5);
     kfree(r);
     kfree(again);
+}
+
+/* ------------------------------------------- the machine's tie (K472) -- */
+
+static void names_checks(struct ktest_context *ktest_ctx, struct hwinfo_smbios *sm)
+{
+    /* As QEMU gives it: no UUID, no serial. */
+    memset(sm, 0, sizeof *sm);
+    strlcpy(sm->system_manufacturer, "QEMU", sizeof sm->system_manufacturer);
+    strlcpy(sm->system_product, "Standard PC (Q35 + ICH9, 2009)", sizeof sm->system_product);
+    KCHECK(!random_seed_test_names_machine(sm));
+    static const char *const fillers[] = { "To Be Filled By O.E.M.", "Default string",
+                                           "00000000", "XXXXXXXXXX", "System Serial Number",
+                                           "0123456789", "Not Specified", " " };
+    for (size_t i = 0; i < sizeof fillers / sizeof fillers[0]; i++) {
+        strlcpy(sm->system_serial, fillers[i], sizeof sm->system_serial);
+        strlcpy(sm->board_serial, fillers[i], sizeof sm->board_serial);
+        KCHECK(!random_seed_test_names_machine(sm));
+    }
+    static const uint8_t template_uuid[16] = { 3, 0, 2, 0, 4, 0, 5, 0, 0, 6, 0, 7, 0, 8, 0, 9 };
+    memcpy(sm->system_uuid, template_uuid, 16);
+    KCHECK(!random_seed_test_names_machine(sm));
+    memset(sm->system_uuid, 0xFF, 16);
+    KCHECK(!random_seed_test_names_machine(sm));
+    /* A serial of its own, or a UUID: named. */
+    strlcpy(sm->board_serial, "PF2X7KQ1", sizeof sm->board_serial);
+    KCHECK(random_seed_test_names_machine(sm));
+    sm->board_serial[0] = '\0';
+    sm->system_uuid[3] = 0x42;
+    KCHECK(random_seed_test_names_machine(sm));
+}
+
+static void tie_checks(struct ktest_context *ktest_ctx, struct hwinfo_smbios *sm)
+{
+    names_checks(ktest_ctx, sm);
+    if (ktest_ctx->failed)
+        return;
+    uint8_t a[32], b[32], c[32];
+    /* Weak firmware: the disks' serials make the difference ... */
+    memset(sm->system_uuid, 0, 16);
+    static const char *const one[] = { "n:KTDISKAAAA" }, *const two[] = { "n:KTDISKBBBB" };
+    static const char *const both[] = { "n:KTDISKBBBB", "s:QM00005" };
+    static const char *const swapped[] = { "s:QM00005", "n:KTDISKBBBB" };
+    random_seed_test_disks(one, 1);
+    random_seed_test_machine_hash(sm, a);
+    random_seed_test_disks(two, 1);
+    random_seed_test_machine_hash(sm, b);
+    KCHECK(memcmp(a, b, 32) != 0);
+    /* ... and not the order they were found in. */
+    random_seed_test_disks(both, 2);
+    random_seed_test_machine_hash(sm, a);
+    random_seed_test_disks(swapped, 2);
+    random_seed_test_machine_hash(sm, b);
+    KCHECK(memcmp(a, b, 32) == 0);
+    /* A wired adapter's MAC too (changed for a moment, put back). */
+    struct netdev *wired = NULL;
+    for (size_t i = 0; i < netdev_count() && wired == NULL; i++)
+        if (!netdev_at(i)->wireless)
+            wired = netdev_at(i);
+    if (wired != NULL) {
+        uint8_t mac[ETH_ALEN];
+        memcpy(mac, wired->mac, ETH_ALEN);
+        wired->mac[5] ^= 0x10;
+        random_seed_test_machine_hash(sm, c);
+        memcpy(wired->mac, mac, ETH_ALEN);
+        KCHECK(memcmp(a, c, 32) != 0);
+        random_seed_test_machine_hash(sm, c);
+        KCHECK(memcmp(a, c, 32) == 0);
+    } else {
+        kprintf("      (no wired adapter: the MAC part skipped)\n");
+    }
+    /* Placeholder serials are never noted. */
+    random_seed_test_disks(NULL, 0);
+    random_seed_note_disk('n', "To be filled by O.E.M.");
+    random_seed_note_disk('s', "");
+    random_seed_note_disk('s', "KTSATA1");
+    random_seed_note_disk('s', "KTSATA1");
+    char got[4][24];
+    KCHECK_EQ(random_seed_test_get_disks(got, 4), 1);
+    KCHECK(strcmp(got[0], "s:KTSATA1") == 0);
+
+    /* Firmware that names the machine: exactly the hash before K472 -
+     * the disks and adapters play no part, so a saved seed still counts. */
+    strlcpy(sm->system_serial, "PF2X7KQ1", sizeof sm->system_serial);
+    random_seed_test_disks(one, 1);
+    random_seed_test_machine_hash(sm, a);
+    random_seed_test_disks(two, 1);
+    random_seed_test_machine_hash(sm, b);
+    KCHECK(memcmp(a, b, 32) == 0);
+    static const char domain[] = "Kovalen random seed machine v1";
+    struct blake2b h;
+    uint8_t digest[BLAKE2B_SIZE];
+    blake2b_init(&h);
+    blake2b_update(&h, domain, sizeof domain);
+    blake2b_update(&h, sm->system_uuid, sizeof sm->system_uuid);
+    blake2b_update(&h, sm->system_serial, sizeof sm->system_serial);
+    blake2b_update(&h, sm->board_serial, sizeof sm->board_serial);
+    blake2b_update(&h, sm->system_manufacturer, sizeof sm->system_manufacturer);
+    blake2b_update(&h, sm->system_product, sizeof sm->system_product);
+    blake2b_update(&h, sm->board_product, sizeof sm->board_product);
+    blake2b_final(&h, digest);
+    KCHECK(memcmp(a, digest, 32) == 0);
+}
+
+KTEST(random_seed_machine_tie_uses_disks_and_macs_without_firmware_names)
+{
+    struct hwinfo_smbios *sm = kmalloc(sizeof *sm);
+    char (*saved)[24] = kmalloc(16 * 24);
+    KCHECK(sm != NULL && saved != NULL);
+    size_t had = random_seed_test_get_disks(saved, 16);
+    const char *list[16];
+    for (size_t i = 0; i < had; i++)
+        list[i] = saved[i];
+    tie_checks(ktest_ctx, sm);
+    random_seed_test_disks(list, had);      /* the machine's own, back */
+    kfree(sm);
+    kfree(saved);
 }

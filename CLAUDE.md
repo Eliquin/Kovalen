@@ -325,6 +325,25 @@ In short:
   (kui_app_def grew, K486). Not on the Legion yet. Open: K498 (owner
   decides), K501, K502, K508, K510, K511, K521; K491 and K465 wait for
   the owner. Next: the batch on wip/debt-net5c, -sec5c, -kern5c.
+- **Helium-837** (22 December 2026, merged to `Development` from
+  wip/debt-batch4): debt batches 3 and 4 (K236 file times, K242 /bin/sh,
+  K256, K258 `_CST` re-read, K340, K341, K346, K401, K409 the network
+  switch kept, K411, K422 option A, K430 FAT power cuts, K439 the
+  kernel's log anchor, K441 constant-time AES, K453, K469 soak, K472,
+  K487, K492, K501, K508, K510, K511, K521 and more), each batch reviewed
+  by a fresh security agent and its findings fixed with tests. Owner
+  decisions recorded: no fork (K240), a real POSIX sh later (K242), UDP
+  per-peer records next (K409), `_PPC` later (K258); TK7 skipped, TK8
+  split into TK8s (stabilisation, K522-K525), TK8a-d. Tests on
+  ab9eb11/1146495: plain kernel 1469/1469, IOMMU 615/615; the network
+  fuzzer's link failed (K409's calls missing from its shim, fixed in
+  1146495), then every part from the host checks on passed: Secure Boot,
+  boot policy 18/18, boot stages 13/13, every end-to-end test, the quick
+  fuzzers, no-AML 228/228 (owner: rerun only what failed or didn't run).
+  Legion (owner, ISO 6fd92ef): K336, K347, K449, K452, K454, K457 closed;
+  K438 and K446 in part; new K526 (package stays in PC2) and K527 (a 4.35
+  ms spinlock wait). Kovalen-apps `wip/debt-app6` (video player) is not
+  merged there yet; apps need a rebuild.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

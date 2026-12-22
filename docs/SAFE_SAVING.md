@@ -29,7 +29,15 @@ marked used that no file owns ("lost": the volume is marked dirty and
 `file_replace(from, to)`:
 
 - `from` must be a file (a folder: -EISDIR; anything else: -EINVAL).
-- If `to` is not there, it is an ordinary rename.
+- If `to` is not there, it is an ordinary rename. On FAT a rename is two
+  directory writes (the new entry, then the old one taken away), synced
+  in that order (K430): a power cut between them leaves two names for the
+  file, and the volume's check takes the second back (`repair_entry`:
+  a second file entry whose chain starts where an earlier file's does),
+  so the rename either happened or didn't - never an empty file, never no
+  file. An empty file has no clusters to tell its names by: a cut rename
+  of one leaves two empty files. A name whose first cluster a damaged
+  chain of something else ran into is kept, emptied.
 - If `to` is a file, it is replaced in one step. A folder: -EISDIR.
   Never across volumes (-EXDEV). A file open anywhere: -EBUSY (the VFS
   first drops cached pages that nobody holds, then tries once more). A
@@ -173,6 +181,7 @@ Every program that saves a file now goes through this path:
 | The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there. When it is not, it is left for the file's reader (K426): a first save cut before its rename (it may be short: a prefix) or an older build's save cut between its two steps. The reader reads it in `NAME`'s place and settles it (`security_store_settle`): whole by the file's format, it becomes `NAME`; not, it is kept aside as `NAME.unfinished-N` (never read, never deleted) and the file is as before that save - none. Each judges by parsing and by its end line, which a prefix never has (K426, K500): `# end of the accounts`, `# end of the execution policy`, `# end of the installed apps`; a file without one (saved before them) is still read when it is `NAME` itself. The reader holds its own writer's lock from the read to the settle (the policy's change lock, the apps' lock, accountk's one request at a time), so a save can't slip in between. Before K426 the attach made it `NAME` unseen, and a short accounts file locked root out until a recovery |
 | The firewall's rules (`net/firewall_conf.c`) | `vfs_save_atomic` (0600) |
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
+| The network-off switch (`net/netaccess.c`: root's `Settings/network-switch`, K409) | the firewall thread's `vfs_save_atomic` after each switch; read where firewall.conf is read; a damaged file means off (failing safe) |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
 | Kondensar's extraction and `create --replace`/`add` (`kz_platform.c`) | `kzp_rename` uses `file_replace` over an existing file; the move-aside path stays for volumes without it (-ENOSYS) |
 
@@ -193,10 +202,19 @@ reads the end of the file before it appends: after half a line it puts a
 write (sha256 ...)`), then its own lines, linked to the last whole line.
 So a cut never joins two lines, never breaks the chain, and `security
 verify` reports it as an interrupted write - while a line put in by hand
-does break it. Rotation (one rename per step, as before) keeps the chain:
+does break it. Only where a write can have been cut is anything attested
+(K440): the first write to a log after a stop that was not clean, or
+after a write to it failed or its writer died in this start. A clean
+shutdown leaves the store's `logs-closed` file once no more lines can
+come; the next start reads it and takes it away before writing. So lines
+added at the end of a log after a clean stop break the chain too. Rotation (one rename per step, each synced before the next, K430) keeps the chain:
 a rotated log's first line links to the last line of its old copy.
 `src/security/log_chain_test.c` cuts a line and checks all of this
-through the kernel's writer.
+through the kernel's writer, and (K430) cuts the power after every
+write request of a rotating append to an agent's log, by the kernel's
+writer on FAT32, exFAT and ext4 and by securityk on ext4: after the volume's own repair no
+line is lost but the oldest copy's, no link is broken, and the next
+start's append continues the chain.
 
 ## 5. The tests
 
@@ -235,7 +253,11 @@ old file or the whole new one.
   since), the firewall stays in its safe mode and says so
   (`NET_FW_RESTORED`, the log, the audit record) until root's next
   change writes both whole. A copy damaged too gives nothing back. A
-  power cut between the two writes leaves the copy one save older: at
+  copy that can't be READ then is kept, not written over; before the
+  file is next written whole, a mark (`firewall.conf.keep-good`, K511)
+  goes on the disk, so a later boot still reads the copy and gives its
+  block rules back once it can, then writes the copy again and removes
+  the mark. A power cut between the two writes leaves the copy one save older: at
   worst a block rule root just removed comes back after damage - more
   closed, never more open.
   Version 3 (K412) also keeps each app's network cap (`net cap`), with
@@ -296,7 +318,7 @@ the old state, a prefix of what was written, or all of it - never bytes
 that were not written; a delete leaves the file whole or gone; a rename
 leaves the file whole under one of its two names (on FAT, a cut between
 the new entry and the old one's deletion leaves two names for one chain,
-which the repair turns into one name and an empty file); a folder is
+which the repair turns back into one name, K430); a folder is
 there and empty, or not there. A file nobody touched stays whole. The
 helpers (`ktest_volume_*`, `powercut_arm_writes`, `test/ktest_disk.h`)
 serve other tests too.

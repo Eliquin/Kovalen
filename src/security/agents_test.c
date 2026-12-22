@@ -15,6 +15,8 @@
  *                                                   mounts, read-only
  *   agent_program_gets_only_its_lot                 agenttest check
  *   agent_revocation_closes_open_files              agenttest hold
+ *   agent_revocation_ends_mapped_files              agenttest map
+ *   agent_revocation_during_a_file_map_still_ends_the_mapping  (K430 review)
  *   agent_timed_grant_ends_by_itself
  *   agent_network_needs_a_grant_or_a_rule
  *   agent_calls_outside_its_lot_are_refused
@@ -36,6 +38,7 @@
 #include "security/agents.h"
 #include "security/security.h"
 #include "proc/process.h"
+#include "proc/syscall_memory.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "session/session.h"
@@ -374,6 +377,101 @@ KTEST(agent_revocation_closes_open_files)
     KCHECK_EQ(agent_revoke(id, (uint32_t)g, UID_ROOT), 0);
     if (p != NULL)
         KCHECK_EQ(finish(p, 10000), 0);         /* 0: its handle was taken away */
+    KCHECK(has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/* K430: a file the agent mapped (its handle closed: the mapping alone
+ * holds it) stays mapped while a grant left covers it - here when another
+ * grant on the same volume is taken back - and is unmapped, with a
+ * record, when the one covering it goes. */
+KTEST(agent_revocation_ends_mapped_files)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    struct cred saved = cred_set_current(f.owner);
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(IN "/m", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file), 0);
+    if (file != NULL) {
+        KCHECK_EQ(vfs_write(file, "mapped", 6), 6);
+        vfs_close(file);
+    }
+    cred_set_current(saved);
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-map", f.uid, UID_ROOT, &id), 0);
+    int64_t in = grant_text(id, "read " IN), out = grant_text(id, "read " OUT);
+    KCHECK(in > 0 && out > 0);
+    const char *argv[] = { "agenttest", "map", IN "/m" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    thread_sleep_ms(500);                       /* mapped and read by now */
+    KCHECK_EQ(agent_revoke(id, (uint32_t)out, UID_ROOT), 0);
+    int code = -1;
+    /* Still covered by IN's grant: still mapped, still waiting. */
+    KCHECK(p != NULL && process_wait(p, &code, false, timer_deadline_ms(300)) != 0);
+    KCHECK(!has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_revoke(id, (uint32_t)in, UID_ROOT), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);         /* 0: its mapping was ended */
+    KCHECK(has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
+/*
+ * K430 review: a revocation while the agent's program is inside its file
+ * map - the handle taken, the mapping not added yet. The test's hook
+ * holds the map there; the revocation must wait for it and then end the
+ * mapping. Before, the revocation closed the handle, looked at the
+ * mappings (none yet) and returned; the map then added a mapping of a
+ * file no grant covered, for good.
+ */
+static int map_hooked;
+
+static void slow_map(struct process *p)
+{
+    (void)p;
+    if (__atomic_exchange_n(&map_hooked, 1, __ATOMIC_ACQ_REL) == 0)
+        thread_sleep_ms(400);           /* the revocation comes meanwhile */
+}
+
+KTEST(agent_revocation_during_a_file_map_still_ends_the_mapping)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    struct cred saved = cred_set_current(f.owner);
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(IN "/m", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file), 0);
+    if (file != NULL) {
+        KCHECK_EQ(vfs_write(file, "mapped", 6), 6);
+        vfs_close(file);
+    }
+    cred_set_current(saved);
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-maprace", f.uid, UID_ROOT, &id), 0);
+    int64_t in = grant_text(id, "read " IN);
+    KCHECK(in > 0);
+    __atomic_store_n(&map_hooked, 0, __ATOMIC_RELEASE);
+    memory_test_agent_map_hook(slow_map);
+    const char *argv[] = { "agenttest", "map", IN "/m" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    for (int i = 0; i < 500 && __atomic_load_n(&map_hooked, __ATOMIC_ACQUIRE) == 0; i++)
+        thread_sleep_ms(10);
+    KCHECK_EQ(__atomic_load_n(&map_hooked, __ATOMIC_ACQUIRE), 1);
+    KCHECK_EQ(agent_revoke(id, (uint32_t)in, UID_ROOT), 0);     /* inside the map */
+    memory_test_agent_map_hook(NULL);
+    if (p != NULL) {
+        /* The mapping was ended as it was made, so the program's first
+         * read of it faults (or, had it read before, the loop sees it
+         * end: 0). Not: still mapped after 10 s (-ETIMEDOUT; it would
+         * give 1 after 20 s), the map refused (2), or a wrong view (3). */
+        int code = finish(p, 10000);
+        KCHECK(code != -ETIMEDOUT && code != 1 && code != 2 && code != 3);
+    }
     KCHECK(has_record(id, AGENT_RECORD_CLOSED, 0));
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();

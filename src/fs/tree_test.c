@@ -8,6 +8,9 @@
  *       ext4 and FAT32 it takes at most twice five times what 1,000 took (the
  *       one-name-per-pass loop before: 10.8 times on ext4, session.tree);
  *       on FAT32 too since its lookup keeps a hint (K431)
+ *   tree_delete_on_fat_reads_each_slot_a_few_times
+ *       FAT32's directory slots and cluster-chain steps while 3,000 files
+ *       go: a few per file, not a share of the folder (K521)
  *   tree_delete_never_follows_a_link
  *       links to a folder outside, to a file outside, relative and
  *       absolute, and the tree's top being a link: each removed itself,
@@ -27,6 +30,7 @@
 #include "test/ktest_disk.h"
 #include "fs/tree.h"
 #include "fs/vfs.h"
+#include "fs/fat.h"
 #include "proc/cred.h"
 #include "lib/path_join.h"
 #include "drivers/timer.h"
@@ -137,6 +141,58 @@ KTEST(tree_delete_takes_5000_files_in_linear_time)
         linear_on(ktest_ctx, VOL, ktest_fs_name(kinds[i]), true);
         ktest_volume_drop(&v);
     }
+}
+
+/*
+ * FAT32's listing goes on where the last batch ended (K521). Before, a
+ * batch read from the folder's start read every slot freed before it
+ * again (n^2/128 slot reads for n names), and each entry a listing gave
+ * walked the folder's cluster chain from its first cluster (n^2 / slots
+ * per cluster FAT lookups), as did each removal once the folder's own
+ * entry above it had been written. Now both are a small, fixed number per file
+ * (the counting pass, the sweep, the closing pass from the start, and
+ * each name's own look-up and removal), whatever the folder's size.
+ * Counted, not timed: the same answer on every run.
+ */
+#define SLOTS_FILES 3000u
+#define SLOTS_PER_FILE_MAX 20u          /* measured 14; each batch read from
+                                         * the start: 35 (PLAN.md K521)    */
+#define CHAIN_PER_FILE_MAX 2u           /* measured 0.56; walking from the
+                                         * first cluster: 282 (PLAN.md K521) */
+#define SLOTS_VOL "/tmp/kttree-slots"
+
+KTEST(tree_delete_on_fat_reads_each_slot_a_few_times)
+{
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, KTEST_FS_FAT32, "kttslots", (uint64_t)VOL_MIB * 2048,
+                                SLOTS_VOL);
+    if (err == 0)
+        err = ktest_volume_mount(&v);
+    KCHECK_EQ(err, 0);
+    if (err != 0) {
+        ktest_volume_drop(&v);
+        return;
+    }
+    struct filesystem *fs = vfs_mounted_at(SLOTS_VOL);
+    char folder[FILE_PATH_MAX];
+    KCHECK_EQ(path_join(folder, sizeof folder, "%s/T", SLOTS_VOL), 0);
+    KCHECK_EQ(fill(folder, SLOTS_FILES), 0);
+    uint64_t slots0 = 0, slots1 = 0, chain0 = 0, chain1 = 0, p0, d0, p1, d1;
+    KCHECK(fat_steps(fs, &slots0, &chain0));
+    tree_delete_counts(&p0, &d0);
+    KCHECK_EQ(tree_delete(folder, NULL), 0);
+    tree_delete_counts(&p1, &d1);
+    KCHECK(fat_steps(fs, &slots1, &chain1));
+    KCHECK(!there(folder));
+    KCHECK_EQ(d1 - d0, SLOTS_FILES);
+    uint64_t slots = slots1 - slots0, chain = chain1 - chain0;
+    kprintf("(%u files: %lu slots read, %lu chain steps, %lu passes) ", SLOTS_FILES, slots,
+            chain, p1 - p0);
+    KCHECK(slots <= (uint64_t)SLOTS_FILES * SLOTS_PER_FILE_MAX);
+    KCHECK(chain <= (uint64_t)SLOTS_FILES * CHAIN_PER_FILE_MAX);
+    KCHECK(p1 - p0 <= SLOTS_FILES / TREE_BATCH + 3);
+    KCHECK_EQ(ktest_volume_unmount(&v), 0);     /* nothing left open */
+    ktest_volume_drop(&v);
 }
 
 /* ------------------------------------------------------------- links -- */

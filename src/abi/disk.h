@@ -305,7 +305,8 @@ struct disk_status {
 #define DISK_OP_NEW_TABLE    1u     /* table: MBR or GPT. Wipes the disk.    */
 #define DISK_OP_CREATE       2u     /* start, sectors, type (+ FORMAT, label, name) */
 #define DISK_OP_DELETE       3u     /* number                                */
-#define DISK_OP_FORMAT       4u     /* number (0: whole disk), label: FAT32  */
+#define DISK_OP_FORMAT       4u     /* number (0: whole disk), label: FAT32
+                                     * (or ext4 / exFAT, the flags below)    */
 #define DISK_OP_SET          5u     /* number; SET_NAME / SET_TYPE / SET_LABEL */
 #define DISK_OP_RESIZE       6u     /* number, sectors: grow (or shrink) with its FAT32 */
 #define DISK_OP_MERGE        7u     /* number2 (deleted) merged into number  */
@@ -332,6 +333,10 @@ struct disk_status {
 /* FORMAT: an ext4 volume instead of FAT32 (label: up to 11 characters,
  * as for FAT32). Only with DISK_OP_FORMAT. */
 #define DISK_REQ_EXT4           (1u << 8)
+/* FORMAT: an exFAT volume instead (label: up to 11 characters, case kept;
+ * the cluster size Windows picks). Only with DISK_OP_FORMAT, and not
+ * with DISK_REQ_EXT4 (K492). */
+#define DISK_REQ_EXFAT          (1u << 9)
 
 struct disk_request {
     uint32_t op;                    /* DISK_OP_*                             */

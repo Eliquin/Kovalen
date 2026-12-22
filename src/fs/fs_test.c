@@ -532,6 +532,82 @@ static int raw_fat_set(const struct raw_fat *g, uint32_t cluster, uint32_t value
     return 0;
 }
 
+/* A copy of the root entry `from` (8.3) under the name `to`, in the root's
+ * first free slot - a second name for the same clusters, as a rename cut
+ * between its two steps leaves (fat_rename). */
+static int raw_twin(const struct raw_fat *g, const char from[11], const char to[11])
+{
+    uint8_t sector[SECTOR_SIZE];
+    int err = block_read(fat_disk, g->data_start, 1, sector);
+    if (err < 0)
+        return err;
+    int source = -1, free_slot = -1;
+    for (int at = 0; at < SECTOR_SIZE; at += 32) {
+        if (memcmp(sector + at, from, 11) == 0)
+            source = at;
+        if (sector[at] == 0 && free_slot < 0)
+            free_slot = at;
+    }
+    if (source < 0 || free_slot < 0 || free_slot + 32 >= SECTOR_SIZE)
+        return -ENOENT;
+    memcpy(sector + free_slot, sector + source, 32);
+    memcpy(sector + free_slot, to, 11);
+    return block_write(fat_disk, g->data_start, 1, sector);
+}
+
+/*
+ * The check's repair of a cross link from an entry's first cluster (K430
+ * review): a second FILE entry whose chain starts at the same cluster as
+ * one found before is a cut rename's leftover name and goes; a file whose
+ * first cluster a damaged directory chain ran into keeps its name, made
+ * empty (the clusters are the directory's now) - a damaged folder never
+ * takes a file's name away.
+ */
+KTEST(fat_fsck_takes_a_cut_renames_name_but_not_a_files_a_chain_ran_into)
+{
+    KCHECK_EQ(fat_setup(), 0);
+    static uint8_t data[1536];
+    memset(data, 0x5A, sizeof data);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/DIR"), 0);
+    memset(data, 0, sizeof data);       /* read as a folder: an end at once */
+    KCHECK_EQ(put_file(MOUNT "/FILE.BIN", data, 1500), 0);          /* 3 clusters */
+    memset(data, 0x5A, sizeof data);
+    KCHECK_EQ(put_file(MOUNT "/A.BIN", data, 1000), 0);             /* 2 clusters */
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+
+    struct raw_fat g;
+    uint32_t dir, file;
+    KCHECK_EQ(raw_geometry(&g), 0);
+    KCHECK_EQ(raw_first_cluster(&g, "DIR        ", &dir), 0);
+    KCHECK_EQ(raw_first_cluster(&g, "FILE    BIN", &file), 0);
+    /* The folder's one-cluster chain runs on into FILE.BIN's first. */
+    KCHECK_EQ(raw_fat_set(&g, dir, file), 0);
+    /* A.BIN under a second name, B.BIN, after it in the folder. */
+    KCHECK_EQ(raw_twin(&g, "A       BIN", "B       BIN"), 0);
+
+    KCHECK_EQ(storage_mount(fat_disk, MOUNT, NULL), 0);
+    struct fat_check_report report;
+    KCHECK_EQ(fat_problems(false, &report), 2);
+    KCHECK_EQ(report.cross_links, 2);
+    KCHECK_EQ(fat_problems(true, &report), 2);
+    KCHECK_EQ(fat_problems(false, &report), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(MOUNT "/FILE.BIN", &info), 0);   /* kept, emptied */
+    KCHECK_EQ(info.size, 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/B.BIN", &info), -ENOENT); /* the cut rename's */
+    KCHECK_EQ(vfs_stat(MOUNT "/A.BIN", &info), 0);
+    KCHECK_EQ(info.size, 1000);
+    static uint8_t back[1000];
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(MOUNT "/A.BIN", FILE_READ, &f), 0);
+    KCHECK_EQ(vfs_read(f, back, sizeof back), (long)sizeof back);
+    vfs_close(f);
+    KCHECK_EQ(memcmp(back, data, sizeof back), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/DIR", &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_DIR);
+    fat_teardown();
+}
+
 /*
  * K20: a cluster chain that loops, or is longer than its file, is refused
  * when the file is opened - once, with a walk bounded by the file's size

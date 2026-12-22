@@ -24,6 +24,8 @@
 #include "lib/klog.h"
 #include "lib/errno.h"
 #include "drivers/sensors/sensors.h"
+#include "drivers/net/netdev.h"
+#include "lib/format.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "proc/cred.h"
@@ -77,31 +79,177 @@ void random_seed_report(struct hwinfo_random *out)
 
 /* ------------------------------------------------------- the machine -- */
 
+/*
+ * The disks' own serial numbers (K472): the NVMe and SATA drivers note
+ * each disk's here when they identify it at boot (they read it anyway -
+ * nothing more is asked of the hardware), before the system volume is
+ * mounted and so before the machine's hash is first taken. USB disks are
+ * never noted: a stick goes from machine to machine (the system stick
+ * itself). At most MACHINE_DISKS; a serial seen twice once.
+ */
+#define MACHINE_DISKS     16
+#define MACHINE_SERIAL    24
+static struct spinlock disks_lock = SPINLOCK_INIT("random seed disks");
+static char disk_serials[MACHINE_DISKS][MACHINE_SERIAL];        /* "n:..." / "s:..." */
+static size_t disk_count;
+
+/* A string that names nothing: empty, one character over and over
+ * ("00000000", "XXXX"), or a placeholder firmware makers leave in. */
+static bool placeholder(const char *text)
+{
+    static const char *const fillers[] = {
+        "to be filled by o.e.m.", "default string", "system serial number",
+        "base board serial number", "chassis serial number", "not specified",
+        "not applicable", "n/a", "none", "oem", "0123456789", "123456789",
+        "serial", "unknown", "empty",
+    };
+    size_t n = strlen(text);
+    if (n == 0)
+        return true;
+    bool same = true;
+    for (size_t i = 1; i < n && same; i++)
+        same = text[i] == text[0];
+    if (same)
+        return true;
+    for (size_t k = 0; k < sizeof fillers / sizeof fillers[0]; k++) {
+        const char *f = fillers[k];
+        size_t i = 0;
+        for (; f[i] != '\0' && text[i] != '\0'; i++) {
+            char c = text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] + 32) : text[i];
+            if (c != f[i])
+                break;
+        }
+        if (f[i] == '\0' && text[i] == '\0')
+            return true;
+    }
+    return false;
+}
+
+void random_seed_note_disk(char bus, const char *serial)
+{
+    if (serial == NULL || placeholder(serial))
+        return;
+    char entry[MACHINE_SERIAL] = { 0 };    /* hashed whole: no stale bytes */
+    ksnprintf(entry, sizeof entry, "%c:%s", bus, serial);
+    uint64_t flags = spin_lock_irqsave(&disks_lock);
+    bool have = false;
+    for (size_t i = 0; i < disk_count && !have; i++)
+        have = strcmp(disk_serials[i], entry) == 0;
+    if (!have && disk_count < MACHINE_DISKS)
+        memcpy(disk_serials[disk_count++], entry, MACHINE_SERIAL);
+    spin_unlock_irqrestore(&disks_lock, flags);
+}
+
+/* Does the firmware name this computer (a UUID or a serial that is not
+ * a placeholder)? */
+static bool firmware_names_machine(const struct hwinfo_smbios *sm)
+{
+    /* All 0, all FF, and the UUID many boards leave in from their maker's
+     * template (03000200-0400-0500-0006-000700080009). */
+    static const uint8_t template_uuid[16] = { 0x03, 0x00, 0x02, 0x00, 0x04, 0x00, 0x05, 0x00,
+                                               0x00, 0x06, 0x00, 0x07, 0x00, 0x08, 0x00, 0x09 };
+    bool zero = true, ones = true;
+    for (size_t i = 0; i < sizeof sm->system_uuid; i++) {
+        zero = zero && sm->system_uuid[i] == 0;
+        ones = ones && sm->system_uuid[i] == 0xFF;
+    }
+    bool uuid = !zero && !ones && memcmp(sm->system_uuid, template_uuid, 16) != 0;
+    return uuid || !placeholder(sm->system_serial) || !placeholder(sm->board_serial);
+}
+
+/* Sort `count` entries of `size` bytes (a handful: insertion sort), so
+ * that the order the drivers found them in doesn't change the hash. */
+static void sort_entries(uint8_t *base, size_t count, size_t size)
+{
+    uint8_t tmp[MACHINE_SERIAL];
+    for (size_t i = 1; i < count; i++) {
+        memcpy(tmp, base + i * size, size);
+        size_t j = i;
+        for (; j > 0 && memcmp(base + (j - 1) * size, tmp, size) > 0; j--)
+            memcpy(base + j * size, base + (j - 1) * size, size);
+        memcpy(base + j * size, tmp, size);
+    }
+}
+
+/* K472: what else names a machine whose firmware doesn't - its wired
+ * adapters' MAC addresses and its fixed disks' serial numbers, each list
+ * sorted. Unicast MACs only, locally administered ones included (QEMU's
+ * cards have them; a wired card's address is what its EEPROM says, never
+ * made up by Kovalen). Not Wi-Fi: its address is
+ * read from the card's NVM when its firmware starts, which may be after
+ * the hash is taken, so it would come and go between starts. */
+static void hash_devices(struct blake2b *h)
+{
+    static const char tag[] = "devices v1";
+    blake2b_update(h, tag, sizeof tag);
+    uint8_t macs[NET_ADAPTERS_MAX][ETH_ALEN];
+    size_t nmac = 0;
+    for (size_t i = 0; i < netdev_count() && nmac < NET_ADAPTERS_MAX; i++) {
+        const struct netdev *dev = netdev_at(i);
+        if (dev == NULL || dev->wireless || (dev->mac[0] & 0x01) != 0)
+            continue;                   /* (a multicast address names no card) */
+        bool zero = true;
+        for (size_t k = 0; k < ETH_ALEN; k++)
+            zero = zero && dev->mac[k] == 0;
+        if (!zero)
+            memcpy(macs[nmac++], dev->mac, ETH_ALEN);
+    }
+    sort_entries(&macs[0][0], nmac, ETH_ALEN);
+    for (size_t i = 0; i < nmac; i++) {
+        blake2b_update(h, "m", 1);
+        blake2b_update(h, macs[i], ETH_ALEN);
+    }
+    static char serials[MACHINE_DISKS][MACHINE_SERIAL];    /* (seed_mutex held) */
+    memset(serials, 0, sizeof serials);
+    uint64_t flags = spin_lock_irqsave(&disks_lock);
+    size_t nserial = disk_count;
+    memcpy(serials, disk_serials, nserial * MACHINE_SERIAL);
+    spin_unlock_irqrestore(&disks_lock, flags);
+    sort_entries((uint8_t *)&serials[0][0], nserial, MACHINE_SERIAL);
+    for (size_t i = 0; i < nserial; i++) {
+        blake2b_update(h, "d", 1);
+        blake2b_update(h, serials[i], MACHINE_SERIAL);
+    }
+}
+
 /* The fields that name THIS computer and don't change with a firmware
  * update (so not the BIOS version): its UUID and serials, maker and
- * product. A machine whose firmware gives none of them hashes the same
- * as any other such machine: then the tie is weak (PLAN.md debt). */
+ * product. Where the firmware gives no UUID and no serial but
+ * placeholders (QEMU, some boards), every such machine would hash the
+ * same; then (K472) its wired adapters' MACs and its fixed disks' serials
+ * are hashed too (hash_devices). A machine whose firmware does name it
+ * hashes exactly as before K472, so its saved seed still counts.
+ * seed_mutex held (hash_devices' buffer). `sm` NULL: the domain alone. */
+static void machine_hash(const struct hwinfo_smbios *sm, uint8_t digest[BLAKE2B_SIZE])
+{
+    static const char domain[] = "Kovalen random seed machine v1";
+    struct blake2b h;
+    blake2b_init(&h);
+    blake2b_update(&h, domain, sizeof domain);
+    if (sm != NULL) {
+        blake2b_update(&h, sm->system_uuid, sizeof sm->system_uuid);
+        blake2b_update(&h, sm->system_serial, sizeof sm->system_serial);
+        blake2b_update(&h, sm->board_serial, sizeof sm->board_serial);
+        blake2b_update(&h, sm->system_manufacturer, sizeof sm->system_manufacturer);
+        blake2b_update(&h, sm->system_product, sizeof sm->system_product);
+        blake2b_update(&h, sm->board_product, sizeof sm->board_product);
+        if (!firmware_names_machine(sm))
+            hash_devices(&h);
+    }
+    blake2b_final(&h, digest);
+}
+
 static void machine_locked(uint8_t out[RANDOM_SEED_MACHINE])
 {
     if (!machine_known) {
-        static const char domain[] = "Kovalen random seed machine v1";
         struct hwinfo_smbios *sm = kmalloc(sizeof *sm);
-        struct blake2b h;
         uint8_t digest[BLAKE2B_SIZE];
-        blake2b_init(&h);
-        blake2b_update(&h, domain, sizeof domain);
         if (sm != NULL) {
             memset(sm, 0, sizeof *sm);
             smbios_read(sm);
-            blake2b_update(&h, sm->system_uuid, sizeof sm->system_uuid);
-            blake2b_update(&h, sm->system_serial, sizeof sm->system_serial);
-            blake2b_update(&h, sm->board_serial, sizeof sm->board_serial);
-            blake2b_update(&h, sm->system_manufacturer, sizeof sm->system_manufacturer);
-            blake2b_update(&h, sm->system_product, sizeof sm->system_product);
-            blake2b_update(&h, sm->board_product, sizeof sm->board_product);
-            kfree(sm);
         }
-        blake2b_final(&h, digest);
+        machine_hash(sm, digest);
+        kfree(sm);
         /* Without the inventory (no memory now) the hash is of the
          * domain alone: weaker, never wrong - try again next time. */
         memcpy(machine_id, digest, sizeof machine_id);
@@ -110,6 +258,39 @@ static void machine_locked(uint8_t out[RANDOM_SEED_MACHINE])
         return;
     }
     memcpy(out, machine_id, RANDOM_SEED_MACHINE);
+}
+
+void random_seed_test_machine_hash(const struct hwinfo_smbios *sm, uint8_t out[32])
+{
+    uint8_t digest[BLAKE2B_SIZE];
+    mutex_lock(&seed_mutex);
+    machine_hash(sm, digest);
+    mutex_unlock(&seed_mutex);
+    memcpy(out, digest, 32);
+}
+
+bool random_seed_test_names_machine(const struct hwinfo_smbios *sm)
+{
+    return firmware_names_machine(sm);
+}
+
+void random_seed_test_disks(const char *const *serials, size_t count)
+{
+    uint64_t flags = spin_lock_irqsave(&disks_lock);
+    disk_count = 0;
+    memset(disk_serials, 0, sizeof disk_serials);
+    for (size_t i = 0; i < count && disk_count < MACHINE_DISKS; i++)
+        strlcpy(disk_serials[disk_count++], serials[i], MACHINE_SERIAL);
+    spin_unlock_irqrestore(&disks_lock, flags);
+}
+
+size_t random_seed_test_get_disks(char (*out)[24], size_t max)
+{
+    uint64_t flags = spin_lock_irqsave(&disks_lock);
+    size_t n = disk_count < max ? disk_count : max;
+    memcpy(out, disk_serials, n * MACHINE_SERIAL);
+    spin_unlock_irqrestore(&disks_lock, flags);
+    return n;
 }
 
 void random_seed_machine(uint8_t out[32])

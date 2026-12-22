@@ -96,7 +96,10 @@ static uint64_t next_id = 1;
 static bool     log_in_flight;
 static uint64_t log_request_id;
 static struct security_log_batch log_request_batch;
+static char log_request_path[FILE_PATH_MAX];        /* its file (K439)        */
+static uint64_t log_request_anchor;                 /* its anchor token (K439) */
 static uint64_t log_retry_after;
+static bool     logs_closing;           /* the shutdown: no more log lines */
 
 static struct wait_queue work_queue = WAIT_QUEUE_INIT(work_queue, "security service work");
 static struct wait_queue done_queue = WAIT_QUEUE_INIT(done_queue, "security service answers");
@@ -239,9 +242,9 @@ static bool make_log_request(struct security_request *out)
     if (!security_store_path(folder))
         return false;
     uint64_t flags = spin_lock_irqsave(&service_lock);
-    bool busy = log_in_flight || timer_uptime_ms() < log_retry_after;
+    bool busy = log_in_flight || logs_closing || timer_uptime_ms() < log_retry_after;
     spin_unlock_irqrestore(&service_lock, flags);
-    if (busy)
+    if (busy || !security_store_logs_open())
         return false;
     /* The next lines of whichever log has some: the events, the
      * reports, an agent's records (security_logs_pending). */
@@ -262,13 +265,19 @@ static bool make_log_request(struct security_request *out)
         spin_unlock_irqrestore(&service_lock, flags);
         return false;
     }
+    /* K439: this boot's first write to it reads where its chain ends. */
+    uint64_t anchor = security_store_log_anchor_before(out->path);
     flags = spin_lock_irqsave(&service_lock);
     out->id = next_id++;
     log_in_flight = true;
     log_request_id = out->id;
     log_request_batch = batch;
+    strlcpy(log_request_path, out->path, sizeof log_request_path);
+    log_request_anchor = anchor;
     spin_unlock_irqrestore(&service_lock, flags);
-    out->kind = SECURITY_REQUEST_APPEND;
+    /* K440: whether what follows the log's last link may be a cut write's. */
+    out->kind = SECURITY_REQUEST_APPEND |
+                (security_store_log_may_attest(batch.name) ? SECURITY_REQUEST_ATTEST : 0);
     out->size = (uint32_t)n;
     return true;
 }
@@ -329,11 +338,18 @@ int64_t security_service_wait(struct security_request *user_out, uint64_t timeou
         /* (user_range_ok passed, so only an unmapped page gets here.) The
          * request goes back to wait for the next ask. */
         uint64_t flags = spin_lock_irqsave(&service_lock);
+        char ended[FILE_PATH_MAX] = "";
+        uint64_t anchor = 0;
         if (slot.active && slot.id == req->id)
             slot.taken = false;
-        if (log_in_flight && log_request_id == req->id)
+        if (log_in_flight && log_request_id == req->id) {
             log_in_flight = false;
+            strlcpy(ended, log_request_path, sizeof ended);
+            anchor = log_request_anchor;
+        }
         spin_unlock_irqrestore(&service_lock, flags);
+        if (ended[0] != '\0')
+            security_store_log_anchor_after(ended, anchor);  /* never written (K439) */
         result = -EFAULT;
     }
     kfree(req);
@@ -349,6 +365,9 @@ int64_t security_service_done(uint64_t id, int64_t result)
     uint64_t flags = spin_lock_irqsave(&service_lock);
     int64_t err = -EINVAL;
     struct security_log_batch written = { 0 };
+    char log_name[sizeof log_request_batch.name] = "";
+    char log_path[FILE_PATH_MAX] = "";
+    uint64_t anchor = 0;
     if (slot.active && slot.taken && !slot.completed && slot.id == id) {
         slot.result = result;
         slot.completed = true;
@@ -356,13 +375,21 @@ int64_t security_service_done(uint64_t id, int64_t result)
         err = 0;
     } else if (log_in_flight && log_request_id == id) {
         log_in_flight = false;
+        strlcpy(log_name, log_request_batch.name, sizeof log_name);
+        strlcpy(log_path, log_request_path, sizeof log_path);
+        anchor = log_request_anchor;
         if (result == 0)
             written = log_request_batch;
         else
             log_retry_after = timer_uptime_ms() + LOG_RETRY_MS;
+        wait_queue_wake_all(&done_queue);       /* the shutdown may wait for it */
         err = 0;
     }
     spin_unlock_irqrestore(&service_lock, flags);
+    if (log_name[0] != '\0') {
+        security_store_log_written(log_name, (int)result);   /* K440 */
+        security_store_log_anchor_after(log_path, anchor);   /* K439 */
+    }
     if (written.source != 0)
         security_logs_written(&written);
     return err;
@@ -401,11 +428,20 @@ void security_service_started(struct process *p)
 
 void security_service_ended(struct process *p, int code)
 {
+    char died_writing[FILE_PATH_MAX] = "";
+    uint64_t died_anchor = 0;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     bool ours = __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p;
     bool stopped = stopped_by_us;
     if (ours) {
         running = false;
+        /* K440: it may have died halfway through a line: the log's next
+         * writer (the kernel's, woken below) attests what it left. */
+        if (log_in_flight) {
+            security_store_log_written(log_request_batch.name, -EPIPE);
+            strlcpy(died_writing, log_request_path, sizeof died_writing);
+            died_anchor = log_request_anchor;
+        }
         log_in_flight = false;
         protected_pid = 0;
         stopped_by_us = false;
@@ -418,6 +454,11 @@ void security_service_ended(struct process *p, int code)
     spin_unlock_irqrestore(&service_lock, flags);
     if (!ours)
         return;
+    /* What it left (K439). The log writer, woken above, may get there
+     * first: its write's before then ends this one (store.c, EACH WRITE
+     * IS BEGUN AND ENDED), and this does nothing. */
+    if (died_writing[0] != '\0')
+        security_store_log_anchor_after(died_writing, died_anchor);
     char reason[64];
     if (EXIT_IS_CRASH(code))
         ksnprintf(reason, sizeof reason, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
@@ -452,7 +493,7 @@ __attribute__((noreturn)) static int log_writer(void *argument)
         if (text == NULL && (text = kmalloc(SECURITY_REQUEST_DATA_MAX)) == NULL)
             continue;
         char folder[FILE_PATH_MAX];
-        if (!security_store_path(folder))
+        if (!security_store_path(folder) || !security_store_logs_open())
             continue;
         /* Every log with lines waiting, one batch at a time. */
         struct security_log_batch batch;
@@ -461,6 +502,21 @@ __attribute__((noreturn)) static int log_writer(void *argument)
                security_store_write_kernel(SECURITY_REQUEST_APPEND, batch.name, text, n) == 0)
             security_logs_written(&batch);
     }
+}
+
+/* How long the shutdown waits for a log write the service is doing. */
+#define CLOSE_WAIT_MS 2000
+
+void security_logs_close(void)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    logs_closing = true;
+    uint64_t until = timer_deadline_ms(CLOSE_WAIT_MS);
+    while (log_in_flight && running && timer_ticks() < until)
+        wait_queue_wait(&done_queue, &service_lock, until);
+    bool busy = log_in_flight && running;
+    spin_unlock_irqrestore(&service_lock, flags);
+    security_store_close_logs(busy);
 }
 
 void security_service_init(void)
@@ -689,6 +745,26 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return security_service_wait((struct security_request *)a, b);
     case SECURITY_SERVICE_DONE:
         return security_service_done(a, (int64_t)b);
+    case SECURITY_LOG_ANCHORS: {
+        /* Root's (`security verify`): links of the store's logs, which
+         * only root may read anyway. */
+        if (!cred_is_root(&me) || me.agent != 0)
+            return -EPERM;
+        if (c != 0 || d != 0)
+            return -EINVAL;
+        size_t max = b > SECURITY_ANCHORS_MAX ? SECURITY_ANCHORS_MAX : (size_t)b;
+        if (max == 0)
+            return 0;
+        if (!user_range_ok(a, max * sizeof(struct security_log_anchor)))
+            return -EFAULT;
+        struct security_log_anchor *list = kmalloc(sizeof *list * max);
+        if (list == NULL)
+            return -ENOMEM;
+        size_t n = security_store_log_anchors(list, max);
+        err = n > 0 && copy_to_user((void *)a, list, n * sizeof *list) < 0 ? -EFAULT : 0;
+        kfree(list);
+        return err < 0 ? err : (int64_t)n;
+    }
     case SECURITY_RANDOM_FOLD:
         /* The person's own act (abi/security.h): never an agent's (its
          * lot refuses it before this), never another account's. */
