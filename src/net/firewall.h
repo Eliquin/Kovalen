@@ -229,6 +229,12 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
  * itself again once the change scans can see it (sock_connect). */
 uint64_t firewall_generation(void);
 bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port);
+/* K430, the same for an agent's connect: does a block rule (about the
+ * agent, the calling program's app, or everyone) refuse it now? Only block rules: what its
+ * grants allowed is the agents' own business (security/agents.c).
+ * Nothing counted or audited; fw_lock, a leaf - inet_lock may be held. */
+bool firewall_agent_blocked(const char *agent, uint8_t protocol, uint32_t destination,
+                            uint16_t port);
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);

@@ -22,6 +22,8 @@
 #include "net/fwguard.h"
 #include "net/netlog.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
+#include "security/agents.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -2531,3 +2533,114 @@ KTEST(tcp_an_app_over_its_cap_has_its_download_paused_by_the_window)
     netlog_test_apps_reset();
 }
 
+/*
+ * K430: a block rule about an agent ends the TCP connections its
+ * programs started - as a block rule about an app ends the app's - and
+ * nobody else's; a connect whose check raced the rule's adding is
+ * refused too. Before, the agent's open connections went on (its next
+ * connect was refused).
+ */
+#define AGENT_OWNER "kttcpagentowner"
+
+static int64_t agent_raced_rule;
+
+static void add_agent_block_in_the_race(void)
+{
+    agent_raced_rule = add_rule_text("block out tcp 80 to 192.0.2.2 agent kttcp-b profile all");
+}
+
+static bool open_as_agent(struct conn *k, const struct cred *as)
+{
+    struct cred saved = cred_set_current(*as);
+    bool ok = open_active(k, 65535, 3, 1460);
+    cred_set_current(saved);
+    tap_clear();
+    return ok;
+}
+
+static void agent_block_body(struct ktest_context *ktest_ctx, uint32_t a, uint32_t b,
+                             struct cred owner, struct conn *ka, struct conn *kb,
+                             struct conn *plain, int64_t *rule)
+{
+    struct agent_grant g;
+    KCHECK(agent_grant_parse("net tcp to 192.0.2.2 port 80", &g));
+    KCHECK(agent_grant_add(a, &g, UID_ROOT) > 0);
+    KCHECK(agent_grant_add(b, &g, UID_ROOT) > 0);
+    struct cred as_a = owner, as_b = owner;
+    as_a.agent = a;
+    as_b.agent = b;
+    KCHECK(open_as_agent(ka, &as_a));
+    KCHECK(open_as_agent(kb, &as_b));
+    KCHECK(open_active(plain, 65535, 3, 1460));
+    tap_clear();
+    KCHECK_EQ(ka->s->out_by, SOCK_OUT_AGENT);
+    KCHECK_EQ(strcmp(ka->s->out_agent, "kttcp-a"), 0);
+    /* The block about kttcp-a: its connection ends (-EACCES, a reset);
+     * kttcp-b's and the program's go on. */
+    *rule = add_rule_text("block out tcp 80 to 192.0.2.2 agent kttcp-a profile all");
+    KCHECK(*rule > 0);
+    KCHECK_EQ(state_of(ka->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(ka->s, SOCKET_OPT_ERROR), EACCES);
+    struct seen rst;
+    KCHECK(take(&rst, WAIT_MS) && (rst.flags & F_RST) && rst.source_port == ka->port);
+    KCHECK_EQ(state_of(kb->s), SOCKET_STATE_ESTABLISHED);
+    KCHECK_EQ(state_of(plain->s), SOCKET_STATE_ESTABLISHED);
+    /* A block about kttcp-b made between its connect's check and the
+     * connection's start: refused all the same. */
+    struct sock *s = NULL;
+    struct cred saved = cred_set_current(as_b);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &s), 0);
+    if (s != NULL) {
+        sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+        sock_test_connect_hook(add_agent_block_in_the_race);
+        KCHECK_EQ(sock_connect(s, PEER, 80), -EACCES);
+        sock_test_connect_hook(NULL);
+        KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+    }
+    cred_set_current(saved);
+    KCHECK(agent_raced_rule > 0);
+    /* ... and that rule ended kttcp-b's open one too. */
+    KCHECK_EQ(state_of(kb->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(state_of(plain->s), SOCKET_STATE_ESTABLISHED);
+    if (s != NULL)
+        sock_close(s);
+}
+
+KTEST(firewall_a_block_rule_about_an_agent_ends_its_connections)
+{
+    harness_start(1500);
+    firewall_test_network(NULL);
+    uint32_t uid = 0, a = 0, b = 0;
+    struct account_entry e;
+    bool have = account_by_name(AGENT_OWNER, &e) ? (uid = e.uid, true)
+                : account_create(AGENT_OWNER, "tcp agent test password 1", &uid) == 0;
+    KCHECK(have);
+    have = have && account_by_uid(uid, &e);
+    KCHECK(have);
+    struct conn ka = { 0 }, kb = { 0 }, plain = { 0 };
+    int64_t rule = 0;
+    agent_raced_rule = 0;
+    if (have) {
+        KCHECK_EQ(agent_create("kttcp-a", uid, UID_ROOT, &a), 0);
+        KCHECK_EQ(agent_create("kttcp-b", uid, UID_ROOT, &b), 0);
+        if (a != 0 && b != 0)
+            agent_block_body(ktest_ctx, a, b, (struct cred){ uid, e.gid, 0 }, &ka, &kb, &plain,
+                             &rule);
+    }
+    sock_test_connect_hook(NULL);
+    if (rule > 0)
+        firewall_rule_remove((uint32_t)rule);
+    if (agent_raced_rule > 0)
+        firewall_rule_remove((uint32_t)agent_raced_rule);
+    conn_drop(&ka);
+    conn_drop(&kb);
+    conn_drop(&plain);
+    if (a != 0)
+        agent_remove(a, UID_ROOT);
+    if (b != 0)
+        agent_remove(b, UID_ROOT);
+    if (have)
+        account_delete(AGENT_OWNER);
+    tap_clear();
+    harness_stop();
+}

@@ -714,7 +714,14 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
         hook();
     /* Who the check was for (K420: an app's list changing later judges
      * the connection again; an agent's is judged by its own rules). */
-    uint8_t out_by = agent_current() != 0 ? SOCK_OUT_AGENT : SOCK_OUT_PROGRAM;
+    uint32_t agent_id = agent_current();
+    uint8_t out_by = agent_id != 0 ? SOCK_OUT_AGENT : SOCK_OUT_PROGRAM;
+    /* K430: and which agent - by the name root's rules use, looked up
+     * before inet_lock (the registry's lock is not taken under it). One
+     * removed meanwhile has none (""): no rule is about it. */
+    char agent_name[NET_FW_APP_NAME_MAX] = "";
+    if (agent_id != 0 && !agent_name_of(agent_id, agent_name))
+        agent_name[0] = '\0';
     /* TCP: the ISN key, from a READY generator - up to a second's wait,
      * once, before the lock (tcp_out.c). Non-blocking sockets wait too:
      * the wait can only come in the first moments after boot, and
@@ -732,15 +739,19 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
         err = connect_udp(s, address, port);
     } else if ((err = connect_tcp_start(s, address, port)) == 0) {
         s->out_by = out_by;
+        strlcpy(s->out_agent, agent_name, sizeof s->out_agent);
         /* K420 review: the rules changed since the check above. A change
          * from now on finds this socket (out_by is set, under inet_lock)
          * and ends it if its list refuses it; one before now did not, so
          * judge it again here, as the scan would (no second audit: the
          * scan doesn't audit either). fw_lock is a leaf under inet_lock,
-         * as in the scans. An agent's is left to its own rules, as there. */
-        if (out_by == SOCK_OUT_PROGRAM && firewall_generation() != rules_seen &&
-            !ip_is_local(address) &&
-            !firewall_outgoing_still_allowed(FIREWALL_TCP, address, port)) {
+         * as in the scans. An agent's is judged by the block rules alone
+         * (K430: what end_blocked_connections would end; its grants and
+         * allow rules are its own rules' business, as there). */
+        bool raced = firewall_generation() != rules_seen && !ip_is_local(address);
+        if (raced && (out_by == SOCK_OUT_PROGRAM
+                          ? !firewall_outgoing_still_allowed(FIREWALL_TCP, address, port)
+                          : firewall_agent_blocked(agent_name, FIREWALL_TCP, address, port))) {
             tcp_abort(s, -EACCES);
             take_error(s);
             err = -EACCES;

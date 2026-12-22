@@ -255,6 +255,11 @@ struct sock {
      * listener's child). When an app's outgoing list changes, the
      * firewall ends its connections the new list refuses. */
     uint8_t  out_by;
+    /* K430: SOCK_OUT_AGENT - the agent's name as the check saw it (""
+     * for one removed meanwhile), set with out_by under inet_lock: a
+     * block rule about the agent added later ends this connection
+     * (firewall.c end_blocked_connections). */
+    char     out_agent[NET_FW_APP_NAME_MAX];
     /* Whose it is, for the connection log (netlog.h; G7). */
     struct netlog_tag log;
     struct tcp_conn tcp;

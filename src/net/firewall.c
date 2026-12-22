@@ -903,6 +903,19 @@ bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destin
     return why == OUT_ALLOWED;
 }
 
+bool firewall_agent_blocked(const char *agent, uint8_t protocol, uint32_t destination,
+                            uint16_t port)
+{
+    uint64_t now = firewall_now();
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int rule;
+    /* (The caller's app too: a block rule about its app holds as well.) */
+    enum out_reason why = decide_out_locked(protocol, destination, port, calling_app(), agent,
+                                            true, profile_locked(), now, &rule);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return why == OUT_BLOCKED;
+}
+
 bool firewall_agent_has_rules(const char *agent)
 {
     uint64_t now = firewall_now();
@@ -1325,14 +1338,12 @@ int firewall_guard_set(const struct net_guard_change *change)
  * have stopped (as the network-off switch does, netaccess.c), so that
  * "block" means now, not from the next connection. Only rules for any
  * protocol or TCP, in the profile now; loopback is left alone (the
- * firewall has nothing to say there). Takes inet_lock; fw_lock not held. */
+ * firewall has nothing to say there). A rule about an agent ends the
+ * connections that agent's programs started (K430: sock.out_agent, the
+ * name its connect's check saw); a rule about an app, that app's. Takes
+ * inet_lock; fw_lock not held. */
 static size_t end_blocked_connections(const struct net_fw_rule2 *r)
 {
-    /* A block of an agent: its connections can't be told from a socket
-     * here (the connection log names apps, not agents); its next
-     * connection is refused (PLAN.md debt, docs/AGENTS.md). */
-    if (r->subject_kind == NET_FW_SUBJECT_AGENT)
-        return 0;
     if (r->action != NET_FW_BLOCK ||
         (r->protocol != NET_FW_PROTO_ANY && r->protocol != NET_FW_PROTO_TCP) ||
         !(r->profiles & firewall_profile()))
@@ -1351,6 +1362,10 @@ static size_t end_blocked_connections(const struct net_fw_rule2 *r)
             !(s->local_port >= r->port_first && s->local_port <= r->port_last))
             continue;
         if (r->subject_kind == NET_FW_SUBJECT_APP && strcmp(s->log.app, r->subject) != 0)
+            continue;
+        if (r->subject_kind == NET_FW_SUBJECT_AGENT &&
+            (s->out_by != SOCK_OUT_AGENT || s->out_agent[0] == '\0' ||
+             strcmp(s->out_agent, r->subject) != 0))
             continue;
         kobject_get(&s->object);
         tcp_abort(s, -EACCES);
@@ -1375,9 +1390,9 @@ static bool in_app_list(const struct net_fw_rule2 *r)
  * now refuses, as a new block rule ends what it blocks
  * (end_blocked_connections): a list means now, not from the next
  * connect. Judged as at connect (decide_out_locked, the profile now);
- * loopback is left alone, and so are an agent's connections (its own
- * rules and grants decide them, and the socket can't name the agent:
- * as for block rules) and UDP (a connected UDP socket's datagrams are
+ * loopback is left alone, and so are an agent's connections (an app's
+ * list is not about agents: root's block rules about the agent end
+ * them, end_blocked_connections) and UDP (a connected UDP socket's datagrams are
  * checked against block rules only: PLAN.md K420). Takes inet_lock, and
  * fw_lock (a leaf) for each decision; fw_lock not held. */
 static size_t end_unlisted_connections(const char *app)
