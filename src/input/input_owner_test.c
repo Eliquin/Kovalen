@@ -7,6 +7,8 @@
  *
  *   input_ctrl_alt_backspace_bars_the_program_until_a_hand_over
  *                                      the game case and the desktop case
+ *   input_barrier_holds_for_a_child_that_outlived_the_barred_program
+ *                                      the family, past re-parenting (K437)
  *   input_explain_names_the_rule_that_refuses    INPUT_CONFIG_EXPLAIN (K436)
  *   input_new_owner_starts_clean       dead keys forgotten, held keys hidden
  *   input_readers_woken_once_per_burst_never_asleep_with_events
@@ -221,6 +223,134 @@ out:
     tty_discard_input();
     kfree(f.client);
     kfree(f.other);
+    kfree(f.ev);
+}
+
+/* ------------------------------------- the barrier's family (K437) -- */
+
+/* The person presses Ctrl+Alt+Backspace and lets go. */
+static void ctrl_alt_backspace(void)
+{
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_BACKSPACE, true);
+    input_report_key(KEY_BACKSPACE, false);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+}
+
+static void family_body(struct ktest_context *ktest_ctx, struct barrier_fixture *f,
+                        struct process **later, bool *a_ended)
+{
+    uint32_t why;
+    uint64_t seen;
+    int64_t a = process_pid(f->a), b = process_pid(f->b);
+    /* `a` opens the input as SYS_INPUT_OPEN does: marked, then grabbed. */
+    KCHECK_EQ(input_open_check(f->a, false, &seen, &why), 0);
+    process_input_family_mark(f->a);
+    KCHECK(process_in_input_family(f->b, a));
+    KCHECK(!process_in_input_family(f->b, 0));
+    KCHECK_EQ(input_open_check(f->a, false, &seen, &why), 0);
+    f->client->owner_pid = a;
+    KCHECK_EQ(input_grab_unbarred(f->client, seen), 0);
+    /* It hands the foreground to its child, and the person takes the
+     * input back from it: that hand-over is the program's, not the
+     * person's - the barrier stays. */
+    process_hand_foreground(b, a);
+    ctrl_alt_backspace();
+    KCHECK_EQ(input_barrier(NULL), a);
+    process_hand_foreground(b, a);
+    KCHECK_EQ(input_barrier(NULL), a);
+    /* Now `a` ends. Its child is re-parented: no longer `a`'s by the
+     * parent links, still in front - and still barred. */
+    process_kill(f->a);
+    int code;
+    process_wait(f->a, &code, false, WAIT_FOREVER);
+    *a_ended = true;
+    KCHECK(!process_descends_from(f->b, a));
+    KCHECK(process_in_foreground(f->b));
+    KCHECK_EQ(input_open_check(f->b, false, &seen, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
+    KCHECK_EQ(explain(f->b, INPUT_EXPLAIN_OPEN, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
+    /* ... and so is a program it starts after that. */
+    struct cred user = CRED_USER;
+    const char *argv[] = { "spin", "sleep" };
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, f->b, "/", SPAWN_HOLD, &user, later), 0);
+    if (*later != NULL) {
+        KCHECK(process_in_input_family(*later, a));
+        KCHECK(process_in_foreground(*later));
+        KCHECK_EQ(input_open_check(*later, false, &seen, &why), -EPERM);
+        KCHECK_EQ(why, INPUT_REASON_BARRED);
+    }
+    /* A hand-over within the family keeps the barrier, as before. */
+    if (*later != NULL) {
+        process_hand_foreground(process_pid(*later), b);
+        KCHECK_EQ(input_barrier(NULL), a);
+    }
+    /* The person handing the foreground to something else lifts it; the
+     * marks stay, but mean nothing without a barrier on `a`. */
+    process_set_foreground(0);
+    KCHECK_EQ(input_barrier(NULL), 0);
+    process_set_foreground(b);
+    KCHECK_EQ(input_open_check(f->b, false, &seen, &why), 0);
+    KCHECK_EQ(why, INPUT_REASON_ALLOWED);
+}
+
+/*
+ * K437: the barrier follows the program's family, not only its parent
+ * links. A barred program that hands the foreground to its child and
+ * ends leaves that child in front, re-parented: the child must still be
+ * barred (before, it no longer descended from the barred pid and could
+ * grab the input straight back), and so must what it starts.
+ */
+KTEST(input_barrier_holds_for_a_child_that_outlived_the_barred_program)
+{
+    struct barrier_fixture f = { 0 };
+    struct process *later = NULL;
+    struct cred user = CRED_USER;
+    const char *argv[] = { "spin", "sleep" };
+    bool a_ended = false;
+    f.client = kzalloc(sizeof *f.client);
+    f.ev = kmalloc(EVENTS * sizeof *f.ev);
+    KCHECK(f.client != NULL && f.ev != NULL);
+    if (f.client == NULL || f.ev == NULL)
+        goto out;
+    input_reset_state();
+    tty_discard_input();
+    input_client_init(f.client, "ktest family");
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND | SPAWN_HOLD, &user,
+                               &f.a), 0);
+    if (f.a == NULL)
+        goto out;
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, f.a, "/", SPAWN_HOLD, &user, &f.b), 0);
+    if (f.b == NULL)
+        goto out;
+    family_body(ktest_ctx, &f, &later, &a_ended);
+out:
+    if (f.client != NULL)
+        input_release(f.client);
+    process_set_foreground(0);              /* the tests own the console again */
+    /* The child's child first, then the child (as the barrier test). */
+    struct process *kids[] = { later, f.b };
+    for (int i = 0; i < 2; i++) {
+        if (kids[i] == NULL)
+            continue;
+        process_kill(kids[i]);
+        process_put(kids[i]);
+    }
+    if (f.a != NULL) {
+        int code;
+        if (!a_ended) {
+            process_kill(f.a);
+            process_wait(f.a, &code, false, WAIT_FOREVER);
+        }
+        process_put(f.a);
+        process_release(f.a);
+    }
+    input_reset_state();
+    tty_discard_input();
+    kfree(f.client);
     kfree(f.ev);
 }
 
