@@ -274,6 +274,78 @@ KTEST(apps_list_is_parsed_strictly)
            !apps_part_ok("a\tb", 3));
 }
 
+/* K500: a lone installed-apps.new (a first save cut before its rename)
+ * is promoted only when it ends with the end line: a prefix cut between
+ * two lines parses (fewer apps) but is kept aside, and no app is listed,
+ * as before that save. A list saved before K500 (no end line) is still
+ * read when it is `installed-apps` itself. */
+KTEST(apps_list_promotes_only_a_whole_first_save)
+{
+    static struct app_entry e[2];
+    memset(e, 0, sizeof e);
+    for (int i = 0; i < 2; i++) {
+        ksnprintf(e[i].name, sizeof e[i].name, "ktcut%d", i);
+        strlcpy(e[i].gen, "0123456789abcdef", sizeof e[i].gen);
+        strlcpy(e[i].program, "kthello", sizeof e[i].program);
+        memset(e[i].hash, 0x11 * (i + 1), sizeof e[i].hash);
+    }
+    static char whole[4096];
+    size_t n = apps_list_format(whole, sizeof whole, e, 2);
+    KCHECK(n > sizeof APPS_LIST_END);
+    KCHECK(apps_list_complete(whole, n));
+    /* Every shorter prefix lacks it - the one between the two apps too. */
+    size_t between = 0;
+    for (size_t cut = 0; cut < n; cut++) {
+        KCHECK(!apps_list_complete(whole, cut));
+        size_t count = 0;
+        static struct app_entry parsed[APPS_MAX];
+        if (apps_list_parse(whole, cut, parsed, &count) == 0 && count == 1)
+            between = cut;
+    }
+    KCHECK(between > 0);                /* (a prefix that parses exists) */
+    size_t old_size = n - (sizeof APPS_LIST_END - 1);   /* a list from before K500 */
+    KCHECK_EQ(apps_list_parse(whole, old_size, e, &(size_t){ 0 }), 0);
+
+    struct saved s;
+    struct filesystem *fs = setup(&s);
+    KCHECK(fs != NULL);
+    if (fs == NULL) {
+        tear_down(&s);
+        return;
+    }
+    struct security_app list[4];
+    #define STORE TOP "/Kovalen/System"
+    int wrote_cut = security_store_test_write(STORE "/" APPS_LIST_FILE ".new", whole, between);
+    apps_load_store();
+    long cut_count = apps_list(list, 4);
+    struct file_info info;
+    bool cut_aside = vfs_stat(STORE "/" APPS_LIST_FILE ".unfinished-1", &info) == 0 &&
+                     info.size == between;
+    bool cut_gone = vfs_stat(STORE "/" APPS_LIST_FILE, &info) == -ENOENT &&
+                    vfs_stat(STORE "/" APPS_LIST_FILE ".new", &info) == -ENOENT;
+
+    int wrote_whole = security_store_test_write(STORE "/" APPS_LIST_FILE ".new", whole, n);
+    apps_load_store();
+    long whole_count = apps_list(list, 4);
+    bool promoted = vfs_stat(STORE "/" APPS_LIST_FILE, &info) == 0 && info.size == n &&
+                    vfs_stat(STORE "/" APPS_LIST_FILE ".new", &info) == -ENOENT;
+
+    int wrote_old = security_store_test_write(STORE "/" APPS_LIST_FILE, whole, old_size);
+    apps_load_store();
+    long old_count = apps_list(list, 4);
+    #undef STORE
+    tear_down(&s);
+    KCHECK_EQ(wrote_cut, 0);
+    KCHECK_EQ(cut_count, 0);
+    KCHECK(cut_aside);
+    KCHECK(cut_gone);
+    KCHECK_EQ(wrote_whole, 0);
+    KCHECK_EQ(whole_count, 2);
+    KCHECK(promoted);
+    KCHECK_EQ(wrote_old, 0);
+    KCHECK_EQ(old_count, 2);
+}
+
 KTEST(apps_run_only_as_installed_hash_rule)
 {
     struct saved saved;

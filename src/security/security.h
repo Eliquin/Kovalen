@@ -159,7 +159,11 @@ int  security_store_read(const char *name, size_t max, void **data_out, size_t *
  * kept aside). 0: nothing unfinished (NAME is the file, or neither is
  * there, or no store) - a damaged NAME is the reader's to handle as
  * before. An error: it stays where it is. Only the file's own writer may
- * call it (its saves and this one at a time).
+ * call it, holding its own lock from the read to the settle (K500: the
+ * policy's change_mutex, apps_mutex, accountk's one request at a time),
+ * so no save of that file runs in between and what is settled is what
+ * was read. `whole` must be the format's own completeness check (an end
+ * line), not "it parses": a prefix cut between two lines parses too.
  */
 int  security_store_settle(const char *name, bool whole, unsigned *number_out);
 

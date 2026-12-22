@@ -27,6 +27,7 @@
  *   # comments (whole lines starting with '#')
  *   kovalen-installed-apps 1                      the first other line
  *   app<TAB>NAME<TAB>GEN<TAB>PROGRAM<TAB>B2       one line per app
+ *   # end of the installed apps                   the last line (K500)
  *
  *   NAME     the app's folder: 1-32 of a-z 0-9 - _, starting with a
  *            letter or digit (apps_name_ok); unique in the file
@@ -38,6 +39,11 @@
  *   B2       128 lowercase hex digits: the BLAKE2b-512 of the app's
  *            MANIFEST, below
  * Every line ends with '\n' (no '\r'); at most APPS_MAX apps.
+ * The end line is a comment, so an older build reads a newer list; a
+ * list without it (written before K500) still reads as before. It only
+ * decides a lone `installed-apps.new` (a first save cut before its
+ * rename, security_store_settle): a prefix cut between two lines parses,
+ * but never has the end line, so it is kept aside, never promoted.
  *
  * THE MANIFEST (never stored: computed from the folder at install and at
  * every start of the program, apps.c)
@@ -79,6 +85,7 @@
                                APPS_PROGRAM_MAX + 1 + APPS_HASH_HEX + 1)
 #define APPS_LIST_FILE        "installed-apps"   /* in the security store     */
 #define APPS_LIST_HEADER      "kovalen-installed-apps 1"
+#define APPS_LIST_END         "# end of the installed apps\n"
 #define APPS_MANIFEST_HEADER  "kovalen-app-manifest 1"
 #define APPS_PATH             "/InstalledApps"
 #define APPS_DISK_FOLDER      "Kovalen/Apps"     /* on the encrypted homes    */
@@ -142,6 +149,9 @@ int    apps_list_parse(const char *text, size_t size, struct app_entry *out, siz
  * at least apps_list_size(count)), 0 if it doesn't fit. */
 size_t apps_list_format(char *out, size_t size, const struct app_entry *entries, size_t count);
 size_t apps_list_size(size_t count);
+/* Does the text end with APPS_LIST_END as a line of its own - written
+ * whole by apps_list_format, not cut short (K500)? */
+bool   apps_list_complete(const char *text, size_t size);
 
 /* -------------------------------------------------- apps.c (kernel) -- */
 
