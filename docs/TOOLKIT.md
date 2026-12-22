@@ -928,3 +928,14 @@ And two requirements the owner added:
    chooses; the agreed colours, numbers, curves, cards and motion become
    theme tokens (section 6b) for every app. This amends point 5 for Task
    Manager: its look will change, by the owner's choice.
+8. **The best design, not a copy** (owner, 22 December 2026). The goal is
+   an IDE in which people build, compile and package Kovalen apps
+   (ROADMAP "A Kovalen IDE"), and programmers who enjoy making apps for
+   Kovalen. WPF's freedoms are wanted - restyle any control, templates
+   that replace a control's look, styles, a designer - but not its
+   problems where a better design exists: kui keeps its model of state,
+   view and update (messages, no callback handlers whose lifetimes leak;
+   the view rebuilt from state instead of a binding engine; the diff
+   instead of property-change callbacks), and gets from the catalogue
+   what a designer needs (TK8a). Every such choice is thought through
+   and shown to the owner before it is fixed in API 1.0.
