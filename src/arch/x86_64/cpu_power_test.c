@@ -29,6 +29,7 @@
 #include "mm/kheap.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 
 int64_t sys_power_policy(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
@@ -417,6 +418,70 @@ KTEST(cpupm_idle_counts_every_sleep)
     }
 }
 
+/* K508: HWINFO_POWER's idle counts (idle_entries, each state's usage and
+ * residency) are one kept copy for anyone but root, read again at most
+ * once every HWINFO_IDLE_KEPT_MS, with the moment it was read; root's are
+ * read now. A key press ends an idle processor's sleep and its state's
+ * residency grows by the whole sleep then, so a live answer timed it. */
+static uint64_t power_slept_us(const struct hwinfo_power *p)
+{
+    uint64_t us = 0;
+    for (uint32_t i = 0; i < p->cpu.cstate_count && i < HWINFO_CSTATES_MAX; i++)
+        us += p->cpu.cstates[i].residency_us;
+    return us;
+}
+
+KTEST(cpupm_idle_counts_are_a_kept_copy_for_others_and_live_for_root)
+{
+    struct hwinfo_power *a = kzalloc(sizeof *a), *b = kzalloc(sizeof *b);
+    struct hwinfo_power *r = kzalloc(sizeof *r);
+    KCHECK(a != NULL && b != NULL && r != NULL);
+    if (a == NULL || b == NULL || r == NULL) {
+        kfree(a);
+        kfree(b);
+        kfree(r);
+        return;
+    }
+    hwinfo_idle_kept_forget();
+    KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, false, a), 0);
+    thread_sleep_ms(200);       /* the processors idle meanwhile */
+    KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, false, b), 0);
+    KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, r), 0);
+    KCHECK_EQ(b->h.version, 3);
+    KCHECK(b->cpu.flags & HWINFO_CPUPM_IDLE_KEPT);
+    KCHECK(!(r->cpu.flags & HWINFO_CPUPM_IDLE_KEPT));
+    KCHECK(b->cpu.cstate_count >= 1);
+    KCHECK_EQ(b->cpu.cstate_count, r->cpu.cstate_count);
+    /* Anyone else: the same counts and the same moment, as long as b was
+     * read within the kept second (root's r, read after b, bounds it). */
+    if (r->cpu_idle_sampled_us - a->cpu_idle_sampled_us < (uint64_t)HWINFO_IDLE_KEPT_MS * 1000) {
+        KCHECK_EQ(b->cpu_idle_sampled_us, a->cpu_idle_sampled_us);
+        KCHECK_EQ(b->cpu.idle_entries, a->cpu.idle_entries);
+        KCHECK(memcmp(b->cpu.cstates, a->cpu.cstates, sizeof a->cpu.cstates) == 0);
+    } else {
+        kprintf("      (this thread slept past the kept copy's second: not compared)\n");
+    }
+    /* The table itself is the live one. */
+    for (uint32_t i = 0; i < b->cpu.cstate_count && i < HWINFO_CSTATES_MAX; i++)
+        KCHECK_EQ(b->cpu.cstates[i].mwait_hint, r->cpu.cstates[i].mwait_hint);
+    /* Root: read now, with the sleeps since. */
+    KCHECK(r->cpu_idle_sampled_us >= a->cpu_idle_sampled_us + 200 * 1000);
+    KCHECK(r->cpu.idle_entries > a->cpu.idle_entries);
+    KCHECK(power_slept_us(r) > power_slept_us(a));
+    /* Once the copy is a second old the next one is new, never behind. */
+    thread_sleep_ms(HWINFO_IDLE_KEPT_MS);
+    KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, false, b), 0);
+    KCHECK(b->cpu_idle_sampled_us >= a->cpu_idle_sampled_us + (uint64_t)HWINFO_IDLE_KEPT_MS * 1000);
+    KCHECK(b->cpu.idle_entries >= r->cpu.idle_entries);
+    for (uint32_t i = 0; i < b->cpu.cstate_count && i < HWINFO_CSTATES_MAX; i++) {
+        KCHECK(b->cpu.cstates[i].residency_us >= r->cpu.cstates[i].residency_us);
+        KCHECK(b->cpu.cstates[i].usage >= r->cpu.cstates[i].usage);
+    }
+    kfree(a);
+    kfree(b);
+    kfree(r);
+}
+
 KTEST(cpupm_profile_system_call_takes_only_profiles)
 {
     /* Bad arguments: refused before anything else. */
@@ -457,7 +522,8 @@ KTEST(cpupm_profile_system_call_takes_only_profiles)
     KCHECK_EQ(sys_power_policy(POWER_POLICY_SAVER_ON_BATTERY, saver_before, 0, 0, 0), 0);
     /* The old, shorter answer is version 1 (programs from before step C). */
     KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V1_SIZE), 1);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof *p), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, HWINFO_POWER_V2_SIZE), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_POWER, sizeof *p), 3);
     kfree(p);
 }
 

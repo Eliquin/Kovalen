@@ -1216,20 +1216,31 @@ static void build_tickless(struct snapshot *s, int g)
 
 /* The processor's power management (HWINFO_POWER version 2): the
  * profile and Speed Shift in the group's line, each idle state's share
- * of the processors' time since the last sample. */
+ * of the processors' time between the last two different readings of the
+ * idle counts. For anyone but root they are a kept copy, up to a second
+ * old, with its own moment (version 3, K508): two samples in a row may
+ * carry the same one, so the share is taken from the copy before it
+ * (`base`) over the copies' own interval, not this program's clock. */
 static void build_cpu_power(struct snapshot *s, uint64_t now)
 {
     static struct hwinfo_power pw;
-    static struct hwinfo_cpu_power prev;
-    static uint64_t prev_ms;
-    static bool prev_valid;
-    s->cpu_power_valid = power_status(&pw) == 0 && pw.h.size >= sizeof pw &&
+    static struct hwinfo_cpu_power prev, base;
+    static uint64_t prev_us, base_us;
+    static bool prev_valid, base_valid;
+    s->cpu_power_valid = power_status(&pw) == 0 && pw.h.size >= HWINFO_POWER_V2_SIZE &&
                          pw.h.version >= 2;
     if (!s->cpu_power_valid) {
-        prev_valid = false;
+        prev_valid = base_valid = false;
         return;
     }
     const struct hwinfo_cpu_power *c = &pw.cpu;
+    uint64_t moment = power_idle_moment_us(pw.h.version, pw.cpu_idle_sampled_us, now);
+    if (!(prev_valid && moment == prev_us)) {
+        /* A new reading: the one before becomes the base. */
+        base = prev;
+        base_us = prev_us;
+        base_valid = prev_valid;
+    }
     s->cpu_power = *c;
     char detail[128];
     snprintf(detail, sizeof detail, "%s%s; Speed Shift %s; idle: %s, %s",
@@ -1242,10 +1253,10 @@ static void build_cpu_power(struct snapshot *s, uint64_t now)
              : (c->flags & HWINFO_CPUPM_NOHZ_OFF) ? "1 ms tick (nohz=off)" : "1 ms tick");
     int g = group_add(s, "Processor power", detail);
     /* A new table (the kernel read _CST) restarts the counts. */
-    bool same = prev_valid && prev.cstate_count == c->cstate_count && now > prev_ms;
+    bool same = base_valid && base.cstate_count == c->cstate_count && moment > base_us;
     for (uint32_t i = 0; same && i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++)
-        same = prev.cstates[i].mwait_hint == c->cstates[i].mwait_hint &&
-               prev.cstates[i].residency_us <= c->cstates[i].residency_us;
+        same = base.cstates[i].mwait_hint == c->cstates[i].mwait_hint &&
+               base.cstates[i].residency_us <= c->cstates[i].residency_us;
     for (uint32_t i = 0; i < c->cstate_count && i < HWINFO_CSTATES_MAX; i++) {
         char key[32], name[48], cs[8];
         memcpy(cs, c->cstates[i].name, sizeof cs);
@@ -1254,15 +1265,16 @@ static void build_cpu_power(struct snapshot *s, uint64_t now)
         snprintf(name, sizeof name, "Time in %s (%u us to wake)", cs, c->cstates[i].latency_us);
         struct sensor *sen = sensor_add(s, g, key, name, UNIT_PERCENT);
         int64_t v;
-        if (same && cstate_share_milli(prev.cstates[i].residency_us, c->cstates[i].residency_us,
-                                       now - prev_ms, c->cpus_online ? c->cpus_online : 1, &v))
+        if (same && cstate_share_milli(base.cstates[i].residency_us, c->cstates[i].residency_us,
+                                       moment - base_us, c->cpus_online ? c->cpus_online : 1,
+                                       &v))
             sensor_set(sen, v);
         else
             sensor_na(sen, "needs two samples");
     }
     build_tickless(s, g);
     prev = *c;
-    prev_ms = now;
+    prev_us = moment;
     prev_valid = true;
 }
 

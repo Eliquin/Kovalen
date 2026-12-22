@@ -10,7 +10,8 @@
  * touched. Serial numbers, UUIDs are blanked for anyone but root
  * (HWINFO_FLAG_MASKED); the kernel log only goes to root; interrupt
  * counts, energies and the random generator's counts are coarse for
- * anyone but root (or, for the generator, the person at the computer).
+ * anyone but root (or, for the generator, the person at the computer),
+ * and the processors' idle times are a copy up to a second old.
  */
 #include "drivers/backlight.h"
 #include "proc/syscall_hwinfo.h"
@@ -79,7 +80,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
     if (op == HWINFO_ACPI)
         return written >= sizeof(struct hwinfo_acpi) ? 2 : 1;
     if (op == HWINFO_POWER)
-        return written >= sizeof(struct hwinfo_power) ? 2 : 1;
+        return written >= sizeof(struct hwinfo_power) ? 3
+             : written >= HWINFO_POWER_V2_SIZE        ? 2 : 1;
     if (op == HWINFO_SYSTEM)
         return written >= sizeof(struct hwinfo_system) ? 5
              : written >= HWINFO_SYSTEM_V4_SIZE      ? 4
@@ -423,11 +425,71 @@ static void interrupts_keep_idle(struct hwinfo_interrupts *q)
     mutex_unlock(&idle_kept_lock);
 }
 
+/*
+ * HWINFO_POWER's idle counts for anyone but root (K508; abi/hwinfo.h,
+ * "WHO MAY"): kept as cpu_idle[] above, and for the same reason - each
+ * idle state's residency_us grows by the whole sleep when a key press
+ * ends it. Kept: idle_entries and each state's usage and residency_us,
+ * read in one go (cpu_idle_report), so a share of time over two answers
+ * is one sample's. The table itself (names, hints, latencies) and the
+ * rest of `cpu` stay live. A different table (the kernel read _CST again:
+ * new counts from 0) is read afresh at once; that needs no key press.
+ */
+static struct mutex power_kept_lock = MUTEX_INIT(power_kept_lock, "hwinfo power idle kept");
+static struct {                                                /* under power_kept_lock */
+    uint32_t source, count;
+    uint32_t hint[HWINFO_CSTATES_MAX];
+    uint64_t usage[HWINFO_CSTATES_MAX], residency_us[HWINFO_CSTATES_MAX];
+    uint64_t entries, sampled_us;
+    bool valid;
+} power_kept;
+
+static void power_keep_idle(struct hwinfo_power *p)
+{
+    struct hwinfo_cpu_power *c = &p->cpu;
+    uint32_t n = c->cstate_count < HWINFO_CSTATES_MAX ? c->cstate_count : HWINFO_CSTATES_MAX;
+    mutex_lock(&power_kept_lock);
+    /* As interrupts_keep_idle: a copy newer than p (kept by another
+     * caller after p was read) is given too, never stepped back. */
+    bool fresh = power_kept.valid && power_kept.source == c->idle_source &&
+                 power_kept.count == c->cstate_count &&
+                 (p->cpu_idle_sampled_us < power_kept.sampled_us ||
+                  p->cpu_idle_sampled_us - power_kept.sampled_us <
+                      (uint64_t)HWINFO_IDLE_KEPT_MS * 1000);
+    for (uint32_t i = 0; fresh && i < n; i++)
+        fresh = power_kept.hint[i] == c->cstates[i].mwait_hint;
+    if (fresh) {
+        for (uint32_t i = 0; i < n; i++) {
+            c->cstates[i].usage = power_kept.usage[i];
+            c->cstates[i].residency_us = power_kept.residency_us[i];
+        }
+        c->idle_entries = power_kept.entries;
+        p->cpu_idle_sampled_us = power_kept.sampled_us;
+    } else {
+        memset(&power_kept, 0, sizeof power_kept);
+        power_kept.source = c->idle_source;
+        power_kept.count = c->cstate_count;
+        for (uint32_t i = 0; i < n; i++) {
+            power_kept.hint[i] = c->cstates[i].mwait_hint;
+            power_kept.usage[i] = c->cstates[i].usage;
+            power_kept.residency_us[i] = c->cstates[i].residency_us;
+        }
+        power_kept.entries = c->idle_entries;
+        power_kept.sampled_us = p->cpu_idle_sampled_us;
+        power_kept.valid = true;
+    }
+    mutex_unlock(&power_kept_lock);
+    c->flags |= HWINFO_CPUPM_IDLE_KEPT;
+}
+
 void hwinfo_idle_kept_forget(void)
 {
     mutex_lock(&idle_kept_lock);
     idle_kept_valid = false;
     mutex_unlock(&idle_kept_lock);
+    mutex_lock(&power_kept_lock);
+    power_kept.valid = false;
+    mutex_unlock(&power_kept_lock);
 }
 
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
@@ -480,6 +542,9 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         memset(&p->cpu, 0, sizeof p->cpu);
         cpu_power_report(&p->cpu);
         cpu_idle_report(&p->cpu);
+        p->cpu_idle_sampled_us = timer_uptime_ns() / 1000;
+        if (!root)
+            power_keep_idle(p);
         break;
     }
     /* Both kept answers (no AML here) and the same for everyone:

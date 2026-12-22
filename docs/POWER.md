@@ -132,7 +132,12 @@ kit"). The kernel side is `src/drivers/power/`.
   tick was stopped) is a copy read at most once a second for anyone but
   root, with `idle_sampled_us` saying when (version 4): an idle
   processor's sleep time grows by the whole sleep at the moment a key
-  press wakes it, so rounding could not hide that moment. The kernel's
+  press wakes it, so rounding could not hide that moment. The same holds
+  for `HWINFO_POWER`'s idle states (K508): their entries, usage and
+  residency are one such copy for anyone but root, with
+  `cpu_idle_sampled_us` saying when (version 3) and `cpu.flags`
+  `HWINFO_CPUPM_IDLE_KEPT`; System Monitor takes each state's share over
+  the copies' own interval, and `power` says how old its counts are. The kernel's
   own `power report` reads the counts directly and stays exact; the
   `power report` program says when its counts are coarse.
 - **Device activity** (`HWINFO_ENERGY.activity[]`;

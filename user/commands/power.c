@@ -8,7 +8,8 @@
  *   power battery-saver on|off        Power saver while on the battery
  *
  * What it reads: HWINFO_POWER's processor part (the profile, HWP, the
- * idle states), HWINFO_WAKEUPS twice half a second apart (each
+ * idle states; for anyone but root their counts are a copy up to a
+ * second old, K508), HWINFO_WAKEUPS twice half a second apart (each
  * processor's timer interrupts and idle sleeps per second) and HWINFO_CPU
  * twice a quarter second apart (APERF/MPERF: the clock while running and
  * the share of time awake). The kernel shell's version also showed the
@@ -132,8 +133,15 @@ static void print_hwp(const struct hwinfo_cpu_power *p)
     command_print(&c, "\n");
 }
 
-static void print_idle(const struct hwinfo_cpu_power *p)
+static void print_idle(const struct hwinfo_power *pw)
 {
+    const struct hwinfo_cpu_power *p = &pw->cpu;
+    /* K508: for anyone but root the counts are a copy read at most once a
+     * second (version 3 says when). */
+    bool kept = (p->flags & HWINFO_CPUPM_IDLE_KEPT) != 0;
+    uint64_t now_us = uptime_ms() * 1000;
+    uint64_t age_ms = pw->h.version >= 3 && now_us > pw->cpu_idle_sampled_us
+                          ? (now_us - pw->cpu_idle_sampled_us) / 1000 : 0;
     static const char *const sources[] = {
         [HWINFO_IDLE_HLT] = "hlt only",
         [HWINFO_IDLE_CPUID] = "CPUID leaf 5",
@@ -150,6 +158,9 @@ static void print_idle(const struct hwinfo_cpu_power *p)
         json_string(&c, "source", source);
         json_bool(&c, "mwait", (p->flags & HWINFO_CPUPM_MWAIT) != 0);
         json_bool(&c, "arat", (p->flags & HWINFO_CPUPM_ARAT) != 0);
+        json_bool(&c, "kept", kept);
+        if (kept)
+            json_uint(&c, "read_ms_ago", age_ms);
         json_array(&c, "states");
     } else {
         command_print(&c, "Idle: %s; MWAIT %s, ARAT %s%s%s\n", source,
@@ -157,6 +168,9 @@ static void print_idle(const struct hwinfo_cpu_power *p)
                       (p->flags & HWINFO_CPUPM_ARAT) ? "yes" : "no",
                       (p->flags & HWINFO_CPUPM_IDLE_HALT) ? "; boot option idle=halt" : "",
                       (p->flags & HWINFO_CPUPM_OSC) ? "; _OSC/_PDC told" : "");
+        if (kept)
+            command_print(&c, "  Counts read %lu ms ago (a copy taken at most once a second; "
+                              "live for root)\n", (unsigned long)age_ms);
         command_print(&c, "  %-6s %-6s %9s %9s %12s %14s %6s\n", "State", "Hint", "Latency",
                       "Target", "Entered", "Time", "Share");
     }
@@ -333,14 +347,14 @@ static int show(void)
         command_error(&c, err, "can't read the power state");
         return 1;
     }
-    if (p.h.size < sizeof p) {
+    if (p.h.size < HWINFO_POWER_V2_SIZE) {
         command_error(&c, -EINVAL, "this kernel does not report the processor's power "
                                    "management");
         return 1;
     }
     print_profile(&p.cpu);
     print_hwp(&p.cpu);
-    print_idle(&p.cpu);
+    print_idle(&p);
     print_tick(&p.cpu);
     print_clocks();
     return 0;

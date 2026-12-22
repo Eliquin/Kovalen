@@ -26,8 +26,9 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer);
  * the old version. */
 uint32_t hwinfo_answer_version(uint64_t op, size_t written);
 
-/* For the kernel tests: drop HWINFO_INTERRUPTS' kept cpu_idle[] copy
- * (anyone but root's, K494), so the next such answer reads afresh. */
+/* For the kernel tests: drop the kept idle copies (HWINFO_INTERRUPTS'
+ * cpu_idle[], K494; HWINFO_POWER's idle counts, K508; anyone but root's),
+ * so the next such answers read afresh. */
 void hwinfo_idle_kept_forget(void);
 
 #endif

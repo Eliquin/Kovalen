@@ -180,11 +180,16 @@ bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint
 bool clock_active_milli(uint64_t aperf0, uint64_t aperf1, uint64_t mperf0, uint64_t mperf1,
                         uint64_t tsc_hz, int64_t *out);
 /* A C-state's share of the processors' time between two readings of its
- * residency (us, all processors added up) `interval_ms` apart, `cpus`
+ * residency (us, all processors added up) `interval_us` apart, `cpus`
  * processors: in milli-per-cent (54.5 % = 54500), at most 100 %; false
  * without an interval or with a counter that went back. */
-bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_ms,
+bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_us,
                         uint32_t cpus, int64_t *out);
+/* When an HWINFO_POWER answer's idle counts were read, in us of uptime
+ * (K508): its own cpu_idle_sampled_us from version 3 on (for anyone but
+ * root a kept copy, up to a second old), else `own_ms`, the moment this
+ * program asked (an older kernel's counts are live). */
+uint64_t power_idle_moment_us(uint32_t version, uint64_t sampled_us, uint64_t own_ms);
 /* "Balanced", "Power saver", "Performance" (HWINFO_PROFILE_*). */
 const char *cpu_profile_name(uint32_t profile);
 /* RAPL: power from two readings of a 32-bit energy counter (wraps). */
