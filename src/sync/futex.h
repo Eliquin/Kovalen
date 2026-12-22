@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* A sleeper's (or a wake's) bitset meaning "any" (FUTEX_WAIT, FUTEX_WAKE). */
 #define FUTEX_BITSET_ALL 0xffffffffu
@@ -49,6 +50,14 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
 /* Wake up to `count` threads sleeping on that futex. Returns how
  * many were woken, or -EINVAL (misaligned or not a user address). */
 int futex_wake(struct address_space *space, uintptr_t address, uint32_t count);
+
+/* For the tests (K458): the exact collision rule of futex.c on a private
+ * bucket. `ops`: k > 0 a waiter on futex k joins, k < 0 the oldest waiter
+ * on futex -k leaves. Returns the collisions counted (a waiter joining
+ * beside another futex's waiter), -1 for a wrong sequence (a leave with
+ * no such waiter, 0, more than 16 joins), -2 if the bucket's bookkeeping
+ * ever disagrees with a walk of it. */
+int futex_collision_model(const int *ops, size_t n);
 
 /* Threads sleeping in futex_wait right now, system-wide (tests). */
 uint32_t futex_waiters(void);

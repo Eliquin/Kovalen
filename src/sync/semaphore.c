@@ -14,7 +14,8 @@ void semaphore_init(struct semaphore *s, uint64_t initial_count, const char *nam
     wait_queue_init(&s->waiters, name);
 }
 
-/* A down that had to wait: counted (sync_stats.h), interrupts off. */
+/* A down that slept and then got a permit: counted with its time
+ * (sync_stats.h), interrupts off. */
 static void count_wait(uint64_t since_ns)
 {
     uint64_t now = timer_uptime_ns();
@@ -22,6 +23,14 @@ static void count_wait(uint64_t since_ns)
     this_cpu_add_u64(sync.sem_waits, 1);
     this_cpu_add_u64(sync.sem_wait_ns, waited);
     this_cpu_max_u64(sync.sem_wait_ns_max, waited);
+}
+
+/* A timed down that ran out (K458): counted apart, without its time - a
+ * thread that waits "for news, at most N s" and hears none is not held
+ * up by anyone, and its N s would swamp the mean and the longest. */
+static void count_timeout(void)
+{
+    this_cpu_add_u64(sync.sem_timeouts, 1);
 }
 
 static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
@@ -47,7 +56,7 @@ static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
         KASSERT(result == 0 || result == -ETIMEDOUT);
         if (result == -ETIMEDOUT && s->count == 0) {
             if (wait_start != 0)
-                count_wait(wait_start);
+                count_timeout();
             spin_unlock_irqrestore(&s->lock, flags);
             return -ETIMEDOUT;
         }

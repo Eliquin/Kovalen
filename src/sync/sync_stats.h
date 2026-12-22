@@ -16,14 +16,17 @@
  *               waiter (FAIRNESS)
  *   futexes     waiters queued in a bucket where a waiter on ANOTHER futex
  *               already slept (a collision: the two share a lock and a
- *               walk; only the bucket's first and last waiter are
- *               compared, so it is a lower bound), the longest bucket seen,
+ *               walk; exact since K458, futex.c), the longest bucket seen,
  *               and requeues that moved a waiter to another bucket
- *   semaphores  downs that had to wait, their time (ns) and the longest
- *               (not semaphore_down_idle: a worker waiting for work). A
- *               semaphore also signals events, so these include waits
- *               for an event (a timed down used as "wait for news, at
- *               most N s"), not only for a permit someone holds
+ *   semaphores  downs that slept and then got a permit, their time (ns)
+ *               and the longest (not semaphore_down_idle: a worker
+ *               waiting for work); apart (K458), timed downs that ran out
+ *               with no permit, counted without their time. A semaphore
+ *               can't tell a permit someone holds from an event not yet
+ *               signalled (both are "count 0"), so the first count is
+ *               "slept until a permit came" - contention, or an event
+ *               that came - and is named so; a timed "wait for news, at
+ *               most N s" that heard none is the second
  *
  * Spin and wait times are wall-clock from the start of the wait: a
  * spinning mutex waiter runs with preemption on, so a spin interrupted
@@ -68,9 +71,10 @@ struct sync_cpu_counts {
     uint64_t futex_bucket_max;      /* the longest bucket seen (waiters)    */
     uint64_t futex_requeue_moves;   /* waiters moved by FUTEX_REQUEUE       */
     uint64_t futex_requeue_cross;   /* ... of them, to another bucket       */
-    uint64_t sem_waits;             /* downs that waited                    */
+    uint64_t sem_waits;             /* downs that slept, then got a permit  */
     uint64_t sem_wait_ns;           /* their total wait                     */
     uint64_t sem_wait_ns_max;       /* the longest                          */
+    uint64_t sem_timeouts;          /* timed downs that ran out (K458)      */
 };
 
 /* All CPUs summed (the maxima: the largest of any CPU's), with the waits
