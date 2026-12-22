@@ -15,6 +15,8 @@
  *     FILE TIMES: "noatime"); utimensat and futimens set them, and the
  *     modification time, through SYS_FILE_TIMES (K236). What each file
  *     system keeps is there too (FAT32 keeps an access day, no ctime).
+ *     stat and fstat are one call (FILE_TIMES_STAT / FSTAT: the details
+ *     and the nanoseconds from one walk of the path).
  *   - a mode at creation: Kovalen's FILE_OPEN makes files with its
  *     defaults; a new file then gets mode & ~umask with SYS_CHMOD.
  */
@@ -312,14 +314,23 @@ hidden long __kv_fstat(long fd, void *out)
 	unsigned kind = KV_FD_KIND(e);
 	if (kind != KV_FD_FILE && kind != KV_FD_DIR)
 		return stat_special(e, out);
-	struct file_info info;
-	long r = KV2(SYS_FILE_FSTAT, KV_FD_HANDLE(e), &info);
+	/* The details and the times in one call (FILE_TIMES_FSTAT); a kernel
+	 * before it (-EINVAL) is asked twice. */
+	struct file_details d;
+	long r = KV4(SYS_FILE_TIMES, FILE_TIMES_FSTAT, KV_FD_HANDLE(e), &d, 0);
+	if (r == 0) {
+		fill_stat(out, &d.info, __kv_handle_path(KV_FD_HANDLE(e)));
+		fill_times(out, &d.times);
+		return 0;
+	}
+	if (r != -KE_INVAL)
+		return __kv_err(r);
+	r = KV2(SYS_FILE_FSTAT, KV_FD_HANDLE(e), &d.info);
 	if (r < 0)
 		return __kv_err(r);
-	fill_stat(out, &info, __kv_handle_path(KV_FD_HANDLE(e)));
-	struct file_times t;
-	if (KV4(SYS_FILE_TIMES, FILE_TIMES_FGET, KV_FD_HANDLE(e), &t, 0) == 0)
-		fill_times(out, &t);
+	fill_stat(out, &d.info, __kv_handle_path(KV_FD_HANDLE(e)));
+	if (KV4(SYS_FILE_TIMES, FILE_TIMES_FGET, KV_FD_HANDLE(e), &d.times, 0) == 0)
+		fill_times(out, &d.times);
 	return 0;
 }
 
@@ -342,16 +353,24 @@ hidden long __kv_fstatat(long dirfd, const char *path, void *out, long flags)
 	long r = __kv_resolve(dirfd, path, abs);
 	if (r < 0)
 		return r;
-	struct file_info info;
-	r = (flags & L_AT_SYMLINK_NOFOLLOW) ? KV3(SYS_LINK, LINK_LSTAT, abs, &info)
-	                                    : KV2(SYS_FILE_STAT, abs, &info);
+	/* One walk of the path (FILE_TIMES_STAT); a kernel before it
+	 * (-EINVAL) is asked twice. */
+	unsigned nofollow = (flags & L_AT_SYMLINK_NOFOLLOW) ? FILE_TIMES_NOFOLLOW : 0;
+	struct file_details d;
+	r = KV4(SYS_FILE_TIMES, FILE_TIMES_STAT, abs, &d, nofollow);
+	if (r == 0) {
+		fill_stat(out, &d.info, abs);
+		fill_times(out, &d.times);
+		return 0;
+	}
+	if (r != -KE_INVAL)
+		return __kv_err(r);
+	r = nofollow ? KV3(SYS_LINK, LINK_LSTAT, abs, &d.info) : KV2(SYS_FILE_STAT, abs, &d.info);
 	if (r < 0)
 		return __kv_err(r);
-	fill_stat(out, &info, abs);
-	struct file_times t;
-	if (KV4(SYS_FILE_TIMES, FILE_TIMES_GET, abs, &t,
-	        (flags & L_AT_SYMLINK_NOFOLLOW) ? FILE_TIMES_NOFOLLOW : 0) == 0)
-		fill_times(out, &t);
+	fill_stat(out, &d.info, abs);
+	if (KV4(SYS_FILE_TIMES, FILE_TIMES_GET, abs, &d.times, nofollow) == 0)
+		fill_times(out, &d.times);
 	return 0;
 }
 
@@ -404,6 +423,12 @@ hidden long __kv_utimensat(long dirfd, const char *path, const void *times, long
 			return -KE_BADF;
 		if (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR)
 			return -KE_NOSYS;       /* a pipe, socket or the console */
+		/* A folder's handle can't be opened to write, which FSET needs
+		 * (abi/file.h): its times go by its path, as fchdir does, with
+		 * the path's own checks. */
+		const char *dir = KV_FD_KIND(e) == KV_FD_DIR ? __kv_handle_path(KV_FD_HANDLE(e)) : "";
+		if (dir[0] != 0)
+			return __kv_err(KV4(SYS_FILE_TIMES, FILE_TIMES_SET, dir, &t, 0));
 		return __kv_err(KV4(SYS_FILE_TIMES, FILE_TIMES_FSET, KV_FD_HANDLE(e), &t, 0));
 	}
 	if (path[0] == 0)

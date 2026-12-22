@@ -81,6 +81,10 @@ struct ext4_check_report {
  * every link count. 0 (problems in the report), -EINVAL if `fs` is not
  * ext4, -EFBIG if the volume is too big to check in memory. */
 int ext4_check(struct filesystem *fs, struct ext4_check_report *out);
+/* For tests: `path`'s (relative to the volume) append-only flag on or
+ * off, as another system's chattr would leave it; the volume's lock held
+ * (vfs_with_filesystem). */
+int ext4_test_set_append_only(struct filesystem *fs, const char *path, bool on);
 
 /* The volume's serial number for the security policy: the first 32 bits
  * of its UUID (what fs->volume_serial says once mounted). 0 if none. */

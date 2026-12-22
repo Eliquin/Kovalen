@@ -14,7 +14,10 @@
  *     `created`, `kept` or `reserved` are -EINVAL, nothing changed;
  *   - who: the owner and root set any times; someone who may only write
  *     the file may set "now" (and not an explicit time: -EPERM); someone
- *     who may not write it neither (-EACCES / -EPERM);
+ *     who may not write it neither (-EACCES / -EPERM); by handle only
+ *     through one opened to write (-EBADF), as the system call needs a
+ *     handle with the right to write;
+ *   - ext4's append-only files take "now" and no explicit time (-EPERM);
  *   - links: FILE_TIMES_NOFOLLOW on a link refuses to set (-ELOOP) and
  *     reads the link itself; without it the target is set;
  *   - refusals: a read-only file system (the boot image at /bin, -EROFS),
@@ -29,6 +32,7 @@
 #include "test/ktest_disk.h"
 #include "fs/vfs.h"
 #include "fs/tree.h"
+#include "fs/ext4.h"
 #include "proc/cred.h"
 #include "security/security.h"
 #include "lib/string.h"
@@ -172,7 +176,7 @@ static void exercise(struct ktest_context *ktest_ctx, const char *root, const st
 
     /* By handle: the same, and FGET agrees with GET. */
     struct vfs_file *f;
-    KCHECK_EQ(vfs_open(path, FILE_READ, &f), 0);
+    KCHECK_EQ(vfs_open(path, FILE_READ | FILE_WRITE, &f), 0);
     struct file_times h = want(TIME_M, 0, TIME_M, 0);
     KCHECK_EQ(vfs_fset_times(f, &h), 0);
     KCHECK_EQ(vfs_fget_times(f, &h), 0);
@@ -180,6 +184,18 @@ static void exercise(struct ktest_context *ktest_ctx, const char *root, const st
     KCHECK_EQ(h.modified, u.modified);
     KCHECK_EQ(h.accessed, u.accessed);
     KCHECK_EQ(u.modified, modified_kept(g, TIME_M));
+    /* The details in one walk (musl's stat) are stat's and GET's. */
+    static struct file_details d, fd;
+    memset(&d, 0, sizeof d);
+    memset(&fd, 0, sizeof fd);
+    memset(&info, 0, sizeof info);
+    KCHECK_EQ(vfs_stat_details(path, true, &d), 0);
+    KCHECK_EQ(vfs_fstat_details(f, &fd), 0);
+    KCHECK_EQ(vfs_stat(path, &info), 0);
+    KCHECK_EQ(memcmp(&d.info, &info, sizeof info), 0);
+    KCHECK_EQ(memcmp(&d.times, &u, sizeof u), 0);
+    KCHECK_EQ(memcmp(&fd.info, &info, sizeof info), 0);
+    KCHECK_EQ(memcmp(&fd.times, &u, sizeof u), 0);
     /* Reading moves no time (abi/file.h: never on reads). */
     char buffer[8];
     KCHECK_EQ(vfs_read(f, buffer, sizeof buffer), 5);
@@ -296,6 +312,51 @@ KTEST(file_times_set_and_read_back_on_ext4)
     on_volume(ktest_ctx, KTEST_FS_EXT4, &ext4, false);
 }
 
+static int append_only_fn(struct filesystem *fs, void *arg)
+{
+    return ext4_test_set_append_only(fs, "ao.txt", *(bool *)arg);
+}
+
+static int append_only(bool on)
+{
+    return vfs_with_filesystem(VOL, append_only_fn, &on);
+}
+
+/* ext4's append-only files (chattr +a elsewhere): their times move only
+ * to now - an explicit time would rewrite their history, which append-
+ * only forbids as it forbids rewriting their bytes (K236 review). */
+KTEST(file_times_append_only_ext4_files_take_only_now)
+{
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, KTEST_FS_EXT4, "kttimes", (uint64_t)VOL_MIB * 2048, VOL);
+    if (err == 0)
+        err = ktest_volume_mount(&v);
+    KCHECK_EQ(err, 0);
+    if (err != 0) {
+        ktest_volume_drop(&v);
+        return;
+    }
+    KCHECK_EQ(put(VOL "/ao.txt", "history"), 0);
+    KCHECK_EQ(set(VOL "/ao.txt", TIME_A, 0, TIME_A, 0), 0);
+    KCHECK_EQ(append_only(true), 0);
+    KCHECK_EQ(set(VOL "/ao.txt", TIME_M, 0, TIME_M, 0), -EPERM);
+    KCHECK_EQ(set(VOL "/ao.txt", 0, FILE_TIME_OMIT, TIME_M, 0), -EPERM);
+    KCHECK_EQ(set(VOL "/ao.txt", TIME_M, 0, 0, FILE_TIME_OMIT), -EPERM);
+    struct file_times t;
+    KCHECK_EQ(vfs_get_times(VOL "/ao.txt", true, &t), 0);
+    KCHECK_EQ(t.modified, TIME_A);                      /* unchanged */
+    KCHECK_EQ(t.accessed, TIME_A);
+    KCHECK_EQ(set(VOL "/ao.txt", 0, FILE_TIME_NOW, 0, FILE_TIME_NOW), 0);
+    KCHECK_EQ(set(VOL "/ao.txt", 0, FILE_TIME_OMIT, 0, FILE_TIME_NOW), 0);
+    KCHECK_EQ(vfs_get_times(VOL "/ao.txt", true, &t), 0);
+    KCHECK(t.modified > TIME_M);
+    KCHECK_EQ(append_only(false), 0);
+    KCHECK_EQ(set(VOL "/ao.txt", TIME_M, 0, TIME_M, 0), 0);
+    KCHECK_EQ(vfs_unlink(VOL "/ao.txt"), 0);
+    KCHECK_EQ(ktest_volume_unmount(&v), 0);
+    ktest_volume_drop(&v);
+}
+
 KTEST(file_times_set_and_read_back_on_fat32)
 {
     /* Modified: 2 s steps, no fraction; accessed: the day. */
@@ -329,13 +390,18 @@ static void writer_sets_now_only(struct ktest_context *ktest_ctx)
     KCHECK_EQ(set(T "/owned", 0, FILE_TIME_OMIT, 0, FILE_TIME_NOW), 0);
     KCHECK_EQ(set(T "/owned", TIME_A, 0, 0, FILE_TIME_NOW), -EPERM);
     KCHECK_EQ(set(T "/owned", TIME_A, 0, TIME_A, 0), -EPERM);
-    /* And by handle the same. */
+    /* And by handle the same - one opened to write: a handle given to
+     * read sets nothing, not even "now" (K236 review). */
     struct vfs_file *f;
-    KCHECK_EQ(vfs_open(T "/owned", FILE_READ, &f), 0);
+    KCHECK_EQ(vfs_open(T "/owned", FILE_WRITE, &f), 0);
     struct file_times t = want(0, FILE_TIME_NOW, 0, FILE_TIME_NOW);
     KCHECK_EQ(vfs_fset_times(f, &t), 0);
     t = want(TIME_A, 0, TIME_A, 0);
     KCHECK_EQ(vfs_fset_times(f, &t), -EPERM);
+    vfs_close(f);
+    KCHECK_EQ(vfs_open(T "/owned", FILE_READ, &f), 0);
+    t = want(0, FILE_TIME_NOW, 0, FILE_TIME_NOW);
+    KCHECK_EQ(vfs_fset_times(f, &t), -EBADF);
     vfs_close(f);
 }
 
@@ -420,7 +486,7 @@ KTEST(file_times_cannot_be_set_in_the_security_store)
     KCHECK_EQ(vfs_mkdir(STORE "/Kovalen/System"), 0);
     KCHECK_EQ(put(STORE "/Kovalen/System/ktfile", "store"), 0);
     struct vfs_file *f;
-    KCHECK_EQ(vfs_open(STORE "/Kovalen/System/ktfile", FILE_READ, &f), 0);
+    KCHECK_EQ(vfs_open(STORE "/Kovalen/System/ktfile", FILE_WRITE, &f), 0);
     security_store_attach(fs, STORE, "Kovalen/System");
 
     /* By path and by handle (opened before the store was attached), root

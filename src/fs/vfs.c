@@ -1926,6 +1926,39 @@ int vfs_fget_times(struct vfs_file *file, struct file_times *out)
     return err;
 }
 
+/* Lock held: the times after a stat that worked; a driver that keeps
+ * none of its own gets them from that stat, not from a second one. */
+static int details_times_locked(struct filesystem *fs, const char *relative,
+                                struct vfs_file *file, struct file_details *out)
+{
+    if (fs->ops->times == NULL) {
+        times_from_info(&out->info, &out->times);
+        return 0;
+    }
+    return times_locked(fs, relative, file, &out->times);
+}
+
+int vfs_stat_details(const char *path, bool follow, struct file_details *out)
+{
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, follow, false,
+                   (err = stat_locked(fs, relative, &cred, &out->info)) < 0 ? err
+                   : details_times_locked(fs, relative, NULL, out));
+}
+
+int vfs_fstat_details(struct vfs_file *file, struct file_details *out)
+{
+    mutex_lock(&file->fs->lock);
+    int err = file->fs->ops->fstat(file, &out->info);
+    if (err == 0 && out->info.links == 0)
+        out->info.links = 1;
+    if (err == 0)
+        err = details_times_locked(file->fs, NULL, file, out);
+    mutex_unlock(&file->fs->lock);
+    return err;
+}
+
 /* One requested time: -1 bad, 0 explicit, 1 now, 2 omit. */
 static int time_kind(int64_t seconds, uint32_t ns)
 {
@@ -1971,6 +2004,8 @@ static int times_prepare(const struct file_times *in, struct file_times *out, bo
     }
     out->changed = now;
     out->changed_ns = now_frac;
+    /* For the driver (vfs.h set_times): which times the caller chose. */
+    out->kept = (a == 0 ? FILE_TIME_ACCESSED : 0) | (m == 0 ? FILE_TIME_MODIFIED : 0);
     return 0;
 }
 
@@ -2026,11 +2061,21 @@ int vfs_fset_times(struct vfs_file *file, const struct file_times *in)
     struct filesystem *fs = file->fs;
     if (fs->read_only)
         return -EROFS;
+    /* Only through a handle opened to write (abi/file.h): the handle is
+     * the grant, as for a write through it. */
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
     struct cred cred = cred_current();
-    /* The guard and an agent's grants go by place: where the file is now.
-     * The name it was opened by, if it still leads to the same file
-     * system (links resolved when it was opened); a file whose name is
-     * gone is in no protected place any more. */
+    /* The guard and an agent's grants go by place: the name it was
+     * opened by, if it still leads to the same file system (links
+     * resolved when it was opened); a file whose name is gone is in no
+     * protected place any more. A file moved since is judged by that old
+     * name - Kovalen keeps no way from an open file to its names now. That
+     * only ever refuses more than the place now would (the guard on a
+     * file moved out of the store, or another file now at the name), or
+     * lets through what the handle could do anyway: it was opened to
+     * write there, and writes through it are not judged again either
+     * (K236 review). */
     char normal[FILE_PATH_MAX];
     struct filesystem *at = NULL;
     const char *relative = NULL;

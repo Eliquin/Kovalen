@@ -12,6 +12,9 @@
  *   bench_thread_t, bench_thread_start(&t, fn), bench_thread_join(t)
  *                       fn: void bench_fn(void)
  *   bench_futex_wait(addr, expected), bench_futex_wake(addr)
+ *   bench_stat(path), bench_open(path) (made if not there; a handle
+ *                       or descriptor, < 0 failed), bench_fstat(h),
+ *                       bench_close(h), bench_remove(path)
  *
  * Each number is the median of ROUNDS timed runs. `--quick` does a tenth
  * of the work (the KTEST); the numbers in docs/MUSL.md come from a full
@@ -131,6 +134,17 @@ static int bench_main(int argc, char **argv)
 	                                        if (bench_thread_start(&t_, bench_nothing) == 0)
 	                                                bench_thread_join(t_); });
 	bench_ping_pong();
+	/* A file's details by path and by handle (musl's stat also needs the
+	 * nanoseconds: SYS_FILE_TIMES, K236): the boot image's /bin/hello,
+	 * and a file in /tmp (the RAM file system). */
+	BENCH_LOOP("stat /bin/hello", 20000, bench_stat("/bin/hello"));
+	int h_ = bench_open("/tmp/" BENCH_NAME ".stat");
+	if (h_ >= 0) {
+		BENCH_LOOP("stat /tmp file", 20000, bench_stat("/tmp/" BENCH_NAME ".stat"));
+		BENCH_LOOP("fstat /tmp file", 20000, bench_fstat(h_));
+		bench_close(h_);
+		bench_remove("/tmp/" BENCH_NAME ".stat");
+	}
 	printf("%s: done\n", BENCH_NAME);
 	return 0;
 }

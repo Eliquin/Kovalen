@@ -1566,6 +1566,11 @@ int ext4_w_set_times(struct filesystem *fs, const char *path, struct node *open,
         err = -EINVAL;
     if (err == 0 && (n->flags & FL_IMMUTABLE))
         err = -EPERM;
+    /* An append-only file's times may only move to now (as Linux): an
+     * explicit time would rewrite its history, which append-only forbids
+     * as it forbids rewriting its bytes. */
+    if (err == 0 && (n->flags & FL_APPEND_ONLY) && in->kept != 0)
+        err = -EPERM;
     if (err == 0)
         err = ext4_tx_room(v, 8);
     if (err == 0) {
@@ -1573,6 +1578,27 @@ int ext4_w_set_times(struct filesystem *fs, const char *path, struct node *open,
         err = ext4_inode_store(v, n);
         if (err < 0)
             ext4_fail(v, "setting an inode's times failed");
+    }
+    ext4_node_put(v, n);
+    return err;
+}
+
+/* For tests (ext4.h): an inode's append-only flag on or off, as Linux's
+ * chattr +a / -a would leave it (Kovalen itself never sets it). The
+ * file system's lock held (vfs_with_filesystem). */
+int ext4_test_set_append_only(struct filesystem *fs, const char *path, bool on)
+{
+    struct volume *v = volume_of(fs);
+    if (!v->writable || v->failed)
+        return -EROFS;
+    struct node *n;
+    int err = ext4_walk(v, path, &n);
+    if (err < 0)
+        return err;
+    err = ext4_tx_room(v, 8);
+    if (err == 0) {
+        set_flags(n, on ? n->flags | FL_APPEND_ONLY : n->flags & ~FL_APPEND_ONLY);
+        err = ext4_inode_store(v, n);
     }
     ext4_node_put(v, n);
     return err;

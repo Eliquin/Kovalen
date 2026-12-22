@@ -135,11 +135,24 @@ struct file_info {
  *   FILE_TIMES_FGET  (int handle, struct file_times *out, 0)
  *   FILE_TIMES_SET   (const char *path, const struct file_times *in, flags)
  *   FILE_TIMES_FSET  (int handle, const struct file_times *in, 0)
+ *   FILE_TIMES_STAT  (const char *path, struct file_details *out, flags)
+ *   FILE_TIMES_FSTAT (int handle, struct file_details *out, 0)
+ *
+ * STAT/FSTAT are the file's details (as SYS_FILE_STAT, or LINK_LSTAT with
+ * FILE_TIMES_NOFOLLOW, and SYS_FILE_FSTAT) and GET/FGET's times together,
+ * from one walk of the path: what a C library's stat needs (K236 review:
+ * musl's stat had made two calls, two walks).
  *
  * flags: FILE_TIMES_NOFOLLOW - a link as the path's last part is itself
  * meant (GET describes the link; SET refuses with -ELOOP: a link's own
- * times can't be set). FGET/FSET work on any handle of an open file or
- * folder, even one whose name was removed meanwhile.
+ * times can't be set). FGET works on any handle of an open file or
+ * folder, FSET on one with the right to write (opened FILE_WRITE: -EPERM
+ * otherwise, "now" included - a handle is a grant, and one given to read,
+ * as the file chooser's, changes nothing; a folder's times are set by
+ * its path); both even when the file's name was removed meanwhile. A
+ * file moved since it was opened is judged by the security store's
+ * guard and an agent's grants by the name it was opened by. The fifth
+ * argument must be 0 (-EINVAL).
  *
  * SET takes `accessed`/`accessed_ns` and `modified`/`modified_ns`. An
  * _ns of FILE_TIME_NOW means "now" (the seconds are ignored), of
@@ -157,7 +170,9 @@ struct file_info {
  * time actually stored; the others are filled from what is, so every
  * field holds something sensible):
  *   RAM file system   all four, to the nanosecond
- *   ext4              all four, to the nanosecond, 1901-2446
+ *   ext4              all four, to the nanosecond, 1901-2446; an
+ *                     immutable file none (-EPERM), an append-only one
+ *                     only "now" (-EPERM for a time of one's choosing)
  *   FAT32             modified (2 s steps), created (10 ms), accessed
  *                     (the day only); 1980-2107, anything else -EINVAL;
  *                     no change time (shown as the modified time)
@@ -176,6 +191,8 @@ struct file_info {
 #define FILE_TIMES_FGET     1u
 #define FILE_TIMES_SET      2u
 #define FILE_TIMES_FSET     3u
+#define FILE_TIMES_STAT     4u              /* (path, struct file_details *, flags) */
+#define FILE_TIMES_FSTAT    5u              /* (handle, struct file_details *, 0)   */
 #define FILE_TIMES_NOFOLLOW (1u << 0)
 
 #define FILE_TIME_NOW       0x3FFFFFFFu     /* in an _ns: now (Linux's UTIME_NOW)   */
@@ -196,6 +213,15 @@ struct file_times {
     uint32_t reserved;              /* 0                                    */
 };
 _Static_assert(sizeof(struct file_times) == 56, "struct file_times is ABI");
+
+/* FILE_TIMES_STAT / FILE_TIMES_FSTAT: what SYS_FILE_STAT (LINK_LSTAT with
+ * FILE_TIMES_NOFOLLOW) / SYS_FILE_FSTAT give and what GET / FGET give,
+ * from one walk of the path - a C library's stat needs both. */
+struct file_details {
+    struct file_info  info;
+    struct file_times times;
+};
+_Static_assert(sizeof(struct file_details) == 104, "struct file_details is ABI");
 
 struct file_entry {                 /* one directory entry                   */
     char     name[FILE_NAME_MAX];

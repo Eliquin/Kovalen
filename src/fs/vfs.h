@@ -122,8 +122,10 @@ struct fs_ops {
      * fills them from stat). `set_times`: the VFS has checked the caller
      * and the values and put the clock's time in for FILE_TIME_NOW; an
      * _ns of FILE_TIME_OMIT leaves that time; `changed`/`changed_ns` is
-     * now, for the change time (NULL: -ENOSYS). A time the format can't
-     * hold: -EINVAL, nothing changed. */
+     * now, for the change time (NULL: -ENOSYS); `kept` has a FILE_TIME_*
+     * bit for each time the caller chose itself (not now, not left), for
+     * a driver that allows only "now" on some files (ext4's append-only).
+     * A time the format can't hold: -EINVAL, nothing changed. */
     int  (*times)(struct filesystem *fs, const char *path, struct vfs_file *file,
                   struct file_times *out);
     int  (*set_times)(struct filesystem *fs, const char *path, struct vfs_file *file,
@@ -450,6 +452,10 @@ int  vfs_chmod(const char *path, uint32_t mode);
  * volumes. */
 int  vfs_get_times(const char *path, bool follow, struct file_times *out);
 int  vfs_fget_times(struct vfs_file *file, struct file_times *out);
+/* stat (or lstat: !follow) / fstat and the times together, in one walk
+ * of the path (FILE_TIMES_STAT, FILE_TIMES_FSTAT: musl's stat). */
+int  vfs_stat_details(const char *path, bool follow, struct file_details *out);
+int  vfs_fstat_details(struct vfs_file *file, struct file_details *out);
 int  vfs_set_times(const char *path, bool follow, const struct file_times *in);
 int  vfs_fset_times(struct vfs_file *file, const struct file_times *in);
 int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);

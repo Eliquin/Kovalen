@@ -13,6 +13,8 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #define BENCH_NAME "muslbench"
 
@@ -45,6 +47,13 @@ static int bench_thread_start(bench_thread_t *t, void (*fn)(void))
 #define bench_thread_join(t) pthread_join((t), 0)
 #define bench_futex_wait(a, v) syscall(SYS_futex, (a), 128 /* WAIT|PRIVATE */, (v), 0)
 #define bench_futex_wake(a) syscall(SYS_futex, (a), 129 /* WAKE|PRIVATE */, 1)
+#define bench_stat(path) do { struct stat s_; BENCH_KEEP(stat((path), &s_)); \
+                              BENCH_KEEP(&s_); } while (0)
+#define bench_open(path) open((path), O_RDWR | O_CREAT, 0600)
+#define bench_close(h) close(h)
+#define bench_remove(path) unlink(path)
+#define bench_fstat(h) do { struct stat s_; BENCH_KEEP(fstat((h), &s_)); \
+                           BENCH_KEEP(&s_); } while (0)
 
 #include "../bench/libc_bench.h"
 

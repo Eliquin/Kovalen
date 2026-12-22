@@ -292,6 +292,51 @@ static void test_bad_arguments(void)
     EXPECT(getcwd(tiny, sizeof tiny) == -ERANGE || getcwd(tiny, sizeof tiny) == 1, 1);
 }
 
+/* SYS_FILE_TIMES by handle (K236 review): FSET needs a handle that may
+ * write - one given to read sets nothing, "now" included - and the
+ * unused fifth argument must be 0. */
+static void test_file_times(void)
+{
+    int h = file_open("times.txt", FILE_READ | FILE_WRITE | FILE_CREATE);
+    EXPECT(h >= 0, 1);
+    struct file_times t;
+    memset(&t, 0, sizeof t);
+    t.accessed_ns = t.modified_ns = FILE_TIME_NOW;
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSET, (uint64_t)h, (uint64_t)&t, 0, 0), 0);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSET, (uint64_t)h, (uint64_t)&t, 0, 1), -EINVAL);
+    struct file_times got;
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FGET, (uint64_t)h, (uint64_t)&got, 0, 7), -EINVAL);
+    EXPECT(handle_close(h), 0);
+    h = file_open("times.txt", FILE_READ);
+    EXPECT(h >= 0, 1);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSET, (uint64_t)h, (uint64_t)&t, 0, 0), -EPERM);
+    t.accessed = t.modified = 1000000000;
+    t.accessed_ns = t.modified_ns = 0;
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSET, (uint64_t)h, (uint64_t)&t, 0, 0), -EPERM);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FGET, (uint64_t)h, (uint64_t)&got, 0, 0), 0);
+    EXPECT(got.modified != 1000000000, 1);
+    /* STAT / FSTAT: stat's details and GET's times in one call. */
+    struct file_details d;
+    struct file_info info;
+    memset(&d, 0, sizeof d);
+    memset(&info, 0, sizeof info);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_STAT, (uint64_t)"times.txt", (uint64_t)&d, 0, 0), 0);
+    EXPECT(file_stat("times.txt", &info), 0);
+    EXPECT(memcmp(&d.info, &info, sizeof info), 0);
+    EXPECT(memcmp(&d.times, &got, sizeof got), 0);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSTAT, (uint64_t)h, (uint64_t)&d, 0, 0), 0);
+    EXPECT(memcmp(&d.info, &info, sizeof info), 0);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FSTAT, (uint64_t)h, (uint64_t)&d,
+                    FILE_TIMES_NOFOLLOW, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_STAT, (uint64_t)"none", (uint64_t)&d, 0, 0),
+           -ENOENT);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_STAT, (uint64_t)"times.txt", 0x1000, 0, 0),
+           -EFAULT);
+    EXPECT(syscall5(SYS_FILE_TIMES, 6, (uint64_t)"times.txt", (uint64_t)&d, 0, 0), -EINVAL);
+    EXPECT(handle_close(h), 0);
+    EXPECT(file_delete("times.txt"), 0);
+}
+
 /* Run every test in directory `base`. */
 static void test_in(const char *base)
 {
@@ -315,6 +360,7 @@ static void test_in(const char *base)
     test_directories();
     test_many_files();
     test_bad_arguments();
+    test_file_times();
     EXPECT(chdir(".."), 0);
     EXPECT(dir_delete("filetest.tmp"), 0);
     EXPECT(chdir(start), 0);
